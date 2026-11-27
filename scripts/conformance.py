@@ -3156,8 +3156,24 @@ PROJ_CASES = {
         ),
     },
     "null_transformations": {
+        "geographic_null_operations_preserve_coordinate_bits": (
+            "SIRGAS 2000 and WGS 84: exact longitude and latitude in both directions",
+            IDENTICAL, "GDAL 3.13.3 / PROJ 9.9.0 (offline): bit for bit, including negative zero and strict operation selection",
+        ),
+        "geographic_datum_shifts_still_change_coordinates": (
+            "ED50 to WGS 84: datum shift at 10° E, 45° N",
+            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): within 1e-10 degrees",
+        ),
+        "geographic_null_operations_preserve_horizontal_bits_in_3d": (
+            "SIRGAS 2000 3D to WGS 84 2D and 3D, and NAVD88 metres to US survey feet",
+            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): horizontal bits and unchanged height exact, converted height within 1e-10 US survey feet",
+        ),
+        "geographic_null_operations_still_convert_units_meridians_and_axes": (
+            "WGS 84 with grads, the Paris prime meridian, or a west-positive axis to EPSG:4326",
+            TOLERANCE, "GDAL 3.13.3 / PROJ 9.9.0 (offline): within 1e-10 degrees",
+        ),
         "null_transformations_are_named_not_ballparks": (
-            "EPSG null transformations (SWEREF99, ETRS89, NZGD2000, REGVEN to WGS 84) and their concatenations: name, accuracy, ballpark flag",
+            "EPSG null transformations (SWEREF99, ETRS89, NZGD2000, REGVEN, SIRGAS 2000 to WGS 84) and their concatenations: name, accuracy, ballpark flag",
             IDENTICAL, "PROJ 9.8.1 (pyproj 3.8.0): proj_trans_get_last_used_operation's name and accuracy",
         ),
         "a_wkt2_projected_crs_on_a_null_transformation_datum_is_not_a_ballpark": (

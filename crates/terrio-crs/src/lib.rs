@@ -3155,8 +3155,22 @@ impl Transformer {
         if refused_ballpark.get() {
             return Err(Error::NoOperation("ALLOW_BALLPARK=NO: no non-ballpark coordinate operation for this point".into()));
         }
-        let (tx, ty) = self.dst.project(q.lon, q.lat).ok_or_else(fail)?;
+        let (tx, ty) = self.project_after_operation((x, y), (lon, lat), q).ok_or_else(fail)?;
         Ok((tx, ty, q.h))
+    }
+
+    /// Keep the original geographic coordinates when the operation left their horizontal values
+    /// intact and projecting back only adds rounding error. The caller still uses the new height.
+    fn project_after_operation(&self, input: (f64, f64), lon_lat: (f64, f64), output: datum::Point) -> Option<(f64, f64)> {
+        let projected = self.dst.project(output.lon, output.lat)?;
+        if lon_lat == (output.lon, output.lat)
+            && self.cartesian_src.is_none()
+            && self.cartesian_dst.is_none()
+            && self.src.can_retain_geographic_coordinates(&self.dst, input, projected)
+        {
+            return Some(input);
+        }
+        Some(projected)
     }
 
     /// Transforms a point with a height. Between CRSs that both have heights (geographic 3D and
@@ -3516,7 +3530,7 @@ impl Transformer {
                 Some(route) => route.apply(&h.dst.defs[*j], r.lon.to_degrees(), r.lat.to_degrees(), r, false).ok_or_else(fail)?,
                 None => r,
             };
-            let (tx, ty) = self.dst.project(r.lon, r.lat).ok_or_else(fail)?;
+            let (tx, ty) = self.project_after_operation((x, y), (lon, lat), r).ok_or_else(fail)?;
             return Ok((tx, ty, self.dst.vertical().map_or(r.h, |v| v.height_of(r.h))));
         }
         if self.dst.vertical().is_some_and(|v| !v.ballpark) {
@@ -3528,7 +3542,7 @@ impl Transformer {
             route::note(None, false, route::OpKind::Vertical);
         }
         let q = h.middle(i, 0).apply(&h.src.defs[i], sx, sy, p, true).ok_or_else(fail)?;
-        let (tx, ty) = self.dst.project(q.lon, q.lat).ok_or_else(fail)?;
+        let (tx, ty) = self.project_after_operation((x, y), (lon, lat), q).ok_or_else(fail)?;
         // From or into a vertical CRS without a transformation: PROJ's ballpark vertical
         // transformation, which keeps the height, not the ellipsoidal height the horizontal datum
         // shift changes.

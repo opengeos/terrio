@@ -1737,6 +1737,30 @@ impl Def {
         Some((e * self.to_deg + pm, n * self.to_deg))
     }
 
+    /// Whether a round trip through radians can keep the original geographic coordinates.
+    pub(super) fn can_retain_geographic_coordinates(&self, dst: &Self, input: (f64, f64), output: (f64, f64)) -> bool {
+        if !(self.is_geographic()
+            && dst.is_geographic()
+            && !self.ocentric
+            && !dst.ocentric
+            && self.inverted_degrees == dst.inverted_degrees
+            && self.to_deg == dst.to_deg
+            && self.axis == dst.axis
+            && self.pm == dst.pm
+            && self.lam0 == dst.lam0
+            && self.over == dst.over)
+        {
+            return false;
+        }
+        let (lon, projected_lon) = match self.axis {
+            [b'e' | b'w', b'n' | b's'] => (input.0, output.0),
+            [b'n' | b's', b'e' | b'w'] => (input.1, output.1),
+            _ => return false,
+        };
+        // A normalized longitude can differ by an entire revolution. Keep that normalization.
+        self.over || ((lon - projected_lon) * self.to_deg).abs() < 180.0
+    }
+
     /// The coordinates in this CRS of a geodetic point (radians, east of Greenwich).
     pub fn project(&self, lon: f64, lat: f64) -> Option<(f64, f64)> {
         let lon = lon - self.pm;
