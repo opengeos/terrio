@@ -5088,7 +5088,7 @@ mod tests {
             }
         });
         let peak = crate::geotiff::PEAK_WORKERS.load(std::sync::atomic::Ordering::Relaxed);
-        let limit = crate::geotiff::decode_worker_limit();
+        let limit = crate::geotiff::decode_worker_limit(crate::par::threads());
         assert!(peak <= limit, "{peak} decode workers at once, over the {limit} allowed");
     }
 

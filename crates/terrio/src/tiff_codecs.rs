@@ -409,6 +409,12 @@ pub(crate) struct ChunkCodec {
 }
 
 impl ChunkCodec {
+    /// These codecs can enter terrio's CPU pool from inside a chunk decode.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn uses_cpu_pool(&self) -> bool {
+        matches!(self.codec, Codec::Jpeg | Codec::Jxl)
+    }
+
     /// The codec for the image the decoder is positioned on, `None` when the `tiff` crate decodes
     /// its chunks itself. A chunk decoding to more than `limit` bytes is refused. `tables` are the
     /// image's chunk tables when the caller has them; without them, they are read here.

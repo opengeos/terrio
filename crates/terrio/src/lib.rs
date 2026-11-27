@@ -478,6 +478,9 @@ fn grow_heap_ahead(pages_before: usize) {
 /// The version of this crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[cfg(not(target_family = "wasm"))]
+pub use par::set_max_threads;
+
 /// The thread pool of WebAssembly builds with threads: see [`par::set_thread_pool`].
 #[cfg(all(threads, target_family = "wasm"))]
 pub use par::set_thread_pool;
