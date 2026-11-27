@@ -8,8 +8,9 @@
 //! image and, with `NewSubfileType` 5, for overviews. The tiff crate does not decode them; terrio
 //! reads their chunks itself.
 
-use crate::{Error, Result};
+use crate::{Error, Result, block_cache};
 use std::io::{Read, Seek, SeekFrom};
+use tiff::decoder::DecodingResult;
 
 /// A mask image of a TIFF file. Not `Clone`: reads borrow it rather than copy its chunk tables.
 #[derive(Debug)]
@@ -26,6 +27,14 @@ pub(crate) struct MaskImage {
     lsb_first: bool,
     offsets: Vec<u64>,
     counts: Vec<u64>,
+    /// This image's packed mask chunks have a separate identity from the pixel data.
+    cache_handle: u64,
+}
+
+impl Drop for MaskImage {
+    fn drop(&mut self) {
+        block_cache::remove_handle(self.cache_handle);
+    }
 }
 
 /// The integer values of the tags of one IFD, and the offset of the next.
@@ -166,6 +175,7 @@ pub(crate) fn find_masks<R: Read + Seek>(f: &mut R) -> Result<Vec<MaskImage>> {
             lsb_first: first(266) == Some(2),
             offsets: offsets.to_vec(),
             counts: counts.to_vec(),
+            cache_handle: block_cache::new_handle(),
         });
     }
     Ok(out)
@@ -180,17 +190,17 @@ impl MaskImage {
         if self.tiled { rows.saturating_mul(cols) } else { rows }
     }
 
-    /// The byte ranges `(offset, length)` of the chunks a window `(x, y, width, height)` of this
-    /// mask image reads, for a caller that fetches them ahead of the read.
+    /// The byte ranges `(offset, length)` of the uncached chunks of a window
+    /// `(x, y, width, height)`, for a caller that fetches them ahead of the read.
     pub(crate) fn chunk_ranges(&self, (x, y, w, h): (usize, usize, usize, usize)) -> Vec<(u64, u64)> {
         let (bw, bh) = self.block;
         let across = self.width.div_ceil(bw);
         let mut out = Vec::new();
         for by in y / bh..(y + h).div_ceil(bh) {
             for bx in x / bw..(x + w).div_ceil(bw) {
-                let idx = if self.tiled { by * across + bx } else { by };
+                let idx = if self.tiled { by.saturating_mul(across).saturating_add(bx) } else { by };
                 let (Some(&offset), Some(&count)) = (self.offsets.get(idx), self.counts.get(idx)) else { continue };
-                if count > 0 {
+                if count > 0 && !block_cache::contains(self.cache_handle, 0, idx as u32) {
                     out.push((offset, count));
                 }
             }
@@ -248,6 +258,45 @@ fn decompress(raw: Vec<u8>, compression: u16, size: usize) -> Result<Vec<u8>> {
     })
 }
 
+/// Each packed byte expands to eight GDAL mask values in TIFF FillOrder.
+const fn expanded_bytes(lsb_first: bool) -> [[u8; 8]; 256] {
+    let mut table = [[0; 8]; 256];
+    let mut byte = 0;
+    while byte < table.len() {
+        let mut pixel = 0;
+        while pixel < 8 {
+            let bit = if lsb_first { pixel } else { 7 - pixel };
+            table[byte][pixel] = if byte & (1 << bit) == 0 { 0 } else { 255 };
+            pixel += 1;
+        }
+        byte += 1;
+    }
+    table
+}
+
+static MSB_FIRST: [[u8; 8]; 256] = expanded_bytes(false);
+static LSB_FIRST: [[u8; 8]; 256] = expanded_bytes(true);
+
+/// Unpacks a segment of a packed row, leaving any missing pixels at zero.
+fn unpack_row(bits: &[u8], start: usize, mut dst: &mut [u8], table: &[[u8; 8]; 256]) {
+    let mut bytes = bits.get(start / 8..).unwrap_or_default().iter();
+    let first_bit = start % 8;
+    if first_bit != 0 {
+        let Some(&byte) = bytes.next() else { return };
+        let n = dst.len().min(8 - first_bit);
+        let (head, rest) = dst.split_at_mut(n);
+        head.copy_from_slice(&table[byte as usize][first_bit..first_bit + n]);
+        dst = rest;
+    }
+    let (groups, tail) = dst.as_chunks_mut::<8>();
+    for (group, &byte) in groups.iter_mut().zip(&mut bytes) {
+        *group = table[byte as usize];
+    }
+    if let Some(&byte) = bytes.next() {
+        tail.copy_from_slice(&table[byte as usize][..tail.len()]);
+    }
+}
+
 /// Reads a window `(x, y, width, height)` of a mask image: 255 for valid pixels, 0 for invalid
 /// ones, row by row. A chunk decoding to more than `limit` bytes
 /// ([`crate::TiffReadLimits::chunk_bytes`]) is refused before it is read; a chunk's stored bytes
@@ -263,11 +312,35 @@ pub(crate) fn read_mask<R: Read + Seek>(f: &mut R, m: &MaskImage, window: (usize
     }
     let what = "the mask";
     let mut out = crate::dataset::fallible::filled(crate::dataset::fallible::len(&[w, h], what)?, 0u8, what)?;
+    let caching = block_cache::max_bytes() != 0;
+    // Whole multi-chunk reads can reuse a warm cache. Only window and single-chunk reads fill it.
+    // Keep the decompressed chunk packed to limit cache cost and expand only the window's pixels.
+    let keep = caching && !(window == (0, 0, m.width, m.height) && m.chunk_count(window) > 1);
+    let table = if m.lsb_first { &LSB_FIRST } else { &MSB_FIRST };
     for by in y / bh..(y + h).div_ceil(bh) {
         for bx in x / bw..(x + w).div_ceil(bw) {
-            let idx = if m.tiled { by * across + bx } else { by };
+            let idx = if m.tiled { by.saturating_mul(across).saturating_add(bx) } else { by };
             let (Some(&off), Some(&count)) = (m.offsets.get(idx), m.counts.get(idx)) else { continue };
             if count == 0 {
+                continue;
+            }
+            let (x0, y0) = (bx * bw, by * bh);
+            let left = x0.max(x);
+            let right = x0.saturating_add(bw).min(x + w).min(m.width);
+            let mut place = |bits: &[u8]| {
+                for r in y0.max(y)..y0.saturating_add(bh).min(y + h).min(m.height) {
+                    let line = (r - y0) * row_bytes;
+                    let row = bits.get(line..).unwrap_or_default();
+                    let to = (r - y) * w + (left - x);
+                    unpack_row(row, left - x0, &mut out[to..to + (right - left)], table);
+                }
+            };
+            // The chunk tables are capped at 256 MiB per tag, so a valid index fits in u32.
+            if caching
+                && let Some(chunk) = block_cache::get(m.cache_handle, 0, idx as u32)
+                && let DecodingResult::U8(bits) = &chunk.samples
+            {
+                place(bits);
                 continue;
             }
             f.seek(SeekFrom::Start(off))?;
@@ -279,15 +352,9 @@ pub(crate) fn read_mask<R: Read + Seek>(f: &mut R, m: &MaskImage, window: (usize
                 return Err(Error::InvalidData(format!("TIFF mask chunk {idx}: {} bytes, {count} expected", raw.len())));
             }
             let bits = decompress(raw, m.compression, size)?;
-            let (x0, y0) = (bx * bw, by * bh);
-            for r in y0.max(y)..(y0 + bh).min(y + h).min(m.height) {
-                let line = (r - y0) * row_bytes;
-                for c in x0.max(x)..(x0 + bw).min(x + w).min(m.width) {
-                    let k = c - x0;
-                    let byte = bits.get(line + k / 8).copied().unwrap_or(0);
-                    let bit = if m.lsb_first { byte >> (k % 8) } else { byte >> (7 - k % 8) } & 1;
-                    out[(r - y) * w + (c - x)] = if bit == 1 { 255 } else { 0 };
-                }
+            place(&bits);
+            if keep {
+                block_cache::insert(m.cache_handle, 0, idx as u32, DecodingResult::U8(bits), (bw, bh));
             }
         }
     }
@@ -414,6 +481,115 @@ mod tests {
             lsb_first: false,
             offsets: vec![0],
             counts: vec![count],
+            cache_handle: block_cache::new_handle(),
+        }
+    }
+
+    /// Distinct chunks and mask images never share values, and dropping one mask purges its chunks.
+    #[test]
+    fn mask_windows_keep_only_their_own_decoded_chunks() {
+        let _serial = block_cache::tests::cache_test_guard(64 << 20);
+        let mut mask_image = mask((16, 16), 1, 32);
+        mask_image.width = 32;
+        mask_image.offsets.push(32);
+        mask_image.counts.push(32);
+        let other_image = mask((16, 16), 1, 32);
+        let handle = mask_image.cache_handle;
+        let window = (5, 7, 8, 2);
+        let want = [255, 0, 0, 255, 0, 0, 0, 255].repeat(2);
+        let mut stored = std::io::Cursor::new([0x8c; 32]);
+        let mut unavailable = std::io::Cursor::new([]);
+        assert_eq!(mask_image.chunk_ranges(window), [(0, 32)]);
+        assert!(matches!(read_mask(&mut unavailable, &mask_image, window, 32), Err(Error::InvalidData(_))));
+        assert_eq!(mask_image.chunk_ranges(window), [(0, 32)]);
+        assert_eq!(read_mask(&mut stored, &mask_image, window, 32).unwrap(), want);
+        assert_eq!(read_mask(&mut unavailable, &mask_image, window, 32).unwrap(), want);
+        assert!(mask_image.chunk_ranges(window).is_empty());
+        assert_eq!(mask_image.chunk_ranges((16, 7, 8, 2)), [(32, 32)]);
+        assert!(matches!(read_mask(&mut unavailable, &mask_image, window, 31), Err(Error::DecodedLimitExceeded { limit: 31, .. })));
+        assert_eq!(read_mask(&mut std::io::Cursor::new([0; 32]), &other_image, window, 32).unwrap(), [0; 16]);
+        assert!(block_cache::contains(handle, 0, 0));
+        drop(mask_image);
+        assert!(!block_cache::contains(handle, 0, 0));
+        assert!(block_cache::contains(other_image.cache_handle, 0, 0));
+    }
+
+    /// Cache-disabled and over-budget reads still succeed, and new chunks evict the oldest ones.
+    #[test]
+    fn mask_cache_limits_and_eviction() {
+        let _serial = block_cache::tests::cache_test_guard(0);
+        let mut m = mask((16, 16), 1, 32);
+        m.width = 32;
+        m.offsets.push(32);
+        m.counts.push(32);
+        let left = (3, 2, 2, 2);
+        let right = (19, 2, 2, 2);
+        let mut stored = std::io::Cursor::new([0xff; 64]);
+        let mut unavailable = std::io::Cursor::new([]);
+        for max in [0, 32] {
+            block_cache::set_max_bytes(max);
+            assert_eq!(read_mask(&mut stored, &m, left, 32).unwrap(), [255; 4]);
+            assert!(read_mask(&mut unavailable, &m, left, 32).is_err());
+        }
+        // 32 packed data bytes and the cache entry fit once. Two chunks would need 192 bytes.
+        block_cache::set_max_bytes(128);
+        assert_eq!(read_mask(&mut stored, &m, left, 32).unwrap(), [255; 4]);
+        assert_eq!(read_mask(&mut unavailable, &m, left, 32).unwrap(), [255; 4]);
+        assert_eq!(read_mask(&mut stored, &m, right, 32).unwrap(), [255; 4]);
+        assert!(read_mask(&mut unavailable, &m, left, 32).is_err());
+        assert_eq!(read_mask(&mut unavailable, &m, right, 32).unwrap(), [255; 4]);
+        block_cache::set_max_bytes(0);
+        assert!(read_mask(&mut unavailable, &m, right, 32).is_err());
+    }
+
+    #[test]
+    fn whole_mask_reads_reuse_but_do_not_retain_chunks() {
+        let _serial = block_cache::tests::cache_test_guard(64 << 20);
+        let mut m = mask((16, 16), 1, 32);
+        // Partial right and bottom tiles, with different values in every column of tiles.
+        m.width = 17;
+        m.height = 17;
+        m.offsets = vec![0, 32, 64, 96];
+        m.counts = vec![32; 4];
+        let mut bytes = [0_u8; 128];
+        bytes[32..64].fill(0xff);
+        bytes[64..96].fill(0xff);
+        let mut stored = std::io::Cursor::new(bytes);
+        let full = (0, 0, 17, 17);
+        let mut want = [0; 17 * 17];
+        for r in 0..16 {
+            want[r * 17 + 16] = 255;
+        }
+        want[16 * 17..17 * 17 - 1].fill(255);
+        assert_eq!(read_mask(&mut stored, &m, full, 32).unwrap(), want);
+        assert_eq!(m.chunk_ranges(full), [(0, 32), (32, 32), (64, 32), (96, 32)]);
+        let edge = (15, 15, 2, 2);
+        assert_eq!(read_mask(&mut stored, &m, edge, 32).unwrap(), [0, 255, 255, 0]);
+        assert!(m.chunk_ranges(full).is_empty());
+        assert_eq!(read_mask(&mut std::io::Cursor::new([]), &m, full, 32).unwrap(), want);
+    }
+
+    /// Short decoded rows retain invalid pixels beyond the available bytes, for either FillOrder.
+    #[test]
+    fn unaligned_mask_windows_cross_partial_strips_in_both_bit_orders() {
+        let _serial = block_cache::tests::cache_test_guard(64 << 20);
+        for lsb_first in [false, true] {
+            let mut m = mask((13, 2), 1, 4);
+            m.height = 3;
+            m.tiled = false;
+            m.offsets.push(4);
+            m.counts.push(1); // Last strip has one row with only its first byte stored.
+            m.lsb_first = lsb_first;
+            let bytes = [0xb6_u8, 0x5f, 0x49, 0xa7, 0xcc].map(|b| if lsb_first { b.reverse_bits() } else { b });
+            let expected = [
+                1, 0, 1, 1, 0, 0, 1, 0, 1, 1, // First row.
+                0, 1, 0, 0, 1, 1, 0, 1, 0, 0, // Second row.
+                0, 1, 1, 0, 0, 0, 0, 0, 0, 0, // Short row.
+            ]
+            .map(|bit| bit * 255);
+            let window = (3, 0, 10, 3);
+            assert_eq!(read_mask(&mut std::io::Cursor::new(bytes), &m, window, 4).unwrap(), expected);
+            assert_eq!(read_mask(&mut std::io::Cursor::new([]), &m, window, 4).unwrap(), expected);
         }
     }
 

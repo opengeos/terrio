@@ -13,8 +13,9 @@
 //! decompression on each read. With it, a chunk decoded by one window read is placed from memory by
 //! the next one that needs it. What is cached is the decoded samples of the chunks of lazy
 //! GeoTIFF reads, whether the TIFF is a local file, bytes in memory, a member of a zip archive or a
-//! remote object (HTTP, S3), and of the images of external `.ovr` overviews, and the bands of lazy
-//! GRIB reads, whole or, larger than a read's share of the cache, the rows the read needed and
+//! remote object (HTTP, S3), including external `.ovr` overviews and packed validity chunks from
+//! internal mask images. It also holds the bands of lazy GRIB reads, whole or, larger than a
+//! read's share of the cache, the rows the read needed and
 //! those nearest them; a read that needed no row of a band keeps none. Rasters read whole (other
 //! formats, [`crate::open_raster`]) and the other lazy drivers are not cached. Nor are the chunks
 //! of a GeoTIFF read of more than one chunk of a whole image (the full resolution or an overview)
@@ -22,8 +23,8 @@
 //! 3.13.3's multi-threaded read of a whole image skips its block cache (`GDAL_NUM_THREADS` above 1,
 //! for the codecs it decodes in threads; a single-threaded GDAL read keeps them, terrio keeps none
 //! whatever its thread count and codec): its output holds every chunk, and keeping them too would
-//! double the read's memory. An 8-bit CMYK image, which GDAL reads through its RGBA bands, keeps
-//! them.
+//! double the read's memory. A multi-chunk whole-mask read likewise keeps no newly decoded chunks.
+//! An 8-bit CMYK image, which GDAL reads through its RGBA bands, keeps its chunks.
 //!
 //! An open Zarr array (each
 //! level of a multiscale store is one) keeps at most 16 MiB of decoded chunks, whatever the cache's
