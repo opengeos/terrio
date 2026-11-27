@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -35,13 +36,14 @@ gdal.UseExceptions()
 ogr.UseExceptions()
 
 
-def run(cmd: list[str]) -> None:
+def run(cmd: list[str], *, env: dict[str, str] | None = None) -> None:
     """Runs a command, raising with its error output when it fails.
 
     Args:
         cmd: The program and its arguments.
+        env: The subprocess environment, if supplied.
     """
-    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True)
+    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, env=env)
     if r.returncode != 0:
         raise RuntimeError(f"{' '.join(map(str, cmd))}\n{r.stderr.strip()}")
 
@@ -513,6 +515,75 @@ def compare_rasterize(data: Path, work: Path, terrio: Path, only_nodata: bool = 
     return lines
 
 
+def compare_rasterize_polygon_edges(_data: Path, work: Path, terrio: Path) -> list[str]:
+    """Compares clipped polygons, holes, and shared center-line edges.
+
+    The top edge and hole vertices straddle pixel centers by one ULP. Use two
+    stripes so that longer rings cross a stripe boundary. Reference: GDAL 3.13.3.
+    """
+    def ring(vertices):
+        # Densify the rings so they exercise the active-edge path.
+        dense = [
+            [a + (c - a) * i / 8, -(b + (d - b) * i / 8)]
+            for (a, b), (c, d) in zip(vertices, vertices[1:] + vertices[:1])
+            for i in range(8)
+        ]
+        return dense + dense[:1]
+
+    above = math.nextafter(1.5, math.inf)
+    outer = ring([(-2.5, above), (11.5, above), (11.5, 13.5), (24.5, 13.5),
+                  (24.5, 36.5), (14.5, 50.5), (-2.5, 43.5)])
+    hole = ring([(math.nextafter(2.5, -math.inf), 15.5), (math.nextafter(11.5, math.inf), 15.5),
+                 (11.5, 27.5), (3.5, 29.5)])[::-1]
+    shared = ring([(11.5, 4.5), (22.5, 4.5), (22.5, 13.5), (11.5, 13.5)])[::-1]
+    island = ring([(15.5, 28.5), (18.5, 28.5), (18.5, 33.5), (15.5, 33.5)])
+    source = work / "polygon-edges.geojson"
+    source.write_text(json.dumps({
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {"value": 2},
+             "geometry": {"type": "Polygon", "coordinates": [outer, hole]}},
+            {"type": "Feature", "properties": {"value": 3},
+             "geometry": {"type": "MultiPolygon", "coordinates": [[shared], [island]]}},
+        ],
+    }), encoding="utf-8")
+    bounds = (0, -48, 24, 0)
+    out = work / "polygon-edges.tif"
+    lines = []
+    for add in (False, True):
+        for all_touched in (False, True):
+            label = f"{'add' if add else 'replace'}, {'all touched' if all_touched else 'centers'}"
+            flags = (["-add"] if add else []) + (["-at"] if all_touched else [])
+            out.unlink(missing_ok=True)
+            try:
+                expected = gdal.Rasterize("", str(source), options=gdal.RasterizeOptions(
+                    options=flags, format="MEM", attribute="value", outputType=gdal.GDT_Int16,
+                    outputBounds=bounds, xRes=1, yRes=1, noData=-7, initValues=[-7],
+                ))
+                run([terrio, "rasterize", source, out, "--te", *map(str, bounds), "--tr", "1", "1",
+                     "-a", "value", "--ot", "Int16", "--init", "-7", "--a-nodata", "-7",
+                     *["-" + flag for flag in flags]], env={**os.environ, "RAYON_NUM_THREADS": "2"})
+                actual = gdal.Open(str(out))
+                e, a = expected.GetRasterBand(1), actual.GetRasterBand(1)
+                problems = []
+                if not np.array_equal(e.ReadAsArray(), a.ReadAsArray()):
+                    problems.append("pixels differ")
+                if not np.array_equal(e.GetMaskBand().ReadAsArray(), a.GetMaskBand().ReadAsArray()):
+                    problems.append("mask differs")
+                if a.GetNoDataValue() != e.GetNoDataValue() or a.DataType != e.DataType:
+                    problems.append("nodata or data type differs")
+                if actual.RasterCount != expected.RasterCount or actual.GetGeoTransform() != expected.GetGeoTransform():
+                    problems.append("band count or geotransform differs")
+                ec, ac = expected.GetSpatialRef(), actual.GetSpatialRef()
+                if ac is None or not ec.IsSame(ac):
+                    problems.append("CRS differs")
+                result = "DIFF " + "; ".join(problems) if problems else "OK"
+                lines.append(f"{label:<28} {result}")
+            except RuntimeError as e:
+                lines.append(f"{label:<28} ERROR {e}")
+    return lines
+
+
 def compare_rasterize_background(data: Path, work: Path, terrio: Path) -> list[str]:
     """Compare edits over real NLCD pixels with GDAL's update rasterization.
 
@@ -694,7 +765,7 @@ def main() -> int:
     parser.add_argument("data", type=Path, help="the test data directory")
     parser.add_argument("--terrio", type=Path, default=Path(__file__).resolve().parents[1] / "target/release/terrio")
     parser.add_argument(
-        "--only", choices=["rasterize-nodata", "rasterize-background"],
+        "--only", choices=["rasterize-nodata", "rasterize-background", "rasterize-polygon-edges"],
         help="run only selected rasterization comparisons",
     )
     args = parser.parse_args()
@@ -707,12 +778,15 @@ def main() -> int:
             ("convert --append/--overwrite vs ogr2ogr", compare_append),
             ("rasterize vs gdal_rasterize", compare_rasterize),
             ("rasterize background vs gdal_rasterize", compare_rasterize_background),
+            ("rasterize polygon edges vs GDAL", compare_rasterize_polygon_edges),
             ("polygonize vs gdal_polygonize", compare_polygonize),
         ]
         if args.only == "rasterize-nodata":
             sections = [("rasterize nodata vs gdal_rasterize", partial(compare_rasterize, only_nodata=True))]
         elif args.only == "rasterize-background":
             sections = [("rasterize background vs gdal_rasterize", compare_rasterize_background)]
+        elif args.only == "rasterize-polygon-edges":
+            sections = [("rasterize polygon edges vs GDAL", compare_rasterize_polygon_edges)]
         for title, fn in sections:
             print(f"## {title}")
             for line in fn(args.data, work, args.terrio):
