@@ -88,6 +88,7 @@ pub(crate) struct EnviSpectralHeader {
     /// Bad-band list (`1` = good, `0` = bad).
     pub bbl: Vec<u8>,
     /// Band names, when present.
+    #[allow(dead_code)]
     pub band_names: Vec<String>,
     /// Data ignore (nodata) value, when present.
     pub data_ignore_value: Option<f64>,

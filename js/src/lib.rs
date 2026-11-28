@@ -17,6 +17,19 @@ mod dataset_files;
 mod geojson;
 mod gpkg_maintenance;
 mod grid;
+#[cfg(feature = "hyperspectral")]
+mod hyperspectral;
+#[cfg(not(feature = "hyperspectral"))]
+mod hyperspectral {
+    use crate::{js_err, not_built};
+    use wasm_bindgen::prelude::*;
+
+    /// Hyperspectral reader stub for builds without the `hyperspectral` feature (`terrio-js/core`).
+    #[wasm_bindgen(js_name = openHyperspectral)]
+    pub fn open_hyperspectral(_bytes: Vec<u8>, _filename: &str, _options: JsValue) -> Result<JsValue, JsError> {
+        Err(js_err(not_built("hyperspectral")))
+    }
+}
 mod inspection;
 mod manage;
 mod multidim;
@@ -80,6 +93,7 @@ const FEATURES: &[(&str, bool)] = &[
     ("flatgeobuf", cfg!(feature = "flatgeobuf")),
     ("grib", cfg!(feature = "grib")),
     ("hecras", cfg!(feature = "hecras")),
+    ("hyperspectral", cfg!(feature = "hyperspectral")),
     ("jp2", cfg!(feature = "jp2")),
     ("jxl", cfg!(feature = "jxl")),
     ("lerc", cfg!(feature = "lerc")),

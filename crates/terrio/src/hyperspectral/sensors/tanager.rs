@@ -48,7 +48,7 @@ fn cube_name_to_product(name: &str) -> Option<&'static str> {
 }
 
 /// Opens a Planet Tanager HDF5 scene lazily.
-pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Result<SpectralCube> {
+pub(crate) fn open_multidim(md: multidim::Dataset, source_path: Option<&str>, options: &OpenOptions) -> Result<SpectralCube> {
     const HDFEOS_ROOTS: &[&str] = &["/HDFEOS/SWATHS/HYP", "/HDFEOS/GRIDS/HYP"];
     let mut found: Option<(multidim::Array, Option<&'static str>)> = None;
 
@@ -178,13 +178,20 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
             if fwhm_nm.is_none() {
                 fwhm_nm = stac_fwhm;
             }
+        } else if let Some(path) = source_path
+            && let Some((stac_wl, stac_fwhm)) = find_sibling_stac_eo_bands(path, asset_key, n_bands)
+        {
+            wl_nm = Some(stac_wl);
+            if fwhm_nm.is_none() {
+                fwhm_nm = stac_fwhm;
+            }
         }
     }
 
     let wavelengths_nm = wl_nm.unwrap_or_else(|| (0..n_bands).map(|i| i as f64).collect());
     let scale = attr_f64(&array.info.attributes, &["scale_factor"]).unwrap_or(1.0);
     let offset = attr_f64(&array.info.attributes, &["add_offset"]).unwrap_or(0.0);
-    let fill_value = attr_f64(&array.info.attributes, &["_FillValue", "FillValue", "missing_value"]);
+    let fill_value = attr_f64(&array.info.attributes, &["_FillValue", "FillValue", "missing_value"]).or(Some(-9999.0));
 
     let attrs = serde_json::json!({
         "product": product,
@@ -332,6 +339,20 @@ fn parse_stac_eo_bands(item: &Value, asset_key: &str, expected_bands: usize) -> 
     let raw_fwhm: Vec<f64> = bands.iter().map(|b| b.get("full_width_half_max").and_then(Value::as_f64).unwrap_or(f64::NAN)).collect();
     let fwhm_nm = raw_fwhm.iter().any(|v| v.is_finite()).then(|| ensure_fwhm_nm(&raw_fwhm, None));
     Ok((wl_nm, fwhm_nm))
+}
+
+fn find_sibling_stac_eo_bands(source_path: &str, asset_key: &str, expected_bands: usize) -> Option<(Vec<f64>, Option<Vec<f64>>)> {
+    if source_path.contains("://") {
+        return None;
+    }
+    let path = std::path::Path::new(source_path);
+    let candidate = path.with_extension("json");
+    if !candidate.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(&candidate).ok()?;
+    let item: Value = serde_json::from_slice(&bytes).ok()?;
+    parse_stac_eo_bands(&item, asset_key, expected_bands).ok()
 }
 
 #[cfg(remote)]

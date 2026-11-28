@@ -206,7 +206,7 @@ fn open_multidim_sensor(md: multidim::Dataset, source_name: &str, sensor: Sensor
         Sensor::Pace => pace::open_multidim(md, options),
         Sensor::Neon => neon::open_multidim(md, options),
         Sensor::Prisma => prisma::open_multidim(md, options),
-        Sensor::Tanager => tanager::open_multidim(md, options),
+        Sensor::Tanager => tanager::open_multidim(md, Some(source_name), options),
         Sensor::Aviris => aviris::open_multidim(md, options),
         other => Err(Error::InvalidArgument(format!("hyperspectral: sensor '{other}' is a raster format, not HDF5/NetCDF"))),
     }

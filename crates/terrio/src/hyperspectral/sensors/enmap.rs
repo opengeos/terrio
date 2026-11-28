@@ -28,27 +28,44 @@ pub(crate) fn find_metadata_xml(dir: &Path) -> Option<PathBuf> {
     matches.into_iter().next()
 }
 
-/// Extracts `<wavelengthCenterOfBand>` values (in nm) from an EnMAP metadata XML document.
-pub(crate) fn extract_enmap_wavelengths_xml(xml: &str) -> Result<Vec<f64>> {
+/// Extracts numeric text inside `<tag>...</tag>` elements in document order.
+fn extract_xml_f64_tag(xml: &str, tag: &str) -> Vec<f64> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
     let mut out = Vec::new();
     let mut rest = xml;
-    while let Some(start) = rest.find("<wavelengthCenterOfBand>") {
-        let after = &rest[start + "<wavelengthCenterOfBand>".len()..];
-        let Some(end) = after.find("</wavelengthCenterOfBand>") else {
+    while let Some(start) = rest.find(&open) {
+        let after = &rest[start + open.len()..];
+        let Some(end) = after.find(&close) else {
             break;
         };
-        let text = after[..end].trim();
-        if let Ok(v) = text.parse::<f64>()
+        if let Ok(v) = after[..end].trim().parse::<f64>()
             && v.is_finite()
         {
             out.push(round2(v));
         }
-        rest = &after[end + "</wavelengthCenterOfBand>".len()..];
+        rest = &after[end + close.len()..];
     }
+    out
+}
+
+/// Extracts `<wavelengthCenterOfBand>` values (in nm) from an EnMAP metadata XML document.
+pub(crate) fn extract_enmap_wavelengths_xml(xml: &str) -> Result<Vec<f64>> {
+    let out = extract_xml_f64_tag(xml, "wavelengthCenterOfBand");
     if out.is_empty() {
         return Err(Error::InvalidData("hyperspectral(enmap): no <wavelengthCenterOfBand> elements found in EnMAP metadata XML".into()));
     }
     Ok(out)
+}
+
+/// Extracts `<FWHMOfBand>` or `<fwhmOfBand>` values (in nm) from an EnMAP metadata XML document.
+fn extract_enmap_fwhm_xml(xml: &str) -> Option<Vec<f64>> {
+    let vals = extract_xml_f64_tag(xml, "FWHMOfBand");
+    if !vals.is_empty() {
+        return Some(vals);
+    }
+    let vals = extract_xml_f64_tag(xml, "fwhmOfBand");
+    (!vals.is_empty()).then_some(vals)
 }
 
 /// Parses a comma- or whitespace-separated `wavelength` metadata value from raster metadata.
@@ -100,6 +117,7 @@ fn open_raster_meta(
 ) -> Result<SpectralCube> {
     let nodata = nodata.or(Some(0.0));
 
+    let mut xml_fwhm: Option<Vec<f64>> = None;
     let wavelengths_nm = if let Some(ref wl) = options.wavelengths {
         if wl.len() != n_bands {
             return Err(Error::InvalidArgument(format!(
@@ -121,6 +139,7 @@ fn open_raster_meta(
                 vals.len()
             )));
         }
+        xml_fwhm = extract_enmap_fwhm_xml(&xml_text).filter(|f| f.len() == n_bands);
         vals
     } else if let Some(p) = path
         && let Some(parent) = Path::new(p).parent()
@@ -135,6 +154,7 @@ fn open_raster_meta(
                 vals.len()
             )));
         }
+        xml_fwhm = extract_enmap_fwhm_xml(&xml_text).filter(|f| f.len() == n_bands);
         vals
     } else {
         return Err(Error::InvalidData(
@@ -148,7 +168,7 @@ fn open_raster_meta(
         rows,
         cols,
         wavelengths_nm,
-        fwhm_nm: options.fwhm.clone(),
+        fwhm_nm: options.fwhm.clone().or(xml_fwhm),
         good_wavelengths: None,
         band_indices: (0..n_bands).collect(),
         georef: Georeferencing::Grid { crs, geo_transform: gt },

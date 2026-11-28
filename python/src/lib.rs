@@ -13,6 +13,7 @@ mod gpkg_maintenance;
 mod grid;
 #[cfg(target_os = "linux")]
 mod hugepage_alloc;
+mod hyperspectral;
 mod inspection;
 mod manage;
 mod multidim;
@@ -278,6 +279,7 @@ fn _terrio(m: &Bound<'_, PyModule>) -> PyResult<()> {
     inspection::register(m)?;
     grid::register(m)?;
     gpkg_maintenance::register(m)?;
+    hyperspectral::register(m)?;
     multidim::register(m)?;
     terrain::register(m)?;
     tile_index::register(m)?;

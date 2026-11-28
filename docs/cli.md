@@ -47,6 +47,9 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`gpkg-validate`](#geopackage-validation) | Validate a self-contained GeoPackage |
 | [`grid`](#grid) | Grid a point cloud into a raster |
 | [`gti-create`](#rastervector-indexes-and-gti-creation) | Create a virtual-raster footprint catalog (GTI) |
+| [`hsexport`](hyperspectral.md#command-line) | Export a hyperspectral cube to GeoTIFF, NetCDF or Zarr |
+| [`hsextract`](hyperspectral.md#command-line) | Extract a hyperspectral signature at a point or pixel |
+| [`hsinfo`](hyperspectral.md#command-line) | Inspect a hyperspectral scene and its wavelengths |
 | [`identify`](#identify) | Identify many datasets from their headers |
 | [`info`](#info) | Summarize a raster, vector dataset or point cloud |
 | [`is-valid`](#vector-topology) | Report the validity of each feature's geometry |
@@ -4314,7 +4317,7 @@ for one command and its descendants. Required dataset arguments may be omitted;
 metadata requests open no datasets or output files. The Python package supports
 identical requests with `python -m terrio`.
 
-The payload has `schema_version: "0.1.17"`, `unstable: true`, the program/version,
+The payload has `schema_version: "0.1.18"`, `unstable: true`, the program/version,
 and a recursive `command` object. Each command records its canonical name/path,
 aliases, description, arguments and subcommands. Arguments include flags and
 aliases, positional index, type, raw default tokens, choices, required status,

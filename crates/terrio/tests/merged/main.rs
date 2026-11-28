@@ -72,6 +72,8 @@ mod hecras_driver;
 mod hecras_results;
 #[path = "../hecras_synthetic.rs"]
 mod hecras_synthetic;
+#[path = "../hyperspectral.rs"]
+mod hyperspectral;
 #[path = "../identify_features.rs"]
 mod identify_features;
 #[path = "../io_hardening.rs"]

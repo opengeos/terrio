@@ -48,9 +48,7 @@ class _MultidimBackendArray(BackendArray):
         self._needs_float = bool(
             mask_and_scale
             and (
-                self._fill_value is not None
-                or self._scale is not None
-                or self._offset is not None
+                self._fill_value is not None or self._scale is not None or self._offset is not None
             )
             and self._raw_dtype.kind in ("i", "u")
         )
@@ -64,7 +62,7 @@ class _MultidimBackendArray(BackendArray):
         axis_idx = 0
         post_index: list[Any] = []
         needs_post = False
-        for dim_len, k in zip(self.shape, key):
+        for dim_len, k in zip(self.shape, key, strict=True):
             if isinstance(k, (int, np.integer)):
                 idx = int(k)
                 if idx < 0:
@@ -101,7 +99,7 @@ class _MultidimBackendArray(BackendArray):
             return data
         out = data.astype(self.dtype, copy=True) if data.dtype != self.dtype else data.copy()
         mask = None
-        if has_fill:
+        if self._fill_value is not None:
             try:
                 fv = float(self._fill_value)
                 mask = np.isnan(data) if np.isnan(fv) else (data == self._fill_value)
@@ -194,8 +192,7 @@ def open_multidim(
         backend = _MultidimBackendArray(md_arr, mask_and_scale=mask_and_scale)
         var = xr.Variable(dims, indexing.LazilyIndexedArray(backend), attrs=attrs)
         is_coord = decode_coords == "all" and (
-            (len(dims) == 1 and dims[0] == name and name in dim_names)
-            or arr_path in coord_paths
+            (len(dims) == 1 and dims[0] == name and name in dim_names) or arr_path in coord_paths
         )
         if is_coord:
             coords[name] = var

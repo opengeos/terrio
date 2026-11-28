@@ -22,6 +22,24 @@ of GDAL: the long tail of formats stays reachable through an optional GDAL backe
 - Proprietary formats that need vendor SDKs (MrSID, ECW, FileGDB raster).
 - Database drivers (PostGIS, Oracle, SQL Server) in the core crate.
 
+## Hyperspectral data I/O (#1414)
+
+Pure-Rust hyperspectral data I/O behind the `hyperspectral` feature (enabled in default
+builds, CLI, Python wheels and full `terrio-js`; omitted from minimal Rust builds and
+`terrio-js/core`), providing a drop-in backend for [HyperCoast](https://github.com/opengeos/HyperCoast).
+
+- [x] General `terrio` prerequisites: string/character dataset reads in `multidim`,
+      remote HTTP/S3/GCS/Azure range-backed NetCDF-4/HDF5 reads in `multidim`, ENVI `.hdr`
+      spectral header parsing (`wavelength`, `fwhm`, `bbl`, `band names`,
+      `reflectance scale factor`), and lazy multi-group `terrio.xarray.open_multidim`.
+- [x] Lazy `SpectralCube` data model, pure-Rust EMIT GLT orthorectification and band/quality
+      mask helpers, wavelength selection, spatial cropping, point/pixel spectral extraction,
+      and GeoTIFF/COG/NetCDF-4/Zarr export.
+- [x] Sensor readers and auto-detection for EMIT, PACE OCI, NEON AOP, PRISMA L2D,
+      Planet Tanager, AVIRIS (ENVI and NetCDF-4), EnMAP, DESIS and Wyvern across Rust,
+      CLI/MCP (`hsinfo`, `hsextract`, `hsexport`), Python (`terrio.hyperspectral`) and
+      JavaScript/WebAssembly (`openHyperspectral`).
+
 ## City models (#462)
 
 Use the existing flat vector model and the published schemas as the conformance

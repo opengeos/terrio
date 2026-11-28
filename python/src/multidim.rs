@@ -22,6 +22,12 @@ fn json<'py>(py: Python<'py>, value: &impl serde::Serialize) -> PyResult<Bound<'
 pub struct PyMdDataset {
     inner: multidim::Dataset,
 }
+impl PyMdDataset {
+    /// Wraps an already-opened or constructed native multidimensional dataset.
+    pub(crate) fn from_inner(inner: multidim::Dataset) -> Self {
+        Self { inner }
+    }
+}
 #[pymethods]
 impl PyMdDataset {
     /// Reads every numeric array and coordinate; unsupported arrays fail explicitly.

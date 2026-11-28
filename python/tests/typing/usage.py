@@ -434,6 +434,20 @@ def rpf_metadata_api(
     return toc, report
 
 
+def hyperspectral_api(tmp: Path) -> None:
+    """Exercises `SpectralCube` and `terrio.hyperspectral` typing."""
+    tif = tmp / "wyvern_dragonette-001_typed.tif"
+    arr = np.ones((23, 2, 2), dtype=np.float32)
+    terrio.Raster.from_array(arr, TRANSFORM, crs="EPSG:32610").write(str(tif))
+    sensor: str = terrio.detect_hyperspectral_sensor(tif)
+    cube: terrio.SpectralCube = terrio.open_hyperspectral(tif)
+    sub: terrio.SpectralCube = cube.select_wavelengths([500.0, 600.0], method="nearest")
+    data: NDArray[np.float32] = sub.read()
+    profile: dict[str, Any] = sub.extract_pixel(0, 0)
+    raster: terrio.Raster = sub.to_raster()
+    print(sensor, cube.shape, data.shape, len(profile["values"]), raster.count)
+
+
 def main() -> None:
     """Runs every example in a temporary directory."""
     with tempfile.TemporaryDirectory() as d:
