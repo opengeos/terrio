@@ -79,14 +79,20 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
     if parts.len() < 7 {
         return Err(Error::InvalidData(format!("hyperspectral(neon): malformed Map_Info '{map_info}'")));
     }
-    let x_min: f64 =
+    let ref_x: f64 =
+        parts[1].parse().map_err(|_| Error::InvalidData(format!("hyperspectral(neon): invalid refX in Map_Info '{map_info}'")))?;
+    let ref_y: f64 =
+        parts[2].parse().map_err(|_| Error::InvalidData(format!("hyperspectral(neon): invalid refY in Map_Info '{map_info}'")))?;
+    let x_tie: f64 =
         parts[3].parse().map_err(|_| Error::InvalidData(format!("hyperspectral(neon): invalid xMin in Map_Info '{map_info}'")))?;
-    let y_max: f64 =
+    let y_tie: f64 =
         parts[4].parse().map_err(|_| Error::InvalidData(format!("hyperspectral(neon): invalid yMax in Map_Info '{map_info}'")))?;
     let res_x: f64 =
         parts[5].parse().map_err(|_| Error::InvalidData(format!("hyperspectral(neon): invalid xRes in Map_Info '{map_info}'")))?;
     let res_y: f64 =
         parts[6].parse().map_err(|_| Error::InvalidData(format!("hyperspectral(neon): invalid yRes in Map_Info '{map_info}'")))?;
+    let x_min = x_tie - (ref_x - 1.0) * res_x;
+    let y_max = y_tie + (ref_y - 1.0) * res_y;
     let geo_transform = [x_min, res_x, 0.0, y_max, 0.0, -res_y];
 
     let scale_factor = attr_f64(&array.info.attributes, &["Scale_Factor", "scale_factor"]).unwrap_or(10_000.0);

@@ -138,13 +138,8 @@ pub(crate) fn detect_sensor(path: &str) -> Result<Sensor> {
     if let Some(sensor) = detect_from_filename(path) {
         return Ok(sensor);
     }
-    // Check EnMAP companion XML next to a GeoTIFF.
-    if let Some(parent) = p.parent()
-        && enmap::find_metadata_xml(parent).is_some()
-    {
-        return Ok(Sensor::Enmap);
-    }
-    // Fall back to inspecting raster band count / metadata (DESIS 235 bands, Wyvern Band_<nm>).
+    // Inspect raster band names / counts (Wyvern Band_<nm>, DESIS 235 bands, Wyvern 23/31 bands)
+    // before falling back to a companion EnMAP *METADATA.xml check.
     if let Ok(lazy) = crate::LazyRaster::open(path) {
         let meta = lazy.metadata();
         if meta.iter().any(|(k, v)| k.starts_with("band_") && k.ends_with("_name") && v.starts_with("Band_")) {
@@ -156,6 +151,11 @@ pub(crate) fn detect_sensor(path: &str) -> Result<Sensor> {
         if matches!(lazy.band_count(), 23 | 31) {
             return Ok(Sensor::Wyvern);
         }
+    }
+    if let Some(parent) = p.parent()
+        && enmap::find_enmap_metadata_xml(parent).is_some()
+    {
+        return Ok(Sensor::Enmap);
     }
     Err(Error::InvalidData(format!(
         "hyperspectral: could not auto-detect sensor for '{}'; specify OpenOptions::sensor explicitly",
@@ -1033,5 +1033,90 @@ mod tests {
         // Query (80.0, 0.0): pixel 0 is 0.1 deg N; pixel 1 is 0.2 deg E -> 0.2 * cos(80 deg) ~= 0.035 deg!
         let hi_prof = hi_cube.extract_point(80.0, 0.0).unwrap();
         assert_eq!((hi_prof.row, hi_prof.col), (0, 1));
+    }
+
+    #[test]
+    fn avoids_fake_wavelengths_and_unrelated_metadata_xml_and_offsets_neon_tie_point() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Unrelated *METADATA.xml next to a 23-band GeoTIFF must NOT misdetect as EnMAP.
+        std::fs::write(dir.path().join("OTHER_METADATA.xml"), "<other><note>not enmap</note></other>").unwrap();
+        let tif = dir.path().join("scene_23band.tif");
+        let r = crate::drivers::common::make_raster(
+            1,
+            1,
+            23,
+            RasterData::F32(vec![0.5; 23]),
+            [0.0, 1.0, 0.0, 1.0, 0.0, -1.0],
+            CrsInfo::from_epsg(4326),
+            None,
+        )
+        .unwrap();
+        crate::write_raster_dataset(
+            &crate::RasterDataset::with_driver(r, crate::formats::RasterDriver::GTiff, false),
+            tif.to_str().unwrap(),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(detect_sensor(tif.to_str().unwrap()).unwrap(), Sensor::Wyvern);
+
+        // 2. Missing wavelengths stay empty instead of fabricating 1..=N nm.
+        let raw_no_wl = hdf5_write::encode(&H5File {
+            datasets: vec![H5Ds {
+                name: "HDFEOS/SWATHS/HYP/Data Fields/toa_radiance".into(),
+                dtype: H5Type::Float { size: 4 },
+                shape: Some(vec![3, 1, 1]),
+                max_shape: None,
+                data: f32_bytes(&[1.0, 2.0, 3.0]),
+                fill: vec![0; 4],
+                storage: Default::default(),
+                attrs: vec![],
+            }],
+            ..Default::default()
+        });
+        let tan = open_bytes(raw_no_wl, "tanager_no_wl.h5", &OpenOptions::default()).unwrap();
+        assert!(tan.wavelengths_nm().is_empty());
+        assert!(matches!(tan.select_wavelengths(&[550.0], WavelengthMethod::Nearest), Err(Error::InvalidData(_))));
+        assert!(matches!(tan.select_wavelength_range(400.0, 700.0), Err(Error::InvalidData(_))));
+
+        // 3. NEON Map_Info tie point (2.0, 3.0) shifts origin by (-1*res_x, +2*res_y).
+        let map_info = b"UTM, 2.0, 3.0, 368010.0, 4305980.0, 10.0, 10.0, 18, North, WGS-84\0";
+        let raw_neon = hdf5_write::encode(&H5File {
+            datasets: vec![
+                H5Ds {
+                    name: "SERC/Reflectance/Reflectance_Data".into(),
+                    dtype: H5Type::Int { size: 2, signed: true },
+                    shape: Some(vec![1, 1, 1]),
+                    max_shape: None,
+                    data: i16_bytes(&[1000]),
+                    fill: (-9999i16).to_le_bytes().to_vec(),
+                    storage: Default::default(),
+                    attrs: vec![Attr::numbers("Scale_Factor", H5Type::Float { size: 8 }, 1, f64_bytes(&[10000.0]))],
+                },
+                H5Ds {
+                    name: "SERC/Reflectance/Metadata/Spectral_Data/Wavelength".into(),
+                    dtype: H5Type::Float { size: 8 },
+                    shape: Some(vec![1]),
+                    max_shape: None,
+                    data: f64_bytes(&[500.0]),
+                    fill: vec![0; 8],
+                    storage: Default::default(),
+                    attrs: vec![],
+                },
+                H5Ds {
+                    name: "SERC/Reflectance/Metadata/Coordinate_System/Map_Info".into(),
+                    dtype: H5Type::Str { len: map_info.len() as u32 },
+                    shape: None,
+                    max_shape: None,
+                    data: map_info.to_vec(),
+                    fill: vec![0; map_info.len()],
+                    storage: Default::default(),
+                    attrs: vec![],
+                },
+            ],
+            ..Default::default()
+        });
+        let neon = open_bytes(raw_neon, "NEON_tie.h5", &OpenOptions::default()).unwrap();
+        assert_eq!(neon.geo_transform(), Some([368000.0, 10.0, 0.0, 4306000.0, 0.0, -10.0]));
     }
 }

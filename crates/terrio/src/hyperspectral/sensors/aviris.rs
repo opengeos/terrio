@@ -83,7 +83,7 @@ fn open_raster_meta(
     {
         ensure_nm(&vals, None).into_iter().map(round2).collect()
     } else {
-        (1..=n_bands).map(|i| i as f64).collect()
+        Vec::new()
     };
 
     let fwhm_nm = super::validate_fwhm("aviris", options.fwhm.as_deref(), n_bands)?
@@ -166,8 +166,8 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
         match wl_arr {
             Some(a) => ensure_nm(&read_array_f64(&a)?, attr_str(&a.info.attributes, &["units"])).into_iter().map(round2).collect(),
             None => {
-                wavelength_source = "index";
-                (1..=n_bands).map(|i| i as f64).collect()
+                wavelength_source = "none";
+                Vec::new()
             }
         }
     };

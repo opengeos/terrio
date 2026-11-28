@@ -97,6 +97,8 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
         band_indices: (0..n_bands).collect(),
         georef: Georeferencing::Grid { crs, geo_transform },
         orthorectified: false,
+        // Matches HyperCoast (prisma.py), which masks scaled reflectance == -9999.0 rather than
+        // raw uint16 == 0 (so dark valid pixels when L2ScaleMin == 0 are preserved).
         nodata: Some(-9999.0),
         attributes: root_attrs.clone(),
         source: CubeSource::Prisma { vnir, swir, vnir_min, vnir_max, swir_min, swir_max, fill_value: -9999.0, band_map, window: None },

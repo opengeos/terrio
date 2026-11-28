@@ -84,7 +84,7 @@ fn open_raster_meta(
     } else if n_bands == WYVERN_DRAGONETTE3_WAVELENGTHS_NM.len() {
         WYVERN_DRAGONETTE3_WAVELENGTHS_NM.to_vec()
     } else {
-        (1..=n_bands).map(|i| i as f64).collect()
+        Vec::new()
     };
 
     let fwhm_nm = super::validate_fwhm("wyvern", options.fwhm.as_deref(), n_bands)?;

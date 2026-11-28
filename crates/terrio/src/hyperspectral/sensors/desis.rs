@@ -67,8 +67,8 @@ fn open_raster_meta(
     } else if n_bands == DESIS_WAVELENGTHS_NM.len() {
         DESIS_WAVELENGTHS_NM.to_vec()
     } else {
-        wavelength_source = "index";
-        (1..=n_bands).map(|i| i as f64).collect()
+        wavelength_source = "none";
+        Vec::new()
     };
 
     if let Some(ref f) = options.fwhm

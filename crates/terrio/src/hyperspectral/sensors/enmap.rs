@@ -41,14 +41,16 @@ pub(crate) fn find_metadata_xml_for(scene_path: &Path) -> Option<PathBuf> {
     if matches.len() == 1 { matches.into_iter().next() } else { None }
 }
 
-/// Finds a sibling `*METADATA.xml` or `*METADATA.XML` file in `dir`.
-pub(crate) fn find_metadata_xml(dir: &Path) -> Option<PathBuf> {
+/// Finds a sibling `*METADATA.xml` or `*METADATA.XML` file in `dir` that actually contains
+/// EnMAP `<wavelengthCenterOfBand>` metadata.
+pub(crate) fn find_enmap_metadata_xml(dir: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut matches: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
             p.is_file()
                 && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("METADATA.xml") || n.ends_with("METADATA.XML"))
+                && std::fs::read_to_string(p).is_ok_and(|txt| txt.contains("<wavelengthCenterOfBand>"))
         })
         .collect();
     matches.sort();
@@ -142,8 +144,6 @@ fn open_raster_meta(
     path: Option<&str>,
     options: &OpenOptions,
 ) -> Result<SpectralCube> {
-    let nodata = nodata.or(Some(0.0));
-
     let mut xml_fwhm: Option<Vec<f64>> = None;
     let wavelengths_nm = if let Some(ref wl) = options.wavelengths {
         if wl.len() != n_bands {

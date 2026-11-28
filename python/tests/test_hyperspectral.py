@@ -532,4 +532,6 @@ def test_hypercoast_notebook_sample_urls(
         assert ds[cube.variable].ndim == 2
     else:
         assert ds[cube.variable].ndim == 3
-        assert len(ds.coords["wavelength"]) == expected_shape[0]
+        assert ds.sizes["wavelength"] == expected_shape[0]
+        if cube.wavelengths_nm:
+            assert len(ds.coords["wavelength"]) == expected_shape[0]

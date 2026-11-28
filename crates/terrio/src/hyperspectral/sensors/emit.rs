@@ -46,8 +46,8 @@ pub(crate) fn open_multidim(md: multidim::Dataset, source_name: &str, options: &
         let vals = read_array_f64(&w_arr)?;
         crate::hyperspectral::tables::ensure_nm(&vals, attr_str(&w_arr.info.attributes, &["units"]))
     } else {
-        wavelength_source = "index";
-        (0..n_bands).map(|i| (i + 1) as f64).collect()
+        wavelength_source = "none";
+        Vec::new()
     };
 
     let fwhm_nm = if let Some(ref f) = options.fwhm {

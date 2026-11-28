@@ -543,6 +543,9 @@ impl SpectralCube {
 
     /// Lazily selects all bands whose center wavelength lies in `[min_nm, max_nm]`.
     pub fn select_wavelength_range(&self, min_nm: f64, max_nm: f64) -> Result<Self> {
+        if self.wavelengths_nm.is_empty() {
+            return Err(Error::InvalidData("hyperspectral: cube has no wavelengths".into()));
+        }
         let (lo, hi) = (min_nm.min(max_nm), min_nm.max(max_nm));
         let indices: Vec<usize> =
             self.wavelengths_nm.iter().enumerate().filter_map(|(i, &w)| (w.is_finite() && w >= lo && w <= hi).then_some(i)).collect();
@@ -974,7 +977,17 @@ impl SpectralCube {
     fn read_single_pixel(&self, row: usize, col: usize) -> Result<Vec<f32>> {
         match &self.source {
             CubeSource::Multidim {
-                array, band_axis, row_axis, col_axis, scale, offset, fill_value, valid_raw_range, glt, window, ..
+                array,
+                band_axis: _,
+                row_axis,
+                col_axis,
+                scale,
+                offset,
+                fill_value,
+                valid_raw_range,
+                glt,
+                window,
+                ..
             } => {
                 let (src_r, src_c) = if let Some(glt) = glt {
                     match glt.lookup(row, col) {
@@ -995,7 +1008,6 @@ impl SpectralCube {
                     let v = raw.get(b).copied().unwrap_or(f64::NAN);
                     out.push(scale_and_mask(v, *scale, *offset, *fill_value, *valid_raw_range));
                 }
-                let _ = band_axis;
                 Ok(out)
             }
             CubeSource::Prisma { vnir, swir, vnir_min, vnir_max, swir_min, swir_max, fill_value, band_map, window } => {
@@ -1082,15 +1094,18 @@ impl SpectralCube {
                     }
                 } else if !src_bands.is_empty() {
                     // 2-D lazy variable (such as PACE BGC `chlor_a`): slice (row, col) directly.
+                    if src_bands != [0] {
+                        return Err(Error::InvalidArgument(format!(
+                            "hyperspectral: 2-D variable '{}' only supports band [0], got {src_bands:?}",
+                            self.variable
+                        )));
+                    }
                     let perm = [*row_axis, *col_axis];
                     let view =
                         array.view().slice_axis(*row_axis, r_off, r_len, 1)?.slice_axis(*col_axis, c_off, c_len, 1)?.transpose(&perm)?;
                     let vals = buffer_to_f64(&view.read()?)?;
-                    for (out_b, _) in src_bands.iter().enumerate() {
-                        let dst_slice = &mut raw_bands[out_b * src_plane..(out_b + 1) * src_plane];
-                        for (dst, &v) in dst_slice.iter_mut().zip(&vals) {
-                            *dst = scale_and_mask(v, *scale, *offset, *fill_value, *valid_raw_range);
-                        }
+                    for (dst, &v) in raw_bands[..src_plane].iter_mut().zip(&vals) {
+                        *dst = scale_and_mask(v, *scale, *offset, *fill_value, *valid_raw_range);
                     }
                 }
 

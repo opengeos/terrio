@@ -143,7 +143,7 @@ pub(crate) fn open_multidim(md: multidim::Dataset, source_path: Option<&str>, op
     // Wavelengths & FWHM precedence: options -> HDF5 dataset/attrs -> STAC eo:bands -> fallback indices.
     let (mut wl_nm, mut fwhm_nm) = read_wavelengths_from_hdf5(&md, &array, hdfeos_root, n_bands);
 
-    let mut wavelength_source = if wl_nm.is_some() { "hdf5" } else { "index" };
+    let mut wavelength_source = if wl_nm.is_some() { "hdf5" } else { "none" };
     if let Some(ref wl) = options.wavelengths {
         if wl.len() != n_bands {
             return Err(Error::InvalidArgument(format!(
@@ -193,7 +193,7 @@ pub(crate) fn open_multidim(md: multidim::Dataset, source_path: Option<&str>, op
         }
     }
 
-    let wavelengths_nm = wl_nm.unwrap_or_else(|| (0..n_bands).map(|i| i as f64).collect());
+    let wavelengths_nm = wl_nm.unwrap_or_default();
     let scale = attr_f64(&array.info.attributes, &["scale_factor"]).unwrap_or(1.0);
     let offset = attr_f64(&array.info.attributes, &["add_offset"]).unwrap_or(0.0);
     let fill_value = attr_f64(&array.info.attributes, &["_FillValue", "FillValue", "missing_value"]).or(Some(-9999.0));
