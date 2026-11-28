@@ -64,19 +64,26 @@ pub(crate) fn detect_from_multidim(ds: &multidim::Dataset, filename: &str) -> Re
     if let Some(sensor) = detect_from_filename(filename) {
         return Ok(sensor);
     }
-    // Check root attributes for hints (EMIT, PACE, AVIRIS, PRISMA, Tanager).
-    let attrs_text = ds.root.attributes.to_string().to_ascii_lowercase();
-    if attrs_text.contains("emit") {
-        return Ok(Sensor::Emit);
-    }
-    if attrs_text.contains("pace") || attrs_text.contains("oci") {
-        return Ok(Sensor::Pace);
-    }
-    if attrs_text.contains("aviris") {
-        return Ok(Sensor::Aviris);
-    }
-    if attrs_text.contains("tanager") {
-        return Ok(Sensor::Tanager);
+    // Check root attribute string values for whole-token sensor names (avoiding substring
+    // false positives such as "space" matching "pace" or "associated" matching "oci").
+    if let Some(map) = ds.root.attributes.as_object() {
+        let has_token = |needle: &str| {
+            map.values().any(|v| {
+                v.as_str().is_some_and(|s| s.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| tok.eq_ignore_ascii_case(needle)))
+            })
+        };
+        if has_token("emit") {
+            return Ok(Sensor::Emit);
+        }
+        if has_token("pace") || has_token("oci") {
+            return Ok(Sensor::Pace);
+        }
+        if has_token("aviris") {
+            return Ok(Sensor::Aviris);
+        }
+        if has_token("tanager") {
+            return Ok(Sensor::Tanager);
+        }
     }
     Err(Error::InvalidData(format!(
         "hyperspectral: could not auto-detect sensor for '{}'; specify OpenOptions::sensor explicitly",
@@ -138,17 +145,12 @@ pub(crate) fn detect_sensor(path: &str) -> Result<Sensor> {
     if let Some(sensor) = detect_from_filename(path) {
         return Ok(sensor);
     }
-    // Inspect raster band names / counts (Wyvern Band_<nm>, DESIS 235 bands, Wyvern 23/31 bands)
-    // before falling back to a companion EnMAP *METADATA.xml check.
+    // Inspect raster metadata for explicit sensor-specific band names (Wyvern Band_<nm>)
+    // before falling back to a companion EnMAP *METADATA.xml check. Avoid guessing from
+    // bare band count alone so arbitrary 23/31/235-band GeoTIFFs are not mislabeled.
     if let Ok(lazy) = crate::LazyRaster::open(path) {
         let meta = lazy.metadata();
         if meta.iter().any(|(k, v)| k.starts_with("band_") && k.ends_with("_name") && v.starts_with("Band_")) {
-            return Ok(Sensor::Wyvern);
-        }
-        if lazy.band_count() == super::tables::DESIS_WAVELENGTHS_NM.len() {
-            return Ok(Sensor::Desis);
-        }
-        if matches!(lazy.band_count(), 23 | 31) {
             return Ok(Sensor::Wyvern);
         }
     }
@@ -1045,7 +1047,7 @@ mod tests {
     fn avoids_fake_wavelengths_and_unrelated_metadata_xml_and_offsets_neon_tie_point() {
         let dir = tempfile::tempdir().unwrap();
 
-        // 1. Unrelated *METADATA.xml next to a 23-band GeoTIFF must NOT misdetect as EnMAP.
+        // 1. Unrelated *METADATA.xml next to a plain 23-band GeoTIFF must NOT misdetect as EnMAP or Wyvern.
         std::fs::write(dir.path().join("OTHER_METADATA.xml"), "<other><note>not enmap</note></other>").unwrap();
         let tif = dir.path().join("scene_23band.tif");
         let r = crate::drivers::common::make_raster(
@@ -1064,7 +1066,7 @@ mod tests {
             &Default::default(),
         )
         .unwrap();
-        assert_eq!(detect_sensor(tif.to_str().unwrap()).unwrap(), Sensor::Wyvern);
+        assert!(matches!(detect_sensor(tif.to_str().unwrap()), Err(Error::InvalidData(_))));
 
         // 2. Missing wavelengths stay empty instead of fabricating 1..=N nm.
         let raw_no_wl = hdf5_write::encode(&H5File {

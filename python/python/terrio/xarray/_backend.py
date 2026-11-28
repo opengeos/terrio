@@ -122,8 +122,10 @@ class TerrioBackendEntrypoint(BackendEntrypoint):
                 if drop_variables is not None:
                     ds = ds.drop_vars(drop_variables, errors="ignore")
                 return ds
-            except (terrio.UnsupportedError, terrio.InvalidDataError):
-                pass
+            except (terrio.UnsupportedError, terrio.InvalidDataError) as exc:
+                raise RioXarrayError(
+                    f"Cannot open group {group!r}: source is not a multidimensional dataset ({exc})"
+                ) from exc
         rds = open_rasterio(
             filename_or_obj,
             parse_coordinates=parse_coordinates,

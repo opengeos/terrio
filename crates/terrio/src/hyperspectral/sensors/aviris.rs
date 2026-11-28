@@ -109,8 +109,10 @@ fn open_raster_meta(
 
 /// Opens an AVIRIS-3/5 orthocorrected NetCDF-4 file lazily (local or remote HTTP/S3).
 pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Result<SpectralCube> {
-    let group_name = options.group.as_deref().unwrap_or("reflectance");
-    let group = md.group(group_name).unwrap_or(&md.root);
+    let group = match options.group.as_deref() {
+        Some(req) => md.group(req).ok_or_else(|| Error::InvalidArgument(format!("hyperspectral(aviris): group '{req}' not found")))?,
+        None => md.group("reflectance").unwrap_or(&md.root),
+    };
     let array = if let Some(var) = options.variable.as_deref() {
         group
             .arrays
