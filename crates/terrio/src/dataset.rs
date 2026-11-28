@@ -73,6 +73,13 @@ pub struct RasterDataset {
 /// domain and its items (see [`RasterDataset::metadata_domains`]).
 pub type MetadataDomain = (Option<usize>, String, Vec<(String, String)>);
 
+/// Whether samples of `data_type` can be stored packed narrower than the type and report `NBITS`
+/// (GDAL 3.13.3): the unsigned Byte, UInt16 and UInt32 containers, the ones the GeoTIFF writer's
+/// `NBITS` supports too, so reading and writing agree (a UInt64 container never reports NBITS).
+pub(crate) fn nbits_capable(data_type: wbraster::DataType) -> bool {
+    matches!(data_type, wbraster::DataType::U8 | wbraster::DataType::U16 | wbraster::DataType::U32)
+}
+
 /// Select and renumber per-band packing metadata without retaining unrelated source domains.
 pub(crate) fn selected_nbits(domains: &[MetadataDomain], bands: &[usize]) -> Vec<MetadataDomain> {
     bands
@@ -177,10 +184,7 @@ impl RasterDataset {
             }
         }
         self.metadata_domains.retain(|(band, domain, items)| !(band.is_some() && domain == "IMAGE_STRUCTURE" && items.is_empty()));
-        if matches!(self.raster.data_type, wbraster::DataType::U8 | wbraster::DataType::U16 | wbraster::DataType::U32)
-            && bits > 0
-            && usize::from(bits) < self.raster.data_type.size_bytes() * 8
-        {
+        if nbits_capable(self.raster.data_type) && bits > 0 && usize::from(bits) < self.raster.data_type.size_bytes() * 8 {
             for band in 0..self.raster.bands {
                 let item = ("NBITS".into(), bits.to_string());
                 if let Some((_, _, items)) =
@@ -325,11 +329,14 @@ pub struct VectorDataset {
     pub style_table: Vec<(String, String)>,
     /// The OGR types of the fields that hold lists, by layer name, then field name: GeoJSON and
     /// GeoJSONSeq properties that GDAL's GeoJSON reader types `IntegerList`, `Integer64List`,
-    /// `RealList`, `StringList` or `IntegerList` of the `Boolean` subtype. Their values are JSON
-    /// arrays of that type ([`wbvector::FieldType::Json`] text, null for a null list): 32-bit or
-    /// 64-bit integers, booleans, reals or strings, converted as GDAL converts them (a scalar
-    /// to a list of one, a null element to 0). Other fields of JSON text, and the lists of other
-    /// formats, are not listed. Read a field's type with [`Self::ogr_type`].
+    /// `RealList`, `StringList` or `IntegerList` of the `Boolean` subtype, and GML properties
+    /// that GDAL's GML reader types so (declared with `maxOccurs` other than 1 in the `.xsd`, or
+    /// repeated in a feature without one). Their values are JSON arrays of that type
+    /// ([`wbvector::FieldType::Json`] text, null for a null list): 32-bit or 64-bit integers,
+    /// booleans, reals or strings, converted as GDAL converts them (a GeoJSON scalar to a list of
+    /// one, a null element to 0; GML text as C's `atoi`, `atoll` and `CPLAtof` read it). Other
+    /// fields of JSON text, and the lists of other formats, are not listed. Read a field's type
+    /// with [`Self::ogr_type`].
     pub list_types: BTreeMap<String, BTreeMap<String, OgrType>>,
 }
 
@@ -346,7 +353,7 @@ impl VectorDataset {
         typed_field(self.list_types.get(&layer.name), layer, i)
     }
 
-    /// Records the list fields of the GeoJSON layers an open read (see
+    /// Records the list fields of the GeoJSON and GML layers an open read (see
     /// [`crate::drivers::vector::geojson::with_list_types`]): by name, or the one layer read
     /// when the dataset renamed it. A field of layers sharing a name keeps a type only when they
     /// agree on it.
@@ -1233,7 +1240,7 @@ pub(crate) fn gdal_fallback<T>(path: &str, result: Result<T>, gdal: impl FnOnce(
         return Err(e);
     }
     let retry = match &e {
-        Error::InvalidArgument(_) | Error::Http(_) => false,
+        Error::InvalidArgument(_) | Error::Http(_) | Error::Tls(_) => false,
         error if crate::drivers::vector::geojson::is_crs_refusal(error) => false,
         Error::InvalidData(message) if message.ends_with(crate::drivers::vector::kml::AMBIGUOUS_KMZ) => false,
         Error::InvalidData(message) if message.ends_with(vfs::AMBIGUOUS_ZIP) => false,
@@ -1241,6 +1248,7 @@ pub(crate) fn gdal_fallback<T>(path: &str, result: Result<T>, gdal: impl FnOnce(
         e if e.is_resource_refusal() => false,
         // A missing file, unless the path is one of GDAL's dataset names (`HDF5:"f.h5"://x`).
         Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => vfs::is_gdal_name(path),
+        Error::Io(io) if crate::error::is_http_io(io) => false,
         error if crate::drivers::vector::is_document_error(error) => false,
         // VFS uses the same leading words for archives containing only unsupported formats.
         // Those remain eligible for GDAL (for example a zipped File Geodatabase).
@@ -1266,6 +1274,16 @@ pub(crate) fn gdal_fallback<T>(path: &str, result: Result<T>, gdal: impl FnOnce(
 
 #[cfg(all(test, feature = "gdal"))]
 mod fallback_tests {
+    #[test]
+    fn wrapped_http_and_tls_refusals_do_not_reopen_through_gdal() {
+        for cause in [super::Error::Http("network refused".into()), super::Error::Tls("certificate refused".into())] {
+            let result: super::Result<()> = super::gdal_fallback("input.tif", Err(std::io::Error::other(cause).into()), |_| {
+                panic!("wrapped transport refusal retried through GDAL")
+            });
+            assert!(matches!(result, Err(super::Error::Io(_))));
+        }
+    }
+
     use super::*;
 
     #[cfg(remote)]
