@@ -7408,21 +7408,19 @@ mod tests {
         let url = format!("https://{}/data", listener.local_addr().unwrap());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
+                let Ok(stream) = stream else { continue };
                 let config = config.clone();
                 let body = body.clone();
                 std::thread::spawn(move || {
-                    let mut conn = rustls::ServerConnection::new(config).unwrap();
-                    while conn.is_handshaking() {
-                        if conn.complete_io(&mut stream).is_err() {
-                            return;
-                        }
-                    }
+                    let conn = rustls::ServerConnection::new(config).unwrap();
+                    let mut stream = rustls::StreamOwned::new(conn, stream);
                     let mut request = Vec::new();
                     let mut chunk = [0u8; 4096];
                     loop {
-                        match conn.reader().read(&mut chunk) {
-                            Ok(0) | Err(_) => break,
+                        // Drive TLS I/O until the HTTP request arrives, rather than treating an
+                        // empty plaintext buffer after the handshake as the end of the request.
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
                             Ok(n) => {
                                 request.extend_from_slice(&chunk[..n]);
                                 if request.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -7432,9 +7430,11 @@ mod tests {
                         }
                     }
                     let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                    let _ = conn.writer().write_all(head.as_bytes());
-                    let _ = conn.writer().write_all(&body);
-                    let _ = conn.complete_io(&mut stream);
+                    if stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(&body)).is_err() {
+                        return;
+                    }
+                    stream.conn.send_close_notify();
+                    let _ = stream.flush();
                 });
             }
         });
@@ -7503,14 +7503,17 @@ mod tests {
     }
 
     #[test]
-    fn from_env_ignores_overflowing_finite_timeouts() {
+    fn from_env_respects_platform_timeout_limits() {
         struct PopScope;
         impl Drop for PopScope {
             fn drop(&mut self) {
                 crate::config::pop_scope();
             }
         }
-        for value in ["1e30", "1e19"] {
+        // Windows can represent deadlines that overflow Instant on Unix platforms.
+        let large = Duration::from_secs(10_000_000_000_000_000_000);
+        let large_timeout = Instant::now().checked_add(large).map(|_| large);
+        for (value, expected) in [("1e30", None), ("1e19", large_timeout)] {
             crate::config::push_scope(std::collections::HashMap::from([
                 ("TERRIO_HTTP_TIMEOUT".into(), Some(value.into())),
                 ("TERRIO_HTTP_CONNECTTIMEOUT".into(), Some(value.into())),
@@ -7519,9 +7522,9 @@ mod tests {
             let _guard = PopScope;
             let opts = HttpOptions::from_env();
             let def = HttpOptions::default();
-            assert_eq!(opts.timeout, None, "{value}");
-            assert_eq!(opts.connect_timeout, def.connect_timeout, "{value}");
-            assert_eq!(opts.retry_delay, def.retry_delay, "{value}");
+            assert_eq!(opts.timeout, expected, "{value}");
+            assert_eq!(opts.connect_timeout, expected.unwrap_or(def.connect_timeout), "{value}");
+            assert_eq!(opts.retry_delay, expected.unwrap_or(def.retry_delay), "{value}");
         }
     }
 
