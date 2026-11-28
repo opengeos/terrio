@@ -56,6 +56,12 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
     } else if let Ok(w_arr) = md.array("/sensor_band_parameters/wavelength_3d").or_else(|_| md.array("/sensor_band_parameters/wavelength"))
     {
         let vals = read_array_f64(&w_arr)?;
+        if vals.len() != n_bands {
+            return Err(Error::InvalidData(format!(
+                "hyperspectral(pace): wavelengths has {} entries for a {n_bands}-band cube",
+                vals.len()
+            )));
+        }
         crate::hyperspectral::tables::ensure_nm(&vals, attr_str(&w_arr.info.attributes, &["units"]))
     } else {
         wavelength_source = "none";

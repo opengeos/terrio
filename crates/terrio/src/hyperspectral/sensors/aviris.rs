@@ -164,7 +164,16 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
     } else {
         let wl_arr = find_coord(&md, group, &["wavelength", "wavelengths"]);
         match wl_arr {
-            Some(a) => ensure_nm(&read_array_f64(&a)?, attr_str(&a.info.attributes, &["units"])).into_iter().map(round2).collect(),
+            Some(a) => {
+                let vals = read_array_f64(&a)?;
+                if vals.len() != n_bands {
+                    return Err(Error::InvalidData(format!(
+                        "hyperspectral(aviris): wavelengths has {} entries for a {n_bands}-band cube",
+                        vals.len()
+                    )));
+                }
+                ensure_nm(&vals, attr_str(&a.info.attributes, &["units"])).into_iter().map(round2).collect()
+            }
             None => {
                 wavelength_source = "none";
                 Vec::new()

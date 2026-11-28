@@ -172,7 +172,7 @@ pub(crate) fn open(path: &str, options: &OpenOptions) -> Result<SpectralCube> {
             Some(s) => s,
             None => detect_from_multidim(&md, path)?,
         };
-        return open_multidim_sensor(md, path, sensor, options);
+        return open_multidim_sensor(md, path, Some(path), sensor, options);
     }
     let sensor = match options.sensor {
         Some(s) => s,
@@ -185,7 +185,7 @@ pub(crate) fn open(path: &str, options: &OpenOptions) -> Result<SpectralCube> {
         Sensor::Wyvern => wyvern::open_path(path, options),
         Sensor::Emit | Sensor::Pace | Sensor::Neon | Sensor::Prisma | Sensor::Tanager => {
             let md = multidim::open(path)?;
-            open_multidim_sensor(md, path, sensor, options)
+            open_multidim_sensor(md, path, Some(path), sensor, options)
         }
     }
 }
@@ -197,7 +197,7 @@ pub(crate) fn open_bytes(bytes: Vec<u8>, filename: &str, options: &OpenOptions) 
             Some(s) => s,
             None => detect_from_multidim(&md, filename)?,
         };
-        return open_multidim_sensor(md, filename, sensor, options);
+        return open_multidim_sensor(md, filename, None, sensor, options);
     }
     let sensor = options
         .sensor
@@ -213,13 +213,19 @@ pub(crate) fn open_bytes(bytes: Vec<u8>, filename: &str, options: &OpenOptions) 
     }
 }
 
-fn open_multidim_sensor(md: multidim::Dataset, source_name: &str, sensor: Sensor, options: &OpenOptions) -> Result<SpectralCube> {
+fn open_multidim_sensor(
+    md: multidim::Dataset,
+    source_name: &str,
+    disk_path: Option<&str>,
+    sensor: Sensor,
+    options: &OpenOptions,
+) -> Result<SpectralCube> {
     match sensor {
         Sensor::Emit => emit::open_multidim(md, source_name, options),
         Sensor::Pace => pace::open_multidim(md, options),
         Sensor::Neon => neon::open_multidim(md, options),
         Sensor::Prisma => prisma::open_multidim(md, options),
-        Sensor::Tanager => tanager::open_multidim(md, Some(source_name), options),
+        Sensor::Tanager => tanager::open_multidim(md, disk_path, options),
         Sensor::Aviris => aviris::open_multidim(md, options),
         other => Err(Error::InvalidArgument(format!("hyperspectral: sensor '{other}' is a raster format, not HDF5/NetCDF"))),
     }

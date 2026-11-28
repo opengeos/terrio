@@ -122,15 +122,30 @@ pub(crate) fn open_multidim(md: multidim::Dataset, source_path: Option<&str>, op
     }
     let data_var_name = product_var_name(product).unwrap_or("toa_radiance");
 
-    // HDFEOS SWATHS/GRIDS store cubes in (band, y, x) order; generic cubes pick the smallest axis.
+    // HDFEOS SWATHS/GRIDS store cubes in (band, y, x) order; generic cubes inspect dimension
+    // names first and fall back to the smallest axis with a warning when unnamed.
     let (band_axis, row_axis, col_axis) = if hdfeos_root.is_some() {
         (0, 1, 2)
     } else {
-        let min_ax = shape.iter().enumerate().min_by_key(|&(_, s)| *s).map_or(0, |(i, _)| i);
-        match min_ax {
-            0 => (0, 1, 2),
-            1 => (1, 0, 2),
-            _ => (2, 0, 1),
+        let dim_names: Vec<String> = array.info.dimensions.iter().map(|d| d.name.to_ascii_lowercase()).collect();
+        let named_band = dim_names.iter().position(|n| n.contains("wavelength") || n.contains("band"));
+        let named_row = dim_names.iter().position(|n| matches!(n.as_str(), "y" | "row" | "rows" | "lat" | "latitude" | "northing"));
+        let named_col = dim_names.iter().position(|n| matches!(n.as_str(), "x" | "col" | "cols" | "lon" | "longitude" | "easting"));
+        if let Some(b) = named_band {
+            let r = named_row.filter(|&i| i != b).unwrap_or_else(|| (0..3).find(|&i| i != b).unwrap_or(1));
+            let c = named_col.filter(|&i| i != b && i != r).unwrap_or_else(|| (0..3).find(|&i| i != b && i != r).unwrap_or(2));
+            (b, r, c)
+        } else {
+            let min_ax = shape.iter().enumerate().min_by_key(|&(_, s)| *s).map_or(0, |(i, _)| i);
+            crate::warnings::warn(format!(
+                "hyperspectral(tanager): non-HDFEOS cube '{}' has unnamed dimensions {shape:?}; assuming band axis {min_ax}",
+                array.info.path
+            ));
+            match min_ax {
+                0 => (0, 1, 2),
+                1 => (1, 0, 2),
+                _ => (2, 0, 1),
+            }
         }
     };
     let n_bands = shape[band_axis];
@@ -340,7 +355,13 @@ fn parse_stac_eo_bands(item: &Value, asset_key: &str, expected_bands: usize) -> 
             bands.len()
         )));
     }
-    let raw_wl: Vec<f64> = bands.iter().map(|b| b.get("center_wavelength").and_then(Value::as_f64).unwrap_or(f64::NAN)).collect();
+    let mut raw_wl = Vec::with_capacity(bands.len());
+    for (i, b) in bands.iter().enumerate() {
+        let Some(w) = b.get("center_wavelength").and_then(Value::as_f64).filter(|w| w.is_finite()) else {
+            return Err(Error::InvalidData(format!("hyperspectral(tanager): STAC eo:bands[{i}] is missing a finite center_wavelength")));
+        };
+        raw_wl.push(w);
+    }
     let wl_nm = ensure_nm(&raw_wl, None);
     let raw_fwhm: Vec<f64> = bands.iter().map(|b| b.get("full_width_half_max").and_then(Value::as_f64).unwrap_or(f64::NAN)).collect();
     let fwhm_nm = raw_fwhm.iter().any(|v| v.is_finite()).then(|| ensure_fwhm_nm(&raw_fwhm, None));

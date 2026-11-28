@@ -688,6 +688,9 @@ impl SpectralCube {
                 let dy = y - gt[3];
                 let cf = (gt[5] * dx - gt[2] * dy) / det;
                 let rf = (-gt[4] * dx + gt[1] * dy) / det;
+                if !cf.is_finite() || !rf.is_finite() {
+                    return Err(Error::InvalidArgument(format!("hyperspectral: point ({lat}, {lon}) projected to non-finite coordinates")));
+                }
                 let c = cf.floor() as isize;
                 let r = rf.floor() as isize;
                 if r < 0 || c < 0 || (r as usize) >= self.rows || (c as usize) >= self.cols {
