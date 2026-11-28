@@ -41,17 +41,37 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
         wl.clone()
     } else {
         let wl_arr = md.array(&format!("/{site_code}/Reflectance/Metadata/Spectral_Data/Wavelength"))?;
-        read_array_f64(&wl_arr)?.into_iter().map(round2).collect()
+        let vals: Vec<f64> = read_array_f64(&wl_arr)?.into_iter().map(round2).collect();
+        if vals.len() != n_bands {
+            return Err(Error::InvalidData(format!(
+                "hyperspectral(neon): Wavelength dataset has {} entries for a {n_bands}-band cube",
+                vals.len()
+            )));
+        }
+        vals
     };
 
     let fwhm_nm = if let Some(ref f) = options.fwhm {
+        if f.len() != n_bands {
+            return Err(Error::InvalidArgument(format!("hyperspectral(neon): supplied {} FWHM values for a {n_bands}-band cube", f.len())));
+        }
         Some(f.clone())
     } else {
-        md.array(&format!("/{site_code}/Reflectance/Metadata/Spectral_Data/FWHM")).ok().and_then(|a| read_array_f64(&a).ok())
+        md.array(&format!("/{site_code}/Reflectance/Metadata/Spectral_Data/FWHM"))
+            .ok()
+            .and_then(|a| read_array_f64(&a).ok())
+            .filter(|v| v.len() == n_bands)
     };
 
     let epsg_path = format!("/{site_code}/Reflectance/Metadata/Coordinate_System/EPSG Code");
-    let crs = md.read_string(&epsg_path).ok().and_then(|s| s.trim().parse::<u32>().ok()).map(CrsInfo::from_epsg).unwrap_or_default();
+    let wkt_path = format!("/{site_code}/Reflectance/Metadata/Coordinate_System/Coordinate_System_String");
+    let crs = md
+        .read_string(&epsg_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(CrsInfo::from_epsg)
+        .or_else(|| md.read_string(&wkt_path).ok().filter(|s| !s.trim().is_empty()).map(|w| super::crs_from_text(&w)))
+        .unwrap_or_default();
 
     let map_info_path = format!("/{site_code}/Reflectance/Metadata/Coordinate_System/Map_Info");
     let map_info = md.read_string(&map_info_path)?;
@@ -98,13 +118,13 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
         attributes: attrs,
         source: CubeSource::Multidim {
             array,
-            band_axis: 2,
+            band_axis: Some(2),
             row_axis: 0,
             col_axis: 1,
             scale: 1.0 / scale_factor,
             offset: 0.0,
             fill_value: ignore_val,
-            valid_raw_range: Some((0.0, 10_000.0)),
+            valid_raw_range: Some((0.0, scale_factor)),
             glt: None,
             elev: None,
             window: None,

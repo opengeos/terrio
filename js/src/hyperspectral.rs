@@ -104,7 +104,7 @@ impl JsSpectralCube {
     /// CRS label (`"EPSG:xxxx"` or WKT), when available.
     #[wasm_bindgen(getter)]
     pub fn crs(&self) -> Option<String> {
-        self.inner.info().crs
+        self.inner.crs_name()
     }
 
     /// GDAL affine geotransform `[x0, dx, rx, y0, ry, dy]`, for regular grid cubes.

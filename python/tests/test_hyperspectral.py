@@ -8,6 +8,7 @@ from __future__ import annotations
 import functools
 import http.server
 import json
+import os
 import threading
 from pathlib import Path
 
@@ -247,8 +248,12 @@ def test_pace_neon_prisma_tanager_parity(tmp_path: Path) -> None:
     assert np.isclose(ds_pace["Rrs"].values[0, 0, 1], 0.02)
 
     ds_chl = hs.read_pace(pace, variable="chlor_a")
-    assert ds_chl["chlor_a"].shape == (2, 2, 1)
-    assert np.isclose(ds_chl["chlor_a"].values[1, 1, 0], 4.5)
+    assert ds_chl["chlor_a"].shape == (2, 2)
+    assert "wavelength" not in ds_chl.coords
+    assert np.isclose(ds_chl["chlor_a"].values[1, 1], 4.5)
+    # Curvilinear swath cubes refuse direct GeoTIFF export rather than writing a bogus (0,0) grid.
+    with pytest.raises(terrio.UnsupportedError):
+        hs.read_pace(pace, as_xarray=False).to_raster()
 
     # NEON (HDF5 string datasets + scale/offset + valid raw range)
     neon = tmp_path / "NEON_D17_SOAP_DP3_reflectance.h5"
@@ -277,6 +282,8 @@ def test_pace_neon_prisma_tanager_parity(tmp_path: Path) -> None:
     assert ds_t.coords["wavelength"].values.tolist() == [450.0, 550.0]
     assert np.isnan(ds_t["toa_radiance"].values[1, 1, 0])
     assert np.isclose(ds_t["toa_radiance"].values[0, 1, 1], 6.0)
+    ds_t_sel = hs.read_tanager(tanager, wavelengths=[550.0])
+    assert ds_t_sel.coords["wavelength"].values.tolist() == [550.0]
 
 
 def test_aviris_enmap_desis_wyvern_and_remote_multidim_xarray(tmp_path: Path) -> None:
@@ -406,3 +413,81 @@ def test_aviris_enmap_desis_wyvern_and_remote_multidim_xarray(tmp_path: Path) ->
     finally:
         server.shutdown()
         server.server_close()
+
+
+HYPERCOAST_SAMPLE_URLS: list[tuple[str, str, dict[str, object], tuple[int, int, int]]] = [
+    (
+        "emit",
+        "https://github.com/opengeos/datasets/releases/download/netcdf/EMIT_L2A_RFL_001_20240404T161230_2409511_009.nc",
+        {},
+        (285, 1894, 2227),
+    ),
+    (
+        "pace",
+        "https://github.com/opengeos/datasets/releases/download/hypercoast/PACE_OCI.20240730T181157.L2.OC_AOP.V2_0.NRT.nc",
+        {},
+        (184, 1710, 1272),
+    ),
+    (
+        "pace",
+        "https://github.com/opengeos/datasets/releases/download/hypercoast/PACE_OCI.20240615T182549.L2.OC_BGC.V1_0_0.NRT.nc",
+        {"variable": "chlor_a"},
+        (1, 1710, 1272),
+    ),
+    (
+        "neon",
+        "https://github.com/opengeos/datasets/releases/download/hypercoast/NEON_D02_SERC_DP3_368000_4306000_reflectance.h5",
+        {},
+        (426, 1000, 1000),
+    ),
+    (
+        "tanager",
+        "https://storage.googleapis.com/open-cogs/planet-stac/release1-basic-radiance/20250514_193937_64_4001_basic_radiance.h5",
+        {},
+        (426, 680, 607),
+    ),
+    (
+        "desis",
+        "https://github.com/opengeos/datasets/releases/download/hypercoast/desis.tif",
+        {},
+        (235, 229, 332),
+    ),
+    (
+        "wyvern",
+        "https://github.com/opengeos/datasets/releases/download/hypercoast/wyvern_dragonette-001_20240608T144036_fa4c4f71.tif",
+        {},
+        (23, 1946, 2396),
+    ),
+]
+
+
+@pytest.mark.skipif(
+    os.environ.get("TERRIO_REAL_HYPERSPECTRAL_TESTS") != "1",
+    reason="Set TERRIO_REAL_HYPERSPECTRAL_TESTS=1 to run remote HyperCoast sample URL tests",
+)
+@pytest.mark.parametrize(
+    ("expected_sensor", "url", "kwargs", "expected_shape"), HYPERCOAST_SAMPLE_URLS
+)
+def test_hypercoast_notebook_sample_urls(
+    expected_sensor: str,
+    url: str,
+    kwargs: dict[str, object],
+    expected_shape: tuple[int, int, int],
+) -> None:
+    """Open real public HyperCoast notebook sample URLs lazily over HTTP range requests."""
+    terrio.reset_network_stats()
+    terrio.clear_http_cache()
+    cube = hs.open(url, **kwargs)
+    assert cube.sensor == expected_sensor
+    assert cube.shape == expected_shape
+
+    # Verify lazy single-pixel extraction and xarray conversion without full downloads.
+    prof = cube.extract_pixel(cube.rows // 2, cube.cols // 2)
+    assert len(prof["values"]) == expected_shape[0]
+    ds = hs.to_xarray(cube, include_elevation=False)
+    assert cube.variable in ds.data_vars
+    if expected_shape[0] == 1 and not cube.wavelengths_nm:
+        assert ds[cube.variable].ndim == 2
+    else:
+        assert ds[cube.variable].ndim == 3
+        assert len(ds.coords["wavelength"]) == expected_shape[0]

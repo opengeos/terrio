@@ -113,20 +113,26 @@ fn open_raster_meta(
 pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Result<SpectralCube> {
     let group_name = options.group.as_deref().unwrap_or("reflectance");
     let group = md.group(group_name).unwrap_or(&md.root);
-    let target_var = options.variable.as_deref().unwrap_or("reflectance");
-    let array = group
-        .arrays
-        .iter()
-        .find(|a| a.info.name.eq_ignore_ascii_case(target_var))
-        .or_else(|| {
-            group.arrays.iter().find(|a| {
+    let array = if let Some(var) = options.variable.as_deref() {
+        group
+            .arrays
+            .iter()
+            .find(|a| a.info.name.eq_ignore_ascii_case(var))
+            .or_else(|| md.root.arrays.iter().find(|a| a.info.name.eq_ignore_ascii_case(var)))
+            .cloned()
+            .ok_or_else(|| Error::InvalidArgument(format!("hyperspectral(aviris): variable '{var}' not found")))?
+    } else {
+        group
+            .arrays
+            .iter()
+            .find(|a| {
                 a.shape().len() == 3 && matches!(a.info.name.to_ascii_lowercase().as_str(), "reflectance" | "rfl" | "surface_reflectance")
             })
-        })
-        .or_else(|| group.arrays.iter().find(|a| a.shape().len() == 3))
-        .or_else(|| md.root.arrays.iter().find(|a| a.shape().len() == 3))
-        .cloned()
-        .ok_or_else(|| Error::InvalidData(format!("hyperspectral(aviris): could not find 3-D variable '{target_var}'")))?;
+            .or_else(|| group.arrays.iter().find(|a| a.shape().len() == 3))
+            .or_else(|| md.root.arrays.iter().find(|a| a.shape().len() == 3))
+            .cloned()
+            .ok_or_else(|| Error::InvalidData("hyperspectral(aviris): could not find a 3-D reflectance variable".into()))?
+    };
 
     let shape = array.shape();
     if shape.len() != 3 {
@@ -147,6 +153,7 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
     let cols = shape[col_axis];
     let n_bands = shape[band_axis];
 
+    let mut wavelength_source = "file";
     let wavelengths_nm = if let Some(ref wl) = options.wavelengths {
         if wl.len() != n_bands {
             return Err(Error::InvalidArgument(format!(
@@ -154,12 +161,16 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
                 wl.len()
             )));
         }
+        wavelength_source = "options";
         wl.clone()
     } else {
         let wl_arr = find_coord(&md, group, &["wavelength", "wavelengths"]);
         match wl_arr {
             Some(a) => ensure_nm(&read_array_f64(&a)?, attr_str(&a.info.attributes, &["units"])).into_iter().map(round2).collect(),
-            None => (1..=n_bands).map(|i| i as f64).collect(),
+            None => {
+                wavelength_source = "index";
+                (1..=n_bands).map(|i| i as f64).collect()
+            }
         }
     };
 
@@ -174,13 +185,17 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
         find_coord(&md, group, &["easting", "x", "projection_x_coordinate", "lon", "longitude"]),
         find_coord(&md, group, &["northing", "y", "projection_y_coordinate", "lat", "latitude"]),
     ) {
-        (Some(xa), Some(ya)) if xa.shape() == [cols] && ya.shape() == [rows] => {
+        (Some(xa), Some(ya)) if cols > 0 && rows > 0 && xa.shape() == [cols] && ya.shape() == [rows] => {
             let xs = read_array_f64(&xa)?;
             let ys = read_array_f64(&ya)?;
-            let dx = if xs.len() >= 2 { (xs[xs.len() - 1] - xs[0]) / ((xs.len() - 1) as f64) } else { 1.0 };
-            let dy = if ys.len() >= 2 { (ys[ys.len() - 1] - ys[0]) / ((ys.len() - 1) as f64) } else { -1.0 };
-            let gt = [xs[0] - 0.5 * dx, dx, 0.0, ys[0] - 0.5 * dy, 0.0, dy];
-            Georeferencing::Grid { crs, geo_transform: gt }
+            if !xs.is_empty() && !ys.is_empty() {
+                let dx = if xs.len() >= 2 { (xs[xs.len() - 1] - xs[0]) / ((xs.len() - 1) as f64) } else { 1.0 };
+                let dy = if ys.len() >= 2 { (ys[ys.len() - 1] - ys[0]) / ((ys.len() - 1) as f64) } else { -1.0 };
+                let gt = [xs[0] - 0.5 * dx, dx, 0.0, ys[0] - 0.5 * dy, 0.0, dy];
+                Georeferencing::Grid { crs, geo_transform: gt }
+            } else {
+                Georeferencing::None
+            }
         }
         _ => Georeferencing::None,
     };
@@ -188,6 +203,11 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
     let scale = attr_f64(&array.info.attributes, &["scale_factor"]).unwrap_or(1.0);
     let offset = attr_f64(&array.info.attributes, &["add_offset"]).unwrap_or(0.0);
     let fill_value = attr_f64(&array.info.attributes, &["_FillValue", "missing_value"]).or(Some(-9999.0));
+    let mut attrs = match md.root.attributes.clone() {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    attrs.insert("wavelength_source".into(), serde_json::Value::String(wavelength_source.into()));
 
     Ok(SpectralCube {
         sensor: Sensor::Aviris,
@@ -201,10 +221,10 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
         georef,
         orthorectified: true,
         nodata: fill_value,
-        attributes: md.root.attributes.clone(),
+        attributes: serde_json::Value::Object(attrs),
         source: CubeSource::Multidim {
             array,
-            band_axis,
+            band_axis: Some(band_axis),
             row_axis,
             col_axis,
             scale,
@@ -239,7 +259,7 @@ fn resolve_aviris_crs(md: &multidim::Dataset, group: &multidim::Group, array: &m
     for name in &gm_names {
         let found = group.arrays.iter().find(|a| a.info.name == *name).or_else(|| md.root.arrays.iter().find(|a| a.info.name == *name));
         if let Some(var) = found
-            && let Some(text) = attr_str(&var.info.attributes, &["spatial_ref", "crs_wkt", "GeoTransform"])
+            && let Some(text) = attr_str(&var.info.attributes, &["spatial_ref", "crs_wkt"])
             && !text.trim().is_empty()
         {
             return crs_from_text(text);

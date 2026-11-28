@@ -1912,6 +1912,7 @@ Terrio files derived from HyperCoast sensor readers and wavelength tables
   crates/terrio/src/hyperspectral/mod.rs
   crates/terrio/src/hyperspectral/glt.rs
   crates/terrio/src/hyperspectral/tables.rs
+  crates/terrio/src/hyperspectral/sensors/mod.rs
   crates/terrio/src/hyperspectral/sensors/aviris.rs
   crates/terrio/src/hyperspectral/sensors/desis.rs
   crates/terrio/src/hyperspectral/sensors/emit.rs

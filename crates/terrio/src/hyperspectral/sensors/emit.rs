@@ -32,6 +32,7 @@ pub(crate) fn open_multidim(md: multidim::Dataset, source_name: &str, options: &
     let n_bands = shape[band_axis];
 
     // Read wavelengths, FWHM, and good_wavelengths from /sensor_band_parameters.
+    let mut wavelength_source = "file";
     let wavelengths_nm = if let Some(ref wl) = options.wavelengths {
         if wl.len() != n_bands {
             return Err(Error::InvalidArgument(format!(
@@ -39,19 +40,24 @@ pub(crate) fn open_multidim(md: multidim::Dataset, source_name: &str, options: &
                 wl.len()
             )));
         }
+        wavelength_source = "options";
         wl.clone()
     } else if let Ok(w_arr) = md.array("/sensor_band_parameters/wavelengths") {
         let vals = read_array_f64(&w_arr)?;
         crate::hyperspectral::tables::ensure_nm(&vals, attr_str(&w_arr.info.attributes, &["units"]))
     } else {
+        wavelength_source = "index";
         (0..n_bands).map(|i| (i + 1) as f64).collect()
     };
 
     let fwhm_nm = if let Some(ref f) = options.fwhm {
+        if f.len() != n_bands {
+            return Err(Error::InvalidArgument(format!("hyperspectral(emit): supplied {} FWHM values for a {n_bands}-band cube", f.len())));
+        }
         Some(f.clone())
     } else if let Ok(f_arr) = md.array("/sensor_band_parameters/fwhm") {
         let vals = read_array_f64(&f_arr)?;
-        Some(crate::hyperspectral::tables::ensure_fwhm_nm(&vals, attr_str(&f_arr.info.attributes, &["units"])))
+        (vals.len() == n_bands).then(|| crate::hyperspectral::tables::ensure_fwhm_nm(&vals, attr_str(&f_arr.info.attributes, &["units"])))
     } else {
         None
     };
@@ -60,6 +66,7 @@ pub(crate) fn open_multidim(md: multidim::Dataset, source_name: &str, options: &
         .array("/sensor_band_parameters/good_wavelengths")
         .ok()
         .and_then(|a| read_array_f64(&a).ok())
+        .filter(|v| v.len() == n_bands)
         .map(|v| v.into_iter().map(|x| x != 0.0).collect::<Vec<bool>>());
 
     let fill_value = attr_f64(&primary.info.attributes, &["_FillValue", "missing_value"]).or(Some(-9999.0));
@@ -67,7 +74,7 @@ pub(crate) fn open_multidim(md: multidim::Dataset, source_name: &str, options: &
     let offset = attr_f64(&primary.info.attributes, &["add_offset"]).unwrap_or(0.0);
     let elev = md.array("/location/elev").ok();
 
-    let crs = attr_str(&md.root.attributes, &["spatial_ref", "crs_wkt"]).map(crs_from_text).unwrap_or_else(|| CrsInfo::from_epsg(4326));
+    let explicit_crs = attr_str(&md.root.attributes, &["spatial_ref", "crs_wkt"]).map(crs_from_text);
 
     let (rows, cols, georef, glt, orthorectified) = if options.ortho {
         let glt_x_arr = md.array("/location/glt_x")?;
@@ -83,11 +90,28 @@ pub(crate) fn open_multidim(md: multidim::Dataset, source_name: &str, options: &
             return Err(Error::InvalidData("hyperspectral(emit): 'geotransform' attribute has fewer than 6 elements".into()));
         }
         let gt = [gt_vec[0], gt_vec[1], gt_vec[2], gt_vec[3], gt_vec[4], gt_vec[5]];
+        let crs = match explicit_crs {
+            Some(c) => c,
+            None => {
+                // Standard EMIT L2A granules are in geographic degrees (EPSG:4326); check
+                // geotransform magnitude before defaulting so projected meters are not mislabeled.
+                let looks_geographic = gt[0].abs() <= 360.0 && gt[3].abs() <= 90.0 && gt[1].abs() <= 10.0 && gt[5].abs() <= 10.0;
+                if looks_geographic {
+                    CrsInfo::from_epsg(4326)
+                } else {
+                    crate::warnings::warn(
+                        "hyperspectral(emit): missing spatial_ref/crs_wkt on projected geotransform; leaving CRS unset".to_string(),
+                    );
+                    CrsInfo::default()
+                }
+            }
+        };
         let glt_x = buffer_to_i32(&glt_x_arr.read()?)?;
         let glt_y = buffer_to_i32(&glt_y_arr.read()?)?;
         let glt = Arc::new(Glt::new(gshape[0], gshape[1], glt_x, glt_y, gt, crs.clone())?);
         (gshape[0], gshape[1], Georeferencing::Grid { crs, geo_transform: gt }, Some(glt), true)
     } else {
+        let crs = explicit_crs.unwrap_or_else(|| CrsInfo::from_epsg(4326));
         let georef = match (md.array("/location/lat"), md.array("/location/lon")) {
             (Ok(lat_a), Ok(lon_a)) if lat_a.shape() == [src_rows, src_cols] && lon_a.shape() == [src_rows, src_cols] => {
                 Georeferencing::Swath { crs, latitude: Arc::new(read_array_f64(&lat_a)?), longitude: Arc::new(read_array_f64(&lon_a)?) }
@@ -101,9 +125,11 @@ pub(crate) fn open_multidim(md: multidim::Dataset, source_name: &str, options: &
         Value::Object(map) => map,
         _ => serde_json::Map::new(),
     };
-    let granule_id = source_name.rsplit(['/', '\\']).next().unwrap_or(source_name).split('.').next().unwrap_or(source_name);
+    let clean_source = source_name.split(['?', '#']).next().unwrap_or(source_name);
+    let granule_id = clean_source.rsplit(['/', '\\']).next().unwrap_or(clean_source).split('.').next().unwrap_or(clean_source);
     attrs.insert("granule_id".into(), Value::String(granule_id.to_string()));
     attrs.insert("Orthorectified".into(), Value::String(if orthorectified { "True" } else { "False" }.into()));
+    attrs.insert("wavelength_source".into(), Value::String(wavelength_source.into()));
 
     Ok(SpectralCube {
         sensor: Sensor::Emit,
@@ -120,7 +146,7 @@ pub(crate) fn open_multidim(md: multidim::Dataset, source_name: &str, options: &
         attributes: Value::Object(attrs),
         source: CubeSource::Multidim {
             array: primary,
-            band_axis,
+            band_axis: Some(band_axis),
             row_axis,
             col_axis,
             scale,

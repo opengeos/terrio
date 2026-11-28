@@ -32,20 +32,36 @@ pub struct OpenArgs {
     /// Companion Tanager STAC item URL providing eo:bands metadata.
     #[arg(long)]
     pub stac_url: Option<String>,
+    /// Inline STAC item JSON or path to a local STAC JSON file providing eo:bands metadata.
+    #[arg(long)]
+    pub stac_item_json: Option<String>,
+    /// Override band center wavelengths in nanometers (comma-separated).
+    #[arg(long, value_delimiter = ',')]
+    pub band_wavelengths: Vec<f64>,
+    /// Override band FWHM values in nanometers (comma-separated).
+    #[arg(long, value_delimiter = ',')]
+    pub fwhm: Vec<f64>,
 }
 
 impl OpenArgs {
     fn to_options(&self) -> Result<OpenOptions> {
         let sensor = self.sensor.as_deref().map(str::parse::<Sensor>).transpose()?;
+        let stac_item_json = match self.stac_item_json.as_deref() {
+            Some(s) if !s.trim_start().starts_with('{') && std::path::Path::new(s).is_file() => Some(std::fs::read_to_string(s)?),
+            Some(s) => Some(s.to_string()),
+            None => None,
+        };
         Ok(OpenOptions {
             sensor,
             ortho: !self.no_ortho,
             variable: self.variable.clone(),
             product: self.product.clone(),
             group: self.group.clone(),
+            wavelengths: (!self.band_wavelengths.is_empty()).then(|| self.band_wavelengths.clone()),
+            fwhm: (!self.fwhm.is_empty()).then(|| self.fwhm.clone()),
+            stac_item_json,
             metadata_xml: self.metadata_xml.clone(),
             stac_url: self.stac_url.clone(),
-            ..Default::default()
         })
     }
 }

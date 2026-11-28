@@ -110,17 +110,19 @@ class TerrioBackendEntrypoint(BackendEntrypoint):
         if decode_coords not in ("all", True):
             raise RioXarrayError("Only 'all' is supported for 'decode_coords'.")
         if group is not None and isinstance(group, str):
+            import terrio
+
             try:
                 ds = open_multidim(
                     filename_or_obj,
                     group=group,
-                    mask_and_scale=mask_and_scale or masked,
+                    mask_and_scale=mask_and_scale,
                     decode_coords="all",
                 )
                 if drop_variables is not None:
                     ds = ds.drop_vars(drop_variables, errors="ignore")
                 return ds
-            except Exception:
+            except (terrio.UnsupportedError, terrio.InvalidDataError):
                 pass
         rds = open_rasterio(
             filename_or_obj,

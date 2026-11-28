@@ -16,7 +16,6 @@ from collections.abc import Sequence
 from typing import Any, Literal
 
 import numpy as np
-from numpy.typing import NDArray
 
 from terrio._terrio import (
     SpectralCube,
@@ -52,88 +51,11 @@ __all__ = [
 ]
 
 
-def _make_lazy_backend_array(cube: SpectralCube, *, dims: Literal["yxw", "wyx"]) -> Any:
+def _make_lazy_backend_array(cube: SpectralCube, *, dims: Literal["yxw", "wyx", "yx"]) -> Any:
     """Wrap a SpectralCube in a lazy xarray BackendArray."""
-    from xarray.backends.common import BackendArray
-    from xarray.core import indexing
+    from terrio.hyperspectral._xarray import SpectralCubeBackendArray
 
-    class _SpectralCubeBackendArray(BackendArray):
-        def __init__(self, inner: SpectralCube, dim_order: Literal["yxw", "wyx"]) -> None:
-            self._cube = inner
-            self._dim_order = dim_order
-            b, r, c = inner.shape
-            self.shape = (r, c, b) if dim_order == "yxw" else (b, r, c)
-            self.dtype = np.dtype("float32")
-
-        def _raw_indexing_method(self, key: tuple[Any, ...]) -> NDArray[np.float32]:
-            if self._dim_order == "yxw":
-                y_key, x_key, w_key = key
-            else:
-                w_key, y_key, x_key = key
-
-            b_total, r_total, c_total = self._cube.shape
-
-            # Resolve band indices lazily so only requested wavelengths are read/orthorectified.
-            w_scalar = isinstance(w_key, (int, np.integer))
-            if w_scalar:
-                w_idx = int(w_key)
-                if w_idx < 0:
-                    w_idx += b_total
-                band_indices = [w_idx]
-            elif isinstance(w_key, slice):
-                band_indices = list(range(*w_key.indices(b_total)))
-            else:
-                band_indices = [
-                    int(i) + (b_total if int(i) < 0 else 0) for i in np.asarray(w_key).ravel()
-                ]
-
-            if not band_indices:
-                empty_shape: list[int] = []
-                if self._dim_order == "yxw":
-                    for dim_len, k in ((r_total, y_key), (c_total, x_key)):
-                        if not isinstance(k, (int, np.integer)):
-                            empty_shape.append(len(np.arange(dim_len)[k]))
-                    if not w_scalar:
-                        empty_shape.append(0)
-                else:
-                    if not w_scalar:
-                        empty_shape.append(0)
-                    for dim_len, k in ((r_total, y_key), (c_total, x_key)):
-                        if not isinstance(k, (int, np.integer)):
-                            empty_shape.append(len(np.arange(dim_len)[k]))
-                return np.empty(tuple(empty_shape), dtype=np.float32)
-
-            if band_indices == list(range(b_total)):
-                sub_cube = self._cube
-            else:
-                sub_cube = self._cube.select_band_indices(band_indices)
-
-            # Fast path when reading a single pixel.
-            if isinstance(y_key, (int, np.integer)) and isinstance(x_key, (int, np.integer)):
-                r_idx = int(y_key) + (r_total if int(y_key) < 0 else 0)
-                c_idx = int(x_key) + (c_total if int(x_key) < 0 else 0)
-                prof = sub_cube.extract_pixel(r_idx, c_idx)
-                arr = np.asarray(prof["values"], dtype=np.float32)
-                return arr[0] if w_scalar else arr
-
-            # Read selected bands (shape: (b_sel, rows, cols)).
-            data = sub_cube.read()
-            if self._dim_order == "yxw":
-                data = np.transpose(data, (1, 2, 0))
-                w_post: Any = 0 if w_scalar else slice(None)
-                return np.asarray(data[y_key, x_key, w_post], dtype=np.float32)
-            w_post = 0 if w_scalar else slice(None)
-            return np.asarray(data[w_post, y_key, x_key], dtype=np.float32)
-
-        def __getitem__(self, key: Any) -> NDArray[np.float32]:
-            return indexing.explicit_indexing_adapter(
-                key,
-                self.shape,
-                indexing.IndexingSupport.BASIC,
-                self._raw_indexing_method,
-            )
-
-    return _SpectralCubeBackendArray(cube, dims)
+    return SpectralCubeBackendArray(cube, dims)
 
 
 def to_xarray(
@@ -180,23 +102,27 @@ def to_xarray(
         crs
         and (
             crs.upper() in ("EPSG:4326", "OGC:CRS84")
-            or "WGS 84" in crs
-            and "PROJCS" not in crs
-            and "PROJCRS" not in crs
+            or ("WGS 84" in crs and "PROJCS" not in crs and "PROJCRS" not in crs)
         )
     )
     use_latlon_dims = is_geographic and cube.geo_transform is not None and not cube.has_swath_coords
     y_dim = "latitude" if use_latlon_dims else "y"
     x_dim = "longitude" if use_latlon_dims else "x"
 
-    var_dims = (y_dim, x_dim, "wavelength") if dims == "yxw" else ("wavelength", y_dim, x_dim)
+    has_wavelength = bool(cube.wavelengths_nm) or cube.bands > 1
+    if has_wavelength:
+        var_dims: tuple[str, ...] = (
+            (y_dim, x_dim, "wavelength") if dims == "yxw" else ("wavelength", y_dim, x_dim)
+        )
+    else:
+        var_dims = (y_dim, x_dim)
 
-    coords: dict[str, Any] = {
-        "wavelength": ("wavelength", np.asarray(cube.wavelengths_nm, dtype=np.float64)),
-    }
-    if cube.fwhm_nm is not None:
+    coords: dict[str, Any] = {}
+    if cube.wavelengths_nm:
+        coords["wavelength"] = ("wavelength", np.asarray(cube.wavelengths_nm, dtype=np.float64))
+    if cube.fwhm_nm is not None and has_wavelength:
         coords["fwhm"] = ("wavelength", np.asarray(cube.fwhm_nm, dtype=np.float64))
-    if cube.good_wavelengths is not None:
+    if cube.good_wavelengths is not None and has_wavelength:
         coords["good_wavelengths"] = (
             "wavelength",
             np.asarray(cube.good_wavelengths, dtype=bool),
@@ -219,9 +145,15 @@ def to_xarray(
         if elev is not None:
             coords["elev"] = ((y_dim, x_dim), np.asarray(elev, dtype=np.float32))
 
-    if lazy:
+    if not has_wavelength:
+        if lazy:
+            backend = _make_lazy_backend_array(cube, dims="yx")
+            data_var: Any = xr.Variable(var_dims, indexing.LazilyIndexedArray(backend))
+        else:
+            data_var = (var_dims, cube.read_band(0))
+    elif lazy:
         backend = _make_lazy_backend_array(cube, dims=dims)
-        data_var: Any = xr.Variable(var_dims, indexing.LazilyIndexedArray(backend))
+        data_var = xr.Variable(var_dims, indexing.LazilyIndexedArray(backend))
     else:
         arr = cube.read()
         if dims == "yxw":
@@ -232,7 +164,7 @@ def to_xarray(
     attrs.setdefault("sensor", cube.sensor)
     attrs.setdefault("orthorectified", cube.orthorectified)
     if cube.nodata is not None:
-        attrs.setdefault("_FillValue", cube.nodata)
+        attrs.setdefault("_FillValue", float("nan"))
 
     ds = xr.Dataset({cube.variable: data_var}, coords=coords, attrs=attrs)
     if crs:
@@ -371,61 +303,44 @@ def read_tanager(
     stac_item_json: str | None = None,
     stac_url: str | None = None,
     wavelengths: Sequence[float] | None = None,
+    band_wavelengths: Sequence[float] | None = None,
     fwhm: Sequence[float] | None = None,
-    select_wavelengths: Sequence[float] | None = None,
     method: str = "nearest",
     as_xarray: bool = True,
     dims: Literal["yxw", "wyx"] = "yxw",
     lazy: bool = True,
     filename: str | None = None,
 ) -> Any:
-    """Read a Planet Tanager HDF5 scene (radiance or surface reflectance)."""
-    return (
-        _read_sensor(
-            filepath,
-            "tanager",
-            product=product,
-            stac_item_json=stac_item_json,
-            stac_url=stac_url,
-            wavelengths=[float(w) for w in wavelengths] if wavelengths is not None else None,
-            fwhm=[float(f) for f in fwhm] if fwhm is not None else None,
-            as_xarray=as_xarray,
-            dims=dims,
-            lazy=lazy,
-            filename=filename,
-        )
-        if select_wavelengths is None
-        else _read_sensor_with_selection(
-            filepath,
-            "tanager",
-            select_wavelengths=select_wavelengths,
-            method=method,
-            as_xarray=as_xarray,
-            dims=dims,
-            lazy=lazy,
-            product=product,
-            stac_item_json=stac_item_json,
-            stac_url=stac_url,
-            wavelengths=[float(w) for w in wavelengths] if wavelengths is not None else None,
-            fwhm=[float(f) for f in fwhm] if fwhm is not None else None,
-            filename=filename,
-        )
+    """Read a Planet Tanager HDF5 scene (radiance or surface reflectance).
+
+    Args:
+        filepath: Local path, remote URL, or raw bytes of the Tanager HDF5 file.
+        product: Optional product variant (``"basic_radiance"``, ``"ortho_radiance"``,
+            ``"basic_sr"``, or ``"ortho_sr"``).
+        stac_item_json: Optional inline STAC item JSON providing ``eo:bands``.
+        stac_url: Optional remote STAC item URL providing ``eo:bands``.
+        wavelengths: Optional target wavelengths (in nm) to select after opening.
+        band_wavelengths: Optional explicit band center wavelengths (in nm) to assign
+            to the cube's bands when not present in the file or STAC metadata.
+        fwhm: Optional explicit per-band FWHM values (in nm).
+        method: Wavelength selection strategy (``"nearest"`` or ``"exact"``).
+        as_xarray: Return an ``xarray.Dataset`` when ``True``, or a :class:`SpectralCube`.
+        dims: Dimension order for xarray output (``"yxw"`` or ``"wyx"``).
+        lazy: Keep pixel reads lazy when returning an ``xarray.Dataset``.
+        filename: Optional filename hint when ``filepath`` is ``bytes``.
+    """
+    cube = open(
+        filepath,
+        sensor="tanager",
+        product=product,
+        stac_item_json=stac_item_json,
+        stac_url=stac_url,
+        wavelengths=[float(w) for w in band_wavelengths] if band_wavelengths is not None else None,
+        fwhm=[float(f) for f in fwhm] if fwhm is not None else None,
+        filename=filename,
     )
-
-
-def _read_sensor_with_selection(
-    filepath: str | os.PathLike[str] | bytes,
-    sensor: str,
-    *,
-    select_wavelengths: Sequence[float],
-    method: str = "nearest",
-    as_xarray: bool = True,
-    dims: Literal["yxw", "wyx"] = "yxw",
-    lazy: bool = True,
-    **kwargs: Any,
-) -> Any:
-    cube = open(filepath, sensor=sensor, **kwargs)
-    cube = cube.select_wavelengths([float(w) for w in select_wavelengths], method=method)
+    if wavelengths is not None:
+        cube = cube.select_wavelengths([float(w) for w in wavelengths], method=method)
     return to_xarray(cube, dims=dims, lazy=lazy) if as_xarray else cube
 
 

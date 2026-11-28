@@ -14,6 +14,33 @@ use crate::{Error, RasterDataset, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Finds a companion `*METADATA.xml` or `*METADATA.XML` file for `scene_path` (preferring one
+/// sharing the same scene prefix before falling back to a single XML in the directory).
+pub(crate) fn find_metadata_xml_for(scene_path: &Path) -> Option<PathBuf> {
+    let dir = scene_path.parent()?;
+    let stem = scene_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let prefix = stem
+        .strip_suffix("-SPECTRAL_IMAGE")
+        .or_else(|| stem.strip_suffix("_SPECTRAL_IMAGE"))
+        .or_else(|| stem.strip_suffix("-spectral_image"))
+        .or_else(|| stem.strip_suffix("_spectral_image"));
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut matches: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("METADATA.xml") || n.ends_with("METADATA.XML"))
+        })
+        .collect();
+    matches.sort();
+    if let Some(pref) = prefix
+        && let Some(exact) = matches.iter().find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(pref)))
+    {
+        return Some(exact.clone());
+    }
+    if matches.len() == 1 { matches.into_iter().next() } else { None }
+}
+
 /// Finds a sibling `*METADATA.xml` or `*METADATA.XML` file in `dir`.
 pub(crate) fn find_metadata_xml(dir: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
@@ -142,8 +169,7 @@ fn open_raster_meta(
         xml_fwhm = extract_enmap_fwhm_xml(&xml_text).filter(|f| f.len() == n_bands);
         vals
     } else if let Some(p) = path
-        && let Some(parent) = Path::new(p).parent()
-        && let Some(xml_path) = find_metadata_xml(parent)
+        && let Some(xml_path) = find_metadata_xml_for(Path::new(p))
     {
         let xml_text = std::fs::read_to_string(&xml_path)?;
         let vals = extract_enmap_wavelengths_xml(&xml_text)?;

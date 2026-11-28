@@ -29,43 +29,9 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
     };
 
     let shape = primary.shape();
-    let (rows, cols, n_bands, row_axis, col_axis, band_axis, array) = match shape.as_slice() {
-        [r, c, b] => (*r, *c, *b, 0usize, 1usize, 2usize, primary),
-        [r, c] => {
-            // 2-D BGC product (for example `chlor_a`): expose as a 1-band cube cleanly.
-            let raw = primary.read()?;
-            let mut vals = crate::hyperspectral::buffer_to_f64(&raw)?;
-            let scale = attr_f64(&primary.info.attributes, &["scale_factor"]).unwrap_or(1.0);
-            let offset = attr_f64(&primary.info.attributes, &["add_offset"]).unwrap_or(0.0);
-            let fill = attr_f64(&primary.info.attributes, &["_FillValue", "missing_value"]);
-            let f32_vals: Vec<f32> = vals
-                .drain(..)
-                .map(|v| {
-                    if !v.is_finite() || fill.is_some_and(|fv| (v - fv).abs() <= 1e-6 * fv.abs().max(1.0)) {
-                        f32::NAN
-                    } else {
-                        (v * scale + offset) as f32
-                    }
-                })
-                .collect();
-            let georef = read_pace_swath(&md, *r, *c)?;
-            let wl = options.wavelengths.clone().unwrap_or_else(|| vec![0.0]);
-            return Ok(SpectralCube {
-                sensor: Sensor::Pace,
-                variable: primary.info.name.clone(),
-                rows: *r,
-                cols: *c,
-                wavelengths_nm: wl,
-                fwhm_nm: None,
-                good_wavelengths: None,
-                band_indices: vec![0],
-                georef,
-                orthorectified: false,
-                nodata: fill,
-                attributes: md.root.attributes.clone(),
-                source: CubeSource::Memory { data: Arc::new(f32_vals), bands: 1, rows: *r, cols: *c },
-            });
-        }
+    let (rows, cols, n_bands, row_axis, col_axis, band_axis, array, is_2d) = match shape.as_slice() {
+        [r, c, b] => (*r, *c, *b, 0usize, 1usize, Some(2usize), primary, false),
+        [r, c] => (*r, *c, 1usize, 0usize, 1usize, None, primary, true),
         other => {
             return Err(Error::InvalidData(format!(
                 "hyperspectral(pace): expected 2-D or 3-D array for '{}', got shape {other:?}",
@@ -74,6 +40,7 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
         }
     };
 
+    let mut wavelength_source = "file";
     let wavelengths_nm = if let Some(ref wl) = options.wavelengths {
         if wl.len() != n_bands {
             return Err(Error::InvalidArgument(format!(
@@ -81,12 +48,17 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
                 wl.len()
             )));
         }
+        wavelength_source = "options";
         wl.clone()
+    } else if is_2d {
+        wavelength_source = "none";
+        Vec::new()
     } else if let Ok(w_arr) = md.array("/sensor_band_parameters/wavelength_3d").or_else(|_| md.array("/sensor_band_parameters/wavelength"))
     {
         let vals = read_array_f64(&w_arr)?;
         crate::hyperspectral::tables::ensure_nm(&vals, attr_str(&w_arr.info.attributes, &["units"]))
     } else {
+        wavelength_source = "index";
         (0..n_bands).map(|i| (i + 1) as f64).collect()
     };
 
@@ -94,6 +66,11 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
     let scale = attr_f64(&array.info.attributes, &["scale_factor"]).unwrap_or(1.0);
     let offset = attr_f64(&array.info.attributes, &["add_offset"]).unwrap_or(0.0);
     let fill_value = attr_f64(&array.info.attributes, &["_FillValue", "missing_value"]);
+    let mut attrs = match md.root.attributes.clone() {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    attrs.insert("wavelength_source".into(), serde_json::Value::String(wavelength_source.into()));
 
     Ok(SpectralCube {
         sensor: Sensor::Pace,
@@ -107,7 +84,7 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
         georef,
         orthorectified: false,
         nodata: fill_value,
-        attributes: md.root.attributes.clone(),
+        attributes: serde_json::Value::Object(attrs),
         source: CubeSource::Multidim {
             array,
             band_axis,

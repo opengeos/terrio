@@ -243,10 +243,11 @@ pub struct SpectralProfile {
 /// Backing pixel storage for a [`SpectralCube`], kept lazy until materialized.
 #[derive(Clone)]
 pub(crate) enum CubeSource {
-    /// Lazy numeric 3-D array from `terrio::multidim` (NetCDF-4 / HDF5 / Zarr).
+    /// Lazy numeric 2-D or 3-D array from `terrio::multidim` (NetCDF-4 / HDF5 / Zarr).
     Multidim {
         array: multidim::Array,
-        band_axis: usize,
+        /// Spectral band axis index, or `None` for lazy 2-D single-variable products (such as PACE BGC `chlor_a`).
+        band_axis: Option<usize>,
         row_axis: usize,
         col_axis: usize,
         scale: f64,
@@ -276,8 +277,6 @@ pub(crate) enum CubeSource {
     },
     /// GeoTIFF/COG/ENVI raster backing (lazy path or in-memory `RasterDataset`).
     Raster { backing: RasterBacking, scale: f64, offset: f64, fill_value: Option<f64>, window: Option<(usize, usize, usize, usize)> },
-    /// Materialized band-major `f32` cube `[bands, rows, cols]`.
-    Memory { data: Arc<Vec<f32>>, bands: usize, rows: usize, cols: usize },
 }
 
 #[derive(Clone)]
@@ -370,12 +369,12 @@ impl SpectralCube {
 
     /// Shape `(bands, rows, cols)` of the cube.
     pub fn shape(&self) -> (usize, usize, usize) {
-        (self.wavelengths_nm.len(), self.rows, self.cols)
+        (self.bands(), self.rows, self.cols)
     }
 
     /// Number of selected spectral bands.
     pub fn bands(&self) -> usize {
-        self.wavelengths_nm.len()
+        self.band_indices.len()
     }
 
     /// Number of rows (`y` / `latitude` / `downtrack`).
@@ -416,6 +415,11 @@ impl SpectralCube {
         }
     }
 
+    /// Human-readable CRS label (`"EPSG:xxxx"` or WKT), without constructing full [`CubeInfo`].
+    pub fn crs_name(&self) -> Option<String> {
+        self.crs().and_then(crs_label)
+    }
+
     /// GDAL affine geotransform `[x0, dx, rx, y0, ry, dy]`, for regular grids.
     pub fn geo_transform(&self) -> Option<[f64; 6]> {
         match self.georef {
@@ -432,15 +436,21 @@ impl SpectralCube {
         }
     }
 
-    /// 1-D pixel-center `x` (or `longitude`) coordinates for regular grid cubes.
+    /// 1-D pixel-center `x` (or `longitude`) coordinates for unrotated regular grid cubes.
     pub fn x_coords(&self) -> Option<Vec<f64>> {
         let gt = self.geo_transform()?;
+        if gt[2] != 0.0 || gt[4] != 0.0 {
+            return None;
+        }
         Some((0..self.cols).map(|c| (gt[0] + 0.5 * gt[1]) + (c as f64) * gt[1]).collect())
     }
 
-    /// 1-D pixel-center `y` (or `latitude`) coordinates for regular grid cubes.
+    /// 1-D pixel-center `y` (or `latitude`) coordinates for unrotated regular grid cubes.
     pub fn y_coords(&self) -> Option<Vec<f64>> {
         let gt = self.geo_transform()?;
+        if gt[2] != 0.0 || gt[4] != 0.0 {
+            return None;
+        }
         Some((0..self.rows).map(|r| (gt[3] + 0.5 * gt[5]) + (r as f64) * gt[5]).collect())
     }
 
@@ -471,10 +481,11 @@ impl SpectralCube {
         if shape.len() != 2 {
             return Ok(None);
         }
+        let fill = self.nodata.unwrap_or(-9999.0) as f32;
         if let Some(glt) = glt {
-            Ok(Some(glt.apply_2d_f32(&raw, shape[0], shape[1], Some(-9999.0))?))
+            Ok(Some(glt.apply_2d_f32(&raw, shape[0], shape[1], Some(fill))?))
         } else {
-            Ok(Some(raw.into_iter().map(|v| if v == -9999.0 { f32::NAN } else { v }).collect()))
+            Ok(Some(raw.into_iter().map(|v| if v == fill { f32::NAN } else { v }).collect()))
         }
     }
 
@@ -490,7 +501,8 @@ impl SpectralCube {
             }
         }
         let mut next = self.clone();
-        next.wavelengths_nm = indices.iter().map(|&i| self.wavelengths_nm[i]).collect();
+        next.wavelengths_nm =
+            if self.wavelengths_nm.len() == n { indices.iter().map(|&i| self.wavelengths_nm[i]).collect() } else { Vec::new() };
         next.fwhm_nm = self.fwhm_nm.as_ref().map(|v| indices.iter().map(|&i| v[i]).collect());
         next.good_wavelengths = self.good_wavelengths.as_ref().map(|v| indices.iter().map(|&i| v[i]).collect());
         next.band_indices = indices.iter().map(|&i| self.band_indices[i]).collect();
@@ -615,22 +627,6 @@ impl SpectralCube {
                 let (prev_r, prev_c) = window.map_or((0, 0), |(r, c, _, _)| (r, c));
                 *window = Some((prev_r + r_start, prev_c + c_start, new_rows, new_cols));
             }
-            CubeSource::Memory { data, bands, rows, cols } => {
-                let b_count = *bands;
-                let old_plane = (*rows) * (*cols);
-                let new_plane = new_rows * new_cols;
-                let mut cropped = fallible::filled(b_count * new_plane, f32::NAN, "a cropped memory cube")?;
-                for b in 0..b_count {
-                    for r in 0..new_rows {
-                        let src_off = b * old_plane + (r_start + r) * (*cols) + c_start;
-                        let dst_off = b * new_plane + r * new_cols;
-                        cropped[dst_off..dst_off + new_cols].copy_from_slice(&data[src_off..src_off + new_cols]);
-                    }
-                }
-                *data = Arc::new(cropped);
-                *rows = new_rows;
-                *cols = new_cols;
-            }
         }
         Ok(next)
     }
@@ -732,22 +728,31 @@ impl SpectralCube {
 
     /// Converts the selected cube into a band-major `F32` [`RasterDataset`] with CRS,
     /// geotransform, `NaN` nodata and wavelength metadata.
+    ///
+    /// Returns [`Error::Unsupported`] for 2-D curvilinear swath cubes (such as PACE or
+    /// unorthorectified EMIT/Tanager), which do not have a regular grid geotransform.
     pub fn to_raster(&self) -> Result<RasterDataset> {
-        let data = self.read_f32()?;
         let (gt, crs) = match &self.georef {
             Georeferencing::Grid { crs, geo_transform } => (*geo_transform, crs.clone()),
-            Georeferencing::Swath { crs, .. } => ([0.0, 1.0, 0.0, 0.0, 0.0, 1.0], crs.clone()),
+            Georeferencing::Swath { .. } => {
+                return Err(Error::Unsupported(
+                    "hyperspectral: cannot export a curvilinear swath cube to a regular-grid raster; use write_netcdf/write_zarr or orthorectify first".into(),
+                ));
+            }
             Georeferencing::None => ([0.0, 1.0, 0.0, 0.0, 0.0, 1.0], CrsInfo::default()),
         };
+        let data = self.read_f32()?;
         let mut raster =
             crate::drivers::common::make_raster(self.cols, self.rows, self.bands(), RasterData::F32(data), gt, crs, Some(f64::NAN))?;
         raster.metadata.push(("sensor".into(), self.sensor.as_str().into()));
         raster.metadata.push(("variable".into(), self.variable.clone()));
-        raster.metadata.push(("wavelength_units".into(), "nm".into()));
-        raster.metadata.push(("wavelength".into(), self.wavelengths_nm.iter().map(|w| format!("{w}")).collect::<Vec<_>>().join(", ")));
-        for (i, w) in self.wavelengths_nm.iter().enumerate() {
-            raster.metadata.push((format!("band_{}_wavelength", i + 1), format!("{w}")));
-            raster.metadata.push((format!("band_{}_name", i + 1), format!("{w} nm")));
+        if !self.wavelengths_nm.is_empty() {
+            raster.metadata.push(("wavelength_units".into(), "nm".into()));
+            raster.metadata.push(("wavelength".into(), self.wavelengths_nm.iter().map(|w| format!("{w}")).collect::<Vec<_>>().join(", ")));
+            for (i, w) in self.wavelengths_nm.iter().enumerate() {
+                raster.metadata.push((format!("band_{}_wavelength", i + 1), format!("{w}")));
+                raster.metadata.push((format!("band_{}_name", i + 1), format!("{w} nm")));
+            }
         }
         Ok(RasterDataset::with_driver(raster, RasterDriver::GTiff, true))
     }
@@ -759,20 +764,22 @@ impl SpectralCube {
     }
 
     /// Converts the selected cube into a CF-oriented [`multidim::Dataset`] with dimensions
-    /// `(wavelength, y, x)` (or `(wavelength, latitude, longitude)` for EPSG:4326 grids).
+    /// `(wavelength, y, x)` (or `(wavelength, latitude, longitude)` for EPSG:4326 grids),
+    /// or `(y, x)` for single-band non-spectral products without wavelengths.
     pub fn to_multidim(&self) -> Result<multidim::Dataset> {
         let values = self.read_f32()?;
         let is_geographic = matches!(&self.georef, Georeferencing::Grid { crs, .. } if crs.epsg == Some(4326));
         let (y_name, x_name) = if is_geographic { ("latitude", "longitude") } else { ("y", "x") };
+        let has_wavelength = !self.wavelengths_nm.is_empty() || self.bands() > 1;
 
-        let d_wl = Dimension {
+        let d_wl = has_wavelength.then(|| Dimension {
             name: "wavelength".into(),
             path: "/wavelength".into(),
             size: self.bands(),
             unlimited: false,
-            indexing_variable: Some("/wavelength".into()),
-        };
-        let has_1d_xy = self.geo_transform().is_some();
+            indexing_variable: (!self.wavelengths_nm.is_empty()).then(|| "/wavelength".into()),
+        });
+        let has_1d_xy = self.x_coords().is_some();
         let d_y = Dimension {
             name: y_name.into(),
             path: format!("/{y_name}"),
@@ -794,30 +801,38 @@ impl SpectralCube {
             "sensor": self.sensor.as_str(),
             "crs": self.crs().and_then(crs_label),
         });
-        root.dimensions = vec![d_wl.clone(), d_y.clone(), d_x.clone()];
+        if let Some(ref dw) = d_wl {
+            root.dimensions = vec![dw.clone(), d_y.clone(), d_x.clone()];
+        } else {
+            root.dimensions = vec![d_y.clone(), d_x.clone()];
+        }
 
-        let wl_bytes: Vec<u8> = self.wavelengths_nm.iter().flat_map(|v| v.to_le_bytes()).collect();
-        root.arrays.push(multidim::Array::from_bytes(
-            ArrayInfo {
-                name: "wavelength".into(),
-                path: "/wavelength".into(),
-                data_type: DataType::F64,
-                dimensions: vec![d_wl.clone()],
-                chunks: None,
-                attributes: serde_json::json!({"units": "nm", "long_name": "center wavelength"}),
-                coordinates: vec!["/wavelength".into()],
-            },
-            wl_bytes,
-        )?);
+        if let Some(ref dw) = d_wl
+            && !self.wavelengths_nm.is_empty()
+        {
+            let wl_bytes: Vec<u8> = self.wavelengths_nm.iter().flat_map(|v| v.to_le_bytes()).collect();
+            root.arrays.push(multidim::Array::from_bytes(
+                ArrayInfo {
+                    name: "wavelength".into(),
+                    path: "/wavelength".into(),
+                    data_type: DataType::F64,
+                    dimensions: vec![dw.clone()],
+                    chunks: None,
+                    attributes: serde_json::json!({"units": "nm", "long_name": "center wavelength"}),
+                    coordinates: vec!["/wavelength".into()],
+                },
+                wl_bytes,
+            )?);
+        }
 
-        if let Some(fwhm) = &self.fwhm_nm {
+        if let (Some(dw), Some(fwhm)) = (&d_wl, &self.fwhm_nm) {
             let fwhm_bytes: Vec<u8> = fwhm.iter().flat_map(|v| v.to_le_bytes()).collect();
             root.arrays.push(multidim::Array::from_bytes(
                 ArrayInfo {
                     name: "fwhm".into(),
                     path: "/fwhm".into(),
                     data_type: DataType::F64,
-                    dimensions: vec![d_wl.clone()],
+                    dimensions: vec![dw.clone()],
                     chunks: None,
                     attributes: serde_json::json!({"units": "nm", "long_name": "full width at half maximum"}),
                     coordinates: vec!["/wavelength".into()],
@@ -888,12 +903,15 @@ impl SpectralCube {
         }
 
         let val_bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let data_dims = if let Some(dw) = d_wl { vec![dw, d_y, d_x] } else { vec![d_y, d_x] };
+        let data_coords: Vec<String> =
+            if self.wavelengths_nm.is_empty() { data_coords.into_iter().filter(|c| c != "/wavelength").collect() } else { data_coords };
         root.arrays.push(multidim::Array::from_bytes(
             ArrayInfo {
                 name: self.variable.clone(),
                 path: format!("/{}", self.variable),
                 data_type: DataType::F32,
-                dimensions: vec![d_wl, d_y, d_x],
+                dimensions: data_dims,
                 chunks: None,
                 attributes: serde_json::json!({"_FillValue": "NaN"}),
                 coordinates: data_coords,
@@ -1000,11 +1018,6 @@ impl SpectralCube {
                 let vals = read_raster_window_f64(backing, src_r, src_c, 1, 1, &bands_1based)?;
                 Ok(vals.into_iter().map(|v| scale_and_mask(v, *scale, *offset, *fill_value, None)).collect())
             }
-            CubeSource::Memory { data, rows, cols, .. } => {
-                let plane = (*rows) * (*cols);
-                let idx = row * (*cols) + col;
-                Ok(self.band_indices.iter().map(|&b| data[b * plane + idx]).collect())
-            }
         }
     }
 
@@ -1031,36 +1044,50 @@ impl SpectralCube {
                     (0, 0, full_src_rows, full_src_cols)
                 };
 
-                // Build permutation mapping (band_axis, row_axis, col_axis) -> (0, 1, 2).
-                let perm = [*band_axis, *row_axis, *col_axis];
                 let src_plane = fallible::len(&[r_len, c_len], "a spectral source plane")?;
                 let mut raw_bands =
                     fallible::filled(fallible::len(&[nb, src_plane], "a spectral band buffer")?, f32::NAN, "a spectral cube")?;
 
-                // Fast path: contiguous increasing bands slice in one read.
-                let contiguous = src_bands.windows(2).all(|w| w[1] == w[0] + 1);
-                if contiguous && !src_bands.is_empty() {
-                    let view = array
-                        .view()
-                        .slice_axis(*band_axis, src_bands[0], nb, 1)?
-                        .slice_axis(*row_axis, r_off, r_len, 1)?
-                        .slice_axis(*col_axis, c_off, c_len, 1)?
-                        .transpose(&perm)?;
-                    let vals = buffer_to_f64(&view.read()?)?;
-                    for (dst, v) in raw_bands.iter_mut().zip(vals) {
-                        *dst = scale_and_mask(v, *scale, *offset, *fill_value, *valid_raw_range);
-                    }
-                } else {
-                    for (out_b, &src_b) in src_bands.iter().enumerate() {
+                if let Some(band_axis) = *band_axis {
+                    // Build permutation mapping (band_axis, row_axis, col_axis) -> (0, 1, 2).
+                    let perm = [band_axis, *row_axis, *col_axis];
+                    // Fast path: contiguous increasing bands slice in one read.
+                    let contiguous = src_bands.windows(2).all(|w| w[1] == w[0] + 1);
+                    if contiguous && !src_bands.is_empty() {
                         let view = array
                             .view()
-                            .slice_axis(*band_axis, src_b, 1, 1)?
+                            .slice_axis(band_axis, src_bands[0], nb, 1)?
                             .slice_axis(*row_axis, r_off, r_len, 1)?
                             .slice_axis(*col_axis, c_off, c_len, 1)?
                             .transpose(&perm)?;
                         let vals = buffer_to_f64(&view.read()?)?;
+                        for (dst, v) in raw_bands.iter_mut().zip(vals) {
+                            *dst = scale_and_mask(v, *scale, *offset, *fill_value, *valid_raw_range);
+                        }
+                    } else {
+                        for (out_b, &src_b) in src_bands.iter().enumerate() {
+                            let view = array
+                                .view()
+                                .slice_axis(band_axis, src_b, 1, 1)?
+                                .slice_axis(*row_axis, r_off, r_len, 1)?
+                                .slice_axis(*col_axis, c_off, c_len, 1)?
+                                .transpose(&perm)?;
+                            let vals = buffer_to_f64(&view.read()?)?;
+                            let dst_slice = &mut raw_bands[out_b * src_plane..(out_b + 1) * src_plane];
+                            for (dst, v) in dst_slice.iter_mut().zip(vals) {
+                                *dst = scale_and_mask(v, *scale, *offset, *fill_value, *valid_raw_range);
+                            }
+                        }
+                    }
+                } else if !src_bands.is_empty() {
+                    // 2-D lazy variable (such as PACE BGC `chlor_a`): slice (row, col) directly.
+                    let perm = [*row_axis, *col_axis];
+                    let view =
+                        array.view().slice_axis(*row_axis, r_off, r_len, 1)?.slice_axis(*col_axis, c_off, c_len, 1)?.transpose(&perm)?;
+                    let vals = buffer_to_f64(&view.read()?)?;
+                    for (out_b, _) in src_bands.iter().enumerate() {
                         let dst_slice = &mut raw_bands[out_b * src_plane..(out_b + 1) * src_plane];
-                        for (dst, v) in dst_slice.iter_mut().zip(vals) {
+                        for (dst, &v) in dst_slice.iter_mut().zip(&vals) {
                             *dst = scale_and_mask(v, *scale, *offset, *fill_value, *valid_raw_range);
                         }
                     }
@@ -1093,14 +1120,6 @@ impl SpectralCube {
                 let mut out = fallible::filled(dst_total, f32::NAN, "a raster spectral cube")?;
                 for (dst, v) in out.iter_mut().zip(raw) {
                     *dst = scale_and_mask(v, *scale, *offset, *fill_value, None);
-                }
-                Ok(out)
-            }
-            CubeSource::Memory { data, rows, cols, .. } => {
-                let plane = (*rows) * (*cols);
-                let mut out = fallible::filled(dst_total, f32::NAN, "a memory spectral cube")?;
-                for (out_b, &src_b) in src_bands.iter().enumerate() {
-                    out[out_b * plane..(out_b + 1) * plane].copy_from_slice(&data[src_b * plane..(src_b + 1) * plane]);
                 }
                 Ok(out)
             }

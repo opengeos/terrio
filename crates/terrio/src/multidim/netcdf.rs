@@ -415,6 +415,9 @@ pub(super) fn read_strings(file: &NcFile, hdf: Option<&hdf5_reader::Hdf5File>, n
                     Ok(vec![String::from_utf8_lossy(&raw[..end]).into_owned()])
                 }
                 [n, width] => {
+                    if *width == 0 {
+                        return Err(bad(format!("char dataset '{name}' has zero string width")));
+                    }
                     let mut out = Vec::with_capacity(*n);
                     for chunk in raw.chunks(*width).take(*n) {
                         let end = chunk.iter().position(|&b| b == 0).unwrap_or(chunk.len());

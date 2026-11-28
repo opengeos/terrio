@@ -25,6 +25,8 @@ Opening a `SpectralCube` reads only file headers, sensor metadata, wavelength ar
 - Point and pixel extraction (`extract_pixel`, `extract_point`)
 - Remote NetCDF-4/HDF5 and COG sources over HTTP(S), S3, GCS, and Azure via range requests
 
+Sensor auto-detection is best-effort (inspecting HDF5/NetCDF group layout first, then filename tokens and raster metadata); pass `sensor` explicitly when filenames or layouts are non-standard. Curvilinear swath cubes (such as PACE OCI or unorthorectified EMIT/Tanager) export to NetCDF-4 or Zarr with their 2-D `latitude`/`longitude` arrays; `to_raster` / `write_raster` returns `Unsupported` for swath cubes rather than writing an unprojected identity grid. EnMAP GeoTIFFs without a declared nodata tag default to `0.0` (matching HyperCoast).
+
 ## Python API
 
 PyPI wheels include the `hyperspectral` feature by default, so `pip install terrio` provides both the low-level `SpectralCube` API and the `terrio.hyperspectral` module with xarray integration:

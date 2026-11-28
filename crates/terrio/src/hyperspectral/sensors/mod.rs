@@ -78,20 +78,23 @@ pub(crate) fn detect_from_multidim(ds: &multidim::Dataset, filename: &str) -> Re
     if attrs_text.contains("tanager") {
         return Ok(Sensor::Tanager);
     }
-    Err(Error::InvalidData(format!("hyperspectral: could not auto-detect sensor for '{filename}'; specify OpenOptions::sensor explicitly")))
+    Err(Error::InvalidData(format!(
+        "hyperspectral: could not auto-detect sensor for '{}'; specify OpenOptions::sensor explicitly",
+        crate::vsi::redact_diagnostic_location(filename)
+    )))
 }
 
-/// Filename-based sensor heuristic used for GeoTIFF/ENVI scenes and fallback detection.
+/// Best-effort filename-based sensor heuristic used for GeoTIFF/ENVI scenes and fallback detection.
 pub(crate) fn detect_from_filename(path: &str) -> Option<Sensor> {
     let clean = path.split(['?', '#']).next().unwrap_or(path);
     let leaf = clean.rsplit(['/', '\\']).next().unwrap_or(clean).to_ascii_lowercase();
-    if leaf.contains("emit_") {
+    if leaf.starts_with("emit_") || leaf.contains("_emit_") {
         return Some(Sensor::Emit);
     }
-    if leaf.contains("pace_oci") || leaf.contains("pace.") {
+    if leaf.contains("pace_oci") || leaf.starts_with("pace.") || leaf.contains("_pace.") {
         return Some(Sensor::Pace);
     }
-    if leaf.contains("neon_") {
+    if leaf.starts_with("neon_") || leaf.contains("_neon_") {
         return Some(Sensor::Neon);
     }
     if leaf.contains("prs_l2") || leaf.ends_with(".he5") {
@@ -109,16 +112,23 @@ pub(crate) fn detect_from_filename(path: &str) -> Option<Sensor> {
     if leaf.contains("wyvern") || leaf.contains("dragonette") {
         return Some(Sensor::Wyvern);
     }
-    if leaf.contains("aviris") || leaf.starts_with("ang") || leaf.starts_with("av3") || leaf.starts_with("av5") || leaf.ends_with(".hdr") {
+    if leaf.contains("aviris")
+        || leaf.starts_with("ang19")
+        || leaf.starts_with("ang20")
+        || leaf.starts_with("av3_")
+        || leaf.starts_with("av320")
+        || leaf.starts_with("av5_")
+        || leaf.starts_with("av520")
+        || leaf.ends_with(".hdr")
+    {
         return Some(Sensor::Aviris);
     }
     None
 }
 
 pub(crate) fn detect_sensor(path: &str) -> Result<Sensor> {
-    if is_hdf_or_netcdf_name(path)
-        && let Ok(md) = multidim::open(path)
-    {
+    if is_hdf_or_netcdf_name(path) {
+        let md = multidim::open(path)?;
         return detect_from_multidim(&md, path);
     }
     let p = Path::new(path);
@@ -147,7 +157,10 @@ pub(crate) fn detect_sensor(path: &str) -> Result<Sensor> {
             return Ok(Sensor::Wyvern);
         }
     }
-    Err(Error::InvalidData(format!("hyperspectral: could not auto-detect sensor for '{path}'; specify OpenOptions::sensor explicitly")))
+    Err(Error::InvalidData(format!(
+        "hyperspectral: could not auto-detect sensor for '{}'; specify OpenOptions::sensor explicitly",
+        crate::vsi::redact_diagnostic_location(path)
+    )))
 }
 
 pub(crate) fn open(path: &str, options: &OpenOptions) -> Result<SpectralCube> {
@@ -532,9 +545,23 @@ mod tests {
         assert!(prof.values[0].is_nan());
         assert!((prof.values[1] - 0.08).abs() < 1e-6);
 
+        // Curvilinear swath cubes refuse direct GeoTIFF/raster export.
+        assert!(matches!(cube.to_raster(), Err(Error::Unsupported(_))));
+
         let bgc = open_bytes(raw, "PACE_OCI_test.nc", &OpenOptions { variable: Some("chlor_a".into()), ..Default::default() }).unwrap();
         assert_eq!(bgc.shape(), (1, 2, 2));
+        assert!(bgc.wavelengths_nm().is_empty());
         assert_eq!(bgc.read_f32().unwrap(), vec![1.5, 2.5, 3.5, 4.5]);
+        let bgc_md = bgc.to_multidim().unwrap();
+        assert!(bgc_md.array("/wavelength").is_err());
+        assert_eq!(bgc_md.array("/chlor_a").unwrap().shape(), vec![2, 2]);
+
+        // Tightened filename heuristics do not misfire on unrelated names.
+        assert_eq!(detect_from_filename("space.tif"), None);
+        assert_eq!(detect_from_filename("workspace.tif"), None);
+        assert_eq!(detect_from_filename("angola_scene.tif"), None);
+        assert_eq!(detect_from_filename("PACE_OCI.20240501.nc"), Some(Sensor::Pace));
+        assert_eq!(detect_from_filename("ang20240101t120000_rfl"), Some(Sensor::Aviris));
     }
 
     #[test]

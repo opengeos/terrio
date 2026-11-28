@@ -49,6 +49,7 @@ fn open_raster_meta(
     backing: RasterBacking,
     options: &OpenOptions,
 ) -> Result<SpectralCube> {
+    let mut wavelength_source = "table";
     let wavelengths_nm = if let Some(ref wl) = options.wavelengths {
         if wl.len() != n_bands {
             return Err(Error::InvalidArgument(format!(
@@ -56,16 +57,25 @@ fn open_raster_meta(
                 wl.len()
             )));
         }
+        wavelength_source = "options";
         wl.clone()
     } else if let Some(vals) = super::enmap::parse_wavelength_metadata(metadata)
         && vals.len() == n_bands
     {
+        wavelength_source = "metadata";
         ensure_nm(&vals, None)
     } else if n_bands == DESIS_WAVELENGTHS_NM.len() {
         DESIS_WAVELENGTHS_NM.to_vec()
     } else {
+        wavelength_source = "index";
         (1..=n_bands).map(|i| i as f64).collect()
     };
+
+    if let Some(ref f) = options.fwhm
+        && f.len() != n_bands
+    {
+        return Err(Error::InvalidArgument(format!("hyperspectral(desis): supplied {} FWHM values for a {n_bands}-band cube", f.len())));
+    }
 
     Ok(SpectralCube {
         sensor: Sensor::Desis,
@@ -79,7 +89,7 @@ fn open_raster_meta(
         georef: Georeferencing::Grid { crs, geo_transform: gt },
         orthorectified: true,
         nodata,
-        attributes: serde_json::json!({"sensor": "desis"}),
+        attributes: serde_json::json!({"sensor": "desis", "wavelength_source": wavelength_source}),
         source: CubeSource::Raster { backing, scale: 1.0, offset: 0.0, fill_value: nodata, window: None },
     })
 }

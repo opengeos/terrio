@@ -103,7 +103,7 @@ impl PySpectralCube {
     /// CRS label ("EPSG:xxxx" or WKT), when available.
     #[getter]
     fn crs(&self) -> Option<String> {
-        self.inner.info().crs
+        self.inner.crs_name()
     }
 
     /// GDAL affine geotransform (x0, dx, rx, y0, ry, dy) for regular grid cubes.
@@ -314,7 +314,10 @@ fn open_hyperspectral(
     let opts = OpenOptions { sensor, ortho, variable, product, group, wavelengths, fwhm, stac_item_json, stac_url, metadata_xml };
     let inner = if src.cast::<PyBytes>().is_ok() {
         let bytes: Vec<u8> = src.extract()?;
-        let fname = filename.unwrap_or_else(|| "scene.nc".to_string());
+        let fname = filename.unwrap_or_else(|| {
+            let is_tiff = matches!(bytes.get(..4), Some(b"II*\0" | b"MM\0*" | b"II+\0" | b"MM\0+"));
+            if is_tiff { "scene.tif".to_string() } else { "scene.nc".to_string() }
+        });
         py.detach_result(|| hyperspectral::open_bytes(bytes, &fname, &opts)).py()?
     } else {
         let source = path_str(src)?;

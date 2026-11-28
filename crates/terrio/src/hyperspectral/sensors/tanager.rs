@@ -143,6 +143,7 @@ pub(crate) fn open_multidim(md: multidim::Dataset, source_path: Option<&str>, op
     // Wavelengths & FWHM precedence: options -> HDF5 dataset/attrs -> STAC eo:bands -> fallback indices.
     let (mut wl_nm, mut fwhm_nm) = read_wavelengths_from_hdf5(&md, &array, hdfeos_root, n_bands);
 
+    let mut wavelength_source = if wl_nm.is_some() { "hdf5" } else { "index" };
     if let Some(ref wl) = options.wavelengths {
         if wl.len() != n_bands {
             return Err(Error::InvalidArgument(format!(
@@ -151,6 +152,7 @@ pub(crate) fn open_multidim(md: multidim::Dataset, source_path: Option<&str>, op
             )));
         }
         wl_nm = Some(wl.clone());
+        wavelength_source = "options";
     }
     if let Some(ref f) = options.fwhm {
         if f.len() != n_bands {
@@ -169,12 +171,14 @@ pub(crate) fn open_multidim(md: multidim::Dataset, source_path: Option<&str>, op
                 .map_err(|e| Error::InvalidArgument(format!("hyperspectral(tanager): invalid STAC JSON: {e}")))?;
             let (stac_wl, stac_fwhm) = parse_stac_eo_bands(&item, asset_key, n_bands)?;
             wl_nm = Some(stac_wl);
+            wavelength_source = "stac";
             if fwhm_nm.is_none() {
                 fwhm_nm = stac_fwhm;
             }
         } else if let Some(ref url) = options.stac_url {
             let (stac_wl, stac_fwhm) = fetch_stac_eo_bands(url, asset_key, n_bands)?;
             wl_nm = Some(stac_wl);
+            wavelength_source = "stac";
             if fwhm_nm.is_none() {
                 fwhm_nm = stac_fwhm;
             }
@@ -182,6 +186,7 @@ pub(crate) fn open_multidim(md: multidim::Dataset, source_path: Option<&str>, op
             && let Some((stac_wl, stac_fwhm)) = find_sibling_stac_eo_bands(path, asset_key, n_bands)
         {
             wl_nm = Some(stac_wl);
+            wavelength_source = "stac";
             if fwhm_nm.is_none() {
                 fwhm_nm = stac_fwhm;
             }
@@ -198,6 +203,7 @@ pub(crate) fn open_multidim(md: multidim::Dataset, source_path: Option<&str>, op
         "data_path": array.info.path,
         "scale_factor": scale,
         "add_offset": offset,
+        "wavelength_source": wavelength_source,
     });
 
     Ok(SpectralCube {
@@ -215,7 +221,7 @@ pub(crate) fn open_multidim(md: multidim::Dataset, source_path: Option<&str>, op
         attributes: attrs,
         source: CubeSource::Multidim {
             array,
-            band_axis,
+            band_axis: Some(band_axis),
             row_axis,
             col_axis,
             scale,
@@ -350,9 +356,27 @@ fn find_sibling_stac_eo_bands(source_path: &str, asset_key: &str, expected_bands
     if !candidate.is_file() {
         return None;
     }
-    let bytes = std::fs::read(&candidate).ok()?;
-    let item: Value = serde_json::from_slice(&bytes).ok()?;
-    parse_stac_eo_bands(&item, asset_key, expected_bands).ok()
+    let bytes = match std::fs::read(&candidate) {
+        Ok(b) => b,
+        Err(e) => {
+            crate::warnings::warn(format!("hyperspectral(tanager): could not read sibling STAC '{}': {e}", candidate.display()));
+            return None;
+        }
+    };
+    let item: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::warnings::warn(format!("hyperspectral(tanager): invalid JSON in sibling STAC '{}': {e}", candidate.display()));
+            return None;
+        }
+    };
+    match parse_stac_eo_bands(&item, asset_key, expected_bands) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            crate::warnings::warn(format!("hyperspectral(tanager): ignoring sibling STAC '{}': {e}", candidate.display()));
+            None
+        }
+    }
 }
 
 #[cfg(remote)]
