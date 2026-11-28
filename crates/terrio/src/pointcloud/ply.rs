@@ -581,11 +581,10 @@ pub(crate) fn write_ply<W: Write + Seek>(cloud: &PointCloud, w: &mut W, options:
     pw.finish()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn ply_truncated_header_does_not_preallocate_unbounded_columns() {
         crate::par::alone(30, || {
