@@ -32,6 +32,7 @@
 //! | `TERRIO_HTTP_CACHE_SIZE` (bytes): the block cache of each open file, and the process-wide cache | `CPL_VSIL_CURL_CACHE_SIZE` | 67108864 |
 //! | `TERRIO_HTTP_USERAGENT` | `GDAL_HTTP_USERAGENT` | `terrio/VERSION` |
 //! | `TERRIO_HTTP_CAINFO` (PEM bundle added to Mozilla roots) | `GDAL_HTTP_CAINFO` | none |
+//! | `TERRIO_HTTP_UNSAFESSL=YES`: do not verify TLS certificates or hostnames (curl's `CURLOPT_SSL_VERIFYPEER=0` and `CURLOPT_SSL_VERIFYHOST=0`, which GDAL sets for it); takes precedence over a CA bundle, and its connections and cached bytes never share a pool or cache entry with verified ones | `GDAL_HTTP_UNSAFESSL` | off |
 //! | `TERRIO_HTTP_MULTIRANGE`: `PARALLEL` requests the byte runs of one read up to 8 at once; `SERIAL` one after another; `SINGLE_GET` (one multipart request in GDAL, not supported) as `SERIAL`; any other value is `PARALLEL` | `GDAL_HTTP_MULTIRANGE` | `PARALLEL` |
 //! | `TERRIO_HTTP_LOG=YES`: print each request, and each new process-wide connection pool, to standard error | `CPL_CURL_VERBOSE` | off |
 //! | `TERRIO_JSON_MAX_SIZE` (bytes, `K`, `M` or `G` suffixes): the largest JSON document fetched whole | `CPL_JSON_MAX_SIZE` | 100 MB |
@@ -43,7 +44,7 @@
 
 use crate::s3::{self, Credentials, S3Object};
 use crate::{Error, Result};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -151,6 +152,11 @@ pub struct HttpOptions {
     /// An additional PEM CA bundle, supplementing the compiled Mozilla roots.
     /// Loaded when a connection pool is built; a changed path creates a new pool.
     pub ca_bundle: Option<std::path::PathBuf>,
+    /// Do not verify TLS certificates or hostnames (`TERRIO_HTTP_UNSAFESSL=YES` /
+    /// `GDAL_HTTP_UNSAFESSL`, which GDAL 3.13.3 turns into curl's `CURLOPT_SSL_VERIFYPEER=0` and
+    /// `CURLOPT_SSL_VERIFYHOST=0`). Takes precedence over [`Self::ca_bundle`]; its connections
+    /// and cached bytes never share a pool or cache entry with verified ones.
+    pub unsafe_ssl: bool,
     /// Print each request to standard error.
     pub log: bool,
     /// The bytes a remote file's first request fetches (`GDAL_INGESTED_BYTES_AT_OPEN`), when more
@@ -173,6 +179,7 @@ impl Default for HttpOptions {
             cache_size: 64 * 1024 * 1024,
             user_agent: format!("terrio/{}", crate::VERSION),
             ca_bundle: None,
+            unsafe_ssl: false,
             log: false,
             ingested_bytes_at_open: None,
             parallel_ranges: true,
@@ -185,7 +192,13 @@ impl HttpOptions {
     pub fn from_env() -> Self {
         let d = Self::default();
         let var = |terrio: &str, gdal: &str| crate::config::get_any(&[terrio, gdal]).map(|v| v.trim().to_string());
-        let secs = |v: String| v.parse::<f64>().ok().filter(|s| s.is_finite() && *s >= 0.0).map(Duration::from_secs_f64);
+        let secs = |v: String| {
+            v.parse::<f64>()
+                .ok()
+                .and_then(|s| Duration::try_from_secs_f64(s).ok())
+                // ureq adds configured durations to Instant when computing request deadlines.
+                .filter(|d| std::time::Instant::now().checked_add(*d).is_some())
+        };
         Self {
             timeout: var("TERRIO_HTTP_TIMEOUT", "GDAL_HTTP_TIMEOUT").and_then(secs).filter(|t| !t.is_zero()),
             connect_timeout: var("TERRIO_HTTP_CONNECTTIMEOUT", "GDAL_HTTP_CONNECTTIMEOUT").and_then(secs).unwrap_or(d.connect_timeout),
@@ -198,6 +211,8 @@ impl HttpOptions {
             cache_size: var("TERRIO_HTTP_CACHE_SIZE", "CPL_VSIL_CURL_CACHE_SIZE").and_then(|v| v.parse().ok()).unwrap_or(d.cache_size),
             user_agent: var("TERRIO_HTTP_USERAGENT", "GDAL_HTTP_USERAGENT").unwrap_or(d.user_agent),
             ca_bundle: crate::config::get_any(&["TERRIO_HTTP_CAINFO", "GDAL_HTTP_CAINFO"]).map(Into::into),
+            unsafe_ssl: var("TERRIO_HTTP_UNSAFESSL", "GDAL_HTTP_UNSAFESSL")
+                .is_some_and(|v| matches!(v.to_ascii_uppercase().as_str(), "YES" | "ON" | "TRUE" | "1")),
             log: var("TERRIO_HTTP_LOG", "CPL_CURL_VERBOSE")
                 .is_some_and(|v| matches!(v.to_ascii_uppercase().as_str(), "YES" | "ON" | "TRUE" | "1")),
             // At most 64 MiB: a header, not a download.
@@ -773,14 +788,18 @@ impl Client {
 
     /// The file's key in the process-wide cache ([`FILE_CACHE`]): its URL, and a digest of the
     /// headers and credentials its requests carry (resolved when the client was created, as every
-    /// request sends them) and of where its redirects may lead, so that bytes fetched with a
-    /// credential are returned only to opens that would send the same one (GDAL keys its cache by
-    /// name alone), and bytes a redirect brought from another origin only to opens that would
-    /// follow it.
+    /// request sends them), of where its redirects may lead and of its TLS settings, so that bytes
+    /// fetched with a credential are returned only to opens that would send the same one (GDAL
+    /// keys its cache by name alone), bytes a redirect brought from another origin only to opens
+    /// that would follow it, and bytes fetched without certificate verification only to opens
+    /// that would not verify either.
     fn cache_key(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
-        h.update(format!("{:?}\n{}\n{:?}\n{:?}\n", self.remote, self.azure, self.redirects, self.options.ca_bundle).as_bytes());
+        h.update(
+            format!("{:?}\n{}\n{:?}\n{:?}\n{}\n", self.remote, self.azure, self.redirects, self.options.ca_bundle, self.options.unsafe_ssl)
+                .as_bytes(),
+        );
         for (k, v) in &self.headers {
             h.update(format!("{}: {v}\n", k.to_ascii_lowercase()).as_bytes());
         }
@@ -859,7 +878,7 @@ impl Client {
                     self.backoff(&mut attempt)?;
                     continue;
                 }
-                Err(e) => return Err(Error::Http(format!("{}: {e}", redact(&url)))),
+                Err(e) => return Err(http_error(&url, e)),
             };
             let status = status.unwrap_or_default();
             let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -1055,13 +1074,13 @@ impl Client {
             };
             match read {
                 Ok(_) => {}
-                Err(_) if attempt < self.options.max_retry => {
+                Err(ref e) if !is_tls_io(e) && attempt < self.options.max_retry => {
                     self.check_cancelled()?;
                     retry_warning(status, &self.url, self.options.retry_delay, attempt);
                     self.backoff(&mut attempt)?;
                     continue;
                 }
-                Err(e) => return Err(Error::Http(format!("{}: {e}", redact(&self.url)))),
+                Err(e) => return Err(http_io_error(&self.url, e)),
             }
             if limit.is_some_and(|limit| data.len() as u64 > limit) {
                 return Err(Error::Http(format!("{}: the response is larger than the range asked", redact(&self.url))));
@@ -1102,7 +1121,7 @@ impl Client {
         let n = io::copy(&mut body, out);
         let n = match n {
             Ok(n) => n,
-            Err(e) => return Err(Error::Http(format!("{}: {e}", redact(&self.url)))),
+            Err(e) => return Err(http_io_error(&self.url, e)),
         };
         record_fetch(&self.url, &self.stats_name(), n);
         if self.options.log {
@@ -1148,11 +1167,12 @@ thread_local! {
     static SHARED_AGENT: std::cell::RefCell<(u32, Option<ScopeAgent>)> = const { std::cell::RefCell::new((0, None)) };
 }
 
-/// The settings an agent is built with.
-type AgentSettings = (Option<Duration>, Duration, String, Option<std::path::PathBuf>);
+/// The settings an agent is built with. `unsafe_ssl` is part of them, so a pool of unverified
+/// connections is never shared with a verified one.
+type AgentSettings = (Option<Duration>, Duration, String, Option<std::path::PathBuf>, bool);
 
 fn agent_settings(options: &HttpOptions) -> AgentSettings {
-    (options.timeout, options.connect_timeout, options.user_agent.clone(), options.ca_bundle.clone())
+    (options.timeout, options.connect_timeout, options.user_agent.clone(), options.ca_bundle.clone(), options.unsafe_ssl)
 }
 
 /// An [`AgentScope`]'s agent, its settings and the id of the process it was built in.
@@ -1307,6 +1327,14 @@ fn new_agent_with(options: &HttpOptions, provider: tls::Provider) -> ureq::Agent
         .max_idle_connections(64)
         .max_idle_connections_per_host(64)
         .build();
+    if options.unsafe_ssl {
+        // Warn once per process: the switch is easy to leave on by accident.
+        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        WARNED.get_or_init(|| {
+            eprintln!("terrio: TERRIO_HTTP_UNSAFESSL is set: HTTPS certificates and hostnames are NOT verified");
+        });
+        return tls::without_verification(config, provider);
+    }
     if let Some(path) = &options.ca_bundle {
         return tls::with_bundle(config, path, provider);
     }
@@ -1624,21 +1652,85 @@ fn retry_warning(code: u16, url: &str, delay: Duration, attempt: u32) {
 
 /// Whether a request error is worth retrying.
 fn transient(e: &ureq::Error) -> bool {
-    matches!(e, ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed | ureq::Error::Protocol(_))
+    !is_tls_error(e) && matches!(e, ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed | ureq::Error::Protocol(_))
+}
+
+/// Whether a ureq error is a TLS failure: `ureq::Error::Tls` itself, or an I/O error whose source
+/// chain holds a `rustls::Error`. ureq 3.5.2 wraps handshake and TLS alert failures that way
+/// (observed: a refused self-signed certificate arrives as `Error::Io` carrying
+/// `rustls::Error::InvalidCertificate`).
+fn is_tls_error(e: &ureq::Error) -> bool {
+    match e {
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => true,
+        ureq::Error::Io(io) => is_tls_io(io),
+        _ => false,
+    }
+}
+
+/// Finds rustls failures in both I/O payloads and ordinary error source chains.
+fn is_tls_io(io: &io::Error) -> bool {
+    let mut source: Option<&dyn std::error::Error> = Some(io);
+    while let Some(error) = source {
+        if error.is::<rustls::Error>() {
+            return true;
+        }
+        source = error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .map(|inner| inner as &dyn std::error::Error)
+            .or_else(|| error.source());
+    }
+    false
+}
+
+/// Preserves TLS failures during streamed response-body reads, with a redacted locator.
+fn http_io_error(url: &str, error: io::Error) -> Error {
+    let message = format!("{}: {error}", redact(url));
+    if is_tls_io(&error) { Error::Tls(message) } else { Error::Http(message) }
+}
+
+/// A ureq request error as a terrio error: a TLS failure keeps its own [`Error::Tls`] variant, so
+/// callers can tell a certificate or handshake failure from another HTTP failure.
+pub(crate) fn http_error(url: &str, e: ureq::Error) -> Error {
+    let message = format!("{}: {e}", redact(url));
+    if is_tls_error(&e) && valid_tls_hostname(url) { Error::Tls(message) } else { Error::Http(message) }
+}
+
+/// Checks URL host syntax, independently of certificate name verification.
+fn valid_tls_hostname(url: &str) -> bool {
+    url.parse::<ureq::http::Uri>().is_ok_and(|uri| {
+        let Some(host) = uri.host() else { return false };
+        let host = host.strip_prefix('[').and_then(|value| value.strip_suffix(']')).unwrap_or(host);
+        rustls::pki_types::ServerName::try_from(host.to_owned()).is_ok()
+    })
 }
 
 /// The absolute URL a `Location` header points to.
 fn resolve_redirect(from: &str, location: &str) -> String {
-    if location.contains("://") {
+    let has_scheme = location.split_once("://").is_some_and(|(s, _)| {
+        let mut bytes = s.bytes();
+        bytes.next().is_some_and(|b| b.is_ascii_alphabetic()) && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    });
+    if has_scheme {
         return location.to_string();
     }
     let (scheme, rest) = from.split_once("://").unwrap_or(("https", from));
+    if location.starts_with("//") {
+        return format!("{scheme}:{location}");
+    }
     let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
     if location.starts_with('/') {
         format!("{scheme}://{host}{location}")
+    } else if location.starts_with('?') {
+        let path = from.split(['?', '#']).next().unwrap_or(from);
+        format!("{path}{location}")
     } else {
         let base = from.split(['?', '#']).next().unwrap_or(from);
-        format!("{}/{location}", base.rsplit_once('/').map_or(base, |(b, _)| b))
+        if base.split_once("://").is_some_and(|(_, r)| !r.contains('/')) {
+            format!("{base}/{location}")
+        } else {
+            format!("{}/{location}", base.rsplit_once('/').map_or(base, |(b, _)| b))
+        }
     }
 }
 
@@ -1989,7 +2081,7 @@ pub(crate) fn request_response(
                 backoff(&mut attempt);
                 continue;
             }
-            Err(e) => return Err(Error::Http(format!("{}: {e}", redact(&url)))),
+            Err(e) => return Err(http_error(&url, e)),
         };
         let status = response.status().as_u16();
         // A POST follows only 307 and 308, which keep the method and body.
@@ -2032,12 +2124,7 @@ pub(crate) fn request_response(
             continue;
         }
         let mut data = Vec::new();
-        response
-            .into_body()
-            .into_reader()
-            .take(cap.saturating_add(1))
-            .read_to_end(&mut data)
-            .map_err(|e| Error::Http(format!("{}: {e}", redact(&url))))?;
+        response.into_body().into_reader().take(cap.saturating_add(1)).read_to_end(&mut data).map_err(|e| http_io_error(&url, e))?;
         record_request(asked, &name, data.len() as u64, sent);
         if data.len() as u64 > cap {
             return Err(over_cap(&url, cap));
@@ -2063,6 +2150,125 @@ static FILE_CACHE: Mutex<FileCache> = Mutex::new(FileCache::new());
 fn file_cache() -> std::sync::MutexGuard<'static, FileCache> {
     crate::par::fork_safe();
     FILE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The blocks requests are fetching now, by file key, as (block size, block): a reader of a file
+/// waits for those another reader of it is fetching and takes them from the process-wide cache,
+/// rather than requesting them again (as several readers of one file's tiles, each reading part
+/// of them, do). The registry names the process that filled it: a forked child empties it of its
+/// parent's requests, which it does not have.
+static IN_FLIGHT: Mutex<InFlight> = Mutex::new(InFlight { pid: 0, files: BTreeMap::new() });
+
+/// How long a reader with no timeout of its own waits for another reader's request before it
+/// requests the bytes itself.
+const WAIT_IN_FLIGHT: Duration = Duration::from_secs(30);
+
+/// Signalled when blocks leave [`IN_FLIGHT`].
+static IN_FLIGHT_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+struct InFlight {
+    pid: u32,
+    files: BTreeMap<String, BTreeSet<(u64, u64)>>,
+}
+
+/// [`IN_FLIGHT`], emptied first in a process that did not fill it (a forked child).
+fn in_flight() -> std::sync::MutexGuard<'static, InFlight> {
+    crate::par::fork_safe();
+    let mut guard = IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.reset_if_forked();
+    guard
+}
+
+impl InFlight {
+    fn reset_if_forked(&mut self) {
+        let pid = std::process::id();
+        if self.pid != pid {
+            self.pid = pid;
+            self.files.clear();
+        }
+    }
+
+    fn fetching(&self, key: &str, block_size: u64, block: u64) -> bool {
+        self.files.get(key).is_some_and(|blocks| blocks.contains(&(block_size, block)))
+    }
+}
+
+/// Takes `blocks` of the file out of [`IN_FLIGHT`] (as they land in the cache, or when their
+/// fetch ends) and wakes the readers waiting for them.
+fn release_in_flight(key: &str, block_size: u64, blocks: impl IntoIterator<Item = u64>) {
+    let mut flight = in_flight();
+    let Some(fetching) = flight.files.get_mut(key) else { return };
+    let before = fetching.len();
+    for b in blocks {
+        fetching.remove(&(block_size, b));
+    }
+    let released = fetching.len() != before;
+    if fetching.is_empty() {
+        flight.files.remove(key);
+    }
+    drop(flight);
+    if released {
+        IN_FLIGHT_DONE.notify_all();
+    }
+}
+
+/// Waits until none of `blocks` of the file is being fetched, for `wait` at most, until a fork
+/// begins (so that the fork does not wait for it; the reader then requests the bytes itself, as
+/// it would have without the other reader), or until the read is cancelled (an error).
+fn wait_in_flight(key: &str, block_size: u64, blocks: &[u64], wait: Duration) -> io::Result<()> {
+    // A wait too long for the clock to reach has no end.
+    let until = Instant::now().checked_add(wait);
+    let cancel = CANCEL_READS.with_borrow(Clone::clone);
+    let mut flight = in_flight();
+    while blocks.iter().any(|&b| flight.fetching(key, block_size, b)) {
+        if cancel.iter().any(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(io::Error::other("request cancelled"));
+        }
+        if crate::par::fork_pending() {
+            break;
+        }
+        let left = match until {
+            Some(until) => match until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) {
+                Some(left) => left.min(CANCEL_POLL),
+                None => break,
+            },
+            None => CANCEL_POLL,
+        };
+        flight = IN_FLIGHT_DONE.wait_timeout(flight, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        flight.reset_if_forked();
+    }
+    Ok(())
+}
+
+/// Blocks a reader claimed in [`IN_FLIGHT`] while it fetches them; those still there leave it
+/// when the claim drops, on success, failure or panic, and the readers waiting for them go on.
+struct Claim {
+    key: String,
+    block_size: u64,
+    blocks: Vec<u64>,
+}
+
+impl Claim {
+    /// Claims those of `blocks` no other reader of the file is fetching. Returns the claim and
+    /// the blocks other readers are fetching.
+    #[cfg(test)]
+    fn take(key: &str, block_size: u64, blocks: &[u64]) -> (Self, Vec<u64>) {
+        let mut flight = in_flight();
+        let fetching = flight.files.entry(key.to_string()).or_default();
+        let (mine, others) = blocks.iter().partition(|&&b| fetching.insert((block_size, b)));
+        if fetching.is_empty() {
+            flight.files.remove(key);
+        }
+        (Self { key: key.to_string(), block_size, blocks: mine }, others)
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if !self.blocks.is_empty() {
+            release_in_flight(&self.key, self.block_size, self.blocks.iter().copied());
+        }
+    }
 }
 
 /// Whether a test holds [`cache_test_guard`]: the process-wide cache then drops nothing.
@@ -2108,13 +2314,15 @@ impl Drop for CacheTestGuard {
     }
 }
 
-/// Holds this module's process-wide locks (the cache of remote files, the request statistics,
-/// the path-specific options, the retry warnings and the process's agent) across a fork, for
-/// [`crate::par`]: the forking thread takes them before the process is copied and lets them go
-/// after, so that the child never starts with one held by a thread it does not have.
+/// Holds this module's process-wide locks (the cache of remote files, the requests in flight,
+/// the request statistics, the path-specific options, the retry warnings and the process's
+/// agent) across a fork, for [`crate::par`]: the forking thread takes them before the process is
+/// copied and lets them go after, so that the child never starts with one held by a thread it
+/// does not have.
 #[cfg(unix)]
 pub(crate) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
     held.push(Box::new(file_cache()));
+    held.push(Box::new(in_flight()));
     held.push(Box::new(stats(&HOST_STATS)));
     held.push(Box::new(stats(&FILE_STATS)));
     held.push(Box::new(path_options_write()));
@@ -2370,6 +2578,9 @@ struct Shared {
     max_blocks: usize,
     /// The size of the process-wide cache.
     shared_budget: u64,
+    /// The blocks this reader claimed in [`IN_FLIGHT`] for the fetch under way (sorted): those
+    /// it stores leave the registry; a gap block another reader claimed stays that reader's.
+    claimed: Vec<u64>,
     blocks: HashMap<u64, Arc<[u8]>>,
     /// Cached blocks, oldest first, for eviction.
     order: VecDeque<u64>,
@@ -2427,6 +2638,7 @@ impl RangeReader {
             block_size,
             max_blocks,
             shared_budget,
+            claimed: Vec::new(),
             blocks: HashMap::new(),
             order: VecDeque::new(),
             whole: None,
@@ -2794,6 +3006,7 @@ impl Shared {
 
     fn store(&mut self, first_block: u64, data: Vec<u8>) {
         let bs = self.block_size as usize;
+        let stored = first_block..first_block + data.len().div_ceil(bs) as u64;
         let mut cache = file_cache();
         for (i, chunk) in data.chunks(bs).enumerate() {
             let b = first_block + i as u64;
@@ -2811,6 +3024,13 @@ impl Shared {
                 self.order.push_back(b);
             }
         }
+        drop(cache);
+        // Readers waiting for these blocks take them now, not when the whole fetch ends.
+        if !self.mixed_origins && !self.claimed.is_empty() {
+            let landed: Vec<u64> = stored.filter(|b| self.claimed.binary_search(b).is_ok()).collect();
+            self.claimed.retain(|b| landed.binary_search(b).is_err());
+            release_in_flight(&self.key, self.block_size, landed);
+        }
     }
 
     /// Fetches the given blocks (sorted, not cached), merging runs separated by at most `gap`
@@ -2818,8 +3038,78 @@ impl Shared {
     /// the first request returned are not asked again. Separate runs are requested in parallel
     /// (see [`HttpOptions::parallel_ranges`] and [`Shared::fetch_runs_in_parallel`]), and stored
     /// in order as if fetched one after another.
+    ///
+    /// Blocks another reader of the file is fetching are not requested again: they are waited
+    /// for once this reader's own requests are answered, then taken from the process-wide cache
+    /// (fetched here after all if it does not hold them, as when that fetch failed).
     fn fetch_blocks(&mut self, blocks: &[u64], gap: u64) -> io::Result<()> {
         let blocks: Vec<u64> = blocks.iter().copied().filter(|&b| !self.load_cached_block(b)).collect();
+        // A reader whose responses came from several origins keeps them out of the cache.
+        // Nor is a block kept when the cache's budget is smaller: a waiter would find nothing.
+        if self.mixed_origins || blocks.is_empty() || self.shared_budget < self.block_size {
+            return self.fetch_blocks_now(&blocks, gap);
+        }
+        // Runs of the blocks, as `fetch_blocks_now` forms them. A run other readers are fetching
+        // whole is left to them. Any other run is fetched here whole, as without them, so that
+        // sharing never splits a request in two (scattered reads, such as many threads' pages,
+        // would otherwise send more and shorter requests, and wait between them). Only the runs
+        // whose requests go out at once (the first PARALLEL_RUNS, or one) are claimed: a reader waits
+        // only for requests under way, never for runs queued behind another reader's.
+        let mut runs = Vec::new();
+        let mut start = 0;
+        while start < blocks.len() {
+            let mut end = start + 1;
+            while end < blocks.len() && Self::joins(blocks[end - 1], blocks[end], gap) {
+                end += 1;
+            }
+            runs.push(&blocks[start..end]);
+            start = end;
+        }
+        let (mut fetch, mut others, mut mine) = (Vec::new(), Vec::new(), Vec::new());
+        {
+            let mut flight = in_flight();
+            let fetching = flight.files.entry(self.key.clone()).or_default();
+            let at_once = if self.client.options.parallel_ranges { PARALLEL_RUNS } else { 1 };
+            let mut sent = 0;
+            for run in runs {
+                if run.iter().all(|&b| fetching.contains(&(self.block_size, b))) {
+                    others.extend_from_slice(run);
+                    continue;
+                }
+                fetch.extend_from_slice(run);
+                if sent < at_once {
+                    sent += 1;
+                    mine.extend(run.iter().copied().filter(|&b| fetching.insert((self.block_size, b))));
+                }
+            }
+            if fetching.is_empty() {
+                flight.files.remove(&self.key);
+            }
+        }
+        let mut claim = Claim { key: self.key.clone(), block_size: self.block_size, blocks: mine };
+        self.claimed.clone_from(&claim.blocks);
+        let fetched = self.fetch_blocks_now(&fetch, gap);
+        // The claim keeps only the blocks that did not land: those that did left the registry
+        // then, and may since be another reader's claim.
+        claim.blocks = std::mem::take(&mut self.claimed);
+        // Released before waiting, so that two readers never wait for each other.
+        drop(claim);
+        fetched?;
+        if others.is_empty() || self.whole.is_some() {
+            return Ok(());
+        }
+        // A wait ends by the reader's own timeout at the latest, or after WAIT_IN_FLIGHT without
+        // one (a request may stall); the reader then requests the bytes itself.
+        let wait = self.client.options.timeout.unwrap_or(WAIT_IN_FLIGHT);
+        wait_in_flight(&self.key, self.block_size, &others, wait)?;
+        let missing: Vec<u64> = others.into_iter().filter(|&b| !self.blocks.contains_key(&b) && !self.load_cached_block(b)).collect();
+        // Requested again only once: a reader never waits twice.
+        self.fetch_blocks_now(&missing, gap)
+    }
+
+    /// Fetches the given blocks (sorted, not cached) as [`Shared::fetch_blocks`] does, whether or
+    /// not other readers of the file are fetching them.
+    fn fetch_blocks_now(&mut self, blocks: &[u64], gap: u64) -> io::Result<()> {
         // Runs of consecutive missing blocks (or separated by at most `gap` cached ones).
         let mut spans = Vec::new();
         let mut i = 0;
@@ -3298,6 +3588,44 @@ mod tests {
     use crate::vsi::listing::{xml_elements, xml_unescape};
 
     #[test]
+    fn tls_failures_keep_their_own_error_variant() {
+        let e = http_error("https://example.test/x", ureq::Error::Tls("certificate verify failed"));
+        assert!(
+            matches!(&e, crate::Error::Tls(m) if m.contains("certificate verify failed") && m.contains("https://example.test/x")),
+            "{e}"
+        );
+        assert!(matches!(http_error("https://example.test/x", ureq::Error::Io(std::io::Error::other("reset"))), crate::Error::Http(_)));
+        assert!(matches!(http_error("https://example.test/x", ureq::Error::StatusCode(500)), crate::Error::Http(_)));
+        for error in [
+            ureq::Error::Rustls(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)),
+            ureq::Error::Io(std::io::Error::other(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer))),
+        ] {
+            assert!(!transient(&error), "deterministic TLS errors must not retry: {error}");
+            assert!(matches!(http_error("https://example.test/x", error), Error::Tls(_)));
+        }
+        assert!(transient(&ureq::Error::Io(std::io::Error::other("connection reset"))));
+    }
+
+    #[test]
+    fn response_body_tls_failures_preserve_their_variant_and_redact_urls() {
+        for kind in [io::ErrorKind::InvalidData, io::ErrorKind::TimedOut] {
+            let nested = io::Error::new(kind, io::Error::other(rustls::Error::DecryptError));
+            assert!(is_tls_io(&nested));
+            let error = http_io_error("https://example.test/data?signature=secret", nested);
+            assert!(matches!(&error, Error::Tls(message) if message.contains("https://example.test/data") && !message.contains("secret")));
+        }
+        assert!(matches!(http_io_error("https://example.test/data", io::Error::other("connection reset")), Error::Http(_)));
+    }
+
+    #[test]
+    fn malformed_url_hosts_are_http_errors_even_from_the_default_tls_connector() {
+        assert!(matches!(http_error("https://bad..example/data", ureq::Error::Tls("invalid dns name")), Error::Http(_)));
+        for url in ["https://example.test/data", "https://127.0.0.1/data", "https://[::1]/data"] {
+            assert!(matches!(http_error(url, ureq::Error::Tls("certificate refused")), Error::Tls(_)), "{url}");
+        }
+    }
+
+    #[test]
     fn object_fetcher_uses_creation_options_without_inheriting_another_scope() {
         const CHILD: &str = "TERRIO_TEST_OBJECT_CREATION_OPTIONS";
         if std::env::var_os(CHILD).is_none() {
@@ -3509,6 +3837,10 @@ mod tests {
         NoContentRange,
         /// The first request is answered with its range; every later one with the whole file (200).
         FirstRangeOnly,
+        /// As `Ranges`, a range past the file's first bytes answered after 1 s.
+        Slow,
+        /// As `Slow`, the first range past the file's first bytes answered 404.
+        SlowFailingOnce,
     }
 
     /// Serves `data` on a local port. Returns the URL and a counter of the requests served.
@@ -3536,11 +3868,18 @@ mod tests {
                     }
                 }
                 counter.fetch_add(1, Ordering::SeqCst);
+                if matches!(mode, Mode::Slow | Mode::SlowFailingOnce) && range.is_some_and(|(a, _)| a > 0) {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
                 let head = |status: &str, extra: &str, len: usize| {
                     format!("HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n{extra}\r\n")
                 };
                 let response = match (mode, range) {
                     (Mode::Forbidden, _) => head("403 Forbidden", "", 0).into_bytes(),
+                    (Mode::SlowFailingOnce, Some((a, _))) if a > 0 && !failed => {
+                        failed = true;
+                        head("404 Not Found", "", 0).into_bytes()
+                    }
                     (Mode::BrokenBody, _) if !failed => {
                         failed = true;
                         [head("200 OK", "", data.len()).into_bytes(), data[..1024].to_vec()].concat()
@@ -3586,6 +3925,185 @@ mod tests {
 
     fn test_data() -> Vec<u8> {
         (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect()
+    }
+
+    /// Two readers of a file that want the same bytes at once send one request for them: the
+    /// second waits for the first's response and takes its blocks from the process-wide cache.
+    #[test]
+    fn readers_of_a_file_share_a_request_in_flight() {
+        let _serial = cache_test_guard();
+        let data = test_data();
+        let (url, count) = serve(data.clone(), Mode::Slow);
+        let mut first = RangeReader::open_with(&Remote::Url(url.clone()), options()).unwrap();
+        let mut second = RangeReader::open_with(&Remote::Url(url), options()).unwrap();
+        let opened = count.load(Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let a = s.spawn(|| read_range(&mut first, 100_000, 40_000));
+            // the second asks while the first's request is in flight (answered after 1 s)
+            wait_for_request(&count, opened);
+            let b = s.spawn(|| read_range(&mut second, 110_000, 20_000));
+            assert_eq!(a.join().unwrap(), data[100_000..140_000]);
+            assert_eq!(b.join().unwrap(), data[110_000..130_000]);
+        });
+        // The second's blocks (26-31) are among the first's (24-34): one request.
+        assert_eq!(count.load(Ordering::SeqCst) - opened, 1);
+    }
+
+    /// A reader whose run another reader fetches only part of requests the whole run, as without
+    /// the other reader: sharing never splits a request in two.
+    #[test]
+    fn a_run_another_reader_fetches_part_of_is_requested_whole() {
+        let _serial = cache_test_guard();
+        let data = test_data();
+        let (url, count) = serve(data.clone(), Mode::Slow);
+        let mut first = RangeReader::open_with(&Remote::Url(url.clone()), options()).unwrap();
+        let mut second = RangeReader::open_with(&Remote::Url(url), options()).unwrap();
+        let opened = count.load(Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let a = s.spawn(|| read_range(&mut first, 110_000, 20_000));
+            wait_for_request(&count, opened);
+            // blocks 21-39, around the first's 26-31
+            let b = s.spawn(|| read_range(&mut second, 90_000, 70_000));
+            assert_eq!(a.join().unwrap(), data[110_000..130_000]);
+            assert_eq!(b.join().unwrap(), data[90_000..160_000]);
+        });
+        assert_eq!(count.load(Ordering::SeqCst) - opened, 2);
+    }
+
+    /// A reader waiting for another's request in flight requests the bytes itself when that
+    /// request fails.
+    #[test]
+    fn a_reader_requests_the_bytes_whose_request_in_flight_failed() {
+        let _serial = cache_test_guard();
+        let data = test_data();
+        let (url, count) = serve(data.clone(), Mode::SlowFailingOnce);
+        let mut first = RangeReader::open_with(&Remote::Url(url.clone()), options()).unwrap();
+        let mut second = RangeReader::open_with(&Remote::Url(url), options()).unwrap();
+        let opened = count.load(Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let a = s.spawn(|| {
+                first.seek(SeekFrom::Start(100_000)).unwrap();
+                first.read_exact(&mut [0u8; 40_000])
+            });
+            wait_for_request(&count, opened);
+            let b = s.spawn(|| read_range(&mut second, 110_000, 20_000));
+            assert!(a.join().unwrap().is_err());
+            assert_eq!(b.join().unwrap(), data[110_000..130_000]);
+        });
+        assert_eq!(count.load(Ordering::SeqCst) - opened, 2);
+    }
+
+    /// A reader waiting for another's request in flight stops waiting when its read is cancelled.
+    #[test]
+    fn a_cancelled_read_stops_waiting_for_a_request_in_flight() {
+        let _serial = cache_test_guard();
+        let data = test_data();
+        let (url, count) = serve(data.clone(), Mode::Slow);
+        let mut first = RangeReader::open_with(&Remote::Url(url.clone()), options()).unwrap();
+        let mut second = RangeReader::open_with(&Remote::Url(url), options()).unwrap();
+        let opened = count.load(Ordering::SeqCst);
+        let flag = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|s| {
+            let a = s.spawn(|| read_range(&mut first, 100_000, 40_000));
+            wait_for_request(&count, opened);
+            let b = s.spawn(|| {
+                let _scope = ReadCancellation::capture_with(flag.clone()).enter();
+                second.seek(SeekFrom::Start(110_000)).unwrap();
+                second.read_exact(&mut [0u8; 20_000])
+            });
+            // the second is waiting: all its blocks are among the first's
+            std::thread::sleep(Duration::from_millis(100));
+            flag.store(true, Ordering::SeqCst);
+            assert!(b.join().unwrap().is_err());
+            assert_eq!(a.join().unwrap(), data[100_000..140_000]);
+        });
+        assert_eq!(count.load(Ordering::SeqCst) - opened, 1);
+    }
+
+    /// A reader waiting for blocks another reader is fetching takes them as soon as they land,
+    /// before the rest of that reader's fetch ends.
+    #[test]
+    fn a_waiting_reader_takes_blocks_as_they_land() {
+        let _serial = cache_test_guard();
+        let data = test_data();
+        // Each of the first reader's two runs (blocks 24-26 and 48-50) is answered once opened.
+        let opened = [Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false))];
+        let gates = opened.clone();
+        let (url, gate) = serve_gated(data.clone(), move |first, _| {
+            let run = match first {
+                98_304 => &gates[0],
+                196_608 => &gates[1],
+                _ => return 206,
+            };
+            let until = Instant::now() + Duration::from_secs(10);
+            while !run.load(Ordering::SeqCst) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            206
+        });
+        let first = RangeReader::open_with(&Remote::Url(url.clone()), options()).unwrap();
+        let mut second = RangeReader::open_with(&Remote::Url(url), options()).unwrap();
+        std::thread::scope(|s| {
+            let a = s.spawn(|| first.prefetch(&[(100_000, 8_000), (200_000, 8_000)]));
+            gate.wait_until(|seen| seen.firsts.iter().filter(|&&f| f > 0).count() >= 2, Duration::from_secs(10));
+            // the second wants blocks 24-25, of the first's first run
+            let b = s.spawn(|| read_range(&mut second, 101_000, 4_000));
+            std::thread::sleep(Duration::from_millis(100));
+            opened[0].store(true, Ordering::SeqCst);
+            let until = Instant::now() + Duration::from_secs(5);
+            while !b.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let finished = b.is_finished();
+            opened[1].store(true, Ordering::SeqCst);
+            assert!(finished, "the second reader waited for the first's whole fetch");
+            assert_eq!(b.join().unwrap(), data[101_000..105_000]);
+            a.join().unwrap().unwrap();
+        });
+        // the second sent no request: the first's two runs are all the server saw
+        let mut asked = gate.ranges_asked();
+        asked.sort_unstable();
+        assert_eq!(asked, [98_304, 196_608]);
+    }
+
+    /// A wait for blocks another reader never releases ends at its limit, and the reader then
+    /// requests them itself.
+    #[test]
+    fn a_wait_for_a_request_in_flight_ends_at_its_limit() {
+        let (_claim, _) = Claim::take("a wait's limit", 4096, &[1]);
+        let started = Instant::now();
+        wait_in_flight("a wait's limit", 4096, &[1], Duration::from_millis(100)).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(100));
+    }
+
+    /// A fork ends a wait for another reader's request, as it cancels requests, rather than wait
+    /// for the wait's limit.
+    #[cfg(unix)]
+    #[test]
+    fn a_fork_ends_a_wait_for_a_request_in_flight() {
+        crate::par::alone(30, || {
+            let (claim, _) = Claim::take("a fork's wait", 4096, &[1]);
+            let waiter = std::thread::spawn(|| {
+                let started = Instant::now();
+                wait_in_flight("a fork's wait", 4096, &[1], Duration::from_secs(60)).unwrap();
+                started.elapsed()
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            let fork = crate::par::ForkInProgress::begin();
+            let waited = waiter.join().unwrap();
+            drop(fork);
+            drop(claim);
+            waited < Duration::from_secs(5)
+        });
+    }
+
+    /// Returns once the server has received a request more than the `seen` it had.
+    fn wait_for_request(count: &AtomicU64, seen: u64) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while count.load(Ordering::SeqCst) == seen {
+            assert!(Instant::now() < until, "no request reached the server");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn options() -> HttpOptions {
@@ -5409,7 +5927,7 @@ mod tests {
         let builds = std::cell::Cell::new(0);
         let options = HttpOptions::default();
         let settings =
-            |timeout: Option<Duration>| -> AgentSettings { (timeout, options.connect_timeout, options.user_agent.clone(), None) };
+            |timeout: Option<Duration>| -> AgentSettings { (timeout, options.connect_timeout, options.user_agent.clone(), None, false) };
         let get = |pid: u32, proxy: Option<&str>, timeout: Option<Duration>| {
             let proxy = vec![proxy.map(std::ffi::OsString::from)];
             cached_agent(&slot, pid, proxy, settings(timeout), || {
@@ -6852,5 +7370,177 @@ mod tests {
         let stats = fetch_stats_by_host().into_iter().find(|(host, _)| host == host_of(&base)).unwrap().1;
         assert_eq!(stats.requests, 1);
         assert_eq!(stats.bytes, crate::inspection::IDENTIFICATION_HEADER_BYTES as u64);
+    }
+
+    /// A self-signed certificate for `localhost`/`127.0.0.1` (openssl req -x509, 100-year,
+    /// RSA-2048, no passphrase), embedded so the test needs no key generation. It is not a trust
+    /// anchor anywhere, which is the point.
+    // gitleaks:allow -- test-only throwaway key for a localhost test server, not a credential.
+    const SELF_SIGNED_CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIDJzCCAg+gAwIBAgIUW+E7bqN6MDhOcuCum/n0CRWi9BIwDQYJKoZIhvcNAQEL\nBQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTEyNzE0MTIxOFoYDzIxMjYx\nMTAzMTQxMjE4WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0GCSqGSIb3DQEB\nAQUAA4IBDwAwggEKAoIBAQDPeor+RXgraMj7+yhn4sC+PJn/pt7OEo11aTUgSMj4\nQMgowj0/KSEx5MxEGOvvEiSPjcZ4DAXMi3y3WNLArSiKKjBguyI5Ui6NUgLlG9Dg\nYDf3Voo99IGYf5MAZ7T9LEVmn/d9Hnc9t3gqnoPBDYM0YiZBQCliHSRXA4Zxq+nj\nytIdKJVQNPunP83XaqHE6BiJ6QUrrX3Z7/i+SVTGWlvuMTMQMiR23+vhg/VLlwRS\nnuNptjpZJ3MYzWwfMN/1IzWyNR6MbQMplFecAWdOwTrqG640dRITzA2ek2ujS1hi\n9EMc4V/JaBNKDy60T6LuZgLCXB32xX4Ts48Btm5VkdrzAgMBAAGjbzBtMB0GA1Ud\nDgQWBBQsZu8FLTmhN3RZ0wLO6389WYdGLzAfBgNVHSMEGDAWgBQsZu8FLTmhN3RZ\n0wLO6389WYdGLzAPBgNVHRMBAf8EBTADAQH/MBoGA1UdEQQTMBGCCWxvY2FsaG9z\ndIcEfwAAATANBgkqhkiG9w0BAQsFAAOCAQEAg6MK+WDWN9MOuhlL8n1BW1gqgBwU\nJ7cvfCQ09uSA0IqPVF14kcxhJ3ro1YPIQCDvM/GCaDR4L77AtS+SqixXdSHuTcjm\nIjxe68kDuluoJ4TOBfZEdLvy/w1eJ5q8DxQeYXeysAuLJTOVY+jlEc/6Tfp8NEah\noEeXMq6GGAJYpwQEWbRQ8/4r/yYOYJCy9WBYScsg4/rS2edtcgePSJxenVMiVAPv\n/55oPdweHB/iq0GZ5nI5G7QE7j1K6cAeNDDXPP/5n8MYRiraAG/wqHpTGlOGoR0f\ngPkQWlPfG1y3c8OuCT/Y8Pnq88hYL6N5eNYhkqu8EhkFg7x7mk3lwlzdZA==\n-----END CERTIFICATE-----\n";
+    // gitleaks:allow -- test-only throwaway key for a localhost test server, not a credential.
+    const SELF_SIGNED_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDPeor+RXgraMj7\n+yhn4sC+PJn/pt7OEo11aTUgSMj4QMgowj0/KSEx5MxEGOvvEiSPjcZ4DAXMi3y3\nWNLArSiKKjBguyI5Ui6NUgLlG9DgYDf3Voo99IGYf5MAZ7T9LEVmn/d9Hnc9t3gq\nnoPBDYM0YiZBQCliHSRXA4Zxq+njytIdKJVQNPunP83XaqHE6BiJ6QUrrX3Z7/i+\nSVTGWlvuMTMQMiR23+vhg/VLlwRSnuNptjpZJ3MYzWwfMN/1IzWyNR6MbQMplFec\nAWdOwTrqG640dRITzA2ek2ujS1hi9EMc4V/JaBNKDy60T6LuZgLCXB32xX4Ts48B\ntm5VkdrzAgMBAAECggEAUgzeudbEQrqCPTBils7UNYdmyXT3CNzKZ4PPODDAlXid\nD41dRkSgNYiLhWSrrVRp9AF32xK6Gl2RWTq9wefYr+cmUaK/0pZfBZFIxs08yfcT\nOvPU4NJ4i9Pr0Q2yRCsFWSPq7maldlk/ou8kIK0U1Zr5EPXsR7pJnEWvHfYEHYpq\nQrKaxxb8VDXRrfDZgSwG6NKl2VnvdEQbBOzxHX5TbNeFZL4EooIoo4lAesc+wBv3\nKuz7OQTe0yVwrK0BKw34zwWdD3eqkNAX71FO1jC3SjWIKk01yqP119giostYoYa4\nNjvoBLEeVpeQbqHZfDKaIqva85HRO5EJ73859yy/wQKBgQDrCrXJVf0LLXO9DReM\nwfjpNba3uKV+UN5Cc1YB3M9yASRPzlbCO4UUvgW1PSaZIkfw65Aau7WwO3QWBA5I\nfXjw1UnPQwjryjmKe0o35wTuPIjc20pUu5FNDhdqZUqQegAKYVjY3VaOC4BxVZ4X\neSKPnqVMbnGZTODvKhKgH+21QQKBgQDh+qZh20teg5qhOzgWYRiew2qh17l9I/9D\nVpJdsHOHlDuAktLcU8s3F3ak9vA36UdfZKsfXPaSExhBW2+UEu2XJcL0UvM9lrYn\n4hM1FHFrHcOMtM/EWCXi2yYKjCiuiTP5OwfmWQBE5niVkk9/5Budj4bvpRLRVsFD\nwQxmD+v/MwKBgQCjduhk5Qu+mVbUFWXafBDryHKSJbXbOszI9EPNuc8AX7DsW/nU\nzeZJPbrkiGnuuHvGH14yaXf73+1lXl68pZ7WB9B0eA+dRSBtoj9Ez8OLGMiqqUxx\nz51HNNSuJ1ILVv3uOjO7Z3xJ/8/NgpkXhCS4M8KMfIc+8cvCKcWYXXxJwQKBgD7x\nH5K2EAIdSd6Krg6dsMvXxkWZ3pJaimjpHg92bFdhFEm1m4G+3SVVJbjBBxuroDOT\nyI4NyKfbJbBelW967i5hWDHRQOrwpX/qWks4jHa3bZYtbolTvAm53JinfVVP5egP\nZx3jwE1wnDmc7QPEN2Tla0IoiltAfMgwZxGucZ89AoGAAuZ/3UbUdJB7fyG99zC2\ncNHgDCzc1/5o8S6BoXL5BsccFUucd1Qc7a8ASzEGbtT3IDLxKiAZft/Ppbg/0Wkk\nNX23GfPshEi7ipDp72UT+Aa5QRcZTf/tjei6BLEYa37q3+W1hn9bdV4E/5/ZXBTx\nhCHOW9TxjMniEPuPLdb1IRI=\n-----END PRIVATE KEY-----\n";
+
+    /// Serves `body` over TLS on a local port with the embedded self-signed certificate.
+    /// Returns the URL.
+    fn serve_tls_self_signed(body: Vec<u8>) -> String {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let mut certs = Vec::new();
+        let mut key = None;
+        for item in ureq::tls::parse_pem(format!("{SELF_SIGNED_CERT}{SELF_SIGNED_KEY}").as_bytes()) {
+            match item.unwrap() {
+                ureq::tls::PemItem::Certificate(c) => certs.push(CertificateDer::from(c.der().to_vec())),
+                // The embedded key is PKCS#8 ("BEGIN PRIVATE KEY").
+                ureq::tls::PemItem::PrivateKey(k) => {
+                    key = Some(PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(k.der().to_vec())))
+                }
+                _ => {}
+            }
+        }
+        let provider = tls::crypto_provider().expect("TLS cryptography for the test server");
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key.unwrap())
+            .unwrap();
+        let config = std::sync::Arc::new(config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/data", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let config = config.clone();
+                let body = body.clone();
+                std::thread::spawn(move || {
+                    let mut conn = rustls::ServerConnection::new(config).unwrap();
+                    while conn.is_handshaking() {
+                        if conn.complete_io(&mut stream).is_err() {
+                            return;
+                        }
+                    }
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match conn.reader().read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                request.extend_from_slice(&chunk[..n]);
+                                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = conn.writer().write_all(head.as_bytes());
+                    let _ = conn.writer().write_all(&body);
+                    let _ = conn.complete_io(&mut stream);
+                });
+            }
+        });
+        url
+    }
+
+    /// `TERRIO_HTTP_UNSAFESSL=YES` (or GDAL's `GDAL_HTTP_UNSAFESSL`) makes HTTPS accept a
+    /// self-signed certificate, on its own connection pool; the default refuses it. As GDAL
+    /// 3.13.3's `GDAL_HTTP_UNSAFESSL` (curl's `CURLOPT_SSL_VERIFYPEER=0`).
+    #[test]
+    fn unsafessl_skips_tls_verification_on_its_own_pool() {
+        if tls::crypto_provider().is_err() {
+            eprintln!("TLS verification integration check skipped: no TLS cryptography on this CPU");
+            return;
+        }
+        let url = serve_tls_self_signed(b"secure-body".to_vec());
+        // The default agent refuses the self-signed certificate.
+        assert!(request("GET", &url, None, &[], 1024, Redirects::SameOrigin).is_err());
+        // The option, read from the environment under either name, accepts it.
+        for name in ["TERRIO_HTTP_UNSAFESSL", "GDAL_HTTP_UNSAFESSL"] {
+            crate::config::push_scope(HashMap::from([(name.to_string(), Some("YES".to_string()))]));
+            let options = HttpOptions::from_env();
+            assert!(options.unsafe_ssl, "{name}");
+            assert_eq!(request("GET", &url, None, &[], 1024, Redirects::SameOrigin).unwrap(), b"secure-body");
+            crate::config::pop_scope();
+        }
+        assert!(!HttpOptions::from_env().unsafe_ssl, "unset again");
+        // Verified and unverified clients never share a connection pool.
+        let verified = agent_settings(&HttpOptions::default());
+        let unverified = agent_settings(&HttpOptions { unsafe_ssl: true, ..Default::default() });
+        assert_ne!(verified, unverified);
+    }
+
+    /// Bytes fetched without certificate verification never reach a verified open of the same URL:
+    /// `cache_key` includes `unsafe_ssl`, so the verified open misses the cache and makes a real
+    /// TLS connection, which the self-signed certificate fails.
+    #[test]
+    fn unsafe_ssl_never_shares_cached_bytes_with_a_verified_open() {
+        if tls::crypto_provider().is_err() {
+            eprintln!("TLS cache isolation integration check skipped: no TLS cryptography on this CPU");
+            return;
+        }
+        let _serial = cache_test_guard();
+        let url = serve_tls_self_signed(b"cached-body".to_vec());
+        let remote = Remote::Url(url.clone());
+        crate::config::push_scope(HashMap::from([("TERRIO_HTTP_UNSAFESSL".to_string(), Some("YES".to_string()))]));
+        let body = get(&remote);
+        crate::config::pop_scope();
+        assert_eq!(body.unwrap(), b"cached-body");
+        let err = get(&remote).unwrap_err();
+        assert!(matches!(err, Error::Tls(_)), "the verified open made a real TLS connection and failed: {err}");
+    }
+
+    /// A real certificate failure from ureq 3.5.2 (the version in Cargo.lock) surfaces as
+    /// `Error::Tls`, not `Error::Http`: the default agent refuses the self-signed server's
+    /// certificate during the handshake.
+    #[test]
+    fn a_real_certificate_failure_is_error_tls() {
+        if tls::crypto_provider().is_err() {
+            eprintln!("TLS certificate integration check skipped: no TLS cryptography on this CPU");
+            return;
+        }
+        let url = serve_tls_self_signed(b"x".to_vec());
+        let err = get(&Remote::Url(url)).unwrap_err();
+        assert!(matches!(err, Error::Tls(_)), "{err}");
+    }
+
+    #[test]
+    fn from_env_ignores_overflowing_finite_timeouts() {
+        struct PopScope;
+        impl Drop for PopScope {
+            fn drop(&mut self) {
+                crate::config::pop_scope();
+            }
+        }
+        for value in ["1e30", "1e19"] {
+            crate::config::push_scope(std::collections::HashMap::from([
+                ("TERRIO_HTTP_TIMEOUT".into(), Some(value.into())),
+                ("TERRIO_HTTP_CONNECTTIMEOUT".into(), Some(value.into())),
+                ("TERRIO_HTTP_RETRY_DELAY".into(), Some(value.into())),
+            ]));
+            let _guard = PopScope;
+            let opts = HttpOptions::from_env();
+            let def = HttpOptions::default();
+            assert_eq!(opts.timeout, None, "{value}");
+            assert_eq!(opts.connect_timeout, def.connect_timeout, "{value}");
+            assert_eq!(opts.retry_delay, def.retry_delay, "{value}");
+        }
+    }
+
+    #[test]
+    fn resolve_redirect_handles_protocol_relative_and_query_scheme() {
+        assert_eq!(resolve_redirect("https://origin.example/a/b", "//cdn.example/tile.tif"), "https://cdn.example/tile.tif");
+        assert_eq!(
+            resolve_redirect("https://origin.example/a/b", "/download?next=https://other.example/x"),
+            "https://origin.example/download?next=https://other.example/x"
+        );
+        assert_eq!(
+            resolve_redirect("https://origin.example/a/b", "next?url=https://other.example/x"),
+            "https://origin.example/a/next?url=https://other.example/x"
+        );
+        assert_eq!(
+            resolve_redirect("https://origin.example/a/b", "?next=https://other.example/x"),
+            "https://origin.example/a/b?next=https://other.example/x"
+        );
+        assert_eq!(resolve_redirect("https://origin.example", "next"), "https://origin.example/next");
+        assert_eq!(resolve_redirect("https://origin.example/a/b", "https://cdn.example/c"), "https://cdn.example/c");
     }
 }

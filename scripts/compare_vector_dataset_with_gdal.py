@@ -18,7 +18,10 @@ Commands compared (the complete suite requires GDAL 3.13 or newer):
   column names, geometry types, CRS codes, field names, types, subtypes, widths, precisions,
   nullability, unique constraints and defaults. GeoJSON list properties (the repository's
   ``tests/data/geojson_lists`` fixtures) are compared too, and so are their types and values
-  after ``terrio convert``, read back by GDAL.
+  after ``terrio convert``, read back by GDAL. So are the properties GDAL types as lists in
+  GML (``tests/data/gml_lists``, read with and without their ``.xsd``): their types, subtypes
+  and values after ``terrio convert`` to GeoJSON, read back by GDAL, against GDAL's reading of
+  the GML.
 - create: datasets created from a template (``--like``), an exported schema and explicit
   fields, read back by GDAL, against ``ogr2ogr -limit 0`` and GDAL's API.
 - set-field-type: conversions of real fields and of a matrix of edge values between every
@@ -98,18 +101,20 @@ def has_gdal_command(*words):
 
 
 LISTS = Path(__file__).resolve().parent.parent / "crates" / "terrio" / "tests" / "data" / "geojson_lists"
+GML_LISTS = LISTS.parent / "gml_lists"
 
 
-def read_fields(path):
+def read_fields(path, open_options=()):
     """The fields GDAL reads of a dataset's first layer: each one's type, subtype and values.
 
     Args:
         path: The dataset.
+        open_options: GDAL open options.
 
     Returns:
         ``{name: (type, subtype, [values])}``, lists as lists and other values as text.
     """
-    ds = ogr.Open(str(path))
+    ds = gdal.OpenEx(str(path), gdal.OF_VECTOR, open_options=list(open_options))
     layer = ds.GetLayer(0)
     defn = layer.GetLayerDefn()
     out = {}
@@ -571,6 +576,46 @@ def compare_schemas(name, mine, ref, known=()):
     return {"name": name, "status": status, "detail": "; ".join(problems + notes), "fields": fields}
 
 
+def gpkg_json_cases(terrio, work):
+    """Compare JSON subtype, field values and schema extension validity with GDAL."""
+    source = work / "json-columns.gpkg"
+    copy = work / "json-columns-copy.gpkg"
+    ds = ogr.GetDriverByName("GPKG").CreateDataSource(str(source), options=["VERSION=1.4"])
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(4326)
+    layer = ds.CreateLayer("places", srs, ogr.wkbPoint)
+    for name in ("payload", "plain", "all_null"):
+        field = ogr.FieldDefn(name, ogr.OFTString)
+        if name != "plain":
+            field.SetSubType(ogr.OFSTJSON)
+        layer.CreateField(field)
+    for x, y, value in ((151.2, -33.9, "[9007199254740993, 2]"), (150.9, -34.0, '{"name": "Wollongong"}')):
+        feature = ogr.Feature(layer.GetLayerDefn())
+        feature.SetGeometry(ogr.CreateGeometryFromWkt(f"POINT ({x} {y})"))
+        feature.SetField("payload", value)
+        feature.SetField("plain", value)
+        layer.CreateFeature(feature)
+    ds.Close()
+    reference_schema = gdal_schema(source)
+    ref = read_fields(source)
+    assert ref["payload"][:2] == ("String", "JSON")
+    assert ref["plain"][:2] == ("String", "None")
+    assert ref["all_null"] == ("String", "JSON", [None, None])
+    yield compare_schemas("export-schema-gpkg-json", terrio_schema(terrio, source), reference_schema)
+    run([terrio, "convert", source, copy])
+    yield compare_schemas("export-schema-gpkg-json-copy", terrio_schema(terrio, copy), reference_schema)
+    yield compare_dumps("convert-gpkg-json", dump(copy), dump(source))
+    yield compare_features("convert-gpkg-json-values", read_fields(copy), ref)
+    error = validate_gpkg(copy)
+    with sqlite3.connect(copy) as sql:
+        integrity = sql.execute("PRAGMA integrity_check").fetchone()[0]
+    yield {
+        "name": "convert-gpkg-json-valid",
+        "status": IDENTICAL if not error and integrity == "ok" else DIFFERS,
+        "detail": error or f"SQLite integrity check: {integrity}",
+    }
+
+
 # ------------------------------------------------------------------------------------------------
 # set-field-type edge matrix
 # ------------------------------------------------------------------------------------------------
@@ -618,11 +663,10 @@ def make_matrix_source(path):
     ds = None
 
 
-# Known differences: terrio stores these subtypes in its own types (see the module docstring;
-# GeoPackage JSON fields are written as TEXT without their gpkg_data_columns MIME type);
+# Known differences: terrio stores these numeric subtypes in its own types (see the module docstring).
 # GDAL keeps Integer values unchanged when only the subtype changes (Integer to Boolean or
 # Int16), while terrio's booleans hold 0 or 1 and its Int16 values are clamped.
-KNOWN_TYPES = ("Integer(Int16)", "Real(Float32)", "String(JSON)")
+KNOWN_TYPES = ("Integer(Int16)", "Real(Float32)")
 
 
 def main():
@@ -681,6 +725,8 @@ def main():
             # GeoParquet int64 columns are Integer64 in GDAL whatever their values.
             known = (("*", "*", "type"),)
         case(compare_schemas(f"export-schema-{path.name}", terrio_schema(t, path), gdal_schema(path), known))
+    for comparison in gpkg_json_cases(t, work):
+        case(comparison)
     # GeoJSON properties GDAL types as lists (and the JSON and scalars around them), from the
     # repository's fixtures, and their values after a conversion by terrio, read back by GDAL.
     for path in sorted(LISTS.glob("cases.geojson*")):
@@ -689,6 +735,25 @@ def main():
         out.unlink(missing_ok=True)
         run([t, "convert", path, out])
         case(compare_features(f"convert-lists-{path.name}", read_fields(out), read_fields(path)))
+    # GML properties GDAL types as lists, with the schema next to the file and alone: their
+    # types and values after a conversion by terrio to GeoJSON, read back by GDAL.
+    for path in sorted(GML_LISTS.glob("*.gml")):
+        for tag, schema in (("xsd", path.with_suffix(".xsd")), ("alone", None)):
+            if tag == "xsd" and not schema.exists():
+                continue
+            src_dir = work / f"gml-lists-{tag}"
+            src_dir.mkdir(exist_ok=True)
+            src = src_dir / path.name
+            shutil.copy(path, src)
+            if schema:
+                shutil.copy(schema, src_dir / schema.name)
+            ref = read_fields(src, ["WRITE_GFS=NO"])
+            # A list null in every feature has no type in the GeoJSON written of it.
+            lists = {k: v for k, v in ref.items() if v[0].endswith("List") and any(x is not None for x in v[2])}
+            out = work / f"gml-lists-{tag}-{path.stem}.geojson"
+            run([t, "convert", src, out])
+            mine = read_fields(out)
+            case(compare_features(f"convert-gml-lists-{tag}-{path.name}", {k: mine.get(k) for k in lists}, lists))
 
     # -- create ------------------------------------------------------------------------------
     # GDAL 3.13's gdal vector create when this GDAL has it; otherwise ogr2ogr -limit 0 and
