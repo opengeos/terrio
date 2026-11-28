@@ -75,6 +75,52 @@ fn parse_header(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Spectral metadata parsed from an ENVI `.hdr` file.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EnviSpectralHeader {
+    /// Band center wavelengths (in [`wavelength_units`], typically nanometers or micrometers).
+    pub wavelengths: Vec<f64>,
+    /// Declared wavelength units (for example `"Nanometers"` or `"Micrometers"`).
+    pub wavelength_units: Option<String>,
+    /// Full width at half maximum per band.
+    pub fwhm: Vec<f64>,
+    /// Bad-band list (`1` = good, `0` = bad).
+    pub bbl: Vec<u8>,
+    /// Band names, when present.
+    pub band_names: Vec<String>,
+    /// Data ignore (nodata) value, when present.
+    pub data_ignore_value: Option<f64>,
+    /// Reflectance scale factor, when present.
+    pub reflectance_scale_factor: Option<f64>,
+}
+
+/// Parses a comma-separated list of finite `f64` values from an ENVI `{...}` field.
+fn parse_f64_list(raw: &str) -> Vec<f64> {
+    raw.split(',').filter_map(|s| common::parse_f64(s.trim())).collect()
+}
+
+/// Parses spectral metadata from an ENVI header or data file path.
+#[allow(dead_code)]
+pub(crate) fn read_spectral_header(path: &Path) -> Result<EnviSpectralHeader> {
+    let header = header_path(path).ok_or_else(|| Error::InvalidData(format!("{}: no ENVI header", path.display())))?;
+    let h = parse_header(&std::fs::read_to_string(&header)?);
+    let get = |k: &str| h.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    Ok(EnviSpectralHeader {
+        wavelengths: get("wavelength").map(parse_f64_list).unwrap_or_default(),
+        wavelength_units: get("wavelength units").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        fwhm: get("fwhm").map(parse_f64_list).unwrap_or_default(),
+        bbl: get("bbl")
+            .map(|raw| raw.split(',').filter_map(|s| s.trim().parse::<f64>().ok().map(|v| u8::from(v != 0.0))).collect())
+            .unwrap_or_default(),
+        band_names: get("band names")
+            .map(|names| names.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect())
+            .unwrap_or_default(),
+        data_ignore_value: get("data ignore value").and_then(common::parse_f64),
+        reflectance_scale_factor: get("reflectance scale factor").and_then(common::parse_f64),
+    })
+}
+
 /// [`open`] for a file `raw_opener` recognised by the ENVI header beside it (or as that header),
 /// whatever driver its name points to: refused when the process-wide allow-list leaves ENVI out,
 /// as a data file named for another driver (`e.img`, Imagine's) reaches this point as that
@@ -127,6 +173,18 @@ pub(crate) fn open(path: &Path) -> Result<RawRaster> {
     if let Some(names) = get("band names") {
         for (i, name) in names.split(',').map(str::trim).filter(|n| !n.is_empty()).enumerate() {
             raster.metadata.push((format!("band_{}_name", i + 1), name.to_string()));
+        }
+    }
+    for (hdr_key, meta_key) in [
+        ("wavelength", "wavelength"),
+        ("wavelength units", "wavelength_units"),
+        ("fwhm", "fwhm"),
+        ("bbl", "bbl"),
+        ("reflectance scale factor", "reflectance_scale_factor"),
+    ] {
+        if let Some(val) = get(hdr_key).map(str::trim).filter(|v| !v.is_empty()) {
+            let normalized = val.split_whitespace().collect::<Vec<_>>().join(" ");
+            raster.metadata.push((meta_key.to_string(), normalized));
         }
     }
     RawRaster::open(RasterDataset::with_driver(raster, RasterDriver::ENVI, nodata.is_some()), &data, layout, &[&header])
@@ -305,5 +363,33 @@ mod tests {
             assert_eq!(ds.crs().epsg, Some(32611));
             assert_eq!(ds.geo_transform(), [500000.0, 30.0, 0.0, 4100000.0, 0.0, -30.0]);
         }
+    }
+
+    #[test]
+    fn reads_spectral_header_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_file = dir.path().join("cube.dat");
+        let hdr_file = dir.path().join("cube.hdr");
+        std::fs::write(&data_file, vec![0u8; 2 * 2 * 3 * 4]).unwrap();
+        std::fs::write(
+            &hdr_file,
+            "ENVI\nsamples = 2\nlines = 2\nbands = 3\ndata type = 4\ninterleave = bsq\nbyte order = 0\nwavelength units = Nanometers\nwavelength = {\n 450.5, 550.25,\n 650.75}\nfwhm = { 5.0, 5.1, 5.2 }\nbbl = { 1, 0, 1 }\nreflectance scale factor = 10000.0\ndata ignore value = -9999\n",
+        )
+        .unwrap();
+        let spectral = read_spectral_header(&data_file).unwrap();
+        assert_eq!(spectral.wavelengths, vec![450.5, 550.25, 650.75]);
+        assert_eq!(spectral.wavelength_units.as_deref(), Some("Nanometers"));
+        assert_eq!(spectral.fwhm, vec![5.0, 5.1, 5.2]);
+        assert_eq!(spectral.bbl, vec![1, 0, 1]);
+        assert_eq!(spectral.reflectance_scale_factor, Some(10000.0));
+        assert_eq!(spectral.data_ignore_value, Some(-9999.0));
+
+        let ds = super::open(&data_file).and_then(common::RawRaster::read).unwrap();
+        let meta = |k: &str| ds.raster.metadata.iter().find(|(mk, _)| mk == k).map(|(_, v)| v.as_str());
+        assert_eq!(meta("wavelength_units"), Some("Nanometers"));
+        assert_eq!(meta("wavelength"), Some("450.5, 550.25, 650.75"));
+        assert_eq!(meta("fwhm"), Some("5.0, 5.1, 5.2"));
+        assert_eq!(meta("bbl"), Some("1, 0, 1"));
+        assert_eq!(meta("reflectance_scale_factor"), Some("10000.0"));
     }
 }

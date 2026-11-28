@@ -389,10 +389,47 @@ fn group(g: &NcGroup, p: &str, file: &Arc<NcFile>, hdf: Option<&hdf5_reader::Hdf
 }
 fn dataset(file: NcFile, hdf: Option<hdf5_reader::Hdf5File>, driver: &str) -> Result<Dataset> {
     let file = Arc::new(file);
-    let mut root = group(file.root_group().map_err(error)?, "/", &file, hdf.as_ref(), &[])?;
+    let hdf = hdf.map(Arc::new);
+    let mut root = group(file.root_group().map_err(error)?, "/", &file, hdf.as_deref(), &[])?;
+    root.string_source = Some(StringSource::Netcdf { file, hdf });
     resolve_coordinates(&mut root);
     Ok(Dataset { driver: driver.into(), root })
 }
+
+pub(super) fn read_strings(file: &NcFile, hdf: Option<&hdf5_reader::Hdf5File>, name: &str) -> Result<Vec<String>> {
+    let trimmed = name.trim_start_matches('/');
+    if let Some(hdf) = hdf
+        && let Ok(ds) = hdf.dataset(name).or_else(|_| hdf.dataset(trimmed))
+        && let Ok(strings) = ds.read_strings()
+    {
+        return Ok(strings.into_iter().map(|s| s.trim_end_matches('\0').to_string()).collect());
+    }
+    let var = file.variable(trimmed).map_err(|_| bad(format!("no string dataset named '{name}'")))?;
+    match &var.dtype {
+        NcType::Char => {
+            let raw = file.read_variable_native_bytes(trimmed).map_err(error)?;
+            let shape: Vec<usize> = var.shape().into_iter().map(|n| usize::try_from(n).map_err(error)).collect::<Result<_>>()?;
+            match shape.as_slice() {
+                [] | [_] => {
+                    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                    Ok(vec![String::from_utf8_lossy(&raw[..end]).into_owned()])
+                }
+                [n, width] => {
+                    let mut out = Vec::with_capacity(*n);
+                    for chunk in raw.chunks(*width).take(*n) {
+                        let end = chunk.iter().position(|&b| b == 0).unwrap_or(chunk.len());
+                        out.push(String::from_utf8_lossy(&chunk[..end]).into_owned());
+                    }
+                    Ok(out)
+                }
+                _ => Err(bad(format!("char dataset '{name}' has unsupported rank {}", shape.len()))),
+            }
+        }
+        NcType::String => file.read_variable_as_strings(trimmed).map_err(error),
+        other => Err(bad(format!("dataset '{name}' has non-string type {other:?}"))),
+    }
+}
+
 struct OffsetStorage {
     inner: hdf5_reader::storage::DynStorage,
     offset: u64,
@@ -405,12 +442,69 @@ impl hdf5_reader::storage::Storage for OffsetStorage {
         self.inner.read_range(self.offset.checked_add(offset).ok_or(hdf5_reader::error::Error::OffsetOutOfBounds(offset))?, len)
     }
 }
+
+#[cfg(remote)]
+struct RemoteStorage {
+    reader: std::sync::Mutex<crate::http::RangeReader>,
+    len: u64,
+}
+#[cfg(remote)]
+impl hdf5_reader::storage::Storage for RemoteStorage {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read_range(&self, offset: u64, len: usize) -> hdf5_reader::error::Result<hdf5_reader::storage::StorageBuffer> {
+        use std::io::{Read, Seek, SeekFrom};
+        let end = offset.checked_add(len as u64).ok_or(hdf5_reader::error::Error::OffsetOutOfBounds(offset))?;
+        if end > self.len {
+            return Err(hdf5_reader::error::Error::OffsetOutOfBounds(offset));
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).map_err(|_| hdf5_reader::error::Error::Io(std::io::Error::other("out of memory")))?;
+        buf.resize(len, 0);
+        let mut guard = self.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.seek(SeekFrom::Start(offset))?;
+        guard.read_exact(&mut buf)?;
+        Ok(hdf5_reader::storage::StorageBuffer::from_vec(buf))
+    }
+}
+
+#[cfg(remote)]
+fn remote_driver_name(url: &str, header: &[u8]) -> &'static str {
+    if header.starts_with(b"CDF") {
+        return "netCDF";
+    }
+    let clean = url.split(['?', '#']).next().unwrap_or(url);
+    let ext = clean.rsplit_once('.').map(|(_, e)| e);
+    if ext.is_some_and(|e| crate::drivers::netcdf::EXTENSIONS.iter().any(|n| e.eq_ignore_ascii_case(n))) { "netCDF" } else { "HDF5" }
+}
+
 pub(super) fn open(name: &str) -> Result<Dataset> {
-    let mut storage: hdf5_reader::storage::DynStorage = Arc::new(hdf5_reader::storage::FileStorage::open(name).map_err(error)?);
-    // The driver the dataset is opened with, as the raster read names it (netCDF for a classic file
-    // or an HDF5 one under netCDF's names, HDF5 otherwise): judged before either reader runs.
-    let driver = if crate::drivers::netcdf::is_netcdf(std::path::Path::new(name)) { "netCDF" } else { "HDF5" };
-    crate::formats::check_driver_allowed(driver, name, crate::formats::Kind::Raster)?;
+    #[cfg(remote)]
+    let (mut storage, driver): (hdf5_reader::storage::DynStorage, &'static str) = {
+        let loc = crate::vfs::Location::parse(name);
+        if let Some(remote) = loc.remote() {
+            let reader = crate::http::RangeReader::open(&remote)?;
+            let len = reader.len();
+            let storage: hdf5_reader::storage::DynStorage = Arc::new(RemoteStorage { reader: std::sync::Mutex::new(reader), len });
+            let header = storage.read_range(0, storage.len().min(8) as usize).map_err(error)?;
+            let driver = remote_driver_name(name, header.as_ref());
+            crate::formats::check_driver_allowed(driver, name, crate::formats::Kind::Raster)?;
+            (storage, driver)
+        } else {
+            let storage: hdf5_reader::storage::DynStorage = Arc::new(hdf5_reader::storage::FileStorage::open(name).map_err(error)?);
+            let driver = if crate::drivers::netcdf::is_netcdf(std::path::Path::new(name)) { "netCDF" } else { "HDF5" };
+            crate::formats::check_driver_allowed(driver, name, crate::formats::Kind::Raster)?;
+            (storage, driver)
+        }
+    };
+    #[cfg(not(remote))]
+    let (mut storage, driver): (hdf5_reader::storage::DynStorage, &'static str) = {
+        let storage: hdf5_reader::storage::DynStorage = Arc::new(hdf5_reader::storage::FileStorage::open(name).map_err(error)?);
+        let driver = if crate::drivers::netcdf::is_netcdf(std::path::Path::new(name)) { "netCDF" } else { "HDF5" };
+        crate::formats::check_driver_allowed(driver, name, crate::formats::Kind::Raster)?;
+        (storage, driver)
+    };
     let header = storage.read_range(0, storage.len().min(8) as usize).map_err(error)?;
     let classic = header.starts_with(b"CDF");
     if !classic {
@@ -790,5 +884,136 @@ mod attribute_tests {
         assert!(same_type(&compound(enumeration(vec![member("low", -1)])), &declared_enum));
         assert!(!same_type(&compound(enumeration(vec![member("low", 1)])), &declared_enum));
         assert!(!same_type(&compound(enumeration(vec![member("high", -1)])), &declared_enum));
+    }
+
+    #[test]
+    fn reads_scalar_and_vector_hdf5_string_datasets() {
+        use crate::drivers::hdf5_write::{self, H5Type};
+        let epsg = b"32618\0\0\0";
+        let labels = b"red\0\0\0green\0blue\0\0";
+        let raw = hdf5_write::encode(&hdf5_write::File {
+            datasets: vec![
+                hdf5_write::Dataset {
+                    name: "SITE/Metadata/EPSG Code".into(),
+                    dtype: H5Type::Str { len: 8 },
+                    shape: None, // scalar
+                    max_shape: None,
+                    data: epsg.to_vec(),
+                    fill: vec![0; 8],
+                    storage: Default::default(),
+                    attrs: vec![],
+                },
+                hdf5_write::Dataset {
+                    name: "SITE/Metadata/Labels".into(),
+                    dtype: H5Type::Str { len: 6 },
+                    shape: Some(vec![3]),
+                    max_shape: None,
+                    data: labels.to_vec(),
+                    fill: vec![0; 6],
+                    storage: Default::default(),
+                    attrs: vec![],
+                },
+            ],
+            ..Default::default()
+        });
+        let ds = crate::multidim::open_bytes_owned(raw).unwrap();
+        assert_eq!(ds.read_string("/SITE/Metadata/EPSG Code").unwrap(), "32618");
+        assert_eq!(ds.read_strings("/SITE/Metadata/Labels").unwrap(), vec!["red", "green", "blue"]);
+        assert!(ds.read_string("/SITE/Metadata/Labels").is_err());
+        assert!(ds.group("/SITE/Metadata").is_some());
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn remote_http_range_reads_chunked_hdf5_lazily() {
+        use crate::drivers::hdf5_write::{self, H5Type, Storage as H5Storage};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 16 slices of 64x64 f32 = 256 KiB total, chunked 1 slice per chunk.
+        let mut payload = Vec::with_capacity(16 * 64 * 64 * 4);
+        for b in 0..16u32 {
+            for i in 0..(64 * 64) {
+                let val = (b * 10_000 + i as u32) as f32;
+                payload.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        let raw = Arc::new(hdf5_write::encode(&hdf5_write::File {
+            datasets: vec![hdf5_write::Dataset {
+                name: "cube".into(),
+                dtype: H5Type::Float { size: 4 },
+                shape: Some(vec![16, 64, 64]),
+                max_shape: None,
+                data: payload,
+                fill: 0.0f32.to_le_bytes().to_vec(),
+                storage: H5Storage { chunks: Some(vec![1, 64, 64]), deflate: None },
+                attrs: vec![],
+            }],
+            ..Default::default()
+        }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let raw_bg = Arc::clone(&raw);
+        let bytes_served = Arc::new(AtomicUsize::new(0));
+        let bytes_bg = Arc::clone(&bytes_served);
+        let server = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let total = raw_bg.len();
+                        let range = req.lines().find_map(|l| {
+                            let rest = l.strip_prefix("Range: bytes=").or_else(|| l.strip_prefix("range: bytes="))?;
+                            let (a, b) = rest.trim().split_once('-')?;
+                            let start: usize = a.parse().ok()?;
+                            let end: usize = b.parse().ok()?;
+                            Some((start, end.min(total.saturating_sub(1))))
+                        });
+                        if let Some((start, end)) = range {
+                            let slice = &raw_bg[start..=end];
+                            bytes_bg.fetch_add(slice.len(), Ordering::Relaxed);
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(slice);
+                        } else {
+                            bytes_bg.fetch_add(total, Ordering::Relaxed);
+                            let hdr =
+                                format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n");
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&raw_bg);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/remote_cube.nc");
+        let ds = crate::multidim::open(&url).unwrap();
+        assert_eq!(ds.driver, "netCDF");
+        let view = ds.array("/cube").unwrap().view().isel_axis(0, 7).unwrap();
+        let buf = view.read().unwrap();
+        let RasterData::F32(vals) = buf.data().unwrap() else { panic!("expected F32") };
+        assert_eq!(vals.len(), 64 * 64);
+        assert_eq!(vals[0], 70_000.0);
+        assert_eq!(vals[123], 70_123.0);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        // Lazy range read must transfer substantially less than the full 256 KiB file.
+        let served = bytes_served.load(Ordering::Relaxed);
+        assert!(served < raw.len(), "expected lazy range transfer < {} bytes, served {served}", raw.len());
     }
 }

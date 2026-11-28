@@ -137,6 +137,13 @@ pub struct UnsupportedArray {
     /// Source shape.
     pub shape: Vec<usize>,
 }
+/// Backing reader for 0-D / 1-D string datasets that are not part of numeric [`Group::arrays`].
+#[derive(Clone)]
+pub(crate) enum StringSource {
+    #[cfg(feature = "netcdf-hdf5")]
+    Netcdf { file: Arc<netcdf_reader::NcFile>, hdf: Option<Arc<hdf5_reader::Hdf5File>> },
+}
+
 /// A group and its locally defined dimensions, arrays and children.
 #[derive(Debug, Clone, Serialize)]
 pub struct Group {
@@ -148,6 +155,8 @@ pub struct Group {
     pub attributes: Value,
     #[serde(skip)]
     pub(crate) attribute_types: AttributeTypes,
+    #[serde(skip)]
+    pub(crate) string_source: Option<StringSource>,
     /// Dimensions defined in this group.
     pub dimensions: Vec<Dimension>,
     /// Numeric arrays, without reading their elements.
@@ -156,6 +165,11 @@ pub struct Group {
     pub unsupported_arrays: Vec<UnsupportedArray>,
     /// Child groups.
     pub groups: Vec<Group>,
+}
+impl std::fmt::Debug for StringSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StringSource")
+    }
 }
 impl Group {
     /// Constructs an empty group at an absolute path.
@@ -166,6 +180,7 @@ impl Group {
             path: p,
             attributes: serde_json::json!({}),
             attribute_types: AttributeTypes::new(),
+            string_source: None,
             dimensions: Vec::new(),
             arrays: Vec::new(),
             unsupported_arrays: Vec::new(),
@@ -178,6 +193,9 @@ impl Group {
     }
     fn find(&self, p: &str) -> Option<&Array> {
         self.arrays.iter().find(|a| a.info.path == p).or_else(|| self.groups.iter().find_map(|g| g.find(p)))
+    }
+    fn find_group(&self, p: &str) -> Option<&Group> {
+        if self.path == p { Some(self) } else { self.groups.iter().find_map(|g| g.find_group(p)) }
     }
     /// All numeric and unsupported array paths, recursively in group order.
     pub(crate) fn array_paths_recursive(&self) -> Vec<&str> {
@@ -202,10 +220,33 @@ pub struct Dataset {
     pub root: Group,
 }
 impl Dataset {
+    /// Looks up a group by absolute path (`"/"` or `""` returns the root group).
+    pub fn group(&self, given: &str) -> Option<&Group> {
+        let p = if given.trim_matches('/').is_empty() { "/".into() } else { format!("/{}", given.trim_matches('/')) };
+        self.root.find_group(&p)
+    }
     /// Looks up an absolute array path (a root array may omit its leading slash).
     pub fn array(&self, given: &str) -> Result<Array> {
         let p = format!("/{}", given.trim_matches('/'));
         self.root.find(&p).cloned().ok_or_else(|| bad(format!("no numeric array named '{given}'")))
+    }
+    /// Reads a 0-D or 1-D string/character dataset at an absolute path.
+    pub fn read_strings(&self, given: &str) -> Result<Vec<String>> {
+        let p = format!("/{}", given.trim_matches('/'));
+        match &self.root.string_source {
+            #[cfg(feature = "netcdf-hdf5")]
+            Some(StringSource::Netcdf { file, hdf }) => netcdf::read_strings(file, hdf.as_deref(), &p),
+            None => Err(bad(format!("string dataset reads are not supported by '{}' datasets (requested '{given}')", self.driver))),
+        }
+    }
+    /// Reads a scalar (or single-element) string/character dataset at an absolute path.
+    pub fn read_string(&self, given: &str) -> Result<String> {
+        let mut strings = self.read_strings(given)?;
+        if strings.len() == 1 {
+            Ok(strings.pop().unwrap())
+        } else {
+            Err(bad(format!("expected a single string at '{given}', found {}", strings.len())))
+        }
     }
     /// Writes a numeric snapshot, retaining coordinates, dimensions, attributes and chunk shapes.
     /// The destination extension selects netCDF-4 (`.nc`) or Zarr v2 (`.zarr`).
@@ -540,7 +581,7 @@ impl Buffer {
         })
     }
 }
-/// Opens local netCDF/HDF5 or a local/remote Zarr store without reading array payloads.
+/// Opens local or remote netCDF/HDF5 or a local/remote Zarr store without reading array payloads.
 pub fn open(name: &str) -> Result<Dataset> {
     #[cfg(feature = "zarr")]
     if name.to_ascii_lowercase().ends_with(".zarr")

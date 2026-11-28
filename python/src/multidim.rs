@@ -59,6 +59,14 @@ impl PyMdDataset {
     fn __getitem__(&self, name: &str) -> PyResult<PyMdArray> {
         self.array(name)
     }
+    /// Read a 0-D or 1-D string/character dataset at its absolute path.
+    fn read_strings(&self, py: Python<'_>, name: &str) -> PyResult<Vec<String>> {
+        py.detach_result(|| self.inner.read_strings(name)).py()
+    }
+    /// Read a scalar (single-element) string/character dataset at its absolute path.
+    fn read_string(&self, py: Python<'_>, name: &str) -> PyResult<String> {
+        py.detach_result(|| self.inner.read_string(name)).py()
+    }
     /// Write a new .nc or .zarr numeric snapshot, preserving coordinates and source chunks.
     fn write(&self, py: Python<'_>, destination: &Bound<'_, PyAny>) -> PyResult<()> {
         let destination = path(destination)?;
