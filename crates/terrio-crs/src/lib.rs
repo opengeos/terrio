@@ -2332,6 +2332,7 @@ pub struct Transformer {
     cartesian_src: Option<Def>,
     cartesian_dst: Option<Def>,
     identity: bool,
+    matching_geographic_coordinates: bool,
     route: route::Route,
     best_route: std::sync::OnceLock<route::Route>,
     bounds_reverse_route: std::sync::OnceLock<route::Route>,
@@ -2639,6 +2640,7 @@ impl Transformer {
     /// measured for the 2D [`transform`](Self::transform) that the warper calls.
     pub fn with_reverse_degree_division(mut self) -> Self {
         if !self.web_mercator_to_wgs84 && !self.wgs84_to_web_mercator {
+            // Both endpoints change together, so their cached coordinate match still applies.
             self.src.inverted_degrees = true;
             self.dst.inverted_degrees = true;
         }
@@ -2749,10 +2751,12 @@ impl Transformer {
         });
         let src_horizontal = s.horizontal();
         let identity = src.same_as(dst) && motion.is_none();
+        let matching_geographic_coordinates = cartesian_src.is_none() && cartesian_dst.is_none() && s.same_geographic_coordinates(&d);
         let wgs84_to_web_mercator = web_mercator_to_wgs84(dst, src);
         let web_mercator_to_wgs84 = web_mercator_to_wgs84(src, dst);
         Ok(Self {
             identity,
+            matching_geographic_coordinates,
             src_ref: src.clone(),
             dst_ref: dst.clone(),
             src: s,
@@ -3163,10 +3167,9 @@ impl Transformer {
     /// intact and projecting back only adds rounding error. The caller still uses the new height.
     fn project_after_operation(&self, input: (f64, f64), lon_lat: (f64, f64), output: datum::Point) -> Option<(f64, f64)> {
         let projected = self.dst.project(output.lon, output.lat)?;
-        if lon_lat == (output.lon, output.lat)
-            && self.cartesian_src.is_none()
-            && self.cartesian_dst.is_none()
-            && self.src.can_retain_geographic_coordinates(&self.dst, input, projected)
+        if self.matching_geographic_coordinates
+            && lon_lat == (output.lon, output.lat)
+            && self.src.retains_longitude_revolution(input, projected)
         {
             return Some(input);
         }

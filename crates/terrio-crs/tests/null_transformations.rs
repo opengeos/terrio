@@ -75,8 +75,12 @@ fn geographic_null_operations_preserve_coordinate_bits() {
         let mut batch = points;
         transform.transform_slice(&mut batch).unwrap();
         assert_eq!(batch.map(bits), points.map(bits));
-        for (x, y) in points {
-            assert_eq!(bits(strict.transform(x, y).unwrap()), bits((x, y)));
+        let reverse_degrees = transform.with_reverse_degree_division();
+        let inverse = reverse_degrees.inverse().unwrap();
+        for t in [&strict, &reverse_degrees, &inverse] {
+            for (x, y) in points {
+                assert_eq!(bits(t.transform(x, y).unwrap()), bits((x, y)));
+            }
         }
     }
 }

@@ -1737,9 +1737,9 @@ impl Def {
         Some((e * self.to_deg + pm, n * self.to_deg))
     }
 
-    /// Whether a round trip through radians can keep the original geographic coordinates.
-    pub(super) fn can_retain_geographic_coordinates(&self, dst: &Self, input: (f64, f64), output: (f64, f64)) -> bool {
-        if !(self.is_geographic()
+    /// Whether both endpoints have exactly the same geographic coordinate conversion.
+    pub(super) fn same_geographic_coordinates(&self, dst: &Self) -> bool {
+        self.is_geographic()
             && dst.is_geographic()
             && !self.ocentric
             && !dst.ocentric
@@ -1748,15 +1748,14 @@ impl Def {
             && self.axis == dst.axis
             && self.pm == dst.pm
             && self.lam0 == dst.lam0
-            && self.over == dst.over)
-        {
-            return false;
-        }
-        let (lon, projected_lon) = match self.axis {
-            [b'e' | b'w', b'n' | b's'] => (input.0, output.0),
-            [b'n' | b's', b'e' | b'w'] => (input.1, output.1),
-            _ => return false,
-        };
+            && self.over == dst.over
+            && matches!(self.axis, [b'e' | b'w', b'n' | b's'] | [b'n' | b's', b'e' | b'w'])
+    }
+
+    /// Whether projecting an unchanged point between matching geographic definitions kept
+    /// its original longitude revolution.
+    pub(super) fn retains_longitude_revolution(&self, input: (f64, f64), projected: (f64, f64)) -> bool {
+        let (lon, projected_lon) = if matches!(self.axis[0], b'e' | b'w') { (input.0, projected.0) } else { (input.1, projected.1) };
         // A normalized longitude can differ by an entire revolution. Keep that normalization.
         self.over || ((lon - projected_lon) * self.to_deg).abs() < 180.0
     }
