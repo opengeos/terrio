@@ -188,13 +188,15 @@ fn open_raster_meta(
         ));
     };
 
+    let fwhm_nm = super::validate_fwhm("enmap", options.fwhm.as_deref(), n_bands)?.or(xml_fwhm);
+
     Ok(SpectralCube {
         sensor: Sensor::Enmap,
         variable: "reflectance".into(),
         rows,
         cols,
         wavelengths_nm,
-        fwhm_nm: options.fwhm.clone().or(xml_fwhm),
+        fwhm_nm,
         good_wavelengths: None,
         band_indices: (0..n_bands).collect(),
         georef: Georeferencing::Grid { crs, geo_transform: gt },

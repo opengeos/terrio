@@ -158,13 +158,13 @@ impl JsSpectralCube {
     /// Extract the spectral profile at pixel `(row, col)`.
     #[wasm_bindgen(js_name = extractPixel)]
     pub fn extract_pixel(&self, row: usize, col: usize) -> Result<JsValue, JsError> {
-        to_js(&self.inner.extract_pixel(row, col).map_err(js_err)?)
+        profile_to_js(&self.inner.extract_pixel(row, col).map_err(js_err)?)
     }
 
     /// Extract the spectral profile at geographic point `(lat, lon)` in WGS 84 degrees.
     #[wasm_bindgen(js_name = extractPoint)]
     pub fn extract_point(&self, lat: f64, lon: f64) -> Result<JsValue, JsError> {
-        to_js(&self.inner.extract_point(lat, lon).map_err(js_err)?)
+        profile_to_js(&self.inner.extract_point(lat, lon).map_err(js_err)?)
     }
 
     /// Serialize the current cube (respecting active band and spatial selections) as netCDF-4 bytes.
@@ -179,6 +179,22 @@ impl JsSpectralCube {
         let ds = self.inner.to_raster().map_err(js_err)?;
         terrio::memory::write_raster_bytes(&ds, "cube.tif", &terrio::RasterWriteOptions::default()).map_err(js_err)
     }
+}
+
+fn profile_to_js(profile: &hyperspectral::SpectralProfile) -> Result<JsValue, JsError> {
+    let obj = js_sys::Object::new();
+    let wl: js_sys::Array = profile.wavelengths_nm.iter().map(|&w| JsValue::from_f64(w)).collect();
+    let vals: js_sys::Array = profile.values.iter().map(|&v| JsValue::from_f64(f64::from(v))).collect();
+    let set = |k: &str, v: JsValue| {
+        js_sys::Reflect::set(&obj, &JsValue::from_str(k), &v).map_err(|e| JsError::new(&format!("failed to set '{k}': {e:?}")))
+    };
+    set("wavelengths_nm", wl.into())?;
+    set("values", vals.into())?;
+    set("row", JsValue::from_f64(profile.row as f64))?;
+    set("col", JsValue::from_f64(profile.col as f64))?;
+    set("latitude", JsValue::from_f64(profile.latitude))?;
+    set("longitude", JsValue::from_f64(profile.longitude))?;
+    Ok(obj.into())
 }
 
 /// Open a hyperspectral scene from in-memory bytes and a filename.

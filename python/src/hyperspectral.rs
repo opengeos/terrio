@@ -8,10 +8,10 @@ use crate::raster::PyRaster;
 use crate::{Detach, PyResultExt, invalid};
 use numpy::{PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray3};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use terrio::RasterWriteOptions;
 use terrio::formats::RasterDriver;
-use terrio::hyperspectral::{self, OpenOptions, Sensor, SpectralCube, WavelengthMethod};
+use terrio::hyperspectral::{self, OpenOptions, Sensor, SpectralCube, SpectralProfile, WavelengthMethod};
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySpectralCube>()?;
@@ -28,6 +28,20 @@ fn path_str(value: &Bound<'_, PyAny>) -> PyResult<String> {
 
 fn to_json_py<'py>(py: Python<'py>, value: &impl serde::Serialize) -> PyResult<Bound<'py, PyAny>> {
     py.import("json")?.call_method1("loads", (serde_json::to_string(value).map_err(|e| invalid(e.to_string()))?,))
+}
+
+/// Converts a [`SpectralProfile`] directly to a Python `dict`, preserving IEEE-754 `NaN`
+/// values in `values`, `latitude`, and `longitude` (unlike JSON serialization, which maps
+/// non-finite floats to `None`).
+fn profile_to_py<'py>(py: Python<'py>, profile: &SpectralProfile) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("wavelengths_nm", PyList::new(py, &profile.wavelengths_nm)?)?;
+    dict.set_item("values", PyList::new(py, &profile.values)?)?;
+    dict.set_item("row", profile.row)?;
+    dict.set_item("col", profile.col)?;
+    dict.set_item("latitude", profile.latitude)?;
+    dict.set_item("longitude", profile.longitude)?;
+    Ok(dict)
 }
 
 type SwathCoords<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>);
@@ -204,15 +218,15 @@ impl PySpectralCube {
     }
 
     /// Extract the spectral profile at pixel (row, col).
-    fn extract_pixel<'py>(&self, py: Python<'py>, row: usize, col: usize) -> PyResult<Bound<'py, PyAny>> {
+    fn extract_pixel<'py>(&self, py: Python<'py>, row: usize, col: usize) -> PyResult<Bound<'py, PyDict>> {
         let profile = py.detach_result(|| self.inner.extract_pixel(row, col)).py()?;
-        to_json_py(py, &profile)
+        profile_to_py(py, &profile)
     }
 
     /// Extract the spectral profile at WGS 84 (lat, lon).
-    fn extract_point<'py>(&self, py: Python<'py>, lat: f64, lon: f64) -> PyResult<Bound<'py, PyAny>> {
+    fn extract_point<'py>(&self, py: Python<'py>, lat: f64, lon: f64) -> PyResult<Bound<'py, PyDict>> {
         let profile = py.detach_result(|| self.inner.extract_point(lat, lon)).py()?;
-        to_json_py(py, &profile)
+        profile_to_py(py, &profile)
     }
 
     /// Convert the cube (respecting selections and crops) to an in-memory terrio Raster.

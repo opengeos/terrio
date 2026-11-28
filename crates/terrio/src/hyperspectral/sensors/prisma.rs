@@ -80,6 +80,7 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
     };
     let band_map: Vec<(bool, usize)> = combined.iter().map(|&(_, is_swir, idx)| (is_swir, idx)).collect();
     let n_bands = band_map.len();
+    let fwhm_nm = super::validate_fwhm("prisma", options.fwhm.as_deref(), n_bands)?;
 
     let x_res = (lr_e - ul_e) / (cols as f64);
     let y_res = (lr_n - ul_n) / (rows as f64);
@@ -91,7 +92,7 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
         rows,
         cols,
         wavelengths_nm,
-        fwhm_nm: options.fwhm.clone(),
+        fwhm_nm,
         good_wavelengths: None,
         band_indices: (0..n_bands).collect(),
         georef: Georeferencing::Grid { crs, geo_transform },

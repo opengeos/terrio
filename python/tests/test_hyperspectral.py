@@ -362,6 +362,48 @@ def test_aviris_enmap_desis_wyvern_and_remote_multidim_xarray(tmp_path: Path) ->
     np.testing.assert_array_equal(qmask, [[True, False]])
 
     # Remote HTTP range-backed NetCDF-4/HDF5 read via local range-capable server
+    # First verify extract_pixel / extract_point preserve NaN floats (not None),
+    # to_image / to_netcdf support bbox + wavelength_range, and mismatched fwhm is rejected.
+    nodata_tif = tmp_path / "wyvern_nodata.tif"
+    nd_data = np.full((3, 2, 2), 0.25, dtype=np.float32)
+    nd_data[1, 0, 0] = -9999.0
+    terrio.Raster.from_array(
+        nd_data,
+        (10.0, 1.0, 0.0, 20.0, 0.0, -1.0),
+        crs="EPSG:4326",
+        nodata=-9999.0,
+    ).write(str(nodata_tif))
+    nd_cube = hs.open_hyperspectral(
+        nodata_tif,
+        sensor="wyvern",
+        wavelengths=[500.0, 600.0, 700.0],
+        fwhm=[5.0, 5.0, 5.0],
+    )
+    pix = nd_cube.extract_pixel(0, 0)
+    assert isinstance(pix["values"][1], float) and np.isnan(pix["values"][1])
+    pt = nd_cube.extract_point(19.5, 10.5)
+    assert isinstance(pt["values"][1], float) and np.isnan(pt["values"][1])
+    with pytest.raises(terrio.errors.InvalidArgumentError):
+        hs.open_hyperspectral(
+            nodata_tif,
+            sensor="wyvern",
+            wavelengths=[500.0, 600.0, 700.0],
+            fwhm=[5.0],
+        )
+
+    sub_tif = tmp_path / "wyvern_sub.tif"
+    sub_nc = tmp_path / "wyvern_sub.nc"
+    hs.to_image(nd_cube, sub_tif, wavelength_range=(550.0, 750.0), bbox=(10.0, 19.0, 11.0, 20.0))
+    sub_r = terrio.open_raster(str(sub_tif))
+    assert sub_r.shape == (2, 1, 1)
+    hs.to_netcdf(nd_cube, sub_nc, wavelength_range=(450.0, 650.0), bbox=(10.0, 19.0, 11.0, 20.0))
+    sub_md = terrio.open_multidim(str(sub_nc))
+    assert sub_md.array("/reflectance").shape == (2, 1, 1)
+    with pytest.raises(ValueError, match="at most one"):
+        hs.to_image(
+            nd_cube, tmp_path / "bad.tif", wavelengths=[500.0], wavelength_range=(500.0, 600.0)
+        )
+
     class RangeHandler(http.server.SimpleHTTPRequestHandler):
         def do_GET(self) -> None:
             file_path = tmp_path / self.path.lstrip("/")

@@ -208,7 +208,7 @@ def open_multidim(
             continue
         try:
             strings = md.read_strings(u_path)
-        except Exception:
+        except (terrio.errors.UnsupportedError, terrio.errors.InvalidDataError):
             continue
         if len(u_shape) == 0 and len(strings) == 1:
             data_vars[u_name] = xr.Variable((), np.asarray(strings[0]))

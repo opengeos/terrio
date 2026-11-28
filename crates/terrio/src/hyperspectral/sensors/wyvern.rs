@@ -87,13 +87,15 @@ fn open_raster_meta(
         (1..=n_bands).map(|i| i as f64).collect()
     };
 
+    let fwhm_nm = super::validate_fwhm("wyvern", options.fwhm.as_deref(), n_bands)?;
+
     Ok(SpectralCube {
         sensor: Sensor::Wyvern,
         variable: "reflectance".into(),
         rows,
         cols,
         wavelengths_nm,
-        fwhm_nm: options.fwhm.clone(),
+        fwhm_nm,
         good_wavelengths: None,
         band_indices: (0..n_bands).collect(),
         georef: Georeferencing::Grid { crs, geo_transform: gt },

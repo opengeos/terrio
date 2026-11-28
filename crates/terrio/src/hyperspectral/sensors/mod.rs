@@ -277,6 +277,17 @@ pub(crate) fn read_array_f64(arr: &multidim::Array) -> Result<Vec<f64>> {
     buffer_to_f64(&arr.read()?)
 }
 
+/// Validates an optional caller-supplied FWHM override against the cube's band count.
+pub(crate) fn validate_fwhm(sensor: &str, fwhm: Option<&[f64]>, n_bands: usize) -> Result<Option<Vec<f64>>> {
+    match fwhm {
+        Some(f) if f.len() != n_bands => {
+            Err(Error::InvalidArgument(format!("hyperspectral({sensor}): supplied {} FWHM values for a {n_bands}-band cube", f.len())))
+        }
+        Some(f) => Ok(Some(f.to_vec())),
+        None => Ok(None),
+    }
+}
+
 /// Parses CRS text (WKT, PROJ, or EPSG code) into [`CrsInfo`].
 pub(crate) fn crs_from_text(text: &str) -> CrsInfo {
     let trimmed = text.trim();
@@ -902,5 +913,125 @@ mod tests {
         let reopened_nc = crate::multidim::open(out_nc.to_str().unwrap()).unwrap();
         assert_eq!(reopened_nc.array("/reflectance").unwrap().shape(), vec![3, 2, 2]);
         assert_eq!(reopened_nc.array("/wavelength").unwrap().shape(), vec![3]);
+    }
+
+    #[test]
+    fn rejects_mismatched_fwhm_override_and_scales_swath_distance() {
+        // High-latitude & antimeridian swath lookup (2x2 PACE swath):
+        // (0,0) = (80.0, 179.9)   (0,1) = (80.0, -179.9)  <- 0.2 deg lon at 80N ~= 0.035 deg scaled
+        // (1,0) = (79.9, 179.9)   (1,1) = (79.9, -179.9)  <- 0.1 deg lat
+        let raw = hdf5_write::encode(&H5File {
+            datasets: vec![
+                H5Ds {
+                    name: "geophysical_data/Rrs".into(),
+                    dtype: H5Type::Float { size: 4 },
+                    shape: Some(vec![2, 2, 2]),
+                    max_shape: None,
+                    data: f32_bytes(&[1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 4.0, 40.0]),
+                    fill: vec![0; 4],
+                    storage: Default::default(),
+                    attrs: vec![],
+                },
+                H5Ds {
+                    name: "navigation_data/latitude".into(),
+                    dtype: H5Type::Float { size: 8 },
+                    shape: Some(vec![2, 2]),
+                    max_shape: None,
+                    data: f64_bytes(&[80.0, 80.0, 79.9, 79.9]),
+                    fill: vec![0; 8],
+                    storage: Default::default(),
+                    attrs: vec![],
+                },
+                H5Ds {
+                    name: "navigation_data/longitude".into(),
+                    dtype: H5Type::Float { size: 8 },
+                    shape: Some(vec![2, 2]),
+                    max_shape: None,
+                    data: f64_bytes(&[179.0, -179.9, 179.0, -179.9]),
+                    fill: vec![0; 8],
+                    storage: Default::default(),
+                    attrs: vec![],
+                },
+                H5Ds {
+                    name: "sensor_band_parameters/wavelength_3d".into(),
+                    dtype: H5Type::Float { size: 8 },
+                    shape: Some(vec![2]),
+                    max_shape: None,
+                    data: f64_bytes(&[443.0, 555.0]),
+                    fill: vec![0; 8],
+                    storage: Default::default(),
+                    attrs: vec![Attr::text("units", "nm")],
+                },
+            ],
+            ..Default::default()
+        });
+
+        // Mismatched FWHM override must be rejected with InvalidArgument (not panic later).
+        let bad_fwhm = OpenOptions { fwhm: Some(vec![5.0]), ..Default::default() };
+        assert!(matches!(open_bytes(raw.clone(), "PACE_OCI_test.nc", &bad_fwhm), Err(Error::InvalidArgument(_))));
+
+        // Valid FWHM override succeeds and slices cleanly.
+        let good_fwhm = OpenOptions { fwhm: Some(vec![5.0, 6.0]), ..Default::default() };
+        let cube = open_bytes(raw, "PACE_OCI_test.nc", &good_fwhm).unwrap();
+        let sub = cube.select_band_indices(&[1]).unwrap();
+        assert_eq!(sub.fwhm_nm(), Some(&[6.0][..]));
+
+        // Query at (80.0, 179.9): wraps across antimeridian to (0,1) at (80.0, -179.9)
+        // (dlon = 0.2 deg * cos(80 deg) ~= 0.035 deg, much closer than 179.0 at 0.9 deg away).
+        let prof = cube.extract_point(80.0, 179.9).unwrap();
+        assert_eq!((prof.row, prof.col), (0, 1));
+        assert_eq!(prof.values, vec![2.0, 20.0]);
+
+        // High-latitude cos(lat) test: query at (79.95, 179.9) is 0.05 deg in lat from (0,1) and (1,1),
+        // and (80.0, -179.8) vs (79.92, -179.9): verify cos(lat) scaling prefers the longitude-offset pixel.
+        let raw_hi = hdf5_write::encode(&H5File {
+            datasets: vec![
+                H5Ds {
+                    name: "geophysical_data/Rrs".into(),
+                    dtype: H5Type::Float { size: 4 },
+                    shape: Some(vec![1, 2, 1]),
+                    max_shape: None,
+                    data: f32_bytes(&[10.0, 20.0]),
+                    fill: vec![0; 4],
+                    storage: Default::default(),
+                    attrs: vec![],
+                },
+                H5Ds {
+                    name: "navigation_data/latitude".into(),
+                    dtype: H5Type::Float { size: 8 },
+                    shape: Some(vec![1, 2]),
+                    max_shape: None,
+                    data: f64_bytes(&[80.1, 80.0]),
+                    fill: vec![0; 8],
+                    storage: Default::default(),
+                    attrs: vec![],
+                },
+                H5Ds {
+                    name: "navigation_data/longitude".into(),
+                    dtype: H5Type::Float { size: 8 },
+                    shape: Some(vec![1, 2]),
+                    max_shape: None,
+                    data: f64_bytes(&[0.0, 0.2]),
+                    fill: vec![0; 8],
+                    storage: Default::default(),
+                    attrs: vec![],
+                },
+                H5Ds {
+                    name: "sensor_band_parameters/wavelength_3d".into(),
+                    dtype: H5Type::Float { size: 8 },
+                    shape: Some(vec![1]),
+                    max_shape: None,
+                    data: f64_bytes(&[500.0]),
+                    fill: vec![0; 8],
+                    storage: Default::default(),
+                    attrs: vec![],
+                },
+            ],
+            ..Default::default()
+        });
+        let hi_cube = open_bytes(raw_hi, "PACE_OCI_hi.nc", &OpenOptions::default()).unwrap();
+        // Query (80.0, 0.0): pixel 0 is 0.1 deg N; pixel 1 is 0.2 deg E -> 0.2 * cos(80 deg) ~= 0.035 deg!
+        let hi_prof = hi_cube.extract_point(80.0, 0.0).unwrap();
+        assert_eq!((hi_prof.row, hi_prof.col), (0, 1));
     }
 }

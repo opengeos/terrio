@@ -86,9 +86,7 @@ fn open_raster_meta(
         (1..=n_bands).map(|i| i as f64).collect()
     };
 
-    let fwhm_nm = options
-        .fwhm
-        .clone()
+    let fwhm_nm = super::validate_fwhm("aviris", options.fwhm.as_deref(), n_bands)?
         .or_else(|| spectral.as_ref().filter(|h| h.fwhm.len() == n_bands).map(|h| ensure_fwhm_nm(&h.fwhm, h.wavelength_units.as_deref())));
     let good_wavelengths = spectral.as_ref().filter(|h| h.bbl.len() == n_bands).map(|h| h.bbl.iter().map(|&b| b != 0).collect());
 
@@ -174,9 +172,10 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
         }
     };
 
-    let fwhm_nm = options.fwhm.clone().or_else(|| {
-        find_coord(&md, group, &["fwhm", "FWHM"])
-            .and_then(|a| read_array_f64(&a).ok().map(|v| ensure_fwhm_nm(&v, attr_str(&a.info.attributes, &["units"]))))
+    let fwhm_nm = super::validate_fwhm("aviris", options.fwhm.as_deref(), n_bands)?.or_else(|| {
+        find_coord(&md, group, &["fwhm", "FWHM"]).and_then(|a| {
+            read_array_f64(&a).ok().filter(|v| v.len() == n_bands).map(|v| ensure_fwhm_nm(&v, attr_str(&a.info.attributes, &["units"])))
+        })
     });
 
     // Resolve CRS from grid_mapping variable or root/group attributes.

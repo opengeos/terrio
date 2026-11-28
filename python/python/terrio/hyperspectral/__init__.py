@@ -20,13 +20,11 @@ import numpy as np
 from terrio._terrio import (
     SpectralCube,
     build_emit_quality_mask,
+    open_hyperspectral,
     unpack_emit_band_mask,
 )
 from terrio._terrio import (
     detect_hyperspectral_sensor as detect_sensor,
-)
-from terrio._terrio import (
-    open_hyperspectral as open,
 )
 
 __all__ = [
@@ -35,6 +33,7 @@ __all__ = [
     "detect_sensor",
     "extract_spectrum",
     "open",
+    "open_hyperspectral",
     "read_aviris",
     "read_desis",
     "read_emit",
@@ -185,6 +184,8 @@ def _read_sensor(
     sensor: str,
     *,
     wavelengths: Sequence[float] | None = None,
+    band_wavelengths: Sequence[float] | None = None,
+    fwhm: Sequence[float] | None = None,
     method: str = "nearest",
     as_xarray: bool = True,
     dims: Literal["yxw", "wyx"] = "yxw",
@@ -192,7 +193,13 @@ def _read_sensor(
     **kwargs: Any,
 ) -> Any:
     """Open a specific hyperspectral sensor and optionally return an xarray.Dataset."""
-    cube = open(filepath, sensor=sensor, **kwargs)
+    cube = open_hyperspectral(
+        filepath,
+        sensor=sensor,
+        wavelengths=[float(w) for w in band_wavelengths] if band_wavelengths is not None else None,
+        fwhm=[float(f) for f in fwhm] if fwhm is not None else None,
+        **kwargs,
+    )
     if wavelengths is not None:
         cube = cube.select_wavelengths([float(w) for w in wavelengths], method=method)
     if as_xarray:
@@ -205,6 +212,8 @@ def read_emit(
     *,
     ortho: bool = True,
     wavelengths: Sequence[float] | None = None,
+    band_wavelengths: Sequence[float] | None = None,
+    fwhm: Sequence[float] | None = None,
     method: str = "nearest",
     as_xarray: bool = True,
     dims: Literal["yxw", "wyx"] = "yxw",
@@ -217,6 +226,8 @@ def read_emit(
         "emit",
         ortho=ortho,
         wavelengths=wavelengths,
+        band_wavelengths=band_wavelengths,
+        fwhm=fwhm,
         method=method,
         as_xarray=as_xarray,
         dims=dims,
@@ -230,6 +241,8 @@ def read_pace(
     *,
     variable: str | None = None,
     wavelengths: Sequence[float] | None = None,
+    band_wavelengths: Sequence[float] | None = None,
+    fwhm: Sequence[float] | None = None,
     method: str = "nearest",
     as_xarray: bool = True,
     dims: Literal["yxw", "wyx"] = "yxw",
@@ -242,6 +255,8 @@ def read_pace(
         "pace",
         variable=variable,
         wavelengths=wavelengths,
+        band_wavelengths=band_wavelengths,
+        fwhm=fwhm,
         method=method,
         as_xarray=as_xarray,
         dims=dims,
@@ -254,6 +269,8 @@ def read_neon(
     filepath: str | os.PathLike[str] | bytes,
     *,
     wavelengths: Sequence[float] | None = None,
+    band_wavelengths: Sequence[float] | None = None,
+    fwhm: Sequence[float] | None = None,
     method: str = "nearest",
     as_xarray: bool = True,
     dims: Literal["yxw", "wyx"] = "yxw",
@@ -265,6 +282,8 @@ def read_neon(
         filepath,
         "neon",
         wavelengths=wavelengths,
+        band_wavelengths=band_wavelengths,
+        fwhm=fwhm,
         method=method,
         as_xarray=as_xarray,
         dims=dims,
@@ -277,6 +296,8 @@ def read_prisma(
     filepath: str | os.PathLike[str] | bytes,
     *,
     wavelengths: Sequence[float] | None = None,
+    band_wavelengths: Sequence[float] | None = None,
+    fwhm: Sequence[float] | None = None,
     method: str = "nearest",
     as_xarray: bool = True,
     dims: Literal["yxw", "wyx"] = "yxw",
@@ -288,6 +309,8 @@ def read_prisma(
         filepath,
         "prisma",
         wavelengths=wavelengths,
+        band_wavelengths=band_wavelengths,
+        fwhm=fwhm,
         method=method,
         as_xarray=as_xarray,
         dims=dims,
@@ -329,19 +352,21 @@ def read_tanager(
         lazy: Keep pixel reads lazy when returning an ``xarray.Dataset``.
         filename: Optional filename hint when ``filepath`` is ``bytes``.
     """
-    cube = open(
+    return _read_sensor(
         filepath,
-        sensor="tanager",
+        "tanager",
         product=product,
         stac_item_json=stac_item_json,
         stac_url=stac_url,
-        wavelengths=[float(w) for w in band_wavelengths] if band_wavelengths is not None else None,
-        fwhm=[float(f) for f in fwhm] if fwhm is not None else None,
+        wavelengths=wavelengths,
+        band_wavelengths=band_wavelengths,
+        fwhm=fwhm,
+        method=method,
+        as_xarray=as_xarray,
+        dims=dims,
+        lazy=lazy,
         filename=filename,
     )
-    if wavelengths is not None:
-        cube = cube.select_wavelengths([float(w) for w in wavelengths], method=method)
-    return to_xarray(cube, dims=dims, lazy=lazy) if as_xarray else cube
 
 
 def read_aviris(
@@ -350,6 +375,8 @@ def read_aviris(
     variable: str | None = None,
     group: str | None = None,
     wavelengths: Sequence[float] | None = None,
+    band_wavelengths: Sequence[float] | None = None,
+    fwhm: Sequence[float] | None = None,
     method: str = "nearest",
     as_xarray: bool = True,
     dims: Literal["yxw", "wyx"] = "yxw",
@@ -363,6 +390,8 @@ def read_aviris(
         variable=variable,
         group=group,
         wavelengths=wavelengths,
+        band_wavelengths=band_wavelengths,
+        fwhm=fwhm,
         method=method,
         as_xarray=as_xarray,
         dims=dims,
@@ -376,6 +405,8 @@ def read_enmap(
     *,
     metadata_xml: str | None = None,
     wavelengths: Sequence[float] | None = None,
+    band_wavelengths: Sequence[float] | None = None,
+    fwhm: Sequence[float] | None = None,
     method: str = "nearest",
     as_xarray: bool = True,
     dims: Literal["yxw", "wyx"] = "yxw",
@@ -388,6 +419,8 @@ def read_enmap(
         "enmap",
         metadata_xml=metadata_xml,
         wavelengths=wavelengths,
+        band_wavelengths=band_wavelengths,
+        fwhm=fwhm,
         method=method,
         as_xarray=as_xarray,
         dims=dims,
@@ -400,6 +433,8 @@ def read_desis(
     filepath: str | os.PathLike[str] | bytes,
     *,
     wavelengths: Sequence[float] | None = None,
+    band_wavelengths: Sequence[float] | None = None,
+    fwhm: Sequence[float] | None = None,
     method: str = "nearest",
     as_xarray: bool = True,
     dims: Literal["yxw", "wyx"] = "yxw",
@@ -411,6 +446,8 @@ def read_desis(
         filepath,
         "desis",
         wavelengths=wavelengths,
+        band_wavelengths=band_wavelengths,
+        fwhm=fwhm,
         method=method,
         as_xarray=as_xarray,
         dims=dims,
@@ -423,6 +460,8 @@ def read_wyvern(
     filepath: str | os.PathLike[str] | bytes,
     *,
     wavelengths: Sequence[float] | None = None,
+    band_wavelengths: Sequence[float] | None = None,
+    fwhm: Sequence[float] | None = None,
     method: str = "nearest",
     as_xarray: bool = True,
     dims: Literal["yxw", "wyx"] = "yxw",
@@ -434,12 +473,38 @@ def read_wyvern(
         filepath,
         "wyvern",
         wavelengths=wavelengths,
+        band_wavelengths=band_wavelengths,
+        fwhm=fwhm,
         method=method,
         as_xarray=as_xarray,
         dims=dims,
         lazy=lazy,
         filename=filename,
     )
+
+
+def _subset_cube(
+    cube: SpectralCube,
+    *,
+    wavelengths: Sequence[float] | None = None,
+    wavelength_range: tuple[float, float] | None = None,
+    bbox: tuple[float, float, float, float] | None = None,
+    method: str = "nearest",
+) -> SpectralCube:
+    """Apply optional spatial bbox crop and spectral selection to a SpectralCube."""
+    if wavelengths is not None and wavelength_range is not None:
+        raise ValueError("Specify at most one of 'wavelengths' and 'wavelength_range'")
+    target = cube
+    if bbox is not None:
+        xmin, ymin, xmax, ymax = bbox
+        target = target.crop_bbox(float(xmin), float(ymin), float(xmax), float(ymax))
+    if wavelengths is not None:
+        target = target.select_wavelengths([float(w) for w in wavelengths], method=method)
+    elif wavelength_range is not None:
+        target = target.select_wavelength_range(
+            float(wavelength_range[0]), float(wavelength_range[1])
+        )
+    return target
 
 
 def extract_spectrum(
@@ -463,11 +528,7 @@ def extract_spectrum(
         dict: Dictionary with ``wavelengths_nm``, ``values``, ``row``, ``col``,
         ``latitude``, and ``longitude``.
     """
-    target = (
-        cube.select_wavelengths([float(w) for w in wavelengths], method=method)
-        if wavelengths is not None
-        else cube
-    )
+    target = _subset_cube(cube, wavelengths=wavelengths, method=method)
     return target.extract_point(lat, lon)
 
 
@@ -476,24 +537,30 @@ def to_image(
     output: str | os.PathLike[str],
     *,
     wavelengths: Sequence[float] | None = None,
+    wavelength_range: tuple[float, float] | None = None,
+    bbox: tuple[float, float, float, float] | None = None,
     method: str = "nearest",
     driver: str | None = None,
     compress: str | None = None,
 ) -> None:
-    """Write a :class:`SpectralCube` (or selected wavelengths) to a GeoTIFF/COG.
+    """Write a :class:`SpectralCube` (or selected subset) to a GeoTIFF/COG.
 
     Args:
         cube: An opened :class:`SpectralCube`.
         output: Destination raster file path (for example ``"rgb.tif"``).
         wavelengths: Optional subset of center wavelengths in nanometers.
+        wavelength_range: Optional inclusive ``(min_nm, max_nm)`` wavelength window.
+        bbox: Optional ``(xmin, ymin, xmax, ymax)`` spatial crop in the cube's CRS.
         method: Wavelength matching method (``"nearest"`` or ``"exact"``).
         driver: Optional output raster driver (for example ``"GTiff"`` or ``"COG"``).
         compress: Optional GeoTIFF compression (for example ``"DEFLATE"`` or ``"LZW"``).
     """
-    target = (
-        cube.select_wavelengths([float(w) for w in wavelengths], method=method)
-        if wavelengths is not None
-        else cube
+    target = _subset_cube(
+        cube,
+        wavelengths=wavelengths,
+        wavelength_range=wavelength_range,
+        bbox=bbox,
+        method=method,
     )
     target.write_raster(output, driver=driver, compress=compress)
 
@@ -503,19 +570,28 @@ def to_netcdf(
     output: str | os.PathLike[str],
     *,
     wavelengths: Sequence[float] | None = None,
+    wavelength_range: tuple[float, float] | None = None,
+    bbox: tuple[float, float, float, float] | None = None,
     method: str = "nearest",
 ) -> None:
-    """Write a :class:`SpectralCube` (or selected wavelengths) to a NetCDF-4 file.
+    """Write a :class:`SpectralCube` (or selected subset) to a NetCDF-4 file.
 
     Args:
         cube: An opened :class:`SpectralCube`.
         output: Destination ``.nc`` path (must not already exist).
         wavelengths: Optional subset of center wavelengths in nanometers.
+        wavelength_range: Optional inclusive ``(min_nm, max_nm)`` wavelength window.
+        bbox: Optional ``(xmin, ymin, xmax, ymax)`` spatial crop in the cube's CRS.
         method: Wavelength matching method (``"nearest"`` or ``"exact"``).
     """
-    target = (
-        cube.select_wavelengths([float(w) for w in wavelengths], method=method)
-        if wavelengths is not None
-        else cube
+    target = _subset_cube(
+        cube,
+        wavelengths=wavelengths,
+        wavelength_range=wavelength_range,
+        bbox=bbox,
+        method=method,
     )
     target.write_netcdf(output)
+
+
+open = open_hyperspectral

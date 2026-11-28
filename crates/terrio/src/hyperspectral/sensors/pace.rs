@@ -62,6 +62,8 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
         (0..n_bands).map(|i| (i + 1) as f64).collect()
     };
 
+    let fwhm_nm = super::validate_fwhm("pace", options.fwhm.as_deref(), n_bands)?;
+
     let georef = read_pace_swath(&md, rows, cols)?;
     let scale = attr_f64(&array.info.attributes, &["scale_factor"]).unwrap_or(1.0);
     let offset = attr_f64(&array.info.attributes, &["add_offset"]).unwrap_or(0.0);
@@ -78,7 +80,7 @@ pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Res
         rows,
         cols,
         wavelengths_nm,
-        fwhm_nm: options.fwhm.clone(),
+        fwhm_nm,
         good_wavelengths: None,
         band_indices: (0..n_bands).collect(),
         georef,

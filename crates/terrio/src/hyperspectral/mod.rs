@@ -503,8 +503,8 @@ impl SpectralCube {
         let mut next = self.clone();
         next.wavelengths_nm =
             if self.wavelengths_nm.len() == n { indices.iter().map(|&i| self.wavelengths_nm[i]).collect() } else { Vec::new() };
-        next.fwhm_nm = self.fwhm_nm.as_ref().map(|v| indices.iter().map(|&i| v[i]).collect());
-        next.good_wavelengths = self.good_wavelengths.as_ref().map(|v| indices.iter().map(|&i| v[i]).collect());
+        next.fwhm_nm = self.fwhm_nm.as_ref().filter(|v| v.len() == n).map(|v| indices.iter().map(|&i| v[i]).collect());
+        next.good_wavelengths = self.good_wavelengths.as_ref().filter(|v| v.len() == n).map(|v| indices.iter().map(|&i| v[i]).collect());
         next.band_indices = indices.iter().map(|&i| self.band_indices[i]).collect();
         Ok(next)
     }
@@ -696,6 +696,7 @@ impl SpectralCube {
                 (r as usize, c as usize)
             }
             Georeferencing::Swath { latitude, longitude, .. } => {
+                let cos_lat = lat.to_radians().cos();
                 let mut best_idx = None;
                 let mut best_d2 = f64::INFINITY;
                 for (i, (&la, &lo)) in latitude.iter().zip(longitude.iter()).enumerate() {
@@ -703,7 +704,7 @@ impl SpectralCube {
                         continue;
                     }
                     let dlat = la - lat;
-                    let dlon = lo - lon;
+                    let dlon = ((lo - lon + 180.0).rem_euclid(360.0) - 180.0) * cos_lat;
                     let d2 = dlat * dlat + dlon * dlon;
                     if d2 < best_d2 {
                         best_d2 = d2;
