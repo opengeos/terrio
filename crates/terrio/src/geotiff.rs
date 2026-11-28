@@ -150,6 +150,45 @@ pub(crate) fn check_open<R: Read + Seek>(
     Ok(())
 }
 
+/// `GTIFFGetCompressionMethodName` (GDAL 3.13.3): the name GDAL reports as the `COMPRESSION` item
+/// of the `IMAGE_STRUCTURE` domain for a TIFF compression code. `None` for uncompressed images
+/// (code 1), which GDAL reports without a `COMPRESSION` item, and for codes it does not name.
+pub(crate) fn compression_name(code: u16) -> Option<&'static str> {
+    Some(match code {
+        1 => return None,
+        2 => "CCITTRLE",
+        3 => "CCITTFAX3",
+        4 => "CCITTFAX4",
+        5 => "LZW",
+        6 => "OJPEG",
+        7 => "JPEG",
+        8 | 32946 => "DEFLATE",
+        9 => "T85",
+        10 => "T43",
+        32766 => "NEXT",
+        32771 => "CCITTRLEW",
+        32773 => "PACKBITS",
+        32809 => "THUNDERSCAN",
+        32895 => "IT8CTPAD",
+        32896 => "IT8LW",
+        32897 => "IT8MP",
+        32898 => "IT8BL",
+        32908 => "PIXARFILM",
+        32909 => "PIXARLOG",
+        32947 => "DCS",
+        34661 => "JBIG",
+        34676 => "SGILOG",
+        34677 => "SGILOG24",
+        34712 => "JP2000",
+        34887 => "LERC",
+        34925 => "LZMA",
+        50000 => "ZSTD",
+        50001 => "WEBP",
+        50002 | 52546 => "JXL",
+        _ => return None,
+    })
+}
+
 impl GeoTags {
     /// The geotransform of the pixels' corners: PixelIsPoint tie points refer to pixel centres,
     /// shifted by half a pixel as GDAL does. Rotated and south-up geotransforms included.
@@ -1399,17 +1438,17 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
 ) -> crate::Result<usize> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let threads = crate::par::threads();
-    let (want, minimum, worker_limit, _running) = match crate::par::explicit_thread_limit() {
+    let Some(_running) = crate::par::count_scoped_workers() else { return Ok(0) };
+    let (want, minimum, worker_limit) = match crate::par::explicit_thread_limit() {
         Some(cap) => {
             if cap == 1 || chunks.len() < 2 || codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool) {
                 return Ok(0);
             }
             // Placement overlaps decoding. Count the caller and keep the scoped workers inside
             // the fork gate so no child inherits a reservation without its decoder threads.
-            let Some(running) = crate::par::count_scoped_workers() else { return Ok(0) };
-            (cap - 1, 1, cap - 1, Some(running))
+            (cap - 1, 1, cap - 1)
         }
-        None => (threads, 2, decode_worker_limit(threads), None),
+        None => (threads, 2, decode_worker_limit(threads)),
     };
     // A read that cannot reserve workers stays serial for its entire window. Waiting for space
     // would increase latency for a small read concurrent with a larger one.
@@ -1531,6 +1570,25 @@ pub(crate) fn decode_worker_limit(threads: usize) -> usize {
     cores.max(threads)
 }
 
+/// The decode workers that no read holds now, of [`decode_worker_limit`]: about as many as the next
+/// read can start (reads starting at once may take them first).
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn decode_workers_free() -> usize {
+    let threads = crate::par::threads();
+    let limit = crate::par::explicit_thread_limit().map_or_else(|| decode_worker_limit(threads), |cap| cap - 1);
+    limit.saturating_sub(DECODE_WORKERS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Reserve copy threads from the same explicit budget as decoding. The calling thread keeps
+/// one slot; a read without an explicit cap retains the usual separate copy workers.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn reserve_copy_workers(groups: usize) -> Option<impl Drop> {
+    match crate::par::explicit_thread_limit() {
+        Some(cap) => DecodeWorkers::reserve_from(&DECODE_WORKERS, groups, cap - 1, groups),
+        None => Some(DecodeWorkers(0, &DECODE_WORKERS)),
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 impl Drop for DecodeWorkers<'_> {
     fn drop(&mut self) {
@@ -1544,9 +1602,16 @@ pub(crate) static LIVE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atom
 #[cfg(test)]
 pub(crate) static PEAK_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Counts a decode worker thread in [`LIVE_WORKERS`] while it lives.
+/// Decode and copy workers together, to check explicit CPU caps without changing the default
+/// decode-only counter (default copy workers have their own sizing policy).
 #[cfg(test)]
-struct LiveWorker;
+pub(crate) static LIVE_CPU_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static PEAK_CPU_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts a worker thread, recording decoder workers separately from copy workers.
+#[cfg(test)]
+pub(crate) struct LiveWorker(bool);
 
 #[cfg(test)]
 impl LiveWorker {
@@ -1554,14 +1619,28 @@ impl LiveWorker {
         use std::sync::atomic::Ordering;
         let live = LIVE_WORKERS.fetch_add(1, Ordering::AcqRel) + 1;
         PEAK_WORKERS.fetch_max(live, Ordering::AcqRel);
-        Self
+        Self::cpu(true)
+    }
+
+    pub(crate) fn enter_copy() -> Self {
+        Self::cpu(false)
+    }
+
+    fn cpu(decoder: bool) -> Self {
+        use std::sync::atomic::Ordering;
+        let live = LIVE_CPU_WORKERS.fetch_add(1, Ordering::AcqRel) + 1;
+        PEAK_CPU_WORKERS.fetch_max(live, Ordering::AcqRel);
+        Self(decoder)
     }
 }
 
 #[cfg(test)]
 impl Drop for LiveWorker {
     fn drop(&mut self) {
-        LIVE_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if self.0 {
+            LIVE_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        LIVE_CPU_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 

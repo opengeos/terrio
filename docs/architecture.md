@@ -77,7 +77,8 @@ and parallel iterators everywhere else.
 
 Rust applications can call `terrio::set_max_threads(n)` once before the native pool starts.
 This sets the pool size in the process and its forked children and overrides `RAYON_NUM_THREADS`.
-Native GeoTIFF reads also count the caller when decoding chunks alongside placement. With a
+Native GeoTIFF reads also count the caller when decoding chunks alongside placement.
+Band-copy workers share the explicit decode budget and join before a fork. With a
 limit of two, one thread decodes while the caller places the chunks. Codecs that use the pool
 start there from the primary reader instead. Concurrent readers still fall back to their own
 calling threads when the shared decode budget is in use. Network request workers, streaming

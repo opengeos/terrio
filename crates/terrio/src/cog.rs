@@ -263,6 +263,14 @@ pub(crate) trait WindowSource: Send + Sync {
     fn level_sample_bits(&self, _overview: Option<usize>) -> Option<u16> {
         None
     }
+    /// Driver-specific metadata not represented by the shared raster header.
+    fn metadata_item(&self, _key: &str, _domain: &str) -> Option<String> {
+        None
+    }
+    /// Driver-specific band metadata, numbered from one including complex components.
+    fn band_metadata_item(&self, _band: usize, _key: &str, _domain: &str) -> Option<String> {
+        None
+    }
     /// A selected overview dataset's nodata, when it carries its own band metadata.
     fn overview_band_nodata(&self, _overview: usize, _bands: &[usize], _base: &RasterDataset) -> Option<Vec<Option<f64>>> {
         None
@@ -369,12 +377,21 @@ pub(crate) trait WindowSource: Send + Sync {
     /// Reads a window of some bands (numbered from 1) of a level (0 for full resolution, `i + 1`
     /// for overview `i`), band after band.
     fn read(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData>;
+    /// Reads a window to be resampled by a non-nearest kernel.
+    fn read_for_resampling(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
+        self.read(level, window, bands)
+    }
     /// Reads a window of some bands resampled to another size (from overviews `RasterIO`
     /// chooses), as GDAL reads a virtual dataset of several sources: each source read for its
     /// part of the output, from the overview it chooses itself. `None` for a source without such
     /// a read, whose levels [`LazyRaster::read_resampled`] resamples. Reference: GDAL 3.13.3.
     fn read_resampled(&mut self, _options: &crate::ResampledReadOptions) -> Result<Option<RasterData>> {
         Ok(None)
+    }
+    /// Forwards a read in the caller's working type when supported. Unsupported typed reads
+    /// use the generic kernel path rather than rounding to the source's native type first.
+    fn read_resampled_as(&mut self, options: &crate::ResampledReadOptions, working_type: Option<DataType>) -> Result<Option<RasterData>> {
+        if working_type.is_some() { Ok(None) } else { self.read_resampled(options) }
     }
     /// Reads the pixels at columns `cols` of rows `rows` of a level (see
     /// [`LazyRaster::read_sampled`]), when the source reads them from the blocks that hold them
@@ -425,6 +442,12 @@ impl WindowSource for SharedRaster {
     fn level_sample_bits(&self, overview: Option<usize>) -> Option<u16> {
         self.lock().ok()?.level_sample_bits(overview)
     }
+    fn metadata_item(&self, key: &str, domain: &str) -> Option<String> {
+        self.lock().ok()?.metadata_item(key, domain)
+    }
+    fn band_metadata_item(&self, band: usize, key: &str, domain: &str) -> Option<String> {
+        self.lock().ok()?.band_metadata_item(band, key, domain)
+    }
     fn overview_band_nodata(&self, overview: usize, bands: &[usize], _base: &RasterDataset) -> Option<Vec<Option<f64>>> {
         Some(self.lock().ok()?.level_band_nodata(bands, Some(overview)))
     }
@@ -436,6 +459,9 @@ impl WindowSource for SharedRaster {
     }
     fn read_resampled(&mut self, options: &crate::ResampledReadOptions) -> Result<Option<RasterData>> {
         self.lock()?.source_read_resampled(options)
+    }
+    fn read_resampled_as(&mut self, options: &crate::ResampledReadOptions, working_type: Option<DataType>) -> Result<Option<RasterData>> {
+        self.lock()?.source_read_resampled_as(options, working_type)
     }
     fn alpha_band(&self) -> Option<usize> {
         self.alpha
@@ -490,6 +516,9 @@ impl WindowSource for SharedRaster {
     }
     fn read(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
         Ok(self.lock()?.read_window(window, &WindowOptions { bands: bands.into(), overview: level.checked_sub(1) })?.raster.data)
+    }
+    fn read_for_resampling(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
+        self.lock()?.read_window_for_resampling(window, &WindowOptions { bands: bands.to_vec(), overview: level.checked_sub(1) })
     }
     fn read_sampled(&mut self, level: usize, cols: &[usize], rows: &[usize], bands: &[usize]) -> Result<Option<RasterData>> {
         self.lock()?.read_sampled(cols, rows, &WindowOptions { bands: bands.into(), overview: level.checked_sub(1) })
@@ -976,12 +1005,13 @@ impl LazyRaster {
         if let Inner::Memory(ds) = &self.inner { Some(Arc::clone(ds)) } else { None }
     }
 
-    /// The description and metadata of each band, for drivers that report them per band (GRIB);
-    /// empty otherwise.
+    /// The description and metadata of each band, including a GeoTIFF's `GDAL_METADATA` band
+    /// items and color interpretations, as its driver's eager read reports them. Complex
+    /// rasters have one entry per stored complex sample, shared by its real/imaginary components.
     pub fn band_metadata(&self) -> &[crate::BandMetadata] {
         match &self.inner {
             Inner::Memory(ds) | Inner::Source(ds, _) => &ds.band_metadata,
-            Inner::Tiff(_) => &[],
+            Inner::Tiff(t) => &t.tags.band_properties,
         }
     }
 
@@ -1019,10 +1049,7 @@ impl LazyRaster {
         if let Some(tag) = &t.tags.rpc {
             return crate::ops::rpc::Rpc::from_tiff_tag(tag).map(Some);
         }
-        match &t.file {
-            Some(path) => crate::ops::rpc::rpc_sidecar(path),
-            None => Ok(None),
-        }
+        t.sidecar_rpc()
     }
 
     /// Whether the pixels are read on demand (a GeoTIFF), rather than already in memory.
@@ -1094,23 +1121,30 @@ impl LazyRaster {
         if tags.band_nodata.iter().any(|(b, _)| *b == band) { None } else { tags.integer_nodata }
     }
 
-    /// The declared band type, falling back to the shared raster type.
-    pub(crate) fn band_data_type(&self, band: usize) -> DataType {
+    /// The declared type of one band (numbered from 1), when the source declares per-band types
+    /// (heterogeneous bands); else the raster's [`LazyRaster::data_type`].
+    pub fn band_data_type(&self, band: usize) -> DataType {
         match &self.inner {
             Inner::Source(_, source) => source.band_data_type(band).unwrap_or_else(|| self.data_type()),
             _ => self.data_type(),
         }
     }
 
-    /// The bits of a sample as a TIFF stores them (its `BitsPerSample`); `None` for other
-    /// sources. Samples may be read as a wider [`LazyRaster::data_type`], as GDAL reads them:
-    /// Float16 (16 bits, read as Float32; GDAL's Float16) and unsigned samples of 1 to 7 or 9 to
-    /// 31 bits (GDAL's `NBITS`).
+    /// The bits of a sample as stored (a TIFF's `BitsPerSample`; for an in-memory raster its
+    /// `IMAGE_STRUCTURE` `NBITS`, when narrower than the type); `None` when unknown.
+    /// In-memory bands with different widths have no single stored width; their metadata
+    /// remains available through [`LazyRaster::band_metadata_item`]. Samples may
+    /// be read as a wider [`LazyRaster::data_type`], as GDAL reads them: Float16 (16 bits, read
+    /// as Float32; GDAL's Float16) and unsigned samples of 1 to 7 or 9 to 31 bits (GDAL's
+    /// `NBITS`).
     pub fn sample_bits(&self) -> Option<u16> {
         match &self.inner {
             Inner::Tiff(t) => Some(t.bits),
             Inner::Source(_, source) => source.level_sample_bits(None),
-            Inner::Memory(_) => None,
+            Inner::Memory(ds) => {
+                let bits = ds.band_sample_bits(0)?;
+                (1..ds.raster.bands).all(|band| ds.band_sample_bits(band) == Some(bits)).then_some(bits)
+            }
         }
     }
 
@@ -1137,15 +1171,16 @@ impl LazyRaster {
     /// A width preserving a copied level and all its descendants (GDAL 3.13.3).
     /// An unknown candidate width leaves inheritance disabled.
     pub fn copy_sample_bits(&self, overview: Option<usize>) -> Option<u16> {
+        // A VRT derives overview dimensions from a source header. An unknown sample width
+        // already disables inheritance, so there is no need to discover its overviews.
+        let bits = self.level_sample_bits(overview)?;
         let count = self.overviews().len();
         let first = match overview {
             Some(index) if index < count => index + 1,
             Some(_) => return None,
             None => 0,
         };
-        std::iter::once(overview)
-            .chain((first..count).map(Some))
-            .try_fold(0u16, |widest, level| self.level_sample_bits(level).map(|bits| widest.max(bits)))
+        (first..count).try_fold(bits, |widest, level| self.level_sample_bits(Some(level)).map(|bits| widest.max(bits)))
     }
 
     /// Selects an inherited copy width for a selected level and its descendants (GDAL 3.13.3).
@@ -1263,6 +1298,65 @@ impl LazyRaster {
         match &self.inner {
             Inner::Tiff(t) => t.tags.metadata.clone(),
             Inner::Memory(ds) | Inner::Source(ds, _) => ds.raster.metadata.clone(),
+        }
+    }
+
+    /// One dataset metadata item of a domain, as GDAL's `GetMetadataItem(key, domain)` returns it
+    /// (GDAL 3.13.3): the default domain (`""`) holds the file's metadata items (for a GeoTIFF
+    /// its `GDAL_METADATA` and `TIFFTAG_*` tags, so `STATISTICS_*` and `SOFTWARE` among them),
+    /// `IMAGE_STRUCTURE` the storage ones (`COMPRESSION`, `INTERLEAVE`), `RPC` the rational
+    /// polynomial coefficients (`HEIGHT_OFF`, `LINE_NUM_COEFF`, ...), and any other domain the
+    /// driver reports. Keys and domains match case-insensitively; `None` when absent.
+    pub fn metadata_item(&self, key: &str, domain: &str) -> Option<String> {
+        if let Inner::Source(_, source) = &self.inner
+            && let Some(value) = source.metadata_item(key, domain)
+        {
+            return Some(value);
+        }
+        match &self.inner {
+            Inner::Tiff(t) => t.metadata_item(key, domain),
+            Inner::Memory(ds) | Inner::Source(ds, _) => {
+                if domain.is_empty() {
+                    ds.raster.metadata.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.clone())
+                } else {
+                    ds.metadata_domains
+                        .iter()
+                        .find(|(band, d, _)| band.is_none() && d.eq_ignore_ascii_case(domain))
+                        .and_then(|(_, _, items)| items.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.clone()))
+                }
+            }
+        }
+    }
+
+    /// One band metadata item of a domain, as GDAL's band `GetMetadataItem(key, domain)` returns
+    /// it (GDAL 3.13.3; band numbered from 1): the default domain holds the band's items (for a
+    /// GeoTIFF its `GDAL_METADATA` tag's band items), `IMAGE_STRUCTURE` the stored width `NBITS`
+    /// when the samples are narrower than their unsigned type. `None` for an out-of-range band or
+    /// an absent item.
+    pub fn band_metadata_item(&self, band: usize, key: &str, domain: &str) -> Option<String> {
+        if band == 0 || band > self.band_count() {
+            return None;
+        }
+        if let Inner::Source(_, source) = &self.inner
+            && let Some(value) = source.band_metadata_item(band, key, domain)
+        {
+            return Some(value);
+        }
+        let index = if self.is_complex() { (band - 1) / 2 } else { band - 1 };
+        match &self.inner {
+            Inner::Tiff(t) => t.band_metadata_item(band, key, domain),
+            Inner::Memory(ds) | Inner::Source(ds, _) => {
+                if domain.is_empty() {
+                    ds.band_metadata
+                        .get(index)
+                        .and_then(|b| b.items.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.clone()))
+                } else {
+                    ds.metadata_domains
+                        .iter()
+                        .find(|(b, d, _)| *b == Some(index) && d.eq_ignore_ascii_case(domain))
+                        .and_then(|(_, _, items)| items.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.clone()))
+                }
+            }
         }
     }
 
@@ -1759,6 +1853,14 @@ impl LazyRaster {
     /// cannot hold (more than [`crate::usable_memory`]) is refused with [`Error::ResourceLimit`]
     /// before it is allocated.
     pub fn read_window(&mut self, window: Window, options: &WindowOptions) -> Result<RasterDataset> {
+        self.read_window_impl(window, options, false)
+    }
+
+    pub(crate) fn read_window_for_resampling(&mut self, window: Window, options: &WindowOptions) -> Result<RasterData> {
+        Ok(self.read_window_impl(window, options, true)?.raster.data)
+    }
+
+    fn read_window_impl(&mut self, window: Window, options: &WindowOptions, resampling: bool) -> Result<RasterDataset> {
         let _scope = self.asset_policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()?;
         let (lw, lh) = self.level_size(options.overview)?;
         window.check(lw, lh)?;
@@ -1783,7 +1885,10 @@ impl LazyRaster {
                 }
                 cut(r, window, &bands)
             }
-            Inner::Source(_, s) => s.read(options.overview.map_or(0, |i| i + 1), window, &bands)?,
+            Inner::Source(_, s) => {
+                let level = options.overview.map_or(0, |i| i + 1);
+                if resampling { s.read_for_resampling(level, window, &bands)? } else { s.read(level, window, &bands)? }
+            }
         };
         let (x, y) = (window.x as f64, window.y as f64);
         let geo_transform = [gt[0] + x * gt[1] + y * gt[2], gt[1], gt[2], gt[3] + x * gt[4] + y * gt[5], gt[4], gt[5]];
@@ -2328,8 +2433,17 @@ impl LazyRaster {
 
     /// [`WindowSource::read_resampled`] of a raster another driver reads; `None` for others.
     pub(crate) fn source_read_resampled(&mut self, options: &crate::ResampledReadOptions) -> Result<Option<RasterData>> {
+        self.source_read_resampled_as(options, None)
+    }
+
+    /// Forwards the caller's kernel working type through virtual and shared sources.
+    pub(crate) fn source_read_resampled_as(
+        &mut self,
+        options: &crate::ResampledReadOptions,
+        working_type: Option<DataType>,
+    ) -> Result<Option<RasterData>> {
         match &mut self.inner {
-            Inner::Source(_, source) => source.read_resampled(options),
+            Inner::Source(_, source) => source.read_resampled_as(options, working_type),
             _ => Ok(None),
         }
     }
@@ -2758,6 +2872,12 @@ struct TiffRaster {
     complex: bool,
     /// `BitsPerSample` of the full-resolution image.
     bits: u16,
+    /// The full-resolution image's Compression tag code (1 when the tag is absent).
+    compression: u16,
+    /// The full-resolution image's PhotometricInterpretation tag.
+    photometric: u16,
+    /// Whether the full-resolution image is band-interleaved (PlanarConfiguration 2).
+    planar: bool,
     geo_transform: [f64; 6],
     /// The full-resolution image, then the overviews, largest first.
     levels: Vec<Level>,
@@ -2769,6 +2889,8 @@ struct TiffRaster {
     _local: Option<vfs::LocalPath>,
     /// The local file path, used for output alias checks and sidecar discovery.
     file: Option<std::path::PathBuf>,
+    /// The opening scope's sidecar permission, retained when the reader moves to a worker.
+    sidecars_allowed: bool,
     /// Reopening and native archive alias information for an in-place ZIP member.
     zip: Option<crate::vsi::sozip::MemberReopen>,
     /// The decoders' limits.
@@ -2863,6 +2985,17 @@ pub(crate) fn open_ovr(
 }
 
 impl TiffRaster {
+    /// Reads a local RPC sidecar lazily, without broadening the opening scope's permission.
+    fn sidecar_rpc(&self) -> Result<Option<crate::ops::rpc::Rpc>> {
+        if !self.sidecars_allowed || crate::config::sidecars_disabled() {
+            return Ok(None);
+        }
+        match &self.file {
+            Some(path) => crate::ops::rpc::rpc_sidecar(path),
+            None => Ok(None),
+        }
+    }
+
     /// Opens a TIFF; without the CRS engine (`ENGINE` false), its CRS is only the EPSG code its
     /// GeoKeys name.
     fn new<const ENGINE: bool>(mut source: Source, local: Option<vfs::LocalPath>, limits: TiffReadLimits) -> Result<Self> {
@@ -2960,6 +3093,10 @@ impl TiffRaster {
         // As the in-memory reader does without georeferencing: unit pixels, with the image's
         // bottom at y = 0.
         let geo_transform = tags.corner_geo_transform().unwrap_or([0.0, 1.0, 0.0, h as f64, 0.0, -1.0]);
+        // The decoder is back on the first image here.
+        let compression = dec.find_tag_unsigned::<u16>(Tag::Compression).map_err(tiff_err)?.unwrap_or(1);
+        let photometric = dec.find_tag_unsigned::<u16>(Tag::PhotometricInterpretation).map_err(tiff_err)?.unwrap_or(1);
+        let planar = dec.find_tag_unsigned::<u16>(Tag::PlanarConfiguration).map_err(tiff_err)? == Some(2);
         Ok(Self {
             decoder: dec,
             tags,
@@ -2970,12 +3107,16 @@ impl TiffRaster {
             data_type,
             complex,
             bits,
+            compression,
+            photometric,
+            planar,
             geo_transform,
             levels,
             masks,
             current_ifd: 0,
             _local: local,
             file: None,
+            sidecars_allowed: !crate::config::sidecars_disabled(),
             zip,
             limits,
             file_len: len,
@@ -3054,6 +3195,51 @@ impl TiffRaster {
         match (self.levels[level].external, self.ovr.as_ref()) {
             (Some(i), Some(ovr)) => ovr.tags_at_level(i),
             _ => &self.tags,
+        }
+    }
+
+    /// One dataset metadata item of a domain, as GDAL's `GetMetadataItem(key, domain)` returns it
+    /// (GDAL 3.13.3): the default domain (`""`) holds the `GDAL_METADATA` and `TIFFTAG_*` items,
+    /// `IMAGE_STRUCTURE` the storage ones (`COMPRESSION`, `INTERLEAVE`), `RPC` the rational
+    /// polynomial coefficients. Keys match case-insensitively.
+    fn metadata_item(&self, key: &str, domain: &str) -> Option<String> {
+        if domain.is_empty() {
+            self.tags.metadata.iter().chain(&self.tags.tiff_tag_items).find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.clone())
+        } else if domain.eq_ignore_ascii_case("IMAGE_STRUCTURE") {
+            match key.to_ascii_uppercase().as_str() {
+                "COMPRESSION" if self.compression == 7 && self.photometric == 6 => Some("YCbCr JPEG".into()),
+                "COMPRESSION" => crate::geotiff::compression_name(self.compression).map(str::to_string),
+                // GDAL reports BAND for a band-interleaved image and for a single-band one.
+                "INTERLEAVE" => Some(if self.planar || self.samples == 1 { "BAND" } else { "PIXEL" }.to_string()),
+                _ => None,
+            }
+        } else if domain.eq_ignore_ascii_case("RPC") {
+            let sidecar = if self.tags.rpc.is_none() { self.sidecar_rpc().ok().flatten().map(|rpc| rpc.to_tiff_tag()) } else { None };
+            let rpc = self.tags.rpc.as_ref().or(sidecar.as_ref())?;
+            crate::ops::compare::rpc_items(rpc).into_iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v)
+        } else {
+            None
+        }
+    }
+
+    /// One band metadata item of a domain, as GDAL's band `GetMetadataItem(key, domain)` returns
+    /// it (GDAL 3.13.3; band from 1): the default domain holds the `GDAL_METADATA` tag's band
+    /// items, `IMAGE_STRUCTURE` the stored width (`NBITS`, when the samples are narrower than
+    /// their unsigned type). Signed 8-bit bands use `DataType::I8`, as GDAL 3.13.3 does.
+    fn band_metadata_item(&self, band: usize, key: &str, domain: &str) -> Option<String> {
+        if domain.is_empty() {
+            let index = if self.complex { (band - 1) / 2 } else { band - 1 };
+            self.tags.band_metadata.iter().find(|(b, k, _)| *b == index && k.eq_ignore_ascii_case(key)).map(|(_, _, v)| v.clone())
+        } else if domain.eq_ignore_ascii_case("IMAGE_STRUCTURE") {
+            match key.to_ascii_uppercase().as_str() {
+                "NBITS" => {
+                    let width = self.data_type.size_bytes() as u16 * 8;
+                    (crate::dataset::nbits_capable(self.data_type) && self.bits > 0 && self.bits < width).then(|| self.bits.to_string())
+                }
+                _ => None,
+            }
+        } else {
+            None
         }
     }
 
@@ -3469,7 +3655,32 @@ impl TiffRaster {
         }
         let codec = codec.as_ref().and_then(Option::as_ref);
         let pool = Some(&self.workers);
-        crate::geotiff::decode_chunks(dec, reopen, pool, ifd, &misses, codec, limits.chunk_bytes, &tiff_err, |(idx, chunk, dims)| {
+        let mut decode = |place: &mut PlaceChunk| {
+            crate::geotiff::decode_chunks(dec, reopen, pool, ifd, &misses, codec, limits.chunk_bytes, &tiff_err, place)
+        };
+        // Many pixel-interleaved bands: one thread cannot copy the chunks out as fast as several
+        // decode them, so groups of bands are copied on threads of their own.
+        // Not when this thread decodes them all (no decoders over the file).
+        let groups = if planar || reopen.is_none() { 1 } else { copy_groups(bands.len(), misses.len()) };
+        // A grouped path has already settled pool startup against set_max_threads. Check the
+        // cap after that race: pool codecs can occupy the entire cap while decoding a chunk.
+        #[cfg(not(target_family = "wasm"))]
+        let groups = if groups > 1
+            && crate::par::explicit_thread_limit().is_some()
+            && codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool)
+        {
+            1
+        } else {
+            groups
+        };
+        if groups > 1 {
+            let cached = keep.then_some((handle, ifd));
+            let map = &planes[0].1;
+            if crate::pixel::with_data!(&mut out, values => place_in_groups(values, groups, map, &targets, w, spp, cached, &mut decode))? {
+                return Ok(out);
+            }
+        }
+        decode(&mut |(idx, chunk, dims)| {
             place_decoded(&mut out, &chunk, dims, &targets[&idx], w, spp)?;
             if keep {
                 crate::block_cache::insert(handle, ifd, idx, chunk, dims);
@@ -3750,6 +3961,151 @@ fn place_decoded(
     place!(U8 <- U8, I8 <- I8, U16 <- U16, I16 <- I16, U32 <- U32, I32 <- I32, U64 <- U64, I64 <- I64, F32 <- F32, F64 <- F64);
     Ok(())
 }
+
+/// The decode threads one copy thread keeps up with: it copies a chunk of many pixel-interleaved
+/// bands out about four times as fast as one decodes it (256 x 256 Deflate tiles of 12 UInt16
+/// bands, decoded on other cores).
+const DECODERS_PER_COPY_THREAD: usize = 4;
+
+/// The groups of bands, each copied on a thread of its own, of a read of `bands` pixel-interleaved
+/// bands that decodes `chunks` chunks: one for every [`DECODERS_PER_COPY_THREAD`] decode threads it
+/// can start (no more than the thread count, nor than other reads leave free), at most one a band.
+/// 1 (the calling thread copies them all) for a read of fewer chunks than decode threads, and in
+/// WebAssembly.
+#[cfg(not(target_family = "wasm"))]
+fn copy_groups(bands: usize, chunks: usize) -> usize {
+    // Two groups need twice the decoders a group keeps up with, and as many chunks: a smaller read
+    // does not ask for the thread count, which starts the pool.
+    if bands < 2 || chunks < 2 * DECODERS_PER_COPY_THREAD {
+        return 1;
+    }
+    let threads = crate::par::threads();
+    if chunks < threads {
+        return 1;
+    }
+    (threads.min(crate::geotiff::decode_workers_free()) / DECODERS_PER_COPY_THREAD).clamp(1, bands)
+}
+
+#[cfg(target_family = "wasm")]
+fn copy_groups(_bands: usize, _chunks: usize) -> usize {
+    1
+}
+
+/// A sample type of the window, and the samples of a decoded chunk as that type: a half-float
+/// chunk's as `f32`, as [`place_decoded`] converts them.
+trait ChunkSamples: Copy + Send + Sync {
+    fn of(chunk: &DecodingResult) -> Result<Option<std::borrow::Cow<'_, [Self]>>>;
+}
+
+macro_rules! chunk_samples {
+    ($($t:ty: $variant:ident),*) => {$(
+        impl ChunkSamples for $t {
+            fn of(chunk: &DecodingResult) -> Result<Option<std::borrow::Cow<'_, [Self]>>> {
+                Ok(match chunk {
+                    DecodingResult::$variant(v) => Some(v.as_slice().into()),
+                    _ => None,
+                })
+            }
+        }
+    )*};
+}
+chunk_samples!(u8: U8, i8: I8, u16: U16, i16: I16, u32: U32, i32: I32, u64: U64, i64: I64, f64: F64);
+
+impl ChunkSamples for f32 {
+    fn of(chunk: &DecodingResult) -> Result<Option<std::borrow::Cow<'_, [Self]>>> {
+        Ok(match chunk {
+            DecodingResult::F32(v) => Some(v.as_slice().into()),
+            DecodingResult::F16(v) => {
+                let mut f = Vec::new();
+                crate::dataset::fallible::reserve(&mut f, v.len(), "a TIFF chunk")?;
+                f.extend(v.iter().map(|x| x.to_f32()));
+                Some(f.into())
+            }
+            _ => None,
+        })
+    }
+}
+
+/// Places the chunks that `decode` hands over into `out`, the window `w` in all its bands, as
+/// [`place_decoded`] does: each of `groups` groups of bands is copied on a thread of its own, fed
+/// every chunk, while the decode threads go on. No thread waits for the pool, whose threads may
+/// all be waiting for a lock the read holds (a raster shared with the pool's tasks). `map` pairs
+/// the samples to copy with their output band, in every chunk (a pixel-interleaved image). With
+/// `cached` (the cache's handle and the image), the last group to copy a chunk keeps it in the
+/// cache. Returns false, having decoded nothing, when a thread cannot be started.
+#[allow(clippy::too_many_arguments)]
+fn place_in_groups<T: ChunkSamples>(
+    out: &mut [T],
+    groups: usize,
+    map: &[(usize, usize)],
+    targets: &std::collections::HashMap<u32, Vec<ChunkTarget>>,
+    w: Window,
+    spp: usize,
+    cached: Option<(u64, usize)>,
+    decode: &mut dyn FnMut(&mut PlaceChunk) -> Result<()>,
+) -> Result<bool> {
+    // Join every copier before a fork, and reserve its CPU slot before decoding reserves the
+    // remaining slots. Contention falls back to ordinary placement without starting threads.
+    #[cfg(not(target_family = "wasm"))]
+    let Some(_running) = crate::par::count_scoped_workers() else { return Ok(false) };
+    // Declared after the fork guard, so the reservation drops before the fork can proceed.
+    #[cfg(not(target_family = "wasm"))]
+    let Some(_reserved) = crate::geotiff::reserve_copy_workers(groups) else { return Ok(false) };
+    // Every target places through `map`: the grouped path splits that one map by group.
+    debug_assert!(targets.values().flatten().all(|t| t.2.as_slice() == map), "targets of a grouped read share one map");
+    let band_len = w.width * w.height;
+    let per = (out.len() / band_len).div_ceil(groups);
+    std::thread::scope(|scope| {
+        let mut copiers = Vec::new();
+        for (g, part) in out.chunks_mut(per * band_len).enumerate() {
+            let bands = g * per..g * per + part.len() / band_len;
+            // The group's samples to copy, with their band within the group.
+            let map: Vec<(usize, usize)> = map.iter().filter(|(_, b)| bands.contains(b)).map(|&(s, b)| (s, b - bands.start)).collect();
+            // A chunk or two waiting a group: chunks in flight stay about as many as the decode
+            // threads queue.
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<crate::geotiff::DecodedChunk>>(2);
+            let copy = move || -> Result<()> {
+                #[cfg(test)]
+                let _live = crate::geotiff::LiveWorker::enter_copy();
+                for chunk in rx {
+                    let (idx, samples, (dw, dh)) = &*chunk;
+                    let vals = T::of(samples)?.ok_or_else(|| Error::InvalidData("TIFF chunks differ in sample type".into()))?;
+                    for &(x0, y0, _) in &targets[idx] {
+                        place(part, &vals, &ChunkGeom { x0, y0, dw: *dw, dh: *dh, spp }, w, &map);
+                    }
+                    if let (Some((handle, ifd)), Some((idx, samples, dims))) = (cached, Arc::into_inner(chunk)) {
+                        crate::block_cache::insert(handle, ifd, idx, samples, dims);
+                    }
+                }
+                Ok(())
+            };
+            match std::thread::Builder::new().spawn_scoped(scope, copy) {
+                Ok(thread) => copiers.push((tx, thread)),
+                // The threads started end as their channels close.
+                Err(_) => return Ok(false),
+            }
+        }
+        let (senders, threads): (Vec<_>, Vec<_>) = copiers.into_iter().unzip();
+        let decoded = decode(&mut |chunk| {
+            // Sent to every group and not held here: the last group done with it keeps it.
+            let chunk = Arc::new(chunk);
+            let ended = || Error::InvalidData("a TIFF chunk copy thread ended".into());
+            for tx in &senders[1..] {
+                tx.send(chunk.clone()).map_err(|_| ended())?;
+            }
+            senders[0].send(chunk).map_err(|_| ended())
+        });
+        drop(senders);
+        // A copy thread's error first: the send to a thread that ended failed on it.
+        for thread in threads {
+            thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        }
+        decoded.map(|()| true)
+    })
+}
+
+/// What places each decoded chunk in a window.
+type PlaceChunk<'a> = dyn FnMut(crate::geotiff::DecodedChunk) -> Result<()> + 'a;
 
 /// Where a chunk goes in a window: its first column and row, and the output band of each of its
 /// samples to copy.
@@ -5274,6 +5630,300 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn check_interleaved_cpu_budget(cap: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::set_max_threads(cap).unwrap();
+        let _serial = crate::block_cache::tests::cache_test_guard(0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("interleaved.tif");
+        let (cols, rows, bands) = (160, 160, 12);
+        let data = sequence(DataType::U16, cols * rows * bands, 3);
+        write_tiled_tiff(&path, (cols, rows, bands), data.clone(), &[("INTERLEAVE", "PIXEL")]);
+        let check = || {
+            let mut reader = LazyRaster::open(path.to_str().unwrap()).unwrap();
+            let got = reader.read_window(Window::full(cols, rows), &Default::default()).unwrap();
+            assert_eq!(got.raster.data.to_f64_vec(), data.to_f64_vec());
+        };
+        assert_eq!(copy_groups(bands, 100), if cap >= 16 { 3 } else { 1 });
+        crate::geotiff::PEAK_CPU_WORKERS.store(0, Relaxed);
+        check();
+        let peak = crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed);
+        assert!(peak < cap);
+        if cap > 1 {
+            assert!(peak > 0, "the read must exercise CPU workers");
+        }
+        assert_eq!(crate::geotiff::LIVE_CPU_WORKERS.load(Relaxed), 0);
+        crate::geotiff::PEAK_CPU_WORKERS.store(0, Relaxed);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..3 {
+                        check();
+                    }
+                });
+            }
+        });
+        assert!(crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed) < cap);
+        assert_eq!(crate::geotiff::LIVE_CPU_WORKERS.load(Relaxed), 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            crate::par::in_child(15, || {
+                assert_eq!(crate::geotiff::decode_workers_free(), cap - 1);
+                check();
+                assert_eq!(crate::geotiff::decode_workers_free(), cap - 1);
+                true
+            }),
+            Some(0)
+        );
+        true
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn one_cpu_interleaved_reads_include_copy_workers() {
+        crate::par::alone(60, || check_interleaved_cpu_budget(1));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn two_cpu_interleaved_reads_include_copy_workers() {
+        crate::par::alone(60, || check_interleaved_cpu_budget(2));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn sixteen_cpu_interleaved_reads_include_copy_workers() {
+        crate::par::alone(60, || check_interleaved_cpu_budget(16));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn check_pool_codec_budget(cap: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::set_max_threads(cap).unwrap();
+        let _serial = crate::block_cache::tests::cache_test_guard(0);
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows, bands) = (160, 160, 3);
+        let data = sequence(DataType::U8, cols * rows * bands, 7);
+        let config = wbraster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
+        let ds = RasterDataset::with_driver(wbraster::Raster::from_data_native(config, data.clone()).unwrap(), RasterDriver::GTiff, false);
+        let mut codecs = vec!["JPEG"];
+        if cfg!(feature = "jxl") {
+            codecs.push("JXL");
+        }
+        for codec in codecs {
+            let path = dir.path().join(format!("{codec}.tif"));
+            let options = crate::RasterWriteOptions {
+                driver: Some(RasterDriver::GTiff),
+                compression: Some(codec.into()),
+                tile_size: Some(16),
+                creation_options: vec![("INTERLEAVE".into(), "PIXEL".into())],
+                ..Default::default()
+            };
+            crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
+            let expected = crate::open_raster(path.to_str().unwrap()).unwrap().raster.data.to_f64_vec();
+            if codec == "JXL" {
+                assert_eq!(expected, data.to_f64_vec());
+            }
+            crate::geotiff::PEAK_CPU_WORKERS.store(0, Relaxed);
+            let mut reader = LazyRaster::open(path.to_str().unwrap()).unwrap();
+            let actual = reader.read_window(Window::full(cols, rows), &Default::default()).unwrap();
+            assert_eq!(actual.raster.data.to_f64_vec(), expected);
+            assert_eq!(crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed), 0, "pool codec {codec} has no scoped decoders or copiers");
+        }
+        true
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn one_cpu_pool_codecs_do_not_overlap_scoped_workers() {
+        crate::par::alone(60, || check_pool_codec_budget(1));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn two_cpu_pool_codecs_do_not_overlap_scoped_workers() {
+        crate::par::alone(60, || check_pool_codec_budget(2));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn sixteen_cpu_pool_codecs_do_not_overlap_scoped_workers() {
+        crate::par::alone(60, || check_pool_codec_budget(16));
+    }
+
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    #[test]
+    fn grouped_copy_falls_back_before_starting_workers_during_a_fork() {
+        crate::par::alone(30, || {
+            crate::set_max_threads(16).unwrap();
+            let _fork = crate::par::ForkInProgress::begin();
+            let map = vec![(0, 0), (1, 1)];
+            let targets = std::collections::HashMap::from([(0, vec![(0, 0, &map)])]);
+            let mut out = [0u8; 2];
+            let mut decode = |_: &mut PlaceChunk| -> Result<()> { panic!("fallback must not decode") };
+            !place_in_groups(&mut out, 2, &map, &targets, Window::full(1, 1), 2, None, &mut decode).unwrap()
+        });
+    }
+
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    #[test]
+    fn capped_copy_falls_back_during_a_fork_with_the_pool_waiting_on_the_reader() {
+        crate::par::alone(60, || {
+            crate::set_max_threads(16).unwrap();
+            let map = vec![(0, 0), (1, 1)];
+            let targets = std::collections::HashMap::from([(0, vec![(0, 0, &map)])]);
+            let lock = std::sync::Mutex::new(());
+            let held = lock.lock().unwrap();
+            std::thread::scope(|scope| {
+                let waiting = scope.spawn(|| crate::par::map_range(64, |_| drop(lock.lock())));
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let fork = crate::par::ForkInProgress::begin();
+                let mut out = [0u8; 2];
+                let mut decode = |_: &mut PlaceChunk| -> Result<()> { panic!("pending fork must fall back") };
+                let fallback = place_in_groups(&mut out, 2, &map, &targets, Window::full(1, 1), 2, None, &mut decode);
+                drop(fork);
+                let mut decode = |place: &mut PlaceChunk| place((0, DecodingResult::U8(vec![3, 7]), (1, 1)));
+                let placed = place_in_groups(&mut out, 2, &map, &targets, Window::full(1, 1), 2, None, &mut decode);
+                drop(held);
+                waiting.join().unwrap();
+                !fallback.unwrap() && placed.unwrap() && out == [3, 7]
+            })
+        });
+    }
+
+    /// Pixel-interleaved chunks copied in groups of bands, each on a thread, fill the window as one
+    /// thread copying them does: any bands, reordered or repeated, cropped windows, a chunk left
+    /// out (sparse) and a truncated one, half floats; and the chunks are kept in the cache.
+    #[test]
+    fn bands_copied_in_groups_equal_those_copied_by_one_thread() {
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
+        let (width, height, cw, ch) = (40, 30, 16, 16);
+        // Chunk 1 is truncated, chunk 4 left out.
+        let chunk = |idx: u32, spp: usize| -> Vec<u16> {
+            let n = if idx == 1 { cw * ch * spp - 7 } else { cw * ch * spp };
+            (0..n).map(|i| (idx as usize * 7919 + i * 13) as u16).collect()
+        };
+        let windows = [Window::full(width, height), Window::new(5, 3, 30, 20), Window::new(17, 16, 9, 9)];
+        for spp in [5, 12] {
+            let maps: [Vec<(usize, usize)>; 3] =
+                [(0..spp).map(|s| (s, s)).collect(), vec![(4, 0), (0, 1), (2, 2), (2, 3), (1, 4)], vec![(3, 0), (spp - 1, 1)]];
+            for map in &maps {
+                let bands = map.len();
+                for w in windows {
+                    let mut targets: std::collections::HashMap<u32, Vec<ChunkTarget>> = std::collections::HashMap::new();
+                    let mut chunks = Vec::new();
+                    for ty in w.y / ch..=(w.y + w.height - 1) / ch {
+                        for tx in w.x / cw..=(w.x + w.width - 1) / cw {
+                            let idx = (ty * width.div_ceil(cw) + tx) as u32;
+                            if idx != 4 {
+                                targets.entry(idx).or_default().push((tx * cw, ty * ch, map));
+                                chunks.push((idx, (cw.min(width - tx * cw), ch.min(height - ty * ch))));
+                            }
+                        }
+                    }
+                    let n = bands * w.width * w.height;
+                    let mut want = RasterData::U16(vec![u16::MAX; n]);
+                    for &(idx, dims) in &chunks {
+                        place_decoded(&mut want, &DecodingResult::U16(chunk(idx, spp)), dims, &targets[&idx], w, spp).unwrap();
+                    }
+                    let RasterData::U16(want) = want else { unreachable!() };
+                    for groups in [2, 3, bands] {
+                        let handle = crate::block_cache::new_handle();
+                        let mut decode = |place: &mut PlaceChunk| {
+                            chunks.iter().try_for_each(|&(idx, dims)| place((idx, DecodingResult::U16(chunk(idx, spp)), dims)))
+                        };
+                        let mut got = vec![u16::MAX; n];
+                        assert!(place_in_groups(&mut got, groups, map, &targets, w, spp, Some((handle, 0)), &mut decode).unwrap());
+                        assert_eq!(got, want, "{w:?} {map:?} {groups} groups of {spp} samples");
+                        assert!(chunks.iter().all(|&(idx, _)| crate::block_cache::get(handle, 0, idx).is_some()));
+                    }
+                }
+            }
+        }
+        // Half floats, as `f32`.
+        let w = Window::new(5, 3, 30, 20);
+        let map: Vec<(usize, usize)> = (0..5).map(|s| (s, 4 - s)).collect();
+        let halves =
+            |idx: u32| -> Vec<half::f16> { (0..cw * ch * 5).map(|i| half::f16::from_f32((idx as usize * 31 + i) as f32 * 0.25)).collect() };
+        let targets: std::collections::HashMap<u32, Vec<ChunkTarget>> =
+            (0..6).map(|i| (i, vec![((i as usize % 3) * cw, (i as usize / 3) * ch, &map)])).collect();
+        let dims = |i: u32| (cw.min(width - (i as usize % 3) * cw), ch.min(height - (i as usize / 3) * ch));
+        let mut want = RasterData::F32(vec![-1.0; 5 * w.width * w.height]);
+        for i in 0..6 {
+            place_decoded(&mut want, &DecodingResult::F16(halves(i)), dims(i), &targets[&i], w, 5).unwrap();
+        }
+        let mut got = vec![-1.0f32; 5 * w.width * w.height];
+        let mut decode = |place: &mut PlaceChunk| (0..6).try_for_each(|i| place((i, DecodingResult::F16(halves(i)), dims(i))));
+        assert!(place_in_groups(&mut got, 2, &map, &targets, w, 5, None, &mut decode).unwrap());
+        let RasterData::F32(want) = want else { unreachable!() };
+        assert_eq!(got, want);
+    }
+
+    /// Bands are copied in groups while every thread of the pool waits for a lock that the reading
+    /// thread holds (a raster shared with the pool's tasks): the copy does not wait for the pool.
+    #[cfg(unix)]
+    #[test]
+    fn bands_are_copied_in_groups_while_the_pool_waits_for_the_readers_lock() {
+        crate::par::alone(60, || {
+            let (dw, dh, spp) = (256, 256, 8);
+            let vals: Vec<u32> = (0..(dw * dh * spp) as u32).collect();
+            let map: Vec<(usize, usize)> = (0..spp).map(|s| (s, s)).collect();
+            let targets: std::collections::HashMap<u32, Vec<ChunkTarget>> = std::collections::HashMap::from([(0, vec![(0, 0, &map)])]);
+            let lock = std::sync::Mutex::new(());
+            let held = lock.lock().unwrap();
+            std::thread::scope(|scope| {
+                let waiting = scope.spawn(|| crate::par::map_range(4 * crate::par::threads(), |_| drop(lock.lock())));
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let mut out = vec![0u32; dw * dh * spp];
+                let mut decode = |place: &mut PlaceChunk| place((0, DecodingResult::U32(vals.clone()), (dw, dh)));
+                let placed = place_in_groups(&mut out, 4, &map, &targets, Window::new(0, 0, dw, dh), spp, None, &mut decode);
+                // Released before the result is checked, so that a failure fails the test rather
+                // than leaving the waiting thread blocked.
+                drop(held);
+                waiting.join().unwrap();
+                placed.unwrap() && (0..spp).all(|b| (0..dw * dh).all(|p| out[b * dw * dh + p] == vals[p * spp + b]))
+            })
+        });
+    }
+
+    /// A read whose bands are copied in groups returns the error of a chunk that fails to decode,
+    /// or that differs in sample type, rather than waiting for its copy threads.
+    #[test]
+    fn bands_copied_in_groups_return_a_chunks_error() {
+        let map: Vec<(usize, usize)> = (0..4).map(|s| (s, s)).collect();
+        let targets: std::collections::HashMap<u32, Vec<ChunkTarget>> = (0..8).map(|i| (i, vec![(0, 0, &map)])).collect();
+        let w = Window::full(8, 8);
+        let mut out = vec![0u8; 4 * 64];
+        let mut failing = |place: &mut PlaceChunk| {
+            place((0, DecodingResult::U8(vec![1; 256]), (8, 8)))?;
+            Err(Error::InvalidData("a chunk that does not decode".into()))
+        };
+        let e = place_in_groups(&mut out, 2, &map, &targets, w, 4, None, &mut failing).unwrap_err();
+        assert!(e.to_string().contains("does not decode"), "{e}");
+        let mut mixed = |place: &mut PlaceChunk| {
+            (0..8u32).try_for_each(|i| {
+                place((i, if i == 2 { DecodingResult::U16(vec![1; 256]) } else { DecodingResult::U8(vec![1; 256]) }, (8, 8)))
+            })
+        };
+        let e = place_in_groups(&mut out, 2, &map, &targets, w, 4, None, &mut mixed).unwrap_err();
+        assert!(e.to_string().contains("differ in sample type"), "{e}");
+    }
+
+    /// A copy thread's panic (a chunk the window has no place for) reaches the reading thread,
+    /// rather than leaving it waiting for the thread.
+    #[test]
+    fn a_panic_copying_bands_in_groups_reaches_the_reader() {
+        let map: Vec<(usize, usize)> = (0..4).map(|s| (s, s)).collect();
+        let targets: std::collections::HashMap<u32, Vec<ChunkTarget>> = (0..8).map(|i| (i, vec![(0, 0, &map)])).collect();
+        let mut out = vec![0u8; 4 * 64];
+        let mut unplaced = |place: &mut PlaceChunk| (0..16u32).try_for_each(|i| place((i, DecodingResult::U8(vec![1; 256]), (8, 8))));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            place_in_groups(&mut out, 2, &map, &targets, Window::full(8, 8), 4, None, &mut unplaced)
+        }));
+        assert!(panicked.is_err());
+    }
+
     /// With the cache off, reads decode every time and look nothing up.
     #[test]
     fn a_disabled_cache_decodes_every_read() {
@@ -5653,5 +6303,291 @@ mod tests {
             let Inner::Tiff(tiff) = &r.inner else { panic!("not a TIFF reader") };
             assert_eq!(tiff.levels[0].codec.as_ref().map(Option::is_some), Some(compression != 8), "compression {compression}");
         }
+    }
+
+    /// `metadata_item`/`band_metadata_item` cover the default, `IMAGE_STRUCTURE` and `RPC`
+    /// domains of a written GeoTIFF, as GDAL's `GetMetadataItem` reports them (GDAL 3.13.3),
+    /// and of the same raster in memory.
+    #[test]
+    fn metadata_items_cover_default_image_structure_and_rpc_domains() {
+        let ds = RasterDataset::new(
+            wbraster::Raster::from_data_native(
+                wbraster::RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::U16, ..Default::default() },
+                RasterData::from_f64_vec(DataType::U16, vec![7.0; 16]),
+            )
+            .unwrap(),
+            false,
+        );
+        let mut rpc = vec![0.0; 92];
+        rpc[2] = 50.5;
+        rpc[6] = 100.0;
+        rpc[12] = 1.0;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meta.tif");
+        crate::write_raster_dataset(
+            &ds,
+            path.to_str().unwrap(),
+            &crate::RasterWriteOptions {
+                compression: Some("DEFLATE".into()),
+                creation_options: vec![("NBITS".into(), "12".into())],
+                rpc,
+                metadata: vec![("STATISTICS_MINIMUM".into(), "3".into()), ("software".into(), "terrio-test".into())],
+                band_metadata: vec![crate::BandMetadata {
+                    description: Some("height".into()),
+                    items: vec![("BAND_1_EXTRA".into(), "x".into())],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let r = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
+        // Default domain: keys match case-insensitively, from the GDAL_METADATA tag.
+        assert_eq!(r.metadata_item("STATISTICS_MINIMUM", ""), Some("3".to_string()));
+        assert_eq!(r.metadata_item("Software", ""), Some("terrio-test".to_string()));
+        assert_eq!(r.metadata_item("MISSING", ""), None);
+        // IMAGE_STRUCTURE: the stored image's compression and interleave.
+        assert_eq!(r.metadata_item("COMPRESSION", "IMAGE_STRUCTURE"), Some("DEFLATE".to_string()));
+        assert_eq!(r.metadata_item("interleave", "image_structure"), Some("BAND".to_string()), "single band, as GDAL reports");
+        // RPC domain: from the RPCCoefficientTag, formatted as GDAL formats it.
+        assert_eq!(r.metadata_item("HEIGHT_OFF", "RPC"), Some("100".to_string()));
+        assert_eq!(r.metadata_item("line_off", "rpc"), Some("50.5".to_string()));
+        let coeffs = r.metadata_item("LINE_NUM_COEFF", "RPC").unwrap();
+        assert_eq!(coeffs.split_whitespace().count(), 20);
+        assert!(coeffs.starts_with("1 "));
+        // Band-level: default-domain items, the description, and NBITS narrower than the type.
+        assert_eq!(r.band_metadata_item(1, "band_1_extra", ""), Some("x".to_string()));
+        assert_eq!(r.band_metadata_item(2, "BAND_1_EXTRA", ""), None, "out of range");
+        assert_eq!(r.band_metadata()[0].description.as_deref(), Some("height"));
+        assert_eq!(r.band_metadata_item(1, "NBITS", "IMAGE_STRUCTURE"), Some("12".to_string()));
+        assert_eq!(r.sample_bits(), Some(12));
+        assert_eq!(r.band_data_type(1), DataType::U16);
+
+        let mut retained = r;
+        let shared = retained.shared();
+        for handle in [&retained, &shared] {
+            assert_eq!(handle.metadata_item("COMPRESSION", "IMAGE_STRUCTURE"), Some("DEFLATE".into()));
+            assert_eq!(handle.metadata_item("HEIGHT_OFF", "RPC"), Some("100".into()));
+            assert_eq!(handle.metadata_item("Software", ""), Some("terrio-test".into()));
+        }
+        crate::config::push_scope(std::collections::HashMap::from([("TERRIO_DISABLE_READDIR_ON_OPEN".into(), Some("EMPTY_DIR".into()))]));
+        assert_eq!(retained.metadata_item("HEIGHT_OFF", "RPC"), Some("100".into()));
+        assert_eq!(shared.metadata_item("HEIGHT_OFF", "RPC"), Some("100".into()));
+        let mut restricted = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
+        crate::config::pop_scope();
+        assert!(restricted.rpc().unwrap().is_some());
+        let worker = restricted.shared();
+        std::thread::spawn(move || {
+            assert_eq!(restricted.metadata_item("HEIGHT_OFF", "RPC"), Some("100".into()));
+            assert_eq!(worker.metadata_item("HEIGHT_OFF", "RPC"), Some("100".into()));
+        })
+        .join()
+        .unwrap();
+
+        // The same dataset in memory: default-domain items, and NBITS from its IMAGE_STRUCTURE
+        // domain (set_sample_bits keeps only widths narrower than the unsigned type).
+        let mut mem = ds.clone();
+        mem.raster.metadata = vec![("STATISTICS_MINIMUM".into(), "3".into())];
+        mem.set_sample_bits(9);
+        let m = LazyRaster::from(mem);
+        assert_eq!(m.metadata_item("statistics_minimum", ""), Some("3".to_string()));
+        assert_eq!(m.metadata_item("COMPRESSION", "IMAGE_STRUCTURE"), None);
+        assert_eq!(m.band_metadata_item(1, "NBITS", "IMAGE_STRUCTURE"), Some("9".to_string()));
+        assert_eq!(m.sample_bits(), Some(9));
+        assert_eq!(m.band_data_type(1), DataType::U16);
+    }
+
+    /// An uncompressed GeoTIFF reports no `COMPRESSION` item (as GDAL does), and 8-bit signed
+    /// samples report neither `PIXELTYPE` nor `NBITS`, since Int8 is already explicit.
+    #[test]
+    fn tiff_image_structure_omits_compression_and_redundant_signed_byte_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |data_type: DataType| {
+            let ds = RasterDataset::new(
+                wbraster::Raster::from_data_native(
+                    wbraster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type, ..Default::default() },
+                    RasterData::from_f64_vec(data_type, vec![0.0; 4]),
+                )
+                .unwrap(),
+                false,
+            );
+            let path = dir.path().join(format!("{data_type:?}.tif"));
+            crate::write_raster_dataset(&ds, path.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
+            crate::open_raster_lazy(path.to_str().unwrap()).unwrap()
+        };
+        let r = write(DataType::U8);
+        assert_eq!(r.data_type(), DataType::U8);
+        assert_eq!(r.metadata_item("COMPRESSION", "IMAGE_STRUCTURE"), None, "uncompressed, as GDAL reports none");
+        assert_eq!(r.metadata_item("INTERLEAVE", "IMAGE_STRUCTURE"), Some("BAND".to_string()), "single band, as GDAL reports");
+        assert_eq!(r.band_metadata_item(1, "NBITS", "IMAGE_STRUCTURE"), None, "full type width: no NBITS");
+        let r = write(DataType::I8);
+        assert_eq!(r.data_type(), DataType::I8);
+        assert_eq!(r.band_data_type(1), DataType::I8);
+        assert_eq!(r.band_metadata_item(1, "PIXELTYPE", "IMAGE_STRUCTURE"), None);
+        assert_eq!(r.band_metadata_item(1, "NBITS", "IMAGE_STRUCTURE"), None);
+    }
+
+    /// An in-memory raster's `NBITS` now reaches the existing stored-width callers on purpose
+    /// (as GDAL reports it for in-memory datasets too): `sample_bits`, `copy_sample_bits`/
+    /// `widest_sample_bits`, and a translate of the raster emits `NBITS` in its output.
+    #[test]
+    fn in_memory_nbits_propagates_to_stored_width_callers_and_translate() {
+        let mut ds = RasterDataset::new(
+            wbraster::Raster::from_data_native(
+                wbraster::RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::U16, ..Default::default() },
+                RasterData::from_f64_vec(DataType::U16, vec![7.0; 16]),
+            )
+            .unwrap(),
+            false,
+        );
+        ds.set_sample_bits(12);
+        let mut lazy = LazyRaster::from(ds);
+        assert_eq!(lazy.sample_bits(), Some(12));
+        assert_eq!(lazy.level_sample_bits(None), Some(12));
+        assert_eq!(lazy.widest_sample_bits(), Some(12));
+        let out = crate::ops::translate::translate_lazy(
+            &mut lazy,
+            &crate::ops::translate::TranslateOptions::default(),
+            crate::ops::overview::OverviewSelection::Auto,
+        )
+        .unwrap();
+        let nbits = out
+            .metadata_domains
+            .iter()
+            .find(|(b, d, _)| *b == Some(0) && d == "IMAGE_STRUCTURE")
+            .and_then(|(_, _, items)| items.iter().find(|(k, _)| k == "NBITS"))
+            .map(|(_, v)| v.clone());
+        assert_eq!(nbits.as_deref(), Some("12"), "{:?}", out.metadata_domains);
+    }
+
+    #[test]
+    fn memory_windows_preserve_each_selected_bands_nbits() {
+        let cfg = wbraster::RasterConfig { cols: 2, rows: 1, bands: 2, data_type: DataType::U16, ..Default::default() };
+        let mut ds = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::U16(vec![1, 2, 3000, 3001])).unwrap(), false);
+        ds.metadata_domains = vec![
+            (Some(0), "IMAGE_STRUCTURE".into(), vec![("NBITS".into(), "9".into())]),
+            (Some(1), "IMAGE_STRUCTURE".into(), vec![("NBITS".into(), "12".into())]),
+        ];
+        let mut original = LazyRaster::from(ds);
+        assert_eq!(original.sample_bits(), None, "heterogeneous widths have no single sample width");
+        let shared = original.shared();
+        for mut source in [original, shared] {
+            let out = source.read_window(Window::full(2, 1), &WindowOptions { bands: vec![2], ..Default::default() }).unwrap();
+            assert_eq!(out.band_sample_bits(0), Some(12));
+            assert_eq!(out.raster.data.to_f64_vec(), [3000.0, 3001.0]);
+        }
+    }
+
+    #[test]
+    fn complex_components_use_their_owning_band_metadata() {
+        let cfg = wbraster::RasterConfig { cols: 1, rows: 1, bands: 4, data_type: DataType::I16, ..Default::default() };
+        let mut ds = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::I16(vec![1, 2, 3, 4])).unwrap(), false);
+        ds.complex = true;
+        ds.band_metadata =
+            ["first", "second"].map(|name| crate::BandMetadata { items: vec![("OWNER".into(), name.into())], ..Default::default() }).into();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("complex-metadata.tif");
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &Default::default()).unwrap();
+        for mut source in [LazyRaster::from(ds), crate::open_raster_lazy(path.to_str().unwrap()).unwrap()] {
+            let shared = source.shared();
+            for handle in [&source, &shared] {
+                for (band, owner) in ["first", "first", "second", "second"].iter().enumerate() {
+                    assert_eq!(handle.band_metadata_item(band + 1, "OWNER", ""), Some((*owner).into()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rpc_metadata_uses_a_local_sidecar_without_an_embedded_tag() {
+        let cfg = wbraster::RasterConfig { cols: 1, rows: 1, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let ds = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::U8(vec![1])).unwrap(), false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sidecar.tif");
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &Default::default()).unwrap();
+        let mut text = "LINE_OFF: 50\nSAMP_OFF: 50\nLAT_OFF: 45\nLONG_OFF: 10\nHEIGHT_OFF: 123\n".to_string();
+        for name in ["LINE_NUM_COEFF", "LINE_DEN_COEFF", "SAMP_NUM_COEFF", "SAMP_DEN_COEFF"] {
+            for index in 1..=20 {
+                text.push_str(&format!("{name}_{index}: {}\n", u8::from(index == 1)));
+            }
+        }
+        std::fs::write(dir.path().join("sidecar_RPC.TXT"), text).unwrap();
+        let mut source = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
+        let shared = source.shared();
+        for handle in [&source, &shared] {
+            assert_eq!(handle.metadata_item("HEIGHT_OFF", "RPC"), Some("123".into()));
+        }
+        for option in ["TERRIO_DISABLE_READDIR_ON_OPEN", "GDAL_DISABLE_READDIR_ON_OPEN"] {
+            crate::config::push_scope(std::collections::HashMap::from([(option.into(), Some("EMPTY_DIR".into()))]));
+            for handle in [&source, &shared] {
+                assert_eq!(handle.metadata_item("HEIGHT_OFF", "RPC"), None);
+            }
+            let mut restricted = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
+            crate::config::pop_scope();
+            assert!(restricted.rpc().unwrap().is_none());
+            let worker = restricted.shared();
+            std::thread::spawn(move || {
+                assert_eq!(restricted.metadata_item("HEIGHT_OFF", "RPC"), None);
+                assert_eq!(worker.metadata_item("HEIGHT_OFF", "RPC"), None);
+            })
+            .join()
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn compression_metadata_distinguishes_ycbcr_jpeg() {
+        let cfg = wbraster::RasterConfig { cols: 16, rows: 16, bands: 3, data_type: DataType::U8, ..Default::default() };
+        let ds = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::U8(vec![100; 16 * 16 * 3])).unwrap(), false);
+        let dir = tempfile::tempdir().unwrap();
+        for (photometric, expected) in [("RGB", "JPEG"), ("YCBCR", "YCbCr JPEG")] {
+            let path = dir.path().join(format!("{photometric}.tif"));
+            let options = crate::RasterWriteOptions {
+                compression: Some("JPEG".into()),
+                creation_options: vec![("PHOTOMETRIC".into(), photometric.into())],
+                ..Default::default()
+            };
+            crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
+            let source = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
+            assert_eq!(source.metadata_item("COMPRESSION", "IMAGE_STRUCTURE"), Some(expected.into()));
+        }
+    }
+
+    /// One shared NBITS rule for reading and writing: only the unsigned Byte/UInt16/UInt32
+    /// containers report it, so a UInt64 raster never does, in memory or in a file.
+    #[test]
+    fn nbits_is_reported_only_for_byte_u16_u32() {
+        assert!(!crate::dataset::nbits_capable(DataType::U64));
+        assert!(crate::dataset::nbits_capable(DataType::U8));
+        assert!(crate::dataset::nbits_capable(DataType::U16));
+        assert!(crate::dataset::nbits_capable(DataType::U32));
+        // In memory: set_sample_bits keeps the same rule, so no NBITS domain appears.
+        let mut ds = RasterDataset::new(
+            wbraster::Raster::from_data_native(
+                wbraster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U64, ..Default::default() },
+                RasterData::from_f64_vec(DataType::U64, vec![1.0; 4]),
+            )
+            .unwrap(),
+            false,
+        );
+        ds.set_sample_bits(12);
+        let m = LazyRaster::from(ds);
+        assert_eq!(m.band_metadata_item(1, "NBITS", "IMAGE_STRUCTURE"), None);
+        assert_eq!(m.sample_bits(), None);
+        // In a file: a UInt64 GeoTIFF reports no NBITS either.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("u64.tif");
+        let ds = RasterDataset::new(
+            wbraster::Raster::from_data_native(
+                wbraster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U64, ..Default::default() },
+                RasterData::from_f64_vec(DataType::U64, vec![1.0; 4]),
+            )
+            .unwrap(),
+            false,
+        );
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &Default::default()).unwrap();
+        let r = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
+        assert_eq!(r.data_type(), DataType::U64);
+        assert_eq!(r.band_metadata_item(1, "NBITS", "IMAGE_STRUCTURE"), None);
     }
 }

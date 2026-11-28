@@ -419,7 +419,7 @@ mod native {
     }
 
     /// Whether a fork is waiting for the background work running.
-    #[cfg(all(test, unix))]
+    #[cfg(unix)]
     pub(super) fn fork_in_progress() -> bool {
         GATE.load(Ordering::SeqCst) >= FORK
     }
@@ -435,11 +435,11 @@ mod native {
 }
 
 /// Takes the process-wide locks of terrio's modules, for a fork (`native::prepare`): the decoded
-/// chunks' cache, the spare TIFF decoders, the remote files' cache, the request statistics, path
-/// options and retry warnings, the process's HTTP agent, the STAC tokens, the allow-list, the files
-/// in memory, the grids' caches and the warper's nodata warnings. Each is held for map operations
-/// (the agent while one is built) only, never while another is taken, so any order is free of
-/// deadlocks.
+/// chunks' cache, the spare TIFF decoders, the remote files' cache, the requests in flight, the
+/// request statistics, path options and retry warnings, the process's HTTP agent, the STAC
+/// tokens, the allow-list, the files in memory, the grids' caches and the warper's nodata
+/// warnings. Each is held for map operations (the agent while one is built) only, never while
+/// another is taken, so any order is free of deadlocks.
 #[cfg(all(unix, not(target_family = "wasm")))]
 fn hold_locks(held: &mut Vec<Box<dyn std::any::Any>>) {
     crate::block_cache::hold_for_fork(held);
@@ -472,7 +472,8 @@ pub(crate) fn fork_safe() {
 /// their own pool when needed. Without this call, terrio uses its usual thread settings.
 ///
 /// During GeoTIFF chunk decoding, the limit includes the calling thread when it places chunks
-/// alongside decoder workers. Other application threads, including concurrent terrio callers,
+/// alongside decoder workers. Band-copy workers of pixel-interleaved windows share this budget
+/// with decoders. Other application threads, including concurrent terrio callers,
 /// can run independently. I/O and streaming workers and external backends have separate thread
 /// policies. This API is available on native targets.
 ///
@@ -506,6 +507,36 @@ pub(crate) fn explicit_thread_limit() -> Option<usize> {
 pub(crate) fn count_scoped_workers() -> Option<impl Drop> {
     fork_safe();
     native::Running::enter()
+}
+
+/// Whether a fork is waiting for the background work running: work waiting on another thread
+/// stops waiting then, as the fork cancels I/O batches (see [`with_waiting_workers`]).
+#[cfg(remote)]
+pub(crate) fn fork_pending() -> bool {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    return native::fork_in_progress();
+    #[cfg(not(all(unix, not(target_family = "wasm"))))]
+    false
+}
+
+/// A fork in progress in this process, for tests of work that must notice one; it ends when
+/// dropped.
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+pub(crate) struct ForkInProgress;
+
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+impl ForkInProgress {
+    pub(crate) fn begin() -> Self {
+        native::begin_fork();
+        Self
+    }
+}
+
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+impl Drop for ForkInProgress {
+    fn drop(&mut self) {
+        native::end_fork();
+    }
 }
 
 /// Runs a native I/O batch with its worker threads counted until they have joined. A fork
