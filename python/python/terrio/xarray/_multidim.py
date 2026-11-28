@@ -39,7 +39,7 @@ class _MultidimBackendArray(BackendArray):
     ) -> None:
         self._array = array
         self.shape = tuple(array.shape)
-        self._raw_dtype = _DTYPE_MAP.get(array.dtype, np.dtype("float64"))
+        self._raw_dtype = _DTYPE_MAP.get(array.dtype) or np.dtype(array.dtype)
         self._mask_and_scale = mask_and_scale
         attrs = array.attributes or {}
         self._fill_value = attrs.get("_FillValue", attrs.get("missing_value"))

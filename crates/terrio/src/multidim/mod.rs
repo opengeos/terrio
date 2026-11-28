@@ -232,12 +232,12 @@ impl Dataset {
     }
     /// Reads a 0-D or 1-D string/character dataset at an absolute path.
     pub fn read_strings(&self, given: &str) -> Result<Vec<String>> {
-        let p = format!("/{}", given.trim_matches('/'));
-        match &self.root.string_source {
-            #[cfg(feature = "netcdf-hdf5")]
-            Some(StringSource::Netcdf { file, hdf }) => netcdf::read_strings(file, hdf.as_deref(), &p),
-            None => Err(bad(format!("string dataset reads are not supported by '{}' datasets (requested '{given}')", self.driver))),
+        #[cfg(feature = "netcdf-hdf5")]
+        if let Some(StringSource::Netcdf { file, hdf }) = &self.root.string_source {
+            let p = format!("/{}", given.trim_matches('/'));
+            return netcdf::read_strings(file, hdf.as_deref(), &p);
         }
+        Err(bad(format!("string dataset reads are not supported by '{}' datasets (requested '{given}')", self.driver)))
     }
     /// Reads a scalar (or single-element) string/character dataset at an absolute path.
     pub fn read_string(&self, given: &str) -> Result<String> {

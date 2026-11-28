@@ -76,7 +76,7 @@ fn parse_header(text: &str) -> Vec<(String, String)> {
 }
 
 /// Spectral metadata parsed from an ENVI `.hdr` file.
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "hyperspectral"), allow(dead_code))]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EnviSpectralHeader {
     /// Band center wavelengths (in [`wavelength_units`], typically nanometers or micrometers).
