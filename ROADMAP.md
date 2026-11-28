@@ -71,6 +71,12 @@ and drivers below.
 - [x] Overview creation progress and cancellation in Rust/Python, and external overview
       add/refresh/delete beside read-only GeoTIFFs (#612, #618). Cancellation preserves
       the source and any existing sidecar.
+- [x] Rust warp progress callbacks and cancellation between chunks or input sources
+      ([#1397](https://github.com/opengeos/terrio/pull/1397)).
+- [ ] Python and JavaScript warp progress/cancellation callbacks, including callback
+      exception handling and partial-output cleanup
+      ([#1404](https://github.com/opengeos/terrio/issues/1404)). CLI displays and MCP
+      progress notifications require their own command/protocol integration.
 - [x] Overview-aware warping: explicit source overview selection, automatic selection for
       downsampling and a full-resolution override, reducing remote COG reads. Implemented in
       [#242](https://github.com/opengeos/terrio/pull/242), through Rust, CLI/MCP, Python and JavaScript.
@@ -386,6 +392,10 @@ Command-group progress:
       other dimensions as bands, as GDAL reads them, identical to GDAL on CMIP6's 4D air
       temperature on GCS (37,620 bands, `DIM_*` metadata included).
 - [x] KML/KMZ, GPX, GML, TopoJSON.
+- [x] GML repeated and `maxOccurs` properties retain typed list values and OGR list
+      metadata through file, memory, streaming and schema reads
+      ([#1388](https://github.com/opengeos/terrio/pull/1388)); part of
+      [#614](https://github.com/opengeos/terrio/issues/614).
 - [x] PMTiles and MBTiles archives. Done: raster tiles (PNG, JPEG, WebP) read as rasters with their
       zoom levels as overviews, and vector tiles (MVT) as layers, as GDAL's MBTiles, PMTiles and MVT
       drivers read them; PMTiles read in place over HTTP; rasters written as tile pyramids and vector

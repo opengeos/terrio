@@ -38,6 +38,7 @@ mod cube;
 mod multidim;
 use crate::formats::RasterDriver;
 use crate::memfs;
+use crate::ops::window::avx2_rows;
 use crate::{Error, RasterDataset, Result};
 pub(crate) use cube::write as write_cube;
 pub(crate) use multidim::{MdSource, md_open, md_write};
@@ -829,7 +830,13 @@ fn blosc_blocks(
             blosc_block(src, pos, nsplits, compressor, &mut block[..bsize])?;
             // The block holds byte 0 of every element, then byte 1...
             let n = bsize / typesize;
-            interleave(&block[..bsize], dst, typesize, n);
+            // 2-byte elements interleaved faster in the baseline build than in the AVX2 one (measured
+            // on x86-64 with AVX2).
+            if typesize == 2 {
+                interleave(&block[..bsize], dst, typesize, n);
+            } else {
+                interleave_avx2(&block[..bsize], dst, typesize, n);
+            }
             dst[n * typesize..].copy_from_slice(&block[n * typesize..bsize]);
         } else {
             blosc_block(src, pos, nsplits, compressor, dst)?;
@@ -888,7 +895,9 @@ fn blosc_block(src: &[u8], mut pos: usize, nsplits: usize, compressor: u8, dst: 
 /// Interleaves `typesize` planes of `n` bytes, at the start of `planes`, into the first
 /// `n * typesize` bytes of `out`: byte `k` of element `e` is byte `e` of plane `k`. Common element
 /// sizes take a loop of their size, which the compiler turns into vector instructions.
+#[inline(always)]
 fn interleave(planes: &[u8], out: &mut [u8], typesize: usize, n: usize) {
+    #[inline(always)]
     fn fixed<const T: usize>(planes: &[u8], out: &mut [u8], n: usize) {
         let p: [&[u8]; T] = std::array::from_fn(|k| &planes[k * n..(k + 1) * n]);
         for (e, item) in out[..n * T].as_chunks_mut::<T>().0.iter_mut().enumerate() {
@@ -912,36 +921,82 @@ fn interleave(planes: &[u8], out: &mut [u8], typesize: usize, n: usize) {
     }
 }
 
-/// Undoes Blosc's bit shuffle of `block` in place, with `planes` (as large) as scratch: bit `kk`
-/// of byte `j` of element `i` is stored at bit `(j * 8 + kk) * n + i`
-/// (least significant bit first), over a multiple `n` of 8 elements (Blosc format version 2
-/// leaves blocks of other sizes as they are; later versions leave the rest in place).
-///
-/// Eight elements at a time: bits `kk` of byte `j` of elements `8g..8g + 8` are byte `g` of bit
-/// row `j * 8 + kk`, so the eight rows' bytes `g` are an 8 x 8 bit matrix whose transpose holds
-/// byte `j` of the eight elements, written to byte plane `j`; the planes are then interleaved. A
-/// bit at a time, 4.7 MB of int8 TESSERA embeddings took about 100 ms in WebAssembly.
-fn bit_unshuffle(block: &mut [u8], planes: &mut [u8], typesize: usize, version: u8) {
-    let bsize = block.len();
-    let nelems = bsize / typesize;
-    if version <= 2 && !nelems.is_multiple_of(8) {
-        return;
+avx2_rows! {
+    /// [`interleave`], in AVX2 instructions where the CPU has them.
+    fn interleave_avx2[](planes: &[u8], out: &mut [u8], typesize: usize, n: usize) {
+        interleave(planes, out, typesize, n)
     }
-    let n = nelems - nelems % 8;
-    let row = n / 8;
-    for j in 0..typesize {
-        let rows: [&[u8]; 8] = std::array::from_fn(|kk| &block[(j * 8 + kk) * row..(j * 8 + kk + 1) * row]);
-        for (g, dst) in planes[j * n..(j + 1) * n].as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            let x = u64::from_le_bytes(std::array::from_fn(|kk| rows[kk][g]));
-            *dst = transpose_bits_8x8(x).to_le_bytes();
+}
+
+avx2_rows! {
+    /// Undoes Blosc's bit shuffle of `block` in place, with `planes` (as large) as scratch: bit `kk`
+    /// of byte `j` of element `i` is stored at bit `(j * 8 + kk) * n + i`
+    /// (least significant bit first), over a multiple `n` of 8 elements (Blosc format version 2
+    /// leaves blocks of other sizes as they are; later versions leave the rest in place).
+    ///
+    /// Eight elements at a time: bits `kk` of byte `j` of elements `8g..8g + 8` are byte `g` of bit
+    /// row `j * 8 + kk`, so the eight rows' bytes `g` are an 8 x 8 bit matrix whose transpose holds
+    /// byte `j` of the eight elements, written to byte plane `j`; the planes are then interleaved. A
+    /// bit at a time, 4.7 MB of int8 TESSERA embeddings took about 100 ms in WebAssembly.
+    ///
+    /// The matrices of `BIT_LANES` x 8 consecutive groups are built together, from 8 bytes of each
+    /// row in each lane (an 8 x 8 byte transpose), and transposed together: operations on whole
+    /// arrays of lanes, which the AVX2 build runs in vector registers.
+    fn bit_unshuffle[](block: &mut [u8], planes: &mut [u8], typesize: usize, version: u8) {
+        const BIT_LANES: usize = 4;
+        let bsize = block.len();
+        let nelems = bsize / typesize;
+        if version <= 2 && !nelems.is_multiple_of(8) {
+            return;
         }
+        let n = nelems - nelems % 8;
+        let row = n / 8;
+        for j in 0..typesize {
+            let rows: [&[u8]; 8] = std::array::from_fn(|kk| &block[(j * 8 + kk) * row..(j * 8 + kk + 1) * row]);
+            let words: [&[[u8; 8]]; 8] = std::array::from_fn(|kk| rows[kk].as_chunks::<8>().0);
+            let plane = &mut planes[j * n..(j + 1) * n];
+            let (whole, _) = plane.as_chunks_mut::<{ 64 * BIT_LANES }>();
+            for (m, dst) in whole.iter_mut().enumerate() {
+                // Word `kk` of lane `l`: bytes `8g..8g + 8` of row `kk`, for `g = m * BIT_LANES + l`.
+                let mut a: [[u64; BIT_LANES]; 8] =
+                    std::array::from_fn(|kk| std::array::from_fn(|l| u64::from_le_bytes(words[kk][m * BIT_LANES + l])));
+                // Byte `g` of word `kk` to byte `kk` of word `g`: blocks of 4, 2 then 1 bytes swapped
+                // across the diagonal.
+                for (s, low) in [(4usize, 0x0000_0000_FFFF_FFFFu64), (2, 0x0000_FFFF_0000_FFFF), (1, 0x00FF_00FF_00FF_00FF)] {
+                    for k in (0..8).filter(|k| k & s == 0) {
+                        let (x, y) = (a[k], a[k + s]);
+                        let t: [u64; BIT_LANES] = std::array::from_fn(|l| ((x[l] >> (8 * s)) ^ y[l]) & low);
+                        a[k] = std::array::from_fn(|l| x[l] ^ (t[l] << (8 * s)));
+                        a[k + s] = std::array::from_fn(|l| y[l] ^ t[l]);
+                    }
+                }
+                for word in &mut a {
+                    for x in word.iter_mut() {
+                        *x = transpose_bits_8x8(*x);
+                    }
+                }
+                let out = dst.as_chunks_mut::<8>().0;
+                for l in 0..BIT_LANES {
+                    for (g, word) in a.iter().enumerate() {
+                        out[8 * l + g] = word[l].to_le_bytes();
+                    }
+                }
+            }
+            // The groups past the last whole lanes, one at a time.
+            let done = whole.len() * 8 * BIT_LANES;
+            for (g, dst) in plane[8 * done..].as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let x = u64::from_le_bytes(std::array::from_fn(|kk| rows[kk][done + g]));
+                *dst = transpose_bits_8x8(x).to_le_bytes();
+            }
+        }
+        // The bytes past the last 8 elements are left in place.
+        interleave(planes, block, typesize, n);
     }
-    // The bytes past the last 8 elements are left in place.
-    interleave(planes, block, typesize, n);
 }
 
 /// Transposes an 8 x 8 bit matrix held in a `u64`, byte `i` its row `i` and bit `j` of a byte its
 /// column `j`: bit `j` of byte `i` goes to bit `i` of byte `j` (Hacker's Delight, 7-3).
+#[inline(always)]
 fn transpose_bits_8x8(mut x: u64) -> u64 {
     let t = (x ^ (x >> 7)) & 0x00AA_00AA_00AA_00AA;
     x ^= t ^ (t << 7);
@@ -1518,28 +1573,42 @@ fn decode_chunk(
         let Some((o, l)) = *entry else { continue };
         let iorigin: Vec<usize> = unravel(j, &inner_grid).iter().zip(&shard.chunks).zip(&origin).map(|((i, c), o)| o + i * c).collect();
         if wanted(&iorigin, &shard.chunks) && !place_cached(&shard.inner, j, &iorigin, &shard.chunks) {
+            if !allow_big && l > MAX_CHUNK_BYTES as u64 {
+                return Err(limited(format!("Zarr shard inner chunk of {l} bytes exceeds {MAX_CHUNK_BYTES} byte limit")));
+            }
+            crate::dataset::fallible::check_usable(usize::try_from(l).ok(), || format!("cannot fetch Zarr shard inner chunk of {l} bytes"))
+                .map_err(limited)?;
             let end = o.checked_add(l).ok_or_else(|| err(bad("shard index out of range")))?;
             chosen.push((o, end, iorigin, j));
         }
     }
     chosen.sort_by_key(|w| w.0);
-    // Runs of nearby inner chunks, each fetched in one request.
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+    // Runs of nearby inner chunks, each fetched in one request: `(start_idx, end_idx, max_byte_end)`.
+    let mut runs: Vec<(usize, usize, u64)> = Vec::new();
     let mut max_run = if a.node.is_remote() { MAX_RUN } else { MAX_LOCAL_RUN };
     if let Some(slots) = slots {
-        let bytes: u64 = chosen.iter().map(|w| w.1 - w.0).sum();
+        let bytes: u64 = chosen.iter().fold(0u64, |acc, w| acc.saturating_add(w.1 - w.0));
         max_run = max_run.min(usize::try_from(bytes.div_ceil(slots.max(1) as u64)).unwrap_or(usize::MAX));
     }
     for (k, w) in chosen.iter().enumerate() {
         match runs.last_mut() {
-            Some((s, e)) if w.0 <= chosen[*e - 1].1.saturating_add(MERGE_GAP as u64) && w.1 - chosen[*s].0 <= max_run as u64 => *e = k + 1,
-            _ => runs.push((k, k + 1)),
+            Some((s, e, run_end))
+                if w.0 <= run_end.saturating_add(MERGE_GAP as u64) && (*run_end).max(w.1) - chosen[*s].0 <= max_run as u64 =>
+            {
+                *e = k + 1;
+                *run_end = (*run_end).max(w.1);
+            }
+            _ => runs.push((k, k + 1, w.1)),
         }
     }
+    for &(s, _, to) in &runs {
+        let span = to - chosen[s].0;
+        crate::dataset::fallible::check_usable(usize::try_from(span).ok(), || format!("cannot fetch Zarr shard range of {span} bytes"))
+            .map_err(limited)?;
+    }
     let fetch = |r: usize| -> Result<()> {
-        let (s, e) = runs[r];
+        let (s, e, to) = runs[r];
         let from = chosen[s].0;
-        let to = chosen[s..e].iter().map(|w| w.1).max().unwrap_or(from);
         let Some(bytes) = a.node.get(&key, Range::At(from, to - from))? else { return Ok(()) };
         for (o, end, iorigin, j) in &chosen[s..e] {
             let part = copied(
@@ -3495,6 +3564,8 @@ mod tests {
     fn bit_unshuffles_as_the_bitwise_definition() {
         // Pseudo-random blocks (xorshift): element sizes 1 to 16, element counts a multiple of 8
         // or not, blocks with bytes past their last whole element, in format versions 2 and 3.
+        // From 256 elements, groups of 8 rows' bytes are transposed in lanes; 808 and 811 leave
+        // groups past the last whole lanes.
         let mut s = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = || {
             s ^= s << 13;
@@ -3503,7 +3574,7 @@ mod tests {
             s as u8
         };
         for typesize in [1usize, 2, 3, 4, 8, 16] {
-            for nelems in [1, 3, 7, 8, 16, 24, 64, 1000, 4096, 4101] {
+            for nelems in [1, 3, 7, 8, 16, 24, 64, 256, 808, 811, 1000, 4096, 4101] {
                 for extra in [0, 1, typesize.saturating_sub(1)] {
                     let bsize = nelems * typesize + extra;
                     let block: Vec<u8> = (0..bsize).map(|_| next()).collect();
@@ -3591,12 +3662,15 @@ mod tests {
                             s as u8
                         })
                         .collect();
-                    let mut out = vec![0xA5; bsize];
-                    interleave(&block, &mut out, typesize, nelems);
                     let expected: Vec<u8> = (0..bsize)
                         .map(|i| if i < nelems * typesize { block[(i % typesize) * nelems + i / typesize] } else { 0xA5 })
                         .collect();
-                    assert_eq!(out, expected, "{typesize} {nelems} {extra}");
+                    // Both the plain copy and the one dispatched to AVX2 where the CPU has it.
+                    for interleaves in [interleave, interleave_avx2] {
+                        let mut out = vec![0xA5; bsize];
+                        interleaves(&block, &mut out, typesize, nelems);
+                        assert_eq!(out, expected, "{typesize} {nelems} {extra}");
+                    }
                 }
             }
         }
@@ -4211,6 +4285,111 @@ mod tests {
         ];
         for (t, name) in names {
             assert_eq!(t.as_str(), name);
+        }
+    }
+
+    #[test]
+    fn sharded_v3_inner_chunk_size_limit_and_overlapping_run_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("sharded_limit.zarr");
+        std::fs::create_dir_all(store.join("c/0")).unwrap();
+        let meta = r#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [4, 4],
+            "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": 0,
+            "codecs": [{
+                "name": "sharding_indexed",
+                "configuration": {
+                    "chunk_shape": [2, 2],
+                    "codecs": [
+                        {"name": "bytes", "configuration": {"endian": "little"}},
+                        {"name": "gzip", "configuration": {"level": 1}}
+                    ],
+                    "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "index_location": "end"
+                }
+            }]
+        }"#;
+        std::fs::write(store.join("zarr.json"), meta).unwrap();
+
+        // A shard index claiming an inner chunk larger than MAX_CHUNK_BYTES is refused before fetching.
+        let mut bad_shard = Vec::new();
+        bad_shard.extend_from_slice(&0u64.to_le_bytes());
+        bad_shard.extend_from_slice(&((MAX_CHUNK_BYTES as u64) + 1).to_le_bytes());
+        for _ in 1..4 {
+            bad_shard.extend_from_slice(&u64::MAX.to_le_bytes());
+            bad_shard.extend_from_slice(&u64::MAX.to_le_bytes());
+        }
+        std::fs::write(store.join("c/0/0"), &bad_shard).unwrap();
+        let err = read(&store).unwrap_err();
+        assert!(matches!(err, Error::ResourceLimit(_)), "expected ResourceLimit, got: {err:?}");
+
+        // Nested/overlapping inner-chunk entries within one span merge into a single range request.
+        {
+            use crate::sparse::{ObjectRange, SparseObjects};
+            use std::io::Write as _;
+            use std::sync::Arc;
+            let gzip_bytes = |payload: &[u8]| {
+                let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                enc.write_all(payload).unwrap();
+                enc.finish().unwrap()
+            };
+            let inner1 = gzip_bytes(&[11, 12, 13, 14]);
+            let inner2 = gzip_bytes(&[21, 22, 23, 24]);
+            let inner0_plain = gzip_bytes(&[1, 2, 3, 4]);
+            // Embed inner1 (at offset 32) and inner2 (at offset 8500, past MERGE_GAP from inner1)
+            // inside a valid gzip FEXTRA header of inner0 (spanning 0..~9000).
+            let extra_len: usize = 9000;
+            let mut extra = vec![0u8; extra_len];
+            extra[20..20 + inner1.len()].copy_from_slice(&inner1);
+            extra[8500..8500 + inner2.len()].copy_from_slice(&inner2);
+            let mut inner0 = Vec::with_capacity(inner0_plain.len() + extra_len + 2);
+            inner0.extend_from_slice(&inner0_plain[..10]);
+            inner0[3] |= 0x04; // FEXTRA flag
+            inner0.extend_from_slice(&(extra_len as u16).to_le_bytes());
+            inner0.extend_from_slice(&extra);
+            inner0.extend_from_slice(&inner0_plain[10..]);
+
+            let mut index_bytes = Vec::with_capacity(64);
+            let entries: [(u64, u64); 4] =
+                [(0, inner0.len() as u64), (12 + 20, inner1.len() as u64), (12 + 8500, inner2.len() as u64), (u64::MAX, u64::MAX)];
+            for (o, l) in entries {
+                index_bytes.extend_from_slice(&o.to_le_bytes());
+                index_bytes.extend_from_slice(&l.to_le_bytes());
+            }
+
+            let objects = Arc::new(SparseObjects::new());
+            let mut array = loop {
+                match ZarrArray::open_objects(objects.clone(), "store.zarr", "") {
+                    Ok(a) => break a,
+                    Err(_) if objects.has_missing() => {
+                        for (key, range) in objects.missing() {
+                            let data =
+                                if key == "zarr.json" && range == ObjectRange::Whole { Some(meta.as_bytes().to_vec()) } else { None };
+                            objects.insert(&key, range, data);
+                        }
+                    }
+                    Err(e) => panic!("unexpected open_objects error: {e}"),
+                }
+            };
+            objects.insert("c/0/0", ObjectRange::Suffix(64), Some(index_bytes));
+            let _ = array.read(crate::Window::new(0, 0, 4, 4), &[1]);
+            let shard_ranges: Vec<ObjectRange> = objects.missing().into_iter().filter(|(k, _)| k == "c/0/0").map(|(_, r)| r).collect();
+            assert_eq!(
+                shard_ranges,
+                vec![ObjectRange::At(0, inner0.len() as u64)],
+                "overlapping inner chunks should merge into one range request"
+            );
+            objects.insert("c/0/0", ObjectRange::At(0, inner0.len() as u64), Some(inner0));
+            let ds = array.read(crate::Window::new(0, 0, 4, 4), &[1]).unwrap();
+            let vals = ds.to_f64_vec();
+            assert_eq!(vals[0], 1.0);
+            assert_eq!(vals[2], 11.0);
+            assert_eq!(vals[8], 21.0);
         }
     }
 }

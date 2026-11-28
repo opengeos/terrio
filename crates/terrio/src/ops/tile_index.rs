@@ -346,6 +346,7 @@ fn index_source_error(path: &str, error: Error) -> Error {
         Error::Io(e) => Error::Io(std::io::Error::new(e.kind(), message)),
         Error::Crs(_) => Error::Crs(message),
         Error::Http(_) => Error::Http(message),
+        Error::Tls(_) => Error::Tls(message),
         Error::Unsupported(_) => Error::Unsupported(message),
         Error::InvalidArgument(_) => Error::InvalidArgument(message),
         Error::ResourceLimit(_) => Error::ResourceLimit(message),
@@ -1381,9 +1382,10 @@ fn read_vector_index_headers(path: &str) -> Result<Vec<Layer>> {
         let db = crate::drivers::sqlite_edit::open_consistent(std::path::Path::new(path))?;
         let (contents, _) = gp::contents(&db)?;
         let table = db.table("gpkg_contents")?;
+        let json_columns = gp::JsonColumns::read(&db)?;
         let mut layers = Vec::new();
         for content in contents {
-            let mut layer = gp::layer_def(&db, &content)?.layer;
+            let mut layer = gp::layer_def(&db, &content, &json_columns)?.layer;
             layer.extent =
                 table.rows.iter().find(|r| table.get(r, "table_name").and_then(Value::as_str) == Some(content.name.as_str())).and_then(
                     |r| {
