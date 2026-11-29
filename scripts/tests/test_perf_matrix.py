@@ -784,7 +784,9 @@ def _run_perf_matrix_comment_step(tmp_path, formats, args="--quick"):
 
     root = Path(__file__).resolve().parents[2]
     workflow = (root / ".github/workflows/perf-matrix.yml").read_text()
-    script = textwrap.dedent(workflow.rsplit("        run: |\n", 1)[1])
+    comment_job = workflow.split("\n  comment:\n", 1)[1]
+    assert comment_job.count("        run: |\n") == 1
+    script = textwrap.dedent(comment_job.split("        run: |\n", 1)[1])
     posted_dir = tmp_path / "posted"
     posted_dir.mkdir(exist_ok=True)
     cli = tmp_path / "gh"
@@ -878,15 +880,15 @@ def test_perf_matrix_workflow_installs_terrio_runtime_dependencies():
 
     root = Path(__file__).resolve().parents[2]
     pyproject = tomllib.loads((root / "python/pyproject.toml").read_text(encoding="utf-8"))
-    deps = [re.split(r"[<>=!~;\s\[]", d, maxsplit=1)[0].lower() for d in pyproject["project"]["dependencies"]]
+    deps = [re.sub(r"\s+", "", d).lower() for d in pyproject["project"]["dependencies"]]
     workflow = (root / ".github/workflows/perf-matrix.yml").read_text(encoding="utf-8")
     create_args = re.findall(r"^\s*create-args:\s*(.+)$", workflow, flags=re.MULTILINE)
     assert len(create_args) == 2
     assert create_args[0] == create_args[1]
     for line in create_args:
-        pkgs = {re.split(r"[<>=!~]", tok, maxsplit=1)[0].lower() for tok in line.split()}
+        tokens = {tok.lower() for tok in line.split()}
         for dep in deps:
-            assert dep in pkgs, f"missing runtime dependency {dep!r} in perf-matrix.yml create-args"
+            assert dep in tokens, f"missing runtime dependency {dep!r} in perf-matrix.yml create-args"
 
 
 def test_benchmark_request_rejects_a_read_only_collaborator(tmp_path):
