@@ -14,7 +14,11 @@
 
 use serde::Serialize;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
+/// The compressed CRS catalog, kept in WebAssembly modules; native builds embed it decompressed
+/// ([`catalog_text`]).
+#[cfg(any(target_family = "wasm", test))]
 static DATA: &[u8] = include_bytes!("../data/crs_catalog.tsv.zst");
 
 /// The version of the EPSG Geodetic Parameter Dataset whose CRSs terrio carries and
@@ -23,6 +27,12 @@ pub const EPSG_VERSION: &str = "v13.102";
 
 /// The authorities [`list_crs`] lists, in the order it lists them.
 pub const AUTHORITIES: [&str; 3] = ["EPSG", "ESRI", "IAU_2015"];
+
+/// Lowercase authority prefixes matching [`AUTHORITIES`], for `authority:code` searches.
+const AUTHORITIES_LOWER: [&str; 3] = ["epsg", "esri", "iau_2015"];
+
+/// Sentinel for an absent area, projection method or celestial body id on a [`Record`].
+const NO_ID: u16 = u16::MAX;
 
 /// Checks the authorities a query names, whatever their case: each must be one of
 /// [`AUTHORITIES`]. The bindings and `terrio list-crs` refuse another, where [`list_crs`] lists
@@ -188,44 +198,232 @@ pub struct CrsQuery {
     pub text: Option<String>,
 }
 
-/// A CRS of the catalog.
-struct Record {
-    authority: &'static str,
-    code: u32,
-    code_text: String,
-    /// `authority:code`, in lower case.
-    key: String,
-    kind: CrsKind,
-    deprecated: bool,
-    area: Option<usize>,
-    method: Option<usize>,
-    body: Option<usize>,
-    name: String,
-    /// The name, in lower case.
-    search: String,
-    /// Whether terrio resolves its code, checked on first use.
-    resolves: OnceLock<bool>,
+/// The catalog's text. Native builds embed it decompressed (`build.rs`, 1.1 MB of read-only
+/// data), so a process's first lookup reads it without decompressing first. WebAssembly modules
+/// keep it compressed and decompress it on first use.
+fn catalog_text() -> &'static str {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        include_str!(concat!(env!("OUT_DIR"), "/crs_catalog.tsv"))
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        static TEXT: OnceLock<String> = OnceLock::new();
+        TEXT.get_or_init(|| crate::epsg::decompress(DATA)).as_str()
+    }
 }
 
-struct Catalog {
-    /// Areas of use: their bounds, when known, and name.
-    areas: Vec<(Option<[f64; 4]>, String)>,
+/// Binary searches newline-separated sorted lines in `section` (which must not end with `\n`).
+fn bsearch_line(section: &str, mut cmp_line: impl FnMut(&str) -> std::cmp::Ordering) -> Option<&str> {
+    use std::cmp::Ordering;
+    let bytes = section.as_bytes();
+    let mut lo = 0usize;
+    let mut hi = bytes.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let line_start = bytes[lo..mid].iter().rposition(|&b| b == b'\n').map_or(lo, |i| lo + i + 1);
+        let line_end = bytes[line_start..hi].iter().position(|&b| b == b'\n').map_or(hi, |i| line_start + i);
+        let line = section[line_start..line_end].strip_suffix('\r').unwrap_or(&section[line_start..line_end]);
+        match cmp_line(line) {
+            Ordering::Equal => return Some(line),
+            Ordering::Less => lo = (line_end + 1).min(hi),
+            Ordering::Greater => hi = line_start,
+        }
+    }
+    None
+}
+
+/// Section slices of the catalog text, initialized in microseconds without parsing the `U` or
+/// `C` lines: direct lookups (`lookup_crs`, `epsg_method`) binary-search `u` and `c` on demand.
+struct Sections {
+    u: &'static str,
+    c: &'static str,
     methods: Vec<String>,
     bodies: Vec<String>,
+}
+
+fn sections() -> &'static Sections {
+    static SECTIONS: OnceLock<Sections> = OnceLock::new();
+    SECTIONS.get_or_init(|| parse_sections(catalog_text()))
+}
+
+fn parse_sections(text: &'static str) -> Sections {
+    let find = |from: usize, tag: &str, nl_tag: &str| {
+        if text[from..].starts_with(tag) {
+            return Some(from);
+        }
+        text[from..].find(nl_tag).map(|i| from + i + 1)
+    };
+    let u_start = find(0, "U\t", "\nU\t").unwrap_or(text.len());
+    let m_start = find(u_start, "M\t", "\nM\t").unwrap_or(text.len());
+    let b_start = find(m_start, "B\t", "\nB\t").unwrap_or(text.len());
+    let c_start = find(b_start, "C\t", "\nC\t").unwrap_or(text.len());
+    let trim = |s: &'static str| s.trim_end_matches(['\n', '\r']);
+    let u = trim(&text[u_start..m_start]);
+    let m = trim(&text[m_start..b_start]);
+    let b = trim(&text[b_start..c_start]);
+    let c = trim(&text[c_start..]);
+    let mut methods = Vec::with_capacity(64);
+    for line in m.lines() {
+        if let Some(rest) = line.strip_prefix("M\t")
+            && let Some((_id, name)) = rest.split_once('\t')
+            && !name.contains('\t')
+        {
+            methods.push(unescape(name));
+        }
+    }
+    let mut bodies = Vec::with_capacity(128);
+    for line in b.lines() {
+        if let Some(rest) = line.strip_prefix("B\t")
+            && let Some((_id, name)) = rest.split_once('\t')
+            && !name.contains('\t')
+        {
+            bodies.push(unescape(name));
+        }
+    }
+    Sections { u, c, methods, bodies }
+}
+
+struct ParsedC<'a> {
+    authority: u8,
+    code: u32,
+    kind: CrsKind,
+    deprecated: bool,
+    area: u16,
+    method: u16,
+    body: u16,
+    name: &'a str,
+}
+
+fn opt_u16(field: &str) -> u16 {
+    field.parse::<u16>().ok().filter(|&v| v != NO_ID).unwrap_or(NO_ID)
+}
+
+fn parse_c_line(line: &str) -> Option<ParsedC<'_>> {
+    let rest = line.strip_prefix("C\t")?;
+    let mut f = rest.splitn(8, '\t');
+    let (authority, code, kind, flags, area, method, body, name) =
+        (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
+    if name.contains('\t') {
+        return None;
+    }
+    let auth_idx = AUTHORITIES.iter().position(|a| *a == authority)? as u8;
+    let code = code.parse().ok()?;
+    let kind = CrsKind::from_catalog(kind)?;
+    Some(ParsedC {
+        authority: auth_idx,
+        code,
+        kind,
+        deprecated: flags.contains('d'),
+        area: opt_u16(area),
+        method: opt_u16(method),
+        body: opt_u16(body),
+        name,
+    })
+}
+
+fn find_c_line(sec: &Sections, auth_idx: u8, code: u32) -> Option<ParsedC<'static>> {
+    let line = bsearch_line(sec.c, |line| {
+        let Some(rest) = line.strip_prefix("C\t") else {
+            return std::cmp::Ordering::Less;
+        };
+        let mut f = rest.split('\t');
+        let a = f.next().and_then(|s| AUTHORITIES.iter().position(|x| *x == s)).unwrap_or(AUTHORITIES.len()) as u8;
+        let c = f.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        (a, c).cmp(&(auth_idx, code))
+    })?;
+    parse_c_line(line)
+}
+
+fn find_area_direct(sec: &Sections, id: u16) -> (Option<[f64; 4]>, Option<String>) {
+    if id == NO_ID {
+        return (None, None);
+    }
+    let target = id as u32;
+    let Some(line) = bsearch_line(sec.u, |line| {
+        let Some(rest) = line.strip_prefix("U\t") else {
+            return std::cmp::Ordering::Less;
+        };
+        let n = rest.split('\t').next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        n.cmp(&target)
+    }) else {
+        return (None, None);
+    };
+    let Some(rest) = line.strip_prefix("U\t") else {
+        return (None, None);
+    };
+    let Some((_id, tail)) = rest.split_once('\t') else {
+        return (None, None);
+    };
+    let Some((b, n)) = tail.split_once('\t') else {
+        return (None, None);
+    };
+    let name = unescape(n);
+    (parse_bounds(b), (!name.is_empty()).then_some(name))
+}
+
+fn authority_resolves(auth_idx: u8, code: u32) -> bool {
+    match AUTHORITIES[auth_idx as usize] {
+        "ESRI" => crate::SpatialRef::from_esri(code).is_ok(),
+        "IAU_2015" => crate::SpatialRef::from_iau(code).is_ok(),
+        _ => true,
+    }
+}
+
+/// A CRS of the catalog: compact offsets into [`Catalog::text`], parsed on demand.
+struct Record {
+    authority: u8,
+    kind: CrsKind,
+    deprecated: bool,
+    ascii_plain: bool,
+    /// Whether terrio resolves its code, checked on first use (`0` unknown, `1` no, `2` yes).
+    resolves: AtomicU8,
+    code: u32,
+    area: u16,
+    method: u16,
+    body: u16,
+    /// Byte range of the raw (escaped) name in [`Catalog::text`].
+    name: (u32, u32),
+}
+
+type Area = (Option<[f64; 4]>, Option<String>);
+
+struct Catalog {
+    text: &'static str,
+    /// Byte ranges of `<bounds>\t<name>` in `text` for each `U` line, parsed once on first use.
+    areas: Vec<((u32, u32), OnceLock<Area>)>,
+    /// Records sorted by `(authority, code)`.
     records: Vec<Record>,
+    /// `[lo, hi)` slice of `records` for each authority in [`AUTHORITIES`].
+    authority_ranges: [(usize, usize); AUTHORITIES.len()],
+}
+
+impl Catalog {
+    fn area(&self, id: u16) -> Option<&Area> {
+        if id == NO_ID {
+            return None;
+        }
+        let ((s, e), cell) = self.areas.get(id as usize)?;
+        Some(cell.get_or_init(|| {
+            self.text[*s as usize..*e as usize].split_once('\t').map_or((None, None), |(b, n)| {
+                let name = unescape(n);
+                (parse_bounds(b), (!name.is_empty()).then_some(name))
+            })
+        }))
+    }
 }
 
 /// The projection method of an EPSG CRS of the catalog, by EPSG's name (`Lambert Conic Conformal
 /// (2SP Belgium)`).
 pub(crate) fn epsg_method(code: u32) -> Option<&'static str> {
-    let c = catalog();
-    let r = c.records.iter().find(|r| r.authority == "EPSG" && r.code == code)?;
-    r.method.and_then(|i| c.methods.get(i)).map(String::as_str)
+    let sec = sections();
+    let c = find_c_line(sec, 0, code)?;
+    (c.method != NO_ID).then(|| sec.methods.get(c.method as usize).map(String::as_str)).flatten()
 }
 
 fn catalog() -> &'static Catalog {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
-    CATALOG.get_or_init(|| parse(&crate::epsg::decompress(DATA)))
+    CATALOG.get_or_init(|| parse(catalog_text()))
 }
 
 /// A text of the catalog, whose backslashes, tabs, line feeds and carriage returns are escaped
@@ -252,52 +450,141 @@ fn unescape(text: &str) -> String {
     out
 }
 
-fn parse(text: &str) -> Catalog {
-    let mut c = Catalog { areas: Vec::new(), methods: Vec::new(), bodies: Vec::new(), records: Vec::new() };
-    // The ids of the `U`, `M` and `B` lines are their positions, in order.
-    let id = |field: &str| field.parse::<usize>().ok();
-    for line in text.lines() {
-        let f: Vec<&str> = line.split('\t').collect();
-        match f[..] {
-            ["U", _, bounds, name] => {
-                let b: Vec<f64> = bounds.split(',').filter_map(|v| v.parse().ok()).collect();
-                c.areas.push((<[f64; 4]>::try_from(b).ok(), unescape(name)));
-            }
-            ["M", _, name] => c.methods.push(unescape(name)),
-            ["B", _, name] => c.bodies.push(unescape(name)),
-            ["C", authority, code, kind, flags, area, method, body, name] => {
-                let (Some(authority), Ok(number), Some(kind)) =
-                    (AUTHORITIES.into_iter().find(|a| *a == authority), code.parse(), CrsKind::from_catalog(kind))
-                else {
-                    continue;
-                };
-                let name = unescape(name);
-                c.records.push(Record {
-                    authority,
-                    code: number,
-                    code_text: code.to_string(),
-                    key: format!("{authority}:{code}").to_lowercase(),
-                    kind,
-                    deprecated: flags.contains('d'),
-                    area: id(area),
-                    method: id(method),
-                    body: id(body),
-                    search: name.to_lowercase(),
-                    name,
-                    resolves: OnceLock::new(),
-                });
-            }
-            _ => {}
+fn parse_bounds(bounds: &str) -> Option<[f64; 4]> {
+    if bounds.is_empty() {
+        return None;
+    }
+    let mut parts = bounds.split(',');
+    let b = [parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?];
+    parts.next().is_none().then_some(b)
+}
+
+fn parse(text: &'static str) -> Catalog {
+    assert!(text.len() <= u32::MAX as usize, "CRS catalog exceeds u32 offsets");
+    let mut areas = Vec::with_capacity(3_200);
+    let mut records = Vec::with_capacity(13_000);
+    // The ids of the `U` lines are their positions, in order.
+    let mut pos = 0usize;
+    for raw_line in text.split('\n') {
+        let line_start = pos;
+        pos += raw_line.len() + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(c) = parse_c_line(line) {
+            let name_start = line_start + (line.len() - c.name.len());
+            let name_end = name_start + c.name.len();
+            records.push(Record {
+                authority: c.authority,
+                kind: c.kind,
+                deprecated: c.deprecated,
+                ascii_plain: c.name.is_ascii() && !c.name.contains('\\'),
+                resolves: AtomicU8::new(0),
+                code: c.code,
+                area: c.area,
+                method: c.method,
+                body: c.body,
+                name: (name_start as u32, name_end as u32),
+            });
+        } else if let Some(rest) = line.strip_prefix("U\t")
+            && let Some((_id, tail)) = rest.split_once('\t')
+            && tail.contains('\t')
+        {
+            let start = line_start + (line.len() - tail.len());
+            areas.push(((start as u32, (start + tail.len()) as u32), OnceLock::new()));
         }
     }
-    debug_assert!(!c.records.is_empty(), "the CRS catalog did not decompress");
-    c
+    if !records.is_sorted_by_key(|r| (r.authority, r.code)) {
+        records.sort_unstable_by_key(|r| (r.authority, r.code));
+    }
+    let mut authority_ranges = [(0, 0); AUTHORITIES.len()];
+    let mut start = 0;
+    for (auth_idx, slot) in authority_ranges.iter_mut().enumerate() {
+        let end = start + records[start..].partition_point(|r| r.authority as usize <= auth_idx);
+        *slot = (start, end);
+        start = end;
+    }
+    debug_assert!(!records.is_empty(), "the CRS catalog did not decompress");
+    Catalog { text, areas, records, authority_ranges }
+}
+
+fn write_u32_start(mut n: u32, buf: &mut [u8; 10]) -> usize {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return i;
+        }
+    }
+}
+
+fn ascii_contains_ignore_case(hay: &[u8], wb: &[u8]) -> bool {
+    let Some((&first, rest)) = wb.split_first() else {
+        return true;
+    };
+    if hay.len() < wb.len() {
+        return false;
+    }
+    let limit = hay.len() - rest.len();
+    if first.is_ascii_alphabetic() {
+        for i in 0..limit {
+            if (hay[i] | 0x20) == first && hay[i + 1..i + 1 + rest.len()].eq_ignore_ascii_case(rest) {
+                return true;
+            }
+        }
+    } else {
+        for i in 0..limit {
+            if hay[i] == first && hay[i + 1..i + 1 + rest.len()].eq_ignore_ascii_case(rest) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl Record {
     /// Whether every word (in lower case) is in the name, or begins the code or `authority:code`.
-    fn matches(&self, words: &[String]) -> bool {
-        words.iter().all(|w| self.search.contains(w.as_str()) || self.code_text.starts_with(w.as_str()) || self.key.starts_with(w.as_str()))
+    fn matches(&self, text: &str, words: &[String]) -> bool {
+        if words.is_empty() {
+            return true;
+        }
+        let mut code_buf = [0u8; 10];
+        let mut code_start: Option<usize> = None;
+        let auth_lower = AUTHORITIES_LOWER[self.authority as usize].as_bytes();
+        let raw_name = &text[self.name.0 as usize..self.name.1 as usize];
+        let mut lower_name: Option<String> = None;
+        for w in words {
+            let wb = w.as_bytes();
+            let Some(&first) = wb.first() else {
+                continue;
+            };
+            if first.is_ascii_digit() {
+                let start = *code_start.get_or_insert_with(|| write_u32_start(self.code, &mut code_buf));
+                if code_buf[start..].starts_with(wb) {
+                    continue;
+                }
+            } else if first == auth_lower[0] {
+                if wb.len() <= auth_lower.len() {
+                    if auth_lower.starts_with(wb) {
+                        continue;
+                    }
+                } else if wb.starts_with(auth_lower) && wb[auth_lower.len()] == b':' {
+                    let start = *code_start.get_or_insert_with(|| write_u32_start(self.code, &mut code_buf));
+                    if code_buf[start..].starts_with(&wb[auth_lower.len() + 1..]) {
+                        continue;
+                    }
+                }
+            }
+            let matched = if self.ascii_plain && w.is_ascii() {
+                ascii_contains_ignore_case(raw_name.as_bytes(), wb)
+            } else {
+                lower_name.get_or_insert_with(|| unescape(raw_name).to_lowercase()).contains(w.as_str())
+            };
+            if !matched {
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether terrio resolves the CRS's code: always for the EPSG CRSs of the catalog, which are
@@ -305,28 +592,71 @@ impl Record {
     /// projection (in this build: `SpatialRef::from_esri` refuses the ESRI CRSs on projections
     /// that need the `wbprojection-fallback` feature, and those terrio does not compute as PROJ).
     fn resolves(&self) -> bool {
-        *self.resolves.get_or_init(|| match self.authority {
-            "ESRI" => crate::SpatialRef::from_esri(self.code).is_ok(),
-            "IAU_2015" => crate::SpatialRef::from_iau(self.code).is_ok(),
-            _ => true,
-        })
-    }
-
-    fn entry(&self, c: &Catalog) -> CrsEntry {
-        let area = self.area.and_then(|i| c.areas.get(i));
-        CrsEntry {
-            authority: self.authority,
-            code: self.code,
-            name: self.name.clone(),
-            kind: self.kind,
-            deprecated: self.deprecated,
-            replaced_by: if self.authority == "EPSG" { crate::epsg_replacements(self.code).to_vec() } else { Vec::new() },
-            area_name: area.map(|(_, n)| n.clone()).filter(|n| !n.is_empty()),
-            bounds: area.and_then(|(b, _)| *b),
-            projection_method: self.method.and_then(|i| c.methods.get(i)).cloned(),
-            celestial_body: self.body.and_then(|i| c.bodies.get(i)).cloned(),
+        const NO: u8 = 1;
+        const YES: u8 = 2;
+        match self.resolves.load(Ordering::Relaxed) {
+            YES => true,
+            NO => false,
+            _ => {
+                let ok = authority_resolves(self.authority, self.code);
+                self.resolves.store(if ok { YES } else { NO }, Ordering::Relaxed);
+                ok
+            }
         }
     }
+
+    fn entry(&self, c: &Catalog, sec: &Sections) -> CrsEntry {
+        let area = c.area(self.area);
+        CrsEntry {
+            authority: AUTHORITIES[self.authority as usize],
+            code: self.code,
+            name: unescape(&c.text[self.name.0 as usize..self.name.1 as usize]),
+            kind: self.kind,
+            deprecated: self.deprecated,
+            replaced_by: if self.deprecated && self.authority == 0 { crate::epsg_replacements(self.code).to_vec() } else { Vec::new() },
+            area_name: area.and_then(|(_, n)| n.clone()),
+            bounds: area.and_then(|(b, _)| *b),
+            projection_method: (self.method != NO_ID).then(|| sec.methods.get(self.method as usize).cloned()).flatten(),
+            celestial_body: (self.body != NO_ID).then(|| sec.bodies.get(self.body as usize).cloned()).flatten(),
+        }
+    }
+}
+
+/// Looks up a single registry CRS by authority (`EPSG`, `ESRI`, `IAU_2015`, whatever its case)
+/// and code, including deprecated CRSs, without scanning or parsing the rest of the catalog.
+///
+/// Returns `None` when the authority or code is not in the catalog or does not resolve in this
+/// build.
+///
+/// ```
+/// use terrio_crs::lookup_crs;
+///
+/// let utm = lookup_crs("EPSG", 32631).unwrap();
+/// assert_eq!(utm.authority_code(), "EPSG:32631");
+/// assert!(!utm.deprecated);
+/// assert!(lookup_crs("OGC", 32631).is_none());
+/// ```
+pub fn lookup_crs(authority: &str, code: u32) -> Option<CrsEntry> {
+    let auth = authority.trim();
+    let auth_idx = AUTHORITIES.iter().position(|a| a.eq_ignore_ascii_case(auth))? as u8;
+    let sec = sections();
+    let row = find_c_line(sec, auth_idx, code)?;
+    if !authority_resolves(row.authority, row.code) {
+        return None;
+    }
+    let (bounds, area_name) = find_area_direct(sec, row.area);
+    Some(CrsEntry {
+        authority: AUTHORITIES[row.authority as usize],
+        code: row.code,
+        name: unescape(row.name),
+        kind: row.kind,
+        deprecated: row.deprecated,
+        replaced_by: if row.deprecated && row.authority == 0 { crate::epsg_replacements(row.code).to_vec() } else { Vec::new() },
+        area_name,
+        bounds,
+        projection_method: (row.method != NO_ID).then(|| sec.methods.get(row.method as usize).cloned()).flatten(),
+        celestial_body: (row.body != NO_ID).then(|| sec.bodies.get(row.body as usize).cloned()).flatten(),
+    })
 }
 
 /// The CRSs of the registries terrio carries that a query selects, by authority (EPSG, ESRI,
@@ -350,16 +680,34 @@ impl Record {
 /// # Ok::<(), terrio_crs::Error>(())
 /// ```
 pub fn list_crs(query: &CrsQuery) -> Vec<CrsEntry> {
+    let auth_mask: [bool; AUTHORITIES.len()] = if query.authorities.is_empty() {
+        [true; AUTHORITIES.len()]
+    } else {
+        std::array::from_fn(|i| query.authorities.iter().any(|a| a.trim().eq_ignore_ascii_case(AUTHORITIES[i])))
+    };
+    if !auth_mask.iter().any(|&on| on) {
+        return Vec::new();
+    }
     let c = catalog();
+    let sec = sections();
     let words: Vec<String> = query.text.as_deref().unwrap_or_default().split_whitespace().map(str::to_lowercase).collect();
-    c.records
-        .iter()
-        .filter(|r| query.include_deprecated || !r.deprecated)
-        .filter(|r| query.kinds.is_empty() || query.kinds.contains(&r.kind))
-        .filter(|r| query.authorities.is_empty() || query.authorities.iter().any(|a| a.trim().eq_ignore_ascii_case(r.authority)))
-        .filter(|r| r.matches(&words) && r.resolves())
-        .map(|r| r.entry(c))
-        .collect()
+    let mut out = Vec::new();
+    for (auth_idx, &on) in auth_mask.iter().enumerate() {
+        if !on {
+            continue;
+        }
+        let (lo, hi) = c.authority_ranges[auth_idx];
+        for r in &c.records[lo..hi] {
+            if (query.include_deprecated || !r.deprecated)
+                && (query.kinds.is_empty() || query.kinds.contains(&r.kind))
+                && r.matches(c.text, &words)
+                && r.resolves()
+            {
+                out.push(r.entry(c, sec));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -516,5 +864,69 @@ mod tests {
     fn epsg_version_is_the_catalogs() {
         let text = crate::epsg::decompress(DATA);
         assert!(text.lines().any(|l| l == format!("#\tEPSG\t{EPSG_VERSION}\t2026-08-27")), "{}", &text[..300]);
+    }
+
+    /// The embedded catalog text matches the compressed catalog byte for byte.
+    #[test]
+    fn embedded_catalog_is_the_compressed_catalog() {
+        let text = catalog_text();
+        assert!(text.len() > 500_000);
+        assert_eq!(text, crate::epsg::decompress(DATA));
+    }
+
+    /// Direct `lookup_crs` matches `list_crs` for every listed CRS across all authorities,
+    /// including deprecated CRSs, and returns `None` for unknown or unresolvable codes.
+    #[test]
+    fn lookup_crs_matches_list_crs_for_every_entry() {
+        for e in all() {
+            assert_eq!(lookup_crs(e.authority, e.code).as_ref(), Some(&e), "{}", e.authority_code());
+        }
+        // Case-insensitive and trimmed authority names.
+        assert_eq!(lookup_crs(" epsg ", 32631), lookup_crs("EPSG", 32631));
+        assert_eq!(lookup_crs("esri", 102003), lookup_crs("ESRI", 102003));
+        assert_eq!(lookup_crs("iau_2015", 49902), lookup_crs("IAU_2015", 49902));
+        // Deprecated EPSG codes keep their replacements.
+        let dep = lookup_crs("EPSG", 4855).unwrap();
+        assert!(dep.deprecated);
+        assert_eq!(dep.replaced_by, vec![5105]);
+        // Unknown authority or code returns None.
+        assert!(lookup_crs("OGC", 4326).is_none());
+        assert!(lookup_crs("EPSG", 999_999).is_none());
+        // Unresolvable ESRI codes (Wagner VII, ESRI:54073) are omitted by lookup_crs too.
+        assert!(lookup_crs("ESRI", 54073).is_none());
+    }
+
+    /// Current EPSG entries carry no replacement codes, so `entry` only queries replacements for
+    /// deprecated EPSG entries.
+    #[test]
+    fn current_epsg_entries_have_no_replacements() {
+        for e in list_crs(&CrsQuery { authorities: vec!["EPSG".into()], ..Default::default() }) {
+            assert!(crate::epsg_replacements(e.code).is_empty(), "current EPSG:{} has replacements", e.code);
+        }
+    }
+
+    /// Binary-searched `epsg_method` agrees with the full catalog for every EPSG CRS.
+    #[test]
+    fn epsg_method_matches_catalog_projection_method() {
+        for e in list_crs(&CrsQuery { authorities: vec!["EPSG".into()], include_deprecated: true, ..Default::default() }) {
+            assert_eq!(epsg_method(e.code), e.projection_method.as_deref(), "EPSG:{}", e.code);
+        }
+        assert_eq!(epsg_method(999_999), None);
+    }
+
+    #[test]
+    fn bsearch_line_handles_boundaries_and_missing_keys() {
+        let key = |line: &str| line.parse::<u32>().unwrap();
+        assert_eq!(bsearch_line("", |_| std::cmp::Ordering::Equal), None);
+        assert_eq!(bsearch_line("10", |l| key(l).cmp(&10)), Some("10"));
+        assert_eq!(bsearch_line("10", |l| key(l).cmp(&5)), None);
+        assert_eq!(bsearch_line("10", |l| key(l).cmp(&15)), None);
+        let multi = "10\r\n20\r\n30\r\n40";
+        for target in [10, 20, 30, 40] {
+            assert_eq!(bsearch_line(multi, |l| key(l).cmp(&target)), Some(target.to_string().as_str()));
+        }
+        for missing in [0, 15, 25, 35, 99] {
+            assert_eq!(bsearch_line(multi, |l| key(l).cmp(&missing)), None);
+        }
     }
 }
