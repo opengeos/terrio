@@ -4618,7 +4618,7 @@ unprefixed STAC 1.1 `statistics` field.
 
 ## Native CPU thread caps
 
-The native CPU-cap regression `*_cpu_interleaved_reads_include_copy_workers`
+The native CPU-cap regression, filtered with `cpu_interleaved_reads_include_copy_workers`,
 checks 12-band pixel-interleaved windows with caps of 1, 2 and 16, concurrent readers,
 and reads after fork. Decoder and band-copy workers share the cap, counting the caller.
 Pending-fork and occupied-pool controls check serial fallback and copy completion without

@@ -17,6 +17,9 @@ fn read(reader: &mut LazyRaster, window: Window, options: &WindowOptions) -> ter
 
 #[cfg(not(target_family = "wasm"))]
 fn latency(mut samples: Vec<Duration>) -> serde_json::Value {
+    if samples.is_empty() {
+        return serde_json::json!({"samples": 0, "median_ms": null, "p95_ms": null});
+    }
     samples.sort_unstable();
     let ms = |percentile: usize| samples[(samples.len() * percentile).div_ceil(100usize) - 1].as_secs_f64() * 1000.0;
     serde_json::json!({"samples": samples.len(), "median_ms": ms(50), "p95_ms": ms(95)})
@@ -36,10 +39,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     terrio::block_cache::set_max_bytes(0);
     let mut small = terrio::open_raster_lazy(&args[1])?;
     let full_window = Window::full(small.width(), small.height());
-    // Straddle a block boundary where possible, so the small read needs several chunks.
+    // Straddle the first internal block boundary where one exists, so the small read needs several chunks.
     let (block_cols, block_rows) = small.block_size().ok_or("expected a blocked GeoTIFF")?;
-    let x = block_cols.min(small.width() / 2).saturating_sub(64);
-    let y = block_rows.min(small.height() / 2).saturating_sub(64);
+    let boundary_x = if block_cols < small.width() { block_cols } else { small.width() / 2 };
+    let boundary_y = if block_rows < small.height() { block_rows } else { small.height() / 2 };
+    let x = boundary_x.saturating_sub(64).min(small.width().saturating_sub(128));
+    let y = boundary_y.saturating_sub(64).min(small.height().saturating_sub(128));
     let small_window = Window::new(x, y, 128.min(small.width() - x), 128.min(small.height() - y));
     let options = WindowOptions { bands: vec![1], overview: None };
     let mut warm = terrio::open_raster_lazy(&args[1])?;
@@ -58,7 +63,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         start.wait();
         let mut concurrent = Vec::new();
-        while !full.is_finished() || concurrent.is_empty() {
+        // Only reads started while the full-band reader is still running count as concurrent.
+        while !full.is_finished() {
             concurrent.push(read(&mut small, small_window, &options)?);
             std::thread::sleep(Duration::from_millis(1));
         }
