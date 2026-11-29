@@ -744,7 +744,7 @@ impl FeatureSource for ShpSource {
 
 enum ShpFilteredMode {
     Empty,
-    Indexed { shp: File, shp_len: u64, shx: File, candidates: std::vec::IntoIter<usize> },
+    Indexed { shp: File, shp_len: u64, candidates: std::vec::IntoIter<(usize, u64)> },
     Scan { shp: BufReader<File>, shp_len: u64, pos: u64, fid: usize },
 }
 
@@ -771,14 +771,13 @@ impl FeatureSource for ShpFilteredSource {
         while out.len() < self.batch && bytes < self.batch_bytes {
             let next = match &mut self.mode {
                 ShpFilteredMode::Empty => None,
-                ShpFilteredMode::Indexed { shp, shp_len, shx, candidates } => {
+                ShpFilteredMode::Indexed { shp, shp_len, candidates } => {
                     let mut found = None;
-                    for fid in candidates.by_ref() {
+                    for (fid, shp_off) in candidates.by_ref() {
                         if let Some(geometry) = shapefile::read_indexed_shape_if_intersects(
-                            shx,
                             shp,
                             *shp_len,
-                            fid,
+                            shp_off,
                             self.rect,
                             self.organize,
                             &mut self.content,
@@ -834,8 +833,8 @@ fn open_shapefile(path: &str, options: &crate::VectorOpenOptions, batch: usize) 
         let fields = layer.schema.len();
         let mode = if rect.0 > rect.2 || rect.1 > rect.3 {
             ShpFilteredMode::Empty
-        } else if let Some((shx, candidates)) = shapefile::open_qix_candidates(base, rect)? {
-            ShpFilteredMode::Indexed { shp: shp_file, shp_len, shx, candidates: candidates.into_iter() }
+        } else if let Some(candidates) = shapefile::open_qix_candidates(base, rect, shp_len)? {
+            ShpFilteredMode::Indexed { shp: shp_file, shp_len, candidates: candidates.into_iter() }
         } else {
             ShpFilteredMode::Scan { shp: BufReader::with_capacity(1 << 20, shp_file), shp_len, pos: 100, fid: 0 }
         };

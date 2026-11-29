@@ -499,6 +499,9 @@ pub(crate) fn qix_candidates(
 
         let (x0, y0, x1, y1) = (read_f64(&node[4..12]), read_f64(&node[12..20]), read_f64(&node[20..28]), read_f64(&node[28..36]));
         let has_nan = x0.is_nan() || y0.is_nan() || x1.is_nan() || y1.is_nan();
+        if x0 > x1 || y0 > y1 {
+            return Ok(None);
+        }
         if !has_nan && (x0 > rect.2 || x1 < rect.0 || y0 > rect.3 || y1 < rect.1) {
             pos = subtree_end;
             continue;
@@ -540,11 +543,13 @@ pub(crate) fn qix_candidates(
     Ok(Some(ids))
 }
 
-/// Opens a shapefile's `.shx` and `.qix` sidecars to search for candidate 0-based shape indices
-/// overlapping `rect` (already normalized via [`super::corners_extent`]). Returns
-/// `Some((shx_file, candidates))` when both sidecars are valid; `None` otherwise.
-pub(crate) fn open_qix_candidates(base: &Path, rect: (f64, f64, f64, f64)) -> Result<Option<(std::fs::File, Vec<usize>)>> {
-    use std::io::Read;
+/// Opens a shapefile's `.shx` and `.qix` sidecars to search for candidate `(fid, shp_offset)`
+/// pairs overlapping `rect` (already normalized via [`super::corners_extent`]). Validates every
+/// candidate's `.shx` offset against `shp_len` before returning; returns `Ok(None)` when either
+/// sidecar is missing, malformed, or points outside `.shp`, so callers fall back to an unindexed
+/// `.shp` scan before emitting any features.
+pub(crate) fn open_qix_candidates(base: &Path, rect: (f64, f64, f64, f64), shp_len: u64) -> Result<Option<Vec<(usize, u64)>>> {
+    use std::io::{Read, Seek, SeekFrom};
     let (Some(shx_path), Some(qix_path)) = (sidecar(base, "shx"), sidecar(base, "qix")) else {
         return Ok(None);
     };
@@ -563,28 +568,35 @@ pub(crate) fn open_qix_candidates(base: &Path, rect: (f64, f64, f64, f64)) -> Re
     };
     let mut qix = std::fs::File::open(qix_path)?;
     let qix_len = qix.metadata()?.len();
-    match qix_candidates(&mut qix, qix_len, rect, shx_count)? {
-        Some(ids) => Ok(Some((shx, ids))),
-        None => Ok(None),
+    let Some(ids) = qix_candidates(&mut qix, qix_len, rect, shx_count)? else {
+        return Ok(None);
+    };
+    let mut candidates = Vec::with_capacity(ids.len());
+    let mut entry = [0u8; 8];
+    for fid in ids {
+        shx.seek(SeekFrom::Start(100 + 8 * fid as u64))?;
+        shx.read_exact(&mut entry)?;
+        let shp_off = 2 * u64::from(u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]));
+        if shp_off < 100 || shp_off + 8 > shp_len {
+            return Ok(None);
+        }
+        candidates.push((fid, shp_off));
     }
+    Ok(Some(candidates))
 }
 
-/// Reads and decodes a single `.shp` record via `.shx` when its bounding box intersects `rect`,
-/// returning `Ok(None)` when the slot is out of bounds, null, or outside `rect`.
+/// Reads and decodes a single `.shp` record at `shp_off` (pre-validated against `shp_len`) when
+/// its bounding box intersects `rect`, returning `Ok(None)` when the record is null or outside
+/// `rect`.
 pub(crate) fn read_indexed_shape_if_intersects(
-    shx: &mut std::fs::File,
     shp: &mut std::fs::File,
     shp_len: u64,
-    fid: usize,
+    shp_off: u64,
     rect: (f64, f64, f64, f64),
     method: OrganizePolygons,
     content: &mut Vec<u8>,
 ) -> Result<Option<Geometry>> {
     use std::io::{Read, Seek, SeekFrom};
-    shx.seek(SeekFrom::Start(100 + 8 * fid as u64))?;
-    let mut entry = [0u8; 8];
-    shx.read_exact(&mut entry)?;
-    let shp_off = 2 * u64::from(u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]));
     if shp_off < 100 || shp_off + 8 > shp_len {
         return Ok(None);
     }
@@ -741,13 +753,12 @@ pub fn read_filtered(path: &str, bbox: (f64, f64, f64, f64), skip: usize, max: O
     let mut skipped = 0usize;
 
     if max != Some(0) && rect.0 <= rect.2 && rect.1 <= rect.3 {
-        if let Some((mut shx, candidates)) = open_qix_candidates(base, rect)? {
-            for fid in candidates {
+        if let Some(candidates) = open_qix_candidates(base, rect, shp_len)? {
+            for (fid, shp_off) in candidates {
                 if max.is_some_and(|m| layer.features.len() >= m) {
                     break;
                 }
-                let Some(geometry) = read_indexed_shape_if_intersects(&mut shx, &mut shp_file, shp_len, fid, rect, method, &mut content)?
-                else {
+                let Some(geometry) = read_indexed_shape_if_intersects(&mut shp_file, shp_len, shp_off, rect, method, &mut content)? else {
                     continue;
                 };
                 let Some(attributes) = read_dbf_slot(dbf.as_mut(), fid, fields, &mut record)? else {
@@ -3021,5 +3032,93 @@ mod tests {
             crate::stream::open_layers(path_str, &opts, 2).unwrap().remove(0).read_all().unwrap().features.iter().map(|f| f.fid).collect();
         assert_eq!(eager, vec![10, 11, 14, 15]);
         assert_eq!(streamed, eager);
+    }
+
+    #[test]
+    fn qix_inverted_node_bounds_fall_back_to_shp_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inv.shp");
+        let path_str = path.to_str().unwrap();
+        let mut l = Layer::new("inv");
+        l.push(Feature { fid: 0, geometry: Some(Geometry::point(5.0, 5.0)), attributes: Vec::new() });
+        write(&l, path_str).unwrap();
+
+        let inverted_root = QixNode { bounds: [10.0, 0.0, 0.0, 10.0], ids: vec![0], children: Vec::new() };
+        std::fs::write(dir.path().join("inv.qix"), encode_qix(&inverted_root, 1, 1, true)).unwrap();
+
+        let opts = crate::VectorOpenOptions { spatial_filter: Some((4.0, 4.0, 6.0, 6.0)), ..Default::default() };
+        let eager = crate::open_vector(path_str, &opts).unwrap().layers.remove(0);
+        let streamed = crate::stream::open_layers(path_str, &opts, 2).unwrap().remove(0).read_all().unwrap();
+        assert_eq!(eager.features.len(), 1);
+        assert_eq!(eager.features[0].fid, 0);
+        assert_eq!(streamed.features.len(), 1);
+        assert_eq!(streamed.features[0].fid, 0);
+    }
+
+    #[test]
+    fn qix_invalid_shx_offset_falls_back_to_shp_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad_shx.shp");
+        let path_str = path.to_str().unwrap();
+        let mut l = Layer::new("bad_shx");
+        l.push(Feature { fid: 0, geometry: Some(Geometry::point(5.0, 5.0)), attributes: Vec::new() });
+        l.push(Feature { fid: 1, geometry: Some(Geometry::point(5.5, 5.5)), attributes: Vec::new() });
+        write(&l, path_str).unwrap();
+
+        let root = QixNode { bounds: [0.0, 0.0, 10.0, 10.0], ids: vec![0, 1], children: Vec::new() };
+        std::fs::write(dir.path().join("bad_shx.qix"), encode_qix(&root, 2, 1, true)).unwrap();
+
+        // Corrupt the second .shx entry (offset = 0) while leaving the first valid.
+        let shx_path = dir.path().join("bad_shx.shx");
+        let mut shx = std::fs::read(&shx_path).unwrap();
+        shx[108..112].copy_from_slice(&0u32.to_be_bytes());
+        std::fs::write(&shx_path, shx).unwrap();
+
+        let opts = crate::VectorOpenOptions { spatial_filter: Some((4.0, 4.0, 6.0, 6.0)), ..Default::default() };
+        let eager: Vec<u64> = crate::open_vector(path_str, &opts).unwrap().layers[0].features.iter().map(|f| f.fid).collect();
+        let streamed: Vec<u64> =
+            crate::stream::open_layers(path_str, &opts, 1).unwrap().remove(0).read_all().unwrap().features.iter().map(|f| f.fid).collect();
+        assert_eq!(eager, vec![0, 1]);
+        assert_eq!(streamed, vec![0, 1]);
+    }
+
+    #[test]
+    fn in_memory_shapefile_read_matches_local_spatial_filter_and_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.shp");
+        let path_str = path.to_str().unwrap();
+        let mut l = Layer::new("mem");
+        l.add_field(FieldDef::new("id", FieldType::Integer));
+        for i in 0..10i64 {
+            l.push(Feature { fid: i as u64, geometry: Some(Geometry::point(i as f64, 0.0)), attributes: vec![FieldValue::Integer(i)] });
+        }
+        write(&l, path_str).unwrap();
+
+        let opts = crate::VectorOpenOptions {
+            spatial_filter: Some((2.5, -1.0, 7.5, 1.0)),
+            skip_features: 1,
+            max_features: Some(2),
+            ..Default::default()
+        };
+        let local = crate::open_vector(path_str, &opts).unwrap().layers.remove(0);
+
+        // Zip archive opened via memory::open
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let zo = zip::write::SimpleFileOptions::default();
+            for ext in ["shp", "shx", "dbf", "cpg"] {
+                let p = dir.path().join(format!("mem.{ext}"));
+                if p.exists() {
+                    zw.start_file(format!("mem.{ext}"), zo).unwrap();
+                    std::io::Write::write_all(&mut zw, &std::fs::read(&p).unwrap()).unwrap();
+                }
+            }
+            zw.finish().unwrap();
+        }
+        let archived = crate::memory::open_vector_bytes(buf.into_inner(), "mem.zip", &opts).unwrap();
+        let key = |f: &Feature| (f.fid, f.geometry.clone(), f.attributes.clone());
+        assert_eq!(archived.layers[0].features.iter().map(key).collect::<Vec<_>>(), local.features.iter().map(key).collect::<Vec<_>>());
+        assert_eq!(local.features.iter().map(|f| f.fid).collect::<Vec<_>>(), vec![4, 5]);
     }
 }

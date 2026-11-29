@@ -318,7 +318,12 @@ pub(crate) fn read_parts(
             let dbf = sidecar("dbf");
             let prj_name = std::path::Path::new(name).with_extension("prj");
             let prj = sidecar("prj").and_then(|bytes| shapefile::decode_prj(bytes, &prj_name.display().to_string()));
-            Ok(vec![shapefile::parse(main, dbf.as_deref(), prj.as_deref(), text("cpg").as_deref(), stem, &options.shapefile)?])
+            let mut layer = shapefile::parse(main, dbf.as_deref(), prj.as_deref(), text("cpg").as_deref(), stem, &options.shapefile)?;
+            if let Some(bbox) = options.spatial_filter {
+                let rect = corners_extent(bbox);
+                layer.features.retain(|f| f.geometry.as_ref().is_some_and(|g| shapefile::geometry_intersects(g, rect)));
+            }
+            Ok(vec![layer])
         }
         VectorDriver::MapInfo if crate::formats::extension(name).as_deref() == Some("tab") => {
             let dat = sidecar("dat").ok_or_else(|| crate::Error::InvalidData(format!("'{name}': no .dat file")))?;
