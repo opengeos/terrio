@@ -335,6 +335,9 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
 
 /// Copies a window of a raster to a new one, optionally resized, rescaled, retyped and with new
 /// georeferencing, as `gdal_translate` does.
+///
+/// This direct in-memory operation resamples numeric samples, including palette indices.
+/// Use [`translate_path`] for palette-color Average/RMS resampling through the window reader.
 pub fn translate(ds: &RasterDataset, o: &TranslateOptions) -> Result<RasterDataset> {
     translate_pixels(ds, o, None)
 }

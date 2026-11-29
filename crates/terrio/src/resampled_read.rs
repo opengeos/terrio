@@ -670,7 +670,7 @@ impl LazyRaster {
     }
 
     /// The dataset of a read's pixels, georeferenced to the output.
-    fn resampled_dataset(&self, read: &Read, data: RasterData) -> Result<RasterDataset> {
+    fn resampled_dataset(&mut self, read: &Read, data: RasterData) -> Result<RasterDataset> {
         let gt = self.geo_transform();
         let (x, y, xs, ys) = read.full.fwindow;
         let (bw, bh) = (read.buf.0 as f64, read.buf.1 as f64);
@@ -682,7 +682,18 @@ impl LazyRaster {
         // The nodata values of the dataset read: a level read alone is one of its own
         // (`gdal_translate -ovr`), whose bands an external overview's tags describe.
         let nodata = self.level_band_nodata(&read.bands, read.fixed.flatten());
+        let colors = if read.bands == [1] {
+            let kinds = self.read_mask_kinds(read);
+            let plan = self.plan(read, &kinds);
+            let level = plan.first().map_or(read.fixed.flatten(), |part| part.request.level);
+            Some(self.level_color_table(level)?.to_vec())
+        } else {
+            None
+        };
         let mut dataset = self.window_dataset(&read.bands, nodata, data, read.buf, geo_transform, gcp, whole)?;
+        if let Some(colors) = colors {
+            dataset.color_table = colors;
+        }
         if let Some(level) = read.fixed {
             if let Some(bits) = self.level_sample_bits(level) {
                 dataset.set_sample_bits(bits);
@@ -1986,6 +1997,56 @@ mod tests {
         assert!(r.read_resampled(&ResampledReadOptions { window: Some((0.0, 0.0, 7.5, 4.0)), ..o.clone() }).is_ok());
         assert!(r.read_resampled(&ResampledReadOptions { window: Some((-0.5, 0.0, 2.0, 2.0)), ..o.clone() }).is_ok());
         assert!(read(&mut r, ResampledReadOptions { window: Some((0.0, 0.0, 8.0, 4.0)), ..o.clone() }).contains("not within"));
+    }
+
+    /// Overview indices must retain their own palette, including through GDAL-style translation.
+    #[test]
+    fn overview_resampling_retains_the_selected_palette() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("palette.tif");
+        let mut ds = RasterDataset::new(
+            crate::pixel::raster_from_data(
+                wbraster::RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::U8, ..Default::default() },
+                RasterData::U8(vec![1; 16]),
+            )
+            .unwrap(),
+            false,
+        );
+        ds.color_table = vec![[0, 0, 0, 255], [255, 0, 0, 255]];
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &Default::default()).unwrap();
+        {
+            let mut output = std::fs::File::create(dir.path().join("palette.tif.ovr")).unwrap();
+            let mut encoder = tiff::encoder::TiffEncoder::new(&mut output).unwrap();
+            let mut image = encoder.new_image::<tiff::encoder::colortype::Gray8>(2, 2).unwrap();
+            image.encoder().write_tag(tiff::tags::Tag::NewSubfileType, 1u32).unwrap();
+            image.encoder().write_tag(tiff::tags::Tag::PhotometricInterpretation, 3u16).unwrap();
+            let mut colors = vec![0u16; 768];
+            colors[257] = u16::MAX; // Index 1 is green in the overview, red in the base.
+            image.encoder().write_tag(tiff::tags::Tag::ColorMap, colors.as_slice()).unwrap();
+            image.write_data(&[1u8; 4]).unwrap();
+        }
+        let mut source = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(source.overviews(), [(2, 2)]);
+        for overview in [OverviewSelection::Auto, OverviewSelection::Level(0)] {
+            for resampling in [Resampling::Average, Resampling::Rms] {
+                let result = source
+                    .read_resampled(&ResampledReadOptions { bands: vec![1], size: (1, 1), overview, resampling, ..Default::default() })
+                    .unwrap();
+                assert_eq!(read_values_u8(&result.raster.data), [1]);
+                assert_eq!(result.color_table[1], [0, 255, 0, 255]);
+            }
+        }
+        let result = crate::ops::translate::translate_path(
+            path.to_str().unwrap(),
+            &crate::ops::translate::TranslateOptions {
+                out_size: Some((crate::ops::translate::Size::Pixels(1), crate::ops::translate::Size::Pixels(1))),
+                resampling: Some(Resampling::Average),
+                ..Default::default()
+            },
+            OverviewSelection::Auto,
+        )
+        .unwrap();
+        assert_eq!(result.color_table[1], [0, 255, 0, 255]);
     }
 
     /// GDAL 3.13.3's palette branch matches RGB distances in index order and ignores alpha zero.

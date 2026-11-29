@@ -13,7 +13,14 @@ from terrio.rio.windows import Window
 
 @pytest.fixture(scope="module")
 def palette_sources(tmp_path_factory):
-    """The issue's GeoTIFF, a UInt16 palette, and PNG transparency."""
+    """Create the issue's GeoTIFF, a UInt16 palette, and PNG transparency.
+
+    Args:
+        tmp_path_factory: Factory for isolated module-scoped fixture directories.
+
+    Returns:
+        GDAL module and mapping of fixture names to raster paths.
+    """
     gdal = pytest.importorskip("osgeo.gdal")
     if int(gdal.VersionInfo("VERSION_NUM")) < 3130000:
         pytest.skip("uses GDAL 3.13 as the reference")
@@ -93,6 +100,15 @@ def palette_sources(tmp_path_factory):
 )
 @pytest.mark.parametrize("method", ["average", "rms"])
 def test_resampled_palette_reads_match_gdal(palette_sources, kind, window, size, method):
+    """Compare palette resampling values and masks with GDAL.
+
+    Args:
+        palette_sources: GDAL module and source raster paths.
+        kind: Source fixture name.
+        window: Source pixel window.
+        size: Output width and height.
+        method: Average or RMS resampling method.
+    """
     gdal, paths = palette_sources
     path = paths[kind]
     alg = {"average": gdal.GRIORA_Average, "rms": gdal.GRIORA_RMS}[method]
@@ -115,6 +131,13 @@ def test_resampled_palette_reads_match_gdal(palette_sources, kind, window, size,
 @pytest.mark.parametrize("kind", ["issue", "transparent"])
 @pytest.mark.parametrize("method", ["average", "rms"])
 def test_resized_translation_retains_palette(palette_sources, kind, method):
+    """Check translated indices and colors against GDAL.
+
+    Args:
+        palette_sources: GDAL module and source raster paths.
+        kind: Source fixture name.
+        method: Average or RMS resampling method.
+    """
     gdal, paths = palette_sources
     path = str(paths[kind])
     window = (3, 5, 61, 47)

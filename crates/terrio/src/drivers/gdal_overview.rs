@@ -1400,6 +1400,8 @@ fn average_span(start: f64, end: f64, min: i64, max: i64) -> (i64, i64) {
 ///
 /// Each intersecting pixel contributes equally. Alpha zero and the declared nodata
 /// index exclude an entry from both the footprint and the RGB nearest-color search.
+/// As GDAL's `GDALResampleChunk_AverageOrRMS_T` palette branch does, mixed validity
+/// masks are ignored here; `read_t` separately skips wholly invalid RasterIO blocks.
 fn average_palette<T: AvgSrc>(rms: bool, a: &Args, chunk: &[T], palette: &[[u8; 4]]) -> Vec<f64> {
     let nodata = a.nodata.map(T::cast).map(AvgSrc::d);
     let excluded = nodata.filter(|_| a.nodata.is_some_and(|v| v >= 0.0)).map(|v| v as usize);
