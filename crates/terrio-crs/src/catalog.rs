@@ -242,9 +242,22 @@ struct Sections {
     bodies: Vec<String>,
 }
 
+static SECTIONS: OnceLock<Sections> = OnceLock::new();
+static CATALOG: OnceLock<Catalog> = OnceLock::new();
+
 fn sections() -> &'static Sections {
-    static SECTIONS: OnceLock<Sections> = OnceLock::new();
-    SECTIONS.get_or_init(|| parse_sections(catalog_text()))
+    SECTIONS.get().unwrap_or_else(|| {
+        crate::host::before_lock();
+        SECTIONS.get_or_init(|| parse_sections(catalog_text()))
+    })
+}
+
+/// Ensures the catalog's lazy static initializers have completed before a `fork()` (for
+/// [`crate::host::hold_for_fork`]), so no child process inherits an in-progress `OnceLock`.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn hold_for_fork() {
+    sections();
+    catalog();
 }
 
 fn parse_sections(text: &'static str) -> Sections {
@@ -296,7 +309,16 @@ struct ParsedC<'a> {
 }
 
 fn opt_u16(field: &str) -> u16 {
-    field.parse::<u16>().ok().filter(|&v| v != NO_ID).unwrap_or(NO_ID)
+    if field.is_empty() {
+        return NO_ID;
+    }
+    match field.parse::<u16>() {
+        Ok(v) if v != NO_ID => v,
+        _ => {
+            debug_assert!(false, "catalog id out of u16 range: {field:?}");
+            NO_ID
+        }
+    }
 }
 
 fn parse_c_line(line: &str) -> Option<ParsedC<'_>> {
@@ -335,7 +357,14 @@ fn find_c_line(sec: &Sections, auth_idx: u8, code: u32) -> Option<ParsedC<'stati
     parse_c_line(line)
 }
 
-fn find_area_direct(sec: &Sections, id: u16) -> (Option<[f64; 4]>, Option<String>) {
+fn parse_area_tail(tail: &str) -> Area {
+    tail.split_once('\t').map_or((None, None), |(b, n)| {
+        let name = unescape(n);
+        (parse_bounds(b), (!name.is_empty()).then_some(name))
+    })
+}
+
+fn find_area_direct(sec: &Sections, id: u16) -> Area {
     if id == NO_ID {
         return (None, None);
     }
@@ -355,11 +384,7 @@ fn find_area_direct(sec: &Sections, id: u16) -> (Option<[f64; 4]>, Option<String
     let Some((_id, tail)) = rest.split_once('\t') else {
         return (None, None);
     };
-    let Some((b, n)) = tail.split_once('\t') else {
-        return (None, None);
-    };
-    let name = unescape(n);
-    (parse_bounds(b), (!name.is_empty()).then_some(name))
+    parse_area_tail(tail)
 }
 
 fn authority_resolves(auth_idx: u8, code: u32) -> bool {
@@ -390,8 +415,8 @@ type Area = (Option<[f64; 4]>, Option<String>);
 
 struct Catalog {
     text: &'static str,
-    /// Byte ranges of `<bounds>\t<name>` in `text` for each `U` line, parsed once on first use.
-    areas: Vec<((u32, u32), OnceLock<Area>)>,
+    /// `(area_id, (start, end))` byte ranges of `<bounds>\t<name>` in `text`, sorted by `area_id`.
+    areas: Vec<(u16, (u32, u32))>,
     /// Records sorted by `(authority, code)`.
     records: Vec<Record>,
     /// `[lo, hi)` slice of `records` for each authority in [`AUTHORITIES`].
@@ -399,17 +424,15 @@ struct Catalog {
 }
 
 impl Catalog {
-    fn area(&self, id: u16) -> Option<&Area> {
+    fn area(&self, id: u16) -> Area {
         if id == NO_ID {
-            return None;
+            return (None, None);
         }
-        let ((s, e), cell) = self.areas.get(id as usize)?;
-        Some(cell.get_or_init(|| {
-            self.text[*s as usize..*e as usize].split_once('\t').map_or((None, None), |(b, n)| {
-                let name = unescape(n);
-                (parse_bounds(b), (!name.is_empty()).then_some(name))
-            })
-        }))
+        let Ok(i) = self.areas.binary_search_by_key(&id, |&(k, _)| k) else {
+            return (None, None);
+        };
+        let (s, e) = self.areas[i].1;
+        parse_area_tail(&self.text[s as usize..e as usize])
     }
 }
 
@@ -422,8 +445,10 @@ pub(crate) fn epsg_method(code: u32) -> Option<&'static str> {
 }
 
 fn catalog() -> &'static Catalog {
-    static CATALOG: OnceLock<Catalog> = OnceLock::new();
-    CATALOG.get_or_init(|| parse(catalog_text()))
+    CATALOG.get().unwrap_or_else(|| {
+        crate::host::before_lock();
+        CATALOG.get_or_init(|| parse(catalog_text()))
+    })
 }
 
 /// A text of the catalog, whose backslashes, tabs, line feeds and carriage returns are escaped
@@ -485,12 +510,18 @@ fn parse(text: &'static str) -> Catalog {
                 name: (name_start as u32, name_end as u32),
             });
         } else if let Some(rest) = line.strip_prefix("U\t")
-            && let Some((_id, tail)) = rest.split_once('\t')
+            && let Some((id, tail)) = rest.split_once('\t')
             && tail.contains('\t')
         {
-            let start = line_start + (line.len() - tail.len());
-            areas.push(((start as u32, (start + tail.len()) as u32), OnceLock::new()));
+            let area_id = opt_u16(id);
+            if area_id != NO_ID {
+                let start = line_start + (line.len() - tail.len());
+                areas.push((area_id, (start as u32, (start + tail.len()) as u32)));
+            }
         }
+    }
+    if !areas.is_sorted_by_key(|&(id, _)| id) {
+        areas.sort_unstable_by_key(|&(id, _)| id);
     }
     if !records.is_sorted_by_key(|r| (r.authority, r.code)) {
         records.sort_unstable_by_key(|r| (r.authority, r.code));
@@ -606,19 +637,35 @@ impl Record {
     }
 
     fn entry(&self, c: &Catalog, sec: &Sections) -> CrsEntry {
-        let area = c.area(self.area);
-        CrsEntry {
-            authority: AUTHORITIES[self.authority as usize],
+        let row = ParsedC {
+            authority: self.authority,
             code: self.code,
-            name: unescape(&c.text[self.name.0 as usize..self.name.1 as usize]),
             kind: self.kind,
             deprecated: self.deprecated,
-            replaced_by: if self.deprecated && self.authority == 0 { crate::epsg_replacements(self.code).to_vec() } else { Vec::new() },
-            area_name: area.and_then(|(_, n)| n.clone()),
-            bounds: area.and_then(|(b, _)| *b),
-            projection_method: (self.method != NO_ID).then(|| sec.methods.get(self.method as usize).cloned()).flatten(),
-            celestial_body: (self.body != NO_ID).then(|| sec.bodies.get(self.body as usize).cloned()).flatten(),
-        }
+            area: self.area,
+            method: self.method,
+            body: self.body,
+            name: &c.text[self.name.0 as usize..self.name.1 as usize],
+        };
+        build_entry(&row, c.area(self.area), sec)
+    }
+}
+
+fn build_entry(row: &ParsedC<'_>, (bounds, area_name): Area, sec: &Sections) -> CrsEntry {
+    // Only deprecated EPSG CRSs carry replacement codes (verified by
+    // `current_epsg_entries_have_no_replacements`), so current entries skip loading `epsg::table()`.
+    let replaced_by = if row.deprecated && row.authority == 0 { crate::epsg_replacements(row.code).to_vec() } else { Vec::new() };
+    CrsEntry {
+        authority: AUTHORITIES[row.authority as usize],
+        code: row.code,
+        name: unescape(row.name),
+        kind: row.kind,
+        deprecated: row.deprecated,
+        replaced_by,
+        area_name,
+        bounds,
+        projection_method: (row.method != NO_ID).then(|| sec.methods.get(row.method as usize).cloned()).flatten(),
+        celestial_body: (row.body != NO_ID).then(|| sec.bodies.get(row.body as usize).cloned()).flatten(),
     }
 }
 
@@ -644,19 +691,7 @@ pub fn lookup_crs(authority: &str, code: u32) -> Option<CrsEntry> {
     if !authority_resolves(row.authority, row.code) {
         return None;
     }
-    let (bounds, area_name) = find_area_direct(sec, row.area);
-    Some(CrsEntry {
-        authority: AUTHORITIES[row.authority as usize],
-        code: row.code,
-        name: unescape(row.name),
-        kind: row.kind,
-        deprecated: row.deprecated,
-        replaced_by: if row.deprecated && row.authority == 0 { crate::epsg_replacements(row.code).to_vec() } else { Vec::new() },
-        area_name,
-        bounds,
-        projection_method: (row.method != NO_ID).then(|| sec.methods.get(row.method as usize).cloned()).flatten(),
-        celestial_body: (row.body != NO_ID).then(|| sec.bodies.get(row.body as usize).cloned()).flatten(),
-    })
+    Some(build_entry(&row, find_area_direct(sec, row.area), sec))
 }
 
 /// The CRSs of the registries terrio carries that a query selects, by authority (EPSG, ESRI,
@@ -866,12 +901,37 @@ mod tests {
         assert!(text.lines().any(|l| l == format!("#\tEPSG\t{EPSG_VERSION}\t2026-08-27")), "{}", &text[..300]);
     }
 
-    /// The embedded catalog text matches the compressed catalog byte for byte.
+    /// The embedded catalog text matches the decompressed compressed source byte for byte.
     #[test]
-    fn embedded_catalog_is_the_compressed_catalog() {
+    fn embedded_catalog_matches_compressed_source() {
         let text = catalog_text();
         assert!(text.len() > 500_000);
         assert_eq!(text, crate::epsg::decompress(DATA));
+    }
+
+    /// Raw `U` and `C` sections are strictly sorted and unique so direct binary searches find
+    /// every area and CRS without re-sorting.
+    #[test]
+    fn raw_catalog_sections_are_strictly_sorted_for_binary_search() {
+        let sec = sections();
+        let area_ids: Vec<u32> =
+            sec.u.lines().map(|l| l.strip_prefix("U\t").unwrap().split('\t').next().unwrap().parse::<u32>().unwrap()).collect();
+        assert!(!area_ids.is_empty());
+        assert!(area_ids.windows(2).all(|w| w[0] < w[1]), "U section ids must be strictly increasing");
+        let crs_keys: Vec<(u8, u32)> = sec.c.lines().map(|l| parse_c_line(l).map(|r| (r.authority, r.code)).unwrap()).collect();
+        assert!(!crs_keys.is_empty());
+        assert!(crs_keys.windows(2).all(|w| w[0] < w[1]), "C section keys must be strictly increasing");
+    }
+
+    /// `host::hold_for_fork` initializes both `SECTIONS` and `CATALOG` so a forked child never
+    /// inherits an in-progress `OnceLock` initializer.
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    #[test]
+    fn hold_for_fork_initializes_catalog_cells() {
+        let mut held = Vec::new();
+        crate::host::hold_for_fork(&mut held);
+        assert!(SECTIONS.get().is_some());
+        assert!(CATALOG.get().is_some());
     }
 
     /// Direct `lookup_crs` matches `list_crs` for every listed CRS across all authorities,
