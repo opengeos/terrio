@@ -6220,8 +6220,15 @@ test("hyperspectral SpectralCube opens, selects wavelengths, extracts profiles, 
   const cube = terrio.openHyperspectral(tif, "wyvern_dragonette-001_scene.tif");
   try {
     assert.equal(cube.sensor, "wyvern");
+    assert.ok(cube.shape instanceof Uint32Array);
     assert.deepEqual([...cube.shape], [23, 2, 2]);
     assert.equal(cube.wavelengthsNm.length, 23);
+    const picked = cube.selectBandIndices([0, 2]);
+    try {
+      assert.deepEqual([...picked.shape], [2, 2, 2]);
+    } finally {
+      picked.free();
+    }
     const sub = cube.selectWavelengths([500, 650], "nearest");
     try {
       assert.deepEqual([...sub.shape], [2, 2, 2]);
