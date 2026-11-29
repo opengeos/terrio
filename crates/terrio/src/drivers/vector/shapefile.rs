@@ -2,6 +2,7 @@
 //   GDAL v3.13.3:
 //     ogr/ogrgeometryfactory.cpp
 //     ogr/ogrsf_frmts/shape/ogrshapelayer.cpp
+//     ogr/ogrsf_frmts/shape/shptree.c
 //     apps/ogr2ogr_lib.cpp
 //     ogr/ogrsf_frmts/shape/shape2ogr.cpp
 //   GEOS newest:
@@ -65,9 +66,11 @@ pub(crate) fn sidecar(path: &Path, ext: &str) -> Option<PathBuf> {
 }
 
 /// Removes superseded spellings after creating all replacement files. `path` is the SHP path.
+/// Any existing `.qix` spatial index is also removed because terrio does not write one.
 pub(crate) fn remove_stale_components(path: &Path, has_prj: bool) -> Result<()> {
-    for ext in ["shp", "shx", "dbf", "cpg", "prj"] {
-        let keep = (ext != "prj" || has_prj).then(|| if ext == "shp" { path.to_path_buf() } else { path.with_extension(ext) });
+    for ext in ["shp", "shx", "dbf", "cpg", "prj", "qix"] {
+        let keep =
+            (ext != "qix" && (ext != "prj" || has_prj)).then(|| if ext == "shp" { path.to_path_buf() } else { path.with_extension(ext) });
         #[cfg(unix)]
         let identity = keep.as_ref().map(std::fs::metadata).transpose()?.map(|metadata| {
             use std::os::unix::fs::MetadataExt;
@@ -334,6 +337,443 @@ pub fn read_range(path: &str, skip: usize, max: Option<usize>, options: &Shapefi
         };
         layer.push(Feature { fid: fid as u64, geometry, attributes });
     }
+    apply_prj(&mut layer, prj.as_deref());
+    Ok(layer)
+}
+
+/// Fast bounding-box check on the first up-to-36 bytes of a `.shp` record's content (after its
+/// 8-byte record header). Returns `false` only when the record is provably null/unsupported or
+/// its stored bounding box / point coordinate cannot intersect `rect` (normalized via
+/// [`super::corners_extent`]). Returns `true` when it overlaps or needs full decoding.
+pub(crate) fn shape_head_may_intersect(head: &[u8], (x0, y0, x1, y1): (f64, f64, f64, f64)) -> bool {
+    if x0 > x1 || y0 > y1 {
+        return false;
+    }
+    let Some(st_bytes) = head.get(0..4) else {
+        return false;
+    };
+    let st = i32::from_le_bytes([st_bytes[0], st_bytes[1], st_bytes[2], st_bytes[3]]);
+    if st == NULL_SHAPE || st == 31 {
+        return false;
+    }
+    let f64_at = |o: usize| head.get(o..o + 8).map(|b| f64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
+    if st % 10 == 1 {
+        let (Some(x), Some(y)) = (f64_at(4), f64_at(12)) else {
+            return false;
+        };
+        return x >= x0 && x <= x1 && y >= y0 && y <= y1;
+    }
+    if !matches!(st % 10, 3 | 5 | 8) {
+        return false;
+    }
+    let (Some(rmin_x), Some(rmin_y), Some(rmax_x), Some(rmax_y)) = (f64_at(4), f64_at(12), f64_at(20), f64_at(28)) else {
+        return false;
+    };
+    if rmin_x.is_nan() || rmin_y.is_nan() || rmax_x.is_nan() || rmax_y.is_nan() || rmin_x > rmax_x || rmin_y > rmax_y {
+        return true;
+    }
+    rmax_x >= x0 && rmin_x <= x1 && rmax_y >= y0 && rmin_y <= y1
+}
+
+/// Whether a decoded geometry's bounding box intersects `rect` (normalized via
+/// [`super::corners_extent`]).
+pub(crate) fn geometry_intersects(geometry: &Geometry, (x0, y0, x1, y1): (f64, f64, f64, f64)) -> bool {
+    geometry.bbox().is_some_and(|b| b.max_x >= x0 && b.min_x <= x1 && b.max_y >= y0 && b.min_y <= y1)
+}
+
+/// Searches a Shapelib / GDAL `.qix` quadtree spatial index (`SQT`) for 0-based shape indices
+/// whose containing node overlaps `rect = (min_x, min_y, max_x, max_y)` (already normalized via
+/// [`super::corners_extent`]). Reads only the 16-byte header and the nodes along overlapping
+/// branches, seeking past non-overlapping subtrees.
+///
+/// Returns `Ok(None)` when the `.qix` file is malformed, truncated, or disagrees with `shx_count`,
+/// so the caller can fall back to an unindexed `.shp` scan.
+///
+/// Reference: GDAL 3.13.3 (`ogr/ogrsf_frmts/shape/shptree.c`).
+pub(crate) fn qix_candidates(
+    qix: &mut (impl std::io::Read + std::io::Seek),
+    qix_len: u64,
+    rect: (f64, f64, f64, f64),
+    shx_count: usize,
+) -> Result<Option<Vec<usize>>> {
+    use std::io::SeekFrom;
+    const MAX_DEPTH: usize = 64;
+    const MAX_SUBNODES: i32 = 16;
+
+    if rect.0 > rect.2 || rect.1 > rect.3 {
+        return Ok(Some(Vec::new()));
+    }
+    if qix_len < 16 {
+        return Ok(None);
+    }
+    let read_exact_opt = |r: &mut dyn std::io::Read, buf: &mut [u8]| -> Result<bool> {
+        match r.read_exact(buf) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    };
+    qix.seek(SeekFrom::Start(0))?;
+    let mut head = [0u8; 16];
+    if !read_exact_opt(qix, &mut head)? || &head[0..3] != b"SQT" {
+        return Ok(None);
+    }
+    let le = match head[3] {
+        1 => true,
+        2 => false,
+        _ => return Ok(None),
+    };
+    let read_i32 = |b: &[u8]| {
+        let arr: [u8; 4] = [b[0], b[1], b[2], b[3]];
+        if le { i32::from_le_bytes(arr) } else { i32::from_be_bytes(arr) }
+    };
+    let read_u32 = |b: &[u8]| {
+        let arr: [u8; 4] = [b[0], b[1], b[2], b[3]];
+        if le { u32::from_le_bytes(arr) } else { u32::from_be_bytes(arr) }
+    };
+    let read_f64 = |b: &[u8]| {
+        let arr: [u8; 8] = b.try_into().unwrap_or([0; 8]);
+        if le { f64::from_le_bytes(arr) } else { f64::from_be_bytes(arr) }
+    };
+    let total_shapes = read_u32(&head[8..12]) as usize;
+    if total_shapes != shx_count && !(total_shapes == 0 && qix_len > 60) {
+        return Ok(None);
+    }
+    if qix_len == 16 {
+        return Ok((shx_count == 0).then(Vec::new));
+    }
+
+    let max_ids = (shx_count.saturating_mul(4)).min((qix_len / 4) as usize);
+    let mut ids = Vec::new();
+    let mut raw_ids = Vec::new();
+    // Each stack frame is `(remaining_children, subtree_end_limit, exact_end)`.
+    let mut stack: Vec<(u32, u64, bool)> = vec![(1, qix_len, false)];
+    let mut pos = 16u64;
+    let mut cur_pos = 16u64;
+
+    while let Some(&mut (ref mut rem, limit, exact)) = stack.last_mut() {
+        if *rem == 0 {
+            let expected = limit;
+            let must_match = exact;
+            stack.pop();
+            if must_match && pos != expected {
+                return Ok(None);
+            }
+            continue;
+        }
+        *rem -= 1;
+        if stack.len() > MAX_DEPTH || pos.checked_add(44).is_none_or(|p| p > limit) {
+            return Ok(None);
+        }
+        if cur_pos != pos {
+            qix.seek(SeekFrom::Start(pos))?;
+            cur_pos = pos;
+        }
+        let mut node = [0u8; 40];
+        if !read_exact_opt(qix, &mut node)? {
+            return Ok(None);
+        }
+        cur_pos += 40;
+        let offset = read_i32(&node[0..4]);
+        let num_shapes = read_i32(&node[36..40]);
+        if offset < 0 || num_shapes < 0 {
+            return Ok(None);
+        }
+        let Some(ids_bytes) = (num_shapes as u64).checked_mul(4) else {
+            return Ok(None);
+        };
+        let Some(end) = pos.checked_add(44).and_then(|p| p.checked_add(ids_bytes)) else {
+            return Ok(None);
+        };
+        let Some(subtree_end) = end.checked_add(offset as u64) else {
+            return Ok(None);
+        };
+        if subtree_end > limit {
+            return Ok(None);
+        }
+
+        let (x0, y0, x1, y1) = (read_f64(&node[4..12]), read_f64(&node[12..20]), read_f64(&node[20..28]), read_f64(&node[28..36]));
+        let has_nan = x0.is_nan() || y0.is_nan() || x1.is_nan() || y1.is_nan();
+        if !has_nan && (x0 > rect.2 || x1 < rect.0 || y0 > rect.3 || y1 < rect.1) {
+            pos = subtree_end;
+            continue;
+        }
+
+        let count = num_shapes as usize;
+        if ids.len().checked_add(count).is_none_or(|n| n > max_ids) {
+            return Ok(None);
+        }
+        let read_len = ids_bytes as usize + 4;
+        raw_ids.resize(read_len, 0);
+        if !read_exact_opt(qix, &mut raw_ids)? {
+            return Ok(None);
+        }
+        cur_pos += read_len as u64;
+        for chunk in raw_ids[..ids_bytes as usize].as_chunks::<4>().0 {
+            let id = read_i32(chunk);
+            if id < 0 || (id as usize) >= shx_count {
+                return Ok(None);
+            }
+            ids.push(id as usize);
+        }
+        let num_subnodes = read_i32(&raw_ids[ids_bytes as usize..]);
+        if !(0..=MAX_SUBNODES).contains(&num_subnodes) {
+            return Ok(None);
+        }
+        pos = end;
+        if num_subnodes == 0 {
+            if offset != 0 {
+                return Ok(None);
+            }
+        } else {
+            stack.push((num_subnodes as u32, subtree_end, true));
+        }
+    }
+
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(Some(ids))
+}
+
+/// Opens a shapefile's `.shx` and `.qix` sidecars to search for candidate 0-based shape indices
+/// overlapping `rect` (already normalized via [`super::corners_extent`]). Returns
+/// `Some((shx_file, candidates))` when both sidecars are valid; `None` otherwise.
+pub(crate) fn open_qix_candidates(base: &Path, rect: (f64, f64, f64, f64)) -> Result<Option<(std::fs::File, Vec<usize>)>> {
+    use std::io::Read;
+    let (Some(shx_path), Some(qix_path)) = (sidecar(base, "shx"), sidecar(base, "qix")) else {
+        return Ok(None);
+    };
+    let mut shx = std::fs::File::open(shx_path)?;
+    let shx_len = shx.metadata()?.len();
+    if shx_len < 100 || (shx_len - 100) % 8 != 0 {
+        return Ok(None);
+    }
+    let mut shx_magic = [0u8; 4];
+    shx.read_exact(&mut shx_magic)?;
+    if u32::from_be_bytes(shx_magic) != 9994 {
+        return Ok(None);
+    }
+    let Some(shx_count) = usize::try_from((shx_len - 100) / 8).ok() else {
+        return Ok(None);
+    };
+    let mut qix = std::fs::File::open(qix_path)?;
+    let qix_len = qix.metadata()?.len();
+    match qix_candidates(&mut qix, qix_len, rect, shx_count)? {
+        Some(ids) => Ok(Some((shx, ids))),
+        None => Ok(None),
+    }
+}
+
+/// Reads and decodes a single `.shp` record via `.shx` when its bounding box intersects `rect`,
+/// returning `Ok(None)` when the slot is out of bounds, null, or outside `rect`.
+pub(crate) fn read_indexed_shape_if_intersects(
+    shx: &mut std::fs::File,
+    shp: &mut std::fs::File,
+    shp_len: u64,
+    fid: usize,
+    rect: (f64, f64, f64, f64),
+    method: OrganizePolygons,
+    content: &mut Vec<u8>,
+) -> Result<Option<Geometry>> {
+    use std::io::{Read, Seek, SeekFrom};
+    shx.seek(SeekFrom::Start(100 + 8 * fid as u64))?;
+    let mut entry = [0u8; 8];
+    shx.read_exact(&mut entry)?;
+    let shp_off = 2 * u64::from(u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]));
+    if shp_off < 100 || shp_off + 8 > shp_len {
+        return Ok(None);
+    }
+    // Read the 4-byte record content length and up to 36 bytes of record content in one call.
+    shp.seek(SeekFrom::Start(shp_off + 4))?;
+    let probe_len = 40.min((shp_len - shp_off - 4) as usize);
+    let mut probe = [0u8; 40];
+    shp.read_exact(&mut probe[..probe_len])?;
+    let rec_len = usize::try_from((2 * u64::from(u32::from_be_bytes([probe[0], probe[1], probe[2], probe[3]]))).min(shp_len - shp_off - 8))
+        .map_err(|_| Error::ResourceLimit("cannot allocate a .shp record".into()))?;
+    let head_len = rec_len.min(probe_len - 4);
+    if !shape_head_may_intersect(&probe[4..4 + head_len], rect) {
+        return Ok(None);
+    }
+    let rec_slice = if rec_len <= head_len {
+        &probe[4..4 + rec_len]
+    } else {
+        content.clear();
+        content.try_reserve_exact(rec_len).map_err(|_| Error::ResourceLimit("cannot allocate a .shp record".into()))?;
+        content.extend_from_slice(&probe[4..4 + head_len]);
+        content.resize(rec_len, 0);
+        shp.read_exact(&mut content[head_len..])?;
+        content.as_slice()
+    };
+    Ok(parse_shape(rec_slice, method).filter(|g| geometry_intersects(g, rect)))
+}
+
+/// Scans a buffered `.shp` stream from `*pos` (at record `*fid`) for the next record whose
+/// bounding box intersects `rect`, skipping non-overlapping record payloads without decoding.
+/// Returns `Ok(Some((fid, geometry)))` for the next match or `Ok(None)` at EOF.
+pub(crate) fn scan_next_shape_if_intersects(
+    shp: &mut std::io::BufReader<std::fs::File>,
+    shp_len: u64,
+    pos: &mut u64,
+    fid: &mut usize,
+    rect: (f64, f64, f64, f64),
+    method: OrganizePolygons,
+    content: &mut Vec<u8>,
+) -> Result<Option<(usize, Geometry)>> {
+    use std::io::Read;
+    while *pos + 8 <= shp_len {
+        let mut rec_head = [0u8; 8];
+        shp.read_exact(&mut rec_head)?;
+        let words = u32::from_be_bytes([rec_head[4], rec_head[5], rec_head[6], rec_head[7]]);
+        let rec_len_u64 = (2 * u64::from(words)).min(shp_len - *pos - 8);
+        let rec_len = usize::try_from(rec_len_u64).map_err(|_| Error::ResourceLimit("cannot allocate a .shp record".into()))?;
+        let head_len = rec_len.min(36);
+        let mut probe = [0u8; 36];
+        shp.read_exact(&mut probe[..head_len])?;
+        let next_pos = *pos + 8 + rec_len_u64;
+        let slot = *fid;
+        *fid += 1;
+        *pos = next_pos;
+        if !shape_head_may_intersect(&probe[..head_len], rect) {
+            if rec_len > head_len {
+                shp.seek_relative((rec_len - head_len) as i64)?;
+            }
+            continue;
+        }
+        let rec_slice = if rec_len <= head_len {
+            &probe[..rec_len]
+        } else {
+            content.clear();
+            content.try_reserve_exact(rec_len).map_err(|_| Error::ResourceLimit("cannot allocate a .shp record".into()))?;
+            content.extend_from_slice(&probe[..head_len]);
+            content.resize(rec_len, 0);
+            shp.read_exact(&mut content[head_len..])?;
+            content.as_slice()
+        };
+        if let Some(geometry) = parse_shape(rec_slice, method).filter(|g| geometry_intersects(g, rect)) {
+            return Ok(Some((slot, geometry)));
+        }
+    }
+    Ok(None)
+}
+
+/// Reads a single `.dbf` slot at `fid` from an unbuffered file. Returns `Ok(None)` when the slot
+/// is marked deleted (`*`), or `Ok(Some(attributes))` when live (filling nulls past `dbf_total`).
+pub(crate) fn read_dbf_slot(
+    dbf: Option<&mut (std::fs::File, DbfLayout, usize)>,
+    fid: usize,
+    fields: usize,
+    record: &mut Vec<u8>,
+) -> Result<Option<Vec<FieldValue>>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Some((f, layout, _)) = dbf.filter(|(_, _, total)| fid < *total) else {
+        return Ok(Some(vec![FieldValue::Null; fields]));
+    };
+    if record.len() != layout.record_len {
+        record.try_reserve_exact(layout.record_len).map_err(|_| Error::ResourceLimit("cannot allocate a .dbf record".into()))?;
+        record.resize(layout.record_len, 0);
+    }
+    f.seek(SeekFrom::Start(layout.header_len as u64 + fid as u64 * layout.record_len as u64))?;
+    f.read_exact(record)?;
+    if record.first() == Some(&b'*') {
+        return Ok(None);
+    }
+    Ok(Some(layout.record(record)))
+}
+
+/// Opens a shapefile's `.dbf` sidecar for random-access slot reads, returning its layout and
+/// record count (bounded by actual file size).
+pub(crate) fn open_dbf_random(base: &Path, cpg: Option<&str>) -> Result<Option<(std::fs::File, DbfLayout, usize)>> {
+    use std::io::Read;
+    let Some(p) = sidecar(base, "dbf") else {
+        return Ok(None);
+    };
+    let mut f = std::fs::File::open(p)?;
+    let len = f.metadata()?.len();
+    let mut first = [0u8; 32];
+    f.read_exact(&mut first).map_err(|_| Error::InvalidData("truncated .dbf file".into()))?;
+    let header_len = dbf_header_len(&first)?;
+    let mut header = first.to_vec();
+    header.resize(header_len.max(32).min(len as usize), 0);
+    f.read_exact(&mut header[32..]).map_err(|_| Error::InvalidData("truncated .dbf file".into()))?;
+    let layout = dbf_layout(&header, cpg)?;
+    let held = (len as usize).saturating_sub(layout.header_len) / layout.record_len.max(1);
+    let total = if layout.record_len == 0 { 0 } else { layout.count.min(held) };
+    Ok(Some((f, layout, total)))
+}
+
+/// Reads the live features of a shapefile whose bounding box intersects `bbox`, honoring `skip`
+/// and `max` over matching live features. Uses the `.qix` quadtree spatial index and `.shx` when
+/// both are present and valid; otherwise scans `.shp` record bounding boxes without decoding
+/// non-overlapping geometries or reading their `.dbf` rows.
+pub fn read_filtered(path: &str, bbox: (f64, f64, f64, f64), skip: usize, max: Option<usize>, options: &ShapefileOptions) -> Result<Layer> {
+    use std::io::Read;
+    let rect = super::corners_extent(bbox);
+    let method = options.method();
+    let not_a_shapefile = || Error::InvalidData(format!("'{path}' is not a shapefile"));
+    let base = Path::new(path);
+    let name = base.file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
+
+    let mut shp_file = std::fs::File::open(path)?;
+    let shp_len = shp_file.metadata()?.len();
+    let mut head = [0u8; 100];
+    shp_file.read_exact(&mut head).map_err(|_| not_a_shapefile())?;
+    let mut layer = header_layer(&head, name).map_err(|_| not_a_shapefile())?;
+
+    let prj = sidecar(base, "prj").as_deref().and_then(read_prj);
+    if prj.is_some() {
+        crate::crs::prefetch();
+    }
+    let cpg = sidecar(base, "cpg").and_then(|p| std::fs::read_to_string(p).ok());
+    let mut dbf = open_dbf_random(base, cpg.as_deref())?;
+    if let Some((_, l, _)) = &dbf {
+        for f in &l.fields {
+            layer.add_field(f.clone());
+        }
+    }
+    let fields = layer.schema.len();
+    let mut content = Vec::new();
+    let mut record = Vec::new();
+    let mut skipped = 0usize;
+
+    if max != Some(0) && rect.0 <= rect.2 && rect.1 <= rect.3 {
+        if let Some((mut shx, candidates)) = open_qix_candidates(base, rect)? {
+            for fid in candidates {
+                if max.is_some_and(|m| layer.features.len() >= m) {
+                    break;
+                }
+                let Some(geometry) = read_indexed_shape_if_intersects(&mut shx, &mut shp_file, shp_len, fid, rect, method, &mut content)?
+                else {
+                    continue;
+                };
+                let Some(attributes) = read_dbf_slot(dbf.as_mut(), fid, fields, &mut record)? else {
+                    continue;
+                };
+                if skipped < skip {
+                    skipped += 1;
+                    continue;
+                }
+                layer.push(Feature { fid: fid as u64, geometry: Some(geometry), attributes });
+            }
+        } else {
+            let mut shp = std::io::BufReader::with_capacity(1 << 20, shp_file);
+            let mut pos = 100u64;
+            let mut fid = 0usize;
+            while max.is_none_or(|m| layer.features.len() < m)
+                && let Some((slot, geometry)) =
+                    scan_next_shape_if_intersects(&mut shp, shp_len, &mut pos, &mut fid, rect, method, &mut content)?
+            {
+                let Some(attributes) = read_dbf_slot(dbf.as_mut(), slot, fields, &mut record)? else {
+                    continue;
+                };
+                if skipped < skip {
+                    skipped += 1;
+                    continue;
+                }
+                layer.push(Feature { fid: slot as u64, geometry: Some(geometry), attributes });
+            }
+        }
+    }
+
     apply_prj(&mut layer, prj.as_deref());
     Ok(layer)
 }
@@ -2247,5 +2687,278 @@ mod tests {
         for (skip, max) in [(3, Some(4)), (49, Some(1)), (10, None)] {
             check(skip, max);
         }
+    }
+
+    struct QixNode {
+        bounds: [f64; 4],
+        ids: Vec<i32>,
+        children: Vec<QixNode>,
+    }
+
+    fn encode_qix_node(node: &QixNode, le: bool) -> Vec<u8> {
+        let push_i32 = |buf: &mut Vec<u8>, v: i32| {
+            buf.extend_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+        };
+        let push_f64 = |buf: &mut Vec<u8>, v: f64| {
+            buf.extend_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+        };
+        let mut child_bytes = Vec::new();
+        for child in &node.children {
+            child_bytes.extend_from_slice(&encode_qix_node(child, le));
+        }
+        let mut out = Vec::with_capacity(44 + 4 * node.ids.len() + child_bytes.len());
+        push_i32(&mut out, child_bytes.len() as i32);
+        for b in node.bounds {
+            push_f64(&mut out, b);
+        }
+        push_i32(&mut out, node.ids.len() as i32);
+        for &id in &node.ids {
+            push_i32(&mut out, id);
+        }
+        push_i32(&mut out, node.children.len() as i32);
+        out.extend_from_slice(&child_bytes);
+        out
+    }
+
+    fn encode_qix(root: &QixNode, total_shapes: u32, max_depth: u32, le: bool) -> Vec<u8> {
+        let mut out = vec![b'S', b'Q', b'T', if le { 1 } else { 2 }, 1, 0, 0, 0];
+        let push_u32 = |buf: &mut Vec<u8>, v: u32| {
+            buf.extend_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+        };
+        push_u32(&mut out, total_shapes);
+        push_u32(&mut out, max_depth);
+        out.extend_from_slice(&encode_qix_node(root, le));
+        out
+    }
+
+    struct CountingCursor {
+        inner: std::io::Cursor<Vec<u8>>,
+        bytes_read: usize,
+    }
+
+    impl std::io::Read for CountingCursor {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    impl std::io::Seek for CountingCursor {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn qix_search_skips_non_overlapping_subtrees_in_both_byte_orders() {
+        // 4 quadrant leaves with 100 shape IDs each (plus nested children in off-target quadrants).
+        let big_leaf = |bounds, start: i32| QixNode { bounds, ids: (start..start + 100).collect(), children: Vec::new() };
+        let off_branch =
+            |bounds, start: i32| QixNode { bounds, ids: (start..start + 20).collect(), children: vec![big_leaf(bounds, start + 20)] };
+        let root = QixNode {
+            bounds: [0.0, 0.0, 100.0, 100.0],
+            ids: vec![5, 2],
+            children: vec![
+                off_branch([0.0, 0.0, 49.0, 49.0], 10),
+                off_branch([51.0, 0.0, 100.0, 49.0], 130),
+                QixNode { bounds: [0.0, 51.0, 49.0, 100.0], ids: vec![250, 2, 251], children: vec![] },
+                off_branch([51.0, 51.0, 100.0, 100.0], 260),
+            ],
+        };
+        for le in [true, false] {
+            let bytes = encode_qix(&root, 400, 3, le);
+            let len = bytes.len() as u64;
+            let mut reader = CountingCursor { inner: std::io::Cursor::new(bytes), bytes_read: 0 };
+            let ids = qix_candidates(&mut reader, len, (10.0, 60.0, 20.0, 70.0), 400).unwrap().unwrap();
+            assert_eq!(ids, vec![2, 5, 250, 251], "le={le}");
+            // Non-overlapping subtrees (each ~500+ bytes) must be skipped by seeking, not read.
+            assert!(reader.bytes_read < (len as usize) / 4, "le={le}: read {} of {} bytes", reader.bytes_read, len);
+            // An empty/NaN normalized rectangle returns empty immediately without reading nodes.
+            let empty = qix_candidates(&mut reader, len, (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY), 400)
+                .unwrap()
+                .unwrap();
+            assert!(empty.is_empty());
+        }
+    }
+
+    #[test]
+    fn qix_malformed_or_stale_falls_back_to_none() {
+        let valid_root = QixNode { bounds: [0.0, 0.0, 10.0, 10.0], ids: vec![0, 1, 2], children: Vec::new() };
+        let valid = encode_qix(&valid_root, 3, 1, true);
+        let run = |bytes: Vec<u8>, shx_count: usize| {
+            let len = bytes.len() as u64;
+            let mut c = std::io::Cursor::new(bytes);
+            qix_candidates(&mut c, len, (0.0, 0.0, 10.0, 10.0), shx_count).unwrap()
+        };
+
+        // Bad magic
+        let mut bad_magic = valid.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(run(bad_magic, 3), None);
+
+        // Bad byte order
+        let mut bad_order = valid.clone();
+        bad_order[3] = 3;
+        assert_eq!(run(bad_order, 3), None);
+
+        // Truncated header / truncated node
+        assert_eq!(run(valid[..10].to_vec(), 3), None);
+        assert_eq!(run(valid[..valid.len() - 4].to_vec(), 3), None);
+
+        // Stale total_shapes mismatch
+        assert_eq!(run(valid.clone(), 4), None);
+
+        // Stale empty .qix (total_shapes=0, 60-byte empty root) for a non-empty shapefile
+        let empty_root = QixNode { bounds: [0.0, 0.0, 0.0, 0.0], ids: vec![], children: Vec::new() };
+        let empty_qix = encode_qix(&empty_root, 0, 0, true);
+        assert_eq!(run(empty_qix.clone(), 0), Some(vec![]));
+        assert_eq!(run(empty_qix, 5), None);
+
+        // Leaf node with non-zero subtree offset
+        let mut bad_leaf_offset = valid.clone();
+        bad_leaf_offset[16..20].copy_from_slice(&4i32.to_le_bytes());
+        assert_eq!(run(bad_leaf_offset, 3), None);
+
+        // Shape ID out of shx_count range
+        let oob_root = QixNode { bounds: [0.0, 0.0, 10.0, 10.0], ids: vec![0, 99], children: Vec::new() };
+        assert_eq!(run(encode_qix(&oob_root, 3, 1, true), 3), None);
+
+        // Excessive nesting depth (> 64)
+        let mut deep = QixNode { bounds: [0.0, 0.0, 10.0, 10.0], ids: vec![0], children: Vec::new() };
+        for _ in 0..70 {
+            deep = QixNode { bounds: [0.0, 0.0, 10.0, 10.0], ids: vec![], children: vec![deep] };
+        }
+        assert_eq!(run(encode_qix(&deep, 1, 70, true), 1), None);
+    }
+
+    #[test]
+    fn filtered_reads_match_unfiltered_with_and_without_qix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("polys.shp");
+        let path_str = path.to_str().unwrap();
+
+        let mut l = Layer::new("polys");
+        l.add_field(FieldDef::new("id", FieldType::Integer));
+        l.add_field(FieldDef::new("tag", FieldType::Text));
+        // 20 polygons on a 5x4 grid, with a null geometry at index 6 and a deleted DBF slot at index 7.
+        for i in 0..20usize {
+            let x = (i % 5) as f64 * 10.0;
+            let y = (i / 5) as f64 * 10.0;
+            let geom = (i != 6).then(|| Geometry::Polygon {
+                exterior: Ring::new(vec![Coord::xy(x, y), Coord::xy(x + 4.0, y), Coord::xy(x + 4.0, y + 4.0), Coord::xy(x, y + 4.0)]),
+                interiors: Vec::new(),
+            });
+            l.push(Feature {
+                fid: i as u64,
+                geometry: geom,
+                attributes: vec![FieldValue::Integer(i as i64), FieldValue::Text(format!("p{i}"))],
+            });
+        }
+        write(&l, path_str).unwrap();
+
+        // Mark slot 7 deleted in the DBF ('*').
+        let dbf_path = dir.path().join("polys.dbf");
+        let mut dbf_bytes = std::fs::read(&dbf_path).unwrap();
+        let header_len = u16::from_le_bytes([dbf_bytes[8], dbf_bytes[9]]) as usize;
+        let record_len = u16::from_le_bytes([dbf_bytes[10], dbf_bytes[11]]) as usize;
+        dbf_bytes[header_len + 7 * record_len] = b'*';
+        std::fs::write(&dbf_path, dbf_bytes).unwrap();
+
+        let whole = read(path_str, &ShapefileOptions::default()).unwrap();
+        let qix_root = QixNode {
+            bounds: [0.0, 0.0, 44.0, 34.0],
+            ids: vec![6], // null geometry stored at root
+            children: vec![
+                QixNode { bounds: [0.0, 0.0, 24.0, 14.0], ids: vec![0, 1, 2, 5, 7], children: vec![] },
+                QixNode { bounds: [20.0, 0.0, 44.0, 14.0], ids: vec![3, 4, 8, 9], children: vec![] },
+                QixNode { bounds: [0.0, 20.0, 24.0, 34.0], ids: vec![10, 11, 12, 15, 16, 17], children: vec![] },
+                QixNode { bounds: [20.0, 20.0, 44.0, 34.0], ids: vec![13, 14, 18, 19], children: vec![] },
+            ],
+        };
+
+        let check_all = |label: &str| {
+            let boxes = [
+                (9.0, 9.0, 31.0, 21.0),
+                (31.0, 21.0, 9.0, 9.0),       // inverted corners
+                (100.0, 100.0, 110.0, 110.0), // no hits
+                (f64::NAN, 0.0, 50.0, 50.0),  // NaN -> empty
+            ];
+            for bbox in boxes {
+                let rect = crate::drivers::vector::corners_extent(bbox);
+                let expected: Vec<_> =
+                    whole.features.iter().filter(|f| f.geometry.as_ref().is_some_and(|g| geometry_intersects(g, rect))).cloned().collect();
+                for (skip, max) in [(0, None), (0, Some(0)), (1, Some(2)), (2, None), (99, Some(5))] {
+                    let start = skip.min(expected.len());
+                    let end = max.map_or(expected.len(), |m| (start + m).min(expected.len()));
+                    let want = &expected[start..end];
+                    let key = |f: &Feature| (f.fid, f.geometry.clone(), f.attributes.clone());
+                    let want_keys: Vec<_> = want.iter().map(key).collect();
+
+                    let opts = crate::VectorOpenOptions {
+                        spatial_filter: Some(bbox),
+                        skip_features: skip,
+                        max_features: max,
+                        ..Default::default()
+                    };
+                    let eager = crate::open_vector(path_str, &opts).unwrap().layers.remove(0);
+                    assert_eq!(eager.features.iter().map(key).collect::<Vec<_>>(), want_keys, "{label} eager {bbox:?} {skip}/{max:?}");
+
+                    let streamed = crate::stream::open_layers(path_str, &opts, 2).unwrap().remove(0).read_all().unwrap();
+                    assert_eq!(streamed.features.iter().map(key).collect::<Vec<_>>(), want_keys, "{label} stream {bbox:?} {skip}/{max:?}");
+                }
+            }
+        };
+
+        // 1. Unindexed scan (no .qix)
+        check_all("unindexed");
+
+        // 2. Little-endian .qix
+        let qix_path = dir.path().join("polys.qix");
+        std::fs::write(&qix_path, encode_qix(&qix_root, 20, 2, true)).unwrap();
+        check_all("qix-le");
+
+        // 3. Big-endian .qix
+        std::fs::write(&qix_path, encode_qix(&qix_root, 20, 2, false)).unwrap();
+        check_all("qix-be");
+
+        // 4. Corrupt .qix falls back to unindexed scan
+        std::fs::write(&qix_path, b"not a qix").unwrap();
+        check_all("corrupt-qix");
+
+        // 5. Overwriting removes the stale .qix sidecar
+        write(&l, path_str).unwrap();
+        assert!(!qix_path.exists(), "overwrite must remove stale .qix");
+    }
+
+    #[test]
+    fn unindexed_scan_falls_back_to_geometry_when_record_bbox_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad_bbox.shp");
+        let path_str = path.to_str().unwrap();
+
+        let mut l = Layer::new("bad_bbox");
+        l.push(Feature {
+            fid: 0,
+            geometry: Some(Geometry::Polygon {
+                exterior: Ring::new(vec![Coord::xy(5.0, 5.0), Coord::xy(6.0, 5.0), Coord::xy(6.0, 6.0), Coord::xy(5.0, 6.0)]),
+                interiors: Vec::new(),
+            }),
+            attributes: Vec::new(),
+        });
+        write(&l, path_str).unwrap();
+
+        // Corrupt the stored record bounding box (bytes 112..144) to NaN, then to inverted bounds.
+        let mut shp = std::fs::read(&path).unwrap();
+        shp[112..120].copy_from_slice(&f64::NAN.to_le_bytes());
+        std::fs::write(&path, &shp).unwrap();
+        let got = read_filtered(path_str, (4.5, 4.5, 6.5, 6.5), 0, None, &ShapefileOptions::default()).unwrap();
+        assert_eq!(got.features.len(), 1);
+
+        shp[112..120].copy_from_slice(&100.0f64.to_le_bytes()); // min_x > max_x
+        shp[128..136].copy_from_slice(&0.0f64.to_le_bytes());
+        std::fs::write(&path, &shp).unwrap();
+        let got = read_filtered(path_str, (4.5, 4.5, 6.5, 6.5), 0, None, &ShapefileOptions::default()).unwrap();
+        assert_eq!(got.features.len(), 1);
     }
 }

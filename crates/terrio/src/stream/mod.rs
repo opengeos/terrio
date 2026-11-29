@@ -468,7 +468,7 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
             let s = csv::CsvStream::open(path, &options.csv)?;
             (s.layer.clone(), Box::new(CsvSource { s, batch }))
         }
-        VectorDriver::Shapefile => open_shapefile(path, options)?,
+        VectorDriver::Shapefile => open_shapefile(path, options, batch)?,
         #[cfg(feature = "flatgeobuf")]
         VectorDriver::FlatGeobuf => open_fgb(path, batch, options.spatial_filter)?,
         #[cfg(feature = "parquet")]
@@ -742,15 +742,120 @@ impl FeatureSource for ShpSource {
     }
 }
 
-fn open_shapefile(path: &str, options: &crate::VectorOpenOptions) -> Result<(Layer, Box<dyn FeatureSource>)> {
+enum ShpFilteredMode {
+    Empty,
+    Indexed { shp: File, shp_len: u64, shx: File, candidates: std::vec::IntoIter<usize> },
+    Scan { shp: BufReader<File>, shp_len: u64, pos: u64, fid: usize },
+}
+
+struct ShpFilteredSource {
+    mode: ShpFilteredMode,
+    dbf: Option<(File, shapefile::DbfLayout, usize)>,
+    fields: usize,
+    rect: (f64, f64, f64, f64),
+    organize: shapefile::OrganizePolygons,
+    batch: usize,
+    batch_bytes: usize,
+    content: Vec<u8>,
+    record: Vec<u8>,
+}
+
+impl FeatureSource for ShpFilteredSource {
+    fn set_batch_bytes(&mut self, bytes: usize) {
+        self.batch_bytes = bytes;
+    }
+
+    fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        while out.len() < self.batch && bytes < self.batch_bytes {
+            let next = match &mut self.mode {
+                ShpFilteredMode::Empty => None,
+                ShpFilteredMode::Indexed { shp, shp_len, shx, candidates } => {
+                    let mut found = None;
+                    for fid in candidates.by_ref() {
+                        if let Some(geometry) = shapefile::read_indexed_shape_if_intersects(
+                            shx,
+                            shp,
+                            *shp_len,
+                            fid,
+                            self.rect,
+                            self.organize,
+                            &mut self.content,
+                        )? {
+                            found = Some((fid, geometry));
+                            break;
+                        }
+                    }
+                    found
+                }
+                ShpFilteredMode::Scan { shp, shp_len, pos, fid } => {
+                    shapefile::scan_next_shape_if_intersects(shp, *shp_len, pos, fid, self.rect, self.organize, &mut self.content)?
+                }
+            };
+            let Some((slot, geometry)) = next else {
+                break;
+            };
+            let Some(attributes) = shapefile::read_dbf_slot(self.dbf.as_mut(), slot, self.fields, &mut self.record)? else {
+                continue;
+            };
+            let feature = Feature { fid: slot as u64, geometry: Some(geometry), attributes };
+            bytes += feature_size(&feature);
+            out.push(feature);
+        }
+        Ok((!out.is_empty()).then_some(out))
+    }
+}
+
+fn open_shapefile(path: &str, options: &crate::VectorOpenOptions, batch: usize) -> Result<(Layer, Box<dyn FeatureSource>)> {
     let base = std::path::Path::new(path);
     let sidecar = |ext: &str| shapefile::sidecar(base, ext);
     let name = base.file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
-    let mut shp = BufReader::with_capacity(1 << 20, File::open(path)?);
+    let mut shp_file = File::open(path)?;
+    let shp_len = shp_file.metadata()?.len();
     let mut head = [0u8; 100];
-    let n = read_full(&mut shp, &mut head)?;
+    let n = read_full(&mut shp_file, &mut head)?;
     let mut layer = shapefile::header_layer(&head[..n], name).map_err(|_| Error::InvalidData(format!("'{path}' is not a shapefile")))?;
     let cpg = sidecar("cpg").and_then(|p| std::fs::read_to_string(p).ok());
+    let prj = sidecar("prj").as_deref().and_then(shapefile::read_prj);
+    if prj.is_some() {
+        crate::crs::prefetch();
+    }
+    shapefile::apply_prj(&mut layer, prj.as_deref());
+
+    if let Some(bbox) = options.spatial_filter {
+        let rect = crate::drivers::vector::corners_extent(bbox);
+        let dbf = shapefile::open_dbf_random(base, cpg.as_deref())?;
+        if let Some((_, l, _)) = &dbf {
+            for f in &l.fields {
+                layer.add_field(f.clone());
+            }
+        }
+        let fields = layer.schema.len();
+        let mode = if rect.0 > rect.2 || rect.1 > rect.3 {
+            ShpFilteredMode::Empty
+        } else if let Some((shx, candidates)) = shapefile::open_qix_candidates(base, rect)? {
+            ShpFilteredMode::Indexed { shp: shp_file, shp_len, shx, candidates: candidates.into_iter() }
+        } else {
+            ShpFilteredMode::Scan { shp: BufReader::with_capacity(1 << 20, shp_file), shp_len, pos: 100, fid: 0 }
+        };
+        return Ok((
+            layer,
+            Box::new(ShpFilteredSource {
+                mode,
+                dbf,
+                fields,
+                rect,
+                organize: options.shapefile.method(),
+                batch,
+                batch_bytes: source_bytes(CHUNK_BYTES),
+                content: Vec::new(),
+                record: Vec::new(),
+            }),
+        ));
+    }
+
+    let shp = BufReader::with_capacity(1 << 20, shp_file);
     let dbf = match sidecar("dbf") {
         Some(p) => {
             let mut r = BufReader::with_capacity(1 << 20, File::open(p)?);
@@ -772,11 +877,6 @@ fn open_shapefile(path: &str, options: &crate::VectorOpenOptions) -> Result<(Lay
         }
         None => None,
     };
-    let prj = sidecar("prj").as_deref().and_then(shapefile::read_prj);
-    if prj.is_some() {
-        crate::crs::prefetch();
-    }
-    shapefile::apply_prj(&mut layer, prj.as_deref());
     let fields = layer.schema.len();
     Ok((
         layer,

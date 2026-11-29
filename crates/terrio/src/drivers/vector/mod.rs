@@ -12,7 +12,6 @@ pub(crate) fn document_error(format: &str, detail: impl std::fmt::Display) -> cr
 /// swapped, such as `(10, 10, 0, 0)`) as the rectangle it spans, as `SpatialFilter` takes it. A NaN
 /// corner gives the empty rectangle `(+inf, +inf, -inf, -inf)`, which every reader's test
 /// excludes, whether it compares for overlap (`min <= x1`) or for separation (`min > x1`).
-#[cfg_attr(not(any(feature = "parquet", feature = "flatgeobuf", feature = "sqlite")), allow(dead_code))]
 pub(crate) fn corners_extent((x0, y0, x1, y1): (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
     if [x0, y0, x1, y1].iter().any(|v| v.is_nan()) {
         return (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -201,6 +200,9 @@ pub(crate) fn read(path: &str, driver: VectorDriver, options: &VectorOpenOptions
         VectorDriver::XLSX => xlsx::read(path, &options.layers, &options.xlsx)?,
         #[cfg(feature = "parquet")]
         VectorDriver::Parquet => vec![geoparquet::read_filtered(path, options.spatial_filter)?],
+        VectorDriver::Shapefile if let Some(bbox) = options.spatial_filter => {
+            vec![shapefile::read_filtered(path, bbox, options.skip_features, options.max_features, &options.shapefile)?]
+        }
         VectorDriver::Shapefile if options.has_range() => {
             vec![shapefile::read_range(path, options.skip_features, options.max_features, &options.shapefile)?]
         }

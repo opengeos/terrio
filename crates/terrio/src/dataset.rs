@@ -421,8 +421,9 @@ pub struct VectorOpenOptions {
     pub shapefile: crate::drivers::vector::shapefile::ShapefileOptions,
     /// A rectangle `(min_x, min_y, max_x, max_y)` in the layer's CRS: drivers that index their
     /// features (GeoParquet's bounding-box covering column and row group statistics, GeoPackage's
-    /// R-tree) skip those whose bounding box is outside it. Callers still filter the features
-    /// they get by their geometries.
+    /// R-tree, FlatGeobuf's R-tree, Shapefile's `.qix` quadtree and record bounding boxes) skip
+    /// those whose bounding box is outside it. Callers still filter the features they get by their
+    /// geometries.
     pub spatial_filter: Option<(f64, f64, f64, f64)>,
     /// How to read tile archives (PMTiles, MBTiles, MVT): the zoom level, clipping.
     pub tiles: crate::tiles::TileOpenOptions,
