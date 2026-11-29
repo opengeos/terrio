@@ -117,8 +117,8 @@ jobs:
         with:
           environment-name: perf
           # The GDAL of the matrix's published runs; pyogrio and PyArrow for the vector formats,
-          # zarr-python for the Zarr fixtures.
-          create-args: python=3.12 gdal=3.13.3 libgdal-core=3.13.3 libgdal-arrow-parquet pyogrio pyarrow zarr>=3 numpy pip maturin
+          # zarr-python for the Zarr fixtures, affine for terrio.rio (installed with --no-deps).
+          create-args: python=3.12 gdal=3.13.3 libgdal-core=3.13.3 libgdal-arrow-parquet pyogrio pyarrow zarr>=3 numpy affine>=2.3 pip maturin
           # Not cached: a cache saved after the pull request's code ran could carry its changes.
           cache-environment: false
       - name: Restore the fixtures
@@ -196,8 +196,8 @@ jobs:
         with:
           environment-name: perf
           # The GDAL of the matrix's published runs; pyogrio and PyArrow for the vector formats,
-          # zarr-python for the Zarr fixtures.
-          create-args: python=3.12 gdal=3.13.3 libgdal-core=3.13.3 libgdal-arrow-parquet pyogrio pyarrow zarr>=3 numpy pip maturin
+          # zarr-python for the Zarr fixtures, affine for terrio.rio (installed with --no-deps).
+          create-args: python=3.12 gdal=3.13.3 libgdal-core=3.13.3 libgdal-arrow-parquet pyogrio pyarrow zarr>=3 numpy affine>=2.3 pip maturin
           # Not cached: a cache saved after the pull request's code ran could carry its changes.
           cache-environment: false
       - name: Restore the prepared fixtures
@@ -237,14 +237,21 @@ jobs:
           FORMAT: ${{ matrix.format }}
         run: |
           mkdir -p out
+          if [ -f "out/$FORMAT.jsonl" ]; then
+            python base/scripts/perf_matrix.py report "out/$FORMAT.jsonl" > "out/$FORMAT.txt"
+          else
+            echo "The run failed before any result: see the run's log." > "out/$FORMAT.txt"
+          fi
           {
             echo "#### $FORMAT"
             echo
-            echo '```text'
-            if [ -f "out/$FORMAT.jsonl" ]; then python base/scripts/perf_matrix.py report "out/$FORMAT.jsonl"; else echo "The run failed before any result: see the run's log."; fi
-            echo '```'
-          } > "out/$FORMAT.md"
-          cat "out/$FORMAT.md" >> "$GITHUB_STEP_SUMMARY"
+            fence='```'
+            while grep -Fq "$fence" "out/$FORMAT.txt"; do fence+='`'; done
+            echo "${fence}text"
+            cat "out/$FORMAT.txt"
+            echo
+            echo "$fence"
+          } >> "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@v7
         with:
@@ -279,27 +286,90 @@ jobs:
         run: |
           [[ "$PR" =~ ^[0-9]+$ ]] || exit 1
           [[ "$HEAD_SHA$BASE_SHA" =~ ^[0-9a-f]*$ ]] || exit 1
-          {
-            echo "### Performance matrix: ${HEAD_SHA:0:8} against base ${BASE_SHA:0:8}"
-            echo
-            echo "\`$FORMATS ${ARGS}\` on GitHub runners, one per format, GDAL 3.13.3 ([run]($RUN_URL)). base: this build's time / the base branch's (<1 faster); x: its time / GDAL's."
-            for f in $FORMATS; do
-              echo
-              echo "#### $f"
-              echo
-              if [ -f "out/$f.md" ]; then
-                # Artifacts come from PR code. Keep all their Markdown inside a fence selected here.
-                fence='```'
-                while grep -Fq "$fence" "out/$f.md"; do fence+='`'; done
-                echo "${fence}text"
-                cat "out/$f.md"
-                echo
-                echo "$fence"
-              else
-                echo "Failed before writing a report: see the run."
-              fi
-            done
-          } > perf.md
-          # A comment holds at most 65536 characters; invalid UTF-8 from the cut is dropped.
-          head -c 60000 perf.md | iconv -c -f UTF-8 -t UTF-8 > body.md
-          gh pr comment "$PR" --body-file body.md
+          rm -f body-*.md
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          # GitHub issue comments hold at most 65536 characters; pack formats into
+          # one or more comments under 60000 characters so no format is dropped.
+          limit = 60_000
+          head = os.environ["HEAD_SHA"][:8]
+          base = os.environ["BASE_SHA"][:8]
+          formats = os.environ["FORMATS"].split()
+          spec = " ".join(p for p in (os.environ["FORMATS"].strip(), os.environ["ARGS"].strip()) if p)
+          run_url = os.environ["RUN_URL"]
+
+          def header(idx: int, total: int) -> str:
+              part = f" ({idx}/{total})" if total > 1 else ""
+              if idx == 1:
+                  return (
+                      f"### Performance matrix{part}: {head} against base {base}\n\n"
+                      f"`{spec}` on GitHub runners, one per format, GDAL 3.13.3 ([run]({run_url})). "
+                      f"base: this build's time / the base branch's (<1 faster); x: its time / GDAL's.\n"
+                  )
+              return (
+                  f"### Performance matrix{part}: {head} against base {base}\n\n"
+                  f"Continuation of `{spec}` ([run]({run_url})).\n"
+              )
+
+          max_parts = max(99, len(formats))
+          max_hdr = max(len(header(1, max_parts)), len(header(max_parts, max_parts)))
+          section_budget = limit - max_hdr
+
+          sections: list[str] = []
+          for f in formats:
+              p = Path("out") / f"{f}.txt"
+              if p.is_file() and not p.is_symlink():
+                  raw = p.read_bytes().decode("utf-8", errors="replace").replace("\r\n", "\n")
+                  if raw and not raw.endswith("\n"):
+                      raw += "\n"
+                  # Artifacts come from PR code. Keep all their Markdown inside a fence selected here.
+                  longest = max((len(m.group(0)) for m in re.finditer(r"`+", raw)), default=0)
+                  fence = "`" * max(3, longest + 1)
+                  prefix = f"\n#### {f}\n\n{fence}text\n"
+                  suffix = f"{fence}\n"
+                  notice = f"\n... [truncated; full report in the perf-matrix-{f} artifact]\n"
+                  avail = section_budget - len(prefix) - len(suffix)
+                  if avail < len(notice):
+                      raw = f"Report omitted: contains an unusually long run of backticks; see the perf-matrix-{f} artifact.\n"
+                      fence = "```"
+                      prefix = f"\n#### {f}\n\n{fence}text\n"
+                      suffix = f"{fence}\n"
+                  elif len(raw) > avail:
+                      keep = avail - len(notice)
+                      cut = raw[:keep]
+                      nl = cut.rfind("\n")
+                      if nl > 0:
+                          cut = cut[:nl]
+                      raw = cut + notice
+                  sections.append(f"{prefix}{raw}{suffix}")
+              else:
+                  sections.append(f"\n#### {f}\n\nFailed before writing a report: see the run.\n")
+
+          chunks: list[list[str]] = []
+          cur: list[str] = []
+          cur_len = max_hdr
+          for sec in sections:
+              if cur and cur_len + len(sec) > limit:
+                  chunks.append(cur)
+                  cur = []
+                  cur_len = max_hdr
+              cur.append(sec)
+              cur_len += len(sec)
+          if cur or not chunks:
+              chunks.append(cur)
+
+          total = len(chunks)
+          for i, ch in enumerate(chunks, 1):
+              body = header(i, total) + "".join(ch)
+              assert len(body) <= limit, f"comment {i}/{total} exceeds {limit} chars ({len(body)})"
+              Path(f"body-{i:03d}.md").write_text(body, encoding="utf-8")
+          PY
+          shopt -s nullglob
+          bodies=(body-*.md)
+          (( ${#bodies[@]} > 0 )) || exit 1
+          for body in "${bodies[@]}"; do
+            gh pr comment "$PR" --body-file "$body"
+          done
