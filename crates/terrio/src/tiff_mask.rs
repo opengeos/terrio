@@ -423,6 +423,7 @@ mod tests {
     /// A valid large IFD keeps its actual chain pointer after the bounded decoded prefix.
     #[test]
     fn mask_discovery_skips_unparsed_ifd_entries() {
+        let _serial = block_cache::tests::cache_test_guard(64 << 20);
         let count = 5009usize;
         let mask_ifd = 8 + 2 + 12 * count + 4;
         let pixels = mask_ifd + 2 + 12 * 9 + 4;
@@ -597,6 +598,7 @@ mod tests {
     /// would expand: 64 MiB of set bits in Deflate, LZW and PackBits for a chunk of 8 bytes.
     #[test]
     fn mask_chunks_inflate_no_further_than_the_chunk() {
+        let _serial = block_cache::tests::cache_test_guard(64 << 20);
         use std::io::Write;
         let bits = vec![0xFF_u8; 64 << 20];
         let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -616,6 +618,7 @@ mod tests {
     /// bytes, which no allocator holds); a chunk decoding to more than the limit is refused.
     #[test]
     fn mask_chunks_are_bounded_by_the_file_and_the_limit() {
+        let _serial = block_cache::tests::cache_test_guard(64 << 20);
         let mut f = std::io::Cursor::new(vec![0xFF_u8; 64]);
         let e = read_mask(&mut f, &mask((8, 8), 1, 1 << 50), (0, 0, 8, 8), 1 << 20).unwrap_err();
         assert!(e.to_string().contains("64 bytes"), "{e}");
