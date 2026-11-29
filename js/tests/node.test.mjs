@@ -6226,6 +6226,7 @@ test("hyperspectral SpectralCube opens, selects wavelengths, extracts profiles, 
     const picked = cube.selectBandIndices([0, 2]);
     try {
       assert.deepEqual([...picked.shape], [2, 2, 2]);
+      assert.deepEqual([...picked.wavelengthsNm], [cube.wavelengthsNm[0], cube.wavelengthsNm[2]]);
     } finally {
       picked.free();
     }
