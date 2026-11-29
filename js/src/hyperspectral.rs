@@ -58,11 +58,14 @@ impl JsSpectralCube {
         self.inner.variable().to_string()
     }
 
-    /// Cube shape `[bands, rows, cols]`.
+    /// Cube shape `[bands, rows, cols]` as a `Uint32Array` of plain numbers.
+    ///
+    /// wasm-bindgen maps `Vec<usize>` to a `BigUint64Array`, so the shape is
+    /// narrowed to `u32` here; a dimension beyond `u32::MAX` raises an error.
     #[wasm_bindgen(getter)]
-    pub fn shape(&self) -> Vec<usize> {
+    pub fn shape(&self) -> Result<Vec<u32>, JsError> {
         let (b, r, c) = self.inner.shape();
-        vec![b, r, c]
+        [b, r, c].into_iter().map(|n| u32::try_from(n).map_err(|_| JsError::new("hyperspectral cube dimension exceeds u32"))).collect()
     }
 
     /// Number of selected spectral bands.
@@ -114,8 +117,11 @@ impl JsSpectralCube {
     }
 
     /// Lazily select zero-based band indices without reading pixel payloads.
+    ///
+    /// Accepts a plain number array or `Uint32Array`.
     #[wasm_bindgen(js_name = selectBandIndices)]
-    pub fn select_band_indices(&self, indices: Vec<usize>) -> Result<JsSpectralCube, JsError> {
+    pub fn select_band_indices(&self, indices: Vec<u32>) -> Result<JsSpectralCube, JsError> {
+        let indices: Vec<usize> = indices.into_iter().map(|i| i as usize).collect();
         Ok(Self { inner: self.inner.select_band_indices(&indices).map_err(js_err)? })
     }
 
