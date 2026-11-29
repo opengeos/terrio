@@ -1737,7 +1737,6 @@ fn read_vector_local(path: &str, driver: VectorDriver, options: &VectorOpenOptio
         layers.iter_mut().for_each(|l| options.keep_range(l));
         return Ok(VectorDataset { style_table, ..finish_vector(layers, path, driver) });
     }
-    let was_preloaded = preloaded.is_some();
     let native = match preloaded {
         Some(bytes) if driver == VectorDriver::GML => Some(crate::drivers::vector::gml::parse_path_bytes(&bytes, path)?),
         Some(bytes) => crate::drivers::vector::read_bytes(bytes, path, driver, options)?,
@@ -1750,8 +1749,8 @@ fn read_vector_local(path: &str, driver: VectorDriver, options: &VectorOpenOptio
         let layer = format.read(path)?;
         select_layers(vec![layer], path, options)?
     };
-    // Local Shapefile reads apply their range directly; preloaded and other drivers keep the range here.
-    if driver != VectorDriver::Shapefile || was_preloaded {
+    // Shapefile reads apply their range directly; other drivers keep the range here.
+    if driver != VectorDriver::Shapefile {
         layers.iter_mut().for_each(|l| options.keep_range(l));
     }
     Ok(finish_vector(layers, path, driver))
