@@ -28,6 +28,9 @@ pub const EPSG_VERSION: &str = "v13.102";
 /// The authorities [`list_crs`] lists, in the order it lists them.
 pub const AUTHORITIES: [&str; 3] = ["EPSG", "ESRI", "IAU_2015"];
 
+/// EPSG's position in [`AUTHORITIES`].
+const EPSG_INDEX: u8 = 0;
+
 /// Lowercase authority prefixes matching [`AUTHORITIES`], for `authority:code` searches.
 const AUTHORITIES_LOWER: [&str; 3] = ["epsg", "esri", "iau_2015"];
 
@@ -440,7 +443,7 @@ impl Catalog {
 /// (2SP Belgium)`).
 pub(crate) fn epsg_method(code: u32) -> Option<&'static str> {
     let sec = sections();
-    let c = find_c_line(sec, 0, code)?;
+    let c = find_c_line(sec, EPSG_INDEX, code)?;
     (c.method != NO_ID).then(|| sec.methods.get(c.method as usize).map(String::as_str)).flatten()
 }
 
@@ -488,7 +491,7 @@ fn parse(text: &'static str) -> Catalog {
     assert!(text.len() <= u32::MAX as usize, "CRS catalog exceeds u32 offsets");
     let mut areas = Vec::with_capacity(3_200);
     let mut records = Vec::with_capacity(13_000);
-    // The ids of the `U` lines are their positions, in order.
+    // The `U` lines carry explicit area ids, stored in sorted order for lookup.
     let mut pos = 0usize;
     for raw_line in text.split('\n') {
         let line_start = pos;
@@ -654,7 +657,7 @@ impl Record {
 fn build_entry(row: &ParsedC<'_>, (bounds, area_name): Area, sec: &Sections) -> CrsEntry {
     // Only deprecated EPSG CRSs carry replacement codes (verified by
     // `current_epsg_entries_have_no_replacements`), so current entries skip loading `epsg::table()`.
-    let replaced_by = if row.deprecated && row.authority == 0 { crate::epsg_replacements(row.code).to_vec() } else { Vec::new() };
+    let replaced_by = if row.deprecated && row.authority == EPSG_INDEX { crate::epsg_replacements(row.code).to_vec() } else { Vec::new() };
     CrsEntry {
         authority: AUTHORITIES[row.authority as usize],
         code: row.code,
@@ -932,6 +935,31 @@ mod tests {
         crate::host::hold_for_fork(&mut held);
         assert!(SECTIONS.get().is_some());
         assert!(CATALOG.get().is_some());
+    }
+
+    /// GDAL 3.13.3 / PROJ 9.9.0 reference values independently pin each authority's mappings.
+    #[test]
+    fn direct_lookup_retains_registered_method_area_and_body() {
+        let utm = lookup_crs("EPSG", 32631).unwrap();
+        assert_eq!(utm.name, "WGS 84 / UTM zone 31N");
+        assert_eq!(utm.projection_method.as_deref(), Some("Transverse Mercator"));
+        assert_eq!(utm.bounds, Some([0.0, 0.0, 6.0, 84.0]));
+        assert!(utm.area_name.as_deref().unwrap().starts_with("Between 0°E and 6°E"));
+        assert_eq!(utm.celestial_body.as_deref(), Some("Earth"));
+
+        let albers = lookup_crs("ESRI", 102003).unwrap();
+        assert_eq!(albers.name, "USA_Contiguous_Albers_Equal_Area_Conic");
+        assert_eq!(albers.projection_method.as_deref(), Some("Albers Equal Area"));
+        assert_eq!(albers.bounds, Some([-124.79, 24.41, -66.91, 49.38]));
+        assert!(albers.area_name.as_deref().unwrap().starts_with("United States (USA) - conterminous"));
+        assert_eq!(albers.celestial_body.as_deref(), Some("Earth"));
+
+        let mars = lookup_crs("IAU_2015", 49902).unwrap();
+        assert_eq!(mars.name, "Mars (2015) / Ocentric");
+        assert_eq!(mars.projection_method, None);
+        assert_eq!(mars.bounds, Some([-180.0, -90.0, 180.0, 90.0]));
+        assert_eq!(mars.area_name.as_deref(), Some("Not specified."));
+        assert_eq!(mars.celestial_body.as_deref(), Some("Mars"));
     }
 
     /// Direct `lookup_crs` matches `list_crs` for every listed CRS across all authorities,

@@ -2845,7 +2845,6 @@ class ZonalStream:
 def singlepart(src: Any, *, layer: str | None = None) -> Layer:
     """Split multipart/collection geometry recursively; output IDs start at one."""
     ...
-
 @final
 class SpectralCube:
     """A lazy hyperspectral data cube with wavelengths, georeferencing and sensor metadata."""
@@ -2932,9 +2931,7 @@ def detect_hyperspectral_sensor(src: str | os.PathLike[str]) -> str:
     """Auto-detect the hyperspectral sensor name from a file path or URL."""
     ...
 
-def unpack_emit_band_mask(
-    packed: NDArray[np.uint8], out_bands: int = 285
-) -> NDArray[np.uint8]:
+def unpack_emit_band_mask(packed: NDArray[np.uint8], out_bands: int = 285) -> NDArray[np.uint8]:
     """Unpack a bit-packed EMIT L2A band mask into (rows, cols, out_bands)."""
     ...
 
