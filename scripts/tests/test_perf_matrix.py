@@ -769,32 +769,126 @@ def test_writes_refuse_an_http_source(tmp_path, monkeypatch):
     assert exc.value.code == 2
 
 
+def _run_perf_matrix_comment_step(tmp_path, formats, args="--quick"):
+    """Run the perf-matrix workflow's comment step against a stubbed `gh` CLI.
+
+    Args:
+        tmp_path: Isolated workflow workspace containing an `out/` directory.
+        formats: Space-separated format names passed in `FORMATS`.
+        args: Extra arguments passed in `ARGS`.
+
+    Returns:
+        Posted comment bodies in the order `gh pr comment` received them.
+    """
+    import textwrap
+
+    root = Path(__file__).resolve().parents[2]
+    workflow = (root / ".github/workflows/perf-matrix.yml").read_text()
+    comment_job = workflow.split("\n  comment:\n", 1)[1]
+    assert comment_job.count("        run: |\n") == 1
+    script = textwrap.dedent(comment_job.split("        run: |\n", 1)[1])
+    posted_dir = tmp_path / "posted"
+    posted_dir.mkdir(exist_ok=True)
+    cli = tmp_path / "gh"
+    cli.write_text(
+        "#!/bin/sh\n"
+        "set -e\n"
+        'while [ "$#" -gt 0 ] && [ "$1" != "--body-file" ]; do shift; done\n'
+        'shift\n'
+        'n=$(ls -1 posted 2>/dev/null | wc -l)\n'
+        'cp "$1" "$(printf \'posted/%03d.md\' $((n + 1)))"\n'
+    )
+    cli.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "PR": "1",
+        "HEAD_SHA": "a" * 40,
+        "BASE_SHA": "b" * 40,
+        "FORMATS": formats,
+        "ARGS": args,
+        "RUN_URL": "https://example.com/run",
+    }
+    subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, env=env, check=True)
+    return [p.read_text(encoding="utf-8") for p in sorted(posted_dir.glob("*.md"))]
+
+
 def test_posted_artifact_markdown_cannot_close_its_text_fence(tmp_path):
     """Execute the posting step with a PR artifact containing Markdown delimiters.
 
     Args:
         tmp_path: Isolated workflow workspace with a local GitHub CLI stub.
     """
-    import os
-    import subprocess
-    import textwrap
-
-    root = Path(__file__).resolve().parents[2]
-    workflow = (root / ".github/workflows/perf-matrix.yml").read_text()
-    script = textwrap.dedent(workflow.rsplit("        run: |\n", 1)[1])
     (tmp_path / "out").mkdir()
     artifact = "```\n[untrusted](https://example.com)\n````````\n"
-    (tmp_path / "out/geotiff.md").write_text(artifact)
-    cli = tmp_path / "gh"
-    cli.write_text("#!/bin/sh\ncp body.md posted.md\n")
-    cli.chmod(0o755)
-    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "PR": "1",
-           "HEAD_SHA": "a" * 40, "BASE_SHA": "b" * 40, "FORMATS": "geotiff",
-           "ARGS": "--quick", "RUN_URL": "https://example.com/run"}
-    subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, env=env, check=True)
-    posted = (tmp_path / "posted.md").read_text()
+    (tmp_path / "out/geotiff.txt").write_text(artifact)
+    posts = _run_perf_matrix_comment_step(tmp_path, "geotiff")
+    assert len(posts) == 1
+    assert "(1/1)" not in posts[0]
     fence = "`" * 9
-    assert f"{fence}text\n{artifact}\n{fence}\n" in posted
+    assert f"{fence}text\n{artifact}{fence}\n" in posts[0]
+
+
+def test_comment_splits_large_multi_format_reports_without_dropping_formats(tmp_path):
+    """Split multi-format output across comments under 60,000 chars so every format is posted.
+
+    Args:
+        tmp_path: Isolated workflow workspace with a local GitHub CLI stub.
+    """
+    (tmp_path / "out").mkdir()
+    formats = ["geotiff", "zarr", "geoparquet", "flatgeobuf"]
+    for f in formats:
+        body = "".join(f"{f} line {i:04d} " + "x" * 80 + "\n" for i in range(260))
+        (tmp_path / "out" / f"{f}.txt").write_text(body)
+    posts = _run_perf_matrix_comment_step(tmp_path, " ".join(formats))
+    assert len(posts) >= 2
+    for i, post in enumerate(posts, 1):
+        assert len(post) <= 60_000
+        assert f"({i}/{len(posts)})" in post
+    combined = "\n".join(posts)
+    for f in formats:
+        assert f"\n#### {f}\n\n```text\n{f} line 0000 " in combined
+        assert f"{f} line 0259 " in combined
+
+
+def test_comment_truncates_oversized_format_and_keeps_fence_closed(tmp_path):
+    """Cap oversized or adversarial artifacts cleanly inside their fence without dropping others.
+
+    Args:
+        tmp_path: Isolated workflow workspace with a local GitHub CLI stub.
+    """
+    (tmp_path / "out").mkdir()
+    huge = "````\n" + "".join(f"err {i:04d} " + "e" * 100 + "\n" for i in range(700))
+    (tmp_path / "out/geotiff.txt").write_text(huge)
+    (tmp_path / "out/zarr.txt").write_text("zarr ok\n")
+    (tmp_path / "out/shapefile.txt").write_text("`" * 65_000)
+    posts = _run_perf_matrix_comment_step(tmp_path, "geotiff zarr shapefile flatgeobuf")
+    assert len(posts) >= 2
+    assert all(len(p) <= 60_000 for p in posts)
+    combined = "\n".join(posts)
+    assert "`````text\n````\nerr 0000 " in combined
+    assert "... [truncated; full report in the perf-matrix-geotiff artifact]\n`````\n" in combined
+    assert "\n#### zarr\n\n```text\nzarr ok\n```\n" in combined
+    assert "Report omitted: contains an unusually long run of backticks" in combined
+    assert "\n#### flatgeobuf\n\nFailed before writing a report: see the run.\n" in combined
+
+
+def test_perf_matrix_workflow_installs_terrio_runtime_dependencies():
+    """Keep every runtime dependency of the wheel in perf-matrix.yml's --no-deps environments."""
+    import re
+    import tomllib
+
+    root = Path(__file__).resolve().parents[2]
+    pyproject = tomllib.loads((root / "python/pyproject.toml").read_text(encoding="utf-8"))
+    deps = [re.sub(r"\s+", "", d).lower() for d in pyproject["project"]["dependencies"]]
+    workflow = (root / ".github/workflows/perf-matrix.yml").read_text(encoding="utf-8")
+    create_args = re.findall(r"^\s*create-args:\s*(.+)$", workflow, flags=re.MULTILINE)
+    assert len(create_args) == 2
+    assert create_args[0] == create_args[1]
+    for line in create_args:
+        tokens = {tok.lower() for tok in line.split()}
+        for dep in deps:
+            assert dep in tokens, f"missing runtime dependency {dep!r} in perf-matrix.yml create-args"
 
 
 def test_benchmark_request_rejects_a_read_only_collaborator(tmp_path):
