@@ -200,13 +200,11 @@ pub(crate) fn read(path: &str, driver: VectorDriver, options: &VectorOpenOptions
         VectorDriver::XLSX => xlsx::read(path, &options.layers, &options.xlsx)?,
         #[cfg(feature = "parquet")]
         VectorDriver::Parquet => vec![geoparquet::read_filtered(path, options.spatial_filter)?],
-        VectorDriver::Shapefile if let Some(bbox) = options.spatial_filter => {
-            vec![shapefile::read_filtered(path, bbox, options.skip_features, options.max_features, &options.shapefile)?]
-        }
-        VectorDriver::Shapefile if options.has_range() => {
-            vec![shapefile::read_range(path, options.skip_features, options.max_features, &options.shapefile)?]
-        }
-        VectorDriver::Shapefile => vec![shapefile::read(path, &options.shapefile)?],
+        VectorDriver::Shapefile => vec![match options.spatial_filter {
+            Some(bbox) => shapefile::read_filtered(path, bbox, options.skip_features, options.max_features, &options.shapefile)?,
+            None if options.has_range() => shapefile::read_range(path, options.skip_features, options.max_features, &options.shapefile)?,
+            None => shapefile::read(path, &options.shapefile)?,
+        }],
         VectorDriver::GML => gml::read(path)?,
         VectorDriver::GPX => gpx::read(path)?,
         VectorDriver::KML => kml::read(path)?,
