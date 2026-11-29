@@ -104,11 +104,28 @@ class TerrioBackendEntrypoint(BackendEntrypoint):
         Raises:
             RioXarrayError: If `decode_coords` is not `"all"`.
         """
-        from terrio.xarray import open_rasterio
+        from terrio.xarray import open_multidim, open_rasterio
         from terrio.xarray.exceptions import RioXarrayError
 
         if decode_coords not in ("all", True):
             raise RioXarrayError("Only 'all' is supported for 'decode_coords'.")
+        if group is not None and isinstance(group, str):
+            import terrio
+
+            try:
+                ds = open_multidim(
+                    filename_or_obj,
+                    group=group,
+                    mask_and_scale=mask_and_scale,
+                    decode_coords="all",
+                )
+                if drop_variables is not None:
+                    ds = ds.drop_vars(drop_variables, errors="ignore")
+                return ds
+            except (terrio.UnsupportedError, terrio.InvalidDataError) as exc:
+                raise RioXarrayError(
+                    f"Cannot open group {group!r}: source is not a multidimensional dataset ({exc})"
+                ) from exc
         rds = open_rasterio(
             filename_or_obj,
             parse_coordinates=parse_coordinates,

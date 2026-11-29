@@ -69,6 +69,16 @@ impl MdDataset {
         let array = self.inner.array(name).map_err(js_err)?;
         Ok(MdArray { view: array.view(), info: array.info })
     }
+    /// Read a 0-D or 1-D string/character dataset by its absolute path.
+    #[wasm_bindgen(js_name=readStrings)]
+    pub fn read_strings(&self, name: &str) -> Result<Vec<String>, JsError> {
+        self.inner.read_strings(name).map_err(js_err)
+    }
+    /// Read a scalar (single-element) string/character dataset by its absolute path.
+    #[wasm_bindgen(js_name=readString)]
+    pub fn read_string(&self, name: &str) -> Result<String, JsError> {
+        self.inner.read_string(name).map_err(js_err)
+    }
     /// Serialize a numeric snapshot as netCDF-4 bytes.
     #[wasm_bindgen(js_name=toBytes)]
     pub fn to_bytes(&self) -> Result<Vec<u8>, JsError> {

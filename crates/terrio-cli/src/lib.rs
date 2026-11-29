@@ -83,6 +83,14 @@ enum Command {
     Mdconvert(cmd::multidim::ConvertArgs),
     /// Mosaic multidimensional arrays by dimension coordinates.
     Mdmosaic(cmd::multidim::MosaicArgs),
+    /// Inspect a hyperspectral scene and its wavelengths.
+    Hsinfo(cmd::hyperspectral::InfoArgs),
+    /// Extract a hyperspectral signature at a point or pixel.
+    Hsextract(cmd::hyperspectral::ExtractArgs),
+    /// Export a hyperspectral cube to GeoTIFF, NetCDF or Zarr.
+    ///
+    /// Supports band/wavelength selection, spatial cropping and COG output.
+    Hsexport(cmd::hyperspectral::ExportArgs),
     /// Convert a dataset to another format.
     ///
     /// Optionally reprojects it. Point clouds convert to LAS, LAZ, COPC or vector point layers.
@@ -514,6 +522,9 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>) -> i32
         Command::Mdread(a) => cmd::multidim::read(a),
         Command::Mdconvert(a) => cmd::multidim::convert(a),
         Command::Mdmosaic(a) => cmd::multidim::mosaic(a),
+        Command::Hsinfo(a) => cmd::hyperspectral::info(a),
+        Command::Hsextract(a) => cmd::hyperspectral::extract(a),
+        Command::Hsexport(a) => cmd::hyperspectral::export(a),
         Command::Convert(a) => cmd::convert::run(a),
         Command::Formats(a) => cmd::formats::run(a),
         Command::Crs(a) => cmd::crs::run(a),

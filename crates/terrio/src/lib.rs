@@ -189,6 +189,9 @@
 //! - `xlsx`: XLSX and XLSM workbooks, in pure Rust;
 //! - `cad`: DWG and DXF drawings, in pure Rust;
 //! - `hecras`: HEC-RAS geometry and plan HDF5 files as vector layers (needs `netcdf-hdf5`);
+//! - `hyperspectral`: hyperspectral sensor I/O (EMIT, PACE, NEON, PRISMA, Tanager, AVIRIS, EnMAP,
+//!   DESIS, Wyvern), GLT orthorectification and spectral extraction ([`hyperspectral`], needs
+//!   `netcdf-hdf5`);
 //! - `pointcloud`: LAS, LAZ, COPC, EPT, PLY and E57 ([`pointcloud`]);
 //! - `lerc` and `lzma`: GeoTIFFs with those compressions.
 //!
@@ -236,7 +239,8 @@
         feature = "pointcloud",
         feature = "tiles",
         feature = "zarr",
-        feature = "sqlite"
+        feature = "sqlite",
+        feature = "hyperspectral"
     )),
     allow(dead_code)
 )]
@@ -278,6 +282,9 @@ mod histogram;
 #[cfg(remote)]
 #[cfg_attr(docsrs, doc(cfg(feature = "remote")))]
 pub mod http;
+#[cfg(feature = "hyperspectral")]
+#[cfg_attr(docsrs, doc(cfg(feature = "hyperspectral")))]
+pub mod hyperspectral;
 pub mod info;
 pub mod inspection;
 mod jpeg;

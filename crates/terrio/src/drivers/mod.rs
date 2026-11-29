@@ -13,7 +13,7 @@ mod cf;
 pub(crate) mod common;
 pub(crate) mod declared_header;
 mod ehdr;
-mod envi;
+pub(crate) mod envi;
 mod ers;
 pub(crate) mod gdal_overview;
 #[cfg(feature = "sqlite")]

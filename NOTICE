@@ -1902,3 +1902,39 @@ src/formats/dted.rs, pcraster.rs, esri_binary.rs and grass_ascii.rs;
 ASCII format detection adapts src/formats/mod.rs.
 Copyright (c) 2024 Whitebox Geospatial Inc.
 Licensed under the MIT License (see LICENSES/MIT.txt).
+
+-------------------------------------------------------------------------------
+HyperCoast (https://github.com/opengeos/HyperCoast)
+-------------------------------------------------------------------------------
+
+Terrio files derived from HyperCoast sensor readers and wavelength tables
+(each file's header names them):
+  crates/terrio/src/hyperspectral/mod.rs
+  crates/terrio/src/hyperspectral/glt.rs
+  crates/terrio/src/hyperspectral/tables.rs
+  crates/terrio/src/hyperspectral/sensors/mod.rs
+  crates/terrio/src/hyperspectral/sensors/aviris.rs
+  crates/terrio/src/hyperspectral/sensors/desis.rs
+  crates/terrio/src/hyperspectral/sensors/emit.rs
+  crates/terrio/src/hyperspectral/sensors/enmap.rs
+  crates/terrio/src/hyperspectral/sensors/neon.rs
+  crates/terrio/src/hyperspectral/sensors/pace.rs
+  crates/terrio/src/hyperspectral/sensors/prisma.rs
+  crates/terrio/src/hyperspectral/sensors/tanager.rs
+  crates/terrio/src/hyperspectral/sensors/wyvern.rs
+  python/python/terrio/hyperspectral/__init__.py
+
+Copyright (c) 2024-2026 Qiusheng Wu and HyperCoast contributors
+Licensed under the MIT License (see LICENSES/MIT.txt).
+
+-------------------------------------------------------------------------------
+NASA EMIT-Data-Resources (https://github.com/nasa/EMIT-Data-Resources)
+-------------------------------------------------------------------------------
+
+The EMIT GLT orthorectification and band quality-mask unpacking in
+crates/terrio/src/hyperspectral/glt.rs and crates/terrio/src/hyperspectral/sensors/emit.rs
+adapt EMIT-Data-Resources' python/modules/emit_tools.py (via HyperCoast's hypercoast/emit.py).
+
+Copyright 2022-2024 NASA EMIT-Data-Resources contributors
+Licensed under the Apache License, Version 2.0, reproduced in the
+"Apache License, Version 2.0" section above.

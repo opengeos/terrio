@@ -44,6 +44,8 @@ const READ_ONLY: &[&str] = &[
     "list-crs",
     "mdinfo",
     "mdread",
+    "hsinfo",
+    "hsextract",
     "compare",
     "validate-cog",
     "gpkg-validate",

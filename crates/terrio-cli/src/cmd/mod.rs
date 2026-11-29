@@ -20,6 +20,7 @@ pub mod fill_nodata;
 pub mod filter;
 pub mod formats;
 pub mod grid;
+pub mod hyperspectral;
 pub mod info;
 pub mod inspection;
 pub mod lineref;

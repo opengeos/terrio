@@ -6201,3 +6201,43 @@ test("TopoJSON CRS names and JSON reader defaults preserve coordinate meaning", 
     }
   }
 });
+
+test("hyperspectral SpectralCube opens, selects wavelengths, extracts profiles, and exports", (t) => {
+  const tif = terrio.rasterFromArray(
+    Float32Array.from({ length: 23 * 2 * 2 }, (_, i) => i + 1),
+    2,
+    2,
+    [500000, 5, 0, 4100000, 0, -5],
+    "EPSG:32610",
+  ).toBytes("wyvern_dragonette-001_scene.tif");
+  if (needs("hyperspectral")) {
+    assert.throws(
+      () => terrio.openHyperspectral(tif, "wyvern_dragonette-001_scene.tif"),
+      /without the `hyperspectral` feature/,
+    );
+    return;
+  }
+  const cube = terrio.openHyperspectral(tif, "wyvern_dragonette-001_scene.tif");
+  try {
+    assert.equal(cube.sensor, "wyvern");
+    assert.deepEqual([...cube.shape], [23, 2, 2]);
+    assert.equal(cube.wavelengthsNm.length, 23);
+    const sub = cube.selectWavelengths([500, 650], "nearest");
+    try {
+      assert.deepEqual([...sub.shape], [2, 2, 2]);
+      const data = sub.read();
+      assert.ok(data instanceof Float32Array);
+      assert.equal(data.length, 8);
+      const prof = sub.extractPixel(0, 0);
+      assert.equal(prof.values.length, 2);
+      const ncBytes = sub.toNetcdfBytes();
+      assert.ok(ncBytes.length > 0);
+      const tifBytes = sub.toGeotiffBytes();
+      assert.ok(tifBytes.length > 0);
+    } finally {
+      sub.free();
+    }
+  } finally {
+    cube.free();
+  }
+});
