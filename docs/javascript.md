@@ -332,9 +332,9 @@ after each output chunk or whole source, reaching 1 before returning the
 dataset. Return `false` to cancel, including at 1. Cancellation throws an
 `Error`, and anything thrown by the callback propagates unchanged.
 Only the boolean `false` cancels in JavaScript; Python also cancels on other
-falsy values except `None`. Source dataset getters and reads can throw
-`raster is already in use` while the warp borrows that source. They remain
-available after the call completes.
+falsy values except `None`. Progress callbacks can read the source dataset,
+including its metadata and bands, or start a nested warp. The outer memory
+warp retains shared source pixels without holding a binding borrow across callbacks.
 
 ```javascript
 const warped = terrio.warp(source, {

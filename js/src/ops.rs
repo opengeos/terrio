@@ -218,11 +218,18 @@ impl terrio::ops::warp::WarpSource for WarpInput {
         match self {
             Self::File(reader) => terrio::ops::warp::WarpSource::with_dataset(reader.as_ref(), visit),
             Self::Shared(inner) => {
-                let inner = inner.try_borrow().map_err(|_| terrio::Error::InvalidArgument("raster is already in use".into()))?;
-                match &*inner {
-                    Inner::Raster(reader) => terrio::ops::warp::WarpSource::with_dataset(reader, visit),
-                    _ => Err(terrio::Error::InvalidArgument("expected a raster".into())),
-                }
+                // Keep only an Arc to the loaded pixels while visiting. Progress callbacks
+                // may inspect or reuse the source Dataset, so no RefCell borrow may span visit.
+                let shared = {
+                    let inner = inner.try_borrow().map_err(|_| terrio::Error::InvalidArgument("raster is already in use".into()))?;
+                    match &*inner {
+                        Inner::Raster(reader) => reader.shared_dataset(),
+                        _ => return Err(terrio::Error::InvalidArgument("expected a raster".into())),
+                    }
+                };
+                let Some(dataset) = shared else { return Ok(false) };
+                visit(&dataset);
+                Ok(true)
             }
         }
     }
