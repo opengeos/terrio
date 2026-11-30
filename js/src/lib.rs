@@ -783,7 +783,8 @@ impl Dataset {
     }
 
     fn raster(&self) -> Result<std::cell::RefMut<'_, LazyRaster>, JsError> {
-        std::cell::RefMut::filter_map(self.inner.borrow_mut(), |i| match i {
+        let inner = self.inner.try_borrow_mut().map_err(|_| JsError::new("raster is already in use"))?;
+        std::cell::RefMut::filter_map(inner, |i| match i {
             Inner::Raster(r) => Some(r),
             Inner::Vector(..) => None,
         })

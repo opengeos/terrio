@@ -2559,6 +2559,91 @@ test("Zarr stores and netCDF/HDF5 products as GDAL reads them", { skip: needs("n
   }
 });
 
+test("warp progress is synchronous, cancellable and scoped to each call", () => {
+  const row = Array(256).fill(7).join(" ");
+  const rows = Array(16).fill(row).join("\n");
+  const plain = terrio.open(
+    new TextEncoder().encode(`ncols 256\nnrows 16\nxllcorner 0\nyllcorner 0\ncellsize 1\n${rows}\n`),
+    "source.asc",
+  );
+  const bytes = plain.toBytes("source.tif");
+  const seen = [];
+  const out = terrio.warp(bytes, {
+    wm: 2000,
+    progress(fraction) {
+      seen.push(fraction);
+      if (fraction === 0) {
+        const nested = [];
+        terrio.warp(plain, { progress: (value) => nested.push(value) }).free();
+        assert.equal(nested[0], 0);
+        assert.equal(nested.at(-1), 1);
+        assert.throws(() => terrio.warp(plain, { progress: () => false }), /cancelled/i);
+      }
+    },
+  });
+  assert.equal(seen[0], 0);
+  assert.equal(seen.at(-1), 1);
+  assert.ok(seen.some((fraction) => fraction > 0 && fraction < 1));
+  assert.ok(seen.every((fraction, index) => index === 0 || fraction >= seen[index - 1]));
+  assert.deepEqual(out.readBand(1), plain.readBand(1));
+  out.free();
+
+  for (const stop of [0, 0.5, 1]) {
+    const reported = [];
+    assert.throws(() => terrio.warp(bytes, {
+      wm: 2000,
+      progress(fraction) {
+        reported.push(fraction);
+        return fraction < stop;
+      },
+    }), /cancelled/i);
+    assert.ok(reported.at(-1) >= stop);
+    if (stop < 1) assert.ok(reported.at(-1) < 1);
+  }
+
+  const failure = new RangeError("callback failed");
+  assert.throws(() => terrio.warp(plain, {
+    progress(fraction) {
+      if (fraction === 1) throw failure;
+    },
+  }), (error) => error === failure);
+  assert.throws(() => terrio.warp(plain, { progress: true }), /progress must be a function/);
+  terrio.warp(plain).free();
+  plain.free();
+});
+
+test("warp progress allows source reads and operations without retaining a borrow", () => {
+  const source = terrio.open(
+    new TextEncoder().encode("ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2\n3 4\n"),
+    "source.asc",
+  );
+  const expected = source.readBand(1);
+  const seen = [];
+  const output = terrio.warp(source, {
+    progress(fraction) {
+      seen.push(fraction);
+      assert.equal(source.width, 2);
+      assert.deepEqual(source.readBand(1), expected);
+      assert.ok(source.info());
+      const translated = terrio.translate(source);
+      assert.deepEqual(translated.readBand(1), expected);
+      translated.free();
+      if (fraction === 0) {
+        const nested = terrio.warp(source);
+        assert.deepEqual(nested.readBand(1), expected);
+        nested.free();
+      }
+    },
+  });
+  assert.equal(seen[0], 0);
+  assert.equal(seen.at(-1), 1);
+  assert.equal(source.width, 2);
+  assert.ok(source.info());
+  assert.deepEqual(output.readBand(1), source.readBand(1));
+  output.free();
+  source.free();
+});
+
 test("warp selects stored overviews for datasets, bytes and repeated shared inputs", () => {
   const rows = Array.from({ length: 32 }, (_, y) => Array.from({ length: 32 }, (_, x) => y * y + x + 0.25).join(" ")).join("\n");
   const plain = terrio.open(new TextEncoder().encode(`ncols 32\nnrows 32\nxllcorner 0\nyllcorner 0\ncellsize 1\n${rows}\n`), "source.asc");

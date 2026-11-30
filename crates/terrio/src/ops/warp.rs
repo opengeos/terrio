@@ -344,8 +344,7 @@ pub struct WarpOptions {
     pub sum_scale: f64,
     /// Reports the warp's progress and can cancel it; `None` (the default) reports nothing.
     /// On the in-memory path (sources read whole) cancellation takes effect only between sources;
-    /// the windowed and streamed paths cancel between output chunks. Rust-only for now: the
-    /// Python and JavaScript bindings do not expose the callback yet.
+    /// the windowed and streamed paths cancel between output chunks.
     pub progress: Option<ProgressCallback>,
 }
 
@@ -2413,7 +2412,14 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
         if super::strips::overwrites(path, paths) {
             return Err(Error::InvalidArgument("a VRT cannot replace its source".into()));
         }
+        let progress = o.progress.as_ref().map(|c| Progress::new(c.clone()));
+        if let Some(p) = &progress {
+            p.report(0.0)?;
+        }
         let document = super::vrt::VirtualRaster::warped(&paths[0], o)?;
+        if let Some(p) = &progress {
+            p.report(1.0)?;
+        }
         return Ok(crate::memfs::write(std::path::Path::new(path), document.to_xml())?);
     }
     if paths.is_empty() {
@@ -11503,11 +11509,16 @@ mod tests {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let sink = seen.clone();
             let mut options = options.clone();
+            let output = dir.path().join(format!("cancelled-{stop}.tif"));
+            let partial = output.clone();
             options.progress = Some(ProgressCallback::from(move |fraction| {
                 sink.lock().unwrap().push(fraction);
-                fraction < stop
+                if fraction >= stop {
+                    assert!(partial.is_file(), "the streamed output must exist when cancelled, before cleanup");
+                    return false;
+                }
+                true
             }));
-            let output = dir.path().join(format!("cancelled-{stop}.tif"));
             let result = warp_to_path(&paths, &options, output.to_str().unwrap(), &Default::default());
             assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
             assert!(seen.lock().unwrap().iter().any(|fraction| *fraction >= stop));

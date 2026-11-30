@@ -1294,6 +1294,7 @@ def warp(
     init: Raster | None = None,
     _sum_scale: float = 1.0,
     periodic_longitude: bool | None = None,
+    progress: Callable[[float], object] | None = None,
 ) -> Raster: ...
 def mosaic(
     srcs: _RasterSource | Sequence[_RasterSource],

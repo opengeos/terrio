@@ -39,7 +39,7 @@ class ResourceLimitError(TerrioError, MemoryError):
 
 
 class CancelledError(TerrioError):
-    """An operation was cancelled by its progress callback (`add_overviews(progress=...)`)."""
+    """An operation was cancelled by its progress callback."""
 
 
 class InternalError(TerrioError):
