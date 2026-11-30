@@ -435,7 +435,7 @@ fn placemark_id_prefix(name: &str) -> String {
 
 /// GDAL 3.12 reads the positive decimal prefix as a signed feature ID.
 fn placemark_fid(suffix: &str) -> Option<u64> {
-    let suffix = suffix.trim_start();
+    let suffix = suffix.trim_start_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
     let number = suffix.strip_prefix('+').unwrap_or(suffix);
     let end = number.find(|c: char| !c.is_ascii_digit()).unwrap_or(number.len());
     number[..end].parse::<i64>().ok().filter(|&n| n > 0).map(|n| n as u64)
@@ -1084,6 +1084,19 @@ mod tests {
             <Placemark id="other.20"/></Document></kml>"#;
         let layers = parse(kml, "file").unwrap();
         assert_eq!(layers[0].features.iter().map(|f| f.fid).collect::<Vec<_>>(), [9, 10, 2, 11]);
+    }
+
+    /// GDAL 3.12.1 LIBKML skips C-locale whitespace, preserving Unicode whitespace in numeric IDs.
+    #[test]
+    fn numeric_placemark_ids_skip_only_c_locale_whitespace() {
+        for suffix in [" 9", "\t9", "\n9", "\u{b}9", "\u{c}9", "\r9", " +9"] {
+            assert_eq!(placemark_fid(suffix), Some(9), "{suffix:?}");
+        }
+        for suffix in ["\u{a0}9", "\u{2003}9", " \u{a0}9"] {
+            assert_eq!(placemark_fid(suffix), None, "{suffix:?}");
+        }
+        let layers = parse(r#"<kml><Document><name>L</name><Placemark id="L.&#160;9"/><Placemark/></Document></kml>"#, "file").unwrap();
+        assert_eq!(layers[0].features.iter().map(|feature| feature.fid).collect::<Vec<_>>(), [1, 2]);
     }
 
     #[test]
