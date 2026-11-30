@@ -299,12 +299,14 @@ def main():
                                 )
                             )
                             if not record["same_palette"]:
-                                record["error"] = "output palette differs"
+                                record.setdefault("error", "output palette differs")
                     finally:
                         expected = got = None
             except Exception as error:  # report every case, including CLI errors
                 record = {"error": str(error)}
             record["name"] = name
+            if palette:
+                record.setdefault("same_palette", False)
             records.append(record)
         if args.only is None or "remote" in args.only:
             try:

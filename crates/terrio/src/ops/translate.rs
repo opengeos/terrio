@@ -867,7 +867,7 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     if !lazy {
         if palette_read {
             return Err(Error::Unsupported(
-                "palette Average/RMS translation does not support clipping, scaling or changing the output type".into(),
+                "palette Average/RMS translation does not support partial output coverage, scaling or changing the output type".into(),
             ));
         }
         return match level {

@@ -121,7 +121,12 @@ def test_resampled_palette_reads_match_gdal(palette_sources, kind, window, size,
     data, masks = source.read_resampled_with_masks(size, band=1, window=window, resampling=method)
     assert data.dtype == expected.dtype
     np.testing.assert_array_equal(data, expected)
-    np.testing.assert_array_equal(masks, np.where(expected == nodata, 0, 255))
+    expected_mask = (
+        np.full(expected.shape, 255, np.uint8)
+        if nodata is None
+        else np.where(expected == nodata, 0, 255).astype(np.uint8)
+    )
+    np.testing.assert_array_equal(masks, expected_mask)
     with rio.open(path) as reader:
         got = reader.read(
             1, window=Window(*window), out_shape=size[::-1], resampling=Resampling[method]

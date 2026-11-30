@@ -1027,6 +1027,14 @@ on a whole pixel). At a fractional offset it is resampled there by `-r`, its ker
 reaching the pixels around it, whether the input is read whole (a format such as an Esri ASCII
 grid) or by window.
 
+Paletted `average` and `rms` resampling selects palette colors through the window reader.
+It requires the original output type, no scaling or exponent, and full coverage of the output
+grid. Partial coverage, including past-edge windows and some fractional `--tr` grids, returns
+`Unsupported` instead of averaging raw indices. Integer-palette nodata must also have a finite,
+in-range integer conversion in the source type. These limits apply to CLI/MCP and the Python/JavaScript path or byte translations
+using this reader; Rust's direct in-memory `translate` retains its documented numeric-index
+behavior.
+
 An input without a geotransform of its own (an unreferenced GeoTIFF or JPEG 2000 file) gives an
 output without one, unless `--a-ullr` assigns bounds: a GeoTIFF or COG without a tie point, a JPEG
 2000 file without a GeoJP2 box, and a PNG, JPEG or WebP file without a world file. A CRS alone

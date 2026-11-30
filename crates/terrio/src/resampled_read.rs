@@ -937,6 +937,18 @@ impl LazyRaster {
                     resampled.max = maxima.last().copied().flatten();
                 }
                 let nodata = self.level_band_nodata(&bands, request.level);
+                if colors.is_some()
+                    && bands.iter().zip(&nodata).any(|(&band, &value)| {
+                        band == 1
+                            && value.is_some_and(|value| match self.band_data_type(band) {
+                                DataType::U8 => !(0.0..=f64::from(u8::MAX)).contains(&value.trunc()),
+                                DataType::U16 => !(0.0..=f64::from(u16::MAX)).contains(&value.trunc()),
+                                _ => false,
+                            })
+                    })
+                {
+                    return Err(Error::Unsupported("palette Average/RMS requires nodata representable in the source data type".into()));
+                }
                 let kinds: Vec<MaskKind> =
                     kinds[part.bands.clone()].iter().zip(&bands).map(|(&k, &b)| self.kind_at(k, b, request.level)).collect();
                 let kinds = &kinds;
@@ -2093,6 +2105,18 @@ mod tests {
             [100, 100, 100, 255],
         ];
         ds.band_nodata = vec![Some(2.0), None];
+        // GDAL 3.13.3 casts out-of-range nodata through undefined C++ conversions.
+        // Refuse those integer-palette requests rather than return platform-dependent indices.
+        for nodata in [-9999.0, 300.0] {
+            for resampling in [Resampling::Average, Resampling::Rms] {
+                let mut invalid = ds.clone();
+                invalid.band_nodata[0] = Some(nodata);
+                let error = LazyRaster::from(invalid)
+                    .read_resampled(&ResampledReadOptions { bands: vec![1], size: (6, 1), resampling, ..Default::default() })
+                    .unwrap_err();
+                assert!(matches!(error, Error::Unsupported(_)), "{error}");
+            }
+        }
         let mut transparent = ds.clone();
         transparent.band_nodata.clear();
         transparent.color_table[6][3] = 0;
