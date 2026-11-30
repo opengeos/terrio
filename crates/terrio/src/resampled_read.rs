@@ -235,7 +235,9 @@ impl LazyRaster {
     ///   `GDALDataset::RasterIOResampled` does, a strip of the source at a time. Invalid pixels
     ///   (masked out by the level's mask, their band's nodata value or an alpha band) carry no
     ///   weight. As in GDAL, an overview without a mask of its own is all valid. For palette
-    ///   Average and RMS, the color table determines which indices contribute.
+    ///   Average and RMS, transparent palette entries and the declared nodata index are
+    ///   excluded. As in GDAL 3.13.3, mixed level-mask values do not change their color
+    ///   weights; a wholly invalid RasterIO block still uses its invalid-fill shortcut.
     ///
     /// # Errors
     ///
@@ -682,7 +684,11 @@ impl LazyRaster {
         // The nodata values of the dataset read: a level read alone is one of its own
         // (`gdal_translate -ovr`), whose bands an external overview's tags describe.
         let nodata = self.level_band_nodata(&read.bands, read.fixed.flatten());
-        let colors = if read.bands == [1] {
+        // RasterDataset carries one table for a single-band palette result. Multi-band
+        // outputs, including duplicate band requests, follow window_dataset's no-table policy.
+        let colors = if read.bands == [1]
+            && (self.level_has_color_table(None) || (0..self.overviews().len()).any(|i| self.level_has_color_table(Some(i))))
+        {
             let kinds = self.read_mask_kinds(read);
             let plan = self.plan(read, &kinds);
             let level = plan.first().map_or(read.fixed.flatten(), |part| part.request.level);

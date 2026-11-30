@@ -86,7 +86,8 @@ def palette_sources(tmp_path_factory):
     [
         ("issue", (3, 5, 61, 47), (17, 23)),
         # GDAL's Python API rounds its integer window, while Terrio truncates it.
-        # Fractions below 0.5 give both the same integer companion window.
+        # Fractions below 0.5 give both the same integer companion window; the
+        # floating-point RasterIO offsets and sizes still reach the resampling kernel.
         ("issue", (3.25, 5.25, 61.25, 47.25), (17, 23)),
         ("nodata", (3, 5, 61, 47), (17, 23)),
         ("nodata", (3.25, 5.25, 61.25, 47.25), (17, 23)),
