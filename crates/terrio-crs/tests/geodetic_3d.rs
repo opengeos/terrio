@@ -152,3 +152,35 @@ fn a_crs_proj_lists_nothing_for_keeps_its_transformations() {
         assert!(!op.ballpark && op.name.contains("RRAFG to WGS 84"), "EPSG:{src} -> {dst}: {op:?}");
     }
 }
+
+/// Between a geographic 3D CRS and a CRS without ellipsoidal heights on another prime meridian,
+/// PROJ 9.9.0 keeps the height through the chain that turns the prime meridian and shifts the
+/// datum (NTF to ETRS89 (1) then NTF (Paris) to NTF (1)), as through one shift: ETRS89 (3D) at
+/// 100 m into NTF (Paris) was 57.84 m. The rotation has no step that could move a height, so it
+/// does not make the chain move one. Values: PROJ 9.9.0, no grids, `PROJ_NETWORK=OFF`,
+/// `always_xy=True`, at 100 m.
+#[test]
+fn heights_are_kept_through_a_prime_meridian_chain() {
+    offline();
+    for (src, dst, (x, y), (ex, ey, ez)) in [
+        ("EPSG:4937", "EPSG:4807", (4.6766445, 45.0), (2.600000017321548, 50.000013804862974, 100.0)),
+        ("EPSG:4807", "EPSG:4937", (2.6, 50.0), (4.676644488394176, 44.999987575913835, 100.0)),
+        ("EPSG:4937", "EPSG:27572", (4.6766445, 45.0), (784549.7527930115, 2002673.4052307317, 100.0)),
+        ("EPSG:4937", "EPSG:4818", (15.0, 49.5), (32.66779448867114, 49.500695106165495, 100.0)),
+        ("EPSG:4818", "EPSG:4937", (32.6677945, 49.5006951), (15.000000013983609, 49.500000003730555, 100.0)),
+        ("EPSG:4937", "EPSG:4805", (15.0, 47.5), (32.667635222346135, 47.5004661351822, 100.0)),
+        ("EPSG:4937", "EPSG:4806", (12.0, 42.0), (-0.4521279488857898, 41.999357606685, 100.0)),
+        ("EPSG:4806", "EPSG:4937", (-0.4521279, 41.9993576), (12.000000055227025, 41.9999999944711, 100.0)),
+        ("EPSG:4937", "EPSG:4807+5773", (4.6766445, 45.0), (2.600000017321548, 50.000013804862974, 100.0)),
+        ("EPSG:4807+5773", "EPSG:4937", (2.6, 50.0), (4.676644488394176, 44.999987575913835, 100.0)),
+    ] {
+        let t = Transformer::new(&SpatialRef::parse(src).unwrap(), &SpatialRef::parse(dst).unwrap()).unwrap();
+        let (x2, y2, h) = t.transform_3d(x, y, 100.0).unwrap();
+        // 1e-8 of a degree or grad, 1 mm in metres.
+        let (tol_xy, tol_h): (f64, f64) = if dst == "EPSG:27572" { (1e-3, 1e-3) } else { (1e-8, 1e-3) };
+        assert!(
+            (x2 - ex).abs() < tol_xy && (y2 - ey).abs() < tol_xy && (h - ez).abs() < tol_h,
+            "{src} -> {dst} at ({x}, {y}, 100): ({x2}, {y2}, {h}), PROJ ({ex}, {ey}, {ez})"
+        );
+    }
+}

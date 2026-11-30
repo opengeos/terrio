@@ -775,6 +775,19 @@ pub(crate) fn run_op(op: &Op, p: Point, reverse: bool, three_d: bool) -> Option<
     run(&op.steps, p, reverse, three_d || !op.keeps_height)
 }
 
+/// Whether an operation keeps heights as PROJ runs it beside a CRS without them: flagged so, or
+/// with no step that can change a height (a prime meridian's rotation has no step, a horizontal
+/// grid moves longitudes and latitudes only).
+pub(crate) fn keeps_height(op: &Op) -> bool {
+    op.keeps_height
+        || !op.steps.iter().any(|s| match s {
+            Step::Cart { .. } | Step::VertOffset { .. } | Step::ZFlip | Step::VGridShift { .. } | Step::Deformation { .. } => true,
+            Step::GeogOffset { dh, .. } => *dh != 0.0,
+            Step::GridShift { no_z, .. } => !no_z,
+            _ => false,
+        })
+}
+
 /// Whether an operation keeps heights across its leg at the WGS 84 end only: between 3D CRSs as
 /// PROJ runs it, else as `Def::beside_2d` set it.
 pub(crate) fn keeps_wgs84_leg_height(op: &Op, three_d: bool) -> bool {
