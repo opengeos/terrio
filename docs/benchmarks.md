@@ -535,7 +535,7 @@ The synthetic polygons self-intersect, which terrio's clip and buffer refuse as 
 so those two run on the lines. Outputs are compared by the sources' `id`: a clip splits a line
 that leaves and re-enters the box into parts, one feature each in a single-type layer, so each
 `id`'s geometries are compared as their single parts, each normalized by GEOS (ring starts and
-orientation), in any order. An `id` whose parts have the same WKB as GDAL's is identical.
+orientation, line direction), in any order. An `id` whose parts have the same WKB as GDAL's is identical.
 Otherwise polygons differ by the area of their symmetric difference over the larger area, within
 the buffer's 5e-4 of `scripts/compare_topology_with_gdal.py`, and lines part by part by the largest
 difference of their vertices over the largest coordinate (a different part or vertex count differs

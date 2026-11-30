@@ -2112,6 +2112,10 @@ def test_vector_ops_features_match_gdal_by_id():
     multi = ref([(1, "MULTILINESTRING ((3 0, 2 0), (0 0, 1 0))")])
     assert compare(split, against=multi)["differing"] == 0
     assert compare(split[:1], against=multi)["beyond_tol"] == 1
+    # A reversed line is the same line; a self-intersecting polygon GEOS refuses differs, without failing.
+    assert compare([rows[0], (2, "LINESTRING (10 0, 0 0)")])["differing"] == 0
+    bowtie = compare([(1, "POLYGON ((0 0, 4 4, 4 0, 0 4, 0 0))"), rows[1]], 1.0)
+    assert (bowtie["differing"], bowtie["beyond_tol"]) == (1, 1)
     # Counted in GDAL's features: an id GDAL split into two features counts two.
     two = ref([(1, "LINESTRING (0 0, 1 0)"), (1, "LINESTRING (2 0, 3 0)")])
     c = compare([(1, "LINESTRING (0 0, 1 0)")], 1.0, against=two)

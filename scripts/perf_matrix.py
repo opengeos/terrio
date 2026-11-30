@@ -3055,7 +3055,7 @@ def compare_by_id(out, ref, tol: float) -> dict:
     A clip can split a source feature into several parts, as one multi-geometry or as several
     features with the source's `id` (both tools split a single-type layer's features so), so each
     `id`'s geometries are compared as their single parts, each normalized by GEOS
-    (`OGRGeometry.Normalize`: ring starts and orientation). An `id` is identical when its parts
+    (`OGRGeometry.Normalize`: ring starts and orientation, line direction). An `id` is identical when its parts
     have the same WKB as GDAL's, in any order. Otherwise it differs by a measure of position:
     polygons by the area of their symmetric difference over the larger area, as
     `scripts/compare_topology_with_gdal.py` compares buffers; lines and points part by part (the
@@ -3106,7 +3106,10 @@ def compare_by_id(out, ref, tol: float) -> dict:
             for u, gs in ((ua, a), (ub, b)):
                 for g in gs:
                     u.AddGeometry(g)
-            return ua.SymDifference(ub).GetArea() / (max(ua.GetArea(), ub.GetArea()) or 1)
+            try:
+                return ua.SymDifference(ub).GetArea() / (max(ua.GetArea(), ub.GetArea()) or 1)
+            except RuntimeError:  # GEOS refuses an invalid polygon (the synthetic ones self-intersect)
+                return math.inf
         pa, pb = sorted(vertices(g) for g in a), sorted(vertices(g) for g in b)
         if [len(v) for v in pa] != [len(v) for v in pb]:
             return math.inf
