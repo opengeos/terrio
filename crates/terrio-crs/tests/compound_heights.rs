@@ -21,6 +21,10 @@
 //! the compound CRSs' area of interest and so is listed alone, as `proj_trans` checks no area
 //! when there is one operation: Belfast height to Malin Head height (1) (a 0.037 m offset, for
 //! Northern Ireland) at the centre of Ireland (#1012 item 69).
+//!
+//! Beside the ballpark vertical transformation, PROJ lists its geographic ballpark with the
+//! horizontal transformations even where its list between the geographic CRSs has none (NTF,
+//! NTF (Paris), DHDN): outside their areas it places points by the ballpark (#1012).
 use terrio_crs::{SpatialRef, TransformOptions, Transformer};
 
 fn offline() {
@@ -154,4 +158,49 @@ fn a_compound_crs_on_a_datum_without_code_is_placed_by_the_ballpark() {
         let op = t.operation_at(-1.0, 51.5, 100.0).unwrap().unwrap();
         assert!(op.ballpark && op.accuracy.is_none(), "{src}: {op:?}");
     }
+}
+
+/// Outside the areas of the horizontal transformations chained with the ballpark vertical
+/// transformation, PROJ 9.9.0 places points by its geographic ballpark, also for CRSs whose
+/// transformations into WGS 84 hold their whole area: NTF (Paris) + EGM96 height at 128.9 gon,
+/// 44.4 gon into WGS 84 (3D) is not placed by NTF (Paris) to WGS 84 (1), about 180 m away. Inside
+/// the areas, the transformations still place them. Values: PROJ 9.9.0, no grids,
+/// `PROJ_NETWORK=OFF`, `always_xy=True`, at height 0.
+#[test]
+fn ballpark_heights_list_the_geographic_ballpark_too() {
+    offline();
+    for (src, dst, (x, y), (ex, ey, ez)) in [
+        ("EPSG:4807+5773", "EPSG:4979", (128.9, 44.4), (118.34722916666666, 39.96, 0.0)),
+        ("EPSG:4807+5773", "EPSG:4979", (-10.0, 40.0), (-6.662770833333333, 36.0, 0.0)),
+        ("EPSG:4807+5773", "EPSG:4979", (2.6, 50.0), (4.676644479242681, 44.99998757477547, 0.0)),
+        ("EPSG:7400", "EPSG:4979", (128.9, 44.4), (118.34722916666666, 39.96, 0.0)),
+        ("EPSG:27572+5773", "EPSG:4979", (9000000.0, 9000000.0), (133.2652073055765, 25.29822220895453, 0.0)),
+        ("EPSG:4807+5773", "EPSG:4978", (128.9, 44.4), (-2324480.193123216, 4308516.215353316, 4074582.289189505)),
+        ("EPSG:4807+5773", "EPSG:4230+3855", (128.9, 44.4), (118.34722916666666, 39.96, 0.0)),
+        ("EPSG:4807+5773", "EPSG:4230+3855", (2.6, 50.0), (4.677783724919442, 45.0009711269954, 0.0)),
+        ("EPSG:4275+5773", "EPSG:4979", (100.0, 44.4), (100.0, 44.4, 0.0)),
+        ("EPSG:4314+5773", "EPSG:4979", (100.0, 44.4), (100.0, 44.4, 0.0)),
+        ("EPSG:4314+5773", "EPSG:4979", (10.0, 51.0), (9.998803277704889, 50.99875011456012, 0.0)),
+        ("EPSG:4979", "EPSG:4807+5773", (118.34722916666666, 39.96), (128.9, 44.4, 0.0)),
+        // WGS 72 to WGS 84 (1) and (2) are world-wide and, chained with the ballpark vertical
+        // transformation, of unknown accuracy, as the ballpark is: PROJ lists the ballpark first.
+        ("EPSG:4322+5773", "EPSG:4979", (10.0, 45.0), (10.0, 45.0, 0.0)),
+        ("EPSG:4979", "EPSG:4322+5773", (10.0, 45.0), (10.0, 45.0, 0.0)),
+        // Through NTF: PROJ's chains, then its ballpark.
+        ("EPSG:4937", "EPSG:4807+5773", (118.34722916666666, 39.96), (128.9, 44.4, 0.0)),
+        ("EPSG:4937", "EPSG:4275+5773", (100.0, 40.0), (100.0, 40.0, 0.0)),
+    ] {
+        let t = transformer(src, dst, &TransformOptions::default()).unwrap();
+        let got = t.transform_3d(x, y, 0.0).unwrap();
+        // 1 mm, or about 1e-8 of a degree or grad.
+        let tol = if f64::abs(ex) > 1000.0 { 1e-3 } else { 1e-8 };
+        for (g, e) in [(got.0, ex), (got.1, ey), (got.2, ez)] {
+            assert!(f64::abs(g - e) < tol, "{src} -> {dst} at ({x}, {y}): {got:?}, PROJ ({ex}, {ey}, {ez})");
+        }
+    }
+    // Between CRSs that differ by their prime meridians alone, PROJ lists no geographic ballpark:
+    // NTF (Paris) to NTF (1) is used, as PROJ 9.9.0 names it (`get_last_used_operation`).
+    let t = transformer("EPSG:4807+5773", "EPSG:4275+3855", &TransformOptions::default()).unwrap();
+    let op = t.operation_at(2.6, 50.0, 0.0).unwrap().unwrap();
+    assert_eq!(op.name, "Transformation from EGM96 height to EGM2008 height (ballpark vertical transformation) + NTF (Paris) to NTF (1)");
 }

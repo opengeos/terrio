@@ -532,6 +532,20 @@ impl Route {
             for leg in list.iter_mut() {
                 leg.op = Arc::new(ctx.framed((*leg.op).clone()));
             }
+            // PROJ lists its geographic ballpark beside the transformations it chains with the
+            // ballpark vertical transformation, even where its list between the geographic CRSs
+            // has none: from NTF (Paris) + EGM96 height outside France, PROJ 9.9.0 places points
+            // into WGS 84 (3D) by the ballpark, not by NTF (Paris) to WGS 84 (1). Not beside a
+            // CRS's own shift (a WKT 2 `BOUNDCRS`, `+towgs84`: an operation without a name),
+            // which PROJ uses alone, nor between CRSs that differ by their prime meridians alone
+            // (NTF (Paris) + EGM96 height to NTF + EGM2008 height), where PROJ lists none.
+            let own = src.rotation_only_to(dst)
+                || src.bound_to(dst).is_some()
+                || dst.bound_to(src).is_some()
+                || list.iter().any(|l| l.op.name.is_empty());
+            if !own && !list.is_empty() && !list.iter().any(|l| l.op.ballpark) {
+                list.push(Leg { op: Arc::new(ballpark_op(src, dst)), reverse: false });
+            }
             sort_legs(&mut kind, aoi);
         }
         Self {
@@ -1313,8 +1327,10 @@ fn finish(mut out: Vec<(SortKey, Chain)>, ctx: &OperationContext) -> Kind {
     let aoi = ctx.aoi();
     out.sort_by(|x, y| x.0.cmp(&y.0));
     // PROJ drops its ballpark when a chain that needs no grid holds the area of interest, even
-    // one it then drops itself.
-    let ballpark = !aoi.is_some_and(|a| out.iter().any(|(_, c)| !c.rank.needs_grids() && contains(&c.rank.bounds, a)));
+    // one it then drops itself, but not beside the ballpark vertical transformation (see
+    // `Route::build`).
+    let ballpark =
+        ctx.ballpark_heights || !aoi.is_some_and(|a| out.iter().any(|(_, c)| !c.rank.needs_grids() && contains(&c.rank.bounds, a)));
     let chains = remove_uninteresting(out.into_iter().map(|(_, c)| c).collect());
     Kind::Chains { chains, ballpark: ballpark.then(|| ballpark_op(ctx.src, ctx.dst)) }
 }
