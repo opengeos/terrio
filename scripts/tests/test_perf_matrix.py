@@ -1326,11 +1326,14 @@ def test_zarr_write_reference_of_many_bands_gets_the_sources_crs(tmp_path):
     n, raw = perf_matrix.ZarrWrite.reference(str(tmp_path / "src.tif"), str(tmp_path / "ref.zarr"), driver, options)
     assert (n, raw) == (3 * 64 * 64, 3 * 64 * 64 * 2)
     vrt = tmp_path / "ref.zarr.vrt"
-    if gdal.Open(str(tmp_path / "ref.zarr")).GetSpatialRef() is not None:  # not GDAL 3.13.3's behavior
-        pytest.skip(f"GDAL {gdal.__version__} keeps a multi-band Zarr array's CRS: the VRT path is not exercised")
-    assert gdal.Open(str(vrt)).GetSpatialRef().GetAuthorityCode(None) == "32631"
+    # GDAL 3.13.3 loses the CRS and the VRT carries it; a GDAL that keeps it needs no VRT. Either
+    # way the reference compared has the source's CRS.
+    kept = gdal.Open(str(tmp_path / "ref.zarr")).GetSpatialRef() is not None
+    assert vrt.exists() != kept
+    reference = tmp_path / "ref.zarr" if kept else vrt
+    assert gdal.Open(str(reference)).GetSpatialRef().GetAuthorityCode(None) == "32631"
     gdal.Translate(str(tmp_path / "out.tif"), str(tmp_path / "src.tif"))
-    assert perf_matrix.GeoTiffWrite.compare(tmp_path / "out.tif", vrt, 0)["mismatch"] is None  # pixels and metadata only
+    assert perf_matrix.GeoTiffWrite.compare(tmp_path / "out.tif", reference, 0)["mismatch"] is None  # pixels and metadata only
 
 
 @pytest.mark.parametrize("fmt", ["ZARR_V2", "ZARR_V3"])

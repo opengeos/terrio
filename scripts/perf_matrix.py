@@ -2627,7 +2627,7 @@ class ZarrWrite(GeoTiffWrite):
 
         out = super().reference(src, ref, driver, options)
         if gdal.Open(ref).GetSpatialRef() is None:  # a multi-band array: see the class
-            gdal.Translate(ref + ".vrt", ref, format="VRT", outputSRS=gdal.Open(src).GetSpatialRef())
+            gdal.Translate(ref + ".vrt", ref, format="VRT", outputSRS=gdal.Open(src).GetProjection())
         return out
 
     @staticmethod
@@ -2641,17 +2641,17 @@ class ZarrWrite(GeoTiffWrite):
             Zarr v2's `compressor`, or Zarr v3's `codecs`, in order; `[]` uncompressed (v2).
 
         Raises:
-            ValueError: The store holds no array of two or more dimensions.
+            ValueError: The store holds no array, or more than one, of two or more dimensions.
         """
-        for meta in sorted([*store.glob("*/.zarray"), *store.glob("*/zarr.json")]):
-            m = json.loads(meta.read_text())
-            if len(m.get("shape", [])) < 2:
-                continue
-            if "codecs" in m:
-                return [(c["name"], c.get("configuration", {}).get("level")) for c in m["codecs"]]
-            c = m.get("compressor")
-            return [(c["id"], c.get("level"))] if c else []
-        raise ValueError(f"{store}: no raster array")
+        metas = [json.loads(p.read_text()) for p in sorted([*store.glob("*/.zarray"), *store.glob("*/zarr.json")])]
+        rasters = [m for m in metas if len(m.get("shape", [])) >= 2]
+        if len(rasters) != 1:
+            raise ValueError(f"{store}: {len(rasters)} raster arrays, one expected")
+        m = rasters[0]
+        if "codecs" in m:
+            return [(c["name"], c.get("configuration", {}).get("level")) for c in m["codecs"]]
+        c = m.get("compressor")
+        return [(c["id"], c.get("level"))] if c else []
 
     @classmethod
     def compare(cls, path: Path, ref: Path, tol: float) -> dict:
