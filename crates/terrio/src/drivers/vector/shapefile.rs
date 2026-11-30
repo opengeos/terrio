@@ -388,8 +388,8 @@ pub(crate) fn geometry_intersects(geometry: &Geometry, (x0, y0, x1, y1): (f64, f
 
 /// Searches a Shapelib / GDAL `.qix` quadtree spatial index (`SQT`) for 0-based shape indices
 /// whose containing node overlaps `rect = (min_x, min_y, max_x, max_y)` (already normalized via
-/// [`super::corners_extent`]). Reads only the 16-byte header and the nodes along overlapping
-/// branches, seeking past non-overlapping subtrees.
+/// [`super::corners_extent`]). Reads the 16-byte file header and each visited node's header,
+/// seeking past the subtrees of non-overlapping nodes.
 ///
 /// Returns `Ok(None)` when the `.qix` file is malformed, truncated, or disagrees with `shx_count`,
 /// so the caller can fall back to an unindexed `.shp` scan.
