@@ -590,7 +590,8 @@ python scripts/perf_matrix.py run --format warp              # operations, on th
 python scripts/perf_matrix.py run --format terrain --access slope slope_t1
 python scripts/perf_matrix.py fixtures --format vectorize    # the GeoTIFF fixtures and the class map
 python scripts/perf_matrix.py run --format vectorize --access contour
-python scripts/perf_matrix.py run --format vector-ops --access clip   # the FlatGeobuf fixtures
+python scripts/perf_matrix.py fixtures --format vector-ops   # the FlatGeobuf fixtures
+python scripts/perf_matrix.py run --format vector-ops --access clip
 
 python scripts/perf_matrix.py fixtures --format rasterize    # the FlatGeobuf fixtures
 python scripts/perf_matrix.py run --format rasterize
