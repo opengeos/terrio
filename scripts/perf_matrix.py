@@ -2923,7 +2923,8 @@ class FlatGeobufWrite(GeoParquetWrite):
     GDAL does by default (`SPATIAL_INDEX=YES`). After each terrio sample, the output is compared
     with GDAL's reference: every feature's attributes and normalized geometry, field names and
     types and the CRS (`benchmark_validation.compare_vectors`, in any order: both writers sort the
-    features along the index), then whether both have a spatial index. Reference: GDAL 3.13.3.
+    features along the index), then whether both have a spatial index and the same geometry column
+    name (none in FlatGeobuf). Reference: GDAL 3.13.3.
     """
 
     DRIVER = GDAL_FORMAT = "FlatGeobuf"
@@ -2973,6 +2974,9 @@ class FlatGeobufWrite(GeoParquetWrite):
         index = [ds.GetLayer(0).TestCapability(ogr.OLCFastSpatialFilter) for ds in (a, b)]
         if mismatch is None and index[0] != index[1]:
             mismatch = f"spatial index {index[0]} vs GDAL's {index[1]}"
+        column = [ds.GetLayer(0).GetGeometryColumn() for ds in (a, b)]  # FlatGeobuf: '' in both
+        if mismatch is None and column[0] != column[1]:
+            mismatch = f"geometry column {column[0]!r} vs GDAL's {column[1]!r}"
         return {"tol": 0, "n": a.GetLayer(0).GetFeatureCount(), "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "mismatch": mismatch}
 
 
@@ -2981,9 +2985,9 @@ class GeoPackageWrite(FlatGeobufWrite):
 
     terrio's GeoPackage writer takes no options: it writes an R-tree and names the geometry column
     `geom`; GDAL is given the same (`SPATIAL_INDEX=YES`, `GEOMETRY_NAME=geom`). The output is
-    compared as `FlatGeobufWrite`'s, the R-tree as the spatial index. A GeoPackage records its
-    write time (`gpkg_contents.last_change`), so its outputs normally differ and every sample is
-    compared.
+    compared as `FlatGeobufWrite`'s, the R-tree as the spatial index, and so is the geometry
+    column's name. A GeoPackage records its write time (`gpkg_contents.last_change`), so its
+    outputs normally differ and every sample is compared. Reference: GDAL 3.13.3.
     """
 
     DRIVER = GDAL_FORMAT = "GPKG"
