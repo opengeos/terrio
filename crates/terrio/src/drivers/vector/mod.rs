@@ -12,7 +12,6 @@ pub(crate) fn document_error(format: &str, detail: impl std::fmt::Display) -> cr
 /// swapped, such as `(10, 10, 0, 0)`) as the rectangle it spans, as `SpatialFilter` takes it. A NaN
 /// corner gives the empty rectangle `(+inf, +inf, -inf, -inf)`, which every reader's test
 /// excludes, whether it compares for overlap (`min <= x1`) or for separation (`min > x1`).
-#[cfg_attr(not(any(feature = "parquet", feature = "flatgeobuf", feature = "sqlite")), allow(dead_code))]
 pub(crate) fn corners_extent((x0, y0, x1, y1): (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
     if [x0, y0, x1, y1].iter().any(|v| v.is_nan()) {
         return (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -201,10 +200,11 @@ pub(crate) fn read(path: &str, driver: VectorDriver, options: &VectorOpenOptions
         VectorDriver::XLSX => xlsx::read(path, &options.layers, &options.xlsx)?,
         #[cfg(feature = "parquet")]
         VectorDriver::Parquet => vec![geoparquet::read_filtered(path, options.spatial_filter)?],
-        VectorDriver::Shapefile if options.has_range() => {
-            vec![shapefile::read_range(path, options.skip_features, options.max_features, &options.shapefile)?]
-        }
-        VectorDriver::Shapefile => vec![shapefile::read(path, &options.shapefile)?],
+        VectorDriver::Shapefile => vec![match options.spatial_filter {
+            Some(bbox) => shapefile::read_filtered(path, bbox, options.skip_features, options.max_features, &options.shapefile)?,
+            None if options.has_range() => shapefile::read_range(path, options.skip_features, options.max_features, &options.shapefile)?,
+            None => shapefile::read(path, &options.shapefile)?,
+        }],
         VectorDriver::GML => gml::read(path)?,
         VectorDriver::GPX => gpx::read(path)?,
         VectorDriver::KML => kml::read(path)?,
@@ -318,7 +318,12 @@ pub(crate) fn read_parts(
             let dbf = sidecar("dbf");
             let prj_name = std::path::Path::new(name).with_extension("prj");
             let prj = sidecar("prj").and_then(|bytes| shapefile::decode_prj(bytes, &prj_name.display().to_string()));
-            Ok(vec![shapefile::parse(main, dbf.as_deref(), prj.as_deref(), text("cpg").as_deref(), stem, &options.shapefile)?])
+            let mut layer = shapefile::parse(main, dbf.as_deref(), prj.as_deref(), text("cpg").as_deref(), stem, &options.shapefile)?;
+            if let Some(bbox) = options.spatial_filter {
+                let rect = corners_extent(bbox);
+                layer.features.retain(|f| f.geometry.as_ref().is_some_and(|g| shapefile::geometry_intersects(g, rect)));
+            }
+            Ok(vec![layer])
         }
         VectorDriver::MapInfo if crate::formats::extension(name).as_deref() == Some("tab") => {
             let dat = sidecar("dat").ok_or_else(|| crate::Error::InvalidData(format!("'{name}': no .dat file")))?;

@@ -163,7 +163,7 @@ fn streamed_reads_match_whole_reads() {
 fn spatial_filters_apply_to_streams() {
     let dir = tempfile::tempdir().unwrap();
     let layer = sample(200);
-    for ext in ["gpkg", "parquet"] {
+    for ext in ["gpkg", "parquet", "shp"] {
         let path = dir.path().join(format!("s.{ext}")).to_string_lossy().into_owned();
         crate::write_vector(std::slice::from_ref(&layer), &path, &Default::default()).unwrap();
         let options = VectorOpenOptions { spatial_filter: Some((-90.0, 0.0, -50.0, 50.0)), ..Default::default() };
