@@ -1,5 +1,10 @@
 # Testing Against GDAL
 
+The Node.js regression `native 64-bit TIFF nodata masks preserve exact integer tags`
+checks signed/unsigned BigInt pixels, native ASCII nodata tags, cropped masks and
+combined reads through the WebAssembly bindings. Its four synthetic TIFF fixtures
+were independently checked with GDAL 3.10.3.
+
 `python -m pytest python/tests/test_rasterize_background.py` checks shapefile elevation edits
 over an existing DEM against GDAL's update rasterization: lines and polygons, signed values,
 overlaps, replace/add and all-touched modes, exact samples, nodata masks, type, CRS,
