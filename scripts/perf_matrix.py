@@ -2426,7 +2426,7 @@ class ZarrWrite(GeoTiffWrite):
             `("Zarr", options)`.
         """
         comp = ZarrWrite.FIXTURES[name][1]
-        o = {"FORMAT": "ZARR_V3" if access == "v3" else "ZARR_V2", "COMPRESS": comp}
+        o = {"FORMAT": {"v2": "ZARR_V2", "v3": "ZARR_V3", "v2_threads1": "ZARR_V2"}[access], "COMPRESS": comp}
         if comp == "ZSTD":
             o["ZSTD_LEVEL"] = "1"  # terrio's level
         return "Zarr", o

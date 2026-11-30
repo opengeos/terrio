@@ -1315,7 +1315,7 @@ def test_zarr_write_reference_of_many_bands_gets_the_sources_crs(tmp_path):
     vrt = tmp_path / "ref.zarr.vrt"
     if gdal.Open(str(tmp_path / "ref.zarr")).GetSpatialRef() is not None:  # not GDAL 3.13.3's behavior
         assert not vrt.exists()
-        return
+        pytest.skip("this GDAL keeps a multi-band Zarr array's CRS: no VRT is needed")
     assert gdal.Open(str(vrt)).GetSpatialRef().GetAuthorityCode(None) == "32631"
     gdal.Translate(str(tmp_path / "out.tif"), str(tmp_path / "src.tif"))
     assert perf_matrix.GeoTiffWrite.compare(tmp_path / "out.tif", vrt, 0)["mismatch"] is None  # pixels and metadata only
