@@ -3228,7 +3228,7 @@ PROJ_CASES = {
             "PROJ 9.7.1, no grids: OSGB36 to WGS 84 (3), within 1 mm, with or without ONLY_BEST=YES",
         ),
         "ballpark_heights_list_the_geographic_ballpark_too": (
-            "NTF (Paris), NTF and DHDN compound CRSs to and from WGS 84 (3D), geocentric and ED50 + EGM2008,"
+            "NTF (Paris), NTF, DHDN and WGS 72 compound CRSs to and from WGS 84 (3D), geocentric and ED50 + EGM2008,"
             " outside and inside their transformations' areas",
             TOLERANCE, "PROJ 9.9.0 (pyproj, no grids): within 1 mm, PROJ's geographic ballpark outside the areas",
         ),

@@ -182,6 +182,10 @@ fn ballpark_heights_list_the_geographic_ballpark_too() {
         ("EPSG:4314+5773", "EPSG:4979", (100.0, 44.4), (100.0, 44.4, 0.0)),
         ("EPSG:4314+5773", "EPSG:4979", (10.0, 51.0), (9.998803277704889, 50.99875011456012, 0.0)),
         ("EPSG:4979", "EPSG:4807+5773", (118.34722916666666, 39.96), (128.9, 44.4, 0.0)),
+        // WGS 72 to WGS 84 (1) and (2) are world-wide and, chained with the ballpark vertical
+        // transformation, of unknown accuracy, as the ballpark is: PROJ lists the ballpark first.
+        ("EPSG:4322+5773", "EPSG:4979", (10.0, 45.0), (10.0, 45.0, 0.0)),
+        ("EPSG:4979", "EPSG:4322+5773", (10.0, 45.0), (10.0, 45.0, 0.0)),
         // Through NTF: PROJ's chains, then its ballpark.
         ("EPSG:4937", "EPSG:4807+5773", (118.34722916666666, 39.96), (128.9, 44.4, 0.0)),
         ("EPSG:4937", "EPSG:4275+5773", (100.0, 40.0), (100.0, 40.0, 0.0)),
