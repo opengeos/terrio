@@ -2590,7 +2590,8 @@ class FlatGeobufWrite(GeoParquetWrite):
         mismatch = next(iter(compare_vectors(a, b)), None)
         if mismatch and mismatch.startswith("vector validation "):  # the runner's GEOS or sort, not the output
             raise RuntimeError(mismatch)
-        if a.GetLayerCount() == 0:  # compare_vectors gave the difference
+        if a.GetLayerCount() == 0 or b.GetLayerCount() == 0:  # nothing to compare feature by feature
+            mismatch = mismatch or f"{a.GetLayerCount()} layers vs GDAL's {b.GetLayerCount()}"
             return {"tol": 0, "n": 0, "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "mismatch": mismatch}
         index = [ds.GetLayer(0).TestCapability(ogr.OLCFastSpatialFilter) for ds in (a, b)]
         if mismatch is None and index[0] != index[1]:

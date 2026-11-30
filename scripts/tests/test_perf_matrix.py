@@ -1306,7 +1306,25 @@ def test_indexed_vector_write_comparison_checks_features_and_index(tmp_path, fmt
     assert "attributes" in w.compare(write("value", value=2.5), ref)["mismatch"]
     no_index = [o.replace("=YES", "=NO") for o in w.LCO]
     assert w.compare(write("noindex", lco=no_index), ref)["mismatch"] == "spatial index False vs GDAL's True"
-    assert all(src in perf_matrix.GeoParquet.FIXTURES and w.axes(name) for name, src in w.FIXTURES.items())
+    layout = {"flatgeobuf-write": "spatial index", "geopackage-write": "R-tree"}[fmt]
+    for name, src in w.FIXTURES.items():
+        dtype = perf_matrix.GeoParquet.FIXTURES[src][0]
+        assert w.axes(name) == {"codec": w.DRIVER, "dtype": dtype, "layout": layout}
+
+
+def test_vector_write_comparison_reports_outputs_without_layers(monkeypatch):
+    """Two outputs without a layer are a mismatch, not an empty agreement."""
+    ogr = pytest.importorskip("osgeo.ogr")
+    import benchmark_validation
+
+    class Empty:
+        def GetLayerCount(self):
+            return 0
+
+    monkeypatch.setattr(ogr, "Open", lambda path: Empty())
+    monkeypatch.setattr(benchmark_validation, "compare_vectors", lambda a, b: [])
+    w = perf_matrix.FORMATS["geopackage-write"]
+    assert w.compare("a.gpkg", "b.gpkg")["mismatch"] == "0 layers vs GDAL's 0"
 
 
 def test_gdal_cog_writes_get_the_cog_drivers_option_names(monkeypatch, tmp_path):
