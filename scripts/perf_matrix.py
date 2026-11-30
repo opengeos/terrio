@@ -3342,6 +3342,8 @@ def compare_by_id(out, ref, tol: float) -> dict:
 
     from osgeo import ogr, osr
 
+    ogr.UseExceptions()  # GEOS refusing a polygon raises, as `diff` expects
+
     def parts(rows):
         """`{id: [single parts]}`, each part normalized."""
         out = {}
