@@ -2051,6 +2051,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.color_table[1], [0, 255, 0, 255]);
+        for options in [
+            crate::ops::translate::TranslateOptions { output_type: Some(DataType::F32), ..Default::default() },
+            crate::ops::translate::TranslateOptions { scale: Some(Default::default()), ..Default::default() },
+            crate::ops::translate::TranslateOptions { exponent: Some(1.0), ..Default::default() },
+        ] {
+            let error = crate::ops::translate::translate_path(
+                path.to_str().unwrap(),
+                &crate::ops::translate::TranslateOptions {
+                    out_size: Some((crate::ops::translate::Size::Pixels(1), crate::ops::translate::Size::Pixels(1))),
+                    resampling: Some(Resampling::Average),
+                    ..options
+                },
+                OverviewSelection::Auto,
+            )
+            .unwrap_err();
+            assert!(matches!(error, Error::Unsupported(_)), "{error}");
+        }
     }
 
     /// GDAL 3.13.3's palette branch matches RGB distances in index order and ignores alpha zero.

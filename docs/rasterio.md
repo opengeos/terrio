@@ -34,7 +34,9 @@ It needs only NumPy and [affine](https://github.com/rasterio/affine) (installed 
   are the overviews, and a window decodes only the tiles, precincts and code blocks it covers.
   Reads at a lower resolution go through the overviews as GDAL's would, with GDAL's choice of
   overview and its nearest-neighbour arithmetic. Average and RMS on paletted bands use the
-  selected level's colors and return the closest palette index. Other formats terrio reads
+  selected level's colors and return the closest palette index on the core read path.
+  Reads using PAM nodata overrides, explicitly opened overview levels, subclass hooks or
+  other fallback conditions still resample palette indices numerically. Other formats terrio reads
   (ASCII grids, ERDAS Imagine, ENVI, netCDF, Zarr...) are read whole when opened.
 - **Georeferencing.** Rotated and south-up transforms are read and written (a GeoTIFF
   `ModelTransformationTag`, as GDAL writes them) and warped as GDAL warps them; GCPs (GeoTIFF tie
