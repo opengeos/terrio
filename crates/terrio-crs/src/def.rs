@@ -1747,6 +1747,29 @@ impl Def {
         Some((e * self.to_deg + pm, n * self.to_deg))
     }
 
+    /// Whether both endpoints have exactly the same geographic coordinate conversion.
+    pub(super) fn same_geographic_coordinates(&self, dst: &Self) -> bool {
+        self.is_geographic()
+            && dst.is_geographic()
+            && !self.ocentric
+            && !dst.ocentric
+            && self.inverted_degrees == dst.inverted_degrees
+            && self.to_deg == dst.to_deg
+            && self.axis == dst.axis
+            && self.pm == dst.pm
+            && self.lam0 == dst.lam0
+            && self.over == dst.over
+            && matches!(self.axis, [b'e' | b'w', b'n' | b's'] | [b'n' | b's', b'e' | b'w'])
+    }
+
+    /// Whether projecting an unchanged point between matching geographic definitions kept
+    /// its original longitude revolution.
+    pub(super) fn retains_longitude_revolution(&self, input: (f64, f64), projected: (f64, f64)) -> bool {
+        let (lon, projected_lon) = if matches!(self.axis[0], b'e' | b'w') { (input.0, projected.0) } else { (input.1, projected.1) };
+        // A normalized longitude can differ by an entire revolution. Keep that normalization.
+        self.over || ((lon - projected_lon) * self.to_deg).abs() < 180.0
+    }
+
     /// The coordinates in this CRS of a geodetic point (radians, east of Greenwich).
     pub fn project(&self, lon: f64, lat: f64) -> Option<(f64, f64)> {
         let lon = lon - self.pm;

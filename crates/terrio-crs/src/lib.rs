@@ -2337,6 +2337,7 @@ pub struct Transformer {
     cartesian_src: Option<Def>,
     cartesian_dst: Option<Def>,
     identity: bool,
+    matching_geographic_coordinates: bool,
     route: route::Route,
     best_route: std::sync::OnceLock<route::Route>,
     bounds_reverse_route: std::sync::OnceLock<route::Route>,
@@ -2644,6 +2645,7 @@ impl Transformer {
     /// measured for the 2D [`transform`](Self::transform) that the warper calls.
     pub fn with_reverse_degree_division(mut self) -> Self {
         if !self.web_mercator_to_wgs84 && !self.wgs84_to_web_mercator {
+            // Both endpoints change together, so their cached coordinate match still applies.
             self.src.inverted_degrees = true;
             self.dst.inverted_degrees = true;
         }
@@ -2754,10 +2756,12 @@ impl Transformer {
         });
         let src_horizontal = s.horizontal();
         let identity = src.same_as(dst) && motion.is_none();
+        let matching_geographic_coordinates = cartesian_src.is_none() && cartesian_dst.is_none() && s.same_geographic_coordinates(&d);
         let wgs84_to_web_mercator = web_mercator_to_wgs84(dst, src);
         let web_mercator_to_wgs84 = web_mercator_to_wgs84(src, dst);
         Ok(Self {
             identity,
+            matching_geographic_coordinates,
             src_ref: src.clone(),
             dst_ref: dst.clone(),
             src: s,
@@ -3160,8 +3164,21 @@ impl Transformer {
         if refused_ballpark.get() {
             return Err(Error::NoOperation("ALLOW_BALLPARK=NO: no non-ballpark coordinate operation for this point".into()));
         }
-        let (tx, ty) = self.dst.project(q.lon, q.lat).ok_or_else(fail)?;
+        let (tx, ty) = self.project_after_operation((x, y), (lon, lat), q).ok_or_else(fail)?;
         Ok((tx, ty, q.h))
+    }
+
+    /// Keep the original geographic coordinates when the operation left their horizontal values
+    /// intact and projecting back only adds rounding error. The caller still uses the new height.
+    fn project_after_operation(&self, input: (f64, f64), lon_lat: (f64, f64), output: datum::Point) -> Option<(f64, f64)> {
+        let projected = self.dst.project(output.lon, output.lat)?;
+        if self.matching_geographic_coordinates
+            && lon_lat == (output.lon, output.lat)
+            && self.src.retains_longitude_revolution(input, projected)
+        {
+            return Some(input);
+        }
+        Some(projected)
     }
 
     /// Transforms a point with a height. Between CRSs that both have heights (geographic 3D and
@@ -3521,7 +3538,7 @@ impl Transformer {
                 Some(route) => route.apply(&h.dst.defs[*j], r.lon.to_degrees(), r.lat.to_degrees(), r, false).ok_or_else(fail)?,
                 None => r,
             };
-            let (tx, ty) = self.dst.project(r.lon, r.lat).ok_or_else(fail)?;
+            let (tx, ty) = self.project_after_operation((x, y), (lon, lat), r).ok_or_else(fail)?;
             return Ok((tx, ty, self.dst.vertical().map_or(r.h, |v| v.height_of(r.h))));
         }
         if self.dst.vertical().is_some_and(|v| !v.ballpark) {
@@ -3533,7 +3550,7 @@ impl Transformer {
             route::note(None, false, route::OpKind::Vertical);
         }
         let q = h.middle(i, 0).apply(&h.src.defs[i], sx, sy, p, true).ok_or_else(fail)?;
-        let (tx, ty) = self.dst.project(q.lon, q.lat).ok_or_else(fail)?;
+        let (tx, ty) = self.project_after_operation((x, y), (lon, lat), q).ok_or_else(fail)?;
         // From or into a vertical CRS without a transformation: PROJ's ballpark vertical
         // transformation, which keeps the height, not the ellipsoidal height the horizontal datum
         // shift changes.
