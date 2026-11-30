@@ -277,11 +277,11 @@ def suite_summaries(ctx):
     )
     _code, out, err = run([sys.executable, str(SCRIPTS / "compare_with_gdal.py"), "--pixels", "--fids", ctx.data], {"TERRIO_BIN": ctx.terrio})
     for line in out.splitlines():
-        m = re.match(r"^(OK|DIFF|FAIL)\s+([^:]+?)(?::\s*(.*))?$", line)
+        m = re.match(r"^(OK|DIFF|FAIL|SKIP)\s+([^:]+?)(?::\s*(.*))?$", line)
         if m:
-            status = IDENTICAL if m[1] == "OK" else DIFFERS
+            status = {"OK": IDENTICAL, "SKIP": NOT_COMPARED}.get(m[1], DIFFERS)
             s.cases.append(Case(group_of_file(m[2], ctx.names), m[2], status, m[3] or ""))
-    if not s.cases:
+    if not any(case.status != NOT_COMPARED for case in s.cases):
         s.error = tail(err or out)
     return s
 
@@ -414,6 +414,11 @@ def vector_file_fid_cases(data):
     Yields:
         Case recording each driver's ordered FID comparison or unavailable fixture.
     """
+    missing = missing_modules("terrio", "pyarrow")
+    if missing:
+        yield Case("FIDs", "supplemental file FIDs", NOT_COMPARED, "needs " + ", ".join(missing))
+        return
+
     import sqlite3
     from contextlib import closing
 
@@ -461,7 +466,10 @@ def suite_vector_roundtrip(ctx):
         "reads from the original, but for the differences GDAL's reading of `ogr2ogr`'s own "
         "conversion into that format has too (KML naming the `name` field `Name`, shapefiles "
         "truncating field names, MapInfo rounding coordinates to its grid, CSV files without a "
-        "CRS). For every source and output, both readers must return exactly the same FIDs in each layer.",
+        "CRS). For every source and output, both readers must return exactly the same FIDs in each layer. "
+        "Known differences: the countries MBTiles and PMTiles fixtures start at FID 0 in Terrio "
+        "and at 32 and 8 respectively in GDAL; their archive FID mappings are reported as differences. "
+        "The standalone MVT fixture's 176 FIDs match exactly.",
     )
     errors = []
     for src, exts in VECTOR_ROUNDTRIPS:
@@ -472,6 +480,10 @@ def suite_vector_roundtrip(ctx):
         )
         found = False
         for line in out.splitlines():
+            skipped = re.match(r"^SKIP\s+ordered FIDs:\s*(.*)$", line)
+            if skipped:
+                s.cases.append(Case("FIDs", f"{src} ordered FIDs", NOT_COMPARED, skipped[1]))
+                continue
             m = re.match(r"^(OK|DIFF|FAIL)\s+(\S+) -> (\S+?)(?::\s*(.*))?$", line)
             if m:
                 found = True
@@ -479,7 +491,7 @@ def suite_vector_roundtrip(ctx):
                 s.cases.append(Case(group, f"{m[2]} to {m[3]}", IDENTICAL if m[1] == "OK" else DIFFERS, m[4] or ""))
         if not found:
             errors.append(f"{src}: {tail(err or out, 5)}")
-    s.error = "\n".join(errors) if not s.cases else ""
+    s.error = "\n".join(errors) if not any(case.status != NOT_COMPARED for case in s.cases) else ""
     s.cases.extend(vector_file_fid_cases(ctx.data))
     return s
 

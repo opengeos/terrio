@@ -22,6 +22,7 @@ needs NumPy). With ``--fids``, compare each vector layer's complete, ordered fea
 using the local terrio Python bindings and PyArrow. Both readers open the same file.
 """
 
+import importlib.util
 import json
 import math
 import os
@@ -244,6 +245,24 @@ def open_vector(path):
     if path.lower().endswith((".csv", ".tsv")):
         return gdal.OpenEx(path, gdal.OF_VECTOR, open_options=CSV_OPEN_OPTIONS)
     return ogr.Open(path)
+
+
+def fid_comparison_enabled(requested):
+    """Enable requested FID checks when their optional Python dependencies exist.
+
+    Args:
+        requested: Whether the caller requested ordered FID comparisons.
+
+    Returns:
+        Whether to compare FIDs, reporting unavailable checks separately.
+    """
+    if not requested:
+        return False
+    missing = [name for name in ("terrio", "pyarrow") if importlib.util.find_spec(name) is None]
+    if missing:
+        print("SKIP  ordered FIDs: needs " + ", ".join(missing))
+        return False
+    return True
 
 
 def compare_vector_fids(path, reference_path=None):
@@ -528,6 +547,7 @@ def roundtrip_main(args, fids=False):
         args: DATA_DIR, FILE, then the output extensions.
         fids: Compare Terrio and GDAL FIDs on the source and each output.
     """
+    fids = fid_comparison_enabled(fids)
     data, name, exts = args[0], args[1], args[2:]
     src = os.path.join(data, name)
     failed = 0
@@ -660,6 +680,7 @@ def main():
                 else:
                     print(f"OK    {name} {sub}")
         sys.exit(1 if failed else 0)
+    fids = fid_comparison_enabled(fids)
     args = [a for a in sys.argv[1:] if a not in ("--pixels", "--fids")]
     pixels = "--pixels" in sys.argv[1:]
     data = args[0]

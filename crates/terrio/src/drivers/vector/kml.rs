@@ -248,6 +248,8 @@ fn is_feature(e: &Element) -> bool {
 }
 
 /// Parses KML text. `default_name` names a root layer without a name.
+/// Numeric placemark IDs are preserved as GDAL LIBKML reads them, including duplicates.
+/// Writers requiring unique feature IDs may reject such layers.
 pub fn parse(text: &str, default_name: &str) -> Result<Vec<Layer>> {
     Ok(parse_styled(text, default_name)?.0)
 }
@@ -268,6 +270,13 @@ struct LayerBuilder {
     libkml_names: LayerNames,
 }
 
+struct LayerContainer<'a> {
+    name: String,
+    id_name: String,
+    features: Vec<&'a Element>,
+    element: &'a Element,
+}
+
 /// The layers of a document, adding its styles to the dataset. `member` is its name in a KMZ archive
 /// holding the documents `members`. With `root_layer`, the root container is a layer even without
 /// placemarks of its own (a layer document linked from a KMZ's `doc.kml`).
@@ -283,30 +292,39 @@ fn layers_of(
     let mut schemas = Vec::new();
     collect_schemas(root, &mut schemas);
 
-    let mut containers: Vec<(String, Vec<&Element>, &Element)> = Vec::new();
+    let mut containers = Vec::new();
     let top = root.children.iter().find(|c| is_container(c));
     match top {
         Some(top) => {
             let direct: Vec<&Element> = top.children.iter().filter(|c| is_feature(c)).collect();
             if !direct.is_empty() || root_layer {
-                containers.push((top.child_text("name").unwrap_or(default_name).to_string(), direct, top));
+                let name = top.child_text("name").unwrap_or(default_name).to_string();
+                // LIBKML names a linked root after its NetworkLink, independently of the
+                // document name Terrio displays. The caller supplies the member stem for an unnamed link.
+                let id_name = if root_layer { default_name.to_string() } else { name.clone() };
+                containers.push(LayerContainer { name, id_name, features: direct, element: top });
             }
             collect_containers(top, &mut containers);
         }
         None => {
             let direct: Vec<&Element> = root.children.iter().filter(|c| is_feature(c)).collect();
-            containers.push((default_name.to_string(), direct, root));
+            containers.push(LayerContainer {
+                name: default_name.to_string(),
+                id_name: default_name.to_string(),
+                features: direct,
+                element: root,
+            });
         }
     }
     let mut styles = kml_style::Styles::new(root, member, members);
     styles.add_to(&mut dataset.styles, &mut dataset.known_styles);
     containers
         .into_iter()
-        .map(|(name, features, container)| {
+        .map(|container| {
             // LIBKML uses "name (#2)" in placemark IDs. Terrio exposes "name (2)".
-            let prefix = placemark_id_prefix(&dataset.libkml_names.unique(&name, "#"));
-            let mut l = layer(&dataset.names.unique(&name, ""), &prefix, &features, &schemas, &styles);
-            l.extent = container_bounds(container);
+            let prefix = placemark_id_prefix(&dataset.libkml_names.unique(&container.id_name, "#"));
+            let mut l = layer(&dataset.names.unique(&container.name, ""), &prefix, &container.features, &schemas, &styles);
+            l.extent = container_bounds(container.element);
             l
         })
         .collect()
@@ -347,10 +365,17 @@ fn collect_schemas<'a>(e: &'a Element, out: &mut Vec<&'a Element>) {
 }
 
 /// Every container below `e`, depth first, with its own features.
-fn collect_containers<'a>(e: &'a Element, out: &mut Vec<(String, Vec<&'a Element>, &'a Element)>) {
-    for c in e.children.iter().filter(|c| is_container(c)) {
+fn collect_containers<'a>(e: &'a Element, out: &mut Vec<LayerContainer<'a>>) {
+    // GDAL 3.12 LIBKML's ParseLayers numbers unnamed containers by their position in
+    // the parent's Feature array, which excludes styles/metadata but includes other features.
+    let features = e.children.iter().filter(|c| {
+        is_container(c) || is_feature(c) || matches!(c.name.as_str(), "NetworkLink" | "ScreenOverlay" | "PhotoOverlay" | "Tour")
+    });
+    for (index, c) in features.enumerate().filter(|(_, c)| is_container(c)) {
         let features = c.children.iter().filter(|f| is_feature(f)).collect();
-        out.push((c.child_text("name").unwrap_or(&c.name).to_string(), features, c));
+        let id_name =
+            c.child_text("name").map_or_else(|| format!("Layer{index}"), |name| name.trim_matches([' ', '\n', '\r', '\t']).to_string());
+        out.push(LayerContainer { name: c.child_text("name").unwrap_or(&c.name).to_string(), id_name, features, element: c });
         collect_containers(c, out);
     }
 }
@@ -1069,9 +1094,53 @@ mod tests {
             <Folder><name>L</name><Placemark id="L.9"/><Placemark id="L___2_.4"/><Placemark/></Folder>
             </Document></kml>"#;
         let layers = parse(kml, "file").unwrap();
+        // GDAL 3.12 LIBKML preserves duplicate numeric IDs on reads. Writers that require
+        // unique FIDs may reject them; the reader must not silently renumber these features.
         assert_eq!(layers[0].features.iter().map(|f| f.fid).collect::<Vec<_>>(), [1, 1]);
         assert_eq!(layers[1].name, "L (2)");
         assert_eq!(layers[1].features.iter().map(|f| f.fid).collect::<Vec<_>>(), [1, 4, 5]);
+    }
+
+    /// GDAL 3.12 LIBKML uses the parent's feature-array index for unnamed layer prefixes.
+    #[test]
+    fn unnamed_container_fids_use_feature_array_positions() {
+        for (preceding, index) in [("", 0), ("<Placemark/>", 1)] {
+            let kml = format!(
+                "<kml><Document><Style id=\"style\"/>{preceding}<Folder><Placemark id=\"Layer{index}.9\"/>
+                <Placemark/></Folder></Document></kml>"
+            );
+            let layers = parse(&kml, "file").unwrap();
+            let folder = layers.iter().find(|layer| layer.name == "Folder").unwrap();
+            assert_eq!(folder.features.iter().map(|feature| feature.fid).collect::<Vec<_>>(), [9, 10]);
+        }
+        let kml = r#"<kml><Document><Style id="style"/>
+            <Folder><Placemark id="Layer0.9"/><Placemark/>
+                <Placemark/><Folder><Placemark id="Layer3.12"/><Placemark/></Folder>
+            </Folder>
+            <NetworkLink/><ScreenOverlay/><PhotoOverlay/>
+            <Folder><Placemark id="Layer4.20"/><Placemark/></Folder>
+            </Document></kml>"#;
+        let layers = parse(kml, "file").unwrap();
+        assert_eq!(layers.iter().map(|layer| layer.name.as_str()).collect::<Vec<_>>(), ["Folder", "Folder (2)", "Folder (3)"]);
+        let ids: Vec<Vec<_>> = layers.iter().map(|layer| layer.features.iter().map(|feature| feature.fid).collect()).collect();
+        assert_eq!(ids, [vec![9, 10, 11], vec![12, 13], vec![20, 21]]);
+    }
+
+    /// GDAL 3.12 LIBKML takes a linked root's ID prefix from its link, keeping nested layers separate.
+    #[test]
+    fn linked_root_fids_use_link_names_and_member_stems() {
+        for (link_name, prefix) in [("<name>roads</name>", "roads"), ("", "a")] {
+            let main =
+                format!("<kml><Document><NetworkLink>{link_name}<Link><href>layers/a.kml</href></Link></NetworkLink></Document></kml>");
+            let document = format!(
+                "<kml><Document><name>inside</name><Placemark id=\"{prefix}.9\"/><Placemark/>
+                <Folder><name>nested</name><Placemark id=\"nested.20\"/><Placemark/></Folder></Document></kml>"
+            );
+            let layers = parse_kmz(archive(&[("doc.kml", &main), ("layers/a.kml", &document)]), "file").unwrap();
+            assert_eq!(layers.iter().map(|layer| layer.name.as_str()).collect::<Vec<_>>(), ["inside", "nested"]);
+            assert_eq!(layers[0].features.iter().map(|feature| feature.fid).collect::<Vec<_>>(), [9, 10]);
+            assert_eq!(layers[1].features.iter().map(|feature| feature.fid).collect::<Vec<_>>(), [20, 21]);
+        }
     }
 
     #[test]
