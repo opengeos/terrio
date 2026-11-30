@@ -3987,6 +3987,7 @@ class GeoPackageTiles(GeoTiff):
         "rgb.webp": ("WEBP", [], "WebP q75"),
     }
     EXT = ""  # in the fixture's name: the fixtures are of three file types
+    SIZE = 4096
 
     @staticmethod
     def warmup_ext(src: str) -> str:
@@ -3999,7 +4000,6 @@ class GeoPackageTiles(GeoTiff):
             The fixture's own extension, so the warm-up initializes the same reader.
         """
         return Path(src).suffix
-    SIZE = 4096
 
     @staticmethod
     def axes(name: str) -> dict:
@@ -4061,7 +4061,9 @@ class GeoPackageTiles(GeoTiff):
         For a GeoPackage, the bytes of the tile blobs of the zoom level read (the highest, or the
         one nearest a decimation by 8 for `overview`) that the windows touch, each counted once. For
         a PNG or WebP file, the file: an upper bound for a window, whose rows need only be decoded
-        down to the window's last.
+        down to the window's last. Tile (0, 0) is assumed to start at the raster's origin, as in the
+        fixtures `make` writes (`TILING_SCHEME=CUSTOM`); another tiling, such as
+        `GoogleMapsCompatible`, would be counted wrong.
 
         Args:
             path: The fixture.
