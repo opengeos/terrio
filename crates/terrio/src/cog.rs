@@ -264,6 +264,11 @@ pub(crate) trait WindowSource: Send + Sync {
         None
     }
 
+    /// Whether already available metadata identifies a palette, without discovering sources.
+    fn has_color_table_metadata(&self) -> bool {
+        false
+    }
+
     fn overview_has_color_table(&self, _overview: usize) -> bool {
         false
     }
@@ -449,6 +454,9 @@ impl WindowSource for SharedRaster {
     }
     fn level_sample_bits(&self, overview: Option<usize>) -> Option<u16> {
         self.lock().ok()?.level_sample_bits(overview)
+    }
+    fn has_color_table_metadata(&self) -> bool {
+        self.lock().is_ok_and(|reader| reader.has_color_table_metadata())
     }
     fn overview_has_color_table(&self, overview: usize) -> bool {
         self.lock().is_ok_and(|reader| reader.level_has_color_table(Some(overview)))
@@ -2093,6 +2101,16 @@ impl LazyRaster {
             Inner::Tiff(t) => t.levels.get(overview.map_or(0, |i| i + 1)).map(|l| l.block),
             Inner::Memory(_) => None,
             Inner::Source(_, s) => s.block_size(),
+        }
+    }
+
+    /// Whether available image metadata identifies a palette, without discovering overview
+    /// sources. Inspecting virtual overviews here could open a disjoint mosaic tile.
+    pub(crate) fn has_color_table_metadata(&self) -> bool {
+        match &self.inner {
+            Inner::Tiff(t) => t.levels.iter().any(|level| level.has_color_table),
+            Inner::Memory(ds) => !ds.color_table.is_empty(),
+            Inner::Source(ds, source) => !ds.color_table.is_empty() || source.has_color_table_metadata(),
         }
     }
 

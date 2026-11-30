@@ -686,9 +686,7 @@ impl LazyRaster {
         let nodata = self.level_band_nodata(&read.bands, read.fixed.flatten());
         // RasterDataset carries one table for a single-band palette result. Multi-band
         // outputs, including duplicate band requests, follow window_dataset's no-table policy.
-        let colors = if read.bands == [1]
-            && (self.level_has_color_table(None) || (0..self.overviews().len()).any(|i| self.level_has_color_table(Some(i))))
-        {
+        let colors = if read.bands == [1] && self.has_color_table_metadata() {
             let kinds = self.read_mask_kinds(read);
             let plan = self.plan(read, &kinds);
             let level = plan.first().map_or(read.fixed.flatten(), |part| part.request.level);
