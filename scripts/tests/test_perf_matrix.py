@@ -716,11 +716,14 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geoparquet_arrow.rs"]) == ["geoparquet", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/zarr/cube.rs", "README.md"]) == ["zarr"]
     assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geotiff-write",
-                                                   "geoparquet-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "geotiff-real", "geoparquet-real"]
+                                                   "geoparquet-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "geotiff-real", "geoparquet-real",
+                                                   "geopackage-tiles"]
     assert perf_matrix.touched(["crates/terrio/src/stream/sqlite.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/stream/mod.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/ops/sql/select.rs"]) == ["geopackage"]
-    assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "geotiff-real"]
+    assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "geotiff-real", "geopackage-tiles"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/gpkg.rs"]) == ["geopackage-tiles"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/webp.rs"]) == ["geotiff", "geotiff-real", "geopackage-tiles"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/gtiff_write.rs"]) == ["geotiff-write"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geoparquet.rs"]) == ["geoparquet", "geoparquet-write", "geoparquet-real"]
     assert perf_matrix.touched(["python/src/vector.rs"]) == ["flatgeobuf", "shapefile", "geoparquet-write", "vectorize"]
@@ -1835,6 +1838,43 @@ def test_geotiff_reads_of_a_raster_that_is_not_square_cover_it_whole(tmp_path):
     assert all(x + w <= 600 and y + h <= 600 for x, y, w, h in windows(meta["size"], 16))
     open_, items, _, _ = perf_matrix.GeoTiff.reader("gdal", "overview", meta)
     assert items[0](open_(str(path))).shape == (1100 // 8, 600 // 8)
+
+
+def test_geopackage_tiles_need_the_blobs_of_the_zoom_level_read_and_warm_up_on_their_own_type(tmp_path, monkeypatch):
+    """A tile read needs its level's tiles under the windows; a PNG file needs itself, and has no overview.
+
+    Each fixture warms up on a file of its own extension, and both tools read the same values.
+
+    Args:
+        tmp_path: Isolated fixture directory.
+        monkeypatch: Scoped size and fixture replacements.
+    """
+    import sqlite3
+
+    pytest.importorskip("osgeo.gdal")
+    pytest.importorskip("terrio.rio")
+    tiles = perf_matrix.GeoPackageTiles
+    monkeypatch.setattr(tiles, "SIZE", 1024)
+    monkeypatch.setattr(tiles, "FIXTURES", {k: tiles.FIXTURES[k] for k in ("rgb_png_tiles.gpkg", "rgb.png")})
+    tiles.make(tmp_path)
+    gpkg, png = tmp_path / "rgb_png_tiles.gpkg", tmp_path / "rgb.png"
+    db = sqlite3.connect(gpkg)
+    level = dict(db.execute("SELECT zoom_level, sum(length(tile_data)) FROM rgb_png_tiles GROUP BY zoom_level").fetchall())
+    magic = {m for (m,) in db.execute("SELECT DISTINCT substr(tile_data, 1, 4) FROM rgb_png_tiles")}
+    db.close()
+    assert magic == {b"\x89PNG"}  # the lower levels too, not GDAL's default JPEG for opaque tiles
+    assert sorted(level) == [0, 1, 2, 3, 4]  # 1024 pixels, 64 at 16x
+    assert tiles.meta(gpkg, "full")["need_bytes"] == level[4]
+    assert tiles.meta(gpkg, "overview")["need_bytes"] == level[1]  # 128 pixels: the 8x level, one tile
+    assert 0 < tiles.meta(gpkg, "window")["need_bytes"] < tiles.meta(gpkg, "windows16")["need_bytes"] <= level[4]
+    assert tiles.meta(png, "full")["need_bytes"] == tiles.meta(png, "window")["need_bytes"] == png.stat().st_size
+    assert tiles.meta(png, "overview") is None
+    for path in (gpkg, png):
+        meta = tiles.meta(path, "window")
+        samples = {tool: perf_matrix.worker({"format": "geopackage-tiles", "tool": tool, "src": str(path), "access": "window",
+                                             "meta": meta}) for tool in ("gdal", "terrio")}
+        assert samples["terrio"]["digest"] == samples["gdal"]["digest"]
+        assert samples["gdal"]["n"] == 3 * WIN * WIN
 
 
 @pytest.mark.parametrize("mask_band", [False, True])
