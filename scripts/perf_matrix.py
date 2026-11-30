@@ -2605,8 +2605,8 @@ class GeoPackageWrite(FlatGeobufWrite):
     terrio's GeoPackage writer takes no options: it writes an R-tree and names the geometry column
     `geom`; GDAL is given the same (`SPATIAL_INDEX=YES`, `GEOMETRY_NAME=geom`). The output is
     compared as `FlatGeobufWrite`'s, the R-tree as the spatial index. A GeoPackage records its
-    write time (`gpkg_contents.last_change`), so every sample's output is compared, none skipped as
-    already compared.
+    write time (`gpkg_contents.last_change`), so its outputs normally differ and every sample is
+    compared.
     """
 
     DRIVER = GDAL_FORMAT = "GPKG"
