@@ -267,6 +267,7 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | GeoPackage (vector) | geometry type, R-tree or none, rows in Hilbert order or not, 400,000 or 2,000,000 rows | as GeoParquet's |
 | Shapefile | geometry type, `.qix` spatial index or none, UTF-8 or LATIN1 `.cpg` | all columns, two columns, a bbox of 1% of the extent, 16 bboxes, 1, 2, 4 and 8 threads sharing 16 bboxes |
 | GeoTIFF writes (`geotiff-write`) | codec and predictor (none, DEFLATE, LZW and ZSTD with predictor 2 or 3, RGB and YCbCr JPEG), data type, tile size, band or pixel interleave, 1–12 bands | a COG with average overviews, a COG without overviews, a tiled GeoTIFF, the COG with one thread |
+| Zarr writes (`zarr-write`) | codec (none, ZLIB, GZIP, ZSTD), data type, 1 or 12 bands | Zarr v2, Zarr v3, v2 with one thread |
 | GeoParquet writes (`geoparquet-write`) | geometry type (400,000 polygons or lines, 2,000,000 points) | WKB, a covering bbox column, Snappy, row groups of 65,536 rows |
 | GeoTIFF, real data (`geotiff-real`) | public files: a Sentinel-2 band with nodata, a sparse COG and a COG with a mask band made from it, a big-endian DEM in strips | as GeoTIFF's, and every band's mask |
 | GeoParquet, real data (`geoparquet-real`) | one public file: 737,334 building footprints | as GeoParquet's, on the file's own extent and columns |
@@ -334,6 +335,24 @@ beyond the tolerance, largest and summed difference) and the two output sizes, s
 KiB`. For writes, the bytes columns are the bytes each process read during the write (GDAL's COG
 driver reads back its temporary overview file), and `need` is the source's uncompressed size.
 Each output is deleted after its sample, and the run's output directory when it ends.
+
+Zarr writes load a GeoTIFF fixture as GeoTIFF writes do and write it with
+`terrio.write_raster(driver="Zarr", compress=..., options={"FORMAT": ...})` and GDAL's Zarr driver
+(`FORMAT`, `COMPRESS`), each in 256 x 256 chunks, their default; outputs are compared the same way,
+and so are the codecs of the raster array (names and levels), which equal pixels do not show.
+Output sizes are the whole stores', X and Y coordinate arrays and metadata included (GDAL's
+12-band store also holds a PAM sidecar).
+terrio writes ZSTD at level 1, so GDAL is given `ZSTD_LEVEL=1` (its default is 13); ZLIB and GZIP
+are level 6 in both, and ZLIB is Zarr v2 only in both. terrio's Zarr writer reads its codec from
+`compress` only: given as `options={"COMPRESS": ...}`, it is ignored and the chunks are written
+uncompressed. Sharding, Blosc and other chunk sizes are not measured: terrio cannot write them.
+GDAL's Zarr writer runs on one thread whatever `GDAL_NUM_THREADS` is, so `v2_threads1` also
+compares terrio on one thread. GDAL 3.13.3 keeps a multi-band array's CRS in a PAM sidecar it does
+not read back: the 12-band reference is compared through a VRT carrying the source's CRS. In Zarr
+v3, GDAL writes an integer array without nodata with `"fill_value": null`, which the specification
+does not allow, where terrio writes 0, which GDAL reads as nodata: the integer v3 cases are
+`DIFFER` by their mask flags and nodata, with every pixel compared all the same (both write NaN
+for floats).
 
 GeoParquet writes load a GeoParquet fixture (terrio's `open_vector`, a GDAL `MEM` copy) and write
 it with `terrio.write_vector` and with `gdal.VectorTranslate` to the Parquet driver. terrio's
@@ -558,6 +577,7 @@ python scripts/perf_matrix.py run --format geotiff           # every case; 50 to
 python scripts/perf_matrix.py fixtures --format zarr
 python scripts/perf_matrix.py run --format zarr --only shard --access window --quick
 python scripts/perf_matrix.py run --format geotiff-write      # the GeoTIFF fixtures, written
+python scripts/perf_matrix.py run --format zarr-write         # the same, as Zarr v2 and v3
 python scripts/perf_matrix.py fixtures --format geoparquet-write
 python scripts/perf_matrix.py run --format geoparquet-write   # the GeoParquet fixtures, written
 python scripts/perf_matrix.py run --format warp              # operations, on the GeoTIFF fixtures
@@ -606,7 +626,8 @@ report gives the geometric means of both ratios by source and access pattern, an
 terrio is faster than GDAL in one configuration only. A failure in that configuration, or read
 values that differ from GDAL's first configuration (for operations, a different pixel or feature
 count), drops only its ratio; GDAL's outputs of operations and writes are otherwise not compared
-between configurations. The operations and writes that run with one thread (`_t1`, `cog_threads1`)
+between configurations. The operations and writes that run with one thread (`_t1`,
+`cog_threads1`, `v2_threads1`)
 set `GDAL_NUM_THREADS=1` in both configurations, so only the cache size differs there; the `threads1`
 reads keep `ALL_CPUS`.
 

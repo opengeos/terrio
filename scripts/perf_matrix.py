@@ -21,8 +21,8 @@ time ratios by axis, so a round of optimization starts from the slow areas, not 
 `--base DIR` times a second terrio build (`pip install --target DIR` of its wheel) in the same
 run, interleaved with this one and GDAL: the report then gives this build's time against the base.
 
-Formats: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile; geotiff-write and geoparquet-write:
-writes of the GeoTIFF and GeoParquet fixtures, each compared with GDAL's output; the operations
+Formats: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile; geotiff-write, zarr-write and
+geoparquet-write: writes of the GeoTIFF and GeoParquet fixtures, each compared with GDAL's output; the operations
 warp and terrain, which run on a GeoTIFF fixture and compare their output with GDAL's pixel by
 pixel; rasterize, of the FlatGeobuf fixtures, compared pixel by pixel; zonal, statistics of a
 GeoTIFF fixture per polygon, compared zone by zone; vectorize (polygonize and contour), compared feature by feature. Needs terrio's Python module (a release
@@ -2003,7 +2003,7 @@ def _spawned(fn, *args):
     `ru_maxrss`, which can include the runner's, and a reference write would raise it.
 
     Args:
-        fn: A module-level function.
+        fn: A module-level function or a class's classmethod (both pickle by name).
         *args: Its arguments.
 
     Returns:
@@ -2127,8 +2127,8 @@ class GeoTiffWrite:
         co = [f"{cog.get(k, k)}={v}" for k, v in options.items() if cog.get(k, k)]
         gdal.Translate(str(dst), ds, format=driver, creationOptions=[*co, f"NUM_THREADS={os.environ.get('GDAL_NUM_THREADS', '1')}"])
 
-    @staticmethod
-    def reference(src: str, ref: str, driver: str, options: dict) -> tuple[int, int]:
+    @classmethod
+    def reference(cls, src: str, ref: str, driver: str, options: dict) -> tuple[int, int]:
         """Writes GDAL's reference output of a case.
 
         Args:
@@ -2145,7 +2145,7 @@ class GeoTiffWrite:
 
         gdal.UseExceptions()
         source = gdal.Open(src)
-        GeoTiffWrite.gdal_write(source, Path(ref), driver, options)
+        cls.gdal_write(source, Path(ref), driver, options)
         r = gdal.Open(ref)
         n = sum(
             o.XSize * o.YSize
@@ -2250,7 +2250,35 @@ class GeoTiffWrite:
         return c
 
     @staticmethod
-    def reader(tool: str, access: str, meta: dict):
+    def terrio_write(r, dst: Path, driver: str, options: dict) -> None:
+        """Writes a raster with terrio.
+
+        Args:
+            r: The `terrio.Raster`.
+            dst: The output path.
+            driver: `COG` or `GTiff`.
+            options: The creation options.
+        """
+        import terrio
+
+        terrio.write_raster(r, str(dst), driver=driver, options=options)
+
+    @staticmethod
+    def remove(dst: Path) -> None:
+        """Deletes an output.
+
+        Args:
+            dst: The output, a file or (Zarr) a directory.
+        """
+        import shutil
+
+        if dst.is_dir():
+            shutil.rmtree(dst)
+        else:
+            dst.unlink()
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
         """How a tool writes a case, in the shape of a read: the write is the timed item.
 
         The warm-up loads the source in memory, untimed, and writes a 256 x 256 crop of it with the
@@ -2266,7 +2294,7 @@ class GeoTiffWrite:
             tolerance, n, comparison)` for terrio's output, with its size and GDAL's, and `(0, n)`
             for GDAL's; it deletes the output.
         """
-        if access == "cog_threads1":  # before either library starts its threads
+        if access.endswith("_threads1"):  # before either library starts its threads
             os.environ["RAYON_NUM_THREADS"] = os.environ["GDAL_NUM_THREADS"] = "1"
         out, driver, options = Path(meta["out"]), meta["driver"], meta["options"]
         if tool == "terrio":
@@ -2279,7 +2307,7 @@ class GeoTiffWrite:
                 return terrio.translate(r, srcwin=(0, 0, 256, 256))
 
             def write(r, dst):
-                terrio.write_raster(r, str(dst), driver=driver, options=options)
+                cls.terrio_write(r, dst, driver, options)
         else:
             from osgeo import gdal
 
@@ -2292,7 +2320,7 @@ class GeoTiffWrite:
                 return gdal.Translate("", ds, format="MEM", srcWin=[0, 0, 256, 256])
 
             def write(ds, dst):
-                GeoTiffWrite.gdal_write(ds, dst, driver, options)
+                cls.gdal_write(ds, dst, driver, options)
 
         held = {}
 
@@ -2301,12 +2329,12 @@ class GeoTiffWrite:
             return crop(held["src"])
 
         def warm_write(small):
-            dst = out / f"warm-{os.getpid()}.tif"
+            dst = out / f"warm-{os.getpid()}{cls.EXT}"
             write(small, dst)
-            dst.unlink()
+            cls.remove(dst)
 
         def item(src):
-            dst = out / f"{tool}-{os.getpid()}.tif"
+            dst = out / f"{tool}-{os.getpid()}{cls.EXT}"
             write(src, dst)
             return dst
 
@@ -2314,11 +2342,11 @@ class GeoTiffWrite:
             try:
                 if tool == "gdal":
                     return 0, meta["n"]
-                c = GeoTiffWrite.compare(dst, Path(meta["ref"]), meta["tol"])
-                c.update(out_bytes=dst.stat().st_size, gdal_out_bytes=meta["gdal_out_bytes"])
+                c = cls.compare(dst, Path(meta["ref"]), meta["tol"])
+                c.update(out_bytes=sum(f.stat().st_size for f in _files(dst)), gdal_out_bytes=meta["gdal_out_bytes"])
                 return c["beyond_tol"] + bool(c["mismatch"]), meta["n"], c
             finally:
-                dst.unlink()
+                cls.remove(dst)
 
         return lambda _: held["src"], [item], check, (warm_open, warm_write)
 
@@ -2333,6 +2361,202 @@ PATHS["geotiff-write"] = [
     "crates/terrio/src/deflate_compress.rs",
     "crates/terrio/src/jpeg.rs",
     "crates/terrio/src/drivers/gdal_overview.rs",
+    "python/src/ops.rs",
+    "python/src/raster.rs",
+]
+
+
+class ZarrWrite(GeoTiffWrite):
+    """Zarr v2 and v3 writes of the GeoTIFF fixtures, by codec, data type and band count.
+
+    Timed and compared as `GeoTiffWrite`'s cases, with `driver="Zarr"` and GDAL's Zarr driver;
+    neither writer is given a chunk size, and both write 256 x 256 chunks (one band per chunk).
+    terrio's Zarr writer takes its codec from `compress` (its `options` are not read for it) and
+    writes ZSTD at level 1, so GDAL is given `ZSTD_LEVEL=1` (its default is 13); ZLIB and GZIP are
+    level 6 in both. GDAL writes ZLIB in Zarr v2 only. Sharding, Blosc and other chunk sizes are not
+    measured: terrio's writer has none of them. GDAL's Zarr writer runs on one thread whatever
+    `GDAL_NUM_THREADS` is; terrio compresses chunks on its thread pool, hence `v2_threads1`.
+
+    Known differences GDAL 3.13.3 makes, worked around or reported: it keeps a multi-band array's
+    CRS in a PAM sidecar it does not read back, so the reference is then compared through a VRT
+    carrying the source's CRS; in Zarr v3 it writes an integer array without nodata with
+    `"fill_value": null` (which the v3 specification does not allow, and GDAL warns of when it reads
+    the file), where terrio writes 0, which GDAL reads as nodata: such v3 outputs differ by their
+    mask flags and nodata (both write NaN for floats). Reference: GDAL 3.13.3.
+    """
+
+    EXT = ".zarr"
+    # name: (source GeoTIFF fixture, compress)
+    FIXTURES = {
+        "u8_zstd": ("u8_none", "ZSTD"),
+        "u16_none": ("u16_deflate_p2", "NONE"),
+        "u16_zlib": ("u16_deflate_p2", "ZLIB"),
+        "u16_gzip": ("u16_deflate_p2", "GZIP"),
+        "u16_zstd": ("u16_deflate_p2", "ZSTD"),
+        "u16_12b_zstd": ("u16_12b_zstd_band", "ZSTD"),
+        "f32_gzip": ("f32_none", "GZIP"),
+        "f32_zstd": ("f32_none", "ZSTD"),
+    }
+    # Zarr v2, v3, and v2 with one thread (RAYON_NUM_THREADS and GDAL_NUM_THREADS 1).
+    ACCESS = ["v2", "v3", "v2_threads1"]
+
+    @staticmethod
+    def axes(name: str) -> dict:
+        """The values of the matrix's axes for a case.
+
+        Args:
+            name: The case's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        src, comp = ZarrWrite.FIXTURES[name]
+        dtype, bands = GeoTiff.FIXTURES[src][:2]
+        return {"codec": comp, "dtype": dtype, "layout": f"chunk 256/{bands}b"}
+
+    @staticmethod
+    def options(name: str, access: str) -> tuple[str, dict]:
+        """The driver and creation options of a case, as GDAL takes them.
+
+        Args:
+            name: The case's name.
+            access: The access pattern: the Zarr version.
+
+        Returns:
+            `("Zarr", options)`.
+        """
+        comp = ZarrWrite.FIXTURES[name][1]
+        o = {"FORMAT": "ZARR_V3" if access == "v3" else "ZARR_V2", "COMPRESS": comp}
+        if comp == "ZSTD":
+            o["ZSTD_LEVEL"] = "1"  # terrio's level
+        return "Zarr", o
+
+    @staticmethod
+    def gdal_write(ds, dst: Path, driver: str, options: dict) -> None:
+        """Writes a dataset with GDAL's Zarr driver.
+
+        Args:
+            ds: The GDAL dataset.
+            dst: The output path.
+            driver: `Zarr`.
+            options: The creation options.
+        """
+        from osgeo import gdal
+
+        gdal.Translate(str(dst), ds, format=driver, creationOptions=[f"{k}={v}" for k, v in options.items()])
+
+    @staticmethod
+    def terrio_write(r, dst: Path, driver: str, options: dict) -> None:
+        """Writes a raster with terrio: the codec as `compress`, the version as `FORMAT`.
+
+        Args:
+            r: The `terrio.Raster`.
+            dst: The output path.
+            driver: `Zarr`.
+            options: The creation options, as GDAL takes them.
+        """
+        import terrio
+
+        terrio.write_raster(r, str(dst), driver=driver, compress=options["COMPRESS"], options={"FORMAT": options["FORMAT"]})
+
+    @classmethod
+    def reference(cls, src: str, ref: str, driver: str, options: dict) -> tuple[int, int]:
+        """Writes GDAL's reference output of a case, and a VRT giving it the source's CRS when it has none.
+
+        Args:
+            src: The source fixture.
+            ref: The output path; the VRT is `ref` + `.vrt`.
+            driver: `Zarr`.
+            options: The creation options.
+
+        Returns:
+            As `GeoTiffWrite.reference`.
+        """
+        from osgeo import gdal
+
+        out = super().reference(src, ref, driver, options)
+        if gdal.Open(ref).GetSpatialRef() is None:  # a multi-band array: see the class
+            gdal.Translate(ref + ".vrt", ref, format="VRT", outputSRS=gdal.Open(src).GetSpatialRef())
+        return out
+
+    @staticmethod
+    def codecs(store: Path) -> list:
+        """The codecs of a store's raster array (not its X and Y arrays), as `(name, level)` pairs.
+
+        Args:
+            store: A Zarr v2 or v3 store.
+
+        Returns:
+            Zarr v2's `compressor`, or Zarr v3's `codecs`, in order; `[]` uncompressed (v2).
+
+        Raises:
+            ValueError: The store holds no array of two or more dimensions.
+        """
+        for meta in sorted([*store.glob("*/.zarray"), *store.glob("*/zarr.json")]):
+            m = json.loads(meta.read_text())
+            if len(m.get("shape", [])) < 2:
+                continue
+            if "codecs" in m:
+                return [(c["name"], c.get("configuration", {}).get("level")) for c in m["codecs"]]
+            c = m.get("compressor")
+            return [(c["id"], c.get("level"))] if c else []
+        raise ValueError(f"{store}: no raster array")
+
+    @classmethod
+    def compare(cls, path: Path, ref: Path, tol: float) -> dict:
+        """Compares an output with GDAL's as `GeoTiffWrite.compare` does, and the codecs written.
+
+        Equal pixels do not show the codec: an output written uncompressed reads the same.
+
+        Args:
+            path: terrio's output store.
+            ref: GDAL's output store, or the VRT over it.
+            tol: As `GeoTiffWrite.compare`'s.
+
+        Returns:
+            As `GeoTiffWrite.compare`, `mismatch` also naming codecs that differ.
+        """
+        c = super().compare(path, ref, tol)
+        a, b = cls.codecs(path), cls.codecs(Path(str(ref).removesuffix(".vrt")))
+        if a != b:
+            c["mismatch"] = c["mismatch"] or f"codecs {a} vs GDAL's {b}"
+        return c
+
+    @staticmethod
+    def meta(path: Path, access: str) -> dict | None:
+        """Writes GDAL's reference output of a case, untimed and in a fresh process, and what the samples need.
+
+        Args:
+            path: The case's path in the fixture directory (not a store).
+            access: The access pattern.
+
+        Returns:
+            As `GeoTiffWrite.meta`, the reference being its VRT when there is one; or `None` for
+            ZLIB in Zarr v3.
+        """
+        src, comp = ZarrWrite.FIXTURES[path.stem]
+        driver, options = ZarrWrite.options(path.stem, access)
+        if comp == "ZLIB" and options["FORMAT"] == "ZARR_V3":
+            return None
+        out = _writes_dir(path.parent)
+        source = path.with_name(src + ".tif")
+        ref = out / "gdal-reference.zarr"
+        n, raw = _spawned(ZarrWrite.reference, str(source), str(ref), driver, options)
+        vrt = Path(f"{ref}.vrt")
+        return {
+            "src": str(source), "out": str(out), "ref": str(vrt if vrt.exists() else ref), "driver": driver, "options": options,
+            "n": n, "need_bytes": raw, "gdal_out_bytes": sum(f.stat().st_size for f in _files(ref)), "tol": 0,
+        }
+
+
+FORMATS["zarr-write"] = ZarrWrite
+PATHS["zarr-write"] = [
+    "crates/terrio/src/drivers/zarr.rs",
+    "crates/terrio/src/drivers/mod.rs",  # `write_raster`'s dispatch to the Zarr writer
+    "crates/terrio/src/memfs.rs",  # every chunk written
+    "crates/terrio/src/drivers/common.rs",  # the CRS and geotransform written
+    "crates/terrio/src/drivers/wkt.rs",  # `_CRS`'s WKT
+    "crates/terrio/src/drivers/gtiff_write.rs",
     "python/src/ops.rs",
     "python/src/raster.rs",
 ]

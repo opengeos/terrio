@@ -716,16 +716,18 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geoparquet_arrow.rs"]) == ["geoparquet", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/zarr/cube.rs", "README.md"]) == ["zarr"]
     assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geotiff-write",
-                                                   "geoparquet-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "geotiff-real", "geoparquet-real"]
+                                                   "zarr-write", "geoparquet-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "geotiff-real", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/stream/sqlite.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/stream/mod.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/ops/sql/select.rs"]) == ["geopackage"]
-    assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "geotiff-real"]
-    assert perf_matrix.touched(["crates/terrio/src/drivers/gtiff_write.rs"]) == ["geotiff-write"]
+    assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "zarr-write", "geotiff-real"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/gtiff_write.rs"]) == ["geotiff-write", "zarr-write"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/zarr.rs"]) == ["zarr", "zarr-write"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geoparquet.rs"]) == ["geoparquet", "geoparquet-write", "geoparquet-real"]
     assert perf_matrix.touched(["python/src/vector.rs"]) == ["flatgeobuf", "shapefile", "geoparquet-write", "vectorize"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/shapefile_codepages.rs"]) == ["shapefile"]
-    assert perf_matrix.touched(["python/src/ops.rs"]) == ["geopackage", "shapefile", "geotiff-write", "geoparquet-write", "rasterize", "warp", "vectorize"]
+    assert perf_matrix.touched(["python/src/ops.rs"]) == ["geopackage", "shapefile", "geotiff-write", "zarr-write", "geoparquet-write", "rasterize", "warp",
+                                                       "vectorize"]
     assert perf_matrix.touched(["crates/terrio/src/ops/warp/window.rs"]) == ["warp"]
     assert perf_matrix.touched(["crates/terrio/src/ops/dem.rs", "crates/terrio/src/ops/calc/eval.rs"]) == ["terrain"]
     assert perf_matrix.touched(["crates/terrio/src/ops/contour.rs", "python/src/analysis.rs"]) == ["zonal", "vectorize"]
@@ -1271,6 +1273,78 @@ def test_geoparquet_write_comparison_checks_features_and_file_layout(tmp_path, m
     with pytest.raises(RuntimeError, match="sort failed"):
         perf_matrix.GeoParquetWrite.compare(tmp_path / "same.parquet", ref)
     assert plain["mismatch"] == "geometry encoding None vs GDAL's WKB"
+
+
+def test_zarr_write_cases_give_both_writers_the_same_codec_and_remove_their_stores(monkeypatch, tmp_path):
+    """GDAL gets terrio's ZSTD level and terrio the codec as `compress`; ZLIB is Zarr v2 only; an output store is removed whole."""
+    gdal = pytest.importorskip("osgeo.gdal")
+    w = perf_matrix.ZarrWrite
+    assert w.options("u16_zstd", "v3") == ("Zarr", {"FORMAT": "ZARR_V3", "COMPRESS": "ZSTD", "ZSTD_LEVEL": "1"})
+    assert w.options("u16_gzip", "v2_threads1") == ("Zarr", {"FORMAT": "ZARR_V2", "COMPRESS": "GZIP"})
+    assert w.meta(Path("/nonexistent/u16_zlib.zarr"), "v3") is None
+    assert all(src in perf_matrix.GeoTiff.FIXTURES and w.axes(name) for name, (src, _) in w.FIXTURES.items())
+    calls = []
+    monkeypatch.setattr(gdal, "Translate", lambda dst, ds, format, creationOptions: calls.append((format, creationOptions)))
+    w.gdal_write(None, tmp_path / "a.zarr", *w.options("u16_zstd", "v2"))
+    assert calls == [("Zarr", ["FORMAT=ZARR_V2", "COMPRESS=ZSTD", "ZSTD_LEVEL=1"])]
+    writes = []
+    monkeypatch.setitem(sys.modules, "terrio", SimpleNamespace(write_raster=lambda r, dst, **kw: writes.append(kw)))
+    w.terrio_write(None, tmp_path / "a.zarr", *w.options("u16_zstd", "v3"))
+    assert writes == [{"driver": "Zarr", "compress": "ZSTD", "options": {"FORMAT": "ZARR_V3"}}]
+    (tmp_path / "store" / "c").mkdir(parents=True)
+    w.remove(tmp_path / "store")
+    assert not (tmp_path / "store").exists()
+
+
+def test_zarr_write_reference_of_many_bands_gets_the_sources_crs(tmp_path):
+    """GDAL loses a multi-band Zarr array's CRS: the reference VRT carries the source's, and compares equal."""
+    gdal = pytest.importorskip("osgeo.gdal")
+    np = pytest.importorskip("numpy")
+    if gdal.GetDriverByName("Zarr") is None:
+        pytest.skip("GDAL's Zarr driver is required")
+    gdal.UseExceptions()
+    src = gdal.GetDriverByName("GTiff").Create(str(tmp_path / "src.tif"), 64, 64, 3, gdal.GDT_UInt16)
+    src.SetGeoTransform((500000, 10, 0, 5000000, 0, -10))
+    src.SetProjection("EPSG:32631")
+    for b in range(3):
+        src.GetRasterBand(b + 1).WriteArray(np.full((64, 64), b, dtype="uint16"))
+    src = None
+    driver, options = perf_matrix.ZarrWrite.options("u16_zstd", "v2")
+    n, raw = perf_matrix.ZarrWrite.reference(str(tmp_path / "src.tif"), str(tmp_path / "ref.zarr"), driver, options)
+    assert (n, raw) == (3 * 64 * 64, 3 * 64 * 64 * 2)
+    vrt = tmp_path / "ref.zarr.vrt"
+    if gdal.Open(str(tmp_path / "ref.zarr")).GetSpatialRef() is not None:  # not GDAL 3.13.3's behavior
+        assert not vrt.exists()
+        return
+    assert gdal.Open(str(vrt)).GetSpatialRef().GetAuthorityCode(None) == "32631"
+    gdal.Translate(str(tmp_path / "out.tif"), str(tmp_path / "src.tif"))
+    assert perf_matrix.GeoTiffWrite.compare(tmp_path / "out.tif", vrt, 0)["mismatch"] is None  # pixels and metadata only
+
+
+@pytest.mark.parametrize("fmt", ["ZARR_V2", "ZARR_V3"])
+def test_zarr_write_output_with_other_codecs_than_gdals_differs_with_equal_pixels(tmp_path, fmt):
+    """The same pixels written uncompressed, or at another ZSTD level, do not compare equal to GDAL's store."""
+    gdal = pytest.importorskip("osgeo.gdal")
+    np = pytest.importorskip("numpy")
+    terrio = pytest.importorskip("terrio")
+    if gdal.GetDriverByName("Zarr") is None:
+        pytest.skip("GDAL's Zarr driver is required")
+    gdal.UseExceptions()
+    src = gdal.GetDriverByName("GTiff").Create(str(tmp_path / "src.tif"), 64, 64, 1, gdal.GDT_Float32)
+    src.SetGeoTransform((500000, 10, 0, 5000000, 0, -10))
+    src.SetProjection("EPSG:32631")
+    src.GetRasterBand(1).WriteArray(np.arange(64 * 64, dtype="float32").reshape(64, 64))
+    src = None
+    ref = tmp_path / "ref.zarr"
+    gdal.Translate(str(ref), str(tmp_path / "src.tif"), format="Zarr", creationOptions=[f"FORMAT={fmt}", "COMPRESS=ZSTD", "ZSTD_LEVEL=1"])
+    r = terrio.open_raster(str(tmp_path / "src.tif"))
+    same, raw = tmp_path / "same.zarr", tmp_path / "raw.zarr"
+    terrio.write_raster(r, str(same), driver="Zarr", compress="ZSTD", options={"FORMAT": fmt})
+    terrio.write_raster(r, str(raw), driver="Zarr", options={"FORMAT": fmt})
+    assert ("zstd", 1) in perf_matrix.ZarrWrite.codecs(ref)
+    assert perf_matrix.ZarrWrite.compare(same, ref, 0)["mismatch"] is None
+    c = perf_matrix.ZarrWrite.compare(raw, ref, 0)
+    assert (c["differing"], c["mismatch"].startswith("codecs ")) == (0, True)
 
 
 def test_gdal_cog_writes_get_the_cog_drivers_option_names(monkeypatch, tmp_path):
