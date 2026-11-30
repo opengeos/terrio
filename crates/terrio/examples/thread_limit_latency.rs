@@ -9,14 +9,34 @@ use std::time::{Duration, Instant};
 use terrio::{LazyRaster, Window, WindowOptions};
 
 #[cfg(not(target_family = "wasm"))]
-fn read(reader: &mut LazyRaster, window: Window, options: &WindowOptions) -> terrio::Result<Duration> {
-    let start = Instant::now();
-    let _pixels = reader.read_window(window, options)?;
-    Ok(start.elapsed())
+#[derive(Clone, Copy)]
+struct ReadSample {
+    start: Instant,
+    end: Instant,
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn latency(mut samples: Vec<Duration>) -> serde_json::Value {
+fn read(reader: &mut LazyRaster, window: Window, options: &WindowOptions) -> terrio::Result<ReadSample> {
+    let start = Instant::now();
+    let _pixels = reader.read_window(window, options)?;
+    Ok(ReadSample { start, end: Instant::now() })
+}
+
+/// Keep only positive-duration reads overlapping an actual full-band read, not gaps between reads.
+#[cfg(not(target_family = "wasm"))]
+fn overlapping_reads(samples: Vec<ReadSample>, full: &[ReadSample]) -> Vec<ReadSample> {
+    samples
+        .into_iter()
+        .filter(|sample| {
+            sample.start < sample.end
+                && full.iter().any(|active| active.start < active.end && sample.start < active.end && active.start < sample.end)
+        })
+        .collect()
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn latency(samples: Vec<ReadSample>) -> serde_json::Value {
+    let mut samples: Vec<Duration> = samples.into_iter().map(|sample| sample.end.duration_since(sample.start)).collect();
     if samples.is_empty() {
         return serde_json::json!({"samples": 0, "median_ms": null, "p95_ms": null});
     }
@@ -63,12 +83,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         start.wait();
         let mut concurrent = Vec::new();
-        // Only reads started while the full-band reader is still running count as concurrent.
+        // Collect candidates while the worker is alive; use actual read intervals after joining.
         while !full.is_finished() {
             concurrent.push(read(&mut small, small_window, &options)?);
             std::thread::sleep(Duration::from_millis(1));
         }
-        Ok((full.join().expect("full reader panicked")?, concurrent))
+        let full = full.join().expect("full reader panicked")?;
+        let concurrent = overlapping_reads(concurrent, &full);
+        Ok((full, concurrent))
     })?;
     println!(
         "{}",
@@ -84,3 +106,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(target_family = "wasm")]
 fn main() {}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_samples_require_actual_read_overlap() {
+        let origin = Instant::now();
+        let sample = |start, end| ReadSample { start: origin + Duration::from_millis(start), end: origin + Duration::from_millis(end) };
+        let full = [sample(10, 20), sample(30, 40), sample(50, 50)];
+        let candidates = [(0, 10), (5, 11), (11, 12), (15, 25), (20, 30), (25, 35), (35, 45), (40, 50), (31, 31)]
+            .map(|(start, end)| sample(start, end))
+            .to_vec();
+        let retained = overlapping_reads(candidates, &full);
+        let starts: Vec<_> = retained.iter().map(|sample| sample.start.duration_since(origin).as_millis()).collect();
+        assert_eq!(starts, [5, 11, 15, 25, 35]);
+        assert!(overlapping_reads(vec![sample(12, 13)], &[]).is_empty());
+    }
+
+    #[test]
+    fn an_empty_overlap_set_has_no_latency_estimate() {
+        assert_eq!(latency(Vec::new()), serde_json::json!({"samples": 0, "median_ms": null, "p95_ms": null}));
+    }
+}
