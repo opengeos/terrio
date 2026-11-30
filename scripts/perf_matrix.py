@@ -21,7 +21,7 @@ time ratios by axis, so a round of optimization starts from the slow areas, not 
 `--base DIR` times a second terrio build (`pip install --target DIR` of its wheel) in the same
 run, interleaved with this one and GDAL: the report then gives this build's time against the base.
 
-Formats: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile; geotiff-write and geoparquet-write:
+Formats: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv; geotiff-write and geoparquet-write:
 writes of the GeoTIFF and GeoParquet fixtures, each compared with GDAL's output; the operations
 warp and terrain, which run on a GeoTIFF fixture and compare their output with GDAL's pixel by
 pixel; rasterize, of the FlatGeobuf fixtures, compared pixel by pixel; zonal, statistics of a
@@ -1972,6 +1972,153 @@ PATHS["shapefile"] = [
     "python/src/vector.rs",
     "python/src/arrow.rs",
 ]
+
+
+# =============================================================================================
+# GeoJSON, GeoJSON text sequences and CSV
+
+
+class GeoJson:
+    """GeoJSON files (by geometry) and their whole reads; the base of `GeoJsonSeq` and `Csv`.
+
+    Text formats have no index and no columnar layout: every read parses the whole file, so the
+    reads are of every feature, through terrio's streamed reader (`open_stream`) and its eager one
+    (`open_vector`), and of two columns. GDAL reads all three with pyogrio's `read_arrow`. terrio
+    streams a local file only: over HTTP, `open_stream` downloads the file and reads it eagerly,
+    so `full` and `eager` time the same path there. Reference: GDAL 3.13.3.
+    """
+
+    DRIVER, EXT = "GeoJSON", ".geojson"
+    # name: (geometry, rows); the first features of GeoParquet's sources, fewer than the binary
+    # formats' as text is about three times larger.
+    FIXTURES = {"poly": ("polygon", 100_000), "point": ("point", 500_000), "line": ("line", 100_000)}
+    # Every column through the stream; the geometry and two attributes; every column, eagerly.
+    ACCESS = ["full", "columns", "eager"]
+    LCO: list[str] = []
+    OPEN: dict[str, str] = {}  # GDAL's open options
+
+    @classmethod
+    def axes(cls, name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        geom, rows = cls.FIXTURES[name]
+        return {"codec": cls.DRIVER, "dtype": geom, "layout": str(rows)}
+
+    @classmethod
+    def make(cls, out: Path) -> None:
+        """Writes the format's fixtures that are not there yet, and its warm-up file.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        sources = GeoParquet.sources(out)
+
+        def write(tmp, geom, rows):
+            gdal.VectorTranslate(str(tmp), str(sources[geom]), format=cls.DRIVER, layerCreationOptions=cls.LCO, limit=rows)
+
+        for name, (geom, rows) in cls.FIXTURES.items():
+            path = out / f"{name}{cls.EXT}"
+            if path.exists():
+                continue
+            publish(path, lambda tmp: write(tmp, geom, rows))
+            print(f"{path.name}: {path.stat().st_size >> 20} MB", flush=True)
+        publish(out / f"_warmup{cls.EXT}", lambda tmp: write(tmp, "point", 100))
+
+    @staticmethod
+    def meta(path: Path, access: str) -> dict:
+        """What a read of a fixture needs: the whole file, as text has no index.
+
+        Args:
+            path: The fixture.
+            access: The access pattern.
+
+        Returns:
+            `need_bytes`.
+        """
+        return {"need_bytes": path.stat().st_size}
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
+        """How a tool reads a fixture in an access pattern.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The access pattern.
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            `(open, items, check, warm)`: `open(path)` opens the source, each item reads one part of
+            it, `check` turns an item's result into `(sum, count)` after the timed read, and `warm` is the
+            open and read of the warm-up file.
+        """
+        if tool == "terrio":
+            import pyarrow as pa
+            import terrio
+
+            def open_(p):
+                return p  # nothing is held between reads
+
+            def read(p, columns=None):
+                if access == "eager":
+                    return pa.table(terrio.open_vector(p).layers[0])
+                return pa.table(terrio.open_stream(p, columns=columns))
+        else:
+            def open_(p):
+                return p if p.startswith("/") else "/vsicurl/" + p
+
+            def read(p, **kw):
+                return gdal_read_arrow(p, **cls.OPEN, **kw)
+
+        items = [lambda p: read(p, columns=GeoParquet.COLUMNS)] if access == "columns" else [lambda p: read(p)]
+        warm = (open_, lambda p: read(p))
+        return open_, items, table_checksum, warm
+
+
+class GeoJsonSeq(GeoJson):
+    """GeoJSON text sequences, as `GeoJson`'s. GDAL (3.13.3) writes them in WGS 84, so these
+    fixtures are in longitude and latitude where the others keep the sources' UTM coordinates.
+    """
+
+    DRIVER, EXT = "GeoJSONSeq", ".geojsonl"
+
+
+class Csv(GeoJson):
+    """CSV files with a `WKT` geometry column, as `GeoJson`'s.
+
+    Both read the `WKT` column as the geometry and keep it as a text column, and detect the other
+    columns' types from their values (`AUTODETECT_TYPE=YES`, terrio's default, given to GDAL).
+    GDAL 3.13.3 detects them from the first megabyte (`AUTODETECT_SIZE_LIMIT`), terrio from the
+    whole file, in a pass of its own: that pass is part of terrio's time.
+    """
+
+    DRIVER, EXT = "CSV", ".csv"
+    LCO = ["GEOMETRY=AS_WKT"]
+    OPEN = {"AUTODETECT_TYPE": "YES"}
+
+
+FORMATS["geojson"], FORMATS["geojsonseq"], FORMATS["csv"] = GeoJson, GeoJsonSeq, Csv
+PATHS["geojson"] = [
+    "crates/terrio/src/drivers/vector/geojson*",
+    "crates/terrio/src/drivers/vector/mod.rs",  # the eager read
+    "crates/terrio/src/dataset.rs",  # `open_vector`, and `open_stream` of a URL
+    "crates/terrio/src/stream/*",
+    "crates/terrio/src/arrow.rs",
+    "python/src/ops.rs",  # `terrio.open_vector`
+    "python/src/stream.rs",
+    "python/src/vector.rs",
+    "python/src/arrow.rs",
+]
+PATHS["geojsonseq"] = PATHS["geojson"]
+PATHS["csv"] = ["crates/terrio/src/drivers/vector/csv.rs", "crates/terrio/src/drivers/vector/wkt.rs"] + PATHS["geojson"][1:]
 
 
 # =============================================================================================

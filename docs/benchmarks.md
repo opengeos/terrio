@@ -266,6 +266,7 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | FlatGeobuf | geometry type, with or without a spatial index | all columns, two columns, a bbox of 1% of the extent, 16 bboxes |
 | GeoPackage (vector) | geometry type, R-tree or none, rows in Hilbert order or not, 400,000 or 2,000,000 rows | as GeoParquet's |
 | Shapefile | geometry type, `.qix` spatial index or none, UTF-8 or LATIN1 `.cpg` | all columns, two columns, a bbox of 1% of the extent, 16 bboxes, 1, 2, 4 and 8 threads sharing 16 bboxes |
+| GeoJSON, GeoJSONSeq, CSV | geometry type (100,000 polygons or lines, 500,000 points; CSV geometry as WKT) | all columns streamed (`open_stream`), two columns, all columns read eagerly (`open_vector`) |
 | GeoTIFF writes (`geotiff-write`) | codec and predictor (none, DEFLATE, LZW and ZSTD with predictor 2 or 3, RGB and YCbCr JPEG), data type, tile size, band or pixel interleave, 1–12 bands | a COG with average overviews, a COG without overviews, a tiled GeoTIFF, the COG with one thread |
 | GeoParquet writes (`geoparquet-write`) | geometry type (400,000 polygons or lines, 2,000,000 points) | WKB, a covering bbox column, Snappy, row groups of 65,536 rows |
 | GeoTIFF, real data (`geotiff-real`) | public files: a Sentinel-2 band with nodata, a sparse COG and a COG with a mask band made from it, a big-endian DEM in strips | as GeoTIFF's, and every band's mask |
@@ -385,6 +386,16 @@ read needs the `.prj`, the `.cpg`, the `.dbf` header and the rows of the feature
 filter finds, and either the whole `.shp` or, through a `.qix`, the quadtree nodes shapelib's
 search reads and the `.shx` entries and `.shp` records of the shapes it gives. GDAL cannot
 write `.sbn` indexes, so they are not measured.
+
+GeoJSON, GeoJSONSeq and CSV fixtures are GDAL translations of the first features of the vector
+sources; GDAL writes GeoJSON text sequences in WGS 84, and CSV geometry as WKT in a `WKT` column.
+Text has no index or columnar layout, so every read needs the whole file and parses it whole.
+terrio reads every column through `terrio.open_stream` (`full`) and `terrio.open_vector`
+(`eager`), and two columns through `open_stream`; GDAL reads all three with `pyogrio.read_arrow`,
+a CSV with `AUTODETECT_TYPE=YES`, terrio's default. terrio streams a local file only: over HTTP,
+`open_stream` downloads the file and reads it eagerly, so `full` and `eager` time the same path.
+For CSV, both keep the `WKT` column as text. GDAL detects the column types from the first megabyte
+(`AUTODETECT_SIZE_LIMIT`), terrio from the whole file in a pass of its own, which its time includes.
 
 The worker environment sets `GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` to avoid directory scans,
 `GDAL_HTTP_MERGE_CONSECUTIVE_RANGES=YES` to enable GDAL range merging, and `GDAL_CACHEMAX=512`
