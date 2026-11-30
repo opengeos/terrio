@@ -204,7 +204,7 @@ pub fn parse(text: &str, name: &str, options: &CsvOptions) -> Result<Layer> {
     let mut layer = decoder.layer.clone();
     let mut rows = Records::new(text.as_bytes(), sep);
     rows.next_record()?;
-    let mut fid = 0;
+    let mut fid = 1;
     while let Some(r) = rows.next_record()? {
         if let Some(f) = decoder.feature(fid, &r) {
             layer.push(f);
@@ -269,7 +269,7 @@ impl CsvStream {
         }
         let mut rows = Records::new(open()?, sep);
         rows.next_record()?;
-        Ok(Self { layer, decoder, rows, fid: 0 })
+        Ok(Self { layer, decoder, rows, fid: 1 })
     }
 
     /// The features of the next `max` rows at most; `None` at the end.
@@ -843,6 +843,22 @@ mod tests {
         assert_eq!(l.features[0].geometry, Some(Geometry::point(-122.5, 45.25)));
         assert_eq!(l.features[0].attributes[3], FieldValue::Text("A, quoted".into()));
         assert_eq!(l.features[1].attributes[3], FieldValue::Text("say \"hi\"".into()));
+    }
+
+    /// GDAL 3.12 numbers data records from one, including across stream batches.
+    #[test]
+    fn feature_ids_start_after_the_header() {
+        let text = "name,WKT\none,POINT (1 2)\ntwo,POINT (3 4)\n";
+        let options = CsvOptions::default();
+        let layer = parse(text, "points", &options).unwrap();
+        assert_eq!(layer.features.iter().map(|f| f.fid).collect::<Vec<_>>(), [1, 2]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("points.csv");
+        std::fs::write(&path, text).unwrap();
+        let mut stream = CsvStream::open(path.to_str().unwrap(), &options).unwrap();
+        assert_eq!(stream.next_rows(1).unwrap().unwrap()[0].fid, 1);
+        assert_eq!(stream.next_rows(1).unwrap().unwrap()[0].fid, 2);
     }
 
     #[test]

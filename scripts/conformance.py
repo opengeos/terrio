@@ -272,10 +272,10 @@ def suite_summaries(ctx):
         "Dataset summaries and pixels",
         "GDAL (`gdalinfo`, `ogrinfo`, Python bindings)",
         "Every raster and vector file of the test data: size, type, CRS, geotransform, nodata, band "
-        "statistics, layers, fields, feature counts and extents as GDAL reports them (numbers within "
+        "statistics, layers, fields, feature counts, ordered FIDs and extents as GDAL reports them (FIDs exact, other numbers within "
         "1e-6 relative, statistics within 1e-4), and every raster pixel exactly.",
     )
-    _code, out, err = run([sys.executable, str(SCRIPTS / "compare_with_gdal.py"), "--pixels", ctx.data], {"TERRIO_BIN": ctx.terrio})
+    _code, out, err = run([sys.executable, str(SCRIPTS / "compare_with_gdal.py"), "--pixels", "--fids", ctx.data], {"TERRIO_BIN": ctx.terrio})
     for line in out.splitlines():
         m = re.match(r"^(OK|DIFF|FAIL)\s+([^:]+?)(?::\s*(.*))?$", line)
         if m:
@@ -405,6 +405,44 @@ def suite_pyogrio_buffers(ctx):
     return suite
 
 
+def vector_file_fid_cases(data):
+    """Check file drivers outside the round-trip matrix and top-level summary inputs."""
+    import sqlite3
+    from contextlib import closing
+
+    from osgeo import gdal
+    from compare_with_gdal import compare_vector_fids
+
+    data = Path(data)
+    paths = {
+        "KMZ": data / "ne_places.kmz",
+        "DXF": data / "cad/3dface.dxf",
+        "DWG": data / "cad/Line.dwg",
+        "MBTiles": data / "countries_mvt.mbtiles",
+        "PMTiles": data / "countries_mvt.pmtiles",
+    }
+    with tempfile.TemporaryDirectory() as directory:
+        places = data / "ne_places/ne_10m_populated_places_simple.shp"
+        paths.update(GeoJSONSeq=Path(directory, "places.geojsonl"), XLSX=Path(directory, "places.xlsx"),
+                     MVT=Path(directory, "countries.mvt"))
+        for driver, path in paths.items():
+            try:
+                if driver in ("GeoJSONSeq", "XLSX") and places.is_file():
+                    gdal.VectorTranslate(str(path), str(places), format=driver, options=["-limit", "2"]).Close()
+                if driver == "MVT" and paths["MBTiles"].is_file():
+                    with closing(sqlite3.connect(paths["MBTiles"])) as database:
+                        tile = database.execute("SELECT tile_data FROM tiles WHERE zoom_level = 0").fetchone()
+                    if tile:
+                        path.write_bytes(tile[0])
+                if not path.is_file():
+                    yield Case(driver, f"{path.name} FIDs", NOT_COMPARED, "fixture unavailable")
+                    continue
+                differences = compare_vector_fids(str(path))
+                yield Case(driver, f"{path.name} FIDs", DIFFERS if differences else IDENTICAL, "; ".join(differences))
+            except Exception as error:
+                yield Case(driver, f"{path.name} FIDs", DIFFERS, str(error))
+
+
 def suite_vector_roundtrip(ctx):
     """Vector files converted by terrio into each format, read back by GDAL."""
     s = Suite(
@@ -416,14 +454,14 @@ def suite_vector_roundtrip(ctx):
         "reads from the original, but for the differences GDAL's reading of `ogr2ogr`'s own "
         "conversion into that format has too (KML naming the `name` field `Name`, shapefiles "
         "truncating field names, MapInfo rounding coordinates to its grid, CSV files without a "
-        "CRS).",
+        "CRS). For every source and output, both readers must return exactly the same FIDs in each layer.",
     )
     errors = []
     for src, exts in VECTOR_ROUNDTRIPS:
         if not os.path.exists(os.path.join(ctx.data, src)):
             continue
         _code, out, err = run(
-            [sys.executable, str(SCRIPTS / "compare_with_gdal.py"), "--roundtrip", ctx.data, src, *exts], {"TERRIO_BIN": ctx.terrio}
+            [sys.executable, str(SCRIPTS / "compare_with_gdal.py"), "--roundtrip", "--fids", ctx.data, src, *exts], {"TERRIO_BIN": ctx.terrio}
         )
         found = False
         for line in out.splitlines():
@@ -435,6 +473,7 @@ def suite_vector_roundtrip(ctx):
         if not found:
             errors.append(f"{src}: {tail(err or out, 5)}")
     s.error = "\n".join(errors) if not s.cases else ""
+    s.cases.extend(vector_file_fid_cases(ctx.data))
     return s
 
 

@@ -1,9 +1,9 @@
 """Compare terrio's dataset summaries with GDAL's, on real-world files.
 
 Usage:
-    python scripts/compare_with_gdal.py [--pixels] DATA_DIR [FILE ...]
+    python scripts/compare_with_gdal.py [--pixels] [--fids] DATA_DIR [FILE ...]
     python scripts/compare_with_gdal.py --subdatasets DATA_DIR [FILE ...]
-    python scripts/compare_with_gdal.py --roundtrip DATA_DIR FILE EXT [EXT ...]
+    python scripts/compare_with_gdal.py --roundtrip [--fids] DATA_DIR FILE EXT [EXT ...]
 
 The first form compares ``terrio info`` with GDAL for each file (and, with ``--pixels``, the
 raster pixels). With ``--subdatasets``, the netCDF and HDF5 files are compared subdataset by
@@ -18,7 +18,8 @@ truncating field names, MapInfo rounding coordinates to its grid, a CSV without 
 Needs GDAL's Python bindings (``osgeo``) and a built ``terrio`` binary (``target/release/terrio``,
 or the path in ``TERRIO_BIN``). Prints one line per file and exits non-zero when any differ.
 With ``--pixels``, rasters are also compared pixel by pixel (terrio converts them to GeoTIFF;
-needs NumPy).
+needs NumPy). With ``--fids``, compare each vector layer's complete, ordered feature ID sequence
+using the local terrio Python bindings and PyArrow. Both readers open the same file.
 """
 
 import json
@@ -243,6 +244,35 @@ def open_vector(path):
     if path.lower().endswith((".csv", ".tsv")):
         return gdal.OpenEx(path, gdal.OF_VECTOR, open_options=CSV_OPEN_OPTIONS)
     return ogr.Open(path)
+
+
+def compare_vector_fids(path, reference_path=None):
+    """Compare the FIDs both readers return for the same file, before any conversion."""
+    import terrio
+
+    actual = terrio.open_vector(path).layers
+    reference_path = reference_path or path
+    if reference_path.lower().endswith((".kml", ".kmz")):
+        # Terrio follows LIBKML. GDAL's older KML reader assigns zero-based FIDs.
+        reference = gdal.OpenEx(reference_path, gdal.OF_VECTOR, allowed_drivers=["LIBKML"])
+    else:
+        reference = open_vector(reference_path)
+    count = reference.GetLayerCount()
+    if len(actual) != count:
+        return [f"FID comparison: {len(actual)} layers vs {count}"]
+    diffs = []
+    for i, layer in enumerate(actual):
+        # Match layers in dataset order, including KML folders with duplicate display names.
+        ref = reference.GetLayer(i)
+        ids = layer.to_arrow(fid_column="OGC_FID").to_pyarrow().column(0).to_pylist()
+        expected = [feature.GetFID() for feature in ref]
+        if len(ids) != len(expected):
+            diffs.append(f"{layer.name}: {len(ids)} FIDs vs {len(expected)}")
+        for row, (fid, ref_fid) in enumerate(zip(ids, expected)):
+            if fid != ref_fid:
+                diffs.append(f"{layer.name}: feature {row} has FID {fid} vs {ref_fid}")
+                break
+    return diffs
 
 
 def compare_vector(path, t):
@@ -480,7 +510,7 @@ def ogr2ogr_reference(src, out, ext):
     return out if p.returncode == 0 and os.path.exists(out) else None
 
 
-def roundtrip_main(args):
+def roundtrip_main(args, fids=False):
     """Convert a file into each format with terrio and compare GDAL's reading of the results.
 
     Differences from the source that GDAL's reading of ``ogr2ogr``'s conversion has too are the
@@ -488,10 +518,19 @@ def roundtrip_main(args):
 
     Args:
         args: DATA_DIR, FILE, then the output extensions.
+        fids: Compare Terrio and GDAL FIDs on the source and each output.
     """
     data, name, exts = args[0], args[1], args[2:]
     src = os.path.join(data, name)
     failed = 0
+    if fids:
+        try:
+            source_diffs = compare_vector_fids(src)
+        except Exception as e:  # report the source failure and still check each output
+            source_diffs = [str(e)]
+        if source_diffs:
+            print(f"DIFF  {name} -> source: " + "; ".join(source_diffs))
+            failed += 1
     with tempfile.TemporaryDirectory() as tmp:
         os.mkdir(os.path.join(tmp, "gdal"))
         for ext in exts:
@@ -521,6 +560,8 @@ def roundtrip_main(args):
 
                     shared = [d for d in diffs if as_gdal(d)]
                     diffs = [d for d in diffs if not as_gdal(d)]
+                if fids:
+                    diffs.extend(compare_vector_fids(out))
             except Exception as e:  # noqa: BLE001 - report and continue with the next format
                 diffs, shared = [f"GDAL error: {e}"], []
             if diffs:
@@ -595,8 +636,9 @@ def compare_subdatasets(path):
 
 def main():
     """Compare every dataset in the data directory (or the given files)."""
+    fids = "--fids" in sys.argv[1:]
     if sys.argv[1] == "--roundtrip":
-        roundtrip_main(sys.argv[2:])
+        roundtrip_main([a for a in sys.argv[2:] if a != "--fids"], fids=fids)
         return
     if sys.argv[1] == "--subdatasets":
         data = sys.argv[2]
@@ -610,7 +652,7 @@ def main():
                 else:
                     print(f"OK    {name} {sub}")
         sys.exit(1 if failed else 0)
-    args = [a for a in sys.argv[1:] if a != "--pixels"]
+    args = [a for a in sys.argv[1:] if a not in ("--pixels", "--fids")]
     pixels = "--pixels" in sys.argv[1:]
     data = args[0]
     # The data directory's files, and the GeoTIFFs of each compression in gtiff_codecs/.
@@ -633,6 +675,8 @@ def main():
             continue
         try:
             diffs = compare_raster(gdal_path, t) if t["type"] == "raster" else compare_vector(gdal_path, t)
+            if fids and t["type"] == "vector":
+                diffs += compare_vector_fids(path, gdal_path)
             if pixels and t["type"] == "raster":
                 diffs += compare_pixels(path, gdal_path)
         except Exception as e:  # noqa: BLE001 - report and continue with the next file

@@ -219,10 +219,10 @@ pub fn parse(mif: &[u8], mid: Option<&[u8]>, name: &str) -> Result<Layer> {
     // Attributes.
     let mid_text = mid.map(|m| decode(m, utf8)).unwrap_or_default();
     let mut rows = mid_text.lines().filter(|l| !l.trim().is_empty() || !fields.is_empty());
-    for (fid, geometry) in geometries.into_iter().enumerate() {
+    for (index, geometry) in geometries.into_iter().enumerate() {
         let values = rows.next().map(|r| split_mid(r, delimiter)).unwrap_or_default();
         let attributes = fields.iter().enumerate().map(|(k, (_, t))| values.get(k).map_or(FieldValue::Null, |v| value(v, *t))).collect();
-        layer.push(Feature { fid: fid as u64, geometry, attributes });
+        layer.push(Feature { fid: index as u64 + 1, geometry, attributes });
     }
     Ok(layer)
 }
@@ -740,7 +740,7 @@ mod tests {
         let mid = b"\"Gu\xe9rin \"\"A\"\"\",4,20200102\n\"b\",,\n\"c\",1,\n\"d\",2,\n";
         let l = parse(mif, Some(mid), "t").unwrap();
         assert_eq!(l.crs_epsg(), Some(32618));
-        assert_eq!(l.len(), 4);
+        assert_eq!(l.features.iter().map(|f| f.fid).collect::<Vec<_>>(), [1, 2, 3, 4]);
         let Some(Geometry::Polygon { interiors, .. }) = &l.features[0].geometry else { panic!("no polygon") };
         assert_eq!(interiors.len(), 1);
         assert_eq!(l.features[1].geometry, Some(Geometry::point(1.0, 2.0)));
