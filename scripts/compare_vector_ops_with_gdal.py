@@ -520,8 +520,24 @@ def compare_rasterize_polygon_edges(_data: Path, work: Path, terrio: Path) -> li
 
     The top edge and hole vertices straddle pixel centers by one ULP. Use two
     stripes so that longer rings cross a stripe boundary. Reference: GDAL 3.13.3.
+
+    Args:
+        _data: Dataset directory, unused for these generated geometries.
+        work: Directory for generated inputs and comparison outputs.
+        terrio: Path to the Terrio CLI executable.
+
+    Returns:
+        Comparison results for each rasterization mode.
     """
     def ring(vertices):
+        """Densify and close a ring in raster coordinates.
+
+        Args:
+            vertices: Unclosed sequence of polygon vertices.
+
+        Returns:
+            Closed ring with eight samples per edge and negated y coordinates.
+        """
         # Densify the rings so they exercise the active-edge path.
         dense = [
             [a + (c - a) * i / 8, -(b + (d - b) * i / 8)]
