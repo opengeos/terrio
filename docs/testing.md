@@ -4651,7 +4651,8 @@ waiting for the CPU pool.
 
 `cargo test -p terrio --lib par::scoped::tests` checks scoped pool and I/O workers,
 serial placement, scope restoration, caller admission, nesting, occupied pools and forked
-budget reuse. `concurrent_cog_writers_share_a_budget_and_preserve_masked_output` compares
+budget reuse. A caller on an application's Rayon pool uses bounded helpers when available
+and executes on its own thread if a pending fork prevents the wait bridge. `concurrent_cog_writers_share_a_budget_and_preserve_masked_output` compares
 the bytes of masked LZW COGs with overviews from concurrent budgeted writers and an ordinary
 writer. The JPEG regression checks the native baseline decoder against default execution and
 the refusal of the progressive fallback inside a scope. These are execution-policy checks.

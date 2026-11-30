@@ -228,46 +228,41 @@ impl Execution {
         Some(WorkerSlots { count, _permits: permits })
     }
 
-    /// Runs a scoped indexed Rayon iterator with a lower bound on each leaf's item count. Every
-    /// leaf needs at least that many items, so their number cannot exceed admitted slots. The
-    /// caller does no work while waiting and lends its slot to one of those leaves.
+    /// Runs a scoped indexed Rayon iterator with a lower bound on each leaf's item count.
+    /// The waiting caller lends its slot to a leaf. On a foreign pool worker the existing
+    /// wait bridge protects the scope from unrelated jobs that Rayon might run on that worker.
     #[cold]
     pub(super) fn run_pool<R: Send>(&self, pieces: usize, split: usize, work: impl FnOnce(Option<(&Self, usize)>) -> R + Send) -> R {
-        if pieces < split || self.available() == Some(0) || rayon::current_thread_index().is_some() {
+        if pieces < split || self.available() == Some(0) || native::started().is_some_and(|pool| pool.current_thread_index().is_some()) {
             return work(None);
         }
-        let Some(pool) = pool_for_scope() else { return work(None) };
-        let pool = Pool(pool);
-        let want = pieces.min(pool.0.current_num_threads()) - 1;
-        let Some(workers) = self.reserve(want, 1) else { return work(None) };
-        match pool.enter() {
-            Enter::Pool(_outside) => {
-                let Some(scope) = &self.0 else { unreachable!() };
-                let worker = Self(Some(Arc::new(Scope {
-                    slots: scope.slots.clone(),
-                    limit: scope.limit,
-                    generation: scope.generation,
-                    pinned: true,
-                })));
-                let min_len = pieces.div_ceil(workers.count + 1);
-                pool.install(|| work(Some((&worker, min_len))))
-            }
-            _ => {
-                drop(workers);
-                work(None)
-            }
+        let mut work = Some(work);
+        if let Ok(Some(result)) = super::try_without_stealing(|| self.try_run_pool(pieces, &mut work)) {
+            return result;
         }
+        // Placement, permit contention, a fork, or failure to get a waiter rejected parallel
+        // execution before taking the work. Serial fallback stays on the original caller.
+        work.expect("the work was not dispatched")(None)
+    }
+
+    fn try_run_pool<R: Send>(&self, pieces: usize, work: &mut Option<impl FnOnce(Option<(&Self, usize)>) -> R + Send>) -> Option<R> {
+        let pool = Pool(pool_for_scope()?);
+        let want = pieces.min(pool.0.current_num_threads()) - 1;
+        let workers = self.reserve(want, 1)?;
+        let Enter::Pool(_outside) = pool.enter() else { return None };
+        let Some(scope) = &self.0 else { unreachable!() };
+        let worker =
+            Self(Some(Arc::new(Scope { slots: scope.slots.clone(), limit: scope.limit, generation: scope.generation, pinned: true })));
+        let min_len = pieces.div_ceil(workers.count + 1);
+        let work = work.take().expect("the work is dispatched once");
+        Some(pool.install(|| work(Some((&worker, min_len)))))
     }
 }
 
+/// Called from a regular thread or from the established wait bridge when the pool is cold.
 fn pool_for_scope() -> Option<&'static rayon::ThreadPool> {
     if let Some(pool) = native::started() {
         return Some(pool);
-    }
-    // A caller's Rayon worker must not steal unrelated jobs while warming a second pool.
-    // In particular, without_stealing can fall back to that behavior during a fork.
-    if rayon::current_thread_index().is_some() {
-        return None;
     }
     // Register the pool's startup with the existing fork gate, without waiting for a fork.
     let _starting = super::count_scoped_workers()?;
@@ -279,7 +274,8 @@ pub(super) fn pool_size(limit: usize) -> usize {
     if limit == 1 {
         return 1;
     }
-    pool_for_scope().map_or(1, |pool| limit.min(pool.current_num_threads()))
+    let pool = native::started().or_else(|| super::try_without_stealing(pool_for_scope).ok().flatten());
+    pool.map_or(1, |pool| limit.min(pool.current_num_threads()))
 }
 
 pub(crate) struct WorkerSlots<'a> {
@@ -466,7 +462,7 @@ mod tests {
             let (live, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
             let finished = foreign.broadcast(|ctx| {
                 budget.run(|| {
-                    assert_eq!(threads(), 1);
+                    assert_eq!(Execution::capture().limit(), Some(2));
                     peak.fetch_max(live.fetch_add(1, SeqCst) + 1, SeqCst);
                     together.wait();
                     live.fetch_sub(1, SeqCst);
@@ -475,6 +471,50 @@ mod tests {
             });
             assert_eq!(finished.into_iter().collect::<Result<Vec<_>>>().unwrap(), [0, 1, 2, 3]);
             assert_eq!(peak.load(SeqCst), 2);
+            assert!(native::started().is_none());
+            true
+        });
+    }
+
+    #[test]
+    fn a_foreign_rayon_caller_uses_bounded_terrio_helpers_when_slots_are_free() {
+        alone(30, || {
+            crate::set_max_threads(4).unwrap();
+            let budget = ThreadBudget::new(cap(2)).unwrap();
+            let foreign = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            let helpers = Barrier::new(2);
+            let result = foreign
+                .install(|| {
+                    budget.run(|| {
+                        let caller = std::thread::current().id();
+                        map_range(2, |_| {
+                            helpers.wait();
+                            assert_eq!(threads(), 2);
+                            assert_eq!(Execution::capture().available(), Some(0));
+                            assert_ne!(std::thread::current().id(), caller);
+                            std::thread::current().id()
+                        })
+                    })
+                })
+                .unwrap();
+            assert_ne!(result[0], result[1]);
+            true
+        });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_pending_fork_leaves_bounded_foreign_work_on_its_caller() {
+        alone(30, || {
+            let foreign = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            let _fork = crate::par::ForkInProgress::begin();
+            foreign.install(|| {
+                let caller = std::thread::current().id();
+                with_thread_limit(cap(2), || {
+                    assert_eq!(threads(), 1);
+                    assert_eq!(map_range(2, |_| std::thread::current().id()), [caller; 2]);
+                });
+            });
             assert!(native::started().is_none());
             true
         });

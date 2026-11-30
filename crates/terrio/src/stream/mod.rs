@@ -1969,7 +1969,10 @@ impl Drop for FgbSink {
     }
 }
 
-/// Record batches are encoded while reading goes on, or immediately in a bounded scope.
+/// Record batches are built as chunks come, and encoded on a thread of their own (in WebAssembly,
+/// right away), so that reading goes on while row groups are encoded.
+///
+/// Limited native scopes also encode batches inline.
 #[cfg(feature = "parquet")]
 struct ParquetSink {
     enc: geoparquet::ParquetEncoder,

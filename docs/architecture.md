@@ -99,7 +99,9 @@ Use a shared `terrio::ThreadBudget` to bound several callers collectively. Call
 calls of concurrent COG writers. A top-level caller waits for its slot when the budget is full.
 Entering a different budget from a scope or from a worker of Terrio's pool returns a resource-limit
 error when that budget has no slot. Callers from an application's own Rayon pool wait for
-admission without running other jobs. Nested calls using the same budget reuse the caller slot.
+admission without running other jobs. They can dispatch bounded Rayon work through Terrio's
+wait bridge when helper slots and the pool are free. If a fork or resource pressure prevents the
+bridge, the work runs on its caller. Nested calls using the same budget reuse the caller slot.
 Forked children can enter their own scopes with fresh slots.
 
 Raster strip writers and streaming GeoParquet writers created under a limit write inline.

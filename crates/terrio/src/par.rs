@@ -732,13 +732,36 @@ pub(crate) fn install<R: Send>(f: impl FnOnce(bool) -> R + Send) -> R {
 /// refuses the thread, the worker waits itself.
 #[cfg(not(target_family = "wasm"))]
 fn without_stealing<R: Send>(wait: impl FnOnce() -> R + Send) -> R {
-    if rayon::current_thread_index().is_none() || native::started().is_some_and(|p| p.current_thread_index().is_some()) {
+    if !needs_waiter() {
         return wait();
     }
+    wait_from_another_thread(wait).unwrap_or_else(|wait| wait())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+fn needs_waiter() -> bool {
+    rayon::current_thread_index().is_some() && !native::started().is_some_and(|p| p.current_thread_index().is_some())
+}
+
+/// Like [`without_stealing`], but leaves the wait unused when a foreign worker cannot get a
+/// waiter. Scoped calls can then run serially on the original thread without running other jobs
+/// on its stack under their execution context.
+#[cfg(not(target_family = "wasm"))]
+fn try_without_stealing<R: Send, F: FnOnce() -> R + Send>(wait: F) -> Result<R, F> {
+    if !needs_waiter() {
+        return Ok(wait());
+    }
+    wait_from_another_thread(wait)
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[cold]
+fn wait_from_another_thread<R: Send, F: FnOnce() -> R + Send>(wait: F) -> Result<R, F> {
     #[cfg(unix)]
     native::register();
     let Some(running) = native::Running::enter() else {
-        return wait();
+        return Err(wait);
     };
     let wait = std::sync::Mutex::new(Some(wait));
     let take = || wait.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().expect("the wait runs once");
@@ -747,10 +770,9 @@ fn without_stealing<R: Send>(wait: impl FnOnce() -> R + Send) -> R {
     });
     drop(running);
     match waited {
-        Some(waited) => waited.unwrap_or_else(|p| std::panic::resume_unwind(p)),
-        // Without its waiting thread, this worker waits itself and may run its pool's other jobs:
-        // this wait no longer counts for a fork.
-        None => take()(),
+        Some(waited) => Ok(waited.unwrap_or_else(|p| std::panic::resume_unwind(p))),
+        // The thread didn't start, so its closure never took the wait.
+        None => Err(take()),
     }
 }
 
