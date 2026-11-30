@@ -1413,16 +1413,24 @@ geometry-column options to distinguish it from coordinate-like attributes.
 - **Streaming**: GeoPackage, FlatGeobuf, GeoParquet, Shapefile, GeoJSON, GeoJSONSeq and CSV
   layers are read a chunk of features at a time (GeoPackages a leaf page of the table at a time,
   through the R-tree with `--spat`; GeoParquet a record batch at a time), and FlatGeobuf,
-  GeoParquet, Shapefile, GeoJSON, GeoJSONSeq and CSV are written that way, so `terrio convert`
-  between them works in bounded memory, whatever the size of the layer (see
-  [convert](cli.md#convert)). GeoJSON and CSV inputs are read twice, the first time to infer the
+  GeoParquet, Shapefile, GeoJSON, GeoJSONSeq and CSV are written that way (see
+  [convert](cli.md#convert)). Spatial index creation for FlatGeobuf also keeps per-feature
+  bookkeeping in memory. GeoJSON and CSV inputs are read twice, the first time to infer the
   fields, as GDAL does; CSV, Shapefile and GeoParquet outputs need the field widths, integer
   ranges and geometry types of all the features before the first is written, so the input is read
   twice for them too (GeoParquet only with integer, date or date-time fields). FlatGeobuf outputs
   read the input once: their features are spooled to a temporary file next to the output, with
   the types of the features seen so far (re-encoded if a later feature widens them), then written
   in the order of the spatial index. A streamed file is identical to the one written from the
-  whole layer.
+  whole layer. With Rust's `FeatureWriter::create_flatgeobuf`, a declared output schema fixes the
+  header before the first row, including empty layers. Choose `FlatGeobufIndex::Required` for a
+  spatial index or `Disabled` for input order and no per-feature index bookkeeping. The inferred
+  default and explicit `Auto` write an index when every feature has an XY bounding box and the
+  layer contains at least one feature. Indexed output is in Hilbert order. Index construction
+  uses memory proportional to the number of features, subject to the explicit writer's limit.
+  Its other limits cover feature count, each feature's conservative encoded size and the
+  combined size of the spool and staged output. The destination is replaced when the staged file
+  is complete. See the Rust API documentation for declarations and admission limits.
 - **GeoJSON feature ids** are read as GDAL reads them: integer `id` members become the feature
   ids, and string or mixed ones an `id` field. When writing GeoJSON or GeoJSONSeq, the `ID_FIELD`
   creation option (`GeoJsonOptions::id_field`) writes a field as each feature's `id` member
