@@ -295,7 +295,7 @@ fn layers_of(
     let mut containers = Vec::new();
     let top = root.children.iter().find(|c| is_container(c));
     // LIBKML uses the link name for linked roots. An explicit empty name gives the prefix ".".
-    let id_name = link.or(top).and_then(|e| e.child("name")).map_or(default_name, |name| name.text.trim());
+    let id_name = link.or(top).and_then(|e| e.child("name")).map_or(default_name, |name| name.text.as_str());
     match top {
         Some(top) => {
             let direct: Vec<&Element> = top.children.iter().filter(|c| is_feature(c)).collect();
@@ -372,7 +372,8 @@ fn collect_containers<'a>(e: &'a Element, out: &mut Vec<LayerContainer<'a>>) {
     });
     for (index, c) in features.enumerate().filter(|(_, c)| is_container(c)) {
         let features = c.children.iter().filter(|f| is_feature(f)).collect();
-        let id_name = c.child("name").map_or_else(|| format!("Layer{index}"), |name| name.text.trim().to_string());
+        let id_name =
+            c.child("name").map_or_else(|| format!("Layer{index}"), |name| name.text.trim_matches([' ', '\n', '\r', '\t']).to_string());
         out.push(LayerContainer { name: c.child_text("name").unwrap_or(&c.name).to_string(), id_name, features, element: c });
         collect_containers(c, out);
     }
@@ -1135,6 +1136,28 @@ mod tests {
             let layers = parse(&text, "file").unwrap();
             assert_eq!(layers[0].name, display);
             assert_eq!(layers[0].features.iter().map(|feature| feature.fid).collect::<Vec<_>>(), [1, 2, 17, 18]);
+        }
+    }
+
+    /// GDAL 3.12.1 LIBKML trims only ASCII XML whitespace from nested names, and none from roots or links.
+    #[test]
+    fn placemark_id_prefixes_preserve_scope_specific_name_whitespace() {
+        for (name, raw_prefix, folder_ids) in [(" L ", "_L_", [1, 17, 18]), ("\u{a0}L\u{a0}", "__L__", [9, 10, 11])] {
+            let placemarks = format!("<Placemark id=\"{raw_prefix}.9\"/><Placemark id=\"L.17\"/><Placemark/>");
+            for (open, close, expected) in [("", "", [9, 10, 11]), ("<Folder>", "</Folder>", folder_ids)] {
+                let text = format!("<kml><Document>{open}<name>{name}</name>{placemarks}{close}</Document></kml>");
+                let layers = parse(&text, "file").unwrap();
+                // Terrio's existing display policy trims Unicode whitespace independently of FIDs.
+                assert_eq!(layers[0].name, "L");
+                assert_eq!(layers[0].features.iter().map(|feature| feature.fid).collect::<Vec<_>>(), expected);
+            }
+            let main = format!(
+                "<kml><Document><NetworkLink><name>{name}</name><Link><href>layers/a.kml</href></Link></NetworkLink></Document></kml>"
+            );
+            let document = format!("<kml><Document><name>inside</name>{placemarks}</Document></kml>");
+            let layers = parse_kmz(archive(&[("doc.kml", &main), ("layers/a.kml", &document)]), "file").unwrap();
+            assert_eq!(layers[0].name, "inside");
+            assert_eq!(layers[0].features.iter().map(|feature| feature.fid).collect::<Vec<_>>(), [9, 10, 11]);
         }
     }
 
