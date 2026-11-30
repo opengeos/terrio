@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use terrio::ops::Resampling;
 use terrio::ops::overview::OverviewSelection;
 use terrio::raster::RasterData;
-use terrio::{ResampledReadOptions, WindowSampling};
+use terrio::{ResampledReadOptions, Window, WindowSampling};
 
 /// A read of a fixture and what GDAL reads.
 struct Case {
@@ -166,6 +166,45 @@ fn difference(read: &[f64], expected: &[f64], float: bool, case: &Case) -> Optio
         first.get_or_insert(i);
     }
     (rounded > (read.len() / 100).max(1)).then(|| format!("{rounded} of {} values rounded otherwise (first {first:?})", read.len()))
+}
+
+/// GDAL 3.13.3 GetMaskBand().ReadRaster, with GDAL's native levels selected explicitly.
+#[test]
+fn repeated_unaligned_reads_preserve_base_and_overview_masks() {
+    let fixtures = dir();
+    for (name, cases) in [
+        (
+            "rgb_mask.tif",
+            [
+                (None, 3, 0, ["0000000011"; 3]),
+                (Some(0), 3, 0, ["0011111111"; 3]),
+                (Some(1), 3, 4, ["1111111111", "1111100111", "1111100111"]),
+            ],
+        ),
+        (
+            "sidecar_mask.tif",
+            [
+                (None, 3, 12, ["1100000000"; 3]),
+                (Some(0), 7, 6, ["0000000011"; 3]),
+                (Some(1), 1, 3, ["1000001111", "1000001111", "1111111111"]),
+            ],
+        ),
+        (
+            "integer_external.tif",
+            [(None, 3, 27, ["1111111000"; 3]), (Some(0), 3, 14, ["1100000000"; 3]), (Some(1), 7, 7, ["0000000011"; 3])],
+        ),
+    ] {
+        let path = fixtures.join(name);
+        let mut raster = terrio::open_raster_lazy(path.to_str().unwrap()).unwrap();
+        for _ in 0..2 {
+            for (overview, x, y, rows) in cases {
+                let window = Window::new(x, y, 10, rows.len());
+                let expected: Vec<u8> = rows.iter().flat_map(|row| row.bytes()).map(|bit| (bit - b'0') * 255).collect();
+                assert_eq!(raster.read_mask(window, overview).unwrap(), Some(expected.clone()), "{name}: {overview:?}");
+                assert_eq!(raster.read_level_mask(window, overview).unwrap(), Some(expected), "{name}: {overview:?}");
+            }
+        }
+    }
 }
 
 /// Every case against its recorded reference: original cases 3.13.2, added cases 3.13.3,

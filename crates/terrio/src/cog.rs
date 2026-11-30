@@ -5879,6 +5879,7 @@ mod tests {
     /// GDAL 3.13.3 treats an external overview as its own TIFF, even at the base size.
     #[test]
     fn equal_sized_external_overview_does_not_claim_the_base_internal_mask() {
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("image.tif");
         let cfg = wbraster::RasterConfig { cols: 16, rows: 16, bands: 1, data_type: DataType::U8, ..Default::default() };
