@@ -717,7 +717,7 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/drivers/zarr/cube.rs", "README.md"]) == ["zarr"]
     assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                    "geojsonseq", "csv", "geotiff-write",
-                                                   "geoparquet-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "geotiff-real", "geoparquet-real"]
+                                                   "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "geotiff-real", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/stream/sqlite.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                                          "geojsonseq", "csv", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/stream/mod.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
@@ -730,15 +730,16 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "geotiff-real"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/gtiff_write.rs"]) == ["geotiff-write"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geoparquet.rs"]) == ["geoparquet", "geoparquet-write", "geoparquet-real"]
-    assert perf_matrix.touched(["python/src/vector.rs"]) == ["flatgeobuf", "shapefile", "geojson", "geojsonseq", "csv", "geoparquet-write",
-                                                          "vectorize"]
+    assert perf_matrix.touched(["python/src/vector.rs"]) == ["flatgeobuf", "shapefile", "geojson", "geojsonseq", "csv", "geoparquet-write", "flatgeobuf-write",
+                                                          "geopackage-write", "vectorize"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/shapefile_codepages.rs"]) == ["shapefile"]
     assert perf_matrix.touched(["python/src/ops.rs"]) == ["geopackage", "shapefile", "geojson", "geojsonseq", "csv", "geotiff-write",
-                                                       "geoparquet-write", "rasterize", "warp", "vectorize"]
+                                                       "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "warp", "vectorize"]
     assert perf_matrix.touched(["crates/terrio/src/ops/warp/window.rs"]) == ["warp"]
     assert perf_matrix.touched(["crates/terrio/src/ops/dem.rs", "crates/terrio/src/ops/calc/eval.rs"]) == ["terrain"]
     assert perf_matrix.touched(["crates/terrio/src/ops/contour.rs", "python/src/analysis.rs"]) == ["zonal", "vectorize"]
-    assert perf_matrix.touched(["crates/terrio/src/drivers/vector/flatgeobuf.rs", "docs/benchmarks.md"]) == ["flatgeobuf"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/vector/flatgeobuf.rs", "docs/benchmarks.md"]) == ["flatgeobuf", "flatgeobuf-write"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geopackage/spilled.rs"]) == ["geopackage-write"]
     assert perf_matrix.touched(["docs/benchmarks.md"]) == []
 
 
@@ -1280,6 +1281,57 @@ def test_geoparquet_write_comparison_checks_features_and_file_layout(tmp_path, m
     with pytest.raises(RuntimeError, match="sort failed"):
         perf_matrix.GeoParquetWrite.compare(tmp_path / "same.parquet", ref)
     assert plain["mismatch"] == "geometry encoding None vs GDAL's WKB"
+
+
+@pytest.mark.parametrize("fmt", ["flatgeobuf-write", "geopackage-write"])
+def test_indexed_vector_write_comparison_checks_features_and_index(tmp_path, fmt):
+    """Equal files, a changed attribute, and an output without the spatial index GDAL writes."""
+    gdal = pytest.importorskip("osgeo.gdal")
+    ogr = pytest.importorskip("osgeo.ogr")
+    if ogr.GetGEOSVersionMajor() == 0:
+        pytest.skip("GEOS is required")
+    gdal.UseExceptions()
+    w = perf_matrix.FORMATS[fmt]
+
+    def write(name, value=1.5, lco=w.LCO):
+        src = gdal.GetDriverByName("MEM").CreateVector("")
+        srs = gdal.osr.SpatialReference()
+        srs.ImportFromEPSG(32631)
+        layer = src.CreateLayer("data", srs, ogr.wkbPoint)
+        layer.CreateField(ogr.FieldDefn("value", ogr.OFTReal))
+        for i in range(10):
+            f = ogr.Feature(layer.GetLayerDefn())
+            f["value"] = value if i == 3 else i
+            f.SetGeometry(ogr.CreateGeometryFromWkt(f"POINT ({i} {2 * i})"))
+            layer.CreateFeature(f)
+        gdal.VectorTranslate(str(tmp_path / f"{name}{w.OUT}"), src, format=w.GDAL_FORMAT, layerCreationOptions=lco)
+        return tmp_path / f"{name}{w.OUT}"
+
+    ref = write("ref")
+    same = w.compare(write("same"), ref)
+    assert same["mismatch"] is None and same["n"] == 10
+    assert "attributes" in w.compare(write("value", value=2.5), ref)["mismatch"]
+    no_index = [o.replace("=YES", "=NO") for o in w.LCO]
+    assert w.compare(write("noindex", lco=no_index), ref)["mismatch"] == "spatial index False vs GDAL's True"
+    layout = {"flatgeobuf-write": "spatial index", "geopackage-write": "R-tree"}[fmt]
+    for name, src in w.FIXTURES.items():
+        dtype = perf_matrix.GeoParquet.FIXTURES[src][0]
+        assert w.axes(name) == {"codec": w.DRIVER, "dtype": dtype, "layout": layout}
+
+
+def test_vector_write_comparison_reports_outputs_without_layers(monkeypatch):
+    """Two outputs without a layer are a mismatch, not an empty agreement."""
+    ogr = pytest.importorskip("osgeo.ogr")
+    import benchmark_validation
+
+    class Empty:
+        def GetLayerCount(self):
+            return 0
+
+    monkeypatch.setattr(ogr, "Open", lambda path: Empty())
+    monkeypatch.setattr(benchmark_validation, "compare_vectors", lambda a, b: [])
+    w = perf_matrix.FORMATS["geopackage-write"]
+    assert w.compare("a.gpkg", "b.gpkg")["mismatch"] == "0 layers vs GDAL's 0"
 
 
 def test_gdal_cog_writes_get_the_cog_drivers_option_names(monkeypatch, tmp_path):
