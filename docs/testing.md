@@ -1514,6 +1514,31 @@ cargo bench -p terrio-cli --bench commands                           # the comma
 Instructions are not time: memory stalls, SIMD width and contention are not counted. Confirm a
 flagged change with a timing on real data before acting on it.
 
+## Native thread budget
+
+`cargo test -p terrio --lib thread_limit` checks initialization, invalid and late requests,
+concurrent pool use, and exact eager and lazy full-band TIFF values with one and two threads.
+Linux repeats the bounded two-thread read after `fork()`. The
+`bounded_background_work_and_pool_survive_fork` test exercises nested and background pool work
+in the parent and child. Run the tests with `RAYON_NUM_THREADS=4` to check that an explicit limit
+overrides the environment while an unset limit retains it.
+
+For concurrent small-read latency, build the example and run it in fresh processes against a
+large compressed GeoTIFF. Here `default` selects the environment's ordinary pool size.
+
+```sh
+cargo build --release -p terrio --example thread_limit_latency
+RAYON_NUM_THREADS=8 target/release/examples/thread_limit_latency terrain.tif default 15
+RAYON_NUM_THREADS=8 target/release/examples/thread_limit_latency terrain.tif 2 15
+```
+
+The example disables terrio's decoded-block cache, warms the file cache and reports median and
+95th-percentile latency in milliseconds. It reads a small window through its own handle and
+samples it at roughly 1 ms intervals between reads while the first band is read on another
+thread. Choose a raster with enough chunks that its full reads span many small-read samples.
+The timings include contention with the full reader and vary with the file, machine and cache
+state. The general `scripts/perf_matrix.py` threaded read cases compare the default path.
+
 ## Benchmark harness regressions
 
 ### CRS benchmark regressions (#266, #268)
@@ -4597,3 +4622,11 @@ pixel transforms. Unset TIFF scale/offset and GDAL's explicit identity values
 `cargo test -p terrio --lib stac::` covers missing projection-extension declarations,
 invalid transforms, collection/asset/CRS filters, null band members and the
 unprefixed STAC 1.1 `statistics` field.
+
+## Native CPU thread caps
+
+The native CPU-cap regression, filtered with `cpu_interleaved_reads_include_copy_workers`,
+checks 12-band pixel-interleaved windows with caps of 1, 2 and 16, concurrent readers,
+and reads after fork. Decoder and band-copy workers share the cap, counting the caller.
+Pending-fork and occupied-pool controls check serial fallback and copy completion without
+waiting for the CPU pool.

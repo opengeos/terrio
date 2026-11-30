@@ -1420,9 +1420,10 @@ pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
 
 /// Decodes chunks on several threads, each with its own decoder over the file, handing them to
 /// `place` on the calling thread: as many threads as the chunks, up to [`crate::par::threads`],
-/// within those left free in the budget that all reads share ([`DECODE_WORKERS`]). Returns how
-/// many of the first chunks were decoded: a thread that cannot open the file leaves its share to
-/// the caller.
+/// within those left free in the budget that all reads share ([`DECODE_WORKERS`]). An explicit
+/// thread limit counts the caller and leaves codecs that use the CPU pool to the primary decoder.
+/// Returns how many of the first chunks were decoded: a thread that cannot open the file leaves
+/// its share to the caller.
 #[cfg(not(target_family = "wasm"))]
 #[allow(clippy::too_many_arguments)]
 fn decode_in_threads<D: Read + Seek + Send + 'static>(
@@ -1436,10 +1437,22 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     place: &mut impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<usize> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    // Given back once the threads below are done. A read that cannot reserve two workers
-    // stays serial for its entire window: it does not wait for or acquire later releases,
-    // which can increase latency for a small read concurrent with a larger one.
-    let Some(reserved) = DecodeWorkers::reserve(chunks.len().min(crate::par::threads())) else { return Ok(0) };
+    let threads = crate::par::threads();
+    let Some(_running) = crate::par::count_scoped_workers() else { return Ok(0) };
+    let (want, minimum, worker_limit) = match crate::par::explicit_thread_limit() {
+        Some(cap) => {
+            if cap == 1 || chunks.len() < 2 || codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool) {
+                return Ok(0);
+            }
+            // Placement overlaps decoding. Count the caller and keep the scoped workers inside
+            // the fork gate so no child inherits a reservation without its decoder threads.
+            (cap - 1, 1, cap - 1)
+        }
+        None => (threads, 2, decode_worker_limit(threads)),
+    };
+    // A read that cannot reserve workers stays serial for its entire window. Waiting for space
+    // would increase latency for a small read concurrent with a larger one.
+    let Some(reserved) = DecodeWorkers::reserve_from(&DECODE_WORKERS, chunks.len().min(want), worker_limit, minimum) else { return Ok(0) };
     let workers = reserved.0;
     // The next chunk to decode, and whether to stop.
     let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
@@ -1519,9 +1532,8 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
 }
 
 /// Decode worker threads running, over all reads: a read starts only as many as keep the total
-/// within [`decode_worker_limit`], and decodes its chunks itself when fewer than two are free, so
-/// that reads on several threads at once share the cores instead of each starting a thread per
-/// core.
+/// within the applicable budget. A read decodes its chunks itself when too few workers are free,
+/// so reads on several threads do not each start one thread per core.
 #[cfg(not(target_family = "wasm"))]
 static DECODE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1531,17 +1543,13 @@ struct DecodeWorkers<'a>(usize, &'a std::sync::atomic::AtomicUsize);
 
 #[cfg(not(target_family = "wasm"))]
 impl<'a> DecodeWorkers<'a> {
-    /// Up to `want` workers within the total, or None when fewer than two are free.
-    fn reserve(want: usize) -> Option<Self> {
-        Self::reserve_from(&DECODE_WORKERS, want, decode_worker_limit())
-    }
-
-    fn reserve_from(total: &'a std::sync::atomic::AtomicUsize, want: usize, limit: usize) -> Option<Self> {
+    /// Up to `want` workers within the total, or None if that leaves less than `minimum`.
+    fn reserve_from(total: &'a std::sync::atomic::AtomicUsize, want: usize, limit: usize, minimum: usize) -> Option<Self> {
         use std::sync::atomic::Ordering;
         let mut running = total.load(Ordering::Relaxed);
         loop {
             let n = want.min(limit.saturating_sub(running));
-            if n < 2 {
+            if n < minimum {
                 return None;
             }
             match total.compare_exchange_weak(running, running + n, Ordering::AcqRel, Ordering::Relaxed) {
@@ -1552,22 +1560,33 @@ impl<'a> DecodeWorkers<'a> {
     }
 }
 
-/// The most decode workers running at once over all reads: the machine's cores, or the thread
-/// count when it is set higher. Not the thread count when it is lower: a read still starts at most
-/// [`crate::par::threads`] workers, as each read did before the budget, so reads on several threads
-/// keep every core busy, with the total bounded by the larger of cores and the configured count.
+/// The default decode worker budget over all reads: the machine's cores, or the thread count
+/// when it is set higher. Each read can start up to `threads` workers, so reads on several
+/// callers can keep every core busy even when `RAYON_NUM_THREADS` is lower.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn decode_worker_limit() -> usize {
+pub(crate) fn decode_worker_limit(threads: usize) -> usize {
     static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get));
-    cores.max(crate::par::threads())
+    cores.max(threads)
 }
 
 /// The decode workers that no read holds now, of [`decode_worker_limit`]: about as many as the next
 /// read can start (reads starting at once may take them first).
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn decode_workers_free() -> usize {
-    decode_worker_limit().saturating_sub(DECODE_WORKERS.load(std::sync::atomic::Ordering::Relaxed))
+    let threads = crate::par::threads();
+    let limit = crate::par::explicit_thread_limit().map_or_else(|| decode_worker_limit(threads), |cap| cap - 1);
+    limit.saturating_sub(DECODE_WORKERS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Reserve copy threads from the same explicit budget as decoding. The calling thread keeps
+/// one slot; a read without an explicit cap retains the usual separate copy workers.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn reserve_copy_workers(groups: usize) -> Option<impl Drop> {
+    match crate::par::explicit_thread_limit() {
+        Some(cap) => DecodeWorkers::reserve_from(&DECODE_WORKERS, groups, cap - 1, groups),
+        None => Some(DecodeWorkers(0, &DECODE_WORKERS)),
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1583,9 +1602,16 @@ pub(crate) static LIVE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atom
 #[cfg(test)]
 pub(crate) static PEAK_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Counts a decode worker thread in [`LIVE_WORKERS`] while it lives.
+/// Decode and copy workers together, to check explicit CPU caps without changing the default
+/// decode-only counter (default copy workers have their own sizing policy).
 #[cfg(test)]
-struct LiveWorker;
+pub(crate) static LIVE_CPU_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static PEAK_CPU_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts a worker thread, recording decoder workers separately from copy workers.
+#[cfg(test)]
+pub(crate) struct LiveWorker(bool);
 
 #[cfg(test)]
 impl LiveWorker {
@@ -1593,14 +1619,28 @@ impl LiveWorker {
         use std::sync::atomic::Ordering;
         let live = LIVE_WORKERS.fetch_add(1, Ordering::AcqRel) + 1;
         PEAK_WORKERS.fetch_max(live, Ordering::AcqRel);
-        Self
+        Self::cpu(true)
+    }
+
+    pub(crate) fn enter_copy() -> Self {
+        Self::cpu(false)
+    }
+
+    fn cpu(decoder: bool) -> Self {
+        use std::sync::atomic::Ordering;
+        let live = LIVE_CPU_WORKERS.fetch_add(1, Ordering::AcqRel) + 1;
+        PEAK_CPU_WORKERS.fetch_max(live, Ordering::AcqRel);
+        Self(decoder)
     }
 }
 
 #[cfg(test)]
 impl Drop for LiveWorker {
     fn drop(&mut self) {
-        LIVE_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if self.0 {
+            LIVE_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        LIVE_CPU_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -2118,20 +2158,20 @@ mod tests {
         use super::DecodeWorkers;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let total = AtomicUsize::new(0);
-        assert!(DecodeWorkers::reserve_from(&total, 1, 4).is_none());
-        let first = DecodeWorkers::reserve_from(&total, 3, 4).unwrap();
+        assert!(DecodeWorkers::reserve_from(&total, 1, 4, 2).is_none());
+        let first = DecodeWorkers::reserve_from(&total, 3, 4, 2).unwrap();
         assert_eq!(first.0, 3);
         assert_eq!(total.load(Ordering::Relaxed), 3);
-        assert!(DecodeWorkers::reserve_from(&total, 2, 4).is_none());
+        assert!(DecodeWorkers::reserve_from(&total, 2, 4, 2).is_none());
         assert_eq!(total.load(Ordering::Relaxed), 3);
         drop(first);
         assert_eq!(total.load(Ordering::Relaxed), 0);
-        let all = DecodeWorkers::reserve_from(&total, 8, 4).unwrap();
+        let all = DecodeWorkers::reserve_from(&total, 8, 4, 2).unwrap();
         assert_eq!(all.0, 4);
-        assert!(DecodeWorkers::reserve_from(&total, 2, 4).is_none());
+        assert!(DecodeWorkers::reserve_from(&total, 2, 4, 2).is_none());
         drop(all);
         assert_eq!(total.load(Ordering::Relaxed), 0);
-        let again = DecodeWorkers::reserve_from(&total, 2, 4).unwrap();
+        let again = DecodeWorkers::reserve_from(&total, 2, 4, 2).unwrap();
         assert_eq!(again.0, 2);
         drop(again);
         assert_eq!(total.load(Ordering::Relaxed), 0);
@@ -2933,6 +2973,56 @@ mod tests {
         pool.give_back(1, taken);
         drop(pool);
         assert_eq!(spares.bytes(), 0);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn check_full_band_under_thread_limit(threads: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::set_max_threads(threads).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("strips.tif");
+        let (cols, rows) = (256u32, 128u32);
+        let expected: Vec<u8> = (0..cols * rows).map(|i| (i % 251) as u8).collect();
+        let mut encoder = tiff::encoder::TiffEncoder::new(std::fs::File::create(&path).unwrap()).unwrap();
+        let mut image = encoder.new_image::<tiff::encoder::colortype::Gray8>(cols, rows).unwrap();
+        image.rows_per_strip(8).unwrap();
+        image.write_data(&expected).unwrap();
+        let path = path.to_str().unwrap();
+        let check = || {
+            use wbraster::raster::RasterData;
+            PEAK_WORKERS.store(0, Relaxed);
+            assert_eq!(crate::par::threads(), threads);
+            let raster = crate::open_raster(path).unwrap();
+            assert!(matches!(raster.raster.data, RasterData::U8(samples) if samples == expected));
+            assert_eq!(PEAK_WORKERS.load(Relaxed), threads - 1);
+            assert_eq!(LIVE_WORKERS.load(Relaxed), 0);
+
+            PEAK_WORKERS.store(0, Relaxed);
+            let mut reader = crate::open_raster_lazy(path).unwrap();
+            let raster = reader.read_window(crate::Window::full(cols as usize, rows as usize), &Default::default()).unwrap();
+            assert!(matches!(raster.raster.data, RasterData::U8(samples) if samples == expected));
+            assert_eq!(PEAK_WORKERS.load(Relaxed), threads - 1);
+            assert_eq!(LIVE_WORKERS.load(Relaxed), 0);
+            true
+        };
+        assert!(check());
+        #[cfg(target_os = "linux")]
+        if threads > 1 {
+            assert_eq!(crate::par::in_child(15, check), Some(0));
+        }
+        true
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn one_thread_limit_decodes_a_full_band_on_the_caller() {
+        crate::par::alone(30, || check_full_band_under_thread_limit(1));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn two_thread_limit_decodes_a_full_band_with_one_worker_and_one_caller() {
+        crate::par::alone(30, || check_full_band_under_thread_limit(2));
     }
 
     /// Decode workers open their decoders under the options the calling thread set for itself

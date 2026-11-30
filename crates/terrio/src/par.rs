@@ -54,7 +54,7 @@ use rayon::prelude::*;
 /// The pool of native builds, one per process (see the module's documentation).
 #[cfg(not(target_family = "wasm"))]
 mod native {
-    use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
     /// A pool, with the number of forks of the process that started it.
     struct Started {
@@ -68,6 +68,32 @@ mod native {
     /// This process's pool, once started. A pool is never freed once published, so references to
     /// it stay valid; the one a child replaces is its parent's, whose threads it does not have.
     static POOL: AtomicPtr<Started> = AtomicPtr::new(std::ptr::null_mut());
+    /// Zero before configuration or first use, then either an explicit cap or the default
+    /// sentinel. The first pool startup and the setter compete for the same initial state.
+    static THREAD_LIMIT: AtomicUsize = AtomicUsize::new(0);
+    const DEFAULT_THREADS: usize = usize::MAX;
+
+    pub(super) fn set_max_threads(threads: usize) -> crate::Result<()> {
+        let max = rayon::max_num_threads().min(DEFAULT_THREADS - 1);
+        if !(1..=max).contains(&threads) {
+            return Err(crate::Error::InvalidArgument(format!("thread limit must be between 1 and {max}")));
+        }
+        THREAD_LIMIT.compare_exchange(0, threads, Ordering::Relaxed, Ordering::Relaxed).map_err(|state| {
+            crate::Error::InvalidArgument(if state == DEFAULT_THREADS {
+                "terrio's native thread pool has already started".into()
+            } else {
+                "terrio's native thread limit has already been set".into()
+            })
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn explicit_thread_limit() -> Option<usize> {
+        match THREAD_LIMIT.load(Ordering::Relaxed) {
+            0 | DEFAULT_THREADS => None,
+            threads => Some(threads),
+        }
+    }
     /// The forks this process descends from, counted in each child by `child` (Unix).
     static FORKS: AtomicU64 = AtomicU64::new(0);
 
@@ -174,7 +200,9 @@ mod native {
         // an uninitialized value (computed again on its own thread). Under memory pressure, a
         // decoder that panics on a failed allocation (`ruzstd`'s ring buffer did, in the EPSG table
         // `crs::prefetch` loads) thus no longer aborts a process that would answer.
+        let _ = THREAD_LIMIT.compare_exchange(0, DEFAULT_THREADS, Ordering::Relaxed, Ordering::Relaxed);
         let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(explicit_thread_limit().unwrap_or(0))
             .thread_name(|i| format!("terrio-par-{i}"))
             .panic_handler(|_| {})
             .build()
@@ -437,6 +465,50 @@ pub(crate) fn fork_safe() {
     native::register();
 }
 
+/// Sets the worker limit for terrio's native CPU pool and built-in GeoTIFF chunk decoding.
+///
+/// Call once, before any terrio operation starts the pool. The positive limit overrides
+/// `RAYON_NUM_THREADS`, and child processes created by `fork()` inherit the setting and start
+/// their own pool when needed. Without this call, terrio uses its usual thread settings.
+///
+/// During GeoTIFF chunk decoding, the limit includes the calling thread when it places chunks
+/// alongside decoder workers. Band-copy workers of pixel-interleaved windows share this budget
+/// with decoders. Other application threads, including concurrent terrio callers,
+/// can run independently. I/O and streaming workers and external backends have separate thread
+/// policies. This API is available on native targets.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::InvalidArgument`] if the count is zero or exceeds the pool's
+/// supported limit, if the limit has already been set, or if pool startup has begun.
+///
+/// ```no_run
+/// fn main() -> terrio::Result<()> {
+///     terrio::set_max_threads(2)?;
+///     let _raster = terrio::open_raster("terrain.tif")?;
+///     Ok(())
+/// }
+/// ```
+#[cfg(not(target_family = "wasm"))]
+pub fn set_max_threads(threads: usize) -> crate::Result<()> {
+    native::set_max_threads(threads)
+}
+
+/// The application-configured cap, if any. Before choosing between the default and capped
+/// worker paths, use `threads()` to settle a possible race between initialization and setting it.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn explicit_thread_limit() -> Option<usize> {
+    native::explicit_thread_limit()
+}
+
+/// Count a scoped native worker batch until all its threads have joined. When a fork is
+/// already in progress the caller must do its work serially.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn count_scoped_workers() -> Option<impl Drop> {
+    fork_safe();
+    native::Running::enter()
+}
+
 /// Whether a fork is waiting for the background work running: work waiting on another thread
 /// stops waiting then, as the fork cancels I/O batches (see [`with_waiting_workers`]).
 #[cfg(remote)]
@@ -472,8 +544,7 @@ impl Drop for ForkInProgress {
 /// work back, `work(false)` runs without worker threads instead, as map_waiting's fallback does.
 #[cfg(remote)]
 pub(crate) fn with_waiting_workers<R>(cancel: std::sync::Arc<std::sync::atomic::AtomicBool>, work: impl FnOnce(bool) -> R) -> R {
-    fork_safe();
-    if let Some(_running) = native::Running::enter() {
+    if let Some(_running) = count_scoped_workers() {
         #[cfg(unix)]
         let _cancel = native::cancel_on_fork(cancel);
         #[cfg(not(unix))]
@@ -1018,6 +1089,102 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn explicit_native_thread_limit_bounds_nested_work_and_keeps_outside_calls_serial() {
+        alone(30, || {
+            use std::sync::mpsc;
+            use std::time::Duration;
+            for invalid in [0, usize::MAX] {
+                assert!(matches!(crate::set_max_threads(invalid), Err(crate::Error::InvalidArgument(_))));
+            }
+            crate::set_max_threads(2).unwrap();
+            assert!(native::started().is_none(), "setting the limit is lazy");
+            assert!(crate::set_max_threads(1).is_err());
+            assert_eq!(native::pool().broadcast(|ctx| (ctx.index(), threads())), [(0, 2), (1, 2)]);
+
+            let (entered, wait) = mpsc::channel();
+            let (release, done) = mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                Pool(native::pool()).run(move |parallel| {
+                    assert!(parallel);
+                    assert_eq!(install(|| rayon::join(threads, threads)), (2, 2));
+                    entered.send(()).unwrap();
+                    done.recv_timeout(Duration::from_secs(10)).unwrap();
+                });
+            });
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            let caller = std::thread::current().id();
+            assert_eq!(map_range(32, |_| std::thread::current().id()), vec![caller; 32]);
+            release.send(()).unwrap();
+            holder.join().unwrap();
+            assert!(crate::set_max_threads(2).is_err());
+            true
+        });
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn unset_native_thread_limit_uses_rayons_default_and_rejects_late_setting() {
+        alone(30, || {
+            let threads = threads();
+            assert_eq!(explicit_thread_limit(), None);
+            if let Some(expected) = std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse::<std::num::NonZeroUsize>().ok()) {
+                assert_eq!(threads, expected.get().min(rayon::max_num_threads()));
+            }
+            assert!(matches!(crate::set_max_threads(2), Err(crate::Error::InvalidArgument(_))));
+            assert_eq!(native::pool().current_num_threads(), threads);
+            true
+        });
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn native_thread_limit_races_with_first_use() {
+        alone(30, || {
+            let gate = std::sync::Barrier::new(3);
+            let (set, observed) = std::thread::scope(|scope| {
+                let first_use = || {
+                    gate.wait();
+                    threads()
+                };
+                let first = scope.spawn(first_use);
+                let second = scope.spawn(first_use);
+                gate.wait();
+                let set = crate::set_max_threads(2);
+                (set, [first.join().unwrap(), second.join().unwrap()])
+            });
+            assert_eq!(observed[0], observed[1]);
+            if set.is_ok() {
+                assert_eq!(observed, [2, 2]);
+                assert_eq!(explicit_thread_limit(), Some(2));
+            } else {
+                assert_eq!(explicit_thread_limit(), None);
+            }
+            true
+        });
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn bounded_background_work_and_pool_survive_fork() {
+        alone(30, || {
+            use std::sync::mpsc;
+            use std::time::Duration;
+            crate::set_max_threads(2).unwrap();
+            let check = || {
+                let (send, recv) = mpsc::channel();
+                spawn(move || send.send(install(|| rayon::join(threads, threads))).unwrap());
+                assert_eq!(recv.recv_timeout(Duration::from_secs(10)), Ok((2, 2)));
+                assert_eq!(native::threads_warmed(), (2, 2));
+                true
+            };
+            assert!(check());
+            assert_eq!(in_child(15, check), Some(0));
+            true
+        });
+    }
 
     // Linux only: on macOS the forked child of a multi-threaded test process dies of SIGTRAP.
     #[test]

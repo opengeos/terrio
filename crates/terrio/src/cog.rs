@@ -3662,6 +3662,17 @@ impl TiffRaster {
         // decode them, so groups of bands are copied on threads of their own.
         // Not when this thread decodes them all (no decoders over the file).
         let groups = if planar || reopen.is_none() { 1 } else { copy_groups(bands.len(), misses.len()) };
+        // A grouped path has already settled pool startup against set_max_threads. Check the
+        // cap after that race: pool codecs can occupy the entire cap while decoding a chunk.
+        #[cfg(not(target_family = "wasm"))]
+        let groups = if groups > 1
+            && crate::par::explicit_thread_limit().is_some()
+            && codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool)
+        {
+            1
+        } else {
+            groups
+        };
         if groups > 1 {
             let cached = keep.then_some((handle, ifd));
             let map = &planes[0].1;
@@ -4033,6 +4044,13 @@ fn place_in_groups<T: ChunkSamples>(
     cached: Option<(u64, usize)>,
     decode: &mut dyn FnMut(&mut PlaceChunk) -> Result<()>,
 ) -> Result<bool> {
+    // Join every copier before a fork, and reserve its CPU slot before decoding reserves the
+    // remaining slots. Contention falls back to ordinary placement without starting threads.
+    #[cfg(not(target_family = "wasm"))]
+    let Some(_running) = crate::par::count_scoped_workers() else { return Ok(false) };
+    // Declared after the fork guard, so the reservation drops before the fork can proceed.
+    #[cfg(not(target_family = "wasm"))]
+    let Some(_reserved) = crate::geotiff::reserve_copy_workers(groups) else { return Ok(false) };
     // Every target places through `map`: the grouped path splits that one map by group.
     debug_assert!(targets.values().flatten().all(|t| t.2.as_slice() == map), "targets of a grouped read share one map");
     let band_len = w.width * w.height;
@@ -4047,6 +4065,8 @@ fn place_in_groups<T: ChunkSamples>(
             // threads queue.
             let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<crate::geotiff::DecodedChunk>>(2);
             let copy = move || -> Result<()> {
+                #[cfg(test)]
+                let _live = crate::geotiff::LiveWorker::enter_copy();
                 for chunk in rx {
                     let (idx, samples, (dw, dh)) = &*chunk;
                     let vals = T::of(samples)?.ok_or_else(|| Error::InvalidData("TIFF chunks differ in sample type".into()))?;
@@ -5424,7 +5444,7 @@ mod tests {
             }
         });
         let peak = crate::geotiff::PEAK_WORKERS.load(std::sync::atomic::Ordering::Relaxed);
-        let limit = crate::geotiff::decode_worker_limit();
+        let limit = crate::geotiff::decode_worker_limit(crate::par::threads());
         assert!(peak <= limit, "{peak} decode workers at once, over the {limit} allowed");
     }
 
@@ -5608,6 +5628,168 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn check_interleaved_cpu_budget(cap: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::set_max_threads(cap).unwrap();
+        let _serial = crate::block_cache::tests::cache_test_guard(0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("interleaved.tif");
+        let (cols, rows, bands) = (160, 160, 12);
+        let data = sequence(DataType::U16, cols * rows * bands, 3);
+        write_tiled_tiff(&path, (cols, rows, bands), data.clone(), &[("INTERLEAVE", "PIXEL")]);
+        let check = || {
+            let mut reader = LazyRaster::open(path.to_str().unwrap()).unwrap();
+            let got = reader.read_window(Window::full(cols, rows), &Default::default()).unwrap();
+            assert_eq!(got.raster.data.to_f64_vec(), data.to_f64_vec());
+        };
+        assert_eq!(copy_groups(bands, 100), if cap >= 16 { 3 } else { 1 });
+        crate::geotiff::PEAK_CPU_WORKERS.store(0, Relaxed);
+        check();
+        let peak = crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed);
+        assert!(peak < cap);
+        if cap > 1 {
+            assert!(peak > 0, "the read must exercise CPU workers");
+        }
+        assert_eq!(crate::geotiff::LIVE_CPU_WORKERS.load(Relaxed), 0);
+        crate::geotiff::PEAK_CPU_WORKERS.store(0, Relaxed);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..3 {
+                        check();
+                    }
+                });
+            }
+        });
+        assert!(crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed) < cap);
+        assert_eq!(crate::geotiff::LIVE_CPU_WORKERS.load(Relaxed), 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            crate::par::in_child(15, || {
+                assert_eq!(crate::geotiff::decode_workers_free(), cap - 1);
+                check();
+                assert_eq!(crate::geotiff::decode_workers_free(), cap - 1);
+                true
+            }),
+            Some(0)
+        );
+        true
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn one_cpu_interleaved_reads_include_copy_workers() {
+        crate::par::alone(60, || check_interleaved_cpu_budget(1));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn two_cpu_interleaved_reads_include_copy_workers() {
+        crate::par::alone(60, || check_interleaved_cpu_budget(2));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn sixteen_cpu_interleaved_reads_include_copy_workers() {
+        crate::par::alone(60, || check_interleaved_cpu_budget(16));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn check_pool_codec_budget(cap: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::set_max_threads(cap).unwrap();
+        let _serial = crate::block_cache::tests::cache_test_guard(0);
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows, bands) = (160, 160, 3);
+        let data = sequence(DataType::U8, cols * rows * bands, 7);
+        let config = wbraster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
+        let ds = RasterDataset::with_driver(wbraster::Raster::from_data_native(config, data.clone()).unwrap(), RasterDriver::GTiff, false);
+        let mut codecs = vec!["JPEG"];
+        if cfg!(feature = "jxl") {
+            codecs.push("JXL");
+        }
+        for codec in codecs {
+            let path = dir.path().join(format!("{codec}.tif"));
+            let options = crate::RasterWriteOptions {
+                driver: Some(RasterDriver::GTiff),
+                compression: Some(codec.into()),
+                tile_size: Some(16),
+                creation_options: vec![("INTERLEAVE".into(), "PIXEL".into())],
+                ..Default::default()
+            };
+            crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
+            let expected = crate::open_raster(path.to_str().unwrap()).unwrap().raster.data.to_f64_vec();
+            if codec == "JXL" {
+                assert_eq!(expected, data.to_f64_vec());
+            }
+            crate::geotiff::PEAK_CPU_WORKERS.store(0, Relaxed);
+            let mut reader = LazyRaster::open(path.to_str().unwrap()).unwrap();
+            let actual = reader.read_window(Window::full(cols, rows), &Default::default()).unwrap();
+            assert_eq!(actual.raster.data.to_f64_vec(), expected);
+            assert_eq!(crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed), 0, "pool codec {codec} has no scoped decoders or copiers");
+        }
+        true
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn one_cpu_pool_codecs_do_not_overlap_scoped_workers() {
+        crate::par::alone(60, || check_pool_codec_budget(1));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn two_cpu_pool_codecs_do_not_overlap_scoped_workers() {
+        crate::par::alone(60, || check_pool_codec_budget(2));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn sixteen_cpu_pool_codecs_do_not_overlap_scoped_workers() {
+        crate::par::alone(60, || check_pool_codec_budget(16));
+    }
+
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    #[test]
+    fn grouped_copy_falls_back_before_starting_workers_during_a_fork() {
+        crate::par::alone(30, || {
+            crate::set_max_threads(16).unwrap();
+            let _fork = crate::par::ForkInProgress::begin();
+            let map = vec![(0, 0), (1, 1)];
+            let targets = std::collections::HashMap::from([(0, vec![(0, 0, &map)])]);
+            let mut out = [0u8; 2];
+            let mut decode = |_: &mut PlaceChunk| -> Result<()> { panic!("fallback must not decode") };
+            !place_in_groups(&mut out, 2, &map, &targets, Window::full(1, 1), 2, None, &mut decode).unwrap()
+        });
+    }
+
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    #[test]
+    fn capped_copy_falls_back_during_a_fork_with_the_pool_waiting_on_the_reader() {
+        crate::par::alone(60, || {
+            crate::set_max_threads(16).unwrap();
+            let map = vec![(0, 0), (1, 1)];
+            let targets = std::collections::HashMap::from([(0, vec![(0, 0, &map)])]);
+            let lock = std::sync::Mutex::new(());
+            let held = lock.lock().unwrap();
+            std::thread::scope(|scope| {
+                let waiting = scope.spawn(|| crate::par::map_range(64, |_| drop(lock.lock())));
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let fork = crate::par::ForkInProgress::begin();
+                let mut out = [0u8; 2];
+                let mut decode = |_: &mut PlaceChunk| -> Result<()> { panic!("pending fork must fall back") };
+                let fallback = place_in_groups(&mut out, 2, &map, &targets, Window::full(1, 1), 2, None, &mut decode);
+                drop(fork);
+                let mut decode = |place: &mut PlaceChunk| place((0, DecodingResult::U8(vec![3, 7]), (1, 1)));
+                let placed = place_in_groups(&mut out, 2, &map, &targets, Window::full(1, 1), 2, None, &mut decode);
+                drop(held);
+                waiting.join().unwrap();
+                !fallback.unwrap() && placed.unwrap() && out == [3, 7]
+            })
+        });
     }
 
     /// Pixel-interleaved chunks copied in groups of bands, each on a thread, fill the window as one
