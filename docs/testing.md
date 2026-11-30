@@ -10,6 +10,13 @@ The Python comparison uses the installed GDAL (locally verified with 3.12.1, wit
 CI); GDAL 3.13.3 is the shared rasterizer's algorithm reference. CLI background-retention
 and packed-output regressions run even when GDAL is not installed.
 
+The `vector-ops` conformance suite also checks polygon fill across two row stripes
+against GDAL 3.13.3 (replace and add, with and without all-touched). Its clipped
+polygon, hole and multipart fixture includes shared horizontal edges and
+coordinates one ULP from pixel centers. The Rust rasterizer tests compare
+active edges with the scalar scanline loop, including randomized rings and
+large absolute stripe origins.
+
 GDAL is terrio's reference: drivers and operations are compared with GDAL on real-world files.
 The conformance suites run against GDAL 3.12.2 and PROJ 9.8.1 in `ci-extended.yml`, on every push
 to `main` and on pull requests on demand (Run workflow, or a `ci:conformance` or `ci:all` label).
