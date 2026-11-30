@@ -847,9 +847,6 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     });
     let source_type = src.data_type();
     let palette_read = matches!(resampling, Resampling::Average | Resampling::Rms) && src.level_has_color_table(level);
-    if palette_read && (o.scale.is_some() || o.exponent.is_some() || o.output_type.is_some_and(|t| t != source_type)) {
-        return Err(Error::Unsupported("palette Average/RMS translation with scaling or a different output type is not supported".into()));
-    }
     let lazy = (src.is_lazy() || palette_read)
         && request.is_some()
         && o.scale.is_none()
@@ -868,6 +865,11 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
                 | Resampling::Mode
         );
     if !lazy {
+        if palette_read {
+            return Err(Error::Unsupported(
+                "palette Average/RMS translation does not support clipping, scaling or changing the output type".into(),
+            ));
+        }
         return match level {
             Some(i) => {
                 let (lw, lh) = overviews[i];

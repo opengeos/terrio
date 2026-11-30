@@ -2055,6 +2055,7 @@ mod tests {
             crate::ops::translate::TranslateOptions { output_type: Some(DataType::F32), ..Default::default() },
             crate::ops::translate::TranslateOptions { scale: Some(Default::default()), ..Default::default() },
             crate::ops::translate::TranslateOptions { exponent: Some(1.0), ..Default::default() },
+            crate::ops::translate::TranslateOptions { src_win: Some((-1.0, 0.0, 4.0, 4.0)), ..Default::default() },
         ] {
             let error = crate::ops::translate::translate_path(
                 path.to_str().unwrap(),
