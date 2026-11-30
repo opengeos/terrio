@@ -356,7 +356,8 @@ GeoPackage, `GEOMETRY_NAME=geom`, terrio's column name). The FlatGeobuf writers 
 along the index, so the features are compared in any order, then whether both outputs have a
 spatial index. A GeoPackage records its write time (`gpkg_contents.last_change`), so no two
 outputs have the same bytes and each sample's output is compared.
-Like `geoparquet-write`, `/perf-matrix` with no format leaves them out: request them by name.
+Like `geoparquet-write`, `/perf-matrix` with no format leaves them out: request them by name,
+with the same longer timeout for the 2,000,000 points (`/perf-matrix geopackage-write --timeout 600`).
 
 The GeoParquet `where` request is reported separately as `where/sql-vs-filter`: Terrio uses
 `terrio.sql`, while GDAL uses `pyogrio.read_arrow(where=...)`. This compares complete filtering
