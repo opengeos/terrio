@@ -2112,6 +2112,10 @@ def test_vector_ops_features_match_gdal_by_id():
     multi = ref([(1, "MULTILINESTRING ((3 0, 2 0), (0 0, 1 0))")])
     assert compare(split, against=multi)["differing"] == 0
     assert compare(split[:1], against=multi)["beyond_tol"] == 1
+    # Counted in GDAL's features: an id GDAL split into two features counts two.
+    two = ref([(1, "LINESTRING (0 0, 1 0)"), (1, "LINESTRING (2 0, 3 0)")])
+    c = compare([(1, "LINESTRING (0 0, 1 0)")], 1.0, against=two)
+    assert (c["n"], c["differing"], c["beyond_tol"]) == (2, 2, 2)
     # The same vertices joined into one part, or a collinear vertex more on the square: differ.
     assert compare([(1, "LINESTRING (0 0, 1 0, 2 0, 3 0)")], 1.0, against=multi)["beyond_tol"] == 1
     assert compare([(1, "POLYGON ((0 0, 2 0, 4 0, 4 4, 0 4, 0 0))"), rows[1]])["beyond_tol"] == 1

@@ -3070,10 +3070,11 @@ def compare_by_id(out, ref, tol: float) -> dict:
         tol: The largest relative difference of an `id`'s geometry.
 
     Returns:
-        As `compare_features`: `n` features (GDAL's, as `Vectorize.size` counts them), and
-        `differing` and `beyond_tol` `id`s, `max_diff`, `tol` and `mismatch`.
+        As `compare_features`, in features: `n` (GDAL's, as `Vectorize.size` counts them), and
+        `differing` and `beyond_tol`, GDAL's features of the `id`s that differ; `max_diff`, `tol`
+        and `mismatch`.
     """
-    from collections import defaultdict
+    from collections import Counter, defaultdict
 
     from osgeo import ogr, osr
 
@@ -3116,7 +3117,14 @@ def compare_by_id(out, ref, tol: float) -> dict:
     n = layer.GetFeatureCount()
     if "id" not in out.fields:
         return {"n": n, "tol": tol, "mismatch": "no id field", "differing": n, "beyond_tol": n, "max_diff": math.inf}
-    theirs = parts((f.GetField("id"), f.GetGeometryRef()) for f in layer)
+    features = Counter()  # GDAL's features of each id: a clip splits an id into several
+
+    def rows():
+        for f in layer:
+            features[int(f.GetField("id"))] += 1
+            yield f.GetField("id"), f.GetGeometryRef()
+
+    theirs = parts(rows())
     ours = parts((i, ogr.CreateGeometryFromWkb(w) if w else None) for i, w in zip(out.columns()["id"], out.to_wkb()))
     srs = osr.SpatialReference()
     if out.crs_wkt:
@@ -3133,9 +3141,9 @@ def compare_by_id(out, ref, tol: float) -> dict:
         if sorted(bytes(g.ExportToIsoWkb()) for g in a) == sorted(bytes(g.ExportToIsoWkb()) for g in b):
             continue
         d = diff(a, b)
-        differing, max_diff = differing + 1, max(max_diff, d)
+        differing, max_diff = differing + features[i], max(max_diff, d)
         if d > tol or tol == 0:
-            beyond += 1
+            beyond += features[i]
     return {"n": n, "tol": tol, "mismatch": "; ".join(mismatch), "differing": differing, "max_diff": max_diff,
             "beyond_tol": n if mismatch else beyond}
 
