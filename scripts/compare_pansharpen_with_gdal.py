@@ -231,6 +231,7 @@ def virtual_comparisons(case, terrio, work, index):
             command += ["--srcwin", *map(str, window)]
         run(command)
         result = compare(gout, tout, case["tol"])
+        result["same_georeferencing"] = result.get("gt_diff_px", float("inf")) <= 1e-9
         expected, actual = gdal.Open(gout), gdal.Open(tout)
         result["same_crs"] = bool(osr.SpatialReference(expected.GetProjection()).IsSame(osr.SpatialReference(actual.GetProjection())))
         result["name"] = f"{case['name']} {label}"
@@ -276,6 +277,7 @@ def native_passthrough_comparisons(terrio, work):
         expected, actual = gdal.Open(reference), gdal.Open(output)
         np.testing.assert_array_equal(expected.ReadAsArray(), actual.ReadAsArray())
         result = compare(reference, output, 0)
+        result["same_georeferencing"] = result.get("gt_diff_px", float("inf")) <= 1e-9
         result.update(
             name=f"native {name} repeated pan passthrough",
             same_crs=bool(expected.GetSpatialRef().IsSame(actual.GetSpatialRef())),
@@ -312,6 +314,7 @@ def main():
             run([v.replace("{out}", gout) for v in case["gdal"]])
             run([args.terrio, *[v.replace("{out}", tout) for v in case["terrio"]]])
             result = compare(gout, tout, case["tol"])
+            result["same_georeferencing"] = result.get("gt_diff_px", float("inf")) <= 1e-9
             expected, actual = gdal.Open(gout), gdal.Open(tout)
             result["same_crs"] = bool(
                 osr.SpatialReference(expected.GetProjection()).IsSame(
