@@ -247,7 +247,15 @@ def open_vector(path):
 
 
 def compare_vector_fids(path, reference_path=None):
-    """Compare the FIDs both readers return for the same file, before any conversion."""
+    """Compare the FIDs both readers return for the same file, before any conversion.
+
+    Args:
+        path: Dataset path opened by Terrio.
+        reference_path: Optional equivalent path opened by GDAL; defaults to path.
+
+    Returns:
+        Descriptions of differing layer counts, feature counts or ordered FIDs.
+    """
     import terrio
 
     actual = terrio.open_vector(path).layers

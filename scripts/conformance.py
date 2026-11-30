@@ -406,7 +406,14 @@ def suite_pyogrio_buffers(ctx):
 
 
 def vector_file_fid_cases(data):
-    """Check file drivers outside the round-trip matrix and top-level summary inputs."""
+    """Check file drivers outside the round-trip matrix and top-level summary inputs.
+
+    Args:
+        data: Directory containing the real-world conformance fixtures.
+
+    Yields:
+        Case recording each driver's ordered FID comparison or unavailable fixture.
+    """
     import sqlite3
     from contextlib import closing
 
