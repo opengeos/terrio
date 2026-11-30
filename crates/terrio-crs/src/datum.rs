@@ -781,7 +781,13 @@ pub(crate) fn run_op(op: &Op, p: Point, reverse: bool, three_d: bool) -> Option<
 pub(crate) fn keeps_height(op: &Op) -> bool {
     op.keeps_height
         || !op.steps.iter().any(|s| match s {
-            Step::Cart { .. } | Step::VertOffset { .. } | Step::ZFlip | Step::VGridShift { .. } | Step::Deformation { .. } => true,
+            Step::Cart { .. }
+            | Step::Helmert { .. }
+            | Step::XyzGridShift { .. }
+            | Step::VertOffset { .. }
+            | Step::ZFlip
+            | Step::VGridShift { .. }
+            | Step::Deformation { .. } => true,
             Step::GeogOffset { dh, .. } => *dh != 0.0,
             Step::GridShift { no_z, .. } => !no_z,
             _ => false,

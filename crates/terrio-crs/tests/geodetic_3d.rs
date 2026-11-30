@@ -156,7 +156,7 @@ fn a_crs_proj_lists_nothing_for_keeps_its_transformations() {
 /// Between a geographic 3D CRS and a CRS without ellipsoidal heights on another prime meridian,
 /// PROJ 9.9.0 keeps the height through the chain that turns the prime meridian and shifts the
 /// datum (NTF to ETRS89 (1) then NTF (Paris) to NTF (1)), as through one shift: ETRS89 (3D) at
-/// 100 m into NTF (Paris) was 57.84 m. The rotation has no step that could move a height, so it
+/// 100 m into NTF (Paris) came out at 57.84 m before. The rotation has no step that could move a height, so it
 /// does not make the chain move one. Values: PROJ 9.9.0, no grids, `PROJ_NETWORK=OFF`,
 /// `always_xy=True`, at 100 m.
 #[test]
