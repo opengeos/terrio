@@ -194,4 +194,9 @@ fn ballpark_heights_list_the_geographic_ballpark_too() {
             assert!(f64::abs(g - e) < tol, "{src} -> {dst} at ({x}, {y}): {got:?}, PROJ ({ex}, {ey}, {ez})");
         }
     }
+    // Between CRSs that differ by their prime meridians alone, PROJ lists no geographic ballpark:
+    // NTF (Paris) to NTF (1) is used, as PROJ 9.9.0 names it (`get_last_used_operation`).
+    let t = transformer("EPSG:4807+5773", "EPSG:4275+3855", &TransformOptions::default()).unwrap();
+    let op = t.operation_at(2.6, 50.0, 0.0).unwrap().unwrap();
+    assert_eq!(op.name, "Transformation from EGM96 height to EGM2008 height (ballpark vertical transformation) + NTF (Paris) to NTF (1)");
 }
