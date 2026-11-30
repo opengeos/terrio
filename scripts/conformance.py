@@ -3310,6 +3310,11 @@ PROJ_CASES = {
             "Heights beside a CRS without heights kept through the datum shift (PZ-90, WGS 72BE, PZ-90.11, chains from OSGB36)", TOLERANCE,
             "PROJ 9.9.0 (no grids): within 1 mm",
         ),
+        "heights_are_kept_through_a_prime_meridian_chain": (
+            "ETRS89 (3D) to and from NTF (Paris), Lambert zone II, S-JTSK (Ferro), MGI (Ferro),"
+            " Monte Mario (Rome) and NTF (Paris) + EGM96: heights through a prime meridian chain",
+            TOLERANCE, "PROJ 9.9.0 (pyproj, no grids): within 1 mm, heights kept",
+        ),
     },
     "epsg_deprecated": {
         "deprecated_codes_are_placed_by_their_own_definition_as_proj_does": (
