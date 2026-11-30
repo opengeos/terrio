@@ -524,9 +524,11 @@ falsy value raises `terrio.errors.CancelledError`. Exceptions from the
 callback propagate to the caller. Cancellation, including at 1, leaves the
 destination untouched because Python writes it after the warp or VRT plan
 completes.
+JavaScript uses a stricter cancellation rule: only the boolean `false` cancels.
 
 ```python
 def report(fraction):
+    """Print the completed fraction of the warp."""
     print(f"{fraction:.0%}")
 
 terrio.warp("dem.tif", "dem_4326.tif", t_srs="EPSG:4326", progress=report)

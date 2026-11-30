@@ -2612,6 +2612,27 @@ test("warp progress is synchronous, cancellable and scoped to each call", () => 
   plain.free();
 });
 
+test("warp progress rejects source reads without panicking or retaining the borrow", () => {
+  const source = terrio.open(
+    new TextEncoder().encode("ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2\n3 4\n"),
+    "source.asc",
+  );
+  const seen = [];
+  const output = terrio.warp(source, {
+    progress(fraction) {
+      seen.push(fraction);
+      assert.throws(() => source.width, /raster is already in use/);
+      assert.throws(() => source.readBand(1), /raster is already in use/);
+    },
+  });
+  assert.equal(seen[0], 0);
+  assert.equal(seen.at(-1), 1);
+  assert.equal(source.width, 2);
+  assert.deepEqual(output.readBand(1), source.readBand(1));
+  output.free();
+  source.free();
+});
+
 test("warp selects stored overviews for datasets, bytes and repeated shared inputs", () => {
   const rows = Array.from({ length: 32 }, (_, y) => Array.from({ length: 32 }, (_, x) => y * y + x + 0.25).join(" ")).join("\n");
   const plain = terrio.open(new TextEncoder().encode(`ncols 32\nnrows 32\nxllcorner 0\nyllcorner 0\ncellsize 1\n${rows}\n`), "source.asc");
