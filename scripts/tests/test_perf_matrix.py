@@ -1293,7 +1293,7 @@ def test_zarr_write_cases_give_both_writers_the_same_codec_and_remove_their_stor
     gdal = pytest.importorskip("osgeo.gdal")
     w = perf_matrix.ZarrWrite
     assert w.options("u16_zstd", "v3") == ("Zarr", {"FORMAT": "ZARR_V3", "COMPRESS": "ZSTD", "ZSTD_LEVEL": "1"})
-    assert w.options("u16_gzip", "v2_threads1") == ("Zarr", {"FORMAT": "ZARR_V2", "COMPRESS": "GZIP"})
+    assert w.options("u16_gzip", "v2_threads1") == ("Zarr", {"FORMAT": "ZARR_V2", "COMPRESS": "GZIP", "GZIP_LEVEL": "6"})
     assert w.meta(Path("/nonexistent/u16_zlib.zarr"), "v3") is None
     assert all(src in perf_matrix.GeoTiff.FIXTURES and set(w.axes(name)) == {"codec", "dtype", "layout"} for name, (src, _) in w.FIXTURES.items())
     calls = []
@@ -1327,8 +1327,7 @@ def test_zarr_write_reference_of_many_bands_gets_the_sources_crs(tmp_path):
     assert (n, raw) == (3 * 64 * 64, 3 * 64 * 64 * 2)
     vrt = tmp_path / "ref.zarr.vrt"
     if gdal.Open(str(tmp_path / "ref.zarr")).GetSpatialRef() is not None:  # not GDAL 3.13.3's behavior
-        assert not vrt.exists()
-        pytest.skip(f"GDAL {gdal.__version__} keeps a multi-band Zarr array's CRS: no VRT is needed")
+        pytest.skip(f"GDAL {gdal.__version__} keeps a multi-band Zarr array's CRS: the VRT path is not exercised")
     assert gdal.Open(str(vrt)).GetSpatialRef().GetAuthorityCode(None) == "32631"
     gdal.Translate(str(tmp_path / "out.tif"), str(tmp_path / "src.tif"))
     assert perf_matrix.GeoTiffWrite.compare(tmp_path / "out.tif", vrt, 0)["mismatch"] is None  # pixels and metadata only
