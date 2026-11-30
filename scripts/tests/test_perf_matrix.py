@@ -1840,6 +1840,31 @@ def test_geotiff_reads_of_a_raster_that_is_not_square_cover_it_whole(tmp_path):
     assert items[0](open_(str(path))).shape == (1100 // 8, 600 // 8)
 
 
+@pytest.mark.parametrize(("name", "magic"), [("rgb_png_tiles.gpkg", b"\x89PNG"), ("rgb_jpeg_tiles.gpkg", b"\xff\xd8\xff"),
+                                           ("rgb_webp_tiles.gpkg", b"RIFF")])
+def test_geopackage_tile_fixtures_keep_their_tile_format_at_every_zoom_level(tmp_path, monkeypatch, name, magic):
+    """The overviews are written in the fixture's tile format, not GDAL's default JPEG for opaque tiles.
+
+    Args:
+        tmp_path: Isolated fixture directory.
+        monkeypatch: Scoped size and fixture replacements.
+        name: The GeoPackage fixture.
+        magic: The first bytes of its tile format.
+    """
+    import sqlite3
+
+    pytest.importorskip("osgeo.gdal")
+    tiles = perf_matrix.GeoPackageTiles
+    monkeypatch.setattr(tiles, "SIZE", 1024)
+    monkeypatch.setattr(tiles, "FIXTURES", {name: tiles.FIXTURES[name]})
+    tiles.make(tmp_path)
+    db = sqlite3.connect(tmp_path / name)
+    table = db.execute("SELECT table_name FROM gpkg_contents").fetchone()[0]
+    found = set(db.execute(f'SELECT DISTINCT zoom_level, substr(tile_data, 1, {len(magic)}) FROM "{table}"'))
+    db.close()
+    assert found == {(z, magic) for z in range(5)}  # 1024 pixels, 64 at 16x
+
+
 def test_geopackage_tiles_need_the_blobs_of_the_zoom_level_read_and_warm_up_on_their_own_type(tmp_path, monkeypatch):
     """A tile read needs its level's tiles under the windows; a PNG file needs itself, and has no overview.
 
