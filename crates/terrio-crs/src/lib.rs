@@ -110,7 +110,7 @@ pub fn proj_boolean_parameters(definition: &str) -> Result<Vec<(String, bool)>> 
     Ok(parameters.boolean_parameters())
 }
 
-pub use catalog::{AUTHORITIES, CrsEntry, CrsKind, CrsQuery, EPSG_VERSION, check_authorities, list_crs};
+pub use catalog::{AUTHORITIES, CrsEntry, CrsKind, CrsQuery, EPSG_VERSION, check_authorities, list_crs, lookup_crs};
 pub(crate) use def::Def;
 pub use grid::{
     GridUse, confine_grid_search_paths, default_grid_search_paths, register_grid, reset_grid_cache, set_grid_search_paths,

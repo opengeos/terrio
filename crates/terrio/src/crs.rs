@@ -634,6 +634,14 @@ pub fn list_crs(query: &CrsQuery) -> Vec<CrsEntry> {
     terrio_crs::list_crs(query)
 }
 
+/// Looks up a single registry CRS by authority (`EPSG`, `ESRI`, `IAU_2015`, whatever its case)
+/// and code, including deprecated CRSs, without scanning or building entries for the rest of
+/// the catalog (see [`terrio_crs::lookup_crs`]).
+pub fn lookup_crs(authority: &str, code: u32) -> Option<CrsEntry> {
+    initialize();
+    terrio_crs::lookup_crs(authority, code)
+}
+
 /// A coordinate transformer backed by the shared standalone engine.
 pub struct Transformer(terrio_crs::Transformer);
 impl Transformer {
