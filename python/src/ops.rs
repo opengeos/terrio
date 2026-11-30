@@ -2083,8 +2083,12 @@ impl PyRegionWarp {
 
     /// The source window `(x, y, width, height)` a region `(x, y, width, height)` of the grid
     /// reads, or None when the region cannot be transformed. Empty outside the source.
-    fn source_window(&self, region: (usize, usize, usize, usize)) -> Option<(usize, usize, usize, usize)> {
-        self.inner.source_window(region)
+    ///
+    /// Computed without the GIL: transforming a large region's pixels can take a sizable share
+    /// of a `WarpedVRT` read, during which other Python threads keep running.
+    fn source_window(&self, py: Python<'_>, region: (usize, usize, usize, usize)) -> PyResult<Option<(usize, usize, usize, usize)>> {
+        let inner = &self.inner;
+        py.detach_value(|| inner.source_window(region))
     }
 
     /// Warps a region of the grid from its source window.
