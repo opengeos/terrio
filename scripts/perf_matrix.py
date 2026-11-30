@@ -3324,8 +3324,8 @@ def compare_by_id(out, ref, tol: float) -> dict:
     polygons by the area of their symmetric difference over the larger area, as
     `scripts/compare_topology_with_gdal.py` compares buffers; lines and points part by part (the
     parts sorted), by the largest difference of their vertices in order over the largest
-    coordinate, or infinitely when their part or vertex counts or dimensions differ. With a
-    tolerance of 0, any difference is beyond it. Attributes other than `id` are not compared. An
+    coordinate (in x and y), or infinitely when their part or vertex counts or topological
+    dimensions differ. With a tolerance of 0, any difference is beyond it. Attributes other than `id` are not compared. An
     `id` only one of them has, no `id` field, or another CRS puts every `id` beyond the tolerance.
 
     Args:
@@ -3391,7 +3391,8 @@ def compare_by_id(out, ref, tol: float) -> dict:
     def rows():
         for f in layer:
             features[int(f.GetField("id"))] += 1
-            yield f.GetField("id"), f.GetGeometryRef()
+            g = f.GetGeometryRef()
+            yield f.GetField("id"), g.Clone() if g is not None else None  # owned, past `f`
 
     theirs = parts(rows())
     ours = parts((i, ogr.CreateGeometryFromWkb(w) if w else None) for i, w in zip(out.columns()["id"], out.to_wkb()))
@@ -3443,7 +3444,9 @@ class VectorOps(_Operation):
     CASES = {
         "reproject": ("poly_noindex", "reproject", "EPSG:4326", 0.0),
         "simplify": ("poly_noindex", "simplify", 10.0, 0.0),  # metres, topology-preserving: ogr2ogr -simplify
-        "clip": ("line_noindex", "clip", 0.5, 1e-9),  # the middle half of the extent on each axis
+        # The middle half of the extent on each axis. Known to differ: 105 ids (of GDAL's 105,480
+        # features) are self-crossing lines GDAL splits; a report with another count is a change.
+        "clip": ("line_noindex", "clip", 0.5, 1e-9),
         "buffer": ("line_noindex", "buffer", 5.0, 5e-4),  # metres, 8 segments a quadrant
     }
     ACCESS = list(CASES)
