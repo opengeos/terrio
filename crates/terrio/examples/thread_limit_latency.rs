@@ -49,9 +49,16 @@ fn latency(samples: Vec<ReadSample>) -> serde_json::Value {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     if !(2..=4).contains(&args.len()) {
-        return Err("usage: thread_limit_latency GEOTIFF [default|THREADS] [FULL READS, default 5]".into());
+        return Err("usage: thread_limit_latency GEOTIFF [default|THREADS|scoped:THREADS] [FULL READS, default 5]".into());
     }
-    let limit = args.get(2).filter(|v| v.as_str() != "default").map(|v| v.parse::<usize>()).transpose()?;
+    let mode = args.get(2).map_or("default", String::as_str);
+    let (limit, scoped) = if let Some(scoped) = mode.strip_prefix("scoped:") {
+        (None, Some(scoped.parse::<std::num::NonZeroUsize>()?))
+    } else if mode == "default" {
+        (None, None)
+    } else {
+        (Some(mode.parse::<usize>()?), None)
+    };
     let reads = args.get(3).map(|v| v.parse::<std::num::NonZeroUsize>()).transpose()?.map_or(5, std::num::NonZeroUsize::get);
     if let Some(limit) = limit {
         terrio::set_max_threads(limit)?;
@@ -67,8 +74,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let y = boundary_y.saturating_sub(64).min(small.height().saturating_sub(128));
     let small_window = Window::new(x, y, 128.min(small.width() - x), 128.min(small.height() - y));
     let options = WindowOptions { bands: vec![1], overview: None };
+    let full_read = |reader: &mut LazyRaster| {
+        let mut run = || read(reader, full_window, &options);
+        match scoped {
+            Some(limit) => terrio::with_thread_limit(limit, run),
+            None => run(),
+        }
+    };
     let mut warm = terrio::open_raster_lazy(&args[1])?;
-    read(&mut warm, full_window, &options)?;
+    full_read(&mut warm)?;
     drop(warm);
     read(&mut small, small_window, &options)?;
     let idle = (0..30).map(|_| read(&mut small, small_window, &options)).collect::<terrio::Result<Vec<_>>>()?;
@@ -79,7 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let large = terrio::open_raster_lazy(&args[1]);
             start.wait();
             let mut large = large?;
-            (0..reads).map(|_| read(&mut large, full_window, &options)).collect::<terrio::Result<Vec<_>>>()
+            (0..reads).map(|_| full_read(&mut large)).collect::<terrio::Result<Vec<_>>>()
         });
         start.wait();
         let mut concurrent = Vec::new();
@@ -96,6 +110,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{}",
         serde_json::json!({
             "thread_limit": limit,
+            "full_read_scope": scoped.map(std::num::NonZeroUsize::get),
             "full_band": latency(full),
             "small_idle": latency(idle),
             "small_during_full_band": latency(concurrent),

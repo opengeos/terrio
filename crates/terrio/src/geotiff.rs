@@ -1444,20 +1444,24 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let threads = crate::par::threads();
     let Some(_running) = crate::par::count_scoped_workers() else { return Ok(0) };
-    let (want, minimum, worker_limit) = match crate::par::explicit_thread_limit() {
+    let execution = crate::par::Execution::capture();
+    let scope_limit = execution.limit().map(|limit| limit.min(threads));
+    let startup_limit = crate::par::explicit_thread_limit();
+    let (want, minimum, worker_limit) = match scope_limit.or(startup_limit) {
         Some(cap) => {
-            if cap == 1 || chunks.len() < 2 || codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool) {
+            if cap == 1 || chunks.len() < 2 || scope_limit.is_none() && codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool) {
                 return Ok(0);
             }
-            // Placement overlaps decoding. Count the caller and keep the scoped workers inside
-            // the fork gate so no child inherits a reservation without its decoder threads.
-            (cap - 1, 1, cap - 1)
+            // Placement overlaps decoding, so count the caller. An explicit startup cap
+            // also limits decoder and copy workers collectively across all reads.
+            (cap - 1, 1, startup_limit.map_or_else(|| decode_worker_limit(threads), |cap| cap - 1))
         }
         None => (threads, 2, decode_worker_limit(threads)),
     };
+    let Some(scoped_slots) = execution.reserve(chunks.len().min(want), minimum) else { return Ok(0) };
     // A read that cannot reserve workers stays serial for its entire window. Waiting for space
     // would increase latency for a small read concurrent with a larger one.
-    let Some(reserved) = DecodeWorkers::reserve_from(&DECODE_WORKERS, chunks.len().min(want), worker_limit, minimum) else { return Ok(0) };
+    let Some(reserved) = DecodeWorkers::reserve_from(&DECODE_WORKERS, scoped_slots.count, worker_limit, minimum) else { return Ok(0) };
     let workers = reserved.0;
     // The next chunk to decode, and whether to stop.
     let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
@@ -1476,9 +1480,10 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
             #[cfg(remote)]
             let cancellation = &cancellation;
             let context = &context;
+            let execution = &execution;
             // A thread that cannot be started (its stack not allocated) leaves the chunks to
             // the others, or to the caller.
-            let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+            let work = move || {
                 #[cfg(test)]
                 let _live = LiveWorker::enter();
                 #[cfg(remote)]
@@ -1518,7 +1523,8 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
                 if let (Some(p), false) = (pool, failed) {
                     p.give_back(ifd, d);
                 }
-            });
+            };
+            let _ = std::thread::Builder::new().spawn_scoped(scope, move || execution.enter(work));
         }
         drop(tx);
         let mut result = Ok(());
@@ -1581,7 +1587,8 @@ pub(crate) fn decode_worker_limit(threads: usize) -> usize {
 pub(crate) fn decode_workers_free() -> usize {
     let threads = crate::par::threads();
     let limit = crate::par::explicit_thread_limit().map_or_else(|| decode_worker_limit(threads), |cap| cap - 1);
-    limit.saturating_sub(DECODE_WORKERS.load(std::sync::atomic::Ordering::Relaxed))
+    let free = limit.saturating_sub(DECODE_WORKERS.load(std::sync::atomic::Ordering::Relaxed));
+    free.min(crate::par::Execution::capture().available().unwrap_or(free))
 }
 
 /// Reserve copy threads from the same explicit budget as decoding. The calling thread keeps

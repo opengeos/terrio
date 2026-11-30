@@ -409,7 +409,8 @@ pub(crate) struct ChunkCodec {
 }
 
 impl ChunkCodec {
-    /// These codecs can enter terrio's CPU pool from inside a chunk decode.
+    /// These codecs are conservatively kept on the primary decoder when only a startup
+    /// thread cap is set. Scoped decoding also bounds the codec's own execution.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn uses_cpu_pool(&self) -> bool {
         matches!(self.codec, Codec::Jpeg | Codec::Jxl)
@@ -1057,8 +1058,12 @@ impl ChunkCodec {
     fn jxl(&self, raw: &[u8], w: usize, h: usize) -> TiffResult<Vec<u8>> {
         use jxl_oxide::image::BitDepth;
         // On terrio's thread pool: `jxl-oxide` decodes with rayon (see `par`).
-        let (image, render) = crate::par::install(|| {
-            let image = jxl_oxide::JxlImage::builder().read(raw).map_err(|e| invalid(format!("JPEG XL: {e}")))?;
+        let (image, render) = crate::par::install(|unrestricted| {
+            let mut builder = jxl_oxide::JxlImage::builder();
+            if !unrestricted {
+                builder = builder.pool(jxl_oxide::JxlThreadPool::none());
+            }
+            let image = builder.read(raw).map_err(|e| invalid(format!("JPEG XL: {e}")))?;
             // The codestream's size, checked before it is rendered: at most the tile, or the strip.
             let (iw, ih) = (image.width() as usize, image.height() as usize);
             if iw > self.chunk.0.max(w) || ih > self.chunk.1.max(h) {

@@ -163,6 +163,14 @@ pub struct HecRasHdf {
 }
 
 impl HecRasHdf {
+    fn check_execution() -> crate::Result<()> {
+        #[cfg(not(target_family = "wasm"))]
+        if crate::par::Execution::active() {
+            return Err(crate::Error::Unsupported("opening the HEC-RAS engine is outside the native Terrio thread limit".into()));
+        }
+        Ok(())
+    }
+
     /// Opens a geometry (`.g##.hdf`) or plan (`.p##.hdf`) HDF file.
     pub fn open(path: impl AsRef<Path>) -> crate::Result<Self> {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
@@ -171,6 +179,7 @@ impl HecRasHdf {
 
     /// Opens the file with `threads` engine workers (1 to 1024) for polygon assembly.
     pub fn open_with_threads(path: impl AsRef<Path>, threads: usize) -> crate::Result<Self> {
+        Self::check_execution()?;
         const _: () = assert!(ras_commander_fast_hdf::api::API_VERSION >= REQUIRED_ENGINE_API);
         let path = path.as_ref().to_path_buf();
         crate::formats::check_driver_allowed("HECRAS", &path.to_string_lossy(), crate::formats::Kind::Vector)?;
@@ -192,6 +201,7 @@ impl HecRasHdf {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn from_bytes(bytes: Vec<u8>, name: &str) -> crate::Result<Self> {
+        Self::check_execution()?;
         crate::formats::check_driver_allowed("HECRAS", name, crate::formats::Kind::Vector)?;
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
         let path = PathBuf::from(name);

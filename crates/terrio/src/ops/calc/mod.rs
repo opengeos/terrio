@@ -564,7 +564,7 @@ fn run_chunks<T: Send>(parts: Vec<T>, f: &(dyn Fn(usize, T) -> Result<()> + Sync
     {
         use std::sync::Mutex;
         let threads = crate::par::threads().min(16).min(parts.len().max(1));
-        if threads > 1 {
+        if threads > 1 && !crate::par::Execution::active() {
             let queue = Mutex::new(parts.into_iter().enumerate());
             let errors = Mutex::new(Vec::new());
             std::thread::scope(|s| {

@@ -1231,6 +1231,10 @@ fn check_archive_layers(path: &str, layers: &[Layer]) -> Result<()> {
 #[cfg(feature = "gdal")]
 pub(crate) fn gdal_fallback<T>(path: &str, result: Result<T>, gdal: impl FnOnce(&str) -> Result<T>) -> Result<T> {
     let Err(e) = result else { return result };
+    #[cfg(not(target_family = "wasm"))]
+    if crate::par::Execution::active() {
+        return Err(e);
+    }
     // A second pointer parser could bypass native STAC asset-consent and local-file policies.
     // Individual raster assets can still use GDAL through their own ordinary opens.
     if path.split_once(':').is_some_and(|(prefix, _)| ["STAC", "STACIT", "STACTA"].iter().any(|name| prefix.eq_ignore_ascii_case(name))) {
@@ -1672,6 +1676,10 @@ fn read_raster_local(path: &str) -> Result<RasterDataset> {
             None => return Err(Error::Unsupported(format!("'{path}': no {} reader in this build", driver.name()))),
         },
         None if wbraster_fallback_allowed() => {
+            #[cfg(not(target_family = "wasm"))]
+            if crate::par::Execution::active() {
+                return Err(Error::Unsupported("automatic wbraster format detection is outside the scoped thread limit".into()));
+            }
             let fmt = match crate::drivers::declared_header::detect_ascii(path)? {
                 Some(format) => format,
                 None => wbraster::RasterFormat::detect(path)?,
@@ -2185,6 +2193,10 @@ fn write_raster_with_nodata(
         return crate::gdal_backend::write_raster_with(raster, nodata, complex, path, "GRIB", &options.creation_options);
     }
     let compression = options.compression.as_deref().map(parse_compression).transpose()?;
+    #[cfg(not(target_family = "wasm"))]
+    if tiff && crate::par::Execution::active() {
+        return Err(Error::Unsupported("this GeoTIFF compression requires a fallback writer outside the scoped thread limit".into()));
+    }
     match driver {
         RasterDriver::Cog => {
             let opts = wbraster::CogWriteOptions { compression, bigtiff: Some(options.bigtiff), tile_size: options.tile_size };

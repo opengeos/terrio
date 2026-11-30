@@ -1510,10 +1510,14 @@ fn read_dbf_records(d: &[u8], l: &DbfLayout, make_record: impl Fn(&[u8]) -> Vec<
     #[cfg(any(target_arch = "wasm32", all(target_os = "linux", target_env = "gnu")))]
     records.extend((0..count).map(record));
     #[cfg(not(any(target_arch = "wasm32", all(target_os = "linux", target_env = "gnu"))))]
-    crate::par::install(|| {
-        use rayon::prelude::*;
-        #[allow(clippy::disallowed_methods)] // On terrio's pool, inside `par::install`.
-        records.par_extend((0..count).into_par_iter().map(record));
+    crate::par::install(|unrestricted| {
+        if unrestricted {
+            use rayon::prelude::*;
+            #[allow(clippy::disallowed_methods)] // On terrio's pool, inside `par::install`.
+            records.par_extend((0..count).into_par_iter().map(record));
+        } else {
+            records.extend((0..count).map(record));
+        }
     });
     Ok(records)
 }

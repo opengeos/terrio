@@ -747,7 +747,14 @@ fn par_map<T: Sync, R: Send, S: Send>(
     #[cfg(not(target_family = "wasm"))]
     {
         use rayon::prelude::*;
-        crate::par::install(|| items.par_iter().map_init(init, f).collect())
+        crate::par::install(|unrestricted| {
+            if unrestricted {
+                items.par_iter().map_init(init, f).collect()
+            } else {
+                let mut scratch = init();
+                items.iter().map(|item| f(&mut scratch, item)).collect()
+            }
+        })
     }
     #[cfg(target_family = "wasm")]
     {

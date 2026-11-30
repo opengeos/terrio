@@ -118,8 +118,7 @@ fn decode_tile(b: &[u8], mut check: impl FnMut(TileLayout) -> Result<()>) -> Res
         };
         let (w, h, bands) = shape;
         check(TileLayout::new(w, h, bands, buffer_bytes(&[w, h, bands], 1), Some(0)))?;
-        let img = crate::jpeg::decode_file(b)
-            .map_err(|e| if crate::jpeg::is_resource_refusal(&e) { Error::ResourceLimit(e.to_string()) } else { err(&e) })?;
+        let img = crate::jpeg::decode_file(b).map_err(|e| crate::jpeg::open_error(e, |e| err(e)))?;
         return Ok((img.width, img.height, img.components, tile_values(img.data.len(), img.data.into_iter().map(f64::from))?));
     }
     if b.starts_with(b"II*\0") || b.starts_with(b"MM\0*") {

@@ -506,7 +506,15 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>) -> i32
     if std::env::var_os("TERRIO_MCP_TOOL").is_some() {
         terrio::crs::confine_grid_search_paths();
     }
-    let result = match cli.command {
+    #[cfg(not(target_family = "wasm"))]
+    let thread_limit = match native_execution_options() {
+        Ok(limit) => limit,
+        Err(e) => {
+            eprintln!("terrio: {e}");
+            return 2;
+        }
+    };
+    let execute = || match cli.command {
         Command::Info(a) => cmd::info::run(a),
         Command::RpftocCreate(a) => cmd::rpftoc::run(&a),
         Command::GpkgRepack(a) => cmd::gpkg::repack(a),
@@ -613,6 +621,13 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>) -> i32
         Command::Ui(a) => serve_ui(a, terrio),
         Command::View(a) => ui::view(a),
     };
+    #[cfg(not(target_family = "wasm"))]
+    let result = match thread_limit {
+        Some(limit) => terrio::with_thread_limit(limit, execute),
+        None => execute(),
+    };
+    #[cfg(target_family = "wasm")]
+    let result = execute();
     for w in terrio::warnings::take() {
         eprintln!("terrio: warning: {w}");
     }
@@ -634,6 +649,28 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>) -> i32
             1
         }
     }
+}
+
+/// Execution policies of the native command and its MCP subprocesses.
+#[cfg(not(target_family = "wasm"))]
+fn native_execution_options() -> terrio::Result<Option<std::num::NonZeroUsize>> {
+    use std::num::NonZeroUsize;
+    fn count(key: &str) -> terrio::Result<Option<NonZeroUsize>> {
+        std::env::var_os(key)
+            .map(|value| {
+                value
+                    .to_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| terrio::Error::InvalidArgument(format!("{key} must be a positive integer")))
+            })
+            .transpose()
+    }
+
+    let limit = count("TERRIO_THREAD_LIMIT")?;
+    if let Some(max) = count("TERRIO_MAX_THREADS")? {
+        terrio::set_max_threads(max.get())?;
+    }
+    Ok(limit)
 }
 
 /// `terrio mcp`, running its tools with `terrio`, or this executable.

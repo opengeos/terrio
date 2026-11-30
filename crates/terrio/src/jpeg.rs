@@ -54,11 +54,15 @@ pub(crate) enum Color {
 pub(crate) enum DecodeError {
     Resource(String),
     InvalidData(String),
+    #[cfg(not(target_family = "wasm"))]
+    ScopedFallback,
 }
 impl std::fmt::Display for DecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Resource(message) | Self::InvalidData(message) => f.write_str(message),
+            #[cfg(not(target_family = "wasm"))]
+            Self::ScopedFallback => f.write_str(SCOPED_FALLBACK),
         }
     }
 }
@@ -78,6 +82,19 @@ type Result<T> = std::result::Result<T, DecodeError>;
 /// Typed resource failures, preserved by the codec's format wrappers.
 pub(crate) fn is_resource_refusal(error: &DecodeError) -> bool {
     matches!(error, DecodeError::Resource(_))
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const SCOPED_FALLBACK: &str = "JPEG requires a fallback decoder that cannot use a scoped thread limit";
+
+/// Converts a codec error, preserving resource and execution refusals.
+pub(crate) fn open_error(error: DecodeError, invalid: impl FnOnce(&DecodeError) -> crate::Error) -> crate::Error {
+    match error {
+        DecodeError::Resource(message) => crate::Error::ResourceLimit(message),
+        #[cfg(not(target_family = "wasm"))]
+        DecodeError::ScopedFallback => crate::Error::Unsupported(SCOPED_FALLBACK.into()),
+        _ => invalid(&error),
+    }
 }
 
 /// A zeroed buffer of the product of `dims` bytes, allocated fallibly: the sizes come from the
@@ -466,8 +483,17 @@ pub(crate) fn decode_file(b: &[u8]) -> Result<Image> {
             return Err(DecodeError::Resource(format!("JPEG image too large ({} x {})", info.width, info.height)));
         }
         drop(zeroed(&[samples, 4], "a JPEG image")?);
-        // On terrio's thread pool: `jpeg-decoder` decodes large images with rayon (see `par`).
-        let data = crate::par::install(|| d.decode()).map_err(|e| e.to_string())?;
+        // `jpeg-decoder` exposes no serial mode natively. Cargo feature unification can
+        // enable its Rayon path and without Rayon it can start its own OS threads.
+        let data = crate::par::install(|unrestricted| {
+            #[cfg(not(target_family = "wasm"))]
+            if !unrestricted {
+                return Err(DecodeError::ScopedFallback);
+            }
+            #[cfg(target_family = "wasm")]
+            let _ = unrestricted;
+            d.decode().map_err(|e| DecodeError::from(e.to_string()))
+        })?;
         let info = d.info().ok_or("no JPEG header")?;
         let (width, height) = (info.width as usize, info.height as usize);
         let components = (data.len() / (width * height).max(1)).clamp(1, 4);
@@ -1220,6 +1246,28 @@ mod tests {
 
 #[cfg(test)]
 mod resource_tests {
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn scoped_execution_refuses_the_progressive_fallback_before_it_can_start_workers() {
+        let (width, height) = (192u16, 160u16);
+        let pixels: Vec<u8> = (0..usize::from(width) * usize::from(height)).map(|i| (i * 19 % 251) as u8).collect();
+        let encode = |progressive| {
+            let mut bytes = Vec::new();
+            let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, 82);
+            encoder.set_progressive(progressive);
+            encoder.encode(&pixels, width, height, jpeg_encoder::ColorType::Luma).unwrap();
+            bytes
+        };
+        let baseline = encode(false);
+        assert_eq!(
+            crate::with_serial_execution(|| super::decode_file(&baseline)).unwrap().data,
+            super::decode_file(&baseline).unwrap().data,
+        );
+        let progressive = encode(true);
+        assert!(matches!(crate::with_serial_execution(|| super::decode_file(&progressive)), Err(super::DecodeError::ScopedFallback),));
+        assert_eq!(super::decode_file(&progressive).unwrap().data.len(), pixels.len());
+    }
+
     #[test]
     fn oversized_frame_is_a_typed_resource_refusal() {
         let header = [0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0xff, 0xff, 0xff, 0xff, 1, 1, 0x11, 0, 0xff, 0xd9];

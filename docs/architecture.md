@@ -65,8 +65,8 @@ bytes as a single-threaded run gives. The default WebAssembly build runs the sam
 `terrio-js/threads` runs the raster and codec loops across a pool of Web Workers or Node.js worker
 threads over shared WebAssembly memory.
 
-All of it runs on one thread pool, terrio's own (`crates/terrio/src/par.rs`), never on rayon's
-global pool. A `fork()`ed child, as Python's `multiprocessing` starts on Linux, has only the
+Rayon work uses terrio's pool (`crates/terrio/src/par.rs`). Native TIFF decoding and copying,
+remote range reads, and some streaming batches also use workers scoped to their operation. A `fork()`ed child, as Python's `multiprocessing` starts on Linux, has only the
 thread that forked: a pool started before the fork has no threads there, and work given to it
 would wait forever. terrio's pool is per process, so the first parallel call in a child starts a
 new one. A fork also waits for terrio's background work in progress to finish. New parallel code
@@ -82,7 +82,42 @@ Band-copy workers share the explicit decode budget and join before a fork. With 
 limit of two, one thread decodes while the caller places the chunks. Codecs that use the pool
 start there from the primary reader instead. Concurrent readers still fall back to their own
 calling threads when the shared decode budget is in use. Network request workers, streaming
-pipelines and external backends have separate thread policies.
+pipelines and external backends have separate policies under this startup setting.
+
+### Native execution scopes
+
+`terrio::with_thread_limit(n, work)` bounds supported native work for a synchronous call, and
+`terrio::with_serial_execution(work)` runs it on the caller. The limit counts the caller and
+the workers it uses, including TIFF decoders and band copying, bounded Rayon loops, and batched
+HTTP requests. A caller waiting for a bounded Rayon loop lends its slot to the pool. Internally
+submitted COG compression and overview work finishes inline within the scope. Nested scopes
+use the smallest limit. Return, error and unwind restore the previous scope. Other application
+threads keep their own execution policies.
+
+Use a shared `terrio::ThreadBudget` to bound several callers collectively. Call
+`budget.run(work)` from each application thread, including around the create, write and finish
+calls of concurrent COG writers. A top-level caller waits for its slot when the budget is full.
+Entering a different budget from a scope or from a worker of Terrio's pool returns a resource-limit
+error when that budget has no slot. Callers from an application's own Rayon pool wait for
+admission without running other jobs. Nested calls using the same budget reuse the caller slot.
+Forked children can enter their own scopes with fresh slots.
+
+Raster strip writers and streaming GeoParquet writers created under a limit write inline.
+Streamed E57 writes and JPEG streams requiring a fallback beyond Terrio's native baseline decoder
+return an unsupported error under a limit. Native JPEG XL uses its serial decoder within each
+tile. GeoTIFF/COG encoders that require the wbraster fallback also return an unsupported error.
+Scoped opens use native drivers, without GDAL fallback or automatic wbraster format detection.
+Explicit GDAL I/O and opening a HEC-RAS engine session require unrestricted execution.
+An already opened HEC-RAS session retains its engine worker policy. A limit counts work
+submitted under it, so create streamed writers within the scope.
+
+Native Python exposes `set_max_threads(threads)`, `with_thread_limit(threads, work)`,
+`with_serial_execution(work)`, and `ThreadBudget(threads).run(work)`. Callables take no
+arguments. The budget releases the GIL while waiting to admit a caller. Native CLI processes
+accept `TERRIO_MAX_THREADS` for the startup pool setting and `TERRIO_THREAD_LIMIT` for a scope
+around the command. Both take positive integers. MCP subprocesses inherit these host environment
+variables, with independent limits per process. JavaScript/WebAssembly retains the
+host-initialized `initThreadPool` setting.
 
 ## Pure Rust
 

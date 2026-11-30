@@ -1969,32 +1969,35 @@ impl Drop for FgbSink {
     }
 }
 
-/// Record batches are built as chunks come, and encoded on a thread of their own (in WebAssembly,
-/// right away), so that reading goes on while row groups are encoded.
+/// Record batches are encoded while reading goes on, or immediately in a bounded scope.
 #[cfg(feature = "parquet")]
 struct ParquetSink {
     enc: geoparquet::ParquetEncoder,
+    writer: Option<geoparquet::ParquetFileWriter<BufWriter<File>>>,
     #[cfg(not(target_family = "wasm"))]
-    encoder: Option<(std::sync::mpsc::SyncSender<geoparquet::EncodedBatch>, std::thread::JoinHandle<Result<()>>)>,
-    /// Set when the sink is dropped unfinished: the file is left without its footer.
-    #[cfg(not(target_family = "wasm"))]
+    encoder: Option<ParquetThread>,
+}
+
+#[cfg(all(feature = "parquet", not(target_family = "wasm")))]
+struct ParquetThread {
+    tx: std::sync::mpsc::SyncSender<geoparquet::EncodedBatch>,
+    handle: std::thread::JoinHandle<Result<()>>,
+    /// Set if the sink is dropped unfinished, so the file is left without its footer.
     abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(target_family = "wasm")]
-    writer: geoparquet::ParquetFileWriter<BufWriter<File>>,
 }
 
 #[cfg(feature = "parquet")]
 impl ParquetSink {
-    fn new(mut writer: geoparquet::ParquetFileWriter<BufWriter<File>>, enc: geoparquet::ParquetEncoder) -> Self {
+    fn new(writer: geoparquet::ParquetFileWriter<BufWriter<File>>, enc: geoparquet::ParquetEncoder) -> Self {
         #[cfg(not(target_family = "wasm"))]
-        {
+        if !crate::par::Execution::active() {
+            let mut writer = writer;
             // Two batches in flight at most.
             let (tx, rx) = std::sync::mpsc::sync_channel::<geoparquet::EncodedBatch>(2);
             let abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let aborted = abort.clone();
             let handle = std::thread::spawn(move || {
                 for batch in rx {
-                    // Dropped unfinished: the rest is not encoded.
                     if aborted.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
                     }
@@ -2005,66 +2008,74 @@ impl ParquetSink {
                 }
                 Ok(())
             });
-            Self { enc, encoder: Some((tx, handle)), abort }
+            return Self { enc, writer: None, encoder: Some(ParquetThread { tx, handle, abort }) };
         }
-        #[cfg(target_family = "wasm")]
-        {
-            let _ = &mut writer;
-            Self { enc, writer }
+        Self {
+            enc,
+            writer: Some(writer),
+            #[cfg(not(target_family = "wasm"))]
+            encoder: None,
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn stop(&mut self) -> Result<()> {
+        let Some(ParquetThread { tx, handle, .. }) = self.encoder.take() else { return Ok(()) };
+        drop(tx);
+        handle.join().map_err(|_| Error::InvalidData("Parquet: the encoder thread panicked".into()))?
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn check_execution(&self) -> Result<()> {
+        if self.encoder.is_some() && crate::par::Execution::active() {
+            return Err(Error::Unsupported(
+                "create the GeoParquet stream writer in a limited execution scope before using it there".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
 #[cfg(feature = "parquet")]
 impl FeatureSink for ParquetSink {
     fn write(&mut self, chunk: &Layer) -> Result<()> {
+        if let Some(writer) = &mut self.writer {
+            return self.enc.write(writer, &chunk.features);
+        }
         #[cfg(not(target_family = "wasm"))]
         {
-            let Some((tx, _)) = &self.encoder else { return Ok(()) };
-            for batch in self.enc.batches(&chunk.features)? {
-                if tx.send(batch).is_err() {
-                    // The encoder stopped on an error, which finishing reports.
-                    return self.stop();
+            self.check_execution()?;
+            if let Some(encoder) = &self.encoder {
+                for batch in self.enc.batches(&chunk.features)? {
+                    if encoder.tx.send(batch).is_err() {
+                        return self.stop();
+                    }
                 }
             }
-            Ok(())
         }
-        #[cfg(target_family = "wasm")]
-        {
-            self.enc.write(&mut self.writer, &chunk.features)
-        }
+        Ok(())
     }
 
-    fn finish(self: Box<Self>) -> Result<()> {
+    fn finish(mut self: Box<Self>) -> Result<()> {
+        if let Some(writer) = self.writer.take() {
+            writer.close()?.flush()?;
+        }
         #[cfg(not(target_family = "wasm"))]
         {
-            let mut s = self;
-            s.stop()
+            self.check_execution()?;
+            self.stop()?;
         }
-        #[cfg(target_family = "wasm")]
-        {
-            self.writer.close()?.flush()?;
-            Ok(())
-        }
-    }
-}
-
-#[cfg(all(feature = "parquet", not(target_family = "wasm")))]
-impl ParquetSink {
-    /// Ends the encoder thread: the file is complete, or its error.
-    fn stop(&mut self) -> Result<()> {
-        let Some((tx, handle)) = self.encoder.take() else { return Ok(()) };
-        drop(tx);
-        handle.join().map_err(|_| Error::InvalidData("Parquet: the encoder thread panicked".into()))?
+        Ok(())
     }
 }
 
 #[cfg(all(feature = "parquet", not(target_family = "wasm")))]
 impl Drop for ParquetSink {
-    /// An unfinished sink waits for its encoder, which leaves the file without a footer.
     fn drop(&mut self) {
-        self.abort.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = self.stop();
+        if let Some(encoder) = &self.encoder {
+            encoder.abort.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.stop();
+        }
     }
 }
 
@@ -2421,33 +2432,32 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
 /// on another thread while one is written (in turn on WebAssembly), so that writing, often
 /// serial, does not keep the threads reading idle. At most one chunk waits to be written.
 fn write_ahead(mut next: impl FnMut() -> Result<Option<Layer>> + Send, mut write: impl FnMut(Layer) -> Result<()>) -> Result<()> {
-    #[cfg(target_family = "wasm")]
-    {
-        while let Some(c) = next()? {
-            write(c)?;
-        }
-        Ok(())
-    }
     #[cfg(not(target_family = "wasm"))]
-    std::thread::scope(|s| {
-        let (tx, rx) = std::sync::mpsc::sync_channel(0);
-        s.spawn(move || {
+    if !crate::par::Execution::active() {
+        return std::thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            s.spawn(move || {
+                loop {
+                    let c = next();
+                    let end = !matches!(c, Ok(Some(_)));
+                    // The receiver is gone when writing failed.
+                    if tx.send(c).is_err() || end {
+                        return;
+                    }
+                }
+            });
             loop {
-                let c = next();
-                let end = !matches!(c, Ok(Some(_)));
-                // The receiver is gone when writing failed.
-                if tx.send(c).is_err() || end {
-                    return;
+                match rx.recv().map_err(|_| Error::InvalidData("the chunk reader stopped".into()))?? {
+                    Some(c) => write(c)?,
+                    None => return Ok(()),
                 }
             }
         });
-        loop {
-            match rx.recv().map_err(|_| Error::InvalidData("the chunk reader stopped".into()))?? {
-                Some(c) => write(c)?,
-                None => return Ok(()),
-            }
-        }
-    })
+    }
+    while let Some(c) = next()? {
+        write(c)?;
+    }
+    Ok(())
 }
 
 fn convert_whole(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {

@@ -121,8 +121,11 @@ pub(crate) fn read_jpeg(path: &Path) -> Result<RasterDataset> {
         crate::declared::check(cols, rows, bands, DataType::U8, false)?;
     }
     let img = crate::jpeg::decode_file(&bytes).map_err(|e| {
-        let message = format!("{}: {e}", path.display());
-        if crate::jpeg::is_resource_refusal(&e) { Error::ResourceLimit(message) } else { Error::InvalidData(message) }
+        if crate::jpeg::is_resource_refusal(&e) {
+            Error::ResourceLimit(format!("{}: {e}", path.display()))
+        } else {
+            crate::jpeg::open_error(e, |e| Error::InvalidData(format!("{}: {e}", path.display())))
+        }
     })?;
     let (cols, rows, bands) = (img.width, img.height, img.components);
     let n = cols * rows;

@@ -3206,19 +3206,19 @@ impl Shared {
         let window = RequestWindow::new(PARALLEL_RUNS);
         let cancellation = ReadCancellation::capture_with(window.cancel.clone());
         let (sender, responses) = std::sync::mpsc::channel::<(usize, Client, Result<Fetched>)>();
-        crate::par::with_waiting_workers(window.cancel.clone(), |parallel| {
-            if !parallel {
+        crate::par::with_waiting_workers(window.cancel.clone(), PARALLEL_RUNS.min(requests.len()), |workers, execution| {
+            if workers == 0 {
                 return self.fetch_runs_serially(runs);
             }
             // Also cover the caller if the OS refuses every worker and we fall back to serial.
             let _cancellation = cancellation.enter();
             std::thread::scope(|scope| {
                 let mut threads = 0;
-                for _ in 0..PARALLEL_RUNS.min(requests.len()) {
+                for _ in 0..workers {
                     let (sender, window, context, requests, cancellation) = (sender.clone(), &window, &context, &requests, &cancellation);
                     let mut client = self.client.clone();
                     client.cancel = Some(window.cancel.clone());
-                    let spawned = std::thread::Builder::new().name("terrio-range".into()).spawn_scoped(scope, move || {
+                    let fetch = move || {
                         // A panicking request stops the others, so that the fetch ends.
                         let _stop = window.stop_on_panic();
                         // A response in flight is abandoned too when the fetch stops.
@@ -3235,7 +3235,9 @@ impl Shared {
                                 break;
                             }
                         }
-                    });
+                    };
+                    let spawned =
+                        std::thread::Builder::new().name("terrio-range".into()).spawn_scoped(scope, move || execution.enter(fetch));
                     // A thread that cannot be had: the others send the requests.
                     threads += usize::from(spawned.is_ok());
                 }

@@ -69,6 +69,14 @@ pub fn strip_prefix(path: &str) -> Option<&str> {
     path.get(..PREFIX.len()).filter(|p| p.eq_ignore_ascii_case(PREFIX)).map(|_| &path[PREFIX.len()..])
 }
 
+fn check_execution() -> Result<()> {
+    #[cfg(not(target_family = "wasm"))]
+    if crate::par::Execution::active() {
+        return Err(Error::Unsupported("GDAL execution is outside the native Terrio thread limit".into()));
+    }
+    Ok(())
+}
+
 /// Opens a dataset with GDAL: its rasters when it has any (or its first subdataset), otherwise
 /// its vector layers.
 pub fn open(path: &str) -> Result<Dataset> {
@@ -293,6 +301,7 @@ pub(crate) fn write_raster_gt(
     driver: &str,
     creation_options: &[(String, String)],
 ) -> Result<()> {
+    check_execution()?;
     let _quiet = Quiet::new();
     let target =
         DriverManager::get_driver_by_name(driver).map_err(|e| Error::Unsupported(format!("GDAL has no driver '{driver}': {e}")))?;
@@ -409,6 +418,7 @@ pub fn write_vector(
     dataset_options: &[(String, String)],
     layer_options: &[(String, String)],
 ) -> Result<()> {
+    check_execution()?;
     if layers.is_empty() {
         return Err(Error::InvalidArgument("no layers to write".into()));
     }
@@ -667,6 +677,7 @@ pub fn open_bytes(bytes: Vec<u8>, name: &str) -> Result<Dataset> {
 
 /// [`open_bytes`] with vector open options.
 pub(crate) fn open_bytes_with(bytes: Vec<u8>, name: &str, options: &VectorOpenOptions) -> Result<Dataset> {
+    check_execution()?;
     let zipped = bytes.starts_with(b"PK\x03\x04");
     with_mem_file(bytes, name, |path| {
         let result = open_with(path, options);
@@ -744,6 +755,7 @@ fn collect_mem_dir(dir: &str, main: &str) -> Result<Vec<u8>> {
 /// `.aux.xml` sidecar is left out: what only it holds (such as the nodata value of a format
 /// without one) is not in the bytes.
 pub fn write_raster_bytes(ds: &RasterDataset, name: &str, driver: &str, creation_options: &[(String, String)]) -> Result<Vec<u8>> {
+    check_execution()?;
     let dir = mem_dir();
     let path = format!("{dir}/{}", mem_file_name(name));
     let result = write_raster(ds, &path, driver, creation_options).and_then(|()| collect_mem_dir(&dir, &path));
@@ -761,6 +773,7 @@ pub fn write_vector_bytes(
     dataset_options: &[(String, String)],
     layer_options: &[(String, String)],
 ) -> Result<Vec<u8>> {
+    check_execution()?;
     let dir = mem_dir();
     let path = format!("{dir}/{}", mem_file_name(name));
     let result = write_vector(layers, &path, driver, dataset_options, layer_options).and_then(|()| collect_mem_dir(&dir, &path));
@@ -824,6 +837,7 @@ pub(crate) fn check_redirect_policy() -> Result<()> {
 }
 
 fn gdal_open(path: &str, flags: GdalOpenFlags) -> Result<GdalDataset> {
+    check_execution()?;
     check_redirect_policy()?;
     crate::stac::check_gdal_asset_read()?;
     // Every dataset GDAL opens (a `GDAL:` name, the fallback for what terrio's drivers cannot read,

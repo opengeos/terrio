@@ -147,3 +147,27 @@ fn warp_uses_masks_in_streamed_memory_and_multiple_source_paths() {
         assert_eq!(output.raster.data.to_f64_vec(), mask.iter().map(|v| if *v == 0 { 0. } else { 100. }).collect::<Vec<_>>());
     }
 }
+
+#[test]
+fn native_execution_environment_keeps_output_and_rejects_invalid_values_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    source(d, false);
+    let convert = |out| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_terrio"));
+        command.current_dir(d).args(["convert", "source.tif", out, "-f", "COG", "--tile-size", "16"]);
+        command.env_remove("TERRIO_THREAD_LIMIT").env_remove("TERRIO_MAX_THREADS");
+        command
+    };
+    let normal = convert("normal.tif").output().unwrap();
+    assert!(normal.status.success(), "{}", String::from_utf8_lossy(&normal.stderr));
+    let serial = convert("serial.tif").env("TERRIO_THREAD_LIMIT", "1").env("TERRIO_MAX_THREADS", "2").output().unwrap();
+    assert!(serial.status.success(), "{}", String::from_utf8_lossy(&serial.stderr));
+    assert_eq!(std::fs::read(d.join("normal.tif")).unwrap(), std::fs::read(d.join("serial.tif")).unwrap());
+    for (key, value) in [("TERRIO_THREAD_LIMIT", "0"), ("TERRIO_MAX_THREADS", "lots")] {
+        let failed = convert("invalid.tif").env(key, value).output().unwrap();
+        assert_eq!(failed.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&failed.stderr).contains(key));
+        assert!(!d.join("invalid.tif").exists());
+    }
+}

@@ -4645,3 +4645,30 @@ checks 12-band pixel-interleaved windows with caps of 1, 2 and 16, concurrent re
 and reads after fork. Decoder and band-copy workers share the cap, counting the caller.
 Pending-fork and occupied-pool controls check serial fallback and copy completion without
 waiting for the CPU pool.
+
+
+### Scoped native execution
+
+`cargo test -p terrio --lib par::scoped::tests` checks scoped pool and I/O workers,
+serial placement, scope restoration, caller admission, nesting, occupied pools and forked
+budget reuse. `concurrent_cog_writers_share_a_budget_and_preserve_masked_output` compares
+the bytes of masked LZW COGs with overviews from concurrent budgeted writers and an ordinary
+writer. The JPEG regression checks the native baseline decoder against default execution and
+the refusal of the progressive fallback inside a scope. These are execution-policy checks.
+
+`python -m pytest python/tests/test_thread_budget.py` checks native Python callbacks,
+caller admission across Python threads and the startup setter in a fresh process. The CLI
+raster-mask and MCP tests exercise the host environment controls.
+
+Run the native small-window overlap example with the same optimized build and TIFF:
+
+```sh
+cargo build --release -p terrio --example thread_limit_latency
+RAYON_NUM_THREADS=4 target/release/examples/thread_limit_latency data.tif default 30
+RAYON_NUM_THREADS=4 target/release/examples/thread_limit_latency data.tif scoped:2 30
+```
+
+The scope applies to the full-band reader in the second command. Small-window timings
+include only reads that overlap an active full read. For default-path comparisons against
+another build, use `scripts/perf_matrix.py run --base …` with the same inputs and worker
+settings, and leave both native execution controls unset.

@@ -4128,7 +4128,7 @@ mod tests {
                 fn read(&mut self, _: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
                     let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
                     if self.installs {
-                        crate::par::install(wait);
+                        crate::par::install(|_| wait());
                     } else {
                         crate::par::map_range(2, |_| wait());
                     }

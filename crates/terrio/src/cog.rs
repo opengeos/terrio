@@ -3752,6 +3752,7 @@ impl TiffRaster {
         #[cfg(not(target_family = "wasm"))]
         let groups = if groups > 1
             && crate::par::explicit_thread_limit().is_some()
+            && !crate::par::Execution::active()
             && codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool)
         {
             1
@@ -4136,6 +4137,10 @@ fn place_in_groups<T: ChunkSamples>(
     // Declared after the fork guard, so the reservation drops before the fork can proceed.
     #[cfg(not(target_family = "wasm"))]
     let Some(_reserved) = crate::geotiff::reserve_copy_workers(groups) else { return Ok(false) };
+    #[cfg(not(target_family = "wasm"))]
+    let execution = crate::par::Execution::capture();
+    #[cfg(not(target_family = "wasm"))]
+    let Some(_scoped_slots) = execution.reserve(groups, groups) else { return Ok(false) };
     // Every target places through `map`: the grouped path splits that one map by group.
     debug_assert!(targets.values().flatten().all(|t| t.2.as_slice() == map), "targets of a grouped read share one map");
     let band_len = w.width * w.height;
@@ -4163,6 +4168,11 @@ fn place_in_groups<T: ChunkSamples>(
                     }
                 }
                 Ok(())
+            };
+            #[cfg(not(target_family = "wasm"))]
+            let copy = {
+                let execution = &execution;
+                move || execution.enter(copy)
             };
             match std::thread::Builder::new().spawn_scoped(scope, copy) {
                 Ok(thread) => copiers.push((tx, thread)),
@@ -5783,6 +5793,42 @@ mod tests {
     }
 
     #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn scoped_interleaved_decode_and_copy_workers_stay_within_the_caller_budget() {
+        crate::par::alone(60, || {
+            use std::num::NonZeroUsize;
+            use std::sync::atomic::Ordering::Relaxed;
+
+            crate::set_max_threads(16).unwrap();
+            let _cache = crate::block_cache::tests::cache_test_guard(0);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("interleaved.tif");
+            let (cols, rows, bands) = (160, 160, 12);
+            let data = sequence(DataType::U16, cols * rows * bands, 3);
+            write_tiled_tiff(&path, (cols, rows, bands), data.clone(), &[("INTERLEAVE", "PIXEL")]);
+            for cap in [1, 2, 16] {
+                let budget = crate::ThreadBudget::new(NonZeroUsize::new(cap).unwrap()).unwrap();
+                crate::geotiff::PEAK_CPU_WORKERS.store(0, Relaxed);
+                budget
+                    .run(|| {
+                        assert_eq!(copy_groups(bands, 100), if cap >= 16 { 3 } else { 1 });
+                        let mut reader = LazyRaster::open(path.to_str().unwrap()).unwrap();
+                        let got = reader.read_window(Window::full(cols, rows), &Default::default()).unwrap();
+                        assert_eq!(got.raster.data.to_f64_vec(), data.to_f64_vec());
+                    })
+                    .unwrap();
+                let peak = crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed);
+                assert!(peak < cap, "{peak} helpers and one caller with limit {cap}");
+                if cap > 1 {
+                    assert!(peak > 0, "the read must exercise worker slots");
+                }
+                assert_eq!(crate::geotiff::LIVE_CPU_WORKERS.load(Relaxed), 0);
+            }
+            true
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn check_pool_codec_budget(cap: usize) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         crate::set_max_threads(cap).unwrap();
@@ -5815,6 +5861,12 @@ mod tests {
             let actual = reader.read_window(Window::full(cols, rows), &Default::default()).unwrap();
             assert_eq!(actual.raster.data.to_f64_vec(), expected);
             assert_eq!(crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed), 0, "pool codec {codec} has no scoped decoders or copiers");
+            let scoped = crate::with_serial_execution(|| {
+                let mut reader = LazyRaster::open(path.to_str().unwrap()).unwrap();
+                reader.read_window(Window::full(cols, rows), &Default::default()).unwrap()
+            });
+            assert_eq!(scoped.raster.data.to_f64_vec(), expected);
+            assert_eq!(crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed), 0);
         }
         true
     }

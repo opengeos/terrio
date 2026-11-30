@@ -753,7 +753,13 @@ fn initialize() {
         terrio_crs::set_host(terrio_crs::Host {
             config: crate::config::get,
             #[cfg(not(target_family = "wasm"))]
-            spawn: |job| crate::par::spawn(job),
+            spawn: |job| {
+                // Prefetch is optional. Leave the table lazy instead of moving its setup
+                // onto a limited caller's critical path or running it during a pending fork.
+                if !crate::par::Execution::active() {
+                    crate::par::spawn(job);
+                }
+            },
             #[cfg(target_family = "wasm")]
             spawn: |job| job(),
             before_lock: crate::par::fork_safe,

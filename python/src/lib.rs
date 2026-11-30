@@ -33,6 +33,8 @@ mod rpftoc;
 mod simplify_wkb;
 mod stream;
 mod terrain;
+#[cfg(not(target_family = "wasm"))]
+mod thread_budget;
 mod tile_index;
 mod vector;
 mod vector_dataset;
@@ -273,6 +275,8 @@ fn _terrio(m: &Bound<'_, PyModule>) -> PyResult<()> {
     ops::register(m)?;
     analysis::register(m)?;
     config::register(m)?;
+    #[cfg(not(target_family = "wasm"))]
+    thread_budget::register(m)?;
     manage::register(m)?;
     dataset_files::register(m)?;
     parquet_metadata::register(m)?;

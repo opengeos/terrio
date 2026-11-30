@@ -964,3 +964,10 @@ fn crs_tools_confine_grids_to_host_search_directories() {
     assert_eq!(replies[&2]["result"]["isError"], false);
     assert!(replies[&2]["result"]["content"][0]["text"].as_str().unwrap().contains("122.5"));
 }
+
+#[test]
+fn native_execution_environment_is_available_to_tools() {
+    let replies = session_with_env(&[call(1, "formats", &[])], &[("TERRIO_THREAD_LIMIT", "1"), ("TERRIO_MAX_THREADS", "2")]);
+    assert_eq!(replies[&1]["result"]["isError"], false);
+    assert!(replies[&1]["result"]["content"][0]["text"].as_str().unwrap().contains("GTiff"));
+}

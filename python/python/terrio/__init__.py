@@ -401,7 +401,23 @@ if _sys.platform == "emscripten":
     # Native filesystem partitioning is absent from the Pyodide extension.
     __all__ = [name for name in __all__ if name != "partition"]
 else:
-    from terrio._terrio import partition as partition
+    from terrio._terrio import (
+        ThreadBudget as ThreadBudget,
+    )
+    from terrio._terrio import (
+        partition as partition,
+    )
+    from terrio._terrio import (
+        set_max_threads as set_max_threads,
+    )
+    from terrio._terrio import (
+        with_serial_execution as with_serial_execution,
+    )
+    from terrio._terrio import (
+        with_thread_limit as with_thread_limit,
+    )
+
+    __all__ += ["ThreadBudget", "set_max_threads", "with_serial_execution", "with_thread_limit"]
 
 
 def iter_features(

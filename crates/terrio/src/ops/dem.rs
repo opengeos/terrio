@@ -1157,25 +1157,26 @@ where
     let (i0, i1) = (o0.max(1), o1.min(h.saturating_sub(1)));
     if i1 > i0 {
         let body = &mut out[(i0 - o0) * w..(i1 - o0) * w];
+        let rows_in = |base: usize, body: &mut [f32]| {
+            for (k, o) in body.chunks_mut(w).enumerate() {
+                inner(i0 + base + k, o);
+            }
+        };
         #[cfg(not(target_family = "wasm"))]
-        {
+        if !crate::par::Execution::active() {
             let threads = crate::par::threads().min(16);
             let rows_per = (i1 - i0).div_ceil(threads).max(1);
             std::thread::scope(|s| {
                 for (c, chunk) in body.chunks_mut(rows_per * w).enumerate() {
-                    let inner = &inner;
-                    s.spawn(move || {
-                        for (k, o) in chunk.chunks_mut(w).enumerate() {
-                            inner(i0 + c * rows_per + k, o);
-                        }
-                    });
+                    let rows_in = &rows_in;
+                    s.spawn(move || rows_in(c * rows_per, chunk));
                 }
             });
+        } else {
+            rows_in(0, body);
         }
         #[cfg(target_family = "wasm")]
-        for (k, o) in body.chunks_mut(w).enumerate() {
-            inner(i0 + k, o);
-        }
+        rows_in(0, body);
     }
 
     // The last row.

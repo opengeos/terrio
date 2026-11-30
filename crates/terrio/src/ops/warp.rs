@@ -5167,7 +5167,7 @@ struct Strip {
 /// `foreground` returns; one after the other in WebAssembly.
 fn alongside<R>(background: impl FnOnce() + Send, foreground: impl FnOnce() -> Result<R>) -> Result<R> {
     #[cfg(not(target_family = "wasm"))]
-    {
+    if !crate::par::Execution::active() {
         // Keep ownership outside the spawned closure so a failed spawn can run the same task
         // on the caller instead. A resource-constrained process still completes sequentially.
         let pending = std::sync::Mutex::new(Some(background));
@@ -5177,7 +5177,7 @@ fn alongside<R>(background: impl FnOnce() + Send, foreground: impl FnOnce() -> R
                 task();
             }
         };
-        std::thread::scope(|s| {
+        return std::thread::scope(|s| {
             let running = std::thread::Builder::new().spawn_scoped(s, run_background).ok();
             if running.is_none() {
                 run_background();
@@ -5189,13 +5189,10 @@ fn alongside<R>(background: impl FnOnce() + Send, foreground: impl FnOnce() -> R
                 std::panic::resume_unwind(panic);
             }
             result
-        })
+        });
     }
-    #[cfg(target_family = "wasm")]
-    {
-        background();
-        foreground()
-    }
+    background();
+    foreground()
 }
 
 /// A `sum` chunk summed a strip of its source window at a time: the footprint of each of its

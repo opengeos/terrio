@@ -701,7 +701,7 @@ pub fn zonal_stats_with(
     // the thread that reduces them, so sources share the pool.
     #[cfg(not(target_family = "wasm"))]
     {
-        let drivers = crate::par::threads().min(sources.len());
+        let drivers = if crate::par::Execution::active() { 1 } else { crate::par::threads().min(sources.len()) };
         if drivers <= 1 {
             for (s, source) in sources.iter_mut().enumerate() {
                 record(s, reduce_one(s, source));

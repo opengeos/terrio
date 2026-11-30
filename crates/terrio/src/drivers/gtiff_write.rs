@@ -6664,6 +6664,71 @@ following conditions:
         assert_eq!(std::fs::read(path).unwrap(), whole);
     }
 
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn concurrent_cog_writers_share_a_budget_and_preserve_masked_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (277, 385);
+        let pixels = RasterData::U8((0..cols * rows).map(|i| ((i * 7 + i / cols) % 251) as u8).collect());
+        let mask: Vec<u8> = (0..cols * rows).map(|i| if (i * 19 + i / cols) % 29 < 9 { 0 } else { 255 }).collect();
+        let raster = Raster::from_data_native(
+            wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() },
+            pixels,
+        )
+        .unwrap();
+        let opts = TiffOptions {
+            cog: true,
+            compression: Compression::Lzw,
+            tile_size: Some(32),
+            cog_resampling: Some(Method::Cubic),
+            mask: Some(mask.clone()),
+            ..Default::default()
+        };
+        let write = |i, budget: Option<&crate::ThreadBudget>| -> Result<Vec<u8>> {
+            let path = dir.path().join(format!("stream-{i}.tif"));
+            let path = path.to_str().unwrap();
+            let create = || CogWriter::create(path, &raster, &opts);
+            let mut writer = match budget {
+                Some(budget) => budget.run(create)??,
+                None => create()?,
+            };
+            for y in (0..rows).step_by(23) {
+                let count = 23.min(rows - y);
+                let mut write = || {
+                    let data = slice_rows(&raster.data, rows, y..y + count, cols, 1);
+                    writer.write_rows_masked(data, count, Some(mask[y * cols..(y + count) * cols].to_vec()))
+                };
+                match budget {
+                    Some(budget) => budget.run(write)??,
+                    None => write()?,
+                }
+            }
+            let finish = || writer.finish();
+            match budget {
+                Some(budget) => budget.run(finish)??,
+                None => finish()?,
+            }
+            Ok(std::fs::read(path)?)
+        };
+        let unrestricted = write(0, None).unwrap();
+        let budget = crate::ThreadBudget::new(std::num::NonZeroUsize::new(2).unwrap()).unwrap();
+        let together = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (1..=3)
+                .map(|i| {
+                    let (budget, together, write) = (&budget, &together, &write);
+                    scope.spawn(move || {
+                        together.wait();
+                        write(i, Some(budget))
+                    })
+                })
+                .collect();
+            for job in jobs {
+                assert_eq!(job.join().unwrap().unwrap(), unrestricted);
+            }
+        });
+    }
+
     /// A mask without a dataset (rasterio's buffered COG writes hold it in a MEM dataset) has its
     /// first overview weighted by its own values, as a file's mask, and its later ones computed
     /// from the Byte values of the level before with all-valid weights, where a file's mask keeps

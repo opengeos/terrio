@@ -515,6 +515,15 @@ pub(crate) struct E57StreamWriter {
 
 #[cfg(not(target_family = "wasm"))]
 impl E57StreamWriter {
+    pub(super) fn check_execution() -> Result<()> {
+        if crate::par::Execution::active() {
+            return Err(Error::Unsupported(
+                "streamed E57 writes require a persistent writer thread outside the scoped execution budget".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Creates the file for points like `template`'s.
     pub fn new(file: std::fs::File, template: &PointCloud, options: &PointWriteOptions) -> Result<Self> {
         let plan = plan_e57(template, &options.dimensions)?;
@@ -546,6 +555,7 @@ impl E57StreamWriter {
 
     /// Writes points.
     pub fn write_cloud(&mut self, cloud: &PointCloud) -> Result<()> {
+        Self::check_execution()?;
         let sent = self.tx.as_ref().is_some_and(|tx| tx.send(cloud.clone()).is_ok());
         if sent {
             return Ok(());
@@ -557,6 +567,7 @@ impl E57StreamWriter {
 
     /// Finishes the file.
     pub fn finish(mut self) -> Result<()> {
+        Self::check_execution()?;
         self.join()
     }
 }

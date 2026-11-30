@@ -608,6 +608,7 @@ impl PointWriter {
             PointFormat::Ply => WriterKind::Ply(Box::new(super::ply::PlyStreamWriter::new(open()?, template, options)?)),
             #[cfg(not(target_family = "wasm"))]
             PointFormat::E57 => {
+                super::e57::E57StreamWriter::check_execution()?;
                 // The dimensions checked before the file is created (and an existing one emptied).
                 super::e57::plan_e57(template, &options.dimensions)?;
                 let file = std::fs::OpenOptions::new()

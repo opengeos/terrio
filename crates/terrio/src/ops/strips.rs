@@ -95,17 +95,31 @@ pub(crate) struct StripWriter {
 enum Inner {
     /// Strips compressed and written on another thread, while the next are computed.
     #[cfg(not(target_family = "wasm"))]
-    Thread { tx: std::sync::mpsc::SyncSender<(RasterData, usize, Option<Vec<u8>>)>, handle: Option<std::thread::JoinHandle<ThreadOutput>> },
-    #[cfg(target_family = "wasm")]
+    Thread {
+        tx: std::sync::mpsc::SyncSender<(RasterData, usize, Option<Vec<u8>>)>,
+        handle: Option<std::thread::JoinHandle<ThreadOutput>>,
+    },
     Tiff(Tiff),
     /// The output gathered whole, written at the end.
-    Whole { ds: Box<RasterDataset>, options: Box<RasterWriteOptions>, done: usize },
+    Whole {
+        ds: Box<RasterDataset>,
+        options: Box<RasterWriteOptions>,
+        done: usize,
+    },
 }
 
 #[cfg(not(target_family = "wasm"))]
 struct ThreadOutput {
     result: Result<()>,
     warnings: Vec<String>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn check_threaded_writer() -> Result<()> {
+    if crate::par::Execution::active() {
+        return Err(Error::Unsupported("create the raster strip writer in a limited execution scope before using it there".into()));
+    }
+    Ok(())
 }
 
 /// Join before reporting worker diagnostics, including failed or abandoned writes.
@@ -146,7 +160,9 @@ impl StripWriter {
         if let Some(tiff) = Tiff::create(header, path, options, source_mask, nodata_pam.as_deref())? {
             let inner = {
                 #[cfg(not(target_family = "wasm"))]
-                {
+                if crate::par::Execution::active() {
+                    Inner::Tiff(tiff)
+                } else {
                     let mut w = tiff;
                     let (tx, rx) = std::sync::mpsc::sync_channel::<(RasterData, usize, Option<Vec<u8>>)>(1);
                     let handle = std::thread::spawn(move || {
@@ -193,13 +209,13 @@ impl StripWriter {
         match inner {
             #[cfg(not(target_family = "wasm"))]
             Inner::Thread { tx, handle } => {
+                check_threaded_writer()?;
                 if tx.send((data, rows, mask)).is_ok() {
                     return Ok(());
                 }
                 // The writer stopped on an error.
                 join_writer(handle.take()).and_then(|()| Err(Error::InvalidData("the GeoTIFF writer stopped".into())))
             }
-            #[cfg(target_family = "wasm")]
             Inner::Tiff(w) => w.write_rows(data, rows, mask),
             Inner::Whole { ds, done, options } => {
                 let (w, n) = (self.width, self.width * self.rows);
@@ -230,6 +246,10 @@ impl StripWriter {
 
     /// Finishes the file.
     pub fn finish(mut self) -> Result<()> {
+        #[cfg(not(target_family = "wasm"))]
+        if matches!(self.inner, Some(Inner::Thread { .. })) {
+            check_threaded_writer()?;
+        }
         let Some(inner) = self.inner.take() else { return Ok(()) };
         let result = match inner {
             #[cfg(not(target_family = "wasm"))]
@@ -237,7 +257,6 @@ impl StripWriter {
                 drop(tx);
                 join_writer(handle)
             }
-            #[cfg(target_family = "wasm")]
             Inner::Tiff(w) => w.finish(),
             Inner::Whole { ds, options, done } => {
                 if done != self.rows {
@@ -271,7 +290,6 @@ impl Drop for StripWriter {
                 drop(tx);
                 let _ = join_writer(handle);
             }
-            #[cfg(target_family = "wasm")]
             Inner::Tiff(w) => drop(w),
         }
         remove_incomplete_output(&self.path);
@@ -358,32 +376,31 @@ pub(crate) fn pipelined<R: Send>(
     mut read: impl FnMut(usize) -> Result<R> + Send,
     mut work: impl FnMut(usize, R) -> Result<()>,
 ) -> Result<()> {
-    #[cfg(target_family = "wasm")]
-    {
-        for i in 0..n {
-            work(i, read(i)?)?;
-        }
-        Ok(())
-    }
     #[cfg(not(target_family = "wasm"))]
-    std::thread::scope(|s| {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        s.spawn(move || {
-            for i in 0..n {
-                let r = read(i);
-                let failed = r.is_err();
-                // The receiver is gone when work failed.
-                if tx.send(r).is_err() || failed {
-                    return;
+    if !crate::par::Execution::active() {
+        return std::thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            s.spawn(move || {
+                for i in 0..n {
+                    let r = read(i);
+                    let failed = r.is_err();
+                    // The receiver is gone when work failed.
+                    if tx.send(r).is_err() || failed {
+                        return;
+                    }
                 }
+            });
+            for i in 0..n {
+                let r = rx.recv().map_err(|_| Error::InvalidData("the strip reader stopped".into()))??;
+                work(i, r)?;
             }
+            Ok(())
         });
-        for i in 0..n {
-            let r = rx.recv().map_err(|_| Error::InvalidData("the strip reader stopped".into()))??;
-            work(i, r)?;
-        }
-        Ok(())
-    })
+    }
+    for i in 0..n {
+        work(i, read(i)?)?;
+    }
+    Ok(())
 }
 
 /// How many strips [`read_ahead`] reads at once, ahead of the one worked on.
@@ -417,15 +434,9 @@ pub(crate) fn read_ahead_by<R: Send>(
     mut work: impl FnMut(usize, R) -> Result<()>,
 ) -> Result<()> {
     #[cfg(target_family = "wasm")]
-    {
-        let _ = ahead;
-        for i in 0..n {
-            work(i, read(i)?)?;
-        }
-        Ok(())
-    }
+    let _ = ahead;
     #[cfg(not(target_family = "wasm"))]
-    {
+    if !crate::par::Execution::active() {
         use std::collections::BTreeMap;
         use std::sync::{Condvar, Mutex};
         let ahead = ahead.max(1);
@@ -446,7 +457,7 @@ pub(crate) fn read_ahead_by<R: Send>(
                 self.1.notify_all();
             }
         }
-        std::thread::scope(|s| {
+        return std::thread::scope(|s| {
             let (tx, rx) = std::sync::mpsc::channel();
             for _ in 0..ahead.min(n) {
                 let tx = tx.clone();
@@ -493,8 +504,12 @@ pub(crate) fn read_ahead_by<R: Send>(
                 }
                 Ok(())
             })()
-        })
+        });
     }
+    for i in 0..n {
+        work(i, read(i)?)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

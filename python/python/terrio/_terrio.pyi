@@ -2,7 +2,7 @@
 
 import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import Any, Literal, Protocol, TypeAlias, TypedDict, final, overload
+from typing import Any, Literal, Protocol, TypeAlias, TypedDict, TypeVar, final, overload
 
 import numpy as np
 from numpy.typing import DTypeLike, NDArray
@@ -10,6 +10,10 @@ from numpy.typing import DTypeLike, NDArray
 # PyO3 sets `__all__` to the names added to the module.
 __all__ = [
     "PipelineResult",
+    "ThreadBudget",
+    "set_max_threads",
+    "with_serial_execution",
+    "with_thread_limit",
     "pipeline",
     "create_raster",
     "edit_raster",
@@ -2941,3 +2945,13 @@ def build_emit_quality_mask(
 ) -> NDArray[np.bool_]:
     """Build a boolean quality mask from an EMIT L2A mask cube."""
     ...
+
+_ThreadResult = TypeVar("_ThreadResult")
+
+def set_max_threads(threads: int) -> None: ...
+def with_thread_limit(threads: int, work: Callable[[], _ThreadResult]) -> _ThreadResult: ...
+def with_serial_execution(work: Callable[[], _ThreadResult]) -> _ThreadResult: ...
+@final
+class ThreadBudget:
+    def __init__(self, threads: int) -> None: ...
+    def run(self, work: Callable[[], _ThreadResult]) -> _ThreadResult: ...
