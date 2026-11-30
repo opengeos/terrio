@@ -2118,6 +2118,8 @@ PATHS["geojson"] = [
     "python/src/arrow.rs",
 ]
 PATHS["geojsonseq"] = PATHS["geojson"]
+# `wkt.rs` is also used by WKT-encoded Arrow geometry, memory and XLSX reads, but only the CSV
+# fixture carries WKT; the other formats' fixtures are WKB, so a WKT change selects CSV alone.
 PATHS["csv"] = ["crates/terrio/src/drivers/vector/csv.rs", "crates/terrio/src/drivers/vector/wkt.rs"] + PATHS["geojson"][1:]
 
 
