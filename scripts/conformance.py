@@ -12,6 +12,7 @@ Suites:
     summaries         ``terrio info`` and the pixels of every file vs GDAL (compare_with_gdal.py)
     subdatasets       netCDF groups and HDF5 datasets, one subdataset at a time (compare_with_gdal.py)
     histograms        ``terrio info --hist`` vs ``gdalinfo -hist`` (compare_hist_with_gdal.py)
+    vector-cursor     byte-bounded feature scans and named-layer rereads against OGR
     vector-roundtrip  vector files converted by terrio, read back by GDAL (compare_with_gdal.py)
     raster-roundtrip  raster drivers, GDAL writing and terrio reading and back (raster_roundtrip.py)
     windows           windowed and overview reads of GeoTIFFs, JPEG 2000 and raw-layout rasters
@@ -3502,6 +3503,29 @@ def suite_gpkg(ctx):
     return s
 
 
+def suite_vector_cursor(ctx):
+    suite = Suite("vector-cursor", "Declared vector feature cursors", "GDAL/OGR",
+                  "Real county and Natural Earth data. Field names and types, authority code, native IDs, "
+                  "values and ISO WKB checked on indexed/unindexed FlatGeobuf and GeoPackage.")
+    if missing_modules("osgeo"):
+        suite.skipped = "needs osgeo"
+        return suite
+    needed = ("UScounties.fgb", "countries.gpkg", "countries.geojson")
+    if missing := [name for name in needed if not os.path.isfile(os.path.join(ctx.data, name))]:
+        suite.skipped = "needs " + ", ".join(missing)
+        return suite
+    code, out, err = run(["cargo", "test", "--locked", "-p", "terrio", "--test", "vector_cursor_reference",
+                          "--", "--ignored", "--nocapture"], {"TERRIO_TEST_DATA": ctx.data, "GDAL_PYTHON": sys.executable})
+    for name, label in (("UScounties.fgb", "Indexed FlatGeobuf"), ("countries.gpkg", "GeoPackage"),
+                        ("unindexed.fgb", "Unindexed FlatGeobuf")):
+        matched = next((line for line in out.splitlines() if f"{name}:" in line and "matched OGR" in line), None)
+        detail = matched.rsplit(": ", 1)[-1] if matched else tail(err or out, 5)
+        suite.cases.append(Case("Feature cursors", label, IDENTICAL if matched else DIFFERS, detail))
+    if code and all(case.status == IDENTICAL for case in suite.cases):
+        suite.error = tail(err or out)
+    return suite
+
+
 def suite_vector_ranges(ctx):
     """Compare STAC vector asset ranges with GDAL on Natural Earth point data.
 
@@ -4727,6 +4751,7 @@ SUITES = OrderedDict(
         ("subdatasets", suite_subdatasets),
         ("histograms", suite_histograms),
         ("vector-roundtrip", suite_vector_roundtrip),
+        ("vector-cursor", suite_vector_cursor),
         ("pyogrio-buffers", suite_pyogrio_buffers),
         ("cad", suite_cad),
         ("cityjson", suite_cityjson),
