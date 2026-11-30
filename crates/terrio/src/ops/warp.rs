@@ -11514,7 +11514,7 @@ mod tests {
             options.progress = Some(ProgressCallback::from(move |fraction| {
                 sink.lock().unwrap().push(fraction);
                 if fraction >= stop {
-                    assert!(partial.is_file(), "cancellation must clean up an open output");
+                    assert!(partial.is_file(), "the streamed output must exist when cancelled, before cleanup");
                     return false;
                 }
                 true
