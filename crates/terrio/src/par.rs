@@ -690,10 +690,7 @@ fn pool_for(coarse: bool, pieces: usize, split: usize) -> Option<Pool> {
 pub(crate) fn threads() -> usize {
     #[cfg(not(target_family = "wasm"))]
     {
-        match Execution::capture().limit() {
-            Some(limit) => scoped::pool_size(limit),
-            None => native::pool().current_num_threads(),
-        }
+        Execution::capture().threads()
     }
     #[cfg(target_family = "wasm")]
     {
@@ -802,10 +799,7 @@ pub(crate) fn spawn(f: impl FnOnce() + Send + 'static) {
 fn map_range_on<const COARSE: bool, R: Send>(n: usize, f: impl Fn(usize) -> R + Sync + Send) -> Vec<R> {
     #[cfg(not(target_family = "wasm"))]
     if n >= 2 && Execution::active() {
-        return Execution::capture().run_pool(n, 2, |placement| match placement {
-            Some((worker, min_len)) => (0..n).into_par_iter().with_min_len(min_len).map(|i| worker.enter(|| f(i))).collect(),
-            None => (0..n).map(f).collect(),
-        });
+        return scoped::map_range(n, &f);
     }
     #[cfg(threads)]
     if let Some(p) = pool_for(COARSE, n, 2) {
@@ -824,15 +818,7 @@ pub(crate) fn map_init<T: Sync, S, R: Send>(
 ) -> Vec<R> {
     #[cfg(not(target_family = "wasm"))]
     if items.len() >= 4 && Execution::active() {
-        return Execution::capture().run_pool(items.len(), 4, |placement| match placement {
-            Some((worker, min_len)) => {
-                items.par_iter().with_min_len(min_len.max(2)).map_init(|| worker.enter(&init), |s, t| worker.enter(|| f(s, t))).collect()
-            }
-            None => {
-                let mut scratch = init();
-                items.iter().map(|item| f(&mut scratch, item)).collect()
-            }
-        });
+        return scoped::map_init(items, &init, &f);
     }
     #[cfg(threads)]
     if let Some(p) = pool_for(true, items.len(), 4) {
@@ -853,10 +839,7 @@ pub(crate) fn map_init<T: Sync, S, R: Send>(
 fn for_each_owned_on<const COARSE: bool, T: Send>(items: Vec<T>, f: impl Fn(usize, T) + Sync + Send) {
     #[cfg(not(target_family = "wasm"))]
     if items.len() >= 2 && Execution::active() {
-        return Execution::capture().run_pool(items.len(), 2, |placement| match placement {
-            Some((worker, min_len)) => items.into_par_iter().with_min_len(min_len).enumerate().for_each(|(i, t)| worker.enter(|| f(i, t))),
-            None => items.into_iter().enumerate().for_each(|(i, t)| f(i, t)),
-        });
+        return scoped::for_each_owned(items, &f);
     }
     #[cfg(threads)]
     if let Some(p) = pool_for(COARSE, items.len(), 2) {
@@ -877,12 +860,7 @@ fn chunks_mut_on<const COARSE: bool, T: Send>(data: &mut [T], size: usize, f: im
     let size = size.max(1);
     #[cfg(not(target_family = "wasm"))]
     if data.len() > size && Execution::active() {
-        return Execution::capture().run_pool(data.len().div_ceil(size), 2, |placement| match placement {
-            Some((worker, min_len)) => {
-                data.par_chunks_mut(size).with_min_len(min_len).enumerate().for_each(|(i, c)| worker.enter(|| f(i, c)))
-            }
-            None => data.chunks_mut(size).enumerate().for_each(|(i, c)| f(i, c)),
-        });
+        return scoped::chunks_mut(data, size, &f);
     }
     #[cfg(threads)]
     if let Some(p) = pool_for(COARSE, data.len().div_ceil(size), 2) {
@@ -1013,17 +991,7 @@ pub(crate) fn map_range_init_coarse<S, R: Send>(
 ) -> Vec<R> {
     #[cfg(not(target_family = "wasm"))]
     if n >= 2 && Execution::active() {
-        return Execution::capture().run_pool(n, 2, |placement| match placement {
-            Some((worker, min_len)) => (0..n)
-                .into_par_iter()
-                .with_min_len(min_len)
-                .map_init(|| worker.enter(&init), |scratch, i| worker.enter(|| f(scratch, i)))
-                .collect(),
-            None => {
-                let mut scratch = init();
-                (0..n).map(|i| f(&mut scratch, i)).collect()
-            }
-        });
+        return scoped::map_range_init(n, &init, &f);
     }
     #[cfg(threads)]
     if let Some(p) = pool_for(true, n, 2) {

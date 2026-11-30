@@ -1232,7 +1232,7 @@ impl<D: Read + Seek + Send + 'static> DecoderPool<D> {
     /// Keeps a decoder positioned on image `ifd` for a later read, unless the pool is full; the
     /// decoders of other rasters that no longer fit the budget are closed.
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
-    fn give_back(&self, ifd: usize, mut dec: tiff::decoder::Decoder<D>) {
+    fn give_back(&self, ifd: usize, mut dec: tiff::decoder::Decoder<D>, threads: usize) {
         let chunks = match dec.get_chunk_type() {
             tiff::decoder::ChunkType::Tile => dec.tile_count(),
             tiff::decoder::ChunkType::Strip => dec.strip_count(),
@@ -1253,7 +1253,7 @@ impl<D: Read + Seek + Send + 'static> DecoderPool<D> {
             }
         }
         // Closed here, once `keep` has let the lock go.
-        drop(self.spares.keep(self.id, ifd, cost, crate::par::threads(), Box::new(dec)));
+        drop(self.spares.keep(self.id, ifd, cost, threads, Box::new(dec)));
     }
 }
 
@@ -1442,9 +1442,9 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     place: &mut impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<usize> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let threads = crate::par::threads();
-    let Some(_running) = crate::par::count_scoped_workers() else { return Ok(0) };
     let execution = crate::par::Execution::capture();
+    let threads = execution.threads();
+    let Some(_running) = crate::par::count_scoped_workers() else { return Ok(0) };
     let scope_limit = execution.limit().map(|limit| limit.min(threads));
     let startup_limit = crate::par::explicit_thread_limit();
     let (want, minimum, worker_limit) = match scope_limit.or(startup_limit) {
@@ -1458,10 +1458,17 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
         }
         None => (threads, 2, decode_worker_limit(threads)),
     };
-    let Some(scoped_slots) = execution.reserve(chunks.len().min(want), minimum) else { return Ok(0) };
+    let want = chunks.len().min(want);
+    let scoped_slots = if scope_limit.is_some() {
+        let Some(slots) = execution.reserve(want, minimum) else { return Ok(0) };
+        Some(slots)
+    } else {
+        None
+    };
     // A read that cannot reserve workers stays serial for its entire window. Waiting for space
     // would increase latency for a small read concurrent with a larger one.
-    let Some(reserved) = DecodeWorkers::reserve_from(&DECODE_WORKERS, scoped_slots.count, worker_limit, minimum) else { return Ok(0) };
+    let want = scoped_slots.as_ref().map_or(want, |slots| slots.count);
+    let Some(reserved) = DecodeWorkers::reserve_from(&DECODE_WORKERS, want, worker_limit, minimum) else { return Ok(0) };
     let workers = reserved.0;
     // The next chunk to decode, and whether to stop.
     let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
@@ -1521,10 +1528,15 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
                 }
                 // A decoder that failed is not kept: its state is not known.
                 if let (Some(p), false) = (pool, failed) {
-                    p.give_back(ifd, d);
+                    p.give_back(ifd, d, threads);
                 }
             };
-            let _ = std::thread::Builder::new().spawn_scoped(scope, move || execution.enter(work));
+            let builder = std::thread::Builder::new();
+            let _ = if scope_limit.is_some() {
+                builder.spawn_scoped(scope, move || execution.enter(work))
+            } else {
+                builder.spawn_scoped(scope, work)
+            };
         }
         drop(tx);
         let mut result = Ok(());
@@ -2966,23 +2978,23 @@ mod tests {
 
         let spares: &'static SpareDecoders = Box::leak(Box::new(SpareDecoders::new(1 << 20)));
         let pool = DecoderPool::<Bytes>::sharing(spares);
-        pool.give_back(0, decoder(&stripped));
+        pool.give_back(0, decoder(&stripped), crate::par::threads());
         assert_eq!(spares.bytes(), SPARE_DECODER_OVERHEAD + 16 * 7);
         let (at, mut taken) = pool.take(0).unwrap();
         assert_eq!((at, taken.dimensions().unwrap(), spares.bytes()), (0, (10, 25), 0));
         // One decoder a pool at a time: a pool keeps no more than one per thread.
-        pool.give_back(1, decoder(&tiled));
+        pool.give_back(1, decoder(&tiled), crate::par::threads());
         assert_eq!(spares.bytes(), SPARE_DECODER_OVERHEAD + 16 * 36);
         let other = DecoderPool::<Bytes>::sharing(spares);
         assert!(other.take(1).is_none());
-        other.give_back(0, taken);
+        other.give_back(0, taken, crate::par::threads());
         assert_eq!((pool.len(), other.len()), (1, 1));
         assert_eq!(spares.bytes(), 2 * SPARE_DECODER_OVERHEAD + 16 * (36 + 7));
         drop(other);
         assert_eq!(spares.bytes(), SPARE_DECODER_OVERHEAD + 16 * 36);
         let (at, mut taken) = pool.take(0).unwrap();
         assert_eq!((at, taken.dimensions().unwrap()), (1, (96, 96)));
-        pool.give_back(1, taken);
+        pool.give_back(1, taken, crate::par::threads());
         drop(pool);
         assert_eq!(spares.bytes(), 0);
     }
@@ -3106,7 +3118,7 @@ mod tests {
         assert!(decoder.strip_count().is_err());
         let spares = Box::leak(Box::new(SpareDecoders::new(1 << 20)));
         let pool = DecoderPool::sharing(spares);
-        pool.give_back(0, decoder);
+        pool.give_back(0, decoder, crate::par::threads());
         assert_eq!(pool.len(), 0);
         assert_eq!(spares.bytes(), 0);
     }
@@ -3182,7 +3194,7 @@ mod tests {
             let decoder = tiff::decoder::Decoder::new(Observed { bytes: std::io::Cursor::new(data), read: read.clone() }).unwrap();
             let before = read.load(Relaxed);
             let pool = DecoderPool::sharing(spares);
-            pool.give_back(0, decoder);
+            pool.give_back(0, decoder, crate::par::threads());
             assert_eq!(read.load(Relaxed), before, "accounting must not reread the JPEG tables");
             pools.push(pool);
             let retained_tables = if compression == 7 { tables.len() as u64 } else { 0 };

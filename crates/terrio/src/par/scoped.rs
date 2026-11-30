@@ -3,6 +3,7 @@
 
 use super::{Enter, Pool, native};
 use crate::{Error, Result};
+use rayon::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -205,6 +206,14 @@ impl Execution {
         self.0.as_ref().map(|scope| scope.limit.min(native::explicit_thread_limit().unwrap_or(usize::MAX)))
     }
 
+    /// Resolves the pool size under this context. Uses the ordinary pool policy without a scope.
+    pub(crate) fn threads(&self) -> usize {
+        match self.limit() {
+            Some(limit) => pool_size(limit),
+            None => native::pool().current_num_threads(),
+        }
+    }
+
     pub(crate) fn available(&self) -> Option<usize> {
         self.0.as_ref().map(|scope| {
             if scope.pinned {
@@ -270,12 +279,75 @@ fn pool_for_scope() -> Option<&'static rayon::ThreadPool> {
 }
 
 #[cold]
-pub(super) fn pool_size(limit: usize) -> usize {
+fn pool_size(limit: usize) -> usize {
     if limit == 1 {
         return 1;
     }
     let pool = native::started().or_else(|| super::try_without_stealing(pool_for_scope).ok().flatten());
     pool.map_or(1, |pool| limit.min(pool.current_num_threads()))
+}
+
+// The scoped variants are monomorphized by their item/result types, not by each operation's
+// closure type. Keep the unscoped iterator bodies and their inlining independent of these paths.
+#[cold]
+#[inline(never)]
+pub(super) fn map_range<R: Send>(n: usize, f: &(dyn Fn(usize) -> R + Sync)) -> Vec<R> {
+    Execution::capture().run_pool(n, 2, |placement| match placement {
+        Some((worker, min_len)) => (0..n).into_par_iter().with_min_len(min_len).map(|i| worker.enter(|| f(i))).collect(),
+        None => (0..n).map(f).collect(),
+    })
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn map_init<T: Sync, S, R: Send>(items: &[T], init: &(dyn Fn() -> S + Sync), f: &(dyn Fn(&mut S, &T) -> R + Sync)) -> Vec<R> {
+    Execution::capture().run_pool(items.len(), 4, |placement| match placement {
+        Some((worker, min_len)) => {
+            items.par_iter().with_min_len(min_len.max(2)).map_init(|| worker.enter(init), |s, item| worker.enter(|| f(s, item))).collect()
+        }
+        None => {
+            let mut scratch = init();
+            items.iter().map(|item| f(&mut scratch, item)).collect()
+        }
+    })
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn for_each_owned<T: Send>(items: Vec<T>, f: &(dyn Fn(usize, T) + Sync)) {
+    Execution::capture().run_pool(items.len(), 2, |placement| match placement {
+        Some((worker, min_len)) => {
+            items.into_par_iter().with_min_len(min_len).enumerate().for_each(|(i, item)| worker.enter(|| f(i, item)))
+        }
+        None => items.into_iter().enumerate().for_each(|(i, item)| f(i, item)),
+    });
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn chunks_mut<T: Send>(data: &mut [T], size: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) {
+    Execution::capture().run_pool(data.len().div_ceil(size), 2, |placement| match placement {
+        Some((worker, min_len)) => {
+            data.par_chunks_mut(size).with_min_len(min_len).enumerate().for_each(|(i, chunk)| worker.enter(|| f(i, chunk)))
+        }
+        None => data.chunks_mut(size).enumerate().for_each(|(i, chunk)| f(i, chunk)),
+    });
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn map_range_init<S, R: Send>(n: usize, init: &(dyn Fn() -> S + Sync), f: &(dyn Fn(&mut S, usize) -> R + Sync)) -> Vec<R> {
+    Execution::capture().run_pool(n, 2, |placement| match placement {
+        Some((worker, min_len)) => (0..n)
+            .into_par_iter()
+            .with_min_len(min_len)
+            .map_init(|| worker.enter(init), |scratch, i| worker.enter(|| f(scratch, i)))
+            .collect(),
+        None => {
+            let mut scratch = init();
+            (0..n).map(|i| f(&mut scratch, i)).collect()
+        }
+    })
 }
 
 pub(crate) struct WorkerSlots<'a> {
