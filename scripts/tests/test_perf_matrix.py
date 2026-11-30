@@ -2195,6 +2195,10 @@ def test_vector_ops_features_match_gdal_by_id():
         c = compare(wrong, 0.05)
         assert (c["differing"], c["beyond_tol"]) == (1, 1), (wrong, c)
     assert compare([(1, "POLYGON ((1 0, 5 0, 5 4, 1 4, 1 0))"), rows[1]], 1.0)["max_diff"] == pytest.approx(0.5)
+    # Points are compared by their vertex: a moved point differs at a positive tolerance.
+    point = ref([(3, "POINT (1 2)")])
+    assert compare([(3, "POINT (1 2)")], 0.05, against=point)["differing"] == 0
+    assert compare([(3, "POINT (1 3)")], 0.05, against=point)["beyond_tol"] == 1
     # A missing id, no id field, or another CRS puts every feature beyond the tolerance.
     c = compare(rows[:1])
     assert c["mismatch"] == "1 ids in one only" and c["beyond_tol"] == 2
