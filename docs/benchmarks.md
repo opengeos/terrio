@@ -521,6 +521,32 @@ touched a few zones with a vertex on a pixel edge count one pixel more than GDAL
 are therefore labeled `DIFFER`, with the count of values beyond the tolerance, and are not
 ranked.
 
+The `vector-ops` format times vector operations on the FlatGeobuf fixtures without a spatial
+index, from the path to the features in memory:
+
+| Format | Operation | terrio | GDAL | Tolerance |
+|---|---|---|---|---|
+| `vector-ops` | `reproject`: 400,000 polygons to EPSG:4326 | `Layer.to_crs` | `gdal.VectorTranslate(dstSRS=...)` | 0 |
+| `vector-ops` | `simplify`: 400,000 polygons, 10 m, topology-preserving | `terrio.simplify` | `gdal.VectorTranslate(simplifyTolerance=...)` | 0 |
+| `vector-ops` | `clip`: 400,000 lines to the middle half of the extent on each axis | `terrio.clip_vector` | `gdal vector clip` (`gdal.Run`) | vertices 1e-9, relative |
+| `vector-ops` | `buffer`: 400,000 lines, 5 m, 8 segments a quadrant | `terrio.buffer` | `gdal vector buffer` (`gdal.Run`) | symmetric difference 5e-4, relative |
+
+The synthetic polygons self-intersect, which terrio's clip and buffer refuse as invalid input,
+so those two run on the lines. Outputs are compared by the sources' `id`: a clip splits a line
+that leaves and re-enters the box into parts, one feature each in a single-type layer, so each
+`id`'s geometries are compared as their single parts, each normalized by GEOS (ring starts and
+orientation), in any order. An `id` whose parts have the same WKB as GDAL's is identical.
+Otherwise polygons differ by the area of their symmetric difference over the larger area, within
+the buffer's 5e-4 of `scripts/compare_topology_with_gdal.py`, and lines part by part by the largest
+difference of their vertices over the largest coordinate (a different part or vertex count differs
+beyond any tolerance). With a tolerance of 0, any difference is beyond it. Attributes other than `id` are not compared. A missing `id`, no `id` field or another
+CRS makes the case `DIFFER`. `/perf-matrix` with no format leaves `vector-ops` out (a buffer
+sample and its comparison take about a minute): request it by name.
+
+`clip` differs from GDAL in a known way: a line inside the box that crosses itself is split at the
+crossing by GDAL (GEOS's intersection nodes it) and kept whole by terrio, with the same length.
+105 clipped `id`s (of 105,480 features) are such lines, so the case is labeled `DIFFER` and not ranked.
+
 ### Real data
 
 The `geotiff-real` and `geoparquet-real` formats read public files, and COGs GDAL makes from one
@@ -564,6 +590,7 @@ python scripts/perf_matrix.py run --format warp              # operations, on th
 python scripts/perf_matrix.py run --format terrain --access slope slope_t1
 python scripts/perf_matrix.py fixtures --format vectorize    # the GeoTIFF fixtures and the class map
 python scripts/perf_matrix.py run --format vectorize --access contour
+python scripts/perf_matrix.py run --format vector-ops --access clip   # the FlatGeobuf fixtures
 
 python scripts/perf_matrix.py fixtures --format rasterize    # the FlatGeobuf fixtures
 python scripts/perf_matrix.py run --format rasterize
@@ -613,11 +640,11 @@ reads keep `ALL_CPUS`.
 On a pull request, a maintainer's comment `/perf-matrix` runs the matrix on a GitHub runner
 (`.github/workflows/perf-matrix.yml`): the pull request's terrio, its base branch's and GDAL
 3.13.3, with the base branch's harness, and posts the report. With no arguments it runs every
-format but `geoparquet-write`, `geotiff-real` and `geoparquet-real` with one sample per tool;
+format but `geoparquet-write`, `vector-ops`, `geotiff-real` and `geoparquet-real` with one sample per tool;
 `/perf-matrix geoparquet --only geoarrow` runs one format with the options of `run`; options
 alone (`/perf-matrix --samples 5`) run the read formats except the real-data ones;
-`/perf-matrix warp`, `/perf-matrix terrain`, `/perf-matrix rasterize`, `/perf-matrix zonal` and
-`/perf-matrix vectorize` time the operations.
+`/perf-matrix warp`, `/perf-matrix terrain`, `/perf-matrix rasterize`, `/perf-matrix zonal`,
+`/perf-matrix vectorize` and `/perf-matrix vector-ops` time the operations.
 Runner timings vary more than a quiet desktop's, but each comparison is made within one run on
 one runner. The Actions tab runs the same workflow for a pull request
 number. Each format runs in its own job, in parallel.
