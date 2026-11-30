@@ -3986,7 +3986,19 @@ class GeoPackageTiles(GeoTiff):
         "rgb_lossless.webp": ("WEBP", ["LOSSLESS=TRUE"], "WebP lossless"),
         "rgb.webp": ("WEBP", [], "WebP q75"),
     }
-    EXT = ""  # in the fixture's name; the warm-up file has the fixture's extension
+    EXT = ""  # in the fixture's name: the fixtures are of three file types
+
+    @staticmethod
+    def warmup_ext(src: str) -> str:
+        """The extension of the warm-up file read before a fixture.
+
+        Args:
+            src: The fixture's path or URL.
+
+        Returns:
+            The fixture's own extension, so the warm-up initializes the same reader.
+        """
+        return Path(src).suffix
     SIZE = 4096
 
     @staticmethod
@@ -4082,8 +4094,9 @@ class GeoPackageTiles(GeoTiff):
         wins = {"window": windows(size, 1), "windows16": windows(size, 16), "threads4": windows(size, 16)}.get(access, [(0, 0, size, size)])
         seen = set()
         for x, y, w, h in wins:
-            x, y, w, h = int(x / f), int(y / f), math.ceil(w / f), math.ceil(h / f)
-            seen |= {(c, r) for r in range(y // th, (y + h - 1) // th + 1) for c in range(x // tw, (x + w - 1) // tw + 1)}
+            # the level pixels the window covers: [x0, x1) by [y0, y1)
+            x0, y0, x1, y1 = math.floor(x / f), math.floor(y / f), math.ceil((x + w) / f), math.ceil((y + h) / f)
+            seen |= {(c, r) for r in range(y0 // th, (y1 - 1) // th + 1) for c in range(x0 // tw, (x1 - 1) // tw + 1)}
         return {**m, "need_bytes": sum(blobs.get(t, 0) for t in seen)}
 
 
@@ -4095,7 +4108,7 @@ PATHS["geopackage-tiles"] = [
     "crates/terrio/src/drivers/vector/gpkg_read.rs",  # the tables of a GeoPackage
     "crates/terrio/src/drivers/mod.rs",  # the reads' dispatch
     "crates/terrio/src/drivers/common.rs",  # the raster and CRS a GeoPackage read builds
-    "crates/terrio/src/drivers/nodata.rs",  # PAM sidecars
+    "crates/terrio/src/drivers/nodata.rs",  # `apply_pam`: every read looks for a sidecar, though none is written
     "crates/terrio/src/drivers/png.rs",
     "crates/terrio/src/drivers/webp*",
     "crates/terrio/src/jpeg.rs",
@@ -4422,7 +4435,9 @@ def worker(spec: dict) -> dict:
     open_, items, check, (warm_open, warm_read) = fmt.reader(tool, "threads4" if n_threads else access, spec["meta"])
     # A process's first open and read pays one-time costs (library initialization, thread pools):
     # measured on a tiny file apart from the case, as `init`.
-    warm_read(warm_open(src.rsplit("/", 1)[0] + "/_warmup" + (fmt.EXT or Path(src).suffix)))  # a mixed format: the fixture's extension
+    # The warm-up file has the format's extension, or for a format of several file types, the fixture's.
+    ext = fmt.warmup_ext(src) if hasattr(fmt, "warmup_ext") else fmt.EXT
+    warm_read(warm_open(src.rsplit("/", 1)[0] + "/_warmup" + ext))
     # A cold read: the fixture leaves the page cache after the warm-up, so the read starts from storage.
     te = time.perf_counter()  # the eviction is neither `init` nor the read
     cold = {**evict(Path(src)), "disk_bytes": -_proc_io()["read_bytes"]} if spec.get("cold") else {}
