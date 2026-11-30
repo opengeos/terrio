@@ -2644,6 +2644,7 @@ PATHS["geopackage-write"] = [
     "crates/terrio/src/drivers/vector/sqlite*",
     "crates/terrio/src/drivers/vector/profile.rs",
     "crates/terrio/src/drivers/vector/datetime.rs",  # `last_change`
+    "crates/terrio/src/drivers/vector/mod.rs",  # helpers the writer calls (`output_wkt`, `trusted_epsg`)
     "crates/terrio/src/dataset.rs",  # the GeoPackage writer's dispatch
     "python/src/ops.rs",
     "python/src/vector.rs",
