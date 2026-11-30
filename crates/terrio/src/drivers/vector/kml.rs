@@ -179,18 +179,17 @@ fn kmz_styled<R: std::io::Read + std::io::Seek>(reader: R, default_name: &str) -
     // it. Its first link supplies the default name; document and folder names are kept.
     // The main document is not read again.
     let mut linked = std::collections::HashSet::from([main.as_str()]);
-    let mut documents: Vec<(String, Element, String)> = Vec::new();
+    let mut documents = Vec::new();
     for link in links {
         let Some(href) = link.child("Link").or_else(|| link.child("Url")).and_then(|l| l.child_text("href")) else { continue };
         let href = href.trim_start_matches("./");
         if !archived.contains(href) || !linked.insert(href) {
             continue;
         }
-        let name = link.child_text("name").map_or_else(|| stem(href), str::to_string);
         documents.push((
             href.to_string(),
             xml::parse_document(&read_document(&mut zip, href, &mut documents_budget)?, "kml", "KML")?,
-            name,
+            link,
         ));
     }
     // The documents styles live in, as far as links from one to the next go. Each is read once here
@@ -228,9 +227,10 @@ fn kmz_styled<R: std::io::Read + std::io::Seek>(reader: R, default_name: &str) -
     }
     let index = kml_style::index_members(&members);
     let mut dataset = LayerBuilder::default();
-    let mut layers = layers_of(&root, &main, &index, default_name, false, &mut dataset);
-    for (member, document, name) in &documents {
-        layers.extend(layers_of(document, member, &index, name, true, &mut dataset));
+    let mut layers = layers_of(&root, &main, &index, default_name, None, &mut dataset);
+    for (member, document, link) in &documents {
+        let name = link.child_text("name").map_or_else(|| stem(member), str::to_string);
+        layers.extend(layers_of(document, member, &index, &name, Some(link), &mut dataset));
     }
     Ok((layers, dataset.styles))
 }
@@ -258,7 +258,7 @@ pub fn parse(text: &str, default_name: &str) -> Result<Vec<Layer>> {
 pub fn parse_styled(text: &str, default_name: &str) -> Result<Styled> {
     let root = xml::parse_document(text, "kml", "KML")?;
     let mut dataset = LayerBuilder::default();
-    let layers = layers_of(&root, "", &kml_style::MemberIndex::new(), default_name, false, &mut dataset);
+    let layers = layers_of(&root, "", &kml_style::MemberIndex::new(), default_name, None, &mut dataset);
     Ok((layers, dataset.styles))
 }
 
@@ -278,14 +278,14 @@ struct LayerContainer<'a> {
 }
 
 /// The layers of a document, adding its styles to the dataset. `member` is its name in a KMZ archive
-/// holding the documents `members`. With `root_layer`, the root container is a layer even without
+/// holding the documents `members`. With a network link, the root container is a layer even without
 /// placemarks of its own (a layer document linked from a KMZ's `doc.kml`).
 fn layers_of(
     root: &Element,
     member: &str,
     members: &kml_style::MemberIndex<'_>,
     default_name: &str,
-    root_layer: bool,
+    link: Option<&Element>,
     dataset: &mut LayerBuilder,
 ) -> Vec<Layer> {
     // The schemas, anywhere in the document, by id and by name.
@@ -294,15 +294,14 @@ fn layers_of(
 
     let mut containers = Vec::new();
     let top = root.children.iter().find(|c| is_container(c));
+    // LIBKML uses the link name for linked roots. An explicit empty name gives the prefix ".".
+    let id_name = link.or(top).and_then(|e| e.child("name")).map_or(default_name, |name| name.text.trim());
     match top {
         Some(top) => {
             let direct: Vec<&Element> = top.children.iter().filter(|c| is_feature(c)).collect();
-            if !direct.is_empty() || root_layer {
+            if !direct.is_empty() || link.is_some() {
                 let name = top.child_text("name").unwrap_or(default_name).to_string();
-                // LIBKML names a linked root after its NetworkLink, independently of the
-                // document name Terrio displays. The caller supplies the member stem for an unnamed link.
-                let id_name = if root_layer { default_name.to_string() } else { name.clone() };
-                containers.push(LayerContainer { name, id_name, features: direct, element: top });
+                containers.push(LayerContainer { name, id_name: id_name.to_string(), features: direct, element: top });
             }
             collect_containers(top, &mut containers);
         }
@@ -310,7 +309,7 @@ fn layers_of(
             let direct: Vec<&Element> = root.children.iter().filter(|c| is_feature(c)).collect();
             containers.push(LayerContainer {
                 name: default_name.to_string(),
-                id_name: default_name.to_string(),
+                id_name: id_name.to_string(),
                 features: direct,
                 element: root,
             });
@@ -373,8 +372,7 @@ fn collect_containers<'a>(e: &'a Element, out: &mut Vec<LayerContainer<'a>>) {
     });
     for (index, c) in features.enumerate().filter(|(_, c)| is_container(c)) {
         let features = c.children.iter().filter(|f| is_feature(f)).collect();
-        let id_name =
-            c.child_text("name").map_or_else(|| format!("Layer{index}"), |name| name.trim_matches([' ', '\n', '\r', '\t']).to_string());
+        let id_name = c.child("name").map_or_else(|| format!("Layer{index}"), |name| name.text.trim().to_string());
         out.push(LayerContainer { name: c.child_text("name").unwrap_or(&c.name).to_string(), id_name, features, element: c });
         collect_containers(c, out);
     }
@@ -1126,10 +1124,24 @@ mod tests {
         assert_eq!(ids, [vec![9, 10, 11], vec![12, 13], vec![20, 21]]);
     }
 
+    /// GDAL 3.12 LIBKML keeps an explicit empty layer name as the placemark ID prefix.
+    #[test]
+    fn empty_names_keep_the_empty_placemark_id_prefix() {
+        for (open, close, display, fallback) in [("", "", "file", "file"), ("<Folder>", "</Folder>", "Folder", "Layer0")] {
+            let text = format!(
+                r#"<kml><Document>{open}<name></name><Placemark id="{fallback}.9"/><Placemark/>
+                <Placemark id=".17"/><Placemark/>{close}</Document></kml>"#
+            );
+            let layers = parse(&text, "file").unwrap();
+            assert_eq!(layers[0].name, display);
+            assert_eq!(layers[0].features.iter().map(|feature| feature.fid).collect::<Vec<_>>(), [1, 2, 17, 18]);
+        }
+    }
+
     /// GDAL 3.12 LIBKML takes a linked root's ID prefix from its link, keeping nested layers separate.
     #[test]
     fn linked_root_fids_use_link_names_and_member_stems() {
-        for (link_name, prefix) in [("<name>roads</name>", "roads"), ("", "a")] {
+        for (link_name, prefix) in [("<name>roads</name>", "roads"), ("", "a"), ("<name></name>", "")] {
             let main =
                 format!("<kml><Document><NetworkLink>{link_name}<Link><href>layers/a.kml</href></Link></NetworkLink></Document></kml>");
             let document = format!(
