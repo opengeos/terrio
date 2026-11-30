@@ -19,7 +19,7 @@ use terrio::ops::polygonize::PolygonizeOptions;
 use terrio::ops::rasterize::{Grid, MergeAlg, RasterizeOptions};
 use terrio::ops::translate::{Scale, Size, TranslateOptions};
 use terrio::ops::vector_filter::{GeometryConversion, VectorTranslateOptions, WriteMode};
-use terrio::ops::warp::{Cutline, Nodata, RegionWarp, WarpOptions, window as warp_window};
+use terrio::ops::warp::{Cutline, Nodata, ProgressCallback, RegionWarp, WarpOptions, window as warp_window};
 use terrio::{DataType, Dataset, RasterDataset, VectorOpenOptions, VectorWriteOptions, Window, WindowOptions};
 use wbraster::raster::RasterData;
 
@@ -1459,6 +1459,36 @@ fn translate(
     finish_raster(py, out, dst, format, compress, tile_size, bigtiff, options)
 }
 
+// The warp runs with the GIL released. Reattach only to invoke the callback, and
+// retain its exception until the core has unwound the cancelled operation.
+#[derive(Default)]
+struct WarpCallbackError(std::sync::Arc<std::sync::Mutex<Option<PyErr>>>);
+
+impl WarpCallbackError {
+    fn callback(&self, progress: Py<PyAny>) -> ProgressCallback {
+        let raised = self.0.clone();
+        ProgressCallback::from(move |fraction| {
+            Python::attach(|py| {
+                let result = progress.call1(py, (fraction,)).and_then(|value| {
+                    let value = value.into_bound(py);
+                    Ok(value.is_none() || value.is_truthy()?)
+                });
+                result.unwrap_or_else(|err| {
+                    *raised.lock().unwrap() = Some(err);
+                    false
+                })
+            })
+        })
+    }
+
+    fn restore<T>(&self, result: PyResult<T>) -> PyResult<T> {
+        match self.0.lock().unwrap().take() {
+            Some(err) => Err(err),
+            None => result,
+        }
+    }
+}
+
 /// Reprojects, resamples, crops or mosaics rasters, like `terrio warp` (GDAL's `gdalwarp`).
 ///
 /// Args:
@@ -1522,6 +1552,11 @@ fn translate(
 ///         grid, in any type), as GDAL warps without `INIT_DEST`: pixels no valid source pixel
 ///         reaches keep them. By default the output starts at its nodata value, else 0.
 ///     options: Format-specific creation options, as with `Raster.write(options=...)`.
+///     progress: Called synchronously with a nondecreasing fraction in [0, 1], at the
+///         start, between output chunks or whole sources, and before publication at 1.
+///         VRT creation reports only the start and end of planning. None or a truthy
+///         return continues. A falsy return other than None raises CancelledError.
+///         Callback exceptions propagate. The callback is used only during this call.
 ///
 /// Returns:
 ///     Raster: The result, in memory.
@@ -1530,7 +1565,7 @@ fn translate(
     src, dst=None, *, s_srs=None, t_srs=None, tr=None, te=None, te_srs=None, ts=None, dst_transform=None, tap=false,
     resampling="near", overview=None, srcnodata=None, dstnodata=None, ot=None, cutline=None, crop_to_cutline=false, et=0.125,
     format=None, compress=None, tile_size=None, bigtiff=false, options=None, gcps=None, order=0, gcp_method="auto",
-    rpc=None, to=None, wo=None, geoloc=false, geolocation=None, kernel_version=None, grid_invariant=None, init=None, _sum_scale=1.0, periodic_longitude=None
+    rpc=None, to=None, wo=None, geoloc=false, geolocation=None, kernel_version=None, grid_invariant=None, init=None, _sum_scale=1.0, periodic_longitude=None, progress=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn warp(
@@ -1571,6 +1606,7 @@ fn warp(
     init: Option<&Bound<'_, PyAny>>,
     _sum_scale: f64,
     periodic_longitude: Option<bool>,
+    progress: Option<Py<PyAny>>,
 ) -> PyResult<PyRaster> {
     let creation_options = options;
     let virtual_output = dst.is_some_and(|path| {
@@ -1599,7 +1635,9 @@ fn warp(
     // Default options warn about an unknown TERRIO_WARP_GRID or TERRIO_GDAL_COMPAT. Drop warnings
     // left by earlier calls, then issue those now: the `with_warnings` calls below would drop them.
     let _ = terrio::warnings::take();
+    let callback_error = WarpCallbackError::default();
     let mut o = WarpOptions {
+        progress: progress.map(|callback| callback_error.callback(callback)),
         src_srs: srs(s_srs)?,
         dst_srs: srs(t_srs)?,
         resolution: tr,
@@ -1651,10 +1689,10 @@ fn warp(
         }
         let initial = input_raster(py, init)?;
         let sources = input_rasters(py, src)?;
-        let out = crate::with_warnings(py, || {
+        let out = callback_error.restore(crate::with_warnings(py, || {
             let refs: Vec<&RasterDataset> = sources.iter().map(|(_, ds)| &**ds).collect();
             terrio::ops::warp::warp_onto(&refs, &o, &initial.raster.data)
-        })?;
+        }))?;
         return finish_raster(py, out, dst, format, compress, tile_size, bigtiff, creation_options);
     }
     enum Input {
@@ -1748,7 +1786,7 @@ fn warp(
             _ => return Err(invalid("serialized warped VRT output needs a single source path")),
         };
         let options = crate::raster::write_options_with_creation(format, compress, tile_size, bigtiff, creation_options)?;
-        crate::with_warnings(py, || terrio::ops::warp::warp_to_path(&[source], &o, path, &options))?;
+        callback_error.restore(crate::with_warnings(py, || terrio::ops::warp::warp_to_path(&[source], &o, path, &options)))?;
         return Ok(PyRaster { inner: py.detach_result(|| terrio::open_raster_lazy(path)).py()? });
     }
     let first_path = match &args[0] {
@@ -1802,7 +1840,7 @@ fn warp(
         };
         o.geolocation = Some(terrio::ops::geolocation::GeolocationTransformer::new(&metadata, &xs[0].1, &ys[0].1, width, height).py()?);
     }
-    let out = crate::with_warnings(py, || {
+    let out = callback_error.restore(crate::with_warnings(py, || {
         let prepared = if let Some(path) = first_path.as_deref() {
             let header = terrio::ops::warp::WarpSource::info(&mut inputs[0])?.raster;
             terrio::ops::warp::with_file_gcps(&o, path, &header)?
@@ -1811,7 +1849,7 @@ fn warp(
         };
         let mut refs = inputs.iter_mut().map(|r| r as &mut dyn terrio::ops::warp::WarpSource).collect::<Vec<_>>();
         terrio::ops::warp::warp_sources(&mut refs, &prepared)
-    })?;
+    }))?;
     finish_raster(py, out, dst, format, compress, tile_size, bigtiff, creation_options)
 }
 

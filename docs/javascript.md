@@ -324,6 +324,21 @@ resolution its `overview` option selects where the reader exposes overviews, as 
 `gdal_translate -ovr`: `"AUTO"` (the default), `"AUTO-n"`, `"NONE"` or a level from 0. Rasters in
 memory, and formats read whole (ASCII grids, for instance), are translated at full resolution.
 
+### Warp progress and cancellation
+
+`warp(src, { progress })` invokes the callback synchronously during the call
+with a nondecreasing fraction from 0 to 1. Reports arrive at the start and
+after each output chunk or whole source, reaching 1 before returning the
+dataset. Return `false` to cancel, including at 1. Cancellation throws an
+`Error`, and anything thrown by the callback propagates unchanged.
+
+```javascript
+const warped = terrio.warp(source, {
+  tSrs: "EPSG:4326",
+  progress: (fraction) => console.log(`${Math.round(fraction * 100)}%`),
+});
+```
+
 ### Raster management
 
 `createRaster(like, options)` returns a raster Dataset. Options include size,

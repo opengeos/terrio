@@ -513,6 +513,25 @@ kept by `clean_collar`) needs `dst`, which holds it, and the returned `Raster` i
 [clean-collar](cli.md#clean-collar-and-nearblack) and [enhance](cli.md#enhance) for the
 options, GDAL's arithmetic and the known differences.
 
+### Warp progress and cancellation
+
+Pass `progress` to `terrio.warp` to receive a nondecreasing fraction from 0 to 1.
+Reports arrive at the start, after output chunks for windowed warps or after
+sources for whole-raster warps, and reach 1 before publication. Writing a
+warped VRT reports 0 and 1 around planning. The callback runs synchronously
+during the call. Returning `None` or a truthy value continues, and any other
+falsy value raises `terrio.errors.CancelledError`. Exceptions from the
+callback propagate to the caller. Cancellation, including at 1, leaves the
+destination untouched because Python writes it after the warp or VRT plan
+completes.
+
+```python
+def report(fraction):
+    print(f"{fraction:.0%}")
+
+terrio.warp("dem.tif", "dem_4326.tif", t_srs="EPSG:4326", progress=report)
+```
+
 ### Warp source overviews
 
 ```python

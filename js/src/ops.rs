@@ -10,6 +10,7 @@
 use crate::pixel::NodataValue;
 use crate::{Dataset, Inner, OverviewArg, js_err, parse_options};
 use serde::Deserialize;
+use std::cell::RefCell;
 use terrio::crs::SpatialRef;
 use terrio::formats::VectorDriver;
 use terrio::ops::Resampling;
@@ -23,7 +24,7 @@ use terrio::ops::rasterize::{Grid, MergeAlg, RasterizeOptions};
 use terrio::ops::sieve::{SieveMask, SieveOptions};
 use terrio::ops::translate::{Scale, Size, TranslateOptions};
 use terrio::ops::vector_filter::VectorTranslateOptions;
-use terrio::ops::warp::{Cutline, Nodata, WarpOptions};
+use terrio::ops::warp::{Cutline, Nodata, ProgressCallback, WarpOptions};
 use terrio::{Layer, RasterDataset};
 use wasm_bindgen::prelude::*;
 
@@ -278,6 +279,49 @@ struct WarpArgs {
     wm: Option<f64>,
 }
 
+// Warp reports progress on the calling thread, even when the kernels use workers.
+// Keep JS handles on that thread while the core holds a Send + Sync trampoline.
+struct WarpProgress {
+    function: js_sys::Function,
+    thrown: Option<JsValue>,
+}
+
+thread_local! {
+    static WARP_PROGRESS: RefCell<Vec<WarpProgress>> = const { RefCell::new(Vec::new()) };
+}
+
+struct WarpProgressScope;
+
+impl WarpProgressScope {
+    fn enter(function: js_sys::Function) -> Self {
+        WARP_PROGRESS.with_borrow_mut(|stack| stack.push(WarpProgress { function, thrown: None }));
+        Self
+    }
+
+    fn report(fraction: f64) -> bool {
+        // A callback can run another warp. Release the borrow before calling JavaScript.
+        let function = WARP_PROGRESS.with_borrow(|stack| stack.last().map(|frame| frame.function.clone()));
+        let Some(function) = function else { return false };
+        match function.call1(&JsValue::UNDEFINED, &JsValue::from_f64(fraction)) {
+            Ok(value) => value.as_bool() != Some(false),
+            Err(thrown) => {
+                WARP_PROGRESS.with_borrow_mut(|stack| stack.last_mut().unwrap().thrown = Some(thrown));
+                false
+            }
+        }
+    }
+
+    fn take_error(&self) -> Option<JsValue> {
+        WARP_PROGRESS.with_borrow_mut(|stack| stack.last_mut().unwrap().thrown.take())
+    }
+}
+
+impl Drop for WarpProgressScope {
+    fn drop(&mut self) {
+        WARP_PROGRESS.with_borrow_mut(Vec::pop);
+    }
+}
+
 /// Reprojects, resamples, crops or mosaics rasters, as `terrio warp` (GDAL's `gdalwarp`).
 ///
 /// `src`: a raster or an array of them. Options: `sSrs`, `tSrs`, `tr` (`[xres, yres]`), `te`
@@ -288,12 +332,21 @@ struct WarpArgs {
 /// (the approximate transformer's error in pixels, 0.125 by default) and `wm` (working memory in
 /// bytes). `geoloc` requires array metadata; `geolocation: { x, y, pixelStep, lineStep,
 /// pixelOffset, lineOffset, pixelCenter, xBand, yBand, srs }` supplies coordinate rasters for the first source.
+///
+/// `progress` is a synchronous callback used only during this call. It receives a
+/// nondecreasing fraction in [0, 1] at the start, between output chunks or whole
+/// sources, and before returning the result at 1. Return `false` to cancel with
+/// an Error. A thrown value is propagated unchanged.
 #[wasm_bindgen]
-pub fn warp(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
-    let (rest, taken) = split_options(&options, &["cutline", "geolocation"])?;
+pub fn warp(src: JsValue, options: JsValue) -> Result<Dataset, JsValue> {
+    let (rest, taken) = split_options(&options, &["cutline", "geolocation", "progress"])?;
+    let progress = taken[2]
+        .as_ref()
+        .map(|value| value.dyn_ref::<js_sys::Function>().cloned().ok_or_else(|| invalid("progress must be a function")))
+        .transpose()?;
     let a: WarpArgs = parse_options(&rest)?;
     if a.tap && a.tr.is_none() {
-        return Err(invalid("tap needs tr"));
+        return Err(invalid("tap needs tr").into());
     }
     let cutline = match &taken[0] {
         Some(c) => {
@@ -342,7 +395,7 @@ pub fn warp(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
         })
         .collect::<Result<Vec<_>, JsError>>()?;
     if sources.is_empty() {
-        return Err(invalid("no input rasters"));
+        return Err(invalid("no input rasters").into());
     }
     if let Some(g) = &taken[1] {
         let info = terrio::ops::warp::WarpSource::info(&mut sources[0]).map_err(js_err)?;
@@ -398,7 +451,13 @@ pub fn warp(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
     }
     let mut refs: Vec<&mut dyn terrio::ops::warp::WarpSource> =
         sources.iter_mut().map(|r| r as &mut dyn terrio::ops::warp::WarpSource).collect();
-    Ok(Dataset::from_raster(terrio::ops::warp::warp_sources(&mut refs, &o).map_err(js_err)?))
+    let progress = progress.map(WarpProgressScope::enter);
+    o.progress = progress.as_ref().map(|_| ProgressCallback::from(WarpProgressScope::report));
+    let result = terrio::ops::warp::warp_sources(&mut refs, &o);
+    if let Some(thrown) = progress.as_ref().and_then(WarpProgressScope::take_error) {
+        return Err(thrown);
+    }
+    Ok(Dataset::from_raster(result.map_err(js_err)?))
 }
 
 /// An output size: pixels, or a percentage such as `"50%"`.
