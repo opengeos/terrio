@@ -25,7 +25,8 @@ Formats: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, 
 geoparquet-write, flatgeobuf-write and geopackage-write: writes of the GeoTIFF and GeoParquet fixtures, each compared with GDAL's output; the operations
 warp and terrain, which run on a GeoTIFF fixture and compare their output with GDAL's pixel by
 pixel; rasterize, of the FlatGeobuf fixtures, compared pixel by pixel; zonal, statistics of a
-GeoTIFF fixture per polygon, compared zone by zone; vectorize (polygonize and contour), compared feature by feature. Needs terrio's Python module (a release
+GeoTIFF fixture per polygon, compared zone by zone; vectorize (polygonize and contour), compared feature by feature;
+vector-ops (reproject, simplify, clip and buffer of the FlatGeobuf fixtures), compared by feature id. Needs terrio's Python module (a release
 build: `maturin develop --release` in python/), GDAL's Python bindings, pyogrio and PyArrow
 (the vector formats) and zarr-python 3 (Zarr fixtures) in one environment.
 Fixtures and results stay in --dir, out of the repository. docs/benchmarks.md describes the method.
@@ -3309,6 +3310,212 @@ PATHS["vectorize"] = [
     "python/src/ops.rs",  # `terrio.polygonize`
     "python/src/analysis.rs",  # `terrio.contour`
     "python/src/vector.rs",  # the `terrio.Layer` both return
+]
+
+
+def compare_by_id(out, ref, tol: float) -> dict:
+    """terrio's features against GDAL's, grouped by `id`, as `compare_raster`'s comparison for a raster.
+
+    A clip can split a source feature into several parts, as one multi-geometry or as several
+    features with the source's `id` (both tools split a single-type layer's features so), so each
+    `id`'s geometries are compared as their single parts, each normalized by GEOS
+    (`OGRGeometry.Normalize`: ring starts and orientation, line direction). An `id` is identical when its parts
+    have the same WKB as GDAL's, in any order. Otherwise it differs by a measure of position:
+    polygons by the area of their symmetric difference over the larger area, as
+    `scripts/compare_topology_with_gdal.py` compares buffers; lines and points part by part (the
+    parts sorted), by the largest difference of their vertices in order over the largest
+    coordinate (in x and y), or infinitely when their part or vertex counts or topological
+    dimensions differ. With a tolerance of 0, any difference is beyond it. Attributes other than `id` are not compared. An
+    `id` only one of them has, no `id` field, or another CRS puts every `id` beyond the tolerance.
+
+    Args:
+        out: terrio's output, a `terrio.Layer` with an `id` field.
+        ref: GDAL's output, a vector `MEM` dataset of one layer with an `id` field.
+        tol: The largest relative difference of an `id`'s geometry.
+
+    Returns:
+        As `compare_features`, in features: `n` (GDAL's, as `Vectorize.size` counts them), and
+        `differing` and `beyond_tol`, GDAL's features of the `id`s that differ; `max_diff`, `tol`
+        and `mismatch`.
+    """
+    from collections import Counter
+
+    from osgeo import ogr, osr
+
+    ogr.UseExceptions()  # GEOS refusing a polygon raises, as `diff` expects
+
+    def parts(rows):
+        """`{id: [single parts]}`, each part normalized."""
+        out = {}
+        for i, g in rows:
+            out.setdefault(int(i), [])  # a null geometry: no parts
+            if g is None:
+                continue
+            g = g.Normalize()
+            multi = ogr.GT_IsSubClassOf(g.GetGeometryType(), ogr.wkbGeometryCollection)
+            out[int(i)] += [g.GetGeometryRef(k).Clone() for k in range(g.GetGeometryCount())] if multi else [g]
+        return out
+
+    def vertices(g):
+        """Every vertex of a part, its rings' included."""
+        if g.GetGeometryCount():
+            return [p for k in range(g.GetGeometryCount()) for p in vertices(g.GetGeometryRef(k))]
+        return [tuple(p[:2]) for p in g.GetPoints() or []]
+
+    def diff(a, b):
+        """The relative difference of an `id`'s parts from GDAL's: see above."""
+        dims = {g.GetDimension() for g in a}
+        if dims != {g.GetDimension() for g in b} or len(dims) != 1:
+            return math.inf
+        if dims == {2}:
+            ua, ub = ogr.Geometry(ogr.wkbMultiPolygon), ogr.Geometry(ogr.wkbMultiPolygon)
+            for u, gs in ((ua, a), (ub, b)):
+                for g in gs:
+                    u.AddGeometry(g)
+            try:
+                return ua.SymDifference(ub).GetArea() / (max(ua.GetArea(), ub.GetArea()) or 1)
+            except RuntimeError:  # GEOS refuses an invalid polygon (the synthetic ones self-intersect)
+                return math.inf
+        pa, pb = sorted(vertices(g) for g in a), sorted(vertices(g) for g in b)
+        if [len(v) for v in pa] != [len(v) for v in pb]:
+            return math.inf
+        scale = max((abs(c) for v in pb for p in v for c in p), default=0.0) or 1
+        return max((abs(x - y) for u, v in zip(pa, pb) for p, q in zip(u, v) for x, y in zip(p, q)), default=0.0) / scale
+
+    layer = ref.GetLayer(0)
+    n = layer.GetFeatureCount()
+    if "id" not in out.fields:
+        return {"n": n, "tol": tol, "mismatch": "no id field", "differing": n, "beyond_tol": n, "max_diff": math.inf}
+    features = Counter()  # GDAL's features of each id: a clip splits an id into several
+
+    def rows():
+        for f in layer:
+            features[int(f.GetField("id"))] += 1
+            g = f.GetGeometryRef()
+            yield f.GetField("id"), g.Clone() if g is not None else None  # owned, past `f`
+
+    theirs = parts(rows())
+    ours = parts((i, ogr.CreateGeometryFromWkb(w) if w else None) for i, w in zip(out.columns()["id"], out.to_wkb()))
+    srs = osr.SpatialReference()
+    if out.crs_wkt:
+        srs.ImportFromWkt(out.crs_wkt)
+    mismatch = [
+        what for what, bad in (
+            (f"{len(ours.keys() ^ theirs.keys())} ids in one only", ours.keys() != theirs.keys()),
+            ("crs", not srs.IsSame(layer.GetSpatialRef() or osr.SpatialReference(), ["IGNORE_DATA_AXIS_TO_SRS_AXIS_MAPPING=YES"])),
+        ) if bad
+    ]
+    differing, beyond, max_diff = 0, 0, 0.0
+    for i in ours.keys() & theirs.keys():
+        a, b = ours[i], theirs[i]
+        if sorted(bytes(g.ExportToIsoWkb()) for g in a) == sorted(bytes(g.ExportToIsoWkb()) for g in b):
+            continue
+        d = diff(a, b)
+        differing, max_diff = differing + features[i], max(max_diff, d)
+        if d > tol or tol == 0:
+            beyond += features[i]
+    return {"n": n, "tol": tol, "mismatch": "; ".join(mismatch), "differing": differing, "max_diff": max_diff,
+            "beyond_tol": n if mismatch else beyond}
+
+
+class VectorOps(_Operation):
+    """Vector operations on the FlatGeobuf fixtures, as `ogr2ogr`, `gdal vector clip` and `gdal vector buffer`.
+
+    Each reads its fixture and returns the features in memory: terrio's `Layer.to_crs`,
+    `simplify`, `clip_vector` and `buffer`; GDAL's `VectorTranslate` (`dstSRS`,
+    `simplifyTolerance`), and `gdal vector clip` and `gdal vector buffer`, each to a `MEM`
+    dataset. terrio's clip follows `gdal vector clip`, which splits a line leaving and entering
+    the box into one feature per part in a single-type layer, where `ogr2ogr -clipsrc` makes a
+    multi-geometry. Outputs are compared by `id` (`compare_by_id`). The synthetic polygons
+    self-intersect, which terrio's clip and buffer refuse, so those two run on the lines. A line
+    inside the box that crosses itself is split at the crossing by GDAL (GEOS's intersection nodes
+    it) and kept whole by terrio, so `clip` differs on those lines. Reference: GDAL 3.13.3.
+    """
+
+    DIR, EXT = "flatgeobuf", ".fgb"
+    FIXTURES = {k: FlatGeobuf.FIXTURES[k] for k in ("poly_noindex", "line_noindex")}  # 400,000 features each
+    make = staticmethod(FlatGeobuf.make)
+    axes = staticmethod(FlatGeobuf.axes)
+    size = staticmethod(Vectorize.size)
+    compare = staticmethod(compare_by_id)
+    # access: (input fixture, operation, its argument, relative tolerance of an id's geometry: see
+    # compare_by_id). Reprojection and simplification match GDAL's bit for bit; a buffer's arcs
+    # differ within the 5e-4 of scripts/compare_topology_with_gdal.py.
+    CASES = {
+        "reproject": ("poly_noindex", "reproject", "EPSG:4326", 0.0),
+        "simplify": ("poly_noindex", "simplify", 10.0, 0.0),  # metres, topology-preserving: ogr2ogr -simplify
+        # The middle half of the extent on each axis. Known to differ: 105 ids (of GDAL's 105,480
+        # features) are self-crossing lines GDAL splits; a report with another count is a change.
+        "clip": ("line_noindex", "clip", 0.5, 1e-9),
+        "buffer": ("line_noindex", "buffer", 5.0, 5e-4),  # metres, 8 segments a quadrant
+    }
+    ACCESS = list(CASES)
+
+    @classmethod
+    def meta(cls, path: Path, access: str) -> dict | None:
+        """What an operation reads, for its own input fixture only: the whole file.
+
+        Args:
+            path: The fixture.
+            access: The operation.
+
+        Returns:
+            `need_bytes` and the fixture's `path`, or `None` for another operation's input.
+        """
+        return {"need_bytes": path.stat().st_size, "path": str(path)} if path.stem == cls.CASES[access][0] else None
+
+    @staticmethod
+    def op(tool: str, access: str):
+        """An operation's call.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The operation.
+
+        Returns:
+            `op(path, warm=False)`, which returns the features in memory: a `terrio.Layer`, or a
+            GDAL vector `MEM` dataset.
+        """
+        _, what, arg, _ = VectorOps.CASES[access]
+        box = None
+        if what == "clip":  # `arg` of the extent on each axis, centred
+            x0, y0, x1, y1 = GeoParquet.EXTENT
+            dx, dy = (x1 - x0) * arg / 2, (y1 - y0) * arg / 2
+            box = ((x0 + x1) / 2 - dx, (y0 + y1) / 2 - dy, (x0 + x1) / 2 + dx, (y0 + y1) / 2 + dy)
+        if tool == "terrio":
+            import terrio
+
+            return {
+                "reproject": lambda p, warm=False: terrio.open_vector(p).layers[0].to_crs(arg),
+                "simplify": lambda p, warm=False: terrio.simplify(p, arg),
+                "clip": lambda p, warm=False: terrio.clip_vector(p, bbox=box),
+                "buffer": lambda p, warm=False: terrio.buffer(p, arg, quadrant_segments=8),
+            }[what]
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        if what in ("clip", "buffer"):
+            kw = {"bbox": list(box)} if box else {"distance": arg, "quadrant_segments": 8}
+            return lambda p, warm=False: gdal.Run("vector", what, input=p, output="", output_format="MEM", **kw).Output()
+        kw = {"reproject": {"dstSRS": arg}, "simplify": {"simplifyTolerance": arg}}[what]
+        return lambda p, warm=False: gdal.VectorTranslate("", p, format="MEM", **kw)
+
+
+FORMATS["vector-ops"] = VectorOps
+PATHS["vector-ops"] = [
+    "crates/terrio/src/vector.rs",  # `reproject_layer`
+    "crates/terrio/src/crs.rs",
+    "crates/terrio-crs/src/*",  # the transformations `reproject_layer` runs
+    "crates/terrio/src/ops/vector_filter.rs",  # clip's layer reads
+    "python/src/ops.rs",  # `terrio.open_vector`
+    "crates/terrio/src/ops/simplify.rs",
+    "crates/terrio/src/ops/vector_clip.rs",
+    "crates/terrio/src/ops/vector_geom.rs",
+    "crates/terrio/src/ops/topology.rs",  # `buffer`
+    "crates/terrio/src/drivers/vector/flatgeobuf.rs",
+    "python/src/vector_geom.rs",  # `terrio.simplify`, `terrio.clip_vector`
+    "python/src/analysis.rs",  # `terrio.buffer`
+    "python/src/vector.rs",  # `Layer.to_crs`
 ]
 
 

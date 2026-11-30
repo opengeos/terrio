@@ -717,7 +717,8 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/drivers/zarr/cube.rs", "README.md"]) == ["zarr"]
     assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                    "geojsonseq", "csv", "geotiff-write",
-                                                   "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "geotiff-real", "geoparquet-real"]
+                                                   "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "vector-ops",
+                                                   "geotiff-real", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/stream/sqlite.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                                          "geojsonseq", "csv", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/stream/mod.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
@@ -731,14 +732,17 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/drivers/gtiff_write.rs"]) == ["geotiff-write"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geoparquet.rs"]) == ["geoparquet", "geoparquet-write", "geoparquet-real"]
     assert perf_matrix.touched(["python/src/vector.rs"]) == ["flatgeobuf", "shapefile", "geojson", "geojsonseq", "csv", "geoparquet-write", "flatgeobuf-write",
-                                                          "geopackage-write", "vectorize"]
+                                                          "geopackage-write", "vectorize", "vector-ops"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/shapefile_codepages.rs"]) == ["shapefile"]
     assert perf_matrix.touched(["python/src/ops.rs"]) == ["geopackage", "shapefile", "geojson", "geojsonseq", "csv", "geotiff-write",
-                                                       "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "warp", "vectorize"]
+                                                       "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "warp", "vectorize",
+                                                       "vector-ops"]
+    assert perf_matrix.touched(["crates/terrio-crs/src/bodies.rs"]) == ["warp", "vector-ops"]
     assert perf_matrix.touched(["crates/terrio/src/ops/warp/window.rs"]) == ["warp"]
     assert perf_matrix.touched(["crates/terrio/src/ops/dem.rs", "crates/terrio/src/ops/calc/eval.rs"]) == ["terrain"]
-    assert perf_matrix.touched(["crates/terrio/src/ops/contour.rs", "python/src/analysis.rs"]) == ["zonal", "vectorize"]
-    assert perf_matrix.touched(["crates/terrio/src/drivers/vector/flatgeobuf.rs", "docs/benchmarks.md"]) == ["flatgeobuf", "flatgeobuf-write"]
+    assert perf_matrix.touched(["crates/terrio/src/ops/contour.rs", "python/src/analysis.rs"]) == ["zonal", "vectorize", "vector-ops"]
+    assert perf_matrix.touched(["crates/terrio/src/ops/vector_clip.rs"]) == ["vector-ops"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/vector/flatgeobuf.rs", "docs/benchmarks.md"]) == ["flatgeobuf", "flatgeobuf-write", "vector-ops"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geopackage/spilled.rs"]) == ["geopackage-write"]
     assert perf_matrix.touched(["docs/benchmarks.md"]) == []
 
@@ -997,7 +1001,7 @@ class _Layer:
     def to_wkb(self):
         from osgeo import ogr
 
-        return [ogr.CreateGeometryFromWkt(w).ExportToWkb() for _, w in self.rows]
+        return [ogr.CreateGeometryFromWkt(w).ExportToWkb() if w else None for _, w in self.rows]
 
 
 def test_features_match_gdal_whatever_their_order_start_and_direction():
@@ -2037,7 +2041,7 @@ def test_gdals_second_configuration_reads_with_gdal(monkeypatch):
 def test_rasterize_and_zonal_are_chosen_by_their_operations():
     """The rasterizer picks both formats, as zonal statistics grid their zones with it."""
     assert perf_matrix.touched(["crates/terrio/src/ops/rasterize.rs"]) == ["rasterize", "zonal"]
-    assert perf_matrix.touched(["crates/terrio/src/ops/zonal_reduce.rs", "python/src/analysis.rs"]) == ["zonal", "vectorize"]
+    assert perf_matrix.touched(["crates/terrio/src/ops/zonal_reduce.rs", "python/src/analysis.rs"]) == ["zonal", "vectorize", "vector-ops"]
 
 
 def _polygons(ogr, osr, path, rings, points=False):
@@ -2133,3 +2137,71 @@ def test_zonal_statistics_are_compared_zone_by_zone():
     assert (off["differing"], off["beyond_tol"], off["max_diff"]) == (3, 3, 0.25)  # count 1/4, sum 2/10, mean 0.1/2.5
     other = perf_matrix.compare_zonal(ours([(1, 4, 10.0, 2.5, 1.0, 4.0)]), theirs(gdal_rows), 1e-9)
     assert other["mismatch"] == "zones 1 vs 2, 1 ids in one only" and other["beyond_tol"] == 10
+
+
+def test_vector_ops_features_match_gdal_by_id():
+    """Equal normalized parts are identical; others differ by position, within or beyond the tolerance."""
+    ogr = pytest.importorskip("osgeo.ogr")
+    osr = pytest.importorskip("osgeo.osr")
+    ogr.UseExceptions()
+    crs = osr.SpatialReference()
+    crs.ImportFromEPSG(32631)
+    wkt = crs.ExportToWkt()
+
+    def ref(rows):
+        ds = ogr.GetDriverByName("MEM").CreateDataSource("")
+        layer = ds.CreateLayer("ops", crs, ogr.wkbUnknown)
+        layer.CreateField(ogr.FieldDefn("id", ogr.OFTInteger64))
+        for v, w in rows:
+            f = ogr.Feature(layer.GetLayerDefn())
+            f.SetField("id", v)
+            f.SetGeometry(ogr.CreateGeometryFromWkt(w))
+            layer.CreateFeature(f)
+        return ds
+
+    rows = [(1, "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))"), (2, "LINESTRING (0 0, 10 0)")]
+    gdal = ref(rows)
+
+    def compare(ours, tol=0.0, against=gdal):
+        return perf_matrix.compare_by_id(_Layer(ours, wkt, field="id"), against, tol)
+
+    # Another order, another ring start and direction: identical.
+    c = compare([(2, "LINESTRING (0 0, 10 0)"), (1, "POLYGON ((4 4, 4 0, 0 0, 0 4, 4 4))")])
+    assert (c["n"], c["differing"], c["beyond_tol"], c["max_diff"], c["mismatch"]) == (2, 0, 0, 0.0, "")
+    # A line split into two features of one id matches GDAL's multi-line of the same parts.
+    split = [(1, "LINESTRING (0 0, 1 0)"), (1, "LINESTRING (2 0, 3 0)")]
+    multi = ref([(1, "MULTILINESTRING ((3 0, 2 0), (0 0, 1 0))")])
+    assert compare(split, against=multi)["differing"] == 0
+    assert compare(split[:1], against=multi)["beyond_tol"] == 1
+    # A reversed line is the same line; a self-intersecting polygon GEOS refuses differs, without failing.
+    assert compare([rows[0], (2, "LINESTRING (10 0, 0 0)")])["differing"] == 0
+    bowtie = compare([(1, "POLYGON ((0 0, 4 4, 4 0, 0 4, 0 0))"), rows[1]], 1.0)
+    assert (bowtie["differing"], bowtie["beyond_tol"]) == (1, 1)
+    # Counted in GDAL's features: an id GDAL split into two features counts two.
+    two = ref([(1, "LINESTRING (0 0, 1 0)"), (1, "LINESTRING (2 0, 3 0)")])
+    c = compare([(1, "LINESTRING (0 0, 1 0)")], 1.0, against=two)
+    assert (c["n"], c["differing"], c["beyond_tol"]) == (2, 2, 2)
+    # The same vertices joined into one part, or a collinear vertex more on the square: differ.
+    assert compare([(1, "LINESTRING (0 0, 1 0, 2 0, 3 0)")], 1.0, against=multi)["beyond_tol"] == 1
+    assert compare([(1, "POLYGON ((0 0, 2 0, 4 0, 4 4, 0 4, 0 0))"), rows[1]])["beyond_tol"] == 1
+    # A null geometry has no parts: it differs rather than failing the check.
+    assert compare([(1, "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))"), (2, None)], 1.0)["beyond_tol"] == 1
+    # A vertex moved by 1e-12 of the line's extent: within 1e-9, beyond 0.
+    moved = [rows[0], (2, "LINESTRING (0 0, 10 0.00000000001)")]
+    assert (compare(moved, 1e-9)["differing"], compare(moved, 1e-9)["beyond_tol"], compare(moved)["beyond_tol"]) == (1, 0, 1)
+    # The same length or area elsewhere differs: a swapped line, a shifted square, a vertex more.
+    for wrong in ([rows[0], (2, "LINESTRING (0 0, 0 10)")], [(1, "POLYGON ((1 0, 5 0, 5 4, 1 4, 1 0))"), rows[1]],
+                  [rows[0], (2, "LINESTRING (0 0, 5 0, 10 0)")]):
+        c = compare(wrong, 0.05)
+        assert (c["differing"], c["beyond_tol"]) == (1, 1), (wrong, c)
+    assert compare([(1, "POLYGON ((1 0, 5 0, 5 4, 1 4, 1 0))"), rows[1]], 1.0)["max_diff"] == pytest.approx(0.5)
+    # Points are compared by their vertex: a moved point differs at a positive tolerance.
+    point = ref([(3, "POINT (1 2)")])
+    assert compare([(3, "POINT (1 2)")], 0.05, against=point)["differing"] == 0
+    assert compare([(3, "POINT (1 3)")], 0.05, against=point)["beyond_tol"] == 1
+    # A missing id, no id field, or another CRS puts every feature beyond the tolerance.
+    c = compare(rows[:1])
+    assert c["mismatch"] == "1 ids in one only" and c["beyond_tol"] == 2
+    assert compare(rows, against=gdal)["beyond_tol"] == 0
+    assert perf_matrix.compare_by_id(_Layer(rows, wkt), gdal, 0.0)["mismatch"] == "no id field"
+    assert perf_matrix.compare_by_id(_Layer(rows, None, field="id"), gdal, 0.0)["mismatch"] == "crs"
