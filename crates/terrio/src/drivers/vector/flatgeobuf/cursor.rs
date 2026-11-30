@@ -17,7 +17,7 @@ pub(crate) struct FlatGeobufCursor {
     header: FgbHeader,
     offset: u64,
     file_len: u64,
-    reader_offset: u64,
+    reader_offset: Option<u64>,
     ordinal: u64,
 }
 
@@ -48,17 +48,25 @@ impl FlatGeobufCursor {
             .checked_add(header.index_size)
             .filter(|offset| *offset <= file_len)
             .ok_or_else(|| bad("truncated spatial index"))?;
-        Ok((Self { reader, header, offset, file_len, reader_offset: header_end as u64, ordinal: 0 }, schema))
+        Ok((Self { reader, header, offset, file_len, reader_offset: Some(header_end as u64), ordinal: 0 }, schema))
     }
 
     fn seek(&mut self, offset: u64) -> Result<()> {
-        let delta = i128::from(offset) - i128::from(self.reader_offset);
-        if let Ok(delta) = i64::try_from(delta) {
+        let relative = self.reader_offset.take().and_then(|at| i64::try_from(i128::from(offset) - i128::from(at)).ok());
+        if let Some(delta) = relative {
             self.reader.seek_relative(delta)?;
         } else {
             self.reader.seek(SeekFrom::Start(offset))?;
         }
-        self.reader_offset = offset;
+        self.reader_offset = Some(offset);
+        Ok(())
+    }
+
+    fn read_exact(&mut self, bytes: &mut [u8]) -> Result<()> {
+        // A failed read can still consume bytes. Recover with an absolute seek next time.
+        let offset = self.reader_offset.take();
+        self.reader.read_exact(bytes)?;
+        self.reader_offset = offset.and_then(|at| at.checked_add(bytes.len() as u64));
         Ok(())
     }
 
@@ -68,8 +76,7 @@ impl FlatGeobufCursor {
         }
         self.seek(offset)?;
         let mut prefix = [0; 4];
-        self.reader.read_exact(&mut prefix)?;
-        self.reader_offset += 4;
+        self.read_exact(&mut prefix)?;
         Ok(prefix)
     }
 
@@ -103,8 +110,7 @@ impl FlatGeobufCursor {
         self.seek(offset + 4)?;
         let mut bytes = vec![0; record.size];
         bytes[..4].copy_from_slice(&((record.size - 4) as u32).to_le_bytes());
-        self.reader.read_exact(&mut bytes[4..])?;
-        self.reader_offset += record.size as u64 - 4;
+        self.read_exact(&mut bytes[4..])?;
         let feature = super::decode_for_cursor(&bytes, &self.header, ordinal, geometry, budget)?;
         let geometry_dimensions = feature.geometry.as_ref().map(|_| (self.header.has_z, self.header.has_m));
         Ok(Decoded { native_id: None, geometry: feature.geometry, geometry_dimensions, attributes: feature.attributes })
@@ -282,4 +288,30 @@ pub(super) fn check_geometry(g: &FgbGeometry<'_>, header: &FgbHeader, expected: 
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, fs))]
+mod tests {
+    use super::*;
+    use flatbuffers::FlatBufferBuilder;
+    use flatgeobuf::HeaderArgs;
+    use std::io::Write;
+
+    #[test]
+    fn recovers_position_after_partial_read() {
+        let mut file = tempfile::tempfile().unwrap();
+        let mut header = FlatBufferBuilder::new();
+        let root = Header::create(&mut header, &HeaderArgs::default());
+        header.finish_size_prefixed(root, None);
+        file.write_all(b"fgb\x03fgb\0").unwrap();
+        file.write_all(header.finished_data()).unwrap();
+        file.rewind().unwrap();
+        let (mut cursor, _) = FlatGeobufCursor::open(file, Path::new("empty.fgb"), None, 4096).unwrap();
+        cursor.seek(cursor.file_len - 2).unwrap();
+        assert!(matches!(cursor.read_exact(&mut [0; 4]), Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof));
+        cursor.seek(0).unwrap();
+        let mut magic = [0; 3];
+        cursor.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, b"fgb");
+    }
 }
