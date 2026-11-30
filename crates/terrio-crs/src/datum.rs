@@ -775,6 +775,14 @@ pub(crate) fn run_op(op: &Op, p: Point, reverse: bool, three_d: bool) -> Option<
     run(&op.steps, p, reverse, three_d || !op.keeps_height)
 }
 
+/// Whether a leg of a chain keeps heights as PROJ runs it beside a CRS without them: flagged so,
+/// or with no step at all, as a prime meridian's rotation. Legs with horizontal-only steps (a
+/// horizontal grid, a zero-height geographic offset) keep the flag alone until a chain through one
+/// is checked against PROJ.
+pub(crate) fn leg_keeps_height(op: &Op) -> bool {
+    op.keeps_height || op.steps.is_empty()
+}
+
 /// Whether an operation keeps heights across its leg at the WGS 84 end only: between 3D CRSs as
 /// PROJ runs it, else as `Def::beside_2d` set it.
 pub(crate) fn keeps_wgs84_leg_height(op: &Op, three_d: bool) -> bool {
