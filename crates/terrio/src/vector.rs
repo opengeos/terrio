@@ -1,6 +1,8 @@
 //! Vector layer helpers, and the parts of terrio's vector data model (from `wbvector`) that the
 //! crate root does not re-export: coordinates, rings, schemas, bounding boxes and layer CRSs.
 
+pub mod schema;
+
 pub use crate::drivers::vector::geojson::with_declared_geometry_types;
 pub use wbvector::{BBox, Coord, Crs, GeoError, Ring, Schema};
 
