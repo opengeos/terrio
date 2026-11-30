@@ -3074,15 +3074,15 @@ def compare_by_id(out, ref, tol: float) -> dict:
         `differing` and `beyond_tol`, GDAL's features of the `id`s that differ; `max_diff`, `tol`
         and `mismatch`.
     """
-    from collections import Counter, defaultdict
+    from collections import Counter
 
     from osgeo import ogr, osr
 
     def parts(rows):
         """`{id: [single parts]}`, each part normalized."""
-        out = defaultdict(list)
+        out = {}
         for i, g in rows:
-            out[int(i)]  # a null geometry: no parts
+            out.setdefault(int(i), [])  # a null geometry: no parts
             if g is None:
                 continue
             g = g.Normalize()
