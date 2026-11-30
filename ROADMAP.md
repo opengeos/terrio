@@ -108,8 +108,10 @@ and drivers below.
       (`Raster.read_resampled` and its masks, as methods of their own rather than a `size` on
       `Raster.read`) and JavaScript (`readResampled`, rather than options on `readBand`) in
       [#615](https://github.com/opengeos/terrio/pull/615). `terrio.rio` reads through the core
-      read but for what it does not cover: Gaussian resampling (not a core kernel), paletted and
-      complex bands, datasets opened with `overview_level` and written datasets. Boundless reads
+      read but for what it does not cover: Gaussian resampling (not a core kernel), complex
+      bands, datasets opened with `overview_level` and written datasets. Paletted Average/RMS
+      reads now use the core color-selection kernel (#1409), retaining the selected overview's
+      palette; other paletted `terrio.rio` resampling keeps its existing path. Boundless reads
       are out of #429's scope.
 - [ ] Expose the integer-window nearest-neighbour sampling selector from
       [#1224](https://github.com/opengeos/terrio/pull/1224) in CLI/MCP, Python and JavaScript.

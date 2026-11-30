@@ -72,6 +72,59 @@ class OpsDifferenceTests(unittest.TestCase):
         )
         self.assertTrue(all("#703" not in case.detail for case in cases))
 
+    def test_displaced_grids_cannot_be_reported_identical(self):
+        """Keep unannotated shifts and invalid grid distances visible as failures."""
+        for displacement in (0.25, -1.0, float("inf"), float("nan")):
+            with self.subTest(displacement=displacement):
+                record = self.result(
+                    "translate palette overview", differing=0, gt_diff_px=displacement
+                )
+                self.assertEqual(conformance.classify_raster(record)[0], conformance.DIFFERS)
+        exact = self.result("translate palette overview", differing=0, gt_diff_px=0.0)
+        self.assertEqual(conformance.classify_raster(exact)[0], conformance.IDENTICAL)
+
+    def test_declared_grid_tolerances_are_reported_as_tolerances(self):
+        """Preserve accepted sum and pansharpen grid criteria without claiming equality."""
+        for displacement in (1e-9, 1e-10):
+            with self.subTest(displacement=displacement):
+                record = self.result(
+                    "accepted grid rounding",
+                    differing=0,
+                    gt_diff_px=displacement,
+                    same_georeferencing=True,
+                )
+                status, detail = conformance.classify_raster(record)
+                self.assertEqual(status, conformance.TOLERANCE)
+                self.assertIn("geotransform", detail)
+                record["same_type"] = False
+                self.assertEqual(conformance.classify_raster(record)[0], conformance.DIFFERS)
+        invalid = self.result(
+            "invalid distance",
+            differing=0,
+            gt_diff_px=float("nan"),
+            same_georeferencing=True,
+        )
+        self.assertEqual(conformance.classify_raster(invalid)[0], conformance.DIFFERS)
+
+    def test_explicit_grid_exceptions_keep_their_reason(self):
+        """Retain accepted differences and combine them with pixel tolerance evidence."""
+        record = self.result(
+            "known grid difference",
+            differing=0,
+            gt_diff_px=0.25,
+            same_georeferencing=False,
+            accepted_georeferencing_difference="documented grid convention",
+        )
+        self.assertEqual(
+            conformance.classify_raster(record),
+            (conformance.TOLERANCE, "documented grid convention"),
+        )
+        record.update(differing=1, within_tol=1.0)
+        status, detail = conformance.classify_raster(record)
+        self.assertEqual(status, conformance.TOLERANCE)
+        self.assertIn("1 pixels differ", detail)
+        self.assertIn("documented grid convention", detail)
+
 
 class VectorOpsReportTests(unittest.TestCase):
     """Keep failed or interrupted vector comparisons visible in reports."""

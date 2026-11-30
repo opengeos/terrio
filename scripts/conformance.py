@@ -98,6 +98,7 @@ import dataclasses
 import datetime
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -543,12 +544,23 @@ def classify_raster(r):
         return DIFFERS, ", ".join(k.replace("same_", "") + " differs" for k in same)
     if r.get("same_georeferencing") is False and not r.get("accepted_georeferencing_difference"):
         return DIFFERS, "georeferencing differs"
+    georeferencing_detail = r.get("accepted_georeferencing_difference") if r.get("same_georeferencing") is False else ""
+    displacement = r.get("gt_diff_px")
+    if displacement is not None:
+        if not math.isfinite(displacement) or displacement < 0:
+            return DIFFERS, "invalid geotransform displacement"
+        if displacement:
+            # Explicit flags carry the caller's tolerance; unannotated shifts are failures.
+            if r.get("same_georeferencing") is True:
+                georeferencing_detail = f"geotransform differs by {displacement:.3g} pixels (within suite tolerance)"
+            elif not georeferencing_detail:
+                return DIFFERS, "georeferencing differs"
     if r.get("valid_mismatch"):
         return DIFFERS, f"{r['valid_mismatch']} pixels valid in one output only"
     n = r.get("differing", 0)
     if n == 0:
-        if r.get("same_georeferencing") is False:
-            return TOLERANCE, r["accepted_georeferencing_difference"]
+        if georeferencing_detail:
+            return TOLERANCE, georeferencing_detail
         return IDENTICAL, ""
     detail = f"{n} pixels differ ({100 * (1 - r['exact']):.4g} %)"
     if r.get("max_diff") == float("inf") or r.get("inf_diff"):
@@ -556,6 +568,8 @@ def classify_raster(r):
     else:
         detail += f", max difference {r['max_diff']:.3g}"
     if r.get("within_tol") == 1.0:
+        if georeferencing_detail:
+            detail += f", {georeferencing_detail}"
         return TOLERANCE, detail
     return DIFFERS, detail
 
@@ -1294,7 +1308,9 @@ def suite_translate_overviews(ctx):
         "NONE and forced levels; real USGS "
         "terrain (Float32, nodata) and Landsat RGB (Byte, internal mask) check every resampling. Pixels, "
         "types, nodata and geotransforms must match; differences of one value are reported within "
-        "tolerance (arm64 GDAL builds round fused multiply-adds). A real COG served over HTTP must "
+        "tolerance (arm64 GDAL builds round fused multiply-adds). OPERA palette Average and RMS "
+        "compare exact indices, color entries, masks, nodata, type, CRS and geotransform at integer "
+        "and fractional windows. A real COG served over HTTP must "
         "transfer less than half as many raster bytes with AUTO as NONE.",
         2,
     )
