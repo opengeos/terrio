@@ -1308,7 +1308,7 @@ fn ranked(reg: &epsg::Registry, found: Vec<Found>, ctx: &OperationContext) -> Ve
             priority: o1.priority || o2.priority || datum::is_priority(&name),
             // Each leg keeps them, or cannot change them: from ETRS89 (3D) into NTF (Paris),
             // through NTF to ETRS89 (1) and NTF (Paris) to NTF (1), PROJ 9.9.0 keeps heights.
-            keeps_height: datum::keeps_height(o1) && datum::keeps_height(o2),
+            keeps_height: datum::leg_keeps_height(o1) && datum::leg_keeps_height(o2),
             keeps_wgs84_leg_height: false,
             keeps_height_3d: false,
             reported: None,
