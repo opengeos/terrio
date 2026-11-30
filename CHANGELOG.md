@@ -11,7 +11,7 @@
   `--tr`, `--te`, `--ts`, `--projwin`, `--a-ullr`, `--outsize`, `--bounds`, `--z-range`, `--spat`,
   `--dst-transform` and the like) now refuse a second occurrence ("cannot be used multiple times")
   instead of concatenating the values. The `--json-usage` catalog reports them as `action: "set"`,
-  `repeatable: false`, and its `schema_version` is `0.1.16` (#1346).
+  `repeatable: false` (#1346). Its `schema_version` is `0.1.18`, up from `0.1.14` in 0.10.0.
 - **Breaking (Python):** `terrio.rio.stack(dst_path=writer)` no longer closes a `DatasetWriter`
   the caller passed, matching `merge` and `rasterize`; close it yourself to flush the file (#1401).
 - **Breaking:** Average and RMS translations of paletted rasters with partial output coverage, an
