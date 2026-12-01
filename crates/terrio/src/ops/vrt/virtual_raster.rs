@@ -202,6 +202,9 @@ impl VirtualRaster {
         {
             return Err(unsupported("serialized geolocation transformer"));
         }
+        if crate::ops::warp::has_active_alpha(&header, options)? {
+            return Err(unsupported("serialized alpha bands"));
+        }
         let target = crate::ops::warp::virtual_header(&header, options)?;
         let levels = src.overviews();
         let source_overview = crate::ops::warp::virtual_source_overview(&header, &levels, options)?;
@@ -1147,6 +1150,8 @@ impl Reader {
             unified_src_nodata: None,
             src_nodata: Nodata::None,
             dst_nodata: Nodata::None,
+            src_alpha: crate::ops::warp::AlphaBand::None,
+            dst_alpha: crate::ops::warp::AlphaBand::None,
             ..Default::default()
         };
         if let Some(v) = descendant(warp, "MaxError") {

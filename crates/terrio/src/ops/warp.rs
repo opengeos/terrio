@@ -54,6 +54,36 @@ use wbraster::raster::RasterData;
 
 pub mod window;
 
+/// Source or destination alpha band selection for [`WarpOptions`].
+///
+/// Mirrors GDAL 3.13.3's `nSrcAlphaBand` / `nDstAlphaBand` warp options and
+/// `gdalwarp`'s `-srcalpha`, `-nosrcalpha`, and `-dstalpha` flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AlphaBand {
+    /// Automatic selection (the default):
+    /// - For [`WarpOptions::src_alpha`]: uses the last band of the source when there are at
+    ///   least two bands and its color interpretation is `"Alpha"`, matching `gdalwarp` and
+    ///   `GDALReprojectImage` (GDAL 3.13.3).
+    /// - For [`WarpOptions::dst_alpha`]: mirrors the source alpha band when that band has the
+    ///   `"Alpha"` color interpretation; otherwise no destination alpha band.
+    #[default]
+    Auto,
+    /// Disable alpha band handling (like `gdalwarp -nosrcalpha`).
+    None,
+    /// Use the last band:
+    /// - For [`WarpOptions::src_alpha`]: treats the last source band as alpha even if it is
+    ///   not tagged `"Alpha"` (like `gdalwarp -srcalpha`).
+    /// - For [`WarpOptions::dst_alpha`]: writes alpha to the last output band, appending a
+    ///   new band when the source has no alpha band (like `gdalwarp -dstalpha`).
+    Last,
+    /// Use an explicit 1-based band index.
+    ///
+    /// For [`WarpOptions::src_alpha`], must be in `1..=source_bands` (with at least two
+    /// source bands so at least one data band remains). For [`WarpOptions::dst_alpha`], must
+    /// be in `1..=data_bands + 1`.
+    Band(usize),
+}
+
 /// Nodata handling for an input or the output.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum Nodata {
@@ -297,6 +327,14 @@ pub struct WarpOptions {
     pub unified_src_nodata: Option<bool>,
     /// Output nodata (`-dstnodata`). By default, the source nodata.
     pub dst_nodata: Nodata,
+    /// Source alpha band handling (GDAL 3.13.3's `nSrcAlphaBand` / `gdalwarp -srcalpha`,
+    /// `-nosrcalpha`). By default ([`AlphaBand::Auto`]), the last band is treated as source
+    /// alpha when there are at least two bands and its color interpretation is `"Alpha"`.
+    pub src_alpha: AlphaBand,
+    /// Destination alpha band handling (GDAL 3.13.3's `nDstAlphaBand` / `gdalwarp -dstalpha`).
+    /// By default ([`AlphaBand::Auto`]), mirrors a tagged source alpha band; otherwise no
+    /// destination alpha band.
+    pub dst_alpha: AlphaBand,
     /// The output data type (`-ot`). By default, the first source's.
     pub output_type: Option<DataType>,
     /// Mask the sources outside these polygons (`-cutline`).
@@ -415,6 +453,8 @@ impl Default for WarpOptions {
             src_nodata: Nodata::Auto,
             unified_src_nodata: None,
             dst_nodata: Nodata::Auto,
+            src_alpha: AlphaBand::Auto,
+            dst_alpha: AlphaBand::Auto,
             output_type: None,
             cutline: None,
             crop_to_cutline: false,
@@ -1454,14 +1494,147 @@ fn is_mercator(srs: &SpatialRef) -> bool {
 
 // ─── The warp itself ────────────────────────────────────────────────────────────────────────────
 
+/// Resolved source and destination alpha band positions (0-based) for a warp.
+#[derive(Debug, Clone)]
+struct AlphaLayout {
+    /// 0-based source band holding alpha, when alpha masking/density is active.
+    src_alpha: Option<usize>,
+    /// 0-based output band receiving alpha, when an output alpha band is written.
+    dst_alpha: Option<usize>,
+    /// 0-based source band indices of the warped data bands (every source band except `src_alpha`).
+    data_src: Vec<usize>,
+    /// 0-based output band indices of the warped data bands (every output band except `dst_alpha`).
+    data_dst: Vec<usize>,
+    /// Total number of output bands (`data_src.len() + dst_alpha.is_some()`).
+    out_bands: usize,
+}
+
+impl AlphaLayout {
+    fn resolve(first: &RasterDataset, o: &WarpOptions) -> Result<Self> {
+        let src_bands = first.raster.bands;
+        if src_bands == 0 {
+            return Err(Error::InvalidArgument("source raster has no bands".into()));
+        }
+        let last_is_alpha = src_bands > 1 && first.band_color_interp(src_bands).eq_ignore_ascii_case("Alpha");
+        let src_alpha = match o.src_alpha {
+            AlphaBand::Auto => last_is_alpha.then_some(src_bands - 1),
+            AlphaBand::None => None,
+            AlphaBand::Last => {
+                if src_bands <= 1 {
+                    return Err(Error::InvalidArgument("source alpha band requires at least two source bands".into()));
+                }
+                Some(src_bands - 1)
+            }
+            AlphaBand::Band(b) => {
+                if b == 0 || b > src_bands {
+                    return Err(Error::InvalidArgument(format!("src_alpha band {b} is out of range 1..={src_bands}")));
+                }
+                if src_bands <= 1 {
+                    return Err(Error::InvalidArgument("source alpha band requires at least two source bands".into()));
+                }
+                Some(b - 1)
+            }
+        };
+        let data_src: Vec<usize> = (0..src_bands).filter(|&b| Some(b) != src_alpha).collect();
+        let data_count = data_src.len();
+        let dst_alpha = match o.dst_alpha {
+            AlphaBand::Auto => src_alpha.filter(|&b| first.band_color_interp(b + 1).eq_ignore_ascii_case("Alpha")),
+            AlphaBand::None => None,
+            AlphaBand::Last => Some(data_count),
+            AlphaBand::Band(b) => {
+                if b == 0 || b > data_count + 1 {
+                    return Err(Error::InvalidArgument(format!("dst_alpha band {b} is out of range 1..={}", data_count + 1)));
+                }
+                Some(b - 1)
+            }
+        };
+        let out_bands = data_count + usize::from(dst_alpha.is_some());
+        let data_dst: Vec<usize> = (0..out_bands).filter(|&b| Some(b) != dst_alpha).collect();
+        debug_assert_eq!(data_src.len(), data_dst.len());
+        Ok(Self { src_alpha, dst_alpha, data_src, data_dst, out_bands })
+    }
+
+    fn data_bands(&self) -> usize {
+        self.data_src.len()
+    }
+}
+
+/// GDAL 3.13.3's default `SRC_ALPHA_MAX` / `DST_ALPHA_MAX` for a band data type
+/// (`GDALWarpSrcAlphaMasker` / `GDALWarpDstAlphaMasker` in `alg/gdalwarpoperation.cpp`).
+fn alpha_max(dt: DataType) -> f64 {
+    match dt {
+        DataType::U16 => 65535.0,
+        DataType::I16 => 32767.0,
+        DataType::I8 => 127.0,
+        _ => 255.0,
+    }
+}
+
+/// Builds GDAL 3.13.3's `pafUnifiedSrcDensity` (dropped when every sample is 0 or 1, as
+/// `GDALWarpOperation` optimizes binary alpha into `panUnifiedSrcValid`) and the binary
+/// alpha validity plane (`density > 0.0`) from a source alpha band slice.
+fn build_src_density<T: crate::pixel::Pixel>(alpha: &[T], src_type: DataType) -> (Option<Vec<f32>>, Vec<bool>) {
+    let inv_max = (1.0f64 / alpha_max(src_type)) as f32;
+    let mut density = Vec::with_capacity(alpha.len());
+    let mut valid = Vec::with_capacity(alpha.len());
+    let mut all_binary = true;
+    for &raw in alpha {
+        let v = raw.to_f64();
+        let d = if v.is_nan() { 0.0f32 } else { ((v as f32) * inv_max).clamp(0.0, 1.0) };
+        let ok = d > 0.0;
+        if d != 0.0 && d != 1.0 {
+            all_binary = false;
+        }
+        density.push(d);
+        valid.push(ok);
+    }
+    (if all_binary { None } else { Some(density) }, valid)
+}
+
+/// Extracts `(src_density, alpha_valid)` for band `alpha_band` (0-based) of `data`.
+fn build_src_density_data(data: &RasterData, alpha_band: usize, sn: usize) -> (Option<Vec<f32>>, Vec<bool>) {
+    let dt = data.data_type();
+    crate::pixel::with_data!(data, v => build_src_density(&v[alpha_band * sn..(alpha_band + 1) * sn], dt))
+}
+
+/// Converts a destination density in `[0.0, 1.0]` to the output alpha band's value,
+/// matching GDAL 3.13.3's `GDALWarpDstAlphaMasker` (`alg/gdalwarpoperation.cpp`).
+fn dst_density_to_alpha(density: f32, out_type: DataType) -> f64 {
+    let d = density.clamp(0.0, 1.0) as f64;
+    let max = alpha_max(out_type);
+    let scale = match out_type {
+        DataType::U8 | DataType::U16 | DataType::I16 | DataType::U32 | DataType::I32 => max + 0.1,
+        _ => max,
+    };
+    (d * scale).floor().clamp(0.0, max)
+}
+
+/// Intersects two optional validity masks.
+fn combine_masks(a: Option<Vec<bool>>, b: Option<Vec<bool>>) -> Option<Vec<bool>> {
+    match (a, b) {
+        (Some(mut a), Some(b)) => {
+            a.iter_mut().zip(b).for_each(|(va, vb)| *va &= vb);
+            Some(a)
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 /// A warp set up from the sources' metadata: the output grid, type and nodata.
 struct Plan<'a> {
     srcs: Vec<Source<'a>>,
     dst_srs: SpatialRef,
     grid: Grid,
+    alpha: AlphaLayout,
+    /// Number of warped data bands (excluding any source/destination alpha band).
     bands: usize,
     out_type: DataType,
     dst_nodata: Option<f64>,
+    /// Output nodata for each warped data band (`bands` entries).
+    dst_nodata_data: Vec<Option<f64>>,
+    /// Output nodata for each output band (`alpha.out_bands` entries, `None` for an alpha band).
     dst_nodata_all: Vec<Option<f64>>,
 }
 
@@ -1565,10 +1738,12 @@ impl<'a> Plan<'a> {
             }
         }
         let dst_srs = o.dst_srs.clone().unwrap_or_else(|| srcs[0].srs.clone());
-        let bands = first.raster.bands;
-        if srcs.iter().any(|s| s.ds.raster.bands != bands) {
+        let src_bands = first.raster.bands;
+        if srcs.iter().any(|s| s.ds.raster.bands != src_bands) {
             return Err(Error::InvalidArgument("all sources must have the same number of bands".into()));
         }
+        let alpha = AlphaLayout::resolve(first, o)?;
+        let bands = alpha.data_bands();
 
         // The target extent, in the output CRS.
         let mut te = o.extent;
@@ -1591,16 +1766,23 @@ impl<'a> Plan<'a> {
             None => output_grid(&srcs, &dst_srs, o, te)?,
         };
         let out_type = o.output_type.unwrap_or(first.raster.data_type);
-        // The output's nodata defaults to the source's.
-        let dst_nodata_all: Vec<_> = (0..bands)
-            .map(|band| match &o.dst_nodata {
-                Nodata::Auto => src_nodata(&srcs[0], o, band),
+        // The output's nodata defaults to the source's, unless a destination alpha band is
+        // present: GDAL 3.13.3 (`gdalwarp_lib.cpp`) does not inherit source nodata onto the
+        // output when destination alpha represents validity instead.
+        let dst_nodata_data: Vec<_> = (0..bands)
+            .map(|d| match &o.dst_nodata {
+                Nodata::Auto if alpha.dst_alpha.is_some() => None,
+                Nodata::Auto => src_nodata(&srcs[0], o, alpha.data_src[d]),
                 Nodata::None => None,
-                v => v.value(band),
+                v => v.value(d),
             })
             .collect();
-        let dst_nodata = dst_nodata_all[0];
-        Ok(Self { srcs, dst_srs, grid, bands, out_type, dst_nodata, dst_nodata_all })
+        let mut dst_nodata_all = vec![None; alpha.out_bands];
+        for (&db, &nd) in alpha.data_dst.iter().zip(&dst_nodata_data) {
+            dst_nodata_all[db] = nd;
+        }
+        let dst_nodata = dst_nodata_data[0];
+        Ok(Self { srcs, dst_srs, grid, alpha, bands, out_type, dst_nodata, dst_nodata_data, dst_nodata_all })
     }
 
     /// Select the input resolution after computing the target grid at full resolution. A `sum`
@@ -1661,9 +1843,18 @@ impl<'a> Plan<'a> {
         Ok(level)
     }
 
-    /// The output's initial values, rounded to its type, one per band.
-    fn fill(&self) -> Vec<f64> {
-        self.dst_nodata_all.iter().map(|v| warp_round(v.unwrap_or(0.), self.out_type)).collect()
+    /// The output's initial values for the warped data bands, rounded to its type.
+    fn fill_data(&self) -> Vec<f64> {
+        self.dst_nodata_data.iter().map(|v| warp_round(v.unwrap_or(0.), self.out_type)).collect()
+    }
+
+    /// The output's initial values for every output band (data bands + 0 for any alpha band).
+    fn fill_out(&self) -> Vec<f64> {
+        let mut fill = vec![0.0; self.alpha.out_bands];
+        for (&db, nd) in self.alpha.data_dst.iter().zip(&self.dst_nodata_data) {
+            fill[db] = warp_round(nd.unwrap_or(0.), self.out_type);
+        }
+        fill
     }
 
     /// The transformer from source `k`'s pixels to the output's.
@@ -1673,9 +1864,9 @@ impl<'a> Plan<'a> {
         Ok(t)
     }
 
-    /// Source `k`'s nodata values, band by band.
+    /// Source `k`'s nodata values for the warped data bands, band by band.
     fn src_nodata(&self, k: usize, o: &WarpOptions) -> Vec<Option<f64>> {
-        let nodata: Vec<Option<f64>> = (0..self.bands).map(|b| src_nodata(&self.srcs[k], o, b)).collect();
+        let nodata: Vec<Option<f64>> = self.alpha.data_src.iter().map(|&sb| src_nodata(&self.srcs[k], o, sb)).collect();
         usable_src_nodata(nodata, self.srcs[k].ds.raster.data_type)
     }
 
@@ -1735,11 +1926,13 @@ impl<'a> Plan<'a> {
             out_bits: self.out_type.size_bytes() * 8,
             source_bits: source_bytes.map_or(self.out_type.size_bytes() * self.bands * 8, |bytes| bytes * 8),
             src_has_nodata: nodata.iter().any(Option::is_some),
+            src_has_alpha: self.alpha.src_alpha.is_some(),
+            dst_has_alpha: self.alpha.dst_alpha.is_some(),
             // GDAL takes a single band's validity as the unified one, whatever UNIFIED_SRC_NODATA
             // says ("If there's just a single band, then transfer papanBandSrcValid[0] as
             // panUnifiedSrcValid"); several bands are unified unless it is NO.
-            global_validity: self.bands == 1 || o.unified_src_nodata != Some(false),
-            dst_has_nodata: self.dst_nodata_all.iter().any(Option::is_some),
+            global_validity: self.bands == 1 || o.unified_src_nodata != Some(false) || self.alpha.src_alpha.is_some(),
+            dst_has_nodata: self.dst_nodata_data.iter().any(Option::is_some),
             cutline: o.cutline.is_some(),
             // GWKGeneralCaseThread(): with a unified source mask (one band with nodata, or
             // UNIFIED_SRC_NODATA over all bands), a pixel whose source pixel is invalid is skipped.
@@ -1763,13 +1956,17 @@ impl<'a> Plan<'a> {
         chunks.sort_by_key(|c| (c.dy, c.dx));
         // As GDAL's warp kernels: warped values equal to the output nodata are moved off it, by
         // the kernels GDAL picks for each chunk (see `Storage::sink`). Pixels are masked by nodata
-        // values and cutlines (see `validity`).
-        let masked = nodata.iter().any(Option::is_some) || o.cutline.is_some();
-        let unified_multiband = self.bands > 1 && o.unified_src_nodata != Some(false);
+        // values, alpha bands and cutlines (see `validity`).
+        let masked =
+            nodata.iter().any(Option::is_some) || o.cutline.is_some() || self.alpha.src_alpha.is_some() || self.alpha.dst_alpha.is_some();
+        // GDAL 3.12.2 / 3.13.3: with UNIFIED_SRC_NODATA over several bands (and without a
+        // destination alpha band, where `GWKGeneralCaseThread` avoids nodata per band), only a
+        // pixel whose every band holds its nodata value is moved off them (`GWKAvoidNoDataMultiBand`).
+        let unified_multiband = self.bands > 1 && o.unified_src_nodata != Some(false) && self.alpha.dst_alpha.is_none();
         let storage = Storage {
-            work_type: working_type(o.kernel_version, self.out_type, s.ds.raster.data_type, &nodata, &self.dst_nodata_all),
+            work_type: working_type(o.kernel_version, self.out_type, s.ds.raster.data_type, &nodata, &self.dst_nodata_data),
             out_type: self.out_type,
-            dst_nodata: self.dst_nodata_all.clone(),
+            dst_nodata: self.dst_nodata_data.clone(),
             resampling: o.resampling,
             bands: self.bands,
             src_masked: masked,
@@ -1897,19 +2094,20 @@ fn warp_data_masked(
     storage: DataType,
     masks: &[Option<Vec<bool>>],
 ) -> Result<RasterDataset> {
-    let (grid, bands, out_type) = (p.grid, p.bands, p.out_type);
+    let (grid, bands, out_bands, out_type) = (p.grid, p.bands, p.alpha.out_bands, p.out_type);
     let n = grid.width * grid.height;
     // The output, in its type: chunks are warped into `f64` rows, then stored (the values are
     // already rounded to the type, see `Sink::value`).
-    let fill = p.fill();
-    let mut out = RasterData::new_filled(storage, n * bands, 0.0);
+    let fill_data = p.fill_data();
+    let fill_out = p.fill_out();
+    let mut out = RasterData::new_filled(storage, n * out_bands, 0.0);
     match initial {
         Some(init) => {
-            if init.len() != n * bands {
+            if init.len() != n * out_bands {
                 return Err(Error::InvalidArgument(format!(
-                    "the initial output has {} values, not {} ({bands} bands of {} x {})",
+                    "the initial output has {} values, not {} ({out_bands} bands of {} x {})",
                     init.len(),
-                    n * bands,
+                    n * out_bands,
                     grid.width,
                     grid.height
                 )));
@@ -1919,7 +2117,7 @@ fn warp_data_masked(
         }
         // Each band at its own initial value.
         None if n != 0 => {
-            crate::pixel::with_data!(&mut out, v => v.chunks_mut(n).zip(&fill).for_each(|(band, fill)| band.iter_mut().for_each(|x| *x = *fill as _)))
+            crate::pixel::with_data!(&mut out, v => v.chunks_mut(n).zip(&fill_out).for_each(|(band, fill)| band.iter_mut().for_each(|x| *x = *fill as _)))
         }
         None => {}
     }
@@ -1934,29 +2132,49 @@ fn warp_data_masked(
         t.check_policy()?;
         let nodata = p.src_nodata(k, o);
         let unified = o.unified_src_nodata.unwrap_or(matches!(o.src_nodata, Nodata::Values(_))) && bands > 1;
-        let src_bands: Vec<super::BandView> = (0..bands).map(|b| super::BandView::of(&sources[k].raster, b)).collect();
+        let src_bands: Vec<super::BandView> = p.alpha.data_src.iter().map(|&sb| super::BandView::of(&sources[k].raster, sb)).collect();
+        let sn = s.grid.width * s.grid.height;
+        let (src_density, alpha_valid) = match p.alpha.src_alpha {
+            Some(sa) => {
+                let (d, av) = build_src_density_data(&sources[k].raster.data, sa, sn);
+                (d, Some(av))
+            }
+            None => (None, None),
+        };
         let mut cut_mask = match &o.cutline {
             Some(c) => Some(cutline_mask(c, s)?),
             None => None,
         };
         if let Some(mask) = masks.get(k).and_then(Option::as_ref) {
-            if let Some(cut) = &mut cut_mask {
-                cut.iter_mut().zip(mask).for_each(|(valid, mask)| *valid &= mask);
-            } else {
-                cut_mask = Some(mask.clone());
-            }
+            cut_mask = combine_masks(cut_mask, Some(mask.clone()));
             ctx.global_validity = true;
             storage.src_masked = true;
         }
-        let valid = validity(&src_bands, &nodata, unified, cut_mask);
+        let combined = combine_masks(cut_mask, alpha_valid.clone());
+        let valid = validity(&src_bands, &nodata, unified, combined);
         // The source's bands in their type: the kernels are compiled for each (no conversion of
         // the bands, and no dispatch on the type per pixel).
-        let sn = s.grid.width * s.grid.height;
         // With initial values, every source is warped onto values (as later sources are).
-        let target = Target { out: &mut out, width: grid.width, n, fill: &fill, out_type, first: k == 0 && initial.is_none() };
+        let target = Target {
+            out: &mut out,
+            width: grid.width,
+            n,
+            fill: &fill_data,
+            data_dst: &p.alpha.data_dst,
+            dst_alpha: p.alpha.dst_alpha,
+            out_type,
+            first: k == 0 && initial.is_none(),
+        };
         crate::pixel::with_data!(&sources[k].raster.data, v => {
-            let typed: Vec<&[_]> = (0..bands).map(|b| &v[b * sn..(b + 1) * sn]).collect();
-            let data = SrcData { bands: &typed, valid: &valid, width: s.grid.width, origin: (0, 0) };
+            let typed: Vec<&[_]> = p.alpha.data_src.iter().map(|&sb| &v[sb * sn..(sb + 1) * sn]).collect();
+            let data = SrcData {
+                bands: &typed,
+                valid: &valid,
+                density: src_density.as_deref(),
+                alpha_valid: alpha_valid.as_deref(),
+                width: s.grid.width,
+                origin: (0, 0),
+            };
             warp_source(&ctx, &chunks, &data, &storage, target);
         });
         t.check_policy()?;
@@ -1968,11 +2186,35 @@ fn warp_data_masked(
     if let Some(prog) = &progress {
         prog.report(1.0)?;
     }
-    let mut ds = output_dataset(grid, out, bands, p.dst_nodata, &p.dst_srs)?;
+    let mut ds = output_dataset(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
     ds.raster.metadata = p.srcs[0].ds.raster.metadata.iter().filter(|(k, _)| k == "AREA_OR_POINT").cloned().collect();
     ds.band_nodata = p.dst_nodata_all.clone();
-    inherit_color_table(&mut ds, p.srcs[0].ds, o);
+    inherit_band_metadata(&mut ds, p.srcs[0].ds, &p.alpha, o);
     Ok(ds)
+}
+
+/// Copies color interpretations for warped data bands and tags the destination alpha band
+/// as `"Alpha"`, then applies [`inherit_color_table`].
+fn inherit_band_metadata(out: &mut RasterDataset, src: &RasterDataset, alpha: &AlphaLayout, o: &WarpOptions) {
+    let has_ci = alpha.dst_alpha.is_some()
+        || alpha.data_src.iter().any(|&sb| src.band_metadata.get(sb).and_then(|m| m.color_interp.as_ref()).is_some());
+    if has_ci {
+        out.band_metadata.resize_with(alpha.out_bands, Default::default);
+        for (&sb, &db) in alpha.data_src.iter().zip(&alpha.data_dst) {
+            if let Some(ci) = src.band_metadata.get(sb).and_then(|m| m.color_interp.as_ref()) {
+                out.band_metadata[db].color_interp = Some(ci.clone());
+            } else {
+                let ci = src.band_color_interp(sb + 1);
+                if ci != "Undefined" {
+                    out.band_metadata[db].color_interp = Some(ci.to_string());
+                }
+            }
+        }
+        if let Some(da) = alpha.dst_alpha {
+            out.band_metadata[da].color_interp = Some("Alpha".into());
+        }
+    }
+    inherit_color_table(out, src, o);
 }
 
 /// Gives `out` the first source's color table and band 1 the `Palette` interpretation, as
@@ -2138,7 +2380,7 @@ fn warp_reader_selected(
     // transformer. Selecting again would double-scale its source coordinates.
     let overview = if working.is_some() { source_overview } else { p.select_overview(0, &info.overviews, o)? };
     let read_options = crate::WindowOptions { bands: selection.map_or_else(Vec::new, |v| v.to_vec()), overview };
-    let (grid, bands, out_type) = (p.grid, p.bands, p.out_type);
+    let (grid, bands, out_bands, out_type) = (p.grid, p.bands, p.alpha.out_bands, p.out_type);
     let n = grid.width * grid.height;
     let t = p.transformer(0)?;
     let (mut ctx, chunks, mut storage) = p.context(0, &t, o, Some(src_bytes));
@@ -2149,13 +2391,15 @@ fn warp_reader_selected(
         storage.avoid_all_nodata = bands > 1 && unified_sink;
     }
     let unified = o.unified_src_nodata.unwrap_or(matches!(o.src_nodata, Nodata::Values(_))) && bands > 1;
-    let fill = p.fill();
-    let mut out = RasterData::new_filled(out_type, n * bands, 0.0);
+    let fill_data = p.fill_data();
+    let fill_out = p.fill_out();
+    let mut out = RasterData::new_filled(out_type, n * out_bands, 0.0);
     if n != 0 {
-        crate::pixel::with_data!(&mut out, v => v.chunks_mut(n).zip(&fill).for_each(|(band,fill)|band.iter_mut().for_each(|x|*x=*fill as _)));
+        crate::pixel::with_data!(&mut out, v => v.chunks_mut(n).zip(&fill_out).for_each(|(band,fill)|band.iter_mut().for_each(|x|*x=*fill as _)));
     }
-    // A window of the source in the working type, the validity of its pixels, and whether the
-    // source has a mask.
+    let alpha_layout = &p.alpha;
+    // A window of the source in the working type, the validity of its pixels, optional alpha
+    // density/validity, and whether the source has a dataset mask.
     let mut read = |window: crate::Window| {
         let mut data = src.read_window(window, &read_options)?;
         if let Some(dtype) = working
@@ -2165,11 +2409,20 @@ fn warp_reader_selected(
             data.raster.data = RasterData::from_f64_vec(dtype, values);
             data.raster.data_type = dtype;
         }
-        let src_bands: Vec<super::BandView> = (0..bands).map(|b| super::BandView::of(&data.raster, b)).collect();
+        let sn = window.width * window.height;
+        let (src_density, alpha_valid) = match alpha_layout.src_alpha {
+            Some(sa) => {
+                let (d, av) = build_src_density_data(&data.raster.data, sa, sn);
+                (d, Some(av))
+            }
+            None => (None, None),
+        };
+        let src_bands: Vec<super::BandView> = alpha_layout.data_src.iter().map(|&sb| super::BandView::of(&data.raster, sb)).collect();
         let mask = source_mask(src, window, read_options.overview)?;
         let masked = mask.is_some();
-        let valid = validity(&src_bands, &nodata, unified, mask);
-        Ok::<_, Error>((data, valid, masked))
+        let combined = combine_masks(mask, alpha_valid.clone());
+        let valid = validity(&src_bands, &nodata, unified, combined);
+        Ok::<_, Error>((data, valid, src_density, alpha_valid, masked))
     };
     let progress = o.progress.as_ref().map(|c| Progress::new(c.clone()));
     if let Some(p) = &progress {
@@ -2184,16 +2437,25 @@ fn warp_reader_selected(
             // A `sum` chunk whose source window's working memory exceeds the limit: the window is
             // read and summed a strip of rows at a time.
             let mut masked = false;
-            let sums = ctx.sum_in_strips(c, strip, |window| {
-                let (data, valid, strip_masked) = read(window)?;
+            let sums = ctx.sum_in_strips(c, strip, &alpha_layout.data_src, |window| {
+                let (data, valid, src_density, alpha_valid, strip_masked) = read(window)?;
                 masked |= strip_masked;
-                Ok(Strip { data, valid })
+                Ok(Strip { data, valid, density: src_density, alpha_valid })
             })?;
             if masked {
                 ctx.global_validity = true;
                 storage.src_masked = true;
             }
-            let target = Target { out: &mut out, width: grid.width, n, fill: &fill, out_type, first: true };
+            let target = Target {
+                out: &mut out,
+                width: grid.width,
+                n,
+                fill: &fill_data,
+                data_dst: &alpha_layout.data_dst,
+                dst_alpha: alpha_layout.dst_alpha,
+                out_type,
+                first: true,
+            };
             warp_chunks(std::slice::from_ref(c), bands, &storage, target, |c, sink, rows| ctx.store_sum_strips(c, &sums, sink, rows));
             done_pixels += c.dw * c.dh;
             if let Some(p) = &progress {
@@ -2204,7 +2466,7 @@ fn warp_reader_selected(
         let mut c = *c;
         loop {
             ctx.missed.store(false, std::sync::atomic::Ordering::Relaxed);
-            let (window, valid, masked) = read(crate::Window::new(c.sx, c.sy, c.sw, c.sh))?;
+            let (window, valid, src_density, alpha_valid, masked) = read(crate::Window::new(c.sx, c.sy, c.sw, c.sh))?;
             if masked {
                 ctx.global_validity = true;
                 storage.src_masked = true;
@@ -2212,10 +2474,26 @@ fn warp_reader_selected(
             let sn = c.sw * c.sh;
             // The chunks partition the output: each finds it at its initial value, so a chunk
             // warped again overwrites what it wrote.
-            let target = Target { out: &mut out, width: grid.width, n, fill: &fill, out_type, first: true };
+            let target = Target {
+                out: &mut out,
+                width: grid.width,
+                n,
+                fill: &fill_data,
+                data_dst: &alpha_layout.data_dst,
+                dst_alpha: alpha_layout.dst_alpha,
+                out_type,
+                first: true,
+            };
             crate::pixel::with_data!(&window.raster.data, v => {
-                let typed: Vec<&[_]> = (0..bands).map(|b| &v[b * sn..(b + 1) * sn]).collect();
-                let data = SrcData { bands: &typed, valid: &valid, width: c.sw, origin: (c.sx, c.sy) };
+                let typed: Vec<&[_]> = alpha_layout.data_src.iter().map(|&sb| &v[sb * sn..(sb + 1) * sn]).collect();
+                let data = SrcData {
+                    bands: &typed,
+                    valid: &valid,
+                    density: src_density.as_deref(),
+                    alpha_valid: alpha_valid.as_deref(),
+                    width: c.sw,
+                    origin: (c.sx, c.sy),
+                };
                 warp_source(&ctx, std::slice::from_ref(&c), &data, &storage, target);
             });
             match ctx.exact_chunk(&c) {
@@ -2232,12 +2510,12 @@ fn warp_reader_selected(
         p.report(1.0)?;
     }
     t.check_policy()?;
-    let mut ds = output_dataset(grid, out, bands, p.dst_nodata, &p.dst_srs)?;
+    let mut ds = output_dataset(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
     ds.raster.metadata = p.srcs[0].ds.raster.metadata.iter().filter(|(k, _)| k == "AREA_OR_POINT").cloned().collect();
     ds.band_nodata = p.dst_nodata_all.clone();
     // The table belongs to the source's first band: another selected band keeps none.
     if selection.is_none_or(|bands| bands[0] == 1) {
-        inherit_color_table(&mut ds, p.srcs[0].ds, o);
+        inherit_band_metadata(&mut ds, p.srcs[0].ds, &p.alpha, o);
     }
     Ok(ds)
 }
@@ -2433,7 +2711,7 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     let o = &*with_file_gcps(o, &paths[0], &header)?;
     let mut p = Plan::new(&[&header], o)?;
     let overview = p.select_overview(0, &src.overviews(), o)?;
-    let (grid, bands, out_type) = (p.grid, p.bands, p.out_type);
+    let (grid, bands, out_bands, out_type) = (p.grid, p.bands, p.alpha.out_bands, p.out_type);
     let w = grid.width;
     let t = p.transformer(0)?;
     let src_bytes = header.raster.data_type.size_bytes() * header.raster.bands;
@@ -2446,12 +2724,13 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     t.check_policy()?;
     let nodata = p.src_nodata(0, o);
     let unified = o.unified_src_nodata.unwrap_or(matches!(o.src_nodata, Nodata::Values(_))) && bands > 1;
-    let fill = p.fill();
+    let fill_data = p.fill_data();
+    let fill_out = p.fill_out();
     let (stored, gt) = stored_grid(grid);
-    let mut header = super::raster_header(stored, out_type, bands, p.dst_nodata, &p.dst_srs)?;
+    let mut header = super::raster_header(stored, out_type, out_bands, p.dst_nodata, &p.dst_srs)?;
     header.raster.metadata = p.srcs[0].ds.raster.metadata.iter().filter(|(k, _)| k == "AREA_OR_POINT").cloned().collect();
     header.band_nodata = p.dst_nodata_all.clone();
-    inherit_color_table(&mut header, p.srcs[0].ds, o);
+    inherit_band_metadata(&mut header, p.srcs[0].ds, &p.alpha, o);
     if let Some(gt) = gt {
         header.set_geo_transform(gt);
     }
@@ -2473,13 +2752,13 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     let mut base = 0;
     // Adds rows of the initial value up to row `upto`.
     let grow = |rows: &mut RasterData, base: usize, upto: usize| {
-        let (old, new) = (rows.len() / bands / w, upto.saturating_sub(base));
+        let (old, new) = (rows.len() / out_bands / w, upto.saturating_sub(base));
         if new > old {
             crate::pixel::with_data!(rows, v => {
-                let mut grown = Vec::with_capacity(new * w * bands);
-                for b in 0..bands {
+                let mut grown = Vec::with_capacity(new * w * out_bands);
+                for b in 0..out_bands {
                     grown.extend_from_slice(&v[b * old * w..(b + 1) * old * w]);
-                    grown.resize((b + 1) * new * w, fill[b] as _);
+                    grown.resize((b + 1) * new * w, fill_out[b] as _);
                 }
                 *v = grown;
             });
@@ -2490,10 +2769,10 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
             return Ok(());
         }
         grow(rows, *base, upto);
-        let (n, total) = ((upto - *base) * w, rows.len() / bands);
-        let data = crate::pixel::map_data!(&*rows, v => (0..bands).flat_map(|b| v[b * total..b * total + n].iter().copied()).collect());
+        let (n, total) = ((upto - *base) * w, rows.len() / out_bands);
+        let data = crate::pixel::map_data!(&*rows, v => (0..out_bands).flat_map(|b| v[b * total..b * total + n].iter().copied()).collect());
         crate::pixel::with_data!(rows, v => {
-            *v = (0..bands).flat_map(|b| v[b * total + n..(b + 1) * total].iter().copied()).collect();
+            *v = (0..out_bands).flat_map(|b| v[b * total + n..(b + 1) * total].iter().copied()).collect();
         });
         *base = upto;
         out.write(data, n / w)
@@ -2519,6 +2798,7 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
         let mut src = src.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok((src.read_window(window, &options)?, source_mask(&mut *src, window, overview)?))
     };
+    let alpha_layout = &p.alpha;
     // The output rows warped so far, across the pipelined chunks.
     let done_pixels = std::sync::atomic::AtomicU64::new(0);
     let total_pixels = grid.width.max(1) as f64 * grid.height.max(1) as f64;
@@ -2530,11 +2810,21 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
             if strip < c.sh {
                 let options = crate::WindowOptions { overview, bands: Vec::new() };
                 let mut src = src.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let sums = ctx.sum_in_strips(c, strip, |window| {
+                let sums = ctx.sum_in_strips(c, strip, &alpha_layout.data_src, |window| {
                     let data = src.read_window(window, &options)?;
-                    let src_bands: Vec<super::BandView> = (0..bands).map(|b| super::BandView::of(&data.raster, b)).collect();
-                    let valid = validity(&src_bands, &nodata, unified, source_mask(&mut *src, window, overview)?);
-                    Ok(Strip { data, valid })
+                    let sn = window.width * window.height;
+                    let (src_density, alpha_valid) = match alpha_layout.src_alpha {
+                        Some(sa) => {
+                            let (d, av) = build_src_density_data(&data.raster.data, sa, sn);
+                            (d, Some(av))
+                        }
+                        None => (None, None),
+                    };
+                    let src_bands: Vec<super::BandView> =
+                        alpha_layout.data_src.iter().map(|&sb| super::BandView::of(&data.raster, sb)).collect();
+                    let mask = combine_masks(source_mask(&mut *src, window, overview)?, alpha_valid.clone());
+                    let valid = validity(&src_bands, &nodata, unified, mask);
+                    Ok(Strip { data, valid, density: src_density, alpha_valid })
                 })?;
                 return Ok(ChunkRead::Summed(sums));
             }
@@ -2545,29 +2835,52 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
             let mut c = chunks[i];
             // The chunk's part of the output, as `f64`: the output's initial value (the chunks of
             // a source don't overlap), warped.
-            let mut staged: Vec<Vec<f64>> = fill.iter().map(|fill| vec![*fill; c.dw * c.dh]).collect();
+            let mut staged: Vec<Vec<f64>> = fill_data.iter().map(|fill| vec![*fill; c.dw * c.dh]).collect();
+            let mut staged_density: Option<Vec<f32>> = alpha_layout.dst_alpha.map(|_| vec![0.0f32; c.dw * c.dh]);
             let sink = storage.sink(storage.first_nodata().is_some_and(|nd| is_nodata(warp_round(nd, storage.work_type), nd)));
             match read {
-                ChunkRead::Summed(sums) => {
-                    ctx.store_sum_strips(&c, &sums, &sink, chunk_rows(&mut staged, c.dw, &Chunk { dx: 0, dy: 0, ..c }))
-                }
+                ChunkRead::Summed(sums) => ctx.store_sum_strips(
+                    &c,
+                    &sums,
+                    &sink,
+                    chunk_rows(&mut staged, staged_density.as_deref_mut(), c.dw, &Chunk { dx: 0, dy: 0, ..c }),
+                ),
                 ChunkRead::Window(window, mask) => {
                     let (mut window, mut mask) = (*window, mask);
                     loop {
                         ctx.missed.store(false, std::sync::atomic::Ordering::Relaxed);
-                        let part = chunk_rows(&mut staged, c.dw, &Chunk { dx: 0, dy: 0, ..c });
-                        let src_bands: Vec<super::BandView> = (0..bands).map(|b| super::BandView::of(&window.raster, b)).collect();
-                        let valid = validity(&src_bands, &nodata, unified, mask);
+                        let part = chunk_rows(&mut staged, staged_density.as_deref_mut(), c.dw, &Chunk { dx: 0, dy: 0, ..c });
                         let sn = c.sw * c.sh;
+                        let (src_density, alpha_valid) = match alpha_layout.src_alpha {
+                            Some(sa) => {
+                                let (d, av) = build_src_density_data(&window.raster.data, sa, sn);
+                                (d, Some(av))
+                            }
+                            None => (None, None),
+                        };
+                        let src_bands: Vec<super::BandView> =
+                            alpha_layout.data_src.iter().map(|&sb| super::BandView::of(&window.raster, sb)).collect();
+                        let combined = combine_masks(mask, alpha_valid.clone());
+                        let valid = validity(&src_bands, &nodata, unified, combined);
                         crate::pixel::with_data!(&window.raster.data, v => {
-                            let typed: Vec<&[_]> = (0..bands).map(|b| &v[b * sn..(b + 1) * sn]).collect();
-                            let data = SrcData { bands: &typed, valid: &valid, width: c.sw, origin: (c.sx, c.sy) };
+                            let typed: Vec<&[_]> = alpha_layout.data_src.iter().map(|&sb| &v[sb * sn..(sb + 1) * sn]).collect();
+                            let data = SrcData {
+                                bands: &typed,
+                                valid: &valid,
+                                density: src_density.as_deref(),
+                                alpha_valid: alpha_valid.as_deref(),
+                                width: c.sw,
+                                origin: (c.sx, c.sy),
+                            };
                             ctx.warp_chunk(&c, &data, &sink, part);
                         });
                         let Some(exact) = ctx.exact_chunk(&c) else { break };
                         // Warped again from the initial value, without the first attempt's warnings.
                         c = exact;
-                        staged.iter_mut().zip(&fill).for_each(|(band, fill)| band.fill(*fill));
+                        staged.iter_mut().zip(&fill_data).for_each(|(band, fill)| band.fill(*fill));
+                        if let Some(dd) = &mut staged_density {
+                            dd.fill(0.0);
+                        }
                         sink.nudged.store(false, Ordering::Relaxed);
                         sink.moved_all.store(false, Ordering::Relaxed);
                         (window, mask) = read_window(&c)?;
@@ -2577,13 +2890,21 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
             sink.finish();
             // Stored in the pending rows, rounded to the output type.
             grow(&mut rows, base, c.dy + c.dh);
-            let total = rows.len() / bands;
+            let total = rows.len() / out_bands;
             crate::pixel::with_data!(&mut rows, v => {
-                for (b, part) in staged.iter().enumerate() {
+                for (&db, part) in alpha_layout.data_dst.iter().zip(&staged) {
                     for (r, line) in part.chunks(c.dw).enumerate() {
-                        let at = b * total + (c.dy + r - base) * w + c.dx;
+                        let at = db * total + (c.dy + r - base) * w + c.dx;
                         for (o, x) in v[at..at + c.dw].iter_mut().zip(line) {
                             *o = warp_round(*x, out_type) as _;
+                        }
+                    }
+                }
+                if let (Some(da), Some(dd)) = (alpha_layout.dst_alpha, &staged_density) {
+                    for (r, line) in dd.chunks(c.dw).enumerate() {
+                        let at = da * total + (c.dy + r - base) * w + c.dx;
+                        for (o, &d) in v[at..at + c.dw].iter_mut().zip(line) {
+                            *o = dst_density_to_alpha(d, out_type) as _;
                         }
                     }
                 }
@@ -2616,9 +2937,16 @@ pub(crate) fn virtual_header(source: &RasterDataset, o: &WarpOptions) -> Result<
         .iter()
         .map(|value| value.map(|value| if matches!(o.dst_nodata, Nodata::Auto) { value } else { super::convert_value(value, p.out_type) }))
         .collect();
-    let mut header = super::raster_header(p.grid, p.out_type, p.bands, nodata[0], &p.dst_srs)?;
+    let mut header = super::raster_header(p.grid, p.out_type, p.alpha.out_bands, nodata[0], &p.dst_srs)?;
     header.band_nodata = nodata;
+    inherit_band_metadata(&mut header, source, &p.alpha, o);
     Ok(header)
+}
+
+/// Returns whether alpha-band warping is active for `source` under `o`.
+pub(crate) fn has_active_alpha(source: &RasterDataset, o: &WarpOptions) -> Result<bool> {
+    let alpha = AlphaLayout::resolve(source, o)?;
+    Ok(alpha.src_alpha.is_some() || alpha.dst_alpha.is_some())
 }
 
 /// Selects the source view for a serialized warp after computing its full-resolution target grid.
@@ -2933,6 +3261,10 @@ struct WarpContext<'a> {
     /// Source data held per pixel during a read, including simultaneous conversion buffers.
     source_bits: usize,
     src_has_nodata: bool,
+    /// Whether a source alpha band supplies `pafUnifiedSrcDensity` (GDAL 3.13.3).
+    src_has_alpha: bool,
+    /// Whether a destination alpha band receives `pafDstDensity` (GDAL 3.13.3).
+    dst_has_alpha: bool,
     /// GDAL's unified source validity (`panUnifiedSrcValid`): an output pixel whose source pixel
     /// under the sample point is invalid in every band is left unwritten.
     global_validity: bool,
@@ -2960,6 +3292,11 @@ struct WarpContext<'a> {
 struct SrcData<'a, T> {
     bands: &'a [&'a [T]],
     valid: &'a [Option<Vec<bool>>],
+    /// Unified source density from the source alpha band in `[0.0, 1.0]`, when any pixel in the
+    /// window has partial transparency (`0 < d < 1`); `None` when no alpha band or binary 0/1.
+    density: Option<&'a [f32]>,
+    /// Binary alpha validity (`alpha > 0`), when a source alpha band is active.
+    alpha_valid: Option<&'a [bool]>,
     width: usize,
     origin: (usize, usize),
 }
@@ -2969,8 +3306,12 @@ struct Target<'a> {
     out: &'a mut RasterData,
     width: usize,
     n: usize,
-    /// The initial value, rounded to the output type.
+    /// The initial value for each warped data band, rounded to the output type.
     fill: &'a [f64],
+    /// 0-based output band index for each warped data band.
+    data_dst: &'a [usize],
+    /// 0-based output band index of the destination alpha band, when present.
+    dst_alpha: Option<usize>,
     out_type: DataType,
     /// Whether this is the first source (whose chunks find the output at its initial value).
     first: bool,
@@ -2992,21 +3333,40 @@ fn warp_source<T: crate::pixel::Pixel>(ctx: &WarpContext, chunks: &[Chunk], data
     });
 }
 
-/// [`warp_source`], each chunk's part of the output (its rows, `bands` bands) warped by `warp`.
+/// [`warp_source`], each chunk's part of the output (its rows, `bands` data bands and optional
+/// destination alpha density) warped by `warp`.
 fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, warp: impl Fn(&Chunk, &Sink, Vec<RowOut>)) {
     let (w, n) = (t.width, t.n);
     let mut staged: Vec<Vec<f64>> = vec![Vec::new(); bands];
+    let mut staged_density: Option<Vec<f32>> = t.dst_alpha.map(|_| Vec::new());
+    let inv_alpha_max = (1.0f64 / alpha_max(t.out_type)) as f32;
     for c in chunks {
         let rows = c.dy..c.dy + c.dh;
-        for (b, part) in staged.iter_mut().enumerate() {
+        for (d, part) in staged.iter_mut().enumerate() {
+            let db = t.data_dst[d];
             part.clear();
-            part.resize(c.dw * c.dh, t.fill[b]);
+            part.resize(c.dw * c.dh, t.fill[d]);
             if !t.first {
                 crate::pixel::with_data!(&*t.out, v => {
-                    let src = &v[b * n + rows.start * w..b * n + rows.end * w];
+                    let src = &v[db * n + rows.start * w..db * n + rows.end * w];
                     crate::par::chunks_mut(part, c.dw, |r, o| {
                         for (o, x) in o.iter_mut().zip(&src[r * w + c.dx..r * w + c.dx + c.dw]) {
                             *o = crate::pixel::Pixel::to_f64(*x);
+                        }
+                    });
+                });
+            }
+        }
+        if let (Some(da), Some(dd)) = (t.dst_alpha, &mut staged_density) {
+            dd.clear();
+            dd.resize(c.dw * c.dh, 0.0f32);
+            if !t.first {
+                crate::pixel::with_data!(&*t.out, v => {
+                    let src = &v[da * n + rows.start * w..da * n + rows.end * w];
+                    crate::par::chunks_mut(dd, c.dw, |r, o| {
+                        for (o, x) in o.iter_mut().zip(&src[r * w + c.dx..r * w + c.dx + c.dw]) {
+                            let val = crate::pixel::Pixel::to_f64(*x);
+                            *o = if val.is_nan() { 0.0 } else { ((val as f32) * inv_alpha_max).clamp(0.0, 1.0) };
                         }
                     });
                 });
@@ -3020,14 +3380,25 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
             None => false,
         };
         let sink = storage.sink(holds_nodata);
-        warp(c, &sink, chunk_rows(&mut staged, c.dw, &Chunk { dx: 0, dy: 0, ..*c }));
+        warp(c, &sink, chunk_rows(&mut staged, staged_density.as_deref_mut(), c.dw, &Chunk { dx: 0, dy: 0, ..*c }));
         sink.finish();
-        for (b, part) in staged.iter().enumerate() {
+        for (d, part) in staged.iter().enumerate() {
+            let db = t.data_dst[d];
             crate::pixel::with_data!(&mut *t.out, v => {
-                let dst = &mut v[b * n + rows.start * w..b * n + rows.end * w];
+                let dst = &mut v[db * n + rows.start * w..db * n + rows.end * w];
                 crate::par::chunks_mut(dst, w, |r, o| {
                     for (o, x) in o[c.dx..c.dx + c.dw].iter_mut().zip(&part[r * c.dw..(r + 1) * c.dw]) {
                         *o = warp_round(*x, t.out_type) as _;
+                    }
+                });
+            });
+        }
+        if let (Some(da), Some(dd)) = (t.dst_alpha, &staged_density) {
+            crate::pixel::with_data!(&mut *t.out, v => {
+                let dst = &mut v[da * n + rows.start * w..da * n + rows.end * w];
+                crate::par::chunks_mut(dst, w, |r, o| {
+                    for (o, &d) in o[c.dx..c.dx + c.dw].iter_mut().zip(&dd[r * c.dw..(r + 1) * c.dw]) {
+                        *o = dst_density_to_alpha(d, t.out_type) as _;
                     }
                 });
             });
@@ -3107,15 +3478,25 @@ struct Sink {
     moved_all: AtomicBool,
 }
 
-/// One output row of a chunk: the chunk's part of the row in each band.
-type RowOut<'a> = Vec<&'a mut [f64]>;
+/// One output row of a chunk: the chunk's part of the row in each data band, plus optional
+/// destination alpha density.
+struct RowOut<'a> {
+    bands: Vec<&'a mut [f64]>,
+    dst_density: Option<&'a mut [f32]>,
+}
 
-/// Splits the part of the output a chunk covers into rows, each with its slice of every band.
-fn chunk_rows<'a>(out: &'a mut [Vec<f64>], width: usize, c: &Chunk) -> Vec<RowOut<'a>> {
-    let mut rows: Vec<RowOut> = (0..c.dh).map(|_| Vec::with_capacity(out.len())).collect();
+/// Splits the part of the output a chunk covers into rows, each with its slice of every data band
+/// and optional destination alpha density.
+fn chunk_rows<'a>(out: &'a mut [Vec<f64>], dst_density: Option<&'a mut [f32]>, width: usize, c: &Chunk) -> Vec<RowOut<'a>> {
+    let mut rows: Vec<RowOut> = (0..c.dh).map(|_| RowOut { bands: Vec::with_capacity(out.len()), dst_density: None }).collect();
     for band in out.iter_mut() {
         for (row, line) in rows.iter_mut().zip(band.chunks_mut(width).skip(c.dy)) {
-            row.push(&mut line[c.dx..c.dx + c.dw]);
+            row.bands.push(&mut line[c.dx..c.dx + c.dw]);
+        }
+    }
+    if let Some(dd) = dst_density {
+        for (row, line) in rows.iter_mut().zip(dd.chunks_mut(width).skip(c.dy)) {
+            row.dst_density = Some(&mut line[c.dx..c.dx + c.dw]);
         }
     }
     rows
@@ -3302,9 +3683,15 @@ impl WarpContext<'_> {
         if self.src_has_nodata {
             src_bits += self.bands;
         }
+        if self.src_has_alpha {
+            src_bits += 32;
+        }
         let mut dst_bits = self.out_bits * self.bands;
         if self.dst_has_nodata {
             dst_bits += self.bands;
+        }
+        if self.dst_has_alpha {
+            dst_bits += 32;
         }
         (src_bits as f64 * sw as f64 * sh as f64 + dst_bits as f64 * dw as f64 * dh as f64) / 8.0
     }
@@ -4347,6 +4734,8 @@ impl WarpContext<'_> {
         let (xscale, yscale) = self.scales(c);
         let mut k = Kernel::new(src, *c, xscale, yscale, self.resampling);
         k.periodic_x = self.global_longitude_turn().is_some() && c.sx == 0 && c.sw == self.src_w;
+        // GDAL 3.13.3 omits the Lanczos half-valid rejection when alpha is active; GDAL 3.12 keeps it.
+        k.has_alpha = (self.src_has_alpha || self.dst_has_alpha) && self.kernel_version == KernelVersion::Gdal313;
         if self.resampling == Resampling::Sum {
             // The rows in groups, a few for each thread: a row of corners between two rows of a
             // group is transformed once, for both.
@@ -4402,10 +4791,32 @@ impl WarpContext<'_> {
         sink: &Sink,
         row: usize,
         scales: Option<Vec<(f64, f64)>>,
-        out: &mut [&mut [f64]],
+        out: &mut RowOut<'_>,
     ) {
         // Source dimensions, rather than a cropped window's dimensions, choose the degenerate case.
         let degenerate = if self.grid_invariant { self.src_w == 1 || self.src_h == 1 } else { c.sw == 1 || c.sh == 1 };
+        if k.src.density.is_some() {
+            if self.resampling == Resampling::Nearest || degenerate {
+                self.warp_row_with_density(c, k, sink, row, None, out, true, |k, b, ix, iy, _, _| {
+                    k.valid(b, ix, iy).then(|| (k.value(b, ix, iy), k.density(ix, iy) as f64))
+                });
+            } else {
+                self.warp_row_with_density(c, k, sink, row, scales, out, false, |k, b, _, _, fx, fy| {
+                    let four = match self.kernel_version {
+                        KernelVersion::Gdal312 => k.xscale >= 0.95 && k.yscale >= 0.95,
+                        KernelVersion::Gdal313 => k.xscale > 0.5 && k.yscale > 0.5,
+                    };
+                    if four && self.resampling == Resampling::Bilinear {
+                        k.bilinear_with_density(b, fx, fy)
+                    } else if four && self.resampling == Resampling::Cubic {
+                        k.cubic_with_density(b, fx, fy)
+                    } else {
+                        k.general_with_density(b, fx, fy)
+                    }
+                });
+            }
+            return;
+        }
         if self.resampling == Resampling::Nearest || degenerate {
             self.warp_row_with(c, k, sink, row, None, out, true, |k, b, ix, iy, _, _| k.valid(b, ix, iy).then(|| k.value(b, ix, iy)));
         } else {
@@ -4437,7 +4848,7 @@ impl WarpContext<'_> {
         sink: &Sink,
         row: usize,
         scales: Option<Vec<(f64, f64)>>,
-        out: &mut [&mut [f64]],
+        out: &mut RowOut<'_>,
         nearest: bool,
         sample: impl Fn(&Kernel<T>, usize, usize, usize, f64, f64) -> Option<f64>,
     ) {
@@ -4492,7 +4903,10 @@ impl WarpContext<'_> {
                 // GWKGeneralCaseThread() and the other kernels: with a unified source mask, a
                 // pixel whose source pixel is invalid is left alone; with per-band masks and the
                 // shared validity of `UNIFIED_SRC_NODATA=PARTIAL`, one whose every band is invalid.
-                if (self.unified_center && !k.valid(0, ix, iy)) || (all_bands && (0..self.bands).all(|b| !k.valid(b, ix, iy))) {
+                if k.src.alpha_valid.is_some_and(|m| !m[k.index(ix, iy)])
+                    || (self.unified_center && !k.valid(0, ix, iy))
+                    || (all_bands && (0..self.bands).all(|b| !k.valid(b, ix, iy)))
+                {
                     continue;
                 }
                 let (fx, fy) = (xs[i] - sxo, ys[i] - syo);
@@ -4500,21 +4914,135 @@ impl WarpContext<'_> {
                 let k = if let Some(scales) = &scales {
                     local = Kernel::new(k.src, *c, scales[i].0, scales[i].1, self.resampling);
                     local.periodic_x = k.periodic_x;
+                    local.has_alpha = k.has_alpha;
                     &local
                 } else {
                     k
                 };
                 let mut found = false;
-                for (b, o) in out.iter_mut().enumerate() {
+                for (b, o) in out.bands.iter_mut().enumerate() {
                     let v = sample(k, b, ix, iy, fx, fy);
                     if let Some(v) = v {
                         o[i] = if keep && nodata[b] != Some(v) { v } else { sink.value(v, b) };
                         found = true;
                     }
                 }
-                if found && sink.avoid_all_nodata {
-                    sink.avoid_all(out, i);
+                if found {
+                    if sink.avoid_all_nodata {
+                        sink.avoid_all(&mut out.bands, i);
+                    }
+                    if let Some(dd) = &mut out.dst_density {
+                        dd[i] = 1.0f32;
+                    }
                 }
+            }
+        }
+    }
+
+    /// [`Self::warp_row_with`] when the source alpha band carries partial transparency
+    /// (`pafUnifiedSrcDensity` in GDAL 3.13.3's `GWKGeneralCaseThread`): blends resampled values
+    /// onto the destination using the resampled source density and updates `dst_density` from
+    /// the centre source pixel's density.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn warp_row_with_density<T: crate::pixel::Pixel>(
+        &self,
+        c: &Chunk,
+        k: &Kernel<T>,
+        sink: &Sink,
+        row: usize,
+        scales: Option<Vec<(f64, f64)>>,
+        out: &mut RowOut<'_>,
+        nearest: bool,
+        sample: impl Fn(&Kernel<T>, usize, usize, usize, f64, f64) -> Option<(f64, f64)>,
+    ) {
+        let global_validity = self.global_validity && k.src.valid.iter().any(Option::is_some);
+        let keep = nearest && sink.keeps_source_values;
+        let all_bands = global_validity && !(self.unified_center && self.bands == 1);
+        let nodata: Vec<Option<f64>> = (0..self.bands).map(|b| sink.avoid_nodata.then(|| sink.nodata(b)).flatten()).collect();
+        let mut xs = vec![0.0; c.dw];
+        let mut ys = vec![0.0; c.dw];
+        let mut ok = vec![false; c.dw];
+        let (sxo, syo, sw, sh) = (c.sx as f64, c.sy as f64, c.sw as f64, c.sh as f64);
+        let wrap = self.source_wrap();
+        let bounds = if self.grid_invariant { (0, 0, self.src_w, self.src_h) } else { (c.sx, c.sy, c.sw, c.sh) };
+        let y = row as f64 + 0.5 + c.dy as f64;
+        for (i, x) in xs.iter_mut().enumerate() {
+            *x = i as f64 + 0.5 + c.dx as f64;
+        }
+        ys.iter_mut().for_each(|v| *v = y);
+        self.transform_row(&mut xs, &mut ys, &mut ok);
+        for i in 0..c.dw {
+            let point = ok[i].then_some((xs[i], ys[i]));
+            let Some((px, py)) = self.source_point(wrap, point, i as f64 + 0.5 + c.dx as f64, y, bounds) else {
+                continue;
+            };
+            (xs[i], ys[i]) = (px, py);
+            if self.guessed {
+                let b = self.tap_box(px, py, scales.as_ref().map(|s| s[i]));
+                let (x0, y0, x1, y1) = (b.0.max(0.0), b.1.max(0.0), b.2.min(self.src_w as f64), b.3.min(self.src_h as f64));
+                if x0 < x1 && y0 < y1 && (x0 < sxo || y0 < syo || x1 > sxo + sw || y1 > syo + sh) {
+                    self.missed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            if px < sxo || py < syo || px + 1e-10 > sxo + sw || py + 1e-10 > syo + sh {
+                continue;
+            }
+            let mut ix = (xs[i] + 1e-10) as usize - c.sx;
+            let mut iy = (ys[i] + 1e-10) as usize - c.sy;
+            if ix == c.sw {
+                ix -= 1;
+            }
+            if iy == c.sh {
+                iy -= 1;
+            }
+            if k.src.alpha_valid.is_some_and(|m| !m[k.index(ix, iy)])
+                || (self.unified_center && !k.valid(0, ix, iy))
+                || (all_bands && (0..self.bands).all(|b| !k.valid(b, ix, iy)))
+            {
+                continue;
+            }
+            let center_density = k.density(ix, iy);
+            if center_density < 0.0001 {
+                continue;
+            }
+            let (fx, fy) = (xs[i] - sxo, ys[i] - syo);
+            let mut local;
+            let k = if let Some(scales) = &scales {
+                local = Kernel::new(k.src, *c, scales[i].0, scales[i].1, self.resampling);
+                local.periodic_x = k.periodic_x;
+                local.has_alpha = k.has_alpha;
+                &local
+            } else {
+                k
+            };
+            let dst_d = out.dst_density.as_ref().map_or(1.0f64, |dd| dd[i] as f64);
+            let mut found = false;
+            let mut wrote = false;
+            for (b, o) in out.bands.iter_mut().enumerate() {
+                if let Some((v, raw_density)) = sample(k, b, ix, iy, fx, fy)
+                    && raw_density > 0.0
+                {
+                    found = true;
+                    if raw_density >= 0.0001 {
+                        let df_density = raw_density.min(1.0);
+                        let blended = if df_density >= 0.9999 {
+                            v
+                        } else {
+                            let dst_w = (1.0 - df_density) * dst_d;
+                            let sum_w = df_density + dst_w;
+                            (v * df_density + o[i] * dst_w) / sum_w
+                        };
+                        o[i] = if keep && df_density >= 0.9999 && nodata[b] != Some(blended) { blended } else { sink.value(blended, b) };
+                        wrote = true;
+                    }
+                }
+            }
+            if wrote && sink.avoid_all_nodata {
+                sink.avoid_all(&mut out.bands, i);
+            }
+            if found && let Some(dd) = &mut out.dst_density {
+                dd[i] = 1.0f32 - (1.0f32 - center_density) * (1.0f32 - dd[i]);
             }
         }
     }
@@ -4689,7 +5217,7 @@ impl WarpContext<'_> {
     /// The area-based methods other than `sum` (average, mode, min, max, quantiles, RMS): each
     /// output pixel summarizes the source inside both its footprint and the chunk's source window,
     /// each source pixel weighed by its part inside them.
-    fn warp_area_row<T: crate::pixel::Pixel>(&self, c: &Chunk, k: &Kernel<T>, sink: &Sink, row: usize, out: &mut [&mut [f64]]) {
+    fn warp_area_row<T: crate::pixel::Pixel>(&self, c: &Chunk, k: &Kernel<T>, sink: &Sink, row: usize, out: &mut RowOut<'_>) {
         if self.longitude_turn().is_some() && self.t.ct.is_some() {
             return self.warp_angular_area_row(c, k, sink, row, out);
         }
@@ -4798,18 +5326,21 @@ impl WarpContext<'_> {
                 if let &[part] = parts
                     && self.resampling == Resampling::Average
                 {
-                    for (b, o) in out.iter_mut().enumerate() {
+                    for (b, o) in out.bands.iter_mut().enumerate() {
                         if let Some(mean) = k.average(b, part.0..part.1, iy0..iy1, wy, |x, w| wx(part, x, w)) {
                             o[i] = sink.value(mean, b);
                             found = true;
                         }
                     }
                     if found {
-                        sink.avoid_all(out, i);
+                        sink.avoid_all(&mut out.bands, i);
+                        if let Some(dd) = &mut out.dst_density {
+                            dd[i] = 1.0f32;
+                        }
                     }
                     continue;
                 }
-                for (b, o) in out.iter_mut().enumerate() {
+                for (b, o) in out.bands.iter_mut().enumerate() {
                     values.clear();
                     for y in iy0..iy1 {
                         let w = wy(y);
@@ -4831,7 +5362,10 @@ impl WarpContext<'_> {
                     }
                 }
                 if found {
-                    sink.avoid_all(out, i);
+                    sink.avoid_all(&mut out.bands, i);
+                    if let Some(dd) = &mut out.dst_density {
+                        dd[i] = 1.0f32;
+                    }
                 }
             }
         }
@@ -4840,7 +5374,7 @@ impl WarpContext<'_> {
     /// Angular source footprints use every corner and actual source-cell overlap. At a
     /// projected point pole, the incoming and outgoing edges have separate longitude limits.
     /// Reference: GDAL 3.12.1, whose pole sectors differ here by design (see docs/testing.md).
-    fn warp_angular_area_row<T: crate::pixel::Pixel>(&self, c: &Chunk, k: &Kernel<T>, sink: &Sink, row: usize, out: &mut [&mut [f64]]) {
+    fn warp_angular_area_row<T: crate::pixel::Pixel>(&self, c: &Chunk, k: &Kernel<T>, sink: &Sink, row: usize, out: &mut RowOut<'_>) {
         let mut scratch = CornerBatch::default();
         let top = self.sum_corners(c, row, &mut scratch);
         let bottom = self.sum_corners(c, row + 1, &mut scratch);
@@ -4848,7 +5382,7 @@ impl WarpContext<'_> {
         for i in 0..c.dw {
             let Some(footprint) = self.angular_area_footprint(c, (&top, &bottom), i, row) else { continue };
             let mut found = false;
-            for (b, o) in out.iter_mut().enumerate() {
+            for (b, o) in out.bands.iter_mut().enumerate() {
                 let value = if self.resampling == Resampling::Average {
                     // Keep average streaming, as the existing rectangle fast path is:
                     // a coarse footprint must not allocate one pair per source cell.
@@ -4873,7 +5407,10 @@ impl WarpContext<'_> {
                 }
             }
             if found {
-                sink.avoid_all(out, i);
+                sink.avoid_all(&mut out.bands, i);
+                if let Some(dd) = &mut out.dst_density {
+                    dd[i] = 1.0f32;
+                }
             }
         }
     }
@@ -5016,16 +5553,23 @@ impl WarpContext<'_> {
         sink: &Sink,
         (top, bottom): (&CornerRow, &CornerRow),
         row: usize,
-        out: &mut [&mut [f64]],
+        out: &mut RowOut<'_>,
     ) {
-        let (mut areas, mut sums) = (Vec::new(), vec![(0.0, false); out.len()]);
+        let (mut areas, mut sums) = (Vec::new(), vec![(0.0, false); out.bands.len()]);
         for i in 0..c.dw {
             let Some(footprint) = self.sum_footprint(c, (top, bottom), i, row) else {
                 continue;
             };
             sums.fill((0.0, false));
             footprint.add(k, footprint.rows, &mut areas, &mut sums);
-            self.store_sums(sink, &sums, out, i);
+            let density = if out.dst_density.is_some() && k.src.density.is_some() {
+                let mut acc = (0.0, 0.0);
+                footprint.add_density(k, footprint.rows, &mut areas, &mut acc);
+                if acc.1 > 0.0 { (acc.0 / acc.1) as f32 } else { 1.0f32 }
+            } else {
+                1.0f32
+            };
+            self.store_sums(sink, &sums, density, out, i);
         }
     }
 
@@ -5060,16 +5604,19 @@ impl WarpContext<'_> {
 
     /// Stores the sums of pixel `i` of a row, one per band, each with whether a valid source pixel
     /// was added ([`SumFootprint::add`]): a pixel none was added to is left as it is.
-    fn store_sums(&self, sink: &Sink, sums: &[(f64, bool)], out: &mut [&mut [f64]], i: usize) {
+    fn store_sums(&self, sink: &Sink, sums: &[(f64, bool)], density: f32, out: &mut RowOut<'_>, i: usize) {
         let mut found = false;
-        for (b, (o, &(sum, any))) in out.iter_mut().zip(sums).enumerate() {
+        for (b, (o, &(sum, any))) in out.bands.iter_mut().zip(sums).enumerate() {
             if any {
                 o[i] = sink.value(sum * self.sum_scale, b);
                 found = true;
             }
         }
         if found {
-            sink.avoid_all(out, i);
+            sink.avoid_all(&mut out.bands, i);
+            if let Some(dd) = &mut out.dst_density {
+                dd[i] = 1.0f32 - (1.0f32 - density) * (1.0f32 - dd[i]);
+            }
         }
     }
 
@@ -5100,32 +5647,46 @@ impl WarpContext<'_> {
             footprints.extend((0..c.dw).map(|i| self.sum_footprint(c, (&top, &bottom), i, y)));
             top = bottom;
         }
-        SumStrips { sums: vec![(0.0, false); footprints.len() * self.bands], footprints }
+        let density = (self.dst_has_alpha && self.src_has_alpha).then(|| vec![(0.0, 0.0); footprints.len()]);
+        SumStrips { sums: vec![(0.0, false); footprints.len() * self.bands], density, footprints }
     }
 
     /// Sums a `sum` chunk from its source window, read `strip` rows at a time by `read`: each strip
     /// is summed while the next one is read, so that two strips are held at most.
-    fn sum_in_strips(&self, c: &Chunk, strip: usize, mut read: impl FnMut(crate::Window) -> Result<Strip>) -> Result<SumStrips> {
+    fn sum_in_strips(
+        &self,
+        c: &Chunk,
+        strip: usize,
+        data_src: &[usize],
+        mut read: impl FnMut(crate::Window) -> Result<Strip>,
+    ) -> Result<SumStrips> {
         let mut sums = self.sum_strips(c);
         let window = |r0: usize| crate::Window::new(c.sx, c.sy + r0, c.sw, strip.min(c.sh - r0));
         let (mut r0, mut current) = (0, read(window(0))?);
         loop {
             let rows = (r0, r0 + strip.min(c.sh - r0));
             if rows.1 == c.sh {
-                self.add_strip(c, &current, rows, &mut sums);
+                self.add_strip(c, &current, data_src, rows, &mut sums);
                 return Ok(sums);
             }
-            let next = alongside(|| self.add_strip(c, &current, rows, &mut sums), || read(window(rows.1)))?;
+            let next = alongside(|| self.add_strip(c, &current, data_src, rows, &mut sums), || read(window(rows.1)))?;
             (r0, current) = (rows.1, next);
         }
     }
 
     /// Adds a strip of a `sum` chunk's source window, its rows `rows`, to the chunk's sums.
-    fn add_strip(&self, c: &Chunk, strip: &Strip, rows: (usize, usize), sums: &mut SumStrips) {
-        let (bands, sn) = (self.bands, c.sw * (rows.1 - rows.0));
+    fn add_strip(&self, c: &Chunk, strip: &Strip, data_src: &[usize], rows: (usize, usize), sums: &mut SumStrips) {
+        let sn = c.sw * (rows.1 - rows.0);
         crate::pixel::with_data!(&strip.data.raster.data, v => {
-            let typed: Vec<&[_]> = (0..bands).map(|b| &v[b * sn..(b + 1) * sn]).collect();
-            let part = SrcData { bands: &typed, valid: &strip.valid, width: c.sw, origin: (c.sx, c.sy + rows.0) };
+            let typed: Vec<&[_]> = data_src.iter().map(|&sb| &v[sb * sn..(sb + 1) * sn]).collect();
+            let part = SrcData {
+                bands: &typed,
+                valid: &strip.valid,
+                density: strip.density.as_deref(),
+                alpha_valid: strip.alpha_valid.as_deref(),
+                width: c.sw,
+                origin: (c.sx, c.sy + rows.0),
+            };
             self.add_sum_strip(c, &part, rows, sums);
         });
     }
@@ -5135,6 +5696,20 @@ impl WarpContext<'_> {
     /// order as from the whole window, so that summed a strip at a time, they are the same.
     fn add_sum_strip<T: crate::pixel::Pixel>(&self, c: &Chunk, src: &SrcData<T>, rows: (usize, usize), strips: &mut SumStrips) {
         let k = Kernel::new(src, *c, 1.0, 1.0, self.resampling);
+        if let Some(dens) = &mut strips.density {
+            let pixels: Vec<_> = strips.footprints.iter().zip(strips.sums.chunks_mut(self.bands)).zip(dens.iter_mut()).collect();
+            crate::par::for_each_owned(pixels, |_, ((footprint, sums), dacc)| {
+                if let Some(f) = footprint {
+                    let rows = (f.rows.0.max(rows.0), f.rows.1.min(rows.1));
+                    if rows.0 < rows.1 {
+                        let mut areas = Vec::new();
+                        f.add(&k, rows, &mut areas, sums);
+                        f.add_density(&k, rows, &mut areas, dacc);
+                    }
+                }
+            });
+            return;
+        }
         let pixels: Vec<_> = strips.footprints.iter().zip(strips.sums.chunks_mut(self.bands)).collect();
         crate::par::for_each_owned(pixels, |_, (footprint, sums)| {
             if let Some(f) = footprint {
@@ -5151,7 +5726,8 @@ impl WarpContext<'_> {
         for (y, mut out) in rows.into_iter().enumerate() {
             for i in 0..c.dw {
                 let p = y * c.dw + i;
-                self.store_sums(sink, &strips.sums[p * self.bands..(p + 1) * self.bands], &mut out, i);
+                let density = strips.density.as_ref().map_or(1.0f32, |d| if d[p].1 > 0.0 { (d[p].0 / d[p].1) as f32 } else { 1.0f32 });
+                self.store_sums(sink, &strips.sums[p * self.bands..(p + 1) * self.bands], density, &mut out, i);
             }
         }
     }
@@ -5161,6 +5737,8 @@ impl WarpContext<'_> {
 struct Strip {
     data: RasterDataset,
     valid: Vec<Option<Vec<bool>>>,
+    density: Option<Vec<f32>>,
+    alpha_valid: Option<Vec<bool>>,
 }
 
 /// Runs `background` on another thread while `foreground` runs on this one, and returns what
@@ -5204,6 +5782,7 @@ fn alongside<R>(background: impl FnOnce() + Send, foreground: impl FnOnce() -> R
 struct SumStrips {
     footprints: Vec<Option<SumFootprint>>,
     sums: Vec<(f64, bool)>,
+    density: Option<Vec<(f64, f64)>>,
 }
 
 /// The shares of the source pixels a `sum` adds at once, at most: of an output pixel's footprint,
@@ -5415,6 +5994,34 @@ impl SumFootprint {
                 *band = (sum, any);
             }
             y0 = y1;
+        }
+    }
+
+    /// Accumulates `(sum(share * src_density), sum(share))` over valid pixels in `rows`, for
+    /// destination alpha under `sum` when partial source transparency is present.
+    fn add_density<T: crate::pixel::Pixel>(&self, k: &Kernel<T>, rows: (usize, usize), areas: &mut Vec<f64>, acc: &mut (f64, f64)) {
+        let Some(density) = k.src.density else {
+            return;
+        };
+        let valid = k.src.alpha_valid;
+        for part in [Some(self), self.next.as_deref()].into_iter().flatten() {
+            let (x, nx) = (part.cols.0, part.cols.1 - part.cols.0);
+            let step = (SUM_SHARE_BYTES / (8 * nx)).max(1);
+            let mut y0 = rows.0;
+            while y0 < rows.1 {
+                let y1 = rows.1.min(y0 + step);
+                part.shares((y0, y1), areas);
+                for (j, y) in (y0..y1).enumerate() {
+                    let start = k.index(x, y);
+                    for (at, &w) in (start..).zip(&areas[j * nx..(j + 1) * nx]) {
+                        if w > 0.0 && valid.is_none_or(|m| m[at]) {
+                            acc.0 += density[at] as f64 * w;
+                            acc.1 += w;
+                        }
+                    }
+                }
+                y0 = y1;
+            }
         }
     }
 }
@@ -5809,6 +6416,9 @@ struct Kernel<'a, T> {
     init: (i64, i64),
     /// This window holds every longitude once, so interpolation taps can cross its cut.
     periodic_x: bool,
+    /// Whether source or destination alpha is active (in GDAL 3.13.3, Lanczos then runs
+    /// `GWKResample` instead of `GWKResampleOptimizedLanczos`).
+    has_alpha: bool,
 }
 
 impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
@@ -5820,7 +6430,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         let xr = if xscale < 1.0 { (radius as f64 / xscale).ceil() as i64 } else { radius as i64 };
         let yr = if yscale < 1.0 { (radius as f64 / yscale).ceil() as i64 } else { radius as i64 };
         let first = ((radius + 1) % 2) as i64;
-        Self { src, win, xscale, yscale, method, reach: (xr, yr), init: (first - xr, first - yr), periodic_x: false }
+        Self { src, win, xscale, yscale, method, reach: (xr, yr), init: (first - xr, first - yr), periodic_x: false, has_alpha: false }
     }
 
     #[inline]
@@ -5841,6 +6451,11 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
     #[inline]
     fn valid(&self, b: usize, x: usize, y: usize) -> bool {
         self.src.valid[b].as_ref().is_none_or(|m| m[self.index(x, y)])
+    }
+
+    #[inline]
+    fn density(&self, x: usize, y: usize) -> f32 {
+        self.src.density.map_or(1.0f32, |d| d[self.index(x, y)])
     }
 
     /// [`area_value`]'s `average` of band `b`'s valid pixels in columns `xs` and rows `ys`, each
@@ -6009,7 +6624,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             while (j1 as f64 - dy) * fy > 3.0 {
                 j1 -= 1;
             }
-            if masked {
+            if masked && !self.has_alpha {
                 let mut count = 0;
                 for j in j0..=j1 {
                     for i in i0..=i1 {
@@ -6080,6 +6695,187 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             return None;
         }
         if !(0.99999..=1.00001).contains(&wsum) { Some(acc / wsum) } else { Some(acc) }
+    }
+
+    /// [`Self::bilinear`] returning `(value, density)` when `src.density` is present
+    /// (GDAL 3.13.3's `GWKBilinearResample4Sample()` with `pafUnifiedSrcDensity`).
+    fn bilinear_with_density(&self, b: usize, sx: f64, sy: f64) -> Option<(f64, f64)> {
+        let (w, h) = (self.win.sw as i64, self.win.sh as i64);
+        let mut ix = floor_i(sx - 0.5);
+        let mut iy = floor_i(sy - 0.5);
+        let mut rx = 1.5 - (sx - ix as f64);
+        let mut ry = 1.5 - (sy - iy as f64);
+        let (mut last_x, mut last_y) = (1, 1);
+        if ix == -1 && !self.periodic_x {
+            ix = 0;
+            rx = 1.0;
+            last_x = 0;
+        }
+        if iy == -1 {
+            iy = 0;
+            ry = 1.0;
+            last_y = 0;
+        }
+        let band = self.src.bands[b];
+        let mask = self.src.valid[b].as_ref();
+        let density = self.src.density;
+        let width = self.src.width as i64;
+        let row0 = (self.win.sy as i64 + iy - self.src.origin.1 as i64) * width + self.win.sx as i64 - self.src.origin.0 as i64;
+        let (mut acc, mut d_acc, mut div) = (0.0, 0.0, 0.0);
+        for (dx, dy, m) in [(0, 0, rx * ry), (1, 0, (1.0 - rx) * ry), (0, 1, rx * (1.0 - ry)), (1, 1, (1.0 - rx) * (1.0 - ry))] {
+            if dx > last_x || dy > last_y {
+                continue;
+            }
+            let (x, y) = (self.column(ix + dx), iy + dy);
+            if x >= 0 && x < w && y >= 0 && y < h {
+                let i = (row0 + dy * width + x) as usize;
+                if mask.is_none_or(|valid| valid[i]) {
+                    div += m;
+                    acc += crate::pixel::Pixel::to_f64(band[i]) * m;
+                    d_acc += density.map_or(1.0, |d| d[i] as f64) * m;
+                }
+            }
+        }
+        if div == 1.0 {
+            Some((acc, d_acc))
+        } else if div < 0.00001 {
+            None
+        } else {
+            Some((acc / div, d_acc / div))
+        }
+    }
+
+    /// [`Self::cubic`] returning `(value, density)` when `src.density` is present
+    /// (GDAL 3.13.3's `GWKCubicResample4Sample()` with `pafUnifiedSrcDensity`).
+    fn cubic_with_density(&self, b: usize, sx: f64, sy: f64) -> Option<(f64, f64)> {
+        let ix = floor_i(sx - 0.5);
+        let iy = (sy - 0.5) as i64;
+        if (!self.periodic_x && (ix - 1 < 0 || ix + 2 >= self.win.sw as i64)) || iy - 1 < 0 || iy + 2 >= self.win.sh as i64 {
+            return self.bilinear_with_density(b, sx, sy);
+        }
+        let weights = |x: f64| {
+            let half = 0.5 * x;
+            let three = 3.0 * x;
+            let half2 = half * x;
+            [half * (-1.0 + x * (2.0 - x)), 1.0 + half2 * (-5.0 + three), half * (1.0 + x * (4.0 - three)), half2 * (-1.0 + x)]
+        };
+        let cx = weights(sx - 0.5 - ix as f64);
+        let mut rows = [0.0; 4];
+        let mut d_rows = [0.0; 4];
+        for j in 0..4 {
+            let y = (iy - 1 + j as i64) as usize;
+            let (mut acc, mut d_acc) = (0.0, 0.0);
+            for (i, w) in cx.iter().enumerate() {
+                let x = self.column(ix - 1 + i as i64) as usize;
+                if !self.valid(b, x, y) {
+                    return self.bilinear_with_density(b, sx, sy);
+                }
+                acc += w * self.value(b, x, y);
+                d_acc += w * self.density(x, y) as f64;
+            }
+            rows[j] = acc;
+            d_rows[j] = d_acc;
+        }
+        let cy = weights(sy - 0.5 - iy as f64);
+        let v = cy[0] * rows[0] + cy[1] * rows[1] + cy[2] * rows[2] + cy[3] * rows[3];
+        let d = cy[0] * d_rows[0] + cy[1] * d_rows[1] + cy[2] * d_rows[2] + cy[3] * d_rows[3];
+        Some((v, d))
+    }
+
+    /// [`Self::general`] returning `(value, density)` when `src.density` is present
+    /// (GDAL 3.13.3's `GWKResample()` with `pafUnifiedSrcDensity`).
+    fn general_with_density(&self, b: usize, sx: f64, sy: f64) -> Option<(f64, f64)> {
+        match self.method {
+            Resampling::Bilinear => self.general_with_density_fn(b, sx, sy, |x| Resampling::Bilinear.weight(x)),
+            Resampling::Cubic => self.general_with_density_fn(b, sx, sy, |x| Resampling::Cubic.weight(x)),
+            method => self.general_with_density_fn(b, sx, sy, move |x| method.weight(x)),
+        }
+    }
+
+    #[inline(always)]
+    fn general_with_density_fn(&self, b: usize, sx: f64, sy: f64, weight: impl Fn(f64) -> f64) -> Option<(f64, f64)> {
+        let ((xr, yr), (init_x, init_y)) = (self.reach, self.init);
+        let ix = floor_i(sx - 0.5);
+        let iy = floor_i(sy - 0.5);
+        let dx = sx - 0.5 - ix as f64;
+        let dy = sy - 0.5 - iy as f64;
+        let (w, h) = (self.win.sw as i64, self.win.sh as i64);
+        let (mut j0, mut j1) = (init_y, yr);
+        if iy + j0 < 0 {
+            j0 = -iy;
+        }
+        if iy + j1 >= h {
+            j1 = h - iy - 1;
+        }
+        let (mut i0, mut i1) = (init_x, xr);
+        if !self.periodic_x && ix + i0 < 0 {
+            i0 = -ix;
+        }
+        if !self.periodic_x && ix + i1 >= w {
+            i1 = w - ix - 1;
+        }
+        let masked = self.src.valid[b].is_some();
+        if self.method == Resampling::Lanczos {
+            let (fx, fy) = (self.xscale.min(1.0), self.yscale.min(1.0));
+            while (i0 as f64 - dx) * fx < -3.0 {
+                i0 += 1;
+            }
+            while (i1 as f64 - dx) * fx > 3.0 {
+                i1 -= 1;
+            }
+            while (j0 as f64 - dy) * fy < -3.0 {
+                j0 += 1;
+            }
+            while (j1 as f64 - dy) * fy > 3.0 {
+                j1 -= 1;
+            }
+            if masked && !self.has_alpha {
+                let mut count = 0;
+                for j in j0..=j1 {
+                    for i in i0..=i1 {
+                        if self.valid(b, self.column(ix + i) as usize, (iy + j) as usize) {
+                            count += 1;
+                        }
+                    }
+                }
+                if count < (j1 - j0 + 1) * (i1 - i0 + 1) / 2 {
+                    return None;
+                }
+            }
+        }
+        let wfn = |d: f64, s: f64| if s < 1.0 { weight(d * s) } else { weight(d) };
+        let mut wxs = [0.0f64; 64];
+        let nx = (i1 - i0 + 1).max(0) as usize;
+        let hoisted = nx <= wxs.len();
+        if hoisted {
+            for (n, w) in wxs[..nx].iter_mut().enumerate() {
+                *w = wfn((i0 + n as i64) as f64 - dx, self.xscale);
+            }
+        }
+        let (data, valid, density) = (self.src.bands[b], self.src.valid[b].as_deref(), self.src.density);
+        let (mut acc, mut d_acc, mut wsum) = (0.0, 0.0, 0.0);
+        for j in j0..j1 + 1 {
+            let wy = wfn(j as f64 - dy, self.yscale);
+            let line = self.index(0, (iy + j) as usize);
+            let (mut la, mut lda, mut lw) = (0.0, 0.0, 0.0);
+            for i in i0..i1 + 1 {
+                let at = line + self.column(ix + i) as usize;
+                if valid.is_some_and(|m| !m[at]) {
+                    continue;
+                }
+                let wx = if hoisted { wxs[(i - i0) as usize] } else { wfn(i as f64 - dx, self.xscale) };
+                la += crate::pixel::Pixel::to_f64(data[at]) * wx;
+                lda += density.map_or(1.0, |d| d[at] as f64) * wx;
+                lw += wx;
+            }
+            acc += la * wy;
+            d_acc += lda * wy;
+            wsum += lw * wy;
+        }
+        if wsum < 0.000001 {
+            return None;
+        }
+        if !(0.99999..=1.00001).contains(&wsum) { Some((acc / wsum, d_acc / wsum)) } else { Some((acc, d_acc)) }
     }
 }
 
@@ -6655,6 +7451,8 @@ impl RegionWarp {
             out_bits: self.out_type.size_bytes() * 8,
             source_bits: self.out_type.size_bytes() * self.src_nodata.len() * 8,
             src_has_nodata: self.src_nodata.iter().any(Option::is_some),
+            src_has_alpha: false,
+            dst_has_alpha: false,
             // A warped VRT's validity is unified (rasterio's UNIFIED_SRC_NODATA=YES, see
             // `RegionWarp::validity`), through `unified_center`.
             global_validity: false,
@@ -6789,8 +7587,8 @@ impl RegionWarp {
             sink.keeps_source_values &= data.data_type() == self.out_type;
             with_ref!(data, v => {
                 let typed: Vec<&[_]> = (0..bands).map(|b| &v[b * sn..(b + 1) * sn]).collect();
-                let src = SrcData { bands: &typed, valid: &valid, width: sw, origin: (sx, sy) };
-                ctx.warp_chunk(&chunk, &src, &sink, chunk_rows(&mut staged, dw, &Chunk { dx: 0, dy: 0, ..chunk }));
+                let src = SrcData { bands: &typed, valid: &valid, density: None, alpha_valid: None, width: sw, origin: (sx, sy) };
+                ctx.warp_chunk(&chunk, &src, &sink, chunk_rows(&mut staged, None, dw, &Chunk { dx: 0, dy: 0, ..chunk }));
             });
             sink.finish();
         }
@@ -11049,7 +11847,7 @@ mod tests {
         }
         let bands = [data.as_slice()];
         let masks = [Some(valid)];
-        let src = SrcData { bands: &bands, valid: &masks, width, origin: (0, 0) };
+        let src = SrcData { bands: &bands, valid: &masks, density: None, alpha_valid: None, width, origin: (0, 0) };
         let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 1, sy: 0, sw: 6, sh: 6, raw_w: 6.0, raw_h: 6.0 };
         let k = Kernel::new(&src, win, 0.3, 0.3, Resampling::Average);
         // Fractional edge weights as `warp_area_row` gives them, a zero-weight last column and row
@@ -11086,7 +11884,7 @@ mod tests {
         let valid: Vec<bool> = (0..width * height).map(|i| i % 7 != 3).collect();
         let bands = [data.as_slice()];
         let masks = [Some(valid.clone())];
-        let src = SrcData { bands: &bands, valid: &masks, width, origin: (0, 0) };
+        let src = SrcData { bands: &bands, valid: &masks, density: None, alpha_valid: None, width, origin: (0, 0) };
         let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 0, sy: 0, sw: width, sh: height, raw_w: 200.0, raw_h: 9.0 };
         let (sx, sy, yscale): (f64, f64, f64) = (100.3, 4.7, 0.5);
         let per_tap = |xscale: f64| {
@@ -11657,5 +12455,315 @@ mod overview_tests {
                 }
             }
         }
+    }
+
+    fn make_byte_dataset(w: usize, h: usize, gt: [f64; 6], epsg: u32, bands: &[&[u8]], color_interps: &[&str]) -> RasterDataset {
+        let mut pixels = Vec::with_capacity(w * h * bands.len());
+        for b in bands {
+            assert_eq!(b.len(), w * h);
+            pixels.extend_from_slice(b);
+        }
+        let srs = SpatialRef::from_epsg(epsg).unwrap();
+        let grid = Grid { width: w, height: h, geo_transform: gt };
+        let mut ds = output_dataset(grid, RasterData::U8(pixels), bands.len(), None, &srs).unwrap();
+        ds.band_metadata =
+            color_interps.iter().map(|c| crate::BandMetadata { color_interp: Some((*c).into()), ..Default::default() }).collect();
+        ds
+    }
+
+    fn as_u8(ds: &RasterDataset) -> &[u8] {
+        match &ds.raster.data {
+            RasterData::U8(v) => v.as_slice(),
+            other => panic!("expected U8 output, got {:?}", other.data_type()),
+        }
+    }
+
+    /// Reference: GDAL 3.13.3 (`gdalwarp` / `GDALReprojectImage`).
+    /// Warping a 4-band Byte RGBA raster with transparent holes, edges, and partial alpha
+    /// produces byte-identical output across nearest, bilinear, cubic, cubicspline, lanczos,
+    /// and average — in memory, windowed (`warp_lazy`), streamed (`warp_to_path`), and across
+    /// memory chunks.
+    #[test]
+    fn rgba_alpha_warp_is_byte_identical_to_gdal_reference() {
+        const GT: [f64; 6] = [-9_462_000.0, 100.0, 0.0, 4_300_000.0, 0.0, -100.0];
+        const SRC_R: [u8; 64] = [
+            10, 39, 68, 97, 126, 155, 184, 213, 23, 55, 87, 119, 151, 183, 215, 247, 36, 71, 250, 250, 176, 211, 246, 41, 49, 87, 250, 250,
+            201, 239, 37, 75, 62, 103, 144, 185, 226, 27, 68, 109, 75, 119, 163, 207, 11, 55, 99, 143, 88, 135, 182, 229, 36, 83, 130, 177,
+            101, 151, 201, 11, 61, 111, 161, 211,
+        ];
+        const SRC_G: [u8; 64] = [
+            10, 28, 46, 64, 82, 100, 118, 136, 48, 52, 84, 88, 120, 124, 156, 160, 86, 104, 5, 5, 158, 176, 166, 184, 124, 128, 5, 5, 196,
+            200, 204, 208, 162, 180, 198, 216, 178, 196, 214, 232, 200, 204, 236, 240, 216, 220, 12, 16, 238, 16, 246, 24, 14, 32, 22, 40,
+            36, 40, 44, 48, 52, 56, 60, 64,
+        ];
+        const SRC_B: [u8; 64] = [
+            20, 237, 214, 191, 168, 145, 122, 99, 37, 14, 231, 208, 185, 162, 139, 116, 54, 31, 250, 250, 202, 179, 156, 133, 71, 48, 250,
+            250, 219, 196, 173, 150, 88, 65, 42, 19, 236, 213, 190, 167, 105, 82, 59, 36, 13, 230, 207, 184, 122, 99, 76, 53, 30, 247, 224,
+            201, 139, 116, 93, 70, 47, 24, 241, 218,
+        ];
+        const SRC_A: [u8; 64] = [
+            255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 0, 0, 255, 255, 255, 0, 255, 255, 0, 0,
+            255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 0, 15, 16, 64, 128, 192, 255, 1, 0, 255, 255, 255, 255, 255, 255, 255, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        #[rustfmt::skip]
+        const GDAL_NEAR_12: [u8; 576] = [
+            10, 39, 39, 68, 97, 97, 126, 155, 155, 184, 0, 0, 23, 55, 55, 87, 119, 119, 151, 183, 183, 215, 0, 0, 23, 55, 55, 87, 119, 119, 151, 183, 183, 215, 0, 0, 36, 71, 71, 0, 0, 0, 176, 211, 211, 246, 0, 0, 49, 87, 87, 0, 0, 0, 201, 239, 239, 37, 0, 0, 49, 87, 87, 0, 0, 0, 201, 239, 239, 37, 0, 0, 62, 103, 103, 144, 185, 185, 226, 27, 27, 68, 0, 0, 75, 119, 119, 163, 207, 207, 11, 55, 55, 99, 0, 0, 75, 119, 119, 163, 207, 207, 11, 55, 55, 99, 0, 0, 88, 135, 135, 182, 229, 229, 36, 83, 83, 130, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            10, 28, 28, 46, 64, 64, 82, 100, 100, 118, 0, 0, 48, 52, 52, 84, 88, 88, 120, 124, 124, 156, 0, 0, 48, 52, 52, 84, 88, 88, 120, 124, 124, 156, 0, 0, 86, 104, 104, 0, 0, 0, 158, 176, 176, 166, 0, 0, 124, 128, 128, 0, 0, 0, 196, 200, 200, 204, 0, 0, 124, 128, 128, 0, 0, 0, 196, 200, 200, 204, 0, 0, 162, 180, 180, 198, 216, 216, 178, 196, 196, 214, 0, 0, 200, 204, 204, 236, 240, 240, 216, 220, 220, 12, 0, 0, 200, 204, 204, 236, 240, 240, 216, 220, 220, 12, 0, 0, 238, 16, 16, 246, 24, 24, 14, 32, 32, 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            20, 237, 237, 214, 191, 191, 168, 145, 145, 122, 0, 0, 37, 14, 14, 231, 208, 208, 185, 162, 162, 139, 0, 0, 37, 14, 14, 231, 208, 208, 185, 162, 162, 139, 0, 0, 54, 31, 31, 0, 0, 0, 202, 179, 179, 156, 0, 0, 71, 48, 48, 0, 0, 0, 219, 196, 196, 173, 0, 0, 71, 48, 48, 0, 0, 0, 219, 196, 196, 173, 0, 0, 88, 65, 65, 42, 19, 19, 236, 213, 213, 190, 0, 0, 105, 82, 82, 59, 36, 36, 13, 230, 230, 207, 0, 0, 105, 82, 82, 59, 36, 36, 13, 230, 230, 207, 0, 0, 122, 99, 99, 76, 53, 53, 30, 247, 247, 224, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 15, 16, 16, 64, 128, 128, 192, 255, 255, 1, 0, 0, 15, 16, 16, 64, 128, 128, 192, 255, 255, 1, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        #[rustfmt::skip]
+        const GDAL_BILINEAR_12: [u8; 576] = [
+            10, 25, 44, 63, 83, 102, 121, 140, 160, 179, 0, 0, 17, 32, 52, 72, 93, 113, 133, 154, 174, 194, 0, 0, 25, 41, 62, 81, 103, 126, 150, 171, 193, 215, 0, 0, 34, 51, 69, 0, 0, 0, 170, 189, 212, 235, 0, 0, 43, 61, 79, 0, 0, 0, 189, 207, 211, 155, 0, 0, 51, 70, 91, 0, 0, 0, 205, 204, 177, 69, 0, 0, 60, 80, 107, 136, 165, 192, 217, 142, 62, 63, 0, 0, 69, 90, 118, 146, 175, 183, 131, 80, 48, 76, 0, 0, 77, 99, 129, 159, 188, 178, 48, 37, 67, 97, 0, 0, 86, 109, 140, 171, 202, 193, 64, 55, 86, 117, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            10, 19, 31, 43, 55, 67, 79, 91, 103, 115, 0, 0, 29, 35, 44, 61, 71, 80, 97, 106, 116, 133, 0, 0, 54, 58, 64, 79, 86, 95, 121, 130, 137, 153, 0, 0, 80, 87, 95, 0, 0, 0, 150, 159, 167, 165, 0, 0, 105, 111, 116, 0, 0, 0, 177, 182, 188, 186, 0, 0, 130, 134, 139, 0, 0, 0, 194, 196, 200, 205, 0, 0, 156, 163, 175, 193, 207, 209, 186, 189, 199, 210, 0, 0, 181, 187, 196, 213, 223, 223, 202, 202, 192, 129, 0, 0, 206, 189, 183, 227, 221, 200, 186, 185, 160, 43, 0, 0, 232, 139, 80, 212, 152, 58, 50, 56, 56, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            20, 129, 233, 218, 202, 187, 172, 157, 141, 126, 0, 0, 29, 77, 142, 206, 211, 196, 180, 165, 150, 134, 0, 0, 40, 28, 47, 190, 219, 204, 191, 176, 161, 146, 0, 0, 51, 40, 35, 0, 0, 0, 199, 188, 172, 157, 0, 0, 63, 51, 40, 0, 0, 0, 211, 199, 184, 168, 0, 0, 74, 62, 51, 0, 0, 0, 215, 210, 195, 180, 0, 0, 85, 74, 59, 46, 30, 60, 203, 222, 206, 191, 0, 0, 97, 85, 70, 54, 39, 44, 108, 173, 218, 202, 0, 0, 108, 96, 81, 66, 50, 35, 20, 124, 229, 214, 0, 0, 119, 108, 92, 77, 62, 46, 31, 136, 240, 225, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 15, 16, 16, 64, 128, 128, 192, 255, 255, 1, 0, 0, 15, 16, 16, 64, 128, 128, 192, 255, 255, 1, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        #[rustfmt::skip]
+        const GDAL_CUBICSPLINE_12: [u8; 576] = [
+            16, 27, 46, 66, 85, 105, 124, 144, 164, 179, 0, 0, 21, 33, 52, 72, 93, 113, 134, 155, 175, 192, 0, 0, 29, 42, 60, 79, 101, 126, 150, 172, 193, 211, 0, 0, 38, 51, 66, 0, 0, 0, 171, 189, 206, 214, 0, 0, 47, 61, 75, 0, 0, 0, 192, 203, 196, 164, 0, 0, 56, 71, 90, 0, 0, 0, 200, 190, 153, 99, 0, 0, 65, 81, 106, 135, 166, 188, 185, 141, 90, 70, 0, 0, 74, 91, 118, 147, 173, 172, 132, 85, 63, 73, 0, 0, 83, 101, 129, 159, 184, 161, 86, 53, 69, 91, 0, 0, 90, 109, 138, 169, 195, 167, 84, 57, 82, 108, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            17, 24, 35, 47, 59, 71, 83, 95, 107, 117, 0, 0, 32, 36, 46, 60, 71, 82, 97, 108, 119, 131, 0, 0, 56, 59, 66, 74, 83, 98, 119, 131, 140, 149, 0, 0, 81, 86, 90, 0, 0, 0, 148, 158, 164, 166, 0, 0, 106, 111, 115, 0, 0, 0, 177, 181, 185, 186, 0, 0, 132, 135, 143, 0, 0, 0, 191, 193, 197, 201, 0, 0, 157, 163, 174, 193, 209, 207, 195, 193, 196, 194, 0, 0, 182, 185, 194, 210, 219, 215, 202, 197, 179, 139, 0, 0, 199, 181, 179, 208, 206, 181, 166, 162, 132, 73, 0, 0, 206, 151, 131, 183, 161, 98, 78, 78, 68, 39, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            46, 117, 192, 212, 204, 189, 174, 159, 143, 131, 0, 0, 41, 79, 140, 194, 208, 196, 181, 166, 150, 138, 0, 0, 40, 43, 79, 165, 212, 202, 189, 176, 161, 149, 0, 0, 48, 41, 48, 0, 0, 0, 197, 187, 172, 160, 0, 0, 59, 51, 44, 0, 0, 0, 206, 198, 184, 171, 0, 0, 71, 62, 53, 0, 0, 0, 202, 208, 195, 183, 0, 0, 82, 73, 61, 48, 38, 85, 171, 207, 204, 194, 0, 0, 93, 84, 70, 55, 42, 56, 109, 171, 206, 205, 0, 0, 105, 96, 81, 66, 51, 41, 58, 135, 208, 216, 0, 0, 114, 105, 90, 75, 60, 44, 52, 134, 215, 226, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 15, 16, 16, 64, 128, 128, 192, 255, 255, 1, 0, 0, 15, 16, 16, 64, 128, 128, 192, 255, 255, 1, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        #[rustfmt::skip]
+        const GDAL_LANCZOS_12: [u8; 576] = [
+            7, 20, 44, 62, 80, 99, 120, 137, 159, 180, 0, 0, 13, 25, 52, 73, 93, 112, 131, 149, 171, 188, 0, 0, 23, 38, 64, 85, 105, 127, 152, 168, 197, 227, 0, 0, 30, 51, 74, 0, 0, 0, 171, 178, 214, 255, 0, 0, 37, 62, 83, 0, 0, 0, 173, 225, 241, 157, 0, 0, 47, 69, 95, 0, 0, 0, 208, 238, 181, 44, 0, 0, 57, 76, 109, 137, 154, 202, 251, 156, 37, 47, 0, 0, 65, 83, 118, 142, 179, 190, 142, 45, 18, 75, 0, 0, 75, 94, 131, 155, 221, 184, 22, 1, 83, 104, 0, 0, 84, 104, 142, 168, 232, 202, 49, 22, 98, 125, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            6, 16, 30, 39, 51, 64, 77, 89, 103, 114, 0, 0, 24, 25, 39, 61, 72, 78, 94, 99, 111, 132, 0, 0, 56, 56, 65, 86, 89, 96, 124, 130, 137, 157, 0, 0, 79, 89, 100, 0, 0, 0, 149, 160, 169, 165, 0, 0, 103, 111, 117, 0, 0, 0, 182, 189, 193, 181, 0, 0, 129, 131, 135, 0, 0, 0, 193, 194, 202, 214, 0, 0, 156, 159, 171, 189, 209, 202, 177, 173, 199, 227, 0, 0, 174, 201, 225, 212, 235, 253, 224, 239, 215, 129, 0, 0, 213, 186, 181, 234, 235, 199, 182, 215, 161, 21, 0, 0, 255, 122, 53, 227, 178, 27, 30, 57, 50, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 131, 255, 230, 191, 186, 170, 157, 139, 123, 0, 0, 19, 64, 160, 218, 219, 193, 178, 164, 147, 130, 0, 0, 51, 0, 15, 197, 255, 199, 191, 179, 160, 144, 0, 0, 56, 33, 19, 0, 0, 0, 200, 193, 170, 155, 0, 0, 64, 56, 40, 0, 0, 0, 208, 198, 182, 167, 0, 0, 76, 62, 49, 0, 0, 0, 228, 222, 191, 177, 0, 0, 87, 76, 59, 52, 0, 53, 228, 255, 198, 188, 0, 0, 97, 88, 68, 54, 26, 31, 103, 190, 221, 203, 0, 0, 110, 100, 81, 66, 61, 24, 0, 112, 249, 222, 0, 0, 122, 112, 93, 78, 70, 37, 4, 130, 255, 234, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 15, 16, 16, 64, 128, 128, 192, 255, 255, 1, 0, 0, 15, 16, 16, 64, 128, 128, 192, 255, 255, 1, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        #[rustfmt::skip]
+        const GDAL_AVERAGE_12: [u8; 576] = [
+            10, 24, 39, 68, 82, 97, 126, 141, 155, 184, 184, 0, 17, 32, 47, 78, 93, 108, 139, 154, 169, 200, 200, 0, 23, 39, 55, 87, 103, 119, 151, 167, 183, 215, 215, 0, 36, 53, 71, 0, 0, 0, 176, 194, 211, 246, 246, 0, 43, 61, 79, 0, 0, 0, 189, 207, 225, 142, 142, 0, 49, 68, 87, 0, 0, 0, 201, 220, 239, 37, 37, 0, 62, 82, 103, 144, 164, 185, 226, 126, 27, 68, 68, 0, 69, 90, 111, 154, 175, 196, 119, 80, 41, 84, 84, 0, 75, 97, 119, 163, 185, 207, 11, 33, 55, 99, 99, 0, 88, 111, 135, 182, 205, 229, 36, 60, 83, 130, 130, 0, 88, 111, 135, 182, 205, 229, 36, 60, 83, 130, 130, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            10, 19, 28, 46, 55, 64, 82, 91, 100, 118, 118, 0, 29, 34, 40, 65, 70, 76, 101, 107, 112, 137, 137, 0, 48, 50, 52, 84, 86, 88, 120, 122, 124, 156, 156, 0, 86, 95, 104, 0, 0, 0, 158, 167, 176, 166, 166, 0, 105, 110, 116, 0, 0, 0, 177, 183, 188, 185, 185, 0, 124, 126, 128, 0, 0, 0, 196, 198, 200, 204, 204, 0, 162, 171, 180, 198, 207, 216, 178, 187, 196, 214, 214, 0, 181, 186, 192, 217, 222, 228, 197, 203, 208, 113, 113, 0, 200, 202, 204, 236, 238, 240, 216, 218, 220, 12, 12, 0, 238, 127, 16, 246, 135, 24, 14, 23, 32, 22, 22, 0, 238, 127, 16, 246, 135, 24, 14, 23, 32, 22, 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            20, 128, 237, 214, 203, 191, 168, 156, 145, 122, 122, 0, 29, 77, 126, 223, 211, 200, 177, 165, 154, 131, 131, 0, 37, 26, 14, 231, 220, 208, 185, 173, 162, 139, 139, 0, 54, 43, 31, 0, 0, 0, 202, 190, 179, 156, 156, 0, 63, 51, 40, 0, 0, 0, 211, 199, 188, 165, 165, 0, 71, 60, 48, 0, 0, 0, 219, 207, 196, 173, 173, 0, 88, 77, 65, 42, 31, 19, 236, 224, 213, 190, 190, 0, 97, 85, 74, 51, 39, 28, 125, 173, 222, 199, 199, 0, 105, 94, 82, 59, 48, 36, 13, 122, 230, 207, 207, 0, 122, 111, 99, 76, 65, 53, 30, 139, 247, 224, 224, 0, 122, 111, 99, 76, 65, 53, 30, 139, 247, 224, 224, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        #[rustfmt::skip]
+        const GDAL_BILINEAR_3: [u8; 36] = [
+            53, 138, 190, 94, 159, 118, 131, 128, 91,
+            61, 106, 143, 158, 191, 175, 167, 129, 71,
+            102, 187, 154, 63, 138, 189, 87, 86, 204,
+            255, 255, 255, 255, 255, 255, 255, 255, 255,
+        ];
+        #[rustfmt::skip]
+        const GDAL_CUBIC_3: [u8; 36] = [
+            42, 140, 203, 91, 167, 112, 136, 125, 77,
+            49, 101, 145, 161, 201, 178, 178, 126, 53,
+            100, 198, 147, 53, 139, 197, 89, 77, 222,
+            255, 255, 255, 255, 255, 255, 255, 255, 255,
+        ];
+        #[rustfmt::skip]
+        const GDAL_REPROJ_BILINEAR: [u8; 252] = [
+            11, 36, 63, 89, 116, 142, 169, 186, 0, 25, 54, 79, 109, 143, 172, 202, 221, 0, 40, 71, 0, 0, 184, 202, 204, 181, 0, 55, 89, 0, 0, 206, 179, 107, 50, 0, 69, 106, 145, 184, 143, 74, 60, 85, 0, 84, 124, 166, 207, 107, 51, 93, 120, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            12, 27, 44, 60, 77, 93, 109, 120, 0, 55, 61, 78, 87, 113, 130, 144, 158, 0, 98, 110, 0, 0, 170, 177, 181, 178, 0, 141, 149, 0, 0, 195, 193, 202, 208, 0, 183, 192, 213, 226, 212, 204, 165, 101, 0, 226, 96, 205, 140, 84, 85, 62, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            21, 196, 217, 199, 178, 157, 137, 123, 0, 40, 20, 175, 215, 195, 177, 156, 142, 0, 59, 39, 0, 0, 207, 196, 175, 161, 0, 78, 59, 0, 0, 179, 215, 194, 180, 0, 98, 78, 57, 36, 78, 167, 213, 200, 0, 117, 97, 76, 55, 34, 134, 232, 219, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 0, 15, 16, 64, 128, 192, 255, 255, 1, 0, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+
+        let src = make_byte_dataset(8, 8, GT, 3857, &[&SRC_R, &SRC_G, &SRC_B, &SRC_A], &["Red", "Green", "Blue", "Alpha"]);
+        let base = WarpOptions { kernel_version: KernelVersion::Gdal313, grid_invariant: false, ..Default::default() };
+
+        for (resampling, expected) in [
+            (Resampling::Nearest, &GDAL_NEAR_12[..]),
+            (Resampling::Bilinear, &GDAL_BILINEAR_12[..]),
+            (Resampling::CubicSpline, &GDAL_CUBICSPLINE_12[..]),
+            (Resampling::Lanczos, &GDAL_LANCZOS_12[..]),
+            (Resampling::Average, &GDAL_AVERAGE_12[..]),
+        ] {
+            let o = WarpOptions { size: Some((12, 12)), resampling, ..base.clone() };
+            let out = warp(&[&src], &o).unwrap();
+            assert_eq!(as_u8(&out), expected, "upsample {resampling:?}");
+            assert_eq!((1..=4).map(|b| out.band_color_interp(b)).collect::<Vec<_>>(), ["Red", "Green", "Blue", "Alpha"]);
+            // Grid-invariant multi-chunk must match single-chunk byte-for-byte.
+            let invariant = WarpOptions { grid_invariant: true, ..o };
+            let whole_inv = warp(&[&src], &invariant).unwrap();
+            let chunked = warp(&[&src], &WarpOptions { memory_limit: 512.0, ..invariant }).unwrap();
+            assert_eq!(as_u8(&chunked), as_u8(&whole_inv), "chunked {resampling:?}");
+        }
+
+        // Downsampling (scale <= 0.5, general separable kernel) for bilinear & cubic.
+        for (resampling, expected) in [(Resampling::Bilinear, &GDAL_BILINEAR_3[..]), (Resampling::Cubic, &GDAL_CUBIC_3[..])] {
+            let o = WarpOptions { size: Some((3, 3)), resampling, ..base.clone() };
+            let out = warp(&[&src], &o).unwrap();
+            assert_eq!(as_u8(&out), expected, "downsample {resampling:?}");
+        }
+
+        // Reprojection EPSG:3857 -> EPSG:4326 matches GDAL 3.13.3 byte-for-byte.
+        let reproj_opts =
+            WarpOptions { dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()), resampling: Resampling::Bilinear, ..base.clone() };
+        let reproj = warp(&[&src], &reproj_opts).unwrap();
+        assert_eq!(as_u8(&reproj), &GDAL_REPROJ_BILINEAR[..]);
+
+        // Windowed (`warp_lazy`) and streamed (`warp_to_path`) paths match in-memory `warp`.
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("rgba.tif");
+        let dst_path = dir.path().join("warped.tif");
+        crate::write_raster_dataset(&src, src_path.to_str().unwrap(), &Default::default()).unwrap();
+        let mut lazy = crate::open_raster_lazy(src_path.to_str().unwrap()).unwrap();
+        let lazy_out = warp_lazy(&mut lazy, &reproj_opts).unwrap();
+        assert_eq!(as_u8(&lazy_out), &GDAL_REPROJ_BILINEAR[..]);
+        warp_to_path(&[src_path.to_str().unwrap().into()], &reproj_opts, dst_path.to_str().unwrap(), &Default::default()).unwrap();
+        let streamed = crate::open_raster(dst_path.to_str().unwrap()).unwrap();
+        assert_eq!(as_u8(&streamed), &GDAL_REPROJ_BILINEAR[..]);
+        assert_eq!((1..=4).map(|b| streamed.band_color_interp(b)).collect::<Vec<_>>(), ["Red", "Green", "Blue", "Alpha"]);
+
+        // 10x10 -> 15x15 RGBA where 4x4 interior cubic differs from bilinear on 208 pixels.
+        #[rustfmt::skip]
+        const C10_R: [u8; 100] = [10, 40, 108, 214, 118, 60, 40, 58, 114, 208, 47, 77, 145, 11, 155, 97, 77, 95, 151, 245, 84, 114, 182, 48, 192, 134, 114, 132, 188, 42, 121, 151, 219, 85, 229, 171, 151, 169, 225, 79, 158, 188, 16, 122, 26, 208, 188, 206, 22, 116, 195, 225, 53, 159, 63, 245, 225, 243, 59, 153, 232, 22, 90, 196, 100, 42, 22, 40, 96, 190, 29, 59, 127, 233, 137, 79, 59, 250, 250, 227, 66, 96, 164, 30, 174, 116, 96, 250, 250, 24, 103, 133, 201, 67, 211, 153, 133, 151, 207, 61];
+        #[rustfmt::skip]
+        const C10_G: [u8; 100] = [10, 52, 94, 136, 178, 220, 22, 64, 106, 148, 40, 56, 124, 140, 208, 224, 52, 68, 136, 152, 104, 146, 136, 178, 32, 74, 64, 106, 200, 242, 202, 218, 234, 10, 130, 146, 162, 178, 58, 74, 94, 136, 178, 220, 158, 200, 242, 44, 190, 232, 20, 36, 104, 120, 84, 100, 168, 184, 116, 132, 220, 22, 12, 54, 44, 86, 76, 118, 76, 118, 214, 230, 246, 22, 38, 54, 70, 5, 5, 86, 242, 44, 86, 128, 170, 212, 14, 5, 5, 172, 64, 80, 148, 164, 232, 248, 76, 92, 192, 208];
+        #[rustfmt::skip]
+        const C10_B: [u8; 100] = [20, 239, 218, 197, 176, 155, 134, 113, 92, 71, 29, 248, 227, 206, 185, 164, 143, 122, 101, 80, 56, 35, 14, 233, 212, 191, 170, 149, 128, 107, 101, 80, 59, 38, 17, 236, 215, 194, 173, 152, 164, 143, 122, 101, 80, 59, 38, 17, 236, 215, 245, 224, 203, 182, 161, 140, 119, 98, 77, 56, 104, 83, 62, 41, 20, 239, 218, 197, 176, 155, 221, 200, 179, 158, 137, 116, 95, 250, 250, 32, 116, 95, 74, 53, 32, 11, 230, 250, 250, 167, 29, 248, 227, 206, 185, 164, 143, 122, 101, 80];
+        #[rustfmt::skip]
+        const C10_A: [u8; 100] = [255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 15, 16, 64, 128, 192, 255, 64, 128, 1, 0, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        #[rustfmt::skip]
+        const GDAL_C10_BILINEAR_15: [u8; 900] = [10, 25, 51, 97, 161, 198, 134, 89, 57, 43, 49, 67, 105, 0, 0, 29, 44, 70, 115, 119, 117, 133, 108, 75, 62, 67, 86, 123, 0, 0, 53, 68, 95, 140, 84, 41, 137, 132, 100, 87, 92, 110, 148, 0, 0, 78, 93, 119, 165, 109, 66, 162, 157, 124, 111, 117, 135, 172, 0, 0, 103, 118, 144, 189, 133, 91, 187, 182, 149, 136, 141, 160, 197, 0, 0, 127, 142, 162, 180, 138, 109, 178, 186, 174, 161, 166, 178, 188, 0, 0, 152, 167, 160, 72, 83, 106, 69, 131, 198, 185, 191, 176, 80, 0, 0, 177, 192, 178, 63, 88, 124, 60, 136, 223, 210, 215, 194, 71, 0, 0, 201, 196, 169, 81, 112, 149, 85, 140, 208, 194, 200, 185, 89, 0, 0, 226, 141, 61, 79, 137, 174, 110, 85, 73, 59, 65, 77, 87, 0, 0, 131, 85, 52, 97, 162, 198, 134, 90, 57, 44, 0, 0, 0, 0, 0, 35, 50, 77, 122, 166, 190, 152, 114, 82, 69, 0, 0, 0, 0, 0, 60, 75, 101, 147, 111, 81, 151, 139, 106, 93, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 31, 59, 87, 115, 143, 171, 199, 187, 55, 43, 71, 99, 0, 0, 25, 40, 63, 100, 124, 147, 184, 208, 191, 68, 51, 75, 112, 0, 0, 51, 61, 80, 117, 136, 152, 173, 189, 175, 78, 64, 86, 135, 0, 0, 93, 112, 131, 133, 153, 153, 80, 80, 93, 68, 81, 115, 174, 0, 0, 153, 168, 183, 185, 139, 92, 83, 96, 110, 112, 127, 140, 131, 0, 0, 184, 194, 208, 221, 135, 60, 120, 145, 158, 172, 165, 143, 93, 0, 0, 112, 131, 156, 181, 186, 180, 159, 172, 197, 222, 148, 83, 151, 0, 0, 57, 72, 95, 132, 156, 162, 129, 136, 159, 196, 160, 120, 146, 0, 0, 53, 44, 43, 79, 99, 104, 83, 87, 107, 143, 163, 162, 120, 0, 0, 187, 105, 25, 27, 46, 63, 53, 70, 89, 91, 110, 121, 90, 0, 0, 217, 171, 127, 129, 83, 39, 41, 56, 70, 72, 0, 0, 0, 0, 0, 219, 209, 202, 216, 129, 43, 57, 70, 77, 64, 0, 0, 0, 0, 0, 237, 156, 81, 106, 112, 117, 142, 167, 159, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 130, 235, 221, 207, 193, 179, 166, 152, 138, 124, 110, 96, 0, 0, 25, 134, 240, 226, 212, 198, 184, 170, 156, 142, 128, 114, 100, 0, 0, 34, 123, 209, 195, 201, 207, 193, 179, 165, 151, 137, 123, 109, 0, 0, 51, 61, 67, 53, 139, 225, 211, 197, 183, 169, 155, 141, 127, 0, 0, 79, 68, 54, 40, 86, 132, 118, 164, 210, 196, 182, 168, 154, 0, 0, 112, 101, 87, 73, 59, 45, 31, 117, 203, 189, 175, 168, 180, 0, 0, 153, 143, 129, 115, 101, 87, 73, 79, 85, 71, 57, 76, 196, 0, 0, 205, 194, 180, 166, 152, 138, 124, 110, 96, 82, 68, 74, 140, 0, 0, 221, 211, 197, 183, 169, 155, 141, 147, 153, 139, 125, 111, 97, 0, 0, 128, 117, 103, 89, 75, 61, 47, 133, 219, 205, 191, 177, 163, 0, 0, 163, 152, 138, 124, 110, 96, 82, 128, 174, 160, 0, 0, 0, 0, 0, 203, 193, 179, 165, 151, 137, 123, 109, 102, 114, 0, 0, 0, 0, 0, 134, 123, 109, 95, 81, 67, 53, 39, 58, 178, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 15, 16, 16, 64, 128, 128, 192, 255, 255, 64, 128, 128, 1, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        #[rustfmt::skip]
+        const GDAL_C10_CUBIC_15: [u8; 900] = [10, 25, 51, 97, 161, 198, 134, 89, 57, 43, 49, 67, 105, 0, 0, 29, 44, 70, 115, 119, 117, 133, 108, 75, 62, 67, 86, 123, 0, 0, 53, 68, 95, 152, 72, 14, 144, 143, 97, 84, 87, 110, 148, 0, 0, 78, 93, 119, 176, 103, 49, 170, 167, 122, 109, 112, 135, 172, 0, 0, 103, 118, 146, 214, 136, 78, 209, 200, 146, 133, 136, 160, 197, 0, 0, 127, 142, 165, 198, 139, 99, 193, 200, 173, 158, 163, 178, 188, 0, 0, 152, 167, 165, 52, 73, 110, 49, 122, 208, 185, 199, 176, 80, 0, 0, 177, 192, 198, 37, 74, 132, 32, 130, 251, 225, 243, 194, 71, 0, 0, 201, 196, 184, 70, 109, 158, 73, 141, 208, 194, 200, 185, 89, 0, 0, 226, 141, 37, 71, 145, 185, 108, 75, 73, 59, 65, 77, 87, 0, 0, 131, 85, 28, 90, 181, 224, 137, 76, 57, 44, 0, 0, 0, 0, 0, 35, 50, 77, 122, 166, 190, 152, 114, 82, 69, 0, 0, 0, 0, 0, 60, 75, 101, 147, 111, 81, 151, 139, 106, 93, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 31, 59, 87, 115, 143, 171, 199, 187, 55, 43, 71, 99, 0, 0, 25, 40, 63, 100, 124, 147, 184, 208, 191, 68, 51, 75, 112, 0, 0, 51, 61, 74, 118, 138, 153, 182, 208, 188, 71, 49, 86, 135, 0, 0, 93, 112, 133, 127, 165, 170, 62, 61, 86, 59, 69, 115, 174, 0, 0, 153, 168, 195, 196, 137, 75, 67, 81, 100, 105, 133, 140, 131, 0, 0, 184, 194, 219, 244, 124, 28, 123, 155, 161, 177, 179, 143, 93, 0, 0, 112, 131, 159, 186, 199, 194, 162, 175, 209, 244, 140, 83, 151, 0, 0, 57, 72, 91, 134, 173, 182, 132, 132, 165, 215, 163, 120, 146, 0, 0, 53, 44, 32, 77, 102, 104, 78, 78, 107, 143, 163, 162, 120, 0, 0, 187, 105, 0, 4, 36, 64, 48, 68, 89, 91, 110, 121, 90, 0, 0, 217, 171, 132, 139, 80, 21, 27, 44, 70, 72, 0, 0, 0, 0, 0, 219, 209, 202, 216, 129, 43, 57, 70, 77, 64, 0, 0, 0, 0, 0, 237, 156, 81, 106, 112, 117, 142, 167, 159, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 130, 235, 221, 207, 193, 179, 166, 152, 138, 124, 110, 96, 0, 0, 25, 134, 240, 226, 212, 198, 184, 170, 156, 142, 128, 114, 100, 0, 0, 34, 123, 231, 205, 207, 210, 195, 179, 164, 150, 136, 123, 109, 0, 0, 51, 61, 54, 28, 139, 251, 227, 203, 181, 168, 154, 141, 127, 0, 0, 79, 68, 34, 15, 76, 136, 109, 169, 231, 210, 196, 168, 154, 0, 0, 112, 101, 86, 73, 51, 26, 3, 114, 226, 201, 183, 168, 180, 0, 0, 153, 143, 128, 114, 98, 82, 67, 71, 74, 59, 31, 76, 196, 0, 0, 205, 194, 193, 179, 165, 151, 138, 108, 77, 64, 42, 74, 140, 0, 0, 221, 211, 207, 193, 179, 164, 149, 153, 153, 139, 125, 111, 97, 0, 0, 128, 117, 91, 77, 63, 46, 22, 133, 219, 205, 191, 177, 163, 0, 0, 163, 152, 136, 122, 108, 92, 72, 134, 174, 160, 0, 0, 0, 0, 0, 203, 193, 179, 165, 151, 137, 123, 109, 102, 114, 0, 0, 0, 0, 0, 134, 123, 109, 95, 81, 67, 53, 39, 58, 178, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 15, 16, 16, 64, 128, 128, 192, 255, 255, 64, 128, 128, 1, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let src10 = make_byte_dataset(10, 10, GT, 3857, &[&C10_R, &C10_G, &C10_B, &C10_A], &["Red", "Green", "Blue", "Alpha"]);
+        let bil15 = warp(&[&src10], &WarpOptions { size: Some((15, 15)), resampling: Resampling::Bilinear, ..base.clone() }).unwrap();
+        let cub15 = warp(&[&src10], &WarpOptions { size: Some((15, 15)), resampling: Resampling::Cubic, ..base }).unwrap();
+        assert_eq!(as_u8(&bil15), &GDAL_C10_BILINEAR_15[..]);
+        assert_eq!(as_u8(&cub15), &GDAL_C10_CUBIC_15[..]);
+        assert_ne!(as_u8(&bil15), as_u8(&cub15));
+    }
+
+    /// Reference: GDAL 3.13.3. Covers `AlphaBand::None` (`-nosrcalpha`), `AlphaBand::Last`
+    /// (`-dstalpha` on RGB and `-srcalpha` on untagged RGB), explicit `AlphaBand::Band`,
+    /// multi-source Porter-Duff compositing (`warp` and `warp_onto`), `dst_nodata` interaction,
+    /// non-alpha invariance, and invalid alpha band errors.
+    #[test]
+    fn alpha_band_options_compositing_and_validation() {
+        const GT: [f64; 6] = [-9_462_000.0, 100.0, 0.0, 4_300_000.0, 0.0, -100.0];
+        const SRC_R: [u8; 64] = [
+            10, 39, 68, 97, 126, 155, 184, 213, 23, 55, 87, 119, 151, 183, 215, 247, 36, 71, 250, 250, 176, 211, 246, 41, 49, 87, 250, 250,
+            201, 239, 37, 75, 62, 103, 144, 185, 226, 27, 68, 109, 75, 119, 163, 207, 11, 55, 99, 143, 88, 135, 182, 229, 36, 83, 130, 177,
+            101, 151, 201, 11, 61, 111, 161, 211,
+        ];
+        const SRC_G: [u8; 64] = [
+            10, 28, 46, 64, 82, 100, 118, 136, 48, 52, 84, 88, 120, 124, 156, 160, 86, 104, 5, 5, 158, 176, 166, 184, 124, 128, 5, 5, 196,
+            200, 204, 208, 162, 180, 198, 216, 178, 196, 214, 232, 200, 204, 236, 240, 216, 220, 12, 16, 238, 16, 246, 24, 14, 32, 22, 40,
+            36, 40, 44, 48, 52, 56, 60, 64,
+        ];
+        const SRC_B: [u8; 64] = [
+            20, 237, 214, 191, 168, 145, 122, 99, 37, 14, 231, 208, 185, 162, 139, 116, 54, 31, 250, 250, 202, 179, 156, 133, 71, 48, 250,
+            250, 219, 196, 173, 150, 88, 65, 42, 19, 236, 213, 190, 167, 105, 82, 59, 36, 13, 230, 207, 184, 122, 99, 76, 53, 30, 247, 224,
+            201, 139, 116, 93, 70, 47, 24, 241, 218,
+        ];
+        const SRC_A: [u8; 64] = [
+            255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 0, 0, 255, 255, 255, 0, 255, 255, 0, 0,
+            255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 0, 15, 16, 64, 128, 192, 255, 1, 0, 255, 255, 255, 255, 255, 255, 255, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        #[rustfmt::skip]
+        const GDAL_NOSRCALPHA_12: [u8; 576] = [
+            10, 25, 44, 63, 83, 102, 121, 140, 160, 179, 198, 213, 17, 32, 52, 72, 93, 113, 133, 154, 174, 194, 215, 230, 25, 41, 67, 105, 128, 143, 153, 171, 193, 215, 216, 213, 34, 51, 94, 197, 225, 219, 181, 189, 212, 235, 158, 75, 43, 61, 108, 222, 250, 240, 199, 207, 211, 155, 100, 58, 51, 70, 113, 209, 236, 233, 211, 204, 177, 69, 61, 81, 60, 80, 111, 151, 179, 200, 217, 142, 62, 63, 83, 103, 69, 90, 118, 146, 175, 183, 131, 80, 48, 76, 105, 126, 77, 99, 129, 159, 188, 178, 48, 37, 67, 97, 126, 149, 86, 109, 140, 171, 202, 193, 64, 55, 86, 117, 148, 171, 95, 119, 151, 183, 156, 108, 60, 73, 105, 137, 170, 194, 101, 126, 159, 193, 106, 19, 53, 86, 119, 153, 186, 211,
+            10, 19, 31, 43, 55, 67, 79, 91, 103, 115, 127, 136, 29, 35, 44, 61, 71, 80, 97, 106, 116, 133, 142, 148, 54, 58, 62, 69, 72, 83, 118, 130, 137, 153, 161, 164, 80, 87, 82, 31, 19, 41, 130, 159, 167, 165, 172, 180, 105, 111, 97, 23, 5, 34, 148, 182, 188, 186, 190, 196, 130, 134, 120, 54, 39, 66, 168, 196, 200, 205, 209, 212, 156, 163, 170, 167, 173, 181, 181, 189, 199, 210, 220, 228, 181, 187, 196, 213, 223, 223, 202, 202, 192, 129, 118, 124, 206, 189, 183, 227, 221, 200, 186, 185, 160, 43, 17, 20, 232, 139, 80, 212, 152, 58, 50, 56, 56, 28, 28, 36, 137, 82, 48, 126, 90, 35, 34, 38, 44, 42, 46, 52, 36, 38, 41, 43, 46, 49, 51, 54, 57, 59, 62, 64,
+            20, 129, 233, 218, 202, 187, 172, 157, 141, 126, 111, 99, 29, 77, 142, 206, 211, 196, 180, 165, 150, 134, 119, 108, 40, 28, 53, 198, 225, 210, 192, 176, 161, 146, 130, 119, 51, 40, 65, 210, 245, 236, 206, 188, 172, 157, 142, 130, 63, 51, 75, 215, 250, 243, 217, 199, 184, 168, 153, 142, 74, 62, 78, 188, 213, 213, 220, 210, 195, 180, 164, 153, 85, 74, 65, 74, 67, 87, 204, 222, 206, 191, 176, 164, 97, 85, 70, 54, 39, 44, 108, 173, 218, 202, 187, 176, 108, 96, 81, 66, 50, 35, 20, 124, 229, 214, 198, 187, 119, 108, 92, 77, 62, 46, 31, 136, 240, 225, 210, 198, 131, 119, 104, 88, 73, 58, 42, 87, 152, 216, 221, 210, 139, 127, 112, 97, 81, 66, 51, 36, 60, 205, 230, 218,
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 128, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 128, 0, 255, 255, 248, 220, 212, 220, 248, 255, 255, 255, 128, 0, 255, 255, 220, 78, 43, 78, 220, 255, 255, 255, 128, 0, 255, 255, 212, 42, 0, 43, 212, 255, 255, 255, 128, 0, 255, 255, 220, 78, 43, 78, 220, 255, 255, 255, 128, 0, 255, 255, 248, 220, 212, 220, 248, 255, 255, 255, 128, 0, 135, 135, 140, 156, 176, 197, 218, 239, 234, 149, 64, 0, 55, 55, 63, 89, 123, 158, 194, 229, 220, 79, 22, 0, 215, 215, 216, 222, 228, 236, 243, 250, 248, 220, 106, 0, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        #[rustfmt::skip]
+        const GDAL_RGB_DSTALPHA_REPROJ: [u8; 252] = [
+            11, 36, 63, 89, 116, 142, 169, 195, 215, 25, 54, 104, 135, 151, 172, 202, 217, 209, 40, 71, 211, 250, 211, 202, 204, 139, 52, 55, 89, 179, 216, 216, 179, 107, 63, 90, 69, 106, 145, 184, 143, 74, 60, 99, 128, 84, 124, 166, 207, 107, 51, 93, 135, 166, 98, 141, 186, 99, 55, 81, 126, 171, 204,
+            12, 27, 44, 60, 77, 93, 109, 126, 137, 55, 61, 68, 72, 105, 130, 144, 160, 164, 98, 110, 29, 5, 103, 177, 181, 182, 191, 141, 149, 103, 94, 151, 193, 202, 212, 218, 183, 192, 213, 226, 212, 204, 165, 104, 111, 226, 96, 205, 140, 84, 85, 62, 23, 32, 75, 41, 72, 56, 44, 48, 52, 55, 59,
+            21, 196, 217, 199, 178, 157, 137, 116, 100, 40, 20, 185, 222, 199, 177, 156, 135, 119, 59, 39, 202, 250, 225, 196, 175, 154, 138, 78, 59, 136, 153, 195, 215, 194, 173, 157, 98, 78, 57, 36, 78, 167, 213, 192, 177, 117, 97, 76, 55, 34, 134, 232, 211, 196, 136, 116, 95, 74, 53, 55, 137, 230, 215,
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        ];
+        #[rustfmt::skip]
+        const SRC2_A: [u8; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 255, 255, 128, 128, 128, 128, 128, 128, 255, 255, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128];
+        #[rustfmt::skip]
+        const GDAL_COMP_BILINEAR_12: [u8; 576] = [
+            10, 25, 44, 63, 83, 102, 121, 140, 160, 179, 0, 0, 17, 32, 52, 72, 93, 113, 133, 154, 174, 194, 0, 0, 25, 41, 62, 81, 103, 126, 150, 171, 193, 215, 0, 0, 34, 51, 69, 0, 0, 0, 170, 189, 212, 235, 0, 0, 125, 124, 110, 32, 5, 13, 117, 121, 130, 170, 199, 180, 128, 128, 116, 46, 19, 22, 113, 114, 121, 129, 194, 174, 128, 128, 126, 120, 120, 114, 65, 115, 173, 137, 172, 152, 180, 161, 136, 116, 112, 101, 124, 175, 194, 178, 150, 129, 172, 152, 126, 109, 107, 105, 188, 203, 170, 158, 129, 106, 128, 128, 127, 127, 127, 125, 136, 140, 133, 128, 107, 84, 161, 136, 104, 72, 99, 147, 195, 182, 150, 118, 85, 61, 154, 129, 96, 62, 149, 236, 202, 169, 136, 102, 69, 44,
+            10, 19, 31, 43, 55, 67, 79, 91, 103, 115, 0, 0, 29, 35, 44, 61, 71, 80, 97, 106, 116, 133, 0, 0, 54, 58, 64, 79, 86, 95, 121, 130, 137, 153, 0, 0, 80, 87, 95, 0, 0, 0, 150, 159, 167, 165, 0, 0, 118, 120, 132, 230, 250, 218, 134, 119, 121, 119, 49, 47, 127, 128, 137, 201, 216, 189, 133, 116, 117, 125, 46, 43, 128, 127, 130, 140, 144, 132, 91, 76, 78, 116, 35, 27, 80, 75, 67, 76, 96, 82, 62, 53, 74, 126, 137, 131, 57, 73, 78, 68, 96, 94, 83, 79, 105, 212, 238, 235, 127, 127, 128, 127, 127, 130, 139, 140, 138, 131, 227, 219, 118, 173, 207, 129, 165, 220, 221, 217, 211, 213, 209, 203, 219, 217, 214, 212, 209, 206, 204, 201, 198, 196, 193, 191,
+            20, 129, 233, 218, 202, 187, 172, 157, 141, 126, 0, 0, 29, 77, 142, 206, 211, 196, 180, 165, 150, 134, 0, 0, 40, 28, 47, 190, 219, 204, 191, 176, 161, 146, 0, 0, 51, 40, 35, 0, 0, 0, 199, 188, 172, 157, 0, 0, 124, 124, 107, 39, 5, 10, 121, 123, 123, 123, 93, 105, 128, 128, 114, 67, 42, 42, 112, 113, 118, 126, 91, 102, 128, 128, 125, 114, 109, 122, 74, 49, 73, 118, 79, 91, 155, 165, 179, 171, 157, 167, 144, 82, 52, 53, 68, 80, 145, 155, 169, 165, 153, 169, 210, 130, 57, 42, 57, 68, 127, 128, 127, 128, 128, 130, 141, 126, 111, 124, 45, 57, 125, 136, 151, 167, 182, 197, 213, 168, 103, 39, 34, 46, 116, 128, 143, 158, 174, 189, 204, 219, 195, 50, 25, 37,
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 128, 128, 128, 255, 255, 255, 255, 128, 128, 255, 255, 255, 128, 128, 128, 255, 255, 255, 255, 128, 128, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 128, 128, 135, 136, 136, 159, 191, 191, 255, 255, 255, 128, 128, 128, 135, 136, 136, 159, 191, 191, 255, 255, 255, 128, 128, 128, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+        ];
+
+        let src_rgba = make_byte_dataset(8, 8, GT, 3857, &[&SRC_R, &SRC_G, &SRC_B, &SRC_A], &["Red", "Green", "Blue", "Alpha"]);
+        let src_rgb = make_byte_dataset(8, 8, GT, 3857, &[&SRC_R, &SRC_G, &SRC_B], &["Red", "Green", "Blue"]);
+        let base = WarpOptions { kernel_version: KernelVersion::Gdal313, grid_invariant: false, ..Default::default() };
+
+        // 1. Explicit opt-out (`AlphaBand::None`, matching `-nosrcalpha`).
+        let no_alpha = warp(
+            &[&src_rgba],
+            &WarpOptions { size: Some((12, 12)), resampling: Resampling::Bilinear, src_alpha: AlphaBand::None, ..base.clone() },
+        )
+        .unwrap();
+        assert_eq!(as_u8(&no_alpha), &GDAL_NOSRCALPHA_12[..]);
+
+        // 2. Adding destination alpha (`AlphaBand::Last`, matching `-dstalpha`) to 3-band RGB.
+        let rgb_da = warp(
+            &[&src_rgb],
+            &WarpOptions {
+                dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+                resampling: Resampling::Bilinear,
+                dst_alpha: AlphaBand::Last,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(rgb_da.raster.bands, 4);
+        assert_eq!(rgb_da.band_color_interp(4), "Alpha");
+        assert_eq!(as_u8(&rgb_da), &GDAL_RGB_DSTALPHA_REPROJ[..]);
+
+        // 3. Source alpha without destination alpha drops the alpha band and blends onto opaque background.
+        let src_only = warp(
+            &[&src_rgb],
+            &WarpOptions { size: Some((12, 12)), resampling: Resampling::Bilinear, src_alpha: AlphaBand::Last, ..base.clone() },
+        )
+        .unwrap();
+        assert_eq!(src_only.raster.bands, 2);
+
+        // 4. Multi-source Porter-Duff compositing via `warp(&[&s1, &s2])` and `warp_onto`.
+        let r2: Vec<u8> = SRC_R.iter().map(|v| 255 - v).collect();
+        let g2: Vec<u8> = SRC_G.iter().map(|v| 255 - v).collect();
+        let b2: Vec<u8> = SRC_B.iter().map(|v| 255 - v).collect();
+        let src2 = make_byte_dataset(8, 8, GT, 3857, &[&r2, &g2, &b2, &SRC2_A], &["Red", "Green", "Blue", "Alpha"]);
+        let comp_opts = WarpOptions { size: Some((12, 12)), resampling: Resampling::Bilinear, ..base.clone() };
+        let comp = warp(&[&src_rgba, &src2], &comp_opts).unwrap();
+        assert_eq!(as_u8(&comp), &GDAL_COMP_BILINEAR_12[..]);
+        let after_s1 = warp(&[&src_rgba], &comp_opts).unwrap();
+        let onto = warp_onto(&[&src2], &comp_opts, &after_s1.raster.data).unwrap();
+        assert_eq!(as_u8(&onto), &GDAL_COMP_BILINEAR_12[..]);
+
+        // 5. Explicit 1-based band index for non-last alpha band (band 2 of 4).
+        let mid_alpha = make_byte_dataset(8, 8, GT, 3857, &[&SRC_R, &SRC_A, &SRC_G, &SRC_B], &["Red", "Alpha", "Green", "Blue"]);
+        // Auto only detects the last band, so mid-band alpha is ignored by default.
+        let mid_auto = warp(&[&mid_alpha], &comp_opts).unwrap();
+        let mid_none = warp(&[&mid_alpha], &WarpOptions { src_alpha: AlphaBand::None, ..comp_opts.clone() }).unwrap();
+        assert_eq!(as_u8(&mid_auto), as_u8(&mid_none));
+        // Explicit Band(2) treats band 2 as alpha and preserves the same data bands as RGBA.
+        let mid_explicit =
+            warp(&[&mid_alpha], &WarpOptions { src_alpha: AlphaBand::Band(2), dst_alpha: AlphaBand::Band(2), ..comp_opts.clone() })
+                .unwrap();
+        let rgba_ref = warp(&[&src_rgba], &comp_opts).unwrap();
+        let n = 12 * 12;
+        assert_eq!(&as_u8(&mid_explicit)[0..n], &as_u8(&rgba_ref)[0..n]);
+        assert_eq!(&as_u8(&mid_explicit)[n..2 * n], &as_u8(&rgba_ref)[3 * n..4 * n]);
+        assert_eq!(&as_u8(&mid_explicit)[2 * n..3 * n], &as_u8(&rgba_ref)[n..2 * n]);
+        assert_eq!(&as_u8(&mid_explicit)[3 * n..4 * n], &as_u8(&rgba_ref)[2 * n..3 * n]);
+
+        // 6. Rasters without an alpha band (untagged 4-band and 1-band tagged Alpha) are unchanged.
+        let untagged = make_byte_dataset(8, 8, GT, 3857, &[&SRC_R, &SRC_G, &SRC_B, &SRC_A], &["Undefined"; 4]);
+        assert_eq!(
+            as_u8(&warp(&[&untagged], &comp_opts).unwrap()),
+            as_u8(
+                &warp(&[&untagged], &WarpOptions { src_alpha: AlphaBand::None, dst_alpha: AlphaBand::None, ..comp_opts.clone() }).unwrap()
+            ),
+        );
+        let one_alpha = make_byte_dataset(8, 8, GT, 3857, &[&SRC_A], &["Alpha"]);
+        assert_eq!(
+            as_u8(&warp(&[&one_alpha], &comp_opts).unwrap()),
+            as_u8(&warp(&[&one_alpha], &WarpOptions { src_alpha: AlphaBand::None, dst_alpha: AlphaBand::None, ..comp_opts }).unwrap()),
+        );
+
+        // 7. Invalid alpha band indices return errors.
+        assert!(warp(&[&src_rgba], &WarpOptions { src_alpha: AlphaBand::Band(0), ..Default::default() }).is_err());
+        assert!(warp(&[&src_rgba], &WarpOptions { src_alpha: AlphaBand::Band(5), ..Default::default() }).is_err());
+        assert!(warp(&[&one_alpha], &WarpOptions { src_alpha: AlphaBand::Last, ..Default::default() }).is_err());
+        assert!(warp(&[&src_rgba], &WarpOptions { dst_alpha: AlphaBand::Band(5), ..Default::default() }).is_err());
     }
 }
