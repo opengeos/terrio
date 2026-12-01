@@ -1644,6 +1644,12 @@ impl LazyRaster {
         {
             ds.raster.metadata = header.raster.metadata.clone();
         }
+        // The metadata domains a VRT declares describe the whole image too, as GDAL reports them.
+        if let Inner::Source(header, _) = &self.inner
+            && header.driver == RasterDriver::VRT
+        {
+            ds.metadata_domains = header.metadata_domains.clone();
+        }
         Ok(ds)
     }
 

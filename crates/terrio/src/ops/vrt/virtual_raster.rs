@@ -449,33 +449,11 @@ impl VirtualRaster {
         let band_elements = self.root.children.iter().filter(|e| e.name == "VRTRasterBand");
         header.band_metadata = Vec::with_capacity(self.layout.bands.len());
         for (index, (band, element)) in self.layout.bands.iter().zip(band_elements).enumerate() {
-            let text = |name: &str| element.child(name).map(xml_text).filter(|t| !t.is_empty()).map(str::to_string);
-            let number = |name: &str| element.child(name).and_then(|e| e.text.trim().parse::<f64>().ok());
-            let mut items = Vec::new();
-            for (domain, domain_items) in vrt_metadata(element) {
-                if domain.is_empty() {
-                    items = domain_items;
-                } else {
-                    header.metadata_domains.push((Some(index), domain, domain_items));
-                }
-            }
-            header.band_metadata.push(crate::BandMetadata {
-                description: text("Description"),
-                scale: number("Scale"),
-                offset: number("Offset"),
-                unit: text("UnitType"),
-                color_interp: Some(band.color_interp.clone().unwrap_or_else(|| "Undefined".into())),
-                items,
-                ..Default::default()
-            });
+            let mut declared = declared_band_metadata(element, index, &mut header.metadata_domains);
+            declared.color_interp = Some(band.color_interp.clone().unwrap_or_else(|| "Undefined".into()));
+            header.band_metadata.push(declared);
         }
-        for (domain, items) in vrt_metadata(&self.root) {
-            if domain.is_empty() {
-                header.raster.metadata = items;
-            } else {
-                header.metadata_domains.push((None, domain, items));
-            }
-        }
+        declared_dataset_metadata(&self.root, &mut header);
         let mask = if let Some(band) = self.root.child("MaskBand").and_then(|e| e.child("VRTRasterBand")) {
             let mut root = self.root.clone();
             root.attrs.retain(|(k, _)| k != "subClass");
@@ -535,6 +513,45 @@ fn vrt_metadata(element: &xml::Element) -> Vec<(String, Vec<(String, String)>)> 
     }
     domains.retain(|(_, items)| !items.is_empty());
     domains
+}
+
+/// The description, scale, offset, unit and default-domain metadata a `VRTRasterBand` element
+/// declares, as GDAL's `VRTRasterBand::XMLInit` reads them (GDAL 3.13.2); its named metadata
+/// domains are added to `domains` as band `index` (from 0). Scale and offset are read as C's
+/// `atof` reads them (`abc` is 0); empty elements, like absent ones, declare nothing.
+pub(crate) fn declared_band_metadata(
+    element: &xml::Element,
+    index: usize,
+    domains: &mut Vec<crate::dataset::MetadataDomain>,
+) -> crate::BandMetadata {
+    let text = |name: &str| element.child(name).map(xml_text).filter(|t| !t.is_empty());
+    let mut band = crate::BandMetadata {
+        description: text("Description").map(str::to_string),
+        scale: text("Scale").map(crate::ops::dem::atof),
+        offset: text("Offset").map(crate::ops::dem::atof),
+        unit: text("UnitType").map(str::to_string),
+        ..Default::default()
+    };
+    for (domain, items) in vrt_metadata(element) {
+        if domain.is_empty() {
+            band.items = items;
+        } else {
+            domains.push((Some(index), domain, items));
+        }
+    }
+    band
+}
+
+/// Sets `header`'s dataset metadata items and named domains from the `<Metadata>` of a VRT's
+/// root element (see [`vrt_metadata`]).
+pub(crate) fn declared_dataset_metadata(root: &xml::Element, header: &mut crate::RasterDataset) {
+    for (domain, items) in vrt_metadata(root) {
+        if domain.is_empty() {
+            header.raster.metadata = items;
+        } else {
+            header.metadata_domains.push((None, domain, items));
+        }
+    }
 }
 
 /// Open a local, archived or remote VRT and resolve relative sources from its location. Refused

@@ -39,13 +39,17 @@ fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
     items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
-/// The VRT at `path` opened lazily and read eagerly, with the same metadata both ways; the lazy one.
+/// The VRT at `path` opened lazily, read eagerly and read whole from the lazy one, with the same
+/// metadata every way; the lazy one.
 fn open_both(path: &str) -> terrio::LazyRaster {
-    let lazy = terrio::open_raster_lazy(path).unwrap();
+    let mut lazy = terrio::open_raster_lazy(path).unwrap();
     let eager = terrio::open_raster(path).unwrap();
-    assert_eq!(eager.band_metadata, lazy.band_metadata());
-    assert_eq!(eager.metadata_domains, lazy.metadata_domains());
-    assert_eq!(eager.raster.metadata, lazy.metadata());
+    let read = lazy.read().unwrap();
+    for ds in [&eager, &read] {
+        assert_eq!(ds.band_metadata, lazy.band_metadata());
+        assert_eq!(ds.metadata_domains, lazy.metadata_domains());
+        assert_eq!(ds.raster.metadata, lazy.metadata());
+    }
     assert_eq!(lazy.header().band_metadata, lazy.band_metadata());
     lazy
 }
@@ -264,4 +268,96 @@ fn repeated_metadata_elements_merge_as_gdal() {
     assert_eq!((band.description.as_deref(), band.unit.as_deref(), band.scale, band.offset), (None, None, Some(2.5), None));
     assert_eq!(r.metadata_domains(), [(Some(0), "IMAGE_STRUCTURE".to_string(), pairs(&[("NBITS", "4")]))]);
     assert!(r.metadata().is_empty());
+}
+
+#[test]
+fn unscale_applies_declared_scale_and_offset() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = vrt(dir.path(), "meta.vrt", META_VRT);
+    // `gdal_translate -unscale -ot Float32 meta.vrt` (GDAL 3.13.2): source values 1 and 2 at
+    // scale 0.5 and offset 10, not the source bands' own scale 9 and offset -9.
+    let unscaled = terrio::ops::pixel::unscale(&terrio::open_raster(&path).unwrap(), &Default::default()).unwrap();
+    let values = unscaled.raster.data.to_f64_vec();
+    assert_eq!((values[0], values[32 * 32]), (10.5, 11.0));
+    assert!(values[..32 * 32].iter().all(|v| *v == 10.5) && values[32 * 32..].iter().all(|v| *v == 11.0));
+}
+
+#[test]
+fn scale_and_offset_read_as_c_atof() {
+    let dir = tempfile::tempdir().unwrap();
+    let band = |n: usize, extra: &str| {
+        format!(
+            r#"<VRTRasterBand dataType="Float32" band="{n}">{extra}<SimpleSource><SourceFilename relativeToVRT="1">meta.tif</SourceFilename><SourceBand>1</SourceBand></SimpleSource></VRTRasterBand>"#
+        )
+    };
+    let xml = format!(
+        r#"<VRTDataset rasterXSize="32" rasterYSize="32">{}{}{}</VRTDataset>"#,
+        band(1, "<Scale>abc</Scale><Offset>0.5abc</Offset>"),
+        band(2, "<Scale></Scale><Offset> 1e1x</Offset>"),
+        band(3, "<Scale>-0</Scale>"),
+    );
+    let r = open_both(&vrt(dir.path(), "malformed.vrt", &xml));
+    // GDAL 3.13.2 (CPLAtof): band 1 scale 0, offset 0.5; band 2 scale 1 (the empty element
+    // declares none), offset 10; band 3 scale -0.
+    let declared = |b: &BandMetadata| (b.scale, b.offset);
+    let bands = r.band_metadata();
+    assert_eq!(
+        [declared(&bands[0]), declared(&bands[1]), declared(&bands[2])],
+        [(Some(0.0), Some(0.5)), (None, Some(10.0)), (Some(-0.0), None)]
+    );
+}
+
+/// A 3-band 16 x 16 Byte multispectral raster and its 32 x 32 panchromatic band in `dir`.
+fn pansharpen_sources(dir: &Path) {
+    for (name, size, bands, cell) in [("ms.tif", 16, 3, 2.0), ("pan.tif", 32, 1, 1.0)] {
+        let cfg = RasterConfig { cols: size, rows: size, bands, data_type: DataType::U8, ..Default::default() };
+        let values = (0..bands * size * size).map(|i| (50 + 10 * (i / (size * size))) as f64).collect();
+        let mut ds = RasterDataset::new(Raster::from_data(cfg, values).unwrap(), false);
+        ds.set_geo_transform([0.0, cell, 0.0, 32.0, 0.0, -cell]);
+        terrio::write_raster_dataset(&ds, dir.join(name).to_str().unwrap(), &Default::default()).unwrap();
+    }
+}
+
+const PANSHARPENED_VRT: &str = r#"<VRTDataset subClass="VRTPansharpenedDataset">
+<Metadata domain="DSDOM"><MDI key="K">v</MDI></Metadata>
+<Metadata><MDI key="DS_KEY">ds</MDI></Metadata>
+<VRTRasterBand band="1" dataType="Byte" subClass="VRTPansharpenedRasterBand"><Description>red</Description><Scale>0.5</Scale><Offset>1</Offset><UnitType>dn</UnitType><Metadata><MDI key="A">1</MDI></Metadata><Metadata domain="BD"><MDI key="X">y</MDI></Metadata></VRTRasterBand>
+<VRTRasterBand band="2" dataType="Byte" subClass="VRTPansharpenedRasterBand"></VRTRasterBand>
+<VRTRasterBand band="3" dataType="Byte" subClass="VRTPansharpenedRasterBand"><Description>blue</Description></VRTRasterBand>
+<PansharpeningOptions><PanchroBand><SourceFilename relativeToVRT="1">pan.tif</SourceFilename><SourceBand>1</SourceBand></PanchroBand>
+<SpectralBand dstBand="1"><SourceFilename relativeToVRT="1">ms.tif</SourceFilename><SourceBand>1</SourceBand></SpectralBand>
+<SpectralBand dstBand="2"><SourceFilename relativeToVRT="1">ms.tif</SourceFilename><SourceBand>2</SourceBand></SpectralBand>
+<SpectralBand dstBand="3"><SourceFilename relativeToVRT="1">ms.tif</SourceFilename><SourceBand>3</SourceBand></SpectralBand>
+</PansharpeningOptions></VRTDataset>
+"#;
+
+#[test]
+fn pansharpened_band_declarations_match_gdal() {
+    let dir = tempfile::tempdir().unwrap();
+    pansharpen_sources(dir.path());
+    let path = dir.path().join("pan.vrt");
+    std::fs::write(&path, PANSHARPENED_VRT).unwrap();
+    let r = open_both(path.to_str().unwrap());
+    // GDAL 3.13.2: band 1 `red`, scale 0.5, offset 1, unit `dn`, A=1, BD X=y; band 2 nothing;
+    // band 3 `blue`; dataset DS_KEY=ds and DSDOM K=v.
+    assert_eq!(
+        r.band_metadata(),
+        [
+            BandMetadata {
+                description: Some("red".into()),
+                scale: Some(0.5),
+                offset: Some(1.0),
+                unit: Some("dn".into()),
+                items: pairs(&[("A", "1")]),
+                ..Default::default()
+            },
+            BandMetadata::default(),
+            BandMetadata { description: Some("blue".into()), ..Default::default() },
+        ]
+    );
+    assert_eq!(r.metadata(), pairs(&[("DS_KEY", "ds")]));
+    assert_eq!(
+        r.metadata_domains(),
+        [(Some(0), "BD".to_string(), pairs(&[("X", "y")])), (None, "DSDOM".to_string(), pairs(&[("K", "v")]))]
+    );
 }

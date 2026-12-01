@@ -384,10 +384,23 @@ impl PansharpenVrt {
             })
             .collect::<Result<Vec<_>>>()?;
         header.driver = crate::formats::RasterDriver::VRT;
-        if let Some(metadata) = self.root.child("Metadata") {
-            header.raster.metadata =
-                metadata.children.iter().filter_map(|e| e.attr("key").map(|key| (key.to_string(), e.text.clone()))).collect();
+        // What each output band's element declares, found by its number as for nodata above.
+        let mut domains = Vec::new();
+        let declared = (0..self.outputs.len())
+            .map(|i| {
+                self.root
+                    .children
+                    .iter()
+                    .find(|e| e.name == "VRTRasterBand" && e.attr("band").and_then(|v| v.trim().parse::<usize>().ok()) == Some(i + 1))
+                    .map(|e| crate::ops::vrt::declared_band_metadata(e, i, &mut domains))
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
+        if declared.iter().any(|band| *band != crate::BandMetadata::default()) {
+            header.band_metadata = declared;
         }
+        header.metadata_domains = domains;
+        crate::ops::vrt::declared_dataset_metadata(&self.root, &mut header);
         Ok(LazyRaster::from_source(header, Box::new(Reader { description: self, layout, headers, cache })))
     }
 }
@@ -431,6 +444,10 @@ struct Reader {
 impl WindowSource for Reader {
     fn overviews(&self) -> Vec<(usize, usize)> {
         Vec::new()
+    }
+    /// The VRT's own `<Metadata>` items describe the whole image, as GDAL reports them.
+    fn whole_read_keeps_metadata(&self) -> bool {
+        true
     }
     fn block_size(&self) -> Option<(usize, usize)> {
         // XML block sizes are validated hints; request processing uses fixed,

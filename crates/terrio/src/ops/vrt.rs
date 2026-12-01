@@ -29,6 +29,7 @@
 mod virtual_raster;
 pub use virtual_raster::{SUPPLIED_VRT_DEPTH, SuppliedSource, VirtualRaster, open_virtual_raster};
 pub(crate) use virtual_raster::{SourceInventoryScope, resolve_reference, source_input_paths, subdataset_parts};
+pub(crate) use virtual_raster::{declared_band_metadata, declared_dataset_metadata};
 
 use super::{Grid, Resampling, common_type, convert_value, data_type_name, parse_data_type};
 use crate::crs::SpatialRef;
@@ -434,12 +435,7 @@ fn is_float_working(dt: DataType) -> bool {
 /// Opens a VRT file and reads its pixels.
 #[cfg(not(target_family = "wasm"))]
 pub fn read_vrt(path: &str) -> Result<RasterDataset> {
-    let mut lazy = open_virtual_raster(path)?;
-    let mut ds = lazy.read()?;
-    // The dataset and band metadata domains the VRT declares, as GDAL reports them for the file
-    // (a window read keeps only the bands' stored widths).
-    ds.metadata_domains = lazy.metadata_domains().to_vec();
-    Ok(ds)
+    open_virtual_raster(path)?.read()
 }
 
 /// Opens a VRT file and reads its pixels.
