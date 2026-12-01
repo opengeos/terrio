@@ -215,14 +215,15 @@ fn sample(b: &[u8], t: DataType) -> f64 {
 }
 
 /// Converts an HFA `0.0..=1.0` floating-point color component to `0..=255` as GDAL 3.13.3's
-/// `HFARasterBand` / `HFARasterAttributeTable` scales `Red`, `Green`, `Blue` and `Opacity`.
+/// `HFARasterBand` / `HFARasterAttributeTable` scales `Red`, `Green`, `Blue` and `Opacity`
+/// (`min(255, floor(v * 256))` for finite values in `0..=1`).
 fn scale_hfa_color(v: f64) -> u8 {
     if !v.is_finite() || v <= 0.0 {
         0
     } else if v >= 1.0 {
         255
     } else {
-        (v * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8
+        (v * 256.0).floor().clamp(0.0, 255.0) as u8
     }
 }
 
@@ -778,5 +779,69 @@ mod tests {
         }
         let err = read_bytes(&b).unwrap_err();
         assert!(matches!(err, Error::ResourceLimit(_)), "{err:?}");
+    }
+
+    #[test]
+    fn hfa_color_scaling_matches_gdal_truncation() {
+        // Matches GDAL 3.13.3 `HFARasterBand` / `HFARasterAttributeTable`: `min(255, int(v * 256))`
+        // for finite `0..=1` components (so 0.1 -> 25, not 26).
+        assert_eq!(scale_hfa_color(0.0), 0);
+        assert_eq!(scale_hfa_color(0.1), 25);
+        assert_eq!(scale_hfa_color(0.5), 128);
+        assert_eq!(scale_hfa_color(1.0 / 256.0), 1);
+        assert_eq!(scale_hfa_color(255.0 / 256.0), 255);
+        assert_eq!(scale_hfa_color(0.999), 255);
+        assert_eq!(scale_hfa_color(1.0), 255);
+        assert_eq!(scale_hfa_color(1.5), 255);
+        assert_eq!(scale_hfa_color(-0.1), 0);
+        assert_eq!(scale_hfa_color(f64::NAN), 0);
+        assert_eq!(scale_hfa_color(f64::INFINITY), 0);
+        assert_eq!(scale_hfa_color(f64::NEG_INFINITY), 0);
+        for n in 0u8..=255 {
+            assert_eq!(scale_hfa_color(f64::from(n) / 255.0), n);
+        }
+
+        // End-to-end check: fractional 0.1 in an HFA descriptor table scales to 25 in both
+        // the band color table and the band RAT.
+        let mut b = imagine(1, 1, 1, 1, 1, &packed_block(0, &[0]));
+        let table_at = 2048usize;
+        let cols_base = 2304usize;
+        let col_stride = 160usize;
+        let col_names = ["Red", "Green", "Blue", "Opacity"];
+        let col_values: [[f64; 2]; 4] = [[0.1, 1.0], [0.5, 0.0], [0.0, 0.1], [1.0, 0.5]];
+        let headers_base = cols_base + col_names.len() * col_stride;
+        let data_base = headers_base + col_names.len() * 32;
+        b.resize(data_base + col_names.len() * 16, 0);
+
+        b[500..504].copy_from_slice(&(table_at as u32).to_le_bytes());
+        b[table_at + 12..table_at + 16].copy_from_slice(&(cols_base as u32).to_le_bytes());
+        b[table_at + 88..table_at + 88 + 10].copy_from_slice(b"Edsc_Table");
+        for (i, name) in col_names.iter().enumerate() {
+            let at = cols_base + i * col_stride;
+            let hdr = headers_base + i * 32;
+            let dat = data_base + i * 16;
+            let next = if i + 1 < col_names.len() { (at + col_stride) as u32 } else { 0 };
+            b[at..at + 4].copy_from_slice(&next.to_le_bytes());
+            b[at + 16..at + 20].copy_from_slice(&(hdr as u32).to_le_bytes());
+            b[at + 24..at + 24 + name.len()].copy_from_slice(name.as_bytes());
+            b[at + 88..at + 88 + 11].copy_from_slice(b"Edsc_Column");
+            // Edsc_Column data header: num_rows = 2, data_ptr = dat, raw_type = 1 (Real f64).
+            b[hdr..hdr + 4].copy_from_slice(&2u32.to_le_bytes());
+            b[hdr + 4..hdr + 8].copy_from_slice(&(dat as u32).to_le_bytes());
+            b[hdr + 8..hdr + 10].copy_from_slice(&1u16.to_le_bytes());
+            b[dat..dat + 8].copy_from_slice(&col_values[i][0].to_le_bytes());
+            b[dat + 8..dat + 16].copy_from_slice(&col_values[i][1].to_le_bytes());
+        }
+
+        let ds = read_bytes(&b).unwrap();
+        assert_eq!(ds.color_table, vec![[25, 128, 0, 255], [255, 0, 25, 128]]);
+        let rat = ds.band_rat(1).unwrap();
+        assert_eq!(
+            rat.rows,
+            vec![
+                vec![RatValue::Integer(25), RatValue::Integer(128), RatValue::Integer(0), RatValue::Integer(255)],
+                vec![RatValue::Integer(255), RatValue::Integer(0), RatValue::Integer(25), RatValue::Integer(128)],
+            ]
+        );
     }
 }

@@ -452,36 +452,46 @@ pub(crate) fn parse_rat_xml(el: &Element) -> crate::Result<Option<RasterAttribut
     indexed_cols.sort_by_key(|(idx, _)| *idx);
     let columns: Vec<RatColumn> = indexed_cols.into_iter().map(|(_, c)| c).collect();
 
-    let mut rows: Vec<Vec<RatValue>> = Vec::new();
+    let row_index = |pos: usize, row_el: &Element| row_el.attr("index").and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(pos);
+    let mut row_count = 0usize;
     for (pos, row_el) in el.children_named("Row").enumerate() {
-        let index = row_el.attr("index").and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(pos);
+        let index = row_index(pos, row_el);
         if index >= MAX_XML_RAT_ROWS {
             return Err(crate::Error::ResourceLimit(format!("XML RAT row index {index} exceeds limit {MAX_XML_RAT_ROWS}")));
         }
-        if index >= rows.len() {
-            let new_len = index + 1;
-            check_rat_storage(new_len, columns.len(), 0, "XML RAT")?;
-            let grow = new_len - rows.len();
-            crate::dataset::fallible::reserve(&mut rows, grow, "XML RAT rows").map_err(|e| crate::Error::ResourceLimit(e.to_string()))?;
-            for _ in 0..grow {
-                let mut default_row = Vec::new();
-                crate::dataset::fallible::reserve(&mut default_row, columns.len(), "XML RAT row")
+        row_count = row_count.max(index + 1);
+    }
+
+    let mut rows: Vec<Vec<RatValue>> = Vec::new();
+    if row_count > 0 {
+        check_rat_storage(row_count, columns.len(), 0, "XML RAT")?;
+        crate::dataset::fallible::reserve(&mut rows, row_count, "XML RAT rows").map_err(|e| crate::Error::ResourceLimit(e.to_string()))?;
+        rows.resize_with(row_count, Vec::new);
+        for (pos, row_el) in el.children_named("Row").enumerate() {
+            let index = row_index(pos, row_el);
+            let cells = &mut rows[index];
+            cells.clear();
+            if cells.capacity() < columns.len() {
+                crate::dataset::fallible::reserve(cells, columns.len(), "XML RAT row")
                     .map_err(|e| crate::Error::ResourceLimit(e.to_string()))?;
-                for col in &columns {
-                    default_row.push(col.field_type.default_value());
-                }
-                rows.push(default_row);
+            }
+            let mut field_iter = row_el.children_named("F");
+            for col in &columns {
+                let text = field_iter.next().map(|f| f.text.as_str()).unwrap_or("");
+                cells.push(parse_cell(col.field_type, text));
             }
         }
-        let mut cells = Vec::new();
-        crate::dataset::fallible::reserve(&mut cells, columns.len(), "XML RAT row")
-            .map_err(|e| crate::Error::ResourceLimit(e.to_string()))?;
-        let mut field_iter = row_el.children_named("F");
-        for col in &columns {
-            let text = field_iter.next().map(|f| f.text.as_str()).unwrap_or("");
-            cells.push(parse_cell(col.field_type, text));
+        if !columns.is_empty() {
+            for row in &mut rows {
+                if row.is_empty() {
+                    crate::dataset::fallible::reserve(row, columns.len(), "XML RAT row")
+                        .map_err(|e| crate::Error::ResourceLimit(e.to_string()))?;
+                    for col in &columns {
+                        row.push(col.field_type.default_value());
+                    }
+                }
+            }
         }
-        rows[index] = cells;
     }
 
     let rat = RasterAttributeTable { table_type, linear_binning, columns, rows };
@@ -597,5 +607,48 @@ mod tests {
         assert_eq!(rat.rows[0], vec![RatValue::Integer(0), RatValue::String(String::new())]);
         assert_eq!(rat.rows[1], vec![RatValue::Integer(0), RatValue::String(String::new())]);
         assert_eq!(rat.rows[2], vec![RatValue::Integer(7), RatValue::String("forest".into())]);
+    }
+
+    #[test]
+    fn xml_rat_handles_out_of_order_duplicate_and_dense_rows() {
+        let xml = "<GDALRasterAttributeTable tableType=\"thematic\">\
+            <FieldDefn index=\"0\"><Name>V</Name><Type>0</Type><Usage>5</Usage></FieldDefn>\
+            <FieldDefn index=\"1\"><Name>Area</Name><Type>1</Type><Usage>0</Usage></FieldDefn>\
+            <FieldDefn index=\"2\"><Name>Name</Name><Type>2</Type><Usage>2</Usage></FieldDefn>\
+            <FieldDefn index=\"3\"><Name>Valid</Name><Type>3</Type><Usage>0</Usage></FieldDefn>\
+            <Row index=\"3\"><F>30</F><F>3.5</F><F>water</F><F>true</F></Row>\
+            <Row index=\"1\"><F>10</F><F>1.0</F><F>old</F><F>false</F></Row>\
+            <Row index=\"1\"><F>11</F><F>1.5</F><F>urban</F><F>true</F></Row>\
+        </GDALRasterAttributeTable>";
+        let root = crate::drivers::vector::xml::parse(xml).unwrap();
+        let rat = parse_rat_xml(&root).unwrap().unwrap();
+        assert_eq!(rat.row_count(), 4);
+        assert_eq!(rat.rows[0], vec![RatValue::Integer(0), RatValue::Real(0.0), RatValue::String(String::new()), RatValue::Boolean(false)]);
+        assert_eq!(
+            rat.rows[1],
+            vec![RatValue::Integer(11), RatValue::Real(1.5), RatValue::String("urban".into()), RatValue::Boolean(true)]
+        );
+        assert_eq!(rat.rows[2], vec![RatValue::Integer(0), RatValue::Real(0.0), RatValue::String(String::new()), RatValue::Boolean(false)]);
+        assert_eq!(
+            rat.rows[3],
+            vec![RatValue::Integer(30), RatValue::Real(3.5), RatValue::String("water".into()), RatValue::Boolean(true)]
+        );
+
+        // A valid dense table with thousands of consecutive rows parses cleanly with a single
+        // pre-allocation and budget check.
+        let mut dense = String::from(
+            "<GDALRasterAttributeTable tableType=\"thematic\">\
+             <FieldDefn index=\"0\"><Name>V</Name><Type>0</Type><Usage>5</Usage></FieldDefn>\
+             <FieldDefn index=\"1\"><Name>C</Name><Type>0</Type><Usage>1</Usage></FieldDefn>",
+        );
+        for i in 0..4_000usize {
+            dense.push_str(&format!("<Row index=\"{i}\"><F>{i}</F><F>{}</F></Row>", i * 2));
+        }
+        dense.push_str("</GDALRasterAttributeTable>");
+        let root = crate::drivers::vector::xml::parse(&dense).unwrap();
+        let rat = parse_rat_xml(&root).unwrap().unwrap();
+        assert_eq!(rat.row_count(), 4_000);
+        assert_eq!(rat.rows[0], vec![RatValue::Integer(0), RatValue::Integer(0)]);
+        assert_eq!(rat.rows[3_999], vec![RatValue::Integer(3_999), RatValue::Integer(7_998)]);
     }
 }
