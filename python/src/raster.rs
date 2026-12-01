@@ -441,8 +441,9 @@ impl PyRaster {
 
     /// The description and metadata of each band, for formats that report them per band (GRIB):
     /// one dictionary per band with its `description`, `color_interp` (GDAL's name, or `None`) and
-    /// metadata `items` (GDAL's default domain), or an empty list. JPEG 2000 colour channels
-    /// also retain their `color_association` from the stored CDEF box.
+    /// metadata `items` (GDAL's default domain), or an empty list. A band that declares them also
+    /// has its `scale`, `offset` and `unit` (GeoTIFF, VRT), and JPEG 2000 colour channels retain
+    /// their `color_association` from the stored CDEF box.
     #[getter]
     fn band_metadata<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         self.inner
@@ -452,6 +453,15 @@ impl PyRaster {
                 let d = PyDict::new(py);
                 d.set_item("description", &m.description)?;
                 d.set_item("color_interp", &m.color_interp)?;
+                // Only those the band declares, as `Raster.write` takes them.
+                for (key, value) in [("scale", m.scale), ("offset", m.offset)] {
+                    if let Some(value) = value {
+                        d.set_item(key, value)?;
+                    }
+                }
+                if let Some(unit) = &m.unit {
+                    d.set_item("unit", unit)?;
+                }
                 if let Some(association) = m.color_association {
                     d.set_item("color_association", association)?;
                 }

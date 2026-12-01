@@ -434,7 +434,12 @@ fn is_float_working(dt: DataType) -> bool {
 /// Opens a VRT file and reads its pixels.
 #[cfg(not(target_family = "wasm"))]
 pub fn read_vrt(path: &str) -> Result<RasterDataset> {
-    open_virtual_raster(path)?.read()
+    let mut lazy = open_virtual_raster(path)?;
+    let mut ds = lazy.read()?;
+    // The dataset and band metadata domains the VRT declares, as GDAL reports them for the file
+    // (a window read keeps only the bands' stored widths).
+    ds.metadata_domains = lazy.metadata_domains().to_vec();
+    Ok(ds)
 }
 
 /// Opens a VRT file and reads its pixels.

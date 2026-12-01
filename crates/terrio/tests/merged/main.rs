@@ -160,6 +160,8 @@ mod vector_ops;
 mod vector_pc_hardening;
 #[path = "../vector_sql.rs"]
 mod vector_sql;
+#[path = "../vrt_band_metadata.rs"]
+mod vrt_band_metadata;
 #[path = "../white_is_zero.rs"]
 mod white_is_zero;
 #[path = "../wkt2.rs"]
