@@ -697,6 +697,18 @@ def test_clip_chunked_avoids_full_raster_mask(tmp_path, monkeypatch):
     assert mask_shapes[0][0] <= 6 and mask_shapes[0][1] <= 6
     xr.testing.assert_identical(clipped_disk, clipped_fc_null.compute())
 
+    # 7. Stale GeoJSON bbox narrower than coordinates must not discard covered pixels.
+    poly_stale_bbox = {
+        "type": "Polygon",
+        "bbox": [500100.0, 4099860.0, 500110.0, 4099870.0],
+        "coordinates": poly_coords,
+    }
+    mask_shapes.clear()
+    clipped_stale_bbox = da.terrio.clip(poly_stale_bbox, from_disk=False, drop=True)
+    assert len(mask_shapes) == 1
+    assert mask_shapes[0][0] <= 6 and mask_shapes[0][1] <= 6
+    xr.testing.assert_identical(clipped_disk, clipped_stale_bbox.compute())
+
 
 def test_clip_reproject_pad(files):
     da = txr.open_rasterio(files["dem"], masked=True)

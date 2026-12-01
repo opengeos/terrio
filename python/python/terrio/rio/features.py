@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -547,7 +547,7 @@ def sieve(
     return res
 
 
-def _coords(geom: dict[str, Any]) -> Iterator[tuple[float, float]]:
+def _coords(geom: Mapping[str, Any] | None) -> Iterator[tuple[float, float]]:
     """Every coordinate of a GeoJSON geometry, feature or collection.
 
     Args:
@@ -556,6 +556,8 @@ def _coords(geom: dict[str, Any]) -> Iterator[tuple[float, float]]:
     Yields:
         tuple: `(x, y)`.
     """
+    if geom is None:
+        return
     if "features" in geom:
         for feat in geom["features"]:
             yield from _coords(feat["geometry"] if "geometry" in feat else feat)

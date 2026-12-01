@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import copy
 import math
-from collections.abc import Hashable, Iterable
+from collections.abc import Hashable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -429,20 +429,43 @@ def _clip_window(
             return windows.Window(0, 0, 0, 0)
         minx, miny, maxx, maxy = layer_bounds
     else:
-        all_bounds: list[tuple[float, float, float, float]] = []
+        # Derive bounds directly from coordinates rather than trusting any
+        # GeoJSON `bbox` member, which may be stale or 3-D (6 elements).
+        minx = math.inf
+        miny = math.inf
+        maxx = -math.inf
+        maxy = -math.inf
+        found = False
         for geom in geometries:
             if geom is None:
                 continue
-            try:
-                all_bounds.append(features.bounds(geom))
-            except (ValueError, TypeError):
+            mapping = features._geo_interface(geom)
+            if not isinstance(mapping, Mapping):
                 return None
-        if not all_bounds:
+            if mapping.get("type") == "Feature" and mapping.get("geometry") is None:
+                continue
+            inner = mapping.get("geometry") or mapping
+            if not isinstance(inner, Mapping) or not (
+                "coordinates" in inner or "geometries" in inner or "features" in inner
+            ):
+                return None
+            try:
+                for x, y in features._coords(inner):
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        return None
+                    if x < minx:
+                        minx = x
+                    if y < miny:
+                        miny = y
+                    if x > maxx:
+                        maxx = x
+                    if y > maxy:
+                        maxy = y
+                    found = True
+            except (TypeError, ValueError, KeyError, IndexError):
+                return None
+        if not found:
             return windows.Window(0, 0, 0, 0)
-        minx = min(b[0] for b in all_bounds)
-        miny = min(b[1] for b in all_bounds)
-        maxx = max(b[2] for b in all_bounds)
-        maxy = max(b[3] for b in all_bounds)
     if not all(math.isfinite(v) for v in (minx, miny, maxx, maxy)):
         return None
     corners = (
