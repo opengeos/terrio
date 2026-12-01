@@ -993,9 +993,10 @@ fn non_tiff_msk_and_msk_ovr_match_gdal_precedence() {
     for suffix in [".msk", ".ovr", ".msk.ovr"] {
         std::fs::copy(msk_fixture_dir().join(format!("masked.tif{suffix}")), format!("{png_path}{suffix}")).unwrap();
     }
-    // Every level's data and mask matches GDAL's `msk_overviews` fixture.
+    // Every level's data and mask matches GDAL's `msk_overviews` fixture, and `file_list()`
+    // matches GDAL 3.13.3's `GetFileList()`.
     assert_msk_levels(&png_path, &expected);
-    assert_eq!(file_names(&png_path), ["masked.png.ovr", "masked.png.msk.ovr", "masked.png.msk"]);
+    assert_eq!(file_names(&png_path), ["masked.png", "masked.png.ovr", "masked.png.msk.ovr", "masked.png.msk"]);
 
     // Adding `.ovr.msk` beside base `.msk` must NOT be read or listed.
     let (w, h) = expected[0].size;
@@ -1012,7 +1013,7 @@ fn non_tiff_msk_and_msk_ovr_match_gdal_precedence() {
     terrio::write_raster_dataset(&ovr_msk_ds, tmp.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
     std::fs::rename(&tmp, format!("{png_path}.ovr.msk")).unwrap();
     assert_msk_levels(&png_path, &expected);
-    assert_eq!(file_names(&png_path), ["masked.png.ovr", "masked.png.msk.ovr", "masked.png.msk"]);
+    assert_eq!(file_names(&png_path), ["masked.png", "masked.png.ovr", "masked.png.msk.ovr", "masked.png.msk"]);
 
     // Without `.msk.ovr`, base `.msk` still suppresses `.ovr.msk` (levels have no mask).
     std::fs::remove_file(format!("{png_path}.msk.ovr")).unwrap();
@@ -1030,7 +1031,7 @@ fn non_tiff_msk_and_msk_ovr_match_gdal_precedence() {
     assert!(!r.has_mask());
     assert!(r.level_has_own_mask(0));
     assert_eq!(r.read_level_mask(Window::full(w, h), Some(0)).unwrap(), Some(vec![0; w * h]));
-    assert_eq!(file_names(&png_path), ["masked.png.ovr", "masked.png.ovr.msk"]);
+    assert_eq!(file_names(&png_path), ["masked.png", "masked.png.ovr", "masked.png.ovr.msk"]);
 }
 
 /// Mismatched bands/types and corrupt `.ovr` sidecars beside non-TIFF formats are ignored without
