@@ -80,6 +80,7 @@ pub(crate) fn apply(pam: common::Pam, ds: &mut RasterDataset) {
         r.cell_size_y = gt[5].abs();
         r.x_min = gt[0];
         r.y_min = gt[3] + gt[5] * r.rows as f64;
+        ds.geotransform_present = Some(true);
     }
     if !ds.has_nodata
         && let Some(nd) = pam.nodata

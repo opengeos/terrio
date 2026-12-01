@@ -180,7 +180,6 @@ struct PngWindow {
     bands: usize,
     bits: usize,
     line_size: usize,
-    referenced: bool,
     has_color_table: bool,
     stream: Mutex<Option<PngStream>>,
 }
@@ -218,7 +217,6 @@ impl PngWindow {
             bands: meta.bands,
             bits: meta.bits,
             line_size,
-            referenced: meta.gt.is_some(),
             has_color_table: !ds.color_table.is_empty(),
             // Opened on first pixel read so metadata-only opens keep no inflate buffer or row buffer.
             stream: Mutex::new(None),
@@ -237,10 +235,6 @@ impl PngWindow {
 }
 
 impl crate::cog::WindowSource for PngWindow {
-    fn geotransform_present(&self) -> Option<bool> {
-        Some(self.referenced)
-    }
-
     fn has_color_table_metadata(&self) -> bool {
         self.has_color_table
     }
@@ -412,7 +406,6 @@ struct JpegWindow {
     cols: usize,
     rows: usize,
     bands: usize,
-    referenced: bool,
     /// `(scale_denom, width, height)` for each DCT-scaled overview, largest first.
     overviews: Vec<(usize, usize, usize)>,
     state: Mutex<crate::jpeg::LazyJpegState>,
@@ -443,7 +436,6 @@ impl JpegWindow {
             cols: header.width,
             rows: header.height,
             bands: header.components,
-            referenced: gt.is_some(),
             overviews,
             state: Mutex::new(crate::jpeg::LazyJpegState::new(source, header)),
         };
@@ -452,10 +444,6 @@ impl JpegWindow {
 }
 
 impl crate::cog::WindowSource for JpegWindow {
-    fn geotransform_present(&self) -> Option<bool> {
-        Some(self.referenced)
-    }
-
     fn overviews(&self) -> Vec<(usize, usize)> {
         self.overviews.iter().map(|&(_, w, h)| (w, h)).collect()
     }
@@ -1528,5 +1516,75 @@ mod tests {
         let mut jpg_new = crate::LazyRaster::open(jpg_path.to_str().unwrap()).unwrap();
         let new_full = jpg_new.read_window(crate::Window::new(0, 0, 16, 16), &crate::WindowOptions::default()).unwrap();
         assert!(new_full.raster.data.to_f64_vec().iter().all(|&v| (v - 220.0).abs() <= 2.0));
+    }
+
+    /// Lazy PNG and JPEG rasters whose geotransform comes only from a PAM `.aux.xml` sidecar
+    /// (with no world file and no CRS) report `geotransform_present() == true` and preserve that
+    /// transform when exported to GeoTIFF, while unreferenced sources stay unreferenced.
+    #[test]
+    fn lazy_png_and_jpeg_preserve_pam_geotransform_on_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (16usize, 12usize);
+        let pixels = vec![42u8; cols * rows];
+        let pam_gt = [500_000.0, 2.5, 0.0, 4_000_000.0, 0.0, -2.5];
+        let pam_xml = "<PAMDataset><GeoTransform>500000.0, 2.5, 0.0, 4000000.0, 0.0, -2.5</GeoTransform></PAMDataset>\n";
+
+        let png_pam = dir.path().join("pam.png");
+        let png_plain = dir.path().join("plain.png");
+        for path in [&png_pam, &png_plain] {
+            let file = std::fs::File::create(path).unwrap();
+            let mut enc = png::Encoder::new(file, cols as u32, rows as u32);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&pixels).unwrap();
+        }
+        std::fs::write(dir.path().join("pam.png.aux.xml"), pam_xml).unwrap();
+
+        let jpg_pam = dir.path().join("pam.jpg");
+        let jpg_plain = dir.path().join("plain.jpg");
+        for path in [&jpg_pam, &jpg_plain] {
+            let enc = jpeg_encoder::Encoder::new_file(path, 90).unwrap();
+            enc.encode(&pixels, cols as u16, rows as u16, jpeg_encoder::ColorType::Luma).unwrap();
+        }
+        std::fs::write(dir.path().join("pam.jpg.aux.xml"), pam_xml).unwrap();
+
+        for (label, src_path) in [("png", &png_pam), ("jpeg", &jpg_pam)] {
+            let lazy = crate::LazyRaster::open(src_path.to_str().unwrap()).unwrap();
+            assert!(lazy.is_lazy(), "{label} should open lazily");
+            assert!(lazy.geotransform_present(), "{label} PAM transform must report geotransform_present");
+            assert!(lazy.has_geo_transform(), "{label} PAM transform must report has_geo_transform");
+            assert_eq!(lazy.geo_transform(), pam_gt, "{label} lazy geo_transform");
+
+            let out_tif = dir.path().join(format!("{label}_pam_out.tif"));
+            crate::ops::translate::translate_path_to_file(
+                src_path.to_str().unwrap(),
+                &crate::ops::translate::TranslateOptions::default(),
+                crate::ops::overview::OverviewSelection::Auto,
+                out_tif.to_str().unwrap(),
+                &crate::RasterWriteOptions::default(),
+            )
+            .unwrap();
+            let exported = crate::LazyRaster::open(out_tif.to_str().unwrap()).unwrap();
+            assert!(exported.geotransform_present(), "{label} exported GeoTIFF must stay referenced");
+            assert_eq!(exported.geo_transform(), pam_gt, "{label} exported GeoTIFF must keep PAM transform");
+        }
+
+        for (label, src_path) in [("png", &png_plain), ("jpeg", &jpg_plain)] {
+            let lazy = crate::LazyRaster::open(src_path.to_str().unwrap()).unwrap();
+            assert!(lazy.is_lazy(), "{label} plain should open lazily");
+            assert!(!lazy.geotransform_present(), "{label} plain must report unreferenced");
+
+            let out_tif = dir.path().join(format!("{label}_plain_out.tif"));
+            crate::ops::translate::translate_path_to_file(
+                src_path.to_str().unwrap(),
+                &crate::ops::translate::TranslateOptions::default(),
+                crate::ops::overview::OverviewSelection::Auto,
+                out_tif.to_str().unwrap(),
+                &crate::RasterWriteOptions::default(),
+            )
+            .unwrap();
+            let exported = crate::LazyRaster::open(out_tif.to_str().unwrap()).unwrap();
+            assert!(!exported.geotransform_present(), "{label} plain exported GeoTIFF must stay unreferenced");
+        }
     }
 }

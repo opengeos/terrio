@@ -2448,7 +2448,10 @@ fn upsample_mcu_row(
 /// Decodes a baseline or progressive JPEG byte slice whole into an interleaved [`Image`] using
 /// the row-streaming decoder.
 fn decode_streaming_bytes(b: &[u8], color: Color) -> Result<Image> {
-    let source = JpegSource::Bytes(Arc::new(b.to_vec()));
+    let mut bytes = Vec::new();
+    crate::dataset::fallible::reserve(&mut bytes, b.len(), "a JPEG stream").map_err(|e| DecodeError::Resource(e.to_string()))?;
+    bytes.extend_from_slice(b);
+    let source = JpegSource::Bytes(Arc::new(bytes));
     let header = JpegHeader::parse(&source, color)?;
     let (w, h, n) = (header.width, header.height, header.components);
     // Reserve the full output image fallibly before indexing/opening scans so a scanless header
