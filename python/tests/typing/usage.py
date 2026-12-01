@@ -451,11 +451,23 @@ def hyperspectral_api(tmp: Path) -> None:
     print(sensor, cube.shape, data.shape, len(profile["values"]), raster.count)
 
 
+def thread_budget_api(threads: int) -> int | None:
+    """Exercises `set_max_threads`, `max_threads`, and `thread_limit` typing."""
+    terrio.set_max_threads(threads)
+    current: int | None = terrio.max_threads()
+    with terrio.thread_limit(threads):
+        pass
+    return current
+
+
 def main() -> None:
     """Runs every example in a temporary directory."""
+    current_max: int | None = terrio.max_threads()
+    print(current_max)
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
-        raster = rasters(tmp)
+        with terrio.thread_limit(2):
+            raster = rasters(tmp)
         filled_dem: terrio.Raster = terrio.fill_nodata(
             raster, max_distance=20, interpolation="nearest", smoothing_iterations=1
         )
