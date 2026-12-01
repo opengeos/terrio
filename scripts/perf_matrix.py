@@ -4280,6 +4280,7 @@ PATHS["grib"] = [
     "crates/terrio/src/drivers/grib.rs",
     "crates/terrio/src/drivers/grib/*",
     "crates/terrio/src/drivers/jp2.rs",  # JPEG 2000 messages
+    "crates/terrio/src/drivers/jp2/*",  # `tile_index`: the codestream's tile reads
     "crates/terrio/src/cog.rs",  # `WindowSource`: the lazy window and band reads
     "crates/terrio/src/geotiff.rs",  # `FileCursor`, the local file's positioned reads
     "crates/terrio/src/formats.rs",  # `remote_is_grib`: a URL's driver

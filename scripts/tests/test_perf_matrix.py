@@ -732,6 +732,7 @@ def test_changed_files_choose_the_formats_to_measure():
                                                          "grib"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/grib/remote.rs"]) == ["grib"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/jp2.rs"]) == ["grib"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/jp2/tile_index.rs"]) == ["grib"]
     assert perf_matrix.touched(["crates/terrio/src/cog.rs"]) == ["geotiff", "geotiff-write", "geotiff-real", "grib"]
     assert perf_matrix.touched(["crates/terrio/src/geotiff.rs"]) == ["geotiff", "geotiff-real", "grib"]
     assert perf_matrix.touched(["crates/terrio/src/formats.rs"]) == ["grib"]
