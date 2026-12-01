@@ -4072,7 +4072,12 @@ class Mcp(Cli):
             `(call, close)`: `call(name, args)` returns a tool call's content text and raises
             `RuntimeError` for an error result; `close()` ends the session and returns the peak
             memory in MB of the server and its commands.
+
+        Raises:
+            RuntimeError: On Python before 3.11, which ignores `PYTHONSAFEPATH`.
         """
+        if sys.version_info < (3, 11):
+            raise RuntimeError("the mcp formats need Python 3.11 or later (PYTHONSAFEPATH)")
         p = subprocess.Popen([sys.executable, "-m", "terrio", "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL,
                              text=True, encoding="utf-8", env={**os.environ, "PYTHONSAFEPATH": "1"})
