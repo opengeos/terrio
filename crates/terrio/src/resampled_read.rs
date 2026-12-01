@@ -596,7 +596,12 @@ impl LazyRaster {
     /// The pixels of a read, `(bands, rows, cols)`.
     fn resample_bands(&mut self, read: &Read, kinds: &[MaskKind]) -> Result<RasterData> {
         let vrt = self.driver() == crate::formats::RasterDriver::VRT;
-        if !read.full.is_copy(read.buf) && (read.fixed.is_none() || (vrt && read.fixed == Some(None))) {
+        // When a non-TIFF source (such as a VRT) has an external `.ovr` sidecar and Auto overview
+        // selection chooses one of those `.ovr` levels, GDAL 3.13.3 reads from the `.ovr` rather
+        // than forwarding the read to the VRT's underlying sources.
+        let uses_sidecar_ovr =
+            self.has_sidecar_ovr() && read.fixed.is_none() && self.overview_of(read, read.full, &self.level_overviews(None)).is_some();
+        if !read.full.is_copy(read.buf) && !uses_sidecar_ovr && (read.fixed.is_none() || (vrt && read.fixed == Some(None))) {
             let mut options = ResampledReadOptions {
                 bands: read.bands.clone(),
                 window: Some(read.full.fwindow),
@@ -704,7 +709,7 @@ impl LazyRaster {
             } else if level.is_some() {
                 dataset.set_sample_bits(0);
             }
-        } else if self.dataset().is_none() {
+        } else if self.dataset().is_none() || self.has_sidecar_ovr() {
             // Include the base even without overviews. Every candidate width must be known.
             dataset.set_sample_bits(self.widest_sample_bits().unwrap_or(0));
         }
@@ -926,12 +931,16 @@ impl LazyRaster {
                     None
                 };
                 let mut resampled = self.resampled_read(read, request, dataset);
-                let maxima: Option<Vec<Option<f64>>> = self.dataset().map(|ds| {
-                    bands
-                        .iter()
-                        .map(|&band| ds.band_sample_bits(band - 1).and_then(|bits| nbits_max(u32::from(bits), ds.raster.data_type)))
-                        .collect()
-                });
+                let maxima: Option<Vec<Option<f64>>> = if request.level.is_none() {
+                    self.dataset().map(|ds| {
+                        bands
+                            .iter()
+                            .map(|&band| ds.band_sample_bits(band - 1).and_then(|bits| nbits_max(u32::from(bits), ds.raster.data_type)))
+                            .collect()
+                    })
+                } else {
+                    None
+                };
                 if dataset && let Some(maxima) = &maxima {
                     // GDAL 3.13.3's shared dataset kernel uses the final selected band's NBITS.
                     resampled.max = maxima.last().copied().flatten();

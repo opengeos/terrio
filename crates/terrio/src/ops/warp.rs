@@ -2041,7 +2041,9 @@ impl WarpSource for crate::LazyRaster {
         crate::LazyRaster::read_mask(self, window, overview)
     }
     fn with_dataset(&self, visit: &mut dyn FnMut(&RasterDataset)) -> Result<bool> {
-        if let Some(dataset) = self.dataset() {
+        if let Some(dataset) = self.dataset()
+            && !self.has_sidecar_ovr()
+        {
             visit(dataset);
             Ok(true)
         } else {
