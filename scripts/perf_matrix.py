@@ -1723,9 +1723,9 @@ class Shapefile:
     A shapefile is several files (`.shp`, `.shx`, `.dbf`, `.prj`, `.cpg` and `.qix`): each fixture
     is a directory holding one, so a case's HTTP requests are those under the fixture's name.
     terrio reads a bbox with `terrio.open_vector`, and every feature or two columns with
-    `terrio.open_stream`. It searches a local file's `.qix`, but downloads a URL's `.shp`, `.shx`,
-    `.dbf`, `.prj` and `.cpg` whole, without the `.qix`, before reading them, where GDAL reads them,
-    and the `.qix`, by range requests.
+    `terrio.open_stream`. It searches a local file's `.qix`; for a URL it downloads the `.shp`, `.shx`,
+    `.dbf`, `.prj` and `.cpg` whole, without the `.qix`, before reading them. GDAL reads those files
+    and the `.qix` by range requests instead.
     """
 
     # name: (geometry, rows, .qix, encoding); the features of GeoParquet's sources. The encoding is

@@ -408,7 +408,10 @@ Shapefile fixtures are GDAL translations of the vector sources, written with `SP
 (a `.qix` quadtree) or `NO`, and an `ENCODING`: `UTF-8`, `LATIN1`, `CP1251` or `CP932` (a
 `.cpg`), or `LDID/77` (no `.cpg`, and GBK declared by the `.dbf` header's language driver id, as
 older files do). Outside UTF-8, the `class` values with an `e` take a character of the encoding
-(`é`, `ж`, `森` or `林`), so their decoding is compared. Each fixture is a directory holding one
+(`é`, `ж`, `森` or `林`), so their decoding is compared. These characters decode alike in both
+tools; terrio (glibc's iconv mapping) and GDAL 3.13.3 (GNU libiconv) decode six CP932 codes
+differently, such as 0x8160 (`～` against the wave dash `〜`), and user-defined or unassigned CP936,
+CP949 and CP950 codes, so the fixtures avoid them (#1278). Each fixture is a directory holding one
 shapefile, since a shapefile is several files: a case's bytes include its `.shx`, `.dbf`, `.prj`,
 `.cpg` and `.qix`, and its HTTP requests also include requests for sidecars that are not there
 (terrio asks for each of the `.shx`, `.dbf`, `.prj` and `.cpg`, such as `poly_ldid77`'s missing
