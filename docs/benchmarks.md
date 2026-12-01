@@ -642,6 +642,25 @@ copies a source's overviews by default where `terrio convert -f COG` computes th
 resampling, so both are given
 `OVERVIEW_RESAMPLING=AVERAGE` and GDAL `OVERVIEWS=IGNORE_EXISTING`.
 
+The `mcp` and `mcp-vector` formats run the same commands as tool calls to terrio's MCP server
+(`terrio mcp`, started as `python -m terrio mcp` with `PYTHONSAFEPATH=1`, which the commands it
+starts inherit, as `-P` for `cli`), against the same GDAL programs, so a case compared with its
+`cli` twin gives the cost of the MCP layer. terrio's read is one `tools/call` on a warm session;
+its `init` is a cold session: the server's start, `initialize` and an `info` call of the warm-up
+file. The server runs each call as a `python -m terrio <command>` process of its own, so a warm
+call costs at least the command's process; it checks whether the command has exited every 50 ms,
+so a call's reply waits for the next check, and the `mcp` rows measure that wait too, not only the
+command (in a quick run, `info` took 53.9 ms as a tool call against 34.0 ms as a command).
+`info`'s output is the JSON document of the reply's text, followed by nothing but
+`terrio: warning:` lines, which `cli` leaves in its standard error: the server appends the
+command's standard error and cuts a text over 100,000 bytes. The server's own standard error is
+discarded. Peak memory is the largest of the server and the commands it ran, the warm-up's
+included; bytes are not counted (the report prints `-`), as the commands are the server's
+children. The server is not killed with a timed-out worker: the worker's end closes the server's
+standard input, and the server then kills the command it runs. These formats are selected by
+changes to the server and how it starts (`crates/terrio-cli/src/mcp.rs`, `lib.rs`, the Python
+command line); the commands' own changes select `cli` and `cli-vector`.
+
 ### Real data
 
 The `geotiff-real` and `geoparquet-real` formats read public files, and COGs GDAL makes from one
@@ -691,6 +710,7 @@ python scripts/perf_matrix.py fixtures --format vector-ops   # the FlatGeobuf fi
 python scripts/perf_matrix.py run --format vector-ops --access clip
 python scripts/perf_matrix.py run --format cli             # commands, on the GeoTIFF fixtures
 python scripts/perf_matrix.py run --format cli-vector      # a command, on the FlatGeobuf fixtures
+python scripts/perf_matrix.py run --format mcp             # the same commands as MCP tool calls
 
 python scripts/perf_matrix.py fixtures --format rasterize    # the FlatGeobuf fixtures
 python scripts/perf_matrix.py run --format rasterize
@@ -741,12 +761,13 @@ reads keep `ALL_CPUS`.
 On a pull request, a maintainer's comment `/perf-matrix` runs the matrix on a GitHub runner
 (`.github/workflows/perf-matrix.yml`): the pull request's terrio, its base branch's and GDAL
 3.13.3, with the base branch's harness, and posts the report. With no arguments it runs every
-format but the vector writes, `vector-ops`, `geotiff-real` and `geoparquet-real` with one sample per tool;
+format but the vector writes, `vector-ops`, `mcp`, `mcp-vector`, `geotiff-real` and `geoparquet-real` with one sample per tool;
 `/perf-matrix geoparquet --only geoarrow` runs one format with the options of `run`; options
 alone (`/perf-matrix --samples 5`) run the read formats except the real-data ones;
 `/perf-matrix warp`, `/perf-matrix terrain`, `/perf-matrix rasterize`, `/perf-matrix zonal`,
 `/perf-matrix vectorize` and `/perf-matrix vector-ops` time the operations, `/perf-matrix cli`
-and `/perf-matrix cli-vector` the commands.
+and `/perf-matrix cli-vector` the commands, `/perf-matrix mcp` and `/perf-matrix mcp-vector` the
+commands as MCP tool calls.
 Runner timings vary more than a quiet desktop's, but each comparison is made within one run on
 one runner. The Actions tab runs the same workflow for a pull request
 number. Each format runs in its own job, in parallel.

@@ -108,6 +108,33 @@ def test_report_lists_mismatches_and_failures_apart_and_warns_on_mixed_machines(
     assert "different machines" in text
 
 
+def test_report_counts_no_bytes_for_mcp_rows():
+    big = {**_sample(2), "read_bytes": 10 << 20}  # far over GDAL's and the need: listed for a format that counts bytes
+    unread = {k: v for k, v in _sample(2).items() if not k.endswith("_bytes")}  # as the worker saves an `mcp` sample
+    rows = [summarize(_row(terrio=[big], gdal=[_sample(1)])), summarize({**_row(terrio=[unread], gdal=[_sample(1)]), "format": "mcp"})]
+    text = report(rows)
+    assert "more bytes than GDAL (>1.25x + 64 KiB): 1/1" in text and "more than 1.5x the bytes needed (+ 256 KiB): 1/1" in text
+    assert "KiB       - vs" in text
+
+
+@pytest.mark.parametrize("tail,error", [("", None), ("\nterrio: warning: no CRS\n", None),
+                                        ("\n… (output cut at 100000 of 200000 bytes)", "more than the JSON document"),
+                                        ("x", "more than the JSON document")])
+def test_mcp_info_is_the_replys_json_followed_only_by_warnings(tmp_path, monkeypatch, tail, error):
+    doc = {"size": [8, 4], "geo_transform": [100, 10, 0, 200, 0, -10], "bands": [{"data_type": "UInt16", "nodata": None}]}
+    ref = tmp_path / "ref.json"
+    ref.write_text(json.dumps({"size": [8, 4], "geoTransform": [100, 10, 0, 200, 0, -10], "bands": [{"band": 1, "type": "UInt16"}]}))
+    monkeypatch.setattr(perf_matrix.Mcp, "session", staticmethod(lambda: (lambda name, args: json.dumps(doc) + tail, lambda: 1.0)))
+    _, items, check, (warm_open, warm_read) = perf_matrix.Mcp.reader("terrio", "info", {"out": str(tmp_path), "ref": str(ref), "n": 1})
+    warm_read(warm_open("w.tif"))
+    done = items[0]("src.tif")
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            check(done)
+    else:
+        assert check(done)[:2] == (0, 1) and not done[0].exists()
+
+
 def test_zarr_needed_bytes_come_from_the_shard_index(tmp_path, monkeypatch):
     # One 4x4 shard of four 2x2 inner chunks, the last one empty; read whole.
     monkeypatch.setitem(Zarr.FIXTURES, "tiny", (3, "uint8", 1, 4, 2, 4, "zstd"))
@@ -718,7 +745,7 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                    "geojsonseq", "csv", "geotiff-write", "zarr-write",
                                                    "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "vector-ops",
-                                                   "cli", "cli-vector", "geotiff-real", "geoparquet-real", "geopackage-tiles"]
+                                                   "cli", "cli-vector", "mcp", "mcp-vector", "geotiff-real", "geoparquet-real", "geopackage-tiles"]
     assert perf_matrix.touched(["crates/terrio/src/stream/sqlite.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                                          "geojsonseq", "csv", "cli-vector", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/stream/mod.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
@@ -748,9 +775,10 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/flatgeobuf.rs", "docs/benchmarks.md"]) == ["flatgeobuf", "flatgeobuf-write", "vector-ops", "cli-vector"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geopackage/spilled.rs"]) == ["geopackage-write", "cli-vector"]
     assert perf_matrix.touched(["docs/benchmarks.md"]) == []
-    assert perf_matrix.touched(["python/src/cli.rs"]) == ["cli", "cli-vector"]
+    assert perf_matrix.touched(["python/src/cli.rs"]) == ["cli", "cli-vector", "mcp", "mcp-vector"]
     assert perf_matrix.touched(["crates/terrio-cli/src/cmd/translate.rs"]) == ["cli"]
     assert perf_matrix.touched(["crates/terrio/src/info.rs"]) == ["cli"]
+    assert perf_matrix.touched(["crates/terrio-cli/src/mcp.rs"]) == ["mcp", "mcp-vector"]
 
 
 @pytest.mark.parametrize("option,value", [("samples", "0"), ("threads", "-1"),
@@ -1289,6 +1317,86 @@ def test_cli_runs_each_tool_as_a_process_and_compares_its_output(tmp_path):
     with pytest.raises(FileNotFoundError):  # the comparison's error, not the removal's
         check((tmp_path / "never-written.json", 0.0))
     assert perf_matrix.Cli.meta(tmp_path / "other.tif", "info") is None
+
+
+def test_mcp_runs_a_command_as_a_tool_call_of_a_warm_session(tmp_path):
+    """terrio's `info` is a tool call on the session the warm-up started, compared as `cli`'s; an error result raises."""
+    gdal = pytest.importorskip("osgeo.gdal")
+    pytest.importorskip("terrio")
+    try:
+        perf_matrix.Cli.check_gdal()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
+    gdal.UseExceptions()
+    src = tmp_path / "u16_deflate_p2.tif"
+    ds = gdal.GetDriverByName("GTiff").Create(str(src), 8, 4, 1, gdal.GDT_UInt16)
+    ds.SetGeoTransform([100, 10, 0, 200, 0, -10])
+    ds = None
+    meta = perf_matrix.Mcp.meta(src, "info")
+    _, items, check, (warm_open, warm_read) = perf_matrix.Mcp.reader("terrio", "info", meta)
+    warm_read(warm_open(str(src)))
+    out, peak = items[0](str(src))
+    assert callable(peak) and peak() > 0  # the session ends after the timed call
+    beyond, n, c = check((out, peak))
+    assert (beyond, n, c["mismatch"]) == (0, 1, None) and not out.exists()
+    call, close = perf_matrix.Mcp.session()
+    try:
+        with pytest.raises(RuntimeError, match="terrio mcp info"):
+            call("info", [str(tmp_path / "missing.tif")])
+    finally:
+        close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_mcp_server_kills_its_command_when_the_worker_dies(tmp_path):
+    """A worker killed on timeout leaves neither the server nor the command it runs."""
+    import socket
+    import time
+
+    pytest.importorskip("terrio")
+    hang = socket.socket()  # accepts no connection: a read from it waits
+    hang.bind(("127.0.0.1", 0))
+    hang.listen(8)
+    pid_file = tmp_path / "pid"
+    code = ("import os, sys; sys.path.insert(0, sys.argv[1]); import perf_matrix, subprocess; "
+            "popen = subprocess.Popen; "
+            "subprocess.Popen = lambda *a, **k: (p := popen(*a, **k), open(sys.argv[2], 'w').write(str(p.pid)))[0]; "
+            "call, close = perf_matrix.Mcp.session(); call('info', [sys.argv[3]])")
+    url = f"http://127.0.0.1:{hang.getsockname()[1]}/x.tif"
+    worker = subprocess.Popen([sys.executable, "-c", code, str(Path(perf_matrix.__file__).parent), str(pid_file), url])
+
+    def children(pid):
+        try:
+            return [int(c) for t in Path(f"/proc/{pid}/task").iterdir() for c in (t / "children").read_text().split()]
+        except OSError:
+            return []
+
+    def alive(pid):  # a zombie, killed but not reaped yet, is dead
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    try:
+        command = None
+        for _ in range(200):
+            if pid_file.exists() and pid_file.read_text().strip() and (found := children(int(pid_file.read_text()))):
+                command = found[0]
+                break
+            time.sleep(0.05)
+        assert command, "the server started no command"
+        server = int(pid_file.read_text())
+        worker.kill()  # as the runner's timeout does
+        worker.wait()
+        for _ in range(100):
+            if not alive(command) and not alive(server):
+                break
+            time.sleep(0.05)
+        assert not alive(command), "the command outlived its worker"
+        assert not alive(server), "the server outlived its worker"
+    finally:
+        worker.kill()
+        hang.close()
 
 
 def test_cli_reference_command_times_out(monkeypatch):

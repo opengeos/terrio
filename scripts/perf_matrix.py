@@ -29,7 +29,8 @@ warp and terrain, which run on a GeoTIFF fixture and compare their output with G
 pixel; rasterize, of the FlatGeobuf fixtures, compared pixel by pixel; zonal, statistics of a
 GeoTIFF fixture per polygon, compared zone by zone; vectorize (polygonize and contour), compared feature by feature;
 vector-ops (reproject, simplify, clip and buffer of the FlatGeobuf fixtures), compared by feature id;
-cli and cli-vector: terrio's commands against GDAL's programs, each a process, outputs compared. Needs terrio's Python module (a release
+cli and cli-vector: terrio's commands against GDAL's programs, each a process, outputs compared;
+mcp and mcp-vector: the same commands as tool calls to terrio's MCP server. Needs terrio's Python module (a release
 build: `maturin develop --release` in python/), GDAL's Python bindings, pyogrio and PyArrow
 (the vector formats) and zarr-python 3 (Zarr fixtures) in one environment.
 Fixtures and results stay in --dir, out of the repository. docs/benchmarks.md describes the method.
@@ -4040,7 +4041,131 @@ class CliVector(Cli):
     ACCESS = list(CASES)
 
 
+class Mcp(Cli):
+    """`Cli`'s commands as tool calls to terrio's MCP server (`terrio mcp`), against GDAL's programs.
+
+    terrio's tool is one `tools/call` on a session the warm-up started: `init` is a cold session
+    (the server's start, `initialize` and an `info` call of the warm-up file), the read one call of
+    the warm session. `info`'s output is the JSON document of the reply's text, followed by
+    nothing but `terrio: warning:` lines (the server appends standard error, and cuts a text over
+    100,000 bytes). The
+    server runs each call as a `python -m terrio <command>` process of its own, so a call costs a
+    command's process and the server's round trip; compare a case with `cli`'s, whose GDAL side is
+    the same. `PYTHONSAFEPATH=1` keeps the working directory from shadowing the build, in the
+    server and the commands it starts, as `-P` does for `cli`. Peak memory is the largest of the
+    server's and of the commands it ran (`wait4` of the server, the warm-up's `info` included),
+    read once the session is closed after the timed call. Bytes are not counted (`COUNTS_BYTES`):
+    the commands are the server's children, not the worker's. The server is not killed with the
+    worker: a dead worker closes its standard input, and the server then kills its running
+    command, which a signal killing the server would leave running; its standard error goes
+    nowhere, so it cannot hold the runner's pipe. The server checks every 50 ms whether a command
+    has exited, so a call takes at least the command and up to 50 ms more. Reference: GDAL 3.13.3.
+    """
+
+    COUNTS_BYTES = False  # the report lists no bytes for these rows
+
+    @staticmethod
+    def session() -> tuple:
+        """Starts `terrio mcp` and initializes it, as a client does.
+
+        Returns:
+            `(call, close)`: `call(name, args)` returns a tool call's content text and raises
+            `RuntimeError` for an error result; `close()` ends the session and returns the peak
+            memory in MB of the server and its commands.
+        """
+        p = subprocess.Popen([sys.executable, "-m", "terrio", "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL,
+                             text=True, encoding="utf-8", env={**os.environ, "PYTHONSAFEPATH": "1"})
+        ids, peak = itertools.count(), []
+
+        def rpc(method, params):
+            p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": next(ids), "method": method, "params": params}) + "\n")
+            p.stdin.flush()
+            reply = json.loads(p.stdout.readline() or "null") or {"error": "the server exited"}
+            if "error" in reply:
+                raise RuntimeError(f"terrio mcp {method}: {reply['error']}")
+            return reply["result"]
+
+        rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "perf_matrix", "version": "1"}})
+        p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        p.stdin.flush()
+
+        def call(name, args):
+            r = rpc("tools/call", {"name": name, "arguments": {"args": args}})
+            text = "".join(c.get("text", "") for c in r["content"])
+            if r.get("isError"):
+                lines = text.strip().splitlines()
+                if lines and lines[-1].startswith(f"(terrio {name} failed"):  # the server's note: the reason is above
+                    lines.pop()
+                raise RuntimeError(f"terrio mcp {name}: {lines[-1][:300] if lines else 'failed'}")
+            return text
+
+        def close():
+            if not peak:
+                p.stdin.close()
+                _, status, usage = os.wait4(p.pid, 0)  # the server's rusage, with the commands it reaped
+                p.returncode = os.waitstatus_to_exitcode(status)
+                p.stdout.close()
+                if p.returncode:
+                    raise RuntimeError(f"terrio mcp exit {p.returncode}")
+                peak.append(usage.ru_maxrss / (1024**2 if sys.platform == "darwin" else 1024))
+            return peak[0]
+
+        return call, close
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
+        """terrio's command as a tool call on a warm session; GDAL's program as `Cli`'s.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The command.
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            `(open, items, check, warm)`, as `Cli.reader`'s; terrio's item returns `(output, a
+            function that closes the session and returns its peak memory in MB)`.
+        """
+        if tool != "terrio":
+            return super().reader(tool, access, meta)
+        _, _, compare, _ = super().reader(tool, access, meta)
+        _, args, _, ext = cls.CASES[access]
+        out, state = Path(meta["out"]), {}
+        threads = os.environ.get("GDAL_NUM_THREADS", "1")
+        fill = lambda args, src, dst=None: [a.format(src=src, dst=dst, threads=threads) for a in args]  # noqa: E731
+
+        def warm(p):
+            state["call"], state["close"] = cls.session()
+            state["call"](cls.WARM[0][0], fill(cls.WARM[0][1:], p))
+
+        def item(src):  # the call and its reply; the reply's text is parsed and written in `check`, untimed
+            dst = out / f"{tool}-{os.getpid()}{ext}"
+            state["text"] = state["call"](args[0], fill(args[1:], src, dst))
+            return dst, state["close"]
+
+        def check(done):
+            if "{dst}" not in args:  # `info`, to standard output: the reply's text, one JSON document
+                text = state["text"].lstrip()
+                try:
+                    doc, end = json.JSONDecoder().raw_decode(text)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(f"terrio mcp {args[0]}: no JSON document in the reply ({exc}): {text[-200:]!r}") from exc
+                # Standard error follows: a `terrio: warning:` line is what `cli` leaves in its standard
+                # error; anything else, or the server's note of a cut text, is not `info`'s output.
+                if rest := [x for x in text[end:].splitlines() if x.strip() and not x.startswith("terrio: warning:")]:
+                    raise RuntimeError(f"terrio mcp {args[0]}: more than the JSON document: {rest[0][:200]!r}")
+                done[0].write_text(json.dumps(doc))
+            return compare(done)
+
+        return (lambda p: p), [item], check, ((lambda p: p), warm)
+
+
+class McpVector(Mcp, CliVector):
+    """`CliVector`'s command as a tool call to terrio's MCP server, as `Mcp`'s."""
+
+
 FORMATS["cli"], FORMATS["cli-vector"] = Cli, CliVector
+FORMATS["mcp"], FORMATS["mcp-vector"] = Mcp, McpVector
 _CLI_PATHS = [
     "crates/terrio-cli/src/main.rs",
     "crates/terrio-cli/src/lib.rs",
@@ -4071,6 +4196,9 @@ PATHS["cli"] = [
 ]
 PATHS["cli-vector"] = [*_CLI_PATHS, "crates/terrio-cli/src/cmd/convert.rs", "crates/terrio-cli/src/cmd/vector_opts.rs",
                        *_crates("flatgeobuf", "geopackage-write")]
+# The server and how it is started; the commands' own files select `cli` and `cli-vector`
+PATHS["mcp"] = PATHS["mcp-vector"] = ["crates/terrio-cli/src/mcp.rs", "crates/terrio-cli/src/lib.rs", "python/src/cli.rs",
+                                      "python/python/terrio/__init__.py", "python/python/terrio/__main__.py"]
 
 
 # =============================================================================================
@@ -4795,7 +4923,8 @@ def worker(spec: dict) -> dict:
     if cold:  # block-device bytes of the whole process over the open and read, not only the fixture's
         cold["disk_bytes"] += _proc_io()["read_bytes"]
     # A command's (`Cli`): the timed command's own, which its item returns with the output
-    rss = max(x[1] for x in out) if getattr(fmt, "CHILD_PROCESS", False) else peak_rss_mb()
+    # (`Mcp`'s: a function that ends the session the command ran under, after the timed read)
+    rss = max(x[1]() if callable(x[1]) else x[1] for x in out) if getattr(fmt, "CHILD_PROCESS", False) else peak_rss_mb()
     sums = [check(x) for x in out]  # after the timed read and its peak memory, as the digest
     compares = [s[2] for s in sums if len(s) > 2]  # (sum, n, compare): an output compared with GDAL's
     return {
@@ -4804,8 +4933,8 @@ def worker(spec: dict) -> dict:
         "init_s": te - ti,
         "open_s": t1 - t0,
         "read_s": t2 - t1,
-        "open_bytes": r1 - r0,
-        "read_bytes": r2 - r1,
+        # A command under `Mcp`'s server is not this process's child: its bytes are not counted
+        **({"open_bytes": r1 - r0, "read_bytes": r2 - r1} if tool == "gdal" or getattr(fmt, "COUNTS_BYTES", True) else {}),
         "rss_mb": rss,
         "sum": sum(s[0] for s in sums),
         "n": sum(s[1] for s in sums),
@@ -5098,6 +5227,18 @@ def _errors(r: dict) -> list[str]:
     return [f"{k.removesuffix('_error')} {v}" for k, v in r.items() if k.endswith("_error")]
 
 
+def _counts_bytes(r: dict) -> bool:
+    """Whether a row's terrio bytes are counted: not `Mcp`'s, whose commands the server reaps.
+
+    Args:
+        r: A row.
+
+    Returns:
+        False for a format with `COUNTS_BYTES = False`.
+    """
+    return getattr(FORMATS.get(r["format"]), "COUNTS_BYTES", True)
+
+
 def _bytes(t: dict) -> int:
     """The bytes a tool read or transferred, open included.
 
@@ -5151,7 +5292,10 @@ def fmt_row(r: dict) -> str:
     if "time_ratio" not in r:
         return s + "  error: " + (" | ".join(_errors(r)) or "no sample")
     s += f" {t['total_s'] * 1000:8.1f} ms vs {g['total_s'] * 1000:8.1f} x{r['time_ratio']:5.2f}"
-    s += f" | KiB {_bytes(t) >> 10:7} vs {_bytes(g) >> 10:7} need {r['need_bytes'] >> 10:7}"
+    if _counts_bytes(r):
+        s += f" | KiB {_bytes(t) >> 10:7} vs {_bytes(g) >> 10:7} need {r['need_bytes'] >> 10:7}"
+    else:
+        s += f" | KiB {'-':>7} vs {_bytes(g) >> 10:7} need {r['need_bytes'] >> 10:7}"
     if "requests" in t:
         s += f" | req {t['requests']:4.0f}/{g['requests']:4.0f} rounds {t['rounds']:3.0f}/{g['rounds']:3.0f}"
     if "disk_bytes" in t:
@@ -5277,13 +5421,14 @@ def report(rows: list[dict]) -> str:
     lines += _cold_section(ok, run_of)
     http = [r for r in ok if r["source"] == "http"]
     more_rounds = [r for r in http if r["terrio"]["rounds"] > r["gdal"]["rounds"]]
-    more_bytes = [r for r in ok if _bytes(r["terrio"]) > 1.25 * _bytes(r["gdal"]) + 65536]
-    over_need = [r for r in ok if _bytes(r["terrio"]) > 1.5 * r["need_bytes"] + 262144]
+    counted = [r for r in ok if _counts_bytes(r)]
+    more_bytes = [r for r in counted if _bytes(r["terrio"]) > 1.25 * _bytes(r["gdal"]) + 65536]
+    over_need = [r for r in counted if _bytes(r["terrio"]) > 1.5 * r["need_bytes"] + 262144]
     lines.append(f"\n## I/O\n\nmore request rounds than GDAL: {len(more_rounds)}/{len(http)}")
     lines += ["  " + fmt_row(r) for r in more_rounds]
-    lines.append(f"more bytes than GDAL (>1.25x + 64 KiB): {len(more_bytes)}/{len(ok)}")
+    lines.append(f"more bytes than GDAL (>1.25x + 64 KiB): {len(more_bytes)}/{len(counted)}")
     lines += ["  " + fmt_row(r) for r in more_bytes]
-    lines.append(f"more than 1.5x the bytes needed (+ 256 KiB): {len(over_need)}/{len(ok)}")
+    lines.append(f"more than 1.5x the bytes needed (+ 256 KiB): {len(over_need)}/{len(counted)}")
     lines += ["  " + fmt_row(r) for r in over_need]
     errors = [r for r in rows if "time_ratio" not in r]
     within = [r for r in ok if r["values"] == "within_tol"]
