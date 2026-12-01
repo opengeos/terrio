@@ -48,7 +48,7 @@ use crate::formats::VectorDriver;
 use crate::ops::vector_filter::{Translator, VectorTranslateOptions};
 use crate::ops::vector_schema::OgrType;
 use crate::{Error, Result};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use wbvector::{Feature, FieldValue, Layer};
@@ -212,6 +212,8 @@ pub struct FeatureReader {
     chunk_bytes: usize,
     /// The OGR types of the fields that hold lists, by name.
     list_types: BTreeMap<String, OgrType>,
+    /// The `Integer` fields whose values, read whole before the stream, go beyond 32 bits.
+    int64_fields: BTreeSet<String>,
 }
 
 impl FeatureReader {
@@ -224,7 +226,19 @@ impl FeatureReader {
             done: false,
             chunk_bytes: CHUNK_BYTES,
             list_types: BTreeMap::new(),
+            int64_fields: BTreeSet::new(),
         }
+    }
+
+    /// A stream of the features of a layer read whole, whose `Integer` fields are typed from
+    /// those features (see [`Self::ogr_type`]).
+    fn whole(mut layer: Layer, batch: usize) -> Self {
+        let int64_fields = (0..layer.schema.len())
+            .filter(|&i| crate::ops::vector_schema::ogr_type(&layer, i).field_type == crate::ops::vector_schema::OgrFieldType::Integer64)
+            .map(|i| layer.schema.fields()[i].name.clone())
+            .collect();
+        let features = std::mem::take(&mut layer.features);
+        Self { int64_fields, ..Self::new(layer, Box::new(MemorySource { features: features.into_iter(), batch })) }
     }
 
     /// The OGR types of the fields that hold lists, by name, as
@@ -235,9 +249,16 @@ impl FeatureReader {
 
     /// The OGR type of field `i`, as [`crate::VectorDataset::ogr_type`] gives it (an `Integer`
     /// field holding values beyond 32 bits is told apart from its features, which a stream has
-    /// not read: it is `Integer64` only when it declares a width of 10 or more).
+    /// not read: it is `Integer64` only when it declares a width of 10 or more, or when the
+    /// format is read whole before it is streamed and its features hold such values).
     pub fn ogr_type(&self, i: usize) -> OgrType {
-        crate::dataset::typed_field(Some(&self.list_types), &self.layer, i)
+        use crate::ops::vector_schema::{OgrFieldSubType, OgrFieldType};
+        let t = crate::dataset::typed_field(Some(&self.list_types), &self.layer, i);
+        let wide = self.layer.schema.fields().get(i).is_some_and(|f| self.int64_fields.contains(&f.name));
+        if wide && t == OgrType::new(OgrFieldType::Integer) {
+            return OgrType { field_type: OgrFieldType::Integer64, subtype: OgrFieldSubType::None };
+        }
+        t
     }
 
     /// Limits raw streamed sources once; whole-read fallbacks already kept their range.
@@ -279,8 +300,10 @@ impl FeatureReader {
             layer.schema.add_field(fields[i].clone());
         }
         let chunk_bytes = self.chunk_bytes;
+        let (list_types, int64_fields) = (self.list_types.clone(), self.int64_fields.clone());
         let mut reader = FeatureReader::new(layer, Box::new(SelectedFields { inner: self, keep, batch }));
         reader.chunk_bytes = chunk_bytes;
+        (reader.list_types, reader.int64_fields) = (list_types, int64_fields);
         Ok(reader)
     }
 
@@ -444,14 +467,7 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
     }
     let Some(driver) = driver.filter(|d| local && can_read_stream(*d)) else {
         let ds = crate::open_vector(path, options)?;
-        return Ok(ds
-            .into_resolved_layers()
-            .into_iter()
-            .map(|mut l| {
-                let features = std::mem::take(&mut l.features);
-                FeatureReader::new(l, Box::new(MemorySource { features: features.into_iter(), batch }))
-            })
-            .collect());
+        return Ok(ds.into_resolved_layers().into_iter().map(|l| FeatureReader::whole(l, batch)).collect());
     };
     // Read by the driver its extension names, as `open_vector` would read it: judged as that open
     // judges a dataset, by its name and its first bytes.
@@ -1146,14 +1162,7 @@ fn open_gpkg(
 
 fn open_layers_whole(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec<FeatureReader>> {
     let ds = crate::open_vector(path, options)?;
-    Ok(ds
-        .into_resolved_layers()
-        .into_iter()
-        .map(|mut l| {
-            let features = std::mem::take(&mut l.features);
-            FeatureReader::new(l, Box::new(MemorySource { features: features.into_iter(), batch }))
-        })
-        .collect())
+    Ok(ds.into_resolved_layers().into_iter().map(|l| FeatureReader::whole(l, batch)).collect())
 }
 
 // Writers
