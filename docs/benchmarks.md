@@ -265,7 +265,7 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | GeoParquet | geometry type, WKB or GeoArrow, compression, row group size, covering bbox column, spatial sort | all columns, two columns, a bbox of 1% of the extent, 16 bboxes, 1, 2, 4 and 8 threads sharing 16 bboxes, an attribute filter |
 | FlatGeobuf | geometry type, with or without a spatial index | all columns, two columns, a bbox of 1% of the extent, 16 bboxes |
 | GeoPackage (vector) | geometry type, R-tree or none, rows in Hilbert order or not, 400,000 or 2,000,000 rows | as GeoParquet's |
-| Shapefile | geometry type, `.qix` spatial index or none, UTF-8 or LATIN1 `.cpg` | all columns, two columns, a bbox of 1% of the extent, 16 bboxes, 1, 2, 4 and 8 threads sharing 16 bboxes |
+| Shapefile | geometry type, `.qix` spatial index or none, encoding (a UTF-8, LATIN1, CP1251 or CP932 `.cpg`, or a GBK language driver id and no `.cpg`) | all columns, two columns, a bbox of 1% of the extent, 16 bboxes, 1, 2, 4 and 8 threads sharing 16 bboxes |
 | GeoJSON, GeoJSONSeq, CSV | geometry type (100,000 polygons or lines, 500,000 points; CSV geometry as WKT) | all columns streamed (`open_stream`), two columns, all columns read eagerly (`open_vector`) |
 | GeoPackage tiles, PNG, WebP (`geopackage-tiles`) | one 4096 x 4096 RGB image: GeoPackage tiles (PNG, JPEG or WebP, 256 x 256, five zoom levels), a PNG file, a lossless or lossy WebP file | as GeoTIFF's; 8x decimated for the GeoPackages only |
 | GeoTIFF writes (`geotiff-write`) | codec and predictor (none, DEFLATE, LZW and ZSTD with predictor 2 or 3, RGB and YCbCr JPEG), data type, tile size, band or pixel interleave, 1–12 bands | a COG with average overviews, a COG without overviews, a tiled GeoTIFF, the COG with one thread |
@@ -375,8 +375,9 @@ way, with `driver="FlatGeobuf"` or `"GPKG"` and GDAL's FlatGeobuf or GPKG driver
 writers take no options and write a spatial index, so GDAL is given `SPATIAL_INDEX=YES` (and, for
 GeoPackage, `GEOMETRY_NAME=geom`, terrio's column name). The FlatGeobuf writers order features
 along the index, so the features are compared in any order, then whether both outputs have a
-spatial index. A GeoPackage records its write time (`gpkg_contents.last_change`), so no two
-outputs have the same bytes and each sample's output is compared.
+spatial index and the same geometry column name. A GeoPackage records its write time
+(`gpkg_contents.last_change`), so no two outputs have the same bytes and each sample's output is
+compared.
 Like `geoparquet-write`, `/perf-matrix` with no format leaves them out: request them by name,
 with the same longer timeout for the 2,000,000 points (`/perf-matrix geopackage-write --timeout 600`).
 
@@ -404,19 +405,26 @@ downloads the file first. GDAL's HTTP bbox reads of the larger GeoPackage fixtur
 110 s to over 300 s at the 20 ms round-trip time, so the default `--timeout` of 120 s reports
 several of them as timeouts; three samples with `--timeout 300` take about 95 minutes.
 
-Shapefile fixtures are GDAL translations of the vector sources, written with
-`SPATIAL_INDEX=YES` (a `.qix` quadtree) or `NO` and `ENCODING=UTF-8` or `LATIN1` (a `.cpg`);
-the LATIN1 fixture's `class` values with an `e` take an `é`, so their decoding is compared. Each
-fixture is a directory holding one shapefile, since a shapefile is several files: a case's bytes
-and HTTP requests include its `.shx`, `.dbf`, `.prj`, `.cpg` and `.qix`, and GDAL's probes for
-sidecars that are not there. terrio reads a bbox with `terrio.open_vector(bbox=...)`, as
-`terrio.open_stream` does not filter a local shapefile by bbox, and whole and column reads with
-`terrio.open_stream`; GDAL reads all of them with `pyogrio.read_arrow`. A whole or column read
-needs the `.shp`, `.dbf`, `.prj` and `.cpg` (a `.dbf` row stores its fields together). A bbox
-read needs the `.prj`, the `.cpg`, the `.dbf` header and the rows of the features GDAL's spatial
-filter finds, and either the whole `.shp` or, through a `.qix`, the quadtree nodes shapelib's
-search reads and the `.shx` entries and `.shp` records of the shapes it gives. GDAL cannot
-write `.sbn` indexes, so they are not measured.
+Shapefile fixtures are GDAL translations of the vector sources, written with `SPATIAL_INDEX=YES`
+(a `.qix` quadtree) or `NO`, and an `ENCODING`: `UTF-8`, `LATIN1`, `CP1251` or `CP932` (a
+`.cpg`), or `LDID/77` (no `.cpg`, and GBK declared by the `.dbf` header's language driver id, as
+older files do). Outside UTF-8, the `class` values with an `e` take a character of the encoding
+(`é`, `ж`, `森` or `林`), so their decoding is compared. These characters decode alike in both
+tools; terrio (glibc's iconv mapping) and GDAL 3.13.3 (GNU libiconv) decode six CP932 codes
+differently, such as 0x8160 (`～` against the wave dash `〜`), and user-defined or unassigned CP936,
+CP949 and CP950 codes, so the fixtures avoid them (#1278). Each fixture is a directory holding one
+shapefile, since a shapefile is several files: a case's bytes include its `.shx`, `.dbf`, `.prj`,
+`.cpg` and `.qix`, and its HTTP requests also include requests for sidecars that are not there
+(terrio asks for each of the `.shx`, `.dbf`, `.prj` and `.cpg`, such as `poly_ldid77`'s missing
+`.cpg`, and GDAL probes for sidecars). terrio reads a bbox with `terrio.open_vector(bbox=...)` and
+whole and column reads with `terrio.open_stream`; GDAL reads all of them with
+`pyogrio.read_arrow`. terrio searches a local file's `.qix` (both calls do, since #1424), but
+downloads a URL's `.shp`, `.shx`, `.dbf`, `.prj` and `.cpg` without its `.qix`, so its HTTP bbox
+reads scan the whole `.shp`. A whole or column read needs the `.shp`, `.dbf`, `.prj` and `.cpg`
+(a `.dbf` row stores its fields together). A bbox read needs the `.prj`, the `.cpg`, the `.dbf`
+header and the rows of the features GDAL's spatial filter finds, and either the whole `.shp` or,
+through a `.qix`, the quadtree nodes shapelib's search reads and the `.shx` entries and `.shp`
+records of the shapes it gives. GDAL cannot write `.sbn` indexes, so they are not measured.
 
 GeoJSON, GeoJSONSeq and CSV fixtures are GDAL translations of the first features of the vector
 sources; GDAL writes GeoJSON text sequences in WGS 84, and CSV geometry as WKT in a `WKT` column.
@@ -590,24 +598,31 @@ index, from the path to the features in memory:
 | `vector-ops` | `simplify`: 400,000 polygons, 10 m, topology-preserving | `terrio.simplify` | `gdal.VectorTranslate(simplifyTolerance=...)` | 0 |
 | `vector-ops` | `clip`: 400,000 lines to the middle half of the extent on each axis | `terrio.clip_vector` | `gdal vector clip` (`gdal.Run`) | vertices 1e-9, relative |
 | `vector-ops` | `buffer`: 400,000 lines, 5 m, 8 segments a quadrant | `terrio.buffer` | `gdal vector buffer` (`gdal.Run`) | symmetric difference 5e-4, relative |
+| `vector-ops` | `clip_polygons`: the 398,545 valid polygons to the middle half of the extent on each axis | `terrio.clip_vector` | `gdal vector clip` (`gdal.Run`) | symmetric difference 1e-9, relative |
+| `vector-ops` | `buffer_polygons`: the 398,545 valid polygons, 5 m, 8 segments a quadrant | `terrio.buffer` | `gdal vector buffer` (`gdal.Run`) | symmetric difference 5e-4, relative |
 
-The synthetic polygons self-intersect, which terrio's clip and buffer refuse as invalid input,
-so those two run on the lines. Outputs are compared by the sources' `id`: a clip splits a line
-that leaves and re-enters the box into parts, one feature each in a single-type layer, so each
+Some of the synthetic polygons self-intersect (1,455 of 400,000 with GEOS 3.15.1), which
+terrio's clip and buffer refuse as invalid input, so those two run on the lines and on the valid
+polygons, `poly_valid_noindex`, which GDAL selects with GEOS's `ST_IsValid` (SQLite dialect).
+Outputs are compared by the sources' `id`: a clip splits a line that leaves and re-enters the box into parts, one feature each in a single-type layer, so each
 `id`'s geometries are compared as their single parts, each normalized by GEOS (ring starts and
 orientation, line direction), in any order. An `id` whose parts have the same WKB as GDAL's is
 identical. Otherwise polygons differ by the area of their symmetric difference over the larger
-area, within the buffer's 5e-4 of `scripts/compare_topology_with_gdal.py`, and lines part by part
+area, within each case's tolerance in the table (5e-4 for buffers, as in
+`scripts/compare_topology_with_gdal.py`; 1e-9 for `clip_polygons`), and lines part by part
 by the largest difference of their vertices over the largest coordinate (a different part or vertex
 count differs beyond any tolerance). With a tolerance of 0, any difference is beyond it. Attributes
 other than `id` are not compared. A missing `id`, no `id` field or another CRS makes the case
-`DIFFER`. `/perf-matrix` with no format leaves `vector-ops` out (a buffer sample and its
-comparison take about a minute): request it by name.
+`DIFFER`. `/perf-matrix` with no format leaves `vector-ops` out (each buffer sample and its
+comparison take a minute or more): request it by name.
 
 `clip` differs from GDAL in a known way: a line inside the box that crosses itself is split at the
 crossing by GDAL (GEOS's intersection nodes it) and kept whole by terrio. In the author's run the
 105 clipped `id`s (of 105,480 features) that differ were such lines, with the same length as GDAL's
 parts; the harness does not check the length, so the case is labeled `DIFFER` and not ranked.
+`clip_polygons` differs in one polygon wholly inside the box (`id` 374002): GDAL returns it as it
+is, terrio without a vertex that lies on the line between its neighbours, so the areas are equal and
+the case is within its tolerance.
 
 ### Real data
 
@@ -686,6 +701,15 @@ refuses to start on battery power (`--allow-battery` to override) and writes eac
 file whose first line describes the machine: CPU, CPUs and CPU quota, memory, OS, power, load
 and library versions. Both ratios and absolute times depend on the machine: compare builds in
 the same session. `report` warns when combined result files record different machines.
+
+`--bandwidth-mbps N` limits the HTTP source to N megabits per second (unlimited by default). The
+limit is one link shared by every connection of a read, as a network link is: a tool that opens
+more connections divides the same bandwidth rather than gaining a budget per connection.
+Response bodies queue on the link in 64 KiB pieces after `--latency-ms`; headers are not counted.
+A run without an HTTP source records no limit. The Python server itself reaches about 95% of a
+1 Gbit/s limit and 75–81% of a 4 Gbit/s one on a desktop, with one connection or four.
+The results' first line records the limit, the report prints it with the machine, and it warns
+when combined files mix limits.
 
 `--base DIR` times a second terrio build in the same run, each case alternating this build, the
 base and GDAL: the report then lists the cases 10% or more slower or faster than the base. Install

@@ -1718,22 +1718,29 @@ PATHS = {
 
 
 class Shapefile:
-    """Shapefiles (by geometry, with or without a `.qix` spatial index, by `.cpg` encoding) and their reads.
+    """Shapefiles (by geometry, with or without a `.qix` spatial index, by encoding) and their reads.
 
     A shapefile is several files (`.shp`, `.shx`, `.dbf`, `.prj`, `.cpg` and `.qix`): each fixture
     is a directory holding one, so a case's HTTP requests are those under the fixture's name.
-    terrio reads a bbox with `terrio.open_vector`, which filters by bbox (`open_stream` does not
-    filter a local shapefile), and every feature or two columns with `terrio.open_stream`. It reads no
-    `.qix`, and downloads a URL's `.shp`, `.shx`, `.dbf`, `.prj` and `.cpg` whole before reading
-    them, where GDAL reads them, and the `.qix`, by range requests.
+    terrio reads a bbox with `terrio.open_vector`, and every feature or two columns with
+    `terrio.open_stream`. It searches a local file's `.qix`; for a URL it downloads the `.shp`, `.shx`,
+    `.dbf`, `.prj` and `.cpg` whole, without the `.qix`, before reading them. GDAL reads those files
+    and the `.qix` by range requests instead.
     """
 
-    # name: (geometry, rows, .qix, encoding); the features of GeoParquet's sources. The LATIN1
-    # fixture's `class` values with an `e` take an `é`, so that decoding them is measured.
+    # name: (geometry, rows, .qix, encoding); the features of GeoParquet's sources. The encoding is
+    # GDAL's `ENCODING` creation option: a `.cpg` naming it, or with `LDID/<n>` no `.cpg` and the
+    # `.dbf` header's language driver id n (77: GBK, code page 936), as older files declare it.
+    # Outside UTF-8, the `class` values with an `e` take `TEXT`'s character for the encoding, so
+    # that decoding them is measured: single-byte Western and Cyrillic, multi-byte Japanese and
+    # Chinese.
     FIXTURES = {
         "poly_qix": ("polygon", 400_000, True, "UTF-8"),
         "poly_noindex": ("polygon", 400_000, False, "UTF-8"),
         "poly_latin1": ("polygon", 400_000, False, "LATIN1"),
+        "poly_cp1251": ("polygon", 400_000, False, "CP1251"),
+        "poly_cp932": ("polygon", 400_000, False, "CP932"),
+        "poly_ldid77": ("polygon", 400_000, False, "LDID/77"),
         "point_qix": ("point", 2_000_000, True, "UTF-8"),
         "point_noindex": ("point", 2_000_000, False, "UTF-8"),
         "line_qix": ("line", 400_000, True, "UTF-8"),
@@ -1743,7 +1750,7 @@ class Shapefile:
     # bboxes; N threads sharing the 16 (`THREAD_COUNTS`).
     ACCESS = ["full", "columns", "bbox", "bbox16", "threads4"]
     EXT = ""  # a fixture is a directory
-    ACCENTED = "SELECT id, value, REPLACE(class, 'e', 'é') AS class, year, geometry FROM data"
+    TEXT = {"LATIN1": "é", "CP1251": "ж", "CP932": "森", "LDID/77": "林"}
 
     @staticmethod
     def axes(name: str) -> dict:
@@ -1779,7 +1786,10 @@ class Shapefile:
             if path.exists():
                 continue
             lco = [f"SPATIAL_INDEX={'YES' if qix else 'NO'}", f"ENCODING={encoding}"]
-            sql = {} if encoding == "UTF-8" else {"SQLStatement": Shapefile.ACCENTED, "SQLDialect": "SQLITE"}
+            sql = {}
+            if encoding != "UTF-8":
+                text = f"SELECT id, value, REPLACE(class, 'e', '{Shapefile.TEXT[encoding]}') AS class, year, geometry FROM data"
+                sql = {"SQLStatement": text, "SQLDialect": "SQLITE"}
             publish(path, lambda tmp: write(tmp, sources[geom], rows, lco, **sql))
             print(f"{name}: {sum(f.stat().st_size for f in path.iterdir()) >> 20} MB", flush=True)
         publish(out / "_warmup", lambda tmp: write(tmp, sources["point"], 100, ["ENCODING=UTF-8"]))
@@ -2923,7 +2933,8 @@ class FlatGeobufWrite(GeoParquetWrite):
     GDAL does by default (`SPATIAL_INDEX=YES`). After each terrio sample, the output is compared
     with GDAL's reference: every feature's attributes and normalized geometry, field names and
     types and the CRS (`benchmark_validation.compare_vectors`, in any order: both writers sort the
-    features along the index), then whether both have a spatial index. Reference: GDAL 3.13.3.
+    features along the index), then whether both have a spatial index and the same geometry column
+    name (none in FlatGeobuf). Reference: GDAL 3.13.3.
     """
 
     DRIVER = GDAL_FORMAT = "FlatGeobuf"
@@ -2973,6 +2984,9 @@ class FlatGeobufWrite(GeoParquetWrite):
         index = [ds.GetLayer(0).TestCapability(ogr.OLCFastSpatialFilter) for ds in (a, b)]
         if mismatch is None and index[0] != index[1]:
             mismatch = f"spatial index {index[0]} vs GDAL's {index[1]}"
+        column = [ds.GetLayer(0).GetGeometryColumn() for ds in (a, b)]  # FlatGeobuf: '' in both
+        if mismatch is None and column[0] != column[1]:
+            mismatch = f"geometry column {column[0]!r} vs GDAL's {column[1]!r}"
         return {"tol": 0, "n": a.GetLayer(0).GetFeatureCount(), "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "mismatch": mismatch}
 
 
@@ -2981,9 +2995,9 @@ class GeoPackageWrite(FlatGeobufWrite):
 
     terrio's GeoPackage writer takes no options: it writes an R-tree and names the geometry column
     `geom`; GDAL is given the same (`SPATIAL_INDEX=YES`, `GEOMETRY_NAME=geom`). The output is
-    compared as `FlatGeobufWrite`'s, the R-tree as the spatial index. A GeoPackage records its
-    write time (`gpkg_contents.last_change`), so its outputs normally differ and every sample is
-    compared.
+    compared as `FlatGeobufWrite`'s, the R-tree as the spatial index, and so is the geometry
+    column's name. A GeoPackage records its write time (`gpkg_contents.last_change`), so its
+    outputs normally differ and every sample is compared. Reference: GDAL 3.13.3.
     """
 
     DRIVER = GDAL_FORMAT = "GPKG"
@@ -3653,16 +3667,17 @@ class VectorOps(_Operation):
     `simplifyTolerance`), and `gdal vector clip` and `gdal vector buffer`, each to a `MEM`
     dataset. terrio's clip follows `gdal vector clip`, which splits a line leaving and entering
     the box into one feature per part in a single-type layer, where `ogr2ogr -clipsrc` makes a
-    multi-geometry. Outputs are compared by `id` (`compare_by_id`). The synthetic polygons
-    self-intersect, which terrio's clip and buffer refuse, so those two run on the lines. A line
+    multi-geometry. Outputs are compared by `id` (`compare_by_id`). Some of the synthetic polygons
+    self-intersect, which terrio's clip and buffer refuse, so those two run on the lines and on
+    `poly_valid_noindex`: the valid polygons of `poly_noindex` (GEOS's `ST_IsValid`). A line
     inside the box that crosses itself is split at the crossing by GDAL (GEOS's intersection nodes
     it) and kept whole by terrio, so `clip` differs on those lines. Reference: GDAL 3.13.3.
     """
 
     DIR, EXT = "flatgeobuf", ".fgb"
-    FIXTURES = {k: FlatGeobuf.FIXTURES[k] for k in ("poly_noindex", "line_noindex")}  # 400,000 features each
-    make = staticmethod(FlatGeobuf.make)
-    axes = staticmethod(FlatGeobuf.axes)
+    FIXTURES = {k: FlatGeobuf.FIXTURES[k] for k in ("poly_noindex", "line_noindex")}
+    # The valid polygons of `poly_noindex`, a subset of its features.
+    FIXTURES["poly_valid_noindex"] = ("polygon", f"valid of {FlatGeobuf.FIXTURES['poly_noindex'][1]}", False)
     size = staticmethod(Vectorize.size)
     compare = staticmethod(compare_by_id)
     # access: (input fixture, operation, its argument, relative tolerance of an id's geometry: see
@@ -3675,8 +3690,52 @@ class VectorOps(_Operation):
         # features) are self-crossing lines GDAL splits; a report with another count is a change.
         "clip": ("line_noindex", "clip", 0.5, 1e-9),
         "buffer": ("line_noindex", "buffer", 5.0, 5e-4),  # metres, 8 segments a quadrant
+        # One polygon wholly inside the box (id 374002) loses a collinear vertex in terrio's clip:
+        # its WKB differs from GDAL's, its area does not, so the case is within its tolerance.
+        "clip_polygons": ("poly_valid_noindex", "clip", 0.5, 1e-9),
+        "buffer_polygons": ("poly_valid_noindex", "buffer", 5.0, 5e-4),
     }
     ACCESS = list(CASES)
+
+    @staticmethod
+    def make(out: Path) -> None:
+        """Writes the FlatGeobuf fixtures, and the valid polygons of `poly_noindex`.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        FlatGeobuf.make(out)
+        publish(out / "poly_valid_noindex.fgb", lambda tmp: VectorOps.write_valid_polygons(out / "poly_noindex.fgb", tmp))
+
+    @staticmethod
+    def write_valid_polygons(src: Path, dst: Path) -> None:
+        """Writes the valid features of a FlatGeobuf file (GEOS's `ST_IsValid`), without a spatial index.
+
+        GEOS's warning for each invalid one is silenced.
+
+        Args:
+            src: The file, its layer named `data`.
+            dst: The FlatGeobuf file to write.
+        """
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        with gdal.quiet_errors():
+            gdal.VectorTranslate(str(dst), str(src), format="FlatGeobuf", layerName="data", SQLDialect="SQLITE",
+                                 SQLStatement="SELECT * FROM data WHERE ST_IsValid(geometry)", layerCreationOptions=["SPATIAL_INDEX=NO"])
+
+    @classmethod
+    def axes(cls, name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`, as `FlatGeobuf.axes`'s.
+        """
+        geom, rows, index = cls.FIXTURES[name]
+        return {"codec": "flatgeobuf", "dtype": geom, "layout": f"{'index' if index else 'no index'}/{rows}"}
 
     @classmethod
     def meta(cls, path: Path, access: str) -> dict | None:
@@ -4138,14 +4197,44 @@ def _settled_log() -> list[tuple[float, float, int, str]]:
         TimeoutError: If handlers remain active after the accounting timeout.
     """
     with _lock:
-        if not _lock.wait_for(lambda: _busy == 0, timeout=10):
-            raise TimeoutError("HTTP handlers did not finish accounting")
+        # On a limited link, a killed worker's connections may still hold reservations: wait
+        # while the link has any, then 10 s more.
+        while not _lock.wait_for(lambda: _busy == 0, timeout=max(0.0, _link_free - time.perf_counter()) + 10):
+            if _link_free + 10 <= time.perf_counter():
+                raise TimeoutError("HTTP handlers did not finish accounting")
         return list(_log)
+
+
+# The simulated link that `--bandwidth-mbps` limits: one budget shared by every connection, so a
+# tool cannot exceed it by opening more connections. Each piece of a body reserves its
+# transmission time on the link, after the pieces reserved before it.
+_link = threading.Lock()
+_link_free = 0.0
+
+
+def _transmit(n: int, rate: float, continued: bool) -> None:
+    """Waits until `n` bytes have crossed the shared link at `rate` bytes per second.
+
+    Args:
+        n: The bytes about to be sent.
+        rate: The link's bytes per second.
+        continued: Whether the same response sent a piece before. Its next piece may then
+            start up to one piece's time in the past, so that the sender's own wake-up and
+            write do not leave the link idle between its pieces; a stalled sender regains at
+            most that one piece. A response's first piece starts no earlier than now.
+    """
+    global _link_free
+    with _link:
+        now = time.perf_counter()
+        _link_free = max(now - n / rate if continued else now, _link_free) + n / rate
+        done = _link_free
+    time.sleep(max(0.0, done - time.perf_counter()))
 
 
 class _Handler(SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     latency = 0.02
+    rate = 0.0  # bytes per second of the shared link; 0 is unlimited
 
     def log_message(self, *args):
         pass
@@ -4200,9 +4289,14 @@ class _Handler(SimpleHTTPRequestHandler):
             if not head:
                 # In 1 MiB pieces: without `VmHWM`, a worker's peak memory is `ru_maxrss`,
                 # which can include the runner's, so whole-file answers held here would inflate it.
+                # On a limited link, 64 KiB pieces share it between connections more evenly.
+                rate = self.rate  # once: `run` resets it on exit, possibly mid-response
+                step = 1 << 16 if rate else 1 << 20
                 with open(path, "rb") as f:
                     f.seek(start)
-                    while sent < end - start + 1 and (piece := f.read(min(1 << 20, end - start + 1 - sent))):
+                    while sent < end - start + 1 and (piece := f.read(min(step, end - start + 1 - sent))):
+                        if rate:
+                            _transmit(len(piece), rate, sent > 0)
                         self.wfile.write(piece)
                         sent += len(piece)
         finally:
@@ -4545,6 +4639,7 @@ def run(args: argparse.Namespace) -> None:
         fmt = FORMATS[args.format]
         data = args.dir
         _Handler.latency = args.latency_ms / 1000
+        bandwidth = getattr(args, "bandwidth_mbps", None)
         server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: _Handler(*a, directory=str(data), **k), bind_and_activate=False)
         cleanup.callback(server.server_close)  # the socket exists from here, even if binding fails
         # Eight reading threads connect at once: with socketserver's backlog of 5, a dropped
@@ -4599,6 +4694,12 @@ def run(args: argparse.Namespace) -> None:
             sys.exit(f"{results} exists: choose another --out")
         cleanup.callback(out_file.close)
         head["machine"]["threads"] = args.threads
+        if "http" not in sources:
+            bandwidth = None  # no HTTP read to limit: neither applied nor recorded
+        cleanup.callback(setattr, _Handler, "rate", _Handler.rate)
+        _Handler.rate = bandwidth * 1e6 / 8 if bandwidth else 0.0
+        if bandwidth:
+            head["machine"]["bandwidth_mbps"] = bandwidth
         out_file.write(json.dumps(head) + "\n")
         rows = []
         for case_index, (name, access, source) in enumerate(itertools.product(names, args.access or accesses(fmt), sources)):
@@ -4893,9 +4994,13 @@ def report(rows: list[dict]) -> str:
     rows = [r for r in rows if "machine" not in r]
     lines = []
     for h in heads:
-        lines.append(f"machine: {h['cpu']}, {h['cpus']} CPUs (quota {h['cpu_quota']}), {h['mem_gb']} GB, {h['os']}, AC {h['on_ac']}, load {h['load']:.1f}, {h['versions']}")
+        lines.append(f"machine: {h['cpu']}, {h['cpus']} CPUs (quota {h['cpu_quota']}), {h['mem_gb']} GB, {h['os']}, AC {h['on_ac']}, load {h['load']:.1f}, {h['versions']}"
+                     + (f", HTTP link {h['bandwidth_mbps']:g} Mbit/s" if h.get("bandwidth_mbps") else ""))
     if len({(h["cpu"], h["cpus"], h["cpu_quota"], h["mem_gb"]) for h in heads}) > 1:
         lines.append("WARNING: these results come from different machines: compare ratios within one machine only")
+    http_runs = {run_of[id(r)] for r in rows if r.get("source") == "http"}
+    if len({h.get("bandwidth_mbps") for i, h in enumerate(heads, 1) if i in http_runs}) > 1:
+        lines.append("WARNING: these results mix HTTP links of different --bandwidth-mbps, and the HTTP geometric means mix them: compare HTTP ratios within one link only")
     pools = {h.get("threads") for h in heads}
     if len(pools) > 1:
         lines.append(f"WARNING: these results mix --threads {sorted(pools, key=str)}: the thread scaling is left out")
@@ -4988,6 +5093,8 @@ def main() -> None:
                    help="local (from the page cache after the first read), http, or cold: the local file dropped from the page cache before each sample (Linux)")
     r.add_argument("--threads", type=int, default=4, help="RAYON_NUM_THREADS and GDAL_NUM_THREADS, for every access (GDAL's second configuration takes ALL_CPUS)")
     r.add_argument("--latency-ms", type=float, default=20, help="simulated round-trip time of the HTTP source")
+    r.add_argument("--bandwidth-mbps", type=float,
+                   help="limit the HTTP source to this many megabits per second, shared by all connections (default: unlimited)")
     r.add_argument("--samples", type=int, default=3, help="samples per tool, in alternating order; the median")
     r.add_argument("--quick", action="store_true", help="one sample per tool")
     r.add_argument("--timeout", type=float, default=120, help="seconds a read may take before it is reported as a timeout")
@@ -5001,10 +5108,10 @@ def main() -> None:
     rep.add_argument("results", type=Path, nargs="+", help="results files, one or several formats")
     a = p.parse_args()
     if a.cmd == "run":
-        for name in ("samples", "threads", "timeout"):
+        for name in ("samples", "threads", "timeout", "bandwidth_mbps"):
             value = getattr(a, name)
-            if not math.isfinite(value) or value <= 0:
-                p.error(f"--{name} must be positive and finite")
+            if value is not None and (not math.isfinite(value) or value <= 0):
+                p.error(f"--{name.replace('_', '-')} must be positive and finite")
     if a.cmd == "touched":
         print(" ".join(touched([line.strip() for line in sys.stdin if line.strip()])))
         return

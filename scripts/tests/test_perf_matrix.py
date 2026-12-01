@@ -5,6 +5,7 @@ import os
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -106,6 +107,55 @@ def test_report_lists_mismatches_and_failures_apart_and_warns_on_mixed_machines(
     assert "values differ from GDAL (not ranked): 1\n  f32_none" in text
     assert "errors: 1\n  f64_deflate_p3" in text and "terrio exit 1" in text
     assert "different machines" in text
+
+
+def test_report_prints_the_http_link_and_warns_when_files_mix_links():
+    web = {**_sample(2), "requests": 1, "rounds": 1}
+    http = summarize({**_row(terrio=[web], gdal=[web]), "source": "http"})
+    local = summarize(_row(terrio=[_sample(2)], gdal=[_sample(1)]))
+    limited = {"machine": {**_MACHINE, "bandwidth_mbps": 100.0}}
+    text = report([limited, http, {"machine": _MACHINE}, dict(http)])  # rows are told apart by identity
+    assert ", HTTP link 100 Mbit/s" in text and "mix HTTP links" in text
+    # A file without HTTP rows has no link to mix.
+    assert "mix HTTP links" not in report([limited, http, {"machine": _MACHINE}, local])
+
+
+def test_a_limited_link_carries_a_responses_pieces_back_to_back_and_credits_one_piece(monkeypatch):
+    clock, slept = [100.0], []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(perf_matrix, "time", SimpleNamespace(perf_counter=lambda: clock[0], sleep=sleep))
+    monkeypatch.setattr(perf_matrix, "_link_free", 0.0)
+    perf_matrix._transmit(1000, 1e6, False)  # a first piece starts now: 1 ms
+    assert slept[-1] == pytest.approx(1e-3)
+    clock[0] += 5e-4  # the sender's own write: the next piece does not wait for it
+    perf_matrix._transmit(1000, 1e6, True)
+    assert perf_matrix._link_free == pytest.approx(100.002) and slept[-1] == pytest.approx(5e-4)
+    clock[0] = 101.0  # a stalled sender regains one piece, not the whole second
+    perf_matrix._transmit(1000, 1e6, True)
+    perf_matrix._transmit(1000, 1e6, True)
+    assert slept[-2:] == [pytest.approx(0), pytest.approx(1e-3)]
+
+
+@pytest.mark.parametrize("source,recorded", [(["http"], 8.0), (["local"], None)])
+def test_run_records_the_link_only_when_it_reads_over_http(tmp_path, monkeypatch, source, recorded):
+    def broken_meta(_path, _access):
+        raise ValueError("no fixture")
+
+    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["full"], EXT=".parquet",
+                           meta=broken_meta, axes=lambda _: {"codec": "none", "dtype": "point", "layout": "arrow"})
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)
+    monkeypatch.setattr(perf_matrix, "machine", lambda: {"machine": {"on_ac": True}})
+    monkeypatch.setattr(perf_matrix, "report", lambda _: "recorded")
+    out = tmp_path / "results.jsonl"
+    perf_matrix.run(SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True,
+                                    samples=1, base=None, out=out, source=source, allow_battery=False,
+                                    access=None, bandwidth_mbps=8.0))
+    assert json.loads(out.read_text().splitlines()[0])["machine"].get("bandwidth_mbps") == recorded
+    assert perf_matrix._Handler.rate == 0  # restored for later servers in the process
 
 
 def test_zarr_needed_bytes_come_from_the_shard_index(tmp_path, monkeypatch):
@@ -229,6 +279,36 @@ def test_http_ranges_larger_than_a_piece_are_served_whole_and_counted(tmp_path, 
         with urllib.request.urlopen(request) as answer:
             assert answer.read() == data[100:]
         assert [x[2] for x in perf_matrix._settled_log()] == [len(data) - 100]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_http_bandwidth_is_one_budget_shared_by_connections(tmp_path, monkeypatch):
+    """Two concurrent reads on a limited link take as long as their bytes at its rate together.
+
+    Args:
+        tmp_path: Isolated served directory.
+        monkeypatch: Scoped handler latency and rate.
+    """
+    import threading
+    import urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+    from http.server import ThreadingHTTPServer
+
+    data = bytes(range(256)) * 1024  # 256 KiB
+    (tmp_path / "f.bin").write_bytes(data)
+    monkeypatch.setattr(perf_matrix._Handler, "latency", 0)
+    monkeypatch.setattr(perf_matrix._Handler, "rate", 2 * len(data))  # each read alone: 0.5 s
+    server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: perf_matrix._Handler(*a, directory=str(tmp_path), **k))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/f.bin"
+    try:
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(2) as pool:
+            assert list(pool.map(lambda _: urllib.request.urlopen(url).read(), range(2))) == [data, data]
+        # A budget per connection would let both finish in 0.5 s.
+        assert time.perf_counter() - t0 >= 0.95
     finally:
         server.shutdown()
         server.server_close()
@@ -751,7 +831,8 @@ def test_changed_files_choose_the_formats_to_measure():
 
 
 @pytest.mark.parametrize("option,value", [("samples", "0"), ("threads", "-1"),
-                                         ("timeout", "0"), ("timeout", "nan"), ("timeout", "inf")])
+                                         ("timeout", "0"), ("timeout", "nan"), ("timeout", "inf"),
+                                         ("bandwidth-mbps", "0"), ("bandwidth-mbps", "-5"), ("bandwidth-mbps", "nan")])
 def test_run_rejects_invalid_measurement_limits(tmp_path, monkeypatch, option, value):
     """Reject invalid limits before creating fixtures or launching workers.
 
@@ -1365,8 +1446,8 @@ def test_zarr_write_output_with_other_codecs_than_gdals_differs_with_equal_pixel
 
 
 @pytest.mark.parametrize("fmt", ["flatgeobuf-write", "geopackage-write"])
-def test_indexed_vector_write_comparison_checks_features_and_index(tmp_path, fmt):
-    """Equal files, a changed attribute, and an output without the spatial index GDAL writes."""
+def test_indexed_vector_write_comparison_checks_features_index_and_geometry_column(tmp_path, fmt):
+    """Equal files, a changed attribute, an output without the spatial index GDAL writes, and a renamed geometry column."""
     gdal = pytest.importorskip("osgeo.gdal")
     ogr = pytest.importorskip("osgeo.ogr")
     if ogr.GetGEOSVersionMajor() == 0:
@@ -1394,6 +1475,9 @@ def test_indexed_vector_write_comparison_checks_features_and_index(tmp_path, fmt
     assert "attributes" in w.compare(write("value", value=2.5), ref)["mismatch"]
     no_index = [o.replace("=YES", "=NO") for o in w.LCO]
     assert w.compare(write("noindex", lco=no_index), ref)["mismatch"] == "spatial index False vs GDAL's True"
+    if fmt == "geopackage-write":  # FlatGeobuf names no geometry column
+        renamed = [o for o in w.LCO if not o.startswith("GEOMETRY_NAME=")] + ["GEOMETRY_NAME=geometry"]
+        assert w.compare(write("renamed", lco=renamed), ref)["mismatch"] == "geometry column 'geometry' vs GDAL's 'geom'"
     layout = {"flatgeobuf-write": "spatial index", "geopackage-write": "R-tree"}[fmt]
     for name, src in w.FIXTURES.items():
         dtype = perf_matrix.GeoParquet.FIXTURES[src][0]
@@ -1812,7 +1896,7 @@ def test_shapefile_fixtures_are_directories_whose_bbox_reads_need_the_qix_search
         f.SetGeometry(ogr.CreateGeometryFromWkt(f"POINT ({x} {y})"))
         lyr.CreateFeature(f)
     lyr = ds = None
-    fixtures = {"grid_qix": ("point", len(points), True, "UTF-8"), "grid_latin1": ("point", len(points), False, "LATIN1")}
+    fixtures = {"grid_qix": ("point", len(points), True, "UTF-8"), "grid_latin1": ("point", len(points), False, "LATIN1"), "grid_ldid": ("point", len(points), False, "LDID/77")}
     monkeypatch.setattr(perf_matrix.Shapefile, "FIXTURES", fixtures)
     monkeypatch.setattr(perf_matrix.GeoParquet, "sources", lambda out: {"point": src})
     out = tmp_path / "shapefile"
@@ -1823,13 +1907,16 @@ def test_shapefile_fixtures_are_directories_whose_bbox_reads_need_the_qix_search
     assert (qix / "grid_qix.qix").is_file() and not (latin1 / "grid_latin1.qix").exists()
     assert (latin1 / "grid_latin1.cpg").read_text() == "LATIN1"
     assert "forést".encode("latin-1") in (latin1 / "grid_latin1.dbf").read_bytes()
+    # A language driver id and no `.cpg`: GBK text.
+    ldid = (out / "grid_ldid" / "grid_ldid.dbf").read_bytes()
+    assert not (out / "grid_ldid" / "grid_ldid.cpg").exists() and ldid[29] == 77 and "for林st".encode("gbk") in ldid
 
     def size(d, ext):
         p = d / f"{d.name}.{ext}"
         return p.stat().st_size if p.exists() else 0
 
     meta = perf_matrix.Shapefile.meta
-    for d in (qix, latin1):
+    for d in (qix, latin1, out / "grid_ldid"):  # the last without a `.cpg`
         assert meta(d, "full")["need_bytes"] == meta(d, "columns")["need_bytes"] == sum(size(d, e) for e in ("shp", "dbf", "prj", "cpg"))
     # The quadtree: a box over the extent reads every node, one beside it the root alone.
     shapes, nodes = perf_matrix.Shapefile.quadtree(qix / "grid_qix.qix", [(0, 0, 100_000, 100_000)])
@@ -1846,8 +1933,9 @@ def test_shapefile_fixtures_are_directories_whose_bbox_reads_need_the_qix_search
         assert 0 < len(found) < len(points)
         assert perf_matrix.Shapefile.found(qix / "grid_qix.shp", len(boxes)) == found
         small = size(qix, "prj") + size(qix, "cpg")
-        # Without a .qix every shape is read; the .dbf rows of the features found.
-        assert meta(latin1, access)["need_bytes"] == size(latin1, "prj") + size(latin1, "cpg") + size(latin1, "shp") + header + row * len(found)
+        # Without a .qix every shape is read; the .dbf rows of the features found. No .cpg: none counted.
+        for d in (latin1, out / "grid_ldid"):
+            assert meta(d, access)["need_bytes"] == size(d, "prj") + size(d, "cpg") + size(d, "shp") + header + row * len(found)
         shapes, nodes = perf_matrix.Shapefile.quadtree(qix / "grid_qix.qix", boxes)
         assert found <= shapes < set(range(len(points))) and nodes < size(qix, "qix") - 16
         # The .qix header and nodes, the .shx and .shp headers, an 8-byte .shx entry and a 28-byte
@@ -1862,11 +1950,14 @@ def test_shapefile_fixture_names_keep_each_cases_http_requests_apart():
     assert not [(a, b) for a in names for b in names if a != b and b.startswith(a)]
 
 
-def test_shapefile_reads_give_both_tools_the_same_values_and_latin1_text(tmp_path):
-    """Read a fixture directory's `<dir>/<dir>.shp` with both tools: the same values, LATIN1 text decoded.
+@pytest.mark.parametrize(("encoding", "text"), [("LATIN1", "forêt"), ("CP1251", "лес"), ("CP932", "森林"), ("LDID/77", "森林")])
+def test_shapefile_reads_give_both_tools_the_same_values_and_decoded_text(tmp_path, encoding, text):
+    """Read a fixture directory's `<dir>/<dir>.shp` with both tools: the same values, the text decoded.
 
     Args:
         tmp_path: Isolated fixture directory.
+        encoding: GDAL's `ENCODING` creation option, as a fixture's.
+        text: A `class` value in that encoding.
     """
     ogr = pytest.importorskip("osgeo.ogr")
     pytest.importorskip("pyogrio")
@@ -1876,12 +1967,12 @@ def test_shapefile_reads_give_both_tools_the_same_values_and_latin1_text(tmp_pat
     d = tmp_path / "tiny"
     d.mkdir()
     ds = ogr.GetDriverByName("ESRI Shapefile").CreateDataSource(str(d / "tiny.shp"))
-    lyr = ds.CreateLayer("tiny", None, ogr.wkbPoint, ["ENCODING=LATIN1"])
+    lyr = ds.CreateLayer("tiny", None, ogr.wkbPoint, [f"ENCODING={encoding}"])
     for name, kind in (("id", ogr.OFTInteger64), ("value", ogr.OFTReal), ("class", ogr.OFTString)):
         lyr.CreateField(ogr.FieldDefn(name, kind))
     for i, (x, y) in enumerate([(45000, 45000), (1000, 1000)]):
         f = ogr.Feature(lyr.GetLayerDefn())
-        f["id"], f["value"], f["class"] = i + 1, 1.5, "forêt"
+        f["id"], f["value"], f["class"] = i + 1, 1.5, text
         f.SetGeometry(ogr.CreateGeometryFromWkt(f"POINT ({x} {y})"))
         lyr.CreateFeature(f)
     lyr = ds = None
@@ -1892,7 +1983,7 @@ def test_shapefile_reads_give_both_tools_the_same_values_and_latin1_text(tmp_pat
             reads.append([item(open_(str(d))) for item in items])
         assert [check(t) for t in reads[0]] == [check(t) for t in reads[1]]
         assert reads[0][0].num_rows == rows
-        assert reads[0][0].column("class").to_pylist() == ["forêt"] * rows
+        assert reads[0][0].column("class").to_pylist() == [text] * rows
         assert perf_matrix.digest(reads[0]) == perf_matrix.digest(reads[1]), (access, terrio.__version__)
 
 
@@ -2344,3 +2435,28 @@ def test_vector_ops_features_match_gdal_by_id():
     assert compare(rows, against=gdal)["beyond_tol"] == 0
     assert perf_matrix.compare_by_id(_Layer(rows, wkt), gdal, 0.0)["mismatch"] == "no id field"
     assert perf_matrix.compare_by_id(_Layer(rows, None, field="id"), gdal, 0.0)["mismatch"] == "crs"
+
+
+def test_vector_ops_polygon_fixture_keeps_the_valid_polygons_only(tmp_path):
+    """A self-intersecting ring (a bow tie) is left out; a valid polygon keeps its fields."""
+    gdal = pytest.importorskip("osgeo.gdal")
+    ogr = pytest.importorskip("osgeo.ogr")
+    gdal.UseExceptions()
+    if ogr.GetGEOSVersionMajor() == 0:
+        pytest.skip("GDAL without GEOS: no ST_IsValid")
+    src, dst = tmp_path / "src.fgb", tmp_path / "valid.fgb"
+    ds = ogr.GetDriverByName("FlatGeobuf").CreateDataSource(str(src))
+    lyr = ds.CreateLayer("data", None, ogr.wkbPolygon)
+    lyr.CreateField(ogr.FieldDefn("id", ogr.OFTInteger64))
+    lyr.CreateField(ogr.FieldDefn("name", ogr.OFTString))
+    for i, wkt in enumerate(["POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))", "POLYGON ((0 0, 1 1, 1 0, 0 1, 0 0))"]):
+        f = ogr.Feature(lyr.GetLayerDefn())
+        f["id"], f["name"] = i, f"zone {i}"
+        f.SetGeometry(ogr.CreateGeometryFromWkt(wkt))
+        lyr.CreateFeature(f)
+    lyr = ds = None
+    perf_matrix.VectorOps.write_valid_polygons(src, dst)
+    out = ogr.Open(str(dst))
+    assert out.GetLayer(0).GetName() == "data" and [(f["id"], f["name"]) for f in out.GetLayer(0)] == [(0, "zone 0")]
+    assert perf_matrix.VectorOps.axes("poly_valid_noindex") == {"codec": "flatgeobuf", "dtype": "polygon", "layout": "no index/valid of 400000"}
+    assert perf_matrix.VectorOps.axes("line_noindex") == perf_matrix.FlatGeobuf.axes("line_noindex")

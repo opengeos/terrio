@@ -482,6 +482,7 @@ fn run(
     // Both pipes are drained as the command writes, so that it never blocks on a full one.
     let stdout = read_bounded(child.stdout.take().expect("piped"));
     let stderr = read_bounded(child.stderr.take().expect("piped"));
+    let started = std::time::Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -497,7 +498,11 @@ fn run(
             let _ = child.wait();
             return Ok(None);
         }
-        std::thread::sleep(Duration::from_millis(50));
+        // Checks about every tenth of the time the command has run, 1 to 50 ms apart: a quick
+        // command is answered within a millisecond or two, a long one costs a check every 50 ms,
+        // and a cancel still kills within 50 ms.
+        let elapsed = started.elapsed().as_millis() as u64;
+        std::thread::sleep(Duration::from_millis((elapsed / 10).clamp(1, 50)));
     };
     let joined = |h: JoinHandle<Output>| h.join().unwrap_or_default();
     Ok(Some((status, joined(stdout), joined(stderr))))
@@ -787,6 +792,26 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&handle_on_big_stack(s, "{").unwrap()).unwrap()["error"]["code"], PARSE_ERROR);
         // Notifications get no reply.
         assert!(handle_on_big_stack(s, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+    }
+
+    /// A command that exits at once is answered at once, not at the next of a fixed series of
+    /// checks.
+    #[cfg(unix)]
+    #[test]
+    fn a_quick_command_is_answered_without_waiting_for_a_check() {
+        let sh: Vec<OsString> = vec!["sh".into(), "-c".into(), "true".into()];
+        let cancel = AtomicBool::new(false);
+        let mut times: Vec<Duration> = (0..5)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                run(&sh, "info", vec![], &cancel, false).unwrap().unwrap();
+                started.elapsed()
+            })
+            .collect();
+        times.sort();
+        // The old fixed 50 ms check put every call above 50 ms; 40 leaves room for a slow
+        // process start on a loaded runner.
+        assert!(times[2] < Duration::from_millis(40), "{times:?}");
     }
 
     /// A tool call runs while the server answers other requests, and a cancelled one is killed
