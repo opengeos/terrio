@@ -1359,7 +1359,8 @@ def suite_pam_metadata(ctx):
         "Dataset items and band descriptions, offsets, scales, units and items read from GDAL-written "
         ".aux.xml sidecars (GeoTIFF, PNG, EHdr, JPEG), a sidecar overriding a GeoTIFF's GDAL_METADATA, "
         "a PNG copy terrio writes, and the real files with sidecars: exactly equal.", 3,
-        classify=classify_metadata,
+        # No warp output is compared; the script's records, not its exit code, judge each case.
+        warp_grid=None, classify=classify_metadata,
     )
 
 

@@ -3691,8 +3691,9 @@ impl TiffRaster {
 
     /// One band metadata item of a domain, as GDAL's band `GetMetadataItem(key, domain)` returns
     /// it (GDAL 3.13.3; band from 1): the default domain holds the `GDAL_METADATA` tag's band
-    /// items (with a `.aux.xml` sidecar's over them), `IMAGE_STRUCTURE` the stored width (`NBITS`, when the samples are narrower than
-    /// their unsigned type). Signed 8-bit bands use `DataType::I8`, as GDAL 3.13.3 does.
+    /// items (with a `.aux.xml` sidecar's over them, as GDAL 3.13.2 reads them), `IMAGE_STRUCTURE`
+    /// the stored width (`NBITS`, when the samples are narrower than their unsigned type). Signed
+    /// 8-bit bands use `DataType::I8`, as GDAL 3.13.3 does.
     fn band_metadata_item(&self, band: usize, key: &str, domain: &str) -> Option<String> {
         if domain.is_empty() {
             // The tag's band items, with a sidecar's set over them.

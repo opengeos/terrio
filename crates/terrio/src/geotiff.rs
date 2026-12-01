@@ -785,13 +785,13 @@ impl GeoTags {
         // `GDAL_METADATA` tag's, item by item, as GDAL reads them (GDAL 3.13.2, measured). The
         // tag's own band items (`band_metadata`) stay as the file holds them: stored statistics
         // read the sidecar's apart, unless sidecars are disabled.
-        crate::drivers::common::set_metadata_items(&mut self.metadata, crate::drivers::common::pam_default_items(&pam.metadata));
-        crate::drivers::common::set_metadata_domains(&mut self.metadata_domains, None, &pam.metadata);
-        for (band, sidecar) in &pam.band_properties {
-            let Some(index) = band.checked_sub(1).filter(|i| *i < self.band_properties.len()) else { continue };
-            crate::drivers::nodata::set_band_properties(&mut self.band_properties[index], sidecar);
-            crate::drivers::common::set_metadata_domains(&mut self.metadata_domains, Some(index), &sidecar.metadata);
-        }
+        crate::drivers::common::apply_pam_metadata(
+            &pam.metadata,
+            &pam.band_properties,
+            &mut self.metadata,
+            &mut self.band_properties,
+            &mut self.metadata_domains,
+        );
         if let Some(crs) = pam.crs {
             self.epsg = crs.epsg;
             self.crs = Some(crs);

@@ -720,8 +720,10 @@ fn pam_text(element: &crate::drivers::vector::xml::Element) -> &str {
     element.text.trim_start_matches([' ', '\t', '\r', '\n'])
 }
 
-/// A number as C's `atof` reads it, as GDAL's `CPLAtof` does for PAM `<Scale>` and `<Offset>`
-/// (GDAL 3.13.2): the longest leading decimal number after whitespace, 0 without one.
+/// A number as C's `atof` reads a decimal one, as GDAL's `CPLAtof` does for PAM `<Scale>` and
+/// `<Offset>` (GDAL 3.13.2): the longest leading decimal number after whitespace, 0 without one.
+/// Hexadecimal floats (`0x1A`), which `strtod` also accepts, are not read: GDAL writes these
+/// elements with `%.16g`, so a sidecar holding one is not GDAL's.
 pub(crate) fn c_atof(text: &str) -> f64 {
     let s = text.trim_start();
     if let Some(v) = parse_f64(s) {
@@ -789,6 +791,44 @@ pub(crate) fn set_metadata_domains(domains: &mut Vec<crate::dataset::MetadataDom
             None => domains.push((band, name.clone(), items.clone())),
         }
     }
+}
+
+/// Sets a sidecar's dataset and band metadata, descriptions, scales, offsets and units over a
+/// dataset's `items`, `bands` and `domains`, as GDAL reads a file under its `.aux.xml` (GDAL
+/// 3.13.2, measured): item by item (keys compared without case) and domain by domain; the
+/// elements a band of the sidecar leaves out keep the file's values. Sidecar bands beyond `bands`
+/// are skipped.
+pub(crate) fn apply_pam_metadata(
+    metadata: &[PamDomain],
+    band_properties: &[(usize, PamBand)],
+    items: &mut Vec<(String, String)>,
+    bands: &mut [crate::BandMetadata],
+    domains: &mut Vec<crate::dataset::MetadataDomain>,
+) {
+    set_metadata_items(items, pam_default_items(metadata));
+    set_metadata_domains(domains, None, metadata);
+    for (band, sidecar) in band_properties {
+        let Some(target) = band.checked_sub(1).and_then(|i| bands.get_mut(i)) else { continue };
+        set_band_properties(target, sidecar);
+        set_metadata_domains(domains, Some(band - 1), &sidecar.metadata);
+    }
+}
+
+/// Sets a sidecar band's description, scale, offset, unit and default-domain items over a band's.
+fn set_band_properties(band: &mut crate::BandMetadata, pam: &PamBand) {
+    if let Some(description) = &pam.description {
+        band.description = Some(description.clone());
+    }
+    if let Some(scale) = pam.scale {
+        band.scale = Some(scale);
+    }
+    if let Some(offset) = pam.offset {
+        band.offset = Some(offset);
+    }
+    if let Some(unit) = &pam.unit {
+        band.unit = Some(unit.clone());
+    }
+    set_metadata_items(&mut band.items, pam_default_items(&pam.metadata));
 }
 
 /// The items of the default domain among a sidecar's metadata domains.
