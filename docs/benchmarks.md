@@ -459,10 +459,10 @@ data representation, so that every decoder is loaded before a timed read. A GRIB
 tiles: a read counts as needing the whole message of every band it reads, from each message's
 length in its indicator section. That is exact for complex, PNG and JPEG 2000 packing, which decode
 from the start of the message, and an upper bound for a window of simple or IEEE packing, whose
-fixed-width values a reader could read for the window's rows only. `band` counts its own message only, not the headers of the other messages that
-listing the bands reads. Over HTTP, GDAL also requests a `.idx` sidecar (a 404 from the harness's
-server), which its request counts include. Not measured: GRIB1 (GDAL does not
-write it), CCSDS packing, bitmaps (missing values), other grids (Lambert, polar stereographic,
+fixed-width values a reader could read for the window's rows only. `band` counts its own message
+only: a reader also reads the other messages' headers to list the bands. Over HTTP, GDAL also
+requests a `.idx` sidecar (a 404 from the harness's server), which its request counts include. Not
+measured: GRIB1 (GDAL does not write it), CCSDS packing, bitmaps (missing values), other grids (Lambert, polar stereographic,
 Mercator, Gaussian), several fields in one message, and files with an index (`.idx`). The conda
 environment needs GDAL's `libgdal-grib` and `libgdal-jp2openjpeg` plugins: the warm-up file and a
 fixture hold JPEG 2000 messages.

@@ -4240,8 +4240,8 @@ class Grib(GeoTiff):
         Every message holds one band (GDAL writes one field a message), and a message has no
         tiles, so a window of a band counts its whole message: exact for complex, PNG and JPEG 2000
         packing, an upper bound for simple and IEEE packing, whose fixed-width values a reader
-        could read for the window's rows only. `band` counts its message only, not the other
-        messages' headers that listing the bands reads.
+        could read for the window's rows only. `band` counts its message only: a reader also
+        reads the other messages' headers to list the bands.
 
         Args:
             path: The fixture.
