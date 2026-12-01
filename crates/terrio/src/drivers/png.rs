@@ -192,9 +192,9 @@ struct PngWindow {
     has_color_table: bool,
     stream: Mutex<Option<PngStream>>,
     #[cfg(test)]
-    decoder_opens: std::sync::atomic::AtomicUsize,
+    decoder_opens: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
-    rows_decoded: std::sync::atomic::AtomicUsize,
+    rows_decoded: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl PngWindow {
@@ -234,9 +234,9 @@ impl PngWindow {
             // Opened on first pixel read so metadata-only opens keep no inflate buffer or row buffer.
             stream: Mutex::new(None),
             #[cfg(test)]
-            decoder_opens: std::sync::atomic::AtomicUsize::new(0),
+            decoder_opens: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
-            rows_decoded: std::sync::atomic::AtomicUsize::new(0),
+            rows_decoded: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         Ok(Some((window, ds)))
     }
@@ -519,8 +519,8 @@ pub(crate) fn open_lazy_png(path: &str) -> Option<Result<crate::LazyRaster>> {
     let crate::vfs::Location::Local(p) = crate::vfs::Location::parse(path) else { return None };
     let mut file = std::fs::File::open(&p).ok()?;
     let mut head = [0u8; 8];
-    let n = file.read(&mut head).ok()?;
-    if !is_png_bytes(&head[..n]) {
+    file.read_exact(&mut head).ok()?;
+    if !is_png_bytes(&head) {
         return None;
     }
     if let Err(e) = super::check_recognised(RasterDriver::PNG, path) {
@@ -546,6 +546,20 @@ pub(crate) fn open_lazy_png_bytes(bytes: Vec<u8>) -> Result<std::result::Result<
         Some((reader, ds)) => Ok(Ok(crate::LazyRaster::from_source(ds, Box::new(reader)))),
         None => Ok(Err(Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone()))),
     }
+}
+
+/// Opens an in-memory non-interlaced PNG for row-by-row lazy reading and returns shared counters
+/// for decoder opens and decoded scanlines (for tests verifying VRT strip I/O behavior).
+#[cfg(test)]
+pub(crate) fn open_lazy_png_bytes_instrumented(
+    bytes: Vec<u8>,
+) -> Result<(crate::LazyRaster, Arc<std::sync::atomic::AtomicUsize>, Arc<std::sync::atomic::AtomicUsize>)> {
+    let shared = Arc::new(bytes);
+    let (reader, ds) =
+        PngWindow::open(ByteSource::Bytes(SharedBytes(shared)))?.ok_or_else(|| Error::InvalidData("expected non-interlaced PNG".into()))?;
+    let opens = Arc::clone(&reader.decoder_opens);
+    let rows = Arc::clone(&reader.rows_decoded);
+    Ok((crate::LazyRaster::from_source(ds, Box::new(reader)), opens, rows))
 }
 
 fn jpeg_err(path: Option<&Path>, e: crate::jpeg::DecodeError) -> Error {
@@ -640,14 +654,32 @@ pub(crate) fn is_jpeg_bytes(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xff, 0xd8])
 }
 
+/// Returns `true` when `path` is a local JPEG whose headers are supported by the lazy
+/// row-streaming reader (1- or 3-component 8-bit Huffman baseline, extended sequential or
+/// progressive JPEG with integer component sampling ratios), without decoding image data.
+pub(crate) fn local_jpeg_is_window_readable(path: &str) -> bool {
+    let crate::vfs::Location::Local(p) = crate::vfs::Location::parse(path) else {
+        return false;
+    };
+    let Ok(mut file) = std::fs::File::open(&p) else {
+        return false;
+    };
+    let mut head = [0u8; 2];
+    if file.read_exact(&mut head).is_err() || !is_jpeg_bytes(&head) {
+        return false;
+    }
+    let source = crate::jpeg::JpegSource::File(crate::geotiff::FileCursor::new(file));
+    crate::jpeg::JpegHeader::parse(&source, crate::jpeg::Color::Auto).is_ok()
+}
+
 /// Opens a local baseline or progressive JPEG for row-by-row lazy reading and DCT-scaled
 /// overviews. Returns `None` when `path` is not a local JPEG or uses an unsupported coding mode.
 pub(crate) fn open_lazy_jpeg(path: &str) -> Option<Result<crate::LazyRaster>> {
     let crate::vfs::Location::Local(p) = crate::vfs::Location::parse(path) else { return None };
     let mut file = std::fs::File::open(&p).ok()?;
     let mut head = [0u8; 2];
-    let n = file.read(&mut head).ok()?;
-    if !is_jpeg_bytes(&head[..n]) {
+    file.read_exact(&mut head).ok()?;
+    if !is_jpeg_bytes(&head) {
         return None;
     }
     if let Err(e) = super::check_recognised(RasterDriver::JPEG, path) {

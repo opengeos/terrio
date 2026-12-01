@@ -1,14 +1,21 @@
 // SPDX-FileCopyrightText: Copyright (C) 1991-1998, Thomas G. Lane.
+// SPDX-FileCopyrightText: Modification developed 2002-2018 by Guido Vollbeding.
 // SPDX-FileCopyrightText: Copyright (C) 2015, 2020, 2022, 2026, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 2015, 2022, 2026, D. R. Commander.
 // SPDX-FileCopyrightText: Copyright (C) 1991-1996, Thomas G. Lane.
 // SPDX-FileCopyrightText: Copyright (C) 1994-1997, Thomas G. Lane.
+// SPDX-FileCopyrightText: Copyright (C) 1995-1997, Thomas G. Lane.
 // SPDX-FileCopyrightText: Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB
 // SPDX-FileCopyrightText: Copyright (C) 2010, 2015-2016, 2022, 2024-2026, D. R. Commander.
 // SPDX-FileCopyrightText: Copyright (C) 2010, 2015-2016, 2019-2020, 2022-2026, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 2015-2016, 2018-2022, D. R. Commander.
 // SPDX-FileCopyrightText: Copyright (C) 2015, Google, Inc.
 // SPDX-FileCopyrightText: Copyright (C) 2015, 2020, Google, Inc.
 // SPDX-FileCopyrightText: Copyright (C) 2019-2020, Arm Limited.
 // SPDX-FileCopyrightText: Copyright (C) 1991-1997, Thomas G. Lane.
+// SPDX-FileCopyrightText: Modified 2002-2009 by Guido Vollbeding.
+// SPDX-FileCopyrightText: Modified 2011 by Guido Vollbeding.
+// SPDX-FileCopyrightText: Copyright (C) 2009-2011, 2016, 2019, 2022-2024, 2026, D. R. Commander.
 // SPDX-FileCopyrightText: Copyright (C) 2009, 2011-2012, 2014-2015, 2022, 2024-2025, D. R. Commander.
 // SPDX-FileCopyrightText: Copyright (C) 2013, Linaro Limited.
 // SPDX-FileCopyrightText: Copyright (C) 1994-1998, Thomas G. Lane.
@@ -464,6 +471,9 @@ fn decode_frame(data: &[u8], color: Color) -> Result<(usize, usize, Vec<Componen
                 for i in 0..n {
                     let (cs, t) = (seg[1 + 2 * i], seg[2 + 2 * i]);
                     let ci = comps.iter().position(|c| c.id == cs).ok_or("JPEG scan of an unknown component")?;
+                    if scan.iter().any(|&(seen, _, _)| seen == ci) {
+                        return Err("duplicate component selector in JPEG scan".into());
+                    }
                     let (td, ta) = ((t >> 4) as usize, (t & 15) as usize);
                     if td > 3 || ta > 3 {
                         return Err("invalid JPEG Huffman table selector".into());
@@ -1008,6 +1018,9 @@ fn idct_scaled(dct: usize, coef: &[i32; 64], q: &[u16; 64], out: &mut [u8], stri
 /// GDAL 3.13.3's internal DCT-scaled JPEG overviews (`JPGDatasetCommon::InitInternalOverviews`):
 /// `(scale_denom, overview_width, overview_height)` for `denom` in `[2, 4, 8]` while
 /// `width / denom >= 128 || height / denom >= 128`.
+///
+/// EXIF thumbnail overview selection is out of scope: only DCT-scaled overviews are exposed,
+/// matching GDAL 3.13.3 for JPEGs without a qualifying EXIF thumbnail.
 pub(crate) fn gdal_overviews(width: usize, height: usize) -> Vec<(usize, usize, usize)> {
     let mut out = Vec::with_capacity(3);
     for denom in [2usize, 4, 8] {
@@ -1027,7 +1040,7 @@ pub(crate) enum JpegSource {
 }
 
 impl JpegSource {
-    fn open(&self) -> Result<SourceHandle> {
+    fn open(&self) -> Result<SourceHandle<'static>> {
         match self {
             Self::File(cursor) => Ok(SourceHandle::File(cursor.clone())),
             Self::Bytes(b) => Ok(SourceHandle::Bytes(Arc::clone(b))),
@@ -1035,9 +1048,18 @@ impl JpegSource {
     }
 }
 
-enum SourceHandle {
+enum SourceHandle<'a> {
     File(crate::geotiff::FileCursor),
     Bytes(Arc<Vec<u8>>),
+    Slice(&'a [u8]),
+}
+
+fn read_slice_at(b: &[u8], offset: u64, dst: &mut [u8]) -> usize {
+    let start = (offset as usize).min(b.len());
+    let avail = b.len() - start;
+    let n = dst.len().min(avail);
+    dst[..n].copy_from_slice(&b[start..start + n]);
+    n
 }
 
 /// Reads from `reader` into `dst` until `dst` is full or EOF is reached, retrying `Interrupted`.
@@ -1054,35 +1076,30 @@ fn read_all_or_eof(reader: &mut impl Read, dst: &mut [u8]) -> std::io::Result<us
     Ok(total)
 }
 
-impl SourceHandle {
+impl SourceHandle<'_> {
     fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize> {
         match self {
             Self::File(cursor) => {
                 cursor.seek(SeekFrom::Start(offset))?;
                 Ok(read_all_or_eof(cursor, dst)?)
             }
-            Self::Bytes(b) => {
-                let start = (offset as usize).min(b.len());
-                let avail = b.len() - start;
-                let n = dst.len().min(avail);
-                dst[..n].copy_from_slice(&b[start..start + n]);
-                Ok(n)
-            }
+            Self::Bytes(b) => Ok(read_slice_at(b, offset, dst)),
+            Self::Slice(b) => Ok(read_slice_at(b, offset, dst)),
         }
     }
 }
 
 /// Buffered forward byte scanner over a [`SourceHandle`] for parsing markers and indexing scans.
-struct MarkerScanner<'a> {
-    handle: &'a mut SourceHandle,
+struct MarkerScanner<'a, 's> {
+    handle: &'a mut SourceHandle<'s>,
     file_pos: u64,
     buf: Vec<u8>,
     pos: usize,
     len: usize,
 }
 
-impl<'a> MarkerScanner<'a> {
-    fn new(handle: &'a mut SourceHandle, start_offset: u64, cap: usize) -> Self {
+impl<'a, 's> MarkerScanner<'a, 's> {
+    fn new(handle: &'a mut SourceHandle<'s>, start_offset: u64, cap: usize) -> Self {
         Self { handle, file_pos: start_offset, buf: vec![0u8; cap], pos: 0, len: 0 }
     }
 
@@ -1201,7 +1218,7 @@ impl StreamBits {
         self.marker = false;
     }
 
-    fn ensure_two(&mut self, handle: &mut SourceHandle) -> Result<()> {
+    fn ensure_two(&mut self, handle: &mut SourceHandle<'_>) -> Result<()> {
         let avail = self.buf_len - self.buf_pos;
         if avail >= 2 {
             return Ok(());
@@ -1217,7 +1234,7 @@ impl StreamBits {
         Ok(())
     }
 
-    fn fill(&mut self, handle: &mut SourceHandle) -> Result<()> {
+    fn fill(&mut self, handle: &mut SourceHandle<'_>) -> Result<()> {
         while self.count <= 56 {
             let mut byte = 0u8;
             if !self.marker {
@@ -1248,7 +1265,7 @@ impl StreamBits {
     }
 
     #[inline]
-    fn peek(&mut self, handle: &mut SourceHandle, n: u32) -> Result<u32> {
+    fn peek(&mut self, handle: &mut SourceHandle<'_>, n: u32) -> Result<u32> {
         if self.count < n {
             self.fill(handle)?;
         }
@@ -1262,7 +1279,7 @@ impl StreamBits {
     }
 
     #[inline]
-    fn bits(&mut self, handle: &mut SourceHandle, n: u32) -> Result<u32> {
+    fn bits(&mut self, handle: &mut SourceHandle<'_>, n: u32) -> Result<u32> {
         if n == 0 {
             return Ok(0);
         }
@@ -1271,7 +1288,7 @@ impl StreamBits {
         Ok(v)
     }
 
-    fn decode(&mut self, handle: &mut SourceHandle, t: &Huffman) -> Result<u8> {
+    fn decode(&mut self, handle: &mut SourceHandle<'_>, t: &Huffman) -> Result<u8> {
         let (len, value) = t.fast[self.peek(handle, 8)? as usize];
         if len > 0 {
             self.skip(len as u32);
@@ -1289,7 +1306,7 @@ impl StreamBits {
     }
 
     #[inline]
-    fn receive_extend(&mut self, handle: &mut SourceHandle, s: u8) -> Result<i32> {
+    fn receive_extend(&mut self, handle: &mut SourceHandle<'_>, s: u8) -> Result<i32> {
         if s == 0 {
             return Ok(0);
         }
@@ -1298,7 +1315,7 @@ impl StreamBits {
     }
 
     /// Advances past the next restart marker (`0xFF 0xD0..=0xD7`), discarding buffered bits.
-    fn restart(&mut self, handle: &mut SourceHandle) -> Result<()> {
+    fn restart(&mut self, handle: &mut SourceHandle<'_>) -> Result<()> {
         self.acc = 0;
         self.count = 0;
         self.marker = false;
@@ -1435,6 +1452,9 @@ fn parse_sos(
     for i in 0..n {
         let (cs, t) = (seg[1 + 2 * i], seg[2 + 2 * i]);
         let ci = comps.iter().position(|c| c.id == cs).ok_or("JPEG scan of an unknown component")?;
+        if scan_comps.iter().any(|&(seen, _, _)| seen == ci) {
+            return Err("duplicate component selector in JPEG scan".into());
+        }
         let (td, ta) = ((t >> 4) as usize, (t & 15) as usize);
         if td > 3 || ta > 3 {
             return Err("invalid JPEG Huffman table selector".into());
@@ -1468,11 +1488,15 @@ impl JpegHeader {
     /// Parses JPEG headers from `source` up to the first `SOS` marker without decoding pixels.
     pub(crate) fn parse(source: &JpegSource, color: Color) -> Result<Self> {
         let mut handle = source.open()?;
+        Self::parse_handle(&mut handle, color)
+    }
+
+    fn parse_handle(handle: &mut SourceHandle<'_>, color: Color) -> Result<Self> {
         let mut soi = [0u8; 2];
         if handle.read_at(0, &mut soi)? < 2 || soi != [0xff, 0xd8] {
             return Err("not a JPEG stream".into());
         }
-        let mut scanner = MarkerScanner::new(&mut handle, 2, 8192);
+        let mut scanner = MarkerScanner::new(handle, 2, 8192);
         let mut qt: [Option<[u16; 64]>; 4] = [None; 4];
         let mut dc: [Option<Arc<Huffman>>; 4] = Default::default();
         let mut ac: [Option<Arc<Huffman>>; 4] = Default::default();
@@ -1631,7 +1655,7 @@ impl JpegHeader {
     /// components), this returns immediately in O(1) without scanning past the entropy body for
     /// trailing markers. Multi-scan streams (progressive and non-interleaved sequential) scan all
     /// markers and enforce [`MAX_SCANS`].
-    fn index_scans(&self, handle: &mut SourceHandle) -> Result<ScanIndex> {
+    fn index_scans(&self, handle: &mut SourceHandle<'_>) -> Result<ScanIndex> {
         let first_scan = self.first_scan.as_ref().ok_or("no JPEG scan")?;
         let mut latched: Vec<Option<[u16; 64]>> = vec![None; self.comps.len()];
         for &(ci, _, _) in &first_scan.comps {
@@ -1803,7 +1827,7 @@ impl ActiveScan {
         self.done = 0;
     }
 
-    fn check_restart(&mut self, handle: &mut SourceHandle) -> Result<()> {
+    fn check_restart(&mut self, handle: &mut SourceHandle<'_>) -> Result<()> {
         if self.meta.restart_interval > 0 && self.done > 0 && self.done.is_multiple_of(self.meta.restart_interval) {
             self.bits.restart(handle)?;
             self.pred.fill(0);
@@ -1816,7 +1840,7 @@ impl ActiveScan {
 /// Decodes one sequential Huffman block into `block`.
 fn decode_baseline_block(
     bits: &mut StreamBits,
-    handle: &mut SourceHandle,
+    handle: &mut SourceHandle<'_>,
     dct: &Huffman,
     act: &Huffman,
     pred: &mut i32,
@@ -1853,7 +1877,7 @@ fn decode_baseline_block(
 /// Decodes one progressive DC first-scan block.
 fn decode_prog_dc_first(
     bits: &mut StreamBits,
-    handle: &mut SourceHandle,
+    handle: &mut SourceHandle<'_>,
     dct: &Huffman,
     pred: &mut i32,
     al: u8,
@@ -1869,7 +1893,7 @@ fn decode_prog_dc_first(
 }
 
 /// Decodes one progressive DC refinement-scan block.
-fn decode_prog_dc_refine(bits: &mut StreamBits, handle: &mut SourceHandle, al: u8, block: &mut [i16; 64]) -> Result<()> {
+fn decode_prog_dc_refine(bits: &mut StreamBits, handle: &mut SourceHandle<'_>, al: u8, block: &mut [i16; 64]) -> Result<()> {
     if bits.bits(handle, 1)? != 0 {
         block[0] |= 1i16 << al;
     }
@@ -1880,7 +1904,7 @@ fn decode_prog_dc_refine(bits: &mut StreamBits, handle: &mut SourceHandle, al: u
 #[allow(clippy::too_many_arguments)]
 fn decode_prog_ac_first(
     bits: &mut StreamBits,
-    handle: &mut SourceHandle,
+    handle: &mut SourceHandle<'_>,
     act: &Huffman,
     ss: usize,
     se: usize,
@@ -1919,7 +1943,7 @@ fn decode_prog_ac_first(
 #[allow(clippy::too_many_arguments)]
 fn decode_prog_ac_refine(
     bits: &mut StreamBits,
-    handle: &mut SourceHandle,
+    handle: &mut SourceHandle<'_>,
     act: &Huffman,
     ss: usize,
     se: usize,
@@ -2273,7 +2297,7 @@ impl SmoothState {
 fn decode_prog_coef_row(
     header: &JpegHeader,
     scans: &mut [ActiveScan],
-    handle: &mut SourceHandle,
+    handle: &mut SourceHandle<'_>,
     my: usize,
     coef_row: &mut [Vec<[i16; 64]>],
 ) -> Result<()> {
@@ -2366,11 +2390,11 @@ fn decode_prog_coef_row(
 /// Holds at most two MCU rows of decoded component samples plus (for progressive streams) one MCU
 /// row of DCT coefficients (or up to three when block smoothing is active) — O(width) memory
 /// independent of image height.
-pub(crate) struct JpegStreamReader {
+pub(crate) struct JpegStreamReader<'a> {
     header: JpegHeader,
     layout: ScaledLayout,
     comp_qt: Vec<[u16; 64]>,
-    handle: SourceHandle,
+    handle: SourceHandle<'a>,
     scans: Vec<ActiveScan>,
     /// Bottom component row of `curr_my - 1`, for fancy vertical upsampling across MCU boundaries.
     prev_last: Vec<Vec<u8>>,
@@ -2391,14 +2415,24 @@ pub(crate) struct JpegStreamReader {
     upsample_scratch: Vec<u8>,
 }
 
-impl JpegStreamReader {
+impl JpegStreamReader<'static> {
     fn open(
         source: &JpegSource,
         header: &JpegHeader,
         indexed_scans: Option<&ScanIndex>,
         scale_denom: usize,
     ) -> Result<(Self, Option<ScanIndex>)> {
-        let mut handle = source.open()?;
+        Self::open_handle(source.open()?, header, indexed_scans, scale_denom)
+    }
+}
+
+impl<'a> JpegStreamReader<'a> {
+    fn open_handle(
+        mut handle: SourceHandle<'a>,
+        header: &JpegHeader,
+        indexed_scans: Option<&ScanIndex>,
+        scale_denom: usize,
+    ) -> Result<(Self, Option<ScanIndex>)> {
         let (all_scans, comp_qt, newly_indexed) = match indexed_scans {
             Some((s, q)) => (s.clone(), q.clone(), None),
             None => {
@@ -2880,18 +2914,15 @@ fn upsample_mcu_row(
 }
 
 /// Decodes a baseline or progressive JPEG byte slice whole into an interleaved [`Image`] using
-/// the row-streaming decoder.
+/// the row-streaming decoder without copying the compressed input bytes.
 fn decode_streaming_bytes(b: &[u8], color: Color) -> Result<Image> {
-    let mut bytes = Vec::new();
-    crate::dataset::fallible::reserve(&mut bytes, b.len(), "a JPEG stream").map_err(|e| DecodeError::Resource(e.to_string()))?;
-    bytes.extend_from_slice(b);
-    let source = JpegSource::Bytes(Arc::new(bytes));
-    let header = JpegHeader::parse(&source, color)?;
+    let mut handle = SourceHandle::Slice(b);
+    let header = JpegHeader::parse_handle(&mut handle, color)?;
     let (w, h, n) = (header.width, header.height, header.components);
     // Reserve the full output image fallibly before indexing/opening scans so a scanless header
     // declaring an unallocatable frame returns a typed resource refusal instead of falling back.
     let mut data = zeroed(&[w, h, n], "a JPEG image")?;
-    let (mut reader, _) = JpegStreamReader::open(&source, &header, None, 1)?;
+    let (mut reader, _) = JpegStreamReader::open_handle(handle, &header, None, 1)?;
     let mcu_out_h = reader.layout.mcu_out_h;
     let min_dct = reader.layout.min_dct;
     let resolved_color = header.color;
@@ -2929,7 +2960,7 @@ pub(crate) struct LazyJpegState {
     source: JpegSource,
     header: JpegHeader,
     indexed_scans: Option<ScanIndex>,
-    active: Option<JpegStreamReader>,
+    active: Option<JpegStreamReader<'static>>,
 }
 
 impl LazyJpegState {
@@ -4059,13 +4090,17 @@ mod tests {
         // 5. 2D 48x48 (6x6 blocks) exercising vertical 5-block-row neighbors and backward seeks.
         let dcs_2d: Vec<i32> = (0..6).flat_map(|by| (0..6).map(move |bx| (bx - 2) * 180 + (by - 2) * 120)).collect();
         let jpg_2d_dc = build_prog_gray_jpeg(48, 48, &dcs_2d, None);
+        let eager_2d = decode_file(&jpg_2d_dc).unwrap();
         let src_2d = JpegSource::Bytes(Arc::new(jpg_2d_dc));
         let hdr_2d = JpegHeader::parse(&src_2d, Color::Auto).unwrap();
         let mut state_2d = LazyJpegState::new(src_2d, hdr_2d);
-        // Jump straight to block row 2, then seek backward and re-read to test SmoothState::reset.
-        let mid_bottom = state_2d.read_window(1, 16, 23, 8, 1, &[1]).unwrap();
+        // Jump past block row 2 (row 24 -> MCU row 3), then seek backward across the MCU-row
+        // boundary to block row 2 (rows 16..24 -> MCU row 2) so SmoothState::reset runs.
+        let next_top = state_2d.read_window(1, 16, 24, 8, 1, &[1]).unwrap();
         let mid_top = state_2d.read_window(1, 16, 16, 8, 1, &[1]).unwrap();
         let mid_center = state_2d.read_window(1, 16, 20, 8, 1, &[1]).unwrap();
+        let mid_bottom = state_2d.read_window(1, 16, 23, 8, 1, &[1]).unwrap();
+        assert_eq!(next_top, &eager_2d.data[24 * 48 + 16..24 * 48 + 24]);
         assert_eq!(mid_top, [111, 113, 116, 119, 122, 125, 129, 131]);
         assert_eq!(mid_center, [118, 121, 124, 128, 130, 134, 137, 140]);
         assert_eq!(mid_bottom, [125, 127, 131, 134, 137, 140, 143, 145]);
@@ -4125,6 +4160,57 @@ mod tests {
 
         let err = decode(&bytes, Color::Auto).unwrap_err();
         assert!(is_resource_refusal(&err), "eager decode_frame must enforce MAX_SCANS, got {err}");
+    }
+
+    /// An SOS header that repeats a frame component selector (e.g. naming component 1 twice in a
+    /// 3-component frame while omitting component 2) must be rejected instead of taking the
+    /// single-scan fast path and leaving an unpopulated component buffer.
+    #[test]
+    fn duplicate_component_selector_in_sos_is_rejected() {
+        let mut base = vec![0xff, 0xd8];
+        let seg = |out: &mut Vec<u8>, marker: u8, payload: &[u8]| {
+            out.push(0xff);
+            out.push(marker);
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+        };
+        let mut dqt = vec![0u8];
+        dqt.extend_from_slice(&[16u8; 64]);
+        seg(&mut base, 0xdb, &dqt);
+        // 8x8 3-component 4:4:4 baseline frame (components 1, 2, 3).
+        seg(&mut base, 0xc0, &[8, 0, 8, 0, 8, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+        // Minimal 1-symbol DC table 0 (0 -> cat 0) and AC table 0 (0 -> EOB).
+        let mut dht_dc = vec![0x00u8];
+        dht_dc.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        seg(&mut base, 0xc4, &dht_dc);
+        let mut dht_ac = vec![0x10u8];
+        dht_ac.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        seg(&mut base, 0xc4, &dht_ac);
+
+        // Repeated selector: component 1 named twice, component 2 omitted.
+        let mut dup = base.clone();
+        seg(&mut dup, 0xda, &[3, 1, 0x00, 1, 0x00, 3, 0x00, 0, 63, 0]);
+        dup.push(0x00);
+        dup.extend_from_slice(&[0xff, 0xd9]);
+
+        let dup_src = JpegSource::Bytes(Arc::new(dup.clone()));
+        assert!(JpegHeader::parse(&dup_src, Color::Auto).is_err(), "lazy header parse must reject repeated SOS component");
+        assert!(decode_streaming_bytes(&dup, Color::Auto).is_err(), "streaming decode must reject repeated SOS component");
+        assert!(decode(&dup, Color::Auto).is_err(), "eager decode_frame must reject repeated SOS component");
+
+        // Distinct selectors (1, 2, 3) still take the single-scan fast path and decode cleanly.
+        let mut ok = base;
+        seg(&mut ok, 0xda, &[3, 1, 0x00, 2, 0x00, 3, 0x00, 0, 63, 0]);
+        ok.push(0x00);
+        ok.extend_from_slice(&[0xff, 0xd9]);
+        let ok_src = JpegSource::Bytes(Arc::new(ok.clone()));
+        let hdr = JpegHeader::parse(&ok_src, Color::Auto).unwrap();
+        let mut handle = ok_src.open().unwrap();
+        let (scans, _) = hdr.index_scans(&mut handle).unwrap();
+        assert_eq!(scans.len(), 1);
+        let mut state = LazyJpegState::new(ok_src, hdr);
+        let lazy = state.read_window(1, 0, 0, 8, 8, &[1, 2, 3]).unwrap();
+        assert_eq!(lazy.len(), 8 * 8 * 3);
     }
 }
 
