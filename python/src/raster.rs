@@ -1446,7 +1446,15 @@ fn parse_rat_dict(d: &Bound<'_, PyDict>) -> PyResult<terrio::RasterAttributeTabl
                     None => col.field_type.default_value(),
                     Some(v) => match col.field_type {
                         terrio::RatFieldType::Integer => terrio::RatValue::Integer(v.extract()?),
-                        terrio::RatFieldType::Real => terrio::RatValue::Real(v.extract()?),
+                        terrio::RatFieldType::Real => terrio::RatValue::Real(match v.extract::<String>() {
+                            Ok(s) => match s.as_str() {
+                                "NaN" => f64::NAN,
+                                "Infinity" => f64::INFINITY,
+                                "-Infinity" => f64::NEG_INFINITY,
+                                _ => return Err(invalid(format!("invalid RAT real value '{s}'"))),
+                            },
+                            Err(_) => v.extract()?,
+                        }),
                         terrio::RatFieldType::String => terrio::RatValue::String(if v.is_none() { String::new() } else { v.extract()? }),
                         terrio::RatFieldType::Boolean => terrio::RatValue::Boolean(v.extract()?),
                         terrio::RatFieldType::DateTime => terrio::RatValue::DateTime(if v.is_none() { None } else { Some(v.extract()?) }),

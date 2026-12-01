@@ -867,8 +867,15 @@ pub(crate) fn parse_pam(xml: &str) -> Pam {
                 .filter(|e| e.name == "PAMRasterBand")
                 .filter_map(|e| {
                     let band = e.attr("band")?.parse::<usize>().ok()?;
-                    let rat = crate::rat::parse_rat_xml(e.child("GDALRasterAttributeTable")?)?;
-                    Some((band, rat))
+                    let rat_el = e.child("GDALRasterAttributeTable")?;
+                    match crate::rat::parse_rat_xml(rat_el) {
+                        Ok(Some(rat)) => Some((band, rat)),
+                        Ok(None) => None,
+                        Err(err) => {
+                            crate::warnings::warn(err.to_string());
+                            None
+                        }
+                    }
                 })
                 .collect()
         })
@@ -885,7 +892,8 @@ pub(crate) fn write_band_nodata_pam(path: &Path, values: &[Option<f64>]) -> Resu
 }
 
 /// Updates or creates a GeoTIFF/COG's `.aux.xml` sidecar with per-band nodata and/or category
-/// names, preserving any unrelated PAM elements already present.
+/// names, clearing any stale `ColorTable` or `GDALRasterAttributeTable` elements on those bands
+/// (which GeoTIFF/COG embeds directly in the TIFF tags) while preserving unrelated PAM elements.
 pub(crate) fn write_band_pam(path: &Path, nodata: Option<&[Option<f64>]>, band_metadata: Option<&[crate::BandMetadata]>) -> Result<()> {
     let mut aux = path.as_os_str().to_owned();
     aux.push(".aux.xml");
@@ -932,7 +940,12 @@ pub(crate) fn write_band_pam(path: &Path, nodata: Option<&[Option<f64>]>, band_m
                 reader.read_to_end(e.name()).map_err(invalid)?;
                 continue;
             }
-            Event::Start(e) if band_metadata.is_some() && depth == 2 && band.is_some() && e.name().as_ref() == "CategoryNames" => {
+            Event::Start(e)
+                if band_metadata.is_some()
+                    && depth == 2
+                    && band.is_some()
+                    && matches!(e.name().as_ref(), "CategoryNames" | "ColorTable" | "GDALRasterAttributeTable") =>
+            {
                 reader.read_to_end(e.name()).map_err(invalid)?;
                 continue;
             }
@@ -1596,6 +1609,26 @@ mod tests {
         let broken = dir.path().join("broken.tif");
         crate::memfs::write(&dir.path().join("broken.tif.aux.xml"), "<PAMDataset><Metadata>").unwrap();
         assert!(write_band_nodata_pam(&broken, &[Some(1.)]).is_err());
+
+        // Passing band_metadata clears stale ColorTable and GDALRasterAttributeTable elements
+        // alongside CategoryNames, while keeping unrelated PAM metadata intact.
+        let stale_path = dir.path().join("stale.tif");
+        let stale_aux = dir.path().join("stale.tif.aux.xml");
+        let stale = "<PAMDataset><Metadata domain=\"xml:test\">keep</Metadata><PAMRasterBand band=\"1\">\
+            <Description>keep_desc</Description>\
+            <ColorTable><Entry c1=\"1\" c2=\"2\" c3=\"3\" c4=\"255\"/></ColorTable>\
+            <CategoryNames><Category>old</Category></CategoryNames>\
+            <GDALRasterAttributeTable tableType=\"thematic\"><FieldDefn index=\"0\"><Name>Old</Name><Type>0</Type><Usage>0</Usage></FieldDefn><Row index=\"0\"><F>1</F></Row></GDALRasterAttributeTable>\
+            </PAMRasterBand></PAMDataset>";
+        crate::memfs::write(&stale_aux, stale).unwrap();
+        write_band_pam(&stale_path, Some(&[None]), Some(&[])).unwrap();
+        let updated = String::from_utf8(crate::memfs::read(&stale_aux).unwrap()).unwrap();
+        assert!(updated.contains("keep_desc"), "{updated}");
+        assert!(updated.contains("xml:test"), "{updated}");
+        let parsed = parse_pam(&updated);
+        assert!(parsed.band_color_table.is_empty());
+        assert!(parsed.band_categories.is_empty());
+        assert!(parsed.band_rat.is_empty());
     }
 
     #[test]

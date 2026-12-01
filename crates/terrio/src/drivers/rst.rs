@@ -204,4 +204,37 @@ mod tests {
             assert_eq!(got, want, "{bands:?}");
         }
     }
+
+    #[test]
+    fn overwriting_rst_and_ers_without_pam_removes_stale_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let raster = super::common::make_raster(
+            2,
+            2,
+            1,
+            RasterData::U8(vec![0, 1, 2, 3]),
+            [0.0, 1.0, 0.0, 2.0, 0.0, -1.0],
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        let stale_pam =
+            "<PAMDataset><PAMRasterBand band=\"1\"><CategoryNames><Category>stale</Category></CategoryNames></PAMRasterBand></PAMDataset>";
+
+        // RST overwrite without CRS or band metadata removes any pre-existing .rst.aux.xml.
+        let rst = dir.path().join("plain.rst");
+        let rst_aux = dir.path().join("plain.rst.aux.xml");
+        std::fs::write(&rst_aux, stale_pam).unwrap();
+        super::write(&raster, None, &rst, &[], &[]).unwrap();
+        assert!(!rst_aux.exists());
+        assert!(crate::open_raster(rst.to_str().unwrap()).unwrap().band_categories(1).is_empty());
+
+        // ERS overwrite without CRS or band metadata removes any pre-existing .ers.aux.xml.
+        let ers = dir.path().join("plain.ers");
+        let ers_aux = dir.path().join("plain.ers.aux.xml");
+        std::fs::write(&ers_aux, stale_pam).unwrap();
+        crate::drivers::ers::write(&raster, None, &ers, &[], &[]).unwrap();
+        assert!(!ers_aux.exists());
+        assert!(crate::open_raster(ers.to_str().unwrap()).unwrap().band_categories(1).is_empty());
+    }
 }

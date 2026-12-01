@@ -582,3 +582,65 @@ fn copies_preserve_color_table_categories_and_rat_in_aux_xml() {
     assert!(text.contains("Categories: water, urban, forest, crop, bare"), "{text}");
     assert!(text.contains("RAT: thematic (2 columns, 5 rows)"), "{text}");
 }
+
+#[test]
+fn overwriting_geotiff_clears_stale_pam_color_table_and_rat() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("target.tif");
+    let out_str = out.to_str().unwrap();
+    let aux = dir.path().join("target.tif.aux.xml");
+    let stale_aux = r#"<PAMDataset>
+  <Metadata domain="xml:keep"><Item name="KEEP">yes</Item></Metadata>
+  <PAMRasterBand band="1">
+    <ColorTable>
+      <Entry c1="99" c2="88" c3="77" c4="255"/>
+    </ColorTable>
+    <GDALRasterAttributeTable tableType="thematic">
+      <FieldDefn index="0">
+        <Name>StaleCol</Name>
+        <Type typeAsString="String">2</Type>
+        <Usage usageAsString="Name">2</Usage>
+      </FieldDefn>
+      <Row index="0"><F>stale_row</F></Row>
+    </GDALRasterAttributeTable>
+  </PAMRasterBand>
+</PAMDataset>"#;
+
+    // 1. Overwrite with a grayscale dataset via write_raster_dataset: must stay grayscale with no RAT.
+    std::fs::write(&aux, stale_aux).unwrap();
+    let gray = byte_raster(4, 4, 1);
+    write_raster_dataset(&gray, out_str, &Default::default()).unwrap();
+    let reopened = open_raster_lazy(out_str).unwrap();
+    assert!(reopened.color_table().is_empty());
+    assert_ne!(reopened.header().band_metadata[0].color_interp.as_deref(), Some("Palette"));
+    assert!(reopened.band_rat(1).is_none());
+
+    // 2. Overwrite with a new palette + RAT via write_raster_dataset: must use the new palette and RAT.
+    std::fs::write(&aux, stale_aux).unwrap();
+    let mut pal = byte_raster(4, 4, 1);
+    pal.color_table = sample_palette();
+    pal.band_metadata = vec![BandMetadata { color_interp: Some("Palette".into()), rat: Some(sample_rat()), ..Default::default() }];
+    write_raster_dataset(&pal, out_str, &Default::default()).unwrap();
+    let reopened = open_raster_lazy(out_str).unwrap();
+    assert_eq!(&reopened.color_table()[..5], sample_palette().as_slice());
+    assert_eq!(reopened.band_rat(1), Some(&sample_rat()));
+
+    // 3. Streamed overwrite (StripWriter via LazyRaster::write) with no RAT clears stale PAM RAT & ColorTable.
+    let src_gray = dir.path().join("src_gray.tif");
+    write_raster_dataset(&gray, src_gray.to_str().unwrap(), &Default::default()).unwrap();
+    std::fs::write(&aux, stale_aux).unwrap();
+    open_raster_lazy(src_gray.to_str().unwrap()).unwrap().write(out_str, &Default::default()).unwrap();
+    let reopened = open_raster_lazy(out_str).unwrap();
+    assert!(reopened.color_table().is_empty());
+    assert!(reopened.band_rat(1).is_none());
+
+    // 4. Streamed overwrite (StripWriter via translate_path_to_file) with a new RAT uses the new RAT.
+    let src_pal = dir.path().join("src_pal.tif");
+    write_raster_dataset(&pal, src_pal.to_str().unwrap(), &Default::default()).unwrap();
+    std::fs::write(&aux, stale_aux).unwrap();
+    translate_path_to_file(src_pal.to_str().unwrap(), &TranslateOptions::default(), OverviewSelection::Auto, out_str, &Default::default())
+        .unwrap();
+    let reopened = open_raster_lazy(out_str).unwrap();
+    assert_eq!(&reopened.color_table()[..5], sample_palette().as_slice());
+    assert_eq!(reopened.band_rat(1), Some(&sample_rat()));
+}

@@ -550,8 +550,12 @@ fn read_geo_tags_impl<const ENGINE: bool, R: Read + Seek>(
                 Some("unittype") => band.unit = Some(crate::drivers::gtiff_write::xml_unescape(&item.text)),
                 Some("description") => band.description = Some(crate::drivers::gtiff_write::xml_unescape(&item.text)),
                 Some("rat") => {
-                    if let Some(rat) = item.child("GDALRasterAttributeTable").and_then(crate::rat::parse_rat_xml) {
-                        band.rat = Some(rat);
+                    if let Some(el) = item.child("GDALRasterAttributeTable") {
+                        match crate::rat::parse_rat_xml(el) {
+                            Ok(Some(rat)) => band.rat = Some(rat),
+                            Ok(None) => {}
+                            Err(err) => crate::warnings::warn(err.to_string()),
+                        }
                     }
                 }
                 _ => {}

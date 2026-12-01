@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 import terrio
 
@@ -65,3 +66,51 @@ def test_geotiff_color_table_categories_and_rat_roundtrip(tmp_path):
     assert png.color_table[:3] == palette
     assert png.band_categories(1) == categories
     assert png.band_rat(1) == rat
+
+
+def test_rat_non_finite_real_cells_roundtrip(tmp_path):
+    """Non-finite RAT real cells ('NaN', 'Infinity', '-Infinity') round-trip through write."""
+    data = np.zeros((1, 2, 2), dtype=np.uint8)
+    rat = {
+        "tableType": "athematic",
+        "fieldDefn": [
+            {"index": 0, "name": "Metric", "type": 1, "usage": 0},
+        ],
+        "row": [
+            {"index": 0, "f": [float("nan")]},
+            {"index": 1, "f": [float("inf")]},
+            {"index": 2, "f": [float("-inf")]},
+            {"index": 3, "f": [1.5]},
+        ],
+    }
+    first = tmp_path / "first.tif"
+    raster = terrio.Raster.from_array(data, TRANSFORM)
+    raster.write(str(first), band_metadata=[{"rat": rat}])
+
+    opened = terrio.open_raster(str(first))
+    expected = {
+        "tableType": "athematic",
+        "fieldDefn": [{"index": 0, "name": "Metric", "type": 1, "usage": 0}],
+        "row": [
+            {"index": 0, "f": ["NaN"]},
+            {"index": 1, "f": ["Infinity"]},
+            {"index": 2, "f": ["-Infinity"]},
+            {"index": 3, "f": [1.5]},
+        ],
+    }
+    assert opened.band_rat(1) == expected
+
+    # Writing back opened.band_metadata ("NaN"/"Infinity"/"-Infinity" strings) must succeed.
+    second = tmp_path / "second.tif"
+    opened.write(str(second), band_metadata=opened.band_metadata)
+    reopened = terrio.open_raster(str(second))
+    assert reopened.band_rat(1) == expected
+
+    # Arbitrary strings are still rejected as invalid RAT real values.
+    bad_rat = {
+        "tableType": "athematic",
+        "fieldDefn": [{"index": 0, "name": "Metric", "type": 1, "usage": 0}],
+        "row": [{"index": 0, "f": ["not-a-number"]}],
+    }
+    with pytest.raises(ValueError, match="invalid RAT real value"):
+        raster.write(str(tmp_path / "bad.tif"), band_metadata=[{"rat": bad_rat}])

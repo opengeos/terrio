@@ -15,6 +15,26 @@ use serde::{Serialize, Serializer};
 /// preventing unbounded allocation on malformed inputs.
 const MAX_XML_RAT_ROWS: usize = 1_000_000;
 
+/// Maximum total memory (in bytes) allowed for a deserialized raster attribute table's storage
+/// (also bounded by [`crate::dataset::fallible::usable_memory`]).
+pub(crate) const MAX_RAT_BYTES: usize = 256 << 20;
+
+/// Checks that a dense RAT grid of `rows x cols` plus `extra_bytes` (string payloads, color table)
+/// fits within [`MAX_RAT_BYTES`] and the process's usable memory, returning
+/// [`crate::Error::ResourceLimit`] before any allocation when it does not.
+pub(crate) fn check_rat_storage(rows: usize, cols: usize, extra_bytes: usize, what: &str) -> crate::Result<usize> {
+    let row_headers = rows.checked_mul(size_of::<Vec<RatValue>>());
+    let cells = rows.checked_mul(cols).and_then(|n| n.checked_mul(size_of::<RatValue>()));
+    let total = row_headers.and_then(|h| cells.and_then(|c| h.checked_add(c))).and_then(|b| b.checked_add(extra_bytes));
+    let refusal = || format!("{what}: attribute table of {rows} x {cols} cells exceeds memory limit");
+    if let Some(bytes) = total
+        && bytes > MAX_RAT_BYTES
+    {
+        return Err(crate::Error::ResourceLimit(format!("{}: {bytes} bytes (limit {MAX_RAT_BYTES} bytes)", refusal())));
+    }
+    crate::dataset::fallible::check_usable(total, refusal).map_err(crate::Error::ResourceLimit)
+}
+
 /// The data type of a column in a [`RasterAttributeTable`], matching GDAL's `GDALRATFieldType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -386,10 +406,11 @@ impl Serialize for RasterAttributeTable {
 }
 
 /// Parses a `<GDALRasterAttributeTable>` XML element from PAM `.aux.xml` or GeoTIFF
-/// `GDAL_METADATA` (`<Item role="rat">`).
-pub(crate) fn parse_rat_xml(el: &Element) -> Option<RasterAttributeTable> {
+/// `GDAL_METADATA` (`<Item role="rat">`). Refuses tables whose dense `rows x cols` storage
+/// exceeds [`MAX_RAT_BYTES`] or usable memory with [`crate::Error::ResourceLimit`].
+pub(crate) fn parse_rat_xml(el: &Element) -> crate::Result<Option<RasterAttributeTable>> {
     if el.name != "GDALRasterAttributeTable" {
-        return None;
+        return Ok(None);
     }
     let table_type = el.attr("tableType").and_then(RatTableType::from_str_name).unwrap_or(RatTableType::Thematic);
     let linear_binning = match (
@@ -435,12 +456,26 @@ pub(crate) fn parse_rat_xml(el: &Element) -> Option<RasterAttributeTable> {
     for (pos, row_el) in el.children_named("Row").enumerate() {
         let index = row_el.attr("index").and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(pos);
         if index >= MAX_XML_RAT_ROWS {
-            continue;
+            return Err(crate::Error::ResourceLimit(format!("XML RAT row index {index} exceeds limit {MAX_XML_RAT_ROWS}")));
         }
         if index >= rows.len() {
-            rows.resize_with(index + 1, || columns.iter().map(|c| c.field_type.default_value()).collect());
+            let new_len = index + 1;
+            check_rat_storage(new_len, columns.len(), 0, "XML RAT")?;
+            let grow = new_len - rows.len();
+            crate::dataset::fallible::reserve(&mut rows, grow, "XML RAT rows").map_err(|e| crate::Error::ResourceLimit(e.to_string()))?;
+            for _ in 0..grow {
+                let mut default_row = Vec::new();
+                crate::dataset::fallible::reserve(&mut default_row, columns.len(), "XML RAT row")
+                    .map_err(|e| crate::Error::ResourceLimit(e.to_string()))?;
+                for col in &columns {
+                    default_row.push(col.field_type.default_value());
+                }
+                rows.push(default_row);
+            }
         }
-        let mut cells = Vec::with_capacity(columns.len());
+        let mut cells = Vec::new();
+        crate::dataset::fallible::reserve(&mut cells, columns.len(), "XML RAT row")
+            .map_err(|e| crate::Error::ResourceLimit(e.to_string()))?;
         let mut field_iter = row_el.children_named("F");
         for col in &columns {
             let text = field_iter.next().map(|f| f.text.as_str()).unwrap_or("");
@@ -450,7 +485,7 @@ pub(crate) fn parse_rat_xml(el: &Element) -> Option<RasterAttributeTable> {
     }
 
     let rat = RasterAttributeTable { table_type, linear_binning, columns, rows };
-    (!rat.is_empty()).then_some(rat)
+    Ok((!rat.is_empty()).then_some(rat))
 }
 
 fn parse_cell(field_type: RatFieldType, text: &str) -> RatValue {
@@ -523,5 +558,44 @@ fn format_cell_xml(cell: &RatValue) -> String {
         RatValue::Boolean(b) => if *b { "true" } else { "false" }.into(),
         RatValue::DateTime(Some(s)) | RatValue::WkbGeometry(Some(s)) => xml_escape(s),
         RatValue::DateTime(None) | RatValue::WkbGeometry(None) => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_xml_rat_respects_storage_limit_and_fills_small_gaps() {
+        // 1,000 columns with <Row index="999999"> would allocate 1e9 cells (~32 GiB):
+        // refused cleanly with ResourceLimit before allocating.
+        let mut huge = String::from("<GDALRasterAttributeTable tableType=\"thematic\">");
+        for i in 0..1_000 {
+            huge.push_str(&format!("<FieldDefn index=\"{i}\"><Name>C{i}</Name><Type>0</Type><Usage>0</Usage></FieldDefn>"));
+        }
+        huge.push_str("<Row index=\"999999\"><F>1</F></Row></GDALRasterAttributeTable>");
+        let root = crate::drivers::vector::xml::parse(&huge).unwrap();
+        let err = parse_rat_xml(&root).unwrap_err();
+        assert!(matches!(err, crate::Error::ResourceLimit(_)), "{err:?}");
+
+        // Row index at or above MAX_XML_RAT_ROWS is refused with ResourceLimit too.
+        let over_rows = format!(
+            "<GDALRasterAttributeTable><FieldDefn index=\"0\"><Name>V</Name><Type>0</Type><Usage>0</Usage></FieldDefn><Row index=\"{MAX_XML_RAT_ROWS}\"><F>1</F></Row></GDALRasterAttributeTable>"
+        );
+        let root = crate::drivers::vector::xml::parse(&over_rows).unwrap();
+        assert!(matches!(parse_rat_xml(&root).unwrap_err(), crate::Error::ResourceLimit(_)));
+
+        // Small sparse gap fills intervening rows with column defaults.
+        let sparse = "<GDALRasterAttributeTable tableType=\"thematic\">\
+            <FieldDefn index=\"0\"><Name>V</Name><Type>0</Type><Usage>5</Usage></FieldDefn>\
+            <FieldDefn index=\"1\"><Name>Name</Name><Type>2</Type><Usage>2</Usage></FieldDefn>\
+            <Row index=\"2\"><F>7</F><F>forest</F></Row>\
+        </GDALRasterAttributeTable>";
+        let root = crate::drivers::vector::xml::parse(sparse).unwrap();
+        let rat = parse_rat_xml(&root).unwrap().unwrap();
+        assert_eq!(rat.row_count(), 3);
+        assert_eq!(rat.rows[0], vec![RatValue::Integer(0), RatValue::String(String::new())]);
+        assert_eq!(rat.rows[1], vec![RatValue::Integer(0), RatValue::String(String::new())]);
+        assert_eq!(rat.rows[2], vec![RatValue::Integer(7), RatValue::String("forest".into())]);
     }
 }

@@ -1358,4 +1358,17 @@ mod tests {
         let source = LazyRaster::from(ds);
         assert_eq!(plan(&source, &RenderOptions::default()).unwrap().alpha_max, 4095.0);
     }
+
+    #[test]
+    fn memory_palette_with_nodata_renders_nodata_index_transparent() {
+        let cfg = wbraster::RasterConfig { cols: 2, rows: 1, bands: 1, data_type: DataType::U8, nodata: 0.0, ..Default::default() };
+        let mut ds =
+            crate::RasterDataset::new(wbraster::Raster::from_data_native(cfg, crate::raster::RasterData::U8(vec![0, 1])).unwrap(), true);
+        ds.color_table = vec![[255, 0, 0, 255], [0, 255, 0, 255]];
+        ds.band_metadata = vec![crate::BandMetadata { color_interp: Some("Palette".into()), ..Default::default() }];
+        let mut source = LazyRaster::from(ds);
+        let image = render_raster(&mut source, &RenderOptions::default()).unwrap();
+        assert_eq!(pixel(&image, 0, 0)[3], 0);
+        assert_eq!(pixel(&image, 1, 0), [0, 255, 0, 255]);
+    }
 }
