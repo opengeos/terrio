@@ -4138,14 +4138,44 @@ def _settled_log() -> list[tuple[float, float, int, str]]:
         TimeoutError: If handlers remain active after the accounting timeout.
     """
     with _lock:
-        if not _lock.wait_for(lambda: _busy == 0, timeout=10):
-            raise TimeoutError("HTTP handlers did not finish accounting")
+        # On a limited link, a killed worker's connections may still hold reservations: wait
+        # while the link has any, then 10 s more.
+        while not _lock.wait_for(lambda: _busy == 0, timeout=max(0.0, _link_free - time.perf_counter()) + 10):
+            if _link_free + 10 <= time.perf_counter():
+                raise TimeoutError("HTTP handlers did not finish accounting")
         return list(_log)
+
+
+# The simulated link that `--bandwidth-mbps` limits: one budget shared by every connection, so a
+# tool cannot exceed it by opening more connections. Each piece of a body reserves its
+# transmission time on the link, after the pieces reserved before it.
+_link = threading.Lock()
+_link_free = 0.0
+
+
+def _transmit(n: int, rate: float, continued: bool) -> None:
+    """Waits until `n` bytes have crossed the shared link at `rate` bytes per second.
+
+    Args:
+        n: The bytes about to be sent.
+        rate: The link's bytes per second.
+        continued: Whether the same response sent a piece before. Its next piece may then
+            start up to one piece's time in the past, so that the sender's own wake-up and
+            write do not leave the link idle between its pieces; a stalled sender regains at
+            most that one piece. A response's first piece starts no earlier than now.
+    """
+    global _link_free
+    with _link:
+        now = time.perf_counter()
+        _link_free = max(now - n / rate if continued else now, _link_free) + n / rate
+        done = _link_free
+    time.sleep(max(0.0, done - time.perf_counter()))
 
 
 class _Handler(SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     latency = 0.02
+    rate = 0.0  # bytes per second of the shared link; 0 is unlimited
 
     def log_message(self, *args):
         pass
@@ -4200,9 +4230,14 @@ class _Handler(SimpleHTTPRequestHandler):
             if not head:
                 # In 1 MiB pieces: without `VmHWM`, a worker's peak memory is `ru_maxrss`,
                 # which can include the runner's, so whole-file answers held here would inflate it.
+                # On a limited link, 64 KiB pieces share it between connections more evenly.
+                rate = self.rate  # once: `run` resets it on exit, possibly mid-response
+                step = 1 << 16 if rate else 1 << 20
                 with open(path, "rb") as f:
                     f.seek(start)
-                    while sent < end - start + 1 and (piece := f.read(min(1 << 20, end - start + 1 - sent))):
+                    while sent < end - start + 1 and (piece := f.read(min(step, end - start + 1 - sent))):
+                        if rate:
+                            _transmit(len(piece), rate, sent > 0)
                         self.wfile.write(piece)
                         sent += len(piece)
         finally:
@@ -4545,6 +4580,7 @@ def run(args: argparse.Namespace) -> None:
         fmt = FORMATS[args.format]
         data = args.dir
         _Handler.latency = args.latency_ms / 1000
+        bandwidth = getattr(args, "bandwidth_mbps", None)
         server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: _Handler(*a, directory=str(data), **k), bind_and_activate=False)
         cleanup.callback(server.server_close)  # the socket exists from here, even if binding fails
         # Eight reading threads connect at once: with socketserver's backlog of 5, a dropped
@@ -4599,6 +4635,12 @@ def run(args: argparse.Namespace) -> None:
             sys.exit(f"{results} exists: choose another --out")
         cleanup.callback(out_file.close)
         head["machine"]["threads"] = args.threads
+        if "http" not in sources:
+            bandwidth = None  # no HTTP read to limit: neither applied nor recorded
+        cleanup.callback(setattr, _Handler, "rate", _Handler.rate)
+        _Handler.rate = bandwidth * 1e6 / 8 if bandwidth else 0.0
+        if bandwidth:
+            head["machine"]["bandwidth_mbps"] = bandwidth
         out_file.write(json.dumps(head) + "\n")
         rows = []
         for case_index, (name, access, source) in enumerate(itertools.product(names, args.access or accesses(fmt), sources)):
@@ -4893,9 +4935,13 @@ def report(rows: list[dict]) -> str:
     rows = [r for r in rows if "machine" not in r]
     lines = []
     for h in heads:
-        lines.append(f"machine: {h['cpu']}, {h['cpus']} CPUs (quota {h['cpu_quota']}), {h['mem_gb']} GB, {h['os']}, AC {h['on_ac']}, load {h['load']:.1f}, {h['versions']}")
+        lines.append(f"machine: {h['cpu']}, {h['cpus']} CPUs (quota {h['cpu_quota']}), {h['mem_gb']} GB, {h['os']}, AC {h['on_ac']}, load {h['load']:.1f}, {h['versions']}"
+                     + (f", HTTP link {h['bandwidth_mbps']:g} Mbit/s" if h.get("bandwidth_mbps") else ""))
     if len({(h["cpu"], h["cpus"], h["cpu_quota"], h["mem_gb"]) for h in heads}) > 1:
         lines.append("WARNING: these results come from different machines: compare ratios within one machine only")
+    http_runs = {run_of[id(r)] for r in rows if r.get("source") == "http"}
+    if len({h.get("bandwidth_mbps") for i, h in enumerate(heads, 1) if i in http_runs}) > 1:
+        lines.append("WARNING: these results mix HTTP links of different --bandwidth-mbps, and the HTTP geometric means mix them: compare HTTP ratios within one link only")
     pools = {h.get("threads") for h in heads}
     if len(pools) > 1:
         lines.append(f"WARNING: these results mix --threads {sorted(pools, key=str)}: the thread scaling is left out")
@@ -4988,6 +5034,8 @@ def main() -> None:
                    help="local (from the page cache after the first read), http, or cold: the local file dropped from the page cache before each sample (Linux)")
     r.add_argument("--threads", type=int, default=4, help="RAYON_NUM_THREADS and GDAL_NUM_THREADS, for every access (GDAL's second configuration takes ALL_CPUS)")
     r.add_argument("--latency-ms", type=float, default=20, help="simulated round-trip time of the HTTP source")
+    r.add_argument("--bandwidth-mbps", type=float,
+                   help="limit the HTTP source to this many megabits per second, shared by all connections (default: unlimited)")
     r.add_argument("--samples", type=int, default=3, help="samples per tool, in alternating order; the median")
     r.add_argument("--quick", action="store_true", help="one sample per tool")
     r.add_argument("--timeout", type=float, default=120, help="seconds a read may take before it is reported as a timeout")
@@ -5001,10 +5049,10 @@ def main() -> None:
     rep.add_argument("results", type=Path, nargs="+", help="results files, one or several formats")
     a = p.parse_args()
     if a.cmd == "run":
-        for name in ("samples", "threads", "timeout"):
+        for name in ("samples", "threads", "timeout", "bandwidth_mbps"):
             value = getattr(a, name)
-            if not math.isfinite(value) or value <= 0:
-                p.error(f"--{name} must be positive and finite")
+            if value is not None and (not math.isfinite(value) or value <= 0):
+                p.error(f"--{name.replace('_', '-')} must be positive and finite")
     if a.cmd == "touched":
         print(" ".join(touched([line.strip() for line in sys.stdin if line.strip()])))
         return

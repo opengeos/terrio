@@ -687,6 +687,15 @@ file whose first line describes the machine: CPU, CPUs and CPU quota, memory, OS
 and library versions. Both ratios and absolute times depend on the machine: compare builds in
 the same session. `report` warns when combined result files record different machines.
 
+`--bandwidth-mbps N` limits the HTTP source to N megabits per second (unlimited by default). The
+limit is one link shared by every connection of a read, as a network link is: a tool that opens
+more connections divides the same bandwidth rather than gaining a budget per connection.
+Response bodies queue on the link in 64 KiB pieces after `--latency-ms`; headers are not counted.
+A run without an HTTP source records no limit. The Python server itself reaches about 95% of a
+1 Gbit/s limit and 75–80% of a 4 Gbit/s one on a desktop, with one connection as with four.
+The results' first line records the limit, the report prints it with the machine, and it warns
+when combined files mix limits.
+
 `--base DIR` times a second terrio build in the same run, each case alternating this build, the
 base and GDAL: the report then lists the cases 10% or more slower or faster than the base. Install
 the base's wheel with `pip install --no-deps --target DIR terrio-*.whl`.
