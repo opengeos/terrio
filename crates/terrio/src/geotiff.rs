@@ -1451,6 +1451,51 @@ pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
     Ok(())
 }
 
+/// Resolves `(want, minimum, worker_limit)` for [`decode_in_threads`], or `None` to decode
+/// serially. Early returns for a single chunk, a limit of 1, or a CPU-pool codec happen before
+/// `start_pool` so they do not start the pool; once `start_pool` runs, `read_explicit` is checked
+/// again so a concurrent `set_max_threads` that won the pool-startup race is respected.
+#[cfg(not(target_family = "wasm"))]
+fn resolve_decode_budget(
+    chunks: usize,
+    codec_uses_cpu_pool: bool,
+    scoped: Option<usize>,
+    mut read_explicit: impl FnMut() -> Option<usize>,
+    start_pool: impl FnOnce() -> usize,
+) -> Option<(usize, usize, usize)> {
+    if chunks < 2 {
+        return None;
+    }
+    let mut explicit = read_explicit();
+    if let Some(cap) = explicit.into_iter().chain(scoped).min()
+        && (cap <= 1 || codec_uses_cpu_pool)
+    {
+        return None;
+    }
+    let pool_threads = if explicit.is_none() {
+        let threads = start_pool();
+        explicit = read_explicit();
+        Some(threads)
+    } else {
+        None
+    };
+    match explicit.into_iter().chain(scoped).min() {
+        None => {
+            let threads = pool_threads.expect("pool started when no thread limit is active");
+            Some((threads, 2, decode_worker_limit(threads)))
+        }
+        Some(cap) => {
+            if cap <= 1 || codec_uses_cpu_pool {
+                return None;
+            }
+            let worker_limit = explicit
+                .map_or_else(|| decode_worker_limit(pool_threads.expect("pool started when no explicit limit is active")), |g| g - 1);
+            let want = (cap - 1).min(worker_limit);
+            (want > 0).then_some((want, 1, worker_limit))
+        }
+    }
+}
+
 /// Decodes chunks on several threads, each with its own decoder over the file, handing them to
 /// `place` on the calling thread: as many threads as the chunks, up to [`crate::par::threads`],
 /// within those left free in the budget that all reads share ([`DECODE_WORKERS`]). An explicit
@@ -1470,27 +1515,14 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     place: &mut impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<usize> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    if chunks.len() < 2 {
+    let Some((want, minimum, worker_limit)) = resolve_decode_budget(
+        chunks.len(),
+        codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool),
+        crate::par::scoped_thread_limit(),
+        crate::par::explicit_thread_limit,
+        crate::par::pool_threads,
+    ) else {
         return Ok(0);
-    }
-    let explicit = crate::par::explicit_thread_limit();
-    let scoped = crate::par::scoped_thread_limit();
-    let (want, minimum, worker_limit) = match explicit.into_iter().chain(scoped).min() {
-        None => {
-            let threads = crate::par::pool_threads();
-            (threads, 2, decode_worker_limit(threads))
-        }
-        Some(cap) => {
-            if cap <= 1 || codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool) {
-                return Ok(0);
-            }
-            let worker_limit = explicit.map_or_else(|| decode_worker_limit(crate::par::pool_threads()), |g| g - 1);
-            let want = (cap - 1).min(worker_limit);
-            if want == 0 {
-                return Ok(0);
-            }
-            (want, 1, worker_limit)
-        }
     };
     // Skip fork-gate traffic when the shared budget is already full (for example, concurrent
     // multi-threaded reads): no workers are spawned on this fast fallback path.
@@ -3368,5 +3400,120 @@ mod tests {
             });
             exit == Some(0)
         });
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn decode_budget_rereads_explicit_limit_after_pool_startup_and_skips_startup_on_serial_paths() {
+        use std::cell::Cell;
+
+        // Single-chunk reads and scoped limit 1 return before starting the pool.
+        let started = Cell::new(false);
+        assert_eq!(
+            resolve_decode_budget(
+                1,
+                false,
+                None,
+                || None,
+                || {
+                    started.set(true);
+                    4
+                }
+            ),
+            None
+        );
+        assert!(!started.get());
+
+        assert_eq!(
+            resolve_decode_budget(
+                4,
+                false,
+                Some(1),
+                || None,
+                || {
+                    started.set(true);
+                    4
+                }
+            ),
+            None
+        );
+        assert!(!started.get());
+
+        assert_eq!(
+            resolve_decode_budget(
+                4,
+                true,
+                Some(4),
+                || None,
+                || {
+                    started.set(true);
+                    4
+                }
+            ),
+            None
+        );
+        assert!(!started.get());
+
+        // Concurrent set_max_threads(2) between initial check and pool startup applies the capped rules.
+        let explicit = Cell::new(None);
+        let budget = resolve_decode_budget(
+            4,
+            false,
+            None,
+            || explicit.get(),
+            || {
+                explicit.set(Some(2));
+                2
+            },
+        );
+        assert_eq!(budget, Some((1, 1, 1)));
+
+        // Concurrent set_max_threads(1) or CPU-pool codec with concurrent cap falls back to serial.
+        let explicit = Cell::new(None);
+        assert_eq!(
+            resolve_decode_budget(
+                4,
+                false,
+                None,
+                || explicit.get(),
+                || {
+                    explicit.set(Some(1));
+                    1
+                }
+            ),
+            None
+        );
+        let explicit = Cell::new(None);
+        assert_eq!(
+            resolve_decode_budget(
+                4,
+                true,
+                None,
+                || explicit.get(),
+                || {
+                    explicit.set(Some(2));
+                    2
+                }
+            ),
+            None
+        );
+
+        // Concurrent set_max_threads(2) with a larger scoped cap takes the stricter explicit cap.
+        let explicit = Cell::new(None);
+        let budget = resolve_decode_budget(
+            4,
+            false,
+            Some(4),
+            || explicit.get(),
+            || {
+                explicit.set(Some(2));
+                2
+            },
+        );
+        assert_eq!(budget, Some((1, 1, 1)));
+
+        // Uncapped path uses pool_threads() and decode_worker_limit().
+        let budget = resolve_decode_budget(4, false, None, || None, || 4);
+        assert_eq!(budget, Some((4, 2, decode_worker_limit(4))));
     }
 }

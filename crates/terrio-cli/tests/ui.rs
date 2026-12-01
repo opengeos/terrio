@@ -147,6 +147,37 @@ fn lists_directories_for_the_file_picker() {
 }
 
 #[test]
+fn open_view_accepts_global_threads_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let grid = dir.path().join("grid.asc");
+    std::fs::write(&grid, "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2\n3 4\n").unwrap();
+    let ui = start(dir.path());
+
+    let (status, reply) = ui.api("/api/view", json!({"args": ["--threads=2", "grid.asc"]}));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["width"], 2);
+    assert_eq!(reply["height"], 2);
+    let generation = reply["generation"].as_u64().unwrap();
+
+    let mut stream = TcpStream::connect(&ui.addr).unwrap();
+    write!(
+        stream,
+        "GET /api/tile?g={generation}&x=0&y=0&w=2&h=2&tw=2&th=2 HTTP/1.1\r\nHost: {}\r\nX-Terrio-Token: {}\r\n\r\n",
+        ui.addr, ui.token
+    )
+    .unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&raw[..split]).unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    assert!(raw[split + 4..].starts_with(b"\x89PNG"));
+
+    let (status, _) = ui.api("/api/view", json!({"args": ["--threads=0", "grid.asc"]}));
+    assert_eq!(status, 400);
+}
+
+#[test]
 fn is_not_in_the_catalog_and_a_metadata_request_does_not_start_it() {
     let output = Command::new(env!("CARGO_BIN_EXE_terrio")).args(["ui", "--json-usage"]).stdin(Stdio::null()).output().unwrap();
     assert_eq!(output.status.code(), Some(2));
