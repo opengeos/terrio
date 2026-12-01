@@ -1003,9 +1003,10 @@ impl Jp2Window {
         }
     }
 
-    /// Resolves tile-part byte spans for every tile in `tile_ids`, prefetches them on HTTP
-    /// sources, and verifies any newly used `TLM`-derived entries against their `SOT` headers.
-    /// Returns `Ok(None)` when full-stream decoding should be used instead.
+    /// Resolves tile-part byte spans for every tile in `tile_ids`, verifies any newly used
+    /// `TLM`-derived entries against their `SOT` headers before prefetching payloads, and
+    /// prefetches the verified tile-part ranges on HTTP sources. Returns `Ok(None)` when
+    /// full-stream decoding should be used instead.
     fn prepare_tiles(&self, tile_ids: &[u32]) -> Result<Option<Vec<Vec<tile_index::TilePart>>>> {
         let (Some(layout), Some(mutex)) = (&self.layout, &self.tile_index) else {
             return Ok(None);
@@ -1018,33 +1019,45 @@ impl Jp2Window {
             let Some(mut resolved) = resolved else {
                 return Ok(None);
             };
+            if !resolved.unverified.is_empty() {
+                // Verify TLM-derived offsets and lengths against their 12-byte SOT headers before
+                // scheduling full tile payload prefetches so a corrupt TLM claiming a huge length
+                // cannot trigger a large speculative download. Batch any uncached SOT header blocks
+                // in one prefetch call; headers already in cache (such as tile 0 in the initial
+                // 16 KiB open block) trigger no extra HTTP request.
+                #[cfg(remote)]
+                if let StreamSource::Http(reader) = &self.source {
+                    let header_ranges: Vec<(u64, u64)> = resolved
+                        .unverified
+                        .iter()
+                        .flat_map(|&idx| resolved.per_tile[idx].iter().map(|p| (p.offset, p.len.min(12))))
+                        .collect();
+                    reader.prefetch(&header_ranges)?;
+                }
+                let mut stream = self.source.open()?;
+                let mut all_valid = true;
+                let mut verified_updates = Vec::with_capacity(resolved.unverified.len());
+                for &idx in &resolved.unverified {
+                    let tile_id = tile_ids[idx];
+                    if !tile_index::verify_tlm_tile(stream.as_mut(), tile_id, &mut resolved.per_tile[idx], layout.codestream_end)? {
+                        all_valid = false;
+                        break;
+                    }
+                    verified_updates.push((tile_id, resolved.per_tile[idx].clone()));
+                }
+                if !all_valid {
+                    // Corrupt/inconsistent TLM: discard it and fall back to SOT scanning on the next loop.
+                    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner).invalidate_tlm(layout.first_sot);
+                    continue;
+                }
+                mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner).mark_verified(&verified_updates);
+            }
             #[cfg(remote)]
             if let StreamSource::Http(reader) = &self.source {
                 let ranges: Vec<(u64, u64)> = resolved.per_tile.iter().flat_map(|parts| parts.iter().map(|p| (p.offset, p.len))).collect();
                 reader.prefetch(&ranges)?;
             }
-            if resolved.unverified.is_empty() {
-                return Ok(Some(resolved.per_tile));
-            }
-            // Verify TLM-derived offsets against the tile-parts' actual SOT headers (already in
-            // the HTTP block cache after `prefetch`, so this costs no extra requests).
-            let mut stream = self.source.open()?;
-            let mut all_valid = true;
-            let mut verified_updates = Vec::with_capacity(resolved.unverified.len());
-            for &idx in &resolved.unverified {
-                let tile_id = tile_ids[idx];
-                if !tile_index::verify_tlm_tile(stream.as_mut(), tile_id, &mut resolved.per_tile[idx], layout.codestream_end)? {
-                    all_valid = false;
-                    break;
-                }
-                verified_updates.push((tile_id, resolved.per_tile[idx].clone()));
-            }
-            if all_valid {
-                mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner).mark_verified(&verified_updates);
-                return Ok(Some(resolved.per_tile));
-            }
-            // Corrupt/inconsistent TLM: discard it and fall back to SOT scanning on the next loop.
-            mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner).invalidate_tlm(layout.first_sot);
+            return Ok(Some(resolved.per_tile));
         }
         Ok(None)
     }
@@ -2135,12 +2148,14 @@ mod tests {
 
         // Interleaved multi-tile-part TLM (ST=1, SP=1).
         let multi = build_tlm_marker(0, 1, 1, &[(0, 40), (1, 50), (0, 60), (1, 70)])[4..].to_vec();
-        let parsed = tile_index::parse_tlm_segments(&[multi], 100, 100 + 220 + 2, 2).unwrap();
+        let parsed = tile_index::parse_tlm_segments(std::slice::from_ref(&multi), 100, 100 + 220 + 2, 2).unwrap();
         assert_eq!(parsed[&0].parts.len(), 2);
         assert_eq!(parsed[&0].parts[0].offset, 100);
         assert_eq!(parsed[&0].parts[1].offset, 190);
         assert_eq!(parsed[&1].parts[0].offset, 140);
         assert_eq!(parsed[&1].parts[1].offset, 250);
+        // Valid TLM whose final tile-part reaches codestream_end exactly (no trailing EOC).
+        assert!(tile_index::parse_tlm_segments(&[multi], 100, 100 + 220, 2).is_some());
 
         // Malformed cases are rejected cleanly (returning None -> SOT fallback).
         // 1. Reserved ST=3.
@@ -2167,6 +2182,9 @@ mod tests {
         // 9. Zero padding that stops well short of codestream_end.
         let early_zero = build_tlm_marker(0, 2, 1, &[(0, 100), (0, 0)])[4..].to_vec();
         assert!(tile_index::parse_tlm_segments(&[early_zero], 10, 500, 4).is_none());
+        // 10. Non-padded TLM that stops more than the 2-byte EOC tail before codestream_end.
+        let truncated_tlm = build_tlm_marker(0, 2, 1, &[(0, 100)])[4..].to_vec();
+        assert!(tile_index::parse_tlm_segments(&[truncated_tlm], 10, 10 + 100 + 3, 4).is_none());
     }
 
     #[test]
@@ -2250,8 +2268,10 @@ mod tests {
     /// - Opening a tiled JP2 takes 1 request (16 KiB).
     /// - Without TLM: reading a window in tile 0 stops after tile 0 (does not touch tiles 1..15);
     ///   reading a middle tile stops after that tile; subsequent reads reuse cached offsets.
-    /// - With TLM (ST=0/1/2, SP=1, multi-segment): reading tile 0 OR the last tile takes 1 range
-    ///   request, seeking directly to that tile without fetching unrelated tiles.
+    /// - With TLM (ST=0/1/2, SP=1, multi-segment): reading tile 0 takes 1 range request (its SOT
+    ///   header is already cached in the initial 16 KiB block), and reading an uncached last tile
+    ///   takes at most 2 requests (16 KiB SOT verification + remaining payload), seeking directly
+    ///   to that tile without fetching unrelated tiles.
     /// - Multi-tile-part tiles, Psot==0, overviews, raw J2K, and corrupt TLM all work over HTTP.
     #[cfg(remote)]
     #[test]
@@ -2317,7 +2337,9 @@ mod tests {
         });
 
         // 2. Tiled JP2 WITH TLM (test ST=0, ST=1, ST=2 and multiple TLM segments):
-        //    BOTH first tile AND last tile take 1 HTTP request.
+        //    tile 0 takes 1 request (SOT already cached in the open block); uncached last tile
+        //    takes <=2 requests (16 KiB SOT header check + remaining tile body), never touching
+        //    earlier tiles.
         for (st, chunks) in [(0u8, 1usize), (1, 1), (2, 2)] {
             let j2k_tlm = j2k_with_tlm(&j2k_plain, st, 1, chunks);
             let jp2_tlm = wrap_jp2(w, h, 16, false, &j2k_tlm);
@@ -2333,11 +2355,13 @@ mod tests {
                 let got = lazy.read_window(crate::Window::new(w - 64, h - 64, 64, 64), &Default::default()).unwrap();
                 assert_eq!(got.raster.data_u16().unwrap(), cut_window_u16(&pixels, w, w - 64, h - 64, 64, 64).as_slice());
                 let read_reqs = &snap()[open_reqs.len()..];
-                assert_eq!(read_reqs.len(), 1, "st={st}: last tile with TLM should take 1 HTTP request, got {read_reqs:?}");
                 assert!(
-                    read_reqs[0].0 >= (last_tile_off / 16_384) * 16_384,
-                    "st={st}: last tile read fetched earlier tiles: req={:?}, last_tile_off={last_tile_off}",
-                    read_reqs[0]
+                    read_reqs.len() <= 2,
+                    "st={st}: last tile with TLM should take <=2 HTTP requests (SOT header + body), got {read_reqs:?}"
+                );
+                assert!(
+                    read_reqs.iter().all(|(o, _)| *o >= (last_tile_off / 16_384) * 16_384),
+                    "st={st}: last tile read fetched earlier tiles: reqs={read_reqs:?}, last_tile_off={last_tile_off}"
                 );
             });
 
@@ -2353,7 +2377,7 @@ mod tests {
                 assert!(max_end <= tile1_off.next_multiple_of(16_384));
             });
 
-            // Overview (reduce = 1) read in LAST tile with TLM: 1 HTTP request, matches local decode.
+            // Overview (reduce = 1) read in LAST tile with TLM: <=2 HTTP requests, matches local decode.
             let local_ovr = open_lazy_bytes(jp2_tlm.clone())
                 .unwrap()
                 .read_window(
@@ -2371,33 +2395,45 @@ mod tests {
                     .unwrap();
                 assert_eq!(got.raster.data_u16().unwrap(), local_ovr.raster.data_u16().unwrap());
                 let read_reqs = &snap()[open_reqs..];
-                assert_eq!(read_reqs.len(), 1, "st={st}: overview in last tile with TLM should take 1 HTTP request, got {read_reqs:?}");
+                assert!(read_reqs.len() <= 2, "st={st}: overview in last tile with TLM should take <=2 HTTP requests, got {read_reqs:?}");
+                assert!(
+                    read_reqs.iter().all(|(o, _)| *o >= (last_tile_off / 16_384) * 16_384),
+                    "st={st}: overview in last tile fetched earlier tiles: reqs={read_reqs:?}, last_tile_off={last_tile_off}"
+                );
             });
         }
 
-        // 3. Raw .j2k codestream with TLM over HTTP: last tile takes 1 HTTP request.
+        // 3. Raw .j2k codestream with TLM over HTTP: last tile takes <=2 HTTP requests and skips earlier tiles.
         let j2k_tlm = j2k_with_tlm(&j2k_plain, 2, 1, 1);
+        let (_, j2k_tlm_parts) = scan_j2k_tile_parts(&j2k_tlm);
+        let j2k_last_tile_off = j2k_tlm_parts[15].1 as u64;
         measure(j2k_tlm, "tiled_tlm.j2k", &|lazy, snap| {
             let open_reqs = snap().len();
             assert_eq!(open_reqs, 1);
             let got = lazy.read_window(crate::Window::new(w - 64, h - 64, 64, 64), &Default::default()).unwrap();
             assert_eq!(got.raster.data_u16().unwrap(), cut_window_u16(&pixels, w, w - 64, h - 64, 64, 64).as_slice());
             let read_reqs = &snap()[open_reqs..];
-            assert_eq!(read_reqs.len(), 1, "raw .j2k last tile with TLM should take 1 request, got {read_reqs:?}");
+            assert!(read_reqs.len() <= 2, "raw .j2k last tile with TLM should take <=2 requests, got {read_reqs:?}");
+            assert!(read_reqs.iter().all(|(o, _)| *o >= (j2k_last_tile_off / 16_384) * 16_384));
         });
 
-        // 4. Psot == 0 on last tile with TLM over HTTP: last tile takes 1 HTTP request and decodes cleanly.
-        let jp2_tlm_psot0 = wrap_jp2(w, h, 16, false, &set_last_psot_zero(&j2k_with_tlm(&j2k_plain, 2, 1, 1)));
+        // 4. Psot == 0 on last tile with TLM over HTTP: last tile takes <=2 HTTP requests and decodes cleanly.
+        let j2k_tlm_before_psot0 = j2k_with_tlm(&j2k_plain, 2, 1, 1);
+        let (_, psot0_parts) = scan_j2k_tile_parts(&j2k_tlm_before_psot0);
+        let j2k_tlm_psot0 = set_last_psot_zero(&j2k_tlm_before_psot0);
+        let jp2_tlm_psot0 = wrap_jp2(w, h, 16, false, &j2k_tlm_psot0);
+        let psot0_last_off = (jp2_tlm_psot0.len() - j2k_tlm_psot0.len() + psot0_parts[15].1) as u64;
         measure(jp2_tlm_psot0, "tiled_tlm_psot0.jp2", &|lazy, snap| {
             let open_reqs = snap().len();
             let got = lazy.read_window(crate::Window::new(w - 64, h - 64, 64, 64), &Default::default()).unwrap();
             assert_eq!(got.raster.data_u16().unwrap(), cut_window_u16(&pixels, w, w - 64, h - 64, 64, 64).as_slice());
             let read_reqs = &snap()[open_reqs..];
-            assert_eq!(read_reqs.len(), 1, "Psot==0 last tile with TLM should take 1 request, got {read_reqs:?}");
+            assert!(read_reqs.len() <= 2, "Psot==0 last tile with TLM should take <=2 requests, got {read_reqs:?}");
+            assert!(read_reqs.iter().all(|(o, _)| *o >= (psot0_last_off / 16_384) * 16_384));
         });
 
         // 5. Multi-tile window (bottom-right 2x2 tiles: tiles 10, 11, 14, 15) WITH TLM:
-        //    fetches only tiles 10..11 and 14..15 (<=2 coalesced ranges, never touching tiles 0..9).
+        //    batches SOT header verification and fetches only tiles 10..11 and 14..15 (never touching tiles 0..9).
         let j2k_tlm_m = j2k_with_tlm(&j2k_plain, 2, 1, 1);
         let jp2_tlm_multi = wrap_jp2(w, h, 16, false, &j2k_tlm_m);
         let (_, tlm_parts_m) = scan_j2k_tile_parts(&j2k_tlm_m);
@@ -2408,7 +2444,10 @@ mod tests {
             let got = lazy.read_window(crate::Window::new(700, 700, 128, 128), &Default::default()).unwrap();
             assert_eq!(got.raster.data_u16().unwrap(), cut_window_u16(&pixels, w, 700, 700, 128, 128).as_slice());
             let read_reqs = &snap()[open_reqs..];
-            assert!(read_reqs.len() <= 2, "2x2 corner window with TLM should coalesce into <=2 requests, got {read_reqs:?}");
+            assert!(
+                read_reqs.len() <= 6,
+                "2x2 corner window with TLM should only fetch header blocks + <=2 coalesced body runs, got {read_reqs:?}"
+            );
             assert!(
                 read_reqs.iter().all(|(o, _)| *o >= (tile10_off / 16_384) * 16_384),
                 "2x2 corner window fetched earlier tiles: reqs={read_reqs:?}, tile10={tile10_off}"
@@ -2808,5 +2847,294 @@ mod tests {
         assert_eq!(xl_hb.codestream_span, Some((xl_start, xl_truncated.len() as u64)));
         let (_, xl_ds) = Jp2Window::open(StreamSource::Bytes(xl_truncated.into())).unwrap();
         assert_eq!(reversibility_of(&xl_ds).as_deref(), Some(expected_rev.as_str()));
+    }
+
+    /// Regression test: a corrupt TLM claiming a huge tile-part length must be rejected via its
+    /// 12-byte SOT header before scheduling any full-payload HTTP prefetch.
+    #[cfg(remote)]
+    #[test]
+    fn corrupt_huge_tlm_length_does_not_trigger_large_prefetch() {
+        let _guard = crate::http::cache_test_guard();
+        let (w, h, tile) = (1024, 1024, 256);
+        let pixels = noisy_u16_pixels(w, h);
+        let opts = EncodingOptions::from_creation_options(&[]).unwrap();
+        let comp = [Component { precision: 16, signed: false, data: pixels.clone() }];
+        let j2k_plain = codec::encode_with_tiling(w, h, &comp, false, &opts, Some((tile, tile)), None).unwrap();
+        let (first_sot, tp) = scan_j2k_tile_parts(&j2k_plain);
+        assert_eq!(tp.len(), 16);
+
+        let build_bogus_tlm_jp2 = |inflated_idx: usize| -> (Vec<u8>, Vec<(u16, usize, u32)>, usize) {
+            let mut entries: Vec<(u16, u32)> = tp.iter().map(|&(t, _, l)| (t, l)).collect();
+            // Shift almost all of the following 10 tiles' byte lengths into `inflated_idx` so the
+            // TLM sum still equals `codestream_end - 2` (passing `parse_tlm_segments`) while
+            // claiming >1 MiB for one ~130 KiB tile.
+            let mut stolen = 0u32;
+            for entry in entries.iter_mut().skip(inflated_idx + 1).take(10) {
+                let take = entry.1 - 12;
+                entry.1 = 12;
+                stolen += take;
+            }
+            entries[inflated_idx].1 += stolen;
+            assert!(entries[inflated_idx].1 > 1_000_000, "expected >1 MiB bogus TLM length, got {}", entries[inflated_idx].1);
+            let tlm = build_tlm_marker(0, 2, 1, &entries);
+            let mut j2k_bad = Vec::with_capacity(j2k_plain.len() + tlm.len());
+            j2k_bad.extend_from_slice(&j2k_plain[..first_sot]);
+            j2k_bad.extend_from_slice(&tlm);
+            j2k_bad.extend_from_slice(&j2k_plain[first_sot..]);
+            let (_, actual_parts) = scan_j2k_tile_parts(&j2k_bad);
+            let jp2 = wrap_jp2(w, h, 16, false, &j2k_bad);
+            let hdr_len = jp2.len() - j2k_bad.len();
+            (jp2, actual_parts, hdr_len)
+        };
+
+        // Case 1: tile 0 (whose SOT header is already cached in the initial 16 KiB open block)
+        // claims >1 MiB in TLM. Must verify from cache and fetch only tile 0 (~130 KiB).
+        let (jp2_tile0, parts0, hdr0) = build_bogus_tlm_jp2(0);
+        let tile1_off = (hdr0 + parts0[1].1) as u64;
+        {
+            crate::http::clear_cache();
+            let total = jp2_tile0.len();
+            let (base, log) = crate::http::test_server(jp2_tile0);
+            let url = format!("{base}/huge_tlm_tile0.jp2");
+            let mut lazy = crate::open_raster_lazy(&url).unwrap();
+            let open_reqs = log.lock().unwrap().len();
+            assert_eq!(open_reqs, 1);
+            let got = lazy.read_window(crate::Window::new(0, 0, 64, 64), &Default::default()).unwrap();
+            assert_eq!(got.raster.data_u16().unwrap(), cut_window_u16(&pixels, w, 0, 0, 64, 64).as_slice());
+            let reqs: Vec<(u64, u64)> = log.lock().unwrap().iter().skip(open_reqs).map(|h| parse_range_header(h, total)).collect();
+            let max_end = reqs.iter().map(|(o, l)| o + l).max().unwrap_or(0);
+            assert!(
+                max_end <= tile1_off.next_multiple_of(16_384),
+                "huge corrupt TLM on tile 0 triggered speculative prefetch past tile 0: max_end={max_end}, tile1={tile1_off}, reqs={reqs:?}"
+            );
+        }
+
+        // Case 2: tile 1 (whose SOT header is NOT in the initial 16 KiB block) claims >1 MiB in
+        // TLM. Must fetch only tile 1's 16 KiB SOT block to detect the mismatch, then fall back to
+        // SOT scanning without ever fetching past tile 1.
+        let (jp2_tile1, parts1, hdr1) = build_bogus_tlm_jp2(1);
+        let tile2_off = (hdr1 + parts1[2].1) as u64;
+        {
+            crate::http::clear_cache();
+            let total = jp2_tile1.len();
+            let (base, log) = crate::http::test_server(jp2_tile1);
+            let url = format!("{base}/huge_tlm_tile1.jp2");
+            let mut lazy = crate::open_raster_lazy(&url).unwrap();
+            let open_reqs = log.lock().unwrap().len();
+            assert_eq!(open_reqs, 1);
+            let got = lazy.read_window(crate::Window::new(tile as usize, 0, 64, 64), &Default::default()).unwrap();
+            assert_eq!(got.raster.data_u16().unwrap(), cut_window_u16(&pixels, w, tile as usize, 0, 64, 64).as_slice());
+            let reqs: Vec<(u64, u64)> = log.lock().unwrap().iter().skip(open_reqs).map(|h| parse_range_header(h, total)).collect();
+            let max_end = reqs.iter().map(|(o, l)| o + l).max().unwrap_or(0);
+            assert!(
+                max_end <= tile2_off.next_multiple_of(16_384),
+                "huge corrupt TLM on tile 1 triggered speculative prefetch past tile 1: max_end={max_end}, tile2={tile2_off}, reqs={reqs:?}"
+            );
+        }
+    }
+
+    /// Regression test: reaching EOF before a tile's declared `TNsot` tile-parts are seen must
+    /// withhold that tile's plan (returning `None` for full-stream fallback) rather than treating
+    /// the truncated tile as complete.
+    #[test]
+    fn truncated_multi_part_tile_withholds_plan_instead_of_marking_complete_at_eof() {
+        let make_sot = |isot: u16, psot: u32, tpsot: u8, tnsot: u8| -> Vec<u8> {
+            let mut out = Vec::with_capacity(psot as usize);
+            out.extend_from_slice(&[0xff, 0x90]); // SOT
+            out.extend_from_slice(&10u16.to_be_bytes()); // Lsot
+            out.extend_from_slice(&isot.to_be_bytes());
+            out.extend_from_slice(&psot.to_be_bytes());
+            out.push(tpsot);
+            out.push(tnsot);
+            out.extend_from_slice(&[0xff, 0x93]); // SOD
+            out.resize(psot as usize, 0);
+            out
+        };
+
+        // Case 1: Truncated at EOF (no EOC): tile 0 declares TNsot=2 with only part 0 present;
+        // tile 1 declares TNsot=1 and is intact.
+        let mut cs_eof = Vec::new();
+        cs_eof.extend_from_slice(&make_sot(0, 20, 0, 2));
+        cs_eof.extend_from_slice(&make_sot(1, 20, 0, 1));
+        let layout_eof = tile_index::CodestreamLayout {
+            jp2_prefix: Vec::new(),
+            main_header: Vec::new(),
+            first_sot: 0,
+            codestream_end: cs_eof.len() as u64,
+            num_tiles: 2,
+        };
+        let mut index_eof = tile_index::TileIndex::new(&layout_eof, &[]);
+        let res0 = index_eof.resolve(&[0], &layout_eof, || Ok(Box::new(std::io::Cursor::new(cs_eof.clone())))).unwrap();
+        assert!(res0.is_none(), "truncated tile 0 (1 of 2 parts at EOF) must withhold its plan");
+        let res1 = index_eof.resolve(&[1], &layout_eof, || Ok(Box::new(std::io::Cursor::new(cs_eof.clone())))).unwrap();
+        let res1 = res1.expect("complete tile 1 (1 of 1 parts) should still resolve");
+        assert_eq!(res1.per_tile.len(), 1);
+        assert_eq!(res1.per_tile[0].len(), 1);
+
+        // Case 2: Premature EOC after tile 0 part 0 declaring TNsot=2.
+        let mut cs_early_eoc = make_sot(0, 20, 0, 2);
+        cs_early_eoc.extend_from_slice(&[0xff, 0xd9]);
+        let layout_eoc = tile_index::CodestreamLayout {
+            jp2_prefix: Vec::new(),
+            main_header: Vec::new(),
+            first_sot: 0,
+            codestream_end: cs_early_eoc.len() as u64,
+            num_tiles: 2,
+        };
+        let mut index_eoc = tile_index::TileIndex::new(&layout_eoc, &[]);
+        let res_eoc = index_eoc.resolve(&[0], &layout_eoc, || Ok(Box::new(std::io::Cursor::new(cs_early_eoc.clone())))).unwrap();
+        assert!(res_eoc.is_none(), "tile 0 declaring TNsot=2 with only 1 part before EOC must withhold its plan");
+
+        // Case 3: Tile with unknown TNsot=0 followed by EOC is complete once EOF is reached.
+        let mut cs_unknown = make_sot(0, 20, 0, 0);
+        cs_unknown.extend_from_slice(&[0xff, 0xd9]);
+        let layout_unknown = tile_index::CodestreamLayout {
+            jp2_prefix: Vec::new(),
+            main_header: Vec::new(),
+            first_sot: 0,
+            codestream_end: cs_unknown.len() as u64,
+            num_tiles: 2,
+        };
+        let mut index_unknown = tile_index::TileIndex::new(&layout_unknown, &[]);
+        let res_unknown = index_unknown.resolve(&[0], &layout_unknown, || Ok(Box::new(std::io::Cursor::new(cs_unknown.clone())))).unwrap();
+        let res_unknown = res_unknown.expect("tile with TNsot=0 should resolve once EOC is reached");
+        assert_eq!(res_unknown.per_tile[0].len(), 1);
+    }
+
+    /// Regression test: SOT scanning tracks unfinished requested tiles in O(1) per SOT, stops as
+    /// soon as all requested tiles with known `TNsot` finish, and keeps `TNsot = 0` tiles pending
+    /// until EOF so all of their parts are discovered.
+    #[test]
+    fn sot_scan_tracks_pending_tiles_without_rescanning_completed_tiles() {
+        use std::io::{self, Read, Seek, SeekFrom};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+
+        struct MaxPosCursor {
+            data: Arc<[u8]>,
+            pos: u64,
+            max_read_end: Arc<AtomicU64>,
+        }
+        impl Read for MaxPosCursor {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let start = self.pos.min(self.data.len() as u64) as usize;
+                let n = buf.len().min(self.data.len() - start);
+                buf[..n].copy_from_slice(&self.data[start..start + n]);
+                self.pos += n as u64;
+                self.max_read_end.fetch_max(self.pos, Ordering::SeqCst);
+                Ok(n)
+            }
+        }
+        impl Seek for MaxPosCursor {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.pos = crate::sparse::seek_position(self.pos, self.data.len() as u64, pos)?;
+                Ok(self.pos)
+            }
+        }
+
+        let append_sot = |dst: &mut Vec<u8>, isot: u16, psot: u32, tpsot: u8, tnsot: u8| {
+            let start = dst.len();
+            dst.extend_from_slice(&[0xff, 0x90]);
+            dst.extend_from_slice(&10u16.to_be_bytes());
+            dst.extend_from_slice(&isot.to_be_bytes());
+            dst.extend_from_slice(&psot.to_be_bytes());
+            dst.push(tpsot);
+            dst.push(tnsot);
+            dst.extend_from_slice(&[0xff, 0x93]);
+            dst.resize(start + psot as usize, 0);
+        };
+
+        // 4,096 tiles of 16 bytes each (TNsot = 1). Requesting 0..2048 (plus duplicates) must stop
+        // right after tile 2047 without reading tile 2048.
+        let num_tiles = 4096u32;
+        let part_len = 16u32;
+        let mut cs = Vec::with_capacity(num_tiles as usize * part_len as usize + 2);
+        for t in 0..num_tiles {
+            append_sot(&mut cs, t as u16, part_len, 0, 1);
+        }
+        cs.extend_from_slice(&[0xff, 0xd9]);
+        let cs: Arc<[u8]> = cs.into();
+        let layout = tile_index::CodestreamLayout {
+            jp2_prefix: Vec::new(),
+            main_header: Vec::new(),
+            first_sot: 0,
+            codestream_end: cs.len() as u64,
+            num_tiles,
+        };
+        let mut index = tile_index::TileIndex::new(&layout, &[]);
+        let mut requested: Vec<u32> = (0..2048).collect();
+        requested.extend_from_slice(&[0, 100, 2047]); // duplicates
+        let max_read = Arc::new(AtomicU64::new(0));
+        let resolved = index
+            .resolve(&requested, &layout, || Ok(Box::new(MaxPosCursor { data: cs.clone(), pos: 0, max_read_end: max_read.clone() })))
+            .unwrap()
+            .expect("should resolve first 2048 tiles");
+        assert_eq!(resolved.per_tile.len(), requested.len());
+        assert_eq!(resolved.per_tile[2047][0].offset, 2047 * part_len as u64);
+        assert!(
+            max_read.load(Ordering::SeqCst) <= 2048 * part_len as u64,
+            "scan read past tile 2047: max_read={}",
+            max_read.load(Ordering::SeqCst)
+        );
+
+        // Interleaved tile 0 with TNsot = 0 (two parts separated by tile 1 with TNsot = 1):
+        // tile 0 must remain pending until EOC so both of its parts are collected.
+        let mut cs_tnsot0 = Vec::new();
+        append_sot(&mut cs_tnsot0, 0, 16, 0, 0);
+        append_sot(&mut cs_tnsot0, 1, 16, 0, 1);
+        append_sot(&mut cs_tnsot0, 0, 16, 1, 0);
+        cs_tnsot0.extend_from_slice(&[0xff, 0xd9]);
+        let layout0 = tile_index::CodestreamLayout {
+            jp2_prefix: Vec::new(),
+            main_header: Vec::new(),
+            first_sot: 0,
+            codestream_end: cs_tnsot0.len() as u64,
+            num_tiles: 2,
+        };
+        let mut index0 = tile_index::TileIndex::new(&layout0, &[]);
+        let res0 = index0.resolve(&[0, 1], &layout0, || Ok(Box::new(std::io::Cursor::new(cs_tnsot0.clone())))).unwrap().unwrap();
+        assert_eq!(res0.per_tile[0].len(), 2, "TNsot=0 tile must stay pending until EOC to collect all parts");
+        assert_eq!(res0.per_tile[1].len(), 1);
+    }
+
+    /// Regression test: a TLM without zero-padding that stops before the codestream end (omitting
+    /// later tile-parts) must be rejected at parse time so the reader falls back to SOT scanning
+    /// instead of decoding truncated tiles when SOT headers carry `TNsot = 0`.
+    #[test]
+    fn incomplete_tlm_omitting_later_tile_parts_falls_back_to_sot_scanning() {
+        let (w, h) = (512, 512);
+        let pixels = noisy_u16_pixels(w, h);
+        let opts = EncodingOptions::from_creation_options(&[]).unwrap();
+        let comp = [Component { precision: 16, signed: false, data: pixels.clone() }];
+        let j2k_multi = codec::encode_with_tiling(w, h, &comp, false, &opts, Some((128, 128)), Some(b'R')).unwrap();
+        let j2k_tnsot0 = clear_tnsot(&strip_tlm_markers(&interleave_tile_parts(&j2k_multi)));
+        let (first_sot, tp) = scan_j2k_tile_parts(&j2k_tnsot0);
+        assert!(tp.len() > 16, "expected multiple tile-parts per tile");
+
+        // Build a non-padded TLM listing only the first 16 tile-parts (one per tile), omitting all
+        // subsequent tile-parts.
+        let truncated_entries: Vec<(u16, u32)> = tp.iter().take(16).map(|&(t, _, l)| (t, l)).collect();
+        let tlm = build_tlm_marker(0, 2, 1, &truncated_entries);
+        let mut j2k_bad = Vec::with_capacity(j2k_tnsot0.len() + tlm.len());
+        j2k_bad.extend_from_slice(&j2k_tnsot0[..first_sot]);
+        j2k_bad.extend_from_slice(&tlm);
+        j2k_bad.extend_from_slice(&j2k_tnsot0[first_sot..]);
+        let jp2_bad = wrap_jp2(w, h, 16, false, &j2k_bad);
+
+        let (reader, _) = Jp2Window::open(StreamSource::Bytes(jp2_bad.into())).unwrap();
+        let idx = reader.tile_index.as_ref().expect("tile index should remain active via SOT fallback");
+        {
+            let guard = idx.lock().unwrap();
+            assert!(!guard.is_from_tlm(), "incomplete TLM omitting later tile-parts must be rejected");
+            assert!(!guard.is_disabled(), "reader should fall back to SOT scanning");
+        }
+        for (x, y, ww, wh) in [(0, 0, 64, 64), (384, 384, 128, 128), (100, 100, 60, 60)] {
+            let RasterData::U16(got) = reader.read_level(0, crate::Window::new(x, y, ww, wh), &[1]).unwrap() else {
+                panic!("expected U16 raster data");
+            };
+            assert_eq!(got.as_slice(), cut_window_u16(&pixels, w, x, y, ww, wh).as_slice());
+        }
     }
 }

@@ -19,7 +19,7 @@
 
 use super::codec;
 use crate::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom};
 
 const MARKER_SOC: u8 = 0x4f;
@@ -66,7 +66,10 @@ pub(super) struct TileEntry {
 
 impl TileEntry {
     fn is_complete(&self, eof: bool) -> bool {
-        if eof { true } else { self.expected_parts.is_some_and(|n| n > 0 && self.parts.len() == n as usize) }
+        match self.expected_parts {
+            Some(n) => n > 0 && self.parts.len() == n as usize,
+            None => eof && !self.parts.is_empty(),
+        }
     }
 }
 
@@ -186,13 +189,15 @@ impl TileIndex {
         if self.from_tlm && tile_ids.iter().any(|id| self.tiles.get(id).is_none_or(|e| e.parts.is_empty())) {
             self.invalidate_tlm(layout.first_sot);
         }
-        let all_ready =
-            |tiles: &HashMap<u32, TileEntry>, eof: bool| tile_ids.iter().all(|id| tiles.get(id).is_some_and(|e| e.is_complete(eof)));
-        if !self.eof && !all_ready(&self.tiles, false) {
-            let mut stream = open_stream()?;
-            self.scan_until(stream.as_mut(), tile_ids, layout)?;
-            if self.disabled {
-                return Ok(None);
+        if !self.eof {
+            let pending: HashSet<u32> =
+                tile_ids.iter().copied().filter(|id| !self.tiles.get(id).is_some_and(|e| e.is_complete(false))).collect();
+            if !pending.is_empty() {
+                let mut stream = open_stream()?;
+                self.scan_until(stream.as_mut(), pending, layout)?;
+                if self.disabled {
+                    return Ok(None);
+                }
             }
         }
         let mut per_tile = Vec::with_capacity(tile_ids.len());
@@ -201,7 +206,7 @@ impl TileIndex {
             let Some(entry) = self.tiles.get(tile_id) else {
                 return Ok(None);
             };
-            if entry.parts.is_empty() {
+            if !entry.is_complete(self.eof) {
                 return Ok(None);
             }
             if !entry.verified {
@@ -212,13 +217,10 @@ impl TileIndex {
         Ok(Some(ResolvedTiles { per_tile, unverified }))
     }
 
-    /// Scans `SOT` markers sequentially from `self.scan_pos` until every tile in `tile_ids`
+    /// Scans `SOT` markers sequentially from `self.scan_pos` until every tile in `pending`
     /// is complete or `EOC` / `codestream_end` is reached.
-    fn scan_until(&mut self, r: &mut dyn codec::ReadSeek, tile_ids: &[u32], layout: &CodestreamLayout) -> Result<()> {
-        while !self.eof {
-            if tile_ids.iter().all(|id| self.tiles.get(id).is_some_and(|e| e.is_complete(false))) {
-                break;
-            }
+    fn scan_until(&mut self, r: &mut dyn codec::ReadSeek, mut pending: HashSet<u32>, layout: &CodestreamLayout) -> Result<()> {
+        while !self.eof && !pending.is_empty() {
             let avail = layout.codestream_end.saturating_sub(self.scan_pos);
             if avail < 2 {
                 self.eof = true;
@@ -289,6 +291,9 @@ impl TileIndex {
                 return Ok(());
             }
             entry.parts.push(TilePart { offset: self.scan_pos, len: psot, ends_at_codestream_end: false });
+            if entry.is_complete(false) {
+                pending.remove(&isot);
+            }
             self.scan_pos = next_pos;
         }
         Ok(())
@@ -551,7 +556,7 @@ pub(super) fn parse_tlm_segments(
     if total_parts == 0 {
         return None;
     }
-    if saw_zero_padding && cursor.saturating_add(2) < codestream_end {
+    if cursor.saturating_add(2) < codestream_end {
         return None;
     }
     for entry in tiles.values_mut() {
