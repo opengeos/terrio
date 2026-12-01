@@ -749,12 +749,17 @@ into an existing file and returns its changed window, or None for no overlap.
 Their keyword options follow the CLI, including compression, partial refresh,
 clipping geometry and overview updates. Local writable little-endian GeoTIFFs
 are required for in-place changes; external overview updates can fail after the
-base update commits. External overviews (`external=True`) write only the `.ovr`
-sidecar (and, for a `.msk` sidecar mask, the mask's overviews in its `.msk.ovr`, as
-GDAL does), so the GeoTIFF may be read-only, as with `gdaladdo -ro`. They read that
-`.ovr` under `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` too; the `.msk`, `.aux.xml`
-and `.ovr.msk` beside the GeoTIFF still follow the option. Overviews are
-managed for GeoTIFFs only.
+base update commits. External overviews (`external=True`) write only the `.ovr` sidecar (and, for a
+`.msk` sidecar mask, the mask's overviews in its `.msk.ovr`, as GDAL does), so
+the source may be read-only, as with `gdaladdo -ro`, and may be any local
+raster format Terrio reads (such as GeoTIFF, VRT, EHdr, ENVI, JPEG 2000, PNG,
+JPEG, Imagine, or AAIGrid). Lazily read formats stream windows without loading
+the full raster into memory; eager-only formats are bounded by
+`TERRIO_OVERVIEW_MAX_EAGER_BYTES` (256 MiB by default; `0` refuses eager-only
+formats). For GeoTIFFs, external refresh reads `.ovr` under
+`TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` too; the `.msk`, `.aux.xml` and
+`.ovr.msk` beside the GeoTIFF still follow the option. Internal overviews
+(`external=False`) remain GeoTIFF-only.
 
 `add_overviews(..., progress=callback)` calls `callback(fraction)` as the
 overviews are computed, with a fraction from 0 to 1 that never decreases (1 once

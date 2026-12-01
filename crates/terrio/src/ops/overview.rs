@@ -13,25 +13,25 @@
 //     frmts/gtiff/gt_overview.cpp (the planar configuration of `.ovr` images)
 
 //! Overviews: their selection for warping, following GDAL's `-ovr` choices, and their management
-//! in GeoTIFFs and EHdr rasters, following GDAL's `gdaladdo` and
+//! in local rasters, following GDAL's `gdaladdo` and
 //! `gdal raster overview add/delete/refresh` ([`add_overviews`], [`delete_overviews`], [`refresh_overviews`]).
 //!
-//! Overviews are added to a GeoTIFF in place (internal overviews) or written to its `.ovr`
-//! sidecar (external overviews, which [`crate::LazyRaster`] reads as the raster's overviews when
-//! it has no internal ones). As GDAL does, each overview is computed from the previous (larger)
-//! one being built, the valid pixels (not nodata, not masked out by a per-dataset mask) only,
-//! internal overviews take the full-resolution image's compression, predictor and tile size (128
-//! pixel tiles for a striped image), the images of a new `.ovr` sidecar of several bands are
-//! band-separate (pixel-interleaved in WebP, JPEG XL and JPEG), and a raster with an internal mask
-//! gets mask overviews. The full-resolution image is read once, by strips of rows, rather than
-//! whole, for whole levels (partial refreshes read the rows over their region). The file is
-//! changed through a copy renamed over it, so a failure leaves it as it was. External overviews
-//! leave the GeoTIFF itself untouched, so it may be read-only, as with `gdaladdo -ro`; for a
-//! GeoTIFF with a `.msk` sidecar mask, the mask's overviews go to its `.msk.ovr`, as GDAL builds
-//! them (the `.ovr` levels take them as their masks).
+//! Overviews are added to a GeoTIFF in place (internal overviews) or written to a `.ovr`
+//! sidecar (external overviews, supported for GeoTIFF and any other local raster format Terrio
+//! reads, such as VRT, EHdr, ENVI, JPEG 2000, PNG, JPEG, Imagine, and AAIGrid). As GDAL does,
+//! each overview is computed from the previous (larger) one being built, the valid pixels (not
+//! nodata, not masked out by a per-dataset mask) only, internal overviews take the
+//! full-resolution image's compression, predictor and tile size (128 pixel tiles for a striped
+//! image), the images of a new `.ovr` sidecar of several bands are band-separate (pixel-interleaved
+//! in WebP, JPEG XL, JPEG, and multi-band JPEG 2000 sources), and a GeoTIFF with an internal mask
+//! gets internal mask overviews. Lazily read formats stream the full-resolution image once, by
+//! strips of rows, rather than whole; formats that are read only eagerly into memory are bounded
+//! by `TERRIO_OVERVIEW_MAX_EAGER_BYTES` (256 MiB by default; set to `0` to refuse eager-only
+//! formats) before pixel decoding. The file is changed through a copy renamed over it, so a
+//! failure leaves it as it was. External overviews leave the source file untouched, so it may be
+//! read-only, as with `gdaladdo -ro`; for a raster with a `.msk` sidecar mask, the mask's
+//! overviews go to its `.msk.ovr`, as GDAL builds them.
 //! [`add_overviews_with_progress`] reports progress and can be cancelled.
-//!
-//! EHdr rasters also support building and reading external TIFF overviews, such as `dem.flt.ovr`.
 //!
 //! ```no_run
 //! use terrio::ops::Resampling;
@@ -135,10 +135,12 @@ pub struct OverviewOptions {
     pub min_size: usize,
     /// The resampling: nearest (the default), average, min, max or mode.
     pub resampling: Resampling,
-    /// Write the overviews to the `.ovr` sidecar (required for EHdr) instead of into the file, which may then be
-    /// read-only (`gdaladdo -ro`), and, for a `.msk` sidecar mask, the mask's overviews to its
-    /// `.msk.ovr`. A new sidecar is a BigTIFF when its images take more than
-    /// about 4 GiB; an existing classic TIFF sidecar that would grow past 4 GiB is refused.
+    /// Write the overviews to the `.ovr` sidecar (required for non-GeoTIFF formats) instead of
+    /// into the file, which may then be read-only (`gdaladdo -ro`), and, for a `.msk` sidecar
+    /// mask, the mask's overviews to its `.msk.ovr`. A new sidecar is a BigTIFF when its images
+    /// take more than about 4 GiB; an existing classic TIFF sidecar that would grow past 4 GiB is
+    /// refused. Formats read only eagerly are bounded by `TERRIO_OVERVIEW_MAX_EAGER_BYTES`
+    /// (256 MiB by default; `0` refuses eager-only formats).
     pub external: bool,
     /// The overviews' compression (GDAL's `COMPRESS_OVERVIEW`): by default the full-resolution
     /// image's for internal overviews, `NONE` for external ones, as in GDAL.
@@ -229,13 +231,15 @@ fn matches_factor(overview: (usize, usize), full: (usize, usize), factor: usize)
     f == factor || f == adjusted
 }
 
-/// Adds (or rebuilds) overviews of a local GeoTIFF or, with `external`, an EHdr raster.
-/// Existing overviews of the sizes asked for are recomputed; the others are kept.
+/// Adds (or rebuilds) overviews of a local GeoTIFF or, with `external`, any local raster format
+/// Terrio reads. Existing overviews of the sizes asked for are recomputed; the others are kept.
 /// Returns the sizes of the raster's overviews afterwards, largest first.
 ///
-/// Internal overviews need a writable file. External ones leave the file as it is, so it may be
-/// read-only (`gdaladdo -ro`): they need a writable directory, and a writable `.ovr` when one
-/// exists.
+/// Internal overviews need a writable GeoTIFF. External ones leave the source file as it is, so
+/// it may be read-only (`gdaladdo -ro`): they need a writable directory, and a writable `.ovr`
+/// (and `.msk.ovr`, when a `.msk` sidecar exists) when one exists. Lazily read formats stream by
+/// strips of rows; eager-only formats are bounded by `TERRIO_OVERVIEW_MAX_EAGER_BYTES` (256 MiB
+/// by default; `0` refuses eager-only formats).
 pub fn add_overviews(path: &str, options: &OverviewOptions) -> Result<Vec<(usize, usize)>> {
     add_overviews_with_progress(path, options, &mut |_| true)
 }
@@ -280,15 +284,15 @@ fn add_overviews_reporting(path: &str, options: &OverviewOptions, report: &mut R
     report(0.0)?;
     if options.external {
         let ovr = ovr_path(std::path::Path::new(path));
-        let main_dir = if src.driver() == RasterDriver::EHdr {
-            ehdr_overview_template(&src)
-        } else {
+        let main_dir = if src.driver() == RasterDriver::GTiff {
             let mut main = parse_file(&file)?;
             if main.dirs.iter().any(Directory::is_overview) {
                 return Err(Error::InvalidArgument(format!("'{path}' has internal overviews: external ones cannot be added (as in GDAL)")));
             }
             let index = images(&main).main.unwrap_or(0);
             main.dirs.swap_remove(index)
+        } else {
+            external_overview_template(&mut src)
         };
         let sizes: Vec<(usize, usize)> = factors.iter().map(|f| (src.width().div_ceil(*f), src.height().div_ceil(*f))).collect();
         let existing = if ovr.is_file() { Some(parse_file(&ovr)?) } else { None };
@@ -376,21 +380,34 @@ pub fn add_overviews_to_bytes(tiff: &[u8], options: &OverviewOptions) -> Result<
     Ok(out.into_inner())
 }
 
-/// Deletes the overviews of a local GeoTIFF (`gdaladdo -clean`): its internal ones (and their
-/// masks), or its `.ovr` sidecar with `external`. As in GDAL, the space internal overviews took
-/// is not reclaimed. Deleting the sidecar leaves the GeoTIFF itself as it is: it may be read-only.
+/// Deletes the overviews of a local raster (`gdaladdo -clean`): a GeoTIFF's internal ones (and
+/// their masks), or the `.ovr` sidecar (and `.msk.ovr` when a `.msk` sidecar exists) with
+/// `external`. As in GDAL, the space internal overviews took is not reclaimed. Deleting external
+/// sidecars leaves the source file itself as it is: it may be read-only and of any format.
 pub fn delete_overviews(path: &str, options: &DeleteOptions) -> Result<()> {
     let file = if options.external { gtiff_update::local_file(path)? } else { gtiff_update::writable_local_file(path)? };
     if options.external {
         let ovr = ovr_path(std::path::Path::new(path));
+        let msk = std::path::PathBuf::from(format!("{path}.msk"));
+        let msk_ovr = msk.is_file().then(|| ovr_path(&msk)).filter(|p| p.is_file());
+        let mut to_remove = Vec::new();
         if ovr.is_file() {
-            gtiff_update::writable_local_file(&ovr.to_string_lossy())?;
-            crate::geotiff::check_tiff_allowed(&ovr, &ovr.to_string_lossy())?;
-            let tiff = parse_file(&ovr)?;
+            to_remove.push(ovr);
+        }
+        if let Some(m) = msk_ovr {
+            to_remove.push(m);
+        }
+        // Validate every sidecar before deleting any of them.
+        for sidecar in &to_remove {
+            gtiff_update::writable_local_file(&sidecar.to_string_lossy())?;
+            crate::geotiff::check_tiff_allowed(sidecar, &sidecar.to_string_lossy())?;
+            let tiff = parse_file(sidecar)?;
             if tiff.dirs.is_empty() || !tiff.dirs.iter().all(|d| d.is_overview() || d.is_mask()) {
-                return Err(Error::InvalidArgument(format!("refusing to remove '{}': not an overview sidecar", ovr.display())));
+                return Err(Error::InvalidArgument(format!("refusing to remove '{}': not an overview sidecar", sidecar.display())));
             }
-            std::fs::remove_file(&ovr)?;
+        }
+        for sidecar in &to_remove {
+            std::fs::remove_file(sidecar)?;
         }
         return Ok(());
     }
@@ -412,13 +429,14 @@ pub fn delete_overviews_from_bytes(tiff: &[u8], options: &DeleteOptions) -> Resu
     Ok(out.into_inner())
 }
 
-/// Recomputes the existing overviews of a local GeoTIFF from its full-resolution image, whole or
+/// Recomputes the existing overviews of a local raster from its full-resolution image, whole or
 /// over some extents only (`gdal raster overview refresh`, `gdaladdo
 /// -partial_refresh_from_projwin`). Returns the sizes of the overviews refreshed. Refreshing the
-/// `.ovr` sidecar leaves the GeoTIFF itself as it is: it may be read-only.
+/// `.ovr` sidecar leaves the source file itself as it is: it may be read-only and of any format
+/// supported for external overviews.
 pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(usize, usize)>> {
     let file = if options.external { gtiff_update::local_file(path)? } else { gtiff_update::writable_local_file(path)? };
-    let mut src = open_source(path, false)?;
+    let mut src = open_source(path, options.external)?;
     let target = if options.external { ovr_path(std::path::Path::new(path)) } else { file };
     if options.external && !target.is_file() {
         return Err(Error::InvalidArgument(format!("'{}' has no external overviews ({} is missing)", path, target.display())));
@@ -427,15 +445,19 @@ pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(us
         gtiff_update::writable_local_file(&target.to_string_lossy())?;
     }
     // Over an extent, the sidecar keeps its other pixels from the raster's overviews, which are
-    // its internal ones when it has them.
-    if options.external && !options.bbox.is_empty() && parse_file(std::path::Path::new(path))?.dirs.iter().any(Directory::is_overview) {
+    // its internal ones when a GeoTIFF has them.
+    if options.external
+        && !options.bbox.is_empty()
+        && src.driver() == RasterDriver::GTiff
+        && parse_file(std::path::Path::new(path))?.dirs.iter().any(Directory::is_overview)
+    {
         return Err(Error::InvalidArgument(format!(
             "'{path}' has internal overviews: its external overviews cannot be refreshed over an extent"
         )));
     }
     // Otherwise they are the `.ovr`'s, attached under `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR`
     // too as the file refreshed (other operations compute every level from the image alone).
-    if options.external && !options.bbox.is_empty() {
+    if options.external && !options.bbox.is_empty() && src.driver() == RasterDriver::GTiff {
         src.attach_managed_ovr(path)?;
     }
     gtiff_update::update_file(&target, move |f| {
@@ -498,22 +520,97 @@ fn parse_file(path: &std::path::Path) -> Result<Tiff> {
     gtiff_update::parse(&mut std::io::BufReader::new(std::fs::File::open(path)?))
 }
 
-/// Opens the source to compute overviews from, with its `.msk` and `.ovr` sidecars.
-fn open_source(path: &str, allow_ehdr: bool) -> Result<LazyRaster> {
-    let r = LazyRaster::open(path)?;
-    if r.is_lazy() && (r.driver() == RasterDriver::GTiff || (allow_ehdr && r.driver() == RasterDriver::EHdr)) {
-        return Ok(r);
+/// Default decoded-byte memory budget (256 MiB) for building external overviews from formats that
+/// Terrio reads only eagerly into memory. Lazily read formats stream windows and are not bounded
+/// by this budget. Override with [`MAX_EAGER_BYTES_OPTION`] (`0` refuses eager-only formats).
+pub const DEFAULT_MAX_EAGER_BYTES: u64 = 256 << 20;
+
+/// Configuration option bounding decoded pixel bytes when building external overviews for formats
+/// read only eagerly into memory (non-negative integer byte count; `0` refuses eager-only formats;
+/// unset defaults to [`DEFAULT_MAX_EAGER_BYTES`]).
+pub const MAX_EAGER_BYTES_OPTION: &str = "TERRIO_OVERVIEW_MAX_EAGER_BYTES";
+
+fn max_eager_bytes() -> Result<u64> {
+    match crate::config::get(MAX_EAGER_BYTES_OPTION) {
+        None => Ok(DEFAULT_MAX_EAGER_BYTES),
+        Some(v) => v.trim().parse::<u64>().map_err(|_| {
+            Error::InvalidArgument(format!("{MAX_EAGER_BYTES_OPTION} must be a non-negative integer number of bytes, not '{v}'"))
+        }),
     }
-    let required = if allow_ehdr { "a GeoTIFF, or an EHdr raster with external overviews" } else { "a GeoTIFF" };
-    Err(Error::Unsupported(format!("overview management for '{path}' requires {required}")))
 }
 
-/// TIFF tags for new overview images of an EHdr raster.
-/// The shared writer supplies the default overview tile layout and sample format.
-fn ehdr_overview_template(src: &LazyRaster) -> Directory {
-    let mut dir = Directory { entries: vec![Entry::new(258, &Value::Shorts(vec![(src.data_type().size_bytes() * 8) as u16]), false)] };
+/// Opens the source to compute overviews from, with its `.msk` and `.ovr` sidecars.
+fn open_source(path: &str, external: bool) -> Result<LazyRaster> {
+    if external {
+        return LazyRaster::open_with_eager_budget(path, max_eager_bytes()?, MAX_EAGER_BYTES_OPTION);
+    }
+    let r = LazyRaster::open(path)?;
+    if r.is_lazy() && r.driver() == RasterDriver::GTiff {
+        return Ok(r);
+    }
+    Err(Error::Unsupported(format!("overview management for '{path}' requires a GeoTIFF (use external overviews for other formats)")))
+}
+
+/// TIFF tags for new overview images of a non-GeoTIFF raster (such as VRT, EHdr, ENVI, PNG, JPEG,
+/// JPEG 2000, Imagine, or AAIGrid). The shared writer supplies sample format and compression; this
+/// template supplies sample width, band count, color interpretation, extra/alpha samples, color
+/// table, nodata and overview tile size matching GDAL 3.13.3 (`GTIFFBuildOverviewsEx`).
+fn external_overview_template(src: &mut LazyRaster) -> Directory {
+    let data_type = src.data_type();
+    let parts = if src.is_complex() { 2 } else { 1 };
+    let samples = gdal_band_count(src);
+    let bits = (parts * data_type.size_bytes() * 8) as u16;
+    let mut dir = Directory {
+        entries: vec![
+            Entry::new(258, &Value::Shorts(vec![bits; samples]), false),
+            Entry::new(277, &Value::Shorts(vec![samples as u16]), false),
+        ],
+    };
+    if src.is_complex() {
+        let sample_format = match data_type {
+            DataType::F32 | DataType::F64 => 6u16,
+            _ => 5u16,
+        };
+        dir.set(Entry::new(339, &Value::Shorts(vec![sample_format; samples]), false));
+    }
+    let tile = crate::drivers::gdal_overview::ovr_block(src.block_size()) as u32;
+    dir.set(Entry::new(322, &Value::Longs(vec![tile]), false));
+    dir.set(Entry::new(323, &Value::Longs(vec![tile]), false));
+
+    let alpha = alpha_band(src);
+    let header = src.header();
+    let ci = |b: usize| header.band_metadata.get(b).and_then(|m| m.color_interp.as_deref()).map(str::to_ascii_lowercase);
+    let color_table = src.color_table();
+    let has_palette = !color_table.is_empty() && samples == 1 && matches!(data_type, DataType::U8 | DataType::U16);
+    let explicit_rgb = samples >= 3 && (0..3).map(&ci).eq(["red", "green", "blue"].map(|c| Some(c.to_string())));
+    let implicit_rgb = samples == 3
+        && data_type == DataType::U8
+        && !src.is_complex()
+        && (0..3).all(|b| matches!(ci(b).as_deref(), None | Some("undefined")));
+    let photometric: u16 = if has_palette {
+        3
+    } else if explicit_rgb || implicit_rgb {
+        2
+    } else {
+        1
+    };
+    dir.set(Entry::new(262, &Value::Shorts(vec![photometric]), false));
+    if has_palette {
+        dir.set(Entry::new(320, &gw::color_map_tag(color_table, bits), false));
+    }
+    let base_samples = if photometric == 2 { 3 } else { 1 };
+    if samples > base_samples {
+        let mut extra = vec![0u16; samples - base_samples];
+        if let Some(a) = alpha
+            && a >= base_samples
+            && let Some(slot) = extra.get_mut(a - base_samples)
+        {
+            *slot = 2;
+        }
+        dir.set(Entry::new(338, &Value::Shorts(extra), false));
+    }
     if let Some(nodata) = src.nodata() {
-        dir.set(Entry::new(42113, &Value::Ascii(gw::format_nodata_for(nodata, src.data_type())), false));
+        dir.set(Entry::new(42113, &Value::Ascii(gw::format_nodata_for(nodata, data_type)), false));
     }
     dir
 }
@@ -625,8 +722,9 @@ fn layout_like(
     let tile = if dir.tiled() {
         Some((dir.uint(322).unwrap_or(256) as u32, dir.uint(323).unwrap_or(256) as u32))
     } else if new_image {
-        // GDAL tiles the overviews of striped images (GDAL_TIFF_OVR_BLOCKSIZE).
-        Some((128, 128))
+        // GDAL tiles the overviews of striped images (GDAL_TIFF_OVR_BLOCKSIZE), and preserves
+        // square power-of-two source block sizes (64..=4096) via `external_overview_template`.
+        Some((dir.uint(322).unwrap_or(128) as u32, dir.uint(323).unwrap_or(128) as u32))
     } else {
         None
     };
@@ -1273,14 +1371,11 @@ fn steps(
     }
 }
 
-/// A band's overview nodata comparison value. GDAL 3.13.2 compares Float32 EHdr
+/// A band's overview nodata comparison value. GDAL 3.13.3 compares finite Float32 nodata
 /// declarations in the stored sample type, while the base header retains its f64 declaration.
 fn overview_nodata(src: &LazyRaster, band: usize) -> Option<f64> {
-    src.band_nodata(band).map(
-        |nd| {
-            if src.driver() == RasterDriver::EHdr && src.data_type() == DataType::F32 { nd as f32 as f64 } else { nd }
-        },
-    )
+    src.band_nodata(band)
+        .map(|nd| if src.data_type() == DataType::F32 && nd.is_finite() && (nd as f32).is_finite() { nd as f32 as f64 } else { nd })
 }
 
 /// Computes `jobs` from `prev` (the previous level, of `src_size`), or from the full-resolution
@@ -1500,13 +1595,24 @@ fn build_new_levels(
     report: &mut Report<'_>,
 ) -> Result<Vec<gw::Image>> {
     warn_integer_precision(src.data_type());
+    if method == OverviewResampling::Average && like.uint(262) == Some(3) {
+        return Err(Error::Unsupported(
+            "average overviews of palette images are not supported (GDAL averages their colors): use nearest or mode".into(),
+        ));
+    }
     complex_method(src, method)?;
     let (layout, new_compression, ..) = layout_like(like, Some(compression), true, src.data_type())?;
     let old = |size: (usize, usize)| existing.and_then(|dirs| dirs.iter().find(|d| !d.is_mask() && d.size() == size));
     let alpha = alpha_band(src);
-    // New levels are band-separate as GDAL writes them, which decides how it computes them.
-    let planar = ovr_planar(gdal_band_count(src), new_compression);
-    let multiband = gdal_multiband(!planar, true, new_compression != Compression::None, alpha.is_some());
+    // New levels are band-separate as GDAL writes them, except multi-band JPEG 2000 sources,
+    // which GDAL 3.13.3 (`JP2OpenJPEGDataset::IBuildOverviews`) interleaves by pixel and computes
+    // through `GDALRegenerateOverviewsMultiBand`.
+    let gdal_bands = gdal_band_count(src);
+    let jp2_interleaved = src.driver() == RasterDriver::JP2
+        && gdal_bands > 1
+        && (!matches!(new_compression, Compression::Jpeg | Compression::Jxl) || gdal_bands == 3);
+    let planar = if jp2_interleaved { false } else { ovr_planar(gdal_bands, new_compression) };
+    let multiband = jp2_interleaved || gdal_multiband(!planar, true, new_compression != Compression::None, alpha.is_some());
     let had: Vec<(usize, usize)> =
         existing.map_or_else(Vec::new, |dirs| dirs.iter().filter(|d| !d.is_mask()).map(Directory::size).collect());
     // Largest first; factors may round to the same size.

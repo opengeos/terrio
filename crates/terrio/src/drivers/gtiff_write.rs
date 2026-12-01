@@ -1768,7 +1768,7 @@ pub(crate) fn mask_image(mask: &[u8], cols: usize, rows: usize, block: (usize, u
 }
 
 /// The `ColorMap` tag of a color table: every red value, then green, then blue, as 16 bits.
-fn color_map_tag(table: &[[u8; 4]], bits: u16) -> Value {
+pub(crate) fn color_map_tag(table: &[[u8; 4]], bits: u16) -> Value {
     let n = 1usize << bits;
     let mut v = vec![0u16; 3 * n];
     for (i, e) in table.iter().take(n).enumerate() {

@@ -80,6 +80,16 @@ pub(crate) fn check_dataset(ds: &RasterDataset) -> Result<()> {
     check(r.cols, r.rows, r.bands, r.data_type, ds.complex)
 }
 
+/// The value of [`MAX_DECLARED_BYTES_OPTION`], when set.
+pub(crate) fn max_declared_bytes() -> Result<Option<u64>> {
+    bound(MAX_DECLARED_BYTES_OPTION, "bytes")
+}
+
+/// The decoded pixel bytes declared by `r` (`width x height x bands x sample_bytes`, saturating).
+pub(crate) fn lazy_declared_bytes(r: &LazyRaster) -> u128 {
+    [r.height(), r.band_count(), r.data_type().size_bytes()].iter().fold(r.width() as u128, |n, &d| n.saturating_mul(d as u128))
+}
+
 /// [`check`] for a raster opened to be read by window.
 pub(crate) fn check_lazy(r: &LazyRaster) -> Result<()> {
     check(r.width(), r.height(), r.band_count(), r.data_type(), r.is_complex())

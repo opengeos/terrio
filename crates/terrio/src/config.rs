@@ -156,9 +156,7 @@ pub(crate) fn with_thread_options<T>(options: ThreadOptions, f: impl FnOnce() ->
     f()
 }
 
-/// Runs `f` with `options` set on this thread, removing them afterwards even when `f` panics, so a
-/// failing test cannot leave them to the next on the thread.
-#[cfg(test)]
+/// Runs `f` with `options` set on this thread, removing them afterwards even when `f` panics.
 pub(crate) fn with_options<T>(options: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
     struct Pop;
     impl Drop for Pop {

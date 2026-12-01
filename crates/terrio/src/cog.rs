@@ -574,6 +574,32 @@ fn declared_allowed(opened: Result<Option<LazyRaster>>) -> Result<Option<LazyRas
     Ok(opened)
 }
 
+fn check_eager_budget(r: &LazyRaster, path: &str, max_eager_bytes: u64, option_name: &str) -> Result<()> {
+    let bytes = crate::declared::lazy_declared_bytes(r);
+    if bytes > u128::from(max_eager_bytes) {
+        let shown = if r.is_complex() { r.band_count() / 2 } else { r.band_count() };
+        return Err(Error::ResourceLimit(format!(
+            "'{path}' is read eagerly ({} x {} pixels in {shown} band(s), {bytes} bytes), exceeding {option_name}={max_eager_bytes}",
+            r.width(),
+            r.height(),
+        )));
+    }
+    Ok(())
+}
+
+fn rewrite_eager_budget_error(err: Error, path: &str, max_eager_bytes: u64, option_name: &str) -> Error {
+    match err {
+        Error::ResourceLimit(msg) if msg.contains(crate::declared::MAX_DECLARED_BYTES_OPTION) => {
+            let rewritten = msg.replace(
+                &format!("{}={max_eager_bytes}", crate::declared::MAX_DECLARED_BYTES_OPTION),
+                &format!("{option_name}={max_eager_bytes}"),
+            );
+            Error::ResourceLimit(format!("'{path}' is read eagerly: {rewritten}"))
+        }
+        other => other,
+    }
+}
+
 impl LazyRaster {
     pub(crate) fn enter_asset_read(&self) -> Result<Option<crate::stac::AssetReadScope>> {
         self.asset_policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()
@@ -769,39 +795,98 @@ impl LazyRaster {
         Ok(())
     }
 
+    /// Opens a raster like [`LazyRaster::open`], bounding eager-only formats (formats decoded
+    /// whole into memory rather than read lazily) to `max_eager_bytes`. Lazy formats bypass the
+    /// eager budget and continue to follow any caller-configured `TERRIO_MAX_DECLARED_BYTES`.
+    /// When `max_eager_bytes` is `0`, eager-only formats are refused without decoding.
+    pub(crate) fn open_with_eager_budget(path: &str, max_eager_bytes: u64, option_name: &str) -> Result<Self> {
+        let policy = crate::stac::AssetReadPolicy::nested(path)?;
+        let _scope = policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()?;
+        crate::formats::check_allowed(path, Some(crate::formats::Kind::Raster))?;
+        let mut r = match Self::open_lazy_without_sidecars(path).map_err(|e| e.naming_local_file(path))? {
+            Some(r) => {
+                crate::declared::check_lazy(&r)?;
+                if !r.is_lazy() {
+                    check_eager_budget(&r, path, max_eager_bytes, option_name)?;
+                }
+                r
+            }
+            None => {
+                let user_limit = crate::declared::max_declared_bytes()?;
+                if max_eager_bytes == 0 {
+                    return Err(Error::ResourceLimit(format!(
+                        "'{path}' is read eagerly and exceeds the external overview memory budget {option_name}=0"
+                    )));
+                }
+                let use_eager_cap = user_limit.is_none_or(|limit| max_eager_bytes < limit);
+                let opened = if use_eager_cap {
+                    let cap = max_eager_bytes.to_string();
+                    crate::config::with_options(&[(crate::declared::MAX_DECLARED_BYTES_OPTION, cap.as_str())], || {
+                        Self::open_eager_without_sidecars(path)
+                    })
+                    .map_err(|e| rewrite_eager_budget_error(e, path, max_eager_bytes, option_name))
+                } else {
+                    Self::open_eager_without_sidecars(path)
+                };
+                let r = opened.map_err(|e| e.naming_local_file(path))?;
+                crate::declared::check_lazy(&r)?;
+                if use_eager_cap {
+                    check_eager_budget(&r, path, max_eager_bytes, option_name)?;
+                }
+                r
+            }
+        };
+        r.find_sidecar_mask(path)?;
+        if r.asset_policy.is_none() {
+            r.asset_policy = policy;
+        }
+        Ok(r)
+    }
+
     fn open_without_sidecars(path: &str) -> Result<Self> {
+        match Self::open_lazy_without_sidecars(path)? {
+            Some(r) => Ok(r),
+            None => Self::open_eager_without_sidecars(path),
+        }
+    }
+
+    fn open_lazy_without_sidecars(path: &str) -> Result<Option<Self>> {
         if let Some(result) = crate::catalog::open_lazy(path) {
-            return result;
+            return result.map(Some);
         }
         if let Some(result) = crate::stac::open_lazy(path) {
-            return result;
+            return result.map(Some);
         }
         if crate::dataset::is_vrt_location(path) {
-            return crate::ops::vrt::open_virtual_raster(path);
+            return crate::ops::vrt::open_virtual_raster(path).map(Some);
         }
         if let Some(result) = crate::drivers::open_lazy(path) {
-            return result;
+            return result.map(Some);
         }
         #[cfg(feature = "tiles")]
         if let Some(t) = crate::tiles::raster::open_lazy(path)? {
-            return Ok(Self::from_tiles(t));
+            return Ok(Some(Self::from_tiles(t)));
         }
         // `LazyRaster::open` checks what it declares before looking for a sidecar mask, and looks
         // for the `.ovr`'s own mask once it knows whether the base has a `.msk`.
-        match Self::open_tiff_using(path, TiffReadLimits::from_config, true)? {
-            Some(r) => Ok(r),
-            // A local VRT whatever its name, as GDAL's VRT driver identifies it by its content,
-            // read as a `.vrt` is. An allow-list without VRT has refused it.
-            None if is_local_vrt(path) => crate::ops::vrt::read_vrt(path).map(|ds| Self {
+        Self::open_tiff_using(path, TiffReadLimits::from_config, true)
+    }
+
+    fn open_eager_without_sidecars(path: &str) -> Result<Self> {
+        // A local VRT whatever its name, as GDAL's VRT driver identifies it by its content,
+        // read as a `.vrt` is. An allow-list without VRT has refused it.
+        if is_local_vrt(path) {
+            crate::ops::vrt::read_vrt(path).map(|ds| Self {
                 inner: Inner::Memory(Arc::new(ds)),
                 sidecar_mask: None,
                 asset_policy: crate::stac::AssetReadPolicy::current(),
-            }),
-            None => crate::open_raster(path).map(|ds| Self {
+            })
+        } else {
+            crate::open_raster(path).map(|ds| Self {
                 inner: Inner::Memory(Arc::new(ds)),
                 sidecar_mask: None,
                 asset_policy: crate::stac::AssetReadPolicy::current(),
-            }),
+            })
         }
     }
 
