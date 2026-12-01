@@ -3865,15 +3865,19 @@ class Cli:
         """
         argv = [a.format(src=src, dst=dst, threads=os.environ.get("GDAL_NUM_THREADS", "1")) for a in args]
         # -P: the working directory cannot shadow the terrio installed or on PYTHONPATH (--base)
+        if tool == "terrio" and sys.version_info < (3, 11):
+            raise RuntimeError("the cli formats need Python 3.11 or later (python -P)")
         argv = [sys.executable, "-P", "-m", "terrio", *argv] if tool == "terrio" else [Cli.program(argv[0]), *argv[1:]]
         hook = None
         if worker and sys.platform.startswith("linux"):
             parent, prctl = os.getpid(), _libc().prctl  # looked up before the fork
 
-            def hook():
+            def die_with_worker():
                 prctl(1, 9)  # PR_SET_PDEATHSIG, SIGKILL
                 if os.getppid() != parent:  # the worker died before the call
                     os._exit(1)
+
+            hook = die_with_worker
 
         with (open(dst, "wb") if dst and "{dst}" not in args else contextlib.nullcontext(subprocess.DEVNULL)) as out, \
                 tempfile.TemporaryFile() as err:
@@ -3883,18 +3887,26 @@ class Cli:
                 raise RuntimeError(f"{argv[0]}: {exc}") from exc
             import signal
 
-            expired = threading.Event()
+            expired, exited, gate = threading.Event(), threading.Event(), threading.Lock()
 
             def kill():  # os.kill, not Popen.kill, whose poll could reap the command before wait4
-                expired.set()
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(p.pid, signal.SIGKILL)
+                with gate:  # never after the command is reaped: its pid could be another process's
+                    if exited.is_set():
+                        return
+                    expired.set()
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(p.pid, signal.SIGKILL)
 
             timer = threading.Timer(timeout, kill) if timeout else None
             if timer:
                 timer.start()
             try:
-                _, status, usage = os.wait4(p.pid, 0)  # the command's own rusage, not every child's
+                # Wait for the exit without reaping (the pid stays the command's), close the gate,
+                # then reap: the command's own rusage, not every child's.
+                os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
+                with gate:
+                    exited.set()
+                _, status, usage = os.wait4(p.pid, 0)
             finally:
                 if timer:
                     timer.cancel()
@@ -4038,7 +4050,16 @@ _CLI_PATHS = [
     "python/python/terrio/__init__.py",  # imported by `python -m terrio`: part of every start
 ]
 # The readers' and writers' Rust files the commands run, without the Python bindings' they skip
-_crates = lambda *formats: [p for f in formats for p in PATHS[f] if p.startswith("crates/")]  # noqa: E731
+def _crates(*formats: str) -> list[str]:
+    """The Rust source paths of `formats`, which a CLI command runs as well.
+
+    Args:
+        *formats: Format names in `PATHS`.
+
+    Returns:
+        Their `crates/` entries.
+    """
+    return [p for f in formats for p in PATHS[f] if p.startswith("crates/")]
 PATHS["cli"] = [
     *_CLI_PATHS,
     "crates/terrio-cli/src/cmd/info.rs",
