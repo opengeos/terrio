@@ -23,6 +23,9 @@ fn main() -> ExitCode {
             libc::mallopt(libc::M_MMAP_THRESHOLD, 4 << 20);
         }
     }
+    #[cfg(not(target_family = "wasm"))]
+    let code = terrio_cli::run_standalone(std::env::args_os().collect(), terrio::set_max_threads);
+    #[cfg(target_family = "wasm")]
     let code = terrio_cli::run(std::env::args_os().collect());
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

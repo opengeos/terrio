@@ -274,6 +274,7 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | FlatGeobuf and GeoPackage writes (`flatgeobuf-write`, `geopackage-write`) | geometry type, as GeoParquet writes | with a spatial index (FlatGeobuf's packed R-tree, GeoPackage's R-tree) |
 | GeoTIFF, real data (`geotiff-real`) | public files: a Sentinel-2 band with nodata, a sparse COG and a COG with a mask band made from it, a big-endian DEM in strips | as GeoTIFF's, and every band's mask |
 | GeoParquet, real data (`geoparquet-real`) | one public file: 737,334 building footprints | as GeoParquet's, on the file's own extent and columns |
+| OpenStreetMap PBF (`osm`) | two public extracts: Liechtenstein (3 MB) and Luxembourg (46 MB) | each of the five layers of GDAL's OSM driver whole, two columns of `lines`, `multipolygons` read eagerly |
 
 GDAL or zarr-python writes one fixture per file combination. terrio and GDAL each read every
 fixture in every way, from a local path and over HTTP from a local server that adds a 20 ms
@@ -659,12 +660,13 @@ resampling, so both are given
 
 ### Real data
 
-The `geotiff-real` and `geoparquet-real` formats read public files, and COGs GDAL makes from one
-of them, as the GeoTIFF and GeoParquet fixtures are read: from a local path and over the HTTP
-server, with the same access patterns and values check. `fixtures` downloads each file once into
+The `geotiff-real`, `geoparquet-real` and `osm` formats read public files, and COGs GDAL makes from one
+of them, from a local path and over the HTTP server. `geotiff-real` and `geoparquet-real` are read
+as the GeoTIFF and GeoParquet fixtures are, with the same access patterns and values check; `osm`
+has its own, below. `fixtures` downloads each file once into
 the format's fixture directory and keeps it only when its size and SHA-256 are the ones pinned in
 the script (`DOWNLOADS`), as it checks a file already there; a file that changed upstream stops
-the command. About 370 MB in all:
+the command. About 420 MB in all:
 
 | Fixture | File | What it exercises |
 |---|---|---|
@@ -673,6 +675,7 @@ the command. About 370 MB in all:
 | `s2_b04_mask` | made from `s2_b04_nodata` by GDAL's COG driver with `-mask mask,1 -a_nodata none` and 512-pixel tiles | an internal mask band in place of nodata, with its overviews |
 | `dem_i16_big_endian` | USGS 30 m DEM `m30dem.tif` of the GeoTIFF samples on download.osgeo.org, 5.5 MB | big-endian Int16, uncompressed, one-row strips, 1479 × 1863 (not square), no nodata, no overviews |
 | `buildings_est` | Estonia's buildings of the Google-Microsoft Open Buildings by VIDA (Source Cooperative), 101 MB | GeoParquet 1.1, 737,334 WKB polygons in WGS 84, all with `bf_source` "microsoft", Snappy, row groups of 5,000 rows clustered in space, a covering bbox column |
+| `liechtenstein`, `luxembourg` | Geofabrik's OpenStreetMap extracts of 1 January 2026 (`liechtenstein-260101.osm.pbf`, `luxembourg-260101.osm.pbf`), 3 MB and 46 MB | PBF sorted by type then id, zlib blobs; GDAL cannot write PBF, and the dated files stay published where `-latest` changes daily |
 
 `s2_b04_sparse` and `s2_b04_mask` are derived, not downloaded: GDAL makes them in `fixtures`, so
 their bytes depend on the GDAL version. Their source is pinned. The `masks` access reads every
@@ -684,6 +687,23 @@ file's extent, the two columns are `area_in_meters` and `bf_source`, the filter 
 `area_in_meters < 5.2` (1% of the rows; every row group holds smaller buildings, so statistics prune none), and the
 sum checked is that of `area_in_meters`. `/perf-matrix` runs these formats only by name, so that a
 run with no format downloads nothing.
+
+Both tools read the OSM extracts into the five layers of GDAL's OSM driver with its default
+`osmconf.ini` (`points`, `lines`, `multipolygons`, `multilinestrings`, `other_relations`), one layer
+a process: terrio through `open_stream` (`open_vector` for `eager`), GDAL through pyogrio's
+`read_arrow`. The sum checked is that of the `osm_id` and `osm_way_id` values; `columns` reads
+`name` and `highway` of `lines`, neither id, so only its row count is checked. A PBF file has no
+index, and neither tool filters it by bbox; a read counts the whole file as needed, an upper bound:
+the extracts are sorted, nodes then ways then relations, so `points` needs only the node blocks (54%
+of Luxembourg) and `lines` the nodes and ways (97%). The warm-up file is GDAL's
+`autotest/ogr/data/osm/test.pbf` (v3.13.3). In the author's run, every layer but `multipolygons` was
+identical to GDAL's; in `multipolygons` (and `eager`), the same rows and attributes, and 39 of
+Liechtenstein's 24,070 geometries with their rings in another order or orientation (equal once
+normalized), so those cases match by sum and count only. terrio decodes every layer of the file to
+return one: on Luxembourg, in one sample, its `points` read took 3.2 times GDAL's time and 2.9 times
+its peak memory, and read 3.6 times the file's bytes from the local file. Not measured: unsorted PBF
+files (terrio reads them by another path), OSM XML, LZ4 or Zstandard blobs, and other `osmconf.ini`
+configurations.
 
 ```sh
 # The same environment as above, with terrio's Python module built in release mode, pyogrio and
@@ -765,7 +785,8 @@ reads keep `ALL_CPUS`.
 On a pull request, a maintainer's comment `/perf-matrix` runs the matrix on a GitHub runner
 (`.github/workflows/perf-matrix.yml`): the pull request's terrio, its base branch's and GDAL
 3.13.3, with the base branch's harness, and posts the report. With no arguments it runs every
-format but the vector writes, `vector-ops`, `geotiff-real` and `geoparquet-real` with one sample per tool;
+format but the vector writes, `vector-ops` and the real-data formats (`geotiff-real`, `geoparquet-real`,
+`osm`) with one sample per tool;
 `/perf-matrix geoparquet --only geoarrow` runs one format with the options of `run`; options
 alone (`/perf-matrix --samples 5`) run the read formats except the real-data ones;
 `/perf-matrix warp`, `/perf-matrix terrain`, `/perf-matrix rasterize`, `/perf-matrix zonal`,

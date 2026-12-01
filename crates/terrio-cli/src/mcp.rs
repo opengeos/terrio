@@ -362,12 +362,14 @@ const MAX_IMAGE: u64 = 8 << 20;
 /// Runs `terrio preview`, adding the PNG to its result as image content, so that a client can see
 /// it. Without `-o` it is written to a private temporary directory and removed afterwards.
 fn call_preview(terrio: &[OsString], mut args: Vec<OsString>, cancel: &AtomicBool, ui_tool: bool) -> Option<Value> {
-    use clap::Args as _;
-    let parsed = crate::cmd::preview::Args::augment_args(clap::Command::new("preview")).no_binary_name(true).try_get_matches_from(&args);
+    let parsed = crate::usage::preview_command().try_get_matches_from(&args);
     let Ok(matches) = parsed else {
         // Let the command word the usage error.
         return call_command(terrio, "preview", args, cancel, ui_tool);
     };
+    if matches.get_flag("json_usage") || matches.get_one::<usize>("threads") == Some(&0) {
+        return call_command(terrio, "preview", args, cancel, ui_tool);
+    }
     let failed = |text: String| Some(json!({"content": [{"type": "text", "text": text}], "isError": true}));
     let (path, temporary) = match matches.get_one::<String>("output") {
         Some(output) if output == "-" => {

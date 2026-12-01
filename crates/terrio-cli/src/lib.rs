@@ -22,6 +22,9 @@ struct Cli {
     /// Print the versioned command catalog as JSON, without opening datasets.
     #[arg(id = "json_usage", long = "json-usage", global = true, hide = true)]
     _json_usage: bool,
+    /// Maximum number of native worker threads for this command.
+    #[arg(long = "threads", global = true, value_name = "N")]
+    threads: Option<usize>,
     #[command(subcommand)]
     command: Command,
 }
@@ -456,14 +459,32 @@ pub fn run(args: Vec<OsString>) -> i32 {
 /// [`run`], where `terrio` is the command line that runs terrio (a Python interpreter with
 /// `-m terrio`, for the Python package), for `terrio mcp` to run its tools with. `None` is this
 /// executable.
+///
+/// In-process invocations apply `--threads` as a per-call scoped limit (`terrio::with_thread_limit`)
+/// without modifying process-wide thread pool settings (`terrio::set_max_threads`).
 pub fn run_as(args: Vec<OsString>, terrio: Option<Vec<OsString>>) -> i32 {
+    run_inner(args, terrio, None)
+}
+
+/// Standalone binary entry point: behaves like [`run`], additionally invoking `on_threads`
+/// (typically `terrio::set_max_threads`) before running the command when `--threads` is passed.
+#[doc(hidden)]
+pub fn run_standalone(args: Vec<OsString>, on_threads: fn(usize) -> terrio::Result<()>) -> i32 {
+    run_inner(args, None, Some(on_threads))
+}
+
+fn run_inner(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_threads: Option<fn(usize) -> terrio::Result<()>>) -> i32 {
     // On a thread of its own with Linux's 8 MiB stack: Windows gives its main thread 1 MiB, which
     // the debug build's deep frames (clap's parser, `terrio mcp`) can overflow.
     // Should the thread not start (its stack refused under a memory limit), the command runs here.
+    let inherited = terrio::__private::scoped_thread_limit();
     let job = Arc::new(Mutex::new(Some((args, terrio))));
     let take = move |job: &Mutex<Option<_>>| {
         let job = job.lock().unwrap().take();
-        job.map(|(args, terrio)| run_on_this_thread(args, terrio))
+        job.map(|(args, terrio)| match inherited {
+            Some(n) => terrio::with_thread_limit(n, || run_on_this_thread(args, terrio, on_threads)),
+            None => run_on_this_thread(args, terrio, on_threads),
+        })
     };
     let on_thread = Arc::clone(&job);
     match std::thread::Builder::new().name("terrio".into()).stack_size(STACK_SIZE).spawn(move || take(&on_thread)) {
@@ -475,8 +496,31 @@ pub fn run_as(args: Vec<OsString>, terrio: Option<Vec<OsString>>) -> i32 {
 /// The stack of the thread that runs a command: Linux's default for its main thread.
 const STACK_SIZE: usize = 8 << 20;
 
+/// Validates `--threads`, invokes an optional standalone-process hook, and runs `f` under a
+/// per-call scoped thread limit when `threads` is `Some`.
+fn execute_with_threads<R>(
+    threads: Option<usize>,
+    on_threads: Option<fn(usize) -> terrio::Result<()>>,
+    f: impl FnOnce() -> R,
+) -> Result<R, i32> {
+    if let Some(n) = threads {
+        if n == 0 {
+            eprintln!("terrio: invalid argument: --threads must be at least 1");
+            return Err(2);
+        }
+        if let Some(hook) = on_threads
+            && let Err(err) = hook(n)
+        {
+            eprintln!("terrio: {err}");
+            return Err(2);
+        }
+        return Ok(terrio::with_thread_limit(n, f));
+    }
+    Ok(f())
+}
+
 /// [`run_as`], on the calling thread.
-fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>) -> i32 {
+fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_threads: Option<fn(usize) -> terrio::Result<()>>) -> i32 {
     let args = cmd::calc::rewrite_args(args);
     let args = cmd::translate::rewrite_args(args);
     if let Some(catalog) = usage::requested(&args) {
@@ -506,7 +550,8 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>) -> i32
     if std::env::var_os("TERRIO_MCP_TOOL").is_some() {
         terrio::crs::confine_grid_search_paths();
     }
-    let result = match cli.command {
+    let threads = cli.threads;
+    let run_command = || match cli.command {
         Command::Info(a) => cmd::info::run(a),
         Command::RpftocCreate(a) => cmd::rpftoc::run(&a),
         Command::GpkgRepack(a) => cmd::gpkg::repack(a),
@@ -609,9 +654,13 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>) -> i32
         Command::Lineref(a) => cmd::lineref::run(a),
         Command::Filter(a) => cmd::filter::run(a),
         Command::Vsi(a) => cmd::vsi::run(a),
-        Command::Mcp => serve_mcp(terrio),
-        Command::Ui(a) => serve_ui(a, terrio),
+        Command::Mcp => serve_mcp(terrio, threads),
+        Command::Ui(a) => serve_ui(a, terrio, threads),
         Command::View(a) => ui::view(a),
+    };
+    let result = match execute_with_threads(threads, on_threads, run_command) {
+        Ok(result) => result,
+        Err(code) => return code,
     };
     for w in terrio::warnings::take() {
         eprintln!("terrio: warning: {w}");
@@ -637,20 +686,28 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>) -> i32
 }
 
 /// `terrio mcp`, running its tools with `terrio`, or this executable.
-fn serve_mcp(terrio: Option<Vec<OsString>>) -> terrio::Result<()> {
-    let terrio = match terrio {
+fn serve_mcp(terrio: Option<Vec<OsString>>, threads: Option<usize>) -> terrio::Result<()> {
+    let mut terrio = match terrio {
         Some(t) => t,
         None => mcp::this_binary()?,
     };
+    if let Some(n) = threads {
+        terrio.push(OsString::from("--threads"));
+        terrio.push(OsString::from(n.to_string()));
+    }
     Ok(mcp::serve(terrio)?)
 }
 
 /// `terrio ui`, running its commands with `terrio`, or this executable.
-fn serve_ui(args: ui::Args, terrio: Option<Vec<OsString>>) -> terrio::Result<()> {
-    let terrio = match terrio {
+fn serve_ui(args: ui::Args, terrio: Option<Vec<OsString>>, threads: Option<usize>) -> terrio::Result<()> {
+    let mut terrio = match terrio {
         Some(t) => t,
         None => mcp::this_binary()?,
     };
+    if let Some(n) = threads {
+        terrio.push(OsString::from("--threads"));
+        terrio.push(OsString::from(n.to_string()));
+    }
     Ok(ui::serve(args, terrio)?)
 }
 
@@ -709,5 +766,119 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn global_threads_flag_parses_and_rejects_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("in.tif");
+        let dst1 = dir.path().join("out1.tif");
+        let dst2 = dir.path().join("out2.tif");
+        let data = terrio::raster::RasterData::U8((0..64 * 64).map(|i| (i % 251) as u8).collect());
+        let cfg = terrio::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: terrio::DataType::U8, ..Default::default() };
+        let raster = terrio::Raster::from_data_native(cfg, data).unwrap();
+        let ds = terrio::RasterDataset::new(raster, false);
+        terrio::write_raster_dataset(&ds, src.to_str().unwrap(), &Default::default()).unwrap();
+
+        #[cfg(not(target_family = "wasm"))]
+        let max_before = terrio::max_threads();
+
+        let code1 =
+            super::run(vec!["terrio".into(), "--threads".into(), "2".into(), "translate".into(), src.clone().into(), dst1.clone().into()]);
+        assert_eq!(code1, 0);
+        assert!(dst1.exists());
+        #[cfg(not(target_family = "wasm"))]
+        assert_eq!(terrio::max_threads(), max_before, "in-process CLI run must not mutate process-wide max_threads");
+        assert_eq!(terrio::__private::scoped_thread_limit(), None);
+
+        let code2 =
+            super::run(vec!["terrio".into(), "translate".into(), "--threads".into(), "1".into(), src.clone().into(), dst2.clone().into()]);
+        assert_eq!(code2, 0);
+        assert!(dst2.exists());
+        #[cfg(not(target_family = "wasm"))]
+        assert_eq!(terrio::max_threads(), max_before, "in-process CLI run must not mutate process-wide max_threads");
+        assert_eq!(terrio::__private::scoped_thread_limit(), None);
+
+        let bad = super::run(vec!["terrio".into(), "--threads".into(), "0".into(), "info".into(), src.into()]);
+        assert_eq!(bad, 2);
+    }
+
+    #[test]
+    fn threads_flag_enforces_scoped_limit_during_execution() {
+        std::thread::Builder::new()
+            .stack_size(super::STACK_SIZE)
+            .spawn(|| {
+                use clap::Parser;
+                use std::sync::atomic::{AtomicUsize, Ordering};
+
+                static HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+                fn record_hook(n: usize) -> terrio::Result<()> {
+                    HOOK_CALLS.store(n, Ordering::SeqCst);
+                    Ok(())
+                }
+                fn reject_hook(_: usize) -> terrio::Result<()> {
+                    Err(terrio::Error::InvalidArgument("too many threads".into()))
+                }
+
+                let cli_before = super::Cli::try_parse_from(["terrio", "--threads", "2", "translate", "in.tif", "out.tif"]).unwrap();
+                assert_eq!(cli_before.threads, Some(2));
+                let observed = super::execute_with_threads(cli_before.threads, None, terrio::__private::scoped_thread_limit).unwrap();
+                assert_eq!(observed, Some(2));
+                assert_eq!(terrio::__private::scoped_thread_limit(), None);
+
+                let cli_after = super::Cli::try_parse_from(["terrio", "translate", "--threads", "1", "in.tif", "out.tif"]).unwrap();
+                assert_eq!(cli_after.threads, Some(1));
+                let observed = super::execute_with_threads(cli_after.threads, None, terrio::__private::scoped_thread_limit).unwrap();
+                assert_eq!(observed, Some(1));
+                assert_eq!(terrio::__private::scoped_thread_limit(), None);
+
+                // Standalone hook runs before execution and propagates errors as exit code 2.
+                HOOK_CALLS.store(0, Ordering::SeqCst);
+                let observed = super::execute_with_threads(Some(3), Some(record_hook), terrio::__private::scoped_thread_limit).unwrap();
+                assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 3);
+                assert_eq!(observed, Some(3));
+                assert_eq!(terrio::__private::scoped_thread_limit(), None);
+
+                assert_eq!(super::execute_with_threads(Some(0), Some(record_hook), || ()), Err(2));
+                assert_eq!(super::execute_with_threads(Some(4), Some(reject_hook), || ()), Err(2));
+                assert_eq!(terrio::__private::scoped_thread_limit(), None);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn outer_scoped_thread_limit_propagates_across_run_inner_worker_thread() {
+        use std::sync::Mutex;
+        use std::thread::ThreadId;
+
+        static OBSERVED: Mutex<Option<(ThreadId, Option<usize>)>> = Mutex::new(None);
+        fn observe_inherited(_: usize) -> terrio::Result<()> {
+            *OBSERVED.lock().unwrap() = Some((std::thread::current().id(), terrio::__private::scoped_thread_limit()));
+            Ok(())
+        }
+
+        let caller = std::thread::current().id();
+        let args = || vec!["terrio".into(), "--threads".into(), "4".into(), "formats".into()];
+
+        // Without an outer scope, the worker thread starts with no inherited limit.
+        *OBSERVED.lock().unwrap() = None;
+        assert_eq!(super::run_inner(args(), None, Some(observe_inherited)), 0);
+        let (worker, inherited) = OBSERVED.lock().unwrap().take().expect("hook ran");
+        assert_ne!(worker, caller);
+        assert_eq!(inherited, None);
+
+        // With an outer `with_thread_limit`, the spawned worker inherits that cap before
+        // `--threads` is applied, and the caller's scope remains intact afterwards.
+        terrio::with_thread_limit(1, || {
+            *OBSERVED.lock().unwrap() = None;
+            assert_eq!(super::run_inner(args(), None, Some(observe_inherited)), 0);
+            let (worker, inherited) = OBSERVED.lock().unwrap().take().expect("hook ran");
+            assert_ne!(worker, caller);
+            assert_eq!(inherited, Some(1));
+            assert_eq!(terrio::__private::scoped_thread_limit(), Some(1));
+        });
+        assert_eq!(terrio::__private::scoped_thread_limit(), None);
     }
 }
