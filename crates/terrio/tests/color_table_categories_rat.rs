@@ -806,4 +806,31 @@ fn per_band_color_tables_hfa_pam_info_and_copies() {
     let ers_direct_lazy = open_raster_lazy(ers_direct.to_str().unwrap()).unwrap();
     assert_eq!(ers_direct_lazy.band_color_table(1), red_ct.as_slice());
     assert_eq!(ers_direct_lazy.band_color_table(2), blue_ct.as_slice());
+
+    // Formats that cannot store paletted data (JPEG, WebP) do not leak <ColorTable> into PAM.
+    let jpg_copy = dir.path().join("band1.jpg");
+    translate_path_to_file(
+        img_str,
+        &TranslateOptions { bands: vec![1], ..Default::default() },
+        OverviewSelection::Auto,
+        jpg_copy.to_str().unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    let jpg_reopened = open_raster_lazy(jpg_copy.to_str().unwrap()).unwrap();
+    assert!(jpg_reopened.color_table().is_empty());
+    assert!(jpg_reopened.band_color_table(1).is_empty());
+
+    let mut rgb_with_ct = byte_raster(8, 8, 3);
+    rgb_with_ct.band_metadata = vec![
+        BandMetadata { color_table: red_ct.clone(), ..Default::default() },
+        BandMetadata { color_table: blue_ct.clone(), ..Default::default() },
+        BandMetadata::default(),
+    ];
+    let webp_copy = dir.path().join("rgb.webp");
+    write_raster_dataset(&rgb_with_ct, webp_copy.to_str().unwrap(), &Default::default()).unwrap();
+    let webp_reopened = open_raster_lazy(webp_copy.to_str().unwrap()).unwrap();
+    assert!(webp_reopened.color_table().is_empty());
+    assert!(webp_reopened.band_color_table(1).is_empty());
+    assert!(webp_reopened.band_color_table(2).is_empty());
 }

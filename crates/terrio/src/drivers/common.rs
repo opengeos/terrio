@@ -954,6 +954,16 @@ pub(crate) fn write_pam_with(path: &Path, crs: Option<&CrsInfo>, nodata: Option<
     write_pam_with_bands(path, crs, nodata, bands, &[], &[])
 }
 
+/// Returns `band_metadata` with any per-band color tables cleared (for formats such as JPEG and
+/// WebP that cannot store paletted data in PAM).
+pub(crate) fn without_color_tables(band_metadata: &[crate::BandMetadata]) -> std::borrow::Cow<'_, [crate::BandMetadata]> {
+    if band_metadata.iter().any(|m| !m.color_table.is_empty()) {
+        std::borrow::Cow::Owned(band_metadata.iter().map(|m| crate::BandMetadata { color_table: Vec::new(), ..m.clone() }).collect())
+    } else {
+        std::borrow::Cow::Borrowed(band_metadata)
+    }
+}
+
 /// Writes a `.aux.xml` sidecar with CRS, nodata, category names, raster attribute tables and
 /// optional color table. Removes any stale sidecar when there is nothing to record.
 pub(crate) fn write_pam_with_bands(

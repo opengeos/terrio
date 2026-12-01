@@ -152,7 +152,8 @@ pub(crate) fn write_jpeg(
     common::write_replacing(path, bytes)?;
     remove_stale_world_file(r, path, georeferenced)?;
     write_world_file(r, path, georeferenced)?;
-    common::write_pam_with_bands(path, Some(&r.crs), None, r.bands, band_metadata, &[])
+    let band_metadata = common::without_color_tables(band_metadata);
+    common::write_pam_with_bands(path, Some(&r.crs), None, r.bands, &band_metadata, &[])
 }
 
 /// Encodes a JPEG as GDAL's JPEG driver does (`JPGDataset::CreateCopy`, GDAL 3.12.1, with
