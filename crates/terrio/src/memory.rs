@@ -8,10 +8,11 @@
 //! where needed to keep a standalone document or an explicit archive; other native writes use
 //! temporary files. WebAssembly uses in-memory codecs for the formats that have one:
 //!
-//! - reading: GeoTIFF, ERDAS Imagine (`.img`), Esri ASCII grid, JPEG 2000 (JP2 and J2K), GeoPackage (vector layers and rasters), PMTiles and
-//!   MBTiles (raster and vector tiles), MVT tiles, GeoJSON, TopoJSON,
-//!   FlatGeobuf, CSV, XLSX, GeoParquet, KML, KMZ, GML, GPX, DWG, DXF, OSM PBF and XML, and zip archives of these,
-//!   and Shapefile and MapInfo (MIF/MID and TAB) in zip archives (or their `.shp` or `.mif` alone);
+//! - reading: GeoTIFF, ERDAS Imagine (`.img`), Esri ASCII grid, JPEG 2000 (JP2 and J2K),
+//!   GeoPackage (vector layers and rasters), PMTiles and MBTiles (raster and vector tiles), MVT
+//!   tiles, GeoJSON, TopoJSON, FlatGeobuf, CSV, XLSX, GeoParquet, KML, KMZ, GML, GPX, DWG, DXF,
+//!   OSM PBF and XML, and zip archives of these, and Shapefile and MapInfo (MIF/MID and TAB) in
+//!   zip archives (or their `.shp` or `.mif` alone);
 //! - writing: GeoTIFF and COG (with lossless compressions), Esri ASCII grid, JPEG 2000, GeoPackage (vector
 //!   layers and rasters), PMTiles and MBTiles, GeoJSON, TopoJSON, FlatGeobuf, CSV, XLSX, GeoParquet, KML, KMZ, GML (without
 //!   its schema), GPX, DWG, DXF and Shapefile ZIP archives (`.shp.zip`).

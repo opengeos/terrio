@@ -83,11 +83,16 @@ impl HfaBuilder {
     }
 
     fn add_external_dms(&mut self, ige_name: &str, lh: u64, ld: u64, stack_count: u32, stack_idx: u32) -> u32 {
+        let data_off = self.buf.len() as u32;
+        self.add_external_dms_with_soff(ige_name, data_off + 8, lh, ld, stack_count, stack_idx)
+    }
+
+    fn add_external_dms_with_soff(&mut self, ige_name: &str, soff: u32, lh: u64, ld: u64, stack_count: u32, stack_idx: u32) -> u32 {
         let mut fname = ige_name.as_bytes().to_vec();
         fname.push(0);
         let mut data = Vec::new();
         data.extend((fname.len() as u32).to_le_bytes());
-        data.extend(8u32.to_le_bytes());
+        data.extend(soff.to_le_bytes());
         data.extend(&fname);
         data.extend(lh.to_le_bytes());
         data.extend(ld.to_le_bytes());
@@ -107,6 +112,11 @@ impl HfaBuilder {
     }
 
     fn add_map_info(&mut self, ulx: f64, uly: f64, lrx: f64, lry: f64, pw: f64, ph: f64) -> u32 {
+        self.add_map_info_with_units(ulx, uly, lrx, lry, pw, ph, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_map_info_with_units(&mut self, ulx: f64, uly: f64, lrx: f64, lry: f64, pw: f64, ph: f64, units: Option<&str>) -> u32 {
         let pname = b"TestProj\0";
         let mut data = Vec::new();
         data.extend((pname.len() as u32).to_le_bytes());
@@ -124,8 +134,37 @@ impl HfaBuilder {
         data.extend([0u8; 8]);
         data.extend(pw.to_le_bytes());
         data.extend(ph.to_le_bytes());
+        if let Some(u) = units {
+            let mut ub = u.as_bytes().to_vec();
+            ub.push(0);
+            data.extend((ub.len() as u32).to_le_bytes());
+            data.extend(0u32.to_le_bytes());
+            data.extend(&ub);
+        }
         let d = self.alloc(&data);
         self.alloc_node("Map_Info", "Eprj_MapInfo", d, data.len() as u32)
+    }
+
+    fn add_xform_poly(&mut self, name: &str, m: [f64; 4], t: [f64; 2]) -> u32 {
+        let mut data = vec![0u8; 136];
+        data[0..4].copy_from_slice(&1i32.to_le_bytes()); // order 1
+        data[4..8].copy_from_slice(&2i32.to_le_bytes()); // 2 inputs
+        data[8..12].copy_from_slice(&2i32.to_le_bytes()); // 2 outputs
+        data[12..16].copy_from_slice(&3i32.to_le_bytes()); // 3 terms
+        data[68..76].copy_from_slice(&m[0].to_le_bytes());
+        data[76..84].copy_from_slice(&m[1].to_le_bytes());
+        data[84..92].copy_from_slice(&m[2].to_le_bytes());
+        data[92..100].copy_from_slice(&m[3].to_le_bytes());
+        data[120..128].copy_from_slice(&t[0].to_le_bytes());
+        data[128..136].copy_from_slice(&t[1].to_le_bytes());
+        let d = self.alloc(&data);
+        self.alloc_node(name, "Efga_Polynomial", d, data.len() as u32)
+    }
+
+    fn add_xform_header(&mut self, children: &[u32]) -> u32 {
+        let hdr = self.alloc_node("MapToPixelXForm", "Exfr_GenericXFormHeader", 0, 0);
+        self.link_children(hdr, children);
+        hdr
     }
 
     fn add_projection_x(&mut self, wkt: &str) -> u32 {
@@ -200,12 +239,58 @@ fn proc_status_kib(key: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn current_rss_kib() -> Option<u64> {
-    proc_status_kib("VmRSS:")
+fn peak_rss_kib() -> Option<u64> {
+    proc_status_kib("VmHWM:")
+}
+
+fn verify_sparse_ige_windows(img_path: &Path) {
+    #[cfg(target_os = "linux")]
+    let hwm_before = peak_rss_kib();
+
+    let mut lazy = LazyRaster::open(img_path.to_str().unwrap()).unwrap();
+    assert!(lazy.is_lazy());
+    assert!(lazy.reads_by_window());
+    assert_eq!(lazy.driver(), RasterDriver::HFA);
+    assert_eq!((lazy.width(), lazy.height()), (25_000, 25_000));
+    assert_eq!(lazy.block_size(), Some((64, 64)));
+    assert_eq!(lazy.nodata(), Some(-9999.0));
+    assert_eq!(lazy.file_list().unwrap().len(), 2);
+
+    // Read a 512x512 window covering block (313, 313) at (20032, 20032) plus unallocated neighbours.
+    let win = lazy.read_window(Window::new(20_000, 20_000, 512, 512), &WindowOptions::default()).unwrap();
+    let RasterData::F32(vals) = &win.raster.data else { panic!("expected F32") };
+    assert_eq!(vals.len(), 512 * 512);
+    // Pixel (20000, 20000) is in unallocated block (312, 312) -> nodata (-9999.0).
+    assert_eq!(vals[0], -9999.0);
+    // Pixel (20032, 20032) -> window offset (32, 32) is in block (313, 313) -> 456.25.
+    assert_eq!(vals[32 * 512 + 32], 456.25);
+    assert_eq!(vals[95 * 512 + 95], 456.25);
+    // Pixel (20096, 20032) -> window offset (96, 32) is in unallocated block (314, 313) -> -9999.0.
+    assert_eq!(vals[32 * 512 + 96], -9999.0);
+
+    // Also read a 512x512 window at (0, 0).
+    let win0 = lazy.read_window(Window::new(0, 0, 512, 512), &WindowOptions::default()).unwrap();
+    let RasterData::F32(vals0) = &win0.raster.data else { panic!("expected F32") };
+    assert_eq!(vals0[0], 123.5);
+    assert_eq!(vals0[63 * 512 + 63], 123.5);
+    assert_eq!(vals0[64], -9999.0);
+
+    #[cfg(target_os = "linux")]
+    if let (Some(before), Some(after)) = (hwm_before, peak_rss_kib()) {
+        let delta_kib = after.saturating_sub(before);
+        eprintln!("2.5 GiB sparse .ige (child): VmHWM before={before} KiB, after={after} KiB, delta={delta_kib} KiB");
+        assert!(delta_kib < 64 * 1024, "512x512 window of >2 GiB HFA grew peak RSS (VmHWM) by {delta_kib} KiB (limit 64 MiB)");
+    }
 }
 
 #[test]
 fn large_over_2gib_sparse_ige_reads_window_under_64_mib() {
+    // Child-process entry point so `VmHWM` measures peak RSS cleanly from a fresh address space.
+    if let Ok(path) = std::env::var("TERRIO_HFA_SPARSE_IGE_CHILD") {
+        verify_sparse_ige_windows(Path::new(&path));
+        return;
+    }
+
     // 25,000 x 25,000 Float32 = 2,500,000,000 bytes (> 2 GiB!), 64x64 blocks (391 x 391 blocks).
     let cols = 25_000u32;
     let rows = 25_000u32;
@@ -267,7 +352,7 @@ fn large_over_2gib_sparse_ige_reads_window_under_64_mib() {
         f.set_len(total_ige_len).unwrap();
     }
 
-    // Build small .img header referencing huge.ige.
+    // Build small .img header referencing huge.ige (with a realistic nonzero file-relative pointer).
     let mut b = HfaBuilder::new();
     let mut layer = b.add_layer_node("Layer_1", "Eimg_Layer", (cols, rows), 9, (bw, bh));
     let ext = b.add_external_dms("huge.ige", header_off, data_off, 1, 0);
@@ -278,43 +363,22 @@ fn large_over_2gib_sparse_ige_reads_window_under_64_mib() {
     std::fs::write(&img_path, b.finish()).unwrap();
 
     #[cfg(target_os = "linux")]
-    let rss_before = current_rss_kib();
-
-    let mut lazy = LazyRaster::open(img_path.to_str().unwrap()).unwrap();
-    assert!(lazy.is_lazy());
-    assert!(lazy.reads_by_window());
-    assert_eq!(lazy.driver(), RasterDriver::HFA);
-    assert_eq!((lazy.width(), lazy.height()), (25_000, 25_000));
-    assert_eq!(lazy.block_size(), Some((64, 64)));
-    assert_eq!(lazy.nodata(), Some(-9999.0));
-    assert_eq!(lazy.file_list().unwrap().len(), 2);
-
-    // Read a 512x512 window covering block (313, 313) at (20032, 20032) plus unallocated neighbours!
-    let win = lazy.read_window(Window::new(20_000, 20_000, 512, 512), &WindowOptions::default()).unwrap();
-    let RasterData::F32(vals) = &win.raster.data else { panic!("expected F32") };
-    assert_eq!(vals.len(), 512 * 512);
-    // Pixel (20000, 20000) is in unallocated block (312, 312) -> nodata (-9999.0).
-    assert_eq!(vals[0], -9999.0);
-    // Pixel (20032, 20032) -> window offset (32, 32) is in block (313, 313) -> 456.25!
-    assert_eq!(vals[32 * 512 + 32], 456.25);
-    assert_eq!(vals[95 * 512 + 95], 456.25);
-    // Pixel (20096, 20032) -> window offset (96, 32) is in unallocated block (314, 313) -> -9999.0.
-    assert_eq!(vals[32 * 512 + 96], -9999.0);
-
-    // Also read a 512x512 window at (0, 0).
-    let win0 = lazy.read_window(Window::new(0, 0, 512, 512), &WindowOptions::default()).unwrap();
-    let RasterData::F32(vals0) = &win0.raster.data else { panic!("expected F32") };
-    assert_eq!(vals0[0], 123.5);
-    assert_eq!(vals0[63 * 512 + 63], 123.5);
-    assert_eq!(vals0[64], -9999.0);
-
-    #[cfg(target_os = "linux")]
-    if let (Some(before), Some(after)) = (rss_before, current_rss_kib()) {
-        let delta_kib = after.saturating_sub(before);
-        let hwm_kib = proc_status_kib("VmHWM:").unwrap_or(after);
-        eprintln!("2.5 GiB sparse .ige: RSS before={before} KiB, after={after} KiB, delta={delta_kib} KiB, VmHWM={hwm_kib} KiB");
-        assert!(delta_kib < 64 * 1024, "512x512 window of >2 GiB HFA grew RSS by {delta_kib} KiB (limit 64 MiB)");
+    {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "large_over_2gib_sparse_ige_reads_window_under_64_mib", "--nocapture"])
+            .env("TERRIO_HFA_SPARSE_IGE_CHILD", &img_path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sparse .ige peak-RSS child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
+    #[cfg(not(target_os = "linux"))]
+    verify_sparse_ige_windows(&img_path);
 }
 
 #[test]
@@ -550,40 +614,340 @@ fn sub_byte_and_complex_types_and_projection_x() {
     assert_eq!(v, vec![1.5, 2.5, -999.5, -999.5, 3.5, 4.5, -999.5, -999.5, -0.5, -1.5, 0.0, 0.0, -2.5, -3.5, 0.0, 0.0]);
 }
 
-/// Live parity check against a GDAL 3.13.3 generated corpus (set `TERRIO_HFA_GDAL_CORPUS` to the
-/// directory containing `manifest.json`).
 #[test]
-fn matches_live_gdal_313_corpus() {
-    let Ok(corpus_dir) = std::env::var("TERRIO_HFA_GDAL_CORPUS") else {
+fn sub_byte_unallocated_block_fill_matches_gdal() {
+    // GDAL 3.13.3 (`frmts/hfa/hfaband.cpp` `NullBlock`) fills unallocated sub-byte blocks with
+    // packed bits representable by the layer's stored type (1, 3, 15 when nodata=255), while
+    // keeping the declared nodata metadata unchanged.
+    let dir = tempfile::tempdir().unwrap();
+    for (ept, nbits, nd, expected_unalloc) in [
+        (0u16, 1u16, 255.0, 1u8),
+        (0u16, 1u16, 0.0, 0u8),
+        (1u16, 2u16, 255.0, 3u8),
+        (1u16, 2u16, 2.0, 2u8),
+        (2u16, 4u16, 255.0, 15u8),
+        (2u16, 4u16, 5.0, 5u8),
+    ] {
+        let p = dir.path().join(format!("unalloc_{nbits}_{}.img", nd as i64));
+        let mut b = HfaBuilder::new();
+        let mut layer = b.add_layer_node("Layer_1", "Eimg_Layer", (8, 1), ept, (8, 1));
+        let dms = b.add_edms_state(&[(vec![], false, false)]);
+        let nodata = b.add_nodata_f64(nd);
+        layer.children.extend([dms, nodata]);
+        b.finish_layer(layer, true);
+        std::fs::write(&p, b.finish()).unwrap();
+
+        let mut lazy = LazyRaster::open(p.to_str().unwrap()).unwrap();
+        assert_eq!(lazy.nodata(), Some(nd), "nbits={nbits} nd={nd}");
+        let ds = lazy.read().unwrap();
+        assert_eq!(ds.nodata(), Some(nd), "nbits={nbits} nd={nd}");
+        let RasterData::U8(vals) = ds.raster.data else { panic!("expected U8") };
+        assert_eq!(vals, vec![expected_unalloc; 8], "nbits={nbits} nd={nd}");
+    }
+}
+
+#[test]
+fn map_info_arcseconds_and_multistep_xform_match_gdal() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. `Map_Info.units == "ds"` (arcseconds) divides all 6 geotransform coefficients by 3600,
+    // matching GDAL 3.13.3 (`hfaopen.cpp`). 30-arcsecond cell at -120° W, 40° N:
+    // ulx = -120*3600 + 15, uly = 40*3600 - 15, pw = ph = 30 -> gt = [-120, 1/120, 0, 40, 0, -1/120].
+    let p_ds = dir.path().join("arcsec.img");
+    {
+        let mut b = HfaBuilder::new();
+        let mut layer = b.add_layer_node("Layer_1", "Eimg_Layer", (4, 4), 3, (4, 4));
+        let dms = b.add_edms_state(&[(vec![0u8; 16], true, false)]);
+        let mi = b.add_map_info_with_units(
+            -120.0 * 3600.0 + 15.0,
+            40.0 * 3600.0 - 15.0,
+            -120.0 * 3600.0 + 105.0,
+            40.0 * 3600.0 - 105.0,
+            30.0,
+            30.0,
+            Some("ds"),
+        );
+        layer.children.extend([dms, mi]);
+        b.finish_layer(layer, true);
+        std::fs::write(&p_ds, b.finish()).unwrap();
+    }
+    let lazy_ds = LazyRaster::open(p_ds.to_str().unwrap()).unwrap();
+    let gt = lazy_ds.geo_transform();
+    let expected = [-120.0, 1.0 / 120.0, 0.0, 40.0, 0.0, -1.0 / 120.0];
+    for i in 0..6 {
+        assert!((gt[i] - expected[i]).abs() < 1e-12, "ds gt[{i}] got={} exp={}", gt[i], expected[i]);
+    }
+
+    // `"dd"` (degrees) and `"meters"` are left unchanged.
+    for unit in ["dd", "meters"] {
+        let pu = dir.path().join(format!("unit_{unit}.img"));
+        let mut b = HfaBuilder::new();
+        let mut layer = b.add_layer_node("Layer_1", "Eimg_Layer", (4, 4), 3, (4, 4));
+        let dms = b.add_edms_state(&[(vec![0u8; 16], true, false)]);
+        let mi = b.add_map_info_with_units(15.0, 105.0, 105.0, 15.0, 30.0, 30.0, Some(unit));
+        layer.children.extend([dms, mi]);
+        b.finish_layer(layer, true);
+        std::fs::write(&pu, b.finish()).unwrap();
+        let lu = LazyRaster::open(pu.to_str().unwrap()).unwrap();
+        assert_eq!(lu.geo_transform(), [0.0, 30.0, 0.0, 120.0, 0.0, -30.0], "unit={unit}");
+    }
+
+    // 2. Single-step `MapToPixelXForm` (`XForm0`) publishes the inverted affine; adding a second
+    // step (`XForm1`) suppresses the affine, matching GDAL 3.13.3.
+    let p_xf1 = dir.path().join("xform_single.img");
+    {
+        let mut b = HfaBuilder::new();
+        let mut layer = b.add_layer_node("Layer_1", "Eimg_Layer", (4, 4), 3, (4, 4));
+        let dms = b.add_edms_state(&[(vec![0u8; 16], true, false)]);
+        let xf0 = b.add_xform_poly("XForm0", [0.5, 0.0, 0.0, -0.5], [-50.5, 99.5]);
+        let hdr = b.add_xform_header(&[xf0]);
+        layer.children.extend([dms, hdr]);
+        b.finish_layer(layer, true);
+        std::fs::write(&p_xf1, b.finish()).unwrap();
+    }
+    let l1 = LazyRaster::open(p_xf1.to_str().unwrap()).unwrap();
+    assert!(l1.geotransform_present());
+    assert_eq!(l1.geo_transform(), [100.0, 2.0, 0.0, 200.0, 0.0, -2.0]);
+
+    let p_xf2 = dir.path().join("xform_two_steps.img");
+    {
+        let mut b = HfaBuilder::new();
+        let mut layer = b.add_layer_node("Layer_1", "Eimg_Layer", (4, 4), 3, (4, 4));
+        let dms = b.add_edms_state(&[(vec![0u8; 16], true, false)]);
+        let xf0 = b.add_xform_poly("XForm0", [0.5, 0.0, 0.0, -0.5], [-50.5, 99.5]);
+        let xf1 = b.add_xform_poly("XForm1", [2.0, 0.0, 0.0, 2.0], [1.0, -1.0]);
+        let hdr = b.add_xform_header(&[xf0, xf1]);
+        layer.children.extend([dms, hdr]);
+        b.finish_layer(layer, true);
+        std::fs::write(&p_xf2, b.finish()).unwrap();
+    }
+    let l2 = LazyRaster::open(p_xf2.to_str().unwrap()).unwrap();
+    assert!(!l2.geotransform_present());
+}
+
+#[test]
+fn overview_per_band_fallback_direct_sort_and_aux_rrd_probe() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Two-band `.img`: band 1 has `RRDNamesList` (8x8), band 2 has only a direct
+    // `Eimg_Layer_SubSample` child (8x8). Fallback is per-band so both bands expose 8x8.
+    let p_mixed = dir.path().join("mixed_ovrs.img");
+    {
+        let mut b = HfaBuilder::new();
+        let blk_base = vec![1u8; 64];
+
+        let mut b1 = b.add_layer_node("Layer_1", "Eimg_Layer", (16, 16), 3, (8, 8));
+        let dms1 = b.add_edms_state(&vec![(blk_base.clone(), true, false); 4]);
+        let mut ov1 = b.add_layer_node("_ss_2_", "Eimg_Layer_SubSample", (8, 8), 3, (8, 8));
+        let ov1_dms = b.add_edms_state(&[(vec![11u8; 64], true, false)]);
+        ov1.children.push(ov1_dms);
+        let ov1_off = b.finish_layer(ov1, false);
+        let rrd1 = b.add_rrd_names_list(&["mixed_ovrs.img(:Layer_1:_ss_2_)"]);
+        b1.children.extend([dms1, ov1_off, rrd1]);
+        b.finish_layer(b1, true);
+
+        let mut b2 = b.add_layer_node("Layer_2", "Eimg_Layer", (16, 16), 3, (8, 8));
+        let dms2 = b.add_edms_state(&vec![(blk_base, true, false); 4]);
+        let mut ov2 = b.add_layer_node("_ss_2_", "Eimg_Layer_SubSample", (8, 8), 3, (8, 8));
+        let ov2_dms = b.add_edms_state(&[(vec![22u8; 64], true, false)]);
+        ov2.children.push(ov2_dms);
+        let ov2_off = b.finish_layer(ov2, false);
+        b2.children.extend([dms2, ov2_off]);
+        b.finish_layer(b2, true);
+
+        std::fs::write(&p_mixed, b.finish()).unwrap();
+    }
+    let mut l_mixed = LazyRaster::open(p_mixed.to_str().unwrap()).unwrap();
+    assert_eq!(l_mixed.overviews(), vec![(8, 8)]);
+    let ov = l_mixed.read_window(Window::new(0, 0, 8, 8), &WindowOptions { bands: vec![1, 2], overview: Some(0) }).unwrap();
+    let RasterData::U8(v) = ov.raster.data else { panic!("expected U8") };
+    assert!(v[..64].iter().all(|&x| x == 11));
+    assert!(v[64..].iter().all(|&x| x == 22));
+
+    // 2. Direct `Eimg_Layer_SubSample` children without `RRDNamesList` stored as [4x4, 8x8] are
+    // stably sorted by decreasing width -> [(8, 8), (4, 4)], matching GDAL 3.13.3.
+    let p_direct = dir.path().join("direct_unsorted.img");
+    {
+        let mut b = HfaBuilder::new();
+        let mut base = b.add_layer_node("Layer_1", "Eimg_Layer", (16, 16), 3, (8, 8));
+        let dms = b.add_edms_state(&vec![(vec![1u8; 64], true, false); 4]);
+
+        let mut ov4 = b.add_layer_node("_ss_4_", "Eimg_Layer_SubSample", (4, 4), 3, (4, 4));
+        let dms4 = b.add_edms_state(&[(vec![44u8; 16], true, false)]);
+        ov4.children.push(dms4);
+        let ov4_off = b.finish_layer(ov4, false);
+
+        let mut ov2 = b.add_layer_node("_ss_2_", "Eimg_Layer_SubSample", (8, 8), 3, (8, 8));
+        let dms2 = b.add_edms_state(&[(vec![88u8; 64], true, false)]);
+        ov2.children.push(dms2);
+        let ov2_off = b.finish_layer(ov2, false);
+
+        base.children.extend([dms, ov4_off, ov2_off]);
+        b.finish_layer(base, true);
+        std::fs::write(&p_direct, b.finish()).unwrap();
+    }
+    let mut l_direct = LazyRaster::open(p_direct.to_str().unwrap()).unwrap();
+    assert_eq!(l_direct.overviews(), vec![(8, 8), (4, 4)]);
+    let ov0 = l_direct.read_window(Window::new(0, 0, 8, 8), &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
+    assert_eq!(ov0.raster.data.to_f64_vec(), vec![88.0; 64]);
+    let ov1 = l_direct.read_window(Window::new(0, 0, 4, 4), &WindowOptions { bands: vec![1], overview: Some(1) }).unwrap();
+    assert_eq!(ov1.raster.data.to_f64_vec(), vec![44.0; 16]);
+
+    // 3. `scene.img` + `scene.aux` (no `RRDNamesList` or direct subsamples) + sibling `scene.rrd`
+    // (with `Layer_1` -> `_ss_4_`, `_ss_2_`) probes `scene.rrd` under the matching layer name.
+    let p_scene = dir.path().join("scene.img");
+    let p_aux = dir.path().join("scene.aux");
+    let p_rrd = dir.path().join("scene.rrd");
+    {
+        let mut b = HfaBuilder::new();
+        let mut base = b.add_layer_node("Layer_1", "Eimg_Layer", (16, 16), 3, (8, 8));
+        let dms = b.add_edms_state(&vec![(vec![5u8; 64], true, false); 4]);
+        base.children.push(dms);
+        b.finish_layer(base, true);
+        std::fs::write(&p_scene, b.finish()).unwrap();
+
+        let mut a = HfaBuilder::new();
+        let l_aux = a.add_empty_layer_node("Layer_1");
+        a.finish_layer(l_aux, true);
+        std::fs::write(&p_aux, a.finish()).unwrap();
+
+        let mut r = HfaBuilder::new();
+        let mut l_rrd = r.add_empty_layer_node("Layer_1");
+        let mut ov4 = r.add_layer_node("_ss_4_", "Eimg_Layer_SubSample", (4, 4), 3, (4, 4));
+        let dms4 = r.add_edms_state(&[(vec![40u8; 16], true, false)]);
+        ov4.children.push(dms4);
+        let ov4_off = r.finish_layer(ov4, false);
+        let mut ov2 = r.add_layer_node("_ss_2_", "Eimg_Layer_SubSample", (8, 8), 3, (8, 8));
+        let dms2 = r.add_edms_state(&[(vec![80u8; 64], true, false)]);
+        ov2.children.push(dms2);
+        let ov2_off = r.finish_layer(ov2, false);
+        l_rrd.children.extend([ov4_off, ov2_off]);
+        r.finish_layer(l_rrd, true);
+        std::fs::write(&p_rrd, r.finish()).unwrap();
+    }
+    let mut l_scene = LazyRaster::open(p_scene.to_str().unwrap()).unwrap();
+    assert_eq!(l_scene.overviews(), vec![(8, 8), (4, 4)]);
+    let ov0 = l_scene.read_window(Window::new(0, 0, 8, 8), &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
+    assert_eq!(ov0.raster.data.to_f64_vec(), vec![80.0; 64]);
+}
+
+#[test]
+fn pam_geotransform_sets_geotransform_present_and_nested_crs_and_base_read_resilience() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Unreferenced `.img` reports `geotransform_present() == false`; adding a PAM `.aux.xml`
+    // with a north-up `<GeoTransform>` sets `geotransform_present() == true`.
+    let p_unref = dir.path().join("unref.img");
+    {
+        let mut b = HfaBuilder::new();
+        let mut layer = b.add_layer_node("Layer_1", "Eimg_Layer", (4, 4), 3, (4, 4));
+        let dms = b.add_edms_state(&[(vec![7u8; 16], true, false)]);
+        // Also nest `ProjectionX` inside an intermediate metadata container node to verify
+        // recursive CRS discovery without touching pixel blocks.
+        let wkt = r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"#;
+        let px = b.add_projection_x(wkt);
+        let container = b.alloc_node("NestedMeta", "CustomMeta", 0, 0);
+        b.link_children(container, &[px]);
+        layer.children.extend([dms, container]);
+        b.finish_layer(layer, true);
+        std::fs::write(&p_unref, b.finish()).unwrap();
+    }
+    let l_unref = LazyRaster::open(p_unref.to_str().unwrap()).unwrap();
+    assert!(!l_unref.geotransform_present());
+    assert_eq!(l_unref.crs().epsg, Some(4326));
+
+    let pam_path = dir.path().join("unref.img.aux.xml");
+    std::fs::write(&pam_path, r#"<PAMDataset><GeoTransform>100.0, 2.0, 0.0, 200.0, 0.0, -2.0</GeoTransform></PAMDataset>"#).unwrap();
+    let l_pam = LazyRaster::open(p_unref.to_str().unwrap()).unwrap();
+    assert!(l_pam.geotransform_present());
+    assert_eq!(l_pam.geo_transform(), [100.0, 2.0, 0.0, 200.0, 0.0, -2.0]);
+
+    // 2. Whole base read (`open_raster` -> `hfa::read`) succeeds even if a referenced `.rrd` has
+    // a readable root node pointing to a truncated child node past EOF.
+    let p_base = dir.path().join("base_ok.img");
+    let p_bad_rrd = dir.path().join("base_ok.rrd");
+    {
+        let mut r = HfaBuilder::new();
+        // Set root node's `child` pointer (at offset 100 + 12 = 112) to an out-of-bounds offset.
+        r.buf[112..116].copy_from_slice(&999_999u32.to_le_bytes());
+        std::fs::write(&p_bad_rrd, r.buf).unwrap();
+
+        let mut b = HfaBuilder::new();
+        let mut layer = b.add_layer_node("Layer_1", "Eimg_Layer", (4, 4), 3, (4, 4));
+        let dms = b.add_edms_state(&[(vec![42u8; 16], true, false)]);
+        let rrd_list = b.add_rrd_names_list(&["base_ok.rrd(:Layer_1:_ss_2_)"]);
+        layer.children.extend([dms, rrd_list]);
+        b.finish_layer(layer, true);
+        std::fs::write(&p_base, b.finish()).unwrap();
+    }
+    let ds = terrio::open_raster(p_base.to_str().unwrap()).unwrap();
+    let RasterData::U8(v) = ds.raster.data else { panic!("expected U8") };
+    assert_eq!(v, vec![42u8; 16]);
+}
+
+/// Live parity check against a GDAL 3.13.3 generated corpus (set `TERRIO_HFA_GDAL_CORPUS` to the
+/// directory containing `manifest.json` and run with `--ignored`).
+#[test]
+#[ignore = "requires TERRIO_HFA_GDAL_CORPUS generated with live GDAL 3.13.3"]
+fn matches_gdal_corpus() {
+    if let Ok(path) = std::env::var("TERRIO_HFA_CORPUS_HUGE_CHILD") {
+        #[cfg(target_os = "linux")]
+        let hwm_before = peak_rss_kib();
+        let mut lazy = LazyRaster::open(&path).unwrap();
+        let _ = lazy.read_window(Window::new(0, 0, 512, 512), &WindowOptions::default()).unwrap();
+        #[cfg(target_os = "linux")]
+        if let (Some(before), Some(after)) = (hwm_before, peak_rss_kib()) {
+            let delta_kib = after.saturating_sub(before);
+            eprintln!("huge_2_5gb (child): VmHWM before={before} KiB, after={after} KiB, delta={delta_kib} KiB");
+            assert!(delta_kib < 64 * 1024, "huge_2_5gb peak RSS delta {delta_kib} KiB exceeded 64 MiB");
+        }
         return;
-    };
+    }
+
+    let corpus_dir = std::env::var("TERRIO_HFA_GDAL_CORPUS").expect("TERRIO_HFA_GDAL_CORPUS must be set for ignored GDAL corpus test");
     let manifest_text = std::fs::read_to_string(Path::new(&corpus_dir).join("manifest.json")).unwrap();
     let entries: Vec<serde_json::Value> = serde_json::from_str(&manifest_text).unwrap();
     assert!(!entries.is_empty());
 
-    let assert_data_eq = |got: &RasterData, expected_bytes: &[u8], label: &str| match got {
-        RasterData::U8(v) => assert_eq!(v.as_slice(), expected_bytes, "{label}"),
-        RasterData::I8(v) => {
+    let parse_gdal_type = |name: &str| -> (DataType, bool) {
+        match name {
+            "Byte" => (DataType::U8, false),
+            "Int8" => (DataType::I8, false),
+            "UInt16" => (DataType::U16, false),
+            "Int16" => (DataType::I16, false),
+            "UInt32" => (DataType::U32, false),
+            "Int32" => (DataType::I32, false),
+            "Float32" => (DataType::F32, false),
+            "Float64" => (DataType::F64, false),
+            "CFloat32" => (DataType::F32, true),
+            "CFloat64" => (DataType::F64, true),
+            other => panic!("unexpected gdal_type '{other}' in manifest"),
+        }
+    };
+
+    let assert_data_eq = |expected_dt: DataType, got: &RasterData, expected_bytes: &[u8], label: &str| match (expected_dt, got) {
+        (DataType::U8, RasterData::U8(v)) => assert_eq!(v.as_slice(), expected_bytes, "{label}"),
+        (DataType::I8, RasterData::I8(v)) => {
             let exp: Vec<i8> = expected_bytes.iter().map(|&b| b as i8).collect();
             assert_eq!(v, &exp, "{label}");
         }
-        RasterData::U16(v) => {
+        (DataType::U16, RasterData::U16(v)) => {
             let exp: Vec<u16> = expected_bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
             assert_eq!(v, &exp, "{label}");
         }
-        RasterData::I16(v) => {
+        (DataType::I16, RasterData::I16(v)) => {
             let exp: Vec<i16> = expected_bytes.as_chunks::<2>().0.iter().copied().map(i16::from_le_bytes).collect();
             assert_eq!(v, &exp, "{label}");
         }
-        RasterData::U32(v) => {
+        (DataType::U32, RasterData::U32(v)) => {
             let exp: Vec<u32> = expected_bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
             assert_eq!(v, &exp, "{label}");
         }
-        RasterData::I32(v) => {
+        (DataType::I32, RasterData::I32(v)) => {
             let exp: Vec<i32> = expected_bytes.as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes).collect();
             assert_eq!(v, &exp, "{label}");
         }
-        RasterData::F32(v) => {
+        (DataType::F32, RasterData::F32(v)) => {
             let exp: Vec<f32> = expected_bytes.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect();
             assert_eq!(v.len(), exp.len(), "{label} len");
             for (i, (&a, &b)) in v.iter().zip(&exp).enumerate() {
@@ -593,7 +957,7 @@ fn matches_live_gdal_313_corpus() {
                 assert_eq!(a.to_bits(), b.to_bits(), "{label} pixel {i}: got {a} vs expected {b}");
             }
         }
-        RasterData::F64(v) => {
+        (DataType::F64, RasterData::F64(v)) => {
             let exp: Vec<f64> = expected_bytes.as_chunks::<8>().0.iter().copied().map(f64::from_le_bytes).collect();
             assert_eq!(v.len(), exp.len(), "{label} len");
             for (i, (&a, &b)) in v.iter().zip(&exp).enumerate() {
@@ -603,7 +967,7 @@ fn matches_live_gdal_313_corpus() {
                 assert_eq!(a.to_bits(), b.to_bits(), "{label} pixel {i}: got {a} vs expected {b}");
             }
         }
-        _ => panic!("unexpected data type for {label}"),
+        (exp, got) => panic!("{label}: expected {exp:?}, got {:?}", got.data_type()),
     };
 
     for entry in &entries {
@@ -612,17 +976,17 @@ fn matches_live_gdal_313_corpus() {
         let exp_w = entry["width"].as_u64().unwrap() as usize;
         let exp_h = entry["height"].as_u64().unwrap() as usize;
         let exp_bands = entry["bands"].as_u64().unwrap() as usize;
-        let exp_complex = entry["complex"].as_bool().unwrap();
+        let gdal_type_name = entry["gdal_type"].as_str().unwrap_or_else(|| panic!("{name}: missing gdal_type in manifest"));
+        let (exp_dt, exp_complex) = parse_gdal_type(gdal_type_name);
+        assert_eq!(entry["complex"].as_bool().unwrap(), exp_complex, "{name}: manifest complex flag mismatch");
         let exp_comp_bands = if exp_complex { exp_bands * 2 } else { exp_bands };
-
-        #[cfg(target_os = "linux")]
-        let rss_before = if name == "huge_2_5gb" { current_rss_kib() } else { None };
 
         let mut lazy = LazyRaster::open(path).unwrap_or_else(|e| panic!("{name}: open failed: {e}"));
         assert!(lazy.is_lazy(), "{name}: expected is_lazy() == true");
         assert!(lazy.reads_by_window(), "{name}: expected reads_by_window() == true");
         assert_eq!(lazy.driver(), RasterDriver::HFA, "{name}");
         assert_eq!((lazy.width(), lazy.height()), (exp_w, exp_h), "{name}: dims");
+        assert_eq!(lazy.data_type(), exp_dt, "{name}: data_type");
         assert_eq!(lazy.is_complex(), exp_complex, "{name}: complex");
         assert_eq!(lazy.band_count(), exp_comp_bands, "{name}: bands");
 
@@ -675,7 +1039,7 @@ fn matches_live_gdal_313_corpus() {
         if let Some(full_bin) = entry["full_bin"].as_str() {
             let exp_bytes = std::fs::read(full_bin).unwrap();
             let ds: RasterDataset = lazy.read().unwrap_or_else(|e| panic!("{name}: lazy.read failed: {e}"));
-            assert_data_eq(&ds.raster.data, &exp_bytes, &format!("{name} full (lazy)"));
+            assert_data_eq(exp_dt, &ds.raster.data, &exp_bytes, &format!("{name} full (lazy)"));
             if let Some(nbits) = entry["nbits"].as_u64() {
                 let nbits_str = nbits.to_string();
                 assert_eq!(lazy.sample_bits(), Some(nbits as u16), "{name}: lazy sample_bits");
@@ -695,7 +1059,7 @@ fn matches_live_gdal_313_corpus() {
                 );
             }
             let eager = terrio::open_raster(path).unwrap_or_else(|e| panic!("{name}: open_raster failed: {e}"));
-            assert_data_eq(&eager.raster.data, &exp_bytes, &format!("{name} full (eager)"));
+            assert_data_eq(exp_dt, &eager.raster.data, &exp_bytes, &format!("{name} full (eager)"));
         }
 
         // Overview pixel parity
@@ -707,7 +1071,7 @@ fn matches_live_gdal_313_corpus() {
                 let ov_ds = lazy
                     .read_window(Window::new(0, 0, ow, oh), &WindowOptions { bands: Vec::new(), overview: Some(oi) })
                     .unwrap_or_else(|e| panic!("{name}: overview {oi} failed: {e}"));
-                assert_data_eq(&ov_ds.raster.data, &exp_bytes, &format!("{name} overview {oi}"));
+                assert_data_eq(exp_dt, &ov_ds.raster.data, &exp_bytes, &format!("{name} overview {oi}"));
             }
         }
 
@@ -721,14 +1085,23 @@ fn matches_live_gdal_313_corpus() {
             let win_ds = lazy
                 .read_window(Window::new(x, y, ww, wh), &WindowOptions::default())
                 .unwrap_or_else(|e| panic!("{name}: window {wi} failed: {e}"));
-            assert_data_eq(&win_ds.raster.data, &exp_bytes, &format!("{name} window {wi}"));
+            assert_data_eq(exp_dt, &win_ds.raster.data, &exp_bytes, &format!("{name} window {wi}"));
         }
 
         #[cfg(target_os = "linux")]
-        if let (Some(before), Some(after)) = (rss_before, current_rss_kib()) {
-            let delta_kib = after.saturating_sub(before);
-            eprintln!("huge_2_5gb (GDAL 3.13.3 2.5 GiB .ige): RSS delta = {delta_kib} KiB");
-            assert!(delta_kib < 64 * 1024, "huge_2_5gb RSS delta {delta_kib} KiB exceeded 64 MiB");
+        if name == "huge_2_5gb" {
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .args(["--exact", "matches_gdal_corpus", "--ignored", "--nocapture"])
+                .env("TERRIO_HFA_CORPUS_HUGE_CHILD", path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "huge_2_5gb peak-RSS child failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
     }
     eprintln!("ALL {} GDAL 3.13.3 HFA datasets matched byte-for-byte!", entries.len());

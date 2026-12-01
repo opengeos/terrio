@@ -275,6 +275,27 @@ impl HfaPixelType {
         !matches!(self, Self::F64 | Self::C64 | Self::C128)
     }
 
+    /// Fill value for unallocated blocks of unsigned 1-, 2-, 4- or 8-bit layers, matching GDAL
+    /// 3.13.3 `frmts/hfa/hfaband.cpp` (`NullBlock` packs the fill into the stored sub-byte width).
+    fn unallocated_u8_fill(self, fill: f64) -> u8 {
+        match self {
+            Self::U1 => u8::from(fill != 0.0),
+            Self::U2 => {
+                if fill == 0.0 {
+                    0
+                } else if fill == 1.0 {
+                    1
+                } else if fill == 2.0 {
+                    2
+                } else {
+                    3
+                }
+            }
+            Self::U4 => fill.clamp(0.0, 15.0) as u8,
+            _ => fill.clamp(0.0, 255.0) as u8,
+        }
+    }
+
     /// Expected byte length of one uncompressed block of `block_len` pixels.
     fn uncompressed_block_bytes(self, block_len: usize) -> Result<usize> {
         let bits = self.bits_per_pixel();
@@ -354,12 +375,15 @@ fn uncompress_raw(src: &[u8], n: usize, clip: &ClipRect, mut put: impl FnMut(usi
     if !matches!(bits, 0 | 1 | 2 | 4 | 8 | 16 | 32) {
         return Err(bad(format!("unsupported compressed bit width {bits}")));
     }
-    let values = src.get(data_offset..).unwrap_or_default();
     if runs == -1 {
+        // GDAL 3.13.3 (`UncompressBlock`) reads reduced-precision packed values immediately after
+        // the 13-byte header, ignoring `data_offset` (which may be 0).
+        let values = src.get(13..).unwrap_or_default();
         let row_len = clip.bw;
         clip.each(0, n, |r, c| put(r, c, min.wrapping_add(packed(values, r * row_len + c, bits))));
         return Ok(());
     }
+    let values = src.get(data_offset..).unwrap_or_default();
     let mut c = 13usize;
     let mut done = 0usize;
     for r in 0..runs.max(0) as usize {
@@ -791,7 +815,7 @@ impl HfaWindow {
                 let mut out: Vec<$t> = fallible::filled(total, <$t>::default(), "an Imagine window")?;
                 for (i, &(layer, comp, fill)) in plan.iter().enumerate() {
                     let slice = &mut out[i * band_pixels..(i + 1) * band_pixels];
-                    let fill_val: $t = $cast(fill);
+                    let fill_val: $t = $cast(layer, fill);
                     if fill_val != <$t>::default() {
                         slice.fill(fill_val);
                     }
@@ -803,14 +827,14 @@ impl HfaWindow {
         }
 
         Ok(match dt {
-            DataType::U8 => run_typed!(u8, U8, U8, |v: f64| v.clamp(0.0, 255.0) as u8),
-            DataType::I8 => run_typed!(i8, I8, I8, |v: f64| v.clamp(-128.0, 127.0) as i8),
-            DataType::U16 => run_typed!(u16, U16, U16, |v: f64| v.clamp(0.0, u16::MAX as f64) as u16),
-            DataType::I16 => run_typed!(i16, I16, I16, |v: f64| v.clamp(i16::MIN as f64, i16::MAX as f64) as i16),
-            DataType::U32 => run_typed!(u32, U32, U32, |v: f64| v.clamp(0.0, u32::MAX as f64) as u32),
-            DataType::I32 => run_typed!(i32, I32, I32, |v: f64| v.clamp(i32::MIN as f64, i32::MAX as f64) as i32),
-            DataType::F32 => run_typed!(f32, F32, F32, |v: f64| v as f32),
-            DataType::F64 => run_typed!(f64, F64, F64, |v: f64| v),
+            DataType::U8 => run_typed!(u8, U8, U8, |layer: &HfaBandLayer, v: f64| layer.pixel_type.unallocated_u8_fill(v)),
+            DataType::I8 => run_typed!(i8, I8, I8, |_: &HfaBandLayer, v: f64| v.clamp(-128.0, 127.0) as i8),
+            DataType::U16 => run_typed!(u16, U16, U16, |_: &HfaBandLayer, v: f64| v.clamp(0.0, u16::MAX as f64) as u16),
+            DataType::I16 => run_typed!(i16, I16, I16, |_: &HfaBandLayer, v: f64| v.clamp(i16::MIN as f64, i16::MAX as f64) as i16),
+            DataType::U32 => run_typed!(u32, U32, U32, |_: &HfaBandLayer, v: f64| v.clamp(0.0, u32::MAX as f64) as u32),
+            DataType::I32 => run_typed!(i32, I32, I32, |_: &HfaBandLayer, v: f64| v.clamp(i32::MIN as f64, i32::MAX as f64) as i32),
+            DataType::F32 => run_typed!(f32, F32, F32, |_: &HfaBandLayer, v: f64| v as f32),
+            DataType::F64 => run_typed!(f64, F64, F64, |_: &HfaBandLayer, v: f64| v),
             DataType::U64 | DataType::I64 => return Err(bad("64-bit integer Imagine rasters are not supported")),
         })
     }
@@ -1004,18 +1028,41 @@ fn parse_geotransform(file: &RawBackend, children: &[Node]) -> Result<Option<[f6
         let (pw, ph) =
             (f64_of(at.checked_add(56).ok_or_else(|| bad("truncated"))?)?, f64_of(at.checked_add(64).ok_or_else(|| bad("truncated"))?)?);
         if pw != 0.0 && ph != 0.0 && ulx.is_finite() && uly.is_finite() && lry.is_finite() && pw.is_finite() && ph.is_finite() {
-            let gt = if uly < lry {
+            let mut gt = if uly < lry {
                 [ulx - pw / 2.0, pw, 0.0, uly - ph / 2.0, 0.0, ph]
             } else {
                 [ulx - pw / 2.0, pw, 0.0, uly + ph / 2.0, 0.0, -ph]
             };
+            // Optional inline `units` string at `at + 72` (count, offset, bytes). When units are
+            // `"ds"` (arcseconds), GDAL 3.13.3 (`hfaopen.cpp`) normalizes all 6 coefficients to
+            // degrees by dividing by 3600.
+            if let Some(units_hdr) = at.checked_add(72)
+                && let Ok(units_len) = u32_of(units_hdr).map(|v| v as usize)
+                && let Some(units_start) = units_hdr.checked_add(8)
+                && let Some(units_bytes) = b.get(units_start..).and_then(|s| s.get(..units_len))
+                && c_string(units_bytes).eq_ignore_ascii_case("ds")
+            {
+                for v in &mut gt {
+                    *v /= 3600.0;
+                }
+            }
             return Ok(Some(gt));
         }
     }
-    let xform = children.iter().find(|c| c.kind == "Efga_Polynomial").cloned().or_else(|| {
-        let hdr = children.iter().find(|c| c.kind == "Exfr_GenericXFormHeader" || c.name == "MapToPixelXForm")?;
-        file.children(hdr).ok()?.into_iter().find(|c| c.kind == "Efga_Polynomial")
-    });
+    // Single-step `Efga_Polynomial` (`XForm0`): if `MapToPixelXForm` holds a second step
+    // (`XForm1` or another `Efga_Polynomial`), GDAL 3.13.3 does not publish `XForm0` alone as an
+    // affine geotransform.
+    let xform = if let Some(hdr) = children.iter().find(|c| c.kind == "Exfr_GenericXFormHeader" || c.name == "MapToPixelXForm") {
+        let hdr_children = file.children(hdr).unwrap_or_default();
+        let has_second_step = hdr_children.iter().any(|c| c.name.eq_ignore_ascii_case("XForm1"));
+        let mut polys = hdr_children.into_iter().filter(|c| c.kind == "Efga_Polynomial");
+        let first = polys.next();
+        if has_second_step || polys.next().is_some() { None } else { first }
+    } else {
+        let mut polys = children.iter().filter(|c| c.kind == "Efga_Polynomial");
+        let first = polys.next().cloned();
+        if polys.next().is_some() { None } else { first }
+    };
     if let Some(xf) = xform
         && xf.data_size >= 136
     {
@@ -1077,8 +1124,13 @@ fn read_pe_from_node(file: &RawBackend, node: &Node) -> Option<CrsInfo> {
     parse_pe_from_bytes(&bytes)
 }
 
+fn is_pe_node(n: &Node) -> bool {
+    n.name == "ProjectionX" || n.kind == "Eprj_MapProjection842" || n.kind == "Emif_String"
+}
+
 fn read_pe_string(file: &RawBackend, root_children: &[Node], layer_children: &[Vec<Node>]) -> Option<CrsInfo> {
-    let is_pe_node = |n: &Node| n.name == "ProjectionX" || n.kind == "Eprj_MapProjection842" || n.kind == "Emif_String";
+    // Fast path: check direct children of layers and root first (covers standard GDAL layouts with
+    // no extra tree reads).
     for children in layer_children {
         for n in children.iter().filter(|n| is_pe_node(n)) {
             if let Some(crs) = read_pe_from_node(file, n) {
@@ -1091,22 +1143,41 @@ fn read_pe_string(file: &RawBackend, root_children: &[Node], layer_children: &[V
             return Some(crs);
         }
     }
-    None
-}
-
-/// Reads the ESRI PE string (`ProjectionX`) from an Imagine file on disk without reading the whole
-/// file.
-pub(crate) fn read_pe_string_from_path(path: &Path) -> Option<CrsInfo> {
-    let file = RawBackend::open_file(path).ok()?;
-    let root = file.root_node().ok()?;
-    let root_children = file.children(&root).ok()?;
-    let mut layer_children = Vec::new();
-    for layer in root_children.iter().filter(|n| n.kind == "Eimg_Layer") {
-        if let Ok(ch) = file.children(layer) {
-            layer_children.push(ch);
+    // Fallback: bounded walk of remaining metadata subtrees, skipping pixel/overview nodes so no
+    // raster blocks are read.
+    let mut stack: Vec<(Node, usize)> = Vec::new();
+    let skip_subtree = |n: &Node| matches!(n.kind.as_str(), "Edms_State" | "ImgExternalRaster" | "Eimg_Layer_SubSample");
+    for children in layer_children {
+        for n in children.iter().filter(|n| n.child != 0 && !skip_subtree(n)) {
+            stack.push((n.clone(), 2));
         }
     }
-    read_pe_string(&file, &root_children, &layer_children)
+    for n in root_children.iter().filter(|n| n.child != 0 && n.kind != "Eimg_Layer" && !skip_subtree(n)) {
+        stack.push((n.clone(), 1));
+    }
+    let mut visited = 0usize;
+    let mut seen_children = HashSet::new();
+    while let Some((node, depth)) = stack.pop() {
+        if depth > MAX_PATH_DEPTH || visited >= 4096 || !seen_children.insert(node.child) {
+            continue;
+        }
+        let Ok(children) = file.children(&node) else { continue };
+        for c in children {
+            visited += 1;
+            if is_pe_node(&c)
+                && let Some(crs) = read_pe_from_node(file, &c)
+            {
+                return Some(crs);
+            }
+            if c.child != 0 && !skip_subtree(&c) {
+                stack.push((c, depth + 1));
+            }
+            if visited >= 4096 {
+                break;
+            }
+        }
+    }
+    None
 }
 
 /// Extracts the basename from a filename that may use `/` or `\` separators.
@@ -1186,13 +1257,15 @@ fn parse_band_layer(
         if b.len() < 8 {
             return Err(bad("truncated ExternalRasterDMS"));
         }
+        // `fileName` is an HFA `basedata` string: 4-byte length, 4-byte file-relative pointer
+        // (ignored by GDAL 3.13.3 `hfaopen.cpp`), followed immediately inline at byte 8 by `slen`
+        // bytes of the filename string.
         let slen = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
-        let soff = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
-        let tail = soff.checked_add(slen).ok_or_else(|| bad("truncated ExternalRasterDMS"))?;
+        let tail = 8usize.checked_add(slen).ok_or_else(|| bad("truncated ExternalRasterDMS"))?;
         if tail.checked_add(24).is_none_or(|e| e > b.len()) {
             return Err(bad("truncated ExternalRasterDMS"));
         }
-        let fname = c_string(&b[soff..tail]);
+        let fname = c_string(&b[8..tail]);
         let layer_stack_header_offset = u64::from_le_bytes(b[tail..tail + 8].try_into().unwrap_or_default());
         let layer_stack_data_offset = u64::from_le_bytes(b[tail + 8..tail + 16].try_into().unwrap_or_default());
         let layer_stack_count = u32::from_le_bytes([b[tail + 16], b[tail + 17], b[tail + 18], b[tail + 19]]);
@@ -1306,7 +1379,8 @@ fn parse_rrd_names_list(file: &RawBackend, node: &Node) -> Result<Vec<(String, S
 
 /// Discovers native HFA overviews for `layer_children` in GDAL 3.13.3's exact order:
 /// 1. `Eimg_RRDNamesList` entries (internal or external `.rrd` / `.aux`), in listed order.
-/// 2. Direct `Eimg_Layer_SubSample` children, in tree order, when `RRDNamesList` yielded none.
+/// 2. Per band whose `RRDNamesList` yielded none: direct `Eimg_Layer_SubSample` children, stably
+///    sorted by decreasing width.
 #[allow(clippy::too_many_arguments)]
 fn discover_hfa_overviews(
     file: &Arc<RawBackend>,
@@ -1352,19 +1426,22 @@ fn discover_hfa_overviews(
         per_band.push(band_ovrs);
     }
 
-    // Step 2: Direct `Eimg_Layer_SubSample` children when RRDNamesList produced none.
-    if per_band.iter().all(Vec::is_empty) {
-        for (bi, children) in layer_children.iter().enumerate() {
-            for sub in children.iter().filter(|c| c.kind == "Eimg_Layer_SubSample") {
-                let sub_children = file.children(sub)?;
-                if let Ok(mut layer) = parse_band_layer(file, sub, &sub_children, base_path, ige_cache, inputs) {
-                    if layer.nodata.is_none() {
-                        layer.nodata = base_layers[bi].nodata;
-                    }
-                    per_band[bi].push(layer);
+    // Step 2: Per-band direct `Eimg_Layer_SubSample` children when that band's RRDNamesList
+    // produced none, stably sorted by decreasing width (GDAL 3.13.3 `hfaband.cpp`).
+    for (bi, children) in layer_children.iter().enumerate() {
+        if !per_band[bi].is_empty() {
+            continue;
+        }
+        for sub in children.iter().filter(|c| c.kind == "Eimg_Layer_SubSample") {
+            let sub_children = file.children(sub)?;
+            if let Ok(mut layer) = parse_band_layer(file, sub, &sub_children, base_path, ige_cache, inputs) {
+                if layer.nodata.is_none() {
+                    layer.nodata = base_layers[bi].nodata;
                 }
+                per_band[bi].push(layer);
             }
         }
+        per_band[bi].sort_by_key(|a| std::cmp::Reverse(a.cols));
     }
 
     Ok(assemble_overview_levels(per_band, data_type, complex))
@@ -1471,7 +1548,7 @@ fn discover_aux_overviews(
         aux_layer_children.push(aux_file.children(l)?);
     }
     let mut aux_inputs = Vec::new();
-    let levels = discover_hfa_overviews(
+    let mut levels = discover_hfa_overviews(
         &aux_file,
         &aux_root,
         &aux_layer_children,
@@ -1483,6 +1560,44 @@ fn discover_aux_overviews(
         ige_cache,
         &mut aux_inputs,
     )?;
+    // When the AUX has no named or direct overviews, GDAL 3.13.3 (`hfaband.cpp`) probes the
+    // sibling `.rrd` and searches under each matching layer name for direct subsamples.
+    if levels.is_empty() {
+        let rrd_path = common::sibling(img_path, "rrd");
+        if rrd_path.is_file()
+            && is_hfa(&rrd_path)
+            && let Ok(rrd_file) = RawBackend::open_file(&rrd_path)
+            && let Ok(rrd_root) = rrd_file.root_node()
+        {
+            let mut per_band: Vec<Vec<HfaBandLayer>> = Vec::with_capacity(aux_layers.len());
+            for (bi, aux_layer) in aux_layers.iter().enumerate() {
+                let mut band_ovrs = Vec::new();
+                if let Ok(Some(rrd_layer)) = rrd_file.find_by_path(&rrd_root, &aux_layer.name)
+                    && let Ok(rrd_children) = rrd_file.children(&rrd_layer)
+                {
+                    for sub in rrd_children.iter().filter(|c| c.kind == "Eimg_Layer_SubSample") {
+                        let Ok(sub_children) = rrd_file.children(sub) else { continue };
+                        if let Ok(mut layer) = parse_band_layer(&rrd_file, sub, &sub_children, Some(&rrd_path), ige_cache, &mut aux_inputs)
+                        {
+                            if layer.nodata.is_none() {
+                                layer.nodata = base_layers[bi].nodata;
+                            }
+                            band_ovrs.push(layer);
+                        }
+                    }
+                }
+                band_ovrs.sort_by_key(|a| std::cmp::Reverse(a.cols));
+                per_band.push(band_ovrs);
+            }
+            levels = assemble_overview_levels(per_band, data_type, complex);
+            if !levels.is_empty() {
+                let rrd_str = rrd_path.to_string_lossy().into_owned();
+                if !aux_inputs.contains(&rrd_str) {
+                    aux_inputs.push(rrd_str);
+                }
+            }
+        }
+    }
     if !levels.is_empty() {
         let aux_str = aux_path.to_string_lossy().into_owned();
         if !inputs.contains(&aux_str) {
@@ -1570,8 +1685,14 @@ fn attach_external_ovr(
 }
 
 /// Opens an HFA file from `file` (and optional local `base_path`), parsing headers, block indices,
-/// georeferencing, CRS, and overviews without reading any pixel blocks.
-fn open_source(file: Arc<RawBackend>, base_path: Option<&Path>, check_whole_mem: bool) -> Result<(HfaWindow, RasterDataset)> {
+/// georeferencing, CRS, and (when `discover_overviews` is true) overviews without reading any
+/// pixel blocks.
+fn open_source(
+    file: Arc<RawBackend>,
+    base_path: Option<&Path>,
+    check_whole_mem: bool,
+    discover_overviews: bool,
+) -> Result<(HfaInner, RasterDataset)> {
     let root = file.root_node()?;
     let root_children = file.children(&root)?;
     let layer_nodes: Vec<Node> = root_children.iter().filter(|n| n.kind == "Eimg_Layer").cloned().collect();
@@ -1624,32 +1745,36 @@ fn open_source(file: Arc<RawBackend>, base_path: Option<&Path>, check_whole_mem:
         base_layers.push(parsed);
     }
 
-    let sidecars_allowed = !crate::config::sidecars_disabled();
-    let mut hfa_overviews = discover_hfa_overviews(
-        &file,
-        &root,
-        &layer_children,
-        &base_layers,
-        base_path,
-        data_type,
-        complex,
-        sidecars_allowed,
-        &mut ige_cache,
-        &mut inputs,
-    )?;
-    if hfa_overviews.is_empty()
-        && sidecars_allowed
-        && let Some(p) = base_path
-    {
-        hfa_overviews = discover_aux_overviews(p, &base_layers, data_type, complex, &mut ige_cache, &mut inputs)?;
-    }
-    let overviews = if !hfa_overviews.is_empty() {
-        Overviews::Hfa(hfa_overviews)
-    } else if sidecars_allowed
-        && let Some(p) = base_path
-        && let Some(ovr) = attach_external_ovr(p, component_bands, data_type, complex, &mut inputs)?
-    {
-        Overviews::Ovr(ovr)
+    let overviews = if discover_overviews {
+        let sidecars_allowed = !crate::config::sidecars_disabled();
+        let mut hfa_overviews = discover_hfa_overviews(
+            &file,
+            &root,
+            &layer_children,
+            &base_layers,
+            base_path,
+            data_type,
+            complex,
+            sidecars_allowed,
+            &mut ige_cache,
+            &mut inputs,
+        )?;
+        if hfa_overviews.is_empty()
+            && sidecars_allowed
+            && let Some(p) = base_path
+        {
+            hfa_overviews = discover_aux_overviews(p, &base_layers, data_type, complex, &mut ige_cache, &mut inputs)?;
+        }
+        if !hfa_overviews.is_empty() {
+            Overviews::Hfa(hfa_overviews)
+        } else if sidecars_allowed
+            && let Some(p) = base_path
+            && let Some(ovr) = attach_external_ovr(p, component_bands, data_type, complex, &mut inputs)?
+        {
+            Overviews::Ovr(ovr)
+        } else {
+            Overviews::Hfa(Vec::new())
+        }
     } else {
         Overviews::Hfa(Vec::new())
     };
@@ -1689,19 +1814,8 @@ fn open_source(file: Arc<RawBackend>, base_path: Option<&Path>, check_whole_mem:
         header.set_sample_bits(bits);
     }
 
-    let window = HfaWindow {
-        inner: Arc::new(HfaInner {
-            base: base_layers,
-            data_type,
-            complex,
-            base_sample_bits,
-            block_size,
-            has_geotransform,
-            overviews,
-            inputs,
-        }),
-    };
-    Ok((window, header))
+    let inner = HfaInner { base: base_layers, data_type, complex, base_sample_bits, block_size, has_geotransform, overviews, inputs };
+    Ok((inner, header))
 }
 
 fn same_nodata(a: Option<f64>, b: Option<f64>) -> bool {
@@ -1725,29 +1839,35 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<LazyRaster>> {
     if let Err(e) = super::check_recognised(RasterDriver::HFA, path) {
         return Some(Err(e));
     }
-    Some(open_lazy_path(&p, path))
+    let result = open_lazy_path(&p, path);
+    #[cfg(feature = "gdal")]
+    let result = crate::dataset::gdal_fallback(path, result, |p| crate::gdal_backend::open_raster(p).map(LazyRaster::from));
+    Some(result)
 }
 
 fn open_lazy_path(path: &Path, raw_path: &str) -> Result<LazyRaster> {
     let file = RawBackend::open_file(path)?;
-    let (window, mut header) = open_source(file, Some(path), false)?;
+    let (mut inner, mut header) = open_source(file, Some(path), false, true)?;
     super::nodata::apply_pam(raw_path, &mut header);
-    Ok(LazyRaster::from_source(header, Box::new(window)))
+    inner.has_geotransform = header.geotransform_present.unwrap_or(false);
+    Ok(LazyRaster::from_source(header, Box::new(HfaWindow { inner: Arc::new(inner) })))
 }
 
 /// Opens an Imagine file held in memory for lazy window and internal-overview reads (native and
 /// WebAssembly).
 pub(crate) fn open_lazy_bytes(bytes: Vec<u8>) -> Result<LazyRaster> {
     let file = RawBackend::from_bytes(bytes);
-    let (window, header) = open_source(file, None, false)?;
-    Ok(LazyRaster::from_source(header, Box::new(window)))
+    let (inner, header) = open_source(file, None, false, true)?;
+    Ok(LazyRaster::from_source(header, Box::new(HfaWindow { inner: Arc::new(inner) })))
 }
 
 /// Reads an Imagine file whole: every raster layer is a band (or two component bands for complex
-/// layers).
+/// layers). Skips optional overview discovery so an unreadable RRD sidecar cannot block reading
+/// base pixels.
 pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
     let file = RawBackend::open_file(path)?;
-    let (window, mut header) = open_source(file, Some(path), true)?;
+    let (inner, mut header) = open_source(file, Some(path), true, false)?;
+    let window = HfaWindow { inner: Arc::new(inner) };
     let all: Vec<usize> = (1..=header.raster.bands).collect();
     let full = Window::full(header.raster.cols, header.raster.rows);
     header.raster.data = window.read_level(0, full, &all)?;
@@ -2008,21 +2128,33 @@ mod tests {
         let p = dir.path().join("tiled.img");
         std::fs::write(&p, &b).unwrap();
 
+        HFA_BLOCKS_READ.with(|c| c.set(0));
+        HFA_BYTES_READ.with(|c| c.set(0));
         let mut lazy = LazyRaster::open(p.to_str().unwrap()).unwrap();
         assert!(lazy.is_lazy());
         assert!(lazy.reads_by_window());
         assert_eq!(lazy.block_size(), Some((2, 2)));
+        assert_eq!(HFA_BLOCKS_READ.with(|c| c.get()), 0);
+        // Opening reads only the header and node tree, far less than the 4096-byte file.
+        let open_bytes = HFA_BYTES_READ.with(|c| c.get());
+        assert!(open_bytes > 0 && open_bytes < 1024, "open read {open_bytes} bytes");
 
         HFA_BLOCKS_READ.with(|c| c.set(0));
-        // Window (2, 2, 2, 2) touches ONLY block (1, 1) -> id = 1*4 + 1 + 1 = 6.
+        HFA_BYTES_READ.with(|c| c.set(0));
+        // Window (2, 2, 2, 2) touches ONLY block (1, 1) -> id = 1*4 + 1 + 1 = 6:
+        // 1 descriptor (14 bytes) + 1 block (4 bytes) = 18 bytes.
         let win = lazy.read_window(Window::new(2, 2, 2, 2), &Default::default()).unwrap();
         assert_eq!(HFA_BLOCKS_READ.with(|c| c.get()), 1);
+        assert_eq!(HFA_BYTES_READ.with(|c| c.get()), 18);
         assert_eq!(win.raster.data.to_f64_vec(), vec![6.0; 4]);
 
         HFA_BLOCKS_READ.with(|c| c.set(0));
-        // Window (1, 1, 2, 2) straddles 4 blocks: (0,0)=1, (1,0)=2, (0,1)=5, (1,1)=6.
+        HFA_BYTES_READ.with(|c| c.set(0));
+        // Window (1, 1, 2, 2) straddles 4 blocks: (0,0)=1, (1,0)=2, (0,1)=5, (1,1)=6:
+        // 2 descriptor rows of 2 entries (2 * 28 = 56 bytes) + 4 blocks (16 bytes) = 72 bytes.
         let win2 = lazy.read_window(Window::new(1, 1, 2, 2), &Default::default()).unwrap();
         assert_eq!(HFA_BLOCKS_READ.with(|c| c.get()), 4);
+        assert_eq!(HFA_BYTES_READ.with(|c| c.get()), 72);
         assert_eq!(win2.raster.data.to_f64_vec(), vec![1.0, 2.0, 5.0, 6.0]);
 
         // Also test in-memory lazy opening!
@@ -2031,5 +2163,19 @@ mod tests {
         assert_eq!(mem_lazy.block_size(), Some((2, 2)));
         let win_mem = mem_lazy.read_window(Window::new(1, 1, 2, 2), &Default::default()).unwrap();
         assert_eq!(win_mem.raster.data.to_f64_vec(), vec![1.0, 2.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn reduced_precision_packed_block_ignores_zero_data_offset() {
+        // When `runs == -1`, GDAL 3.13.3 (`UncompressBlock`) starts reading packed values at byte
+        // 13 even when `data_offset == 0`.
+        let mut blk = Vec::new();
+        blk.extend(10u32.to_le_bytes());
+        blk.extend((-1i32).to_le_bytes());
+        blk.extend(0u32.to_le_bytes()); // data_offset == 0
+        blk.push(8);
+        blk.extend([1u8, 2, 3, 4]);
+        let ds = read_bytes(&imagine(2, 2, 2, 2, 1, &blk)).unwrap();
+        assert_eq!(ds.raster.data.to_f64_vec(), vec![11.0, 12.0, 13.0, 14.0]);
     }
 }

@@ -19,12 +19,6 @@ pub(crate) fn finish(path: &str, driver: RasterDriver, mut raster: Raster) -> Ra
     let has_nodata = match driver {
         // Formats without a nodata value of their own (GDAL may keep one in `.aux.xml`).
         RasterDriver::PNG | RasterDriver::JPEG | RasterDriver::XYZ | RasterDriver::GPKG => false,
-        RasterDriver::HFA => {
-            if let Some(crs) = hfa_pe_string(p) {
-                raster.crs = crs;
-            }
-            std::fs::read(p).is_ok_and(|b| contains(&b, b"Eimg_NonInitializedValue\0"))
-        }
         RasterDriver::RST => rst_flag(p, &mut raster),
         // DTED's void value.
         RasterDriver::DTED => {
@@ -80,6 +74,7 @@ pub(crate) fn apply(pam: common::Pam, ds: &mut RasterDataset) {
         r.cell_size_y = gt[5].abs();
         r.x_min = gt[0];
         r.y_min = gt[3] + gt[5] * r.rows as f64;
+        ds.geotransform_present = Some(true);
     }
     if !ds.has_nodata
         && let Some(nd) = pam.nodata
@@ -95,16 +90,6 @@ pub(crate) fn apply(pam: common::Pam, ds: &mut RasterDataset) {
     for (band, color) in colors {
         ds.band_metadata[band - 1].color_interp = Some(color);
     }
-}
-
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
-}
-
-/// The CRS of the ESRI PE string GDAL stores in an Imagine file (`ProjectionX` node), which
-/// describes the CRS more completely than the projection parameters wbraster reads.
-pub(crate) fn hfa_pe_string(path: &Path) -> Option<wbraster::CrsInfo> {
-    super::hfa::read_pe_string_from_path(path)
 }
 
 /// Whether an Idrisi raster declares nodata (`flag def'n` of missing data or background), and
