@@ -477,10 +477,14 @@ fn run_inner(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_threads: Opt
     // On a thread of its own with Linux's 8 MiB stack: Windows gives its main thread 1 MiB, which
     // the debug build's deep frames (clap's parser, `terrio mcp`) can overflow.
     // Should the thread not start (its stack refused under a memory limit), the command runs here.
+    let inherited = terrio::__private::scoped_thread_limit();
     let job = Arc::new(Mutex::new(Some((args, terrio))));
     let take = move |job: &Mutex<Option<_>>| {
         let job = job.lock().unwrap().take();
-        job.map(|(args, terrio)| run_on_this_thread(args, terrio, on_threads))
+        job.map(|(args, terrio)| match inherited {
+            Some(n) => terrio::with_thread_limit(n, || run_on_this_thread(args, terrio, on_threads)),
+            None => run_on_this_thread(args, terrio, on_threads),
+        })
     };
     let on_thread = Arc::clone(&job);
     match std::thread::Builder::new().name("terrio".into()).stack_size(STACK_SIZE).spawn(move || take(&on_thread)) {
@@ -842,5 +846,39 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn outer_scoped_thread_limit_propagates_across_run_inner_worker_thread() {
+        use std::sync::Mutex;
+        use std::thread::ThreadId;
+
+        static OBSERVED: Mutex<Option<(ThreadId, Option<usize>)>> = Mutex::new(None);
+        fn observe_inherited(_: usize) -> terrio::Result<()> {
+            *OBSERVED.lock().unwrap() = Some((std::thread::current().id(), terrio::__private::scoped_thread_limit()));
+            Ok(())
+        }
+
+        let caller = std::thread::current().id();
+        let args = || vec!["terrio".into(), "--threads".into(), "4".into(), "formats".into()];
+
+        // Without an outer scope, the worker thread starts with no inherited limit.
+        *OBSERVED.lock().unwrap() = None;
+        assert_eq!(super::run_inner(args(), None, Some(observe_inherited)), 0);
+        let (worker, inherited) = OBSERVED.lock().unwrap().take().expect("hook ran");
+        assert_ne!(worker, caller);
+        assert_eq!(inherited, None);
+
+        // With an outer `with_thread_limit`, the spawned worker inherits that cap before
+        // `--threads` is applied, and the caller's scope remains intact afterwards.
+        terrio::with_thread_limit(1, || {
+            *OBSERVED.lock().unwrap() = None;
+            assert_eq!(super::run_inner(args(), None, Some(observe_inherited)), 0);
+            let (worker, inherited) = OBSERVED.lock().unwrap().take().expect("hook ran");
+            assert_ne!(worker, caller);
+            assert_eq!(inherited, Some(1));
+            assert_eq!(terrio::__private::scoped_thread_limit(), Some(1));
+        });
+        assert_eq!(terrio::__private::scoped_thread_limit(), None);
     }
 }

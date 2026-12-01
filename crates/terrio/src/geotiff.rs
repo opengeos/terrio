@@ -1442,28 +1442,21 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     place: &mut impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<usize> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let scoped = crate::par::scoped_thread_limit();
-    if scoped == Some(1) {
-        return Ok(0);
-    }
-    let threads = crate::par::pool_threads();
     if chunks.len() < 2 {
         return Ok(0);
     }
     let explicit = crate::par::explicit_thread_limit();
-    let (want, minimum, worker_limit) = match (explicit, scoped) {
-        (None, None) => (threads, 2, decode_worker_limit(threads)),
-        (explicit, scoped) => {
-            let cap = match (explicit, scoped) {
-                (Some(g), Some(s)) => g.min(s),
-                (Some(g), None) => g,
-                (None, Some(s)) => s,
-                (None, None) => unreachable!(),
-            };
+    let scoped = crate::par::scoped_thread_limit();
+    let (want, minimum, worker_limit) = match explicit.into_iter().chain(scoped).min() {
+        None => {
+            let threads = crate::par::pool_threads();
+            (threads, 2, decode_worker_limit(threads))
+        }
+        Some(cap) => {
             if cap <= 1 || codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool) {
                 return Ok(0);
             }
-            let worker_limit = explicit.map_or_else(|| decode_worker_limit(threads), |g| g - 1);
+            let worker_limit = explicit.map_or_else(|| decode_worker_limit(crate::par::pool_threads()), |g| g - 1);
             let want = (cap - 1).min(worker_limit);
             if want == 0 {
                 return Ok(0);
@@ -3072,8 +3065,21 @@ mod tests {
             use std::sync::atomic::Ordering::Relaxed;
             use wbraster::raster::RasterData;
 
-            crate::set_max_threads(4).unwrap();
             let dir = tempfile::tempdir().unwrap();
+            // A single-chunk read under a scoped limit above 1 must not start the process pool,
+            // so `set_max_threads` still succeeds afterwards.
+            let single_path = dir.path().join("single_strip.tif");
+            let single_data: Vec<u8> = (0..16 * 16).map(|i| i as u8).collect();
+            let mut single_enc = tiff::encoder::TiffEncoder::new(std::fs::File::create(&single_path).unwrap()).unwrap();
+            let mut single_img = single_enc.new_image::<tiff::encoder::colortype::Gray8>(16, 16).unwrap();
+            single_img.rows_per_strip(16).unwrap();
+            single_img.write_data(&single_data).unwrap();
+            crate::with_thread_limit(2, || {
+                let raster = crate::open_raster(single_path.to_str().unwrap()).unwrap();
+                assert!(matches!(raster.raster.data, RasterData::U8(samples) if samples == single_data));
+            });
+
+            crate::set_max_threads(4).unwrap();
             let path = dir.path().join("scoped_strips.tif");
             let (cols, rows) = (256u32, 128u32);
             let expected: Vec<u8> = (0..cols * rows).map(|i| (i % 251) as u8).collect();

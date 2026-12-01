@@ -64,6 +64,35 @@ thread_local! {
     static EXIT_CODE: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
+/// Arity of a global CLI flag (excluding `--flag=value` inline forms, which consume 0 extra
+/// tokens). Kept in one place so subcommand argument rewriters stay in sync with `Cli`.
+pub(crate) fn global_flag_arity(s: &str) -> Option<usize> {
+    match s {
+        "--json-usage" => Some(0),
+        "--threads" => Some(1),
+        _ if s.starts_with("--threads=") => Some(0),
+        _ => None,
+    }
+}
+
+/// Returns `(index, word)` pairs for UTF-8 arguments after the program name, skipping global CLI
+/// options (such as `--json-usage` and `--threads`).
+pub(crate) fn command_words(args: &[std::ffi::OsString]) -> Vec<(usize, &str)> {
+    let mut words = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        if let Some(s) = args[i].to_str() {
+            if let Some(arity) = global_flag_arity(s) {
+                i += 1 + arity;
+                continue;
+            }
+            words.push((i, s));
+        }
+        i += 1;
+    }
+    words
+}
+
 /// Parses an optional CRS argument.
 pub fn srs(s: &Option<String>) -> terrio::Result<Option<terrio::crs::SpatialRef>> {
     s.as_deref().map(terrio::crs::SpatialRef::parse).transpose()
@@ -303,5 +332,33 @@ mod tests {
         // Backtracking stays quadratic at worst.
         let long = "a".repeat(5000);
         assert!(!matches("*a*a*a*a*a*b", &long));
+    }
+
+    #[test]
+    fn global_flag_arity_matches_cli_global_options() {
+        std::thread::Builder::new()
+            .stack_size(crate::STACK_SIZE)
+            .spawn(|| {
+                let command = <crate::Cli as clap::CommandFactory>::command();
+                for arg in command.get_arguments().filter(|a| a.is_global_set()) {
+                    let arity = if arg.get_action().takes_values() { arg.get_num_args().map_or(1, |r| r.max_values()) } else { 0 };
+                    for long in arg.get_long().into_iter().chain(arg.get_all_aliases().unwrap_or_default()) {
+                        assert_eq!(super::global_flag_arity(&format!("--{long}")), Some(arity), "--{long}");
+                        if arity > 0 {
+                            assert_eq!(super::global_flag_arity(&format!("--{long}=1")), Some(0), "--{long}=1");
+                        }
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn command_words_skips_global_flags_and_preserves_indices() {
+        let args: Vec<std::ffi::OsString> =
+            ["terrio", "--json-usage", "--threads", "2", "raster", "--threads=4", "translate", "in.tif"].iter().map(Into::into).collect();
+        assert_eq!(super::command_words(&args), vec![(4, "raster"), (6, "translate"), (7, "in.tif")]);
     }
 }

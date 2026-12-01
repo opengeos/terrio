@@ -65,25 +65,7 @@ pub struct Args {
 /// Rewrites gdal_calc.py's input options (`-A path`, `--A_band n`) into terrio's (`--input
 /// A=path`, `--input-band A=n`) when the subcommand is `calc`.
 pub fn rewrite_args(args: Vec<OsString>) -> Vec<OsString> {
-    let mut i = 1;
-    let mut subcommand = None;
-    while i < args.len() {
-        let Some(s) = args[i].to_str() else {
-            i += 1;
-            continue;
-        };
-        if s == "--json-usage" || s.starts_with("--threads=") {
-            i += 1;
-            continue;
-        }
-        if s == "--threads" {
-            i += 2;
-            continue;
-        }
-        subcommand = Some(s);
-        break;
-    }
-    if subcommand != Some("calc") {
+    if !matches!(super::command_words(&args).as_slice(), [(_, "calc"), ..]) {
         return args;
     }
     let strs: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
