@@ -288,7 +288,13 @@ Every case records:
   the bytes the read needs: the compressed chunks, tiles or row groups' columns it touches, read
   from the file's own chunk tables;
 - HTTP requests and sequential rounds of requests: a request that starts after every request in
-  flight has ended waited for them, so it opens a new round;
+  flight has ended waited for them, so it opens a new round. A sample counts every request it
+  started from its timed open on, the fixture's or not (GDAL 3.13.3's Zarr asks for
+  `<dimension>/zarr.json` beside a v3 store), and none for the warm-up's file. Results from before
+  `--source s3` counted only requests for the fixture's own paths: in a quick run, GDAL 3.13.3's
+  HTTP reads of a Zarr v3 store and a GeoPackage now count 2 more requests each. The results' first
+  line records the rule, and the report warns when combined files with HTTP rows count by different
+  rules;
 - peak memory, and whether terrio's values equal GDAL's, in every sample of both tools. Time and
   peak memory are taken before this check.
 
@@ -467,6 +473,35 @@ uncached. The report compares each tool's cold time with its warm local time ove
 the cases read both ways. Cold reads need Linux, fixtures on a local file system that caches
 in the page cache (ext4 or XFS, not tmpfs or ZFS, whose own cache `mincore` does not see), and
 fixtures the user owns or can write: `mincore` reports other files' pages as cached.
+
+`--source s3`, on request, reads the HTTP source's files as `s3://perf-matrix/<file>` through each
+tool's own S3 client: terrio's `s3://` reader and GDAL's `/vsis3/`, both pointed at the harness
+server with `AWS_S3_ENDPOINT` (plain HTTP, path-style requests) and signing every request with dummy
+keys. S3 samples run without the user's AWS profile, session token, role, configuration and
+credentials files and GDAL configuration file; local and HTTP samples keep the user's environment.
+The server emulates S3: it answers the same files, latency and byte counts as `http`, and bucket
+listings (`ListObjects` v1 and v2) with the fixtures' keys and sizes (not the harness's results
+files): every file under the prefix without a delimiter, or with `delimiter=/` one level,
+subdirectories holding a file as common prefixes, in pages of `max-keys` entries (0 to 1,000)
+continued by a token or marker, the last entry of the previous page. The fixture's own prefixes are
+walked before its timed samples. A marker inside a common prefix is compared as a key rather than
+rolled up into the prefix as S3 does. A GET of the bucket with another delimiter, an
+`encoding-type`, a non-integer or negative `max-keys`, or another parameter (a sub-resource such as
+`?location`) is refused (400); a `HEAD` of the bucket finds it. The report counts request rounds for
+each source apart. The two sources differ by the tools' S3 paths: signing, URL building, how the
+file size is learned, and listings, which plain HTTP cannot answer. In a quick run both tools read
+identical values from both sources, and terrio sent the same requests over both. GDAL 3.13.3's
+`/vsis3/` sent one request fewer per file on GeoTIFF, FlatGeobuf and GeoParquet reads (2 against 3
+for a whole GeoTIFF), 1,016 against 1,028 on a Shapefile bbox read, and four more on a GeoPackage
+bbox read (71 against 67), its listings. On a Zarr v2 store it lists the store instead of probing
+for missing files: a window took 10 requests in 7 rounds against 16 in 13. On a v3 store it still
+probes each missing file, its dimensions' included, and follows each 404 with a listing of it as a
+directory: a window took 23 requests in 20 rounds against 15 in 12. As an emulation, the server does
+not verify signatures, answers a missing key with an HTML 404 rather than S3's `NoSuchKey` XML,
+gives objects no `ETag` or `Last-Modified`, and answers GDAL's probes outside the bucket
+(`/y/zarr.json`, which S3 would read as bucket `y`) from the served directory. Not measured: a real
+S3 service (MinIO or a public bucket), virtual-hosted URLs, HTTPS and credential lookup (environment
+keys only).
 
 The report ranks the worst cases, gives the geometric mean of the time ratios for each value of
 each axis (by codec, layout, access pattern and source), and lists matching-checksum cases with

@@ -40,6 +40,7 @@ SHA-256, as the fixtures of their format are read.
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import errno
 import functools
@@ -55,6 +56,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -433,7 +435,7 @@ class GeoTiff:
             gdal.UseExceptions()
 
             def open_(p):
-                return gdal.Open(p if p.startswith("/") else "/vsicurl/" + p)
+                return gdal.Open(_vsi(p))
 
             def win(ds, w):
                 return ds.ReadAsArray(*w)
@@ -656,7 +658,7 @@ class Zarr:
             gdal.UseExceptions()
 
             def open_(p):
-                return gdal.Open(p if p.startswith("/") else f'ZARR:"/vsicurl/{p}"')
+                return gdal.Open(p if p.startswith("/") else f'ZARR:"{_vsi(p)}"')
 
             def win(ds, w):
                 return ds.ReadAsArray(*w)
@@ -892,7 +894,7 @@ class GeoParquet:
             import pyogrio as po
 
             def open_(p):
-                return p if p.startswith("/") else "/vsicurl/" + p
+                return _vsi(p)
 
         def read(p, **kw):
             return po.read_arrow(p, **kw)
@@ -1104,7 +1106,7 @@ class FlatGeobuf:
                 return pa.table(terrio.open_stream(p, columns=columns))
         else:
             def open_(p):
-                return p if p.startswith("/") else "/vsicurl/" + p
+                return _vsi(p)
 
             def read(p, **kw):
                 return gdal_read_arrow(p, **kw)
@@ -1620,7 +1622,7 @@ class GeoPackage:
                 return pa.table(terrio.open_stream(p, **kw))
         else:
             def open_(p):
-                return p if p.startswith("/") else "/vsicurl/" + p
+                return _vsi(p)
 
             def read(p, **kw):
                 return gdal_read_arrow(p, **kw)
@@ -1947,7 +1949,7 @@ class Shapefile:
                 return pa.table(terrio.open_stream(p, columns=columns))
         else:
             def open_(p):
-                return shp(p) if p.startswith("/") else "/vsicurl/" + shp(p)
+                return _vsi(shp(p))
 
             def read(p, **kw):
                 return gdal_read_arrow(p, **kw)
@@ -2076,7 +2078,7 @@ class GeoJson:
                 return pa.table(terrio.open_stream(p, columns=columns))
         else:
             def open_(p):
-                return p if p.startswith("/") else "/vsicurl/" + p
+                return _vsi(p)
 
             def read(p, **kw):
                 return gdal_read_arrow(p, **cls.OPEN, **kw)
@@ -4143,6 +4145,173 @@ def _settled_log() -> list[tuple[float, float, int, str]]:
         return list(_log)
 
 
+# `--source s3` reads `s3://BUCKET/<file>` through each tool's S3 client, signed with dummy keys,
+# from the same server: path-style requests for `/BUCKET/<file>` answer `<file>`.
+BUCKET = "perf-matrix"
+# Plain HTTP, path-style, dummy keys: never the user's credentials. `run` gives it to S3 samples
+# only, with the server as the endpoint, and drops the user's other AWS settings there, which could
+# add a session token or a profile; local and HTTP samples keep the user's environment.
+S3_ENV = {"AWS_HTTPS": "NO", "AWS_VIRTUAL_HOSTING": "FALSE", "AWS_REGION": "us-east-1",
+          "AWS_ACCESS_KEY_ID": "perf-matrix", "AWS_SECRET_ACCESS_KEY": "perf-matrix",
+          # no configuration or credentials file of the user's, wherever it is
+          "AWS_CONFIG_FILE": os.devnull, "AWS_SHARED_CREDENTIALS_FILE": os.devnull, "CPL_AWS_CREDENTIALS_FILE": os.devnull,
+          # nor a GDAL configuration file of the user's that could set AWS options
+          "GDAL_CONFIG_FILE": os.devnull}
+_AWS_USER = ("AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_NO_SIGN_REQUEST", "AWS_DEFAULT_REGION",
+             "AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+             "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_REQUEST_PAYER")
+
+
+def _vsi(p: str) -> str:
+    """GDAL's path for a fixture: a local path as it is, else through `/vsis3/` or `/vsicurl/`.
+
+    Args:
+        p: A local path, an `s3://` URL or an HTTP URL.
+
+    Returns:
+        The path GDAL opens.
+    """
+    if p.startswith("/"):
+        return p
+    return "/vsis3/" + p.removeprefix("s3://") if p.startswith("s3://") else "/vsicurl/" + p
+
+
+def _harness_output(name: str) -> bool:
+    """Whether a file in the fixture directory is the harness's own: a results file or writes.
+
+    Args:
+        name: The file's name.
+
+    Returns:
+        True for `results-*.jsonl` and `.writes-*`, which listings leave out.
+    """
+    return name.startswith(".writes-") or name.startswith("results-") and name.endswith(".jsonl")
+
+
+@functools.lru_cache(maxsize=256)
+def _bucket_entries(root: str, prefix: str, delimiter: str) -> tuple[tuple[str, int | None], ...]:
+    """The sorted `(key, size)` entries a listing of `prefix` pages through (None for a common prefix).
+
+    Cached: the fixtures do not change during a run, so a listing's later pages are slices of
+    one walk instead of walks of their own inside timed requests. `root` is in the key, so each
+    served directory has its own entries.
+
+    Args:
+        root: The served directory, absolute.
+        prefix: The listing's key prefix.
+        delimiter: Empty, or `/` for one level.
+
+    Returns:
+        The entries, sorted by key.
+    """
+    top = os.path.normpath(os.path.join(root, os.path.dirname(prefix)))
+
+    def key(path):
+        return os.path.relpath(path, root).replace(os.sep, "/")
+
+    def scan(d, top_level, ancestors=frozenset()):
+        """`(key, size)` below `d` (None for a common prefix): at the top, what the prefix names.
+
+        A link back to a directory being listed (an ancestor) is not followed; two names of one
+        directory both list it, as both serve it.
+        """
+        try:
+            st = os.stat(d)
+            if (st.st_dev, st.st_ino) in ancestors:
+                return
+            ancestors = ancestors | {(st.st_dev, st.st_ino)}
+            listing = list(os.scandir(d))
+        except OSError:
+            return
+        for e in listing:
+            k = key(e.path)
+            if top_level and not k.startswith(prefix) or _harness_output(e.name):
+                continue
+            try:
+                if not e.is_dir():
+                    yield k, e.stat().st_size
+                elif top_level and delimiter == "/":
+                    if next(scan(e.path, False, ancestors), None):  # S3 has no empty prefixes
+                        yield k + "/", None
+                else:
+                    yield from scan(e.path, False, ancestors)
+            except OSError:  # a dangling link
+                continue
+
+    if prefix.startswith("/") or ".." in prefix.split("/"):  # nothing out of the bucket, and no scan
+        return ()
+    return tuple(sorted(scan(top, True)))
+
+
+def _listing(root: str, query: dict[str, list[str]]) -> bytes:
+    """An S3 ListObjects answer (v1 or v2) for the files under `root`, as the bucket's keys.
+
+    Keys start with `prefix`. Without a delimiter every file below is a key; with `delimiter=/`,
+    a subdirectory is one common prefix. Pages hold `max-keys` entries (0 to 1,000, 1,000 by
+    default) after `continuation-token`, `start-after` or `marker`, the last entry of the previous
+    page: a marker inside a common prefix is compared as a key, not rolled up into the prefix as
+    S3 does. Paths are not resolved, as `translate_path` serves them: a store that is a symbolic
+    link lists as a directory of the bucket, a link loop is listed once, and a dangling link not at
+    all. A query parameter that is not a listing's is refused, as a sub-resource (`?location`).
+
+    Args:
+        root: The served directory.
+        query: The request's parsed query.
+
+    Returns:
+        The `ListBucketResult` XML.
+
+    Raises:
+        ValueError: For a `max-keys` that is not a non-negative integer, a delimiter other than
+            `/`, an `encoding-type` (keys are sent as they are), or another query parameter.
+    """
+    from xml.sax.saxutils import escape
+
+    q = {k: v[0] for k, v in query.items()}
+    if unknown := set(q) - {"prefix", "delimiter", "list-type", "max-keys", "continuation-token", "start-after", "marker", "fetch-owner", "encoding-type"}:
+        raise ValueError(f"{', '.join(sorted(unknown))}: not a listing")
+    prefix, delimiter, v2 = q.get("prefix", ""), q.get("delimiter", ""), q.get("list-type") == "2"
+    after = q.get("continuation-token") or q.get("start-after") or q.get("marker") or ""
+    limit = min(1000, int(q.get("max-keys", 1000)))
+    if limit < 0:
+        raise ValueError(f"max-keys {limit}: must not be negative")
+    if delimiter not in ("", "/"):
+        raise ValueError(f"delimiter {delimiter!r}: only '/' is supported")
+    if "encoding-type" in q:
+        raise ValueError("encoding-type is not supported")
+    entries = _bucket_entries(os.path.abspath(root), prefix, delimiter)
+    rest = entries[bisect.bisect_right(entries, after, key=lambda x: x[0]):]
+    page = rest[:limit]
+    more = limit > 0 and len(rest) > len(page)  # S3 answers max-keys=0 with an empty, final page
+    contents = "".join(f"<Contents><Key>{escape(k)}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified>"
+                       f'<ETag>"0"</ETag><Size>{n}</Size><StorageClass>STANDARD</StorageClass></Contents>' for k, n in page if n is not None)
+    prefixes = "".join(f"<CommonPrefixes><Prefix>{escape(k)}</Prefix></CommonPrefixes>" for k, n in page if n is None)
+    nxt = f"<{'NextContinuationToken' if v2 else 'NextMarker'}>{escape(page[-1][0])}</{'NextContinuationToken' if v2 else 'NextMarker'}>" if more and page else ""
+    return ('<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            f"<Name>{BUCKET}</Name><Prefix>{escape(prefix)}</Prefix><KeyCount>{len(page)}</KeyCount><MaxKeys>{limit}</MaxKeys>"
+            f"<Delimiter>{escape(delimiter)}</Delimiter><IsTruncated>{str(more).lower()}</IsTruncated>{nxt}"
+            f"{contents}{prefixes}</ListBucketResult>").encode()
+
+
+def _sample_requests(log: list[tuple[float, float, int, str]], t0: float) -> list[tuple[float, float, int, str]]:
+    """The requests a sample started from its timed open on.
+
+    Every one counts, wherever it points: probes outside the fixture's path (GDAL 3.13.3's Zarr
+    asks for `<dimension>/zarr.json` beside a v3 store), bucket listings, and any after the read
+    (a close). The warm-up's requests end before `t0`, and none to a `_warmup` path or prefix
+    counts. `perf_counter` is one monotonic clock for every process (`CLOCK_MONOTONIC` on Linux),
+    so the worker's times order with the server's request starts.
+
+    Args:
+        log: The server's log since the sample began: `(start, end, bytes, path)`.
+        t0: When the worker started its timed open.
+
+    Returns:
+        The requests that started at or after `t0`, but the warm-up file's.
+    """
+    return [x for x in log if x[0] >= t0 and "_warmup" not in x[3]]
+
+
 class _Handler(SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     latency = 0.02
@@ -4169,7 +4338,22 @@ class _Handler(SimpleHTTPRequestHandler):
             _busy += 1
         try:
             time.sleep(self.latency)
-            path = self.translate_path(self.path)
+            url = urllib.parse.urlsplit(self.path)
+            if url.path.rstrip("/") == f"/{BUCKET}":  # the bucket: a HEAD finds it, a GET lists it
+                try:
+                    body = b"" if head else _listing(self.directory, urllib.parse.parse_qs(url.query, keep_blank_values=True))
+                except ValueError as exc:
+                    self.send_error(400, str(exc))
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if not head:
+                    self.wfile.write(body)
+                    sent = len(body)
+                return
+            path = self.translate_path(self.path.removeprefix("/" + BUCKET) if self.path.startswith(f"/{BUCKET}/") else self.path)
             if not os.path.isfile(path):
                 self.send_error(404)
                 return
@@ -4478,6 +4662,7 @@ def worker(spec: dict) -> dict:
         "read_s": t2 - t1,
         "open_bytes": r1 - r0,
         "read_bytes": r2 - r1,
+        "t0": t0,  # the runner counts the HTTP requests from here, and drops it
         "rss_mb": rss,
         "sum": sum(s[0] for s in sums),
         "n": sum(s[1] for s in sums),
@@ -4565,6 +4750,8 @@ def run(args: argparse.Namespace) -> None:
             GDAL_HTTP_MERGE_CONSECUTIVE_RANGES="YES",
             GDAL_CACHEMAX="512",
         )
+        # An S3 sample's environment: the server as the endpoint, none of the user's AWS settings.
+        s3_env = {**S3_ENV, "AWS_S3_ENDPOINT": f"127.0.0.1:{server.server_address[1]}"}
         names = [f for f in fmt.FIXTURES if not args.only or any(o in f for o in args.only)]
         if not names:
             sys.exit("no fixtures match --only")
@@ -4599,6 +4786,7 @@ def run(args: argparse.Namespace) -> None:
             sys.exit(f"{results} exists: choose another --out")
         cleanup.callback(out_file.close)
         head["machine"]["threads"] = args.threads
+        head["machine"]["requests"] = "from_open"  # a sample's HTTP requests from its timed open on
         out_file.write(json.dumps(head) + "\n")
         rows = []
         for case_index, (name, access, source) in enumerate(itertools.product(names, args.access or accesses(fmt), sources)):
@@ -4616,7 +4804,10 @@ def run(args: argparse.Namespace) -> None:
                 continue
             if meta is None:
                 continue
-            src = base + path.name if source == "http" else str(path)
+            src = {"http": base + path.name, "s3": f"s3://{BUCKET}/{path.name}"}.get(source, str(path))
+            if source == "s3":  # the fixture's listings, walked before the timed samples (a store's)
+                for prefix, delimiter in itertools.product((path.name, path.name + "/"), ("", "/")):
+                    _bucket_entries(os.path.abspath(data), prefix, delimiter)
             if source != "cold" and "cold" in sources:  # a warm read after a cold one, or first: cache it
                 rewarm(path)
             row = {"format": args.format, "fixture": name, "access": label, "source": source, "need_bytes": meta["need_bytes"], **fmt.axes(name)}
@@ -4631,7 +4822,8 @@ def run(args: argparse.Namespace) -> None:
                             _log.clear()
                         spec = {"format": args.format, "tool": tool, "src": src, "access": access, "meta": meta, "cold": source == "cold"}
                         cmd = [sys.executable, __file__, "_worker", json.dumps(spec)]
-                        p = subprocess.run(cmd, env=envs[tool], capture_output=True, text=True, timeout=args.timeout)
+                        tool_env = envs[tool] if source != "s3" else {k: v for k, v in envs[tool].items() if k not in _AWS_USER} | s3_env
+                        p = subprocess.run(cmd, env=tool_env, capture_output=True, text=True, timeout=args.timeout)
                         if p.returncode:
                             err = p.stderr.strip().splitlines()
                             row[f"{tool}_error"] = err[-1][:300] if err else f"exit {p.returncode}"
@@ -4646,8 +4838,8 @@ def run(args: argparse.Namespace) -> None:
                             row[f"{tool}_error"] = "not cold: the read took no bytes from a block device"
                             continue
                         # this case's requests, not the warm-up's
-                        log = [x for x in _settled_log() if x[3].split("?")[0].startswith("/" + path.name)]
-                        if source == "http":
+                        log = _sample_requests(_settled_log(), r.pop("t0", -math.inf))
+                        if source in ("http", "s3"):
                             r["requests"], r["rounds"] = len(log), rounds(log)
                             r["read_bytes"], r["open_bytes"] = sum(x[2] for x in log), 0  # transferred, open included
                     except subprocess.TimeoutExpired:
@@ -4896,6 +5088,10 @@ def report(rows: list[dict]) -> str:
         lines.append(f"machine: {h['cpu']}, {h['cpus']} CPUs (quota {h['cpu_quota']}), {h['mem_gb']} GB, {h['os']}, AC {h['on_ac']}, load {h['load']:.1f}, {h['versions']}")
     if len({(h["cpu"], h["cpus"], h["cpu_quota"], h["mem_gb"]) for h in heads}) > 1:
         lines.append("WARNING: these results come from different machines: compare ratios within one machine only")
+    # Only files with remote rows count requests; none: the fixture's path only, before the S3 source
+    remote_runs = {run_of[id(r)] for r in rows if r.get("source") in ("http", "s3")}
+    if len({h.get("requests") for i, h in enumerate(heads, 1) if i in remote_runs}) > 1:
+        lines.append("WARNING: these results count HTTP requests by different rules: compare request counts within one rule only")
     pools = {h.get("threads") for h in heads}
     if len(pools) > 1:
         lines.append(f"WARNING: these results mix --threads {sorted(pools, key=str)}: the thread scaling is left out")
@@ -4947,12 +5143,15 @@ def report(rows: list[dict]) -> str:
         lines.append("\n## Thread scaling (time with 1 reading thread / time with N; geometric means, cases in brackets)\n")
         lines += scaling
     lines += _cold_section(ok, run_of)
-    http = [r for r in ok if r["source"] == "http"]
-    more_rounds = [r for r in http if r["terrio"]["rounds"] > r["gdal"]["rounds"]]
     more_bytes = [r for r in ok if _bytes(r["terrio"]) > 1.25 * _bytes(r["gdal"]) + 65536]
     over_need = [r for r in ok if _bytes(r["terrio"]) > 1.5 * r["need_bytes"] + 262144]
-    lines.append(f"\n## I/O\n\nmore request rounds than GDAL: {len(more_rounds)}/{len(http)}")
-    lines += ["  " + fmt_row(r) for r in more_rounds]
+    lines.append("\n## I/O\n")
+    for source in ("http", "s3"):  # each source's own: S3 adds listings and drops size requests
+        remote = [r for r in ok if r["source"] == source]
+        if remote:
+            more_rounds = [r for r in remote if r["terrio"]["rounds"] > r["gdal"]["rounds"]]
+            lines.append(f"more request rounds than GDAL ({source}): {len(more_rounds)}/{len(remote)}")
+            lines += ["  " + fmt_row(r) for r in more_rounds]
     lines.append(f"more bytes than GDAL (>1.25x + 64 KiB): {len(more_bytes)}/{len(ok)}")
     lines += ["  " + fmt_row(r) for r in more_bytes]
     lines.append(f"more than 1.5x the bytes needed (+ 256 KiB): {len(over_need)}/{len(ok)}")
@@ -4984,8 +5183,8 @@ def main() -> None:
     r = sub.choices["run"]
     r.add_argument("--only", nargs="*", help="fixture name substrings")
     r.add_argument("--access", nargs="*", help="access patterns (default: all of the format's)")
-    r.add_argument("--source", nargs="*", choices=["local", "http", "cold"],
-                   help="local (from the page cache after the first read), http, or cold: the local file dropped from the page cache before each sample (Linux)")
+    r.add_argument("--source", nargs="*", choices=["local", "http", "cold", "s3"],
+                   help="local (from the page cache after the first read), http, cold: the local file dropped from the page cache before each sample (Linux), or s3: the HTTP source as an S3 bucket")
     r.add_argument("--threads", type=int, default=4, help="RAYON_NUM_THREADS and GDAL_NUM_THREADS, for every access (GDAL's second configuration takes ALL_CPUS)")
     r.add_argument("--latency-ms", type=float, default=20, help="simulated round-trip time of the HTTP source")
     r.add_argument("--samples", type=int, default=3, help="samples per tool, in alternating order; the median")
@@ -5013,7 +5212,7 @@ def main() -> None:
         return
     if a.cmd == "run" and a.access and (bad := set(a.access) - set(accesses(FORMATS[a.format]))):
         p.error(f"--access {' '.join(sorted(bad))}: {a.format} reads are {' '.join(accesses(FORMATS[a.format]))}")
-    sources = getattr(FORMATS[a.format], "SOURCES", ["local", "http", "cold"])  # cold on request only
+    sources = getattr(FORMATS[a.format], "SOURCES", ["local", "http", "cold", "s3"])  # cold and s3 on request only
     if a.cmd == "run" and a.source and (bad := set(a.source) - set(sources)):
         p.error(f"--source {' '.join(sorted(bad))}: {a.format} runs from {' '.join(sources)}")
     # absolute: the readers take a relative path as a URL
