@@ -1662,6 +1662,8 @@ pub(crate) fn filled_bands(data_type: DataType, n: usize, nodata: &[Option<f64>]
 }
 
 /// Fills each band with its exact native sentinel when one is available.
+/// `native(k)` and `nodata[k]` come from the same nodata tag, so the native value only refines
+/// the float one; a native value the type cannot hold falls back to the float cast.
 fn filled_bands_with_native(
     data_type: DataType,
     n: usize,
@@ -2038,7 +2040,7 @@ mod tests {
         assert_eq!(r.read_band_mask(1, Window::full(2, 2), None).unwrap(), masks);
     }
 
-    /// GDAL 3.10.3 compares TIFF Int64/UInt64 nodata before rounding to double.
+    /// GDAL 3.10.3 and 3.12.1 compare TIFF Int64/UInt64 nodata before rounding to double.
     #[test]
     fn native_integer_nodata_masks_distinguish_adjacent_values() {
         use std::io::Cursor;

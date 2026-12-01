@@ -1,4 +1,4 @@
-"""Exact TIFF integer nodata masks, compared with GDAL 3.10.3."""
+"""Exact TIFF integer nodata masks, compared with GDAL 3.10.3 and 3.12.1."""
 
 import numpy as np
 import pytest
