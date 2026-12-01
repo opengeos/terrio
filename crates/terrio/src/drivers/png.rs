@@ -28,32 +28,43 @@ fn png_err(path: Option<&Path>, e: impl std::fmt::Display) -> Error {
     }
 }
 
-/// Backing store for a lazy PNG reader: a local path or shared in-memory bytes.
+/// Shared owned byte buffer recoverable without copying via [`Arc::try_unwrap`] on eager fallback.
+#[derive(Clone)]
+struct SharedBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+/// Backing store for a lazy PNG reader: an open file handle bound at open time (plus the
+/// caller-supplied path for reporting) or shared in-memory bytes.
 #[derive(Clone)]
 enum ByteSource {
-    File(PathBuf),
-    Bytes(Arc<[u8]>),
+    File { cursor: crate::geotiff::FileCursor, path: PathBuf },
+    Bytes(SharedBytes),
 }
 
 impl ByteSource {
     fn open(&self) -> std::io::Result<BufferedInput> {
         match self {
-            Self::File(p) => Ok(BufferedInput::File(BufReader::new(std::fs::File::open(p)?))),
-            Self::Bytes(b) => Ok(BufferedInput::Bytes(Cursor::new(Arc::clone(b)))),
+            Self::File { cursor, .. } => Ok(BufferedInput::File(BufReader::new(cursor.clone()))),
+            Self::Bytes(b) => Ok(BufferedInput::Bytes(Cursor::new(b.clone()))),
         }
     }
 
     fn path(&self) -> Option<&Path> {
         match self {
-            Self::File(p) => Some(p.as_path()),
+            Self::File { path, .. } => Some(path.as_path()),
             Self::Bytes(_) => None,
         }
     }
 }
 
 enum BufferedInput {
-    File(BufReader<std::fs::File>),
-    Bytes(Cursor<Arc<[u8]>>),
+    File(BufReader<crate::geotiff::FileCursor>),
+    Bytes(Cursor<SharedBytes>),
 }
 
 impl Read for BufferedInput {
@@ -209,7 +220,7 @@ impl PngWindow {
             line_size,
             referenced: meta.gt.is_some(),
             has_color_table: !ds.color_table.is_empty(),
-            // Opened on first pixel read so metadata-only opens keep no file descriptor or inflate buffer.
+            // Opened on first pixel read so metadata-only opens keep no inflate buffer or row buffer.
             stream: Mutex::new(None),
         };
         Ok(Some((window, ds)))
@@ -244,7 +255,7 @@ impl crate::cog::WindowSource for PngWindow {
 
     fn input_paths(&self) -> Result<Vec<String>> {
         Ok(match &self.source {
-            ByteSource::File(p) => vec![p.to_string_lossy().into_owned()],
+            ByteSource::File { path, .. } => vec![path.to_string_lossy().into_owned()],
             ByteSource::Bytes(_) => Vec::new(),
         })
     }
@@ -338,7 +349,7 @@ impl crate::cog::WindowSource for PngWindow {
             *slot = None;
             return Err(e);
         }
-        // Release the file descriptor and inflate buffer once the final row has been decoded,
+        // Release the inflate buffer and scanline buffer once the final row has been decoded,
         // unless the caller may re-read that last row horizontally.
         if slot.as_ref().is_some_and(|s| s.next_row >= self.rows && window.x + window.width >= self.cols) {
             *slot = None;
@@ -356,15 +367,17 @@ pub(crate) fn is_png_bytes(bytes: &[u8]) -> bool {
 /// a local PNG or when the PNG is interlaced (left to the eager reader).
 pub(crate) fn open_lazy_png(path: &str) -> Option<Result<crate::LazyRaster>> {
     let crate::vfs::Location::Local(p) = crate::vfs::Location::parse(path) else { return None };
+    let mut file = std::fs::File::open(&p).ok()?;
     let mut head = [0u8; 8];
-    let n = std::fs::File::open(&p).ok()?.read(&mut head).ok()?;
+    let n = file.read(&mut head).ok()?;
     if !is_png_bytes(&head[..n]) {
         return None;
     }
     if let Err(e) = super::check_recognised(RasterDriver::PNG, path) {
         return Some(Err(e));
     }
-    match PngWindow::open(ByteSource::File(p)) {
+    let cursor = crate::geotiff::FileCursor::new(file);
+    match PngWindow::open(ByteSource::File { cursor, path: p }) {
         Ok(Some((reader, mut ds))) => {
             super::nodata::apply_pam(path, &mut ds);
             Some(Ok(crate::LazyRaster::from_source(ds, Box::new(reader))))
@@ -375,12 +388,12 @@ pub(crate) fn open_lazy_png(path: &str) -> Option<Result<crate::LazyRaster>> {
 }
 
 /// Opens an in-memory non-interlaced PNG for row-by-row lazy reading. Returns `Ok(Err(bytes))` for
-/// interlaced PNGs (left to the eager reader), giving the buffer back without copying.
+/// interlaced PNGs (left to the eager reader), giving the original buffer back without copying.
 pub(crate) fn open_lazy_png_bytes(bytes: Vec<u8>) -> Result<std::result::Result<crate::LazyRaster, Vec<u8>>> {
-    let arc: Arc<[u8]> = Arc::from(bytes);
-    match PngWindow::open(ByteSource::Bytes(Arc::clone(&arc)))? {
+    let shared = Arc::new(bytes);
+    match PngWindow::open(ByteSource::Bytes(SharedBytes(Arc::clone(&shared))))? {
         Some((reader, ds)) => Ok(Ok(crate::LazyRaster::from_source(ds, Box::new(reader)))),
-        None => Ok(Err(arc.to_vec())),
+        None => Ok(Err(Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone()))),
     }
 }
 
@@ -486,15 +499,17 @@ pub(crate) fn is_jpeg_bytes(bytes: &[u8]) -> bool {
 /// overviews. Returns `None` when `path` is not a local JPEG or uses an unsupported coding mode.
 pub(crate) fn open_lazy_jpeg(path: &str) -> Option<Result<crate::LazyRaster>> {
     let crate::vfs::Location::Local(p) = crate::vfs::Location::parse(path) else { return None };
+    let mut file = std::fs::File::open(&p).ok()?;
     let mut head = [0u8; 2];
-    let n = std::fs::File::open(&p).ok()?.read(&mut head).ok()?;
+    let n = file.read(&mut head).ok()?;
     if !is_jpeg_bytes(&head[..n]) {
         return None;
     }
     if let Err(e) = super::check_recognised(RasterDriver::JPEG, path) {
         return Some(Err(e));
     }
-    match JpegWindow::open(crate::jpeg::JpegSource::File(p.clone()), Some(&p)) {
+    let cursor = crate::geotiff::FileCursor::new(file);
+    match JpegWindow::open(crate::jpeg::JpegSource::File(cursor), Some(&p)) {
         Ok(Some((reader, mut ds))) => {
             super::nodata::apply_pam(path, &mut ds);
             Some(Ok(crate::LazyRaster::from_source(ds, Box::new(reader))))
@@ -505,12 +520,13 @@ pub(crate) fn open_lazy_jpeg(path: &str) -> Option<Result<crate::LazyRaster>> {
 }
 
 /// Opens an in-memory baseline or progressive JPEG for row-by-row lazy reading and DCT-scaled
-/// overviews. Returns `Ok(Err(bytes))` for unsupported coding modes (left to the eager reader).
+/// overviews. Returns `Ok(Err(bytes))` for unsupported coding modes (left to the eager reader),
+/// giving the original buffer back without copying.
 pub(crate) fn open_lazy_jpeg_bytes(bytes: Vec<u8>) -> Result<std::result::Result<crate::LazyRaster, Vec<u8>>> {
-    let arc: Arc<[u8]> = Arc::from(bytes);
-    match JpegWindow::open(crate::jpeg::JpegSource::Bytes(Arc::clone(&arc)), None)? {
+    let shared = Arc::new(bytes);
+    match JpegWindow::open(crate::jpeg::JpegSource::Bytes(Arc::clone(&shared)), None)? {
         Some((reader, ds)) => Ok(Ok(crate::LazyRaster::from_source(ds, Box::new(reader)))),
-        None => Ok(Err(arc.to_vec())),
+        None => Ok(Err(Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone()))),
     }
 }
 
@@ -1411,5 +1427,106 @@ mod tests {
             assert!(!lazy_mem.is_lazy(), "{name}: in-memory 4-component JPEG should stay eager");
             assert_eq!(lazy_mem.read().unwrap().raster.data.to_f64_vec(), eager.raster.data.to_f64_vec(), "{name} mem");
         }
+    }
+
+    /// When in-memory lazy probes decline (Adam7 PNG or 4-component CMYK JPEG), they return the
+    /// caller's original `Vec<u8>` buffer without copying.
+    #[test]
+    fn in_memory_lazy_fallback_returns_original_buffer_without_copying() {
+        use std::io::Write;
+        fn chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
+            out.extend((data.len() as u32).to_be_bytes());
+            out.extend(kind);
+            out.extend(data);
+            let mut crc = 0xffff_ffffu32;
+            for &b in kind.iter().chain(data.iter()) {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+                }
+            }
+            out.extend((!crc).to_be_bytes());
+        }
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&[0, 1]).unwrap();
+        let compressed = z.finish().unwrap();
+        let mut adam7 = PNG_MAGIC.to_vec();
+        chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 1], &mut adam7);
+        chunk(b"IDAT", &compressed, &mut adam7);
+        chunk(b"IEND", &[], &mut adam7);
+        let png_ptr = adam7.as_ptr();
+        let returned_png = match open_lazy_png_bytes(adam7).unwrap() {
+            Ok(_) => panic!("Adam7 PNG should decline lazy open"),
+            Err(buf) => buf,
+        };
+        assert_eq!(returned_png.as_ptr(), png_ptr, "Adam7 fallback must return the original Vec without copying");
+
+        let mut cmyk_jpg = Vec::new();
+        let enc = jpeg_encoder::Encoder::new(&mut cmyk_jpg, 85);
+        enc.encode(&[10u8, 20, 30, 40].repeat(64), 8, 8, jpeg_encoder::ColorType::Cmyk).unwrap();
+        let jpg_ptr = cmyk_jpg.as_ptr();
+        let returned_jpg = match open_lazy_jpeg_bytes(cmyk_jpg).unwrap() {
+            Ok(_) => panic!("4-component CMYK JPEG should decline lazy open"),
+            Err(buf) => buf,
+        };
+        assert_eq!(returned_jpg.as_ptr(), jpg_ptr, "CMYK JPEG fallback must return the original Vec without copying");
+    }
+
+    /// Deferred PNG and JPEG reads (including PNG reopens on backward seeks and JPEG overview
+    /// switches) stay bound to the file opened at `LazyRaster::open` time even if the path is
+    /// later replaced on disk.
+    #[cfg(unix)]
+    #[test]
+    fn deferred_png_and_jpeg_reads_stay_bound_to_opened_file_after_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (300usize, 300usize);
+
+        // PNG: original filled with 25, replacement filled with 210.
+        let png_path = dir.path().join("img.png");
+        let png_repl = dir.path().join("repl.png");
+        let write_gray_png = |path: &Path, val: u8| {
+            let file = std::fs::File::create(path).unwrap();
+            let mut enc = png::Encoder::new(file, cols as u32, rows as u32);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&vec![val; cols * rows]).unwrap();
+        };
+        write_gray_png(&png_path, 25);
+        write_gray_png(&png_repl, 210);
+        let mut png_lazy = crate::LazyRaster::open(png_path.to_str().unwrap()).unwrap();
+        assert!(png_lazy.is_lazy());
+        std::fs::rename(&png_repl, &png_path).unwrap();
+
+        let w1 = png_lazy.read_window(crate::Window::new(0, 100, 16, 16), &crate::WindowOptions::default()).unwrap();
+        let w2 = png_lazy.read_window(crate::Window::new(0, 0, 16, 16), &crate::WindowOptions::default()).unwrap();
+        assert!(w1.raster.data.to_f64_vec().iter().all(|&v| v == 25.0));
+        assert!(w2.raster.data.to_f64_vec().iter().all(|&v| v == 25.0));
+        let mut png_new = crate::LazyRaster::open(png_path.to_str().unwrap()).unwrap();
+        let w_new = png_new.read_window(crate::Window::new(0, 0, 16, 16), &crate::WindowOptions::default()).unwrap();
+        assert!(w_new.raster.data.to_f64_vec().iter().all(|&v| v == 210.0));
+
+        // JPEG (300x300 -> overview 0 at 150x150): original filled with 30, replacement with 220.
+        let jpg_path = dir.path().join("img.jpg");
+        let jpg_repl = dir.path().join("repl.jpg");
+        let write_gray_jpg = |path: &Path, val: u8| {
+            let enc = jpeg_encoder::Encoder::new_file(path, 95).unwrap();
+            enc.encode(&vec![val; cols * rows], cols as u16, rows as u16, jpeg_encoder::ColorType::Luma).unwrap();
+        };
+        write_gray_jpg(&jpg_path, 30);
+        write_gray_jpg(&jpg_repl, 220);
+        let mut jpg_lazy = crate::LazyRaster::open(jpg_path.to_str().unwrap()).unwrap();
+        assert!(jpg_lazy.is_lazy());
+        assert_eq!(jpg_lazy.overviews(), vec![(150, 150)]);
+        std::fs::rename(&jpg_repl, &jpg_path).unwrap();
+
+        let full = jpg_lazy.read_window(crate::Window::new(0, 0, 16, 16), &crate::WindowOptions::default()).unwrap();
+        let ovr =
+            jpg_lazy.read_window(crate::Window::new(0, 0, 16, 16), &crate::WindowOptions { bands: vec![], overview: Some(0) }).unwrap();
+        assert!(full.raster.data.to_f64_vec().iter().all(|&v| (v - 30.0).abs() <= 2.0));
+        assert!(ovr.raster.data.to_f64_vec().iter().all(|&v| (v - 30.0).abs() <= 2.0));
+        let mut jpg_new = crate::LazyRaster::open(jpg_path.to_str().unwrap()).unwrap();
+        let new_full = jpg_new.read_window(crate::Window::new(0, 0, 16, 16), &crate::WindowOptions::default()).unwrap();
+        assert!(new_full.raster.data.to_f64_vec().iter().all(|&v| (v - 220.0).abs() <= 2.0));
     }
 }

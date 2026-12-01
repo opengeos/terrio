@@ -686,9 +686,12 @@ impl LazyRaster {
     /// Opens a raster: a path, URL, `s3://`, `gs://` or `az://` object, or zip archive member.
     ///
     /// GeoTIFFs are read in place: only their headers are read now. So are raw-layout rasters (SRTM
-    /// tiles, EHdr, ENVI, SAGA, ERS, Idrisi and Surfer 6 grids), non-interlaced PNG, baseline and
-    /// progressive JPEG (with DCT-scaled 1/2, 1/4 and 1/8 overviews), JPEG 2000, GRIB and Zarr;
-    /// other formats are read whole.
+    /// tiles, EHdr, ENVI, SAGA, ERS, Idrisi and Surfer 6 grids), non-interlaced PNG, 1- and
+    /// 3-component 8-bit Huffman baseline, extended sequential and progressive JPEG with integer
+    /// component sampling ratios (exposing DCT-scaled 1/2, 1/4 and 1/8 overviews for each factor
+    /// where `width / factor >= 128 || height / factor >= 128`), JPEG 2000, GRIB and Zarr; other
+    /// formats — including interlaced PNG and 4-component (CMYK/YCCK), fractional-sampling,
+    /// 12-bit, lossless or arithmetic-coded JPEG — are read whole.
     ///
     /// A raster that declares more than the options `TERRIO_MAX_DECLARED_BYTES` (width x height x
     /// bands x bytes per sample) or `TERRIO_MAX_BANDS` allow, when they are set, is refused with

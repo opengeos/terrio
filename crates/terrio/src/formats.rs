@@ -183,9 +183,14 @@ pub struct DriverInfo {
 }
 
 impl RasterDriver {
-    /// Whether terrio reads files of this format by window, in place, rather than whole:
+    /// Whether this driver supports reading rasters by window, in place, rather than whole:
     /// GeoTIFF, JPEG 2000, PNG, JPEG, VRT and the raw layouts (SRTM HGT, EHdr, ENVI, SAGA, ERS,
     /// Idrisi and Surfer 6 binary grids).
+    ///
+    /// This reports a driver capability, not a guarantee for every file: some variants (such as
+    /// interlaced Adam7 PNGs, or 4-component, fractional-sampling, 12-bit, lossless or
+    /// arithmetic-coded JPEGs) still fall back to whole-image reads. Call
+    /// [`crate::LazyRaster::reads_by_window`] to check a specific opened raster.
     pub fn reads_by_window(self) -> bool {
         matches!(
             self,

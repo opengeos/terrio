@@ -34,8 +34,11 @@
 //! lossless and 12-bit streams are left to other decoders.
 
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Maximum number of `SOS` scans accepted in a single JPEG stream, bounding scan-index metadata,
+/// active entropy buffers and decode work against adversarial scan floods.
+const MAX_SCANS: usize = 256;
 
 /// A decoded image: `components` samples per pixel, interleaved, row after row.
 #[derive(Debug)]
@@ -339,6 +342,7 @@ fn decode_frame(data: &[u8], color: Color) -> Result<(usize, usize, Vec<Componen
     let mut dc: [Option<Huffman>; 4] = Default::default();
     let mut ac: [Option<Huffman>; 4] = Default::default();
     let mut restart_interval = 0usize;
+    let mut scan_count = 0usize;
     let mut frame: Option<(usize, usize, Vec<Component>)> = None;
     let (mut jfif, mut adobe) = (false, None::<u8>);
     loop {
@@ -434,6 +438,10 @@ fn decode_frame(data: &[u8], color: Color) -> Result<(usize, usize, Vec<Componen
                 return Err("progressive, lossless and arithmetic-coded JPEG are not supported".into());
             }
             0xda => {
+                if scan_count >= MAX_SCANS {
+                    return Err(DecodeError::Resource(format!("JPEG stream exceeds maximum of {MAX_SCANS} scans")));
+                }
+                scan_count += 1;
                 let (width, height, comps) = frame.as_mut().ok_or("JPEG scan before its frame")?;
                 let n = *seg.first().ok_or("truncated scan header")? as usize;
                 if seg.len() < 1 + 2 * n {
@@ -992,38 +1000,34 @@ pub(crate) fn gdal_overviews(width: usize, height: usize) -> Vec<(usize, usize, 
     out
 }
 
-/// Backing store for a lazy JPEG reader: a local path or shared in-memory bytes.
+/// Backing store for a lazy JPEG reader: an open file cursor bound at open time or shared
+/// in-memory bytes.
 #[derive(Clone)]
 pub(crate) enum JpegSource {
-    File(PathBuf),
-    Bytes(Arc<[u8]>),
+    File(crate::geotiff::FileCursor),
+    Bytes(Arc<Vec<u8>>),
 }
 
 impl JpegSource {
     fn open(&self) -> Result<SourceHandle> {
         match self {
-            Self::File(p) => Ok(SourceHandle::File { file: std::fs::File::open(p)?, pos: 0 }),
+            Self::File(cursor) => Ok(SourceHandle::File(cursor.clone())),
             Self::Bytes(b) => Ok(SourceHandle::Bytes(Arc::clone(b))),
         }
     }
 }
 
 enum SourceHandle {
-    File { file: std::fs::File, pos: u64 },
-    Bytes(Arc<[u8]>),
+    File(crate::geotiff::FileCursor),
+    Bytes(Arc<Vec<u8>>),
 }
 
 impl SourceHandle {
     fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize> {
         match self {
-            Self::File { file, pos } => {
-                if *pos != offset {
-                    file.seek(SeekFrom::Start(offset))?;
-                    *pos = offset;
-                }
-                let n = file.read(dst)?;
-                *pos += n as u64;
-                Ok(n)
+            Self::File(cursor) => {
+                cursor.seek(SeekFrom::Start(offset))?;
+                Ok(cursor.read(dst)?)
             }
             Self::Bytes(b) => {
                 let start = (offset as usize).min(b.len());
@@ -1151,8 +1155,9 @@ struct StreamBits {
 }
 
 impl StreamBits {
-    fn new(start_offset: u64, buf_cap: usize) -> Self {
-        Self { file_pos: start_offset, buf: vec![0u8; buf_cap.max(64)], buf_pos: 0, buf_len: 0, acc: 0, count: 0, marker: false }
+    fn new(start_offset: u64, buf_cap: usize) -> Result<Self> {
+        let buf = zeroed(&[buf_cap.max(64)], "a JPEG scan buffer")?;
+        Ok(Self { file_pos: start_offset, buf, buf_pos: 0, buf_len: 0, acc: 0, count: 0, marker: false })
     }
 
     fn reset(&mut self, start_offset: u64) {
@@ -1370,7 +1375,9 @@ fn parse_dht(seg: &[u8], dc: &mut [Option<Arc<Huffman>>; 4], ac: &mut [Option<Ar
     Ok(())
 }
 
-type ScanIndex = (Vec<ScanMeta>, [[u16; 64]; 4]);
+/// Indexed scans paired with each frame component's latched quantization table (saved on the
+/// first scan where that component appears, matching libjpeg-turbo's `latch_quant_tables`).
+type ScanIndex = (Vec<ScanMeta>, Vec<[u16; 64]>);
 
 #[allow(clippy::too_many_arguments)]
 fn parse_sos(
@@ -1587,8 +1594,18 @@ impl JpegHeader {
     /// Single-scan baseline JPEGs skip scanning the rest of the file completely.
     fn index_scans(&self, handle: &mut SourceHandle) -> Result<ScanIndex> {
         let first_scan = self.first_scan.as_ref().ok_or("no JPEG scan")?;
+        let mut latched: Vec<Option<[u16; 64]>> = vec![None; self.comps.len()];
+        for &(ci, _, _) in &first_scan.comps {
+            if latched[ci].is_none() {
+                latched[ci] = Some(self.qt[self.comps[ci].tq]);
+            }
+        }
+        let finish = |scans: Vec<ScanMeta>, latched: Vec<Option<[u16; 64]>>, qt: &[[u16; 64]; 4]| -> ScanIndex {
+            let comp_qt = self.comps.iter().enumerate().map(|(ci, c)| latched[ci].unwrap_or(qt[c.tq])).collect();
+            (scans, comp_qt)
+        };
         if !self.progressive && first_scan.comps.len() == self.comps.len() {
-            return Ok((vec![first_scan.clone()], self.qt));
+            return Ok(finish(vec![first_scan.clone()], latched, &self.qt));
         }
         let mut scans = vec![first_scan.clone()];
         let mut qt = self.qt;
@@ -1600,10 +1617,10 @@ impl JpegHeader {
         while let Some(mut marker) = scanner.skip_entropy_to_marker()? {
             loop {
                 if marker == 0xd9 {
-                    return Ok((scans, qt));
+                    return Ok(finish(scans, latched, &qt));
                 }
                 if (0xd0..=0xd7).contains(&marker) || marker == 0x01 {
-                    let Some(m) = scanner.next_marker()? else { return Ok((scans, qt)) };
+                    let Some(m) = scanner.next_marker()? else { return Ok(finish(scans, latched, &qt)) };
                     marker = m;
                     continue;
                 }
@@ -1632,9 +1649,12 @@ impl JpegHeader {
                         return Err("multiple JPEG frame headers".into());
                     }
                     0xda => {
+                        if scans.len() >= MAX_SCANS {
+                            return Err(DecodeError::Resource(format!("JPEG stream exceeds maximum of {MAX_SCANS} scans")));
+                        }
                         let seg = scanner.read_exact_vec(payload_len)?;
                         let data_offset = scanner.offset();
-                        scans.push(parse_sos(
+                        let scan = parse_sos(
                             &seg,
                             data_offset,
                             self.width,
@@ -1646,18 +1666,27 @@ impl JpegHeader {
                             &dc,
                             &ac,
                             restart_interval,
-                        )?);
+                        )?;
+                        // libjpeg-turbo (`jdinput.c` `latch_quant_tables`): retain the table active
+                        // when each component first enters a scan so later DQT redefinitions do not
+                        // alter earlier components.
+                        for &(ci, _, _) in &scan.comps {
+                            if latched[ci].is_none() {
+                                latched[ci] = Some(qt[self.comps[ci].tq]);
+                            }
+                        }
+                        scans.push(scan);
                         break;
                     }
                     _ => {
                         scanner.skip_bytes(payload_len as u64)?;
                     }
                 }
-                let Some(m) = scanner.next_marker()? else { return Ok((scans, qt)) };
+                let Some(m) = scanner.next_marker()? else { return Ok(finish(scans, latched, &qt)) };
                 marker = m;
             }
         }
-        Ok((scans, qt))
+        Ok(finish(scans, latched, &qt))
     }
 }
 
@@ -1675,6 +1704,7 @@ struct CompScale {
 #[derive(Debug, Clone)]
 struct ScaledLayout {
     scale_denom: usize,
+    min_dct: usize,
     out_width: usize,
     mcu_out_h: usize,
     needs_vertical_neighbor: bool,
@@ -1687,9 +1717,11 @@ impl ScaledLayout {
         let out_width = header.width.div_ceil(scale_denom);
         let mut comps = Vec::with_capacity(header.comps.len());
         for c in &header.comps {
-            // libjpeg-turbo (`jdmaster.c`): square `DCT_scaled_size` doubles while both axes fit.
+            // Double square `DCT_scaled_size` only when the doubled group divides the output MCU
+            // sampling group evenly on both axes so `hs` and `vs` remain exact integers.
             let mut dct = min_dct;
-            while dct < 8 && c.h * dct * 2 <= header.hmax * min_dct && c.v * dct * 2 <= header.vmax * min_dct {
+            while dct < 8 && (header.hmax * min_dct).is_multiple_of(c.h * dct * 2) && (header.vmax * min_dct).is_multiple_of(c.v * dct * 2)
+            {
                 dct *= 2;
             }
             let comp_w = (header.width * c.h * dct).div_ceil(header.hmax * 8);
@@ -1701,10 +1733,10 @@ impl ScaledLayout {
             comps.push(CompScale { dct, comp_w, comp_h, hs, vs, stride, rows_per_mcu });
         }
         let mcu_out_h = header.vmax * min_dct;
-        // libjpeg disables fancy upsampling when `DCT_scaled_size == 1` (`jdsample.c`), using
-        // nearest replication instead, which needs no neighbor rows across MCU boundaries.
-        let needs_vertical_neighbor = comps.iter().any(|c| c.vs > 1 && c.dct > 1);
-        Self { scale_denom, out_width, mcu_out_h, needs_vertical_neighbor, comps }
+        // libjpeg-turbo (`jdsample.c`) disables fancy upsampling for the entire frame when
+        // `min_DCT_scaled_size == 1`, falling back to replication (no neighbor rows needed).
+        let needs_vertical_neighbor = min_dct > 1 && comps.iter().any(|c| c.vs == 2);
+        Self { scale_denom, min_dct, out_width, mcu_out_h, needs_vertical_neighbor, comps }
     }
 }
 
@@ -1717,9 +1749,9 @@ struct ActiveScan {
 }
 
 impl ActiveScan {
-    fn new(meta: ScanMeta, comp_count: usize, buf_cap: usize) -> Self {
-        let bits = StreamBits::new(meta.data_offset, buf_cap);
-        Self { meta, bits, pred: vec![0i32; comp_count], eobrun: 0, done: 0 }
+    fn new(meta: ScanMeta, comp_count: usize, buf_cap: usize) -> Result<Self> {
+        let bits = StreamBits::new(meta.data_offset, buf_cap)?;
+        Ok(Self { meta, bits, pred: vec![0i32; comp_count], eobrun: 0, done: 0 })
     }
 
     fn reset(&mut self) {
@@ -1912,7 +1944,7 @@ fn decode_prog_ac_refine(
 pub(crate) struct JpegStreamReader {
     header: JpegHeader,
     layout: ScaledLayout,
-    qt: [[u16; 64]; 4],
+    comp_qt: Vec<[u16; 64]>,
     handle: SourceHandle,
     scans: Vec<ActiveScan>,
     /// Bottom component row of `curr_my - 1`, for fancy vertical upsampling across MCU boundaries.
@@ -1939,11 +1971,11 @@ impl JpegStreamReader {
         scale_denom: usize,
     ) -> Result<(Self, Option<ScanIndex>)> {
         let mut handle = source.open()?;
-        let (all_scans, qt, newly_indexed) = match indexed_scans {
-            Some((s, q)) => (s.clone(), *q, None),
+        let (all_scans, comp_qt, newly_indexed) = match indexed_scans {
+            Some((s, q)) => (s.clone(), q.clone(), None),
             None => {
                 let (s, q) = header.index_scans(&mut handle)?;
-                (s.clone(), q, Some((s, q)))
+                (s.clone(), q.clone(), Some((s, q)))
             }
         };
         let layout = ScaledLayout::new(header, scale_denom);
@@ -1959,7 +1991,12 @@ impl JpegStreamReader {
         } else {
             1024
         };
-        let scans: Vec<ActiveScan> = needed_scans.into_iter().map(|m| ActiveScan::new(m, header.comps.len(), buf_cap)).collect();
+        let mut scans = Vec::new();
+        crate::dataset::fallible::reserve(&mut scans, needed_scans.len(), "JPEG scan readers")
+            .map_err(|e| DecodeError::Resource(e.to_string()))?;
+        for m in needed_scans {
+            scans.push(ActiveScan::new(m, header.comps.len(), buf_cap)?);
+        }
 
         let prev_last = if layout.needs_vertical_neighbor {
             layout.comps.iter().map(|c| zeroed(&[c.stride], "a JPEG row")).collect::<Result<Vec<_>>>()?
@@ -1995,7 +2032,7 @@ impl JpegStreamReader {
             Self {
                 header: header.clone(),
                 layout,
-                qt,
+                comp_qt,
                 handle,
                 scans,
                 prev_last,
@@ -2049,7 +2086,7 @@ impl JpegStreamReader {
                             decode_baseline_block(&mut scan.bits, &mut self.handle, &dct, &act, &mut scan.pred[ci], &mut block)?;
                             if run_idct && bx < mcux * c.h {
                                 let at = (by - by_start) * cs.dct * cs.stride + bx * cs.dct;
-                                idct_scaled(cs.dct, &block, &self.qt[c.tq], &mut dst[ci][at..], cs.stride);
+                                idct_scaled(cs.dct, &block, &self.comp_qt[ci], &mut dst[ci][at..], cs.stride);
                             }
                             scan.done += 1;
                         }
@@ -2078,7 +2115,7 @@ impl JpegStreamReader {
                                     if run_idct {
                                         let bx = ux * c.h + h;
                                         let at = v * cs.dct * cs.stride + bx * cs.dct;
-                                        idct_scaled(cs.dct, &block, &self.qt[c.tq], &mut dst[ci][at..], cs.stride);
+                                        idct_scaled(cs.dct, &block, &self.comp_qt[ci], &mut dst[ci][at..], cs.stride);
                                     }
                                 }
                             }
@@ -2182,7 +2219,7 @@ impl JpegStreamReader {
                     for bx in 0..bw {
                         let coef_i32 = self.coef_row[ci][v * bw + bx].map(i32::from);
                         let at = v * cs.dct * cs.stride + bx * cs.dct;
-                        idct_scaled(cs.dct, &coef_i32, &self.qt[c.tq], &mut dst[ci][at..], cs.stride);
+                        idct_scaled(cs.dct, &coef_i32, &self.comp_qt[ci], &mut dst[ci][at..], cs.stride);
                     }
                 }
             }
@@ -2263,6 +2300,7 @@ impl JpegStreamReader {
         let color = self.header.color;
         let out_width = self.layout.out_width;
         let mcu_out_h = self.layout.mcu_out_h;
+        let min_dct = self.layout.min_dct;
 
         for out_r in 0..h {
             let gy = y + out_r;
@@ -2275,7 +2313,7 @@ impl JpegStreamReader {
                 let prev = if self.layout.needs_vertical_neighbor { self.prev_last[ci].as_slice() } else { &[] };
                 let curr = self.curr[ci].as_slice();
                 let next = if self.layout.needs_vertical_neighbor { self.next[ci].as_slice() } else { &[] };
-                upsample_mcu_row(cs, my, gy, out_width, prev, curr, next, &mut self.row_bufs[ci], &mut self.upsample_scratch);
+                upsample_mcu_row(cs, min_dct, my, gy, out_width, prev, curr, next, &mut self.row_bufs[ci], &mut self.upsample_scratch);
             }
             let dst_off = out_r * w;
             if n_comps == 3 && color == Color::Rgb {
@@ -2314,6 +2352,7 @@ impl JpegStreamReader {
 #[allow(clippy::too_many_arguments)]
 fn upsample_mcu_row(
     cs: &CompScale,
+    min_dct: usize,
     my: usize,
     gy: usize,
     out_width: usize,
@@ -2355,8 +2394,9 @@ fn upsample_mcu_row(
         scratch.resize(full, 0);
         scratch
     };
-    // libjpeg (`jdsample.c`) disables fancy upsampling at 1x1 DCT scale (`DCT_scaled_size == 1`).
-    let fancy = cs.dct > 1 && w > 2;
+    // libjpeg-turbo (`jdsample.c`) disables fancy upsampling for the entire frame when
+    // `min_DCT_scaled_size == 1` (the 1/8 overview).
+    let fancy = min_dct > 1 && w > 2;
     match (hs, vs) {
         (1, 1) => o.copy_from_slice(row(r as isize)),
         (2, 1) if fancy => {
@@ -2387,7 +2427,7 @@ fn upsample_mcu_row(
             o[2 * w - 2] = ((this * 3 + last + 8) >> 4) as u8;
             o[2 * w - 1] = ((this * 4 + 7) >> 4) as u8;
         }
-        (1, 2) if cs.dct > 1 => {
+        (1, 2) if min_dct > 1 => {
             let i0 = row(r as isize);
             let (i1, bias) = if gy.is_multiple_of(2) { (row(r as isize - 1), 1) } else { (row(r as isize + 1), 2) };
             for (o, (a, b)) in o.iter_mut().zip(i0.iter().zip(i1)) {
@@ -2408,7 +2448,7 @@ fn upsample_mcu_row(
 /// Decodes a baseline or progressive JPEG byte slice whole into an interleaved [`Image`] using
 /// the row-streaming decoder.
 fn decode_streaming_bytes(b: &[u8], color: Color) -> Result<Image> {
-    let source = JpegSource::Bytes(Arc::from(b));
+    let source = JpegSource::Bytes(Arc::new(b.to_vec()));
     let header = JpegHeader::parse(&source, color)?;
     let (w, h, n) = (header.width, header.height, header.components);
     // Reserve the full output image fallibly before indexing/opening scans so a scanless header
@@ -2416,6 +2456,7 @@ fn decode_streaming_bytes(b: &[u8], color: Color) -> Result<Image> {
     let mut data = zeroed(&[w, h, n], "a JPEG image")?;
     let (mut reader, _) = JpegStreamReader::open(&source, &header, None, 1)?;
     let mcu_out_h = reader.layout.mcu_out_h;
+    let min_dct = reader.layout.min_dct;
     let resolved_color = header.color;
     for gy in 0..h {
         let my = gy / mcu_out_h;
@@ -2425,7 +2466,7 @@ fn decode_streaming_bytes(b: &[u8], color: Color) -> Result<Image> {
             let prev = if reader.layout.needs_vertical_neighbor { reader.prev_last[ci].as_slice() } else { &[] };
             let curr = reader.curr[ci].as_slice();
             let next = if reader.layout.needs_vertical_neighbor { reader.next[ci].as_slice() } else { &[] };
-            upsample_mcu_row(cs, my, gy, w, prev, curr, next, &mut reader.row_bufs[ci], &mut reader.upsample_scratch);
+            upsample_mcu_row(cs, min_dct, my, gy, w, prev, curr, next, &mut reader.row_bufs[ci], &mut reader.upsample_scratch);
         }
         let row_out = &mut data[gy * w * n..(gy + 1) * w * n];
         if n == 1 {
@@ -2938,12 +2979,12 @@ mod tests {
             enc.encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb).unwrap();
 
             let whole = decode(&base_bytes, Color::Auto).unwrap();
-            let base_src = JpegSource::Bytes(Arc::from(base_bytes));
+            let base_src = JpegSource::Bytes(Arc::new(base_bytes));
             let base_hdr = JpegHeader::parse(&base_src, Color::Auto).unwrap();
             assert!(!base_hdr.progressive);
             let mut base_state = LazyJpegState::new(base_src, base_hdr);
 
-            let prog_src = JpegSource::Bytes(Arc::from(prog_bytes));
+            let prog_src = JpegSource::Bytes(Arc::new(prog_bytes));
             let prog_hdr = JpegHeader::parse(&prog_src, Color::Auto).unwrap();
             assert!(prog_hdr.progressive);
             let mut prog_state = LazyJpegState::new(prog_src, prog_hdr);
@@ -3017,7 +3058,7 @@ mod tests {
             enc.set_progressive(true);
             enc.encode(&cmyk, w as u16, h as u16, color_type).unwrap();
 
-            let src = JpegSource::Bytes(Arc::from(bytes.as_slice()));
+            let src = JpegSource::Bytes(Arc::new(bytes.clone()));
             let err = JpegHeader::parse(&src, Color::Auto).unwrap_err();
             assert!(is_unsupported(&err), "{color_type:?}: expected Unsupported, got {err}");
 
@@ -3034,7 +3075,7 @@ mod tests {
     #[test]
     fn scanless_frame_header_defers_no_scan_error_until_after_window_allocation() {
         let small = [0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0xff, 0xd9];
-        let src = JpegSource::Bytes(Arc::from(small.as_slice()));
+        let src = JpegSource::Bytes(Arc::new(small.to_vec()));
         let hdr = JpegHeader::parse(&src, Color::Auto).unwrap();
         assert_eq!((hdr.width, hdr.height, hdr.components), (8, 8, 1));
         let mut state = LazyJpegState::new(src, hdr);
@@ -3042,12 +3083,327 @@ mod tests {
         assert!(matches!(err, DecodeError::InvalidData(ref m) if m == "no JPEG scan"), "{err}");
 
         let large = [0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0x80, 0x00, 0xff, 0xff, 1, 1, 0x11, 0, 0xff, 0xd9];
-        let src = JpegSource::Bytes(Arc::from(large.as_slice()));
+        let src = JpegSource::Bytes(Arc::new(large.to_vec()));
         let hdr = JpegHeader::parse(&src, Color::Auto).unwrap();
         assert_eq!((hdr.width, hdr.height, hdr.components), (65535, 32768, 1));
         let mut state = LazyJpegState::new(src, hdr);
         let err = state.read_window(1, 0, 0, usize::MAX, 2, &[1]).unwrap_err();
         assert!(is_resource_refusal(&err), "expected resource refusal, got {err}");
+    }
+
+    /// Minimal DC-only Huffman JPEG builder for constructing custom sampling factors and
+    /// multi-scan DQT redefinition streams in tests.
+    fn build_dc_only_jpeg(
+        (w, h): (usize, usize),
+        (yh, yv): (usize, usize),
+        separate_scans: bool,
+        (q_y, q_chroma): (u8, u8),
+        block_dc: impl Fn(usize, usize, usize) -> i32,
+    ) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8];
+        let seg = |out: &mut Vec<u8>, marker: u8, payload: &[u8]| {
+            out.push(0xff);
+            out.push(marker);
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+        };
+        // JFIF APP0
+        seg(&mut out, 0xe0, b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+        // Initial DQT slot 0 = q_y
+        let mut dqt0 = vec![0u8];
+        dqt0.resize(65, q_y);
+        seg(&mut out, 0xdb, &dqt0);
+        // SOF0: 3 components, all referencing quantization table slot 0
+        let mut sof0 = vec![8u8];
+        sof0.extend_from_slice(&(h as u16).to_be_bytes());
+        sof0.extend_from_slice(&(w as u16).to_be_bytes());
+        sof0.push(3);
+        sof0.extend_from_slice(&[1, ((yh as u8) << 4) | (yv as u8), 0, 2, 0x11, 0, 3, 0x11, 0]);
+        seg(&mut out, 0xc0, &sof0);
+        // Minimal DC table (12 symbols 0..=11 all at length 4) and AC table (EOB 0x00 at length 1).
+        let mut dht_dc = vec![0u8; 1 + 16 + 12];
+        dht_dc[0] = 0x00;
+        dht_dc[4] = 12;
+        for i in 0..12u8 {
+            dht_dc[17 + i as usize] = i;
+        }
+        seg(&mut out, 0xc4, &dht_dc);
+        let mut dht_ac = vec![0u8; 1 + 16 + 1];
+        dht_ac[0] = 0x10;
+        dht_ac[1] = 1;
+        dht_ac[17] = 0x00;
+        seg(&mut out, 0xc4, &dht_ac);
+
+        struct BitWriter {
+            buf: Vec<u8>,
+            acc: u8,
+            nbits: u8,
+        }
+        impl BitWriter {
+            fn new() -> Self {
+                Self { buf: Vec::new(), acc: 0, nbits: 0 }
+            }
+            fn write(&mut self, val: u32, n: u8) {
+                for i in (0..n).rev() {
+                    self.acc = (self.acc << 1) | (((val >> i) & 1) as u8);
+                    self.nbits += 1;
+                    if self.nbits == 8 {
+                        self.buf.push(self.acc);
+                        if self.acc == 0xff {
+                            self.buf.push(0x00);
+                        }
+                        self.acc = 0;
+                        self.nbits = 0;
+                    }
+                }
+            }
+            fn encode_dc(&mut self, diff: i32) {
+                let s = if diff == 0 { 0u8 } else { (32 - diff.unsigned_abs().leading_zeros()) as u8 };
+                self.write(s as u32, 4);
+                if s > 0 {
+                    let v = if diff > 0 { diff as u32 } else { (diff + (1 << s) - 1) as u32 };
+                    self.write(v, s);
+                }
+                self.write(0, 1); // AC EOB
+            }
+            fn finish(mut self) -> Vec<u8> {
+                if self.nbits > 0 {
+                    let pad = 8 - self.nbits;
+                    self.write((1u32 << pad) - 1, pad);
+                }
+                self.buf
+            }
+        }
+
+        let mcux = w.div_ceil(8 * yh);
+        let mcuy = h.div_ceil(8 * yv);
+        if separate_scans {
+            for ci in 0..3usize {
+                if ci == 1 && q_chroma != q_y {
+                    let mut dqt_next = vec![0u8];
+                    dqt_next.resize(65, q_chroma);
+                    seg(&mut out, 0xdb, &dqt_next);
+                }
+                seg(&mut out, 0xda, &[1, (ci + 1) as u8, 0x00, 0, 63, 0]);
+                let (ch, cv) = if ci == 0 { (yh, yv) } else { (1, 1) };
+                let bw = (w * ch).div_ceil(yh).div_ceil(8);
+                let bh = (h * cv).div_ceil(yv).div_ceil(8);
+                let mut bits = BitWriter::new();
+                let mut pred = 0i32;
+                for by in 0..bh {
+                    for bx in 0..bw {
+                        let dc = block_dc(ci, bx, by);
+                        bits.encode_dc(dc - pred);
+                        pred = dc;
+                    }
+                }
+                out.extend_from_slice(&bits.finish());
+            }
+        } else {
+            seg(&mut out, 0xda, &[3, 1, 0x00, 2, 0x00, 3, 0x00, 0, 63, 0]);
+            let mut bits = BitWriter::new();
+            let mut pred = [0i32; 3];
+            for my in 0..mcuy {
+                for mx in 0..mcux {
+                    for v in 0..yv {
+                        for hh in 0..yh {
+                            let dc = block_dc(0, mx * yh + hh, my * yv + v);
+                            bits.encode_dc(dc - pred[0]);
+                            pred[0] = dc;
+                        }
+                    }
+                    for ci in [1usize, 2] {
+                        let dc = block_dc(ci, mx, my);
+                        bits.encode_dc(dc - pred[ci]);
+                        pred[ci] = dc;
+                    }
+                }
+            }
+            out.extend_from_slice(&bits.finish());
+        }
+        out.extend_from_slice(&[0xff, 0xd9]);
+        out
+    }
+
+    /// In a sequential multi-scan JPEG where DQT redefines slot 0 between component scans, each
+    /// component keeps the quantization table active when it first appeared in a scan (matching
+    /// libjpeg-turbo's `latch_quant_tables` and the eager decoder).
+    #[test]
+    fn sequential_multiscan_redefined_dqt_preserves_first_component_table() {
+        let (w, h) = (16usize, 16usize);
+        // Slot 0 starts with DC quantizer 1 for Y (DC=80 -> 128 + 10 = 138, NOT 148),
+        // then is redefined to DC quantizer 2 before Cb (DC=40 -> 138) and Cr (DC=-40 -> 118).
+        let bytes = build_dc_only_jpeg((w, h), (1, 1), true, (1, 2), |ci, _, _| match ci {
+            0 => 80,
+            1 => 40,
+            _ => -40,
+        });
+
+        for color in [Color::Raw, Color::Auto] {
+            let eager = decode(&bytes, color).unwrap();
+            let src = JpegSource::Bytes(Arc::new(bytes.clone()));
+            let hdr = JpegHeader::parse(&src, color).unwrap();
+            let mut state = LazyJpegState::new(src, hdr);
+            let lazy = state.read_window(1, 0, 0, w, h, &[1, 2, 3]).unwrap();
+            for b in 0..3 {
+                for i in 0..w * h {
+                    assert_eq!(lazy[b * w * h + i], eager.data[i * 3 + b], "{color:?} b={b} i={i}");
+                }
+            }
+            if color == Color::Raw {
+                assert!(lazy[..w * h].iter().all(|&v| v == 138), "Y must use initial q=1 (138, not 148)");
+                assert!(lazy[w * h..2 * w * h].iter().all(|&v| v == 138), "Cb must use redefined q=2 (138)");
+                assert!(lazy[2 * w * h..].iter().all(|&v| v == 118), "Cr must use redefined q=2 (118)");
+                let half = state.read_window(2, 0, 0, w / 2, h / 2, &[1, 2, 3]).unwrap();
+                let hn = (w / 2) * (h / 2);
+                assert!(half[..hn].iter().all(|&v| v == 138));
+                assert!(half[hn..2 * hn].iter().all(|&v| v == 138));
+                assert!(half[2 * hn..].iter().all(|&v| v == 118));
+            }
+        }
+    }
+
+    /// Streams with more than `MAX_SCANS` SOS markers return a typed resource refusal from both
+    /// lazy reads and `decode_file` (never retrying through `jpeg-decoder`).
+    #[test]
+    fn excessive_scan_count_returns_typed_resource_refusal() {
+        for sof_marker in [0xc0u8, 0xc2u8] {
+            let mut bytes = vec![0xff, 0xd8];
+            let seg = |out: &mut Vec<u8>, marker: u8, payload: &[u8]| {
+                out.push(0xff);
+                out.push(marker);
+                out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+                out.extend_from_slice(payload);
+            };
+            let mut dqt = vec![0u8];
+            dqt.resize(65, 1);
+            seg(&mut bytes, 0xdb, &dqt);
+            // 8x8 3-component frame (single-component scans enter multi-scan indexing for both
+            // sequential SOF0 and progressive SOF2).
+            seg(&mut bytes, sof_marker, &[8, 0, 8, 0, 8, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+            // Minimal DC and AC Huffman tables (single 1-bit code 0 -> symbol 0)
+            let mut dht_dc = vec![0x00u8; 18];
+            dht_dc[1] = 1;
+            seg(&mut bytes, 0xc4, &dht_dc);
+            let mut dht_ac = vec![0u8; 18];
+            dht_ac[0] = 0x10;
+            dht_ac[1] = 1;
+            seg(&mut bytes, 0xc4, &dht_ac);
+            // Append MAX_SCANS + 1 valid SOS headers (each with a 1-byte zero entropy payload).
+            let sos = if sof_marker == 0xc2 { [1, 1, 0x00, 0, 0, 0] } else { [1, 1, 0x00, 0, 63, 0] };
+            for _ in 0..=MAX_SCANS {
+                seg(&mut bytes, 0xda, &sos);
+                bytes.push(0x00);
+            }
+            bytes.extend_from_slice(&[0xff, 0xd9]);
+
+            let src = JpegSource::Bytes(Arc::new(bytes.clone()));
+            let hdr = JpegHeader::parse(&src, Color::Auto).unwrap();
+            let mut state = LazyJpegState::new(src, hdr);
+            let err = state.read_window(1, 0, 0, 8, 8, &[1]).unwrap_err();
+            assert!(is_resource_refusal(&err), "SOF 0x{sof_marker:02x} lazy: expected Resource, got {err}");
+
+            let err = decode_file(&bytes).unwrap_err();
+            assert!(is_resource_refusal(&err), "SOF 0x{sof_marker:02x} decode_file: expected Resource, got {err}");
+        }
+    }
+
+    /// Unusual `(2x3, 1x1, 1x1)` sampling factors decode at all reduced scales (`1/2`, `1/4`,
+    /// `1/8`) without truncating the vertical upsampling ratio or panicking, matching GDAL 3.13.3
+    /// (libjpeg-turbo 3.x) pixel values.
+    #[test]
+    fn unusual_2x3_sampling_decodes_all_reduced_scales_without_panicking() {
+        let (w, h) = (1024usize, 1024usize);
+        let bytes = build_dc_only_jpeg((w, h), (2, 3), false, (1, 1), |ci, bx, by| match ci {
+            0 => ((bx * 37 + by * 53) % 800) as i32 - 400,
+            1 => {
+                if by.is_multiple_of(2) {
+                    -400
+                } else {
+                    400
+                }
+            }
+            _ => {
+                if bx.is_multiple_of(2) {
+                    320
+                } else {
+                    -320
+                }
+            }
+        });
+        let src = JpegSource::Bytes(Arc::new(bytes));
+        let hdr = JpegHeader::parse(&src, Color::Auto).unwrap();
+        let mut state = LazyJpegState::new(src, hdr);
+
+        // Reference col 0 rows 0..8 from live GDAL 3.13.3 (libjpeg-turbo 3.x).
+        let expected = [
+            (2usize, [134u8, 134, 134, 134, 141, 141, 141, 141], [67u8, 67, 67, 67, 74, 74, 74, 74], [0u8, 0, 0, 0, 0, 0, 0, 0]),
+            (4, [134, 134, 141, 141, 147, 147, 154, 154], [67, 67, 74, 74, 80, 80, 52, 52], [0, 0, 0, 0, 2, 2, 187, 187]),
+            (8, [134, 141, 147, 154, 161, 167, 174, 180], [67, 74, 80, 52, 59, 65, 107, 113], [0, 0, 2, 187, 194, 200, 29, 35]),
+        ];
+        for (denom, exp_r, exp_g, exp_b) in expected {
+            let (ow, oh) = (w.div_ceil(denom), h.div_ceil(denom));
+            // Read past the first MCU row (where truncated vertical ratios previously panicked).
+            let win_h = oh.min(32);
+            let out = state.read_window(denom, 0, 0, ow, win_h, &[1, 2, 3]).unwrap();
+            let plane = ow * win_h;
+            let got_r: Vec<u8> = (0..8).map(|r| out[r * ow]).collect();
+            let got_g: Vec<u8> = (0..8).map(|r| out[plane + r * ow]).collect();
+            let got_b: Vec<u8> = (0..8).map(|r| out[2 * plane + r * ow]).collect();
+            assert_eq!(got_r, exp_r, "2x3 scale 1/{denom} R");
+            assert_eq!(got_g, exp_g, "2x3 scale 1/{denom} G");
+            assert_eq!(got_b, exp_b, "2x3 scale 1/{denom} B");
+        }
+    }
+
+    /// At `1/8` scale (`min_DCT_scaled_size == 1`), fancy upsampling is disabled frame-wide even
+    /// for components whose own `DCT_scaled_size == 2` (such as chroma in `(2x4, 1x1, 1x1)`), while
+    /// `1/4` scale (`min_DCT_scaled_size == 2`) keeps fancy 1x2 vertical interpolation (matching
+    /// libjpeg-turbo `jdsample.c` and GDAL 3.13.3).
+    #[test]
+    fn one_eighth_scale_disables_fancy_upsampling_frame_wide() {
+        let (w, h) = (1024usize, 1024usize);
+        let bytes = build_dc_only_jpeg((w, h), (2, 4), false, (1, 1), |ci, bx, by| match ci {
+            0 => ((bx * 37 + by * 53) % 800) as i32 - 400,
+            1 => {
+                if by.is_multiple_of(2) {
+                    -400
+                } else {
+                    400
+                }
+            }
+            _ => {
+                if bx.is_multiple_of(2) {
+                    320
+                } else {
+                    -320
+                }
+            }
+        });
+        let src = JpegSource::Bytes(Arc::new(bytes));
+        let hdr = JpegHeader::parse(&src, Color::Auto).unwrap();
+        let mut state = LazyJpegState::new(src, hdr);
+
+        // Reference col 0 rows 0..8 from live GDAL 3.13.3 (libjpeg-turbo 3.x):
+        // At 1/4 scale row 7 has fancy vertical blending (G=78, B=54);
+        // at 1/8 scale row 3 has NO blending with row 4 (G=87, B=9; row 4 jumps cleanly to G=59, B=194).
+        let expected = [
+            (2usize, [134u8, 134, 134, 134, 141, 141, 141, 141], [67u8, 67, 67, 67, 74, 74, 74, 74], [0u8, 0, 0, 0, 0, 0, 0, 0]),
+            (4, [134, 134, 141, 141, 147, 147, 154, 154], [67, 67, 74, 74, 80, 80, 87, 78], [0, 0, 0, 0, 2, 2, 9, 54]),
+            (8, [134, 141, 147, 154, 161, 167, 174, 180], [67, 74, 80, 87, 59, 65, 72, 78], [0, 0, 2, 9, 194, 200, 207, 213]),
+        ];
+        for (denom, exp_r, exp_g, exp_b) in expected {
+            let (ow, oh) = (w.div_ceil(denom), h.div_ceil(denom));
+            let win_h = oh.min(16);
+            let out = state.read_window(denom, 0, 0, ow, win_h, &[1, 2, 3]).unwrap();
+            let plane = ow * win_h;
+            let got_r: Vec<u8> = (0..8).map(|r| out[r * ow]).collect();
+            let got_g: Vec<u8> = (0..8).map(|r| out[plane + r * ow]).collect();
+            let got_b: Vec<u8> = (0..8).map(|r| out[2 * plane + r * ow]).collect();
+            assert_eq!(got_r, exp_r, "2x4 scale 1/{denom} R");
+            assert_eq!(got_g, exp_g, "2x4 scale 1/{denom} G");
+            assert_eq!(got_b, exp_b, "2x4 scale 1/{denom} B");
+        }
     }
 }
 
