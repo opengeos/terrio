@@ -11,13 +11,17 @@
 
 //! ERDAS Imagine (`.img`, HFA) rasters: lazy node-tree inspection, on-demand block reads
 //! (uncompressed or run-length compressed, internal or `.ige` external spill files), internal and
-//! sidecar (`.rrd`, `.aux`, `.ovr`) overviews, per-band nodata, map info / polynomial
-//! geotransforms, and the ESRI PE string (`ProjectionX`) that GDAL writes for the CRS.
+//! sidecar (`.rrd`, `.aux`, `.ovr`) overviews, per-band nodata, descriptor tables (`Edsc_Table`
+//! color tables and raster attribute tables), map info / polynomial geotransforms, and the ESRI
+//! PE string (`ProjectionX`) that GDAL writes for the CRS.
 
 use super::common;
 use crate::dataset::fallible;
 use crate::formats::RasterDriver;
-use crate::{Error, LazyRaster, RasterDataset, Result, Window};
+use crate::{
+    BandMetadata, Error, LazyRaster, RasterAttributeTable, RasterDataset, RatColumn, RatFieldType, RatFieldUsage, RatLinearBinning,
+    RatTableType, RatValue, Result, Window,
+};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -453,6 +457,7 @@ struct HfaBandLayer {
     bw: usize,
     bh: usize,
     across: usize,
+    layer_type: u16,
     pixel_type: HfaPixelType,
     nodata: Option<f64>,
     storage: BlockStorage,
@@ -1288,6 +1293,7 @@ fn parse_band_layer(
     file.read_at(d, &mut hdr)?;
     let cols = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
     let rows = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+    let layer_type = u16::from_le_bytes([hdr[8], hdr[9]]);
     let pixel_type = HfaPixelType::from_ept(u16::from_le_bytes([hdr[10], hdr[11]]))?;
     let bw = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
     let bh = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) as usize;
@@ -1370,7 +1376,259 @@ fn parse_band_layer(
         return Err(bad("a layer has no block index"));
     };
 
-    Ok(HfaBandLayer { file: Arc::clone(file), cols, rows, bw, bh, across, pixel_type, nodata, storage })
+    Ok(HfaBandLayer { file: Arc::clone(file), cols, rows, bw, bh, across, layer_type, pixel_type, nodata, storage })
+}
+
+/// Converts an HFA `0.0..=1.0` floating-point color component to `0..=255` as GDAL 3.13.3's
+/// `HFARasterBand` / `HFARasterAttributeTable` scales `Red`, `Green`, `Blue` and `Opacity`
+/// (`min(255, floor(v * 256))` for finite values in `0..=1`).
+fn scale_hfa_color(v: f64) -> u8 {
+    if !v.is_finite() || v <= 0.0 {
+        0
+    } else if v >= 1.0 {
+        255
+    } else {
+        (v * 256.0).floor().clamp(0.0, 255.0) as u8
+    }
+}
+
+/// Reads an `Eimg_Layer`'s `Edsc_Table` (`Descriptor_Table`) into its optional color table and
+/// raster attribute table, matching GDAL 3.13.3's `HFAGetPCT` and `HFARasterAttributeTable`.
+/// Malformed descriptor trees degrade to no color table / no RAT; declared tables whose total
+/// storage exceeds the RAT memory budget return [`Error::ResourceLimit`].
+fn read_descriptor_table(file: &RawBackend, children: &[Node], layer_type: u16) -> Result<(Vec<[u8; 4]>, Option<RasterAttributeTable>)> {
+    let Some(table) = children.iter().find(|c| c.kind == "Edsc_Table") else {
+        return Ok((Vec::new(), None));
+    };
+    let table_type = if layer_type == 0 { RatTableType::Thematic } else { RatTableType::Athematic };
+    let Ok(table_children) = file.children(table) else {
+        return Ok((Vec::new(), None));
+    };
+    let linear_binning = table_children.iter().find(|c| c.kind == "Edsc_BinFunction").and_then(|bf| {
+        if bf.data == 0 || bf.data_size < 22 {
+            return None;
+        }
+        let at = u64::from(bf.data);
+        let mut buf = [0u8; 22];
+        file.read_at(at, &mut buf).ok()?;
+        let num_bins = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as i32;
+        let min_limit = f64::from_le_bytes(buf[6..14].try_into().ok()?);
+        let max_limit = f64::from_le_bytes(buf[14..22].try_into().ok()?);
+        let bin_limits_count = if bf.data_size >= 26 { file.u32_at(at.checked_add(22)?).ok().unwrap_or(0) } else { 0 };
+        (num_bins > 1 && bin_limits_count == 0 && min_limit.is_finite() && max_limit.is_finite())
+            .then(|| RatLinearBinning { row0_min: min_limit, bin_size: (max_limit - min_limit) / f64::from(num_bins - 1) })
+    });
+
+    enum ColKind {
+        Int { data_ptr: u64 },
+        Real { data_ptr: u64, is_color: bool },
+        Str { data_ptr: u64, max_chars: usize },
+    }
+    struct ColSpec {
+        name: String,
+        field_type: RatFieldType,
+        usage: RatFieldUsage,
+        col_rows: usize,
+        kind: ColKind,
+    }
+
+    // Pass 1: validate column headers and compute total memory before allocating any cells.
+    let mut specs: Vec<ColSpec> = Vec::new();
+    let mut extra_bytes: usize = 0;
+    let file_len = file.len();
+    for col in table_children.iter().filter(|c| c.kind == "Edsc_Column" && c.data != 0) {
+        let mut hdr = [0u8; 14];
+        if file.read_at(u64::from(col.data), &mut hdr).is_err() {
+            continue;
+        }
+        let col_rows = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let data_ptr = u64::from(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]));
+        let raw_type = u16::from_le_bytes([hdr[8], hdr[9]]);
+        let max_chars = u32::from_le_bytes([hdr[10], hdr[11], hdr[12], hdr[13]]) as usize;
+        let usage = match col.name.as_str() {
+            "Histogram" => RatFieldUsage::PixelCount,
+            "Class_Names" => RatFieldUsage::Name,
+            "Red" => RatFieldUsage::Red,
+            "Green" => RatFieldUsage::Green,
+            "Blue" => RatFieldUsage::Blue,
+            "Opacity" => RatFieldUsage::Alpha,
+            _ => RatFieldUsage::Generic,
+        };
+        let is_color = matches!(usage, RatFieldUsage::Red | RatFieldUsage::Green | RatFieldUsage::Blue | RatFieldUsage::Alpha);
+        let (field_type, kind) = match raw_type {
+            0 => {
+                // Integer (i32)
+                let Some(bytes) = col_rows.checked_mul(4) else { continue };
+                let Some(end) = data_ptr.checked_add(bytes as u64) else { continue };
+                if col_rows > 0 && (data_ptr == 0 || end > file_len) {
+                    continue;
+                }
+                (RatFieldType::Integer, ColKind::Int { data_ptr })
+            }
+            1 => {
+                // Real (f64); color columns are scaled from 0..1 to 0..255 integers as GDAL does.
+                let Some(bytes) = col_rows.checked_mul(8) else { continue };
+                let Some(end) = data_ptr.checked_add(bytes as u64) else { continue };
+                if col_rows > 0 && (data_ptr == 0 || end > file_len) {
+                    continue;
+                }
+                let ft = if is_color { RatFieldType::Integer } else { RatFieldType::Real };
+                (ft, ColKind::Real { data_ptr, is_color })
+            }
+            3 => {
+                // String (fixed max_chars bytes per row, NUL-terminated)
+                if max_chars > 0 {
+                    let Some(bytes) = col_rows.checked_mul(max_chars) else { continue };
+                    let Some(end) = data_ptr.checked_add(bytes as u64) else { continue };
+                    if col_rows > 0 && (data_ptr == 0 || end > file_len) {
+                        continue;
+                    }
+                    extra_bytes = extra_bytes
+                        .checked_add(bytes)
+                        .ok_or_else(|| Error::ResourceLimit("Imagine descriptor table string storage exceeds address space".into()))?;
+                }
+                (RatFieldType::String, ColKind::Str { data_ptr, max_chars })
+            }
+            _ => continue,
+        };
+        specs.push(ColSpec { name: col.name.clone(), field_type, usage, col_rows, kind });
+    }
+
+    if specs.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+
+    let num_rows = specs.iter().map(|s| s.col_rows).max().unwrap_or(0);
+    let col_idx = |u: RatFieldUsage| specs.iter().position(|s| s.usage == u);
+    let color_cols = match (col_idx(RatFieldUsage::Red), col_idx(RatFieldUsage::Green), col_idx(RatFieldUsage::Blue)) {
+        (Some(ri), Some(gi), Some(bi)) if num_rows > 0 => Some((ri, gi, bi, col_idx(RatFieldUsage::Alpha))),
+        _ => None,
+    };
+    if color_cols.is_some() {
+        let ct_bytes = num_rows
+            .checked_mul(size_of::<[u8; 4]>())
+            .ok_or_else(|| Error::ResourceLimit(format!("Imagine descriptor color table of {num_rows} entries exceeds address space")))?;
+        extra_bytes = extra_bytes.checked_add(ct_bytes).ok_or_else(|| {
+            Error::ResourceLimit(format!("Imagine descriptor table of {num_rows} x {} exceeds address space", specs.len()))
+        })?;
+    }
+    crate::rat::check_rat_storage(num_rows, specs.len(), extra_bytes, "Imagine descriptor table")?;
+
+    // Pass 2: allocate row-oriented storage directly and fallibly (no intermediate column copy),
+    // then populate each column in bounded chunks from the random-access backend.
+    let mut rows = Vec::new();
+    fallible::reserve(&mut rows, num_rows, "Imagine descriptor table rows").map_err(|e| Error::ResourceLimit(e.to_string()))?;
+    for _ in 0..num_rows {
+        let mut row = Vec::new();
+        fallible::reserve(&mut row, specs.len(), "Imagine descriptor table row").map_err(|e| Error::ResourceLimit(e.to_string()))?;
+        for spec in &specs {
+            row.push(spec.field_type.default_value());
+        }
+        rows.push(row);
+    }
+
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let mut scratch = Vec::new();
+    for (ci, spec) in specs.iter().enumerate() {
+        if spec.col_rows == 0 {
+            continue;
+        }
+        match spec.kind {
+            ColKind::Int { data_ptr } => {
+                let chunk_rows = (CHUNK_BYTES / 4).max(1);
+                let mut r = 0;
+                while r < spec.col_rows {
+                    let count = (spec.col_rows - r).min(chunk_rows);
+                    let need = count * 4;
+                    if scratch.capacity() < need {
+                        scratch.clear();
+                        fallible::reserve(&mut scratch, need, "Imagine descriptor table chunk")
+                            .map_err(|e| Error::ResourceLimit(e.to_string()))?;
+                    }
+                    scratch.resize(need, 0);
+                    let off = data_ptr.saturating_add((r as u64).saturating_mul(4));
+                    if file.read_at(off, &mut scratch).is_err() {
+                        break;
+                    }
+                    for (k, chunk) in scratch.as_chunks::<4>().0.iter().enumerate() {
+                        rows[r + k][ci] = RatValue::Integer(i32::from_le_bytes(*chunk));
+                    }
+                    r += count;
+                }
+            }
+            ColKind::Real { data_ptr, is_color } => {
+                let chunk_rows = (CHUNK_BYTES / 8).max(1);
+                let mut r = 0;
+                while r < spec.col_rows {
+                    let count = (spec.col_rows - r).min(chunk_rows);
+                    let need = count * 8;
+                    if scratch.capacity() < need {
+                        scratch.clear();
+                        fallible::reserve(&mut scratch, need, "Imagine descriptor table chunk")
+                            .map_err(|e| Error::ResourceLimit(e.to_string()))?;
+                    }
+                    scratch.resize(need, 0);
+                    let off = data_ptr.saturating_add((r as u64).saturating_mul(8));
+                    if file.read_at(off, &mut scratch).is_err() {
+                        break;
+                    }
+                    for (k, chunk) in scratch.as_chunks::<8>().0.iter().enumerate() {
+                        let v = f64::from_le_bytes(*chunk);
+                        rows[r + k][ci] = if is_color { RatValue::Integer(i32::from(scale_hfa_color(v))) } else { RatValue::Real(v) };
+                    }
+                    r += count;
+                }
+            }
+            ColKind::Str { data_ptr, max_chars } => {
+                if max_chars == 0 {
+                    continue;
+                }
+                let chunk_rows = (CHUNK_BYTES / max_chars).max(1);
+                let mut r = 0;
+                while r < spec.col_rows {
+                    let count = (spec.col_rows - r).min(chunk_rows);
+                    let need = count * max_chars;
+                    if scratch.capacity() < need {
+                        scratch.clear();
+                        fallible::reserve(&mut scratch, need, "Imagine descriptor table string chunk")
+                            .map_err(|e| Error::ResourceLimit(e.to_string()))?;
+                    }
+                    scratch.resize(need, 0);
+                    let off = data_ptr.saturating_add((r as u64).saturating_mul(max_chars as u64));
+                    if file.read_at(off, &mut scratch).is_err() {
+                        break;
+                    }
+                    for (k, chunk) in scratch.chunks_exact(max_chars).enumerate() {
+                        rows[r + k][ci] = RatValue::String(c_string(chunk));
+                    }
+                    r += count;
+                }
+            }
+        }
+    }
+
+    let mut color_table = Vec::new();
+    if let Some((ri, gi, bi, ai)) = color_cols {
+        let to_u8 = |v: &RatValue| -> u8 {
+            match v {
+                RatValue::Integer(x) => (*x).clamp(0, 255) as u8,
+                RatValue::Real(x) => scale_hfa_color(*x),
+                _ => 0,
+            }
+        };
+        fallible::reserve(&mut color_table, num_rows, "Imagine color table").map_err(|e| Error::ResourceLimit(e.to_string()))?;
+        for row in &rows {
+            let r = to_u8(&row[ri]);
+            let g = to_u8(&row[gi]);
+            let b = to_u8(&row[bi]);
+            let a = ai.map_or(255, |idx| to_u8(&row[idx]));
+            color_table.push([r, g, b, a]);
+        }
+    }
+
+    let columns: Vec<RatColumn> = specs.into_iter().map(|s| RatColumn { name: s.name, field_type: s.field_type, usage: s.usage }).collect();
+    let rat = Some(RasterAttributeTable { table_type, linear_binning, columns, rows });
+    Ok((color_table, rat))
 }
 
 /// Validates and locates a layer's valid-block bitmap inside an `.ige` spill file header, if
@@ -1813,8 +2071,10 @@ fn open_source(
     let mut layer_children = Vec::with_capacity(layer_nodes.len());
     let mut base_layers = Vec::with_capacity(layer_nodes.len());
     let mut geo_transform = None;
+    let mut color_table = Vec::new();
+    let mut band_metadata = Vec::with_capacity(layer_nodes.len());
 
-    for layer_node in &layer_nodes {
+    for (layer_idx, layer_node) in layer_nodes.iter().enumerate() {
         let children = file.children(layer_node)?;
         let parsed = parse_band_layer(&file, layer_node, &children, base_path, &mut ige_cache, &mut inputs)?;
         if (parsed.cols, parsed.rows) != (cols, rows) {
@@ -1823,6 +2083,26 @@ fn open_source(
         if parsed.pixel_type.data_type() != data_type || parsed.pixel_type.is_complex() != complex {
             return Err(Error::Unsupported("Imagine layers of different types are not supported".into()));
         }
+        let (palette, rat) = read_descriptor_table(&file, &children, parsed.layer_type)?;
+        let mut items = Vec::new();
+        if let Some(lt) = match parsed.layer_type {
+            0 => Some("thematic"),
+            1 => Some("athematic"),
+            _ => None,
+        } {
+            items.push(("LAYER_TYPE".to_string(), lt.to_string()));
+        }
+        let color_interp = if !palette.is_empty() { Some("Palette".to_string()) } else { None };
+        if layer_idx == 0 && !palette.is_empty() {
+            color_table = palette;
+        }
+        band_metadata.push(BandMetadata {
+            description: (!layer_node.name.is_empty()).then(|| layer_node.name.clone()),
+            color_interp,
+            items,
+            rat,
+            ..Default::default()
+        });
         if geo_transform.is_none() {
             geo_transform = parse_geotransform(&file, &children)?;
         }
@@ -1898,6 +2178,8 @@ fn open_source(
     if let Some(bits) = base_sample_bits {
         header.set_sample_bits(bits);
     }
+    header.color_table = color_table;
+    header.band_metadata = band_metadata;
 
     let inner = HfaInner { base: base_layers, data_type, complex, base_sample_bits, block_size, has_geotransform, overviews, inputs };
     Ok((inner, header))
@@ -2431,5 +2713,124 @@ mod tests {
 
         // Lazy byte opening still runs internal overview discovery and surfaces the error.
         assert!(crate::memory::open_raster_lazy_bytes(b, "bad_ovr.img").is_err());
+    }
+
+    #[test]
+    fn malformed_descriptor_table_degrades_cleanly() {
+        // A 1 x 1 Imagine file whose Edsc_Table child points past EOF must still open.
+        let mut b = imagine(1, 1, 1, 1, 1, &packed_block(10, &[7]));
+        // Link Edsc_Table at offset 1700 as sibling of Edms_State (node at 500).
+        b[500..504].copy_from_slice(&1700u32.to_le_bytes());
+        // Node at 1700: child = 0xDEAD_BEEF (out of bounds), kind = "Edsc_Table".
+        b[1712..1716].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let kind = b"Edsc_Table";
+        b[1788..1788 + kind.len()].copy_from_slice(kind);
+        let ds = read_temp_file(&b).unwrap();
+        assert_eq!(ds.raster.data.to_f64_vec(), vec![17.0]);
+        assert!(ds.color_table.is_empty());
+        assert!(ds.band_rat(1).is_none());
+        let lazy = open_lazy_bytes(b).unwrap();
+        assert!(lazy.color_table().is_empty());
+        assert!(lazy.band_rat(1).is_none());
+    }
+
+    #[test]
+    fn oversized_descriptor_table_is_refused_with_resource_limit() {
+        // A 1 x 1 Imagine file with 100 zero-width string columns each declaring 1,000,000 rows:
+        // refused with ResourceLimit before allocating 100M cells.
+        let mut b = imagine(1, 1, 1, 1, 1, &packed_block(10, &[7]));
+        let table_at = 2048usize;
+        let cols_base = 2304usize;
+        let col_stride = 160usize;
+        let col_count = 100usize;
+        let data_at = cols_base + col_count * col_stride;
+        b.resize(data_at + 32, 0);
+        // Link Edsc_Table as sibling of Edms_State (node at 500).
+        b[500..504].copy_from_slice(&(table_at as u32).to_le_bytes());
+        // Edsc_Table node: first child at cols_base.
+        b[table_at + 12..table_at + 16].copy_from_slice(&(cols_base as u32).to_le_bytes());
+        b[table_at + 88..table_at + 88 + 10].copy_from_slice(b"Edsc_Table");
+        // Shared Edsc_Column data block: col_rows = 1_000_000, data_ptr = 0, raw_type = 3 (String), max_chars = 0.
+        b[data_at..data_at + 4].copy_from_slice(&1_000_000u32.to_le_bytes());
+        b[data_at + 8..data_at + 10].copy_from_slice(&3u16.to_le_bytes());
+        for i in 0..col_count {
+            let at = cols_base + i * col_stride;
+            let next = if i + 1 < col_count { (at + col_stride) as u32 } else { 0 };
+            b[at..at + 4].copy_from_slice(&next.to_le_bytes());
+            b[at + 16..at + 20].copy_from_slice(&(data_at as u32).to_le_bytes());
+            let name = format!("Col{i}");
+            b[at + 24..at + 24 + name.len()].copy_from_slice(name.as_bytes());
+            b[at + 88..at + 88 + 11].copy_from_slice(b"Edsc_Column");
+        }
+        let err = read_temp_file(&b).unwrap_err();
+        assert!(matches!(err, Error::ResourceLimit(_)), "{err:?}");
+        let err_lazy = open_lazy_bytes(b).unwrap_err();
+        assert!(matches!(err_lazy, Error::ResourceLimit(_)), "{err_lazy:?}");
+    }
+
+    #[test]
+    fn hfa_color_scaling_matches_gdal_truncation() {
+        // Matches GDAL 3.13.3 `HFARasterBand` / `HFARasterAttributeTable`: `min(255, int(v * 256))`
+        // for finite `0..=1` components (so 0.1 -> 25, not 26).
+        assert_eq!(scale_hfa_color(0.0), 0);
+        assert_eq!(scale_hfa_color(0.1), 25);
+        assert_eq!(scale_hfa_color(0.5), 128);
+        assert_eq!(scale_hfa_color(1.0 / 256.0), 1);
+        assert_eq!(scale_hfa_color(255.0 / 256.0), 255);
+        assert_eq!(scale_hfa_color(0.999), 255);
+        assert_eq!(scale_hfa_color(1.0), 255);
+        assert_eq!(scale_hfa_color(1.5), 255);
+        assert_eq!(scale_hfa_color(-0.1), 0);
+        assert_eq!(scale_hfa_color(f64::NAN), 0);
+        assert_eq!(scale_hfa_color(f64::INFINITY), 0);
+        assert_eq!(scale_hfa_color(f64::NEG_INFINITY), 0);
+        for n in 0u8..=255 {
+            assert_eq!(scale_hfa_color(f64::from(n) / 255.0), n);
+        }
+
+        // End-to-end check: fractional 0.1 in an HFA descriptor table scales to 25 in both
+        // the band color table and the band RAT (eager and lazy paths).
+        let mut b = imagine(1, 1, 1, 1, 1, &packed_block(0, &[0]));
+        let table_at = 2048usize;
+        let cols_base = 2304usize;
+        let col_stride = 160usize;
+        let col_names = ["Red", "Green", "Blue", "Opacity"];
+        let col_values: [[f64; 2]; 4] = [[0.1, 1.0], [0.5, 0.0], [0.0, 0.1], [1.0, 0.5]];
+        let headers_base = cols_base + col_names.len() * col_stride;
+        let data_base = headers_base + col_names.len() * 32;
+        b.resize(data_base + col_names.len() * 16, 0);
+
+        b[500..504].copy_from_slice(&(table_at as u32).to_le_bytes());
+        b[table_at + 12..table_at + 16].copy_from_slice(&(cols_base as u32).to_le_bytes());
+        b[table_at + 88..table_at + 88 + 10].copy_from_slice(b"Edsc_Table");
+        for (i, name) in col_names.iter().enumerate() {
+            let at = cols_base + i * col_stride;
+            let hdr = headers_base + i * 32;
+            let dat = data_base + i * 16;
+            let next = if i + 1 < col_names.len() { (at + col_stride) as u32 } else { 0 };
+            b[at..at + 4].copy_from_slice(&next.to_le_bytes());
+            b[at + 16..at + 20].copy_from_slice(&(hdr as u32).to_le_bytes());
+            b[at + 24..at + 24 + name.len()].copy_from_slice(name.as_bytes());
+            b[at + 88..at + 88 + 11].copy_from_slice(b"Edsc_Column");
+            // Edsc_Column data header: num_rows = 2, data_ptr = dat, raw_type = 1 (Real f64).
+            b[hdr..hdr + 4].copy_from_slice(&2u32.to_le_bytes());
+            b[hdr + 4..hdr + 8].copy_from_slice(&(dat as u32).to_le_bytes());
+            b[hdr + 8..hdr + 10].copy_from_slice(&1u16.to_le_bytes());
+            b[dat..dat + 8].copy_from_slice(&col_values[i][0].to_le_bytes());
+            b[dat + 8..dat + 16].copy_from_slice(&col_values[i][1].to_le_bytes());
+        }
+
+        let expected_ct = vec![[25, 128, 0, 255], [255, 0, 25, 128]];
+        let expected_rows = vec![
+            vec![RatValue::Integer(25), RatValue::Integer(128), RatValue::Integer(0), RatValue::Integer(255)],
+            vec![RatValue::Integer(255), RatValue::Integer(0), RatValue::Integer(25), RatValue::Integer(128)],
+        ];
+        let ds = read_temp_file(&b).unwrap();
+        assert_eq!(ds.color_table, expected_ct);
+        assert_eq!(ds.band_rat(1).unwrap().rows, expected_rows);
+
+        let lazy = open_lazy_bytes(b).unwrap();
+        assert_eq!(lazy.color_table(), expected_ct.as_slice());
+        assert_eq!(lazy.band_rat(1).unwrap().rows, expected_rows);
     }
 }

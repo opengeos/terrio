@@ -220,6 +220,8 @@ fn update_tiff<F: Read + Write + Seek>(
             o.resampling
         },
         dst_nodata: Nodata::Values(vec![f64::NAN]),
+        src_alpha: super::warp::AlphaBand::None,
+        dst_alpha: super::warp::AlphaBand::None,
         output_type: Some(DataType::F64),
         cutline: geometry,
         error_threshold: o.error_threshold.unwrap_or(0.125),

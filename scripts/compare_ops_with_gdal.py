@@ -235,6 +235,34 @@ def integer_copy(raster, path, data_type, nodata):
     return path
 
 
+def rgba_with_holes(raster, path):
+    """Write a 256 x 256 Byte RGBA crop of a multiband raster with transparent holes and partial alpha.
+
+    Args:
+        raster: A multiband Byte raster path (e.g. Landsat).
+        path: The GeoTIFF file to write.
+
+    Returns:
+        The path.
+    """
+    src = gdal.Open(raster)
+    w, h = min(256, src.RasterXSize), min(256, src.RasterYSize)
+    ds = gdal.Translate(path, src, srcWin=[200, 200, w, h], bandList=[1, 2, 3, 4], outputType=gdal.GDT_Byte)
+    yy, xx = np.mgrid[:h, :w]
+    alpha = np.full((h, w), 255, dtype="uint8")
+    alpha[(yy - h // 2) ** 2 + (xx - w // 2) ** 2 < 28**2] = 0
+    alpha[:12, :] = 0
+    alpha[:, -12:] = 0
+    alpha[h - 32 : h - 16, :] = np.linspace(0, 255, w, dtype="uint8")
+    for idx, ci in enumerate((gdal.GCI_RedBand, gdal.GCI_GreenBand, gdal.GCI_BlueBand, gdal.GCI_AlphaBand), start=1):
+        band = ds.GetRasterBand(idx)
+        band.SetColorInterpretation(ci)
+        band.DeleteNoDataValue()
+    ds.GetRasterBand(4).WriteArray(alpha)
+    ds = None
+    return path
+
+
 def cases(d, tmp):
     """The comparison cases: name, GDAL commands, terrio commands, outputs and tolerance.
 
@@ -338,6 +366,11 @@ def cases(d, tmp):
     add("warp UTM->WGS84 ECOSTRESS bilinear", ["gdalwarp", "-t_srs", "EPSG:4326", "-r", "bilinear", eco], ["warp", eco, "--t-srs", "EPSG:4326", "-r", "bilinear"], 1e-3)
     add("warp landsat ->4326 near", ["gdalwarp", "-t_srs", "EPSG:4326", landsat], ["warp", landsat, "--t-srs", "EPSG:4326"])
     add("warp landsat ->3857 cubic", ["gdalwarp", "-t_srs", "EPSG:3857", "-r", "cubic", landsat], ["warp", landsat, "--t-srs", "EPSG:3857", "-r", "cubic"], 1.0)
+    rgba = rgba_with_holes(landsat, os.path.join(tmp, "landsat_rgba.tif"))
+    add("warp RGBA ->4326 bilinear", ["gdalwarp", "-t_srs", "EPSG:4326", "-r", "bilinear", rgba], ["warp", rgba, "--t-srs", "EPSG:4326", "-r", "bilinear"])
+    add("warp RGBA ->4326 cubic", ["gdalwarp", "-t_srs", "EPSG:4326", "-r", "cubic", rgba], ["warp", rgba, "--t-srs", "EPSG:4326", "-r", "cubic"])
+    add("warp RGBA ->4326 nosrcalpha", ["gdalwarp", "-nosrcalpha", "-t_srs", "EPSG:4326", "-r", "bilinear", rgba], ["warp", rgba, "--nosrcalpha", "--t-srs", "EPSG:4326", "-r", "bilinear"])
+    add("warp landsat ->4326 dstalpha", ["gdalwarp", "-dstalpha", "-t_srs", "EPSG:4326", "-r", "bilinear", landsat], ["warp", landsat, "--dstalpha", "--t-srs", "EPSG:4326", "-r", "bilinear"])
     add("warp cog 4326->3857 near", ["gdalwarp", "-t_srs", "EPSG:3857", cog], ["warp", cog, "--t-srs", "EPSG:3857"])
     add("warp las vegas ->4326 srcnodata dstnodata", ["gdalwarp", "-t_srs", "EPSG:4326", "-srcnodata", "0", "-dstnodata", "-1", lv], ["warp", lv, "--t-srs", "EPSG:4326", "--srcnodata", "0", "--dstnodata", "-1"])
     # Cropped to a cutline within the DEM (the city's bounds are 2,500 times its area: cropped to
@@ -345,6 +378,12 @@ def cases(d, tmp):
     inner = inner_cutline(lv, os.path.join(tmp, "las_vegas_inner.geojson"))
     add("warp cutline crop", ["gdalwarp", "-cutline", inner, "-crop_to_cutline", lv], ["warp", lv, "--cutline", inner, "--crop-to-cutline"])
     add("warp cutline reproject", ["gdalwarp", "-t_srs", "EPSG:32611", "-cutline", cut, "-dstnodata", "-9999", lv], ["warp", lv, "--t-srs", "EPSG:32611", "--cutline", cut, "--dstnodata", "-9999"])
+    landsat_cut = inner_cutline(landsat, os.path.join(tmp, "landsat_inner.geojson"))
+    add(
+        "warp multiband cutline bilinear UNIFIED_SRC_NODATA=NO",
+        ["gdalwarp", "-t_srs", "EPSG:4326", "-r", "bilinear", "-cutline", landsat_cut, "-wo", "UNIFIED_SRC_NODATA=NO", landsat],
+        ["warp", landsat, "--t-srs", "EPSG:4326", "-r", "bilinear", "--cutline", landsat_cut, "--wo", "UNIFIED_SRC_NODATA=NO"],
+    )
     if all(os.path.exists(t) for t in tiles):
         add("warp mosaic 4 tiles ->UTM (-ovr NONE)", ["gdalwarp", "-ovr", "NONE", "-t_srs", "EPSG:32613", "-tr", "90", "90"] + tiles, ["warp"] + tiles + ["--t-srs", "EPSG:32613", "--tr", "90", "90"])
         # Mosaics
