@@ -89,6 +89,7 @@ pub(crate) struct StripWriter {
     bands: usize,
     width: usize,
     nodata_pam: Option<Vec<Option<f64>>>,
+    band_metadata_pam: Option<Vec<crate::BandMetadata>>,
     source_mask: bool,
 }
 
@@ -143,6 +144,8 @@ impl StripWriter {
         aux.push(".aux.xml");
         let pam = crate::dataset::needs_nodata_pam(header) || crate::memfs::exists(std::path::Path::new(&aux));
         let nodata_pam: Option<Vec<Option<f64>>> = pam.then(|| (1..=bands).map(|b| header.band_nodata(b)).collect());
+        let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
+        let band_metadata_pam = (pam || has_categories).then(|| options.band_metadata.clone());
         if let Some(tiff) = Tiff::create(header, path, options, source_mask, nodata_pam.as_deref())? {
             let inner = {
                 #[cfg(not(target_family = "wasm"))]
@@ -163,7 +166,7 @@ impl StripWriter {
                 #[cfg(target_family = "wasm")]
                 Inner::Tiff(tiff)
             };
-            return Ok(Self { inner: Some(inner), path: path.to_string(), rows, bands, width, nodata_pam, source_mask });
+            return Ok(Self { inner: Some(inner), path: path.to_string(), rows, bands, width, nodata_pam, band_metadata_pam, source_mask });
         }
         let mut ds = header.clone();
         // The whole output, held until it is written: refused when the process cannot hold it.
@@ -176,6 +179,7 @@ impl StripWriter {
             bands,
             width,
             nodata_pam: None,
+            band_metadata_pam: None,
             source_mask,
         })
     }
@@ -247,8 +251,12 @@ impl StripWriter {
             }
         }
         .and_then(|()| {
-            if let Some(values) = &self.nodata_pam {
-                crate::drivers::common::write_band_nodata_pam(std::path::Path::new(&self.path), values)?;
+            if self.nodata_pam.is_some() || self.band_metadata_pam.is_some() {
+                crate::drivers::common::write_band_pam(
+                    std::path::Path::new(&self.path),
+                    self.nodata_pam.as_deref(),
+                    self.band_metadata_pam.as_deref(),
+                )?;
             }
             Ok(())
         });

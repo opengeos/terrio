@@ -64,8 +64,9 @@ pub struct RasterDataset {
     /// and its items, in GDAL's order.
     pub metadata_domains: Vec<MetadataDomain>,
     /// The color table of the first band, `(red, green, blue, alpha)` entries from index 0, for
-    /// drivers that read one (paletted PNGs and GeoTIFFs); empty otherwise. GeoTIFF and COG writes
-    /// of the dataset carry it, as GDAL's `CreateCopy` does.
+    /// drivers that read one (GeoTIFFs, Imagine `.img`, paletted PNGs, and PAM `.aux.xml`
+    /// sidecars); empty otherwise. GeoTIFF and COG writes of the dataset carry it, as GDAL's
+    /// `CreateCopy` does.
     pub color_table: Vec<[u8; 4]>,
 }
 
@@ -295,6 +296,23 @@ impl RasterDataset {
         self.band_metadata.get(band - 1).and_then(|b| b.color_interp.as_deref()).unwrap_or({
             if self.raster.bands == 1 && matches!(self.driver, RasterDriver::GTiff | RasterDriver::Cog) { "Gray" } else { "Undefined" }
         })
+    }
+
+    /// Category names of a one-based band, indexed from 0, as GDAL's `GetCategoryNames` reports
+    /// them; empty when the band has none.
+    pub fn band_categories(&self, band: usize) -> &[String] {
+        if band == 0 || band > self.band_count() {
+            return &[];
+        }
+        self.band_metadata.get(band - 1).map_or(&[], |b| b.categories.as_slice())
+    }
+
+    /// The raster attribute table of a one-based band, as GDAL's `GetDefaultRAT` reports it.
+    pub fn band_rat(&self, band: usize) -> Option<&crate::RasterAttributeTable> {
+        if band == 0 || band > self.band_count() {
+            return None;
+        }
+        self.band_metadata.get(band - 1)?.rat.as_ref()
     }
 
     /// The first band's nodata value. Explicit band_nodata takes precedence
@@ -1928,6 +1946,10 @@ pub struct BandMetadata {
     pub color_association: Option<u16>,
     /// Metadata items (GDAL's band metadata, default domain).
     pub items: Vec<(String, String)>,
+    /// Category names of a classified band, indexed from 0 (as GDAL's `GetCategoryNames`).
+    pub categories: Vec<String>,
+    /// The band's raster attribute table (as GDAL's `GetDefaultRAT`), when present.
+    pub rat: Option<crate::RasterAttributeTable>,
 }
 
 /// The ground control points of a GeoTIFF (local, remote or in an archive), as GDAL reads them:
@@ -1986,8 +2008,11 @@ pub fn write_raster_dataset(ds: &RasterDataset, path: &str, options: &RasterWrit
     if matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog)) {
         let mut aux = std::ffi::OsString::from(path);
         aux.push(".aux.xml");
-        if pam || crate::memfs::exists(Path::new(&aux)) {
-            crate::drivers::common::write_band_nodata_pam(Path::new(path), &values)?;
+        let exists = crate::memfs::exists(Path::new(&aux));
+        let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
+        if pam || exists || has_categories {
+            let nodata_pam = (pam || exists).then_some(values.as_slice());
+            crate::drivers::common::write_band_pam(Path::new(path), nodata_pam, Some(&options.band_metadata))?;
         }
     }
     Ok(())

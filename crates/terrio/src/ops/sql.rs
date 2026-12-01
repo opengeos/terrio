@@ -270,7 +270,7 @@ impl Value {
 }
 
 /// The result of evaluating a predicate, following OGR SQL: a truth value plus a null flag.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Truth {
     value: bool,
     null: bool,
@@ -288,7 +288,7 @@ impl Expression {
     /// Parses an expression. Standalone binding supports attributes only.
     pub fn parse(text: &str) -> Result<Self> {
         let tokens = tokenize(text)?;
-        let mut p = Parser { tokens, pos: 0 };
+        let mut p = Parser { tokens, pos: 0, depth: 0 };
         let e = p.expr()?;
         if p.pos < p.tokens.len() {
             return Err(syntax(format!("unexpected '{}'", p.tokens[p.pos])));
@@ -384,7 +384,7 @@ impl Select {
     /// Parses a `SELECT` statement.
     pub fn parse(text: &str) -> Result<Self> {
         let tokens = tokenize(text)?;
-        let mut p = Parser { tokens, pos: 0 };
+        let mut p = Parser { tokens, pos: 0, depth: 0 };
         p.expect_keyword("SELECT")?;
         let distinct = p.eat_keyword("DISTINCT");
         let mut columns = Vec::new();
@@ -701,10 +701,21 @@ fn truth(e: &Expr, f: &Feature) -> Truth {
             if v == Value::Null {
                 return NULL_TRUTH;
             }
-            let found = list.iter().any(|x| compare_predicate(&v, &eval(x, f)) == Some(Ordering::Equal));
-            Truth::of(found != *negated)
+            let mut saw_null = false;
+            for x in list {
+                let item = eval(x, f);
+                if item == Value::Null {
+                    saw_null = true;
+                } else if compare_predicate(&v, &item) == Some(Ordering::Equal) {
+                    return Truth::of(!*negated);
+                }
+            }
+            if saw_null { NULL_TRUTH } else { Truth::of(*negated) }
         }
         Expr::Between { expr, low, high, negated } => {
+            // Verified against GDAL v3.13.3 OGRSQL (`ogr/swq.cpp` `SWQ_BETWEEN`): if the value or
+            // either bound is NULL, both `BETWEEN` and `NOT BETWEEN` evaluate to NULL (unlike
+            // SQLite/ISO SQL where `1 BETWEEN 2 AND NULL` is FALSE).
             let v = eval(expr, f);
             match (compare_predicate(&v, &eval(low, f)), compare_predicate(&v, &eval(high, f))) {
                 (Some(lo), Some(hi)) => Truth::of((lo != Ordering::Less && hi != Ordering::Greater) != *negated),
@@ -929,9 +940,15 @@ fn tokenize(text: &str) -> Result<Vec<Token>> {
     Ok(out)
 }
 
+/// Maximum expression nesting and operator-chain depth accepted by the SQL parser (bounded to
+/// stay safely within default native and WebAssembly call stacks during recursive parsing,
+/// evaluation, and drop).
+const MAX_DEPTH: usize = 128;
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 const RESERVED: &[&str] = &[
@@ -940,6 +957,30 @@ const RESERVED: &[&str] = &[
 ];
 
 impl Parser {
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_DEPTH {
+            return Err(syntax(format!("expression nesting depth exceeds {MAX_DEPTH}")));
+        }
+        self.depth += 1;
+        let out = f(self);
+        self.depth -= 1;
+        out
+    }
+
+    fn with_chain<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let saved = self.depth;
+        let out = f(self);
+        self.depth = saved;
+        out
+    }
+
+    fn step_depth(&mut self) -> Result<()> {
+        if self.depth >= MAX_DEPTH {
+            return Err(syntax(format!("expression nesting depth exceeds {MAX_DEPTH}")));
+        }
+        self.depth += 1;
+        Ok(())
+    }
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -987,22 +1028,28 @@ impl Parser {
 
     fn expr(&mut self) -> Result<Expr> {
         let mut left = self.and()?;
-        while self.eat_keyword("OR") {
-            left = Expr::Binary(BinOp::Or, Box::new(left), Box::new(self.and()?));
-        }
-        Ok(left)
+        self.with_chain(|p| {
+            while p.eat_keyword("OR") {
+                p.step_depth()?;
+                left = Expr::Binary(BinOp::Or, Box::new(left), Box::new(p.and()?));
+            }
+            Ok(left)
+        })
     }
 
     fn and(&mut self) -> Result<Expr> {
         let mut left = self.not()?;
-        while self.eat_keyword("AND") {
-            left = Expr::Binary(BinOp::And, Box::new(left), Box::new(self.not()?));
-        }
-        Ok(left)
+        self.with_chain(|p| {
+            while p.eat_keyword("AND") {
+                p.step_depth()?;
+                left = Expr::Binary(BinOp::And, Box::new(left), Box::new(p.not()?));
+            }
+            Ok(left)
+        })
     }
 
     fn not(&mut self) -> Result<Expr> {
-        if self.eat_keyword("NOT") { Ok(Expr::Not(Box::new(self.not()?))) } else { self.comparison() }
+        if self.eat_keyword("NOT") { self.with_depth(|p| Ok(Expr::Not(Box::new(p.not()?)))) } else { self.comparison() }
     }
 
     fn comparison(&mut self) -> Result<Expr> {
@@ -1069,42 +1116,50 @@ impl Parser {
 
     fn additive(&mut self) -> Result<Expr> {
         let mut left = self.multiplicative()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Op("+")) => BinOp::Add,
-                Some(Token::Op("-")) => BinOp::Sub,
-                Some(Token::Op("||")) => BinOp::Concat,
-                _ => return Ok(left),
-            };
-            self.pos += 1;
-            left = Expr::Binary(op, Box::new(left), Box::new(self.multiplicative()?));
-        }
+        self.with_chain(|p| {
+            loop {
+                let op = match p.peek() {
+                    Some(Token::Op("+")) => BinOp::Add,
+                    Some(Token::Op("-")) => BinOp::Sub,
+                    Some(Token::Op("||")) => BinOp::Concat,
+                    _ => return Ok(left),
+                };
+                p.step_depth()?;
+                p.pos += 1;
+                left = Expr::Binary(op, Box::new(left), Box::new(p.multiplicative()?));
+            }
+        })
     }
 
     fn multiplicative(&mut self) -> Result<Expr> {
         let mut left = self.unary()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Op("*")) => BinOp::Mul,
-                Some(Token::Op("/")) => BinOp::Div,
-                Some(Token::Op("%")) => BinOp::Mod,
-                _ => return Ok(left),
-            };
-            self.pos += 1;
-            left = Expr::Binary(op, Box::new(left), Box::new(self.unary()?));
-        }
+        self.with_chain(|p| {
+            loop {
+                let op = match p.peek() {
+                    Some(Token::Op("*")) => BinOp::Mul,
+                    Some(Token::Op("/")) => BinOp::Div,
+                    Some(Token::Op("%")) => BinOp::Mod,
+                    _ => return Ok(left),
+                };
+                p.step_depth()?;
+                p.pos += 1;
+                left = Expr::Binary(op, Box::new(left), Box::new(p.unary()?));
+            }
+        })
     }
 
     fn unary(&mut self) -> Result<Expr> {
         if self.eat(&Token::Op("-")) {
-            return Ok(match self.unary()? {
-                Expr::Literal(Value::Int(i)) => Expr::Literal(Value::Int(-i)),
-                Expr::Literal(Value::Float(x)) => Expr::Literal(Value::Float(-x)),
-                e => Expr::Neg(Box::new(e)),
+            return self.with_depth(|p| {
+                Ok(match p.unary()? {
+                    Expr::Literal(Value::Int(i)) => Expr::Literal(Value::Int(-i)),
+                    Expr::Literal(Value::Float(x)) => Expr::Literal(Value::Float(-x)),
+                    e => Expr::Neg(Box::new(e)),
+                })
             });
         }
         if self.eat(&Token::Op("+")) {
-            return self.unary();
+            return self.with_depth(Self::unary);
         }
         self.primary()
     }
@@ -1116,25 +1171,28 @@ impl Parser {
             Some(Token::Str(s)) => Ok(Expr::Literal(Value::Text(s))),
             Some(Token::Quoted(s)) => Ok(Expr::Field(s)),
             Some(Token::LParen) => {
-                let e = self.expr()?;
+                let e = self.with_depth(Self::expr)?;
                 if !self.eat(&Token::RParen) {
                     return Err(syntax("expected ')'".into()));
                 }
                 Ok(e)
             }
             Some(Token::Ident(s)) if self.eat(&Token::LParen) => {
-                let mut args = Vec::new();
-                if !self.eat(&Token::RParen) {
-                    loop {
-                        args.push(self.expr()?);
-                        if self.eat(&Token::RParen) {
-                            break;
-                        }
-                        if !self.eat(&Token::Comma) {
-                            return Err(syntax("expected ',' or ')' in function".into()));
+                let args = self.with_depth(|p| {
+                    let mut args = Vec::new();
+                    if !p.eat(&Token::RParen) {
+                        loop {
+                            args.push(p.expr()?);
+                            if p.eat(&Token::RParen) {
+                                break;
+                            }
+                            if !p.eat(&Token::Comma) {
+                                return Err(syntax("expected ',' or ')' in function".into()));
+                            }
                         }
                     }
-                }
+                    Ok(args)
+                })?;
                 let name = s.to_ascii_uppercase();
                 spatial::validate_arity(&name, args.len())?;
                 Ok(Expr::Call(name, args))
@@ -1230,5 +1288,62 @@ mod tests {
         let s = Select::parse("select * from \"my layer\"").unwrap();
         assert!(s.columns.is_empty());
         assert_eq!(s.from, "my layer");
+    }
+
+    #[test]
+    fn three_valued_in_and_between_with_null_match_ogr_sql() {
+        let f = feature(Some("A"), Some(1), 1.0);
+        let eval_truth = |expr: &str| {
+            let bound = Expression::parse(expr).unwrap().bind(&schema()).unwrap();
+            truth(&bound.0, &f)
+        };
+        // IN / NOT IN with NULL in the list (GDAL 3.13.3 OGRSQL and ISO SQL):
+        assert_eq!(eval_truth("pop IN (1, NULL)"), Truth::of(true));
+        assert_eq!(eval_truth("pop IN (2, NULL)"), NULL_TRUTH);
+        assert_eq!(eval_truth("pop NOT IN (1, NULL)"), Truth::of(false));
+        assert_eq!(eval_truth("pop NOT IN (2, NULL)"), NULL_TRUTH);
+        assert!(!check("pop NOT IN (2, NULL)", &f));
+        assert!(!check("NOT (pop IN (2, NULL))", &f));
+        // BETWEEN / NOT BETWEEN with NULL bound (GDAL 3.13.3 OGRSQL returns NULL for both):
+        assert_eq!(eval_truth("pop BETWEEN 2 AND NULL"), NULL_TRUTH);
+        assert_eq!(eval_truth("pop NOT BETWEEN 2 AND NULL"), NULL_TRUTH);
+        assert_eq!(eval_truth("pop BETWEEN NULL AND 0"), NULL_TRUTH);
+        assert_eq!(eval_truth("pop NOT BETWEEN NULL AND 0"), NULL_TRUTH);
+        assert!(!check("pop BETWEEN 2 AND NULL", &f));
+        assert!(!check("pop NOT BETWEEN 2 AND NULL", &f));
+        // Non-NULL incomparable operands (blob vs text) must not be treated as NULL list items
+        // (verified against GDAL 3.13.3 OGRSQL: `raw NOT IN ('a', 'b')` is TRUE, while
+        // `raw NOT IN ('a', NULL)` is NULL).
+        let mut blob_schema = Schema::new();
+        blob_schema.add_field(FieldDef::new("raw", FieldType::Blob));
+        let mut blob_feature = Feature::new();
+        blob_feature.attributes = vec![FieldValue::Blob(vec![0xde, 0xad, 0xbe, 0xef])];
+        let eval_blob = |expr: &str| {
+            let bound = Expression::parse(expr).unwrap().bind(&blob_schema).unwrap();
+            truth(&bound.0, &blob_feature)
+        };
+        assert_eq!(eval_blob("raw IN ('a', 'b')"), Truth::of(false));
+        assert_eq!(eval_blob("raw NOT IN ('a', 'b')"), Truth::of(true));
+        assert_eq!(eval_blob("NOT (raw IN ('a', 'b'))"), Truth::of(true));
+        assert_eq!(eval_blob("raw IN ('a', NULL)"), NULL_TRUTH);
+        assert_eq!(eval_blob("raw NOT IN ('a', NULL)"), NULL_TRUTH);
+    }
+
+    #[test]
+    fn deeply_nested_sql_expressions_are_rejected() {
+        let parens = format!("{}pop = 1{}", "(".repeat(512), ")".repeat(512));
+        assert!(Expression::parse(&parens).unwrap_err().to_string().contains("depth"));
+        let nots = format!("{}pop = 1", "NOT ".repeat(512));
+        assert!(Expression::parse(&nots).unwrap_err().to_string().contains("depth"));
+        let unary = format!("{}1 = 1", "-".repeat(512));
+        assert!(Expression::parse(&unary).unwrap_err().to_string().contains("depth"));
+        let flat_add = format!("1{} = 0", " + 1".repeat(512));
+        assert!(Expression::parse(&flat_add).unwrap_err().to_string().contains("depth"));
+        let flat_mul = format!("1{} = 0", " * 1".repeat(512));
+        assert!(Expression::parse(&flat_mul).unwrap_err().to_string().contains("depth"));
+        let flat_and = format!("pop = 1{}", " AND pop = 1".repeat(512));
+        assert!(Expression::parse(&flat_and).unwrap_err().to_string().contains("depth"));
+        let flat_or = format!("pop = 1{}", " OR pop = 1".repeat(512));
+        assert!(Expression::parse(&flat_or).unwrap_err().to_string().contains("depth"));
     }
 }

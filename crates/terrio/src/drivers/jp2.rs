@@ -316,7 +316,9 @@ mod codec {
                 let comps = std::slice::from_raw_parts(img.comps, img.numcomps as usize);
                 let mut info = opj_get_cstr_info(codec);
                 let (tile, tile_origin, tiles, resolutions) = if info.is_null() {
-                    ((img.x1 - img.x0, img.y1 - img.y0), (img.x0, img.y0), (1, 1), 1)
+                    let w = super::checked_extent(img.x0, img.x1, "width")?;
+                    let h = super::checked_extent(img.y0, img.y1, "height")?;
+                    ((w, h), (img.x0, img.y0), (1, 1), 1)
                 } else {
                     let i = &*info;
                     let tccp = i.m_default_tile_info.tccp_info;
@@ -635,6 +637,16 @@ mod wasm_libc {
     }
 }
 
+/// Subtracts an image origin from its upper bound, rejecting inverted extents.
+fn checked_extent(start: u32, end: u32, axis: &str) -> Result<u32> {
+    end.checked_sub(start).ok_or_else(|| Error::InvalidData(format!("JPEG 2000 image {axis} underflow")))
+}
+
+/// Converts a 64-bit JP2 extended box length into the target address width without truncation.
+fn checked_extended_len<T: TryFrom<u64>>(raw: u64) -> Option<T> {
+    T::try_from(raw).ok()
+}
+
 /// The top-level boxes of a JP2 file: `(type, payload)`.
 fn boxes(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
     let mut out = Vec::new();
@@ -644,7 +656,12 @@ fn boxes(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
         let typ = [b[i + 4], b[i + 5], b[i + 6], b[i + 7]];
         let (header, total) = match len {
             0 => (8, b.len() - i),
-            1 if i + 16 <= b.len() => (16, u64::from_be_bytes(b[i + 8..i + 16].try_into().unwrap_or_default()) as usize),
+            1 if i + 16 <= b.len() => {
+                let Some(total) = checked_extended_len::<usize>(u64::from_be_bytes(b[i + 8..i + 16].try_into().unwrap_or_default())) else {
+                    break;
+                };
+                (16, total)
+            }
             _ => (8, len),
         };
         if total < header || i.checked_add(total).is_none_or(|end| end > b.len()) {
@@ -1540,6 +1557,7 @@ fn channel_definitions(bands: usize, metadata: &[crate::BandMetadata]) -> Result
 
 /// Writes a JP2 with a GeoJP2 box (see [`to_bytes`]); nodata goes to a `.aux.xml`
 /// sidecar.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write(
     r: &Raster,
     nodata: Option<f64>,
@@ -1547,10 +1565,11 @@ pub(crate) fn write(
     georeferenced: bool,
     geo_transform: Option<[f64; 6]>,
     band_metadata: &[crate::BandMetadata],
+    color_table: &[[u8; 4]],
     creation_options: &[(String, String)],
 ) -> Result<()> {
     common::write_replacing(path, to_bytes(r, georeferenced, geo_transform, band_metadata, creation_options)?)?;
-    common::write_pam_with(path, None, nodata, r.bands)
+    common::write_pam_with_bands(path, None, nodata, r.bands, band_metadata, color_table)
 }
 
 /// Encodes a raster as a JP2 file with a GeoJP2 box, unless it has neither a
@@ -1836,7 +1855,7 @@ mod tests {
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("t.jp2");
-        write(&r, Some(-1500.0), &p, true, None, &[], &[]).unwrap();
+        write(&r, Some(-1500.0), &p, true, None, &[], &[], &[]).unwrap();
         let ds = read(&p).unwrap();
         assert_eq!(ds.raster.data_i16().unwrap(), &data[..]);
         assert_eq!(ds.crs().epsg, Some(32611));
@@ -1858,7 +1877,7 @@ mod tests {
             let gt = [500000.0, 10.0, 0.0, 4100000.0, 0.0, -10.0];
             let r = common::make_raster(w, h, bands, data, gt, CrsInfo::from_epsg(32611), None).unwrap();
             let src = path(&format!("{name}.jp2"));
-            write(&r, Some(0.0), Path::new(&src), true, None, &[], &[]).unwrap();
+            write(&r, Some(0.0), Path::new(&src), true, None, &[], &[], &[]).unwrap();
             let Dataset::Raster(whole) = crate::open(&src).unwrap() else { panic!("not a raster") };
             for driver in [D::Cog, D::GTiff] {
                 let options = RasterWriteOptions { driver: Some(driver), compression: Some("DEFLATE".into()), ..Default::default() };
@@ -1949,6 +1968,24 @@ mod tests {
                 .collect();
             assert_eq!(got.raster.data.to_f64_vec(), expected, "window {roles:?}");
         }
+    }
+
+    #[test]
+    fn boxes_stop_cleanly_on_oversized_extended_length() {
+        // Exercise the narrowing check directly for 32-bit targets (where `as u32` would truncate
+        // 2^32 + 16 to 16) and the origin-extent underflow guard, plus end-to-end box scanning.
+        assert_eq!(super::checked_extended_len::<u32>((1u64 << 32) + 16), None);
+        assert_eq!(super::checked_extended_len::<u32>(u64::MAX), None);
+        assert_eq!(super::checked_extended_len::<u32>(16), Some(16));
+        assert!(matches!(super::checked_extent(10, 5, "width"), Err(Error::InvalidData(_))));
+        assert_eq!(super::checked_extent(5, 10, "width").unwrap(), 5);
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(b"free");
+        data.extend_from_slice(&((1u64 << 32) + 16).to_be_bytes());
+        data.extend_from_slice(b"trailing");
+        assert!(super::boxes(&data).is_empty());
     }
 
     /// Wraps a raw J2K codestream in a minimal valid JP2 container.

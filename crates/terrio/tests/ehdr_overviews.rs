@@ -98,6 +98,10 @@ fn builds_and_rebuilds_sidecar_without_changing_source() {
 
     let mut raster = LazyRaster::open(name).unwrap();
     assert_eq!(raster.overviews(), LEVELS);
+    let terrio::info::Info::Raster(info) = terrio::info::info_path(name, &Default::default()).unwrap() else {
+        panic!("expected raster info");
+    };
+    assert_eq!(info.overviews, LEVELS.map(|(w, h)| [w, h]));
     // As GDAL's EHdr band (also checked with GDAL 3.12.1), the base reports the header's
     // f64 declaration. Its Float32 pixels and the TIFF overview sentinel are rounded to f32.
     assert_eq!(raster.nodata(), Some(-0.1));
@@ -259,7 +263,8 @@ fn attached_overviews_expose_internal_and_sidecar_masks_at_each_level() {
             assert_eq!(source.read_level_mask(window, Some(i)).unwrap(), Some(expected.clone()));
             assert_eq!(source.read_mask(window, Some(i)).unwrap(), Some(expected));
         }
-        // A full-resolution sidecar must not shadow the overview dataset's own masks.
+        // GDAL 3.13.3: a base `.msk` does not shadow an `.ovr`'s internal masks, but suppresses
+        // `.ovr.msk` (never read or listed); overview masks then come from `.msk.ovr` when present.
         let base_mask = PathBuf::from(format!("{}.msk", path.display()));
         let config = RasterConfig { cols: 9, rows: 7, bands: 1, data_type: DataType::U8, ..Default::default() };
         let raster = Raster::from_data_native(config, RasterData::U8(vec![0; 63])).unwrap();
@@ -271,12 +276,34 @@ fn attached_overviews_expose_internal_and_sidecar_masks_at_each_level() {
         .unwrap();
         let mut source = LazyRaster::open(path.to_str().unwrap()).unwrap();
         assert_eq!(source.read_mask(Window::full(9, 7), None).unwrap(), Some(vec![0; 63]));
-        for (i, &(w, h)) in LEVELS.iter().enumerate() {
-            let window = Window::full(w, h);
-            let expected = reference.read_level_mask(window, i.checked_sub(1)).unwrap();
-            assert!(source.level_has_own_mask(i));
-            assert_eq!(source.read_level_mask(window, Some(i)).unwrap(), expected);
-            assert_eq!(source.read_mask(window, Some(i)).unwrap(), expected);
+        if !external_mask {
+            for (i, &(w, h)) in LEVELS.iter().enumerate() {
+                let window = Window::full(w, h);
+                let expected = reference.read_level_mask(window, i.checked_sub(1)).unwrap();
+                assert!(source.level_has_own_mask(i));
+                assert_eq!(source.read_level_mask(window, Some(i)).unwrap(), expected);
+                assert_eq!(source.read_mask(window, Some(i)).unwrap(), expected);
+            }
+        } else {
+            assert!(!source.file_list().unwrap().contains(&mask_path.to_string_lossy().into_owned()));
+            for (i, &(w, h)) in LEVELS.iter().enumerate() {
+                let window = Window::full(w, h);
+                assert!(!source.level_has_own_mask(i));
+                assert_eq!(source.read_level_mask(window, Some(i)).unwrap(), None);
+                assert_eq!(source.read_mask(window, Some(i)).unwrap(), None);
+            }
+            // With `.msk.ovr` present, the `.ovr` levels take the `.msk.ovr` images as their masks.
+            let msk_ovr = PathBuf::from(format!("{}.msk.ovr", path.display()));
+            std::fs::copy(&mask_path, &msk_ovr).unwrap();
+            let mut source = LazyRaster::open(path.to_str().unwrap()).unwrap();
+            assert!(source.file_list().unwrap().contains(&msk_ovr.to_string_lossy().into_owned()));
+            for (i, &(w, h)) in LEVELS.iter().enumerate() {
+                let window = Window::full(w, h);
+                let expected = reference.read_level_mask(window, i.checked_sub(1)).unwrap();
+                assert!(source.level_has_own_mask(i));
+                assert_eq!(source.read_level_mask(window, Some(i)).unwrap(), expected);
+                assert_eq!(source.read_mask(window, Some(i)).unwrap(), expected);
+            }
         }
     }
 }

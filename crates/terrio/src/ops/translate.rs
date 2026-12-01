@@ -847,7 +847,7 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     });
     let source_type = src.data_type();
     let palette_read = matches!(resampling, Resampling::Average | Resampling::Rms) && src.level_has_color_table(level);
-    let lazy = (src.is_lazy() || palette_read)
+    let lazy = (src.is_lazy() || !overviews.is_empty() || palette_read)
         && request.is_some()
         && o.scale.is_none()
         && o.exponent.is_none()

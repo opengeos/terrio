@@ -23,6 +23,7 @@ formats, local or remote, without GDAL::
 
 import sys as _sys
 from collections.abc import Iterator as _Iterator
+from contextlib import contextmanager as _contextmanager
 from typing import Any as _Any
 
 from terrio._terrio import (
@@ -111,6 +112,7 @@ from terrio._terrio import (
     list_layers,
     make_point,
     make_valid,
+    max_threads,
     merge_points,
     mosaic,
     mosaic_multidim,
@@ -158,6 +160,7 @@ from terrio._terrio import (
     set_field_type,
     set_geom_type,
     set_grid_search_paths,
+    set_max_threads,
     set_network_enabled,
     set_path_specific_option,
     sieve,
@@ -298,6 +301,7 @@ __all__ = [
     "iter_features",
     "list_layers",
     "make_point",
+    "max_threads",
     "merge_points",
     "mosaic",
     "network_stats",
@@ -356,9 +360,11 @@ __all__ = [
     "fill_nodata",
     "transform_points",
     "set_grid_search_paths",
+    "set_max_threads",
     "confine_grid_search_paths",
     "register_grid",
     "set_network_enabled",
+    "thread_limit",
     "list_crs",
     "translate",
     "vector_grid",
@@ -433,3 +439,29 @@ def iter_features(
     """
     for chunk in open_stream(path, layer, batch_size=batch_size, bbox=bbox):
         yield from chunk.__geo_interface__["features"]
+
+
+@_contextmanager
+def thread_limit(threads: int) -> _Iterator[None]:
+    """Limits the native worker threads used by terrio operations in this block.
+
+    Applies only to the calling thread and composes with nested ``thread_limit`` blocks
+    and any process-wide cap set by ``set_max_threads`` by taking the minimum. The
+    previous limit is always restored on exit, including after exceptions.
+
+    Args:
+        threads: Maximum number of worker threads (at least 1).
+
+    Yields:
+        None
+
+    Raises:
+        InvalidArgumentError: If ``threads`` is not a positive integer.
+    """
+    from terrio import _terrio
+
+    previous = _terrio._enter_thread_limit(threads)
+    try:
+        yield
+    finally:
+        _terrio._exit_thread_limit(previous)
