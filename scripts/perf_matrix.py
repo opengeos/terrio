@@ -4978,8 +4978,8 @@ def report(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
-# `counts`: representative reads over HTTP, whose bytes transferred and requests repeat exactly
-# from run to run, so a pull request's compare with its base's exactly, on any machine:
+# `counts`: representative reads over HTTP, whose bytes transferred and requests repeated exactly
+# from run to run (measured on one machine), so a pull request's compare with its base's exactly:
 # (format, fixture, accesses). Local reads are left out: their `rchar` also counts other files
 # (procfs) and varied by up to 8 KiB between runs; so are threaded reads, whose bytes vary with
 # which thread fetches a shared block first.
