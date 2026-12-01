@@ -1472,6 +1472,28 @@ fn sidecar_mask_declaration_refusals_are_not_discarded() {
     assert!(matches!(result, Err(terrio::Error::ResourceLimit(_))));
 }
 
+/// An oversized `.ovr` sidecar beside a non-TIFF raster propagates `Error::ResourceLimit` rather
+/// than being silently ignored, matching GeoTIFF `.tif.ovr` and `.msk` sidecars.
+#[test]
+fn sidecar_ovr_declaration_refusals_are_not_discarded() {
+    let _serial = serial();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("base.png");
+    let mut image = header(16, 16, 1);
+    image.raster.data = RasterData::U8(vec![1; 16 * 16]);
+    let png_options = RasterWriteOptions { driver: Some(RasterDriver::PNG), ..Default::default() };
+    terrio::write_raster_dataset(&image, path.to_str().unwrap(), &png_options).unwrap();
+    let mut ovr = header(32, 32, 1);
+    ovr.raster.data = RasterData::U8(vec![2; 32 * 32]);
+    let tiff_options = RasterWriteOptions { driver: Some(RasterDriver::GTiff), ..Default::default() };
+    let sidecar = directory.path().join("base.png.ovr");
+    terrio::write_raster_dataset(&ovr, sidecar.to_str().unwrap(), &tiff_options).unwrap();
+    // Without the limit, the matching `.ovr` attaches cleanly; under the limit, it is refused.
+    assert_eq!(terrio::open_raster_lazy(path.to_str().unwrap()).unwrap().overviews(), vec![(32, 32)]);
+    let result = scoped(&[("TERRIO_MAX_DECLARED_BYTES", "256")], || terrio::open_raster_lazy(path.to_str().unwrap()));
+    assert!(matches!(result, Err(terrio::Error::ResourceLimit(_))));
+}
+
 /// GDAL 3.13.3's VRT header declares its promoted band type without reading sources.
 #[test]
 fn opening_a_vrt_description_checks_its_declaration() {
