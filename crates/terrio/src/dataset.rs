@@ -2548,13 +2548,6 @@ impl RasterWriteOptions {
                 for b in &mut band_metadata {
                     b.color_table.clear();
                 }
-            } else if color_table.is_empty() && !band1_ct.is_empty() {
-                if band_metadata.is_empty() {
-                    band_metadata.push(BandMetadata::default());
-                }
-                if band_metadata[0].color_table.is_empty() {
-                    band_metadata[0].color_table = band1_ct.to_vec();
-                }
             }
         }
         // A caller requesting grayscale/unsupported palette compression writes indices
