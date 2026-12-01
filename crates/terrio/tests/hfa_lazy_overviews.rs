@@ -1250,6 +1250,78 @@ fn sibling_rrd_takes_precedence_over_unnamed_direct_aux_overviews() {
     assert_eq!(ov_rrd.raster.data.to_f64_vec(), vec![88.0; 64]);
 }
 
+#[test]
+fn external_named_reference_takes_precedence_over_local_node_and_missing_recovers_via_rrd() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. `scene.img` has a local `:Layer_1:_ss_2_` (value 11) AND names `other.img(:Layer_1:_ss_2_)`.
+    // When `other.img` exists (value 77), the exact external reference wins over local recovery.
+    let p_scene = dir.path().join("scene.img");
+    let p_other = dir.path().join("other.img");
+    {
+        let mut b = HfaBuilder::new();
+        let mut base = b.add_layer_node("Layer_1", "Eimg_Layer", (16, 16), 3, (16, 16));
+        let dms = b.add_edms_state(&[(vec![5u8; 256], true, false)]);
+        let mut ov_local = b.add_layer_node("_ss_2_", "Eimg_Layer_SubSample", (8, 8), 3, (8, 8));
+        let dms_local = b.add_edms_state(&[(vec![11u8; 64], true, false)]);
+        ov_local.children.push(dms_local);
+        let ov_local_off = b.finish_layer(ov_local, false);
+        let rrd_list = b.add_rrd_names_list(&["other.img(:Layer_1:_ss_2_)"]);
+        base.children.extend([dms, rrd_list, ov_local_off]);
+        b.finish_layer(base, true);
+        std::fs::write(&p_scene, b.finish()).unwrap();
+
+        let mut o = HfaBuilder::new();
+        let mut l_other = o.add_empty_layer_node("Layer_1");
+        let mut ov_ext = o.add_layer_node("_ss_2_", "Eimg_Layer_SubSample", (8, 8), 3, (8, 8));
+        let dms_ext = o.add_edms_state(&[(vec![77u8; 64], true, false)]);
+        ov_ext.children.push(dms_ext);
+        let ov_ext_off = o.finish_layer(ov_ext, false);
+        l_other.children.push(ov_ext_off);
+        o.finish_layer(l_other, true);
+        std::fs::write(&p_other, o.finish()).unwrap();
+    }
+    let mut l_ext = LazyRaster::open(p_scene.to_str().unwrap()).unwrap();
+    assert_eq!(l_ext.overviews(), vec![(8, 8)]);
+    let ov = l_ext.read_window(Window::new(0, 0, 8, 8), &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
+    assert_eq!(ov.raster.data.to_f64_vec(), vec![77.0; 64]);
+
+    // Removing `other.img` triggers renamed-file local recovery to `scene.img`'s `:Layer_1:_ss_2_`.
+    std::fs::remove_file(&p_other).unwrap();
+    let mut l_renamed = LazyRaster::open(p_scene.to_str().unwrap()).unwrap();
+    assert_eq!(l_renamed.overviews(), vec![(8, 8)]);
+    let ov_local = l_renamed.read_window(Window::new(0, 0, 8, 8), &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
+    assert_eq!(ov_local.raster.data.to_f64_vec(), vec![11.0; 64]);
+
+    // 2. Missing named `.aux` reference (`old.aux(:Layer_1:_ss_2_)`) recovers via sibling `.rrd`
+    // (matching GDAL 3.13.3 `hfaband.cpp`), regardless of the missing reference's extension.
+    let p_missing_aux = dir.path().join("recover.img");
+    let p_recover_rrd = dir.path().join("recover.rrd");
+    {
+        let mut b = HfaBuilder::new();
+        let mut base = b.add_layer_node("Layer_1", "Eimg_Layer", (16, 16), 3, (16, 16));
+        let dms = b.add_edms_state(&[(vec![9u8; 256], true, false)]);
+        let rrd_list = b.add_rrd_names_list(&["old.aux(:Layer_1:_ss_2_)"]);
+        base.children.extend([dms, rrd_list]);
+        b.finish_layer(base, true);
+        std::fs::write(&p_missing_aux, b.finish()).unwrap();
+
+        let mut r = HfaBuilder::new();
+        let mut l_rrd = r.add_empty_layer_node("Layer_1");
+        let mut ov2 = r.add_layer_node("_ss_2_", "Eimg_Layer_SubSample", (8, 8), 3, (8, 8));
+        let dms2 = r.add_edms_state(&[(vec![66u8; 64], true, false)]);
+        ov2.children.push(dms2);
+        let ov2_off = r.finish_layer(ov2, false);
+        l_rrd.children.push(ov2_off);
+        r.finish_layer(l_rrd, true);
+        std::fs::write(&p_recover_rrd, r.finish()).unwrap();
+    }
+    let mut l_rec = LazyRaster::open(p_missing_aux.to_str().unwrap()).unwrap();
+    assert_eq!(l_rec.overviews(), vec![(8, 8)]);
+    let ov_rec = l_rec.read_window(Window::new(0, 0, 8, 8), &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
+    assert_eq!(ov_rec.raster.data.to_f64_vec(), vec![66.0; 64]);
+}
+
 /// Live parity check against a GDAL 3.13.3 generated corpus (set `TERRIO_HFA_GDAL_CORPUS` to the
 /// directory containing `manifest.json` and run with `--ignored`).
 #[test]

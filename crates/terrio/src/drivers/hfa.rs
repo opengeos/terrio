@@ -1803,6 +1803,31 @@ struct OverviewTarget {
     path: Option<PathBuf>,
 }
 
+fn open_external_overview_target(
+    ext_path: PathBuf,
+    node_path: &str,
+    ext_cache: &mut HashMap<PathBuf, (Arc<RawBackend>, Node)>,
+    inputs: &mut Vec<String>,
+) -> Result<Option<OverviewTarget>> {
+    let (ext_file, ext_root) = match ext_cache.get(&ext_path) {
+        Some((f, r)) => (Arc::clone(f), r.clone()),
+        None => {
+            let Ok(f) = RawBackend::open_file(&ext_path) else { return Ok(None) };
+            let Ok(r) = f.root_node() else { return Ok(None) };
+            let p_str = ext_path.to_string_lossy().into_owned();
+            if !inputs.contains(&p_str) {
+                inputs.push(p_str);
+            }
+            ext_cache.insert(ext_path.clone(), (Arc::clone(&f), r.clone()));
+            (f, r)
+        }
+    };
+    let Some(node) = ext_file.find_by_path(&ext_root, node_path)? else {
+        return Ok(None);
+    };
+    Ok(Some(OverviewTarget { file: ext_file, node, path: Some(ext_path) }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_hfa_overview_target(
     self_file: &Arc<RawBackend>,
@@ -1831,45 +1856,45 @@ fn resolve_hfa_overview_target(
         }
         return Ok(None);
     };
-    // Renamed internal overview file: ref_file has the same extension as the base file (`.img`)
-    // and the referenced path resolves inside the base file itself.
     let ref_ext = ref_base.and_then(|b| Path::new(b).extension()).and_then(|e| e.to_str());
     let base_ext = img_path.extension().and_then(|e| e.to_str());
+    if sidecars_allowed {
+        // GDAL 3.13.3 (`hfaopen.cpp` / `hfaband.cpp`): try the exact referenced dependent file
+        // first unless its filename matched `self_name` above.
+        if let Some(base) = ref_base {
+            let dir = img_path.parent().unwrap_or_else(|| Path::new(""));
+            let direct = dir.join(base);
+            if direct.is_file() && direct != img_path {
+                return open_external_overview_target(direct, node_path, ext_cache, inputs);
+            }
+        }
+        // Missing named-file recovery: GDAL retries the current basename with `.rrd` regardless
+        // of the missing reference's extension.
+        let rrd_path = common::sibling(img_path, "rrd");
+        if rrd_path.is_file()
+            && rrd_path != img_path
+            && let Some(target) = open_external_overview_target(rrd_path, node_path, ext_cache, inputs)?
+        {
+            return Ok(Some(target));
+        }
+    }
+    // Renamed internal overview file: only after any enabled exact external reference (and
+    // sibling `.rrd` recovery) is unavailable, fall back to the local file when extensions match.
     if ref_ext.zip(base_ext).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
         && let Some(node) = self_file.find_by_path(self_root, node_path)?
     {
         return Ok(Some(OverviewTarget { file: Arc::clone(self_file), node, path: Some(img_path.to_path_buf()) }));
     }
-    if !sidecars_allowed {
-        return Ok(None);
-    }
-    let fallback_ext = ref_ext.unwrap_or("rrd");
-    let Some(ext_path) = resolve_referenced_file(img_path, ref_file, fallback_ext) else {
-        return Ok(None);
-    };
-    if ext_path == img_path {
-        if let Some(node) = self_file.find_by_path(self_root, node_path)? {
-            return Ok(Some(OverviewTarget { file: Arc::clone(self_file), node, path: Some(img_path.to_path_buf()) }));
+    if sidecars_allowed
+        && let Some(ext) = ref_ext
+        && !ext.eq_ignore_ascii_case("rrd")
+    {
+        let sib = common::sibling(img_path, ext);
+        if sib.is_file() && sib != img_path {
+            return open_external_overview_target(sib, node_path, ext_cache, inputs);
         }
-        return Ok(None);
     }
-    let (ext_file, ext_root) = match ext_cache.get(&ext_path) {
-        Some((f, r)) => (Arc::clone(f), r.clone()),
-        None => {
-            let Ok(f) = RawBackend::open_file(&ext_path) else { return Ok(None) };
-            let Ok(r) = f.root_node() else { return Ok(None) };
-            let p_str = ext_path.to_string_lossy().into_owned();
-            if !inputs.contains(&p_str) {
-                inputs.push(p_str);
-            }
-            ext_cache.insert(ext_path.clone(), (Arc::clone(&f), r.clone()));
-            (f, r)
-        }
-    };
-    let Some(node) = ext_file.find_by_path(&ext_root, node_path)? else {
-        return Ok(None);
-    };
-    Ok(Some(OverviewTarget { file: ext_file, node, path: Some(ext_path) }))
+    Ok(None)
 }
 
 /// Checks an HFA `.aux` sidecar (written by GDAL when `USE_RRD=YES` on a read-only `.img`) for
