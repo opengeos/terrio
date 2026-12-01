@@ -123,13 +123,19 @@ pub(crate) fn encode(r: &Raster, options: &[(String, String)]) -> Result<Vec<u8>
 
 /// Writes a WebP file, its world file and its CRS sidecar (with the nodata value, which
 /// GDAL keeps in its `.aux.xml` too).
-pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, options: &[(String, String)]) -> Result<()> {
+pub(crate) fn write(
+    r: &Raster,
+    nodata: Option<f64>,
+    path: &Path,
+    options: &[(String, String)],
+    band_metadata: &[BandMetadata],
+) -> Result<()> {
     let bytes = encode(r, options)?;
     let georeferenced = common::georeferenced(options);
     common::write_replacing(path, bytes)?;
     super::png::remove_stale_world_file(r, path, georeferenced)?;
     super::png::write_world_file(r, path, georeferenced)?;
-    common::write_pam_with(path, Some(&r.crs), nodata, r.bands)
+    common::write_pam_with_bands(path, Some(&r.crs), nodata, r.bands, band_metadata, &[])
 }
 
 /// Encodes opaque RGB with VP8 and keeps any transparency in a separate ALPH chunk.
@@ -411,7 +417,7 @@ mod tests {
         v[3 * n..].iter_mut().enumerate().for_each(|(i, a)| *a = if i % 2 == 0 { 255 } else { 77 });
         let gt = [500000.0, 10.0, 0.0, 4100000.0, 0.0, -10.0];
         let r = common::make_raster(5, 3, 4, RasterData::U8(v.clone()), gt, Default::default(), None).unwrap();
-        write(&r, None, &p, &[]).unwrap();
+        write(&r, None, &p, &[], &[]).unwrap();
         let ds = read(&p).unwrap();
         assert_eq!((ds.raster.cols, ds.raster.rows, ds.raster.bands), (5, 3, 4));
         let RasterData::U8(got) = &ds.raster.data else { panic!("Byte bands") };

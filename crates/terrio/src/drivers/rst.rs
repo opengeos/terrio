@@ -98,7 +98,13 @@ fn crs_from_ref(name: &str, path: &Path) -> Option<CrsInfo> {
 
 /// Writes an Idrisi raster: `.rst` and `.rdc`. Byte, Int16 and Float32 are stored as they are;
 /// other types become Int16 (Int8) or Float32.
-pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path) -> Result<()> {
+pub(crate) fn write(
+    r: &Raster,
+    nodata: Option<f64>,
+    path: &Path,
+    band_metadata: &[crate::BandMetadata],
+    color_table: &[[u8; 4]],
+) -> Result<()> {
     let (to, name) = match (r.data_type, r.bands) {
         (DataType::U8, 1) => (DataType::U8, "byte"),
         (DataType::U8, 3) => (DataType::U8, "RGB24"),
@@ -153,9 +159,7 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path) -> Result<()> 
     }
     h.push_str("legend cats : 0\nlineage     : \ncomment     : \n");
     common::write_replacing(path.with_extension("rdc"), h)?;
-    if pam {
-        common::write_pam(&data, &r.crs)?;
-    }
+    common::write_pam_with_bands(&data, pam.then_some(&r.crs), None, r.bands, band_metadata, color_table)?;
     Ok(())
 }
 

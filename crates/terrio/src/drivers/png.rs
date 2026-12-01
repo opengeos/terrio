@@ -141,12 +141,18 @@ pub(crate) fn read_jpeg(path: &Path) -> Result<RasterDataset> {
 }
 
 /// Writes a JPEG file (see [`encode_jpeg`]), its world file and its CRS sidecar.
-pub(crate) fn write_jpeg(r: &Raster, path: &Path, quality: Option<&str>, georeferenced: bool) -> Result<()> {
+pub(crate) fn write_jpeg(
+    r: &Raster,
+    path: &Path,
+    quality: Option<&str>,
+    georeferenced: bool,
+    band_metadata: &[BandMetadata],
+) -> Result<()> {
     let bytes = encode_jpeg(r, quality)?;
     common::write_replacing(path, bytes)?;
     remove_stale_world_file(r, path, georeferenced)?;
     write_world_file(r, path, georeferenced)?;
-    common::write_pam(path, &r.crs)
+    common::write_pam_with_bands(path, Some(&r.crs), None, r.bands, band_metadata, &[])
 }
 
 /// Encodes a JPEG as GDAL's JPEG driver does (`JPGDataset::CreateCopy`, GDAL 3.12.1, with
@@ -281,7 +287,15 @@ pub(crate) fn write_world_file(r: &Raster, path: &Path, georeferenced: bool) -> 
 /// [`crate::warnings`]). `zlevel` is the `ZLEVEL` creation option: the Deflate level of the image
 /// data, from 1 (the least effort) to 9 (the most), 6 when it is not given; another value is
 /// refused.
-pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, zlevel: Option<&str>, georeferenced: bool) -> Result<()> {
+pub(crate) fn write(
+    r: &Raster,
+    nodata: Option<f64>,
+    path: &Path,
+    zlevel: Option<&str>,
+    georeferenced: bool,
+    band_metadata: &[BandMetadata],
+    color_table: &[[u8; 4]],
+) -> Result<()> {
     let level = match zlevel {
         None => 6,
         Some(z) => z
@@ -291,7 +305,9 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, zlevel: Option
             .filter(|z| (1..=9).contains(z))
             .ok_or_else(|| Error::InvalidArgument(format!("invalid ZLEVEL '{z}' (1 to 9)")))?,
     };
+    let indexed = r.bands == 1 && matches!(r.data_type, DataType::U8 | DataType::I8) && !color_table.is_empty() && color_table.len() <= 256;
     let color = match r.bands {
+        1 if indexed => png::ColorType::Indexed,
         1 => png::ColorType::Grayscale,
         2 => png::ColorType::GrayscaleAlpha,
         3 => png::ColorType::Rgb,
@@ -323,7 +339,23 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, zlevel: Option
     enc.set_color(color);
     enc.set_depth(if sixteen { png::BitDepth::Sixteen } else { png::BitDepth::Eight });
     enc.set_deflate_compression(png::DeflateCompression::Level(level));
-    if let (Some(nd), png::ColorType::Grayscale) = (nodata, color)
+    if indexed {
+        let mut plte = Vec::with_capacity(color_table.len() * 3);
+        let mut trns = Vec::with_capacity(color_table.len());
+        let nodata_idx = nodata.filter(|nd| nd.is_finite() && *nd >= 0.0 && nd.fract() == 0.0).map(|nd| nd as usize);
+        for (i, c) in color_table.iter().enumerate() {
+            plte.extend_from_slice(&[c[0], c[1], c[2]]);
+            let alpha = if nodata_idx == Some(i) { 0 } else { c[3] };
+            trns.push(alpha);
+        }
+        enc.set_palette(plte);
+        while trns.last() == Some(&255) {
+            trns.pop();
+        }
+        if !trns.is_empty() {
+            enc.set_trns(trns);
+        }
+    } else if let (Some(nd), png::ColorType::Grayscale) = (nodata, color)
         && nd >= 0.0
         && nd <= if sixteen { 65535.0 } else { 255.0 }
         && nd.fract() == 0.0
@@ -336,7 +368,7 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, zlevel: Option
     file.into_inner().map_err(std::io::IntoInnerError::into_error)?.finish()?;
     remove_stale_world_file(r, path, georeferenced)?;
     write_world_file(r, path, georeferenced)?;
-    common::write_pam(path, &r.crs)
+    common::write_pam_with_bands(path, Some(&r.crs), None, r.bands, band_metadata, if indexed { &[] } else { color_table })
 }
 
 #[cfg(test)]
@@ -383,7 +415,7 @@ mod tests {
         // A grayscale PNG has no color table.
         let gray = common::make_raster(3, 2, 1, RasterData::U8(vec![0, 1, 2, 3, 4, 5]), common::NO_GEOTRANSFORM, Default::default(), None)
             .unwrap();
-        write(&gray, None, &p, None, true).unwrap();
+        write(&gray, None, &p, None, true, &[], &[]).unwrap();
         let ds = read(&p).unwrap();
         assert!(ds.color_table.is_empty());
         assert!(ds.band_metadata.is_empty());
@@ -399,7 +431,7 @@ mod tests {
         for (bands, names) in (1..=4).zip(expected) {
             let r = common::make_raster(2, 2, bands, RasterData::U8(vec![7; 4 * bands]), common::NO_GEOTRANSFORM, Default::default(), None)
                 .unwrap();
-            write(&r, None, &p, None, true).unwrap();
+            write(&r, None, &p, None, true, &[], &[]).unwrap();
             let ds = read(&p).unwrap();
             let got: Vec<&str> = ds.band_metadata.iter().filter_map(|m| m.color_interp.as_deref()).collect();
             assert_eq!(got, names, "{bands} bands");

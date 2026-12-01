@@ -14,7 +14,10 @@
 use super::common;
 use crate::dataset::fallible;
 use crate::formats::RasterDriver;
-use crate::{Error, RasterDataset, Result};
+use crate::{
+    BandMetadata, Error, RasterAttributeTable, RasterDataset, RatColumn, RatFieldType, RatFieldUsage, RatLinearBinning, RatTableType,
+    RatValue, Result,
+};
 use std::path::Path;
 use wbraster::DataType;
 use wbraster::raster::RasterData;
@@ -29,6 +32,8 @@ struct Node {
     next: u32,
     child: u32,
     data: u32,
+    data_size: u32,
+    name: String,
     kind: String,
 }
 
@@ -58,8 +63,17 @@ impl File {
         let a = at as usize;
         let child_off = a.checked_add(12).ok_or_else(|| bad("truncated"))?;
         let data_off = a.checked_add(16).ok_or_else(|| bad("truncated"))?;
+        let data_size_off = a.checked_add(20).ok_or_else(|| bad("truncated"))?;
+        let name_off = a.checked_add(24).ok_or_else(|| bad("truncated"))?;
         let kind_off = a.checked_add(88).ok_or_else(|| bad("truncated"))?;
-        Ok(Node { next: self.u32(a)?, child: self.u32(child_off)?, data: self.u32(data_off)?, kind: self.text(kind_off, 32) })
+        Ok(Node {
+            next: self.u32(a)?,
+            child: self.u32(child_off)?,
+            data: self.u32(data_off)?,
+            data_size: self.u32(data_size_off)?,
+            name: self.text(name_off, 64),
+            kind: self.text(kind_off, 32),
+        })
     }
 
     /// The children of a node, in order.
@@ -200,6 +214,165 @@ fn sample(b: &[u8], t: DataType) -> f64 {
     }
 }
 
+/// Converts an HFA `0.0..=1.0` floating-point color component to `0..=255` as GDAL 3.13.3's
+/// `HFARasterBand` / `HFARasterAttributeTable` scales `Red`, `Green`, `Blue` and `Opacity`.
+fn scale_hfa_color(v: f64) -> u8 {
+    if !v.is_finite() || v <= 0.0 {
+        0
+    } else if v >= 1.0 {
+        255
+    } else {
+        (v * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8
+    }
+}
+
+/// Reads an `Eimg_Layer`'s `Edsc_Table` (`Descriptor_Table`) into its optional color table and
+/// raster attribute table, matching GDAL 3.13.3's `HFAGetPCT` and `HFARasterAttributeTable`.
+fn read_descriptor_table(f: &File, children: &[Node], layer_type: u16) -> Result<(Vec<[u8; 4]>, Option<RasterAttributeTable>)> {
+    let Some(table) = children.iter().find(|c| c.kind == "Edsc_Table") else {
+        return Ok((Vec::new(), None));
+    };
+    let table_type = if layer_type == 0 { RatTableType::Thematic } else { RatTableType::Athematic };
+    let table_children = f.children(table)?;
+    let linear_binning = table_children.iter().find(|c| c.kind == "Edsc_BinFunction").and_then(|bf| {
+        if bf.data == 0 || bf.data_size < 22 {
+            return None;
+        }
+        let at = bf.data as usize;
+        let num_bins = f.u32(at).ok()? as i32;
+        let min_limit = f.f64(at.checked_add(6)?).ok()?;
+        let max_limit = f.f64(at.checked_add(14)?).ok()?;
+        let bin_limits_count = if bf.data_size >= 26 { f.u32(at.checked_add(22)?).ok().unwrap_or(0) } else { 0 };
+        (num_bins > 1 && bin_limits_count == 0 && min_limit.is_finite() && max_limit.is_finite())
+            .then(|| RatLinearBinning { row0_min: min_limit, bin_size: (max_limit - min_limit) / f64::from(num_bins - 1) })
+    });
+
+    let mut columns = Vec::new();
+    let mut col_data: Vec<Vec<RatValue>> = Vec::new();
+    for col in table_children.iter().filter(|c| c.kind == "Edsc_Column" && c.data != 0) {
+        let cd = col.data as usize;
+        let Ok(col_rows) = f.u32(cd).map(|v| v as usize) else { continue };
+        let Ok(data_ptr) = cd.checked_add(4).ok_or_else(|| bad("truncated")).and_then(|o| f.u32(o)).map(|v| v as usize) else {
+            continue;
+        };
+        let Ok(raw_type) = cd.checked_add(8).ok_or_else(|| bad("truncated")).and_then(|o| f.u16(o)) else { continue };
+        let Ok(max_chars) = cd.checked_add(10).ok_or_else(|| bad("truncated")).and_then(|o| f.u32(o)).map(|v| v as usize) else {
+            continue;
+        };
+        let usage = match col.name.as_str() {
+            "Histogram" => RatFieldUsage::PixelCount,
+            "Class_Names" => RatFieldUsage::Name,
+            "Red" => RatFieldUsage::Red,
+            "Green" => RatFieldUsage::Green,
+            "Blue" => RatFieldUsage::Blue,
+            "Opacity" => RatFieldUsage::Alpha,
+            _ => RatFieldUsage::Generic,
+        };
+        let is_color = matches!(usage, RatFieldUsage::Red | RatFieldUsage::Green | RatFieldUsage::Blue | RatFieldUsage::Alpha);
+        let decoded = match raw_type {
+            0 => {
+                // Integer (i32)
+                let Some(bytes) = col_rows.checked_mul(4) else { continue };
+                let Some(end) = data_ptr.checked_add(bytes) else { continue };
+                if col_rows > 0 && (data_ptr == 0 || end > f.b.len()) {
+                    continue;
+                }
+                let mut vals = Vec::with_capacity(col_rows);
+                for i in 0..col_rows {
+                    let v = f.u32(data_ptr + i * 4)? as i32;
+                    vals.push(RatValue::Integer(v));
+                }
+                (RatFieldType::Integer, vals)
+            }
+            1 => {
+                // Real (f64); color columns are scaled from 0..1 to 0..255 integers as GDAL does.
+                let Some(bytes) = col_rows.checked_mul(8) else { continue };
+                let Some(end) = data_ptr.checked_add(bytes) else { continue };
+                if col_rows > 0 && (data_ptr == 0 || end > f.b.len()) {
+                    continue;
+                }
+                let mut vals = Vec::with_capacity(col_rows);
+                if is_color {
+                    for i in 0..col_rows {
+                        let v = f.f64(data_ptr + i * 8)?;
+                        vals.push(RatValue::Integer(i32::from(scale_hfa_color(v))));
+                    }
+                    (RatFieldType::Integer, vals)
+                } else {
+                    for i in 0..col_rows {
+                        vals.push(RatValue::Real(f.f64(data_ptr + i * 8)?));
+                    }
+                    (RatFieldType::Real, vals)
+                }
+            }
+            3 => {
+                // String (fixed max_chars bytes per row, NUL-terminated)
+                if max_chars == 0 {
+                    if col_rows > 1_000_000 {
+                        continue;
+                    }
+                    (RatFieldType::String, vec![RatValue::String(String::new()); col_rows])
+                } else {
+                    let Some(bytes) = col_rows.checked_mul(max_chars) else { continue };
+                    let Some(end) = data_ptr.checked_add(bytes) else { continue };
+                    if col_rows > 0 && (data_ptr == 0 || end > f.b.len()) {
+                        continue;
+                    }
+                    let mut vals = Vec::with_capacity(col_rows);
+                    for i in 0..col_rows {
+                        vals.push(RatValue::String(f.text(data_ptr + i * max_chars, max_chars)));
+                    }
+                    (RatFieldType::String, vals)
+                }
+            }
+            _ => continue,
+        };
+        columns.push(RatColumn { name: col.name.clone(), field_type: decoded.0, usage });
+        col_data.push(decoded.1);
+    }
+
+    if columns.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+
+    let num_rows = col_data.iter().map(Vec::len).max().unwrap_or(0);
+    let mut rows = Vec::with_capacity(num_rows);
+    for r in 0..num_rows {
+        let mut row = Vec::with_capacity(columns.len());
+        for (c, col) in columns.iter().enumerate() {
+            let val = col_data[c].get(r).cloned().unwrap_or_else(|| col.field_type.default_value());
+            row.push(val);
+        }
+        rows.push(row);
+    }
+
+    let col_idx = |u: RatFieldUsage| columns.iter().position(|c| c.usage == u);
+    let mut color_table = Vec::new();
+    if let (Some(ri), Some(gi), Some(bi)) = (col_idx(RatFieldUsage::Red), col_idx(RatFieldUsage::Green), col_idx(RatFieldUsage::Blue))
+        && num_rows > 0
+    {
+        let ai = col_idx(RatFieldUsage::Alpha);
+        let to_u8 = |v: &RatValue| -> u8 {
+            match v {
+                RatValue::Integer(x) => (*x).clamp(0, 255) as u8,
+                RatValue::Real(x) => scale_hfa_color(*x),
+                _ => 0,
+            }
+        };
+        color_table.reserve(num_rows);
+        for row in &rows {
+            let r = to_u8(&row[ri]);
+            let g = to_u8(&row[gi]);
+            let b = to_u8(&row[bi]);
+            let a = ai.map_or(255, |idx| to_u8(&row[idx]));
+            color_table.push([r, g, b, a]);
+        }
+    }
+
+    let rat = Some(RasterAttributeTable { table_type, linear_binning, columns, rows });
+    Ok((color_table, rat))
+}
+
 /// Reads an Imagine file: every raster layer is a band.
 pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
     let f = File { b: std::fs::read(path)? };
@@ -225,17 +398,40 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
     let mut values = Vec::new();
     let mut nodata = None;
     let mut map_info = None;
-    for layer in &layers {
+    let mut color_table = Vec::new();
+    let mut band_metadata = Vec::with_capacity(layers.len());
+    for (layer_idx, layer) in layers.iter().enumerate() {
         let d = layer.data as usize;
         if (f.u32(d)? as usize, f.u32(d + 4)? as usize) != (cols, rows) {
             return Err(Error::Unsupported("Imagine layers of different sizes are not supported".into()));
         }
+        let layer_type = f.u16(d + 8)?;
         let (t, bits) = pixel_type(f.u16(d + 10)?)?;
         if t != data_type {
             return Err(Error::Unsupported("Imagine layers of different types are not supported".into()));
         }
         let (bw, bh) = (f.u32(d + 12)? as usize, f.u32(d + 16)? as usize);
         let children = f.children(layer)?;
+        let (palette, rat) = read_descriptor_table(&f, &children, layer_type)?;
+        let mut items = Vec::new();
+        if let Some(lt) = match layer_type {
+            0 => Some("thematic"),
+            1 => Some("athematic"),
+            _ => None,
+        } {
+            items.push(("LAYER_TYPE".to_string(), lt.to_string()));
+        }
+        let color_interp = if !palette.is_empty() { Some("Palette".to_string()) } else { None };
+        if layer_idx == 0 && !palette.is_empty() {
+            color_table = palette;
+        }
+        band_metadata.push(BandMetadata {
+            description: (!layer.name.is_empty()).then(|| layer.name.clone()),
+            color_interp,
+            items,
+            rat,
+            ..Default::default()
+        });
         if let Some(nd) = children.iter().find(|c| c.kind == "Eimg_NonInitializedValue") {
             // A pointer (count, offset), then a base data header (rows, columns, type,
             // object type) and the value.
@@ -329,7 +525,10 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
     let data = RasterData::from_f64_vec(data_type, values);
     let crs = super::nodata::hfa_pe_string(path).unwrap_or_default();
     let raster = common::make_raster(cols, rows, layers.len(), data, gt, crs, nodata)?;
-    Ok(RasterDataset::with_driver(raster, RasterDriver::HFA, nodata.is_some()))
+    let mut ds = RasterDataset::with_driver(raster, RasterDriver::HFA, nodata.is_some());
+    ds.color_table = color_table;
+    ds.band_metadata = band_metadata;
+    Ok(ds)
 }
 
 #[cfg(test)]

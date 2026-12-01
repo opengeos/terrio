@@ -285,18 +285,12 @@ fn plan(source: &LazyRaster, options: &RenderOptions) -> Result<Plan> {
     if count == 0 {
         return Err(Error::InvalidArgument("the raster has no bands".into()));
     }
-    // A GeoTIFF's band color interpretations, with those of its `.aux.xml` sidecar, and its
-    // palette are in its header, not in `LazyRaster::band_metadata` and `color_table`.
     let header = source.header();
     let band_with = |name: &str| -> Option<usize> {
         header.band_metadata.iter().position(|m| m.color_interp.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(name))).map(|i| i + 1)
     };
     let byte = source.data_type() == DataType::U8;
-    let palette = if source.color_table().is_empty() {
-        crate::ops::palette::color_table(&header).unwrap_or_default()
-    } else {
-        source.color_table().to_vec()
-    };
+    let palette = crate::ops::palette::color_table(&header).unwrap_or_default();
     let mut bands = options.bands.clone();
     if let Some(b) = bands.iter().find(|b| **b == 0 || **b > count) {
         return Err(Error::InvalidArgument(format!("no band {b}: the raster has {count} band(s)")));

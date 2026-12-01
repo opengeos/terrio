@@ -2353,6 +2353,15 @@ fn gdal_metadata_xml(
     for (k, v) in image_structure {
         item(k, v, None, None, Some("IMAGE_STRUCTURE"));
     }
+    drop(item);
+    for (i, b) in bands.iter().enumerate() {
+        if let Some(rat) = b.rat.as_ref().filter(|r| !r.is_empty()) {
+            xml.push_str(&format!("  <Item name=\"DEFAULT_RASTER_ATTRIBUTE_TABLE\" sample=\"{i}\" role=\"rat\">\n"));
+            xml.push_str(&crate::rat::format_rat_xml(rat, 4));
+            xml.push_str("  </Item>\n");
+            any = true;
+        }
+    }
     xml.push_str("</GDALMetadata>");
     any.then_some(xml)
 }
