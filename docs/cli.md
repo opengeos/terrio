@@ -3964,8 +3964,9 @@ one-dimensional indexing variables to plan the mosaic but fetches data only for 
 Python `mosaic_multidim(sources, dst=None, arrays=None)` and JavaScript
 `mosaicMultidim(sources, {arrays})` expose the same engine. Numeric values retain
 their native types, including Int64/UInt64 precision. Input handles may be closed
-after construction; mosaic views keep their sources alive. netCDF snapshots
-currently materialize arrays; Zarr snapshots iterate output chunks.
+after construction; mosaic views keep their sources alive. Native numeric netCDF
+snapshots and Zarr snapshots copy bounded source windows. Compound-attribute
+netCDF snapshots, explicit byte exports and WASM serialization use the buffered encoder.
 
 Selected arrays automatically retain their auxiliary coordinates, CF bounds and scalar
 CRS definitions. Auxiliary coordinates and bounds must resolve to the same array paths
@@ -3991,8 +3992,9 @@ equal coordinates deduplicated in either direction.
 Coordinate planning checks the actual in-memory element width before reading
 coordinates or allocating generated grids. Combined input coordinate storage per
 axis and each generated coordinate buffer are limited to 256 MiB. This is not a
-cap on data-array size: views remain lazy, Zarr writes iterate chunks, and netCDF
-snapshots materialize the requested data. String/compound arrays, serialized multidimensional VRT output,
+cap on data-array size: views remain lazy, and native numeric netCDF snapshots and
+Zarr writes iterate chunks. Compound-attribute netCDF snapshots, explicit byte exports
+and WASM serialization materialize arrays and encoded output. String/compound arrays, serialized multidimensional VRT output,
 creation/open options, automatic glob/list-file expansion and replacement of
 existing outputs are outside this supported subset. Output replacement is refused
 before writing. Descending axes work directly in Terrio; comparisons normalize

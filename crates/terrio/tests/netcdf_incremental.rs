@@ -93,7 +93,7 @@ fn compressed_windows_are_order_independent_with_typed_fill_and_scalar() {
     );
     assert_eq!(ds.array("crs").unwrap().read().unwrap().values().unwrap(), json!([4326]));
     assert!(
-        matches!(ds.array("value").unwrap().read().unwrap().data().unwrap(), wbraster::raster::RasterData::F32(v) if v.iter().all(|v|v.is_nan()))
+        matches!(ds.array("value").unwrap().read().unwrap().data().unwrap(), wbraster::raster::RasterData::F32(v) if v.iter().all(|v| v.is_nan()))
     );
     assert_eq!(ds.root.attribute_type("zero"), Some(DataType::I32));
     assert_eq!(ds.root.attributes["exact"], json!(9007199254741001i64));
@@ -144,10 +144,12 @@ fn new_writers_discard_unclosed_output_and_refuse_racing_destinations() {
     let path = temp.path().join("staged.nc");
     drop(NetcdfWriter::create(&path, &schema(0)).unwrap());
     assert!(!path.exists());
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
     let writer = NetcdfWriter::create(&path, &schema(0)).unwrap();
     std::fs::write(&path, b"existing").unwrap();
     assert!(writer.close().is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
 }
 #[test]
 fn prior_byte_encoder_files_keep_v1_chunk_prefixes_on_append() {
@@ -214,7 +216,10 @@ fn record_append_extends_dimension_only_scales() {
 
 #[test]
 fn shared_json_schema_declares_no_payload_and_rejects_mistyped_attributes() {
-    let ds=Dataset::from_schema_json(r#"{"dimensions":[{"name":"n","size":1099511627776}],"arrays":[{"name":"v","data_type":"Int64","dimensions":["n"],"attributes":{"exact":9007199254741001},"attribute_types":{"exact":"Int64"}}]}"#).unwrap();
+    let ds = Dataset::from_schema_json(
+        r#"{"dimensions":[{"name":"n","size":1099511627776}],"arrays":[{"name":"v","data_type":"Int64","dimensions":["n"],"attributes":{"exact":9007199254741001},"attribute_types":{"exact":"Int64"}}]}"#,
+    )
+    .unwrap();
     assert_eq!(ds.array("v").unwrap().shape(), [1099511627776]);
     assert!(ds.array("v").unwrap().read().is_err());
     assert!(
@@ -225,6 +230,309 @@ fn shared_json_schema_declares_no_payload_and_rejects_mistyped_attributes() {
     );
     assert!(Dataset::from_schema_json(r#"{"arrays":[{"name":"v","data_type":"Byte","dimensions":["missing"]}]}"#).is_err());
     assert!(Dataset::from_schema_json(r#"{"dimensions":[],"typo":true}"#).is_err());
+}
+
+#[test]
+fn declared_empty_arrays_and_empty_views_have_no_readable_payload() {
+    for size in [0, 3] {
+        let array = declared("/v", DataType::U8, vec![dim("n", size, false, false)], vec![], json!({}));
+        assert!(array.view().slice_axis(0, 0, 0, 1).unwrap().read().is_err());
+        if size == 0 {
+            assert!(array.read().is_err());
+        }
+        let backed = Array::from_bytes(array.info, vec![0; size]).unwrap();
+        let empty = backed.view().slice_axis(0, 0, 0, 1).unwrap().read().unwrap();
+        assert_eq!(empty.shape, [0]);
+        assert!(empty.bytes.is_empty());
+    }
+}
+
+#[test]
+fn fill_attribute_type_must_match_the_array_before_creating_output() {
+    let mut array = declared("/v", DataType::U8, vec![], vec![], json!({"_FillValue":255}));
+    assert!(array.set_attribute_type("_FillValue", DataType::I64).is_err());
+    array.set_attribute_type("_FillValue", DataType::U8).unwrap();
+    array.info.data_type = DataType::U16;
+    let mut root = Group::new("/");
+    root.arrays.push(array);
+    let dataset = Dataset { driver: "Memory".into(), root };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("invalid.nc");
+    assert!(NetcdfWriter::create(&path, &dataset).is_err());
+    assert!(dataset.write(path.to_str().unwrap()).is_err());
+    assert!(dataset.to_netcdf_bytes().is_err());
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    for kind in ["Int64", "UInt16"] {
+        let schema =
+            json!({"arrays":[{"name":"v","data_type":"Byte","attributes":{"_FillValue":255},"attribute_types":{"_FillValue":kind}}]});
+        assert!(Dataset::from_schema_json(&schema.to_string()).is_err());
+    }
+    let schema = r#"{"attributes":{"_FillValue":255},"attribute_types":{"_FillValue":"Int64"},"arrays":[{"name":"v","data_type":"Byte","attributes":{"_FillValue":255},"attribute_types":{"_FillValue":"Byte"}}]}"#;
+    assert!(Dataset::from_schema_json(schema).is_ok());
+}
+
+#[cfg(feature = "zarr")]
+#[test]
+fn imported_fill_attribute_types_cannot_bypass_export_validation() {
+    let dataset = multidim::open_zarr_store(vec![
+        (".zgroup".into(), br#"{"zarr_format":2}"#.to_vec()),
+        (
+            "v/.zarray".into(),
+            br#"{"zarr_format":2,"shape":[1],"chunks":[1],"dtype":"|u1","compressor":null,"fill_value":255,"order":"C","filters":null}"#
+                .to_vec(),
+        ),
+        ("v/.zattrs".into(), br#"{"_ARRAY_DIMENSIONS":["n"],"_FillValue":255,"_terrio_attribute_types":{"_FillValue":"Int64"}}"#.to_vec()),
+        ("v/0".into(), vec![0]),
+    ])
+    .unwrap();
+    assert_eq!(dataset.array("v").unwrap().attribute_type("_FillValue"), Some(DataType::I64));
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("invalid-import.nc");
+    assert!(NetcdfWriter::create(&path, &dataset).is_err());
+    assert!(dataset.write(path.to_str().unwrap()).is_err());
+    assert!(dataset.to_netcdf_bytes().is_err());
+    assert!(dataset.to_zarr_store().is_err());
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+fn auxiliary_schema() -> Dataset {
+    let mut root = Group::new("/");
+    let dimensions = vec![dim("y", 2, false, true), dim("x", 3, false, true)];
+    root.dimensions = dimensions.clone();
+    for dimension in &dimensions {
+        root.arrays.push(declared(&dimension.path, DataType::I64, vec![dimension.clone()], vec![], json!({})));
+    }
+    root.arrays.push(declared("/lat", DataType::I64, dimensions.clone(), vec![], json!({"standard_name":"latitude"})));
+    root.arrays.push(declared("/lon", DataType::I64, dimensions.clone(), vec![], json!({"standard_name":"longitude"})));
+    root.arrays.push(declared("/height", DataType::I64, vec![], vec![], json!({"standard_name":"height"})));
+    let mut science = Group::new("/science");
+    let mut value = declared("/science/value", DataType::I64, dimensions, vec![], json!({}));
+    value.info.coordinates = ["/y", "/x", "/lat", "/lon", "/height"].map(str::to_owned).to_vec();
+    science.arrays.push(value);
+    root.groups.push(science);
+    Dataset { driver: "Memory".into(), root }
+}
+
+fn check_auxiliaries(dataset: &Dataset, expected: &str) {
+    let value = dataset.array("science/value").unwrap();
+    assert_eq!(value.info.attributes["coordinates"], expected);
+    let mut coordinates = value.info.coordinates.clone();
+    coordinates.sort();
+    assert_eq!(coordinates, ["/height", "/lat", "/lon", "/x", "/y"]);
+    assert!(dataset.array("x").unwrap().info.attributes.get("coordinates").is_none());
+}
+
+#[test]
+fn auxiliary_coordinates_survive_create_snapshot_bytes_and_zarr() {
+    for explicit in [None, Some("lat lon height x y"), Some("../height /lon ../lat /x /y lat")] {
+        let mut schema = auxiliary_schema();
+        if let Some(raw) = explicit {
+            schema.root.groups[0].arrays[0].info.attributes["coordinates"] = json!(raw);
+        }
+        let expected = explicit.unwrap_or("height lat lon");
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("auxiliary.nc");
+        NetcdfWriter::create(&path, &schema).unwrap().close().unwrap();
+        let opened = multidim::open(path.to_str().unwrap()).unwrap();
+        check_auxiliaries(&opened, expected);
+        fn back_arrays(group: &mut Group) {
+            for array in &mut group.arrays {
+                let bytes = vec![0; array.shape().iter().product::<usize>() * array.info.data_type.size_bytes()];
+                *array = Array::from_bytes(array.info.clone(), bytes).unwrap();
+            }
+            for child in &mut group.groups {
+                back_arrays(child);
+            }
+        }
+        // Export the original model too: reopening the native file has already synthesized
+        // the attribute and would hide an omission confined to another export path.
+        back_arrays(&mut schema.root);
+        check_auxiliaries(&multidim::open_bytes(&schema.to_netcdf_bytes().unwrap()).unwrap(), expected);
+        let copy = temp.path().join("snapshot.nc");
+        schema.write(copy.to_str().unwrap()).unwrap();
+        check_auxiliaries(&multidim::open(copy.to_str().unwrap()).unwrap(), expected);
+        check_auxiliaries(&multidim::open_bytes(&opened.to_netcdf_bytes().unwrap()).unwrap(), expected);
+        #[cfg(feature = "zarr")]
+        {
+            let store = temp.path().join("auxiliary.zarr");
+            schema.write(store.to_str().unwrap()).unwrap();
+            check_auxiliaries(&multidim::open(store.to_str().unwrap()).unwrap(), expected);
+            check_auxiliaries(&multidim::open_zarr_store(schema.to_zarr_store().unwrap()).unwrap(), expected);
+            check_auxiliaries(&multidim::open_zarr_store(opened.to_zarr_store().unwrap()).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn model_only_auxiliaries_use_local_names_unless_a_group_shadows_them() {
+    let mut schema = auxiliary_schema();
+    let science = &mut schema.root.groups[0];
+    science.arrays[0].info.coordinates = ["y", "x", "../lat", "../lon", "height"].map(str::to_owned).to_vec();
+    science.arrays.push(declared("/science/lat", DataType::I64, vec![], vec![], json!({})));
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("model-shadow.nc");
+    NetcdfWriter::create(&path, &schema).unwrap().close().unwrap();
+    check_auxiliaries(&multidim::open(path.to_str().unwrap()).unwrap(), "height /lat lon");
+}
+
+#[test]
+fn imported_partially_resolved_auxiliaries_refuse_dangling_attribute_tokens() {
+    let mut schema = auxiliary_schema();
+    let value = &mut schema.root.groups[0].arrays[0];
+    value.info.coordinates.clear();
+    value.info.attributes["coordinates"] = json!("lat missing");
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("attribute-only.nc");
+    NetcdfWriter::create(&path, &schema).unwrap().close().unwrap();
+    let imported = multidim::open(path.to_str().unwrap()).unwrap();
+    assert!(imported.array("science/value").unwrap().info.coordinates.contains(&"/lat".into()));
+    assert!(imported.to_netcdf_bytes().is_err());
+    let copy = temp.path().join("rejected.nc");
+    assert!(imported.write(copy.to_str().unwrap()).is_err());
+    assert!(!copy.exists());
+}
+
+#[test]
+fn generated_auxiliary_tokens_refuse_whitespace_but_allow_safe_local_names_in_spaced_groups() {
+    fn scalar(path: &str) -> Array {
+        Array::from_bytes(declared(path, DataType::I64, vec![], vec![], json!({})).info, vec![0; 8]).unwrap()
+    }
+    for (spaced_basename, shadowed) in [(true, false), (false, true), (false, false)] {
+        let mut root = Group::new("/");
+        let auxiliary = if spaced_basename { "/aux coord" } else { "/spaced group/lat" };
+        let mut value = scalar(if spaced_basename { "/value" } else { "/spaced group/nested/value" });
+        value.info.coordinates.push(auxiliary.into());
+        let value_path = value.info.path.clone();
+        if spaced_basename {
+            root.arrays = vec![scalar(auxiliary), value];
+        } else {
+            let mut parent = Group::new("/spaced group");
+            parent.arrays.push(scalar(auxiliary));
+            let mut child = Group::new("/spaced group/nested");
+            child.arrays.push(value);
+            if shadowed {
+                child.arrays.push(scalar("/spaced group/nested/lat"));
+            }
+            parent.groups.push(child);
+            root.groups.push(parent);
+        }
+        let dataset = Dataset { driver: "Memory".into(), root };
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("tokens.nc");
+        if spaced_basename || shadowed {
+            let error = match NetcdfWriter::create(&path, &dataset) {
+                Ok(_) => panic!("unencodable coordinate reference was accepted"),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains("coordinate reference containing whitespace"), "{error}");
+            assert!(dataset.write(path.to_str().unwrap()).is_err());
+            assert!(dataset.to_netcdf_bytes().is_err());
+            #[cfg(feature = "zarr")]
+            assert!(dataset.to_zarr_store().is_err());
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+        } else {
+            NetcdfWriter::create(&path, &dataset).unwrap().close().unwrap();
+            for opened in
+                [multidim::open(path.to_str().unwrap()).unwrap(), multidim::open_bytes(&dataset.to_netcdf_bytes().unwrap()).unwrap()]
+            {
+                let array = opened.array(&value_path).unwrap();
+                assert_eq!(array.info.attributes["coordinates"], "lat");
+                assert_eq!(array.info.coordinates, [auxiliary]);
+            }
+            #[cfg(feature = "zarr")]
+            assert_eq!(
+                multidim::open_zarr_store(dataset.to_zarr_store().unwrap()).unwrap().array(&value_path).unwrap().info.coordinates,
+                [auxiliary]
+            );
+        }
+    }
+}
+
+#[test]
+fn coordinate_conflicts_and_unresolved_model_references_reject_before_publication() {
+    for (model, explicit) in [
+        (vec!["/lat", "/lon", "/height"], json!("lat lon height")),
+        (vec!["/lat", "/missing"], json!("/lat")),
+        (vec!["/lat"], json!("missing")),
+        (vec!["/lat"], json!("/lon")),
+        (vec!["/lat"], json!(42)),
+    ] {
+        let mut schema = auxiliary_schema();
+        let science = &mut schema.root.groups[0];
+        science.arrays[0].info.coordinates = model.into_iter().map(str::to_owned).collect();
+        science.arrays[0].info.attributes["coordinates"] = explicit;
+        science.arrays.push(declared("/science/lat", DataType::I64, vec![], vec![], json!({})));
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("conflict.nc");
+        assert!(NetcdfWriter::create(&path, &schema).is_err());
+        assert!(schema.write(path.to_str().unwrap()).is_err());
+        assert!(schema.to_netcdf_bytes().is_err());
+        #[cfg(feature = "zarr")]
+        assert!(schema.to_zarr_store().is_err());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn explicit_auxiliaries_keep_attribute_only_and_shadowed_absolute_references() {
+    for model in [vec![], vec!["/x", "/y"], vec!["/x", "/y", "/lat", "/lon", "/height"]] {
+        let mut schema = auxiliary_schema();
+        let science = &mut schema.root.groups[0];
+        science.arrays[0].info.coordinates = model.into_iter().map(str::to_owned).collect();
+        science.arrays[0].info.attributes["coordinates"] = json!("/lat ../lon /height");
+        science.arrays.push(declared("/science/lat", DataType::I64, vec![], vec![], json!({})));
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("absolute.nc");
+        NetcdfWriter::create(&path, &schema).unwrap().close().unwrap();
+        check_auxiliaries(&multidim::open(path.to_str().unwrap()).unwrap(), "/lat ../lon /height");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn new_netcdf_outputs_follow_file_creation_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let child_parent = std::env::var_os("TERRIO_NETCDF_PERMISSIONS_PARENT").map(std::path::PathBuf::from);
+    let temp = child_parent.is_none().then(|| tempfile::tempdir().unwrap());
+    let directory = child_parent.as_deref().unwrap_or_else(|| temp.as_ref().unwrap().path());
+    let ordinary = directory.join("ordinary");
+    std::fs::File::create(&ordinary).unwrap();
+    let expected = std::fs::metadata(&ordinary).unwrap().permissions().mode() & 0o777;
+    let path = directory.join("incremental.nc");
+    let writer = NetcdfWriter::create(&path, &schema(0)).unwrap();
+    let staging = std::fs::read_dir(directory).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap();
+    assert_eq!(std::fs::metadata(staging).unwrap().permissions().mode() & 0o777, 0o700);
+    writer.close().unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, expected);
+    // Owner-bit masks can intentionally make the final files unreadable. Snapshot a
+    // readable source rather than reopening a file whose final mode removes owner read.
+    let streamed = directory.join("streamed.nc");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/netcdf_unsigned/valid_range.nc");
+    multidim::open(fixture.to_str().unwrap()).unwrap().write(streamed.to_str().unwrap()).unwrap();
+    assert_eq!(std::fs::metadata(streamed).unwrap().permissions().mode() & 0o777, expected);
+    let buffered = directory.join("buffered.nc");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/netcdf_user_defined/user_defined_attrs.nc");
+    multidim::open(fixture.to_str().unwrap()).unwrap().write(buffered.to_str().unwrap()).unwrap();
+    assert_eq!(std::fs::metadata(buffered).unwrap().permissions().mode() & 0o777, expected);
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 4);
+    if child_parent.is_none() {
+        for mask in ["022", "027", "077", "0200", "0700"] {
+            // Prepare an accessible parent before the child changes its own umask.
+            let child_directory = tempfile::tempdir_in(directory).unwrap();
+            let status = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "umask \"$1\"; exec \"$2\" --exact new_netcdf_outputs_follow_file_creation_permissions --nocapture",
+                    "netcdf-permissions",
+                    mask,
+                ])
+                .arg(std::env::current_exe().unwrap())
+                .env("TERRIO_NETCDF_PERMISSIONS_PARENT", child_directory.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "creation permissions under umask {mask}");
+        }
+    }
 }
 
 #[test]

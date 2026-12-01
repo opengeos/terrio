@@ -116,3 +116,49 @@ def test_declared_fill_and_discard_on_context_exception(tmp_path):
         with terrio.NetcdfWriter.create(abandoned, schema()):
             raise RuntimeError("cancel")
     assert not abandoned.exists()
+
+
+@pytest.mark.parametrize("attribute_type", ["Int64", "UInt16", "Float32"])
+def test_schema_rejects_fill_attribute_type_mismatch_before_creation(tmp_path, attribute_type):
+    definition = schema()
+    definition["arrays"][2]["attribute_types"] = {"_FillValue": attribute_type}
+    path = tmp_path / "invalid-fill.nc"
+    with pytest.raises(terrio.InvalidArgumentError, match="_FillValue.*type"):
+        terrio.NetcdfWriter.create(path, definition)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_model_auxiliaries_survive_native_and_byte_exports(tmp_path):
+    definition = {
+        "dimensions": [{"name": "y", "size": 2}, {"name": "x", "size": 3}],
+        "arrays": [
+            {"name": "lat", "data_type": "Float64", "dimensions": ["y", "x"]},
+            {"name": "lon", "data_type": "Float64", "dimensions": ["y", "x"]},
+            {"name": "height", "data_type": "Float64"},
+        ],
+        "groups": [
+            {
+                "name": "science",
+                "arrays": [
+                    {"name": "lat", "data_type": "Float64"},
+                    {
+                        "name": "value",
+                        "data_type": "Float64",
+                        "dimensions": ["y", "x"],
+                        "coordinates": ["/lat", "/lon", "/height"],
+                    },
+                ],
+            }
+        ],
+    }
+    path = tmp_path / "auxiliary.nc"
+    with terrio.NetcdfWriter.create(path, definition):
+        pass
+    dataset = terrio.open_multidim(path)
+    for reopened in [dataset, terrio.open_multidim(dataset.to_bytes())]:
+        assert reopened["science/value"].attributes["coordinates"] == "height /lat lon"
+        assert set(reopened["science/value"].coordinates) == {"/lat", "/lon", "/height"}
+    definition["groups"][0]["arrays"][1]["attributes"] = {"coordinates": "lat lon height"}
+    with pytest.raises(terrio.InvalidArgumentError, match="coordinates.*conflict"):
+        terrio.NetcdfWriter.create(tmp_path / "conflict.nc", definition)
+    assert not (tmp_path / "conflict.nc").exists()

@@ -293,7 +293,13 @@ pub(crate) fn md_write(dataset: &crate::multidim::Dataset, destination: &str) ->
     #[cfg(target_family = "wasm")]
     let output_root = root;
     let mut metadata = serde_json::Map::new();
-    fn group(g: &crate::multidim::Group, root: &Path, metadata: &mut serde_json::Map<String, Value>) -> Result<()> {
+    let names = dataset.root.array_paths_recursive().into_iter().map(str::to_owned).collect();
+    fn group(
+        g: &crate::multidim::Group,
+        root: &Path,
+        metadata: &mut serde_json::Map<String, Value>,
+        names: &std::collections::HashSet<String>,
+    ) -> Result<()> {
         let prefix = g.path.trim_matches('/');
         let directory = root.join(prefix);
         let mut group_attributes = g.attributes.clone();
@@ -312,6 +318,9 @@ pub(crate) fn md_write(dataset: &crate::multidim::Dataset, destination: &str) ->
             let mut attrs = array.info.attributes.clone();
             if !attrs.is_object() {
                 attrs = json!({});
+            }
+            if let Some(coordinates) = crate::multidim::write::coordinate_attribute(&array.info, names)? {
+                attrs["coordinates"] = Value::String(coordinates);
             }
             attrs["_terrio_attribute_types"] = crate::multidim::attribute_type_metadata(&array.attribute_types);
             attrs["_terrio_dimensions"] = serde_json::to_value(&array.info.dimensions).map_err(|e| bad(e.to_string()))?;
@@ -347,11 +356,11 @@ pub(crate) fn md_write(dataset: &crate::multidim::Dataset, destination: &str) ->
             }
         }
         for child in &g.groups {
-            group(child, root, metadata)?;
+            group(child, root, metadata, names)?;
         }
         Ok(())
     }
-    group(&dataset.root, output_root, &mut metadata)?;
+    group(&dataset.root, output_root, &mut metadata, &names)?;
     crate::memfs::write(
         &output_root.join(".zmetadata"),
         serde_json::to_vec(&json!({"zarr_consolidated_format":1,"metadata":metadata})).map_err(|e| bad(e.to_string()))?,

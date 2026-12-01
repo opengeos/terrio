@@ -42,7 +42,7 @@ pub struct NetcdfWriter {
     scales: BTreeMap<String, Option<Arc<H5Dataset>>>,
     scale_paths: BTreeMap<String, String>,
     source: Option<PathBuf>,
-    staged: Option<(tempfile::NamedTempFile, PathBuf)>,
+    staged: Option<(write::StagedNetcdf, PathBuf)>,
     failed: bool,
 }
 
@@ -58,11 +58,36 @@ pub(super) fn can_stream(dataset: &Dataset) -> bool {
 impl NetcdfWriter {
     /// Declares a new file without reading any array payload. Arrays can be constructed with
     /// [`Array::declare`]. The destination must not exist; publication happens at `close`.
+    ///
+    /// ```no_run
+    /// use terrio::multidim::{Dataset, NetcdfWriter};
+    /// let schema = Dataset::from_schema_json(r#"{"arrays":[{"name":"value","data_type":"Byte"}]}"#)?;
+    /// let writer = NetcdfWriter::create("new.nc", &schema)?;
+    /// writer.close()?;
+    /// # Ok::<(), terrio::Error>(())
+    /// ```
     pub fn create(destination: impl AsRef<Path>, schema: &Dataset) -> Result<Self> {
         Self::create_with_options(destination, schema, NetcdfOptions::default())
     }
 
     /// Declares a new file with optional lossless DEFLATE compression.
+    /// Nonscalar arrays use chunked storage, including fixed-shape arrays without compression.
+    /// Inferred chunks are capped at 8 MiB; explicit chunks retain the caller's size policy.
+    ///
+    /// ```no_run
+    /// use terrio::{DataType, multidim::{ArrayAppend, Buffer, Dataset, NetcdfOptions, NetcdfWriter}};
+    /// let schema = Dataset::from_schema_json(r#"{
+    ///   "dimensions":[{"name":"time","size":0,"unlimited":true,"indexing_variable":"time"}],
+    ///   "arrays":[{"name":"time","data_type":"Int64","dimensions":["time"]}]
+    /// }"#)?;
+    /// let mut writer = NetcdfWriter::create_with_options("records.nc", &schema, NetcdfOptions { deflate: Some(1) })?;
+    /// let records = Buffer { data_type: DataType::I64, shape: vec![2],
+    ///     bytes: [100i64, 200].into_iter().flat_map(i64::to_le_bytes).collect() };
+    /// writer.append("time", &[ArrayAppend { array: "time", data: &records }])?;
+    /// writer.write_window("time", &[0], &records)?;
+    /// writer.close()?;
+    /// # Ok::<(), terrio::Error>(())
+    /// ```
     pub fn create_with_options(destination: impl AsRef<Path>, schema: &Dataset, options: NetcdfOptions) -> Result<Self> {
         write::validate(schema)?;
         if !can_stream(schema) {
@@ -77,8 +102,8 @@ impl NetcdfWriter {
             return Err(bad("destination already exists"));
         }
         let parent = destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        let temporary = tempfile::NamedTempFile::new_in(parent)?;
-        let file = H5File::options().track_times(false).create(temporary.path()).map_err(error)?;
+        let temporary = write::StagedNetcdf::new(parent)?;
+        let file = H5File::options().track_times(false).create(temporary.file.path()).map_err(error)?;
         write_attributes(Target::Group(file.root_group()), &metadata.attrs)?;
         for (name, attrs) in &metadata.group_attrs {
             let group = file.create_group(name).map_err(error)?;
@@ -123,12 +148,15 @@ impl NetcdfWriter {
                 }
             }
         }
+        let handles_by_name: BTreeMap<_, _> = metadata.datasets.iter().zip(&handles).map(|(d, h)| (d.name.as_str(), h)).collect();
         let arrays = schema
             .root
             .arrays_recursive()
             .into_iter()
-            .zip(&handles)
-            .map(|(a, h)| (a.info.path.clone(), (a.info.clone(), Some(h.clone()))))
+            .map(|a| {
+                let handle = handles_by_name[a.info.path.trim_start_matches('/')];
+                (a.info.path.clone(), (a.info.clone(), Some(handle.clone())))
+            })
             .collect();
         for dimension in dimensions(schema).values() {
             let name = dimension.indexing_variable.as_ref().unwrap_or(&dimension.path).trim_start_matches('/');
@@ -151,6 +179,15 @@ impl NetcdfWriter {
     /// closing a session containing only rejected operations leaves the original bytes untouched.
     /// Classic CDF files, anonymous HDF5 axes, unsupported payloads/metadata, malformed scale
     /// relationships and unequal shared extents are refused before opening for mutation.
+    ///
+    /// ```no_run
+    /// use terrio::{DataType, multidim::{Buffer, NetcdfWriter}};
+    /// let mut writer = NetcdfWriter::open_update("records.nc")?;
+    /// let corrected = Buffer { data_type: DataType::I64, shape: vec![1], bytes: 101i64.to_le_bytes().to_vec() };
+    /// writer.write_window("time", &[0], &corrected)?;
+    /// writer.close()?;
+    /// # Ok::<(), terrio::Error>(())
+    /// ```
     /// Files written by Terrio's byte encoder and native netCDF-C are supported when their
     /// storage layout and filters are supported by the backend. A writer must have exclusive
     /// access until close; concurrent readers or writers are outside this API's guarantees.
@@ -330,7 +367,7 @@ impl NetcdfWriter {
             }));
         }
         if let Some((temporary, destination)) = self.staged.take() {
-            temporary.persist_noclobber(destination).map_err(|e| e.error)?;
+            temporary.persist(&destination)?;
         }
         Ok(())
     }

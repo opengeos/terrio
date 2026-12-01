@@ -350,7 +350,11 @@ impl Array {
         Ok(Self { info, source: Source::Declared, attribute_types: AttributeTypes::new() })
     }
     /// Declares the native type of a numeric attribute already present in `info.attributes`.
+    /// `_FillValue` must use this array's data type.
     pub fn set_attribute_type(&mut self, name: &str, data_type: DataType) -> Result<()> {
+        if name == "_FillValue" {
+            write::validate_fill_type(self.info.data_type, data_type)?;
+        }
         write::validate_attribute(&self.info.attributes, name, data_type)?;
         self.attribute_types.numeric.insert(name.into(), data_type);
         Ok(())
@@ -515,6 +519,9 @@ impl View {
     }
     /// Fetches the selected hyperslab, then transposes the requested elements without converting types.
     pub fn read(&self) -> Result<Buffer> {
+        if matches!(self.array.source, Source::Declared) {
+            return Err(bad("declared array has no readable payload"));
+        }
         let shape = self.shape();
         let n = elements(&shape)?;
         let size = self.data_type().size_bytes();

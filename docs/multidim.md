@@ -70,7 +70,8 @@ support browser and Python callers. Remote Zarr stores retain their existing ran
 
 `Dataset.write(destination)` chooses netCDF-4 for `.nc` and Zarr v2 for `.zarr`. The destination
 must be new. `_FillValue` must be numeric (or a floating nonfinite marker) and
-representable in the array's numeric type. Snapshots preserve groups, numeric values/types, coordinate variables, attribute
+representable in the array's numeric type; an explicitly declared `_FillValue` attribute type
+must match the array type. Snapshots preserve groups, numeric values/types, coordinate variables, attribute
 values and source chunk shapes where the destination permits them. netCDF output clamps chunks
 to fixed-axis lengths, while retaining chunk sizes on unlimited axes and the unlimited flags.
 Zarr output uses
@@ -86,10 +87,27 @@ source-declared chunk shapes are preserved where valid. Native netCDF snapshots 
 source hyperslabs through the incremental writer, with payload memory bounded by active chunks
 plus the submitted window and backend index metadata. Compound-attribute snapshots retain the
 existing buffered encoder because the native backend cannot declare shaped compound attributes.
+Native nonscalar netCDF output uses chunked storage even for fixed-shape, uncompressed arrays.
+Only inferred chunks have the 8 MiB cap; callers can supply larger explicit chunks.
 Explicit netCDF byte exports and WASM serialization also materialize the encoded output. A snapshot containing an
 unsupported payload fails explicitly rather than silently dropping that array.
 Native snapshots stage their output before publishing it to a new destination. An unreadable
 source chunk leaves no partial destination; an existing destination is never replaced.
+On Unix, native netCDF files use ordinary new-file permissions filtered by the caller's umask;
+incomplete output stays inside a private neighboring staging directory until publication.
+Windows staging uses tempfile's inherited ACL policy.
+
+Model `ArrayInfo.coordinates` auxiliary references are exported as CF `coordinates` metadata;
+dimension indexing variables remain implicit. If both the model and an explicit attribute
+declare auxiliaries, their group-resolved targets must agree. Compatible explicit text is retained,
+including relative and absolute references; contradictory or unresolved model associations fail
+before output creation. Attribute-only auxiliary metadata remains supported when the model lists
+only indexing variables or has no coordinate references. NetCDF and Zarr share this reconciliation.
+Generated reference tokens containing whitespace are refused. A group name containing spaces
+remains supported when an unambiguous local coordinate name can be emitted.
+Importers add resolved auxiliary targets to the model. A partially resolved imported attribute,
+such as `coordinates="lat missing"` with an existing auxiliary `lat`, therefore fails re-export
+because the remaining token is unresolved.
 
 Python `open_multidim` accepts a path, netCDF/HDF5 bytes, or a dictionary of Zarr keys and bytes.
 `to_bytes()` writes netCDF-4 bytes; `to_zarr_store()` returns a Zarr key/value dictionary.
@@ -327,10 +345,10 @@ netCDF-C files with supported lossless filters. Incremental create/update refuse
 attributes before opening for mutation; ordinary snapshot copies preserve them through the
 existing buffered encoder.
 
-Creation stages a private temporary file. Explicit `close()` finalizes HDF5 metadata,
+Creation uses a neighboring staging directory, owner-restricted on Unix. Explicit `close()` finalizes HDF5 metadata,
 synchronizes the file, and publishes it without replacing an existing destination, including
 one created concurrently. Dropping a new writer, or raising inside its Python context, discards
-staged output. Interruption can leave a private temporary file, but publishes no new destination.
+staged output. Interruption can leave the staging directory and its file, but publishes no new destination.
 Unreadable source chunks during `Dataset::write`, `mdconvert` or `mdmosaic` leave
 no published destination. File close does not synchronize the containing directory; applications
 needing that durability must supply their own publication policy.

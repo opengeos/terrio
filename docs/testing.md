@@ -4655,7 +4655,14 @@ scalar CRS, repeated dimensions, inherited dimension identity, exact signed Int6
 2^53, numeric attribute widths, empty/nonempty append and two update reopens. The prior byte
 encoder supplies version-1 chunk B-tree input. Batch/window validation failures preserve extents
 and values, dropped creations remain unpublished, and a concurrently created destination is
-never replaced. `cargo test -p terrio-cli --test multidim` covers schema/window/append commands
+never replaced. Model-only two-dimensional and scalar auxiliary coordinates survive native
+creation, streamed snapshots, byte reopening and Zarr exports. Group-shadowed conflicting
+declarations, unresolved model references and mismatched `_FillValue` types are refused before
+creating output; compatible explicit coordinate attributes retain their text. Declared empty
+arrays and zero-count views refuse reads, while backed empty views succeed. Unix permission
+checks compare streamed and compound-buffered output with ordinary file creation under inherited
+permissions and child-process umasks 022, 027, 077, 0200 and 0700, and check private staging cleanup.
+`cargo test -p terrio-cli --test multidim` covers schema/window/append commands
 and MCP discovery/write annotations. Python checks the same APIs, dtype mismatches, inconsistent
 record counts, fill, exact integers and byte-order normalization with
 `python -m pytest python/tests/test_netcdf_incremental.py python/tests/test_multidim.py`.
@@ -4674,6 +4681,9 @@ It reads all three mask resolutions with both native libraries, checks actual HD
 exact numeric types/attributes/fill/coordinates, overlapping edge windows and streamed copies,
 and appends complete batches to empty and populated netCDF-C files across two reopens.
 The rejected-only native update must preserve the complete original file bytes.
+An auxiliary-coordinate case checks model-only two-dimensional lat/lon and scalar height,
+group-shadowed parent references, compatible explicit aliases and native snapshot metadata
+with both libraries. Contradictory associations and mismatched fill types must fail before creation.
 The private source-window regression records logical reads of a 16 MiB array, for explicit and
 inferred chunks. A separate 16 MiB NetCDF payload uses counted reader storage to bound both the
 largest physical range and total transferred bytes during a native snapshot.

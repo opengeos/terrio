@@ -41,6 +41,63 @@ pub(super) fn validate_attribute(attrs: &Value, name: &str, dtype: DataType) -> 
     Ok(())
 }
 
+pub(super) fn validate_fill_type(array_type: DataType, fill_type: DataType) -> Result<()> {
+    if array_type != fill_type {
+        return Err(bad("_FillValue attribute type must match its array data type"));
+    }
+    Ok(())
+}
+
+/// Reconciles model auxiliary coordinates with CF metadata without rebinding scoped names.
+/// Dimension indexing variables are implicit; legacy attribute-only associations stay intact.
+pub(crate) fn coordinate_attribute(info: &ArrayInfo, names: &std::collections::HashSet<String>) -> Result<Option<String>> {
+    use std::collections::BTreeSet;
+    let indexes: BTreeSet<_> = info.dimensions.iter().filter_map(|d| d.indexing_variable.as_deref()).collect();
+    let mut model = BTreeSet::new();
+    for name in &info.coordinates {
+        let path = coordinate_reference_path(info, name, names)
+            .ok_or_else(|| bad(format!("array '{}' has an unresolved coordinate '{name}'", info.path)))?;
+        if !indexes.contains(path.as_str()) {
+            model.insert(path);
+        }
+    }
+    let Some(explicit) = info.attributes.get("coordinates") else {
+        if model.is_empty() {
+            return Ok(None);
+        }
+        let references = model
+            .into_iter()
+            .map(|path| {
+                // Prefer local names for readers such as GDAL that do not discover
+                // absolute CF references, unless group shadowing would rebind one.
+                let name = path.rsplit('/').next().unwrap_or_default();
+                let reference = if coordinate_reference_path(info, name, names).as_ref() == Some(&path) { name.to_owned() } else { path };
+                if reference.chars().any(char::is_whitespace) {
+                    return Err(bad(format!("array '{}' has a coordinate reference containing whitespace: '{reference}'", info.path)));
+                }
+                Ok(reference)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(Some(references.join(" ")));
+    };
+    if model.is_empty() {
+        return Ok(explicit.as_str().map(str::to_owned));
+    }
+    let raw = explicit.as_str().ok_or_else(|| bad(format!("array '{}' coordinates attribute must be text", info.path)))?;
+    let mut declared = BTreeSet::new();
+    for name in raw.split_whitespace() {
+        let path = coordinate_reference_path(info, name, names)
+            .ok_or_else(|| bad(format!("array '{}' has an unresolved coordinates attribute reference '{name}'", info.path)))?;
+        if !indexes.contains(path.as_str()) {
+            declared.insert(path);
+        }
+    }
+    if declared != model {
+        return Err(bad(format!("array '{}' coordinates attribute conflicts with its declared auxiliary coordinates", info.path)));
+    }
+    Ok(Some(raw.to_owned()))
+}
+
 pub(super) fn validate(dataset: &Dataset) -> Result<()> {
     fn valid(path: &str) -> bool {
         path == "/"
@@ -56,6 +113,9 @@ pub(super) fn validate(dataset: &Dataset) -> Result<()> {
             return Err(bad("group paths must be unique absolute names without empty, . or .. components"));
         }
         for a in &g.arrays {
+            if let Some(fill_type) = a.attribute_type("_FillValue") {
+                validate_fill_type(a.info.data_type, fill_type)?;
+            }
             if let Some(fill) = a.info.attributes.get("_FillValue")
                 && !valid_fill(fill, a.info.data_type)
             {
@@ -93,7 +153,73 @@ pub(super) fn validate(dataset: &Dataset) -> Result<()> {
         }
         Ok(())
     }
-    dimensions(&dataset.root, &mut std::collections::HashMap::new())
+    dimensions(&dataset.root, &mut std::collections::HashMap::new())?;
+    let names = dataset.root.array_paths_recursive().into_iter().map(str::to_owned).collect();
+    for array in dataset.root.arrays_recursive() {
+        coordinate_attribute(&array.info, &names)?;
+    }
+    Ok(())
+}
+
+/// A neighboring staging directory is owner-restricted on Unix; the file keeps its creation mode.
+#[cfg(all(feature = "netcdf-hdf5", not(target_family = "wasm")))]
+pub(super) struct StagedNetcdf {
+    pub file: tempfile::NamedTempFile,
+    #[cfg(unix)]
+    final_permissions: std::fs::Permissions,
+    _directory: tempfile::TempDir,
+}
+#[cfg(all(feature = "netcdf-hdf5", not(target_family = "wasm")))]
+impl StagedNetcdf {
+    pub fn new(parent: &std::path::Path) -> Result<Self> {
+        let mut directory_builder = tempfile::Builder::new();
+        directory_builder.prefix(".terrio-nc-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            directory_builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let directory = directory_builder.tempdir_in(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // A umask may remove owner write/search too. Only restore owner access
+            // to this private directory, preserving inherited bits such as setgid.
+            let mut permissions = directory.path().metadata()?.permissions();
+            permissions.set_mode(permissions.mode() | 0o700);
+            std::fs::set_permissions(directory.path(), permissions)?;
+        }
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Apply the caller's umask at creation, as for an ordinary output file.
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let file = builder.tempfile_in(directory.path())?;
+        #[cfg(unix)]
+        let final_permissions = {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = file.as_file().metadata()?.permissions();
+            // The backend reopens this path. Temporarily restore only owner access
+            // inside the private directory, then publish with the original filtered mode.
+            file.as_file().set_permissions(std::fs::Permissions::from_mode(permissions.mode() | 0o600))?;
+            permissions
+        };
+        Ok(Self {
+            file,
+            #[cfg(unix)]
+            final_permissions,
+            _directory: directory,
+        })
+    }
+    pub fn persist(self, destination: &std::path::Path) -> Result<()> {
+        #[cfg(unix)]
+        self.file.as_file().set_permissions(self.final_permissions)?;
+        self.file.persist_noclobber(destination).map_err(|e| e.error)?;
+        Ok(())
+    }
 }
 
 /// Keep inferred chunk buffers below 8 MiB regardless of array rank.
@@ -138,9 +264,9 @@ pub(super) fn write(dataset: &Dataset, destination: &str) -> Result<()> {
             use std::io::Write;
             let path = std::path::Path::new(destination);
             let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
-            let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-            temporary.write_all(&bytes)?;
-            temporary.persist_noclobber(path).map_err(|e| e.error)?;
+            let mut temporary = StagedNetcdf::new(parent)?;
+            temporary.file.write_all(&bytes)?;
+            temporary.persist(path)?;
         }
         #[cfg(target_family = "wasm")]
         {
@@ -364,6 +490,7 @@ pub(super) fn netcdf_metadata(dataset: &Dataset) -> Result<crate::drivers::hdf5_
             .collect()
     }
     let arrays = dataset.root.arrays_recursive();
+    let names = dataset.root.array_paths_recursive().into_iter().map(str::to_owned).collect();
     let mut dimensions = Vec::new();
     fn dims(group: &Group, out: &mut Vec<Dimension>) {
         for d in &group.dimensions {
@@ -397,6 +524,10 @@ pub(super) fn netcdf_metadata(dataset: &Dataset) -> Result<crate::drivers::hdf5_
     for array in &arrays {
         let shape = array.shape();
         let mut attributes = attrs(&array.info.attributes, &array.attribute_types, &mut committed);
+        if let Some(coordinates) = coordinate_attribute(&array.info, &names)? {
+            attributes.retain(|a| a.name != "coordinates");
+            attributes.push(Attr::text("coordinates", &coordinates));
+        }
         let fill = sample(&array.info.attributes["_FillValue"], array.info.data_type);
         if array.info.attributes.get("_FillValue").is_some() {
             attributes.retain(|a| a.name != "_FillValue");

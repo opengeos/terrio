@@ -3,6 +3,7 @@
 Synthetic fixtures need numpy, h5py and netCDF4, without GDAL or downloaded data.
 Reference: netCDF-C 4.10.1 and HDF5 2.0.0 (via netCDF4-python/h5py).
 """
+
 from __future__ import annotations
 
 import argparse
@@ -176,6 +177,54 @@ def native_append(cli, directory, empty):
     return "native empty/nonempty input, partial trailing chunks, two reopens, exact prefixes, inherited physical scales and refusal before mutation"
 
 
+def auxiliary_coordinates(cli, directory):
+    # Model-only 2-D and scalar references must reach independently readable CF metadata.
+    definition = {
+        "dimensions": [{"name": "y", "size": 2, "indexing_variable": "y"},
+                       {"name": "x", "size": 3, "indexing_variable": "x"}],
+        "arrays": [{"name": name, "data_type": "Float64", "dimensions": [name]} for name in ["y", "x"]]
+                  + [{"name": name, "data_type": "Float64", "dimensions": ["y", "x"]} for name in ["lat", "lon"]]
+                  + [{"name": "height", "data_type": "Float64"}],
+        "groups": [{"name": "science", "arrays": [
+            {"name": "lat", "data_type": "Float64"},
+            {"name": "value", "data_type": "Float64", "dimensions": ["y", "x"],
+             "coordinates": ["/y", "/x", "/lat", "/lon", "/height"]}]}],
+    }
+    value = definition["groups"][0]["arrays"][1]
+    schema = directory / "auxiliary-schema.json"
+    latitude = np.arange(6, dtype="f8").reshape(2, 3) - 30
+    for explicit in [None, "../height /lat ../lon x y /lat"]:
+        value["attributes"] = {} if explicit is None else {"coordinates": explicit}
+        schema.write_text(json.dumps(definition))
+        path = directory / ("model-auxiliary.nc" if explicit is None else "explicit-auxiliary.nc")
+        run(cli, "mdcreate", path, schema)
+        window(cli, path, "lat", [0, 0], latitude)
+        window(cli, path, "lon", [0, 0], latitude + 100)
+        window(cli, path, "height", [], np.array(15, dtype="f8"))
+        copy = path.with_stem(path.stem + "-copy")
+        run(cli, "mdconvert", path, copy)
+        for output in [path, copy]:
+            with netCDF4.Dataset(output) as dataset, h5py.File(output) as hdf:
+                assert dataset["science/value"].coordinates == (explicit or "height /lat lon")
+                np.testing.assert_array_equal(dataset["lat"][:], latitude)
+                np.testing.assert_array_equal(dataset["lon"][:], latitude + 100)
+                assert dataset["height"][...] == 15
+                assert "coordinates" not in dataset["x"].ncattrs()
+                assert scale_targets(hdf, "science/value") == [[hdf["y"].id], [hdf["x"].id]]
+                assert hdf["science/value"].chunks is not None
+    # A local lat now points to the shadow, contradicting the model's parent reference.
+    value["attributes"] = {"coordinates": "height lat lon"}
+    schema.write_text(json.dumps(definition))
+    rejected = directory / "contradictory-auxiliary.nc"
+    run(cli, "mdcreate", rejected, schema, expect_error=True)
+    assert not rejected.exists()
+    schema.write_text(json.dumps({"arrays": [{"name": "mask", "data_type": "Byte",
+                                             "attributes": {"_FillValue": 255},
+                                             "attribute_types": {"_FillValue": "Int64"}}]}))
+    run(cli, "mdcreate", rejected, schema, expect_error=True)
+    assert not rejected.exists()
+    return "2-D/scalar model auxiliaries, scoped local/absolute metadata, compatible explicit aliases, native snapshot and precreation refusals"
+
 
 def grouped_imerg_layout(cli, directory):
     # This is synthetic layout/read-route evidence, not qualification of a provider granule.
@@ -225,6 +274,7 @@ def main():
         for name, operation in [("compressed windows and snapshot", lambda: compressed_windows(args.terrio, directory)),
                                 ("native populated append", lambda: native_append(args.terrio, directory, False)),
                                 ("native empty append", lambda: native_append(args.terrio, directory, True)),
+                                ("auxiliary coordinate associations", lambda: auxiliary_coordinates(args.terrio, directory)),
                                 ("synthetic grouped IMERG layout", lambda: grouped_imerg_layout(args.terrio, directory))]:
             try:
                 detail = operation()
