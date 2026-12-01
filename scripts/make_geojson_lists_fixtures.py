@@ -150,7 +150,8 @@ def main() -> None:
     sequence = read(OUT / "cases.geojsonl")
     assert {k: v["type"] for k, v in collection.items()} == {k: v["type"] for k, v in sequence.items()}
     topo = read(write_topojson(OUT / "cases.topojson", feats))
-    assert topo.pop("id") == {"type": "String", "subtype": "None", "values": [None] * len(feats)}
+    id_field = topo.pop("id")
+    assert id_field == {"type": "String", "subtype": "None", "values": [None] * len(feats)}
     assert topo == collection
     expected = {"gdal_version": gdal.__version__, "fields": collection}
     (OUT / "expected.json").write_text(json.dumps(expected, indent=1) + "\n")
