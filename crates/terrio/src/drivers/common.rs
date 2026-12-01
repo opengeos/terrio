@@ -385,7 +385,10 @@ impl crate::cog::WindowSource for RawWindow {
         Some(self)
     }
 
-    fn read(&mut self, _level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
+    fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
+        if level != 0 {
+            return Err(Error::InvalidArgument(format!("no overview {}", level - 1)));
+        }
         self.read_window(window, bands)
     }
 }

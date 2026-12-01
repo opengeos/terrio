@@ -1093,7 +1093,7 @@ fn non_tiff_ovr_ignores_invalid_and_respects_config_and_allow_list() {
 /// resampled reads (integer & fractional factors, Nearest/Bilinear/Cubic/Average), and masks.
 #[test]
 #[ignore = "requires GDAL 3.13 python (set TERRIO_GDAL_PYTHON)"]
-fn live_gdal313_external_ovr_all_formats() {
+fn live_gdal_external_ovr_all_formats() {
     use std::process::Command;
     use terrio::ops::Resampling;
     use terrio::{LazyRaster, ResampledReadOptions, WindowSampling};

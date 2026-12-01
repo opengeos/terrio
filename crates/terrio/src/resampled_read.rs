@@ -931,6 +931,7 @@ impl LazyRaster {
                     None
                 };
                 let mut resampled = self.resampled_read(read, request, dataset);
+                // Overview levels keep their own sample width (from their `.ovr`), not the base's NBITS.
                 let maxima: Option<Vec<Option<f64>>> = if request.level.is_none() {
                     self.dataset().map(|ds| {
                         bands

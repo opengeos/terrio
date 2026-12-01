@@ -839,6 +839,11 @@ impl LazyRaster {
     /// present; `VRT` and `JP2` let an explicit `.ovr` override implicit/native levels, as in
     /// GDAL 3.13.3. Looking for `.ovr.msk` is deferred to [`LazyRaster::find_sidecar_mask`], after
     /// checking whether the base raster has a `.msk` sidecar.
+    ///
+    /// Corrupt, unreadable, or band/type-mismatched `.ovr` files are ignored without failing the
+    /// open; resource-limit refusals (`TERRIO_MAX_DECLARED_BYTES`, `TERRIO_MAX_BANDS`,
+    /// `TiffReadLimits`) propagate as [`Error::ResourceLimit`], matching GeoTIFF `.tif.ovr` and
+    /// `.msk` sidecars.
     fn find_sidecar_ovr(&mut self, path: &str) -> Result<()> {
         if matches!(self.inner, Inner::Tiff(_)) || crate::config::sidecars_disabled() {
             return Ok(());
@@ -3335,6 +3340,11 @@ thread_local! {
 }
 
 /// Opens a matching TIFF overview sidecar without looking for another pyramid beside it.
+///
+/// Missing, unreadable, corrupt, or band/type-mismatched `.ovr` files return `Ok(None)`.
+/// Security and resource-limit refusals ([`Error::is_resource_refusal`], including
+/// `TERRIO_MAX_DECLARED_BYTES`, `TERRIO_MAX_BANDS`, and `TiffReadLimits`) are propagated rather
+/// than silently discarded, matching GeoTIFF `.tif.ovr` and `.msk` sidecar policy.
 pub(crate) fn open_ovr(
     path: &std::path::Path,
     samples: (usize, DataType, bool),
