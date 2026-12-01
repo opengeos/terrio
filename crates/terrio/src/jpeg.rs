@@ -1122,21 +1122,16 @@ impl<'a> MarkerScanner<'a> {
             }
             if let Some(rel) = self.buf[self.pos..self.len].iter().position(|&b| b == 0xff) {
                 self.pos += rel + 1;
-                let mut m = loop {
+                let m = loop {
                     let Some(next) = self.next_byte()? else { return Ok(None) };
                     if next != 0xff {
                         break next;
                     }
                 };
-                if m == 0x00 || (0xd0..=0xd7).contains(&m) {
-                    continue;
+                match m {
+                    0x00 | 0x01 | 0xd0..=0xd7 => continue,
+                    _ => return Ok(Some(m)),
                 }
-                // Found a real marker!
-                if m == 0x01 {
-                    continue;
-                }
-                let _ = &mut m;
-                return Ok(Some(m));
             } else {
                 self.pos = self.len;
             }
@@ -1342,8 +1337,7 @@ pub(crate) struct JpegHeader {
     init_dc: [Option<Arc<Huffman>>; 4],
     init_ac: [Option<Arc<Huffman>>; 4],
     init_restart_interval: usize,
-    first_sos_offset: u64,
-    first_scan: ScanMeta,
+    first_scan: Option<ScanMeta>,
 }
 
 fn parse_dqt(seg: &[u8], qt: &mut [[u16; 64]; 4]) -> Result<()> {
@@ -1445,12 +1439,19 @@ impl JpegHeader {
         let mut frame: Option<(usize, usize, bool, Vec<CompMeta>)> = None;
         let (mut jfif, mut adobe) = (false, None::<u8>);
 
+        let mut first_scan = None;
         loop {
             let Some(marker) = scanner.next_marker()? else {
+                if frame.is_some() {
+                    break;
+                }
                 return Err("truncated JPEG before scan".into());
             };
             if marker == 0xd9 {
-                return Err("no JPEG scan".into());
+                if frame.is_some() {
+                    break;
+                }
+                return Err("no JPEG frame".into());
             }
             if (0xd0..=0xd7).contains(&marker) || marker == 0x01 {
                 continue;
@@ -1517,6 +1518,11 @@ impl JpegHeader {
                     if width.saturating_mul(height).saturating_mul(n) > 1 << 31 {
                         return Err(DecodeError::Resource(format!("JPEG image too large ({width} x {height} x {n})")));
                     }
+                    // Only 1-component (grayscale) and 3-component (RGB/YCbCr) streams are handled
+                    // lazily; 4-component CMYK/YCCK streams stay on the existing decoder route.
+                    if !matches!(n, 1 | 3) {
+                        return Err(DecodeError::Unsupported(format!("{n}-component JPEG is not supported lazily")));
+                    }
                     let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
                     let vmax = comps.iter().map(|c| c.v).max().unwrap_or(1);
                     // Only integer upsampling ratios are supported by the streaming row upsampler.
@@ -1529,63 +1535,67 @@ impl JpegHeader {
                     return Err(DecodeError::Unsupported("lossless and arithmetic-coded JPEG are not supported".into()));
                 }
                 0xda => {
-                    let (width, height, progressive, comps) = frame.take().ok_or("JPEG scan before its frame")?;
+                    let Some((width, height, progressive, ref comps)) = frame else {
+                        return Err("JPEG scan before its frame".into());
+                    };
                     let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
                     let vmax = comps.iter().map(|c| c.v).max().unwrap_or(1);
-                    let mcux = width.div_ceil(8 * hmax);
-                    let mcuy = height.div_ceil(8 * vmax);
-                    // Byte offset of the SOS marker payload start (right after the 2-byte length),
-                    // so scan indexing can start directly at the first scan's entropy stream.
                     let seg = scanner.read_exact_vec(payload_len)?;
                     let data_offset = scanner.offset();
-                    let first_scan =
-                        parse_sos(&seg, data_offset, width, height, &comps, hmax, vmax, progressive, &dc, &ac, restart_interval)?;
-                    let resolved_color = match color {
-                        Color::Auto => {
-                            let ids: Vec<u8> = comps.iter().map(|c| c.id).collect();
-                            let ycc = jfif || adobe.map_or(ids != b"RGB", |t| t != 0);
-                            if ycc { Color::Rgb } else { Color::Raw }
-                        }
-                        c => c,
-                    };
-                    return Ok(Self {
-                        width,
-                        height,
-                        components: comps.len(),
-                        progressive,
-                        comps,
-                        hmax,
-                        vmax,
-                        mcux,
-                        mcuy,
-                        color: resolved_color,
-                        qt,
-                        init_dc: dc,
-                        init_ac: ac,
-                        init_restart_interval: restart_interval,
-                        first_sos_offset: data_offset,
-                        first_scan,
-                    });
+                    first_scan =
+                        Some(parse_sos(&seg, data_offset, width, height, comps, hmax, vmax, progressive, &dc, &ac, restart_interval)?);
+                    break;
                 }
                 _ => {
                     scanner.skip_bytes(payload_len as u64)?;
                 }
             }
         }
+        let (width, height, progressive, comps) = frame.ok_or("no JPEG frame")?;
+        let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
+        let vmax = comps.iter().map(|c| c.v).max().unwrap_or(1);
+        let mcux = width.div_ceil(8 * hmax);
+        let mcuy = height.div_ceil(8 * vmax);
+        let resolved_color = match color {
+            Color::Auto => {
+                let ids: Vec<u8> = comps.iter().map(|c| c.id).collect();
+                let ycc = jfif || adobe.map_or(ids != b"RGB", |t| t != 0);
+                if ycc { Color::Rgb } else { Color::Raw }
+            }
+            c => c,
+        };
+        Ok(Self {
+            width,
+            height,
+            components: comps.len(),
+            progressive,
+            comps,
+            hmax,
+            vmax,
+            mcux,
+            mcuy,
+            color: resolved_color,
+            qt,
+            init_dc: dc,
+            init_ac: ac,
+            init_restart_interval: restart_interval,
+            first_scan,
+        })
     }
 
     /// Indexes all scans in the stream using a 64 KiB streaming scan buffer.
     /// Single-scan baseline JPEGs skip scanning the rest of the file completely.
     fn index_scans(&self, handle: &mut SourceHandle) -> Result<ScanIndex> {
-        if !self.progressive && self.first_scan.comps.len() == self.comps.len() {
-            return Ok((vec![self.first_scan.clone()], self.qt));
+        let first_scan = self.first_scan.as_ref().ok_or("no JPEG scan")?;
+        if !self.progressive && first_scan.comps.len() == self.comps.len() {
+            return Ok((vec![first_scan.clone()], self.qt));
         }
-        let mut scans = vec![self.first_scan.clone()];
+        let mut scans = vec![first_scan.clone()];
         let mut qt = self.qt;
         let mut dc = self.init_dc.clone();
         let mut ac = self.init_ac.clone();
         let mut restart_interval = self.init_restart_interval;
-        let mut scanner = MarkerScanner::new(handle, self.first_sos_offset, 64 * 1024);
+        let mut scanner = MarkerScanner::new(handle, first_scan.data_offset, 64 * 1024);
 
         while let Some(mut marker) = scanner.skip_entropy_to_marker()? {
             loop {
@@ -2245,10 +2255,10 @@ impl JpegStreamReader {
         Ok(())
     }
 
-    /// Reads a band-major pixel window `(x, y, w, h)` of `bands` (1-based) at this reader's scale.
-    pub(crate) fn read_window(&mut self, x: usize, y: usize, w: usize, h: usize, bands: &[usize]) -> Result<Vec<u8>> {
-        let win_n = crate::dataset::fallible::len(&[w, h], "the JPEG window").map_err(|e| DecodeError::Resource(e.to_string()))?;
-        let mut out = zeroed(&[win_n, bands.len()], "the JPEG window")?;
+    /// Reads a band-major pixel window `(x, y, w, h)` of `bands` (1-based) at this reader's scale
+    /// into `out` (length `w * h * bands.len()`).
+    fn read_window_into(&mut self, x: usize, y: usize, w: usize, h: usize, bands: &[usize], out: &mut [u8]) -> Result<()> {
+        let win_n = w * h;
         let n_comps = self.header.comps.len();
         let color = self.header.color;
         let out_width = self.layout.out_width;
@@ -2296,7 +2306,7 @@ impl JpegStreamReader {
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -2400,9 +2410,11 @@ fn upsample_mcu_row(
 fn decode_streaming_bytes(b: &[u8], color: Color) -> Result<Image> {
     let source = JpegSource::Bytes(Arc::from(b));
     let header = JpegHeader::parse(&source, color)?;
-    let (mut reader, _) = JpegStreamReader::open(&source, &header, None, 1)?;
     let (w, h, n) = (header.width, header.height, header.components);
+    // Reserve the full output image fallibly before indexing/opening scans so a scanless header
+    // declaring an unallocatable frame returns a typed resource refusal instead of falling back.
     let mut data = zeroed(&[w, h, n], "a JPEG image")?;
+    let (mut reader, _) = JpegStreamReader::open(&source, &header, None, 1)?;
     let mcu_out_h = reader.layout.mcu_out_h;
     let resolved_color = header.color;
     for gy in 0..h {
@@ -2448,6 +2460,10 @@ impl LazyJpegState {
     }
 
     pub(crate) fn read_window(&mut self, scale_denom: usize, x: usize, y: usize, w: usize, h: usize, bands: &[usize]) -> Result<Vec<u8>> {
+        // Allocate the requested window buffer fallibly before opening/validating the scan stream
+        // so a scanless frame declaring an unallocatable size fails with a resource refusal.
+        let win_n = crate::dataset::fallible::len(&[w, h], "the JPEG window").map_err(|e| DecodeError::Resource(e.to_string()))?;
+        let mut out = zeroed(&[win_n, bands.len()], "the JPEG window")?;
         let need_open = self.active.as_ref().is_none_or(|r| r.scale_denom() != scale_denom);
         if need_open {
             let (reader, newly_indexed) = JpegStreamReader::open(&self.source, &self.header, self.indexed_scans.as_ref(), scale_denom)?;
@@ -2456,11 +2472,12 @@ impl LazyJpegState {
             }
             self.active = Some(reader);
         }
-        let res = self.active.as_mut().expect("opened above").read_window(x, y, w, h, bands);
-        if res.is_err() {
+        let res = self.active.as_mut().expect("opened above").read_window_into(x, y, w, h, bands, &mut out);
+        if let Err(e) = res {
             self.active = None;
+            return Err(e);
         }
-        res
+        Ok(out)
     }
 }
 
@@ -2981,6 +2998,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 4-component (CMYK / Adobe YCCK) streams are left as `Unsupported` by the streaming path so
+    /// progressive files keep the `jpeg-decoder` route (including Adobe YCCK conversion).
+    #[test]
+    fn progressive_four_component_ycck_falls_back_to_jpeg_decoder() {
+        let (w, h) = (24usize, 20usize);
+        let cmyk: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                [((x * 9) % 256) as u8, ((y * 11) % 256) as u8, (((x + y) * 7) % 256) as u8, ((255 - x * 5) % 256) as u8]
+            })
+            .collect();
+        for color_type in [jpeg_encoder::ColorType::CmykAsYcck, jpeg_encoder::ColorType::Cmyk] {
+            let mut bytes = Vec::new();
+            let mut enc = jpeg_encoder::Encoder::new(&mut bytes, 85);
+            enc.set_progressive(true);
+            enc.encode(&cmyk, w as u16, h as u16, color_type).unwrap();
+
+            let src = JpegSource::Bytes(Arc::from(bytes.as_slice()));
+            let err = JpegHeader::parse(&src, Color::Auto).unwrap_err();
+            assert!(is_unsupported(&err), "{color_type:?}: expected Unsupported, got {err}");
+
+            let ours = decode_file(&bytes).unwrap();
+            let mut dec = jpeg_decoder::Decoder::new(std::io::Cursor::new(&bytes));
+            let theirs = dec.decode().unwrap();
+            assert_eq!((ours.width, ours.height, ours.components), (w, h, 4), "{color_type:?}");
+            assert_eq!(ours.data, theirs, "{color_type:?}: decode_file must match jpeg-decoder");
+        }
+    }
+
+    /// A scanless JPEG parses its frame header lazily and checks window allocation before failing
+    /// with `"no JPEG scan"`.
+    #[test]
+    fn scanless_frame_header_defers_no_scan_error_until_after_window_allocation() {
+        let small = [0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0xff, 0xd9];
+        let src = JpegSource::Bytes(Arc::from(small.as_slice()));
+        let hdr = JpegHeader::parse(&src, Color::Auto).unwrap();
+        assert_eq!((hdr.width, hdr.height, hdr.components), (8, 8, 1));
+        let mut state = LazyJpegState::new(src, hdr);
+        let err = state.read_window(1, 0, 0, 8, 8, &[1]).unwrap_err();
+        assert!(matches!(err, DecodeError::InvalidData(ref m) if m == "no JPEG scan"), "{err}");
+
+        let large = [0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0x80, 0x00, 0xff, 0xff, 1, 1, 0x11, 0, 0xff, 0xd9];
+        let src = JpegSource::Bytes(Arc::from(large.as_slice()));
+        let hdr = JpegHeader::parse(&src, Color::Auto).unwrap();
+        assert_eq!((hdr.width, hdr.height, hdr.components), (65535, 32768, 1));
+        let mut state = LazyJpegState::new(src, hdr);
+        let err = state.read_window(1, 0, 0, usize::MAX, 2, &[1]).unwrap_err();
+        assert!(is_resource_refusal(&err), "expected resource refusal, got {err}");
     }
 }
 

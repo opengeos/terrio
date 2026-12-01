@@ -1380,4 +1380,36 @@ mod tests {
             lazy_base.read_resampled(&crate::ResampledReadOptions { size: (258, 194), bands: vec![1], ..Default::default() }).unwrap();
         assert_eq!(resampled.raster.data.to_f64_vec(), ov1.raster.data.to_f64_vec());
     }
+
+    /// 4-component CMYK/YCCK JPEGs fall back to the eager decoder so lazy and eager reads agree
+    /// bit-for-bit (and progressive Adobe YCCK keeps `jpeg-decoder`'s conversion).
+    #[test]
+    fn four_component_jpeg_lazy_and_eager_reads_agree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (24usize, 20usize);
+        let cmyk: Vec<u8> = (0..cols * rows)
+            .flat_map(|i| {
+                let (x, y) = (i % cols, i / cols);
+                [((x * 9) % 256) as u8, ((y * 11) % 256) as u8, (((x + y) * 7) % 256) as u8, ((255 - x * 5) % 256) as u8]
+            })
+            .collect();
+
+        for (name, progressive, color_type) in
+            [("prog_ycck.jpg", true, jpeg_encoder::ColorType::CmykAsYcck), ("base_cmyk.jpg", false, jpeg_encoder::ColorType::Cmyk)]
+        {
+            let path = dir.path().join(name);
+            let mut enc = jpeg_encoder::Encoder::new_file(&path, 85).unwrap();
+            enc.set_progressive(progressive);
+            enc.encode(&cmyk, cols as u16, rows as u16, color_type).unwrap();
+
+            let eager = read_jpeg(&path).unwrap();
+            let mut lazy = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
+            assert!(!lazy.is_lazy(), "{name}: 4-component JPEG should stay eager");
+            assert_eq!(lazy.read().unwrap().raster.data.to_f64_vec(), eager.raster.data.to_f64_vec(), "{name}");
+
+            let mut lazy_mem = crate::memory::open_raster_lazy_bytes(std::fs::read(&path).unwrap(), name).unwrap();
+            assert!(!lazy_mem.is_lazy(), "{name}: in-memory 4-component JPEG should stay eager");
+            assert_eq!(lazy_mem.read().unwrap().raster.data.to_f64_vec(), eager.raster.data.to_f64_vec(), "{name} mem");
+        }
+    }
 }
