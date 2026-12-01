@@ -151,7 +151,7 @@ impl Server {
                         }
                     };
                     let Some(job) = job else { break };
-                    job();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                 }
             }));
         }
@@ -266,7 +266,7 @@ impl Server {
             let batch = batch.clone();
             let send = self.send.clone();
             self.enqueue(Box::new(move || {
-                let reply = run();
+                let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).ok().flatten();
                 let to_send = {
                     let mut state = batch.lock().unwrap_or_else(PoisonError::into_inner);
                     if let Some(reply) = reply {
@@ -1114,5 +1114,31 @@ mod tests {
         assert_eq!(result["isError"], true);
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("--display") && text.contains("terminal") && !text.contains("-o"), "{text}");
+    }
+
+    /// A panicking pool job does not kill its worker thread or starve later work.
+    #[test]
+    fn panicking_pool_jobs_leave_workers_healthy() {
+        let (send, _replies) = std::sync::mpsc::channel();
+        let mut s = Server::new(Vec::new(), send);
+        // Enqueue more panicking jobs than MAX_CONCURRENT_CALLS; if workers died on panic, the
+        // entire pool would vanish and subsequent jobs would hang forever.
+        for _ in 0..=MAX_CONCURRENT_CALLS {
+            s.enqueue(Box::new(|| panic!("simulated worker panic")));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        for i in 0..MAX_CONCURRENT_CALLS {
+            let tx = tx.clone();
+            s.enqueue(Box::new(move || {
+                let _ = tx.send(i);
+            }));
+        }
+        let mut seen = Vec::new();
+        for _ in 0..MAX_CONCURRENT_CALLS {
+            seen.push(rx.recv_timeout(Duration::from_secs(10)).expect("worker pool stayed alive"));
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, (0..MAX_CONCURRENT_CALLS).collect::<Vec<_>>());
+        s.shutdown();
     }
 }

@@ -446,6 +446,38 @@ def test_clip_from_disk_handles_2d_band_subsets_cf_scaling_and_encoding_copy(tmp
     assert np.isnan(scaled_disk.values[0, 0, 0])
     assert scaled_disk.values[0, 0, 1] == pytest.approx(2 * 0.5 + 100.0)
 
+    # 5. Alpha-masked source falls back to in-memory clipping even when "dtype" is absent
+    # from encoding.
+    rgba_tif = tmp_path / "rgba.tif"
+    rgba = np.full((4, 4, 4), 200, dtype=np.uint8)
+    rgba[3, :, :] = 255
+    rgba[3, 0, 0] = 0
+    with terrio.rio.open(
+        str(rgba_tif),
+        "w",
+        driver="GTiff",
+        height=4,
+        width=4,
+        count=4,
+        dtype="uint8",
+        crs="EPSG:32610",
+        transform=Affine(10.0, 0.0, 500000.0, 0.0, -10.0, 4100000.0),
+        photometric="rgb",
+    ) as dst:
+        dst.write(rgba)
+        dst.colorinterp = (
+            terrio.rio.enums.ColorInterp.red,
+            terrio.rio.enums.ColorInterp.green,
+            terrio.rio.enums.ColorInterp.blue,
+            terrio.rio.enums.ColorInterp.alpha,
+        )
+    alpha_da = txr.open_rasterio(str(rgba_tif), masked=True)
+    alpha_da.encoding.pop("dtype", None)
+    alpha_disk = alpha_da.terrio.clip(box, from_disk=True)
+    alpha_mem = alpha_da.terrio.clip(box, from_disk=False)
+    xr.testing.assert_identical(alpha_disk, alpha_mem)
+    assert np.isnan(alpha_disk.values[0, 0, 0])
+
 
 def test_clip_reproject_pad(files):
     da = txr.open_rasterio(files["dem"], masked=True)

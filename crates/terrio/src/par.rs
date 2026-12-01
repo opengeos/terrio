@@ -840,10 +840,14 @@ pub(crate) fn map_range_coarse<R: Send>(n: usize, f: impl Fn(usize) -> R + Sync 
 /// ([`crate::stac::AssetReadContext`]), which a new thread would not have. They count as
 /// background work for the fork protocol (see the module's documentation) from before the first
 /// starts until the last has ended (joined): a fork waits for them, so that a child never copies a
-/// thread starting, ending or half way through an initialization. When a fork is already in
-/// progress, the calls run one after another on the calling thread instead of waiting for it,
-/// so that a call nested in work the fork waits for cannot deadlock. One call at a time, and in
-/// WebAssembly, on the calling thread.
+/// thread starting, ending or half way through an initialization. On Unix, a fork in progress also
+/// cancels unclaimed items in active `map_waiting` batches so `fork()` does not stall behind a
+/// long queue, surfacing `Error::Io(ErrorKind::Interrupted)` instead of returning partial results
+/// if any item did not run (local CPU-parallel decodes use `map_range*` / `for_each_owned*` on the
+/// rayon pool rather than `map_waiting`). When a fork is already in progress, the calls run one
+/// after another on the calling thread instead of waiting for it, so that a call nested in work
+/// the fork waits for cannot deadlock. One call at a time, and in WebAssembly, on the calling
+/// thread.
 pub(crate) fn map_waiting<R: Send>(n: usize, at_once: usize, f: impl Fn(usize) -> crate::Result<R> + Sync) -> crate::Result<Vec<R>> {
     // The fork handlers, registered before the threads are counted: the pool may not be started.
     #[cfg(all(unix, not(target_family = "wasm")))]

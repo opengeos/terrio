@@ -103,6 +103,11 @@ struct Shared {
     inserts: u64,
 }
 
+/// Computes the maximum cached block count without truncating on narrower address widths.
+fn trim_block_limit<T: TryFrom<u64>>(max_bytes: u64, block_size: u64, max_value: T) -> T {
+    T::try_from(max_bytes / block_size).unwrap_or(max_value)
+}
+
 impl SparseFile {
     /// A file of `len` bytes, none of them fetched yet, in blocks of [`DEFAULT_BLOCK_SIZE`].
     pub fn new(len: u64) -> Self {
@@ -263,7 +268,7 @@ impl SparseFile {
     /// while one is retried.
     pub fn trim(&self, max_bytes: u64) {
         let mut s = self.lock();
-        let max_blocks = usize::try_from(max_bytes / s.block_size).unwrap_or(usize::MAX);
+        let max_blocks = trim_block_limit::<usize>(max_bytes, s.block_size, usize::MAX);
         while s.order.len() > max_blocks
             && let Some(old) = s.order.pop_front()
         {
@@ -759,6 +764,12 @@ mod object_tests {
 
     #[test]
     fn sparse_file_trim_saturates_huge_budget_without_evicting() {
+        // Exercise the 32-bit narrowing path directly: `(1 << 32) as u32` would wrap to 0 and
+        // evict every block, whereas `trim_block_limit` saturates to `u32::MAX`.
+        assert_eq!(trim_block_limit::<u32>(1u64 << 32, 1, u32::MAX), u32::MAX);
+        assert_eq!(trim_block_limit::<u32>(u64::MAX, 1, u32::MAX), u32::MAX);
+        assert_eq!(trim_block_limit::<u32>(64, 16, u32::MAX), 4);
+
         let f = SparseFile::with_block_size(16, 1);
         f.insert(0, b"abcd");
         // A budget larger than `usize::MAX` blocks must keep existing blocks rather than wrapping.

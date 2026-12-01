@@ -770,6 +770,11 @@ fn message_spans(b: &[u8]) -> Result<Vec<(usize, usize)>> {
     find_messages(b.len(), find, |at| Ok(b[at..at + 16].into()))
 }
 
+/// Converts a 64-bit GRIB2 message length into the target address width without truncation.
+fn grib2_message_len<T: TryFrom<u64>>(raw: u64, at: usize) -> Result<T> {
+    T::try_from(raw).map_err(|_| Error::InvalidData(format!("GRIB message at offset {at} exceeds addressable size")))
+}
+
 /// The offset and length of every message of a file of `len` bytes, in file order, given the
 /// offset of the first "GRIB" at or after an offset (`find`) and the 16 bytes at an offset
 /// (`start`): a message is "GRIB" followed by its edition, 1 or 2, and the next one is looked for
@@ -787,8 +792,7 @@ fn find_messages<'a>(
         }
         let head = start(at)?;
         let n = match head[7] {
-            2 => usize::try_from(be(&head[8..16]))
-                .map_err(|_| Error::InvalidData(format!("GRIB message at offset {at} exceeds addressable size")))?,
+            2 => grib2_message_len::<usize>(be(&head[8..16]), at)?,
             1 => grib1::message_len(&head)?,
             _ => {
                 pos = at + 4;
@@ -2944,6 +2948,11 @@ mod tests {
 
     #[test]
     fn find_messages_rejects_oversized_64bit_grib2_length() {
+        // Exercise the 32-bit narrowing check directly on 64-bit hosts as well as end-to-end.
+        let err = super::grib2_message_len::<u32>((1u64 << 32) + 16, 0).unwrap_err();
+        assert!(matches!(err, Error::InvalidData(ref m) if m.contains("exceeds addressable size")), "{err}");
+        assert_eq!(super::grib2_message_len::<u32>(32, 0).unwrap(), 32);
+
         let mut msg = vec![0u8; 16];
         msg[..4].copy_from_slice(b"GRIB");
         msg[7] = 2;

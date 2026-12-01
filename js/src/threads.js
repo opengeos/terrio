@@ -35,6 +35,9 @@ if (isNode) {
 // The workers, kept referenced: Firefox collects Web Workers that share memory with the page but
 // are not (https://bugzilla.mozilla.org/show_bug.cgi?id=1702191).
 let workers = [];
+// Permanent no-op listener for Node.js workers so errors emitted after READY (or during shutdown)
+// never crash the process as uncaught EventEmitter errors once `waitFor` removes its listener.
+const ignoreWorkerError = () => {};
 
 /** Waits for a worker's message of a type. */
 function waitFor(worker, type) {
@@ -85,7 +88,9 @@ export async function startWorkers(module, memory, mainJS, count, receiver) {
   try {
     for (let i = 0; i < count; i++) {
       if (isNode) {
-        started.push(new threads.Worker(url, { workerData: data }));
+        const worker = new threads.Worker(url, { workerData: data });
+        worker.on("error", ignoreWorkerError);
+        started.push(worker);
       } else {
         const worker = new Worker(url, { type: "module" });
         started.push(worker);

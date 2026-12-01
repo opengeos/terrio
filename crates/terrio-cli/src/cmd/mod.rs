@@ -103,6 +103,27 @@ pub fn is_mcp_restricted() -> bool {
     std::env::var_os("TERRIO_MCP_TOOL").is_some() && std::env::var_os("TERRIO_UI_TOOL").is_none()
 }
 
+/// Strips raw tokens echoed by [`terrio::ops::dem::ColorMap`] parse diagnostics when running
+/// under a restricted MCP tool call so arbitrary local file contents cannot be disclosed.
+pub fn redact_color_parse_error(err: terrio::Error) -> terrio::Error {
+    redact_color_parse_error_if(err, is_mcp_restricted())
+}
+
+fn redact_color_parse_error_if(err: terrio::Error, restricted: bool) -> terrio::Error {
+    if !restricted {
+        return err;
+    }
+    match err {
+        terrio::Error::InvalidArgument(msg) if msg.starts_with("unknown color: ") => {
+            terrio::Error::InvalidArgument("unknown color in color file".into())
+        }
+        terrio::Error::InvalidArgument(msg) if msg.starts_with("wrong value for a percentage: ") => {
+            terrio::Error::InvalidArgument("wrong value for a percentage in color file".into())
+        }
+        other => other,
+    }
+}
+
 /// Reads a regular file up to `max_bytes` bytes without blocking on FIFOs or pipes (`O_NONBLOCK`
 /// on Unix), verifying regular-file metadata both before and after opening.
 pub fn read_regular_file_bytes(path: impl AsRef<std::path::Path>, max_bytes: u64, what: &str) -> terrio::Result<Vec<u8>> {
@@ -373,5 +394,15 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
         let err = super::read_regular_file_bytes(&fifo, 1024, "test file").unwrap_err();
         assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn redact_color_parse_error_strips_echoed_tokens_only_when_restricted() {
+        let color_err = || terrio::Error::InvalidArgument("unknown color: SECRET_LINE".into());
+        let pct_err = || terrio::Error::InvalidArgument("wrong value for a percentage: 999%".into());
+        assert_eq!(super::redact_color_parse_error_if(color_err(), false).to_string(), "unknown color: SECRET_LINE");
+        assert_eq!(super::redact_color_parse_error_if(color_err(), true).to_string(), "unknown color in color file");
+        assert_eq!(super::redact_color_parse_error_if(pct_err(), false).to_string(), "wrong value for a percentage: 999%");
+        assert_eq!(super::redact_color_parse_error_if(pct_err(), true).to_string(), "wrong value for a percentage in color file");
     }
 }

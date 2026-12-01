@@ -174,11 +174,13 @@ pub fn run(a: Args) -> terrio::Result<()> {
     // A color relief a strip at a time, without holding the DEM or the output whole.
     if !vrt && !same_file(input, output) {
         let mut src = open_lazy(input)?;
-        let map = ColorMap::parse_lazy(&text, &mut src, o.band, pam_statistics(input, o.band), o.max_memory_mib).map_err(cli_flag_names)?;
+        let map = ColorMap::parse_lazy(&text, &mut src, o.band, pam_statistics(input, o.band), o.max_memory_mib)
+            .map_err(super::redact_color_parse_error)
+            .map_err(cli_flag_names)?;
         return super::quiet(|| color_relief_to_path(&mut src, &map, &o, output, &a.out.options()?)).map_err(cli_flag_names);
     }
     let ds = open(input)?;
-    let map = ColorMap::parse(&text, &ds, o.band, pam_statistics(input, o.band))?;
+    let map = ColorMap::parse(&text, &ds, o.band, pam_statistics(input, o.band)).map_err(super::redact_color_parse_error)?;
     if vrt {
         return color_relief_vrt(&ds, input, &map, &o, Some(output))?.write(output);
     }

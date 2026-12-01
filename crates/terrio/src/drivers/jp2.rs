@@ -314,8 +314,8 @@ mod codec {
                 let comps = std::slice::from_raw_parts(img.comps, img.numcomps as usize);
                 let mut info = opj_get_cstr_info(codec);
                 let (tile, tile_origin, resolutions) = if info.is_null() {
-                    let w = img.x1.checked_sub(img.x0).ok_or_else(|| Error::InvalidData("JPEG 2000 image width underflow".into()))?;
-                    let h = img.y1.checked_sub(img.y0).ok_or_else(|| Error::InvalidData("JPEG 2000 image height underflow".into()))?;
+                    let w = super::checked_extent(img.x0, img.x1, "width")?;
+                    let h = super::checked_extent(img.y0, img.y1, "height")?;
                     ((w, h), (img.x0, img.y0), 1)
                 } else {
                     let i = &*info;
@@ -614,6 +614,16 @@ mod wasm_libc {
     }
 }
 
+/// Subtracts an image origin from its upper bound, rejecting inverted extents.
+fn checked_extent(start: u32, end: u32, axis: &str) -> Result<u32> {
+    end.checked_sub(start).ok_or_else(|| Error::InvalidData(format!("JPEG 2000 image {axis} underflow")))
+}
+
+/// Converts a 64-bit JP2 extended box length into the target address width without truncation.
+fn checked_extended_len<T: TryFrom<u64>>(raw: u64) -> Option<T> {
+    T::try_from(raw).ok()
+}
+
 /// The top-level boxes of a JP2 file: `(type, payload)`.
 fn boxes(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
     let mut out = Vec::new();
@@ -624,7 +634,7 @@ fn boxes(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
         let (header, total) = match len {
             0 => (8, b.len() - i),
             1 if i + 16 <= b.len() => {
-                let Ok(total) = usize::try_from(u64::from_be_bytes(b[i + 8..i + 16].try_into().unwrap_or_default())) else {
+                let Some(total) = checked_extended_len::<usize>(u64::from_be_bytes(b[i + 8..i + 16].try_into().unwrap_or_default())) else {
                     break;
                 };
                 (16, total)
@@ -1889,8 +1899,14 @@ mod tests {
 
     #[test]
     fn boxes_stop_cleanly_on_oversized_extended_length() {
-        // An extended-size (XLBox, len=1) box whose 64-bit length is 2^32 + 16 would truncate to
-        // 16 on 32-bit/wasm32 with an unchecked cast; it must stop cleanly instead.
+        // Exercise the narrowing check directly for 32-bit targets (where `as u32` would truncate
+        // 2^32 + 16 to 16) and the origin-extent underflow guard, plus end-to-end box scanning.
+        assert_eq!(super::checked_extended_len::<u32>((1u64 << 32) + 16), None);
+        assert_eq!(super::checked_extended_len::<u32>(u64::MAX), None);
+        assert_eq!(super::checked_extended_len::<u32>(16), Some(16));
+        assert!(matches!(super::checked_extent(10, 5, "width"), Err(Error::InvalidData(_))));
+        assert_eq!(super::checked_extent(5, 10, "width").unwrap(), 5);
+
         let mut data = Vec::new();
         data.extend_from_slice(&1u32.to_be_bytes());
         data.extend_from_slice(b"free");

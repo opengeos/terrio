@@ -1713,9 +1713,7 @@ class TerrioArray(XRasterBase):
         enc = self._obj.encoding
         if any(k in enc for k in ("scale_factor", "scales", "add_offset", "offsets", "_Unsigned")):
             return None
-        if "dtype" in enc and (
-            self._source.alpha_band is not None or any(f & 2 for f in self._source.mask_flags)
-        ):
+        if self._source.alpha_band is not None or any(f & 2 for f in self._source.mask_flags):
             return None
         if (
             self._obj.sizes.get(self.y_dim) != self._source.height
