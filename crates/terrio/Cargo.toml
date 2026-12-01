@@ -274,6 +274,10 @@ name = "ehdr_overviews"
 path = "tests/ehdr_overviews.rs"
 
 [[test]]
+name = "hfa_lazy_overviews"
+path = "tests/hfa_lazy_overviews.rs"
+
+[[test]]
 name = "entry_allow_list"
 path = "tests/entry_allow_list.rs"
 
