@@ -241,6 +241,8 @@ mod codec {
         pub tile: (u32, u32),
         /// The origin of the tile grid on the reference grid.
         pub tile_origin: (u32, u32),
+        /// The number of tiles `(tw, th)` across the image.
+        pub tiles: (u32, u32),
         /// The number of resolution levels of the first component (of the default tile).
         pub resolutions: u32,
     }
@@ -313,13 +315,13 @@ mod codec {
                 }
                 let comps = std::slice::from_raw_parts(img.comps, img.numcomps as usize);
                 let mut info = opj_get_cstr_info(codec);
-                let (tile, tile_origin, resolutions) = if info.is_null() {
-                    ((img.x1 - img.x0, img.y1 - img.y0), (img.x0, img.y0), 1)
+                let (tile, tile_origin, tiles, resolutions) = if info.is_null() {
+                    ((img.x1 - img.x0, img.y1 - img.y0), (img.x0, img.y0), (1, 1), 1)
                 } else {
                     let i = &*info;
                     let tccp = i.m_default_tile_info.tccp_info;
                     let res = if tccp.is_null() { 1 } else { (*tccp).numresolutions };
-                    let out = ((i.tdx, i.tdy), (i.tx0, i.ty0), res);
+                    let out = ((i.tdx, i.tdy), (i.tx0, i.ty0), (i.tw, i.th), res);
                     opj_destroy_cstr_info(&mut info);
                     out
                 };
@@ -330,6 +332,7 @@ mod codec {
                     subsampled: comps.iter().any(|c| c.dx != 1 || c.dy != 1),
                     tile,
                     tile_origin,
+                    tiles,
                     resolutions,
                 })
             })
@@ -422,6 +425,19 @@ mod codec {
 
     /// Encodes components as a J2K codestream with explicit wavelet and quality layers.
     pub(super) fn encode(w: usize, h: usize, comps: &[Component], rgb: bool, options: &super::EncodingOptions) -> Result<Vec<u8>> {
+        let tile = (w > 1024 || h > 1024).then_some((1024, 1024));
+        encode_with_tiling(w, h, comps, rgb, options, tile, None)
+    }
+
+    pub(super) fn encode_with_tiling(
+        w: usize,
+        h: usize,
+        comps: &[Component],
+        rgb: bool,
+        options: &super::EncodingOptions,
+        tile: Option<(i32, i32)>,
+        tp_flag: Option<u8>,
+    ) -> Result<Vec<u8>> {
         let mut parms: Vec<openjp2::opj_image_comptparm> = comps
             .iter()
             .map(|c| openjp2::opj_image_comptparm {
@@ -478,10 +494,17 @@ mod codec {
             }
             params.numresolution = levels;
             params.tcp_mct = (rgb && comps.len() >= 3 && comps[..3].iter().all(|c| c.precision == comps[0].precision)) as core::ffi::c_char;
-            if w > 1024 || h > 1024 {
+            if let Some((tdx, tdy)) = tile {
                 params.tile_size_on = 1;
-                params.cp_tdx = 1024;
-                params.cp_tdy = 1024;
+                params.cp_tdx = tdx;
+                params.cp_tdy = tdy;
+            }
+            if let Some(flag) = tp_flag {
+                params.tp_on = 1;
+                params.tp_flag = flag as core::ffi::c_char;
+                if flag == b'R' {
+                    params.prog_order = OPJ_RLCP;
+                }
             }
             let codec = opj_create_compress(OPJ_CODEC_J2K);
             let stream = opj_stream_default_create(0);
@@ -749,13 +772,20 @@ pub(crate) fn is_jpeg2000(b: &[u8]) -> bool {
     b.starts_with(&[0, 0, 0, 0x0c, b'j', b'P', b' ', b' ', 0x0d, 0x0a, 0x87, 0x0a]) || b.starts_with(openjp2::J2K_CODESTREAM_MAGIC)
 }
 
+/// Boxes before `jp2c` and the `(start, end)` byte span of the `jp2c` payload.
+struct HeaderBoxes {
+    bytes: Vec<u8>,
+    codestream_span: Option<(u64, u64)>,
+}
+
 /// Reads the boxes of a JP2 file before its codestream (`jp2c`), as a buffer of boxes that
-/// [`boxes`] parses, without reading the codestream. Empty for a J2K codestream.
-fn header_boxes(r: &mut dyn codec::ReadSeek) -> Result<Vec<u8>> {
+/// [`boxes`] parses, together with the `(start, end)` byte range of the `jp2c` payload, without
+/// reading the codestream.
+fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
     use std::io::SeekFrom;
-    let len = r.seek(SeekFrom::End(0))?;
     let mut pos = 0u64;
     let mut out = Vec::new();
+    let mut jp2c = None;
     while pos + 8 <= len {
         r.seek(SeekFrom::Start(pos))?;
         let mut h = [0u8; 16];
@@ -763,14 +793,19 @@ fn header_boxes(r: &mut dyn codec::ReadSeek) -> Result<Vec<u8>> {
         let size = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64;
         let (header, total) = match size {
             0 => (8, len - pos),
-            1 => {
+            1 if pos + 16 <= len => {
                 r.read_exact(&mut h[8..16])?;
                 (16, u64::from_be_bytes(h[8..16].try_into().unwrap_or_default()))
             }
+            1 => break,
             n => (8, n),
         };
         let Some(end) = pos.checked_add(total) else { break };
-        if total < header || end > len || &h[4..8] == b"jp2c" {
+        if total < header || end > len {
+            break;
+        }
+        if &h[4..8] == b"jp2c" {
+            jp2c = Some((pos + header, end));
             break;
         }
         // Metadata boxes are small; a box larger than this is not one terrio reads.
@@ -782,7 +817,677 @@ fn header_boxes(r: &mut dyn codec::ReadSeek) -> Result<Vec<u8>> {
         }
         pos = end;
     }
-    Ok(out)
+    Ok(HeaderBoxes { bytes: out, codestream_span: jp2c })
+}
+
+/// On-demand JPEG 2000 tile-part indexing (ISO/IEC 15444-1) and virtual tile-subset streaming.
+///
+/// `openjp2`'s area decoder (`opj_decode`) walks every tile-part's `SOT` header up to `EOC`
+/// (and ignores `TLM` markers) even when decoding only the first tile. To avoid O(tiles) range
+/// requests on remote stores, we parse `TLM` markers from the main header when present, or scan
+/// `SOT` headers only until every tile intersecting the requested window is complete (`TNsot`),
+/// cache the discovered byte offsets, and feed `openjp2` a virtual stream containing only the
+/// header and the requested tile's tile-parts followed by `EOC`.
+mod tile_index {
+    use super::codec;
+    use crate::Result;
+    use std::collections::HashMap;
+    use std::io::{self, Read, Seek, SeekFrom};
+
+    const MARKER_SOC: u8 = 0x4f;
+    const MARKER_COD: u8 = 0x52;
+    const MARKER_TLM: u8 = 0x55;
+    const MARKER_PLM: u8 = 0x57;
+    const MARKER_PPM: u8 = 0x60;
+    const MARKER_COM: u8 = 0x64;
+    const MARKER_SOT: u8 = 0x90;
+    const MARKER_SOD: u8 = 0x93;
+    const MARKER_EOC: u8 = 0xd9;
+
+    /// Matches the initial 16 KiB range request (`http::FIRST_READ`) so header inspection stays
+    /// inside the first cached block whenever the header fits in it.
+    const FIRST_READ_WINDOW: u64 = 16_384;
+    /// Maximum main header bytes cached in memory for virtual tile-subset streams.
+    const MAX_MAIN_HEADER_BYTES: usize = 16 << 20;
+    /// Maximum bytes inspected into the first tile-part header for reversibility metadata.
+    const MAX_REVERSIBILITY_BYTES: usize = 1 << 20;
+
+    /// One tile-part in the original codestream.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct TilePart {
+        /// File offset where the tile-part's `SOT` marker (`0xFF 0x90`) starts.
+        pub offset: u64,
+        /// Byte length of the tile-part (`Psot`, or `codestream_end - offset` when `Psot == 0`).
+        pub len: u64,
+        /// True when the tile-part declared `Psot == 0` and extends to `codestream_end`
+        /// (so it already covers the codestream tail/EOC and no synthetic `EOC` should follow).
+        pub ends_at_codestream_end: bool,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub(super) struct TileEntry {
+        /// Discovered tile-parts in codestream order (`TPsot = 0, 1, ...`).
+        pub(super) parts: Vec<TilePart>,
+        /// Total number of tile-parts for this tile (`TNsot`), once known (`> 0`).
+        expected_parts: Option<u8>,
+        /// Whether every `TilePart` in `parts` has been verified against its on-disk `SOT` header.
+        verified: bool,
+    }
+
+    impl TileEntry {
+        fn is_complete(&self, eof: bool) -> bool {
+            if eof { true } else { self.expected_parts.is_some_and(|n| n > 0 && self.parts.len() == n as usize) }
+        }
+    }
+
+    /// Cached header prefix and codestream bounds used to build virtual single-tile streams.
+    #[derive(Debug, Clone)]
+    pub(super) struct CodestreamLayout {
+        /// Minimal JP2 boxes before `jp2c` that `openjp2` consumes; empty for raw J2K.
+        pub jp2_prefix: Vec<u8>,
+        /// Main header (`SOC` .. first `SOT`) with optional index markers (`TLM`, `PLM`) stripped.
+        pub main_header: Vec<u8>,
+        /// File offset of the first `SOT` marker.
+        pub first_sot: u64,
+        /// Exclusive file offset of the codestream end (`jp2c` end for JP2, file len for J2K).
+        pub codestream_end: u64,
+        /// Total tile count (`tw * th`).
+        pub num_tiles: u32,
+    }
+
+    /// What a single pass over the codestream's header markers reveals.
+    #[derive(Debug, Default)]
+    pub(super) struct InspectedCodestream {
+        /// Main header (`SOC` .. first `SOT`) without `TLM`/`PLM`, when cleanly parsed.
+        pub stripped_main_header: Option<Vec<u8>>,
+        /// File offset of the first `SOT` marker, when found.
+        pub first_sot: Option<u64>,
+        /// Whether the main header holds a `PPM` marker (packed packet headers across tiles).
+        pub has_ppm: bool,
+        /// Bodies of `TLM` marker segments (bytes after `Ltlm`: `[Ztlm, Stlm, entries...]`).
+        pub tlm_segments: Vec<Vec<u8>>,
+        /// Compression reversibility string (GDAL's `GDALGetJPEG2000Reversibility`).
+        pub reversibility: Option<&'static str>,
+    }
+
+    /// Mutable tile-part index cached on a [`super::Jp2Window`].
+    pub(super) struct TileIndex {
+        tiles: HashMap<u32, TileEntry>,
+        scan_pos: u64,
+        from_tlm: bool,
+        eof: bool,
+        disabled: bool,
+    }
+
+    /// Result of resolving a set of tiles from [`TileIndex`].
+    pub(super) struct ResolvedTiles {
+        /// Tile-parts for each requested tile, aligned with the requested `tile_ids`.
+        pub per_tile: Vec<Vec<TilePart>>,
+        /// Indices into `per_tile` whose `TLM`-derived offsets still need `SOT` verification.
+        pub unverified: Vec<usize>,
+    }
+
+    impl TileIndex {
+        /// Builds the initial tile-part index from any `TLM` markers parsed from the main header,
+        /// or an empty on-demand `SOT` scanner starting at `layout.first_sot`.
+        pub(super) fn new(layout: &CodestreamLayout, tlm_segments: &[Vec<u8>]) -> Self {
+            if let Some(tiles) = parse_tlm_segments(tlm_segments, layout.first_sot, layout.codestream_end, layout.num_tiles) {
+                Self { tiles, scan_pos: layout.codestream_end, from_tlm: true, eof: true, disabled: false }
+            } else {
+                Self { tiles: HashMap::new(), scan_pos: layout.first_sot, from_tlm: false, eof: false, disabled: false }
+            }
+        }
+
+        pub(super) fn disable(&mut self) {
+            self.disabled = true;
+        }
+
+        /// Discards a `TLM`-derived index and resets to on-demand `SOT` scanning from `first_sot`.
+        pub(super) fn invalidate_tlm(&mut self, first_sot: u64) {
+            if self.from_tlm {
+                self.tiles.clear();
+                self.scan_pos = first_sot;
+                self.from_tlm = false;
+                self.eof = false;
+            }
+        }
+
+        /// Marks tiles verified (and updates any `ends_at_codestream_end` flags discovered from
+        /// `Psot == 0` headers) if the index is still backed by `TLM`.
+        pub(super) fn mark_verified(&mut self, verified_tiles: &[(u32, Vec<TilePart>)]) {
+            if !self.from_tlm {
+                return;
+            }
+            for (tile_id, parts) in verified_tiles {
+                if let Some(entry) = self.tiles.get_mut(tile_id)
+                    && entry.parts.len() == parts.len()
+                {
+                    entry.parts.clone_from(parts);
+                    entry.verified = true;
+                }
+            }
+        }
+
+        /// Resolves the tile-part spans for every tile in `tile_ids`, scanning `SOT` markers on
+        /// `open_stream` only as far as needed to complete those tiles.
+        pub(super) fn resolve(
+            &mut self,
+            tile_ids: &[u32],
+            layout: &CodestreamLayout,
+            open_stream: impl FnOnce() -> Result<Box<dyn codec::ReadSeek>>,
+        ) -> Result<Option<ResolvedTiles>> {
+            if self.disabled || tile_ids.is_empty() {
+                return Ok(None);
+            }
+            if tile_ids.iter().any(|&id| id >= layout.num_tiles) {
+                return Ok(None);
+            }
+            // If TLM is active but omits a requested tile, fall back to SOT scanning.
+            if self.from_tlm && tile_ids.iter().any(|id| self.tiles.get(id).is_none_or(|e| e.parts.is_empty())) {
+                self.invalidate_tlm(layout.first_sot);
+            }
+            let all_ready =
+                |tiles: &HashMap<u32, TileEntry>, eof: bool| tile_ids.iter().all(|id| tiles.get(id).is_some_and(|e| e.is_complete(eof)));
+            if !self.eof && !all_ready(&self.tiles, false) {
+                let mut stream = open_stream()?;
+                self.scan_until(stream.as_mut(), tile_ids, layout)?;
+                if self.disabled {
+                    return Ok(None);
+                }
+            }
+            let mut per_tile = Vec::with_capacity(tile_ids.len());
+            let mut unverified = Vec::new();
+            for (idx, tile_id) in tile_ids.iter().enumerate() {
+                let Some(entry) = self.tiles.get(tile_id) else {
+                    return Ok(None);
+                };
+                if entry.parts.is_empty() {
+                    return Ok(None);
+                }
+                if !entry.verified {
+                    unverified.push(idx);
+                }
+                per_tile.push(entry.parts.clone());
+            }
+            Ok(Some(ResolvedTiles { per_tile, unverified }))
+        }
+
+        /// Scans `SOT` markers sequentially from `self.scan_pos` until every tile in `tile_ids`
+        /// is complete or `EOC` / `codestream_end` is reached.
+        fn scan_until(&mut self, r: &mut dyn codec::ReadSeek, tile_ids: &[u32], layout: &CodestreamLayout) -> Result<()> {
+            while !self.eof {
+                if tile_ids.iter().all(|id| self.tiles.get(id).is_some_and(|e| e.is_complete(false))) {
+                    break;
+                }
+                let avail = layout.codestream_end.saturating_sub(self.scan_pos);
+                if avail < 2 {
+                    self.eof = true;
+                    break;
+                }
+                let want = avail.min(12) as usize;
+                let mut buf = [0u8; 12];
+                r.seek(SeekFrom::Start(self.scan_pos))?;
+                r.read_exact(&mut buf[..want])?;
+                if buf[0] != 0xff {
+                    self.disabled = true;
+                    return Ok(());
+                }
+                if buf[1] == MARKER_EOC {
+                    self.eof = true;
+                    break;
+                }
+                if buf[1] != MARKER_SOT || want < 12 {
+                    self.disabled = true;
+                    return Ok(());
+                }
+                let lsot = u16::from_be_bytes([buf[2], buf[3]]);
+                let isot = u16::from_be_bytes([buf[4], buf[5]]) as u32;
+                let psot = u32::from_be_bytes([buf[6], buf[7], buf[8], buf[9]]) as u64;
+                let tpsot = buf[10];
+                let tnsot = buf[11];
+                if lsot != 10 || isot >= layout.num_tiles {
+                    self.disabled = true;
+                    return Ok(());
+                }
+                let entry = self.tiles.entry(isot).or_insert_with(|| TileEntry { parts: Vec::new(), expected_parts: None, verified: true });
+                if entry.parts.len() != tpsot as usize {
+                    self.disabled = true;
+                    return Ok(());
+                }
+                if tnsot > 0 {
+                    if tpsot >= tnsot || entry.expected_parts.is_some_and(|prev| prev != tnsot) {
+                        self.disabled = true;
+                        return Ok(());
+                    }
+                    entry.expected_parts = Some(tnsot);
+                } else if entry.expected_parts.is_some_and(|prev| tpsot >= prev) {
+                    self.disabled = true;
+                    return Ok(());
+                }
+                if psot == 0 {
+                    // ISO/IEC 15444-1 A.4.2: Psot == 0 marks the last tile-part of the codestream.
+                    let part_len = layout.codestream_end.saturating_sub(self.scan_pos);
+                    if part_len < 12 {
+                        self.disabled = true;
+                        return Ok(());
+                    }
+                    entry.parts.push(TilePart { offset: self.scan_pos, len: part_len, ends_at_codestream_end: true });
+                    self.scan_pos = layout.codestream_end;
+                    self.eof = true;
+                    break;
+                }
+                if psot < 12 {
+                    self.disabled = true;
+                    return Ok(());
+                }
+                let Some(next_pos) = self.scan_pos.checked_add(psot) else {
+                    self.disabled = true;
+                    return Ok(());
+                };
+                if next_pos > layout.codestream_end {
+                    self.disabled = true;
+                    return Ok(());
+                }
+                entry.parts.push(TilePart { offset: self.scan_pos, len: psot, ends_at_codestream_end: false });
+                self.scan_pos = next_pos;
+            }
+            Ok(())
+        }
+    }
+
+    /// Keeps only the top-level JP2 boxes before `jp2c` that `openjp2` parses (`jP  `, `ftyp`,
+    /// `jp2h`, and any top-level image header boxes), omitting metadata boxes such as `uuid` or
+    /// `xml ` from the in-memory prefix used by [`TileSubsetStream`].
+    pub(super) fn jp2_codec_prefix(boxes_bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i + 8 <= boxes_bytes.len() {
+            let len = u32::from_be_bytes([boxes_bytes[i], boxes_bytes[i + 1], boxes_bytes[i + 2], boxes_bytes[i + 3]]) as usize;
+            let typ = [boxes_bytes[i + 4], boxes_bytes[i + 5], boxes_bytes[i + 6], boxes_bytes[i + 7]];
+            let (header, total) = match len {
+                0 => (8, boxes_bytes.len() - i),
+                1 if i + 16 <= boxes_bytes.len() => {
+                    (16, u64::from_be_bytes(boxes_bytes[i + 8..i + 16].try_into().unwrap_or_default()) as usize)
+                }
+                _ => (8, len),
+            };
+            if total < header || i.checked_add(total).is_none_or(|end| end > boxes_bytes.len()) {
+                break;
+            }
+            if matches!(&typ, b"jP  " | b"ftyp" | b"jp2h" | b"ihdr" | b"colr" | b"bpcc" | b"pclr" | b"cmap" | b"cdef") {
+                out.extend_from_slice(&boxes_bytes[i..i + total]);
+            }
+            i += total;
+        }
+        out
+    }
+
+    /// Inspects the codestream main header (and first tile-part header up to `SOD`) in one pass.
+    ///
+    /// Keeps the initial read inside the first 16 KiB block when `start < 16_384`, so opening a
+    /// remote JP2 whose header fits in the first block triggers no extra range request.
+    pub(super) fn inspect_codestream_header(r: &mut dyn codec::ReadSeek, start: u64, end: u64) -> Result<InspectedCodestream> {
+        let available = end.saturating_sub(start);
+        if available < 2 {
+            return Ok(InspectedCodestream::default());
+        }
+        let most = available.min(MAX_MAIN_HEADER_BYTES as u64) as usize;
+        let first_window = if start < FIRST_READ_WINDOW { (FIRST_READ_WINDOW - start) as usize } else { FIRST_READ_WINDOW as usize };
+        let mut n = most.min(first_window.max(1));
+        let mut cs: Vec<u8> = Vec::new();
+        loop {
+            let held = cs.len();
+            cs.resize(n, 0);
+            r.seek(SeekFrom::Start(start + held as u64))?;
+            r.read_exact(&mut cs[held..])?;
+
+            let mut transformation: Option<u8> = None;
+            let mut comment: Option<String> = None;
+            let mut has_ppm = false;
+            let mut tlm_segments: Vec<Vec<u8>> = Vec::new();
+            let mut stripped_main_header: Option<Vec<u8>> = None;
+            let mut first_sot: Option<u64> = None;
+            let mut need_at_least: Option<usize> = None;
+            let mut ended = false;
+
+            if cs.len() >= 2 && cs[0] == 0xff && cs[1] == MARKER_SOC {
+                let mut main_buf = vec![0xff, MARKER_SOC];
+                let mut in_main_header = true;
+                let mut pos = 2usize;
+                while pos + 2 <= cs.len() && cs[pos] == 0xff {
+                    let marker = cs[pos + 1];
+                    if marker == MARKER_SOD || marker == MARKER_EOC {
+                        ended = true;
+                        break;
+                    }
+                    if in_main_header && marker == MARKER_SOT {
+                        first_sot = Some(start + pos as u64);
+                        stripped_main_header = Some(std::mem::take(&mut main_buf));
+                        in_main_header = false;
+                    }
+                    if matches!(marker, 0x30..=0x3f) {
+                        if in_main_header {
+                            main_buf.extend_from_slice(&cs[pos..pos + 2]);
+                        }
+                        pos += 2;
+                        continue;
+                    }
+                    if pos + 4 > cs.len() {
+                        need_at_least = Some(pos + 4);
+                        break;
+                    }
+                    let seg = u16::from_be_bytes([cs[pos + 2], cs[pos + 3]]) as usize;
+                    if seg < 2 {
+                        ended = true;
+                        break;
+                    }
+                    let seg_end = pos + 2 + seg;
+                    if seg_end > cs.len() {
+                        if !in_main_header && pos >= MAX_REVERSIBILITY_BYTES {
+                            ended = true;
+                        } else if n < most {
+                            need_at_least = Some(seg_end);
+                        } else {
+                            if in_main_header {
+                                stripped_main_header = None;
+                            }
+                            ended = true;
+                        }
+                        break;
+                    }
+                    let body = &cs[pos + 4..seg_end];
+                    match marker {
+                        MARKER_COD => transformation = body.get(9).copied(),
+                        MARKER_COM => comment = body.get(2..).map(|t| String::from_utf8_lossy(t).into_owned()),
+                        MARKER_PPM if in_main_header => has_ppm = true,
+                        MARKER_TLM if in_main_header => tlm_segments.push(body.to_vec()),
+                        _ => {}
+                    }
+                    if in_main_header && marker != MARKER_TLM && marker != MARKER_PLM {
+                        main_buf.extend_from_slice(&cs[pos..seg_end]);
+                    }
+                    pos = seg_end;
+                    if !in_main_header && pos >= MAX_REVERSIBILITY_BYTES {
+                        ended = true;
+                        break;
+                    }
+                }
+                if !ended && pos + 2 > cs.len() && need_at_least.is_none() {
+                    need_at_least = Some(pos + 2);
+                }
+                ended |= pos < cs.len() && cs[pos] != 0xff;
+            } else {
+                ended = true;
+            }
+
+            if ended || n == most {
+                return Ok(InspectedCodestream {
+                    stripped_main_header,
+                    first_sot,
+                    has_ppm,
+                    tlm_segments,
+                    reversibility: reversibility_from_markers(transformation, comment.as_deref()),
+                });
+            }
+            let grown = (n.max(FIRST_READ_WINDOW as usize)).saturating_mul(4);
+            let target = need_at_least.map_or(grown, |need| need.max(grown));
+            let target_end = start.saturating_add(target as u64).next_multiple_of(FIRST_READ_WINDOW);
+            let aligned = target_end.saturating_sub(start).min(most as u64) as usize;
+            n = aligned.max(n + 1).min(most);
+        }
+    }
+
+    fn reversibility_from_markers(transformation: Option<u8>, comment: Option<&str>) -> Option<&'static str> {
+        match transformation {
+            Some(0) => Some("LOSSY"),
+            Some(1) => Some(match comment {
+                Some(c) if c.starts_with("Kdu-Layer-Info: log_2{Delta-D(squared-error)/Delta-L(bytes)}, L(bytes)") => {
+                    if c.contains("-192.0,") { "LOSSLESS" } else { "LOSSY" }
+                }
+                Some(c) if c.starts_with("Kdu-Layer-Info: log_2{Delta-D(MSE)/[2^16*Delta-L(bytes)]}, L(bytes)") => {
+                    if c.contains("-256.0,") { "LOSSLESS" } else { "LOSSY" }
+                }
+                Some(c) if c.starts_with("Created by OpenJPEG") && c.contains("LOSSLESS settings used") => "LOSSLESS",
+                Some(c) if c.starts_with("Created by OpenJPEG") && c.contains("LOSSY settings used") => "LOSSY",
+                _ => "LOSSLESS (possibly)",
+            }),
+            _ => None,
+        }
+    }
+
+    /// Parses one or more `TLM` marker bodies (bytes following `Ltlm`: `[Ztlm, Stlm, entries...]`)
+    /// per ISO/IEC 15444-1 section A.7.1, returning `None` if malformed or out of bounds.
+    pub(super) fn parse_tlm_segments(
+        segments: &[Vec<u8>],
+        first_sot: u64,
+        codestream_end: u64,
+        num_tiles: u32,
+    ) -> Option<HashMap<u32, TileEntry>> {
+        if segments.is_empty() || num_tiles == 0 {
+            return None;
+        }
+        let mut ordered: Vec<(u8, &[u8])> = Vec::with_capacity(segments.len());
+        for seg in segments {
+            if seg.len() < 2 {
+                return None;
+            }
+            ordered.push((seg[0], seg.as_slice()));
+        }
+        ordered.sort_by_key(|(z, _)| *z);
+        if ordered.windows(2).any(|w| w[0].0 == w[1].0) {
+            return None;
+        }
+
+        let mut tiles: HashMap<u32, TileEntry> = HashMap::new();
+        let mut cursor = first_sot;
+        let mut implicit_tile: u32 = 0;
+        let mut total_parts: usize = 0;
+        let mut saw_zero_padding = false;
+
+        for (_, seg) in ordered {
+            let stlm = seg[1];
+            let st = (stlm >> 4) & 0x03;
+            let sp = (stlm >> 6) & 0x01;
+            // ISO/IEC 15444-1 Table A.33: ST == 3 and bits 7, 3..=0 are reserved.
+            if st == 3 || (stlm & 0x8f) != 0 {
+                return None;
+            }
+            let st_bytes = st as usize;
+            let sp_bytes = if sp == 0 { 2usize } else { 4usize };
+            let entry_size = st_bytes + sp_bytes;
+            let body = &seg[2..];
+            if body.len() % entry_size != 0 {
+                return None;
+            }
+            for chunk in body.chunks_exact(entry_size) {
+                let ptlm = if sp == 0 {
+                    u16::from_be_bytes([chunk[st_bytes], chunk[st_bytes + 1]]) as u64
+                } else {
+                    u32::from_be_bytes([chunk[st_bytes], chunk[st_bytes + 1], chunk[st_bytes + 2], chunk[st_bytes + 3]]) as u64
+                };
+                if ptlm == 0 {
+                    saw_zero_padding = true;
+                    continue;
+                }
+                if saw_zero_padding || ptlm < 12 {
+                    return None;
+                }
+                let tile_idx = match st {
+                    0 => {
+                        let idx = implicit_tile;
+                        implicit_tile = implicit_tile.checked_add(1)?;
+                        idx
+                    }
+                    1 => chunk[0] as u32,
+                    2 => u16::from_be_bytes([chunk[0], chunk[1]]) as u32,
+                    _ => unreachable!(),
+                };
+                if tile_idx >= num_tiles {
+                    return None;
+                }
+                let next = cursor.checked_add(ptlm)?;
+                if next > codestream_end {
+                    return None;
+                }
+                let entry = tiles.entry(tile_idx).or_default();
+                if entry.parts.len() >= u8::MAX as usize {
+                    return None;
+                }
+                entry.parts.push(TilePart { offset: cursor, len: ptlm, ends_at_codestream_end: false });
+                cursor = next;
+                total_parts += 1;
+            }
+        }
+
+        if total_parts == 0 {
+            return None;
+        }
+        if saw_zero_padding && cursor.saturating_add(2) < codestream_end {
+            return None;
+        }
+        for entry in tiles.values_mut() {
+            entry.expected_parts = Some(entry.parts.len() as u8);
+            entry.verified = false;
+        }
+        Some(tiles)
+    }
+
+    /// Checks that each `TLM`-derived [`TilePart`] of `tile_idx` starts with a matching `SOT`
+    /// marker header (`Isot`, `Psot`, `TPsot`, `TNsot`). Returns `Ok(false)` on any mismatch so
+    /// the caller can invalidate a corrupt `TLM` and fall back to `SOT` scanning.
+    pub(super) fn verify_tlm_tile(r: &mut dyn codec::ReadSeek, tile_idx: u32, parts: &mut [TilePart], codestream_end: u64) -> Result<bool> {
+        let total_parts = parts.len();
+        for (part_i, part) in parts.iter_mut().enumerate() {
+            if part.len < 12 || part.offset.checked_add(part.len).is_none_or(|e| e > codestream_end) {
+                return Ok(false);
+            }
+            r.seek(SeekFrom::Start(part.offset))?;
+            let mut buf = [0u8; 12];
+            r.read_exact(&mut buf)?;
+            if buf[0] != 0xff || buf[1] != MARKER_SOT {
+                return Ok(false);
+            }
+            let lsot = u16::from_be_bytes([buf[2], buf[3]]);
+            let isot = u16::from_be_bytes([buf[4], buf[5]]) as u32;
+            let psot = u32::from_be_bytes([buf[6], buf[7], buf[8], buf[9]]) as u64;
+            let tpsot = buf[10] as usize;
+            let tnsot = buf[11] as usize;
+            if lsot != 10 || isot != tile_idx || tpsot != part_i {
+                return Ok(false);
+            }
+            if tnsot != 0 && tnsot != total_parts {
+                return Ok(false);
+            }
+            if psot == 0 {
+                let end = part.offset + part.len;
+                if end == codestream_end {
+                    part.ends_at_codestream_end = true;
+                } else if end + 2 == codestream_end {
+                    part.ends_at_codestream_end = false;
+                } else {
+                    return Ok(false);
+                }
+            } else if psot != part.len {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// A seekable virtual JPEG 2000 stream containing only the header prefix, the tile-parts of
+    /// one selected tile (read directly from the underlying stream without copying), and `EOC`.
+    pub(super) struct TileSubsetStream<'a> {
+        r: &'a mut dyn codec::ReadSeek,
+        prefix: Vec<u8>,
+        segments: Vec<(u64, u64)>,
+        suffix: &'static [u8],
+        total_len: u64,
+        pos: u64,
+        inner_pos: Option<u64>,
+    }
+
+    impl<'a> TileSubsetStream<'a> {
+        pub(super) fn new(r: &'a mut dyn codec::ReadSeek, j2k: bool, layout: &CodestreamLayout, parts: &[TilePart]) -> Option<Self> {
+            if parts.is_empty() {
+                return None;
+            }
+            let append_eoc = !parts.last().is_some_and(|p| p.ends_at_codestream_end);
+            let suffix: &'static [u8] = if append_eoc { &[0xff, MARKER_EOC] } else { &[] };
+            let mut parts_len = 0u64;
+            let mut segments = Vec::with_capacity(parts.len());
+            for p in parts {
+                parts_len = parts_len.checked_add(p.len)?;
+                segments.push((p.offset, p.len));
+            }
+            let prefix = if j2k {
+                layout.main_header.clone()
+            } else {
+                let jp2c_payload = (layout.main_header.len() as u64).checked_add(parts_len)?.checked_add(suffix.len() as u64)?;
+                let jp2c_total = jp2c_payload.checked_add(8)?;
+                let jp2c_total_u32 = u32::try_from(jp2c_total).ok()?;
+                let mut buf = Vec::with_capacity(layout.jp2_prefix.len() + 8 + layout.main_header.len());
+                buf.extend_from_slice(&layout.jp2_prefix);
+                buf.extend_from_slice(&jp2c_total_u32.to_be_bytes());
+                buf.extend_from_slice(b"jp2c");
+                buf.extend_from_slice(&layout.main_header);
+                buf
+            };
+            let total_len = (prefix.len() as u64).checked_add(parts_len)?.checked_add(suffix.len() as u64)?;
+            Some(Self { r, prefix, segments, suffix, total_len, pos: 0, inner_pos: None })
+        }
+
+        pub(super) fn total_len(&self) -> u64 {
+            self.total_len
+        }
+    }
+
+    impl Read for TileSubsetStream<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() || self.pos >= self.total_len {
+                return Ok(0);
+            }
+            let prefix_len = self.prefix.len() as u64;
+            if self.pos < prefix_len {
+                let start = self.pos as usize;
+                let n = buf.len().min(self.prefix.len() - start);
+                buf[..n].copy_from_slice(&self.prefix[start..start + n]);
+                self.pos += n as u64;
+                return Ok(n);
+            }
+            let mut cursor = prefix_len;
+            for &(file_off, seg_len) in &self.segments {
+                let seg_end = cursor + seg_len;
+                if self.pos < seg_end {
+                    let rel = self.pos - cursor;
+                    let file_pos = file_off + rel;
+                    let avail = (seg_end - self.pos).min(buf.len() as u64) as usize;
+                    if self.inner_pos != Some(file_pos) {
+                        self.r.seek(SeekFrom::Start(file_pos))?;
+                    }
+                    let n = self.r.read(&mut buf[..avail])?;
+                    self.inner_pos = Some(file_pos + n as u64);
+                    self.pos += n as u64;
+                    return Ok(n);
+                }
+                cursor = seg_end;
+            }
+            if self.pos < self.total_len {
+                let start = (self.pos - cursor) as usize;
+                let n = buf.len().min(self.suffix.len() - start);
+                buf[..n].copy_from_slice(&self.suffix[start..start + n]);
+                self.pos += n as u64;
+                return Ok(n);
+            }
+            Ok(0)
+        }
+    }
+
+    impl Seek for TileSubsetStream<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.pos = crate::sparse::seek_position(self.pos, self.total_len, pos)?;
+            Ok(self.pos)
+        }
+    }
 }
 
 /// Where a JPEG 2000 file's bytes are: each read opens its own stream, so that tiles are decoded
@@ -820,6 +1525,10 @@ struct Jp2Window {
     preserve_band_order: bool,
     overviews: Vec<(usize, usize)>,
     block: (usize, usize),
+    /// Parsed header layout for building per-tile virtual streams on tiled images.
+    layout: Option<tile_index::CodestreamLayout>,
+    /// Cached tile-part byte offsets (populated from `TLM` or scanned lazily from `SOT` markers).
+    tile_index: Option<std::sync::Mutex<tile_index::TileIndex>>,
 }
 
 impl Jp2Window {
@@ -833,7 +1542,8 @@ impl Jp2Window {
         let mut magic = [0u8; 12];
         stream.read_exact(&mut magic[..len.min(12) as usize])?;
         let j2k = magic.starts_with(openjp2::J2K_CODESTREAM_MAGIC);
-        let boxes_bytes = if j2k { Vec::new() } else { header_boxes(stream.as_mut())? };
+        let HeaderBoxes { bytes: boxes_bytes, codestream_span } =
+            if j2k { HeaderBoxes { bytes: Vec::new(), codestream_span: Some((0, len)) } } else { header_boxes(stream.as_mut(), len)? };
         let (gt, crs) = georeferencing(&boxes_bytes);
         let alpha = alpha_channel(&boxes_bytes);
         let palette =
@@ -861,19 +1571,55 @@ impl Jp2Window {
         let (declared_bands, declared_type) =
             palette_shape.unwrap_or_else(|| (header.precisions.len(), codec::data_type(&header.precisions, header.signed, alpha)));
         crate::declared::check(w, h, declared_bands, declared_type, false)?;
+        let inspected = match codestream_span {
+            Some((start, end)) => tile_index::inspect_codestream_header(stream.as_mut(), start, end).unwrap_or_default(),
+            None => tile_index::InspectedCodestream::default(),
+        };
+        let num_tiles = header.tiles.0.checked_mul(header.tiles.1).unwrap_or(0);
+        let jp2_prefix = if j2k { Vec::new() } else { tile_index::jp2_codec_prefix(&boxes_bytes) };
+        let layout = if num_tiles > 1
+            && !inspected.has_ppm
+            && (j2k || !jp2_prefix.is_empty())
+            && let (Some((_, codestream_end)), Some(main_header), Some(first_sot)) =
+                (codestream_span, inspected.stripped_main_header, inspected.first_sot)
+        {
+            Some(tile_index::CodestreamLayout { jp2_prefix, main_header, first_sot, codestream_end, num_tiles })
+        } else {
+            None
+        };
+        let tile_index = layout.as_ref().map(|l| std::sync::Mutex::new(tile_index::TileIndex::new(l, &inspected.tlm_segments)));
         let mut header = header;
+        let mut reader = Self {
+            referenced: gt.is_some(),
+            source,
+            len,
+            j2k,
+            header: header.clone(),
+            alpha,
+            preserve_band_order: !palette,
+            overviews: Vec::new(),
+            block: (1, 1),
+            layout,
+            tile_index,
+        };
         let (bands, data_type) = if palette {
             // OpenJPEG applies the palette when decoding: the bands and type are those of a
-            // decoded pixel.
-            let mut s = source.open()?;
-            let (_, _, px) = codec::decode_area(s.as_mut(), len, j2k, Some([x0, y0, x0 + 1, y0 + 1]), 0, alpha, false)?;
+            // decoded pixel. Use the tile index so probing tile 0 does not scan later tiles.
+            let (tw, th) = (header.tile.0.max(1), header.tile.1.max(1));
+            let (tx0, ty0) = header.tile_origin;
+            let probe_tile = ((y0 - ty0.min(y0)) / th).saturating_mul(header.tiles.0).saturating_add((x0 - tx0.min(x0)) / tw);
+            let planned = reader.prepare_tiles(&[probe_tile])?;
+            let (_, _, px) = reader.decode([x0, y0, x0 + 1, y0 + 1], 0, planned.as_ref().map(|p| p[0].as_slice()))?;
             let n = px.len().max(1);
             header.precisions = vec![header.precisions[0]; n];
+            reader.header.precisions = header.precisions.clone();
             (n, px.data_type())
         } else {
             (header.precisions.len(), codec::data_type(&header.precisions, header.signed, alpha))
         };
         let (overviews, block) = levels(w, h, header.tile, if palette { 0 } else { header.resolutions });
+        reader.overviews = overviews;
+        reader.block = block;
         let raster = Raster {
             cols: w,
             rows: h,
@@ -893,8 +1639,7 @@ impl Jp2Window {
         // readers do.
         ds.set_geo_transform(gt.unwrap_or([0.0, 1.0, 0.0, h as f64, 0.0, -1.0]));
         ds.geotransform_present = Some(gt.is_some());
-        let reversibility = reversibility(source.open()?.as_mut(), len, j2k).unwrap_or(None);
-        ds.metadata_domains = image_structure(&header.precisions, alpha, reversibility);
+        ds.metadata_domains = image_structure(&header.precisions, alpha, inspected.reversibility);
         if !palette {
             let associations = color_associations(&boxes_bytes, bands);
             ds.band_metadata = color_interpretation(&boxes_bytes, bands)
@@ -907,11 +1652,78 @@ impl Jp2Window {
                 })
                 .collect();
         }
-        Ok((Self { referenced: gt.is_some(), source, len, j2k, header, alpha, preserve_band_order: !palette, overviews, block }, ds))
+        Ok((reader, ds))
+    }
+
+    fn disable_tile_index(&self) {
+        if let Some(mutex) = &self.tile_index {
+            mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner).disable();
+        }
+    }
+
+    /// Resolves tile-part byte spans for every tile in `tile_ids`, prefetches them on HTTP
+    /// sources, and verifies any newly used `TLM`-derived entries against their `SOT` headers.
+    /// Returns `Ok(None)` when full-stream decoding should be used instead.
+    fn prepare_tiles(&self, tile_ids: &[u32]) -> Result<Option<Vec<Vec<tile_index::TilePart>>>> {
+        let (Some(layout), Some(mutex)) = (&self.layout, &self.tile_index) else {
+            return Ok(None);
+        };
+        for _ in 0..2 {
+            let resolved = {
+                let mut index = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                index.resolve(tile_ids, layout, || self.source.open())?
+            };
+            let Some(mut resolved) = resolved else {
+                return Ok(None);
+            };
+            #[cfg(remote)]
+            if let StreamSource::Http(reader) = &self.source {
+                let ranges: Vec<(u64, u64)> = resolved.per_tile.iter().flat_map(|parts| parts.iter().map(|p| (p.offset, p.len))).collect();
+                reader.prefetch(&ranges)?;
+            }
+            if resolved.unverified.is_empty() {
+                return Ok(Some(resolved.per_tile));
+            }
+            // Verify TLM-derived offsets against the tile-parts' actual SOT headers (already in
+            // the HTTP block cache after `prefetch`, so this costs no extra requests).
+            let mut stream = self.source.open()?;
+            let mut all_valid = true;
+            let mut verified_updates = Vec::with_capacity(resolved.unverified.len());
+            for &idx in &resolved.unverified {
+                let tile_id = tile_ids[idx];
+                if !tile_index::verify_tlm_tile(stream.as_mut(), tile_id, &mut resolved.per_tile[idx], layout.codestream_end)? {
+                    all_valid = false;
+                    break;
+                }
+                verified_updates.push((tile_id, resolved.per_tile[idx].clone()));
+            }
+            if all_valid {
+                mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner).mark_verified(&verified_updates);
+                return Ok(Some(resolved.per_tile));
+            }
+            // Corrupt/inconsistent TLM: discard it and fall back to SOT scanning on the next loop.
+            mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner).invalidate_tlm(layout.first_sot);
+        }
+        Ok(None)
     }
 
     /// Decodes an area of the reference grid at a resolution level, on a stream of its own.
-    fn decode(&self, area: [u32; 4], reduce: u32) -> Result<(usize, usize, RasterData)> {
+    fn decode(&self, area: [u32; 4], reduce: u32, tile_parts: Option<&[tile_index::TilePart]>) -> Result<(usize, usize, RasterData)> {
+        if let (Some(layout), Some(parts)) = (&self.layout, tile_parts) {
+            let mut stream = self.source.open()?;
+            if let Some(mut subset) = tile_index::TileSubsetStream::new(stream.as_mut(), self.j2k, layout, parts) {
+                let subset_len = subset.total_len();
+                match codec::decode_area(&mut subset, subset_len, self.j2k, Some(area), reduce, self.alpha, self.preserve_band_order) {
+                    Ok(decoded) => return Ok(decoded),
+                    Err(Error::InvalidData(_)) => {
+                        // Fall back to unfiltered decoding for non-conformant codestreams (such as
+                        // TPsot == TNsot files that OpenJPEG corrects by scanning ahead).
+                        self.disable_tile_index();
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         let mut stream = self.source.open()?;
         codec::decode_area(stream.as_mut(), self.len, self.j2k, Some(area), reduce, self.alpha, self.preserve_band_order)
     }
@@ -1027,103 +1839,11 @@ fn image_structure(precisions: &[u32], alpha: Option<usize>, reversibility: Opti
 /// from the wavelet of the last COD marker before the first tile's data (9-7 lossy, 5-3 lossless
 /// "possibly"), and for the 5-3 wavelet, from the last COM marker of Kakadu's or GDAL's
 /// OpenJPEG writer. `None` without a COD marker.
+#[cfg(test)]
 fn reversibility(r: &mut dyn codec::ReadSeek, len: u64, j2k: bool) -> Result<Option<&'static str>> {
-    use std::io::SeekFrom;
-    // The codestream: the whole file, or the `jp2c` box.
-    let mut start = 0u64;
-    if !j2k {
-        let mut pos = 0u64;
-        loop {
-            if pos + 8 > len {
-                return Ok(None);
-            }
-            r.seek(SeekFrom::Start(pos))?;
-            let mut h = [0u8; 16];
-            r.read_exact(&mut h[..8])?;
-            let size = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64;
-            let (header, total) = match size {
-                0 => (8, len - pos),
-                1 => {
-                    r.read_exact(&mut h[8..16])?;
-                    (16, u64::from_be_bytes([h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]]))
-                }
-                n => (8, n),
-            };
-            if &h[4..8] == b"jp2c" {
-                start = pos + header;
-                break;
-            }
-            match pos.checked_add(total) {
-                Some(end) if total >= header && end <= len => pos = end,
-                _ => return Ok(None),
-            }
-        }
-    }
-    // The main header and the first tile-part header, up to its data (SOD): small, so a few
-    // kilobytes are read, and more (up to 1 MiB, as before) only when the markers run past them.
-    let most = (len - start).min(1 << 20) as usize;
-    let mut cs: Vec<u8> = Vec::new();
-    let (mut transformation, mut comment): (Option<u8>, Option<String>);
-    let mut n = most.min(1 << 14);
-    loop {
-        let held = cs.len();
-        cs.resize(n, 0);
-        r.seek(SeekFrom::Start(start + held as u64))?;
-        r.read_exact(&mut cs[held..])?;
-        (transformation, comment) = (None, None);
-        let mut pos = 2;
-        // Whether the markers ended (SOD, EOC or a malformed one) inside the bytes read.
-        let mut ended = false;
-        while pos + 2 <= cs.len() && cs[pos] == 0xff {
-            let marker = cs[pos + 1];
-            if marker == 0x93 || marker == 0xd9 {
-                ended = true;
-                break;
-            }
-            if pos + 4 > cs.len() {
-                // A segment length cut by the end of what was read.
-                break;
-            }
-            let seg = u16::from_be_bytes([cs[pos + 2], cs[pos + 3]]) as usize;
-            if pos + 2 + seg > cs.len() && n < most {
-                // A segment cut by the end of what was read: read more before reading it.
-                break;
-            }
-            let body = cs.get(pos + 4..pos + 2 + seg).unwrap_or_default();
-            match marker {
-                0x52 => transformation = body.get(9).copied(),
-                0x64 => comment = body.get(2..).map(|t| String::from_utf8_lossy(t).into_owned()),
-                _ => {}
-            }
-            if seg < 2 {
-                ended = true;
-                break;
-            }
-            pos += 2 + seg;
-        }
-        ended |= pos < cs.len() && cs[pos] != 0xff;
-        if ended || n == most {
-            break;
-        }
-        n = (n * 4).min(most);
-    }
-    Ok(match transformation {
-        Some(0) => Some("LOSSY"),
-        Some(1) => {
-            Some(match comment.as_deref() {
-                Some(c) if c.starts_with("Kdu-Layer-Info: log_2{Delta-D(squared-error)/Delta-L(bytes)}, L(bytes)") => {
-                    if c.contains("-192.0,") { "LOSSLESS" } else { "LOSSY" }
-                }
-                Some(c) if c.starts_with("Kdu-Layer-Info: log_2{Delta-D(MSE)/[2^16*Delta-L(bytes)]}, L(bytes)") => {
-                    if c.contains("-256.0,") { "LOSSLESS" } else { "LOSSY" }
-                }
-                Some(c) if c.starts_with("Created by OpenJPEG") && c.contains("LOSSLESS settings used") => "LOSSLESS",
-                Some(c) if c.starts_with("Created by OpenJPEG") && c.contains("LOSSY settings used") => "LOSSY",
-                _ => "LOSSLESS (possibly)",
-            })
-        }
-        _ => None,
-    })
+    let span = if j2k { Some((0, len)) } else { header_boxes(r, len)?.codestream_span };
+    let Some((start, end)) = span else { return Ok(None) };
+    Ok(tile_index::inspect_codestream_header(r, start, end)?.reversibility)
 }
 
 /// `ceil(a / 2^r)`, as JPEG 2000 maps reference grid coordinates to a resolution level.
@@ -1232,16 +1952,19 @@ impl Jp2Window {
         let span = |a0: u32, a1: u32, o: u32, t: u32| ((a0 - o.min(a0)) / t)..=((a1 - 1 - o.min(a1 - 1)) / t);
         let cols: Vec<u32> = span(area[0], area[2], tx0, tw).collect();
         let rows: Vec<u32> = span(area[1], area[3], ty0, th).collect();
-        let parts: Vec<[u32; 4]> = rows
+        let parts: Vec<(u32, [u32; 4])> = rows
             .iter()
-            .flat_map(|j| {
-                cols.iter().map(move |i| {
-                    [
+            .flat_map(|&j| {
+                let tiles_x = self.header.tiles.0;
+                cols.iter().map(move |&i| {
+                    let tile_idx = j.saturating_mul(tiles_x).saturating_add(i);
+                    let rect = [
                         area[0].max(tx0.saturating_add(i.saturating_mul(tw))),
                         area[1].max(ty0.saturating_add(j.saturating_mul(th))),
                         area[2].min(tx0.saturating_add(i.saturating_add(1).saturating_mul(tw))),
                         area[3].min(ty0.saturating_add(j.saturating_add(1).saturating_mul(th))),
-                    ]
+                    ];
+                    (tile_idx, rect)
                 })
             })
             .collect();
@@ -1254,13 +1977,15 @@ impl Jp2Window {
         if parts.len() > 1 {
             out = Some(window_buffer(codec::data_type(&self.header.precisions, self.header.signed, self.alpha))?);
         }
+        let tile_ids: Vec<u32> = parts.iter().map(|(id, _)| *id).collect();
+        let planned = self.prepare_tiles(&tile_ids)?;
         let decoded: Vec<Result<(usize, usize, RasterData)>> = if parts.len() == 1 {
-            vec![self.decode(area, r)]
+            vec![self.decode(area, r, planned.as_ref().map(|p| p[0].as_slice()))]
         } else {
-            crate::par::map_range_coarse(parts.len(), |k| self.decode(parts[k], r))
+            crate::par::map_range_coarse(parts.len(), |k| self.decode(parts[k].1, r, planned.as_ref().map(|p| p[k].as_slice())))
         };
         let (ox, oy) = (ceil_shift(area[0], r), ceil_shift(area[1], r));
-        for (part, d) in parts.iter().zip(decoded) {
+        for ((_, part), d) in parts.iter().zip(decoded) {
             let (pw, ph, data) = d?;
             let (px, py) = (ceil_shift(part[0], r) - ox, ceil_shift(part[1], r) - oy);
             if px + pw > w || py + ph > h {
@@ -1878,5 +2603,558 @@ mod tests {
                 .collect();
             assert_eq!(got.raster.data.to_f64_vec(), expected, "window {roles:?}");
         }
+    }
+
+    /// Wraps a raw J2K codestream in a minimal valid JP2 container.
+    fn wrap_jp2(w: usize, h: usize, precision: u32, signed: bool, codestream: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut put = |typ: &[u8; 4], payload: &[u8]| {
+            out.extend(((payload.len() + 8) as u32).to_be_bytes());
+            out.extend(typ);
+            out.extend(payload);
+        };
+        put(b"jP  ", &[0x0d, 0x0a, 0x87, 0x0a]);
+        put(b"ftyp", b"jp2 \0\0\0\0jp2 ");
+        let mut ihdr = Vec::new();
+        ihdr.extend((h as u32).to_be_bytes());
+        ihdr.extend((w as u32).to_be_bytes());
+        ihdr.extend(1u16.to_be_bytes());
+        ihdr.extend([(precision - 1) as u8 | if signed { 0x80 } else { 0 }, 7, 0, 0]);
+        let mut colr = vec![1u8, 0, 0];
+        colr.extend(17u32.to_be_bytes());
+        let mut jp2h = Vec::new();
+        jp2h.extend(((ihdr.len() + 8) as u32).to_be_bytes());
+        jp2h.extend(b"ihdr");
+        jp2h.extend(&ihdr);
+        jp2h.extend(((colr.len() + 8) as u32).to_be_bytes());
+        jp2h.extend(b"colr");
+        jp2h.extend(&colr);
+        put(b"jp2h", &jp2h);
+        put(b"jp2c", codestream);
+        out
+    }
+
+    /// Deterministic pseudorandom u16 raster (incompressible enough that each tile spans multiple 16 KiB blocks).
+    fn noisy_u16_pixels(w: usize, h: usize) -> Vec<i32> {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        (0..w * h)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state & 0x0fff) as i32
+            })
+            .collect()
+    }
+
+    /// Walks all SOT markers in a raw J2K codestream, returning `(first_sot_offset, Vec<(isot, offset, psot)>)`.
+    fn scan_j2k_tile_parts(j2k: &[u8]) -> (usize, Vec<(u16, usize, u32)>) {
+        assert_eq!(&j2k[..2], &[0xff, 0x4f]);
+        let mut pos = 2usize;
+        while pos + 2 <= j2k.len() && j2k[pos..pos + 2] != [0xff, 0x90] {
+            let seg = u16::from_be_bytes([j2k[pos + 2], j2k[pos + 3]]) as usize;
+            pos += 2 + seg;
+        }
+        let first_sot = pos;
+        let mut parts = Vec::new();
+        while pos + 12 <= j2k.len() && j2k[pos..pos + 2] == [0xff, 0x90] {
+            let isot = u16::from_be_bytes([j2k[pos + 4], j2k[pos + 5]]);
+            let psot = u32::from_be_bytes([j2k[pos + 6], j2k[pos + 7], j2k[pos + 8], j2k[pos + 9]]);
+            assert!(psot >= 12);
+            parts.push((isot, pos, psot));
+            pos += psot as usize;
+        }
+        (first_sot, parts)
+    }
+
+    /// Builds a `TLM` marker segment (`0xFF 0x55 ...`) for `(ztlm, st, sp, entries)`.
+    fn build_tlm_marker(ztlm: u8, st: u8, sp: u8, entries: &[(u16, u32)]) -> Vec<u8> {
+        let stlm = (sp << 6) | (st << 4);
+        let mut body = vec![ztlm, stlm];
+        for &(tile, len) in entries {
+            match st {
+                0 => {}
+                1 => body.push(tile as u8),
+                2 => body.extend(tile.to_be_bytes()),
+                _ => panic!("invalid ST {st}"),
+            }
+            match sp {
+                0 => body.extend((len as u16).to_be_bytes()),
+                1 => body.extend(len.to_be_bytes()),
+                _ => panic!("invalid SP {sp}"),
+            }
+        }
+        let ltlm = (2 + body.len()) as u16;
+        let mut marker = vec![0xff, 0x55];
+        marker.extend(ltlm.to_be_bytes());
+        marker.extend(body);
+        marker
+    }
+
+    /// Inserts one or more `TLM` marker segments right before the first `SOT` in a raw J2K codestream.
+    fn j2k_with_tlm(j2k: &[u8], st: u8, sp: u8, chunks: usize) -> Vec<u8> {
+        let (first_sot, parts) = scan_j2k_tile_parts(j2k);
+        let entries: Vec<(u16, u32)> = parts.iter().map(|&(t, _, len)| (t, len)).collect();
+        let chunk_size = entries.len().div_ceil(chunks.max(1));
+        let mut tlm_bytes = Vec::new();
+        for (z, slice) in entries.chunks(chunk_size).enumerate() {
+            tlm_bytes.extend(build_tlm_marker(z as u8, st, sp, slice));
+        }
+        let mut out = Vec::with_capacity(j2k.len() + tlm_bytes.len());
+        out.extend_from_slice(&j2k[..first_sot]);
+        out.extend_from_slice(&tlm_bytes);
+        out.extend_from_slice(&j2k[first_sot..]);
+        out
+    }
+
+    /// Reorders multi-tile-part J2K codestream so tile-part index 0 of every tile comes first,
+    /// followed by tile-part index 1 of every tile, etc.
+    fn interleave_tile_parts(j2k: &[u8]) -> Vec<u8> {
+        let (first_sot, parts) = scan_j2k_tile_parts(j2k);
+        let mut by_tp: std::collections::BTreeMap<u8, Vec<&[u8]>> = std::collections::BTreeMap::new();
+        let mut end = first_sot;
+        for &(_, off, len) in &parts {
+            let slice = &j2k[off..off + len as usize];
+            let tpsot = slice[10];
+            by_tp.entry(tpsot).or_default().push(slice);
+            end = off + len as usize;
+        }
+        let mut out = Vec::with_capacity(j2k.len());
+        out.extend_from_slice(&j2k[..first_sot]);
+        for slices in by_tp.values() {
+            for s in slices {
+                out.extend_from_slice(s);
+            }
+        }
+        out.extend_from_slice(&j2k[end..]);
+        out
+    }
+
+    /// Sets `Psot = 0` on the last tile-part of a raw J2K codestream.
+    fn set_last_psot_zero(j2k: &[u8]) -> Vec<u8> {
+        let (_, parts) = scan_j2k_tile_parts(j2k);
+        let (_, last_off, _) = *parts.last().unwrap();
+        let mut out = j2k.to_vec();
+        out[last_off + 6..last_off + 10].copy_from_slice(&0u32.to_be_bytes());
+        out
+    }
+
+    /// Strips any `TLM` (`0xFF 0x55`) marker segments from a raw J2K main header.
+    fn strip_tlm_markers(j2k: &[u8]) -> Vec<u8> {
+        let mut out = vec![j2k[0], j2k[1]];
+        let mut pos = 2usize;
+        while pos + 2 <= j2k.len() && j2k[pos..pos + 2] != [0xff, 0x90] {
+            let marker = j2k[pos + 1];
+            let seg = u16::from_be_bytes([j2k[pos + 2], j2k[pos + 3]]) as usize;
+            if marker != 0x55 {
+                out.extend_from_slice(&j2k[pos..pos + 2 + seg]);
+            }
+            pos += 2 + seg;
+        }
+        out.extend_from_slice(&j2k[pos..]);
+        out
+    }
+
+    /// Sets `TNsot = 0` on every SOT marker in a raw J2K codestream (legal per ISO/IEC 15444-1 A.4.2).
+    fn clear_tnsot(j2k: &[u8]) -> Vec<u8> {
+        let (_, parts) = scan_j2k_tile_parts(j2k);
+        let mut out = j2k.to_vec();
+        for &(_, off, _) in &parts {
+            out[off + 11] = 0;
+        }
+        out
+    }
+
+    fn cut_window_u16(pixels: &[i32], full_w: usize, x: usize, y: usize, w: usize, h: usize) -> Vec<u16> {
+        (y..y + h).flat_map(|row| pixels[row * full_w + x..row * full_w + x + w].iter().map(|&v| v as u16)).collect()
+    }
+
+    #[test]
+    fn tlm_parser_handles_all_stlm_encodings_multiple_segments_and_rejects_malformed() {
+        // Test all 6 valid (ST, SP) encodings, including out-of-order Ztlm and trailing zero padding.
+        for sp in [0u8, 1] {
+            for st in [0u8, 1, 2] {
+                let entries: Vec<(u16, u32)> = vec![(0, 100), (1, 150), (2, 200), (3, 250)];
+                let seg0 = build_tlm_marker(0, st, sp, &entries[..2])[4..].to_vec();
+                let seg1 = build_tlm_marker(1, st, sp, &entries[2..])[4..].to_vec();
+                // Provide out of Ztlm order (seg1 before seg0) to verify sorting by Ztlm.
+                let first_sot = 500u64;
+                let end = first_sot + 700 + 2;
+                let parsed = tile_index::parse_tlm_segments(&[seg1.clone(), seg0.clone()], first_sot, end, 4)
+                    .unwrap_or_else(|| panic!("failed for st={st} sp={sp}"));
+                assert_eq!(parsed.len(), 4);
+                assert_eq!(parsed[&0].parts[0].offset, 500);
+                assert_eq!(parsed[&0].parts[0].len, 100);
+                assert_eq!(parsed[&1].parts[0].offset, 600);
+                assert_eq!(parsed[&2].parts[0].offset, 750);
+                assert_eq!(parsed[&3].parts[0].offset, 950);
+                assert_eq!(parsed[&3].parts[0].len, 250);
+
+                // Trailing zero padding at the end of the codestream is accepted.
+                let mut padded = entries.clone();
+                padded.push((0, 0));
+                padded.push((0, 0));
+                let seg_pad = build_tlm_marker(0, st, sp, &padded)[4..].to_vec();
+                let parsed_pad = tile_index::parse_tlm_segments(&[seg_pad], first_sot, end, 4).unwrap();
+                assert_eq!(parsed_pad.len(), 4);
+            }
+        }
+
+        // Interleaved multi-tile-part TLM (ST=1, SP=1).
+        let multi = build_tlm_marker(0, 1, 1, &[(0, 40), (1, 50), (0, 60), (1, 70)])[4..].to_vec();
+        let parsed = tile_index::parse_tlm_segments(&[multi], 100, 100 + 220 + 2, 2).unwrap();
+        assert_eq!(parsed[&0].parts.len(), 2);
+        assert_eq!(parsed[&0].parts[0].offset, 100);
+        assert_eq!(parsed[&0].parts[1].offset, 190);
+        assert_eq!(parsed[&1].parts[0].offset, 140);
+        assert_eq!(parsed[&1].parts[1].offset, 250);
+
+        // Malformed cases are rejected cleanly (returning None -> SOT fallback).
+        // 1. Reserved ST=3.
+        assert!(tile_index::parse_tlm_segments(&[vec![0, 0x30, 0, 100]], 10, 200, 4).is_none());
+        // 2. Reserved low bits set in Stlm.
+        assert!(tile_index::parse_tlm_segments(&[vec![0, 0x41, 0, 0, 0, 100]], 10, 200, 4).is_none());
+        // 3. Duplicate Ztlm.
+        let s0 = build_tlm_marker(0, 2, 1, &[(0, 100)])[4..].to_vec();
+        assert!(tile_index::parse_tlm_segments(&[s0.clone(), s0], 10, 300, 4).is_none());
+        // 4. Truncated entry.
+        assert!(tile_index::parse_tlm_segments(&[vec![0, 0x60, 0, 0, 0]], 10, 300, 4).is_none());
+        // 5. Ptlm < 12.
+        let short_ptlm = build_tlm_marker(0, 2, 1, &[(0, 11)])[4..].to_vec();
+        assert!(tile_index::parse_tlm_segments(&[short_ptlm], 10, 300, 4).is_none());
+        // 6. Tile index out of range.
+        let bad_tile = build_tlm_marker(0, 2, 1, &[(4, 100)])[4..].to_vec();
+        assert!(tile_index::parse_tlm_segments(&[bad_tile], 10, 300, 4).is_none());
+        // 7. Length past codestream end.
+        let overflow = build_tlm_marker(0, 2, 1, &[(0, 500)])[4..].to_vec();
+        assert!(tile_index::parse_tlm_segments(&[overflow], 10, 300, 4).is_none());
+        // 8. Zero padding followed by non-zero entry.
+        let mid_zero = build_tlm_marker(0, 2, 1, &[(0, 100), (0, 0), (1, 100)])[4..].to_vec();
+        assert!(tile_index::parse_tlm_segments(&[mid_zero], 10, 300, 4).is_none());
+        // 9. Zero padding that stops well short of codestream_end.
+        let early_zero = build_tlm_marker(0, 2, 1, &[(0, 100), (0, 0)])[4..].to_vec();
+        assert!(tile_index::parse_tlm_segments(&[early_zero], 10, 500, 4).is_none());
+    }
+
+    #[test]
+    fn tile_subset_handles_multi_tile_part_psot_zero_j2k_and_corrupt_tlm() {
+        let (w, h) = (512, 512);
+        let pixels = noisy_u16_pixels(w, h);
+        let opts = EncodingOptions::from_creation_options(&[]).unwrap();
+        let comp = [Component { precision: 16, signed: false, data: pixels.clone() }];
+        // 4x4 = 16 tiles of 128x128, split into multiple tile-parts per tile by resolution ('R'),
+        // then interleaved so tile-parts of each tile are non-adjacent in the codestream.
+        let j2k_multi = codec::encode_with_tiling(w, h, &comp, false, &opts, Some((128, 128)), Some(b'R')).unwrap();
+        let j2k_interleaved = strip_tlm_markers(&interleave_tile_parts(&j2k_multi));
+        let (_, parts) = scan_j2k_tile_parts(&j2k_interleaved);
+        assert!(parts.len() > 16, "expected multiple tile-parts per tile, got {}", parts.len());
+
+        // Test plain interleaved multi-tile-part J2K, with TNsot=0, with TLM (ST=1 SP=0, ST=2 SP=1,
+        // multi-segment), wrapped in JP2, with Psot=0 on the last tile-part, and with a corrupt TLM.
+        let j2k_psot0 = set_last_psot_zero(&j2k_interleaved);
+        let j2k_tnsot0 = clear_tnsot(&j2k_interleaved);
+        let j2k_tlm_s1_p0 = j2k_with_tlm(&j2k_interleaved, 1, 0, 2);
+        let j2k_tlm_s2_p1 = j2k_with_tlm(&j2k_interleaved, 2, 1, 3);
+        let j2k_tlm_psot0 = {
+            let with_tlm = j2k_with_tlm(&j2k_interleaved, 2, 1, 1);
+            set_last_psot_zero(&with_tlm)
+        };
+        let j2k_corrupt_tlm = {
+            // Structurally valid TLM (accepted by openjp2 header reader) with wrong lengths/indices.
+            let (first_sot, tp) = scan_j2k_tile_parts(&j2k_interleaved);
+            let mut entries: Vec<(u16, u32)> = tp.iter().map(|&(t, _, l)| (t, l)).collect();
+            // Shift first two lengths so subsequent offsets point into the middle of tile data.
+            entries[0].1 += 17;
+            entries[1].1 -= 17;
+            let tlm = build_tlm_marker(0, 2, 1, &entries);
+            let mut out = Vec::with_capacity(j2k_interleaved.len() + tlm.len());
+            out.extend_from_slice(&j2k_interleaved[..first_sot]);
+            out.extend_from_slice(&tlm);
+            out.extend_from_slice(&j2k_interleaved[first_sot..]);
+            out
+        };
+
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("interleaved.j2k", j2k_interleaved.clone()),
+            ("interleaved_tnsot0.j2k", j2k_tnsot0),
+            ("interleaved_psot0.j2k", j2k_psot0),
+            ("interleaved_tlm_st1_sp0.j2k", j2k_tlm_s1_p0),
+            ("interleaved_tlm_st2_sp1.jp2", wrap_jp2(w, h, 16, false, &j2k_tlm_s2_p1)),
+            ("interleaved_tlm_psot0.jp2", wrap_jp2(w, h, 16, false, &j2k_tlm_psot0)),
+            ("corrupt_tlm.jp2", wrap_jp2(w, h, 16, false, &j2k_corrupt_tlm)),
+        ];
+
+        let windows = [
+            (0, 0, 64, 64),       // first tile
+            (384, 384, 128, 128), // last tile
+            (100, 100, 60, 60),   // 2x2 tiles spanning boundary
+            (256, 0, 128, 128),   // top row, tile 2
+        ];
+        for (label, bytes) in cases {
+            let mut lazy = open_lazy_bytes(bytes).unwrap();
+            for &(x, y, ww, wh) in &windows {
+                let got = lazy.read_window(crate::Window::new(x, y, ww, wh), &Default::default()).unwrap();
+                let expected = cut_window_u16(&pixels, w, x, y, ww, wh);
+                assert_eq!(got.raster.data_u16().unwrap(), expected.as_slice(), "{label} window ({x},{y},{ww},{wh})");
+            }
+        }
+    }
+
+    #[cfg(remote)]
+    fn parse_range_header(header: &Option<String>, total_len: usize) -> (u64, u64) {
+        match header.as_deref() {
+            Some(s) if s.starts_with("bytes=") => {
+                let (a, b) = s["bytes=".len()..].split_once('-').unwrap();
+                let start: u64 = a.parse().unwrap();
+                let end: u64 = if b.is_empty() { (total_len - 1) as u64 } else { b.parse::<u64>().unwrap().min((total_len - 1) as u64) };
+                (start, end - start + 1)
+            }
+            _ => (0, total_len as u64),
+        }
+    }
+
+    /// Verifies that over HTTP range requests:
+    /// - Opening a tiled JP2 takes 1 request (16 KiB).
+    /// - Without TLM: reading a window in tile 0 stops after tile 0 (does not touch tiles 1..15);
+    ///   reading a middle tile stops after that tile; subsequent reads reuse cached offsets.
+    /// - With TLM (ST=0/1/2, SP=1, multi-segment): reading tile 0 OR the last tile takes 1 range
+    ///   request, seeking directly to that tile without fetching unrelated tiles.
+    /// - Multi-tile-part tiles, Psot==0, overviews, raw J2K, and corrupt TLM all work over HTTP.
+    #[cfg(remote)]
+    #[test]
+    fn http_windowed_reads_fetch_only_needed_tiles_with_and_without_tlm() {
+        let _guard = crate::http::cache_test_guard();
+        // 1024x1024 u16 with 256x256 tiles = 16 tiles (~130 KiB each, ~8 HTTP blocks per tile).
+        let (w, h, tile) = (1024, 1024, 256);
+        let pixels = noisy_u16_pixels(w, h);
+        let opts = EncodingOptions::from_creation_options(&[]).unwrap();
+        let comp = [Component { precision: 16, signed: false, data: pixels.clone() }];
+        let j2k_plain = codec::encode_with_tiling(w, h, &comp, false, &opts, Some((tile, tile)), None).unwrap();
+        let (_, j2k_parts) = scan_j2k_tile_parts(&j2k_plain);
+        assert_eq!(j2k_parts.len(), 16);
+
+        let jp2_plain = wrap_jp2(w, h, 16, false, &j2k_plain);
+        let jp2_header_len = jp2_plain.len() - j2k_plain.len();
+        let tile1_offset_plain = (jp2_header_len + j2k_parts[1].1) as u64;
+        let tile5_offset_plain = (jp2_header_len + j2k_parts[5].1) as u64;
+        let tile6_offset_plain = (jp2_header_len + j2k_parts[6].1) as u64;
+
+        type RangeSnapshot<'a> = &'a dyn Fn() -> Vec<(u64, u64)>;
+        let measure = |bytes: Vec<u8>, name: &str, f: &dyn Fn(&mut crate::LazyRaster, RangeSnapshot<'_>)| {
+            crate::http::clear_cache();
+            let total = bytes.len();
+            let (base, log) = crate::http::test_server(bytes);
+            let url = format!("{base}/{name}");
+            let snapshot = || -> Vec<(u64, u64)> { log.lock().unwrap().iter().map(|h| parse_range_header(h, total)).collect() };
+            let mut lazy = crate::open_raster_lazy(&url).unwrap();
+            f(&mut lazy, &snapshot);
+        };
+
+        // 1. Plain tiled JP2 (NO TLM): first tile fetches only tile 0, never touches tiles 1..15.
+        measure(jp2_plain, "tiled.jp2", &|lazy, snap| {
+            let open_reqs = snap();
+            assert_eq!(open_reqs.len(), 1, "open should take 1 HTTP request, got {open_reqs:?}");
+            let got = lazy.read_window(crate::Window::new(0, 0, 64, 64), &Default::default()).unwrap();
+            assert_eq!(got.raster.data_u16().unwrap(), cut_window_u16(&pixels, w, 0, 0, 64, 64).as_slice());
+            let read_reqs = &snap()[open_reqs.len()..];
+            assert_eq!(read_reqs.len(), 1, "first tile read without TLM should take 1 HTTP request, got {read_reqs:?}");
+            let max_end = read_reqs.iter().map(|(o, l)| o + l).max().unwrap();
+            assert!(
+                max_end <= tile1_offset_plain.next_multiple_of(16_384),
+                "first tile read fetched past tile 0: max_end={max_end}, tile1={tile1_offset_plain}"
+            );
+
+            // Second read in tile 0 hits HTTP cache: 0 additional requests.
+            let before = snap().len();
+            let got2 = lazy.read_window(crate::Window::new(128, 128, 64, 64), &Default::default()).unwrap();
+            assert_eq!(got2.raster.data_u16().unwrap(), cut_window_u16(&pixels, w, 128, 128, 64, 64).as_slice());
+            assert_eq!(snap().len(), before, "second read in same tile should use cache");
+
+            // Reading tile 5 (col=1, row=1) scans SOTs 1..=5 only and stops before tile 6.
+            let before = snap().len();
+            let got5 = lazy.read_window(crate::Window::new(256, 256, 64, 64), &Default::default()).unwrap();
+            assert_eq!(got5.raster.data_u16().unwrap(), cut_window_u16(&pixels, w, 256, 256, 64, 64).as_slice());
+            let tile5_reqs = &snap()[before..];
+            let max_end5 = tile5_reqs.iter().map(|(o, l)| o + l).max().unwrap();
+            assert!(
+                max_end5 <= tile6_offset_plain.next_multiple_of(16_384),
+                "tile 5 read fetched past tile 5: max_end={max_end5}, tile6={tile6_offset_plain}"
+            );
+            assert!(max_end5 >= tile5_offset_plain);
+        });
+
+        // 2. Tiled JP2 WITH TLM (test ST=0, ST=1, ST=2 and multiple TLM segments):
+        //    BOTH first tile AND last tile take 1 HTTP request.
+        for (st, chunks) in [(0u8, 1usize), (1, 1), (2, 2)] {
+            let j2k_tlm = j2k_with_tlm(&j2k_plain, st, 1, chunks);
+            let jp2_tlm = wrap_jp2(w, h, 16, false, &j2k_tlm);
+            let (_, tlm_parts) = scan_j2k_tile_parts(&j2k_tlm);
+            let hdr_len = jp2_tlm.len() - j2k_tlm.len();
+            let last_tile_off = (hdr_len + tlm_parts[15].1) as u64;
+            let tile1_off = (hdr_len + tlm_parts[1].1) as u64;
+
+            // Window in LAST tile (tile 15) as the very first read after open.
+            measure(jp2_tlm.clone(), &format!("tlm_st{st}_last.jp2"), &|lazy, snap| {
+                let open_reqs = snap();
+                assert_eq!(open_reqs.len(), 1, "st={st}: open should take 1 request");
+                let got = lazy.read_window(crate::Window::new(w - 64, h - 64, 64, 64), &Default::default()).unwrap();
+                assert_eq!(got.raster.data_u16().unwrap(), cut_window_u16(&pixels, w, w - 64, h - 64, 64, 64).as_slice());
+                let read_reqs = &snap()[open_reqs.len()..];
+                assert_eq!(read_reqs.len(), 1, "st={st}: last tile with TLM should take 1 HTTP request, got {read_reqs:?}");
+                assert!(
+                    read_reqs[0].0 >= (last_tile_off / 16_384) * 16_384,
+                    "st={st}: last tile read fetched earlier tiles: req={:?}, last_tile_off={last_tile_off}",
+                    read_reqs[0]
+                );
+            });
+
+            // Window in FIRST tile (tile 0) as the very first read after open.
+            measure(jp2_tlm.clone(), &format!("tlm_st{st}_first.jp2"), &|lazy, snap| {
+                let open_reqs = snap();
+                assert_eq!(open_reqs.len(), 1);
+                let got = lazy.read_window(crate::Window::new(0, 0, 64, 64), &Default::default()).unwrap();
+                assert_eq!(got.raster.data_u16().unwrap(), cut_window_u16(&pixels, w, 0, 0, 64, 64).as_slice());
+                let read_reqs = &snap()[open_reqs.len()..];
+                assert_eq!(read_reqs.len(), 1, "st={st}: first tile with TLM should take 1 HTTP request, got {read_reqs:?}");
+                let max_end = read_reqs.iter().map(|(o, l)| o + l).max().unwrap();
+                assert!(max_end <= tile1_off.next_multiple_of(16_384));
+            });
+
+            // Overview (reduce = 1) read in LAST tile with TLM: 1 HTTP request, matches local decode.
+            let local_ovr = open_lazy_bytes(jp2_tlm.clone())
+                .unwrap()
+                .read_window(
+                    crate::Window::new(w / 2 - 32, h / 2 - 32, 32, 32),
+                    &crate::WindowOptions { overview: Some(0), ..Default::default() },
+                )
+                .unwrap();
+            measure(jp2_tlm, &format!("tlm_st{st}_ovr.jp2"), &|lazy, snap| {
+                let open_reqs = snap().len();
+                let got = lazy
+                    .read_window(
+                        crate::Window::new(w / 2 - 32, h / 2 - 32, 32, 32),
+                        &crate::WindowOptions { overview: Some(0), ..Default::default() },
+                    )
+                    .unwrap();
+                assert_eq!(got.raster.data_u16().unwrap(), local_ovr.raster.data_u16().unwrap());
+                let read_reqs = &snap()[open_reqs..];
+                assert_eq!(read_reqs.len(), 1, "st={st}: overview in last tile with TLM should take 1 HTTP request, got {read_reqs:?}");
+            });
+        }
+
+        // 3. Raw .j2k codestream with TLM over HTTP: last tile takes 1 HTTP request.
+        let j2k_tlm = j2k_with_tlm(&j2k_plain, 2, 1, 1);
+        measure(j2k_tlm, "tiled_tlm.j2k", &|lazy, snap| {
+            let open_reqs = snap().len();
+            assert_eq!(open_reqs, 1);
+            let got = lazy.read_window(crate::Window::new(w - 64, h - 64, 64, 64), &Default::default()).unwrap();
+            assert_eq!(got.raster.data_u16().unwrap(), cut_window_u16(&pixels, w, w - 64, h - 64, 64, 64).as_slice());
+            let read_reqs = &snap()[open_reqs..];
+            assert_eq!(read_reqs.len(), 1, "raw .j2k last tile with TLM should take 1 request, got {read_reqs:?}");
+        });
+
+        // 4. Psot == 0 on last tile with TLM over HTTP: last tile takes 1 HTTP request and decodes cleanly.
+        let jp2_tlm_psot0 = wrap_jp2(w, h, 16, false, &set_last_psot_zero(&j2k_with_tlm(&j2k_plain, 2, 1, 1)));
+        measure(jp2_tlm_psot0, "tiled_tlm_psot0.jp2", &|lazy, snap| {
+            let open_reqs = snap().len();
+            let got = lazy.read_window(crate::Window::new(w - 64, h - 64, 64, 64), &Default::default()).unwrap();
+            assert_eq!(got.raster.data_u16().unwrap(), cut_window_u16(&pixels, w, w - 64, h - 64, 64, 64).as_slice());
+            let read_reqs = &snap()[open_reqs..];
+            assert_eq!(read_reqs.len(), 1, "Psot==0 last tile with TLM should take 1 request, got {read_reqs:?}");
+        });
+
+        // 5. Multi-tile window (bottom-right 2x2 tiles: tiles 10, 11, 14, 15) WITH TLM:
+        //    fetches only tiles 10..11 and 14..15 (<=2 coalesced ranges, never touching tiles 0..9).
+        let j2k_tlm_m = j2k_with_tlm(&j2k_plain, 2, 1, 1);
+        let jp2_tlm_multi = wrap_jp2(w, h, 16, false, &j2k_tlm_m);
+        let (_, tlm_parts_m) = scan_j2k_tile_parts(&j2k_tlm_m);
+        let hdr_len_m = jp2_tlm_multi.len() - j2k_tlm_m.len();
+        let tile10_off = (hdr_len_m + tlm_parts_m[10].1) as u64;
+        measure(jp2_tlm_multi, "tiled_tlm_2x2.jp2", &|lazy, snap| {
+            let open_reqs = snap().len();
+            let got = lazy.read_window(crate::Window::new(700, 700, 128, 128), &Default::default()).unwrap();
+            assert_eq!(got.raster.data_u16().unwrap(), cut_window_u16(&pixels, w, 700, 700, 128, 128).as_slice());
+            let read_reqs = &snap()[open_reqs..];
+            assert!(read_reqs.len() <= 2, "2x2 corner window with TLM should coalesce into <=2 requests, got {read_reqs:?}");
+            assert!(
+                read_reqs.iter().all(|(o, _)| *o >= (tile10_off / 16_384) * 16_384),
+                "2x2 corner window fetched earlier tiles: reqs={read_reqs:?}, tile10={tile10_off}"
+            );
+        });
+
+        // 6. Corrupt TLM over HTTP gracefully falls back to SOT scanning and returns exact pixels.
+        let jp2_corrupt_tlm = {
+            let (first_sot, tp) = scan_j2k_tile_parts(&j2k_plain);
+            let mut entries: Vec<(u16, u32)> = tp.iter().map(|&(t, _, l)| (t, l)).collect();
+            entries[0].1 += 23;
+            entries[1].1 -= 23;
+            let tlm = build_tlm_marker(0, 2, 1, &entries);
+            let mut j2k_bad = Vec::with_capacity(j2k_plain.len() + tlm.len());
+            j2k_bad.extend_from_slice(&j2k_plain[..first_sot]);
+            j2k_bad.extend_from_slice(&tlm);
+            j2k_bad.extend_from_slice(&j2k_plain[first_sot..]);
+            wrap_jp2(w, h, 16, false, &j2k_bad)
+        };
+        measure(jp2_corrupt_tlm, "corrupt_tlm.jp2", &|lazy, _snap| {
+            let got = lazy.read_window(crate::Window::new(w - 64, h - 64, 64, 64), &Default::default()).unwrap();
+            assert_eq!(got.raster.data_u16().unwrap(), cut_window_u16(&pixels, w, w - 64, h - 64, 64, 64).as_slice());
+        });
+
+        // 7. Tiled paletted JP2 (pclr + cmap) over HTTP: open probe + tile 0 read never scan later tiles.
+        let (pw, ph) = (512, 512);
+        let idx_pixels: Vec<i32> = (0..pw * ph).map(|i| ((i * 73 + i / pw * 19) % 256) as i32).collect();
+        let j2k_pal = codec::encode_with_tiling(
+            pw,
+            ph,
+            &[Component { precision: 8, signed: false, data: idx_pixels.clone() }],
+            false,
+            &opts,
+            Some((128, 128)),
+            None,
+        )
+        .unwrap();
+        let jp2_pal = {
+            let mut out = Vec::new();
+            let put = |dst: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]| {
+                dst.extend(((payload.len() + 8) as u32).to_be_bytes());
+                dst.extend(kind);
+                dst.extend(payload);
+            };
+            let base = wrap_jp2(pw, ph, 8, false, &j2k_pal);
+            let mut pclr = vec![0x01, 0x00, 3, 7, 7, 7]; // 256 entries, 3x 8-bit unsigned
+            for entry in 0..256u16 {
+                pclr.push(entry as u8);
+                pclr.push((255 - entry) as u8);
+                pclr.push(((entry * 3) & 0xff) as u8);
+            }
+            let cmap = [0u8, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 2];
+            for (kind, payload) in boxes(&base) {
+                let mut p = payload.to_vec();
+                if kind == *b"jp2h" {
+                    put(&mut p, b"pclr", &pclr);
+                    put(&mut p, b"cmap", &cmap);
+                }
+                put(&mut out, &kind, &p);
+            }
+            out
+        };
+        let pal_total = jp2_pal.len() as u64;
+        measure(jp2_pal, "paletted_tiled.jp2", &|lazy, snap| {
+            let open_reqs = snap();
+            let max_open = open_reqs.iter().map(|(o, l)| o + l).max().unwrap();
+            // Opening probes pixel (0, 0) in tile 0 and must not walk to the end of the 16-tile file.
+            assert!(max_open < pal_total / 2, "paletted JP2 open probed past tile 0: max_open={max_open} of {pal_total}");
+            let got = lazy.read_window(crate::Window::new(0, 0, 32, 32), &Default::default()).unwrap();
+            assert_eq!(got.raster.bands, 3);
+            let data = got.raster.data_u8().unwrap();
+            for row in 0..32 {
+                for col in 0..32 {
+                    let v = idx_pixels[row * pw + col] as u8;
+                    assert_eq!(data[row * 32 + col], v);
+                    assert_eq!(data[32 * 32 + row * 32 + col], 255 - v);
+                    assert_eq!(data[2 * 32 * 32 + row * 32 + col], v.wrapping_mul(3));
+                }
+            }
+        });
     }
 }
