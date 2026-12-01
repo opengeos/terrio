@@ -112,7 +112,7 @@ pub(crate) fn open(remote: &Remote) -> Result<crate::LazyRaster> {
     let normalize = normalize_units();
     let options = HttpOptions { block_size: BLOCK as u64, ..HttpOptions::from_env() };
     let mut reader = RangeReader::open_with(remote, options)?;
-    let file_len = reader.len() as usize;
+    let file_len = usize::try_from(reader.len()).map_err(|_| Error::ResourceLimit("remote GRIB file exceeds addressable size".into()))?;
     // The first block, which opening the reader fetched.
     let mut first = vec![0u8; BLOCK.min(file_len)];
     reader.read_exact(&mut first)?;
@@ -145,7 +145,8 @@ pub(crate) fn open(remote: &Remote) -> Result<crate::LazyRaster> {
             head.extend_from_slice(&fetch.get(start + head.len(), 16 - head.len())?);
         }
         let len = match head.get(7) {
-            Some(2) if head.len() >= 16 => be(&head[8..16]) as usize,
+            Some(2) if head.len() >= 16 => usize::try_from(be(&head[8..16]))
+                .map_err(|_| Error::InvalidData(format!("GRIB message at offset {start} exceeds addressable size")))?,
             Some(1) => grib1::message_len(&head)?,
             _ => break,
         };

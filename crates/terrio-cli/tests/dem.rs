@@ -65,3 +65,45 @@ fn max_memory_refusal_names_the_flag_for_hard_links() {
     }
     assert_eq!(terrio::open_raster(d.join("dem.tif").to_str().unwrap()).unwrap().raster.data.to_f64_vec(), r.raster.data.to_f64_vec());
 }
+
+#[test]
+fn color_relief_redacts_file_tokens_under_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fixture(d);
+    std::fs::write(d.join("secret.txt"), "0 SECRET_TOKEN_ALPHA\n").unwrap();
+    let normal = Command::new(env!("CARGO_BIN_EXE_terrio"))
+        .args(["dem", "color-relief", "dem.tif", "secret.txt", "out1.tif"])
+        .current_dir(d)
+        .env_remove("TERRIO_MCP_TOOL")
+        .output()
+        .unwrap();
+    assert!(!normal.status.success());
+    assert!(String::from_utf8_lossy(&normal.stderr).contains("SECRET_TOKEN_ALPHA"));
+
+    let mcp = Command::new(env!("CARGO_BIN_EXE_terrio"))
+        .args(["dem", "color-relief", "dem.tif", "secret.txt", "out2.tif"])
+        .current_dir(d)
+        .env("TERRIO_MCP_TOOL", "1")
+        .env_remove("TERRIO_UI_TOOL")
+        .output()
+        .unwrap();
+    assert!(!mcp.status.success());
+    let stderr = String::from_utf8_lossy(&mcp.stderr);
+    assert!(stderr.contains("unknown color in color file"), "{stderr}");
+    assert!(!stderr.contains("SECRET_TOKEN_ALPHA"), "MCP error leaked file token: {stderr}");
+
+    // Percentage token is also redacted under MCP.
+    std::fs::write(d.join("pct.txt"), "99999% 255 0 0\n").unwrap();
+    let mcp_pct = Command::new(env!("CARGO_BIN_EXE_terrio"))
+        .args(["dem", "color-relief", "dem.tif", "pct.txt", "out3.tif"])
+        .current_dir(d)
+        .env("TERRIO_MCP_TOOL", "1")
+        .env_remove("TERRIO_UI_TOOL")
+        .output()
+        .unwrap();
+    assert!(!mcp_pct.status.success());
+    let stderr = String::from_utf8_lossy(&mcp_pct.stderr);
+    assert!(stderr.contains("wrong value for a percentage in color file"), "{stderr}");
+    assert!(!stderr.contains("99999%"), "MCP error leaked percentage token: {stderr}");
+}

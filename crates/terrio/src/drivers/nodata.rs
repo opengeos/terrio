@@ -88,12 +88,27 @@ pub(crate) fn apply(pam: common::Pam, ds: &mut RasterDataset) {
         ds.has_nodata = true;
     }
     let bands = ds.raster.bands;
+    let color_tables: Vec<(usize, Vec<[u8; 4]>)> = pam.band_color_table.into_iter().filter(|(b, _)| (1..=bands).contains(b)).collect();
     let colors: Vec<(usize, String)> = pam.band_color_interp.into_iter().filter(|(b, _)| (1..=bands).contains(b)).collect();
-    if !colors.is_empty() && ds.band_metadata.len() < bands {
+    let categories: Vec<(usize, Vec<String>)> = pam.band_categories.into_iter().filter(|(b, _)| (1..=bands).contains(b)).collect();
+    let rats: Vec<(usize, crate::RasterAttributeTable)> = pam.band_rat.into_iter().filter(|(b, _)| (1..=bands).contains(b)).collect();
+    if (!color_tables.is_empty() || !colors.is_empty() || !categories.is_empty() || !rats.is_empty()) && ds.band_metadata.len() < bands {
         ds.band_metadata.resize_with(bands, Default::default);
+    }
+    for (band, table) in color_tables {
+        if band == 1 {
+            ds.color_table = table;
+            ds.band_metadata[0].color_interp = Some("Palette".into());
+        }
     }
     for (band, color) in colors {
         ds.band_metadata[band - 1].color_interp = Some(color);
+    }
+    for (band, cats) in categories {
+        ds.band_metadata[band - 1].categories = cats;
+    }
+    for (band, rat) in rats {
+        ds.band_metadata[band - 1].rat = Some(rat);
     }
 }
 

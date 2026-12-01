@@ -75,7 +75,7 @@ pub fn rgb(a: RgbArgs) -> Result<()> {
         color_count: a.color_count,
         bit_depth: a.bit_depth,
         dither: !a.no_dither,
-        color_table: a.color_map.as_deref().map(palette::read_color_table).transpose()?,
+        color_table: a.color_map.as_deref().map(palette::read_color_table).transpose().map_err(super::redact_color_parse_error)?,
         output_nodata: a.output_nodata,
         mask: None,
     };
@@ -108,7 +108,7 @@ pub struct AttachArgs {
 /// Attaches a table without changing indices.
 pub fn attach(a: AttachArgs) -> Result<()> {
     a.image.check(Some(&a.palette))?;
-    let table = palette::read_color_table(&a.palette)?;
+    let table = palette::read_color_table(&a.palette).map_err(super::redact_color_parse_error)?;
     let mut source = open_lazy(&a.image.input)?;
     a.image.write_masked(palette::attach_palette_lazy(&mut source, &table)?)
 }

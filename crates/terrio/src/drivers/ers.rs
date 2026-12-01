@@ -137,7 +137,13 @@ fn data_path(header: &Path) -> PathBuf {
 }
 
 /// Writes an ER Mapper raster: the header at `path` (`.ers`) and the data file next to it.
-pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path) -> Result<()> {
+pub(crate) fn write(
+    r: &Raster,
+    nodata: Option<f64>,
+    path: &Path,
+    band_metadata: &[crate::BandMetadata],
+    color_table: &[[u8; 4]],
+) -> Result<()> {
     let cell_type = match r.data_type {
         DataType::U8 => "Unsigned8BitInteger",
         DataType::I8 => "Signed8BitInteger",
@@ -191,9 +197,7 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path) -> Result<()> 
     h.push_str("\tRasterInfo End\nDatasetHeader End\n");
     common::write_replacing(&header, h)?;
     // A CRS that ER Mapper cannot name goes to a GDAL sidecar, as GDAL does.
-    if projection == "RAW" {
-        common::write_pam(&header, &r.crs)?;
-    }
+    common::write_pam_with_bands(&header, (projection == "RAW").then_some(&r.crs), None, r.bands, band_metadata, color_table)?;
     Ok(())
 }
 
