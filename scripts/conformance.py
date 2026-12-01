@@ -18,6 +18,7 @@ Suites:
                       (compare_windows_with_gdal.py)
     ops               translate, warp, mosaic vs GDAL's tools (compare_ops_with_gdal.py)
     raster-masks      per-dataset masks in convert/warp, including COG overviews
+    integer-nodata-masks  exact signed and unsigned 64-bit TIFF nodata masks
     parquet-zstd      Zstandard GeoParquet pages read without the zstd C library vs GDAL
     catalogs          indexed real DEM mosaics and HTTP window I/O vs GDAL GTI
                       (compare_catalogs_with_gdal.py)
@@ -1162,6 +1163,37 @@ def suite_raster_masks(ctx):
         suite.cases.append(Case(result["name"].split()[0], result["name"], result["status"], result["detail"]))
     if code and not any(case.status == DIFFERS for case in suite.cases):
         suite.error = tail(err or out) or f"comparison exited {code}"
+    return suite
+
+
+def suite_integer_nodata_masks(ctx):
+    """Compare exact native TIFF integer masks with the GDAL mask band."""
+    suite = Suite("integer-nodata-masks", "Native integer nodata masks", "GDAL GetMaskBand",
+                  "Synthetic signed and unsigned 64-bit GeoTIFFs and real Landsat samples. "
+                  "Exact native pixels and masks for base resolution, windows, overviews and "
+                  "nearest reads, with an Average case checking nodata weights.")
+    missing = missing_modules("pytest", "terrio")
+    if missing:
+        suite.skipped = "needs the Python modules " + ", ".join(missing)
+        return suite
+    code, version, err = run([sys.executable, "-c",
+                             "from osgeo import gdal; print(gdal.VersionInfo('RELEASE_NAME'))"])
+    if code:
+        suite.error = tail(err)
+        return suite
+    suite.reference = "GDAL " + version.strip() + " GetMaskBand"
+    module = "test_integer_nodata_masks.py"
+    complete, detail = _pytest_module_conformance(
+        ctx, module, selection="test_native_integer_nodata_masks_match_gdal", expected_count=4)
+    suite.cases.append(Case("Synthetic GeoTIFF", "Native Int64/UInt64 samples and masks",
+                            IDENTICAL if complete else DIFFERS, detail))
+    if (Path(ctx.data) / "landsat7.tif").is_file():
+        complete, detail = _pytest_module_conformance(
+            ctx, module, selection="test_native_integer_nodata_masks_on_landsat_samples", expected_count=1)
+        status = IDENTICAL if complete else DIFFERS
+    else:
+        status, detail = NOT_COMPARED, "needs landsat7.tif"
+    suite.cases.append(Case("landsat7.tif", "UInt64 derivative of Landsat samples", status, detail))
     return suite
 
 
@@ -4748,6 +4780,7 @@ SUITES = OrderedDict(
         ("windows", suite_windows),
         ("ops", suite_ops),
         ("raster-masks", suite_raster_masks),
+        ("integer-nodata-masks", suite_integer_nodata_masks),
         ("warp-policy", suite_warp_policy),
         ("benchmark-metadata", suite_benchmark_metadata),
         ("benchmark-compat", suite_benchmark_compat),
