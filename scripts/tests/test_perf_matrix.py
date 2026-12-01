@@ -715,25 +715,43 @@ def test_changed_files_choose_the_formats_to_measure():
     assert all("geopackage" in perf_matrix.touched([f]) for f in ("python/src/ops.rs", "crates/terrio/src/drivers/vector/mod.rs"))
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geoparquet_arrow.rs"]) == ["geoparquet", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/zarr/cube.rs", "README.md"]) == ["zarr"]
-    assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geotiff-write",
-                                                   "geoparquet-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "geotiff-real", "geoparquet-real",
+    assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
+                                                   "geojsonseq", "csv", "geotiff-write", "zarr-write",
+                                                   "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "vector-ops",
+                                                   "geotiff-real", "geoparquet-real", "geopackage-tiles",
                                                    "jpeg2000"]
-    assert perf_matrix.touched(["crates/terrio/src/stream/sqlite.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geoparquet-real"]
-    assert perf_matrix.touched(["crates/terrio/src/stream/mod.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geoparquet-real"]
+    assert perf_matrix.touched(["crates/terrio/src/stream/sqlite.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
+                                                                         "geojsonseq", "csv", "geoparquet-real"]
+    assert perf_matrix.touched(["crates/terrio/src/stream/mod.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
+                                                                      "geojsonseq", "csv", "geoparquet-real"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/vector/csv.rs"]) == ["csv"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/vector/wkt.rs"]) == ["csv"]
+    assert "geojson" in perf_matrix.touched(["crates/terrio/src/dataset.rs"])
+    assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geojson_lists.rs"]) == ["geojson", "geojsonseq"]
     assert perf_matrix.touched(["crates/terrio/src/ops/sql/select.rs"]) == ["geopackage"]
-    assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "geotiff-real", "jpeg2000"]
+    assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "zarr-write", "geotiff-real", "geopackage-tiles",
+                                                         "jpeg2000"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/gpkg.rs"]) == ["geopackage-tiles"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/webp.rs"]) == ["geotiff", "geotiff-real", "geopackage-tiles"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/gtiff_write.rs"]) == ["geotiff-write", "zarr-write"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/zarr.rs"]) == ["zarr", "zarr-write"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/jp2.rs"]) == ["jpeg2000"]
     assert "jpeg2000" in perf_matrix.touched(["crates/terrio/src/cog.rs"])
     assert "jpeg2000" in perf_matrix.touched(["crates/terrio/src/drivers/gdal_overview.rs"])
-    assert perf_matrix.touched(["crates/terrio/src/drivers/gtiff_write.rs"]) == ["geotiff-write"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geoparquet.rs"]) == ["geoparquet", "geoparquet-write", "geoparquet-real"]
-    assert perf_matrix.touched(["python/src/vector.rs"]) == ["flatgeobuf", "shapefile", "geoparquet-write", "vectorize"]
+    assert perf_matrix.touched(["python/src/vector.rs"]) == ["flatgeobuf", "shapefile", "geojson", "geojsonseq", "csv", "geoparquet-write", "flatgeobuf-write",
+                                                          "geopackage-write", "vectorize", "vector-ops"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/shapefile_codepages.rs"]) == ["shapefile"]
-    assert perf_matrix.touched(["python/src/ops.rs"]) == ["geopackage", "shapefile", "geotiff-write", "geoparquet-write", "rasterize", "warp", "vectorize"]
+    assert perf_matrix.touched(["python/src/ops.rs"]) == ["geopackage", "shapefile", "geojson", "geojsonseq", "csv", "geotiff-write", "zarr-write",
+                                                       "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "warp", "vectorize",
+                                                       "vector-ops"]
+    assert perf_matrix.touched(["crates/terrio-crs/src/bodies.rs"]) == ["warp", "vector-ops"]
     assert perf_matrix.touched(["crates/terrio/src/ops/warp/window.rs"]) == ["warp"]
     assert perf_matrix.touched(["crates/terrio/src/ops/dem.rs", "crates/terrio/src/ops/calc/eval.rs"]) == ["terrain"]
-    assert perf_matrix.touched(["crates/terrio/src/ops/contour.rs", "python/src/analysis.rs"]) == ["zonal", "vectorize"]
-    assert perf_matrix.touched(["crates/terrio/src/drivers/vector/flatgeobuf.rs", "docs/benchmarks.md"]) == ["flatgeobuf"]
+    assert perf_matrix.touched(["crates/terrio/src/ops/contour.rs", "python/src/analysis.rs"]) == ["zonal", "vectorize", "vector-ops"]
+    assert perf_matrix.touched(["crates/terrio/src/ops/vector_clip.rs"]) == ["vector-ops"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/vector/flatgeobuf.rs", "docs/benchmarks.md"]) == ["flatgeobuf", "flatgeobuf-write", "vector-ops"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geopackage/spilled.rs"]) == ["geopackage-write"]
     assert perf_matrix.touched(["docs/benchmarks.md"]) == []
 
 
@@ -991,7 +1009,7 @@ class _Layer:
     def to_wkb(self):
         from osgeo import ogr
 
-        return [ogr.CreateGeometryFromWkt(w).ExportToWkb() for _, w in self.rows]
+        return [ogr.CreateGeometryFromWkt(w).ExportToWkb() if w else None for _, w in self.rows]
 
 
 def test_features_match_gdal_whatever_their_order_start_and_direction():
@@ -1275,6 +1293,131 @@ def test_geoparquet_write_comparison_checks_features_and_file_layout(tmp_path, m
     with pytest.raises(RuntimeError, match="sort failed"):
         perf_matrix.GeoParquetWrite.compare(tmp_path / "same.parquet", ref)
     assert plain["mismatch"] == "geometry encoding None vs GDAL's WKB"
+
+
+def test_zarr_write_cases_give_both_writers_the_same_codec_and_remove_their_stores(monkeypatch, tmp_path):
+    """GDAL gets terrio's ZSTD level and terrio the codec as `compress`; ZLIB is Zarr v2 only; an output store is removed whole."""
+    gdal = pytest.importorskip("osgeo.gdal")
+    w = perf_matrix.ZarrWrite
+    assert w.options("u16_zstd", "v3") == ("Zarr", {"FORMAT": "ZARR_V3", "COMPRESS": "ZSTD", "ZSTD_LEVEL": "1"})
+    assert w.options("u16_gzip", "v2_threads1") == ("Zarr", {"FORMAT": "ZARR_V2", "COMPRESS": "GZIP", "GZIP_LEVEL": "6"})
+    assert w.meta(Path("/nonexistent/u16_zlib.zarr"), "v3") is None
+    assert all(src in perf_matrix.GeoTiff.FIXTURES and set(w.axes(name)) == {"codec", "dtype", "layout"} for name, (src, _) in w.FIXTURES.items())
+    calls = []
+    monkeypatch.setattr(gdal, "Translate", lambda dst, ds, format, creationOptions: calls.append((format, creationOptions)))
+    w.gdal_write(None, tmp_path / "a.zarr", *w.options("u16_zstd", "v2"))
+    assert calls == [("Zarr", ["FORMAT=ZARR_V2", "COMPRESS=ZSTD", "ZSTD_LEVEL=1"])]
+    writes = []
+    monkeypatch.setitem(sys.modules, "terrio", SimpleNamespace(write_raster=lambda r, dst, **kw: writes.append(kw)))
+    w.terrio_write(None, tmp_path / "a.zarr", *w.options("u16_zstd", "v3"))
+    assert writes == [{"driver": "Zarr", "compress": "ZSTD", "options": {"FORMAT": "ZARR_V3"}}]
+    (tmp_path / "store" / "c").mkdir(parents=True)
+    w.remove(tmp_path / "store")
+    assert not (tmp_path / "store").exists()
+
+
+def test_zarr_write_reference_of_many_bands_gets_the_sources_crs(tmp_path):
+    """GDAL loses a multi-band Zarr array's CRS: the reference VRT carries the source's, and compares equal."""
+    gdal = pytest.importorskip("osgeo.gdal")
+    np = pytest.importorskip("numpy")
+    if gdal.GetDriverByName("Zarr") is None:
+        pytest.skip("GDAL's Zarr driver is required")
+    gdal.UseExceptions()
+    src = gdal.GetDriverByName("GTiff").Create(str(tmp_path / "src.tif"), 64, 64, 3, gdal.GDT_UInt16)
+    src.SetGeoTransform((500000, 10, 0, 5000000, 0, -10))
+    src.SetProjection("EPSG:32631")
+    for b in range(3):
+        src.GetRasterBand(b + 1).WriteArray(np.full((64, 64), b, dtype="uint16"))
+    src = None
+    driver, options = perf_matrix.ZarrWrite.options("u16_zstd", "v2")
+    n, raw = perf_matrix.ZarrWrite.reference(str(tmp_path / "src.tif"), str(tmp_path / "ref.zarr"), driver, options)
+    assert (n, raw) == (3 * 64 * 64, 3 * 64 * 64 * 2)
+    vrt = tmp_path / "ref.zarr.vrt"
+    # GDAL 3.13.3 loses the CRS and the VRT carries it; a GDAL that keeps it needs no VRT. Either
+    # way the reference compared has the source's CRS.
+    kept = gdal.Open(str(tmp_path / "ref.zarr")).GetSpatialRef() is not None
+    assert vrt.exists() != kept
+    reference = tmp_path / "ref.zarr" if kept else vrt
+    assert gdal.Open(str(reference)).GetSpatialRef().GetAuthorityCode(None) == "32631"
+    gdal.Translate(str(tmp_path / "out.tif"), str(tmp_path / "src.tif"))
+    assert perf_matrix.GeoTiffWrite.compare(tmp_path / "out.tif", reference, 0)["mismatch"] is None  # pixels and metadata only
+
+
+@pytest.mark.parametrize("fmt", ["ZARR_V2", "ZARR_V3"])
+def test_zarr_write_output_with_other_codecs_than_gdals_differs_with_equal_pixels(tmp_path, fmt):
+    """The same pixels written uncompressed, or at another ZSTD level, do not compare equal to GDAL's store."""
+    gdal = pytest.importorskip("osgeo.gdal")
+    np = pytest.importorskip("numpy")
+    terrio = pytest.importorskip("terrio")
+    if gdal.GetDriverByName("Zarr") is None:
+        pytest.skip("GDAL's Zarr driver is required")
+    gdal.UseExceptions()
+    src = gdal.GetDriverByName("GTiff").Create(str(tmp_path / "src.tif"), 64, 64, 1, gdal.GDT_Float32)
+    src.SetGeoTransform((500000, 10, 0, 5000000, 0, -10))
+    src.SetProjection("EPSG:32631")
+    src.GetRasterBand(1).WriteArray(np.arange(64 * 64, dtype="float32").reshape(64, 64))
+    src = None
+    ref = tmp_path / "ref.zarr"
+    gdal.Translate(str(ref), str(tmp_path / "src.tif"), format="Zarr", creationOptions=[f"FORMAT={fmt}", "COMPRESS=ZSTD", "ZSTD_LEVEL=1"])
+    r = terrio.open_raster(str(tmp_path / "src.tif"))
+    same, raw = tmp_path / "same.zarr", tmp_path / "raw.zarr"
+    terrio.write_raster(r, str(same), driver="Zarr", compress="ZSTD", options={"FORMAT": fmt})
+    terrio.write_raster(r, str(raw), driver="Zarr", options={"FORMAT": fmt})
+    assert ("zstd", 1) in perf_matrix.ZarrWrite.codecs(ref)
+    assert perf_matrix.ZarrWrite.compare(same, ref, 0)["mismatch"] is None
+    c = perf_matrix.ZarrWrite.compare(raw, ref, 0)
+    assert (c["differing"], c["mismatch"].startswith("codecs ")) == (0, True)
+
+
+@pytest.mark.parametrize("fmt", ["flatgeobuf-write", "geopackage-write"])
+def test_indexed_vector_write_comparison_checks_features_and_index(tmp_path, fmt):
+    """Equal files, a changed attribute, and an output without the spatial index GDAL writes."""
+    gdal = pytest.importorskip("osgeo.gdal")
+    ogr = pytest.importorskip("osgeo.ogr")
+    if ogr.GetGEOSVersionMajor() == 0:
+        pytest.skip("GEOS is required")
+    gdal.UseExceptions()
+    w = perf_matrix.FORMATS[fmt]
+
+    def write(name, value=1.5, lco=w.LCO):
+        src = gdal.GetDriverByName("MEM").CreateVector("")
+        srs = gdal.osr.SpatialReference()
+        srs.ImportFromEPSG(32631)
+        layer = src.CreateLayer("data", srs, ogr.wkbPoint)
+        layer.CreateField(ogr.FieldDefn("value", ogr.OFTReal))
+        for i in range(10):
+            f = ogr.Feature(layer.GetLayerDefn())
+            f["value"] = value if i == 3 else i
+            f.SetGeometry(ogr.CreateGeometryFromWkt(f"POINT ({i} {2 * i})"))
+            layer.CreateFeature(f)
+        gdal.VectorTranslate(str(tmp_path / f"{name}{w.OUT}"), src, format=w.GDAL_FORMAT, layerCreationOptions=lco)
+        return tmp_path / f"{name}{w.OUT}"
+
+    ref = write("ref")
+    same = w.compare(write("same"), ref)
+    assert same["mismatch"] is None and same["n"] == 10
+    assert "attributes" in w.compare(write("value", value=2.5), ref)["mismatch"]
+    no_index = [o.replace("=YES", "=NO") for o in w.LCO]
+    assert w.compare(write("noindex", lco=no_index), ref)["mismatch"] == "spatial index False vs GDAL's True"
+    layout = {"flatgeobuf-write": "spatial index", "geopackage-write": "R-tree"}[fmt]
+    for name, src in w.FIXTURES.items():
+        dtype = perf_matrix.GeoParquet.FIXTURES[src][0]
+        assert w.axes(name) == {"codec": w.DRIVER, "dtype": dtype, "layout": layout}
+
+
+def test_vector_write_comparison_reports_outputs_without_layers(monkeypatch):
+    """Two outputs without a layer are a mismatch, not an empty agreement."""
+    ogr = pytest.importorskip("osgeo.ogr")
+    import benchmark_validation
+
+    class Empty:
+        def GetLayerCount(self):
+            return 0
+
+    monkeypatch.setattr(ogr, "Open", lambda path: Empty())
+    monkeypatch.setattr(benchmark_validation, "compare_vectors", lambda a, b: [])
+    w = perf_matrix.FORMATS["geopackage-write"]
+    assert w.compare("a.gpkg", "b.gpkg")["mismatch"] == "0 layers vs GDAL's 0"
 
 
 def test_gdal_cog_writes_get_the_cog_drivers_option_names(monkeypatch, tmp_path):
@@ -1841,6 +1984,68 @@ def test_geotiff_reads_of_a_raster_that_is_not_square_cover_it_whole(tmp_path):
     assert items[0](open_(str(path))).shape == (1100 // 8, 600 // 8)
 
 
+@pytest.mark.parametrize(("name", "magic"), [("rgb_png_tiles.gpkg", b"\x89PNG"), ("rgb_jpeg_tiles.gpkg", b"\xff\xd8\xff"),
+                                           ("rgb_webp_tiles.gpkg", b"RIFF")])
+def test_geopackage_tile_fixtures_keep_their_tile_format_at_every_zoom_level(tmp_path, monkeypatch, name, magic):
+    """The overviews are written in the fixture's tile format, not GDAL's default JPEG for opaque tiles.
+
+    Args:
+        tmp_path: Isolated fixture directory.
+        monkeypatch: Scoped size and fixture replacements.
+        name: The GeoPackage fixture.
+        magic: The first bytes of its tile format.
+    """
+    import sqlite3
+
+    pytest.importorskip("osgeo.gdal")
+    tiles = perf_matrix.GeoPackageTiles
+    monkeypatch.setattr(tiles, "SIZE", 1024)
+    monkeypatch.setattr(tiles, "FIXTURES", {name: tiles.FIXTURES[name]})
+    tiles.make(tmp_path)
+    db = sqlite3.connect(tmp_path / name)
+    table = db.execute("SELECT table_name FROM gpkg_contents").fetchone()[0]
+    found = set(db.execute(f'SELECT DISTINCT zoom_level, substr(tile_data, 1, {len(magic)}) FROM "{table}"'))
+    db.close()
+    assert found == {(z, magic) for z in range(5)}  # 1024 pixels, 64 at 16x
+
+
+def test_geopackage_tiles_need_the_blobs_of_the_zoom_level_read_and_warm_up_on_their_own_type(tmp_path, monkeypatch):
+    """A tile read needs its level's tiles under the windows; a PNG file needs itself, and has no overview.
+
+    Each fixture warms up on a file of its own extension, and both tools read the same values.
+
+    Args:
+        tmp_path: Isolated fixture directory.
+        monkeypatch: Scoped size and fixture replacements.
+    """
+    import sqlite3
+
+    pytest.importorskip("osgeo.gdal")
+    pytest.importorskip("terrio.rio")
+    tiles = perf_matrix.GeoPackageTiles
+    monkeypatch.setattr(tiles, "SIZE", 1024)
+    monkeypatch.setattr(tiles, "FIXTURES", {k: tiles.FIXTURES[k] for k in ("rgb_png_tiles.gpkg", "rgb.png")})
+    tiles.make(tmp_path)
+    gpkg, png = tmp_path / "rgb_png_tiles.gpkg", tmp_path / "rgb.png"
+    db = sqlite3.connect(gpkg)
+    level = dict(db.execute("SELECT zoom_level, sum(length(tile_data)) FROM rgb_png_tiles GROUP BY zoom_level").fetchall())
+    magic = {m for (m,) in db.execute("SELECT DISTINCT substr(tile_data, 1, 4) FROM rgb_png_tiles")}
+    db.close()
+    assert magic == {b"\x89PNG"}  # the lower levels too, not GDAL's default JPEG for opaque tiles
+    assert sorted(level) == [0, 1, 2, 3, 4]  # 1024 pixels, 64 at 16x
+    assert tiles.meta(gpkg, "full")["need_bytes"] == level[4]
+    assert tiles.meta(gpkg, "overview")["need_bytes"] == level[1]  # 128 pixels: the 8x level, one tile
+    assert 0 < tiles.meta(gpkg, "window")["need_bytes"] < tiles.meta(gpkg, "windows16")["need_bytes"] <= level[4]
+    assert tiles.meta(png, "full")["need_bytes"] == tiles.meta(png, "window")["need_bytes"] == png.stat().st_size
+    assert tiles.meta(png, "overview") is None
+    for path in (gpkg, png):
+        meta = tiles.meta(path, "window")
+        samples = {tool: perf_matrix.worker({"format": "geopackage-tiles", "tool": tool, "src": str(path), "access": "window",
+                                             "meta": meta}) for tool in ("gdal", "terrio")}
+        assert samples["terrio"]["digest"] == samples["gdal"]["digest"]
+        assert samples["gdal"]["n"] == 3 * WIN * WIN
+
+
 @pytest.mark.parametrize("mask_band", [False, True])
 def test_masks_are_read_by_both_tools_and_need_their_own_blocks(tmp_path, mask_band):
     """terrio's `read_masks` and GDAL's mask bands hash the same: 0 where nodata or masked, 255 elsewhere.
@@ -1980,7 +2185,7 @@ def test_gdals_second_configuration_reads_with_gdal(monkeypatch):
 def test_rasterize_and_zonal_are_chosen_by_their_operations():
     """The rasterizer picks both formats, as zonal statistics grid their zones with it."""
     assert perf_matrix.touched(["crates/terrio/src/ops/rasterize.rs"]) == ["rasterize", "zonal"]
-    assert perf_matrix.touched(["crates/terrio/src/ops/zonal_reduce.rs", "python/src/analysis.rs"]) == ["zonal", "vectorize"]
+    assert perf_matrix.touched(["crates/terrio/src/ops/zonal_reduce.rs", "python/src/analysis.rs"]) == ["zonal", "vectorize", "vector-ops"]
 
 
 def _polygons(ogr, osr, path, rings, points=False):
@@ -2076,6 +2281,74 @@ def test_zonal_statistics_are_compared_zone_by_zone():
     assert (off["differing"], off["beyond_tol"], off["max_diff"]) == (3, 3, 0.25)  # count 1/4, sum 2/10, mean 0.1/2.5
     other = perf_matrix.compare_zonal(ours([(1, 4, 10.0, 2.5, 1.0, 4.0)]), theirs(gdal_rows), 1e-9)
     assert other["mismatch"] == "zones 1 vs 2, 1 ids in one only" and other["beyond_tol"] == 10
+
+
+def test_vector_ops_features_match_gdal_by_id():
+    """Equal normalized parts are identical; others differ by position, within or beyond the tolerance."""
+    ogr = pytest.importorskip("osgeo.ogr")
+    osr = pytest.importorskip("osgeo.osr")
+    ogr.UseExceptions()
+    crs = osr.SpatialReference()
+    crs.ImportFromEPSG(32631)
+    wkt = crs.ExportToWkt()
+
+    def ref(rows):
+        ds = ogr.GetDriverByName("MEM").CreateDataSource("")
+        layer = ds.CreateLayer("ops", crs, ogr.wkbUnknown)
+        layer.CreateField(ogr.FieldDefn("id", ogr.OFTInteger64))
+        for v, w in rows:
+            f = ogr.Feature(layer.GetLayerDefn())
+            f.SetField("id", v)
+            f.SetGeometry(ogr.CreateGeometryFromWkt(w))
+            layer.CreateFeature(f)
+        return ds
+
+    rows = [(1, "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))"), (2, "LINESTRING (0 0, 10 0)")]
+    gdal = ref(rows)
+
+    def compare(ours, tol=0.0, against=gdal):
+        return perf_matrix.compare_by_id(_Layer(ours, wkt, field="id"), against, tol)
+
+    # Another order, another ring start and direction: identical.
+    c = compare([(2, "LINESTRING (0 0, 10 0)"), (1, "POLYGON ((4 4, 4 0, 0 0, 0 4, 4 4))")])
+    assert (c["n"], c["differing"], c["beyond_tol"], c["max_diff"], c["mismatch"]) == (2, 0, 0, 0.0, "")
+    # A line split into two features of one id matches GDAL's multi-line of the same parts.
+    split = [(1, "LINESTRING (0 0, 1 0)"), (1, "LINESTRING (2 0, 3 0)")]
+    multi = ref([(1, "MULTILINESTRING ((3 0, 2 0), (0 0, 1 0))")])
+    assert compare(split, against=multi)["differing"] == 0
+    assert compare(split[:1], against=multi)["beyond_tol"] == 1
+    # A reversed line is the same line; a self-intersecting polygon GEOS refuses differs, without failing.
+    assert compare([rows[0], (2, "LINESTRING (10 0, 0 0)")])["differing"] == 0
+    bowtie = compare([(1, "POLYGON ((0 0, 4 4, 4 0, 0 4, 0 0))"), rows[1]], 1.0)
+    assert (bowtie["differing"], bowtie["beyond_tol"]) == (1, 1)
+    # Counted in GDAL's features: an id GDAL split into two features counts two.
+    two = ref([(1, "LINESTRING (0 0, 1 0)"), (1, "LINESTRING (2 0, 3 0)")])
+    c = compare([(1, "LINESTRING (0 0, 1 0)")], 1.0, against=two)
+    assert (c["n"], c["differing"], c["beyond_tol"]) == (2, 2, 2)
+    # The same vertices joined into one part, or a collinear vertex more on the square: differ.
+    assert compare([(1, "LINESTRING (0 0, 1 0, 2 0, 3 0)")], 1.0, against=multi)["beyond_tol"] == 1
+    assert compare([(1, "POLYGON ((0 0, 2 0, 4 0, 4 4, 0 4, 0 0))"), rows[1]])["beyond_tol"] == 1
+    # A null geometry has no parts: it differs rather than failing the check.
+    assert compare([(1, "POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0))"), (2, None)], 1.0)["beyond_tol"] == 1
+    # A vertex moved by 1e-12 of the line's extent: within 1e-9, beyond 0.
+    moved = [rows[0], (2, "LINESTRING (0 0, 10 0.00000000001)")]
+    assert (compare(moved, 1e-9)["differing"], compare(moved, 1e-9)["beyond_tol"], compare(moved)["beyond_tol"]) == (1, 0, 1)
+    # The same length or area elsewhere differs: a swapped line, a shifted square, a vertex more.
+    for wrong in ([rows[0], (2, "LINESTRING (0 0, 0 10)")], [(1, "POLYGON ((1 0, 5 0, 5 4, 1 4, 1 0))"), rows[1]],
+                  [rows[0], (2, "LINESTRING (0 0, 5 0, 10 0)")]):
+        c = compare(wrong, 0.05)
+        assert (c["differing"], c["beyond_tol"]) == (1, 1), (wrong, c)
+    assert compare([(1, "POLYGON ((1 0, 5 0, 5 4, 1 4, 1 0))"), rows[1]], 1.0)["max_diff"] == pytest.approx(0.5)
+    # Points are compared by their vertex: a moved point differs at a positive tolerance.
+    point = ref([(3, "POINT (1 2)")])
+    assert compare([(3, "POINT (1 2)")], 0.05, against=point)["differing"] == 0
+    assert compare([(3, "POINT (1 3)")], 0.05, against=point)["beyond_tol"] == 1
+    # A missing id, no id field, or another CRS puts every feature beyond the tolerance.
+    c = compare(rows[:1])
+    assert c["mismatch"] == "1 ids in one only" and c["beyond_tol"] == 2
+    assert compare(rows, against=gdal)["beyond_tol"] == 0
+    assert perf_matrix.compare_by_id(_Layer(rows, wkt), gdal, 0.0)["mismatch"] == "no id field"
+    assert perf_matrix.compare_by_id(_Layer(rows, None, field="id"), gdal, 0.0)["mismatch"] == "crs"
 
 
 def _codestream(parts: list[tuple[int, int, bool]]) -> bytes:

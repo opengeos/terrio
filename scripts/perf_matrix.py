@@ -21,11 +21,14 @@ time ratios by axis, so a round of optimization starts from the slow areas, not 
 `--base DIR` times a second terrio build (`pip install --target DIR` of its wheel) in the same
 run, interleaved with this one and GDAL: the report then gives this build's time against the base.
 
-Formats: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, jpeg2000; geotiff-write and geoparquet-write:
-writes of the GeoTIFF and GeoParquet fixtures, each compared with GDAL's output; the operations
+Formats: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv,
+geopackage-tiles (GeoPackage tile pyramids, PNG and WebP files), jpeg2000; geotiff-write, zarr-write,
+geoparquet-write, flatgeobuf-write and geopackage-write: writes of the GeoTIFF and GeoParquet
+fixtures, each compared with GDAL's output; the operations
 warp and terrain, which run on a GeoTIFF fixture and compare their output with GDAL's pixel by
 pixel; rasterize, of the FlatGeobuf fixtures, compared pixel by pixel; zonal, statistics of a
-GeoTIFF fixture per polygon, compared zone by zone; vectorize (polygonize and contour), compared feature by feature. Needs terrio's Python module (a release
+GeoTIFF fixture per polygon, compared zone by zone; vectorize (polygonize and contour), compared feature by feature;
+vector-ops (reproject, simplify, clip and buffer of the FlatGeobuf fixtures), compared by feature id. Needs terrio's Python module (a release
 build: `maturin develop --release` in python/), GDAL's Python bindings (with its JP2OpenJPEG
 driver for jpeg2000), pyogrio and PyArrow (the vector formats) and zarr-python 3 (Zarr fixtures)
 in one environment.
@@ -1976,7 +1979,156 @@ PATHS["shapefile"] = [
 
 
 # =============================================================================================
-# GeoTIFF, COG and GeoParquet writes
+# GeoJSON, GeoJSON text sequences and CSV
+
+
+class GeoJson:
+    """GeoJSON files (by geometry) and their whole reads; the base of `GeoJsonSeq` and `Csv`.
+
+    Text formats have no index and no columnar layout: every read parses the whole file, so the
+    reads are of every feature, through terrio's streamed reader (`open_stream`) and its eager one
+    (`open_vector`), and of two columns. GDAL reads all three with pyogrio's `read_arrow`. terrio
+    streams a local file only: over HTTP, `open_stream` downloads the file and reads it eagerly,
+    so `full` and `eager` time the same path there. Reference: GDAL 3.13.3.
+    """
+
+    DRIVER, EXT = "GeoJSON", ".geojson"
+    # name: (geometry, rows); the first features of GeoParquet's sources, fewer than the binary
+    # formats' as text is about three times larger.
+    FIXTURES = {"poly": ("polygon", 100_000), "point": ("point", 500_000), "line": ("line", 100_000)}
+    # Every column through the stream; the geometry and two attributes; every column, eagerly.
+    ACCESS = ["full", "columns", "eager"]
+    LCO: list[str] = []
+    OPEN: dict[str, str] = {}  # GDAL's open options
+
+    @classmethod
+    def axes(cls, name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        geom, rows = cls.FIXTURES[name]
+        return {"codec": cls.DRIVER, "dtype": geom, "layout": str(rows)}
+
+    @classmethod
+    def make(cls, out: Path) -> None:
+        """Writes the format's fixtures that are not there yet, and its warm-up file.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        sources = GeoParquet.sources(out)
+
+        def write(tmp, geom, rows):
+            gdal.VectorTranslate(str(tmp), str(sources[geom]), format=cls.DRIVER, layerCreationOptions=cls.LCO, limit=rows)
+
+        for name, (geom, rows) in cls.FIXTURES.items():
+            path = out / f"{name}{cls.EXT}"
+            if path.exists():
+                continue
+            publish(path, lambda tmp: write(tmp, geom, rows))
+            print(f"{path.name}: {path.stat().st_size >> 20} MB", flush=True)
+        publish(out / f"_warmup{cls.EXT}", lambda tmp: write(tmp, "point", 100))
+
+    @staticmethod
+    def meta(path: Path, access: str) -> dict:
+        """What a read of a fixture needs: the whole file, as text has no index.
+
+        Args:
+            path: The fixture.
+            access: The access pattern.
+
+        Returns:
+            `need_bytes`.
+        """
+        return {"need_bytes": path.stat().st_size}
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
+        """How a tool reads a fixture in an access pattern.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The access pattern.
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            `(open, items, check, warm)`: `open(path)` opens the source, each item reads one part of
+            it, `check` turns an item's result into `(sum, count)` after the timed read, and `warm` is the
+            open and read of the warm-up file.
+        """
+        if tool == "terrio":
+            import pyarrow as pa
+            import terrio
+
+            def open_(p):
+                return p  # nothing is held between reads
+
+            def read(p, columns=None):
+                if access == "eager":
+                    return pa.table(terrio.open_vector(p).layers[0])
+                return pa.table(terrio.open_stream(p, columns=columns))
+        else:
+            def open_(p):
+                return p if p.startswith("/") else "/vsicurl/" + p
+
+            def read(p, **kw):
+                return gdal_read_arrow(p, **cls.OPEN, **kw)
+
+        items = [lambda p: read(p, columns=GeoParquet.COLUMNS)] if access == "columns" else [lambda p: read(p)]
+        warm = (open_, lambda p: read(p))
+        return open_, items, table_checksum, warm
+
+
+class GeoJsonSeq(GeoJson):
+    """GeoJSON text sequences, as `GeoJson`'s. GDAL (3.13.3) writes them in WGS 84, so these
+    fixtures are in longitude and latitude where the others keep the sources' UTM coordinates.
+    """
+
+    DRIVER, EXT = "GeoJSONSeq", ".geojsonl"
+
+
+class Csv(GeoJson):
+    """CSV files with a `WKT` geometry column, as `GeoJson`'s.
+
+    Both read the `WKT` column as the geometry and keep it as a text column, and detect the other
+    columns' types from their values (`AUTODETECT_TYPE=YES`, terrio's default, given to GDAL).
+    GDAL 3.13.3 detects them from the first megabyte (`AUTODETECT_SIZE_LIMIT`), terrio from the
+    whole file, in a pass of its own: that pass is part of terrio's time.
+    """
+
+    DRIVER, EXT = "CSV", ".csv"
+    LCO = ["GEOMETRY=AS_WKT"]
+    OPEN = {"AUTODETECT_TYPE": "YES"}
+
+
+FORMATS["geojson"], FORMATS["geojsonseq"], FORMATS["csv"] = GeoJson, GeoJsonSeq, Csv
+PATHS["geojson"] = [
+    "crates/terrio/src/drivers/vector/geojson*",
+    "crates/terrio/src/drivers/vector/mod.rs",  # the eager read
+    "crates/terrio/src/dataset.rs",  # `open_vector`, and `open_stream` of a URL
+    "crates/terrio/src/stream/*",
+    "crates/terrio/src/arrow.rs",
+    "python/src/ops.rs",  # `terrio.open_vector`
+    "python/src/stream.rs",
+    "python/src/vector.rs",
+    "python/src/arrow.rs",
+]
+PATHS["geojsonseq"] = PATHS["geojson"]
+# `wkt.rs` is also used by WKT-encoded Arrow geometry, memory and XLSX reads, but only the CSV
+# fixture carries WKT; the other formats' fixtures are WKB, so a WKT change selects CSV alone.
+PATHS["csv"] = ["crates/terrio/src/drivers/vector/csv.rs", "crates/terrio/src/drivers/vector/wkt.rs"] + PATHS["geojson"][1:]
+
+
+# =============================================================================================
+# GeoTIFF, COG, GeoParquet, FlatGeobuf and GeoPackage writes
 
 
 def _writes_dir(parent: Path) -> Path:
@@ -2004,7 +2156,7 @@ def _spawned(fn, *args):
     `ru_maxrss`, which can include the runner's, and a reference write would raise it.
 
     Args:
-        fn: A module-level function.
+        fn: A module-level function or a class's classmethod (both pickle by name).
         *args: Its arguments.
 
     Returns:
@@ -2128,8 +2280,8 @@ class GeoTiffWrite:
         co = [f"{cog.get(k, k)}={v}" for k, v in options.items() if cog.get(k, k)]
         gdal.Translate(str(dst), ds, format=driver, creationOptions=[*co, f"NUM_THREADS={os.environ.get('GDAL_NUM_THREADS', '1')}"])
 
-    @staticmethod
-    def reference(src: str, ref: str, driver: str, options: dict) -> tuple[int, int]:
+    @classmethod
+    def reference(cls, src: str, ref: str, driver: str, options: dict) -> tuple[int, int]:
         """Writes GDAL's reference output of a case.
 
         Args:
@@ -2146,7 +2298,7 @@ class GeoTiffWrite:
 
         gdal.UseExceptions()
         source = gdal.Open(src)
-        GeoTiffWrite.gdal_write(source, Path(ref), driver, options)
+        cls.gdal_write(source, Path(ref), driver, options)
         r = gdal.Open(ref)
         n = sum(
             o.XSize * o.YSize
@@ -2251,7 +2403,35 @@ class GeoTiffWrite:
         return c
 
     @staticmethod
-    def reader(tool: str, access: str, meta: dict):
+    def terrio_write(r, dst: Path, driver: str, options: dict) -> None:
+        """Writes a raster with terrio.
+
+        Args:
+            r: The `terrio.Raster`.
+            dst: The output path.
+            driver: `COG` or `GTiff`.
+            options: The creation options.
+        """
+        import terrio
+
+        terrio.write_raster(r, str(dst), driver=driver, options=options)
+
+    @staticmethod
+    def remove(dst: Path) -> None:
+        """Deletes an output.
+
+        Args:
+            dst: The output, a file or (Zarr) a directory.
+        """
+        import shutil
+
+        if dst.is_dir():
+            shutil.rmtree(dst)
+        else:
+            dst.unlink()
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
         """How a tool writes a case, in the shape of a read: the write is the timed item.
 
         The warm-up loads the source in memory, untimed, and writes a 256 x 256 crop of it with the
@@ -2267,7 +2447,7 @@ class GeoTiffWrite:
             tolerance, n, comparison)` for terrio's output, with its size and GDAL's, and `(0, n)`
             for GDAL's; it deletes the output.
         """
-        if access == "cog_threads1":  # before either library starts its threads
+        if access.endswith("_threads1"):  # before either library starts its threads
             os.environ["RAYON_NUM_THREADS"] = os.environ["GDAL_NUM_THREADS"] = "1"
         out, driver, options = Path(meta["out"]), meta["driver"], meta["options"]
         if tool == "terrio":
@@ -2280,7 +2460,7 @@ class GeoTiffWrite:
                 return terrio.translate(r, srcwin=(0, 0, 256, 256))
 
             def write(r, dst):
-                terrio.write_raster(r, str(dst), driver=driver, options=options)
+                cls.terrio_write(r, dst, driver, options)
         else:
             from osgeo import gdal
 
@@ -2293,7 +2473,7 @@ class GeoTiffWrite:
                 return gdal.Translate("", ds, format="MEM", srcWin=[0, 0, 256, 256])
 
             def write(ds, dst):
-                GeoTiffWrite.gdal_write(ds, dst, driver, options)
+                cls.gdal_write(ds, dst, driver, options)
 
         held = {}
 
@@ -2302,12 +2482,12 @@ class GeoTiffWrite:
             return crop(held["src"])
 
         def warm_write(small):
-            dst = out / f"warm-{os.getpid()}.tif"
+            dst = out / f"warm-{os.getpid()}{cls.EXT}"
             write(small, dst)
-            dst.unlink()
+            cls.remove(dst)
 
         def item(src):
-            dst = out / f"{tool}-{os.getpid()}.tif"
+            dst = out / f"{tool}-{os.getpid()}{cls.EXT}"
             write(src, dst)
             return dst
 
@@ -2315,11 +2495,11 @@ class GeoTiffWrite:
             try:
                 if tool == "gdal":
                     return 0, meta["n"]
-                c = GeoTiffWrite.compare(dst, Path(meta["ref"]), meta["tol"])
-                c.update(out_bytes=dst.stat().st_size, gdal_out_bytes=meta["gdal_out_bytes"])
+                c = cls.compare(dst, Path(meta["ref"]), meta["tol"])
+                c.update(out_bytes=sum(f.stat().st_size for f in _files(dst)), gdal_out_bytes=meta["gdal_out_bytes"])
                 return c["beyond_tol"] + bool(c["mismatch"]), meta["n"], c
             finally:
-                dst.unlink()
+                cls.remove(dst)
 
         return lambda _: held["src"], [item], check, (warm_open, warm_write)
 
@@ -2334,6 +2514,203 @@ PATHS["geotiff-write"] = [
     "crates/terrio/src/deflate_compress.rs",
     "crates/terrio/src/jpeg.rs",
     "crates/terrio/src/drivers/gdal_overview.rs",
+    "python/src/ops.rs",
+    "python/src/raster.rs",
+]
+
+
+class ZarrWrite(GeoTiffWrite):
+    """Zarr v2 and v3 writes of the GeoTIFF fixtures, by codec, data type and band count.
+
+    Timed and compared as `GeoTiffWrite`'s cases, with `driver="Zarr"` and GDAL's Zarr driver;
+    neither writer is given a chunk size, and both write 256 x 256 chunks (one band per chunk).
+    terrio's Zarr writer takes its codec from `compress` (`COMPRESS` in `options` is not read) and
+    writes ZSTD at level 1, so GDAL is given `ZSTD_LEVEL=1` (its default is 13); ZLIB and GZIP are
+    level 6 in both, given to GDAL as `ZLIB_LEVEL` and `GZIP_LEVEL`. GDAL writes ZLIB in Zarr v2 only. Sharding, Blosc and other chunk sizes are not
+    measured: terrio's writer has none of them. GDAL's Zarr writer runs on one thread whatever
+    `GDAL_NUM_THREADS` is; terrio compresses chunks on its thread pool, hence `v2_threads1`.
+
+    Known differences GDAL 3.13.3 makes, worked around or reported: it keeps a multi-band array's
+    CRS in a PAM sidecar it does not read back, so the reference is then compared through a VRT
+    carrying the source's CRS; in Zarr v3 it writes an integer array without nodata with
+    `"fill_value": null` (which the v3 specification does not allow, and GDAL warns of when it reads
+    the file), where terrio writes 0, which GDAL reads as nodata: such v3 outputs differ by their
+    mask flags and nodata (both write NaN for floats). Reference: GDAL 3.13.3.
+    """
+
+    EXT = ".zarr"
+    # name: (source GeoTIFF fixture, compress)
+    FIXTURES = {
+        "u8_zstd": ("u8_none", "ZSTD"),
+        "u16_none": ("u16_deflate_p2", "NONE"),
+        "u16_zlib": ("u16_deflate_p2", "ZLIB"),
+        "u16_gzip": ("u16_deflate_p2", "GZIP"),
+        "u16_zstd": ("u16_deflate_p2", "ZSTD"),
+        "u16_12b_zstd": ("u16_12b_zstd_band", "ZSTD"),
+        "f32_gzip": ("f32_none", "GZIP"),
+        "f32_zstd": ("f32_none", "ZSTD"),
+    }
+    # Zarr v2, v3, and v2 with one thread (RAYON_NUM_THREADS and GDAL_NUM_THREADS 1).
+    ACCESS = ["v2", "v3", "v2_threads1"]
+
+    @staticmethod
+    def axes(name: str) -> dict:
+        """The values of the matrix's axes for a case.
+
+        Args:
+            name: The case's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        src, comp = ZarrWrite.FIXTURES[name]
+        dtype, bands = GeoTiff.FIXTURES[src][:2]
+        return {"codec": comp, "dtype": dtype, "layout": f"chunk 256/{bands}b"}
+
+    @staticmethod
+    def options(name: str, access: str) -> tuple[str, dict]:
+        """The driver and creation options of a case, as GDAL takes them.
+
+        Args:
+            name: The case's name.
+            access: The access pattern: the Zarr version.
+
+        Returns:
+            `("Zarr", options)`.
+        """
+        comp = ZarrWrite.FIXTURES[name][1]
+        o = {"FORMAT": {"v2": "ZARR_V2", "v3": "ZARR_V3", "v2_threads1": "ZARR_V2"}[access], "COMPRESS": comp}
+        level = {"ZSTD": "1", "ZLIB": "6", "GZIP": "6"}.get(comp)  # terrio's levels
+        if level:
+            o[f"{comp}_LEVEL"] = level
+        return "Zarr", o
+
+    @staticmethod
+    def gdal_write(ds, dst: Path, driver: str, options: dict) -> None:
+        """Writes a dataset with GDAL's Zarr driver.
+
+        Args:
+            ds: The GDAL dataset.
+            dst: The output path.
+            driver: `Zarr`.
+            options: The creation options.
+        """
+        from osgeo import gdal
+
+        gdal.Translate(str(dst), ds, format=driver, creationOptions=[f"{k}={v}" for k, v in options.items()])
+
+    @staticmethod
+    def terrio_write(r, dst: Path, driver: str, options: dict) -> None:
+        """Writes a raster with terrio: the codec as `compress`, the version as `FORMAT`.
+
+        Args:
+            r: The `terrio.Raster`.
+            dst: The output path.
+            driver: `Zarr`.
+            options: The creation options, as GDAL takes them.
+        """
+        import terrio
+
+        terrio.write_raster(r, str(dst), driver=driver, compress=options["COMPRESS"], options={"FORMAT": options["FORMAT"]})
+
+    @classmethod
+    def reference(cls, src: str, ref: str, driver: str, options: dict) -> tuple[int, int]:
+        """Writes GDAL's reference output of a case, and a VRT giving it the source's CRS when it has none.
+
+        Args:
+            src: The source fixture.
+            ref: The output path; the VRT is `ref` + `.vrt`.
+            driver: `Zarr`.
+            options: The creation options.
+
+        Returns:
+            As `GeoTiffWrite.reference`.
+        """
+        from osgeo import gdal
+
+        out = super().reference(src, ref, driver, options)
+        if gdal.Open(ref).GetSpatialRef() is None:  # a multi-band array: see the class
+            gdal.Translate(ref + ".vrt", ref, format="VRT", outputSRS=gdal.Open(src).GetProjection())
+        return out
+
+    @staticmethod
+    def codecs(store: Path) -> list:
+        """The codecs of a store's raster array (not its X and Y arrays), as `(name, level)` pairs.
+
+        Args:
+            store: A Zarr v2 or v3 store.
+
+        Returns:
+            Zarr v2's `compressor`, or Zarr v3's `codecs`, in order; `[]` uncompressed (v2).
+
+        Raises:
+            ValueError: The store holds no array, or more than one, of two or more dimensions.
+        """
+        metas = [json.loads(p.read_text()) for p in sorted([*store.glob("*/.zarray"), *store.glob("*/zarr.json")])]
+        rasters = [m for m in metas if len(m.get("shape", [])) >= 2]
+        if len(rasters) != 1:
+            raise ValueError(f"{store}: {len(rasters)} raster arrays, one expected")
+        m = rasters[0]
+        if "codecs" in m:
+            return [(c["name"], c.get("configuration", {}).get("level")) for c in m["codecs"]]
+        c = m.get("compressor")
+        return [(c["id"], c.get("level"))] if c else []
+
+    @classmethod
+    def compare(cls, path: Path, ref: Path, tol: float) -> dict:
+        """Compares an output with GDAL's as `GeoTiffWrite.compare` does, and the codecs written.
+
+        Equal pixels do not show the codec: an output written uncompressed reads the same.
+
+        Args:
+            path: terrio's output store.
+            ref: GDAL's output store, or the VRT over it.
+            tol: As `GeoTiffWrite.compare`'s.
+
+        Returns:
+            As `GeoTiffWrite.compare`, `mismatch` also naming codecs that differ.
+        """
+        c = super().compare(path, ref, tol)
+        a, b = cls.codecs(path), cls.codecs(Path(str(ref).removesuffix(".vrt")))
+        if a != b:
+            c["mismatch"] = c["mismatch"] or f"codecs {a} vs GDAL's {b}"
+        return c
+
+    @staticmethod
+    def meta(path: Path, access: str) -> dict | None:
+        """Writes GDAL's reference output of a case, untimed and in a fresh process, and what the samples need.
+
+        Args:
+            path: The case's path in the fixture directory (not a store).
+            access: The access pattern.
+
+        Returns:
+            As `GeoTiffWrite.meta`, the reference being its VRT when there is one; or `None` for
+            ZLIB in Zarr v3.
+        """
+        src, comp = ZarrWrite.FIXTURES[path.stem]
+        driver, options = ZarrWrite.options(path.stem, access)
+        if comp == "ZLIB" and options["FORMAT"] == "ZARR_V3":
+            return None
+        out = _writes_dir(path.parent)
+        source = path.with_name(src + ".tif")
+        ref = out / "gdal-reference.zarr"
+        n, raw = _spawned(ZarrWrite.reference, str(source), str(ref), driver, options)
+        vrt = Path(f"{ref}.vrt")
+        return {
+            "src": str(source), "out": str(out), "ref": str(vrt if vrt.exists() else ref), "driver": driver, "options": options,
+            "n": n, "need_bytes": raw, "gdal_out_bytes": sum(f.stat().st_size for f in _files(ref)), "tol": 0,
+        }
+
+
+FORMATS["zarr-write"] = ZarrWrite
+PATHS["zarr-write"] = [
+    "crates/terrio/src/drivers/zarr.rs",
+    "crates/terrio/src/drivers/mod.rs",  # `write_raster`'s dispatch to the Zarr writer
+    "crates/terrio/src/memfs.rs",  # every chunk written
+    "crates/terrio/src/drivers/common.rs",  # the CRS and geotransform written
+    "crates/terrio/src/drivers/wkt.rs",  # `_CRS`'s WKT
+    "crates/terrio/src/drivers/gtiff_write.rs",
     "python/src/ops.rs",
     "python/src/raster.rs",
 ]
@@ -2354,7 +2731,9 @@ class GeoParquetWrite:
 
     DIR = "geoparquet"  # the sources are the GeoParquet fixtures
     SOURCES = ["local"]
-    EXT = ".parquet"
+    EXT = ".parquet"  # of the sources
+    DRIVER = GDAL_FORMAT = "Parquet"  # terrio's and GDAL's driver names
+    OUT = ".parquet"  # of the outputs
     FIXTURES = {  # name: source fixture
         "polygon_wkb_snappy_rg64k_bbox": "poly_wkb_rg64k_zstd_bbox_sorted",
         "point_wkb_snappy_rg64k_bbox": "point_wkb_rg64k_zstd_bbox_sorted",
@@ -2364,8 +2743,8 @@ class GeoParquetWrite:
     COMPARES_OUTPUT = True  # `check` compares the written file with GDAL's: the worker hashes no values
     LCO = ["GEOMETRY_ENCODING=WKB", "WRITE_COVERING_BBOX=YES", "COMPRESSION=SNAPPY", "ROW_GROUP_SIZE=65536", "SORT_BY_BBOX=NO"]
 
-    @staticmethod
-    def axes(name: str) -> dict:
+    @classmethod
+    def axes(cls, name: str) -> dict:
         """The values of the matrix's axes for a case.
 
         Args:
@@ -2374,7 +2753,7 @@ class GeoParquetWrite:
         Returns:
             Its `codec`, `dtype` and `layout`.
         """
-        return {"codec": "WKB/SNAPPY", "dtype": GeoParquet.FIXTURES[GeoParquetWrite.FIXTURES[name]][0], "layout": "rg 65536/bbox/source order"}
+        return {"codec": "WKB/SNAPPY", "dtype": GeoParquet.FIXTURES[cls.FIXTURES[name]][0], "layout": "rg 65536/bbox/source order"}
 
     @staticmethod
     def make(out: Path) -> None:
@@ -2385,9 +2764,9 @@ class GeoParquetWrite:
         """
         GeoParquet.make(out)
 
-    @staticmethod
-    def gdal_write(ds, dst: Path) -> None:
-        """Writes a vector dataset as GeoParquet with GDAL, as terrio writes it.
+    @classmethod
+    def gdal_write(cls, ds, dst: Path) -> None:
+        """Writes a vector dataset with GDAL, as terrio writes it.
 
         Args:
             ds: The GDAL dataset, or its path.
@@ -2396,10 +2775,10 @@ class GeoParquetWrite:
         from osgeo import gdal
 
         gdal.UseExceptions()
-        gdal.VectorTranslate(str(dst), ds, format="Parquet", layerCreationOptions=GeoParquetWrite.LCO)
+        gdal.VectorTranslate(str(dst), ds, format=cls.GDAL_FORMAT, layerCreationOptions=cls.LCO)
 
-    @staticmethod
-    def meta(path: Path, access: str) -> dict:
+    @classmethod
+    def meta(cls, path: Path, access: str) -> dict:
         """Writes GDAL's reference output of a case, untimed and in a fresh process, and what the samples need.
 
         Args:
@@ -2412,10 +2791,10 @@ class GeoParquetWrite:
         """
         import pyarrow.parquet as pq
 
-        src = path.with_name(GeoParquetWrite.FIXTURES[path.stem] + ".parquet")
+        src = path.with_name(cls.FIXTURES[path.stem] + cls.EXT)
         out = _writes_dir(path.parent)
-        ref = out / "gdal-reference.parquet"
-        _spawned(GeoParquetWrite.gdal_write, str(src), ref)
+        ref = out / f"gdal-reference{cls.OUT}"
+        _spawned(cls.gdal_write, str(src), ref)
         md = pq.ParquetFile(src).metadata
         return {
             "src": str(src), "out": str(out), "ref": str(ref), "n": md.num_rows, "gdal_out_bytes": ref.stat().st_size,
@@ -2459,8 +2838,8 @@ class GeoParquetWrite:
                 mismatch = f"{what} {f(a)} vs GDAL's {f(b)}"
         return {"tol": 0, "n": a.num_rows, "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "mismatch": mismatch}
 
-    @staticmethod
-    def reader(tool: str, access: str, meta: dict):
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
         """How a tool writes a case, in the shape of a read, as `GeoTiffWrite.reader`.
 
         Args:
@@ -2481,7 +2860,7 @@ class GeoParquetWrite:
                 return terrio.open_vector(p)
 
             def write(v, dst):
-                terrio.write_vector(v, str(dst), driver="Parquet")
+                terrio.write_vector(v, str(dst), driver=cls.DRIVER)
         else:
             from osgeo import gdal
 
@@ -2490,7 +2869,7 @@ class GeoParquetWrite:
             def load(p):
                 return gdal.VectorTranslate("", p, format="MEM")
 
-            write = GeoParquetWrite.gdal_write
+            write = cls.gdal_write
 
         held = {}
 
@@ -2499,12 +2878,12 @@ class GeoParquetWrite:
             return load(p)
 
         def warm_write(small):
-            dst = out / f"warm-{os.getpid()}.parquet"
+            dst = out / f"warm-{os.getpid()}{cls.OUT}"
             write(small, dst)
             dst.unlink()
 
         def item(src):
-            dst = out / f"{tool}-{os.getpid()}.parquet"
+            dst = out / f"{tool}-{os.getpid()}{cls.OUT}"
             write(src, dst)
             return dst
 
@@ -2517,7 +2896,7 @@ class GeoParquetWrite:
                 if done.exists():
                     c = json.loads(done.read_text())
                 else:
-                    c = GeoParquetWrite.compare(dst, Path(meta["ref"]))
+                    c = cls.compare(dst, Path(meta["ref"]))
                     done.write_text(json.dumps(c))
                 c.update(out_bytes=dst.stat().st_size, gdal_out_bytes=meta["gdal_out_bytes"])
                 return bool(c["mismatch"]), meta["n"], c
@@ -2533,6 +2912,119 @@ PATHS["geoparquet-write"] = [
     "crates/terrio/src/drivers/vector/wkb.rs",
     "crates/terrio/src/drivers/vector/projjson.rs",
     "crates/terrio/src/parquet_metadata.rs",
+    "python/src/ops.rs",
+    "python/src/vector.rs",
+]
+
+
+class FlatGeobufWrite(GeoParquetWrite):
+    """FlatGeobuf writes of the GeoParquet fixtures, one per geometry type, as `GeoParquetWrite`'s.
+
+    terrio's FlatGeobuf writer takes no options: it writes a packed R-tree of node size 16, as
+    GDAL does by default (`SPATIAL_INDEX=YES`). After each terrio sample, the output is compared
+    with GDAL's reference: every feature's attributes and normalized geometry, field names and
+    types and the CRS (`benchmark_validation.compare_vectors`, in any order: both writers sort the
+    features along the index), then whether both have a spatial index. Reference: GDAL 3.13.3.
+    """
+
+    DRIVER = GDAL_FORMAT = "FlatGeobuf"
+    OUT = ".fgb"
+    FIXTURES = {  # name: source fixture
+        "polygon_index": "poly_wkb_rg64k_zstd_bbox_sorted",
+        "point_index": "point_wkb_rg64k_zstd_bbox_sorted",
+        "line_index": "line_wkb_rg64k_zstd_bbox_sorted",
+    }
+    LCO = ["SPATIAL_INDEX=YES"]
+
+    @classmethod
+    def axes(cls, name: str) -> dict:
+        """The values of the matrix's axes for a case.
+
+        Args:
+            name: The case's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        return {"codec": cls.DRIVER, "dtype": GeoParquet.FIXTURES[cls.FIXTURES[name]][0], "layout": "spatial index"}
+
+    @staticmethod
+    def compare(path: Path, ref: Path) -> dict:
+        """Compares an output with GDAL's.
+
+        Args:
+            path: terrio's output.
+            ref: GDAL's output.
+
+        Returns:
+            The comparison, as `GeoTiffWrite.compare`'s: `n` features, and `mismatch`, the first
+            difference, or `None`.
+        """
+        from benchmark_validation import compare_vectors
+        from osgeo import ogr
+
+        ogr.UseExceptions()
+        a, b = ogr.Open(str(path)), ogr.Open(str(ref))
+        mismatch = next(iter(compare_vectors(a, b)), None)
+        if mismatch and mismatch.startswith("vector validation "):  # the runner's GEOS or sort, not the output
+            raise RuntimeError(mismatch)
+        if a.GetLayerCount() == 0 or b.GetLayerCount() == 0:  # nothing to compare feature by feature
+            mismatch = mismatch or f"{a.GetLayerCount()} layers vs GDAL's {b.GetLayerCount()}"
+            return {"tol": 0, "n": 0, "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "mismatch": mismatch}
+        index = [ds.GetLayer(0).TestCapability(ogr.OLCFastSpatialFilter) for ds in (a, b)]
+        if mismatch is None and index[0] != index[1]:
+            mismatch = f"spatial index {index[0]} vs GDAL's {index[1]}"
+        return {"tol": 0, "n": a.GetLayer(0).GetFeatureCount(), "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "mismatch": mismatch}
+
+
+class GeoPackageWrite(FlatGeobufWrite):
+    """GeoPackage writes of the GeoParquet fixtures, one per geometry type, as `FlatGeobufWrite`'s.
+
+    terrio's GeoPackage writer takes no options: it writes an R-tree and names the geometry column
+    `geom`; GDAL is given the same (`SPATIAL_INDEX=YES`, `GEOMETRY_NAME=geom`). The output is
+    compared as `FlatGeobufWrite`'s, the R-tree as the spatial index. A GeoPackage records its
+    write time (`gpkg_contents.last_change`), so its outputs normally differ and every sample is
+    compared.
+    """
+
+    DRIVER = GDAL_FORMAT = "GPKG"
+    OUT = ".gpkg"
+    FIXTURES = {  # name: source fixture
+        "polygon_rtree": "poly_wkb_rg64k_zstd_bbox_sorted",
+        "point_rtree": "point_wkb_rg64k_zstd_bbox_sorted",
+        "line_rtree": "line_wkb_rg64k_zstd_bbox_sorted",
+    }
+    LCO = ["SPATIAL_INDEX=YES", "GEOMETRY_NAME=geom"]
+
+    @classmethod
+    def axes(cls, name: str) -> dict:
+        """The values of the matrix's axes for a case.
+
+        Args:
+            name: The case's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        return {**super().axes(name), "layout": "R-tree"}
+
+
+FORMATS["flatgeobuf-write"], FORMATS["geopackage-write"] = FlatGeobufWrite, GeoPackageWrite
+PATHS["flatgeobuf-write"] = [
+    "crates/terrio/src/drivers/vector/flatgeobuf.rs",
+    "crates/terrio/src/drivers/vector/profile.rs",
+    "crates/terrio/src/drivers/vector/mod.rs",  # the writers' dispatch
+    "crates/terrio/src/dataset.rs",  # `write_vector`
+    "python/src/ops.rs",
+    "python/src/vector.rs",
+]
+PATHS["geopackage-write"] = [
+    "crates/terrio/src/drivers/vector/geopackage*",
+    "crates/terrio/src/drivers/vector/sqlite*",
+    "crates/terrio/src/drivers/vector/profile.rs",
+    "crates/terrio/src/drivers/vector/datetime.rs",  # `last_change`
+    "crates/terrio/src/drivers/vector/mod.rs",  # helpers the writer calls (`output_wkt`, `trusted_epsg`)
+    "crates/terrio/src/dataset.rs",  # the GeoPackage writer's dispatch
     "python/src/ops.rs",
     "python/src/vector.rs",
 ]
@@ -3049,6 +3541,212 @@ PATHS["vectorize"] = [
 ]
 
 
+def compare_by_id(out, ref, tol: float) -> dict:
+    """terrio's features against GDAL's, grouped by `id`, as `compare_raster`'s comparison for a raster.
+
+    A clip can split a source feature into several parts, as one multi-geometry or as several
+    features with the source's `id` (both tools split a single-type layer's features so), so each
+    `id`'s geometries are compared as their single parts, each normalized by GEOS
+    (`OGRGeometry.Normalize`: ring starts and orientation, line direction). An `id` is identical when its parts
+    have the same WKB as GDAL's, in any order. Otherwise it differs by a measure of position:
+    polygons by the area of their symmetric difference over the larger area, as
+    `scripts/compare_topology_with_gdal.py` compares buffers; lines and points part by part (the
+    parts sorted), by the largest difference of their vertices in order over the largest
+    coordinate (in x and y), or infinitely when their part or vertex counts or topological
+    dimensions differ. With a tolerance of 0, any difference is beyond it. Attributes other than `id` are not compared. An
+    `id` only one of them has, no `id` field, or another CRS puts every `id` beyond the tolerance.
+
+    Args:
+        out: terrio's output, a `terrio.Layer` with an `id` field.
+        ref: GDAL's output, a vector `MEM` dataset of one layer with an `id` field.
+        tol: The largest relative difference of an `id`'s geometry.
+
+    Returns:
+        As `compare_features`, in features: `n` (GDAL's, as `Vectorize.size` counts them), and
+        `differing` and `beyond_tol`, GDAL's features of the `id`s that differ; `max_diff`, `tol`
+        and `mismatch`.
+    """
+    from collections import Counter
+
+    from osgeo import ogr, osr
+
+    ogr.UseExceptions()  # GEOS refusing a polygon raises, as `diff` expects
+
+    def parts(rows):
+        """`{id: [single parts]}`, each part normalized."""
+        out = {}
+        for i, g in rows:
+            out.setdefault(int(i), [])  # a null geometry: no parts
+            if g is None:
+                continue
+            g = g.Normalize()
+            multi = ogr.GT_IsSubClassOf(g.GetGeometryType(), ogr.wkbGeometryCollection)
+            out[int(i)] += [g.GetGeometryRef(k).Clone() for k in range(g.GetGeometryCount())] if multi else [g]
+        return out
+
+    def vertices(g):
+        """Every vertex of a part, its rings' included."""
+        if g.GetGeometryCount():
+            return [p for k in range(g.GetGeometryCount()) for p in vertices(g.GetGeometryRef(k))]
+        return [tuple(p[:2]) for p in g.GetPoints() or []]
+
+    def diff(a, b):
+        """The relative difference of an `id`'s parts from GDAL's: see above."""
+        dims = {g.GetDimension() for g in a}
+        if dims != {g.GetDimension() for g in b} or len(dims) != 1:
+            return math.inf
+        if dims == {2}:
+            ua, ub = ogr.Geometry(ogr.wkbMultiPolygon), ogr.Geometry(ogr.wkbMultiPolygon)
+            for u, gs in ((ua, a), (ub, b)):
+                for g in gs:
+                    u.AddGeometry(g)
+            try:
+                return ua.SymDifference(ub).GetArea() / (max(ua.GetArea(), ub.GetArea()) or 1)
+            except RuntimeError:  # GEOS refuses an invalid polygon (the synthetic ones self-intersect)
+                return math.inf
+        pa, pb = sorted(vertices(g) for g in a), sorted(vertices(g) for g in b)
+        if [len(v) for v in pa] != [len(v) for v in pb]:
+            return math.inf
+        scale = max((abs(c) for v in pb for p in v for c in p), default=0.0) or 1
+        return max((abs(x - y) for u, v in zip(pa, pb) for p, q in zip(u, v) for x, y in zip(p, q)), default=0.0) / scale
+
+    layer = ref.GetLayer(0)
+    n = layer.GetFeatureCount()
+    if "id" not in out.fields:
+        return {"n": n, "tol": tol, "mismatch": "no id field", "differing": n, "beyond_tol": n, "max_diff": math.inf}
+    features = Counter()  # GDAL's features of each id: a clip splits an id into several
+
+    def rows():
+        for f in layer:
+            features[int(f.GetField("id"))] += 1
+            g = f.GetGeometryRef()
+            yield f.GetField("id"), g.Clone() if g is not None else None  # owned, past `f`
+
+    theirs = parts(rows())
+    ours = parts((i, ogr.CreateGeometryFromWkb(w) if w else None) for i, w in zip(out.columns()["id"], out.to_wkb()))
+    srs = osr.SpatialReference()
+    if out.crs_wkt:
+        srs.ImportFromWkt(out.crs_wkt)
+    mismatch = [
+        what for what, bad in (
+            (f"{len(ours.keys() ^ theirs.keys())} ids in one only", ours.keys() != theirs.keys()),
+            ("crs", not srs.IsSame(layer.GetSpatialRef() or osr.SpatialReference(), ["IGNORE_DATA_AXIS_TO_SRS_AXIS_MAPPING=YES"])),
+        ) if bad
+    ]
+    differing, beyond, max_diff = 0, 0, 0.0
+    for i in ours.keys() & theirs.keys():
+        a, b = ours[i], theirs[i]
+        if sorted(bytes(g.ExportToIsoWkb()) for g in a) == sorted(bytes(g.ExportToIsoWkb()) for g in b):
+            continue
+        d = diff(a, b)
+        differing, max_diff = differing + features[i], max(max_diff, d)
+        if d > tol or tol == 0:
+            beyond += features[i]
+    return {"n": n, "tol": tol, "mismatch": "; ".join(mismatch), "differing": differing, "max_diff": max_diff,
+            "beyond_tol": n if mismatch else beyond}
+
+
+class VectorOps(_Operation):
+    """Vector operations on the FlatGeobuf fixtures, as `ogr2ogr`, `gdal vector clip` and `gdal vector buffer`.
+
+    Each reads its fixture and returns the features in memory: terrio's `Layer.to_crs`,
+    `simplify`, `clip_vector` and `buffer`; GDAL's `VectorTranslate` (`dstSRS`,
+    `simplifyTolerance`), and `gdal vector clip` and `gdal vector buffer`, each to a `MEM`
+    dataset. terrio's clip follows `gdal vector clip`, which splits a line leaving and entering
+    the box into one feature per part in a single-type layer, where `ogr2ogr -clipsrc` makes a
+    multi-geometry. Outputs are compared by `id` (`compare_by_id`). The synthetic polygons
+    self-intersect, which terrio's clip and buffer refuse, so those two run on the lines. A line
+    inside the box that crosses itself is split at the crossing by GDAL (GEOS's intersection nodes
+    it) and kept whole by terrio, so `clip` differs on those lines. Reference: GDAL 3.13.3.
+    """
+
+    DIR, EXT = "flatgeobuf", ".fgb"
+    FIXTURES = {k: FlatGeobuf.FIXTURES[k] for k in ("poly_noindex", "line_noindex")}  # 400,000 features each
+    make = staticmethod(FlatGeobuf.make)
+    axes = staticmethod(FlatGeobuf.axes)
+    size = staticmethod(Vectorize.size)
+    compare = staticmethod(compare_by_id)
+    # access: (input fixture, operation, its argument, relative tolerance of an id's geometry: see
+    # compare_by_id). Reprojection and simplification match GDAL's bit for bit; a buffer's arcs
+    # differ within the 5e-4 of scripts/compare_topology_with_gdal.py.
+    CASES = {
+        "reproject": ("poly_noindex", "reproject", "EPSG:4326", 0.0),
+        "simplify": ("poly_noindex", "simplify", 10.0, 0.0),  # metres, topology-preserving: ogr2ogr -simplify
+        # The middle half of the extent on each axis. Known to differ: 105 ids (of GDAL's 105,480
+        # features) are self-crossing lines GDAL splits; a report with another count is a change.
+        "clip": ("line_noindex", "clip", 0.5, 1e-9),
+        "buffer": ("line_noindex", "buffer", 5.0, 5e-4),  # metres, 8 segments a quadrant
+    }
+    ACCESS = list(CASES)
+
+    @classmethod
+    def meta(cls, path: Path, access: str) -> dict | None:
+        """What an operation reads, for its own input fixture only: the whole file.
+
+        Args:
+            path: The fixture.
+            access: The operation.
+
+        Returns:
+            `need_bytes` and the fixture's `path`, or `None` for another operation's input.
+        """
+        return {"need_bytes": path.stat().st_size, "path": str(path)} if path.stem == cls.CASES[access][0] else None
+
+    @staticmethod
+    def op(tool: str, access: str):
+        """An operation's call.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The operation.
+
+        Returns:
+            `op(path, warm=False)`, which returns the features in memory: a `terrio.Layer`, or a
+            GDAL vector `MEM` dataset.
+        """
+        _, what, arg, _ = VectorOps.CASES[access]
+        box = None
+        if what == "clip":  # `arg` of the extent on each axis, centred
+            x0, y0, x1, y1 = GeoParquet.EXTENT
+            dx, dy = (x1 - x0) * arg / 2, (y1 - y0) * arg / 2
+            box = ((x0 + x1) / 2 - dx, (y0 + y1) / 2 - dy, (x0 + x1) / 2 + dx, (y0 + y1) / 2 + dy)
+        if tool == "terrio":
+            import terrio
+
+            return {
+                "reproject": lambda p, warm=False: terrio.open_vector(p).layers[0].to_crs(arg),
+                "simplify": lambda p, warm=False: terrio.simplify(p, arg),
+                "clip": lambda p, warm=False: terrio.clip_vector(p, bbox=box),
+                "buffer": lambda p, warm=False: terrio.buffer(p, arg, quadrant_segments=8),
+            }[what]
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        if what in ("clip", "buffer"):
+            kw = {"bbox": list(box)} if box else {"distance": arg, "quadrant_segments": 8}
+            return lambda p, warm=False: gdal.Run("vector", what, input=p, output="", output_format="MEM", **kw).Output()
+        kw = {"reproject": {"dstSRS": arg}, "simplify": {"simplifyTolerance": arg}}[what]
+        return lambda p, warm=False: gdal.VectorTranslate("", p, format="MEM", **kw)
+
+
+FORMATS["vector-ops"] = VectorOps
+PATHS["vector-ops"] = [
+    "crates/terrio/src/vector.rs",  # `reproject_layer`
+    "crates/terrio/src/crs.rs",
+    "crates/terrio-crs/src/*",  # the transformations `reproject_layer` runs
+    "crates/terrio/src/ops/vector_filter.rs",  # clip's layer reads
+    "python/src/ops.rs",  # `terrio.open_vector`
+    "crates/terrio/src/ops/simplify.rs",
+    "crates/terrio/src/ops/vector_clip.rs",
+    "crates/terrio/src/ops/vector_geom.rs",
+    "crates/terrio/src/ops/topology.rs",  # `buffer`
+    "crates/terrio/src/drivers/vector/flatgeobuf.rs",
+    "python/src/vector_geom.rs",  # `terrio.simplify`, `terrio.clip_vector`
+    "python/src/analysis.rs",  # `terrio.buffer`
+    "python/src/vector.rs",  # `Layer.to_crs`
+]
+
+
 # =============================================================================================
 # Real data: public files, downloaded once into the fixture directory, read as the fixtures of
 # their format are.
@@ -3264,6 +3962,163 @@ class GeoParquetReal(GeoParquet):
 
 FORMATS["geoparquet-real"] = GeoParquetReal
 PATHS["geoparquet-real"] = PATHS["geoparquet"]
+
+
+# =============================================================================================
+# GeoPackage tiles, PNG and WebP
+
+
+class GeoPackageTiles(GeoTiff):
+    """GeoPackage tile pyramids (PNG, JPEG or WebP tiles) and PNG and WebP files, read as the GeoTIFF fixtures are.
+
+    Every fixture is the same 4096 x 4096 RGB image (`terrain`, uint8), written by GDAL 3.13.3: a
+    GeoPackage in EPSG:3857 tiled 256 x 256 on the raster's own grid (`TILING_SCHEME=CUSTOM`), with
+    four lower zoom levels (average, 2x to 16x), or a single PNG or WebP file without georeferencing.
+    A fixture's name holds its extension, as the files differ in type. terrio reads a GeoPackage's
+    highest zoom level only, so its `overview` reads differ from GDAL's, which read a lower level.
+    """
+
+    # name: (driver, creation options, codec)
+    FIXTURES = {
+        "rgb_png_tiles.gpkg": ("GPKG", ["TILE_FORMAT=PNG", "TILING_SCHEME=CUSTOM"], "PNG"),
+        "rgb_jpeg_tiles.gpkg": ("GPKG", ["TILE_FORMAT=JPEG", "TILING_SCHEME=CUSTOM"], "JPEG q75"),
+        "rgb_webp_tiles.gpkg": ("GPKG", ["TILE_FORMAT=WEBP", "TILING_SCHEME=CUSTOM"], "WebP q75"),
+        "rgb.png": ("PNG", [], "PNG"),
+        "rgb_lossless.webp": ("WEBP", ["LOSSLESS=TRUE"], "WebP lossless"),
+        "rgb.webp": ("WEBP", [], "WebP q75"),
+    }
+    EXT = ""  # in the fixture's name: the fixtures are of three file types
+    SIZE = 4096
+
+    @staticmethod
+    def warmup_ext(src: str) -> str:
+        """The extension of the warm-up file read before a fixture.
+
+        Args:
+            src: The fixture's path or URL.
+
+        Returns:
+            The fixture's own extension, so the warm-up initializes the same reader.
+        """
+        return Path(src).suffix
+
+    @staticmethod
+    def axes(name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        driver, _, codec = GeoPackageTiles.FIXTURES[name]
+        return {"codec": codec, "dtype": "uint8", "layout": "tiles 256/5 zoom levels/3b" if driver == "GPKG" else "file/3b"}
+
+    @staticmethod
+    def make(out: Path) -> None:
+        """Writes the fixtures that are not there yet, and a warm-up file of each extension.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        import numpy as np
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+
+        def image(size):
+            mem = gdal.GetDriverByName("MEM").Create("", size, size, 3)
+            mem.SetGeoTransform((0, 10, 0, 6000000, 0, -10))
+            mem.SetProjection("EPSG:3857")
+            for b, v in enumerate(terrain(np, size, 3, "uint8")):
+                mem.GetRasterBand(b + 1).WriteArray(v)
+            return mem
+
+        def write(tmp, src, driver, opts):
+            with gdal.config_option("GDAL_PAM_ENABLED", "NO"):  # no .aux.xml beside a PNG or WebP
+                gdal.Translate(str(tmp), src, format=driver, creationOptions=opts)
+            if driver == "GPKG" and src.RasterXSize > 256:  # the warm-up file is one tile
+                # The tile format again, or GDAL writes the lower levels' opaque tiles as JPEG (AUTO).
+                with gdal.OpenEx(str(tmp), gdal.OF_RASTER | gdal.OF_UPDATE, open_options=[o for o in opts if o.startswith("TILE_FORMAT=")]) as ds:
+                    ds.BuildOverviews("AVERAGE", [2, 4, 8, 16])
+
+        warm = image(256)
+        for ext, driver in ((".gpkg", "GPKG"), (".png", "PNG"), (".webp", "WEBP")):
+            publish(out / f"_warmup{ext}", lambda tmp, driver=driver: write(tmp, warm, driver, []))
+        src = None
+        for name, (driver, opts, _) in GeoPackageTiles.FIXTURES.items():
+            path = out / name
+            if path.exists():
+                continue
+            src = src or image(GeoPackageTiles.SIZE)
+            publish(path, lambda tmp, driver=driver, opts=opts: write(tmp, src, driver, opts))
+            print(f"{path.name}: {path.stat().st_size >> 20} MB", flush=True)
+
+    @staticmethod
+    def meta(path: Path, access: str) -> dict | None:
+        """What a read of a fixture needs: a file's size, or the tiles it touches.
+
+        For a GeoPackage, the bytes of the tile blobs of the zoom level read (the highest, or the
+        one nearest a decimation by 8 for `overview`) that the windows touch, each counted once. For
+        a PNG or WebP file, the file: an upper bound for a window, whose rows need only be decoded
+        down to the window's last. Tile (0, 0) is assumed to start at the raster's origin, as in the
+        fixtures `make` writes (`TILING_SCHEME=CUSTOM`); another tiling, such as
+        `GoogleMapsCompatible`, would be counted wrong.
+
+        Args:
+            path: The fixture.
+            access: The access pattern.
+
+        Returns:
+            `size`, `xsize`, `ysize` and `need_bytes`, or `None` when the access does not apply
+            (`overview` of a file without zoom levels).
+        """
+        import sqlite3
+
+        size = GeoPackageTiles.SIZE
+        m = {"size": size, "xsize": size, "ysize": size}
+        if path.suffix != ".gpkg":
+            return None if access == "overview" else {**m, "need_bytes": path.stat().st_size}
+        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            (table,) = db.execute("SELECT table_name FROM gpkg_contents WHERE data_type = 'tiles'").fetchone()
+            # zoom level -> (tile width, tile height, the level's pixel in the highest level's pixels)
+            levels = {z: (tw, th, px) for z, tw, th, px in db.execute(
+                "SELECT zoom_level, tile_width, tile_height, pixel_x_size FROM gpkg_tile_matrix WHERE table_name = ?", (table,))}
+            top = max(levels)
+            levels = {z: (tw, th, px / levels[top][2]) for z, (tw, th, px) in levels.items()}
+            z = min(levels, key=lambda z: abs(levels[z][2] - 8)) if access == "overview" else top
+            tw, th, f = levels[z]
+            blobs = {(c, r): n for c, r, n in db.execute(
+                f'SELECT tile_column, tile_row, length(tile_data) FROM "{table}" WHERE zoom_level = ?', (z,))}
+        finally:
+            db.close()
+        wins = {"window": windows(size, 1), "windows16": windows(size, 16), "threads4": windows(size, 16)}.get(access, [(0, 0, size, size)])
+        seen = set()
+        for x, y, w, h in wins:
+            # the level pixels the window covers: [x0, x1) by [y0, y1)
+            x0, y0, x1, y1 = math.floor(x / f), math.floor(y / f), math.ceil((x + w) / f), math.ceil((y + h) / f)
+            seen |= {(c, r) for r in range(y0 // th, (y1 - 1) // th + 1) for c in range(x0 // tw, (x1 - 1) // tw + 1)}
+        return {**m, "need_bytes": sum(blobs.get(t, 0) for t in seen)}
+
+
+FORMATS["geopackage-tiles"] = GeoPackageTiles
+PATHS["geopackage-tiles"] = [
+    "crates/terrio/src/drivers/gpkg.rs",
+    "crates/terrio/src/drivers/sqlite.rs",
+    "crates/terrio/src/drivers/sqlite_edit.rs",  # `gpkg::read`'s consistent open
+    "crates/terrio/src/drivers/vector/gpkg_read.rs",  # the tables of a GeoPackage
+    "crates/terrio/src/drivers/mod.rs",  # the reads' dispatch
+    "crates/terrio/src/drivers/common.rs",  # the raster and CRS a GeoPackage read builds
+    "crates/terrio/src/drivers/nodata.rs",  # `apply_pam`: every read looks for a sidecar, though none is written
+    "crates/terrio/src/drivers/png.rs",
+    "crates/terrio/src/drivers/webp*",
+    "crates/terrio/src/jpeg.rs",
+    "python/python/terrio/rio/*",
+    "python/src/pixel.rs",
+    "python/src/raster.rs",
+]
 
 
 # =============================================================================================
@@ -3771,7 +4626,9 @@ def worker(spec: dict) -> dict:
     open_, items, check, (warm_open, warm_read) = fmt.reader(tool, "threads4" if n_threads else access, spec["meta"])
     # A process's first open and read pays one-time costs (library initialization, thread pools):
     # measured on a tiny file apart from the case, as `init`.
-    warm_read(warm_open(src.rsplit("/", 1)[0] + "/_warmup" + fmt.EXT))
+    # The warm-up file has the format's extension, or for a format of several file types, the fixture's.
+    ext = fmt.warmup_ext(src) if hasattr(fmt, "warmup_ext") else fmt.EXT
+    warm_read(warm_open(src.rsplit("/", 1)[0] + "/_warmup" + ext))
     # A cold read: the fixture leaves the page cache after the warm-up, so the read starts from storage.
     te = time.perf_counter()  # the eviction is neither `init` nor the read
     cold = {**evict(Path(src)), "disk_bytes": -_proc_io()["read_bytes"]} if spec.get("cold") else {}
