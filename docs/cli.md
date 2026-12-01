@@ -1085,8 +1085,12 @@ terrio warp INPUT... OUTPUT [options]
 
 `--t-srs`, `--s-srs`, `--tr`, `--te` (+ `--te-srs`), `--ts`, `--tap`, `-r` (`near`, `bilinear`,
 `cubic`, `cubicspline`, `lanczos`, `average`, `rms`, `mode`, `min`, `max`, `med`, `q1`, `q3`,
-`sum`), `--srcnodata`, `--dstnodata`, `--ot`, `--cutline` (+ `--crop-to-cutline`), `--et`,
-`--order`, `--tps`, `--rpc`, `--to` and `--wo`. Several inputs are mosaicked into one output. The default output grid
+`sum`), `--srcnodata`, `--dstnodata`, `--srcalpha`, `--nosrcalpha`, `--dstalpha`, `--ot`,
+`--cutline` (+ `--crop-to-cutline`), `--et`,
+`--order`, `--tps`, `--rpc`, `--to` and `--wo`. Several inputs are mosaicked into one output.
+Tagged source alpha bands are detected automatically (matching `gdalwarp`); `--srcalpha` forces the
+last source band as alpha, `--nosrcalpha` disables automatic source-alpha detection, and
+`--dstalpha` appends an output alpha band identifying unset or transparent pixels. The default output grid
 follows GDAL's `GDALSuggestedWarpOutput2`, whose size `-r sum` rounds up as `gdalwarp` does, so
 that the output covers the whole source (also with `--ts` or `--tr` alone, without `--te`); `--dst-transform X0 A B Y0 D E` with `--ts` sets any
 affine output grid instead, rotated ones included (GDAL's warper API, which `gdalwarp` does not

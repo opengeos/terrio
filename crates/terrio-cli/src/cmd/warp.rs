@@ -9,7 +9,7 @@ use super::rasterout::{OutputArgs, srs};
 use terrio::formats::RasterDriver;
 use terrio::ops::gcp::GcpMethod;
 use terrio::ops::rpc::{RpcOptions, read_rpc};
-use terrio::ops::warp::{Cutline, Nodata, WarpOptions, warp_to_path};
+use terrio::ops::warp::{AlphaBand, Cutline, Nodata, WarpOptions, warp_to_path};
 use terrio::ops::{Resampling, parse_data_type};
 
 #[derive(clap::Args)]
@@ -66,9 +66,19 @@ pub struct Args {
     /// Source nodata values (one, or one per band), or `none` to ignore the sources'.
     #[arg(long, allow_hyphen_values = true)]
     srcnodata: Option<String>,
-    /// Output nodata values, or `none`. By default, the source nodata.
+    /// Output nodata values, or `none`. By default, the source nodata when no destination alpha
+    /// band is enabled; an explicit value still applies with `--dstalpha`.
     #[arg(long, allow_hyphen_values = true)]
     dstnodata: Option<String>,
+    /// Force the last band of the source to be considered as a source alpha band, as `gdalwarp -srcalpha`.
+    #[arg(long, conflicts_with = "nosrcalpha")]
+    srcalpha: bool,
+    /// Prevent treating a tagged source alpha band as alpha, as `gdalwarp -nosrcalpha`.
+    #[arg(long, conflicts_with = "srcalpha")]
+    nosrcalpha: bool,
+    /// Create an output alpha band to identify nodata (unset/transparent) pixels, as `gdalwarp -dstalpha`.
+    #[arg(long)]
+    dstalpha: bool,
     /// The output data type (Byte, Int16, UInt16, Int32, UInt32, Float32, Float64...).
     #[arg(long)]
     ot: Option<String>,
@@ -148,6 +158,14 @@ pub fn run(a: Args) -> terrio::Result<()> {
         overview: terrio::ops::overview::OverviewSelection::parse(&a.overview)?,
         src_nodata: a.srcnodata.as_deref().map(Nodata::parse).transpose()?.unwrap_or_default(),
         dst_nodata: a.dstnodata.as_deref().map(Nodata::parse).transpose()?.unwrap_or_default(),
+        src_alpha: if a.nosrcalpha {
+            AlphaBand::None
+        } else if a.srcalpha {
+            AlphaBand::Last
+        } else {
+            AlphaBand::Auto
+        },
+        dst_alpha: if a.dstalpha { AlphaBand::Last } else { AlphaBand::Auto },
         output_type: a.ot.as_deref().map(parse_data_type).transpose()?,
         cutline: a.cutline.as_deref().map(|p| super::quiet(|| Cutline::open(p))).transpose()?,
         crop_to_cutline: a.crop_to_cutline,

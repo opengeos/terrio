@@ -226,7 +226,100 @@ pub struct LazyRaster {
     /// GDAL's external mask, the `.msk` sidecar of a local file without an internal mask: a TIFF
     /// whose first band is the per-dataset mask, with overviews of its own.
     sidecar_mask: Option<Box<LazyRaster>>,
+    /// GDAL's external overviews, the `.ovr` TIFF sidecar of a local non-TIFF raster (VRT, PNG,
+    /// JPEG, Imagine, AAIGrid, EHdr, JP2, etc.; GeoTIFF holds its `.ovr` inside `TiffRaster`).
+    sidecar_ovr: Option<Arc<ExternalOverviews>>,
     asset_policy: Option<crate::stac::AssetReadPolicy>,
+}
+
+/// External TIFF overview pyramid (`.ovr` sidecar) attached to a local non-TIFF [`LazyRaster`].
+/// Reference: GDAL 3.13.3 (`gcore/gdaldefaultoverviews.cpp`).
+struct ExternalOverviews {
+    /// The opened `.ovr` TIFF (`Inner::Tiff`). Its `sidecar_mask` holds `.ovr.msk` when attached
+    /// (only when the base raster has no `.msk` sidecar, matching GDAL 3.13.3).
+    reader: Mutex<LazyRaster>,
+    /// Whether `.ovr.msk` is still to be looked for once the base raster's `.msk` check finishes.
+    mask_pending: std::sync::atomic::AtomicBool,
+    /// Overview levels sorted largest first, matching [`TiffRaster::attach_ovr`]:
+    /// `(size, ovr_overview_index)` where `None` is IFD 0 of `.ovr` and `Some(k)` is overview `k`.
+    levels: Vec<((usize, usize), Option<usize>)>,
+    /// Indices into `levels` of the `.ovr`'s subsequent IFDs in their original file IFD order.
+    /// Exposed as the nested overviews of the level whose `ovr_overview_index` is `None` (IFD 0),
+    /// matching GDAL 3.13.3's `GDALDefaultOverviews::GetOverview(0)`.
+    first_level_overviews: Vec<usize>,
+    /// Whether the `.ovr` image at each level (parallel to `levels`) has an internal mask.
+    internal_masks: Vec<bool>,
+}
+
+impl ExternalOverviews {
+    fn from_tiff(reader: LazyRaster) -> Self {
+        struct LevelEntry {
+            size: (usize, usize),
+            ovr_index: Option<usize>,
+            ifd: usize,
+            has_mask: bool,
+        }
+        let Inner::Tiff(t) = &reader.inner else { unreachable!("open_ovr always returns Inner::Tiff") };
+        let mut entries: Vec<LevelEntry> = t
+            .levels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| LevelEntry {
+                size: (l.width, l.height),
+                ovr_index: i.checked_sub(1),
+                ifd: l.ifd,
+                has_mask: mask_for_image(&t.masks, l).is_some(),
+            })
+            .collect();
+        entries.sort_by_key(|e| std::cmp::Reverse(e.size));
+        let mut nested: Vec<(usize, usize)> = entries.iter().enumerate().filter_map(|(j, e)| e.ovr_index.map(|_| (e.ifd, j))).collect();
+        nested.sort_unstable();
+        let first_level_overviews = nested.into_iter().map(|(_, j)| j).collect();
+        let levels = entries.iter().map(|e| (e.size, e.ovr_index)).collect();
+        let internal_masks = entries.iter().map(|e| e.has_mask).collect();
+        Self {
+            reader: Mutex::new(reader),
+            mask_pending: std::sync::atomic::AtomicBool::new(true),
+            levels,
+            first_level_overviews,
+            internal_masks,
+        }
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, LazyRaster>> {
+        self.reader.lock().map_err(|_| Error::InvalidData("external overview reader lock poisoned".into()))
+    }
+
+    fn attach_ovr_mask(&self) -> Result<()> {
+        if !self.mask_pending.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let mut reader = self.lock()?;
+        let name = reader.file_list()?.into_iter().next().unwrap_or_default();
+        if !name.is_empty() {
+            reader.find_sidecar_mask(&name)?;
+        }
+        Ok(())
+    }
+
+    fn has_internal_mask(&self, overview: usize) -> bool {
+        self.internal_masks.get(overview).copied().unwrap_or(false)
+    }
+
+    fn level_has_own_mask(&self, overview: usize, base_sidecar_mask: Option<&LazyRaster>) -> bool {
+        let Some(&(size, idx)) = self.levels.get(overview) else { return false };
+        if let Some(m) = base_sidecar_mask {
+            return self.has_internal_mask(overview) || m.overviews().contains(&size);
+        }
+        let Ok(reader) = self.reader.lock() else { return false };
+        if let Some(m) = &reader.sidecar_mask {
+            return (m.width(), m.height()) == size || m.overviews().contains(&size);
+        }
+        match idx {
+            None => reader.has_mask(),
+            Some(k) => reader.level_has_own_mask(k),
+        }
+    }
 }
 
 impl std::fmt::Debug for LazyRaster {
@@ -307,6 +400,10 @@ pub(crate) trait WindowSource: Send + Sync {
     }
     /// The sizes `(width, height)` of the overviews, largest first.
     fn overviews(&self) -> Vec<(usize, usize)>;
+    /// Whether this source carries an external `.ovr` sidecar (through a shared wrapper).
+    fn has_sidecar_ovr(&self) -> bool {
+        false
+    }
     /// The rows strips of the full-resolution image are best made of (a multiple of), so that
     /// each block of the files the source reads is read once: by default, its block height.
     fn row_alignment(&mut self) -> Option<usize> {
@@ -315,6 +412,10 @@ pub(crate) trait WindowSource: Send + Sync {
     /// The block size `(width, height)` reads are best aligned to, when the format has one.
     fn block_size(&self) -> Option<(usize, usize)> {
         None
+    }
+    /// The block size `(width, height)` of a level (full resolution, or an overview).
+    fn level_block_size(&self, _overview: Option<usize>) -> Option<(usize, usize)> {
+        self.block_size()
     }
     /// A TIFF block's file offset and byte count, without reading its pixels.
     fn tiff_block_range(&mut self, _band: usize, _x: usize, _y: usize, _overview: Option<usize>) -> Result<Option<(u64, u64)>> {
@@ -491,8 +592,14 @@ impl WindowSource for SharedRaster {
     fn overviews(&self) -> Vec<(usize, usize)> {
         self.lock().map(|reader| reader.overviews()).unwrap_or_default()
     }
+    fn has_sidecar_ovr(&self) -> bool {
+        self.lock().is_ok_and(|reader| reader.has_sidecar_ovr())
+    }
     fn block_size(&self) -> Option<(usize, usize)> {
         self.block
+    }
+    fn level_block_size(&self, overview: Option<usize>) -> Option<(usize, usize)> {
+        self.lock().ok()?.level_block_size(overview)
     }
     fn has_mask(&self) -> bool {
         self.mask
@@ -587,14 +694,14 @@ impl LazyRaster {
         if let Inner::Memory(ds) = &self.inner {
             let inner = Inner::Memory(ds.clone());
             let sidecar_mask = self.sidecar_mask.as_mut().map(|m| Box::new(m.shared()));
-            return Self { inner, sidecar_mask, asset_policy: self.asset_policy.clone() };
+            return Self { inner, sidecar_mask, sidecar_ovr: self.sidecar_ovr.clone(), asset_policy: self.asset_policy.clone() };
         }
         if let Inner::Source(header, source) = &self.inner
             && let Some(source) = source.shared_clone()
         {
             let inner = Inner::Source(header.clone(), source);
             let sidecar_mask = self.sidecar_mask.as_mut().map(|m| Box::new(m.shared()));
-            return Self { inner, sidecar_mask, asset_policy: self.asset_policy.clone() };
+            return Self { inner, sidecar_mask, sidecar_ovr: self.sidecar_ovr.clone(), asset_policy: self.asset_policy.clone() };
         }
         let mut header = self.header();
         if let Inner::Tiff(t) = &self.inner {
@@ -650,6 +757,9 @@ impl LazyRaster {
                 None => source.input_paths()?,
             },
         };
+        if let Some(ovr) = &self.sidecar_ovr {
+            paths.extend(ovr.lock()?.input_paths()?);
+        }
         if let Some(mask) = &self.sidecar_mask {
             paths.extend(mask.input_paths()?);
         }
@@ -665,8 +775,18 @@ impl LazyRaster {
         let mut files = match &self.inner {
             Inner::Tiff(t) => t.files.clone(),
             Inner::Memory(_) => Vec::new(),
-            Inner::Source(..) => return self.input_paths(),
+            Inner::Source(_, source) => {
+                let _scope = self.enter_asset_read()?;
+                match source.streamed() {
+                    Some(source) => source.checked_inputs()?,
+                    None => source.input_paths()?,
+                }
+            }
         };
+        if let Some(ovr) = &self.sidecar_ovr {
+            let at = files.len().min(1);
+            files.splice(at..at, ovr.lock()?.file_list()?);
+        }
         // As GDAL lists them: the file, its `.ovr`, its `.msk`, then its `.aux.xml`. The `.msk`'s
         // own `.msk.ovr` follows the `.ovr`, as the mask of the `.ovr`'s images (GDAL 3.13.2).
         if let Some(mask) = &self.sidecar_mask {
@@ -700,11 +820,61 @@ impl LazyRaster {
         let mut r = Self::open_without_sidecars(path).map_err(|e| e.naming_local_file(path))?;
         // What it declares, from its header (a format read whole was checked when it was read).
         crate::declared::check_lazy(&r)?;
+        r.find_sidecar_ovr(path)?;
         r.find_sidecar_mask(path)?;
         if r.asset_policy.is_none() {
             r.asset_policy = policy;
         }
         Ok(r)
+    }
+
+    /// Attaches the external `.ovr` TIFF pyramid beside any local non-TIFF raster (VRT, PNG, JPEG,
+    /// Imagine, AAIGrid, EHdr, JP2, etc.), matching GDAL 3.13.3 (`GDALDefaultOverviews`).
+    ///
+    /// Costs at most one `stat` (`is_file`) check when no `.ovr` exists, and zero when sidecar
+    /// probing is disabled (`TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` /
+    /// `GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR`) or `GTiff` is not in the driver allow-list.
+    /// Tile-pyramid containers and directory stores (`GPKG`, `MBTiles`, `PMTiles`, `Zarr`,
+    /// `STACTA`) do not use `.ovr` sidecars, and `HFA` prefers its own internal overviews when
+    /// present; `VRT` and `JP2` let an explicit `.ovr` override implicit/native levels, as in
+    /// GDAL 3.13.3. Looking for `.ovr.msk` is deferred to [`LazyRaster::find_sidecar_mask`], after
+    /// checking whether the base raster has a `.msk` sidecar.
+    ///
+    /// Corrupt, unreadable, or band/type-mismatched `.ovr` files are ignored without failing the
+    /// open; resource-limit refusals (`TERRIO_MAX_DECLARED_BYTES`, `TERRIO_MAX_BANDS`,
+    /// `TiffReadLimits`) propagate as [`Error::ResourceLimit`], matching GeoTIFF `.tif.ovr` and
+    /// `.msk` sidecars.
+    pub(crate) fn find_sidecar_ovr(&mut self, path: &str) -> Result<()> {
+        if matches!(self.inner, Inner::Tiff(_)) || crate::config::sidecars_disabled() {
+            return Ok(());
+        }
+        let Location::Local(p) = Location::parse(path) else { return Ok(()) };
+        match self.driver() {
+            RasterDriver::GTiff
+            | RasterDriver::Cog
+            | RasterDriver::GPKG
+            | RasterDriver::MBTiles
+            | RasterDriver::PMTiles
+            | RasterDriver::Zarr
+            | RasterDriver::STACTA => return Ok(()),
+            // HFA prefers its internal overviews over an external `.ovr` (GDAL 3.13.3).
+            RasterDriver::HFA if !self.overviews().is_empty() => return Ok(()),
+            _ => {}
+        }
+        // A TIFF `.ovr` stores one sample type across all bands.
+        let data_type = self.data_type();
+        let bands = self.band_count();
+        if (1..=bands).any(|b| self.band_data_type(b) != data_type) {
+            return Ok(());
+        }
+        let ovr = ovr_path(&p);
+        if crate::formats::check_driver_allowed("GTiff", &ovr.to_string_lossy(), crate::formats::Kind::Raster).is_err() {
+            return Ok(());
+        }
+        if let Some(reader) = open_ovr(&ovr, (bands, data_type, self.is_complex()), TiffReadLimits::from_config)? {
+            self.sidecar_ovr = Some(Arc::new(ExternalOverviews::from_tiff(reader)));
+        }
+        Ok(())
     }
 
     /// Attaches the `.msk` sidecar of a local file (`dem.tif.msk`, as GDAL writes it when
@@ -714,11 +884,15 @@ impl LazyRaster {
     /// for it when the base has a `.msk` (GDAL 3.13.2, `GDALDefaultOverviews::HaveMaskFile`).
     pub(crate) fn find_sidecar_mask(&mut self, path: &str) -> Result<()> {
         self.find_base_sidecar_mask(path)?;
-        if self.sidecar_mask.is_none()
-            && let Inner::Tiff(t) = &mut self.inner
-            && t.ovr_mask_pending
-        {
-            t.attach_ovr_mask()?;
+        if self.sidecar_mask.is_none() {
+            if let Inner::Tiff(t) = &mut self.inner
+                && t.ovr_mask_pending
+            {
+                t.attach_ovr_mask()?;
+            }
+            if let Some(ovr) = &self.sidecar_ovr {
+                ovr.attach_ovr_mask()?;
+            }
         }
         Ok(())
     }
@@ -795,11 +969,13 @@ impl LazyRaster {
             None if is_local_vrt(path) => crate::ops::vrt::read_vrt(path).map(|ds| Self {
                 inner: Inner::Memory(Arc::new(ds)),
                 sidecar_mask: None,
+                sidecar_ovr: None,
                 asset_policy: crate::stac::AssetReadPolicy::current(),
             }),
             None => crate::open_raster(path).map(|ds| Self {
                 inner: Inner::Memory(Arc::new(ds)),
                 sidecar_mask: None,
+                sidecar_ovr: None,
                 asset_policy: crate::stac::AssetReadPolicy::current(),
             }),
         }
@@ -872,6 +1048,7 @@ impl LazyRaster {
         if let Location::Local(p) = &loc
             && t.tags.apply_sidecar_crs(p)
         {
+            t.levels[0].has_color_table = !t.tags.color_table.is_empty();
             t.files.push(format!("{path}.aux.xml"));
         }
         t.tags.warn_unreadable(path);
@@ -885,7 +1062,12 @@ impl LazyRaster {
             ovr.push(".ovr");
             t.attach_ovr(std::path::Path::new(&ovr), !defer_ovr_mask)?;
         }
-        Ok(Some(Self { inner: Inner::Tiff(Box::new(t)), sidecar_mask: None, asset_policy: crate::stac::AssetReadPolicy::current() }))
+        Ok(Some(Self {
+            inner: Inner::Tiff(Box::new(t)),
+            sidecar_mask: None,
+            sidecar_ovr: None,
+            asset_policy: crate::stac::AssetReadPolicy::current(),
+        }))
     }
 
     /// Opens a GeoTIFF held in memory, reading only its headers now. Returns `None` when the bytes
@@ -929,7 +1111,12 @@ impl LazyRaster {
         crate::formats::check_driver_allowed("GTiff", "a GeoTIFF in memory", crate::formats::Kind::Raster)?;
         let t = TiffRaster::new::<true>(source, None, limits)?;
         t.tags.warn_unreadable("a GeoTIFF in memory");
-        Ok(Some(Self { inner: Inner::Tiff(Box::new(t)), sidecar_mask: None, asset_policy: crate::stac::AssetReadPolicy::current() }))
+        Ok(Some(Self {
+            inner: Inner::Tiff(Box::new(t)),
+            sidecar_mask: None,
+            sidecar_ovr: None,
+            asset_policy: crate::stac::AssetReadPolicy::current(),
+        }))
     }
 
     /// Opens a remote GeoTIFF whose bytes the caller fetches (see [`crate::sparse`]), reading
@@ -1000,7 +1187,12 @@ impl LazyRaster {
         source.seek(SeekFrom::Start(0))?;
         let t = TiffRaster::new::<ENGINE>(source, None, limits)?;
         t.tags.warn_unreadable("a remote GeoTIFF");
-        Ok(Some(Self { inner: Inner::Tiff(Box::new(t)), sidecar_mask: None, asset_policy: crate::stac::AssetReadPolicy::current() }))
+        Ok(Some(Self {
+            inner: Inner::Tiff(Box::new(t)),
+            sidecar_mask: None,
+            sidecar_ovr: None,
+            asset_policy: crate::stac::AssetReadPolicy::current(),
+        }))
     }
 
     /// Opens an archive of image tiles (PMTiles or MBTiles) for reading by window, zoom levels
@@ -1054,13 +1246,32 @@ impl LazyRaster {
         }
     }
 
-    /// The color table of the first band (see [`RasterDataset::color_table`]); empty for
-    /// GeoTIFFs, whose color map `terrio.rio` reads from the file's tags.
+    /// The color table of the first band (see [`RasterDataset::color_table`]): the same entries
+    /// as [`LazyRaster::header`]'s `color_table`.
     pub fn color_table(&self) -> &[[u8; 4]] {
         match &self.inner {
             Inner::Memory(ds) | Inner::Source(ds, _) => &ds.color_table,
-            Inner::Tiff(_) => &[],
+            Inner::Tiff(t) => &t.tags.color_table,
         }
+    }
+
+    /// Category names of a one-based band, indexed from 0 (see
+    /// [`RasterDataset::band_categories`]).
+    pub fn band_categories(&self, band: usize) -> &[String] {
+        let count = if self.is_complex() { self.band_count() / 2 } else { self.band_count() };
+        if band == 0 || band > count {
+            return &[];
+        }
+        self.band_metadata().get(band - 1).map_or(&[], |b| b.categories.as_slice())
+    }
+
+    /// The raster attribute table of a one-based band (see [`RasterDataset::band_rat`]).
+    pub fn band_rat(&self, band: usize) -> Option<&crate::RasterAttributeTable> {
+        let count = if self.is_complex() { self.band_count() / 2 } else { self.band_count() };
+        if band == 0 || band > count {
+            return None;
+        }
+        self.band_metadata().get(band - 1)?.rat.as_ref()
     }
 
     /// The RPCs of a GeoTIFF, as GDAL reads them: its `RPCCoefficientTag`, else (for a local
@@ -1138,6 +1349,11 @@ impl LazyRaster {
 
     /// Exact integer nodata from native TIFF tags. PAM overrides remain f64 metadata.
     pub(crate) fn band_integer_nodata(&self, band: usize, overview: Option<usize>) -> Option<i128> {
+        if let (Some(ovr), Some(i)) = (&self.sidecar_ovr, overview)
+            && let Some(&(_, idx)) = ovr.levels.get(i)
+        {
+            return ovr.reader.lock().ok()?.band_integer_nodata(band, idx);
+        }
         let Inner::Tiff(tiff) = &self.inner else { return None };
         let tags = tiff.tags_at_level(overview.map_or(0, |i| i + 1));
         if tags.band_nodata.iter().any(|(b, _)| *b == band) { None } else { tags.integer_nodata }
@@ -1173,6 +1389,9 @@ impl LazyRaster {
     /// The bits of a sample of a level (full resolution, or an overview) as stored: an external
     /// or internal overview's own BitsPerSample, rather than the base image's width.
     pub fn level_sample_bits(&self, overview: Option<usize>) -> Option<u16> {
+        if let (Some(ovr), Some(i)) = (&self.sidecar_ovr, overview) {
+            return ovr.levels.get(i).and_then(|&(_, idx)| ovr.reader.lock().ok()?.level_sample_bits(idx));
+        }
         match &self.inner {
             Inner::Tiff(t) => t.levels.get(overview.map_or(0, |i| i + 1)).map(|l| l.bits),
             Inner::Source(_, source) => source.level_sample_bits(overview),
@@ -1183,6 +1402,12 @@ impl LazyRaster {
     /// Native TIFF overview identity, including equal-sized levels (GDAL 3.13.3).
     /// Returns whether its IFD belongs to the external overview file and its original index.
     pub fn tiff_overview_ifd(&self, overview: usize) -> Option<(bool, usize)> {
+        if let Some(ovr) = &self.sidecar_ovr {
+            return ovr.levels.get(overview).and_then(|&(_, idx)| match idx {
+                None => Some((true, 0)),
+                Some(k) => ovr.reader.lock().ok()?.tiff_overview_ifd(k).map(|(_, ifd)| (true, ifd)),
+            });
+        }
         match &self.inner {
             Inner::Tiff(t) => t.levels.get(overview.checked_add(1)?).map(|level| (level.external.is_some(), level.ifd)),
             Inner::Source(_, source) => source.tiff_overview_ifd(overview),
@@ -1393,11 +1618,19 @@ impl LazyRaster {
     /// Returns an empty list when the retained asset-read policy refuses access.
     pub fn overviews(&self) -> Vec<(usize, usize)> {
         let Ok(_scope) = self.enter_asset_read() else { return Vec::new() };
+        if let Some(ovr) = &self.sidecar_ovr {
+            return ovr.levels.iter().map(|&(size, _)| size).collect();
+        }
         match &self.inner {
             Inner::Tiff(t) => t.levels[1..].iter().map(|l| (l.width, l.height)).collect(),
             Inner::Memory(_) => Vec::new(),
             Inner::Source(_, s) => s.overviews(),
         }
+    }
+
+    /// Whether a non-TIFF raster has an external `.ovr` sidecar attached.
+    pub(crate) fn has_sidecar_ovr(&self) -> bool {
+        self.sidecar_ovr.is_some() || matches!(&self.inner, Inner::Source(_, s) if s.has_sidecar_ovr())
     }
 
     /// The tile (or strip) size `(width, height)` of the full-resolution image, when it is read on
@@ -1520,6 +1753,12 @@ impl LazyRaster {
         let _scope = self.enter_asset_read()?;
         if band == 0 || band > self.band_count() {
             return Ok(None);
+        }
+        if let (Some(ovr), Some(i)) = (&self.sidecar_ovr, overview) {
+            return match ovr.levels.get(i).copied() {
+                Some((_, idx)) => ovr.lock()?.tiff_block_range(band, x, y, idx),
+                None => Ok(None),
+            };
         }
         match &mut self.inner {
             Inner::Tiff(t) => match overview.map_or(Some(0), |i| i.checked_add(1)) {
@@ -1796,6 +2035,10 @@ impl LazyRaster {
             window.check(lw, lh)?;
         }
         let bands = read_bands(&options.bands, self.band_count())?;
+        if let (Some(ovr), Some(i)) = (&self.sidecar_ovr, options.overview) {
+            let idx = ovr.levels[i].1;
+            return ovr.lock()?.prefetch_windows(windows, &WindowOptions { bands, overview: idx });
+        }
         match &mut self.inner {
             Inner::Tiff(t) => t.prefetch_windows(options.overview.map_or(0, |i| i + 1), windows, &bands),
             _ => Ok(()),
@@ -1845,6 +2088,23 @@ impl LazyRaster {
 
     pub(crate) fn prefetch_own_level_mask_windows(&mut self, windows: &[Window], overview: usize) -> Result<()> {
         let _scope = self.enter_asset_read()?;
+        if let Some(ovr) = &self.sidecar_ovr
+            && let Some(&(size, idx)) = ovr.levels.get(overview)
+        {
+            if !ovr.has_internal_mask(overview)
+                && let Some(m) = self.sidecar_mask.as_mut()
+            {
+                return match m.overviews().iter().position(|s| *s == size) {
+                    Some(i) => m.prefetch_windows(windows, &WindowOptions { bands: vec![1], overview: Some(i) }),
+                    None => Ok(()),
+                };
+            }
+            let mut reader = ovr.lock()?;
+            return match idx {
+                None => reader.prefetch_mask_windows(windows, None),
+                Some(k) => reader.prefetch_own_level_mask_windows(windows, k),
+            };
+        }
         if let Inner::Tiff(t) = &self.inner
             && t.levels.get(overview + 1).is_some_and(|l| l.external.is_some())
             && !ovr_has_internal_mask(t, overview + 1)
@@ -1892,24 +2152,29 @@ impl LazyRaster {
         crate::dataset::fallible::check_raster_buffer("a window", window.width, window.height, bands.len(), self.data_type())?;
         let band_nodata = self.level_band_nodata(&bands, options.overview);
         let gt = self.level_geo_transform(options.overview)?;
-        let data = match &mut self.inner {
-            Inner::Tiff(t) => t.read(options.overview.map_or(0, |i| i + 1), window, &bands)?,
-            Inner::Memory(ds) => {
-                let r = &ds.raster;
-                if r.cols.checked_mul(r.rows).and_then(|n| n.checked_mul(r.bands)) != Some(r.data.len()) {
-                    return Err(Error::InvalidData(format!(
-                        "the raster holds {} values for {} band(s) of {} x {} pixels",
-                        r.data.len(),
-                        r.bands,
-                        r.cols,
-                        r.rows
-                    )));
+        let data = if let (Some(ovr), Some(i)) = (&self.sidecar_ovr, options.overview) {
+            let idx = ovr.levels[i].1;
+            ovr.lock()?.read_geotiff_samples(window, &WindowOptions { bands: bands.clone(), overview: idx })?
+        } else {
+            match &mut self.inner {
+                Inner::Tiff(t) => t.read(options.overview.map_or(0, |i| i + 1), window, &bands)?,
+                Inner::Memory(ds) => {
+                    let r = &ds.raster;
+                    if r.cols.checked_mul(r.rows).and_then(|n| n.checked_mul(r.bands)) != Some(r.data.len()) {
+                        return Err(Error::InvalidData(format!(
+                            "the raster holds {} values for {} band(s) of {} x {} pixels",
+                            r.data.len(),
+                            r.bands,
+                            r.cols,
+                            r.rows
+                        )));
+                    }
+                    cut(r, window, &bands)
                 }
-                cut(r, window, &bands)
-            }
-            Inner::Source(_, s) => {
-                let level = options.overview.map_or(0, |i| i + 1);
-                if resampling { s.read_for_resampling(level, window, &bands)? } else { s.read(level, window, &bands)? }
+                Inner::Source(_, s) => {
+                    let level = options.overview.map_or(0, |i| i + 1);
+                    if resampling { s.read_for_resampling(level, window, &bands)? } else { s.read(level, window, &bands)? }
+                }
             }
         };
         let (x, y) = (window.x as f64, window.y as f64);
@@ -1961,6 +2226,15 @@ impl LazyRaster {
     /// The nodata values of some bands (numbered from 1) at full resolution or of an overview,
     /// whose own tags a GeoTIFF's overview may carry.
     pub fn level_band_nodata(&self, bands: &[usize], overview: Option<usize>) -> Vec<Option<f64>> {
+        if let (Some(ovr), Some(i)) = (&self.sidecar_ovr, overview)
+            && let Some(&(_, idx)) = ovr.levels.get(i)
+            && let Ok(reader) = ovr.reader.lock()
+        {
+            return match &self.inner {
+                Inner::Memory(base) | Inner::Source(base, _) => reader.level_band_nodata_inheriting(bands, idx, base),
+                Inner::Tiff(_) => reader.level_band_nodata(bands, idx),
+            };
+        }
         if let Inner::Tiff(t) = &self.inner {
             let tags = t.tags_at_level(overview.map_or(0, |i| i + 1));
             bands.iter().map(|b| tags.band_nodata.iter().find(|(i, _)| i == b).map(|(_, v)| *v).or(tags.nodata)).collect()
@@ -2097,16 +2371,23 @@ impl LazyRaster {
     /// The tile (or strip) size `(width, height)` of the full-resolution image or of an overview,
     /// when the format reads by blocks.
     pub(crate) fn level_block_size(&self, overview: Option<usize>) -> Option<(usize, usize)> {
+        if let (Some(ovr), Some(i)) = (&self.sidecar_ovr, overview) {
+            let idx = ovr.levels.get(i)?.1;
+            return ovr.reader.lock().ok()?.level_block_size(idx);
+        }
         match &self.inner {
             Inner::Tiff(t) => t.levels.get(overview.map_or(0, |i| i + 1)).map(|l| l.block),
             Inner::Memory(_) => None,
-            Inner::Source(_, s) => s.block_size(),
+            Inner::Source(_, s) => s.level_block_size(overview),
         }
     }
 
     /// Whether available image metadata identifies a palette, without discovering overview
     /// sources. Inspecting virtual overviews here could open a disjoint mosaic tile.
     pub(crate) fn has_color_table_metadata(&self) -> bool {
+        if self.sidecar_ovr.as_ref().is_some_and(|ovr| ovr.reader.lock().is_ok_and(|r| r.has_color_table_metadata())) {
+            return true;
+        }
         match &self.inner {
             Inner::Tiff(t) => t.levels.iter().any(|level| level.has_color_table),
             Inner::Memory(ds) => !ds.color_table.is_empty(),
@@ -2116,6 +2397,9 @@ impl LazyRaster {
 
     /// Whether the first band of the selected level has its own palette.
     pub(crate) fn level_has_color_table(&self, level: Option<usize>) -> bool {
+        if let (Some(ovr), Some(i)) = (&self.sidecar_ovr, level) {
+            return ovr.levels.get(i).is_some_and(|&(_, idx)| ovr.reader.lock().is_ok_and(|r| r.level_has_color_table(idx)));
+        }
         match (&self.inner, level) {
             (Inner::Tiff(t), None) => !t.tags.color_table.is_empty(),
             (Inner::Tiff(t), Some(i)) => t.levels.get(i + 1).is_some_and(|l| l.has_color_table),
@@ -2128,6 +2412,10 @@ impl LazyRaster {
     /// Color entries for the selected level. Overview TIFF tables are loaded on demand.
     pub(crate) fn level_color_table(&mut self, level: Option<usize>) -> Result<Arc<[[u8; 4]]>> {
         let _scope = self.enter_asset_read()?;
+        if let (Some(ovr), Some(i)) = (&self.sidecar_ovr, level) {
+            let Some(&(_, idx)) = ovr.levels.get(i) else { return Ok(Arc::from([])) };
+            return ovr.lock()?.level_color_table(idx);
+        }
         match (&mut self.inner, level) {
             (Inner::Tiff(t), None) => Ok(Arc::from(t.tags.color_table.as_slice())),
             (Inner::Tiff(t), Some(i)) => t.overview_color_table(i + 1),
@@ -2155,6 +2443,10 @@ impl LazyRaster {
             return Err(Error::InvalidArgument(format!("row {r} is outside the {lw}x{lh} image")));
         }
         let bands = read_bands(&options.bands, self.band_count())?;
+        if let (Some(ovr), Some(i)) = (&self.sidecar_ovr, options.overview) {
+            let idx = ovr.levels[i].1;
+            return ovr.lock()?.read_sampled(cols, rows, &WindowOptions { bands, overview: idx });
+        }
         match &mut self.inner {
             Inner::Source(_, s) => s.read_sampled(options.overview.map_or(0, |i| i + 1), cols, rows, &bands),
             Inner::Tiff(t) => t.read_sampled(options.overview.map_or(0, |i| i + 1), cols, rows, &bands),
@@ -2243,7 +2535,18 @@ impl LazyRaster {
         let (lw, lh) = self.level_size(overview)?;
         window.check(lw, lh)?;
         // An external overview is its own TIFF dataset. GDAL does not inherit
-        // the base TIFF's mask when that dataset has no mask of its own.
+        // the base raster's mask when that dataset has no mask of its own.
+        if let (Some(ovr), Some(i)) = (&self.sidecar_ovr, overview) {
+            let (size, idx) = ovr.levels[i];
+            if let Some(m) = self.sidecar_mask.as_mut() {
+                if ovr.has_internal_mask(i) {
+                    return ovr.lock()?.read_level_mask(window, idx);
+                }
+                let Some(j) = m.overviews().iter().position(|s| *s == size) else { return Ok(None) };
+                return m.read_window(window, &WindowOptions { bands: vec![1], overview: Some(j) }).map(|ds| Some(sidecar_mask_values(ds)));
+            }
+            return ovr.lock()?.read_mask(window, idx);
+        }
         if let Inner::Tiff(t) = &mut self.inner
             && t.levels[overview.map_or(0, |i| i + 1)].external.is_some()
         {
@@ -2289,6 +2592,17 @@ impl LazyRaster {
         let Some(i) = overview else { return self.read_mask(window, None) };
         let (lw, lh) = self.level_size(overview)?;
         window.check(lw, lh)?;
+        if let Some(ovr) = &self.sidecar_ovr {
+            let (size, idx) = ovr.levels[i];
+            if let Some(m) = self.sidecar_mask.as_mut() {
+                if ovr.has_internal_mask(i) {
+                    return ovr.lock()?.read_level_mask(window, idx);
+                }
+                let Some(j) = m.overviews().iter().position(|s| *s == size) else { return Ok(None) };
+                return m.read_window(window, &WindowOptions { bands: vec![1], overview: Some(j) }).map(|ds| Some(sidecar_mask_values(ds)));
+            }
+            return ovr.lock()?.read_level_mask(window, idx);
+        }
         if let Inner::Tiff(t) = &mut self.inner
             && t.levels[i + 1].external.is_some()
         {
@@ -2317,6 +2631,9 @@ impl LazyRaster {
     /// [`LazyRaster::read_level_mask`] reads, rather than none.
     pub fn level_has_own_mask(&self, overview: usize) -> bool {
         let Some(&size) = self.overviews().get(overview) else { return false };
+        if let Some(ovr) = &self.sidecar_ovr {
+            return ovr.level_has_own_mask(overview, self.sidecar_mask.as_deref());
+        }
         if let Inner::Source(_, source) = &self.inner
             && !source.level_keeps_mask_flags(overview + 1)
         {
@@ -2348,6 +2665,9 @@ impl LazyRaster {
     /// it has no mask of its own (an internal overview), rather than its own (an external
     /// overview, a dataset of its own).
     pub(crate) fn level_keeps_mask_flags(&self, overview: usize) -> bool {
+        if self.sidecar_ovr.is_some() {
+            return false;
+        }
         match &self.inner {
             Inner::Tiff(t) => !t.levels.get(overview + 1).is_some_and(|l| l.external.is_some()),
             Inner::Source(_, s) => s.level_keeps_mask_flags(overview + 1),
@@ -2362,6 +2682,9 @@ impl LazyRaster {
     /// `GDALDefaultOverviews::GetOverview` in GDAL 3.13.3); other overviews have none.
     pub(crate) fn level_overviews(&self, overview: Option<usize>) -> Vec<usize> {
         let Some(i) = overview else { return (0..self.overviews().len()).collect() };
+        if let Some(ovr) = &self.sidecar_ovr {
+            return if ovr.levels.get(i).is_some_and(|(_, idx)| idx.is_none()) { ovr.first_level_overviews.clone() } else { Vec::new() };
+        }
         match &self.inner {
             Inner::Tiff(t) if t.levels.get(i + 1).is_some_and(|l| l.external == Some(0)) => {
                 let mut own: Vec<(usize, usize)> =
@@ -2382,6 +2705,9 @@ impl LazyRaster {
         if let Some(m) = &self.sidecar_mask {
             return m.overviews();
         }
+        if self.sidecar_ovr.is_some() {
+            return Vec::new();
+        }
         match &self.inner {
             Inner::Tiff(t) => (0..t.levels.len() - 1)
                 .filter(|&i| t.levels[i + 1].external.is_none() && self.has_overview_mask(i))
@@ -2396,6 +2722,9 @@ impl LazyRaster {
     pub(crate) fn mask_band_nested_overviews(&self, overview: usize) -> Vec<usize> {
         if let Some(m) = &self.sidecar_mask {
             return m.level_overviews(Some(overview));
+        }
+        if self.sidecar_ovr.is_some() {
+            return Vec::new();
         }
         match &self.inner {
             Inner::Source(_, source) => source.mask_band_nested_overviews(overview),
@@ -2447,11 +2776,21 @@ impl LazyRaster {
     /// A candidate overview's `RESAMPLING`, used by GDAL 3.13.3's best-overview selection.
     pub(crate) fn level_resampling(&mut self, overview: usize) -> Option<String> {
         let _scope = self.enter_asset_read().ok()?;
+        if let Some(ovr) = &self.sidecar_ovr {
+            let idx = ovr.levels.get(overview)?.1;
+            return ovr.reader.lock().ok()?.tiff_level_resampling(idx);
+        }
         if let Inner::Source(_, source) = &mut self.inner {
             return source.level_resampling(overview);
         }
+        self.tiff_level_resampling(Some(overview))
+    }
+
+    /// A TIFF level's `RESAMPLING` item (`None` for IFD 0, `Some(k)` for overview `k`).
+    fn tiff_level_resampling(&mut self, overview: Option<usize>) -> Option<String> {
         let Inner::Tiff(t) = &mut self.inner else { return None };
-        let level = t.levels.get(overview + 1)?;
+        let index = overview.map_or(0, |k| k + 1);
+        let level = t.levels.get(index)?;
         if let Some(value) = &level.resampling {
             return value.clone();
         }
@@ -2473,7 +2812,7 @@ impl LazyRaster {
             };
             overview_resampling_metadata(&mut t.decoder).ok()
         })()?;
-        t.levels[overview + 1].resampling = Some(value.clone());
+        t.levels[index].resampling = Some(value.clone());
         value
     }
 
@@ -2496,7 +2835,12 @@ impl LazyRaster {
 
     /// A raster read by window by `source`, described by `header` (a dataset without pixels).
     pub(crate) fn from_source(header: RasterDataset, source: Box<dyn WindowSource>) -> Self {
-        Self { inner: Inner::Source(Arc::new(header), source), sidecar_mask: None, asset_policy: crate::stac::AssetReadPolicy::current() }
+        Self {
+            inner: Inner::Source(Arc::new(header), source),
+            sidecar_mask: None,
+            sidecar_ovr: None,
+            asset_policy: crate::stac::AssetReadPolicy::current(),
+        }
     }
 
     /// Wraps an archive of image tiles (PMTiles, MBTiles), its zoom levels as overviews.
@@ -2509,7 +2853,12 @@ impl LazyRaster {
 impl From<RasterDataset> for LazyRaster {
     /// Wraps a raster in memory, so that it is read by window like a lazy one.
     fn from(ds: RasterDataset) -> Self {
-        Self { inner: Inner::Memory(Arc::new(ds)), sidecar_mask: None, asset_policy: crate::stac::AssetReadPolicy::current() }
+        Self {
+            inner: Inner::Memory(Arc::new(ds)),
+            sidecar_mask: None,
+            sidecar_ovr: None,
+            asset_policy: crate::stac::AssetReadPolicy::current(),
+        }
     }
 }
 
@@ -3004,12 +3353,25 @@ pub(crate) fn ovr_path(file: &std::path::Path) -> std::path::PathBuf {
     path.into()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Count of `.ovr` sidecar existence checks performed on the current thread, for tests.
+    static OVR_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Opens a matching TIFF overview sidecar without looking for another pyramid beside it.
+///
+/// Missing, unreadable, corrupt, or band/type-mismatched `.ovr` files return `Ok(None)`.
+/// Security and resource-limit refusals ([`Error::is_resource_refusal`], including
+/// `TERRIO_MAX_DECLARED_BYTES`, `TERRIO_MAX_BANDS`, and `TiffReadLimits`) are propagated rather
+/// than silently discarded, matching GeoTIFF `.tif.ovr` and `.msk` sidecar policy.
 pub(crate) fn open_ovr(
     path: &std::path::Path,
     samples: (usize, DataType, bool),
     limits: impl FnOnce() -> Result<TiffReadLimits>,
 ) -> Result<Option<LazyRaster>> {
+    #[cfg(test)]
+    OVR_PROBES.with(|c| c.set(c.get() + 1));
     if !path.is_file() {
         return Ok(None);
     }
@@ -3030,7 +3392,12 @@ pub(crate) fn open_ovr(
     if ovr.tags.apply_sidecar_crs(path) {
         ovr.files.push(format!("{}.aux.xml", path.display()));
     }
-    Ok(Some(LazyRaster { inner: Inner::Tiff(Box::new(ovr)), sidecar_mask: None, asset_policy: crate::stac::AssetReadPolicy::current() }))
+    Ok(Some(LazyRaster {
+        inner: Inner::Tiff(Box::new(ovr)),
+        sidecar_mask: None,
+        sidecar_ovr: None,
+        asset_policy: crate::stac::AssetReadPolicy::current(),
+    }))
 }
 
 impl TiffRaster {
@@ -3191,7 +3558,7 @@ impl TiffRaster {
     /// Attaches an `.ovr` sidecar's images as the overviews, and looks for its `.ovr.msk` with
     /// `probe_mask` (else [`TiffRaster::attach_ovr_mask`] does).
     fn attach_ovr(&mut self, path: &std::path::Path, probe_mask: bool) -> Result<()> {
-        if self.levels.len() > 1 || !path.is_file() {
+        if self.levels.len() > 1 {
             return Ok(());
         }
         let Some(view) = open_ovr(path, (self.bands, self.data_type, self.complex), || Ok(self.limits))? else { return Ok(()) };
@@ -3235,7 +3602,12 @@ impl TiffRaster {
         self.ovr_mask_pending = false;
         let Some(ovr) = self.ovr.take() else { return Ok(()) };
         let name = ovr.files.first().cloned().unwrap_or_default();
-        let mut view = LazyRaster { inner: Inner::Tiff(ovr), sidecar_mask: None, asset_policy: crate::stac::AssetReadPolicy::current() };
+        let mut view = LazyRaster {
+            inner: Inner::Tiff(ovr),
+            sidecar_mask: None,
+            sidecar_ovr: None,
+            asset_policy: crate::stac::AssetReadPolicy::current(),
+        };
         let found = view.find_sidecar_mask(&name);
         let mask = view.sidecar_mask.take();
         let Inner::Tiff(ovr) = view.inner else { unreachable!() };
@@ -6675,5 +7047,59 @@ mod tests {
         let r = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
         assert_eq!(r.data_type(), DataType::U64);
         assert_eq!(r.band_metadata_item(1, "NBITS", "IMAGE_STRUCTURE"), None);
+    }
+
+    /// Issue #1377: opening any local raster without a `.ovr` sidecar costs at most one extra file
+    /// check (`is_file`), and zero when sidecars are disabled or `GTiff` is not allowed. Opening a
+    /// VRT without `.ovr` does not eagerly open its source files either.
+    #[test]
+    fn open_without_ovr_probes_at_most_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = wbraster::RasterConfig { cols: 8, rows: 6, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let mut ds = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::U8(vec![5; 48])).unwrap(), false);
+        ds.set_geo_transform([0.0, 1.0, 0.0, 6.0, 0.0, -1.0]);
+
+        let tif = dir.path().join("a.tif");
+        let png = dir.path().join("a.png");
+        let jpg = dir.path().join("a.jpg");
+        let asc = dir.path().join("a.asc");
+        let vrt = dir.path().join("a.vrt");
+        for p in [&tif, &png, &jpg, &asc] {
+            crate::write_raster_dataset(&ds, p.to_str().unwrap(), &Default::default()).unwrap();
+        }
+        // VRT pointing to a missing source: proves `LazyRaster::open` stays lazy and does not open
+        // VRT sources while checking for `a.vrt.ovr`.
+        std::fs::write(
+            &vrt,
+            r#"<VRTDataset rasterXSize="8" rasterYSize="6"><GeoTransform>0,1,0,6,0,-1</GeoTransform><VRTRasterBand dataType="Byte" band="1"><SimpleSource><SourceFilename relativeToVRT="1">missing.tif</SourceFilename><SourceBand>1</SourceBand><SrcRect xOff="0" yOff="0" xSize="8" ySize="6"/><DstRect xOff="0" yOff="0" xSize="8" ySize="6"/></SimpleSource></VRTRasterBand></VRTDataset>"#,
+        )
+        .unwrap();
+
+        let count_open = |p: &std::path::Path| -> usize {
+            OVR_PROBES.with(|c| c.set(0));
+            let r = LazyRaster::open(p.to_str().unwrap()).unwrap();
+            let probes = OVR_PROBES.with(std::cell::Cell::get);
+            if p != vrt {
+                assert!(r.overviews().is_empty());
+            }
+            probes
+        };
+        for p in [&tif, &png, &jpg, &asc, &vrt] {
+            assert_eq!(count_open(p), 1, "{} without .ovr should probe at most once", p.display());
+        }
+        // Under EMPTY_DIR or an allow-list without GTiff, zero `.ovr` probes occur.
+        for (key, val) in [
+            ("TERRIO_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR"),
+            ("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR"),
+            ("TERRIO_ALLOWED_DRIVERS", "PNG"),
+        ] {
+            crate::config::push_scope(std::collections::HashMap::from([(key.to_string(), Some(val.to_string()))]));
+            OVR_PROBES.with(|c| c.set(0));
+            let r = LazyRaster::open(png.to_str().unwrap()).unwrap();
+            let probes = OVR_PROBES.with(std::cell::Cell::get);
+            crate::config::pop_scope();
+            assert!(r.overviews().is_empty());
+            assert_eq!(probes, 0, "{key}={val} should not probe .ovr");
+        }
     }
 }

@@ -12,13 +12,13 @@
 
 use crate::usage::commands;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{BufRead, Read, Write};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -62,11 +62,32 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
 
-/// The most tool calls of one batch that run at once.
-const BATCH_CONCURRENCY: usize = 8;
+/// The most tool calls the server runs at once, across both individual calls and batches.
+const MAX_CONCURRENT_CALLS: usize = 8;
+
+/// The largest JSON-RPC message line accepted from standard input (16 MiB).
+const MAX_MESSAGE_BYTES: usize = 16 << 20;
 
 /// A tool call to run: its request id, tool name and command-line arguments.
 type ToolCall = (Value, String, Vec<OsString>);
+
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+struct QueueState {
+    jobs: VecDeque<Job>,
+    closed: bool,
+}
+
+struct WorkQueue {
+    state: Mutex<QueueState>,
+    ready: Condvar,
+}
+
+impl WorkQueue {
+    fn new() -> Self {
+        Self { state: Mutex::new(QueueState { jobs: VecDeque::new(), closed: false }), ready: Condvar::new() }
+    }
+}
 
 /// The server.
 pub struct Server {
@@ -76,6 +97,8 @@ pub struct Server {
     send: Sender<String>,
     /// The tool calls running, by request id (as JSON), with the flag that cancels each.
     running: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    /// Shared queue and bounded worker pool for all tool calls (single and batched).
+    queue: Arc<WorkQueue>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -83,16 +106,54 @@ impl Server {
     /// A server whose tools run `terrio` (the program and any arguments before the command), and
     /// send their replies to `send`.
     pub fn new(terrio: Vec<OsString>, send: Sender<String>) -> Self {
-        Self { terrio: Arc::new(terrio), send, running: Arc::default(), workers: Vec::new() }
+        Self { terrio: Arc::new(terrio), send, running: Arc::default(), queue: Arc::new(WorkQueue::new()), workers: Vec::new() }
     }
 
-    /// Kills the commands still running and waits for their threads: the client has gone.
+    /// Kills the commands still running, discards unstarted queued work, and joins the pool: the
+    /// client has gone.
     pub fn shutdown(mut self) {
         for cancel in self.running.lock().unwrap().values() {
             cancel.store(true, Ordering::Relaxed);
         }
+        {
+            let mut state = self.queue.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.closed = true;
+            state.jobs.clear();
+            self.queue.ready.notify_all();
+        }
         for w in self.workers.drain(..) {
             let _ = w.join();
+        }
+    }
+
+    /// Enqueues a tool job on the server-wide bounded worker pool, starting workers lazily up to
+    /// [`MAX_CONCURRENT_CALLS`].
+    fn enqueue(&mut self, job: Job) {
+        {
+            let mut state = self.queue.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.jobs.push_back(job);
+            self.queue.ready.notify_one();
+        }
+        if self.workers.len() < MAX_CONCURRENT_CALLS {
+            let queue = self.queue.clone();
+            self.workers.push(std::thread::spawn(move || {
+                loop {
+                    let job = {
+                        let mut state = queue.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        loop {
+                            if let Some(job) = state.jobs.pop_front() {
+                                break Some(job);
+                            }
+                            if state.closed {
+                                break None;
+                            }
+                            state = queue.ready.wait(state).unwrap_or_else(PoisonError::into_inner);
+                        }
+                    };
+                    let Some(job) = job else { break };
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                }
+            }));
         }
     }
 
@@ -182,55 +243,43 @@ impl Server {
         })
     }
 
-    /// Runs a tool call on a thread of its own, which sends its reply unless it was cancelled.
+    /// Runs a tool call on the server-wide worker pool, sending its reply unless cancelled.
     fn spawn(&mut self, id: Value, name: String, args: Vec<OsString>) {
         let run = self.start((id, name, args));
         let send = self.send.clone();
-        self.workers.retain(|w| !w.is_finished());
-        self.workers.push(std::thread::spawn(move || {
+        self.enqueue(Box::new(move || {
             if let Some(reply) = run() {
                 let _ = send.send(reply.to_string());
             }
         }));
     }
 
-    /// Runs a batch's tool calls, cancellable as single calls are, at most
-    /// [`BATCH_CONCURRENCY`] at a time (a batch is one message, however many commands it
-    /// starts): that many workers take the next call as each finishes one. Then sends their
-    /// replies with the batch's other `replies` in one array, as JSON-RPC answers a batch, so
-    /// those wait for the calls. A cancelled call gets no reply (one cancelled while queued is
-    /// never started); a batch left without any gets none. The calls are registered once the
-    /// whole batch is read, so a cancel inside the same batch finds nothing. A call whose id
-    /// repeats an earlier one of the batch, or that of a call still running, is refused
-    /// (JSON-RPC requires distinct ids).
-    fn spawn_batch(&mut self, mut replies: Vec<Value>, calls: Vec<ToolCall>) {
+    /// Runs a batch's tool calls on the shared server-wide worker pool (capped at
+    /// [`MAX_CONCURRENT_CALLS`] across all single calls and batches), cancellable as single calls
+    /// are. Sends their replies with the batch's other `replies` in one array once every call in
+    /// the batch finishes. A cancelled call gets no reply (one cancelled while queued is never
+    /// started); a batch left without any gets none.
+    fn spawn_batch(&mut self, replies: Vec<Value>, calls: Vec<ToolCall>) {
         let runs: Vec<_> = calls.into_iter().map(|call| self.start(call)).collect();
-        let send = self.send.clone();
-        self.workers.retain(|w| !w.is_finished());
-        self.workers.push(std::thread::spawn(move || {
-            let width = runs.len().min(BATCH_CONCURRENCY);
-            let queue = Arc::new(Mutex::new(runs.into_iter()));
-            let workers: Vec<_> = (0..width)
-                .map(|_| {
-                    let queue = queue.clone();
-                    std::thread::spawn(move || {
-                        let mut out = Vec::new();
-                        loop {
-                            // Its own statement, so that the lock is released before the call
-                            // runs and the other workers go on.
-                            let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
-                            let Some(run) = next else { break };
-                            out.extend(run());
-                        }
-                        out
-                    })
-                })
-                .collect();
-            replies.extend(workers.into_iter().flat_map(|w| w.join().unwrap_or_default()));
-            if !replies.is_empty() {
-                let _ = send.send(Value::Array(replies).to_string());
-            }
-        }));
+        let batch = Arc::new(Mutex::new((runs.len(), replies)));
+        for run in runs {
+            let batch = batch.clone();
+            let send = self.send.clone();
+            self.enqueue(Box::new(move || {
+                let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).ok().flatten();
+                let to_send = {
+                    let mut state = batch.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(reply) = reply {
+                        state.1.push(reply);
+                    }
+                    state.0 -= 1;
+                    if state.0 == 0 && !state.1.is_empty() { Some(std::mem::take(&mut state.1)) } else { None }
+                };
+                if let Some(replies) = to_send {
+                    let _ = send.send(Value::Array(replies).to_string());
+                }
+            }));
+        }
     }
 
     /// Registers a tool call as running, so that a cancel finds it, and returns what runs it: its
@@ -326,6 +375,9 @@ fn call_preview(terrio: &[OsString], mut args: Vec<OsString>, cancel: &AtomicBoo
         }
         Some(output) => (std::path::PathBuf::from(output), None),
         None => {
+            if matches.get_one::<String>("display").is_some_and(|d| d != "auto") {
+                return failed("--display draws in a terminal and cannot be used here: leave it out to receive the PNG image".into());
+            }
             let directory = match tempfile_directory() {
                 Ok(directory) => directory,
                 Err(e) => return failed(format!("could not make a temporary directory: {e}")),
@@ -469,6 +521,87 @@ fn read_bounded(mut r: impl Read + Send + 'static) -> JoinHandle<Output> {
     })
 }
 
+/// Result of reading one bounded newline-delimited JSON-RPC frame.
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLarge,
+}
+
+/// Reads one newline-delimited frame up to `max_bytes` bytes. A line longer than `max_bytes` is
+/// drained to the next newline (or EOF) without buffering so the stream stays framed for later
+/// messages.
+fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut too_large = false;
+    let mut saw_any = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            break;
+        }
+        saw_any = true;
+        let (take, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        let chunk = if done { &available[..take - 1] } else { &available[..take] };
+        if !too_large {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                too_large = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(take);
+        if done {
+            break;
+        }
+    }
+    if !saw_any {
+        return Ok(BoundedLine::Eof);
+    }
+    if too_large {
+        return Ok(BoundedLine::TooLarge);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    String::from_utf8(buf).map(BoundedLine::Line).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Serves newline-delimited JSON-RPC frames from `reader` up to `max_bytes` per message.
+fn serve_reader(terrio: Vec<OsString>, mut reader: impl BufRead, send: Sender<String>, max_bytes: usize) -> std::io::Result<()> {
+    let mut server = Server::new(terrio, send.clone());
+    let read = (|| {
+        loop {
+            match read_bounded_line(&mut reader, max_bytes)? {
+                BoundedLine::Eof => break,
+                BoundedLine::TooLarge => {
+                    let msg = format!("JSON-RPC message exceeds {max_bytes} bytes");
+                    let _ = send.send(error(&Value::Null, INVALID_REQUEST, &msg).to_string());
+                }
+                BoundedLine::Line(line) => {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(reply) = server.handle(&line) {
+                        let _ = send.send(reply);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    server.shutdown();
+    read
+}
+
 /// Serves MCP over standard input and output, one JSON-RPC message per line, until the client
 /// closes standard input.
 pub fn serve(terrio: Vec<OsString>) -> std::io::Result<()> {
@@ -482,20 +615,7 @@ pub fn serve(terrio: Vec<OsString>) -> std::io::Result<()> {
         }
         Ok(())
     });
-    let mut server = Server::new(terrio, send.clone());
-    let read = (|| {
-        for line in std::io::stdin().lock().lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Some(reply) = server.handle(&line) {
-                let _ = send.send(reply);
-            }
-        }
-        Ok(())
-    })();
-    server.shutdown();
+    let read = serve_reader(terrio, std::io::stdin().lock(), send.clone(), MAX_MESSAGE_BYTES);
     drop(send);
     writer.join().unwrap_or(Ok(())).and(read)
 }
@@ -542,6 +662,12 @@ fn tool_list() -> Vec<Value> {
             push_subcommand_help(&mut description, &name, &mut c);
             if name == "zonal-stats" {
                 description.push_str("\n\nOver MCP, `--inputs` tables are refused: pass each raster as a `--raster` argument.");
+            }
+            if name == "reclassify" {
+                description.push_str("\n\nOver MCP, `--mapping @file` is refused: pass the mapping rules inline.");
+            }
+            if name == "preview" {
+                description.push_str("\n\nOver MCP, omit `-o` to receive the PNG image directly; `--display` is for terminals only.");
             }
             // The help offers `@FILE` input lists, which tool calls refuse (`expand_file_lists`).
             if offers_file_lists(&mut c) {
@@ -708,7 +834,7 @@ mod tests {
     }
 
     /// A call cancelled while it waits for a worker never starts its command: the first
-    /// [`BATCH_CONCURRENCY`] calls are slow, the next one would leave a marker file.
+    /// [`MAX_CONCURRENT_CALLS`] calls are slow, the next one would leave a marker file.
     #[cfg(unix)]
     #[test]
     fn a_queued_call_cancelled_never_starts() {
@@ -720,7 +846,7 @@ mod tests {
         let script = r#"if [ -n "$1" ]; then touch "$1"; else sleep 30; fi"#;
         let mut s = Server::new(vec!["sh".into(), "-c".into(), script.into()], send);
         let call = |id: &str, args: Vec<&str>| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "info", "arguments": {"args": args}}});
-        let mut batch: Vec<Value> = (0..BATCH_CONCURRENCY).map(|i| call(&format!("slow{i}"), vec![])).collect();
+        let mut batch: Vec<Value> = (0..MAX_CONCURRENT_CALLS).map(|i| call(&format!("slow{i}"), vec![])).collect();
         batch.push(call("queued", vec![marker.to_str().unwrap()]));
         assert!(handle_on_big_stack(&mut s, &Value::Array(batch).to_string()).is_none());
         handle_on_big_stack(
@@ -733,7 +859,7 @@ mod tests {
         assert!(!marker.exists(), "the cancelled call's command ran");
     }
 
-    /// A batch of more tool calls than [`BATCH_CONCURRENCY`] runs at most that many at once:
+    /// A batch of more tool calls than [`MAX_CONCURRENT_CALLS`] runs at most that many at once:
     /// each command records how many were running when it started, and twice the bound of
     /// one-second commands takes two seconds, not one.
     #[cfg(unix)]
@@ -744,7 +870,7 @@ mod tests {
         let d = dir.path().to_str().unwrap();
         let script = format!(r#"touch "{d}/$$"; ls "{d}" | grep -c '^[0-9]' >> "{d}/counts.txt"; sleep 1; rm "{d}/$$""#);
         let mut s = Server::new(vec!["sh".into(), "-c".into(), script.into()], send);
-        let batch: Vec<Value> = (0..2 * BATCH_CONCURRENCY)
+        let batch: Vec<Value> = (0..2 * MAX_CONCURRENT_CALLS)
             .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "info", "arguments": {"args": []}}}))
             .collect();
         let started = std::time::Instant::now();
@@ -752,11 +878,11 @@ mod tests {
         let reply: Value = serde_json::from_str(&replies.recv_timeout(Duration::from_secs(60)).unwrap()).unwrap();
         let took = started.elapsed();
         s.shutdown();
-        assert_eq!(reply.as_array().unwrap().len(), 2 * BATCH_CONCURRENCY);
-        assert!(took >= Duration::from_millis(1900), "{took:?}: more than {BATCH_CONCURRENCY} calls ran at once");
+        assert_eq!(reply.as_array().unwrap().len(), 2 * MAX_CONCURRENT_CALLS);
+        assert!(took >= Duration::from_millis(1900), "{took:?}: more than {MAX_CONCURRENT_CALLS} calls ran at once");
         let counts = std::fs::read_to_string(dir.path().join("counts.txt")).unwrap();
         let peak = counts.lines().filter_map(|l| l.trim().parse::<usize>().ok()).max().unwrap();
-        assert!(peak <= BATCH_CONCURRENCY, "{peak} calls ran at once");
+        assert!(peak <= MAX_CONCURRENT_CALLS, "{peak} calls ran at once");
     }
 
     /// A slow call holds back no other: with one call of five seconds and the bound's worth of
@@ -769,13 +895,13 @@ mod tests {
         let mut s = Server::new(vec!["sh".into(), "-c".into(), "sleep \"${1:-3}\"".into()], send);
         let call = |i: usize, args: Vec<&str>| json!({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "info", "arguments": {"args": args}}});
         let mut batch = vec![call(0, vec!["5"])];
-        batch.extend((1..=BATCH_CONCURRENCY).map(|i| call(i, vec![])));
+        batch.extend((1..=MAX_CONCURRENT_CALLS).map(|i| call(i, vec![])));
         let started = std::time::Instant::now();
         assert!(handle_on_big_stack(&mut s, &Value::Array(batch).to_string()).is_none());
         let reply: Value = serde_json::from_str(&replies.recv_timeout(Duration::from_secs(60)).unwrap()).unwrap();
         let took = started.elapsed();
         s.shutdown();
-        assert_eq!(reply.as_array().unwrap().len(), BATCH_CONCURRENCY + 1);
+        assert_eq!(reply.as_array().unwrap().len(), MAX_CONCURRENT_CALLS + 1);
         // A 5 s call and 8 of 3 s: the pool takes about 6 s (the eighth short call starts when
         // the first ones end), waves would take 5 + 3.
         assert!(took < Duration::from_millis(7500), "{took:?}");
@@ -908,5 +1034,111 @@ mod tests {
         let command = vec!["sh".into(), "-c".into(), "echo \"thread 'main' panicked at source.rs:1\" >&2; exit 101".into()];
         let result = call_tool(&command, "compare", Vec::new(), &AtomicBool::new(false)).unwrap();
         assert_eq!(result["isError"], true);
+    }
+
+    #[test]
+    fn oversized_stdin_frames_are_refused_without_breaking_subsequent_messages() {
+        let (send, replies) = std::sync::mpsc::channel();
+        let huge = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"pad\":\"{}\"}}\n", "x".repeat(512));
+        let ok = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
+        let input = format!("{huge}{ok}");
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(crate::STACK_SIZE)
+                .spawn_scoped(scope, || serve_reader(vec!["terrio".into()], std::io::Cursor::new(input), send, 128).unwrap())
+                .unwrap()
+                .join()
+                .unwrap();
+        });
+        let first: Value = serde_json::from_str(&replies.recv().unwrap()).unwrap();
+        assert_eq!(first["error"]["code"], INVALID_REQUEST);
+        assert!(first["error"]["message"].as_str().unwrap().contains("exceeds 128 bytes"), "{first}");
+        let second: Value = serde_json::from_str(&replies.recv().unwrap()).unwrap();
+        assert_eq!(second["id"], 2);
+        assert!(second["result"].is_object());
+    }
+
+    /// Individual `tools/call` requests and concurrent batches share the single server-wide
+    /// concurrency limit (`MAX_CONCURRENT_CALLS`).
+    #[cfg(unix)]
+    #[test]
+    fn single_calls_and_concurrent_batches_share_server_wide_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (send, replies) = std::sync::mpsc::channel();
+        let d = dir.path().to_str().unwrap();
+        let script = format!(r#"touch "{d}/$$"; ls "{d}" | grep -c '^[0-9]' >> "{d}/counts.txt"; sleep 0.4; rm "{d}/$$""#);
+        let mut s = Server::new(vec!["sh".into(), "-c".into(), script.into()], send);
+        let call =
+            |id: usize| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "info", "arguments": {"args": []}}});
+        // 6 individual calls + 2 concurrent batches of 5 calls = 16 total calls.
+        for i in 0..6 {
+            assert!(handle_on_big_stack(&mut s, &call(i).to_string()).is_none());
+        }
+        let batch1: Vec<Value> = (6..11).map(call).collect();
+        let batch2: Vec<Value> = (11..16).map(call).collect();
+        assert!(handle_on_big_stack(&mut s, &Value::Array(batch1).to_string()).is_none());
+        assert!(handle_on_big_stack(&mut s, &Value::Array(batch2).to_string()).is_none());
+        // Expect 6 single replies + 2 batch array replies = 8 JSON lines.
+        let mut received = 0;
+        for _ in 0..8 {
+            let line = replies.recv_timeout(Duration::from_secs(60)).unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            received += if let Some(arr) = v.as_array() { arr.len() } else { 1 };
+        }
+        s.shutdown();
+        assert_eq!(received, 16);
+        let counts = std::fs::read_to_string(dir.path().join("counts.txt")).unwrap();
+        let peak = counts.lines().filter_map(|l| l.trim().parse::<usize>().ok()).max().unwrap();
+        assert!(peak <= MAX_CONCURRENT_CALLS, "{peak} calls ran at once across single + batched calls");
+    }
+
+    #[test]
+    fn tools_list_documents_reclassify_and_preview_mcp_rules() {
+        let r = request(&mut server(), "tools/list", json!({}));
+        let tools = r["result"]["tools"].as_array().unwrap();
+        let reclassify = tools.iter().find(|t| t["name"] == "reclassify").unwrap()["description"].as_str().unwrap();
+        assert!(reclassify.contains("--mapping @file"), "{reclassify}");
+        let preview = tools.iter().find(|t| t["name"] == "preview").unwrap()["description"].as_str().unwrap();
+        assert!(preview.contains("--display"), "{preview}");
+    }
+
+    #[test]
+    fn preview_display_without_output_returns_clear_mcp_error() {
+        let result = call_preview(
+            &[OsString::from("terrio")],
+            vec![OsString::from("dem.tif"), OsString::from("--display"), OsString::from("blocks")],
+            &AtomicBool::new(false),
+            false,
+        )
+        .unwrap();
+        assert_eq!(result["isError"], true);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("--display") && text.contains("terminal") && !text.contains("-o"), "{text}");
+    }
+
+    /// A panicking pool job does not kill its worker thread or starve later work.
+    #[test]
+    fn panicking_pool_jobs_leave_workers_healthy() {
+        let (send, _replies) = std::sync::mpsc::channel();
+        let mut s = Server::new(Vec::new(), send);
+        // Enqueue more panicking jobs than MAX_CONCURRENT_CALLS; if workers died on panic, the
+        // entire pool would vanish and subsequent jobs would hang forever.
+        for _ in 0..=MAX_CONCURRENT_CALLS {
+            s.enqueue(Box::new(|| panic!("simulated worker panic")));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        for i in 0..MAX_CONCURRENT_CALLS {
+            let tx = tx.clone();
+            s.enqueue(Box::new(move || {
+                let _ = tx.send(i);
+            }));
+        }
+        let mut seen = Vec::new();
+        for _ in 0..MAX_CONCURRENT_CALLS {
+            seen.push(rx.recv_timeout(Duration::from_secs(10)).expect("worker pool stayed alive"));
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, (0..MAX_CONCURRENT_CALLS).collect::<Vec<_>>());
+        s.shutdown();
     }
 }

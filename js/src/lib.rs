@@ -866,6 +866,32 @@ impl Dataset {
         to_js(&self.raster()?.overviews())
     }
 
+    /// The color table of band 1 as `[[r, g, b, a], ...]`, or `undefined` when the raster has none.
+    #[wasm_bindgen(getter, js_name = colorTable)]
+    pub fn color_table(&self) -> Result<JsValue, JsError> {
+        let r = self.raster()?;
+        let table = r.color_table();
+        if table.is_empty() { Ok(JsValue::UNDEFINED) } else { to_js(&table) }
+    }
+
+    /// Category names of a one-based band (default 1), indexed from 0.
+    #[wasm_bindgen(js_name = bandCategories)]
+    pub fn band_categories(&self, band: Option<usize>) -> Result<JsValue, JsError> {
+        let r = self.raster()?;
+        to_js(&r.band_categories(band.unwrap_or(1)))
+    }
+
+    /// The raster attribute table of a one-based band (default 1) in `gdalinfo -json`'s `rat`
+    /// structure, or `undefined` when the band has none.
+    #[wasm_bindgen(js_name = bandRat)]
+    pub fn band_rat(&self, band: Option<usize>) -> Result<JsValue, JsError> {
+        let r = self.raster()?;
+        match r.band_rat(band.unwrap_or(1)).filter(|rat| !rat.is_empty()) {
+            Some(rat) => to_js(&rat),
+            None => Ok(JsValue::UNDEFINED),
+        }
+    }
+
     /// Reads a band (numbered from 1) as a typed array of its own type (`Float32Array`,
     /// `Uint8Array`...), row after row. `window` is `[col_off, row_off, width, height]` (in the
     /// overview's pixels with `overview`, numbered from 0); by default, the whole image.

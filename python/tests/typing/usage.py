@@ -65,8 +65,11 @@ def rasters(tmp: Path) -> terrio.Raster:
     driver: str = r.driver
     overviews: list[tuple[int, int]] = r.overviews
     lazy: bool = r.is_lazy
+    ct: list[tuple[int, int, int, int]] | None = r.color_table
+    cats: list[str] = r.band_categories(1)
+    rat: dict[str, Any] | None = r.band_rat(1)
     print(dtype, nodata, crs, wkt is not None, x0, xres, y0, yres, res, driver, overviews, lazy)
-    print(min_x, min_y, max_x, max_y)
+    print(min_x, min_y, max_x, max_y, ct, cats, rat)
 
     band1 = r.read(1)
     window = r.read([1, 2], window=(0, 0, 4, 3))

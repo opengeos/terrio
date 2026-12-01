@@ -58,10 +58,7 @@ pub fn run(a: Args) -> Result<()> {
         let path = a.like.as_deref().unwrap();
         ClipRegion::from_path(path, &ClipTemplateOptions { layer: a.like_layer, where_clause: a.like_where, sql: a.like_sql })?
     };
-    let input = terrio::ops::vector_filter::open_layers(
-        &a.input.input,
-        &terrio::VectorOpenOptions { layers: a.input.layers, ..Default::default() },
-    )?;
+    let input = a.input.open()?;
     let layers = input.iter().map(|l| terrio::ops::vector_clip::clip(l, &region)).collect::<Result<Vec<_>>>()?;
     a.output.write(layers)
 }

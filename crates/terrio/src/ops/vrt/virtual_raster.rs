@@ -202,6 +202,17 @@ impl VirtualRaster {
         {
             return Err(unsupported("serialized geolocation transformer"));
         }
+        let default_none = |a: crate::ops::warp::AlphaBand| {
+            if a == crate::ops::warp::AlphaBand::Auto { crate::ops::warp::AlphaBand::None } else { a }
+        };
+        let options = &crate::ops::warp::WarpOptions {
+            src_alpha: default_none(options.src_alpha),
+            dst_alpha: default_none(options.dst_alpha),
+            ..options.clone()
+        };
+        if crate::ops::warp::has_active_alpha(&header, options)? {
+            return Err(unsupported("serialized alpha bands"));
+        }
         let target = crate::ops::warp::virtual_header(&header, options)?;
         let levels = src.overviews();
         let source_overview = crate::ops::warp::virtual_source_overview(&header, &levels, options)?;
@@ -1147,6 +1158,8 @@ impl Reader {
             unified_src_nodata: None,
             src_nodata: Nodata::None,
             dst_nodata: Nodata::None,
+            src_alpha: crate::ops::warp::AlphaBand::None,
+            dst_alpha: crate::ops::warp::AlphaBand::None,
             ..Default::default()
         };
         if let Some(v) = descendant(warp, "MaxError") {
@@ -4547,5 +4560,64 @@ mod inventory_tests {
         let archive = dir.path().join("unopened.zip");
         let paths = source_input_paths(&format!("{}.zip!tile.tif", dir.path().join("unopened").display())).unwrap();
         assert_eq!(paths, vec![archive.to_string_lossy().into_owned()]);
+    }
+
+    #[test]
+    fn warped_vrt_allows_tagged_rgba_with_default_auto_alpha_and_rejects_explicit_alpha() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("rgba.tif");
+        let vrt_path = dir.path().join("out.vrt");
+
+        let mut data = Vec::with_capacity(4 * 16);
+        data.extend_from_slice(&[10u8; 16]);
+        data.extend_from_slice(&[20u8; 16]);
+        data.extend_from_slice(&[30u8; 16]);
+        data.extend_from_slice(&[255u8; 16]);
+        let grid = crate::ops::Grid { width: 4, height: 4, geo_transform: [500_000.0, 100.0, 0.0, 4_500_000.0, 0.0, -100.0] };
+        let srs = crate::crs::SpatialRef::from_epsg(3857).unwrap();
+        let mut ds = crate::ops::build_raster_data(grid, wbraster::raster::RasterData::U8(data), 4, None, &srs).unwrap();
+        ds.band_metadata = ["Red", "Green", "Blue", "Alpha"]
+            .into_iter()
+            .map(|ci| crate::BandMetadata { color_interp: Some(ci.into()), ..Default::default() })
+            .collect();
+        crate::write_raster_dataset(&ds, src_path.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
+
+        // Default Auto alpha and explicit None combinations serialize all 4 bands as ordinary
+        // band mappings without requiring serialized alpha support.
+        for opts in [
+            WarpOptions { size: Some((6, 6)), ..Default::default() },
+            WarpOptions {
+                size: Some((6, 6)),
+                src_alpha: crate::ops::warp::AlphaBand::Auto,
+                dst_alpha: crate::ops::warp::AlphaBand::None,
+                ..Default::default()
+            },
+            WarpOptions {
+                size: Some((6, 6)),
+                src_alpha: crate::ops::warp::AlphaBand::None,
+                dst_alpha: crate::ops::warp::AlphaBand::Auto,
+                ..Default::default()
+            },
+        ] {
+            crate::ops::warp::warp_to_path(
+                &[src_path.to_string_lossy().into_owned()],
+                &opts,
+                vrt_path.to_str().unwrap(),
+                &crate::RasterWriteOptions::default(),
+            )
+            .unwrap();
+            let read_back = crate::open_raster(vrt_path.to_str().unwrap()).unwrap();
+            assert_eq!(read_back.raster.bands, 4);
+            assert_eq!((read_back.raster.cols, read_back.raster.rows), (6, 6));
+        }
+
+        // Explicit alpha options are still rejected for serialized warped VRTs.
+        for opts in [
+            WarpOptions { src_alpha: crate::ops::warp::AlphaBand::Last, ..Default::default() },
+            WarpOptions { dst_alpha: crate::ops::warp::AlphaBand::Last, ..Default::default() },
+        ] {
+            let err = VirtualRaster::warped(src_path.to_str().unwrap(), &opts).unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)), "expected Unsupported, got {err:?}");
+        }
     }
 }
