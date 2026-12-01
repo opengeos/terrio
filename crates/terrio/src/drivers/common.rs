@@ -831,14 +831,27 @@ fn pam_band(element: &crate::drivers::vector::xml::Element) -> PamBand {
     PamBand { description: text("Description"), scale, offset, unit: text("UnitType"), metadata: pam_metadata(element) }
 }
 
-/// Reads the `.aux.xml` sidecar of a dataset, if there is one.
-pub(crate) fn read_pam(path: &Path) -> Option<Pam> {
+/// The path of the `.aux.xml` sidecar for `path`.
+pub(crate) fn pam_path(path: &Path) -> PathBuf {
+    let mut aux = path.as_os_str().to_owned();
+    aux.push(".aux.xml");
+    PathBuf::from(aux)
+}
+
+/// Reads the `.aux.xml` sidecar of a dataset, returning the sidecar path and parsed contents when
+/// sidecars are enabled and the file exists.
+pub(crate) fn read_pam_with_path(path: &Path) -> Option<(PathBuf, Pam)> {
     if crate::config::sidecars_disabled() {
         return None;
     }
-    let mut aux = path.as_os_str().to_owned();
-    aux.push(".aux.xml");
-    Some(parse_pam(&String::from_utf8(crate::memfs::read(std::path::Path::new(&aux)).ok()?).ok()?))
+    let aux = pam_path(path);
+    let text = String::from_utf8(crate::memfs::read(&aux).ok()?).ok()?;
+    Some((aux, parse_pam(&text)))
+}
+
+/// Reads the `.aux.xml` sidecar of a dataset, if there is one.
+pub(crate) fn read_pam(path: &Path) -> Option<Pam> {
+    read_pam_with_path(path).map(|(_, pam)| pam)
 }
 
 /// Parses a `<ColorTable>` XML element from a PAM `.aux.xml` band.
