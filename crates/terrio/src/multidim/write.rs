@@ -84,11 +84,14 @@ pub(crate) fn coordinate_attribute(info: &ArrayInfo, names: &std::collections::H
         return Ok(explicit.as_str().map(str::to_owned));
     }
     let raw = explicit.as_str().ok_or_else(|| bad(format!("array '{}' coordinates attribute must be text", info.path)))?;
+    // Tokens that resolve to no array in this dataset are kept verbatim: a read-back file can
+    // carry references to variables the reader skipped or that were already dangling in the
+    // source, and they cannot rebind to another array because the output has the same names.
     let mut declared = BTreeSet::new();
     for name in raw.split_whitespace() {
-        let path = coordinate_reference_path(info, name, names)
-            .ok_or_else(|| bad(format!("array '{}' has an unresolved coordinates attribute reference '{name}'", info.path)))?;
-        if !indexes.contains(path.as_str()) {
+        if let Some(path) = coordinate_reference_path(info, name, names)
+            && !indexes.contains(path.as_str())
+        {
             declared.insert(path);
         }
     }

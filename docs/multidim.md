@@ -100,14 +100,15 @@ Windows staging uses tempfile's inherited ACL policy.
 Model `ArrayInfo.coordinates` auxiliary references are exported as CF `coordinates` metadata;
 dimension indexing variables remain implicit. If both the model and an explicit attribute
 declare auxiliaries, their group-resolved targets must agree. Compatible explicit text is retained,
-including relative and absolute references; contradictory or unresolved model associations fail
-before output creation. Attribute-only auxiliary metadata remains supported when the model lists
+including relative and absolute references; contradictory model associations, and model references
+that resolve to no array, fail before output creation. Attribute-only auxiliary metadata remains supported when the model lists
 only indexing variables or has no coordinate references. NetCDF and Zarr share this reconciliation.
 Generated reference tokens containing whitespace are refused. A group name containing spaces
 remains supported when an unambiguous local coordinate name can be emitted.
-Importers add resolved auxiliary targets to the model. A partially resolved imported attribute,
-such as `coordinates="lat missing"` with an existing auxiliary `lat`, therefore fails re-export
-because the remaining token is unresolved.
+Importers add resolved auxiliary targets to the model. An explicit token that resolves to no
+array in the dataset is copied verbatim and does not take part in the comparison, so a partially
+resolved imported attribute, such as `coordinates="lat missing"` with an existing auxiliary `lat`,
+re-exports unchanged.
 
 Python `open_multidim` accepts a path, netCDF/HDF5 bytes, or a dictionary of Zarr keys and bytes.
 `to_bytes()` writes netCDF-4 bytes; `to_zarr_store()` returns a Zarr key/value dictionary.
@@ -341,7 +342,9 @@ identity and shared current/maximum extents, rather than accepting matching leng
 Existing dimension objects and prefix values are retained. Classic CDF files, anonymous HDF5
 axes, unsupported payloads/metadata and inconsistent scale relationships cannot be updated.
 The supported native layouts include Terrio's previous version-1 chunk B-tree files and
-netCDF-C files with supported lossless filters. Incremental create/update refuses compound
+netCDF-C files whose arrays use only DEFLATE, shuffle, Fletcher-32, SZIP, N-bit, scale-offset or
+LZF filters. Other filters, such as Zstandard, LZ4, Blosc or bzip2, are refused before the file
+is opened for mutation. Incremental create/update refuses compound
 attributes before opening for mutation; ordinary snapshot copies preserve them through the
 existing buffered encoder.
 

@@ -376,7 +376,7 @@ fn model_only_auxiliaries_use_local_names_unless_a_group_shadows_them() {
 }
 
 #[test]
-fn imported_partially_resolved_auxiliaries_refuse_dangling_attribute_tokens() {
+fn imported_partially_resolved_auxiliaries_keep_dangling_attribute_tokens() {
     let mut schema = auxiliary_schema();
     let value = &mut schema.root.groups[0].arrays[0];
     value.info.coordinates.clear();
@@ -386,10 +386,14 @@ fn imported_partially_resolved_auxiliaries_refuse_dangling_attribute_tokens() {
     NetcdfWriter::create(&path, &schema).unwrap().close().unwrap();
     let imported = multidim::open(path.to_str().unwrap()).unwrap();
     assert!(imported.array("science/value").unwrap().info.coordinates.contains(&"/lat".into()));
-    assert!(imported.to_netcdf_bytes().is_err());
-    let copy = temp.path().join("rejected.nc");
-    assert!(imported.write(copy.to_str().unwrap()).is_err());
-    assert!(!copy.exists());
+    // The unresolved token is copied verbatim, as before model coordinates were reconciled.
+    let bytes = multidim::open_bytes(&imported.to_netcdf_bytes().unwrap()).unwrap();
+    assert_eq!(bytes.array("science/value").unwrap().info.attributes["coordinates"], json!("lat missing"));
+    let copy = temp.path().join("copied.nc");
+    imported.write(copy.to_str().unwrap()).unwrap();
+    let copied = multidim::open(copy.to_str().unwrap()).unwrap();
+    assert_eq!(copied.array("science/value").unwrap().info.attributes["coordinates"], json!("lat missing"));
+    assert!(copied.array("science/value").unwrap().info.coordinates.contains(&"/lat".into()));
 }
 
 #[test]
@@ -623,4 +627,54 @@ fn interrupted_creation_after_append_never_publishes_a_destination() {
         .status;
     assert_eq!(status.code(), Some(19));
     assert!(!path.exists());
+}
+
+fn filter_fixture(name: &str, temp: &tempfile::TempDir) -> std::path::PathBuf {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/netcdf_filters").join(name);
+    let path = temp.path().join(name);
+    std::fs::copy(source, &path).unwrap();
+    path
+}
+
+fn i32s(values: &[i32]) -> Buffer {
+    Buffer { data_type: DataType::I32, shape: vec![values.len()], bytes: values.iter().flat_map(|v| v.to_le_bytes()).collect() }
+}
+
+#[test]
+fn updates_keep_native_filters_and_netcdf_bookkeeping_attributes() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = filter_fixture("lossless.nc", &temp);
+    let summary = |path: &std::path::Path| {
+        let file = rust_hdf5::H5File::open(path).unwrap();
+        let value = file.dataset("value").unwrap();
+        let filters: Vec<_> = value.filters().unwrap().iter().map(|f| (f.id, f.cd_values.clone())).collect();
+        let mut root = file.attr_names().unwrap();
+        let mut time = file.dataset("time").unwrap().attr_names().unwrap();
+        let mut attributes = value.attr_names().unwrap();
+        root.sort();
+        time.sort();
+        attributes.sort();
+        (filters, root, time, attributes)
+    };
+    let before = summary(&path);
+    assert_eq!(before.0.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [2, 1, 3]);
+    let mut writer = NetcdfWriter::open_update(&path).unwrap();
+    writer.write_window("value", &[1], &i32s(&[99])).unwrap();
+    writer.append("time", &[ArrayAppend { array: "time", data: &i32s(&[4]) }, ArrayAppend { array: "value", data: &i32s(&[40]) }]).unwrap();
+    writer.close().unwrap();
+    assert_eq!(summary(&path), before);
+    let ds = multidim::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(ds.array("value").unwrap().read().unwrap().values().unwrap(), json!([0, 99, 20, 30, 40]));
+    assert_eq!(ds.array("value").unwrap().info.attributes["units"], json!("m"));
+}
+
+#[test]
+fn updates_refuse_filters_the_backend_cannot_encode_before_mutation() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = filter_fixture("zstd.nc", &temp);
+    let before = std::fs::read(&path).unwrap();
+    let error = NetcdfWriter::open_update(&path).err().expect("zstd-filtered array is refused");
+    assert!(matches!(error, terrio::Error::Unsupported(_)), "{error}");
+    assert!(error.to_string().contains("32015"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }

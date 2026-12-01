@@ -236,6 +236,9 @@ impl NetcdfWriter {
                 }
             }
         }
+        let mut paths: BTreeSet<&str> = schema.root.arrays_recursive().into_iter().map(|a| a.info.path.as_str()).collect();
+        paths.extend(scale_paths.values().map(|(path, _)| path.as_str()));
+        refuse_unencodable_filters(source, paths)?;
         // Drop both metadata readers before acquiring the backend's exclusive writer lock.
         let infos: Vec<_> = schema.root.arrays_recursive().into_iter().map(|a| a.info.clone()).collect();
         drop(schema);
@@ -402,6 +405,25 @@ impl NetcdfWriter {
     }
 }
 
+/// Refuses, before the file is opened for mutation, any dataset whose filter pipeline the
+/// backend cannot encode. Opening for update re-encodes metadata on close, so a chunk write
+/// that failed only at encoding time would already have modified the file.
+fn refuse_unencodable_filters<'a>(source: &Path, paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    use rust_hdf5::format::messages::filter::{
+        FILTER_DEFLATE, FILTER_FLETCHER32, FILTER_LZF, FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_SHUFFLE, FILTER_SZIP,
+    };
+    const ENCODABLE: [u16; 7] =
+        [FILTER_DEFLATE, FILTER_SHUFFLE, FILTER_FLETCHER32, FILTER_SZIP, FILTER_NBIT, FILTER_SCALEOFFSET, FILTER_LZF];
+    let file = H5File::open(source).map_err(error)?;
+    for path in paths {
+        let filters = file.dataset(path).and_then(|d| d.filters()).map_err(error)?;
+        if let Some(filter) = filters.iter().find(|f| !ENCODABLE.contains(&f.id)) {
+            return Err(Error::Unsupported(format!("incremental netCDF updates cannot encode HDF5 filter {} used by '{path}'", filter.id)));
+        }
+    }
+    Ok(())
+}
+
 fn dimensions(schema: &Dataset) -> BTreeMap<String, Dimension> {
     fn visit(g: &Group, out: &mut BTreeMap<String, Dimension>) {
         for d in g.dimensions.iter().chain(g.arrays.iter().flat_map(|a| &a.info.dimensions)) {
@@ -510,9 +532,12 @@ fn write_attributes(target: Target<'_>, attributes: &[Attr]) -> Result<()> {
                     Target::Group(g) => g.set_attr_array_numeric_nd(&attr.name, &values, &shape),
                     Target::Dataset(d) => d.new_attr::<$t>().shape(shape.as_slice()).create(&attr.name)?.write_array(&values),
                 }
+                .map(|()| true)
             }};
         }
-        let result: rust_hdf5::Result<()> = (|| match &attr.dtype {
+        // `Ok(false)` marks an attribute type this encoder does not model, so a type that
+        // slips past `can_stream` is refused instead of panicking.
+        let result: rust_hdf5::Result<bool> = (|| match &attr.dtype {
             MetadataType::Int { size: 1, signed: false } => numeric!(u8),
             MetadataType::Int { size: 1, signed: true } => numeric!(i8),
             MetadataType::Int { size: 2, signed: false } => numeric!(u16),
@@ -533,10 +558,13 @@ fn write_attributes(target: Target<'_>, attributes: &[Attr]) -> Result<()> {
                     Target::Group(g) => g.set_attr_string_array_nd(&attr.name, &refs, &shape),
                     Target::Dataset(d) => d.new_attr::<u8>().shape(shape.as_slice()).create(&attr.name)?.write_string_array(&refs),
                 }
+                .map(|()| true)
             }
-            _ => unreachable!("compound attributes are refused before creation"),
+            _ => Ok(false),
         })();
-        result.map_err(error)?;
+        if !result.map_err(error)? {
+            return Err(Error::Unsupported(format!("attribute '{}' has a type incremental netCDF writes do not support", attr.name)));
+        }
     }
     Ok(())
 }
