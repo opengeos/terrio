@@ -460,8 +460,6 @@ def thread_limit(threads: int) -> _Iterator[None]:
     """
     from terrio import _terrio
 
-    if isinstance(threads, bool) or not isinstance(threads, int):
-        raise InvalidArgumentError(f"threads must be a positive integer, not {threads!r}")
     previous = _terrio._enter_thread_limit(threads)
     try:
         yield

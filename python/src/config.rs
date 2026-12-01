@@ -263,22 +263,28 @@ fn clear_block_cache() {
 }
 
 fn parse_positive_threads(value: &Bound<'_, PyAny>) -> PyResult<usize> {
+    let py = value.py();
     if value.is_instance_of::<pyo3::types::PyBool>() {
-        return Err(crate::invalid(format!("threads must be a positive integer, not {value}")));
+        return Err(crate::invalid(format!("threads must be a positive integer, not {value:?}")));
     }
-    let threads: i64 = value.extract()?;
-    usize::try_from(threads)
-        .ok()
-        .filter(|&n| n >= 1)
-        .ok_or_else(|| crate::invalid(format!("threads must be a positive integer, not {threads}")))
+    match value.extract::<usize>() {
+        Ok(0) => Err(crate::invalid("threads must be a positive integer, not 0")),
+        Ok(threads) => Ok(threads),
+        Err(err)
+            if err.is_instance_of::<pyo3::exceptions::PyTypeError>(py) || err.is_instance_of::<pyo3::exceptions::PyOverflowError>(py) =>
+        {
+            Err(crate::invalid(format!("threads must be a positive integer, not {value:?}")))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Sets the process-wide native worker thread budget before terrio's pool starts.
 ///
 /// Must be called at most once, before any parallel terrio operation initializes the thread pool.
 /// Overrides `RAYON_NUM_THREADS`, and forked child processes inherit the limit. Raises
-/// `InvalidArgumentError` when `threads` is not positive, exceeds the supported limit, was
-/// already set, or the pool has already started.
+/// `InvalidArgumentError` when `threads` is not a positive integer, exceeds the supported limit,
+/// was already set, or the pool has already started.
 #[pyfunction]
 #[pyo3(signature = (threads))]
 fn set_max_threads(threads: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -314,7 +320,7 @@ fn max_threads() -> Option<usize> {
 #[pyo3(signature = (threads))]
 fn _enter_thread_limit(threads: &Bound<'_, PyAny>) -> PyResult<usize> {
     let threads = parse_positive_threads(threads)?;
-    Ok(terrio::par::enter_thread_limit(threads))
+    Ok(terrio::__private::enter_thread_limit(threads))
 }
 
 /// Restores the calling thread's scoped concurrency limit from a token returned by
@@ -322,11 +328,11 @@ fn _enter_thread_limit(threads: &Bound<'_, PyAny>) -> PyResult<usize> {
 #[pyfunction]
 #[pyo3(signature = (previous))]
 fn _exit_thread_limit(previous: usize) {
-    terrio::par::exit_thread_limit(previous);
+    terrio::__private::exit_thread_limit(previous);
 }
 
 /// Returns the active scoped concurrency limit on the calling thread, or `None`.
 #[pyfunction]
 fn _scoped_thread_limit() -> Option<usize> {
-    terrio::par::scoped_thread_limit()
+    terrio::__private::scoped_thread_limit()
 }

@@ -522,21 +522,14 @@ struct ScopedLimitGuard(usize);
 impl ScopedLimitGuard {
     #[inline]
     fn enter(limit: usize) -> Self {
-        let limit = limit.max(1);
-        let prev = SCOPED_LIMIT.with(|cell| {
-            let prev = cell.get();
-            let effective = if prev == 0 { limit } else { prev.min(limit) };
-            cell.set(effective);
-            prev
-        });
-        Self(prev)
+        Self(enter_thread_limit(limit))
     }
 }
 
 impl Drop for ScopedLimitGuard {
     #[inline]
     fn drop(&mut self) {
-        SCOPED_LIMIT.with(|cell| cell.set(self.0));
+        exit_thread_limit(self.0);
     }
 }
 
@@ -568,16 +561,16 @@ pub fn with_thread_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
 
 /// Returns the active scoped thread limit on the calling thread, if any.
 #[inline]
-#[doc(hidden)]
-pub fn scoped_thread_limit() -> Option<usize> {
+pub(crate) fn scoped_thread_limit() -> Option<usize> {
     let limit = SCOPED_LIMIT.with(std::cell::Cell::get);
     (limit > 0).then_some(limit)
 }
 
 /// Enters a scoped thread limit on the calling thread and returns an opaque token to pass to
-/// [`exit_thread_limit`]. Intended for language bindings implementing context managers.
-#[doc(hidden)]
-pub fn enter_thread_limit(limit: usize) -> usize {
+/// [`exit_thread_limit`]. Shared by [`ScopedLimitGuard`] and language bindings implementing
+/// context managers.
+#[inline]
+pub(crate) fn enter_thread_limit(limit: usize) -> usize {
     let limit = limit.max(1);
     SCOPED_LIMIT.with(|cell| {
         let prev = cell.get();
@@ -588,8 +581,8 @@ pub fn enter_thread_limit(limit: usize) -> usize {
 }
 
 /// Restores the scoped thread limit saved by [`enter_thread_limit`].
-#[doc(hidden)]
-pub fn exit_thread_limit(previous: usize) {
+#[inline]
+pub(crate) fn exit_thread_limit(previous: usize) {
     SCOPED_LIMIT.with(|cell| cell.set(previous));
 }
 

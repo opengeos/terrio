@@ -78,11 +78,13 @@ and parallel iterators everywhere else.
 Rust and Python applications can call `terrio::set_max_threads(n)` (`terrio.set_max_threads(n)`)
 once before the native pool starts, and inspect the configured cap with `terrio::max_threads()`
 (`terrio.max_threads()`). This sets the pool size in the process and its forked children and
-overrides `RAYON_NUM_THREADS`. The CLI exposes the same cap via the global `--threads N` option
-(forwarded to child processes by `terrio mcp` and `terrio ui`).
+overrides `RAYON_NUM_THREADS`. The standalone `terrio` CLI binary exposes this cap via the global
+`--threads N` option (forwarded to child processes by `terrio mcp` and `terrio ui`), while
+in-process library and Python `cli_main` invocations apply `--threads N` as a scoped limit without
+mutating the host process's pool cap.
 
 For per-call limits without shrinking the process pool, `terrio::with_thread_limit(n, f)`
-(`terrio::par::with_thread_limit`, or `with terrio.thread_limit(n):` in Python) bounds the
+(`with terrio.thread_limit(n):` in Python) bounds the
 calling thread's data-parallel work (overviews, warps, rasterization, etc.) and GeoTIFF chunk
 decoding/band-copy workers to at most `n` threads (composing nested scopes and any process cap
 by taking the minimum), while leaving other threads unaffected. Native GeoTIFF reads count the
