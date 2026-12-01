@@ -241,3 +241,24 @@ fn sidecar_writes_keep_band_metadata_for_gdal() {
         );
     }
 }
+
+/// A JP2 whose sidecar would hold only `AREA_OR_POINT` (a GeoTIFF source's) writes none, as
+/// GDAL 3.12.1's JP2 driver keeps it out of the sidecar, so the in-memory bytes stay a single JP2
+/// that GDAL opens; another dataset item still zips the JP2 with its sidecar.
+#[test]
+fn jp2_sidecar_leaves_out_area_or_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ds = dataset(8, 8, DataType::U8);
+    ds.raster.metadata = pairs(&[("AREA_OR_POINT", "Area")]);
+    let bytes = terrio::memory::write_raster_bytes(&ds, "x.jp2", &Default::default()).unwrap();
+    assert_eq!(&bytes[..12], b"\0\0\0\x0cjP  \r\n\x87\n", "a JP2 signature box, not a zip");
+    let path = dir.path().join("x.jp2");
+    write(&ds, &path);
+    assert!(!dir.path().join("x.jp2.aux.xml").exists());
+    ds.raster.metadata.push(("FOO".into(), "bar".into()));
+    let bytes = terrio::memory::write_raster_bytes(&ds, "x.jp2", &Default::default()).unwrap();
+    assert_eq!(&bytes[..2], b"PK", "the JP2 zipped with its sidecar");
+    write(&ds, &path);
+    let aux = std::fs::read_to_string(dir.path().join("x.jp2.aux.xml")).unwrap();
+    assert!(aux.contains("<MDI key=\"FOO\">bar</MDI>") && !aux.contains("AREA_OR_POINT"), "{aux}");
+}

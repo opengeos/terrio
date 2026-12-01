@@ -231,7 +231,7 @@ def record(name, compare):
     out = dict(name=name, reference_gdal=gdal.VersionInfo("RELEASE_NAME"))
     try:
         diffs = compare()
-        out.update(same_size=True, differing=0, same_metadata=not diffs)
+        out["same_metadata"] = not diffs
         if diffs:
             out["differences"] = diffs
     except Exception as error:

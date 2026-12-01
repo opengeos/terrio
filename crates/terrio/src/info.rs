@@ -317,6 +317,7 @@ fn raster_info_at(ds: &RasterDataset, options: &InfoOptions, path: Option<&str>,
                 })
                 .flatten();
             let md = ds.band_metadata.get(b);
+            let (offset, scale) = offset_scale(md);
             let nodata = ds.band_nodata(b * part + 1);
             BandInfo {
                 band: b + 1,
@@ -326,8 +327,8 @@ fn raster_info_at(ds: &RasterDataset, options: &InfoOptions, path: Option<&str>,
                 histogram,
                 description: md.and_then(|m| m.description.clone()),
                 metadata: md.map(|m| m.items.clone()).unwrap_or_default(),
-                offset: offset_scale(md).0,
-                scale: offset_scale(md).1,
+                offset,
+                scale,
                 unit: md.and_then(|m| m.unit.clone()).filter(|u| !u.is_empty()),
                 color_table: if b == 0 { color_table_info(&ds.color_table, nodata, ds.driver) } else { None },
                 categories: md.map(|m| m.categories.clone()).unwrap_or_default(),
@@ -451,6 +452,7 @@ fn lazy_raster_info_at(r: &mut LazyRaster, options: &InfoOptions, path: Option<&
     let bands = (0..r.band_count() / part)
         .map(|b| {
             let md = r.band_metadata().get(b);
+            let (offset, scale) = offset_scale(md);
             let nodata = r.band_nodata(b * part + 1);
             BandInfo {
                 band: b + 1,
@@ -460,8 +462,8 @@ fn lazy_raster_info_at(r: &mut LazyRaster, options: &InfoOptions, path: Option<&
                 histogram: None,
                 description: md.and_then(|m| m.description.clone()),
                 metadata: md.map(|m| m.items.clone()).unwrap_or_default(),
-                offset: offset_scale(md).0,
-                scale: offset_scale(md).1,
+                offset,
+                scale,
                 unit: md.and_then(|m| m.unit.clone()).filter(|u| !u.is_empty()),
                 color_table: if b == 0 { color_table_info(r.color_table(), nodata, r.driver()) } else { None },
                 categories: md.map(|m| m.categories.clone()).unwrap_or_default(),
