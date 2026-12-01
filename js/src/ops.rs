@@ -24,7 +24,7 @@ use terrio::ops::rasterize::{Grid, MergeAlg, RasterizeOptions};
 use terrio::ops::sieve::{SieveMask, SieveOptions};
 use terrio::ops::translate::{Scale, Size, TranslateOptions};
 use terrio::ops::vector_filter::VectorTranslateOptions;
-use terrio::ops::warp::{Cutline, Nodata, ProgressCallback, WarpOptions};
+use terrio::ops::warp::{AlphaBand, Cutline, Nodata, ProgressCallback, WarpOptions};
 use terrio::{Layer, RasterDataset};
 use wasm_bindgen::prelude::*;
 
@@ -259,6 +259,29 @@ impl terrio::ops::warp::WarpSource for WarpInput {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AlphaArg {
+    Bool(bool),
+    Band(usize),
+    Text(String),
+}
+
+fn alpha_arg(v: Option<AlphaArg>) -> Result<AlphaBand, JsError> {
+    match v {
+        None => Ok(AlphaBand::Auto),
+        Some(AlphaArg::Bool(b)) => Ok(if b { AlphaBand::Last } else { AlphaBand::None }),
+        Some(AlphaArg::Band(0)) => Ok(AlphaBand::None),
+        Some(AlphaArg::Band(b)) => Ok(AlphaBand::Band(b)),
+        Some(AlphaArg::Text(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(AlphaBand::Auto),
+            "none" => Ok(AlphaBand::None),
+            "last" => Ok(AlphaBand::Last),
+            _ => Err(invalid(format!("invalid alpha band option '{s}'; expected 'auto', 'none', 'last', boolean, or band index"))),
+        },
+    }
+}
+
 /// Options of [`warp`].
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -280,6 +303,8 @@ struct WarpArgs {
     overview: Option<OverviewArg>,
     src_nodata: Option<NumberOrList>,
     dst_nodata: Option<NumberOrList>,
+    src_alpha: Option<AlphaArg>,
+    dst_alpha: Option<AlphaArg>,
     ot: Option<String>,
     crop_to_cutline: bool,
     et: Option<f64>,
@@ -335,7 +360,8 @@ impl Drop for WarpProgressScope {
 /// (`[minX, minY, maxX, maxY]`), `teSrs`, `ts` (`[width, height]`), `tap`, `resampling`
 /// (`near`, `bilinear`, `cubic`, `cubicspline`, `lanczos`, `average`, `rms`, `mode`, `min`,
 /// `max`, `med`, `q1`, `q3`, `sum`), `srcNodata` and `dstNodata` (a number, one per band, or
-/// `"none"`), `ot`, `cutline` (polygons: a `Dataset`, bytes or GeoJSON), `cropToCutline`, `et`
+/// `"none"`), `srcAlpha` and `dstAlpha` (`"auto"`, `"none"`, `"last"`, boolean, or 1-based band
+/// index), `ot`, `cutline` (polygons: a `Dataset`, bytes or GeoJSON), `cropToCutline`, `et`
 /// (the approximate transformer's error in pixels, 0.125 by default) and `wm` (working memory in
 /// bytes). `geoloc` requires array metadata; `geolocation: { x, y, pixelStep, lineStep,
 /// pixelOffset, lineOffset, pixelCenter, xBand, yBand, srs }` supplies coordinate rasters for the first source.
@@ -379,6 +405,8 @@ pub fn warp(src: JsValue, options: JsValue) -> Result<Dataset, JsValue> {
         overview: overview_arg(a.overview)?,
         src_nodata: nodata_arg(a.src_nodata)?,
         dst_nodata: nodata_arg(a.dst_nodata)?,
+        src_alpha: alpha_arg(a.src_alpha)?,
+        dst_alpha: alpha_arg(a.dst_alpha)?,
         output_type: a.ot.as_deref().map(parse_data_type).transpose().map_err(js_err)?,
         cutline,
         crop_to_cutline: a.crop_to_cutline,
