@@ -28,7 +28,9 @@
 
 mod virtual_raster;
 pub use virtual_raster::{SUPPLIED_VRT_DEPTH, SuppliedSource, VirtualRaster, open_virtual_raster};
-pub(crate) use virtual_raster::{SourceInventoryScope, resolve_reference, source_input_paths, subdataset_parts};
+pub(crate) use virtual_raster::{
+    SourceInventoryScope, open_virtual_raster_with_eager_budget, resolve_reference, source_input_paths, subdataset_parts,
+};
 
 use super::{Grid, Resampling, common_type, convert_value, data_type_name, parse_data_type};
 use crate::crs::SpatialRef;

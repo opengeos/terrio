@@ -398,7 +398,7 @@ impl VirtualRaster {
     /// declares more than `TERRIO_MAX_DECLARED_BYTES` or `TERRIO_MAX_BANDS` allow.
     pub fn into_lazy(self, base: &Path, sources: HashMap<String, LazyRaster>) -> Result<LazyRaster> {
         super::validate_supplied_sources(&self.root, &sources)?;
-        let r = self.into_lazy_reference(&base.join("__vrt__.vrt").to_string_lossy(), sources, false)?;
+        let r = self.into_lazy_reference(&base.join("__vrt__.vrt").to_string_lossy(), sources, false, None)?;
         crate::declared::check_lazy(&r)?;
         Ok(r)
     }
@@ -421,14 +421,20 @@ impl VirtualRaster {
     /// Open a trusted description with filesystem and network source resolution enabled.
     /// Supplied sources override references exactly; missing entries resolve relative to `base`.
     pub fn into_lazy_with_files(self, base: &Path, sources: HashMap<String, LazyRaster>) -> Result<LazyRaster> {
-        let r = self.into_lazy_reference(&base.join("__vrt__.vrt").to_string_lossy(), sources, true)?;
+        let r = self.into_lazy_reference(&base.join("__vrt__.vrt").to_string_lossy(), sources, true, None)?;
         crate::declared::check_lazy(&r)?;
         Ok(r)
     }
 
-    fn into_lazy_reference(self, base: &str, sources: HashMap<String, LazyRaster>, allow_unmapped: bool) -> Result<LazyRaster> {
+    fn into_lazy_reference(
+        self,
+        base: &str,
+        sources: HashMap<String, LazyRaster>,
+        allow_unmapped: bool,
+        eager_budget: Option<(u64, String)>,
+    ) -> Result<LazyRaster> {
         if let Some(description) = self.pansharpen {
-            return description.into_lazy_reference(base, sources, allow_unmapped);
+            return description.into_lazy_reference(base, sources, allow_unmapped, eager_budget);
         }
         let grid = Grid {
             width: self.layout.width,
@@ -478,6 +484,7 @@ impl VirtualRaster {
                 lru: Default::default(),
                 levels: Default::default(),
                 sources,
+                eager_budget,
             }),
         ))
     }
@@ -490,6 +497,13 @@ impl VirtualRaster {
 /// when it is opened. Remote XML is capped at 64 MiB. A remote document cannot name local files,
 /// and sources using ambient cloud credentials require `TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS=YES`.
 pub fn open_virtual_raster(path: &str) -> Result<LazyRaster> {
+    open_virtual_raster_with_eager_budget(path, None)
+}
+
+/// Like [`open_virtual_raster`], carrying `eager_budget` into deferred source opens (including
+/// nested VRTs) so eager-only sources reached through a VRT obey the same memory budget as direct
+/// eager opens.
+pub(crate) fn open_virtual_raster_with_eager_budget(path: &str, eager_budget: Option<(u64, &str)>) -> Result<LazyRaster> {
     // Opened as a VRT, by its name or by its caller: only if the VRT driver is allowed.
     crate::formats::check_driver_allowed("VRT", path, crate::formats::Kind::Raster)?;
     let _inherited = crate::stac::AssetReadPolicy::enter_nested(path)?;
@@ -500,15 +514,20 @@ pub fn open_virtual_raster(path: &str) -> Result<LazyRaster> {
         let local = crate::vfs::resolve(path)?;
         (crate::memfs::read(local.path())?, path.to_string())
     };
-    open_vrt_document(bytes, &base, policy)
+    open_vrt_document(bytes, &base, policy, eager_budget.map(|(max_bytes, option)| (max_bytes, option.to_string())))
 }
 
 /// Builds the deferred reader from a fetched document and its effective source base.
-fn open_vrt_document(bytes: Vec<u8>, base: &str, policy: Option<crate::stac::AssetReadPolicy>) -> Result<LazyRaster> {
+fn open_vrt_document(
+    bytes: Vec<u8>,
+    base: &str,
+    policy: Option<crate::stac::AssetReadPolicy>,
+    eager_budget: Option<(u64, String)>,
+) -> Result<LazyRaster> {
     // A rewritten HTTP base must not erase a cloud alias or a redirect's original origin.
     let _scope = policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()?;
     let text = String::from_utf8(bytes).map_err(|e| invalid(&format!("invalid XML encoding: {e}")))?;
-    let r = VirtualRaster::from_xml(&text)?.into_lazy_reference(base, HashMap::new(), true)?;
+    let r = VirtualRaster::from_xml(&text)?.into_lazy_reference(base, HashMap::new(), true, eager_budget)?;
     crate::declared::check_lazy(&r)?;
     Ok(r)
 }
@@ -713,6 +732,8 @@ struct Reader {
     /// The VRT's implicit overviews, found the first time they are asked for
     /// ([`Reader::implicit_overviews`]).
     levels: std::sync::OnceLock<Vec<(usize, usize)>>,
+    /// Optional eager-only source memory budget carried from [`LazyRaster::open_with_eager_budget`].
+    eager_budget: Option<(u64, String)>,
 }
 
 #[derive(Clone, Copy)]
@@ -724,6 +745,13 @@ struct BandWindow {
 }
 
 impl Reader {
+    fn open_source(&self, path: &str) -> Result<LazyRaster> {
+        match &self.eager_budget {
+            Some((max_bytes, option)) => LazyRaster::open_with_eager_budget(path, *max_bytes, option),
+            None => crate::open_raster_lazy(path),
+        }
+    }
+
     /// The VRT's implicit overviews, `(width, height)` largest first: those of its first source
     /// (of the first band that has one, in document order), at the VRT's scale. A level reads
     /// each source from its own level of the same scale or from the nearest finer one
@@ -755,7 +783,7 @@ impl Reader {
         let opened;
         let source = match self.sources.get(&first.filename).or_else(|| self.cached.get(&path)) {
             Some(source) => source,
-            None => match crate::open_raster_lazy(&path) {
+            None => match self.open_source(&path) {
                 Ok(source) => {
                     opened = source;
                     &opened
@@ -803,7 +831,7 @@ impl Reader {
         }
         let path = resolve_reference(&self.base, name, relative);
         if !self.cached.contains_key(&path) {
-            let source = crate::open_raster_lazy(&path)?;
+            let source = self.open_source(&path)?;
             if self.cached.len() >= 32
                 && let Some(oldest) = self.lru.pop_front()
             {
@@ -2386,7 +2414,7 @@ mod tests {
                     let bytes = self::document("<VRTRasterBand dataType=\"Byte\"/>").into_bytes();
                     let policy = crate::stac::AssetReadPolicy::for_document(document).unwrap();
                     policy.as_ref().unwrap().observe_response(document, base);
-                    let raster = open_vrt_document(bytes, base, policy).unwrap();
+                    let raster = open_vrt_document(bytes, base, policy, None).unwrap();
                     let _scope = raster.enter_asset_read().unwrap();
                     for source in [resolve_reference(base, "source.tif", true), resolve_reference(document, "source.tif", true)] {
                         let result = crate::stac::AssetReadPolicy::nested(&source);
@@ -2590,6 +2618,7 @@ mod tests {
             cached: HashMap::new(),
             lru: Default::default(),
             levels: Default::default(),
+            eager_budget: None,
         };
         for index in 0..33 {
             std::fs::write(dir.path().join(format!("{index}.asc")), "ncols 1\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n7\n").unwrap();
@@ -3792,6 +3821,7 @@ mod tests {
                 cached: HashMap::new(),
                 lru: Default::default(),
                 levels: Default::default(),
+                eager_budget: None,
             };
             let parsed = reader.parse_warp().unwrap();
             assert_eq!(parsed.source_overview, expected_level);
@@ -3823,6 +3853,7 @@ mod tests {
                         cached: HashMap::new(),
                         lru: Default::default(),
                         levels: Default::default(),
+                        eager_budget: None,
                     };
                     assert!(reader.parse_warp().is_err());
                 }
@@ -3853,6 +3884,7 @@ mod tests {
                 cached: HashMap::new(),
                 lru: Default::default(),
                 levels: Default::default(),
+                eager_budget: None,
             };
             let parsed = reader.parse_warp().unwrap();
             assert_eq!(parsed.source_overview, Some(1));
@@ -3904,6 +3936,7 @@ mod tests {
             cached: HashMap::new(),
             lru: Default::default(),
             levels: Default::default(),
+            eager_budget: None,
         };
         let scaled = reader.parse_warp().unwrap().options.rpc.unwrap();
         assert_eq!(scaled.line_off, rpc.line_off / 4.);
@@ -3933,6 +3966,7 @@ mod tests {
             cached: HashMap::new(),
             lru: Default::default(),
             levels: Default::default(),
+            eager_budget: None,
         };
         let parsed = reader.parse_warp().unwrap();
         assert_eq!(parsed.options.error_threshold, 0.);

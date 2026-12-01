@@ -464,6 +464,22 @@ pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(us
         // too as the file refreshed (other operations compute every level from the image alone).
         src.attach_managed_ovr(path)?;
     }
+    let mask = if options.external && src.has_sidecar_mask() { Some(MaskSidecar::open(path)?) } else { None };
+    if let Some(mut mask) = mask {
+        let ((sizes, mask), staged) = gtiff_update::stage_update(&target, |f, _| {
+            let refreshed = refresh_with_methods(f, &mut src, options)?;
+            drop(src);
+            let mask = if refreshed.is_empty() {
+                None
+            } else {
+                let images = mask.build_with_methods(&refreshed)?;
+                Some(mask.stage(images)?)
+            };
+            Ok((refreshed.into_iter().map(|(s, _)| s).collect(), mask))
+        })?;
+        publish_sidecars(staged, mask)?;
+        return Ok(sizes);
+    }
     gtiff_update::update_file(&target, move |f| {
         let out = refresh(f, &mut src, options);
         drop(src);
@@ -1042,6 +1058,17 @@ fn complex_method(src: &LazyRaster, method: OverviewResampling) -> Result<()> {
     Ok(())
 }
 
+/// Refuses methods unsupported for palette images (GDAL averages palette colors in RGB rather
+/// than averaging palette indices).
+fn palette_method(is_palette: bool, method: OverviewResampling) -> Result<()> {
+    if is_palette && method == OverviewResampling::Average {
+        return Err(Error::Unsupported(
+            "average overviews of palette images are not supported (GDAL averages their colors): use nearest or mode".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The schedules GDAL computes the levels of `sizes` (largest first, with their blocks) with:
 /// for the data, and for the mask when the raster has one.
 #[allow(clippy::too_many_arguments)]
@@ -1599,11 +1626,7 @@ fn build_new_levels(
     report: &mut Report<'_>,
 ) -> Result<Vec<gw::Image>> {
     warn_integer_precision(src.data_type());
-    if method == OverviewResampling::Average && like.uint(262) == Some(3) {
-        return Err(Error::Unsupported(
-            "average overviews of palette images are not supported (GDAL averages their colors): use nearest or mode".into(),
-        ));
-    }
+    palette_method(like.uint(262) == Some(3), method)?;
     complex_method(src, method)?;
     let (layout, new_compression, ..) = layout_like(like, Some(compression), true, src.data_type())?;
     let old = |size: (usize, usize)| existing.and_then(|dirs| dirs.iter().find(|d| !d.is_mask() && d.size() == size));
@@ -1783,6 +1806,48 @@ impl MaskSidecar {
         override_compression: bool,
         report: &mut Report<'_>,
     ) -> Result<Vec<gw::Image>> {
+        self.build_sized(sizes, method, compression, override_compression, report)
+            .map(|images| images.into_iter().map(|(_, img)| img).collect())
+    }
+
+    /// Rebuilds the mask's overviews for refreshed data levels, using each level's resampling
+    /// method and preserving existing `.msk.ovr` level compression.
+    fn build_with_methods(&mut self, levels: &[((usize, usize), OverviewResampling)]) -> Result<Vec<gw::Image>> {
+        let mut methods: Vec<OverviewResampling> = Vec::new();
+        for &(_, m) in levels {
+            if !methods.contains(&m) {
+                methods.push(m);
+            }
+        }
+        if methods.len() == 1 {
+            let sizes: Vec<(usize, usize)> = levels.iter().map(|&(s, _)| s).collect();
+            return self.build(&sizes, methods[0], "NONE", false, &mut |_| Ok(()));
+        }
+        let mut by_size: Vec<((usize, usize), gw::Image)> = Vec::new();
+        for method in methods {
+            let sizes: Vec<(usize, usize)> = levels.iter().filter(|&&(_, m)| m == method).map(|&(s, _)| s).collect();
+            for (size, img) in self.build_sized(&sizes, method, "NONE", false, &mut |_| Ok(()))? {
+                if !sizes.contains(&size) && by_size.iter().any(|(s, _)| *s == size) {
+                    continue;
+                }
+                match by_size.iter().position(|(s, _)| *s == size) {
+                    Some(i) => by_size[i].1 = img,
+                    None => by_size.push((size, img)),
+                }
+            }
+        }
+        by_size.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+        Ok(by_size.into_iter().map(|(_, img)| img).collect())
+    }
+
+    fn build_sized(
+        &mut self,
+        sizes: &[(usize, usize)],
+        method: OverviewResampling,
+        compression: &str,
+        override_compression: bool,
+        report: &mut Report<'_>,
+    ) -> Result<Vec<((usize, usize), gw::Image)>> {
         let compression = if compression.eq_ignore_ascii_case("JPEG") { "DEFLATE" } else { compression };
         let had: Vec<(usize, usize)> =
             self.existing.as_ref().map_or_else(Vec::new, |t| t.dirs.iter().filter(|d| !d.is_mask()).map(Directory::size).collect());
@@ -1811,7 +1876,7 @@ impl MaskSidecar {
                 }
             }
         }
-        Ok(images.into_iter().map(|(_, img)| img).collect())
+        Ok(images)
     }
 
     /// Computes the mask's levels of `set` in one GDAL pass: block by block (`multiband`), or
@@ -1936,11 +2001,7 @@ fn add_internal<F: Read + Write + Seek>(
     }
     let sizes = sorted_sizes(sizes);
     let main_dir = &tiff.dirs[main];
-    if method == OverviewResampling::Average && main_dir.uint(262) == Some(3) {
-        return Err(Error::Unsupported(
-            "average overviews of palette images are not supported (GDAL averages their colors): use nearest or mode".into(),
-        ));
-    }
+    palette_method(main_dir.uint(262) == Some(3), method)?;
     complex_method(src, method)?;
     // The block of each level: an existing level's own, else the one new images take.
     let (new_layout, ..) = layout_like(main_dir, compression, true, src.data_type())?;
@@ -2131,6 +2192,15 @@ fn delete_internal<F: Read + Write + Seek>(file: &mut F, ignore_cog_layout_break
 
 /// Refreshes the overviews of a TIFF (a GeoTIFF, or the `.ovr` of `src`).
 pub(crate) fn refresh<F: Read + Write + Seek>(file: &mut F, src: &mut LazyRaster, o: &RefreshOptions) -> Result<Vec<(usize, usize)>> {
+    refresh_with_methods(file, src, o).map(|levels| levels.into_iter().map(|(s, _)| s).collect())
+}
+
+/// Refreshes the overviews of a TIFF and returns each refreshed level's size and method.
+fn refresh_with_methods<F: Read + Write + Seek>(
+    file: &mut F,
+    src: &mut LazyRaster,
+    o: &RefreshOptions,
+) -> Result<Vec<((usize, usize), OverviewResampling)>> {
     warn_integer_precision(src.data_type());
     let tiff = gtiff_update::parse(file)?;
     let im = images(&tiff);
@@ -2209,7 +2279,10 @@ pub(crate) fn refresh<F: Read + Write + Seek>(file: &mut F, src: &mut LazyRaster
     if complex && !whole {
         return Err(Error::Unsupported("partial refreshes of complex GeoTIFF overviews are not supported: refresh them whole".into()));
     }
-    for &method in &methods {
+    let src_palette = !src.color_table().is_empty() && gdal_band_count(src) == 1 && matches!(src.data_type(), DataType::U8 | DataType::U16);
+    let main_palette = im.main.is_some_and(|m| tiff.dirs[m].uint(262) == Some(3));
+    for (&(_, i, _), &method) in targets.iter().zip(&methods) {
+        palette_method(main_palette || src_palette || tiff.dirs[i].uint(262) == Some(3), method)?;
         complex_method(src, method)?;
     }
     let mut a = Appender::new(file, tiff.big)?;
@@ -2274,7 +2347,7 @@ pub(crate) fn refresh<F: Read + Write + Seek>(file: &mut F, src: &mut LazyRaster
         }
     }
     a.finish(&dirs)?;
-    Ok(targets.iter().map(|t| t.0).collect())
+    Ok(targets.iter().zip(methods).map(|(t, m)| (t.0, m)).collect())
 }
 
 /// Puts back the pixels (and mask values) of `old` (the level's stored rows `c.rows`) outside

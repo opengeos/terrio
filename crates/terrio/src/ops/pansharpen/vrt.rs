@@ -319,19 +319,26 @@ impl PansharpenVrt {
     /// VRT declares more than `TERRIO_MAX_DECLARED_BYTES` or `TERRIO_MAX_BANDS` allow.
     pub fn into_lazy(self, base: &Path, sources: HashMap<String, LazyRaster>) -> Result<LazyRaster> {
         crate::ops::vrt::validate_supplied_sources(&self.root, &sources)?;
-        let r = self.into_lazy_reference(&base.join("__vrt__.vrt").to_string_lossy(), sources, false)?;
+        let r = self.into_lazy_reference(&base.join("__vrt__.vrt").to_string_lossy(), sources, false, None)?;
         crate::declared::check_lazy(&r)?;
         Ok(r)
     }
     /// Open a trusted description with filesystem and network source resolution enabled.
     pub fn into_lazy_with_files(self, base: &Path, sources: HashMap<String, LazyRaster>) -> Result<LazyRaster> {
-        let r = self.into_lazy_reference(&base.join("__vrt__.vrt").to_string_lossy(), sources, true)?;
+        let r = self.into_lazy_reference(&base.join("__vrt__.vrt").to_string_lossy(), sources, true, None)?;
         crate::declared::check_lazy(&r)?;
         Ok(r)
     }
-    pub(crate) fn into_lazy_reference(self, base: &str, sources: HashMap<String, LazyRaster>, allow_unmapped: bool) -> Result<LazyRaster> {
+    pub(crate) fn into_lazy_reference(
+        self,
+        base: &str,
+        sources: HashMap<String, LazyRaster>,
+        allow_unmapped: bool,
+        eager_budget: Option<(u64, String)>,
+    ) -> Result<LazyRaster> {
         let _depth = OpenDepth::enter()?;
-        let mut cache = Cache { allow_unmapped, base: base.into(), supplied: sources, sources: HashMap::new(), recent: VecDeque::new() };
+        let mut cache =
+            Cache { allow_unmapped, base: base.into(), supplied: sources, sources: HashMap::new(), recent: VecDeque::new(), eager_budget };
         let mut headers = Vec::with_capacity(self.spectral.len() + 1);
         headers.push(cache.get(&self.pan)?.header());
         for source in &self.spectral {
@@ -398,6 +405,7 @@ struct Cache {
     sources: HashMap<String, LazyRaster>,
     supplied: HashMap<String, LazyRaster>,
     recent: VecDeque<String>,
+    eager_budget: Option<(u64, String)>,
 }
 impl Cache {
     fn get(&mut self, source: &Source) -> Result<&mut LazyRaster> {
@@ -409,7 +417,10 @@ impl Cache {
         }
         let key = crate::ops::vrt::resolve_reference(&self.base, &source.name, source.relative);
         if !self.sources.contains_key(&key) {
-            let raster = crate::open_raster_lazy(&key)?;
+            let raster = match &self.eager_budget {
+                Some((max_bytes, option)) => LazyRaster::open_with_eager_budget(&key, *max_bytes, option)?,
+                None => crate::open_raster_lazy(&key)?,
+            };
             if self.sources.len() >= 32
                 && let Some(name) = self.recent.pop_front()
             {
@@ -711,6 +722,7 @@ mod tests {
                 sources: HashMap::new(),
                 supplied: HashMap::new(),
                 recent: VecDeque::new(),
+                eager_budget: None,
             },
         };
         assert!(reader.read(0, Window::new(0, 0, usize::MAX, 2), &[]).unwrap_err().to_string().contains("window size overflow"));
@@ -733,6 +745,7 @@ mod tests {
             sources: HashMap::new(),
             supplied: HashMap::from([("uploaded".into(), LazyRaster::from(header(1, 1.)))]),
             recent: VecDeque::new(),
+            eager_budget: None,
         };
         let sources = (0..33)
             .map(|i| {
@@ -773,6 +786,7 @@ mod tests {
             sources: HashMap::new(),
             supplied: HashMap::new(),
             recent: VecDeque::new(),
+            eager_budget: None,
         };
         assert_eq!(cache.get(&Source { name: name.clone(), relative: false, band: 1 }).unwrap().width(), 1);
         assert_eq!(cache.get(&Source { name, relative: true, band: 1 }).unwrap().width(), 2);

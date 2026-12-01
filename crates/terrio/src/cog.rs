@@ -1042,7 +1042,7 @@ impl LazyRaster {
             return result.map(Some);
         }
         if crate::dataset::is_vrt_location(path) {
-            return crate::ops::vrt::open_virtual_raster(path).map(Some);
+            return crate::ops::vrt::open_virtual_raster_with_eager_budget(path, eager_budget).map(Some);
         }
         if let Some(result) = crate::drivers::open_lazy(path) {
             return result.map(Some);
