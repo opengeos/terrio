@@ -96,6 +96,48 @@ fn gdal_driver_listed() {
     assert_eq!(terrio::gdal_backend::strip_prefix("x.hdf"), None);
 }
 
+/// GDAL 3.10.3: a native execution limit refuses backend work before touching its output.
+#[test]
+fn scoped_limits_refuse_gdal_work_and_preserve_existing_outputs() {
+    fn refused<T>(result: terrio::Result<T>) {
+        assert!(matches!(result, Err(terrio::Error::Unsupported(_))));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let raster_path = dir.path().join("raster.tif");
+    let raster_path = raster_path.to_str().unwrap();
+    let vector_path = dir.path().join("vector.geojson");
+    let vector_path = vector_path.to_str().unwrap();
+    let raster = sample();
+    let layers = [sample_layer()];
+    let options = terrio::VectorOpenOptions::default();
+    terrio::gdal_backend::write_raster(&raster, raster_path, "GTiff", &[]).unwrap();
+    terrio::gdal_backend::write_vector(&layers, vector_path, "GeoJSON", &[], &[]).unwrap();
+    assert_same_raster(&terrio::gdal_backend::open_raster(raster_path).unwrap(), &raster, "unrestricted backend read");
+    let raster_bytes = std::fs::read(raster_path).unwrap();
+    let vector_bytes = std::fs::read(vector_path).unwrap();
+
+    for limit in [1, 2] {
+        terrio::with_thread_limit(std::num::NonZeroUsize::new(limit).unwrap(), || {
+            refused(terrio::gdal_backend::open_raster(raster_path));
+            refused(terrio::open_raster(&format!("GDAL:{raster_path}")));
+            refused(terrio::gdal_backend::open_bytes(raster_bytes.clone(), "raster.tif"));
+            refused(terrio::gdal_backend::open_vector(vector_path, &options));
+            refused(terrio::gdal_backend::open_vector_bytes(vector_bytes.clone(), "vector.geojson", &options));
+            refused(terrio::gdal_backend::write_raster(&raster, raster_path, "GTiff", &[]));
+            refused(terrio::gdal_backend::write_vector(&layers, vector_path, "GeoJSON", &[], &[]));
+            refused(terrio::gdal_backend::write_raster_bytes(&raster, "raster.tif", "GTiff", &[]));
+            refused(terrio::gdal_backend::write_vector_bytes(&layers, "vector.geojson", "GeoJSON", &[], &[]));
+        });
+        assert_eq!(std::fs::read(raster_path).unwrap(), raster_bytes);
+        assert_eq!(std::fs::read(vector_path).unwrap(), vector_bytes);
+    }
+
+    assert_same_raster(&terrio::gdal_backend::open_raster(raster_path).unwrap(), &raster, "backend restored after scope");
+    let vector = terrio::gdal_backend::open_vector(vector_path, &options).unwrap();
+    assert_eq!(vector.layers[0].features.len(), layers[0].features.len());
+}
+
 /// GDAL 3.12.1 identifies TIFF content under a /vsimem GRIB name without its optional GRIB driver.
 /// The GRIB name sends the native lazy opener to the filesystem, where it returns NotFound.
 #[cfg(feature = "grib")]
