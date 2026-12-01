@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import copy
 import math
-from collections.abc import Hashable, Iterable
+from collections.abc import Hashable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import xarray
 from affine import Affine
 
+from terrio import _terrio
 from terrio.rio import features, warp, windows
 from terrio.rio.enums import Resampling
 from terrio.rio.transform import apply, compose
@@ -409,6 +410,81 @@ def make_dst_affine(
     )
 
 
+def _clip_window(
+    geometries: Any, transform: Affine, width: int, height: int
+) -> windows.Window | None:
+    """Returns a padded pixel window enclosing `geometries`, or None when bounds are unavailable.
+
+    Returns an empty `Window(0, 0, 0, 0)` when the geometries cannot intersect the grid.
+    """
+    if width <= 0 or height <= 0:
+        return windows.Window(0, 0, 0, 0)
+    try:
+        inv = ~transform
+    except Exception:
+        return None
+    if isinstance(geometries, _terrio.Layer):
+        layer_bounds = geometries.bounds
+        if layer_bounds is None:
+            return windows.Window(0, 0, 0, 0)
+        minx, miny, maxx, maxy = layer_bounds
+    else:
+        # Derive bounds directly from coordinates rather than trusting any
+        # GeoJSON `bbox` member, which may be stale or 3-D (6 elements).
+        minx = math.inf
+        miny = math.inf
+        maxx = -math.inf
+        maxy = -math.inf
+        found = False
+        for geom in geometries:
+            if geom is None:
+                continue
+            mapping = features._geo_interface(geom)
+            if not isinstance(mapping, Mapping):
+                return None
+            if mapping.get("type") == "Feature" and mapping.get("geometry") is None:
+                continue
+            inner = mapping.get("geometry") or mapping
+            if not isinstance(inner, Mapping) or not (
+                "coordinates" in inner or "geometries" in inner or "features" in inner
+            ):
+                return None
+            try:
+                for x, y in features._coords(inner):
+                    if not (math.isfinite(x) and math.isfinite(y)):
+                        return None
+                    if x < minx:
+                        minx = x
+                    if y < miny:
+                        miny = y
+                    if x > maxx:
+                        maxx = x
+                    if y > maxy:
+                        maxy = y
+                    found = True
+            except (TypeError, ValueError, KeyError, IndexError):
+                return None
+        if not found:
+            return windows.Window(0, 0, 0, 0)
+    if not all(math.isfinite(v) for v in (minx, miny, maxx, maxy)):
+        return None
+    corners = (
+        apply(inv, minx, miny),
+        apply(inv, minx, maxy),
+        apply(inv, maxx, miny),
+        apply(inv, maxx, maxy),
+    )
+    cols = [c[0] for c in corners]
+    rows = [c[1] for c in corners]
+    col_start = max(0, math.floor(min(cols)) - 1)
+    col_stop = min(width, math.ceil(max(cols)) + 1)
+    row_start = max(0, math.floor(min(rows)) - 1)
+    row_stop = min(height, math.ceil(max(rows)) + 1)
+    if col_stop <= col_start or row_stop <= row_start:
+        return windows.Window(0, 0, 0, 0)
+    return windows.Window(col_start, row_start, col_stop - col_start, row_stop - row_start)
+
+
 def clip_xarray(
     xds: xarray.DataArray,
     *,
@@ -430,15 +506,29 @@ def clip_xarray(
         xarray.DataArray: The clipped array.
     """
     acc = xds.terrio
+    height, width = int(acc.height), int(acc.width)
+    transform = acc.transform(recalc=True)
+    if not isinstance(geometries, _terrio.Layer):
+        geometries = list(geometries)
+    target = xds
+    if drop and not invert:
+        win = _clip_window(geometries, transform, width, height)
+        if win is not None:
+            if win.width <= 0 or win.height <= 0:
+                return xds.terrio.isel_window(windows.Window(0, 0, 0, 0))
+            if win.width < width or win.height < height:
+                target = xds.terrio.isel_window(win)
+                height, width = int(win.height), int(win.width)
+                transform = windows.transform(win, transform)
     clip_mask_arr = features.geometry_mask(
         geometries=geometries,
-        out_shape=(int(acc.height), int(acc.width)),
-        transform=acc.transform(recalc=True),
+        out_shape=(height, width),
+        transform=transform,
         invert=not invert,
         all_touched=all_touched,
     )
     clip_mask_xray = xarray.DataArray(clip_mask_arr, dims=(acc.y_dim, acc.x_dim))
-    cropped_ds = xds.where(clip_mask_xray)
+    cropped_ds = target.where(clip_mask_xray)
     if drop:
         cropped_ds.terrio.set_spatial_dims(x_dim=acc.x_dim, y_dim=acc.y_dim, inplace=True)
         cropped_ds = cropped_ds.terrio.isel_window(

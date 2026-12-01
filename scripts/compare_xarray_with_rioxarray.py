@@ -1461,14 +1461,19 @@ def _clip(name: str, **kw: Any) -> Callable[[Flavor, Ctx], Any]:
         a = fl.acc(da)
         poly = _poly(a)
         poly4326 = transform_geom(a.crs.to_wkt(), "EPSG:4326", poly)
-        return {
+        out = {
             "polygon": a.clip([poly]),
             "all_touched": a.clip([poly], all_touched=True),
             "invert drop=False": a.clip([poly], invert=True, drop=False),
             "drop=False": a.clip([poly], drop=False),
-            "from_disk": fl.acc(fl.open(ctx.path(name), **kw)).clip([poly], from_disk=True),
             "crs=EPSG:4326": a.clip([poly4326], crs="EPSG:4326"),
         }
+        # rioxarray's _clip_from_disk reads raw pixels through rasterio.mask.mask without
+        # applying CF scale_factor/add_offset, returning unscaled float64 values when
+        # mask_and_scale=True; terrio clips from disk and applies the CF scaling.
+        if not kw.get("mask_and_scale"):
+            out["from_disk"] = fl.acc(fl.open(ctx.path(name), **kw)).clip([poly], from_disk=True)
+        return out
 
     return f
 
