@@ -471,6 +471,7 @@ pub fn info_path(path: &str, options: &InfoOptions) -> crate::Result<Info> {
         let mut r = r?;
         // Refused as an open refuses it, before statistics decode it (see `crate::declared`).
         crate::declared::check_lazy(&r)?;
+        r.find_sidecar_ovr(path)?;
         return Ok(Info::Raster(Box::new(lazy_raster_info_at(&mut r, options, Some(path))?)));
     }
     #[cfg(feature = "pointcloud")]
@@ -508,7 +509,11 @@ pub fn info_path(path: &str, options: &InfoOptions) -> crate::Result<Info> {
     }
     #[cfg_attr(not(feature = "sqlite"), allow(unused_mut))]
     let mut summary = match crate::open(path)? {
-        Dataset::Raster(r) => Info::Raster(Box::new(raster_info_at(&r, options, Some(path), None))),
+        Dataset::Raster(r) => {
+            let mut lazy = LazyRaster::from(r);
+            lazy.find_sidecar_ovr(path)?;
+            Info::Raster(Box::new(lazy_raster_info_at(&mut lazy, options, Some(path))?))
+        }
         Dataset::Vector(v) => Info::Vector(vector_info(&v)),
     };
     // A GeoPackage's raster tables: all of them besides vector layers, or besides the first.

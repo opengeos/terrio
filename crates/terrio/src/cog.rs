@@ -844,7 +844,7 @@ impl LazyRaster {
     /// open; resource-limit refusals (`TERRIO_MAX_DECLARED_BYTES`, `TERRIO_MAX_BANDS`,
     /// `TiffReadLimits`) propagate as [`Error::ResourceLimit`], matching GeoTIFF `.tif.ovr` and
     /// `.msk` sidecars.
-    fn find_sidecar_ovr(&mut self, path: &str) -> Result<()> {
+    pub(crate) fn find_sidecar_ovr(&mut self, path: &str) -> Result<()> {
         if matches!(self.inner, Inner::Tiff(_)) || crate::config::sidecars_disabled() {
             return Ok(());
         }

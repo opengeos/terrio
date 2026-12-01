@@ -98,6 +98,10 @@ fn builds_and_rebuilds_sidecar_without_changing_source() {
 
     let mut raster = LazyRaster::open(name).unwrap();
     assert_eq!(raster.overviews(), LEVELS);
+    let terrio::info::Info::Raster(info) = terrio::info::info_path(name, &Default::default()).unwrap() else {
+        panic!("expected raster info");
+    };
+    assert_eq!(info.overviews, LEVELS.map(|(w, h)| [w, h]));
     // As GDAL's EHdr band (also checked with GDAL 3.12.1), the base reports the header's
     // f64 declaration. Its Float32 pixels and the TIFF overview sentinel are rounded to f32.
     assert_eq!(raster.nodata(), Some(-0.1));

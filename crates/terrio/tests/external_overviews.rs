@@ -1086,6 +1086,105 @@ fn non_tiff_ovr_ignores_invalid_and_respects_config_and_allow_list() {
     }
 }
 
+/// `terrio::info::info_path` exposes external `.ovr` overviews consistently for EHdr and every
+/// other local non-TIFF raster format (matching `LazyRaster::overviews()`), honors
+/// `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR`, and still checks `TERRIO_MAX_DECLARED_BYTES`
+/// before summarizing the raster.
+#[test]
+fn info_path_reports_external_ovr_across_local_formats() {
+    use std::collections::HashMap;
+    use terrio::info::{Info, InfoOptions, info_path};
+    use terrio::ops::Resampling;
+    use terrio::ops::overview::{OverviewOptions, add_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (32usize, 24usize);
+    let data: Vec<u8> = (0..w * h).map(|i| ((i * 11 + 5) % 251) as u8).collect();
+    let cfg = RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::U8, ..Default::default() };
+    let mut base_ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::U8(data.clone())).unwrap(), false);
+    let gt = [100.0, 5.0, 0.0, 200.0, 0.0, -5.0];
+    base_ds.set_geo_transform(gt);
+
+    let ref_tif = dir.path().join("ref.tif");
+    terrio::write_raster_dataset(&base_ds, ref_tif.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    add_overviews(
+        ref_tif.to_str().unwrap(),
+        &OverviewOptions { external: true, levels: vec![2, 4], resampling: Resampling::Average, ..Default::default() },
+    )
+    .unwrap();
+    let ovr_bytes = std::fs::read(format!("{}.ovr", ref_tif.display())).unwrap();
+
+    // EHdr (`.bil` + `.hdr`)
+    let ehdr_path = dir.path().join("grid.bil");
+    std::fs::write(&ehdr_path, &data).unwrap();
+    std::fs::write(
+        ehdr_path.with_extension("hdr"),
+        format!("NCOLS {w}\nNROWS {h}\nNBANDS 1\nNBITS 8\nBYTEORDER I\nLAYOUT BIL\nULXMAP 102.5\nULYMAP 197.5\nXDIM 5\nYDIM 5\n"),
+    )
+    .unwrap();
+
+    // ENVI, PNG, JPEG, Imagine, VRT (and JP2 when compiled in)
+    let envi_path = dir.path().join("grid.bin");
+    terrio::write_raster_dataset(
+        &base_ds,
+        envi_path.to_str().unwrap(),
+        &RasterWriteOptions { driver: Some(terrio::formats::RasterDriver::ENVI), ..Default::default() },
+    )
+    .unwrap();
+    let png_path = dir.path().join("image.png");
+    terrio::write_raster_dataset(&base_ds, png_path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let jpg_path = dir.path().join("image.jpg");
+    terrio::write_raster_dataset(&base_ds, jpg_path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let img_path = dir.path().join("image.img");
+    write_minimal_imagine(&img_path, w as u32, h as u32, &data);
+    let vrt_path = dir.path().join("mosaic.vrt");
+    write_single_source_vrt(&vrt_path, "ref.tif", w, h, gt);
+
+    let mut cases: Vec<(&str, std::path::PathBuf)> = vec![
+        ("EHdr", ehdr_path.clone()),
+        ("ENVI", envi_path),
+        ("PNG", png_path),
+        ("JPEG", jpg_path),
+        ("Imagine", img_path),
+        ("VRT", vrt_path),
+    ];
+    #[cfg(feature = "jp2")]
+    {
+        let jp2_path = dir.path().join("image.jp2");
+        terrio::write_raster_dataset(&base_ds, jp2_path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+        cases.push(("JP2", jp2_path));
+    }
+
+    for (label, path) in &cases {
+        let p = path.to_str().unwrap();
+        std::fs::write(format!("{p}.ovr"), &ovr_bytes).unwrap();
+        let Info::Raster(info) = info_path(p, &InfoOptions::default()).unwrap() else {
+            panic!("{label}: expected raster info");
+        };
+        assert_eq!(info.overviews, vec![[16, 12], [8, 6]], "{label}: info_path overviews");
+        let text = Info::Raster(info).to_text();
+        assert!(text.contains("Overviews: 16x12, 8x6"), "{label}: text missing overviews:\n{text}");
+
+        // Sidecar discovery stays suppressed under EMPTY_DIR.
+        terrio::config::push_scope(HashMap::from([("TERRIO_DISABLE_READDIR_ON_OPEN".to_string(), Some("EMPTY_DIR".to_string()))]));
+        let suppressed = info_path(p, &InfoOptions::default());
+        terrio::config::pop_scope();
+        let Info::Raster(suppressed_info) = suppressed.unwrap() else {
+            panic!("{label}: expected raster info under EMPTY_DIR");
+        };
+        if *label != "JP2" {
+            assert!(suppressed_info.overviews.is_empty(), "{label}: EMPTY_DIR should hide .ovr");
+        }
+    }
+
+    // `declared::check_lazy` still refuses an oversized EHdr raster before summarizing.
+    let ehdr = ehdr_path.to_str().unwrap();
+    terrio::config::push_scope(HashMap::from([("TERRIO_MAX_DECLARED_BYTES".to_string(), Some("16".to_string()))]));
+    let refused = info_path(ehdr, &InfoOptions::default());
+    terrio::config::pop_scope();
+    assert!(matches!(refused, Err(terrio::Error::ResourceLimit(_))), "expected ResourceLimit, got {refused:?}");
+}
+
 /// Live comparison against GDAL 3.13.3 (`TERRIO_GDAL_PYTHON`, defaulting to `python3`):
 /// builds `.ovr` sidecars with GDAL for VRT, PNG (Byte, RGB, RGBA, UInt16, odd 2601x1801,
 /// masked + `.msk.ovr`), JPEG, Imagine (`.img`), AAIGrid (`.asc`), EHdr (`.flt`), ENVI (`.bin`),
@@ -1298,6 +1397,9 @@ with open(os.path.join(d, "meta.json"), "w") as f:
 
     for case in meta["cases"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
+        if name == "jp2_ovr" && !cfg!(feature = "jp2") {
+            continue;
+        }
         let path = case["path"].as_str().unwrap();
         let want_ovrs: Vec<(usize, usize)> = case["overviews"]
             .as_array()
@@ -1307,6 +1409,10 @@ with open(os.path.join(d, "meta.json"), "w") as f:
             .collect();
         let mut r = LazyRaster::open(path).unwrap();
         assert_eq!(r.overviews(), want_ovrs, "{name}: overviews");
+        let terrio::info::Info::Raster(info) = terrio::info::info_path(path, &Default::default()).unwrap() else {
+            panic!("{name}: expected raster info");
+        };
+        assert_eq!(info.overviews, want_ovrs.iter().map(|&(w, h)| [w, h]).collect::<Vec<_>>(), "{name}: info_path overviews");
 
         for lvl in case["levels"].as_array().unwrap() {
             let idx = lvl["index"].as_u64().unwrap() as usize;
