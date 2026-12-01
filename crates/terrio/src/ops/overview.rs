@@ -433,7 +433,8 @@ pub fn delete_overviews_from_bytes(tiff: &[u8], options: &DeleteOptions) -> Resu
 /// over some extents only (`gdal raster overview refresh`, `gdaladdo
 /// -partial_refresh_from_projwin`). Returns the sizes of the overviews refreshed. Refreshing the
 /// `.ovr` sidecar leaves the source file itself as it is: it may be read-only and of any format
-/// supported for external overviews.
+/// supported for external overviews (partial extent refreshes via `bbox` currently require a
+/// GeoTIFF source).
 pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(usize, usize)>> {
     let file = if options.external { gtiff_update::local_file(path)? } else { gtiff_update::writable_local_file(path)? };
     let mut src = open_source(path, options.external)?;
@@ -445,19 +446,22 @@ pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(us
         gtiff_update::writable_local_file(&target.to_string_lossy())?;
     }
     // Over an extent, the sidecar keeps its other pixels from the raster's overviews, which are
-    // its internal ones when a GeoTIFF has them.
-    if options.external
-        && !options.bbox.is_empty()
-        && src.driver() == RasterDriver::GTiff
-        && parse_file(std::path::Path::new(path))?.dirs.iter().any(Directory::is_overview)
-    {
-        return Err(Error::InvalidArgument(format!(
-            "'{path}' has internal overviews: its external overviews cannot be refreshed over an extent"
-        )));
-    }
-    // Otherwise they are the `.ovr`'s, attached under `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR`
-    // too as the file refreshed (other operations compute every level from the image alone).
-    if options.external && !options.bbox.is_empty() && src.driver() == RasterDriver::GTiff {
+    // its internal ones when a GeoTIFF has them. Non-GeoTIFF sources do not yet attach their
+    // `.ovr` sidecar on open, so partial external refresh is currently limited to GeoTIFF sources.
+    if options.external && !options.bbox.is_empty() {
+        if src.driver() != RasterDriver::GTiff {
+            return Err(Error::Unsupported(format!(
+                "partial external overview refresh over an extent is only supported for GeoTIFF sources, not {} ('{path}')",
+                src.driver().name()
+            )));
+        }
+        if parse_file(std::path::Path::new(path))?.dirs.iter().any(Directory::is_overview) {
+            return Err(Error::InvalidArgument(format!(
+                "'{path}' has internal overviews: its external overviews cannot be refreshed over an extent"
+            )));
+        }
+        // Otherwise they are the `.ovr`'s, attached under `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR`
+        // too as the file refreshed (other operations compute every level from the image alone).
         src.attach_managed_ovr(path)?;
     }
     gtiff_update::update_file(&target, move |f| {

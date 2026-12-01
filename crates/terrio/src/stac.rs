@@ -2444,13 +2444,21 @@ fn search_request(source: &str, filters: &Filters) -> Request {
 
 /// Opens a `STAC:` asset or `STACIT:` mosaic lazily. `None` when `path` is neither.
 pub(crate) fn open_lazy(path: &str) -> Option<Result<LazyRaster>> {
+    open_lazy_with_eager_budget(path, None)
+}
+
+/// Like [`open_lazy`], forwarding `eager_budget` when a `STAC:` asset resolves to an eager format.
+pub(crate) fn open_lazy_with_eager_budget(path: &str, eager_budget: Option<(u64, &str)>) -> Option<Result<LazyRaster>> {
     if let Some(r) = crate::stacta::open_lazy(path) {
         return Some(r);
     }
     Some(match parse_name(path)? {
-        Name::Asset { item, asset } => {
-            asset_target(&item, &asset).and_then(|(href, item)| with_asset_read(&item, &href, || LazyRaster::open(&href)))
-        }
+        Name::Asset { item, asset } => asset_target(&item, &asset).and_then(|(href, item)| {
+            with_asset_read(&item, &href, || match eager_budget {
+                Some((max_bytes, option)) => LazyRaster::open_with_eager_budget(&href, max_bytes, option),
+                None => LazyRaster::open(&href),
+            })
+        }),
         Name::Mosaic { source, filters } => (|| {
             filters.check()?;
             let mut request = search_request(&source, &filters);

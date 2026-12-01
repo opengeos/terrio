@@ -818,7 +818,9 @@ def suite_raster_manage(ctx):
                   "and real DEM subset updates: masks, mask blocks, type, nodata, CRS and "
                   "geotransform exact; "
                   "pixel values exact or within 2e-7 relative and 1e-6 absolute tolerance. "
-                  "EHdr external overview round trips with exact nodata and a 4e-6 Float32 value tolerance.")
+                  "EHdr external overview round trips with exact nodata and a 4e-6 Float32 value tolerance; "
+                  "non-GeoTIFF external overviews across VRT, PNG, JPEG, JP2, Imagine and ENVI with exact "
+                  "integer samples and masks and a 1e-4 Float32 absolute tolerance.")
     missing = missing_modules("osgeo", "numpy")
     if missing:
         suite.skipped = "needs the Python modules " + ", ".join(missing)
@@ -844,8 +846,14 @@ def suite_raster_manage(ctx):
         suite.cases.append(Case("raster management", "EHdr external overview round trips", TOLERANCE if code == 0 else DIFFERS,
                                 "Exact dimensions, data types, nodata, validity and integer samples; Float32 absolute tolerance 4e-6"
                                 if code == 0 else tail(out or err)))
+        code, out, err = run(["cargo", "test", "--release", "-p", "terrio", "--test", "external_overviews", "--", "--ignored"])
+        suite.cases.append(Case("raster management", "Non-GeoTIFF external overviews across formats", TOLERANCE if code == 0 else DIFFERS,
+                                "Exact dimensions, band counts, masks and integer samples across VRT, PNG, JPEG, JP2, Imagine and ENVI; Float32 absolute tolerance 1e-4"
+                                if code == 0 else tail(out or err)))
     else:
         suite.cases.append(Case("raster management", "EHdr external overview round trips", NOT_COMPARED,
+                                "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
+        suite.cases.append(Case("raster management", "Non-GeoTIFF external overviews across formats", NOT_COMPARED,
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
     return suite
 

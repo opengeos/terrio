@@ -799,43 +799,52 @@ impl LazyRaster {
     /// whole into memory rather than read lazily) to `max_eager_bytes`. Lazy formats bypass the
     /// eager budget and continue to follow any caller-configured `TERRIO_MAX_DECLARED_BYTES`.
     /// When `max_eager_bytes` is `0`, eager-only formats are refused without decoding.
+    ///
+    /// For eager-only formats whose reader checks `TERRIO_MAX_DECLARED_BYTES` on the calling
+    /// thread after reading the header, the cap is enforced before pixel decoding via a
+    /// thread-local `TERRIO_MAX_DECLARED_BYTES` override (`config::with_options`). Any reader
+    /// that decodes without such a calling-thread header check (or on worker threads that do not
+    /// inherit the thread-local scope) is still bounded by a post-open size check.
     pub(crate) fn open_with_eager_budget(path: &str, max_eager_bytes: u64, option_name: &str) -> Result<Self> {
         let policy = crate::stac::AssetReadPolicy::nested(path)?;
         let _scope = policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()?;
         crate::formats::check_allowed(path, Some(crate::formats::Kind::Raster))?;
-        let mut r = match Self::open_lazy_without_sidecars(path).map_err(|e| e.naming_local_file(path))? {
-            Some(r) => {
-                crate::declared::check_lazy(&r)?;
-                if !r.is_lazy() {
-                    check_eager_budget(&r, path, max_eager_bytes, option_name)?;
+        let mut r =
+            match Self::open_lazy_without_sidecars(path, Some((max_eager_bytes, option_name))).map_err(|e| e.naming_local_file(path))? {
+                Some(r) => {
+                    crate::declared::check_lazy(&r)?;
+                    // All lazy openers return `Inner::Tiff` / `Inner::Source`, except `STAC:` assets
+                    // which already forward `eager_budget` above; keep a post-open check as a guard.
+                    if !r.is_lazy() {
+                        check_eager_budget(&r, path, max_eager_bytes, option_name)?;
+                    }
+                    r
                 }
-                r
-            }
-            None => {
-                let user_limit = crate::declared::max_declared_bytes()?;
-                if max_eager_bytes == 0 {
-                    return Err(Error::ResourceLimit(format!(
-                        "'{path}' is read eagerly and exceeds the external overview memory budget {option_name}=0"
-                    )));
-                }
-                let use_eager_cap = user_limit.is_none_or(|limit| max_eager_bytes < limit);
-                let opened = if use_eager_cap {
-                    let cap = max_eager_bytes.to_string();
-                    crate::config::with_options(&[(crate::declared::MAX_DECLARED_BYTES_OPTION, cap.as_str())], || {
+                None => {
+                    let user_limit = crate::declared::max_declared_bytes()?;
+                    if max_eager_bytes == 0 {
+                        return Err(Error::ResourceLimit(format!(
+                            "'{path}' is read eagerly and exceeds the external overview memory budget {option_name}=0"
+                        )));
+                    }
+                    let use_eager_cap = user_limit.is_none_or(|limit| max_eager_bytes < limit);
+                    let opened = if use_eager_cap {
+                        let cap = max_eager_bytes.to_string();
+                        crate::config::with_options(&[(crate::declared::MAX_DECLARED_BYTES_OPTION, cap.as_str())], || {
+                            Self::open_eager_without_sidecars(path)
+                        })
+                        .map_err(|e| rewrite_eager_budget_error(e, path, max_eager_bytes, option_name))
+                    } else {
                         Self::open_eager_without_sidecars(path)
-                    })
-                    .map_err(|e| rewrite_eager_budget_error(e, path, max_eager_bytes, option_name))
-                } else {
-                    Self::open_eager_without_sidecars(path)
-                };
-                let r = opened.map_err(|e| e.naming_local_file(path))?;
-                crate::declared::check_lazy(&r)?;
-                if use_eager_cap {
-                    check_eager_budget(&r, path, max_eager_bytes, option_name)?;
+                    };
+                    let r = opened.map_err(|e| e.naming_local_file(path))?;
+                    crate::declared::check_lazy(&r)?;
+                    if use_eager_cap {
+                        check_eager_budget(&r, path, max_eager_bytes, option_name)?;
+                    }
+                    r
                 }
-                r
-            }
-        };
+            };
         r.find_sidecar_mask(path)?;
         if r.asset_policy.is_none() {
             r.asset_policy = policy;
@@ -844,17 +853,17 @@ impl LazyRaster {
     }
 
     fn open_without_sidecars(path: &str) -> Result<Self> {
-        match Self::open_lazy_without_sidecars(path)? {
+        match Self::open_lazy_without_sidecars(path, None)? {
             Some(r) => Ok(r),
             None => Self::open_eager_without_sidecars(path),
         }
     }
 
-    fn open_lazy_without_sidecars(path: &str) -> Result<Option<Self>> {
+    fn open_lazy_without_sidecars(path: &str, eager_budget: Option<(u64, &str)>) -> Result<Option<Self>> {
         if let Some(result) = crate::catalog::open_lazy(path) {
             return result.map(Some);
         }
-        if let Some(result) = crate::stac::open_lazy(path) {
+        if let Some(result) = crate::stac::open_lazy_with_eager_budget(path, eager_budget) {
             return result.map(Some);
         }
         if crate::dataset::is_vrt_location(path) {

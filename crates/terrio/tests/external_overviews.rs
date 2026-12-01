@@ -750,6 +750,7 @@ fn external_overviews_build_for_non_geotiff_formats_without_touching_readonly_so
     let img_vals: Vec<u8> = (0..w * h).map(|i| ((i * 19 + 3) % 251) as u8).collect();
     std::fs::write(&img, minimal_imagine(w as u32, h as u32, &img_vals)).unwrap();
 
+    #[cfg_attr(not(feature = "jp2"), allow(unused_mut))]
     let mut cases: Vec<(&str, std::path::PathBuf, usize, DataType)> = vec![
         ("vrt", vrt, 3, DataType::U8),
         ("png_rgb", png_rgb, 3, DataType::U8),
@@ -815,6 +816,17 @@ fn external_overviews_build_for_non_geotiff_formats_without_touching_readonly_so
             assert_eq!(ovr.nodata(), Some(-9999.0), "{label}: nodata mismatch");
         }
         drop(ovr);
+
+        // Partial external refresh (bbox) on non-GeoTIFF sources returns Unsupported and leaves `.ovr` untouched.
+        let ovr_before = std::fs::read(&ovr_path).unwrap();
+        let partial_err =
+            refresh_overviews(name, &RefreshOptions { external: true, bbox: vec![[0.0, 0.0, 10.0, 10.0]], ..Default::default() })
+                .unwrap_err();
+        assert!(
+            matches!(partial_err, terrio::Error::Unsupported(_)),
+            "{label}: expected Unsupported for partial bbox refresh, got {partial_err:?}"
+        );
+        assert_eq!(std::fs::read(&ovr_path).unwrap(), ovr_before, "{label}: .ovr modified on unsupported partial refresh");
 
         // Whole external refresh succeeds while source remains read-only.
         let refreshed = refresh_overviews(name, &RefreshOptions { external: true, ..Default::default() }).unwrap();
@@ -1006,7 +1018,7 @@ fn eager_overview_memory_budget_bounds_eager_formats_and_allows_lazy_formats() {
 /// Imagine (`.img`) on odd-sized multi-level fixtures with nodata and masks.
 #[test]
 #[ignore = "requires gdaladdo, gdalinfo, gdal_translate and GDAL Python bindings"]
-fn gdal_313_parity_for_external_overviews_across_formats() {
+fn gdal_parity_for_external_overviews_across_formats() {
     use std::process::Command;
     use terrio::ops::Resampling;
     use terrio::ops::overview::{OverviewOptions, add_overviews};
