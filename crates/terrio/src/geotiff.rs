@@ -757,10 +757,11 @@ impl GeoTags {
         // as GDAL reads them.
         for (band, table) in pam.band_color_table {
             if band == 1 {
-                self.color_table = table;
-                if let Some(properties) = self.band_properties.first_mut() {
-                    properties.color_interp = Some("Palette".into());
-                }
+                self.color_table = table.clone();
+            }
+            if let Some(properties) = band.checked_sub(1).and_then(|i| self.band_properties.get_mut(i)) {
+                properties.color_table = table;
+                properties.color_interp = Some("Palette".into());
             }
         }
         for (band, color) in pam.band_color_interp {

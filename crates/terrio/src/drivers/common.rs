@@ -1011,7 +1011,7 @@ pub(crate) fn pam_xml(crs: Option<&CrsInfo>, nodata: Option<f64>, bands: usize) 
     pam_xml_with_bands(crs, nodata, bands, &[], &[])
 }
 
-/// The text of a `.aux.xml` sidecar with optional CRS, per-band nodata, color table (band 1),
+/// The text of a `.aux.xml` sidecar with optional CRS, per-band nodata, per-band color tables,
 /// category names and raster attribute tables; `None` when there is nothing to record.
 pub(crate) fn pam_xml_with_bands(
     crs: Option<&CrsInfo>,
@@ -1022,10 +1022,17 @@ pub(crate) fn pam_xml_with_bands(
 ) -> Option<String> {
     let wkt = crs.and_then(esri_wkt);
     let band_count = bands.max(band_metadata.len()).max(usize::from(!color_table.is_empty()));
+    let band_ct = |i: usize| {
+        band_metadata
+            .get(i)
+            .map(|m| m.color_table.as_slice())
+            .filter(|t| !t.is_empty())
+            .or_else(|| (i == 0 && !color_table.is_empty()).then_some(color_table))
+    };
     let has_band_data = (0..band_count).any(|i| {
         let meta = band_metadata.get(i);
         (nodata.is_some() && i < bands)
-            || (i == 0 && !color_table.is_empty())
+            || band_ct(i).is_some()
             || meta.is_some_and(|m| !m.categories.is_empty() || m.rat.as_ref().is_some_and(|r| !r.is_empty()))
     });
     if wkt.is_none() && !has_band_data {
@@ -1038,7 +1045,7 @@ pub(crate) fn pam_xml_with_bands(
     }
     for i in 0..band_count {
         let nd = nodata.filter(|_| i < bands);
-        let ct = if i == 0 && !color_table.is_empty() { Some(color_table) } else { None };
+        let ct = band_ct(i);
         let meta = band_metadata.get(i);
         let cats = meta.map_or(&[][..], |m| m.categories.as_slice());
         let rat = meta.and_then(|m| m.rat.as_ref()).filter(|r| !r.is_empty());

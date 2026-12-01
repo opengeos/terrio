@@ -298,6 +298,18 @@ impl RasterDataset {
         })
     }
 
+    /// The color table of a one-based band, `(red, green, blue, alpha)` entries from index 0, as
+    /// GDAL's `GetColorTable` reports it; empty when the band has none.
+    pub fn band_color_table(&self, band: usize) -> &[[u8; 4]] {
+        if band == 0 || band > self.band_count() {
+            return &[];
+        }
+        if let Some(table) = self.band_metadata.get(band - 1).map(|b| b.color_table.as_slice()).filter(|t| !t.is_empty()) {
+            return table;
+        }
+        if band == 1 { &self.color_table } else { &[] }
+    }
+
     /// Category names of a one-based band, indexed from 0, as GDAL's `GetCategoryNames` reports
     /// them; empty when the band has none.
     pub fn band_categories(&self, band: usize) -> &[String] {
@@ -1946,6 +1958,9 @@ pub struct BandMetadata {
     pub color_association: Option<u16>,
     /// Metadata items (GDAL's band metadata, default domain).
     pub items: Vec<(String, String)>,
+    /// The band's color table, `(red, green, blue, alpha)` entries from index 0 (as GDAL's
+    /// `GetColorTable`); empty when the band has none.
+    pub color_table: Vec<[u8; 4]>,
     /// Category names of a classified band, indexed from 0 (as GDAL's `GetCategoryNames`).
     pub categories: Vec<String>,
     /// The band's raster attribute table (as GDAL's `GetDefaultRAT`), when present.
@@ -2492,7 +2507,7 @@ impl RasterWriteOptions {
         let co = |key: &str| self.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
         let compression = self.compression.as_deref().or_else(|| co("COMPRESS")).unwrap_or_default();
         let alpha_enabled = crate::drivers::gtiff_write::parse_alpha(self);
-        let tiff_driver = matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog));
+        let tiff_driver = matches!(driver, None | Some(RasterDriver::GTiff | RasterDriver::Cog));
         let palette_band_layout = ds.raster.bands == 1
             || (ds.raster.bands == 2
                 && ds.band_color_interp(1).eq_ignore_ascii_case("Palette")
@@ -2502,11 +2517,12 @@ impl RasterWriteOptions {
             && !compression.eq_ignore_ascii_case("JPEG")
             && !compression.eq_ignore_ascii_case("WEBP")
             && co("PHOTOMETRIC").is_none_or(|p| p.eq_ignore_ascii_case("PALETTE"));
-        let color_table = if self.color_table.is_empty() && palette_allowed { ds.color_table.clone() } else { self.color_table.clone() };
+        let band1_ct = ds.band_color_table(1);
+        let color_table = if self.color_table.is_empty() && palette_allowed { band1_ct.to_vec() } else { self.color_table.clone() };
         let mut band_metadata = if self.band_metadata.is_empty() { ds.band_metadata.clone() } else { self.band_metadata.clone() };
         // A caller requesting grayscale/unsupported palette compression writes indices
         // as gray values. Do not retain an inherited Palette color-interpretation role.
-        if color_table.is_empty() && !ds.color_table.is_empty() && self.band_metadata.is_empty() {
+        if color_table.is_empty() && !band1_ct.is_empty() && self.band_metadata.is_empty() && tiff_driver {
             for b in &mut band_metadata {
                 if b.color_interp.as_deref() == Some("Palette") {
                     b.color_interp = Some("Gray".into());

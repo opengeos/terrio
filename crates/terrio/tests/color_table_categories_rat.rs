@@ -644,3 +644,166 @@ fn overwriting_geotiff_clears_stale_pam_color_table_and_rat() {
     assert_eq!(&reopened.color_table()[..5], sample_palette().as_slice());
     assert_eq!(reopened.band_rat(1), Some(&sample_rat()));
 }
+
+#[test]
+fn per_band_color_tables_hfa_pam_info_and_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let red_ct = vec![[255, 0, 0, 255]; 3];
+    let blue_ct = vec![[0, 0, 255, 255]; 3];
+
+    // 1. Two-band ERDAS Imagine (.img) with red color table on band 1 and blue on band 2.
+    let img_path = dir.path().join("two_ct.img");
+    let img_str = img_path.to_str().unwrap();
+    let ones = [1.0; 3];
+    let zeros = [0.0; 3];
+    let bytes = build_hfa(
+        8,
+        8,
+        &[
+            HfaLayerSpec {
+                name: "Layer_1",
+                layer_type: 0,
+                bin_function: None,
+                empty_bin_function: false,
+                columns: vec![
+                    HfaColumnSpec { name: "Red", data_type: 1, ints: &[], reals: &ones, strings: &[] },
+                    HfaColumnSpec { name: "Green", data_type: 1, ints: &[], reals: &zeros, strings: &[] },
+                    HfaColumnSpec { name: "Blue", data_type: 1, ints: &[], reals: &zeros, strings: &[] },
+                ],
+            },
+            HfaLayerSpec {
+                name: "Layer_2",
+                layer_type: 0,
+                bin_function: None,
+                empty_bin_function: false,
+                columns: vec![
+                    HfaColumnSpec { name: "Red", data_type: 1, ints: &[], reals: &zeros, strings: &[] },
+                    HfaColumnSpec { name: "Green", data_type: 1, ints: &[], reals: &zeros, strings: &[] },
+                    HfaColumnSpec { name: "Blue", data_type: 1, ints: &[], reals: &ones, strings: &[] },
+                ],
+            },
+        ],
+    );
+    std::fs::write(&img_path, bytes).unwrap();
+
+    let eager = open_raster(img_str).unwrap();
+    assert_eq!(eager.color_table, red_ct);
+    assert_eq!(eager.band_color_table(1), red_ct.as_slice());
+    assert_eq!(eager.band_color_table(2), blue_ct.as_slice());
+    assert!(eager.band_color_table(0).is_empty());
+    assert!(eager.band_color_table(3).is_empty());
+
+    let lazy = open_raster_lazy(img_str).unwrap();
+    assert_eq!(lazy.color_table(), red_ct.as_slice());
+    assert_eq!(lazy.header().color_table, red_ct);
+    assert_eq!(lazy.band_color_table(1), red_ct.as_slice());
+    assert_eq!(lazy.band_color_table(2), blue_ct.as_slice());
+    assert!(lazy.band_color_table(0).is_empty());
+    assert!(lazy.band_color_table(3).is_empty());
+
+    let info = serde_json::to_value(info_path(img_str, &InfoOptions::default()).unwrap()).unwrap();
+    assert_eq!(info["bands"][0]["colorTable"]["palette"], "RGB");
+    assert_eq!(info["bands"][0]["colorTable"]["count"], 3);
+    assert_eq!(info["bands"][0]["colorTable"]["entries"], json!(red_ct));
+    assert_eq!(info["bands"][1]["colorTable"]["palette"], "RGB");
+    assert_eq!(info["bands"][1]["colorTable"]["count"], 3);
+    assert_eq!(info["bands"][1]["colorTable"]["entries"], json!(blue_ct));
+
+    // 2. Two-band GeoTIFF with PAM .aux.xml color tables on both bands, and on band 2 only.
+    let pam_tif = dir.path().join("pam_two.tif");
+    let pam_str = pam_tif.to_str().unwrap();
+    write_raster_dataset(&byte_raster(8, 8, 2), pam_str, &Default::default()).unwrap();
+    std::fs::write(
+        format!("{pam_str}.aux.xml"),
+        r#"<PAMDataset>
+  <PAMRasterBand band="1">
+    <ColorTable>
+      <Entry c1="255" c2="0" c3="0" c4="255"/>
+      <Entry c1="255" c2="0" c3="0" c4="255"/>
+      <Entry c1="255" c2="0" c3="0" c4="255"/>
+    </ColorTable>
+  </PAMRasterBand>
+  <PAMRasterBand band="2">
+    <ColorTable>
+      <Entry c1="0" c2="0" c3="255" c4="255"/>
+      <Entry c1="0" c2="0" c3="255" c4="255"/>
+      <Entry c1="0" c2="0" c3="255" c4="255"/>
+    </ColorTable>
+  </PAMRasterBand>
+</PAMDataset>"#,
+    )
+    .unwrap();
+    let pam_eager = open_raster(pam_str).unwrap();
+    assert_eq!(pam_eager.color_table, red_ct);
+    assert_eq!(pam_eager.band_color_table(1), red_ct.as_slice());
+    assert_eq!(pam_eager.band_color_table(2), blue_ct.as_slice());
+    let pam_lazy = open_raster_lazy(pam_str).unwrap();
+    assert_eq!(pam_lazy.color_table(), red_ct.as_slice());
+    assert_eq!(pam_lazy.band_color_table(1), red_ct.as_slice());
+    assert_eq!(pam_lazy.band_color_table(2), blue_ct.as_slice());
+    let pam_info = serde_json::to_value(info_path(pam_str, &InfoOptions::default()).unwrap()).unwrap();
+    assert_eq!(pam_info["bands"][0]["colorTable"]["entries"], json!(red_ct));
+    assert_eq!(pam_info["bands"][1]["colorTable"]["entries"], json!(blue_ct));
+
+    // Band 2 only in PAM: band 1 has no color table, band 2 has blue.
+    std::fs::write(
+        format!("{pam_str}.aux.xml"),
+        r#"<PAMDataset>
+  <PAMRasterBand band="2">
+    <ColorTable>
+      <Entry c1="0" c2="0" c3="255" c4="255"/>
+      <Entry c1="0" c2="0" c3="255" c4="255"/>
+      <Entry c1="0" c2="0" c3="255" c4="255"/>
+    </ColorTable>
+  </PAMRasterBand>
+</PAMDataset>"#,
+    )
+    .unwrap();
+    let b2_only = open_raster_lazy(pam_str).unwrap();
+    assert!(b2_only.color_table().is_empty());
+    assert!(b2_only.band_color_table(1).is_empty());
+    assert_eq!(b2_only.band_color_table(2), blue_ct.as_slice());
+    let b2_info = serde_json::to_value(info_path(pam_str, &InfoOptions::default()).unwrap()).unwrap();
+    assert!(b2_info["bands"][0].get("colorTable").is_none());
+    assert_eq!(b2_info["bands"][1]["colorTable"]["entries"], json!(blue_ct));
+
+    // 3. Copies keep each band's color table where the output format can store it (PAM sidecars
+    // for multi-band ERS/PNG, and single-band GeoTIFF when selecting band 2).
+    let ers_copy = dir.path().join("two_ct.ers");
+    translate_path_to_file(img_str, &TranslateOptions::default(), OverviewSelection::Auto, ers_copy.to_str().unwrap(), &Default::default())
+        .unwrap();
+    let ers_lazy = open_raster_lazy(ers_copy.to_str().unwrap()).unwrap();
+    assert_eq!(ers_lazy.band_color_table(1), red_ct.as_slice());
+    assert_eq!(ers_lazy.band_color_table(2), blue_ct.as_slice());
+    let ers_info = serde_json::to_value(info_path(ers_copy.to_str().unwrap(), &InfoOptions::default()).unwrap()).unwrap();
+    assert_eq!(ers_info["bands"][0]["colorTable"]["entries"], json!(red_ct));
+    assert_eq!(ers_info["bands"][1]["colorTable"]["entries"], json!(blue_ct));
+
+    let png_copy = dir.path().join("two_ct.png");
+    translate_path_to_file(img_str, &TranslateOptions::default(), OverviewSelection::Auto, png_copy.to_str().unwrap(), &Default::default())
+        .unwrap();
+    let png_lazy = open_raster_lazy(png_copy.to_str().unwrap()).unwrap();
+    assert_eq!(png_lazy.band_color_table(1), red_ct.as_slice());
+    assert_eq!(png_lazy.band_color_table(2), blue_ct.as_slice());
+
+    // Extracting band 2 to a single-band GeoTIFF preserves band 2's blue color table.
+    let b2_tif = dir.path().join("band2.tif");
+    translate_path_to_file(
+        img_str,
+        &TranslateOptions { bands: vec![2], ..Default::default() },
+        OverviewSelection::Auto,
+        b2_tif.to_str().unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    let b2_tif_lazy = open_raster_lazy(b2_tif.to_str().unwrap()).unwrap();
+    assert_eq!(&b2_tif_lazy.color_table()[..3], blue_ct.as_slice());
+    assert_eq!(&b2_tif_lazy.band_color_table(1)[..3], blue_ct.as_slice());
+
+    // Direct write_raster_dataset to ERS preserves both bands' color tables.
+    let ers_direct = dir.path().join("direct.ers");
+    write_raster_dataset(&eager, ers_direct.to_str().unwrap(), &Default::default()).unwrap();
+    let ers_direct_lazy = open_raster_lazy(ers_direct.to_str().unwrap()).unwrap();
+    assert_eq!(ers_direct_lazy.band_color_table(1), red_ct.as_slice());
+    assert_eq!(ers_direct_lazy.band_color_table(2), blue_ct.as_slice());
+}

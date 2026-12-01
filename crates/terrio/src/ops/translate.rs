@@ -494,12 +494,27 @@ fn translate_pixels(ds: &RasterDataset, o: &TranslateOptions, pixels: Option<Ras
     } else {
         bands.iter().map(|&b| ds.band_metadata.get(b - 1).cloned().unwrap_or_default()).collect()
     };
-    if out_type == r.data_type && o.scale.is_none() && o.exponent.is_none() {
-        // A copy of palette indices retains their color table. The lazy translation's
-        // second pass is such a copy after RasterIO has finished resampling.
-        if nearest && bands == [1] {
-            res.color_table.clone_from(&ds.color_table);
+    let retain_color_tables = out_type == r.data_type && o.scale.is_none() && o.exponent.is_none() && nearest && !ds.complex;
+    if retain_color_tables {
+        // A copy of palette indices retains each selected band's color table. The lazy
+        // translation's second pass is such a copy after RasterIO has finished resampling.
+        for (out_idx, &src_band) in bands.iter().enumerate() {
+            let table = ds.band_color_table(src_band);
+            if !table.is_empty() {
+                if let Some(md) = res.band_metadata.get_mut(out_idx) {
+                    md.color_table = table.to_vec();
+                }
+                if out_idx == 0 {
+                    res.color_table = table.to_vec();
+                }
+            }
         }
+    } else {
+        for band in &mut res.band_metadata {
+            band.color_table.clear();
+        }
+    }
+    if out_type == r.data_type && o.scale.is_none() && o.exponent.is_none() {
         res.metadata_domains = crate::dataset::selected_nbits(&ds.metadata_domains, &bands);
         // Aggregations such as SUM can leave the source's packed domain.
         // Inherit a width only when every output sample in that band still fits.
@@ -746,6 +761,15 @@ impl LazyRead {
             if self.values.output_type.is_some_and(|t| t != src.data_type()) || self.values.assign_nodata.is_some() {
                 for band in &mut header.band_metadata {
                     band.items.retain(|(key, _)| !key.starts_with("STATISTICS_"));
+                }
+            }
+            if self.values.output_type.is_some_and(|t| t != src.data_type())
+                || self.values.scale.is_some()
+                || self.values.exponent.is_some()
+                || !matches!(self.read.resampling, Resampling::Nearest)
+            {
+                for band in &mut header.band_metadata {
+                    band.color_table.clear();
                 }
             }
         }

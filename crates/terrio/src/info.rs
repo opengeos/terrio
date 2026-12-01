@@ -308,7 +308,7 @@ fn raster_info_at(ds: &RasterDataset, options: &InfoOptions, path: Option<&str>,
                 histogram,
                 description: md.and_then(|m| m.description.clone()),
                 metadata: md.map(|m| m.items.clone()).unwrap_or_default(),
-                color_table: if b == 0 { color_table_info(&ds.color_table, nodata, ds.driver) } else { None },
+                color_table: color_table_info(ds.band_color_table(b + 1), nodata, ds.driver),
                 categories: md.map(|m| m.categories.clone()).unwrap_or_default(),
                 rat: md.and_then(|m| m.rat.clone()).filter(|rat| !rat.is_empty()),
             }
@@ -439,7 +439,7 @@ fn lazy_raster_info_at(r: &mut LazyRaster, options: &InfoOptions, path: Option<&
                 histogram: None,
                 description: md.and_then(|m| m.description.clone()),
                 metadata: md.map(|m| m.items.clone()).unwrap_or_default(),
-                color_table: if b == 0 { color_table_info(r.color_table(), nodata, r.driver()) } else { None },
+                color_table: color_table_info(r.band_color_table(b + 1), nodata, r.driver()),
                 categories: md.map(|m| m.categories.clone()).unwrap_or_default(),
                 rat: md.and_then(|m| m.rat.clone()).filter(|rat| !rat.is_empty()),
             }

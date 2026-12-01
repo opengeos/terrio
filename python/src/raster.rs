@@ -463,12 +463,24 @@ impl PyRaster {
                 if !m.categories.is_empty() {
                     d.set_item("categories", &m.categories)?;
                 }
+                if !m.color_table.is_empty() {
+                    let entries: Vec<(u8, u8, u8, u8)> = m.color_table.iter().map(|c| (c[0], c[1], c[2], c[3])).collect();
+                    d.set_item("color_table", entries)?;
+                }
                 if let Some(rat) = m.rat.as_ref().filter(|r| !r.is_empty()) {
                     d.set_item("rat", rat_to_py(py, rat)?)?;
                 }
                 Ok(d)
             })
             .collect()
+    }
+
+    /// The color table of a one-based band: `(r, g, b, a)` entries from index 0 (GDAL's
+    /// `GetColorTable`), or `None` when the band has none.
+    #[pyo3(signature = (band=1))]
+    fn band_color_table(&self, band: usize) -> Option<Vec<(u8, u8, u8, u8)>> {
+        let table = self.inner.band_color_table(band);
+        (!table.is_empty()).then(|| table.iter().map(|c| (c[0], c[1], c[2], c[3])).collect())
     }
 
     /// Category names of a one-based band, indexed from 0 (GDAL's `GetCategoryNames`), or an
@@ -1472,18 +1484,34 @@ fn parse_rat_dict(d: &Bound<'_, PyDict>) -> PyResult<terrio::RasterAttributeTabl
 }
 
 /// A band's metadata from a dictionary with the keys `description`, `scale`, `offset`, `unit`,
-/// `color_interp`, `color_association`, `items`, `categories`, and `rat`.
+/// `color_interp`, `color_association`, `items`, `color_table`, `categories`, and `rat`.
 pub(crate) fn parse_band_metadata(d: &Bound<'_, PyDict>) -> PyResult<terrio::BandMetadata> {
     let get = |key: &str| -> PyResult<Option<Bound<'_, PyAny>>> { Ok(d.get_item(key)?.filter(|v| !v.is_none())) };
     for key in d.keys() {
         let key: String = key.extract()?;
         if !matches!(
             key.as_str(),
-            "description" | "scale" | "offset" | "unit" | "color_interp" | "color_association" | "items" | "categories" | "rat"
+            "description"
+                | "scale"
+                | "offset"
+                | "unit"
+                | "color_interp"
+                | "color_association"
+                | "items"
+                | "color_table"
+                | "categories"
+                | "rat"
         ) {
             return Err(invalid(format!("unknown band metadata key '{key}'")));
         }
     }
+    let color_table = get("color_table")?
+        .map(|v| -> PyResult<Vec<[u8; 4]>> {
+            let entries: Vec<(u8, u8, u8, u8)> = v.extract()?;
+            Ok(entries.into_iter().map(|(r, g, b, a)| [r, g, b, a]).collect())
+        })
+        .transpose()?
+        .unwrap_or_default();
     Ok(terrio::BandMetadata {
         description: get("description")?.map(|v| v.extract()).transpose()?,
         scale: get("scale")?.map(|v| v.extract()).transpose()?,
@@ -1492,6 +1520,7 @@ pub(crate) fn parse_band_metadata(d: &Bound<'_, PyDict>) -> PyResult<terrio::Ban
         color_interp: get("color_interp")?.map(|v| v.extract()).transpose()?,
         color_association: get("color_association")?.map(|v| v.extract()).transpose()?,
         items: get("items")?.map(|v| string_pairs(&v)).transpose()?.unwrap_or_default(),
+        color_table,
         categories: get("categories")?.map(|v| v.extract()).transpose()?.unwrap_or_default(),
         rat: get("rat")?.map(|v| parse_rat_dict(v.cast::<PyDict>()?)).transpose()?,
     })

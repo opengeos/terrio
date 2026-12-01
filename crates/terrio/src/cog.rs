@@ -1250,9 +1250,28 @@ impl LazyRaster {
     /// as [`LazyRaster::header`]'s `color_table`.
     pub fn color_table(&self) -> &[[u8; 4]] {
         match &self.inner {
-            Inner::Memory(ds) | Inner::Source(ds, _) => &ds.color_table,
+            Inner::Memory(ds) | Inner::Source(ds, _) => {
+                if !ds.color_table.is_empty() {
+                    &ds.color_table
+                } else {
+                    ds.band_metadata.first().map_or(&[], |b| b.color_table.as_slice())
+                }
+            }
             Inner::Tiff(t) => &t.tags.color_table,
         }
+    }
+
+    /// The color table of a one-based band, `(red, green, blue, alpha)` entries from index 0
+    /// (see [`RasterDataset::band_color_table`]).
+    pub fn band_color_table(&self, band: usize) -> &[[u8; 4]] {
+        let count = if self.is_complex() { self.band_count() / 2 } else { self.band_count() };
+        if band == 0 || band > count {
+            return &[];
+        }
+        if let Some(table) = self.band_metadata().get(band - 1).map(|b| b.color_table.as_slice()).filter(|t| !t.is_empty()) {
+            return table;
+        }
+        if band == 1 { self.color_table() } else { &[] }
     }
 
     /// Category names of a one-based band, indexed from 0 (see

@@ -97,9 +97,10 @@ pub(crate) fn apply(pam: common::Pam, ds: &mut RasterDataset) {
     }
     for (band, table) in color_tables {
         if band == 1 {
-            ds.color_table = table;
-            ds.band_metadata[0].color_interp = Some("Palette".into());
+            ds.color_table = table.clone();
         }
+        ds.band_metadata[band - 1].color_table = table;
+        ds.band_metadata[band - 1].color_interp = Some("Palette".into());
     }
     for (band, color) in colors {
         ds.band_metadata[band - 1].color_interp = Some(color);
