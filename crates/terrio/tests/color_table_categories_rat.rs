@@ -645,15 +645,10 @@ fn overwriting_geotiff_clears_stale_pam_color_table_and_rat() {
     assert_eq!(reopened.band_rat(1), Some(&sample_rat()));
 }
 
-#[test]
-fn per_band_color_tables_hfa_pam_info_and_copies() {
-    let dir = tempfile::tempdir().unwrap();
+fn write_two_band_paletted_hfa(dir: &Path) -> (std::path::PathBuf, Vec<[u8; 4]>, Vec<[u8; 4]>) {
     let red_ct = vec![[255, 0, 0, 255]; 3];
     let blue_ct = vec![[0, 0, 255, 255]; 3];
-
-    // 1. Two-band ERDAS Imagine (.img) with red color table on band 1 and blue on band 2.
-    let img_path = dir.path().join("two_ct.img");
-    let img_str = img_path.to_str().unwrap();
+    let img_path = dir.join("two_ct.img");
     let ones = [1.0; 3];
     let zeros = [0.0; 3];
     let bytes = build_hfa(
@@ -685,6 +680,14 @@ fn per_band_color_tables_hfa_pam_info_and_copies() {
         ],
     );
     std::fs::write(&img_path, bytes).unwrap();
+    (img_path, red_ct, blue_ct)
+}
+
+#[test]
+fn hfa_layers_keep_per_band_color_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let (img_path, red_ct, blue_ct) = write_two_band_paletted_hfa(dir.path());
+    let img_str = img_path.to_str().unwrap();
 
     let eager = open_raster(img_str).unwrap();
     assert_eq!(eager.color_table, red_ct);
@@ -708,8 +711,14 @@ fn per_band_color_tables_hfa_pam_info_and_copies() {
     assert_eq!(info["bands"][1]["colorTable"]["palette"], "RGB");
     assert_eq!(info["bands"][1]["colorTable"]["count"], 3);
     assert_eq!(info["bands"][1]["colorTable"]["entries"], json!(blue_ct));
+}
 
-    // 2. Two-band GeoTIFF with PAM .aux.xml color tables on both bands, and on band 2 only.
+#[test]
+fn geotiff_pam_preserves_per_band_color_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let red_ct = vec![[255, 0, 0, 255]; 3];
+    let blue_ct = vec![[0, 0, 255, 255]; 3];
+
     let pam_tif = dir.path().join("pam_two.tif");
     let pam_str = pam_tif.to_str().unwrap();
     write_raster_dataset(&byte_raster(8, 8, 2), pam_str, &Default::default()).unwrap();
@@ -766,9 +775,16 @@ fn per_band_color_tables_hfa_pam_info_and_copies() {
     let b2_info = serde_json::to_value(info_path(pam_str, &InfoOptions::default()).unwrap()).unwrap();
     assert!(b2_info["bands"][0].get("colorTable").is_none());
     assert_eq!(b2_info["bands"][1]["colorTable"]["entries"], json!(blue_ct));
+}
 
-    // 3. Copies keep each band's color table where the output format can store it (PAM sidecars
-    // for multi-band ERS/PNG, and single-band GeoTIFF when selecting band 2).
+#[test]
+fn copies_preserve_or_strip_per_band_color_tables_by_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let (img_path, red_ct, blue_ct) = write_two_band_paletted_hfa(dir.path());
+    let img_str = img_path.to_str().unwrap();
+    let eager = open_raster(img_str).unwrap();
+
+    // Multi-band ERS and PNG copies keep each band's color table in PAM.
     let ers_copy = dir.path().join("two_ct.ers");
     translate_path_to_file(img_str, &TranslateOptions::default(), OverviewSelection::Auto, ers_copy.to_str().unwrap(), &Default::default())
         .unwrap();
@@ -778,6 +794,12 @@ fn per_band_color_tables_hfa_pam_info_and_copies() {
     let ers_info = serde_json::to_value(info_path(ers_copy.to_str().unwrap(), &InfoOptions::default()).unwrap()).unwrap();
     assert_eq!(ers_info["bands"][0]["colorTable"]["entries"], json!(red_ct));
     assert_eq!(ers_info["bands"][1]["colorTable"]["entries"], json!(blue_ct));
+
+    let ers_direct = dir.path().join("direct.ers");
+    write_raster_dataset(&eager, ers_direct.to_str().unwrap(), &Default::default()).unwrap();
+    let ers_direct_lazy = open_raster_lazy(ers_direct.to_str().unwrap()).unwrap();
+    assert_eq!(ers_direct_lazy.band_color_table(1), red_ct.as_slice());
+    assert_eq!(ers_direct_lazy.band_color_table(2), blue_ct.as_slice());
 
     let png_copy = dir.path().join("two_ct.png");
     translate_path_to_file(img_str, &TranslateOptions::default(), OverviewSelection::Auto, png_copy.to_str().unwrap(), &Default::default())
@@ -832,7 +854,7 @@ fn per_band_color_tables_hfa_pam_info_and_copies() {
     assert!(b2_only_tif_lazy.band_color_table(1).is_empty());
     assert_eq!(b2_only_tif_lazy.band_color_table(2), blue_ct.as_slice());
 
-    // Lossy JPEG compression on a multi-band GeoTIFF does not leak inherited palettes into PAM.
+    // Lossy formats and compressions (JPEG, WebP, JPEG-compressed GeoTIFF) do not leak palettes.
     let mut three_ct_ds = byte_raster(8, 8, 3);
     three_ct_ds.band_metadata = vec![
         BandMetadata { color_table: red_ct.clone(), ..Default::default() },
@@ -850,8 +872,33 @@ fn per_band_color_tables_hfa_pam_info_and_copies() {
     assert!(three_tif_jpeg_lazy.band_color_table(1).is_empty());
     assert!(three_tif_jpeg_lazy.band_color_table(2).is_empty());
 
-    // Explicit color_table overrides an inherited band 1 palette when writing a non-indexed PNG
-    // (such as single-band UInt16), while omitting it keeps the inherited palette.
+    let jpg_copy = dir.path().join("band1.jpg");
+    translate_path_to_file(
+        img_str,
+        &TranslateOptions { bands: vec![1], ..Default::default() },
+        OverviewSelection::Auto,
+        jpg_copy.to_str().unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    let jpg_reopened = open_raster_lazy(jpg_copy.to_str().unwrap()).unwrap();
+    assert!(jpg_reopened.color_table().is_empty());
+    assert!(jpg_reopened.band_color_table(1).is_empty());
+
+    let webp_copy = dir.path().join("rgb.webp");
+    write_raster_dataset(&three_ct_ds, webp_copy.to_str().unwrap(), &Default::default()).unwrap();
+    let webp_reopened = open_raster_lazy(webp_copy.to_str().unwrap()).unwrap();
+    assert!(webp_reopened.color_table().is_empty());
+    assert!(webp_reopened.band_color_table(1).is_empty());
+    assert!(webp_reopened.band_color_table(2).is_empty());
+}
+
+#[test]
+fn explicit_png_color_table_overrides_inherited_band_palette() {
+    let dir = tempfile::tempdir().unwrap();
+    let red_ct = vec![[255, 0, 0, 255]; 3];
+    let blue_ct = vec![[0, 0, 255, 255]; 3];
+
     let u16_cfg = RasterConfig {
         cols: 4,
         rows: 4,
@@ -866,6 +913,7 @@ fn per_band_color_tables_hfa_pam_info_and_copies() {
     let u16_raster = terrio::Raster::from_data_native(u16_cfg, RasterData::U16(vec![0u16; 16])).unwrap();
     let mut u16_ds = RasterDataset::new(u16_raster, false);
     u16_ds.band_metadata = vec![BandMetadata { color_table: red_ct.clone(), ..Default::default() }];
+
     let u16_png_explicit = dir.path().join("u16_explicit.png");
     write_raster_dataset(
         &u16_ds,
@@ -880,9 +928,10 @@ fn per_band_color_tables_hfa_pam_info_and_copies() {
     write_raster_dataset(&u16_ds, u16_png_inherited.to_str().unwrap(), &Default::default()).unwrap();
     let u16_png_inherited_reopened = open_raster_lazy(u16_png_inherited.to_str().unwrap()).unwrap();
     assert_eq!(u16_png_inherited_reopened.band_color_table(1), red_ct.as_slice());
+}
 
-    // A dataset whose palette lives only in band_metadata[0] (as produced by band-2 extraction)
-    // still supplies that palette to Average resampling.
+#[test]
+fn average_resampling_uses_band_metadata_color_table() {
     let pal_cfg = RasterConfig {
         cols: 4,
         rows: 4,
@@ -909,38 +958,4 @@ fn per_band_color_tables_hfa_pam_info_and_copies() {
         .unwrap();
     let RasterData::U8(out_pixels) = &resampled.raster.data else { panic!("expected U8") };
     assert_eq!(out_pixels.as_slice(), &[3, 3, 3, 3]);
-
-    // Direct write_raster_dataset to ERS preserves both bands' color tables.
-    let ers_direct = dir.path().join("direct.ers");
-    write_raster_dataset(&eager, ers_direct.to_str().unwrap(), &Default::default()).unwrap();
-    let ers_direct_lazy = open_raster_lazy(ers_direct.to_str().unwrap()).unwrap();
-    assert_eq!(ers_direct_lazy.band_color_table(1), red_ct.as_slice());
-    assert_eq!(ers_direct_lazy.band_color_table(2), blue_ct.as_slice());
-
-    // Formats that cannot store paletted data (JPEG, WebP) do not leak <ColorTable> into PAM.
-    let jpg_copy = dir.path().join("band1.jpg");
-    translate_path_to_file(
-        img_str,
-        &TranslateOptions { bands: vec![1], ..Default::default() },
-        OverviewSelection::Auto,
-        jpg_copy.to_str().unwrap(),
-        &Default::default(),
-    )
-    .unwrap();
-    let jpg_reopened = open_raster_lazy(jpg_copy.to_str().unwrap()).unwrap();
-    assert!(jpg_reopened.color_table().is_empty());
-    assert!(jpg_reopened.band_color_table(1).is_empty());
-
-    let mut rgb_with_ct = byte_raster(8, 8, 3);
-    rgb_with_ct.band_metadata = vec![
-        BandMetadata { color_table: red_ct.clone(), ..Default::default() },
-        BandMetadata { color_table: blue_ct.clone(), ..Default::default() },
-        BandMetadata::default(),
-    ];
-    let webp_copy = dir.path().join("rgb.webp");
-    write_raster_dataset(&rgb_with_ct, webp_copy.to_str().unwrap(), &Default::default()).unwrap();
-    let webp_reopened = open_raster_lazy(webp_copy.to_str().unwrap()).unwrap();
-    assert!(webp_reopened.color_table().is_empty());
-    assert!(webp_reopened.band_color_table(1).is_empty());
-    assert!(webp_reopened.band_color_table(2).is_empty());
 }

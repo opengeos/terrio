@@ -494,7 +494,7 @@ fn translate_pixels(ds: &RasterDataset, o: &TranslateOptions, pixels: Option<Ras
     } else {
         bands.iter().map(|&b| ds.band_metadata.get(b - 1).cloned().unwrap_or_default()).collect()
     };
-    let retain_color_tables = out_type == r.data_type && o.scale.is_none() && o.exponent.is_none() && nearest && !ds.complex;
+    let retain_color_tables = retains_color_tables(r.data_type, out_type, o.scale.is_some(), o.exponent.is_some(), nearest, ds.complex);
     if retain_color_tables {
         // A copy of palette indices retains each selected band's color table. The lazy
         // translation's second pass is such a copy after RasterIO has finished resampling.
@@ -763,11 +763,14 @@ impl LazyRead {
                     band.items.retain(|(key, _)| !key.starts_with("STATISTICS_"));
                 }
             }
-            if self.values.output_type.is_some_and(|t| t != src.data_type())
-                || self.values.scale.is_some()
-                || self.values.exponent.is_some()
-                || !matches!(self.read.resampling, Resampling::Nearest)
-            {
+            if !retains_color_tables(
+                src.data_type(),
+                self.values.output_type.unwrap_or(src.data_type()),
+                self.values.scale.is_some(),
+                self.values.exponent.is_some(),
+                self.read.resampling == Resampling::Nearest,
+                src.is_complex(),
+            ) {
                 for band in &mut header.band_metadata {
                     band.color_table.clear();
                 }
@@ -775,6 +778,17 @@ impl LazyRead {
         }
         header
     }
+}
+
+fn retains_color_tables(
+    src_type: DataType,
+    out_type: DataType,
+    scale_present: bool,
+    exponent_present: bool,
+    nearest: bool,
+    complex: bool,
+) -> bool {
+    out_type == src_type && !scale_present && !exponent_present && nearest && !complex
 }
 
 /// Plans [`translate_lazy`]: the output translated from the source read whole, or its read.

@@ -298,6 +298,12 @@ impl RasterDataset {
         })
     }
 
+    /// The first band's color table, preferring `self.color_table` and falling back to
+    /// `band_metadata[0].color_table`.
+    pub(crate) fn primary_color_table(&self) -> &[[u8; 4]] {
+        if !self.color_table.is_empty() { &self.color_table } else { self.band_metadata.first().map_or(&[], |b| b.color_table.as_slice()) }
+    }
+
     /// The color table of a one-based band, `(red, green, blue, alpha)` entries from index 0, as
     /// GDAL's `GetColorTable` reports it; empty when the band has none.
     pub fn band_color_table(&self, band: usize) -> &[[u8; 4]] {
@@ -2521,7 +2527,7 @@ impl RasterWriteOptions {
         let co = |key: &str| self.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
         let compression = self.compression.as_deref().or_else(|| co("COMPRESS")).unwrap_or_default();
         let alpha_enabled = crate::drivers::gtiff_write::parse_alpha(self);
-        let tiff_driver = matches!(driver, None | Some(RasterDriver::GTiff | RasterDriver::Cog));
+        let tiff_driver = matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog));
         let palette_band_layout = ds.raster.bands == 1
             || (ds.raster.bands == 2
                 && ds.band_color_interp(1).eq_ignore_ascii_case("Palette")
@@ -2918,6 +2924,27 @@ mod tests {
                 assert_eq!(reopened.band_color_interp(1), "Gray", "{name}: band 1");
             }
         }
+    }
+
+    #[test]
+    fn unknown_driver_does_not_apply_tiff_palette_demotion() {
+        let raster = wbraster::Raster::from_data_native(
+            wbraster::RasterConfig { cols: 2, rows: 2, bands: 2, data_type: wbraster::DataType::U8, ..Default::default() },
+            wbraster::raster::RasterData::U8(vec![0, 1, 1, 0, 255, 128, 0, 255]),
+        )
+        .unwrap();
+        let mut ds = super::RasterDataset::new(raster, false);
+        let palette = vec![[255, 0, 0, 255], [0, 255, 0, 255]];
+        ds.color_table = palette.clone();
+        ds.band_metadata = vec![
+            super::BandMetadata { color_interp: Some("Palette".into()), color_table: palette.clone(), ..Default::default() },
+            super::BandMetadata { color_interp: Some("Alpha".into()), ..Default::default() },
+        ];
+        let opts = super::RasterWriteOptions { creation_options: vec![("ALPHA".into(), "NO".into())], ..Default::default() };
+        let inherited = opts.inherited_from(&ds, None);
+        assert_eq!(inherited.color_table, palette);
+        assert_eq!(inherited.band_metadata[0].color_interp.as_deref(), Some("Palette"));
+        assert_eq!(inherited.band_metadata[0].color_table, palette);
     }
 
     #[test]

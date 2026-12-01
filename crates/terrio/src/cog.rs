@@ -1250,13 +1250,7 @@ impl LazyRaster {
     /// as [`LazyRaster::header`]'s `color_table`.
     pub fn color_table(&self) -> &[[u8; 4]] {
         match &self.inner {
-            Inner::Memory(ds) | Inner::Source(ds, _) => {
-                if !ds.color_table.is_empty() {
-                    &ds.color_table
-                } else {
-                    ds.band_metadata.first().map_or(&[], |b| b.color_table.as_slice())
-                }
-            }
+            Inner::Memory(ds) | Inner::Source(ds, _) => ds.primary_color_table(),
             Inner::Tiff(t) => &t.tags.color_table,
         }
     }
@@ -2439,14 +2433,7 @@ impl LazyRaster {
             (Inner::Tiff(t), None) => Ok(Arc::from(t.tags.color_table.as_slice())),
             (Inner::Tiff(t), Some(i)) => t.overview_color_table(i + 1),
             (Inner::Source(_, source), Some(i)) => source.overview_color_table(i),
-            (Inner::Memory(ds) | Inner::Source(ds, _), None) => {
-                let table = if ds.color_table.is_empty() {
-                    ds.band_metadata.first().map_or(&[][..], |b| b.color_table.as_slice())
-                } else {
-                    ds.color_table.as_slice()
-                };
-                Ok(Arc::from(table))
-            }
+            (Inner::Memory(ds) | Inner::Source(ds, _), None) => Ok(Arc::from(ds.primary_color_table())),
             _ => Ok(Arc::from([])),
         }
     }
