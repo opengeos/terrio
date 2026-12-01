@@ -2351,17 +2351,18 @@ def test_vector_ops_features_match_gdal_by_id():
     assert perf_matrix.compare_by_id(_Layer(rows, None, field="id"), gdal, 0.0)["mismatch"] == "crs"
 
 
-def _codestream(parts: list[tuple[int, int, bool]]) -> bytes:
-    """A JPEG 2000 codestream of 1024 x 1024 pixels in 512-pixel tiles, with the given tile-parts.
+def _codestream(parts: list[tuple[int, int, bool]], tile: int = 512) -> bytes:
+    """A JPEG 2000 codestream of 1024 x 1024 pixels in square tiles, with the given tile-parts.
 
     Args:
         parts: `(tile index, bytes after the SOT marker segment, last)`: a last tile-part's `Psot` is
             0, so that it runs to EOC.
+        tile: The tile side, in pixels.
 
     Returns:
         SOC, SIZ, a COD segment, the tile-parts (each SOT, SOD and zeros) and EOC.
     """
-    siz = struct.pack(">HHH8IHBBB", 0xFF51, 41, 0, 1024, 1024, 0, 0, 512, 512, 0, 0, 1, 7, 1, 1)
+    siz = struct.pack(">HHH8IHBBB", 0xFF51, 41, 0, 1024, 1024, 0, 0, tile, tile, 0, 0, 1, 7, 1, 1)
     out = b"\xff\x4f" + siz + struct.pack(">HH", 0xFF52, 12) + b"\1" * 10
     for tile, n, last in parts:
         out += struct.pack(">HHHIBB", 0xFF90, 10, tile, 0 if last else 12 + n, 0, 1) + b"\xff\x93" + b"\0" * (n - 2)
@@ -2389,6 +2390,10 @@ def test_jpeg2000_needed_bytes_are_the_tile_parts_of_the_tiles_touched(tmp_path)
     trailing = tmp_path / "trailing.jp2"
     trailing.write_bytes(signature + ftyp + struct.pack(">I4s", 8 + len(cs), b"jp2c") + cs + struct.pack(">I4s", 40, b"xml ") + bytes(32))
     assert perf_matrix.Jpeg2000.tiles(trailing)[1] == tile_bytes
+    # In 256-pixel tiles, the window at (100, 37), 512 pixels wide, touches columns and rows 0 to 2.
+    fine = tmp_path / "fine.j2k"
+    fine.write_bytes(_codestream([(t, 20 + t, False) for t in range(16)], tile=256))
+    assert perf_matrix.Jpeg2000.meta(fine, "window")["need_bytes"] == sum(32 + t for t in (0, 1, 2, 4, 5, 6, 8, 9, 10))
     (tmp_path / "none.jp2").write_bytes(signature + ftyp)
     with pytest.raises(ValueError, match="no codestream"):
         perf_matrix.Jpeg2000.tiles(tmp_path / "none.jp2")

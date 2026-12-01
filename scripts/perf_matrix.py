@@ -4240,7 +4240,7 @@ class Jpeg2000(GeoTiff):
                     end = cs + n if n else len(b)  # boxes may follow it
                     cs += head
                     break
-                if n < head:  # 0: the last box, to the end of the file
+                if n < head:  # 0 (the box runs to the end of the file) or malformed: no codestream after it
                     raise ValueError(f"{path}: no codestream")
                 cs += n
         if b[cs : cs + 4] != b"\xff\x4f\xff\x51":

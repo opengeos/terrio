@@ -461,8 +461,7 @@ windows from them, while terrio decodes the window's area: in this format's run,
 and single-window reads were identical to GDAL's, and the 16 windows of the uint16 9/7 file
 (`u16_lossy_t1024`), threaded or not, matched by sum and count only. Not measured: several
 quality layers, progression orders other than LRCP, other precinct or code-block sizes, signed,
-12-bit or floating-point data. The conda environment needs
-GDAL's `libgdal-jp2openjpeg` plugin.
+12-bit or floating-point data. The conda environment needs GDAL's `libgdal-jp2openjpeg` plugin.
 
 The worker environment sets `GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` to avoid directory scans,
 `GDAL_HTTP_MERGE_CONSECUTIVE_RANGES=YES` to enable GDAL range merging, and `GDAL_CACHEMAX=512`
