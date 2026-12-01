@@ -20,7 +20,7 @@ use crate::ops::overview::OverviewSelection;
 use crate::ops::warp::{Nodata, WarpOptions};
 use crate::ops::{BandView, Grid, Resampling};
 use crate::{Error, LazyRaster, ResampledReadOptions, Result, Window, WindowOptions, WindowSampling};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use wbraster::DataType;
 use wbraster::raster::RasterData;
@@ -933,26 +933,37 @@ impl Reader {
                 // (for example a later band applying a kernel over the same source window).
                 batch.discard(&batch_key);
             }
-        } else if let Some((batch_bands, total_uses)) = batch.planned_batch(&batch_key, src.band) {
+        } else if let Some((distinct_bands, total_uses)) = batch.planned_batch_summary(&batch_key, src.band) {
             // When multiple VRT bands read the exact same source window and overview level (for
             // example a 3-band RGB PNG or JPEG VRT written strip-by-strip), batch their bands into
             // a single multi-band `read_window` call so row-streaming sources decode every row once
             // without reopening the stream per band or overflowing a per-source strip cache.
-            let ds_bytes = area_pixels.and_then(|n| n.checked_mul(batch_bands.len())).and_then(|n| n.checked_mul(source_type.size_bytes()));
+            let ds_bytes = area_pixels.and_then(|n| n.checked_mul(distinct_bands)).and_then(|n| n.checked_mul(source_type.size_bytes()));
             let extra = area_pixels.and_then(|n| n.checked_mul(transient.max(validity)));
             let total_batch = ds_bytes
                 .and_then(|b| extra.and_then(|e| b.checked_add(e)))
                 .and_then(|b| b.checked_add(out_bytes))
                 .and_then(|b| b.checked_add(retained_total));
             if check_working_set(total_batch).is_ok() {
-                let ds = source.read_window(area, &WindowOptions { bands: batch_bands.clone(), overview: source_level })?;
-                let actual_ds_bytes =
-                    ds.raster.data.len().checked_mul(ds.raster.data.data_type().size_bytes()).ok_or_else(working_overflow)?;
-                batch.insert(
-                    batch_key.clone(),
-                    CachedBatch { dataset: ds, bands: batch_bands, remaining: total_uses, bytes: actual_ds_bytes },
-                );
-                use_cached = true;
+                let batch_bands = batch.planned_batch_bands(&batch_key);
+                match source.read_window(area, &WindowOptions { bands: batch_bands.clone(), overview: source_level }) {
+                    Ok(ds) => {
+                        let actual_ds_bytes =
+                            ds.raster.data.len().checked_mul(ds.raster.data.data_type().size_bytes()).ok_or_else(working_overflow)?;
+                        batch.insert(
+                            batch_key.clone(),
+                            CachedBatch { dataset: ds, bands: batch_bands, remaining: total_uses, bytes: actual_ds_bytes },
+                        );
+                        use_cached = true;
+                    }
+                    Err(err) if err.is_resource_refusal() => {
+                        // Treat a resource refusal from the speculative multi-band read (for
+                        // example an inner VRT whose multi-band read exceeds the working-set
+                        // limit while a single band fits) as a batch miss and fall through to
+                        // the existing single-band admission check and read below.
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
         batch.consume_planned(&batch_key, src.band);
@@ -1663,6 +1674,8 @@ struct CachedBatch {
 struct BatchGroup {
     /// Remaining source band numbers in read order (one entry per remaining element use).
     remaining_bands: std::collections::VecDeque<usize>,
+    /// Remaining use count per distinct source band, keeping admission checks O(1).
+    remaining_counts: HashMap<usize, usize>,
 }
 
 struct BatchSibling<'a> {
@@ -1751,30 +1764,55 @@ impl<'a> BatchState<'a> {
         }
         for (key, remaining_bands) in planned {
             if remaining_bands.len() > 1 {
-                self.groups.insert(key, BatchGroup { remaining_bands });
+                let mut remaining_counts = HashMap::new();
+                for &band in &remaining_bands {
+                    *remaining_counts.entry(band).or_insert(0) += 1;
+                }
+                self.groups.insert(key, BatchGroup { remaining_bands, remaining_counts });
             }
         }
     }
 
-    fn planned_batch(&self, key: &BatchKey, current_band: usize) -> Option<(Vec<usize>, usize)> {
+    /// O(1) summary `(distinct_remaining_bands, total_remaining_uses)` for admission checks,
+    /// avoiding allocating or scanning the band list when working-set admission fails.
+    fn planned_batch_summary(&self, key: &BatchKey, current_band: usize) -> Option<(usize, usize)> {
         let group = self.groups.get(key)?;
         let total_uses = group.remaining_bands.len();
-        if total_uses <= 1 {
+        if total_uses <= 1 || !group.remaining_counts.contains_key(&current_band) {
             return None;
         }
-        let mut bands = Vec::new();
+        Some((group.remaining_counts.len(), total_uses))
+    }
+
+    /// Ordered deduplicated remaining bands for an admitted batch.
+    fn planned_batch_bands(&self, key: &BatchKey) -> Vec<usize> {
+        let Some(group) = self.groups.get(key) else {
+            return Vec::new();
+        };
+        let mut bands = Vec::with_capacity(group.remaining_counts.len());
+        let mut seen = HashSet::with_capacity(group.remaining_counts.len());
         for &band in &group.remaining_bands {
-            if !bands.contains(&band) {
+            if seen.insert(band) {
                 bands.push(band);
             }
         }
-        bands.contains(&current_band).then_some((bands, total_uses))
+        bands
     }
 
     fn consume_planned(&mut self, key: &BatchKey, band: usize) {
         if let Some(group) = self.groups.get_mut(key) {
-            if let Some(pos) = group.remaining_bands.iter().position(|&b| b == band) {
-                group.remaining_bands.remove(pos);
+            let removed = if group.remaining_bands.front() == Some(&band) {
+                group.remaining_bands.pop_front().is_some()
+            } else if let Some(pos) = group.remaining_bands.iter().position(|&b| b == band) {
+                group.remaining_bands.remove(pos).is_some()
+            } else {
+                false
+            };
+            if removed && let Some(count) = group.remaining_counts.get_mut(&band) {
+                *count -= 1;
+                if *count == 0 {
+                    group.remaining_counts.remove(&band);
+                }
             }
             if group.remaining_bands.is_empty() {
                 self.groups.remove(key);
@@ -3547,6 +3585,181 @@ mod tests {
         let mut expected = b1.raster.data.to_f64_vec();
         expected.extend(b2.raster.data.to_f64_vec());
         assert_eq!(got.raster.data.to_f64_vec(), expected);
+    }
+
+    #[test]
+    fn speculative_batch_resource_refusal_retries_single_band() {
+        use std::sync::atomic::Ordering;
+        let (inner_w, inner_h) = (64usize, 64usize);
+        let (outer_w, outer_h) = (32usize, 32usize);
+        let inner_xml = format!(
+            "<VRTDataset rasterXSize=\"{inner_w}\" rasterYSize=\"{inner_h}\">{}</VRTDataset>",
+            (1..=2)
+                .map(|b| format!(
+                    "<VRTRasterBand dataType=\"Float64\" band=\"{b}\">\
+                     <SimpleSource><SourceFilename>leaf.tif</SourceFilename><SourceBand>{b}</SourceBand>\
+                     <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{inner_w}\" ySize=\"{inner_h}\"/>\
+                     <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{inner_w}\" ySize=\"{inner_h}\"/></SimpleSource></VRTRasterBand>"
+                ))
+                .collect::<String>()
+        );
+        let outer_xml = format!(
+            "<VRTDataset rasterXSize=\"{outer_w}\" rasterYSize=\"{outer_h}\">{}</VRTDataset>",
+            (1..=2)
+                .map(|b| format!(
+                    "<VRTRasterBand dataType=\"Float64\" band=\"{b}\">\
+                     <SimpleSource><SourceFilename>inner.vrt</SourceFilename><SourceBand>{b}</SourceBand>\
+                     <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{inner_w}\" ySize=\"{inner_h}\"/>\
+                     <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{outer_w}\" ySize=\"{outer_h}\"/></SimpleSource></VRTRasterBand>"
+                ))
+                .collect::<String>()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let make_nested = || {
+            let (leaf, reads, bands) = counting_f64_source(inner_w, inner_h, 2);
+            let inner = VirtualRaster::from_xml(&inner_xml)
+                .unwrap()
+                .into_lazy_with_files(dir.path(), HashMap::from([("leaf.tif".to_string(), leaf)]))
+                .unwrap();
+            let outer = VirtualRaster::from_xml(&outer_xml)
+                .unwrap()
+                .into_lazy_with_files(dir.path(), HashMap::from([("inner.vrt".to_string(), inner)]))
+                .unwrap();
+            (outer, reads, bands)
+        };
+
+        // Generous limit: outer batches [1, 2] and inner satisfies it in one 2-band leaf read.
+        let (mut outer_ok, reads_ok, bands_ok) = make_nested();
+        let baseline = {
+            let _limit = TestWorkingSetLimit::set(512 * 1024);
+            outer_ok.read().unwrap()
+        };
+        assert_eq!(reads_ok.load(Ordering::Relaxed), 1);
+        assert_eq!(*bands_ok.lock().unwrap(), vec![vec![1, 2]]);
+
+        // At 176 KiB the inner 64x64 2-band Float64 VRT rejects a 2-band read with ResourceLimit
+        // while each single band fits on its own.
+        let (leaf_probe, _, _) = counting_f64_source(inner_w, inner_h, 2);
+        let mut inner_probe = VirtualRaster::from_xml(&inner_xml)
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("leaf.tif".to_string(), leaf_probe)]))
+            .unwrap();
+        {
+            let _limit = TestWorkingSetLimit::set(176 * 1024);
+            let err = inner_probe
+                .read_window(Window::full(inner_w, inner_h), &WindowOptions { bands: vec![1, 2], ..Default::default() })
+                .unwrap_err();
+            assert!(err.is_resource_refusal(), "expected resource refusal on inner 2-band read, got {err:?}");
+            inner_probe.read_window(Window::full(inner_w, inner_h), &WindowOptions { bands: vec![1], ..Default::default() }).unwrap();
+            inner_probe.read_window(Window::full(inner_w, inner_h), &WindowOptions { bands: vec![2], ..Default::default() }).unwrap();
+        }
+
+        // Outer admits the 2-band batch at ~104 KiB <= 176 KiB, gets ResourceLimit from the inner
+        // 2-band read, treats it as a batch miss, and falls back to single-band reads that match
+        // the baseline pixel-for-pixel.
+        let (mut outer_tight, reads_tight, bands_tight) = make_nested();
+        let got = {
+            let _limit = TestWorkingSetLimit::set(176 * 1024);
+            outer_tight.read().unwrap()
+        };
+        assert_eq!(reads_tight.load(Ordering::Relaxed), 2);
+        assert_eq!(*bands_tight.lock().unwrap(), vec![vec![1], vec![2]]);
+        assert_eq!(got.raster.data.to_f64_vec(), baseline.raster.data.to_f64_vec());
+
+        // When the single-band retry also fails with ResourceLimit, that error propagates.
+        let (mut outer_too_tight, _, _) = make_nested();
+        let err = {
+            let _limit = TestWorkingSetLimit::set(112 * 1024);
+            outer_too_tight.read().unwrap_err()
+        };
+        assert!(err.is_resource_refusal(), "expected single-band ResourceLimit to propagate, got {err:?}");
+
+        // Non-resource-refusal errors from the speculative multi-band read propagate immediately
+        // without falling back to a single-band retry.
+        struct FailMultiBand {
+            reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl WindowSource for FailMultiBand {
+            fn overviews(&self) -> Vec<(usize, usize)> {
+                Vec::new()
+            }
+            fn reads_by_window(&self) -> bool {
+                true
+            }
+            fn read(&mut self, _level: usize, _window: Window, bands: &[usize]) -> Result<RasterData> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                if bands.len() > 1 {
+                    return Err(Error::InvalidData("corrupt multi-band block".into()));
+                }
+                Ok(RasterData::F64(vec![0.0; 64 * 64]))
+            }
+        }
+        let fail_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_header = crate::ops::raster_header(
+            Grid { width: inner_w, height: inner_h, geo_transform: [0., 1., 0., inner_h as f64, 0., -1.] },
+            DataType::F64,
+            2,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        let fail_src = LazyRaster::from_source(fail_header, Box::new(FailMultiBand { reads: fail_reads.clone() }));
+        let mut outer_fail = VirtualRaster::from_xml(&outer_xml)
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("inner.vrt".to_string(), fail_src)]))
+            .unwrap();
+        let err = outer_fail.read().unwrap_err();
+        assert!(matches!(err, Error::InvalidData(_)), "expected InvalidData to propagate immediately, got {err:?}");
+        assert_eq!(fail_reads.load(Ordering::Relaxed), 1, "non-resource error must not trigger single-band retry");
+    }
+
+    #[test]
+    fn batch_group_tracks_distinct_remaining_bands_in_order() {
+        let key = BatchKey {
+            supplied: true,
+            path: "src.tif".into(),
+            overview: None,
+            area: (0, 0, 8, 8),
+            data_type: std::mem::discriminant(&DataType::F64),
+        };
+        let mut batch = BatchState {
+            full: (8, 8),
+            level: (8, 8),
+            window: Window::full(8, 8),
+            siblings: HashMap::new(),
+            groups: HashMap::from([(
+                key.clone(),
+                BatchGroup {
+                    remaining_bands: std::collections::VecDeque::from([2, 1, 2, 3]),
+                    remaining_counts: HashMap::from([(1, 1), (2, 2), (3, 1)]),
+                },
+            )]),
+            cached: HashMap::new(),
+            cached_bytes: 0,
+        };
+
+        assert_eq!(batch.planned_batch_summary(&key, 2), Some((3, 4)));
+        assert_eq!(batch.planned_batch_summary(&key, 4), None);
+        assert_eq!(batch.planned_batch_bands(&key), vec![2, 1, 3]);
+
+        // Consuming the first occurrence of band 2 keeps band 2 in remaining_counts (count = 1),
+        // while shifting the ordered deduplicated list to [1, 2, 3].
+        batch.consume_planned(&key, 2);
+        assert_eq!(batch.planned_batch_summary(&key, 1), Some((3, 3)));
+        assert_eq!(batch.planned_batch_bands(&key), vec![1, 2, 3]);
+
+        // Consuming band 1 drops distinct count from 3 to 2.
+        batch.consume_planned(&key, 1);
+        assert_eq!(batch.planned_batch_summary(&key, 1), None);
+        assert_eq!(batch.planned_batch_summary(&key, 2), Some((2, 2)));
+        assert_eq!(batch.planned_batch_bands(&key), vec![2, 3]);
+
+        // Consuming the last occurrence of band 2 leaves only 1 remaining use -> no batch.
+        batch.consume_planned(&key, 2);
+        assert_eq!(batch.planned_batch_summary(&key, 3), None);
+
+        batch.consume_planned(&key, 3);
+        assert!(!batch.groups.contains_key(&key));
     }
 
     #[test]
