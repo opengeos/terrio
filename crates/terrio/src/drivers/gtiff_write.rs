@@ -749,6 +749,15 @@ pub(crate) fn parse_nbits(options: &crate::RasterWriteOptions) -> Result<Option<
         .transpose()
 }
 
+/// Parses the effective `ALPHA` creation option (last-option precedence, trimmed),
+/// matching [`TiffOptions::from_write_options`].
+pub(crate) fn parse_alpha(options: &crate::RasterWriteOptions) -> bool {
+    options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("ALPHA")).is_some_and(|(_, v)| {
+        let v = v.trim();
+        yes(v) || v.eq_ignore_ascii_case("NON-PREMULTIPLIED")
+    })
+}
+
 impl TiffOptions {
     /// The options for writing a GeoTIFF (or a COG) with `options`, its creation options read as
     /// GDAL's. `None` when the compression is one this writer does not handle (a lossy one).
@@ -955,7 +964,7 @@ impl TiffOptions {
         if o.compression == Compression::Jxl && co("JXL_LOSSLESS").is_some_and(|v| !yes(v)) {
             return Err(Error::Unsupported("lossy JPEG XL is not written: JXL_LOSSLESS=YES only".into()));
         }
-        o.alpha = co("ALPHA").is_some_and(|v| yes(v) || v.eq_ignore_ascii_case("NON-PREMULTIPLIED"));
+        o.alpha = parse_alpha(options);
         if !o.color_table.is_empty() && o.photometric.is_none() {
             o.photometric = Some(3);
         }

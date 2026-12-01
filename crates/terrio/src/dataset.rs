@@ -2466,14 +2466,7 @@ impl RasterWriteOptions {
     pub(crate) fn inherited_from(&self, ds: &RasterDataset, driver: Option<RasterDriver>) -> Self {
         let co = |key: &str| self.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
         let compression = self.compression.as_deref().or_else(|| co("COMPRESS")).unwrap_or_default();
-        let alpha_enabled = co("ALPHA").is_some_and(|v| {
-            let v = v.trim();
-            v.eq_ignore_ascii_case("YES")
-                || v.eq_ignore_ascii_case("TRUE")
-                || v.eq_ignore_ascii_case("ON")
-                || v == "1"
-                || v.eq_ignore_ascii_case("NON-PREMULTIPLIED")
-        });
+        let alpha_enabled = crate::drivers::gtiff_write::parse_alpha(self);
         let tiff_driver = matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog));
         let palette_band_layout = ds.raster.bands == 1
             || (ds.raster.bands == 2
@@ -2804,6 +2797,55 @@ mod tests {
         assert!(ds.metadata_domains.iter().any(|(band, domain, items)| *band == Some(0) && domain == "EMPTY_BAND" && items.is_empty()));
         let options = super::RasterWriteOptions::default().inherited_from(&ds, Some(crate::formats::RasterDriver::GTiff));
         assert!(options.creation_options.iter().any(|(key, value)| key == "NBITS" && value == "4"));
+    }
+
+    #[test]
+    fn alpha_option_parser_agrees_across_palette_inheritance_and_tiff_writing() {
+        let raster = wbraster::Raster::from_data_native(
+            wbraster::RasterConfig { cols: 2, rows: 2, bands: 2, data_type: wbraster::DataType::U8, ..Default::default() },
+            wbraster::raster::RasterData::U8(vec![0, 1, 1, 0, 255, 128, 0, 255]),
+        )
+        .unwrap();
+        let mut ds = super::RasterDataset::new(raster, false);
+        ds.color_table = vec![[255, 0, 0, 255], [0, 255, 0, 255]];
+        ds.band_metadata = vec![
+            super::BandMetadata { color_interp: Some("Palette".into()), ..Default::default() },
+            super::BandMetadata { color_interp: Some("Alpha".into()), ..Default::default() },
+        ];
+        let dir = tempfile::tempdir().unwrap();
+
+        for (name, creation_options, expect_alpha) in [
+            ("padded_yes", vec![("ALPHA", " YES ")], true),
+            ("padded_non_premultiplied", vec![("ALPHA", " non-premultiplied ")], true),
+            ("last_option_enables", vec![("ALPHA", "NO"), ("alpha", " yes ")], true),
+            ("explicit_opt_out", vec![("ALPHA", "NO")], false),
+            ("last_option_disables", vec![("ALPHA", "YES"), ("ALPHA", " no ")], false),
+        ] {
+            let opts = super::RasterWriteOptions {
+                creation_options: creation_options.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+                ..Default::default()
+            };
+            let inherited = opts.inherited_from(&ds, Some(crate::formats::RasterDriver::GTiff));
+            let tiff_opts = crate::drivers::gtiff_write::TiffOptions::from_write_options(&inherited, false, None).unwrap().unwrap();
+            assert_eq!(tiff_opts.alpha, expect_alpha, "{name}: TiffOptions::alpha");
+            assert_eq!(!inherited.color_table.is_empty(), expect_alpha, "{name}: inherited color_table");
+
+            let out_path = dir.path().join(format!("{name}.tif"));
+            super::write_raster_dataset(&ds, out_path.to_str().unwrap(), &opts).unwrap();
+            let mut dec = tiff::decoder::Decoder::new(std::fs::File::open(&out_path).unwrap()).unwrap();
+            let photometric = dec.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation).unwrap();
+            let extra_samples = dec.find_tag_unsigned_vec::<u16>(tiff::tags::Tag::ExtraSamples).unwrap();
+            let reopened = super::open_raster(out_path.to_str().unwrap()).unwrap();
+            assert_eq!(!reopened.color_table.is_empty(), expect_alpha, "{name}: written color_table");
+            if expect_alpha {
+                assert_eq!((photometric, extra_samples), (Some(3), Some(vec![2])), "{name}: TIFF layout");
+                assert_eq!(reopened.band_color_interp(1), "Palette", "{name}: band 1");
+                assert_eq!(reopened.band_color_interp(2), "Alpha", "{name}: band 2");
+            } else {
+                assert_eq!((photometric, extra_samples), (Some(1), Some(vec![0])), "{name}: TIFF layout");
+                assert_eq!(reopened.band_color_interp(1), "Gray", "{name}: band 1");
+            }
+        }
     }
 
     #[test]

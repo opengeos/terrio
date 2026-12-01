@@ -3415,6 +3415,7 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
     let (w, n) = (t.width, t.n);
     let mut staged: Vec<Vec<f64>> = vec![Vec::new(); bands];
     let mut staged_density: Option<Vec<f32>> = t.dst_alpha.map(|_| Vec::new());
+    let mut initial_density: Option<Vec<f32>> = (t.dst_alpha.is_some() && !t.first).then(Vec::new);
     let inv_alpha_max = (1.0f64 / alpha_max(t.out_type, t.dst_alpha_bits)) as f32;
     for c in chunks {
         let rows = c.dy..c.dy + c.dh;
@@ -3447,6 +3448,10 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
                     });
                 });
             }
+            if let Some(init) = &mut initial_density {
+                init.clear();
+                init.extend_from_slice(dd);
+            }
         }
         // WarpRegionToBuffer() makes a chunk's output validity mask from the values the chunk
         // starts with: the initial value for the first source, else the values already there.
@@ -3472,11 +3477,24 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
         if let (Some(da), Some(dd)) = (t.dst_alpha, &staged_density) {
             crate::pixel::with_data!(&mut *t.out, v => {
                 let dst = &mut v[da * n + rows.start * w..da * n + rows.end * w];
-                crate::par::chunks_mut(dst, w, |r, o| {
-                    for (o, &d) in o[c.dx..c.dx + c.dw].iter_mut().zip(&dd[r * c.dw..(r + 1) * c.dw]) {
-                        *o = dst_density_to_alpha(d, t.out_type, t.dst_alpha_bits) as _;
-                    }
-                });
+                if let Some(init) = &initial_density {
+                    crate::par::chunks_mut(dst, w, |r, o| {
+                        let base = r * c.dw;
+                        for ((o, &d), &init_d) in
+                            o[c.dx..c.dx + c.dw].iter_mut().zip(&dd[base..base + c.dw]).zip(&init[base..base + c.dw])
+                        {
+                            if d != init_d {
+                                *o = dst_density_to_alpha(d, t.out_type, t.dst_alpha_bits) as _;
+                            }
+                        }
+                    });
+                } else {
+                    crate::par::chunks_mut(dst, w, |r, o| {
+                        for (o, &d) in o[c.dx..c.dx + c.dw].iter_mut().zip(&dd[r * c.dw..(r + 1) * c.dw]) {
+                            *o = dst_density_to_alpha(d, t.out_type, t.dst_alpha_bits) as _;
+                        }
+                    });
+                }
             });
         }
     }
@@ -6884,9 +6902,13 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             if x >= 0 && x < w && y >= 0 && y < h {
                 let i = (row0 + dy * width + x) as usize;
                 if mask.is_none_or(|valid| valid[i]) {
+                    let d = density.map_or(1.0f32, |d| d[i]);
+                    if d < 1e-9 {
+                        continue;
+                    }
                     div += m;
                     acc += crate::pixel::Pixel::to_f64(band[i]) * m;
-                    d_acc += density.map_or(1.0, |d| d[i] as f64) * m;
+                    d_acc += d as f64 * m;
                 }
             }
         }
@@ -6924,8 +6946,12 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
                 if !self.valid(b, x, y) {
                     return self.bilinear_with_density(b, sx, sy);
                 }
+                let d = self.density(x, y);
+                if d < 1e-9 {
+                    return self.bilinear_with_density(b, sx, sy);
+                }
                 acc += w * self.value(b, x, y);
-                d_acc += w * self.density(x, y) as f64;
+                d_acc += w * d as f64;
             }
             rows[j] = acc;
             d_rows[j] = d_acc;
@@ -7017,9 +7043,13 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
                 if valid.is_some_and(|m| !m[at]) {
                     continue;
                 }
+                let d = density.map_or(1.0f32, |d| d[at]);
+                if d < 1e-9 {
+                    continue;
+                }
                 let wx = if hoisted { wxs[(i - i0) as usize] } else { wfn(i as f64 - dx, self.xscale) };
                 la += crate::pixel::Pixel::to_f64(data[at]) * wx;
-                lda += density.map_or(1.0, |d| d[at] as f64) * wx;
+                lda += d as f64 * wx;
                 lw += wx;
             }
             acc += la * wy;
@@ -13746,6 +13776,140 @@ mod overview_tests {
             assert_eq!(band_row(&out, 0, 8), &expected_pb0, "band0 resampling={resampling:?}");
             assert_eq!(band_row(&out, 1, 8), &expected_pb1, "band1 resampling={resampling:?}");
             assert_eq!(band_row(&out, 2, 8), &expected_pb2, "band2 resampling={resampling:?}");
+        }
+    }
+
+    /// Untouched destination alpha pixels in `warp_onto` must keep their existing sample verbatim
+    /// rather than being normalized and re-encoded (which would floor Float32 `0.5` to `0.0`),
+    /// while pixels overlaid by a source continue to encode their updated density.
+    #[test]
+    fn warp_onto_preserves_untouched_dst_alpha() {
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let grid = Grid { width: 3, height: 1, geo_transform: [0.0, 1.0, 0.0, 1.0, 0.0, -1.0] };
+        // Pixel 0: fully transparent source -> destination untouched ([42.0, 0.5] preserved).
+        // Pixel 1: half-opaque source -> destination blended and alpha re-encoded from updated density.
+        // Pixel 2: opaque source -> destination replaced and alpha encoded to 255.0.
+        let mut src = output_dataset(grid, RasterData::F32(vec![99.0, 100.0, 200.0, 0.0, 127.5, 255.0]), 2, None, &srs).unwrap();
+        src.band_metadata =
+            ["Gray", "Alpha"].into_iter().map(|ci| crate::BandMetadata { color_interp: Some(ci.into()), ..Default::default() }).collect();
+        let initial = RasterData::F32(vec![42.0, 42.0, 42.0, 0.5, 0.5, 0.5]);
+        let opts = WarpOptions {
+            extent: Some((0.0, 0.0, 3.0, 1.0)),
+            size: Some((3, 1)),
+            src_alpha: AlphaBand::Last,
+            dst_alpha: AlphaBand::Last,
+            ..Default::default()
+        };
+        let out = warp_onto(&[&src], &opts, &initial).unwrap();
+        let RasterData::F32(v) = &out.raster.data else {
+            panic!("expected F32");
+        };
+        // Pixel 0 untouched: data 42.0, alpha 0.5 preserved verbatim.
+        assert_eq!(v[0], 42.0);
+        assert_eq!(v[3], 0.5);
+        // Pixel 1 overlaid with density 0.5 over dst density 0.5/255:
+        // blended = (100 * 0.5 + 42 * 0.5 * (0.5/255)) / (0.5 + 0.5 * (0.5/255)) ≈ 99.8865;
+        // updated density = 1 - 0.5 * (1 - 0.5/255) ≈ 0.5009804 -> floor(d * 255) = 127.0.
+        assert!((v[1] - 99.8865).abs() < 1e-3, "got {}", v[1]);
+        assert_eq!(v[4], 127.0);
+        // Pixel 2 replaced by opaque source: [200.0, 255.0].
+        assert_eq!(v[2], 200.0);
+        assert_eq!(v[5], 255.0);
+    }
+
+    /// Reference: GDAL 3.13.3 (`alg/gdalwarpkernel.cpp`). Density-aware interpolation kernels
+    /// (`bilinear`, `cubic` with fallback to bilinear, and general kernels such as `cubicspline`)
+    /// exclude source taps whose normalized density is below `1e-9` before accumulating value,
+    /// weight, or density, while keeping center-validity (`1e-9`) and destination-write (`0.0001`)
+    /// thresholds separate.
+    #[test]
+    fn density_interpolation_excludes_below_threshold_source_taps() {
+        fn as_f32(ds: &RasterDataset) -> &[f32] {
+            match &ds.raster.data {
+                RasterData::F32(v) => v.as_slice(),
+                other => panic!("expected F32, got {:?}", other.data_type()),
+            }
+        }
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+
+        // 1. Bilinear (2x2 source, identical rows): sample at source (0.75, 0.5) has opaque center
+        // at col 0 (50) and neighbor at col 1 (250). Alpha 1e-7 -> density 1e-7/255 < 1e-9 is
+        // excluded (GDAL 3.13.3 writes 50.0, density 1.0); alpha 1e-6 -> density >= 1e-9 contributes
+        // 1/4 of the value (100.0) and lowers interpolated density to 0.75 (blending to 75.0 over
+        // an opaque 0.0 destination).
+        let make_2x2 = |a1: f32| {
+            let mut ds = output_dataset(
+                Grid { width: 2, height: 2, geo_transform: [0.0, 1.0, 0.0, 2.0, 0.0, -1.0] },
+                RasterData::F32(vec![50.0, 250.0, 50.0, 250.0, 255.0, a1, 255.0, a1]),
+                2,
+                None,
+                &srs,
+            )
+            .unwrap();
+            ds.band_metadata = ["Gray", "Alpha"]
+                .into_iter()
+                .map(|ci| crate::BandMetadata { color_interp: Some(ci.into()), ..Default::default() })
+                .collect();
+            ds
+        };
+        let bilinear_opts = WarpOptions {
+            resampling: Resampling::Bilinear,
+            extent: Some((0.25, 1.0, 1.25, 2.0)),
+            size: Some((1, 1)),
+            ..Default::default()
+        };
+        let opaque_zero = RasterData::F32(vec![0.0, 255.0]);
+        assert_eq!(as_f32(&warp(&[&make_2x2(1e-7)], &bilinear_opts).unwrap()), &[50.0, 255.0]);
+        assert_eq!(as_f32(&warp_onto(&[&make_2x2(1e-7)], &bilinear_opts, &opaque_zero).unwrap()), &[50.0, 255.0]);
+        assert_eq!(as_f32(&warp(&[&make_2x2(1e-6)], &bilinear_opts).unwrap()), &[100.0, 255.0]);
+        let onto_above = warp_onto(&[&make_2x2(1e-6)], &bilinear_opts, &opaque_zero).unwrap();
+        assert!((as_f32(&onto_above)[0] - 75.0).abs() < 1e-4, "got {:?}", as_f32(&onto_above));
+
+        // 2. Cubic (4x4 source, identical rows) and general kernel (CubicSpline):
+        // cols [50, 50, 250, 50] with col 2 alpha = 1e-7 vs 1e-6, sampled at (1.75, 1.5).
+        let make_4x4 = |a2: f32| {
+            let mut data = Vec::with_capacity(32);
+            for _ in 0..4 {
+                data.extend_from_slice(&[50.0, 50.0, 250.0, 50.0]);
+            }
+            for _ in 0..4 {
+                data.extend_from_slice(&[255.0, 255.0, a2, 255.0]);
+            }
+            let mut ds = output_dataset(
+                Grid { width: 4, height: 4, geo_transform: [0.0, 1.0, 0.0, 4.0, 0.0, -1.0] },
+                RasterData::F32(data),
+                2,
+                None,
+                &srs,
+            )
+            .unwrap();
+            ds.band_metadata = ["Gray", "Alpha"]
+                .into_iter()
+                .map(|ci| crate::BandMetadata { color_interp: Some(ci.into()), ..Default::default() })
+                .collect();
+            ds
+        };
+        for resampling in [Resampling::Cubic, Resampling::CubicSpline] {
+            let opts = WarpOptions { resampling, extent: Some((1.25, 2.0, 2.25, 3.0)), size: Some((1, 1)), ..Default::default() };
+            // Below-threshold tap at col 2 is excluded (cubic falls back to bilinear; general
+            // skips the tap), leaving only taps with value 50.0 and density 1.0.
+            let below_ds = warp(&[&make_4x4(1e-7)], &opts).unwrap();
+            let below = as_f32(&below_ds);
+            assert!((below[0] - 50.0).abs() < 1e-5, "{resampling:?}: got {below:?}");
+            assert_eq!(below[1], 255.0, "{resampling:?}: got {below:?}");
+            let below_onto_ds = warp_onto(&[&make_4x4(1e-7)], &opts, &opaque_zero).unwrap();
+            let below_onto = as_f32(&below_onto_ds);
+            assert!((below_onto[0] - 50.0).abs() < 1e-5, "{resampling:?} onto: got {below_onto:?}");
+            // Above-threshold tap at col 2 contributes to both value and interpolated density.
+            let above_ds = warp(&[&make_4x4(1e-6)], &opts).unwrap();
+            let above = as_f32(&above_ds);
+            assert!(above[0] > 70.0, "{resampling:?}: expected col 2 to contribute, got {above:?}");
+            let above_onto_ds = warp_onto(&[&make_4x4(1e-6)], &opts, &opaque_zero).unwrap();
+            let above_onto = as_f32(&above_onto_ds);
+            assert!(
+                above_onto[0] < above[0] - 10.0,
+                "{resampling:?}: expected interpolated density drop when col 2 contributes, got onto={above_onto:?} vs warp={above:?}"
+            );
         }
     }
 }
