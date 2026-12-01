@@ -1718,22 +1718,29 @@ PATHS = {
 
 
 class Shapefile:
-    """Shapefiles (by geometry, with or without a `.qix` spatial index, by `.cpg` encoding) and their reads.
+    """Shapefiles (by geometry, with or without a `.qix` spatial index, by encoding) and their reads.
 
     A shapefile is several files (`.shp`, `.shx`, `.dbf`, `.prj`, `.cpg` and `.qix`): each fixture
     is a directory holding one, so a case's HTTP requests are those under the fixture's name.
-    terrio reads a bbox with `terrio.open_vector`, which filters by bbox (`open_stream` does not
-    filter a local shapefile), and every feature or two columns with `terrio.open_stream`. It reads no
-    `.qix`, and downloads a URL's `.shp`, `.shx`, `.dbf`, `.prj` and `.cpg` whole before reading
-    them, where GDAL reads them, and the `.qix`, by range requests.
+    terrio reads a bbox with `terrio.open_vector`, and every feature or two columns with
+    `terrio.open_stream`. It searches a local file's `.qix`, but downloads a URL's `.shp`, `.shx`,
+    `.dbf`, `.prj` and `.cpg` whole, without the `.qix`, before reading them, where GDAL reads them,
+    and the `.qix`, by range requests.
     """
 
-    # name: (geometry, rows, .qix, encoding); the features of GeoParquet's sources. The LATIN1
-    # fixture's `class` values with an `e` take an `é`, so that decoding them is measured.
+    # name: (geometry, rows, .qix, encoding); the features of GeoParquet's sources. The encoding is
+    # GDAL's `ENCODING` creation option: a `.cpg` naming it, or with `LDID/<n>` no `.cpg` and the
+    # `.dbf` header's language driver id n (77: GBK, code page 936), as older files declare it.
+    # Outside UTF-8, the `class` values with an `e` take `TEXT`'s character for the encoding, so
+    # that decoding them is measured: single-byte Western and Cyrillic, multi-byte Japanese and
+    # Chinese.
     FIXTURES = {
         "poly_qix": ("polygon", 400_000, True, "UTF-8"),
         "poly_noindex": ("polygon", 400_000, False, "UTF-8"),
         "poly_latin1": ("polygon", 400_000, False, "LATIN1"),
+        "poly_cp1251": ("polygon", 400_000, False, "CP1251"),
+        "poly_cp932": ("polygon", 400_000, False, "CP932"),
+        "poly_ldid77": ("polygon", 400_000, False, "LDID/77"),
         "point_qix": ("point", 2_000_000, True, "UTF-8"),
         "point_noindex": ("point", 2_000_000, False, "UTF-8"),
         "line_qix": ("line", 400_000, True, "UTF-8"),
@@ -1743,7 +1750,7 @@ class Shapefile:
     # bboxes; N threads sharing the 16 (`THREAD_COUNTS`).
     ACCESS = ["full", "columns", "bbox", "bbox16", "threads4"]
     EXT = ""  # a fixture is a directory
-    ACCENTED = "SELECT id, value, REPLACE(class, 'e', 'é') AS class, year, geometry FROM data"
+    TEXT = {"LATIN1": "é", "CP1251": "ж", "CP932": "森", "LDID/77": "林"}
 
     @staticmethod
     def axes(name: str) -> dict:
@@ -1779,7 +1786,10 @@ class Shapefile:
             if path.exists():
                 continue
             lco = [f"SPATIAL_INDEX={'YES' if qix else 'NO'}", f"ENCODING={encoding}"]
-            sql = {} if encoding == "UTF-8" else {"SQLStatement": Shapefile.ACCENTED, "SQLDialect": "SQLITE"}
+            sql = {}
+            if encoding != "UTF-8":
+                text = f"SELECT id, value, REPLACE(class, 'e', '{Shapefile.TEXT[encoding]}') AS class, year, geometry FROM data"
+                sql = {"SQLStatement": text, "SQLDialect": "SQLITE"}
             publish(path, lambda tmp: write(tmp, sources[geom], rows, lco, **sql))
             print(f"{name}: {sum(f.stat().st_size for f in path.iterdir()) >> 20} MB", flush=True)
         publish(out / "_warmup", lambda tmp: write(tmp, sources["point"], 100, ["ENCODING=UTF-8"]))

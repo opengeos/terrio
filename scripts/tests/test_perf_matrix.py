@@ -1812,7 +1812,7 @@ def test_shapefile_fixtures_are_directories_whose_bbox_reads_need_the_qix_search
         f.SetGeometry(ogr.CreateGeometryFromWkt(f"POINT ({x} {y})"))
         lyr.CreateFeature(f)
     lyr = ds = None
-    fixtures = {"grid_qix": ("point", len(points), True, "UTF-8"), "grid_latin1": ("point", len(points), False, "LATIN1")}
+    fixtures = {"grid_qix": ("point", len(points), True, "UTF-8"), "grid_latin1": ("point", len(points), False, "LATIN1"), "grid_ldid": ("point", len(points), False, "LDID/77")}
     monkeypatch.setattr(perf_matrix.Shapefile, "FIXTURES", fixtures)
     monkeypatch.setattr(perf_matrix.GeoParquet, "sources", lambda out: {"point": src})
     out = tmp_path / "shapefile"
@@ -1823,13 +1823,16 @@ def test_shapefile_fixtures_are_directories_whose_bbox_reads_need_the_qix_search
     assert (qix / "grid_qix.qix").is_file() and not (latin1 / "grid_latin1.qix").exists()
     assert (latin1 / "grid_latin1.cpg").read_text() == "LATIN1"
     assert "forést".encode("latin-1") in (latin1 / "grid_latin1.dbf").read_bytes()
+    # A language driver id and no `.cpg`: GBK text.
+    ldid = (out / "grid_ldid" / "grid_ldid.dbf").read_bytes()
+    assert not (out / "grid_ldid" / "grid_ldid.cpg").exists() and ldid[29] == 77 and "for林st".encode("gbk") in ldid
 
     def size(d, ext):
         p = d / f"{d.name}.{ext}"
         return p.stat().st_size if p.exists() else 0
 
     meta = perf_matrix.Shapefile.meta
-    for d in (qix, latin1):
+    for d in (qix, latin1, out / "grid_ldid"):  # the last without a `.cpg`
         assert meta(d, "full")["need_bytes"] == meta(d, "columns")["need_bytes"] == sum(size(d, e) for e in ("shp", "dbf", "prj", "cpg"))
     # The quadtree: a box over the extent reads every node, one beside it the root alone.
     shapes, nodes = perf_matrix.Shapefile.quadtree(qix / "grid_qix.qix", [(0, 0, 100_000, 100_000)])
@@ -1846,8 +1849,9 @@ def test_shapefile_fixtures_are_directories_whose_bbox_reads_need_the_qix_search
         assert 0 < len(found) < len(points)
         assert perf_matrix.Shapefile.found(qix / "grid_qix.shp", len(boxes)) == found
         small = size(qix, "prj") + size(qix, "cpg")
-        # Without a .qix every shape is read; the .dbf rows of the features found.
-        assert meta(latin1, access)["need_bytes"] == size(latin1, "prj") + size(latin1, "cpg") + size(latin1, "shp") + header + row * len(found)
+        # Without a .qix every shape is read; the .dbf rows of the features found. No .cpg: none counted.
+        for d in (latin1, out / "grid_ldid"):
+            assert meta(d, access)["need_bytes"] == size(d, "prj") + size(d, "cpg") + size(d, "shp") + header + row * len(found)
         shapes, nodes = perf_matrix.Shapefile.quadtree(qix / "grid_qix.qix", boxes)
         assert found <= shapes < set(range(len(points))) and nodes < size(qix, "qix") - 16
         # The .qix header and nodes, the .shx and .shp headers, an 8-byte .shx entry and a 28-byte
@@ -1862,11 +1866,14 @@ def test_shapefile_fixture_names_keep_each_cases_http_requests_apart():
     assert not [(a, b) for a in names for b in names if a != b and b.startswith(a)]
 
 
-def test_shapefile_reads_give_both_tools_the_same_values_and_latin1_text(tmp_path):
-    """Read a fixture directory's `<dir>/<dir>.shp` with both tools: the same values, LATIN1 text decoded.
+@pytest.mark.parametrize(("encoding", "text"), [("LATIN1", "forêt"), ("CP1251", "лес"), ("CP932", "森林"), ("LDID/77", "森林")])
+def test_shapefile_reads_give_both_tools_the_same_values_and_decoded_text(tmp_path, encoding, text):
+    """Read a fixture directory's `<dir>/<dir>.shp` with both tools: the same values, the text decoded.
 
     Args:
         tmp_path: Isolated fixture directory.
+        encoding: GDAL's `ENCODING` creation option, as a fixture's.
+        text: A `class` value in that encoding.
     """
     ogr = pytest.importorskip("osgeo.ogr")
     pytest.importorskip("pyogrio")
@@ -1876,12 +1883,12 @@ def test_shapefile_reads_give_both_tools_the_same_values_and_latin1_text(tmp_pat
     d = tmp_path / "tiny"
     d.mkdir()
     ds = ogr.GetDriverByName("ESRI Shapefile").CreateDataSource(str(d / "tiny.shp"))
-    lyr = ds.CreateLayer("tiny", None, ogr.wkbPoint, ["ENCODING=LATIN1"])
+    lyr = ds.CreateLayer("tiny", None, ogr.wkbPoint, [f"ENCODING={encoding}"])
     for name, kind in (("id", ogr.OFTInteger64), ("value", ogr.OFTReal), ("class", ogr.OFTString)):
         lyr.CreateField(ogr.FieldDefn(name, kind))
     for i, (x, y) in enumerate([(45000, 45000), (1000, 1000)]):
         f = ogr.Feature(lyr.GetLayerDefn())
-        f["id"], f["value"], f["class"] = i + 1, 1.5, "forêt"
+        f["id"], f["value"], f["class"] = i + 1, 1.5, text
         f.SetGeometry(ogr.CreateGeometryFromWkt(f"POINT ({x} {y})"))
         lyr.CreateFeature(f)
     lyr = ds = None
@@ -1892,7 +1899,7 @@ def test_shapefile_reads_give_both_tools_the_same_values_and_latin1_text(tmp_pat
             reads.append([item(open_(str(d))) for item in items])
         assert [check(t) for t in reads[0]] == [check(t) for t in reads[1]]
         assert reads[0][0].num_rows == rows
-        assert reads[0][0].column("class").to_pylist() == ["forêt"] * rows
+        assert reads[0][0].column("class").to_pylist() == [text] * rows
         assert perf_matrix.digest(reads[0]) == perf_matrix.digest(reads[1]), (access, terrio.__version__)
 
 
