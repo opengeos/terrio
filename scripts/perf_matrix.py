@@ -22,14 +22,15 @@ time ratios by axis, so a round of optimization starts from the slow areas, not 
 run, interleaved with this one and GDAL: the report then gives this build's time against the base.
 
 Formats: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv,
-geopackage-tiles (GeoPackage tile pyramids, PNG and WebP files); geotiff-write, zarr-write,
+geopackage-tiles (GeoPackage tile pyramids, PNG and WebP files), grib; geotiff-write, zarr-write,
 geoparquet-write, flatgeobuf-write and geopackage-write: writes of the GeoTIFF and GeoParquet
 fixtures, each compared with GDAL's output; the operations
 warp and terrain, which run on a GeoTIFF fixture and compare their output with GDAL's pixel by
 pixel; rasterize, of the FlatGeobuf fixtures, compared pixel by pixel; zonal, statistics of a
 GeoTIFF fixture per polygon, compared zone by zone; vectorize (polygonize and contour), compared feature by feature;
 vector-ops (reproject, simplify, clip and buffer of the FlatGeobuf fixtures), compared by feature id. Needs terrio's Python module (a release
-build: `maturin develop --release` in python/), GDAL's Python bindings, pyogrio and PyArrow
+build: `maturin develop --release` in python/), GDAL's Python bindings (with its GRIB and
+JP2OpenJPEG drivers for grib), pyogrio and PyArrow
 (the vector formats) and zarr-python 3 (Zarr fixtures) in one environment.
 Fixtures and results stay in --dir, out of the repository. docs/benchmarks.md describes the method.
 
@@ -4114,6 +4115,176 @@ PATHS["geopackage-tiles"] = [
     "crates/terrio/src/drivers/png.rs",
     "crates/terrio/src/drivers/webp*",
     "crates/terrio/src/jpeg.rs",
+    "python/python/terrio/rio/*",
+    "python/src/pixel.rs",
+    "python/src/raster.rs",
+]
+
+
+# =============================================================================================
+# GRIB
+
+
+class Grib(GeoTiff):
+    """GRIB2 fixtures (by data representation and message count), read as the GeoTIFF fixtures are.
+
+    GDAL's GRIB driver (GDAL 3.13.3) writes `terrain` data (float32, 2048 x 2048) on a
+    regular latitude/longitude grid (EPSG:4326, 0.05 degrees), one message per band, with its
+    default product (a parameter of category 255, without units, so no unit conversion applies),
+    packed at the bit width GDAL picks (11 to 16 bits; IEEE keeps float32). Both tools read the
+    values as float64. GRIB has no tiles: both tools decode a window's band whole.
+    """
+
+    # name: (bands, GDAL's creation options, data representation template and the bits a value
+    # is stored in, as GDAL 3.13.3 writes the fixtures)
+    FIXTURES = {
+        "simple": (3, ["DATA_ENCODING=SIMPLE_PACKING"], "5.0 simple 12-bit"),
+        "complex": (3, ["DATA_ENCODING=COMPLEX_PACKING"], "5.2 complex 12-bit"),
+        "complex_sd2": (3, ["DATA_ENCODING=COMPLEX_PACKING", "SPATIAL_DIFFERENCING_ORDER=2"], "5.3 complex+sd2 11-bit"),
+        "ieee": (3, ["DATA_ENCODING=IEEE_FLOATING_POINT"], "5.4 IEEE float32"),
+        "png": (3, ["DATA_ENCODING=PNG"], "5.41 PNG 16-bit"),
+        "jpeg2000": (3, ["DATA_ENCODING=JPEG2000"], "5.40 JPEG 2000 12-bit"),
+        "simple_12b": (12, ["DATA_ENCODING=SIMPLE_PACKING"], "5.0 simple 12-bit"),
+    }
+    # As GeoTIFF's, with `band` (one message) in place of an overview: GRIB has none.
+    ACCESS = ["window", "windows16", "full", "band", "threads4"]
+    EXT = ".grib2"
+    SIZE = 2048
+    BAND = 2  # the band `band` reads, as a band number (from 1)
+
+    @classmethod
+    def axes(cls, name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        bands, _, codec = cls.FIXTURES[name]
+        return {"codec": codec, "dtype": "float64", "layout": f"{bands} messages"}  # the type both tools read
+
+    @classmethod
+    def make(cls, out: Path) -> None:
+        """Writes the format's fixtures that are not there yet, and its warm-up file.
+
+        The warm-up file holds one small message in each of the fixtures' data representations,
+        so that its read loads every decoder (GDAL's JPEG 2000 plugin among them) before a timed
+        read.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        import numpy as np
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+
+        def image(size, bands):
+            mem = gdal.GetDriverByName("MEM").Create("", size, size, bands, gdal.GDT_Float32)
+            mem.SetGeoTransform((-0.025 * size, 0.05, 0, 0.025 * size, 0, -0.05))
+            mem.SetProjection("EPSG:4326")
+            for b, v in enumerate(terrain(np, size, bands, "float32")):
+                mem.GetRasterBand(b + 1).WriteArray(v)
+            return mem
+
+        def warmup(tmp):
+            warm, parts = image(256, 1), []
+            for opts in dict.fromkeys(tuple(opts) for _, opts, _ in cls.FIXTURES.values()):
+                part = tmp.with_name(f"part{len(parts)}{cls.EXT}")
+                gdal.Translate(str(part), warm, format="GRIB", creationOptions=list(opts))
+                parts.append(part.read_bytes())
+            tmp.write_bytes(b"".join(parts))  # GRIB messages concatenate
+
+        publish(out / f"_warmup{cls.EXT}", warmup)
+        for name, (bands, opts, _) in cls.FIXTURES.items():
+            path = out / f"{name}{cls.EXT}"
+            if path.exists():
+                continue
+            src = image(cls.SIZE, bands)
+            publish(path, lambda tmp: gdal.Translate(str(tmp), src, format="GRIB", creationOptions=opts))
+            print(f"{path.name}: {path.stat().st_size >> 20} MB", flush=True)
+
+    @staticmethod
+    def messages(path: Path) -> list[int]:
+        """The lengths of a GRIB2 file's messages, from each one's indicator section (section 0).
+
+        Args:
+            path: The file.
+
+        Returns:
+            Each message's total length, in bytes, in file order.
+
+        Raises:
+            ValueError: The file holds something other than GRIB2 messages, or a message's length
+                is shorter than its indicator section or runs past the end of the file.
+        """
+        out, size = [], path.stat().st_size
+        with open(path, "rb") as f:
+            while head := f.read(16):
+                start = f.tell() - len(head)
+                if len(head) < 16 or head[:4] != b"GRIB" or head[7] != 2:
+                    raise ValueError(f"{path}: not a GRIB2 message at byte {start}")
+                (n,) = struct.unpack(">Q", head[8:])
+                if n < 16 or start + n > size:
+                    raise ValueError(f"{path}: the GRIB2 message at byte {start} has a length of {n} bytes")
+                out.append(n)
+                f.seek(start + n)
+        return out
+
+    @classmethod
+    def meta(cls, path: Path, access: str) -> dict | None:
+        """What a read of a fixture needs: the messages of the bands it reads, whole.
+
+        Every message holds one band (GDAL writes one field a message), and a message has no
+        tiles, so a window of a band counts its whole message: exact for complex, PNG and JPEG 2000
+        packing, an upper bound for simple and IEEE packing, whose fixed-width values a reader
+        could read for the window's rows only. `band` counts its message only, not the other
+        messages' headers that listing the bands reads.
+
+        Args:
+            path: The fixture.
+            access: The access pattern.
+
+        Returns:
+            `size`, `xsize`, `ysize` and `need_bytes`, or `None` for an access GRIB does not
+            have (such as `overview`).
+        """
+        if access not in cls.ACCESS:
+            return None
+        lengths = cls.messages(path)
+        need = lengths[cls.BAND - 1] if access == "band" else sum(lengths)
+        return {"size": cls.SIZE, "xsize": cls.SIZE, "ysize": cls.SIZE, "need_bytes": need}
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
+        """How a tool reads a fixture in an access pattern: GeoTIFF's reads, and one band.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The access pattern.
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            `(open, items, check, warm)`, as `GeoTiff.reader`'s.
+        """
+        open_, items, check, warm = GeoTiff.reader(tool, "full" if access == "band" else access, meta)
+        if access == "band":
+            items = [(lambda ds: ds.read(cls.BAND)) if tool == "terrio" else (lambda ds: ds.GetRasterBand(cls.BAND).ReadAsArray())]
+        return open_, items, check, warm
+
+
+FORMATS["grib"] = Grib
+PATHS["grib"] = [
+    "crates/terrio/src/drivers/grib.rs",
+    "crates/terrio/src/drivers/grib/*",
+    "crates/terrio/src/drivers/jp2.rs",  # JPEG 2000 messages
+    "crates/terrio/src/cog.rs",  # `WindowSource`: the lazy window and band reads
+    "crates/terrio/src/geotiff.rs",  # `FileCursor`, the local file's positioned reads
+    "crates/terrio/src/formats.rs",  # `remote_is_grib`: a URL's driver
+    "crates/terrio/src/drivers/mod.rs",  # `open_lazy`'s dispatch
+    "crates/terrio/src/drivers/common.rs",
     "python/python/terrio/rio/*",
     "python/src/pixel.rs",
     "python/src/raster.rs",

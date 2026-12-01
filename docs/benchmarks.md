@@ -223,7 +223,7 @@ Vector geometry normalization also requires GDAL built with GEOS. Missing GEOS o
 normalization produces a validation failure and receives no ratio.
 
 ```sh
-conda create -n terrio-benchmark -c conda-forge gdal=3.13.3 libgdal-arrow-parquet=3.13.3 numpy
+conda create -n terrio-benchmark -c conda-forge gdal=3.13.3 libgdal-arrow-parquet=3.13.3 libgdal-grib=3.13.3 libgdal-jp2openjpeg=3.13.3 numpy
 conda activate terrio-benchmark
 export PROJ_DATA="$CONDA_PREFIX/share/proj"
 scripts/fetch_test_data.sh ../terrio-data
@@ -268,6 +268,7 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | Shapefile | geometry type, `.qix` spatial index or none, UTF-8 or LATIN1 `.cpg` | all columns, two columns, a bbox of 1% of the extent, 16 bboxes, 1, 2, 4 and 8 threads sharing 16 bboxes |
 | GeoJSON, GeoJSONSeq, CSV | geometry type (100,000 polygons or lines, 500,000 points; CSV geometry as WKT) | all columns streamed (`open_stream`), two columns, all columns read eagerly (`open_vector`) |
 | GeoPackage tiles, PNG, WebP (`geopackage-tiles`) | one 4096 x 4096 RGB image: GeoPackage tiles (PNG, JPEG or WebP, 256 x 256, five zoom levels), a PNG file, a lossless or lossy WebP file | as GeoTIFF's; 8x decimated for the GeoPackages only |
+| GRIB | GRIB2 data representation (simple, complex, complex with second-order spatial differencing, IEEE, PNG, JPEG 2000), 3 or 12 messages of 2048 x 2048 float32 values packed at GDAL's bit width (11 to 16 bits; IEEE float32), read as float64 | as GeoTIFF's, with one message (`band`) in place of an overview |
 | GeoTIFF writes (`geotiff-write`) | codec and predictor (none, DEFLATE, LZW and ZSTD with predictor 2 or 3, RGB and YCbCr JPEG), data type, tile size, band or pixel interleave, 1–12 bands | a COG with average overviews, a COG without overviews, a tiled GeoTIFF, the COG with one thread |
 | Zarr writes (`zarr-write`) | codec (none, ZLIB, GZIP, ZSTD), data type, 1 or 12 bands | Zarr v2, Zarr v3, v2 with one thread |
 | GeoParquet writes (`geoparquet-write`) | geometry type (400,000 polygons or lines, 2,000,000 points) | WKB, a covering bbox column, Snappy, row groups of 65,536 rows |
@@ -445,6 +446,26 @@ reads PNG and JPEG tiles: the WebP-tiled GeoPackage is kept and its cases report
 Not measured: gridded coverages (16-bit PNG or float TIFF tiles), palette PNG and mixed
 (`TILE_FORMAT=AUTO`) tiles, `GoogleMapsCompatible` tiling (the needed bytes assume the raster's own
 grid), single-band, alpha and 16-bit images, and other tile sizes.
+
+GRIB fixtures are GRIB2 files that GDAL's GRIB driver writes from `terrain` data (float32,
+2048 x 2048) on a regular latitude/longitude grid in EPSG:4326, one message per band, in
+each data representation GDAL writes: simple packing, complex packing with and without second-order
+spatial differencing, IEEE floating point, PNG and JPEG 2000, three messages each, and simple
+packing in twelve messages. GDAL picks the bits a value is stored in: 12 for simple, complex and
+JPEG 2000, 11 with spatial differencing, 16 for PNG; IEEE keeps float32. GDAL's default product has
+no units, so no unit conversion applies. Both tools read them as GeoTIFF fixtures, as float64, with
+one message (`band`, the second) in place of an overview. The warm-up file holds a message in each
+data representation, so that every decoder is loaded before a timed read. A GRIB message has no
+tiles: a read counts as needing the whole message of every band it reads, from each message's
+length in its indicator section. That is exact for complex, PNG and JPEG 2000 packing, which decode
+from the start of the message, and an upper bound for a window of simple or IEEE packing, whose
+fixed-width values a reader could read for the window's rows only. `band` counts its own message only, not the headers of the other messages that
+listing the bands reads. Over HTTP, GDAL also requests a `.idx` sidecar (a 404 from the harness's
+server), which its request counts include. Not measured: GRIB1 (GDAL does not
+write it), CCSDS packing, bitmaps (missing values), other grids (Lambert, polar stereographic,
+Mercator, Gaussian), several fields in one message, and files with an index (`.idx`). The conda
+environment needs GDAL's `libgdal-grib` and `libgdal-jp2openjpeg` plugins: the warm-up file and a
+fixture hold JPEG 2000 messages.
 
 The worker environment sets `GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` to avoid directory scans,
 `GDAL_HTTP_MERGE_CONSECUTIVE_RANGES=YES` to enable GDAL range merging, and `GDAL_CACHEMAX=512`

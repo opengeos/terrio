@@ -718,7 +718,7 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                    "geojsonseq", "csv", "geotiff-write", "zarr-write",
                                                    "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "vector-ops",
-                                                   "geotiff-real", "geoparquet-real", "geopackage-tiles"]
+                                                   "geotiff-real", "geoparquet-real", "geopackage-tiles", "grib"]
     assert perf_matrix.touched(["crates/terrio/src/stream/sqlite.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                                          "geojsonseq", "csv", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/stream/mod.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
@@ -728,7 +728,13 @@ def test_changed_files_choose_the_formats_to_measure():
     assert "geojson" in perf_matrix.touched(["crates/terrio/src/dataset.rs"])
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geojson_lists.rs"]) == ["geojson", "geojsonseq"]
     assert perf_matrix.touched(["crates/terrio/src/ops/sql/select.rs"]) == ["geopackage"]
-    assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "zarr-write", "geotiff-real", "geopackage-tiles"]
+    assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "zarr-write", "geotiff-real", "geopackage-tiles",
+                                                         "grib"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/grib/remote.rs"]) == ["grib"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/jp2.rs"]) == ["grib"]
+    assert perf_matrix.touched(["crates/terrio/src/cog.rs"]) == ["geotiff", "geotiff-write", "geotiff-real", "grib"]
+    assert perf_matrix.touched(["crates/terrio/src/geotiff.rs"]) == ["geotiff", "geotiff-real", "grib"]
+    assert perf_matrix.touched(["crates/terrio/src/formats.rs"]) == ["grib"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/gpkg.rs"]) == ["geopackage-tiles"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/webp.rs"]) == ["geotiff", "geotiff-real", "geopackage-tiles"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/gtiff_write.rs"]) == ["geotiff-write", "zarr-write"]
@@ -2344,3 +2350,34 @@ def test_vector_ops_features_match_gdal_by_id():
     assert compare(rows, against=gdal)["beyond_tol"] == 0
     assert perf_matrix.compare_by_id(_Layer(rows, wkt), gdal, 0.0)["mismatch"] == "no id field"
     assert perf_matrix.compare_by_id(_Layer(rows, None, field="id"), gdal, 0.0)["mismatch"] == "crs"
+
+
+def test_grib_reads_need_the_whole_messages_of_the_bands_read(tmp_path):
+    """Each band is one message; a window needs every band's message, `band` only the second's."""
+    np = pytest.importorskip("numpy")
+    gdal = pytest.importorskip("osgeo.gdal")
+    gdal.UseExceptions()
+    if gdal.GetDriverByName("GRIB") is None:
+        pytest.skip("GDAL without its GRIB driver")
+    src = gdal.GetDriverByName("MEM").Create("", 64, 64, 3, gdal.GDT_Float32)
+    src.SetGeoTransform((-1.6, 0.05, 0, 1.6, 0, -0.05))
+    src.SetProjection("EPSG:4326")
+    for b in range(3):  # messages of different lengths: constant, ramp, noise
+        v = [np.zeros((64, 64)), np.arange(64 * 64).reshape(64, 64), np.random.default_rng(0).standard_normal((64, 64))][b]
+        src.GetRasterBand(b + 1).WriteArray(v.astype("float32"))
+    path = tmp_path / "three.grib2"
+    gdal.Translate(str(path), src, format="GRIB", creationOptions=["DATA_ENCODING=SIMPLE_PACKING"])
+    lengths = perf_matrix.Grib.messages(path)
+    assert len(lengths) == 3 and len(set(lengths)) == 3 and sum(lengths) == path.stat().st_size
+    assert perf_matrix.Grib.meta(path, "band")["need_bytes"] == lengths[1]
+    assert perf_matrix.Grib.meta(path, "window")["need_bytes"] == perf_matrix.Grib.meta(path, "full")["need_bytes"] == sum(lengths)
+    assert perf_matrix.Grib.meta(path, "overview") is None  # GRIB has no overviews
+    (tmp_path / "trailing.grib2").write_bytes(path.read_bytes() + b"7777")
+    with pytest.raises(ValueError, match="not a GRIB2 message"):
+        perf_matrix.Grib.messages(tmp_path / "trailing.grib2")
+    # A length shorter than the indicator section, or past the end of the file, is refused.
+    for name, n in (("short.grib2", 15), ("cut.grib2", path.stat().st_size + 1)):
+        (tmp_path / name).write_bytes(b"GRIB\0\0\0\2" + struct.pack(">Q", n) + path.read_bytes()[16:])
+        with pytest.raises(ValueError, match="has a length of"):
+            perf_matrix.Grib.messages(tmp_path / name)
+    assert all(set(perf_matrix.Grib.axes(name)) == {"codec", "dtype", "layout"} for name in perf_matrix.Grib.FIXTURES)
