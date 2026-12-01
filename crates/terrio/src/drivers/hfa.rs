@@ -829,8 +829,8 @@ impl HfaWindow {
             let zero = b.checked_sub(1).ok_or_else(|| Error::InvalidArgument(format!("unable to fetch band #{b}")))?;
             let (layer_idx, comp) = if complex { (zero / 2, zero % 2) } else { (zero, 0) };
             let layer = layers.get(layer_idx).ok_or_else(|| Error::InvalidArgument(format!("unable to fetch band #{b}")))?;
-            // Unallocated blocks fill with the band's nodata (0.0 for complex imaginary parts, as
-            // GDAL 3.13.3 fills them).
+            // Unallocated blocks fill with the layer's own native nodata (0.0 when unset, and 0.0
+            // for complex imaginary parts, matching GDAL 3.13.3 `hfaopen.cpp`).
             let fill = if complex && comp == 1 { 0.0 } else { layer.nodata.unwrap_or(0.0) };
             plan.push((layer, comp, fill));
         }
@@ -1667,6 +1667,14 @@ fn parse_ige_valid_flags(
     None
 }
 
+/// Splits an `Eimg_RRDNamesList` entry at `(:` (matching GDAL 3.13.3 `frmts/hfa/hfaband.cpp`),
+/// keeping parentheses in filenames intact and retaining the leading `:` in the node path.
+fn parse_rrd_name_entry(raw: &str) -> Option<(String, String)> {
+    let (fname, rest) = raw.split_once("(:")?;
+    let inner = rest.strip_suffix(')')?;
+    Some((fname.to_string(), format!(":{inner}")))
+}
+
 /// Parses an `Eimg_RRDNamesList` node into its ordered list of `(file_name, node_path)` entries
 /// (e.g. `("internal.img", ":Layer_1:_ss_2_")`).
 fn parse_rrd_names_list(file: &RawBackend, node: &Node) -> Result<Vec<(String, String)>> {
@@ -1693,37 +1701,31 @@ fn parse_rrd_names_list(file: &RawBackend, node: &Node) -> Result<Vec<(String, S
             break;
         }
         let raw = c_string(&b[sstart..send]);
-        if let Some((fname, rest)) = raw.split_once('(')
-            && let Some(node_path) = rest.strip_suffix(')')
-        {
-            out.push((fname.to_string(), node_path.to_string()));
+        if let Some(entry) = parse_rrd_name_entry(&raw) {
+            out.push(entry);
         }
         cursor = send;
     }
     Ok(out)
 }
 
-/// Discovers per-band native HFA overviews for `layer_children` in GDAL 3.13.3's exact order:
-/// 1. `Eimg_RRDNamesList` entries (internal or external `.rrd` / `.aux`), in listed order.
-/// 2. Per band whose `RRDNamesList` yielded none: direct `Eimg_Layer_SubSample` children, stably
-///    sorted by decreasing width.
+/// Discovers per-band named overviews listed in `Eimg_RRDNamesList` (internal or external
+/// `.rrd` / `.aux`), in listed order (GDAL 3.13.3 `hfaband.cpp`). Each overview layer retains its
+/// own native `Eimg_NonInitializedValue` (or `None`) for unallocated-block decoding; base-band
+/// nodata inheritance applies only when reporting overview metadata.
 #[allow(clippy::too_many_arguments)]
-fn discover_hfa_overviews_per_band(
+fn discover_named_hfa_overviews(
     file: &Arc<RawBackend>,
     root: &Node,
     layer_children: &[Vec<Node>],
-    base_layers: &[HfaBandLayer],
     base_path: Option<&Path>,
     sidecars_allowed: bool,
     ige_cache: &mut HashMap<PathBuf, Arc<RawBackend>>,
     inputs: &mut Vec<String>,
 ) -> Result<Vec<Vec<HfaBandLayer>>> {
     let mut ext_hfa_cache: HashMap<PathBuf, (Arc<RawBackend>, Node)> = HashMap::new();
-    let nbands = base_layers.len();
-
-    // Step 1: RRDNamesList per band.
-    let mut per_band: Vec<Vec<HfaBandLayer>> = Vec::with_capacity(nbands);
-    for (bi, children) in layer_children.iter().enumerate() {
+    let mut per_band: Vec<Vec<HfaBandLayer>> = Vec::with_capacity(layer_children.len());
+    for children in layer_children {
         let mut band_ovrs = Vec::new();
         if let Some(rrd_node) = children.iter().find(|c| c.kind == "Eimg_RRDNamesList") {
             for (ref_file, node_path) in parse_rrd_names_list(file, rrd_node)? {
@@ -1739,44 +1741,50 @@ fn discover_hfa_overviews_per_band(
                 )?;
                 let Some(OverviewTarget { file: ov_file, node: ov_node, path: ov_path }) = target else { continue };
                 let ov_children = ov_file.children(&ov_node)?;
-                if let Ok(mut layer) = parse_band_layer(&ov_file, &ov_node, &ov_children, ov_path.as_deref(), ige_cache, inputs) {
-                    if layer.nodata.is_none() {
-                        layer.nodata = base_layers[bi].nodata;
-                    }
+                if let Ok(layer) = parse_band_layer(&ov_file, &ov_node, &ov_children, ov_path.as_deref(), ige_cache, inputs) {
                     band_ovrs.push(layer);
                 }
             }
         }
         per_band.push(band_ovrs);
     }
+    Ok(per_band)
+}
 
-    // Step 2: Per-band direct `Eimg_Layer_SubSample` children when that band's RRDNamesList
-    // produced none, stably sorted by decreasing width (GDAL 3.13.3 `hfaband.cpp`).
+/// Fills any band whose overview list is still empty from direct `Eimg_Layer_SubSample` children,
+/// stably sorted by decreasing width (GDAL 3.13.3 `hfaband.cpp`).
+fn discover_direct_subsamples_for_empty_bands(
+    file: &Arc<RawBackend>,
+    layer_children: &[Vec<Node>],
+    base_path: Option<&Path>,
+    ige_cache: &mut HashMap<PathBuf, Arc<RawBackend>>,
+    inputs: &mut Vec<String>,
+    per_band: &mut [Vec<HfaBandLayer>],
+) -> Result<()> {
     for (bi, children) in layer_children.iter().enumerate() {
         if !per_band[bi].is_empty() {
             continue;
         }
         for sub in children.iter().filter(|c| c.kind == "Eimg_Layer_SubSample") {
             let sub_children = file.children(sub)?;
-            if let Ok(mut layer) = parse_band_layer(file, sub, &sub_children, base_path, ige_cache, inputs) {
-                if layer.nodata.is_none() {
-                    layer.nodata = base_layers[bi].nodata;
-                }
+            if let Ok(layer) = parse_band_layer(file, sub, &sub_children, base_path, ige_cache, inputs) {
                 per_band[bi].push(layer);
             }
         }
         per_band[bi].sort_by_key(|a| std::cmp::Reverse(a.cols));
     }
-
-    Ok(per_band)
+    Ok(())
 }
 
+/// Discovers per-band native HFA overviews for `layer_children` in GDAL 3.13.3's exact order:
+/// 1. `Eimg_RRDNamesList` entries (internal or external `.rrd` / `.aux`), in listed order.
+/// 2. Per band whose `RRDNamesList` yielded none: direct `Eimg_Layer_SubSample` children, stably
+///    sorted by decreasing width.
 #[allow(clippy::too_many_arguments)]
 fn discover_hfa_overviews(
     file: &Arc<RawBackend>,
     root: &Node,
     layer_children: &[Vec<Node>],
-    base_layers: &[HfaBandLayer],
     base_path: Option<&Path>,
     data_type: DataType,
     complex: bool,
@@ -1784,8 +1792,8 @@ fn discover_hfa_overviews(
     ige_cache: &mut HashMap<PathBuf, Arc<RawBackend>>,
     inputs: &mut Vec<String>,
 ) -> Result<Vec<HfaOverviewLevel>> {
-    let per_band =
-        discover_hfa_overviews_per_band(file, root, layer_children, base_layers, base_path, sidecars_allowed, ige_cache, inputs)?;
+    let mut per_band = discover_named_hfa_overviews(file, root, layer_children, base_path, sidecars_allowed, ige_cache, inputs)?;
+    discover_direct_subsamples_for_empty_bands(file, layer_children, base_path, ige_cache, inputs, &mut per_band)?;
     Ok(assemble_overview_levels(per_band, data_type, complex))
 }
 
@@ -1865,10 +1873,12 @@ fn resolve_hfa_overview_target(
 }
 
 /// Checks an HFA `.aux` sidecar (written by GDAL when `USE_RRD=YES` on a read-only `.img`) for
-/// overviews when the `.img` itself carries none.
+/// overviews when the `.img` itself carries none. Matches GDAL 3.13.3 (`hfaband.cpp`): named
+/// `Eimg_RRDNamesList` overviews first, then sibling `.rrd` direct subsamples under the matching
+/// layer name, and unnamed direct `.aux` subsamples only as a fallback when `.rrd` provides none.
 fn discover_aux_overviews(
     img_path: &Path,
-    base_layers: &[HfaBandLayer],
+    nbands: usize,
     data_type: DataType,
     complex: bool,
     ige_cache: &mut HashMap<PathBuf, Arc<RawBackend>>,
@@ -1882,7 +1892,7 @@ fn discover_aux_overviews(
     let Ok(aux_root) = aux_file.root_node() else { return Ok(Vec::new()) };
     let Ok(root_children) = aux_file.children(&aux_root) else { return Ok(Vec::new()) };
     let aux_layers: Vec<Node> = root_children.into_iter().filter(|n| n.kind == "Eimg_Layer").collect();
-    if aux_layers.len() != base_layers.len() {
+    if aux_layers.len() != nbands {
         return Ok(Vec::new());
     }
     let mut aux_layer_children = Vec::with_capacity(aux_layers.len());
@@ -1890,19 +1900,11 @@ fn discover_aux_overviews(
         aux_layer_children.push(aux_file.children(l)?);
     }
     let mut aux_inputs = Vec::new();
-    let mut per_band = discover_hfa_overviews_per_band(
-        &aux_file,
-        &aux_root,
-        &aux_layer_children,
-        base_layers,
-        Some(&aux_path),
-        true,
-        ige_cache,
-        &mut aux_inputs,
-    )?;
-    // For each band that has no named or direct overview in the AUX, GDAL 3.13.3 (`hfaband.cpp`)
-    // probes the sibling `.rrd` under the matching layer name for direct subsamples, preserving
-    // named AUX overviews already found on other bands.
+    // 1. Named `Eimg_RRDNamesList` overviews in `.aux`.
+    let mut per_band =
+        discover_named_hfa_overviews(&aux_file, &aux_root, &aux_layer_children, Some(&aux_path), true, ige_cache, &mut aux_inputs)?;
+    // 2. For each band without named AUX overviews, probe the sibling `.rrd` under the matching
+    //    layer name before considering unnamed direct `.aux` subsamples (GDAL 3.13.3 `hfaband.cpp`).
     let mut used_rrd = false;
     let rrd_path = common::sibling(img_path, "rrd");
     if per_band.iter().any(Vec::is_empty)
@@ -1920,10 +1922,7 @@ fn discover_aux_overviews(
             {
                 for sub in rrd_children.iter().filter(|c| c.kind == "Eimg_Layer_SubSample") {
                     let Ok(sub_children) = rrd_file.children(sub) else { continue };
-                    if let Ok(mut layer) = parse_band_layer(&rrd_file, sub, &sub_children, Some(&rrd_path), ige_cache, &mut aux_inputs) {
-                        if layer.nodata.is_none() {
-                            layer.nodata = base_layers[bi].nodata;
-                        }
+                    if let Ok(layer) = parse_band_layer(&rrd_file, sub, &sub_children, Some(&rrd_path), ige_cache, &mut aux_inputs) {
                         per_band[bi].push(layer);
                     }
                 }
@@ -1933,6 +1932,18 @@ fn discover_aux_overviews(
                 per_band[bi].sort_by_key(|a| std::cmp::Reverse(a.cols));
             }
         }
+    }
+    // 3. Fallback: unnamed direct `Eimg_Layer_SubSample` children in `.aux` for any band that
+    //    neither `.aux` `RRDNamesList` nor `.rrd` filled.
+    if per_band.iter().any(Vec::is_empty) {
+        discover_direct_subsamples_for_empty_bands(
+            &aux_file,
+            &aux_layer_children,
+            Some(&aux_path),
+            ige_cache,
+            &mut aux_inputs,
+            &mut per_band,
+        )?;
     }
     let levels = assemble_overview_levels(per_band, data_type, complex);
     if !levels.is_empty() {
@@ -2116,7 +2127,6 @@ fn open_source(
             &file,
             &root,
             &layer_children,
-            &base_layers,
             base_path,
             data_type,
             complex,
@@ -2128,7 +2138,7 @@ fn open_source(
             && sidecars_allowed
             && let Some(p) = base_path
         {
-            hfa_overviews = discover_aux_overviews(p, &base_layers, data_type, complex, &mut ige_cache, &mut inputs)?;
+            hfa_overviews = discover_aux_overviews(p, base_layers.len(), data_type, complex, &mut ige_cache, &mut inputs)?;
         }
         if !hfa_overviews.is_empty() {
             Overviews::Hfa(hfa_overviews)
@@ -2215,7 +2225,12 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<LazyRaster>> {
 fn open_lazy_path(path: &Path, raw_path: &str) -> Result<LazyRaster> {
     let file = RawBackend::open_file(path)?;
     let (mut inner, mut header) = open_source(file, Some(path), false, true)?;
-    super::nodata::apply_pam(raw_path, &mut header);
+    if let Some(pam_path) = super::nodata::apply_pam(raw_path, &mut header) {
+        let pam_str = pam_path.to_string_lossy().into_owned();
+        if !inner.inputs.contains(&pam_str) {
+            inner.inputs.push(pam_str);
+        }
+    }
     inner.has_geotransform = header.geotransform_present.unwrap_or(false);
     Ok(LazyRaster::from_source(header, Box::new(HfaWindow { inner: Arc::new(inner) })))
 }
@@ -2674,7 +2689,29 @@ mod tests {
     }
 
     #[test]
+    fn rrd_name_entry_splits_at_paren_colon_preserving_filename_parens() {
+        assert_eq!(
+            parse_rrd_name_entry("scene (2025).img(:Layer_1:_ss_4_)"),
+            Some(("scene (2025).img".to_string(), ":Layer_1:_ss_4_".to_string()))
+        );
+        assert_eq!(parse_rrd_name_entry("a(b)(c).rrd(:Layer_2:_ss_2_)"), Some(("a(b)(c).rrd".to_string(), ":Layer_2:_ss_2_".to_string())));
+        assert_eq!(parse_rrd_name_entry("scene (2025).img"), None);
+        assert_eq!(parse_rrd_name_entry("scene.img(:Layer_1:_ss_4_"), None);
+    }
+
+    #[test]
     fn nested_crs_search_caps_sibling_reads_at_visit_budget() {
+        // Control fixture: same HFA structure with an empty `BigMeta` container (0 dummy
+        // siblings), measuring baseline non-walk header/root/layer/container bytes read.
+        let mut control = imagine(2, 2, 2, 2, 1, &packed_block(0, &[1, 2, 3, 4]));
+        let empty_container = push_test_node(&mut control, 0, 0, 0, 0, b"BigMeta", b"MetaContainer");
+        control[300..304].copy_from_slice(&empty_container.to_le_bytes());
+
+        HFA_BYTES_READ.with(|c| c.set(0));
+        let control_lazy = open_lazy_bytes(control).unwrap();
+        let baseline_bytes = HFA_BYTES_READ.with(|c| c.get());
+        assert!(control_lazy.crs().epsg.is_none() && control_lazy.crs().wkt.is_none());
+
         // Attach a metadata container with 5,000 sibling dummy nodes under root (600 KB of node
         // headers) and no CRS anywhere. `read_pe_string` must stop reading siblings at the 4,096
         // visit budget instead of collecting all 5,000 siblings first.
@@ -2691,11 +2728,10 @@ mod tests {
         let lazy = open_lazy_bytes(b).unwrap();
         let bytes_read = HFA_BYTES_READ.with(|c| c.get());
         assert!(lazy.crs().epsg.is_none() && lazy.crs().wkt.is_none());
-        // 4,096 nested visits * 120 bytes = 491,520 bytes (+ small header/root/layer overhead),
-        // strictly less than reading all 5,000 siblings (600,000 bytes).
+        let walk_bytes = bytes_read.checked_sub(baseline_bytes).expect("walk fixture should read at least as many bytes as control");
         assert!(
-            bytes_read < 5_000 * NODE_HEADER_LEN as u64,
-            "nested CRS search read {bytes_read} bytes, exceeding the 4,096-node visit budget"
+            walk_bytes > 0 && walk_bytes <= 4_096 * NODE_HEADER_LEN as u64,
+            "nested CRS walk read {walk_bytes} additional bytes (total {bytes_read}, baseline {baseline_bytes}), exceeding 4,096 * NODE_HEADER_LEN"
         );
     }
 

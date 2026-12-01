@@ -853,12 +853,37 @@ fn pam_geotransform_sets_geotransform_present_and_nested_crs_and_base_read_resil
     let l_unref = LazyRaster::open(p_unref.to_str().unwrap()).unwrap();
     assert!(!l_unref.geotransform_present());
     assert_eq!(l_unref.crs().epsg, Some(4326));
+    let files_no_pam = l_unref.file_list().unwrap();
+    assert!(!files_no_pam.iter().any(|f| f.ends_with(".aux.xml")), "unexpected .aux.xml in file_list: {files_no_pam:?}");
 
     let pam_path = dir.path().join("unref.img.aux.xml");
     std::fs::write(&pam_path, r#"<PAMDataset><GeoTransform>100.0, 2.0, 0.0, 200.0, 0.0, -2.0</GeoTransform></PAMDataset>"#).unwrap();
     let l_pam = LazyRaster::open(p_unref.to_str().unwrap()).unwrap();
     assert!(l_pam.geotransform_present());
     assert_eq!(l_pam.geo_transform(), [100.0, 2.0, 0.0, 200.0, 0.0, -2.0]);
+    let files_with_pam = l_pam.file_list().unwrap();
+    assert_eq!(
+        files_with_pam.iter().filter(|f| f.ends_with("unref.img.aux.xml")).count(),
+        1,
+        "expected unref.img.aux.xml once in file_list: {files_with_pam:?}"
+    );
+
+    // When sidecars are disabled (`GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR`), PAM is neither
+    // applied nor reported in `file_list()`.
+    {
+        let mut opts = std::collections::HashMap::new();
+        opts.insert("GDAL_DISABLE_READDIR_ON_OPEN".to_string(), Some("EMPTY_DIR".to_string()));
+        terrio::config::push_scope(opts);
+        let l_disabled = LazyRaster::open(p_unref.to_str().unwrap());
+        terrio::config::pop_scope();
+        let l_disabled = l_disabled.unwrap();
+        assert!(!l_disabled.geotransform_present());
+        let files_disabled = l_disabled.file_list().unwrap();
+        assert!(
+            !files_disabled.iter().any(|f| f.ends_with(".aux.xml")),
+            "sidecars disabled must omit .aux.xml from file_list: {files_disabled:?}"
+        );
+    }
 
     // 2. Whole base read (`open_raster` -> `hfa::read`) succeeds even if a referenced `.rrd` has
     // a readable root node pointing to a truncated child node past EOF.
@@ -1038,6 +1063,193 @@ fn south_up_pam_geotransform_preserves_orientation_and_extent() {
     assert_eq!(win.raster.data.to_f64_vec(), vec![20.0, 21.0, 30.0, 31.0]);
 }
 
+#[test]
+fn parenthesized_filename_preserves_rrd_names_list_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("scene (2025).img");
+    let mut b = HfaBuilder::new();
+    let mut base = b.add_layer_node("Layer_1", "Eimg_Layer", (16, 16), 3, (8, 8));
+    let dms = b.add_edms_state(&vec![(vec![1u8; 64], true, false); 4]);
+
+    let mut ov4 = b.add_layer_node("_ss_4_", "Eimg_Layer_SubSample", (4, 4), 3, (4, 4));
+    let dms4 = b.add_edms_state(&[(vec![44u8; 16], true, false)]);
+    ov4.children.push(dms4);
+    let ov4_off = b.finish_layer(ov4, false);
+
+    let mut ov2 = b.add_layer_node("_ss_2_", "Eimg_Layer_SubSample", (8, 8), 3, (8, 8));
+    let dms2 = b.add_edms_state(&[(vec![88u8; 64], true, false)]);
+    ov2.children.push(dms2);
+    let ov2_off = b.finish_layer(ov2, false);
+
+    // List 4x4 BEFORE 8x8 in `Eimg_RRDNamesList`. Splitting on `(` would break on `(2025)` and
+    // fall back to direct-child descending width order `[(8, 8), (4, 4)]`.
+    let rrd_list = b.add_rrd_names_list(&["scene (2025).img(:Layer_1:_ss_4_)", "scene (2025).img(:Layer_1:_ss_2_)"]);
+    base.children.extend([dms, rrd_list, ov4_off, ov2_off]);
+    b.finish_layer(base, true);
+    std::fs::write(&p, b.finish()).unwrap();
+
+    let mut lazy = LazyRaster::open(p.to_str().unwrap()).unwrap();
+    assert_eq!(lazy.overviews(), vec![(4, 4), (8, 8)]);
+    let ov0 = lazy.read_window(Window::new(0, 0, 4, 4), &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
+    assert_eq!(ov0.raster.data.to_f64_vec(), vec![44.0; 16]);
+    let ov1 = lazy.read_window(Window::new(0, 0, 8, 8), &WindowOptions { bands: vec![1], overview: Some(1) }).unwrap();
+    assert_eq!(ov1.raster.data.to_f64_vec(), vec![88.0; 64]);
+}
+
+#[test]
+fn overview_unallocated_blocks_use_native_nodata_while_metadata_inherits_base() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Base Byte band declares nodata=255.
+    //    - Overview 0 (`_ss_2_`, via RRDNamesList): NO native nodata, unallocated block -> fills
+    //      pixels with 0 (GDAL 3.13.3 `hfaopen.cpp`), while reporting inherited metadata nodata 255.
+    //    - Overview 1 (`_ss_4_`, via RRDNamesList): explicit native nodata=123, unallocated block
+    //      -> fills pixels with 123 AND reports metadata nodata 123.
+    let p_named = dir.path().join("ovr_nodata_named.img");
+    {
+        let mut b = HfaBuilder::new();
+        let mut base = b.add_layer_node("Layer_1", "Eimg_Layer", (16, 16), 3, (16, 16));
+        let dms = b.add_edms_state(&[(vec![10u8; 256], true, false)]);
+        let base_nd = b.add_nodata_f64(255.0);
+
+        let mut ov2 = b.add_layer_node("_ss_2_", "Eimg_Layer_SubSample", (8, 8), 3, (8, 8));
+        let dms2 = b.add_edms_state(&[(Vec::new(), false, false)]);
+        ov2.children.push(dms2);
+        let ov2_off = b.finish_layer(ov2, false);
+
+        let mut ov4 = b.add_layer_node("_ss_4_", "Eimg_Layer_SubSample", (4, 4), 3, (4, 4));
+        let dms4 = b.add_edms_state(&[(Vec::new(), false, false)]);
+        let ov4_nd = b.add_nodata_f64(123.0);
+        ov4.children.extend([dms4, ov4_nd]);
+        let ov4_off = b.finish_layer(ov4, false);
+
+        let rrd_list = b.add_rrd_names_list(&["ovr_nodata_named.img(:Layer_1:_ss_2_)", "ovr_nodata_named.img(:Layer_1:_ss_4_)"]);
+        base.children.extend([dms, base_nd, rrd_list, ov2_off, ov4_off]);
+        b.finish_layer(base, true);
+        std::fs::write(&p_named, b.finish()).unwrap();
+    }
+    let mut l_named = LazyRaster::open(p_named.to_str().unwrap()).unwrap();
+    assert_eq!(l_named.band_nodata(1), Some(255.0));
+    assert_eq!(l_named.level_band_nodata(&[1], Some(0)), vec![Some(255.0)]);
+    assert_eq!(l_named.level_band_nodata(&[1], Some(1)), vec![Some(123.0)]);
+    let ov0 = l_named.read_window(Window::new(0, 0, 8, 8), &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
+    assert_eq!(ov0.band_nodata(1), Some(255.0));
+    assert_eq!(ov0.raster.data.to_f64_vec(), vec![0.0; 64]);
+    let ov1 = l_named.read_window(Window::new(0, 0, 4, 4), &WindowOptions { bands: vec![1], overview: Some(1) }).unwrap();
+    assert_eq!(ov1.band_nodata(1), Some(123.0));
+    assert_eq!(ov1.raster.data.to_f64_vec(), vec![123.0; 16]);
+
+    // 2. Same check for direct `Eimg_Layer_SubSample` discovery (no `RRDNamesList`).
+    let p_direct = dir.path().join("ovr_nodata_direct.img");
+    {
+        let mut b = HfaBuilder::new();
+        let mut base = b.add_layer_node("Layer_1", "Eimg_Layer", (16, 16), 3, (16, 16));
+        let dms = b.add_edms_state(&[(vec![10u8; 256], true, false)]);
+        let base_nd = b.add_nodata_f64(255.0);
+
+        let mut ov2 = b.add_layer_node("_ss_2_", "Eimg_Layer_SubSample", (8, 8), 3, (8, 8));
+        let dms2 = b.add_edms_state(&[(Vec::new(), false, false)]);
+        ov2.children.push(dms2);
+        let ov2_off = b.finish_layer(ov2, false);
+
+        base.children.extend([dms, base_nd, ov2_off]);
+        b.finish_layer(base, true);
+        std::fs::write(&p_direct, b.finish()).unwrap();
+    }
+    let mut l_direct = LazyRaster::open(p_direct.to_str().unwrap()).unwrap();
+    let ov0 = l_direct.read_window(Window::new(0, 0, 8, 8), &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
+    assert_eq!(ov0.band_nodata(1), Some(255.0));
+    assert_eq!(ov0.raster.data.to_f64_vec(), vec![0.0; 64]);
+
+    // 3. Same check for `.aux` + sibling `.rrd` fallback discovery.
+    let p_aux_img = dir.path().join("ovr_nodata_rrd.img");
+    let p_aux = dir.path().join("ovr_nodata_rrd.aux");
+    let p_rrd = dir.path().join("ovr_nodata_rrd.rrd");
+    {
+        let mut b = HfaBuilder::new();
+        let mut base = b.add_layer_node("Layer_1", "Eimg_Layer", (16, 16), 3, (16, 16));
+        let dms = b.add_edms_state(&[(vec![10u8; 256], true, false)]);
+        let base_nd = b.add_nodata_f64(255.0);
+        base.children.extend([dms, base_nd]);
+        b.finish_layer(base, true);
+        std::fs::write(&p_aux_img, b.finish()).unwrap();
+
+        let mut a = HfaBuilder::new();
+        let l_aux = a.add_empty_layer_node("Layer_1");
+        a.finish_layer(l_aux, true);
+        std::fs::write(&p_aux, a.finish()).unwrap();
+
+        let mut r = HfaBuilder::new();
+        let mut l_rrd = r.add_empty_layer_node("Layer_1");
+        let mut ov2 = r.add_layer_node("_ss_2_", "Eimg_Layer_SubSample", (8, 8), 3, (8, 8));
+        let dms2 = r.add_edms_state(&[(Vec::new(), false, false)]);
+        ov2.children.push(dms2);
+        let ov2_off = r.finish_layer(ov2, false);
+        l_rrd.children.push(ov2_off);
+        r.finish_layer(l_rrd, true);
+        std::fs::write(&p_rrd, r.finish()).unwrap();
+    }
+    let mut l_rrd = LazyRaster::open(p_aux_img.to_str().unwrap()).unwrap();
+    let ov0 = l_rrd.read_window(Window::new(0, 0, 8, 8), &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
+    assert_eq!(ov0.band_nodata(1), Some(255.0));
+    assert_eq!(ov0.raster.data.to_f64_vec(), vec![0.0; 64]);
+}
+
+#[test]
+fn sibling_rrd_takes_precedence_over_unnamed_direct_aux_overviews() {
+    let dir = tempfile::tempdir().unwrap();
+    let p_img = dir.path().join("scene.img");
+    let p_aux = dir.path().join("scene.aux");
+    let p_rrd = dir.path().join("scene.rrd");
+
+    // Base 16x16 `.img` without overviews.
+    {
+        let mut b = HfaBuilder::new();
+        let mut base = b.add_layer_node("Layer_1", "Eimg_Layer", (16, 16), 3, (16, 16));
+        let dms = b.add_edms_state(&[(vec![5u8; 256], true, false)]);
+        base.children.push(dms);
+        b.finish_layer(base, true);
+        std::fs::write(&p_img, b.finish()).unwrap();
+    }
+
+    // `scene.aux`: NO `Eimg_RRDNamesList`, has an unnamed direct 4x4 subsample (value 44).
+    {
+        let mut a = HfaBuilder::new();
+        let mut l_aux = a.add_empty_layer_node("Layer_1");
+        let mut ov4 = a.add_layer_node("_ss_4_", "Eimg_Layer_SubSample", (4, 4), 3, (4, 4));
+        let dms4 = a.add_edms_state(&[(vec![44u8; 16], true, false)]);
+        ov4.children.push(dms4);
+        let ov4_off = a.finish_layer(ov4, false);
+        l_aux.children.push(ov4_off);
+        a.finish_layer(l_aux, true);
+        std::fs::write(&p_aux, a.finish()).unwrap();
+    }
+
+    // Without `.rrd`, unnamed direct `.aux` 4x4 is used as fallback.
+    let mut l_aux_only = LazyRaster::open(p_img.to_str().unwrap()).unwrap();
+    assert_eq!(l_aux_only.overviews(), vec![(4, 4)]);
+    let ov_fallback = l_aux_only.read_window(Window::new(0, 0, 4, 4), &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
+    assert_eq!(ov_fallback.raster.data.to_f64_vec(), vec![44.0; 16]);
+
+    // Add sibling `scene.rrd` with an 8x8 subsample (value 88) under `Layer_1`: GDAL 3.13.3
+    // probes `.rrd` BEFORE considering unnamed direct `.aux` subsamples.
+    {
+        let mut r = HfaBuilder::new();
+        let mut l_rrd = r.add_empty_layer_node("Layer_1");
+        let mut ov2 = r.add_layer_node("_ss_2_", "Eimg_Layer_SubSample", (8, 8), 3, (8, 8));
+        let dms2 = r.add_edms_state(&[(vec![88u8; 64], true, false)]);
+        ov2.children.push(dms2);
+        let ov2_off = r.finish_layer(ov2, false);
+        l_rrd.children.push(ov2_off);
+        r.finish_layer(l_rrd, true);
+        std::fs::write(&p_rrd, r.finish()).unwrap();
+    }
+    let mut l_with_rrd = LazyRaster::open(p_img.to_str().unwrap()).unwrap();
+    assert_eq!(l_with_rrd.overviews(), vec![(8, 8)]);
+    let ov_rrd = l_with_rrd.read_window(Window::new(0, 0, 8, 8), &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
+    assert_eq!(ov_rrd.raster.data.to_f64_vec(), vec![88.0; 64]);
+}
+
 /// Live parity check against a GDAL 3.13.3 generated corpus (set `TERRIO_HFA_GDAL_CORPUS` to the
 /// directory containing `manifest.json` and run with `--ignored`).
 #[test]
@@ -1080,29 +1292,48 @@ fn matches_gdal_corpus() {
     };
 
     let assert_data_eq = |expected_dt: DataType, got: &RasterData, expected_bytes: &[u8], label: &str| match (expected_dt, got) {
-        (DataType::U8, RasterData::U8(v)) => assert_eq!(v.as_slice(), expected_bytes, "{label}"),
+        (DataType::U8, RasterData::U8(v)) => {
+            assert_eq!(expected_bytes.len(), v.len() * size_of::<u8>(), "{label} byte len");
+            assert_eq!(v.as_slice(), expected_bytes, "{label}");
+        }
         (DataType::I8, RasterData::I8(v)) => {
+            assert_eq!(expected_bytes.len(), v.len() * size_of::<i8>(), "{label} byte len");
             let exp: Vec<i8> = expected_bytes.iter().map(|&b| b as i8).collect();
             assert_eq!(v, &exp, "{label}");
         }
         (DataType::U16, RasterData::U16(v)) => {
-            let exp: Vec<u16> = expected_bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
+            assert_eq!(expected_bytes.len(), v.len() * size_of::<u16>(), "{label} byte len");
+            let (chunks, rem) = expected_bytes.as_chunks::<2>();
+            assert!(rem.is_empty(), "{label} trailing bytes");
+            let exp: Vec<u16> = chunks.iter().copied().map(u16::from_le_bytes).collect();
             assert_eq!(v, &exp, "{label}");
         }
         (DataType::I16, RasterData::I16(v)) => {
-            let exp: Vec<i16> = expected_bytes.as_chunks::<2>().0.iter().copied().map(i16::from_le_bytes).collect();
+            assert_eq!(expected_bytes.len(), v.len() * size_of::<i16>(), "{label} byte len");
+            let (chunks, rem) = expected_bytes.as_chunks::<2>();
+            assert!(rem.is_empty(), "{label} trailing bytes");
+            let exp: Vec<i16> = chunks.iter().copied().map(i16::from_le_bytes).collect();
             assert_eq!(v, &exp, "{label}");
         }
         (DataType::U32, RasterData::U32(v)) => {
-            let exp: Vec<u32> = expected_bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
+            assert_eq!(expected_bytes.len(), v.len() * size_of::<u32>(), "{label} byte len");
+            let (chunks, rem) = expected_bytes.as_chunks::<4>();
+            assert!(rem.is_empty(), "{label} trailing bytes");
+            let exp: Vec<u32> = chunks.iter().copied().map(u32::from_le_bytes).collect();
             assert_eq!(v, &exp, "{label}");
         }
         (DataType::I32, RasterData::I32(v)) => {
-            let exp: Vec<i32> = expected_bytes.as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes).collect();
+            assert_eq!(expected_bytes.len(), v.len() * size_of::<i32>(), "{label} byte len");
+            let (chunks, rem) = expected_bytes.as_chunks::<4>();
+            assert!(rem.is_empty(), "{label} trailing bytes");
+            let exp: Vec<i32> = chunks.iter().copied().map(i32::from_le_bytes).collect();
             assert_eq!(v, &exp, "{label}");
         }
         (DataType::F32, RasterData::F32(v)) => {
-            let exp: Vec<f32> = expected_bytes.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect();
+            assert_eq!(expected_bytes.len(), v.len() * size_of::<f32>(), "{label} byte len");
+            let (chunks, rem) = expected_bytes.as_chunks::<4>();
+            assert!(rem.is_empty(), "{label} trailing bytes");
+            let exp: Vec<f32> = chunks.iter().copied().map(f32::from_le_bytes).collect();
             assert_eq!(v.len(), exp.len(), "{label} len");
             for (i, (&a, &b)) in v.iter().zip(&exp).enumerate() {
                 if a.is_nan() && b.is_nan() {
@@ -1112,7 +1343,10 @@ fn matches_gdal_corpus() {
             }
         }
         (DataType::F64, RasterData::F64(v)) => {
-            let exp: Vec<f64> = expected_bytes.as_chunks::<8>().0.iter().copied().map(f64::from_le_bytes).collect();
+            assert_eq!(expected_bytes.len(), v.len() * size_of::<f64>(), "{label} byte len");
+            let (chunks, rem) = expected_bytes.as_chunks::<8>();
+            assert!(rem.is_empty(), "{label} trailing bytes");
+            let exp: Vec<f64> = chunks.iter().copied().map(f64::from_le_bytes).collect();
             assert_eq!(v.len(), exp.len(), "{label} len");
             for (i, (&a, &b)) in v.iter().zip(&exp).enumerate() {
                 if a.is_nan() && b.is_nan() {
