@@ -17,6 +17,7 @@ time ratios by axis, so a round of optimization starts from the slow areas, not 
     python scripts/perf_matrix.py run --format zarr --only v3_zstd --access window --quick
     python scripts/perf_matrix.py report RESULTS.jsonl             # the summary of a run again
     python scripts/perf_matrix.py run --format zarr --base /tmp/terrio-main   # also time another build
+    python scripts/perf_matrix.py counts --out /tmp/counts --base /tmp/terrio-main  # exact I/O counts
 
 `--base DIR` times a second terrio build (`pip install --target DIR` of its wheel) in the same
 run, interleaved with this one and GDAL: the report then gives this build's time against the base.
@@ -4576,7 +4577,7 @@ def run(args: argparse.Namespace) -> None:
         if "cold" in sources and not hasattr(os, "posix_fadvise"):
             sys.exit("cold reads need posix_fadvise and mincore (Linux)")
         head = machine()
-        tools = ["terrio", "gdal"]
+        tools = list(getattr(args, "tools", None) or ("terrio", "gdal"))  # `counts` runs terrio alone
         envs = {"terrio": env, "gdal": env}
         if args.base:
             base_dir = args.base.expanduser().resolve()
@@ -4662,7 +4663,8 @@ def run(args: argparse.Namespace) -> None:
             out_file.write(json.dumps(rows[-1]) + "\n")
             out_file.flush()
         print(f"\n{results}")
-        print(report([head, *rows]))
+        if "gdal" in tools:
+            print(report([head, *rows]))
 
 
 def summarize(row: dict) -> dict:
@@ -4695,6 +4697,7 @@ def summarize(row: dict) -> dict:
         out[tool] = {k: statistics.median(r[k] for r in rs) for k in rs[0] if k not in ("sum", "n", "compare", "digest")}
         out[tool]["total_s"] = statistics.median(r["open_s"] + r["read_s"] for r in rs)
         out[f"{tool}_sum"], out[f"{tool}_n"] = rs[0]["sum"], rs[0]["n"]
+        out[f"{tool}_digest"] = rs[0].get("digest")  # `counts` compares the values read with the base's
     base_ok = "base" in out and "base_error" not in row
     if base_ok and "gdal" in out and "gdal_error" not in row:
         ref = row["gdal"][0]
@@ -4820,6 +4823,11 @@ def fmt_row(r: dict) -> str:
     """
     t, g = r.get("terrio"), r.get("gdal")
     s = f"{r['fixture']:34} {r['access']:9} {r['source']:5}"
+    if t and "gdal" not in r and "gdal_error" not in r:  # a `counts` run: terrio's I/O only
+        s += f" | KiB {_bytes(t) >> 10:7} need {r['need_bytes'] >> 10:7}" + (f" | req {t['requests']:4.0f}" if "requests" in t else "")
+        if b := r.get("base"):
+            s += f" | base KiB {_bytes(b) >> 10:7}" + (f" req {b['requests']:4.0f}" if "requests" in b else "")
+        return s + (f" | base {r['base_error']}" if "base_error" in r else "")
     if "time_ratio" not in r:
         return s + "  error: " + (" | ".join(_errors(r)) or "no sample")
     s += f" {t['total_s'] * 1000:8.1f} ms vs {g['total_s'] * 1000:8.1f} x{r['time_ratio']:5.2f}"
@@ -4970,8 +4978,98 @@ def report(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
+# `counts`: representative reads over HTTP, whose bytes transferred and requests repeat exactly
+# from run to run, so a pull request's compare with its base's exactly, on any machine:
+# (format, fixture, accesses). Local reads are left out: their `rchar` also counts other files
+# (procfs) and varied by up to 8 KiB between runs; so are threaded reads, whose bytes vary with
+# which thread fetches a shared block first.
+COUNT_CASES = [
+    ("geotiff", "u16_zstd_p2", ["window", "windows16", "full", "overview"]),
+    ("zarr", "v3_zstd_c512", ["window", "windows16", "full"]),
+    ("zarr", "v3_shard2048_c256", ["window", "windows16", "full"]),
+    ("geoparquet", "poly_wkb_rg64k_zstd_bbox_sorted", ["bbox", "full"]),
+    ("flatgeobuf", "poly_index", ["bbox", "bbox16", "full"]),
+    ("geopackage", "poly_rtree_sorted", ["bbox", "full"]),
+    ("shapefile", "poly_qix", ["bbox"]),  # a URL's shapefile is downloaded whole: full reads the same
+]
+
+
+def counts(args: argparse.Namespace) -> list[dict]:
+    """Reads `COUNT_CASES` with terrio alone, one sample each, and with `args.base` too if given.
+
+    Args:
+        args: The parsed `counts` command line.
+
+    Returns:
+        The cases' summarized rows.
+    """
+    rows = []
+    for k, (fmt, fixture, access) in enumerate(COUNT_CASES):
+        out = args.out / f"{k:02}-{fmt}-{fixture}.jsonl"
+        with contextlib.redirect_stdout(sys.stderr):  # standard output is the counts table alone
+            run(argparse.Namespace(
+                format=fmt, dir=args.dir / getattr(FORMATS[fmt], "DIR", fmt), only=[fixture], access=access, source=["http"],
+                # One thread in terrio's pools. Its HTTP reads still send up to PARALLEL_RUNS range
+                # requests at once (http.rs), but each fetch plans its requests before sending, so
+                # bytes and requests stay exact; only their rounds vary.
+                threads=1, latency_ms=20, samples=1, quick=True, timeout=args.timeout, out=out, base=args.base,
+                allow_battery=True, tools=["terrio"]))
+        rows += [json.loads(line) for line in out.read_text().splitlines()[1:]]
+    return rows
+
+
+def counts_report(rows: list[dict]) -> str:
+    """The I/O counts of `counts` rows, and the cases whose counts or values differ from the base's.
+
+    Bytes are those the server sent, open included, and requests the HTTP requests: both repeat
+    exactly from run to run. Request rounds are left out: they vary with how concurrent requests
+    overlap in time. A case is marked DIFFERS when its bytes or requests differ from the base's,
+    VALUES DIFFER when the values read do (their count, sum, NaN equal to NaN, or digest), and not
+    compared when either build failed, with the error listed.
+
+    Args:
+        rows: Summarized rows of a `counts` run.
+
+    Returns:
+        Plain text in aligned columns: the workflow posts it in a code block.
+    """
+    with_base = any("base" in r or "base_error" in r for r in rows)
+    table, differ, errors, compared = [], [], [], 0
+    cell = lambda x: "" if x is None else f"{int(x):,}"  # noqa: E731
+    for r in rows:
+        case = f"{r['format']} {r['fixture']} {r['access']} {r['source']}"
+        t, b = r.get("terrio"), r.get("base")
+        marks = []
+        if not t or (with_base and not b):
+            errors.append(f"{case}: {' | '.join(_errors(r)) or 'no sample'}")
+            marks.append("not compared")
+        elif b:
+            compared += 1
+            if (_bytes(t), t.get("requests")) != (_bytes(b), b.get("requests")):
+                marks.append("DIFFERS")
+            sums = (r["terrio_sum"], r["base_sum"])
+            digests = (r.get("terrio_digest"), r.get("base_digest"))
+            if (r["terrio_n"] != r["base_n"] or (sums[0] != sums[1] and not all(map(math.isnan, sums)))
+                    or (None not in digests and digests[0] != digests[1])):
+                marks.append("VALUES DIFFER")
+            if marks:
+                differ.append(case)
+        mine = (_bytes(t), t.get("requests")) if t else (None, None)
+        theirs = (_bytes(b), b.get("requests")) if b else (None, None)
+        table.append((case, *map(cell, mine + theirs), " ".join(marks)))
+    width = max([len("case")] + [len(row[0]) for row in table])
+    lines = [f"{'case':{width}} {'bytes':>13} {'requests':>8} {'base bytes':>13} {'base req':>8}"]
+    lines += [f"{c:{width}} {b1:>13} {q1:>8} {b2:>13} {q2:>8}  {m}".rstrip() for c, b1, q1, b2, q2, m in table]
+    if with_base:
+        head = f"{len(differ)} of {compared} cases differ from the base (bytes, requests or values)"
+    else:
+        head = f"{len(rows) - len(errors)} cases"
+    head += f"; {len(errors)} failed, not compared" if errors else ""
+    return "\n".join([head, ""] + lines + ([""] + [f"error: {e}" for e in errors] if errors else []))
+
+
 def main() -> None:
-    """Runs the command line: `fixtures`, `run`, `touched`, `report` or a worker."""
+    """Runs the command line: `fixtures`, `run`, `counts`, `touched`, `report` or a worker."""
     if len(sys.argv) > 2 and sys.argv[1] == "_worker":
         print(json.dumps(worker(json.loads(sys.argv[2]))))
         return
@@ -4996,6 +5094,11 @@ def main() -> None:
     r.add_argument("--gdal-allcpus", action="store_true",
                    help="also time GDAL with its default GDAL_CACHEMAX and GDAL_NUM_THREADS=ALL_CPUS, a second reference configuration")
     r.add_argument("--allow-battery", action="store_true", help="run on battery power (timings slower and noisier)")
+    c = sub.add_parser("counts", allow_abbrev=False, help="I/O counts of a few representative cases, terrio alone, against --base")
+    c.add_argument("--dir", type=Path, default=Path("~/.cache/terrio-bench/matrix"), help="fixtures in DIR/FORMAT, made by `fixtures`")
+    c.add_argument("--out", type=Path, required=True, help="a new directory for the results files")
+    c.add_argument("--base", type=Path, help="another terrio build: a directory with its terrio package")
+    c.add_argument("--timeout", type=float, default=300, help="seconds a read may take")
     sub.add_parser("touched", help="the formats whose files the paths on standard input change, one a line")
     rep = sub.add_parser("report")
     rep.add_argument("results", type=Path, nargs="+", help="results files, one or several formats")
@@ -5007,6 +5110,18 @@ def main() -> None:
                 p.error(f"--{name} must be positive and finite")
     if a.cmd == "touched":
         print(" ".join(touched([line.strip() for line in sys.stdin if line.strip()])))
+        return
+    if a.cmd == "counts":
+        if not math.isfinite(a.timeout) or a.timeout <= 0:
+            p.error("--timeout must be positive and finite")
+        a.dir, a.out = a.dir.expanduser().resolve(), a.out.expanduser().resolve()
+        if a.out.exists():  # new: `run` refuses to overwrite a results file
+            p.error(f"--out {a.out} exists: choose another --out")
+        a.out.mkdir(parents=True)
+        rows = counts(a)
+        print(counts_report(rows))
+        if not any(r.get("terrio") and (r.get("base") or not a.base) for r in rows):
+            sys.exit(1)  # nothing was compared: no green run on nothing
         return
     if a.cmd == "report":
         print(report([json.loads(line) for f in a.results for line in f.read_text().splitlines() if line.strip()]))

@@ -665,6 +665,8 @@ python scripts/perf_matrix.py fixtures --format geotiff-real # 93 MB downloaded,
 python scripts/perf_matrix.py run --format geotiff-real --quick
 # `run` prints its results file path; report summarizes one again:
 python scripts/perf_matrix.py report "$HOME/.cache/terrio-bench/matrix/geotiff/results-20261124-120000.jsonl"
+# I/O counts of the COUNT_CASES HTTP reads, terrio alone, against another build:
+python scripts/perf_matrix.py counts --out /tmp/counts-1 --base /tmp/terrio-main
 # Run the matrix's regression tests:
 python -m pytest -q scripts/tests/test_perf_matrix.py
 ```
@@ -702,6 +704,25 @@ between configurations. The operations and writes that run with one thread (`_t1
 `cog_threads1`, `v2_threads1`)
 set `GDAL_NUM_THREADS=1` in both configurations, so only the cache size differs there; the `threads1`
 reads keep `ALL_CPUS`.
+
+`counts --out DIR [--base DIR]` reads the representative cases of `COUNT_CASES` over HTTP (GeoTIFF,
+Zarr, GeoParquet, FlatGeobuf, GeoPackage and Shapefile) with terrio alone, one sample each and one
+thread in its pools, and prints the bytes the server sent and the requests each read made, against
+the base's when `--base` is given, in plain columns. It marks a case DIFFERS when its bytes or
+requests differ from the base's, VALUES DIFFER when the values read do (their count, sum or
+digest), and not compared when either build failed, with the error listed; it exits 1 when no case
+was compared. These counts repeated exactly over three runs: terrio still sends up to eight range
+requests at once on its own threads, but each fetch plans its requests before sending them, so
+which thread sends one changes when it ends, not what is fetched. They compare across builds where
+timings cannot: a read that fetches a range twice shows up whatever the runner's load. Request
+rounds are left out, as they vary with how those concurrent requests overlap in time; so are local
+reads, whose `rchar` also counts other files (procfs) and varied by up to 8 KiB between runs, and
+the threaded reads, whose bytes and requests vary with which reading thread fetches a shared block
+first. It needs the cases' fixtures (`fixtures --format` of each format) and, for each case's
+needed bytes, GDAL's Python bindings and PyArrow, but makes no GDAL reads. On a pull request, a
+maintainer's `/perf-matrix counts` runs it against the base branch's build and posts the table
+(not part of the no-argument run); as the workflow runs the base branch's harness, the command
+works once this harness is on the base branch.
 
 On a pull request, a maintainer's comment `/perf-matrix` runs the matrix on a GitHub runner
 (`.github/workflows/perf-matrix.yml`): the pull request's terrio, its base branch's and GDAL
