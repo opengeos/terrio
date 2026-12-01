@@ -424,3 +424,78 @@ test("relative parent traversal, self-rename, and open dirfds across renames wor
   assert.equal(afterAncestor.path, "c/out2");
   assert.equal(afterAncestor.parent, b);
 });
+
+test("RemoteFile.probe ignores blank, negative, or non-decimal HEAD Content-Length", () => {
+  const payload = new Uint8Array(128 * 1024);
+  for (let i = 0; i < payload.length; i++) payload[i] = i & 0xff;
+  for (const badHeader of ["", "   ", "-10", "12.5", "0x10", "Infinity"]) {
+    const methods = [];
+    const Previous = globalThis.XMLHttpRequest;
+    globalThis.XMLHttpRequest = class {
+      open(method, url) { this.method = method; this.url = url; this.reqHeaders = {}; }
+      setRequestHeader(k, v) { this.reqHeaders[k.toLowerCase()] = v; }
+      getResponseHeader(name) {
+        const k = name.toLowerCase();
+        if (this.method === "HEAD" && k === "content-length") return badHeader;
+        if (k === "content-range") return this._range ?? null;
+        return null;
+      }
+      send() {
+        methods.push({ method: this.method, range: this.reqHeaders.range ?? null });
+        if (this.method === "HEAD") {
+          this.status = 200;
+          this.response = new ArrayBuffer(0);
+          return;
+        }
+        const m = /^bytes=(\d+)-(\d+)$/.exec(this.reqHeaders.range || "");
+        if (m) {
+          const s = Number(m[1]), e = Math.min(payload.length - 1, Number(m[2]));
+          this.status = 206;
+          this._range = `bytes ${s}-${e}/${payload.length}`;
+          this.response = payload.slice(s, e + 1).buffer;
+        } else {
+          this.status = 200;
+          this.response = payload.slice().buffer;
+        }
+      }
+    };
+    try {
+      const f = RemoteFile.probe("https://example.test/big.tif");
+      assert.equal(f.size, payload.length);
+      assert.equal(f.whole, null, `bad Content-Length ${JSON.stringify(badHeader)} must not trigger whole-file fetch`);
+      assert.ok(methods.some((r) => r.method === "GET" && r.range?.startsWith("bytes=0-")));
+    } finally {
+      globalThis.XMLHttpRequest = Previous;
+    }
+  }
+});
+
+test("WASI fd_seek, fd_allocate, and fd_filestat_set_size validate whence and BigInt bounds", () => {
+  const root = new MemDir();
+  const file = new MemFile(new Uint8Array([1, 2, 3, 4]));
+  root.entries.set("f.bin", file);
+  const wasi = new Wasi(root, ["terrio"], { stdout: () => {}, stderr: () => {} });
+  wasi.memory = new WebAssembly.Memory({ initial: 1 });
+  const fd = wasi.open(file, { kind: "file", pos: 0, append: false, path: "f.bin" });
+  const E_INVAL = 28;
+  // Valid whence values (0=SET, 1=CUR, 2=END) with BigInt offsets.
+  assert.equal(wasi.imports.fd_seek(fd, 2n, 0, 0), 0);
+  assert.equal(wasi.view().getBigUint64(0, true), 2n);
+  assert.equal(wasi.imports.fd_seek(fd, 1n, 1, 0), 0);
+  assert.equal(wasi.view().getBigUint64(0, true), 3n);
+  assert.equal(wasi.imports.fd_seek(fd, -1n, 2, 0), 0);
+  assert.equal(wasi.view().getBigUint64(0, true), 3n);
+  // Invalid whence, negative target, and BigInt overflow past MAX_SAFE_INTEGER.
+  assert.equal(wasi.imports.fd_seek(fd, 0n, 3, 0), E_INVAL);
+  assert.equal(wasi.imports.fd_seek(fd, -10n, 0, 0), E_INVAL);
+  assert.equal(wasi.imports.fd_seek(fd, (1n << 60n), 0, 0), E_INVAL);
+  // fd_allocate and fd_filestat_set_size reject negative/huge BigInt bounds cleanly.
+  assert.equal(wasi.imports.fd_allocate(fd, -1n, 4n), E_INVAL);
+  assert.equal(wasi.imports.fd_allocate(fd, 1n << 60n, 4n), E_INVAL);
+  assert.equal(wasi.imports.fd_allocate(fd, 2n, 6n), 0);
+  assert.equal(file.size, 8);
+  assert.equal(wasi.imports.fd_filestat_set_size(fd, -1n), E_INVAL);
+  assert.equal(wasi.imports.fd_filestat_set_size(fd, 1n << 60n), E_INVAL);
+  assert.equal(wasi.imports.fd_filestat_set_size(fd, 5n), 0);
+  assert.equal(file.size, 5);
+});
