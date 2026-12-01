@@ -2106,6 +2106,7 @@ pub(crate) fn declared_epsg(wkt: &str) -> Option<u32> {
     declared_code(wkt, "EPSG")
 }
 
+/// The ESRI code a WKT declares, under the same rules as [`declared_epsg`].
 pub(crate) fn declared_esri(wkt: &str) -> Option<u32> {
     declared_code(wkt, "ESRI")
 }

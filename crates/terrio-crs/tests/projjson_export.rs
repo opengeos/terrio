@@ -517,4 +517,16 @@ fn robinson_exports_and_round_trips_as_proj() {
     assert!(SpatialRef::parse("+proj=robin +lat_0=0 +k_0=1 +datum=WGS84").unwrap().to_projjson().is_ok());
     assert!(SpatialRef::parse("+proj=robin +lat_0=10 +datum=WGS84").unwrap().to_projjson().is_err());
     assert!(SpatialRef::parse("+proj=robin +k_0=0.9 +datum=WGS84").unwrap().to_projjson().is_err());
+
+    // Editing a `from_esri` CRS's WKT so its parameters no longer match ESRI:54030 drops the
+    // stale `ESRI:54030` id even when the WKT still declares `AUTHORITY["ESRI","54030"]`.
+    let mut edited = SpatialRef::from_esri(54030).unwrap();
+    let edited_wkt =
+        edited.wkt.as_deref().unwrap().replace(r#"PARAMETER["longitude_of_center",0]"#, r#"PARAMETER["longitude_of_center",15]"#);
+    assert!(edited_wkt.contains(r#"PARAMETER["longitude_of_center",15]"#));
+    assert!(edited_wkt.contains(r#"AUTHORITY["ESRI","54030"]"#));
+    edited.wkt = Some(edited_wkt);
+    let edited_json: Value = serde_json::from_str(&edited.to_projjson().unwrap()).unwrap();
+    assert!(edited_json.get("id").is_none(), "mismatched WKT must not emit stale ESRI id: {edited_json}");
+    assert_eq!(edited_json["conversion"]["parameters"][0]["value"].as_f64(), Some(15.0));
 }
