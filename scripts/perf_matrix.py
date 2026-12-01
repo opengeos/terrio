@@ -3653,16 +3653,17 @@ class VectorOps(_Operation):
     `simplifyTolerance`), and `gdal vector clip` and `gdal vector buffer`, each to a `MEM`
     dataset. terrio's clip follows `gdal vector clip`, which splits a line leaving and entering
     the box into one feature per part in a single-type layer, where `ogr2ogr -clipsrc` makes a
-    multi-geometry. Outputs are compared by `id` (`compare_by_id`). The synthetic polygons
-    self-intersect, which terrio's clip and buffer refuse, so those two run on the lines. A line
+    multi-geometry. Outputs are compared by `id` (`compare_by_id`). Some of the synthetic polygons
+    self-intersect, which terrio's clip and buffer refuse, so those two run on the lines and on
+    `poly_valid_noindex`: the valid polygons of `poly_noindex` (GEOS's `ST_IsValid`). A line
     inside the box that crosses itself is split at the crossing by GDAL (GEOS's intersection nodes
     it) and kept whole by terrio, so `clip` differs on those lines. Reference: GDAL 3.13.3.
     """
 
     DIR, EXT = "flatgeobuf", ".fgb"
-    FIXTURES = {k: FlatGeobuf.FIXTURES[k] for k in ("poly_noindex", "line_noindex")}  # 400,000 features each
-    make = staticmethod(FlatGeobuf.make)
-    axes = staticmethod(FlatGeobuf.axes)
+    FIXTURES = {k: FlatGeobuf.FIXTURES[k] for k in ("poly_noindex", "line_noindex")}
+    # The valid polygons of `poly_noindex`, a subset of its features.
+    FIXTURES["poly_valid_noindex"] = ("polygon", f"valid of {FlatGeobuf.FIXTURES['poly_noindex'][1]}", False)
     size = staticmethod(Vectorize.size)
     compare = staticmethod(compare_by_id)
     # access: (input fixture, operation, its argument, relative tolerance of an id's geometry: see
@@ -3675,8 +3676,52 @@ class VectorOps(_Operation):
         # features) are self-crossing lines GDAL splits; a report with another count is a change.
         "clip": ("line_noindex", "clip", 0.5, 1e-9),
         "buffer": ("line_noindex", "buffer", 5.0, 5e-4),  # metres, 8 segments a quadrant
+        # One polygon wholly inside the box (id 374002) loses a collinear vertex in terrio's clip:
+        # its WKB differs from GDAL's, its area does not, so the case is within its tolerance.
+        "clip_polygons": ("poly_valid_noindex", "clip", 0.5, 1e-9),
+        "buffer_polygons": ("poly_valid_noindex", "buffer", 5.0, 5e-4),
     }
     ACCESS = list(CASES)
+
+    @staticmethod
+    def make(out: Path) -> None:
+        """Writes the FlatGeobuf fixtures, and the valid polygons of `poly_noindex`.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        FlatGeobuf.make(out)
+        publish(out / "poly_valid_noindex.fgb", lambda tmp: VectorOps.write_valid_polygons(out / "poly_noindex.fgb", tmp))
+
+    @staticmethod
+    def write_valid_polygons(src: Path, dst: Path) -> None:
+        """Writes the valid features of a FlatGeobuf file (GEOS's `ST_IsValid`), without a spatial index.
+
+        GEOS's warning for each invalid one is silenced.
+
+        Args:
+            src: The file, its layer named `data`.
+            dst: The FlatGeobuf file to write.
+        """
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        with gdal.quiet_errors():
+            gdal.VectorTranslate(str(dst), str(src), format="FlatGeobuf", layerName="data", SQLDialect="SQLITE",
+                                 SQLStatement="SELECT * FROM data WHERE ST_IsValid(geometry)", layerCreationOptions=["SPATIAL_INDEX=NO"])
+
+    @classmethod
+    def axes(cls, name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`, as `FlatGeobuf.axes`'s.
+        """
+        geom, rows, index = cls.FIXTURES[name]
+        return {"codec": "flatgeobuf", "dtype": geom, "layout": f"{'index' if index else 'no index'}/{rows}"}
 
     @classmethod
     def meta(cls, path: Path, access: str) -> dict | None:

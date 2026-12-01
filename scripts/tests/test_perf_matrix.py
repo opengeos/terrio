@@ -2344,3 +2344,28 @@ def test_vector_ops_features_match_gdal_by_id():
     assert compare(rows, against=gdal)["beyond_tol"] == 0
     assert perf_matrix.compare_by_id(_Layer(rows, wkt), gdal, 0.0)["mismatch"] == "no id field"
     assert perf_matrix.compare_by_id(_Layer(rows, None, field="id"), gdal, 0.0)["mismatch"] == "crs"
+
+
+def test_vector_ops_polygon_fixture_keeps_the_valid_polygons_only(tmp_path):
+    """A self-intersecting ring (a bow tie) is left out; a valid polygon keeps its fields."""
+    gdal = pytest.importorskip("osgeo.gdal")
+    ogr = pytest.importorskip("osgeo.ogr")
+    gdal.UseExceptions()
+    if ogr.GetGEOSVersionMajor() == 0:
+        pytest.skip("GDAL without GEOS: no ST_IsValid")
+    src, dst = tmp_path / "src.fgb", tmp_path / "valid.fgb"
+    ds = ogr.GetDriverByName("FlatGeobuf").CreateDataSource(str(src))
+    lyr = ds.CreateLayer("data", None, ogr.wkbPolygon)
+    lyr.CreateField(ogr.FieldDefn("id", ogr.OFTInteger64))
+    lyr.CreateField(ogr.FieldDefn("name", ogr.OFTString))
+    for i, wkt in enumerate(["POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))", "POLYGON ((0 0, 1 1, 1 0, 0 1, 0 0))"]):
+        f = ogr.Feature(lyr.GetLayerDefn())
+        f["id"], f["name"] = i, f"zone {i}"
+        f.SetGeometry(ogr.CreateGeometryFromWkt(wkt))
+        lyr.CreateFeature(f)
+    lyr = ds = None
+    perf_matrix.VectorOps.write_valid_polygons(src, dst)
+    out = ogr.Open(str(dst))
+    assert out.GetLayer(0).GetName() == "data" and [(f["id"], f["name"]) for f in out.GetLayer(0)] == [(0, "zone 0")]
+    assert perf_matrix.VectorOps.axes("poly_valid_noindex") == {"codec": "flatgeobuf", "dtype": "polygon", "layout": "no index/valid of 400000"}
+    assert perf_matrix.VectorOps.axes("line_noindex") == perf_matrix.FlatGeobuf.axes("line_noindex")

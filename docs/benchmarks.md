@@ -590,24 +590,31 @@ index, from the path to the features in memory:
 | `vector-ops` | `simplify`: 400,000 polygons, 10 m, topology-preserving | `terrio.simplify` | `gdal.VectorTranslate(simplifyTolerance=...)` | 0 |
 | `vector-ops` | `clip`: 400,000 lines to the middle half of the extent on each axis | `terrio.clip_vector` | `gdal vector clip` (`gdal.Run`) | vertices 1e-9, relative |
 | `vector-ops` | `buffer`: 400,000 lines, 5 m, 8 segments a quadrant | `terrio.buffer` | `gdal vector buffer` (`gdal.Run`) | symmetric difference 5e-4, relative |
+| `vector-ops` | `clip_polygons`: the 398,545 valid polygons to the middle half of the extent on each axis | `terrio.clip_vector` | `gdal vector clip` (`gdal.Run`) | symmetric difference 1e-9, relative |
+| `vector-ops` | `buffer_polygons`: the 398,545 valid polygons, 5 m, 8 segments a quadrant | `terrio.buffer` | `gdal vector buffer` (`gdal.Run`) | symmetric difference 5e-4, relative |
 
-The synthetic polygons self-intersect, which terrio's clip and buffer refuse as invalid input,
-so those two run on the lines. Outputs are compared by the sources' `id`: a clip splits a line
-that leaves and re-enters the box into parts, one feature each in a single-type layer, so each
+Some of the synthetic polygons self-intersect (1,455 of 400,000 with GEOS 3.15.1), which
+terrio's clip and buffer refuse as invalid input, so those two run on the lines and on the valid
+polygons, `poly_valid_noindex`, which GDAL selects with GEOS's `ST_IsValid` (SQLite dialect).
+Outputs are compared by the sources' `id`: a clip splits a line that leaves and re-enters the box into parts, one feature each in a single-type layer, so each
 `id`'s geometries are compared as their single parts, each normalized by GEOS (ring starts and
 orientation, line direction), in any order. An `id` whose parts have the same WKB as GDAL's is
 identical. Otherwise polygons differ by the area of their symmetric difference over the larger
-area, within the buffer's 5e-4 of `scripts/compare_topology_with_gdal.py`, and lines part by part
+area, within each case's tolerance in the table (5e-4 for buffers, as in
+`scripts/compare_topology_with_gdal.py`; 1e-9 for `clip_polygons`), and lines part by part
 by the largest difference of their vertices over the largest coordinate (a different part or vertex
 count differs beyond any tolerance). With a tolerance of 0, any difference is beyond it. Attributes
 other than `id` are not compared. A missing `id`, no `id` field or another CRS makes the case
-`DIFFER`. `/perf-matrix` with no format leaves `vector-ops` out (a buffer sample and its
-comparison take about a minute): request it by name.
+`DIFFER`. `/perf-matrix` with no format leaves `vector-ops` out (each buffer sample and its
+comparison take a minute or more): request it by name.
 
 `clip` differs from GDAL in a known way: a line inside the box that crosses itself is split at the
 crossing by GDAL (GEOS's intersection nodes it) and kept whole by terrio. In the author's run the
 105 clipped `id`s (of 105,480 features) that differ were such lines, with the same length as GDAL's
 parts; the harness does not check the length, so the case is labeled `DIFFER` and not ranked.
+`clip_polygons` differs in one polygon wholly inside the box (`id` 374002): GDAL returns it as it
+is, terrio without a vertex that lies on the line between its neighbours, so the areas are equal and
+the case is within its tolerance.
 
 ### Real data
 
