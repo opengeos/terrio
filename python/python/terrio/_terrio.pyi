@@ -1272,6 +1272,8 @@ def warp(
     overview: int | str | None = None,
     srcnodata: _Nodata | None = None,
     dstnodata: _Nodata | None = None,
+    src_alpha: bool | int | str | None = None,
+    dst_alpha: bool | int | str | None = None,
     ot: str | None = None,
     cutline: _VectorSource | None = None,
     crop_to_cutline: bool = False,

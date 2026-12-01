@@ -334,11 +334,15 @@ fn warp_inner(source: &mut LazyRaster, options: &WarpOptions, mask_pixels: bool)
     let mut output = if mask_pixels {
         crate::ops::warp::warp_lazy(source, options)?
     } else {
-        crate::ops::warp::warp_sources(&mut [&mut RawPixels(source)], options)?
+        let raw_options =
+            WarpOptions { src_alpha: crate::ops::warp::AlphaBand::None, dst_alpha: crate::ops::warp::AlphaBand::None, ..options.clone() };
+        crate::ops::warp::warp_sources(&mut [&mut RawPixels(source)], &raw_options)?
     };
     // Independent source metadata survives changes of grid; derived statistics do not.
     output.raster.metadata = original.raster.metadata.clone();
-    output.band_metadata = original.band_metadata.clone();
+    if output.raster.bands == original.raster.bands {
+        output.band_metadata = original.band_metadata.clone();
+    }
     clear_statistics(&mut output);
     output.color_table = original.color_table.clone();
     if !mask_pixels && LazyRaster::has_mask(source) {
