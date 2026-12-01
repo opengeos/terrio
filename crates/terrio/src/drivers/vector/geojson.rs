@@ -241,9 +241,9 @@ pub(crate) struct SchemaScan {
     string_ids: bool,
     /// The first feature is a STAC item: foreign members become fields.
     stac: Option<bool>,
-    /// The fields in the order they first appear, with their merged kinds and the summary of
-    /// their values' OGR types, which tells their list types.
-    kinds: Vec<(String, Option<Kind>, Typing)>,
+    /// The fields in the order they first appear, with the summaries of their values' kinds,
+    /// which tell their types, and of their values' OGR types, which tell their list types.
+    kinds: Vec<(String, KindFold, Typing)>,
     /// The layer's geometry type as GDAL infers it, for the default CRS.
     geom: LayerGeom,
     /// Integers at the ends of the 64-bit range are integers, as GDAL's TopoJSON reader reads
@@ -831,7 +831,7 @@ impl SchemaScan {
         for (k, t, typing) in other.kinds {
             match self.kinds.iter_mut().find(|(n, ..)| *n == k) {
                 Some((_, prev, prev_typing)) => {
-                    *prev = merge(*prev, t);
+                    prev.then(&t);
                     prev_typing.then(&typing);
                 }
                 None => self.kinds.push((k, t, typing)),
@@ -849,15 +849,13 @@ impl SchemaScan {
             _ => State::String,
         };
         let i = match self.kinds.iter().position(|(n, ..)| n == k) {
-            Some(i) => {
-                self.kinds[i].1 = merge(self.kinds[i].1, t);
-                i
-            }
+            Some(i) => i,
             None => {
-                self.kinds.push((k.to_string(), t, Typing::default()));
+                self.kinds.push((k.to_string(), KindFold::default(), Typing::default()));
                 self.kinds.len() - 1
             }
         };
+        self.kinds[i].1.add(t);
         if let Some(c) = geojson_lists::class(v, string, clamped_reals) {
             self.kinds[i].2.add(c);
         }
@@ -893,7 +891,7 @@ impl SchemaScan {
     pub(crate) fn property_fields(&self) -> impl Iterator<Item = (&str, FieldType, Option<State>)> {
         self.kinds.iter().map(|(k, t, typing)| {
             let list = typing.state().list_type().map(|_| typing.state());
-            let field_type = if list.is_some() { FieldType::Json } else { t.map_or(FieldType::Text, Kind::field_type) };
+            let field_type = if list.is_some() { FieldType::Json } else { t.kind().map_or(FieldType::Text, Kind::field_type) };
             (k.as_str(), field_type, list)
         })
     }
@@ -918,7 +916,7 @@ impl SchemaScan {
         }
         for (k, t, _) in &self.kinds {
             if layer.schema.field_index(k).is_none() {
-                layer.add_field(FieldDef::new(k, t.map_or(FieldType::Text, Kind::field_type)));
+                layer.add_field(FieldDef::new(k, t.kind().map_or(FieldType::Text, Kind::field_type)));
             }
         }
         match crs {
@@ -1127,6 +1125,55 @@ fn merge(a: Option<Kind>, b: Option<Kind>) -> Option<Kind> {
         (Some(K::String), Some(K::Date | K::DateTime | K::Time)) | (Some(K::Date | K::DateTime | K::Time), Some(K::String)) => K::String,
         _ => K::Json,
     })
+}
+
+/// The kinds a field widens to over consecutive values ([`merge`] folded in feature order), from
+/// each kind the values before them may have left it: `merge` is not associative (a date then a
+/// time make JSON, which a string keeps, where a time then a string make a string), so the
+/// summaries of consecutive parts of the features compose exactly only as functions of the kind
+/// coming in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct KindFold([Option<Kind>; KindFold::STATES]);
+
+impl KindFold {
+    /// The kinds, in declaration order (`Kind as usize`).
+    const KINDS: [Kind; 8] = [Kind::Integer, Kind::Real, Kind::Boolean, Kind::Date, Kind::DateTime, Kind::Time, Kind::String, Kind::Json];
+    /// No kind yet (no value, or only nulls), then each kind.
+    const STATES: usize = Self::KINDS.len() + 1;
+
+    fn index(k: Option<Kind>) -> usize {
+        k.map_or(0, |k| k as usize + 1)
+    }
+
+    /// The kind of the field after the values summarized, when none came before them.
+    fn kind(&self) -> Option<Kind> {
+        self.0[0]
+    }
+
+    /// Adds a value of kind `k` (`None` for null) after those summarized.
+    fn add(&mut self, k: Option<Kind>) {
+        for s in &mut self.0 {
+            *s = merge(*s, k);
+        }
+    }
+
+    /// Adds the values `next` summarizes after those summarized.
+    fn then(&mut self, next: &Self) {
+        for s in &mut self.0 {
+            *s = next.0[Self::index(*s)];
+        }
+    }
+}
+
+impl Default for KindFold {
+    /// No values: each kind coming in is left as it is.
+    fn default() -> Self {
+        let mut states = [None; Self::STATES];
+        for k in Self::KINDS {
+            states[Self::index(Some(k))] = Some(k);
+        }
+        Self(states)
+    }
 }
 
 /// A property's value in a field of type `t` that holds lists of type `list`, as GDAL's GeoJSON
@@ -1454,6 +1501,59 @@ mod tests {
         .apply_to_layer(&mut layer);
         assert_eq!(SpatialRef::from_layer(&layer).epsg, Some(5800));
         assert!(matches!(GeoJsonOptions::default().crs_name(&layer), Err(Error::Unsupported(message)) if message.contains("cannot name")));
+    }
+
+    /// Field types folded in feature order are the same whether the features are scanned whole
+    /// or in consecutive parts merged in order, as the streaming reader scans them in parallel.
+    #[test]
+    fn field_types_of_parts_merged_in_order_are_the_whole_scans() {
+        let values = [
+            json!(null),
+            json!(true),
+            json!(1),
+            json!(1.5),
+            json!("2020-01-01"),
+            json!("2020-01-01T10:20:30"),
+            json!("10:20:30"),
+            json!("x"),
+            json!({}),
+        ];
+        let field_types = |scan: &SchemaScan| scan.layer("f", None).schema.fields().iter().map(|f| f.field_type).collect::<Vec<_>>();
+        let raw = |v: &Value| json!({"type": "Feature", "properties": {"d": v}, "geometry": null}).to_string().into_bytes();
+        // Every sequence of up to four values, split into three consecutive parts every way.
+        let mut seqs: Vec<Vec<&Value>> = vec![Vec::new()];
+        for _ in 0..4 {
+            seqs = seqs.iter().flat_map(|s| values.iter().map(move |v| [s.clone(), vec![v]].concat())).collect();
+            for s in &seqs {
+                let mut whole = SchemaScan::default();
+                s.iter().for_each(|v| whole.observe_raw(&raw(v)).unwrap());
+                for a in 0..=s.len() {
+                    for b in a..=s.len() {
+                        let mut scan = SchemaScan::default();
+                        for part in [&s[..a], &s[a..b], &s[b..]] {
+                            let mut p = scan.empty_like();
+                            part.iter().for_each(|v| p.observe_raw(&raw(v)).unwrap());
+                            scan.merge(p);
+                        }
+                        assert_eq!(field_types(&scan), field_types(&whole), "{s:?} split at {a}, {b}");
+                    }
+                }
+            }
+        }
+        // GDAL (3.12.1 checked) widens a date then a time to JSON, which a later string keeps;
+        // a date then a string then a time make a string.
+        let mut scan = SchemaScan::default();
+        for v in ["2020-01-01", "10:20:30", "x"] {
+            scan.observe_raw(&raw(&json!(v))).unwrap();
+        }
+        assert_eq!(field_types(&scan), [FieldType::Json]);
+        let mut scan = SchemaScan::default();
+        for v in ["2020-01-01", "x", "10:20:30"] {
+            scan.observe_raw(&raw(&json!(v))).unwrap();
+        }
+        assert_eq!(field_types(&scan), [FieldType::Text]);
+        // The fold's states are indexed by the kinds in declaration order.
+        assert_eq!(KindFold::KINDS.map(|k| k as usize), [0, 1, 2, 3, 4, 5, 6, 7]);
     }
 
     /// GDAL's declared geometry type depends on the object, not its sequence position.
