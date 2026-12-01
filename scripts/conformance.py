@@ -3834,7 +3834,7 @@ def suite_zonal_bindings(ctx):
 def suite_analysis_bindings(ctx):
     """Real-data analysis results through the installed Python and optional Node APIs."""
     suite = Suite("analysis-bindings", "Analysis language bindings", "GDAL 3.13.3 / OGR / GEOS",
-                  "Real DEM contours (levels, counts, Z, relative length and pixel-scaled Hausdorff distance); imagery footprints; county/road buffers; grouped dissolve; invalid-county diagnostics and repair. Attributes/CRS and valid polygon output are checked. Geometry tolerances and diagnostic wording limits are explicit per case.")
+                  "Real DEM contours (levels, counts, Z, relative length and pixel-scaled Hausdorff distance) and contour polygons (bands, attributes, rings and vertex order, Z, pixel-scaled vertex distance and relative area 1e-10); imagery footprints; county/road buffers; grouped dissolve; invalid-county diagnostics and repair. Attributes/CRS and valid polygon output are checked. Geometry tolerances and diagnostic wording limits are explicit per case.")
     if missing_modules("osgeo", "numpy", "shapely", "terrio"):
         suite.skipped = "needs current terrio Python bindings, GDAL 3.13, NumPy and Shapely"
         return suite
@@ -3854,7 +3854,7 @@ def suite_analysis_bindings(ctx):
     except json.JSONDecodeError:
         suite.error = tail(err or out)
         return suite
-    expected = 16 if node else 8
+    expected = 20 if node else 10
     if len(results) != expected:
         suite.cases.append(Case("Analysis bindings", "case count", DIFFERS, f"expected {expected} results, got {len(results)}"))
     for result in results:

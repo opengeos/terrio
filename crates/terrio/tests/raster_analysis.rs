@@ -113,6 +113,241 @@ fn contour_interval_fixed_levels_and_argument_validation() {
     assert!(contour(&empty, &ContourOptions { interval: Some(1.), ..Default::default() }).unwrap().features.is_empty());
 }
 
+/// A 16 x 12 bowl with ripples, exact-level ties and nodata cells, on a sheared grid.
+fn bowl() -> RasterDataset {
+    let (cols, rows) = (16usize, 12usize);
+    let mut values = Vec::new();
+    for y in 0..rows as i64 {
+        for x in 0..cols as i64 {
+            let nodata = (x * 3 + y * 5) % 17 == 0 && 0 < x && x < 15;
+            values.push(if nodata { -9999. } else { ((x - 7).pow(2) + (y - 5).pow(2)) as f64 / 4. - (x * y % 5) as f64 });
+        }
+    }
+    let mut r = raster(cols, rows, 1, &values, Some(-9999.));
+    r.set_geo_transform([100., 2., 0.5, 300., 0.25, -2.]);
+    r
+}
+
+fn ring_area(ring: &terrio::vector::Ring) -> f64 {
+    ring.signed_area().abs()
+}
+
+/// ID, lower and upper levels, parts, rings, vertices (counting each ring's closing vertex) and
+/// area of each polygon feature.
+fn bands(l: &Layer) -> Vec<(i64, f64, f64, usize, usize, usize, f64)> {
+    l.features
+        .iter()
+        .map(|f| {
+            let Some(G::MultiPolygon(parts)) = &f.geometry else { panic!("{:?}", f.geometry) };
+            let rings = parts.iter().map(|(_, holes)| 1 + holes.len()).sum();
+            let vertices = parts.iter().flat_map(|(e, holes)| std::iter::once(e).chain(holes)).map(|r| r.len() + 1).sum();
+            let area = parts.iter().map(|(e, holes)| ring_area(e) - holes.iter().map(ring_area).sum::<f64>()).sum();
+            let [V::Integer(id), V::Float(lower), V::Float(upper)] = f.attributes[..] else { panic!("{:?}", f.attributes) };
+            assert_eq!(f.fid, id as u64 + 1);
+            (id, lower, upper, parts.len(), rings, vertices, area)
+        })
+        .collect()
+}
+
+fn assert_bands(l: &Layer, expected: &[(i64, f64, f64, usize, usize, usize, f64)]) {
+    let actual = bands(l);
+    assert_eq!(actual.len(), expected.len(), "{actual:?}");
+    for (a, e) in actual.iter().zip(expected) {
+        assert_eq!((a.0, a.1, a.2, a.3, a.4, a.5), (e.0, e.1, e.2, e.3, e.4, e.5), "{a:?} vs {e:?}");
+        assert!((a.6 - e.6).abs() <= 1e-10 * e.6.max(1.), "{a:?} vs {e:?}");
+    }
+}
+
+#[test]
+fn contour_polygons_match_gdal_bands_on_a_bowl_with_nodata() {
+    // GDAL 3.13.2 `gdal_contour -p -amin ELEV_MIN -amax ELEV_MAX` (GDALContourGenerateEx with
+    // POLYGONIZE=YES): ID, levels, parts, rings, vertices and area of every band.
+    let polygons = ContourOptions { polygons: true, ..Default::default() };
+    let out = contour(&bowl(), &ContourOptions { interval: Some(4.), offset: 1., ..polygons.clone() }).unwrap();
+    assert_eq!(out.geom_type, Some(terrio::GeometryType::MultiPolygon));
+    assert_eq!(out.schema.fields().iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["ID", "ELEV_MIN", "ELEV_MAX"]);
+    assert_bands(
+        &out,
+        &[
+            (0, -3.5, -3.0, 1, 1, 5, 0.667167919799487),
+            (1, -3.0, 1.0, 3, 5, 71, 117.57558612888548),
+            (2, 1.0, 5.0, 1, 3, 134, 193.33336637376482),
+            (3, 5.0, 9.0, 1, 2, 163, 185.95106882507395),
+            (4, 9.0, 13.0, 3, 3, 124, 118.36751923349041),
+            (5, 13.0, 17.0, 3, 3, 97, 86.38545613942546),
+            (6, 17.0, 21.0, 4, 4, 66, 40.5591446247646),
+            (7, 21.0, 25.0, 3, 3, 31, 11.004439738667845),
+        ],
+    );
+    // Fixed levels bound bands on both sides; MIN and MAX stand for the raster's range.
+    let out = contour(&bowl(), &ContourOptions { levels: vec![f64::MIN, 0., 7.5, 20.], ..polygons.clone() }).unwrap();
+    assert_bands(
+        &out,
+        &[
+            (0, -3.5, 0.0, 3, 3, 59, 72.46440831797462),
+            (1, 0.0, 7.5, 2, 8, 179, 360.7459972752219),
+            (2, 7.5, 20.0, 2, 2, 173, 302.95219808556504),
+        ],
+    );
+    let out = contour(&bowl(), &ContourOptions { exp_base: Some(2.), ..polygons.clone() }).unwrap();
+    assert_bands(
+        &out,
+        &[
+            (0, -3.5, 1.0, 3, 4, 66, 118.24275404868496),
+            (1, 1.0, 2.0, 2, 3, 106, 59.97845639189764),
+            (2, 2.0, 4.0, 3, 3, 136, 91.35758001658041),
+            (3, 4.0, 8.0, 3, 3, 165, 186.707534022916),
+            (4, 8.0, 16.0, 2, 2, 144, 222.55704297793235),
+            (5, 16.0, 25.0, 3, 3, 80, 75.0003815258601),
+        ],
+    );
+    // Included nodata pixels lie below the range GDAL computes without them, so they fall in the
+    // band below the minimum, which is not written.
+    let out = contour(&bowl(), &ContourOptions { interval: Some(10.), ignore_nodata: true, ..polygons }).unwrap();
+    assert_bands(
+        &out,
+        &[
+            (0, -3.5, 0.0, 9, 17, 123, 70.07821385186853),
+            (1, 0.0, 10.0, 1, 9, 151, 427.34603188586664),
+            (2, 10.0, 20.0, 3, 3, 131, 201.71968675153664),
+            (3, 20.0, 25.0, 3, 3, 36, 17.68114530510855),
+        ],
+    );
+}
+
+type Ring<'a> = &'a [(f64, f64)];
+
+#[test]
+fn contour_polygons_keep_gdal_ring_order_orientation_and_nodata_borders() {
+    let r = raster(3, 3, 1, &[0., 4., 8., -9999., 5., 9., 0., 3., -9999.], Some(-9999.));
+    let o = ContourOptions {
+        interval: Some(3.),
+        polygons: true,
+        min_field_name: "lo".into(),
+        max_field_name: "hi".into(),
+        ..Default::default()
+    };
+    let out = contour(&r, &o).unwrap();
+    assert_eq!(out.schema.fields().iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["ID", "lo", "hi"]);
+    // GDAL 3.13.2's rings, in order and orientation, without the closing vertex.
+    #[rustfmt::skip]
+    let expected: [(f64, f64, &[Ring]); 3] = [
+        (0., 3., &[
+            &[(1.0, 2.0000004999995), (1.25, 2.5), (1.25, 3.0), (1.0, 3.0), (0.5, 3.0), (0.0, 3.0), (0.0, 2.5), (0.0, 2.0), (0.5, 2.0), (0.9999998333333888, 2.0)],
+            &[(1.4999996666668887, 0.0), (1.4999996666668887, 0.5), (1.125, 1.0), (1.0, 1.0714285714285714), (1.0, 1.0), (0.5, 1.0), (0.0, 1.0), (0.0, 0.5), (0.0, 0.0), (0.5, 0.0), (1.0, 0.0)],
+        ]),
+        (3., 6., &[&[
+            (1.5, 0.0), (2.0, 0.0), (2.0, 0.5), (2.0, 1.0), (2.0500000000000003, 1.0), (2.0, 1.1249999999999998), (1.75, 1.5), (1.999999750000125, 2.5), (1.999999750000125, 3.0), (1.5, 3.0),
+            (1.25, 3.0), (1.25, 2.5), (1.0, 2.0000004999995), (0.9999998333333888, 2.0), (1.0, 2.0), (1.0, 1.5), (1.0, 1.0714285714285714), (1.125, 1.0), (1.4999996666668887, 0.5), (1.4999996666668887, 0.0),
+        ]]),
+        (6., 9., &[&[
+            (2.4999998500000453, 1.0), (2.499999750000125, 1.5), (2.5, 1.5000009999979993), (3.0, 1.5000009999979993), (3.0, 2.0), (3.0, 2.5), (3.0, 3.0), (2.5, 3.0), (2.0, 3.0), (1.999999750000125, 3.0),
+            (1.999999750000125, 2.5), (1.75, 1.5), (2.0, 1.1249999999999998), (2.0500000000000003, 1.0),
+        ]]),
+    ];
+    assert_eq!(out.len(), expected.len());
+    for (f, (lower, upper, rings)) in out.features.iter().zip(expected) {
+        assert_eq!(f.attributes[1..], [V::Float(lower), V::Float(upper)]);
+        let Some(G::MultiPolygon(parts)) = &f.geometry else { panic!() };
+        assert!(parts.iter().all(|(_, holes)| holes.is_empty()));
+        assert_eq!(parts.len(), rings.len());
+        for ((exterior, _), ring) in parts.iter().zip(rings) {
+            assert_eq!(exterior.len(), ring.len());
+            for (c, &(x, y)) in exterior.coords().iter().zip(ring.iter()) {
+                assert!((c.x - x).abs() < 1e-12 && (c.y - y).abs() < 1e-12, "{c:?} vs {x}, {y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn contour_polygons_peak_levels_z_and_validation() {
+    let peak = raster(3, 3, 1, &[0., 0., 0., 0., 10., 0., 0., 0., 0.], None);
+    let o = ContourOptions { interval: Some(5.), polygons: true, with_z: true, ..Default::default() };
+    let out = contour(&peak, &o).unwrap();
+    // As in GDAL, the maximum pixel is above the top level and leaves a degenerate hole.
+    assert_bands(&out, &[(0, 0., 5., 1, 2, 30, 8.49999980000002), (1, 5., 10., 1, 2, 10, 0.5000001999999598)]);
+    for f in &out.features {
+        let Some(G::MultiPolygon(parts)) = &f.geometry else { panic!() };
+        let upper = f.attributes[2].as_f64().unwrap();
+        assert!(parts.iter().flat_map(|(e, h)| std::iter::once(e).chain(h)).flat_map(|r| r.coords()).all(|c| c.z == Some(upper)));
+    }
+    let levels = |levels: Vec<f64>| {
+        let out = contour(&peak, &ContourOptions { levels, polygons: true, ..Default::default() }).unwrap();
+        bands(&out).iter().map(|b| (b.1, b.2)).collect::<Vec<_>>()
+    };
+    assert!(levels(vec![5.]).is_empty());
+    assert_eq!(levels(vec![f64::MIN, 5., f64::MAX]), [(0., 5.), (5., 10.)]);
+    assert_eq!(levels(vec![-5., 5., 20.]), [(-5., 5.), (5., 20.)]);
+    // A band's lower level is the upper level of the previous band written.
+    let gap = raster(5, 1, 1, &[1., 9., -1., 51., 59.], Some(-1.));
+    let out =
+        contour(&gap, &ContourOptions { levels: vec![0., 10., 20., 30., 40., 50., 60.], polygons: true, ..Default::default() }).unwrap();
+    assert_eq!(bands(&out).iter().map(|b| (b.1, b.2)).collect::<Vec<_>>(), [(0., 10.), (10., 60.)]);
+    for bad in [
+        ContourOptions { min_field_name: "id".into(), ..o.clone() },
+        ContourOptions { max_field_name: " ".into(), ..o.clone() },
+        ContourOptions { min_field_name: "z".into(), max_field_name: "Z".into(), ..o.clone() },
+        ContourOptions { interval: None, exp_base: Some(1.), ..o.clone() },
+        ContourOptions { interval: None, exp_base: Some(f64::INFINITY), ..o.clone() },
+        ContourOptions { exp_base: Some(2.), ..o.clone() },
+        ContourOptions { interval: None, offset: 1., exp_base: Some(2.), ..o.clone() },
+    ] {
+        assert!(contour(&peak, &bad).is_err(), "{bad:?}");
+    }
+    // The line elevation field is not used by polygons.
+    assert!(contour(&peak, &ContourOptions { field_name: "ID".into(), ..o }).is_ok());
+}
+
+#[test]
+fn contour_range_excludes_declared_nodata_and_prefers_stored_statistics() {
+    // GDAL computes the range without the band's nodata even when nodata pixels are contoured,
+    // so no interval levels reach down to them.
+    let r = raster(3, 3, 1, &[0., 4., 8., -9999., 5., 9., 0., 3., -9999.], Some(-9999.));
+    let levels = |r: &RasterDataset, o: ContourOptions| {
+        let out = contour(r, &ContourOptions { interval: Some(3000.), ..o }).unwrap();
+        let mut levels = out.features.iter().map(|f| f.attributes[1].as_f64().unwrap()).collect::<Vec<_>>();
+        levels.dedup();
+        levels
+    };
+    assert!(levels(&r, ContourOptions { ignore_nodata: true, ..Default::default() }).is_empty());
+    assert!(levels(&r, ContourOptions { nodata: Some(9.), ..Default::default() }).is_empty());
+    let mut no_nodata = r.clone();
+    no_nodata.has_nodata = false;
+    no_nodata.band_nodata.clear();
+    assert_eq!(levels(&no_nodata, ContourOptions::default()), [-9000., -6000., -3000., 0.]);
+    // STATISTICS_MINIMUM/MAXIMUM metadata, when both are present, is the range (GDAL's
+    // GDALGetRasterMinimum/Maximum): it bounds the lowest band and adds the band above 10.
+    let mut peak = raster(3, 3, 1, &[0., 0., 0., 0., 10., 0., 0., 0., 0.], None);
+    peak.band_metadata = vec![terrio::BandMetadata {
+        items: vec![("STATISTICS_MINIMUM".into(), "-100".into()), ("STATISTICS_MAXIMUM".into(), "100".into())],
+        ..Default::default()
+    }];
+    let out = contour(&peak, &ContourOptions { interval: Some(5.), polygons: true, ..Default::default() }).unwrap();
+    assert_eq!(bands(&out).iter().map(|b| (b.1, b.2)).collect::<Vec<_>>(), [(-100., 5.), (5., 10.), (10., 15.)]);
+}
+
+#[test]
+fn contour_exponential_levels_follow_gdal() {
+    // GDAL 3.13.2 `gdal_contour -e 2` on 1, 4, 9, 20: levels 1, 2, 4, 8 and 16.
+    let r = raster(4, 1, 1, &[1., 4., 9., 20.], None);
+    let out = contour(&r, &ContourOptions { exp_base: Some(2.), ..Default::default() }).unwrap();
+    let mut levels = out.features.iter().map(|f| f.attributes[1].as_f64().unwrap()).collect::<Vec<_>>();
+    levels.dedup();
+    assert_eq!(levels, [2., 4., 8., 16.]);
+    let out = contour(&r, &ContourOptions { exp_base: Some(2.), polygons: true, ..Default::default() }).unwrap();
+    assert_bands(
+        &out,
+        &[
+            (0, 1., 2., 1, 1, 9, 0.8333333333333333),
+            (1, 2., 4., 1, 1, 9, 0.6666663333335554),
+            (2, 4., 8., 1, 1, 11, 0.8000003333331112),
+            (3, 8., 16., 1, 1, 11, 0.8363636363636366),
+            (4, 16., 20., 1, 1, 7, 0.36363627272728916),
+        ],
+    );
+}
+
 #[test]
 fn zonal_holes_overlap_multiple_bands_nulls_and_field_collisions() {
     let mut values = (1..=16).map(|v| v as f64).collect::<Vec<_>>();

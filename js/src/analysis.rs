@@ -8,17 +8,40 @@ use terrio::formats::VectorDriver;
 use terrio::ops::{contour as lines, footprint as area, topology};
 use wasm_bindgen::prelude::*;
 
+/// A fixed contour level: a number, or `"min"`/`"max"` for the raster's range.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ContourLevel {
+    Number(f64),
+    Text(String),
+}
+
+impl ContourLevel {
+    fn value(self) -> Result<f64, JsError> {
+        match self {
+            Self::Number(v) => Ok(v),
+            Self::Text(t) if t.eq_ignore_ascii_case("min") => Ok(f64::MIN),
+            Self::Text(t) if t.eq_ignore_ascii_case("max") => Ok(f64::MAX),
+            Self::Text(t) => Err(JsError::new(&format!("invalid contour level '{t}'"))),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct ContourOptions {
     band: usize,
     interval: Option<f64>,
     offset: f64,
-    levels: Vec<f64>,
+    exp_base: Option<f64>,
+    levels: Vec<ContourLevel>,
     nodata: Option<NodataValue>,
     ignore_nodata: bool,
     with_z: bool,
     field_name: String,
+    polygons: bool,
+    min_field_name: String,
+    max_field_name: String,
     layer_name: String,
 }
 impl Default for ContourOptions {
@@ -28,29 +51,35 @@ impl Default for ContourOptions {
             band: o.band,
             interval: o.interval,
             offset: o.offset,
-            levels: o.levels,
+            exp_base: o.exp_base,
+            levels: Vec::new(),
             nodata: o.nodata.map(NodataValue::Number),
             ignore_nodata: o.ignore_nodata,
             with_z: o.with_z,
             field_name: o.field_name,
+            polygons: o.polygons,
+            min_field_name: o.min_field_name,
+            max_field_name: o.max_field_name,
             layer_name: o.layer_name,
         }
     }
 }
-/// Contour an uploaded/shared raster. Options mirror the CLI in camelCase.
-/// The source raster and generated lines are held in memory.
+/// Contour an uploaded/shared raster as lines, or with `polygons: true` as the polygons between
+/// consecutive levels. Options mirror the CLI in camelCase; fixed `levels` may start with
+/// `"min"` and end with `"max"`. The source raster and generated geometry are held in memory.
 #[wasm_bindgen]
 pub fn contour(src: &JsValue, options: JsValue) -> Result<Dataset, JsError> {
-    // An explicit null nodata or interval is refused rather than read as unset. Non-finite
-    // nodata (NaN, Infinity or 'nan', 'inf', '-inf') is kept; a non-finite interval is refused.
+    // An explicit null nodata, interval or base is refused rather than read as unset. Non-finite
+    // nodata (NaN, Infinity or 'nan', 'inf', '-inf') is kept; a non-finite interval or base is
+    // refused.
     if options.is_object() {
-        for name in ["nodata", "interval"] {
+        for name in ["nodata", "interval", "expBase"] {
             let raw = js_sys::Reflect::get(&options, &JsValue::from_str(name)).map_err(|_| JsError::new("invalid contour option"))?;
             if raw.is_null() {
                 return Err(JsError::new(&format!("{name} cannot be null")));
             }
-            if name == "interval" && raw.as_f64().is_some_and(|value| !value.is_finite()) {
-                return Err(JsError::new("interval cannot be a non-finite number"));
+            if name != "nodata" && raw.as_f64().is_some_and(|value| !value.is_finite()) {
+                return Err(JsError::new(&format!("{name} cannot be a non-finite number")));
             }
         }
     }
@@ -59,11 +88,15 @@ pub fn contour(src: &JsValue, options: JsValue) -> Result<Dataset, JsError> {
         band: a.band,
         interval: a.interval,
         offset: a.offset,
-        levels: a.levels,
+        exp_base: a.exp_base,
+        levels: a.levels.into_iter().map(ContourLevel::value).collect::<Result<_, _>>()?,
         nodata: a.nodata.map(NodataValue::number).transpose()?,
         ignore_nodata: a.ignore_nodata,
         with_z: a.with_z,
         field_name: a.field_name,
+        polygons: a.polygons,
+        min_field_name: a.min_field_name,
+        max_field_name: a.max_field_name,
         layer_name: a.layer_name,
     };
     let layer = lines::contour(&input_raster(src)?, &options).map_err(js_err)?;

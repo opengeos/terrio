@@ -4,7 +4,9 @@ Requires GDAL, NumPy and Shapely. Inputs are read-only; generated files are temp
 
     python scripts/compare_raster_analysis_with_gdal.py ../terrio-data --terrio target/debug/terrio
 
-Contours are compared by level, line count, length and Hausdorff distance. Zonal statistics
+Contours are compared by level, line count, length and Hausdorff distance; contour polygons
+(``--polygons``, as ``gdal_contour -p``) by band attributes, parts, rings, vertex order and
+pixel-scaled vertex distance. Zonal statistics
 use GDAL's rasterization on the full source grid and NumPy as independent references; this
 also checks terrio's cropped masks, reprojection, nodata handling and overlapping zones.
 """
@@ -138,6 +140,68 @@ def compare_contour(
         max_distance = max(max_distance, distance)
     print(
         f"PASS contour {label}: {sum(map(len, actual.values()))} lines; max Hausdorff distance {max_distance:.3g}"
+    )
+
+
+def polygon_rings(geometry):
+    """A multipolygon's rings by part, without closing vertices."""
+    parts = []
+    for i in range(geometry.GetGeometryCount()):
+        part = geometry.GetGeometryRef(i)
+        rings = []
+        for j in range(part.GetGeometryCount()):
+            points = part.GetGeometryRef(j).GetPoints()
+            rings.append(points[:-1] if len(points) > 1 and points[0] == points[-1] else points)
+        parts.append(rings)
+    return parts
+
+
+def compare_contour_polygons(terrio, source, work, label, levels=(), interval=None, offset=0, exp_base=None):
+    """`terrio contour --polygons` against GDALContourGenerateEx with POLYGONIZE=YES."""
+    raster = gdal.Open(str(source))
+    expected_ds = ogr.GetDriverByName("MEM").CreateDataSource("")
+    expected = expected_ds.CreateLayer("contour", raster.GetSpatialRef(), ogr.wkbMultiPolygon)
+    for name, kind in [("ID", ogr.OFTInteger), ("ELEV_MIN", ogr.OFTReal), ("ELEV_MAX", ogr.OFTReal)]:
+        expected.CreateField(ogr.FieldDefn(name, kind))
+    options = ["ID_FIELD=0", "ELEV_FIELD_MIN=1", "ELEV_FIELD_MAX=2", "POLYGONIZE=YES"]
+    args = ["--polygons"]
+    if levels:
+        options.append("FIXED_LEVELS=" + ",".join(map(str, levels)))
+        args += ["--levels", ",".join(map(str, levels))]
+    if interval is not None:
+        options += [f"LEVEL_INTERVAL={interval}", f"LEVEL_BASE={offset}"]
+        args += ["--interval", interval, "--offset", offset]
+    if exp_base is not None:
+        options.append(f"LEVEL_EXP_BASE={exp_base}")
+        args += ["--exp-base", exp_base]
+    nd = raster.GetRasterBand(1).GetNoDataValue()
+    if nd is not None:
+        options.append(f"NODATA={nd}")
+    gdal.ContourGenerateEx(raster.GetRasterBand(1), expected, options=options)
+    output = work / f"contour-polygons-{label}.gpkg"
+    run(terrio, "contour", source, output, *args)
+    reference, actual = list(expected), rows(output)
+    assert len(reference) == len(actual), (label, len(reference), len(actual))
+    gt = raster.GetGeoTransform()
+    tolerance = max(
+        1e-9,
+        max(abs(gt[1]), abs(gt[2]), abs(gt[4]), abs(gt[5])) * 1e-8
+        + max(abs(gt[0]), abs(gt[3])) * 2e-15,
+    )
+    max_distance = 0.0
+    for a, b in zip(actual, reference):
+        assert [a["ID"], a["ELEV_MIN"], a["ELEV_MAX"]] == [b["ID"], b["ELEV_MIN"], b["ELEV_MAX"]], label
+        x, y = polygon_rings(a.GetGeometryRef()), polygon_rings(b.GetGeometryRef())
+        assert [[len(r) for r in p] for p in x] == [[len(r) for r in p] for p in y], (label, b["ID"])
+        for p, q in zip(x, y):
+            for r, t in zip(p, q):
+                if r:
+                    max_distance = max(max_distance, float(np.abs(np.subtract(r, t)).max()))
+        assert math.isclose(a.GetGeometryRef().GetArea(), b.GetGeometryRef().GetArea(), rel_tol=1e-10, abs_tol=1e-12)
+    assert max_distance <= tolerance, (label, max_distance, tolerance)
+    print(
+        f"PASS contour polygons {label}: {len(actual)} bands; attributes, rings and vertex order match; "
+        f"max vertex distance {max_distance:.3g}"
     )
 
 
@@ -344,6 +408,8 @@ def main():
             source = work / f"{label}.tif"
             write_raster(source, values, [0, 1, 0, len(values), 0, -1], nd)
             compare_contour(terrio, source, work, label, levels=levels, with_z=True)
+            compare_contour_polygons(terrio, source, work, label, levels=levels)
+            compare_contour_polygons(terrio, source, work, label + "-interval", interval=2.5)
         source = work / "float32-nodata.tif"
         write_raster(
             source,
@@ -371,6 +437,9 @@ def main():
             offset=1,
             levels=[64.5],
         )
+        compare_contour_polygons(terrio, source, work, "real-dem", interval=5)
+        compare_contour_polygons(terrio, source, work, "real-dem-combined", interval=5, offset=1, levels=[64.5])
+        compare_contour_polygons(terrio, source, work, "real-dem-exponential", exp_base=2)
         for label, gt in [
             ("north", [0, 1, 0, 3, 0, -1]),
             ("rotated", [10, 1, 0.2, 20, 0.1, -1]),

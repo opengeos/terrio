@@ -2701,14 +2701,22 @@ def contour(
     band: int = 1,
     interval: float | None = None,
     offset: float = 0.0,
-    levels: Sequence[float] | None = None,
+    exp_base: float | None = None,
+    levels: Sequence[float | str] | None = None,
     nodata: float | None = None,
     ignore_nodata: bool = False,
     with_z: bool = False,
     field_name: str = "ELEV",
+    polygons: bool = False,
+    min_field_name: str = "ELEV_MIN",
+    max_field_name: str = "ELEV_MAX",
     layer_name: str = "contour",
 ) -> Layer:
-    """Extract contours, materializing source pixels; options match the shared engine."""
+    """Extract contour lines, or polygons between levels, materializing source pixels.
+
+    Options match the shared engine; `polygons=True` writes the bands between consecutive levels
+    (`gdal_contour -p`). Fixed `levels` may start with "min" and end with "max" for the range.
+    """
     ...
 
 def footprint(

@@ -30,6 +30,20 @@ fn contours_zonal_statistics_and_sql_share_vector_outputs() {
         let z = f.attributes[1].as_f64().unwrap();
         assert!(f.geometry.as_ref().unwrap().all_coords().iter().all(|c| c.z == Some(z)));
     }
+    // gdal_contour -p -amin lo -amax hi -fl MIN 6 MAX, and -e 2 levels.
+    ok(&["contour", "dem.tif", "bands.gpkg", "-p", "--amin", "lo", "--amax", "hi", "--levels", "min,6,MAX", "--3d"], d);
+    let bands = layer(&d.join("bands.gpkg"));
+    assert_eq!(bands.schema.fields().iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["ID", "lo", "hi"]);
+    let levels: Vec<_> = bands.features.iter().map(|f| (f.attributes[1].as_f64().unwrap(), f.attributes[2].as_f64().unwrap())).collect();
+    assert_eq!(levels, [(1., 6.), (6., 16.)]);
+    for f in &bands.features {
+        assert!(matches!(f.geometry, Some(terrio::Geometry::MultiPolygon(_))));
+        let z = f.attributes[2].as_f64().unwrap();
+        assert!(f.geometry.as_ref().unwrap().all_coords().iter().all(|c| c.z == Some(z)));
+    }
+    ok(&["contour", "dem.tif", "exp.gpkg", "-e", "2", "--polygons"], d);
+    let levels: Vec<_> = layer(&d.join("exp.gpkg")).features.iter().map(|f| f.attributes[2].as_f64().unwrap()).collect();
+    assert_eq!(levels, [2., 4., 8., 16.]);
     ok(
         &[
             "zonal-stats",
@@ -79,6 +93,11 @@ fn contours_zonal_statistics_and_sql_share_vector_outputs() {
     for args in [
         vec!["contour", "dem.tif", "bad.gpkg"],
         vec!["contour", "dem.tif", "bad.gpkg", "--levels", "NaN"],
+        vec!["contour", "dem.tif", "bad.gpkg", "--levels", "lowest"],
+        vec!["contour", "dem.tif", "bad.gpkg", "-i", "2", "--amin", "lo"],
+        vec!["contour", "dem.tif", "bad.gpkg", "-i", "2", "-p", "--field", "z"],
+        vec!["contour", "dem.tif", "bad.gpkg", "-i", "2", "-e", "2"],
+        vec!["contour", "dem.tif", "bad.gpkg", "-e", "1"],
         vec!["zonal-stats", "zones.geojson", "bad.gpkg", "--raster", "dem.tif", "--stats", "bogus"],
         vec!["sql", "stats.gpkg", "bad.gpkg", "--query", "SELECT * FROM missing"],
     ] {

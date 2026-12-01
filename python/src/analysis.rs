@@ -21,9 +21,28 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// Extract contour lines from a Raster or path. The input raster is materialized.
+/// A fixed contour level: a number, or "min"/"max" for the raster's range.
+#[derive(FromPyObject)]
+enum ContourLevel {
+    Number(f64),
+    Text(String),
+}
+
+impl ContourLevel {
+    fn value(self) -> PyResult<f64> {
+        match self {
+            Self::Number(v) => Ok(v),
+            Self::Text(t) if t.eq_ignore_ascii_case("min") => Ok(f64::MIN),
+            Self::Text(t) if t.eq_ignore_ascii_case("max") => Ok(f64::MAX),
+            Self::Text(t) => Err(pyo3::exceptions::PyValueError::new_err(format!("invalid contour level '{t}'"))),
+        }
+    }
+}
+
+/// Extract contour lines, or with `polygons=True` the polygons between consecutive levels, from a
+/// Raster or path. The input raster is materialized.
 #[pyfunction]
-#[pyo3(signature=(src, *, band=1, interval=None, offset=0., levels=None, nodata=None, ignore_nodata=false, with_z=false, field_name="ELEV", layer_name="contour"))]
+#[pyo3(signature=(src, *, band=1, interval=None, offset=0., exp_base=None, levels=None, nodata=None, ignore_nodata=false, with_z=false, field_name="ELEV", polygons=false, min_field_name="ELEV_MIN", max_field_name="ELEV_MAX", layer_name="contour"))]
 #[allow(clippy::too_many_arguments)]
 fn contour(
     py: Python<'_>,
@@ -31,23 +50,32 @@ fn contour(
     band: usize,
     interval: Option<f64>,
     offset: f64,
-    levels: Option<Vec<f64>>,
+    exp_base: Option<f64>,
+    levels: Option<Vec<ContourLevel>>,
     nodata: Option<f64>,
     ignore_nodata: bool,
     with_z: bool,
     field_name: &str,
+    polygons: bool,
+    min_field_name: &str,
+    max_field_name: &str,
     layer_name: &str,
 ) -> PyResult<PyLayer> {
+    let levels = levels.unwrap_or_default().into_iter().map(ContourLevel::value).collect::<PyResult<Vec<_>>>()?;
     let input = input_raster(py, src)?;
     let options = lines::ContourOptions {
         band,
         interval,
         offset,
-        levels: levels.unwrap_or_default(),
+        exp_base,
+        levels,
         nodata,
         ignore_nodata,
         with_z,
         field_name: field_name.into(),
+        polygons,
+        min_field_name: min_field_name.into(),
+        max_field_name: max_field_name.into(),
         layer_name: layer_name.into(),
     };
     let inner = py.detach_result(|| lines::contour(&input, &options)).py()?;

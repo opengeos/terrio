@@ -23,7 +23,7 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`compare`](#compare) | Compare two rasters |
 | [`concat`](#concat) | Concatenate vector layers and datasets |
 | [`concave-hull`](#vector-geometry-commands) | Compute the concave hull of each feature |
-| [`contour`](#contour) | Trace contour lines from a raster band |
+| [`contour`](#contour) | Trace contour lines or polygons from a raster band |
 | [`convert`](#convert) | Convert a dataset to another format |
 | [`convex-hull`](#vector-geometry-commands) | Compute the convex hull of each feature |
 | [`create`](#create) | Create a vector dataset or layer |
@@ -2605,24 +2605,45 @@ that case; all other viewshed cases compare every pixel.
 terrio contour dem.tif contours.gpkg --interval 10
 terrio contour dem.tif contours.gpkg --levels 100,150,200 --3d
 terrio contour dem.tif contours.gpkg --interval 20 --offset 5 --levels 64.5
+terrio contour dem.tif bands.gpkg --polygons --interval 10 --amin low --amax high
+terrio contour dem.tif bands.gpkg -p --levels min,250,500,max
+terrio contour dem.tif contours.gpkg -e 10
 ```
 
 `contour` (alias `contours`) extracts line strings with `ID` and `ELEV` attributes; `--field`/`-a`
-renames `ELEV`. Supply a positive `--interval`/`-i`, fixed `--levels`, or both. Interval levels
-are `offset + k * interval`; explicit levels are sorted and deduplicated. The elevation field
-must be nonempty and different from `ID`. `--band`/`-b` selects a band from 1 (default 1).
-`--3d` puts the elevation in every vertex's Z coordinate.
+renames `ELEV`. Supply a positive `--interval`/`-i`, an exponential `--exp-base`/`-e`, fixed
+`--levels`, or fixed levels with one of the other two. Interval levels are
+`offset + k * interval`; exponential levels are `1, base, base^2, ...` for a base greater than 1
+(`--offset` does not apply). Explicit levels are sorted and deduplicated; a first `min` and a last
+`max` stand for the raster's minimum and maximum. The elevation field must be nonempty and
+different from `ID`. `--band`/`-b` selects a band from 1 (default 1). `--3d` puts the elevation in
+every vertex's Z coordinate.
+
+`--polygons`/`-p` writes, as `gdal_contour -p`, one multipolygon per band between consecutive
+levels, in ascending order, with `ID`, `ELEV_MIN` and `ELEV_MAX` attributes; `--min-field`/`--amin`
+and `--max-field`/`--amax` rename the last two (`--field` does not apply). Interval and exponential
+levels add bands bounded by the raster's minimum and maximum. Fixed levels alone bound bands on
+both sides: values below the first or above the last level are not written, and a single fixed
+level writes nothing. A value equal to a level belongs to the band above it, so the raster's
+maximum pixels leave small holes in the top band, and a band's lower level is the upper level of
+the previous band that has a ring, as in GDAL. With `--3d` every vertex carries the band's upper
+level. Rings, their vertex order and orientation, holes and part order match GDAL 3.13.2; ring
+orientation is not normalized and rings can touch or be degenerate where GDAL's are.
 
 Interpolation follows GDAL's marching squares, including its exact-level perturbation, fixed
 saddle connectivity and nodata-boundary subdivision. Boundaries extend from pixel centres to
-pixel edges. The source CRS and full affine geotransform are retained; feature ordering and
-line direction can differ from GDAL. Declared nodata values and non-finite pixels are excluded.
+pixel edges. The source CRS and full affine geotransform are retained; the ordering and direction
+of lines can differ from GDAL. Declared nodata values and non-finite pixels are excluded.
 `--nodata VALUE` overrides the nodata value; `--ignore-nodata` includes declared nodata as data.
 These two options cannot be combined. Non-finite pixels are always excluded.
 
+Levels derive from the raster's range as GDAL reads it: the band's `STATISTICS_MINIMUM` and
+`STATISTICS_MAXIMUM` metadata when both are present, otherwise its finite values other than the
+declared nodata, even with `--nodata` or `--ignore-nodata`. Nodata pixels included as data
+outside that range produce no interval levels.
+
 The raster and generated segments are held in memory. At most 100,000 levels are allowed.
-This command creates contour lines; contour polygons are not provided. Complex bands and
-geolocation arrays are unsupported. Standard vector output options apply.
+Complex bands and geolocation arrays are unsupported. Standard vector output options apply.
 
 ## footprint
 

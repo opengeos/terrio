@@ -655,19 +655,33 @@ pub struct ContourArgs {
     /// Band to contour, from 1.
     #[arg(short = 'b', long, default_value_t = 1)]
     band: usize,
-    /// Positive elevation interval. Supply an interval or fixed levels.
+    /// Positive elevation interval. Supply an interval, an exponential base or fixed levels.
     #[arg(short = 'i', long)]
     interval: Option<f64>,
     /// Offset for interval levels.
     #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
     offset: f64,
-    /// Fixed elevation levels, comma-separated. Can be combined with an interval.
-    #[arg(long, value_delimiter = ',', allow_negative_numbers = true)]
+    /// Exponential levels base^k for integers k >= 0 (1, base, base^2, ...). The base must be
+    /// greater than 1.
+    #[arg(short = 'e', long, conflicts_with_all = ["interval", "offset"])]
+    exp_base: Option<f64>,
+    /// Fixed elevation levels, comma-separated. Can be combined with an interval or an
+    /// exponential base. A first `min` and a last `max` stand for the raster's range.
+    #[arg(long, value_delimiter = ',', allow_negative_numbers = true, value_parser = parse_contour_level)]
     levels: Vec<f64>,
-    /// Elevation field name.
-    #[arg(short = 'a', long = "field", default_value = "ELEV")]
+    /// Write polygons between consecutive levels instead of lines.
+    #[arg(short = 'p', long)]
+    polygons: bool,
+    /// Elevation field name of lines.
+    #[arg(short = 'a', long = "field", default_value = "ELEV", conflicts_with = "polygons")]
     field: String,
-    /// Include elevation in each vertex's Z coordinate.
+    /// Lower-level field name of polygons.
+    #[arg(long = "min-field", visible_alias = "amin", default_value = "ELEV_MIN", requires = "polygons")]
+    min_field: String,
+    /// Upper-level field name of polygons.
+    #[arg(long = "max-field", visible_alias = "amax", default_value = "ELEV_MAX", requires = "polygons")]
+    max_field: String,
+    /// Include elevation in each vertex's Z coordinate (the upper level of a polygon).
     #[arg(long = "3d")]
     with_z: bool,
     /// Override the input nodata value.
@@ -678,14 +692,27 @@ pub struct ContourArgs {
     ignore_nodata: bool,
 }
 
+/// A fixed contour level: a number, or `min`/`max` for the raster's range.
+fn parse_contour_level(text: &str) -> std::result::Result<f64, String> {
+    match text.trim() {
+        t if t.eq_ignore_ascii_case("min") => Ok(f64::MIN),
+        t if t.eq_ignore_ascii_case("max") => Ok(f64::MAX),
+        t => t.parse().map_err(|_| format!("invalid contour level '{t}'")),
+    }
+}
+
 pub fn contour(a: ContourArgs) -> Result<()> {
     let ds = super::quiet(|| terrio::open_raster(&a.input))?;
     let options = terrio::ops::contour::ContourOptions {
         band: a.band,
         interval: a.interval,
         offset: a.offset,
+        exp_base: a.exp_base,
         levels: a.levels,
         field_name: a.field,
+        polygons: a.polygons,
+        min_field_name: a.min_field,
+        max_field_name: a.max_field,
         with_z: a.with_z,
         nodata: a.nodata,
         ignore_nodata: a.ignore_nodata,
