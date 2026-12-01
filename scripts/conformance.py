@@ -846,7 +846,10 @@ def suite_raster_manage(ctx):
         suite.cases.append(Case("raster management", "EHdr external overview round trips", TOLERANCE if code == 0 else DIFFERS,
                                 "Exact dimensions, data types, nodata, validity and integer samples; Float32 absolute tolerance 4e-6"
                                 if code == 0 else tail(out or err)))
-        code, out, err = run(["cargo", "test", "--release", "-p", "terrio", "--test", "external_overviews", "--", "--ignored"])
+        code, out, err = run([
+            "cargo", "test", "--release", "-p", "terrio", "--test", "external_overviews",
+            "gdal_parity_for_external_overviews_across_formats", "--", "--ignored", "--exact",
+        ])
         suite.cases.append(Case("raster management", "Non-GeoTIFF external overviews across formats", TOLERANCE if code == 0 else DIFFERS,
                                 "Exact dimensions, band counts, masks and integer samples across VRT, PNG, JPEG, JP2, Imagine and ENVI; Float32 absolute tolerance 1e-4"
                                 if code == 0 else tail(out or err)))

@@ -446,8 +446,8 @@ pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(us
         gtiff_update::writable_local_file(&target.to_string_lossy())?;
     }
     // Over an extent, the sidecar keeps its other pixels from the raster's overviews, which are
-    // its internal ones when a GeoTIFF has them. Non-GeoTIFF sources do not yet attach their
-    // `.ovr` sidecar on open, so partial external refresh is currently limited to GeoTIFF sources.
+    // its internal ones when a GeoTIFF has them. Partial external refresh is currently limited to
+    // GeoTIFF sources (its `attach_managed_ovr` path under `EMPTY_DIR` is GeoTIFF-only).
     if options.external && !options.bbox.is_empty() {
         if src.driver() != RasterDriver::GTiff {
             return Err(Error::Unsupported(format!(

@@ -549,6 +549,15 @@ fn read_geo_tags_impl<const ENGINE: bool, R: Read + Seek>(
                 Some("offset") => band.offset = item.text.trim().parse().ok(),
                 Some("unittype") => band.unit = Some(crate::drivers::gtiff_write::xml_unescape(&item.text)),
                 Some("description") => band.description = Some(crate::drivers::gtiff_write::xml_unescape(&item.text)),
+                Some("rat") => {
+                    if let Some(el) = item.child("GDALRasterAttributeTable") {
+                        match crate::rat::parse_rat_xml(el) {
+                            Ok(Some(rat)) => band.rat = Some(rat),
+                            Ok(None) => {}
+                            Err(err) => crate::warnings::warn(err.to_string()),
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -744,10 +753,29 @@ impl GeoTags {
         };
         self.nodata = self.nodata.or(pam.dataset_nodata);
         self.band_nodata = pam.band_nodata;
-        // The sidecar's color interpretations override the file's, as GDAL reads them.
+        // The sidecar's color table, color interpretations, categories and RAT override the file's,
+        // as GDAL reads them.
+        for (band, table) in pam.band_color_table {
+            if band == 1 {
+                self.color_table = table;
+                if let Some(properties) = self.band_properties.first_mut() {
+                    properties.color_interp = Some("Palette".into());
+                }
+            }
+        }
         for (band, color) in pam.band_color_interp {
             if let Some(properties) = band.checked_sub(1).and_then(|i| self.band_properties.get_mut(i)) {
                 properties.color_interp = Some(color);
+            }
+        }
+        for (band, categories) in pam.band_categories {
+            if let Some(properties) = band.checked_sub(1).and_then(|i| self.band_properties.get_mut(i)) {
+                properties.categories = categories;
+            }
+        }
+        for (band, rat) in pam.band_rat {
+            if let Some(properties) = band.checked_sub(1).and_then(|i| self.band_properties.get_mut(i)) {
+                properties.rat = Some(rat);
             }
         }
         if let Some(crs) = pam.crs {

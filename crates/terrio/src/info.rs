@@ -82,6 +82,17 @@ pub struct Subdataset {
     pub description: String,
 }
 
+/// A band's color table summary, matching `gdalinfo -json`'s `colorTable`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ColorTableInfo {
+    /// Palette interpretation (`"RGB"`).
+    pub palette: String,
+    /// Number of entries in `entries`.
+    pub count: usize,
+    /// `[red, green, blue, alpha]` entries from index 0.
+    pub entries: Vec<[u8; 4]>,
+}
+
 /// One band's summary.
 #[derive(Debug, Clone, Serialize)]
 pub struct BandInfo {
@@ -103,6 +114,33 @@ pub struct BandInfo {
     /// The band's metadata items (GDAL's default domain), for drivers that give them (GRIB).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub metadata: Vec<(String, String)>,
+    /// The band's color table, matching `gdalinfo -json`'s `colorTable`.
+    #[serde(rename = "colorTable", skip_serializing_if = "Option::is_none")]
+    pub color_table: Option<ColorTableInfo>,
+    /// Category names of a classified band, matching `gdalinfo -json`'s `categories`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    /// The band's raster attribute table, matching `gdalinfo -json`'s `rat`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rat: Option<crate::RasterAttributeTable>,
+}
+
+fn color_table_info(table: &[[u8; 4]], nodata: Option<f64>, driver: crate::formats::RasterDriver) -> Option<ColorTableInfo> {
+    if table.is_empty() {
+        return None;
+    }
+    let mut entries = table.to_vec();
+    if matches!(driver, crate::formats::RasterDriver::GTiff | crate::formats::RasterDriver::Cog)
+        && entries.iter().all(|c| c[3] == 255)
+        && let Some(nd) = nodata
+        && nd.is_finite()
+        && nd >= 0.0
+        && nd.fract() == 0.0
+        && let Some(entry) = entries.get_mut(nd as usize)
+    {
+        entry[3] = 0;
+    }
+    Some(ColorTableInfo { palette: "RGB".into(), count: entries.len(), entries })
 }
 
 fn serialize_nodata<S: serde::Serializer>(v: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
@@ -261,14 +299,18 @@ fn raster_info_at(ds: &RasterDataset, options: &InfoOptions, path: Option<&str>,
                 })
                 .flatten();
             let md = ds.band_metadata.get(b);
+            let nodata = ds.band_nodata(b * part + 1);
             BandInfo {
                 band: b + 1,
                 data_type: ds.data_type_name(),
-                nodata: ds.band_nodata(b * part + 1),
+                nodata,
                 statistics,
                 histogram,
                 description: md.and_then(|m| m.description.clone()),
                 metadata: md.map(|m| m.items.clone()).unwrap_or_default(),
+                color_table: if b == 0 { color_table_info(&ds.color_table, nodata, ds.driver) } else { None },
+                categories: md.map(|m| m.categories.clone()).unwrap_or_default(),
+                rat: md.and_then(|m| m.rat.clone()).filter(|rat| !rat.is_empty()),
             }
         })
         .collect();
@@ -388,14 +430,18 @@ fn lazy_raster_info_at(r: &mut LazyRaster, options: &InfoOptions, path: Option<&
     let bands = (0..r.band_count() / part)
         .map(|b| {
             let md = r.band_metadata().get(b);
+            let nodata = r.band_nodata(b * part + 1);
             BandInfo {
                 band: b + 1,
                 data_type: data_type.clone(),
-                nodata: r.band_nodata(b * part + 1),
+                nodata,
                 statistics: None,
                 histogram: None,
                 description: md.and_then(|m| m.description.clone()),
                 metadata: md.map(|m| m.items.clone()).unwrap_or_default(),
+                color_table: if b == 0 { color_table_info(r.color_table(), nodata, r.driver()) } else { None },
+                categories: md.map(|m| m.categories.clone()).unwrap_or_default(),
+                rat: md.and_then(|m| m.rat.clone()).filter(|rat| !rat.is_empty()),
             }
         })
         .collect();
@@ -471,6 +517,7 @@ pub fn info_path(path: &str, options: &InfoOptions) -> crate::Result<Info> {
         let mut r = r?;
         // Refused as an open refuses it, before statistics decode it (see `crate::declared`).
         crate::declared::check_lazy(&r)?;
+        r.find_sidecar_ovr(path)?;
         return Ok(Info::Raster(Box::new(lazy_raster_info_at(&mut r, options, Some(path))?)));
     }
     #[cfg(feature = "pointcloud")]
@@ -508,7 +555,11 @@ pub fn info_path(path: &str, options: &InfoOptions) -> crate::Result<Info> {
     }
     #[cfg_attr(not(feature = "sqlite"), allow(unused_mut))]
     let mut summary = match crate::open(path)? {
-        Dataset::Raster(r) => Info::Raster(Box::new(raster_info_at(&r, options, Some(path), None))),
+        Dataset::Raster(r) => {
+            let mut lazy = LazyRaster::from(r);
+            lazy.find_sidecar_ovr(path)?;
+            Info::Raster(Box::new(lazy_raster_info_at(&mut lazy, options, Some(path))?))
+        }
         Dataset::Vector(v) => Info::Vector(vector_info(&v)),
     };
     // A GeoPackage's raster tables: all of them besides vector layers, or besides the first.
@@ -830,6 +881,15 @@ impl Info {
                     }
                     if let Some(h) = &b.histogram {
                         s.push_str(&h.to_text());
+                    }
+                    if let Some(ct) = &b.color_table {
+                        let _ = writeln!(s, "  Color Table ({} with {} entries)", ct.palette, ct.count);
+                    }
+                    if !b.categories.is_empty() {
+                        let _ = writeln!(s, "  Categories: {}", b.categories.join(", "));
+                    }
+                    if let Some(rat) = &b.rat {
+                        let _ = writeln!(s, "  RAT: {} ({} columns, {} rows)", rat.table_type.as_str(), rat.columns.len(), rat.rows.len());
                     }
                 }
             }

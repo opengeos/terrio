@@ -268,14 +268,7 @@ pub(crate) fn open_raw(path: &str) -> Option<Result<common::RawRaster>> {
 /// reads the file so.
 pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     if let Some(result) = open_raw(path) {
-        return Some(result.and_then(|mut raw| {
-            if raw.header.driver == RasterDriver::EHdr
-                && let crate::vfs::Location::Local(p) = crate::vfs::Location::parse(path)
-            {
-                raw.attach_ovr(&p)?;
-            }
-            Ok(raw.into_lazy())
-        }));
+        return Some(result.map(common::RawRaster::into_lazy));
     }
     #[cfg(feature = "zarr")]
     if let Some(result) = zarr::open_lazy(path) {
@@ -407,25 +400,33 @@ pub(crate) fn write(
     let compression = options.compression.as_deref();
     let co = |key: &str| options.creation_options.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
     let georeferenced = common::georeferenced(&options.creation_options);
+    let pam_color_table = if r.bands == 1 { options.color_table.as_slice() } else { &[] };
     Some(match driver {
         RasterDriver::ENVI => envi::write(r, nodata, p),
         RasterDriver::EHdr => ehdr::write(r, nodata, p),
         RasterDriver::AAIGrid => aaigrid::write(r, nodata, p),
-        RasterDriver::ERS => ers::write(r, nodata, p),
-        RasterDriver::GSBG => gsbg::write(r, nodata, p),
+        RasterDriver::ERS => ers::write(r, nodata, p, &options.band_metadata, pam_color_table),
+        RasterDriver::GSBG => gsbg::write(r, nodata, p, &options.band_metadata, pam_color_table),
         RasterDriver::SRTMHGT => hgt::write(r, nodata, p),
         RasterDriver::SAGA => saga::write(r, nodata, p),
-        RasterDriver::XYZ => xyz::write(r, p),
-        RasterDriver::RST => rst::write(r, nodata, p),
-        RasterDriver::PNG => png::write(r, nodata, p, co("ZLEVEL"), georeferenced),
-        RasterDriver::JPEG => png::write_jpeg(r, p, co("QUALITY"), georeferenced),
-        RasterDriver::WEBP => webp::write(r, nodata, p, &options.creation_options),
+        RasterDriver::XYZ => xyz::write(r, p, &options.band_metadata, pam_color_table),
+        RasterDriver::RST => rst::write(r, nodata, p, &options.band_metadata, pam_color_table),
+        RasterDriver::PNG => png::write(r, nodata, p, co("ZLEVEL"), georeferenced, &options.band_metadata, pam_color_table),
+        RasterDriver::JPEG => png::write_jpeg(r, p, co("QUALITY"), georeferenced, &options.band_metadata),
+        RasterDriver::WEBP => webp::write(r, nodata, p, &options.creation_options, &options.band_metadata),
         #[cfg(feature = "grib")]
         RasterDriver::GRIB => grib::write::write(r, nodata, p, options),
         #[cfg(feature = "jp2")]
-        RasterDriver::JP2 => {
-            jp2::write(r, nodata, p, georeferenced, options.geo_transform, &options.band_metadata, &options.creation_options)
-        }
+        RasterDriver::JP2 => jp2::write(
+            r,
+            nodata,
+            p,
+            georeferenced,
+            options.geo_transform,
+            &options.band_metadata,
+            pam_color_table,
+            &options.creation_options,
+        ),
         #[cfg(feature = "zarr")]
         RasterDriver::Zarr => zarr::write_with(r, nodata, p, compression, &options.creation_options, &options.band_metadata),
         #[cfg(feature = "netcdf-hdf5")]
@@ -468,7 +469,9 @@ pub(crate) fn write(
         // Formats without a CRS of their own: GDAL's sidecar holds it.
         RasterDriver::PCRaster | RasterDriver::GRASSASCIIGrid => {
             let format = driver.to_wb().ok_or_else(|| crate::Error::Unsupported(format!("the {} driver cannot write", driver.name())));
-            format.and_then(|format| r.write(path, format).map_err(Into::into)).and_then(|()| common::write_pam(p, &r.crs))
+            format
+                .and_then(|format| r.write(path, format).map_err(Into::into))
+                .and_then(|()| common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &options.band_metadata, pam_color_table))
         }
         _ => return None,
     })
