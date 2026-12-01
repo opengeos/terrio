@@ -1338,14 +1338,15 @@ fn external_named_reference_takes_precedence_over_local_node_and_missing_recover
     let l_missing_node = LazyRaster::open(p_missing_aux.to_str().unwrap()).unwrap();
     assert!(l_missing_node.overviews().is_empty());
 
-    // 4. When `old.aux` has a valid HFA header/root but a corrupt child pointer past EOF,
-    // traversal degrades to `MissingNode` instead of aborting `LazyRaster::open` of the base file.
+    // 4. When `old.aux` has a valid HFA header/root (root at byte 100) and `Layer_1` (first
+    // allocation at byte 256) has a corrupt child pointer past EOF (field at offset +12 = byte
+    // 268), traversal degrades to `MissingNode` instead of aborting `LazyRaster::open`.
     let mut corrupt_ptr_aux = HfaBuilder::new();
     let l_empty2 = corrupt_ptr_aux.add_empty_layer_node("Layer_1");
-    corrupt_ptr_aux.finish_layer(l_empty2, true);
+    let layer_off = corrupt_ptr_aux.finish_layer(l_empty2, true) as usize;
+    assert_eq!(layer_off, 256);
     let mut bytes = corrupt_ptr_aux.finish();
-    // Root node begins at byte 20 (`Eimg_Layer` child pointer is at offset 20 + 8 = 28).
-    bytes[28..32].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
+    bytes[layer_off + 12..layer_off + 16].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
     std::fs::write(&p_old_aux, &bytes).unwrap();
     let mut l_corrupt_node = LazyRaster::open(p_missing_aux.to_str().unwrap()).unwrap();
     assert!(l_corrupt_node.overviews().is_empty());
