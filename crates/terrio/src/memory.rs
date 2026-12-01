@@ -1041,7 +1041,16 @@ pub(crate) mod codec {
                 )?;
                 // The nodata value goes to a `.aux.xml` sidecar, the two files zipped as the file
                 // drivers' output is.
-                let Some(xml) = crate::drivers::common::pam_xml(None, ds.nodata(), ds.raster.bands) else { return Ok(jp2) };
+                let pam_color_table = if ds.raster.bands == 1 { inherited.color_table.as_slice() } else { &[] };
+                let Some(xml) = crate::drivers::common::pam_xml_with_bands(
+                    None,
+                    ds.nodata(),
+                    ds.raster.bands,
+                    &inherited.band_metadata,
+                    pam_color_table,
+                ) else {
+                    return Ok(jp2);
+                };
                 let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
                 let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
                 zip.start_file(format!("{table}.jp2"), opts)?;

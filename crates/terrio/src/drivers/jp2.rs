@@ -1540,6 +1540,7 @@ fn channel_definitions(bands: usize, metadata: &[crate::BandMetadata]) -> Result
 
 /// Writes a JP2 with a GeoJP2 box (see [`to_bytes`]); nodata goes to a `.aux.xml`
 /// sidecar.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write(
     r: &Raster,
     nodata: Option<f64>,
@@ -1547,10 +1548,11 @@ pub(crate) fn write(
     georeferenced: bool,
     geo_transform: Option<[f64; 6]>,
     band_metadata: &[crate::BandMetadata],
+    color_table: &[[u8; 4]],
     creation_options: &[(String, String)],
 ) -> Result<()> {
     common::write_replacing(path, to_bytes(r, georeferenced, geo_transform, band_metadata, creation_options)?)?;
-    common::write_pam_with(path, None, nodata, r.bands)
+    common::write_pam_with_bands(path, None, nodata, r.bands, band_metadata, color_table)
 }
 
 /// Encodes a raster as a JP2 file with a GeoJP2 box, unless it has neither a
@@ -1836,7 +1838,7 @@ mod tests {
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("t.jp2");
-        write(&r, Some(-1500.0), &p, true, None, &[], &[]).unwrap();
+        write(&r, Some(-1500.0), &p, true, None, &[], &[], &[]).unwrap();
         let ds = read(&p).unwrap();
         assert_eq!(ds.raster.data_i16().unwrap(), &data[..]);
         assert_eq!(ds.crs().epsg, Some(32611));
@@ -1858,7 +1860,7 @@ mod tests {
             let gt = [500000.0, 10.0, 0.0, 4100000.0, 0.0, -10.0];
             let r = common::make_raster(w, h, bands, data, gt, CrsInfo::from_epsg(32611), None).unwrap();
             let src = path(&format!("{name}.jp2"));
-            write(&r, Some(0.0), Path::new(&src), true, None, &[], &[]).unwrap();
+            write(&r, Some(0.0), Path::new(&src), true, None, &[], &[], &[]).unwrap();
             let Dataset::Raster(whole) = crate::open(&src).unwrap() else { panic!("not a raster") };
             for driver in [D::Cog, D::GTiff] {
                 let options = RasterWriteOptions { driver: Some(driver), compression: Some("DEFLATE".into()), ..Default::default() };
