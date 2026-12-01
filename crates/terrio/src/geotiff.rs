@@ -1442,19 +1442,43 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     place: &mut impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<usize> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let threads = crate::par::threads();
-    let Some(_running) = crate::par::count_scoped_workers() else { return Ok(0) };
-    let (want, minimum, worker_limit) = match crate::par::explicit_thread_limit() {
-        Some(cap) => {
-            if cap == 1 || chunks.len() < 2 || codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool) {
+    let scoped = crate::par::scoped_thread_limit();
+    if scoped == Some(1) {
+        return Ok(0);
+    }
+    let threads = crate::par::pool_threads();
+    if chunks.len() < 2 {
+        return Ok(0);
+    }
+    let explicit = crate::par::explicit_thread_limit();
+    let (want, minimum, worker_limit) = match (explicit, scoped) {
+        (None, None) => (threads, 2, decode_worker_limit(threads)),
+        (explicit, scoped) => {
+            let cap = match (explicit, scoped) {
+                (Some(g), Some(s)) => g.min(s),
+                (Some(g), None) => g,
+                (None, Some(s)) => s,
+                (None, None) => unreachable!(),
+            };
+            if cap <= 1 || codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool) {
                 return Ok(0);
             }
-            // Placement overlaps decoding. Count the caller and keep the scoped workers inside
-            // the fork gate so no child inherits a reservation without its decoder threads.
-            (cap - 1, 1, cap - 1)
+            let worker_limit = explicit.map_or_else(|| decode_worker_limit(threads), |g| g - 1);
+            let want = (cap - 1).min(worker_limit);
+            if want == 0 {
+                return Ok(0);
+            }
+            (want, 1, worker_limit)
         }
-        None => (threads, 2, decode_worker_limit(threads)),
     };
+    // Skip fork-gate traffic when the shared budget is already full (for example, concurrent
+    // multi-threaded reads): no workers are spawned on this fast fallback path.
+    if DECODE_WORKERS.load(Ordering::Relaxed) + minimum > worker_limit {
+        return Ok(0);
+    }
+    // Placement overlaps decoding. Count the caller and keep the scoped workers inside
+    // the fork gate so no child inherits a reservation without its decoder threads.
+    let Some(_running) = crate::par::count_scoped_workers() else { return Ok(0) };
     // A read that cannot reserve workers stays serial for its entire window. Waiting for space
     // would increase latency for a small read concurrent with a larger one.
     let Some(reserved) = DecodeWorkers::reserve_from(&DECODE_WORKERS, chunks.len().min(want), worker_limit, minimum) else { return Ok(0) };
@@ -1579,25 +1603,36 @@ pub(crate) fn decode_worker_limit(threads: usize) -> usize {
 /// read can start (reads starting at once may take them first).
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn decode_workers_free() -> usize {
-    let threads = crate::par::threads();
+    let scoped = crate::par::scoped_thread_limit();
+    if scoped == Some(1) {
+        return 0;
+    }
+    let threads = crate::par::pool_threads();
     let limit = crate::par::explicit_thread_limit().map_or_else(|| decode_worker_limit(threads), |cap| cap - 1);
-    limit.saturating_sub(DECODE_WORKERS.load(std::sync::atomic::Ordering::Relaxed))
+    let free = limit.saturating_sub(DECODE_WORKERS.load(std::sync::atomic::Ordering::Relaxed));
+    match scoped {
+        Some(cap) => free.min(cap.saturating_sub(1)),
+        None => free,
+    }
 }
 
-/// Reserve copy threads from the same explicit budget as decoding. The calling thread keeps
-/// one slot; a read without an explicit cap retains the usual separate copy workers.
+/// Reserve copy threads from the same explicit or scoped budget as decoding. The calling thread
+/// keeps one slot; a read without an explicit or scoped cap retains the usual separate copy workers.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn reserve_copy_workers(groups: usize) -> Option<impl Drop> {
-    match crate::par::explicit_thread_limit() {
-        Some(cap) => DecodeWorkers::reserve_from(&DECODE_WORKERS, groups, cap - 1, groups),
-        None => Some(DecodeWorkers(0, &DECODE_WORKERS)),
+    match (crate::par::explicit_thread_limit(), crate::par::scoped_thread_limit()) {
+        (Some(cap), _) => DecodeWorkers::reserve_from(&DECODE_WORKERS, groups, cap - 1, groups),
+        (None, Some(_)) => DecodeWorkers::reserve_from(&DECODE_WORKERS, groups, decode_worker_limit(crate::par::pool_threads()), groups),
+        (None, None) => Some(DecodeWorkers(0, &DECODE_WORKERS)),
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl Drop for DecodeWorkers<'_> {
     fn drop(&mut self) {
-        self.1.fetch_sub(self.0, std::sync::atomic::Ordering::AcqRel);
+        if self.0 != 0 {
+            self.1.fetch_sub(self.0, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 }
 
@@ -3028,6 +3063,55 @@ mod tests {
     #[test]
     fn two_thread_limit_decodes_a_full_band_with_one_worker_and_one_caller() {
         crate::par::alone(30, || check_full_band_under_thread_limit(2));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn scoped_thread_limit_bounds_geotiff_reads_without_capping_process_pool() {
+        crate::par::alone(30, || {
+            use std::sync::atomic::Ordering::Relaxed;
+            use wbraster::raster::RasterData;
+
+            crate::set_max_threads(4).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("scoped_strips.tif");
+            let (cols, rows) = (256u32, 128u32);
+            let expected: Vec<u8> = (0..cols * rows).map(|i| (i % 251) as u8).collect();
+            let mut encoder = tiff::encoder::TiffEncoder::new(std::fs::File::create(&path).unwrap()).unwrap();
+            let mut image = encoder.new_image::<tiff::encoder::colortype::Gray8>(cols, rows).unwrap();
+            image.rows_per_strip(8).unwrap();
+            image.write_data(&expected).unwrap();
+            let path = path.to_str().unwrap();
+
+            // Scoped limit 1: zero decode workers spawned.
+            PEAK_WORKERS.store(0, Relaxed);
+            crate::with_thread_limit(1, || {
+                let raster = crate::open_raster(path).unwrap();
+                assert!(matches!(raster.raster.data, RasterData::U8(samples) if samples == expected));
+                let mut reader = crate::open_raster_lazy(path).unwrap();
+                let win = reader.read_window(crate::Window::full(cols as usize, rows as usize), &Default::default()).unwrap();
+                assert!(matches!(win.raster.data, RasterData::U8(samples) if samples == expected));
+            });
+            assert_eq!(PEAK_WORKERS.load(Relaxed), 0);
+            assert_eq!(LIVE_WORKERS.load(Relaxed), 0);
+
+            // Scoped limit 2: at most 1 decode worker (+ calling thread = 2).
+            PEAK_WORKERS.store(0, Relaxed);
+            crate::with_thread_limit(2, || {
+                let raster = crate::open_raster(path).unwrap();
+                assert!(matches!(raster.raster.data, RasterData::U8(samples) if samples == expected));
+                let mut reader = crate::open_raster_lazy(path).unwrap();
+                let win = reader.read_window(crate::Window::full(cols as usize, rows as usize), &Default::default()).unwrap();
+                assert!(matches!(win.raster.data, RasterData::U8(samples) if samples == expected));
+            });
+            assert_eq!(PEAK_WORKERS.load(Relaxed), 1);
+            assert_eq!(LIVE_WORKERS.load(Relaxed), 0);
+
+            // Outside the scope, the process-wide pool of 4 threads (3 workers) is intact.
+            assert_eq!(crate::par::threads(), 4);
+            assert_eq!(decode_workers_free(), 3);
+            true
+        });
     }
 
     /// Decode workers open their decoders under the options the calling thread set for itself

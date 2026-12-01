@@ -22,6 +22,9 @@ struct Cli {
     /// Print the versioned command catalog as JSON, without opening datasets.
     #[arg(id = "json_usage", long = "json-usage", global = true, hide = true)]
     _json_usage: bool,
+    /// Maximum number of native worker threads for this command.
+    #[arg(long = "threads", global = true, value_name = "N")]
+    threads: Option<usize>,
     #[command(subcommand)]
     command: Command,
 }
@@ -506,7 +509,21 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>) -> i32
     if std::env::var_os("TERRIO_MCP_TOOL").is_some() {
         terrio::crs::confine_grid_search_paths();
     }
-    let result = match cli.command {
+    let threads = cli.threads;
+    if let Some(n) = threads {
+        if n == 0 {
+            eprintln!("terrio: invalid argument: --threads must be at least 1");
+            return 2;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let Err(err) = terrio::set_max_threads(n)
+            && !err.to_string().contains("already")
+        {
+            eprintln!("terrio: {err}");
+            return 2;
+        }
+    }
+    let run_command = || match cli.command {
         Command::Info(a) => cmd::info::run(a),
         Command::RpftocCreate(a) => cmd::rpftoc::run(&a),
         Command::GpkgRepack(a) => cmd::gpkg::repack(a),
@@ -609,9 +626,13 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>) -> i32
         Command::Lineref(a) => cmd::lineref::run(a),
         Command::Filter(a) => cmd::filter::run(a),
         Command::Vsi(a) => cmd::vsi::run(a),
-        Command::Mcp => serve_mcp(terrio),
-        Command::Ui(a) => serve_ui(a, terrio),
+        Command::Mcp => serve_mcp(terrio, threads),
+        Command::Ui(a) => serve_ui(a, terrio, threads),
         Command::View(a) => ui::view(a),
+    };
+    let result = match threads {
+        Some(n) => terrio::with_thread_limit(n, run_command),
+        None => run_command(),
     };
     for w in terrio::warnings::take() {
         eprintln!("terrio: warning: {w}");
@@ -637,20 +658,28 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>) -> i32
 }
 
 /// `terrio mcp`, running its tools with `terrio`, or this executable.
-fn serve_mcp(terrio: Option<Vec<OsString>>) -> terrio::Result<()> {
-    let terrio = match terrio {
+fn serve_mcp(terrio: Option<Vec<OsString>>, threads: Option<usize>) -> terrio::Result<()> {
+    let mut terrio = match terrio {
         Some(t) => t,
         None => mcp::this_binary()?,
     };
+    if let Some(n) = threads {
+        terrio.push(OsString::from("--threads"));
+        terrio.push(OsString::from(n.to_string()));
+    }
     Ok(mcp::serve(terrio)?)
 }
 
 /// `terrio ui`, running its commands with `terrio`, or this executable.
-fn serve_ui(args: ui::Args, terrio: Option<Vec<OsString>>) -> terrio::Result<()> {
-    let terrio = match terrio {
+fn serve_ui(args: ui::Args, terrio: Option<Vec<OsString>>, threads: Option<usize>) -> terrio::Result<()> {
+    let mut terrio = match terrio {
         Some(t) => t,
         None => mcp::this_binary()?,
     };
+    if let Some(n) = threads {
+        terrio.push(OsString::from("--threads"));
+        terrio.push(OsString::from(n.to_string()));
+    }
     Ok(ui::serve(args, terrio)?)
 }
 
@@ -709,5 +738,31 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn global_threads_flag_parses_and_rejects_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("in.tif");
+        let dst1 = dir.path().join("out1.tif");
+        let dst2 = dir.path().join("out2.tif");
+        let data = terrio::raster::RasterData::U8((0..64 * 64).map(|i| (i % 251) as u8).collect());
+        let cfg = terrio::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: terrio::DataType::U8, ..Default::default() };
+        let raster = terrio::Raster::from_data_native(cfg, data).unwrap();
+        let ds = terrio::RasterDataset::new(raster, false);
+        terrio::write_raster_dataset(&ds, src.to_str().unwrap(), &Default::default()).unwrap();
+
+        let code1 =
+            super::run(vec!["terrio".into(), "--threads".into(), "2".into(), "translate".into(), src.clone().into(), dst1.clone().into()]);
+        assert_eq!(code1, 0);
+        assert!(dst1.exists());
+
+        let code2 =
+            super::run(vec!["terrio".into(), "translate".into(), "--threads".into(), "1".into(), src.clone().into(), dst2.clone().into()]);
+        assert_eq!(code2, 0);
+        assert!(dst2.exists());
+
+        let bad = super::run(vec!["terrio".into(), "--threads".into(), "0".into(), "info".into(), src.into()]);
+        assert_eq!(bad, 2);
     }
 }

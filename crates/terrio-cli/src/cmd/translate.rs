@@ -14,7 +14,7 @@ use terrio::ops::{Resampling, parse_data_type};
 fn flag_arity(s: &str) -> Option<usize> {
     match s {
         "-b" | "--band" | "--ot" | "--projwin-srs" | "-r" | "--resampling" | "--overview" | "--ovr" | "--exponent" | "--a-nodata"
-        | "--a-srs" | "-f" | "--format" | "--of" | "--compress" | "--tile-size" | "--co" => Some(1),
+        | "--a-srs" | "-f" | "--format" | "--of" | "--compress" | "--tile-size" | "--co" | "--threads" => Some(1),
         "--outsize" | "--tr" => Some(2),
         "--srcwin" | "--projwin" | "--a-ullr" => Some(4),
         "--bigtiff" | "--json-usage" | "-h" | "--help" | "-V" | "--version" => Some(0),
@@ -27,8 +27,22 @@ fn flag_arity(s: &str) -> Option<usize> {
 /// consumed by clap as scale numbers.
 pub fn rewrite_args(args: Vec<OsString>) -> Vec<OsString> {
     // Leading UTF-8 command words retain their original argument indices.
-    let words: Vec<(usize, &str)> =
-        args.iter().enumerate().skip(1).filter_map(|(idx, a)| a.to_str().filter(|&s| s != "--json-usage").map(|s| (idx, s))).collect();
+    let mut words = Vec::new();
+    let mut idx = 1;
+    while idx < args.len() {
+        if let Some(s) = args[idx].to_str() {
+            if s == "--json-usage" || s.starts_with("--threads=") {
+                idx += 1;
+                continue;
+            }
+            if s == "--threads" {
+                idx += 2;
+                continue;
+            }
+            words.push((idx, s));
+        }
+        idx += 1;
+    }
     let sub_idx = match words.as_slice() {
         [(idx, "translate"), ..] | [(_, "raster"), (idx, "translate"), ..] => *idx,
         _ => return args,

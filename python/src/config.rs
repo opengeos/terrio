@@ -28,6 +28,11 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(set_block_cache_max, m)?)?;
     m.add_function(wrap_pyfunction!(clear_block_cache, m)?)?;
     m.add_function(wrap_pyfunction!(config_options, m)?)?;
+    m.add_function(wrap_pyfunction!(set_max_threads, m)?)?;
+    m.add_function(wrap_pyfunction!(max_threads, m)?)?;
+    m.add_function(wrap_pyfunction!(_enter_thread_limit, m)?)?;
+    m.add_function(wrap_pyfunction!(_exit_thread_limit, m)?)?;
+    m.add_function(wrap_pyfunction!(_scoped_thread_limit, m)?)?;
     Ok(())
 }
 
@@ -255,4 +260,73 @@ fn set_block_cache_max(nbytes: i64) -> PyResult<()> {
 #[pyfunction]
 fn clear_block_cache() {
     terrio::block_cache::clear();
+}
+
+fn parse_positive_threads(value: &Bound<'_, PyAny>) -> PyResult<usize> {
+    if value.is_instance_of::<pyo3::types::PyBool>() {
+        return Err(crate::invalid(format!("threads must be a positive integer, not {value}")));
+    }
+    let threads: i64 = value.extract()?;
+    usize::try_from(threads)
+        .ok()
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| crate::invalid(format!("threads must be a positive integer, not {threads}")))
+}
+
+/// Sets the process-wide native worker thread budget before terrio's pool starts.
+///
+/// Must be called at most once, before any parallel terrio operation initializes the thread pool.
+/// Overrides `RAYON_NUM_THREADS`, and forked child processes inherit the limit. Raises
+/// `InvalidArgumentError` when `threads` is not positive, exceeds the supported limit, was
+/// already set, or the pool has already started.
+#[pyfunction]
+#[pyo3(signature = (threads))]
+fn set_max_threads(threads: &Bound<'_, PyAny>) -> PyResult<()> {
+    let threads = parse_positive_threads(threads)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        terrio::set_max_threads(threads).py()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = threads;
+        Err(crate::to_py(terrio::Error::Unsupported("set_max_threads is not supported on WebAssembly".into())))
+    }
+}
+
+/// Returns the explicit process-wide native thread limit set by `set_max_threads`, or `None`
+/// when no explicit limit has been configured. Does not initialize the thread pool.
+#[pyfunction]
+fn max_threads() -> Option<usize> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        terrio::max_threads()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+/// Enters a per-thread scoped concurrency limit and returns an opaque token for
+/// `_exit_thread_limit`.
+#[pyfunction]
+#[pyo3(signature = (threads))]
+fn _enter_thread_limit(threads: &Bound<'_, PyAny>) -> PyResult<usize> {
+    let threads = parse_positive_threads(threads)?;
+    Ok(terrio::par::enter_thread_limit(threads))
+}
+
+/// Restores the calling thread's scoped concurrency limit from a token returned by
+/// `_enter_thread_limit`.
+#[pyfunction]
+#[pyo3(signature = (previous))]
+fn _exit_thread_limit(previous: usize) {
+    terrio::par::exit_thread_limit(previous);
+}
+
+/// Returns the active scoped concurrency limit on the calling thread, or `None`.
+#[pyfunction]
+fn _scoped_thread_limit() -> Option<usize> {
+    terrio::par::scoped_thread_limit()
 }

@@ -294,7 +294,7 @@ pub mod multidim;
 #[cfg(feature = "ndarray")]
 mod ndarray_ext;
 pub mod ops;
-mod par;
+pub mod par;
 pub mod parquet_metadata;
 mod pixel;
 #[cfg(feature = "pointcloud")]
@@ -485,8 +485,9 @@ fn grow_heap_ahead(pages_before: usize) {
 /// The version of this crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub use par::with_thread_limit;
 #[cfg(not(target_family = "wasm"))]
-pub use par::set_max_threads;
+pub use par::{max_threads, set_max_threads};
 
 /// The thread pool of WebAssembly builds with threads: see [`par::set_thread_pool`].
 #[cfg(all(threads, target_family = "wasm"))]
