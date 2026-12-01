@@ -28,7 +28,8 @@ fixtures, each compared with GDAL's output; the operations
 warp and terrain, which run on a GeoTIFF fixture and compare their output with GDAL's pixel by
 pixel; rasterize, of the FlatGeobuf fixtures, compared pixel by pixel; zonal, statistics of a
 GeoTIFF fixture per polygon, compared zone by zone; vectorize (polygonize and contour), compared feature by feature;
-vector-ops (reproject, simplify, clip and buffer of the FlatGeobuf fixtures), compared by feature id. Needs terrio's Python module (a release
+vector-ops (reproject, simplify, clip and buffer of the FlatGeobuf fixtures), compared by feature id;
+cli and cli-vector: terrio's commands against GDAL's programs, each a process, outputs compared. Needs terrio's Python module (a release
 build: `maturin develop --release` in python/), GDAL's Python bindings, pyogrio and PyArrow
 (the vector formats) and zarr-python 3 (Zarr fixtures) in one environment.
 Fixtures and results stay in --dir, out of the repository. docs/benchmarks.md describes the method.
@@ -3806,6 +3807,332 @@ PATHS["vector-ops"] = [
 
 
 # =============================================================================================
+# The command line: terrio's commands against GDAL's programs, process start included
+
+
+class Cli:
+    """terrio's commands against GDAL's programs on a GeoTIFF fixture, each run as a process.
+
+    A sample runs one command to completion, timed from the command's spawn to its exit:
+    process start, argument parsing, the read and the output written to local disk. terrio runs
+    as `python -P -m terrio`: the command `pip install terrio` installs (the interpreter, then the
+    extension module's command line), with `-P` (Python 3.11+) so that the working directory
+    cannot shadow the build installed or on `PYTHONPATH` (`--base`). GDAL runs its classic
+    programs (`gdalinfo`, `gdal_translate`, `ogr2ogr`, not `gdal raster ...`) from `gdalinfo`'s
+    directory: the interpreter's, a conda environment's, else the one on `PATH`; the first case
+    checks that `gdalinfo` is the version of the GDAL bindings. `init` is the same tool's `info`
+    of the warm-up file: a process start. Bytes are every byte the process read (`rchar` of the
+    reaped child), its own start included: Python's modules for terrio, `proj.db` for GDAL. Peak
+    memory is the command's own `ru_maxrss`, from `wait4`; a child forked from the worker
+    reports at least about 14 MB (`true` started the same way reports 13.5 MB). GDAL's program
+    writes the reference output once per case, untimed (killed after `REFERENCE_TIMEOUT`); after
+    each terrio sample the outputs are compared: `info`'s size, geotransform (within 1e-12
+    relative or 1e-8), band count and each band's type and nodata, not its CRS or metadata; a
+    raster's every pixel and overview as `GeoTiffWrite.compare`; a vector's features as
+    `GeoPackageWrite.compare`. On Linux a timed command dies with its worker (`PR_SET_PDEATHSIG`),
+    so a timed-out sample's command does not run on into the next. Reference: GDAL 3.13.3.
+    """
+
+    DIR, EXT = "geotiff", ".tif"
+    SOURCES = ["local"]
+    FIXTURES = {"u16_deflate_p2": GeoTiff.FIXTURES["u16_deflate_p2"]}  # a 4096 x 4096 uint16 COG
+    make = staticmethod(GeoTiff.make)
+    axes = staticmethod(GeoTiff.axes)
+    COMPARES_OUTPUT = True  # `check` compares the output with GDAL's: the worker hashes no values
+    CHILD_PROCESS = True  # an item returns `(output, the command's peak memory in MB)`
+    REFERENCE_TIMEOUT = 900  # seconds: the reference runs once per case, untimed, outside `run --timeout`
+    WARM = (["info", "{src}"], ["gdalinfo", "{src}"])  # terrio's arguments, GDAL's command
+    # access: (input fixture, terrio's arguments, GDAL's command, output extension). A command
+    # without `{dst}` writes its output to standard output. Both COGs compute their overviews by
+    # averaging: by default GDAL copies the source's and terrio computes them with cubic.
+    CASES = {
+        "info": ("u16_deflate_p2", ["info", "--json", "{src}"], ["gdalinfo", "-json", "{src}"], ".json"),
+        "translate_window": ("u16_deflate_p2", ["translate", "--srcwin", "1000", "1000", "2048", "2048", "{src}", "{dst}"],
+                             ["gdal_translate", "-q", "-srcwin", "1000", "1000", "2048", "2048", "{src}", "{dst}"], ".tif"),
+        "convert_cog": ("u16_deflate_p2", ["convert", "-f", "COG", "--co", "COMPRESS=DEFLATE", "--co", "OVERVIEW_RESAMPLING=AVERAGE", "{src}", "{dst}"],
+                        ["gdal_translate", "-q", "-of", "COG", "-co", "COMPRESS=DEFLATE", "-co", "OVERVIEW_RESAMPLING=AVERAGE",
+                         "-co", "OVERVIEWS=IGNORE_EXISTING", "-co", "NUM_THREADS={threads}", "{src}", "{dst}"], ".tif"),
+    }
+    ACCESS = list(CASES)
+
+    @staticmethod
+    @functools.cache
+    def gdal_bin() -> Path | None:
+        """The directory of GDAL's programs: `gdalinfo`'s beside the interpreter (a conda environment's, as the bindings'), else on `PATH`.
+
+        Returns:
+            The directory, or `None` without a `gdalinfo`.
+        """
+        import shutil
+
+        found = shutil.which("gdalinfo", path=str(Path(sys.executable).parent)) or shutil.which("gdalinfo")
+        return Path(found).parent if found else None
+
+    @staticmethod
+    def program(name: str) -> str:
+        """A GDAL program, from `gdalinfo`'s directory: all of one installation, the version `check_gdal` checks.
+
+        Args:
+            name: The program's name.
+
+        Returns:
+            Its path, or the name when there is no `gdalinfo` (`check_gdal` then fails).
+        """
+        return str(Cli.gdal_bin() / name) if Cli.gdal_bin() else name
+
+    @staticmethod
+    @functools.cache
+    def check_gdal() -> None:
+        """Checks once that `gdalinfo` is the GDAL of the bindings that write and compare the references.
+
+        Raises:
+            RuntimeError: Another version, or no `gdalinfo`.
+        """
+        from osgeo import gdal
+
+        try:
+            out = subprocess.run([Cli.program("gdalinfo"), "--version"], capture_output=True, text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise RuntimeError(f"gdalinfo --version: {exc}") from exc
+        found = (out.split() + ["", ""])[1].rstrip(",")  # `GDAL 3.13.3 "Iowa City", released ...`, `GDAL 3.8.4, released ...`
+        if found != gdal.__version__:
+            raise RuntimeError(f"{Cli.program('gdalinfo')} is {out.strip()}, the bindings GDAL {gdal.__version__}")
+
+    @staticmethod
+    def command(tool: str, args: list[str], src: str, dst: Path | None = None, worker: bool = True,
+                timeout: float | None = None) -> float:
+        """Runs a command to completion; its standard output goes to `dst` when it names no output.
+
+        In a worker on Linux, the command is killed when the worker dies (`PR_SET_PDEATHSIG`): a
+        sample that times out does not leave it running into the next. The runner, whose HTTP
+        server thread runs, starts its commands without that hook, which runs between fork and exec.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            args: terrio's arguments or GDAL's command, with `{src}`, `{dst}` and `{threads}`.
+            src: The input.
+            dst: The output, or `None` to discard the standard output.
+            worker: Whether this is a worker's command, to die with the worker.
+            timeout: Seconds before the command is killed, or `None` to wait for it.
+
+        Returns:
+            The command's peak resident memory in MB (its `ru_maxrss`).
+
+        Raises:
+            RuntimeError: The command could not start, timed out, or failed: its last line of
+                standard error.
+        """
+        argv = [a.format(src=src, dst=dst, threads=os.environ.get("GDAL_NUM_THREADS", "1")) for a in args]
+        # -P: the working directory cannot shadow the terrio installed or on PYTHONPATH (--base)
+        if tool == "terrio" and sys.version_info < (3, 11):
+            raise RuntimeError("the cli formats need Python 3.11 or later (python -P)")
+        argv = [sys.executable, "-P", "-m", "terrio", *argv] if tool == "terrio" else [Cli.program(argv[0]), *argv[1:]]
+        hook = None
+        if worker and sys.platform.startswith("linux"):
+            parent, prctl = os.getpid(), _libc().prctl  # looked up before the fork
+
+            def die_with_worker():
+                prctl(1, 9)  # PR_SET_PDEATHSIG, SIGKILL
+                if os.getppid() != parent:  # the worker died before the call
+                    os._exit(1)
+
+            hook = die_with_worker
+
+        with (open(dst, "wb") if dst and "{dst}" not in args else contextlib.nullcontext(subprocess.DEVNULL)) as out, \
+                tempfile.TemporaryFile() as err:
+            try:
+                p = subprocess.Popen(argv, stdout=out, stderr=err, preexec_fn=hook)
+            except OSError as exc:
+                raise RuntimeError(f"{argv[0]}: {exc}") from exc
+            import signal
+
+            expired, exited, gate = threading.Event(), threading.Event(), threading.Lock()
+
+            def kill():  # os.kill, not Popen.kill, whose poll could reap the command before wait4
+                with gate:  # never after the command is reaped: its pid could be another process's
+                    if exited.is_set():
+                        return
+                    expired.set()
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(p.pid, signal.SIGKILL)
+
+            timer = threading.Timer(timeout, kill) if timeout else None
+            if timer:
+                timer.start()
+            try:
+                # Wait for the exit without reaping (the pid stays the command's), close the gate,
+                # then reap: the command's own rusage, not every child's.
+                os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
+                with gate:
+                    exited.set()
+                _, status, usage = os.wait4(p.pid, 0)
+            finally:
+                if timer:
+                    timer.cancel()
+            p.returncode = os.waitstatus_to_exitcode(status)
+            if expired.is_set() and p.returncode == -signal.SIGKILL:  # killed by the timer, not finished first
+                raise RuntimeError(f"{'terrio' if tool == 'terrio' else args[0]} timeout: over {timeout:.0f} s")
+            if p.returncode:
+                err.seek(0)
+                last = (err.read().decode(errors="replace").strip().splitlines() or [""])[-1][:300]
+                raise RuntimeError(f"{'terrio' if tool == 'terrio' else args[0]} exit {p.returncode}: {last}")
+        return usage.ru_maxrss / (1024**2 if sys.platform == "darwin" else 1024)  # bytes on macOS, KiB on Linux
+
+    @classmethod
+    def meta(cls, path: Path, access: str) -> dict | None:
+        """Writes GDAL's reference output of a case, untimed, and what the samples need.
+
+        Args:
+            path: The fixture.
+            access: The command.
+
+        Returns:
+            The output directory and reference; `n`, the values compared (bands for `info`,
+            pixels of every band and overview, features); `need_bytes`, the input's size; or
+            `None` for another command's input.
+        """
+        fixture, _, gdal_args, ext = cls.CASES[access]
+        if path.stem != fixture:
+            return None
+        cls.check_gdal()
+        out = _writes_dir(path.parent)
+        ref = out / f"gdal-reference{ext}"
+        cls.command("gdal", gdal_args, str(path), ref, worker=False, timeout=cls.REFERENCE_TIMEOUT)
+        return {"out": str(out), "ref": str(ref), "n": cls.values(ref), "need_bytes": path.stat().st_size}
+
+    @staticmethod
+    def values(ref: Path) -> int:
+        """The values of GDAL's output that a comparison counts.
+
+        Args:
+            ref: GDAL's output.
+
+        Returns:
+            Its bands (`info`), pixels of every band and overview level, or features.
+        """
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        if ref.suffix == ".json":
+            return len(json.loads(ref.read_text())["bands"])
+        ds = gdal.OpenEx(str(ref))
+        if ds.RasterCount:
+            bands = [ds.GetRasterBand(b) for b in range(1, ds.RasterCount + 1)]
+            return sum(o.XSize * o.YSize for b in bands for o in [b, *(b.GetOverview(i) for i in range(b.GetOverviewCount()))])
+        return ds.GetLayer(0).GetFeatureCount()
+
+    @staticmethod
+    def compare(path: Path, ref: Path) -> dict:
+        """Compares terrio's output with GDAL's.
+
+        Args:
+            path: terrio's output.
+            ref: GDAL's output.
+
+        Returns:
+            The comparison, as `GeoTiffWrite.compare`'s.
+        """
+        if path.suffix == ".tif":
+            return GeoTiffWrite.compare(path, ref, 0)
+        if path.suffix == ".gpkg":
+            return GeoPackageWrite.compare(path, ref)
+        a, b = json.loads(path.read_text()), json.loads(ref.read_text())
+        gt, ggt = a.get("geo_transform"), b.get("geoTransform")
+        # As `GeoTiffWrite.compare`'s geotransforms: within 1e-12 relative or 1e-8
+        same_gt = gt == ggt or (gt is not None and ggt is not None and len(gt) == len(ggt)
+                                and all(math.isclose(x, y, rel_tol=1e-12, abs_tol=1e-8) for x, y in zip(gt, ggt)))
+        fields = [("size", a["size"], b["size"], a["size"] == b["size"]), ("geotransform", gt, ggt, same_gt),
+                  ("bands", len(a["bands"]), len(b["bands"]), len(a["bands"]) == len(b["bands"]))]
+        for x, y in zip(a["bands"], b["bands"]):
+            fields += [(f"band {y['band']} type", x["data_type"], y["type"], x["data_type"] == y["type"]),
+                       (f"band {y['band']} nodata", x["nodata"], y.get("noDataValue"), x["nodata"] == y.get("noDataValue"))]
+        mismatch = next((f"{what} {x} vs GDAL's {y}" for what, x, y, same in fields if not same), None)
+        return {"tol": 0, "n": len(b["bands"]), "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "mismatch": mismatch}
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
+        """How a tool runs a command on a fixture, in the shape of a read: the process is the timed item.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The command.
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            `(open, items, check, warm)`, as a format's `reader`; the item returns `(output, peak
+            memory in MB)`. `check` returns `(values beyond tolerance, n, comparison)` for
+            terrio's output and `(0, n)` for GDAL's; it deletes
+            the output.
+        """
+        _, terrio_args, gdal_args, ext = cls.CASES[access]
+        args = terrio_args if tool == "terrio" else gdal_args
+        out = Path(meta["out"])
+
+        def item(src):
+            dst = out / f"{tool}-{os.getpid()}{ext}"
+            return dst, cls.command(tool, args, src, dst)
+
+        def check(done):
+            dst = done[0]
+            try:
+                if tool == "gdal":
+                    return 0, meta["n"]
+                c = cls.compare(dst, Path(meta["ref"]))
+                return c["beyond_tol"] + bool(c["mismatch"]), meta["n"], c
+            finally:
+                if dst.exists():
+                    GeoTiffWrite.remove(dst)
+
+        warm = cls.WARM[tool != "terrio"]
+        return (lambda p: p), [item], check, ((lambda p: p), lambda p: cls.command(tool, warm, p))
+
+
+class CliVector(Cli):
+    """terrio's `convert` against `ogr2ogr` on a FlatGeobuf fixture, as `Cli`'s commands."""
+
+    DIR, EXT = "flatgeobuf", ".fgb"
+    FIXTURES = {"poly_index": FlatGeobuf.FIXTURES["poly_index"]}  # 400,000 polygons
+    make = staticmethod(FlatGeobuf.make)
+    axes = staticmethod(FlatGeobuf.axes)
+    WARM = (["info", "{src}"], ["ogrinfo", "-so", "-al", "{src}"])
+    CASES = {"convert_gpkg": ("poly_index", ["convert", "{src}", "{dst}"], ["ogr2ogr", "-f", "GPKG", "{dst}", "{src}"], ".gpkg")}
+    ACCESS = list(CASES)
+
+
+FORMATS["cli"], FORMATS["cli-vector"] = Cli, CliVector
+_CLI_PATHS = [
+    "crates/terrio-cli/src/main.rs",
+    "crates/terrio-cli/src/lib.rs",
+    "crates/terrio-cli/src/cmd/mod.rs",
+    "python/src/cli.rs",  # `cli_main`, the command line in the extension module
+    "python/python/terrio/__main__.py",
+    "python/python/terrio/__init__.py",  # imported by `python -m terrio`: part of every start
+]
+# The readers' and writers' Rust files the commands run, without the Python bindings' they skip
+def _crates(*formats: str) -> list[str]:
+    """The Rust source paths of `formats`, which a CLI command runs as well.
+
+    Args:
+        *formats: Format names in `PATHS`.
+
+    Returns:
+        Their `crates/` entries.
+    """
+    return [p for f in formats for p in PATHS[f] if p.startswith("crates/")]
+PATHS["cli"] = [
+    *_CLI_PATHS,
+    "crates/terrio-cli/src/cmd/info.rs",
+    "crates/terrio-cli/src/cmd/translate.rs",
+    "crates/terrio-cli/src/cmd/convert.rs",
+    "crates/terrio-cli/src/cmd/rasterout.rs",  # the raster output options of translate and convert
+    "crates/terrio/src/info.rs",  # what `info --json` prints
+    *_crates("geotiff", "geotiff-write"),
+]
+PATHS["cli-vector"] = [*_CLI_PATHS, "crates/terrio-cli/src/cmd/convert.rs", "crates/terrio-cli/src/cmd/vector_opts.rs",
+                       *_crates("flatgeobuf", "geopackage-write")]
+
+
+# =============================================================================================
 # Real data: public files, downloaded once into the fixture directory, read as the fixtures of
 # their format are.
 
@@ -4561,7 +4888,8 @@ def worker(spec: dict) -> dict:
     r2 = _rchar(local)
     if cold:  # block-device bytes of the whole process over the open and read, not only the fixture's
         cold["disk_bytes"] += _proc_io()["read_bytes"]
-    rss = peak_rss_mb()
+    # A command's (`Cli`): the timed command's own, which its item returns with the output
+    rss = max(x[1] for x in out) if getattr(fmt, "CHILD_PROCESS", False) else peak_rss_mb()
     sums = [check(x) for x in out]  # after the timed read and its peak memory, as the digest
     compares = [s[2] for s in sums if len(s) > 2]  # (sum, n, compare): an output compared with GDAL's
     return {
