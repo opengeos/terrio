@@ -1552,7 +1552,7 @@ pub(crate) fn write(
     creation_options: &[(String, String)],
 ) -> Result<()> {
     common::write_replacing(path, to_bytes(r, georeferenced, geo_transform, band_metadata, creation_options)?)?;
-    common::write_pam_with_bands(path, None, nodata, r.bands, band_metadata, color_table)
+    common::write_pam_with_bands(path, None, nodata, r.bands, &r.metadata, band_metadata, color_table)
 }
 
 /// Encodes a raster as a JP2 file with a GeoJP2 box, unless it has neither a

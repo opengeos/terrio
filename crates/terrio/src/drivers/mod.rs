@@ -476,9 +476,9 @@ pub(crate) fn write(
         // Formats without a CRS of their own: GDAL's sidecar holds it.
         RasterDriver::PCRaster | RasterDriver::GRASSASCIIGrid => {
             let format = driver.to_wb().ok_or_else(|| crate::Error::Unsupported(format!("the {} driver cannot write", driver.name())));
-            format
-                .and_then(|format| r.write(path, format).map_err(Into::into))
-                .and_then(|()| common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &options.band_metadata, pam_color_table))
+            format.and_then(|format| r.write(path, format).map_err(Into::into)).and_then(|()| {
+                common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &r.metadata, &options.band_metadata, pam_color_table)
+            })
         }
         _ => return None,
     })

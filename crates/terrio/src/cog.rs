@@ -1051,7 +1051,7 @@ impl LazyRaster {
     pub fn metadata_domains(&self) -> &[crate::dataset::MetadataDomain] {
         match &self.inner {
             Inner::Memory(ds) | Inner::Source(ds, _) => &ds.metadata_domains,
-            Inner::Tiff(_) => &[],
+            Inner::Tiff(t) => &t.tags.metadata_domains,
         }
     }
 
@@ -1645,6 +1645,7 @@ impl LazyRaster {
         ds.geotransform_present = Some(self.geotransform_present());
         if let Inner::Tiff(t) = &self.inner {
             ds.band_metadata = t.tags.band_properties.clone();
+            ds.metadata_domains.extend(t.tags.metadata_domains.iter().cloned());
             ds.color_table = t.tags.color_table.clone();
             ds.gcps = t.tags.gcps.clone();
         }
@@ -3053,6 +3054,15 @@ pub(crate) fn open_ovr(
     Ok(Some(LazyRaster { inner: Inner::Tiff(Box::new(ovr)), sidecar_mask: None, asset_policy: crate::stac::AssetReadPolicy::current() }))
 }
 
+/// One item of a named metadata domain of the dataset (`band` `None`) or a band (from 0). Keys
+/// and domains match case-insensitively.
+fn domain_item(domains: &[crate::dataset::MetadataDomain], band: Option<usize>, key: &str, domain: &str) -> Option<String> {
+    domains
+        .iter()
+        .find(|(b, d, _)| *b == band && d.eq_ignore_ascii_case(domain))
+        .and_then(|(_, _, items)| items.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.clone()))
+}
+
 impl TiffRaster {
     /// Reads a local RPC sidecar lazily, without broadening the opening scope's permission.
     fn sidecar_rpc(&self) -> Result<Option<crate::ops::rpc::Rpc>> {
@@ -3323,18 +3333,20 @@ impl TiffRaster {
             let rpc = self.tags.rpc.as_ref().or(sidecar.as_ref())?;
             crate::ops::compare::rpc_items(rpc).into_iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v)
         } else {
-            None
+            domain_item(&self.tags.metadata_domains, None, key, domain)
         }
     }
 
     /// One band metadata item of a domain, as GDAL's band `GetMetadataItem(key, domain)` returns
     /// it (GDAL 3.13.3; band from 1): the default domain holds the `GDAL_METADATA` tag's band
-    /// items, `IMAGE_STRUCTURE` the stored width (`NBITS`, when the samples are narrower than
+    /// items (with a `.aux.xml` sidecar's over them), `IMAGE_STRUCTURE` the stored width (`NBITS`, when the samples are narrower than
     /// their unsigned type). Signed 8-bit bands use `DataType::I8`, as GDAL 3.13.3 does.
     fn band_metadata_item(&self, band: usize, key: &str, domain: &str) -> Option<String> {
         if domain.is_empty() {
+            // The tag's band items, with a sidecar's set over them.
             let index = if self.complex { (band - 1) / 2 } else { band - 1 };
-            self.tags.band_metadata.iter().find(|(b, k, _)| *b == index && k.eq_ignore_ascii_case(key)).map(|(_, _, v)| v.clone())
+            let items = self.tags.band_properties.get(index).map(|b| b.items.as_slice()).unwrap_or_default();
+            items.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.clone())
         } else if domain.eq_ignore_ascii_case("IMAGE_STRUCTURE") {
             match key.to_ascii_uppercase().as_str() {
                 "NBITS" => {
@@ -3344,7 +3356,7 @@ impl TiffRaster {
                 _ => None,
             }
         } else {
-            None
+            domain_item(&self.tags.metadata_domains, Some(if self.complex { (band - 1) / 2 } else { band - 1 }), key, domain)
         }
     }
 

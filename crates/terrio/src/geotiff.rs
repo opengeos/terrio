@@ -40,6 +40,9 @@ pub(crate) struct GeoTags {
     pub band_metadata: Vec<(usize, String, String)>,
     /// Descriptive properties, including TIFF photometric colors and GDAL role overrides.
     pub band_properties: Vec<crate::BandMetadata>,
+    /// Named metadata domains of the dataset and bands from the `.aux.xml` sidecar (see
+    /// [`crate::RasterDataset::metadata_domains`]).
+    pub metadata_domains: Vec<crate::dataset::MetadataDomain>,
     /// TIFF palette converted from UInt16 channels to Byte RGBA.
     pub color_table: Vec<[u8; 4]>,
     /// Whether the raster type is `RasterPixelIsPoint`.
@@ -777,6 +780,17 @@ impl GeoTags {
             if let Some(properties) = band.checked_sub(1).and_then(|i| self.band_properties.get_mut(i)) {
                 properties.rat = Some(rat);
             }
+        }
+        // The sidecar's metadata items, descriptions, scales, offsets and units are set over the
+        // `GDAL_METADATA` tag's, item by item, as GDAL reads them (GDAL 3.13.2, measured). The
+        // tag's own band items (`band_metadata`) stay as the file holds them: stored statistics
+        // read the sidecar's apart, unless sidecars are disabled.
+        crate::drivers::common::set_metadata_items(&mut self.metadata, crate::drivers::common::pam_default_items(&pam.metadata));
+        crate::drivers::common::set_metadata_domains(&mut self.metadata_domains, None, &pam.metadata);
+        for (band, sidecar) in &pam.band_properties {
+            let Some(index) = band.checked_sub(1).filter(|i| *i < self.band_properties.len()) else { continue };
+            crate::drivers::nodata::set_band_properties(&mut self.band_properties[index], sidecar);
+            crate::drivers::common::set_metadata_domains(&mut self.metadata_domains, Some(index), &sidecar.metadata);
         }
         if let Some(crs) = pam.crs {
             self.epsg = crs.epsg;
@@ -1893,6 +1907,8 @@ pub(crate) fn read_geotiff_with_limits(path: &std::path::Path, limits: crate::co
     ds.complex = complex;
     ds.set_sample_bits(stored_bits);
     ds.band_metadata = tags.band_properties.clone();
+    // After the stored width's `IMAGE_STRUCTURE` domain (`set_sample_bits`).
+    ds.metadata_domains.extend(tags.metadata_domains.iter().cloned());
     ds.color_table = tags.color_table.clone();
     ds.gcps = tags.gcps.clone();
     if !tags.band_nodata.is_empty() {

@@ -47,7 +47,8 @@ pub(crate) fn finish(path: &str, driver: RasterDriver, mut raster: Raster) -> Ra
 }
 
 /// Fills in what a GDAL `.aux.xml` sidecar holds and the file does not: CRS, geotransform,
-/// nodata; and the band color interpretations, which override the file's as GDAL reads them.
+/// nodata; and the band color interpretations, class metadata, descriptions, scales, offsets,
+/// units and metadata items, which override the file's as GDAL reads them.
 pub(crate) fn apply_pam(path: &str, ds: &mut RasterDataset) {
     if let Some(pam) = common::read_pam(Path::new(path)) {
         apply(pam, ds);
@@ -110,6 +111,42 @@ pub(crate) fn apply(pam: common::Pam, ds: &mut RasterDataset) {
     for (band, rat) in rats {
         ds.band_metadata[band - 1].rat = Some(rat);
     }
+    apply_metadata(&pam.metadata, &pam.band_properties, ds);
+}
+
+/// Sets a sidecar's dataset and band metadata, descriptions, scales, offsets and units over a
+/// dataset's, as GDAL reads a file under its `.aux.xml` (GDAL 3.13.2, measured): item by item
+/// (keys compared without case) and domain by domain; the elements a band of the sidecar leaves
+/// out keep the file's values.
+pub(crate) fn apply_metadata(metadata: &[common::PamDomain], bands: &[(usize, common::PamBand)], ds: &mut RasterDataset) {
+    common::set_metadata_items(&mut ds.raster.metadata, common::pam_default_items(metadata));
+    common::set_metadata_domains(&mut ds.metadata_domains, None, metadata);
+    let count = ds.band_count();
+    let properties: Vec<&(usize, common::PamBand)> = bands.iter().filter(|(b, _)| (1..=count).contains(b)).collect();
+    if !properties.is_empty() && ds.band_metadata.len() < count {
+        ds.band_metadata.resize_with(count, Default::default);
+    }
+    for (band, pam) in properties {
+        set_band_properties(&mut ds.band_metadata[band - 1], pam);
+        common::set_metadata_domains(&mut ds.metadata_domains, Some(band - 1), &pam.metadata);
+    }
+}
+
+/// Sets a sidecar band's description, scale, offset, unit and default-domain items over a band's.
+pub(crate) fn set_band_properties(band: &mut crate::BandMetadata, pam: &common::PamBand) {
+    if let Some(description) = &pam.description {
+        band.description = Some(description.clone());
+    }
+    if let Some(scale) = pam.scale {
+        band.scale = Some(scale);
+    }
+    if let Some(offset) = pam.offset {
+        band.offset = Some(offset);
+    }
+    if let Some(unit) = &pam.unit {
+        band.unit = Some(unit.clone());
+    }
+    common::set_metadata_items(&mut band.items, common::pam_default_items(&pam.metadata));
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {

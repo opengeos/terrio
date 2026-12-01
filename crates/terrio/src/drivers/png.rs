@@ -152,7 +152,7 @@ pub(crate) fn write_jpeg(
     common::write_replacing(path, bytes)?;
     remove_stale_world_file(r, path, georeferenced)?;
     write_world_file(r, path, georeferenced)?;
-    common::write_pam_with_bands(path, Some(&r.crs), None, r.bands, band_metadata, &[])
+    common::write_pam_with_bands(path, Some(&r.crs), None, r.bands, &r.metadata, band_metadata, &[])
 }
 
 /// Encodes a JPEG as GDAL's JPEG driver does (`JPGDataset::CreateCopy`, GDAL 3.12.1, with
@@ -386,7 +386,15 @@ pub(crate) fn write(
     file.into_inner().map_err(std::io::IntoInnerError::into_error)?.finish()?;
     remove_stale_world_file(r, path, georeferenced)?;
     write_world_file(r, path, georeferenced)?;
-    common::write_pam_with_bands(path, Some(&r.crs), pam_nodata, r.bands, band_metadata, if indexed { &[] } else { color_table })
+    common::write_pam_with_bands(
+        path,
+        Some(&r.crs),
+        pam_nodata,
+        r.bands,
+        &r.metadata,
+        band_metadata,
+        if indexed { &[] } else { color_table },
+    )
 }
 
 #[cfg(test)]
