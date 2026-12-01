@@ -246,6 +246,9 @@ pub(crate) struct SchemaScan {
     kinds: Vec<(String, Option<Kind>, Typing)>,
     /// The layer's geometry type as GDAL infers it, for the default CRS.
     geom: LayerGeom,
+    /// Integers at the ends of the 64-bit range are integers, as GDAL's TopoJSON reader reads
+    /// them, rather than the clamped reals of its GeoJSON reader.
+    exact_int64_ends: bool,
 }
 
 /// What the schema scan needs of a feature, without building its geometry: its id, properties,
@@ -815,7 +818,7 @@ impl SchemaScan {
 
     /// An empty scan that decodes features as this one does (STAC items or not).
     pub(crate) fn empty_like(&self) -> Self {
-        Self { string_ids: false, stac: self.stac, kinds: Vec::new(), geom: LayerGeom::Empty }
+        Self { string_ids: false, stac: self.stac, kinds: Vec::new(), geom: LayerGeom::Empty, exact_int64_ends: self.exact_int64_ends }
     }
 
     /// Adds the scan of the features that follow those of this scan.
@@ -837,7 +840,8 @@ impl SchemaScan {
     }
 
     fn add_kind(&mut self, k: &str, v: &Value) {
-        let t = kind(v);
+        let clamped_reals = !self.exact_int64_ends;
+        let t = kind(v, clamped_reals);
         let string = match t {
             Some(Kind::Date) => State::Date,
             Some(Kind::DateTime) => State::DateTime,
@@ -854,7 +858,7 @@ impl SchemaScan {
                 self.kinds.len() - 1
             }
         };
-        if let Some(c) = geojson_lists::class(v, string) {
+        if let Some(c) = geojson_lists::class(v, string, clamped_reals) {
             self.kinds[i].2.add(c);
         }
     }
@@ -867,6 +871,31 @@ impl SchemaScan {
     /// The OGR types of the fields that hold lists, by name.
     pub(crate) fn list_types(&self) -> Vec<(String, OgrType)> {
         self.list_states().filter_map(|(k, s)| s.list_type().map(|t| (k.to_string(), t))).collect()
+    }
+
+    /// A scan of the properties of TopoJSON features, which GDAL's TopoJSON reader types with its
+    /// GeoJSON reader's code (`OGRGeoJSONReaderAddOrUpdateField`), reading integers at the ends of
+    /// the 64-bit range as integers ([`Self::add_properties`]).
+    pub(crate) fn topojson() -> Self {
+        Self { exact_int64_ends: true, ..Self::default() }
+    }
+
+    /// Adds the properties of a feature read by another reader that types fields as GDAL's
+    /// GeoJSON reader does (see [`Self::topojson`]).
+    pub(crate) fn add_properties(&mut self, props: &Map<String, Value>) {
+        for (k, v) in props {
+            self.add_kind(k, v);
+        }
+    }
+
+    /// The fields of the properties added, in the order they first appear: each name with its
+    /// type, and its list type when it holds lists (then a field of JSON text).
+    pub(crate) fn property_fields(&self) -> impl Iterator<Item = (&str, FieldType, Option<State>)> {
+        self.kinds.iter().map(|(k, t, typing)| {
+            let list = typing.state().list_type().map(|_| typing.state());
+            let field_type = if list.is_some() { FieldType::Json } else { t.map_or(FieldType::Text, Kind::field_type) };
+            (k.as_str(), field_type, list)
+        })
     }
 
     /// The layer a GeoJSON document's features make, without its features: without a `crs`
@@ -1065,12 +1094,13 @@ fn is_datetime(b: &[u8]) -> bool {
     b.len() >= 19 && is_date(&b[..10]) && (b[10] == b'T' || b[10] == b' ') && is_time(&b[11..])
 }
 
-fn kind(v: &Value) -> Option<Kind> {
+/// The kind of a value; `clamped_reals` reads integers at the ends of the 64-bit range as reals,
+/// as GDAL's GeoJSON reader takes them for clamped ones.
+fn kind(v: &Value, clamped_reals: bool) -> Option<Kind> {
     Some(match v {
         Value::Null => return None,
         Value::Bool(_) => Kind::Boolean,
-        // GDAL takes integers at the ends of the 64-bit range as clamped, and reads them as reals.
-        Value::Number(n) if n.as_i64().is_some_and(|i| i == i64::MIN || i == i64::MAX) => Kind::Real,
+        Value::Number(n) if clamped_reals && geojson_lists::clamped(n) => Kind::Real,
         Value::Number(n) if n.is_i64() || n.is_u64() => Kind::Integer,
         Value::Number(_) => Kind::Real,
         Value::String(s) if is_datetime(s.as_bytes()) => Kind::DateTime,
@@ -1082,8 +1112,9 @@ fn kind(v: &Value) -> Option<Kind> {
 }
 
 /// The kind of a field holding values of two kinds, as GDAL widens field types: booleans fold
-/// into numbers, integers into reals, dates into date-times; strings mixed with anything else,
-/// and anything mixed with JSON, make JSON text.
+/// into numbers, integers into reals, dates into date-times, and dates and times mixed with
+/// strings into strings; strings mixed with anything else, and anything mixed with JSON, make
+/// JSON text.
 fn merge(a: Option<Kind>, b: Option<Kind>) -> Option<Kind> {
     use Kind as K;
     Some(match (a, b) {
@@ -1093,8 +1124,18 @@ fn merge(a: Option<Kind>, b: Option<Kind>) -> Option<Kind> {
         (Some(K::Integer | K::Boolean), Some(K::Integer | K::Boolean)) => K::Integer,
         (Some(K::Integer | K::Real | K::Boolean), Some(K::Integer | K::Real | K::Boolean)) => K::Real,
         (Some(K::Date | K::DateTime), Some(K::Date | K::DateTime)) => K::DateTime,
+        (Some(K::String), Some(K::Date | K::DateTime | K::Time)) | (Some(K::Date | K::DateTime | K::Time), Some(K::String)) => K::String,
         _ => K::Json,
     })
+}
+
+/// A property's value in a field of type `t` that holds lists of type `list`, as GDAL's GeoJSON
+/// reader sets it (`OGRGeoJSONReaderSetField`); see [`SchemaScan::property_fields`].
+pub(crate) fn property_value(v: &Value, t: FieldType, list: Option<State>) -> FieldValue {
+    match list {
+        Some(s) => geojson_lists::value(v, s),
+        None => value(v, t),
+    }
 }
 
 fn value(v: &Value, t: FieldType) -> FieldValue {

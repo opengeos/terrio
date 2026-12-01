@@ -17,8 +17,8 @@ Commands compared (the complete suite requires GDAL 3.13 or newer):
   ``gdal vector export-schema`` takes them from ``ogrinfo -schema``): geometry and FID
   column names, geometry types, CRS codes, field names, types, subtypes, widths, precisions,
   nullability, unique constraints and defaults. GeoJSON list properties (the repository's
-  ``tests/data/geojson_lists`` fixtures) are compared too, and so are their types and values
-  after ``terrio convert``, read back by GDAL. So are the properties GDAL types as lists in
+  ``tests/data/geojson_lists`` fixtures, as GeoJSON, a GeoJSON text sequence and TopoJSON) are
+  compared too, and so are their types and values after ``terrio convert``, read back by GDAL. So are the properties GDAL types as lists in
   GML (``tests/data/gml_lists``, read with and without their ``.xsd``): their types, subtypes
   and values after ``terrio convert`` to GeoJSON, read back by GDAL, against GDAL's reading of
   the GML.
@@ -728,8 +728,9 @@ def main():
     for comparison in gpkg_json_cases(t, work):
         case(comparison)
     # GeoJSON properties GDAL types as lists (and the JSON and scalars around them), from the
-    # repository's fixtures, and their values after a conversion by terrio, read back by GDAL.
-    for path in sorted(LISTS.glob("cases.geojson*")):
+    # repository's fixtures (TopoJSON's typed by the same rules), and their values after a
+    # conversion by terrio, read back by GDAL.
+    for path in sorted([*LISTS.glob("cases.geojson*"), LISTS / "cases.topojson"]):
         case(compare_schemas(f"export-schema-lists-{path.name}", terrio_schema(t, path), gdal_schema(path)))
         out = work / f"lists-{path.name}"
         out.unlink(missing_ok=True)

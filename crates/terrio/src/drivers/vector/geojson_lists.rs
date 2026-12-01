@@ -107,18 +107,19 @@ pub(crate) struct Class {
     empty: bool,
 }
 
-/// An integer at the ends of the 64-bit range, which GDAL reads as clamped, as a real.
-fn clamped(n: &serde_json::Number) -> bool {
+/// An integer at the ends of the 64-bit range, which GDAL's GeoJSON reader takes for a clamped one
+/// and reads as a real (its TopoJSON reader reads it as an integer).
+pub(crate) fn clamped(n: &serde_json::Number) -> bool {
     n.as_i64().is_some_and(|i| i == i64::MIN || i == i64::MAX)
 }
 
 /// The class of a value; `string` is the type of a string value (`Date`, `Time`, `DateTime` or
-/// `String`). `None` for null.
-pub(crate) fn class(v: &Value, string: State) -> Option<Class> {
+/// `String`), and `clamped_reals` reads [`clamped`] integers as reals. `None` for null.
+pub(crate) fn class(v: &Value, string: State, clamped_reals: bool) -> Option<Class> {
     let of = match v {
         Value::Null => return None,
         Value::Bool(_) => State::Boolean,
-        Value::Number(n) if clamped(n) => State::Real,
+        Value::Number(n) if clamped_reals && clamped(n) => State::Real,
         Value::Number(n) => match n.as_i64() {
             Some(i) if i32::try_from(i).is_ok() => State::Integer,
             Some(_) => State::Integer64,
@@ -127,19 +128,19 @@ pub(crate) fn class(v: &Value, string: State) -> Option<Class> {
         Value::String(_) => return Some(Class { of: State::String, refined: string, empty: false }),
         Value::Object(_) => State::Json,
         Value::Array(a) if a.is_empty() => return Some(Class { of: State::Json, refined: State::Json, empty: true }),
-        Value::Array(a) => array_type(a),
+        Value::Array(a) => array_type(a, clamped_reals),
     };
     Some(Class { of, refined: of, empty: false })
 }
 
 /// The type of a non-empty array, as `GeoJSONPropertyToFieldType` reads its elements.
-fn array_type(a: &[Value]) -> State {
+fn array_type(a: &[Value], clamped_reals: bool) -> State {
     use State as S;
     let (mut t, mut boolean) = (S::IntegerList, false);
     for (i, e) in a.iter().enumerate() {
         match e {
             Value::String(_) if i == 0 || t == S::StringList => t = S::StringList,
-            Value::Number(n) if !n.is_i64() || clamped(n) => {
+            Value::Number(n) if !n.is_i64() || (clamped_reals && clamped(n)) => {
                 if boolean || !(i == 0 || matches!(t, S::RealList | S::IntegerList | S::Integer64List)) {
                     return S::Json;
                 }
@@ -385,7 +386,7 @@ mod tests {
     fn typed(values: &[Value]) -> State {
         let mut t = Typing::default();
         for v in values {
-            if let Some(c) = class(v, State::String) {
+            if let Some(c) = class(v, State::String, true) {
                 t.add(c);
             }
         }
@@ -425,7 +426,7 @@ mod tests {
     #[test]
     fn summaries_of_consecutive_values_combine_exactly() {
         let values = [json!(null), json!([]), json!(3), json!([1]), json!(2.5), json!(["a"]), json!({}), json!([true]), json!("x")];
-        let class_of = |v: &Value| class(v, State::String);
+        let class_of = |v: &Value| class(v, State::String, true);
         // Every split of every sequence of up to four values: the halves' summaries combined
         // equal the whole's.
         let mut seqs: Vec<Vec<&Value>> = vec![Vec::new()];

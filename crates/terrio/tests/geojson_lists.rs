@@ -1,7 +1,8 @@
 //! GeoJSON properties that GDAL types as lists, typed and read as GDAL 3.13.2 types and reads them
 //! (`tests/data/geojson_lists`, from `scripts/make_geojson_lists_fixtures.py`): every property's OGR
 //! type (lists, and the JSON and scalar types around them), and every value of each feature, read
-//! whole, from memory and as a stream, from a FeatureCollection and from a text sequence.
+//! whole, from memory and as a stream, from a FeatureCollection, from a text sequence and from a
+//! TopoJSON GeometryCollection, which GDAL's TopoJSON reader types with its GeoJSON reader's code.
 
 use serde_json::Value;
 use terrio::ops::vector_schema::{OgrFieldSubType, OgrType};
@@ -49,10 +50,22 @@ fn gdal_value(v: &Value) -> Value {
     }
 }
 
-/// Checks the type of each property and its value in each feature.
+/// Checks the type of each property and its value in each feature, and the `id` field GDAL's
+/// TopoJSON reader adds before them (null in these features).
 fn check(case: &str, layer: &Layer, type_of: impl Fn(usize) -> OgrType) {
-    let expected = expected();
+    let mut expected = expected();
     let fields = layer.schema.fields();
+    if case.contains(".topojson") {
+        assert_eq!(fields[0].name, "id", "{case}: id field");
+        let nulls = vec![Value::Null; layer.features.len()];
+        expected.insert("id".into(), serde_json::json!({"type": "String", "subtype": "None", "values": nulls}));
+        // GDAL numbers the features from 0, as terrio does.
+        assert_eq!(
+            layer.features.iter().map(|f| f.fid).collect::<Vec<_>>(),
+            (0..layer.features.len() as u64).collect::<Vec<_>>(),
+            "{case}: FIDs"
+        );
+    }
     assert_eq!(fields.len(), expected.len(), "{case}: fields");
     for (name, want) in &expected {
         let i = layer.schema.field_index(name).unwrap_or_else(|| panic!("{case}: no field {name}"));
@@ -70,7 +83,7 @@ fn check(case: &str, layer: &Layer, type_of: impl Fn(usize) -> OgrType) {
 
 #[test]
 fn geojson_lists_are_gdal_lists() {
-    for file in ["cases.geojson", "cases.geojsonl"] {
+    for file in ["cases.geojson", "cases.geojsonl", "cases.topojson"] {
         let ds = terrio::open_vector(&data(file), &Default::default()).unwrap();
         let layer = &ds.layers[0];
         check(file, layer, |i| ds.ogr_type(layer, i));
@@ -94,17 +107,20 @@ fn geojson_lists_are_gdal_lists() {
 
 #[test]
 fn list_types_are_exported_in_the_schema() {
-    let schema = terrio::ops::vector_schema::export_schema_path(&data("cases.geojson"), &[]).unwrap();
-    let fields = &schema.layers[0].fields;
-    let of = |name: &str| fields.iter().find(|f| f.name.as_deref() == Some(name)).unwrap();
-    assert_eq!(of("ints").field_type.as_deref(), Some("IntegerList"));
-    assert_eq!(of("int64s").field_type.as_deref(), Some("Integer64List"));
-    assert_eq!(of("reals").field_type.as_deref(), Some("RealList"));
-    assert_eq!(of("strings").field_type.as_deref(), Some("StringList"));
-    assert_eq!((of("booleans").field_type.as_deref(), of("booleans").sub_type.as_deref()), (Some("IntegerList"), Some("Boolean")));
-    // GDAL's GeoJSON reader gives boolean lists a width of 1.
-    assert_eq!(of("booleans").width, Some(1));
-    assert_eq!((of("mixed").field_type.as_deref(), of("mixed").sub_type.as_deref()), (Some("String"), Some("JSON")));
+    for file in ["cases.geojson", "cases.topojson"] {
+        let schema = terrio::ops::vector_schema::export_schema_path(&data(file), &[]).unwrap();
+        let fields = &schema.layers[0].fields;
+        let of = |name: &str| fields.iter().find(|f| f.name.as_deref() == Some(name)).unwrap();
+        let typed = |name: &str| (of(name).field_type.as_deref(), of(name).sub_type.as_deref());
+        assert_eq!(typed("ints").0, Some("IntegerList"), "{file}");
+        assert_eq!(typed("int64s").0, Some("Integer64List"), "{file}");
+        assert_eq!(typed("reals").0, Some("RealList"), "{file}");
+        assert_eq!(typed("strings").0, Some("StringList"), "{file}");
+        assert_eq!(typed("booleans"), (Some("IntegerList"), Some("Boolean")), "{file}");
+        // GDAL's GeoJSON and TopoJSON readers give boolean lists a width of 1.
+        assert_eq!(of("booleans").width, Some(1), "{file}");
+        assert_eq!(typed("mixed"), (Some("String"), Some("JSON")), "{file}");
+    }
 }
 
 #[test]

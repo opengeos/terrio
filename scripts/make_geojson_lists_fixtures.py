@@ -10,7 +10,9 @@ run): arrays of integers, 64-bit integers, reals, strings and booleans; empty ar
 before and after a list; scalars before and after lists they widen with; mixtures that make JSON;
 null elements; and strings set into a string list (`(n:a,b)` lists, JSON arrays, empty
 strings). The reals in the string lists are not used: GDAL keeps their text as written, which
-terrio does not.
+terrio does not. `cases.topojson` has the same features as point geometries of a TopoJSON
+GeometryCollection in WGS 84, which GDAL's TopoJSON reader types and reads with its GeoJSON
+reader's code: the same fields and values, after an `id` field that is null here.
 
 `expected.json` holds, for each property, the OGR type and subtype GDAL gives it, and its value in
 each feature as GDAL reads it (`GetField`): a list, a scalar, the JSON text of a JSON field, or
@@ -62,6 +64,11 @@ CASES = {
     "boolean_then_list": [True, [1]],
     "boolean_then_booleans": [True, [False]],
     "reals_then_booleans": [[1.5], [True]],
+    # Scalars around which no list forms: dates and times with strings make strings.
+    "date_then_string": ["2020-01-01", "x"],
+    "string_then_datetime": ["x", "2020-01-31T10:20:30"],
+    "time_then_string": ["10:20:30", "x"],
+    "date_then_time": ["2020-01-01", "10:20:30"],
 }
 
 
@@ -124,6 +131,15 @@ def main() -> None:
     collection = read(OUT / "cases.geojson")
     sequence = read(OUT / "cases.geojsonl")
     assert {k: v["type"] for k, v in collection.items()} == {k: v["type"] for k, v in sequence.items()}
+    geometries = [{"type": "Point", "coordinates": f["geometry"]["coordinates"], "properties": f["properties"]} for f in feats]
+    # A `crs` member: without one, GDAL gives TopoJSON layers no CRS where terrio assumes WGS 84.
+    crs = {"type": "name", "properties": {"name": "urn:ogc:def:crs:OGC:1.3:CRS84"}}
+    objects = {"cases": {"type": "GeometryCollection", "geometries": geometries}}
+    topology = {"type": "Topology", "crs": crs, "arcs": [], "objects": objects}
+    (OUT / "cases.topojson").write_text(json.dumps(topology, indent=None, separators=(",", ":")) + "\n")
+    topo = read(OUT / "cases.topojson")
+    assert topo.pop("id") == {"type": "String", "subtype": "None", "values": [None] * len(feats)}
+    assert topo == collection
     expected = {"gdal_version": gdal.__version__, "fields": collection}
     (OUT / "expected.json").write_text(json.dumps(expected, indent=1) + "\n")
 
