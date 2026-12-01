@@ -718,11 +718,12 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                    "geojsonseq", "csv", "geotiff-write", "zarr-write",
                                                    "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "vector-ops",
-                                                   "geotiff-real", "geoparquet-real", "geopackage-tiles"]
+                                                   "geotiff-real", "geoparquet-real", "osm", "geopackage-tiles"]
     assert perf_matrix.touched(["crates/terrio/src/stream/sqlite.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                                          "geojsonseq", "csv", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/stream/mod.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
-                                                                      "geojsonseq", "csv", "geoparquet-real"]
+                                                                      "geojsonseq", "csv", "geoparquet-real", "osm"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/vector/osm_pbf.rs"]) == ["osm"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/csv.rs"]) == ["csv"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/wkt.rs"]) == ["csv"]
     assert "geojson" in perf_matrix.touched(["crates/terrio/src/dataset.rs"])
@@ -735,11 +736,11 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/drivers/zarr.rs"]) == ["zarr", "zarr-write"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geoparquet.rs"]) == ["geoparquet", "geoparquet-write", "geoparquet-real"]
     assert perf_matrix.touched(["python/src/vector.rs"]) == ["flatgeobuf", "shapefile", "geojson", "geojsonseq", "csv", "geoparquet-write", "flatgeobuf-write",
-                                                          "geopackage-write", "vectorize", "vector-ops"]
+                                                          "geopackage-write", "vectorize", "vector-ops", "osm"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/shapefile_codepages.rs"]) == ["shapefile"]
     assert perf_matrix.touched(["python/src/ops.rs"]) == ["geopackage", "shapefile", "geojson", "geojsonseq", "csv", "geotiff-write", "zarr-write",
                                                        "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "warp", "vectorize",
-                                                       "vector-ops"]
+                                                       "vector-ops", "osm"]
     assert perf_matrix.touched(["crates/terrio-crs/src/bodies.rs"]) == ["warp", "vector-ops"]
     assert perf_matrix.touched(["crates/terrio/src/ops/warp/window.rs"]) == ["warp"]
     assert perf_matrix.touched(["crates/terrio/src/ops/dem.rs", "crates/terrio/src/ops/calc/eval.rs"]) == ["terrain"]
@@ -2344,3 +2345,12 @@ def test_vector_ops_features_match_gdal_by_id():
     assert compare(rows, against=gdal)["beyond_tol"] == 0
     assert perf_matrix.compare_by_id(_Layer(rows, wkt), gdal, 0.0)["mismatch"] == "no id field"
     assert perf_matrix.compare_by_id(_Layer(rows, None, field="id"), gdal, 0.0)["mismatch"] == "crs"
+
+
+def test_osm_check_sums_the_ids_of_points_and_ways_given_as_text():
+    """`osm_id` and `osm_way_id` are text in both tools; a multipolygon has one of the two, and a `columns` read neither."""
+    pa = pytest.importorskip("pyarrow")
+    rows = pa.table({"osm_id": ["12", None, "5"], "osm_way_id": [None, "100", None], "name": ["a", "b", None]})
+    assert perf_matrix.OsmPbf.check(rows) == (117.0, 3)
+    assert perf_matrix.OsmPbf.check(rows.select(["name"])) == (0.0, 3)
+    assert all("-latest" not in url for url, _, _ in [*perf_matrix.OsmPbf.DOWNLOADS.values(), perf_matrix.OsmPbf.WARMUP])

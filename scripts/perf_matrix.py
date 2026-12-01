@@ -34,7 +34,8 @@ build: `maturin develop --release` in python/), GDAL's Python bindings, pyogrio 
 Fixtures and results stay in --dir, out of the repository. docs/benchmarks.md describes the method.
 
 geotiff-real and geoparquet-real read public files, downloaded once and pinned by size and
-SHA-256, as the fixtures of their format are read.
+SHA-256, as the fixtures of their format are read; osm reads two OpenStreetMap PBF extracts,
+pinned likewise, layer by layer.
 """
 
 from __future__ import annotations
@@ -3961,6 +3962,139 @@ class GeoParquetReal(GeoParquet):
 
 FORMATS["geoparquet-real"] = GeoParquetReal
 PATHS["geoparquet-real"] = PATHS["geoparquet"]
+
+
+class OsmPbf:
+    """OpenStreetMap PBF extracts, downloaded once and pinned, read layer by layer.
+
+    GDAL cannot write PBF, so the fixtures are Geofabrik's extracts of 1 January 2026, which stay
+    published under their date (the `-latest` files change daily): Liechtenstein (3 MB) and
+    Luxembourg (46 MB), both sorted by type then id, with zlib blobs. The warm-up file is GDAL's
+    own `test.pbf` (autotest, v3.13.3). Both tools read the five layers of GDAL's OSM driver with
+    its default `osmconf.ini`: terrio through `open_stream` (and `open_vector` for `eager`), GDAL
+    through pyogrio's `read_arrow`, each layer in a fresh process. A PBF file has no index: a read
+    counts the whole file as needed, an upper bound for the layers of a sorted file's first blocks
+    (`points` needs its node blocks only). Reference: GDAL 3.13.3.
+    """
+
+    # name: (URL, size in bytes, SHA-256)
+    DOWNLOADS = {
+        "liechtenstein": ("https://download.geofabrik.de/europe/liechtenstein-260101.osm.pbf",
+                          3_255_783, "38c281920dcf599754a1e58f399b88c35d18b40dff932bd4dd926aa1a79cda76"),
+        "luxembourg": ("https://download.geofabrik.de/europe/luxembourg-260101.osm.pbf",
+                       45_765_496, "d8f3e1dabb4d9d5489500c35432eb393089c32222cfff8cf50706852f0696a80"),
+    }
+    WARMUP = ("https://raw.githubusercontent.com/OSGeo/gdal/v3.13.3/autotest/ogr/data/osm/test.pbf",
+              565, "61b0c092f157c8559c70758a042b71c19ffd2ae9b90ac98f4c92cfe1e7a12fba")
+    FIXTURES = {name: spec[1] for name, spec in DOWNLOADS.items()}  # name: size in bytes
+    LAYERS = ["points", "lines", "multipolygons", "multilinestrings", "other_relations"]
+    # Each layer whole; two columns of `lines`; `multipolygons` read eagerly (`open_vector`).
+    ACCESS = [*LAYERS, "columns", "eager"]
+    COLUMNS = ["name", "highway"]
+    EXT = ".osm.pbf"
+
+    @classmethod
+    def axes(cls, name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        return {"codec": "PBF/zlib", "dtype": "osm", "layout": f"sorted/{cls.FIXTURES[name] / 1e6:.0f} MB"}
+
+    @classmethod
+    def make(cls, out: Path) -> None:
+        """Downloads the files that are not there yet, and the warm-up file.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        for name, spec in cls.DOWNLOADS.items():
+            fetch(out / f"{name}{cls.EXT}", *spec)
+        fetch(out / f"_warmup{cls.EXT}", *cls.WARMUP)
+
+    @staticmethod
+    def meta(path: Path, access: str) -> dict:
+        """What a read of a fixture needs: the whole file, as PBF has no index (an upper bound).
+
+        Args:
+            path: The fixture.
+            access: The access pattern.
+
+        Returns:
+            `need_bytes`.
+        """
+        return {"need_bytes": path.stat().st_size}
+
+    @staticmethod
+    def check(table) -> tuple[float, int]:
+        """The sum of a read's OSM ids (`osm_id` and `osm_way_id`, text in both tools) and its rows.
+
+        Args:
+            table: A PyArrow table.
+
+        Returns:
+            `(sum, count)`; the sum is 0 when no id column is read (`columns`).
+        """
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        ids = [c for c in ("osm_id", "osm_way_id") if c in table.column_names]
+        return float(sum(pc.sum(pc.cast(table.column(c), pa.int64())).as_py() or 0 for c in ids)), table.num_rows
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
+        """How a tool reads a fixture in an access pattern.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The access pattern.
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            `(open, items, check, warm)`: `open(path)` opens the source, each item reads one part of
+            it, `check` turns an item's result into `(sum, count)` after the timed read, and `warm` is the
+            open and read of the warm-up file.
+        """
+        layer = "lines" if access == "columns" else "multipolygons" if access == "eager" else access
+        columns = cls.COLUMNS if access == "columns" else None
+        if tool == "terrio":
+            import pyarrow as pa
+            import terrio
+
+            def open_(p):
+                return p  # nothing is held between reads
+
+            def read(p, layer, columns=None):
+                if access == "eager":
+                    return pa.table(terrio.open_vector(p, layers=[layer]).layers[0])
+                return pa.table(terrio.open_stream(p, layer=layer, columns=columns))
+        else:
+            def open_(p):
+                return p if p.startswith("/") else "/vsicurl/" + p
+
+            def read(p, layer, columns=None):
+                return gdal_read_arrow(p, layer=layer, columns=columns)
+
+        return open_, [lambda p: read(p, layer, columns)], cls.check, (open_, lambda p: read(p, layer))
+
+
+FORMATS["osm"] = OsmPbf
+PATHS["osm"] = [
+    "crates/terrio/src/drivers/vector/osm*",
+    "crates/terrio/src/drivers/vector/mod.rs",  # the eager read
+    "crates/terrio/src/dataset.rs",  # `open_vector`, and `open_stream` of a URL
+    "crates/terrio/src/stream/mod.rs",  # `open_stream`'s whole read (`crate::open_vector`): a PBF is not streamed
+    "crates/terrio/src/arrow.rs",
+    "crates/terrio/src/ops/simplify.rs",  # `open_ring` of way and relation polygons
+    "python/src/ops.rs",  # `terrio.open_vector`
+    "python/src/stream.rs",
+    "python/src/vector.rs",
+    "python/src/arrow.rs",
+]
 
 
 # =============================================================================================
