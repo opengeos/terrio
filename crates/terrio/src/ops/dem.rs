@@ -1711,7 +1711,12 @@ impl ColorMap {
                 } else if t[0].len() > 1 && t[0].ends_with('%') {
                     let pct = atof(t[0]) / 100.0;
                     if !(0.0..=1.0).contains(&pct) {
-                        return Err(Error::InvalidArgument(format!("wrong value for a percentage: {}", t[0])));
+                        let msg = if is_mcp_restricted() {
+                            "wrong value for a percentage in color file".into()
+                        } else {
+                            format!("wrong value for a percentage: {}", t[0])
+                        };
+                        return Err(Error::InvalidArgument(msg));
                     }
                     let (lo, hi) = match range {
                         Some(r) => r,
@@ -1724,7 +1729,11 @@ impl ColorMap {
                 let entry = if t.len() >= 4 {
                     ColorEntry { value, r: atoi(t[1]), g: atoi(t[2]), b: atoi(t[3]), a: if t.len() >= 5 { atoi(t[4]) } else { 255 } }
                 } else {
-                    let (r, g, b) = named_color(t[1]).ok_or_else(|| Error::InvalidArgument(format!("unknown color: {}", t[1])))?;
+                    let (r, g, b) = named_color(t[1]).ok_or_else(|| {
+                        let msg =
+                            if is_mcp_restricted() { "unknown color in color file".into() } else { format!("unknown color: {}", t[1]) };
+                        Error::InvalidArgument(msg)
+                    })?;
                     ColorEntry { value, r, g, b, a: if t.len() >= 3 { atoi(t[2]) } else { 255 } }
                 };
                 entries.push(entry);
@@ -1735,6 +1744,12 @@ impl ColorMap {
         }
         Ok(Self { entries })
     }
+}
+
+/// Whether we are running under a restricted MCP tool invocation, where raw tokens from local
+/// files must not be echoed in parse diagnostics.
+fn is_mcp_restricted() -> bool {
+    std::env::var_os("TERRIO_MCP_TOOL").is_some() && std::env::var_os("TERRIO_UI_TOOL").is_none()
 }
 
 /// The minimum and maximum of a band cached in a GDAL `.aux.xml` file next to a dataset

@@ -197,14 +197,27 @@ fn is_min(x: f64) -> bool {
 
 const TESTS: &[(&str, Test)] = &[("isnan", is_nan), ("ismax", is_max), ("ismin", is_min)];
 
+/// Maximum recursive nesting depth accepted by the expression parser (matching SQLite's limit).
+const MAX_DEPTH: usize = 128;
+
 struct Parser<'a> {
     text: &'a str,
     toks: Vec<Tok>,
     pos: usize,
     names: Vec<String>,
+    depth: usize,
 }
 
 impl Parser<'_> {
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.err(&format!("expression nesting depth exceeds {MAX_DEPTH}")));
+        }
+        self.depth += 1;
+        let out = f(self);
+        self.depth -= 1;
+        out
+    }
     fn err(&self, m: &str) -> Error {
         Error::InvalidArgument(format!("invalid expression '{}': {m}", self.text))
     }
@@ -251,7 +264,7 @@ impl Parser<'_> {
 
     fn not(&mut self) -> Result<Node> {
         if self.eat_op("!") {
-            let sub = self.not()?;
+            let sub = self.with_depth(Self::not)?;
             if !sub.is_bool() {
                 return Err(self.err("can't apply '!' to numeric value"));
             }
@@ -322,7 +335,7 @@ impl Parser<'_> {
 
     fn unary(&mut self) -> Result<Node> {
         if self.eat_op("-") {
-            let sub = self.primary()?;
+            let sub = self.with_depth(Self::primary)?;
             if sub.is_bool() {
                 return Err(self.err("can't negate a logical expression"));
             }
@@ -342,7 +355,7 @@ impl Parser<'_> {
             }
             Some(Tok::LParen) => {
                 self.pos += 1;
-                let e = self.or()?;
+                let e = self.with_depth(Self::or)?;
                 if self.peek() != Some(&Tok::RParen) {
                     return Err(self.err("expected ')'"));
                 }
@@ -381,7 +394,7 @@ impl Parser<'_> {
                 if func.is_none() && test.is_none() {
                     return Err(self.err(&format!("invalid function name '{name}'")));
                 }
-                let arg = self.add()?;
+                let arg = self.with_depth(Self::add)?;
                 if arg.is_bool() {
                     return Err(self.err(&format!("'{name}' takes a value")));
                 }
@@ -448,7 +461,7 @@ pub struct Condition {
 impl Condition {
     /// Parses a condition, such as `Classification == 2 && Z > 100`.
     pub fn parse(text: &str) -> Result<Self> {
-        let mut p = Parser { text, toks: lex(text)?, pos: 0, names: Vec::new() };
+        let mut p = Parser { text, toks: lex(text)?, pos: 0, names: Vec::new(), depth: 0 };
         let node = p.or()?;
         if p.pos != p.toks.len() {
             return Err(p.err(&format!("unexpected {:?}", p.toks[p.pos])));
@@ -488,7 +501,7 @@ pub struct Assignment {
 impl Assignment {
     /// Parses an assignment, such as `Classification = 2 WHERE HeightAboveGround < 0.5`.
     pub fn parse(text: &str) -> Result<Self> {
-        let mut p = Parser { text, toks: lex(text)?, pos: 0, names: Vec::new() };
+        let mut p = Parser { text, toks: lex(text)?, pos: 0, names: Vec::new(), depth: 0 };
         let target_name = match p.peek().cloned() {
             Some(Tok::Ident(n)) => n,
             _ => return Err(p.err("expected dimension name for assignment")),
@@ -566,5 +579,15 @@ mod tests {
         let a = Assignment::parse("Z = Z * 0.3048 - 1e2").unwrap();
         assert!(a.condition.is_none());
         assert_eq!(a.value.value(&|_| 10.0), 10.0 * 0.3048 - 100.0);
+    }
+
+    #[test]
+    fn deeply_nested_pointcloud_expressions_are_rejected() {
+        let parens = format!("{}Z > 0{}", "(".repeat(512), ")".repeat(512));
+        assert!(Condition::parse(&parens).unwrap_err().to_string().contains("depth"));
+        let nots = format!("{}Z > 0", "!".repeat(512));
+        assert!(Condition::parse(&nots).unwrap_err().to_string().contains("depth"));
+        let calls = format!("Z = {}Z{}", "abs(".repeat(512), ")".repeat(512));
+        assert!(Assignment::parse(&calls).unwrap_err().to_string().contains("depth"));
     }
 }

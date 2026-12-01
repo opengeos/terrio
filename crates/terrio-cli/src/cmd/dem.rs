@@ -170,8 +170,7 @@ pub fn run(a: Args) -> terrio::Result<()> {
         (Some(colors), None) => colors,
         _ => unreachable!("color-relief alone takes a color file"),
     };
-    let text =
-        std::fs::read_to_string(colors).map_err(|e| Error::InvalidArgument(format!("cannot read the color file '{colors}': {e}")))?;
+    let text = super::read_regular_file_string(colors, super::MAX_AUX_FILE, "the color file")?;
     // A color relief a strip at a time, without holding the DEM or the output whole.
     if !vrt && !same_file(input, output) {
         let mut src = open_lazy(input)?;

@@ -1710,9 +1710,55 @@ class TerrioArray(XRasterBase):
         if self._source is None or self._source.overview is not None:
             warnings.warn("File object not available, clipping in-memory.", stacklevel=3)
             return None
+        enc = self._obj.encoding
+        if any(k in enc for k in ("scale_factor", "scales", "add_offset", "offsets", "_Unsigned")):
+            return None
+        if "dtype" in enc and (
+            self._source.alpha_band is not None or any(f & 2 for f in self._source.mask_flags)
+        ):
+            return None
+        if (
+            self._obj.sizes.get(self.y_dim) != self._source.height
+            or self._obj.sizes.get(self.x_dim) != self._source.width
+        ):
+            return None
+        indexes: int | list[int] | None
+        if self._obj.dims == (self.y_dim, self.x_dim):
+            if "band" in self._obj.coords and self._obj.coords["band"].ndim == 0:
+                try:
+                    band_index = int(self._obj.coords["band"].item())
+                except (TypeError, ValueError):
+                    return None
+                if not 1 <= band_index <= self._source.count:
+                    return None
+                indexes = band_index
+            elif self._source.count == 1:
+                indexes = 1
+            else:
+                return None
+        elif self._obj.dims == ("band", self.y_dim, self.x_dim):
+            if "band" in self._obj.coords:
+                try:
+                    band_list = [int(b) for b in self._obj.coords["band"].values]
+                except (TypeError, ValueError):
+                    return None
+                if not band_list or any(not 1 <= b <= self._source.count for b in band_list):
+                    return None
+                indexes = band_list
+            elif self._obj.sizes["band"] == self._source.count:
+                indexes = None
+            else:
+                return None
+        else:
+            return None
         with rio_open(self._source.name) as rio_dataset:
             out_image, out_transform = rio_mask.mask(
-                rio_dataset, geometries, all_touched=all_touched, invert=invert, crop=drop
+                rio_dataset,
+                geometries,
+                all_touched=all_touched,
+                invert=invert,
+                crop=drop,
+                indexes=indexes,
             )
         encoded = self.encoded_nodata
         if encoded is not None and not np.isnan(encoded):
@@ -1731,7 +1777,7 @@ class TerrioArray(XRasterBase):
             dims=self._obj.dims,
             attrs=self._obj.attrs,
         )
-        cropped.encoding = self._obj.encoding
+        cropped.encoding = self._obj.encoding.copy()
         return cropped
 
     # Filling.

@@ -263,7 +263,7 @@ impl SparseFile {
     /// while one is retried.
     pub fn trim(&self, max_bytes: u64) {
         let mut s = self.lock();
-        let max_blocks = (max_bytes / s.block_size) as usize;
+        let max_blocks = usize::try_from(max_bytes / s.block_size).unwrap_or(usize::MAX);
         while s.order.len() > max_blocks
             && let Some(old) = s.order.pop_front()
         {
@@ -755,5 +755,16 @@ mod object_tests {
         objects.insert("missing", ObjectRange::Whole, None);
         let held = lock(&objects.held);
         assert_eq!(held.1, 7 + std::mem::size_of::<(Part, Option<Vec<u8>>)>() as u64);
+    }
+
+    #[test]
+    fn sparse_file_trim_saturates_huge_budget_without_evicting() {
+        let f = SparseFile::with_block_size(16, 1);
+        f.insert(0, b"abcd");
+        // A budget larger than `usize::MAX` blocks must keep existing blocks rather than wrapping.
+        f.trim(u64::MAX);
+        let mut buf = [0u8; 4];
+        assert_eq!(f.read_at(0, &mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"abcd");
     }
 }

@@ -380,6 +380,73 @@ def test_clip_takes_any_geometry_input(files, tmp_path, monkeypatch):
         da.terrio.clip(frame, crs=da.terrio.crs)
 
 
+def test_clip_from_disk_handles_2d_band_subsets_cf_scaling_and_encoding_copy(tmp_path):
+    # Write a 3-band GeoTIFF with distinct band values, nodata, and CF scale/offset.
+    tif = tmp_path / "multi_scaled.tif"
+    data = np.stack(
+        [
+            np.arange(1, 17, dtype=np.int16).reshape(4, 4),
+            (np.arange(1, 17, dtype=np.int16) * 10).reshape(4, 4),
+            (np.arange(1, 17, dtype=np.int16) * 100).reshape(4, 4),
+        ]
+    )
+    data[:, 0, 0] = -9999
+    with terrio.rio.open(
+        str(tif),
+        "w",
+        driver="GTiff",
+        height=4,
+        width=4,
+        count=3,
+        dtype="int16",
+        crs="EPSG:32610",
+        transform=Affine(10.0, 0.0, 500000.0, 0.0, -10.0, 4100000.0),
+        nodata=-9999,
+    ) as dst:
+        dst.write(data)
+        dst.scales = (0.5, 0.5, 0.5)
+        dst.offsets = (100.0, 100.0, 100.0)
+
+    box = (500000.0, 4099970.0, 500030.0, 4100000.0)
+
+    # 1. Standard 3-band clip copies encoding instead of aliasing the source dict.
+    da = txr.open_rasterio(str(tif))
+    clipped = da.terrio.clip(box, from_disk=True)
+    xr.testing.assert_identical(clipped, da.terrio.clip(box, from_disk=False))
+    assert clipped.encoding is not da.encoding
+    clipped.encoding["sentinel"] = 1
+    assert "sentinel" not in da.encoding
+
+    # 2. Band subset on an array with _source attached reads only the requested bands in order.
+    subset = da.sel(band=[3, 1])
+    subset.terrio._source = da.terrio._source
+    xr.testing.assert_identical(
+        subset.terrio.clip(box, from_disk=True),
+        subset.terrio.clip(box, from_disk=False),
+    )
+
+    # 3. 2-D array (band_as_variable=True and scalar band coordinate) clips cleanly from disk.
+    two_d = da.sel(band=2)
+    two_d.terrio._source = da.terrio._source
+    xr.testing.assert_identical(
+        two_d.terrio.clip(box, from_disk=True),
+        two_d.terrio.clip(box, from_disk=False),
+    )
+    ds_vars = txr.open_rasterio(str(tif), band_as_variable=True)
+    xr.testing.assert_identical(
+        ds_vars["band_2"].terrio.clip(box, from_disk=True),
+        ds_vars["band_2"].terrio.clip(box, from_disk=False),
+    )
+
+    # 4. CF-scaled array (mask_and_scale=True) preserves scaled values and NaN nodata.
+    scaled = txr.open_rasterio(str(tif), mask_and_scale=True)
+    scaled_disk = scaled.terrio.clip(box, from_disk=True)
+    scaled_mem = scaled.terrio.clip(box, from_disk=False)
+    xr.testing.assert_identical(scaled_disk, scaled_mem)
+    assert np.isnan(scaled_disk.values[0, 0, 0])
+    assert scaled_disk.values[0, 0, 1] == pytest.approx(2 * 0.5 + 100.0)
+
+
 def test_clip_reproject_pad(files):
     da = txr.open_rasterio(files["dem"], masked=True)
     acc = da.terrio

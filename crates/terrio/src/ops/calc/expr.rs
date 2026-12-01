@@ -206,13 +206,27 @@ fn tokenize(s: &str) -> Result<Vec<Tok>> {
 /// Positional and keyword arguments of a call.
 type Args = (Vec<Expr>, Vec<(String, Expr)>);
 
+/// Maximum recursive nesting depth accepted by the expression parser (bounded to stay well
+/// within 2 MiB debug/WASM stacks across all precedence tiers).
+const MAX_DEPTH: usize = 64;
+
 struct Parser<'a> {
     toks: Vec<Tok>,
     pos: usize,
     src: &'a str,
+    depth: usize,
 }
 
 impl Parser<'_> {
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.err(format!("expression nesting depth exceeds {MAX_DEPTH}")));
+        }
+        self.depth += 1;
+        let out = f(self);
+        self.depth -= 1;
+        out
+    }
     fn peek(&self) -> &Tok {
         &self.toks[self.pos]
     }
@@ -271,7 +285,7 @@ impl Parser<'_> {
     fn not(&mut self) -> Result<Expr> {
         if self.is_keyword("not") {
             self.next();
-            return Ok(Expr::Not(Box::new(self.not()?)));
+            return self.with_depth(|p| Ok(Expr::Not(Box::new(p.not()?))));
         }
         self.comparison()
     }
@@ -333,14 +347,14 @@ impl Parser<'_> {
             _ => return self.power(),
         };
         self.next();
-        Ok(Expr::Unary(op, Box::new(self.unary()?)))
+        self.with_depth(|p| Ok(Expr::Unary(op, Box::new(p.unary()?))))
     }
 
     fn power(&mut self) -> Result<Expr> {
         let base = self.postfix()?;
         if *self.peek() == Tok::Op("**") {
             self.next();
-            let exp = self.unary()?;
+            let exp = self.with_depth(Self::unary)?;
             return Ok(Expr::Binary(BinOp::Pow, Box::new(base), Box::new(exp)));
         }
         Ok(base)
@@ -383,7 +397,7 @@ impl Parser<'_> {
             self.next();
             let Tok::Ident(method) = self.next() else { return Err(self.err("expected a method name after '.'")) };
             self.expect(Tok::LParen, "'(' after a method name")?;
-            let (mut args, kwargs) = self.args()?;
+            let (mut args, kwargs) = self.with_depth(Self::args)?;
             args.insert(0, e);
             e = Expr::Call(method, args, kwargs);
         }
@@ -395,7 +409,7 @@ impl Parser<'_> {
             Tok::Int(v) => Ok(Expr::Int(v)),
             Tok::Float(v) => Ok(Expr::Float(v)),
             Tok::LParen => {
-                let e = self.or()?;
+                let e = self.with_depth(Self::or)?;
                 self.expect(Tok::RParen, "')'")?;
                 Ok(e)
             }
@@ -417,7 +431,7 @@ impl Parser<'_> {
                 }
                 if *self.peek() == Tok::LParen {
                     self.next();
-                    let (args, kwargs) = self.args()?;
+                    let (args, kwargs) = self.with_depth(Self::args)?;
                     return Ok(Expr::Call(name, args, kwargs));
                 }
                 Ok(Expr::Name(name))
@@ -432,7 +446,7 @@ impl Expr {
     /// Parses an expression.
     pub fn parse(s: &str) -> Result<Self> {
         let s = s.trim().trim_matches('"');
-        let mut p = Parser { toks: tokenize(s)?, pos: 0, src: s };
+        let mut p = Parser { toks: tokenize(s)?, pos: 0, src: s, depth: 0 };
         let e = p.or()?;
         if *p.peek() != Tok::End {
             return Err(p.err(format!("unexpected {:?}", p.peek())));
@@ -519,5 +533,19 @@ mod tests {
         assert!(Expr::parse("A +").is_err());
         assert!(Expr::parse("A $ B").is_err());
         assert!(Expr::parse("f(A,").is_err());
+    }
+
+    #[test]
+    fn deeply_nested_expressions_are_rejected_without_stack_overflow() {
+        let parens = format!("{}A{}", "(".repeat(512), ")".repeat(512));
+        assert!(Expr::parse(&parens).unwrap_err().to_string().contains("depth"));
+        let nots = format!("{}A", "not ".repeat(512));
+        assert!(Expr::parse(&nots).unwrap_err().to_string().contains("depth"));
+        let unary = format!("{}A", "-".repeat(512));
+        assert!(Expr::parse(&unary).unwrap_err().to_string().contains("depth"));
+        let pows = format!("{}2", "2**".repeat(512));
+        assert!(Expr::parse(&pows).unwrap_err().to_string().contains("depth"));
+        let calls = format!("{}A{}", "abs(".repeat(512), ")".repeat(512));
+        assert!(Expr::parse(&calls).unwrap_err().to_string().contains("depth"));
     }
 }

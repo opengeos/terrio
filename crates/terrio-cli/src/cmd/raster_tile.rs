@@ -126,11 +126,10 @@ pub fn run(args: &Args) -> terrio::Result<()> {
 }
 
 fn read_mapml_template(path: &std::path::Path) -> terrio::Result<String> {
-    let file = std::fs::File::open(path)?;
-    let length = file.metadata()?.len();
-    bounded_template(file, length)
+    super::read_regular_file_string(path, terrio::ops::raster_publication::MAX_METADATA as u64, "MapML template")
 }
 
+#[cfg(test)]
 fn bounded_template(reader: impl std::io::Read, length: u64) -> terrio::Result<String> {
     use std::io::Read;
     let limit = terrio::ops::raster_publication::MAX_METADATA;

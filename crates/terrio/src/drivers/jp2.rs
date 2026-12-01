@@ -314,7 +314,9 @@ mod codec {
                 let comps = std::slice::from_raw_parts(img.comps, img.numcomps as usize);
                 let mut info = opj_get_cstr_info(codec);
                 let (tile, tile_origin, resolutions) = if info.is_null() {
-                    ((img.x1 - img.x0, img.y1 - img.y0), (img.x0, img.y0), 1)
+                    let w = img.x1.checked_sub(img.x0).ok_or_else(|| Error::InvalidData("JPEG 2000 image width underflow".into()))?;
+                    let h = img.y1.checked_sub(img.y0).ok_or_else(|| Error::InvalidData("JPEG 2000 image height underflow".into()))?;
+                    ((w, h), (img.x0, img.y0), 1)
                 } else {
                     let i = &*info;
                     let tccp = i.m_default_tile_info.tccp_info;
@@ -621,7 +623,12 @@ fn boxes(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
         let typ = [b[i + 4], b[i + 5], b[i + 6], b[i + 7]];
         let (header, total) = match len {
             0 => (8, b.len() - i),
-            1 if i + 16 <= b.len() => (16, u64::from_be_bytes(b[i + 8..i + 16].try_into().unwrap_or_default()) as usize),
+            1 if i + 16 <= b.len() => {
+                let Ok(total) = usize::try_from(u64::from_be_bytes(b[i + 8..i + 16].try_into().unwrap_or_default())) else {
+                    break;
+                };
+                (16, total)
+            }
             _ => (8, len),
         };
         if total < header || i.checked_add(total).is_none_or(|end| end > b.len()) {
@@ -1878,5 +1885,17 @@ mod tests {
                 .collect();
             assert_eq!(got.raster.data.to_f64_vec(), expected, "window {roles:?}");
         }
+    }
+
+    #[test]
+    fn boxes_stop_cleanly_on_oversized_extended_length() {
+        // An extended-size (XLBox, len=1) box whose 64-bit length is 2^32 + 16 would truncate to
+        // 16 on 32-bit/wasm32 with an unchecked cast; it must stop cleanly instead.
+        let mut data = Vec::new();
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(b"free");
+        data.extend_from_slice(&((1u64 << 32) + 16).to_be_bytes());
+        data.extend_from_slice(b"trailing");
+        assert!(super::boxes(&data).is_empty());
     }
 }
