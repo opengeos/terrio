@@ -363,3 +363,51 @@ fn pansharpened_band_declarations_match_gdal() {
         [(Some(0), "BD".to_string(), pairs(&[("X", "y")])), (None, "DSDOM".to_string(), pairs(&[("K", "v")]))]
     );
 }
+
+#[test]
+fn color_interp_names_read_as_gdal() {
+    let dir = tempfile::tempdir().unwrap();
+    let band = |n: usize, color: &str| {
+        format!(
+            r#"<VRTRasterBand dataType="Float32" band="{n}">{color}<SimpleSource><SourceFilename relativeToVRT="1">meta.tif</SourceFilename><SourceBand>1</SourceBand></SimpleSource></VRTRasterBand>"#
+        )
+    };
+    let xml = format!(
+        r#"<VRTDataset rasterXSize="32" rasterYSize="32">{}{}{}{}</VRTDataset>"#,
+        band(1, "<ColorInterp></ColorInterp>"),
+        band(2, "<ColorInterp> gray </ColorInterp>"),
+        band(3, "<ColorInterp>bogus</ColorInterp>"),
+        band(4, "<ColorInterp>RED</ColorInterp>"),
+    );
+    let r = open_both(&vrt(dir.path(), "colors.vrt", &xml));
+    // GDAL 3.12.1: an empty or unknown name is Undefined; names are matched without case.
+    let colors = r.band_metadata().iter().map(|b| b.color_interp.clone().unwrap()).collect::<Vec<_>>();
+    assert_eq!(colors, ["Undefined", "Gray", "Undefined", "Red"]);
+
+    pansharpen_sources(dir.path());
+    let xml = PANSHARPENED_VRT
+        .replace("<ColorInterp>Red</ColorInterp>", "<ColorInterp></ColorInterp>")
+        .replace("<ColorInterp>Blue</ColorInterp>", "<ColorInterp>blue</ColorInterp>");
+    let path = dir.path().join("pan.vrt");
+    std::fs::write(&path, xml).unwrap();
+    let r = open_both(path.to_str().unwrap());
+    let colors = r.band_metadata().iter().map(|b| b.color_interp.clone().unwrap()).collect::<Vec<_>>();
+    assert_eq!(colors, ["Undefined", "Undefined", "Blue"]);
+}
+
+#[test]
+fn streamed_geotiff_write_keeps_dataset_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = vrt(dir.path(), "rich.vrt", RICH_VRT);
+    let out = dir.path().join("streamed.tif");
+    let out = out.to_str().unwrap();
+    // Written a strip at a time from the VRT's sources, as `terrio convert` writes it.
+    terrio::open_raster_lazy(&path).unwrap().write(out, &Default::default()).unwrap();
+    let copy = terrio::open_raster_lazy(out).unwrap();
+    // `gdal_translate rich.vrt out.tif` (GDAL 3.12.1, `GDAL_PAM_ENABLED=NO`) keeps the default
+    // domain's DS_KEY=ds_value but not the CUSTOM_DS domain.
+    let items = copy.metadata().into_iter().filter(|(k, _)| k != "AREA_OR_POINT").collect::<Vec<_>>();
+    assert_eq!(items, pairs(&[("DS_KEY", "ds_value")]));
+    assert!(copy.metadata_item("DOMAIN_KEY", "CUSTOM_DS").is_none());
+    assert_eq!(copy.band_metadata()[0].description.as_deref(), Some("first <band>"));
+}

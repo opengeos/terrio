@@ -450,7 +450,9 @@ impl VirtualRaster {
         header.band_metadata = Vec::with_capacity(self.layout.bands.len());
         for (index, (band, element)) in self.layout.bands.iter().zip(band_elements).enumerate() {
             let mut declared = declared_band_metadata(element, index, &mut header.metadata_domains);
-            declared.color_interp = Some(band.color_interp.clone().unwrap_or_else(|| "Undefined".into()));
+            // GDAL's name for it, matched without case; `Undefined` when absent, empty or unknown.
+            declared.color_interp =
+                Some(band.color_interp.as_deref().map_or("Undefined", crate::geotiff::color_interpretation).to_string());
             header.band_metadata.push(declared);
         }
         declared_dataset_metadata(&self.root, &mut header);

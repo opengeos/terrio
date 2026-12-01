@@ -385,8 +385,8 @@ impl PansharpenVrt {
             .collect::<Result<Vec<_>>>()?;
         header.driver = crate::formats::RasterDriver::VRT;
         // What each output band's element declares, found by its number as for nodata above. Its
-        // `<ColorInterp>` is read as for a plain VRT band, `Undefined` when absent: GDAL does not
-        // take it from the spectral source band.
+        // `<ColorInterp>` is read as for a plain VRT band (GDAL's name, without case; `Undefined`
+        // when absent, empty or unknown): GDAL does not take it from the spectral source band.
         let mut domains = Vec::new();
         header.band_metadata = (0..self.outputs.len())
             .map(|i| {
@@ -396,8 +396,8 @@ impl PansharpenVrt {
                     .iter()
                     .find(|e| e.name == "VRTRasterBand" && e.attr("band").and_then(|v| v.trim().parse::<usize>().ok()) == Some(i + 1));
                 let mut band = element.map(|e| crate::ops::vrt::declared_band_metadata(e, i, &mut domains)).unwrap_or_default();
-                let color_interp = element.and_then(|e| e.child("ColorInterp")).map(|c| c.text.trim().to_string());
-                band.color_interp = Some(color_interp.unwrap_or_else(|| "Undefined".into()));
+                let color_interp = element.and_then(|e| e.child("ColorInterp")).map(|c| crate::geotiff::color_interpretation(&c.text));
+                band.color_interp = Some(color_interp.unwrap_or("Undefined").to_string());
                 band
             })
             .collect();

@@ -394,7 +394,8 @@ pub(crate) trait WindowSource: Send + Sync {
         None
     }
     /// Whether [`LazyRaster::read`] gives the dataset's metadata items, as the driver's eager
-    /// read does, rather than a window's.
+    /// read does, rather than a window's. A GeoTIFF written strip by strip from the source keeps
+    /// them too (`gdal_translate` copies them); otherwise it keeps `AREA_OR_POINT` alone.
     fn whole_read_keeps_metadata(&self) -> bool {
         false
     }
@@ -1878,16 +1879,14 @@ impl LazyRaster {
         let mut ds = self.read_window(window, &WindowOptions::default())?;
         // The whole image of a source read whole with its dataset's metadata items (which a
         // window leaves out), as its driver reads it eagerly.
-        if let Inner::Source(header, source) = &self.inner
-            && source.whole_read_keeps_metadata()
-        {
-            ds.raster.metadata = header.raster.metadata.clone();
-        }
         // The metadata domains a VRT declares describe the whole image too, as GDAL reports them.
-        if let Inner::Source(header, _) = &self.inner
-            && header.driver == RasterDriver::VRT
-        {
-            ds.metadata_domains = header.metadata_domains.clone();
+        if let Inner::Source(header, source) = &self.inner {
+            if source.whole_read_keeps_metadata() {
+                ds.raster.metadata = header.raster.metadata.clone();
+            }
+            if header.driver == RasterDriver::VRT {
+                ds.metadata_domains = header.metadata_domains.clone();
+            }
         }
         Ok(ds)
     }
