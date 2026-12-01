@@ -188,3 +188,117 @@ mod tests {
         assert!(super::transpose_axis(&repeated, "/x").is_err());
     }
 }
+
+#[derive(clap::Args)]
+pub struct CreateArgs {
+    /// New local NetCDF-4 destination; must not exist.
+    output: String,
+    /// Numeric group schema JSON file (dimensions, arrays, attributes; no payload).
+    schema: String,
+    /// Lossless DEFLATE level, 0–9; inferred chunks are capped at 8 MiB.
+    #[arg(long)]
+    deflate: Option<u8>,
+}
+#[derive(clap::Args)]
+pub struct WriteArgs {
+    /// Existing local supported numeric NetCDF-4 file; requires exclusive access.
+    input: String,
+    /// Absolute array path.
+    #[arg(long)]
+    array: String,
+    /// Zero-based starts in storage axis order (omit for a scalar).
+    #[arg(long, value_delimiter=',', num_args=1.., action=clap::ArgAction::Set)]
+    start: Vec<usize>,
+    /// Window shape (omit for a scalar).
+    #[arg(long, value_delimiter=',', num_args=1.., action=clap::ArgAction::Set)]
+    shape: Vec<usize>,
+    /// Exact native numeric type, such as Int64 or Float32.
+    #[arg(long)]
+    data_type: String,
+    /// Row-major little-endian raw window values.
+    #[arg(long)]
+    data: String,
+}
+#[derive(clap::Args)]
+pub struct AppendArgs {
+    /// Existing local supported numeric NetCDF-4 file; requires exclusive access.
+    input: String,
+    /// Absolute unlimited dimension path (root dimensions may omit /).
+    #[arg(long)]
+    dimension: String,
+    /// JSON list of {array, data_type, shape, data} batches; data paths are relative to this file.
+    /// Every array sharing dimension must appear once. I/O failures are not rolled back.
+    #[arg(long)]
+    batches: String,
+}
+/// Declare a numeric NetCDF-4 schema without supplying full array payloads.
+pub fn create(args: CreateArgs) -> Result<()> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let schema = multidim::Dataset::from_schema_json(&std::fs::read_to_string(args.schema)?)?;
+        multidim::NetcdfWriter::create_with_options(args.output, &schema, multidim::NetcdfOptions { deflate: args.deflate })?.close()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = args;
+        Err(Error::Unsupported("incremental NetCDF writes require a native filesystem build".into()))
+    }
+}
+/// Replace one arbitrary window, retaining untouched values and typed fill.
+pub fn write_window(args: WriteArgs) -> Result<()> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let data = multidim::Buffer {
+            data_type: terrio::ops::parse_data_type(&args.data_type)?,
+            shape: args.shape,
+            bytes: std::fs::read(args.data)?,
+        };
+        let mut writer = multidim::NetcdfWriter::open_update(args.input)?;
+        writer.write_window(&args.array, &args.start, &data)?;
+        writer.close()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = args;
+        Err(Error::Unsupported("incremental NetCDF writes require a native filesystem build".into()))
+    }
+}
+/// Append a fully prevalidated batch across a shared unlimited dimension.
+pub fn append(args: AppendArgs) -> Result<()> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Batch {
+            array: String,
+            data_type: String,
+            shape: Vec<usize>,
+            data: std::path::PathBuf,
+        }
+        let path = std::path::Path::new(&args.batches);
+        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let batches: Vec<Batch> = serde_json::from_str(&std::fs::read_to_string(path)?).map_err(invalid)?;
+        let buffers = batches
+            .into_iter()
+            .map(|b| {
+                Ok((
+                    b.array,
+                    multidim::Buffer {
+                        data_type: terrio::ops::parse_data_type(&b.data_type)?,
+                        shape: b.shape,
+                        bytes: std::fs::read(parent.join(b.data))?,
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let batches: Vec<_> = buffers.iter().map(|(array, data)| multidim::ArrayAppend { array, data }).collect();
+        let mut writer = multidim::NetcdfWriter::open_update(args.input)?;
+        writer.append(&args.dimension, &batches)?;
+        writer.close()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = args;
+        Err(Error::Unsupported("incremental NetCDF writes require a native filesystem build".into()))
+    }
+}

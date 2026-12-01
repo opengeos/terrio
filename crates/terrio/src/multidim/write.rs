@@ -1,7 +1,7 @@
 //! Numeric snapshots through the existing format writers.
 use super::*;
 
-fn valid_fill(value: &Value, dtype: DataType) -> bool {
+pub(super) fn valid_fill(value: &Value, dtype: DataType) -> bool {
     if matches!(dtype, DataType::F32 | DataType::F64) {
         if matches!(value.as_str(), Some("NaN" | "Infinity" | "-Infinity")) {
             return true;
@@ -27,6 +27,18 @@ fn valid_fill(value: &Value, dtype: DataType) -> bool {
             }
         }
     })
+}
+
+pub(super) fn validate_attribute(attrs: &Value, name: &str, dtype: DataType) -> Result<()> {
+    let value = attrs.get(name).ok_or_else(|| bad(format!("missing attribute '{name}'")))?;
+    let valid = match value {
+        Value::Array(values) => values.iter().all(|v| valid_fill(v, dtype)),
+        v => valid_fill(v, dtype),
+    };
+    if !valid {
+        return Err(bad(format!("attribute '{name}' is not representable in its declared type")));
+    }
+    Ok(())
 }
 
 pub(super) fn validate(dataset: &Dataset) -> Result<()> {
@@ -116,6 +128,10 @@ pub(super) fn write(dataset: &Dataset, destination: &str) -> Result<()> {
         if std::path::Path::new(destination).exists() {
             return Err(bad("destination already exists"));
         }
+        #[cfg(not(target_family = "wasm"))]
+        if super::netcdf_writer::can_stream(dataset) {
+            return super::netcdf_writer::snapshot(dataset, destination);
+        }
         let bytes = netcdf_bytes(dataset)?;
         #[cfg(not(target_family = "wasm"))]
         {
@@ -177,7 +193,7 @@ pub(crate) fn sample(value: &Value, t: DataType) -> Vec<u8> {
     }
 }
 #[cfg(feature = "netcdf-hdf5")]
-pub(super) fn netcdf_bytes(dataset: &Dataset) -> Result<Vec<u8>> {
+pub(super) fn netcdf_metadata(dataset: &Dataset) -> Result<crate::drivers::hdf5_write::File> {
     use crate::drivers::hdf5_write::{self, Attr, H5Type, Values};
     use std::collections::BTreeMap;
     fn dtype(t: DataType) -> H5Type {
@@ -405,7 +421,7 @@ pub(super) fn netcdf_bytes(dataset: &Dataset) -> Result<Vec<u8>> {
             shape: (!shape.is_empty()).then(|| shape.iter().map(|&n| n as u64).collect()),
             max_shape: unlimited
                 .then(|| array.info.dimensions.iter().map(|d| if d.unlimited { u64::MAX } else { d.size as u64 }).collect()),
-            data: array.read()?.bytes,
+            data: Vec::new(),
             fill,
             storage: hdf5_write::Storage { chunks: chunks.map(|c| c.into_iter().map(|n| n as u64).collect()), deflate: None },
             attrs: attributes,
@@ -435,7 +451,7 @@ pub(super) fn netcdf_bytes(dataset: &Dataset) -> Result<Vec<u8>> {
                     dtype: H5Type::Int { size: 4, signed: true },
                     shape: Some(vec![d.size as u64]),
                     max_shape: d.unlimited.then_some(vec![u64::MAX]),
-                    data: vec![0; d.size.checked_mul(4).ok_or_else(|| bad("dimension scale byte length overflows"))?],
+                    data: Vec::new(),
                     fill: vec![0; 4],
                     storage: hdf5_write::Storage { chunks: d.unlimited.then_some(vec![d.size.clamp(1, 256) as u64]), deflate: None },
                     attrs: vec![scale_text("NAME", &format!("This is a netCDF dimension but not a netCDF variable. {}", d.size))],
@@ -510,7 +526,28 @@ pub(super) fn netcdf_bytes(dataset: &Dataset) -> Result<Vec<u8>> {
     if let Some((name, _)) = file.datatypes.iter().find(|(_, t)| !hdf5_write::datatype_fits(t)) {
         return Err(bad(format!("compound type {name} is too large for a netCDF-4 object header (64 KiB)")));
     }
-    Ok(hdf5_write::encode(&file))
+    Ok(file)
+}
+
+#[cfg(feature = "netcdf-hdf5")]
+pub(super) fn netcdf_bytes(dataset: &Dataset) -> Result<Vec<u8>> {
+    let mut file = netcdf_metadata(dataset)?;
+    let arrays = dataset.root.arrays_recursive();
+    for (i, item) in file.datasets.iter_mut().enumerate() {
+        item.data = if let Some(array) = arrays.get(i) {
+            array.read()?.bytes
+        } else {
+            vec![
+                0;
+                item.shape
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .try_fold(4usize, |n, &s| n.checked_mul(s as usize).ok_or_else(|| bad("dimension scale byte length overflows")))?
+            ]
+        };
+    }
+    Ok(crate::drivers::hdf5_write::encode(&file))
 }
 
 #[cfg(all(test, any(feature = "netcdf-hdf5", feature = "zarr")))]

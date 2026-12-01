@@ -4645,3 +4645,54 @@ checks 12-band pixel-interleaved windows with caps of 1, 2 and 16, concurrent re
 and reads after fork. Decoder and band-copy workers share the cap, counting the caller.
 Pending-fork and occupied-pool controls check serial fallback and copy completion without
 waiting for the CPU pool.
+
+
+## Incremental NetCDF-4 writes
+
+`cargo test -p terrio --test netcdf_incremental` exercises metadata-only declarations,
+compressed out-of-order/overlapping windows, cross-chunk and partial edges, skipped typed fill,
+scalar CRS, repeated dimensions, inherited dimension identity, exact signed Int64 values above
+2^53, numeric attribute widths, empty/nonempty append and two update reopens. The prior byte
+encoder supplies version-1 chunk B-tree input. Batch/window validation failures preserve extents
+and values, dropped creations remain unpublished, and a concurrently created destination is
+never replaced. `cargo test -p terrio-cli --test multidim` covers schema/window/append commands
+and MCP discovery/write annotations. Python checks the same APIs, dtype mismatches, inconsistent
+record counts, fill, exact integers and byte-order normalization with
+`python -m pytest python/tests/test_netcdf_incremental.py python/tests/test_multidim.py`.
+
+Existing multidimensional snapshot and NetCDF reader tests remain required: they cover native
+numeric and compound attribute snapshots (the latter use the compatible buffered encoder),
+classic CDF and explicit byte exports. Library WASM builds and existing Node multidimensional
+read/byte-export tests confirm that the native filesystem dependency does not enter WASM.
+Native oracle and resource-measurement evidence is recorded separately from these portable tests;
+prevalidation does not qualify an I/O failure as atomic or a process interruption as recoverable.
+
+The synthetic native comparison requires NumPy, h5py and netCDF4-python, with no downloaded
+data or GDAL. Run `python scripts/compare_incremental_netcdf.py --terrio target/release/terrio --json`
+or `python scripts/conformance.py . --only netcdf-incremental` with the intended binary selected.
+It reads all three mask resolutions with both native libraries, checks actual HDF5 scale targets,
+exact numeric types/attributes/fill/coordinates, overlapping edge windows and streamed copies,
+and appends complete batches to empty and populated netCDF-C files across two reopens.
+The rejected-only native update must preserve the complete original file bytes.
+The private source-window regression records logical reads of a 16 MiB array, for explicit and
+inferred chunks. A separate 16 MiB NetCDF payload uses counted reader storage to bound both the
+largest physical range and total transferred bytes during a native snapshot.
+
+The counted snapshot fixture measured 25,189,718 encoded source bytes and 16,777,216 numeric
+payload bytes. Copying requested 25,628,672 source bytes after metadata, with a largest physical
+range of 32,768 bytes. These counts include chunk-index traffic and qualify the fixture's I/O;
+they do not promise that index memory or I/O is constant for arbitrary files.
+
+The same native script includes an explicitly synthetic IMERG-layout HDF5 group: `Grid/lat`,
+`Grid/lon`, and `Grid/precipitation` in time/lon/lat storage order, Float32 `mm/hr`, typed -9999
+fill and valid zero. It checks a selected read and streamed NetCDF copy against the native
+libraries, and refuses updates to the raw anonymous-axis HDF input before mutation. This fixture
+does not qualify an actual IMERG provider granule or regional acquisition/registration route.
+
+An optimized Linux run declared a 16 GiB UInt8 array (`[64, 16384, 16384]`, chunks
+`[1, 256, 256]`, DEFLATE level 1) and submitted 1 GiB through a reused 8 MiB buffer, writing
+four frames in 512-row stripes with alternating zero/xorshift-generated samples. Peak RSS was
+24,636 KiB (about 24.1 MiB), process runtime 23.2096 s, and finalized output 985,687,942 bytes.
+The source was generated in memory, with no source-file I/O; the counted-storage copy above
+measures read traffic separately. This is one shared-host measurement, with no cross-library
+speed or compression comparison. Index memory remains dependent on the file's chunk layout.

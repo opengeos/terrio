@@ -82,8 +82,11 @@ extensions. Source compression settings are not copied; snapshots are uncompress
 
 Zarr snapshots iterate source chunks and keep one output chunk in memory. When the source
 has no chunk shape, inferred chunks are capped at 8 MiB in both snapshot formats;
-source-declared chunk shapes are preserved where valid. netCDF serialization
-currently materializes its numeric arrays before encoding the file. A snapshot containing an
+source-declared chunk shapes are preserved where valid. Native netCDF snapshots stream
+source hyperslabs through the incremental writer, with payload memory bounded by active chunks
+plus the submitted window and backend index metadata. Compound-attribute snapshots retain the
+existing buffered encoder because the native backend cannot declare shaped compound attributes.
+Explicit netCDF byte exports and WASM serialization also materialize the encoded output. A snapshot containing an
 unsupported payload fails explicitly rather than silently dropping that array.
 Native snapshots stage their output before publishing it to a new destination. An unreadable
 source chunk leaves no partial destination; an existing destination is never replaced.
@@ -250,3 +253,110 @@ allocation counts, peak RSS or retained-input measurements. No forced GC is used
 capacity growth or a nonshrinking heap alone is not evidence of a leak. Benchmark
 workers do not execute the conformance suite's explicit `memory.grow`. Worker
 startup, termination and input transfer are outside the timed decode sections.
+
+
+## Incremental native NetCDF-4 writes
+
+`NetcdfWriter` declares dimensions and arrays without allocating their payloads, writes arbitrary
+windows, and reopens supported NetCDF-4 files for updates and shared record appends. It uses
+`rust-hdf5` for native HDF5 encoding and chunk indexes, with pure-Rust DEFLATE. The existing
+readers, classic CDF writers, Zarr stores and JavaScript/WASM byte APIs remain available.
+The incremental filesystem API is native only; Pyodide and JavaScript continue to use byte exports.
+
+Declare a schema with the existing Rust `Dataset`, `Group`, `Dimension` and `ArrayInfo` types and
+`Array::declare(info)`, which has no readable payload. `Group::set_attribute_type` and
+`Array::set_attribute_type` declare numeric attribute widths and validate representability.
+`Dataset::from_schema_json` is the shared declaration format used by Python and the CLI:
+
+```python
+import numpy as np
+import terrio
+
+schema = {
+    "dimensions": [
+        {"name": "time", "size": 0, "unlimited": True, "indexing_variable": "time"},
+        {"name": "station", "size": 2},
+    ],
+    "arrays": [
+        {"name": "time", "data_type": "Int64", "dimensions": ["time"], "chunks": [3]},
+        {"name": "value", "data_type": "Float32", "dimensions": ["time", "station"],
+         "chunks": [3, 2], "attributes": {"_FillValue": "NaN", "valid_range": [-1, 5]},
+         "attribute_types": {"valid_range": "Float32"}},
+        {"name": "mask", "data_type": "Byte", "dimensions": ["time", "station"],
+         "chunks": [3, 2], "attributes": {"_FillValue": 255}},
+    ],
+}
+with terrio.NetcdfWriter.create("observations.nc", schema, deflate=1) as writer:
+    writer.append("time", {
+        "time": np.array([0, 3600], dtype="int64"),
+        "value": np.array([[0, -1], [2, 3]], dtype="float32"),
+        "mask": np.zeros((2, 2), dtype="uint8"),
+    })
+with terrio.NetcdfWriter.open_update("observations.nc") as writer:
+    writer.write_window("mask", [1, 1], np.array([[1]], dtype="uint8"))
+```
+
+Groups accept `attributes`, `attribute_types`, `dimensions`, `arrays` and child `groups`.
+Child groups declare a local `name`; arrays reference visible dimensions by local name or
+absolute defining path. Dimension `indexing_variable` may be a local or absolute array path.
+Scalar arrays have no dimensions. Numeric attribute types use the same names as array types.
+Nonfinite floating attributes and fill use the strings `NaN`, `Infinity` and `-Infinity`.
+Integers stay integers, including signed and unsigned 64-bit values beyond f64 precision.
+Unknown schema fields and inconsistent shared dimension declarations are errors.
+
+Rust `NetcdfWriter::create_with_options(path, &schema, NetcdfOptions { deflate: Some(1) })`
+selects DEFLATE level 0–9; `create` defaults to uncompressed chunks. Explicit chunks are retained
+on unlimited axes and clamped to fixed-axis lengths. Inferred chunks have at most 8 MiB of
+decoded payload. `write_window(array, start, &Buffer)` checks exact dtype, byte length and all
+bounds before writing. Windows can arrive out of order, overlap and cross chunk boundaries.
+Unwritten elements keep the typed `_FillValue`, or zero when no fill is declared.
+Rank-zero arrays and partial edge chunks are supported. The submitted window can itself be
+large: callers control its size. Backend chunk-index metadata grows with chunk count, depending on storage layout;
+this API does not promise constant total memory independent of file size.
+
+`append(dimension, &[ArrayAppend { array, data: &buffer }, ...])` requires every numeric array
+sharing the selected unlimited dimension, including its coordinate, bounds and masks, exactly
+once. All batches must have the same positive record count and cover every other current axis.
+Repeated occurrences of the record dimension in one array are refused. The complete batch is
+validated before any extent changes. Reopening validates actual HDF5 `DIMENSION_LIST` object
+identity and shared current/maximum extents, rather than accepting matching lengths alone.
+Existing dimension objects and prefix values are retained. Classic CDF files, anonymous HDF5
+axes, unsupported payloads/metadata and inconsistent scale relationships cannot be updated.
+The supported native layouts include Terrio's previous version-1 chunk B-tree files and
+netCDF-C files with supported lossless filters. Incremental create/update refuses compound
+attributes before opening for mutation; ordinary snapshot copies preserve them through the
+existing buffered encoder.
+
+Creation stages a private temporary file. Explicit `close()` finalizes HDF5 metadata,
+synchronizes the file, and publishes it without replacing an existing destination, including
+one created concurrently. Dropping a new writer, or raising inside its Python context, discards
+staged output. Interruption can leave a private temporary file, but publishes no new destination.
+Unreadable source chunks during `Dataset::write`, `mdconvert` or `mdmosaic` leave
+no published destination. File close does not synchronize the containing directory; applications
+needing that durability must supply their own publication policy.
+
+Updates require exclusive access until close and change the existing file in place. The backend
+is opened for mutation only after a complete write/append preflight succeeds. A session containing
+only rejected operations or zero-sized windows leaves the original file bytes untouched. Validation
+errors after accepted operations do not add further mutations. An I/O error during a window or append can leave
+some chunks written, unequal extents or incomplete trailing records; the writer then refuses
+further mutations. Close finalizes what the backend can write and reports failure. Process
+interruption before successful close can leave a file with missing/unfinalized metadata, which
+may be unreadable. There is no rollback, transaction, multiwriter or crash recovery guarantee.
+Use an application-level copy/staging policy when old-or-new publication is required. Handle
+explicit close errors; flush and automatic drop cannot report successful finalization.
+
+CLI commands expose the same operations as MCP tools with write annotations:
+
+```sh
+terrio mdcreate observations.nc schema.json --deflate 1
+terrio mdwrite observations.nc --array mask --start 1,1 --shape 1,1 \
+  --data-type Byte --data mask-window.bin
+terrio mdappend observations.nc --dimension time --batches batch.json
+```
+
+Window data is row-major little-endian numeric bytes. Append JSON is a list of objects with
+`array`, `data_type`, `shape` and `data` (a raw byte file path, relative to the batch JSON).
+For example, one coordinate entry is
+`{"array":"time","data_type":"Int64","shape":[2],"data":"time.bin"}`; include the value
+and mask entries in the same list. Each CLI update closes before returning.

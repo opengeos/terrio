@@ -401,7 +401,10 @@ if _sys.platform == "emscripten":
     # Native filesystem partitioning is absent from the Pyodide extension.
     __all__ = [name for name in __all__ if name != "partition"]
 else:
+    from terrio._terrio import NetcdfWriter as NetcdfWriter
     from terrio._terrio import partition as partition
+
+    __all__.append("NetcdfWriter")
 
 
 def iter_features(

@@ -12,8 +12,13 @@ use wbraster::raster::RasterData;
 mod mosaic;
 #[cfg(feature = "netcdf-hdf5")]
 mod netcdf;
+#[cfg(all(feature = "netcdf-hdf5", not(target_family = "wasm")))]
+mod netcdf_writer;
+mod schema;
 pub(crate) mod write;
 pub use mosaic::{MosaicOptions, mosaic};
+#[cfg(all(feature = "netcdf-hdf5", not(target_family = "wasm")))]
+pub use netcdf_writer::{ArrayAppend, NetcdfOptions, NetcdfWriter};
 
 fn bad(message: impl std::fmt::Display) -> Error {
     Error::InvalidArgument(format!("multidim: {message}"))
@@ -172,6 +177,12 @@ impl std::fmt::Debug for StringSource {
     }
 }
 impl Group {
+    /// Declares the native type of a numeric attribute already present in `attributes`.
+    pub fn set_attribute_type(&mut self, name: &str, data_type: DataType) -> Result<()> {
+        write::validate_attribute(&self.attributes, name, data_type)?;
+        self.attribute_types.numeric.insert(name.into(), data_type);
+        Ok(())
+    }
     /// Constructs an empty group at an absolute path.
     pub fn new(given: &str) -> Self {
         let p = if given.trim_matches('/').is_empty() { "/".into() } else { format!("/{}", given.trim_matches('/')) };
@@ -220,6 +231,16 @@ pub struct Dataset {
     pub root: Group,
 }
 impl Dataset {
+    /// Declares a numeric dataset from a JSON group schema without allocating array payloads.
+    /// Groups contain `attributes`, optional numeric `attribute_types`, `dimensions`, `arrays`
+    /// and child `groups`. Dimensions declare `name`, `size`, optional `unlimited` and
+    /// `indexing_variable`; arrays declare `name`, `data_type`, dimension names/paths, optional
+    /// `chunks`, `attributes`, `attribute_types` and `coordinates`. Children declare a local
+    /// `name`. Attribute types use the same names as array types (for example `Int64`).
+    /// Unknown fields, dimension references and unrepresentable typed attributes are errors.
+    pub fn from_schema_json(json: &str) -> Result<Self> {
+        schema::parse(json)
+    }
     /// Looks up a group by absolute path (`"/"` or `""` returns the root group).
     pub fn group(&self, given: &str) -> Option<&Group> {
         let p = if given.trim_matches('/').is_empty() { "/".into() } else { format!("/{}", given.trim_matches('/')) };
@@ -250,6 +271,8 @@ impl Dataset {
     }
     /// Writes a numeric snapshot, retaining coordinates, dimensions, attributes and chunk shapes.
     /// The destination extension selects netCDF-4 (`.nc`) or Zarr v2 (`.zarr`).
+    /// Native numeric netCDF snapshots copy bounded source windows; compound attributes use
+    /// the existing buffered encoder. Explicit byte exports and WASM remain buffered.
     pub fn write(&self, destination: &str) -> Result<()> {
         write::write(self, destination)
     }
@@ -287,6 +310,12 @@ impl Dataset {
 }
 #[derive(Clone)]
 pub(crate) enum Source {
+    Declared,
+    #[cfg(test)]
+    Observed {
+        source: Arc<Source>,
+        windows: Arc<std::sync::Mutex<Vec<Vec<usize>>>>,
+    },
     Memory(Arc<Vec<u8>>),
     Mosaic(Arc<mosaic::MosaicSource>),
     #[cfg(feature = "netcdf-hdf5")]
@@ -311,6 +340,21 @@ impl std::fmt::Debug for Array {
     }
 }
 impl Array {
+    /// Declares a numeric array without allocating or supplying its payload.
+    /// Read attempts fail; use it in a schema passed to `NetcdfWriter::create`
+    /// on native builds, then submit windows separately.
+    pub fn declare(info: ArrayInfo) -> Result<Self> {
+        if info.chunks.as_ref().is_some_and(|c| c.len() != info.dimensions.len() || c.contains(&0)) {
+            return Err(bad("chunk shape must have one positive size per dimension"));
+        }
+        Ok(Self { info, source: Source::Declared, attribute_types: AttributeTypes::new() })
+    }
+    /// Declares the native type of a numeric attribute already present in `info.attributes`.
+    pub fn set_attribute_type(&mut self, name: &str, data_type: DataType) -> Result<()> {
+        write::validate_attribute(&self.info.attributes, name, data_type)?;
+        self.attribute_types.numeric.insert(name.into(), data_type);
+        Ok(())
+    }
     /// Constructs an array from native little-endian row-major numeric bytes.
     pub fn from_bytes(info: ArrayInfo, bytes: Vec<u8>) -> Result<Self> {
         let shape: Vec<_> = info.dimensions.iter().map(|d| d.size).collect();
@@ -344,6 +388,23 @@ impl Array {
         self.view().read()
     }
 }
+fn read_source(source: &Source, array: &Array, axes: &[Selection], size: usize) -> Result<Vec<u8>> {
+    match source {
+        #[cfg(test)]
+        Source::Observed { source, windows } => {
+            windows.lock().expect("read observations").push(axes.iter().map(|s| s.count).collect());
+            read_source(source, array, axes, size)
+        }
+        Source::Declared => Err(bad("declared array has no readable payload")),
+        Source::Memory(b) => select_bytes(b, &array.shape(), axes, size),
+        Source::Mosaic(source) => source.read(axes),
+        #[cfg(feature = "netcdf-hdf5")]
+        Source::Netcdf(file) => netcdf::read(file, &array.info.path, array.info.data_type, axes),
+        #[cfg(feature = "zarr")]
+        Source::Zarr(source) => source.read(axes),
+    }
+}
+
 /// One source-axis hyperslab selection.
 #[derive(Debug, Clone)]
 pub(crate) struct Selection {
@@ -461,14 +522,7 @@ impl View {
         if n == 0 {
             return Ok(Buffer { data_type: self.data_type(), shape, bytes: Vec::new() });
         }
-        let raw = match &self.array.source {
-            Source::Mosaic(source) => source.read(&self.axes)?,
-            Source::Memory(b) => select_bytes(b, &self.array.shape(), &self.axes, size)?,
-            #[cfg(feature = "netcdf-hdf5")]
-            Source::Netcdf(f) => netcdf::read(f, &self.array.info.path, self.data_type(), &self.axes)?,
-            #[cfg(feature = "zarr")]
-            Source::Zarr(s) => s.read(&self.axes)?,
-        };
+        let raw = read_source(&self.array.source, &self.array, &self.axes, size)?;
         if raw.len() != bytes {
             return Err(Error::InvalidData("multidim: backend returned the wrong byte length".into()));
         }

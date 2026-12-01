@@ -83,6 +83,12 @@ enum Command {
     Mdconvert(cmd::multidim::ConvertArgs),
     /// Mosaic multidimensional arrays by dimension coordinates.
     Mdmosaic(cmd::multidim::MosaicArgs),
+    /// Declare a numeric NetCDF-4 schema without payloads.
+    Mdcreate(cmd::multidim::CreateArgs),
+    /// Replace an arbitrary numeric NetCDF-4 window.
+    Mdwrite(cmd::multidim::WriteArgs),
+    /// Append shared records to an unlimited NetCDF-4 dimension.
+    Mdappend(cmd::multidim::AppendArgs),
     /// Inspect a hyperspectral scene and its wavelengths.
     Hsinfo(cmd::hyperspectral::InfoArgs),
     /// Extract a hyperspectral signature at a point or pixel.
@@ -522,6 +528,9 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>) -> i32
         Command::Mdread(a) => cmd::multidim::read(a),
         Command::Mdconvert(a) => cmd::multidim::convert(a),
         Command::Mdmosaic(a) => cmd::multidim::mosaic(a),
+        Command::Mdcreate(a) => cmd::multidim::create(a),
+        Command::Mdwrite(a) => cmd::multidim::write_window(a),
+        Command::Mdappend(a) => cmd::multidim::append(a),
         Command::Hsinfo(a) => cmd::hyperspectral::info(a),
         Command::Hsextract(a) => cmd::hyperspectral::extract(a),
         Command::Hsexport(a) => cmd::hyperspectral::export(a),

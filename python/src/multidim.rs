@@ -6,6 +6,8 @@ use terrio::multidim::{self, ArrayInfo, View};
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMdDataset>()?;
+    #[cfg(not(target_family = "wasm"))]
+    m.add_class::<PyNetcdfWriter>()?;
     m.add_class::<PyMdArray>()?;
     m.add_function(wrap_pyfunction!(open_multidim, m)?)?;
     m.add_function(wrap_pyfunction!(mosaic_multidim, m)?)?;
@@ -252,4 +254,102 @@ fn mosaic_multidim(
         })
         .py()?;
     Ok(PyMdDataset { inner })
+}
+
+/// Incremental native NetCDF-4 schema, window and shared-record-batch writes.
+#[cfg(not(target_family = "wasm"))]
+#[pyclass(module = "terrio", name = "NetcdfWriter")]
+pub struct PyNetcdfWriter {
+    inner: Option<multidim::NetcdfWriter>,
+}
+#[cfg(not(target_family = "wasm"))]
+fn numeric_buffer(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<multidim::Buffer> {
+    let np = py.import("numpy")?;
+    let array = np.call_method1("asarray", (data,))?;
+    let name: String = array.getattr("dtype")?.getattr("name")?.extract()?;
+    use terrio::DataType::*;
+    let data_type = match name.as_str() {
+        "uint8" => U8,
+        "int8" => I8,
+        "uint16" => U16,
+        "int16" => I16,
+        "uint32" => U32,
+        "int32" => I32,
+        "uint64" => U64,
+        "int64" => I64,
+        "float32" => F32,
+        "float64" => F64,
+        _ => return Err(invalid("window values must have a native integer or float NumPy dtype")),
+    };
+    let shape = array.getattr("shape")?.extract()?;
+    let array = array.call_method1("astype", (dtype(data_type),))?;
+    let bytes = array.call_method1("tobytes", ("C",))?.extract()?;
+    Ok(multidim::Buffer { data_type, shape, bytes })
+}
+#[cfg(not(target_family = "wasm"))]
+#[pymethods]
+impl PyNetcdfWriter {
+    /// Stage a new numeric NetCDF-4 file. schema is a JSON-schema dictionary or MultidimDataset;
+    /// payloads are ignored. No destination is published until close succeeds.
+    #[staticmethod]
+    #[pyo3(signature=(destination, schema, *, deflate=None))]
+    fn create(py: Python<'_>, destination: &Bound<'_, PyAny>, schema: &Bound<'_, PyAny>, deflate: Option<u8>) -> PyResult<Self> {
+        let destination = path(destination)?;
+        let dataset = if let Ok(dataset) = schema.cast::<PyMdDataset>() {
+            dataset.try_borrow().map_err(|e| invalid(e.to_string()))?.inner.clone()
+        } else {
+            let json: String = py.import("json")?.call_method1("dumps", (schema,))?.extract()?;
+            multidim::Dataset::from_schema_json(&json).py()?
+        };
+        let inner = py
+            .detach_result(|| multidim::NetcdfWriter::create_with_options(destination, &dataset, multidim::NetcdfOptions { deflate }))
+            .py()?;
+        Ok(Self { inner: Some(inner) })
+    }
+    /// Open a supported existing numeric NetCDF-4 file for exclusive in-place updates.
+    #[staticmethod]
+    fn open_update(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let source = path(source)?;
+        Ok(Self { inner: Some(py.detach_result(|| multidim::NetcdfWriter::open_update(source)).py()?) })
+    }
+    /// Replace a window within current extents using exact native NumPy values.
+    fn write_window(&mut self, py: Python<'_>, array: &str, start: Vec<usize>, data: &Bound<'_, PyAny>) -> PyResult<()> {
+        let data = numeric_buffer(py, data)?;
+        let writer = self.inner.as_mut().ok_or_else(|| invalid("writer is closed"))?;
+        py.detach_result(|| writer.write_window(array, &start, &data)).py()
+    }
+    /// Append a dictionary mapping every array sharing dimension to a complete NumPy batch.
+    /// Validation precedes mutation; I/O failure or interruption is not rolled back.
+    fn append(&mut self, py: Python<'_>, dimension: &str, batches: &Bound<'_, PyDict>) -> PyResult<()> {
+        let buffers =
+            batches.iter().map(|(name, data)| Ok((name.extract::<String>()?, numeric_buffer(py, &data)?))).collect::<PyResult<Vec<_>>>()?;
+        let batches: Vec<_> = buffers.iter().map(|(name, data)| multidim::ArrayAppend { array: name, data }).collect();
+        let writer = self.inner.as_mut().ok_or_else(|| invalid("writer is closed"))?;
+        py.detach_result(|| writer.append(dimension, &batches)).py()
+    }
+    /// Finalize metadata, synchronize the file and publish new output without replacing a file.
+    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
+        let writer = self.inner.take().ok_or_else(|| invalid("writer is closed"))?;
+        py.detach_result(|| writer.close()).py()
+    }
+    fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
+        if slf.inner.is_none() {
+            return Err(invalid("writer is closed"));
+        }
+        Ok(slf)
+    }
+    fn __exit__(
+        &mut self,
+        py: Python<'_>,
+        exception_type: &Bound<'_, PyAny>,
+        _exception: &Bound<'_, PyAny>,
+        _traceback: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        if exception_type.is_none() {
+            self.close(py)
+        } else {
+            self.inner.take();
+            Ok(())
+        }
+    }
 }

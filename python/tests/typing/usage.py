@@ -461,6 +461,7 @@ def main() -> None:
         points(tmp)
         rio(tmp)
         xarray_api(tmp)
+        incremental_netcdf(tmp)
     try:
         terrio.open_raster("does-not-exist.tif")
     except terrio.NotFoundError as e:
@@ -481,6 +482,27 @@ def analysis_adapters(
     means: NDArray[Any] = stream.finish()["mean"]
     print(means, reducer.feature_count, reducer.stats)
     return zonal, parts
+
+
+def incremental_netcdf(directory: Path) -> None:
+    schema: dict[str, Any] = {
+        "dimensions": [{"name": "time", "size": 0, "unlimited": True, "indexing_variable": "time"}],
+        "arrays": [
+            {"name": "time", "data_type": "Int64", "dimensions": ["time"]},
+            {"name": "value", "data_type": "Float32", "dimensions": ["time"]},
+        ],
+    }
+    path = directory / "incremental.nc"
+    with terrio.NetcdfWriter.create(path, schema, deflate=1) as writer:
+        writer.append(
+            "time",
+            {
+                "time": np.array([9007199254741001], dtype="int64"),
+                "value": np.array([0], dtype="float32"),
+            },
+        )
+    with terrio.NetcdfWriter.open_update(path) as writer:
+        writer.write_window("value", [0], np.array([-1], dtype="float32"))
 
 
 if __name__ == "__main__":
