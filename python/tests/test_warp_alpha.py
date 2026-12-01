@@ -32,7 +32,7 @@ def _rgba_arrays(size: int = 16) -> np.ndarray:
     return np.stack([r, g, b, a])
 
 
-def _write_rgba(path, data: np.ndarray, *, tag_alpha: bool = True, crs: str = "EPSG:3857") -> str:
+def _write_raster(path, data: np.ndarray, *, tag_alpha: bool = True, crs: str = "EPSG:3857") -> str:
     count, height, width = data.shape
     with terrio.rio.open(
         str(path),
@@ -59,9 +59,8 @@ def _write_rgba(path, data: np.ndarray, *, tag_alpha: bool = True, crs: str = "E
 def test_warp_alpha_options_and_auto_detection(tmp_path):
     """Auto-detection, opt-out, explicit 1-based bands, dst_alpha, and compositing."""
     rgba_data = _rgba_arrays(16)
-    rgba_path = _write_rgba(tmp_path / "rgba.tif", rgba_data, tag_alpha=True)
-    rgb_path = _write_rgba(tmp_path / "rgb.tif", rgba_data[:3], tag_alpha=False)
-    untagged_path = _write_rgba(tmp_path / "untagged.tif", rgba_data[:3], tag_alpha=False)
+    rgba_path = _write_raster(tmp_path / "rgba.tif", rgba_data, tag_alpha=True)
+    rgb_path = _write_raster(tmp_path / "rgb.tif", rgba_data[:3], tag_alpha=False)
 
     # Auto-detect matches explicit src_alpha=4, dst_alpha=4 and preserves Alpha interpretation.
     for method in ("near", "bilinear", "cubic"):
@@ -99,10 +98,10 @@ def test_warp_alpha_options_and_auto_detection(tmp_path):
 
     # src_alpha=True / "last" with dst_alpha=False drops the last band of an untagged 3-band raster.
     dropped = terrio.warp(
-        untagged_path, ts=(20, 20), resampling="bilinear", src_alpha=True, dst_alpha=False
+        rgb_path, ts=(20, 20), resampling="bilinear", src_alpha=True, dst_alpha=False
     )
     dropped_last = terrio.warp(
-        untagged_path, ts=(20, 20), resampling="bilinear", src_alpha="last", dst_alpha="none"
+        rgb_path, ts=(20, 20), resampling="bilinear", src_alpha="last", dst_alpha="none"
     )
     assert dropped.count == 2
     np.testing.assert_array_equal(dropped.read(), dropped_last.read())
@@ -121,8 +120,8 @@ def test_warp_alpha_options_and_auto_detection(tmp_path):
     top = np.zeros((4, 8, 8), dtype="uint8")
     top[2] = 100
     top[3] = 128
-    bot_path = _write_rgba(tmp_path / "bot.tif", bot, tag_alpha=True)
-    top_path = _write_rgba(tmp_path / "top.tif", top, tag_alpha=True)
+    bot_path = _write_raster(tmp_path / "bot.tif", bot, tag_alpha=True)
+    top_path = _write_raster(tmp_path / "top.tif", top, tag_alpha=True)
     comp = terrio.warp([bot_path, top_path], resampling="bilinear").read()
     assert int(comp[0, 4, 4]) in (99, 100)
     assert int(comp[2, 4, 4]) in (50, 51)
@@ -142,7 +141,7 @@ def test_warp_alpha_options_and_auto_detection(tmp_path):
 )
 def test_warp_rgba_matches_gdal_byte_identically(gdal, tmp_path, resampling):
     """4-band Byte RGBA warp with holes, edges and partial alpha matches GDAL byte-for-byte."""
-    rgba_path = _write_rgba(tmp_path / "rgba.tif", _rgba_arrays(16), tag_alpha=True)
+    rgba_path = _write_raster(tmp_path / "rgba.tif", _rgba_arrays(16), tag_alpha=True)
 
     # Upsampling (16x16 -> 24x24)
     expected = gdal.Warp(
@@ -164,8 +163,8 @@ def test_warp_rgba_matches_gdal_byte_identically(gdal, tmp_path, resampling):
 def test_warp_alpha_flags_and_compositing_match_gdal(gdal, tmp_path, resampling):
     """Opt-out, dst_alpha creation, and multi-source RGBA compositing match GDAL byte-for-byte."""
     rgba_data = _rgba_arrays(16)
-    rgba_path = _write_rgba(tmp_path / "rgba.tif", rgba_data, tag_alpha=True)
-    rgb_path = _write_rgba(tmp_path / "rgb.tif", rgba_data[:3], tag_alpha=False)
+    rgba_path = _write_raster(tmp_path / "rgba.tif", rgba_data, tag_alpha=True)
+    rgb_path = _write_raster(tmp_path / "rgb.tif", rgba_data[:3], tag_alpha=False)
 
     # Disable auto-detected source alpha (-nosrcalpha)
     expected_off = gdal.Warp(
@@ -194,7 +193,7 @@ def test_warp_alpha_flags_and_compositing_match_gdal(gdal, tmp_path, resampling)
     top = rgba_data.copy()
     top[0] = (255 - top[0]).astype("uint8")
     top[3] = np.where(top[3] > 0, 128, 0).astype("uint8")
-    top_path = _write_rgba(tmp_path / "top.tif", top, tag_alpha=True)
+    top_path = _write_raster(tmp_path / "top.tif", top, tag_alpha=True)
     comp_path = str(tmp_path / f"gdal_comp_{resampling}.tif")
     expected_comp = gdal.Warp(
         comp_path,

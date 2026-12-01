@@ -1559,13 +1559,24 @@ impl AlphaLayout {
     }
 }
 
-/// GDAL 3.13.3's default `SRC_ALPHA_MAX` / `DST_ALPHA_MAX` for a band data type
-/// (`GDALWarpSrcAlphaMasker` / `GDALWarpDstAlphaMasker` in `alg/gdalwarpoperation.cpp`).
-fn alpha_max(dt: DataType) -> f64 {
-    match dt {
-        DataType::U16 => 65535.0,
-        DataType::I16 => 32767.0,
-        DataType::I8 => 127.0,
+/// GDAL 3.13.3's default `SRC_ALPHA_MAX` / `DST_ALPHA_MAX` for a band data type and optional
+/// packed bit width (`NBITS` in `IMAGE_STRUCTURE`), matching `GDALWarpSrcAlphaMasker` /
+/// `GDALWarpDstAlphaMasker` in `alg/gdalwarpoperation.cpp`: `2^bits - 1` when `bits` is narrower
+/// than the integer container width, `65535` for `UInt16`, `32767` for `Int16`, `127` for `Int8`,
+/// and `255` otherwise (including `Float32` and `Float64`, which GDAL scales on `0..255` by
+/// default).
+fn alpha_max(dt: DataType, bits: Option<u16>) -> f64 {
+    let width = match dt {
+        DataType::U8 | DataType::I8 => 8,
+        DataType::U16 | DataType::I16 => 16,
+        DataType::U32 | DataType::I32 => 32,
+        _ => 0,
+    };
+    match bits {
+        Some(bits) if (1..width).contains(&bits) => f64::from((1u32 << bits) - 1),
+        _ if dt == DataType::U16 => 65535.0,
+        _ if dt == DataType::I16 => 32767.0,
+        _ if dt == DataType::I8 => 127.0,
         _ => 255.0,
     }
 }
@@ -1573,8 +1584,8 @@ fn alpha_max(dt: DataType) -> f64 {
 /// Builds GDAL 3.13.3's `pafUnifiedSrcDensity` (dropped when every sample is 0 or 1, as
 /// `GDALWarpOperation` optimizes binary alpha into `panUnifiedSrcValid`) and the binary
 /// alpha validity plane (`density > 0.0`) from a source alpha band slice.
-fn build_src_density<T: crate::pixel::Pixel>(alpha: &[T], src_type: DataType) -> (Option<Vec<f32>>, Vec<bool>) {
-    let inv_max = (1.0f64 / alpha_max(src_type)) as f32;
+fn build_src_density<T: crate::pixel::Pixel>(alpha: &[T], max: f64) -> (Option<Vec<f32>>, Vec<bool>) {
+    let inv_max = (1.0f64 / max) as f32;
     let mut density = Vec::with_capacity(alpha.len());
     let mut valid = Vec::with_capacity(alpha.len());
     let mut all_binary = true;
@@ -1591,17 +1602,24 @@ fn build_src_density<T: crate::pixel::Pixel>(alpha: &[T], src_type: DataType) ->
     (if all_binary { None } else { Some(density) }, valid)
 }
 
-/// Extracts `(src_density, alpha_valid)` for band `alpha_band` (0-based) of `data`.
-fn build_src_density_data(data: &RasterData, alpha_band: usize, sn: usize) -> (Option<Vec<f32>>, Vec<bool>) {
-    let dt = data.data_type();
-    crate::pixel::with_data!(data, v => build_src_density(&v[alpha_band * sn..(alpha_band + 1) * sn], dt))
+/// Extracts `(src_density, alpha_valid)` for band `alpha_band` (0-based) of `data`, using the
+/// source band's declared `src_type` and optional `NBITS` (`bits`) to compute `SRC_ALPHA_MAX`.
+fn build_src_density_data(
+    data: &RasterData,
+    alpha_band: usize,
+    sn: usize,
+    src_type: DataType,
+    bits: Option<u16>,
+) -> (Option<Vec<f32>>, Vec<bool>) {
+    let max = alpha_max(src_type, bits);
+    crate::pixel::with_data!(data, v => build_src_density(&v[alpha_band * sn..(alpha_band + 1) * sn], max))
 }
 
 /// Converts a destination density in `[0.0, 1.0]` to the output alpha band's value,
 /// matching GDAL 3.13.3's `GDALWarpDstAlphaMasker` (`alg/gdalwarpoperation.cpp`).
-fn dst_density_to_alpha(density: f32, out_type: DataType) -> f64 {
+fn dst_density_to_alpha(density: f32, out_type: DataType, bits: Option<u16>) -> f64 {
     let d = density.clamp(0.0, 1.0) as f64;
-    let max = alpha_max(out_type);
+    let max = alpha_max(out_type, bits);
     let scale = match out_type {
         DataType::U8 | DataType::U16 | DataType::I16 | DataType::U32 | DataType::I32 => max + 0.1,
         _ => max,
@@ -1739,10 +1757,14 @@ impl<'a> Plan<'a> {
         }
         let dst_srs = o.dst_srs.clone().unwrap_or_else(|| srcs[0].srs.clone());
         let src_bands = first.raster.bands;
+        let layouts: Vec<AlphaLayout> = srcs.iter().map(|s| AlphaLayout::resolve(s.ds, o)).collect::<Result<_>>()?;
         if srcs.iter().any(|s| s.ds.raster.bands != src_bands) {
             return Err(Error::InvalidArgument("all sources must have the same number of bands".into()));
         }
-        let alpha = AlphaLayout::resolve(first, o)?;
+        let alpha = layouts[0].clone();
+        if layouts[1..].iter().any(|l| l.data_src != alpha.data_src || l.src_alpha != alpha.src_alpha) {
+            return Err(Error::InvalidArgument("all sources must have compatible data and alpha bands".into()));
+        }
         let bands = alpha.data_bands();
 
         // The target extent, in the output CRS.
@@ -1930,8 +1952,9 @@ impl<'a> Plan<'a> {
             dst_has_alpha: self.alpha.dst_alpha.is_some(),
             // GDAL takes a single band's validity as the unified one, whatever UNIFIED_SRC_NODATA
             // says ("If there's just a single band, then transfer papanBandSrcValid[0] as
-            // panUnifiedSrcValid"); several bands are unified unless it is NO.
-            global_validity: self.bands == 1 || o.unified_src_nodata != Some(false) || self.alpha.src_alpha.is_some(),
+            // panUnifiedSrcValid"); several bands are unified unless it is NO. Source-alpha
+            // transparency is checked separately via `SrcData::alpha_valid`.
+            global_validity: self.bands == 1 || o.unified_src_nodata != Some(false),
             dst_has_nodata: self.dst_nodata_data.iter().any(Option::is_some),
             cutline: o.cutline.is_some(),
             // GWKGeneralCaseThread(): with a unified source mask (one band with nodata, or
@@ -2136,7 +2159,8 @@ fn warp_data_masked(
         let sn = s.grid.width * s.grid.height;
         let (src_density, alpha_valid) = match p.alpha.src_alpha {
             Some(sa) => {
-                let (d, av) = build_src_density_data(&sources[k].raster.data, sa, sn);
+                let (d, av) =
+                    build_src_density_data(&sources[k].raster.data, sa, sn, sources[k].raster.data_type, sources[k].band_sample_bits(sa));
                 (d, Some(av))
             }
             None => (None, None),
@@ -2151,7 +2175,7 @@ fn warp_data_masked(
             storage.src_masked = true;
         }
         let combined = combine_masks(cut_mask, alpha_valid.clone());
-        let valid = validity(&src_bands, &nodata, unified, combined);
+        let valid = validity(&src_bands, &nodata, unified, combined.as_deref());
         // The source's bands in their type: the kernels are compiled for each (no conversion of
         // the bands, and no dispatch on the type per pixel).
         // With initial values, every source is warped onto values (as later sources are).
@@ -2172,6 +2196,7 @@ fn warp_data_masked(
                 valid: &valid,
                 density: src_density.as_deref(),
                 alpha_valid: alpha_valid.as_deref(),
+                shared_valid: combined.as_deref(),
                 width: s.grid.width,
                 origin: (0, 0),
             };
@@ -2214,15 +2239,16 @@ fn inherit_band_metadata(out: &mut RasterDataset, src: &RasterDataset, alpha: &A
             out.band_metadata[da].color_interp = Some("Alpha".into());
         }
     }
-    inherit_color_table(out, src, o);
+    inherit_color_table(out, src, alpha, o);
 }
 
-/// Gives `out` the first source's color table and band 1 the `Palette` interpretation, as
-/// `gdalwarp` copies the table to the output's first band (GDAL 3.12). A GeoTIFF palette is a
-/// single Byte or UInt16 band, so another output keeps none. With a resampling other than nearest
-/// or mode, the palette's indices are mixed: GDAL's warning for that is given.
-fn inherit_color_table(out: &mut RasterDataset, src: &RasterDataset, o: &WarpOptions) {
-    if src.color_table.is_empty() || out.raster.bands != 1 || !matches!(out.raster.data_type, DataType::U8 | DataType::U16) {
+/// Gives `out` the first source's color table and its palette band the `Palette` interpretation,
+/// as `gdalwarp` copies the table to the surviving palette-index band even when adding a
+/// destination alpha band (GDAL 3.13.3 `apps/gdalwarp_lib.cpp`). A GeoTIFF palette requires a
+/// single Byte or UInt16 index band (source band 1). With a resampling other than nearest or mode,
+/// the palette's indices are mixed: GDAL's warning for that is given.
+fn inherit_color_table(out: &mut RasterDataset, src: &RasterDataset, alpha: &AlphaLayout, o: &WarpOptions) {
+    if src.color_table.is_empty() || alpha.data_src != [0] || !matches!(out.raster.data_type, DataType::U8 | DataType::U16) {
         return;
     }
     if !matches!(o.resampling, Resampling::Nearest | Resampling::Mode) {
@@ -2230,11 +2256,12 @@ fn inherit_color_table(out: &mut RasterDataset, src: &RasterDataset, o: &WarpOpt
             "the source has a color table, which will likely lead to bad results with a resampling other than nearest or mode".into(),
         );
     }
+    let palette_dst = alpha.data_dst[0];
     out.color_table = src.color_table.clone();
-    if out.band_metadata.is_empty() {
-        out.band_metadata.push(Default::default());
+    if out.band_metadata.len() <= palette_dst {
+        out.band_metadata.resize_with(palette_dst + 1, Default::default);
     }
-    out.band_metadata[0].color_interp = Some("Palette".into());
+    out.band_metadata[palette_dst].color_interp = Some("Palette".into());
 }
 
 /// Metadata for a window-readable warp source. Pixels may remain unloaded.
@@ -2398,10 +2425,13 @@ fn warp_reader_selected(
         crate::pixel::with_data!(&mut out, v => v.chunks_mut(n).zip(&fill_out).for_each(|(band,fill)|band.iter_mut().for_each(|x|*x=*fill as _)));
     }
     let alpha_layout = &p.alpha;
+    let src_header_bits = alpha_layout.src_alpha.and_then(|sa| p.srcs[0].ds.band_sample_bits(sa));
     // A window of the source in the working type, the validity of its pixels, optional alpha
-    // density/validity, and whether the source has a dataset mask.
+    // density/validity, shared (cutline/mask/alpha) validity, and whether the source has a dataset mask.
     let mut read = |window: crate::Window| {
         let mut data = src.read_window(window, &read_options)?;
+        let src_type = data.raster.data_type;
+        let src_bits = alpha_layout.src_alpha.and_then(|sa| data.band_sample_bits(sa)).or(src_header_bits);
         if let Some(dtype) = working
             && data.raster.data_type != dtype
         {
@@ -2412,7 +2442,7 @@ fn warp_reader_selected(
         let sn = window.width * window.height;
         let (src_density, alpha_valid) = match alpha_layout.src_alpha {
             Some(sa) => {
-                let (d, av) = build_src_density_data(&data.raster.data, sa, sn);
+                let (d, av) = build_src_density_data(&data.raster.data, sa, sn, src_type, src_bits);
                 (d, Some(av))
             }
             None => (None, None),
@@ -2421,8 +2451,8 @@ fn warp_reader_selected(
         let mask = source_mask(src, window, read_options.overview)?;
         let masked = mask.is_some();
         let combined = combine_masks(mask, alpha_valid.clone());
-        let valid = validity(&src_bands, &nodata, unified, combined);
-        Ok::<_, Error>((data, valid, src_density, alpha_valid, masked))
+        let valid = validity(&src_bands, &nodata, unified, combined.as_deref());
+        Ok::<_, Error>((data, valid, src_density, alpha_valid, combined, masked))
     };
     let progress = o.progress.as_ref().map(|c| Progress::new(c.clone()));
     if let Some(p) = &progress {
@@ -2438,9 +2468,9 @@ fn warp_reader_selected(
             // read and summed a strip of rows at a time.
             let mut masked = false;
             let sums = ctx.sum_in_strips(c, strip, &alpha_layout.data_src, |window| {
-                let (data, valid, src_density, alpha_valid, strip_masked) = read(window)?;
+                let (data, valid, src_density, alpha_valid, shared_valid, strip_masked) = read(window)?;
                 masked |= strip_masked;
-                Ok(Strip { data, valid, density: src_density, alpha_valid })
+                Ok(Strip { data, valid, density: src_density, alpha_valid, shared_valid })
             })?;
             if masked {
                 ctx.global_validity = true;
@@ -2466,7 +2496,7 @@ fn warp_reader_selected(
         let mut c = *c;
         loop {
             ctx.missed.store(false, std::sync::atomic::Ordering::Relaxed);
-            let (window, valid, src_density, alpha_valid, masked) = read(crate::Window::new(c.sx, c.sy, c.sw, c.sh))?;
+            let (window, valid, src_density, alpha_valid, shared_valid, masked) = read(crate::Window::new(c.sx, c.sy, c.sw, c.sh))?;
             if masked {
                 ctx.global_validity = true;
                 storage.src_masked = true;
@@ -2491,6 +2521,7 @@ fn warp_reader_selected(
                     valid: &valid,
                     density: src_density.as_deref(),
                     alpha_valid: alpha_valid.as_deref(),
+                    shared_valid: shared_valid.as_deref(),
                     width: c.sw,
                     origin: (c.sx, c.sy),
                 };
@@ -2799,6 +2830,9 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
         Ok((src.read_window(window, &options)?, source_mask(&mut *src, window, overview)?))
     };
     let alpha_layout = &p.alpha;
+    let src_header_bits = alpha_layout.src_alpha.and_then(|sa| p.srcs[0].ds.band_sample_bits(sa));
+    let dst_alpha_bits =
+        options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("NBITS")).and_then(|(_, v)| v.parse::<u16>().ok());
     // The output rows warped so far, across the pipelined chunks.
     let done_pixels = std::sync::atomic::AtomicU64::new(0);
     let total_pixels = grid.width.max(1) as f64 * grid.height.max(1) as f64;
@@ -2815,16 +2849,17 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                     let sn = window.width * window.height;
                     let (src_density, alpha_valid) = match alpha_layout.src_alpha {
                         Some(sa) => {
-                            let (d, av) = build_src_density_data(&data.raster.data, sa, sn);
+                            let bits = data.band_sample_bits(sa).or(src_header_bits);
+                            let (d, av) = build_src_density_data(&data.raster.data, sa, sn, data.raster.data_type, bits);
                             (d, Some(av))
                         }
                         None => (None, None),
                     };
                     let src_bands: Vec<super::BandView> =
                         alpha_layout.data_src.iter().map(|&sb| super::BandView::of(&data.raster, sb)).collect();
-                    let mask = combine_masks(source_mask(&mut *src, window, overview)?, alpha_valid.clone());
-                    let valid = validity(&src_bands, &nodata, unified, mask);
-                    Ok(Strip { data, valid, density: src_density, alpha_valid })
+                    let shared_valid = combine_masks(source_mask(&mut *src, window, overview)?, alpha_valid.clone());
+                    let valid = validity(&src_bands, &nodata, unified, shared_valid.as_deref());
+                    Ok(Strip { data, valid, density: src_density, alpha_valid, shared_valid })
                 })?;
                 return Ok(ChunkRead::Summed(sums));
             }
@@ -2853,7 +2888,8 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                         let sn = c.sw * c.sh;
                         let (src_density, alpha_valid) = match alpha_layout.src_alpha {
                             Some(sa) => {
-                                let (d, av) = build_src_density_data(&window.raster.data, sa, sn);
+                                let bits = window.band_sample_bits(sa).or(src_header_bits);
+                                let (d, av) = build_src_density_data(&window.raster.data, sa, sn, window.raster.data_type, bits);
                                 (d, Some(av))
                             }
                             None => (None, None),
@@ -2861,7 +2897,7 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                         let src_bands: Vec<super::BandView> =
                             alpha_layout.data_src.iter().map(|&sb| super::BandView::of(&window.raster, sb)).collect();
                         let combined = combine_masks(mask, alpha_valid.clone());
-                        let valid = validity(&src_bands, &nodata, unified, combined);
+                        let valid = validity(&src_bands, &nodata, unified, combined.as_deref());
                         crate::pixel::with_data!(&window.raster.data, v => {
                             let typed: Vec<&[_]> = alpha_layout.data_src.iter().map(|&sb| &v[sb * sn..(sb + 1) * sn]).collect();
                             let data = SrcData {
@@ -2869,6 +2905,7 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                                 valid: &valid,
                                 density: src_density.as_deref(),
                                 alpha_valid: alpha_valid.as_deref(),
+                                shared_valid: combined.as_deref(),
                                 width: c.sw,
                                 origin: (c.sx, c.sy),
                             };
@@ -2904,7 +2941,7 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                     for (r, line) in dd.chunks(c.dw).enumerate() {
                         let at = da * total + (c.dy + r - base) * w + c.dx;
                         for (o, &d) in v[at..at + c.dw].iter_mut().zip(line) {
-                            *o = dst_density_to_alpha(d, out_type) as _;
+                            *o = dst_density_to_alpha(d, out_type, dst_alpha_bits) as _;
                         }
                     }
                 }
@@ -2998,14 +3035,14 @@ fn is_pixel_translation(src: &[f64; 6], dst: &[f64; 6]) -> bool {
 
 /// Per-band validity masks (`None`: all valid), from nodata values and a cutline mask. With a
 /// unified nodata, a pixel is invalid only when every band is nodata.
-fn validity(bands: &[super::BandView], nodata: &[Option<f64>], unified: bool, cut: Option<Vec<bool>>) -> Vec<Option<Vec<bool>>> {
+fn validity(bands: &[super::BandView], nodata: &[Option<f64>], unified: bool, cut: Option<&[bool]>) -> Vec<Option<Vec<bool>>> {
     let combine = |m: Option<Vec<bool>>| -> Option<Vec<bool>> {
-        match (m, &cut) {
+        match (m, cut) {
             (Some(mut m), Some(c)) => {
                 m.iter_mut().zip(c).for_each(|(a, b)| *a &= *b);
                 Some(m)
             }
-            (None, Some(c)) => Some(c.clone()),
+            (None, Some(c)) => Some(c.to_vec()),
             (m, None) => m,
         }
     };
@@ -3297,6 +3334,9 @@ struct SrcData<'a, T> {
     density: Option<&'a [f32]>,
     /// Binary alpha validity (`alpha > 0`), when a source alpha band is active.
     alpha_valid: Option<&'a [bool]>,
+    /// Shared validity mask (cutline and/or dataset mask, intersected with `alpha_valid`),
+    /// independent of per-band nodata masks.
+    shared_valid: Option<&'a [bool]>,
     width: usize,
     origin: (usize, usize),
 }
@@ -3339,7 +3379,7 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
     let (w, n) = (t.width, t.n);
     let mut staged: Vec<Vec<f64>> = vec![Vec::new(); bands];
     let mut staged_density: Option<Vec<f32>> = t.dst_alpha.map(|_| Vec::new());
-    let inv_alpha_max = (1.0f64 / alpha_max(t.out_type)) as f32;
+    let inv_alpha_max = (1.0f64 / alpha_max(t.out_type, None)) as f32;
     for c in chunks {
         let rows = c.dy..c.dy + c.dh;
         for (d, part) in staged.iter_mut().enumerate() {
@@ -3398,7 +3438,7 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
                 let dst = &mut v[da * n + rows.start * w..da * n + rows.end * w];
                 crate::par::chunks_mut(dst, w, |r, o| {
                     for (o, &d) in o[c.dx..c.dx + c.dw].iter_mut().zip(&dd[r * c.dw..(r + 1) * c.dw]) {
-                        *o = dst_density_to_alpha(d, t.out_type) as _;
+                        *o = dst_density_to_alpha(d, t.out_type, None) as _;
                     }
                 });
             });
@@ -5003,7 +5043,7 @@ impl WarpContext<'_> {
                 continue;
             }
             let center_density = k.density(ix, iy);
-            if center_density < 0.0001 {
+            if center_density < 1e-9 {
                 continue;
             }
             let (fx, fy) = (xs[i] - sxo, ys[i] - syo);
@@ -5016,7 +5056,7 @@ impl WarpContext<'_> {
             } else {
                 k
             };
-            let dst_d = out.dst_density.as_ref().map_or(1.0f64, |dd| dd[i] as f64);
+            let dst_d = dst_pixel_density(sink, out, i);
             let mut found = false;
             let mut wrote = false;
             for (b, o) in out.bands.iter_mut().enumerate() {
@@ -5041,7 +5081,10 @@ impl WarpContext<'_> {
             if wrote && sink.avoid_all_nodata {
                 sink.avoid_all(&mut out.bands, i);
             }
-            if found && let Some(dd) = &mut out.dst_density {
+            if found
+                && center_density >= 0.0001
+                && let Some(dd) = &mut out.dst_density
+            {
                 dd[i] = 1.0f32 - (1.0f32 - center_density) * (1.0f32 - dd[i]);
             }
         }
@@ -5555,12 +5598,12 @@ impl WarpContext<'_> {
         row: usize,
         out: &mut RowOut<'_>,
     ) {
-        let (mut areas, mut sums) = (Vec::new(), vec![(0.0, false); out.bands.len()]);
+        let (mut areas, mut sums) = (Vec::new(), vec![SumAcc::default(); out.bands.len()]);
         for i in 0..c.dw {
             let Some(footprint) = self.sum_footprint(c, (top, bottom), i, row) else {
                 continue;
             };
-            sums.fill((0.0, false));
+            sums.fill(SumAcc::default());
             footprint.add(k, footprint.rows, &mut areas, &mut sums);
             let density = if out.dst_density.is_some() && k.src.density.is_some() {
                 let mut acc = (0.0, 0.0);
@@ -5602,21 +5645,43 @@ impl WarpContext<'_> {
         Some(footprint)
     }
 
-    /// Stores the sums of pixel `i` of a row, one per band, each with whether a valid source pixel
-    /// was added ([`SumFootprint::add`]): a pixel none was added to is left as it is.
-    fn store_sums(&self, sink: &Sink, sums: &[(f64, bool)], density: f32, out: &mut RowOut<'_>, i: usize) {
+    /// Stores the sums of pixel `i` of a row, one per band, each with its resampled density and
+    /// whether a valid source pixel was added ([`SumFootprint::add`]): partially transparent sums
+    /// are composited over existing destination values before updating destination alpha, while
+    /// opaque sums replace destination directly and pixels with no valid contribution are left as is.
+    fn store_sums(&self, sink: &Sink, sums: &[SumAcc], density: f32, out: &mut RowOut<'_>, i: usize) {
+        let dst_d = dst_pixel_density(sink, out, i);
         let mut found = false;
-        for (b, (o, &(sum, any))) in out.bands.iter_mut().zip(sums).enumerate() {
-            if any {
-                o[i] = sink.value(sum * self.sum_scale, b);
-                found = true;
+        let mut wrote = false;
+        for (b, (o, acc)) in out.bands.iter_mut().zip(sums).enumerate() {
+            if acc.any {
+                let raw_density = acc.density();
+                if raw_density > 0.0 {
+                    found = true;
+                    if raw_density >= 0.0001 {
+                        let v = acc.sum * self.sum_scale;
+                        let df_density = raw_density.min(1.0);
+                        let blended = if df_density >= 0.9999 {
+                            v
+                        } else {
+                            let dst_w = (1.0 - df_density) * dst_d;
+                            let sum_w = df_density + dst_w;
+                            (v * df_density + o[i] * dst_w) / sum_w
+                        };
+                        o[i] = sink.value(blended, b);
+                        wrote = true;
+                    }
+                }
             }
         }
-        if found {
+        if wrote {
             sink.avoid_all(&mut out.bands, i);
-            if let Some(dd) = &mut out.dst_density {
-                dd[i] = 1.0f32 - (1.0f32 - density) * (1.0f32 - dd[i]);
-            }
+        }
+        if found
+            && density >= 0.0001
+            && let Some(dd) = &mut out.dst_density
+        {
+            dd[i] = 1.0f32 - (1.0f32 - density) * (1.0f32 - dd[i]);
         }
     }
 
@@ -5648,7 +5713,7 @@ impl WarpContext<'_> {
             top = bottom;
         }
         let density = (self.dst_has_alpha && self.src_has_alpha).then(|| vec![(0.0, 0.0); footprints.len()]);
-        SumStrips { sums: vec![(0.0, false); footprints.len() * self.bands], density, footprints }
+        SumStrips { sums: vec![SumAcc::default(); footprints.len() * self.bands], density, footprints }
     }
 
     /// Sums a `sum` chunk from its source window, read `strip` rows at a time by `read`: each strip
@@ -5684,6 +5749,7 @@ impl WarpContext<'_> {
                 valid: &strip.valid,
                 density: strip.density.as_deref(),
                 alpha_valid: strip.alpha_valid.as_deref(),
+                shared_valid: strip.shared_valid.as_deref(),
                 width: c.sw,
                 origin: (c.sx, c.sy + rows.0),
             };
@@ -5739,6 +5805,35 @@ struct Strip {
     valid: Vec<Option<Vec<bool>>>,
     density: Option<Vec<f32>>,
     alpha_valid: Option<Vec<bool>>,
+    shared_valid: Option<Vec<bool>>,
+}
+
+/// Destination density for partial-alpha compositing at column `i`: the explicit destination alpha
+/// density when present, otherwise `0.0` for an invalid destination nodata pixel and `1.0` for a
+/// valid destination pixel (GDAL 3.13.3 `GDALWarpOperation::CreateKernelMask`).
+fn dst_pixel_density(sink: &Sink, out: &RowOut<'_>, i: usize) -> f64 {
+    if let Some(dd) = &out.dst_density {
+        return dd[i] as f64;
+    }
+    let is_dst_nodata =
+        !out.bands.is_empty() && out.bands.iter().enumerate().all(|(b, o)| sink.nodata(b).is_some_and(|nd| is_nodata(o[i], nd)));
+    if is_dst_nodata { 0.0 } else { 1.0 }
+}
+
+/// Per-band accumulator for `sum` resampling, carrying resampled source density when source alpha
+/// is active so partially transparent sums composite over existing destination pixels.
+#[derive(Clone, Copy, Default)]
+struct SumAcc {
+    sum: f64,
+    density_sum: f64,
+    weight_sum: f64,
+    any: bool,
+}
+
+impl SumAcc {
+    fn density(self) -> f64 {
+        if self.weight_sum > 0.0 { self.density_sum / self.weight_sum } else { 1.0 }
+    }
 }
 
 /// Runs `background` on another thread while `foreground` runs on this one, and returns what
@@ -5781,7 +5876,7 @@ fn alongside<R>(background: impl FnOnce() + Send, foreground: impl FnOnce() -> R
 /// added.
 struct SumStrips {
     footprints: Vec<Option<SumFootprint>>,
-    sums: Vec<(f64, bool)>,
+    sums: Vec<SumAcc>,
     density: Option<Vec<(f64, f64)>>,
 }
 
@@ -5937,12 +6032,14 @@ impl SumFootprint {
     /// those rows, and adds them a row at a time, the part it holds first, then the other: in the
     /// same order whichever rows are asked for, as the shares of a row do not depend on the rows
     /// asked for with it.
-    fn add<T: crate::pixel::Pixel>(&self, k: &Kernel<T>, rows: (usize, usize), areas: &mut Vec<f64>, sums: &mut [(f64, bool)]) {
+    fn add<T: crate::pixel::Pixel>(&self, k: &Kernel<T>, rows: (usize, usize), areas: &mut Vec<f64>, sums: &mut [SumAcc]) {
         let Some(next) = &self.next else {
             return self.add_part(k, rows, areas, sums);
         };
         let (nx, mx) = (self.cols.1 - self.cols.0, next.cols.1 - next.cols.0);
         let step = (SUM_SHARE_BYTES / (8 * (nx + mx))).max(1);
+        let track_density = k.src.alpha_valid.is_some();
+        let density = k.src.density;
         let mut others = Vec::new();
         let mut y0 = rows.0;
         while y0 < rows.1 {
@@ -5951,28 +6048,34 @@ impl SumFootprint {
             next.shares((y0, y1), &mut others);
             for (b, band) in sums.iter_mut().enumerate() {
                 let (values, valid) = (k.src.bands[b], k.src.valid[b].as_deref());
-                let (mut sum, mut any) = *band;
+                let mut acc = *band;
                 for (j, y) in (y0..y1).enumerate() {
                     for (x, shares) in [(self.cols.0, &areas[j * nx..(j + 1) * nx]), (next.cols.0, &others[j * mx..(j + 1) * mx])] {
                         let start = k.index(x, y);
                         for (at, (w, v)) in (start..).zip(shares.iter().zip(&values[start..start + shares.len()])) {
                             if *w > 0.0 && valid.is_none_or(|m| m[at]) {
-                                sum += crate::pixel::Pixel::to_f64(*v) * w;
-                                any = true;
+                                acc.sum += crate::pixel::Pixel::to_f64(*v) * w;
+                                if track_density {
+                                    acc.density_sum += density.map_or(1.0, |d| d[at] as f64) * w;
+                                    acc.weight_sum += w;
+                                }
+                                acc.any = true;
                             }
                         }
                     }
                 }
-                *band = (sum, any);
+                *band = acc;
             }
             y0 = y1;
         }
     }
 
     /// [`Self::add`] for the footprint's first part alone.
-    fn add_part<T: crate::pixel::Pixel>(&self, k: &Kernel<T>, rows: (usize, usize), areas: &mut Vec<f64>, sums: &mut [(f64, bool)]) {
+    fn add_part<T: crate::pixel::Pixel>(&self, k: &Kernel<T>, rows: (usize, usize), areas: &mut Vec<f64>, sums: &mut [SumAcc]) {
         let (x, nx) = (self.cols.0, self.cols.1 - self.cols.0);
         let step = (SUM_SHARE_BYTES / (8 * nx)).max(1);
+        let track_density = k.src.alpha_valid.is_some();
+        let density = k.src.density;
         let mut y0 = rows.0;
         while y0 < rows.1 {
             let y1 = rows.1.min(y0 + step);
@@ -5980,30 +6083,33 @@ impl SumFootprint {
             for (b, band) in sums.iter_mut().enumerate() {
                 let (values, valid) = (k.src.bands[b], k.src.valid[b].as_deref());
                 // Summed here and stored once: the sums of a chunk's pixels lie side by side.
-                let (mut sum, mut any) = *band;
+                let mut acc = *band;
                 for (j, y) in (y0..y1).enumerate() {
                     // The row's pixels in the window, which hold its columns side by side.
                     let start = k.index(x, y);
                     for (at, (w, v)) in (start..).zip(areas[j * nx..(j + 1) * nx].iter().zip(&values[start..start + nx])) {
                         if *w > 0.0 && valid.is_none_or(|m| m[at]) {
-                            sum += crate::pixel::Pixel::to_f64(*v) * w;
-                            any = true;
+                            acc.sum += crate::pixel::Pixel::to_f64(*v) * w;
+                            if track_density {
+                                acc.density_sum += density.map_or(1.0, |d| d[at] as f64) * w;
+                                acc.weight_sum += w;
+                            }
+                            acc.any = true;
                         }
                     }
                 }
-                *band = (sum, any);
+                *band = acc;
             }
             y0 = y1;
         }
     }
 
-    /// Accumulates `(sum(share * src_density), sum(share))` over valid pixels in `rows`, for
-    /// destination alpha under `sum` when partial source transparency is present.
+    /// Accumulates `(sum(share * src_density), sum(share))` over shared-valid (alpha, cutline, and
+    /// dataset-mask) pixels in `rows`, keeping per-band nodata checks separate. For binary-alpha
+    /// strips without a density plane, each valid opaque cell contributes density `1.0`.
     fn add_density<T: crate::pixel::Pixel>(&self, k: &Kernel<T>, rows: (usize, usize), areas: &mut Vec<f64>, acc: &mut (f64, f64)) {
-        let Some(density) = k.src.density else {
-            return;
-        };
-        let valid = k.src.alpha_valid;
+        let density = k.src.density;
+        let valid = k.src.shared_valid.or(k.src.alpha_valid);
         for part in [Some(self), self.next.as_deref()].into_iter().flatten() {
             let (x, nx) = (part.cols.0, part.cols.1 - part.cols.0);
             let step = (SUM_SHARE_BYTES / (8 * nx)).max(1);
@@ -6015,7 +6121,7 @@ impl SumFootprint {
                     let start = k.index(x, y);
                     for (at, &w) in (start..).zip(&areas[j * nx..(j + 1) * nx]) {
                         if w > 0.0 && valid.is_none_or(|m| m[at]) {
-                            acc.0 += density[at] as f64 * w;
+                            acc.0 += density.map_or(1.0, |d| d[at] as f64) * w;
                             acc.1 += w;
                         }
                     }
@@ -7587,7 +7693,7 @@ impl RegionWarp {
             sink.keeps_source_values &= data.data_type() == self.out_type;
             with_ref!(data, v => {
                 let typed: Vec<&[_]> = (0..bands).map(|b| &v[b * sn..(b + 1) * sn]).collect();
-                let src = SrcData { bands: &typed, valid: &valid, density: None, alpha_valid: None, width: sw, origin: (sx, sy) };
+                let src = SrcData { bands: &typed, valid: &valid, density: None, alpha_valid: None, shared_valid: None, width: sw, origin: (sx, sy) };
                 ctx.warp_chunk(&chunk, &src, &sink, chunk_rows(&mut staged, None, dw, &Chunk { dx: 0, dy: 0, ..chunk }));
             });
             sink.finish();
@@ -11847,7 +11953,7 @@ mod tests {
         }
         let bands = [data.as_slice()];
         let masks = [Some(valid)];
-        let src = SrcData { bands: &bands, valid: &masks, density: None, alpha_valid: None, width, origin: (0, 0) };
+        let src = SrcData { bands: &bands, valid: &masks, density: None, alpha_valid: None, shared_valid: None, width, origin: (0, 0) };
         let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 1, sy: 0, sw: 6, sh: 6, raw_w: 6.0, raw_h: 6.0 };
         let k = Kernel::new(&src, win, 0.3, 0.3, Resampling::Average);
         // Fractional edge weights as `warp_area_row` gives them, a zero-weight last column and row
@@ -11884,7 +11990,7 @@ mod tests {
         let valid: Vec<bool> = (0..width * height).map(|i| i % 7 != 3).collect();
         let bands = [data.as_slice()];
         let masks = [Some(valid.clone())];
-        let src = SrcData { bands: &bands, valid: &masks, density: None, alpha_valid: None, width, origin: (0, 0) };
+        let src = SrcData { bands: &bands, valid: &masks, density: None, alpha_valid: None, shared_valid: None, width, origin: (0, 0) };
         let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 0, sy: 0, sw: width, sh: height, raw_w: 200.0, raw_h: 9.0 };
         let (sx, sy, yscale): (f64, f64, f64) = (100.3, 4.7, 0.5);
         let per_tap = |xscale: f64| {
@@ -12765,5 +12871,401 @@ mod overview_tests {
         assert!(warp(&[&src_rgba], &WarpOptions { src_alpha: AlphaBand::Band(5), ..Default::default() }).is_err());
         assert!(warp(&[&one_alpha], &WarpOptions { src_alpha: AlphaBand::Last, ..Default::default() }).is_err());
         assert!(warp(&[&src_rgba], &WarpOptions { dst_alpha: AlphaBand::Band(5), ..Default::default() }).is_err());
+    }
+
+    /// Reference: GDAL 3.13.3. Float32/Float64 alpha bands default to `SRC_ALPHA_MAX = DST_ALPHA_MAX = 255`.
+    #[test]
+    fn float_rgba_alpha_uses_gdal_255_scale() {
+        let gt = [0.0, 1.0, 0.0, 0.0, 0.0, -1.0];
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let make_f32 = |bands: &[&[f32]], interps: &[&str]| {
+            let data: Vec<f32> = bands.iter().flat_map(|b| b.iter().copied()).collect();
+            let grid = Grid { width: 2, height: 2, geo_transform: gt };
+            let mut ds = output_dataset(grid, RasterData::F32(data), bands.len(), None, &srs).unwrap();
+            ds.band_metadata =
+                interps.iter().map(|&ci| crate::BandMetadata { color_interp: Some(ci.into()), ..Default::default() }).collect();
+            ds
+        };
+        fn as_f32(ds: &RasterDataset) -> &[f32] {
+            match &ds.raster.data {
+                RasterData::F32(v) => v.as_slice(),
+                other => panic!("expected F32, got {:?}", other.data_type()),
+            }
+        }
+
+        // 1-band Float32 + dst_alpha=Last writes 255.0 in the alpha band.
+        let one = make_f32(&[&[42.0; 4]], &["Gray"]);
+        let out_da = warp(&[&one], &WarpOptions { dst_alpha: AlphaBand::Last, ..Default::default() }).unwrap();
+        assert_eq!(out_da.raster.bands, 2);
+        assert_eq!(&as_f32(&out_da)[0..4], &[42.0; 4]);
+        assert_eq!(&as_f32(&out_da)[4..8], &[255.0; 4]);
+
+        // Float32 RGBA partial compositing scales alpha on 0..255, matching GDAL 3.13.3.
+        let bg = make_f32(&[&[0.0; 4], &[0.0; 4], &[0.0; 4], &[255.0; 4]], &["Red", "Green", "Blue", "Alpha"]);
+        let fg = make_f32(&[&[200.0; 4], &[0.0; 4], &[0.0; 4], &[128.0, 1.0, 0.5, 255.0]], &["Red", "Green", "Blue", "Alpha"]);
+        let comp = warp(&[&bg, &fg], &WarpOptions { resampling: Resampling::Nearest, ..Default::default() }).unwrap();
+        let vals = as_f32(&comp);
+        let expected_b0 = [200.0 * 128.0 / 255.0, 200.0 * 1.0 / 255.0, 200.0 * 0.5 / 255.0, 200.0];
+        for (got, exp) in vals[0..4].iter().zip(expected_b0) {
+            assert!((got - exp).abs() < 1e-4, "got {got}, expected {exp}");
+        }
+        assert_eq!(&vals[12..16], &[255.0; 4]);
+    }
+
+    /// Reference: GDAL 3.13.3. Packed `NBITS` alpha bands (e.g., `UInt16` with `NBITS=12`) scale
+    /// full opacity to `2^NBITS - 1` (`4095`), not the full container width (`65535`).
+    #[test]
+    fn uint16_nbits12_alpha_scales_to_4095() {
+        let gt = [0.0, 1.0, 0.0, 0.0, 0.0, -1.0];
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let make_u16_12 = |b0: &[u16; 4], alpha: &[u16; 4]| {
+            let mut data = Vec::with_capacity(16);
+            data.extend_from_slice(b0);
+            data.extend_from_slice(&[0u16; 4]);
+            data.extend_from_slice(&[0u16; 4]);
+            data.extend_from_slice(alpha);
+            let grid = Grid { width: 2, height: 2, geo_transform: gt };
+            let mut ds = output_dataset(grid, RasterData::U16(data), 4, None, &srs).unwrap();
+            ds.band_metadata = ["Red", "Green", "Blue", "Alpha"]
+                .into_iter()
+                .map(|ci| crate::BandMetadata { color_interp: Some(ci.into()), ..Default::default() })
+                .collect();
+            ds.set_sample_bits(12);
+            ds
+        };
+        fn as_u16(ds: &RasterDataset) -> &[u16] {
+            match &ds.raster.data {
+                RasterData::U16(v) => v.as_slice(),
+                other => panic!("expected U16, got {:?}", other.data_type()),
+            }
+        }
+
+        let bg = make_u16_12(&[1000; 4], &[4095; 4]);
+        let fg = make_u16_12(&[3000; 4], &[4095, 2048, 0, 4095]);
+
+        // Single warp without destination NBITS writes full 16-bit alpha (GDAL 3.13.3: 65535, 32775, 0, 65535).
+        let single = warp(&[&fg], &WarpOptions { resampling: Resampling::Nearest, ..Default::default() }).unwrap();
+        assert_eq!(&as_u16(&single)[0..4], &[3000, 3000, 0, 3000]);
+        assert_eq!(&as_u16(&single)[12..16], &[65535, 32775, 0, 65535]);
+
+        // Mosaic blends at 4095 full opacity: alpha=4095 replaces, alpha=2048 blends to 2000, alpha=0 keeps bg.
+        let mosaic = warp(&[&bg, &fg], &WarpOptions { resampling: Resampling::Nearest, ..Default::default() }).unwrap();
+        assert_eq!(&as_u16(&mosaic)[0..4], &[3000, 2000, 1000, 3000]);
+        assert_eq!(&as_u16(&mosaic)[12..16], &[65535; 4]);
+
+        // Streaming `warp_to_path` with `NBITS=12` preserves 12-bit destination alpha (4095, 2048, 0, 4095).
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("fg12.tif");
+        let dst_path = dir.path().join("dst12.tif");
+        let nbits_opts = crate::RasterWriteOptions { creation_options: vec![("NBITS".into(), "12".into())], ..Default::default() };
+        crate::write_raster_dataset(&fg, src_path.to_str().unwrap(), &nbits_opts).unwrap();
+        warp_to_path(
+            &[src_path.to_string_lossy().into_owned()],
+            &WarpOptions { resampling: Resampling::Nearest, ..Default::default() },
+            dst_path.to_str().unwrap(),
+            &nbits_opts,
+        )
+        .unwrap();
+        let read_back = crate::open_raster(dst_path.to_str().unwrap()).unwrap();
+        assert_eq!(&as_u16(&read_back)[0..4], &[3000, 3000, 0, 3000]);
+        assert_eq!(&as_u16(&read_back)[12..16], &[4095, 2048, 0, 4095]);
+    }
+
+    /// Reference: GDAL 3.13.3. Mosaic sources resolve `Auto` alpha individually before checking
+    /// compatibility, rejecting an RGBA tile paired with an untagged 4-data-band tile.
+    #[test]
+    fn mosaic_rejects_incompatible_auto_alpha_layouts() {
+        let gt1 = [0.0, 1.0, 0.0, 0.0, 0.0, -1.0];
+        let gt2 = [2.0, 1.0, 0.0, 0.0, 0.0, -1.0];
+        let rgba1 = make_byte_dataset(2, 2, gt1, 3857, &[&[200; 4], &[150; 4], &[100; 4], &[255; 4]], &["Red", "Green", "Blue", "Alpha"]);
+        let rgba2 = make_byte_dataset(2, 2, gt2, 3857, &[&[50; 4], &[60; 4], &[70; 4], &[255; 4]], &["Red", "Green", "Blue", "Alpha"]);
+        let four_data = make_byte_dataset(2, 2, gt2, 3857, &[&[100; 4], &[100; 4], &[100; 4], &[0; 4]], &["Undefined"; 4]);
+
+        // Matching RGBA tiles remain valid.
+        let ok = warp(&[&rgba1, &rgba2], &WarpOptions::default()).unwrap();
+        assert_eq!(ok.raster.bands, 4);
+        assert_eq!((ok.raster.cols, ok.raster.rows), (4, 2));
+
+        // RGBA + 4-band untagged (either order) fails closed under Auto.
+        assert!(warp(&[&rgba1, &four_data], &WarpOptions::default()).is_err());
+        assert!(warp(&[&four_data, &rgba1], &WarpOptions::default()).is_err());
+
+        // Explicit opt-out treats both as 4 data bands.
+        let explicit_none = warp(&[&rgba1, &four_data], &WarpOptions { src_alpha: AlphaBand::None, ..Default::default() }).unwrap();
+        assert_eq!(explicit_none.raster.bands, 4);
+    }
+
+    /// Reference: GDAL 3.13.3 (`alg/gdalwarpoperation.cpp`). `UNIFIED_SRC_NODATA=NO` allows
+    /// per-band resampling to use valid neighboring taps when source alpha is opaque at the center,
+    /// while still skipping pixels whose source alpha is transparent.
+    #[test]
+    fn unified_src_nodata_no_honored_with_source_alpha() {
+        let gt = [0.0, 1.0, 0.0, 0.0, 0.0, -1.0];
+        let mut b0 = [99u8; 16];
+        let mut b1 = [99u8; 16];
+        for r in 0..4 {
+            for c in 2..4 {
+                b0[r * 4 + c] = 100;
+                b1[r * 4 + c] = 200;
+            }
+        }
+        let opaque_a = [255u8; 16];
+        let mut transparent_left_a = [255u8; 16];
+        for r in 0..4 {
+            transparent_left_a[r * 4] = 0;
+            transparent_left_a[r * 4 + 1] = 0;
+        }
+        let make = |a: &[u8; 16]| {
+            let mut ds = make_byte_dataset(4, 4, gt, 3857, &[&b0, &b1, a], &["Gray", "Undefined", "Alpha"]);
+            ds.band_nodata = vec![Some(99.0), Some(99.0), None];
+            ds.raster.nodata = 99.0;
+            ds.has_nodata = true;
+            ds
+        };
+
+        let opts = |unified: bool| WarpOptions {
+            resampling: Resampling::Bilinear,
+            extent: Some((1.25, -2.0, 2.25, -1.0)),
+            size: Some((1, 1)),
+            unified_src_nodata: Some(unified),
+            kernel_version: KernelVersion::Gdal313,
+            grid_invariant: false,
+            ..Default::default()
+        };
+
+        let src_opaque = make(&opaque_a);
+        assert_eq!(as_u8(&warp(&[&src_opaque], &opts(false)).unwrap()), &[100, 200, 255]);
+        assert_eq!(as_u8(&warp(&[&src_opaque], &opts(true)).unwrap()), &[0, 0, 0]);
+
+        let src_transparent = make(&transparent_left_a);
+        assert_eq!(as_u8(&warp(&[&src_transparent], &opts(false)).unwrap()), &[0, 0, 0]);
+        assert_eq!(as_u8(&warp(&[&src_transparent], &opts(true)).unwrap()), &[0, 0, 0]);
+    }
+
+    /// Reference: GDAL 3.13.3 (`apps/gdalwarp_lib.cpp`). Adding a destination alpha band to a
+    /// single-band Byte palette raster preserves its color table on the surviving palette band.
+    #[test]
+    fn dst_alpha_preserves_palette_color_table() {
+        let gt = [0.0, 1.0, 0.0, 0.0, 0.0, -1.0];
+        let mut src = make_byte_dataset(2, 2, gt, 3857, &[&[0, 1, 1, 0]], &["Palette"]);
+        src.color_table = vec![[10, 20, 30, 255], [200, 100, 50, 255]];
+
+        let out_last = warp(&[&src], &WarpOptions { dst_alpha: AlphaBand::Last, ..Default::default() }).unwrap();
+        assert_eq!(out_last.raster.bands, 2);
+        assert_eq!(out_last.color_table, src.color_table);
+        assert_eq!(out_last.band_color_interp(1), "Palette");
+        assert_eq!(out_last.band_color_interp(2), "Alpha");
+
+        let out_first = warp(&[&src], &WarpOptions { dst_alpha: AlphaBand::Band(1), ..Default::default() }).unwrap();
+        assert_eq!(out_first.raster.bands, 2);
+        assert_eq!(out_first.color_table, src.color_table);
+        assert_eq!(out_first.band_color_interp(1), "Alpha");
+        assert_eq!(out_first.band_color_interp(2), "Palette");
+    }
+
+    /// Reference: GDAL 3.13.3 (`alg/gdalwarpkernel.cpp`). The source-center density test uses
+    /// `1e-9` so a low-density center still reaches the resampling kernel, while `0.0001` gates
+    /// data writes and destination-density overlay separately.
+    #[test]
+    fn center_density_uses_1e9_threshold_before_write_threshold() {
+        let gt = [0.0, 1.0, 0.0, 0.0, 0.0, -1.0];
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let make = |left_alpha: f32| {
+            let mut b0 = [100.0f32; 16];
+            let mut a = [left_alpha; 16];
+            for r in 0..4 {
+                for c in 2..4 {
+                    b0[r * 4 + c] = 200.0;
+                    a[r * 4 + c] = 255.0;
+                }
+            }
+            let mut data = Vec::with_capacity(32);
+            data.extend_from_slice(&b0);
+            data.extend_from_slice(&a);
+            let grid = Grid { width: 4, height: 4, geo_transform: gt };
+            let mut ds = output_dataset(grid, RasterData::F32(data), 2, None, &srs).unwrap();
+            ds.band_metadata = ["Gray", "Alpha"]
+                .into_iter()
+                .map(|ci| crate::BandMetadata { color_interp: Some(ci.into()), ..Default::default() })
+                .collect();
+            ds
+        };
+        fn as_f32(ds: &RasterDataset) -> &[f32] {
+            match &ds.raster.data {
+                RasterData::F32(v) => v.as_slice(),
+                other => panic!("expected F32, got {:?}", other.data_type()),
+            }
+        }
+
+        let bil_opts = WarpOptions {
+            resampling: Resampling::Bilinear,
+            extent: Some((1.375, -2.0, 2.375, -1.0)),
+            size: Some((1, 1)),
+            kernel_version: KernelVersion::Gdal313,
+            grid_invariant: false,
+            ..Default::default()
+        };
+        // Center density 0.01/255 ≈ 3.92e-5 >= 1e-9 reaches bilinear (writing 137.5) while staying
+        // below 0.0001 at destination-density overlay (alpha stays 0.0), matching GDAL 3.13.3.
+        assert_eq!(as_f32(&warp(&[&make(0.01)], &bil_opts).unwrap()), &[137.5, 0.0]);
+        // Zero center density (< 1e-9) is skipped completely.
+        assert_eq!(as_f32(&warp(&[&make(0.0)], &bil_opts).unwrap()), &[0.0, 0.0]);
+        // Nearest with density 0.01/255 (< 0.0001) does not write data or alpha.
+        let near_opts = WarpOptions { resampling: Resampling::Nearest, ..bil_opts };
+        assert_eq!(as_f32(&warp(&[&make(0.01)], &near_opts).unwrap()), &[0.0, 0.0]);
+    }
+
+    /// Reference: GDAL 3.13.3 (`alg/gdalwarpoperation.cpp`). Without an explicit destination alpha
+    /// band, destination nodata pixels have density 0 (overwritten, not blended) while valid
+    /// destination pixels have density 1 (participating in partial-alpha blending).
+    #[test]
+    fn partial_alpha_excludes_dst_nodata_without_dst_alpha() {
+        let gt = [0.0, 1.0, 0.0, 0.0, 0.0, -1.0];
+
+        // Single-band: src=(200, alpha=128), no dst alpha, dst_nodata=100 -> writes 200 (not 150).
+        let src1 = make_byte_dataset(1, 1, gt, 3857, &[&[200], &[128]], &["Gray", "Alpha"]);
+        let out_nd = warp(
+            &[&src1],
+            &WarpOptions {
+                resampling: Resampling::Nearest,
+                dst_alpha: AlphaBand::None,
+                dst_nodata: Nodata::Values(vec![100.0]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(as_u8(&out_nd), &[200]);
+
+        // Over a valid destination pixel 100 (dst_nodata=0), blending writes 150.
+        let out_valid = warp_onto(
+            &[&src1],
+            &WarpOptions {
+                resampling: Resampling::Nearest,
+                dst_alpha: AlphaBand::None,
+                dst_nodata: Nodata::Values(vec![0.0]),
+                ..Default::default()
+            },
+            &RasterData::U8(vec![100]),
+        )
+        .unwrap();
+        assert_eq!(as_u8(&out_valid), &[150]);
+
+        // Two data bands: both nodata -> overwrite (200, 200); one valid -> blend (150, 125).
+        let src2 = make_byte_dataset(1, 1, gt, 3857, &[&[200], &[200], &[128]], &["Gray", "Undefined", "Alpha"]);
+        let opts2 = WarpOptions {
+            resampling: Resampling::Nearest,
+            dst_alpha: AlphaBand::None,
+            dst_nodata: Nodata::Values(vec![100.0, 100.0]),
+            ..Default::default()
+        };
+        assert_eq!(as_u8(&warp_onto(&[&src2], &opts2, &RasterData::U8(vec![100, 100])).unwrap()), &[200, 200]);
+        assert_eq!(as_u8(&warp_onto(&[&src2], &opts2, &RasterData::U8(vec![100, 50])).unwrap()), &[150, 125]);
+    }
+
+    /// Reference: GDAL 3.13.3 (`alg/gdalwarpkernel.cpp`, `alg/gdalwarpoperation.cpp`). Covers
+    /// partial-alpha `sum` compositing over existing data, strip-chunked `sum` with binary-alpha
+    /// strips (`OverviewSelection::None`), and cutline exclusion from `sum` density accumulation.
+    #[test]
+    fn sum_alpha_compositing_strips_and_cutline_match_gdal() {
+        fn as_f32(ds: &RasterDataset) -> &[f32] {
+            match &ds.raster.data {
+                RasterData::F32(v) => v.as_slice(),
+                other => panic!("expected F32, got {:?}", other.data_type()),
+            }
+        }
+
+        // 1. Partial-alpha `sum` composites over opaque destination (bg=100,a=255 + fg=200,a=128 -> 150,255).
+        let gt1 = [0.0, 1.0, 0.0, 0.0, 0.0, -1.0];
+        let srs3857 = SpatialRef::from_epsg(3857).unwrap();
+        let bg = make_byte_dataset(1, 1, gt1, 3857, &[&[100], &[255]], &["Gray", "Alpha"]);
+        let fg = make_byte_dataset(1, 1, gt1, 3857, &[&[200], &[128]], &["Gray", "Alpha"]);
+        let sum_comp = warp(&[&bg, &fg], &WarpOptions { resampling: Resampling::Sum, ..Default::default() }).unwrap();
+        assert_eq!(as_u8(&sum_comp), &[150, 255]);
+
+        // Opaque `sum` still replaces destination directly.
+        let fg_opaque = make_byte_dataset(1, 1, gt1, 3857, &[&[200], &[255]], &["Gray", "Alpha"]);
+        let sum_opaque = warp(&[&bg, &fg_opaque], &WarpOptions { resampling: Resampling::Sum, ..Default::default() }).unwrap();
+        assert_eq!(as_u8(&sum_opaque), &[200, 255]);
+
+        // 2. Per-band resampled density in `sum` (GDAL 3.13.3: [200.0, 162.54903, 255.0] and fresh [200.0, 200.0, 159.0]).
+        let mut bg_f = output_dataset(
+            Grid { width: 1, height: 1, geo_transform: [0.0, 2.0, 0.0, 0.0, 0.0, -1.0] },
+            RasterData::F32(vec![100.0, 100.0, 255.0]),
+            3,
+            None,
+            &srs3857,
+        )
+        .unwrap();
+        bg_f.band_metadata = ["Gray", "Undefined", "Alpha"]
+            .into_iter()
+            .map(|ci| crate::BandMetadata { color_interp: Some(ci.into()), ..Default::default() })
+            .collect();
+        let mut fg_f = output_dataset(
+            Grid { width: 2, height: 1, geo_transform: [0.0, 1.0, 0.0, 0.0, 0.0, -1.0] },
+            RasterData::F32(vec![99.0, 200.0, 100.0, 100.0, 64.0, 255.0]),
+            3,
+            Some(99.0),
+            &srs3857,
+        )
+        .unwrap();
+        fg_f.band_nodata = vec![Some(99.0), Some(99.0), None];
+        fg_f.band_metadata = bg_f.band_metadata.clone();
+        let sum_f_opts =
+            WarpOptions { resampling: Resampling::Sum, extent: Some((0.0, -1.0, 2.0, 0.0)), size: Some((1, 1)), ..Default::default() };
+        let comp_f = warp(&[&bg_f, &fg_f], &sum_f_opts).unwrap();
+        let comp_vals = as_f32(&comp_f);
+        assert_eq!(comp_vals[0], 200.0);
+        assert!((comp_vals[1] - 162.54903).abs() < 1e-4, "got {}", comp_vals[1]);
+        assert_eq!(comp_vals[2], 255.0);
+        let fresh_f = warp(&[&fg_f], &sum_f_opts).unwrap();
+        assert_eq!(as_f32(&fresh_f), &[200.0, 200.0, 159.0]);
+
+        // 3. Strip-chunked `sum` with a binary-alpha top strip (255, 255) and partial bottom strip
+        //    (128, 128) matches whole-window `sum` at full resolution (`OverviewSelection::None`): [100, 191].
+        let dir = tempfile::tempdir().unwrap();
+        let strip_src_path = dir.path().join("sum_strip.tif");
+        let strip_ds = make_byte_dataset(2, 2, gt1, 3857, &[&[10, 20, 30, 40], &[255, 255, 128, 128]], &["Gray", "Alpha"]);
+        crate::write_raster_dataset(&strip_ds, strip_src_path.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
+        let whole_opts = WarpOptions {
+            resampling: Resampling::Sum,
+            extent: Some((0.0, -2.0, 2.0, 0.0)),
+            size: Some((1, 1)),
+            overview: OverviewSelection::None,
+            ..Default::default()
+        };
+        let whole = warp(&[&strip_ds], &whole_opts).unwrap();
+        assert_eq!(as_u8(&whole), &[100, 191]);
+        let strip_opts = WarpOptions { memory_limit: 1.0, ..whole_opts };
+        let mut lazy = crate::open_raster_lazy(strip_src_path.to_str().unwrap()).unwrap();
+        let striped = warp_sources(&mut [&mut lazy], &strip_opts).unwrap();
+        assert_eq!(as_u8(&striped), &[100, 191]);
+
+        // Binary strip with one transparent cell ([255, 0] + [128, 128]) excludes the transparent cell.
+        let strip_t_path = dir.path().join("sum_strip_t.tif");
+        let strip_t = make_byte_dataset(2, 2, gt1, 3857, &[&[10, 20, 30, 40], &[255, 0, 128, 128]], &["Gray", "Alpha"]);
+        crate::write_raster_dataset(&strip_t, strip_t_path.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
+        let whole_t = warp(&[&strip_t], &WarpOptions { memory_limit: 64.0 * 1024.0 * 1024.0, ..strip_opts.clone() }).unwrap();
+        let mut lazy_t = crate::open_raster_lazy(strip_t_path.to_str().unwrap()).unwrap();
+        let striped_t = warp_sources(&mut [&mut lazy_t], &strip_opts).unwrap();
+        assert_eq!(as_u8(&striped_t), as_u8(&whole_t));
+
+        // 4. Cutline-rejected cells are excluded from `sum` density accumulation (GDAL 3.13.3: [50, 255]).
+        let cut_src = make_byte_dataset(2, 1, [0.0, 1.0, 0.0, 1.0, 0.0, -1.0], 4326, &[&[50, 80], &[255, 128]], &["Gray", "Alpha"]);
+        let cutline = Cutline {
+            polygons: vec![vec![vec![(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0), (0.0, 1.0)]]],
+            srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+        };
+        let cut_out = warp(
+            &[&cut_src],
+            &WarpOptions {
+                resampling: Resampling::Sum,
+                extent: Some((0.0, 0.0, 2.0, 1.0)),
+                size: Some((1, 1)),
+                cutline: Some(cutline),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(as_u8(&cut_out), &[50, 255]);
     }
 }

@@ -66,7 +66,8 @@ pub struct Args {
     /// Source nodata values (one, or one per band), or `none` to ignore the sources'.
     #[arg(long, allow_hyphen_values = true)]
     srcnodata: Option<String>,
-    /// Output nodata values, or `none`. By default, the source nodata.
+    /// Output nodata values, or `none`. By default, the source nodata when no destination alpha
+    /// band is enabled; an explicit value still applies with `--dstalpha`.
     #[arg(long, allow_hyphen_values = true)]
     dstnodata: Option<String>,
     /// Force the last band of the source to be considered as a source alpha band, as `gdalwarp -srcalpha`.

@@ -1252,8 +1252,9 @@ fn list_crs<'py>(
     py.import("json")?.call_method1("loads", (text,))
 }
 
-/// Parses a nodata argument: `None` for the datasets' own, `"none"` to ignore them, a number, or
-/// one number per band.
+/// Parses a source or destination alpha argument: `None` / `"auto"` for the default,
+/// `False` / `0` / `"none"` to disable, `True` / `"last"` for the last band, or a 1-based band
+/// index.
 fn alpha_arg(v: Option<&Bound<'_, PyAny>>) -> PyResult<AlphaBand> {
     let Some(v) = v else { return Ok(AlphaBand::Auto) };
     if v.is_none() {
@@ -1279,6 +1280,8 @@ fn alpha_arg(v: Option<&Bound<'_, PyAny>>) -> PyResult<AlphaBand> {
     Err(invalid("alpha band option must be None, bool, int, or 'auto'/'none'/'last'"))
 }
 
+/// Parses a nodata argument: `None` for the datasets' own, `"none"` to ignore them, a number, or
+/// one number per band.
 fn nodata_arg(v: Option<&Bound<'_, PyAny>>) -> PyResult<Nodata> {
     let Some(v) = v else { return Ok(Nodata::Auto) };
     if let Ok(s) = v.extract::<String>() {
