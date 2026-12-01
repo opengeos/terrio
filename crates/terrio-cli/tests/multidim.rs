@@ -253,6 +253,33 @@ fn incremental_schema_windows_and_shared_append_are_exposed_by_cli_and_mcp() {
         dir.path().join("mask.bin").to_str().unwrap(),
     ]);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    // Window data must be a regular file of exactly the declared size; a device is never read.
+    let before = std::fs::read(&path).unwrap();
+    std::fs::write(dir.path().join("long.bin"), [1, 2]).unwrap();
+    let long = dir.path().join("long.bin");
+    let mut rejected = vec![(long.to_str().unwrap().to_owned(), "need 1")];
+    if cfg!(unix) {
+        rejected.push(("/dev/zero".to_owned(), "regular file"));
+    }
+    for (data, message) in rejected {
+        let output = run(&[
+            "mdwrite",
+            path.to_str().unwrap(),
+            "--array",
+            "mask",
+            "--start",
+            "0,1",
+            "--shape",
+            "1,1",
+            "--data-type",
+            "Byte",
+            "--data",
+            &data,
+        ]);
+        assert!(!output.status.success(), "{data} was accepted");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(message), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
     let ds = terrio::multidim::open(path.to_str().unwrap()).unwrap();
     assert_eq!(ds.array("time").unwrap().read().unwrap().values().unwrap(), json!([9007199254741001i64]));
     assert_eq!(ds.array("mask").unwrap().read().unwrap().values().unwrap(), json!([0, 8]));

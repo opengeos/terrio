@@ -244,15 +244,42 @@ pub fn create(args: CreateArgs) -> Result<()> {
         Err(Error::Unsupported("incremental NetCDF writes require a native filesystem build".into()))
     }
 }
+/// Reads a raw window file after checking that it is a regular file holding exactly the bytes
+/// its type and shape need, so a device, FIFO or oversized file is refused without reading it.
+#[cfg(not(target_family = "wasm"))]
+fn read_window_data(path: &std::path::Path, data_type: &str, shape: Vec<usize>) -> Result<multidim::Buffer> {
+    use std::io::Read;
+    let data_type = terrio::ops::parse_data_type(data_type)?;
+    let expected = shape
+        .iter()
+        .try_fold(data_type.size_bytes(), |bytes, &n| bytes.checked_mul(n))
+        .ok_or_else(|| invalid("window byte length overflows"))?;
+    let check = |metadata: std::fs::Metadata| {
+        if !metadata.is_file() {
+            return Err(invalid(format!("window data '{}' must be a regular file", path.display())));
+        }
+        if metadata.len() != expected as u64 {
+            return Err(invalid(format!(
+                "window data '{}' has {} bytes; its data type and shape need {expected}",
+                path.display(),
+                metadata.len()
+            )));
+        }
+        Ok(())
+    };
+    // Check before opening, since opening a FIFO blocks, and again on the opened handle.
+    check(std::fs::metadata(path)?)?;
+    let file = std::fs::File::open(path)?;
+    check(file.metadata()?)?;
+    let mut bytes = Vec::with_capacity(expected);
+    file.take(expected as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(multidim::Buffer { data_type, shape, bytes })
+}
 /// Replace one arbitrary window, retaining untouched values and typed fill.
 pub fn write_window(args: WriteArgs) -> Result<()> {
     #[cfg(not(target_family = "wasm"))]
     {
-        let data = multidim::Buffer {
-            data_type: terrio::ops::parse_data_type(&args.data_type)?,
-            shape: args.shape,
-            bytes: std::fs::read(args.data)?,
-        };
+        let data = read_window_data(std::path::Path::new(&args.data), &args.data_type, args.shape)?;
         let mut writer = multidim::NetcdfWriter::open_update(args.input)?;
         writer.write_window(&args.array, &args.start, &data)?;
         writer.close()
@@ -281,22 +308,16 @@ pub fn append(args: AppendArgs) -> Result<()> {
         let buffers = batches
             .into_iter()
             .map(|b| {
-                // Keep data files beside the batch list: an agent-supplied list must not
-                // read arbitrary files through absolute paths or `..` components.
+                // Enforce the documented contract that data paths are relative to the batch
+                // file. The check is lexical, not a sandbox: symbolic links are followed, and
+                // like every CLI/MCP file input the paths run with the caller's permissions.
                 if !b.data.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
                     return Err(invalid(format!(
                         "batch data path '{}' must be relative to the batch file without '..' components",
                         b.data.display()
                     )));
                 }
-                Ok((
-                    b.array,
-                    multidim::Buffer {
-                        data_type: terrio::ops::parse_data_type(&b.data_type)?,
-                        shape: b.shape,
-                        bytes: std::fs::read(parent.join(b.data))?,
-                    },
-                ))
+                Ok((b.array, read_window_data(&parent.join(b.data), &b.data_type, b.shape)?))
             })
             .collect::<Result<Vec<_>>>()?;
         let batches: Vec<_> = buffers.iter().map(|(array, data)| multidim::ArrayAppend { array, data }).collect();

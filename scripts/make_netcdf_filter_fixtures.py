@@ -8,7 +8,9 @@ and an Int32 `value` array attached to it, with netCDF-C bookkeeping attributes 
 `_Netcdf4Dimid`) and a `units` attribute. `lossless.nc` stores `value` with shuffle, Fletcher-32
 and DEFLATE level 4. `zstd.nc` starts as an LZF copy whose filter pipeline message is patched to
 the mandatory Zstandard filter (32015), which Terrio's update backend cannot encode, so the test
-needs no HDF5 filter plugin. Needs h5py and numpy.
+needs no HDF5 filter plugin. `string_variable.nc` is an unfiltered copy with an added
+one-character string variable `label` on `time`, a payload incremental updates refuse. Needs h5py
+and numpy.
 """
 
 from __future__ import annotations
@@ -70,6 +72,19 @@ def patch_lzf_to_zstd(path: Path) -> None:
     path.write_bytes(bytes(data))
 
 
+def add_string_variable(path: Path) -> None:
+    """Adds a fixed-length string variable `label` attached to the `time` scale of `path`.
+
+    Args:
+        path: An HDF5 file written by `make`.
+    """
+    with h5py.File(path, "a") as file:
+        label = file.create_dataset(
+            "label", data=np.array([b"a", b"b", b"c", b"d"], dtype="S1")
+        )
+        label.dims[0].attach_scale(file["time"])
+
+
 def main() -> None:
     """Writes both fixtures."""
     OUT.mkdir(parents=True, exist_ok=True)
@@ -82,6 +97,8 @@ def main() -> None:
     )
     make(OUT / "zstd.nc", compression="lzf")
     patch_lzf_to_zstd(OUT / "zstd.nc")
+    make(OUT / "string_variable.nc")
+    add_string_variable(OUT / "string_variable.nc")
 
 
 if __name__ == "__main__":

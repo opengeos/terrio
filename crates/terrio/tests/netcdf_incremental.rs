@@ -678,3 +678,14 @@ fn updates_refuse_filters_the_backend_cannot_encode_before_mutation() {
     assert!(error.to_string().contains("32015"), "{error}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
+
+#[test]
+fn updates_refuse_unsupported_payload_variables_before_mutation() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = filter_fixture("string_variable.nc", &temp);
+    let before = std::fs::read(&path).unwrap();
+    let error = NetcdfWriter::open_update(&path).err().expect("string variable is refused");
+    assert!(matches!(error, terrio::Error::Unsupported(_)), "{error}");
+    assert!(error.to_string().contains("/label"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}

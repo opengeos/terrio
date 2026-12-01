@@ -376,7 +376,8 @@ terrio mdwrite observations.nc --array mask --start 1,1 --shape 1,1 \
 terrio mdappend observations.nc --dimension time --batches batch.json
 ```
 
-Window data is row-major little-endian numeric bytes. Append JSON is a list of objects with
+Window data is row-major little-endian numeric bytes in a regular file whose size must equal
+the declared type and shape; other files are refused before reading. Append JSON is a list of objects with
 `array`, `data_type`, `shape` and `data` (a raw byte file path, relative to the batch JSON;
 absolute paths and `..` components are refused).
 For example, one coordinate entry is
