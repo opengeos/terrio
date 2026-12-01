@@ -1695,6 +1695,8 @@ class TerrioArray(XRasterBase):
 
     def _disk_wrapper_and_indexes(self) -> tuple[Any, int | list[int]] | None:
         """Resolves the lazy wrapper and file band indexes without trusting mutable coords."""
+        from collections.abc import Mapping
+
         from xarray.core import indexing
 
         from terrio.xarray._io import TerrioArrayWrapper
@@ -1702,6 +1704,23 @@ class TerrioArray(XRasterBase):
         if self._source is None:
             return None
         data: Any = self._obj._variable._data
+        chunked_shape: tuple[int, ...] | None = None
+        chunked_dtype: Any = None
+        dask_layers = getattr(getattr(data, "dask", None), "layers", None)
+        dask_name = getattr(data, "name", None)
+        if (
+            isinstance(dask_layers, Mapping)
+            and isinstance(dask_name, str)
+            and dask_name.startswith("open_rasterio-")
+            and len(dask_layers) == 2
+            and dask_name in dask_layers
+            and f"original-{dask_name}" in dask_layers
+        ):
+            orig_layer = dask_layers[f"original-{dask_name}"]
+            if isinstance(orig_layer, Mapping) and len(orig_layer) == 1:
+                chunked_shape = getattr(data, "shape", None)
+                chunked_dtype = getattr(data, "dtype", None)
+                data = next(iter(orig_layer.values()))
         lazy_key: Any = None
         while not isinstance(data, TerrioArrayWrapper):
             if isinstance(data, indexing.LazilyIndexedArray):
@@ -1709,11 +1728,22 @@ class TerrioArray(XRasterBase):
                     return None
                 lazy_key = data.key
                 data = data.array
-            elif isinstance(data, (indexing.MemoryCachedArray, indexing.CopyOnWriteArray)):
+            elif isinstance(
+                data,
+                (
+                    indexing.MemoryCachedArray,
+                    indexing.CopyOnWriteArray,
+                    indexing.ImplicitToExplicitIndexingAdapter,
+                ),
+            ):
                 data = data.array
             else:
                 return None
         if data.source is not self._source:
+            return None
+        if chunked_shape is not None and (
+            chunked_shape != data.shape or chunked_dtype != data.dtype
+        ):
             return None
         if lazy_key is None:
             band_key: Any = slice(None)

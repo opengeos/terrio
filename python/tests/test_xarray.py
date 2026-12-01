@@ -581,6 +581,84 @@ def test_clip_from_disk_handles_2d_band_subsets_cf_scaling_and_encoding_copy(tmp
     assert np.isnan(alpha_disk.values[0, 0, 0])
 
 
+def test_clip_chunked_avoids_full_raster_mask(tmp_path, monkeypatch):
+    pytest.importorskip("dask")
+    from terrio.rio import features as rio_features
+    from terrio.rio import mask as rio_mask
+    from terrio.xarray.exceptions import NoDataInBounds
+
+    tif = tmp_path / "chunked_clip.tif"
+    height, width = 64, 64
+    arr = np.arange(2 * height * width, dtype=np.int16).reshape(2, height, width)
+    arr[:, 10, 10] = -9999
+    with terrio.rio.open(
+        str(tif),
+        "w",
+        driver="GTiff",
+        height=height,
+        width=width,
+        count=2,
+        dtype="int16",
+        crs="EPSG:32610",
+        transform=Affine(10.0, 0.0, 500000.0, 0.0, -10.0, 4100000.0),
+        nodata=-9999,
+    ) as dst:
+        dst.write(arr)
+        dst.scales = (0.5, 0.25)
+        dst.offsets = (10.0, -5.0)
+
+    # 4x4 pixel window in the middle of the 64x64 raster.
+    small_box = (500100.0, 4099860.0, 500140.0, 4099900.0)
+    outside_box = (510000.0, 4110000.0, 510040.0, 4110040.0)
+
+    mask_shapes: list[tuple[int, int]] = []
+    real_geometry_mask = rio_features.geometry_mask
+
+    def spy_geometry_mask(*args, **kwargs):
+        out_shape = kwargs["out_shape"] if "out_shape" in kwargs else args[1]
+        mask_shapes.append(tuple(out_shape))
+        return real_geometry_mask(*args, **kwargs)
+
+    monkeypatch.setattr(rio_features, "geometry_mask", spy_geometry_mask)
+    monkeypatch.setattr(rio_mask, "geometry_mask", spy_geometry_mask)
+
+    da = txr.open_rasterio(str(tif), chunks={"y": 16, "x": 16}, mask_and_scale=True)
+    assert da.terrio._disk_band_indexes() == [1, 2]
+
+    # 1. Direct chunked from_disk=True clip uses windowed disk read and windowed mask.
+    mask_shapes.clear()
+    clipped_disk = da.terrio.clip(small_box, from_disk=True, drop=True)
+    assert mask_shapes == [(4, 4)]
+
+    # 2. Chunked clip_xarray fallback (from_disk=False) stays lazy and uses a bounded window mask.
+    mask_shapes.clear()
+    clipped_dask = da.terrio.clip(small_box, from_disk=False, drop=True)
+    assert clipped_dask.chunks is not None
+    assert len(mask_shapes) == 1
+    assert mask_shapes[0][0] <= 6 and mask_shapes[0][1] <= 6
+    xr.testing.assert_identical(clipped_disk, clipped_dask.compute())
+
+    # 3. Derived dask array (band subset with _source) falls back to clip_xarray without full mask.
+    subset = da.sel(band=[2, 1])
+    subset.terrio._source = da.terrio._source
+    assert subset.terrio._disk_band_indexes() is None
+    mask_shapes.clear()
+    clipped_sub = subset.terrio.clip(small_box, from_disk=True, drop=True)
+    assert clipped_sub.chunks is not None
+    assert len(mask_shapes) == 1
+    assert mask_shapes[0][0] <= 6 and mask_shapes[0][1] <= 6
+    xr.testing.assert_identical(
+        clipped_sub.compute(),
+        txr.open_rasterio(str(tif), mask_and_scale=True).sel(band=[2, 1]).terrio.clip(small_box),
+    )
+
+    # 4. Non-overlapping drop=True clip on clip_xarray raises NoDataInBounds with zero mask allocs.
+    mask_shapes.clear()
+    with pytest.raises(NoDataInBounds):
+        da.terrio.clip(outside_box, from_disk=False, drop=True)
+    assert mask_shapes == []
+
+
 def test_clip_reproject_pad(files):
     da = txr.open_rasterio(files["dem"], masked=True)
     acc = da.terrio
