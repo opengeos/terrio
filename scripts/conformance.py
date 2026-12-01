@@ -1304,13 +1304,16 @@ def classify_metadata(r):
     """Classifies a metadata-only comparison, which compares no pixels.
 
     Args:
-        r: One result, with ``same_metadata`` and optionally ``error`` and ``differences``.
+        r: One result, with ``same_metadata`` and optionally ``error`` and ``differences``, or
+            ``not_compared`` giving why a case did not run.
 
     Returns:
         A ``(status, detail)`` tuple.
     """
     if "error" in r:
         return DIFFERS, f"error: {r['error']}"
+    if "not_compared" in r:
+        return NOT_COMPARED, r["not_compared"]
     if r.get("same_metadata") is not True:
         return DIFFERS, f"metadata differs: {json.dumps(r.get('differences'))}"
     return IDENTICAL, ""

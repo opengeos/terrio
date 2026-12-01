@@ -59,8 +59,8 @@ def create_without_pam(driver, path, bands):
         gdal.SetConfigOption("GDAL_PAM_ENABLED", None)
 
 
-def issue_raster(root, driver, ext):
-    """The raster of issue #1460: items set on a read-only file, which GDAL writes to its sidecar.
+def sidecar_raster(root, driver, ext):
+    """A raster whose items, set on the read-only file, GDAL writes to its sidecar (issue #1460).
 
     Args:
         root: The directory to write in.
@@ -249,7 +249,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         for driver, ext in (("GTiff", "tif"), ("PNG", "png"), ("EHdr", "bil"), ("JPEG", "jpg")):
-            path = issue_raster(root, driver, ext)
+            path = sidecar_raster(root, driver, ext)
             records.append(record(f"PAM {driver} sidecar", lambda p=path: differences(summary_gdal(p), summary_terrio(args.terrio, p))))
         path = override_raster(root)
         records.append(
@@ -264,9 +264,11 @@ def main():
 
         records.append(record("PAM PNG copy written by terrio", copied))
     data = Path(args.data)
+    real = 0
     for aux in sorted(data.rglob("*.aux.xml")) if data.is_dir() else []:
         raster = aux.with_name(aux.name[: -len(".aux.xml")])
         if raster.is_file():
+            real += 1
             name = f"PAM real {raster.relative_to(data)}"
             records.append(
                 record(
@@ -275,8 +277,12 @@ def main():
                 )
             )
 
+    if not real:
+        # Reported apart, so the synthetic cases passing does not read as the real files agreeing.
+        records.append(dict(name="PAM real files", not_compared=f"no raster with an .aux.xml sidecar under {data}"))
+
     def passed(r):
-        return "error" not in r and r.get("same_metadata")
+        return "not_compared" in r or ("error" not in r and r.get("same_metadata"))
 
     if args.json:
         print(json.dumps(records, indent=2))

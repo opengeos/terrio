@@ -11,9 +11,9 @@ use std::path::Path;
 use terrio::info::{Info, InfoOptions, info_path};
 use terrio::{BandMetadata, DataType, LazyRaster, Raster, RasterConfig, RasterDataset, open_raster, write_raster_dataset};
 
-/// The sidecar GDAL 3.13.2 writes for the issue's read-only GeoTIFF (`SetMetadataItem`,
-/// `SetDescription`, `SetScale`, `SetOffset`, `SetUnitType` on bands 1 and 2).
-const ISSUE_AUX: &str = r#"<PAMDataset>
+/// The sidecar GDAL 3.13.2 writes for a read-only two-band Float32 GeoTIFF (`SetMetadataItem`,
+/// `SetDescription`, `SetScale`, `SetOffset`, `SetUnitType` on bands 1 and 2; issue #1460).
+const GDAL_WRITTEN_SIDECAR: &str = r#"<PAMDataset>
   <Metadata>
     <MDI key="DS_KEY">ds_value</MDI>
   </Metadata>
@@ -88,7 +88,7 @@ fn band(m: &BandMetadata) -> Band {
     (m.description.clone(), m.scale, m.offset, m.unit.clone(), m.items.clone())
 }
 
-fn issue_bands() -> Vec<Band> {
+fn gdal_sidecar_bands() -> Vec<Band> {
     (1..=2)
         .map(|b| {
             let time = (100 + b).to_string();
@@ -97,20 +97,20 @@ fn issue_bands() -> Vec<Band> {
         .collect()
 }
 
-/// Checks the issue's items lazily, in the lazy header, eagerly and in `terrio info --json`.
-fn check_issue_items(path: &Path) {
+/// Checks [`GDAL_WRITTEN_SIDECAR`]'s items lazily, in the lazy header, eagerly and in `terrio info --json`.
+fn check_sidecar_items(path: &Path) {
     let p = path.to_str().unwrap();
     let lazy = LazyRaster::open(p).unwrap();
     assert_eq!(lazy.metadata(), pairs(&[("DS_KEY", "ds_value")]));
     assert_eq!(lazy.metadata_item("ds_key", ""), Some("ds_value".into()));
-    assert_eq!(lazy.band_metadata().iter().map(band).collect::<Vec<_>>(), issue_bands());
+    assert_eq!(lazy.band_metadata().iter().map(band).collect::<Vec<_>>(), gdal_sidecar_bands());
     assert_eq!(lazy.band_metadata_item(2, "netcdf_dim_time", ""), Some("102".into()));
     let header = lazy.header();
     assert_eq!(header.raster.metadata, pairs(&[("DS_KEY", "ds_value")]));
-    assert_eq!(header.band_metadata.iter().map(band).collect::<Vec<_>>(), issue_bands());
+    assert_eq!(header.band_metadata.iter().map(band).collect::<Vec<_>>(), gdal_sidecar_bands());
     let eager = open_raster(p).unwrap();
     assert_eq!(eager.raster.metadata, pairs(&[("DS_KEY", "ds_value")]));
-    assert_eq!(eager.band_metadata.iter().map(band).collect::<Vec<_>>(), issue_bands());
+    assert_eq!(eager.band_metadata.iter().map(band).collect::<Vec<_>>(), gdal_sidecar_bands());
 
     // `gdalinfo -json`: "description", "offset", "scale", "unit" and "metadata" of each band.
     let Info::Raster(info) = info_path(p, &InfoOptions::default()).unwrap() else { panic!("not a raster") };
@@ -130,8 +130,8 @@ fn geotiff_sidecar_band_metadata_matches_gdal() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pam.tif");
     write(&dataset(64, 64, DataType::F32), &path);
-    sidecar(&path, ISSUE_AUX);
-    check_issue_items(&path);
+    sidecar(&path, GDAL_WRITTEN_SIDECAR);
+    check_sidecar_items(&path);
 }
 
 #[test]
@@ -140,8 +140,8 @@ fn png_and_ehdr_sidecar_band_metadata_match_gdal() {
     for name in ["pam.png", "pam.bil"] {
         let path = dir.path().join(name);
         write(&dataset(16, 16, DataType::U8), &path);
-        sidecar(&path, ISSUE_AUX);
-        check_issue_items(&path);
+        sidecar(&path, GDAL_WRITTEN_SIDECAR);
+        check_sidecar_items(&path);
     }
 }
 

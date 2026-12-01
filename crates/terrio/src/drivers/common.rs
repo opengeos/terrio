@@ -779,9 +779,11 @@ pub(crate) fn set_metadata_items(items: &mut Vec<(String, String)>, overrides: &
 
 /// Sets the items of a sidecar's named metadata domains over a dataset's (`band` from 0, `None`
 /// for the dataset), domain by domain and item by item, as GDAL reads a file's metadata under its
-/// `.aux.xml` (GDAL 3.13.2).
+/// `.aux.xml` (GDAL 3.13.2). The sidecar's `IMAGE_STRUCTURE` domain is left out: terrio takes how
+/// a file is stored (`NBITS` among it, which writers keep) from the file itself, where GDAL would
+/// report a sidecar's items over the driver's.
 pub(crate) fn set_metadata_domains(domains: &mut Vec<crate::dataset::MetadataDomain>, band: Option<usize>, sidecar: &[PamDomain]) {
-    for (name, items) in sidecar.iter().filter(|(name, _)| !name.is_empty()) {
+    for (name, items) in sidecar.iter().filter(|(name, _)| !name.is_empty() && !name.eq_ignore_ascii_case("IMAGE_STRUCTURE")) {
         match domains.iter_mut().find(|(b, d, _)| *b == band && d.eq_ignore_ascii_case(name)) {
             Some((_, _, existing)) => set_metadata_items(existing, items),
             None => domains.push((band, name.clone(), items.clone())),
@@ -821,12 +823,15 @@ pub(crate) fn pam_metadata(element: &crate::drivers::vector::xml::Element) -> Ve
 
 /// A `<PAMRasterBand>`'s description, scale, offset, unit and metadata (see [`PamBand`]). As
 /// GDAL's `GDALPamRasterBand::XMLInit` (GDAL 3.13.2), a band with a `<Scale>` or an `<Offset>`
-/// has both, 1 and 0 standing for the one left out.
+/// has both, 1 and 0 standing for the one left out (or empty).
 fn pam_band(element: &crate::drivers::vector::xml::Element) -> PamBand {
     let text = |name: &str| element.child(name).map(pam_text).filter(|t| !t.is_empty()).map(str::to_string);
-    let (scale, offset) = match (element.child("Scale"), element.child("Offset")) {
+    // An empty (or blank) `<Scale>` or `<Offset>` counts as left out, as `CPLGetXMLValue` gives
+    // GDAL its default for it (GDAL 3.12.1, measured).
+    let number = |name: &str| text(name).map(|t| c_atof(&t));
+    let (scale, offset) = match (number("Scale"), number("Offset")) {
         (None, None) => (None, None),
-        (scale, offset) => (Some(scale.map_or(1.0, |e| c_atof(&e.text))), Some(offset.map_or(0.0, |e| c_atof(&e.text)))),
+        (scale, offset) => (Some(scale.unwrap_or(1.0)), Some(offset.unwrap_or(0.0))),
     };
     PamBand { description: text("Description"), scale, offset, unit: text("UnitType"), metadata: pam_metadata(element) }
 }
@@ -1770,6 +1775,39 @@ mod tests {
         let band2 = PamBand { scale: Some(-0.25), offset: Some(0.0), ..Default::default() };
         assert_eq!(pam.band_properties, vec![(1, band1), (2, band2)]);
         assert_eq!([c_atof("1e"), c_atof("-.5e+2z"), c_atof("+")], [1.0, -50.0, 0.0]);
+    }
+
+    /// An empty or blank `<Scale>`/`<Offset>` is left out, as GDAL 3.12.1 reads it (measured over a
+    /// GeoTIFF with scale 2 and offset 5): alone it keeps the file's values; beside the other
+    /// element it stands for 1 or 0.
+    #[test]
+    fn empty_pam_scale_and_offset_are_left_out() {
+        let band = |inner: &str| {
+            let pam = parse_pam(&format!(r#"<PAMDataset><PAMRasterBand band="1">{inner}</PAMRasterBand></PAMDataset>"#));
+            pam.band_properties.first().map(|(_, b)| (b.scale, b.offset))
+        };
+        assert_eq!(band("<Scale></Scale>"), None);
+        assert_eq!(band("<Scale>  </Scale><Offset/>"), None);
+        assert_eq!(band("<Scale></Scale><Offset>3</Offset>"), Some((Some(1.0), Some(3.0))));
+    }
+
+    /// A sidecar's `IMAGE_STRUCTURE` domain does not reach a dataset's domains, so the stored width
+    /// a file gives (`NBITS`) stays the only one; other domains merge by name.
+    #[test]
+    fn sidecar_image_structure_domain_is_left_out() {
+        let mut domains = vec![(Some(0), "IMAGE_STRUCTURE".to_string(), vec![("NBITS".to_string(), "9".to_string())])];
+        let sidecar = vec![
+            ("image_structure".to_string(), vec![("NBITS".to_string(), "4".to_string())]),
+            ("CAL".to_string(), vec![("SOURCE".to_string(), "B".to_string())]),
+        ];
+        set_metadata_domains(&mut domains, Some(0), &sidecar);
+        assert_eq!(
+            domains,
+            vec![
+                (Some(0), "IMAGE_STRUCTURE".to_string(), vec![("NBITS".to_string(), "9".to_string())]),
+                (Some(0), "CAL".to_string(), vec![("SOURCE".to_string(), "B".to_string())]),
+            ]
+        );
     }
 
     #[test]
