@@ -1182,6 +1182,9 @@ def suite_integer_nodata_masks(ctx):
         suite.error = tail(err)
         return suite
     suite.reference = "GDAL " + version.strip() + " GetMaskBand"
+    if not (Path(ctx.data) / "landsat7.tif").is_file():
+        suite.skipped = "needs landsat7.tif to run the complete integer nodata module"
+        return suite
     complete, detail = _pytest_module_conformance(ctx, "test_integer_nodata_masks.py", expected_count=5)
     suite.cases.append(Case("GeoTIFF nodata", "Native integer samples and masks", IDENTICAL if complete else DIFFERS, detail))
     return suite

@@ -2106,20 +2106,23 @@ test("native 64-bit TIFF nodata masks preserve exact integer tags", () => {
   // Their native integer values and masks were also checked with GDAL 3.10.3.
   const fixture = (nodata, adjacent, signed) => {
     const text = new TextEncoder().encode(`${nodata}\0`);
-    const tagCount = 11;
+    // Offsets are filled in once the IFD size is known from the tag list itself.
+    const tags = [
+      [256, 4, 1, 4], [257, 4, 1, 1], [258, 3, 1, 64], [259, 3, 1, 1],
+      [262, 3, 1, 1], [273, 4, 1, null], [277, 3, 1, 1], [278, 4, 1, 1],
+      [279, 4, 1, 32], [339, 3, 1, signed ? 2 : 1], [42113, 2, text.length, null],
+    ];
+    const tagCount = tags.length;
     const textOffset = 8 + 2 + tagCount * 12 + 4;
     const dataOffset = Math.ceil((textOffset + text.length) / 8) * 8;
+    tags.find(([tag]) => tag === 273)[3] = dataOffset;
+    tags.find(([tag]) => tag === 42113)[3] = textOffset;
     const bytes = new Uint8Array(dataOffset + 32);
     const view = new DataView(bytes.buffer);
     view.setUint16(0, 0x4949, true);
     view.setUint16(2, 42, true);
     view.setUint32(4, 8, true);
     view.setUint16(8, tagCount, true);
-    const tags = [
-      [256, 4, 1, 4], [257, 4, 1, 1], [258, 3, 1, 64], [259, 3, 1, 1],
-      [262, 3, 1, 1], [273, 4, 1, dataOffset], [277, 3, 1, 1], [278, 4, 1, 1],
-      [279, 4, 1, 32], [339, 3, 1, signed ? 2 : 1], [42113, 2, text.length, textOffset],
-    ];
     tags.forEach(([tag, type, count, value], i) => {
       const at = 10 + i * 12;
       view.setUint16(at, tag, true);
