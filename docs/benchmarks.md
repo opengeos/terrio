@@ -609,6 +609,39 @@ crossing by GDAL (GEOS's intersection nodes it) and kept whole by terrio. In the
 105 clipped `id`s (of 105,480 features) that differ were such lines, with the same length as GDAL's
 parts; the harness does not check the length, so the case is labeled `DIFFER` and not ranked.
 
+### Command line
+
+The `cli` and `cli-vector` formats time terrio's commands against GDAL's programs, each run as a
+process to completion: process start, argument parsing, the read and the output written to local
+disk. terrio runs as `python -P -m terrio`, the `terrio` command that `pip install terrio`
+installs (the interpreter, then the extension module's command line, not a `cargo install
+terrio-cli` binary); `-P` keeps the working directory from shadowing the build installed or on
+`PYTHONPATH` (`--base`), so these formats need Python 3.11 or later (CI runs 3.12). GDAL's
+reference is its classic programs (`gdalinfo`, `gdal_translate`, `ogr2ogr`), not GDAL 3.11's
+`gdal raster ...` and `gdal vector ...` forms; they all come from `gdalinfo`'s directory (beside
+the interpreter, a conda environment's, else on `PATH`), whose `gdalinfo` must be the version of
+the GDAL bindings.
+
+| Format | Command | terrio | GDAL |
+|---|---|---|---|
+| `cli` | `info` | `terrio info --json` | `gdalinfo -json` |
+| `cli` | `translate_window`: a 2048 x 2048 window to an uncompressed GeoTIFF | `terrio translate --srcwin` | `gdal_translate -srcwin` |
+| `cli` | `convert_cog`: the whole raster to a DEFLATE COG with average overviews | `terrio convert -f COG` | `gdal_translate -of COG` |
+| `cli-vector` | `convert_gpkg`: 400,000 polygons from FlatGeobuf to GeoPackage | `terrio convert` | `ogr2ogr -f GPKG` |
+
+The raster commands read `u16_deflate_p2`, the vector one `poly_index`. `init` is the same tool's
+`info` of the warm-up file, a process start alone. Bytes are every byte the process read, its own
+start included (Python's modules for terrio, `proj.db` for GDAL), and `need` is the input file's
+size. Peak memory is the command's own; a command forked from the harness's worker reports at
+least about 14 MB (`true` started the same way reports 13.5 MB). After each terrio sample its output is compared with GDAL's:
+`info`'s size, geotransform (within 1e-12 relative or 1e-8), band count and each band's type and
+nodata, not its CRS or metadata, so an `info` case's "exact" covers those fields only; a raster's
+every pixel and overview level; a vector's features. GDAL's reference output is written once per
+case, untimed; a reference that takes over 900 s is the case's error. `gdal_translate -of COG`
+copies a source's overviews by default where `terrio convert -f COG` computes them with cubic
+resampling, so both are given
+`OVERVIEW_RESAMPLING=AVERAGE` and GDAL `OVERVIEWS=IGNORE_EXISTING`.
+
 ### Real data
 
 The `geotiff-real` and `geoparquet-real` formats read public files, and COGs GDAL makes from one
@@ -656,6 +689,8 @@ python scripts/perf_matrix.py fixtures --format vectorize    # the GeoTIFF fixtu
 python scripts/perf_matrix.py run --format vectorize --access contour
 python scripts/perf_matrix.py fixtures --format vector-ops   # the FlatGeobuf fixtures
 python scripts/perf_matrix.py run --format vector-ops --access clip
+python scripts/perf_matrix.py run --format cli             # commands, on the GeoTIFF fixtures
+python scripts/perf_matrix.py run --format cli-vector      # a command, on the FlatGeobuf fixtures
 
 python scripts/perf_matrix.py fixtures --format rasterize    # the FlatGeobuf fixtures
 python scripts/perf_matrix.py run --format rasterize
@@ -710,7 +745,8 @@ format but the vector writes, `vector-ops`, `geotiff-real` and `geoparquet-real`
 `/perf-matrix geoparquet --only geoarrow` runs one format with the options of `run`; options
 alone (`/perf-matrix --samples 5`) run the read formats except the real-data ones;
 `/perf-matrix warp`, `/perf-matrix terrain`, `/perf-matrix rasterize`, `/perf-matrix zonal`,
-`/perf-matrix vectorize` and `/perf-matrix vector-ops` time the operations.
+`/perf-matrix vectorize` and `/perf-matrix vector-ops` time the operations, `/perf-matrix cli`
+and `/perf-matrix cli-vector` the commands.
 Runner timings vary more than a quiet desktop's, but each comparison is made within one run on
 one runner. The Actions tab runs the same workflow for a pull request
 number. Each format runs in its own job, in parallel.

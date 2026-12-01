@@ -718,11 +718,11 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                    "geojsonseq", "csv", "geotiff-write", "zarr-write",
                                                    "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "vector-ops",
-                                                   "geotiff-real", "geoparquet-real", "geopackage-tiles"]
+                                                   "cli", "cli-vector", "geotiff-real", "geoparquet-real", "geopackage-tiles"]
     assert perf_matrix.touched(["crates/terrio/src/stream/sqlite.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
-                                                                         "geojsonseq", "csv", "geoparquet-real"]
+                                                                         "geojsonseq", "csv", "cli-vector", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/stream/mod.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
-                                                                      "geojsonseq", "csv", "geoparquet-real"]
+                                                                      "geojsonseq", "csv", "cli-vector", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/csv.rs"]) == ["csv"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/wkt.rs"]) == ["csv"]
     assert "geojson" in perf_matrix.touched(["crates/terrio/src/dataset.rs"])
@@ -730,8 +730,8 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/ops/sql/select.rs"]) == ["geopackage"]
     assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "zarr-write", "geotiff-real", "geopackage-tiles"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/gpkg.rs"]) == ["geopackage-tiles"]
-    assert perf_matrix.touched(["crates/terrio/src/drivers/webp.rs"]) == ["geotiff", "geotiff-real", "geopackage-tiles"]
-    assert perf_matrix.touched(["crates/terrio/src/drivers/gtiff_write.rs"]) == ["geotiff-write", "zarr-write"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/webp.rs"]) == ["geotiff", "cli", "geotiff-real", "geopackage-tiles"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/gtiff_write.rs"]) == ["geotiff-write", "zarr-write", "cli"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/zarr.rs"]) == ["zarr", "zarr-write"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geoparquet.rs"]) == ["geoparquet", "geoparquet-write", "geoparquet-real"]
     assert perf_matrix.touched(["python/src/vector.rs"]) == ["flatgeobuf", "shapefile", "geojson", "geojsonseq", "csv", "geoparquet-write", "flatgeobuf-write",
@@ -745,9 +745,12 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/ops/dem.rs", "crates/terrio/src/ops/calc/eval.rs"]) == ["terrain"]
     assert perf_matrix.touched(["crates/terrio/src/ops/contour.rs", "python/src/analysis.rs"]) == ["zonal", "vectorize", "vector-ops"]
     assert perf_matrix.touched(["crates/terrio/src/ops/vector_clip.rs"]) == ["vector-ops"]
-    assert perf_matrix.touched(["crates/terrio/src/drivers/vector/flatgeobuf.rs", "docs/benchmarks.md"]) == ["flatgeobuf", "flatgeobuf-write", "vector-ops"]
-    assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geopackage/spilled.rs"]) == ["geopackage-write"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/vector/flatgeobuf.rs", "docs/benchmarks.md"]) == ["flatgeobuf", "flatgeobuf-write", "vector-ops", "cli-vector"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geopackage/spilled.rs"]) == ["geopackage-write", "cli-vector"]
     assert perf_matrix.touched(["docs/benchmarks.md"]) == []
+    assert perf_matrix.touched(["python/src/cli.rs"]) == ["cli", "cli-vector"]
+    assert perf_matrix.touched(["crates/terrio-cli/src/cmd/translate.rs"]) == ["cli"]
+    assert perf_matrix.touched(["crates/terrio/src/info.rs"]) == ["cli"]
 
 
 @pytest.mark.parametrize("option,value", [("samples", "0"), ("threads", "-1"),
@@ -1239,6 +1242,115 @@ def test_write_cases_give_both_writers_the_same_options():
     assert w.options("u16_zstd_p2_t512", "gtiff")[1]["ZSTD_LEVEL"] == "1"
     assert w.meta(Path("/nonexistent/u8_rgb_jpeg_rgb_t512.tif"), "cog") is None
     assert all(src in perf_matrix.GeoTiff.FIXTURES and w.axes(name) for name, (src, *_) in w.FIXTURES.items())
+
+
+def test_cli_info_comparison_names_the_first_field_that_differs(tmp_path):
+    """`info` outputs agree on size, geotransform and each band's type and nodata, or name the first difference."""
+    gdal = {"size": [4, 2], "geoTransform": [0, 1, 0, 2, 0, -1], "bands": [{"band": 1, "type": "UInt16"}]}
+    terrio = {"size": [4, 2], "geo_transform": [0, 1, 0, 2, 0, -1], "bands": [{"band": 1, "data_type": "UInt16", "nodata": None}]}
+    ref, out = tmp_path / "gdal.json", tmp_path / "terrio.json"
+    ref.write_text(json.dumps(gdal))
+    out.write_text(json.dumps(terrio))
+    assert perf_matrix.Cli.compare(out, ref) == {"tol": 0, "n": 1, "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "mismatch": None}
+    out.write_text(json.dumps({**terrio, "bands": [{"band": 1, "data_type": "UInt16", "nodata": 0}]}))
+    assert perf_matrix.Cli.compare(out, ref)["mismatch"] == "band 1 nodata 0 vs GDAL's None"
+    out.write_text(json.dumps({**terrio, "size": [2, 4]}))
+    assert perf_matrix.Cli.compare(out, ref)["mismatch"] == "size [2, 4] vs GDAL's [4, 2]"
+
+
+def test_cli_runs_each_tool_as_a_process_and_compares_its_output(tmp_path):
+    """Both tools' `info` runs as a process; terrio's output equals GDAL's reference; a failure raises."""
+    import shutil
+
+    gdal = pytest.importorskip("osgeo.gdal")
+    pytest.importorskip("terrio")
+    if not shutil.which(perf_matrix.Cli.program("gdalinfo")):
+        pytest.skip("no gdalinfo")
+    try:
+        perf_matrix.Cli.check_gdal()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
+    gdal.UseExceptions()
+    src = tmp_path / "u16_deflate_p2.tif"
+    ds = gdal.GetDriverByName("GTiff").Create(str(src), 8, 4, 1, gdal.GDT_UInt16)
+    ds.SetGeoTransform([100, 10, 0, 200, 0, -10])
+    ds = None
+    meta = perf_matrix.Cli.meta(src, "info")
+    assert meta["n"] == 1 and json.loads(Path(meta["ref"]).read_text())["size"] == [8, 4]
+    _, items, check, _ = perf_matrix.Cli.reader("terrio", "info", meta)
+    out, rss = items[0](str(src))
+    beyond, n, c = check((out, rss))
+    assert (beyond, n, c["mismatch"]) == (0, 1, None) and not out.exists() and rss > 0
+    with pytest.raises(RuntimeError, match="gdalinfo exit"):
+        perf_matrix.Cli.command("gdal", ["gdalinfo", "{src}"], str(tmp_path / "missing.tif"))
+    with pytest.raises(RuntimeError, match="no-such-program"):
+        perf_matrix.Cli.command("gdal", ["no-such-program"], str(src))
+    _, _, check, _ = perf_matrix.Cli.reader("terrio", "info", meta)
+    with pytest.raises(FileNotFoundError):  # the comparison's error, not the removal's
+        check((tmp_path / "never-written.json", 0.0))
+    assert perf_matrix.Cli.meta(tmp_path / "other.tif", "info") is None
+
+
+def test_cli_reference_command_times_out(monkeypatch):
+    """A hung reference command is killed and reported, not waited for."""
+    import time
+
+    monkeypatch.setattr(perf_matrix.Cli, "program", staticmethod(lambda name: name))
+    start = time.perf_counter()
+    with pytest.raises(RuntimeError, match="sleep timeout: over 0 s"):
+        perf_matrix.Cli.command("gdal", ["sleep", "30"], "", worker=False, timeout=0.2)
+    assert time.perf_counter() - start < 5
+
+
+def test_cli_refuses_a_gdalinfo_of_another_version(tmp_path, monkeypatch):
+    """GDAL's programs must be the bindings' GDAL, which writes and compares the references."""
+    gdal = pytest.importorskip("osgeo.gdal")
+    fake = tmp_path / "gdalinfo"
+    fake.write_text("#!/bin/sh\necho 'GDAL 0.0.0, released 1970/01/01'\n")  # no bindings' version
+    fake.chmod(0o755)
+    monkeypatch.setattr(perf_matrix.Cli, "program", staticmethod(lambda name: str(fake)))
+    perf_matrix.Cli.check_gdal.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match=f"is GDAL 0.0.0, released 1970/01/01, the bindings GDAL {gdal.__version__}"):
+            perf_matrix.Cli.check_gdal()
+    finally:
+        perf_matrix.Cli.check_gdal.cache_clear()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG is Linux's")
+def test_cli_command_dies_with_its_worker(tmp_path):
+    """A worker killed on timeout takes its command with it, so the command cannot slow the next sample."""
+    import signal
+    import time
+
+    pid_file = tmp_path / "pid"
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import perf_matrix; "
+            "perf_matrix.Cli.program = staticmethod(lambda name: name); "  # sh, not a GDAL program
+            "perf_matrix.Cli.command('gdal', ['sh', '-c', 'echo $$ > ' + sys.argv[2] + '; exec sleep 60'], '')")
+    worker = subprocess.Popen([sys.executable, "-c", code, str(Path(perf_matrix.__file__).parent), str(pid_file)])
+    try:
+        for _ in range(100):
+            if pid_file.exists() and pid_file.read_text().strip():
+                break
+            time.sleep(0.05)
+        pid = int(pid_file.read_text())
+        worker.kill()  # as the runner's timeout does
+        worker.wait()
+        def alive():  # a zombie, killed but not reaped yet, is dead
+            try:
+                return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+            except FileNotFoundError:
+                return False
+
+        for _ in range(100):
+            if not alive():
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(pid, signal.SIGKILL)
+            pytest.fail("the command outlived its worker")
+    finally:
+        worker.kill()
 
 
 def test_geoparquet_write_comparison_checks_features_and_file_layout(tmp_path, monkeypatch):
