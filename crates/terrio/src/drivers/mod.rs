@@ -31,7 +31,7 @@ pub(crate) mod hdf5_write;
 pub(crate) mod hdfeos;
 #[cfg(feature = "hecras")]
 pub mod hecras;
-mod hfa;
+pub(crate) mod hfa;
 pub(crate) mod hgt;
 #[cfg(feature = "jp2")]
 pub(crate) mod jp2;
@@ -263,12 +263,15 @@ pub(crate) fn open_raw(path: &str) -> Option<Result<common::RawRaster>> {
 }
 
 /// Opens a raster read by window with one of terrio's own drivers (raw layouts such as SRTM tiles
-/// and EHdr, ENVI or SAGA grids, read row by row; Zarr stores, local or remote, read chunk by
-/// chunk; JPEG 2000 by tile and resolution level; GRIB by message). `None` when none of them
-/// reads the file so.
+/// and EHdr, ENVI or SAGA grids, read row by row; ERDAS Imagine by tile and overview; Zarr stores,
+/// local or remote, read chunk by chunk; JPEG 2000 by tile and resolution level; GRIB by message).
+/// `None` when none of them reads the file so.
 pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     if let Some(result) = open_raw(path) {
         return Some(result.map(common::RawRaster::into_lazy));
+    }
+    if let Some(result) = hfa::open_lazy(path) {
+        return Some(result);
     }
     #[cfg(feature = "zarr")]
     if let Some(result) = zarr::open_lazy(path) {
