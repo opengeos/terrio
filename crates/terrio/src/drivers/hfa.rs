@@ -1834,7 +1834,12 @@ fn open_external_overview_target(
             (f, r)
         }
     };
-    let Some(node) = ext_file.find_by_path(&ext_root, node_path)? else {
+    let found = match ext_file.find_by_path(&ext_root, node_path) {
+        Ok(found) => found,
+        Err(error) if error.is_resource_refusal() => return Err(error),
+        Err(_) => return Ok(ExternalLookup::MissingNode),
+    };
+    let Some(node) = found else {
         return Ok(ExternalLookup::MissingNode);
     };
     Ok(ExternalLookup::Found(OverviewTarget { file: ext_file, node, path: Some(ext_path) }))

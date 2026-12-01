@@ -1337,6 +1337,20 @@ fn external_named_reference_takes_precedence_over_local_node_and_missing_recover
     std::fs::write(&p_old_aux, valid_empty_aux.finish()).unwrap();
     let l_missing_node = LazyRaster::open(p_missing_aux.to_str().unwrap()).unwrap();
     assert!(l_missing_node.overviews().is_empty());
+
+    // 4. When `old.aux` has a valid HFA header/root but a corrupt child pointer past EOF,
+    // traversal degrades to `MissingNode` instead of aborting `LazyRaster::open` of the base file.
+    let mut corrupt_ptr_aux = HfaBuilder::new();
+    let l_empty2 = corrupt_ptr_aux.add_empty_layer_node("Layer_1");
+    corrupt_ptr_aux.finish_layer(l_empty2, true);
+    let mut bytes = corrupt_ptr_aux.finish();
+    // Root node begins at byte 20 (`Eimg_Layer` child pointer is at offset 20 + 8 = 28).
+    bytes[28..32].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
+    std::fs::write(&p_old_aux, &bytes).unwrap();
+    let mut l_corrupt_node = LazyRaster::open(p_missing_aux.to_str().unwrap()).unwrap();
+    assert!(l_corrupt_node.overviews().is_empty());
+    let base_px = l_corrupt_node.read_window(Window::new(0, 0, 16, 16), &WindowOptions { bands: vec![1], overview: None }).unwrap();
+    assert_eq!(base_px.raster.data.to_f64_vec(), vec![9.0; 256]);
 }
 
 /// Live parity check against a GDAL 3.13.3 generated corpus (set `TERRIO_HFA_GDAL_CORPUS` to the
