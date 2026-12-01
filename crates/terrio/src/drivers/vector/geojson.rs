@@ -831,7 +831,7 @@ impl SchemaScan {
         for (k, t, typing) in other.kinds {
             match self.kinds.iter_mut().find(|(n, ..)| *n == k) {
                 Some((_, prev, prev_typing)) => {
-                    prev.then(&t);
+                    prev.followed_by(&t);
                     prev_typing.then(&typing);
                 }
                 None => self.kinds.push((k, t, typing)),
@@ -1158,7 +1158,7 @@ impl KindFold {
     }
 
     /// Adds the values `next` summarizes after those summarized.
-    fn then(&mut self, next: &Self) {
+    fn followed_by(&mut self, next: &Self) {
         for s in &mut self.0 {
             *s = next.0[Self::index(*s)];
         }
@@ -1540,8 +1540,9 @@ mod tests {
                 }
             }
         }
-        // GDAL (3.12.1 checked) widens a date then a time to JSON, which a later string keeps;
-        // a date then a string then a time make a string.
+        // GDAL widens a date then a time to JSON, which a later string keeps; a date then a
+        // string then a time make a string. Checked with GDAL 3.12.1; the first two values are
+        // the `date_then_time` case of tests/data/geojson_lists, JSON in GDAL 3.13.2 too.
         let mut scan = SchemaScan::default();
         for v in ["2020-01-01", "10:20:30", "x"] {
             scan.observe_raw(&raw(&json!(v))).unwrap();

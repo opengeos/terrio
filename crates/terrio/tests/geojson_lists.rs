@@ -51,14 +51,18 @@ fn gdal_value(v: &Value) -> Value {
     }
 }
 
-/// Checks the type of each property and its value in each feature against `expected`, and the
-/// `id` field GDAL's TopoJSON reader adds before them (null in these features) when it lacks one.
+/// Checks the type of each property and its value in each feature against `expected`; for
+/// TopoJSON (a `case` naming a `.topojson` file first), the FIDs and the `id` field GDAL's TopoJSON
+/// reader adds before the properties (null in these features) when `expected` lacks one.
 fn check(case: &str, layer: &Layer, type_of: impl Fn(usize) -> OgrType, mut expected: serde_json::Map<String, Value>) {
     let fields = layer.schema.fields();
-    if case.contains(".topojson") && !expected.contains_key("id") {
+    let file = case.split(' ').next().unwrap_or_default();
+    if std::path::Path::new(file).extension().is_some_and(|e| e == "topojson") {
         assert_eq!(fields[0].name, "id", "{case}: id field");
-        let nulls = vec![Value::Null; layer.features.len()];
-        expected.insert("id".into(), serde_json::json!({"type": "String", "subtype": "None", "values": nulls}));
+        if !expected.contains_key("id") {
+            let nulls = vec![Value::Null; layer.features.len()];
+            expected.insert("id".into(), serde_json::json!({"type": "String", "subtype": "None", "values": nulls}));
+        }
         // GDAL numbers the features from 0, as terrio does.
         assert_eq!(
             layer.features.iter().map(|f| f.fid).collect::<Vec<_>>(),
