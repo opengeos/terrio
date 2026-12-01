@@ -300,6 +300,7 @@ mod pixel;
 #[cfg(feature = "pointcloud")]
 #[cfg_attr(docsrs, doc(cfg(feature = "pointcloud")))]
 pub mod pointcloud;
+mod rat;
 mod resampled_read;
 #[cfg(remote)]
 #[cfg_attr(docsrs, doc(cfg(feature = "remote")))]
@@ -364,6 +365,7 @@ pub use float_read::FloatReadOptions;
 #[cfg(feature = "ndarray")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ndarray")))]
 pub use ndarray;
+pub use rat::{RasterAttributeTable, RatColumn, RatFieldType, RatFieldUsage, RatLinearBinning, RatTableType, RatValue};
 pub use resampled_read::{ResampledReadOptions, WindowSampling};
 // Raster pixels as `ndarray` arrays, without copying them.
 #[cfg(feature = "ndarray")]

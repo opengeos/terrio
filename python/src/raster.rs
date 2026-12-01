@@ -439,10 +439,10 @@ impl PyRaster {
         self.inner.dataset().and_then(|d| d.geolocation.as_ref()).map(|g| g.items())
     }
 
-    /// The description and metadata of each band, for formats that report them per band (GRIB):
-    /// one dictionary per band with its `description`, `color_interp` (GDAL's name, or `None`) and
-    /// metadata `items` (GDAL's default domain), or an empty list. JPEG 2000 colour channels
-    /// also retain their `color_association` from the stored CDEF box.
+    /// The description and metadata of each band, for formats that report them per band:
+    /// one dictionary per band with its `description`, `color_interp` (GDAL's name, or `None`),
+    /// `items` (GDAL's default domain), and optionally `color_association`, `categories`, and
+    /// `rat` (in `gdalinfo -json` structure), or an empty list.
     #[getter]
     fn band_metadata<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         self.inner
@@ -460,9 +460,29 @@ impl PyRaster {
                     items.set_item(k, v)?;
                 }
                 d.set_item("items", items)?;
+                if !m.categories.is_empty() {
+                    d.set_item("categories", &m.categories)?;
+                }
+                if let Some(rat) = m.rat.as_ref().filter(|r| !r.is_empty()) {
+                    d.set_item("rat", rat_to_py(py, rat)?)?;
+                }
                 Ok(d)
             })
             .collect()
+    }
+
+    /// Category names of a one-based band, indexed from 0 (GDAL's `GetCategoryNames`), or an
+    /// empty list when the band has none.
+    #[pyo3(signature = (band=1))]
+    fn band_categories(&self, band: usize) -> Vec<String> {
+        self.inner.band_categories(band).to_vec()
+    }
+
+    /// The raster attribute table of a one-based band (GDAL's `GetDefaultRAT`), in `gdalinfo
+    /// -json`'s `rat` format, or `None` when the band has none.
+    #[pyo3(signature = (band=1))]
+    fn band_rat<'py>(&self, py: Python<'py>, band: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
+        self.inner.band_rat(band).filter(|r| !r.is_empty()).map(|rat| rat_to_py(py, rat)).transpose()
     }
 
     /// The nodata value of each band, when the bands declare different ones (GRIB); otherwise an
@@ -480,8 +500,8 @@ impl PyRaster {
         self.inner.metadata_domains().iter().map(|(b, d, items)| (b.map_or(0, |b| b + 1), d.clone(), items.clone())).collect()
     }
 
-    /// The color table of band 1, for formats whose reader keeps one (paletted PNGs): `(r, g, b,
-    /// a)` entries from index 0, or `None`. A GeoTIFF's color map is read by `terrio.rio`.
+    /// The color table of band 1: `(r, g, b, a)` entries from index 0, or `None` when the raster
+    /// has none.
     #[getter]
     fn color_table(&self) -> Option<Vec<(u8, u8, u8, u8)>> {
         let table = self.inner.color_table();
@@ -1367,13 +1387,100 @@ pub(crate) fn string_pairs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Stri
     Ok(out)
 }
 
+fn rat_to_py<'py>(py: Python<'py>, rat: &terrio::RasterAttributeTable) -> PyResult<Bound<'py, PyAny>> {
+    let text = serde_json::to_string(rat).map_err(|e| invalid(e.to_string()))?;
+    py.import("json")?.call_method1("loads", (text,))
+}
+
+fn parse_rat_dict(d: &Bound<'_, PyDict>) -> PyResult<terrio::RasterAttributeTable> {
+    let get = |key: &str| -> PyResult<Option<Bound<'_, PyAny>>> { Ok(d.get_item(key)?.filter(|v| !v.is_none())) };
+    let table_type = match get("tableType")?.map(|v| v.extract::<String>()).transpose()? {
+        Some(s) => terrio::RatTableType::from_str_name(&s)
+            .ok_or_else(|| invalid(format!("unknown RAT tableType '{s}' (expected 'thematic' or 'athematic')")))?,
+        None => terrio::RatTableType::Thematic,
+    };
+    let linear_binning =
+        match (get("row0Min")?.map(|v| v.extract::<f64>()).transpose()?, get("binSize")?.map(|v| v.extract::<f64>()).transpose()?) {
+            (Some(row0_min), Some(bin_size)) => Some(terrio::RatLinearBinning { row0_min, bin_size }),
+            (None, None) => None,
+            _ => return Err(invalid("RAT linear binning requires both 'row0Min' and 'binSize'")),
+        };
+    let mut columns = Vec::new();
+    if let Some(fields) = get("fieldDefn")? {
+        for item in fields.try_iter()? {
+            let f = item?;
+            let f = f.cast::<PyDict>()?;
+            let name: String = f.get_item("name")?.ok_or_else(|| invalid("RAT fieldDefn missing 'name'"))?.extract()?;
+            let type_any = f.get_item("type")?.ok_or_else(|| invalid("RAT fieldDefn missing 'type'"))?;
+            let field_type = if let Ok(code) = type_any.extract::<u32>() {
+                terrio::RatFieldType::from_code(code).ok_or_else(|| invalid(format!("unknown RAT field type {code}")))?
+            } else {
+                let s: String = type_any.extract()?;
+                terrio::RatFieldType::from_str_name(&s).ok_or_else(|| invalid(format!("unknown RAT field type '{s}'")))?
+            };
+            let usage = match f.get_item("usage")? {
+                None => terrio::RatFieldUsage::Generic,
+                Some(u) if u.is_none() => terrio::RatFieldUsage::Generic,
+                Some(u) => {
+                    if let Ok(code) = u.extract::<u32>() {
+                        terrio::RatFieldUsage::from_code(code).ok_or_else(|| invalid(format!("unknown RAT field usage {code}")))?
+                    } else {
+                        let s: String = u.extract()?;
+                        terrio::RatFieldUsage::from_str_name(&s).ok_or_else(|| invalid(format!("unknown RAT field usage '{s}'")))?
+                    }
+                }
+            };
+            columns.push(terrio::RatColumn { name, field_type, usage });
+        }
+    }
+    let mut rows = Vec::new();
+    if let Some(row_list) = get("row")? {
+        for item in row_list.try_iter()? {
+            let r = item?;
+            let r = r.cast::<PyDict>()?;
+            let f = r.get_item("f")?.ok_or_else(|| invalid("RAT row missing 'f'"))?;
+            let vals: Vec<Bound<'_, PyAny>> = f.try_iter()?.collect::<PyResult<_>>()?;
+            let mut row = Vec::with_capacity(columns.len());
+            for (i, col) in columns.iter().enumerate() {
+                let cell = match vals.get(i) {
+                    None => col.field_type.default_value(),
+                    Some(v) => match col.field_type {
+                        terrio::RatFieldType::Integer => terrio::RatValue::Integer(v.extract()?),
+                        terrio::RatFieldType::Real => terrio::RatValue::Real(match v.extract::<String>() {
+                            Ok(s) => match s.as_str() {
+                                "NaN" => f64::NAN,
+                                "Infinity" => f64::INFINITY,
+                                "-Infinity" => f64::NEG_INFINITY,
+                                _ => return Err(invalid(format!("invalid RAT real value '{s}'"))),
+                            },
+                            Err(_) => v.extract()?,
+                        }),
+                        terrio::RatFieldType::String => terrio::RatValue::String(if v.is_none() { String::new() } else { v.extract()? }),
+                        terrio::RatFieldType::Boolean => terrio::RatValue::Boolean(v.extract()?),
+                        terrio::RatFieldType::DateTime => terrio::RatValue::DateTime(if v.is_none() { None } else { Some(v.extract()?) }),
+                        terrio::RatFieldType::WkbGeometry => {
+                            terrio::RatValue::WkbGeometry(if v.is_none() { None } else { Some(v.extract()?) })
+                        }
+                    },
+                };
+                row.push(cell);
+            }
+            rows.push(row);
+        }
+    }
+    Ok(terrio::RasterAttributeTable { table_type, linear_binning, columns, rows })
+}
+
 /// A band's metadata from a dictionary with the keys `description`, `scale`, `offset`, `unit`,
-/// `color_interp`, `color_association` and `items`.
+/// `color_interp`, `color_association`, `items`, `categories`, and `rat`.
 pub(crate) fn parse_band_metadata(d: &Bound<'_, PyDict>) -> PyResult<terrio::BandMetadata> {
     let get = |key: &str| -> PyResult<Option<Bound<'_, PyAny>>> { Ok(d.get_item(key)?.filter(|v| !v.is_none())) };
     for key in d.keys() {
         let key: String = key.extract()?;
-        if !matches!(key.as_str(), "description" | "scale" | "offset" | "unit" | "color_interp" | "color_association" | "items") {
+        if !matches!(
+            key.as_str(),
+            "description" | "scale" | "offset" | "unit" | "color_interp" | "color_association" | "items" | "categories" | "rat"
+        ) {
             return Err(invalid(format!("unknown band metadata key '{key}'")));
         }
     }
@@ -1385,6 +1492,8 @@ pub(crate) fn parse_band_metadata(d: &Bound<'_, PyDict>) -> PyResult<terrio::Ban
         color_interp: get("color_interp")?.map(|v| v.extract()).transpose()?,
         color_association: get("color_association")?.map(|v| v.extract()).transpose()?,
         items: get("items")?.map(|v| string_pairs(&v)).transpose()?.unwrap_or_default(),
+        categories: get("categories")?.map(|v| v.extract()).transpose()?.unwrap_or_default(),
+        rat: get("rat")?.map(|v| parse_rat_dict(v.cast::<PyDict>()?)).transpose()?,
     })
 }
 

@@ -91,7 +91,14 @@ pub struct ReclassifyArgs {
 /// Runs `terrio reclassify`.
 pub fn reclassify(a: ReclassifyArgs) -> terrio::Result<()> {
     let mapping = match a.mapping.strip_prefix('@') {
-        Some(path) => read_mapping_file(path)?,
+        Some(path) => {
+            if super::is_mcp_restricted() {
+                return Err(terrio::Error::InvalidArgument(
+                    "@file mappings are not read in MCP tool calls: pass the mapping inline with --mapping".into(),
+                ));
+            }
+            read_mapping_file(path)?
+        }
         None => a.mapping,
     };
     let ds = open(&a.input)?;

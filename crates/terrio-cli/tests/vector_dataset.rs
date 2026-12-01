@@ -118,3 +118,12 @@ fn set_field_type_create_and_export_schema() {
     assert_eq!(terrio::list_layers(d.join("copy.gpkg").to_str().unwrap()).unwrap(), ["sites", "places"]);
     assert!(fails(&["create", "copy.gpkg", "--like", "a.geojson", "--output-layer", "places", "--update"], d).contains("already has"));
 }
+
+#[test]
+fn partition_accepts_inline_geojson_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    ok(&["partition", PLACES, "inline_parts", "--field", "state"], d);
+    assert_eq!(layers(&d.join("inline_parts/geometries/state=TN/part_0000000001.json"))[0].len(), 2);
+    assert_eq!(layers(&d.join("inline_parts/geometries/state=NY/part_0000000001.json"))[0].len(), 1);
+}
