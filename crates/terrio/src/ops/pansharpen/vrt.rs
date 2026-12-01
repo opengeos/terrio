@@ -384,21 +384,23 @@ impl PansharpenVrt {
             })
             .collect::<Result<Vec<_>>>()?;
         header.driver = crate::formats::RasterDriver::VRT;
-        // What each output band's element declares, found by its number as for nodata above.
+        // What each output band's element declares, found by its number as for nodata above. Its
+        // `<ColorInterp>` is read as for a plain VRT band, `Undefined` when absent: GDAL does not
+        // take it from the spectral source band.
         let mut domains = Vec::new();
-        let declared = (0..self.outputs.len())
+        header.band_metadata = (0..self.outputs.len())
             .map(|i| {
-                self.root
+                let element = self
+                    .root
                     .children
                     .iter()
-                    .find(|e| e.name == "VRTRasterBand" && e.attr("band").and_then(|v| v.trim().parse::<usize>().ok()) == Some(i + 1))
-                    .map(|e| crate::ops::vrt::declared_band_metadata(e, i, &mut domains))
-                    .unwrap_or_default()
+                    .find(|e| e.name == "VRTRasterBand" && e.attr("band").and_then(|v| v.trim().parse::<usize>().ok()) == Some(i + 1));
+                let mut band = element.map(|e| crate::ops::vrt::declared_band_metadata(e, i, &mut domains)).unwrap_or_default();
+                let color_interp = element.and_then(|e| e.child("ColorInterp")).map(|c| c.text.trim().to_string());
+                band.color_interp = Some(color_interp.unwrap_or_else(|| "Undefined".into()));
+                band
             })
-            .collect::<Vec<_>>();
-        if declared.iter().any(|band| *band != crate::BandMetadata::default()) {
-            header.band_metadata = declared;
-        }
+            .collect();
         header.metadata_domains = domains;
         crate::ops::vrt::declared_dataset_metadata(&self.root, &mut header);
         Ok(LazyRaster::from_source(header, Box::new(Reader { description: self, layout, headers, cache })))

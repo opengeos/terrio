@@ -321,9 +321,9 @@ fn pansharpen_sources(dir: &Path) {
 const PANSHARPENED_VRT: &str = r#"<VRTDataset subClass="VRTPansharpenedDataset">
 <Metadata domain="DSDOM"><MDI key="K">v</MDI></Metadata>
 <Metadata><MDI key="DS_KEY">ds</MDI></Metadata>
-<VRTRasterBand band="1" dataType="Byte" subClass="VRTPansharpenedRasterBand"><Description>red</Description><Scale>0.5</Scale><Offset>1</Offset><UnitType>dn</UnitType><Metadata><MDI key="A">1</MDI></Metadata><Metadata domain="BD"><MDI key="X">y</MDI></Metadata></VRTRasterBand>
+<VRTRasterBand band="1" dataType="Byte" subClass="VRTPansharpenedRasterBand"><ColorInterp>Red</ColorInterp><Description>red</Description><Scale>0.5</Scale><Offset>1</Offset><UnitType>dn</UnitType><Metadata><MDI key="A">1</MDI></Metadata><Metadata domain="BD"><MDI key="X">y</MDI></Metadata></VRTRasterBand>
 <VRTRasterBand band="2" dataType="Byte" subClass="VRTPansharpenedRasterBand"></VRTRasterBand>
-<VRTRasterBand band="3" dataType="Byte" subClass="VRTPansharpenedRasterBand"><Description>blue</Description></VRTRasterBand>
+<VRTRasterBand band="3" dataType="Byte" subClass="VRTPansharpenedRasterBand"><Description>blue</Description><ColorInterp>Blue</ColorInterp></VRTRasterBand>
 <PansharpeningOptions><PanchroBand><SourceFilename relativeToVRT="1">pan.tif</SourceFilename><SourceBand>1</SourceBand></PanchroBand>
 <SpectralBand dstBand="1"><SourceFilename relativeToVRT="1">ms.tif</SourceFilename><SourceBand>1</SourceBand></SpectralBand>
 <SpectralBand dstBand="2"><SourceFilename relativeToVRT="1">ms.tif</SourceFilename><SourceBand>2</SourceBand></SpectralBand>
@@ -338,8 +338,9 @@ fn pansharpened_band_declarations_match_gdal() {
     let path = dir.path().join("pan.vrt");
     std::fs::write(&path, PANSHARPENED_VRT).unwrap();
     let r = open_both(path.to_str().unwrap());
-    // GDAL 3.13.2: band 1 `red`, scale 0.5, offset 1, unit `dn`, A=1, BD X=y; band 2 nothing;
-    // band 3 `blue`; dataset DS_KEY=ds and DSDOM K=v.
+    // GDAL 3.13.2: band 1 `red`, Red, scale 0.5, offset 1, unit `dn`, A=1, BD X=y; band 2
+    // nothing (Undefined, not its spectral source's interpretation); band 3 `blue`, Blue;
+    // dataset DS_KEY=ds and DSDOM K=v.
     assert_eq!(
         r.band_metadata(),
         [
@@ -348,11 +349,12 @@ fn pansharpened_band_declarations_match_gdal() {
                 scale: Some(0.5),
                 offset: Some(1.0),
                 unit: Some("dn".into()),
+                color_interp: Some("Red".into()),
                 items: pairs(&[("A", "1")]),
                 ..Default::default()
             },
-            BandMetadata::default(),
-            BandMetadata { description: Some("blue".into()), ..Default::default() },
+            BandMetadata { color_interp: Some("Undefined".into()), ..Default::default() },
+            BandMetadata { description: Some("blue".into()), color_interp: Some("Blue".into()), ..Default::default() },
         ]
     );
     assert_eq!(r.metadata(), pairs(&[("DS_KEY", "ds")]));
