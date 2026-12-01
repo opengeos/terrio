@@ -800,12 +800,18 @@ fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
             1 => break,
             n => (8, n),
         };
-        let Some(end) = pos.checked_add(total) else { break };
-        if total < header || end > len {
+        if total < header {
             break;
         }
         if &h[4..8] == b"jp2c" {
+            // Clamp to `len` so truncated or partially downloaded JP2 files still expose their
+            // codestream header (preserving reversibility metadata and available tiles).
+            let end = pos.saturating_add(total).min(len);
             jp2c = Some((pos + header, end));
+            break;
+        }
+        let Some(end) = pos.checked_add(total) else { break };
+        if end > len {
             break;
         }
         // Metadata boxes are small; a box larger than this is not one terrio reads.
@@ -2741,5 +2747,66 @@ mod tests {
             Err(e) => e,
         };
         assert!(matches!(err, Error::Io(ref io_err) if io_err.kind() == io::ErrorKind::ConnectionReset), "got {err:?}");
+    }
+
+    /// Regression test: a truncated JP2 file whose `jp2c` box declares a length exceeding the
+    /// actual file length must clamp `codestream_span` to the file end so `IMAGE_STRUCTURE`
+    /// (`COMPRESSION_REVERSIBILITY`) metadata is preserved and intact tiles still decode.
+    #[test]
+    fn truncated_jp2c_clamps_codestream_span_and_preserves_reversibility() {
+        let (w, h) = (256, 256);
+        let pixels = noisy_u16_pixels(w, h);
+        let opts = EncodingOptions::from_creation_options(&[]).unwrap();
+        let comp = [Component { precision: 16, signed: false, data: pixels.clone() }];
+        let j2k = codec::encode_with_tiling(w, h, &comp, false, &opts, Some((128, 128)), None).unwrap();
+        let full = wrap_jp2(w, h, 16, false, &j2k);
+
+        let reversibility_of = |ds: &RasterDataset| -> Option<String> {
+            ds.metadata_domains
+                .iter()
+                .find(|(band, domain, _)| band.is_none() && domain == "IMAGE_STRUCTURE")
+                .and_then(|(_, _, items)| items.iter().find(|(k, _)| k == "COMPRESSION_REVERSIBILITY").map(|(_, v)| v.clone()))
+        };
+
+        let (_, full_ds) = Jp2Window::open(StreamSource::Bytes(full.clone().into())).unwrap();
+        let expected_rev = reversibility_of(&full_ds).expect("full JP2 should report COMPRESSION_REVERSIBILITY");
+
+        let full_hb = header_boxes(&mut std::io::Cursor::new(&full), full.len() as u64).unwrap();
+        let (jp2c_start, jp2c_end) = full_hb.codestream_span.expect("full JP2 should have codestream span");
+        assert_eq!(jp2c_end, full.len() as u64);
+
+        // Truncate inside the final tile so `jp2c`'s declared 32-bit length exceeds file length,
+        // while keeping the main header and tile 0 intact.
+        let truncated_len = full.len() - 64;
+        assert!(truncated_len as u64 > jp2c_start);
+        let truncated = full[..truncated_len].to_vec();
+
+        let trunc_hb = header_boxes(&mut std::io::Cursor::new(&truncated), truncated.len() as u64).unwrap();
+        assert_eq!(trunc_hb.codestream_span, Some((jp2c_start, truncated.len() as u64)));
+
+        let (reader, trunc_ds) = Jp2Window::open(StreamSource::Bytes(truncated.into())).unwrap();
+        assert_eq!(
+            reversibility_of(&trunc_ds).as_deref(),
+            Some(expected_rev.as_str()),
+            "truncated JP2 should preserve COMPRESSION_REVERSIBILITY metadata"
+        );
+        let RasterData::U16(got) = reader.read_level(0, crate::Window::new(0, 0, 64, 64), &[1]).unwrap() else {
+            panic!("expected U16 raster data");
+        };
+        assert_eq!(got.as_slice(), cut_window_u16(&pixels, w, 0, 0, 64, 64).as_slice());
+
+        // Also check an extended-length (size == 1, 64-bit XLBox) `jp2c` box whose declared
+        // length overflows or exceeds the file length.
+        let mut xl_truncated = full_hb.bytes.clone();
+        xl_truncated.extend_from_slice(&1u32.to_be_bytes());
+        xl_truncated.extend_from_slice(b"jp2c");
+        xl_truncated.extend_from_slice(&u64::MAX.to_be_bytes());
+        let xl_start = xl_truncated.len() as u64;
+        xl_truncated.extend_from_slice(&j2k[..j2k.len() - 64]);
+
+        let xl_hb = header_boxes(&mut std::io::Cursor::new(&xl_truncated), xl_truncated.len() as u64).unwrap();
+        assert_eq!(xl_hb.codestream_span, Some((xl_start, xl_truncated.len() as u64)));
+        let (_, xl_ds) = Jp2Window::open(StreamSource::Bytes(xl_truncated.into())).unwrap();
+        assert_eq!(reversibility_of(&xl_ds).as_deref(), Some(expected_rev.as_str()));
     }
 }
