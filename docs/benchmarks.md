@@ -375,8 +375,9 @@ way, with `driver="FlatGeobuf"` or `"GPKG"` and GDAL's FlatGeobuf or GPKG driver
 writers take no options and write a spatial index, so GDAL is given `SPATIAL_INDEX=YES` (and, for
 GeoPackage, `GEOMETRY_NAME=geom`, terrio's column name). The FlatGeobuf writers order features
 along the index, so the features are compared in any order, then whether both outputs have a
-spatial index. A GeoPackage records its write time (`gpkg_contents.last_change`), so no two
-outputs have the same bytes and each sample's output is compared.
+spatial index and the same geometry column name. A GeoPackage records its write time
+(`gpkg_contents.last_change`), so no two outputs have the same bytes and each sample's output is
+compared.
 Like `geoparquet-write`, `/perf-matrix` with no format leaves them out: request them by name,
 with the same longer timeout for the 2,000,000 points (`/perf-matrix geopackage-write --timeout 600`).
 

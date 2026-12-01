@@ -1365,8 +1365,8 @@ def test_zarr_write_output_with_other_codecs_than_gdals_differs_with_equal_pixel
 
 
 @pytest.mark.parametrize("fmt", ["flatgeobuf-write", "geopackage-write"])
-def test_indexed_vector_write_comparison_checks_features_and_index(tmp_path, fmt):
-    """Equal files, a changed attribute, and an output without the spatial index GDAL writes."""
+def test_indexed_vector_write_comparison_checks_features_index_and_geometry_column(tmp_path, fmt):
+    """Equal files, a changed attribute, an output without the spatial index GDAL writes, and a renamed geometry column."""
     gdal = pytest.importorskip("osgeo.gdal")
     ogr = pytest.importorskip("osgeo.ogr")
     if ogr.GetGEOSVersionMajor() == 0:
@@ -1394,6 +1394,9 @@ def test_indexed_vector_write_comparison_checks_features_and_index(tmp_path, fmt
     assert "attributes" in w.compare(write("value", value=2.5), ref)["mismatch"]
     no_index = [o.replace("=YES", "=NO") for o in w.LCO]
     assert w.compare(write("noindex", lco=no_index), ref)["mismatch"] == "spatial index False vs GDAL's True"
+    if fmt == "geopackage-write":  # FlatGeobuf names no geometry column
+        renamed = [o for o in w.LCO if not o.startswith("GEOMETRY_NAME=")] + ["GEOMETRY_NAME=geometry"]
+        assert w.compare(write("renamed", lco=renamed), ref)["mismatch"] == "geometry column 'geometry' vs GDAL's 'geom'"
     layout = {"flatgeobuf-write": "spatial index", "geopackage-write": "R-tree"}[fmt]
     for name, src in w.FIXTURES.items():
         dtype = perf_matrix.GeoParquet.FIXTURES[src][0]
