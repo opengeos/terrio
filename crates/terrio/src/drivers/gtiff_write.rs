@@ -734,6 +734,21 @@ fn parse_predictor(value: &str, cog: bool) -> Result<u16> {
     })
 }
 
+/// Parses the effective `NBITS` creation option (last-option precedence, trimmed),
+/// matching [`TiffOptions::from_write_options`].
+pub(crate) fn parse_nbits(options: &crate::RasterWriteOptions) -> Result<Option<u16>> {
+    options
+        .creation_options
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("NBITS"))
+        .map(|(_, v)| {
+            let bits = v.trim().parse::<u32>().map_err(|_| Error::InvalidArgument(format!("invalid NBITS '{v}'")))?;
+            u16::try_from(bits).map_err(|_| Error::InvalidArgument(format!("invalid NBITS '{bits}'")))
+        })
+        .transpose()
+}
+
 impl TiffOptions {
     /// The options for writing a GeoTIFF (or a COG) with `options`, its creation options read as
     /// GDAL's. `None` when the compression is one this writer does not handle (a lossy one).
@@ -762,9 +777,7 @@ impl TiffOptions {
             rpc: options.rpc.clone(),
             ..Default::default()
         };
-        if let Some(bits) = size("NBITS")? {
-            o.nbits = Some(u16::try_from(bits).map_err(|_| Error::InvalidArgument(format!("invalid NBITS '{bits}'")))?);
-        }
+        o.nbits = parse_nbits(options)?;
         if cog {
             if let Some(b) = size("BLOCKSIZE")? {
                 o.tile_size = Some(b);
@@ -1199,8 +1212,11 @@ fn plan(raster: &Raster, opts: &TiffOptions) -> Result<Plan> {
         return Err(Error::InvalidArgument(format!("PHOTOMETRIC=RGB needs 3 bands or more, not {samples}")));
     }
     if photometric == 3 {
-        if samples != 1 || !matches!(raster.data_type, DataType::U8 | DataType::U16) {
-            return Err(Error::InvalidArgument("a color table needs a single Byte or UInt16 band".into()));
+        let palette_with_alpha = samples == 2 && opts.alpha;
+        if !(samples == 1 || palette_with_alpha) || !matches!(raster.data_type, DataType::U8 | DataType::U16) {
+            return Err(Error::InvalidArgument(
+                "a color table needs a single Byte or UInt16 band, or a palette band with an alpha band".into(),
+            ));
         }
         if opts.color_table.is_empty() {
             return Err(Error::InvalidArgument("PHOTOMETRIC=PALETTE needs a color table".into()));

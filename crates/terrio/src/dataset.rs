@@ -2466,7 +2466,22 @@ impl RasterWriteOptions {
     pub(crate) fn inherited_from(&self, ds: &RasterDataset, driver: Option<RasterDriver>) -> Self {
         let co = |key: &str| self.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
         let compression = self.compression.as_deref().or_else(|| co("COMPRESS")).unwrap_or_default();
-        let palette_allowed = !compression.eq_ignore_ascii_case("JPEG")
+        let alpha_enabled = co("ALPHA").is_some_and(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("YES")
+                || v.eq_ignore_ascii_case("TRUE")
+                || v.eq_ignore_ascii_case("ON")
+                || v == "1"
+                || v.eq_ignore_ascii_case("NON-PREMULTIPLIED")
+        });
+        let tiff_driver = matches!(driver, Some(RasterDriver::GTiff | RasterDriver::Cog));
+        let palette_band_layout = ds.raster.bands == 1
+            || (ds.raster.bands == 2
+                && ds.band_color_interp(1).eq_ignore_ascii_case("Palette")
+                && ds.band_color_interp(2).eq_ignore_ascii_case("Alpha")
+                && (!tiff_driver || alpha_enabled));
+        let palette_allowed = palette_band_layout
+            && !compression.eq_ignore_ascii_case("JPEG")
             && !compression.eq_ignore_ascii_case("WEBP")
             && co("PHOTOMETRIC").is_none_or(|p| p.eq_ignore_ascii_case("PALETTE"));
         let color_table = if self.color_table.is_empty() && palette_allowed { ds.color_table.clone() } else { self.color_table.clone() };
