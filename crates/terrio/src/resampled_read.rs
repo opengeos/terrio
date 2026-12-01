@@ -287,8 +287,10 @@ impl LazyRaster {
     ///   all valid, from its own overviews (the levels with a mask of their own, the sidecar's)
     ///   chosen as for pixels, else from full resolution.
     /// - A nodata value masks the pixels [`LazyRaster::read_resampled`] reads that are that value
-    ///   (NaN for NaN), none when it is not one of the band's type's values. Native Int64 and
-    ///   UInt64 TIFF nodata tags are compared at their original precision.
+    ///   (NaN for NaN), none when it is not one of the band's type's values. The Int64 and
+    ///   UInt64 nodata tag of a GeoTIFF (or of a `.ovr` level, when that level's nodata is its
+    ///   own) is compared at its original precision; other nodata values, including PAM
+    ///   overrides, are compared as Float64.
     /// - The alpha band of a two- or four-band raster is the other bands' mask: a Byte one read as
     ///   a band, a UInt16 one rescaled to 0–255 as GDAL's `GDALRescaledAlphaBand` does, from full
     ///   resolution.
@@ -1655,15 +1657,16 @@ fn resample(
 }
 
 /// Fill selected bands directly in the output type, preserving the empty-window nodata
-/// policy without a full Float64 temporary. Casts match RasterData::from_f64_vec.
+/// policy without a full Float64 temporary. Casts match RasterData::from_f64_vec; see
+/// `filled_bands_with_native` for exact Int64/UInt64 sentinels.
 /// Reference: GDAL 3.13.3 RasterIO empty-window nodata fills.
 pub(crate) fn filled_bands(data_type: DataType, n: usize, nodata: &[Option<f64>]) -> Result<RasterData> {
     filled_bands_with_native(data_type, n, nodata, |_| None)
 }
 
 /// Fills each band with its exact native sentinel when one is available.
-/// `native(k)` and `nodata[k]` come from the same nodata tag, so the native value only refines
-/// the float one; a native value the type cannot hold falls back to the float cast.
+/// `native(k)` is used only where [`exact_nodata`] finds it refines `nodata[k]`; a native value
+/// the type cannot hold falls back to the float cast, as `filled_bands` does.
 fn filled_bands_with_native(
     data_type: DataType,
     n: usize,
@@ -1673,6 +1676,11 @@ fn filled_bands_with_native(
     let what = "an empty resampled window";
     let len = fallible::len(&[n, nodata.len()], what)?;
     macro_rules! fill {
+        ($variant:ident, $sample:ty, exact) => {
+            fill!($variant, $sample, |k, nd: Option<f64>| {
+                exact_nodata(native(k), nd).and_then(|v| <$sample>::try_from(v).ok()).unwrap_or(nd.unwrap_or(0.0) as $sample)
+            })
+        };
         ($variant:ident, $sample:ty) => {
             fill!($variant, $sample, |_, nd: Option<f64>| nd.unwrap_or(0.0) as $sample)
         };
@@ -1693,12 +1701,8 @@ fn filled_bands_with_native(
         DataType::I16 => fill!(I16, i16),
         DataType::U32 => fill!(U32, u32),
         DataType::I32 => fill!(I32, i32),
-        DataType::U64 => {
-            fill!(U64, u64, |k, nd: Option<f64>| native(k).and_then(|v| u64::try_from(v).ok()).unwrap_or(nd.unwrap_or(0.0) as u64))
-        }
-        DataType::I64 => {
-            fill!(I64, i64, |k, nd: Option<f64>| native(k).and_then(|v| i64::try_from(v).ok()).unwrap_or(nd.unwrap_or(0.0) as i64))
-        }
+        DataType::U64 => fill!(U64, u64, exact),
+        DataType::I64 => fill!(I64, i64, exact),
         DataType::F32 => fill!(F32, f32),
         DataType::F64 => fill!(F64, f64),
     }
@@ -1792,6 +1796,14 @@ fn concat(parts: Vec<RasterData>) -> RasterData {
     out
 }
 
+/// The exact Int64/UInt64 nodata `native` when it is the value the float `nodata` was rounded
+/// from, else `None`. A GeoTIFF's float nodata is its integer tag as `f64`, so they agree when
+/// both come from one tag; a float value inherited from elsewhere (a `.ovr` level of a non-TIFF
+/// base takes the base's per-band nodata) keeps the float comparison.
+fn exact_nodata(native: Option<i128>, nodata: Option<f64>) -> Option<i128> {
+    native.filter(|&v| nodata == Some(v as f64))
+}
+
 /// The mask GDAL's `GDALNoDataMaskBand` gives band `band` (of `n` values) of a buffer: 0 where
 /// the value is the nodata value, else 255; `None` when the nodata value is not one of the
 /// type's values (the band is then all valid). Only 64-bit integer buffers can use `native`.
@@ -1799,8 +1811,10 @@ fn nodata_mask(data: &RasterData, band: usize, n: usize, nodata: f64, native: im
     fn mask<T: Sample>(v: &[T], nd: f64) -> Option<Vec<u8>> {
         T::nodata_in_range(nd).then(|| v.iter().map(move |x| if x.is_nodata(nd) { 0 } else { 255 }).collect())
     }
-    fn wide_mask<T: Sample + TryFrom<i128>>(v: &[T], nd: f64, native: Option<i128>) -> Option<Vec<u8>> {
-        if let Some(native) = native {
+    fn int64_mask<T: Sample + TryFrom<i128>>(v: &[T], nd: f64, native: Option<i128>) -> Option<Vec<u8>> {
+        // A native value the type cannot hold is out of range, as `nodata_in_range` finds of
+        // the float value it equals: no pixel is nodata.
+        if let Some(native) = exact_nodata(native, Some(nd)) {
             let native = T::try_from(native).ok()?;
             Some(v.iter().map(move |&x| if x == native { 0 } else { 255 }).collect())
         } else {
@@ -1809,8 +1823,8 @@ fn nodata_mask(data: &RasterData, band: usize, n: usize, nodata: f64, native: im
     }
     let span = band * n..(band + 1) * n;
     match data {
-        RasterData::I64(v) => wide_mask(&v[span], nodata, native()),
-        RasterData::U64(v) => wide_mask(&v[span], nodata, native()),
+        RasterData::I64(v) => int64_mask(&v[span], nodata, native()),
+        RasterData::U64(v) => int64_mask(&v[span], nodata, native()),
         _ => crate::pixel::with_data!(data, v => mask(&v[span], nodata)),
     }
 }
@@ -2100,6 +2114,29 @@ mod tests {
         for (nodata, adjacent) in [(9_007_199_254_740_993i64, 9_007_199_254_740_992), (-9_007_199_254_740_993, -9_007_199_254_740_992)] {
             check::<colortype::GrayI64>(&nodata.to_string(), &[nodata, adjacent, nodata, 10]);
         }
+    }
+
+    /// A native value that is not the one the float nodata was rounded from (a `.ovr` tag under
+    /// a base's inherited nodata) is ignored, in masks and in empty-window fills.
+    #[test]
+    fn native_integer_nodata_applies_only_when_it_refines_the_float_value() {
+        let nodata = (1u64 << 53) as f64;
+        let data = RasterData::U64(vec![(1 << 53) + 1, 1 << 53, 7]);
+        let refines = || Some((1i128 << 53) + 1);
+        let other = || Some(7i128);
+        assert_eq!(nodata_mask(&data, 0, 3, nodata, refines), Some(vec![0, 255, 255]));
+        assert_eq!(nodata_mask(&data, 0, 3, nodata, other), Some(vec![255, 0, 255]));
+        assert_eq!(nodata_mask(&data, 0, 3, nodata, || None), Some(vec![255, 0, 255]));
+
+        let filled = |native: Option<i128>, nodata: Option<f64>| match filled_bands_with_native(DataType::I64, 1, &[nodata], |_| native) {
+            Ok(RasterData::I64(v)) => v,
+            other => panic!("expected Int64 values, got {other:?}"),
+        };
+        assert_eq!(filled(Some(-(1 << 53) - 1), Some(-(2f64.powi(53)))), [-(1 << 53) - 1]);
+        assert_eq!(filled(Some(7), Some(-1.0)), [-1]);
+        assert_eq!(filled(Some(7), None), [0]);
+        let unsigned = filled_bands_with_native(DataType::U64, 1, &[Some(u64::MAX as f64)], |_| Some(u64::MAX as i128 - 1));
+        assert!(matches!(unsigned, Ok(RasterData::U64(v)) if v == [u64::MAX - 1]));
     }
 
     /// Per-band PAM nodata overrides and explicit mask precedence also apply to native TIFF nodata.
