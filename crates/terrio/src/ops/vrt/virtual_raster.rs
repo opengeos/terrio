@@ -1347,22 +1347,26 @@ impl WindowSource for Reader {
     /// neighbour. A resampled source's window is padded by a fixed margin, which a downsampling
     /// kernel can reach past; a source read whole is decoded again for every window once more
     /// sources are read than the reader keeps open. A source supplied or already opened is
-    /// judged by how it reads ([`LazyRaster::reads_by_window`], recursively for a VRT), one not
-    /// yet opened by its format, and a VRT file not at all. A GeoTIFF that turns out to be read
-    /// whole (not in place) is then read correctly, only decoded again for each window once
-    /// evicted. Warped and pansharpened VRTs are not described here.
+    /// judged by how it reads ([`LazyRaster::reads_by_window`], recursively for a VRT), an
+    /// unopened local PNG by its 29-byte IHDR interlace byte (so Adam7 interlaced PNGs return
+    /// `false`), other unopened sources by their format, and a VRT file not at all. A GeoTIFF
+    /// that turns out to be read whole (not in place) is then read correctly, only decoded again
+    /// for each window once evicted. Warped and pansharpened VRTs are not described here.
     fn reads_by_window(&self) -> bool {
         let description = &self.description;
         if description.warped || description.pansharpen.is_some() {
             return false;
         }
         description.layout.bands.iter().flat_map(|b| &b.sources).all(|s| {
-            let opened =
-                self.sources.get(&s.filename).or_else(|| self.cached.get(&resolve_reference(&self.base, &s.filename, s.relative_to_vrt)));
+            let resolved = resolve_reference(&self.base, &s.filename, s.relative_to_vrt);
+            let opened = self.sources.get(&s.filename).or_else(|| self.cached.get(&resolved));
             let windowed = match opened {
                 Some(source) => source.reads_by_window(),
-                None => crate::formats::RasterDriver::for_extension(&s.filename)
-                    .is_some_and(|d| d.reads_by_window() && d != crate::formats::RasterDriver::VRT),
+                None => match crate::formats::RasterDriver::for_extension(&s.filename) {
+                    Some(crate::formats::RasterDriver::PNG) => crate::drivers::png::local_png_is_non_interlaced(&resolved),
+                    Some(d) => d.reads_by_window() && d != crate::formats::RasterDriver::VRT,
+                    None => false,
+                },
             };
             let copied = !s.src_rect[0].is_nan() && s.src_rect[2] == s.dst_rect[2] && s.src_rect[3] == s.dst_rect[3];
             windowed && (copied || s.resampling == Resampling::Nearest)
@@ -2555,7 +2559,44 @@ mod tests {
         assert!(reads_by_window(one(rgb, 20, "nearest")));
         assert!(!reads_by_window(one(rgb, 20, "lanczos")));
         assert!(!reads_by_window(one(&vrt, 20, "nearest")));
-        assert!(reads_by_window(one("/elsewhere/image.png", 20, "nearest")));
+        // Unverified / missing PNG paths do not blindly claim window-read support (Adam7 PNGs are
+        // decoded whole); local PNGs are checked via their 29-byte IHDR interlace byte.
+        assert!(!reads_by_window(one("/elsewhere/image.png", 20, "nearest")));
+        let plain_png = at("plain.png");
+        {
+            let mut enc = png::Encoder::new(std::fs::File::create(&plain_png).unwrap(), 8, 8);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&[42u8; 64]).unwrap();
+        }
+        assert!(reads_by_window(one(&plain_png, 20, "nearest")));
+        // Build a minimal Adam7 interlaced 1x1 grayscale PNG (IHDR interlace byte = 1).
+        let adam7_png = at("adam7.png");
+        {
+            use std::io::Write;
+            fn png_chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
+                out.extend((data.len() as u32).to_be_bytes());
+                out.extend(kind);
+                out.extend(data);
+                let mut crc = 0xffff_ffffu32;
+                for &b in kind.iter().chain(data.iter()) {
+                    crc ^= b as u32;
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+                    }
+                }
+                out.extend((!crc).to_be_bytes());
+            }
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            z.write_all(&[0, 77]).unwrap();
+            let idat = z.finish().unwrap();
+            let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+            png_chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 1], &mut bytes);
+            png_chunk(b"IDAT", &idat, &mut bytes);
+            png_chunk(b"IEND", &[], &mut bytes);
+            std::fs::write(&adam7_png, bytes).unwrap();
+        }
+        assert!(!reads_by_window(one(&adam7_png, 20, "nearest")));
         assert!(reads_by_window(one("/elsewhere/image.jpg", 20, "nearest")));
         assert!(!reads_by_window(one("/elsewhere/image.webp", 20, "nearest")));
         // Supplied sources are judged by how they read: a GeoTIFF read in place does, a VRT

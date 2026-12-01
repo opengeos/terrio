@@ -162,13 +162,22 @@ fn png_meta(info: &png::Info<'_>, path: Option<&Path>) -> PngMeta {
     PngMeta { cols, rows, bands, bits, data_type, nodata, color_table, band_metadata, gt }
 }
 
+/// Upper bound on raw scanline bytes retained in [`PngStream`] across partial-band strip reads
+/// (e.g. a multi-band VRT reading bands 1, 2, 3 of the same strip in sequence).
+const MAX_STRIP_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Active sequential row-streaming state for a non-interlaced PNG.
 struct PngStream {
-    reader: png::Reader<BufferedInput>,
-    /// Index of the next row `reader.read_row` will yield.
+    /// Active PNG decoder; `None` once all rows have been decoded and the IDAT stream validated.
+    reader: Option<png::Reader<BufferedInput>>,
+    /// Index of the next row `reader.read_row` will yield (`== rows` once finished).
     next_row: usize,
-    /// Index of the row currently buffered in `row_buf`, if any.
-    cached_row: Option<usize>,
+    /// First row index currently buffered in `row_buf`.
+    cached_start: usize,
+    /// Number of consecutive decoded rows currently buffered in `row_buf`.
+    cached_len: usize,
+    /// Contiguous decoded scanlines (`cached_len * line_size` valid bytes; always at least
+    /// `line_size` bytes long so single-row reads have scratch space).
     row_buf: Vec<u8>,
 }
 
@@ -182,6 +191,10 @@ struct PngWindow {
     line_size: usize,
     has_color_table: bool,
     stream: Mutex<Option<PngStream>>,
+    #[cfg(test)]
+    decoder_opens: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    rows_decoded: std::sync::atomic::AtomicUsize,
 }
 
 impl PngWindow {
@@ -220,6 +233,10 @@ impl PngWindow {
             has_color_table: !ds.color_table.is_empty(),
             // Opened on first pixel read so metadata-only opens keep no inflate buffer or row buffer.
             stream: Mutex::new(None),
+            #[cfg(test)]
+            decoder_opens: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            rows_decoded: std::sync::atomic::AtomicUsize::new(0),
         };
         Ok(Some((window, ds)))
     }
@@ -230,7 +247,57 @@ impl PngWindow {
         let decoder = png::Decoder::new(input);
         let reader = decoder.read_info().map_err(|e| png_err(path, e))?;
         let row_buf = fallible::filled(line_size, 0u8, "a PNG scanline")?;
-        Ok(PngStream { reader, next_row: 0, cached_row: None, row_buf })
+        Ok(PngStream { reader: Some(reader), next_row: 0, cached_start: 0, cached_len: 0, row_buf })
+    }
+}
+
+/// Copies the requested horizontal slice and bands from one decoded PNG scanline into the output
+/// buffer (`out_u16` for 16-bit PNGs, `out_u8` for 1/2/4/8-bit PNGs).
+#[allow(clippy::too_many_arguments)]
+fn extract_png_row(
+    row: &[u8],
+    window: crate::Window,
+    out_r: usize,
+    n: usize,
+    bands: &[usize],
+    total_bands: usize,
+    bits: usize,
+    out_u16: &mut [u16],
+    out_u8: &mut [u8],
+) {
+    let dst_row_off = out_r * window.width;
+    if bits == 16 {
+        for (bi, &b1) in bands.iter().enumerate() {
+            let b = b1 - 1;
+            let dst = &mut out_u16[bi * n + dst_row_off..bi * n + dst_row_off + window.width];
+            for (dx, dst_px) in dst.iter_mut().enumerate() {
+                let i = ((window.x + dx) * total_bands + b) * 2;
+                *dst_px = u16::from_be_bytes([row[i], row[i + 1]]);
+            }
+        }
+    } else if bits == 8 {
+        for (bi, &b1) in bands.iter().enumerate() {
+            let b = b1 - 1;
+            let dst = &mut out_u8[bi * n + dst_row_off..bi * n + dst_row_off + window.width];
+            if total_bands == 1 {
+                dst.copy_from_slice(&row[window.x..window.x + window.width]);
+            } else {
+                for (dx, dst_px) in dst.iter_mut().enumerate() {
+                    *dst_px = row[(window.x + dx) * total_bands + b];
+                }
+            }
+        }
+    } else {
+        let mask = ((1u32 << bits) - 1) as u8;
+        for (bi, &b1) in bands.iter().enumerate() {
+            let b = b1 - 1;
+            let dst = &mut out_u8[bi * n + dst_row_off..bi * n + dst_row_off + window.width];
+            for (dx, dst_px) in dst.iter_mut().enumerate() {
+                let bit = ((window.x + dx) * total_bands + b) * bits;
+                let byte = row[bit / 8];
+                *dst_px = (byte >> (8 - bits - bit % 8)) & mask;
+            }
+        }
     }
 }
 
@@ -269,70 +336,119 @@ impl crate::cog::WindowSource for PngWindow {
         let mut out_u16 = if self.bits == 16 { fallible::filled(len, 0u16, "the PNG window")? } else { Vec::new() };
         let mut out_u8 = if self.bits != 16 { fallible::filled(len, 0u8, "the PNG window")? } else { Vec::new() };
 
+        let window_end = window.y + window.height;
+        let line_size = self.line_size;
+        // Cache the decoded strip's raw scanlines when reading a subset of bands of a multi-band
+        // PNG so subsequent band reads of the same strip (e.g. VRT band-by-band strip writes) do
+        // not reopen the decoder at row 0.
+        let strip_bytes = window.height.checked_mul(line_size);
+        let cache_strip =
+            self.bands > 1 && bands.len() < self.bands && window.height > 1 && strip_bytes.is_some_and(|b| b <= MAX_STRIP_CACHE_BYTES);
+
         let slot = self.stream.get_mut().map_err(|_| Error::InvalidData("PNG reader lock poisoned".into()))?;
         let need_reopen = match slot.as_ref() {
             None => true,
             Some(s) => {
-                let earliest = s.cached_row.unwrap_or(s.next_row);
-                window.y < earliest
+                if s.cached_len > 0 && window.y >= s.cached_start && window_end <= s.cached_start + s.cached_len {
+                    false
+                } else if s.reader.is_none() {
+                    true
+                } else {
+                    let earliest = if s.cached_len > 0 { s.cached_start } else { s.next_row };
+                    window.y < earliest
+                }
             }
         };
         if need_reopen {
-            *slot = Some(Self::open_stream(&self.source, self.line_size)?);
+            *slot = Some(Self::open_stream(&self.source, line_size)?);
+            #[cfg(test)]
+            self.decoder_opens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 
         let path = self.source.path();
         let total_bands = self.bands;
         let bits = self.bits;
+        #[cfg(test)]
+        let rows_decoded = &self.rows_decoded;
         let result: Result<()> = (|| {
             let stream = slot.as_mut().expect("opened above");
-            for out_r in 0..window.height {
-                let target_y = window.y + out_r;
-                if stream.cached_row != Some(target_y) {
-                    while stream.next_row <= target_y {
-                        match stream.reader.read_row(&mut stream.row_buf).map_err(|e| png_err(path, e))? {
+            if cache_strip {
+                let cached_end = stream.cached_start + stream.cached_len;
+                let fully_cached = stream.cached_len > 0 && window.y >= stream.cached_start && window_end <= cached_end;
+                if !fully_cached {
+                    let needed = strip_bytes.expect("checked above");
+                    let keep = if stream.cached_len > 0 && window.y >= stream.cached_start && window.y < cached_end {
+                        let off = window.y - stream.cached_start;
+                        let kept = (cached_end - window.y).min(window.height);
+                        if off > 0 {
+                            stream.row_buf.copy_within(off * line_size..(off + kept) * line_size, 0);
+                        }
+                        kept
+                    } else {
+                        0
+                    };
+                    if stream.row_buf.len() < needed {
+                        let extra = needed - stream.row_buf.len();
+                        fallible::reserve(&mut stream.row_buf, extra, "a PNG strip buffer")?;
+                        stream.row_buf.resize(needed, 0);
+                    }
+                    let reader = stream.reader.as_mut().ok_or_else(|| png_err(path, "truncated PNG image data"))?;
+                    if keep == 0 {
+                        while stream.next_row < window.y {
+                            match reader.read_row(&mut stream.row_buf[..line_size]).map_err(|e| png_err(path, e))? {
+                                Some(_) => {
+                                    stream.next_row += 1;
+                                    #[cfg(test)]
+                                    rows_decoded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                None => return Err(png_err(path, "truncated PNG image data")),
+                            }
+                        }
+                    }
+                    for r in keep..window.height {
+                        let dst = &mut stream.row_buf[r * line_size..(r + 1) * line_size];
+                        match reader.read_row(dst).map_err(|e| png_err(path, e))? {
                             Some(_) => {
-                                stream.cached_row = Some(stream.next_row);
                                 stream.next_row += 1;
+                                #[cfg(test)]
+                                rows_decoded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
                             None => return Err(png_err(path, "truncated PNG image data")),
                         }
                     }
+                    stream.cached_start = window.y;
+                    stream.cached_len = window.height;
                 }
-                let row = &stream.row_buf;
-                let dst_row_off = out_r * window.width;
-                if bits == 16 {
-                    for (bi, &b1) in bands.iter().enumerate() {
-                        let b = b1 - 1;
-                        let dst = &mut out_u16[bi * n + dst_row_off..bi * n + dst_row_off + window.width];
-                        for (dx, dst_px) in dst.iter_mut().enumerate() {
-                            let i = ((window.x + dx) * total_bands + b) * 2;
-                            *dst_px = u16::from_be_bytes([row[i], row[i + 1]]);
-                        }
-                    }
-                } else if bits == 8 {
-                    for (bi, &b1) in bands.iter().enumerate() {
-                        let b = b1 - 1;
-                        let dst = &mut out_u8[bi * n + dst_row_off..bi * n + dst_row_off + window.width];
-                        if total_bands == 1 {
-                            dst.copy_from_slice(&row[window.x..window.x + window.width]);
-                        } else {
-                            for (dx, dst_px) in dst.iter_mut().enumerate() {
-                                *dst_px = row[(window.x + dx) * total_bands + b];
+                let start_off = window.y - stream.cached_start;
+                for out_r in 0..window.height {
+                    let off = (start_off + out_r) * line_size;
+                    let row = &stream.row_buf[off..off + line_size];
+                    extract_png_row(row, window, out_r, n, &bands, total_bands, bits, &mut out_u16, &mut out_u8);
+                }
+            } else {
+                for out_r in 0..window.height {
+                    let target_y = window.y + out_r;
+                    let cached_end = stream.cached_start + stream.cached_len;
+                    let row = if stream.cached_len > 0 && target_y >= stream.cached_start && target_y < cached_end {
+                        let off = (target_y - stream.cached_start) * line_size;
+                        &stream.row_buf[off..off + line_size]
+                    } else {
+                        let reader = stream.reader.as_mut().ok_or_else(|| png_err(path, "truncated PNG image data"))?;
+                        while stream.next_row <= target_y {
+                            match reader.read_row(&mut stream.row_buf[..line_size]).map_err(|e| png_err(path, e))? {
+                                Some(_) => {
+                                    stream.cached_start = stream.next_row;
+                                    stream.cached_len = 1;
+                                    stream.next_row += 1;
+                                    #[cfg(test)]
+                                    rows_decoded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                None => return Err(png_err(path, "truncated PNG image data")),
                             }
                         }
-                    }
-                } else {
-                    let mask = ((1u32 << bits) - 1) as u8;
-                    for (bi, &b1) in bands.iter().enumerate() {
-                        let b = b1 - 1;
-                        let dst = &mut out_u8[bi * n + dst_row_off..bi * n + dst_row_off + window.width];
-                        for (dx, dst_px) in dst.iter_mut().enumerate() {
-                            let bit = ((window.x + dx) * total_bands + b) * bits;
-                            let byte = row[bit / 8];
-                            *dst_px = (byte >> (8 - bits - bit % 8)) & mask;
-                        }
-                    }
+                        &stream.row_buf[..line_size]
+                    };
+                    extract_png_row(row, window, out_r, n, &bands, total_bands, bits, &mut out_u16, &mut out_u8);
                 }
             }
             Ok(())
@@ -343,10 +459,32 @@ impl crate::cog::WindowSource for PngWindow {
             *slot = None;
             return Err(e);
         }
-        // Release the inflate buffer and scanline buffer once the final row has been decoded,
-        // unless the caller may re-read that last row horizontally.
+        // Complete the PNG IDAT stream (checking trailing CRC / zlib end-of-stream / truncation)
+        // and release the inflate buffer once the final row has been decoded, unless the caller
+        // may re-read that last row horizontally.
         if slot.as_ref().is_some_and(|s| s.next_row >= self.rows && window.x + window.width >= self.cols) {
-            *slot = None;
+            let keep_cached = bands.len() < self.bands;
+            let finish_res: Result<()> = (|| {
+                let stream = slot.as_mut().expect("checked above");
+                if let Some(mut reader) = stream.reader.take() {
+                    if keep_cached && stream.cached_len > 0 {
+                        let mut tail = fallible::filled(line_size, 0u8, "a PNG scanline")?;
+                        if reader.read_row(&mut tail).map_err(|e| png_err(path, e))?.is_some() {
+                            return Err(png_err(path, "unexpected trailing PNG scanline"));
+                        }
+                    } else if reader.read_row(&mut stream.row_buf[..line_size]).map_err(|e| png_err(path, e))?.is_some() {
+                        return Err(png_err(path, "unexpected trailing PNG scanline"));
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = finish_res {
+                *slot = None;
+                return Err(e);
+            }
+            if !keep_cached {
+                *slot = None;
+            }
         }
         Ok(if self.bits == 16 { RasterData::U16(out_u16) } else { RasterData::U8(out_u8) })
     }
@@ -355,6 +493,24 @@ impl crate::cog::WindowSource for PngWindow {
 /// Whether `bytes` begin with the PNG file signature.
 pub(crate) fn is_png_bytes(bytes: &[u8]) -> bool {
     bytes.starts_with(PNG_MAGIC)
+}
+
+/// Returns `true` when `path` is a local PNG whose IHDR chunk declares non-interlaced scanlines
+/// (interlace method 0), using a 29-byte header probe without decoding image data.
+pub(crate) fn local_png_is_non_interlaced(path: &str) -> bool {
+    let crate::vfs::Location::Local(p) = crate::vfs::Location::parse(path) else {
+        return false;
+    };
+    let Ok(mut file) = std::fs::File::open(&p) else {
+        return false;
+    };
+    // 8-byte PNG signature + 4-byte IHDR length (13) + 4-byte "IHDR" + 13-byte IHDR payload;
+    // byte 28 is the interlace method (0 = none, 1 = Adam7).
+    let mut head = [0u8; 29];
+    if file.read_exact(&mut head).is_err() {
+        return false;
+    }
+    head.starts_with(PNG_MAGIC) && &head[8..16] == b"\x00\x00\x00\x0dIHDR" && head[28] == 0
 }
 
 /// Opens a local non-interlaced PNG for row-by-row lazy reading. Returns `None` when `path` is not
@@ -1750,5 +1906,100 @@ mod tests {
         let full_jpg = lazy_jpg.read().unwrap();
         assert_eq!(full_jpg.band_categories(1), categories.as_slice());
         assert_eq!(full_jpg.band_rat(1), Some(&rat));
+    }
+
+    /// Completing a full-width read through the final row of a lazy PNG validates the end of the
+    /// IDAT stream (CRC and zlib trailer) before dropping the decoder, rejecting corrupt or
+    /// truncated trailing IDAT data just as the eager reader does.
+    #[test]
+    fn lazy_png_validates_trailing_idat_on_final_row() {
+        let mut valid = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut valid, 8, 4);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&(0u8..32).collect::<Vec<_>>()).unwrap();
+        }
+        // Locate the IDAT chunk (right after 8-byte signature + 25-byte IHDR chunk = offset 33).
+        assert_eq!(&valid[37..41], b"IDAT");
+        let idat_len = u32::from_be_bytes(valid[33..37].try_into().unwrap()) as usize;
+        let idat_crc_offset = 41 + idat_len;
+
+        // 1. Corrupt the final IDAT chunk's CRC byte: the last pixel row still decompresses,
+        //    so only finishing the IDAT stream catches the CRC error.
+        let dir = tempfile::tempdir().unwrap();
+        let mut bad_crc = valid.clone();
+        bad_crc[idat_crc_offset + 3] ^= 0x01;
+        let bad_crc_path = dir.path().join("bad_crc.png");
+        std::fs::write(&bad_crc_path, &bad_crc).unwrap();
+        let eager_err = read(&bad_crc_path).unwrap_err();
+        assert!(matches!(eager_err, Error::InvalidData(_)));
+        let mut lazy_crc = match open_lazy_png_bytes(bad_crc).unwrap() {
+            Ok(r) => r,
+            Err(_) => panic!("non-interlaced PNG should open lazily"),
+        };
+        let lazy_err = lazy_crc.read_window(crate::Window::new(0, 0, 8, 4), &crate::WindowOptions::default()).unwrap_err();
+        assert!(matches!(lazy_err, Error::InvalidData(_)), "expected InvalidData for corrupt IDAT CRC, got {lazy_err:?}");
+
+        // 2. Truncate the file inside the IDAT CRC / IEND trailer after the compressed rows.
+        let truncated = valid[..idat_crc_offset + 2].to_vec();
+        let trunc_path = dir.path().join("truncated.png");
+        std::fs::write(&trunc_path, &truncated).unwrap();
+        assert!(read(&trunc_path).is_err());
+        let mut lazy_trunc = match open_lazy_png_bytes(truncated).unwrap() {
+            Ok(r) => r,
+            Err(_) => panic!("non-interlaced PNG should open lazily"),
+        };
+        let trunc_err = lazy_trunc.read_window(crate::Window::new(0, 0, 8, 4), &crate::WindowOptions::default()).unwrap_err();
+        assert!(matches!(trunc_err, Error::InvalidData(_)), "expected InvalidData for truncated IDAT, got {trunc_err:?}");
+
+        // 3. Partial-width horizontal reads across the final row still keep the decoder alive
+        //    for the left tile and finish/validate once the right edge completes.
+        let mut lazy_ok = match open_lazy_png_bytes(valid).unwrap() {
+            Ok(r) => r,
+            Err(_) => panic!("valid non-interlaced PNG should open lazily"),
+        };
+        let left = lazy_ok.read_window(crate::Window::new(0, 3, 4, 1), &crate::WindowOptions::default()).unwrap();
+        let right = lazy_ok.read_window(crate::Window::new(4, 3, 4, 1), &crate::WindowOptions::default()).unwrap();
+        assert_eq!(left.raster.data.to_f64_vec(), vec![24.0, 25.0, 26.0, 27.0]);
+        assert_eq!(right.raster.data.to_f64_vec(), vec![28.0, 29.0, 30.0, 31.0]);
+    }
+
+    /// Band-by-band strip reads of a multi-band non-interlaced PNG (as a VRT performs when writing
+    /// strips) decode each row once instead of restarting the PNG decoder from row 0 for bands 2+.
+    #[test]
+    fn lazy_png_multiband_strip_reads_decode_each_row_once() {
+        use crate::cog::WindowSource;
+        let (cols, rows) = (32usize, 64usize);
+        let mut rgb = Vec::with_capacity(cols * rows * 3);
+        for r in 0..rows {
+            for c in 0..cols {
+                rgb.push(((r * 5 + c) % 256) as u8);
+                rgb.push(((r * 3 + c * 2) % 256) as u8);
+                rgb.push(((r ^ (c * 7)) % 256) as u8);
+            }
+        }
+        let mut encoded = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut encoded, cols as u32, rows as u32);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&rgb).unwrap();
+        }
+        let (mut win, _) = PngWindow::open(ByteSource::Bytes(SharedBytes(Arc::new(encoded)))).unwrap().unwrap();
+
+        // Simulate VRT strip writes: 16-row strips, reading band 1, then band 2, then band 3.
+        for y0 in (0..rows).step_by(16) {
+            let h = 16.min(rows - y0);
+            for band in 1..=3 {
+                let data = win.read(0, crate::Window::new(0, y0, cols, h), &[band]).unwrap();
+                let RasterData::U8(got) = data else { panic!("expected U8") };
+                let expected: Vec<u8> =
+                    (y0..y0 + h).flat_map(|r| (0..cols).map(|c| rgb[(r * cols + c) * 3 + (band - 1)]).collect::<Vec<_>>()).collect();
+                assert_eq!(got, expected, "strip y0={y0} band={band}");
+            }
+        }
+        assert_eq!(win.decoder_opens.load(std::sync::atomic::Ordering::Relaxed), 1, "PNG decoder must open only once");
+        assert_eq!(win.rows_decoded.load(std::sync::atomic::Ordering::Relaxed), rows, "every PNG row must decode only once");
     }
 }

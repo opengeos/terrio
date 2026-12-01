@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (C) 1991-1998, Thomas G. Lane.
 // SPDX-FileCopyrightText: Copyright (C) 2015, 2020, 2022, 2026, D. R. Commander.
 // SPDX-FileCopyrightText: Copyright (C) 1991-1996, Thomas G. Lane.
+// SPDX-FileCopyrightText: Copyright (C) 1994-1997, Thomas G. Lane.
 // SPDX-FileCopyrightText: Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB
 // SPDX-FileCopyrightText: Copyright (C) 2010, 2015-2016, 2022, 2024-2026, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 2010, 2015-2016, 2019-2020, 2022-2026, D. R. Commander.
 // SPDX-FileCopyrightText: Copyright (C) 2015, Google, Inc.
+// SPDX-FileCopyrightText: Copyright (C) 2015, 2020, Google, Inc.
 // SPDX-FileCopyrightText: Copyright (C) 2019-2020, Arm Limited.
 // SPDX-FileCopyrightText: Copyright (C) 1991-1997, Thomas G. Lane.
 // SPDX-FileCopyrightText: Copyright (C) 2009, 2011-2012, 2014-2015, 2022, 2024-2025, D. R. Commander.
@@ -19,6 +22,7 @@
 //     src/jidctint.c
 //     src/jidctred.c
 //     src/jdmaster.c
+//     src/jdcoefct.c
 //     src/jdphuff.c
 //     src/jdsample.c
 //     src/jdcolor.c
@@ -26,18 +30,25 @@
 
 //! A baseline and progressive JPEG decoder that reproduces libjpeg's output, as GDAL decodes JPEG
 //! with libjpeg(-turbo): the same integer IDCT (`jidctint.c`, the default "islow" method),
-//! DCT-scaled 1/2, 1/4 and 1/8 IDCTs (`jidctred.c`, `jdmaster.c`), "fancy" chroma upsampling
-//! (`jdsample.c`), and YCbCr to RGB conversion (`jdcolor.c`), bit for bit.
+//! DCT-scaled 1/2, 1/4 and 1/8 IDCTs (`jidctred.c`, `jdmaster.c`), progressive block smoothing
+//! (`jdcoefct.c`), "fancy" chroma upsampling (`jdsample.c`), and YCbCr to RGB conversion
+//! (`jdcolor.c`), bit for bit.
 //!
 //! It reads 8-bit Huffman-coded sequential (baseline and extended) and progressive JPEG streams,
 //! both whole and lazily by MCU row (with bounded O(width) working memory); arithmetic-coded,
 //! lossless and 12-bit streams are left to other decoders.
 
+use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
-/// Maximum number of `SOS` scans accepted in a single JPEG stream, bounding scan-index metadata,
-/// active entropy buffers and decode work against adversarial scan floods.
+/// Maximum number of `SOS` scans accepted in multi-scan JPEG streams (progressive and
+/// non-interleaved sequential) and in the eager sequential decoder (`decode_frame`), bounding
+/// scan-index metadata, active entropy buffers and decode work against adversarial scan floods.
+///
+/// The lazy single-scan sequential fast path in [`JpegHeader::index_scans`] stops at the first
+/// `SOS` once it covers all frame components without scanning past its entropy body for trailing
+/// markers.
 const MAX_SCANS: usize = 256;
 
 /// A decoded image: `components` samples per pixel, interleaved, row after row.
@@ -339,6 +350,7 @@ fn decode_frame(data: &[u8], color: Color) -> Result<(usize, usize, Vec<Componen
     }
     let mut pos = 2;
     let mut qt = [[0u16; 64]; 4];
+    let mut qt_defined = [false; 4];
     let mut dc: [Option<Huffman>; 4] = Default::default();
     let mut ac: [Option<Huffman>; 4] = Default::default();
     let mut restart_interval = 0usize;
@@ -375,6 +387,7 @@ fn decode_frame(data: &[u8], color: Color) -> Result<(usize, usize, Vec<Componen
                     for (k, z) in ZIGZAG.iter().enumerate() {
                         t[*z] = if pq == 0 { body[k] as u16 } else { u16::from_be_bytes([body[2 * k], body[2 * k + 1]]) };
                     }
+                    qt_defined[tq] = true;
                     s = &s[1 + size..];
                 }
             }
@@ -456,6 +469,11 @@ fn decode_frame(data: &[u8], color: Color) -> Result<(usize, usize, Vec<Componen
                         return Err("invalid JPEG Huffman table selector".into());
                     }
                     scan.push((ci, td, ta));
+                }
+                for &(ci, _, _) in &scan {
+                    if !qt_defined[comps[ci].tq] {
+                        return Err("missing JPEG quantization table".into());
+                    }
                 }
                 pos = decode_scan(data, pos, comps, &scan, (*width, *height), &qt, &dc, &ac, restart_interval)?;
             }
@@ -1022,12 +1040,26 @@ enum SourceHandle {
     Bytes(Arc<Vec<u8>>),
 }
 
+/// Reads from `reader` into `dst` until `dst` is full or EOF is reached, retrying `Interrupted`.
+fn read_all_or_eof(reader: &mut impl Read, dst: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0;
+    while total < dst.len() {
+        match reader.read(&mut dst[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
 impl SourceHandle {
     fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize> {
         match self {
             Self::File(cursor) => {
                 cursor.seek(SeekFrom::Start(offset))?;
-                Ok(cursor.read(dst)?)
+                Ok(read_all_or_eof(cursor, dst)?)
             }
             Self::Bytes(b) => {
                 let start = (offset as usize).min(b.len());
@@ -1338,23 +1370,25 @@ pub(crate) struct JpegHeader {
     mcux: usize,
     mcuy: usize,
     color: Color,
-    qt: [[u16; 64]; 4],
+    qt: [Option<[u16; 64]>; 4],
     init_dc: [Option<Arc<Huffman>>; 4],
     init_ac: [Option<Arc<Huffman>>; 4],
     init_restart_interval: usize,
     first_scan: Option<ScanMeta>,
 }
 
-fn parse_dqt(seg: &[u8], qt: &mut [[u16; 64]; 4]) -> Result<()> {
+fn parse_dqt(seg: &[u8], qt: &mut [Option<[u16; 64]>; 4]) -> Result<()> {
     let mut s = seg;
     while !s.is_empty() {
         let (pq, tq) = ((s[0] >> 4) as usize, (s[0] & 15) as usize);
         let size = if pq == 0 { 64 } else { 128 };
         let body = s.get(1..1 + size).ok_or("truncated quantization table")?;
-        let t = qt.get_mut(tq).ok_or("invalid quantization table")?;
+        let slot = qt.get_mut(tq).ok_or("invalid quantization table")?;
+        let mut t = [0u16; 64];
         for (k, z) in ZIGZAG.iter().enumerate() {
             t[*z] = if pq == 0 { body[k] as u16 } else { u16::from_be_bytes([body[2 * k], body[2 * k + 1]]) };
         }
+        *slot = Some(t);
         s = &s[1 + size..];
     }
     Ok(())
@@ -1439,7 +1473,7 @@ impl JpegHeader {
             return Err("not a JPEG stream".into());
         }
         let mut scanner = MarkerScanner::new(&mut handle, 2, 8192);
-        let mut qt = [[0u16; 64]; 4];
+        let mut qt: [Option<[u16; 64]>; 4] = [None; 4];
         let mut dc: [Option<Arc<Huffman>>; 4] = Default::default();
         let mut ac: [Option<Arc<Huffman>>; 4] = Default::default();
         let mut restart_interval = 0usize;
@@ -1590,18 +1624,25 @@ impl JpegHeader {
         })
     }
 
-    /// Indexes all scans in the stream using a 64 KiB streaming scan buffer.
-    /// Single-scan baseline JPEGs skip scanning the rest of the file completely.
+    /// Indexes scans in the stream using a 64 KiB streaming scan buffer and latches each
+    /// component's quantization table when it first enters a scan.
+    ///
+    /// On the single-scan sequential fast path (when the first `SOS` already covers all frame
+    /// components), this returns immediately in O(1) without scanning past the entropy body for
+    /// trailing markers. Multi-scan streams (progressive and non-interleaved sequential) scan all
+    /// markers and enforce [`MAX_SCANS`].
     fn index_scans(&self, handle: &mut SourceHandle) -> Result<ScanIndex> {
         let first_scan = self.first_scan.as_ref().ok_or("no JPEG scan")?;
         let mut latched: Vec<Option<[u16; 64]>> = vec![None; self.comps.len()];
         for &(ci, _, _) in &first_scan.comps {
             if latched[ci].is_none() {
-                latched[ci] = Some(self.qt[self.comps[ci].tq]);
+                let tq = self.comps[ci].tq;
+                latched[ci] = Some(self.qt[tq].ok_or("missing JPEG quantization table")?);
             }
         }
-        let finish = |scans: Vec<ScanMeta>, latched: Vec<Option<[u16; 64]>>, qt: &[[u16; 64]; 4]| -> ScanIndex {
-            let comp_qt = self.comps.iter().enumerate().map(|(ci, c)| latched[ci].unwrap_or(qt[c.tq])).collect();
+        let finish = |scans: Vec<ScanMeta>, latched: Vec<Option<[u16; 64]>>, qt: &[Option<[u16; 64]>; 4]| -> ScanIndex {
+            let comp_qt =
+                self.comps.iter().enumerate().map(|(ci, c)| latched[ci].unwrap_or_else(|| qt[c.tq].unwrap_or([0u16; 64]))).collect();
             (scans, comp_qt)
         };
         if !self.progressive && first_scan.comps.len() == self.comps.len() {
@@ -1672,7 +1713,8 @@ impl JpegHeader {
                         // alter earlier components.
                         for &(ci, _, _) in &scan.comps {
                             if latched[ci].is_none() {
-                                latched[ci] = Some(qt[self.comps[ci].tq]);
+                                let tq = self.comps[ci].tq;
+                                latched[ci] = Some(qt[tq].ok_or("missing JPEG quantization table")?);
                             }
                         }
                         scans.push(scan);
@@ -1938,9 +1980,392 @@ fn decode_prog_ac_refine(
     Ok(())
 }
 
+/// Natural-order positions of DC and the first 9 zigzag AC coefficients used by libjpeg-turbo's
+/// progressive block smoothing (`src/jdcoefct.c`).
+const SMOOTH_Q_POS: [usize; 10] = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24];
+
+/// Computes the final transmitted precision (`Al` in `0..=13`, or `-1` if omitted) of the first
+/// 10 zigzag coefficients per component across all progressive scans (matching libjpeg-turbo's
+/// `coef_bits` tracking in `src/jdphuff.c`).
+fn progressive_coef_bits(n_comps: usize, scans: &[ScanMeta]) -> Vec<[i8; 10]> {
+    let mut bits = vec![[-1i8; 10]; n_comps];
+    for scan in scans {
+        let se = scan.se.min(9);
+        if scan.ss > se {
+            continue;
+        }
+        for &(ci, _, _) in &scan.comps {
+            for b in &mut bits[ci][scan.ss..=se] {
+                *b = scan.al as i8;
+            }
+        }
+    }
+    bits
+}
+
+/// Whether libjpeg-turbo's progressive interblock smoothing (`src/jdcoefct.c` `smoothing_ok`)
+/// applies to this stream and can modify at least one coefficient.
+fn smoothing_active(header: &JpegHeader, comp_qt: &[[u16; 64]], coef_bits: &[[i8; 10]]) -> bool {
+    if !header.progressive {
+        return false;
+    }
+    let mut useful = false;
+    for (qt, bits) in comp_qt.iter().zip(coef_bits.iter()) {
+        // Verify DC and the first 9 AC quantizers are nonzero to avoid divide-by-zero.
+        if SMOOTH_Q_POS.iter().any(|&pos| qt[pos] == 0) {
+            return false;
+        }
+        // DC values must be at least partly known for every component.
+        if bits[0] < 0 {
+            return false;
+        }
+        // Positions 6..=9 are only estimated when `change_dc` is true (all 1..=9 == -1), which
+        // already implies positions 1..=5 are nonzero. So smoothing alters output iff at least one
+        // of positions 1..=5 was omitted or left unrefined (`Al > 0`).
+        if bits[1..6].iter().any(|&b| b != 0) {
+            useful = true;
+        }
+    }
+    useful
+}
+
+#[inline]
+fn smooth_pred(num: i64, q: i64, al: i8) -> i16 {
+    let mut pred = if num >= 0 { ((q << 7) + num) / (q << 8) } else { ((q << 7) - num) / (q << 8) };
+    if al > 0 && pred >= (1i64 << al) {
+        pred = (1i64 << al) - 1;
+    }
+    if num < 0 {
+        pred = -pred;
+    }
+    pred as i16
+}
+
+/// Estimates missing or unrefined low-frequency AC coefficients (and DC when no AC band 1..=9 was
+/// transmitted) from a 5x5 neighborhood of block DC values, reproducing libjpeg-turbo 3.2.1
+/// `src/jdcoefct.c` (`decompress_smooth_data`).
+#[allow(clippy::too_many_arguments)]
+fn smooth_block(block: &[i16; 64], dc: &[[i64; 5]; 5], qt: &[u16; 64], coef_bits: &[i8; 10], change_dc: bool) -> [i32; 64] {
+    let mut w = *block;
+    let [dc01, dc02, dc03, dc04, dc05] = dc[0];
+    let [dc06, dc07, dc08, dc09, dc10] = dc[1];
+    let [dc11, dc12, dc13, dc14, dc15] = dc[2];
+    let [dc16, dc17, dc18, dc19, dc20] = dc[3];
+    let [dc21, dc22, dc23, dc24, dc25] = dc[4];
+    let q00 = i64::from(qt[0]);
+
+    // AC01 (zigzag 1, natural 1)
+    let al = coef_bits[1];
+    if al != 0 && w[1] == 0 {
+        let num = q00
+            * if change_dc {
+                -dc01 - dc02 + dc04 + dc05 - 3 * dc06 + 13 * dc07 - 13 * dc09 + 3 * dc10 - 3 * dc11 + 38 * dc12 - 38 * dc14 + 3 * dc15
+                    - 3 * dc16
+                    + 13 * dc17
+                    - 13 * dc19
+                    + 3 * dc20
+                    - dc21
+                    - dc22
+                    + dc24
+                    + dc25
+            } else {
+                -7 * dc11 + 50 * dc12 - 50 * dc14 + 7 * dc15
+            };
+        w[1] = smooth_pred(num, i64::from(qt[1]), al);
+    }
+    // AC10 (zigzag 2, natural 8)
+    let al = coef_bits[2];
+    if al != 0 && w[8] == 0 {
+        let num = q00
+            * if change_dc {
+                -dc01 - 3 * dc02 - 3 * dc03 - 3 * dc04 - dc05 - dc06 + 13 * dc07 + 38 * dc08 + 13 * dc09 - dc10 + dc16
+                    - 13 * dc17
+                    - 38 * dc18
+                    - 13 * dc19
+                    + dc20
+                    + dc21
+                    + 3 * dc22
+                    + 3 * dc23
+                    + 3 * dc24
+                    + dc25
+            } else {
+                -7 * dc03 + 50 * dc08 - 50 * dc18 + 7 * dc23
+            };
+        w[8] = smooth_pred(num, i64::from(qt[8]), al);
+    }
+    // AC20 (zigzag 3, natural 16)
+    let al = coef_bits[3];
+    if al != 0 && w[16] == 0 {
+        let num = q00
+            * if change_dc {
+                dc03 + 2 * dc07 + 7 * dc08 + 2 * dc09 - 5 * dc12 - 14 * dc13 - 5 * dc14 + 2 * dc17 + 7 * dc18 + 2 * dc19 + dc23
+            } else {
+                -dc03 + 13 * dc08 - 24 * dc13 + 13 * dc18 - dc23
+            };
+        w[16] = smooth_pred(num, i64::from(qt[16]), al);
+    }
+    // AC11 (zigzag 4, natural 9)
+    let al = coef_bits[4];
+    if al != 0 && w[9] == 0 {
+        let num = q00
+            * if change_dc {
+                -dc01 + dc05 + 9 * dc07 - 9 * dc09 - 9 * dc17 + 9 * dc19 + dc21 - dc25
+            } else {
+                dc10 + dc16 - 10 * dc17 + 10 * dc19 - dc02 - dc20 + dc22 - dc24 + dc04 - dc06 + 10 * dc07 - 10 * dc09
+            };
+        w[9] = smooth_pred(num, i64::from(qt[9]), al);
+    }
+    // AC02 (zigzag 5, natural 2)
+    let al = coef_bits[5];
+    if al != 0 && w[2] == 0 {
+        let num = q00
+            * if change_dc {
+                2 * dc07 - 5 * dc08 + 2 * dc09 + dc11 + 7 * dc12 - 14 * dc13 + 7 * dc14 + dc15 + 2 * dc17 - 5 * dc18 + 2 * dc19
+            } else {
+                -dc11 + 13 * dc12 - 24 * dc13 + 13 * dc14 - dc15
+            };
+        w[2] = smooth_pred(num, i64::from(qt[2]), al);
+    }
+    if change_dc {
+        // AC03 (zigzag 6, natural 3)
+        let al = coef_bits[6];
+        if al != 0 && w[3] == 0 {
+            let num = q00 * (dc07 - dc09 + 2 * dc12 - 2 * dc14 + dc17 - dc19);
+            w[3] = smooth_pred(num, i64::from(qt[3]), al);
+        }
+        // AC12 (zigzag 7, natural 10)
+        let al = coef_bits[7];
+        if al != 0 && w[10] == 0 {
+            let num = q00 * (dc07 - 3 * dc08 + dc09 - dc17 + 3 * dc18 - dc19);
+            w[10] = smooth_pred(num, i64::from(qt[10]), al);
+        }
+        // AC21 (zigzag 8, natural 17)
+        let al = coef_bits[8];
+        if al != 0 && w[17] == 0 {
+            let num = q00 * (dc07 - dc09 - 3 * dc12 + 3 * dc14 + dc17 - dc19);
+            w[17] = smooth_pred(num, i64::from(qt[17]), al);
+        }
+        // AC30 (zigzag 9, natural 24)
+        let al = coef_bits[9];
+        if al != 0 && w[24] == 0 {
+            let num = q00 * (dc07 + 2 * dc08 + dc09 - dc17 - 2 * dc18 - dc19);
+            w[24] = smooth_pred(num, i64::from(qt[24]), al);
+        }
+        // DC (natural 0)
+        let num = q00
+            * (-2 * dc01 - 6 * dc02 - 8 * dc03 - 6 * dc04 - 2 * dc05 - 6 * dc06 + 6 * dc07 + 42 * dc08 + 6 * dc09 - 6 * dc10 - 8 * dc11
+                + 42 * dc12
+                + 152 * dc13
+                + 42 * dc14
+                - 8 * dc15
+                - 6 * dc16
+                + 6 * dc17
+                + 42 * dc18
+                + 6 * dc19
+                - 6 * dc20
+                - 2 * dc21
+                - 6 * dc22
+                - 8 * dc23
+                - 6 * dc24
+                - 2 * dc25);
+        w[0] = smooth_pred(num, q00, -1);
+    }
+    w.map(i32::from)
+}
+
+fn alloc_coef_row(header: &JpegHeader) -> Result<Vec<Vec<[i16; 64]>>> {
+    header
+        .comps
+        .iter()
+        .map(|c| {
+            let blocks = crate::dataset::fallible::len(&[header.mcux, c.h, c.v], "a JPEG coefficient row")
+                .map_err(|e| DecodeError::Resource(e.to_string()))?;
+            let mut v = Vec::new();
+            crate::dataset::fallible::reserve(&mut v, blocks, "a JPEG coefficient row")
+                .map_err(|e| DecodeError::Resource(e.to_string()))?;
+            v.resize(blocks, [0i16; 64]);
+            Ok(v)
+        })
+        .collect()
+}
+
+/// Sliding 5-block-row DC/coefficient state allocated only for progressive streams that need
+/// libjpeg-turbo's interblock smoothing (omitted or unrefined low-frequency AC coefficients).
+struct SmoothState {
+    coef_bits: Vec<[i8; 10]>,
+    /// Next MCU row index to decode from the active entropy scan cursors.
+    decoded_next_my: usize,
+    /// Sliding window of decoded MCU rows (`my`, optionally `my + 1`, `my + 2`), at most 3 entries.
+    ring: VecDeque<(usize, Vec<Vec<[i16; 64]>>)>,
+    /// Recycled coefficient-row buffers popped from `ring`.
+    spare: Vec<Vec<Vec<[i16; 64]>>>,
+    /// For each component, the DC values of the 2 block rows immediately before `ring[0]`
+    /// (`[row - 2, row - 1]`).
+    prev_dc: Vec<[Vec<i16>; 2]>,
+}
+
+impl SmoothState {
+    fn new(header: &JpegHeader, coef_bits: Vec<[i8; 10]>) -> Result<Self> {
+        let prev_dc = header
+            .comps
+            .iter()
+            .map(|c| {
+                let bw = crate::dataset::fallible::len(&[header.mcux, c.h], "a JPEG smoothing DC row")
+                    .map_err(|e| DecodeError::Resource(e.to_string()))?;
+                let mut r0 = Vec::new();
+                let mut r1 = Vec::new();
+                crate::dataset::fallible::reserve(&mut r0, bw, "a JPEG smoothing DC row")
+                    .map_err(|e| DecodeError::Resource(e.to_string()))?;
+                crate::dataset::fallible::reserve(&mut r1, bw, "a JPEG smoothing DC row")
+                    .map_err(|e| DecodeError::Resource(e.to_string()))?;
+                r0.resize(bw, 0);
+                r1.resize(bw, 0);
+                Ok([r0, r1])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { coef_bits, decoded_next_my: 0, ring: VecDeque::with_capacity(3), spare: Vec::with_capacity(3), prev_dc })
+    }
+
+    fn reset(&mut self) {
+        while let Some((_, buf)) = self.ring.pop_front() {
+            self.spare.push(buf);
+        }
+        self.decoded_next_my = 0;
+        for pair in &mut self.prev_dc {
+            pair[0].fill(0);
+            pair[1].fill(0);
+        }
+    }
+
+    fn push_prev_dc(&mut self, header: &JpegHeader, mcu_row: &[Vec<[i16; 64]>]) {
+        for (ci, c) in header.comps.iter().enumerate() {
+            let bw = header.mcux * c.h;
+            for v in 0..c.v {
+                self.prev_dc[ci].swap(0, 1);
+                let dst = &mut self.prev_dc[ci][1];
+                let src = &mcu_row[ci][v * bw..(v + 1) * bw];
+                for (d, blk) in dst.iter_mut().zip(src.iter()) {
+                    *d = blk[0];
+                }
+            }
+        }
+    }
+
+    /// Reads the DC value at block row offset `rel` (relative to `ring[0]`'s first block row, in
+    /// `-2 .. 3 * c.v`) and column `bx` for component `ci`.
+    #[inline]
+    fn dc_at(&self, header: &JpegHeader, ci: usize, rel: isize, bx: usize) -> i64 {
+        let c = &header.comps[ci];
+        let bw = header.mcux * c.h;
+        if rel < 0 {
+            let idx = (rel + 2) as usize;
+            i64::from(self.prev_dc[ci][idx][bx])
+        } else {
+            let r = rel as usize;
+            let ring_idx = r / c.v;
+            let v = r % c.v;
+            i64::from(self.ring[ring_idx].1[ci][v * bw + bx][0])
+        }
+    }
+}
+
+/// Decodes one MCU row `my` of a progressive JPEG across all active scans into `coef_row`.
+fn decode_prog_coef_row(
+    header: &JpegHeader,
+    scans: &mut [ActiveScan],
+    handle: &mut SourceHandle,
+    my: usize,
+    coef_row: &mut [Vec<[i16; 64]>],
+) -> Result<()> {
+    let mcux = header.mcux;
+    for comp in coef_row.iter_mut() {
+        comp.fill([0i16; 64]);
+    }
+    for scan in scans.iter_mut() {
+        let single = scan.meta.comps.len() == 1;
+        let (ss, se, ah, al) = (scan.meta.ss, scan.meta.se, scan.meta.ah, scan.meta.al);
+        if ss == 0 {
+            // DC scan (first or refine, interleaved or single-component).
+            if single {
+                let (ci, td, _) = scan.meta.comps[0];
+                let dct = if ah == 0 { Some(scan.meta.dc[td].as_ref().ok_or("missing DC table")?.clone()) } else { None };
+                let c = &header.comps[ci];
+                let bw = mcux * c.h;
+                let by_start = my * c.v;
+                let by_end = ((my + 1) * c.v).min(scan.meta.units_y);
+                for by in by_start..by_end {
+                    for bx in 0..scan.meta.units_x {
+                        scan.check_restart(handle)?;
+                        let mut discard = [0i16; 64];
+                        let blk = if bx < bw { &mut coef_row[ci][(by - by_start) * bw + bx] } else { &mut discard };
+                        if let Some(dct) = dct.as_deref() {
+                            decode_prog_dc_first(&mut scan.bits, handle, dct, &mut scan.pred[ci], al, blk)?;
+                        } else {
+                            decode_prog_dc_refine(&mut scan.bits, handle, al, blk)?;
+                        }
+                        scan.done += 1;
+                    }
+                }
+            } else {
+                let tables: Vec<Option<Arc<Huffman>>> = scan
+                    .meta
+                    .comps
+                    .iter()
+                    .map(
+                        |&(_, td, _)| {
+                            if ah == 0 { Ok(Some(scan.meta.dc[td].as_ref().ok_or("missing DC table")?.clone())) } else { Ok(None) }
+                        },
+                    )
+                    .collect::<Result<_>>()?;
+                for ux in 0..mcux {
+                    scan.check_restart(handle)?;
+                    for (si, &(ci, _, _)) in scan.meta.comps.iter().enumerate() {
+                        let c = &header.comps[ci];
+                        let bw = mcux * c.h;
+                        for v in 0..c.v {
+                            for h in 0..c.h {
+                                let blk = &mut coef_row[ci][v * bw + ux * c.h + h];
+                                if let Some(dct) = tables[si].as_deref() {
+                                    decode_prog_dc_first(&mut scan.bits, handle, dct, &mut scan.pred[ci], al, blk)?;
+                                } else {
+                                    decode_prog_dc_refine(&mut scan.bits, handle, al, blk)?;
+                                }
+                            }
+                        }
+                    }
+                    scan.done += 1;
+                }
+            }
+        } else {
+            // AC scan (always single-component).
+            let (ci, _, ta) = scan.meta.comps[0];
+            let act = scan.meta.ac[ta].as_ref().ok_or("missing AC table")?.clone();
+            let c = &header.comps[ci];
+            let bw = mcux * c.h;
+            let by_start = my * c.v;
+            let by_end = ((my + 1) * c.v).min(scan.meta.units_y);
+            for by in by_start..by_end {
+                for bx in 0..scan.meta.units_x {
+                    scan.check_restart(handle)?;
+                    let mut discard = [0i16; 64];
+                    let blk = if bx < bw { &mut coef_row[ci][(by - by_start) * bw + bx] } else { &mut discard };
+                    if ah == 0 {
+                        decode_prog_ac_first(&mut scan.bits, handle, &act, ss, se, al, &mut scan.eobrun, blk)?;
+                    } else {
+                        decode_prog_ac_refine(&mut scan.bits, handle, &act, ss, se, al, &mut scan.eobrun, blk)?;
+                    }
+                    scan.done += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Stateful MCU-row streaming JPEG decoder for a single resolution (`scale_denom` in `{1, 2, 4, 8}`).
 /// Holds at most two MCU rows of decoded component samples plus (for progressive streams) one MCU
-/// row of DCT coefficients — O(width) memory independent of image height.
+/// row of DCT coefficients (or up to three when block smoothing is active) — O(width) memory
+/// independent of image height.
 pub(crate) struct JpegStreamReader {
     header: JpegHeader,
     layout: ScaledLayout,
@@ -1956,8 +2381,11 @@ pub(crate) struct JpegStreamReader {
     curr_my: Option<usize>,
     next_loaded: bool,
     stream_next_my: usize,
-    /// Single MCU row of DCT coefficients, allocated only for progressive streams.
+    /// Single MCU row of DCT coefficients, allocated for unsmoothed progressive streams.
     coef_row: Vec<Vec<[i16; 64]>>,
+    /// Sliding 5-block-row smoothing state, allocated only for progressive streams with omitted
+    /// or unrefined low-frequency AC bands.
+    smooth: Option<SmoothState>,
     /// Per-component upsampled row buffers (`out_width` each) and scratch.
     row_bufs: Vec<Vec<u8>>,
     upsample_scratch: Vec<u8>,
@@ -1979,6 +2407,15 @@ impl JpegStreamReader {
             }
         };
         let layout = ScaledLayout::new(header, scale_denom);
+        // Track final transmitted precision across ALL scans before filtering AC scans for 1/8
+        // overviews, so DC-only progressive streams still apply DC smoothing at 1/8 scale while
+        // full-precision progressive streams keep the direct zero-overhead IDCT path.
+        let smooth = if header.progressive {
+            let coef_bits = progressive_coef_bits(header.comps.len(), &all_scans);
+            if smoothing_active(header, &comp_qt, &coef_bits) { Some(SmoothState::new(header, coef_bits)?) } else { None }
+        } else {
+            None
+        };
         // For progressive 1/8 overviews, AC scans for components using 1x1 DC-only IDCT are not needed.
         let needed_scans: Vec<ScanMeta> = all_scans
             .into_iter()
@@ -2009,23 +2446,7 @@ impl JpegStreamReader {
         } else {
             Vec::new()
         };
-        let coef_row = if header.progressive {
-            header
-                .comps
-                .iter()
-                .map(|c| {
-                    let blocks = crate::dataset::fallible::len(&[header.mcux, c.h, c.v], "a JPEG coefficient row")
-                        .map_err(|e| DecodeError::Resource(e.to_string()))?;
-                    let mut v = Vec::new();
-                    crate::dataset::fallible::reserve(&mut v, blocks, "a JPEG coefficient row")
-                        .map_err(|e| DecodeError::Resource(e.to_string()))?;
-                    v.resize(blocks, [0i16; 64]);
-                    Ok(v)
-                })
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
+        let coef_row = if header.progressive && smooth.is_none() { alloc_coef_row(header)? } else { Vec::new() };
         let row_bufs = header.comps.iter().map(|_| zeroed(&[layout.out_width], "a JPEG output row")).collect::<Result<Vec<_>>>()?;
 
         Ok((
@@ -2042,6 +2463,7 @@ impl JpegStreamReader {
                 next_loaded: false,
                 stream_next_my: 0,
                 coef_row,
+                smooth,
                 row_bufs,
                 upsample_scratch: Vec::new(),
             },
@@ -2056,6 +2478,9 @@ impl JpegStreamReader {
     fn reset(&mut self) {
         for s in &mut self.scans {
             s.reset();
+        }
+        if let Some(smooth) = &mut self.smooth {
+            smooth.reset();
         }
         self.curr_my = None;
         self.next_loaded = false;
@@ -2127,89 +2552,15 @@ impl JpegStreamReader {
             return Ok(());
         }
 
-        // Progressive stream: accumulate all scans for MCU row `my` into the single-MCU-row
-        // coefficient buffer, then IDCT if needed.
-        for comp in &mut self.coef_row {
-            comp.fill([0i16; 64]);
+        if let Some(mut smooth) = self.smooth.take() {
+            let res = self.decode_smoothed_mcu_row(&mut smooth, my, dst_is_next, run_idct);
+            self.smooth = Some(smooth);
+            return res;
         }
-        for scan in &mut self.scans {
-            let single = scan.meta.comps.len() == 1;
-            let (ss, se, ah, al) = (scan.meta.ss, scan.meta.se, scan.meta.ah, scan.meta.al);
-            if ss == 0 {
-                // DC scan (first or refine, interleaved or single-component).
-                if single {
-                    let (ci, td, _) = scan.meta.comps[0];
-                    let dct = if ah == 0 { Some(scan.meta.dc[td].as_ref().ok_or("missing DC table")?.clone()) } else { None };
-                    let c = &self.header.comps[ci];
-                    let bw = mcux * c.h;
-                    let by_start = my * c.v;
-                    let by_end = ((my + 1) * c.v).min(scan.meta.units_y);
-                    for by in by_start..by_end {
-                        for bx in 0..scan.meta.units_x {
-                            scan.check_restart(&mut self.handle)?;
-                            let mut discard = [0i16; 64];
-                            let blk = if bx < bw { &mut self.coef_row[ci][(by - by_start) * bw + bx] } else { &mut discard };
-                            if let Some(dct) = dct.as_deref() {
-                                decode_prog_dc_first(&mut scan.bits, &mut self.handle, dct, &mut scan.pred[ci], al, blk)?;
-                            } else {
-                                decode_prog_dc_refine(&mut scan.bits, &mut self.handle, al, blk)?;
-                            }
-                            scan.done += 1;
-                        }
-                    }
-                } else {
-                    let tables: Vec<Option<Arc<Huffman>>> = scan
-                        .meta
-                        .comps
-                        .iter()
-                        .map(
-                            |&(_, td, _)| {
-                                if ah == 0 { Ok(Some(scan.meta.dc[td].as_ref().ok_or("missing DC table")?.clone())) } else { Ok(None) }
-                            },
-                        )
-                        .collect::<Result<_>>()?;
-                    for ux in 0..mcux {
-                        scan.check_restart(&mut self.handle)?;
-                        for (si, &(ci, _, _)) in scan.meta.comps.iter().enumerate() {
-                            let c = &self.header.comps[ci];
-                            let bw = mcux * c.h;
-                            for v in 0..c.v {
-                                for h in 0..c.h {
-                                    let blk = &mut self.coef_row[ci][v * bw + ux * c.h + h];
-                                    if let Some(dct) = tables[si].as_deref() {
-                                        decode_prog_dc_first(&mut scan.bits, &mut self.handle, dct, &mut scan.pred[ci], al, blk)?;
-                                    } else {
-                                        decode_prog_dc_refine(&mut scan.bits, &mut self.handle, al, blk)?;
-                                    }
-                                }
-                            }
-                        }
-                        scan.done += 1;
-                    }
-                }
-            } else {
-                // AC scan (always single-component).
-                let (ci, _, ta) = scan.meta.comps[0];
-                let act = scan.meta.ac[ta].as_ref().ok_or("missing AC table")?.clone();
-                let c = &self.header.comps[ci];
-                let bw = mcux * c.h;
-                let by_start = my * c.v;
-                let by_end = ((my + 1) * c.v).min(scan.meta.units_y);
-                for by in by_start..by_end {
-                    for bx in 0..scan.meta.units_x {
-                        scan.check_restart(&mut self.handle)?;
-                        let mut discard = [0i16; 64];
-                        let blk = if bx < bw { &mut self.coef_row[ci][(by - by_start) * bw + bx] } else { &mut discard };
-                        if ah == 0 {
-                            decode_prog_ac_first(&mut scan.bits, &mut self.handle, &act, ss, se, al, &mut scan.eobrun, blk)?;
-                        } else {
-                            decode_prog_ac_refine(&mut scan.bits, &mut self.handle, &act, ss, se, al, &mut scan.eobrun, blk)?;
-                        }
-                        scan.done += 1;
-                    }
-                }
-            }
-        }
+
+        // Unsmoothed progressive stream: accumulate all scans for MCU row `my` into the
+        // single-MCU-row coefficient buffer, then IDCT if needed.
+        decode_prog_coef_row(&self.header, &mut self.scans, &mut self.handle, my, &mut self.coef_row)?;
         if run_idct {
             let dst = if dst_is_next { &mut self.next } else { &mut self.curr };
             for (ci, c) in self.header.comps.iter().enumerate() {
@@ -2221,6 +2572,89 @@ impl JpegStreamReader {
                         let at = v * cs.dct * cs.stride + bx * cs.dct;
                         idct_scaled(cs.dct, &coef_i32, &self.comp_qt[ci], &mut dst[ci][at..], cs.stride);
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_smoothed_mcu_row(&mut self, smooth: &mut SmoothState, my: usize, dst_is_next: bool, run_idct: bool) -> Result<()> {
+        let mcuy = self.header.mcuy;
+        let last_my = mcuy - 1;
+        // Drop MCU rows earlier than `my`, recording their DC values into `prev_dc` and recycling
+        // their coefficient buffers.
+        while smooth.ring.front().is_some_and(|&(row_my, _)| row_my < my) {
+            let (_, buf) = smooth.ring.pop_front().expect("checked");
+            smooth.push_prev_dc(&self.header, &buf);
+            smooth.spare.push(buf);
+        }
+        // When skipping rows before the target, decode only up to `my` (still recording `prev_dc`).
+        // When running IDCT on `my`, look ahead up to 2 MCU rows so 5x5 DC neighbors are available.
+        let need_through = if run_idct { (my + 2).min(last_my) } else { my };
+        while smooth.decoded_next_my <= need_through {
+            let dec_my = smooth.decoded_next_my;
+            let mut buf = match smooth.spare.pop() {
+                Some(b) => b,
+                None => alloc_coef_row(&self.header)?,
+            };
+            decode_prog_coef_row(&self.header, &mut self.scans, &mut self.handle, dec_my, &mut buf)?;
+            smooth.decoded_next_my += 1;
+            if dec_my < my {
+                smooth.push_prev_dc(&self.header, &buf);
+                smooth.spare.push(buf);
+            } else {
+                smooth.ring.push_back((dec_my, buf));
+            }
+        }
+        if !run_idct {
+            if smooth.ring.front().is_some_and(|&(row_my, _)| row_my == my) {
+                let (_, buf) = smooth.ring.pop_front().expect("checked");
+                smooth.push_prev_dc(&self.header, &buf);
+                smooth.spare.push(buf);
+            }
+            return Ok(());
+        }
+
+        debug_assert_eq!(smooth.ring.front().map(|&(m, _)| m), Some(my));
+        let dst = if dst_is_next { &mut self.next } else { &mut self.curr };
+        for (ci, c) in self.header.comps.iter().enumerate() {
+            let cs = &self.layout.comps[ci];
+            let bw = self.header.mcux * c.h;
+            let width_in_blocks = (self.header.width * c.h).div_ceil(self.header.hmax).div_ceil(8);
+            let height_in_blocks = (self.header.height * c.v).div_ceil(self.header.vmax).div_ceil(8);
+            let block_rows = if my < last_my {
+                c.v
+            } else {
+                let rem = height_in_blocks % c.v;
+                if rem == 0 { c.v } else { rem }
+            };
+            let image_block_rows = block_rows * mcuy;
+            let last_col = width_in_blocks - 1;
+            let bits = &smooth.coef_bits[ci];
+            let change_dc = bits[1..10].iter().all(|&b| b == -1);
+            let qt = &self.comp_qt[ci];
+
+            for block_row in 0..block_rows {
+                let image_block_row = my * block_rows + block_row;
+                let rel = block_row as isize;
+                let prev_rel = if image_block_row > 0 { rel - 1 } else { rel };
+                let prev_prev_rel = if image_block_row > 1 { rel - 2 } else { prev_rel };
+                let next_rel = if image_block_row + 1 < image_block_rows { rel + 1 } else { rel };
+                let next_next_rel = if image_block_row + 2 < image_block_rows { rel + 2 } else { next_rel };
+                let row_rels = [prev_prev_rel, prev_rel, rel, next_rel, next_next_rel];
+
+                for bx in 0..width_in_blocks {
+                    let cols = [bx.saturating_sub(2), bx.saturating_sub(1), bx, (bx + 1).min(last_col), (bx + 2).min(last_col)];
+                    let mut dc = [[0i64; 5]; 5];
+                    for (ri, &r_rel) in row_rels.iter().enumerate() {
+                        for (ci_col, &col) in cols.iter().enumerate() {
+                            dc[ri][ci_col] = smooth.dc_at(&self.header, ci, r_rel, col);
+                        }
+                    }
+                    let blk = &smooth.ring[0].1[ci][block_row * bw + bx];
+                    let workspace = smooth_block(blk, &dc, qt, bits, change_dc);
+                    let at = block_row * cs.dct * cs.stride + bx * cs.dct;
+                    idct_scaled(cs.dct, &workspace, qt, &mut dst[ci][at..], cs.stride);
                 }
             }
         }
@@ -3407,6 +3841,290 @@ mod tests {
             assert_eq!(got_g, exp_g, "2x4 scale 1/{denom} G");
             assert_eq!(got_b, exp_b, "2x4 scale 1/{denom} B");
         }
+    }
+
+    /// `read_all_or_eof` loops across short reads and `Interrupted` errors until the destination
+    /// buffer is full or EOF is reached, while propagating other I/O errors.
+    #[test]
+    fn read_all_or_eof_handles_short_reads_and_interrupts() {
+        struct ShortReader {
+            data: Vec<u8>,
+            pos: usize,
+            calls: usize,
+            fail_at: Option<usize>,
+        }
+        impl Read for ShortReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.calls == 2 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "EINTR"));
+                }
+                if self.fail_at == Some(self.calls) {
+                    return Err(std::io::Error::other("disk error"));
+                }
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = 1.min(buf.len()).min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let mut r = ShortReader { data: vec![0xff, 0xd8, 0xff, 0x00, 0xab], pos: 0, calls: 0, fail_at: None };
+        let mut dst = [0u8; 4];
+        assert_eq!(read_all_or_eof(&mut r, &mut dst).unwrap(), 4);
+        assert_eq!(dst, [0xff, 0xd8, 0xff, 0x00]);
+        let mut tail = [0u8; 4];
+        assert_eq!(read_all_or_eof(&mut r, &mut tail).unwrap(), 1);
+        assert_eq!(tail[0], 0xab);
+
+        let mut err_r = ShortReader { data: vec![1, 2, 3, 4], pos: 0, calls: 0, fail_at: Some(3) };
+        let mut buf = [0u8; 4];
+        assert!(read_all_or_eof(&mut err_r, &mut buf).is_err());
+    }
+
+    /// Referencing a quantization-table slot that was never defined by a DQT marker is rejected
+    /// with an error on both single-scan and multi-scan streams (eager and lazy).
+    #[test]
+    fn undefined_dqt_slot_is_rejected() {
+        let seg = |out: &mut Vec<u8>, marker: u8, payload: &[u8]| {
+            out.push(0xff);
+            out.push(marker);
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+        };
+        let build = |single_scan: bool| {
+            let mut out = vec![0xff, 0xd8];
+            // Define only slot 0; leave slot 1 undefined.
+            let mut dqt0 = vec![0u8];
+            dqt0.resize(65, 1);
+            seg(&mut out, 0xdb, &dqt0);
+            if single_scan {
+                // 8x8 grayscale referencing undefined slot 1.
+                seg(&mut out, 0xc0, &[8, 0, 8, 0, 8, 1, 1, 0x11, 1]);
+            } else {
+                // 8x8 3-component: Y uses defined slot 0, Cb/Cr reference undefined slot 1.
+                seg(&mut out, 0xc0, &[8, 0, 8, 0, 8, 3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1]);
+            }
+            let mut dht_dc = vec![0x00u8; 18];
+            dht_dc[1] = 1;
+            seg(&mut out, 0xc4, &dht_dc);
+            let mut dht_ac = vec![0x00u8; 18];
+            dht_ac[0] = 0x10;
+            dht_ac[1] = 1;
+            seg(&mut out, 0xc4, &dht_ac);
+            if single_scan {
+                seg(&mut out, 0xda, &[1, 1, 0x00, 0, 63, 0]);
+                out.push(0x00);
+            } else {
+                for comp_id in 1u8..=3 {
+                    seg(&mut out, 0xda, &[1, comp_id, 0x00, 0, 63, 0]);
+                    out.push(0x00);
+                }
+            }
+            out.extend_from_slice(&[0xff, 0xd9]);
+            out
+        };
+
+        for single_scan in [true, false] {
+            let bytes = build(single_scan);
+            let src = JpegSource::Bytes(Arc::new(bytes.clone()));
+            let hdr = JpegHeader::parse(&src, Color::Auto).unwrap();
+            let mut state = LazyJpegState::new(src, hdr);
+            assert!(state.read_window(1, 0, 0, 8, 8, &[1]).is_err(), "lazy single_scan={single_scan} must reject undefined DQT");
+            assert!(decode(&bytes, Color::Auto).is_err(), "eager single_scan={single_scan} must reject undefined DQT");
+        }
+    }
+
+    /// Builds a minimal grayscale progressive JPEG (`w x h`, multiples of 8) with unit quantizers,
+    /// the given block DC values in raster order, and an optional all-zero AC scan `(ss, se, al)`.
+    fn build_prog_gray_jpeg(w: usize, h: usize, dcs: &[i32], ac_scan: Option<(u8, u8, u8)>) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8];
+        let seg = |out: &mut Vec<u8>, marker: u8, payload: &[u8]| {
+            out.push(0xff);
+            out.push(marker);
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+        };
+        let mut dqt = vec![0u8];
+        dqt.resize(65, 1);
+        seg(&mut out, 0xdb, &dqt);
+        seg(&mut out, 0xc2, &[8, (h >> 8) as u8, h as u8, (w >> 8) as u8, w as u8, 1, 1, 0x11, 0]);
+        // DC Huffman table: 13 symbols (0..=12) with 4-bit codes.
+        let mut dht_dc = vec![0x00u8; 17];
+        dht_dc[4] = 13;
+        dht_dc.extend(0u8..13);
+        seg(&mut out, 0xc4, &dht_dc);
+        // DC scan: Ss=0, Se=0, Ah=0, Al=0.
+        seg(&mut out, 0xda, &[1, 1, 0x00, 0, 0, 0]);
+        let write_bits = |bits: &[(u32, u8)]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            let (mut acc, mut nbits) = (0u8, 0u8);
+            for &(val, len) in bits {
+                for i in (0..len).rev() {
+                    acc = (acc << 1) | (((val >> i) & 1) as u8);
+                    nbits += 1;
+                    if nbits == 8 {
+                        buf.push(acc);
+                        if acc == 0xff {
+                            buf.push(0x00);
+                        }
+                        acc = 0;
+                        nbits = 0;
+                    }
+                }
+            }
+            if nbits > 0 {
+                let pad = 8 - nbits;
+                acc = (acc << pad) | ((1u8 << pad) - 1);
+                buf.push(acc);
+                if acc == 0xff {
+                    buf.push(0x00);
+                }
+            }
+            buf
+        };
+        let mut dc_bits = Vec::new();
+        let mut pred = 0i32;
+        for &dc in dcs {
+            let diff = dc - pred;
+            pred = dc;
+            let s = if diff == 0 { 0u8 } else { (32 - diff.unsigned_abs().leading_zeros()) as u8 };
+            dc_bits.push((s as u32, 4));
+            if s > 0 {
+                let v = if diff > 0 { diff as u32 } else { (diff + (1 << s) - 1) as u32 };
+                dc_bits.push((v, s));
+            }
+        }
+        out.extend_from_slice(&write_bits(&dc_bits));
+        if let Some((ss, se, al)) = ac_scan {
+            // AC Huffman table: single 1-bit code 0 -> 0x00 (EOB).
+            let mut dht_ac = vec![0x00u8; 18];
+            dht_ac[0] = 0x10;
+            dht_ac[1] = 1;
+            seg(&mut out, 0xc4, &dht_ac);
+            seg(&mut out, 0xda, &[1, 1, 0x00, ss, se, al]);
+            let ac_bits: Vec<(u32, u8)> = vec![(0, 1); dcs.len()];
+            out.extend_from_slice(&write_bits(&ac_bits));
+        }
+        out.extend_from_slice(&[0xff, 0xd9]);
+        out
+    }
+
+    /// Progressive JPEGs that omit or leave unrefined low-frequency AC coefficients apply
+    /// libjpeg-turbo 3.2.1's interblock smoothing (`src/jdcoefct.c` `decompress_smooth_data`),
+    /// matching live GDAL 3.13.3 bit-for-bit across full resolution, overviews and random windows,
+    /// while full-precision progressive streams keep the direct IDCT path.
+    #[test]
+    fn progressive_block_smoothing_matches_gdal_313() {
+        let dcs = [-640, -320, 0, 320, 640];
+
+        // 1. Omitted AC[1], AC[2..=63]=0 at Al=0 (change_dc = false).
+        //    Reference row 0 from live GDAL 3.13.3 (libjpeg-turbo 3.2.1):
+        let expected_omit_ac1: [u8; 40] = [
+            40, 41, 44, 46, 50, 52, 55, 56, 71, 73, 78, 85, 91, 98, 103, 105, 112, 115, 119, 125, 131, 137, 141, 144, 151, 153, 158, 165,
+            171, 178, 183, 185, 200, 201, 204, 206, 210, 212, 215, 216,
+        ];
+        let jpg_omit = build_prog_gray_jpeg(40, 8, &dcs, Some((2, 63, 0)));
+        let eager = decode_file(&jpg_omit).unwrap();
+        assert_eq!(&eager.data[..40], &expected_omit_ac1);
+        let src = JpegSource::Bytes(Arc::new(jpg_omit));
+        let hdr = JpegHeader::parse(&src, Color::Auto).unwrap();
+        let mut state = LazyJpegState::new(src, hdr);
+        assert_eq!(state.read_window(1, 0, 0, 40, 1, &[1]).unwrap(), expected_omit_ac1);
+        assert_eq!(state.read_window(1, 16, 4, 8, 1, &[1]).unwrap(), expected_omit_ac1[16..24]);
+
+        // 2. DC-only progressive stream (all AC bands omitted -> change_dc = true).
+        let expected_dc_only: [u8; 40] = [
+            40, 41, 42, 43, 45, 50, 55, 59, 64, 68, 75, 81, 87, 93, 100, 105, 110, 114, 120, 126, 130, 136, 142, 146, 151, 156, 163, 169,
+            175, 181, 188, 192, 197, 201, 206, 211, 213, 214, 215, 216,
+        ];
+        let jpg_dc = build_prog_gray_jpeg(40, 8, &dcs, None);
+        assert_eq!(&decode_file(&jpg_dc).unwrap().data[..40], &expected_dc_only);
+
+        // 3. Full precision AC[1..=63]=0 at Al=0: no smoothing (direct IDCT path -> flat 128).
+        let jpg_full = build_prog_gray_jpeg(40, 8, &dcs, Some((1, 63, 0)));
+        let src_full = JpegSource::Bytes(Arc::new(jpg_full.clone()));
+        let hdr_full = JpegHeader::parse(&src_full, Color::Auto).unwrap();
+        let (reader_full, _) = JpegStreamReader::open(&src_full, &hdr_full, None, 1).unwrap();
+        assert!(reader_full.smooth.is_none(), "full-precision progressive stream must keep direct IDCT path");
+        assert_eq!(&decode_file(&jpg_full).unwrap().data[16..24], &[128; 8]);
+
+        // 4. Unrefined AC[1..=63]=0 at Al=4: prediction clamped to (1 << 4) - 1 = 15.
+        let jpg_al4 = build_prog_gray_jpeg(40, 8, &dcs, Some((1, 63, 4)));
+        assert_eq!(&decode_file(&jpg_al4).unwrap().data[16..24], &[125, 126, 127, 127, 129, 129, 130, 131]);
+
+        // 5. 2D 48x48 (6x6 blocks) exercising vertical 5-block-row neighbors and backward seeks.
+        let dcs_2d: Vec<i32> = (0..6).flat_map(|by| (0..6).map(move |bx| (bx - 2) * 180 + (by - 2) * 120)).collect();
+        let jpg_2d_dc = build_prog_gray_jpeg(48, 48, &dcs_2d, None);
+        let src_2d = JpegSource::Bytes(Arc::new(jpg_2d_dc));
+        let hdr_2d = JpegHeader::parse(&src_2d, Color::Auto).unwrap();
+        let mut state_2d = LazyJpegState::new(src_2d, hdr_2d);
+        // Jump straight to block row 2, then seek backward and re-read to test SmoothState::reset.
+        let mid_bottom = state_2d.read_window(1, 16, 23, 8, 1, &[1]).unwrap();
+        let mid_top = state_2d.read_window(1, 16, 16, 8, 1, &[1]).unwrap();
+        let mid_center = state_2d.read_window(1, 16, 20, 8, 1, &[1]).unwrap();
+        assert_eq!(mid_top, [111, 113, 116, 119, 122, 125, 129, 131]);
+        assert_eq!(mid_center, [118, 121, 124, 128, 130, 134, 137, 140]);
+        assert_eq!(mid_bottom, [125, 127, 131, 134, 137, 140, 143, 145]);
+
+        // 6. 256x256 overview scale 1/2 (128x128) matches live GDAL 3.13.3 for both omit-AC[1] and DC-only.
+        let dcs_256: Vec<i32> = (0..32).flat_map(|by| (0..32).map(move |bx| (bx - 16) * 40 + (by - 16) * 20)).collect();
+        for (ac_scan, exp_top, exp_mid) in [
+            (Some((2, 63, 0)), [7u8, 8, 8, 9, 11, 12, 14, 15], [126u8, 127, 129, 130, 131, 132, 134, 135]),
+            (None, [7, 7, 8, 9, 10, 11, 13, 14], [125, 126, 128, 129, 130, 131, 133, 134]),
+        ] {
+            let jpg = build_prog_gray_jpeg(256, 256, &dcs_256, ac_scan);
+            let src = JpegSource::Bytes(Arc::new(jpg));
+            let hdr = JpegHeader::parse(&src, Color::Auto).unwrap();
+            let mut state = LazyJpegState::new(src, hdr);
+            assert_eq!(state.read_window(2, 0, 0, 8, 1, &[1]).unwrap(), exp_top);
+            assert_eq!(state.read_window(2, 64, 64, 8, 1, &[1]).unwrap(), exp_mid);
+        }
+    }
+
+    /// On the single-scan sequential fast path (first SOS names every frame component),
+    /// `JpegHeader::index_scans` stops at the first SOS in O(1) without scanning trailing SOS
+    /// markers, while eager `decode_frame` scans the full stream and enforces `MAX_SCANS`.
+    #[test]
+    fn single_scan_fast_path_skips_trailing_sos_while_eager_enforces_max_scans() {
+        let mut bytes = vec![0xff, 0xd8];
+        let seg = |out: &mut Vec<u8>, marker: u8, payload: &[u8]| {
+            out.push(0xff);
+            out.push(marker);
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+        };
+        let mut dqt = vec![0u8];
+        dqt.resize(65, 1);
+        seg(&mut bytes, 0xdb, &dqt);
+        // 8x8 1-component baseline frame; first SOS covers all frame components.
+        seg(&mut bytes, 0xc0, &[8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+        let mut dht_dc = vec![0x00u8; 18];
+        dht_dc[1] = 1;
+        seg(&mut bytes, 0xc4, &dht_dc);
+        let mut dht_ac = vec![0x00u8; 18];
+        dht_ac[0] = 0x10;
+        dht_ac[1] = 1;
+        seg(&mut bytes, 0xc4, &dht_ac);
+        for _ in 0..=MAX_SCANS {
+            seg(&mut bytes, 0xda, &[1, 1, 0x00, 0, 63, 0]);
+            bytes.push(0x00);
+        }
+        bytes.extend_from_slice(&[0xff, 0xd9]);
+
+        let src = JpegSource::Bytes(Arc::new(bytes.clone()));
+        let hdr = JpegHeader::parse(&src, Color::Auto).unwrap();
+        let mut handle = src.open().unwrap();
+        let (scans, _) = hdr.index_scans(&mut handle).unwrap();
+        assert_eq!(scans.len(), 1, "single-scan fast path returns only the first SOS");
+        let mut state = LazyJpegState::new(src, hdr);
+        assert_eq!(state.read_window(1, 0, 0, 8, 8, &[1]).unwrap(), vec![128u8; 64]);
+
+        let err = decode(&bytes, Color::Auto).unwrap_err();
+        assert!(is_resource_refusal(&err), "eager decode_frame must enforce MAX_SCANS, got {err}");
     }
 }
 
