@@ -252,12 +252,17 @@ fn horizontal(s: &SpatialRef, wkt: &str, anchors: Anchors) -> Result<Value> {
     };
     let mut written = vec!["towgs84"];
     let datum = datum(base, &p, &def, anchors.geodetic)?;
-    let iau = match (code, s.authority()) {
+    // An ESRI code only when the CRS is given by its code or declares it (WKT1_ESRI declares none,
+    // and PROJ writes none for it); IAU_2015 carries its versioned identifier.
+    let authority_id = match (code, s.authority()) {
         (None, Some(("IAU_2015", n))) => Some(json!({"authority": "IAU", "code": n, "version": 2015})),
+        (None, Some(("ESRI", n))) if s.proj4.is_none() && crate::declared_esri(wkt) == Some(n) => {
+            Some(json!({"authority": "ESRI", "code": n}))
+        }
         _ => None,
     };
     let with_code = |mut o: Value| {
-        let mut o = match &iau {
+        let mut o = match &authority_id {
             Some(id) => {
                 o["id"] = id.clone();
                 o

@@ -2106,6 +2106,10 @@ pub(crate) fn declared_epsg(wkt: &str) -> Option<u32> {
     declared_code(wkt, "EPSG")
 }
 
+pub(crate) fn declared_esri(wkt: &str) -> Option<u32> {
+    declared_code(wkt, "ESRI")
+}
+
 /// The kind of CRS a root keyword is: the kind PROJ creates an identifier's code for
 /// (`createGeodeticCRS` for a geographic or geocentric CRS, …).
 #[derive(Clone, Copy, PartialEq)]
