@@ -380,6 +380,336 @@ def test_clip_takes_any_geometry_input(files, tmp_path, monkeypatch):
         da.terrio.clip(frame, crs=da.terrio.crs)
 
 
+def test_clip_from_disk_handles_2d_band_subsets_cf_scaling_and_encoding_copy(tmp_path):
+    # Write a 3-band GeoTIFF with distinct band values, nodata, and CF scale/offset.
+    tif = tmp_path / "multi_scaled.tif"
+    data = np.stack(
+        [
+            np.arange(1, 17, dtype=np.int16).reshape(4, 4),
+            (np.arange(1, 17, dtype=np.int16) * 10).reshape(4, 4),
+            (np.arange(1, 17, dtype=np.int16) * 100).reshape(4, 4),
+        ]
+    )
+    data[:, 0, 0] = -9999
+    with terrio.rio.open(
+        str(tif),
+        "w",
+        driver="GTiff",
+        height=4,
+        width=4,
+        count=3,
+        dtype="int16",
+        crs="EPSG:32610",
+        transform=Affine(10.0, 0.0, 500000.0, 0.0, -10.0, 4100000.0),
+        nodata=-9999,
+    ) as dst:
+        dst.write(data)
+        dst.scales = (0.5, 0.5, 0.5)
+        dst.offsets = (100.0, 100.0, 100.0)
+
+    box = (500000.0, 4099970.0, 500030.0, 4100000.0)
+
+    # 1. Standard 3-band clip copies encoding instead of aliasing the source dict.
+    da = txr.open_rasterio(str(tif))
+    clipped = da.terrio.clip(box, from_disk=True)
+    xr.testing.assert_identical(clipped, da.terrio.clip(box, from_disk=False))
+    assert clipped.encoding is not da.encoding
+    clipped.encoding["sentinel"] = 1
+    assert "sentinel" not in da.encoding
+
+    # 2. Band subset on an array with _source attached reads only the requested bands in order.
+    subset = da.sel(band=[3, 1])
+    subset.terrio._source = da.terrio._source
+    assert subset.terrio._disk_band_indexes() == [3, 1]
+    xr.testing.assert_identical(
+        subset.terrio.clip(box, from_disk=True),
+        subset.terrio.clip(box, from_disk=False),
+    )
+
+    # 2b. Relabeling mutable band coords without rearranging pixels must not reorder disk bands.
+    relabeled = txr.open_rasterio(str(tif))
+    relabeled.coords["band"] = [3, 2, 1]
+    assert relabeled.terrio._disk_band_indexes() == [1, 2, 3]
+    xr.testing.assert_identical(
+        relabeled.terrio.clip(box, from_disk=True),
+        relabeled.terrio.clip(box, from_disk=False),
+    )
+    relabeled_subset = relabeled.sel(band=[3, 1])
+    relabeled_subset.terrio._source = relabeled.terrio._source
+    assert relabeled_subset.terrio._disk_band_indexes() == [1, 3]
+    xr.testing.assert_identical(
+        relabeled_subset.terrio.clip(box, from_disk=True),
+        relabeled_subset.terrio.clip(box, from_disk=False),
+    )
+    loaded_relabeled = txr.open_rasterio(str(tif)).load()
+    loaded_relabeled.coords["band"] = [3, 2, 1]
+    loaded_relabeled.terrio._source = da.terrio._source
+    assert loaded_relabeled.terrio._disk_band_indexes() is None
+    xr.testing.assert_identical(
+        loaded_relabeled.terrio.clip(box, from_disk=True),
+        loaded_relabeled.terrio.clip(box, from_disk=False),
+    )
+
+    # 3. 2-D array (band_as_variable=True and scalar band coordinate) clips cleanly from disk.
+    two_d = da.sel(band=2)
+    two_d.terrio._source = da.terrio._source
+    assert two_d.terrio._disk_band_indexes() == 2
+    xr.testing.assert_identical(
+        two_d.terrio.clip(box, from_disk=True),
+        two_d.terrio.clip(box, from_disk=False),
+    )
+    ds_vars = txr.open_rasterio(str(tif), band_as_variable=True)
+    xr.testing.assert_identical(
+        ds_vars["band_2"].terrio.clip(box, from_disk=True),
+        ds_vars["band_2"].terrio.clip(box, from_disk=False),
+    )
+
+    # 4. CF-scaled array (mask_and_scale=True) clips from disk and preserves scaled values
+    # and NaN nodata across 3-D, band subsets, and 2-D slices.
+    scaled = txr.open_rasterio(str(tif), mask_and_scale=True)
+    scaled_disk = scaled.terrio.clip(box, from_disk=True)
+    scaled_mem = scaled.terrio.clip(box, from_disk=False)
+    xr.testing.assert_identical(scaled_disk, scaled_mem)
+    assert np.isnan(scaled_disk.values[0, 0, 0])
+    assert scaled_disk.values[0, 0, 1] == pytest.approx(2 * 0.5 + 100.0)
+    assert scaled_disk.dtype == scaled.dtype
+
+    # 4b. Non-pixel-aligned polygon on a per-band scaled raster uses disk windowing directly
+    # (without falling back to in-memory) and applies per-band scales/offsets.
+    per_band_tif = tmp_path / "per_band_scaled.tif"
+    with terrio.rio.open(
+        str(per_band_tif),
+        "w",
+        driver="GTiff",
+        height=4,
+        width=4,
+        count=3,
+        dtype="int16",
+        crs="EPSG:32610",
+        transform=Affine(10.0, 0.0, 500000.0, 0.0, -10.0, 4100000.0),
+        nodata=-9999,
+    ) as dst:
+        dst.write(data)
+        dst.scales = (0.5, 0.25, 2.0)
+        dst.offsets = (100.0, 200.0, -50.0)
+    per_band = txr.open_rasterio(str(per_band_tif), mask_and_scale=True)
+    poly_geom = [
+        {
+            "type": "Polygon",
+            "coordinates": [
+                [
+                    (500002.0, 4099980.0),
+                    (500020.0, 4099962.0),
+                    (500038.0, 4099980.0),
+                    (500020.0, 4099998.0),
+                    (500002.0, 4099980.0),
+                ]
+            ],
+        }
+    ]
+    direct_disk = per_band.terrio._clip_from_disk(
+        poly_geom, all_touched=False, drop=True, invert=False
+    )
+    assert direct_disk is not None
+    assert direct_disk.shape == (3, 4, 4)
+    assert direct_disk.dtype == per_band.dtype
+    assert np.isnan(direct_disk.values[0, 0, 0])
+    assert direct_disk.values[0, 1, 1] == pytest.approx(data[0, 1, 1] * 0.5 + 100.0)
+    assert direct_disk.values[1, 1, 1] == pytest.approx(data[1, 1, 1] * 0.25 + 200.0)
+    assert direct_disk.values[2, 1, 1] == pytest.approx(data[2, 1, 1] * 2.0 - 50.0)
+
+    scaled_subset = per_band.sel(band=[3, 1])
+    scaled_subset.terrio._source = per_band.terrio._source
+    assert (
+        scaled_subset.terrio._clip_from_disk(poly_geom, all_touched=False, drop=True, invert=False)
+        is not None
+    )
+    xr.testing.assert_identical(
+        scaled_subset.terrio.clip(box, from_disk=True),
+        scaled_subset.terrio.clip(box, from_disk=False),
+    )
+
+    scaled_2d = per_band.sel(band=2)
+    scaled_2d.terrio._source = per_band.terrio._source
+    assert (
+        scaled_2d.terrio._clip_from_disk(poly_geom, all_touched=False, drop=True, invert=False)
+        is not None
+    )
+    xr.testing.assert_identical(
+        scaled_2d.terrio.clip(box, from_disk=True),
+        scaled_2d.terrio.clip(box, from_disk=False),
+    )
+
+    # 4c. Manual CF encoding added to a non-mask_and_scale array falls back to in-memory.
+    manual_enc = txr.open_rasterio(str(tif))
+    manual_enc.encoding["scale_factor"] = 0.5
+    assert (
+        manual_enc.terrio._clip_from_disk(poly_geom, all_touched=False, drop=True, invert=False)
+        is None
+    )
+
+    # 5. Alpha-masked source falls back to in-memory clipping even when "dtype" is absent
+    # from encoding.
+    rgba_tif = tmp_path / "rgba.tif"
+    rgba = np.full((4, 4, 4), 200, dtype=np.uint8)
+    rgba[3, :, :] = 255
+    rgba[3, 0, 0] = 0
+    with terrio.rio.open(
+        str(rgba_tif),
+        "w",
+        driver="GTiff",
+        height=4,
+        width=4,
+        count=4,
+        dtype="uint8",
+        crs="EPSG:32610",
+        transform=Affine(10.0, 0.0, 500000.0, 0.0, -10.0, 4100000.0),
+        photometric="rgb",
+    ) as dst:
+        dst.write(rgba)
+        dst.colorinterp = (
+            terrio.rio.enums.ColorInterp.red,
+            terrio.rio.enums.ColorInterp.green,
+            terrio.rio.enums.ColorInterp.blue,
+            terrio.rio.enums.ColorInterp.alpha,
+        )
+    alpha_da = txr.open_rasterio(str(rgba_tif), masked=True)
+    alpha_da.encoding.pop("dtype", None)
+    alpha_disk = alpha_da.terrio.clip(box, from_disk=True)
+    alpha_mem = alpha_da.terrio.clip(box, from_disk=False)
+    xr.testing.assert_identical(alpha_disk, alpha_mem)
+    assert np.isnan(alpha_disk.values[0, 0, 0])
+
+
+def test_clip_chunked_avoids_full_raster_mask(tmp_path, monkeypatch):
+    pytest.importorskip("dask")
+    from terrio.rio import features as rio_features
+    from terrio.rio import mask as rio_mask
+    from terrio.xarray.exceptions import NoDataInBounds
+
+    tif = tmp_path / "chunked_clip.tif"
+    height, width = 64, 64
+    arr = np.arange(2 * height * width, dtype=np.int16).reshape(2, height, width)
+    arr[:, 10, 10] = -9999
+    with terrio.rio.open(
+        str(tif),
+        "w",
+        driver="GTiff",
+        height=height,
+        width=width,
+        count=2,
+        dtype="int16",
+        crs="EPSG:32610",
+        transform=Affine(10.0, 0.0, 500000.0, 0.0, -10.0, 4100000.0),
+        nodata=-9999,
+    ) as dst:
+        dst.write(arr)
+        dst.scales = (0.5, 0.25)
+        dst.offsets = (10.0, -5.0)
+
+    # 4x4 pixel window in the middle of the 64x64 raster.
+    small_box = (500100.0, 4099860.0, 500140.0, 4099900.0)
+    outside_box = (510000.0, 4110000.0, 510040.0, 4110040.0)
+
+    mask_shapes: list[tuple[int, int]] = []
+    real_geometry_mask = rio_features.geometry_mask
+
+    def spy_geometry_mask(*args, **kwargs):
+        out_shape = kwargs["out_shape"] if "out_shape" in kwargs else args[1]
+        mask_shapes.append(tuple(out_shape))
+        return real_geometry_mask(*args, **kwargs)
+
+    monkeypatch.setattr(rio_features, "geometry_mask", spy_geometry_mask)
+    monkeypatch.setattr(rio_mask, "geometry_mask", spy_geometry_mask)
+
+    da = txr.open_rasterio(str(tif), chunks={"y": 16, "x": 16}, mask_and_scale=True)
+    assert da.terrio._disk_band_indexes() == [1, 2]
+
+    # 1. Direct chunked from_disk=True clip uses windowed disk read and windowed mask.
+    mask_shapes.clear()
+    clipped_disk = da.terrio.clip(small_box, from_disk=True, drop=True)
+    assert mask_shapes == [(4, 4)]
+
+    # 2. Chunked clip_xarray fallback (from_disk=False) stays lazy and uses a bounded window mask.
+    mask_shapes.clear()
+    clipped_dask = da.terrio.clip(small_box, from_disk=False, drop=True)
+    assert clipped_dask.chunks is not None
+    assert len(mask_shapes) == 1
+    assert mask_shapes[0][0] <= 6 and mask_shapes[0][1] <= 6
+    xr.testing.assert_identical(clipped_disk, clipped_dask.compute())
+
+    # 3. Derived dask array (band subset with _source) falls back to clip_xarray without full mask.
+    subset = da.sel(band=[2, 1])
+    subset.terrio._source = da.terrio._source
+    assert subset.terrio._disk_band_indexes() is None
+    mask_shapes.clear()
+    clipped_sub = subset.terrio.clip(small_box, from_disk=True, drop=True)
+    assert clipped_sub.chunks is not None
+    assert len(mask_shapes) == 1
+    assert mask_shapes[0][0] <= 6 and mask_shapes[0][1] <= 6
+    xr.testing.assert_identical(
+        clipped_sub.compute(),
+        txr.open_rasterio(str(tif), mask_and_scale=True).sel(band=[2, 1]).terrio.clip(small_box),
+    )
+
+    # 4. Non-overlapping drop=True clip on clip_xarray raises NoDataInBounds with zero mask allocs.
+    mask_shapes.clear()
+    with pytest.raises(NoDataInBounds):
+        da.terrio.clip(outside_box, from_disk=False, drop=True)
+    assert mask_shapes == []
+
+    # 5. Six-element 3-D GeoJSON bbox extracts 2-D bounds and preserves windowed pre-cropping.
+    poly_coords = [
+        [
+            [500100.0, 4099860.0],
+            [500140.0, 4099860.0],
+            [500140.0, 4099900.0],
+            [500100.0, 4099900.0],
+            [500100.0, 4099860.0],
+        ]
+    ]
+    poly_3d_bbox = {
+        "type": "Polygon",
+        "bbox": [500100.0, 4099860.0, -50.0, 500140.0, 4099900.0, 120.0],
+        "coordinates": poly_coords,
+    }
+    mask_shapes.clear()
+    clipped_3d_bbox = da.terrio.clip(poly_3d_bbox, from_disk=False, drop=True)
+    assert len(mask_shapes) == 1
+    assert mask_shapes[0][0] <= 6 and mask_shapes[0][1] <= 6
+    xr.testing.assert_identical(clipped_disk, clipped_3d_bbox.compute())
+
+    # 6. FeatureCollection containing a null geometry alongside a valid polygon still clips.
+    fc_with_null = {
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "geometry": None, "properties": {}},
+            {
+                "type": "Feature",
+                "geometry": {"type": "Polygon", "coordinates": poly_coords},
+                "properties": {},
+            },
+        ],
+    }
+    mask_shapes.clear()
+    clipped_fc_null = da.terrio.clip(fc_with_null, from_disk=False, drop=True)
+    assert len(mask_shapes) == 1
+    assert mask_shapes[0][0] <= 6 and mask_shapes[0][1] <= 6
+    xr.testing.assert_identical(clipped_disk, clipped_fc_null.compute())
+
+    # 7. Stale GeoJSON bbox narrower than coordinates must not discard covered pixels.
+    poly_stale_bbox = {
+        "type": "Polygon",
+        "bbox": [500100.0, 4099860.0, 500110.0, 4099870.0],
+        "coordinates": poly_coords,
+    }
+    mask_shapes.clear()
+    clipped_stale_bbox = da.terrio.clip(poly_stale_bbox, from_disk=False, drop=True)
+    assert len(mask_shapes) == 1
+    assert mask_shapes[0][0] <= 6 and mask_shapes[0][1] <= 6
+    xr.testing.assert_identical(clipped_disk, clipped_stale_bbox.compute())
+
+
 def test_clip_reproject_pad(files):
     da = txr.open_rasterio(files["dem"], masked=True)
     acc = da.terrio
