@@ -464,13 +464,89 @@ def test_clip_from_disk_handles_2d_band_subsets_cf_scaling_and_encoding_copy(tmp
         ds_vars["band_2"].terrio.clip(box, from_disk=False),
     )
 
-    # 4. CF-scaled array (mask_and_scale=True) preserves scaled values and NaN nodata.
+    # 4. CF-scaled array (mask_and_scale=True) clips from disk and preserves scaled values
+    # and NaN nodata across 3-D, band subsets, and 2-D slices.
     scaled = txr.open_rasterio(str(tif), mask_and_scale=True)
     scaled_disk = scaled.terrio.clip(box, from_disk=True)
     scaled_mem = scaled.terrio.clip(box, from_disk=False)
     xr.testing.assert_identical(scaled_disk, scaled_mem)
     assert np.isnan(scaled_disk.values[0, 0, 0])
     assert scaled_disk.values[0, 0, 1] == pytest.approx(2 * 0.5 + 100.0)
+    assert scaled_disk.dtype == scaled.dtype
+
+    # 4b. Non-pixel-aligned polygon on a per-band scaled raster uses disk windowing directly
+    # (without falling back to in-memory) and applies per-band scales/offsets.
+    per_band_tif = tmp_path / "per_band_scaled.tif"
+    with terrio.rio.open(
+        str(per_band_tif),
+        "w",
+        driver="GTiff",
+        height=4,
+        width=4,
+        count=3,
+        dtype="int16",
+        crs="EPSG:32610",
+        transform=Affine(10.0, 0.0, 500000.0, 0.0, -10.0, 4100000.0),
+        nodata=-9999,
+    ) as dst:
+        dst.write(data)
+        dst.scales = (0.5, 0.25, 2.0)
+        dst.offsets = (100.0, 200.0, -50.0)
+    per_band = txr.open_rasterio(str(per_band_tif), mask_and_scale=True)
+    poly_geom = [
+        {
+            "type": "Polygon",
+            "coordinates": [
+                [
+                    (500002.0, 4099980.0),
+                    (500020.0, 4099962.0),
+                    (500038.0, 4099980.0),
+                    (500020.0, 4099998.0),
+                    (500002.0, 4099980.0),
+                ]
+            ],
+        }
+    ]
+    direct_disk = per_band.terrio._clip_from_disk(
+        poly_geom, all_touched=False, drop=True, invert=False
+    )
+    assert direct_disk is not None
+    assert direct_disk.shape == (3, 4, 4)
+    assert direct_disk.dtype == per_band.dtype
+    assert np.isnan(direct_disk.values[0, 0, 0])
+    assert direct_disk.values[0, 1, 1] == pytest.approx(data[0, 1, 1] * 0.5 + 100.0)
+    assert direct_disk.values[1, 1, 1] == pytest.approx(data[1, 1, 1] * 0.25 + 200.0)
+    assert direct_disk.values[2, 1, 1] == pytest.approx(data[2, 1, 1] * 2.0 - 50.0)
+
+    scaled_subset = per_band.sel(band=[3, 1])
+    scaled_subset.terrio._source = per_band.terrio._source
+    assert (
+        scaled_subset.terrio._clip_from_disk(poly_geom, all_touched=False, drop=True, invert=False)
+        is not None
+    )
+    xr.testing.assert_identical(
+        scaled_subset.terrio.clip(box, from_disk=True),
+        scaled_subset.terrio.clip(box, from_disk=False),
+    )
+
+    scaled_2d = per_band.sel(band=2)
+    scaled_2d.terrio._source = per_band.terrio._source
+    assert (
+        scaled_2d.terrio._clip_from_disk(poly_geom, all_touched=False, drop=True, invert=False)
+        is not None
+    )
+    xr.testing.assert_identical(
+        scaled_2d.terrio.clip(box, from_disk=True),
+        scaled_2d.terrio.clip(box, from_disk=False),
+    )
+
+    # 4c. Manual CF encoding added to a non-mask_and_scale array falls back to in-memory.
+    manual_enc = txr.open_rasterio(str(tif))
+    manual_enc.encoding["scale_factor"] = 0.5
+    assert (
+        manual_enc.terrio._clip_from_disk(poly_geom, all_touched=False, drop=True, invert=False)
+        is None
+    )
 
     # 5. Alpha-masked source falls back to in-memory clipping even when "dtype" is absent
     # from encoding.
