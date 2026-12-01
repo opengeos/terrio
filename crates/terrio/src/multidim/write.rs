@@ -116,9 +116,12 @@ pub(super) fn validate(dataset: &Dataset) -> Result<()> {
             return Err(bad("group paths must be unique absolute names without empty, . or .. components"));
         }
         for a in &g.arrays {
-            if let Some(fill_type) = a.attribute_type("_FillValue") {
-                validate_fill_type(a.info.data_type, fill_type)?;
+            if a.info.chunks.as_ref().is_some_and(|c| c.len() != a.info.dimensions.len() || c.contains(&0)) {
+                return Err(bad(format!("array '{}' chunks must give one positive size per dimension", a.info.path)));
             }
+            // An imported `_FillValue` may be stored with another type than its variable, which
+            // netCDF-C permits. Exports write it in the array's type, so only its value must be
+            // representable there. Declared schemas still require matching types.
             if let Some(fill) = a.info.attributes.get("_FillValue")
                 && !valid_fill(fill, a.info.data_type)
             {

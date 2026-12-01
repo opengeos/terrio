@@ -509,7 +509,10 @@ fn write_attributes(target: Target<'_>, attributes: &[Attr]) -> Result<()> {
             continue;
         }
         let Values::Bytes(bytes) = &attr.values else {
-            continue;
+            return Err(Error::Unsupported(format!(
+                "attribute '{}' holds references, which incremental netCDF writes do not support",
+                attr.name
+            )));
         };
         let shape: Vec<_> = attr.shape.as_deref().unwrap_or_default().iter().map(|&n| n as usize).collect();
         if shape.is_empty() {

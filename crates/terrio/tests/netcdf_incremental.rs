@@ -252,16 +252,18 @@ fn fill_attribute_type_must_match_the_array_before_creating_output() {
     let mut array = declared("/v", DataType::U8, vec![], vec![], json!({"_FillValue":255}));
     assert!(array.set_attribute_type("_FillValue", DataType::I64).is_err());
     array.set_attribute_type("_FillValue", DataType::U8).unwrap();
+    // A recorded fill type that differs from the array type, as netCDF-C files may store, is
+    // written in the array type when the value is representable there.
     array.info.data_type = DataType::U16;
     let mut root = Group::new("/");
     root.arrays.push(array);
     let dataset = Dataset { driver: "Memory".into(), root };
     let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("invalid.nc");
-    assert!(NetcdfWriter::create(&path, &dataset).is_err());
-    assert!(dataset.write(path.to_str().unwrap()).is_err());
-    assert!(dataset.to_netcdf_bytes().is_err());
-    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    let path = temp.path().join("cast.nc");
+    NetcdfWriter::create(&path, &dataset).unwrap().close().unwrap();
+    let written = multidim::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(written.array("v").unwrap().attribute_type("_FillValue"), Some(DataType::U16));
+    assert_eq!(written.array("v").unwrap().info.attributes["_FillValue"], json!(255));
     for kind in ["Int64", "UInt16"] {
         let schema =
             json!({"arrays":[{"name":"v","data_type":"Byte","attributes":{"_FillValue":255},"attribute_types":{"_FillValue":kind}}]});
@@ -273,26 +275,43 @@ fn fill_attribute_type_must_match_the_array_before_creating_output() {
 
 #[cfg(feature = "zarr")]
 #[test]
-fn imported_fill_attribute_types_cannot_bypass_export_validation() {
-    let dataset = multidim::open_zarr_store(vec![
-        (".zgroup".into(), br#"{"zarr_format":2}"#.to_vec()),
-        (
-            "v/.zarray".into(),
-            br#"{"zarr_format":2,"shape":[1],"chunks":[1],"dtype":"|u1","compressor":null,"fill_value":255,"order":"C","filters":null}"#
-                .to_vec(),
-        ),
-        ("v/.zattrs".into(), br#"{"_ARRAY_DIMENSIONS":["n"],"_FillValue":255,"_terrio_attribute_types":{"_FillValue":"Int64"}}"#.to_vec()),
-        ("v/0".into(), vec![0]),
-    ])
-    .unwrap();
+fn imported_fill_attribute_types_are_cast_to_the_array_type_when_representable() {
+    let store = |fill: u32| {
+        multidim::open_zarr_store(vec![
+            (".zgroup".into(), br#"{"zarr_format":2}"#.to_vec()),
+            (
+                "v/.zarray".into(),
+                br#"{"zarr_format":2,"shape":[1],"chunks":[1],"dtype":"|u1","compressor":null,"fill_value":null,"order":"C","filters":null}"#
+                    .to_vec(),
+            ),
+            (
+                "v/.zattrs".into(),
+                format!(r#"{{"_ARRAY_DIMENSIONS":["n"],"_FillValue":{fill},"_terrio_attribute_types":{{"_FillValue":"Int64"}}}}"#).into_bytes(),
+            ),
+            ("v/0".into(), vec![0]),
+        ])
+        .unwrap()
+    };
+    let dataset = store(255);
     assert_eq!(dataset.array("v").unwrap().attribute_type("_FillValue"), Some(DataType::I64));
     let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("invalid-import.nc");
-    assert!(NetcdfWriter::create(&path, &dataset).is_err());
-    assert!(dataset.write(path.to_str().unwrap()).is_err());
-    assert!(dataset.to_netcdf_bytes().is_err());
-    assert!(dataset.to_zarr_store().is_err());
-    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    let path = temp.path().join("cast-import.nc");
+    dataset.write(path.to_str().unwrap()).unwrap();
+    let check = |ds: &Dataset| {
+        let v = ds.array("v").unwrap();
+        assert_eq!(v.attribute_type("_FillValue"), Some(DataType::U8));
+        assert_eq!(v.info.attributes["_FillValue"], json!(255));
+    };
+    check(&multidim::open(path.to_str().unwrap()).unwrap());
+    check(&multidim::open_bytes(&dataset.to_netcdf_bytes().unwrap()).unwrap());
+    check(&multidim::open_zarr_store(dataset.to_zarr_store().unwrap()).unwrap());
+    // A fill value the array type cannot represent is still refused before output exists.
+    let unrepresentable = store(300);
+    let refused = temp.path().join("refused.nc");
+    assert!(unrepresentable.write(refused.to_str().unwrap()).is_err());
+    assert!(unrepresentable.to_netcdf_bytes().is_err());
+    assert!(unrepresentable.to_zarr_store().is_err());
+    assert!(!refused.exists());
 }
 
 fn auxiliary_schema() -> Dataset {
@@ -688,4 +707,44 @@ fn updates_refuse_unsupported_payload_variables_before_mutation() {
     assert!(matches!(error, terrio::Error::Unsupported(_)), "{error}");
     assert!(error.to_string().contains("/label"), "{error}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn imported_netcdf_fill_of_another_type_is_written_in_the_variable_type() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = filter_fixture("fill_type_mismatch.nc", &temp);
+    let imported = multidim::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(imported.array("value").unwrap().attribute_type("_FillValue"), Some(DataType::I32));
+    let check = |ds: &Dataset| {
+        let value = ds.array("value").unwrap();
+        assert_eq!(value.info.data_type, DataType::I16);
+        assert_eq!(value.attribute_type("_FillValue"), Some(DataType::I16));
+        assert_eq!(value.info.attributes["_FillValue"], json!(-999));
+    };
+    let copy = temp.path().join("copy.nc");
+    imported.write(copy.to_str().unwrap()).unwrap();
+    check(&multidim::open(copy.to_str().unwrap()).unwrap());
+    check(&multidim::open_bytes(&imported.to_netcdf_bytes().unwrap()).unwrap());
+}
+
+#[test]
+fn snapshots_refuse_invalid_chunk_shapes_instead_of_looping() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = filter_fixture("lossless.nc", &temp);
+    for chunks in [vec![0], vec![2, 2]] {
+        let mut dataset = multidim::open(path.to_str().unwrap()).unwrap();
+        fn set(group: &mut Group, chunks: &[usize]) {
+            for array in &mut group.arrays {
+                if array.info.path == "/value" {
+                    array.info.chunks = Some(chunks.to_vec());
+                }
+            }
+        }
+        set(&mut dataset.root, &chunks);
+        let copy = temp.path().join("copy.nc");
+        let error = dataset.write(copy.to_str().unwrap()).expect_err("invalid chunks are refused");
+        assert!(error.to_string().contains("chunks"), "{error}");
+        assert!(!copy.exists());
+        assert!(dataset.to_netcdf_bytes().is_err());
+    }
 }
