@@ -46,14 +46,37 @@ fn latency(samples: Vec<ReadSample>) -> serde_json::Value {
 }
 
 #[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Default,
+    Global(usize),
+    Scoped(usize),
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn parse_mode(arg: Option<&str>) -> Result<Mode, Box<dyn std::error::Error>> {
+    match arg {
+        None | Some("default") => Ok(Mode::Default),
+        Some(value) => {
+            if let Some(rest) = value.strip_prefix("scoped:") {
+                let n = rest.parse::<std::num::NonZeroUsize>()?.get();
+                Ok(Mode::Scoped(n))
+            } else {
+                Ok(Mode::Global(value.parse::<usize>()?))
+            }
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     if !(2..=4).contains(&args.len()) {
-        return Err("usage: thread_limit_latency GEOTIFF [default|THREADS] [FULL READS, default 5]".into());
+        return Err("usage: thread_limit_latency GEOTIFF [default|THREADS|scoped:THREADS] [FULL READS, default 5]".into());
     }
-    let limit = args.get(2).filter(|v| v.as_str() != "default").map(|v| v.parse::<usize>()).transpose()?;
+    let mode = parse_mode(args.get(2).map(String::as_str))?;
     let reads = args.get(3).map(|v| v.parse::<std::num::NonZeroUsize>()).transpose()?.map_or(5, std::num::NonZeroUsize::get);
-    if let Some(limit) = limit {
+    if let Mode::Global(limit) = mode {
         terrio::set_max_threads(limit)?;
     }
     terrio::block_cache::set_max_bytes(0);
@@ -79,7 +102,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let large = terrio::open_raster_lazy(&args[1]);
             start.wait();
             let mut large = large?;
-            (0..reads).map(|_| read(&mut large, full_window, &options)).collect::<terrio::Result<Vec<_>>>()
+            let mut run_reads = || (0..reads).map(|_| read(&mut large, full_window, &options)).collect::<terrio::Result<Vec<_>>>();
+            match mode {
+                Mode::Scoped(limit) => terrio::with_thread_limit(limit, run_reads),
+                Mode::Default | Mode::Global(_) => run_reads(),
+            }
         });
         start.wait();
         let mut concurrent = Vec::new();
@@ -92,9 +119,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let concurrent = overlapping_reads(concurrent, &full);
         Ok((full, concurrent))
     })?;
+    let (limit, scope_name) = match mode {
+        Mode::Default => (None, "default"),
+        Mode::Global(n) => (Some(n), "global"),
+        Mode::Scoped(n) => (Some(n), "scoped"),
+    };
     println!(
         "{}",
         serde_json::json!({
+            "mode": scope_name,
             "thread_limit": limit,
             "full_band": latency(full),
             "small_idle": latency(idle),

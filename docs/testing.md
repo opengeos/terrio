@@ -1530,6 +1530,7 @@ large compressed GeoTIFF. Here `default` selects the environment's ordinary pool
 cargo build --release -p terrio --example thread_limit_latency
 RAYON_NUM_THREADS=8 target/release/examples/thread_limit_latency terrain.tif default 15
 RAYON_NUM_THREADS=8 target/release/examples/thread_limit_latency terrain.tif 2 15
+RAYON_NUM_THREADS=8 target/release/examples/thread_limit_latency terrain.tif scoped:2 15
 ```
 
 The example disables terrio's decoded-block cache, warms the file cache and reports median and
