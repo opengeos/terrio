@@ -894,17 +894,7 @@ impl LazyRaster {
             How::Fill => {
                 let n = read.buf.0 * read.buf.1;
                 let nodata = self.level_band_nodata(&bands, request.level);
-                let mut data = filled_bands(self.band_data_type(bands[0]), n, &nodata)?;
-                for (k, &band) in bands.iter().enumerate() {
-                    let Some(nd) = self.band_integer_nodata(band, request.level) else { continue };
-                    let span = k * n..(k + 1) * n;
-                    match (&mut data, i64::try_from(nd), u64::try_from(nd)) {
-                        (RasterData::I64(values), Ok(nd), _) => values[span].fill(nd),
-                        (RasterData::U64(values), _, Ok(nd)) => values[span].fill(nd),
-                        _ => {}
-                    }
-                }
-                Ok(data)
+                filled_bands_with_native(self.band_data_type(bands[0]), n, &nodata, |k| self.band_integer_nodata(bands[k], request.level))
             }
             How::Copy => {
                 let (x, y, w, h) = request.window;
@@ -1658,14 +1648,28 @@ fn resample(
 /// policy without a full Float64 temporary. Casts match RasterData::from_f64_vec.
 /// Reference: GDAL 3.13.3 RasterIO empty-window nodata fills.
 pub(crate) fn filled_bands(data_type: DataType, n: usize, nodata: &[Option<f64>]) -> Result<RasterData> {
+    filled_bands_with_native(data_type, n, nodata, |_| None)
+}
+
+/// Fills each band with its exact native sentinel when one is available.
+fn filled_bands_with_native(
+    data_type: DataType,
+    n: usize,
+    nodata: &[Option<f64>],
+    mut native: impl FnMut(usize) -> Option<i128>,
+) -> Result<RasterData> {
     let what = "an empty resampled window";
     let len = fallible::len(&[n, nodata.len()], what)?;
     macro_rules! fill {
-        ($variant:ident, $sample:ty) => {{
+        ($variant:ident, $sample:ty) => {
+            fill!($variant, $sample, |_, nd: Option<f64>| nd.unwrap_or(0.0) as $sample)
+        };
+        ($variant:ident, $sample:ty, $value:expr) => {{
             let mut values = Vec::new();
             fallible::reserve(&mut values, len, what)?;
-            for nd in nodata {
-                values.extend(std::iter::repeat_n(nd.unwrap_or(0.0) as $sample, n));
+            for (k, &nd) in nodata.iter().enumerate() {
+                let value = ($value)(k, nd);
+                values.extend(std::iter::repeat_n(value, n));
             }
             Ok(RasterData::$variant(values))
         }};
@@ -1677,8 +1681,12 @@ pub(crate) fn filled_bands(data_type: DataType, n: usize, nodata: &[Option<f64>]
         DataType::I16 => fill!(I16, i16),
         DataType::U32 => fill!(U32, u32),
         DataType::I32 => fill!(I32, i32),
-        DataType::U64 => fill!(U64, u64),
-        DataType::I64 => fill!(I64, i64),
+        DataType::U64 => {
+            fill!(U64, u64, |k, nd: Option<f64>| native(k).and_then(|v| u64::try_from(v).ok()).unwrap_or(nd.unwrap_or(0.0) as u64))
+        }
+        DataType::I64 => {
+            fill!(I64, i64, |k, nd: Option<f64>| native(k).and_then(|v| i64::try_from(v).ok()).unwrap_or(nd.unwrap_or(0.0) as i64))
+        }
         DataType::F32 => fill!(F32, f32),
         DataType::F64 => fill!(F64, f64),
     }
@@ -1777,12 +1785,12 @@ fn concat(parts: Vec<RasterData>) -> RasterData {
 /// type's values (the band is then all valid). Only 64-bit integer buffers can use `native`.
 fn nodata_mask(data: &RasterData, band: usize, n: usize, nodata: f64, native: impl FnOnce() -> Option<i128>) -> Option<Vec<u8>> {
     fn mask<T: Sample>(v: &[T], nd: f64) -> Option<Vec<u8>> {
-        T::nodata_in_range(nd).then(|| v.iter().map(|x| if x.is_nodata(nd) { 0 } else { 255 }).collect())
+        T::nodata_in_range(nd).then(|| v.iter().map(move |x| if x.is_nodata(nd) { 0 } else { 255 }).collect())
     }
     fn wide_mask<T: Sample + TryFrom<i128>>(v: &[T], nd: f64, native: Option<i128>) -> Option<Vec<u8>> {
         if let Some(native) = native {
             let native = T::try_from(native).ok()?;
-            Some(v.iter().map(|&x| if x == native { 0 } else { 255 }).collect())
+            Some(v.iter().map(move |&x| if x == native { 0 } else { 255 }).collect())
         } else {
             mask(v, nd)
         }
