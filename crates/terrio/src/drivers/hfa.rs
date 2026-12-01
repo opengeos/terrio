@@ -358,6 +358,18 @@ impl ClipRect {
     }
 }
 
+/// Byte length of `count` packed values of `bits` bits (0, 1, 2, 4, 8, 16, or 32).
+fn packed_bytes(count: usize, bits: usize) -> Result<usize> {
+    if bits == 0 || count == 0 {
+        return Ok(0);
+    }
+    if bits < 8 {
+        count.checked_mul(bits).map(|b| b.div_ceil(8)).ok_or_else(|| bad("truncated block"))
+    } else {
+        count.checked_mul(bits / 8).ok_or_else(|| bad("truncated block"))
+    }
+}
+
 /// Decodes a run-length compressed block of `n` raw 32-bit unsigned bit-patterns, calling
 /// `put(row, col, raw_u32)` for each pixel inside `clip`. Runs adding up to more than `n` values
 /// are cut at the block's end, as GDAL 3.13.3 cuts them (it reads such a block, logging "Repeat
@@ -377,16 +389,25 @@ fn uncompress_raw(src: &[u8], n: usize, clip: &ClipRect, mut put: impl FnMut(usi
     }
     if runs == -1 {
         // GDAL 3.13.3 (`UncompressBlock`) reads reduced-precision packed values immediately after
-        // the 13-byte header, ignoring `data_offset` (which may be 0).
-        let values = src.get(13..).unwrap_or_default();
+        // the 13-byte header, ignoring `data_offset` (which may be 0), and requires the full
+        // packed value span for all `n` pixels in the block.
+        let need = packed_bytes(n, bits)?;
+        let end = 13usize.checked_add(need).ok_or_else(|| bad("truncated block"))?;
+        let values = src.get(13..end).ok_or_else(|| bad("truncated block"))?;
         let row_len = clip.bw;
         clip.each(0, n, |r, c| put(r, c, min.wrapping_add(packed(values, r * row_len + c, bits))));
         return Ok(());
     }
-    let values = src.get(data_offset..).unwrap_or_default();
+    if runs < 0 {
+        return Err(bad(format!("invalid run count {runs}")));
+    }
+    let runs = runs as usize;
+    let need = packed_bytes(runs, bits)?;
+    let end = data_offset.checked_add(need).ok_or_else(|| bad("truncated block"))?;
+    let values = src.get(data_offset..end).ok_or_else(|| bad("truncated block"))?;
     let mut c = 13usize;
     let mut done = 0usize;
-    for r in 0..runs.max(0) as usize {
+    for r in 0..runs {
         if done >= n {
             break;
         }
@@ -1124,27 +1145,59 @@ fn read_pe_from_node(file: &RawBackend, node: &Node) -> Option<CrsInfo> {
     parse_pe_from_bytes(&bytes)
 }
 
-fn is_pe_node(n: &Node) -> bool {
-    n.name == "ProjectionX" || n.kind == "Eprj_MapProjection842" || n.kind == "Emif_String"
-}
-
 fn read_pe_string(file: &RawBackend, root_children: &[Node], layer_children: &[Vec<Node>]) -> Option<CrsInfo> {
-    // Fast path: check direct children of layers and root first (covers standard GDAL layouts with
-    // no extra tree reads).
+    const MAX_NESTED_CRS_VISITS: usize = 4096;
+
+    // Fast path: check authoritative `ProjectionX` nodes first (matching GDAL 3.13.3
+    // `hfaopen.cpp`), then `Eprj_MapProjection842`, before any generic `Emif_String` metadata.
     for children in layer_children {
-        for n in children.iter().filter(|n| is_pe_node(n)) {
+        for n in children.iter().filter(|n| n.name == "ProjectionX") {
             if let Some(crs) = read_pe_from_node(file, n) {
                 return Some(crs);
             }
         }
     }
-    for n in root_children.iter().filter(|n| is_pe_node(n)) {
+    for n in root_children.iter().filter(|n| n.name == "ProjectionX") {
         if let Some(crs) = read_pe_from_node(file, n) {
             return Some(crs);
         }
     }
-    // Fallback: bounded walk of remaining metadata subtrees, skipping pixel/overview nodes so no
-    // raster blocks are read.
+    for children in layer_children {
+        for n in children.iter().filter(|n| n.name != "ProjectionX" && n.kind == "Eprj_MapProjection842") {
+            if let Some(crs) = read_pe_from_node(file, n) {
+                return Some(crs);
+            }
+        }
+    }
+    for n in root_children.iter().filter(|n| n.name != "ProjectionX" && n.kind == "Eprj_MapProjection842") {
+        if let Some(crs) = read_pe_from_node(file, n) {
+            return Some(crs);
+        }
+    }
+
+    // Retain any direct `Emif_String` CRS as a fallback so a generic string never shadows a
+    // nested `ProjectionX` or `Eprj_MapProjection842`.
+    let mut direct_emif = None;
+    'direct_emif: for children in layer_children {
+        for n in children.iter().filter(|n| n.name != "ProjectionX" && n.kind == "Emif_String") {
+            if let Some(crs) = read_pe_from_node(file, n) {
+                direct_emif = Some(crs);
+                break 'direct_emif;
+            }
+        }
+    }
+    if direct_emif.is_none() {
+        for n in root_children.iter().filter(|n| n.name != "ProjectionX" && n.kind == "Emif_String") {
+            if let Some(crs) = read_pe_from_node(file, n) {
+                direct_emif = Some(crs);
+                break;
+            }
+        }
+    }
+
+    // Fallback: bounded incremental walk of remaining metadata subtrees, skipping pixel/overview
+    // nodes so no raster blocks are read and stopping sibling reads as soon as the visit budget is
+    // exhausted.
     let mut stack: Vec<(Node, usize)> = Vec::new();
     let skip_subtree = |n: &Node| matches!(n.kind.as_str(), "Edms_State" | "ImgExternalRaster" | "Eimg_Layer_SubSample");
     for children in layer_children {
@@ -1157,27 +1210,41 @@ fn read_pe_string(file: &RawBackend, root_children: &[Node], layer_children: &[V
     }
     let mut visited = 0usize;
     let mut seen_children = HashSet::new();
+    let mut fallback_proj = None;
+    let mut fallback_str = None;
     while let Some((node, depth)) = stack.pop() {
-        if depth > MAX_PATH_DEPTH || visited >= 4096 || !seen_children.insert(node.child) {
+        if depth > MAX_PATH_DEPTH || visited >= MAX_NESTED_CRS_VISITS || !seen_children.insert(node.child) {
             continue;
         }
-        let Ok(children) = file.children(&node) else { continue };
-        for c in children {
+        let mut at = node.child;
+        let mut seen_siblings = HashSet::new();
+        while at != 0 && visited < MAX_NESTED_CRS_VISITS && seen_siblings.insert(at) {
+            let Ok(c) = file.node(at) else { break };
+            at = c.next;
             visited += 1;
-            if is_pe_node(&c)
+            if c.name == "ProjectionX"
                 && let Some(crs) = read_pe_from_node(file, &c)
             {
                 return Some(crs);
             }
+            if c.kind == "Eprj_MapProjection842"
+                && fallback_proj.is_none()
+                && let Some(crs) = read_pe_from_node(file, &c)
+            {
+                fallback_proj = Some(crs);
+            } else if c.kind == "Emif_String"
+                && direct_emif.is_none()
+                && fallback_str.is_none()
+                && let Some(crs) = read_pe_from_node(file, &c)
+            {
+                fallback_str = Some(crs);
+            }
             if c.child != 0 && !skip_subtree(&c) {
                 stack.push((c, depth + 1));
             }
-            if visited >= 4096 {
-                break;
-            }
         }
     }
-    None
+    fallback_proj.or(direct_emif).or(fallback_str)
 }
 
 /// Extracts the basename from a filename that may use `/` or `\` separators.
@@ -1307,7 +1374,9 @@ fn parse_band_layer(
 }
 
 /// Validates and locates a layer's valid-block bitmap inside an `.ige` spill file header, if
-/// present (GDAL 3.13.3 `frmts/hfa/hfaband.cpp`).
+/// present (GDAL 3.13.3 `frmts/hfa/hfaband.cpp`). GDAL writes the same
+/// `layerStackValidFlagsOffset` into every band's `ExternalRasterDMS` and reads the bitmap at that
+/// offset directly without adding `layerStackIndex` (which applies only to pixel slots).
 fn parse_ige_valid_flags(
     ige: &RawBackend,
     header_offset: u64,
@@ -1327,13 +1396,12 @@ fn parse_ige_valid_flags(
     if data_offset.checked_sub(header_offset)? != total_entries {
         return None;
     }
-    let entry_off = header_offset.checked_add(u64::from(stack_index).checked_mul(entry_bytes)?)?;
     let mut hdr = [0u8; 20];
-    ige.read_at(entry_off, &mut hdr).ok()?;
+    ige.read_at(header_offset, &mut hdr).ok()?;
     let n_rows = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
     let n_cols = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
     if n_rows == down && n_cols == across {
-        let flags_off = entry_off.checked_add(20)?;
+        let flags_off = header_offset.checked_add(20)?;
         if flags_off.checked_add(bitmap_bytes as u64)? <= ige.len() {
             return Some((flags_off, row_bytes));
         }
@@ -1377,23 +1445,21 @@ fn parse_rrd_names_list(file: &RawBackend, node: &Node) -> Result<Vec<(String, S
     Ok(out)
 }
 
-/// Discovers native HFA overviews for `layer_children` in GDAL 3.13.3's exact order:
+/// Discovers per-band native HFA overviews for `layer_children` in GDAL 3.13.3's exact order:
 /// 1. `Eimg_RRDNamesList` entries (internal or external `.rrd` / `.aux`), in listed order.
 /// 2. Per band whose `RRDNamesList` yielded none: direct `Eimg_Layer_SubSample` children, stably
 ///    sorted by decreasing width.
 #[allow(clippy::too_many_arguments)]
-fn discover_hfa_overviews(
+fn discover_hfa_overviews_per_band(
     file: &Arc<RawBackend>,
     root: &Node,
     layer_children: &[Vec<Node>],
     base_layers: &[HfaBandLayer],
     base_path: Option<&Path>,
-    data_type: DataType,
-    complex: bool,
     sidecars_allowed: bool,
     ige_cache: &mut HashMap<PathBuf, Arc<RawBackend>>,
     inputs: &mut Vec<String>,
-) -> Result<Vec<HfaOverviewLevel>> {
+) -> Result<Vec<Vec<HfaBandLayer>>> {
     let mut ext_hfa_cache: HashMap<PathBuf, (Arc<RawBackend>, Node)> = HashMap::new();
     let nbands = base_layers.len();
 
@@ -1444,6 +1510,24 @@ fn discover_hfa_overviews(
         per_band[bi].sort_by_key(|a| std::cmp::Reverse(a.cols));
     }
 
+    Ok(per_band)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discover_hfa_overviews(
+    file: &Arc<RawBackend>,
+    root: &Node,
+    layer_children: &[Vec<Node>],
+    base_layers: &[HfaBandLayer],
+    base_path: Option<&Path>,
+    data_type: DataType,
+    complex: bool,
+    sidecars_allowed: bool,
+    ige_cache: &mut HashMap<PathBuf, Arc<RawBackend>>,
+    inputs: &mut Vec<String>,
+) -> Result<Vec<HfaOverviewLevel>> {
+    let per_band =
+        discover_hfa_overviews_per_band(file, root, layer_children, base_layers, base_path, sidecars_allowed, ige_cache, inputs)?;
     Ok(assemble_overview_levels(per_band, data_type, complex))
 }
 
@@ -1548,57 +1632,58 @@ fn discover_aux_overviews(
         aux_layer_children.push(aux_file.children(l)?);
     }
     let mut aux_inputs = Vec::new();
-    let mut levels = discover_hfa_overviews(
+    let mut per_band = discover_hfa_overviews_per_band(
         &aux_file,
         &aux_root,
         &aux_layer_children,
         base_layers,
         Some(&aux_path),
-        data_type,
-        complex,
         true,
         ige_cache,
         &mut aux_inputs,
     )?;
-    // When the AUX has no named or direct overviews, GDAL 3.13.3 (`hfaband.cpp`) probes the
-    // sibling `.rrd` and searches under each matching layer name for direct subsamples.
-    if levels.is_empty() {
-        let rrd_path = common::sibling(img_path, "rrd");
-        if rrd_path.is_file()
-            && is_hfa(&rrd_path)
-            && let Ok(rrd_file) = RawBackend::open_file(&rrd_path)
-            && let Ok(rrd_root) = rrd_file.root_node()
-        {
-            let mut per_band: Vec<Vec<HfaBandLayer>> = Vec::with_capacity(aux_layers.len());
-            for (bi, aux_layer) in aux_layers.iter().enumerate() {
-                let mut band_ovrs = Vec::new();
-                if let Ok(Some(rrd_layer)) = rrd_file.find_by_path(&rrd_root, &aux_layer.name)
-                    && let Ok(rrd_children) = rrd_file.children(&rrd_layer)
-                {
-                    for sub in rrd_children.iter().filter(|c| c.kind == "Eimg_Layer_SubSample") {
-                        let Ok(sub_children) = rrd_file.children(sub) else { continue };
-                        if let Ok(mut layer) = parse_band_layer(&rrd_file, sub, &sub_children, Some(&rrd_path), ige_cache, &mut aux_inputs)
-                        {
-                            if layer.nodata.is_none() {
-                                layer.nodata = base_layers[bi].nodata;
-                            }
-                            band_ovrs.push(layer);
+    // For each band that has no named or direct overview in the AUX, GDAL 3.13.3 (`hfaband.cpp`)
+    // probes the sibling `.rrd` under the matching layer name for direct subsamples, preserving
+    // named AUX overviews already found on other bands.
+    let mut used_rrd = false;
+    let rrd_path = common::sibling(img_path, "rrd");
+    if per_band.iter().any(Vec::is_empty)
+        && rrd_path.is_file()
+        && is_hfa(&rrd_path)
+        && let Ok(rrd_file) = RawBackend::open_file(&rrd_path)
+        && let Ok(rrd_root) = rrd_file.root_node()
+    {
+        for (bi, aux_layer) in aux_layers.iter().enumerate() {
+            if !per_band[bi].is_empty() {
+                continue;
+            }
+            if let Ok(Some(rrd_layer)) = rrd_file.find_by_path(&rrd_root, &aux_layer.name)
+                && let Ok(rrd_children) = rrd_file.children(&rrd_layer)
+            {
+                for sub in rrd_children.iter().filter(|c| c.kind == "Eimg_Layer_SubSample") {
+                    let Ok(sub_children) = rrd_file.children(sub) else { continue };
+                    if let Ok(mut layer) = parse_band_layer(&rrd_file, sub, &sub_children, Some(&rrd_path), ige_cache, &mut aux_inputs) {
+                        if layer.nodata.is_none() {
+                            layer.nodata = base_layers[bi].nodata;
                         }
+                        per_band[bi].push(layer);
                     }
                 }
-                band_ovrs.sort_by_key(|a| std::cmp::Reverse(a.cols));
-                per_band.push(band_ovrs);
             }
-            levels = assemble_overview_levels(per_band, data_type, complex);
-            if !levels.is_empty() {
-                let rrd_str = rrd_path.to_string_lossy().into_owned();
-                if !aux_inputs.contains(&rrd_str) {
-                    aux_inputs.push(rrd_str);
-                }
+            if !per_band[bi].is_empty() {
+                used_rrd = true;
+                per_band[bi].sort_by_key(|a| std::cmp::Reverse(a.cols));
             }
         }
     }
+    let levels = assemble_overview_levels(per_band, data_type, complex);
     if !levels.is_empty() {
+        if used_rrd {
+            let rrd_str = rrd_path.to_string_lossy().into_owned();
+            if !aux_inputs.contains(&rrd_str) {
+                aux_inputs.push(rrd_str);
+            }
+        }
         let aux_str = aux_path.to_string_lossy().into_owned();
         if !inputs.contains(&aux_str) {
             inputs.push(aux_str);
@@ -1861,17 +1946,26 @@ pub(crate) fn open_lazy_bytes(bytes: Vec<u8>) -> Result<LazyRaster> {
     Ok(LazyRaster::from_source(header, Box::new(HfaWindow { inner: Arc::new(inner) })))
 }
 
-/// Reads an Imagine file whole: every raster layer is a band (or two component bands for complex
-/// layers). Skips optional overview discovery so an unreadable RRD sidecar cannot block reading
-/// base pixels.
-pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
-    let file = RawBackend::open_file(path)?;
-    let (inner, mut header) = open_source(file, Some(path), true, false)?;
+fn read_from_backend(file: Arc<RawBackend>, base_path: Option<&Path>) -> Result<RasterDataset> {
+    let (inner, mut header) = open_source(file, base_path, true, false)?;
     let window = HfaWindow { inner: Arc::new(inner) };
     let all: Vec<usize> = (1..=header.raster.bands).collect();
     let full = Window::full(header.raster.cols, header.raster.rows);
     header.raster.data = window.read_level(0, full, &all)?;
     Ok(header)
+}
+
+/// Reads an Imagine file whole: every raster layer is a band (or two component bands for complex
+/// layers). Skips optional overview discovery so an unreadable RRD sidecar or internal subsample
+/// cannot block reading base pixels.
+pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
+    read_from_backend(RawBackend::open_file(path)?, Some(path))
+}
+
+/// Reads an in-memory Imagine file whole, skipping optional overview discovery and enforcing
+/// whole-raster memory checks (matching [`read`]).
+pub(crate) fn read_bytes(bytes: Vec<u8>) -> Result<RasterDataset> {
+    read_from_backend(RawBackend::from_bytes(bytes), None)
 }
 
 #[cfg(test)]
@@ -1985,7 +2079,7 @@ mod tests {
         b
     }
 
-    fn read_bytes(bytes: &[u8]) -> Result<RasterDataset> {
+    fn read_temp_file(bytes: &[u8]) -> Result<RasterDataset> {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("h.img");
         std::fs::write(&p, bytes).unwrap();
@@ -1995,12 +2089,12 @@ mod tests {
     #[test]
     fn a_raster_larger_than_memory_is_refused() {
         // 4294967295 x 4294967295 pixels in a 2 KB file: refused before allocating pixel memory.
-        let e = read_bytes(&imagine(u32::MAX, u32::MAX, 1, 1, 1, &packed_block(0, &[7]))).unwrap_err();
+        let e = read_temp_file(&imagine(u32::MAX, u32::MAX, 1, 1, 1, &packed_block(0, &[7]))).unwrap_err();
         assert!(e.is_resource_refusal(), "{e:?}");
         // Same raster as UInt16 overflows even the 64-bit byte address space.
         let mut u16_huge = imagine(u32::MAX, u32::MAX, 1, 1, 1, &packed_block(0, &[7]));
         u16_huge[910..912].copy_from_slice(&5u16.to_le_bytes());
-        let e_u16 = read_bytes(&u16_huge).unwrap_err();
+        let e_u16 = read_temp_file(&u16_huge).unwrap_err();
         assert!(e_u16.is_resource_refusal(), "{e_u16:?}");
         #[cfg(target_pointer_width = "64")]
         assert!(
@@ -2009,7 +2103,7 @@ mod tests {
         );
         // 4096 x 4096 pixels in single-pixel blocks need 16777216 block entries, not 1: refused,
         // as GDAL 3.13.3 refuses a block index shorter than the raster's blocks.
-        let e = read_bytes(&imagine(1 << 12, 1 << 12, 1, 1, 1, &packed_block(0, &[7]))).unwrap_err();
+        let e = read_temp_file(&imagine(1 << 12, 1 << 12, 1, 1, 1, &packed_block(0, &[7]))).unwrap_err();
         assert!(e.to_string().contains("block entries"), "{e}");
     }
 
@@ -2018,14 +2112,21 @@ mod tests {
         // Blocks of 4294967295 x 4294967295 and 65536 x 65536 pixels: more than the INT_MAX pixels
         // GDAL 3.13.3 allows.
         for size in [u32::MAX, 1 << 16] {
-            let e = read_bytes(&imagine(1, 1, size, size, 1, &packed_block(10, &[7]))).unwrap_err();
+            let e = read_temp_file(&imagine(1, 1, size, size, 1, &packed_block(10, &[7]))).unwrap_err();
             assert!(e.to_string().contains("a block of"), "{e}");
         }
-        // A 1 x 1 raster in a block of 4096 x 4096 pixels: only its first pixel is decoded.
-        let ds = read_bytes(&imagine(1, 1, 4096, 4096, 1, &packed_block(10, &[7]))).unwrap();
+        // A 1 x 1 raster in a block of 4096 x 4096 pixels: only its first pixel is decoded
+        // without allocating a 4096 x 4096 per-block buffer.
+        let mut rle_one = Vec::new();
+        rle_one.extend(10u32.to_le_bytes());
+        rle_one.extend(1i32.to_le_bytes());
+        rle_one.extend(14u32.to_le_bytes());
+        rle_one.push(8);
+        rle_one.extend([1u8, 7]);
+        let ds = read_temp_file(&imagine(1, 1, 4096, 4096, 1, &rle_one)).unwrap();
         assert_eq!(ds.raster.data.to_f64_vec(), vec![17.0]);
         // A 2 x 2 raster in 2 x 1 blocks: the blocks of rows 0 and 1 both point to (11, 12).
-        let ds = read_bytes(&imagine(2, 2, 2, 1, 2, &packed_block(10, &[1, 2]))).unwrap();
+        let ds = read_temp_file(&imagine(2, 2, 2, 1, 2, &packed_block(10, &[1, 2]))).unwrap();
         assert_eq!(ds.raster.data.to_f64_vec(), vec![11.0, 12.0, 11.0, 12.0]);
     }
 
@@ -2037,7 +2138,7 @@ mod tests {
         for k in 0..4 {
             b[1022 + 14 * k + 12] = 0;
         }
-        let ds = read_bytes(&b).unwrap();
+        let ds = read_temp_file(&b).unwrap();
         assert_eq!(ds.raster.data.to_f64_vec(), vec![1.0, 2.0, 1.0, 3.0, 4.0, 3.0, 1.0, 2.0, 1.0]);
     }
 
@@ -2052,7 +2153,7 @@ mod tests {
         block.push(8);
         block.extend([5u8, 3]);
         block.extend([1u8, 2]);
-        let ds = read_bytes(&imagine(3, 2, 4, 2, 1, &block)).unwrap();
+        let ds = read_temp_file(&imagine(3, 2, 4, 2, 1, &block)).unwrap();
         assert_eq!(ds.raster.data.to_f64_vec(), vec![1.0, 1.0, 1.0, 1.0, 2.0, 2.0]);
     }
 
@@ -2066,7 +2167,7 @@ mod tests {
         block.push(8);
         block.push(3);
         block.push(9);
-        let ds = read_bytes(&imagine(2, 1, 2, 1, 1, &block)).unwrap();
+        let ds = read_temp_file(&imagine(2, 1, 2, 1, 1, &block)).unwrap();
         assert_eq!(ds.raster.data.to_f64_vec(), vec![9.0, 9.0]);
     }
 
@@ -2090,7 +2191,7 @@ mod tests {
         // BaseData at 1908: pixel type 4 (I8) at +8 (1916), value -1i8 (0xFF) at +12 (1920).
         b[1916..1918].copy_from_slice(&4u16.to_le_bytes());
         b[1920] = 0xFF;
-        let ds = read_bytes(&b).unwrap();
+        let ds = read_temp_file(&b).unwrap();
         assert_eq!(ds.nodata(), Some(-1.0));
         assert_eq!(ds.raster.data.to_f64_vec(), vec![-2.0]);
     }
@@ -2175,7 +2276,160 @@ mod tests {
         blk.extend(0u32.to_le_bytes()); // data_offset == 0
         blk.push(8);
         blk.extend([1u8, 2, 3, 4]);
-        let ds = read_bytes(&imagine(2, 2, 2, 2, 1, &blk)).unwrap();
+        let ds = read_temp_file(&imagine(2, 2, 2, 2, 1, &blk)).unwrap();
         assert_eq!(ds.raster.data.to_f64_vec(), vec![11.0, 12.0, 13.0, 14.0]);
+    }
+
+    #[test]
+    fn rejects_truncated_compressed_values() {
+        let clip_2x2 = ClipRect { bw: 2, r0: 0, r1: 2, c0: 0, c1: 2 };
+        let clip_9x1 = ClipRect { bw: 9, r0: 0, r1: 1, c0: 0, c1: 9 };
+
+        // Reduced-precision (runs = -1, data_offset = 0, 8-bit) for 4 pixels, missing the 4th byte.
+        let mut rp_8 = Vec::new();
+        rp_8.extend(10u32.to_le_bytes());
+        rp_8.extend((-1i32).to_le_bytes());
+        rp_8.extend(0u32.to_le_bytes());
+        rp_8.push(8);
+        rp_8.extend([1u8, 2, 3]);
+        assert!(uncompress_raw(&rp_8, 4, &clip_2x2, |_, _, _| {}).is_err());
+
+        // Reduced-precision (runs = -1, 1-bit) for 9 pixels needs 2 bytes, only 1 present.
+        let mut rp_1 = Vec::new();
+        rp_1.extend(10u32.to_le_bytes());
+        rp_1.extend((-1i32).to_le_bytes());
+        rp_1.extend(13u32.to_le_bytes());
+        rp_1.push(1);
+        rp_1.push(0xFF);
+        assert!(uncompress_raw(&rp_1, 9, &clip_9x1, |_, _, _| {}).is_err());
+
+        // Run-length (runs = 2, 8-bit) with 2 counts and only 1 value byte.
+        let mut rle_8 = Vec::new();
+        rle_8.extend(10u32.to_le_bytes());
+        rle_8.extend(2i32.to_le_bytes());
+        rle_8.extend(15u32.to_le_bytes());
+        rle_8.push(8);
+        rle_8.extend([2u8, 2]);
+        rle_8.push(1);
+        assert!(uncompress_raw(&rle_8, 4, &clip_2x2, |_, _, _| {}).is_err());
+
+        // Run-length (runs = 9, 1-bit) needs 2 packed value bytes, only 1 present.
+        let mut rle_1 = Vec::new();
+        rle_1.extend(10u32.to_le_bytes());
+        rle_1.extend(9i32.to_le_bytes());
+        rle_1.extend(22u32.to_le_bytes());
+        rle_1.push(1);
+        rle_1.extend([1u8; 9]);
+        rle_1.push(0xFF);
+        assert!(uncompress_raw(&rle_1, 9, &clip_9x1, |_, _, _| {}).is_err());
+
+        // Run-length with data_offset past end / overflowing.
+        let mut rle_ovf = Vec::new();
+        rle_ovf.extend(10u32.to_le_bytes());
+        rle_ovf.extend(1i32.to_le_bytes());
+        rle_ovf.extend(u32::MAX.to_le_bytes());
+        rle_ovf.push(8);
+        rle_ovf.extend([4u8, 1]);
+        assert!(uncompress_raw(&rle_ovf, 4, &clip_2x2, |_, _, _| {}).is_err());
+
+        // Invalid negative run count (runs = -2).
+        let mut neg_runs = Vec::new();
+        neg_runs.extend(10u32.to_le_bytes());
+        neg_runs.extend((-2i32).to_le_bytes());
+        neg_runs.extend(15u32.to_le_bytes());
+        neg_runs.push(8);
+        neg_runs.extend([4u8, 1]);
+        assert!(uncompress_raw(&neg_runs, 4, &clip_2x2, |_, _, _| {}).is_err());
+    }
+
+    /// Appends a 120-byte HFA node to `b` and returns its byte offset.
+    fn push_test_node(b: &mut Vec<u8>, next: u32, child: u32, data: u32, data_size: u32, name: &[u8], kind: &[u8]) -> u32 {
+        let off = b.len() as u32;
+        b.resize(b.len() + NODE_HEADER_LEN, 0);
+        let at = off as usize;
+        b[at..at + 4].copy_from_slice(&next.to_le_bytes());
+        b[at + 12..at + 16].copy_from_slice(&child.to_le_bytes());
+        b[at + 16..at + 20].copy_from_slice(&data.to_le_bytes());
+        b[at + 20..at + 24].copy_from_slice(&data_size.to_le_bytes());
+        b[at + 24..at + 24 + name.len()].copy_from_slice(name);
+        b[at + 88..at + 88 + kind.len()].copy_from_slice(kind);
+        off
+    }
+
+    #[test]
+    fn projection_x_takes_priority_over_generic_emif_string() {
+        let wgs84 = b"GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433],AUTHORITY[\"EPSG\",\"4326\"]]\0";
+        let utm17n = b"PROJCS[\"WGS 84 / UTM zone 17N\",GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]],PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"latitude_of_origin\",0],PARAMETER[\"central_meridian\",-81],PARAMETER[\"scale_factor\",0.9996],PARAMETER[\"false_easting\",500000],PARAMETER[\"false_northing\",0],UNIT[\"metre\",1],AUTHORITY[\"EPSG\",\"32617\"]]\0";
+
+        // Case 1: direct `Emif_String` appears BEFORE direct `ProjectionX` under `Layer_1`.
+        let mut b = imagine(2, 2, 2, 2, 1, &packed_block(0, &[1, 2, 3, 4]));
+        let wgs_off = b.len() as u32;
+        b.extend_from_slice(wgs84);
+        let utm_off = b.len() as u32;
+        b.extend_from_slice(utm17n);
+        let proj_node = push_test_node(&mut b, 0, 0, utm_off, utm17n.len() as u32, b"ProjectionX", b"Eprj_MapProjection842");
+        let emif_node = push_test_node(&mut b, proj_node, 0, wgs_off, wgs84.len() as u32, b"Comment", b"Emif_String");
+        // Link after Edms_State (node at 500): Edms_State -> Comment (Emif_String) -> ProjectionX.
+        b[500..504].copy_from_slice(&emif_node.to_le_bytes());
+
+        let ds = read_bytes(b).unwrap();
+        assert_eq!(ds.crs().epsg, Some(32617));
+
+        // Case 2: direct `Emif_String` appears on `Layer_1`, while `ProjectionX` is nested inside
+        // a metadata container child of `Layer_1`.
+        let mut b2 = imagine(2, 2, 2, 2, 1, &packed_block(0, &[1, 2, 3, 4]));
+        let wgs_off2 = b2.len() as u32;
+        b2.extend_from_slice(wgs84);
+        let utm_off2 = b2.len() as u32;
+        b2.extend_from_slice(utm17n);
+        let nested_proj = push_test_node(&mut b2, 0, 0, utm_off2, utm17n.len() as u32, b"ProjectionX", b"Eprj_MapProjection842");
+        let container = push_test_node(&mut b2, 0, nested_proj, 0, 0, b"MetaBox", b"MetaContainer");
+        let emif_node2 = push_test_node(&mut b2, container, 0, wgs_off2, wgs84.len() as u32, b"Comment", b"Emif_String");
+        b2[500..504].copy_from_slice(&emif_node2.to_le_bytes());
+
+        let ds2 = read_bytes(b2).unwrap();
+        assert_eq!(ds2.crs().epsg, Some(32617));
+    }
+
+    #[test]
+    fn nested_crs_search_caps_sibling_reads_at_visit_budget() {
+        // Attach a metadata container with 5,000 sibling dummy nodes under root (600 KB of node
+        // headers) and no CRS anywhere. `read_pe_string` must stop reading siblings at the 4,096
+        // visit budget instead of collecting all 5,000 siblings first.
+        let mut b = imagine(2, 2, 2, 2, 1, &packed_block(0, &[1, 2, 3, 4]));
+        let mut first_dummy = 0u32;
+        for _ in 0..5_000 {
+            first_dummy = push_test_node(&mut b, first_dummy, 0, 0, 0, b"Dummy", b"DummyKind");
+        }
+        let container = push_test_node(&mut b, 0, first_dummy, 0, 0, b"BigMeta", b"MetaContainer");
+        // Link `container` as the next sibling of `Layer_1` (node at 300).
+        b[300..304].copy_from_slice(&container.to_le_bytes());
+
+        HFA_BYTES_READ.with(|c| c.set(0));
+        let lazy = open_lazy_bytes(b).unwrap();
+        let bytes_read = HFA_BYTES_READ.with(|c| c.get());
+        assert!(lazy.crs().epsg.is_none() && lazy.crs().wkt.is_none());
+        // 4,096 nested visits * 120 bytes = 491,520 bytes (+ small header/root/layer overhead),
+        // strictly less than reading all 5,000 siblings (600,000 bytes).
+        assert!(
+            bytes_read < 5_000 * NODE_HEADER_LEN as u64,
+            "nested CRS search read {bytes_read} bytes, exceeding the 4,096-node visit budget"
+        );
+    }
+
+    #[test]
+    fn whole_image_byte_decode_skips_corrupt_internal_subsample() {
+        let mut b = imagine(2, 2, 2, 2, 1, &packed_block(10, &[1, 2, 3, 4]));
+        // Add an internal `Eimg_Layer_SubSample` child under `Layer_1` with an out-of-bounds child
+        // pointer so overview discovery fails, while base tiles remain valid.
+        let bad_sub = push_test_node(&mut b, 0, 999_999, 0, 0, b"_ss_2_", b"Eimg_Layer_SubSample");
+        b[500..504].copy_from_slice(&bad_sub.to_le_bytes());
+
+        // Whole-image byte decoding skips optional overview discovery and reads base pixels.
+        let ds = crate::memory::open_raster_bytes(b.clone(), "bad_ovr.img").unwrap();
+        assert_eq!(ds.raster.data.to_f64_vec(), vec![11.0, 12.0, 13.0, 14.0]);
+
+        // Lazy byte opening still runs internal overview discovery and surfaces the error.
+        assert!(crate::memory::open_raster_lazy_bytes(b, "bad_ovr.img").is_err());
     }
 }

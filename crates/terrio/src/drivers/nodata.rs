@@ -57,24 +57,20 @@ pub(crate) fn apply(pam: common::Pam, ds: &mut RasterDataset) {
         ds.has_nodata = ds.band_nodata[0].is_some();
         ds.raster.nodata = ds.band_nodata[0].unwrap_or(-9999.);
     }
-    let r = &mut ds.raster;
-    if r.crs.is_unknown()
+    if ds.raster.crs.is_unknown()
         && let Some(crs) = pam.crs
     {
-        r.crs = crs;
+        ds.raster.crs = crs;
     }
     if let Some(gt) = pam.geo_transform
-        && r.x_min == 0.0
-        && r.cell_size_x == 1.0
-        && r.cell_size_y == 1.0
-        && gt[2] == 0.0
-        && gt[4] == 0.0
+        && ds.affine.is_none()
+        && ds.geotransform_present != Some(true)
+        && ds.raster.x_min == 0.0
+        && ds.raster.cell_size_x == 1.0
+        && ds.raster.cell_size_y == 1.0
+        && gt.iter().all(|v| v.is_finite())
     {
-        r.cell_size_x = gt[1];
-        r.cell_size_y = gt[5].abs();
-        r.x_min = gt[0];
-        r.y_min = gt[3] + gt[5] * r.rows as f64;
-        ds.geotransform_present = Some(true);
+        ds.set_geo_transform(gt);
     }
     if !ds.has_nodata
         && let Some(nd) = pam.nodata

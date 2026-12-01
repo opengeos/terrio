@@ -796,8 +796,7 @@ pub(crate) mod codec {
         }
         if crate::drivers::hfa::is_hfa_bytes(&bytes) {
             crate::drivers::check_recognised(RasterDriver::HFA, name)?;
-            let mut r = crate::drivers::hfa::open_lazy_bytes(bytes)?;
-            return r.read().map(Dataset::Raster);
+            return crate::drivers::hfa::read_bytes(bytes).map(Dataset::Raster);
         }
         if is_tiff(&bytes) {
             let mut r = LazyRaster::from_tiff_bytes(bytes)?.ok_or_else(|| Error::InvalidData(format!("'{name}' is not a valid TIFF")))?;
