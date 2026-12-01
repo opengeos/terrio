@@ -1320,6 +1320,23 @@ fn external_named_reference_takes_precedence_over_local_node_and_missing_recover
     assert_eq!(l_rec.overviews(), vec![(8, 8)]);
     let ov_rec = l_rec.read_window(Window::new(0, 0, 8, 8), &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
     assert_eq!(ov_rec.raster.data.to_f64_vec(), vec![66.0; 64]);
+
+    // 3. When `old.aux` exists with an invalid HFA header (unopenable), recovery still retries
+    // sibling `recover.rrd`; when `old.aux` is a valid HFA file lacking the requested node, it
+    // does NOT retry `recover.rrd`.
+    let p_old_aux = dir.path().join("old.aux");
+    std::fs::write(&p_old_aux, b"not an HFA file").unwrap();
+    let mut l_corrupt = LazyRaster::open(p_missing_aux.to_str().unwrap()).unwrap();
+    assert_eq!(l_corrupt.overviews(), vec![(8, 8)]);
+    let ov_corrupt = l_corrupt.read_window(Window::new(0, 0, 8, 8), &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
+    assert_eq!(ov_corrupt.raster.data.to_f64_vec(), vec![66.0; 64]);
+
+    let mut valid_empty_aux = HfaBuilder::new();
+    let l_empty = valid_empty_aux.add_empty_layer_node("Layer_1");
+    valid_empty_aux.finish_layer(l_empty, true);
+    std::fs::write(&p_old_aux, valid_empty_aux.finish()).unwrap();
+    let l_missing_node = LazyRaster::open(p_missing_aux.to_str().unwrap()).unwrap();
+    assert!(l_missing_node.overviews().is_empty());
 }
 
 /// Live parity check against a GDAL 3.13.3 generated corpus (set `TERRIO_HFA_GDAL_CORPUS` to the

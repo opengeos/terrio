@@ -1803,17 +1803,29 @@ struct OverviewTarget {
     path: Option<PathBuf>,
 }
 
+enum ExternalLookup {
+    Found(OverviewTarget),
+    /// The dependent file opened as a valid HFA file, but did not contain the requested node.
+    MissingNode,
+    /// The dependent file could not be opened as an HFA file (missing, unreadable, or corrupt).
+    Unopenable,
+}
+
 fn open_external_overview_target(
     ext_path: PathBuf,
     node_path: &str,
     ext_cache: &mut HashMap<PathBuf, (Arc<RawBackend>, Node)>,
     inputs: &mut Vec<String>,
-) -> Result<Option<OverviewTarget>> {
+) -> Result<ExternalLookup> {
     let (ext_file, ext_root) = match ext_cache.get(&ext_path) {
         Some((f, r)) => (Arc::clone(f), r.clone()),
         None => {
-            let Ok(f) = RawBackend::open_file(&ext_path) else { return Ok(None) };
-            let Ok(r) = f.root_node() else { return Ok(None) };
+            let Ok(f) = RawBackend::open_file(&ext_path) else {
+                return Ok(ExternalLookup::Unopenable);
+            };
+            let Ok(r) = f.root_node() else {
+                return Ok(ExternalLookup::Unopenable);
+            };
             let p_str = ext_path.to_string_lossy().into_owned();
             if !inputs.contains(&p_str) {
                 inputs.push(p_str);
@@ -1823,9 +1835,9 @@ fn open_external_overview_target(
         }
     };
     let Some(node) = ext_file.find_by_path(&ext_root, node_path)? else {
-        return Ok(None);
+        return Ok(ExternalLookup::MissingNode);
     };
-    Ok(Some(OverviewTarget { file: ext_file, node, path: Some(ext_path) }))
+    Ok(ExternalLookup::Found(OverviewTarget { file: ext_file, node, path: Some(ext_path) }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1860,20 +1872,26 @@ fn resolve_hfa_overview_target(
     let base_ext = img_path.extension().and_then(|e| e.to_str());
     if sidecars_allowed {
         // GDAL 3.13.3 (`hfaopen.cpp` / `hfaband.cpp`): try the exact referenced dependent file
-        // first unless its filename matched `self_name` above.
+        // first unless its filename matched `self_name` above. If it opens as a valid HFA file
+        // without the requested node, do not fall through to sibling recovery; only retry when
+        // the file is missing or cannot be opened as HFA.
         if let Some(base) = ref_base {
             let dir = img_path.parent().unwrap_or_else(|| Path::new(""));
             let direct = dir.join(base);
             if direct.is_file() && direct != img_path {
-                return open_external_overview_target(direct, node_path, ext_cache, inputs);
+                match open_external_overview_target(direct, node_path, ext_cache, inputs)? {
+                    ExternalLookup::Found(target) => return Ok(Some(target)),
+                    ExternalLookup::MissingNode => return Ok(None),
+                    ExternalLookup::Unopenable => {}
+                }
             }
         }
-        // Missing named-file recovery: GDAL retries the current basename with `.rrd` regardless
-        // of the missing reference's extension.
+        // Missing/unopenable named-file recovery: GDAL retries the current basename with `.rrd`
+        // regardless of the referenced file's extension.
         let rrd_path = common::sibling(img_path, "rrd");
         if rrd_path.is_file()
             && rrd_path != img_path
-            && let Some(target) = open_external_overview_target(rrd_path, node_path, ext_cache, inputs)?
+            && let ExternalLookup::Found(target) = open_external_overview_target(rrd_path, node_path, ext_cache, inputs)?
         {
             return Ok(Some(target));
         }
@@ -1890,8 +1908,11 @@ fn resolve_hfa_overview_target(
         && !ext.eq_ignore_ascii_case("rrd")
     {
         let sib = common::sibling(img_path, ext);
-        if sib.is_file() && sib != img_path {
-            return open_external_overview_target(sib, node_path, ext_cache, inputs);
+        if sib.is_file()
+            && sib != img_path
+            && let ExternalLookup::Found(target) = open_external_overview_target(sib, node_path, ext_cache, inputs)?
+        {
+            return Ok(Some(target));
         }
     }
     Ok(None)
