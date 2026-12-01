@@ -10,7 +10,8 @@
 //! headers, and a window read decodes only the tiles or strips that intersect the window. Remote
 //! files are read through HTTP range requests (see [`crate::http`]), fetching the tiles of a window
 //! in as few requests as possible. Raw-layout rasters (SRTM tiles, EHdr, ENVI, SAGA, ERS, Idrisi and
-//! Surfer 6 grids), JPEG 2000, GRIB and Zarr are read in place by their own drivers too. Other
+//! Surfer 6 grids), non-interlaced PNG, baseline and progressive JPEG (with DCT-scaled 1/2, 1/4 and
+//! 1/8 overviews), JPEG 2000, GRIB and Zarr are read in place by their own drivers too. Other
 //! formats are read whole on open, then windows are cut from memory.
 //!
 //! ```no_run
@@ -685,8 +686,9 @@ impl LazyRaster {
     /// Opens a raster: a path, URL, `s3://`, `gs://` or `az://` object, or zip archive member.
     ///
     /// GeoTIFFs are read in place: only their headers are read now. So are raw-layout rasters (SRTM
-    /// tiles, EHdr, ENVI, SAGA, ERS, Idrisi and Surfer 6 grids), JPEG 2000, GRIB and Zarr; other
-    /// formats are read whole.
+    /// tiles, EHdr, ENVI, SAGA, ERS, Idrisi and Surfer 6 grids), non-interlaced PNG, baseline and
+    /// progressive JPEG (with DCT-scaled 1/2, 1/4 and 1/8 overviews), JPEG 2000, GRIB and Zarr;
+    /// other formats are read whole.
     ///
     /// A raster that declares more than the options `TERRIO_MAX_DECLARED_BYTES` (width x height x
     /// bands x bytes per sample) or `TERRIO_MAX_BANDS` allow, when they are set, is refused with

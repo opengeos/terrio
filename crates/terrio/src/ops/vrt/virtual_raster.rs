@@ -2542,7 +2542,9 @@ mod tests {
         assert!(reads_by_window(one(rgb, 20, "nearest")));
         assert!(!reads_by_window(one(rgb, 20, "lanczos")));
         assert!(!reads_by_window(one(&vrt, 20, "nearest")));
-        assert!(!reads_by_window(one("/elsewhere/image.png", 20, "nearest")));
+        assert!(reads_by_window(one("/elsewhere/image.png", 20, "nearest")));
+        assert!(reads_by_window(one("/elsewhere/image.jpg", 20, "nearest")));
+        assert!(!reads_by_window(one("/elsewhere/image.webp", 20, "nearest")));
         // Supplied sources are judged by how they read: a GeoTIFF read in place does, a VRT
         // downsampling its own source by Lanczos does not.
         let supplied = |name: &str, source: LazyRaster| {

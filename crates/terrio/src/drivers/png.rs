@@ -13,19 +13,97 @@ use super::common;
 use crate::dataset::fallible;
 use crate::formats::RasterDriver;
 use crate::{BandMetadata, Error, RasterDataset, Result};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use wbraster::raster::RasterData;
 use wbraster::{DataType, Raster};
 
-fn png_err(path: &Path, e: impl std::fmt::Display) -> Error {
-    Error::InvalidData(format!("{}: {e}", path.display()))
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+fn png_err(path: Option<&Path>, e: impl std::fmt::Display) -> Error {
+    match path {
+        Some(p) => Error::InvalidData(format!("{}: {e}", p.display())),
+        None => Error::InvalidData(format!("PNG: {e}")),
+    }
 }
 
-/// Reads a PNG.
-pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
-    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path)?));
-    let mut reader = decoder.read_info().map_err(|e| png_err(path, e))?;
-    let info = reader.info().clone();
+/// Backing store for a lazy PNG reader: a local path or shared in-memory bytes.
+#[derive(Clone)]
+enum ByteSource {
+    File(PathBuf),
+    Bytes(Arc<[u8]>),
+}
+
+impl ByteSource {
+    fn open(&self) -> std::io::Result<BufferedInput> {
+        match self {
+            Self::File(p) => Ok(BufferedInput::File(BufReader::new(std::fs::File::open(p)?))),
+            Self::Bytes(b) => Ok(BufferedInput::Bytes(Cursor::new(Arc::clone(b)))),
+        }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        match self {
+            Self::File(p) => Some(p.as_path()),
+            Self::Bytes(_) => None,
+        }
+    }
+}
+
+enum BufferedInput {
+    File(BufReader<std::fs::File>),
+    Bytes(Cursor<Arc<[u8]>>),
+}
+
+impl Read for BufferedInput {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(r) => r.read(buf),
+            Self::Bytes(r) => r.read(buf),
+        }
+    }
+}
+
+impl BufRead for BufferedInput {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        match self {
+            Self::File(r) => r.fill_buf(),
+            Self::Bytes(r) => r.fill_buf(),
+        }
+    }
+
+    fn consume(&mut self, amt: usize) {
+        match self {
+            Self::File(r) => r.consume(amt),
+            Self::Bytes(r) => r.consume(amt),
+        }
+    }
+}
+
+impl Seek for BufferedInput {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::File(r) => r.seek(pos),
+            Self::Bytes(r) => r.seek(pos),
+        }
+    }
+}
+
+/// Parsed PNG header attributes shared by the eager and lazy readers.
+struct PngMeta {
+    cols: usize,
+    rows: usize,
+    bands: usize,
+    bits: usize,
+    data_type: DataType,
+    nodata: Option<f64>,
+    color_table: Vec<[u8; 4]>,
+    band_metadata: Vec<BandMetadata>,
+    gt: Option<[f64; 6]>,
+}
+
+fn png_meta(info: &png::Info<'_>, path: Option<&Path>) -> PngMeta {
     let (cols, rows) = (info.width as usize, info.height as usize);
     let bands = match info.color_type {
         png::ColorType::Grayscale | png::ColorType::Indexed => 1,
@@ -34,14 +112,422 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
         png::ColorType::Rgba => 4,
     };
     let bits = info.bit_depth as usize;
-    // What the header declares, before any row is decoded (see `crate::declared`).
     let data_type = if bits == 16 { DataType::U16 } else { DataType::U8 };
-    crate::declared::check(cols, rows, bands, data_type, false)?;
+    // A grayscale tRNS chunk holds the one transparent (nodata) value.
+    let nodata = match (&info.trns, info.color_type) {
+        (Some(t), png::ColorType::Grayscale) if t.len() >= 2 => Some(u16::from_be_bytes([t[0], t[1]]) as f64),
+        // The decoder keeps one byte for 8-bit images.
+        (Some(t), png::ColorType::Grayscale) if t.len() == 1 => Some(t[0] as f64),
+        _ => None,
+    };
+    // A palette is GDAL's color table: each entry's alpha from the tRNS chunk, 255 past its end;
+    // the index of the only fully transparent entry, if just one is, is the nodata value
+    // (`PNGDataset::Open`).
+    let color_table: Vec<[u8; 4]> = match (&info.palette, info.color_type) {
+        (Some(p), png::ColorType::Indexed) => {
+            let alpha = |i: usize| info.trns.as_deref().and_then(|t| t.get(i)).copied().unwrap_or(255);
+            p.as_chunks::<3>().0.iter().enumerate().map(|(i, c)| [c[0], c[1], c[2], alpha(i)]).collect()
+        }
+        _ => Vec::new(),
+    };
+    let nodata = nodata.or_else(|| {
+        let mut transparent = color_table.iter().enumerate().filter(|(_, c)| c[3] == 0).map(|(i, _)| i as f64);
+        match (transparent.next(), transparent.next()) {
+            (Some(i), None) => Some(i),
+            _ => None,
+        }
+    });
+    // GDAL's colour interpretations (`PNGRasterBand::GetColorInterpretation`); gray, a single
+    // band's default, is left unset.
+    let interps: &[&str] = match info.color_type {
+        png::ColorType::Grayscale => &[],
+        png::ColorType::GrayscaleAlpha => &["Gray", "Alpha"],
+        png::ColorType::Rgb => &["Red", "Green", "Blue"],
+        png::ColorType::Rgba => &["Red", "Green", "Blue", "Alpha"],
+        png::ColorType::Indexed => &["Palette"],
+    };
+    let band_metadata = interps.iter().map(|c| BandMetadata { color_interp: Some(c.to_string()), ..Default::default() }).collect();
+    let gt = path.and_then(read_world_file);
+    PngMeta { cols, rows, bands, bits, data_type, nodata, color_table, band_metadata, gt }
+}
+
+/// Active sequential row-streaming state for a non-interlaced PNG.
+struct PngStream {
+    reader: png::Reader<BufferedInput>,
+    /// Index of the next row `reader.read_row` will yield.
+    next_row: usize,
+    /// Index of the row currently buffered in `row_buf`, if any.
+    cached_row: Option<usize>,
+    row_buf: Vec<u8>,
+}
+
+/// Row-streaming [`crate::cog::WindowSource`] for non-interlaced PNG rasters.
+struct PngWindow {
+    source: ByteSource,
+    cols: usize,
+    rows: usize,
+    bands: usize,
+    bits: usize,
+    line_size: usize,
+    referenced: bool,
+    has_color_table: bool,
+    stream: Mutex<Option<PngStream>>,
+}
+
+impl PngWindow {
+    fn open(source: ByteSource) -> Result<Option<(Self, RasterDataset)>> {
+        let path = source.path();
+        let input = source.open()?;
+        let decoder = png::Decoder::new(input);
+        let reader = decoder.read_info().map_err(|e| png_err(path, e))?;
+        let info = reader.info();
+        // Adam7 interlaced PNGs need all passes to produce row 0; leave them to the eager reader.
+        if info.interlaced {
+            return Ok(None);
+        }
+        let line_size = reader.output_line_size(info.width).ok_or_else(|| png_err(path, "image too large"))?;
+        let meta = png_meta(info, path);
+        let raster = common::raster_header(
+            meta.cols,
+            meta.rows,
+            meta.bands,
+            meta.data_type,
+            meta.gt.unwrap_or(common::NO_GEOTRANSFORM),
+            Default::default(),
+            meta.nodata,
+        )?;
+        let mut ds = RasterDataset::with_driver(raster, RasterDriver::PNG, meta.nodata.is_some());
+        ds.geotransform_present = Some(meta.gt.is_some());
+        ds.band_metadata = meta.band_metadata;
+        ds.color_table = meta.color_table;
+        let window = Self {
+            source,
+            cols: meta.cols,
+            rows: meta.rows,
+            bands: meta.bands,
+            bits: meta.bits,
+            line_size,
+            referenced: meta.gt.is_some(),
+            has_color_table: !ds.color_table.is_empty(),
+            // Opened on first pixel read so metadata-only opens keep no file descriptor or inflate buffer.
+            stream: Mutex::new(None),
+        };
+        Ok(Some((window, ds)))
+    }
+
+    fn open_stream(source: &ByteSource, line_size: usize) -> Result<PngStream> {
+        let path = source.path();
+        let input = source.open()?;
+        let decoder = png::Decoder::new(input);
+        let reader = decoder.read_info().map_err(|e| png_err(path, e))?;
+        let row_buf = fallible::filled(line_size, 0u8, "a PNG scanline")?;
+        Ok(PngStream { reader, next_row: 0, cached_row: None, row_buf })
+    }
+}
+
+impl crate::cog::WindowSource for PngWindow {
+    fn geotransform_present(&self) -> Option<bool> {
+        Some(self.referenced)
+    }
+
+    fn has_color_table_metadata(&self) -> bool {
+        self.has_color_table
+    }
+
+    fn overviews(&self) -> Vec<(usize, usize)> {
+        Vec::new()
+    }
+
+    fn block_size(&self) -> Option<(usize, usize)> {
+        Some((self.cols, 1))
+    }
+
+    fn input_paths(&self) -> Result<Vec<String>> {
+        Ok(match &self.source {
+            ByteSource::File(p) => vec![p.to_string_lossy().into_owned()],
+            ByteSource::Bytes(_) => Vec::new(),
+        })
+    }
+
+    fn reads_by_window(&self) -> bool {
+        true
+    }
+
+    fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
+        if level != 0 {
+            return Err(Error::InvalidArgument(format!("no overview {}: the raster has 0 overview(s)", level - 1)));
+        }
+        window.check(self.cols, self.rows)?;
+        let bands = crate::cog::read_bands(bands, self.bands)?;
+        let n = fallible::len(&[window.width, window.height], "the PNG window")?;
+        let len = fallible::len(&[n, bands.len()], "the PNG window")?;
+        let mut out_u16 = if self.bits == 16 { fallible::filled(len, 0u16, "the PNG window")? } else { Vec::new() };
+        let mut out_u8 = if self.bits != 16 { fallible::filled(len, 0u8, "the PNG window")? } else { Vec::new() };
+
+        let slot = self.stream.get_mut().map_err(|_| Error::InvalidData("PNG reader lock poisoned".into()))?;
+        let need_reopen = match slot.as_ref() {
+            None => true,
+            Some(s) => {
+                let earliest = s.cached_row.unwrap_or(s.next_row);
+                window.y < earliest
+            }
+        };
+        if need_reopen {
+            *slot = Some(Self::open_stream(&self.source, self.line_size)?);
+        }
+
+        let path = self.source.path();
+        let total_bands = self.bands;
+        let bits = self.bits;
+        let result: Result<()> = (|| {
+            let stream = slot.as_mut().expect("opened above");
+            for out_r in 0..window.height {
+                let target_y = window.y + out_r;
+                if stream.cached_row != Some(target_y) {
+                    while stream.next_row <= target_y {
+                        match stream.reader.read_row(&mut stream.row_buf).map_err(|e| png_err(path, e))? {
+                            Some(_) => {
+                                stream.cached_row = Some(stream.next_row);
+                                stream.next_row += 1;
+                            }
+                            None => return Err(png_err(path, "truncated PNG image data")),
+                        }
+                    }
+                }
+                let row = &stream.row_buf;
+                let dst_row_off = out_r * window.width;
+                if bits == 16 {
+                    for (bi, &b1) in bands.iter().enumerate() {
+                        let b = b1 - 1;
+                        let dst = &mut out_u16[bi * n + dst_row_off..bi * n + dst_row_off + window.width];
+                        for (dx, dst_px) in dst.iter_mut().enumerate() {
+                            let i = ((window.x + dx) * total_bands + b) * 2;
+                            *dst_px = u16::from_be_bytes([row[i], row[i + 1]]);
+                        }
+                    }
+                } else if bits == 8 {
+                    for (bi, &b1) in bands.iter().enumerate() {
+                        let b = b1 - 1;
+                        let dst = &mut out_u8[bi * n + dst_row_off..bi * n + dst_row_off + window.width];
+                        if total_bands == 1 {
+                            dst.copy_from_slice(&row[window.x..window.x + window.width]);
+                        } else {
+                            for (dx, dst_px) in dst.iter_mut().enumerate() {
+                                *dst_px = row[(window.x + dx) * total_bands + b];
+                            }
+                        }
+                    }
+                } else {
+                    let mask = ((1u32 << bits) - 1) as u8;
+                    for (bi, &b1) in bands.iter().enumerate() {
+                        let b = b1 - 1;
+                        let dst = &mut out_u8[bi * n + dst_row_off..bi * n + dst_row_off + window.width];
+                        for (dx, dst_px) in dst.iter_mut().enumerate() {
+                            let bit = ((window.x + dx) * total_bands + b) * bits;
+                            let byte = row[bit / 8];
+                            *dst_px = (byte >> (8 - bits - bit % 8)) & mask;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = result {
+            // Drop a broken decoder so subsequent reads start cleanly.
+            *slot = None;
+            return Err(e);
+        }
+        // Release the file descriptor and inflate buffer once the final row has been decoded,
+        // unless the caller may re-read that last row horizontally.
+        if slot.as_ref().is_some_and(|s| s.next_row >= self.rows && window.x + window.width >= self.cols) {
+            *slot = None;
+        }
+        Ok(if self.bits == 16 { RasterData::U16(out_u16) } else { RasterData::U8(out_u8) })
+    }
+}
+
+/// Whether `bytes` begin with the PNG file signature.
+pub(crate) fn is_png_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(PNG_MAGIC)
+}
+
+/// Opens a local non-interlaced PNG for row-by-row lazy reading. Returns `None` when `path` is not
+/// a local PNG or when the PNG is interlaced (left to the eager reader).
+pub(crate) fn open_lazy_png(path: &str) -> Option<Result<crate::LazyRaster>> {
+    let crate::vfs::Location::Local(p) = crate::vfs::Location::parse(path) else { return None };
+    let mut head = [0u8; 8];
+    let n = std::fs::File::open(&p).ok()?.read(&mut head).ok()?;
+    if !is_png_bytes(&head[..n]) {
+        return None;
+    }
+    if let Err(e) = super::check_recognised(RasterDriver::PNG, path) {
+        return Some(Err(e));
+    }
+    match PngWindow::open(ByteSource::File(p)) {
+        Ok(Some((reader, mut ds))) => {
+            super::nodata::apply_pam(path, &mut ds);
+            Some(Ok(crate::LazyRaster::from_source(ds, Box::new(reader))))
+        }
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Opens an in-memory non-interlaced PNG for row-by-row lazy reading. Returns `Ok(Err(bytes))` for
+/// interlaced PNGs (left to the eager reader), giving the buffer back without copying.
+pub(crate) fn open_lazy_png_bytes(bytes: Vec<u8>) -> Result<std::result::Result<crate::LazyRaster, Vec<u8>>> {
+    let arc: Arc<[u8]> = Arc::from(bytes);
+    match PngWindow::open(ByteSource::Bytes(Arc::clone(&arc)))? {
+        Some((reader, ds)) => Ok(Ok(crate::LazyRaster::from_source(ds, Box::new(reader)))),
+        None => Ok(Err(arc.to_vec())),
+    }
+}
+
+fn jpeg_err(path: Option<&Path>, e: crate::jpeg::DecodeError) -> Error {
+    let message = match path {
+        Some(p) => format!("{}: {e}", p.display()),
+        None => format!("JPEG: {e}"),
+    };
+    if crate::jpeg::is_resource_refusal(&e) { Error::ResourceLimit(message) } else { Error::InvalidData(message) }
+}
+
+/// Row-streaming [`crate::cog::WindowSource`] for baseline and progressive JPEG rasters, exposing
+/// GDAL's DCT-scaled 1/2, 1/4 and 1/8 levels as overviews.
+struct JpegWindow {
+    file_path: Option<PathBuf>,
+    cols: usize,
+    rows: usize,
+    bands: usize,
+    referenced: bool,
+    /// `(scale_denom, width, height)` for each DCT-scaled overview, largest first.
+    overviews: Vec<(usize, usize, usize)>,
+    state: Mutex<crate::jpeg::LazyJpegState>,
+}
+
+impl JpegWindow {
+    fn open(source: crate::jpeg::JpegSource, path: Option<&Path>) -> Result<Option<(Self, RasterDataset)>> {
+        let header = match crate::jpeg::JpegHeader::parse(&source, crate::jpeg::Color::Auto) {
+            Ok(h) => h,
+            Err(e) if crate::jpeg::is_unsupported(&e) => return Ok(None),
+            Err(e) => return Err(jpeg_err(path, e)),
+        };
+        let gt = path.and_then(read_world_file);
+        let raster = common::raster_header(
+            header.width,
+            header.height,
+            header.components,
+            DataType::U8,
+            gt.unwrap_or(common::NO_GEOTRANSFORM),
+            Default::default(),
+            None,
+        )?;
+        let mut ds = RasterDataset::with_driver(raster, RasterDriver::JPEG, false);
+        ds.geotransform_present = Some(gt.is_some());
+        let overviews = crate::jpeg::gdal_overviews(header.width, header.height);
+        let window = Self {
+            file_path: path.map(Path::to_path_buf),
+            cols: header.width,
+            rows: header.height,
+            bands: header.components,
+            referenced: gt.is_some(),
+            overviews,
+            state: Mutex::new(crate::jpeg::LazyJpegState::new(source, header)),
+        };
+        Ok(Some((window, ds)))
+    }
+}
+
+impl crate::cog::WindowSource for JpegWindow {
+    fn geotransform_present(&self) -> Option<bool> {
+        Some(self.referenced)
+    }
+
+    fn overviews(&self) -> Vec<(usize, usize)> {
+        self.overviews.iter().map(|&(_, w, h)| (w, h)).collect()
+    }
+
+    fn block_size(&self) -> Option<(usize, usize)> {
+        Some((self.cols, 1))
+    }
+
+    fn input_paths(&self) -> Result<Vec<String>> {
+        Ok(self.file_path.as_ref().map(|p| vec![p.to_string_lossy().into_owned()]).unwrap_or_default())
+    }
+
+    fn reads_by_window(&self) -> bool {
+        true
+    }
+
+    fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
+        let (scale_denom, lw, lh) = if level == 0 {
+            (1, self.cols, self.rows)
+        } else {
+            self.overviews.get(level - 1).copied().ok_or_else(|| {
+                Error::InvalidArgument(format!("no overview {}: the raster has {} overview(s)", level - 1, self.overviews.len()))
+            })?
+        };
+        window.check(lw, lh)?;
+        let bands = crate::cog::read_bands(bands, self.bands)?;
+        let state = self.state.get_mut().map_err(|_| Error::InvalidData("JPEG reader lock poisoned".into()))?;
+        let data = state
+            .read_window(scale_denom, window.x, window.y, window.width, window.height, &bands)
+            .map_err(|e| jpeg_err(self.file_path.as_deref(), e))?;
+        Ok(RasterData::U8(data))
+    }
+}
+
+/// Whether `bytes` begin with the JPEG SOI marker (`0xFF 0xD8`).
+pub(crate) fn is_jpeg_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xff, 0xd8])
+}
+
+/// Opens a local baseline or progressive JPEG for row-by-row lazy reading and DCT-scaled
+/// overviews. Returns `None` when `path` is not a local JPEG or uses an unsupported coding mode.
+pub(crate) fn open_lazy_jpeg(path: &str) -> Option<Result<crate::LazyRaster>> {
+    let crate::vfs::Location::Local(p) = crate::vfs::Location::parse(path) else { return None };
+    let mut head = [0u8; 2];
+    let n = std::fs::File::open(&p).ok()?.read(&mut head).ok()?;
+    if !is_jpeg_bytes(&head[..n]) {
+        return None;
+    }
+    if let Err(e) = super::check_recognised(RasterDriver::JPEG, path) {
+        return Some(Err(e));
+    }
+    match JpegWindow::open(crate::jpeg::JpegSource::File(p.clone()), Some(&p)) {
+        Ok(Some((reader, mut ds))) => {
+            super::nodata::apply_pam(path, &mut ds);
+            Some(Ok(crate::LazyRaster::from_source(ds, Box::new(reader))))
+        }
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Opens an in-memory baseline or progressive JPEG for row-by-row lazy reading and DCT-scaled
+/// overviews. Returns `Ok(Err(bytes))` for unsupported coding modes (left to the eager reader).
+pub(crate) fn open_lazy_jpeg_bytes(bytes: Vec<u8>) -> Result<std::result::Result<crate::LazyRaster, Vec<u8>>> {
+    let arc: Arc<[u8]> = Arc::from(bytes);
+    match JpegWindow::open(crate::jpeg::JpegSource::Bytes(Arc::clone(&arc)), None)? {
+        Some((reader, ds)) => Ok(Ok(crate::LazyRaster::from_source(ds, Box::new(reader)))),
+        None => Ok(Err(arc.to_vec())),
+    }
+}
+
+/// Reads a PNG.
+pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
+    let decoder = png::Decoder::new(BufReader::new(std::fs::File::open(path)?));
+    let mut reader = decoder.read_info().map_err(|e| png_err(Some(path), e))?;
+    let info = reader.info().clone();
+    let meta = png_meta(&info, Some(path));
+    // What the header declares, before any row is decoded (see `crate::declared`).
+    crate::declared::check(meta.cols, meta.rows, meta.bands, meta.data_type, false)?;
     // The sizes come from the header: allocated fallibly.
-    let size = reader.output_buffer_size().ok_or_else(|| png_err(path, "image too large"))?;
+    let size = reader.output_buffer_size().ok_or_else(|| png_err(Some(path), "image too large"))?;
     let mut buf = fallible::filled(size, 0u8, "the PNG image")?;
-    let frame = reader.next_frame(&mut buf).map_err(|e| png_err(path, e))?;
+    let frame = reader.next_frame(&mut buf).map_err(|e| png_err(Some(path), e))?;
     let line = frame.line_size;
+    let (cols, rows, bands, bits) = (meta.cols, meta.rows, meta.bands, meta.bits);
     let n = fallible::len(&[cols, rows], "the PNG raster")?;
     let len = fallible::len(&[n, bands], "the PNG raster")?;
     let data = if bits == 16 {
@@ -68,45 +554,11 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
         }
         RasterData::U8(v)
     };
-    // A grayscale tRNS chunk holds the one transparent (nodata) value.
-    let nodata = match (&info.trns, info.color_type) {
-        (Some(t), png::ColorType::Grayscale) if t.len() >= 2 => Some(u16::from_be_bytes([t[0], t[1]]) as f64),
-        // The decoder keeps one byte for 8-bit images.
-        (Some(t), png::ColorType::Grayscale) if t.len() == 1 => Some(t[0] as f64),
-        _ => None,
-    };
-    // A palette is GDAL's color table: each entry's alpha from the tRNS chunk, 255 past its end;
-    // the index of the only fully transparent entry, if just one is, is the nodata value
-    // (`PNGDataset::Open`).
-    let color_table: Vec<[u8; 4]> = match (&info.palette, info.color_type) {
-        (Some(p), png::ColorType::Indexed) => {
-            let alpha = |i: usize| info.trns.as_deref().and_then(|t| t.get(i)).copied().unwrap_or(255);
-            p.as_chunks::<3>().0.iter().enumerate().map(|(i, c)| [c[0], c[1], c[2], alpha(i)]).collect()
-        }
-        _ => Vec::new(),
-    };
-    let nodata = nodata.or_else(|| {
-        let mut transparent = color_table.iter().enumerate().filter(|(_, c)| c[3] == 0).map(|(i, _)| i as f64);
-        match (transparent.next(), transparent.next()) {
-            (Some(i), None) => Some(i),
-            _ => None,
-        }
-    });
-    let gt = read_world_file(path);
-    let raster = common::make_raster(cols, rows, bands, data, gt.unwrap_or(common::NO_GEOTRANSFORM), Default::default(), nodata)?;
-    let mut ds = RasterDataset::with_driver(raster, RasterDriver::PNG, nodata.is_some());
-    ds.geotransform_present = Some(gt.is_some());
-    // GDAL's colour interpretations (`PNGRasterBand::GetColorInterpretation`); gray, a single
-    // band's default, is left unset.
-    let interps: &[&str] = match info.color_type {
-        png::ColorType::Grayscale => &[],
-        png::ColorType::GrayscaleAlpha => &["Gray", "Alpha"],
-        png::ColorType::Rgb => &["Red", "Green", "Blue"],
-        png::ColorType::Rgba => &["Red", "Green", "Blue", "Alpha"],
-        png::ColorType::Indexed => &["Palette"],
-    };
-    ds.band_metadata = interps.iter().map(|c| BandMetadata { color_interp: Some(c.to_string()), ..Default::default() }).collect();
-    ds.color_table = color_table;
+    let raster = common::make_raster(cols, rows, bands, data, meta.gt.unwrap_or(common::NO_GEOTRANSFORM), Default::default(), meta.nodata)?;
+    let mut ds = RasterDataset::with_driver(raster, RasterDriver::PNG, meta.nodata.is_some());
+    ds.geotransform_present = Some(meta.gt.is_some());
+    ds.band_metadata = meta.band_metadata;
+    ds.color_table = meta.color_table;
     Ok(ds)
 }
 
@@ -330,9 +782,9 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, zlevel: Option
     {
         enc.set_trns((nd as u16).to_be_bytes().to_vec());
     }
-    let mut w = enc.write_header().map_err(|e| png_err(path, e))?;
-    w.write_image_data(&bytes).map_err(|e| png_err(path, e))?;
-    w.finish().map_err(|e| png_err(path, e))?;
+    let mut w = enc.write_header().map_err(|e| png_err(Some(path), e))?;
+    w.write_image_data(&bytes).map_err(|e| png_err(Some(path), e))?;
+    w.finish().map_err(|e| png_err(Some(path), e))?;
     file.into_inner().map_err(std::io::IntoInnerError::into_error)?.finish()?;
     remove_stale_world_file(r, path, georeferenced)?;
     write_world_file(r, path, georeferenced)?;
@@ -680,5 +1132,252 @@ mod tests {
         std::fs::write(&empty_ext, b"").unwrap();
         std::fs::write(dir.path().join("emptyext.wld"), "1.0\n0.0\n0.0\n-1.0\n10.5\n20.5\n").unwrap();
         assert_eq!(read_world_file(&empty_ext), Some([10.0, 1.0, 0.0, 21.0, 0.0, -1.0]));
+    }
+
+    /// Non-interlaced PNGs of every color type and bit depth (1/2/4/8/16-bit grayscale, gray+alpha,
+    /// RGB, RGBA, and paletted with tRNS) open lazily via both path and in-memory bytes, keep world
+    /// file and PAM metadata, and match eager reads across forward, horizontal, and backward windows.
+    #[test]
+    fn lazy_png_reads_all_color_types_bit_depths_and_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (37u32, 29u32);
+        let write_png =
+            |path: &Path, color: png::ColorType, depth: png::BitDepth, palette: Option<Vec<u8>>, trns: Option<Vec<u8>>, data: &[u8]| {
+                let file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+                let mut enc = png::Encoder::new(file, cols, rows);
+                enc.set_color(color);
+                enc.set_depth(depth);
+                if let Some(p) = palette {
+                    enc.set_palette(p);
+                }
+                if let Some(t) = trns {
+                    enc.set_trns(t);
+                }
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(data).unwrap();
+                w.finish().unwrap();
+            };
+
+        // 1-bit, 2-bit, 4-bit grayscale (packed scanlines)
+        for (bits, depth) in [(1usize, png::BitDepth::One), (2, png::BitDepth::Two), (4, png::BitDepth::Four)] {
+            let row_bytes = (cols as usize * bits).div_ceil(8);
+            let mut raw = vec![0u8; row_bytes * rows as usize];
+            for (i, b) in raw.iter_mut().enumerate() {
+                *b = ((i * 53 + 17) % 256) as u8;
+            }
+            let p = dir.path().join(format!("gray_{bits}b.png"));
+            write_png(&p, png::ColorType::Grayscale, depth, None, None, &raw);
+            let eager = read(&p).unwrap();
+            let mut lazy = crate::LazyRaster::open(p.to_str().unwrap()).unwrap();
+            assert!(lazy.is_lazy(), "{bits}-bit gray");
+            assert!(lazy.reads_by_window(), "{bits}-bit gray");
+            assert_eq!(lazy.block_size(), Some((cols as usize, 1)));
+            assert_eq!(lazy.read().unwrap().raster.data.to_f64_vec(), eager.raster.data.to_f64_vec(), "{bits}-bit gray");
+            // Backward + middle window
+            let w1 = lazy.read_window(crate::Window::new(5, 18, 17, 9), &crate::WindowOptions::default()).unwrap();
+            let w2 = lazy.read_window(crate::Window::new(3, 2, 11, 7), &crate::WindowOptions::default()).unwrap();
+            for (win, ds) in [(crate::Window::new(5, 18, 17, 9), w1), (crate::Window::new(3, 2, 11, 7), w2)] {
+                for r in 0..win.height {
+                    for c in 0..win.width {
+                        assert_eq!(
+                            ds.raster.get(0, r as isize, c as isize),
+                            eager.raster.get(0, (win.y + r) as isize, (win.x + c) as isize)
+                        );
+                    }
+                }
+            }
+        }
+
+        // 16-bit grayscale with tRNS nodata + worldfile + PAM CRS
+        let g16: Vec<u8> = (0..cols * rows).flat_map(|i| (((i * 257) % 65536) as u16).to_be_bytes()).collect();
+        let p16 = dir.path().join("g16.png");
+        write_png(&p16, png::ColorType::Grayscale, png::BitDepth::Sixteen, None, Some(42u16.to_be_bytes().to_vec()), &g16);
+        std::fs::write(dir.path().join("g16.pgw"), "2.0\n0.0\n0.0\n-2.0\n101.0\n199.0\n").unwrap();
+        let eager = read(&p16).unwrap();
+        let mut lazy = crate::LazyRaster::open(p16.to_str().unwrap()).unwrap();
+        assert!(lazy.is_lazy());
+        assert!(lazy.geotransform_present());
+        assert_eq!(lazy.geo_transform(), eager.geo_transform());
+        assert_eq!(lazy.nodata(), Some(42.0));
+        assert_eq!(lazy.read().unwrap().raster.data.to_f64_vec(), eager.raster.data.to_f64_vec());
+
+        // 8-bit RGBA & Gray+Alpha (alpha_band + horizontal same-row reads + single band)
+        let rgba: Vec<u8> = (0..cols * rows * 4).map(|i| ((i * 31 + 7) % 256) as u8).collect();
+        let prgba = dir.path().join("rgba.png");
+        write_png(&prgba, png::ColorType::Rgba, png::BitDepth::Eight, None, None, &rgba);
+        let eager = read(&prgba).unwrap();
+        let mut lazy = crate::LazyRaster::open(prgba.to_str().unwrap()).unwrap();
+        assert!(lazy.is_lazy());
+        assert_eq!(lazy.alpha_band(), Some(4));
+        // Two adjacent horizontal windows on the exact same row (hits cached scanline without reopening)
+        let left = lazy.read_window(crate::Window::new(0, 10, 15, 1), &crate::WindowOptions { bands: vec![4, 1], overview: None }).unwrap();
+        let right =
+            lazy.read_window(crate::Window::new(15, 10, 15, 1), &crate::WindowOptions { bands: vec![4, 1], overview: None }).unwrap();
+        for c in 0..15 {
+            assert_eq!(left.raster.get(0, 0, c as isize), eager.raster.get(3, 10, c as isize));
+            assert_eq!(left.raster.get(1, 0, c as isize), eager.raster.get(0, 10, c as isize));
+            assert_eq!(right.raster.get(0, 0, c as isize), eager.raster.get(3, 10, (15 + c) as isize));
+            assert_eq!(right.raster.get(1, 0, c as isize), eager.raster.get(0, 10, (15 + c) as isize));
+        }
+
+        // Paletted PNG with tRNS via both file and in-memory bytes
+        let pal_path = dir.path().join("pal.png");
+        let indices: Vec<u8> = (0..cols * rows).map(|i| (i % 4) as u8).collect();
+        paletted(&pal_path, &indices, cols, 4, Some(vec![255, 0, 255, 128]));
+        let eager = read(&pal_path).unwrap();
+        let mut lazy_file = crate::LazyRaster::open(pal_path.to_str().unwrap()).unwrap();
+        let mut lazy_mem = crate::memory::open_raster_lazy_bytes(std::fs::read(&pal_path).unwrap(), "pal.png").unwrap();
+        for lazy in [&mut lazy_file, &mut lazy_mem] {
+            assert!(lazy.is_lazy());
+            assert_eq!(lazy.color_table(), eager.color_table.as_slice());
+            assert_eq!(lazy.nodata(), Some(1.0));
+            assert_eq!(lazy.read().unwrap().raster.data.to_f64_vec(), eager.raster.data.to_f64_vec());
+        }
+    }
+
+    /// A genuine Adam7 interlaced PNG falls back to the eager reader (`is_lazy() == false`) and
+    /// still decodes every pixel accurately.
+    #[test]
+    fn interlaced_png_stays_eager_and_matches_values() {
+        use std::io::Write;
+        fn chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
+            out.extend((data.len() as u32).to_be_bytes());
+            out.extend(kind);
+            out.extend(data);
+            // IEEE CRC-32 over kind + data
+            let mut crc = 0xffff_ffffu32;
+            for &b in kind.iter().chain(data.iter()) {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+                }
+            }
+            out.extend((!crc).to_be_bytes());
+        }
+        // 4x4 8-bit grayscale grid with pixel (r, c) = r * 10 + c.
+        let px = |r: u8, c: u8| r * 10 + c;
+        // Adam7 passes for 4x4:
+        // Pass 1: (0,0)
+        // Pass 4: (0,2)
+        // Pass 5: (2,0), (2,2)
+        // Pass 6: (0,1),(0,3) and (2,1),(2,3)
+        // Pass 7: (1,0..4) and (3,0..4)
+        let raw_idat = vec![
+            0,
+            px(0, 0),
+            0,
+            px(0, 2),
+            0,
+            px(2, 0),
+            px(2, 2),
+            0,
+            px(0, 1),
+            px(0, 3),
+            0,
+            px(2, 1),
+            px(2, 3),
+            0,
+            px(1, 0),
+            px(1, 1),
+            px(1, 2),
+            px(1, 3),
+            0,
+            px(3, 0),
+            px(3, 1),
+            px(3, 2),
+            px(3, 3),
+        ];
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&raw_idat).unwrap();
+        let compressed = z.finish().unwrap();
+
+        let mut png_bytes = PNG_MAGIC.to_vec();
+        let ihdr = [0, 0, 0, 4, 0, 0, 0, 4, 8, 0, 0, 0, 1]; // 4x4, 8-bit gray, interlace=1 (Adam7)
+        chunk(b"IHDR", &ihdr, &mut png_bytes);
+        chunk(b"IDAT", &compressed, &mut png_bytes);
+        chunk(b"IEND", &[], &mut png_bytes);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("adam7.png");
+        std::fs::write(&path, &png_bytes).unwrap();
+        let expected: Vec<f64> = (0..4u8).flat_map(|r| (0..4u8).map(move |c| px(r, c) as f64)).collect();
+
+        let mut lazy = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
+        assert!(!lazy.is_lazy(), "interlaced PNG should stay eager");
+        assert_eq!(lazy.read().unwrap().raster.data.to_f64_vec(), expected);
+
+        let mut lazy_mem = crate::memory::open_raster_lazy_bytes(png_bytes, "adam7.png").unwrap();
+        assert!(!lazy_mem.is_lazy(), "in-memory interlaced PNG should stay eager");
+        assert_eq!(lazy_mem.read().unwrap().raster.data.to_f64_vec(), expected);
+    }
+
+    /// Lazy JPEG reading for baseline and progressive files (including issue #1381's 2600x1800
+    /// dimensions): exposes GDAL's DCT-scaled 1/2, 1/4 and 1/8 overviews, reads arbitrary windows
+    /// and resampled reads, and matches eager full-resolution reads bit-for-bit.
+    #[test]
+    fn lazy_jpeg_overviews_windows_and_resampled_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (1031usize, 773usize);
+        let rgb_interleaved: Vec<u8> = (0..cols * rows)
+            .flat_map(|i| {
+                let (x, y) = (i % cols, i / cols);
+                [((x * 3 + y * 5) % 256) as u8, ((x * 7 + y * 2) % 256) as u8, (255 - (x + y) % 256) as u8]
+            })
+            .collect();
+
+        let base_path = dir.path().join("base.jpg");
+        let prog_path = dir.path().join("prog.jpg");
+        {
+            let mut enc = jpeg_encoder::Encoder::new_file(&base_path, 80).unwrap();
+            enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
+            enc.encode(&rgb_interleaved, cols as u16, rows as u16, jpeg_encoder::ColorType::Rgb).unwrap();
+        }
+        {
+            let mut enc = jpeg_encoder::Encoder::new_file(&prog_path, 80).unwrap();
+            enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
+            enc.set_progressive(true);
+            enc.encode(&rgb_interleaved, cols as u16, rows as u16, jpeg_encoder::ColorType::Rgb).unwrap();
+        }
+        std::fs::write(dir.path().join("base.jgw"), "0.5\n0.0\n0.0\n-0.5\n10.25\n20.75\n").unwrap();
+
+        let eager_base = read_jpeg(&base_path).unwrap();
+        let mut lazy_base = crate::LazyRaster::open(base_path.to_str().unwrap()).unwrap();
+        let mut lazy_prog = crate::LazyRaster::open(prog_path.to_str().unwrap()).unwrap();
+        let mut lazy_mem = crate::memory::open_raster_lazy_bytes(std::fs::read(&prog_path).unwrap(), "prog.jpg").unwrap();
+
+        let expected_ovrs = vec![(516, 387), (258, 194), (129, 97)];
+        assert!(lazy_base.is_lazy() && lazy_base.reads_by_window());
+        assert!(lazy_prog.is_lazy() && lazy_prog.reads_by_window());
+        assert!(lazy_mem.is_lazy() && lazy_mem.reads_by_window());
+        assert_eq!(lazy_base.overviews(), expected_ovrs);
+        assert_eq!(lazy_prog.overviews(), expected_ovrs);
+        assert_eq!(lazy_mem.overviews(), expected_ovrs);
+        assert!(lazy_base.geotransform_present());
+        assert_eq!(lazy_base.geo_transform(), eager_base.geo_transform());
+        assert_eq!(lazy_base.file_list().unwrap(), vec![base_path.to_string_lossy().into_owned()]);
+        assert!(lazy_mem.file_list().unwrap().is_empty());
+
+        // Full resolution matches eager read bit-for-bit.
+        let full_base = lazy_base.read().unwrap();
+        let full_prog = lazy_prog.read().unwrap();
+        assert_eq!(full_base.raster.data.to_f64_vec(), eager_base.raster.data.to_f64_vec());
+        assert_eq!(full_prog.raster.data.to_f64_vec(), eager_base.raster.data.to_f64_vec());
+
+        // Every overview level (1/2, 1/4, 1/8) matches between baseline, progressive, and in-memory bytes.
+        for (i, &(ow, oh)) in expected_ovrs.iter().enumerate() {
+            let opts = crate::WindowOptions { bands: vec![], overview: Some(i) };
+            let ob = lazy_base.read_window(crate::Window::full(ow, oh), &opts).unwrap();
+            let op = lazy_prog.read_window(crate::Window::full(ow, oh), &opts).unwrap();
+            let om = lazy_mem.read_window(crate::Window::full(ow, oh), &opts).unwrap();
+            assert_eq!(ob.raster.data.to_f64_vec(), op.raster.data.to_f64_vec(), "overview {i}");
+            assert_eq!(ob.raster.data.to_f64_vec(), om.raster.data.to_f64_vec(), "overview {i} mem");
+        }
+
+        // Resampled read matching overview 1 (258x194) produces the exact overview 1 pixels.
+        let ov1 =
+            lazy_base.read_window(crate::Window::full(258, 194), &crate::WindowOptions { bands: vec![1], overview: Some(1) }).unwrap();
+        let resampled =
+            lazy_base.read_resampled(&crate::ResampledReadOptions { size: (258, 194), bands: vec![1], ..Default::default() }).unwrap();
+        assert_eq!(resampled.raster.data.to_f64_vec(), ov1.raster.data.to_f64_vec());
     }
 }

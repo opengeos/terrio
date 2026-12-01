@@ -77,6 +77,13 @@ least effort) to 9 (the most), 6 by default; another value is refused. PNG holds
 bands: Int8 is written as Byte and other types as UInt16, rounded and saturated, with a warning
 naming the declared and the written type. GDAL 3.13.3 warns too, but writes those types as Byte.
 
+Non-interlaced PNG and 8-bit Huffman baseline or progressive JPEG files are read lazily by rows
+through `LazyRaster::open` (and `open_raster_lazy_bytes`), keeping working memory proportional to
+the image width rather than the full image. Interlaced (Adam7) PNGs and arithmetic-coded or
+lossless JPEGs are read whole. JPEG files expose libjpeg's DCT-scaled 1/2, 1/4 and 1/8 sizes as
+overviews whenever `width / factor >= 128 || height / factor >= 128`, matching GDAL 3.13.3's
+overview dimensions and pixel values.
+
 A raster without a geotransform and without a CRS (`GEOREFERENCED=NO`, which `terrio.rio`,
 `translate`, `convert` and pipelines give a source without a geotransform) is written to PNG,
 JPEG and WebP without a world file, and to JPEG 2000 without a GeoJP2 box. A world file an earlier

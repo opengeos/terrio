@@ -392,6 +392,20 @@ fn open_raster_lazy_bytes_unchecked(bytes: Vec<u8>, name: &str) -> Result<LazyRa
         crate::drivers::check_recognised(RasterDriver::GRIB, name)?;
         return crate::drivers::grib::open_lazy_bytes(bytes);
     }
+    if crate::drivers::png::is_png_bytes(&bytes) {
+        crate::drivers::check_recognised(RasterDriver::PNG, name)?;
+        match crate::drivers::png::open_lazy_png_bytes(bytes)? {
+            Ok(r) => return Ok(r),
+            Err(b) => return open_raster_bytes(b, name).map(LazyRaster::from),
+        }
+    }
+    if crate::drivers::png::is_jpeg_bytes(&bytes) {
+        crate::drivers::check_recognised(RasterDriver::JPEG, name)?;
+        match crate::drivers::png::open_lazy_jpeg_bytes(bytes)? {
+            Ok(r) => return Ok(r),
+            Err(b) => return open_raster_bytes(b, name).map(LazyRaster::from),
+        }
+    }
     if codec::is_tiff(&bytes) {
         if let Some(r) = LazyRaster::from_tiff_bytes(bytes)? {
             return Ok(r);

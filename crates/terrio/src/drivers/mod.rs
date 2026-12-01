@@ -41,7 +41,7 @@ pub(crate) mod netcdf;
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) mod netcdf_write;
 pub(crate) mod nodata;
-mod png;
+pub(crate) mod png;
 mod rst;
 mod saga;
 #[cfg(feature = "sqlite")]
@@ -287,6 +287,12 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     }
     #[cfg(feature = "grib")]
     if let Some(result) = grib::open_lazy(path) {
+        return Some(result);
+    }
+    if let Some(result) = png::open_lazy_png(path) {
+        return Some(result);
+    }
+    if let Some(result) = png::open_lazy_jpeg(path) {
         return Some(result);
     }
     None

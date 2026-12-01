@@ -17,17 +17,25 @@
 // Derived from (translated to Rust and modified):
 //   libjpeg-turbo 3.2.1:
 //     src/jidctint.c
+//     src/jidctred.c
+//     src/jdmaster.c
+//     src/jdphuff.c
 //     src/jdsample.c
 //     src/jdcolor.c
 //     src/jdapimin.c
 
-//! A baseline JPEG decoder that reproduces libjpeg's output, as GDAL decodes JPEG with
-//! libjpeg(-turbo): the same integer IDCT (`jidctint.c`, the default "islow" method), "fancy"
-//! chroma upsampling (`jdsample.c`), and YCbCr to RGB conversion (`jdcolor.c`), bit for bit.
+//! A baseline and progressive JPEG decoder that reproduces libjpeg's output, as GDAL decodes JPEG
+//! with libjpeg(-turbo): the same integer IDCT (`jidctint.c`, the default "islow" method),
+//! DCT-scaled 1/2, 1/4 and 1/8 IDCTs (`jidctred.c`, `jdmaster.c`), "fancy" chroma upsampling
+//! (`jdsample.c`), and YCbCr to RGB conversion (`jdcolor.c`), bit for bit.
 //!
-//! It reads sequential Huffman-coded, 8-bit JPEG (baseline and extended), as libtiff writes in
-//! TIFF and GDAL in GeoPackage and MBTiles tiles; progressive and arithmetic-coded streams are
-//! left to other decoders.
+//! It reads 8-bit Huffman-coded sequential (baseline and extended) and progressive JPEG streams,
+//! both whole and lazily by MCU row (with bounded O(width) working memory); arithmetic-coded,
+//! lossless and 12-bit streams are left to other decoders.
+
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 /// A decoded image: `components` samples per pixel, interleaved, row after row.
 #[derive(Debug)]
@@ -54,11 +62,12 @@ pub(crate) enum Color {
 pub(crate) enum DecodeError {
     Resource(String),
     InvalidData(String),
+    Unsupported(String),
 }
 impl std::fmt::Display for DecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Resource(message) | Self::InvalidData(message) => f.write_str(message),
+            Self::Resource(message) | Self::InvalidData(message) | Self::Unsupported(message) => f.write_str(message),
         }
     }
 }
@@ -73,11 +82,21 @@ impl From<&str> for DecodeError {
         Self::InvalidData(message.into())
     }
 }
+impl From<std::io::Error> for DecodeError {
+    fn from(error: std::io::Error) -> Self {
+        Self::InvalidData(error.to_string())
+    }
+}
 type Result<T> = std::result::Result<T, DecodeError>;
 
 /// Typed resource failures, preserved by the codec's format wrappers.
 pub(crate) fn is_resource_refusal(error: &DecodeError) -> bool {
     matches!(error, DecodeError::Resource(_))
+}
+
+/// Streams this decoder intentionally leaves to another decoder (lossless, arithmetic, 12-bit).
+pub(crate) fn is_unsupported(error: &DecodeError) -> bool {
+    matches!(error, DecodeError::Unsupported(_))
 }
 
 /// A zeroed buffer of the product of `dims` bytes, allocated fallibly: the sizes come from the
@@ -448,11 +467,18 @@ fn decode_frame(data: &[u8], color: Color) -> Result<(usize, usize, Vec<Componen
 }
 
 /// Decodes a JPEG file as libjpeg does by default, into `(width, height, components, samples)`:
-/// with this decoder, or `jpeg-decoder` for the streams it does not read (progressive ones).
+/// with this decoder (baseline, extended sequential and progressive 8-bit Huffman streams), or
+/// `jpeg-decoder` for the streams it does not read (arithmetic-coded, lossless, etc.).
 pub(crate) fn decode_file(b: &[u8]) -> Result<Image> {
     decode(b, Color::Auto).or_else(|e| {
         if is_resource_refusal(&e) {
             return Err(e);
+        }
+        // Try our streaming progressive / multi-scan decoder before falling back to `jpeg-decoder`.
+        match decode_streaming_bytes(b, Color::Auto) {
+            Ok(img) => return Ok(img),
+            Err(err) if is_resource_refusal(&err) => return Err(err),
+            Err(_) => {}
         }
         let mut d = jpeg_decoder::Decoder::new(std::io::Cursor::new(b));
         d.read_info().map_err(|e| e.to_string())?;
@@ -818,6 +844,1625 @@ static YCC: YccTables = {
     }
     t
 };
+
+/// libjpeg's reduced 4x4 integer IDCT (`jpeg_idct_4x4` in `jidctred.c`).
+fn idct_4x4(coef: &[i32; 64], q: &[u16; 64], out: &mut [u8], stride: usize) {
+    const CONST_BITS: i32 = 13;
+    const PASS1_BITS: i32 = 2;
+    const F_0_211164243: i64 = 1730;
+    const F_0_509795579: i64 = 4176;
+    const F_0_601344887: i64 = 4926;
+    const F_0_765366865: i64 = 6270;
+    const F_0_899976223: i64 = 7373;
+    const F_1_061594337: i64 = 8697;
+    const F_1_451774981: i64 = 11893;
+    const F_1_847759065: i64 = 15137;
+    const F_2_172734803: i64 = 17799;
+    const F_2_562915447: i64 = 20995;
+    let descale = |x: i64, n: i32| (x + (1i64 << (n - 1))) >> n;
+
+    let mut ws = [0i64; 32]; // 4 rows x 8 cols (col 4 unused in row pass)
+    for col in [0usize, 1, 2, 3, 5, 6, 7] {
+        let x0 = coef[col] as i64 * q[col] as i64;
+        let x1 = coef[8 + col] as i64 * q[8 + col] as i64;
+        let x2 = coef[16 + col] as i64 * q[16 + col] as i64;
+        let x3 = coef[24 + col] as i64 * q[24 + col] as i64;
+        let x5 = coef[40 + col] as i64 * q[40 + col] as i64;
+        let x6 = coef[48 + col] as i64 * q[48 + col] as i64;
+        let x7 = coef[56 + col] as i64 * q[56 + col] as i64;
+        if (x1 | x2 | x3 | x5 | x6 | x7) == 0 {
+            let dc = (x0 << PASS1_BITS) as i32 as i64;
+            ws[col] = dc;
+            ws[8 + col] = dc;
+            ws[16 + col] = dc;
+            ws[24 + col] = dc;
+            continue;
+        }
+        let tmp0 = x0 << (CONST_BITS + 1);
+        let tmp2 = x2 * F_1_847759065 + x6 * -F_0_765366865;
+        let tmp10 = tmp0 + tmp2;
+        let tmp12 = tmp0 - tmp2;
+        let odd0 = x7 * -F_0_211164243 + x5 * F_1_451774981 + x3 * -F_2_172734803 + x1 * F_1_061594337;
+        let odd2 = x7 * -F_0_509795579 + x5 * -F_0_601344887 + x3 * F_0_899976223 + x1 * F_2_562915447;
+        ws[col] = descale(tmp10 + odd2, CONST_BITS - PASS1_BITS + 1) as i32 as i64;
+        ws[24 + col] = descale(tmp10 - odd2, CONST_BITS - PASS1_BITS + 1) as i32 as i64;
+        ws[8 + col] = descale(tmp12 + odd0, CONST_BITS - PASS1_BITS + 1) as i32 as i64;
+        ws[16 + col] = descale(tmp12 - odd0, CONST_BITS - PASS1_BITS + 1) as i32 as i64;
+    }
+    for row in 0..4 {
+        let base = row * 8;
+        let x0 = ws[base];
+        let x1 = ws[base + 1];
+        let x2 = ws[base + 2];
+        let x3 = ws[base + 3];
+        let x5 = ws[base + 5];
+        let x6 = ws[base + 6];
+        let x7 = ws[base + 7];
+        let o = &mut out[row * stride..row * stride + 4];
+        if (x1 | x2 | x3 | x5 | x6 | x7) == 0 {
+            o.fill(range_limit(descale(x0, PASS1_BITS + 3) as i32));
+            continue;
+        }
+        let tmp0 = x0 << (CONST_BITS + 1);
+        let tmp2 = x2 * F_1_847759065 + x6 * -F_0_765366865;
+        let tmp10 = tmp0 + tmp2;
+        let tmp12 = tmp0 - tmp2;
+        let odd0 = x7 * -F_0_211164243 + x5 * F_1_451774981 + x3 * -F_2_172734803 + x1 * F_1_061594337;
+        let odd2 = x7 * -F_0_509795579 + x5 * -F_0_601344887 + x3 * F_0_899976223 + x1 * F_2_562915447;
+        o[0] = range_limit(descale(tmp10 + odd2, CONST_BITS + PASS1_BITS + 3 + 1) as i32);
+        o[3] = range_limit(descale(tmp10 - odd2, CONST_BITS + PASS1_BITS + 3 + 1) as i32);
+        o[1] = range_limit(descale(tmp12 + odd0, CONST_BITS + PASS1_BITS + 3 + 1) as i32);
+        o[2] = range_limit(descale(tmp12 - odd0, CONST_BITS + PASS1_BITS + 3 + 1) as i32);
+    }
+}
+
+/// libjpeg's reduced 2x2 integer IDCT (`jpeg_idct_2x2` in `jidctred.c`).
+fn idct_2x2(coef: &[i32; 64], q: &[u16; 64], out: &mut [u8], stride: usize) {
+    const CONST_BITS: i32 = 13;
+    const PASS1_BITS: i32 = 2;
+    const F_0_720959822: i64 = 5906;
+    const F_0_850430095: i64 = 6967;
+    const F_1_272758580: i64 = 10426;
+    const F_3_624509785: i64 = 29692;
+    let descale = |x: i64, n: i32| (x + (1i64 << (n - 1))) >> n;
+
+    let mut ws = [0i64; 16]; // 2 rows x 8 cols (cols 2, 4, 6 unused in row pass)
+    for col in [0usize, 1, 3, 5, 7] {
+        let x0 = coef[col] as i64 * q[col] as i64;
+        let x1 = coef[8 + col] as i64 * q[8 + col] as i64;
+        let x3 = coef[24 + col] as i64 * q[24 + col] as i64;
+        let x5 = coef[40 + col] as i64 * q[40 + col] as i64;
+        let x7 = coef[56 + col] as i64 * q[56 + col] as i64;
+        if (x1 | x3 | x5 | x7) == 0 {
+            let dc = (x0 << PASS1_BITS) as i32 as i64;
+            ws[col] = dc;
+            ws[8 + col] = dc;
+            continue;
+        }
+        let tmp10 = x0 << (CONST_BITS + 2);
+        let tmp0 = x7 * -F_0_720959822 + x5 * F_0_850430095 + x3 * -F_1_272758580 + x1 * F_3_624509785;
+        ws[col] = descale(tmp10 + tmp0, CONST_BITS - PASS1_BITS + 2) as i32 as i64;
+        ws[8 + col] = descale(tmp10 - tmp0, CONST_BITS - PASS1_BITS + 2) as i32 as i64;
+    }
+    for row in 0..2 {
+        let base = row * 8;
+        let x0 = ws[base];
+        let x1 = ws[base + 1];
+        let x3 = ws[base + 3];
+        let x5 = ws[base + 5];
+        let x7 = ws[base + 7];
+        let o = &mut out[row * stride..row * stride + 2];
+        if (x1 | x3 | x5 | x7) == 0 {
+            o.fill(range_limit(descale(x0, PASS1_BITS + 3) as i32));
+            continue;
+        }
+        let tmp10 = x0 << (CONST_BITS + 2);
+        let tmp0 = x7 * -F_0_720959822 + x5 * F_0_850430095 + x3 * -F_1_272758580 + x1 * F_3_624509785;
+        o[0] = range_limit(descale(tmp10 + tmp0, CONST_BITS + PASS1_BITS + 3 + 2) as i32);
+        o[1] = range_limit(descale(tmp10 - tmp0, CONST_BITS + PASS1_BITS + 3 + 2) as i32);
+    }
+}
+
+/// libjpeg's reduced 1x1 DC-only integer IDCT (`jpeg_idct_1x1` in `jidctred.c`).
+fn idct_1x1(coef: &[i32; 64], q: &[u16; 64], out: &mut [u8]) {
+    let dc = (coef[0] as i64 * q[0] as i64 + 4) >> 3;
+    out[0] = range_limit(dc as i32);
+}
+
+fn idct_scaled(dct: usize, coef: &[i32; 64], q: &[u16; 64], out: &mut [u8], stride: usize) {
+    match dct {
+        8 => idct_islow(coef, q, out, stride),
+        4 => idct_4x4(coef, q, out, stride),
+        2 => idct_2x2(coef, q, out, stride),
+        1 => idct_1x1(coef, q, out),
+        _ => unreachable!("DCT size is 1, 2, 4, or 8"),
+    }
+}
+
+/// GDAL 3.13.3's internal DCT-scaled JPEG overviews (`JPGDatasetCommon::InitInternalOverviews`):
+/// `(scale_denom, overview_width, overview_height)` for `denom` in `[2, 4, 8]` while
+/// `width / denom >= 128 || height / denom >= 128`.
+pub(crate) fn gdal_overviews(width: usize, height: usize) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::with_capacity(3);
+    for denom in [2usize, 4, 8] {
+        if width / denom >= 128 || height / denom >= 128 {
+            out.push((denom, width.div_ceil(denom), height.div_ceil(denom)));
+        }
+    }
+    out
+}
+
+/// Backing store for a lazy JPEG reader: a local path or shared in-memory bytes.
+#[derive(Clone)]
+pub(crate) enum JpegSource {
+    File(PathBuf),
+    Bytes(Arc<[u8]>),
+}
+
+impl JpegSource {
+    fn open(&self) -> Result<SourceHandle> {
+        match self {
+            Self::File(p) => Ok(SourceHandle::File { file: std::fs::File::open(p)?, pos: 0 }),
+            Self::Bytes(b) => Ok(SourceHandle::Bytes(Arc::clone(b))),
+        }
+    }
+}
+
+enum SourceHandle {
+    File { file: std::fs::File, pos: u64 },
+    Bytes(Arc<[u8]>),
+}
+
+impl SourceHandle {
+    fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        match self {
+            Self::File { file, pos } => {
+                if *pos != offset {
+                    file.seek(SeekFrom::Start(offset))?;
+                    *pos = offset;
+                }
+                let n = file.read(dst)?;
+                *pos += n as u64;
+                Ok(n)
+            }
+            Self::Bytes(b) => {
+                let start = (offset as usize).min(b.len());
+                let avail = b.len() - start;
+                let n = dst.len().min(avail);
+                dst[..n].copy_from_slice(&b[start..start + n]);
+                Ok(n)
+            }
+        }
+    }
+}
+
+/// Buffered forward byte scanner over a [`SourceHandle`] for parsing markers and indexing scans.
+struct MarkerScanner<'a> {
+    handle: &'a mut SourceHandle,
+    file_pos: u64,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+}
+
+impl<'a> MarkerScanner<'a> {
+    fn new(handle: &'a mut SourceHandle, start_offset: u64, cap: usize) -> Self {
+        Self { handle, file_pos: start_offset, buf: vec![0u8; cap], pos: 0, len: 0 }
+    }
+
+    fn offset(&self) -> u64 {
+        self.file_pos - (self.len - self.pos) as u64
+    }
+
+    fn refill(&mut self) -> Result<bool> {
+        let n = self.handle.read_at(self.file_pos, &mut self.buf)?;
+        self.file_pos += n as u64;
+        self.pos = 0;
+        self.len = n;
+        Ok(n > 0)
+    }
+
+    fn next_byte(&mut self) -> Result<Option<u8>> {
+        if self.pos >= self.len && !self.refill()? {
+            return Ok(None);
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        Ok(Some(b))
+    }
+
+    fn read_exact_vec(&mut self, count: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(count.min(65536));
+        let mut rem = count;
+        while rem > 0 {
+            if self.pos >= self.len && !self.refill()? {
+                return Err("truncated JPEG segment".into());
+            }
+            let take = rem.min(self.len - self.pos);
+            out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            rem -= take;
+        }
+        Ok(out)
+    }
+
+    fn skip_bytes(&mut self, mut count: u64) -> Result<()> {
+        let avail = (self.len - self.pos) as u64;
+        if count <= avail {
+            self.pos += count as usize;
+            return Ok(());
+        }
+        count -= avail;
+        self.pos = self.len;
+        self.file_pos = self.file_pos.checked_add(count).ok_or("JPEG offset overflow")?;
+        Ok(())
+    }
+
+    /// Reads the next JPEG marker byte (after one or more `0xFF` bytes), or `None` at EOF.
+    fn next_marker(&mut self) -> Result<Option<u8>> {
+        loop {
+            let Some(b) = self.next_byte()? else { return Ok(None) };
+            if b == 0xff {
+                loop {
+                    let Some(m) = self.next_byte()? else { return Ok(None) };
+                    if m != 0xff {
+                        return Ok(Some(m));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Skips an entropy-coded scan body until a non-stuffed, non-restart marker is reached,
+    /// returning that marker byte (or `None` at EOF).
+    fn skip_entropy_to_marker(&mut self) -> Result<Option<u8>> {
+        loop {
+            if self.pos >= self.len && !self.refill()? {
+                return Ok(None);
+            }
+            if let Some(rel) = self.buf[self.pos..self.len].iter().position(|&b| b == 0xff) {
+                self.pos += rel + 1;
+                let mut m = loop {
+                    let Some(next) = self.next_byte()? else { return Ok(None) };
+                    if next != 0xff {
+                        break next;
+                    }
+                };
+                if m == 0x00 || (0xd0..=0xd7).contains(&m) {
+                    continue;
+                }
+                // Found a real marker!
+                if m == 0x01 {
+                    continue;
+                }
+                let _ = &mut m;
+                return Ok(Some(m));
+            } else {
+                self.pos = self.len;
+            }
+        }
+    }
+}
+
+/// Streaming entropy bit reader backed by a [`SourceHandle`] with a bounded buffer.
+struct StreamBits {
+    file_pos: u64,
+    buf: Vec<u8>,
+    buf_pos: usize,
+    buf_len: usize,
+    acc: u64,
+    count: u32,
+    marker: bool,
+}
+
+impl StreamBits {
+    fn new(start_offset: u64, buf_cap: usize) -> Self {
+        Self { file_pos: start_offset, buf: vec![0u8; buf_cap.max(64)], buf_pos: 0, buf_len: 0, acc: 0, count: 0, marker: false }
+    }
+
+    fn reset(&mut self, start_offset: u64) {
+        self.file_pos = start_offset;
+        self.buf_pos = 0;
+        self.buf_len = 0;
+        self.acc = 0;
+        self.count = 0;
+        self.marker = false;
+    }
+
+    fn ensure_two(&mut self, handle: &mut SourceHandle) -> Result<()> {
+        let avail = self.buf_len - self.buf_pos;
+        if avail >= 2 {
+            return Ok(());
+        }
+        if avail == 1 {
+            self.buf[0] = self.buf[self.buf_pos];
+        }
+        self.buf_pos = 0;
+        self.buf_len = avail;
+        let n = handle.read_at(self.file_pos, &mut self.buf[avail..])?;
+        self.file_pos += n as u64;
+        self.buf_len += n;
+        Ok(())
+    }
+
+    fn fill(&mut self, handle: &mut SourceHandle) -> Result<()> {
+        while self.count <= 56 {
+            let mut byte = 0u8;
+            if !self.marker {
+                if self.buf_pos + 1 >= self.buf_len {
+                    self.ensure_two(handle)?;
+                }
+                if self.buf_pos >= self.buf_len {
+                    self.marker = true;
+                } else {
+                    let b = self.buf[self.buf_pos];
+                    if b == 0xff {
+                        if self.buf_pos + 1 < self.buf_len && self.buf[self.buf_pos + 1] == 0x00 {
+                            byte = 0xff;
+                            self.buf_pos += 2;
+                        } else {
+                            self.marker = true;
+                        }
+                    } else {
+                        byte = b;
+                        self.buf_pos += 1;
+                    }
+                }
+            }
+            self.acc |= (byte as u64) << (56 - self.count);
+            self.count += 8;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn peek(&mut self, handle: &mut SourceHandle, n: u32) -> Result<u32> {
+        if self.count < n {
+            self.fill(handle)?;
+        }
+        Ok((self.acc >> (64 - n)) as u32)
+    }
+
+    #[inline]
+    fn skip(&mut self, n: u32) {
+        self.acc <<= n;
+        self.count -= n;
+    }
+
+    #[inline]
+    fn bits(&mut self, handle: &mut SourceHandle, n: u32) -> Result<u32> {
+        if n == 0 {
+            return Ok(0);
+        }
+        let v = self.peek(handle, n)?;
+        self.skip(n);
+        Ok(v)
+    }
+
+    fn decode(&mut self, handle: &mut SourceHandle, t: &Huffman) -> Result<u8> {
+        let (len, value) = t.fast[self.peek(handle, 8)? as usize];
+        if len > 0 {
+            self.skip(len as u32);
+            return Ok(value);
+        }
+        let code = self.peek(handle, 16)? as i32;
+        for len in 9..=16 {
+            let c = code >> (16 - len);
+            if c <= t.maxcode[len] {
+                self.skip(len as u32);
+                return t.values.get((t.valptr[len] + c) as usize).copied().ok_or_else(|| "invalid Huffman code".into());
+            }
+        }
+        Err("invalid Huffman code".into())
+    }
+
+    #[inline]
+    fn receive_extend(&mut self, handle: &mut SourceHandle, s: u8) -> Result<i32> {
+        if s == 0 {
+            return Ok(0);
+        }
+        let v = self.bits(handle, s as u32)? as i32;
+        Ok(if v < 1 << (s - 1) { v - (1 << s) + 1 } else { v })
+    }
+
+    /// Advances past the next restart marker (`0xFF 0xD0..=0xD7`), discarding buffered bits.
+    fn restart(&mut self, handle: &mut SourceHandle) -> Result<()> {
+        self.acc = 0;
+        self.count = 0;
+        self.marker = false;
+        loop {
+            if self.buf_pos + 1 >= self.buf_len {
+                self.ensure_two(handle)?;
+            }
+            if self.buf_pos >= self.buf_len {
+                return Ok(());
+            }
+            if self.buf[self.buf_pos] == 0xff {
+                self.buf_pos += 1;
+                loop {
+                    if self.buf_pos >= self.buf_len {
+                        self.ensure_two(handle)?;
+                        if self.buf_pos >= self.buf_len {
+                            return Ok(());
+                        }
+                    }
+                    let m = self.buf[self.buf_pos];
+                    self.buf_pos += 1;
+                    if m != 0xff {
+                        if (0xd0..=0xd7).contains(&m) {
+                            return Ok(());
+                        }
+                        break;
+                    }
+                }
+            } else {
+                self.buf_pos += 1;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompMeta {
+    id: u8,
+    h: usize,
+    v: usize,
+    tq: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ScanMeta {
+    data_offset: u64,
+    comps: Vec<(usize, usize, usize)>,
+    ss: usize,
+    se: usize,
+    ah: u8,
+    al: u8,
+    dc: [Option<Arc<Huffman>>; 4],
+    ac: [Option<Arc<Huffman>>; 4],
+    restart_interval: usize,
+    units_x: usize,
+    units_y: usize,
+}
+
+/// Parsed JPEG frame metadata and initial tables, read without decoding any pixel data.
+#[derive(Debug, Clone)]
+pub(crate) struct JpegHeader {
+    pub width: usize,
+    pub height: usize,
+    pub components: usize,
+    pub progressive: bool,
+    comps: Vec<CompMeta>,
+    hmax: usize,
+    vmax: usize,
+    mcux: usize,
+    mcuy: usize,
+    color: Color,
+    qt: [[u16; 64]; 4],
+    init_dc: [Option<Arc<Huffman>>; 4],
+    init_ac: [Option<Arc<Huffman>>; 4],
+    init_restart_interval: usize,
+    first_sos_offset: u64,
+    first_scan: ScanMeta,
+}
+
+fn parse_dqt(seg: &[u8], qt: &mut [[u16; 64]; 4]) -> Result<()> {
+    let mut s = seg;
+    while !s.is_empty() {
+        let (pq, tq) = ((s[0] >> 4) as usize, (s[0] & 15) as usize);
+        let size = if pq == 0 { 64 } else { 128 };
+        let body = s.get(1..1 + size).ok_or("truncated quantization table")?;
+        let t = qt.get_mut(tq).ok_or("invalid quantization table")?;
+        for (k, z) in ZIGZAG.iter().enumerate() {
+            t[*z] = if pq == 0 { body[k] as u16 } else { u16::from_be_bytes([body[2 * k], body[2 * k + 1]]) };
+        }
+        s = &s[1 + size..];
+    }
+    Ok(())
+}
+
+fn parse_dht(seg: &[u8], dc: &mut [Option<Arc<Huffman>>; 4], ac: &mut [Option<Arc<Huffman>>; 4]) -> Result<()> {
+    let mut s = seg;
+    while s.len() >= 17 {
+        let (class, th) = (s[0] >> 4, (s[0] & 15) as usize);
+        let counts: [u8; 16] = s[1..17].try_into().unwrap_or_default();
+        let n: usize = counts.iter().map(|c| *c as usize).sum();
+        let values = s.get(17..17 + n).ok_or("truncated Huffman table")?.to_vec();
+        let t = Arc::new(Huffman::new(&counts, values)?);
+        let slot = if class == 0 { dc.get_mut(th) } else { ac.get_mut(th) };
+        *slot.ok_or("invalid Huffman table")? = Some(t);
+        s = &s[17 + n..];
+    }
+    Ok(())
+}
+
+type ScanIndex = (Vec<ScanMeta>, [[u16; 64]; 4]);
+
+#[allow(clippy::too_many_arguments)]
+fn parse_sos(
+    seg: &[u8],
+    data_offset: u64,
+    width: usize,
+    height: usize,
+    comps: &[CompMeta],
+    hmax: usize,
+    vmax: usize,
+    progressive: bool,
+    dc: &[Option<Arc<Huffman>>; 4],
+    ac: &[Option<Arc<Huffman>>; 4],
+    restart_interval: usize,
+) -> Result<ScanMeta> {
+    let n = *seg.first().ok_or("truncated scan header")? as usize;
+    if n == 0 || seg.len() < 1 + 2 * n + 3 {
+        return Err("truncated scan header".into());
+    }
+    let mut scan_comps = Vec::with_capacity(n);
+    for i in 0..n {
+        let (cs, t) = (seg[1 + 2 * i], seg[2 + 2 * i]);
+        let ci = comps.iter().position(|c| c.id == cs).ok_or("JPEG scan of an unknown component")?;
+        let (td, ta) = ((t >> 4) as usize, (t & 15) as usize);
+        if td > 3 || ta > 3 {
+            return Err("invalid JPEG Huffman table selector".into());
+        }
+        scan_comps.push((ci, td, ta));
+    }
+    let tail = &seg[1 + 2 * n..];
+    let ss = tail[0] as usize;
+    let se = tail[1] as usize;
+    let ah = tail[2] >> 4;
+    let al = tail[2] & 15;
+    if ss > 63 || se > 63 || se < ss || ah > 13 || al > 13 {
+        return Err("invalid JPEG scan spectral selection".into());
+    }
+    if progressive && ss > 0 && n != 1 {
+        return Err("progressive JPEG AC scan must contain one component".into());
+    }
+    if progressive && ss == 0 && se != 0 {
+        return Err("progressive JPEG DC scan must have Se == 0".into());
+    }
+    let (units_x, units_y) = if n == 1 {
+        let c = &comps[scan_comps[0].0];
+        ((width * c.h).div_ceil(hmax).div_ceil(8), (height * c.v).div_ceil(vmax).div_ceil(8))
+    } else {
+        (width.div_ceil(8 * hmax), height.div_ceil(8 * vmax))
+    };
+    Ok(ScanMeta { data_offset, comps: scan_comps, ss, se, ah, al, dc: dc.clone(), ac: ac.clone(), restart_interval, units_x, units_y })
+}
+
+impl JpegHeader {
+    /// Parses JPEG headers from `source` up to the first `SOS` marker without decoding pixels.
+    pub(crate) fn parse(source: &JpegSource, color: Color) -> Result<Self> {
+        let mut handle = source.open()?;
+        let mut soi = [0u8; 2];
+        if handle.read_at(0, &mut soi)? < 2 || soi != [0xff, 0xd8] {
+            return Err("not a JPEG stream".into());
+        }
+        let mut scanner = MarkerScanner::new(&mut handle, 2, 8192);
+        let mut qt = [[0u16; 64]; 4];
+        let mut dc: [Option<Arc<Huffman>>; 4] = Default::default();
+        let mut ac: [Option<Arc<Huffman>>; 4] = Default::default();
+        let mut restart_interval = 0usize;
+        let mut frame: Option<(usize, usize, bool, Vec<CompMeta>)> = None;
+        let (mut jfif, mut adobe) = (false, None::<u8>);
+
+        loop {
+            let Some(marker) = scanner.next_marker()? else {
+                return Err("truncated JPEG before scan".into());
+            };
+            if marker == 0xd9 {
+                return Err("no JPEG scan".into());
+            }
+            if (0xd0..=0xd7).contains(&marker) || marker == 0x01 {
+                continue;
+            }
+            let len_bytes = scanner.read_exact_vec(2)?;
+            let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+            if len < 2 {
+                return Err("invalid JPEG segment length".into());
+            }
+            let payload_len = len - 2;
+            match marker {
+                0xdb => {
+                    let seg = scanner.read_exact_vec(payload_len)?;
+                    parse_dqt(&seg, &mut qt)?;
+                }
+                0xc4 => {
+                    let seg = scanner.read_exact_vec(payload_len)?;
+                    parse_dht(&seg, &mut dc, &mut ac)?;
+                }
+                0xdd => {
+                    let seg = scanner.read_exact_vec(payload_len)?;
+                    if seg.len() >= 2 {
+                        restart_interval = u16::from_be_bytes([seg[0], seg[1]]) as usize;
+                    }
+                }
+                0xe0 => {
+                    let seg = scanner.read_exact_vec(payload_len)?;
+                    if seg.starts_with(b"JFIF\0") {
+                        jfif = true;
+                    }
+                }
+                0xee => {
+                    let seg = scanner.read_exact_vec(payload_len)?;
+                    if seg.starts_with(b"Adobe") && seg.len() >= 12 {
+                        adobe = Some(seg[11]);
+                    }
+                }
+                0xc0..=0xc2 => {
+                    if frame.is_some() {
+                        return Err("multiple JPEG frame headers".into());
+                    }
+                    let seg = scanner.read_exact_vec(payload_len)?;
+                    if seg.len() < 6 {
+                        return Err("truncated frame header".into());
+                    }
+                    if seg[0] != 8 {
+                        return Err(DecodeError::Unsupported(format!("{}-bit JPEG is not supported", seg[0])));
+                    }
+                    let height = u16::from_be_bytes([seg[1], seg[2]]) as usize;
+                    let width = u16::from_be_bytes([seg[3], seg[4]]) as usize;
+                    let n = seg[5] as usize;
+                    let mut comps = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let c = seg.get(6 + 3 * i..9 + 3 * i).ok_or("truncated frame header")?;
+                        let (h, v) = ((c[1] >> 4) as usize, (c[1] & 15) as usize);
+                        if !(1..=4).contains(&h) || !(1..=4).contains(&v) || c[2] > 3 {
+                            return Err("invalid JPEG component".into());
+                        }
+                        comps.push(CompMeta { id: c[0], h, v, tq: c[2] as usize });
+                    }
+                    if width == 0 || height == 0 || comps.is_empty() {
+                        return Err("empty JPEG image".into());
+                    }
+                    if width.saturating_mul(height).saturating_mul(n) > 1 << 31 {
+                        return Err(DecodeError::Resource(format!("JPEG image too large ({width} x {height} x {n})")));
+                    }
+                    let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
+                    let vmax = comps.iter().map(|c| c.v).max().unwrap_or(1);
+                    // Only integer upsampling ratios are supported by the streaming row upsampler.
+                    if comps.iter().any(|c| !hmax.is_multiple_of(c.h) || !vmax.is_multiple_of(c.v)) {
+                        return Err(DecodeError::Unsupported("fractional JPEG component sampling ratios are not supported lazily".into()));
+                    }
+                    frame = Some((width, height, marker == 0xc2, comps));
+                }
+                0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
+                    return Err(DecodeError::Unsupported("lossless and arithmetic-coded JPEG are not supported".into()));
+                }
+                0xda => {
+                    let (width, height, progressive, comps) = frame.take().ok_or("JPEG scan before its frame")?;
+                    let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
+                    let vmax = comps.iter().map(|c| c.v).max().unwrap_or(1);
+                    let mcux = width.div_ceil(8 * hmax);
+                    let mcuy = height.div_ceil(8 * vmax);
+                    // Byte offset of the SOS marker payload start (right after the 2-byte length),
+                    // so scan indexing can start directly at the first scan's entropy stream.
+                    let seg = scanner.read_exact_vec(payload_len)?;
+                    let data_offset = scanner.offset();
+                    let first_scan =
+                        parse_sos(&seg, data_offset, width, height, &comps, hmax, vmax, progressive, &dc, &ac, restart_interval)?;
+                    let resolved_color = match color {
+                        Color::Auto => {
+                            let ids: Vec<u8> = comps.iter().map(|c| c.id).collect();
+                            let ycc = jfif || adobe.map_or(ids != b"RGB", |t| t != 0);
+                            if ycc { Color::Rgb } else { Color::Raw }
+                        }
+                        c => c,
+                    };
+                    return Ok(Self {
+                        width,
+                        height,
+                        components: comps.len(),
+                        progressive,
+                        comps,
+                        hmax,
+                        vmax,
+                        mcux,
+                        mcuy,
+                        color: resolved_color,
+                        qt,
+                        init_dc: dc,
+                        init_ac: ac,
+                        init_restart_interval: restart_interval,
+                        first_sos_offset: data_offset,
+                        first_scan,
+                    });
+                }
+                _ => {
+                    scanner.skip_bytes(payload_len as u64)?;
+                }
+            }
+        }
+    }
+
+    /// Indexes all scans in the stream using a 64 KiB streaming scan buffer.
+    /// Single-scan baseline JPEGs skip scanning the rest of the file completely.
+    fn index_scans(&self, handle: &mut SourceHandle) -> Result<ScanIndex> {
+        if !self.progressive && self.first_scan.comps.len() == self.comps.len() {
+            return Ok((vec![self.first_scan.clone()], self.qt));
+        }
+        let mut scans = vec![self.first_scan.clone()];
+        let mut qt = self.qt;
+        let mut dc = self.init_dc.clone();
+        let mut ac = self.init_ac.clone();
+        let mut restart_interval = self.init_restart_interval;
+        let mut scanner = MarkerScanner::new(handle, self.first_sos_offset, 64 * 1024);
+
+        while let Some(mut marker) = scanner.skip_entropy_to_marker()? {
+            loop {
+                if marker == 0xd9 {
+                    return Ok((scans, qt));
+                }
+                if (0xd0..=0xd7).contains(&marker) || marker == 0x01 {
+                    let Some(m) = scanner.next_marker()? else { return Ok((scans, qt)) };
+                    marker = m;
+                    continue;
+                }
+                let len_bytes = scanner.read_exact_vec(2)?;
+                let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+                if len < 2 {
+                    return Err("invalid JPEG segment length".into());
+                }
+                let payload_len = len - 2;
+                match marker {
+                    0xdb => {
+                        let seg = scanner.read_exact_vec(payload_len)?;
+                        parse_dqt(&seg, &mut qt)?;
+                    }
+                    0xc4 => {
+                        let seg = scanner.read_exact_vec(payload_len)?;
+                        parse_dht(&seg, &mut dc, &mut ac)?;
+                    }
+                    0xdd => {
+                        let seg = scanner.read_exact_vec(payload_len)?;
+                        if seg.len() >= 2 {
+                            restart_interval = u16::from_be_bytes([seg[0], seg[1]]) as usize;
+                        }
+                    }
+                    0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
+                        return Err("multiple JPEG frame headers".into());
+                    }
+                    0xda => {
+                        let seg = scanner.read_exact_vec(payload_len)?;
+                        let data_offset = scanner.offset();
+                        scans.push(parse_sos(
+                            &seg,
+                            data_offset,
+                            self.width,
+                            self.height,
+                            &self.comps,
+                            self.hmax,
+                            self.vmax,
+                            self.progressive,
+                            &dc,
+                            &ac,
+                            restart_interval,
+                        )?);
+                        break;
+                    }
+                    _ => {
+                        scanner.skip_bytes(payload_len as u64)?;
+                    }
+                }
+                let Some(m) = scanner.next_marker()? else { return Ok((scans, qt)) };
+                marker = m;
+            }
+        }
+        Ok((scans, qt))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompScale {
+    dct: usize,
+    comp_w: usize,
+    comp_h: usize,
+    hs: usize,
+    vs: usize,
+    stride: usize,
+    rows_per_mcu: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ScaledLayout {
+    scale_denom: usize,
+    out_width: usize,
+    mcu_out_h: usize,
+    needs_vertical_neighbor: bool,
+    comps: Vec<CompScale>,
+}
+
+impl ScaledLayout {
+    fn new(header: &JpegHeader, scale_denom: usize) -> Self {
+        let min_dct = 8 / scale_denom;
+        let out_width = header.width.div_ceil(scale_denom);
+        let mut comps = Vec::with_capacity(header.comps.len());
+        for c in &header.comps {
+            // libjpeg-turbo (`jdmaster.c`): square `DCT_scaled_size` doubles while both axes fit.
+            let mut dct = min_dct;
+            while dct < 8 && c.h * dct * 2 <= header.hmax * min_dct && c.v * dct * 2 <= header.vmax * min_dct {
+                dct *= 2;
+            }
+            let comp_w = (header.width * c.h * dct).div_ceil(header.hmax * 8);
+            let comp_h = (header.height * c.v * dct).div_ceil(header.vmax * 8);
+            let hs = (header.hmax * min_dct) / (c.h * dct);
+            let vs = (header.vmax * min_dct) / (c.v * dct);
+            let stride = header.mcux * c.h * dct;
+            let rows_per_mcu = c.v * dct;
+            comps.push(CompScale { dct, comp_w, comp_h, hs, vs, stride, rows_per_mcu });
+        }
+        let mcu_out_h = header.vmax * min_dct;
+        // libjpeg disables fancy upsampling when `DCT_scaled_size == 1` (`jdsample.c`), using
+        // nearest replication instead, which needs no neighbor rows across MCU boundaries.
+        let needs_vertical_neighbor = comps.iter().any(|c| c.vs > 1 && c.dct > 1);
+        Self { scale_denom, out_width, mcu_out_h, needs_vertical_neighbor, comps }
+    }
+}
+
+struct ActiveScan {
+    meta: ScanMeta,
+    bits: StreamBits,
+    pred: Vec<i32>,
+    eobrun: u32,
+    done: usize,
+}
+
+impl ActiveScan {
+    fn new(meta: ScanMeta, comp_count: usize, buf_cap: usize) -> Self {
+        let bits = StreamBits::new(meta.data_offset, buf_cap);
+        Self { meta, bits, pred: vec![0i32; comp_count], eobrun: 0, done: 0 }
+    }
+
+    fn reset(&mut self) {
+        self.bits.reset(self.meta.data_offset);
+        self.pred.fill(0);
+        self.eobrun = 0;
+        self.done = 0;
+    }
+
+    fn check_restart(&mut self, handle: &mut SourceHandle) -> Result<()> {
+        if self.meta.restart_interval > 0 && self.done > 0 && self.done.is_multiple_of(self.meta.restart_interval) {
+            self.bits.restart(handle)?;
+            self.pred.fill(0);
+            self.eobrun = 0;
+        }
+        Ok(())
+    }
+}
+
+/// Decodes one sequential Huffman block into `block`.
+fn decode_baseline_block(
+    bits: &mut StreamBits,
+    handle: &mut SourceHandle,
+    dct: &Huffman,
+    act: &Huffman,
+    pred: &mut i32,
+    block: &mut [i32; 64],
+) -> Result<()> {
+    block.fill(0);
+    let s = bits.decode(handle, dct)?;
+    if s > 11 {
+        return Err("invalid JPEG DC coefficient".into());
+    }
+    *pred = pred.wrapping_add(bits.receive_extend(handle, s)?);
+    block[0] = *pred;
+    let mut k = 1;
+    while k < 64 {
+        let rs = bits.decode(handle, act)?;
+        let (r, s) = ((rs >> 4) as usize, rs & 15);
+        if s == 0 {
+            if r != 15 {
+                break;
+            }
+            k += 16;
+            continue;
+        }
+        k += r;
+        if k > 63 {
+            return Err("invalid JPEG coefficient".into());
+        }
+        block[ZIGZAG[k]] = bits.receive_extend(handle, s)?;
+        k += 1;
+    }
+    Ok(())
+}
+
+/// Decodes one progressive DC first-scan block.
+fn decode_prog_dc_first(
+    bits: &mut StreamBits,
+    handle: &mut SourceHandle,
+    dct: &Huffman,
+    pred: &mut i32,
+    al: u8,
+    block: &mut [i16; 64],
+) -> Result<()> {
+    let s = bits.decode(handle, dct)?;
+    if s > 11 {
+        return Err("invalid JPEG DC coefficient".into());
+    }
+    *pred = pred.wrapping_add(bits.receive_extend(handle, s)?);
+    block[0] = (*pred << al) as i16;
+    Ok(())
+}
+
+/// Decodes one progressive DC refinement-scan block.
+fn decode_prog_dc_refine(bits: &mut StreamBits, handle: &mut SourceHandle, al: u8, block: &mut [i16; 64]) -> Result<()> {
+    if bits.bits(handle, 1)? != 0 {
+        block[0] |= 1i16 << al;
+    }
+    Ok(())
+}
+
+/// Decodes one progressive AC first-scan block (`ss..=se`, `ah == 0`).
+#[allow(clippy::too_many_arguments)]
+fn decode_prog_ac_first(
+    bits: &mut StreamBits,
+    handle: &mut SourceHandle,
+    act: &Huffman,
+    ss: usize,
+    se: usize,
+    al: u8,
+    eobrun: &mut u32,
+    block: &mut [i16; 64],
+) -> Result<()> {
+    if *eobrun > 0 {
+        *eobrun -= 1;
+        return Ok(());
+    }
+    let mut k = ss;
+    while k <= se {
+        let rs = bits.decode(handle, act)?;
+        let (r, s) = ((rs >> 4) as usize, rs & 15);
+        if s != 0 {
+            k += r;
+            if k > se {
+                return Err("invalid JPEG coefficient".into());
+            }
+            let v = bits.receive_extend(handle, s)?;
+            block[ZIGZAG[k]] = (v << al) as i16;
+            k += 1;
+        } else if r == 15 {
+            k += 16;
+        } else {
+            let run = (1u32 << r) + bits.bits(handle, r as u32)?;
+            *eobrun = run - 1;
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Decodes one progressive AC refinement-scan block (`ss..=se`, `ah > 0`).
+#[allow(clippy::too_many_arguments)]
+fn decode_prog_ac_refine(
+    bits: &mut StreamBits,
+    handle: &mut SourceHandle,
+    act: &Huffman,
+    ss: usize,
+    se: usize,
+    al: u8,
+    eobrun: &mut u32,
+    block: &mut [i16; 64],
+) -> Result<()> {
+    let p1 = 1i16 << al;
+    let m1 = (-1i16) << al;
+    let mut k = ss;
+    if *eobrun == 0 {
+        while k <= se {
+            let rs = bits.decode(handle, act)?;
+            let mut r = (rs >> 4) as usize;
+            let s = rs & 15;
+            let new_val = if s != 0 {
+                if s != 1 {
+                    return Err("invalid JPEG AC refinement symbol".into());
+                }
+                if bits.bits(handle, 1)? != 0 { p1 } else { m1 }
+            } else if r != 15 {
+                *eobrun = (1u32 << r) + bits.bits(handle, r as u32)?;
+                break;
+            } else {
+                0
+            };
+            loop {
+                let c = &mut block[ZIGZAG[k]];
+                if *c != 0 {
+                    if bits.bits(handle, 1)? != 0 && (*c & p1) == 0 {
+                        *c = if *c >= 0 { c.wrapping_add(p1) } else { c.wrapping_add(m1) };
+                    }
+                } else {
+                    if r == 0 {
+                        *c = new_val;
+                        break;
+                    }
+                    r -= 1;
+                }
+                k += 1;
+                if k > se {
+                    break;
+                }
+            }
+            k += 1;
+        }
+    }
+    if *eobrun > 0 {
+        while k <= se {
+            let c = &mut block[ZIGZAG[k]];
+            if *c != 0 && bits.bits(handle, 1)? != 0 && (*c & p1) == 0 {
+                *c = if *c >= 0 { c.wrapping_add(p1) } else { c.wrapping_add(m1) };
+            }
+            k += 1;
+        }
+        *eobrun -= 1;
+    }
+    Ok(())
+}
+
+/// Stateful MCU-row streaming JPEG decoder for a single resolution (`scale_denom` in `{1, 2, 4, 8}`).
+/// Holds at most two MCU rows of decoded component samples plus (for progressive streams) one MCU
+/// row of DCT coefficients — O(width) memory independent of image height.
+pub(crate) struct JpegStreamReader {
+    header: JpegHeader,
+    layout: ScaledLayout,
+    qt: [[u16; 64]; 4],
+    handle: SourceHandle,
+    scans: Vec<ActiveScan>,
+    /// Bottom component row of `curr_my - 1`, for fancy vertical upsampling across MCU boundaries.
+    prev_last: Vec<Vec<u8>>,
+    /// Decoded component samples of `curr_my`.
+    curr: Vec<Vec<u8>>,
+    /// Decoded component samples of `curr_my + 1`, when vertical fancy upsampling needs it.
+    next: Vec<Vec<u8>>,
+    curr_my: Option<usize>,
+    next_loaded: bool,
+    stream_next_my: usize,
+    /// Single MCU row of DCT coefficients, allocated only for progressive streams.
+    coef_row: Vec<Vec<[i16; 64]>>,
+    /// Per-component upsampled row buffers (`out_width` each) and scratch.
+    row_bufs: Vec<Vec<u8>>,
+    upsample_scratch: Vec<u8>,
+}
+
+impl JpegStreamReader {
+    fn open(
+        source: &JpegSource,
+        header: &JpegHeader,
+        indexed_scans: Option<&ScanIndex>,
+        scale_denom: usize,
+    ) -> Result<(Self, Option<ScanIndex>)> {
+        let mut handle = source.open()?;
+        let (all_scans, qt, newly_indexed) = match indexed_scans {
+            Some((s, q)) => (s.clone(), *q, None),
+            None => {
+                let (s, q) = header.index_scans(&mut handle)?;
+                (s.clone(), q, Some((s, q)))
+            }
+        };
+        let layout = ScaledLayout::new(header, scale_denom);
+        // For progressive 1/8 overviews, AC scans for components using 1x1 DC-only IDCT are not needed.
+        let needed_scans: Vec<ScanMeta> = all_scans
+            .into_iter()
+            .filter(|s| !header.progressive || s.ss == 0 || s.comps.iter().any(|&(ci, _, _)| layout.comps[ci].dct > 1))
+            .collect();
+        let buf_cap = if needed_scans.len() <= 1 {
+            64 * 1024
+        } else if needed_scans.len() <= 16 {
+            4 * 1024
+        } else {
+            1024
+        };
+        let scans: Vec<ActiveScan> = needed_scans.into_iter().map(|m| ActiveScan::new(m, header.comps.len(), buf_cap)).collect();
+
+        let prev_last = if layout.needs_vertical_neighbor {
+            layout.comps.iter().map(|c| zeroed(&[c.stride], "a JPEG row")).collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        let curr = layout.comps.iter().map(|c| zeroed(&[c.stride, c.rows_per_mcu], "a JPEG MCU row")).collect::<Result<Vec<_>>>()?;
+        let next = if layout.needs_vertical_neighbor {
+            layout.comps.iter().map(|c| zeroed(&[c.stride, c.rows_per_mcu], "a JPEG MCU row")).collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        let coef_row = if header.progressive {
+            header
+                .comps
+                .iter()
+                .map(|c| {
+                    let blocks = crate::dataset::fallible::len(&[header.mcux, c.h, c.v], "a JPEG coefficient row")
+                        .map_err(|e| DecodeError::Resource(e.to_string()))?;
+                    let mut v = Vec::new();
+                    crate::dataset::fallible::reserve(&mut v, blocks, "a JPEG coefficient row")
+                        .map_err(|e| DecodeError::Resource(e.to_string()))?;
+                    v.resize(blocks, [0i16; 64]);
+                    Ok(v)
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        let row_bufs = header.comps.iter().map(|_| zeroed(&[layout.out_width], "a JPEG output row")).collect::<Result<Vec<_>>>()?;
+
+        Ok((
+            Self {
+                header: header.clone(),
+                layout,
+                qt,
+                handle,
+                scans,
+                prev_last,
+                curr,
+                next,
+                curr_my: None,
+                next_loaded: false,
+                stream_next_my: 0,
+                coef_row,
+                row_bufs,
+                upsample_scratch: Vec::new(),
+            },
+            newly_indexed,
+        ))
+    }
+
+    pub(crate) fn scale_denom(&self) -> usize {
+        self.layout.scale_denom
+    }
+
+    fn reset(&mut self) {
+        for s in &mut self.scans {
+            s.reset();
+        }
+        self.curr_my = None;
+        self.next_loaded = false;
+        self.stream_next_my = 0;
+    }
+
+    /// Decodes MCU row `my` from the active scan cursors. When `dst_is_next` is true, writes IDCT
+    /// output into `self.next`; otherwise into `self.curr`. When `run_idct` is false, advances the
+    /// entropy streams without running IDCT.
+    fn decode_mcu_row(&mut self, my: usize, dst_is_next: bool, run_idct: bool) -> Result<()> {
+        let mcux = self.header.mcux;
+        if !self.header.progressive {
+            let dst = if dst_is_next { &mut self.next } else { &mut self.curr };
+            let mut block = [0i32; 64];
+            for scan in &mut self.scans {
+                let single = scan.meta.comps.len() == 1;
+                if single {
+                    let (ci, td, ta) = scan.meta.comps[0];
+                    let dct = scan.meta.dc[td].as_ref().ok_or("missing DC table")?.clone();
+                    let act = scan.meta.ac[ta].as_ref().ok_or("missing AC table")?.clone();
+                    let c = &self.header.comps[ci];
+                    let cs = &self.layout.comps[ci];
+                    let by_start = my * c.v;
+                    let by_end = ((my + 1) * c.v).min(scan.meta.units_y);
+                    for by in by_start..by_end {
+                        for bx in 0..scan.meta.units_x {
+                            scan.check_restart(&mut self.handle)?;
+                            decode_baseline_block(&mut scan.bits, &mut self.handle, &dct, &act, &mut scan.pred[ci], &mut block)?;
+                            if run_idct && bx < mcux * c.h {
+                                let at = (by - by_start) * cs.dct * cs.stride + bx * cs.dct;
+                                idct_scaled(cs.dct, &block, &self.qt[c.tq], &mut dst[ci][at..], cs.stride);
+                            }
+                            scan.done += 1;
+                        }
+                    }
+                } else {
+                    let tables: Vec<(Arc<Huffman>, Arc<Huffman>)> = scan
+                        .meta
+                        .comps
+                        .iter()
+                        .map(|&(_, td, ta)| {
+                            Ok((
+                                scan.meta.dc[td].as_ref().ok_or("missing DC table")?.clone(),
+                                scan.meta.ac[ta].as_ref().ok_or("missing AC table")?.clone(),
+                            ))
+                        })
+                        .collect::<Result<_>>()?;
+                    for ux in 0..mcux {
+                        scan.check_restart(&mut self.handle)?;
+                        for (si, &(ci, _, _)) in scan.meta.comps.iter().enumerate() {
+                            let c = &self.header.comps[ci];
+                            let cs = &self.layout.comps[ci];
+                            let (dct, act) = (&tables[si].0, &tables[si].1);
+                            for v in 0..c.v {
+                                for h in 0..c.h {
+                                    decode_baseline_block(&mut scan.bits, &mut self.handle, dct, act, &mut scan.pred[ci], &mut block)?;
+                                    if run_idct {
+                                        let bx = ux * c.h + h;
+                                        let at = v * cs.dct * cs.stride + bx * cs.dct;
+                                        idct_scaled(cs.dct, &block, &self.qt[c.tq], &mut dst[ci][at..], cs.stride);
+                                    }
+                                }
+                            }
+                        }
+                        scan.done += 1;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // Progressive stream: accumulate all scans for MCU row `my` into the single-MCU-row
+        // coefficient buffer, then IDCT if needed.
+        for comp in &mut self.coef_row {
+            comp.fill([0i16; 64]);
+        }
+        for scan in &mut self.scans {
+            let single = scan.meta.comps.len() == 1;
+            let (ss, se, ah, al) = (scan.meta.ss, scan.meta.se, scan.meta.ah, scan.meta.al);
+            if ss == 0 {
+                // DC scan (first or refine, interleaved or single-component).
+                if single {
+                    let (ci, td, _) = scan.meta.comps[0];
+                    let dct = if ah == 0 { Some(scan.meta.dc[td].as_ref().ok_or("missing DC table")?.clone()) } else { None };
+                    let c = &self.header.comps[ci];
+                    let bw = mcux * c.h;
+                    let by_start = my * c.v;
+                    let by_end = ((my + 1) * c.v).min(scan.meta.units_y);
+                    for by in by_start..by_end {
+                        for bx in 0..scan.meta.units_x {
+                            scan.check_restart(&mut self.handle)?;
+                            let mut discard = [0i16; 64];
+                            let blk = if bx < bw { &mut self.coef_row[ci][(by - by_start) * bw + bx] } else { &mut discard };
+                            if let Some(dct) = dct.as_deref() {
+                                decode_prog_dc_first(&mut scan.bits, &mut self.handle, dct, &mut scan.pred[ci], al, blk)?;
+                            } else {
+                                decode_prog_dc_refine(&mut scan.bits, &mut self.handle, al, blk)?;
+                            }
+                            scan.done += 1;
+                        }
+                    }
+                } else {
+                    let tables: Vec<Option<Arc<Huffman>>> = scan
+                        .meta
+                        .comps
+                        .iter()
+                        .map(
+                            |&(_, td, _)| {
+                                if ah == 0 { Ok(Some(scan.meta.dc[td].as_ref().ok_or("missing DC table")?.clone())) } else { Ok(None) }
+                            },
+                        )
+                        .collect::<Result<_>>()?;
+                    for ux in 0..mcux {
+                        scan.check_restart(&mut self.handle)?;
+                        for (si, &(ci, _, _)) in scan.meta.comps.iter().enumerate() {
+                            let c = &self.header.comps[ci];
+                            let bw = mcux * c.h;
+                            for v in 0..c.v {
+                                for h in 0..c.h {
+                                    let blk = &mut self.coef_row[ci][v * bw + ux * c.h + h];
+                                    if let Some(dct) = tables[si].as_deref() {
+                                        decode_prog_dc_first(&mut scan.bits, &mut self.handle, dct, &mut scan.pred[ci], al, blk)?;
+                                    } else {
+                                        decode_prog_dc_refine(&mut scan.bits, &mut self.handle, al, blk)?;
+                                    }
+                                }
+                            }
+                        }
+                        scan.done += 1;
+                    }
+                }
+            } else {
+                // AC scan (always single-component).
+                let (ci, _, ta) = scan.meta.comps[0];
+                let act = scan.meta.ac[ta].as_ref().ok_or("missing AC table")?.clone();
+                let c = &self.header.comps[ci];
+                let bw = mcux * c.h;
+                let by_start = my * c.v;
+                let by_end = ((my + 1) * c.v).min(scan.meta.units_y);
+                for by in by_start..by_end {
+                    for bx in 0..scan.meta.units_x {
+                        scan.check_restart(&mut self.handle)?;
+                        let mut discard = [0i16; 64];
+                        let blk = if bx < bw { &mut self.coef_row[ci][(by - by_start) * bw + bx] } else { &mut discard };
+                        if ah == 0 {
+                            decode_prog_ac_first(&mut scan.bits, &mut self.handle, &act, ss, se, al, &mut scan.eobrun, blk)?;
+                        } else {
+                            decode_prog_ac_refine(&mut scan.bits, &mut self.handle, &act, ss, se, al, &mut scan.eobrun, blk)?;
+                        }
+                        scan.done += 1;
+                    }
+                }
+            }
+        }
+        if run_idct {
+            let dst = if dst_is_next { &mut self.next } else { &mut self.curr };
+            for (ci, c) in self.header.comps.iter().enumerate() {
+                let cs = &self.layout.comps[ci];
+                let bw = mcux * c.h;
+                for v in 0..c.v {
+                    for bx in 0..bw {
+                        let coef_i32 = self.coef_row[ci][v * bw + bx].map(i32::from);
+                        let at = v * cs.dct * cs.stride + bx * cs.dct;
+                        idct_scaled(cs.dct, &coef_i32, &self.qt[c.tq], &mut dst[ci][at..], cs.stride);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn save_last_row(&mut self, from_next: bool) {
+        if !self.layout.needs_vertical_neighbor {
+            return;
+        }
+        let src = if from_next { &self.next } else { &self.curr };
+        for (ci, cs) in self.layout.comps.iter().enumerate() {
+            let start = (cs.rows_per_mcu - 1) * cs.stride;
+            self.prev_last[ci].copy_from_slice(&src[ci][start..start + cs.stride]);
+        }
+    }
+
+    fn ensure_mcu_row(&mut self, target_my: usize) -> Result<()> {
+        if self.curr_my == Some(target_my) {
+            if self.layout.needs_vertical_neighbor && !self.next_loaded && target_my + 1 < self.header.mcuy {
+                self.decode_mcu_row(target_my + 1, true, true)?;
+                self.next_loaded = true;
+                self.stream_next_my = target_my + 2;
+            }
+            return Ok(());
+        }
+        if self.curr_my.is_some_and(|m| target_my < m) {
+            self.reset();
+        }
+        // Adjacent forward step where `self.next` already holds `target_my`.
+        if self.next_loaded && self.curr_my.is_some_and(|m| m + 1 == target_my) {
+            self.save_last_row(false);
+            std::mem::swap(&mut self.curr, &mut self.next);
+            self.curr_my = Some(target_my);
+            self.next_loaded = false;
+            if self.layout.needs_vertical_neighbor && target_my + 1 < self.header.mcuy {
+                self.decode_mcu_row(target_my + 1, true, true)?;
+                self.next_loaded = true;
+                self.stream_next_my = target_my + 2;
+            }
+            return Ok(());
+        }
+        // Forward jump where `self.next` already holds `target_my - 1`.
+        if self.next_loaded && self.curr_my.is_some_and(|m| m + 2 == target_my) {
+            self.save_last_row(true);
+            self.next_loaded = false;
+        }
+        while self.stream_next_my < target_my {
+            let my = self.stream_next_my;
+            let need_prev = self.layout.needs_vertical_neighbor && my + 1 == target_my;
+            self.decode_mcu_row(my, false, need_prev)?;
+            if need_prev {
+                self.save_last_row(false);
+            }
+            self.stream_next_my += 1;
+        }
+        if self.layout.needs_vertical_neighbor && self.curr_my.is_some_and(|m| m + 1 == target_my) && !self.next_loaded {
+            self.save_last_row(false);
+        }
+        self.decode_mcu_row(target_my, false, true)?;
+        self.curr_my = Some(target_my);
+        self.stream_next_my = target_my + 1;
+        self.next_loaded = false;
+        if self.layout.needs_vertical_neighbor && target_my + 1 < self.header.mcuy {
+            self.decode_mcu_row(target_my + 1, true, true)?;
+            self.next_loaded = true;
+            self.stream_next_my = target_my + 2;
+        }
+        Ok(())
+    }
+
+    /// Reads a band-major pixel window `(x, y, w, h)` of `bands` (1-based) at this reader's scale.
+    pub(crate) fn read_window(&mut self, x: usize, y: usize, w: usize, h: usize, bands: &[usize]) -> Result<Vec<u8>> {
+        let win_n = crate::dataset::fallible::len(&[w, h], "the JPEG window").map_err(|e| DecodeError::Resource(e.to_string()))?;
+        let mut out = zeroed(&[win_n, bands.len()], "the JPEG window")?;
+        let n_comps = self.header.comps.len();
+        let color = self.header.color;
+        let out_width = self.layout.out_width;
+        let mcu_out_h = self.layout.mcu_out_h;
+
+        for out_r in 0..h {
+            let gy = y + out_r;
+            let my = gy / mcu_out_h;
+            self.ensure_mcu_row(my)?;
+
+            // Upsample each component into its row slice (borrowing `curr` directly when 1x1).
+            for ci in 0..n_comps {
+                let cs = &self.layout.comps[ci];
+                let prev = if self.layout.needs_vertical_neighbor { self.prev_last[ci].as_slice() } else { &[] };
+                let curr = self.curr[ci].as_slice();
+                let next = if self.layout.needs_vertical_neighbor { self.next[ci].as_slice() } else { &[] };
+                upsample_mcu_row(cs, my, gy, out_width, prev, curr, next, &mut self.row_bufs[ci], &mut self.upsample_scratch);
+            }
+            let dst_off = out_r * w;
+            if n_comps == 3 && color == Color::Rgb {
+                let (cy, cb, cr) = (&self.row_bufs[0][x..x + w], &self.row_bufs[1][x..x + w], &self.row_bufs[2][x..x + w]);
+                if bands == [1, 2, 3] {
+                    let (r_band, rest) = out.split_at_mut(win_n);
+                    let (g_band, b_band) = rest.split_at_mut(win_n);
+                    let r_dst = &mut r_band[dst_off..dst_off + w];
+                    let g_dst = &mut g_band[dst_off..dst_off + w];
+                    let b_dst = &mut b_band[dst_off..dst_off + w];
+                    for dx in 0..w {
+                        let rgb = ycc(cy[dx], cb[dx], cr[dx]);
+                        r_dst[dx] = rgb[0];
+                        g_dst[dx] = rgb[1];
+                        b_dst[dx] = rgb[2];
+                    }
+                } else {
+                    for dx in 0..w {
+                        let rgb = ycc(cy[dx], cb[dx], cr[dx]);
+                        for (bi, &b1) in bands.iter().enumerate() {
+                            out[bi * win_n + dst_off + dx] = rgb[b1 - 1];
+                        }
+                    }
+                }
+            } else {
+                for (bi, &b1) in bands.iter().enumerate() {
+                    out[bi * win_n + dst_off..bi * win_n + dst_off + w].copy_from_slice(&self.row_bufs[b1 - 1][x..x + w]);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Upsamples row `gy` of component `cs` from the rolling MCU-row buffers into `buf` (`out_width` samples).
+#[allow(clippy::too_many_arguments)]
+fn upsample_mcu_row(
+    cs: &CompScale,
+    my: usize,
+    gy: usize,
+    out_width: usize,
+    prev_last: &[u8],
+    curr: &[u8],
+    next: &[u8],
+    buf: &mut [u8],
+    scratch: &mut Vec<u8>,
+) {
+    let (w, h, hs, vs, stride, rows_per_mcu) = (cs.comp_w, cs.comp_h, cs.hs, cs.vs, cs.stride, cs.rows_per_mcu);
+    let r = gy / vs;
+    if r >= h {
+        buf.fill(0);
+        return;
+    }
+    let base = my * rows_per_mcu;
+    let row = |req: isize| -> &[u8] {
+        let clamped = req.clamp(0, h as isize - 1) as usize;
+        if clamped < base {
+            &prev_last[..w]
+        } else if clamped >= base + rows_per_mcu {
+            &next[..w]
+        } else {
+            let local = clamped - base;
+            &curr[local * stride..local * stride + w]
+        }
+    };
+    if (hs, vs) == (1, 1) && w >= out_width {
+        buf.copy_from_slice(&row(r as isize)[..out_width]);
+        return;
+    }
+    let full = w * hs;
+    let n = out_width.min(full);
+    buf[n..].fill(0);
+    let o: &mut [u8] = if n == full {
+        &mut buf[..n]
+    } else {
+        scratch.clear();
+        scratch.resize(full, 0);
+        scratch
+    };
+    // libjpeg (`jdsample.c`) disables fancy upsampling at 1x1 DCT scale (`DCT_scaled_size == 1`).
+    let fancy = cs.dct > 1 && w > 2;
+    match (hs, vs) {
+        (1, 1) => o.copy_from_slice(row(r as isize)),
+        (2, 1) if fancy => {
+            let i = row(r as isize);
+            o[0] = i[0];
+            o[1] = ((i[0] as u32 * 3 + i[1] as u32 + 2) >> 2) as u8;
+            let neighbours = i.iter().zip(&i[1..]).zip(&i[2..]);
+            for (o, ((&a, &b), &c)) in o[2..2 * w - 2].as_chunks_mut::<2>().0.iter_mut().zip(neighbours) {
+                let v = b as u32 * 3;
+                *o = [((v + a as u32 + 1) >> 2) as u8, ((v + c as u32 + 2) >> 2) as u8];
+            }
+            o[2 * w - 2] = ((i[w - 1] as u32 * 3 + i[w - 2] as u32 + 1) >> 2) as u8;
+            o[2 * w - 1] = i[w - 1];
+        }
+        (2, 2) if fancy => {
+            let i0 = row(r as isize);
+            let i1 = row(if gy.is_multiple_of(2) { r as isize - 1 } else { r as isize + 1 });
+            let sum = |x: usize| i0[x] as u32 * 3 + i1[x] as u32;
+            let first = sum(0);
+            let (mut last, mut this) = (first, sum(1));
+            o[0] = ((first * 4 + 8) >> 4) as u8;
+            o[1] = ((first * 3 + this + 7) >> 4) as u8;
+            for (o, (&a, &b)) in o[2..2 * w - 2].as_chunks_mut::<2>().0.iter_mut().zip(i0[2..].iter().zip(&i1[2..])) {
+                let next_s = a as u32 * 3 + b as u32;
+                *o = [((this * 3 + last + 8) >> 4) as u8, ((this * 3 + next_s + 7) >> 4) as u8];
+                (last, this) = (this, next_s);
+            }
+            o[2 * w - 2] = ((this * 3 + last + 8) >> 4) as u8;
+            o[2 * w - 1] = ((this * 4 + 7) >> 4) as u8;
+        }
+        (1, 2) if cs.dct > 1 => {
+            let i0 = row(r as isize);
+            let (i1, bias) = if gy.is_multiple_of(2) { (row(r as isize - 1), 1) } else { (row(r as isize + 1), 2) };
+            for (o, (a, b)) in o.iter_mut().zip(i0.iter().zip(i1)) {
+                *o = ((*a as u32 * 3 + *b as u32 + bias) >> 2) as u8;
+            }
+        }
+        _ => {
+            for (o, v) in o.chunks_exact_mut(hs).zip(row(r as isize)) {
+                o.fill(*v);
+            }
+        }
+    }
+    if n < full {
+        buf[..n].copy_from_slice(&scratch[..n]);
+    }
+}
+
+/// Decodes a baseline or progressive JPEG byte slice whole into an interleaved [`Image`] using
+/// the row-streaming decoder.
+fn decode_streaming_bytes(b: &[u8], color: Color) -> Result<Image> {
+    let source = JpegSource::Bytes(Arc::from(b));
+    let header = JpegHeader::parse(&source, color)?;
+    let (mut reader, _) = JpegStreamReader::open(&source, &header, None, 1)?;
+    let (w, h, n) = (header.width, header.height, header.components);
+    let mut data = zeroed(&[w, h, n], "a JPEG image")?;
+    let mcu_out_h = reader.layout.mcu_out_h;
+    let resolved_color = header.color;
+    for gy in 0..h {
+        let my = gy / mcu_out_h;
+        reader.ensure_mcu_row(my)?;
+        for ci in 0..n {
+            let cs = &reader.layout.comps[ci];
+            let prev = if reader.layout.needs_vertical_neighbor { reader.prev_last[ci].as_slice() } else { &[] };
+            let curr = reader.curr[ci].as_slice();
+            let next = if reader.layout.needs_vertical_neighbor { reader.next[ci].as_slice() } else { &[] };
+            upsample_mcu_row(cs, my, gy, w, prev, curr, next, &mut reader.row_bufs[ci], &mut reader.upsample_scratch);
+        }
+        let row_out = &mut data[gy * w * n..(gy + 1) * w * n];
+        if n == 1 {
+            row_out.copy_from_slice(&reader.row_bufs[0]);
+        } else if n == 3 && resolved_color == Color::Rgb {
+            let (cy, cb, cr) = (&reader.row_bufs[0], &reader.row_bufs[1], &reader.row_bufs[2]);
+            for (px, ((&yv, &cbv), &crv)) in row_out.as_chunks_mut::<3>().0.iter_mut().zip(cy.iter().zip(cb).zip(cr)) {
+                *px = ycc(yv, cbv, crv);
+            }
+        } else {
+            for (ci, row) in reader.row_bufs.iter().enumerate() {
+                for (o, &v) in row_out[ci..].iter_mut().step_by(n).zip(row.iter()) {
+                    *o = v;
+                }
+            }
+        }
+    }
+    Ok(Image { width: w, height: h, components: n, data })
+}
+
+/// Cached scan index plus active MCU-row decoder for a lazy JPEG [`crate::cog::WindowSource`].
+pub(crate) struct LazyJpegState {
+    source: JpegSource,
+    header: JpegHeader,
+    indexed_scans: Option<ScanIndex>,
+    active: Option<JpegStreamReader>,
+}
+
+impl LazyJpegState {
+    pub(crate) fn new(source: JpegSource, header: JpegHeader) -> Self {
+        Self { source, header, indexed_scans: None, active: None }
+    }
+
+    pub(crate) fn read_window(&mut self, scale_denom: usize, x: usize, y: usize, w: usize, h: usize, bands: &[usize]) -> Result<Vec<u8>> {
+        let need_open = self.active.as_ref().is_none_or(|r| r.scale_denom() != scale_denom);
+        if need_open {
+            let (reader, newly_indexed) = JpegStreamReader::open(&self.source, &self.header, self.indexed_scans.as_ref(), scale_denom)?;
+            if let Some(idx) = newly_indexed {
+                self.indexed_scans = Some(idx);
+            }
+            self.active = Some(reader);
+        }
+        let res = self.active.as_mut().expect("opened above").read_window(x, y, w, h, bands);
+        if res.is_err() {
+            self.active = None;
+        }
+        res
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1215,6 +2860,127 @@ mod tests {
         let mut out = [0u8; 64];
         idct_islow(&coef, &[1; 64], &mut out, 8);
         assert!(out.iter().all(|v| *v == 138));
+        let mut out4 = [0u8; 16];
+        idct_4x4(&coef, &[1; 64], &mut out4, 4);
+        assert!(out4.iter().all(|v| *v == 138));
+        let mut out2 = [0u8; 4];
+        idct_2x2(&coef, &[1; 64], &mut out2, 2);
+        assert!(out2.iter().all(|v| *v == 138));
+        let mut out1 = [0u8; 1];
+        idct_1x1(&coef, &[1; 64], &mut out1);
+        assert_eq!(out1, [138]);
+    }
+
+    /// GDAL 3.13.3 overview dimensions and thresholds (`JPGDatasetCommon::InitInternalOverviews`):
+    /// `denom` in `[2, 4, 8]` included iff `width / denom >= 128 || height / denom >= 128`, with
+    /// sizes `ceil(width / denom) x ceil(height / denom)`.
+    #[test]
+    fn gdal_overview_dimensions_and_thresholds() {
+        assert_eq!(gdal_overviews(255, 255), vec![]);
+        assert_eq!(gdal_overviews(256, 255), vec![(2, 128, 128)]);
+        assert_eq!(gdal_overviews(254, 256), vec![(2, 127, 128)]);
+        assert_eq!(gdal_overviews(511, 511), vec![(2, 256, 256)]);
+        assert_eq!(gdal_overviews(512, 511), vec![(2, 256, 256), (4, 128, 128)]);
+        assert_eq!(gdal_overviews(1023, 1023), vec![(2, 512, 512), (4, 256, 256)]);
+        assert_eq!(gdal_overviews(1024, 1023), vec![(2, 512, 512), (4, 256, 256), (8, 128, 128)]);
+        assert_eq!(gdal_overviews(1024, 1), vec![(2, 512, 1), (4, 256, 1), (8, 128, 1)]);
+        assert_eq!(gdal_overviews(2600, 1800), vec![(2, 1300, 900), (4, 650, 450), (8, 325, 225)]);
+        assert_eq!(gdal_overviews(2601, 1801), vec![(2, 1301, 901), (4, 651, 451), (8, 326, 226)]);
+        assert_eq!(gdal_overviews(2607, 1807), vec![(2, 1304, 904), (4, 652, 452), (8, 326, 226)]);
+    }
+
+    /// Streaming MCU-row decoding matches whole-image decoding bit-for-bit across all standard
+    /// subsampling modes, restart intervals, odd dimensions, forward/backward/single-band windows,
+    /// and both baseline and progressive streams (including DCT-scaled 1/2, 1/4, 1/8 overviews).
+    #[test]
+    fn streaming_baseline_and_progressive_match_full_decode_and_overviews() {
+        let (w, h) = (131usize, 93usize);
+        let rgb: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                [((x * 5 + y * 3) % 256) as u8, ((x * 2 + y * 7 + 40) % 256) as u8, (255 - (x * 3 + y * 11) % 256) as u8]
+            })
+            .collect();
+        use jpeg_encoder::SamplingFactor as F;
+        for (sampling, restart) in [(F::F_1_1, 0), (F::F_2_1, 3), (F::F_1_2, 0), (F::F_2_2, 0), (F::F_2_2, 5)] {
+            let mut base_bytes = Vec::new();
+            let mut enc = jpeg_encoder::Encoder::new(&mut base_bytes, 85);
+            enc.set_sampling_factor(sampling);
+            if restart > 0 {
+                enc.set_restart_interval(restart);
+            }
+            enc.encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb).unwrap();
+
+            let mut prog_bytes = Vec::new();
+            let mut enc = jpeg_encoder::Encoder::new(&mut prog_bytes, 85);
+            enc.set_sampling_factor(sampling);
+            enc.set_progressive(true);
+            if restart > 0 {
+                enc.set_restart_interval(restart);
+            }
+            enc.encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb).unwrap();
+
+            let whole = decode(&base_bytes, Color::Auto).unwrap();
+            let base_src = JpegSource::Bytes(Arc::from(base_bytes));
+            let base_hdr = JpegHeader::parse(&base_src, Color::Auto).unwrap();
+            assert!(!base_hdr.progressive);
+            let mut base_state = LazyJpegState::new(base_src, base_hdr);
+
+            let prog_src = JpegSource::Bytes(Arc::from(prog_bytes));
+            let prog_hdr = JpegHeader::parse(&prog_src, Color::Auto).unwrap();
+            assert!(prog_hdr.progressive);
+            let mut prog_state = LazyJpegState::new(prog_src, prog_hdr);
+
+            // Full-resolution baseline streaming matches whole decode bit-for-bit, and progressive
+            // matches baseline bit-for-bit (same quantization tables & DCT coefficients).
+            let base_full = base_state.read_window(1, 0, 0, w, h, &[1, 2, 3]).unwrap();
+            let prog_full = prog_state.read_window(1, 0, 0, w, h, &[1, 2, 3]).unwrap();
+            for b in 0..3 {
+                for i in 0..w * h {
+                    assert_eq!(base_full[b * w * h + i], whole.data[i * 3 + b], "{sampling:?} r={restart} b={b} i={i}");
+                }
+            }
+            assert_eq!(prog_full, base_full, "progressive vs baseline full-res {sampling:?} r={restart}");
+
+            // Windows in forward, bottom, backward, and single-band order.
+            for (x, y, ww, wh, bands) in [
+                (0, 0, 17, 15, &[1, 2, 3][..]),
+                (50, 40, 33, 25, &[1, 2, 3][..]),
+                (w - 19, h - 17, 19, 17, &[2][..]),
+                (13, 11, 29, 23, &[3, 1][..]), // backward seek + reordered bands
+            ] {
+                let bw = base_state.read_window(1, x, y, ww, wh, bands).unwrap();
+                let pw = prog_state.read_window(1, x, y, ww, wh, bands).unwrap();
+                assert_eq!(pw, bw, "prog vs base window ({x},{y},{ww},{wh}) {sampling:?}");
+                for (bi, &b1) in bands.iter().enumerate() {
+                    for r in 0..wh {
+                        for c in 0..ww {
+                            assert_eq!(
+                                bw[bi * ww * wh + r * ww + c],
+                                whole.data[((y + r) * w + (x + c)) * 3 + (b1 - 1)],
+                                "window ({x},{y},{ww},{wh}) b={b1} ({c},{r}) {sampling:?}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // DCT-scaled 1/2, 1/4, 1/8 levels: progressive matches baseline bit-for-bit, and
+            // sub-windows match full scaled reads bit-for-bit.
+            for denom in [2usize, 4, 8] {
+                let (ow, oh) = (w.div_ceil(denom), h.div_ceil(denom));
+                let bo = base_state.read_window(denom, 0, 0, ow, oh, &[1, 2, 3]).unwrap();
+                let po = prog_state.read_window(denom, 0, 0, ow, oh, &[1, 2, 3]).unwrap();
+                assert_eq!(po, bo, "prog vs base scale 1/{denom} {sampling:?}");
+                let (sx, sy, sw, sh) = (ow / 3, oh / 3, (ow / 2).max(1), (oh / 2).max(1));
+                let sub = prog_state.read_window(denom, sx, sy, sw, sh, &[2]).unwrap();
+                for r in 0..sh {
+                    for c in 0..sw {
+                        assert_eq!(sub[r * sw + c], bo[ow * oh + (sy + r) * ow + (sx + c)], "scale 1/{denom} subwin");
+                    }
+                }
+            }
+        }
     }
 }
 
