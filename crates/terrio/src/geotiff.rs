@@ -3221,33 +3221,36 @@ mod tests {
     }
 
     /// A child forked while decode workers are reserved sees a reset budget and does not underflow
-    /// `DECODE_WORKERS` when an inherited reservation guard drops.
+    /// `DECODE_WORKERS` when an inherited reservation guard drops. Runs in a process of its own
+    /// (`par::alone`) so the fork handler never cancels unrelated tests' active `map_waiting` batches.
     #[test]
     #[cfg(unix)]
     fn decode_workers_budget_resets_across_fork_without_underflow() {
         use std::sync::atomic::Ordering;
-        // Register atfork handlers before reserving.
-        crate::par::fork_safe();
-        let exit = crate::par::in_child(30, || {
-            let limit = decode_worker_limit(crate::par::threads()).max(2);
-            let parent_guard = DecodeWorkers::reserve_from(&DECODE_WORKERS, limit, limit, 1).expect("reserve full budget");
-            let before = DECODE_WORKERS.load(Ordering::SeqCst);
-            let child_exit = crate::par::in_child(30, move || {
-                // `child()` cleared the parent's count; the child gets the full budget.
-                if DECODE_WORKERS.load(Ordering::SeqCst) != 0 {
-                    return false;
-                }
-                let child_guard = DecodeWorkers::reserve_from(&DECODE_WORKERS, limit, limit, 1);
-                let reserved = child_guard.is_some();
-                // Dropping the inherited parent guard must not touch the child's counter.
-                drop(parent_guard);
-                let still_reserved = DECODE_WORKERS.load(Ordering::SeqCst) == limit;
-                drop(child_guard);
-                let clean = DECODE_WORKERS.load(Ordering::SeqCst) == 0;
-                reserved && still_reserved && clean
+        crate::par::alone(60, || {
+            // Register atfork handlers before reserving.
+            crate::par::fork_safe();
+            let exit = crate::par::in_child(30, || {
+                let limit = decode_worker_limit(crate::par::threads()).max(2);
+                let parent_guard = DecodeWorkers::reserve_from(&DECODE_WORKERS, limit, limit, 1).expect("reserve full budget");
+                let before = DECODE_WORKERS.load(Ordering::SeqCst);
+                let child_exit = crate::par::in_child(30, move || {
+                    // `child()` cleared the parent's count; the child gets the full budget.
+                    if DECODE_WORKERS.load(Ordering::SeqCst) != 0 {
+                        return false;
+                    }
+                    let child_guard = DecodeWorkers::reserve_from(&DECODE_WORKERS, limit, limit, 1);
+                    let reserved = child_guard.is_some();
+                    // Dropping the inherited parent guard must not touch the child's counter.
+                    drop(parent_guard);
+                    let still_reserved = DECODE_WORKERS.load(Ordering::SeqCst) == limit;
+                    drop(child_guard);
+                    let clean = DECODE_WORKERS.load(Ordering::SeqCst) == 0;
+                    reserved && still_reserved && clean
+                });
+                before == limit && child_exit == Some(0) && DECODE_WORKERS.load(Ordering::SeqCst) == 0
             });
-            before == limit && child_exit == Some(0) && DECODE_WORKERS.load(Ordering::SeqCst) == 0
+            exit == Some(0)
         });
-        assert_eq!(exit, Some(0));
     }
 }

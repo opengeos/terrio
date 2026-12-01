@@ -2309,7 +2309,7 @@ fn unpack(drtn: u16, s5: &[u8], s7: &[u8], ndpts: usize) -> Result<Vec<f32>> {
 }
 
 /// The values of packed integers, allocated as [`try_vec`].
-fn scaled(ints: &[i32], value: impl Fn(i32) -> f32) -> Result<Vec<f32>> {
+fn scaled<T: Copy>(ints: &[T], value: impl Fn(T) -> f32) -> Result<Vec<f32>> {
     let mut out = try_vec(ints.len())?;
     out.extend(ints.iter().map(|&i| value(i)));
     Ok(out)
@@ -2653,15 +2653,19 @@ fn png(s5: &[u8], data: &[u8], ndpts: usize) -> Result<Vec<f32>> {
     // unsupported PNG color/depth encodings return an explicit error.
     let ints = match png_decode_ints(data, ndpts, nbits)? {
         Some(ints) => ints,
-        None => try_filled(ndpts, 0i32)?,
+        None => try_filled(ndpts, 0u32)?,
     };
     scaled(&ints, |i| ref_d + bdscale * i as f32)
 }
 
-/// Decodes a GRIB2 Template 5.41 PNG payload directly into `ndpts` integer sample values,
-/// respecting per-row PNG byte padding for sub-byte grayscale bit depths (1, 2, 4) and validating
-/// 8-bit channel depth for RGB/RGBA.
-fn png_decode_ints(data: &[u8], ndpts: usize, nbits: u32) -> Result<Option<Vec<i32>>> {
+/// Decodes a GRIB2 Template 5.41 PNG payload directly into `ndpts` unsigned integer sample values,
+/// respecting per-row PNG byte padding for sub-byte grayscale/indexed bit depths (1, 2, 4) and
+/// validating 8-bit channel depth for RGB/RGBA.
+///
+/// Indexed (palette) PNGs decode to their raw palette indices under `IDENTITY`, matching GDAL
+/// v3.13.3 `g2clib`'s `dec_png.c`; grayscale+alpha and 16-bit RGB/RGBA are rejected because
+/// Template 5.41 and `dec_png.c` do not define them.
+fn png_decode_ints(data: &[u8], ndpts: usize, nbits: u32) -> Result<Option<Vec<u32>>> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(data));
     dec.set_transformations(png::Transformations::IDENTITY);
     let Ok(mut reader) = dec.read_info() else { return Ok(None) };
@@ -2671,7 +2675,7 @@ fn png_decode_ints(data: &[u8], ndpts: usize, nbits: u32) -> Result<Option<Vec<i
         return Ok(None);
     }
     let bit_depth = match (info.color_type, info.bit_depth) {
-        (png::ColorType::Grayscale, d) => d as u32,
+        (png::ColorType::Grayscale | png::ColorType::Indexed, d) => d as u32,
         (png::ColorType::Rgb, png::BitDepth::Eight) => 24,
         (png::ColorType::Rgba, png::BitDepth::Eight) => 32,
         (png::ColorType::Rgb | png::ColorType::Rgba, d) => {
@@ -2690,13 +2694,13 @@ fn png_decode_ints(data: &[u8], ndpts: usize, nbits: u32) -> Result<Option<Vec<i
     let line = frame.line_size;
     let row_bytes =
         w.checked_mul(bit_depth as usize).map(|bits| bits.div_ceil(8)).ok_or_else(|| Error::InvalidData("grid too large".into()))?;
-    let mut ints = try_filled(ndpts, 0i32)?;
+    let mut ints = try_filled(ndpts, 0u32)?;
     for (r, row) in buf.chunks(line).take(h).enumerate() {
         let mut br = BitReader::new(&row[..row_bytes.min(row.len())]);
         let dst = &mut ints[r * w..(r + 1) * w];
         for slot in dst {
             match br.read(bit_depth) {
-                Some(x) => *slot = x as i32,
+                Some(x) => *slot = x,
                 None => break,
             }
         }
@@ -2939,7 +2943,28 @@ mod tests {
         let vals24 = super::png(&png_section5(24), &p24, 2).unwrap();
         assert_eq!(vals24, vec![15., 266.]);
 
-        // 16-bit RGB and 16-bit RGBA are rejected with Error::Unsupported instead of truncating rows.
+        // 8-bit RGBA (32-bit unsigned integer per pixel) with high-bit red >= 0x80 does not wrap negative.
+        let p32 = encode_test_png(2, 1, png::ColorType::Rgba, png::BitDepth::Eight, &[0x80, 0, 0, 0, 0, 0, 0, 5]);
+        let vals32 = super::png(&png_section5(32), &p32, 2).unwrap();
+        assert!(vals32[0] > 0.0);
+        assert_eq!(vals32, vec![10.0f32 + (0x8000_0000u32 as f32), 15.]);
+
+        // Indexed (palette) PNGs decode to their raw palette indices (matching g2clib's dec_png).
+        let mut p_idx = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut p_idx, 2, 1);
+            enc.set_color(png::ColorType::Indexed);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_palette(vec![10, 20, 30, 40, 50, 60, 70, 80, 90]);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&[1, 2]).unwrap();
+        }
+        let vals_idx = super::png(&png_section5(8), &p_idx, 2).unwrap();
+        assert_eq!(vals_idx, vec![11., 12.]);
+
+        // Grayscale+alpha and 16-bit RGB/RGBA are rejected with Error::Unsupported instead of truncating rows.
+        let p_ga = encode_test_png(2, 1, png::ColorType::GrayscaleAlpha, png::BitDepth::Eight, &[1, 2, 3, 4]);
+        assert!(matches!(super::png(&png_section5(16), &p_ga, 2), Err(Error::Unsupported(_))));
         let p48 = encode_test_png(2, 1, png::ColorType::Rgb, png::BitDepth::Sixteen, &[0u8; 12]);
         assert!(matches!(super::png(&png_section5(24), &p48, 2), Err(Error::Unsupported(_))));
         let p64 = encode_test_png(2, 1, png::ColorType::Rgba, png::BitDepth::Sixteen, &[0u8; 16]);

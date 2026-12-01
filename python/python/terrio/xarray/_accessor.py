@@ -1693,6 +1693,87 @@ class TerrioArray(XRasterBase):
         add_attrs_proj(new_data_array=cropped, src_data_array=self._obj)
         return cropped
 
+    def _disk_band_indexes(self) -> int | list[int] | None:
+        """Resolves file band indexes from the lazy wrapper without trusting mutable coords."""
+        from xarray.core import indexing
+
+        from terrio.xarray._io import TerrioArrayWrapper
+
+        if self._source is None:
+            return None
+        data: Any = self._obj._variable._data
+        lazy_key: Any = None
+        while not isinstance(data, TerrioArrayWrapper):
+            if isinstance(data, indexing.LazilyIndexedArray):
+                if lazy_key is not None:
+                    return None
+                lazy_key = data.key
+                data = data.array
+            elif isinstance(data, (indexing.MemoryCachedArray, indexing.CopyOnWriteArray)):
+                data = data.array
+            else:
+                return None
+        if data.source is not self._source:
+            return None
+        if lazy_key is None:
+            band_key: Any = slice(None)
+            y_key: Any = slice(None)
+            x_key: Any = slice(None)
+        elif (
+            isinstance(lazy_key, (indexing.BasicIndexer, indexing.OuterIndexer))
+            and len(lazy_key.tuple) == 3
+        ):
+            band_key, y_key, x_key = lazy_key.tuple
+        else:
+            return None
+        if not (
+            isinstance(y_key, slice)
+            and y_key.indices(self._source.height) == (0, self._source.height, 1)
+        ):
+            return None
+        if not (
+            isinstance(x_key, slice)
+            and x_key.indices(self._source.width) == (0, self._source.width, 1)
+        ):
+            return None
+        source_bands = data.bands
+        if self._obj.dims == (self.y_dim, self.x_dim):
+            if isinstance(band_key, bool) or not isinstance(band_key, (int, np.integer)):
+                return None
+            pos = int(band_key)
+            if pos < 0:
+                pos += len(source_bands)
+            if not 0 <= pos < len(source_bands):
+                return None
+            band_index = int(source_bands[pos])
+            if not 1 <= band_index <= self._source.count:
+                return None
+            return band_index
+        if self._obj.dims == ("band", self.y_dim, self.x_dim):
+            if isinstance(band_key, slice):
+                positions = list(range(*band_key.indices(len(source_bands))))
+            elif isinstance(band_key, (np.ndarray, list, tuple)):
+                arr = np.asarray(band_key)
+                if arr.ndim != 1 or not np.issubdtype(arr.dtype, np.integer):
+                    return None
+                positions = [int(p) for p in arr.tolist()]
+            else:
+                return None
+            band_list: list[int] = []
+            for pos in positions:
+                if pos < 0:
+                    pos += len(source_bands)
+                if not 0 <= pos < len(source_bands):
+                    return None
+                b = int(source_bands[pos])
+                if not 1 <= b <= self._source.count:
+                    return None
+                band_list.append(b)
+            if not band_list or len(band_list) != self._obj.sizes["band"]:
+                return None
+            return band_list
+        return None
+
     def _clip_from_disk(
         self, geometries: list[Any], *, all_touched: bool, drop: bool, invert: bool
     ) -> xarray.DataArray | None:
@@ -1720,34 +1801,8 @@ class TerrioArray(XRasterBase):
             or self._obj.sizes.get(self.x_dim) != self._source.width
         ):
             return None
-        indexes: int | list[int] | None
-        if self._obj.dims == (self.y_dim, self.x_dim):
-            if "band" in self._obj.coords and self._obj.coords["band"].ndim == 0:
-                try:
-                    band_index = int(self._obj.coords["band"].item())
-                except (TypeError, ValueError):
-                    return None
-                if not 1 <= band_index <= self._source.count:
-                    return None
-                indexes = band_index
-            elif self._source.count == 1:
-                indexes = 1
-            else:
-                return None
-        elif self._obj.dims == ("band", self.y_dim, self.x_dim):
-            if "band" in self._obj.coords:
-                try:
-                    band_list = [int(b) for b in self._obj.coords["band"].values]
-                except (TypeError, ValueError):
-                    return None
-                if not band_list or any(not 1 <= b <= self._source.count for b in band_list):
-                    return None
-                indexes = band_list
-            elif self._obj.sizes["band"] == self._source.count:
-                indexes = None
-            else:
-                return None
-        else:
+        indexes = self._disk_band_indexes()
+        if indexes is None:
             return None
         with rio_open(self._source.name) as rio_dataset:
             out_image, out_transform = rio_mask.mask(

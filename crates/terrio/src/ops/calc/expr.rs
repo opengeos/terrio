@@ -206,8 +206,8 @@ fn tokenize(s: &str) -> Result<Vec<Tok>> {
 /// Positional and keyword arguments of a call.
 type Args = (Vec<Expr>, Vec<(String, Expr)>);
 
-/// Maximum recursive nesting depth accepted by the expression parser (bounded to stay well
-/// within 2 MiB debug/WASM stacks across all precedence tiers).
+/// Maximum recursive nesting and operator-chain depth accepted by the expression parser (bounded
+/// to stay well within 2 MiB debug/WASM stacks across all precedence tiers).
 const MAX_DEPTH: usize = 64;
 
 struct Parser<'a> {
@@ -226,6 +226,21 @@ impl Parser<'_> {
         let out = f(self);
         self.depth -= 1;
         out
+    }
+
+    fn with_chain<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let saved = self.depth;
+        let out = f(self);
+        self.depth = saved;
+        out
+    }
+
+    fn step_depth(&mut self) -> Result<()> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.err(format!("expression nesting depth exceeds {MAX_DEPTH}")));
+        }
+        self.depth += 1;
+        Ok(())
     }
     fn peek(&self) -> &Tok {
         &self.toks[self.pos]
@@ -311,12 +326,15 @@ impl Parser<'_> {
 
     fn binary_level(&mut self, ops: &[(&'static str, BinOp)], next: fn(&mut Self) -> Result<Expr>) -> Result<Expr> {
         let mut left = next(self)?;
-        while let Some(op) = ops.iter().find(|(s, _)| *self.peek() == Tok::Op(s)).map(|(_, o)| *o) {
-            self.next();
-            let right = next(self)?;
-            left = Expr::Binary(op, Box::new(left), Box::new(right));
-        }
-        Ok(left)
+        self.with_chain(|p| {
+            while let Some(op) = ops.iter().find(|(s, _)| *p.peek() == Tok::Op(s)).map(|(_, o)| *o) {
+                p.step_depth()?;
+                p.next();
+                let right = next(p)?;
+                left = Expr::Binary(op, Box::new(left), Box::new(right));
+            }
+            Ok(left)
+        })
     }
 
     fn bit_or(&mut self) -> Result<Expr> {
@@ -393,15 +411,18 @@ impl Parser<'_> {
 
     fn postfix(&mut self) -> Result<Expr> {
         let mut e = self.atom()?;
-        while *self.peek() == Tok::Dot {
-            self.next();
-            let Tok::Ident(method) = self.next() else { return Err(self.err("expected a method name after '.'")) };
-            self.expect(Tok::LParen, "'(' after a method name")?;
-            let (mut args, kwargs) = self.with_depth(Self::args)?;
-            args.insert(0, e);
-            e = Expr::Call(method, args, kwargs);
-        }
-        Ok(e)
+        self.with_chain(|p| {
+            while *p.peek() == Tok::Dot {
+                p.step_depth()?;
+                p.next();
+                let Tok::Ident(method) = p.next() else { return Err(p.err("expected a method name after '.'")) };
+                p.expect(Tok::LParen, "'(' after a method name")?;
+                let (mut args, kwargs) = p.args()?;
+                args.insert(0, e);
+                e = Expr::Call(method, args, kwargs);
+            }
+            Ok(e)
+        })
     }
 
     fn atom(&mut self) -> Result<Expr> {
@@ -547,5 +568,11 @@ mod tests {
         assert!(Expr::parse(&pows).unwrap_err().to_string().contains("depth"));
         let calls = format!("{}A{}", "abs(".repeat(512), ")".repeat(512));
         assert!(Expr::parse(&calls).unwrap_err().to_string().contains("depth"));
+        let flat_add = format!("A{}", "+A".repeat(512));
+        assert!(Expr::parse(&flat_add).unwrap_err().to_string().contains("depth"));
+        let flat_mul = format!("A{}", "*A".repeat(512));
+        assert!(Expr::parse(&flat_mul).unwrap_err().to_string().contains("depth"));
+        let flat_methods = format!("A{}", ".abs()".repeat(512));
+        assert!(Expr::parse(&flat_methods).unwrap_err().to_string().contains("depth"));
     }
 }

@@ -420,14 +420,40 @@ def test_clip_from_disk_handles_2d_band_subsets_cf_scaling_and_encoding_copy(tmp
     # 2. Band subset on an array with _source attached reads only the requested bands in order.
     subset = da.sel(band=[3, 1])
     subset.terrio._source = da.terrio._source
+    assert subset.terrio._disk_band_indexes() == [3, 1]
     xr.testing.assert_identical(
         subset.terrio.clip(box, from_disk=True),
         subset.terrio.clip(box, from_disk=False),
     )
 
+    # 2b. Relabeling mutable band coords without rearranging pixels must not reorder disk bands.
+    relabeled = txr.open_rasterio(str(tif))
+    relabeled.coords["band"] = [3, 2, 1]
+    assert relabeled.terrio._disk_band_indexes() == [1, 2, 3]
+    xr.testing.assert_identical(
+        relabeled.terrio.clip(box, from_disk=True),
+        relabeled.terrio.clip(box, from_disk=False),
+    )
+    relabeled_subset = relabeled.sel(band=[3, 1])
+    relabeled_subset.terrio._source = relabeled.terrio._source
+    assert relabeled_subset.terrio._disk_band_indexes() == [1, 3]
+    xr.testing.assert_identical(
+        relabeled_subset.terrio.clip(box, from_disk=True),
+        relabeled_subset.terrio.clip(box, from_disk=False),
+    )
+    loaded_relabeled = txr.open_rasterio(str(tif)).load()
+    loaded_relabeled.coords["band"] = [3, 2, 1]
+    loaded_relabeled.terrio._source = da.terrio._source
+    assert loaded_relabeled.terrio._disk_band_indexes() is None
+    xr.testing.assert_identical(
+        loaded_relabeled.terrio.clip(box, from_disk=True),
+        loaded_relabeled.terrio.clip(box, from_disk=False),
+    )
+
     # 3. 2-D array (band_as_variable=True and scalar band coordinate) clips cleanly from disk.
     two_d = da.sel(band=2)
     two_d.terrio._source = da.terrio._source
+    assert two_d.terrio._disk_band_indexes() == 2
     xr.testing.assert_identical(
         two_d.terrio.clip(box, from_disk=True),
         two_d.terrio.clip(box, from_disk=False),

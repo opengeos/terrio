@@ -197,7 +197,9 @@ fn is_min(x: f64) -> bool {
 
 const TESTS: &[(&str, Test)] = &[("isnan", is_nan), ("ismax", is_max), ("ismin", is_min)];
 
-/// Maximum recursive nesting depth accepted by the expression parser (matching SQLite's limit).
+/// Maximum expression nesting and operator-chain depth accepted by the filter expression parser
+/// (bounded to stay safely within default native and WebAssembly call stacks during recursive
+/// parsing, evaluation, and drop).
 const MAX_DEPTH: usize = 128;
 
 struct Parser<'a> {
@@ -217,6 +219,21 @@ impl Parser<'_> {
         let out = f(self);
         self.depth -= 1;
         out
+    }
+
+    fn with_chain<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let saved = self.depth;
+        let out = f(self);
+        self.depth = saved;
+        out
+    }
+
+    fn step_depth(&mut self) -> Result<()> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.err(&format!("expression nesting depth exceeds {MAX_DEPTH}")));
+        }
+        self.depth += 1;
+        Ok(())
     }
     fn err(&self, m: &str) -> Error {
         Error::InvalidArgument(format!("invalid expression '{}': {m}", self.text))
@@ -240,26 +257,32 @@ impl Parser<'_> {
 
     fn or(&mut self) -> Result<Node> {
         let mut left = self.and()?;
-        while self.eat_op("||") {
-            let right = self.and()?;
-            if !left.is_bool() || !right.is_bool() {
-                return Err(self.err("can't apply '||' to numeric expression"));
+        self.with_chain(|p| {
+            while p.eat_op("||") {
+                p.step_depth()?;
+                let right = p.and()?;
+                if !left.is_bool() || !right.is_bool() {
+                    return Err(p.err("can't apply '||' to numeric expression"));
+                }
+                left = Node::Or(Box::new(left), Box::new(right));
             }
-            left = Node::Or(Box::new(left), Box::new(right));
-        }
-        Ok(left)
+            Ok(left)
+        })
     }
 
     fn and(&mut self) -> Result<Node> {
         let mut left = self.not()?;
-        while self.eat_op("&&") {
-            let right = self.not()?;
-            if !left.is_bool() || !right.is_bool() {
-                return Err(self.err("can't apply '&&' to numeric expression"));
+        self.with_chain(|p| {
+            while p.eat_op("&&") {
+                p.step_depth()?;
+                let right = p.not()?;
+                if !left.is_bool() || !right.is_bool() {
+                    return Err(p.err("can't apply '&&' to numeric expression"));
+                }
+                left = Node::And(Box::new(left), Box::new(right));
             }
-            left = Node::And(Box::new(left), Box::new(right));
-        }
-        Ok(left)
+            Ok(left)
+        })
     }
 
     fn not(&mut self) -> Result<Node> {
@@ -294,32 +317,38 @@ impl Parser<'_> {
 
     fn add(&mut self) -> Result<Node> {
         let mut left = self.mul()?;
-        loop {
-            let op = if self.eat_op("+") {
-                '+'
-            } else if self.eat_op("-") {
-                '-'
-            } else {
-                return Ok(left);
-            };
-            let right = self.mul()?;
-            left = self.math(op, left, right)?;
-        }
+        self.with_chain(|p| {
+            loop {
+                let op = if p.eat_op("+") {
+                    '+'
+                } else if p.eat_op("-") {
+                    '-'
+                } else {
+                    return Ok(left);
+                };
+                p.step_depth()?;
+                let right = p.mul()?;
+                left = p.math(op, left, right)?;
+            }
+        })
     }
 
     fn mul(&mut self) -> Result<Node> {
         let mut left = self.unary()?;
-        loop {
-            let op = if self.eat_op("*") {
-                '*'
-            } else if self.eat_op("/") {
-                '/'
-            } else {
-                return Ok(left);
-            };
-            let right = self.unary()?;
-            left = self.math(op, left, right)?;
-        }
+        self.with_chain(|p| {
+            loop {
+                let op = if p.eat_op("*") {
+                    '*'
+                } else if p.eat_op("/") {
+                    '/'
+                } else {
+                    return Ok(left);
+                };
+                p.step_depth()?;
+                let right = p.unary()?;
+                left = p.math(op, left, right)?;
+            }
+        })
     }
 
     fn math(&self, op: char, left: Node, right: Node) -> Result<Node> {
@@ -589,5 +618,13 @@ mod tests {
         assert!(Condition::parse(&nots).unwrap_err().to_string().contains("depth"));
         let calls = format!("Z = {}Z{}", "abs(".repeat(512), ")".repeat(512));
         assert!(Assignment::parse(&calls).unwrap_err().to_string().contains("depth"));
+        let flat_add = format!("Z{} > 0", "+Z".repeat(512));
+        assert!(Condition::parse(&flat_add).unwrap_err().to_string().contains("depth"));
+        let flat_mul = format!("Z = Z{}", "*Z".repeat(512));
+        assert!(Assignment::parse(&flat_mul).unwrap_err().to_string().contains("depth"));
+        let flat_and = format!("Z > 0{}", " && Z > 0".repeat(512));
+        assert!(Condition::parse(&flat_and).unwrap_err().to_string().contains("depth"));
+        let flat_or = format!("Z > 0{}", " || Z > 0".repeat(512));
+        assert!(Condition::parse(&flat_or).unwrap_err().to_string().contains("depth"));
     }
 }

@@ -103,8 +103,9 @@ pub fn is_mcp_restricted() -> bool {
     std::env::var_os("TERRIO_MCP_TOOL").is_some() && std::env::var_os("TERRIO_UI_TOOL").is_none()
 }
 
-/// Strips raw tokens echoed by [`terrio::ops::dem::ColorMap`] parse diagnostics when running
-/// under a restricted MCP tool call so arbitrary local file contents cannot be disclosed.
+/// Strips parse diagnostics when running under a restricted MCP tool call so arbitrary local
+/// file contents (color names, percentages, XML/QML text, or other echoed tokens) cannot be
+/// disclosed through error messages.
 pub fn redact_color_parse_error(err: terrio::Error) -> terrio::Error {
     redact_color_parse_error_if(err, is_mcp_restricted())
 }
@@ -114,13 +115,17 @@ fn redact_color_parse_error_if(err: terrio::Error, restricted: bool) -> terrio::
         return err;
     }
     match err {
+        terrio::Error::Io(_) | terrio::Error::ResourceLimit(_) | terrio::Error::DecodedLimitExceeded { .. } | terrio::Error::Cancelled => {
+            err
+        }
         terrio::Error::InvalidArgument(msg) if msg.starts_with("unknown color: ") => {
             terrio::Error::InvalidArgument("unknown color in color file".into())
         }
         terrio::Error::InvalidArgument(msg) if msg.starts_with("wrong value for a percentage: ") => {
             terrio::Error::InvalidArgument("wrong value for a percentage in color file".into())
         }
-        other => other,
+        terrio::Error::InvalidData(_) => terrio::Error::InvalidData("invalid color file".into()),
+        _ => terrio::Error::InvalidArgument("invalid color file".into()),
     }
 }
 
@@ -400,9 +405,16 @@ mod tests {
     fn redact_color_parse_error_strips_echoed_tokens_only_when_restricted() {
         let color_err = || terrio::Error::InvalidArgument("unknown color: SECRET_LINE".into());
         let pct_err = || terrio::Error::InvalidArgument("wrong value for a percentage: 999%".into());
+        let xml_err = || terrio::Error::InvalidData("XML: unresolved entity reference &SECRET_ENTITY;".into());
+        let other_parse = || terrio::Error::InvalidArgument("unexpected token 'SECRET_TOKEN' on line 1".into());
+        let io_err = || terrio::Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
         assert_eq!(super::redact_color_parse_error_if(color_err(), false).to_string(), "unknown color: SECRET_LINE");
         assert_eq!(super::redact_color_parse_error_if(color_err(), true).to_string(), "unknown color in color file");
         assert_eq!(super::redact_color_parse_error_if(pct_err(), false).to_string(), "wrong value for a percentage: 999%");
         assert_eq!(super::redact_color_parse_error_if(pct_err(), true).to_string(), "wrong value for a percentage in color file");
+        assert_eq!(super::redact_color_parse_error_if(xml_err(), false).to_string(), "XML: unresolved entity reference &SECRET_ENTITY;");
+        assert_eq!(super::redact_color_parse_error_if(xml_err(), true).to_string(), "invalid color file");
+        assert_eq!(super::redact_color_parse_error_if(other_parse(), true).to_string(), "invalid color file");
+        assert_eq!(super::redact_color_parse_error_if(io_err(), true).to_string(), "missing");
     }
 }

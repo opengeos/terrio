@@ -35,9 +35,15 @@ if (isNode) {
 // The workers, kept referenced: Firefox collects Web Workers that share memory with the page but
 // are not (https://bugzilla.mozilla.org/show_bug.cgi?id=1702191).
 let workers = [];
-// Permanent no-op listener for Node.js workers so errors emitted after READY (or during shutdown)
-// never crash the process as uncaught EventEmitter errors once `waitFor` removes its listener.
-const ignoreWorkerError = () => {};
+// Temporary startup/teardown listener for Node.js workers so errors emitted before `waitFor`
+// attaches or while terminating sibling workers on failed startup never crash as uncaught
+// EventEmitter errors; replaced with `logWorkerError` once the pool reaches READY.
+const ignoreStartupError = () => {};
+// Logs uncaught post-READY worker thread errors rather than swallowing them silently or crashing
+// the host process with an unhandled EventEmitter 'error'.
+const logWorkerError = (err) => {
+  console.error("terrio worker thread error:", err);
+};
 
 /** Waits for a worker's message of a type. */
 function waitFor(worker, type) {
@@ -89,7 +95,7 @@ export async function startWorkers(module, memory, mainJS, count, receiver) {
     for (let i = 0; i < count; i++) {
       if (isNode) {
         const worker = new threads.Worker(url, { workerData: data });
-        worker.on("error", ignoreWorkerError);
+        worker.on("error", ignoreStartupError);
         started.push(worker);
       } else {
         const worker = new Worker(url, { type: "module" });
@@ -102,7 +108,14 @@ export async function startWorkers(module, memory, mainJS, count, receiver) {
     await Promise.allSettled(started.map((w) => Promise.resolve().then(() => w.terminate())));
     throw error;
   }
-  // The pool's threads never end: once started, they must not keep the process alive.
-  if (isNode) started.forEach((w) => w.unref());
+  // The pool's threads never end: once started, surface any unexpected runtime errors via stderr
+  // and unref the workers so they do not keep the process alive.
+  if (isNode) {
+    for (const w of started) {
+      w.off("error", ignoreStartupError);
+      w.on("error", logWorkerError);
+      w.unref();
+    }
+  }
   workers = workers.concat(started);
 }

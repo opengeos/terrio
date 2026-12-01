@@ -703,10 +703,11 @@ fn truth(e: &Expr, f: &Feature) -> Truth {
             }
             let mut saw_null = false;
             for x in list {
-                match compare_predicate(&v, &eval(x, f)) {
-                    Some(Ordering::Equal) => return Truth::of(!*negated),
-                    None => saw_null = true,
-                    Some(_) => {}
+                let item = eval(x, f);
+                if item == Value::Null {
+                    saw_null = true;
+                } else if compare_predicate(&v, &item) == Some(Ordering::Equal) {
+                    return Truth::of(!*negated);
                 }
             }
             if saw_null { NULL_TRUTH } else { Truth::of(*negated) }
@@ -939,7 +940,9 @@ fn tokenize(text: &str) -> Result<Vec<Token>> {
     Ok(out)
 }
 
-/// Maximum recursive nesting depth accepted by the SQL expression parser (matching SQLite's limit).
+/// Maximum expression nesting and operator-chain depth accepted by the SQL parser (bounded to
+/// stay safely within default native and WebAssembly call stacks during recursive parsing,
+/// evaluation, and drop).
 const MAX_DEPTH: usize = 128;
 
 struct Parser {
@@ -962,6 +965,21 @@ impl Parser {
         let out = f(self);
         self.depth -= 1;
         out
+    }
+
+    fn with_chain<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let saved = self.depth;
+        let out = f(self);
+        self.depth = saved;
+        out
+    }
+
+    fn step_depth(&mut self) -> Result<()> {
+        if self.depth >= MAX_DEPTH {
+            return Err(syntax(format!("expression nesting depth exceeds {MAX_DEPTH}")));
+        }
+        self.depth += 1;
+        Ok(())
     }
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
@@ -1010,18 +1028,24 @@ impl Parser {
 
     fn expr(&mut self) -> Result<Expr> {
         let mut left = self.and()?;
-        while self.eat_keyword("OR") {
-            left = Expr::Binary(BinOp::Or, Box::new(left), Box::new(self.and()?));
-        }
-        Ok(left)
+        self.with_chain(|p| {
+            while p.eat_keyword("OR") {
+                p.step_depth()?;
+                left = Expr::Binary(BinOp::Or, Box::new(left), Box::new(p.and()?));
+            }
+            Ok(left)
+        })
     }
 
     fn and(&mut self) -> Result<Expr> {
         let mut left = self.not()?;
-        while self.eat_keyword("AND") {
-            left = Expr::Binary(BinOp::And, Box::new(left), Box::new(self.not()?));
-        }
-        Ok(left)
+        self.with_chain(|p| {
+            while p.eat_keyword("AND") {
+                p.step_depth()?;
+                left = Expr::Binary(BinOp::And, Box::new(left), Box::new(p.not()?));
+            }
+            Ok(left)
+        })
     }
 
     fn not(&mut self) -> Result<Expr> {
@@ -1092,30 +1116,36 @@ impl Parser {
 
     fn additive(&mut self) -> Result<Expr> {
         let mut left = self.multiplicative()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Op("+")) => BinOp::Add,
-                Some(Token::Op("-")) => BinOp::Sub,
-                Some(Token::Op("||")) => BinOp::Concat,
-                _ => return Ok(left),
-            };
-            self.pos += 1;
-            left = Expr::Binary(op, Box::new(left), Box::new(self.multiplicative()?));
-        }
+        self.with_chain(|p| {
+            loop {
+                let op = match p.peek() {
+                    Some(Token::Op("+")) => BinOp::Add,
+                    Some(Token::Op("-")) => BinOp::Sub,
+                    Some(Token::Op("||")) => BinOp::Concat,
+                    _ => return Ok(left),
+                };
+                p.step_depth()?;
+                p.pos += 1;
+                left = Expr::Binary(op, Box::new(left), Box::new(p.multiplicative()?));
+            }
+        })
     }
 
     fn multiplicative(&mut self) -> Result<Expr> {
         let mut left = self.unary()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Op("*")) => BinOp::Mul,
-                Some(Token::Op("/")) => BinOp::Div,
-                Some(Token::Op("%")) => BinOp::Mod,
-                _ => return Ok(left),
-            };
-            self.pos += 1;
-            left = Expr::Binary(op, Box::new(left), Box::new(self.unary()?));
-        }
+        self.with_chain(|p| {
+            loop {
+                let op = match p.peek() {
+                    Some(Token::Op("*")) => BinOp::Mul,
+                    Some(Token::Op("/")) => BinOp::Div,
+                    Some(Token::Op("%")) => BinOp::Mod,
+                    _ => return Ok(left),
+                };
+                p.step_depth()?;
+                p.pos += 1;
+                left = Expr::Binary(op, Box::new(left), Box::new(p.unary()?));
+            }
+        })
     }
 
     fn unary(&mut self) -> Result<Expr> {
@@ -1281,6 +1311,22 @@ mod tests {
         assert_eq!(eval_truth("pop NOT BETWEEN NULL AND 0"), NULL_TRUTH);
         assert!(!check("pop BETWEEN 2 AND NULL", &f));
         assert!(!check("pop NOT BETWEEN 2 AND NULL", &f));
+        // Non-NULL incomparable operands (blob vs text) must not be treated as NULL list items
+        // (verified against GDAL 3.13.3 OGRSQL: `raw NOT IN ('a', 'b')` is TRUE, while
+        // `raw NOT IN ('a', NULL)` is NULL).
+        let mut blob_schema = Schema::new();
+        blob_schema.add_field(FieldDef::new("raw", FieldType::Blob));
+        let mut blob_feature = Feature::new();
+        blob_feature.attributes = vec![FieldValue::Blob(vec![0xde, 0xad, 0xbe, 0xef])];
+        let eval_blob = |expr: &str| {
+            let bound = Expression::parse(expr).unwrap().bind(&blob_schema).unwrap();
+            truth(&bound.0, &blob_feature)
+        };
+        assert_eq!(eval_blob("raw IN ('a', 'b')"), Truth::of(false));
+        assert_eq!(eval_blob("raw NOT IN ('a', 'b')"), Truth::of(true));
+        assert_eq!(eval_blob("NOT (raw IN ('a', 'b'))"), Truth::of(true));
+        assert_eq!(eval_blob("raw IN ('a', NULL)"), NULL_TRUTH);
+        assert_eq!(eval_blob("raw NOT IN ('a', NULL)"), NULL_TRUTH);
     }
 
     #[test]
@@ -1291,5 +1337,13 @@ mod tests {
         assert!(Expression::parse(&nots).unwrap_err().to_string().contains("depth"));
         let unary = format!("{}1 = 1", "-".repeat(512));
         assert!(Expression::parse(&unary).unwrap_err().to_string().contains("depth"));
+        let flat_add = format!("1{} = 0", " + 1".repeat(512));
+        assert!(Expression::parse(&flat_add).unwrap_err().to_string().contains("depth"));
+        let flat_mul = format!("1{} = 0", " * 1".repeat(512));
+        assert!(Expression::parse(&flat_mul).unwrap_err().to_string().contains("depth"));
+        let flat_and = format!("pop = 1{}", " AND pop = 1".repeat(512));
+        assert!(Expression::parse(&flat_and).unwrap_err().to_string().contains("depth"));
+        let flat_or = format!("pop = 1{}", " OR pop = 1".repeat(512));
+        assert!(Expression::parse(&flat_or).unwrap_err().to_string().contains("depth"));
     }
 }

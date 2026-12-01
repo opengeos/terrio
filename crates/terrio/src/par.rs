@@ -157,6 +157,12 @@ mod native {
         held.push(Box::new(cancellations()));
     }
 
+    #[cfg(all(test, unix))]
+    pub(super) fn all_cancellations_signaled() -> bool {
+        let active = cancellations();
+        !active.is_empty() && active.iter().all(|flag| flag.load(Ordering::SeqCst))
+    }
+
     /// The background jobs held back by the forks in progress, newest first (see [`submit`]).
     static HELD_BACK: AtomicPtr<HeldBack> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -1960,8 +1966,8 @@ mod tests {
                 let _ = forked.send(());
                 native::end_fork();
             });
-            while !native::fork_in_progress() {
-                assert!(Instant::now() < deadline, "fork did not begin");
+            while !native::all_cancellations_signaled() {
+                assert!(Instant::now() < deadline, "fork cancellation was not published");
                 std::thread::sleep(Duration::from_millis(1));
             }
             release.store(true, Ordering::SeqCst);
