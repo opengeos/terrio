@@ -21,8 +21,10 @@ time ratios by axis, so a round of optimization starts from the slow areas, not 
 `--base DIR` times a second terrio build (`pip install --target DIR` of its wheel) in the same
 run, interleaved with this one and GDAL: the report then gives this build's time against the base.
 
-Formats: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv; geotiff-write,
-zarr-write, geoparquet-write, flatgeobuf-write and geopackage-write: writes of the GeoTIFF and GeoParquet fixtures, each compared with GDAL's output; the operations
+Formats: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv,
+geopackage-tiles (GeoPackage tile pyramids, PNG and WebP files); geotiff-write, zarr-write,
+geoparquet-write, flatgeobuf-write and geopackage-write: writes of the GeoTIFF and GeoParquet
+fixtures, each compared with GDAL's output; the operations
 warp and terrain, which run on a GeoTIFF fixture and compare their output with GDAL's pixel by
 pixel; rasterize, of the FlatGeobuf fixtures, compared pixel by pixel; zonal, statistics of a
 GeoTIFF fixture per polygon, compared zone by zone; vectorize (polygonize and contour), compared feature by feature;
@@ -3962,6 +3964,163 @@ PATHS["geoparquet-real"] = PATHS["geoparquet"]
 
 
 # =============================================================================================
+# GeoPackage tiles, PNG and WebP
+
+
+class GeoPackageTiles(GeoTiff):
+    """GeoPackage tile pyramids (PNG, JPEG or WebP tiles) and PNG and WebP files, read as the GeoTIFF fixtures are.
+
+    Every fixture is the same 4096 x 4096 RGB image (`terrain`, uint8), written by GDAL 3.13.3: a
+    GeoPackage in EPSG:3857 tiled 256 x 256 on the raster's own grid (`TILING_SCHEME=CUSTOM`), with
+    four lower zoom levels (average, 2x to 16x), or a single PNG or WebP file without georeferencing.
+    A fixture's name holds its extension, as the files differ in type. terrio reads a GeoPackage's
+    highest zoom level only, so its `overview` reads differ from GDAL's, which read a lower level.
+    """
+
+    # name: (driver, creation options, codec)
+    FIXTURES = {
+        "rgb_png_tiles.gpkg": ("GPKG", ["TILE_FORMAT=PNG", "TILING_SCHEME=CUSTOM"], "PNG"),
+        "rgb_jpeg_tiles.gpkg": ("GPKG", ["TILE_FORMAT=JPEG", "TILING_SCHEME=CUSTOM"], "JPEG q75"),
+        "rgb_webp_tiles.gpkg": ("GPKG", ["TILE_FORMAT=WEBP", "TILING_SCHEME=CUSTOM"], "WebP q75"),
+        "rgb.png": ("PNG", [], "PNG"),
+        "rgb_lossless.webp": ("WEBP", ["LOSSLESS=TRUE"], "WebP lossless"),
+        "rgb.webp": ("WEBP", [], "WebP q75"),
+    }
+    EXT = ""  # in the fixture's name: the fixtures are of three file types
+    SIZE = 4096
+
+    @staticmethod
+    def warmup_ext(src: str) -> str:
+        """The extension of the warm-up file read before a fixture.
+
+        Args:
+            src: The fixture's path or URL.
+
+        Returns:
+            The fixture's own extension, so the warm-up initializes the same reader.
+        """
+        return Path(src).suffix
+
+    @staticmethod
+    def axes(name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        driver, _, codec = GeoPackageTiles.FIXTURES[name]
+        return {"codec": codec, "dtype": "uint8", "layout": "tiles 256/5 zoom levels/3b" if driver == "GPKG" else "file/3b"}
+
+    @staticmethod
+    def make(out: Path) -> None:
+        """Writes the fixtures that are not there yet, and a warm-up file of each extension.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        import numpy as np
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+
+        def image(size):
+            mem = gdal.GetDriverByName("MEM").Create("", size, size, 3)
+            mem.SetGeoTransform((0, 10, 0, 6000000, 0, -10))
+            mem.SetProjection("EPSG:3857")
+            for b, v in enumerate(terrain(np, size, 3, "uint8")):
+                mem.GetRasterBand(b + 1).WriteArray(v)
+            return mem
+
+        def write(tmp, src, driver, opts):
+            with gdal.config_option("GDAL_PAM_ENABLED", "NO"):  # no .aux.xml beside a PNG or WebP
+                gdal.Translate(str(tmp), src, format=driver, creationOptions=opts)
+            if driver == "GPKG" and src.RasterXSize > 256:  # the warm-up file is one tile
+                # The tile format again, or GDAL writes the lower levels' opaque tiles as JPEG (AUTO).
+                with gdal.OpenEx(str(tmp), gdal.OF_RASTER | gdal.OF_UPDATE, open_options=[o for o in opts if o.startswith("TILE_FORMAT=")]) as ds:
+                    ds.BuildOverviews("AVERAGE", [2, 4, 8, 16])
+
+        warm = image(256)
+        for ext, driver in ((".gpkg", "GPKG"), (".png", "PNG"), (".webp", "WEBP")):
+            publish(out / f"_warmup{ext}", lambda tmp, driver=driver: write(tmp, warm, driver, []))
+        src = None
+        for name, (driver, opts, _) in GeoPackageTiles.FIXTURES.items():
+            path = out / name
+            if path.exists():
+                continue
+            src = src or image(GeoPackageTiles.SIZE)
+            publish(path, lambda tmp, driver=driver, opts=opts: write(tmp, src, driver, opts))
+            print(f"{path.name}: {path.stat().st_size >> 20} MB", flush=True)
+
+    @staticmethod
+    def meta(path: Path, access: str) -> dict | None:
+        """What a read of a fixture needs: a file's size, or the tiles it touches.
+
+        For a GeoPackage, the bytes of the tile blobs of the zoom level read (the highest, or the
+        one nearest a decimation by 8 for `overview`) that the windows touch, each counted once. For
+        a PNG or WebP file, the file: an upper bound for a window, whose rows need only be decoded
+        down to the window's last. Tile (0, 0) is assumed to start at the raster's origin, as in the
+        fixtures `make` writes (`TILING_SCHEME=CUSTOM`); another tiling, such as
+        `GoogleMapsCompatible`, would be counted wrong.
+
+        Args:
+            path: The fixture.
+            access: The access pattern.
+
+        Returns:
+            `size`, `xsize`, `ysize` and `need_bytes`, or `None` when the access does not apply
+            (`overview` of a file without zoom levels).
+        """
+        import sqlite3
+
+        size = GeoPackageTiles.SIZE
+        m = {"size": size, "xsize": size, "ysize": size}
+        if path.suffix != ".gpkg":
+            return None if access == "overview" else {**m, "need_bytes": path.stat().st_size}
+        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            (table,) = db.execute("SELECT table_name FROM gpkg_contents WHERE data_type = 'tiles'").fetchone()
+            # zoom level -> (tile width, tile height, the level's pixel in the highest level's pixels)
+            levels = {z: (tw, th, px) for z, tw, th, px in db.execute(
+                "SELECT zoom_level, tile_width, tile_height, pixel_x_size FROM gpkg_tile_matrix WHERE table_name = ?", (table,))}
+            top = max(levels)
+            levels = {z: (tw, th, px / levels[top][2]) for z, (tw, th, px) in levels.items()}
+            z = min(levels, key=lambda z: abs(levels[z][2] - 8)) if access == "overview" else top
+            tw, th, f = levels[z]
+            blobs = {(c, r): n for c, r, n in db.execute(
+                f'SELECT tile_column, tile_row, length(tile_data) FROM "{table}" WHERE zoom_level = ?', (z,))}
+        finally:
+            db.close()
+        wins = {"window": windows(size, 1), "windows16": windows(size, 16), "threads4": windows(size, 16)}.get(access, [(0, 0, size, size)])
+        seen = set()
+        for x, y, w, h in wins:
+            # the level pixels the window covers: [x0, x1) by [y0, y1)
+            x0, y0, x1, y1 = math.floor(x / f), math.floor(y / f), math.ceil((x + w) / f), math.ceil((y + h) / f)
+            seen |= {(c, r) for r in range(y0 // th, (y1 - 1) // th + 1) for c in range(x0 // tw, (x1 - 1) // tw + 1)}
+        return {**m, "need_bytes": sum(blobs.get(t, 0) for t in seen)}
+
+
+FORMATS["geopackage-tiles"] = GeoPackageTiles
+PATHS["geopackage-tiles"] = [
+    "crates/terrio/src/drivers/gpkg.rs",
+    "crates/terrio/src/drivers/sqlite.rs",
+    "crates/terrio/src/drivers/sqlite_edit.rs",  # `gpkg::read`'s consistent open
+    "crates/terrio/src/drivers/vector/gpkg_read.rs",  # the tables of a GeoPackage
+    "crates/terrio/src/drivers/mod.rs",  # the reads' dispatch
+    "crates/terrio/src/drivers/common.rs",  # the raster and CRS a GeoPackage read builds
+    "crates/terrio/src/drivers/nodata.rs",  # `apply_pam`: every read looks for a sidecar, though none is written
+    "crates/terrio/src/drivers/png.rs",
+    "crates/terrio/src/drivers/webp*",
+    "crates/terrio/src/jpeg.rs",
+    "python/python/terrio/rio/*",
+    "python/src/pixel.rs",
+    "python/src/raster.rs",
+]
+
+
+# =============================================================================================
 # HTTP server with a simulated round-trip time, logging every request.
 
 _lock = threading.Condition()
@@ -4278,7 +4437,9 @@ def worker(spec: dict) -> dict:
     open_, items, check, (warm_open, warm_read) = fmt.reader(tool, "threads4" if n_threads else access, spec["meta"])
     # A process's first open and read pays one-time costs (library initialization, thread pools):
     # measured on a tiny file apart from the case, as `init`.
-    warm_read(warm_open(src.rsplit("/", 1)[0] + "/_warmup" + fmt.EXT))
+    # The warm-up file has the format's extension, or for a format of several file types, the fixture's.
+    ext = fmt.warmup_ext(src) if hasattr(fmt, "warmup_ext") else fmt.EXT
+    warm_read(warm_open(src.rsplit("/", 1)[0] + "/_warmup" + ext))
     # A cold read: the fixture leaves the page cache after the warm-up, so the read starts from storage.
     te = time.perf_counter()  # the eviction is neither `init` nor the read
     cold = {**evict(Path(src)), "disk_bytes": -_proc_io()["read_bytes"]} if spec.get("cold") else {}

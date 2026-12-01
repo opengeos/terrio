@@ -65,7 +65,13 @@ pub(crate) fn open_recognised(path: &Path) -> Result<common::RawRaster> {
 }
 
 /// Writes a Surfer 6 binary grid (Float32), with nodata cells blanked.
-pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path) -> Result<()> {
+pub(crate) fn write(
+    r: &Raster,
+    nodata: Option<f64>,
+    path: &Path,
+    band_metadata: &[crate::BandMetadata],
+    color_table: &[[u8; 4]],
+) -> Result<()> {
     if r.bands != 1 {
         return Err(Error::Unsupported(format!("Surfer grids hold one band, not {}", r.bands)));
     }
@@ -99,5 +105,5 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path) -> Result<()> 
         }
     }
     common::write_replacing(path, out)?;
-    common::write_pam(path, &r.crs)
+    common::write_pam_with_bands(path, Some(&r.crs), None, r.bands, band_metadata, color_table)
 }

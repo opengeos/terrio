@@ -740,6 +740,8 @@ impl RasterCatalog {
                     resampling,
                     src_nodata: Nodata::Auto,
                     dst_nodata: Nodata::Values(vec![f64::NAN]),
+                    src_alpha: crate::ops::warp::AlphaBand::None,
+                    dst_alpha: crate::ops::warp::AlphaBand::None,
                     output_type: Some(DataType::F64),
                     error_threshold: 0.0,
                     ..Default::default()

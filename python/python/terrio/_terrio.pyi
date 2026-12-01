@@ -329,6 +329,8 @@ class Raster:
     def geolocation(self) -> list[tuple[str, str]] | None: ...
     @property
     def band_metadata(self) -> list[dict[str, Any]]: ...
+    def band_categories(self, band: int = 1) -> list[str]: ...
+    def band_rat(self, band: int = 1) -> dict[str, Any] | None: ...
     @property
     def band_nodata(self) -> list[float | None]: ...
     @property
@@ -1272,6 +1274,8 @@ def warp(
     overview: int | str | None = None,
     srcnodata: _Nodata | None = None,
     dstnodata: _Nodata | None = None,
+    src_alpha: bool | int | str | None = None,
+    dst_alpha: bool | int | str | None = None,
     ot: str | None = None,
     cutline: _VectorSource | None = None,
     crop_to_cutline: bool = False,

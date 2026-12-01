@@ -267,6 +267,7 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | GeoPackage (vector) | geometry type, R-tree or none, rows in Hilbert order or not, 400,000 or 2,000,000 rows | as GeoParquet's |
 | Shapefile | geometry type, `.qix` spatial index or none, UTF-8 or LATIN1 `.cpg` | all columns, two columns, a bbox of 1% of the extent, 16 bboxes, 1, 2, 4 and 8 threads sharing 16 bboxes |
 | GeoJSON, GeoJSONSeq, CSV | geometry type (100,000 polygons or lines, 500,000 points; CSV geometry as WKT) | all columns streamed (`open_stream`), two columns, all columns read eagerly (`open_vector`) |
+| GeoPackage tiles, PNG, WebP (`geopackage-tiles`) | one 4096 x 4096 RGB image: GeoPackage tiles (PNG, JPEG or WebP, 256 x 256, five zoom levels), a PNG file, a lossless or lossy WebP file | as GeoTIFF's; 8x decimated for the GeoPackages only |
 | GeoTIFF writes (`geotiff-write`) | codec and predictor (none, DEFLATE, LZW and ZSTD with predictor 2 or 3, RGB and YCbCr JPEG), data type, tile size, band or pixel interleave, 1–12 bands | a COG with average overviews, a COG without overviews, a tiled GeoTIFF, the COG with one thread |
 | Zarr writes (`zarr-write`) | codec (none, ZLIB, GZIP, ZSTD), data type, 1 or 12 bands | Zarr v2, Zarr v3, v2 with one thread |
 | GeoParquet writes (`geoparquet-write`) | geometry type (400,000 polygons or lines, 2,000,000 points) | WKB, a covering bbox column, Snappy, row groups of 65,536 rows |
@@ -426,6 +427,24 @@ a CSV with `AUTODETECT_TYPE=YES`, terrio's default. terrio streams a local file 
 `open_stream` downloads the file and reads it eagerly, so `full` and `eager` time the same path.
 For CSV, both keep the `WKT` column as text. GDAL detects the column types from the first megabyte
 (`AUTODETECT_SIZE_LIMIT`), terrio from the whole file in a pass of its own, which its time includes.
+
+GeoPackage tile and PNG/WebP fixtures (`geopackage-tiles`) are one 4096 x 4096 RGB image that
+GDAL writes six ways: a GeoPackage in EPSG:3857 tiled 256 x 256 on the raster's own grid
+(`TILING_SCHEME=CUSTOM`) with PNG, JPEG or WebP tiles and four lower zoom levels built with
+average resampling, a PNG file, and a lossless and a lossy WebP file, the last three without
+georeferencing. Both tools read them as GeoTIFF fixtures, through `terrio.rio` and GDAL's raster
+API. A tile read needs the blobs of the tiles its windows touch at the zoom level read: the
+highest, or for `overview` the level nearest a decimation by 8. A PNG or WebP read counts the whole
+file as needed, which has no tiles or lower levels, so `overview` is not measured for them; for a
+window it is an upper bound, as rows need only be decoded down to the window's last. terrio
+memory-maps a local GeoPackage, so its local byte counts leave out what the mapping reads.
+terrio decodes a GeoPackage's highest zoom level whole when it opens it, downloads a remote file
+whole, and does not read the lower levels: its `overview` reads decimate the highest level, so they
+differ from GDAL's, which reads the level built with average resampling. Of tile pyramids, terrio
+reads PNG and JPEG tiles: the WebP-tiled GeoPackage is kept and its cases report terrio's error.
+Not measured: gridded coverages (16-bit PNG or float TIFF tiles), palette PNG and mixed
+(`TILE_FORMAT=AUTO`) tiles, `GoogleMapsCompatible` tiling (the needed bytes assume the raster's own
+grid), single-band, alpha and 16-bit images, and other tile sizes.
 
 The worker environment sets `GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` to avoid directory scans,
 `GDAL_HTTP_MERGE_CONSECUTIVE_RANGES=YES` to enable GDAL range merging, and `GDAL_CACHEMAX=512`

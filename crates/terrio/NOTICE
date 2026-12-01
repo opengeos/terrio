@@ -76,6 +76,7 @@ Terrio files derived from GDAL source files (each file's header names them):
   crates/terrio/src/drivers/hfa.rs
   crates/terrio/src/drivers/hgt.rs
   crates/terrio/src/drivers/jp2.rs
+  crates/terrio/src/drivers/jp2/tile_index.rs
   crates/terrio/src/drivers/netcdf.rs
   crates/terrio/src/drivers/vector/geojson_lists.rs
   crates/terrio/src/drivers/vector/gml_lists.rs

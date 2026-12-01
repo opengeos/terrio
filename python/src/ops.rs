@@ -19,7 +19,7 @@ use terrio::ops::polygonize::PolygonizeOptions;
 use terrio::ops::rasterize::{Grid, MergeAlg, RasterizeOptions};
 use terrio::ops::translate::{Scale, Size, TranslateOptions};
 use terrio::ops::vector_filter::{GeometryConversion, VectorTranslateOptions, WriteMode};
-use terrio::ops::warp::{Cutline, Nodata, ProgressCallback, RegionWarp, WarpOptions, window as warp_window};
+use terrio::ops::warp::{AlphaBand, Cutline, Nodata, ProgressCallback, RegionWarp, WarpOptions, window as warp_window};
 use terrio::{DataType, Dataset, RasterDataset, VectorOpenOptions, VectorWriteOptions, Window, WindowOptions};
 use wbraster::raster::RasterData;
 
@@ -1252,6 +1252,34 @@ fn list_crs<'py>(
     py.import("json")?.call_method1("loads", (text,))
 }
 
+/// Parses a source or destination alpha argument: `None` / `"auto"` for the default,
+/// `False` / `0` / `"none"` to disable, `True` / `"last"` for the last band, or a 1-based band
+/// index.
+fn alpha_arg(v: Option<&Bound<'_, PyAny>>) -> PyResult<AlphaBand> {
+    let Some(v) = v else { return Ok(AlphaBand::Auto) };
+    if v.is_none() {
+        return Ok(AlphaBand::Auto);
+    }
+    if let Ok(b) = v.extract::<bool>() {
+        return Ok(if b { AlphaBand::Last } else { AlphaBand::None });
+    }
+    if let Ok(n) = v.extract::<isize>() {
+        if n < 0 {
+            return Err(invalid("alpha band index must be >= 0"));
+        }
+        return Ok(if n == 0 { AlphaBand::None } else { AlphaBand::Band(n as usize) });
+    }
+    if let Ok(s) = v.extract::<String>() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(AlphaBand::Auto),
+            "none" => Ok(AlphaBand::None),
+            "last" => Ok(AlphaBand::Last),
+            _ => Err(invalid(format!("invalid alpha band option '{s}'; expected 'auto', 'none', 'last', bool, or band index"))),
+        };
+    }
+    Err(invalid("alpha band option must be None, bool, int, or 'auto'/'none'/'last'"))
+}
+
 /// Parses a nodata argument: `None` for the datasets' own, `"none"` to ignore them, a number, or
 /// one number per band.
 fn nodata_arg(v: Option<&Bound<'_, PyAny>>) -> PyResult<Nodata> {
@@ -1514,6 +1542,12 @@ impl WarpCallbackError {
 ///         resolution exactly.
 ///     srcnodata: The sources' nodata: a number, one per band, or `"none"` to ignore theirs.
 ///     dstnodata: The output nodata, or `"none"`. By default, the sources'.
+///     src_alpha: Source alpha band handling: `None` / `"auto"` (default, uses the last band
+///         when tagged `"Alpha"`), `False` / `0` / `"none"` (disable), `True` / `"last"`
+///         (force last band as alpha), or a 1-based band index.
+///     dst_alpha: Destination alpha band handling: `None` / `"auto"` (default, mirrors a tagged
+///         source alpha band), `False` / `0` / `"none"` (disable), `True` / `"last"`
+///         (write/append an output alpha band), or a 1-based band index.
 ///     ot: The output data type.
 ///     cutline: Polygons masking the sources, as vector data (a path, a `Layer`, a GeoDataFrame,
 ///         GeoJSON, WKT, Shapely geometries...; see "Vector inputs" in the Python guide).
@@ -1563,7 +1597,7 @@ impl WarpCallbackError {
 #[pyfunction]
 #[pyo3(signature = (
     src, dst=None, *, s_srs=None, t_srs=None, tr=None, te=None, te_srs=None, ts=None, dst_transform=None, tap=false,
-    resampling="near", overview=None, srcnodata=None, dstnodata=None, ot=None, cutline=None, crop_to_cutline=false, et=0.125,
+    resampling="near", overview=None, srcnodata=None, dstnodata=None, src_alpha=None, dst_alpha=None, ot=None, cutline=None, crop_to_cutline=false, et=0.125,
     format=None, compress=None, tile_size=None, bigtiff=false, options=None, gcps=None, order=0, gcp_method="auto",
     rpc=None, to=None, wo=None, geoloc=false, geolocation=None, kernel_version=None, grid_invariant=None, init=None, _sum_scale=1.0, periodic_longitude=None, progress=None
 ))]
@@ -1584,6 +1618,8 @@ fn warp(
     overview: Option<&Bound<'_, PyAny>>,
     srcnodata: Option<&Bound<'_, PyAny>>,
     dstnodata: Option<&Bound<'_, PyAny>>,
+    src_alpha: Option<&Bound<'_, PyAny>>,
+    dst_alpha: Option<&Bound<'_, PyAny>>,
     ot: Option<&str>,
     cutline: Option<&Bound<'_, PyAny>>,
     crop_to_cutline: bool,
@@ -1650,6 +1686,8 @@ fn warp(
         overview: overview_arg(overview)?,
         src_nodata: nodata_arg(srcnodata)?,
         dst_nodata: nodata_arg(dstnodata)?,
+        src_alpha: alpha_arg(src_alpha)?,
+        dst_alpha: alpha_arg(dst_alpha)?,
         output_type: ot.map(terrio::ops::parse_data_type).transpose().py()?,
         cutline,
         crop_to_cutline,
