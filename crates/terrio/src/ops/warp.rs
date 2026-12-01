@@ -13662,4 +13662,90 @@ mod overview_tests {
         assert_eq!(as_f32(&whole), &[60.0, 212.0]);
         assert_eq!(as_f32(&striped), as_f32(&whole));
     }
+
+    /// Reference: GDAL 3.13.3 (`alg/gdalwarpoperation.cpp`, `alg/gdalwarpkernel.cpp`).
+    /// Cutline validity is applied to `panUnifiedSrcValid` regardless of `UNIFIED_SRC_NODATA=NO`
+    /// and regardless of whether the source has an alpha band: destination pixels whose source
+    /// center falls outside the cutline are skipped before bilinear/cubic resampling, while
+    /// inside-cutline pixels still honor per-band nodata interpolation under
+    /// `UNIFIED_SRC_NODATA=NO`.
+    #[test]
+    fn non_alpha_cutline_unified_src_nodata_no_matches_gdal() {
+        fn band_row(ds: &RasterDataset, band: usize, row: usize) -> &[u8] {
+            let w = ds.raster.cols;
+            let n = w * ds.raster.rows;
+            match &ds.raster.data {
+                RasterData::U8(v) => &v[band * n + row * w..band * n + (row + 1) * w],
+                other => panic!("expected U8, got {:?}", other.data_type()),
+            }
+        }
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let grid = Grid { width: 8, height: 8, geo_transform: [0.0, 10.0, 0.0, 80.0, 0.0, -10.0] };
+        let cutline = Cutline {
+            polygons: vec![vec![vec![(20.0, 20.0), (60.0, 20.0), (60.0, 60.0), (20.0, 60.0), (20.0, 20.0)]]],
+            srs: Some(srs.clone()),
+        };
+
+        // 1. Non-alpha 3-band raster with no nodata, cutline [20,60]^2, UNIFIED_SRC_NODATA=NO.
+        // Upsampled 2x (16x16) so col 3 (x=17.5 -> sx=1.75, center ix=1 outside cutline, right
+        // neighbor ix=2 inside cutline) tests the shared_valid center check.
+        let mut data = Vec::with_capacity(3 * 64);
+        data.extend_from_slice(&[100u8; 64]);
+        data.extend_from_slice(&[120u8; 64]);
+        data.extend_from_slice(&[140u8; 64]);
+        let src = output_dataset(grid, RasterData::U8(data), 3, None, &srs).unwrap();
+        let expected_b0 = [0, 0, 0, 0, 100, 100, 100, 100, 100, 100, 100, 100, 0, 0, 0, 0];
+        for resampling in [Resampling::Bilinear, Resampling::Cubic] {
+            let out = warp(
+                &[&src],
+                &WarpOptions {
+                    extent: Some((0.0, 0.0, 80.0, 80.0)),
+                    size: Some((16, 16)),
+                    resampling,
+                    cutline: Some(cutline.clone()),
+                    unified_src_nodata: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(band_row(&out, 0, 8), &expected_b0, "resampling={resampling:?}");
+        }
+
+        // 2. Same cutline + UNIFIED_SRC_NODATA=NO with per-band nodata: band 0 is nodata (99)
+        // at source col 2 (inside cutline) while bands 1 & 2 remain valid.
+        // GDAL 3.13.3 skips col 3 in all bands (center outside cutline), leaves band 0 at col 4
+        // nodata (0) while writing bands 1 & 2 (120, 140), and interpolates band 0 at col 5
+        // (100) from valid neighbor col 3 inside the cutline.
+        let mut pb_data = Vec::with_capacity(3 * 64);
+        let mut b0 = vec![100u8; 64];
+        for r in 0..8 {
+            b0[r * 8 + 2] = 99;
+        }
+        pb_data.extend_from_slice(&b0);
+        pb_data.extend_from_slice(&[120u8; 64]);
+        pb_data.extend_from_slice(&[140u8; 64]);
+        let pb_src = output_dataset(grid, RasterData::U8(pb_data), 3, None, &srs).unwrap();
+        let expected_pb0 = [0, 0, 0, 0, 0, 100, 100, 100, 100, 100, 100, 100, 0, 0, 0, 0];
+        let expected_pb1 = [0, 0, 0, 0, 120, 120, 120, 120, 120, 120, 120, 120, 0, 0, 0, 0];
+        let expected_pb2 = [0, 0, 0, 0, 140, 140, 140, 140, 140, 140, 140, 140, 0, 0, 0, 0];
+        for resampling in [Resampling::Bilinear, Resampling::Cubic] {
+            let out = warp(
+                &[&pb_src],
+                &WarpOptions {
+                    extent: Some((0.0, 0.0, 80.0, 80.0)),
+                    size: Some((16, 16)),
+                    resampling,
+                    cutline: Some(cutline.clone()),
+                    src_nodata: Nodata::Values(vec![99.0, 99.0, 99.0]),
+                    dst_nodata: Nodata::Values(vec![0.0]),
+                    unified_src_nodata: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(band_row(&out, 0, 8), &expected_pb0, "band0 resampling={resampling:?}");
+            assert_eq!(band_row(&out, 1, 8), &expected_pb1, "band1 resampling={resampling:?}");
+            assert_eq!(band_row(&out, 2, 8), &expected_pb2, "band2 resampling={resampling:?}");
+        }
+    }
 }

@@ -378,6 +378,12 @@ def cases(d, tmp):
     inner = inner_cutline(lv, os.path.join(tmp, "las_vegas_inner.geojson"))
     add("warp cutline crop", ["gdalwarp", "-cutline", inner, "-crop_to_cutline", lv], ["warp", lv, "--cutline", inner, "--crop-to-cutline"])
     add("warp cutline reproject", ["gdalwarp", "-t_srs", "EPSG:32611", "-cutline", cut, "-dstnodata", "-9999", lv], ["warp", lv, "--t-srs", "EPSG:32611", "--cutline", cut, "--dstnodata", "-9999"])
+    landsat_cut = inner_cutline(landsat, os.path.join(tmp, "landsat_inner.geojson"))
+    add(
+        "warp multiband cutline bilinear UNIFIED_SRC_NODATA=NO",
+        ["gdalwarp", "-t_srs", "EPSG:4326", "-r", "bilinear", "-cutline", landsat_cut, "-wo", "UNIFIED_SRC_NODATA=NO", landsat],
+        ["warp", landsat, "--t-srs", "EPSG:4326", "-r", "bilinear", "--cutline", landsat_cut, "--wo", "UNIFIED_SRC_NODATA=NO"],
+    )
     if all(os.path.exists(t) for t in tiles):
         add("warp mosaic 4 tiles ->UTM (-ovr NONE)", ["gdalwarp", "-ovr", "NONE", "-t_srs", "EPSG:32613", "-tr", "90", "90"] + tiles, ["warp"] + tiles + ["--t-srs", "EPSG:32613", "--tr", "90", "90"])
         # Mosaics

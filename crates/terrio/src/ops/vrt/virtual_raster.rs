@@ -202,13 +202,14 @@ impl VirtualRaster {
         {
             return Err(unsupported("serialized geolocation transformer"));
         }
-        let auto_only = options.src_alpha == crate::ops::warp::AlphaBand::Auto && options.dst_alpha == crate::ops::warp::AlphaBand::Auto;
-        let no_alpha = crate::ops::warp::WarpOptions {
-            src_alpha: crate::ops::warp::AlphaBand::None,
-            dst_alpha: crate::ops::warp::AlphaBand::None,
+        let default_none = |a: crate::ops::warp::AlphaBand| {
+            if a == crate::ops::warp::AlphaBand::Auto { crate::ops::warp::AlphaBand::None } else { a }
+        };
+        let options = &crate::ops::warp::WarpOptions {
+            src_alpha: default_none(options.src_alpha),
+            dst_alpha: default_none(options.dst_alpha),
             ..options.clone()
         };
-        let options = if auto_only { &no_alpha } else { options };
         if crate::ops::warp::has_active_alpha(&header, options)? {
             return Err(unsupported("serialized alpha bands"));
         }
@@ -4581,17 +4582,34 @@ mod inventory_tests {
             .collect();
         crate::write_raster_dataset(&ds, src_path.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
 
-        // Default WarpOptions (Auto alpha) serializes all 4 bands as ordinary band mappings.
-        crate::ops::warp::warp_to_path(
-            &[src_path.to_string_lossy().into_owned()],
-            &WarpOptions { size: Some((6, 6)), ..Default::default() },
-            vrt_path.to_str().unwrap(),
-            &crate::RasterWriteOptions::default(),
-        )
-        .unwrap();
-        let read_back = crate::open_raster(vrt_path.to_str().unwrap()).unwrap();
-        assert_eq!(read_back.raster.bands, 4);
-        assert_eq!((read_back.raster.cols, read_back.raster.rows), (6, 6));
+        // Default Auto alpha and explicit None combinations serialize all 4 bands as ordinary
+        // band mappings without requiring serialized alpha support.
+        for opts in [
+            WarpOptions { size: Some((6, 6)), ..Default::default() },
+            WarpOptions {
+                size: Some((6, 6)),
+                src_alpha: crate::ops::warp::AlphaBand::Auto,
+                dst_alpha: crate::ops::warp::AlphaBand::None,
+                ..Default::default()
+            },
+            WarpOptions {
+                size: Some((6, 6)),
+                src_alpha: crate::ops::warp::AlphaBand::None,
+                dst_alpha: crate::ops::warp::AlphaBand::Auto,
+                ..Default::default()
+            },
+        ] {
+            crate::ops::warp::warp_to_path(
+                &[src_path.to_string_lossy().into_owned()],
+                &opts,
+                vrt_path.to_str().unwrap(),
+                &crate::RasterWriteOptions::default(),
+            )
+            .unwrap();
+            let read_back = crate::open_raster(vrt_path.to_str().unwrap()).unwrap();
+            assert_eq!(read_back.raster.bands, 4);
+            assert_eq!((read_back.raster.cols, read_back.raster.rows), (6, 6));
+        }
 
         // Explicit alpha options are still rejected for serialized warped VRTs.
         for opts in [
