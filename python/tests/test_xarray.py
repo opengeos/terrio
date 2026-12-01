@@ -658,6 +658,45 @@ def test_clip_chunked_avoids_full_raster_mask(tmp_path, monkeypatch):
         da.terrio.clip(outside_box, from_disk=False, drop=True)
     assert mask_shapes == []
 
+    # 5. Six-element 3-D GeoJSON bbox extracts 2-D bounds and preserves windowed pre-cropping.
+    poly_coords = [
+        [
+            [500100.0, 4099860.0],
+            [500140.0, 4099860.0],
+            [500140.0, 4099900.0],
+            [500100.0, 4099900.0],
+            [500100.0, 4099860.0],
+        ]
+    ]
+    poly_3d_bbox = {
+        "type": "Polygon",
+        "bbox": [500100.0, 4099860.0, -50.0, 500140.0, 4099900.0, 120.0],
+        "coordinates": poly_coords,
+    }
+    mask_shapes.clear()
+    clipped_3d_bbox = da.terrio.clip(poly_3d_bbox, from_disk=False, drop=True)
+    assert len(mask_shapes) == 1
+    assert mask_shapes[0][0] <= 6 and mask_shapes[0][1] <= 6
+    xr.testing.assert_identical(clipped_disk, clipped_3d_bbox.compute())
+
+    # 6. FeatureCollection containing a null geometry alongside a valid polygon still clips.
+    fc_with_null = {
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "geometry": None, "properties": {}},
+            {
+                "type": "Feature",
+                "geometry": {"type": "Polygon", "coordinates": poly_coords},
+                "properties": {},
+            },
+        ],
+    }
+    mask_shapes.clear()
+    clipped_fc_null = da.terrio.clip(fc_with_null, from_disk=False, drop=True)
+    assert len(mask_shapes) == 1
+    assert mask_shapes[0][0] <= 6 and mask_shapes[0][1] <= 6
+    xr.testing.assert_identical(clipped_disk, clipped_fc_null.compute())
+
 
 def test_clip_reproject_pad(files):
     da = txr.open_rasterio(files["dem"], masked=True)

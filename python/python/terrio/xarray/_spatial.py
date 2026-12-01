@@ -431,9 +431,11 @@ def _clip_window(
     else:
         all_bounds: list[tuple[float, float, float, float]] = []
         for geom in geometries:
+            if geom is None:
+                continue
             try:
                 all_bounds.append(features.bounds(geom))
-            except ValueError:
+            except (ValueError, TypeError):
                 return None
         if not all_bounds:
             return windows.Window(0, 0, 0, 0)
