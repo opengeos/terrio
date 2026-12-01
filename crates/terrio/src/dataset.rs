@@ -298,22 +298,19 @@ impl RasterDataset {
         })
     }
 
-    /// The first band's color table, preferring `self.color_table` and falling back to
-    /// `band_metadata[0].color_table`.
-    pub(crate) fn primary_color_table(&self) -> &[[u8; 4]] {
-        if !self.color_table.is_empty() { &self.color_table } else { self.band_metadata.first().map_or(&[], |b| b.color_table.as_slice()) }
-    }
-
     /// The color table of a one-based band, `(red, green, blue, alpha)` entries from index 0, as
     /// GDAL's `GetColorTable` reports it; empty when the band has none.
+    ///
+    /// Band 1's single source of truth is [`RasterDataset::color_table`]; bands 2+ store their
+    /// tables in [`BandMetadata::color_table`].
     pub fn band_color_table(&self, band: usize) -> &[[u8; 4]] {
         if band == 0 || band > self.band_count() {
             return &[];
         }
-        if let Some(table) = self.band_metadata.get(band - 1).map(|b| b.color_table.as_slice()).filter(|t| !t.is_empty()) {
-            return table;
+        if band == 1 {
+            return &self.color_table;
         }
-        if band == 1 { &self.color_table } else { &[] }
+        self.band_metadata.get(band - 1).map_or(&[], |b| b.color_table.as_slice())
     }
 
     /// Category names of a one-based band, indexed from 0, as GDAL's `GetCategoryNames` reports
@@ -2030,27 +2027,41 @@ pub fn write_raster_dataset(ds: &RasterDataset, path: &str, options: &RasterWrit
         let mut aux = std::ffi::OsString::from(path);
         aux.push(".aux.xml");
         let exists = crate::memfs::exists(Path::new(&aux));
-        let pam_bands = tiff_pam_band_metadata(&options);
-        let has_band_pam = pam_bands.iter().any(|b| !b.categories.is_empty() || !b.color_table.is_empty());
-        if pam || exists || has_band_pam {
+        let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
+        let band1_ct = tiff_pam_band1_color_table(ds, &options);
+        if pam || exists || has_categories || band1_ct.is_some() {
             let nodata_pam = (pam || exists).then_some(values.as_slice());
-            crate::drivers::common::write_band_pam(Path::new(path), nodata_pam, Some(&pam_bands))?;
+            crate::drivers::common::write_band_pam(Path::new(path), nodata_pam, Some(&options.band_metadata), band1_ct)?;
         }
     }
     Ok(())
 }
 
-/// Band metadata to serialize into a GeoTIFF/COG `.aux.xml` sidecar.
-/// When `options.color_table` is embedded as the TIFF `ColorMap` tag (band 1), clears band 1's
-/// `color_table` here so it is not duplicated into PAM.
-pub(crate) fn tiff_pam_band_metadata(options: &RasterWriteOptions) -> Vec<BandMetadata> {
-    let mut bands = options.band_metadata.clone();
-    if !options.color_table.is_empty()
-        && let Some(first) = bands.first_mut()
-    {
-        first.color_table.clear();
+/// Band 1 color table to record in a GeoTIFF/COG `.aux.xml` sidecar when TIFF cannot embed it as a
+/// `ColorMap` tag (e.g., multi-band outputs where band 1 is paletted), matching GDAL 3.13.2.
+/// Returns `None` when the palette is already embedded in TIFF, when band 1 is Alpha, or when the
+/// write options disable palettes (lossy JPEG/WEBP compression, non-palette photometric, or
+/// `ALPHA=NO` on a Palette+Alpha dataset).
+pub(crate) fn tiff_pam_band1_color_table<'a>(ds: &'a RasterDataset, options: &RasterWriteOptions) -> Option<&'a [[u8; 4]]> {
+    if !options.color_table.is_empty() || ds.color_table.is_empty() || ds.band_color_interp(1).eq_ignore_ascii_case("Alpha") {
+        return None;
     }
-    bands
+    let co = |key: &str| options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+    let compression = options.compression.as_deref().or_else(|| co("COMPRESS")).unwrap_or_default();
+    if compression.eq_ignore_ascii_case("JPEG") || compression.eq_ignore_ascii_case("WEBP") {
+        return None;
+    }
+    if co("PHOTOMETRIC").is_some_and(|p| !p.eq_ignore_ascii_case("PALETTE")) {
+        return None;
+    }
+    let palette_alpha_opt_out = ds.raster.bands == 2
+        && ds.band_color_interp(1).eq_ignore_ascii_case("Palette")
+        && ds.band_color_interp(2).eq_ignore_ascii_case("Alpha")
+        && !crate::drivers::gtiff_write::parse_alpha(options);
+    if palette_alpha_opt_out {
+        return None;
+    }
+    Some(ds.color_table.as_slice())
 }
 
 /// TIFF's shared nodata tag cannot be overridden to "no nodata" by PAM.
@@ -2536,23 +2547,11 @@ impl RasterWriteOptions {
         let palette_compression_ok = !compression.eq_ignore_ascii_case("JPEG") && !compression.eq_ignore_ascii_case("WEBP");
         let palette_photometric_ok = co("PHOTOMETRIC").is_none_or(|p| p.eq_ignore_ascii_case("PALETTE"));
         let palette_allowed = palette_band_layout && palette_compression_ok && palette_photometric_ok;
-        let band1_ct = ds.band_color_table(1);
-        let color_table = if self.color_table.is_empty() && palette_allowed { band1_ct.to_vec() } else { self.color_table.clone() };
+        let color_table = if self.color_table.is_empty() && palette_allowed { ds.color_table.clone() } else { self.color_table.clone() };
         let mut band_metadata = if self.band_metadata.is_empty() { ds.band_metadata.clone() } else { self.band_metadata.clone() };
-        if self.band_metadata.is_empty() && tiff_driver {
-            let palette_alpha_opt_out = ds.raster.bands == 2
-                && ds.band_color_interp(1).eq_ignore_ascii_case("Palette")
-                && ds.band_color_interp(2).eq_ignore_ascii_case("Alpha")
-                && !alpha_enabled;
-            if !palette_compression_ok || !palette_photometric_ok || palette_alpha_opt_out {
-                for b in &mut band_metadata {
-                    b.color_table.clear();
-                }
-            }
-        }
         // A caller requesting grayscale/unsupported palette compression writes indices
         // as gray values. Do not retain an inherited Palette color-interpretation role.
-        if color_table.is_empty() && !band1_ct.is_empty() && self.band_metadata.is_empty() && tiff_driver {
+        if color_table.is_empty() && !ds.color_table.is_empty() && self.band_metadata.is_empty() && tiff_driver {
             for b in &mut band_metadata {
                 if b.color_interp.as_deref() == Some("Palette") {
                     b.color_interp = Some("Gray".into());

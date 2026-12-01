@@ -1250,7 +1250,7 @@ impl LazyRaster {
     /// as [`LazyRaster::header`]'s `color_table`.
     pub fn color_table(&self) -> &[[u8; 4]] {
         match &self.inner {
-            Inner::Memory(ds) | Inner::Source(ds, _) => ds.primary_color_table(),
+            Inner::Memory(ds) | Inner::Source(ds, _) => &ds.color_table,
             Inner::Tiff(t) => &t.tags.color_table,
         }
     }
@@ -1262,10 +1262,10 @@ impl LazyRaster {
         if band == 0 || band > count {
             return &[];
         }
-        if let Some(table) = self.band_metadata().get(band - 1).map(|b| b.color_table.as_slice()).filter(|t| !t.is_empty()) {
-            return table;
+        if band == 1 {
+            return self.color_table();
         }
-        if band == 1 { self.color_table() } else { &[] }
+        self.band_metadata().get(band - 1).map_or(&[], |b| b.color_table.as_slice())
     }
 
     /// Category names of a one-based band, indexed from 0 (see
@@ -2320,9 +2320,9 @@ impl LazyRaster {
         let mut ds = RasterDataset::with_driver(raster, self.driver(), first_nodata.is_some());
         ds.set_geo_transform(geo_transform);
         ds.geotransform_present = Some(self.geotransform_present());
-        let (gcps, color_table) = match &self.inner {
-            Inner::Tiff(t) => (&t.tags.gcps, &t.tags.color_table),
-            Inner::Memory(source) | Inner::Source(source, _) => (&source.gcps, &source.color_table),
+        let gcps = match &self.inner {
+            Inner::Tiff(t) => &t.tags.gcps,
+            Inner::Memory(source) | Inner::Source(source, _) => &source.gcps,
         };
         ds.gcps = gcps
             .iter()
@@ -2338,8 +2338,22 @@ impl LazyRaster {
         }
         ds.band_nodata = band_nodata;
         ds.complex = self.reads_complex(bands);
-        if bands == [1] {
-            ds.color_table = color_table.clone();
+        if !ds.complex {
+            if let Some(&first_band) = bands.first() {
+                ds.color_table = self.band_color_table(first_band).to_vec();
+            }
+            if let Some(first) = ds.band_metadata.first_mut() {
+                first.color_table.clear();
+            }
+            for (out_idx, &src_band) in bands.iter().enumerate().skip(1) {
+                if let Some(md) = ds.band_metadata.get_mut(out_idx) {
+                    md.color_table = self.band_color_table(src_band).to_vec();
+                }
+            }
+        } else {
+            for band in &mut ds.band_metadata {
+                band.color_table.clear();
+            }
         }
         if !whole {
             for band in &mut ds.band_metadata {
@@ -2433,7 +2447,7 @@ impl LazyRaster {
             (Inner::Tiff(t), None) => Ok(Arc::from(t.tags.color_table.as_slice())),
             (Inner::Tiff(t), Some(i)) => t.overview_color_table(i + 1),
             (Inner::Source(_, source), Some(i)) => source.overview_color_table(i),
-            (Inner::Memory(ds) | Inner::Source(ds, _), None) => Ok(Arc::from(ds.primary_color_table())),
+            (Inner::Memory(ds) | Inner::Source(ds, _), None) => Ok(Arc::from(ds.color_table.as_slice())),
             _ => Ok(Arc::from([])),
         }
     }

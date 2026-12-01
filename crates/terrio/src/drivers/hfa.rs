@@ -450,14 +450,19 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
             items.push(("LAYER_TYPE".to_string(), lt.to_string()));
         }
         let color_interp = if !palette.is_empty() { Some("Palette".to_string()) } else { None };
-        if layer_idx == 0 && !palette.is_empty() {
-            color_table = palette.clone();
-        }
+        let band_color_table = if layer_idx == 0 {
+            if !palette.is_empty() {
+                color_table = palette;
+            }
+            Vec::new()
+        } else {
+            palette
+        };
         band_metadata.push(BandMetadata {
             description: (!layer.name.is_empty()).then(|| layer.name.clone()),
             color_interp,
             items,
-            color_table: palette,
+            color_table: band_color_table,
             rat,
             ..Default::default()
         });

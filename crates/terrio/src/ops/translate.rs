@@ -496,20 +496,21 @@ fn translate_pixels(ds: &RasterDataset, o: &TranslateOptions, pixels: Option<Ras
     };
     let retain_color_tables = retains_color_tables(r.data_type, out_type, o.scale.is_some(), o.exponent.is_some(), nearest, ds.complex);
     if retain_color_tables {
-        // A copy of palette indices retains each selected band's color table. The lazy
-        // translation's second pass is such a copy after RasterIO has finished resampling.
+        // A copy of palette indices retains each selected band's color table. Band 1's single
+        // source of truth is `res.color_table`; bands 2+ live in `band_metadata[i].color_table`.
+        if let Some(first) = res.band_metadata.first_mut() {
+            first.color_table.clear();
+        }
         for (out_idx, &src_band) in bands.iter().enumerate() {
             let table = ds.band_color_table(src_band);
-            if !table.is_empty() {
-                if let Some(md) = res.band_metadata.get_mut(out_idx) {
-                    md.color_table = table.to_vec();
-                }
-                if out_idx == 0 {
-                    res.color_table = table.to_vec();
-                }
+            if out_idx == 0 {
+                res.color_table = table.to_vec();
+            } else if let Some(md) = res.band_metadata.get_mut(out_idx) {
+                md.color_table = table.to_vec();
             }
         }
     } else {
+        res.color_table.clear();
         for band in &mut res.band_metadata {
             band.color_table.clear();
         }
@@ -763,7 +764,7 @@ impl LazyRead {
                     band.items.retain(|(key, _)| !key.starts_with("STATISTICS_"));
                 }
             }
-            if !retains_color_tables(
+            if retains_color_tables(
                 src.data_type(),
                 self.values.output_type.unwrap_or(src.data_type()),
                 self.values.scale.is_some(),
@@ -771,6 +772,19 @@ impl LazyRead {
                 self.read.resampling == Resampling::Nearest,
                 src.is_complex(),
             ) {
+                if let Some(&first_band) = self.read.bands.first() {
+                    header.color_table = src.band_color_table(first_band).to_vec();
+                }
+                if let Some(first) = header.band_metadata.first_mut() {
+                    first.color_table.clear();
+                }
+                for (out_idx, &src_band) in self.read.bands.iter().enumerate().skip(1) {
+                    if let Some(md) = header.band_metadata.get_mut(out_idx) {
+                        md.color_table = src.band_color_table(src_band).to_vec();
+                    }
+                }
+            } else {
+                header.color_table.clear();
                 for band in &mut header.band_metadata {
                     band.color_table.clear();
                 }

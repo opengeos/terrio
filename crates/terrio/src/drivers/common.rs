@@ -809,16 +809,42 @@ pub(crate) fn parse_pam(xml: &str) -> Pam {
     Pam { crs, geo_transform, nodata, dataset_nodata, band_nodata, band_color_interp, band_color_table, band_categories, band_rat }
 }
 
+/// Whether GDAL's driver for `driver` reads and writes a PAM `.aux.xml` `<ColorTable>` on
+/// one-based `band` (matching GDAL 3.13.2 `gdalinfo -json`).
+///
+/// Only drivers whose raster bands defer `GetColorTable()` to `GDALPamRasterBand` expose sidecar
+/// color tables: GeoTIFF/COG (band 1), JPEG 2000 (band 1), AAIGrid, GSBG, and XYZ. Drivers that
+/// override `GetColorTable()` (PNG, EHdr, ENVI, ERS, JPEG, WebP, RST, HFA, etc.) ignore `.aux.xml`
+/// `<ColorTable>` entries.
+pub(crate) fn pam_supports_color_table(driver: crate::formats::RasterDriver, band: usize) -> bool {
+    band == 1
+        && matches!(
+            driver,
+            crate::formats::RasterDriver::GTiff
+                | crate::formats::RasterDriver::Cog
+                | crate::formats::RasterDriver::JP2
+                | crate::formats::RasterDriver::AAIGrid
+                | crate::formats::RasterDriver::GSBG
+                | crate::formats::RasterDriver::XYZ
+        )
+}
+
 /// Records differing band nodata for TIFF, which has only one embedded nodata tag.
 #[cfg(test)]
 pub(crate) fn write_band_nodata_pam(path: &Path, values: &[Option<f64>]) -> Result<()> {
-    write_band_pam(path, Some(values), None)
+    write_band_pam(path, Some(values), None, None)
 }
 
-/// Updates or creates a GeoTIFF/COG's `.aux.xml` sidecar with per-band nodata, color tables,
-/// and/or category names, clearing any stale `ColorTable`, `CategoryNames`, or
-/// `GDALRasterAttributeTable` elements on those bands while preserving unrelated PAM elements.
-pub(crate) fn write_band_pam(path: &Path, nodata: Option<&[Option<f64>]>, band_metadata: Option<&[crate::BandMetadata]>) -> Result<()> {
+/// Updates or creates a GeoTIFF/COG's `.aux.xml` sidecar with per-band nodata, optional band-1
+/// color table (when TIFF cannot embed a `ColorMap`), and/or category names, clearing any stale
+/// `ColorTable`, `CategoryNames`, or `GDALRasterAttributeTable` elements on those bands while
+/// preserving unrelated PAM elements.
+pub(crate) fn write_band_pam(
+    path: &Path,
+    nodata: Option<&[Option<f64>]>,
+    band_metadata: Option<&[crate::BandMetadata]>,
+    band1_color_table: Option<&[[u8; 4]]>,
+) -> Result<()> {
     let mut aux = path.as_os_str().to_owned();
     aux.push(".aux.xml");
     let aux = Path::new(&aux);
@@ -828,7 +854,11 @@ pub(crate) fn write_band_pam(path: &Path, nodata: Option<&[Option<f64>]>, band_m
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => b"<PAMDataset/>".to_vec(),
         Err(e) => return Err(e.into()),
     };
-    let band_count = nodata.map_or(0, <[Option<f64>]>::len).max(band_metadata.map_or(0, <[crate::BandMetadata]>::len));
+    let band1_ct = band1_color_table.filter(|t| !t.is_empty());
+    let band_count = nodata
+        .map_or(0, <[Option<f64>]>::len)
+        .max(band_metadata.map_or(0, <[crate::BandMetadata]>::len))
+        .max(usize::from(band1_ct.is_some()));
     let mut reader = quick_xml::Reader::from_reader(existing.as_slice());
     reader.config_mut().expand_empty_elements = true;
     let mut writer = quick_xml::Writer::new(Vec::new());
@@ -918,17 +948,21 @@ pub(crate) fn write_band_pam(path: &Path, nodata: Option<&[Option<f64>]>, band_m
                         {
                             write_nodata(&mut writer, value)?;
                         }
+                        if b == 0
+                            && let Some(ct) = band1_ct
+                        {
+                            write_color_table(&mut writer, ct)?;
+                        }
                         if let Some(meta) = band_metadata
                             && let Some(m) = meta.get(b)
                         {
-                            write_color_table(&mut writer, &m.color_table)?;
                             write_categories(&mut writer, &m.categories)?;
                         }
                     }
                 } else if depth == 1 {
                     for b in (0..band_count).filter(|b| !seen[*b]) {
                         let nd = nodata.and_then(|v| v.get(b).copied().flatten());
-                        let ct = band_metadata.and_then(|m| m.get(b)).map_or(&[][..], |m| m.color_table.as_slice());
+                        let ct = if b == 0 { band1_ct.unwrap_or(&[]) } else { &[] };
                         let cats = band_metadata.and_then(|m| m.get(b)).map_or(&[][..], |m| m.categories.as_slice());
                         if nodata.is_none() && ct.is_empty() && cats.is_empty() {
                             continue;
@@ -973,18 +1007,8 @@ pub(crate) fn write_pam_with(path: &Path, crs: Option<&CrsInfo>, nodata: Option<
     write_pam_with_bands(path, crs, nodata, bands, &[], &[])
 }
 
-/// Returns `band_metadata` with any per-band color tables cleared (for formats such as JPEG and
-/// WebP that cannot store paletted data in PAM).
-pub(crate) fn without_color_tables(band_metadata: &[crate::BandMetadata]) -> std::borrow::Cow<'_, [crate::BandMetadata]> {
-    if band_metadata.iter().any(|m| !m.color_table.is_empty()) {
-        std::borrow::Cow::Owned(band_metadata.iter().map(|m| crate::BandMetadata { color_table: Vec::new(), ..m.clone() }).collect())
-    } else {
-        std::borrow::Cow::Borrowed(band_metadata)
-    }
-}
-
 /// Writes a `.aux.xml` sidecar with CRS, nodata, category names, raster attribute tables and
-/// optional color table. Removes any stale sidecar when there is nothing to record.
+/// optional band-1 color table. Removes any stale sidecar when there is nothing to record.
 pub(crate) fn write_pam_with_bands(
     path: &Path,
     crs: Option<&CrsInfo>,
@@ -1040,8 +1064,8 @@ pub(crate) fn pam_xml(crs: Option<&CrsInfo>, nodata: Option<f64>, bands: usize) 
     pam_xml_with_bands(crs, nodata, bands, &[], &[])
 }
 
-/// The text of a `.aux.xml` sidecar with optional CRS, per-band nodata, per-band color tables,
-/// category names and raster attribute tables; `None` when there is nothing to record.
+/// The text of a `.aux.xml` sidecar with optional CRS, per-band nodata, optional band-1 color
+/// table, category names and raster attribute tables; `None` when there is nothing to record.
 pub(crate) fn pam_xml_with_bands(
     crs: Option<&CrsInfo>,
     nodata: Option<f64>,
@@ -1051,13 +1075,7 @@ pub(crate) fn pam_xml_with_bands(
 ) -> Option<String> {
     let wkt = crs.and_then(esri_wkt);
     let band_count = bands.max(band_metadata.len()).max(usize::from(!color_table.is_empty()));
-    let band_ct = |i: usize| {
-        band_metadata
-            .get(i)
-            .map(|m| m.color_table.as_slice())
-            .filter(|t| !t.is_empty())
-            .or_else(|| (i == 0 && !color_table.is_empty()).then_some(color_table))
-    };
+    let band_ct = |i: usize| (i == 0 && !color_table.is_empty()).then_some(color_table);
     let has_band_data = (0..band_count).any(|i| {
         let meta = band_metadata.get(i);
         (nodata.is_some() && i < bands)
@@ -1580,7 +1598,7 @@ mod tests {
             <GDALRasterAttributeTable tableType=\"thematic\"><FieldDefn index=\"0\"><Name>Old</Name><Type>0</Type><Usage>0</Usage></FieldDefn><Row index=\"0\"><F>1</F></Row></GDALRasterAttributeTable>\
             </PAMRasterBand></PAMDataset>";
         crate::memfs::write(&stale_aux, stale).unwrap();
-        write_band_pam(&stale_path, Some(&[None]), Some(&[])).unwrap();
+        write_band_pam(&stale_path, Some(&[None]), Some(&[]), None).unwrap();
         let updated = String::from_utf8(crate::memfs::read(&stale_aux).unwrap()).unwrap();
         assert!(updated.contains("keep_desc"), "{updated}");
         assert!(updated.contains("xml:test"), "{updated}");

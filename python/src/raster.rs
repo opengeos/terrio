@@ -448,7 +448,8 @@ impl PyRaster {
         self.inner
             .band_metadata()
             .iter()
-            .map(|m| {
+            .enumerate()
+            .map(|(i, m)| {
                 let d = PyDict::new(py);
                 d.set_item("description", &m.description)?;
                 d.set_item("color_interp", &m.color_interp)?;
@@ -463,8 +464,9 @@ impl PyRaster {
                 if !m.categories.is_empty() {
                     d.set_item("categories", &m.categories)?;
                 }
-                if !m.color_table.is_empty() {
-                    let entries: Vec<(u8, u8, u8, u8)> = m.color_table.iter().map(|c| (c[0], c[1], c[2], c[3])).collect();
+                let ct = self.inner.band_color_table(i + 1);
+                if !ct.is_empty() {
+                    let entries: Vec<(u8, u8, u8, u8)> = ct.iter().map(|c| (c[0], c[1], c[2], c[3])).collect();
                     d.set_item("color_table", entries)?;
                 }
                 if let Some(rat) = m.rat.as_ref().filter(|r| !r.is_empty()) {

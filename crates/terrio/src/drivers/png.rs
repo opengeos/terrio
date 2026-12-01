@@ -152,8 +152,7 @@ pub(crate) fn write_jpeg(
     common::write_replacing(path, bytes)?;
     remove_stale_world_file(r, path, georeferenced)?;
     write_world_file(r, path, georeferenced)?;
-    let band_metadata = common::without_color_tables(band_metadata);
-    common::write_pam_with_bands(path, Some(&r.crs), None, r.bands, &band_metadata, &[])
+    common::write_pam_with_bands(path, Some(&r.crs), None, r.bands, band_metadata, &[])
 }
 
 /// Encodes a JPEG as GDAL's JPEG driver does (`JPGDataset::CreateCopy`, GDAL 3.12.1, with
@@ -315,19 +314,12 @@ pub(crate) fn write(
         converted = convert_with_warning(r, target, "PNG");
         &converted
     };
-    let effective_ct = if !color_table.is_empty() {
-        color_table
-    } else if r.bands == 1 {
-        band_metadata.first().map_or(&[][..], |m| m.color_table.as_slice())
-    } else {
-        &[]
-    };
     let indexed = r.bands == 1
         && !sixteen
-        && !effective_ct.is_empty()
-        && effective_ct.len() <= 256
+        && !color_table.is_empty()
+        && color_table.len() <= 256
         && match &r.data {
-            RasterData::U8(v) => v.iter().copied().max().is_none_or(|m| usize::from(m) < effective_ct.len()),
+            RasterData::U8(v) => v.iter().copied().max().is_none_or(|m| usize::from(m) < color_table.len()),
             _ => false,
         };
     let color = match r.bands {
@@ -356,11 +348,11 @@ pub(crate) fn write(
     enc.set_deflate_compression(png::DeflateCompression::Level(level));
     let mut pam_nodata = None;
     if indexed {
-        let mut plte = Vec::with_capacity(effective_ct.len() * 3);
-        let mut trns = Vec::with_capacity(effective_ct.len());
+        let mut plte = Vec::with_capacity(color_table.len() * 3);
+        let mut trns = Vec::with_capacity(color_table.len());
         let nodata_idx = nodata.filter(|nd| nd.is_finite() && *nd >= 0.0 && nd.fract() == 0.0).map(|nd| nd as usize);
         let mut transparent_count = 0usize;
-        for (i, c) in effective_ct.iter().enumerate() {
+        for (i, c) in color_table.iter().enumerate() {
             plte.extend_from_slice(&[c[0], c[1], c[2]]);
             let alpha = if nodata_idx == Some(i) { 0 } else { c[3] };
             if alpha == 0 {
@@ -370,7 +362,7 @@ pub(crate) fn write(
         }
         // As GDAL 3.13.3's PNG driver does, record explicit nodata in PAM when tRNS alone cannot
         // uniquely identify it (another palette entry is also transparent, or nodata is outside PLTE).
-        let trns_encodes_nodata = nodata_idx.is_some_and(|i| i < effective_ct.len()) && transparent_count == 1;
+        let trns_encodes_nodata = nodata_idx.is_some_and(|i| i < color_table.len()) && transparent_count == 1;
         if !trns_encodes_nodata {
             pam_nodata = nodata;
         }
@@ -394,18 +386,8 @@ pub(crate) fn write(
     file.into_inner().map_err(std::io::IntoInnerError::into_error)?.finish()?;
     remove_stale_world_file(r, path, georeferenced)?;
     write_world_file(r, path, georeferenced)?;
-    let pam_band_metadata;
-    let pam_bands = if (indexed || !color_table.is_empty()) && band_metadata.first().is_some_and(|m| !m.color_table.is_empty()) {
-        pam_band_metadata = band_metadata
-            .iter()
-            .enumerate()
-            .map(|(i, m)| if i == 0 { BandMetadata { color_table: Vec::new(), ..m.clone() } } else { m.clone() })
-            .collect::<Vec<_>>();
-        pam_band_metadata.as_slice()
-    } else {
-        band_metadata
-    };
-    common::write_pam_with_bands(path, Some(&r.crs), pam_nodata, r.bands, pam_bands, if indexed { &[] } else { color_table })
+    // GDAL's PNG driver does not read <ColorTable> from `.aux.xml` (only PLTE).
+    common::write_pam_with_bands(path, Some(&r.crs), pam_nodata, r.bands, band_metadata, &[])
 }
 
 #[cfg(test)]
@@ -752,9 +734,10 @@ mod tests {
     }
 
     #[test]
-    fn out_of_range_palette_indices_fall_back_to_grayscale_and_pam() {
+    fn out_of_range_palette_indices_fall_back_to_grayscale() {
         // Pixel value 10 exceeds the 3-entry color table: falls through to a valid grayscale PNG
-        // and preserves the exact color table in PAM rather than writing an invalid PLTE index.
+        // rather than writing an invalid PLTE index, and does not write a PAM <ColorTable> that
+        // GDAL's PNG driver ignores.
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("short_ct.png");
         let palette = vec![[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
@@ -767,7 +750,7 @@ mod tests {
         let ds = crate::open_raster(p.to_str().unwrap()).unwrap();
         let RasterData::U8(vals) = &ds.raster.data else { panic!("expected U8") };
         assert_eq!(vals, &[0, 1, 2, 10]);
-        assert_eq!(ds.color_table, palette);
+        assert!(ds.color_table.is_empty());
     }
 
     #[test]
