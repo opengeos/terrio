@@ -1500,7 +1500,7 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     // A read that cannot reserve workers stays serial for its entire window. Waiting for space
     // would increase latency for a small read concurrent with a larger one.
     let Some(reserved) = DecodeWorkers::reserve_from(&DECODE_WORKERS, chunks.len().min(want), worker_limit, minimum) else { return Ok(0) };
-    let workers = reserved.0;
+    let workers = reserved.count;
     // The next chunk to decode, and whether to stop.
     let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
     // The workers' range requests (over HTTP, a block evicted since the prefetch) stop with the
@@ -1584,15 +1584,28 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
 #[cfg(not(target_family = "wasm"))]
 static DECODE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Worker threads reserved for one read, given back when dropped.
+/// Clears [`DECODE_WORKERS`] in a child after `fork()` (async-signal-safe atomic store).
+/// Surviving [`DecodeWorkers`] guards from the parent carry the previous fork generation and
+/// skip their decrement when dropped in the child.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn reset_decode_workers_after_fork() {
+    DECODE_WORKERS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Worker threads reserved for one read, given back when dropped in the same process generation.
 #[cfg(not(target_family = "wasm"))]
-struct DecodeWorkers<'a>(usize, &'a std::sync::atomic::AtomicUsize);
+struct DecodeWorkers<'a> {
+    count: usize,
+    total: &'a std::sync::atomic::AtomicUsize,
+    forks: u64,
+}
 
 #[cfg(not(target_family = "wasm"))]
 impl<'a> DecodeWorkers<'a> {
     /// Up to `want` workers within the total, or None if that leaves less than `minimum`.
     fn reserve_from(total: &'a std::sync::atomic::AtomicUsize, want: usize, limit: usize, minimum: usize) -> Option<Self> {
         use std::sync::atomic::Ordering;
+        let forks = crate::par::fork_generation();
         let mut running = total.load(Ordering::Relaxed);
         loop {
             let n = want.min(limit.saturating_sub(running));
@@ -1600,7 +1613,7 @@ impl<'a> DecodeWorkers<'a> {
                 return None;
             }
             match total.compare_exchange_weak(running, running + n, Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(_) => return Some(Self(n, total)),
+                Ok(_) => return Some(Self { count: n, total, forks }),
                 Err(now) => running = now,
             }
         }
@@ -1632,14 +1645,18 @@ pub(crate) fn decode_workers_free() -> usize {
 pub(crate) fn reserve_copy_workers(groups: usize) -> Option<impl Drop> {
     match crate::par::explicit_thread_limit() {
         Some(cap) => DecodeWorkers::reserve_from(&DECODE_WORKERS, groups, cap - 1, groups),
-        None => Some(DecodeWorkers(0, &DECODE_WORKERS)),
+        None => Some(DecodeWorkers { count: 0, total: &DECODE_WORKERS, forks: crate::par::fork_generation() }),
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl Drop for DecodeWorkers<'_> {
     fn drop(&mut self) {
-        self.1.fetch_sub(self.0, std::sync::atomic::Ordering::AcqRel);
+        // A guard inherited from the parent across `fork()` must not decrement or underflow
+        // the child's freshly reset counter.
+        if self.count > 0 && self.forks == crate::par::fork_generation() {
+            self.total.fetch_sub(self.count, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 }
 
@@ -2209,19 +2226,19 @@ mod tests {
         let total = AtomicUsize::new(0);
         assert!(DecodeWorkers::reserve_from(&total, 1, 4, 2).is_none());
         let first = DecodeWorkers::reserve_from(&total, 3, 4, 2).unwrap();
-        assert_eq!(first.0, 3);
+        assert_eq!(first.count, 3);
         assert_eq!(total.load(Ordering::Relaxed), 3);
         assert!(DecodeWorkers::reserve_from(&total, 2, 4, 2).is_none());
         assert_eq!(total.load(Ordering::Relaxed), 3);
         drop(first);
         assert_eq!(total.load(Ordering::Relaxed), 0);
         let all = DecodeWorkers::reserve_from(&total, 8, 4, 2).unwrap();
-        assert_eq!(all.0, 4);
+        assert_eq!(all.count, 4);
         assert!(DecodeWorkers::reserve_from(&total, 2, 4, 2).is_none());
         drop(all);
         assert_eq!(total.load(Ordering::Relaxed), 0);
         let again = DecodeWorkers::reserve_from(&total, 2, 4, 2).unwrap();
-        assert_eq!(again.0, 2);
+        assert_eq!(again.count, 2);
         drop(again);
         assert_eq!(total.load(Ordering::Relaxed), 0);
     }
@@ -3245,5 +3262,39 @@ mod tests {
         assert_eq!(spares.bytes(), 1);
         assert_eq!(take_tagged(&spares, 2, 0), Some((20, 0)));
         assert_eq!(spares.bytes(), 0);
+    }
+
+    /// A child forked while decode workers are reserved sees a reset budget and does not underflow
+    /// `DECODE_WORKERS` when an inherited reservation guard drops. Runs in a process of its own
+    /// (`par::alone`) so the fork handler never cancels unrelated tests' active `map_waiting` batches.
+    #[test]
+    #[cfg(unix)]
+    fn decode_workers_budget_resets_across_fork_without_underflow() {
+        use std::sync::atomic::Ordering;
+        crate::par::alone(60, || {
+            // Register atfork handlers before reserving.
+            crate::par::fork_safe();
+            let exit = crate::par::in_child(30, || {
+                let limit = decode_worker_limit(crate::par::threads()).max(2);
+                let parent_guard = DecodeWorkers::reserve_from(&DECODE_WORKERS, limit, limit, 1).expect("reserve full budget");
+                let before = DECODE_WORKERS.load(Ordering::SeqCst);
+                let child_exit = crate::par::in_child(30, move || {
+                    // `child()` cleared the parent's count; the child gets the full budget.
+                    if DECODE_WORKERS.load(Ordering::SeqCst) != 0 {
+                        return false;
+                    }
+                    let child_guard = DecodeWorkers::reserve_from(&DECODE_WORKERS, limit, limit, 1);
+                    let reserved = child_guard.is_some();
+                    // Dropping the inherited parent guard must not touch the child's counter.
+                    drop(parent_guard);
+                    let still_reserved = DECODE_WORKERS.load(Ordering::SeqCst) == limit;
+                    drop(child_guard);
+                    let clean = DECODE_WORKERS.load(Ordering::SeqCst) == 0;
+                    reserved && still_reserved && clean
+                });
+                before == limit && child_exit == Some(0) && DECODE_WORKERS.load(Ordering::SeqCst) == 0
+            });
+            exit == Some(0)
+        });
     }
 }

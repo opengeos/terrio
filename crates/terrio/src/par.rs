@@ -98,7 +98,6 @@ mod native {
     static FORKS: AtomicU64 = AtomicU64::new(0);
 
     /// The generation of guards belonging to this process, advanced in the child after a fork.
-    #[cfg(threads)]
     pub(super) fn fork_generation() -> u64 {
         FORKS.load(Ordering::Acquire)
     }
@@ -118,21 +117,21 @@ mod native {
     /// How long a fork sleeps between checks for the background jobs running.
     #[cfg(unix)]
     const NAP: std::time::Duration = std::time::Duration::from_micros(50);
-    /// Active I/O batches whose reads must stop before a fork can copy thread state. Entries
+    /// Active waiting batches whose workers must stop before a fork can copy thread state. Entries
     /// are added after Running::enter and removed before its guard drops. The registry itself
     /// is held across fork too, because another forking thread may inspect it without a job.
-    #[cfg(all(unix, remote))]
+    #[cfg(unix)]
     static CANCELLATIONS: std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>> = std::sync::Mutex::new(Vec::new());
 
-    #[cfg(all(unix, remote))]
+    #[cfg(unix)]
     fn cancellations() -> std::sync::MutexGuard<'static, Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>> {
         CANCELLATIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    #[cfg(all(unix, remote))]
+    #[cfg(unix)]
     pub(super) struct CancelOnFork(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
-    #[cfg(all(unix, remote))]
+    #[cfg(unix)]
     pub(super) fn cancel_on_fork(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> CancelOnFork {
         cancellations().push(flag.clone());
         // A fork may have inspected the registry after this job was counted but before its
@@ -143,7 +142,7 @@ mod native {
         CancelOnFork(flag)
     }
 
-    #[cfg(all(unix, remote))]
+    #[cfg(unix)]
     impl Drop for CancelOnFork {
         fn drop(&mut self) {
             let mut active = cancellations();
@@ -153,9 +152,15 @@ mod native {
         }
     }
 
-    #[cfg(all(unix, remote))]
+    #[cfg(unix)]
     pub(super) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
         held.push(Box::new(cancellations()));
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn all_cancellations_signaled() -> bool {
+        let active = cancellations();
+        !active.is_empty() && active.iter().all(|flag| flag.load(Ordering::SeqCst))
     }
 
     /// The background jobs held back by the forks in progress, newest first (see [`submit`]).
@@ -351,7 +356,6 @@ mod native {
     #[cfg(unix)]
     pub(super) fn begin_fork() {
         GATE.fetch_add(FORK, Ordering::SeqCst);
-        #[cfg(remote)]
         for flag in cancellations().iter() {
             flag.store(true, Ordering::SeqCst);
         }
@@ -415,6 +419,7 @@ mod native {
         GATE.store(0, Ordering::SeqCst);
         // Other threads' guards are gone; surviving caller guards belong to the old generation.
         super::OUTSIDE_ON_POOL.store(false, Ordering::SeqCst);
+        crate::geotiff::reset_decode_workers_after_fork();
         FORKS.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -448,9 +453,9 @@ fn hold_locks(held: &mut Vec<Box<dyn std::any::Any>>) {
     crate::memfs::hold_for_fork(held);
     crate::crs::hold_for_fork(held);
     crate::ops::warp::hold_for_fork(held);
+    native::hold_for_fork(held);
     #[cfg(remote)]
     {
-        native::hold_for_fork(held);
         crate::stac::hold_for_fork(held);
         crate::http::hold_for_fork(held);
     }
@@ -507,6 +512,12 @@ pub(crate) fn explicit_thread_limit() -> Option<usize> {
 pub(crate) fn count_scoped_workers() -> Option<impl Drop> {
     fork_safe();
     native::Running::enter()
+}
+
+/// The fork generation of this process, incremented in each child after `fork()`.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn fork_generation() -> u64 {
+    native::fork_generation()
 }
 
 /// Whether a fork is waiting for the background work running: work waiting on another thread
@@ -835,10 +846,14 @@ pub(crate) fn map_range_coarse<R: Send>(n: usize, f: impl Fn(usize) -> R + Sync 
 /// ([`crate::stac::AssetReadContext`]), which a new thread would not have. They count as
 /// background work for the fork protocol (see the module's documentation) from before the first
 /// starts until the last has ended (joined): a fork waits for them, so that a child never copies a
-/// thread starting, ending or half way through an initialization. When a fork is already in
-/// progress, the calls run one after another on the calling thread instead of waiting for it,
-/// so that a call nested in work the fork waits for cannot deadlock. One call at a time, and in
-/// WebAssembly, on the calling thread.
+/// thread starting, ending or half way through an initialization. On Unix, a fork in progress also
+/// cancels unclaimed items in active `map_waiting` batches so `fork()` does not stall behind a
+/// long queue, surfacing `Error::Io(ErrorKind::Interrupted)` instead of returning partial results
+/// if any item did not run (local CPU-parallel decodes use `map_range*` / `for_each_owned*` on the
+/// rayon pool rather than `map_waiting`). When a fork is already in progress, the calls run one
+/// after another on the calling thread instead of waiting for it, so that a call nested in work
+/// the fork waits for cannot deadlock. One call at a time, and in WebAssembly, on the calling
+/// thread.
 pub(crate) fn map_waiting<R: Send>(n: usize, at_once: usize, f: impl Fn(usize) -> crate::Result<R> + Sync) -> crate::Result<Vec<R>> {
     // The fork handlers, registered before the threads are counted: the pool may not be started.
     #[cfg(all(unix, not(target_family = "wasm")))]
@@ -852,6 +867,9 @@ pub(crate) fn map_waiting<R: Send>(n: usize, at_once: usize, f: impl Fn(usize) -
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let context = crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current());
         let (next, failed) = (AtomicUsize::new(0), std::sync::Arc::new(AtomicBool::new(false)));
+        // Declared after `_running` so cancellation is unregistered before a fork can proceed.
+        #[cfg(unix)]
+        let _cancel = native::cancel_on_fork(failed.clone());
         #[cfg(remote)]
         let cancellation = crate::http::ReadCancellation::capture_with(failed.clone());
         // A worker that cannot enter the context (consent revoked since the read began) claims no
@@ -903,9 +921,14 @@ pub(crate) fn map_waiting<R: Send>(n: usize, at_once: usize, f: impl Fn(usize) -
         });
         done.sort_by_key(|(i, _)| *i);
         // Record an error before publishing cancellation, so that a lower-index cancelled
-        // request cannot hide the actual failure.
+        // request cannot hide the actual failure. When a fork cancelled the batch before all
+        // items were claimed and no worker recorded an error, report the interruption instead of
+        // returning partial results.
         return match failure.into_inner().unwrap() {
             Some(e) => Err(e),
+            None if done.len() != n => {
+                Err(crate::Error::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, "parallel wait cancelled by fork")))
+            }
             None => Ok(done.into_iter().map(|(_, value)| value).collect()),
         };
     }
@@ -1907,6 +1930,52 @@ mod tests {
                     in_child(30, || map_range(64, |i| i * 2) == doubled) == Some(0)
                 }) == Some(0)
             })
+        });
+    }
+
+    /// A fork cancels an active `map_waiting` batch so workers stop claiming remaining items and
+    /// surfaces an `Interrupted` error instead of returning a truncated result when no item failed.
+    #[test]
+    #[cfg(unix)]
+    fn map_waiting_cancels_on_fork_and_reports_interruption_when_incomplete() {
+        alone(30, || {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use std::time::{Duration, Instant};
+            let (started, release) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+            let reader = {
+                let (started, release) = (started.clone(), release.clone());
+                std::thread::spawn(move || {
+                    map_waiting(8, 2, |i| {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        while !release.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Ok(i)
+                    })
+                })
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while started.load(Ordering::SeqCst) < 2 {
+                assert!(Instant::now() < deadline, "workers did not start");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (forked, fork_done) = std::sync::mpsc::channel();
+            let forking = std::thread::spawn(move || {
+                native::begin_fork();
+                let _ = forked.send(());
+                native::end_fork();
+            });
+            while !native::all_cancellations_signaled() {
+                assert!(Instant::now() < deadline, "fork cancellation was not published");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            release.store(true, Ordering::SeqCst);
+            fork_done.recv_timeout(Duration::from_secs(10)).unwrap();
+            forking.join().unwrap();
+            let result = reader.join().unwrap();
+            let interrupted = matches!(result, Err(crate::Error::Io(ref e)) if e.kind() == std::io::ErrorKind::Interrupted);
+            interrupted && started.load(Ordering::SeqCst) < 8
         });
     }
 }

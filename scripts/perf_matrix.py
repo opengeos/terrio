@@ -28,7 +28,8 @@ fixtures, each compared with GDAL's output; the operations
 warp and terrain, which run on a GeoTIFF fixture and compare their output with GDAL's pixel by
 pixel; rasterize, of the FlatGeobuf fixtures, compared pixel by pixel; zonal, statistics of a
 GeoTIFF fixture per polygon, compared zone by zone; vectorize (polygonize and contour), compared feature by feature;
-vector-ops (reproject, simplify, clip and buffer of the FlatGeobuf fixtures), compared by feature id. Needs terrio's Python module (a release
+vector-ops (reproject, simplify, clip and buffer of the FlatGeobuf fixtures), compared by feature id;
+cli and cli-vector: terrio's commands against GDAL's programs, each a process, outputs compared. Needs terrio's Python module (a release
 build: `maturin develop --release` in python/), GDAL's Python bindings, pyogrio and PyArrow
 (the vector formats) and zarr-python 3 (Zarr fixtures) in one environment.
 Fixtures and results stay in --dir, out of the repository. docs/benchmarks.md describes the method.
@@ -1718,22 +1719,29 @@ PATHS = {
 
 
 class Shapefile:
-    """Shapefiles (by geometry, with or without a `.qix` spatial index, by `.cpg` encoding) and their reads.
+    """Shapefiles (by geometry, with or without a `.qix` spatial index, by encoding) and their reads.
 
     A shapefile is several files (`.shp`, `.shx`, `.dbf`, `.prj`, `.cpg` and `.qix`): each fixture
     is a directory holding one, so a case's HTTP requests are those under the fixture's name.
-    terrio reads a bbox with `terrio.open_vector`, which filters by bbox (`open_stream` does not
-    filter a local shapefile), and every feature or two columns with `terrio.open_stream`. It reads no
-    `.qix`, and downloads a URL's `.shp`, `.shx`, `.dbf`, `.prj` and `.cpg` whole before reading
-    them, where GDAL reads them, and the `.qix`, by range requests.
+    terrio reads a bbox with `terrio.open_vector`, and every feature or two columns with
+    `terrio.open_stream`. It searches a local file's `.qix`; for a URL it downloads the `.shp`, `.shx`,
+    `.dbf`, `.prj` and `.cpg` whole, without the `.qix`, before reading them. GDAL reads those files
+    and the `.qix` by range requests instead.
     """
 
-    # name: (geometry, rows, .qix, encoding); the features of GeoParquet's sources. The LATIN1
-    # fixture's `class` values with an `e` take an `é`, so that decoding them is measured.
+    # name: (geometry, rows, .qix, encoding); the features of GeoParquet's sources. The encoding is
+    # GDAL's `ENCODING` creation option: a `.cpg` naming it, or with `LDID/<n>` no `.cpg` and the
+    # `.dbf` header's language driver id n (77: GBK, code page 936), as older files declare it.
+    # Outside UTF-8, the `class` values with an `e` take `TEXT`'s character for the encoding, so
+    # that decoding them is measured: single-byte Western and Cyrillic, multi-byte Japanese and
+    # Chinese.
     FIXTURES = {
         "poly_qix": ("polygon", 400_000, True, "UTF-8"),
         "poly_noindex": ("polygon", 400_000, False, "UTF-8"),
         "poly_latin1": ("polygon", 400_000, False, "LATIN1"),
+        "poly_cp1251": ("polygon", 400_000, False, "CP1251"),
+        "poly_cp932": ("polygon", 400_000, False, "CP932"),
+        "poly_ldid77": ("polygon", 400_000, False, "LDID/77"),
         "point_qix": ("point", 2_000_000, True, "UTF-8"),
         "point_noindex": ("point", 2_000_000, False, "UTF-8"),
         "line_qix": ("line", 400_000, True, "UTF-8"),
@@ -1743,7 +1751,7 @@ class Shapefile:
     # bboxes; N threads sharing the 16 (`THREAD_COUNTS`).
     ACCESS = ["full", "columns", "bbox", "bbox16", "threads4"]
     EXT = ""  # a fixture is a directory
-    ACCENTED = "SELECT id, value, REPLACE(class, 'e', 'é') AS class, year, geometry FROM data"
+    TEXT = {"LATIN1": "é", "CP1251": "ж", "CP932": "森", "LDID/77": "林"}
 
     @staticmethod
     def axes(name: str) -> dict:
@@ -1779,7 +1787,10 @@ class Shapefile:
             if path.exists():
                 continue
             lco = [f"SPATIAL_INDEX={'YES' if qix else 'NO'}", f"ENCODING={encoding}"]
-            sql = {} if encoding == "UTF-8" else {"SQLStatement": Shapefile.ACCENTED, "SQLDialect": "SQLITE"}
+            sql = {}
+            if encoding != "UTF-8":
+                text = f"SELECT id, value, REPLACE(class, 'e', '{Shapefile.TEXT[encoding]}') AS class, year, geometry FROM data"
+                sql = {"SQLStatement": text, "SQLDialect": "SQLITE"}
             publish(path, lambda tmp: write(tmp, sources[geom], rows, lco, **sql))
             print(f"{name}: {sum(f.stat().st_size for f in path.iterdir()) >> 20} MB", flush=True)
         publish(out / "_warmup", lambda tmp: write(tmp, sources["point"], 100, ["ENCODING=UTF-8"]))
@@ -2923,7 +2934,8 @@ class FlatGeobufWrite(GeoParquetWrite):
     GDAL does by default (`SPATIAL_INDEX=YES`). After each terrio sample, the output is compared
     with GDAL's reference: every feature's attributes and normalized geometry, field names and
     types and the CRS (`benchmark_validation.compare_vectors`, in any order: both writers sort the
-    features along the index), then whether both have a spatial index. Reference: GDAL 3.13.3.
+    features along the index), then whether both have a spatial index and the same geometry column
+    name (none in FlatGeobuf). Reference: GDAL 3.13.3.
     """
 
     DRIVER = GDAL_FORMAT = "FlatGeobuf"
@@ -2973,6 +2985,9 @@ class FlatGeobufWrite(GeoParquetWrite):
         index = [ds.GetLayer(0).TestCapability(ogr.OLCFastSpatialFilter) for ds in (a, b)]
         if mismatch is None and index[0] != index[1]:
             mismatch = f"spatial index {index[0]} vs GDAL's {index[1]}"
+        column = [ds.GetLayer(0).GetGeometryColumn() for ds in (a, b)]  # FlatGeobuf: '' in both
+        if mismatch is None and column[0] != column[1]:
+            mismatch = f"geometry column {column[0]!r} vs GDAL's {column[1]!r}"
         return {"tol": 0, "n": a.GetLayer(0).GetFeatureCount(), "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "mismatch": mismatch}
 
 
@@ -2981,9 +2996,9 @@ class GeoPackageWrite(FlatGeobufWrite):
 
     terrio's GeoPackage writer takes no options: it writes an R-tree and names the geometry column
     `geom`; GDAL is given the same (`SPATIAL_INDEX=YES`, `GEOMETRY_NAME=geom`). The output is
-    compared as `FlatGeobufWrite`'s, the R-tree as the spatial index. A GeoPackage records its
-    write time (`gpkg_contents.last_change`), so its outputs normally differ and every sample is
-    compared.
+    compared as `FlatGeobufWrite`'s, the R-tree as the spatial index, and so is the geometry
+    column's name. A GeoPackage records its write time (`gpkg_contents.last_change`), so its
+    outputs normally differ and every sample is compared. Reference: GDAL 3.13.3.
     """
 
     DRIVER = GDAL_FORMAT = "GPKG"
@@ -3653,16 +3668,17 @@ class VectorOps(_Operation):
     `simplifyTolerance`), and `gdal vector clip` and `gdal vector buffer`, each to a `MEM`
     dataset. terrio's clip follows `gdal vector clip`, which splits a line leaving and entering
     the box into one feature per part in a single-type layer, where `ogr2ogr -clipsrc` makes a
-    multi-geometry. Outputs are compared by `id` (`compare_by_id`). The synthetic polygons
-    self-intersect, which terrio's clip and buffer refuse, so those two run on the lines. A line
+    multi-geometry. Outputs are compared by `id` (`compare_by_id`). Some of the synthetic polygons
+    self-intersect, which terrio's clip and buffer refuse, so those two run on the lines and on
+    `poly_valid_noindex`: the valid polygons of `poly_noindex` (GEOS's `ST_IsValid`). A line
     inside the box that crosses itself is split at the crossing by GDAL (GEOS's intersection nodes
     it) and kept whole by terrio, so `clip` differs on those lines. Reference: GDAL 3.13.3.
     """
 
     DIR, EXT = "flatgeobuf", ".fgb"
-    FIXTURES = {k: FlatGeobuf.FIXTURES[k] for k in ("poly_noindex", "line_noindex")}  # 400,000 features each
-    make = staticmethod(FlatGeobuf.make)
-    axes = staticmethod(FlatGeobuf.axes)
+    FIXTURES = {k: FlatGeobuf.FIXTURES[k] for k in ("poly_noindex", "line_noindex")}
+    # The valid polygons of `poly_noindex`, a subset of its features.
+    FIXTURES["poly_valid_noindex"] = ("polygon", f"valid of {FlatGeobuf.FIXTURES['poly_noindex'][1]}", False)
     size = staticmethod(Vectorize.size)
     compare = staticmethod(compare_by_id)
     # access: (input fixture, operation, its argument, relative tolerance of an id's geometry: see
@@ -3675,8 +3691,52 @@ class VectorOps(_Operation):
         # features) are self-crossing lines GDAL splits; a report with another count is a change.
         "clip": ("line_noindex", "clip", 0.5, 1e-9),
         "buffer": ("line_noindex", "buffer", 5.0, 5e-4),  # metres, 8 segments a quadrant
+        # One polygon wholly inside the box (id 374002) loses a collinear vertex in terrio's clip:
+        # its WKB differs from GDAL's, its area does not, so the case is within its tolerance.
+        "clip_polygons": ("poly_valid_noindex", "clip", 0.5, 1e-9),
+        "buffer_polygons": ("poly_valid_noindex", "buffer", 5.0, 5e-4),
     }
     ACCESS = list(CASES)
+
+    @staticmethod
+    def make(out: Path) -> None:
+        """Writes the FlatGeobuf fixtures, and the valid polygons of `poly_noindex`.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        FlatGeobuf.make(out)
+        publish(out / "poly_valid_noindex.fgb", lambda tmp: VectorOps.write_valid_polygons(out / "poly_noindex.fgb", tmp))
+
+    @staticmethod
+    def write_valid_polygons(src: Path, dst: Path) -> None:
+        """Writes the valid features of a FlatGeobuf file (GEOS's `ST_IsValid`), without a spatial index.
+
+        GEOS's warning for each invalid one is silenced.
+
+        Args:
+            src: The file, its layer named `data`.
+            dst: The FlatGeobuf file to write.
+        """
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        with gdal.quiet_errors():
+            gdal.VectorTranslate(str(dst), str(src), format="FlatGeobuf", layerName="data", SQLDialect="SQLITE",
+                                 SQLStatement="SELECT * FROM data WHERE ST_IsValid(geometry)", layerCreationOptions=["SPATIAL_INDEX=NO"])
+
+    @classmethod
+    def axes(cls, name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`, as `FlatGeobuf.axes`'s.
+        """
+        geom, rows, index = cls.FIXTURES[name]
+        return {"codec": "flatgeobuf", "dtype": geom, "layout": f"{'index' if index else 'no index'}/{rows}"}
 
     @classmethod
     def meta(cls, path: Path, access: str) -> dict | None:
@@ -3744,6 +3804,332 @@ PATHS["vector-ops"] = [
     "python/src/analysis.rs",  # `terrio.buffer`
     "python/src/vector.rs",  # `Layer.to_crs`
 ]
+
+
+# =============================================================================================
+# The command line: terrio's commands against GDAL's programs, process start included
+
+
+class Cli:
+    """terrio's commands against GDAL's programs on a GeoTIFF fixture, each run as a process.
+
+    A sample runs one command to completion, timed from the command's spawn to its exit:
+    process start, argument parsing, the read and the output written to local disk. terrio runs
+    as `python -P -m terrio`: the command `pip install terrio` installs (the interpreter, then the
+    extension module's command line), with `-P` (Python 3.11+) so that the working directory
+    cannot shadow the build installed or on `PYTHONPATH` (`--base`). GDAL runs its classic
+    programs (`gdalinfo`, `gdal_translate`, `ogr2ogr`, not `gdal raster ...`) from `gdalinfo`'s
+    directory: the interpreter's, a conda environment's, else the one on `PATH`; the first case
+    checks that `gdalinfo` is the version of the GDAL bindings. `init` is the same tool's `info`
+    of the warm-up file: a process start. Bytes are every byte the process read (`rchar` of the
+    reaped child), its own start included: Python's modules for terrio, `proj.db` for GDAL. Peak
+    memory is the command's own `ru_maxrss`, from `wait4`; a child forked from the worker
+    reports at least about 14 MB (`true` started the same way reports 13.5 MB). GDAL's program
+    writes the reference output once per case, untimed (killed after `REFERENCE_TIMEOUT`); after
+    each terrio sample the outputs are compared: `info`'s size, geotransform (within 1e-12
+    relative or 1e-8), band count and each band's type and nodata, not its CRS or metadata; a
+    raster's every pixel and overview as `GeoTiffWrite.compare`; a vector's features as
+    `GeoPackageWrite.compare`. On Linux a timed command dies with its worker (`PR_SET_PDEATHSIG`),
+    so a timed-out sample's command does not run on into the next. Reference: GDAL 3.13.3.
+    """
+
+    DIR, EXT = "geotiff", ".tif"
+    SOURCES = ["local"]
+    FIXTURES = {"u16_deflate_p2": GeoTiff.FIXTURES["u16_deflate_p2"]}  # a 4096 x 4096 uint16 COG
+    make = staticmethod(GeoTiff.make)
+    axes = staticmethod(GeoTiff.axes)
+    COMPARES_OUTPUT = True  # `check` compares the output with GDAL's: the worker hashes no values
+    CHILD_PROCESS = True  # an item returns `(output, the command's peak memory in MB)`
+    REFERENCE_TIMEOUT = 900  # seconds: the reference runs once per case, untimed, outside `run --timeout`
+    WARM = (["info", "{src}"], ["gdalinfo", "{src}"])  # terrio's arguments, GDAL's command
+    # access: (input fixture, terrio's arguments, GDAL's command, output extension). A command
+    # without `{dst}` writes its output to standard output. Both COGs compute their overviews by
+    # averaging: by default GDAL copies the source's and terrio computes them with cubic.
+    CASES = {
+        "info": ("u16_deflate_p2", ["info", "--json", "{src}"], ["gdalinfo", "-json", "{src}"], ".json"),
+        "translate_window": ("u16_deflate_p2", ["translate", "--srcwin", "1000", "1000", "2048", "2048", "{src}", "{dst}"],
+                             ["gdal_translate", "-q", "-srcwin", "1000", "1000", "2048", "2048", "{src}", "{dst}"], ".tif"),
+        "convert_cog": ("u16_deflate_p2", ["convert", "-f", "COG", "--co", "COMPRESS=DEFLATE", "--co", "OVERVIEW_RESAMPLING=AVERAGE", "{src}", "{dst}"],
+                        ["gdal_translate", "-q", "-of", "COG", "-co", "COMPRESS=DEFLATE", "-co", "OVERVIEW_RESAMPLING=AVERAGE",
+                         "-co", "OVERVIEWS=IGNORE_EXISTING", "-co", "NUM_THREADS={threads}", "{src}", "{dst}"], ".tif"),
+    }
+    ACCESS = list(CASES)
+
+    @staticmethod
+    @functools.cache
+    def gdal_bin() -> Path | None:
+        """The directory of GDAL's programs: `gdalinfo`'s beside the interpreter (a conda environment's, as the bindings'), else on `PATH`.
+
+        Returns:
+            The directory, or `None` without a `gdalinfo`.
+        """
+        import shutil
+
+        found = shutil.which("gdalinfo", path=str(Path(sys.executable).parent)) or shutil.which("gdalinfo")
+        return Path(found).parent if found else None
+
+    @staticmethod
+    def program(name: str) -> str:
+        """A GDAL program, from `gdalinfo`'s directory: all of one installation, the version `check_gdal` checks.
+
+        Args:
+            name: The program's name.
+
+        Returns:
+            Its path, or the name when there is no `gdalinfo` (`check_gdal` then fails).
+        """
+        return str(Cli.gdal_bin() / name) if Cli.gdal_bin() else name
+
+    @staticmethod
+    @functools.cache
+    def check_gdal() -> None:
+        """Checks once that `gdalinfo` is the GDAL of the bindings that write and compare the references.
+
+        Raises:
+            RuntimeError: Another version, or no `gdalinfo`.
+        """
+        from osgeo import gdal
+
+        try:
+            out = subprocess.run([Cli.program("gdalinfo"), "--version"], capture_output=True, text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise RuntimeError(f"gdalinfo --version: {exc}") from exc
+        found = (out.split() + ["", ""])[1].rstrip(",")  # `GDAL 3.13.3 "Iowa City", released ...`, `GDAL 3.8.4, released ...`
+        if found != gdal.__version__:
+            raise RuntimeError(f"{Cli.program('gdalinfo')} is {out.strip()}, the bindings GDAL {gdal.__version__}")
+
+    @staticmethod
+    def command(tool: str, args: list[str], src: str, dst: Path | None = None, worker: bool = True,
+                timeout: float | None = None) -> float:
+        """Runs a command to completion; its standard output goes to `dst` when it names no output.
+
+        In a worker on Linux, the command is killed when the worker dies (`PR_SET_PDEATHSIG`): a
+        sample that times out does not leave it running into the next. The runner, whose HTTP
+        server thread runs, starts its commands without that hook, which runs between fork and exec.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            args: terrio's arguments or GDAL's command, with `{src}`, `{dst}` and `{threads}`.
+            src: The input.
+            dst: The output, or `None` to discard the standard output.
+            worker: Whether this is a worker's command, to die with the worker.
+            timeout: Seconds before the command is killed, or `None` to wait for it.
+
+        Returns:
+            The command's peak resident memory in MB (its `ru_maxrss`).
+
+        Raises:
+            RuntimeError: The command could not start, timed out, or failed: its last line of
+                standard error.
+        """
+        argv = [a.format(src=src, dst=dst, threads=os.environ.get("GDAL_NUM_THREADS", "1")) for a in args]
+        # -P: the working directory cannot shadow the terrio installed or on PYTHONPATH (--base)
+        if tool == "terrio" and sys.version_info < (3, 11):
+            raise RuntimeError("the cli formats need Python 3.11 or later (python -P)")
+        argv = [sys.executable, "-P", "-m", "terrio", *argv] if tool == "terrio" else [Cli.program(argv[0]), *argv[1:]]
+        hook = None
+        if worker and sys.platform.startswith("linux"):
+            parent, prctl = os.getpid(), _libc().prctl  # looked up before the fork
+
+            def die_with_worker():
+                prctl(1, 9)  # PR_SET_PDEATHSIG, SIGKILL
+                if os.getppid() != parent:  # the worker died before the call
+                    os._exit(1)
+
+            hook = die_with_worker
+
+        with (open(dst, "wb") if dst and "{dst}" not in args else contextlib.nullcontext(subprocess.DEVNULL)) as out, \
+                tempfile.TemporaryFile() as err:
+            try:
+                p = subprocess.Popen(argv, stdout=out, stderr=err, preexec_fn=hook)
+            except OSError as exc:
+                raise RuntimeError(f"{argv[0]}: {exc}") from exc
+            import signal
+
+            expired, exited, gate = threading.Event(), threading.Event(), threading.Lock()
+
+            def kill():  # os.kill, not Popen.kill, whose poll could reap the command before wait4
+                with gate:  # never after the command is reaped: its pid could be another process's
+                    if exited.is_set():
+                        return
+                    expired.set()
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(p.pid, signal.SIGKILL)
+
+            timer = threading.Timer(timeout, kill) if timeout else None
+            if timer:
+                timer.start()
+            try:
+                # Wait for the exit without reaping (the pid stays the command's), close the gate,
+                # then reap: the command's own rusage, not every child's.
+                os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
+                with gate:
+                    exited.set()
+                _, status, usage = os.wait4(p.pid, 0)
+            finally:
+                if timer:
+                    timer.cancel()
+            p.returncode = os.waitstatus_to_exitcode(status)
+            if expired.is_set() and p.returncode == -signal.SIGKILL:  # killed by the timer, not finished first
+                raise RuntimeError(f"{'terrio' if tool == 'terrio' else args[0]} timeout: over {timeout:.0f} s")
+            if p.returncode:
+                err.seek(0)
+                last = (err.read().decode(errors="replace").strip().splitlines() or [""])[-1][:300]
+                raise RuntimeError(f"{'terrio' if tool == 'terrio' else args[0]} exit {p.returncode}: {last}")
+        return usage.ru_maxrss / (1024**2 if sys.platform == "darwin" else 1024)  # bytes on macOS, KiB on Linux
+
+    @classmethod
+    def meta(cls, path: Path, access: str) -> dict | None:
+        """Writes GDAL's reference output of a case, untimed, and what the samples need.
+
+        Args:
+            path: The fixture.
+            access: The command.
+
+        Returns:
+            The output directory and reference; `n`, the values compared (bands for `info`,
+            pixels of every band and overview, features); `need_bytes`, the input's size; or
+            `None` for another command's input.
+        """
+        fixture, _, gdal_args, ext = cls.CASES[access]
+        if path.stem != fixture:
+            return None
+        cls.check_gdal()
+        out = _writes_dir(path.parent)
+        ref = out / f"gdal-reference{ext}"
+        cls.command("gdal", gdal_args, str(path), ref, worker=False, timeout=cls.REFERENCE_TIMEOUT)
+        return {"out": str(out), "ref": str(ref), "n": cls.values(ref), "need_bytes": path.stat().st_size}
+
+    @staticmethod
+    def values(ref: Path) -> int:
+        """The values of GDAL's output that a comparison counts.
+
+        Args:
+            ref: GDAL's output.
+
+        Returns:
+            Its bands (`info`), pixels of every band and overview level, or features.
+        """
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        if ref.suffix == ".json":
+            return len(json.loads(ref.read_text())["bands"])
+        ds = gdal.OpenEx(str(ref))
+        if ds.RasterCount:
+            bands = [ds.GetRasterBand(b) for b in range(1, ds.RasterCount + 1)]
+            return sum(o.XSize * o.YSize for b in bands for o in [b, *(b.GetOverview(i) for i in range(b.GetOverviewCount()))])
+        return ds.GetLayer(0).GetFeatureCount()
+
+    @staticmethod
+    def compare(path: Path, ref: Path) -> dict:
+        """Compares terrio's output with GDAL's.
+
+        Args:
+            path: terrio's output.
+            ref: GDAL's output.
+
+        Returns:
+            The comparison, as `GeoTiffWrite.compare`'s.
+        """
+        if path.suffix == ".tif":
+            return GeoTiffWrite.compare(path, ref, 0)
+        if path.suffix == ".gpkg":
+            return GeoPackageWrite.compare(path, ref)
+        a, b = json.loads(path.read_text()), json.loads(ref.read_text())
+        gt, ggt = a.get("geo_transform"), b.get("geoTransform")
+        # As `GeoTiffWrite.compare`'s geotransforms: within 1e-12 relative or 1e-8
+        same_gt = gt == ggt or (gt is not None and ggt is not None and len(gt) == len(ggt)
+                                and all(math.isclose(x, y, rel_tol=1e-12, abs_tol=1e-8) for x, y in zip(gt, ggt)))
+        fields = [("size", a["size"], b["size"], a["size"] == b["size"]), ("geotransform", gt, ggt, same_gt),
+                  ("bands", len(a["bands"]), len(b["bands"]), len(a["bands"]) == len(b["bands"]))]
+        for x, y in zip(a["bands"], b["bands"]):
+            fields += [(f"band {y['band']} type", x["data_type"], y["type"], x["data_type"] == y["type"]),
+                       (f"band {y['band']} nodata", x["nodata"], y.get("noDataValue"), x["nodata"] == y.get("noDataValue"))]
+        mismatch = next((f"{what} {x} vs GDAL's {y}" for what, x, y, same in fields if not same), None)
+        return {"tol": 0, "n": len(b["bands"]), "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "mismatch": mismatch}
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
+        """How a tool runs a command on a fixture, in the shape of a read: the process is the timed item.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The command.
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            `(open, items, check, warm)`, as a format's `reader`; the item returns `(output, peak
+            memory in MB)`. `check` returns `(values beyond tolerance, n, comparison)` for
+            terrio's output and `(0, n)` for GDAL's; it deletes
+            the output.
+        """
+        _, terrio_args, gdal_args, ext = cls.CASES[access]
+        args = terrio_args if tool == "terrio" else gdal_args
+        out = Path(meta["out"])
+
+        def item(src):
+            dst = out / f"{tool}-{os.getpid()}{ext}"
+            return dst, cls.command(tool, args, src, dst)
+
+        def check(done):
+            dst = done[0]
+            try:
+                if tool == "gdal":
+                    return 0, meta["n"]
+                c = cls.compare(dst, Path(meta["ref"]))
+                return c["beyond_tol"] + bool(c["mismatch"]), meta["n"], c
+            finally:
+                if dst.exists():
+                    GeoTiffWrite.remove(dst)
+
+        warm = cls.WARM[tool != "terrio"]
+        return (lambda p: p), [item], check, ((lambda p: p), lambda p: cls.command(tool, warm, p))
+
+
+class CliVector(Cli):
+    """terrio's `convert` against `ogr2ogr` on a FlatGeobuf fixture, as `Cli`'s commands."""
+
+    DIR, EXT = "flatgeobuf", ".fgb"
+    FIXTURES = {"poly_index": FlatGeobuf.FIXTURES["poly_index"]}  # 400,000 polygons
+    make = staticmethod(FlatGeobuf.make)
+    axes = staticmethod(FlatGeobuf.axes)
+    WARM = (["info", "{src}"], ["ogrinfo", "-so", "-al", "{src}"])
+    CASES = {"convert_gpkg": ("poly_index", ["convert", "{src}", "{dst}"], ["ogr2ogr", "-f", "GPKG", "{dst}", "{src}"], ".gpkg")}
+    ACCESS = list(CASES)
+
+
+FORMATS["cli"], FORMATS["cli-vector"] = Cli, CliVector
+_CLI_PATHS = [
+    "crates/terrio-cli/src/main.rs",
+    "crates/terrio-cli/src/lib.rs",
+    "crates/terrio-cli/src/cmd/mod.rs",
+    "python/src/cli.rs",  # `cli_main`, the command line in the extension module
+    "python/python/terrio/__main__.py",
+    "python/python/terrio/__init__.py",  # imported by `python -m terrio`: part of every start
+]
+# The readers' and writers' Rust files the commands run, without the Python bindings' they skip
+def _crates(*formats: str) -> list[str]:
+    """The Rust source paths of `formats`, which a CLI command runs as well.
+
+    Args:
+        *formats: Format names in `PATHS`.
+
+    Returns:
+        Their `crates/` entries.
+    """
+    return [p for f in formats for p in PATHS[f] if p.startswith("crates/")]
+PATHS["cli"] = [
+    *_CLI_PATHS,
+    "crates/terrio-cli/src/cmd/info.rs",
+    "crates/terrio-cli/src/cmd/translate.rs",
+    "crates/terrio-cli/src/cmd/convert.rs",
+    "crates/terrio-cli/src/cmd/rasterout.rs",  # the raster output options of translate and convert
+    "crates/terrio/src/info.rs",  # what `info --json` prints
+    *_crates("geotiff", "geotiff-write"),
+]
+PATHS["cli-vector"] = [*_CLI_PATHS, "crates/terrio-cli/src/cmd/convert.rs", "crates/terrio-cli/src/cmd/vector_opts.rs",
+                       *_crates("flatgeobuf", "geopackage-write")]
 
 
 # =============================================================================================
@@ -4138,14 +4524,44 @@ def _settled_log() -> list[tuple[float, float, int, str]]:
         TimeoutError: If handlers remain active after the accounting timeout.
     """
     with _lock:
-        if not _lock.wait_for(lambda: _busy == 0, timeout=10):
-            raise TimeoutError("HTTP handlers did not finish accounting")
+        # On a limited link, a killed worker's connections may still hold reservations: wait
+        # while the link has any, then 10 s more.
+        while not _lock.wait_for(lambda: _busy == 0, timeout=max(0.0, _link_free - time.perf_counter()) + 10):
+            if _link_free + 10 <= time.perf_counter():
+                raise TimeoutError("HTTP handlers did not finish accounting")
         return list(_log)
+
+
+# The simulated link that `--bandwidth-mbps` limits: one budget shared by every connection, so a
+# tool cannot exceed it by opening more connections. Each piece of a body reserves its
+# transmission time on the link, after the pieces reserved before it.
+_link = threading.Lock()
+_link_free = 0.0
+
+
+def _transmit(n: int, rate: float, continued: bool) -> None:
+    """Waits until `n` bytes have crossed the shared link at `rate` bytes per second.
+
+    Args:
+        n: The bytes about to be sent.
+        rate: The link's bytes per second.
+        continued: Whether the same response sent a piece before. Its next piece may then
+            start up to one piece's time in the past, so that the sender's own wake-up and
+            write do not leave the link idle between its pieces; a stalled sender regains at
+            most that one piece. A response's first piece starts no earlier than now.
+    """
+    global _link_free
+    with _link:
+        now = time.perf_counter()
+        _link_free = max(now - n / rate if continued else now, _link_free) + n / rate
+        done = _link_free
+    time.sleep(max(0.0, done - time.perf_counter()))
 
 
 class _Handler(SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     latency = 0.02
+    rate = 0.0  # bytes per second of the shared link; 0 is unlimited
 
     def log_message(self, *args):
         pass
@@ -4200,9 +4616,14 @@ class _Handler(SimpleHTTPRequestHandler):
             if not head:
                 # In 1 MiB pieces: without `VmHWM`, a worker's peak memory is `ru_maxrss`,
                 # which can include the runner's, so whole-file answers held here would inflate it.
+                # On a limited link, 64 KiB pieces share it between connections more evenly.
+                rate = self.rate  # once: `run` resets it on exit, possibly mid-response
+                step = 1 << 16 if rate else 1 << 20
                 with open(path, "rb") as f:
                     f.seek(start)
-                    while sent < end - start + 1 and (piece := f.read(min(1 << 20, end - start + 1 - sent))):
+                    while sent < end - start + 1 and (piece := f.read(min(step, end - start + 1 - sent))):
+                        if rate:
+                            _transmit(len(piece), rate, sent > 0)
                         self.wfile.write(piece)
                         sent += len(piece)
         finally:
@@ -4467,7 +4888,8 @@ def worker(spec: dict) -> dict:
     r2 = _rchar(local)
     if cold:  # block-device bytes of the whole process over the open and read, not only the fixture's
         cold["disk_bytes"] += _proc_io()["read_bytes"]
-    rss = peak_rss_mb()
+    # A command's (`Cli`): the timed command's own, which its item returns with the output
+    rss = max(x[1] for x in out) if getattr(fmt, "CHILD_PROCESS", False) else peak_rss_mb()
     sums = [check(x) for x in out]  # after the timed read and its peak memory, as the digest
     compares = [s[2] for s in sums if len(s) > 2]  # (sum, n, compare): an output compared with GDAL's
     return {
@@ -4545,6 +4967,7 @@ def run(args: argparse.Namespace) -> None:
         fmt = FORMATS[args.format]
         data = args.dir
         _Handler.latency = args.latency_ms / 1000
+        bandwidth = getattr(args, "bandwidth_mbps", None)
         server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: _Handler(*a, directory=str(data), **k), bind_and_activate=False)
         cleanup.callback(server.server_close)  # the socket exists from here, even if binding fails
         # Eight reading threads connect at once: with socketserver's backlog of 5, a dropped
@@ -4599,6 +5022,12 @@ def run(args: argparse.Namespace) -> None:
             sys.exit(f"{results} exists: choose another --out")
         cleanup.callback(out_file.close)
         head["machine"]["threads"] = args.threads
+        if "http" not in sources:
+            bandwidth = None  # no HTTP read to limit: neither applied nor recorded
+        cleanup.callback(setattr, _Handler, "rate", _Handler.rate)
+        _Handler.rate = bandwidth * 1e6 / 8 if bandwidth else 0.0
+        if bandwidth:
+            head["machine"]["bandwidth_mbps"] = bandwidth
         out_file.write(json.dumps(head) + "\n")
         rows = []
         for case_index, (name, access, source) in enumerate(itertools.product(names, args.access or accesses(fmt), sources)):
@@ -4893,9 +5322,13 @@ def report(rows: list[dict]) -> str:
     rows = [r for r in rows if "machine" not in r]
     lines = []
     for h in heads:
-        lines.append(f"machine: {h['cpu']}, {h['cpus']} CPUs (quota {h['cpu_quota']}), {h['mem_gb']} GB, {h['os']}, AC {h['on_ac']}, load {h['load']:.1f}, {h['versions']}")
+        lines.append(f"machine: {h['cpu']}, {h['cpus']} CPUs (quota {h['cpu_quota']}), {h['mem_gb']} GB, {h['os']}, AC {h['on_ac']}, load {h['load']:.1f}, {h['versions']}"
+                     + (f", HTTP link {h['bandwidth_mbps']:g} Mbit/s" if h.get("bandwidth_mbps") else ""))
     if len({(h["cpu"], h["cpus"], h["cpu_quota"], h["mem_gb"]) for h in heads}) > 1:
         lines.append("WARNING: these results come from different machines: compare ratios within one machine only")
+    http_runs = {run_of[id(r)] for r in rows if r.get("source") == "http"}
+    if len({h.get("bandwidth_mbps") for i, h in enumerate(heads, 1) if i in http_runs}) > 1:
+        lines.append("WARNING: these results mix HTTP links of different --bandwidth-mbps, and the HTTP geometric means mix them: compare HTTP ratios within one link only")
     pools = {h.get("threads") for h in heads}
     if len(pools) > 1:
         lines.append(f"WARNING: these results mix --threads {sorted(pools, key=str)}: the thread scaling is left out")
@@ -4988,6 +5421,8 @@ def main() -> None:
                    help="local (from the page cache after the first read), http, or cold: the local file dropped from the page cache before each sample (Linux)")
     r.add_argument("--threads", type=int, default=4, help="RAYON_NUM_THREADS and GDAL_NUM_THREADS, for every access (GDAL's second configuration takes ALL_CPUS)")
     r.add_argument("--latency-ms", type=float, default=20, help="simulated round-trip time of the HTTP source")
+    r.add_argument("--bandwidth-mbps", type=float,
+                   help="limit the HTTP source to this many megabits per second, shared by all connections (default: unlimited)")
     r.add_argument("--samples", type=int, default=3, help="samples per tool, in alternating order; the median")
     r.add_argument("--quick", action="store_true", help="one sample per tool")
     r.add_argument("--timeout", type=float, default=120, help="seconds a read may take before it is reported as a timeout")
@@ -5001,10 +5436,10 @@ def main() -> None:
     rep.add_argument("results", type=Path, nargs="+", help="results files, one or several formats")
     a = p.parse_args()
     if a.cmd == "run":
-        for name in ("samples", "threads", "timeout"):
+        for name in ("samples", "threads", "timeout", "bandwidth_mbps"):
             value = getattr(a, name)
-            if not math.isfinite(value) or value <= 0:
-                p.error(f"--{name} must be positive and finite")
+            if value is not None and (not math.isfinite(value) or value <= 0):
+                p.error(f"--{name.replace('_', '-')} must be positive and finite")
     if a.cmd == "touched":
         print(" ".join(touched([line.strip() for line in sys.stdin if line.strip()])))
         return
