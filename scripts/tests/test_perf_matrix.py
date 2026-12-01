@@ -716,11 +716,15 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geoparquet_arrow.rs"]) == ["geoparquet", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/zarr/cube.rs", "README.md"]) == ["zarr"]
     assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geotiff-write",
-                                                   "geoparquet-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "geotiff-real", "geoparquet-real"]
+                                                   "geoparquet-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "geotiff-real", "geoparquet-real",
+                                                   "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/stream/sqlite.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/stream/mod.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/ops/sql/select.rs"]) == ["geopackage"]
-    assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "geotiff-real"]
+    assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "geotiff-real", "jpeg2000"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/jp2.rs"]) == ["jpeg2000"]
+    assert "jpeg2000" in perf_matrix.touched(["crates/terrio/src/cog.rs"])
+    assert "jpeg2000" in perf_matrix.touched(["crates/terrio/src/drivers/gdal_overview.rs"])
     assert perf_matrix.touched(["crates/terrio/src/drivers/gtiff_write.rs"]) == ["geotiff-write"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geoparquet.rs"]) == ["geoparquet", "geoparquet-write", "geoparquet-real"]
     assert perf_matrix.touched(["python/src/vector.rs"]) == ["flatgeobuf", "shapefile", "geoparquet-write", "vectorize"]
@@ -2072,3 +2076,62 @@ def test_zonal_statistics_are_compared_zone_by_zone():
     assert (off["differing"], off["beyond_tol"], off["max_diff"]) == (3, 3, 0.25)  # count 1/4, sum 2/10, mean 0.1/2.5
     other = perf_matrix.compare_zonal(ours([(1, 4, 10.0, 2.5, 1.0, 4.0)]), theirs(gdal_rows), 1e-9)
     assert other["mismatch"] == "zones 1 vs 2, 1 ids in one only" and other["beyond_tol"] == 10
+
+
+def _codestream(parts: list[tuple[int, int, bool]]) -> bytes:
+    """A JPEG 2000 codestream of 1024 x 1024 pixels in 512-pixel tiles, with the given tile-parts.
+
+    Args:
+        parts: `(tile index, bytes after the SOT marker segment, last)`: a last tile-part's `Psot` is
+            0, so that it runs to EOC.
+
+    Returns:
+        SOC, SIZ, a COD segment, the tile-parts (each SOT, SOD and zeros) and EOC.
+    """
+    siz = struct.pack(">HHH8IHBBB", 0xFF51, 41, 0, 1024, 1024, 0, 0, 512, 512, 0, 0, 1, 7, 1, 1)
+    out = b"\xff\x4f" + siz + struct.pack(">HH", 0xFF52, 12) + b"\1" * 10
+    for tile, n, last in parts:
+        out += struct.pack(">HHHIBB", 0xFF90, 10, tile, 0 if last else 12 + n, 0, 1) + b"\xff\x93" + b"\0" * (n - 2)
+    return out + b"\xff\xd9"
+
+
+def test_jpeg2000_needed_bytes_are_the_tile_parts_of_the_tiles_touched(tmp_path):
+    """Tile 1 comes in two tile-parts; the last tile-part's `Psot` of 0 runs to EOC; JP2 boxes wrap the codestream."""
+    cs = _codestream([(0, 100, False), (1, 50, False), (2, 40, False), (1, 30, False), (3, 60, True)])
+    tile_bytes = {0: 112, 1: 62 + 42, 2: 52, 3: 72}
+    raw = tmp_path / "tiny.j2k"
+    raw.write_bytes(cs)
+    jp2 = tmp_path / "tiny.jp2"
+    signature, ftyp = struct.pack(">I4sI", 12, b"jP  ", 0x0D0A870A), struct.pack(">I4s4sI4s", 20, b"ftyp", b"jp2 ", 0, b"jp2 ")
+    # The codestream box with a 64-bit length, as a writer may give a large one.
+    jp2.write_bytes(signature + ftyp + struct.pack(">I4sQ", 1, b"jp2c", 16 + len(cs)) + cs)
+    for path in (raw, jp2):
+        assert perf_matrix.Jpeg2000.tiles(path) == ((1024, 1024, 0, 0, 512, 512, 0, 0), tile_bytes)
+        for access in ("full", "overview"):
+            assert perf_matrix.Jpeg2000.meta(path, access)["need_bytes"] == sum(tile_bytes.values())
+        x, y, w, h = windows(1024, 1)[0]
+        touched = {ty * 2 + tx for ty in range(y // 512, (y + h - 1) // 512 + 1) for tx in range(x // 512, (x + w - 1) // 512 + 1)}
+        assert perf_matrix.Jpeg2000.meta(path, "window")["need_bytes"] == sum(tile_bytes[t] for t in touched)
+    # A box after the codestream is not the last tile-part's, whose Psot is 0.
+    trailing = tmp_path / "trailing.jp2"
+    trailing.write_bytes(signature + ftyp + struct.pack(">I4s", 8 + len(cs), b"jp2c") + cs + struct.pack(">I4s", 40, b"xml ") + bytes(32))
+    assert perf_matrix.Jpeg2000.tiles(trailing)[1] == tile_bytes
+    (tmp_path / "none.jp2").write_bytes(signature + ftyp)
+    with pytest.raises(ValueError, match="no codestream"):
+        perf_matrix.Jpeg2000.tiles(tmp_path / "none.jp2")
+
+
+def test_jpeg2000_fixtures_parse_as_gdal_writes_them(tmp_path):
+    """A file GDAL's JP2OpenJPEG driver writes has the grid it was asked for, and its tile-parts fill its codestream."""
+    np = pytest.importorskip("numpy")
+    gdal = pytest.importorskip("osgeo.gdal")
+    gdal.UseExceptions()
+    if gdal.GetDriverByName("JP2OpenJPEG") is None:
+        pytest.skip("GDAL without its JP2OpenJPEG driver")
+    path = tmp_path / "small.jp2"
+    src = _mem(np, gdal, (np.arange(1024 * 1024) % 251).astype("uint8").reshape(1024, 1024))
+    gdal.Translate(str(path), src, format="JP2OpenJPEG", creationOptions=perf_matrix.Jpeg2000.options(512, True))
+    grid, parts = perf_matrix.Jpeg2000.tiles(path)
+    assert grid[:2] == (1024, 1024) and grid[4:6] == (512, 512) and sorted(parts) == [0, 1, 2, 3]
+    assert perf_matrix.Jpeg2000.meta(path, "full")["need_bytes"] == sum(parts.values()) > path.stat().st_size * 0.9
+    assert all(set(perf_matrix.Jpeg2000.axes(name)) == {"codec", "dtype", "layout"} for name in perf_matrix.Jpeg2000.FIXTURES)
