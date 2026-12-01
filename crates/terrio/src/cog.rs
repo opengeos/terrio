@@ -877,6 +877,7 @@ impl LazyRaster {
         if let Location::Local(p) = &loc
             && t.tags.apply_sidecar_crs(p)
         {
+            t.levels[0].has_color_table = !t.tags.color_table.is_empty();
             t.files.push(format!("{path}.aux.xml"));
         }
         t.tags.warn_unreadable(path);
@@ -1059,13 +1060,32 @@ impl LazyRaster {
         }
     }
 
-    /// The color table of the first band (see [`RasterDataset::color_table`]); empty for
-    /// GeoTIFFs, whose color map `terrio.rio` reads from the file's tags.
+    /// The color table of the first band (see [`RasterDataset::color_table`]): the same entries
+    /// as [`LazyRaster::header`]'s `color_table`.
     pub fn color_table(&self) -> &[[u8; 4]] {
         match &self.inner {
             Inner::Memory(ds) | Inner::Source(ds, _) => &ds.color_table,
-            Inner::Tiff(_) => &[],
+            Inner::Tiff(t) => &t.tags.color_table,
         }
+    }
+
+    /// Category names of a one-based band, indexed from 0 (see
+    /// [`RasterDataset::band_categories`]).
+    pub fn band_categories(&self, band: usize) -> &[String] {
+        let count = if self.is_complex() { self.band_count() / 2 } else { self.band_count() };
+        if band == 0 || band > count {
+            return &[];
+        }
+        self.band_metadata().get(band - 1).map_or(&[], |b| b.categories.as_slice())
+    }
+
+    /// The raster attribute table of a one-based band (see [`RasterDataset::band_rat`]).
+    pub fn band_rat(&self, band: usize) -> Option<&crate::RasterAttributeTable> {
+        let count = if self.is_complex() { self.band_count() / 2 } else { self.band_count() };
+        if band == 0 || band > count {
+            return None;
+        }
+        self.band_metadata().get(band - 1)?.rat.as_ref()
     }
 
     /// The RPCs of a GeoTIFF, as GDAL reads them: its `RPCCoefficientTag`, else (for a local

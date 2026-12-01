@@ -59,6 +59,12 @@ fn option<'a>(options: &'a [(String, String)], key: &str) -> Option<&'a str> {
 /// Encodes a raster as a lossless or lossy WebP file, as GDAL's `WEBPDataset::CreateCopy` checks and
 /// imports it (see the module documentation for the options).
 pub(crate) fn encode(r: &Raster, options: &[(String, String)]) -> Result<Vec<u8>> {
+    encode_with_bands(r, options).map(|(bytes, _)| bytes)
+}
+
+/// Encodes a raster as WebP and returns the encoded bytes alongside the actual number of bands
+/// written (3 when a fourth alpha band is opaque everywhere and omitted, matching libwebp).
+fn encode_with_bands(r: &Raster, options: &[(String, String)]) -> Result<(Vec<u8>, usize)> {
     if !matches!(r.bands, 3 | 4) {
         return Err(Error::Unsupported(format!("WEBP driver doesn't support {} bands. Must be 3 (RGB) or 4 (RGBA) bands.", r.bands)));
     }
@@ -109,27 +115,36 @@ pub(crate) fn encode(r: &Raster, options: &[(String, String)]) -> Result<Vec<u8>
             px[3] = alpha.map_or(255, |a| a[i]);
         }
     }
+    let written_bands = if alpha.is_some() { 4 } else { 3 };
     if !lossless {
         // Preserve the historical acceptance of NaN QUALITY with the default quality.
-        return encode_lossy(pixels, r.cols, r.rows, if quality.is_nan() { 75.0 } else { quality as f32 });
+        let bytes = encode_lossy(pixels, r.cols, r.rows, if quality.is_nan() { 75.0 } else { quality as f32 })?;
+        return Ok((bytes, written_bands));
     }
     let color = if channels == 4 { image_webp::ColorType::Rgba8 } else { image_webp::ColorType::Rgb8 };
     let mut out = Vec::new();
     image_webp::WebPEncoder::new(&mut out)
         .encode(&pixels, r.cols as u32, r.rows as u32, color)
         .map_err(|e| Error::InvalidData(format!("WebP: {e}")))?;
-    Ok(out)
+    Ok((out, written_bands))
 }
 
 /// Writes a WebP file, its world file and its CRS sidecar (with the nodata value, which
 /// GDAL keeps in its `.aux.xml` too).
-pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, options: &[(String, String)]) -> Result<()> {
-    let bytes = encode(r, options)?;
+pub(crate) fn write(
+    r: &Raster,
+    nodata: Option<f64>,
+    path: &Path,
+    options: &[(String, String)],
+    band_metadata: &[BandMetadata],
+) -> Result<()> {
+    let (bytes, written_bands) = encode_with_bands(r, options)?;
     let georeferenced = common::georeferenced(options);
     common::write_replacing(path, bytes)?;
     super::png::remove_stale_world_file(r, path, georeferenced)?;
     super::png::write_world_file(r, path, georeferenced)?;
-    common::write_pam_with(path, Some(&r.crs), nodata, r.bands)
+    let band_metadata = &band_metadata[..band_metadata.len().min(written_bands)];
+    common::write_pam_with_bands(path, Some(&r.crs), nodata, written_bands, band_metadata, &[])
 }
 
 /// Encodes opaque RGB with VP8 and keeps any transparency in a separate ALPH chunk.
@@ -411,7 +426,7 @@ mod tests {
         v[3 * n..].iter_mut().enumerate().for_each(|(i, a)| *a = if i % 2 == 0 { 255 } else { 77 });
         let gt = [500000.0, 10.0, 0.0, 4100000.0, 0.0, -10.0];
         let r = common::make_raster(5, 3, 4, RasterData::U8(v.clone()), gt, Default::default(), None).unwrap();
-        write(&r, None, &p, &[]).unwrap();
+        write(&r, None, &p, &[], &[]).unwrap();
         let ds = read(&p).unwrap();
         assert_eq!((ds.raster.cols, ds.raster.rows, ds.raster.bands), (5, 3, 4));
         let RasterData::U8(got) = &ds.raster.data else { panic!("Byte bands") };
@@ -448,5 +463,52 @@ mod tests {
         assert_eq!(back.driver, RasterDriver::WEBP);
         let RasterData::U8(got) = &back.raster.data else { panic!("Byte bands") };
         assert_eq!(got, &v);
+    }
+
+    #[test]
+    fn pam_metadata_is_limited_to_encoded_bands() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = 4 * 4;
+        // Opaque 4-band RGBA is encoded as 3-band RGB: band 4 metadata must not be written to PAM.
+        let mut opaque = vec![100u8; 4 * n];
+        opaque[3 * n..].fill(255);
+        let r_opaque = common::make_raster(4, 4, 4, RasterData::U8(opaque), common::NO_GEOTRANSFORM, Default::default(), None).unwrap();
+        let only_b4_meta = vec![
+            BandMetadata::default(),
+            BandMetadata::default(),
+            BandMetadata::default(),
+            BandMetadata { categories: vec!["alpha_cat".into()], ..Default::default() },
+        ];
+        let p_opaque = dir.path().join("opaque.webp");
+        write(&r_opaque, None, &p_opaque, &[], &only_b4_meta).unwrap();
+        assert!(!dir.path().join("opaque.webp.aux.xml").exists());
+        let ds = crate::open_raster(p_opaque.to_str().unwrap()).unwrap();
+        assert_eq!(ds.raster.bands, 3);
+
+        // With band 1 and band 4 metadata, opaque 4-band keeps only band 1 in PAM.
+        let b1_and_b4_meta = vec![
+            BandMetadata { categories: vec!["red_cat".into()], ..Default::default() },
+            BandMetadata::default(),
+            BandMetadata::default(),
+            BandMetadata { categories: vec!["alpha_cat".into()], ..Default::default() },
+        ];
+        let p_opaque2 = dir.path().join("opaque_b1.webp");
+        write(&r_opaque, None, &p_opaque2, &[], &b1_and_b4_meta).unwrap();
+        let aux = std::fs::read_to_string(dir.path().join("opaque_b1.webp.aux.xml")).unwrap();
+        assert!(aux.contains("band=\"1\""), "{aux}");
+        assert!(!aux.contains("band=\"4\""), "{aux}");
+        assert!(!aux.contains("alpha_cat"), "{aux}");
+
+        // Transparent 4-band RGBA writes all 4 bands and keeps band 4 metadata in PAM.
+        let mut trans = vec![100u8; 4 * n];
+        trans[3 * n..].fill(255);
+        trans[3 * n] = 128;
+        let r_trans = common::make_raster(4, 4, 4, RasterData::U8(trans), common::NO_GEOTRANSFORM, Default::default(), None).unwrap();
+        let p_trans = dir.path().join("trans.webp");
+        write(&r_trans, None, &p_trans, &[], &b1_and_b4_meta).unwrap();
+        let ds_trans = crate::open_raster(p_trans.to_str().unwrap()).unwrap();
+        assert_eq!(ds_trans.raster.bands, 4);
+        assert_eq!(ds_trans.band_categories(1), ["red_cat"]);
+        assert_eq!(ds_trans.band_categories(4), ["alpha_cat"]);
     }
 }
