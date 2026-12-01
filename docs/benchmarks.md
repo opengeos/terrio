@@ -692,7 +692,7 @@ limit is one link shared by every connection of a read, as a network link is: a 
 more connections divides the same bandwidth rather than gaining a budget per connection.
 Response bodies queue on the link in 64 KiB pieces after `--latency-ms`; headers are not counted.
 A run without an HTTP source records no limit. The Python server itself reaches about 95% of a
-1 Gbit/s limit and 75–80% of a 4 Gbit/s one on a desktop, with one connection as with four.
+1 Gbit/s limit and 75–81% of a 4 Gbit/s one on a desktop, with one connection or four.
 The results' first line records the limit, the report prints it with the machine, and it warns
 when combined files mix limits.
 
