@@ -718,7 +718,7 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                    "geojsonseq", "csv", "geotiff-write", "zarr-write",
                                                    "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "vector-ops",
-                                                   "geotiff-real", "geoparquet-real", "geopackage-tiles"]
+                                                   "geotiff-real", "geoparquet-real", "geopackage-tiles", "netcdf", "hdf5"]
     assert perf_matrix.touched(["crates/terrio/src/stream/sqlite.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                                          "geojsonseq", "csv", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/stream/mod.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
@@ -728,7 +728,12 @@ def test_changed_files_choose_the_formats_to_measure():
     assert "geojson" in perf_matrix.touched(["crates/terrio/src/dataset.rs"])
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geojson_lists.rs"]) == ["geojson", "geojsonseq"]
     assert perf_matrix.touched(["crates/terrio/src/ops/sql/select.rs"]) == ["geopackage"]
-    assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "zarr-write", "geotiff-real", "geopackage-tiles"]
+    assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "zarr-write", "geotiff-real", "geopackage-tiles",
+                                                         "netcdf", "hdf5"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/netcdf.rs"]) == ["netcdf"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/hdf5.rs"]) == ["netcdf", "hdf5"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/hdfeos.rs"]) == ["hdf5"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/cf.rs"]) == ["netcdf"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/gpkg.rs"]) == ["geopackage-tiles"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/webp.rs"]) == ["geotiff", "geotiff-real", "geopackage-tiles"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/gtiff_write.rs"]) == ["geotiff-write", "zarr-write"]
@@ -2344,3 +2349,60 @@ def test_vector_ops_features_match_gdal_by_id():
     assert compare(rows, against=gdal)["beyond_tol"] == 0
     assert perf_matrix.compare_by_id(_Layer(rows, wkt), gdal, 0.0)["mismatch"] == "no id field"
     assert perf_matrix.compare_by_id(_Layer(rows, None, field="id"), gdal, 0.0)["mismatch"] == "crs"
+
+
+def test_netcdf_fixtures_read_north_up_and_windows_need_the_chunks_of_the_south_up_rows(tmp_path):
+    """A window's chunks are found in the file's south-up rows; contiguous storage needs the values read."""
+    np = pytest.importorskip("numpy")
+    gdal = pytest.importorskip("osgeo.gdal")
+    gdal.UseExceptions()
+    if gdal.GetDriverByName("netCDF") is None:
+        pytest.skip("GDAL without its netCDF driver")
+    # North half zeros, south half noise: the chunks of either half differ in size.
+    data = np.zeros((3, 1024, 1024), "float32")
+    data[:, 512:] = np.random.default_rng(0).standard_normal((3, 512, 1024), dtype="float32")
+    chunked, contiguous = tmp_path / "chunked.nc", tmp_path / "contiguous.nc"
+    perf_matrix.NetCdf.write(chunked, "NC4", data, (1, 256, 256), "DEFLATE")
+    perf_matrix.NetCdf.write(contiguous, "NC", data, None, "NONE")
+    ds = gdal.Open(perf_matrix.NetCdf.subdataset(str(chunked)))
+    assert ds.GetGeoTransform() == (500000, 10, 0, 5000000, 0, -10)
+    assert np.array_equal(ds.ReadAsArray(), data)
+    b = gdal.OpenEx(str(chunked), gdal.OF_MULTIDIM_RASTER).GetRootGroup().OpenMDArray("b")
+
+    def chunk_bytes(steps, rows, cols):
+        return sum(b.GetRawBlockInfo([t, r, c]).GetSize() for t in steps for r in rows for c in cols)
+
+    # The window (100, 37, 512 x 512) covers raster rows 37-548, the file's rows 475-986: chunk rows 1-3.
+    assert windows(1024, 1) == [(100, 37, 512, 512)]
+    need = perf_matrix.NetCdf.meta(chunked, "window")["need_bytes"]
+    assert need == chunk_bytes(range(3), range(1, 4), range(3)) != chunk_bytes(range(3), range(3), range(3))
+    assert perf_matrix.NetCdf.meta(chunked, "band")["need_bytes"] == chunk_bytes([1], range(4), range(4))
+    assert perf_matrix.NetCdf.meta(chunked, "full")["need_bytes"] == chunk_bytes(range(3), range(4), range(4))
+    assert perf_matrix.NetCdf.meta(contiguous, "window")["need_bytes"] == 3 * 512 * 512 * 4
+    assert perf_matrix.NetCdf.meta(contiguous, "band")["need_bytes"] == 1024 * 1024 * 4
+    assert perf_matrix.NetCdf.meta(contiguous, "overview") is None  # netCDF has no overviews
+    assert all(set(perf_matrix.NetCdf.axes(name)) == {"codec", "dtype", "layout"} for name in perf_matrix.NetCdf.FIXTURES)
+    assert perf_matrix.NetCdf.axes("nc4_f32_deflate_c512")["codec"] == "NC4/deflate+shuffle"
+    assert perf_matrix.Hdf5.axes("nc4_f32_deflate_c512")["codec"] == "deflate+shuffle"
+
+
+def test_hdf5_fixtures_are_netcdf_4_files_read_as_stored(tmp_path):
+    """A netCDF-4 file named `.h5` opens with GDAL's HDF5 driver, south-up, and a window needs the chunks of its rows unflipped."""
+    np = pytest.importorskip("numpy")
+    gdal = pytest.importorskip("osgeo.gdal")
+    gdal.UseExceptions()
+    if gdal.GetDriverByName("netCDF") is None or gdal.GetDriverByName("HDF5") is None:
+        pytest.skip("GDAL without its netCDF or HDF5 driver")
+    data = np.zeros((3, 1024, 1024), "float32")
+    data[:, 512:] = np.random.default_rng(0).standard_normal((3, 512, 1024), dtype="float32")
+    path = tmp_path / "chunked.h5"
+    perf_matrix.Hdf5.write(path, "NC4", data, (1, 256, 256), "DEFLATE")
+    ds = gdal.Open(perf_matrix.Hdf5.subdataset(str(path)))
+    assert ds.GetDriver().ShortName == "HDF5Image"
+    assert np.array_equal(ds.ReadAsArray(), data[:, ::-1])
+    b = gdal.OpenEx(str(path), gdal.OF_MULTIDIM_RASTER).GetRootGroup().OpenMDArray("b")
+
+    def chunk_bytes(rows):
+        return sum(b.GetRawBlockInfo([t, r, c]).GetSize() for t in range(3) for r in rows for c in range(3))
+
+    assert perf_matrix.Hdf5.meta(path, "window")["need_bytes"] == chunk_bytes(range(3)) != chunk_bytes(range(1, 4))
