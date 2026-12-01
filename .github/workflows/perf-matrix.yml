@@ -93,7 +93,7 @@ jobs:
           case "${words[0]:-}" in
             geotiff|zarr|geoparquet|flatgeobuf|geopackage|shapefile|geojson|geojsonseq|csv|geopackage-tiles|geotiff-write|zarr-write|geoparquet-write|flatgeobuf-write|geopackage-write|warp|terrain|rasterize|zonal|vectorize|vector-ops|geotiff-real|geoparquet-real) formats=${words[0]}; rest=("${words[@]:1}") ;;
             counts) formats=counts; rest=("${words[@]:1}")
-              [[ "${rest[*]}" =~ ^(--timeout\ [0-9]+(\.[0-9]+)?)?$ ]] || { echo "/perf-matrix counts takes only --timeout SECONDS"; exit 1; } ;;
+              [[ "${rest[*]}" =~ ^(--timeout\ ([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*))?$ ]] || { echo "/perf-matrix counts takes only --timeout SECONDS"; exit 1; } ;;
             "" ) formats="geotiff zarr geoparquet flatgeobuf geopackage shapefile geojson geojsonseq csv geopackage-tiles geotiff-write zarr-write warp terrain rasterize zonal vectorize"; rest=(--quick) ;;
             # Options alone go to the read formats, whose options they are; a write format or an
             # operation is named.

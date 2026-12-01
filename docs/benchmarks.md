@@ -719,8 +719,8 @@ rounds are left out, as they vary with how those concurrent requests overlap in 
 reads, whose `rchar` also counts other files (procfs) and varied by up to 8 KiB between runs, and
 the threaded reads, whose bytes and requests vary with which reading thread fetches a shared block
 first. It needs the cases' fixtures (`fixtures --format` of each format) and, for each case's
-needed bytes, GDAL's Python bindings and PyArrow, but makes no GDAL reads. On a pull request, a
-maintainer's `/perf-matrix counts` runs it against the base branch's build and posts the table
+needed bytes, GDAL's Python bindings and PyArrow: it times no GDAL reads, but the needed bytes
+open each fixture with GDAL, untimed. On a pull request, a maintainer's `/perf-matrix counts` runs it against the base branch's build and posts the table
 (not part of the no-argument run); as the workflow runs the base branch's harness, the command
 works once this harness is on the base branch.
 
