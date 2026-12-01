@@ -666,7 +666,7 @@ python scripts/perf_matrix.py run --format geotiff-real --quick
 # `run` prints its results file path; report summarizes one again:
 python scripts/perf_matrix.py report "$HOME/.cache/terrio-bench/matrix/geotiff/results-20261124-120000.jsonl"
 # I/O counts of the COUNT_CASES HTTP reads, terrio alone, against another build:
-python scripts/perf_matrix.py counts --out /tmp/counts-1 --base /tmp/terrio-main
+python scripts/perf_matrix.py counts --out "$HOME/.cache/terrio-bench/counts-1" --base "$HOME/.cache/terrio-bench/terrio-main"
 # Run the matrix's regression tests:
 python -m pytest -q scripts/tests/test_perf_matrix.py
 ```

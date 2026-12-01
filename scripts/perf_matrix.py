@@ -5014,7 +5014,12 @@ def counts(args: argparse.Namespace) -> list[dict]:
                 # bytes and requests stay exact; only their rounds vary.
                 threads=1, latency_ms=20, samples=1, quick=True, timeout=args.timeout, out=out, base=args.base,
                 allow_battery=True, tools=["terrio"]))
-        rows += [json.loads(line) for line in out.read_text().splitlines()[1:]]
+        new = [json.loads(line) for line in out.read_text().splitlines()[1:]]
+        # A read the fixture does not have (`meta` None) writes no row: list it as not compared
+        ran = {r["access"] for r in new}
+        new += [{"format": fmt, "fixture": fixture, "access": a, "source": "http", "meta_error": "not run: no such read of the fixture"}
+                for a in access if a not in ran]
+        rows += new
     return rows
 
 

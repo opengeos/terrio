@@ -842,6 +842,19 @@ def test_counts_exits_1_when_no_case_was_compared(tmp_path, monkeypatch):
     assert exc.value.code == 1
 
 
+def test_counts_lists_a_case_that_wrote_no_row_as_not_compared(tmp_path, monkeypatch):
+    # `run` writes no row for a read the fixture lacks (an overview of a file without levels)
+    monkeypatch.setattr(perf_matrix, "COUNT_CASES", [("geotiff", "u8_none", ["window", "overview"])])
+
+    def fake_run(a):
+        a.out.write_text(json.dumps({"machine": {}}) + "\n" + json.dumps(summarize({**_row(terrio=[_sample(2)]), "source": "http"})) + "\n")
+
+    monkeypatch.setattr(perf_matrix, "run", fake_run)
+    rows = perf_matrix.counts(SimpleNamespace(out=tmp_path, dir=tmp_path, timeout=60, base=None))
+    assert [(r["access"], "meta_error" in r) for r in rows] == [("window", False), ("overview", True)]
+    assert "geotiff u8_none overview http: meta not run" in perf_matrix.counts_report(rows)
+
+
 def test_operations_refuse_an_http_source(tmp_path, monkeypatch):
     """Operations run from a local path only, so `--source http` is refused before any work."""
     monkeypatch.setattr(sys, "argv", ["perf_matrix.py", "run", "--format", "warp", "--dir", str(tmp_path), "--source", "http"])
