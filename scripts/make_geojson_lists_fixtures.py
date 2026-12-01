@@ -14,6 +14,10 @@ terrio does not. `cases.topojson` has the same features as point geometries of a
 GeometryCollection in WGS 84, which GDAL's TopoJSON reader types and reads with its GeoJSON
 reader's code: the same fields and values, after an `id` field that is null here.
 
+`int64_ends.topojson` is TopoJSON alone: integers at the ends of the 64-bit range, scalars and in
+lists, which GDAL's TopoJSON reader reads as integers where its GeoJSON reader takes
+`-9223372036854775808` for a clamped real. `int64_ends_expected.json` holds GDAL's reading of it.
+
 `expected.json` holds, for each property, the OGR type and subtype GDAL gives it, and its value in
 each feature as GDAL reads it (`GetField`): a list, a scalar, the JSON text of a JSON field, or
 null for a null or unset field. Needs GDAL's Python bindings (3.13).
@@ -64,7 +68,8 @@ CASES = {
     "boolean_then_list": [True, [1]],
     "boolean_then_booleans": [True, [False]],
     "reals_then_booleans": [[1.5], [True]],
-    # Scalars around which no list forms: dates and times with strings make strings.
+    # Scalars around which no list forms: dates and times with strings make strings; a date with a
+    # time makes JSON.
     "date_then_string": ["2020-01-01", "x"],
     "string_then_datetime": ["x", "2020-01-31T10:20:30"],
     "time_then_string": ["10:20:30", "x"],
@@ -72,11 +77,24 @@ CASES = {
 }
 
 
-def features():
-    n = max(len(v) for v in CASES.values())
+INT64_MIN, INT64_MAX = -(2**63), 2**63 - 1
+
+# TopoJSON cases at the ends of the 64-bit range (`int64_ends.topojson`).
+INT64_ENDS = {
+    "max": [INT64_MAX, 1],
+    "min": [INT64_MIN, 1],
+    "ends": [[INT64_MAX, INT64_MIN], [1]],
+    "min_then_list": [INT64_MIN, [1]],
+    "list_then_max": [[1], INT64_MAX],
+    "min_then_real": [[INT64_MIN], 1.5],
+}
+
+
+def features(cases=CASES):
+    n = max(len(v) for v in cases.values())
     out = []
     for i in range(n):
-        props = {k: v[i] for k, v in CASES.items() if i < len(v)}
+        props = {k: v[i] for k, v in cases.items() if i < len(v)}
         out.append({"type": "Feature", "properties": props, "geometry": {"type": "Point", "coordinates": [i, i]}})
     return out
 
@@ -131,17 +149,25 @@ def main() -> None:
     collection = read(OUT / "cases.geojson")
     sequence = read(OUT / "cases.geojsonl")
     assert {k: v["type"] for k, v in collection.items()} == {k: v["type"] for k, v in sequence.items()}
+    topo = read(write_topojson(OUT / "cases.topojson", feats))
+    assert topo.pop("id") == {"type": "String", "subtype": "None", "values": [None] * len(feats)}
+    assert topo == collection
+    expected = {"gdal_version": gdal.__version__, "fields": collection}
+    (OUT / "expected.json").write_text(json.dumps(expected, indent=1) + "\n")
+    ends = read(write_topojson(OUT / "int64_ends.topojson", features(INT64_ENDS)))
+    expected = {"gdal_version": gdal.__version__, "fields": ends}
+    (OUT / "int64_ends_expected.json").write_text(json.dumps(expected, indent=1) + "\n")
+
+
+def write_topojson(path: Path, feats) -> Path:
+    """Writes features as point geometries of a TopoJSON GeometryCollection named `cases`."""
     geometries = [{"type": "Point", "coordinates": f["geometry"]["coordinates"], "properties": f["properties"]} for f in feats]
     # A `crs` member: without one, GDAL gives TopoJSON layers no CRS where terrio assumes WGS 84.
     crs = {"type": "name", "properties": {"name": "urn:ogc:def:crs:OGC:1.3:CRS84"}}
     objects = {"cases": {"type": "GeometryCollection", "geometries": geometries}}
     topology = {"type": "Topology", "crs": crs, "arcs": [], "objects": objects}
-    (OUT / "cases.topojson").write_text(json.dumps(topology, indent=None, separators=(",", ":")) + "\n")
-    topo = read(OUT / "cases.topojson")
-    assert topo.pop("id") == {"type": "String", "subtype": "None", "values": [None] * len(feats)}
-    assert topo == collection
-    expected = {"gdal_version": gdal.__version__, "fields": collection}
-    (OUT / "expected.json").write_text(json.dumps(expected, indent=1) + "\n")
+    path.write_text(json.dumps(topology, indent=None, separators=(",", ":")) + "\n")
+    return path
 
 
 if __name__ == "__main__":

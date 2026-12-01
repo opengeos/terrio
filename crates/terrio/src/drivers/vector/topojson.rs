@@ -1,7 +1,8 @@
 // Written to match the behavior of:
-//   GDAL v3.13.3:
+//   GDAL v3.13.3 (the source read):
 //     ogr/ogrsf_frmts/geojson/ogrtopojsonreader.cpp
 //     ogr/ogrsf_frmts/geojson/ogrgeojsonreader.cpp (field typing, through the GeoJSON reader's)
+//   Field types and values are validated against GDAL 3.13.2 (tests/data/geojson_lists).
 // No code is translated from these sources.
 
 //! TopoJSON, read as GDAL reads it and written without shared arcs.
