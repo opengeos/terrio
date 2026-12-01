@@ -721,8 +721,9 @@ the threaded reads, whose bytes and requests vary with which reading thread fetc
 first. It needs the cases' fixtures (`fixtures --format` of each format) and, for each case's
 needed bytes, GDAL's Python bindings and PyArrow: it times no GDAL reads, but the needed bytes
 open each fixture with GDAL, untimed. On a pull request, a maintainer's `/perf-matrix counts`
-runs it against the base branch's build and posts the table (not part of the no-argument run); as the workflow runs the base branch's harness, the command
-works once this harness is on the base branch.
+runs it against the base branch's build and posts the table (not part of the no-argument run);
+as the workflow runs the base branch's harness, the command works once this harness is on the
+base branch.
 
 On a pull request, a maintainer's comment `/perf-matrix` runs the matrix on a GitHub runner
 (`.github/workflows/perf-matrix.yml`): the pull request's terrio, its base branch's and GDAL
