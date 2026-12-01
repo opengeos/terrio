@@ -192,7 +192,8 @@ archive's own opens (`tiles::open_dataset`, `TileArchive::into_dataset`), the op
 it reads any source), the catalog opens and the GDAL backend.
 The sources a VRT or a catalog opens are rasters opened too: each is checked when it is opened, a
 VRT's when a read first needs it. Readers that read a header first refuse a raster before decoding
-any of its pixels; the Imagine reader reads its whole file, without decoding it, before its header.
+any of its pixels, including the ERDAS Imagine (`.img`) reader, which reads only its node tree and
+metadata headers at open.
 Esri ASCII and GRASS ASCII grids, PCRaster, DTED and Esri binary grids preflight their headers
 before allocating or parsing pixels. ASCII allocation bounds also apply when both
 options are unset. The fallback Esri reader uses Float64 samples; the GRASS reader
@@ -516,6 +517,18 @@ complex packing (so bands whose nodata value occurs in the data are refused unle
 stores it as data is asked for), PNG and JPEG 2000 packing, Mercator, polar stereographic, Lambert
 azimuthal equal area and one-parallel Lambert conformal grids, `PDS_TEMPLATE_ASSEMBLED_VALUES`, and
 several fields in one message (`WRITE_SUBGRIDS`).
+
+ERDAS Imagine (`.img`, HFA) rasters are read lazily in place, tile by tile, from local files and
+in-memory buffers (including WebAssembly): opening reads only the HFA node tree, layer headers,
+georeferencing (`Eprj_MapInfo` and affine `XForm0` polynomials), CRS (`ProjectionX` ESRI PE string),
+and PAM `.aux.xml` sidecars without loading pixel data. A window read decodes only the blocks it
+touches, supporting uncompressed and run-length compressed blocks, tiled and single-block layouts,
+external `.ige` spill files (including >2 GiB rasters and their per-layer valid-block bitmaps),
+per-band nodata, and all HFA pixel types: 1-, 2- and 4-bit unsigned (`NBITS`), Byte, Int8, UInt16,
+Int16, UInt32, Int32, Float32, Float64, CFloat32 and CFloat64. Reduced-resolution overviews are
+exposed in GDAL's order from internal `Eimg_Layer_SubSample` layers (`RRDNamesList` or direct
+children), external `.rrd` and HFA `.aux` sidecars (including renamed `.img`/`.rrd` pairs), or,
+when no HFA overviews are present, external GeoTIFF `.ovr` sidecars.
 
 Raw-layout rasters (SRTM HGT tiles, EHdr, ENVI, SAGA, ERS, Idrisi and Surfer 6 binary grids) are
 read in place, as GDAL's raw drivers read them: opening reads the header (for SRTM tiles, only the

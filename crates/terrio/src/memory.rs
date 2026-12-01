@@ -8,7 +8,7 @@
 //! where needed to keep a standalone document or an explicit archive; other native writes use
 //! temporary files. WebAssembly uses in-memory codecs for the formats that have one:
 //!
-//! - reading: GeoTIFF, Esri ASCII grid, JPEG 2000 (JP2 and J2K), GeoPackage (vector layers and rasters), PMTiles and
+//! - reading: GeoTIFF, ERDAS Imagine (`.img`), Esri ASCII grid, JPEG 2000 (JP2 and J2K), GeoPackage (vector layers and rasters), PMTiles and
 //!   MBTiles (raster and vector tiles), MVT tiles, GeoJSON, TopoJSON,
 //!   FlatGeobuf, CSV, XLSX, GeoParquet, KML, KMZ, GML, GPX, DWG, DXF, OSM PBF and XML, and zip archives of these,
 //!   and Shapefile and MapInfo (MIF/MID and TAB) in zip archives (or their `.shp` or `.mif` alone);
@@ -359,8 +359,8 @@ pub fn open_raster_bytes(bytes: Vec<u8>, name: &str) -> Result<RasterDataset> {
     }
 }
 
-/// Opens a raster from its bytes for reading by window. GeoTIFFs are decoded one window at a time;
-/// other formats are decoded whole.
+/// Opens a raster from its bytes for reading by window. GeoTIFF, ERDAS Imagine (`.img`), JPEG 2000,
+/// GRIB and tile archives are decoded on demand; other formats are decoded whole.
 pub fn open_raster_lazy_bytes(bytes: Vec<u8>, name: &str) -> Result<LazyRaster> {
     let r = open_raster_lazy_bytes_unchecked(bytes, name)?;
     // What it declares (see `crate::declared`), from its header when it is read by window.
@@ -391,6 +391,10 @@ fn open_raster_lazy_bytes_unchecked(bytes: Vec<u8>, name: &str) -> Result<LazyRa
         // Found by its content whatever its name: read only if the GRIB driver is allowed.
         crate::drivers::check_recognised(RasterDriver::GRIB, name)?;
         return crate::drivers::grib::open_lazy_bytes(bytes);
+    }
+    if crate::drivers::hfa::is_hfa_bytes(&bytes) {
+        crate::drivers::check_recognised(RasterDriver::HFA, name)?;
+        return crate::drivers::hfa::open_lazy_bytes(bytes);
     }
     if codec::is_tiff(&bytes) {
         if let Some(r) = LazyRaster::from_tiff_bytes(bytes)? {
@@ -788,6 +792,11 @@ pub(crate) mod codec {
                 return crate::drivers::netcdf::read_bytes(&bytes, name, None).map(Dataset::Raster);
             }
             return crate::drivers::hdf5::read_bytes(bytes, name, None).map(Dataset::Raster);
+        }
+        if crate::drivers::hfa::is_hfa_bytes(&bytes) {
+            crate::drivers::check_recognised(RasterDriver::HFA, name)?;
+            let mut r = crate::drivers::hfa::open_lazy_bytes(bytes)?;
+            return r.read().map(Dataset::Raster);
         }
         if is_tiff(&bytes) {
             let mut r = LazyRaster::from_tiff_bytes(bytes)?.ok_or_else(|| Error::InvalidData(format!("'{name}' is not a valid TIFF")))?;

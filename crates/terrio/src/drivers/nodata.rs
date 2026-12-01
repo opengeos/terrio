@@ -104,24 +104,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 /// The CRS of the ESRI PE string GDAL stores in an Imagine file (`ProjectionX` node), which
 /// describes the CRS more completely than the projection parameters wbraster reads.
 pub(crate) fn hfa_pe_string(path: &Path) -> Option<wbraster::CrsInfo> {
-    let b = std::fs::read(path).ok()?;
-    let start = ["PROJCS[", "GEOGCS["].iter().filter_map(|k| b.windows(k.len()).position(|w| w == k.as_bytes())).min()?;
-    let mut depth = 0i32;
-    for (i, c) in b[start..].iter().enumerate() {
-        match c {
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    let wkt = std::str::from_utf8(&b[start..start + i + 1]).ok()?;
-                    return common::crs_from_text(wkt);
-                }
-            }
-            0 => return None,
-            _ => {}
-        }
-    }
-    None
+    super::hfa::read_pe_string_from_path(path)
 }
 
 /// Whether an Idrisi raster declares nodata (`flag def'n` of missing data or background), and
