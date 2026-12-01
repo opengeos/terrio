@@ -279,8 +279,12 @@ def main():
             try:
                 detail = operation()
                 results.append({"operation": "Incremental NetCDF-4", "name": name, "status": "identical", "detail": detail})
-            except Exception as error:
+            except (AssertionError, RuntimeError) as error:
+                # Failed comparisons and CLI exit errors are divergences.
                 results.append({"operation": "Incremental NetCDF-4", "name": name, "status": "differs", "detail": str(error)})
+            except Exception as error:  # noqa: BLE001 - harness faults are reported, not compared
+                results.append({"operation": "Incremental NetCDF-4", "name": name, "status": "error",
+                                "detail": f"{type(error).__name__}: {error}"})
     print(json.dumps(results, indent=2) if args.json else "\n".join(f"{r['status']}: {r['name']}: {r['detail']}" for r in results))
     return int(any(result["status"] != "identical" for result in results))
 

@@ -1552,11 +1552,16 @@ def suite_incremental_netcdf(ctx):
     except json.JSONDecodeError:
         suite.error = tail(err or out)
         return suite
+    # Harness faults are suite errors, not format divergences.
+    faults = [result for result in results if result["status"] == "error"]
     for result in results:
-        suite.cases.append(Case(result["operation"], result["name"],
-                                IDENTICAL if result["status"] == "identical" else DIFFERS,
-                                result.get("detail", "")))
-    if code and not any(result["status"] != "identical" for result in results):
+        if result["status"] != "error":
+            suite.cases.append(Case(result["operation"], result["name"],
+                                    IDENTICAL if result["status"] == "identical" else DIFFERS,
+                                    result.get("detail", "")))
+    if faults:
+        suite.error = "; ".join(f"{result['name']}: {result['detail']}" for result in faults)
+    elif code and not any(result["status"] != "identical" for result in results):
         suite.error = tail(err or out)
     return suite
 

@@ -281,6 +281,14 @@ pub fn append(args: AppendArgs) -> Result<()> {
         let buffers = batches
             .into_iter()
             .map(|b| {
+                // Keep data files beside the batch list: an agent-supplied list must not
+                // read arbitrary files through absolute paths or `..` components.
+                if !b.data.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+                    return Err(invalid(format!(
+                        "batch data path '{}' must be relative to the batch file without '..' components",
+                        b.data.display()
+                    )));
+                }
                 Ok((
                     b.array,
                     multidim::Buffer {

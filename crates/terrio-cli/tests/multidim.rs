@@ -212,6 +212,29 @@ fn incremental_schema_windows_and_shared_append_are_exposed_by_cli_and_mcp() {
         .unwrap(),
     )
     .unwrap();
+    // Data paths stay beside the batch list: absolute and parent-relative paths are refused
+    // before the file is opened for update.
+    let before = std::fs::read(&path).unwrap();
+    let escaped = dir.path().join("escaped.json");
+    for data in [dir.path().join("time.bin").to_str().unwrap().to_owned(), "../time.bin".to_owned(), "sub/../time.bin".to_owned()] {
+        std::fs::write(
+            &escaped,
+            serde_json::to_vec(&json!([
+                {"array":"time","data_type":"Int64","shape":[1],"data":data},
+                {"array":"mask","data_type":"Byte","shape":[1,2],"data":"mask.bin"}
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let output = run(&["mdappend", path.to_str().unwrap(), "--dimension", "time", "--batches", escaped.to_str().unwrap()]);
+        assert!(!output.status.success(), "{data} was accepted");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("relative to the batch file"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
     let output = run(&["mdappend", path.to_str().unwrap(), "--dimension", "time", "--batches", batches.to_str().unwrap()]);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     std::fs::write(dir.path().join("mask.bin"), [8]).unwrap();

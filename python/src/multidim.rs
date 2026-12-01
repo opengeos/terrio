@@ -346,7 +346,8 @@ impl PyNetcdfWriter {
         _traceback: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         if exception_type.is_none() {
-            self.close(py)
+            // An explicit `close()` inside the block has already published the file.
+            if self.inner.is_some() { self.close(py) } else { Ok(()) }
         } else {
             self.inner.take();
             Ok(())

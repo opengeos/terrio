@@ -162,3 +162,13 @@ def test_model_auxiliaries_survive_native_and_byte_exports(tmp_path):
     with pytest.raises(terrio.InvalidArgumentError, match="coordinates.*conflict"):
         terrio.NetcdfWriter.create(tmp_path / "conflict.nc", definition)
     assert not (tmp_path / "conflict.nc").exists()
+
+
+def test_explicit_close_inside_context_publishes_once(tmp_path):
+    """Checks that closing inside a `with` block publishes the file and exiting does not fail."""
+    path = tmp_path / "explicit.nc"
+    with terrio.NetcdfWriter.create(path, schema()) as writer:
+        writer.close()
+        assert path.exists()
+    assert path.exists()
+    terrio.open_multidim(path)

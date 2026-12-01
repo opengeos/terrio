@@ -377,7 +377,8 @@ terrio mdappend observations.nc --dimension time --batches batch.json
 ```
 
 Window data is row-major little-endian numeric bytes. Append JSON is a list of objects with
-`array`, `data_type`, `shape` and `data` (a raw byte file path, relative to the batch JSON).
+`array`, `data_type`, `shape` and `data` (a raw byte file path, relative to the batch JSON;
+absolute paths and `..` components are refused).
 For example, one coordinate entry is
 `{"array":"time","data_type":"Int64","shape":[2],"data":"time.bin"}`; include the value
 and mask entries in the same list. Each CLI update closes before returning.
