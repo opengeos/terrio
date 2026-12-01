@@ -395,7 +395,7 @@ pub(crate) fn write(
     remove_stale_world_file(r, path, georeferenced)?;
     write_world_file(r, path, georeferenced)?;
     let pam_band_metadata;
-    let pam_bands = if indexed && band_metadata.first().is_some_and(|m| !m.color_table.is_empty()) {
+    let pam_bands = if (indexed || !color_table.is_empty()) && band_metadata.first().is_some_and(|m| !m.color_table.is_empty()) {
         pam_band_metadata = band_metadata
             .iter()
             .enumerate()

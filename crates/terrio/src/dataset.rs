@@ -2024,13 +2024,27 @@ pub fn write_raster_dataset(ds: &RasterDataset, path: &str, options: &RasterWrit
         let mut aux = std::ffi::OsString::from(path);
         aux.push(".aux.xml");
         let exists = crate::memfs::exists(Path::new(&aux));
-        let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
-        if pam || exists || has_categories {
+        let pam_bands = tiff_pam_band_metadata(&options);
+        let has_band_pam = pam_bands.iter().any(|b| !b.categories.is_empty() || !b.color_table.is_empty());
+        if pam || exists || has_band_pam {
             let nodata_pam = (pam || exists).then_some(values.as_slice());
-            crate::drivers::common::write_band_pam(Path::new(path), nodata_pam, Some(&options.band_metadata))?;
+            crate::drivers::common::write_band_pam(Path::new(path), nodata_pam, Some(&pam_bands))?;
         }
     }
     Ok(())
+}
+
+/// Band metadata to serialize into a GeoTIFF/COG `.aux.xml` sidecar.
+/// When `options.color_table` is embedded as the TIFF `ColorMap` tag (band 1), clears band 1's
+/// `color_table` here so it is not duplicated into PAM.
+pub(crate) fn tiff_pam_band_metadata(options: &RasterWriteOptions) -> Vec<BandMetadata> {
+    let mut bands = options.band_metadata.clone();
+    if !options.color_table.is_empty()
+        && let Some(first) = bands.first_mut()
+    {
+        first.color_table.clear();
+    }
+    bands
 }
 
 /// TIFF's shared nodata tag cannot be overridden to "no nodata" by PAM.
@@ -2513,13 +2527,30 @@ impl RasterWriteOptions {
                 && ds.band_color_interp(1).eq_ignore_ascii_case("Palette")
                 && ds.band_color_interp(2).eq_ignore_ascii_case("Alpha")
                 && (!tiff_driver || alpha_enabled));
-        let palette_allowed = palette_band_layout
-            && !compression.eq_ignore_ascii_case("JPEG")
-            && !compression.eq_ignore_ascii_case("WEBP")
-            && co("PHOTOMETRIC").is_none_or(|p| p.eq_ignore_ascii_case("PALETTE"));
+        let palette_compression_ok = !compression.eq_ignore_ascii_case("JPEG") && !compression.eq_ignore_ascii_case("WEBP");
+        let palette_photometric_ok = co("PHOTOMETRIC").is_none_or(|p| p.eq_ignore_ascii_case("PALETTE"));
+        let palette_allowed = palette_band_layout && palette_compression_ok && palette_photometric_ok;
         let band1_ct = ds.band_color_table(1);
         let color_table = if self.color_table.is_empty() && palette_allowed { band1_ct.to_vec() } else { self.color_table.clone() };
         let mut band_metadata = if self.band_metadata.is_empty() { ds.band_metadata.clone() } else { self.band_metadata.clone() };
+        if self.band_metadata.is_empty() && tiff_driver {
+            let palette_alpha_opt_out = ds.raster.bands == 2
+                && ds.band_color_interp(1).eq_ignore_ascii_case("Palette")
+                && ds.band_color_interp(2).eq_ignore_ascii_case("Alpha")
+                && !alpha_enabled;
+            if !palette_compression_ok || !palette_photometric_ok || palette_alpha_opt_out {
+                for b in &mut band_metadata {
+                    b.color_table.clear();
+                }
+            } else if color_table.is_empty() && !band1_ct.is_empty() {
+                if band_metadata.is_empty() {
+                    band_metadata.push(BandMetadata::default());
+                }
+                if band_metadata[0].color_table.is_empty() {
+                    band_metadata[0].color_table = band1_ct.to_vec();
+                }
+            }
+        }
         // A caller requesting grayscale/unsupported palette compression writes indices
         // as gray values. Do not retain an inherited Palette color-interpretation role.
         if color_table.is_empty() && !band1_ct.is_empty() && self.band_metadata.is_empty() && tiff_driver {

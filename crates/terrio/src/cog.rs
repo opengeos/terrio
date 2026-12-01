@@ -2409,8 +2409,8 @@ impl LazyRaster {
         }
         match &self.inner {
             Inner::Tiff(t) => t.levels.iter().any(|level| level.has_color_table),
-            Inner::Memory(ds) => !ds.color_table.is_empty(),
-            Inner::Source(ds, source) => !ds.color_table.is_empty() || source.has_color_table_metadata(),
+            Inner::Memory(_) => !self.color_table().is_empty(),
+            Inner::Source(_, source) => !self.color_table().is_empty() || source.has_color_table_metadata(),
         }
     }
 
@@ -2439,7 +2439,14 @@ impl LazyRaster {
             (Inner::Tiff(t), None) => Ok(Arc::from(t.tags.color_table.as_slice())),
             (Inner::Tiff(t), Some(i)) => t.overview_color_table(i + 1),
             (Inner::Source(_, source), Some(i)) => source.overview_color_table(i),
-            (Inner::Memory(ds) | Inner::Source(ds, _), None) => Ok(Arc::from(ds.color_table.as_slice())),
+            (Inner::Memory(ds) | Inner::Source(ds, _), None) => {
+                let table = if ds.color_table.is_empty() {
+                    ds.band_metadata.first().map_or(&[][..], |b| b.color_table.as_slice())
+                } else {
+                    ds.color_table.as_slice()
+                };
+                Ok(Arc::from(table))
+            }
             _ => Ok(Arc::from([])),
         }
     }

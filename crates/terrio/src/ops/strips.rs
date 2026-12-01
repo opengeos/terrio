@@ -144,8 +144,9 @@ impl StripWriter {
         aux.push(".aux.xml");
         let pam = crate::dataset::needs_nodata_pam(header) || crate::memfs::exists(std::path::Path::new(&aux));
         let nodata_pam: Option<Vec<Option<f64>>> = pam.then(|| (1..=bands).map(|b| header.band_nodata(b)).collect());
-        let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
-        let band_metadata_pam = (pam || has_categories).then(|| options.band_metadata.clone());
+        let pam_bands = crate::dataset::tiff_pam_band_metadata(options);
+        let has_band_pam = pam_bands.iter().any(|b| !b.categories.is_empty() || !b.color_table.is_empty());
+        let band_metadata_pam = (pam || has_band_pam).then_some(pam_bands);
         if let Some(tiff) = Tiff::create(header, path, options, source_mask, nodata_pam.as_deref())? {
             let inner = {
                 #[cfg(not(target_family = "wasm"))]

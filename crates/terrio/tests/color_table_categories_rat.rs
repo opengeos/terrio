@@ -786,7 +786,8 @@ fn per_band_color_tables_hfa_pam_info_and_copies() {
     assert_eq!(png_lazy.band_color_table(1), red_ct.as_slice());
     assert_eq!(png_lazy.band_color_table(2), blue_ct.as_slice());
 
-    // Extracting band 2 to a single-band GeoTIFF preserves band 2's blue color table.
+    // Extracting band 2 to a single-band GeoTIFF preserves band 2's blue color table in the
+    // embedded TIFF ColorMap without creating a duplicate .aux.xml sidecar.
     let b2_tif = dir.path().join("band2.tif");
     translate_path_to_file(
         img_str,
@@ -799,6 +800,115 @@ fn per_band_color_tables_hfa_pam_info_and_copies() {
     let b2_tif_lazy = open_raster_lazy(b2_tif.to_str().unwrap()).unwrap();
     assert_eq!(&b2_tif_lazy.color_table()[..3], blue_ct.as_slice());
     assert_eq!(&b2_tif_lazy.band_color_table(1)[..3], blue_ct.as_slice());
+    assert!(!Path::new(&format!("{}.aux.xml", b2_tif.to_str().unwrap())).exists());
+
+    // Multi-band GeoTIFF copies (both write_raster_dataset and translate_path_to_file) preserve
+    // per-band color tables via PAM .aux.xml.
+    let two_tif_direct = dir.path().join("two_ct_direct.tif");
+    write_raster_dataset(&eager, two_tif_direct.to_str().unwrap(), &Default::default()).unwrap();
+    let two_tif_direct_lazy = open_raster_lazy(two_tif_direct.to_str().unwrap()).unwrap();
+    assert_eq!(two_tif_direct_lazy.band_color_table(1), red_ct.as_slice());
+    assert_eq!(two_tif_direct_lazy.band_color_table(2), blue_ct.as_slice());
+
+    let two_tif_copy = dir.path().join("two_ct_copy.tif");
+    translate_path_to_file(
+        img_str,
+        &TranslateOptions::default(),
+        OverviewSelection::Auto,
+        two_tif_copy.to_str().unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    let two_tif_copy_lazy = open_raster_lazy(two_tif_copy.to_str().unwrap()).unwrap();
+    assert_eq!(two_tif_copy_lazy.band_color_table(1), red_ct.as_slice());
+    assert_eq!(two_tif_copy_lazy.band_color_table(2), blue_ct.as_slice());
+
+    // Band-2-only color table on a 2-band GeoTIFF survives write_raster_dataset.
+    let mut b2_only_ds = byte_raster(8, 8, 2);
+    b2_only_ds.band_metadata = vec![BandMetadata::default(), BandMetadata { color_table: blue_ct.clone(), ..Default::default() }];
+    let b2_only_tif = dir.path().join("b2_only.tif");
+    write_raster_dataset(&b2_only_ds, b2_only_tif.to_str().unwrap(), &Default::default()).unwrap();
+    let b2_only_tif_lazy = open_raster_lazy(b2_only_tif.to_str().unwrap()).unwrap();
+    assert!(b2_only_tif_lazy.band_color_table(1).is_empty());
+    assert_eq!(b2_only_tif_lazy.band_color_table(2), blue_ct.as_slice());
+
+    // Lossy JPEG compression on a multi-band GeoTIFF does not leak inherited palettes into PAM.
+    let mut three_ct_ds = byte_raster(8, 8, 3);
+    three_ct_ds.band_metadata = vec![
+        BandMetadata { color_table: red_ct.clone(), ..Default::default() },
+        BandMetadata { color_table: blue_ct.clone(), ..Default::default() },
+        BandMetadata::default(),
+    ];
+    let three_tif_jpeg = dir.path().join("three_ct_jpeg.tif");
+    write_raster_dataset(
+        &three_ct_ds,
+        three_tif_jpeg.to_str().unwrap(),
+        &RasterWriteOptions { compression: Some("JPEG".into()), ..Default::default() },
+    )
+    .unwrap();
+    let three_tif_jpeg_lazy = open_raster_lazy(three_tif_jpeg.to_str().unwrap()).unwrap();
+    assert!(three_tif_jpeg_lazy.band_color_table(1).is_empty());
+    assert!(three_tif_jpeg_lazy.band_color_table(2).is_empty());
+
+    // Explicit color_table overrides an inherited band 1 palette when writing a non-indexed PNG
+    // (such as single-band UInt16), while omitting it keeps the inherited palette.
+    let u16_cfg = RasterConfig {
+        cols: 4,
+        rows: 4,
+        bands: 1,
+        x_min: 140.0,
+        y_min: -30.04,
+        cell_size: 0.01,
+        cell_size_y: Some(0.01),
+        data_type: DataType::U16,
+        ..Default::default()
+    };
+    let u16_raster = terrio::Raster::from_data_native(u16_cfg, RasterData::U16(vec![0u16; 16])).unwrap();
+    let mut u16_ds = RasterDataset::new(u16_raster, false);
+    u16_ds.band_metadata = vec![BandMetadata { color_table: red_ct.clone(), ..Default::default() }];
+    let u16_png_explicit = dir.path().join("u16_explicit.png");
+    write_raster_dataset(
+        &u16_ds,
+        u16_png_explicit.to_str().unwrap(),
+        &RasterWriteOptions { color_table: blue_ct.clone(), ..Default::default() },
+    )
+    .unwrap();
+    let u16_png_explicit_reopened = open_raster_lazy(u16_png_explicit.to_str().unwrap()).unwrap();
+    assert_eq!(u16_png_explicit_reopened.band_color_table(1), blue_ct.as_slice());
+
+    let u16_png_inherited = dir.path().join("u16_inherited.png");
+    write_raster_dataset(&u16_ds, u16_png_inherited.to_str().unwrap(), &Default::default()).unwrap();
+    let u16_png_inherited_reopened = open_raster_lazy(u16_png_inherited.to_str().unwrap()).unwrap();
+    assert_eq!(u16_png_inherited_reopened.band_color_table(1), red_ct.as_slice());
+
+    // A dataset whose palette lives only in band_metadata[0] (as produced by band-2 extraction)
+    // still supplies that palette to Average resampling.
+    let pal_cfg = RasterConfig {
+        cols: 4,
+        rows: 4,
+        bands: 1,
+        x_min: 140.0,
+        y_min: -30.04,
+        cell_size: 0.01,
+        cell_size_y: Some(0.01),
+        data_type: DataType::U8,
+        ..Default::default()
+    };
+    // Alternating 0 (red) and 2 (blue) across each 2x2 block: palette-aware average is purple (3),
+    // whereas raw numeric average would be 1 (green).
+    let pixels: Vec<u8> = (0..16).map(|i| if i % 2 == 0 { 0 } else { 2 }).collect();
+    let pal_raster = terrio::Raster::from_data_native(pal_cfg, RasterData::U8(pixels)).unwrap();
+    let mut pal_meta_only = RasterDataset::new(pal_raster, false);
+    pal_meta_only.band_metadata = vec![BandMetadata {
+        color_table: vec![[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [128, 0, 128, 255]],
+        ..Default::default()
+    }];
+    let mut pal_lazy = LazyRaster::from(pal_meta_only);
+    let resampled = pal_lazy
+        .read_resampled(&terrio::ResampledReadOptions { size: (2, 2), resampling: terrio::ops::Resampling::Average, ..Default::default() })
+        .unwrap();
+    let RasterData::U8(out_pixels) = &resampled.raster.data else { panic!("expected U8") };
+    assert_eq!(out_pixels.as_slice(), &[3, 3, 3, 3]);
 
     // Direct write_raster_dataset to ERS preserves both bands' color tables.
     let ers_direct = dir.path().join("direct.ers");

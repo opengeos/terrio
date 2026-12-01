@@ -815,9 +815,9 @@ pub(crate) fn write_band_nodata_pam(path: &Path, values: &[Option<f64>]) -> Resu
     write_band_pam(path, Some(values), None)
 }
 
-/// Updates or creates a GeoTIFF/COG's `.aux.xml` sidecar with per-band nodata and/or category
-/// names, clearing any stale `ColorTable` or `GDALRasterAttributeTable` elements on those bands
-/// (which GeoTIFF/COG embeds directly in the TIFF tags) while preserving unrelated PAM elements.
+/// Updates or creates a GeoTIFF/COG's `.aux.xml` sidecar with per-band nodata, color tables,
+/// and/or category names, clearing any stale `ColorTable`, `CategoryNames`, or
+/// `GDALRasterAttributeTable` elements on those bands while preserving unrelated PAM elements.
 pub(crate) fn write_band_pam(path: &Path, nodata: Option<&[Option<f64>]>, band_metadata: Option<&[crate::BandMetadata]>) -> Result<()> {
     let mut aux = path.as_os_str().to_owned();
     aux.push(".aux.xml");
@@ -842,6 +842,22 @@ pub(crate) fn write_band_pam(path: &Path, nodata: Option<&[Option<f64>]>, band_m
             writer.write_event(Event::Start(BytesStart::new("NoDataValue")))?;
             writer.write_event(Event::Text(BytesText::new(&super::gtiff_write::format_nodata(value))))?;
             writer.write_event(Event::End(BytesEnd::new("NoDataValue")))?;
+        }
+        Ok(())
+    };
+    let write_color_table = |writer: &mut quick_xml::Writer<Vec<u8>>, table: &[[u8; 4]]| -> Result<()> {
+        if !table.is_empty() {
+            writer.write_event(Event::Start(BytesStart::new("ColorTable")))?;
+            for c in table {
+                let mut entry = BytesStart::new("Entry");
+                let (c1, c2, c3, c4) = (c[0].to_string(), c[1].to_string(), c[2].to_string(), c[3].to_string());
+                entry.push_attribute(("c1", c1.as_str()));
+                entry.push_attribute(("c2", c2.as_str()));
+                entry.push_attribute(("c3", c3.as_str()));
+                entry.push_attribute(("c4", c4.as_str()));
+                writer.write_event(Event::Empty(entry))?;
+            }
+            writer.write_event(Event::End(BytesEnd::new("ColorTable")))?;
         }
         Ok(())
     };
@@ -905,14 +921,16 @@ pub(crate) fn write_band_pam(path: &Path, nodata: Option<&[Option<f64>]>, band_m
                         if let Some(meta) = band_metadata
                             && let Some(m) = meta.get(b)
                         {
+                            write_color_table(&mut writer, &m.color_table)?;
                             write_categories(&mut writer, &m.categories)?;
                         }
                     }
                 } else if depth == 1 {
                     for b in (0..band_count).filter(|b| !seen[*b]) {
                         let nd = nodata.and_then(|v| v.get(b).copied().flatten());
+                        let ct = band_metadata.and_then(|m| m.get(b)).map_or(&[][..], |m| m.color_table.as_slice());
                         let cats = band_metadata.and_then(|m| m.get(b)).map_or(&[][..], |m| m.categories.as_slice());
-                        if nodata.is_none() && cats.is_empty() {
+                        if nodata.is_none() && ct.is_empty() && cats.is_empty() {
                             continue;
                         }
                         let mut element = BytesStart::new("PAMRasterBand");
@@ -920,6 +938,7 @@ pub(crate) fn write_band_pam(path: &Path, nodata: Option<&[Option<f64>]>, band_m
                         element.push_attribute(("band", number.as_str()));
                         writer.write_event(Event::Start(element))?;
                         write_nodata(&mut writer, nd)?;
+                        write_color_table(&mut writer, ct)?;
                         write_categories(&mut writer, cats)?;
                         writer.write_event(Event::End(BytesEnd::new("PAMRasterBand")))?;
                     }
