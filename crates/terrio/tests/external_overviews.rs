@@ -993,9 +993,10 @@ fn non_tiff_msk_and_msk_ovr_match_gdal_precedence() {
     for suffix in [".msk", ".ovr", ".msk.ovr"] {
         std::fs::copy(msk_fixture_dir().join(format!("masked.tif{suffix}")), format!("{png_path}{suffix}")).unwrap();
     }
-    // Every level's data and mask matches GDAL's `msk_overviews` fixture.
+    // Every level's data and mask matches GDAL's `msk_overviews` fixture, and `file_list()`
+    // matches GDAL 3.13.3's `GetFileList()`.
     assert_msk_levels(&png_path, &expected);
-    assert_eq!(file_names(&png_path), ["masked.png.ovr", "masked.png.msk.ovr", "masked.png.msk"]);
+    assert_eq!(file_names(&png_path), ["masked.png", "masked.png.ovr", "masked.png.msk.ovr", "masked.png.msk"]);
 
     // Adding `.ovr.msk` beside base `.msk` must NOT be read or listed.
     let (w, h) = expected[0].size;
@@ -1012,7 +1013,7 @@ fn non_tiff_msk_and_msk_ovr_match_gdal_precedence() {
     terrio::write_raster_dataset(&ovr_msk_ds, tmp.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
     std::fs::rename(&tmp, format!("{png_path}.ovr.msk")).unwrap();
     assert_msk_levels(&png_path, &expected);
-    assert_eq!(file_names(&png_path), ["masked.png.ovr", "masked.png.msk.ovr", "masked.png.msk"]);
+    assert_eq!(file_names(&png_path), ["masked.png", "masked.png.ovr", "masked.png.msk.ovr", "masked.png.msk"]);
 
     // Without `.msk.ovr`, base `.msk` still suppresses `.ovr.msk` (levels have no mask).
     std::fs::remove_file(format!("{png_path}.msk.ovr")).unwrap();
@@ -1030,7 +1031,7 @@ fn non_tiff_msk_and_msk_ovr_match_gdal_precedence() {
     assert!(!r.has_mask());
     assert!(r.level_has_own_mask(0));
     assert_eq!(r.read_level_mask(Window::full(w, h), Some(0)).unwrap(), Some(vec![0; w * h]));
-    assert_eq!(file_names(&png_path), ["masked.png.ovr", "masked.png.ovr.msk"]);
+    assert_eq!(file_names(&png_path), ["masked.png", "masked.png.ovr", "masked.png.ovr.msk"]);
 }
 
 /// Mismatched bands/types and corrupt `.ovr` sidecars beside non-TIFF formats are ignored without
@@ -1453,4 +1454,24 @@ with open(os.path.join(d, "meta.json"), "w") as f:
         }
         eprintln!("  PASS {name}: overviews={want_ovrs:?}");
     }
+}
+
+/// A JPEG's `.ovr` replaces its DCT-scaled overviews, as in GDAL 3.12.1 (`JPGRasterBand`
+/// prefers PAM overviews): a 1024 x 768 JPEG lists 512 x 384, 256 x 192 and 128 x 96 alone, and
+/// only the `.ovr` level with one beside it. GDAL lists `a.jpg, a.jpg.ovr` as its files.
+#[test]
+fn a_jpeg_ovr_replaces_its_dct_scaled_overviews() {
+    let dir = tempfile::tempdir().unwrap();
+    let jpg = dir.path().join("a.jpg");
+    write(&jpg, 1024, 768, |i| (i % 251) as u8, Vec::new());
+    let r = terrio::open_raster_lazy(jpg.to_str().unwrap()).unwrap();
+    assert!(r.is_lazy());
+    assert_eq!(r.overviews(), [(512, 384), (256, 192), (128, 96)]);
+
+    write(&dir.path().join("ovr.tif"), 342, 256, |_| 9, Vec::new());
+    std::fs::rename(dir.path().join("ovr.tif"), dir.path().join("a.jpg.ovr")).unwrap();
+    let r = terrio::open_raster_lazy(jpg.to_str().unwrap()).unwrap();
+    assert_eq!(r.overviews(), [(342, 256)]);
+    assert_eq!(overview(&jpg, Window::new(0, 0, 2, 1)), [9.0, 9.0]);
+    assert_eq!(file_names(jpg.to_str().unwrap()), ["a.jpg", "a.jpg.ovr"]);
 }
