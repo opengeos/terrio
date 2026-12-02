@@ -270,6 +270,7 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | GeoPackage tiles, PNG, WebP (`geopackage-tiles`) | one 4096 x 4096 RGB image: GeoPackage tiles (PNG, JPEG or WebP, 256 x 256, five zoom levels), a PNG file, a lossless or lossy WebP file | as GeoTIFF's; 8x decimated for the GeoPackages only |
 | GRIB | GRIB2 data representation (simple, complex, complex with second-order spatial differencing, IEEE, PNG, JPEG 2000), 3 or 12 messages of 2048 x 2048 float32 values packed at GDAL's bit width (11 to 16 bits; IEEE float32), read as float64 | as GeoTIFF's, with one message (`band`) in place of an overview |
 | netCDF, HDF5 (`netcdf`, `hdf5`) | classic or netCDF-4 file; contiguous, or chunks of 512 or 256 pixels, of one row, or of 512 pixels spanning the three time steps; DEFLATE with shuffle or none; float32 or int16. `hdf5`: three of the netCDF-4 files named `.h5` | of variable `b` (three 2048 x 2048 time steps as bands): as GeoTIFF's, with one time step (`band`) in place of an overview |
+| JPEG 2000 | reversible 5/3 (lossless) or irreversible 9/7 (`QUALITY=25`), tiles of 512 or 1024 pixels or one tile, 6, 3 or 1 resolution levels, 1 or 3 bands, uint16 or uint8 | as GeoTIFF's; the 8x decimated read decodes a resolution level |
 | GeoTIFF writes (`geotiff-write`) | codec and predictor (none, DEFLATE, LZW and ZSTD with predictor 2 or 3, RGB and YCbCr JPEG), data type, tile size, band or pixel interleave, 1–12 bands | a COG with average overviews, a COG without overviews, a tiled GeoTIFF, the COG with one thread |
 | Zarr writes (`zarr-write`) | codec (none, ZLIB, GZIP, ZSTD), data type, 1 or 12 bands | Zarr v2, Zarr v3, v2 with one thread |
 | GeoParquet writes (`geoparquet-write`) | geometry type (400,000 polygons or lines, 2,000,000 points) | WKB, a covering bbox column, Snappy, row groups of 65,536 rows |
@@ -498,6 +499,22 @@ were faster in the author's run, at several times the bytes needed. Not measured
 (`scale_factor`, `add_offset`), north-up files, and HDF5 files not written as netCDF-4 (HDF-EOS,
 HDF4). The conda environment needs GDAL's
 `libgdal-netcdf` and `libgdal-hdf5` plugins.
+
+JPEG 2000 fixtures are written by GDAL's JP2OpenJPEG driver from the GeoTIFF fixtures' data, most
+with six resolution levels, so that the 8x decimated read decodes the fourth counting from full
+resolution; one file has three levels (the read decodes the 4x level and decimates it) and one a
+single level (it decodes full resolution). GDAL reads them with OpenJPEG, terrio with `openjp2`, a
+Rust port of OpenJPEG. GDAL does not locate a JP2 file's tiles, so the harness parses the
+codestream's SOT markers: a read needs the tile-parts of the tiles it touches. That is an upper
+bound for a decimated read of a file with lower levels, which decodes only those levels of each
+tile (the fixtures have no TLM or PLT markers to locate them), and for a window, which needs only
+the precincts it covers (GDAL's default precincts are 512 x 512 at full resolution). GDAL decodes
+whole blocks into its block cache (a tile, or 1024 x 1024 of the one-tile fixture) and copies
+windows from them, while terrio decodes the window's area: in this format's run, whole, decimated
+and single-window reads were identical to GDAL's, and the 16 windows of the uint16 9/7 file
+(`u16_lossy_t1024`), threaded or not, matched by sum and count only. Not measured: several
+quality layers, progression orders other than LRCP, other precinct or code-block sizes, signed,
+12-bit or floating-point data. The conda environment needs GDAL's `libgdal-jp2openjpeg` plugin.
 
 The worker environment sets `GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` to avoid directory scans,
 `GDAL_HTTP_MERGE_CONSECUTIVE_RANGES=YES` to enable GDAL range merging, and `GDAL_CACHEMAX=512`

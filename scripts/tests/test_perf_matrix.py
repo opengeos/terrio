@@ -798,7 +798,8 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                    "geojsonseq", "csv", "geotiff-write", "zarr-write",
                                                    "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "vector-ops",
-                                                   "cli", "cli-vector", "geotiff-real", "geoparquet-real", "osm", "geopackage-tiles", "grib", "netcdf", "hdf5"]
+                                                   "cli", "cli-vector", "geotiff-real", "geoparquet-real", "osm", "geopackage-tiles", "grib", "netcdf", "hdf5",
+                                                   "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/stream/sqlite.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                                          "geojsonseq", "csv", "cli-vector", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/stream/mod.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
@@ -810,12 +811,12 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geojson_lists.rs"]) == ["geojson", "geojsonseq"]
     assert perf_matrix.touched(["crates/terrio/src/ops/sql/select.rs"]) == ["geopackage"]
     assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "zarr-write", "geotiff-real", "geopackage-tiles",
-                                                         "grib", "netcdf", "hdf5"]
+                                                         "grib", "netcdf", "hdf5", "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/grib/remote.rs"]) == ["grib"]
-    assert perf_matrix.touched(["crates/terrio/src/drivers/jp2.rs"]) == ["grib"]
-    assert perf_matrix.touched(["crates/terrio/src/drivers/jp2/tile_index.rs"]) == ["grib"]
-    assert perf_matrix.touched(["crates/terrio/src/cog.rs"]) == ["geotiff", "geotiff-write", "cli", "geotiff-real", "grib"]
-    assert perf_matrix.touched(["crates/terrio/src/geotiff.rs"]) == ["geotiff", "cli", "geotiff-real", "grib"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/jp2.rs"]) == ["grib", "jpeg2000"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/jp2/tile_index.rs"]) == ["grib", "jpeg2000"]
+    assert perf_matrix.touched(["crates/terrio/src/cog.rs"]) == ["geotiff", "geotiff-write", "cli", "geotiff-real", "grib", "jpeg2000"]
+    assert perf_matrix.touched(["crates/terrio/src/geotiff.rs"]) == ["geotiff", "cli", "geotiff-real", "grib", "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/formats.rs"]) == ["grib", "netcdf", "hdf5"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/netcdf.rs"]) == ["netcdf"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/hdf5.rs"]) == ["netcdf", "hdf5"]
@@ -825,6 +826,7 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/drivers/webp.rs"]) == ["geotiff", "cli", "geotiff-real", "geopackage-tiles"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/gtiff_write.rs"]) == ["geotiff-write", "zarr-write", "cli"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/zarr.rs"]) == ["zarr", "zarr-write"]
+    assert "jpeg2000" in perf_matrix.touched(["crates/terrio/src/drivers/gdal_overview.rs"])
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geoparquet.rs"]) == ["geoparquet", "geoparquet-write", "geoparquet-real"]
     assert perf_matrix.touched(["python/src/vector.rs"]) == ["flatgeobuf", "shapefile", "geojson", "geojsonseq", "csv", "geoparquet-write", "flatgeobuf-write",
                                                           "geopackage-write", "vectorize", "vector-ops", "osm"]
@@ -2681,3 +2683,67 @@ def test_vector_ops_polygon_fixture_keeps_the_valid_polygons_only(tmp_path):
     assert out.GetLayer(0).GetName() == "data" and [(f["id"], f["name"]) for f in out.GetLayer(0)] == [(0, "zone 0")]
     assert perf_matrix.VectorOps.axes("poly_valid_noindex") == {"codec": "flatgeobuf", "dtype": "polygon", "layout": "no index/valid of 400000"}
     assert perf_matrix.VectorOps.axes("line_noindex") == perf_matrix.FlatGeobuf.axes("line_noindex")
+
+
+def _codestream(parts: list[tuple[int, int, bool]], tile: int = 512) -> bytes:
+    """A JPEG 2000 codestream of 1024 x 1024 pixels in square tiles, with the given tile-parts.
+
+    Args:
+        parts: `(tile index, bytes after the SOT marker segment, last)`: a last tile-part's `Psot` is
+            0, so that it runs to EOC.
+        tile: The tile side, in pixels.
+
+    Returns:
+        SOC, SIZ, a COD segment, the tile-parts (each SOT, SOD and zeros) and EOC.
+    """
+    siz = struct.pack(">HHH8IHBBB", 0xFF51, 41, 0, 1024, 1024, 0, 0, tile, tile, 0, 0, 1, 7, 1, 1)
+    out = b"\xff\x4f" + siz + struct.pack(">HH", 0xFF52, 12) + b"\1" * 10
+    for tile, n, last in parts:
+        out += struct.pack(">HHHIBB", 0xFF90, 10, tile, 0 if last else 12 + n, 0, 1) + b"\xff\x93" + b"\0" * (n - 2)
+    return out + b"\xff\xd9"
+
+
+def test_jpeg2000_needed_bytes_are_the_tile_parts_of_the_tiles_touched(tmp_path):
+    """Tile 1 comes in two tile-parts; the last tile-part's `Psot` of 0 runs to EOC; JP2 boxes wrap the codestream."""
+    cs = _codestream([(0, 100, False), (1, 50, False), (2, 40, False), (1, 30, False), (3, 60, True)])
+    tile_bytes = {0: 112, 1: 62 + 42, 2: 52, 3: 72}
+    raw = tmp_path / "tiny.j2k"
+    raw.write_bytes(cs)
+    jp2 = tmp_path / "tiny.jp2"
+    signature, ftyp = struct.pack(">I4sI", 12, b"jP  ", 0x0D0A870A), struct.pack(">I4s4sI4s", 20, b"ftyp", b"jp2 ", 0, b"jp2 ")
+    # The codestream box with a 64-bit length, as a writer may give a large one.
+    jp2.write_bytes(signature + ftyp + struct.pack(">I4sQ", 1, b"jp2c", 16 + len(cs)) + cs)
+    for path in (raw, jp2):
+        assert perf_matrix.Jpeg2000.tiles(path) == ((1024, 1024, 0, 0, 512, 512, 0, 0), tile_bytes)
+        for access in ("full", "overview"):
+            assert perf_matrix.Jpeg2000.meta(path, access)["need_bytes"] == sum(tile_bytes.values())
+        x, y, w, h = windows(1024, 1)[0]
+        touched = {ty * 2 + tx for ty in range(y // 512, (y + h - 1) // 512 + 1) for tx in range(x // 512, (x + w - 1) // 512 + 1)}
+        assert perf_matrix.Jpeg2000.meta(path, "window")["need_bytes"] == sum(tile_bytes[t] for t in touched)
+    # A box after the codestream is not the last tile-part's, whose Psot is 0.
+    trailing = tmp_path / "trailing.jp2"
+    trailing.write_bytes(signature + ftyp + struct.pack(">I4s", 8 + len(cs), b"jp2c") + cs + struct.pack(">I4s", 40, b"xml ") + bytes(32))
+    assert perf_matrix.Jpeg2000.tiles(trailing)[1] == tile_bytes
+    # In 256-pixel tiles, the window at (100, 37), 512 pixels wide, touches columns and rows 0 to 2.
+    fine = tmp_path / "fine.j2k"
+    fine.write_bytes(_codestream([(t, 20 + t, False) for t in range(16)], tile=256))
+    assert perf_matrix.Jpeg2000.meta(fine, "window")["need_bytes"] == sum(32 + t for t in (0, 1, 2, 4, 5, 6, 8, 9, 10))
+    (tmp_path / "none.jp2").write_bytes(signature + ftyp)
+    with pytest.raises(ValueError, match="no codestream"):
+        perf_matrix.Jpeg2000.tiles(tmp_path / "none.jp2")
+
+
+def test_jpeg2000_fixtures_parse_as_gdal_writes_them(tmp_path):
+    """A file GDAL's JP2OpenJPEG driver writes has the grid it was asked for, and its tile-parts fill its codestream."""
+    np = pytest.importorskip("numpy")
+    gdal = pytest.importorskip("osgeo.gdal")
+    gdal.UseExceptions()
+    if gdal.GetDriverByName("JP2OpenJPEG") is None:
+        pytest.skip("GDAL without its JP2OpenJPEG driver")
+    path = tmp_path / "small.jp2"
+    src = _mem(np, gdal, (np.arange(1024 * 1024) % 251).astype("uint8").reshape(1024, 1024))
+    gdal.Translate(str(path), src, format="JP2OpenJPEG", creationOptions=perf_matrix.Jpeg2000.options(512, True))
+    grid, parts = perf_matrix.Jpeg2000.tiles(path)
+    assert grid[:2] == (1024, 1024) and grid[4:6] == (512, 512) and sorted(parts) == [0, 1, 2, 3]
+    assert perf_matrix.Jpeg2000.meta(path, "full")["need_bytes"] == sum(parts.values()) > path.stat().st_size * 0.9
+    assert all(set(perf_matrix.Jpeg2000.axes(name)) == {"codec", "dtype", "layout"} for name in perf_matrix.Jpeg2000.FIXTURES)

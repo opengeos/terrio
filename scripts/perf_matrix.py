@@ -23,7 +23,7 @@ run, interleaved with this one and GDAL: the report then gives this build's time
 
 Formats: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv,
 geopackage-tiles (GeoPackage tile pyramids, PNG and WebP files), grib, netcdf, hdf5 (a variable
-of a netCDF-4 file read as HDF5); geotiff-write, zarr-write,
+of a netCDF-4 file read as HDF5), jpeg2000; geotiff-write, zarr-write,
 geoparquet-write, flatgeobuf-write and geopackage-write: writes of the GeoTIFF and GeoParquet
 fixtures, each compared with GDAL's output; the operations
 warp and terrain, which run on a GeoTIFF fixture and compare their output with GDAL's pixel by
@@ -32,7 +32,7 @@ GeoTIFF fixture per polygon, compared zone by zone; vectorize (polygonize and co
 vector-ops (reproject, simplify, clip and buffer of the FlatGeobuf fixtures), compared by feature id;
 cli and cli-vector: terrio's commands against GDAL's programs, each a process, outputs compared. Needs terrio's Python module (a release
 build: `maturin develop --release` in python/), GDAL's Python bindings (with its GRIB and
-JP2OpenJPEG drivers for grib, netCDF and HDF5 drivers for netcdf and hdf5), pyogrio and PyArrow
+JP2OpenJPEG drivers for grib, netCDF and HDF5 drivers for netcdf and hdf5, JP2OpenJPEG for jpeg2000), pyogrio and PyArrow
 (the vector formats) and zarr-python 3 (Zarr fixtures) in one environment.
 Fixtures and results stay in --dir, out of the repository. docs/benchmarks.md describes the method.
 
@@ -5057,6 +5057,197 @@ PATHS["netcdf"] = [
 ]
 # A 3-D HDF5 dataset has no georeferencing: `cf.rs` is not read.
 PATHS["hdf5"] = [p for p in PATHS["netcdf"] if not p.endswith(("/netcdf.rs", "/cf.rs"))] + ["crates/terrio/src/drivers/hdfeos.rs"]
+
+
+
+
+# =============================================================================================
+# JPEG 2000
+
+
+class Jpeg2000(GeoTiff):
+    """JPEG 2000 fixtures (by wavelet, quality, tile size and bands), read as the GeoTIFF fixtures are.
+
+    GDAL's JP2OpenJPEG driver (GDAL 3.13.3, OpenJPEG) writes the GeoTIFF fixtures' `terrain` data
+    as `.jp2` files with a GeoJP2 box: reversible 5/3 at `QUALITY=100` (lossless) or irreversible
+    9/7 at `QUALITY=25` (a quarter of the raw size), in tiles of 512, 1024 or 4096 (one tile)
+    pixels, with six resolution levels (the 8x decimated read decodes the fourth, counting from
+    full resolution), three (it decodes the 4x level and decimates it) or one (it decodes full
+    resolution). Three bands are coded with the multiple component transform (GDAL's `YCC=YES`,
+    its default for RGB).
+    """
+
+    # name: (dtype, bands, size, tile, reversible, resolution levels)
+    FIXTURES = {
+        "u16_rev_t1024": ("uint16", 1, 4096, 1024, True, 6),
+        "u16_rev_r3_t1024": ("uint16", 1, 4096, 1024, True, 3),
+        "u16_rev_r1_t1024": ("uint16", 1, 4096, 1024, True, 1),
+        "u16_rev_t512": ("uint16", 1, 4096, 512, True, 6),
+        "u16_rev_single": ("uint16", 1, 4096, 4096, True, 6),
+        "u16_lossy_t1024": ("uint16", 1, 4096, 1024, False, 6),
+        "u8_rgb_rev_t1024": ("uint8", 3, 4096, 1024, True, 6),
+        "u8_rgb_lossy_t1024": ("uint8", 3, 4096, 1024, False, 6),
+    }
+    EXT = ".jp2"
+
+    @staticmethod
+    def axes(name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        dtype, bands, size, tile, reversible, resolutions = Jpeg2000.FIXTURES[name]
+        grid = f"tile {tile}" if tile < size else "one tile"
+        return {
+            "codec": "5/3 lossless" if reversible else "9/7 q25",
+            "dtype": dtype,
+            "layout": f"{grid}/{resolutions} res/{bands}b",
+        }
+
+    @staticmethod
+    def options(tile: int, reversible: bool, resolutions: int = 6) -> list[str]:
+        """GDAL's JP2OpenJPEG creation options of a fixture.
+
+        Args:
+            tile: The tile side, in pixels.
+            reversible: Lossless 5/3, or 9/7 at a quarter of the raw size.
+            resolutions: The number of resolution levels, full resolution included.
+
+        Returns:
+            The creation options.
+        """
+        quality = ["REVERSIBLE=YES", "QUALITY=100"] if reversible else ["QUALITY=25"]
+        return [*quality, f"BLOCKXSIZE={tile}", f"BLOCKYSIZE={tile}", f"RESOLUTIONS={resolutions}"]
+
+    @staticmethod
+    def make(out: Path) -> None:
+        """Writes the format's fixtures that are not there yet, and its warm-up file.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        import numpy as np
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        warm = gdal.GetDriverByName("MEM").Create("", 256, 256, 1)
+        warm.SetGeoTransform((0, 1, 0, 0, 0, -1))
+        publish(out / "_warmup.jp2", lambda tmp: gdal.Translate(str(tmp), warm, format="JP2OpenJPEG", creationOptions=["REVERSIBLE=YES", "QUALITY=100"]))
+        types = {"uint8": "Byte", "uint16": "UInt16"}
+        for name, (dtype, bands, size, tile, reversible, resolutions) in Jpeg2000.FIXTURES.items():
+            path = out / f"{name}.jp2"
+            if path.exists():
+                continue
+            mem = gdal.GetDriverByName("MEM").Create("", size, size, bands, gdal.GetDataTypeByName(types[dtype]))
+            mem.SetGeoTransform((500000, 10, 0, 5000000, 0, -10))
+            mem.SetProjection("EPSG:32631")
+            for b, v in enumerate(terrain(np, size, bands, dtype)):
+                mem.GetRasterBand(b + 1).WriteArray(v)
+            opts = Jpeg2000.options(tile, reversible, resolutions)
+            publish(path, lambda tmp: gdal.Translate(str(tmp), mem, format="JP2OpenJPEG", creationOptions=opts))
+            print(f"{path.name}: {path.stat().st_size >> 20} MB", flush=True)
+
+    @staticmethod
+    def tiles(path: Path) -> tuple[tuple[int, ...], dict[int, int]]:
+        """A JPEG 2000 file's tile grid and each tile's bytes, from its codestream's markers.
+
+        Args:
+            path: A `.jp2` file (its `jp2c` box holds the codestream) or a bare codestream.
+
+        Returns:
+            `((Xsiz, Ysiz, XOsiz, YOsiz, XTsiz, YTsiz, XTOsiz, YTOsiz), {tile index: bytes})`: the
+            SIZ marker's image and tile grid, and the summed length (`Psot`) of each tile's
+            tile-parts, their SOT marker segments included.
+
+        Raises:
+            ValueError: The file holds no codestream, or one not starting with SOC and SIZ.
+        """
+        b = path.read_bytes()
+        cs, end = 0, len(b)  # the codestream's start and end
+        if not b.startswith(b"\xff\x4f"):  # JP2 boxes: find the codestream's
+            while True:
+                if cs + 8 > len(b):
+                    raise ValueError(f"{path}: no codestream")
+                n, kind = struct.unpack_from(">I4s", b, cs)
+                head = 8
+                if n == 1:  # a 64-bit box length follows the type
+                    n, head = struct.unpack_from(">Q", b, cs + 8)[0], 16
+                if kind == b"jp2c":
+                    end = cs + n if n else len(b)  # boxes may follow it
+                    cs += head
+                    break
+                if n < head:  # 0 (the box runs to the end of the file) or malformed: no codestream after it
+                    raise ValueError(f"{path}: no codestream")
+                cs += n
+        if b[cs : cs + 4] != b"\xff\x4f\xff\x51":
+            raise ValueError(f"{path}: the codestream does not start with SOC and SIZ")
+        grid = struct.unpack_from(">8I", b, cs + 8)
+        parts: dict[int, int] = {}
+        pos = cs + 2
+        while pos + 4 <= end:
+            marker, length = struct.unpack_from(">2H", b, pos)
+            if marker == 0xFFD9:  # EOC
+                break
+            if marker == 0xFF90:  # SOT: Lsot, Isot, Psot (0: the last tile-part, up to EOC), TPsot, TNsot
+                isot, psot = struct.unpack_from(">HI", b, pos + 4)
+                psot = psot or end - 2 - pos
+                parts[isot] = parts.get(isot, 0) + psot
+                pos += psot
+            else:
+                pos += 2 + length
+        return grid, parts
+
+    @staticmethod
+    def meta(path: Path, access: str) -> dict:
+        """What a read of a fixture needs, from the codestream's tile-parts.
+
+        A read needs the tile-parts of the tiles it touches, each once. The decimated read
+        (`overview`) of a file with lower resolution levels decodes only those of every tile,
+        which the file does not locate (it has no TLM or PLT markers), so its `need_bytes` is every
+        tile's: an upper bound. A window's is an upper bound too, at tile-part granularity: it
+        needs only the precincts it covers (GDAL's default precincts are 512 x 512 at full
+        resolution).
+
+        Args:
+            path: The fixture.
+            access: The access pattern.
+
+        Returns:
+            `size`, `xsize`, `ysize` and `need_bytes`, as `GeoTiff.meta`.
+        """
+        (xsiz, ysiz, xo, yo, xt, yt, xto, yto), parts = Jpeg2000.tiles(path)
+        xsize, ysize = xsiz - xo, ysiz - yo
+        size = min(xsize, ysize)
+        across = -(-(xsiz - xto) // xt)
+        wins = {"window": windows(size, 1), "windows16": windows(size, 16), "threads4": windows(size, 16)}.get(access, [(0, 0, xsize, ysize)])
+        touched = {
+            ty * across + tx
+            for x, y, w, h in wins
+            for ty in range((yo + y - yto) // yt, (yo + y + h - 1 - yto) // yt + 1)
+            for tx in range((xo + x - xto) // xt, (xo + x + w - 1 - xto) // xt + 1)
+        }
+        return {"size": size, "xsize": xsize, "ysize": ysize, "need_bytes": sum(parts.get(t, 0) for t in touched)}
+
+
+FORMATS["jpeg2000"] = Jpeg2000
+PATHS["jpeg2000"] = [
+    "crates/terrio/src/drivers/jp2.rs",
+    "crates/terrio/src/drivers/jp2/*",  # `tile_index`: the codestream's tile reads
+    "crates/terrio/src/drivers/gdal_overview.rs",  # the decimated read's resampling
+    "crates/terrio/src/cog.rs",  # the lazy window reads `Jp2Window` serves
+    "crates/terrio/src/drivers/mod.rs",  # `open_lazy`'s dispatch
+    "crates/terrio/src/declared.rs",  # the header's checks
+    "crates/terrio/src/drivers/nodata.rs",  # PAM sidecars
+    "crates/terrio/src/geotiff.rs",  # GeoJP2's GeoTIFF tags
+    "crates/terrio/src/resampled_read.rs",
+    "python/python/terrio/rio/*",
+    "python/src/pixel.rs",
+    "python/src/raster.rs",
+]
 
 
 
