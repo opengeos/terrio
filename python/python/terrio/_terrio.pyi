@@ -74,6 +74,7 @@ __all__ = [
     "warp",
     "mosaic",
     "MultidimDataset",
+    "NetcdfWriter",
     "MultidimArray",
     "open_multidim",
     "mosaic_multidim",
@@ -2956,3 +2957,19 @@ def build_emit_quality_mask(
 ) -> NDArray[np.bool_]:
     """Build a boolean quality mask from an EMIT L2A mask cube."""
     ...
+@final
+class NetcdfWriter:
+    @staticmethod
+    def create(
+        destination: str | os.PathLike[str],
+        schema: MultidimDataset | dict[str, Any],
+        *,
+        deflate: int | None = None,
+    ) -> NetcdfWriter: ...
+    @staticmethod
+    def open_update(source: str | os.PathLike[str]) -> NetcdfWriter: ...
+    def write_window(self, array: str, start: Sequence[int], data: Any) -> None: ...
+    def append(self, dimension: str, batches: dict[str, Any]) -> None: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> NetcdfWriter: ...
+    def __exit__(self, exception_type: Any, _exception: Any, _traceback: Any) -> None: ...

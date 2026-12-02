@@ -197,7 +197,7 @@ pub(crate) fn write(
     h.push_str("\tRasterInfo End\nDatasetHeader End\n");
     common::write_replacing(&header, h)?;
     // A CRS that ER Mapper cannot name goes to a GDAL sidecar, as GDAL does.
-    common::write_pam_with_bands(&header, (projection == "RAW").then_some(&r.crs), None, r.bands, band_metadata, color_table)?;
+    common::write_pam_with_bands(&header, (projection == "RAW").then_some(&r.crs), None, r.bands, &r.metadata, band_metadata, color_table)?;
     Ok(())
 }
 

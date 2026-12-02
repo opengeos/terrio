@@ -143,7 +143,8 @@ pub(crate) fn write(
     common::write_replacing(path, bytes)?;
     super::png::remove_stale_world_file(r, path, georeferenced)?;
     super::png::write_world_file(r, path, georeferenced)?;
-    common::write_pam_with_bands(path, Some(&r.crs), nodata, written_bands, &band_metadata[..band_metadata.len().min(written_bands)], &[])
+    let band_metadata = &band_metadata[..band_metadata.len().min(written_bands)];
+    common::write_pam_with_bands(path, Some(&r.crs), nodata, written_bands, &r.metadata, band_metadata, &[])
 }
 
 /// Encodes opaque RGB with VP8 and keeps any transparency in a separate ALPH chunk.

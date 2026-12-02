@@ -441,8 +441,9 @@ impl PyRaster {
 
     /// The description and metadata of each band, for formats that report them per band:
     /// one dictionary per band with its `description`, `color_interp` (GDAL's name, or `None`),
-    /// `items` (GDAL's default domain), and optionally `color_association`, `categories`, and
-    /// `rat` (in `gdalinfo -json` structure), or an empty list.
+    /// `items` (GDAL's default domain), and optionally `scale`, `offset` and `unit` (when the
+    /// band declares them, in the file or its `.aux.xml` sidecar), `color_association`,
+    /// `categories`, and `rat` (in `gdalinfo -json` structure), or an empty list.
     #[getter]
     fn band_metadata<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         self.inner
@@ -453,6 +454,15 @@ impl PyRaster {
                 let d = PyDict::new(py);
                 d.set_item("description", &m.description)?;
                 d.set_item("color_interp", &m.color_interp)?;
+                // Only those the band declares, as `Raster.write` takes them.
+                for (key, value) in [("scale", m.scale), ("offset", m.offset)] {
+                    if let Some(value) = value {
+                        d.set_item(key, value)?;
+                    }
+                }
+                if let Some(unit) = &m.unit {
+                    d.set_item("unit", unit)?;
+                }
                 if let Some(association) = m.color_association {
                     d.set_item("color_association", association)?;
                 }
