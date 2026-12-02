@@ -2643,7 +2643,10 @@ These two options cannot be combined. Non-finite pixels are always excluded.
 Levels derive from the raster's range as GDAL reads it: the band's `STATISTICS_MINIMUM` and
 `STATISTICS_MAXIMUM` metadata when both are present, otherwise its finite values other than the
 declared nodata, even with `--nodata` or `--ignore-nodata`. Nodata pixels included as data
-outside that range produce no interval levels.
+outside that range produce no interval levels. Conversely, a `--nodata` sentinel the file does not
+declare, such as `-9999` on a DEM without a nodata value, stays in the range: a small interval
+over that range can exceed the level limit below and fail, as `gdal_contour -snodata` does.
+Declaring the nodata value in the file, or a larger interval, avoids it.
 
 The raster and generated segments are held in memory. At most 100,000 levels are allowed.
 Complex bands and geolocation arrays are unsupported. Standard vector output options apply.

@@ -1279,3 +1279,27 @@ fn contour_inverted_stored_statistics_are_swapped_as_in_gdal() {
     let levels = lines.features.iter().map(|f| f.attributes[1].as_f64().unwrap()).collect::<Vec<_>>();
     assert_eq!(levels, [5., 10.]);
 }
+
+#[test]
+fn contour_polygons_of_deeply_nested_annuli_keep_gdal_part_order() {
+    // GDAL 3.13.3 `gdal_contour -p -i 5` on 101 x 101 concentric square annuli alternating 0 and
+    // 10: each band nests its rings about 50 deep, written outermost first.
+    let (n, c) = (101usize, 50usize);
+    let values: Vec<f64> = (0..n * n).map(|k| ((k / n).abs_diff(c).max((k % n).abs_diff(c)) % 2) as f64 * 10.).collect();
+    let r = raster(n, n, 1, &values, None);
+    let out = contour(&r, &ContourOptions { interval: Some(5.), polygons: true, ..Default::default() }).unwrap();
+    assert_bands(&out, &[(0, 0., 5., 26, 51, 10859, 5200.99901), (1, 5., 10., 50, 100, 20100, 4950.)]);
+    let starts = |feature: usize| {
+        let Some(G::MultiPolygon(parts)) = &out.features[feature].geometry else { panic!() };
+        parts.iter().take(4).map(|(exterior, _)| (exterior.0[0].x, exterior.0[0].y)).collect::<Vec<_>>()
+    };
+    let expected = [
+        [(100.5, 0.0), (98.5, 2.00000009999998), (96.5, 4.00000009999998), (94.5, 6.00000009999998)],
+        [(100.00000009999998, 1.5), (98.5, 1.5000000999999799), (98.00000009999998, 3.5), (96.5, 3.50000009999998)],
+    ];
+    for (feature, expected) in expected.iter().enumerate() {
+        for (a, e) in starts(feature).iter().zip(expected) {
+            assert!((a.0 - e.0).abs() <= 1e-9 && (a.1 - e.1).abs() <= 1e-9, "{a:?} vs {e:?}");
+        }
+    }
+}

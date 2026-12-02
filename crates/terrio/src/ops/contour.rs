@@ -799,19 +799,21 @@ fn nest(mut list: &mut Vec<RingNode>, points: Vec<Position>) {
 type Part = (Vec<Position>, Vec<Vec<Position>>);
 
 /// Rings at even depths are exteriors with their children as holes, written a sibling list at a
-/// time before the rings nested in those holes (GDAL's `processTree`).
+/// time before the rings nested in those holes (GDAL's recursive `processTree`). An explicit
+/// stack keeps deeply nested bands, such as many concentric annuli, off the call stack.
 fn parts(tree: Vec<RingNode>, out: &mut Vec<Part>) {
-    let mut nested = Vec::new();
-    for r in tree {
-        let mut holes = Vec::new();
-        for child in r.children {
-            holes.push(child.points);
-            nested.push(child.children);
+    let mut pending = vec![tree];
+    while let Some(tree) = pending.pop() {
+        let mut nested = Vec::new();
+        for r in tree {
+            let mut holes = Vec::new();
+            for child in r.children {
+                holes.push(child.points);
+                nested.push(child.children);
+            }
+            out.push((r.points, holes));
         }
-        out.push((r.points, holes));
-    }
-    for islands in nested {
-        parts(islands, out);
+        pending.extend(nested.into_iter().rev());
     }
 }
 
