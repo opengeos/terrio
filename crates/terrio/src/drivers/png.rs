@@ -386,15 +386,8 @@ pub(crate) fn write(
     file.into_inner().map_err(std::io::IntoInnerError::into_error)?.finish()?;
     remove_stale_world_file(r, path, georeferenced)?;
     write_world_file(r, path, georeferenced)?;
-    common::write_pam_with_bands(
-        path,
-        Some(&r.crs),
-        pam_nodata,
-        r.bands,
-        &r.metadata,
-        band_metadata,
-        if indexed { &[] } else { color_table },
-    )
+    // GDAL's PNG driver does not read <ColorTable> from `.aux.xml` (only PLTE).
+    common::write_pam_with_bands(path, Some(&r.crs), pam_nodata, r.bands, &r.metadata, band_metadata, &[])
 }
 
 #[cfg(test)]
@@ -741,9 +734,10 @@ mod tests {
     }
 
     #[test]
-    fn out_of_range_palette_indices_fall_back_to_grayscale_and_pam() {
+    fn out_of_range_palette_indices_fall_back_to_grayscale() {
         // Pixel value 10 exceeds the 3-entry color table: falls through to a valid grayscale PNG
-        // and preserves the exact color table in PAM rather than writing an invalid PLTE index.
+        // rather than writing an invalid PLTE index, and does not write a PAM <ColorTable> that
+        // GDAL's PNG driver ignores.
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("short_ct.png");
         let palette = vec![[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
@@ -756,7 +750,7 @@ mod tests {
         let ds = crate::open_raster(p.to_str().unwrap()).unwrap();
         let RasterData::U8(vals) = &ds.raster.data else { panic!("expected U8") };
         assert_eq!(vals, &[0, 1, 2, 10]);
-        assert_eq!(ds.color_table, palette);
+        assert!(ds.color_table.is_empty());
     }
 
     #[test]

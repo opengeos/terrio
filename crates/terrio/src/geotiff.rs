@@ -759,9 +759,10 @@ impl GeoTags {
         // The sidecar's color table, color interpretations, categories and RAT override the file's,
         // as GDAL reads them.
         for (band, table) in pam.band_color_table {
-            if band == 1 {
+            if crate::drivers::common::pam_supports_color_table(crate::formats::RasterDriver::GTiff, band) {
                 self.color_table = table;
                 if let Some(properties) = self.band_properties.first_mut() {
+                    properties.color_table.clear();
                     properties.color_interp = Some("Palette".into());
                 }
             }
