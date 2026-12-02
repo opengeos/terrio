@@ -328,8 +328,10 @@ fn too_many_levels() -> Error {
 }
 
 /// GDAL's `IntervalLevelRangeIterator::range(min, max)`: `offset + k * interval` within the range.
+/// A minimum above the maximum, as `STATISTICS_*` metadata can give, is swapped as GDAL does.
 fn interval_levels(minimum: f64, maximum: f64, offset: f64, interval: f64) -> Result<Vec<f64>> {
-    if minimum >= maximum {
+    let (minimum, maximum) = if minimum > maximum { (maximum, minimum) } else { (minimum, maximum) };
+    if minimum == maximum {
         return Ok(Vec::new());
     }
     let mut first = ((minimum - offset) / interval).ceil();
@@ -353,9 +355,10 @@ fn interval_levels(minimum: f64, maximum: f64, offset: f64, interval: f64) -> Re
 }
 
 /// GDAL's `ExponentialLevelRangeIterator::range(min, max)`: `base^(k-1)` for indices `k >= 1`
-/// within the range (levels `1, base, base^2, ...`).
+/// within the range (levels `1, base, base^2, ...`). An inverted range is swapped as GDAL does.
 fn exponential_levels(minimum: f64, maximum: f64, base: f64) -> Result<Vec<f64>> {
-    if minimum >= maximum {
+    let (minimum, maximum) = if minimum > maximum { (maximum, minimum) } else { (minimum, maximum) };
+    if minimum == maximum {
         return Ok(Vec::new());
     }
     let ln = base.ln();
@@ -636,6 +639,8 @@ impl Merger {
     }
 
     /// The first line in list order, after `after` when given, with an end point in `points`.
+    /// GDAL's loop takes the first line with any matching end, testing each line's four ends
+    /// before the next line; the caller then applies GDAL's test order to the line found here.
     fn first(&self, after: Option<usize>, points: [(bool, Position); 4]) -> Option<usize> {
         points
             .into_iter()

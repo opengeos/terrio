@@ -1215,7 +1215,7 @@ fn zonal_reducer_rejects_bad_grids_and_empty_stats() {
 
 #[test]
 fn contour_float32_nodata_override_beyond_the_float32_range_is_clamped() {
-    // GDAL 3.12.1 `gdal_contour -p -snodata 1e40 -i 1e37` on a Float32 raster whose centre is
+    // GDAL 3.13.3 (and 3.12.1) `gdal_contour -p -snodata 1e40 -i 1e37` on a Float32 raster whose centre is
     // FLT_MAX: the override is clamped to FLT_MAX (GDALAdjustValueToDataType), so the centre is
     // nodata and only the band below 1e37 is written, around a hole.
     let mut values = vec![1.0; 16];
@@ -1231,7 +1231,7 @@ fn contour_float32_nodata_override_beyond_the_float32_range_is_clamped() {
 
 #[test]
 fn contour_polygon_lower_level_can_exceed_the_upper_level_as_in_gdal() {
-    // GDAL 3.12.1 `gdal_contour -p -inodata -fl 0 10 20`: the range excludes the declared nodata
+    // GDAL 3.13.3 (and 3.12.1) `gdal_contour -p -inodata -fl 0 10 20`: the range excludes the declared nodata
     // 5 even though it is contoured, so the range starts at 100 and the band holding the 5 pixels
     // is written with ELEV_MIN 100 and ELEV_MAX 10. Kept for parity with GDAL.
     let r = raster(3, 3, 1, &[5., f64::NAN, 100., 5., f64::NAN, 100., 5., f64::NAN, 100.], Some(5.));
@@ -1246,4 +1246,36 @@ fn contour_levels_parse_numbers_and_min_max_words() {
     assert_eq!(parse_level("MIN").unwrap(), f64::MIN);
     assert_eq!(parse_level("max").unwrap(), f64::MAX);
     assert!(parse_level("lowest").unwrap_err().to_string().contains("invalid contour level 'lowest'"));
+}
+
+#[test]
+fn contour_inverted_stored_statistics_are_swapped_as_in_gdal() {
+    // GDAL 3.13.3 `gdal_contour` with STATISTICS_MINIMUM 100 and STATISTICS_MAXIMUM -100: the
+    // level iterators swap the range, so levels still cover the data; the first band's lower
+    // level is the stored minimum, 100.
+    let mut peak = raster(3, 3, 1, &[0., 0., 0., 0., 10., 0., 0., 0., 0.], None);
+    peak.band_metadata = vec![terrio::BandMetadata {
+        items: vec![("STATISTICS_MINIMUM".into(), "100".into()), ("STATISTICS_MAXIMUM".into(), "-100".into())],
+        ..Default::default()
+    }];
+    let polygons = ContourOptions { polygons: true, ..Default::default() };
+    let interval = contour(&peak, &ContourOptions { interval: Some(5.), ..polygons.clone() }).unwrap();
+    assert_bands(
+        &interval,
+        &[(0, 100., 5., 1, 2, 30, 8.4999998), (1, 5., 10., 1, 2, 10, 0.5000002), (2, 10., 15., 1, 1, 5, 1.9999991919857757e-14)],
+    );
+    let exponential = contour(&peak, &ContourOptions { exp_base: Some(2.), ..polygons }).unwrap();
+    assert_bands(
+        &exponential,
+        &[
+            (0, 100., 1., 1, 2, 30, 7.38),
+            (1, 1., 2., 1, 2, 10, 0.34),
+            (2, 2., 4., 1, 2, 10, 0.56),
+            (3, 4., 8., 1, 2, 10, 0.64),
+            (4, 8., 16., 1, 1, 5, 0.08),
+        ],
+    );
+    let lines = contour(&peak, &ContourOptions { interval: Some(5.), ..Default::default() }).unwrap();
+    let levels = lines.features.iter().map(|f| f.attributes[1].as_f64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(levels, [5., 10.]);
 }
