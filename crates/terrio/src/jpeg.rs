@@ -4068,23 +4068,14 @@ mod tests {
         out
     }
 
-    /// Reads a binary PPM (`P6`, 8-bit) into `(width, height, interleaved RGB samples)`.
-    fn read_ppm(bytes: &[u8]) -> (usize, usize, Vec<u8>) {
-        let mut fields = Vec::new();
-        let mut pos = 0;
-        while fields.len() < 4 {
-            while bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            let start = pos;
-            while !bytes[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            fields.push(std::str::from_utf8(&bytes[start..pos]).unwrap().to_string());
-        }
-        assert_eq!(fields[0], "P6");
-        let (w, h) = (fields[1].parse().unwrap(), fields[2].parse().unwrap());
-        (w, h, bytes[pos + 1..].to_vec())
+    /// Reads an 8-bit RGB PNG into `(width, height, interleaved RGB samples)`.
+    fn read_rgb_png(path: &std::path::Path) -> (usize, usize, Vec<u8>) {
+        let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap())).read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!((info.color_type, info.bit_depth), (png::ColorType::Rgb, png::BitDepth::Eight));
+        buf.truncate(info.buffer_size());
+        (info.width as usize, info.height as usize, buf)
     }
 
     /// Progressive 4:2:0 JPEGs whose luma block-row count is not a multiple of its vertical
@@ -4099,8 +4090,8 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/progressive_smoothing");
         for name in ["dc_only_420_40x17", "dc_only_420_37x40"] {
             let jpg = std::fs::read(dir.join(format!("{name}.jpg"))).unwrap();
-            let (w, h, full) = read_ppm(&std::fs::read(dir.join(format!("{name}.ppm"))).unwrap());
-            let (hw, hh, half) = read_ppm(&std::fs::read(dir.join(format!("{name}_half.ppm"))).unwrap());
+            let (w, h, full) = read_rgb_png(&dir.join(format!("{name}.png")));
+            let (hw, hh, half) = read_rgb_png(&dir.join(format!("{name}_half.png")));
             let eager = decode_file(&jpg).unwrap();
             assert_eq!((eager.width, eager.height, eager.components), (w, h, 3), "{name}");
             assert!(eager.data == full, "{name}: eager decode differs from libjpeg-turbo");

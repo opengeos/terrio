@@ -6,8 +6,9 @@ multiple of the luma vertical sampling factor (a partial last iMCU row). Used by
 
 - `dc_only_420_40x17.jpg`: 40 x 17 (3 luma block rows, 2 iMCU rows).
 - `dc_only_420_37x40.jpg`: 37 x 40 (5 luma block rows, 3 iMCU rows).
-- `*.ppm`: libjpeg-turbo 3.2.1 `djpeg -ppm` output at full resolution; `*_half.ppm` with
-  `-scale 1/2`. GDAL 3.12.1 (libjpeg-turbo 3.1.2) reads the same full-resolution pixels.
+- `*.png`: libjpeg-turbo 3.2.1 `djpeg -ppm` output at full resolution, and `*_half.png` with
+  `-scale 1/2`, stored losslessly as 8-bit RGB PNG. GDAL 3.12.1 (libjpeg-turbo 3.1.2) reads the
+  same full-resolution pixels.
 
 Reproduce with NumPy and the libjpeg-turbo command-line tools:
 
@@ -28,4 +29,5 @@ cjpeg -quality 85 -sample 2x2,1x1,1x1 -outfile base.jpg s_40x17.ppm
 jpegtran -scans dc_only.txt -outfile dc_only_420_40x17.jpg base.jpg
 djpeg -ppm dc_only_420_40x17.jpg > dc_only_420_40x17.ppm
 djpeg -ppm -scale 1/2 dc_only_420_40x17.jpg > dc_only_420_40x17_half.ppm
+python -c "from PIL import Image; [Image.open(f + '.ppm').save(f + '.png') for f in ('dc_only_420_40x17', 'dc_only_420_40x17_half')]"
 ```
