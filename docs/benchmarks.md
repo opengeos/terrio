@@ -356,9 +356,9 @@ and so are the codecs of the raster array (names and levels), which equal pixels
 Output sizes are the whole stores', X and Y coordinate arrays and metadata included (GDAL's
 12-band store also holds a PAM sidecar).
 terrio writes ZSTD at level 1, so GDAL is given `ZSTD_LEVEL=1` (its default is 13); ZLIB and GZIP
-are level 6 in both, and ZLIB is Zarr v2 only in both. terrio's Zarr writer reads its codec from
-`compress` only: given as `options={"COMPRESS": ...}`, it is ignored and the chunks are written
-uncompressed. Sharding, Blosc and other chunk sizes are not measured: terrio cannot write them.
+are level 6 in both, and ZLIB is Zarr v2 only in both. terrio's Zarr writer also reads its codec
+from `options={"COMPRESS": ...}`, but not GDAL's `*_LEVEL` options. Sharding, Blosc and other chunk
+sizes are not measured: terrio cannot write them.
 GDAL's Zarr writer runs on one thread whatever `GDAL_NUM_THREADS` is, so `v2_threads1` also
 compares terrio on one thread. GDAL 3.13.3 keeps a multi-band array's CRS in a PAM sidecar it does
 not read back: the 12-band reference is compared through a VRT carrying the source's CRS. In Zarr

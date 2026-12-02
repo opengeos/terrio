@@ -5,6 +5,8 @@ readback tests run in the real-data job with GDAL_REFERENCE_VERSION from ci.yml.
 These readback tests skip when osgeo is unavailable, including in the default Python job.
 """
 
+import json
+
 import numpy as np
 import pytest
 
@@ -243,6 +245,28 @@ def test_format_specific_creation_options(tmp_path, inputs, format_name):
     result = terrio.open_raster(str(path))
     np.testing.assert_array_equal(result.read(), inputs["dem"].read())
     assert result.transform == inputs["dem"].transform
+
+
+@pytest.mark.parametrize("version", ["ZARR_V2", "ZARR_V3"])
+def test_zarr_compress_creation_option_chooses_the_codec(tmp_path, inputs, version):
+    """Write Zarr chunks with the codec named by a lowercase COMPRESS, and refuse an unknown one."""
+    path = tmp_path / "out.zarr"
+    terrio.write_raster(
+        inputs["cat"], str(path), driver="Zarr", options={"format": version, "compress": "zstd"}
+    )
+    if version == "ZARR_V3":
+        assert json.loads((path / "out" / "zarr.json").read_text())["codecs"][1]["name"] == "zstd"
+    else:
+        assert json.loads((path / "out" / ".zarray").read_text())["compressor"]["id"] == "zstd"
+    np.testing.assert_array_equal(terrio.open_raster(str(path)).read(), inputs["cat"].read())
+    with pytest.raises(ValueError, match="'LZMA' is not supported"):
+        terrio.write_raster(
+            inputs["cat"],
+            str(tmp_path / "x.zarr"),
+            driver="Zarr",
+            options={"FORMAT": version, "COMPRESS": "lzma"},
+        )
+    assert not (tmp_path / "x.zarr").exists()
 
 
 @pytest.mark.parametrize("options", [{}, {"COMPRESS": "DEFLATE"}])
