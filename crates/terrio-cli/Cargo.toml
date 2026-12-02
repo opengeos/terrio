@@ -50,6 +50,7 @@ pkg-fmt = "zip"
 terrio.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+serde.workspace = true
 getrandom.workspace = true
 tempfile.workspace = true
 

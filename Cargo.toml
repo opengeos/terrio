@@ -74,6 +74,8 @@ zrip = { version = "0.8.25", default-features = false, features = ["std", "simd"
 # on an engine release. Its HDF5 types do not cross Terrio's engine API boundary.
 netcdf-reader = { version = "0.13.0", default-features = false, features = ["netcdf4"] }
 hdf5-reader = { version = "0.13.0", default-features = false }
+# Native incremental NetCDF-4 encoding, with pure-Rust DEFLATE only.
+rust-hdf5 = { version = "=0.7.16", default-features = false, features = ["deflate", "threadsafe"] }
 # HEC-RAS geometry and plan HDF files (the `hecras` feature): the read-only engine behind
 # ras-commander. It owns every HEC-RAS rule; terrio's driver only translates its values.
 ras-commander-fast-hdf = { version = "0.5.0", default-features = false, features = ["hdf", "mesh", "results"] }
@@ -95,7 +97,7 @@ zune-core = "0.5"
 jxl-oxide = { version = "0.12", default-features = false }
 # AVIF tiles: a pure-Rust port of dav1d, without its assembly so that it builds for WebAssembly.
 rusty_av1d = { version = "1.2", default-features = false, features = ["bitdepth_8"] }
-lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
 zstd = "0.14"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }

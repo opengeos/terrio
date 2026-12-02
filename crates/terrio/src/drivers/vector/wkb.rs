@@ -1,11 +1,37 @@
 //! Well-known binary geometries, decoded straight from the bytes.
 
+#[cfg(feature = "sqlite")]
+use crate::vector::cursor::DecodeBudget;
 use wbvector::{Coord, Geometry, Ring};
 
 /// Decodes supported WKB and EWKB directly, allocating coordinate vectors at their final size.
 /// Unlike `Geometry::from_wkb`, this skips EWKB SRIDs and rejects reserved type bits explicitly.
 pub(crate) fn from_wkb(b: &[u8]) -> Option<Geometry> {
-    Wkb { b, pos: 0, depth: 0 }.geometry()
+    Wkb {
+        b,
+        pos: 0,
+        depth: 0,
+        exact: false,
+        dimensions: (false, false),
+        #[cfg(feature = "sqlite")]
+        budget: None,
+        #[cfg(feature = "sqlite")]
+        budget_error: None,
+    }
+    .geometry()
+}
+
+/// Decodes ISO WKB, preserving all ring vertices and the dimensions of empty geometries.
+/// Collection members with different declared dimensions cannot be represented without losing
+/// per-member dimension declarations, so they are refused.
+#[cfg(feature = "sqlite")]
+pub(super) fn from_wkb_exact(b: &[u8], budget: &mut DecodeBudget) -> crate::Result<Option<(Geometry, (bool, bool))>> {
+    let mut reader = Wkb { b, pos: 0, depth: 0, exact: true, dimensions: (false, false), budget: Some(budget), budget_error: None };
+    let geometry = reader.geometry();
+    if let Some(error) = reader.budget_error {
+        return Err(error);
+    }
+    Ok(geometry.filter(|_| reader.pos == b.len()).map(|geometry| (geometry, reader.dimensions)))
 }
 
 /// Collections nested deeper than this fail: each level recurses, and a crafted column of a few
@@ -18,9 +44,27 @@ struct Wkb<'a> {
     pos: usize,
     /// Collections entered.
     depth: u32,
+    exact: bool,
+    dimensions: (bool, bool),
+    #[cfg(feature = "sqlite")]
+    budget: Option<&'a mut DecodeBudget>,
+    #[cfg(feature = "sqlite")]
+    budget_error: Option<crate::Error>,
 }
 
 impl Wkb<'_> {
+    #[cfg_attr(not(feature = "sqlite"), allow(unused_variables))]
+    fn admit(&mut self, bytes: usize) -> Option<()> {
+        #[cfg(feature = "sqlite")]
+        if let Some(budget) = &mut self.budget
+            && let Err(error) = budget.claim(bytes)
+        {
+            self.budget_error = Some(error);
+            return None;
+        }
+        Some(())
+    }
+
     fn bytes<const N: usize>(&mut self) -> Option<[u8; N]> {
         let v = self.b.get(self.pos..self.pos + N)?.try_into().ok()?;
         self.pos += N;
@@ -52,6 +96,7 @@ impl Wkb<'_> {
         if n.checked_mul(size)? > (self.b.len() - self.pos) as u64 {
             return None;
         }
+        self.admit((n as usize).saturating_mul(size_of::<Coord>()))?;
         let mut cs = Vec::with_capacity(n as usize);
         for _ in 0..n {
             cs.push(self.coord(le, z, m)?);
@@ -62,7 +107,7 @@ impl Wkb<'_> {
     fn ring(&mut self, le: bool, z: bool, m: bool) -> Option<Ring> {
         let mut cs = self.coords(le, z, m)?;
         // The closing point is dropped.
-        if cs.len() > 1 && cs.first() == cs.last() {
+        if !self.exact && cs.len() > 1 && cs.first() == cs.last() {
             cs.pop();
         }
         Some(Ring::new(cs))
@@ -76,7 +121,12 @@ impl Wkb<'_> {
         }
         self.depth += 1;
         // Each member takes at least 5 bytes.
-        let mut out = Vec::with_capacity(n.min((self.b.len() - self.pos) / 5));
+        let cap = n.min((self.b.len() - self.pos) / 5);
+        if self.exact && cap != n {
+            return None;
+        }
+        self.admit(cap.saturating_mul(size_of::<T>()))?;
+        let mut out = Vec::with_capacity(cap);
         for _ in 0..n {
             out.push(f(self.geometry()?)?);
         }
@@ -85,7 +135,11 @@ impl Wkb<'_> {
     }
 
     fn geometry(&mut self) -> Option<Geometry> {
-        let le = self.bytes::<1>()?[0] == 1;
+        let order = self.bytes::<1>()?[0];
+        if self.exact && order > 1 {
+            return None;
+        }
+        let le = order == 1;
         let raw = self.u32(le)?;
         // ISO and EWKB type variants (including the EWKB SRID flag 0x2000_0000).
         if raw & 0x1FFF_0000 != 0 {
@@ -107,6 +161,16 @@ impl Wkb<'_> {
         } else {
             low
         };
+        if self.exact {
+            if raw & 0xE000_0000 != 0 {
+                return None;
+            }
+            if self.depth == 0 {
+                self.dimensions = (z, m);
+            } else if self.dimensions != (z, m) {
+                return None;
+            }
+        }
         if has_srid {
             let _srid = self.u32(le)?;
         }
@@ -119,7 +183,12 @@ impl Wkb<'_> {
                     return Some(Geometry::Polygon { exterior: Ring::default(), interiors: vec![] });
                 }
                 let exterior = self.ring(le, z, m)?;
-                let mut interiors = Vec::with_capacity((n - 1).min((self.b.len() - self.pos) / 4));
+                let cap = (n - 1).min((self.b.len() - self.pos) / 4);
+                if self.exact && cap != n - 1 {
+                    return None;
+                }
+                self.admit(cap.saturating_mul(size_of::<Ring>()))?;
+                let mut interiors = Vec::with_capacity(cap);
                 for _ in 1..n {
                     interiors.push(self.ring(le, z, m)?);
                 }
@@ -146,6 +215,27 @@ impl Wkb<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn exact_wkb_bounds_collection_and_coordinate_allocations() {
+        use crate::vector::cursor::CursorLimits;
+        let members = 512u32;
+        let mut collection = vec![1, 7, 0, 0, 0];
+        collection.extend(members.to_le_bytes());
+        for _ in 0..members {
+            // Empty LineString children still require owned geometry slots.
+            collection.extend([1, 2, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        let limits = CursorLimits { max_batch_bytes: 16 << 10, ..Default::default() };
+        let mut budget = limits.decode_budget(collection.len()).unwrap();
+        assert!(matches!(from_wkb_exact(&collection, &mut budget), Err(crate::Error::ResourceLimit(_))));
+        let mut line = vec![1, 2, 0, 0, 0];
+        line.extend(members.to_le_bytes());
+        line.resize(line.len() + members as usize * 16, 0);
+        let mut budget = limits.decode_budget(line.len()).unwrap();
+        assert!(matches!(from_wkb_exact(&line, &mut budget), Err(crate::Error::ResourceLimit(_))));
+    }
 
     #[test]
     fn decodes_wkb_as_wbvector() {

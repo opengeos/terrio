@@ -874,6 +874,15 @@ impl Dataset {
         if table.is_empty() { Ok(JsValue::UNDEFINED) } else { to_js(&table) }
     }
 
+    /// The color table of a one-based band (default 1) as `[[r, g, b, a], ...]`, or `undefined`
+    /// when the band has none.
+    #[wasm_bindgen(js_name = bandColorTable)]
+    pub fn band_color_table(&self, band: Option<usize>) -> Result<JsValue, JsError> {
+        let r = self.raster()?;
+        let table = r.band_color_table(band.unwrap_or(1));
+        if table.is_empty() { Ok(JsValue::UNDEFINED) } else { to_js(&table) }
+    }
+
     /// Category names of a one-based band (default 1), indexed from 0.
     #[wasm_bindgen(js_name = bandCategories)]
     pub fn band_categories(&self, band: Option<usize>) -> Result<JsValue, JsError> {

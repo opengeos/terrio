@@ -190,8 +190,9 @@ export class RemoteFile {
       // Tried again with GET below.
     }
     if (h && (h.status === 404 || h.status === 410)) return null;
-    const headSize = h && h.status >= 200 && h.status < 300 && h.length !== null ? Number(h.length) : NaN;
-    if (Number.isFinite(headSize) && headSize < WHOLE_BELOW) return RemoteFile.whole(url);
+    const rawLength = h && h.status >= 200 && h.status < 300 && typeof h.length === "string" ? h.length.trim() : "";
+    const headSize = /^\d+$/.test(rawLength) ? Number(rawLength) : NaN;
+    if (Number.isSafeInteger(headSize) && headSize < WHOLE_BELOW) return RemoteFile.whole(url);
     let first;
     try {
       first = get(url, 0, BLOCK);
@@ -593,16 +594,20 @@ export class Wasi {
         self.view().setUint32(nread, self.readInto(entry, iovs, count, Number(offset)), true);
         return E.SUCCESS;
       }),
-      fd_seek: (fd, offset, whence, newPtr) => {
+      fd_seek: guard((fd, offset, whence, newPtr) => {
         const entry = file(fd);
         if (!entry) return self.fds.has(fd) ? E.SPIPE : E.BADF;
-        const base = whence === 0 ? 0 : whence === 1 ? entry.pos : entry.node.size;
-        const pos = base + Number(offset);
-        if (pos < 0) return E.INVAL;
-        entry.pos = pos;
-        self.view().setBigUint64(newPtr, BigInt(pos), true);
+        let base;
+        if (whence === 0) base = 0n;
+        else if (whence === 1) base = BigInt(entry.pos);
+        else if (whence === 2) base = BigInt(entry.node.size);
+        else return E.INVAL;
+        const pos = base + BigInt(offset);
+        if (pos < 0n || pos > BigInt(Number.MAX_SAFE_INTEGER)) return E.INVAL;
+        entry.pos = Number(pos);
+        self.view().setBigUint64(newPtr, pos, true);
         return E.SUCCESS;
-      },
+      }),
       fd_tell: (fd, ptr) => {
         const entry = file(fd);
         if (!entry) return E.BADF;
@@ -613,14 +618,18 @@ export class Wasi {
       fd_sync: () => E.SUCCESS,
       fd_datasync: () => E.SUCCESS,
       fd_advise: () => E.SUCCESS,
-      fd_allocate: (fd, offset, len) => {
+      fd_allocate: guard((fd, offset, len) => {
         const entry = file(fd);
         if (!entry) return E.BADF;
         if (entry.node.readonly) return E.ROFS;
-        const end = Number(offset) + Number(len);
-        if (end > entry.node.size) entry.node.truncate(end);
+        const off = BigInt(offset), length = BigInt(len);
+        if (off < 0n || length < 0n) return E.INVAL;
+        const end = off + length;
+        if (end > BigInt(Number.MAX_SAFE_INTEGER)) return E.INVAL;
+        const endNum = Number(end);
+        if (endNum > entry.node.size) entry.node.truncate(endNum);
         return E.SUCCESS;
-      },
+      }),
       fd_fdstat_get: (fd, ptr) => {
         const entry = self.fds.get(fd);
         if (!entry) return E.BADF;
@@ -645,13 +654,15 @@ export class Wasi {
         self.filestat(ptr, entry.node, entry.node ? "" : "char");
         return E.SUCCESS;
       },
-      fd_filestat_set_size: (fd, size) => {
+      fd_filestat_set_size: guard((fd, size) => {
         const entry = file(fd);
         if (!entry) return E.BADF;
         if (entry.node.readonly) return E.ROFS;
-        entry.node.truncate(Number(size));
+        const target = BigInt(size);
+        if (target < 0n || target > BigInt(Number.MAX_SAFE_INTEGER)) return E.INVAL;
+        entry.node.truncate(Number(target));
         return E.SUCCESS;
-      },
+      }),
       fd_filestat_set_times: () => E.SUCCESS,
       fd_prestat_get: (fd, ptr) => {
         const entry = self.fds.get(fd);

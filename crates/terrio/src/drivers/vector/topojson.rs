@@ -1,20 +1,26 @@
 // Written to match the behavior of:
-//   GDAL v3.13.3:
+//   GDAL v3.13.3 (the source read):
 //     ogr/ogrsf_frmts/geojson/ogrtopojsonreader.cpp
+//     ogr/ogrsf_frmts/geojson/ogrgeojsonreader.cpp (field typing, through the GeoJSON reader's)
+//   Field types and values are validated against GDAL 3.13.2 (tests/data/geojson_lists).
 // No code is translated from these sources.
 
 //! TopoJSON, read as GDAL reads it and written without shared arcs.
 //!
 //! Each GeometryCollection object is a layer of its geometries; the other objects form a layer
 //! named `TopoJSON`, as in GDAL, with the object's key as its `id`. Fields are `id` (a string)
-//! and the properties, typed from their JSON values (objects and arrays become JSON text). The
-//! CRS is the one a GeoJSON 2008 `crs` member of the topology names, as GDAL reads it; without
-//! one, EPSG:4326 when every coordinate is a longitude/latitude, and unknown otherwise.
+//! and the properties, typed from their values as GDAL's GeoJSON reader types them, as GDAL's
+//! TopoJSON reader does: arrays of integers, reals or strings are list fields (JSON text whose
+//! OGR list type [`crate::VectorDataset::ogr_type`] reports), other arrays and objects JSON text.
+//! The CRS is the one a GeoJSON 2008 `crs` member of the topology names, as GDAL reads it;
+//! without one, EPSG:4326 when every coordinate is a longitude/latitude, and unknown otherwise.
 //!
 //! Writing names the layers' CRS in a `crs` member (TopoJSON has no default CRS, and GDAL, which
 //! has no TopoJSON writer, reads the member): `urn:ogc:def:crs:OGC:1.3:CRS84` for EPSG:4326,
 //! `urn:ogc:def:crs:EPSG::<code>` for the others.
 
+use super::geojson::{SchemaScan, property_value};
+use super::geojson_lists::State;
 use crate::crs::SpatialRef;
 use crate::{Error, Result};
 use serde_json::{Map, Value, json};
@@ -228,20 +234,27 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Layer>> {
     for (name, members) in groups {
         let mut layer = Layer::new(&name);
         layer.add_field(FieldDef::new("id", FieldType::Text));
-        let mut keys: Vec<(String, Option<FieldType>)> = Vec::new();
+        // GDAL's TopoJSON reader types properties with its GeoJSON reader's code.
+        let mut scan = SchemaScan::topojson();
         for (_, g) in &members {
-            for (k, v) in g["properties"].as_object().into_iter().flatten() {
-                let t = json_type(v);
-                match keys.iter_mut().find(|(n, _)| n == k) {
-                    Some((_, prev)) => *prev = widen(*prev, t),
-                    None => keys.push((k.clone(), t)),
+            if let Some(props) = g["properties"].as_object() {
+                scan.add_properties(props);
+            }
+        }
+        // The list type of each field that holds lists, by field index.
+        let mut lists: Vec<Option<State>> = vec![None];
+        let mut list_types = Vec::new();
+        for (k, t, list) in scan.property_fields() {
+            if layer.schema.field_index(k).is_none() {
+                layer.add_field(FieldDef::new(k, t));
+                lists.push(list);
+                if let Some(ogr) = list.and_then(State::list_type) {
+                    list_types.push((k.to_string(), ogr));
                 }
             }
         }
-        for (k, t) in &keys {
-            if layer.schema.field_index(k).is_none() {
-                layer.add_field(FieldDef::new(k, t.unwrap_or(FieldType::Text)));
-            }
+        if !list_types.is_empty() {
+            super::geojson::declare_list_types(&layer.name, list_types);
         }
         let mut lonlat = true;
         for (fid, (key, g)) in members.iter().enumerate() {
@@ -258,7 +271,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Layer>> {
             };
             for (k, v) in props {
                 if let Some(i) = layer.schema.field_index(k).filter(|&i| i > 0) {
-                    attrs[i] = value(v, layer.schema.fields()[i].field_type);
+                    attrs[i] = property_value(v, layer.schema.fields()[i].field_type, lists[i]);
                 }
             }
             let geometry = topo.geometry(g)?;
@@ -296,17 +309,6 @@ pub(super) fn widen(a: Option<FieldType>, b: Option<FieldType>) -> Option<FieldT
         (Some(a), Some(b)) if a == b => Some(a),
         (Some(FieldType::Integer), Some(FieldType::Float)) | (Some(FieldType::Float), Some(FieldType::Integer)) => Some(FieldType::Float),
         _ => Some(FieldType::Text),
-    }
-}
-
-fn value(v: &Value, t: FieldType) -> FieldValue {
-    match (t, v) {
-        (_, Value::Null) => FieldValue::Null,
-        (FieldType::Integer, v) => v.as_i64().map_or(FieldValue::Null, FieldValue::Integer),
-        (FieldType::Float, v) => v.as_f64().map_or(FieldValue::Null, FieldValue::Float),
-        (FieldType::Boolean, Value::Bool(b)) => FieldValue::Boolean(*b),
-        (_, Value::String(s)) => FieldValue::Text(s.clone()),
-        (_, v) => FieldValue::Text(v.to_string()),
     }
 }
 
@@ -456,6 +458,77 @@ mod tests {
         assert_eq!(back[0].features[0].geometry, a.features[0].geometry);
         assert_eq!(back[0].features[0].attributes, a.features[0].attributes);
         assert_eq!(back[0].crs_epsg(), Some(4326));
+    }
+
+    #[test]
+    fn array_properties_are_list_fields() {
+        use crate::ops::vector_schema::{OgrFieldSubType, OgrFieldType, OgrType};
+        // The reproduction of opengeos/terrio#1462, and the same properties on top-level objects
+        // (the `TopoJSON` layer); GDAL 3.13.2 types both layers alike.
+        let props = [
+            json!({"ints": [1, 2], "reals": [1.5, 2.5], "strs": ["a", "b"], "n": 1}),
+            json!({"ints": [3], "reals": [3.5], "strs": ["c"], "n": 2}),
+        ];
+        let geometries: Vec<Value> = props.iter().map(|p| json!({"type": "Point", "coordinates": [1, 2], "properties": p})).collect();
+        let doc = json!({"type": "Topology", "arcs": [], "objects": {
+            "pts": {"type": "GeometryCollection", "geometries": geometries},
+            "a": geometries[0], "b": geometries[1]}});
+        let ds = crate::memory::open_vector_bytes(doc.to_string().into_bytes(), "lists.topojson", &Default::default()).unwrap();
+        assert_eq!(ds.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["pts", "TopoJSON"]);
+        for layer in &ds.layers {
+            let types: Vec<(&str, OgrType)> =
+                (0..layer.schema.len()).map(|i| (layer.schema.fields()[i].name.as_str(), ds.ogr_type(layer, i))).collect();
+            let t = |field_type| OgrType { field_type, subtype: OgrFieldSubType::None };
+            assert_eq!(
+                types,
+                [
+                    ("id", t(OgrFieldType::String)),
+                    ("ints", t(OgrFieldType::IntegerList)),
+                    ("reals", t(OgrFieldType::RealList)),
+                    ("strs", t(OgrFieldType::StringList)),
+                    ("n", t(OgrFieldType::Integer))
+                ],
+                "{}",
+                layer.name
+            );
+            assert_eq!(layer.features.iter().map(|f| f.fid).collect::<Vec<_>>(), [0, 1]);
+            let second = &layer.features[1].attributes;
+            assert_eq!(
+                second[1..],
+                [
+                    FieldValue::Text("[3]".into()),
+                    FieldValue::Text("[3.5]".into()),
+                    FieldValue::Text("[\"c\"]".into()),
+                    FieldValue::Integer(2)
+                ]
+            );
+        }
+        assert_eq!(ds.layers[1].features[1].attributes[0], FieldValue::Text("b".into()));
+    }
+
+    #[test]
+    fn integers_at_the_ends_of_the_64_bit_range_stay_integers() {
+        use crate::ops::vector_schema::OgrFieldType;
+        // GDAL 3.13.2's TopoJSON reader reads them as integers, where its GeoJSON reader takes
+        // `i64::MIN` for a clamped real.
+        let (min, max) = (i64::MIN, i64::MAX);
+        let props =
+            [json!({"min": min, "max": max, "mins": [min, 1], "maxs": [max]}), json!({"min": 1, "max": 1, "mins": [1], "maxs": [1]})];
+        let geometries: Vec<Value> = props.iter().map(|p| json!({"type": "Point", "coordinates": [1, 2], "properties": p})).collect();
+        let doc = json!({"type": "Topology", "arcs": [], "objects": {"pts": {"type": "GeometryCollection", "geometries": geometries}}});
+        let ds = crate::memory::open_vector_bytes(doc.to_string().into_bytes(), "ends.topojson", &Default::default()).unwrap();
+        let layer = &ds.layers[0];
+        let types: Vec<OgrFieldType> = (1..layer.schema.len()).map(|i| ds.ogr_type(layer, i).field_type).collect();
+        assert_eq!(types, [OgrFieldType::Integer64, OgrFieldType::Integer64, OgrFieldType::Integer64List, OgrFieldType::Integer64List]);
+        assert_eq!(
+            layer.features[0].attributes[1..],
+            [
+                FieldValue::Integer(min),
+                FieldValue::Integer(max),
+                FieldValue::Text(format!("[{min},1]")),
+                FieldValue::Text(format!("[{max}]"))
+            ]
+        );
     }
 
     #[test]

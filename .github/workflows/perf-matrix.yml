@@ -8,6 +8,7 @@ name: perf matrix
 #   /perf-matrix                                   every format but the vector writes, vector-ops and the real data, one sample per tool (--quick)
 #   /perf-matrix geoparquet --only geoarrow        one format; options of `perf_matrix.py run`
 #   /perf-matrix zarr --access window band --quick
+#   /perf-matrix counts                            bytes and requests of the COUNT_CASES HTTP reads against the base build (perf_matrix.py counts)
 #
 # or from the Actions tab (pull request number and the same arguments). The trusted `prepare` job caches the base branch's
 # fixtures and build. The `run` jobs, one per format in parallel, execute pull request code with read-only repository and
@@ -90,12 +91,14 @@ jobs:
           [[ "$args" =~ ^[A-Za-z0-9_.\ -]*$ ]] || { echo "Arguments may hold letters, digits, _ . - and spaces"; exit 1; }
           read -ra words <<< "$args"
           case "${words[0]:-}" in
-            geotiff|zarr|geoparquet|flatgeobuf|geopackage|shapefile|geojson|geojsonseq|csv|geopackage-tiles|geotiff-write|zarr-write|geoparquet-write|flatgeobuf-write|geopackage-write|warp|terrain|rasterize|zonal|vectorize|vector-ops|geotiff-real|geoparquet-real) formats=${words[0]}; rest=("${words[@]:1}") ;;
-            "" ) formats="geotiff zarr geoparquet flatgeobuf geopackage shapefile geojson geojsonseq csv geopackage-tiles geotiff-write zarr-write warp terrain rasterize zonal vectorize"; rest=(--quick) ;;
+            geotiff|zarr|geoparquet|flatgeobuf|geopackage|shapefile|geojson|geojsonseq|csv|geopackage-tiles|grib|netcdf|hdf5|jpeg2000|geotiff-write|zarr-write|geoparquet-write|flatgeobuf-write|geopackage-write|warp|terrain|rasterize|zonal|vectorize|vector-ops|cli|cli-vector|geotiff-real|geoparquet-real|osm) formats=${words[0]}; rest=("${words[@]:1}") ;;
+            counts) formats=counts; rest=("${words[@]:1}")
+              [[ "${rest[*]}" =~ ^(--timeout\ ([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*))?$ ]] || { echo "/perf-matrix counts takes only --timeout SECONDS"; exit 1; } ;;
+            "" ) formats="geotiff zarr geoparquet flatgeobuf geopackage shapefile geojson geojsonseq csv geopackage-tiles grib netcdf hdf5 jpeg2000 geotiff-write zarr-write warp terrain rasterize zonal vectorize cli cli-vector"; rest=(--quick) ;;
             # Options alone go to the read formats, whose options they are; a write format or an
             # operation is named.
-            -*) formats="geotiff zarr geoparquet flatgeobuf geopackage shapefile geojson geojsonseq csv geopackage-tiles"; rest=("${words[@]}") ;;
-            *) echo "The first word is a format: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv, geopackage-tiles, geotiff-write, zarr-write, geoparquet-write, flatgeobuf-write, geopackage-write, warp, terrain, rasterize, zonal, vectorize, vector-ops, geotiff-real or geoparquet-real"; exit 1 ;;
+            -*) formats="geotiff zarr geoparquet flatgeobuf geopackage shapefile geojson geojsonseq csv geopackage-tiles grib netcdf hdf5 jpeg2000"; rest=("${words[@]}") ;;
+            *) echo "The first word is a format: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv, geopackage-tiles, grib, netcdf, hdf5, jpeg2000, geotiff-write, zarr-write, geoparquet-write, flatgeobuf-write, geopackage-write, warp, terrain, rasterize, zonal, vectorize, vector-ops, cli, cli-vector, geotiff-real, geoparquet-real or osm"; exit 1 ;;
           esac
           for w in "${rest[@]}"; do
             case "$w" in --out|--dir|--base|--format|--allow-battery) echo "$w is set by the workflow"; exit 1 ;; esac
@@ -116,9 +119,10 @@ jobs:
       - uses: mamba-org/setup-micromamba@v3
         with:
           environment-name: perf
-          # The GDAL of the matrix's published runs; pyogrio and PyArrow for the vector formats,
-          # zarr-python for the Zarr fixtures, affine for terrio.rio (installed with --no-deps).
-          create-args: python=3.12 gdal=3.13.3 libgdal-core=3.13.3 libgdal-arrow-parquet pyogrio pyarrow zarr>=3 numpy>=1.21 affine>=2.3 pip maturin
+          # The GDAL of the matrix's published runs and its GRIB, JPEG 2000 (GRIB's JPEG 2000
+          # messages), netCDF and HDF5 plugins; pyogrio and PyArrow for the vector formats, zarr-python
+          # for the Zarr fixtures, affine for terrio.rio (installed with --no-deps).
+          create-args: python=3.12 gdal=3.13.3 libgdal-core=3.13.3 libgdal-arrow-parquet libgdal-grib=3.13.3 libgdal-jp2openjpeg=3.13.3 libgdal-netcdf=3.13.3 libgdal-hdf5=3.13.3 pyogrio pyarrow zarr>=3 numpy>=1.21 affine>=2.3 pip maturin
           # Not cached: a cache saved after the pull request's code ran could carry its changes.
           cache-environment: false
       - name: Restore the fixtures
@@ -132,7 +136,12 @@ jobs:
         shell: micromamba-shell {0}
         env:
           FORMATS: ${{ steps.req.outputs.formats }}
-        run: for f in $FORMATS; do python base/scripts/perf_matrix.py fixtures --format "$f" --dir "$RUNNER_TEMP/matrix"; done
+        run: |
+          if [ "$FORMATS" = counts ]; then  # the fixtures of the formats of its cases
+            FORMATS=$(python -c 'import sys; sys.path[:0] = ["base/scripts"]; from perf_matrix import COUNT_CASES; print(*dict.fromkeys(c[0] for c in COUNT_CASES))') && [ -n "$FORMATS" ] \
+              || { echo "/perf-matrix counts needs a base branch whose scripts/perf_matrix.py has COUNT_CASES"; exit 1; }
+          fi
+          for f in $FORMATS; do python base/scripts/perf_matrix.py fixtures --format "$f" --dir "$RUNNER_TEMP/matrix"; done
       - if: steps.fixtures.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
@@ -195,9 +204,10 @@ jobs:
       - uses: mamba-org/setup-micromamba@v3
         with:
           environment-name: perf
-          # The GDAL of the matrix's published runs; pyogrio and PyArrow for the vector formats,
-          # zarr-python for the Zarr fixtures, affine for terrio.rio (installed with --no-deps).
-          create-args: python=3.12 gdal=3.13.3 libgdal-core=3.13.3 libgdal-arrow-parquet pyogrio pyarrow zarr>=3 numpy>=1.21 affine>=2.3 pip maturin
+          # The GDAL of the matrix's published runs and its GRIB, JPEG 2000 (GRIB's JPEG 2000
+          # messages), netCDF and HDF5 plugins; pyogrio and PyArrow for the vector formats, zarr-python
+          # for the Zarr fixtures, affine for terrio.rio (installed with --no-deps).
+          create-args: python=3.12 gdal=3.13.3 libgdal-core=3.13.3 libgdal-arrow-parquet libgdal-grib=3.13.3 libgdal-jp2openjpeg=3.13.3 libgdal-netcdf=3.13.3 libgdal-hdf5=3.13.3 pyogrio pyarrow zarr>=3 numpy>=1.21 affine>=2.3 pip maturin
           # Not cached: a cache saved after the pull request's code ran could carry its changes.
           cache-environment: false
       - name: Restore the prepared fixtures
@@ -228,8 +238,13 @@ jobs:
         run: |
           mkdir -p out
           read -ra args <<< "$ARGS"
-          python base/scripts/perf_matrix.py run --format "$FORMAT" "${args[@]}" --dir "$RUNNER_TEMP/matrix" \
-            --base "$RUNNER_TEMP/terrio-base" --out "out/$FORMAT.jsonl" > "out/$FORMAT.log" 2>&1 || { tail -n 20 "out/$FORMAT.log"; exit 1; }
+          if [ "$FORMAT" = counts ]; then  # the counts table is the report
+            python base/scripts/perf_matrix.py counts "${args[@]}" --dir "$RUNNER_TEMP/matrix" --base "$RUNNER_TEMP/terrio-base" \
+              --out out/counts > out/counts.txt 2> out/counts.log || { tail -n 20 out/counts.log; exit 1; }
+          else
+            python base/scripts/perf_matrix.py run --format "$FORMAT" "${args[@]}" --dir "$RUNNER_TEMP/matrix" \
+              --base "$RUNNER_TEMP/terrio-base" --out "out/$FORMAT.jsonl" > "out/$FORMAT.log" 2>&1 || { tail -n 20 "out/$FORMAT.log"; exit 1; }
+          fi
       - name: Write the report
         if: always()
         shell: micromamba-shell {0}
@@ -239,7 +254,7 @@ jobs:
           mkdir -p out
           if [ -f "out/$FORMAT.jsonl" ]; then
             python base/scripts/perf_matrix.py report "out/$FORMAT.jsonl" > "out/$FORMAT.txt"
-          else
+          elif [ ! -s "out/$FORMAT.txt" ]; then  # `counts` wrote its table there
             echo "The run failed before any result: see the run's log." > "out/$FORMAT.txt"
           fi
           {
@@ -303,6 +318,12 @@ jobs:
 
           def header(idx: int, total: int) -> str:
               part = f" ({idx}/{total})" if total > 1 else ""
+              if idx == 1 and formats == ["counts"]:
+                  return (
+                      f"### Performance matrix{part}: {head} against base {base}\n\n"
+                      f"`{spec}` on a GitHub runner ([run]({run_url})): the bytes and requests of the "
+                      f"COUNT_CASES reads over HTTP, this build against the base branch's, terrio alone.\n"
+                  )
               if idx == 1:
                   return (
                       f"### Performance matrix{part}: {head} against base {base}\n\n"

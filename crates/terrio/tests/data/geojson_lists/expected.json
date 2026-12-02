@@ -403,6 +403,46 @@
     null,
     null
    ]
+  },
+  "date_then_string": {
+   "type": "String",
+   "subtype": "None",
+   "values": [
+    "2020-01-01",
+    "x",
+    null,
+    null
+   ]
+  },
+  "string_then_datetime": {
+   "type": "String",
+   "subtype": "None",
+   "values": [
+    "x",
+    "2020-01-31T10:20:30",
+    null,
+    null
+   ]
+  },
+  "time_then_string": {
+   "type": "String",
+   "subtype": "None",
+   "values": [
+    "10:20:30",
+    "x",
+    null,
+    null
+   ]
+  },
+  "date_then_time": {
+   "type": "String",
+   "subtype": "JSON",
+   "values": [
+    "2020-01-01",
+    "10:20:30",
+    null,
+    null
+   ]
   }
  }
 }
