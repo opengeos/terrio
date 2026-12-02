@@ -81,6 +81,17 @@ impl Default for ContourOptions {
     }
 }
 
+/// Parses a fixed contour level as `gdal_contour -fl` reads it: a number, or `min`/`max` in any
+/// case for the raster's minimum or maximum. Those two return the `f64::MIN` and `f64::MAX`
+/// placeholders that [`ContourOptions::levels`] reads, as GDAL's `FIXED_LEVELS` does.
+pub fn parse_level(text: &str) -> Result<f64> {
+    match text.trim() {
+        t if t.eq_ignore_ascii_case("min") => Ok(f64::MIN),
+        t if t.eq_ignore_ascii_case("max") => Ok(f64::MAX),
+        t => t.parse().map_err(|_| Error::InvalidArgument(format!("invalid contour level '{t}'"))),
+    }
+}
+
 /// Extracts contour lines, or with [`ContourOptions::polygons`] the polygons between consecutive
 /// levels, preserving the raster's CRS and full affine geotransform. Values are interpolated
 /// between pixel centres, extending to pixel edges at raster/nodata boundaries as GDAL does.
@@ -105,7 +116,7 @@ impl Default for ContourOptions {
 /// use terrio::ops::contour::{contour, ContourOptions};
 /// let dem = terrio::open_raster("dem.tif")?;
 /// let lines = contour(&dem, &ContourOptions { interval: Some(10.0), ..Default::default() })?;
-/// let bands = contour(&dem, &ContourOptions { interval: Some(10.0), polygons: true, ..Default::default() })?;
+/// let bands = contour(&dem, &ContourOptions { interval: Some(10.0), polygons: true, layer_name: "contour_bands".into(), ..Default::default() })?;
 /// terrio::write_vector(&[lines, bands], "contours.gpkg", &Default::default())?;
 /// # Ok::<(), terrio::Error>(())
 /// ```
@@ -149,8 +160,13 @@ pub fn contour(ds: &RasterDataset, options: &ContourOptions) -> Result<Layer> {
     }
     let r = &ds.raster;
     let values = super::BandView::of(r, options.band - 1);
-    // GDALContourGenerateEx compares Float32 nodata at the band's stored precision.
-    let stored = |v: f64| if r.data_type == crate::DataType::F32 { v as f32 as f64 } else { v };
+    // GDALContourGenerateEx compares Float32 nodata at the band's stored precision, clamping a
+    // finite value outside the Float32 range to it (`GDALAdjustValueToDataType`).
+    let stored = |v: f64| match r.data_type {
+        crate::DataType::F32 if v.is_finite() => v.clamp(-f32::MAX as f64, f32::MAX as f64) as f32 as f64,
+        crate::DataType::F32 => v as f32 as f64,
+        _ => v,
+    };
     let nodata = if options.ignore_nodata { None } else { options.nodata.or_else(|| ds.band_nodata(options.band)) };
     let nodata = nodata.map(stored);
     let valid = |v: f64| v.is_finite() && nodata.is_none_or(|nd| v != nd);
@@ -695,7 +711,22 @@ impl Merger {
 /// A ring and the rings directly inside it (GDAL's `PolygonRingAppender::Ring`).
 struct RingNode {
     points: Vec<Position>,
+    /// Smallest and largest y of `points`.
+    y_span: (f64, f64),
     children: Vec<RingNode>,
+}
+
+impl RingNode {
+    fn new(points: Vec<Position>) -> Self {
+        let y_span = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
+        Self { points, y_span, children: Vec::new() }
+    }
+
+    /// Whether `y` is within the half-open y-span `[min, max)` that [`inside`] can count a
+    /// crossing in; outside it the winding number is zero.
+    fn spans(&self, y: f64) -> bool {
+        self.y_span.0 <= y && y < self.y_span.1
+    }
 }
 
 /// Whether the first point of `ring` is inside `other`, by winding number.
@@ -745,12 +776,17 @@ fn partition<T>(v: &mut [T], keep: impl Fn(&T) -> bool) -> usize {
 }
 
 /// Nests a ring under the innermost ring containing it, adopting the rings it contains.
+///
+/// A ring's first point outside another ring's y-span crosses none of its edges under the
+/// half-open rule of [`inside`], so the span is tested first. This skips the winding test without
+/// changing any result, which keeps the nesting fast for bands fragmented into many rings.
 fn nest(mut list: &mut Vec<RingNode>, points: Vec<Position>) {
-    while let Some(i) = list.iter().position(|r| inside(&points, &r.points)) {
+    let y = points[0].1;
+    while let Some(i) = list.iter().position(|r| r.spans(y) && inside(&points, &r.points)) {
         list = &mut list[i].children;
     }
-    let mut node = RingNode { points, children: Vec::new() };
-    let split = partition(list, |r| !inside(&r.points, &node.points));
+    let mut node = RingNode::new(points);
+    let split = partition(list, |r| !(node.spans(r.points[0].1) && inside(&r.points, &node.points)));
     node.children.extend(list.drain(split..));
     list.push(node);
 }

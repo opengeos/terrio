@@ -32,9 +32,7 @@ impl ContourLevel {
     fn value(self) -> PyResult<f64> {
         match self {
             Self::Number(v) => Ok(v),
-            Self::Text(t) if t.eq_ignore_ascii_case("min") => Ok(f64::MIN),
-            Self::Text(t) if t.eq_ignore_ascii_case("max") => Ok(f64::MAX),
-            Self::Text(t) => Err(pyo3::exceptions::PyValueError::new_err(format!("invalid contour level '{t}'"))),
+            Self::Text(t) => lines::parse_level(&t).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string())),
         }
     }
 }

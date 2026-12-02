@@ -697,11 +697,7 @@ pub struct ContourArgs {
 
 /// A fixed contour level: a number, or `min`/`max` for the raster's range.
 fn parse_contour_level(text: &str) -> std::result::Result<f64, String> {
-    match text.trim() {
-        t if t.eq_ignore_ascii_case("min") => Ok(f64::MIN),
-        t if t.eq_ignore_ascii_case("max") => Ok(f64::MAX),
-        t => t.parse().map_err(|_| format!("invalid contour level '{t}'")),
-    }
+    terrio::ops::contour::parse_level(text).map_err(|e| e.to_string())
 }
 
 pub fn contour(a: ContourArgs) -> Result<()> {

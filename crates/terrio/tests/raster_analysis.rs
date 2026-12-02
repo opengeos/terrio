@@ -1212,3 +1212,38 @@ fn zonal_reducer_rejects_bad_grids_and_empty_stats() {
         assert!(matches!(e, terrio::Error::Crs(_)) && e.to_string().contains("both declare a CRS"), "{e}");
     }
 }
+
+#[test]
+fn contour_float32_nodata_override_beyond_the_float32_range_is_clamped() {
+    // GDAL 3.12.1 `gdal_contour -p -snodata 1e40 -i 1e37` on a Float32 raster whose centre is
+    // FLT_MAX: the override is clamped to FLT_MAX (GDALAdjustValueToDataType), so the centre is
+    // nodata and only the band below 1e37 is written, around a hole.
+    let mut values = vec![1.0; 16];
+    for i in [5, 6, 9, 10] {
+        values[i] = f32::MAX as f64;
+    }
+    let cfg = RasterConfig { cols: 4, rows: 4, data_type: DataType::F32, ..Default::default() };
+    let mut r = RasterDataset::new(Raster::from_data(cfg, values).unwrap(), false);
+    r.set_geo_transform([0.0, 1.0, 0.0, 4.0, 0.0, -1.0]);
+    let options = ContourOptions { interval: Some(1e37), nodata: Some(1e40), polygons: true, ..Default::default() };
+    assert_bands(&contour(&r, &options).unwrap(), &[(0, 1., 1e37, 1, 2, 50, 12.)]);
+}
+
+#[test]
+fn contour_polygon_lower_level_can_exceed_the_upper_level_as_in_gdal() {
+    // GDAL 3.12.1 `gdal_contour -p -inodata -fl 0 10 20`: the range excludes the declared nodata
+    // 5 even though it is contoured, so the range starts at 100 and the band holding the 5 pixels
+    // is written with ELEV_MIN 100 and ELEV_MAX 10. Kept for parity with GDAL.
+    let r = raster(3, 3, 1, &[5., f64::NAN, 100., 5., f64::NAN, 100., 5., f64::NAN, 100.], Some(5.));
+    let options = ContourOptions { levels: vec![0., 10., 20.], ignore_nodata: true, polygons: true, ..Default::default() };
+    assert_bands(&contour(&r, &options).unwrap(), &[(0, 100., 10., 1, 1, 17, 3.)]);
+}
+
+#[test]
+fn contour_levels_parse_numbers_and_min_max_words() {
+    use terrio::ops::contour::parse_level;
+    assert_eq!(parse_level(" 12.5 ").unwrap(), 12.5);
+    assert_eq!(parse_level("MIN").unwrap(), f64::MIN);
+    assert_eq!(parse_level("max").unwrap(), f64::MAX);
+    assert!(parse_level("lowest").unwrap_err().to_string().contains("invalid contour level 'lowest'"));
+}

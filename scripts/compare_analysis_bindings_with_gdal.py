@@ -49,6 +49,9 @@ def ring_area(points):
     xy = np.asarray(points, dtype=float)[:, :2]
     if len(xy) < 3:
         return 0.0
+    # Shoelace area is translation-invariant; centring on the first vertex avoids cancellation far
+    # from the origin.
+    xy = xy - xy[0]
     x, y = xy[:, 0], xy[:, 1]
     return abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))) / 2
 

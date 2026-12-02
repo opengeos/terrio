@@ -20,9 +20,7 @@ impl ContourLevel {
     fn value(self) -> Result<f64, JsError> {
         match self {
             Self::Number(v) => Ok(v),
-            Self::Text(t) if t.eq_ignore_ascii_case("min") => Ok(f64::MIN),
-            Self::Text(t) if t.eq_ignore_ascii_case("max") => Ok(f64::MAX),
-            Self::Text(t) => Err(JsError::new(&format!("invalid contour level '{t}'"))),
+            Self::Text(t) => lines::parse_level(&t).map_err(|e| JsError::new(&e.to_string())),
         }
     }
 }
