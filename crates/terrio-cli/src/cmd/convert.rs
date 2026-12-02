@@ -75,9 +75,9 @@ pub struct Args {
     /// with the GDAL backend only; GDAL drivers also take `--lco` as GDAL defines it.
     #[arg(long = "dsco", value_name = "KEY=VALUE")]
     dataset_options: Vec<String>,
-    /// A raster creation option, as GDAL names it: `KEY=VALUE` (Zarr: FORMAT=ZARR_V2|ZARR_V3,
-    /// COMPRESS=NONE|GZIP|ZSTD, and ZLIB in v2; netCDF: FORMAT=NC|NC2|NC5; PMTiles and MBTiles:
-    /// TILE_FORMAT, RESAMPLING, ZOOM_LEVEL_STRATEGY, MINZOOM, MAXZOOM, QUALITY, NAME, DESCRIPTION, TYPE).
+    /// A raster creation option, as GDAL names it: `KEY=VALUE` (Zarr: FORMAT=ZARR_V2|ZARR_V3;
+    /// netCDF: FORMAT=NC|NC2|NC5; PMTiles and MBTiles: TILE_FORMAT, RESAMPLING,
+    /// ZOOM_LEVEL_STRATEGY, MINZOOM, MAXZOOM, QUALITY, NAME, DESCRIPTION, TYPE).
     #[arg(long = "co", value_name = "KEY=VALUE")]
     raster_options: Vec<String>,
     /// Tile archives (PMTiles, MBTiles, MVT): the lowest zoom level written.
