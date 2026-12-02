@@ -22,7 +22,8 @@ time ratios by axis, so a round of optimization starts from the slow areas, not 
 run, interleaved with this one and GDAL: the report then gives this build's time against the base.
 
 Formats: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv,
-geopackage-tiles (GeoPackage tile pyramids, PNG and WebP files), grib; geotiff-write, zarr-write,
+geopackage-tiles (GeoPackage tile pyramids, PNG and WebP files), grib, netcdf, hdf5 (a variable
+of a netCDF-4 file read as HDF5); geotiff-write, zarr-write,
 geoparquet-write, flatgeobuf-write and geopackage-write: writes of the GeoTIFF and GeoParquet
 fixtures, each compared with GDAL's output; the operations
 warp and terrain, which run on a GeoTIFF fixture and compare their output with GDAL's pixel by
@@ -31,7 +32,7 @@ GeoTIFF fixture per polygon, compared zone by zone; vectorize (polygonize and co
 vector-ops (reproject, simplify, clip and buffer of the FlatGeobuf fixtures), compared by feature id;
 cli and cli-vector: terrio's commands against GDAL's programs, each a process, outputs compared. Needs terrio's Python module (a release
 build: `maturin develop --release` in python/), GDAL's Python bindings (with its GRIB and
-JP2OpenJPEG drivers for grib), pyogrio and PyArrow
+JP2OpenJPEG drivers for grib, netCDF and HDF5 drivers for netcdf and hdf5), pyogrio and PyArrow
 (the vector formats) and zarr-python 3 (Zarr fixtures) in one environment.
 Fixtures and results stay in --dir, out of the repository. docs/benchmarks.md describes the method.
 
@@ -4810,6 +4811,254 @@ PATHS["grib"] = [
     "python/src/pixel.rs",
     "python/src/raster.rs",
 ]
+
+
+# =============================================================================================
+# netCDF and HDF5
+
+
+class NetCdf(GeoTiff):
+    """netCDF fixtures (classic and netCDF-4, by compression, chunking and type) and reads of one variable.
+
+    GDAL's netCDF driver (GDAL 3.13.3) writes each fixture with its multidimensional API: a 2-D
+    variable `a` (y, x), then the variable read, `b` (time, y, x), of three time steps of the
+    GeoTIFF fixtures' `terrain` data in EPSG:32631 with a `_FillValue`. GDAL's raster API would
+    write one variable per band instead, each a subdataset. The y coordinate increases, as in GDAL's
+    own netCDF writes and most CF files, so both tools turn the grid north-up. Both read `b` by its
+    subdataset name (`NETCDF:"file.nc":b`), as a variable of a file with several is read, its time
+    steps as bands: a reader that decodes every variable pays for `a` too. netCDF-4 DEFLATE has
+    GDAL's shuffle filter.
+    """
+
+    # name: (file format, dtype, chunk (time, y, x) or None for contiguous, compress)
+    FIXTURES = {
+        "nc3_f32": ("NC", "float32", None, "NONE"),
+        "nc4_f32": ("NC4", "float32", None, "NONE"),
+        "nc4_f32_deflate_c512": ("NC4", "float32", (1, 512, 512), "DEFLATE"),
+        "nc4_f32_deflate_c256": ("NC4", "float32", (1, 256, 256), "DEFLATE"),
+        "nc4_f32_deflate_rows": ("NC4", "float32", (1, 1, 2048), "DEFLATE"),
+        "nc4_f32_deflate_t3": ("NC4", "float32", (3, 512, 512), "DEFLATE"),
+        "nc4_i16_deflate_c512": ("NC4", "int16", (1, 512, 512), "DEFLATE"),
+    }
+    # As GeoTIFF's, with `band` (one time step) in place of an overview: netCDF has none.
+    ACCESS = ["window", "windows16", "full", "band", "threads4"]
+    EXT = ".nc"
+    SIZE, STEPS = 2048, 3
+    FLIPS = True  # the readers turn the file's south-up rows north-up
+    BAND = 2  # the time step `band` reads, as a band number (from 1)
+
+    @staticmethod
+    def subdataset(path: str) -> str:
+        """The name of a fixture's variable `b`, as GDAL and terrio open it.
+
+        Args:
+            path: The fixture's path or URL (`/vsicurl/` prefixed for GDAL).
+
+        Returns:
+            Its subdataset name.
+        """
+        return f'NETCDF:"{path}":b'
+
+    @classmethod
+    def axes(cls, name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        fmt, dtype, chunk, compress = cls.FIXTURES[name]
+        codec = compress.lower() + ("+shuffle" if compress == "DEFLATE" else "")
+        return {
+            "codec": codec if cls.EXT == ".h5" else f"{fmt}/{codec}",  # an HDF5 file has no netCDF format
+            "dtype": dtype,
+            "layout": ("chunk " + "x".join(map(str, chunk)) if chunk else "contiguous") + f"/{cls.STEPS} steps",
+        }
+
+    @staticmethod
+    def write(path: Path, fmt: str, data, chunk: tuple[int, int, int] | None, compress: str) -> None:
+        """Writes a fixture: the variables `a` and `b` on a south-up grid.
+
+        Args:
+            path: The file to write.
+            fmt: GDAL's netCDF `FORMAT`: `NC` (classic) or `NC4`.
+            data: `b`'s values, `(time, y, x)`, north-up; `a` is minus its first step.
+            chunk: `b`'s chunk shape, or `None` for contiguous storage.
+            compress: `NONE` or `DEFLATE`.
+        """
+        import numpy as np
+        from osgeo import gdal, osr
+
+        gdal.UseExceptions()
+        steps, size, _ = data.shape
+        srs = osr.SpatialReference()
+        srs.ImportFromEPSG(32631)
+        ds = gdal.GetDriverByName("netCDF").CreateMultiDimensional(str(path), [], [f"FORMAT={fmt}"])
+        root = ds.GetRootGroup()
+        time_, y, x = (root.CreateDimension("time", None, None, steps),
+                       root.CreateDimension("y", gdal.DIM_TYPE_HORIZONTAL_Y, None, size),
+                       root.CreateDimension("x", gdal.DIM_TYPE_HORIZONTAL_X, None, size))
+        f64 = gdal.ExtendedDataType.Create(gdal.GDT_Float64)
+        # Cell centres of the GeoTIFF fixtures' grid (500000, 5000000 top left, 10 m), y increasing.
+        for dim, values in ((time_, np.arange(steps, dtype="float64")),
+                            (y, 5000000 - 10 * size + 5 + 10 * np.arange(size, dtype="float64")),
+                            (x, 500005 + 10 * np.arange(size, dtype="float64"))):
+            root.CreateMDArray(dim.GetName(), [dim], f64).Write(values)
+        kind = gdal.ExtendedDataType.Create(gdal.GDT_Float32 if data.dtype == "float32" else gdal.GDT_Int16)
+        opts = [] if chunk is None else ["BLOCKSIZE=" + ",".join(map(str, chunk))]
+        opts += ["COMPRESS=DEFLATE", "ZLEVEL=4"] if compress == "DEFLATE" else []
+        nodata = -9999 if data.dtype == "float32" else -32768
+        for name, dims, values in (("a", [y, x], -data[0][::-1]), ("b", [time_, y, x], data[:, ::-1])):
+            arr = root.CreateMDArray(name, dims, kind, opts if name == "b" else [])
+            arr.SetNoDataValueDouble(nodata)
+            arr.SetSpatialRef(srs)
+            arr.Write(np.ascontiguousarray(values))
+
+    @classmethod
+    def make(cls, out: Path) -> None:
+        """Writes the format's fixtures that are not there yet, and its warm-up file.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        import numpy as np
+
+        warm = terrain(np, 256, 1, "float32")
+        publish(out / f"_warmup{cls.EXT}", lambda tmp: cls.write(tmp, "NC4", warm, (1, 256, 256), "DEFLATE"))
+        for name, (fmt, dtype, chunk, compress) in cls.FIXTURES.items():
+            path = out / f"{name}{cls.EXT}"
+            if path.exists():
+                continue
+            data = terrain(np, cls.SIZE, cls.STEPS, dtype)
+            publish(path, lambda tmp: cls.write(tmp, fmt, data, chunk, compress))
+            print(f"{path.name}: {path.stat().st_size >> 20} MB", flush=True)
+
+    @classmethod
+    def meta(cls, path: Path, access: str) -> dict | None:
+        """What a read of a fixture needs: the bytes of `b`'s chunks it touches, or its values.
+
+        A chunked variable's chunks are located by GDAL (`GetRawBlockInfo`) and each counted
+        once. A contiguous one is read at any granularity: its `need_bytes` is the values the read
+        covers, which a reader of whole rows exceeds. `a` is never needed.
+
+        Args:
+            path: The fixture.
+            access: The access pattern.
+
+        Returns:
+            `size`, `xsize`, `ysize` and `need_bytes`, or `None` for an access netCDF does not
+            have (such as `overview`).
+        """
+        if access not in cls.ACCESS:
+            return None
+        import numpy as np
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        arr = gdal.OpenEx(str(path), gdal.OF_MULTIDIM_RASTER).GetRootGroup().OpenMDArray("b")
+        steps, size, _ = (d.GetSize() for d in arr.GetDimensions())
+        wins = {"window": windows(size, 1), "windows16": windows(size, 16), "threads4": windows(size, 16)}.get(access, [(0, 0, size, size)])
+        bands = [cls.BAND - 1] if access == "band" else range(steps)
+        ct, ch, cw = arr.GetBlockSize()
+        if not ch:  # contiguous
+            covered = np.zeros((size, size), bool)
+            for x, y, w, h in wins:
+                covered[y : y + h, x : x + w] = True
+            need = int(covered.sum()) * len(bands) * arr.GetDataType().GetSize()
+        else:
+            # Flipped, the raster's rows [y, y + h) are the file's [size - y - h, size - y).
+            rows = [(size - y - h, size - y) if cls.FLIPS else (y, y + h) for _, y, _, h in wins]
+            chunks = {
+                (b // ct, cy, cx)
+                for b in bands
+                for (x, _, w, _), (r0, r1) in zip(wins, rows)
+                for cy in range(r0 // ch, (r1 - 1) // ch + 1)
+                for cx in range(x // cw, (x + w - 1) // cw + 1)
+            }
+            need = sum(arr.GetRawBlockInfo(list(c)).GetSize() for c in chunks)
+        return {"size": size, "xsize": size, "ysize": size, "need_bytes": need}
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
+        """How a tool reads a fixture in an access pattern: GeoTIFF's reads of variable `b`.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The access pattern.
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            `(open, items, check, warm)`, as `GeoTiff.reader`'s.
+        """
+        _, items, check, (_, warm_read) = GeoTiff.reader(tool, "full" if access == "band" else access, meta)
+        if tool == "terrio":
+            import terrio.rio as rio
+
+            def open_(p):
+                return rio.open(cls.subdataset(p))
+
+            def band(ds):
+                return ds.read(cls.BAND)
+        else:
+            from osgeo import gdal
+
+            gdal.UseExceptions()
+
+            def open_(p):
+                return gdal.Open(cls.subdataset(p if p.startswith("/") else "/vsicurl/" + p))
+
+            def band(ds):
+                return ds.GetRasterBand(cls.BAND).ReadAsArray()
+
+        return open_, [band] if access == "band" else items, check, (open_, warm_read)
+
+
+class Hdf5(NetCdf):
+    """netCDF-4 fixtures named `.h5`, read with GDAL's HDF5 driver and terrio's (`HDF5:"file.h5"://b`).
+
+    The files are those `NetCdf` writes; under an HDF5 name, GDAL and terrio read them as HDF5
+    datasets, without the netCDF conventions: neither finds the CRS or the geotransform, and both
+    read the rows as stored, south-up.
+    """
+
+    FIXTURES = {name: NetCdf.FIXTURES[name] for name in ("nc4_f32", "nc4_f32_deflate_c512", "nc4_f32_deflate_t3")}
+    EXT = ".h5"
+    FLIPS = False
+
+    @staticmethod
+    def subdataset(path: str) -> str:
+        """The name of a fixture's dataset `b`, as GDAL and terrio open it.
+
+        Args:
+            path: The fixture's path or URL (`/vsicurl/` prefixed for GDAL).
+
+        Returns:
+            Its subdataset name.
+        """
+        return f'HDF5:"{path}"://b'
+
+
+FORMATS["netcdf"], FORMATS["hdf5"] = NetCdf, Hdf5
+PATHS["netcdf"] = [
+    "crates/terrio/src/drivers/netcdf.rs",
+    "crates/terrio/src/drivers/hdf5.rs",  # a netCDF-4 file's HDF5 structure
+    "crates/terrio/src/drivers/cf.rs",  # the CRS of a CF grid mapping
+    "crates/terrio/src/drivers/mod.rs",  # `open_subdataset`
+    "crates/terrio/src/dataset.rs",  # a subdataset name's open
+    "crates/terrio/src/formats.rs",  # the driver found by name and content
+    "crates/terrio/src/drivers/common.rs",
+    "crates/terrio/src/drivers/nodata.rs",  # `apply_pam`: every read looks for a sidecar, though none is written
+    "crates/terrio/src/declared.rs",  # the variable's declared size, checked before its values are read
+    "python/python/terrio/rio/*",
+    "python/src/pixel.rs",
+    "python/src/raster.rs",
+]
+# A 3-D HDF5 dataset has no georeferencing: `cf.rs` is not read.
+PATHS["hdf5"] = [p for p in PATHS["netcdf"] if not p.endswith(("/netcdf.rs", "/cf.rs"))] + ["crates/terrio/src/drivers/hdfeos.rs"]
+
+
 
 
 # =============================================================================================

@@ -223,7 +223,7 @@ Vector geometry normalization also requires GDAL built with GEOS. Missing GEOS o
 normalization produces a validation failure and receives no ratio.
 
 ```sh
-conda create -n terrio-benchmark -c conda-forge gdal=3.13.3 libgdal-arrow-parquet=3.13.3 libgdal-grib=3.13.3 libgdal-jp2openjpeg=3.13.3 numpy
+conda create -n terrio-benchmark -c conda-forge gdal=3.13.3 libgdal-arrow-parquet=3.13.3 libgdal-grib=3.13.3 libgdal-jp2openjpeg=3.13.3 libgdal-netcdf=3.13.3 libgdal-hdf5=3.13.3 numpy
 conda activate terrio-benchmark
 export PROJ_DATA="$CONDA_PREFIX/share/proj"
 scripts/fetch_test_data.sh ../terrio-data
@@ -269,6 +269,7 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | GeoJSON, GeoJSONSeq, CSV | geometry type (100,000 polygons or lines, 500,000 points; CSV geometry as WKT) | all columns streamed (`open_stream`), two columns, all columns read eagerly (`open_vector`) |
 | GeoPackage tiles, PNG, WebP (`geopackage-tiles`) | one 4096 x 4096 RGB image: GeoPackage tiles (PNG, JPEG or WebP, 256 x 256, five zoom levels), a PNG file, a lossless or lossy WebP file | as GeoTIFF's; 8x decimated for the GeoPackages only |
 | GRIB | GRIB2 data representation (simple, complex, complex with second-order spatial differencing, IEEE, PNG, JPEG 2000), 3 or 12 messages of 2048 x 2048 float32 values packed at GDAL's bit width (11 to 16 bits; IEEE float32), read as float64 | as GeoTIFF's, with one message (`band`) in place of an overview |
+| netCDF, HDF5 (`netcdf`, `hdf5`) | classic or netCDF-4 file; contiguous, or chunks of 512 or 256 pixels, of one row, or of 512 pixels spanning the three time steps; DEFLATE with shuffle or none; float32 or int16. `hdf5`: three of the netCDF-4 files named `.h5` | of variable `b` (three 2048 x 2048 time steps as bands): as GeoTIFF's, with one time step (`band`) in place of an overview |
 | GeoTIFF writes (`geotiff-write`) | codec and predictor (none, DEFLATE, LZW and ZSTD with predictor 2 or 3, RGB and YCbCr JPEG), data type, tile size, band or pixel interleave, 1–12 bands | a COG with average overviews, a COG without overviews, a tiled GeoTIFF, the COG with one thread |
 | Zarr writes (`zarr-write`) | codec (none, ZLIB, GZIP, ZSTD), data type, 1 or 12 bands | Zarr v2, Zarr v3, v2 with one thread |
 | GeoParquet writes (`geoparquet-write`) | geometry type (400,000 polygons or lines, 2,000,000 points) | WKB, a covering bbox column, Snappy, row groups of 65,536 rows |
@@ -475,6 +476,28 @@ measured: GRIB1 (GDAL does not write it), CCSDS packing, bitmaps (missing values
 Mercator, Gaussian), several fields in one message, and files with an index (`.idx`). The conda
 environment needs GDAL's `libgdal-grib` and `libgdal-jp2openjpeg` plugins: the warm-up file and a
 fixture hold JPEG 2000 messages.
+
+netCDF fixtures (`netcdf`) are written by GDAL's netCDF driver through its multidimensional API
+(its raster API writes one variable per band): a 2-D variable `a`, then the variable read, `b`, of
+three time steps of 2048 x 2048 `terrain` data in EPSG:32631 with a `_FillValue`, on a grid whose y
+coordinate increases, as in GDAL's own netCDF writes and most CF files, so both tools turn it
+north-up. netCDF-4 DEFLATE has GDAL's shuffle filter. Both tools open `b` by its subdataset name
+(`NETCDF:"file.nc":b`), its time steps as bands, and read it as the GeoTIFF fixtures are, with one
+time step (`band`) in place of an overview, which netCDF does not have. The HDF5 fixtures (`hdf5`)
+are three of the netCDF-4 files named `.h5`, read as `HDF5:"file.h5"://b` by GDAL's HDF5 driver and
+terrio's: without the netCDF conventions, neither finds the CRS or the geotransform, and both read
+the rows as stored, south-up. A read of chunked storage needs the chunks it touches, located with
+GDAL's `GetRawBlockInfo`; a read of contiguous storage needs the values it covers, a lower bound for
+a reader of whole rows. GDAL's netCDF driver always writes DEFLATE with the shuffle filter, so the
+two are not measured apart. terrio decodes the whole variable when it opens it, so a single window
+costs a whole read, and downloads a remote file whole before reading it, once per handle: N threads
+transfer N copies. GDAL reads a remote netCDF file in many small sequential requests (about 3,000 for
+a whole 48 MB variable over the harness's 20 ms round trip, three minutes), so terrio's HTTP reads
+were faster in the author's run, at several times the bytes needed. Not measured: record
+(unlimited) dimensions, groups, other filters (Zstandard, Blosc, fletcher32), packed values
+(`scale_factor`, `add_offset`), north-up files, and HDF5 files not written as netCDF-4 (HDF-EOS,
+HDF4). The conda environment needs GDAL's
+`libgdal-netcdf` and `libgdal-hdf5` plugins.
 
 The worker environment sets `GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` to avoid directory scans,
 `GDAL_HTTP_MERGE_CONSECUTIVE_RANGES=YES` to enable GDAL range merging, and `GDAL_CACHEMAX=512`
