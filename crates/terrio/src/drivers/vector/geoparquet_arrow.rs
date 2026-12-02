@@ -28,8 +28,10 @@ pub struct GeoParquetReadOptions {
     pub columns: Option<Vec<String>>,
     /// Only the rows whose bounding box intersects `(min_x, min_y, max_x, max_y)`, in the file's
     /// CRS: whole row groups are skipped by covering or native geometry statistics, and rows by covering
-    /// values (or by their geometries' bounding boxes without one). An inverted rectangle (its
-    /// corners swapped) is taken by its corners' extent.
+    /// values (or by their geometries' bounding boxes without one). With a covering column,
+    /// opening reads it for every row group whose statistics overlap the rectangle, before the
+    /// first batch, and the other columns are read only of the row groups with rows in the
+    /// rectangle. An inverted rectangle (its corners swapped) is taken by its corners' extent.
     pub bbox: Option<(f64, f64, f64, f64)>,
     /// The most rows in a batch.
     pub batch_size: usize,
@@ -332,7 +334,7 @@ impl GeoParquetBatches {
             Some((_, Filter::Covering(c, _))) => {
                 (Some(ProjectionMask::roots(&descr, index(c))), ProjectionMask::roots(&descr, wanted.iter().copied()))
             }
-            _ => (None, mask.clone()),
+            _ => (None, mask),
         };
         // A projected batch is in source-root order, even when names repeat. The covering
         // pass reads only the wanted roots; otherwise filtering can add another root.
@@ -378,40 +380,82 @@ impl GeoParquetBatches {
         let batch_size = options.batch_size.max(1);
         let out = schema.clone();
         let encoding = primary_col["encoding"].as_str().unwrap_or("WKB").to_ascii_lowercase();
-        let (window_meta, window_mask) = (pmeta.clone(), mask.clone());
-        let decode: DecodeGroup = Box::new(move |g, _| {
-            let err = |e: &dyn std::fmt::Display| perr(e);
-            let read = |mask: &ProjectionMask, selection: Option<RowSelection>| {
-                if geoparquet_zstd::has_zstd(&pmeta, &[g], mask) {
-                    geoparquet_zstd::reader(input.clone(), &pmeta, &file_schema, mask.clone(), vec![g], selection, batch_size)
-                } else {
-                    let mut b = ParquetRecordBatchReaderBuilder::new_with_metadata(input.clone(), meta.clone())
-                        .with_row_groups(vec![g])
-                        .with_projection(mask.clone())
-                        .with_batch_size(batch_size);
-                    if let Some(selection) = selection {
-                        b = b.with_row_selection(selection);
-                    }
-                    b.build()
+        let (window_meta, window_mask) = (pmeta.clone(), main_mask.clone());
+        let read_meta = pmeta.clone();
+        let read_group = move |g: usize, mask: &ProjectionMask, selection: Option<RowSelection>| {
+            if geoparquet_zstd::has_zstd(&read_meta, &[g], mask) {
+                geoparquet_zstd::reader(input.clone(), &read_meta, &file_schema, mask.clone(), vec![g], selection, batch_size)
+            } else {
+                let mut b = ParquetRecordBatchReaderBuilder::new_with_metadata(input.clone(), meta.clone())
+                    .with_row_groups(vec![g])
+                    .with_projection(mask.clone())
+                    .with_batch_size(batch_size);
+                if let Some(selection) = selection {
+                    b = b.with_row_selection(selection);
                 }
-                .map_err(|e| err(&e))
-            };
-            let selection = match (&cover_mask, &filter) {
-                (Some(cover), Some((rect, f))) => {
+                b.build()
+            }
+            .map_err(|e| perr(&e))
+        };
+        // With a covering column, the covering column of the row groups is read first, alone, to
+        // select their rows in the rectangle: the other columns of a row group with none are not
+        // fetched. Its chunks are announced to the prefetcher as many row groups at a time as it
+        // takes at once (one when it is larger), and decoded in parallel.
+        let queue: Vec<(usize, Option<RowSelection>)> = match (&cover_mask, &filter) {
+            (Some(cover), Some((rect, f))) => {
+                let select = |g: usize| -> Result<Option<RowSelection>> {
                     let mut keep = Vec::new();
-                    for batch in read(cover, None)? {
-                        keep.push(f.rows(&batch.map_err(|e| err(&e))?, *rect, &encoding)?);
+                    for batch in read_group(g, cover, None)? {
+                        keep.push(f.rows(&batch.map_err(|e| perr(&e))?, *rect, &encoding)?);
                     }
-                    if keep.iter().all(|k| k.true_count() == 0) {
-                        return Ok(Vec::new());
+                    Ok(keep.iter().any(|k| k.true_count() > 0).then(|| RowSelection::from_filters(&keep)))
+                };
+                let chunks = |g: usize| {
+                    let rg = pmeta.row_group(g);
+                    (0..rg.num_columns()).filter(|&i| cover.leaf_included(i)).map(|i| rg.column(i).byte_range()).collect::<Vec<_>>()
+                };
+                let budget = prefetch.as_ref().map_or(u64::MAX, |p| p.1);
+                let context = crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current());
+                let mut queue = Vec::new();
+                let mut rest = groups.as_slice();
+                while !rest.is_empty() {
+                    let mut ranges = chunks(rest[0]);
+                    let (mut n, mut total) = (1, ranges.iter().fold(0u64, |t, r| t.saturating_add(r.1)));
+                    while let Some(&g) = rest.get(n) {
+                        let more = chunks(g);
+                        total = total.saturating_add(more.iter().fold(0u64, |t, r| t.saturating_add(r.1)));
+                        if total > budget {
+                            break;
+                        }
+                        ranges.extend(more);
+                        n += 1;
                     }
-                    Some(RowSelection::from_filters(&keep))
+                    if let Some((prefetch, _)) = &prefetch {
+                        ranges.sort_unstable();
+                        prefetch(&ranges)?;
+                    }
+                    let (span, next) = rest.split_at(n);
+                    let selections = crate::par::map_range_coarse(n, |i| {
+                        let _scope = context.enter()?;
+                        select(span[i])
+                    });
+                    for (&g, rows) in span.iter().zip(selections) {
+                        if let Some(rows) = rows? {
+                            queue.push((g, Some(rows)));
+                        }
+                    }
+                    rest = next;
                 }
-                _ => None,
-            };
+                queue
+            }
+            _ => groups.into_iter().map(|g| (g, None)).collect(),
+        };
+        let decode: DecodeGroup = Box::new(move |g, selection| {
+            let err = |e: &dyn std::fmt::Display| perr(e);
+            // Without a selection, a filter keeps the rows of each batch.
             let selected = selection.is_some();
             let mut batches = Vec::new();
-            for batch in read(&main_mask, selection)? {
+            for batch in read_group(g, &main_mask, selection)? {
                 let batch = batch.map_err(|e| err(&e))?;
                 let keep = match &filter {
                     Some((rect, f)) if !selected => Some(f.rows(&batch, *rect, &encoding)?),
@@ -432,7 +476,7 @@ impl GeoParquetBatches {
             }
             Ok(batches)
         });
-        let windows = GroupWindows::new(groups.into_iter().map(|g| (g, None)), decode, &window_meta, &window_mask, prefetch);
+        let windows = GroupWindows::new(queue, decode, &window_meta, &window_mask, prefetch);
         Ok(Self { schema, windows, failed: false })
     }
 }
@@ -819,6 +863,91 @@ mod tests {
         let at_open = fetched(&seen.lock().unwrap()) - before;
         assert!(at_open * 5 < data.len(), "{at_open} of {} bytes fetched by an open", data.len());
         drop(unread);
+    }
+
+    /// A remote bbox read fetches the covering column of the row groups whose statistics overlap
+    /// the rectangle, then the other columns of those with rows in it only: a row group whose
+    /// statistics overlap it but which has no row in it costs its covering column alone.
+    #[cfg(remote)]
+    #[test]
+    fn a_remote_bbox_read_fetches_only_the_covering_column_of_row_groups_without_rows_in_it() {
+        use crate::arrow::{GeoParquetReadOptions, open_geoparquet};
+        use arrow_array::{BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray, StructArray};
+        use arrow_schema::{DataType, Field, Fields, Schema};
+        use std::sync::Arc;
+        // 4000 points along x, in 8 row groups of 500, each row with 200 bytes of text. The first
+        // and last points of each row group are far apart, so that every row group's statistics
+        // overlap any rectangle; the one read has rows in row group 3 alone.
+        let n = 4000;
+        let xs: Vec<f64> = (0..n)
+            .map(|i| match i % 500 {
+                0 => -1e4,
+                499 => 1e4,
+                _ => f64::from(i),
+            })
+            .collect();
+        let coords = Fields::from(["xmin", "ymin", "xmax", "ymax"].map(|k| Field::new(k, DataType::Float64, false)).to_vec());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("text", DataType::Utf8, false),
+            Field::new("bbox", DataType::Struct(coords.clone()), false),
+            Field::new("geometry", DataType::Binary, false),
+        ]));
+        let x = Arc::new(Float64Array::from(xs.clone()));
+        let zero = Arc::new(Float64Array::from(vec![0.0; n as usize]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..i64::from(n))),
+                Arc::new(StringArray::from_iter_values((0..n).map(|i| format!("{i:0>200}")))),
+                Arc::new(StructArray::new(coords, vec![x.clone(), zero.clone(), x, zero], None)),
+                Arc::new(BinaryArray::from_iter_values(xs.iter().map(|&x| Geometry::point(x, 0.0).to_wkb()))),
+            ],
+        )
+        .unwrap();
+        let geo = serde_json::json!({"version": "1.1.0", "primary_column": "geometry", "columns": {"geometry": {
+            "encoding": "WKB", "geometry_types": ["Point"],
+            "covering": {"bbox": {"xmin": ["bbox", "xmin"], "ymin": ["bbox", "ymin"], "xmax": ["bbox", "xmax"], "ymax": ["bbox", "ymax"]}}}}});
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(500))
+            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]))
+            .build();
+        let mut data = Vec::new();
+        let mut w = parquet::arrow::ArrowWriter::try_new(&mut data, schema, Some(props)).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let meta = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(data.clone()))
+            .unwrap()
+            .metadata()
+            .clone();
+
+        let (base, seen) = crate::http::test_server(data.clone());
+        let options = GeoParquetReadOptions { bbox: Some((1510.0, -1.0, 1599.5, 1.0)), ..Default::default() };
+        let got: Vec<RecordBatch> = crate::config::with_options(&[("TERRIO_HTTP_BLOCK_SIZE", "4096")], || {
+            open_geoparquet(&format!("{base}/sparse_rows.parquet"), &options).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+        });
+        let ids: Vec<i64> = got.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
+        assert_eq!(ids, (1510..=1599).collect::<Vec<_>>());
+        // The bytes of each row group's text chunk that the requests fetched: those of row group 3
+        // whole, of the others at most the blocks the requests of their neighbours end in.
+        let requested: Vec<(u64, u64)> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let (a, b) = r.as_deref().unwrap().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                (a.parse().unwrap(), b.parse::<u64>().unwrap() + 1)
+            })
+            .collect();
+        for g in 0..meta.num_row_groups() {
+            let (start, len) = meta.row_group(g).column(1).byte_range();
+            let fetched: u64 = requested.iter().map(|&(a, b)| b.min(start + len).saturating_sub(a.max(start))).sum();
+            if g == 3 {
+                assert!(fetched >= len, "row group 3: {fetched} of {len} bytes fetched");
+            } else {
+                assert!(fetched <= 2 * 4096, "row group {g}: {fetched} of {len} bytes fetched: {requested:?}");
+            }
+        }
     }
 
     /// A remote file of many row groups read whole takes a few requests, the prefetcher told of
