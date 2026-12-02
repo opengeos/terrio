@@ -2192,8 +2192,8 @@ def _spawned(fn, *args, timeout: float | None = None):
         try:
             return future.result(timeout=timeout)
         except FutureTimeout:
-            if future.done():  # the function's own TimeoutError, not the wait's
-                raise
+            if future.done():  # finished at the deadline: its result, or its own error
+                return future.result()
             for proc in list(pool._processes.values()):  # the executor has no public kill
                 proc.kill()
             raise TimeoutError(f"over {timeout:g} s") from None
