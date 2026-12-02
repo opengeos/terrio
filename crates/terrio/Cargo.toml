@@ -424,6 +424,16 @@ name = "tiles"
 path = "tests/tiles.rs"
 
 [[test]]
+name = "vector_cursor_limits"
+path = "tests/vector_cursor_limits.rs"
+required-features = ["flatgeobuf"]
+
+[[test]]
+name = "vector_cursor_reference"
+path = "tests/vector_cursor_reference.rs"
+required-features = ["flatgeobuf", "sqlite"]
+
+[[test]]
 name = "vector_stream_ranges"
 path = "tests/vector_stream_ranges.rs"
 

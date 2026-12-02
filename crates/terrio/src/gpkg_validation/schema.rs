@@ -7,7 +7,7 @@
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Column {
+pub(crate) struct Column {
     pub name: String,
     pub data_type: String,
     pub not_null: bool,
@@ -18,36 +18,36 @@ pub(super) struct Column {
     pub generated: Option<GeneratedColumn>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct GeneratedColumn {
+pub(crate) struct GeneratedColumn {
     pub expression: String,
     pub stored: bool,
 }
 #[derive(Debug, Clone)]
-pub(super) struct UniqueKey {
+pub(crate) struct UniqueKey {
     pub columns: Vec<String>,
     pub collations: Vec<Option<String>>,
     pub descending: Vec<bool>,
     pub primary: bool,
 }
 #[derive(Debug, Clone)]
-pub(super) struct IndexDeclaration {
+pub(crate) struct IndexDeclaration {
     pub key: UniqueKey,
     pub unique: bool,
 }
 #[derive(Debug, Clone)]
-pub(super) struct ExpressionIndex {
+pub(crate) struct ExpressionIndex {
     pub terms: Vec<String>,
     pub predicate: Option<String>,
     pub unique: bool,
 }
 #[derive(Debug, Clone)]
-pub(super) struct ForeignKey {
+pub(crate) struct ForeignKey {
     pub columns: Vec<String>,
     pub table: String,
     pub parent_columns: Vec<String>,
 }
 #[derive(Debug, Clone)]
-pub(super) struct Schema {
+pub(crate) struct Schema {
     pub columns: Vec<Column>,
     pub foreign_keys: Vec<ForeignKey>,
     pub unique: Vec<UniqueKey>,

@@ -12,6 +12,7 @@ Suites:
     summaries         ``terrio info`` and the pixels of every file vs GDAL (compare_with_gdal.py)
     subdatasets       netCDF groups and HDF5 datasets, one subdataset at a time (compare_with_gdal.py)
     histograms        ``terrio info --hist`` vs ``gdalinfo -hist`` (compare_hist_with_gdal.py)
+    vector-cursor     byte-bounded feature scans and named-layer rereads against OGR
     vector-roundtrip  vector files converted by terrio, read back by GDAL (compare_with_gdal.py)
     raster-roundtrip  raster drivers, GDAL writing and terrio reading and back (raster_roundtrip.py)
     windows           windowed and overview reads of GeoTIFFs, JPEG 2000 and raw-layout rasters
@@ -3603,6 +3604,39 @@ def suite_gpkg(ctx):
     return s
 
 
+def suite_vector_cursor(ctx):
+    """Compare Rust feature cursors with GDAL/OGR on real FlatGeobuf and GeoPackage files.
+
+    Args:
+        ctx: Conformance execution context.
+
+    Returns:
+        Suite: Declared field, CRS, native ID, value and ISO WKB comparisons.
+    """
+    suite = Suite("vector-cursor", "Declared vector feature cursors", "GDAL/OGR 3.12.1",
+                  "Real county and Natural Earth data. Field names and types, authority code, native IDs, "
+                  "values and ISO WKB checked on indexed/unindexed FlatGeobuf and GeoPackage.")
+    if missing_modules("osgeo"):
+        suite.skipped = "needs osgeo"
+        return suite
+    needed = ("UScounties.fgb", "countries.gpkg", "countries.geojson")
+    if missing := [name for name in needed if not os.path.isfile(os.path.join(ctx.data, name))]:
+        suite.skipped = "needs " + ", ".join(missing)
+        return suite
+    # Cargo runs the test from the package directory, so a relative data path would not resolve.
+    env = {"TERRIO_TEST_DATA": os.path.abspath(ctx.data), "GDAL_PYTHON": sys.executable}
+    code, out, err = run(["cargo", "test", "--locked", "-p", "terrio", "--test", "vector_cursor_reference",
+                          "--", "--ignored", "--nocapture"], env)
+    for name, label in (("UScounties.fgb", "Indexed FlatGeobuf"), ("countries.gpkg", "GeoPackage"),
+                        ("unindexed.fgb", "Unindexed FlatGeobuf")):
+        matched = next((line for line in out.splitlines() if f"{name}:" in line and "matched OGR" in line), None)
+        detail = matched.rsplit(": ", 1)[-1] if matched else tail(err or out, 5)
+        suite.cases.append(Case("Feature cursors", label, IDENTICAL if matched else DIFFERS, detail))
+    if code and all(case.status == IDENTICAL for case in suite.cases):
+        suite.error = tail(err or out)
+    return suite
+
+
 def suite_vector_ranges(ctx):
     """Compare STAC vector asset ranges with GDAL on Natural Earth point data.
 
@@ -4929,6 +4963,7 @@ SUITES = OrderedDict(
         ("subdatasets", suite_subdatasets),
         ("histograms", suite_histograms),
         ("vector-roundtrip", suite_vector_roundtrip),
+        ("vector-cursor", suite_vector_cursor),
         ("pyogrio-buffers", suite_pyogrio_buffers),
         ("cad", suite_cad),
         ("cityjson", suite_cityjson),

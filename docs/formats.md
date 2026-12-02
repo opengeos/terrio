@@ -1430,6 +1430,25 @@ geometry-column options to distinguish it from coordinate-like attributes.
   dimensions or out-of-bounds/decreasing part ends. In builds with the optional GDAL backend,
   eager opens can retry a native refusal through GDAL and retain GDAL's admission behavior.
   Range-backed and streaming FlatGeobuf reads use the native checks in either build.
+- **Feature cursors** in Rust (`terrio::vector::cursor`) read a named layer of a local
+  FlatGeobuf or GeoPackage. They expose stored field and geometry declarations, even for
+  empty layers. They can scan attributes without building geometries and reread a selected
+  feature through an opaque token issued by the same cursor. Geometry reads keep ring closing
+  coordinates and Z/M. The scan ordinal follows FlatGeobuf file order or signed SQLite rowid
+  order. A GeoPackage declares a native feature ID only when it has an `INTEGER PRIMARY KEY`
+  rowid alias. FlatGeobuf has no separate native ID. Keep the file unchanged while using a
+  cursor. GeoPackage cursors require a checkpointed database and a rowid table with stored
+  columns. Record and metadata limits are checked on encoded sizes, and the batch limit also
+  charges decoded feature and value capacities. Each feature is also checked against that
+  byte limit before allocating its decoded coordinates, parts, and attributes. The cursor
+  refuses values it cannot preserve, such as oversized unsigned integers, unsupported geometry
+  encodings, and WKB collections with mixed dimensional declarations. A GeoPackage REAL
+  attribute that stores NaN is refused, because SQLite and GDAL read it as NULL; SQLite itself
+  never stores one, so only other writers produce it. A FlatGeobuf Float64 NaN is kept as stored,
+  while a Float32 NaN is refused because widening it would not preserve its payload. A GeoPackage
+  `GEOMETRYCOLLECTION` column also admits its multipart subtypes. Scans with `GeometryRead::Omit`
+  still read each record but do not decode its geometry, so a geometry that a decoding read
+  refuses is reported only when that feature's geometry is decoded.
 - **Streaming**: GeoPackage, FlatGeobuf, GeoParquet, Shapefile, GeoJSON, GeoJSONSeq and CSV
   layers are read a chunk of features at a time (GeoPackages a leaf page of the table at a time,
   through the R-tree with `--spat`; GeoParquet a record batch at a time), and FlatGeobuf,

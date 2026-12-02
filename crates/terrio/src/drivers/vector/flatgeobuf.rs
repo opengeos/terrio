@@ -8,8 +8,11 @@
 //! The whole file is held in memory. Writing sorts the features along a Hilbert curve and writes
 //! the packed R-tree spatial index, as GDAL does.
 
+pub(crate) mod cursor;
+
 use super::profile::LayerProfile;
 use crate::crs::SpatialRef;
+use crate::vector::cursor::{DecodeBudget, GeometryRead};
 use crate::{Error, Result};
 use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, Vector, WIPOffset};
 pub(crate) use flatgeobuf::packed_r_tree::{NodeItem, PackedRTree, calc_extent, hilbert_sort};
@@ -173,26 +176,60 @@ pub(crate) fn parse_header(buf: &[u8]) -> Result<(Layer, FgbHeader)> {
 
 /// Decodes a feature: `fbuf` is its size-prefixed flatbuffer.
 pub(crate) fn decode_feature(fbuf: &[u8], h: &FgbHeader, fid: u64) -> Result<Feature> {
-    decode(fbuf, h, fid, false)
+    decode(fbuf, h, fid, Decode::Display, None)
 }
 
 /// Decodes a feature [`FgbEncoder::encode`] encoded, keeping the closing coordinate of each ring
 /// as it is stored, so that encoding it again gives the same bytes.
 pub(crate) fn decode_feature_exact(fbuf: &[u8], h: &FgbHeader, fid: u64) -> Result<Feature> {
-    decode(fbuf, h, fid, true)
+    decode(fbuf, h, fid, Decode::Exact, None)
 }
 
-fn decode(fbuf: &[u8], h: &FgbHeader, fid: u64, exact: bool) -> Result<Feature> {
-    let f = flatgeobuf::size_prefixed_root_as_feature_with_opts(&verifier(fbuf.len()), fbuf)
-        .map_err(|e| bad(&format!("feature {fid}: {e}")))?;
-    if let Some(g) = f.geometry() {
-        let mut budget = fbuf.len().max(1024);
-        validate_geometry(&g, h, &mut budget)?;
+fn decode_for_cursor(fbuf: &[u8], h: &FgbHeader, ordinal: u64, geometry: GeometryRead, budget: &mut DecodeBudget) -> Result<Feature> {
+    decode(fbuf, h, ordinal, Decode::Cursor(geometry), Some(budget))
+}
+
+#[derive(Clone, Copy)]
+enum Decode {
+    Display,
+    Exact,
+    Cursor(GeometryRead),
+}
+
+fn decode(fbuf: &[u8], h: &FgbHeader, fid: u64, mode: Decode, mut budget: Option<&mut DecodeBudget>) -> Result<Feature> {
+    let strict = matches!(mode, Decode::Cursor(_));
+    let mut options = verifier(fbuf.len());
+    if strict {
+        // Repeated offsets can make a small buffer appear to hold a large geometry tree.
+        options.max_apparent_size = fbuf.len().saturating_mul(8);
     }
-    let geometry = f.geometry().and_then(|g| to_geometry(&g, h.geometry_type, h.has_z, h.has_m, exact));
+    let f = flatgeobuf::size_prefixed_root_as_feature_with_opts(&options, fbuf).map_err(|e| bad(&format!("feature {fid}: {e}")))?;
+    if strict && f.columns().is_some_and(|c| !c.is_empty()) {
+        return Err(Error::Unsupported("FlatGeobuf per-feature column declarations are not supported by the feature cursor".into()));
+    }
+    let properties = f.properties();
+    if let Some(budget) = &mut budget {
+        budget.claim_vec::<FieldValue>(h.columns.len())?;
+        if let Some(props) = properties {
+            // The property vector contains its string and blob bytes inline. Include their
+            // encoded lengths and the property indexes before copying any decoded value.
+            budget.claim(props.len())?;
+        }
+    }
+    let omit = matches!(mode, Decode::Cursor(GeometryRead::Omit));
+    let geometry = if let Some(g) = f.geometry().filter(|_| !omit) {
+        let mut parts = fbuf.len().max(1024);
+        validate_geometry(&g, h, &mut parts)?;
+        if let Some(budget) = &mut budget {
+            cursor::check_geometry(&g, h, h.geometry_type, budget)?;
+        }
+        to_geometry(&g, h.geometry_type, h.has_z, h.has_m, mode)
+    } else {
+        None
+    };
     let mut attributes = vec![FieldValue::Null; h.columns.len()];
-    if let Some(props) = f.properties() {
-        read_properties(props.bytes(), &h.columns, &mut attributes).map_err(|e| bad(&format!("feature {fid}: {e}")))?;
+    if let Some(props) = properties {
+        read_properties(props.bytes(), &h.columns, &mut attributes, strict).map_err(|e| bad(&format!("feature {fid}: {e}")))?;
     }
     Ok(Feature { fid, geometry, attributes })
 }
@@ -679,7 +716,7 @@ fn field_type(t: ColumnType) -> FieldType {
     }
 }
 
-fn read_properties(mut b: &[u8], columns: &[ColumnType], out: &mut [FieldValue]) -> std::result::Result<(), String> {
+fn read_properties(mut b: &[u8], columns: &[ColumnType], out: &mut [FieldValue], strict: bool) -> std::result::Result<(), String> {
     fn take<'a>(b: &mut &'a [u8], n: usize) -> std::result::Result<&'a [u8], String> {
         if b.len() < n {
             return Err("truncated properties".into());
@@ -691,28 +728,54 @@ fn read_properties(mut b: &[u8], columns: &[ColumnType], out: &mut [FieldValue])
     fn arr<const N: usize>(b: &mut &[u8]) -> std::result::Result<[u8; N], String> {
         Ok(take(b, N)?.try_into().unwrap_or([0; N]))
     }
+    let text = |bytes: &[u8]| -> std::result::Result<String, String> {
+        if strict {
+            std::str::from_utf8(bytes).map(str::to_owned).map_err(|_| "invalid UTF-8 property".into())
+        } else {
+            Ok(String::from_utf8_lossy(bytes).into_owned())
+        }
+    };
     while !b.is_empty() {
         let i = u16::from_le_bytes(arr(&mut b)?) as usize;
+        if strict && out.get(i).is_some_and(|v| !v.is_null()) {
+            return Err(format!("column {i} occurs more than once"));
+        }
         let col = columns.get(i).ok_or_else(|| format!("column {i} out of range"))?;
         let v = match *col {
             ColumnType::Byte => FieldValue::Integer(i8::from_le_bytes(arr(&mut b)?) as i64),
             ColumnType::UByte => FieldValue::Integer(u8::from_le_bytes(arr(&mut b)?) as i64),
-            ColumnType::Bool => FieldValue::Boolean(u8::from_le_bytes(arr(&mut b)?) != 0),
+            ColumnType::Bool => {
+                let v = u8::from_le_bytes(arr(&mut b)?);
+                if strict && v > 1 {
+                    return Err(format!("invalid Boolean value {v} in column {i}"));
+                }
+                FieldValue::Boolean(v != 0)
+            }
             ColumnType::Short => FieldValue::Integer(i16::from_le_bytes(arr(&mut b)?) as i64),
             ColumnType::UShort => FieldValue::Integer(u16::from_le_bytes(arr(&mut b)?) as i64),
             ColumnType::Int => FieldValue::Integer(i32::from_le_bytes(arr(&mut b)?) as i64),
             ColumnType::UInt => FieldValue::Integer(u32::from_le_bytes(arr(&mut b)?) as i64),
             ColumnType::Long => FieldValue::Integer(i64::from_le_bytes(arr(&mut b)?)),
-            ColumnType::ULong => FieldValue::Integer(u64::from_le_bytes(arr(&mut b)?) as i64),
-            ColumnType::Float => FieldValue::Float(f32::from_le_bytes(arr(&mut b)?) as f64),
+            ColumnType::ULong => {
+                let v = u64::from_le_bytes(arr(&mut b)?);
+                let v = if strict { i64::try_from(v).map_err(|_| format!("UInt64 in column {i} exceeds i64::MAX"))? } else { v as i64 };
+                FieldValue::Integer(v)
+            }
+            ColumnType::Float => {
+                let v = f32::from_le_bytes(arr(&mut b)?);
+                if strict && v.is_nan() {
+                    return Err(format!("Float32 NaN payload in column {i} cannot be preserved"));
+                }
+                FieldValue::Float(f64::from(v))
+            }
             ColumnType::Double => FieldValue::Float(f64::from_le_bytes(arr(&mut b)?)),
             t => {
                 let n = u32::from_le_bytes(arr(&mut b)?) as usize;
                 let bytes = take(&mut b, n)?;
                 match t {
                     ColumnType::Binary => FieldValue::Blob(bytes.to_vec()),
-                    ColumnType::DateTime => FieldValue::DateTime(String::from_utf8_lossy(bytes).into_owned()),
-                    _ => FieldValue::Text(String::from_utf8_lossy(bytes).into_owned()),
+                    ColumnType::DateTime => FieldValue::DateTime(text(bytes)?),
+                    _ => FieldValue::Text(text(bytes)?),
                 }
             }
         };
@@ -761,27 +824,56 @@ fn polygon_rings(g: &FgbGeometry, has_z: bool, has_m: bool, exact: bool) -> Opti
     Some((exterior, rings.collect()))
 }
 
-fn to_geometry(g: &FgbGeometry, header_type: FgbType, has_z: bool, has_m: bool, exact: bool) -> Option<Geometry> {
+fn to_geometry(g: &FgbGeometry, header_type: FgbType, has_z: bool, has_m: bool, mode: Decode) -> Option<Geometry> {
+    let exact = !matches!(mode, Decode::Display);
+    let strict = matches!(mode, Decode::Cursor(_));
     let t = if header_type == FgbType::Unknown { g.type_() } else { header_type };
     Some(match t {
         FgbType::Point => Geometry::Point(coords(g, has_z, has_m).into_iter().next()?),
         FgbType::MultiPoint => Geometry::MultiPoint(coords(g, has_z, has_m)),
         FgbType::LineString => Geometry::LineString(coords(g, has_z, has_m)),
-        FgbType::MultiLineString => Geometry::MultiLineString(split(coords(g, has_z, has_m), g.ends())),
+        FgbType::MultiLineString => {
+            let coords = coords(g, has_z, has_m);
+            let lines = if strict && coords.is_empty() && g.ends().is_none_or(|ends| ends.is_empty()) {
+                Vec::new()
+            } else {
+                split(coords, g.ends())
+            };
+            Geometry::MultiLineString(lines)
+        }
         FgbType::Polygon => {
             let (exterior, interiors) = polygon_rings(g, has_z, has_m, exact)?;
             Geometry::Polygon { exterior, interiors }
         }
         FgbType::MultiPolygon => match g.parts() {
-            Some(parts) => Geometry::MultiPolygon(parts.iter().filter_map(|p| polygon_rings(&p, has_z, has_m, exact)).collect()),
+            Some(parts) => Geometry::MultiPolygon(collect_parts(
+                parts.len(),
+                parts.iter().filter_map(|p| polygon_rings(&p, has_z, has_m, exact)),
+                strict,
+            )),
+            None if strict && g.xy().is_none_or(|xy| xy.is_empty()) && g.ends().is_none_or(|e| e.is_empty()) => {
+                Geometry::MultiPolygon(Vec::new())
+            }
             // A multipolygon of one polygon may be stored without parts.
             None => Geometry::MultiPolygon(polygon_rings(g, has_z, has_m, exact).into_iter().collect()),
         },
         FgbType::GeometryCollection => Geometry::GeometryCollection(
-            g.parts().map(|ps| ps.iter().filter_map(|p| to_geometry(&p, p.type_(), has_z, has_m, exact)).collect()).unwrap_or_default(),
+            g.parts()
+                .map(|ps| collect_parts(ps.len(), ps.iter().filter_map(|p| to_geometry(&p, p.type_(), has_z, has_m, mode)), strict))
+                .unwrap_or_default(),
         ),
         _ => return None,
     })
+}
+
+fn collect_parts<T>(len: usize, parts: impl Iterator<Item = T>, strict: bool) -> Vec<T> {
+    if strict {
+        let mut out = Vec::with_capacity(len);
+        out.extend(parts);
+        out
+    } else {
+        parts.collect()
+    }
 }
 
 /// Writes a layer as FlatGeobuf, with a spatial index when every feature has a geometry.

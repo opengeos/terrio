@@ -6,6 +6,9 @@ pub mod schema;
 pub use crate::drivers::vector::geojson::with_declared_geometry_types;
 pub use wbvector::{BBox, Coord, Crs, GeoError, Ring, Schema};
 
+#[cfg(any(feature = "flatgeobuf", feature = "sqlite"))]
+pub mod cursor;
+
 use wbvector::{Geometry, GeometryType, Layer};
 
 /// The layer's geometry type: the declared one, or the one its features share. Mixes of a type and

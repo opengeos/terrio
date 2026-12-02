@@ -542,6 +542,21 @@ for regional sources. A full-world filter on constant rows gives the global
 mean. These replace finite-edge expectations that conflict with periodic
 source extension, across both kernel versions and exact/approximate transforms.
 
+## Declared vector feature cursors
+
+`cargo test -p terrio --lib vector::cursor::tests` checks empty declarations, exact
+ring coordinates, both FlatGeobuf index modes, signed GeoPackage IDs, locators,
+and refusal of oversized or unsupported records. `cargo test -p terrio --test
+vector_cursor_limits` tests a FlatGeobuf record with repeated references to one
+coordinate array. On Linux, an isolated subprocess verifies refusal before the
+decoded array would exceed its address-space limit. The `vector-cursor` conformance
+suite compares the Rust cursor's declared field names and types, CRS authority
+code, native GeoPackage IDs, field values, and geometry WKB against GDAL/OGR. It
+uses `UScounties.fgb`, `countries.gpkg`, and an unindexed FlatGeobuf written by
+GDAL from `countries.geojson` in a temporary directory. Run
+`python scripts/conformance.py DATA --only vector-cursor --strict` with the GDAL
+Python bindings installed. The real-data check only runs on explicit request.
+
 ## Vector source ranges
 
 `python/tests/test_pyogrio_buffer_sources.py` compares named files with bytes,
