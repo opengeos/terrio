@@ -200,7 +200,9 @@ fn select_bands(bands: usize, values: Vec<f64>, n: usize) -> Result<Vec<f64>> {
 
 /// Reads the first raster table of a GeoPackage.
 pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
-    read_db(&super::sqlite_edit::open_consistent(std::path::Path::new(path))?, None, path)
+    let db = super::sqlite_edit::open_consistent(path)?;
+    // The caller applies the `.aux.xml` beside `path` to the dataset; its nodata fills too.
+    read_matrix(&db, Matrix::open(&db, None, path)?, path.to_str())
 }
 
 /// Reads a raster table of a GeoPackage held in memory (the first when `table` is `None`).
@@ -223,7 +225,7 @@ pub(crate) fn open_bytes(bytes: Vec<u8>, name: &str, options: &crate::VectorOpen
     let db = Db::new(bytes)?;
     let (layers, rasters) = gpkg_read::contents(&db)?;
     if layers.is_empty() && !rasters.is_empty() {
-        let mut ds = read_db(&db, None, Path::new(name))?;
+        let mut ds = read_matrix(&db, Matrix::open(&db, None, Path::new(name))?, Some(name))?;
         nodata::apply_pam(name, &mut ds);
         return Ok(crate::Dataset::Raster(ds));
     }
@@ -701,9 +703,10 @@ fn open_lazy_table(file: &str, local: &Path, table: Option<&str>) -> Result<crat
     Ok(crate::LazyRaster::from_source(header, Box::new(source)))
 }
 
-/// Reads a raster table (the first when `table` is `None`).
+/// Reads a raster table (the first when `table` is `None`); `path` names the file in errors, and
+/// no `.aux.xml` beside it is read.
 pub(crate) fn read_db(db: &Db, table: Option<&str>, path: &Path) -> Result<RasterDataset> {
-    read_matrix(db, Matrix::open(db, table, path)?, path.to_str())
+    read_matrix(db, Matrix::open(db, table, path)?, None)
 }
 
 /// Reads a raster table whole; the pixels no tile of a pyramid covers hold its nodata value, or
@@ -1711,6 +1714,19 @@ mod tests {
             assert_eq!(whole.raster.data.to_f64_vec()[8 * 32 + 8], f64::from(fill), "case {i}");
             assert_eq!(window.raster.data.to_f64_vec(), vec![f64::from(fill); 3 * 64], "case {i}");
         }
+    }
+
+    /// `read_db` takes no `.aux.xml` beside the name it is given (a label of bytes held in memory,
+    /// for `check`): the pixels no tile covers hold the GeoPackage's own nodata value, or 0.
+    #[test]
+    fn read_db_ignores_a_sidecar_beside_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("label.gpkg");
+        let xml = r#"<PAMDataset><PAMRasterBand band="1"><NoDataValue>9</NoDataValue></PAMRasterBand></PAMDataset>"#;
+        std::fs::write(format!("{}.aux.xml", path.display()), xml).unwrap();
+        let db = Db::new(pyramid_with(|rgb| encode_png(8, 8, 3, false, rgb).unwrap(), r#"<MDI key="BAND_COUNT">3</MDI>"#)).unwrap();
+        let ds = read_db(&db, None, &path).unwrap();
+        assert_eq!((ds.nodata(), ds.raster.data.to_f64_vec()[8 * 32 + 8]), (None, 0.0));
     }
 
     /// Of the lower zoom levels that have tiles, the overviews stop after the first smaller than a
