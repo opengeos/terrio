@@ -45,6 +45,15 @@ M), typed attributes and a schema. Point clouds use a columnar `PointCloud` mode
 `PointCloudReader`, and multidimensional scientific stores expose hierarchical `multidim::Group`
 and `multidim::Array` views (`MdArray` in JavaScript) alongside their 2D raster views.
 
+Native incremental NetCDF-4 writes live in `multidim::netcdf_writer`: `rust-hdf5` owns HDF5
+encoding/chunk indexes; Terrio owns numeric schema validation, typed attributes and NetCDF
+dimension-scale relationships. Payload-free declarations use the existing multidimensional
+model. Native numeric snapshots copy source windows through that writer. The existing encoder
+retains explicit byte/WASM exports and compound-attribute snapshots. Updates require exclusive
+access and prevalidate complete shared-record batches; they provide no application transaction,
+locking/recovery policy or crash rollback. New outputs stage privately until successful close.
+
+
 ## Building on whitebox_next_gen
 
 The `wbraster`, `wbvector` and `wbprojection` crates supply the data model, many codecs and a

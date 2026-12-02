@@ -135,6 +135,7 @@ GDAL_FREE_SUITES = frozenset(
         "jp2-writer",
         "lerc-writer",
         "longitude-period",
+        "netcdf-incremental",
         "pointclouds",
         "pyogrio-buffers",
         "vsi",
@@ -1563,6 +1564,37 @@ def suite_multidim(ctx):
     for result in results:
         status = IDENTICAL if result["status"] == "identical" else DIFFERS
         suite.cases.append(Case(result["operation"], result["name"], status, result.get("detail", "")))
+    return suite
+
+
+def suite_incremental_netcdf(ctx):
+    """Synthetic incremental NetCDF-4 fixtures against independent native libraries."""
+    suite = Suite(
+        "netcdf-incremental", "Incremental NetCDF-4 writes", "netCDF-C and HDF5 through netCDF4/h5py",
+        "Numeric schema without payloads; compressed arbitrary windows, typed fill/attributes, "
+        "physical dimension scales, streamed copies and native-file batch appends across reopens. "
+        "Input refusal must precede mutation. No crash atomicity is claimed.",
+    )
+    if missing_modules("numpy", "h5py", "netCDF4"):
+        suite.skipped = "needs numpy, h5py and netCDF4"
+        return suite
+    code, out, err = run([sys.executable, str(SCRIPTS / "compare_incremental_netcdf.py"), "--terrio", ctx.terrio, "--json"])
+    try:
+        results = json.loads(out)
+    except json.JSONDecodeError:
+        suite.error = tail(err or out)
+        return suite
+    # Harness faults are suite errors, not format divergences.
+    faults = [result for result in results if result["status"] == "error"]
+    for result in results:
+        if result["status"] != "error":
+            suite.cases.append(Case(result["operation"], result["name"],
+                                    IDENTICAL if result["status"] == "identical" else DIFFERS,
+                                    result.get("detail", "")))
+    if faults:
+        suite.error = "; ".join(f"{result['name']}: {result['detail']}" for result in faults)
+    elif code and not any(result["status"] != "identical" for result in results):
+        suite.error = tail(err or out)
     return suite
 
 
@@ -4825,6 +4857,7 @@ SUITES = OrderedDict(
         ("vector-ops", suite_vector_ops),
         ("grouped-spatial-sql", suite_grouped_spatial_sql),
         ("multidim", suite_multidim),
+        ("netcdf-incremental", suite_incremental_netcdf),
         ("mdmosaic", suite_mdmosaic),
         ("topology", suite_topology),
         ("layer-algebra", suite_layer_algebra),
