@@ -957,6 +957,12 @@ impl LazyRaster {
         if let Some(result) = crate::drivers::open_lazy(path) {
             return result;
         }
+        // GeoPackage rasters open here rather than in `drivers::open_lazy`, which `info` uses for a
+        // file's whole dataset: `info` lists a GeoPackage's vector layers and raster tables.
+        #[cfg(feature = "sqlite")]
+        if let Some(result) = crate::drivers::gpkg::open_lazy(path) {
+            return result;
+        }
         #[cfg(feature = "tiles")]
         if let Some(t) = crate::tiles::raster::open_lazy(path)? {
             return Ok(Self::from_tiles(t));

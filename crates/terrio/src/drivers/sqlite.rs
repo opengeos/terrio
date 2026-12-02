@@ -1184,6 +1184,52 @@ impl Db {
     }
 }
 
+/// The root of an index on `table` whose leading columns are `want`, as written (an automatic
+/// index of a `UNIQUE` constraint, or a `CREATE INDEX` on plain columns).
+pub(crate) fn find_index(schema: &[SchemaEntry], table: &str, table_sql: &str, want: &[usize]) -> Option<u32> {
+    // An index ordered otherwise than the search compares (a column's own collation) is not used.
+    if want.iter().any(|&c| column_has_collation(table_sql, c)) {
+        return None;
+    }
+    // Nor an automatic index of a constraint with a descending column or a collation (such as
+    // `UNIQUE (a, b COLLATE NOCASE)`), which `autoindex_columns` does not report. Other columns'
+    // collations do not matter.
+    let unusual = constraint_items(table_sql).iter().any(|item| {
+        without_quoted(item)
+            .to_ascii_uppercase()
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|w| w == "DESC" || w == "COLLATE")
+    });
+    let automatic = if unusual { Vec::new() } else { autoindex_columns(table_sql) };
+    schema.iter().filter(|e| e.0 == "index" && e.2.eq_ignore_ascii_case(table) && e.3 != 0).find_map(|(_, name, _, root, sql)| {
+        let columns = if sql.trim().is_empty() {
+            let n: usize = name.rsplit('_').next()?.parse().ok()?;
+            automatic.get(n.checked_sub(1)?)?.clone()
+        } else {
+            index_columns(sql, table_sql)?
+        };
+        columns.starts_with(want).then_some(*root)
+    })
+}
+
+/// `sql` without its quoted strings and identifiers, so that a word in them (`DEFAULT 'desc'`)
+/// is not taken for a keyword.
+fn without_quoted(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut quote = None;
+    for c in sql.chars() {
+        match quote {
+            // A doubled quote ends one quoted span and starts the next, dropping both.
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if matches!(c, '\'' | '"' | '`') => quote = Some(c),
+            None if c == '[' => quote = Some(']'),
+            None => out.push(c),
+        }
+    }
+    out
+}
+
 /// Whether column `i` of a `CREATE TABLE` statement declares a collation other than BINARY,
 /// which orders its indexes otherwise than [`compare_values`] does.
 pub(crate) fn column_has_collation(sql: &str, i: usize) -> bool {

@@ -4498,8 +4498,8 @@ class GeoPackageTiles(GeoTiff):
     Every fixture is the same 4096 x 4096 RGB image (`terrain`, uint8), written by GDAL 3.13.3: a
     GeoPackage in EPSG:3857 tiled 256 x 256 on the raster's own grid (`TILING_SCHEME=CUSTOM`), with
     four lower zoom levels (average, 2x to 16x), or a single PNG or WebP file without georeferencing.
-    A fixture's name holds its extension, as the files differ in type. terrio reads a GeoPackage's
-    highest zoom level only, so its `overview` reads differ from GDAL's, which read a lower level.
+    A fixture's name holds its extension, as the files differ in type. Both tools read a GeoPackage's
+    lower zoom levels as overviews.
     """
 
     # name: (driver, creation options, codec)
