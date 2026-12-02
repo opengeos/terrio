@@ -25,6 +25,8 @@ Suites:
     stac-metadata     local STAC mosaic band fields vs GDAL and declared raster metadata
     vrt               serialized warped/derived/kernel VRTs, masks and lazy windows
     jp2-colors        JPEG 2000 component roles and masks on real Landsat data
+    pam-metadata      band descriptions, metadata, scales, offsets and units from .aux.xml
+                      sidecars vs gdalinfo -json (compare_pam_metadata_with_gdal.py)
     overviews         source overview selection and HTTP COG bytes vs gdalwarp -ovr
     supplied-overviews  COG overviews supplied as arrays vs GDAL's OVERVIEWS=FORCE_USE_EXISTING copy
                       (compare_supplied_overviews_with_gdal.py)
@@ -634,7 +636,7 @@ def classify_raster(r):
     return DIFFERS, detail
 
 
-def suite_json_ops(ctx, key, script, title, reference, criteria, group_words, extra=(), warp_grid="GDAL"):
+def suite_json_ops(ctx, key, script, title, reference, criteria, group_words, extra=(), warp_grid="GDAL", classify=None):
     """A suite of raster operations from a comparison script's JSON output.
 
     Args:
@@ -647,6 +649,7 @@ def suite_json_ops(ctx, key, script, title, reference, criteria, group_words, ex
         group_words: How many words of a case's name name its operation.
         extra: Optional arguments passed to the comparison script.
         warp_grid: GDAL sampling for pixel references; None tests the unconfigured default.
+        classify: How one result is classified, :func:`classify_raster` when None.
 
     Returns:
         The suite.
@@ -663,7 +666,7 @@ def suite_json_ops(ctx, key, script, title, reference, criteria, group_words, ex
         s.error = tail(err or out)
         return s
     for r in results:
-        status, detail = classify_raster(r)
+        status, detail = (classify or classify_raster)(r)
         words = r["name"].split()
         s.cases.append(Case(" ".join(words[:group_words]), r["name"], status, detail))
     return s
@@ -1328,6 +1331,39 @@ def suite_packed_tiff(ctx):
     ):
         suite.error = tail(err or out) or "incomplete packed TIFF comparisons"
     return suite
+
+
+def classify_metadata(r):
+    """Classifies a metadata-only comparison, which compares no pixels.
+
+    Args:
+        r: One result, with ``same_metadata`` and optionally ``error`` and ``differences``, or
+            ``not_compared`` giving why a case did not run.
+
+    Returns:
+        A ``(status, detail)`` tuple.
+    """
+    if "error" in r:
+        return DIFFERS, f"error: {r['error']}"
+    if "not_compared" in r:
+        return NOT_COMPARED, r["not_compared"]
+    if r.get("same_metadata") is not True:
+        return DIFFERS, f"metadata differs: {json.dumps(r.get('differences'))}"
+    return IDENTICAL, ""
+
+
+def suite_pam_metadata(ctx):
+    """Band descriptions, metadata, scales, offsets and units from PAM sidecars."""
+    return suite_json_ops(
+        ctx, "pam-metadata", "compare_pam_metadata_with_gdal.py", "PAM band metadata",
+        "gdalinfo -json",
+        "Dataset items and band descriptions, offsets, scales, units and items read from GDAL-written "
+        ".aux.xml sidecars (GeoTIFF, PNG, EHdr, JPEG), a sidecar overriding a GeoTIFF's GDAL_METADATA, "
+        "a PNG copy terrio writes, and the real files with sidecars: exactly equal.", 3,
+        # No warp output is compared; the script's records, not its exit code, judge each case.
+        warp_grid=None, classify=classify_metadata,
+    )
+
 
 def suite_jp2_colors(ctx):
     """Real Landsat component values, channel roles and masks through each writer."""
@@ -4820,6 +4856,7 @@ SUITES = OrderedDict(
         ("stac-metadata", suite_stac_metadata),
         ("vrt", suite_vrt),
         ("jp2-colors", suite_jp2_colors),
+        ("pam-metadata", suite_pam_metadata),
         ("overviews", suite_overviews),
         ("packed-tiff", suite_packed_tiff),
         ("warp-grid", suite_warp_grid),

@@ -2806,6 +2806,27 @@ Moving to another level still reads that image's directory and tables (the
 multi-chunk window of a local file or bytes in memory each open a decoder,
 which reads the first image's tables (and the level's). Opening is unchanged.
 
+## PAM band metadata (#1460)
+
+Band descriptions, scales, offsets, units and metadata items (default and named
+domains) in `.aux.xml` sidecars are read as GDAL 3.13.2 reads them, for GeoTIFF
+and the formats read through PAM. `crates/terrio/tests/pam_band_metadata.rs`
+holds frozen references measured with GDAL on the files the tests write: a
+sidecar overrides a GeoTIFF's `GDAL_METADATA` item by item (keys compared
+without case), and band by band for description, scale/offset and unit; a
+`<Scale>` without `<Offset>` (or the reverse) sets the other to 1 or 0; items
+come back sorted by upper-cased key. Writers that already emit a sidecar keep
+these items, without a scale of 1 or an offset of 0, as GDAL writes them.
+
+The `pam-metadata` conformance suite compares `terrio info --json` with
+`gdalinfo -json` on GDAL-written sidecars (GeoTIFF, PNG, EHdr, JPEG), a
+sidecar over a GeoTIFF's tag, a PNG copy terrio writes and the real files with
+sidecars, exactly:
+
+```sh
+python scripts/conformance.py ../terrio-data --only pam-metadata --strict
+```
+
 ## Floating-point window reads (#422)
 
 ```sh
