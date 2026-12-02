@@ -2195,6 +2195,46 @@ fn external_overview_refresh_synchronizes_msk_ovr_sidecar() {
     assert!(!std::path::Path::new(&format!("{name}.msk.ovr")).exists());
 }
 
+/// An external refresh over an extent rewrites the `.ovr` there and leaves the `.msk.ovr` as it
+/// is, so the mask's levels outside the extent keep their pixels.
+#[test]
+fn external_refresh_over_an_extent_leaves_the_msk_ovr() {
+    use terrio::ops::overview::{OverviewOptions, RefreshOptions, add_overviews, refresh_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (32usize, 24usize);
+    let tif = dir.path().join("masked.tif");
+    write(&tif, w, h, |i| (i % 13) as u8, Vec::new());
+    let msk = dir.path().join("masked.tif.msk");
+    let write_mask = |valid: u8| {
+        let cfg = RasterConfig {
+            cols: w,
+            rows: h,
+            bands: 1,
+            data_type: DataType::U8,
+            metadata: vec![("INTERNAL_MASK_FLAGS_1".into(), "2".into())],
+            ..Default::default()
+        };
+        let ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::U8(vec![valid; w * h])).unwrap(), false);
+        let tmp = dir.path().join("tmp_mask.tif");
+        terrio::write_raster_dataset(&ds, tmp.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+        std::fs::rename(&tmp, &msk).unwrap();
+    };
+    write_mask(255);
+    let name = tif.to_str().unwrap();
+    assert_eq!(add_overviews(name, &OverviewOptions { external: true, levels: vec![2], ..Default::default() }).unwrap(), vec![(16, 12)]);
+    let msk_ovr = format!("{name}.msk.ovr");
+    let saved = std::fs::read(&msk_ovr).unwrap();
+    write_mask(0);
+    let bounds = terrio::LazyRaster::open(name).unwrap().level_geo_transform(None).unwrap();
+    let (x0, y0) = (bounds[0], bounds[3]);
+    let bbox = [x0, y0 + 4.0 * bounds[5], x0 + 4.0 * bounds[1], y0];
+    let options =
+        RefreshOptions { external: true, bbox: vec![[bbox[0], bbox[1].min(bbox[3]), bbox[2], bbox[1].max(bbox[3])]], ..Default::default() };
+    assert_eq!(refresh_overviews(name, &options).unwrap(), vec![(16, 12)]);
+    assert_eq!(std::fs::read(&msk_ovr).unwrap(), saved);
+}
+
 /// Live GDAL 3.13.3 parity test: compares Terrio's external `.ovr` (and `.msk.ovr`) against
 /// `gdaladdo -ro -r average|mode|nearest` across VRT, PNG (RGB, RGBA, masked), JPEG, JP2 (RGB and RGBA), and
 /// Imagine (`.img`) on odd-sized multi-level fixtures with nodata and masks.

@@ -184,7 +184,7 @@ pub struct RefreshOptions {
     pub levels: Vec<usize>,
     /// Refresh only the overview blocks over these extents `[min_x, min_y, max_x, max_y]`, in
     /// the raster's CRS (`--bbox`, or the extents of `--like` datasets: see [`dataset_bounds`]);
-    /// empty for whole overviews.
+    /// empty for whole overviews. An external refresh over extents leaves a `.msk.ovr` as it is.
     pub bbox: Vec<[f64; 4]>,
     /// Refresh the `.ovr` sidecar's overviews instead of internal ones.
     pub external: bool,
@@ -437,7 +437,8 @@ pub fn delete_overviews_from_bytes(tiff: &[u8], options: &DeleteOptions) -> Resu
 /// `.ovr` sidecar leaves the source file itself as it is: it may be read-only and of any format
 /// supported for external overviews (partial extent refreshes via `bbox` currently require a
 /// GeoTIFF source). An existing `.msk.ovr` beside it, the overviews of its `.msk` sidecar mask,
-/// is refreshed with it; a refresh creates none.
+/// is refreshed with it by a whole refresh; a refresh creates none, and one over extents leaves
+/// it as it is.
 pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(usize, usize)>> {
     let file = if options.external { gtiff_update::local_file(path)? } else { gtiff_update::writable_local_file(path)? };
     let mut src = open_source(path, options.external)?;
@@ -467,8 +468,9 @@ pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(us
         // too as the file refreshed (other operations compute every level from the image alone).
         src.attach_managed_ovr(path)?;
     }
-    // An existing `.msk.ovr` is refreshed with the `.ovr`; a refresh creates none.
-    let mask_ovr = std::path::Path::new(&format!("{path}.msk.ovr")).is_file();
+    // An existing `.msk.ovr` is refreshed with the `.ovr` when it is refreshed whole; a refresh
+    // creates none, and one over an extent leaves it as it is.
+    let mask_ovr = options.bbox.is_empty() && std::path::Path::new(&format!("{path}.msk.ovr")).is_file();
     let mask = if options.external && mask_ovr && src.has_sidecar_mask() { Some(MaskSidecar::open(path)?) } else { None };
     if let Some(mut mask) = mask {
         let ((sizes, staged_mask), staged) = gtiff_update::stage_update(&target, |f, _| {

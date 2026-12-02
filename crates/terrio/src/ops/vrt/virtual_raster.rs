@@ -886,12 +886,20 @@ impl Reader {
         let opened;
         let source = match self.sources.get(&first.filename).or_else(|| self.cached.get(&path)) {
             Some(source) => source,
-            None => match self.open_source(&path) {
+            None => match {
+                // Whether the budget itself refuses it, rather than another bound.
+                if let Some(budget) = &self.eager_budget {
+                    budget.take_refused();
+                }
+                self.open_source(&path)
+            } {
                 Ok(source) => {
                     opened = source;
                     &opened
                 }
-                Err(e @ Error::ResourceLimit(_)) if self.eager_budget.as_ref().is_some_and(|b| b.is_held()) => return Err(e),
+                Err(e @ Error::ResourceLimit(_)) if self.eager_budget.as_ref().is_some_and(|b| b.take_refused() && b.is_held()) => {
+                    return Err(e);
+                }
                 Err(_) => return Ok(Vec::new()),
             },
         };
@@ -2840,6 +2848,13 @@ mod tests {
         assert!(r.overviews().is_empty());
         drop(other);
         assert_eq!(r.overviews(), [(6, 3)]);
+        // Refused by another bound while the budget is held: an open failure like any other,
+        // listed empty for good.
+        let other = budget.hold(1);
+        let r = open_virtual_raster_with_eager_budget(vrt.to_str().unwrap(), Some(&budget)).unwrap();
+        crate::config::with_options(&[(crate::declared::MAX_DECLARED_BYTES_OPTION, "8")], || assert!(r.overviews().is_empty()));
+        drop(other);
+        assert!(r.overviews().is_empty());
     }
 
     #[test]

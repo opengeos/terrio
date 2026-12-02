@@ -112,7 +112,7 @@ impl EagerBudget {
     }
 
     /// Whether this budget refused a raster since this was last asked, clearing it.
-    fn take_refused(&self) -> bool {
+    pub(crate) fn take_refused(&self) -> bool {
         self.refused.swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
