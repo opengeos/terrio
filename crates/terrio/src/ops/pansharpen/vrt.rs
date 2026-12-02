@@ -442,25 +442,12 @@ impl Cache {
         }
         let key = crate::ops::vrt::resolve_reference(&self.base, &source.name, source.relative);
         if !self.sources.contains_key(&key) {
-            let (raster, hold) = match self.eager_budget.clone() {
-                Some(budget) => {
-                    let raster = match LazyRaster::open_with_eager_budget(&key, &budget) {
-                        // Too big for what is held of the budget: close the cached sources
-                        // (nested VRTs among them hold their own) and retry.
-                        Err(Error::ResourceLimit(_)) if budget.is_held() && !self.sources.is_empty() => {
-                            self.sources.clear();
-                            self.recent.clear();
-                            self.held.clear();
-                            LazyRaster::open_with_eager_budget(&key, &budget)?
-                        }
-                        opened => opened?,
-                    };
-                    let hold = (!raster.is_lazy())
-                        .then(|| budget.hold(u64::try_from(crate::declared::lazy_declared_bytes(&raster)).unwrap_or(u64::MAX)));
-                    (raster, hold)
-                }
-                None => (crate::open_raster_lazy(&key)?, None),
-            };
+            let has_cached = !self.sources.is_empty();
+            let (raster, hold) = crate::declared::open_source_to_keep(&key, self.eager_budget.as_ref(), has_cached, || {
+                self.sources.clear();
+                self.recent.clear();
+                self.held.clear();
+            })?;
             if self.sources.len() >= 32
                 && let Some(name) = self.recent.pop_front()
             {

@@ -842,21 +842,12 @@ impl Reader {
     /// their own eager sources) and is opened again, and the source opened holds its bytes of the
     /// budget while it is cached.
     fn open_cached_source(&mut self, path: &str) -> Result<(LazyRaster, Option<crate::declared::EagerHold>)> {
-        let Some(budget) = self.eager_budget.clone() else {
-            return Ok((crate::open_raster_lazy(path)?, None));
-        };
-        let source = match LazyRaster::open_with_eager_budget(path, &budget) {
-            Err(Error::ResourceLimit(_)) if budget.is_held() && !self.cached.is_empty() => {
-                self.cached.clear();
-                self.lru.clear();
-                self.held.clear();
-                LazyRaster::open_with_eager_budget(path, &budget)?
-            }
-            opened => opened?,
-        };
-        let hold =
-            (!source.is_lazy()).then(|| budget.hold(u64::try_from(crate::declared::lazy_declared_bytes(&source)).unwrap_or(u64::MAX)));
-        Ok((source, hold))
+        let has_cached = !self.cached.is_empty();
+        crate::declared::open_source_to_keep(path, self.eager_budget.as_ref(), has_cached, || {
+            self.cached.clear();
+            self.lru.clear();
+            self.held.clear();
+        })
     }
 
     /// The VRT's implicit overviews, `(width, height)` largest first: those of its first source

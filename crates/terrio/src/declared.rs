@@ -146,6 +146,31 @@ impl EagerBudget {
     }
 }
 
+/// Opens `path` for a reader that keeps the sources it opens (a VRT's): by window when its format
+/// allows, else under `budget` when one is given. A source that does not fit in what is held of
+/// `budget` calls `close_cached` to close the reader's sources (nested VRTs among them hold
+/// their own eager sources), when `has_cached`, and is opened again. An eager source comes with
+/// its hold of `budget`, to keep while the source is kept.
+pub(crate) fn open_source_to_keep(
+    path: &str,
+    budget: Option<&EagerBudget>,
+    has_cached: bool,
+    close_cached: impl FnOnce(),
+) -> Result<(LazyRaster, Option<EagerHold>)> {
+    let Some(budget) = budget else {
+        return Ok((crate::open_raster_lazy(path)?, None));
+    };
+    let source = match LazyRaster::open_with_eager_budget(path, budget) {
+        Err(Error::ResourceLimit(_)) if budget.is_held() && has_cached => {
+            close_cached();
+            LazyRaster::open_with_eager_budget(path, budget)?
+        }
+        opened => opened?,
+    };
+    let hold = (!source.is_lazy()).then(|| budget.hold(u64::try_from(lazy_declared_bytes(&source)).unwrap_or(u64::MAX)));
+    Ok((source, hold))
+}
+
 /// The bytes of an eager raster accounted for by an [`EagerBudget`], released when dropped.
 #[derive(Debug)]
 pub(crate) struct EagerHold {

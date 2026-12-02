@@ -761,7 +761,10 @@ item of a `STACIT:` mosaic is bounded on its own), and
 refuses a raster from its header where its reader checks one first (JPEG of any
 frame type, PNG, AAIGrid); other eager readers are refused once decoded. For GeoTIFFs, external refresh reads `.ovr` under
 `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` too; the `.msk`, `.aux.xml` and
-`.ovr.msk` beside the GeoTIFF still follow the option. Internal overviews
+`.ovr.msk` beside the GeoTIFF still follow the option. Terrio and GDAL read the
+`.ovr` written beside any of these formats when they open the raster. Refreshing
+external overviews over an extent (`bbox` or `like`) is supported for GeoTIFF
+sources only; other formats refresh them whole. Internal overviews
 (`external=False`) remain GeoTIFF-only.
 
 `add_overviews(..., progress=callback)` calls `callback(fraction)` as the
