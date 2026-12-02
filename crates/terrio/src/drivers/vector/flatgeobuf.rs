@@ -179,7 +179,7 @@ pub(crate) fn decode_feature(fbuf: &[u8], h: &FgbHeader, fid: u64) -> Result<Fea
 /// Decodes a feature [`FgbEncoder::encode`] encoded, keeping the closing coordinate of each ring
 /// as it is stored, so that encoding it again gives the same bytes.
 pub(crate) fn decode_feature_exact(fbuf: &[u8], h: &FgbHeader, fid: u64) -> Result<Feature> {
-    decode(fbuf, h, fid, Decode::Spool, None)
+    decode(fbuf, h, fid, Decode::Exact, None)
 }
 
 fn decode_for_cursor(fbuf: &[u8], h: &FgbHeader, ordinal: u64, geometry: GeometryRead, budget: &mut DecodeBudget) -> Result<Feature> {
@@ -189,7 +189,7 @@ fn decode_for_cursor(fbuf: &[u8], h: &FgbHeader, ordinal: u64, geometry: Geometr
 #[derive(Clone, Copy)]
 enum Decode {
     Display,
-    Spool,
+    Exact,
     Cursor(GeometryRead),
 }
 

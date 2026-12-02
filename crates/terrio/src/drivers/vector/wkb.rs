@@ -53,10 +53,11 @@ struct Wkb<'a> {
 }
 
 impl Wkb<'_> {
-    fn admit(&mut self, _bytes: usize) -> Option<()> {
+    #[cfg_attr(not(feature = "sqlite"), allow(unused_variables))]
+    fn admit(&mut self, bytes: usize) -> Option<()> {
         #[cfg(feature = "sqlite")]
         if let Some(budget) = &mut self.budget
-            && let Err(error) = budget.claim(_bytes)
+            && let Err(error) = budget.claim(bytes)
         {
             self.budget_error = Some(error);
             return None;

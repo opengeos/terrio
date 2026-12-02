@@ -228,6 +228,11 @@ mod flatgeobuf {
         let limits = CursorLimits { max_record_bytes: 1 << 20, max_batch_bytes: 1024, ..Default::default() };
         let mut cursor = FeatureCursor::open(file.path(), None, limits).unwrap();
         assert!(matches!(cursor.read_batch(8, GeometryRead::Omit), Err(Error::ResourceLimit(_))));
+        // A handled scan error never turns into the end of the layer.
+        for _ in 0..2 {
+            let error = cursor.read_batch(8, GeometryRead::Omit).unwrap_err();
+            assert!(matches!(error, Error::InvalidData(_)) && error.to_string().contains("reopen"), "{error}");
+        }
     }
 
     #[test]
@@ -430,6 +435,7 @@ mod geopackage {
         assert_eq!(batch.features.len(), 1);
         assert_eq!(batch.features[0].native_id, Some(-91));
         assert!(matches!(cursor.read_batch(99, GeometryRead::Omit), Err(Error::ResourceLimit(_))));
+        assert!(matches!(cursor.read_batch(99, GeometryRead::Omit), Err(Error::InvalidData(_))));
     }
 
     #[test]

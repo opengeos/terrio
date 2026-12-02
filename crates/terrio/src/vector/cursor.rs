@@ -174,8 +174,9 @@ pub struct FeatureCursor {
     ordinal: u64,
     finished: bool,
     scan_error: Option<Error>,
-    /// A batch was read but not delivered because the source check after it failed.
-    interrupted: bool,
+    /// The scan failed: a record was refused, or a batch was read but not delivered because
+    /// the source check after it failed. Every later batch read fails.
+    failed: bool,
 }
 
 enum Source {
@@ -230,17 +231,7 @@ impl FeatureCursor {
             _ => return Err(Error::disabled(if driver == "GPKG" { "sqlite" } else { "flatgeobuf" })),
         };
         snapshot.check()?;
-        Ok(Self {
-            source,
-            snapshot,
-            schema,
-            token: Arc::new(()),
-            limits,
-            ordinal: 0,
-            finished: false,
-            scan_error: None,
-            interrupted: false,
-        })
+        Ok(Self { source, snapshot, schema, token: Arc::new(()), limits, ordinal: 0, finished: false, scan_error: None, failed: false })
     }
 
     /// Returns the stored schema without scanning any features.
@@ -251,17 +242,19 @@ impl FeatureCursor {
     /// Reads at most `max_features` features and at most [`CursorLimits::max_batch_bytes`].
     /// Returns `None` after the layer ends. A record exceeding a limit is refused. Any preceding
     /// features are returned first, and the next call returns the scan error. If the source
-    /// check after reading a batch fails, the batch is not delivered and every later call fails:
-    /// reopen the cursor to scan again.
+    /// check after reading a batch fails, the batch is not delivered. After either failure,
+    /// every later call fails and never reports the end of the layer: reopen the cursor to scan
+    /// again.
     pub fn read_batch(&mut self, max_features: usize, geometry: GeometryRead) -> Result<Option<FeatureBatch>> {
         if max_features == 0 {
             return Err(Error::InvalidArgument("feature cursor batch size must be positive".into()));
         }
-        if self.interrupted {
-            return Err(Error::InvalidData("feature cursor scan was interrupted after an undelivered batch; reopen the cursor".into()));
+        if self.failed {
+            return Err(Error::InvalidData("feature cursor scan failed earlier; reopen the cursor".into()));
         }
         self.snapshot.check()?;
         if let Some(error) = self.scan_error.take() {
+            self.failed = true;
             return Err(error);
         }
         let mut batch = FeatureBatch { features: Vec::new(), charged_bytes: 0 };
@@ -277,11 +270,13 @@ impl FeatureCursor {
         }
         if let Err(error) = self.snapshot.check() {
             // The scan has advanced past rows the caller never receives.
-            self.interrupted |= !batch.features.is_empty();
+            self.failed |= !batch.features.is_empty();
             return Err(error);
         }
         if batch.features.is_empty() {
-            return self.scan_error.take().map_or(Ok(None), Err);
+            let Some(error) = self.scan_error.take() else { return Ok(None) };
+            self.failed = true;
+            return Err(error);
         }
         Ok(Some(batch))
     }
