@@ -278,6 +278,7 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | GeoTIFF, real data (`geotiff-real`) | public files: a Sentinel-2 band with nodata, a sparse COG and a COG with a mask band made from it, a big-endian DEM in strips | as GeoTIFF's, and every band's mask |
 | GeoParquet, real data (`geoparquet-real`) | one public file: 737,334 building footprints | as GeoParquet's, on the file's own extent and columns |
 | OpenStreetMap PBF (`osm`) | two public extracts: Liechtenstein (3 MB) and Luxembourg (46 MB) | each of the five layers of GDAL's OSM driver whole, two columns of `lines`, `multipolygons` read eagerly |
+| GeoTIFF larger than a worker's memory (`geotiff-large`) | `u16_deflate_p2`'s terrain tiled 8 × 8: a 32768 × 32768 UInt16 COG (BigTIFF), 2 GiB of pixels, 2.1 GB | as GeoTIFF's, without the whole raster, and a whole-file copy (`translate`), with `--memory-max` |
 
 GDAL or zarr-python writes one fixture per file combination. terrio and GDAL each read every
 fixture in every way, from a local path and over HTTP from a local server that adds a 20 ms
@@ -524,8 +525,9 @@ quality layers, progression orders other than LRCP, other precinct or code-block
 
 The worker environment sets `GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` to avoid directory scans,
 `GDAL_HTTP_MERGE_CONSECUTIVE_RANGES=YES` to enable GDAL range merging, and `GDAL_CACHEMAX=512`
-for its raster cache. These GDAL settings apply to GDAL; Terrio uses its own I/O and cache
-policies. HTTP request and round counts therefore compare these configured workflows.
+for its raster cache, with `TERRIO_CACHEMAX` set to the same 512 MiB so that both tools' block
+caches have one budget. The other GDAL settings apply to GDAL; Terrio uses its own I/O policies.
+HTTP request and round counts therefore compare these configured workflows.
 
 A local file is read from the OS page cache after its first read. `--source cold` adds a third
 source, on request: the local path, dropped from the page cache before each sample of each tool,
@@ -851,6 +853,8 @@ python scripts/perf_matrix.py fixtures --format zonal        # the GeoTIFF fixtu
 python scripts/perf_matrix.py run --format zonal
 python scripts/perf_matrix.py fixtures --format geotiff-real # 93 MB downloaded, 174 MB made from it
 python scripts/perf_matrix.py run --format geotiff-real --quick
+python scripts/perf_matrix.py fixtures --format geotiff-large # 2.1 GB
+python scripts/perf_matrix.py run --format geotiff-large --memory-max 256  # MiB
 # `run` prints its results file path; report summarizes one again:
 python scripts/perf_matrix.py report "$HOME/.cache/terrio-bench/matrix/geotiff/results-20261124-120000.jsonl"
 # I/O counts of the COUNT_CASES HTTP reads, terrio alone, against another build:
@@ -885,6 +889,52 @@ than gaining a budget per connection. Response bodies queue on the link in 64 Ki
 records no limit. The Python server itself reaches about 95% of a 1 Gbit/s limit and 75–81% of a 4
 Gbit/s one on a desktop, with one connection or four. The results' first line records the limit, the
 report prints it with the machine, and it warns when combined files mix limits.
+
+`--memory-max MiB` runs each worker in its own cgroup capped at that many MiB without swap
+(`systemd-run --user --scope -p MemoryMax=… -p MemorySwapMax=0`, with
+`--expand-environment=no` where systemd has it; Linux with cgroup v2 and a user systemd
+manager; local runs only, not set up on GitHub's runners). Past the cap the kernel kills the
+worker, reported as `SIGKILL under --memory-max 256 MiB` for a 256 MiB cap. Without
+`--memory-max`, `geotiff-large` runs uncapped with a warning. The cap holds a process's anonymous
+memory and the page cache it newly reads or writes, which the kernel reclaims rather than kills
+for; library and fixture pages already cached by another process are charged elsewhere, so the
+peak resident memory the report shows can exceed the cap: a window read of `geotiff-large`
+reports 86 MB under a 64 MiB cap, and a 40 MiB cap kills a 16-window read (the report's MB are
+MiB). With a cap, terrio and GDAL get one block cache budget, `GDAL_CACHEMAX` and
+`TERRIO_CACHEMAX` set to 5% of the cap in bytes in place of 512 MiB (GDAL's default share of the
+memory it sees; `--gdal-allcpus` keeps GDAL's default, which under the cap is the same 5%).
+`run` refuses `--memory-max` for the writes, operations, CLI and MCP formats, whose workers compare
+their output with GDAL's: the cap would count the comparison against terrio. The
+cap is rounded down to whole pages, and before it opens its results file `run` checks that the
+worker's cgroup has the cap and no swap: `memory.swap.max` 0, or no such file and no active
+swap on the machine. `geotiff-large` is run on request only: a changed file never selects it, as
+it needs its 2.1 GB fixture and is meant to run with `--memory-max`.
+
+`geotiff-large` measures the peak memory and time of reads of a file several times the cap
+(figures below: terrio 0.10.0 unless stated, GDAL 3.13.3). Its reads of bounded outputs (windows, threads, decimated; local and HTTP) peak on a desktop at
+86–174 MB for terrio and 86–192 MB for GDAL uncapped (`GDAL_CACHEMAX=512`), and at 86–171 MB and
+86–174 MB under a 256 MiB cap (a 12.8 MiB cache), at the same times except the single local
+`window` read, which is often slower capped for both tools but noisy: 8.7–9.0 ms (terrio) and
+5.1–9.0 ms (GDAL) in two uncapped runs, 8.9–14.1 ms and 6.4–11.3 ms in seven capped ones.
+`translate` copies the whole file to a tiled DEFLATE GeoTIFF (local or cold; an HTTP or S3
+source skips it, with a line saying so), which fits under a cap only if the copy streams. GDAL writes
+the reference copy once, untimed and uncapped, and keeps it beside the fixture
+(`_<fixture>.translate-<key>.tif`, 1.8 GB) for later cases and runs; a changed fixture, options or
+GDAL version writes a new one beside it, and the old ones, which another run may still compare
+with, stay until removed by hand; after each terrio sample the
+runner compares terrio's copy with it as the GeoTIFF writes are (grid, georeferencing, CRS,
+types, colour interpretation, mask flags, nodata, every pixel), a row of tiles at a time, in a fresh process outside the cap,
+within 900 s or `--timeout` if longer. As the
+reference does not come from GDAL's samples, a case where one tool fails still reports the other's
+time and peak, and terrio's comparison, beside the error. Uncapped,
+terrio's `convert` took 7.4–7.7 s at a 3,833–3,836 MB peak and GDAL's `gdal.Translate` 6.8–8.0 s
+at 646–649 MB, with identical pixels, in three runs (cold: 7.4 and 7.1 s); 0.11.0 peaks the same (3,842 MB) and, timed in one
+session with 0.10.0 at a load of 12, takes 9.3 s against 0.10.0's 9.7 s. Under a 256 or 512 MiB
+cap terrio refuses the copy (`ResourceLimitError`: it allocates the whole 2 GiB raster; 0.11.0 too, under 512 MiB). GDAL
+copies it under 512 MiB (13–16 s at 134–138 MB, five runs) and under 256 MiB in one of six runs
+(15 s at 117 MB); the other five were killed under the 256 MiB cap. A bare `gdal.Translate` under the same 256 MiB cap
+was never killed in four runs, at 64 MiB of anonymous memory and up to 40 MiB of dirty pages:
+the harness's worker (Python, numpy, the harness itself) adds the rest.
 
 `--base DIR` times a second terrio build in the same run, each case alternating this build, the
 base and GDAL: the report then lists the cases 10% or more slower or faster than the base. Install
@@ -926,7 +976,8 @@ On a pull request, a maintainer's comment `/perf-matrix` runs the matrix on a Gi
 (`.github/workflows/perf-matrix.yml`): the pull request's terrio, its base branch's and GDAL
 3.13.3, with the base branch's harness, and posts the report. With no arguments it runs every
 format but the vector writes, `vector-ops`, `mcp`, `mcp-vector` and the real-data formats (`geotiff-real`, `geoparquet-real`,
-`osm`) with one sample per tool;
+`osm`) with one sample per tool
+(`geotiff-large` is meant to run locally, with `--memory-max`: the workflow does not offer it);
 `/perf-matrix geoparquet --only geoarrow` runs one format with the options of `run`; options
 alone (`/perf-matrix --samples 5`) run the read formats except the real-data ones;
 `/perf-matrix warp`, `/perf-matrix terrain`, `/perf-matrix rasterize`, `/perf-matrix zonal`,

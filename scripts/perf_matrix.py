@@ -40,7 +40,9 @@ Fixtures and results stay in --dir, out of the repository. docs/benchmarks.md de
 
 geotiff-real and geoparquet-real read public files, downloaded once and pinned by size and
 SHA-256, as the fixtures of their format are read; osm reads two OpenStreetMap PBF extracts,
-pinned likewise, layer by layer.
+pinned likewise, layer by layer. geotiff-large is a GeoTIFF larger than a worker
+capped with --memory-max (Linux, systemd-run --user), read in windows and decimated, and copied
+whole (translate, local and cold only), terrio's copy compared with GDAL's reference copy.
 """
 
 from __future__ import annotations
@@ -55,6 +57,7 @@ import json
 import math
 import os
 import resource
+import signal
 import statistics
 import struct
 import subprocess
@@ -2168,22 +2171,29 @@ def _writes_dir(parent: Path) -> Path:
     return out
 
 
-def _spawned(fn, *args):
+def _spawned(fn, *args, timeout: float | None = None):
     """Runs a function in a fresh process: without `VmHWM`, a worker's peak memory is
     `ru_maxrss`, which can include the runner's, and a reference write would raise it.
 
     Args:
         fn: A module-level function or a class's classmethod (both pickle by name).
         *args: Its arguments.
+        timeout: Seconds to wait, then kill the process and raise `TimeoutError`; no limit by default.
 
     Returns:
         What it returns.
     """
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures import TimeoutError as FutureTimeout  # the builtin's alias from Python 3.11 only
 
     with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
-        return pool.submit(fn, *args).result()
+        try:
+            return pool.submit(fn, *args).result(timeout=timeout)
+        except FutureTimeout:
+            for proc in list(pool._processes.values()):  # the executor has no public kill
+                proc.kill()
+            raise TimeoutError(f"over {timeout:g} s") from None
 
 
 class GeoTiffWrite:
@@ -2351,6 +2361,70 @@ class GeoTiffWrite:
         }
 
     @staticmethod
+    def levels(band) -> list:
+        """A band and its overviews.
+
+        Args:
+            band: A GDAL band.
+
+        Returns:
+            The band, then each overview.
+        """
+        return [band, *(band.GetOverview(i) for i in range(band.GetOverviewCount()))]
+
+    @staticmethod
+    def grid_mismatch(a, b) -> str | None:
+        """How two GDAL datasets' grids differ: size, band count, overview sizes.
+
+        Args:
+            a: terrio's output.
+            b: GDAL's output.
+
+        Returns:
+            The first difference, or `None`.
+        """
+        if (a.RasterXSize, a.RasterYSize, a.RasterCount) != (b.RasterXSize, b.RasterYSize, b.RasterCount):
+            return f"size {a.RasterXSize}x{a.RasterYSize}x{a.RasterCount} vs GDAL's {b.RasterXSize}x{b.RasterYSize}x{b.RasterCount}"
+        for i in range(1, a.RasterCount + 1):
+            x, y = ([(o.XSize, o.YSize) for o in GeoTiffWrite.levels(ds.GetRasterBand(i))] for ds in (a, b))
+            if x != y:
+                return f"band {i} overview sizes {x} vs GDAL's {y}"
+        return None
+
+    @staticmethod
+    def metadata_mismatch(a, b) -> str | None:
+        """How two GDAL datasets' metadata differ: georeferencing, CRS, types, colour interpretation,
+        mask flags, nodata.
+
+        Args:
+            a: terrio's output.
+            b: GDAL's output.
+
+        Returns:
+            The first difference, or `None`.
+        """
+        import numpy as np
+        from benchmark_validation import same_crs, same_number
+        from osgeo import gdal
+
+        if not np.allclose(a.GetGeoTransform(), b.GetGeoTransform(), rtol=1e-12, atol=1e-8):
+            return f"geotransform {a.GetGeoTransform()} vs GDAL's {b.GetGeoTransform()}"
+        if not same_crs(a.GetSpatialRef(), b.GetSpatialRef()):
+            return "CRS differs"
+        for i in range(1, a.RasterCount + 1):
+            x, y = a.GetRasterBand(i), b.GetRasterBand(i)
+            for what, f in (
+                ("type", lambda z: gdal.GetDataTypeName(z.DataType)),
+                ("color interpretation", lambda z: gdal.GetColorInterpretationName(z.GetColorInterpretation())),
+                ("mask flags", lambda z: z.GetMaskFlags()),
+            ):
+                if f(x) != f(y):
+                    return f"band {i} {what} {f(x)} vs GDAL's {f(y)}"
+            if not same_number(x.GetNoDataValue(), y.GetNoDataValue()):
+                return f"band {i} nodata {x.GetNoDataValue()} vs GDAL's {y.GetNoDataValue()}"
+        return None
+
+    @staticmethod
     def compare(path: Path, ref: Path, tol: float) -> dict:
         """Compares an output with GDAL's, both read by GDAL.
 
@@ -2365,47 +2439,16 @@ class GeoTiffWrite:
             equal NaNs. Pixels are compared unless the grids or overview sizes differ.
         """
         import numpy as np
-        from benchmark_validation import same_crs, same_number
         from osgeo import gdal
 
         gdal.UseExceptions()
         a, b = gdal.Open(str(path)), gdal.Open(str(ref))
         c = {"tol": tol, "n": 0, "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "sum_diff": 0.0, "mismatch": None}
-
-        def levels(band):
-            return [band, *(band.GetOverview(i) for i in range(band.GetOverviewCount()))]
-
-        def grid() -> str | None:
-            if (a.RasterXSize, a.RasterYSize, a.RasterCount) != (b.RasterXSize, b.RasterYSize, b.RasterCount):
-                return f"size {a.RasterXSize}x{a.RasterYSize}x{a.RasterCount} vs GDAL's {b.RasterXSize}x{b.RasterYSize}x{b.RasterCount}"
-            for i in range(1, a.RasterCount + 1):
-                x, y = ([(o.XSize, o.YSize) for o in levels(ds.GetRasterBand(i))] for ds in (a, b))
-                if x != y:
-                    return f"band {i} overview sizes {x} vs GDAL's {y}"
-            return None
-
-        def metadata() -> str | None:
-            if not np.allclose(a.GetGeoTransform(), b.GetGeoTransform(), rtol=1e-12, atol=1e-8):
-                return f"geotransform {a.GetGeoTransform()} vs GDAL's {b.GetGeoTransform()}"
-            if not same_crs(a.GetSpatialRef(), b.GetSpatialRef()):
-                return "CRS differs"
-            for i in range(1, a.RasterCount + 1):
-                x, y = a.GetRasterBand(i), b.GetRasterBand(i)
-                for what, f in (
-                    ("type", lambda z: gdal.GetDataTypeName(z.DataType)),
-                    ("color interpretation", lambda z: gdal.GetColorInterpretationName(z.GetColorInterpretation())),
-                    ("mask flags", lambda z: z.GetMaskFlags()),
-                ):
-                    if f(x) != f(y):
-                        return f"band {i} {what} {f(x)} vs GDAL's {f(y)}"
-                if not same_number(x.GetNoDataValue(), y.GetNoDataValue()):
-                    return f"band {i} nodata {x.GetNoDataValue()} vs GDAL's {y.GetNoDataValue()}"
-            return None
-
-        c["mismatch"] = grid()
+        levels = GeoTiffWrite.levels
+        c["mismatch"] = GeoTiffWrite.grid_mismatch(a, b)
         if c["mismatch"]:
             return c  # no pixel to compare
-        c["mismatch"] = metadata()  # the pixels are compared all the same
+        c["mismatch"] = GeoTiffWrite.metadata_mismatch(a, b)  # the pixels are compared all the same
         for i in range(1, a.RasterCount + 1):
             for x, y in zip(levels(a.GetRasterBand(i)), levels(b.GetRasterBand(i)), strict=True):
                 xa, ya = x.ReadAsArray().astype("float64"), y.ReadAsArray().astype("float64")
@@ -3320,6 +3363,9 @@ PATHS["zonal"] = [
 ]
 
 
+ON_REQUEST = {"geotiff-large"}  # never chosen by changed files: a 2.1 GB fixture and --memory-max, local
+
+
 def touched(paths: list[str]) -> list[str]:
     """The formats whose reads go through any of `paths`.
 
@@ -3332,7 +3378,7 @@ def touched(paths: list[str]) -> list[str]:
     import fnmatch
 
     hit = lambda patterns: any(fnmatch.fnmatch(p, pat) for p in paths for pat in patterns)  # noqa: E731
-    return [f for f in FORMATS if hit(PATHS[f] + _SHARED)]
+    return [f for f in FORMATS if f not in ON_REQUEST and hit(PATHS[f] + _SHARED)]
 
 
 FORMATS["warp"], FORMATS["terrain"] = Warp, Terrain
@@ -4805,6 +4851,257 @@ PATHS["geopackage-tiles"] = [
 ]
 
 
+class GeoTiffLarge(GeoTiff):
+    """A GeoTIFF larger than a capped worker's memory (`run --memory-max`): reads of bounded
+    outputs (windows, threads, decimated) and a whole-file copy that must stream to fit.
+
+    A GeoTIFF fixture's terrain tiled k x k times through a VRT, translated by GDAL's COG driver
+    (reference: GDAL 3.13.3) with that fixture's options, as a BigTIFF. `translate` copies the
+    whole file to a tiled DEFLATE GeoTIFF, local or cold, not over HTTP: terrio's `convert` against
+    `gdal.Translate`, both with 512-pixel tiles and no predictor. GDAL writes the reference
+    output once, untimed and uncapped, in a fresh process, kept beside the fixture for later cases
+    and runs; after each terrio sample, the
+    runner compares terrio's output with it as `GeoTiffWrite.compare` does, in a fresh process
+    outside the cap, its pixels a row of tiles at a time.
+    """
+
+    # name: (the uint16 GeoTIFF fixture whose options and terrain are tiled, tiles per side)
+    FIXTURES = {"u16_deflate_p2_32768": ("u16_deflate_p2", 8)}  # 2 GiB of pixels
+    ACCESS = ["window", "windows16", "overview", "threads4", "translate"]
+    OUTPUT_ACCESS = {"translate"}  # `check` compares the output with GDAL's: the worker hashes no values
+    TRANSLATE = ["COMPRESS=DEFLATE", "TILED=YES", "BLOCKXSIZE=512", "BLOCKYSIZE=512"]  # GDAL's options of `translate`
+    NO_REMOTE = {"translate"}  # not run over HTTP or S3 (a 2 GB copy through the test server); local and cold
+    SUB = 128  # rows of a tile row whose differences are taken at once: 16 MiB of int32
+
+    @staticmethod
+    def meta(path: Path, access: str) -> dict | None:
+        """What a case needs: as GeoTIFF's, or for `translate` GDAL's reference output, written now.
+
+        Args:
+            path: The fixture.
+            access: The access pattern.
+
+        Returns:
+            As `GeoTiff.meta`; for `translate`, the source, output directory and reference, `n`
+            and `need_bytes` (the whole file).
+        """
+        if access != "translate":
+            return GeoTiff.meta(path, access)
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        ds = gdal.Open(str(path))
+        import hashlib
+
+        out = _writes_dir(path.parent)
+        # Kept beside the fixture for every source and run: named after the source's size and
+        # time, the options and GDAL's version, so a change writes a new one beside the old.
+        st = path.stat()
+        key = hashlib.sha256(f"{st.st_size} {st.st_mtime_ns} {GeoTiffLarge.TRANSLATE} {gdal.__version__}".encode()).hexdigest()[:12]
+        ref = path.with_name(f"_{path.stem}.translate-{key}.tif")
+        if not ref.exists():
+            # Older references stay: another run, with another GDAL, may be comparing with one.
+            publish(ref, lambda tmp: _spawned(GeoTiffLarge.reference, str(path), str(tmp)))
+        return {"src": str(path), "out": str(out), "ref": str(ref), "n": ds.RasterXSize * ds.RasterYSize * ds.RasterCount,
+                "need_bytes": path.stat().st_size, "gdal_out_bytes": ref.stat().st_size}
+
+    @staticmethod
+    def gdal_translate(src: str, dst: str, threads: str) -> None:
+        """GDAL's copy: a tiled DEFLATE GeoTIFF.
+
+        Args:
+            src: The source path.
+            dst: The output path.
+            threads: GDAL's `NUM_THREADS`.
+        """
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        gdal.Translate(dst, src, format="GTiff", creationOptions=[*GeoTiffLarge.TRANSLATE, f"NUM_THREADS={threads}"])
+
+    @classmethod
+    def reference(cls, src: str, dst: str) -> None:
+        """Writes GDAL's reference copy, untimed, every CPU: to `publish`'s staging path.
+
+        Args:
+            src: The source path.
+            dst: Where to write it.
+        """
+        cls.gdal_translate(src, dst, "ALL_CPUS")
+
+    @staticmethod
+    def compare(path: Path, ref: Path) -> dict:
+        """terrio's output against GDAL's: `GeoTiffWrite`'s grid and metadata checks, then every
+        pixel, a row of GDAL's tiles at a time (each tile decoded once). `TRANSLATE` writes no
+        overviews: the grid check refuses an output that has any, so only full resolution has
+        pixels to compare.
+
+        Args:
+            path: terrio's output.
+            ref: GDAL's output.
+
+        Returns:
+            As `GeoTiffWrite.compare`, tolerance 0.
+        """
+        import numpy as np
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        a, b = gdal.Open(str(path)), gdal.Open(str(ref))
+        c = {"tol": 0, "n": 0, "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "sum_diff": 0.0, "mismatch": None}
+        c["mismatch"] = GeoTiffWrite.grid_mismatch(a, b)
+        if c["mismatch"]:
+            return c  # no pixel to compare
+        c["mismatch"] = GeoTiffWrite.metadata_mismatch(a, b)  # the pixels are compared all the same
+        if any(a.GetRasterBand(i).DataType != b.GetRasterBand(i).DataType for i in range(1, a.RasterCount + 1)):
+            return c  # values of another type: the mismatch says so
+        w, h = a.RasterXSize, a.RasterYSize
+        for i in range(1, a.RasterCount + 1):
+            x, y = a.GetRasterBand(i), b.GetRasterBand(i)
+            step = y.GetBlockSize()[1]
+            for row in range(0, h, step):
+                rows = min(step, h - row)
+                xs, ys = x.ReadAsArray(0, row, w, rows), y.ReadAsArray(0, row, w, rows)
+                for r in range(0, rows, GeoTiffLarge.SUB):
+                    d = xs[r:r + GeoTiffLarge.SUB].astype("int32")  # uint16 differences fit
+                    d -= ys[r:r + GeoTiffLarge.SUB]
+                    np.abs(d, out=d)
+                    k = int(np.count_nonzero(d))
+                    c["n"] += d.size
+                    c["differing"] += k
+                    c["beyond_tol"] += k
+                    c["max_diff"] = max(c["max_diff"], float(d.max()))
+                    c["sum_diff"] += float(d.sum())
+        return c
+
+    @classmethod
+    def compare_output(cls, dst: str, meta: dict) -> dict:
+        """Compares terrio's copy with GDAL's reference and deletes it: run by the runner in a fresh
+        process after the sample, untimed and uncapped, so the comparison's memory is not the cap's.
+
+        Args:
+            dst: terrio's copy.
+            meta: The case's `meta`.
+
+        Returns:
+            As `compare`, with both outputs' sizes.
+        """
+        try:
+            c = cls.compare(Path(dst), Path(meta["ref"]))
+            return {**c, "out_bytes": Path(dst).stat().st_size, "gdal_out_bytes": meta["gdal_out_bytes"]}
+        finally:
+            Path(dst).unlink(missing_ok=True)
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
+        """How a tool reads a fixture: as GeoTIFF's, or for `translate` a copy of the whole file.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The access pattern.
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            As `GeoTiff.reader`; for `translate`, `check` deletes GDAL's output and returns `(0, n)`,
+            and returns terrio's as a pending comparison, which the runner makes with
+            `compare_output`.
+        """
+        if access != "translate":
+            return GeoTiff.reader(tool, access, meta)
+        out = Path(meta["out"])
+        if tool == "terrio":
+            import terrio
+
+            def copy(src, dst):
+                terrio.convert(src, str(dst), format="GTiff", compress="DEFLATE", tile_size=512)
+        else:
+
+            def copy(src, dst):
+                cls.gdal_translate(src, dst, os.environ.get("GDAL_NUM_THREADS", "1"))
+
+        def write(src, dst):
+            try:
+                copy(src, str(dst))
+            except BaseException:
+                dst.unlink(missing_ok=True)
+                raise
+
+        def warm(src):
+            dst = out / f"warm-{os.getpid()}.tif"
+            write(src, dst)
+            dst.unlink()
+
+        def item(src):
+            dst = out / f"{tool}-{os.getpid()}.tif"
+            write(src, dst)
+            return dst
+
+        def check(dst):
+            if tool == "gdal":
+                dst.unlink()
+                return 0, meta["n"]
+            # Compared by the runner after the sample (`compare_output`), outside the worker's cap.
+            pending = {"tol": 0, "n": 0, "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "sum_diff": 0.0, "mismatch": None}
+            return 0, meta["n"], {**pending, "pending": str(dst)}
+
+        return lambda src: src, [item], check, (lambda src: src, warm)
+
+    @staticmethod
+    def axes(name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        src, k = GeoTiffLarge.FIXTURES[name]
+        axes = GeoTiff.axes(src)
+        return {**axes, "layout": f"{axes['layout']}/{GeoTiff.FIXTURES[src][2] * k}"}
+
+    @staticmethod
+    def make(out: Path) -> None:
+        """Writes the fixtures that are not there yet, through a VRT of their tile, and the warm-up file.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        from xml.sax.saxutils import escape
+
+        import numpy as np
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        warm = gdal.GetDriverByName("MEM").Create("", 256, 256, 1)
+        warm.SetGeoTransform((0, 1, 0, 0, 0, -1))
+        publish(out / "_warmup.tif", lambda tmp: gdal.Translate(str(tmp), warm, format="GTiff", creationOptions=["COMPRESS=DEFLATE", "TILED=YES"]))
+        for name, (src, k) in GeoTiffLarge.FIXTURES.items():
+            if (out / f"{name}.tif").exists():
+                continue
+            dtype, bands, size, compress, pred, layout, _, block = GeoTiff.FIXTURES[src]
+            if (dtype, bands, layout) != ("uint16", 1, "cog") or block <= 0:
+                raise ValueError(f"{src}: the tiled source must be a single-band uint16 COG fixture")
+            opts = [f"COMPRESS={compress}", f"PREDICTOR={pred}", f"BLOCKSIZE={block}", "OVERVIEW_RESAMPLING=AVERAGE",
+                    "BIGTIFF=YES", "NUM_THREADS=4"]
+            with tempfile.TemporaryDirectory(dir=out) as work:  # the tile, gone once the COG is written
+                tile = Path(work) / "tile.tif"  # the terrain once, uncompressed, which the VRT repeats
+                mem = gdal.GetDriverByName("MEM").Create("", size, size, 1, gdal.GDT_UInt16)
+                mem.GetRasterBand(1).WriteArray(terrain(np, size, 1, dtype)[0])
+                gdal.Translate(str(tile), mem, format="GTiff", creationOptions=["TILED=YES"])
+                sources = "".join(f'<SimpleSource><SourceFilename>{escape(str(tile))}</SourceFilename><SourceBand>1</SourceBand>'
+                                  f'<SrcRect xOff="0" yOff="0" xSize="{size}" ySize="{size}"/><DstRect xOff="{i * size}" yOff="{j * size}" xSize="{size}" ySize="{size}"/></SimpleSource>'
+                                  for j in range(k) for i in range(k))
+                vrt = (f'<VRTDataset rasterXSize="{size * k}" rasterYSize="{size * k}"><SRS>EPSG:32631</SRS>'
+                       f'<GeoTransform>500000, 10, 0, 5000000, 0, -10</GeoTransform>'
+                       f'<VRTRasterBand dataType="UInt16" band="1">{sources}</VRTRasterBand></VRTDataset>')
+                publish(out / f"{name}.tif", lambda tmp, vrt=vrt: gdal.Translate(str(tmp), vrt, format="COG", creationOptions=opts))
+            print(f"{name}.tif: {(out / f'{name}.tif').stat().st_size >> 20} MB", flush=True)
+
+
+FORMATS["geotiff-large"] = GeoTiffLarge
+
+
 # =============================================================================================
 # GRIB
 
@@ -5997,7 +6294,7 @@ def worker(spec: dict) -> dict:
         "sum": sum(s[0] for s in sums),
         "n": sum(s[1] for s in sums),
         # A write's or an operation's output is compared by `check`: only read values are hashed.
-        "digest": None if getattr(fmt, "COMPARES_OUTPUT", False) else digest(out),
+        "digest": None if getattr(fmt, "COMPARES_OUTPUT", False) or access in getattr(fmt, "OUTPUT_ACCESS", ()) else digest(out),
     }
 
 
@@ -6050,6 +6347,37 @@ def machine() -> dict:
     }
 
 
+COMPARE_TIMEOUT = 900  # seconds at least the runner's comparison of an output may take: --timeout if longer
+
+
+def _clear_outputs(meta: dict) -> None:
+    """Deletes what a killed or failed sample left in a write or copy case's output directory.
+
+    A sample writes `<tool>-<pid>` and `warm-<pid>` files (or Zarr directories); the reference
+    outputs, named otherwise, stay.
+
+    Args:
+        meta: The case's `meta`: its `out` directory, if any.
+    """
+    import re
+    import shutil
+
+    out = Path(meta["out"]) if isinstance(meta, dict) and meta.get("out") else None
+    for f in out.iterdir() if out and out.is_dir() else []:
+        if re.fullmatch(r"(terrio|gdal|warm)-\d+(\..*)?", f.name):
+            shutil.rmtree(f) if f.is_dir() else f.unlink()
+
+
+def _no_active_swap() -> bool:
+    """Whether the machine has no active swap (`/proc/swaps` lists none; Linux).
+
+    Returns:
+        True when no swap device or file is in use.
+    """
+    swaps = Path("/proc/swaps")
+    return swaps.exists() and len(swaps.read_text().splitlines()) <= 1  # its header only
+
+
 def run(args: argparse.Namespace) -> None:
     """Measures every case of a format and prints the report.
 
@@ -6080,6 +6408,7 @@ def run(args: argparse.Namespace) -> None:
             GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
             GDAL_HTTP_MERGE_CONSECUTIVE_RANGES="YES",
             GDAL_CACHEMAX="512",
+            TERRIO_CACHEMAX=str(512 << 20),  # which terrio reads first
         )
         # An S3 sample's environment: the server as the endpoint, none of the user's AWS settings.
         s3_env = {**S3_ENV, "AWS_S3_ENDPOINT": f"127.0.0.1:{server.server_address[1]}"}
@@ -6111,6 +6440,45 @@ def run(args: argparse.Namespace) -> None:
             head["machine"]["gdal_allcpus"] = True
         if head["machine"]["on_ac"] is False and not args.allow_battery:
             sys.exit("on battery, timings are slower and vary: plug in, or pass --allow-battery")
+        # Each worker in its own cgroup: past the cap its anonymous memory is not reclaimable (no
+        # swap), so the kernel kills it; the page cache is reclaimed instead.
+        cap = getattr(args, "memory_max", None)
+        page = os.sysconf("SC_PAGE_SIZE")
+        limit = max(page, int(cap * 2**20) // page * page) if cap else 0  # the kernel keeps whole pages
+        scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", f"MemoryMax={limit}", "-p", "MemorySwapMax=0", "--"] if cap else []
+        if not cap and args.format in ON_REQUEST:
+            print(f"warning: {args.format} without --memory-max: the workers are not capped", file=sys.stderr, flush=True)
+        if cap:
+            try:  # `$` in the command line: not expanded for --scope today, which systemd plans to change
+                if "--expand-environment" in subprocess.run(["systemd-run", "--help"], capture_output=True, text=True, timeout=60).stdout:
+                    scope.insert(-1, "--expand-environment=no")
+            except (OSError, subprocess.TimeoutExpired):
+                pass  # the probe below reports it
+            # The scope's own cgroup files: a manager without the memory controller starts the
+            # scope but enforces nothing.
+            probe = ("import pathlib; d = pathlib.Path('/sys/fs/cgroup' + next(x[3:] for x in open('/proc/self/cgroup').read().splitlines() if x.startswith('0::'))); "
+                     "swap = d / 'memory.swap.max'; "
+                     "print((d / 'memory.max').read_text().strip(), swap.read_text().strip() if swap.exists() else 'none')")
+            try:
+                p = subprocess.run([*scope, sys.executable, "-c", probe], capture_output=True, text=True, timeout=60)
+                seen, why = p.stdout.split(), f"exit {p.returncode} {p.stderr.strip()[-200:]}".strip()
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                p, seen, why = None, [], f"{type(exc).__name__}: {exc}"
+            if p is not None and p.returncode == -signal.SIGKILL:
+                sys.exit(f"--memory-max {cap:g} MiB: killed before it could read its cgroup, too small for the interpreter")
+            # Without the swap controller the cgroup cannot hold swap at 0: only no active swap will do.
+            no_swap = _no_active_swap()
+            if seen not in ([str(limit), "0"], [str(limit), "none"] if no_swap else None):
+                sys.exit("--memory-max needs systemd-run and a user systemd manager with the memory controller (cgroup v2)"
+                         f" and no swap: the worker's cgroup has memory.max and memory.swap.max {seen or 'unreadable'}, "
+                         f"{'no' if no_swap else 'some'} active swap ({why})")
+            # One block cache budget for both tools under the cap, GDAL's default share of it (5%), in
+            # bytes, which terrio and GDAL read alike (a plain number from 100,000 up); terrio reads
+            # TERRIO_CACHEMAX (bytes) first.
+            for e in envs.values():
+                if "GDAL_CACHEMAX" in e:
+                    e["GDAL_CACHEMAX"] = e["TERRIO_CACHEMAX"] = str(max(limit // 20, 100_000))
+            head["machine"]["memory_max_mb"] = limit / 2**20  # as enforced: whole pages
         try:
             out_file = open(results, "x")  # one run per file: report sums every row of a file
         except FileExistsError:
@@ -6127,6 +6495,9 @@ def run(args: argparse.Namespace) -> None:
         out_file.write(json.dumps(head) + "\n")
         rows = []
         for case_index, (name, access, source) in enumerate(itertools.product(names, args.access or accesses(fmt), sources)):
+            if source in ("http", "s3") and access in getattr(fmt, "NO_REMOTE", ()):
+                print(f"{name} {access} {source}: skipped, {access} does not read over HTTP or S3", flush=True)
+                continue
             path = data / f"{name}{fmt.EXT}"
             label = "where/sql-vs-filter" if args.format in ("geoparquet", "geopackage", "geoparquet-real") and access == "where" else access
             try:
@@ -6145,7 +6516,9 @@ def run(args: argparse.Namespace) -> None:
             if source == "s3":  # the fixture's listings, walked before the timed samples (a store's)
                 for prefix, delimiter in itertools.product((path.name, path.name + "/"), ("", "/")):
                     _bucket_entries(os.path.abspath(data), prefix, delimiter)
-            if source != "cold" and "cold" in sources:  # a warm read after a cold one, or first: cache it
+            # A warm read after a cold one, or first; or after a whole-file copy and its comparison,
+            # which can evict the fixture: cache it.
+            if source != "cold" and "cold" in sources or source == "local" and getattr(fmt, "OUTPUT_ACCESS", ()):
                 rewarm(path)
             row = {"format": args.format, "fixture": name, "access": label, "source": source, "need_bytes": meta["need_bytes"], **fmt.axes(name)}
             for k in range(samples):
@@ -6157,21 +6530,30 @@ def run(args: argparse.Namespace) -> None:
                         _settled_log()  # a killed worker's requests end before the log is cleared
                         with _lock:
                             _log.clear()
+                        if source == "local" and access in getattr(fmt, "OUTPUT_ACCESS", ()):
+                            rewarm(path)  # an output's comparison may have evicted the fixture
                         spec = {"format": args.format, "tool": tool, "src": src, "access": access, "meta": meta, "cold": source == "cold"}
-                        cmd = [sys.executable, __file__, "_worker", json.dumps(spec)]
+                        cmd = [*scope, sys.executable, __file__, "_worker", json.dumps(spec)]
                         tool_env = envs[tool] if source != "s3" else {k: v for k, v in envs[tool].items() if k not in _AWS_USER} | s3_env
                         p = subprocess.run(cmd, env=tool_env, capture_output=True, text=True, timeout=args.timeout)
+                        if p.returncode:
+                            _clear_outputs(meta)
+                        if p.returncode == -signal.SIGKILL and cap:
+                            row[f"{tool}_error"] = f"SIGKILL under --memory-max {cap:g} MiB"
+                            continue
                         if p.returncode:
                             err = p.stderr.strip().splitlines()
                             row[f"{tool}_error"] = err[-1][:300] if err else f"exit {p.returncode}"
                             continue
                         r = json.loads(p.stdout.strip().splitlines()[-1])
                         if r.get("resident_after"):  # still cached: not a cold read
+                            _clear_outputs(meta)
                             row[f"{tool}_error"] = f"not evicted: {r['resident_after']} of {r['cache_pages']} pages stayed in the page cache"
                             continue
                         # NFS, FUSE: no block device. Any block-device read counts, so this catches
                         # a read served entirely from another cache, not one that also loaded a library.
                         if source == "cold" and not r["disk_bytes"]:
+                            _clear_outputs(meta)
                             row[f"{tool}_error"] = "not cold: the read took no bytes from a block device"
                             continue
                         # this case's requests, not the warm-up's
@@ -6179,10 +6561,25 @@ def run(args: argparse.Namespace) -> None:
                         if source in ("http", "s3"):
                             r["requests"], r["rounds"] = len(log), rounds(log)
                             r["read_bytes"], r["open_bytes"] = sum(x[2] for x in log), 0  # transferred, open included
+                        if "pending" in r.get("compare", {}):  # an output compared outside the worker, untimed
+                            try:
+                                budget = max(args.timeout, COMPARE_TIMEOUT)  # not the read's: a 2 GB comparison
+                                r["compare"] = _spawned(fmt.compare_output, r["compare"]["pending"], meta, timeout=budget)
+                            except TimeoutError:
+                                _clear_outputs(meta)
+                                row[f"{tool}_error"] = f"comparison: timeout: over {budget:.0f} s"
+                                continue
+                            except Exception as exc:
+                                _clear_outputs(meta)
+                                row[f"{tool}_error"] = f"comparison: {type(exc).__name__}: {exc}"
+                                continue
+                            r["sum"] = r["compare"]["beyond_tol"] + bool(r["compare"]["mismatch"])
                     except subprocess.TimeoutExpired:
+                        _clear_outputs(meta)
                         row[f"{tool}_error"] = f"timeout: over {args.timeout:.0f} s"
                         continue
                     except (TimeoutError, ValueError, IndexError) as exc:
+                        _clear_outputs(meta)
                         row[f"{tool}_error"] = f"{type(exc).__name__}: {exc}"
                         continue
                     row.setdefault(tool, []).append(r)
@@ -6193,6 +6590,35 @@ def run(args: argparse.Namespace) -> None:
         print(f"\n{results}")
         if "gdal" in tools:
             print(report([head, *rows]))
+
+
+def _compare_values(c: dict) -> str:
+    """A case's `values` from its worst comparison of an output with GDAL's.
+
+    Args:
+        c: The comparison.
+
+    Returns:
+        `exact`, `within_tol` or what differs.
+    """
+    return (
+        f"DIFFER: {c['mismatch']}" if c["mismatch"]
+        else f"DIFFER: {c['beyond_tol']} of {c['n']} values beyond {c['tol']:g} (max {c['max_diff']:.6g})" if c["beyond_tol"]
+        else "within_tol" if c["differing"] else "exact"
+    )
+
+
+def _reference_compared(row: dict) -> bool:
+    """Whether a case's outputs are compared with a reference GDAL wrote apart from its samples
+    (`OUTPUT_ACCESS`): a tool's samples then stand without the other's.
+
+    Args:
+        row: A case's row.
+
+    Returns:
+        True for such a case.
+    """
+    return row.get("access") in getattr(FORMATS.get(row.get("format")), "OUTPUT_ACCESS", ())
 
 
 def summarize(row: dict) -> dict:
@@ -6259,11 +6685,13 @@ def summarize(row: dict) -> dict:
         compares = [r["compare"] for r in row["terrio"] if "compare" in r]
         if compares:  # outputs compared with GDAL's, pixel by pixel or feature by feature: the worst sample labels the case
             c = out["compare"] = max(compares, key=_badness)
-            out["values"] = (
-                f"DIFFER: {c['mismatch']}" if c["mismatch"]
-                else f"DIFFER: {c['beyond_tol']} of {c['n']} values beyond {c['tol']:g} (max {c['max_diff']:.6g})" if c["beyond_tol"]
-                else "within_tol" if c["differing"] else "exact"
-            )
+            out["values"] = _compare_values(c)
+    elif _reference_compared(row) and any("compare" in r for r in row.get("terrio", [])):
+        # Compared with a reference GDAL wrote apart from its samples: valid without them, and
+        # without terrio's later samples that failed.
+        c = out["compare"] = max((r["compare"] for r in row["terrio"] if "compare" in r), key=_badness)
+        out["values"] = _compare_values(c)
+    if "time_ratio" in out:
         # A base build whose output differs from GDAL's beyond the tolerance is not ranked against.
         if any(r["compare"]["mismatch"] or r["compare"]["beyond_tol"] for r in row.get("base", []) if "compare" in r):
             out.pop("base_ratio", None)
@@ -6369,7 +6797,11 @@ def fmt_row(r: dict) -> str:
             s += f" | base KiB {_bytes(b) >> 10:7}" + (f" req {b['requests']:4.0f}" if "requests" in b else "")
         return s + (f" | base {r['base_error']}" if "base_error" in r else "")
     if "time_ratio" not in r:
-        return s + "  error: " + (" | ".join(_errors(r)) or "no sample")
+        error = "  error: " + (" | ".join(_errors(r)) or "no sample")
+        if not _reference_compared(r):
+            return s + error
+        done = [f"{x} {r[x]['total_s'] * 1000:.1f} ms rss {r[x]['rss_mb']:.0f} MB" for x in ("terrio", "gdal") if r.get(x) and f"{x}_error" not in r]
+        return s + "".join(f" {d} |" for d in done) + (f" {r['values']} |" if "values" in r else "") + error
     s += f" {t['total_s'] * 1000:8.1f} ms vs {g['total_s'] * 1000:8.1f} x{r['time_ratio']:5.2f}"
     if _counts_bytes(r):
         s += f" | KiB {_bytes(t) >> 10:7} vs {_bytes(g) >> 10:7} need {r['need_bytes'] >> 10:7}"
@@ -6445,7 +6877,8 @@ def report(rows: list[dict]) -> str:
     lines = []
     for h in heads:
         lines.append(f"machine: {h['cpu']}, {h['cpus']} CPUs (quota {h['cpu_quota']}), {h['mem_gb']} GB, {h['os']}, AC {h['on_ac']}, load {h['load']:.1f}, {h['versions']}"
-                     + (f", HTTP link {h['bandwidth_mbps']:g} Mbit/s" if h.get("bandwidth_mbps") else ""))
+                     + (f", HTTP link {h['bandwidth_mbps']:g} Mbit/s" if h.get("bandwidth_mbps") else "")
+                     + (f", workers capped at {h['memory_max_mb']:g} MiB" if h.get("memory_max_mb") else ""))
     if len({(h["cpu"], h["cpus"], h["cpu_quota"], h["mem_gb"]) for h in heads}) > 1:
         lines.append("WARNING: these results come from different machines: compare ratios within one machine only")
     # Only files with remote rows count requests; none: the fixture's path only, before the S3 source
@@ -6454,12 +6887,16 @@ def report(rows: list[dict]) -> str:
         lines.append("WARNING: these results count HTTP requests by different rules: compare request counts within one rule only")
     if len({h.get("bandwidth_mbps") for i, h in enumerate(heads, 1) if i in remote_runs}) > 1:
         lines.append("WARNING: these results mix HTTP links of different --bandwidth-mbps, and the HTTP geometric means mix them: compare HTTP ratios within one link only")
+    if len({h.get("memory_max_mb") for h in heads}) > 1:
+        lines.append("WARNING: these results mix workers capped at different --memory-max (or none): compare within one cap only")
     pools = {h.get("threads") for h in heads}
     if len(pools) > 1:
         lines.append(f"WARNING: these results mix --threads {sorted(pools, key=str)}: the thread scaling is left out")
     computed = [r for r in rows if "time_ratio" in r]
     ok = [r for r in computed if r["values"] in MATCH]
-    differ = [r for r in computed if r["values"] not in MATCH]
+    # and the reference-compared cases with one tool's samples only (`_reference_compared`)
+    differ = [r for r in computed if r["values"] not in MATCH] + [
+        r for r in rows if "time_ratio" not in r and _reference_compared(r) and r.get("values", "exact") not in MATCH]
     inexact = [r for r in ok if r["values"] not in ("exact", "within_tol")]
     based = [r for r in ok if "base_ratio" in r]
     if based:
@@ -6527,7 +6964,9 @@ def report(rows: list[dict]) -> str:
             for r in within for c in [r["compare"]]))
     lines.append(f"\nvalues not byte-identical to GDAL's (sum within 1e-6 and count equal; ranked): {len(inexact)}")
     lines += ["  " + fmt_row(r) for r in inexact]
-    lines.append(f"\nvalues differ from GDAL (not ranked): {len(differ)}" + "".join(f"\n  {r['fixture']}/{r['access']}/{r['source']} x{r['time_ratio']:.2f}: {r['values']}" for r in differ))
+    lines.append(f"\nvalues differ from GDAL (not ranked): {len(differ)}" + "".join(
+        f"\n  {r['fixture']}/{r['access']}/{r['source']} " + (f"x{r['time_ratio']:.2f}" if "time_ratio" in r else "(no time ratio)") + f": {r['values']}"
+        for r in differ))
     lines.append(f"errors: {len(errors)}" + "".join("\n  " + fmt_row(r) for r in errors))
     return "\n".join(lines)
 
@@ -6647,6 +7086,7 @@ def main() -> None:
     r.add_argument("--latency-ms", type=float, default=20, help="simulated round-trip time of the HTTP source")
     r.add_argument("--bandwidth-mbps", type=float,
                    help="limit the HTTP and S3 sources to this many megabits per second, shared by all connections (default: unlimited)")
+    r.add_argument("--memory-max", type=float, help="run each worker in a cgroup capped at this many MiB, without swap (Linux, systemd-run --user)")
     r.add_argument("--samples", type=int, default=3, help="samples per tool, in alternating order; the median")
     r.add_argument("--quick", action="store_true", help="one sample per tool")
     r.add_argument("--timeout", type=float, default=120, help="seconds a read may take before it is reported as a timeout")
@@ -6665,10 +7105,13 @@ def main() -> None:
     rep.add_argument("results", type=Path, nargs="+", help="results files, one or several formats")
     a = p.parse_args()
     if a.cmd == "run":
-        for name in ("samples", "threads", "timeout", "bandwidth_mbps"):
+        for name in ("samples", "threads", "timeout", "bandwidth_mbps", "memory_max"):
             value = getattr(a, name)
             if value is not None and (not math.isfinite(value) or value <= 0):
                 p.error(f"--{name.replace('_', '-')} must be positive and finite")
+        if a.memory_max is not None and getattr(FORMATS[a.format], "COMPARES_OUTPUT", False):
+            # their workers compare the output with GDAL's, which the cap would count as terrio's
+            p.error(f"--memory-max: {a.format} compares its outputs in the capped worker; read formats and geotiff-large only")
     if a.cmd == "touched":
         print(" ".join(touched([line.strip() for line in sys.stdin if line.strip()])))
         return

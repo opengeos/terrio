@@ -690,6 +690,268 @@ def test_metadata_errors_are_recorded_for_each_case(tmp_path, monkeypatch):
     assert all("time_ratio" not in row for row in rows)
 
 
+@pytest.mark.parametrize("cap", [512.0, 100.3])
+def test_a_capped_worker_runs_in_its_own_cgroup_and_a_kill_is_reported_as_the_cap(tmp_path, monkeypatch, cap):
+    """Each worker starts under `systemd-run --scope` with the cap in whole pages; SIGKILL is the cap's OOM kill.
+
+    Args:
+        tmp_path: Isolated results directory.
+        monkeypatch: Scoped dependency replacements.
+        cap: The --memory-max MiB, a whole number of pages or not.
+    """
+    import signal
+
+    page = os.sysconf("SC_PAGE_SIZE")
+    limit = int(cap * 2**20) // page * page
+    cmds = []
+
+    def fake_run(cmd, **kw):
+        cmds.append(cmd)
+        if "_worker" in cmd:
+            assert kw["env"]["GDAL_CACHEMAX"] == kw["env"]["TERRIO_CACHEMAX"] == str(limit // 20)  # both tools: 5% of the cap
+            return SimpleNamespace(returncode=-signal.SIGKILL, stdout="", stderr="")
+        if cmd == ["systemd-run", "--help"]:  # systemd 254+ has the option: off for --scope today, planned on
+            return SimpleNamespace(returncode=0, stdout="  --expand-environment=BOOL  Control expansion\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout=f"{limit} 0\n", stderr="")  # the probe: the scope's limits
+
+    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["full"], EXT=".tif", meta=lambda *_: {"need_bytes": 1},
+                           axes=lambda _: {"codec": "none", "dtype": "uint8", "layout": "cog"})
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)
+    monkeypatch.setattr(perf_matrix, "machine", lambda: {"machine": {"on_ac": True}})
+    monkeypatch.setattr(perf_matrix, "report", lambda _: "recorded")
+    monkeypatch.setattr(perf_matrix.subprocess, "run", fake_run)
+    out = tmp_path / "results.jsonl"
+    perf_matrix.run(SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True, samples=1,
+                                    base=None, out=out, source=["http"], allow_battery=False, access=None, timeout=10, memory_max=cap))
+    head, row = [json.loads(line) for line in out.read_text().splitlines()]
+    assert head["machine"]["memory_max_mb"] == limit / 2**20  # as enforced
+    workers = [c for c in cmds if "_worker" in c]
+    assert workers and all(c[:c.index("--") + 1] == ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                                                     "-p", f"MemoryMax={limit}", "-p", "MemorySwapMax=0", "--expand-environment=no", "--"]
+                               for c in workers)
+    assert row["terrio_error"] == row["gdal_error"] == f"SIGKILL under --memory-max {cap:g} MiB"
+
+
+@pytest.mark.parametrize("probe,no_swap,runs", [("max max", True, False), ("{limit} max", True, False),
+                                                 ("{limit} none", False, False), ("{limit} none", True, True), ("{limit} 0", False, True)])
+def test_a_cap_the_workers_cgroup_does_not_enforce_stops_the_run(tmp_path, monkeypatch, probe, no_swap, runs):
+    """A scope without the limit, or that could swap, refuses to run before any results file is made.
+
+    Args:
+        tmp_path: Isolated results directory.
+        monkeypatch: Scoped dependency replacements.
+        probe: What the scope reports as its memory.max and memory.swap.max (`none`: no such file).
+        no_swap: Whether the machine has no active swap.
+        runs: Whether the run goes on.
+    """
+    limit = 512 << 20
+
+    def fake_run(cmd, **_):
+        if "_worker" in cmd:
+            raise ValueError("worker started")
+        return SimpleNamespace(returncode=0, stdout=probe.format(limit=limit), stderr="")
+
+    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["full"], EXT=".tif", meta=lambda *_: {"need_bytes": 1},
+                           axes=lambda _: {"codec": "none", "dtype": "uint8", "layout": "cog"})
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)
+    monkeypatch.setattr(perf_matrix, "machine", lambda: {"machine": {"on_ac": True}})
+    monkeypatch.setattr(perf_matrix, "report", lambda _: "recorded")
+    monkeypatch.setattr(perf_matrix, "_no_active_swap", lambda: no_swap)
+    monkeypatch.setattr(perf_matrix.subprocess, "run", fake_run)
+    out = tmp_path / "r.jsonl"
+    args = SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True, samples=1,
+                           base=None, out=out, source=["http"], allow_battery=False, access=None, timeout=10, memory_max=512.0)
+    if runs:
+        perf_matrix.run(args)
+        assert json.loads(out.read_text().splitlines()[0])["machine"]["memory_max_mb"] == 512
+    else:
+        with pytest.raises(SystemExit, match="memory.max and memory.swap.max"):
+            perf_matrix.run(args)
+        assert not out.exists()  # a rerun with the same --out is not refused
+
+
+def test_every_format_is_mapped_to_its_files_or_run_on_request_only():
+    assert set(perf_matrix.FORMATS) == set(perf_matrix.PATHS) | perf_matrix.ON_REQUEST
+    assert not set(perf_matrix.PATHS) & perf_matrix.ON_REQUEST
+
+
+def test_report_warns_when_files_mix_memory_caps():
+    row = summarize(_row(terrio=[_sample(2)], gdal=[_sample(1)]))
+    assert "different --memory-max" in report([{"machine": {**_MACHINE, "memory_max_mb": 256}}, {"machine": _MACHINE}, row])
+    assert "different --memory-max" not in report([{"machine": {**_MACHINE, "memory_max_mb": 256}}, row])
+
+
+def test_large_geotiff_tiles_its_source_terrain_into_a_cog(tmp_path, monkeypatch):
+    """The large fixture is its source's terrain repeated k x k, with the source's options and overviews.
+
+    Args:
+        tmp_path: Isolated fixture directory.
+        monkeypatch: Scoped fixture tables.
+    """
+    gdal = pytest.importorskip("osgeo.gdal")
+    gdal.UseExceptions()
+    monkeypatch.setitem(perf_matrix.GeoTiff.FIXTURES, "u16_small", ("uint16", 1, 256, "DEFLATE", 2, "cog", "BAND", 128))
+    monkeypatch.setattr(perf_matrix.GeoTiffLarge, "FIXTURES", {"tiny": ("u16_small", 2)})
+    perf_matrix.GeoTiffLarge.make(tmp_path)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["_warmup.tif", "tiny.tif"]  # the tile is gone
+    ds = gdal.Open(str(tmp_path / "tiny.tif"))
+    a = ds.ReadAsArray()
+    assert a.shape == (512, 512) and a.any()
+    assert (a[:256, :256] == a[256:, 256:]).all() and (a[:256, :256] == a[:256, 256:]).all()
+    assert ds.GetMetadata("IMAGE_STRUCTURE")["COMPRESSION"] == "DEFLATE" and ds.GetRasterBand(1).GetOverviewCount() > 0
+    assert perf_matrix.GeoTiffLarge.axes("tiny")["layout"] == "cog/band/1b/512"
+
+
+def test_large_geotiff_translate_copies_the_whole_file_and_compares_it_in_strips(tmp_path, monkeypatch):
+    """GDAL's reference is written with the case, terrio's copy is compared with it tile row by tile row and deleted.
+
+    Args:
+        tmp_path: Isolated fixture directory.
+        monkeypatch: Scoped fixture tables and sub-strip height.
+    """
+    gdal = pytest.importorskip("osgeo.gdal")
+    pytest.importorskip("terrio")
+    gdal.UseExceptions()
+    monkeypatch.setitem(perf_matrix.GeoTiff.FIXTURES, "u16_small", ("uint16", 1, 256, "DEFLATE", 2, "cog", "BAND", 128))
+    monkeypatch.setattr(perf_matrix.GeoTiffLarge, "FIXTURES", {"tiny": ("u16_small", 2)})
+    monkeypatch.setattr(perf_matrix.GeoTiffLarge, "SUB", 100)  # sub-strips that do not divide a tile row
+    perf_matrix.GeoTiffLarge.make(tmp_path)
+    src = str(tmp_path / "tiny.tif")
+    meta = perf_matrix.GeoTiffLarge.meta(tmp_path / "tiny.tif", "translate")
+    results = {}
+    for tool in ("gdal", "terrio"):
+        open_, items, check, _ = perf_matrix.GeoTiffLarge.reader(tool, "translate", meta)
+        results[tool] = check(items[0](open_(src)))
+    assert results["gdal"] == (0, 512 * 512) and Path(meta["ref"]).exists()
+    _, n, pending = results["terrio"]  # compared by the runner, outside the worker's cap
+    c = perf_matrix.GeoTiffLarge.compare_output(pending["pending"], meta)
+    assert (n, c["n"], c["differing"], c["mismatch"]) == (512 * 512, 512 * 512, 0, None)
+    assert list(Path(meta["out"]).iterdir()) == []  # terrio's copy is gone; the reference is beside the fixture
+    written = []  # a later case (another source, another run) reuses the reference
+    monkeypatch.setattr(perf_matrix, "_spawned", lambda *a: written.append(a))
+    assert perf_matrix.GeoTiffLarge.meta(tmp_path / "tiny.tif", "translate")["ref"] == meta["ref"] and written == []
+    edited = tmp_path / "edited.tif"
+    gdal.Translate(str(edited), meta["ref"])
+    ds = gdal.Open(str(edited), gdal.GA_Update)
+    ds.GetRasterBand(1).WriteArray(ds.GetRasterBand(1).ReadAsArray(300, 450, 1, 1) + 7, 300, 450)
+    ds = None
+    c = perf_matrix.GeoTiffLarge.compare(edited, Path(meta["ref"]))
+    assert (c["differing"], c["max_diff"]) == (1, 7.0)
+    retyped = tmp_path / "retyped.tif"
+    gdal.Translate(str(retyped), meta["ref"], outputType=gdal.GDT_Float32)
+    c = perf_matrix.GeoTiffLarge.compare(retyped, Path(meta["ref"]))
+    assert "type Float32" in c["mismatch"] and c["n"] == 0  # no pixel loop over another type
+    # Another GDAL writes a new reference, published whole, beside the old one (another run may use it).
+    monkeypatch.setattr(gdal, "__version__", "0.0.0")
+    monkeypatch.setattr(perf_matrix, "_spawned", lambda fn, src, dst: Path(dst).write_bytes(b"new"))
+    new = perf_matrix.GeoTiffLarge.meta(tmp_path / "tiny.tif", "translate")["ref"]
+    assert new != meta["ref"] and Path(new).read_bytes() == b"new" and Path(meta["ref"]).exists()
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith((".tiny", "_tiny"))) == sorted([Path(new).name, Path(meta["ref"]).name])
+
+
+def test_an_access_without_remote_reads_is_not_run_over_http_or_s3(tmp_path, monkeypatch):
+    def broken_meta(_path, _access):
+        raise ValueError("measured")
+
+    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["full", "copy"], NO_REMOTE={"copy"}, EXT=".tif", meta=broken_meta,
+                           axes=lambda _: {"codec": "none", "dtype": "uint8", "layout": "cog"})
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)
+    monkeypatch.setattr(perf_matrix, "machine", lambda: {"machine": {"on_ac": True}})
+    monkeypatch.setattr(perf_matrix, "report", lambda _: "recorded")
+    out = tmp_path / "results.jsonl"
+    perf_matrix.run(SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True, samples=1,
+                                    base=None, out=out, source=["local", "http", "s3"], allow_battery=False, access=None))
+    rows = [json.loads(line) for line in out.read_text().splitlines()][1:]
+    assert [(r["access"], r["source"]) for r in rows] == [("full", "local"), ("full", "http"), ("full", "s3"), ("copy", "local")]
+
+
+def test_the_runner_compares_a_pending_output_outside_the_worker(tmp_path, monkeypatch):
+    """A worker's pending comparison is made by the runner after the sample and labels the case.
+
+    Args:
+        tmp_path: Isolated results directory.
+        monkeypatch: Scoped dependency replacements.
+    """
+    sample = {"init_s": 0, "open_s": 0, "read_s": 1.0, "open_bytes": 0, "read_bytes": 0, "rss_mb": 1, "n": 4, "digest": None}
+    blank = {"tol": 0, "n": 0, "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "sum_diff": 0.0, "mismatch": None}
+
+    def fake_run(cmd, **kw):
+        assert kw["env"]["GDAL_CACHEMAX"] == "512" and kw["env"]["TERRIO_CACHEMAX"] == str(512 << 20)  # one budget
+        tool = json.loads(cmd[-1])["tool"]
+        r = {**sample, "sum": 0, **({"compare": {**blank, "pending": "terrio-1.tif"}} if tool == "terrio" else {})}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(r), stderr="")
+
+    compared = []
+    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["copy"], OUTPUT_ACCESS={"copy"}, EXT=".tif",
+                           meta=lambda *_: {"need_bytes": 1, "ref": "ref.tif"},
+                           axes=lambda _: {"codec": "none", "dtype": "uint8", "layout": "cog"},
+                           compare_output=lambda dst, meta: compared.append(dst) or {**blank, "n": 4, "differing": 1, "beyond_tol": 1})
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)
+    monkeypatch.setattr(perf_matrix, "machine", lambda: {"machine": {"on_ac": True}})
+    monkeypatch.setattr(perf_matrix, "report", lambda _: "recorded")
+    monkeypatch.setattr(perf_matrix.subprocess, "run", fake_run)
+    monkeypatch.setattr(perf_matrix, "_spawned", lambda fn, *a, **_: fn(*a))
+    warmed = []  # each local sample of an output case starts with the fixture in the page cache
+    monkeypatch.setattr(perf_matrix, "rewarm", warmed.append)
+    out = tmp_path / "results.jsonl"
+    perf_matrix.run(SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True, samples=1,
+                                    base=None, out=out, source=["local"], allow_battery=False, access=None, timeout=10))
+    row = json.loads(out.read_text().splitlines()[1])
+    assert compared == ["terrio-1.tif"] and warmed == [tmp_path / "a.tif"] * 3  # the case, then each sample
+    assert row["values"] == "DIFFER: 1 of 4 values beyond 0 (max 0)"
+
+
+def test_a_reference_compared_case_reports_the_tool_that_succeeded(monkeypatch):
+    """With a reference written apart from GDAL's samples, terrio's time, peak and verdict stand without GDAL's.
+
+    Args:
+        monkeypatch: Scoped format table.
+    """
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", SimpleNamespace(OUTPUT_ACCESS={"copy"}))
+    blank = {"tol": 0, "n": 4, "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "sum_diff": 0.0, "mismatch": None}
+    terrio = {**_sample(2), "sum": 0, "n": 4, "compare": blank}
+    row = summarize({**_row(terrio=[terrio], gdal_error="SIGKILL under --memory-max 256 MiB"), "format": "fake", "access": "copy"})
+    assert row["values"] == "exact" and "time_ratio" not in row
+    line = perf_matrix.fmt_row(row)
+    assert "terrio 2000.0 ms rss 1 MB | exact |  error: gdal SIGKILL under --memory-max 256 MiB" in line
+    gdal_only = summarize({**_row(gdal=[_sample(1)], terrio_error="ResourceLimitError"), "format": "fake", "access": "copy"})
+    # A later terrio sample that failed keeps the verdict of the ones compared.
+    late = summarize({**_row(terrio=[{**terrio, "compare": {**blank, "differing": 2, "beyond_tol": 2, "max_diff": 1.0}}],
+                             terrio_error="SIGKILL under --memory-max 256 MiB", gdal=[_sample(1)]), "format": "fake", "access": "copy"})
+    assert late["values"] == "DIFFER: 2 of 4 values beyond 0 (max 1)"
+    assert "values" not in gdal_only and "gdal 1000.0 ms rss 1 MB |  error: terrio ResourceLimitError" in perf_matrix.fmt_row(gdal_only)
+    differ = summarize({**_row(terrio=[{**terrio, "compare": {**blank, "differing": 1, "beyond_tol": 1, "max_diff": 3.0}}],
+                                gdal_error="SIGKILL under --memory-max 256 MiB"), "format": "fake", "access": "copy"})
+    assert "values differ from GDAL (not ranked): 1\n  u8_none/copy/local (no time ratio): DIFFER: 1 of 4" in report([differ, row])
+    # Another format's failed case keeps its one-line error.
+    other = summarize(_row(terrio=[_sample(2)], gdal_error="exit 1"))
+    assert perf_matrix.fmt_row(other).endswith("error: gdal exit 1")
+
+
+def test_a_spawned_function_past_its_timeout_is_killed():
+    t0 = time.perf_counter()
+    with pytest.raises(TimeoutError, match="over 0.5 s"):  # the builtin, on Python 3.10 too
+        perf_matrix._spawned(time.sleep, 60, timeout=0.5)
+    assert time.perf_counter() - t0 < 30  # not the 60 s sleep
+
+
+def test_memory_max_is_refused_for_formats_that_compare_outputs_in_the_worker(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "argv", ["perf_matrix.py", "run", "--format", "geotiff-write", "--dir", str(tmp_path), "--memory-max", "256"])
+    with pytest.raises(SystemExit) as exc:
+        perf_matrix.main()
+    assert exc.value.code == 2
+
+
+def test_a_failed_samples_outputs_are_cleared_and_the_reference_kept(tmp_path):
+    (tmp_path / "gdal-reference.tif").write_bytes(b"ref")
+    (tmp_path / "terrio-12.tif").write_bytes(b"partial")
+    (tmp_path / "warm-3.tif").write_bytes(b"warm")
+    (tmp_path / "gdal-9.zarr").mkdir()
+    perf_matrix._clear_outputs({"out": str(tmp_path)})
+    perf_matrix._clear_outputs({"need_bytes": 1})  # a read case: nothing to clear
+    assert [p.name for p in tmp_path.iterdir()] == ["gdal-reference.tif"]
+
+
 @pytest.mark.parametrize("failure", ["empty", "json", "accounting"])
 def test_bad_worker_samples_do_not_abort_remaining_cases(tmp_path, monkeypatch, failure):
     """Record malformed output and unsettled accounting as unranked case errors.
@@ -1155,7 +1417,8 @@ def test_changed_files_choose_the_formats_to_measure():
 
 @pytest.mark.parametrize("option,value", [("samples", "0"), ("threads", "-1"),
                                          ("timeout", "0"), ("timeout", "nan"), ("timeout", "inf"),
-                                         ("bandwidth-mbps", "0"), ("bandwidth-mbps", "-5"), ("bandwidth-mbps", "nan")])
+                                         ("bandwidth-mbps", "0"), ("bandwidth-mbps", "-5"), ("bandwidth-mbps", "nan"),
+                                         ("memory-max", "0"), ("memory-max", "nan")])
 def test_run_rejects_invalid_measurement_limits(tmp_path, monkeypatch, option, value):
     """Reject invalid limits before creating fixtures or launching workers.
 
