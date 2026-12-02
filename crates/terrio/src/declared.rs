@@ -63,26 +63,106 @@ pub(crate) fn check_bytes(cols: usize, rows: usize, bands: usize, sample_bytes: 
     {
         return Err(Error::ResourceLimit(format!("the raster declares {shown} bands, more than {MAX_BANDS_OPTION}={most}")));
     }
-    if let Some(most) = bound(MAX_DECLARED_BYTES_OPTION, "bytes")? {
-        let bytes = [rows, bands, sample_bytes].iter().fold(cols as u128, |n, &d| n.saturating_mul(d as u128));
-        if bytes > u128::from(most) {
-            return Err(Error::ResourceLimit(format!(
-                "the raster declares {cols} x {rows} pixels in {shown} band(s), {bytes} bytes, more than {MAX_DECLARED_BYTES_OPTION}={most}"
-            )));
-        }
+    let bytes = [rows, bands, sample_bytes].iter().fold(cols as u128, |n, &d| n.saturating_mul(d as u128));
+    if let Some(most) = bound(MAX_DECLARED_BYTES_OPTION, "bytes")?
+        && bytes > u128::from(most)
+    {
+        return Err(Error::ResourceLimit(format!(
+            "the raster declares {cols} x {rows} pixels in {shown} band(s), {bytes} bytes, more than {MAX_DECLARED_BYTES_OPTION}={most}"
+        )));
+    }
+    if let Some(budget) = EAGER_SCOPE.with(|scope| scope.borrow().clone())
+        && bytes > u128::from(budget.available())
+    {
+        return Err(budget.refusal(Some(&format!("{cols} x {rows} pixels in {shown} band(s), {bytes} bytes"))));
     }
     Ok(())
+}
+
+/// A memory budget for rasters decoded whole into memory (rather than read by window), such as
+/// the eager-only sources of an external overview build ([`crate::ops::overview`]).
+///
+/// Clones share what is held: every eager raster a [`EagerBudget::hold`] accounts for, by any
+/// clone, counts against the one `max`. A VRT carries its budget into its sources and nested
+/// VRTs, so the eager sources a VRT keeps open together stay within `max` in total.
+#[derive(Clone, Debug)]
+pub(crate) struct EagerBudget {
+    max: u64,
+    option: &'static str,
+    held: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl EagerBudget {
+    /// A budget of `max` bytes, set by the option `option`, with nothing held.
+    pub(crate) fn new(max: u64, option: &'static str) -> Self {
+        Self { max, option, held: Default::default() }
+    }
+
+    /// The bytes left for another eager raster: `max` less what the holds account for.
+    pub(crate) fn available(&self) -> u64 {
+        self.max.saturating_sub(self.held.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Accounts for `bytes` of an eager raster held open until the returned hold is dropped.
+    pub(crate) fn hold(&self, bytes: u64) -> EagerHold {
+        self.held.fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
+        EagerHold { held: self.held.clone(), bytes }
+    }
+
+    /// The [`Error::ResourceLimit`] refusing an eager raster that declares `declared` (for
+    /// example `10 x 10 pixels in 1 band(s), 100 bytes`), or any eager raster when `None`, naming
+    /// this budget's option.
+    pub(crate) fn refusal(&self, declared: Option<&str>) -> Error {
+        let available = self.available();
+        let limit = if available == self.max {
+            format!("{}={}", self.option, self.max)
+        } else {
+            format!("the {available} bytes left of {}={} by eager rasters held open", self.option, self.max)
+        };
+        Error::ResourceLimit(match declared {
+            Some(declared) => format!("the raster is read eagerly and declares {declared}, more than {limit}"),
+            None => format!("the raster is read eagerly, which {limit} leaves no memory for"),
+        })
+    }
+
+    /// Runs `f` with this budget bounding what rasters opened on the calling thread may declare
+    /// ([`check`]), as [`MAX_DECLARED_BYTES_OPTION`] does, so a reader that checks its header
+    /// refuses an oversized raster before decoding its pixels.
+    pub(crate) fn scope<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<EagerBudget>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let previous = self.0.take();
+                EAGER_SCOPE.with(|scope| *scope.borrow_mut() = previous);
+            }
+        }
+        let _restore = Restore(EAGER_SCOPE.with(|scope| scope.borrow_mut().replace(self.clone())));
+        f()
+    }
+}
+
+/// The bytes of an eager raster accounted for by an [`EagerBudget`], released when dropped.
+#[derive(Debug)]
+pub(crate) struct EagerHold {
+    held: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    bytes: u64,
+}
+
+impl Drop for EagerHold {
+    fn drop(&mut self) {
+        self.held.fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+thread_local! {
+    /// The [`EagerBudget`] [`check`] applies on this thread, set by [`EagerBudget::scope`].
+    static EAGER_SCOPE: std::cell::RefCell<Option<EagerBudget>> = const { std::cell::RefCell::new(None) };
 }
 
 /// [`check`] for a raster read whole, or a header (a dataset without its pixels).
 pub(crate) fn check_dataset(ds: &RasterDataset) -> Result<()> {
     let r = &ds.raster;
     check(r.cols, r.rows, r.bands, r.data_type, ds.complex)
-}
-
-/// The value of [`MAX_DECLARED_BYTES_OPTION`], when set.
-pub(crate) fn max_declared_bytes() -> Result<Option<u64>> {
-    bound(MAX_DECLARED_BYTES_OPTION, "bytes")
 }
 
 /// The decoded pixel bytes declared by `r` (`width x height x bands x sample_bytes`, saturating).

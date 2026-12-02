@@ -334,11 +334,18 @@ impl PansharpenVrt {
         base: &str,
         sources: HashMap<String, LazyRaster>,
         allow_unmapped: bool,
-        eager_budget: Option<(u64, String)>,
+        eager_budget: Option<crate::declared::EagerBudget>,
     ) -> Result<LazyRaster> {
         let _depth = OpenDepth::enter()?;
-        let mut cache =
-            Cache { allow_unmapped, base: base.into(), supplied: sources, sources: HashMap::new(), recent: VecDeque::new(), eager_budget };
+        let mut cache = Cache {
+            allow_unmapped,
+            base: base.into(),
+            supplied: sources,
+            sources: HashMap::new(),
+            recent: VecDeque::new(),
+            eager_budget,
+            held: HashMap::new(),
+        };
         let mut headers = Vec::with_capacity(self.spectral.len() + 1);
         headers.push(cache.get(&self.pan)?.header());
         for source in &self.spectral {
@@ -420,7 +427,10 @@ struct Cache {
     sources: HashMap<String, LazyRaster>,
     supplied: HashMap<String, LazyRaster>,
     recent: VecDeque<String>,
-    eager_budget: Option<(u64, String)>,
+    /// Bounds the eager sources `sources` holds together (see [`crate::declared::EagerBudget`]).
+    eager_budget: Option<crate::declared::EagerBudget>,
+    /// What each eager source in `sources` holds of `eager_budget`, released with the source.
+    held: HashMap<String, crate::declared::EagerHold>,
 }
 impl Cache {
     fn get(&mut self, source: &Source) -> Result<&mut LazyRaster> {
@@ -432,16 +442,35 @@ impl Cache {
         }
         let key = crate::ops::vrt::resolve_reference(&self.base, &source.name, source.relative);
         if !self.sources.contains_key(&key) {
-            let raster = match &self.eager_budget {
-                Some((max_bytes, option)) => LazyRaster::open_with_eager_budget(&key, *max_bytes, option)?,
-                None => crate::open_raster_lazy(&key)?,
+            let (raster, hold) = match self.eager_budget.clone() {
+                Some(budget) => {
+                    let raster = match LazyRaster::open_with_eager_budget(&key, &budget) {
+                        // Too big for what the cached eager sources leave: close them and retry.
+                        Err(Error::ResourceLimit(_)) if !self.held.is_empty() => {
+                            for name in std::mem::take(&mut self.held).into_keys() {
+                                self.sources.remove(&name);
+                                self.recent.retain(|n| n != &name);
+                            }
+                            LazyRaster::open_with_eager_budget(&key, &budget)?
+                        }
+                        opened => opened?,
+                    };
+                    let hold = (!raster.is_lazy())
+                        .then(|| budget.hold(u64::try_from(crate::declared::lazy_declared_bytes(&raster)).unwrap_or(u64::MAX)));
+                    (raster, hold)
+                }
+                None => (crate::open_raster_lazy(&key)?, None),
             };
             if self.sources.len() >= 32
                 && let Some(name) = self.recent.pop_front()
             {
                 self.sources.remove(&name);
+                self.held.remove(&name);
             }
             self.sources.insert(key.clone(), raster);
+            if let Some(hold) = hold {
+                self.held.insert(key.clone(), hold);
+            }
         }
         self.recent.retain(|name| name != &key);
         self.recent.push_back(key.clone());
@@ -742,6 +771,7 @@ mod tests {
                 supplied: HashMap::new(),
                 recent: VecDeque::new(),
                 eager_budget: None,
+                held: HashMap::new(),
             },
         };
         assert!(reader.read(0, Window::new(0, 0, usize::MAX, 2), &[]).unwrap_err().to_string().contains("window size overflow"));
@@ -765,6 +795,7 @@ mod tests {
             supplied: HashMap::from([("uploaded".into(), LazyRaster::from(header(1, 1.)))]),
             recent: VecDeque::new(),
             eager_budget: None,
+            held: HashMap::new(),
         };
         let sources = (0..33)
             .map(|i| {
@@ -806,6 +837,7 @@ mod tests {
             supplied: HashMap::new(),
             recent: VecDeque::new(),
             eager_budget: None,
+            held: HashMap::new(),
         };
         assert_eq!(cache.get(&Source { name: name.clone(), relative: false, band: 1 }).unwrap().width(), 1);
         assert_eq!(cache.get(&Source { name, relative: true, band: 1 }).unwrap().width(), 2);

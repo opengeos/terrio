@@ -756,7 +756,9 @@ raster format Terrio reads (such as GeoTIFF, VRT, EHdr, ENVI, JPEG 2000, PNG,
 JPEG, Imagine, or AAIGrid). Lazily read formats stream windows without loading
 the full raster into memory; eager-only formats are bounded by
 `TERRIO_OVERVIEW_MAX_EAGER_BYTES` (256 MiB by default; `0` refuses eager-only
-formats). For GeoTIFFs, external refresh reads `.ovr` under
+formats). The budget covers the eager sources a VRT keeps open together, and
+refuses a raster from its header where its reader checks one first (JPEG of any
+frame type, PNG, AAIGrid); other eager readers are refused once decoded. For GeoTIFFs, external refresh reads `.ovr` under
 `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` too; the `.msk`, `.aux.xml` and
 `.ovr.msk` beside the GeoTIFF still follow the option. Internal overviews
 (`external=False`) remain GeoTIFF-only.

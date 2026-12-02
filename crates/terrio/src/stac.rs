@@ -2448,14 +2448,14 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<LazyRaster>> {
 }
 
 /// Like [`open_lazy`], forwarding `eager_budget` when a `STAC:` asset resolves to an eager format.
-pub(crate) fn open_lazy_with_eager_budget(path: &str, eager_budget: Option<(u64, &str)>) -> Option<Result<LazyRaster>> {
+pub(crate) fn open_lazy_with_eager_budget(path: &str, eager_budget: Option<&crate::declared::EagerBudget>) -> Option<Result<LazyRaster>> {
     if let Some(r) = crate::stacta::open_lazy(path) {
         return Some(r);
     }
     Some(match parse_name(path)? {
         Name::Asset { item, asset } => asset_target(&item, &asset).and_then(|(href, item)| {
             with_asset_read(&item, &href, || match eager_budget {
-                Some((max_bytes, option)) => LazyRaster::open_with_eager_budget(&href, max_bytes, option),
+                Some(budget) => LazyRaster::open_with_eager_budget(&href, budget),
                 None => LazyRaster::open(&href),
             })
         }),

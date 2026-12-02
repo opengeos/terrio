@@ -267,6 +267,18 @@ const ZIGZAG: [usize; 64] = [
 /// Reads baseline frame dimensions without allocating component planes.
 /// Unlike a color decoder, this also accepts raw two-component frames.
 pub(crate) fn frame_dimensions(data: &[u8]) -> Result<(usize, usize, usize)> {
+    frame_header(data, |marker| matches!(marker, 0xc0 | 0xc1))
+}
+
+/// Reads the dimensions any frame header declares (baseline, extended, progressive, lossless or
+/// arithmetic-coded: every SOF marker), without decoding its scans: what a file declares before
+/// [`decode_file`] allocates for it, including the progressive frames `jpeg-decoder` reads.
+pub(crate) fn declared_frame_dimensions(data: &[u8]) -> Result<(usize, usize, usize)> {
+    frame_header(data, |marker| matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf))
+}
+
+/// The `(width, height, components)` of the first frame header whose marker `is_frame` accepts.
+fn frame_header(data: &[u8], is_frame: impl Fn(u8) -> bool) -> Result<(usize, usize, usize)> {
     if !data.starts_with(&[0xff, 0xd8]) {
         return Err("not a JPEG stream".into());
     }
@@ -292,7 +304,7 @@ pub(crate) fn frame_dimensions(data: &[u8]) -> Result<(usize, usize, usize)> {
         }
         let segment = data.get(pos + 2..pos + len).ok_or("truncated JPEG segment")?;
         pos += len;
-        if matches!(marker, 0xc0 | 0xc1) {
+        if is_frame(marker) {
             if segment.len() < 6 {
                 return Err("truncated JPEG frame header".into());
             }
@@ -301,7 +313,7 @@ pub(crate) fn frame_dimensions(data: &[u8]) -> Result<(usize, usize, usize)> {
             return Ok((width, height, segment[5] as usize));
         }
     }
-    Err("no baseline JPEG frame header".into())
+    Err("no JPEG frame header".into())
 }
 
 /// Decodes a JPEG stream.
@@ -1224,6 +1236,16 @@ mod resource_tests {
     fn oversized_frame_is_a_typed_resource_refusal() {
         let header = [0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0xff, 0xff, 0xff, 0xff, 1, 1, 0x11, 0, 0xff, 0xd9];
         assert!(matches!(super::decode_file(&header), Err(super::DecodeError::Resource(_))));
+    }
+
+    #[test]
+    fn declared_frame_dimensions_read_progressive_frames_baseline_ones_do_not() {
+        let progressive = [0xff, 0xd8, 0xff, 0xc2, 0, 17, 8, 0x4e, 0x20, 0x75, 0x30, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 0xff, 0xd9];
+        assert_eq!(super::declared_frame_dimensions(&progressive).unwrap(), (30000, 20000, 3));
+        assert!(super::frame_dimensions(&progressive).is_err());
+        // DHT (0xc4) and DAC (0xcc) share the 0xcN range but are not frames.
+        let tables = [0xff, 0xd8, 0xff, 0xc4, 0, 8, 0, 0, 0, 0, 0, 0, 0xff, 0xd9];
+        assert!(super::declared_frame_dimensions(&tables).is_err());
     }
 
     #[test]

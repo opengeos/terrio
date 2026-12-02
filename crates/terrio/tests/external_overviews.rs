@@ -1876,6 +1876,133 @@ fn vrt_over_eager_source_obeys_overview_eager_memory_budget() {
     }
 }
 
+/// A progressive JPEG is bounded by `TERRIO_OVERVIEW_MAX_EAGER_BYTES` from its frame header,
+/// before its scans are decoded: a header declaring 30000 x 20000 x 3 bytes is refused with the
+/// option named, not decoded (or reported as invalid data once decoding fails).
+#[test]
+fn eager_budget_refuses_progressive_jpeg_from_its_frame_header() {
+    use terrio::ops::overview::{MAX_EAGER_BYTES_OPTION, OverviewOptions, add_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let jpg = dir.path().join("progressive.jpg");
+    // SOF2 (progressive), 8-bit, 20000 rows x 30000 columns, 3 components; no scans.
+    let header = [0xff, 0xd8, 0xff, 0xc2, 0, 17, 8, 0x4e, 0x20, 0x75, 0x30, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 0xff, 0xd9];
+    std::fs::write(&jpg, header).unwrap();
+    let opts = OverviewOptions { external: true, levels: vec![2], ..Default::default() };
+    let err = add_overviews(jpg.to_str().unwrap(), &opts).unwrap_err();
+    let declared = format!("{} bytes", 30000u64 * 20000 * 3);
+    assert!(
+        matches!(&err, terrio::Error::ResourceLimit(m)
+            if m.contains(MAX_EAGER_BYTES_OPTION) && m.contains(&declared) && m.contains("progressive.jpg")),
+        "{err:?}"
+    );
+    assert!(!dir.path().join("progressive.jpg.ovr").exists());
+}
+
+/// `TERRIO_OVERVIEW_MAX_EAGER_BYTES` bounds the eager sources a VRT holds open together, not
+/// each source alone: a mosaic of two eager PNGs builds under a budget that fits one of them, and
+/// gives the same overview as an unconstrained build.
+#[test]
+fn eager_budget_bounds_a_vrt_mosaic_of_eager_sources_as_a_whole() {
+    use terrio::ops::overview::{MAX_EAGER_BYTES_OPTION, OverviewOptions, add_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (16usize, 12usize);
+    for (name, seed) in [("left.png", 3usize), ("right.png", 7)] {
+        let cfg = RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let px: Vec<u8> = (0..w * h).map(|i| ((i * seed + 1) % 251) as u8).collect();
+        let ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::U8(px)).unwrap(), false);
+        terrio::write_raster_dataset(&ds, dir.path().join(name).to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    }
+    let source = |file: &str, x: usize| {
+        format!(
+            r#"<SimpleSource><SourceFilename relativeToVRT="1">{file}</SourceFilename><SourceBand>1</SourceBand><SrcRect xOff="0" yOff="0" xSize="{w}" ySize="{h}"/><DstRect xOff="{x}" yOff="0" xSize="{w}" ySize="{h}"/></SimpleSource>"#
+        )
+    };
+    let xml = format!(
+        r#"<VRTDataset rasterXSize="{}" rasterYSize="{h}"><VRTRasterBand dataType="Byte" band="1">{}{}</VRTRasterBand></VRTDataset>"#,
+        2 * w,
+        source("left.png", 0),
+        source("right.png", w)
+    );
+    let (bounded, unbounded) = (dir.path().join("bounded.vrt"), dir.path().join("unbounded.vrt"));
+    std::fs::write(&bounded, &xml).unwrap();
+    std::fs::write(&unbounded, &xml).unwrap();
+    let opts = OverviewOptions { external: true, levels: vec![2], ..Default::default() };
+    let build = |vrt: &std::path::Path, budget: u64| {
+        terrio::config::push_scope(HashMap::from([(MAX_EAGER_BYTES_OPTION.to_string(), Some(budget.to_string()))]));
+        let res = add_overviews(vrt.to_str().unwrap(), &opts);
+        terrio::config::pop_scope();
+        res
+    };
+    let one_source = (w * h) as u64;
+    assert_eq!(build(&bounded, one_source).unwrap(), vec![(w, h / 2)]);
+    assert_eq!(build(&unbounded, 4 * one_source).unwrap(), vec![(w, h / 2)]);
+    let level = |vrt: &std::path::Path| {
+        let mut r = terrio::LazyRaster::open(&format!("{}.ovr", vrt.display())).unwrap();
+        r.read_window(Window::full(w, h / 2), &WindowOptions { bands: vec![1], overview: None }).unwrap().raster.data.to_f64_vec()
+    };
+    assert_eq!(level(&bounded), level(&unbounded));
+    // A source larger than the whole budget is still refused.
+    let err = build(&bounded, one_source - 1).unwrap_err();
+    assert!(matches!(&err, terrio::Error::ResourceLimit(m) if m.contains(MAX_EAGER_BYTES_OPTION)), "{err:?}");
+}
+
+/// Internal overviews of a Float32 GeoTIFF compare nodata in Float32, as GDAL 3.13.3's
+/// `GDALRegenerateOverviewsEx` does for every driver: samples stored as `0.1f32` are nodata for a
+/// declared nodata of `0.1`, so the average skips them (`gdaladdo -r average` gives 2 here, not
+/// the 1.05 of comparing in f64).
+#[test]
+fn float32_geotiff_internal_overviews_compare_nodata_in_float32() {
+    use terrio::ops::Resampling;
+    use terrio::ops::overview::{OverviewOptions, add_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let tif = dir.path().join("f32_nodata.tif");
+    let nd = 0.1f32;
+    let cfg = RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::F32, nodata: 0.1, ..Default::default() };
+    let r = terrio::Raster::from_data_native(cfg, RasterData::F32(vec![nd, nd, 1.0, 3.0])).unwrap();
+    terrio::write_raster_dataset(&RasterDataset::new(r, true), tif.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let opts = OverviewOptions { levels: vec![2], resampling: Resampling::Average, ..Default::default() };
+    assert_eq!(add_overviews(tif.to_str().unwrap(), &opts).unwrap(), vec![(1, 1)]);
+    let mut lazy = terrio::LazyRaster::open(tif.to_str().unwrap()).unwrap();
+    assert_eq!(lazy.band_nodata(1), Some(0.1));
+    let level = lazy.read_window(Window::full(1, 1), &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
+    assert_eq!(level.raster.data.to_f64_vec(), vec![2.0]);
+}
+
+/// An in-place refresh of a paletted GeoTIFF's internal overviews refuses `Average`, as building
+/// them does (GDAL averages palette colors, not indices), leaving the file unchanged.
+#[test]
+fn paletted_geotiff_internal_refresh_refuses_average() {
+    use terrio::ops::Resampling;
+    use terrio::ops::overview::{OverviewOptions, RefreshOptions, add_overviews, refresh_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let tif = dir.path().join("pal.tif");
+    let (w, h) = (8usize, 6usize);
+    let cfg = RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::U8, ..Default::default() };
+    let mut ds = RasterDataset::new(
+        terrio::Raster::from_data_native(cfg, RasterData::U8((0..w * h).map(|i| (i % 4) as u8).collect())).unwrap(),
+        false,
+    );
+    ds.color_table = vec![[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]];
+    let name = tif.to_str().unwrap();
+    terrio::write_raster_dataset(&ds, name, &RasterWriteOptions::default()).unwrap();
+    let average = OverviewOptions { levels: vec![2], resampling: Resampling::Average, ..Default::default() };
+    assert!(matches!(add_overviews(name, &average), Err(terrio::Error::Unsupported(_))));
+    let nearest = OverviewOptions { levels: vec![2], resampling: Resampling::Nearest, ..Default::default() };
+    assert_eq!(add_overviews(name, &nearest).unwrap(), vec![(4, 3)]);
+    let saved = std::fs::read(&tif).unwrap();
+    let err = refresh_overviews(name, &RefreshOptions { resampling: Some(Resampling::Average), ..Default::default() }).unwrap_err();
+    assert!(matches!(&err, terrio::Error::Unsupported(m) if m.contains("palette")), "{err:?}");
+    assert_eq!(std::fs::read(&tif).unwrap(), saved);
+    assert_eq!(
+        refresh_overviews(name, &RefreshOptions { resampling: Some(Resampling::Mode), ..Default::default() }).unwrap(),
+        vec![(4, 3)]
+    );
+}
+
 /// Refreshing external overviews of a palette raster refuses `Average` without modifying the
 /// existing `.ovr`, while `Nearest` and `Mode` refreshes succeed and keep the ColorMap.
 #[test]
@@ -2013,7 +2140,7 @@ fn external_overview_refresh_synchronizes_msk_ovr_sidecar() {
 }
 
 /// Live GDAL 3.13.3 parity test: compares Terrio's external `.ovr` (and `.msk.ovr`) against
-/// `gdaladdo -ro -r average|mode|nearest` across VRT, PNG (RGB, RGBA, masked), JPEG, JP2, and
+/// `gdaladdo -ro -r average|mode|nearest` across VRT, PNG (RGB, RGBA, masked), JPEG, JP2 (RGB and RGBA), and
 /// Imagine (`.img`) on odd-sized multi-level fixtures with nodata and masks.
 #[test]
 #[ignore = "requires gdaladdo, gdalinfo, gdal_translate and GDAL Python bindings"]
@@ -2077,8 +2204,10 @@ for b in range(3):
 alpha = np.full((h, w), 255, dtype=np.uint8)
 alpha[::5, ::6] = 0
 mem_rgba.GetRasterBand(4).WriteArray(alpha)
+mem_rgba.GetRasterBand(4).SetColorInterpretation(gdal.GCI_AlphaBand)
 for tag in ["gd", "tr"]:
     gdal.GetDriverByName("PNG").CreateCopy(os.path.join(td, f"rgba_{{tag}}.png"), mem_rgba)
+    gdal.GetDriverByName("JP2OpenJPEG").CreateCopy(os.path.join(td, f"rgba_{{tag}}.jp2"), mem_rgba, options=["QUALITY=100", "REVERSIBLE=YES"])
 
 # 4. Masked PNG (RGB PNG + .msk sidecar)
 mask = np.full((h, w), 255, dtype=np.uint8)
@@ -2139,7 +2268,10 @@ for tag in ["gd", "tr"]:
 "#,
         td = dir.path().to_str().unwrap()
     );
-    run("python", &["-c", &py_script]);
+    // `TERRIO_PYTHON` names the interpreter with GDAL's bindings; else `python3` (in
+    // `TERRIO_GDAL_BIN` when it is set, as conda environments provide it).
+    let python = std::env::var("TERRIO_PYTHON").unwrap_or_else(|_| "python3".into());
+    run(&python, &["-c", &py_script]);
 
     let formats = [
         ("vrt", "mosaic", "vrt", 2, DataType::F32, false, false),
@@ -2148,6 +2280,7 @@ for tag in ["gd", "tr"]:
         ("jpg_rgb", "rgb", "jpg", 3, DataType::U8, false, false),
         ("jp2_rgb", "rgb", "jp2", 3, DataType::U8, false, false),
         ("png_rgba", "rgba", "png", 4, DataType::U8, false, false),
+        ("jp2_rgba", "rgba", "jp2", 4, DataType::U8, false, false),
         ("png_masked", "masked", "png", 3, DataType::U8, true, false),
         ("png_palette", "pal", "png", 1, DataType::U8, false, true),
         ("imagine", "dem", "img", 1, DataType::F32, false, false),

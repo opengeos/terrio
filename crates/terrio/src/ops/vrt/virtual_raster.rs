@@ -431,7 +431,7 @@ impl VirtualRaster {
         base: &str,
         sources: HashMap<String, LazyRaster>,
         allow_unmapped: bool,
-        eager_budget: Option<(u64, String)>,
+        eager_budget: Option<crate::declared::EagerBudget>,
     ) -> Result<LazyRaster> {
         if let Some(description) = self.pansharpen {
             return description.into_lazy_reference(base, sources, allow_unmapped, eager_budget);
@@ -483,6 +483,7 @@ impl VirtualRaster {
                 levels: Default::default(),
                 sources,
                 eager_budget,
+                held: HashMap::new(),
             }),
         ))
     }
@@ -584,7 +585,7 @@ pub fn open_virtual_raster(path: &str) -> Result<LazyRaster> {
 /// Like [`open_virtual_raster`], carrying `eager_budget` into deferred source opens (including
 /// nested VRTs) so eager-only sources reached through a VRT obey the same memory budget as direct
 /// eager opens.
-pub(crate) fn open_virtual_raster_with_eager_budget(path: &str, eager_budget: Option<(u64, &str)>) -> Result<LazyRaster> {
+pub(crate) fn open_virtual_raster_with_eager_budget(path: &str, eager_budget: Option<&crate::declared::EagerBudget>) -> Result<LazyRaster> {
     // Opened as a VRT, by its name or by its caller: only if the VRT driver is allowed.
     crate::formats::check_driver_allowed("VRT", path, crate::formats::Kind::Raster)?;
     let _inherited = crate::stac::AssetReadPolicy::enter_nested(path)?;
@@ -595,7 +596,7 @@ pub(crate) fn open_virtual_raster_with_eager_budget(path: &str, eager_budget: Op
         let local = crate::vfs::resolve(path)?;
         (crate::memfs::read(local.path())?, path.to_string())
     };
-    open_vrt_document(bytes, &base, policy, eager_budget.map(|(max_bytes, option)| (max_bytes, option.to_string())))
+    open_vrt_document(bytes, &base, policy, eager_budget.cloned())
 }
 
 /// Builds the deferred reader from a fetched document and its effective source base.
@@ -603,7 +604,7 @@ fn open_vrt_document(
     bytes: Vec<u8>,
     base: &str,
     policy: Option<crate::stac::AssetReadPolicy>,
-    eager_budget: Option<(u64, String)>,
+    eager_budget: Option<crate::declared::EagerBudget>,
 ) -> Result<LazyRaster> {
     // A rewritten HTTP base must not erase a cloud alias or a redirect's original origin.
     let _scope = policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()?;
@@ -813,8 +814,11 @@ struct Reader {
     /// The VRT's implicit overviews, found the first time they are asked for
     /// ([`Reader::implicit_overviews`]).
     levels: std::sync::OnceLock<Vec<(usize, usize)>>,
-    /// Optional eager-only source memory budget carried from [`LazyRaster::open_with_eager_budget`].
-    eager_budget: Option<(u64, String)>,
+    /// Optional eager-only source memory budget carried from [`LazyRaster::open_with_eager_budget`],
+    /// shared with nested VRTs: the eager sources `cached` holds together stay within it.
+    eager_budget: Option<crate::declared::EagerBudget>,
+    /// What each eager source in `cached` holds of `eager_budget`, released with the source.
+    held: HashMap<String, crate::declared::EagerHold>,
 }
 
 #[derive(Clone, Copy)]
@@ -828,9 +832,31 @@ struct BandWindow {
 impl Reader {
     fn open_source(&self, path: &str) -> Result<LazyRaster> {
         match &self.eager_budget {
-            Some((max_bytes, option)) => LazyRaster::open_with_eager_budget(path, *max_bytes, option),
+            Some(budget) => LazyRaster::open_with_eager_budget(path, budget),
             None => crate::open_raster_lazy(path),
         }
+    }
+
+    /// Opens a source to keep in `cached`. Under an eager budget, an eager source that does not
+    /// fit in what the cached eager sources leave closes those and is opened again, and the
+    /// source opened holds its bytes of the budget while it is cached.
+    fn open_cached_source(&mut self, path: &str) -> Result<(LazyRaster, Option<crate::declared::EagerHold>)> {
+        let Some(budget) = self.eager_budget.clone() else {
+            return Ok((crate::open_raster_lazy(path)?, None));
+        };
+        let source = match LazyRaster::open_with_eager_budget(path, &budget) {
+            Err(Error::ResourceLimit(_)) if !self.held.is_empty() => {
+                for key in std::mem::take(&mut self.held).into_keys() {
+                    self.cached.remove(&key);
+                    self.lru.retain(|k| k != &key);
+                }
+                LazyRaster::open_with_eager_budget(path, &budget)?
+            }
+            opened => opened?,
+        };
+        let hold =
+            (!source.is_lazy()).then(|| budget.hold(u64::try_from(crate::declared::lazy_declared_bytes(&source)).unwrap_or(u64::MAX)));
+        Ok((source, hold))
     }
 
     /// The VRT's implicit overviews, `(width, height)` largest first: those of its first source
@@ -912,13 +938,17 @@ impl Reader {
         }
         let path = resolve_reference(&self.base, name, relative);
         if !self.cached.contains_key(&path) {
-            let source = self.open_source(&path)?;
+            let (source, hold) = self.open_cached_source(&path)?;
             if self.cached.len() >= 32
                 && let Some(oldest) = self.lru.pop_front()
             {
                 self.cached.remove(&oldest);
+                self.held.remove(&oldest);
             }
             self.cached.insert(path.clone(), source);
+            if let Some(hold) = hold {
+                self.held.insert(path.clone(), hold);
+            }
         }
         if let Some(position) = self.lru.iter().position(|key| key == &path) {
             self.lru.remove(position);
@@ -2265,6 +2295,42 @@ mod tests {
     }
 
     #[test]
+    fn eager_budget_bounds_the_eager_sources_a_vrt_holds_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let (left, right) = (dir.path().join("left.asc"), dir.path().join("right.asc"));
+        for path in [&left, &right] {
+            crate::write_raster_dataset(&raster(), path.to_str().unwrap(), &Default::default()).unwrap();
+        }
+        let one = crate::open_raster_lazy(left.to_str().unwrap()).unwrap();
+        assert!(!one.is_lazy(), "AAIGrid is read eagerly");
+        let one = u64::try_from(crate::declared::lazy_declared_bytes(&one)).unwrap();
+        let source = |path: &Path, x: usize| {
+            simple_source(path, "1", Some([0, 0, 5, 5])).replace("<DstRect xOff=\"0\"", &format!("<DstRect xOff=\"{x}\""))
+        };
+        let band = format!("<VRTRasterBand dataType=\"Float64\">{}{}</VRTRasterBand>", source(&left, 0), source(&right, 5));
+        let vrt = dir.path().join("mosaic.vrt");
+        std::fs::write(&vrt, document(&band).replace("rasterXSize=\"5\"", "rasterXSize=\"10\"")).unwrap();
+        let read = |budget: &crate::declared::EagerBudget| {
+            let mut r = open_virtual_raster_with_eager_budget(vrt.to_str().unwrap(), Some(budget)).unwrap();
+            let values = r.read().unwrap().raster.data.to_f64_vec();
+            (r, values)
+        };
+        // Room for both: both stay open, holding their bytes until the VRT closes.
+        let roomy = crate::declared::EagerBudget::new(4 * one, "TEST_BUDGET");
+        let (reader, expected) = read(&roomy);
+        assert_eq!(roomy.available(), 2 * one);
+        drop(reader);
+        assert_eq!(roomy.available(), 4 * one);
+        // Room for one and a half: the second source closes the first, so one is held at a time.
+        let tight = crate::declared::EagerBudget::new(one + one / 2, "TEST_BUDGET");
+        let (reader, values) = read(&tight);
+        assert_eq!(values, expected);
+        assert_eq!(tight.available(), one / 2);
+        drop(reader);
+        assert_eq!(tight.available(), one + one / 2);
+    }
+
+    #[test]
     fn stac_asset_names_ending_in_vrt_keep_selector_dispatch() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.tif");
@@ -2704,6 +2770,7 @@ mod tests {
             lru: Default::default(),
             levels: Default::default(),
             eager_budget: None,
+            held: HashMap::new(),
         };
         for index in 0..33 {
             std::fs::write(dir.path().join(format!("{index}.asc")), "ncols 1\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n7\n").unwrap();
@@ -3907,6 +3974,7 @@ mod tests {
                 lru: Default::default(),
                 levels: Default::default(),
                 eager_budget: None,
+                held: HashMap::new(),
             };
             let parsed = reader.parse_warp().unwrap();
             assert_eq!(parsed.source_overview, expected_level);
@@ -3939,6 +4007,7 @@ mod tests {
                         lru: Default::default(),
                         levels: Default::default(),
                         eager_budget: None,
+                        held: HashMap::new(),
                     };
                     assert!(reader.parse_warp().is_err());
                 }
@@ -3970,6 +4039,7 @@ mod tests {
                 lru: Default::default(),
                 levels: Default::default(),
                 eager_budget: None,
+                held: HashMap::new(),
             };
             let parsed = reader.parse_warp().unwrap();
             assert_eq!(parsed.source_overview, Some(1));
@@ -4022,6 +4092,7 @@ mod tests {
             lru: Default::default(),
             levels: Default::default(),
             eager_budget: None,
+            held: HashMap::new(),
         };
         let scaled = reader.parse_warp().unwrap().options.rpc.unwrap();
         assert_eq!(scaled.line_off, rpc.line_off / 4.);
@@ -4052,6 +4123,7 @@ mod tests {
             lru: Default::default(),
             levels: Default::default(),
             eager_budget: None,
+            held: HashMap::new(),
         };
         let parsed = reader.parse_warp().unwrap();
         assert_eq!(parsed.options.error_threshold, 0.);

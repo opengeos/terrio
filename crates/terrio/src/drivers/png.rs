@@ -115,9 +115,9 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
 /// output, see [`crate::jpeg`]).
 pub(crate) fn read_jpeg(path: &Path) -> Result<RasterDataset> {
     let bytes = std::fs::read(path)?;
-    // What a baseline frame header declares, before the scans are decoded (see `crate::declared`);
-    // other frames are checked once decoded.
-    if let Ok((cols, rows, bands)) = crate::jpeg::frame_dimensions(&bytes) {
+    // What the frame header declares (any frame type, progressive included), before the scans
+    // are decoded (see `crate::declared`).
+    if let Ok((cols, rows, bands)) = crate::jpeg::declared_frame_dimensions(&bytes) {
         crate::declared::check(cols, rows, bands, DataType::U8, false)?;
     }
     let img = crate::jpeg::decode_file(&bytes).map_err(|e| {

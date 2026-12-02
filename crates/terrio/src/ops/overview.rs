@@ -547,7 +547,10 @@ pub const DEFAULT_MAX_EAGER_BYTES: u64 = 256 << 20;
 
 /// Configuration option bounding decoded pixel bytes when building external overviews for formats
 /// read only eagerly into memory (non-negative integer byte count; `0` refuses eager-only formats;
-/// unset defaults to [`DEFAULT_MAX_EAGER_BYTES`]).
+/// unset defaults to [`DEFAULT_MAX_EAGER_BYTES`]). It bounds the eager sources a VRT keeps open
+/// together, closing cached ones to make room, and refuses a raster before decoding its pixels
+/// where its reader checks the dimensions its header declares; other eager readers are refused
+/// once decoded.
 pub const MAX_EAGER_BYTES_OPTION: &str = "TERRIO_OVERVIEW_MAX_EAGER_BYTES";
 
 fn max_eager_bytes() -> Result<u64> {
@@ -562,7 +565,8 @@ fn max_eager_bytes() -> Result<u64> {
 /// Opens the source to compute overviews from, with its `.msk` and `.ovr` sidecars.
 fn open_source(path: &str, external: bool) -> Result<LazyRaster> {
     if external {
-        return LazyRaster::open_with_eager_budget(path, max_eager_bytes()?, MAX_EAGER_BYTES_OPTION);
+        let budget = crate::declared::EagerBudget::new(max_eager_bytes()?, MAX_EAGER_BYTES_OPTION);
+        return LazyRaster::open_with_eager_budget(path, &budget);
     }
     let r = LazyRaster::open(path)?;
     if r.is_lazy() && r.driver() == RasterDriver::GTiff {
