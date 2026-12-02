@@ -387,7 +387,7 @@ fn color_interp_names_read_as_gdal() {
     pansharpen_sources(dir.path());
     let xml = PANSHARPENED_VRT
         .replace("<ColorInterp>Red</ColorInterp>", "<ColorInterp></ColorInterp>")
-        .replace("<ColorInterp>Blue</ColorInterp>", "<ColorInterp>blue</ColorInterp>");
+        .replace("<ColorInterp>Blue</ColorInterp>", "<ColorInterp> blue </ColorInterp>");
     let path = dir.path().join("pan.vrt");
     std::fs::write(&path, xml).unwrap();
     let r = open_both(path.to_str().unwrap());
@@ -410,4 +410,27 @@ fn streamed_geotiff_write_keeps_dataset_items() {
     assert_eq!(items, pairs(&[("DS_KEY", "ds_value")]));
     assert!(copy.metadata_item("DOMAIN_KEY", "CUSTOM_DS").is_none());
     assert_eq!(copy.band_metadata()[0].description.as_deref(), Some("first <band>"));
+}
+
+#[test]
+fn many_metadata_items_merge_quickly() {
+    let dir = tempfile::tempdir().unwrap();
+    // 200 000 distinct keys, then each replaced through a key in another case: merged in place.
+    let n = 200_000;
+    let mut items = String::with_capacity(n * 60);
+    for i in 0..n {
+        items += &format!(r#"<MDI key="K{i}">a</MDI>"#);
+    }
+    for i in 0..n {
+        items += &format!(r#"<MDI key="k{i}">b</MDI>"#);
+    }
+    let xml = format!(
+        r#"<VRTDataset rasterXSize="32" rasterYSize="32"><Metadata>{items}</Metadata><VRTRasterBand dataType="Float32" band="1"><SimpleSource><SourceFilename relativeToVRT="1">meta.tif</SourceFilename><SourceBand>1</SourceBand></SimpleSource></VRTRasterBand></VRTDataset>"#
+    );
+    let path = vrt(dir.path(), "many.vrt", &xml);
+    let start = std::time::Instant::now();
+    let metadata = terrio::open_raster_lazy(&path).unwrap().metadata();
+    assert_eq!(metadata.len(), n);
+    assert_eq!((metadata[0].0.as_str(), metadata[0].1.as_str()), ("k0", "b"));
+    assert!(start.elapsed() < std::time::Duration::from_secs(30), "took {:?}", start.elapsed());
 }

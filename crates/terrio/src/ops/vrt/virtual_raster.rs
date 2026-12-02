@@ -491,25 +491,33 @@ fn xml_text(element: &xml::Element) -> &str {
 /// (GDAL 3.13.2): the elements of a domain merge, an item replacing an earlier one of the same
 /// key (compared without case) in place; `MDI`s without a key are skipped. Domains given as an
 /// XML or JSON document (`format="xml"`, `format="json"`) hold no items and are left out, as are
-/// domains left empty.
+/// domains left empty. Domains and keys are found through maps of their lower-case names, so a
+/// VRT declaring many items opens in time linear in their number.
 fn vrt_metadata(element: &xml::Element) -> Vec<(String, Vec<(String, String)>)> {
     let mut domains: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    // Domain index by lower-case name, and each domain's item index by lower-case key.
+    let mut domain_index: HashMap<String, usize> = HashMap::new();
+    let mut key_index: Vec<HashMap<String, usize>> = Vec::new();
     for metadata in element.children.iter().filter(|e| e.name == "Metadata") {
         if metadata.attr("format").is_some_and(|f| f.eq_ignore_ascii_case("xml") || f.eq_ignore_ascii_case("json")) {
             continue;
         }
         let domain = metadata.attr("domain").unwrap_or("");
-        let index = domains.iter().position(|(d, _)| d.eq_ignore_ascii_case(domain)).unwrap_or_else(|| {
+        let index = *domain_index.entry(domain.to_ascii_lowercase()).or_insert_with(|| {
             domains.push((domain.to_string(), Vec::new()));
+            key_index.push(HashMap::new());
             domains.len() - 1
         });
-        let items = &mut domains[index].1;
+        let (items, keys) = (&mut domains[index].1, &mut key_index[index]);
         for mdi in metadata.children.iter().filter(|e| e.name == "MDI") {
             let Some(key) = mdi.attr("key") else { continue };
             let item = (key.to_string(), xml_text(mdi).to_string());
-            match items.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
-                Some(existing) => *existing = item,
-                None => items.push(item),
+            match keys.get(&key.to_ascii_lowercase()) {
+                Some(&at) => items[at] = item,
+                None => {
+                    keys.insert(key.to_ascii_lowercase(), items.len());
+                    items.push(item);
+                }
             }
         }
     }
