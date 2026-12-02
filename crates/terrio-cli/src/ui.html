@@ -254,7 +254,8 @@ function show(command) {
   for (const button of byId("commands").querySelectorAll("button")) {
     button.setAttribute("aria-current", String(button.dataset.path === command.path.join(" ")));
   }
-  const fields = command.arguments.filter(isShown).map((arg, i) => field(arg, `f${i}`));
+  const isShownFor = (arg) => isShown(arg) && !(command.path[1] === "preview" && arg.name === "display");
+  const fields = command.arguments.filter(isShownFor).map((arg, i) => field(arg, `f${i}`));
   const main = fields.filter((f) => f.arg.position != null || f.arg.required);
   main.sort((a, b) => (a.arg.position ?? 1e9) - (b.arg.position ?? 1e9));
   const optional = fields.filter((f) => !main.includes(f));

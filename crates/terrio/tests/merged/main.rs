@@ -18,6 +18,8 @@ mod catalog;
 mod citygml;
 #[path = "../cityjson.rs"]
 mod cityjson;
+#[path = "../color_table_categories_rat.rs"]
+mod color_table_categories_rat;
 #[path = "../crs_compat.rs"]
 mod crs_compat;
 #[path = "../csv_writing.rs"]
@@ -94,6 +96,8 @@ mod operation_band_nodata;
 mod ops_correctness;
 #[path = "../ops_real_data.rs"]
 mod ops_real_data;
+#[path = "../pam_band_metadata.rs"]
+mod pam_band_metadata;
 #[path = "../parquet_zstd.rs"]
 mod parquet_zstd;
 #[path = "../pointcloud.rs"]

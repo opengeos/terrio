@@ -18,12 +18,15 @@ Suites:
                       (compare_windows_with_gdal.py)
     ops               translate, warp, mosaic vs GDAL's tools (compare_ops_with_gdal.py)
     raster-masks      per-dataset masks in convert/warp, including COG overviews
+    integer-nodata-masks  exact signed and unsigned 64-bit TIFF nodata masks
     parquet-zstd      Zstandard GeoParquet pages read without the zstd C library vs GDAL
     catalogs          indexed real DEM mosaics and HTTP window I/O vs GDAL GTI
                       (compare_catalogs_with_gdal.py)
     stac-metadata     local STAC mosaic band fields vs GDAL and declared raster metadata
     vrt               serialized warped/derived/kernel VRTs, masks and lazy windows
     jp2-colors        JPEG 2000 component roles and masks on real Landsat data
+    pam-metadata      band descriptions, metadata, scales, offsets and units from .aux.xml
+                      sidecars vs gdalinfo -json (compare_pam_metadata_with_gdal.py)
     overviews         source overview selection and HTTP COG bytes vs gdalwarp -ovr
     supplied-overviews  COG overviews supplied as arrays vs GDAL's OVERVIEWS=FORCE_USE_EXISTING copy
                       (compare_supplied_overviews_with_gdal.py)
@@ -134,6 +137,7 @@ GDAL_FREE_SUITES = frozenset(
         "jp2-writer",
         "lerc-writer",
         "longitude-period",
+        "netcdf-incremental",
         "pointclouds",
         "pyogrio-buffers",
         "vsi",
@@ -632,7 +636,7 @@ def classify_raster(r):
     return DIFFERS, detail
 
 
-def suite_json_ops(ctx, key, script, title, reference, criteria, group_words, extra=(), warp_grid="GDAL"):
+def suite_json_ops(ctx, key, script, title, reference, criteria, group_words, extra=(), warp_grid="GDAL", classify=None):
     """A suite of raster operations from a comparison script's JSON output.
 
     Args:
@@ -645,6 +649,7 @@ def suite_json_ops(ctx, key, script, title, reference, criteria, group_words, ex
         group_words: How many words of a case's name name its operation.
         extra: Optional arguments passed to the comparison script.
         warp_grid: GDAL sampling for pixel references; None tests the unconfigured default.
+        classify: How one result is classified, :func:`classify_raster` when None.
 
     Returns:
         The suite.
@@ -661,7 +666,7 @@ def suite_json_ops(ctx, key, script, title, reference, criteria, group_words, ex
         s.error = tail(err or out)
         return s
     for r in results:
-        status, detail = classify_raster(r)
+        status, detail = (classify or classify_raster)(r)
         words = r["name"].split()
         s.cases.append(Case(" ".join(words[:group_words]), r["name"], status, detail))
     return s
@@ -1165,6 +1170,37 @@ def suite_raster_masks(ctx):
     return suite
 
 
+def suite_integer_nodata_masks(ctx):
+    """Compare exact native TIFF integer masks with the GDAL mask band."""
+    suite = Suite("integer-nodata-masks", "Native integer nodata masks", "GDAL GetMaskBand",
+                  "Synthetic signed and unsigned 64-bit GeoTIFFs and real Landsat samples. "
+                  "Exact native pixels and masks for base resolution, windows, overviews and "
+                  "nearest reads, with an Average case checking nodata weights.")
+    missing = missing_modules("pytest", "terrio")
+    if missing:
+        suite.skipped = "needs the Python modules " + ", ".join(missing)
+        return suite
+    code, version, err = run([sys.executable, "-c",
+                             "from osgeo import gdal; print(gdal.VersionInfo('RELEASE_NAME'))"])
+    if code:
+        suite.error = tail(err)
+        return suite
+    suite.reference = "GDAL " + version.strip() + " GetMaskBand"
+    module = "test_integer_nodata_masks.py"
+    complete, detail = _pytest_module_conformance(
+        ctx, module, selection="test_native_integer_nodata_masks_match_gdal", expected_count=4)
+    suite.cases.append(Case("Synthetic GeoTIFF", "Native Int64/UInt64 samples and masks",
+                            IDENTICAL if complete else DIFFERS, detail))
+    if (Path(ctx.data) / "landsat7.tif").is_file():
+        complete, detail = _pytest_module_conformance(
+            ctx, module, selection="test_native_integer_nodata_masks_on_landsat_samples", expected_count=1)
+        status = IDENTICAL if complete else DIFFERS
+    else:
+        status, detail = NOT_COMPARED, "needs landsat7.tif"
+    suite.cases.append(Case("landsat7.tif", "UInt64 derivative of Landsat samples", status, detail))
+    return suite
+
+
 def suite_benchmark_metadata(ctx):
     """Full real-data regressions for the metadata/schema defects from #253."""
     return suite_json_ops(
@@ -1295,6 +1331,39 @@ def suite_packed_tiff(ctx):
     ):
         suite.error = tail(err or out) or "incomplete packed TIFF comparisons"
     return suite
+
+
+def classify_metadata(r):
+    """Classifies a metadata-only comparison, which compares no pixels.
+
+    Args:
+        r: One result, with ``same_metadata`` and optionally ``error`` and ``differences``, or
+            ``not_compared`` giving why a case did not run.
+
+    Returns:
+        A ``(status, detail)`` tuple.
+    """
+    if "error" in r:
+        return DIFFERS, f"error: {r['error']}"
+    if "not_compared" in r:
+        return NOT_COMPARED, r["not_compared"]
+    if r.get("same_metadata") is not True:
+        return DIFFERS, f"metadata differs: {json.dumps(r.get('differences'))}"
+    return IDENTICAL, ""
+
+
+def suite_pam_metadata(ctx):
+    """Band descriptions, metadata, scales, offsets and units from PAM sidecars."""
+    return suite_json_ops(
+        ctx, "pam-metadata", "compare_pam_metadata_with_gdal.py", "PAM band metadata",
+        "gdalinfo -json",
+        "Dataset items and band descriptions, offsets, scales, units and items read from GDAL-written "
+        ".aux.xml sidecars (GeoTIFF, PNG, EHdr, JPEG), a sidecar overriding a GeoTIFF's GDAL_METADATA, "
+        "a PNG copy terrio writes, and the real files with sidecars: exactly equal.", 3,
+        # No warp output is compared; the script's records, not its exit code, judge each case.
+        warp_grid=None, classify=classify_metadata,
+    )
+
 
 def suite_jp2_colors(ctx):
     """Real Landsat component values, channel roles and masks through each writer."""
@@ -1531,6 +1600,37 @@ def suite_multidim(ctx):
     for result in results:
         status = IDENTICAL if result["status"] == "identical" else DIFFERS
         suite.cases.append(Case(result["operation"], result["name"], status, result.get("detail", "")))
+    return suite
+
+
+def suite_incremental_netcdf(ctx):
+    """Synthetic incremental NetCDF-4 fixtures against independent native libraries."""
+    suite = Suite(
+        "netcdf-incremental", "Incremental NetCDF-4 writes", "netCDF-C and HDF5 through netCDF4/h5py",
+        "Numeric schema without payloads; compressed arbitrary windows, typed fill/attributes, "
+        "physical dimension scales, streamed copies and native-file batch appends across reopens. "
+        "Input refusal must precede mutation. No crash atomicity is claimed.",
+    )
+    if missing_modules("numpy", "h5py", "netCDF4"):
+        suite.skipped = "needs numpy, h5py and netCDF4"
+        return suite
+    code, out, err = run([sys.executable, str(SCRIPTS / "compare_incremental_netcdf.py"), "--terrio", ctx.terrio, "--json"])
+    try:
+        results = json.loads(out)
+    except json.JSONDecodeError:
+        suite.error = tail(err or out)
+        return suite
+    # Harness faults are suite errors, not format divergences.
+    faults = [result for result in results if result["status"] == "error"]
+    for result in results:
+        if result["status"] != "error":
+            suite.cases.append(Case(result["operation"], result["name"],
+                                    IDENTICAL if result["status"] == "identical" else DIFFERS,
+                                    result.get("detail", "")))
+    if faults:
+        suite.error = "; ".join(f"{result['name']}: {result['detail']}" for result in faults)
+    elif code and not any(result["status"] != "identical" for result in results):
+        suite.error = tail(err or out)
     return suite
 
 
@@ -4087,7 +4187,7 @@ def suite_vector_dataset(ctx):
         "GDAL vector concat, partition, set-field-type, make-point, create, export-schema, rename-layer, edit and update",
         "Natural Earth countries and places, US and Tennessee counties, Las Vegas roads and "
         "a GPS trace: OGR_SCHEMA members, created schemas, field type conversions, "
-        "GeoJSON list properties (types, and values converted and read back by GDAL), "
+        "GeoJSON and TopoJSON list properties (types, and values converted and read back by GDAL), "
         "concatenated, partitioned and point layers read back by GDAL. Values exact; "
         "coordinates of layers reprojected to a common CRS within 1e-9 (degrees) or 1e-6 "
         "(metres). Int16, Float32 and JSON subtypes stored without the subtype are within "
@@ -4748,6 +4848,7 @@ SUITES = OrderedDict(
         ("windows", suite_windows),
         ("ops", suite_ops),
         ("raster-masks", suite_raster_masks),
+        ("integer-nodata-masks", suite_integer_nodata_masks),
         ("warp-policy", suite_warp_policy),
         ("benchmark-metadata", suite_benchmark_metadata),
         ("benchmark-compat", suite_benchmark_compat),
@@ -4755,6 +4856,7 @@ SUITES = OrderedDict(
         ("stac-metadata", suite_stac_metadata),
         ("vrt", suite_vrt),
         ("jp2-colors", suite_jp2_colors),
+        ("pam-metadata", suite_pam_metadata),
         ("overviews", suite_overviews),
         ("packed-tiff", suite_packed_tiff),
         ("warp-grid", suite_warp_grid),
@@ -4792,6 +4894,7 @@ SUITES = OrderedDict(
         ("vector-ops", suite_vector_ops),
         ("grouped-spatial-sql", suite_grouped_spatial_sql),
         ("multidim", suite_multidim),
+        ("netcdf-incremental", suite_incremental_netcdf),
         ("mdmosaic", suite_mdmosaic),
         ("topology", suite_topology),
         ("layer-algebra", suite_layer_algebra),

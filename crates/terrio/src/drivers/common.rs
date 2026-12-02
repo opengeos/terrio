@@ -11,7 +11,6 @@
 use crate::crs::SpatialRef;
 use crate::{Error, RasterDataset, Result};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use wbraster::raster::RasterData;
 use wbraster::{CrsInfo, DataType, Raster, RasterConfig};
 
@@ -166,13 +165,6 @@ struct RawWindow {
     stored_bands: Option<Vec<usize>>,
     /// The local files the raster is read from: its header and data files.
     inputs: Vec<String>,
-    overviews: Option<Arc<RawOverviews>>,
-}
-
-struct RawOverviews {
-    reader: Mutex<crate::LazyRaster>,
-    /// Sizes in descending order and their level in the TIFF (`None` for its first image).
-    levels: Vec<((usize, usize), Option<usize>)>,
 }
 
 /// The most bytes read at once: rows next to each other are read together up to this size (a row
@@ -199,17 +191,14 @@ impl RawRaster {
             std::iter::once(data).chain(inputs.iter().copied()).map(|p| p.to_string_lossy().into_owned()).collect();
         files.dedup();
         let source = RawSource::File(data.to_path_buf());
-        Ok(Self { header, window: RawWindow { source, layout, stored_bands: None, inputs: files, overviews: None } })
+        Ok(Self { header, window: RawWindow { source, layout, stored_bands: None, inputs: files } })
     }
 
     /// A raw raster whose samples are in a remote file, read with range requests.
     #[cfg(remote)]
     pub(crate) fn open_remote(header: RasterDataset, reader: crate::http::RangeReader, layout: Layout) -> Result<Self> {
         check_len(&layout, reader.len())?;
-        Ok(Self {
-            header,
-            window: RawWindow { source: RawSource::Http(reader), layout, stored_bands: None, inputs: Vec::new(), overviews: None },
-        })
+        Ok(Self { header, window: RawWindow { source: RawSource::Http(reader), layout, stored_bands: None, inputs: Vec::new() } })
     }
 
     /// The band stored for each band of the dataset, numbered from 0.
@@ -232,31 +221,6 @@ impl RawRaster {
     /// The raster to be read by window.
     pub(crate) fn into_lazy(self) -> crate::LazyRaster {
         crate::LazyRaster::from_source(self.header, Box::new(self.window))
-    }
-
-    /// Attaches a local TIFF pyramid to a raw raster opened for window reads.
-    pub(crate) fn attach_ovr(&mut self, path: &Path) -> Result<()> {
-        if crate::config::sidecars_disabled() {
-            return Ok(());
-        }
-        let ovr = crate::cog::ovr_path(path);
-        if crate::formats::check_driver_allowed("GTiff", &ovr.to_string_lossy(), crate::formats::Kind::Raster).is_err() {
-            return Ok(());
-        }
-        crate::declared::check_dataset(&self.header)?;
-        let layout = &self.window.layout;
-        if let Some(mut reader) = crate::cog::open_ovr(&ovr, (layout.bands, layout.data_type, false), crate::TiffReadLimits::from_config)? {
-            reader.find_sidecar_mask(&ovr.to_string_lossy())?;
-            self.window.inputs.extend(reader.file_list()?);
-            let mut levels: Vec<_> = std::iter::once((reader.width(), reader.height()))
-                .chain(reader.overviews())
-                .enumerate()
-                .map(|(i, size)| (size, i.checked_sub(1)))
-                .collect();
-            levels.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
-            self.window.overviews = Some(Arc::new(RawOverviews { reader: Mutex::new(reader), levels }));
-        }
-        Ok(())
     }
 }
 
@@ -395,7 +359,7 @@ trait ReadSeek: std::io::Read + std::io::Seek {}
 impl<T: std::io::Read + std::io::Seek> ReadSeek for T {}
 
 impl crate::cog::WindowSource for RawWindow {
-    /// Raw reads open the file anew. Overview reads share the TIFF reader.
+    /// Raw reads open the file anew.
     fn shared_clone(&self) -> Option<Box<dyn crate::cog::WindowSource>> {
         Some(Box::new(self.clone()))
     }
@@ -405,41 +369,7 @@ impl crate::cog::WindowSource for RawWindow {
     }
 
     fn overviews(&self) -> Vec<(usize, usize)> {
-        self.overviews.as_ref().map_or_else(Vec::new, |ovr| ovr.levels.iter().map(|(size, _)| *size).collect())
-    }
-
-    fn level_sample_bits(&self, overview: Option<usize>) -> Option<u16> {
-        let ovr = self.overviews.as_ref()?;
-        ovr.reader.lock().ok()?.level_sample_bits(ovr.levels.get(overview?)?.1)
-    }
-
-    fn overview_band_nodata(&self, overview: usize, bands: &[usize], base: &crate::RasterDataset) -> Option<Vec<Option<f64>>> {
-        let ovr = self.overviews.as_ref()?;
-        Some(ovr.reader.lock().ok()?.level_band_nodata_inheriting(bands, ovr.levels.get(overview)?.1, base))
-    }
-
-    fn level_has_own_mask(&self, level: usize) -> bool {
-        let Some((ovr, index)) =
-            self.overviews.as_ref().and_then(|ovr| ovr.levels.get(level.checked_sub(1)?).map(|&(_, index)| (ovr, index)))
-        else {
-            return false;
-        };
-        ovr.reader.lock().is_ok_and(|reader| index.map_or_else(|| reader.has_mask(), |i| reader.level_has_own_mask(i)))
-    }
-
-    fn level_keeps_mask_flags(&self, level: usize) -> bool {
-        level == 0
-    }
-
-    fn read_mask(&mut self, level: usize, window: crate::Window) -> Result<Option<Vec<u8>>> {
-        let Some(i) = level.checked_sub(1) else { return Ok(None) };
-        let (ovr, overview) = self
-            .overviews
-            .as_ref()
-            .and_then(|ovr| ovr.levels.get(i).map(|&(_, index)| (ovr, index)))
-            .ok_or_else(|| Error::InvalidArgument(format!("no overview {i}")))?;
-        let mut reader = ovr.reader.lock().map_err(|_| Error::InvalidData("overview reader lock poisoned".into()))?;
-        reader.read_level_mask(window, overview)
+        Vec::new()
     }
 
     /// A row, as GDAL's raw drivers' blocks.
@@ -456,14 +386,8 @@ impl crate::cog::WindowSource for RawWindow {
     }
 
     fn read(&mut self, level: usize, window: crate::Window, bands: &[usize]) -> Result<RasterData> {
-        if let Some(i) = level.checked_sub(1) {
-            let (ovr, overview) = self
-                .overviews
-                .as_ref()
-                .and_then(|ovr| ovr.levels.get(i).map(|&(_, index)| (ovr, index)))
-                .ok_or_else(|| Error::InvalidArgument(format!("no overview {i}")))?;
-            let mut reader = ovr.reader.lock().map_err(|_| Error::InvalidData("overview reader lock poisoned".into()))?;
-            return reader.read_geotiff_samples(window, &crate::WindowOptions { bands: bands.to_vec(), overview });
+        if level != 0 {
+            return Err(Error::InvalidArgument(format!("no overview {}", level - 1)));
         }
         self.read_window(window, bands)
     }
@@ -763,16 +687,226 @@ pub(crate) struct Pam {
     /// Band color interpretations (`ColorInterp`) other than `Undefined`, with one-based band
     /// indices, as GDAL names them: `Alpha`, `Red`...
     pub band_color_interp: Vec<(usize, String)>,
+    /// Band color tables (`<ColorTable>`), with one-based band indices.
+    pub band_color_table: Vec<(usize, Vec<[u8; 4]>)>,
+    /// Band category names (`<CategoryNames>`), with one-based band indices.
+    pub band_categories: Vec<(usize, Vec<String>)>,
+    /// Band raster attribute tables (`<GDALRasterAttributeTable>`), with one-based band indices.
+    pub band_rat: Vec<(usize, crate::RasterAttributeTable)>,
+    /// Dataset metadata (`<Metadata>`): the default domain's items, named `""`, and the other
+    /// domains', as [`pam_metadata`] reads them.
+    pub metadata: Vec<PamDomain>,
+    /// Band descriptions, scales, offsets, units and metadata, with one-based band indices.
+    pub band_properties: Vec<(usize, PamBand)>,
+}
+
+/// A metadata domain of a PAM dataset or band: its name (`""` for the default one) and items.
+pub(crate) type PamDomain = (String, Vec<(String, String)>);
+
+/// What a `<PAMRasterBand>` holds besides nodata and class metadata: its `<Description>`,
+/// `<Scale>`, `<Offset>`, `<UnitType>` and `<Metadata>`. `None` and empty fields are elements the
+/// sidecar does not give (or gives empty), which leave the file's own values.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct PamBand {
+    pub description: Option<String>,
+    pub scale: Option<f64>,
+    pub offset: Option<f64>,
+    pub unit: Option<String>,
+    pub metadata: Vec<PamDomain>,
+}
+
+/// An element's text as CPL MiniXML gives it to GDAL (GDAL 3.13.2): without leading whitespace.
+fn pam_text(element: &crate::drivers::vector::xml::Element) -> &str {
+    element.text.trim_start_matches([' ', '\t', '\r', '\n'])
+}
+
+/// A number as C's `atof` reads a decimal one, as GDAL's `CPLAtof` does for PAM `<Scale>` and
+/// `<Offset>` (GDAL 3.13.2): the longest leading decimal number after whitespace, 0 without one.
+/// Hexadecimal floats (`0x1A`), which `strtod` also accepts, are not read: GDAL writes these
+/// elements with `%.16g`, so a sidecar holding one is not GDAL's.
+pub(crate) fn c_atof(text: &str) -> f64 {
+    let s = text.trim_start();
+    if let Some(v) = parse_f64(s) {
+        return v;
+    }
+    let bytes = s.as_bytes();
+    let mut end = 0;
+    let mut i = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    let digits = |i: &mut usize| {
+        let start = *i;
+        while bytes.get(*i).is_some_and(u8::is_ascii_digit) {
+            *i += 1;
+        }
+        *i > start
+    };
+    let mut any = digits(&mut i);
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        any |= digits(&mut i);
+    }
+    if any {
+        end = i;
+        if matches!(bytes.get(i), Some(b'e' | b'E')) {
+            let mut j = i + 1 + usize::from(matches!(bytes.get(i + 1), Some(b'+' | b'-')));
+            if digits(&mut j) {
+                end = j;
+            }
+        }
+    }
+    s[..end].parse().unwrap_or(0.0)
+}
+
+/// Orders metadata items as GDAL's sorted `CPLStringList` holds them (GDAL 3.13.2): by key,
+/// comparing the keys' upper-cased bytes.
+pub(crate) fn sort_metadata_items(items: &mut [(String, String)]) {
+    items.sort_by(|(a, _), (b, _)| a.bytes().map(|c| c.to_ascii_uppercase()).cmp(b.bytes().map(|c| c.to_ascii_uppercase())));
+}
+
+/// Sets metadata items over others as GDAL's `CPLStringList::SetNameValue` does (GDAL 3.13.2):
+/// an item replaces the one of the same key, compared without case, taking its spelling of the
+/// key; the result is sorted as GDAL's lists are ([`sort_metadata_items`]). Does nothing when
+/// there is nothing to set, leaving `items` in its order.
+pub(crate) fn set_metadata_items(items: &mut Vec<(String, String)>, overrides: &[(String, String)]) {
+    if overrides.is_empty() {
+        return;
+    }
+    for (key, value) in overrides {
+        match items.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+            Some(item) => *item = (key.clone(), value.clone()),
+            None => items.push((key.clone(), value.clone())),
+        }
+    }
+    sort_metadata_items(items);
+}
+
+/// Sets the items of a sidecar's named metadata domains over a dataset's (`band` from 0, `None`
+/// for the dataset), domain by domain and item by item, as GDAL reads a file's metadata under its
+/// `.aux.xml` (GDAL 3.13.2). The sidecar's `IMAGE_STRUCTURE` domain is left out: terrio takes how
+/// a file is stored (`NBITS` among it, which writers keep) from the file itself, where GDAL would
+/// report a sidecar's items over the driver's.
+pub(crate) fn set_metadata_domains(domains: &mut Vec<crate::dataset::MetadataDomain>, band: Option<usize>, sidecar: &[PamDomain]) {
+    for (name, items) in sidecar.iter().filter(|(name, _)| !name.is_empty() && !name.eq_ignore_ascii_case("IMAGE_STRUCTURE")) {
+        match domains.iter_mut().find(|(b, d, _)| *b == band && d.eq_ignore_ascii_case(name)) {
+            Some((_, _, existing)) => set_metadata_items(existing, items),
+            None => domains.push((band, name.clone(), items.clone())),
+        }
+    }
+}
+
+/// Sets a sidecar's dataset and band metadata, descriptions, scales, offsets and units over a
+/// dataset's `items`, `bands` and `domains`, as GDAL reads a file under its `.aux.xml` (GDAL
+/// 3.13.2, measured): item by item (keys compared without case) and domain by domain; the
+/// elements a band of the sidecar leaves out keep the file's values. Sidecar bands beyond `bands`
+/// are skipped.
+pub(crate) fn apply_pam_metadata(
+    metadata: &[PamDomain],
+    band_properties: &[(usize, PamBand)],
+    items: &mut Vec<(String, String)>,
+    bands: &mut [crate::BandMetadata],
+    domains: &mut Vec<crate::dataset::MetadataDomain>,
+) {
+    set_metadata_items(items, pam_default_items(metadata));
+    set_metadata_domains(domains, None, metadata);
+    for (band, sidecar) in band_properties {
+        let Some(target) = band.checked_sub(1).and_then(|i| bands.get_mut(i)) else { continue };
+        set_band_properties(target, sidecar);
+        set_metadata_domains(domains, Some(band - 1), &sidecar.metadata);
+    }
+}
+
+/// Sets a sidecar band's description, scale, offset, unit and default-domain items over a band's.
+fn set_band_properties(band: &mut crate::BandMetadata, pam: &PamBand) {
+    if let Some(description) = &pam.description {
+        band.description = Some(description.clone());
+    }
+    if let Some(scale) = pam.scale {
+        band.scale = Some(scale);
+    }
+    if let Some(offset) = pam.offset {
+        band.offset = Some(offset);
+    }
+    if let Some(unit) = &pam.unit {
+        band.unit = Some(unit.clone());
+    }
+    set_metadata_items(&mut band.items, pam_default_items(&pam.metadata));
+}
+
+/// The items of the default domain among a sidecar's metadata domains.
+pub(crate) fn pam_default_items(domains: &[PamDomain]) -> &[(String, String)] {
+    domains.iter().find(|(name, _)| name.is_empty()).map_or(&[], |(_, items)| items.as_slice())
+}
+
+/// The `<Metadata>` domains of a PAM dataset or band element, the default one named `""`, as
+/// GDAL's `GDALMultiDomainMetadata::XMLInit` reads them (GDAL 3.13.2): the elements of a domain
+/// (named without regard to case) merge, an item replacing an earlier one of the same key (compared without case); `MDI`s
+/// without a key are skipped; items are sorted by key ([`sort_metadata_items`]). Domains given as
+/// an XML or JSON document (`format="xml"`, `format="json"`) hold no items and are left out, as
+/// are domains left empty.
+pub(crate) fn pam_metadata(element: &crate::drivers::vector::xml::Element) -> Vec<PamDomain> {
+    let mut domains: Vec<PamDomain> = Vec::new();
+    for metadata in element.children_named("Metadata") {
+        if metadata.attr("format").is_some_and(|f| f.eq_ignore_ascii_case("xml") || f.eq_ignore_ascii_case("json")) {
+            continue;
+        }
+        let domain = metadata.attr("domain").unwrap_or("");
+        let index = domains.iter().position(|(d, _)| d.eq_ignore_ascii_case(domain)).unwrap_or_else(|| {
+            domains.push((domain.to_string(), Vec::new()));
+            domains.len() - 1
+        });
+        let items: Vec<(String, String)> =
+            metadata.children_named("MDI").filter_map(|mdi| Some((mdi.attr("key")?.to_string(), pam_text(mdi).to_string()))).collect();
+        set_metadata_items(&mut domains[index].1, &items);
+    }
+    domains.retain(|(_, items)| !items.is_empty());
+    domains
+}
+
+/// A `<PAMRasterBand>`'s description, scale, offset, unit and metadata (see [`PamBand`]). As
+/// GDAL's `GDALPamRasterBand::XMLInit` (GDAL 3.13.2), a band with a `<Scale>` or an `<Offset>`
+/// has both, 1 and 0 standing for the one left out (or empty).
+fn pam_band(element: &crate::drivers::vector::xml::Element) -> PamBand {
+    let text = |name: &str| element.child(name).map(pam_text).filter(|t| !t.is_empty()).map(str::to_string);
+    // An empty (or blank) `<Scale>` or `<Offset>` counts as left out, as `CPLGetXMLValue` gives
+    // GDAL its default for it (GDAL 3.12.1, measured).
+    let number = |name: &str| text(name).map(|t| c_atof(&t));
+    let (scale, offset) = match (number("Scale"), number("Offset")) {
+        (None, None) => (None, None),
+        (scale, offset) => (Some(scale.unwrap_or(1.0)), Some(offset.unwrap_or(0.0))),
+    };
+    PamBand { description: text("Description"), scale, offset, unit: text("UnitType"), metadata: pam_metadata(element) }
+}
+
+/// The path of the `.aux.xml` sidecar for `path`.
+pub(crate) fn pam_path(path: &Path) -> PathBuf {
+    let mut aux = path.as_os_str().to_owned();
+    aux.push(".aux.xml");
+    PathBuf::from(aux)
+}
+
+/// Reads the `.aux.xml` sidecar of a dataset, returning the sidecar path and parsed contents when
+/// sidecars are enabled and the file exists.
+pub(crate) fn read_pam_with_path(path: &Path) -> Option<(PathBuf, Pam)> {
+    if crate::config::sidecars_disabled() {
+        return None;
+    }
+    let aux = pam_path(path);
+    let text = String::from_utf8(crate::memfs::read(&aux).ok()?).ok()?;
+    Some((aux, parse_pam(&text)))
 }
 
 /// Reads the `.aux.xml` sidecar of a dataset, if there is one.
 pub(crate) fn read_pam(path: &Path) -> Option<Pam> {
-    if crate::config::sidecars_disabled() {
-        return None;
-    }
-    let mut aux = path.as_os_str().to_owned();
-    aux.push(".aux.xml");
-    Some(parse_pam(&String::from_utf8(crate::memfs::read(std::path::Path::new(&aux)).ok()?).ok()?))
+    read_pam_with_path(path).map(|(_, pam)| pam)
+}
+
+/// Parses a `<ColorTable>` XML element from a PAM `.aux.xml` band.
+fn parse_pam_color_table(el: &crate::drivers::vector::xml::Element) -> Vec<[u8; 4]> {
+    let channel = |entry: &crate::drivers::vector::xml::Element, name: &str, default: u8| -> u8 {
+        entry.attr(name).and_then(|v| v.trim().parse::<i32>().ok()).map_or(default, |v| v.clamp(0, 255) as u8)
+    };
+    el.children_named("Entry")
+        .map(|entry| [channel(entry, "c1", 0), channel(entry, "c2", 0), channel(entry, "c3", 0), channel(entry, "c4", 255)])
+        .collect()
 }
 
 /// Parses the text of a `.aux.xml` sidecar.
@@ -789,7 +923,7 @@ pub(crate) fn parse_pam(xml: &str) -> Pam {
         let v: Vec<f64> = g.split(',').filter_map(|x| x.trim().parse().ok()).collect();
         <[f64; 6]>::try_from(v).ok()
     });
-    let root = crate::ops::vrt::xml::parse(xml).ok();
+    let root = crate::drivers::vector::xml::parse(xml).ok();
     let band_nodata: Vec<(usize, f64)> = root
         .as_ref()
         .map(|root| {
@@ -815,13 +949,94 @@ pub(crate) fn parse_pam(xml: &str) -> Pam {
                 .collect()
         })
         .unwrap_or_default();
+    let band_color_table: Vec<(usize, Vec<[u8; 4]>)> = root
+        .as_ref()
+        .map(|root| {
+            root.children
+                .iter()
+                .filter(|e| e.name == "PAMRasterBand")
+                .filter_map(|e| {
+                    let band = e.attr("band")?.parse::<usize>().ok()?;
+                    let table = parse_pam_color_table(e.child("ColorTable")?);
+                    (!table.is_empty()).then_some((band, table))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let band_categories: Vec<(usize, Vec<String>)> = root
+        .as_ref()
+        .map(|root| {
+            root.children
+                .iter()
+                .filter(|e| e.name == "PAMRasterBand")
+                .filter_map(|e| {
+                    let band = e.attr("band")?.parse::<usize>().ok()?;
+                    let cats: Vec<String> = e.child("CategoryNames")?.children_named("Category").map(|c| c.text.clone()).collect();
+                    (!cats.is_empty()).then_some((band, cats))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let band_rat: Vec<(usize, crate::RasterAttributeTable)> = root
+        .as_ref()
+        .map(|root| {
+            root.children
+                .iter()
+                .filter(|e| e.name == "PAMRasterBand")
+                .filter_map(|e| {
+                    let band = e.attr("band")?.parse::<usize>().ok()?;
+                    let rat_el = e.child("GDALRasterAttributeTable")?;
+                    match crate::rat::parse_rat_xml(rat_el) {
+                        Ok(Some(rat)) => Some((band, rat)),
+                        Ok(None) => None,
+                        Err(err) => {
+                            crate::warnings::warn(err.to_string());
+                            None
+                        }
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let dataset_nodata = root.as_ref().and_then(|root| root.child("NoDataValue").and_then(|e| parse_f64(&e.text)));
     let nodata = band_nodata.iter().find(|(b, _)| *b == 1).map(|(_, v)| *v).or(dataset_nodata);
-    Pam { crs, geo_transform, nodata, dataset_nodata, band_nodata, band_color_interp }
+    let metadata = root.as_ref().map(pam_metadata).unwrap_or_default();
+    let band_properties: Vec<(usize, PamBand)> = root
+        .as_ref()
+        .map(|root| {
+            root.children
+                .iter()
+                .filter(|e| e.name == "PAMRasterBand")
+                .filter_map(|e| Some((e.attr("band")?.parse::<usize>().ok()?, pam_band(e))))
+                .filter(|(_, band)| *band != PamBand::default())
+                .collect()
+        })
+        .unwrap_or_default();
+    Pam {
+        crs,
+        geo_transform,
+        nodata,
+        dataset_nodata,
+        band_nodata,
+        band_color_interp,
+        band_color_table,
+        band_categories,
+        band_rat,
+        metadata,
+        band_properties,
+    }
 }
 
 /// Records differing band nodata for TIFF, which has only one embedded nodata tag.
+#[cfg(test)]
 pub(crate) fn write_band_nodata_pam(path: &Path, values: &[Option<f64>]) -> Result<()> {
+    write_band_pam(path, Some(values), None)
+}
+
+/// Updates or creates a GeoTIFF/COG's `.aux.xml` sidecar with per-band nodata and/or category
+/// names, clearing any stale `ColorTable` or `GDALRasterAttributeTable` elements on those bands
+/// (which GeoTIFF/COG embeds directly in the TIFF tags) while preserving unrelated PAM elements.
+pub(crate) fn write_band_pam(path: &Path, nodata: Option<&[Option<f64>]>, band_metadata: Option<&[crate::BandMetadata]>) -> Result<()> {
     let mut aux = path.as_os_str().to_owned();
     aux.push(".aux.xml");
     let aux = Path::new(&aux);
@@ -831,13 +1046,14 @@ pub(crate) fn write_band_nodata_pam(path: &Path, values: &[Option<f64>]) -> Resu
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => b"<PAMDataset/>".to_vec(),
         Err(e) => return Err(e.into()),
     };
+    let band_count = nodata.map_or(0, <[Option<f64>]>::len).max(band_metadata.map_or(0, <[crate::BandMetadata]>::len));
     let mut reader = quick_xml::Reader::from_reader(existing.as_slice());
     reader.config_mut().expand_empty_elements = true;
     let mut writer = quick_xml::Writer::new(Vec::new());
     let mut depth = 0usize;
     let mut seen_root = false;
     let mut band = None;
-    let mut seen = vec![false; values.len()];
+    let mut seen = vec![false; band_count];
     let invalid = |e: quick_xml::Error| crate::Error::InvalidArgument(format!("invalid PAM XML: {e}"));
     let write_nodata = |writer: &mut quick_xml::Writer<Vec<u8>>, value: Option<f64>| -> Result<()> {
         if let Some(value) = value {
@@ -847,10 +1063,31 @@ pub(crate) fn write_band_nodata_pam(path: &Path, values: &[Option<f64>]) -> Resu
         }
         Ok(())
     };
+    let write_categories = |writer: &mut quick_xml::Writer<Vec<u8>>, categories: &[String]| -> Result<()> {
+        if !categories.is_empty() {
+            writer.write_event(Event::Start(BytesStart::new("CategoryNames")))?;
+            for cat in categories {
+                writer.write_event(Event::Start(BytesStart::new("Category")))?;
+                writer.write_event(Event::Text(BytesText::new(cat)))?;
+                writer.write_event(Event::End(BytesEnd::new("Category")))?;
+            }
+            writer.write_event(Event::End(BytesEnd::new("CategoryNames")))?;
+        }
+        Ok(())
+    };
     loop {
         let event = reader.read_event().map_err(invalid)?;
         match &event {
-            Event::Start(e) if (depth == 1 || depth == 2 && band.is_some()) && e.name().as_ref() == "NoDataValue" => {
+            Event::Start(e) if nodata.is_some() && (depth == 1 || depth == 2 && band.is_some()) && e.name().as_ref() == "NoDataValue" => {
+                reader.read_to_end(e.name()).map_err(invalid)?;
+                continue;
+            }
+            Event::Start(e)
+                if band_metadata.is_some()
+                    && depth == 2
+                    && band.is_some()
+                    && matches!(e.name().as_ref(), "CategoryNames" | "ColorTable" | "GDALRasterAttributeTable") =>
+            {
                 reader.read_to_end(e.name()).map_err(invalid)?;
                 continue;
             }
@@ -868,7 +1105,7 @@ pub(crate) fn write_band_nodata_pam(path: &Path, values: &[Option<f64>]) -> Resu
                         .find(|a| a.key.as_ref() == "band")
                         .and_then(|a| a.value.parse::<usize>().ok())
                         .and_then(|b| b.checked_sub(1))
-                        .filter(|b| *b < values.len());
+                        .filter(|b| *b < band_count);
                     if let Some(b) = band {
                         seen[b] = true;
                     }
@@ -878,15 +1115,30 @@ pub(crate) fn write_band_nodata_pam(path: &Path, values: &[Option<f64>]) -> Resu
             Event::End(_) => {
                 if depth == 2 {
                     if let Some(b) = band.take() {
-                        write_nodata(&mut writer, values[b])?;
+                        if let Some(values) = nodata
+                            && let Some(&value) = values.get(b)
+                        {
+                            write_nodata(&mut writer, value)?;
+                        }
+                        if let Some(meta) = band_metadata
+                            && let Some(m) = meta.get(b)
+                        {
+                            write_categories(&mut writer, &m.categories)?;
+                        }
                     }
                 } else if depth == 1 {
-                    for (b, value) in values.iter().enumerate().filter(|(b, _)| !seen[*b]) {
+                    for b in (0..band_count).filter(|b| !seen[*b]) {
+                        let nd = nodata.and_then(|v| v.get(b).copied().flatten());
+                        let cats = band_metadata.and_then(|m| m.get(b)).map_or(&[][..], |m| m.categories.as_slice());
+                        if nodata.is_none() && cats.is_empty() {
+                            continue;
+                        }
                         let mut element = BytesStart::new("PAMRasterBand");
                         let number = (b + 1).to_string();
                         element.push_attribute(("band", number.as_str()));
                         writer.write_event(Event::Start(element))?;
-                        write_nodata(&mut writer, *value)?;
+                        write_nodata(&mut writer, nd)?;
+                        write_categories(&mut writer, cats)?;
                         writer.write_event(Event::End(BytesEnd::new("PAMRasterBand")))?;
                     }
                 }
@@ -906,6 +1158,7 @@ pub(crate) fn write_band_nodata_pam(path: &Path, values: &[Option<f64>]) -> Resu
 
 /// Writes the CRS to a `.aux.xml` sidecar, as GDAL does for formats without a CRS of their own.
 /// Without a CRS, the sidecar is removed instead (see [`write_pam_with`]).
+#[allow(dead_code)]
 pub(crate) fn write_pam(path: &Path, crs: &CrsInfo) -> Result<()> {
     write_pam_with(path, Some(crs), None, 0)
 }
@@ -914,10 +1167,26 @@ pub(crate) fn write_pam(path: &Path, crs: &CrsInfo) -> Result<()> {
 /// is nothing to record, a sidecar already there is removed instead: it describes an image written
 /// earlier at `path`, and its CRS or nodata value would be read as the new image's. The sidecar is
 /// named after the whole file name, so no other image shares it.
+#[allow(dead_code)]
 pub(crate) fn write_pam_with(path: &Path, crs: Option<&CrsInfo>, nodata: Option<f64>, bands: usize) -> Result<()> {
+    write_pam_with_bands(path, crs, nodata, bands, &[], &[], &[])
+}
+
+/// Writes a `.aux.xml` sidecar with CRS, nodata, dataset metadata items, band descriptions,
+/// scales, offsets, units, metadata items, category names, raster attribute tables and optional
+/// color table. Removes any stale sidecar when there is nothing to record.
+pub(crate) fn write_pam_with_bands(
+    path: &Path,
+    crs: Option<&CrsInfo>,
+    nodata: Option<f64>,
+    bands: usize,
+    dataset_items: &[(String, String)],
+    band_metadata: &[crate::BandMetadata],
+    color_table: &[[u8; 4]],
+) -> Result<()> {
     let mut aux = path.as_os_str().to_owned();
     aux.push(".aux.xml");
-    match pam_xml(crs, nodata, bands) {
+    match pam_xml_with_bands(crs, nodata, bands, dataset_items, band_metadata, color_table) {
         Some(xml) => std::fs::write(aux, xml)?,
         None => match std::fs::remove_file(aux) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(pam_cleanup_error(path, e)),
@@ -957,9 +1226,65 @@ fn pam_cleanup_error(path: &Path, cleanup: std::io::Error) -> Error {
 
 /// The text of a `.aux.xml` sidecar with a CRS and a nodata value for each of `bands` bands;
 /// `None` when there is nothing to record.
+#[allow(dead_code)]
 pub(crate) fn pam_xml(crs: Option<&CrsInfo>, nodata: Option<f64>, bands: usize) -> Option<String> {
+    pam_xml_with_bands(crs, nodata, bands, &[], &[], &[])
+}
+
+/// The dataset metadata items a sidecar records: not terrio's own (`TERRIO#`) nor the
+/// subdatasets, which GDAL keeps in a domain of their own.
+fn pam_dataset_items(items: &[(String, String)]) -> impl Iterator<Item = &(String, String)> {
+    items.iter().filter(|(k, _)| {
+        !k.starts_with(crate::info::INTERNAL) && !(k.starts_with("SUBDATASET_") && (k.ends_with("_NAME") || k.ends_with("_DESC")))
+    })
+}
+
+/// Whether a band has what a sidecar records of its description, scale, offset, unit and items,
+/// as GDAL's `GDALPamRasterBand::SerializeToXML` writes them (GDAL 3.13.2): a scale of 1 and an
+/// offset of 0 are not written.
+fn pam_band_properties(meta: &crate::BandMetadata) -> bool {
+    meta.description.as_deref().is_some_and(|d| !d.is_empty())
+        || meta.unit.as_deref().is_some_and(|u| !u.is_empty())
+        || meta.offset.is_some_and(|o| o != 0.0)
+        || meta.scale.is_some_and(|s| s != 1.0)
+        || !meta.items.is_empty()
+}
+
+/// Appends a `<Metadata>` element of `items` (GDAL's default domain) indented by `indent` spaces.
+fn push_pam_metadata<'a>(xml: &mut String, items: impl IntoIterator<Item = &'a (String, String)>, indent: usize) {
+    let pad = " ".repeat(indent);
+    let mut items = items.into_iter().peekable();
+    if items.peek().is_none() {
+        return;
+    }
+    xml.push_str(&format!("{pad}<Metadata>\n"));
+    for (k, v) in items {
+        xml.push_str(&format!("{pad}  <MDI key=\"{}\">{}</MDI>\n", xml_escape(k), xml_escape(v)));
+    }
+    xml.push_str(&format!("{pad}</Metadata>\n"));
+}
+
+/// The text of a `.aux.xml` sidecar with optional CRS, dataset metadata items, per-band nodata,
+/// description, scale, offset, unit and metadata items, color table (band 1), category names and
+/// raster attribute tables; `None` when there is nothing to record.
+pub(crate) fn pam_xml_with_bands(
+    crs: Option<&CrsInfo>,
+    nodata: Option<f64>,
+    bands: usize,
+    dataset_items: &[(String, String)],
+    band_metadata: &[crate::BandMetadata],
+    color_table: &[[u8; 4]],
+) -> Option<String> {
     let wkt = crs.and_then(esri_wkt);
-    if wkt.is_none() && (nodata.is_none() || bands == 0) {
+    let band_count = bands.max(band_metadata.len()).max(usize::from(!color_table.is_empty()));
+    let has_band_data = (0..band_count).any(|i| {
+        let meta = band_metadata.get(i);
+        (nodata.is_some() && i < bands)
+            || (i == 0 && !color_table.is_empty())
+            || meta.is_some_and(|m| !m.categories.is_empty() || m.rat.as_ref().is_some_and(|r| !r.is_empty()) || pam_band_properties(m))
+    });
+    let has_items = pam_dataset_items(dataset_items).next().is_some();
+    if wkt.is_none() && !has_band_data && !has_items {
         return None;
     }
     let mut xml = String::from("<PAMDataset>\n");
@@ -967,13 +1292,56 @@ pub(crate) fn pam_xml(crs: Option<&CrsInfo>, nodata: Option<f64>, bands: usize) 
         let wkt = xml_escape(&wkt);
         xml.push_str(&format!("  <SRS dataAxisToSRSAxisMapping=\"1,2\">{wkt}</SRS>\n"));
     }
-    if let Some(nd) = nodata {
-        for b in 1..=bands {
-            xml.push_str(&format!(
-                "  <PAMRasterBand band=\"{b}\">\n    <NoDataValue>{}</NoDataValue>\n  </PAMRasterBand>\n",
-                super::gtiff_write::format_nodata(nd)
-            ));
+    push_pam_metadata(&mut xml, pam_dataset_items(dataset_items), 2);
+    for i in 0..band_count {
+        let nd = nodata.filter(|_| i < bands);
+        let ct = if i == 0 && !color_table.is_empty() { Some(color_table) } else { None };
+        let meta = band_metadata.get(i);
+        let cats = meta.map_or(&[][..], |m| m.categories.as_slice());
+        let rat = meta.and_then(|m| m.rat.as_ref()).filter(|r| !r.is_empty());
+        let properties = meta.filter(|m| pam_band_properties(m));
+        if nd.is_none() && ct.is_none() && cats.is_empty() && rat.is_none() && properties.is_none() {
+            continue;
         }
+        xml.push_str(&format!("  <PAMRasterBand band=\"{}\">\n", i + 1));
+        if let Some(d) = properties.and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()) {
+            xml.push_str(&format!("    <Description>{}</Description>\n", xml_escape(d)));
+        }
+        if let Some(nd) = nd {
+            xml.push_str(&format!("    <NoDataValue>{}</NoDataValue>\n", super::gtiff_write::format_nodata(nd)));
+        }
+        if let Some(m) = properties {
+            if let Some(u) = m.unit.as_deref().filter(|u| !u.is_empty()) {
+                xml.push_str(&format!("    <UnitType>{}</UnitType>\n", xml_escape(u)));
+            }
+            if let Some(o) = m.offset.filter(|o| *o != 0.0) {
+                xml.push_str(&format!("    <Offset>{}</Offset>\n", fmt_g(o, 16)));
+            }
+            if let Some(s) = m.scale.filter(|s| *s != 1.0) {
+                xml.push_str(&format!("    <Scale>{}</Scale>\n", fmt_g(s, 16)));
+            }
+        }
+        if let Some(ct) = ct {
+            xml.push_str("    <ColorTable>\n");
+            for c in ct {
+                xml.push_str(&format!("      <Entry c1=\"{}\" c2=\"{}\" c3=\"{}\" c4=\"{}\"/>\n", c[0], c[1], c[2], c[3]));
+            }
+            xml.push_str("    </ColorTable>\n");
+        }
+        if !cats.is_empty() {
+            xml.push_str("    <CategoryNames>\n");
+            for cat in cats {
+                xml.push_str(&format!("      <Category>{}</Category>\n", xml_escape(cat)));
+            }
+            xml.push_str("    </CategoryNames>\n");
+        }
+        if let Some(m) = properties {
+            push_pam_metadata(&mut xml, &m.items, 4);
+        }
+        if let Some(rat) = rat {
+            xml.push_str(&crate::rat::format_rat_xml(rat, 4));
+        }
+        xml.push_str("  </PAMRasterBand>\n");
     }
     xml.push_str("</PAMDataset>\n");
     Some(xml)
@@ -1243,7 +1611,6 @@ mod tests {
             },
             stored_bands: None,
             inputs: Vec::new(),
-            overviews: None,
         };
         let data = window.read_window(crate::Window { x: 0, y: 0, width: 0, height: usize::MAX / 2 }, &[1]).unwrap();
         assert!(matches!(&data, RasterData::U8(samples) if samples.is_empty()));
@@ -1410,6 +1777,79 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
     }
 
+    /// `<Metadata>`, `<Description>`, `<Scale>`, `<Offset>` and `<UnitType>` as GDAL 3.13.2 reads
+    /// them from a PNG's sidecar (`GetMetadata_List`, `GetMetadataDomainList`, band getters).
+    #[test]
+    fn pam_metadata_and_band_properties_read_as_gdal() {
+        let pairs = |items: &[(&str, &str)]| items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let pam = parse_pam(
+            r#"<PAMDataset><Metadata><MDI key="Z">1</MDI><MDI key="a">2</MDI><MDI key="B">3</MDI><MDI key="z">4</MDI><MDI>nokey</MDI><MDI key="E">  lead</MDI></Metadata>
+<Metadata domain="D"><MDI key="Z">1</MDI><MDI key="A">2</MDI></Metadata>
+<Metadata><MDI key="Y">9</MDI><MDI key="A_B">x</MDI><MDI key="AB">y</MDI><MDI key="a1">y</MDI></Metadata>
+<Metadata domain="xml:X" format="xml"><Foo/></Metadata>
+<Metadata domain="EMPTY"></Metadata>
+<PAMRasterBand band="1"><Scale>abc</Scale><Offset> 3.5e1 </Offset><UnitType>  m </UnitType><Description>  d e  </Description></PAMRasterBand>
+<PAMRasterBand band="2"><Description></Description><Scale>-2.5e-1x</Scale></PAMRasterBand>
+<PAMRasterBand band="3"><NoDataValue>0</NoDataValue></PAMRasterBand></PAMDataset>"#,
+        );
+        // Sorted by upper-cased key, a later key replacing an earlier one in its spelling; key-less
+        // items skipped, leading whitespace dropped.
+        assert_eq!(
+            pam.metadata,
+            vec![
+                (
+                    String::new(),
+                    pairs(&[("a", "2"), ("a1", "y"), ("AB", "y"), ("A_B", "x"), ("B", "3"), ("E", "lead"), ("Y", "9"), ("z", "4")])
+                ),
+                ("D".to_string(), pairs(&[("A", "2"), ("Z", "1")])),
+            ]
+        );
+        let band1 = PamBand {
+            description: Some("d e  ".into()),
+            scale: Some(0.0),
+            offset: Some(35.0),
+            unit: Some("m ".into()),
+            metadata: Vec::new(),
+        };
+        // A scale without an offset comes with offset 0.
+        let band2 = PamBand { scale: Some(-0.25), offset: Some(0.0), ..Default::default() };
+        assert_eq!(pam.band_properties, vec![(1, band1), (2, band2)]);
+        assert_eq!([c_atof("1e"), c_atof("-.5e+2z"), c_atof("+")], [1.0, -50.0, 0.0]);
+    }
+
+    /// An empty or blank `<Scale>`/`<Offset>` is left out, as GDAL 3.12.1 reads it (measured over a
+    /// GeoTIFF with scale 2 and offset 5): alone it keeps the file's values; beside the other
+    /// element it stands for 1 or 0.
+    #[test]
+    fn empty_pam_scale_and_offset_are_left_out() {
+        let band = |inner: &str| {
+            let pam = parse_pam(&format!(r#"<PAMDataset><PAMRasterBand band="1">{inner}</PAMRasterBand></PAMDataset>"#));
+            pam.band_properties.first().map(|(_, b)| (b.scale, b.offset))
+        };
+        assert_eq!(band("<Scale></Scale>"), None);
+        assert_eq!(band("<Scale>  </Scale><Offset/>"), None);
+        assert_eq!(band("<Scale></Scale><Offset>3</Offset>"), Some((Some(1.0), Some(3.0))));
+    }
+
+    /// A sidecar's `IMAGE_STRUCTURE` domain does not reach a dataset's domains, so the stored width
+    /// a file gives (`NBITS`) stays the only one; other domains merge by name.
+    #[test]
+    fn sidecar_image_structure_domain_is_left_out() {
+        let mut domains = vec![(Some(0), "IMAGE_STRUCTURE".to_string(), vec![("NBITS".to_string(), "9".to_string())])];
+        let sidecar = vec![
+            ("image_structure".to_string(), vec![("NBITS".to_string(), "4".to_string())]),
+            ("CAL".to_string(), vec![("SOURCE".to_string(), "B".to_string())]),
+        ];
+        set_metadata_domains(&mut domains, Some(0), &sidecar);
+        assert_eq!(
+            domains,
+            vec![
+                (Some(0), "IMAGE_STRUCTURE".to_string(), vec![("NBITS".to_string(), "9".to_string())]),
+                (Some(0), "CAL".to_string(), vec![("SOURCE".to_string(), "B".to_string())]),
+            ]
+        );
+    }
+
     #[test]
     fn pam_nodata_preserves_dataset_fallback_and_other_xml() {
         let xml =
@@ -1440,6 +1880,26 @@ mod tests {
         let broken = dir.path().join("broken.tif");
         crate::memfs::write(&dir.path().join("broken.tif.aux.xml"), "<PAMDataset><Metadata>").unwrap();
         assert!(write_band_nodata_pam(&broken, &[Some(1.)]).is_err());
+
+        // Passing band_metadata clears stale ColorTable and GDALRasterAttributeTable elements
+        // alongside CategoryNames, while keeping unrelated PAM metadata intact.
+        let stale_path = dir.path().join("stale.tif");
+        let stale_aux = dir.path().join("stale.tif.aux.xml");
+        let stale = "<PAMDataset><Metadata domain=\"xml:test\">keep</Metadata><PAMRasterBand band=\"1\">\
+            <Description>keep_desc</Description>\
+            <ColorTable><Entry c1=\"1\" c2=\"2\" c3=\"3\" c4=\"255\"/></ColorTable>\
+            <CategoryNames><Category>old</Category></CategoryNames>\
+            <GDALRasterAttributeTable tableType=\"thematic\"><FieldDefn index=\"0\"><Name>Old</Name><Type>0</Type><Usage>0</Usage></FieldDefn><Row index=\"0\"><F>1</F></Row></GDALRasterAttributeTable>\
+            </PAMRasterBand></PAMDataset>";
+        crate::memfs::write(&stale_aux, stale).unwrap();
+        write_band_pam(&stale_path, Some(&[None]), Some(&[])).unwrap();
+        let updated = String::from_utf8(crate::memfs::read(&stale_aux).unwrap()).unwrap();
+        assert!(updated.contains("keep_desc"), "{updated}");
+        assert!(updated.contains("xml:test"), "{updated}");
+        let parsed = parse_pam(&updated);
+        assert!(parsed.band_color_table.is_empty());
+        assert!(parsed.band_categories.is_empty());
+        assert!(parsed.band_rat.is_empty());
     }
 
     #[test]

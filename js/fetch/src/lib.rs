@@ -979,7 +979,7 @@ impl Remote {
             }
             fetched?;
         }
-        let name = self.fetcher.url.split(['?', '#']).next().unwrap_or("remote");
+        let name = self.fetcher.safe_url();
         Err(JsError::new(&format!("{name}: the read still needed more bytes after {MAX_ROUNDS} rounds of requests")))
     }
 }
