@@ -5,7 +5,7 @@ name: perf matrix
 # request's time against the base and against GDAL, measured on the same machine. Started by a
 # maintainer's comment on a pull request:
 #
-#   /perf-matrix                                   every format but the vector writes, vector-ops and the real data, one sample per tool (--quick)
+#   /perf-matrix                                   every format but the vector writes, vector-ops, mcp, mcp-vector and the real data, one sample per tool (--quick)
 #   /perf-matrix geoparquet --only geoarrow        one format; options of `perf_matrix.py run`
 #   /perf-matrix zarr --access window band --quick
 #   /perf-matrix counts                            bytes and requests of the COUNT_CASES HTTP reads against the base build (perf_matrix.py counts)
@@ -91,14 +91,14 @@ jobs:
           [[ "$args" =~ ^[A-Za-z0-9_.\ -]*$ ]] || { echo "Arguments may hold letters, digits, _ . - and spaces"; exit 1; }
           read -ra words <<< "$args"
           case "${words[0]:-}" in
-            geotiff|zarr|geoparquet|flatgeobuf|geopackage|shapefile|geojson|geojsonseq|csv|geopackage-tiles|grib|netcdf|hdf5|jpeg2000|geotiff-write|zarr-write|geoparquet-write|flatgeobuf-write|geopackage-write|warp|terrain|rasterize|zonal|vectorize|vector-ops|cli|cli-vector|geotiff-real|geoparquet-real|osm) formats=${words[0]}; rest=("${words[@]:1}") ;;
+            geotiff|zarr|geoparquet|flatgeobuf|geopackage|shapefile|geojson|geojsonseq|csv|geopackage-tiles|grib|netcdf|hdf5|jpeg2000|geotiff-write|zarr-write|geoparquet-write|flatgeobuf-write|geopackage-write|warp|terrain|rasterize|zonal|vectorize|vector-ops|cli|cli-vector|mcp|mcp-vector|geotiff-real|geoparquet-real|osm) formats=${words[0]}; rest=("${words[@]:1}") ;;
             counts) formats=counts; rest=("${words[@]:1}")
               [[ "${rest[*]}" =~ ^(--timeout\ ([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*))?$ ]] || { echo "/perf-matrix counts takes only --timeout SECONDS"; exit 1; } ;;
             "" ) formats="geotiff zarr geoparquet flatgeobuf geopackage shapefile geojson geojsonseq csv geopackage-tiles grib netcdf hdf5 jpeg2000 geotiff-write zarr-write warp terrain rasterize zonal vectorize cli cli-vector"; rest=(--quick) ;;
             # Options alone go to the read formats, whose options they are; a write format or an
             # operation is named.
             -*) formats="geotiff zarr geoparquet flatgeobuf geopackage shapefile geojson geojsonseq csv geopackage-tiles grib netcdf hdf5 jpeg2000"; rest=("${words[@]}") ;;
-            *) echo "The first word is a format: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv, geopackage-tiles, grib, netcdf, hdf5, jpeg2000, geotiff-write, zarr-write, geoparquet-write, flatgeobuf-write, geopackage-write, warp, terrain, rasterize, zonal, vectorize, vector-ops, cli, cli-vector, geotiff-real, geoparquet-real or osm"; exit 1 ;;
+            *) echo "The first word is a format: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv, geopackage-tiles, grib, netcdf, hdf5, jpeg2000, geotiff-write, zarr-write, geoparquet-write, flatgeobuf-write, geopackage-write, warp, terrain, rasterize, zonal, vectorize, vector-ops, cli, cli-vector, mcp, mcp-vector, geotiff-real, geoparquet-real or osm"; exit 1 ;;
           esac
           for w in "${rest[@]}"; do
             case "$w" in --out|--dir|--base|--format|--allow-battery) echo "$w is set by the workflow"; exit 1 ;; esac
