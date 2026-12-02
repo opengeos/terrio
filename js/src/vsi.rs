@@ -129,8 +129,13 @@ fn get(v: &JsValue, key: &str) -> JsValue {
 }
 
 fn cancel_body(value: &JsValue) {
-    if let Ok(cancel) = get(value, "cancel").dyn_into::<js_sys::Function>() {
-        let _ = cancel.call0(value);
+    if let Ok(cancel) = get(value, "cancel").dyn_into::<js_sys::Function>()
+        && let Ok(result) = cancel.call0(value)
+        && let Ok(promise) = result.dyn_into::<js_sys::Promise>()
+    {
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = JsFuture::from(promise).await;
+        });
     }
 }
 
@@ -143,7 +148,7 @@ async fn listing_body(response: &JsValue, lister: &RemoteLister) -> Result<Vec<u
         get(&headers, "get").dyn_into::<js_sys::Function>().ok()?.call1(&headers, &name.into()).ok()?.as_string()
     };
     let body = get(response, "body");
-    if header("content-length").and_then(|s| s.parse::<usize>().ok()).is_some_and(|n| n > limit) {
+    if header("content-length").and_then(|s| s.trim().parse::<u64>().ok()).is_some_and(|n| n > limit as u64) {
         cancel_body(&body);
         return Err(JsError::new(size_error));
     }
@@ -233,12 +238,12 @@ pub async fn list_url(url: String, options: JsValue) -> Result<JsValue, JsError>
         let status = get(&resp, "status").as_f64().unwrap_or(0.0) as u16;
         if !(200..300).contains(&status) {
             cancel_body(&get(&resp, "body"));
-            lister.feed(status, &[]).map_err(|e| JsError::new(&format!("{}: {e}", next.split('?').next().unwrap_or_default())))?;
+            lister.feed(status, &[]).map_err(|e| JsError::new(&format!("{}: {e}", vsi::redact_diagnostic_location(&next))))?;
         }
         let data = listing_body(&resp, &lister).await?;
         requests += 1;
         bytes += data.len() as u64;
-        lister.feed(status, &data).map_err(|e| JsError::new(&format!("{}: {e}", next.split('?').next().unwrap_or_default())))?;
+        lister.feed(status, &data).map_err(|e| JsError::new(&format!("{}: {e}", vsi::redact_diagnostic_location(&next))))?;
     }
     let out = js_sys::Object::new();
     js_sys::Reflect::set(&out, &"entries".into(), &entries_js(&lister.finish())?).map_err(js_error)?;

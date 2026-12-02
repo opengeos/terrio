@@ -549,6 +549,15 @@ fn read_geo_tags_impl<const ENGINE: bool, R: Read + Seek>(
                 Some("offset") => band.offset = item.text.trim().parse().ok(),
                 Some("unittype") => band.unit = Some(crate::drivers::gtiff_write::xml_unescape(&item.text)),
                 Some("description") => band.description = Some(crate::drivers::gtiff_write::xml_unescape(&item.text)),
+                Some("rat") => {
+                    if let Some(el) = item.child("GDALRasterAttributeTable") {
+                        match crate::rat::parse_rat_xml(el) {
+                            Ok(Some(rat)) => band.rat = Some(rat),
+                            Ok(None) => {}
+                            Err(err) => crate::warnings::warn(err.to_string()),
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -744,10 +753,29 @@ impl GeoTags {
         };
         self.nodata = self.nodata.or(pam.dataset_nodata);
         self.band_nodata = pam.band_nodata;
-        // The sidecar's color interpretations override the file's, as GDAL reads them.
+        // The sidecar's color table, color interpretations, categories and RAT override the file's,
+        // as GDAL reads them.
+        for (band, table) in pam.band_color_table {
+            if band == 1 {
+                self.color_table = table;
+                if let Some(properties) = self.band_properties.first_mut() {
+                    properties.color_interp = Some("Palette".into());
+                }
+            }
+        }
         for (band, color) in pam.band_color_interp {
             if let Some(properties) = band.checked_sub(1).and_then(|i| self.band_properties.get_mut(i)) {
                 properties.color_interp = Some(color);
+            }
+        }
+        for (band, categories) in pam.band_categories {
+            if let Some(properties) = band.checked_sub(1).and_then(|i| self.band_properties.get_mut(i)) {
+                properties.categories = categories;
+            }
+        }
+        for (band, rat) in pam.band_rat {
+            if let Some(properties) = band.checked_sub(1).and_then(|i| self.band_properties.get_mut(i)) {
+                properties.rat = Some(rat);
             }
         }
         if let Some(crs) = pam.crs {
@@ -1423,6 +1451,51 @@ pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
     Ok(())
 }
 
+/// Resolves `(want, minimum, worker_limit)` for [`decode_in_threads`], or `None` to decode
+/// serially. Early returns for a single chunk, a limit of 1, or a CPU-pool codec happen before
+/// `start_pool` so they do not start the pool; once `start_pool` runs, `read_explicit` is checked
+/// again so a concurrent `set_max_threads` that won the pool-startup race is respected.
+#[cfg(not(target_family = "wasm"))]
+fn resolve_decode_budget(
+    chunks: usize,
+    codec_uses_cpu_pool: bool,
+    scoped: Option<usize>,
+    mut read_explicit: impl FnMut() -> Option<usize>,
+    start_pool: impl FnOnce() -> usize,
+) -> Option<(usize, usize, usize)> {
+    if chunks < 2 {
+        return None;
+    }
+    let mut explicit = read_explicit();
+    if let Some(cap) = explicit.into_iter().chain(scoped).min()
+        && (cap <= 1 || codec_uses_cpu_pool)
+    {
+        return None;
+    }
+    let pool_threads = if explicit.is_none() {
+        let threads = start_pool();
+        explicit = read_explicit();
+        Some(threads)
+    } else {
+        None
+    };
+    match explicit.into_iter().chain(scoped).min() {
+        None => {
+            let threads = pool_threads.expect("pool started when no thread limit is active");
+            Some((threads, 2, decode_worker_limit(threads)))
+        }
+        Some(cap) => {
+            if cap <= 1 || codec_uses_cpu_pool {
+                return None;
+            }
+            let worker_limit = explicit
+                .map_or_else(|| decode_worker_limit(pool_threads.expect("pool started when no explicit limit is active")), |g| g - 1);
+            let want = (cap - 1).min(worker_limit);
+            (want > 0).then_some((want, 1, worker_limit))
+        }
+    }
+}
+
 /// Decodes chunks on several threads, each with its own decoder over the file, handing them to
 /// `place` on the calling thread: as many threads as the chunks, up to [`crate::par::threads`],
 /// within those left free in the budget that all reads share ([`DECODE_WORKERS`]). An explicit
@@ -1442,23 +1515,27 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     place: &mut impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<usize> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let threads = crate::par::threads();
-    let Some(_running) = crate::par::count_scoped_workers() else { return Ok(0) };
-    let (want, minimum, worker_limit) = match crate::par::explicit_thread_limit() {
-        Some(cap) => {
-            if cap == 1 || chunks.len() < 2 || codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool) {
-                return Ok(0);
-            }
-            // Placement overlaps decoding. Count the caller and keep the scoped workers inside
-            // the fork gate so no child inherits a reservation without its decoder threads.
-            (cap - 1, 1, cap - 1)
-        }
-        None => (threads, 2, decode_worker_limit(threads)),
+    let Some((want, minimum, worker_limit)) = resolve_decode_budget(
+        chunks.len(),
+        codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool),
+        crate::par::scoped_thread_limit(),
+        crate::par::explicit_thread_limit,
+        crate::par::pool_threads,
+    ) else {
+        return Ok(0);
     };
+    // Skip fork-gate traffic when the shared budget is already full (for example, concurrent
+    // multi-threaded reads): no workers are spawned on this fast fallback path.
+    if DECODE_WORKERS.load(Ordering::Relaxed) + minimum > worker_limit {
+        return Ok(0);
+    }
+    // Placement overlaps decoding. Count the caller and keep the scoped workers inside
+    // the fork gate so no child inherits a reservation without its decoder threads.
+    let Some(_running) = crate::par::count_scoped_workers() else { return Ok(0) };
     // A read that cannot reserve workers stays serial for its entire window. Waiting for space
     // would increase latency for a small read concurrent with a larger one.
     let Some(reserved) = DecodeWorkers::reserve_from(&DECODE_WORKERS, chunks.len().min(want), worker_limit, minimum) else { return Ok(0) };
-    let workers = reserved.0;
+    let workers = reserved.count;
     // The next chunk to decode, and whether to stop.
     let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
     // The workers' range requests (over HTTP, a block evicted since the prefetch) stop with the
@@ -1542,15 +1619,28 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
 #[cfg(not(target_family = "wasm"))]
 static DECODE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Worker threads reserved for one read, given back when dropped.
+/// Clears [`DECODE_WORKERS`] in a child after `fork()` (async-signal-safe atomic store).
+/// Surviving [`DecodeWorkers`] guards from the parent carry the previous fork generation and
+/// skip their decrement when dropped in the child.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn reset_decode_workers_after_fork() {
+    DECODE_WORKERS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Worker threads reserved for one read, given back when dropped in the same process generation.
 #[cfg(not(target_family = "wasm"))]
-struct DecodeWorkers<'a>(usize, &'a std::sync::atomic::AtomicUsize);
+struct DecodeWorkers<'a> {
+    count: usize,
+    total: &'a std::sync::atomic::AtomicUsize,
+    forks: u64,
+}
 
 #[cfg(not(target_family = "wasm"))]
 impl<'a> DecodeWorkers<'a> {
     /// Up to `want` workers within the total, or None if that leaves less than `minimum`.
     fn reserve_from(total: &'a std::sync::atomic::AtomicUsize, want: usize, limit: usize, minimum: usize) -> Option<Self> {
         use std::sync::atomic::Ordering;
+        let forks = crate::par::fork_generation();
         let mut running = total.load(Ordering::Relaxed);
         loop {
             let n = want.min(limit.saturating_sub(running));
@@ -1558,7 +1648,7 @@ impl<'a> DecodeWorkers<'a> {
                 return None;
             }
             match total.compare_exchange_weak(running, running + n, Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(_) => return Some(Self(n, total)),
+                Ok(_) => return Some(Self { count: n, total, forks }),
                 Err(now) => running = now,
             }
         }
@@ -1579,25 +1669,38 @@ pub(crate) fn decode_worker_limit(threads: usize) -> usize {
 /// read can start (reads starting at once may take them first).
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn decode_workers_free() -> usize {
-    let threads = crate::par::threads();
+    let scoped = crate::par::scoped_thread_limit();
+    if scoped == Some(1) {
+        return 0;
+    }
+    let threads = crate::par::pool_threads();
     let limit = crate::par::explicit_thread_limit().map_or_else(|| decode_worker_limit(threads), |cap| cap - 1);
-    limit.saturating_sub(DECODE_WORKERS.load(std::sync::atomic::Ordering::Relaxed))
+    let free = limit.saturating_sub(DECODE_WORKERS.load(std::sync::atomic::Ordering::Relaxed));
+    match scoped {
+        Some(cap) => free.min(cap.saturating_sub(1)),
+        None => free,
+    }
 }
 
-/// Reserve copy threads from the same explicit budget as decoding. The calling thread keeps
-/// one slot; a read without an explicit cap retains the usual separate copy workers.
+/// Reserve copy threads from the same explicit or scoped budget as decoding. The calling thread
+/// keeps one slot; a read without an explicit or scoped cap retains the usual separate copy workers.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn reserve_copy_workers(groups: usize) -> Option<impl Drop> {
-    match crate::par::explicit_thread_limit() {
-        Some(cap) => DecodeWorkers::reserve_from(&DECODE_WORKERS, groups, cap - 1, groups),
-        None => Some(DecodeWorkers(0, &DECODE_WORKERS)),
+    match (crate::par::explicit_thread_limit(), crate::par::scoped_thread_limit()) {
+        (Some(cap), _) => DecodeWorkers::reserve_from(&DECODE_WORKERS, groups, cap - 1, groups),
+        (None, Some(_)) => DecodeWorkers::reserve_from(&DECODE_WORKERS, groups, decode_worker_limit(crate::par::pool_threads()), groups),
+        (None, None) => Some(DecodeWorkers { count: 0, total: &DECODE_WORKERS, forks: crate::par::fork_generation() }),
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl Drop for DecodeWorkers<'_> {
     fn drop(&mut self) {
-        self.1.fetch_sub(self.0, std::sync::atomic::Ordering::AcqRel);
+        // A guard inherited from the parent across `fork()` must not decrement or underflow
+        // the child's freshly reset counter.
+        if self.count > 0 && self.forks == crate::par::fork_generation() {
+            self.total.fetch_sub(self.count, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 }
 
@@ -2165,19 +2268,19 @@ mod tests {
         let total = AtomicUsize::new(0);
         assert!(DecodeWorkers::reserve_from(&total, 1, 4, 2).is_none());
         let first = DecodeWorkers::reserve_from(&total, 3, 4, 2).unwrap();
-        assert_eq!(first.0, 3);
+        assert_eq!(first.count, 3);
         assert_eq!(total.load(Ordering::Relaxed), 3);
         assert!(DecodeWorkers::reserve_from(&total, 2, 4, 2).is_none());
         assert_eq!(total.load(Ordering::Relaxed), 3);
         drop(first);
         assert_eq!(total.load(Ordering::Relaxed), 0);
         let all = DecodeWorkers::reserve_from(&total, 8, 4, 2).unwrap();
-        assert_eq!(all.0, 4);
+        assert_eq!(all.count, 4);
         assert!(DecodeWorkers::reserve_from(&total, 2, 4, 2).is_none());
         drop(all);
         assert_eq!(total.load(Ordering::Relaxed), 0);
         let again = DecodeWorkers::reserve_from(&total, 2, 4, 2).unwrap();
-        assert_eq!(again.0, 2);
+        assert_eq!(again.count, 2);
         drop(again);
         assert_eq!(total.load(Ordering::Relaxed), 0);
     }
@@ -3030,6 +3133,68 @@ mod tests {
         crate::par::alone(30, || check_full_band_under_thread_limit(2));
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn scoped_thread_limit_bounds_geotiff_reads_without_capping_process_pool() {
+        crate::par::alone(30, || {
+            use std::sync::atomic::Ordering::Relaxed;
+            use wbraster::raster::RasterData;
+
+            let dir = tempfile::tempdir().unwrap();
+            // A single-chunk read under a scoped limit above 1 must not start the process pool,
+            // so `set_max_threads` still succeeds afterwards.
+            let single_path = dir.path().join("single_strip.tif");
+            let single_data: Vec<u8> = (0..16 * 16).map(|i| i as u8).collect();
+            let mut single_enc = tiff::encoder::TiffEncoder::new(std::fs::File::create(&single_path).unwrap()).unwrap();
+            let mut single_img = single_enc.new_image::<tiff::encoder::colortype::Gray8>(16, 16).unwrap();
+            single_img.rows_per_strip(16).unwrap();
+            single_img.write_data(&single_data).unwrap();
+            crate::with_thread_limit(2, || {
+                let raster = crate::open_raster(single_path.to_str().unwrap()).unwrap();
+                assert!(matches!(raster.raster.data, RasterData::U8(samples) if samples == single_data));
+            });
+
+            crate::set_max_threads(4).unwrap();
+            let path = dir.path().join("scoped_strips.tif");
+            let (cols, rows) = (256u32, 128u32);
+            let expected: Vec<u8> = (0..cols * rows).map(|i| (i % 251) as u8).collect();
+            let mut encoder = tiff::encoder::TiffEncoder::new(std::fs::File::create(&path).unwrap()).unwrap();
+            let mut image = encoder.new_image::<tiff::encoder::colortype::Gray8>(cols, rows).unwrap();
+            image.rows_per_strip(8).unwrap();
+            image.write_data(&expected).unwrap();
+            let path = path.to_str().unwrap();
+
+            // Scoped limit 1: zero decode workers spawned.
+            PEAK_WORKERS.store(0, Relaxed);
+            crate::with_thread_limit(1, || {
+                let raster = crate::open_raster(path).unwrap();
+                assert!(matches!(raster.raster.data, RasterData::U8(samples) if samples == expected));
+                let mut reader = crate::open_raster_lazy(path).unwrap();
+                let win = reader.read_window(crate::Window::full(cols as usize, rows as usize), &Default::default()).unwrap();
+                assert!(matches!(win.raster.data, RasterData::U8(samples) if samples == expected));
+            });
+            assert_eq!(PEAK_WORKERS.load(Relaxed), 0);
+            assert_eq!(LIVE_WORKERS.load(Relaxed), 0);
+
+            // Scoped limit 2: at most 1 decode worker (+ calling thread = 2).
+            PEAK_WORKERS.store(0, Relaxed);
+            crate::with_thread_limit(2, || {
+                let raster = crate::open_raster(path).unwrap();
+                assert!(matches!(raster.raster.data, RasterData::U8(samples) if samples == expected));
+                let mut reader = crate::open_raster_lazy(path).unwrap();
+                let win = reader.read_window(crate::Window::full(cols as usize, rows as usize), &Default::default()).unwrap();
+                assert!(matches!(win.raster.data, RasterData::U8(samples) if samples == expected));
+            });
+            assert_eq!(PEAK_WORKERS.load(Relaxed), 1);
+            assert_eq!(LIVE_WORKERS.load(Relaxed), 0);
+
+            // Outside the scope, the process-wide pool of 4 threads (3 workers) is intact.
+            assert_eq!(crate::par::threads(), 4);
+            assert_eq!(decode_workers_free(), 3);
+            true
+        });
+    }
+
     /// Decode workers open their decoders under the options the calling thread set for itself
     /// (a credentialed STAC asset's consent read over HTTP among them), as `par::map_waiting`'s
     /// threads do. Workers are reserved from a budget shared with tests running alongside, so
@@ -3201,5 +3366,154 @@ mod tests {
         assert_eq!(spares.bytes(), 1);
         assert_eq!(take_tagged(&spares, 2, 0), Some((20, 0)));
         assert_eq!(spares.bytes(), 0);
+    }
+
+    /// A child forked while decode workers are reserved sees a reset budget and does not underflow
+    /// `DECODE_WORKERS` when an inherited reservation guard drops. Runs in a process of its own
+    /// (`par::alone`) so the fork handler never cancels unrelated tests' active `map_waiting` batches.
+    #[test]
+    #[cfg(unix)]
+    fn decode_workers_budget_resets_across_fork_without_underflow() {
+        use std::sync::atomic::Ordering;
+        crate::par::alone(60, || {
+            // Register atfork handlers before reserving.
+            crate::par::fork_safe();
+            let exit = crate::par::in_child(30, || {
+                let limit = decode_worker_limit(crate::par::threads()).max(2);
+                let parent_guard = DecodeWorkers::reserve_from(&DECODE_WORKERS, limit, limit, 1).expect("reserve full budget");
+                let before = DECODE_WORKERS.load(Ordering::SeqCst);
+                let child_exit = crate::par::in_child(30, move || {
+                    // `child()` cleared the parent's count; the child gets the full budget.
+                    if DECODE_WORKERS.load(Ordering::SeqCst) != 0 {
+                        return false;
+                    }
+                    let child_guard = DecodeWorkers::reserve_from(&DECODE_WORKERS, limit, limit, 1);
+                    let reserved = child_guard.is_some();
+                    // Dropping the inherited parent guard must not touch the child's counter.
+                    drop(parent_guard);
+                    let still_reserved = DECODE_WORKERS.load(Ordering::SeqCst) == limit;
+                    drop(child_guard);
+                    let clean = DECODE_WORKERS.load(Ordering::SeqCst) == 0;
+                    reserved && still_reserved && clean
+                });
+                before == limit && child_exit == Some(0) && DECODE_WORKERS.load(Ordering::SeqCst) == 0
+            });
+            exit == Some(0)
+        });
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn decode_budget_rereads_explicit_limit_after_pool_startup_and_skips_startup_on_serial_paths() {
+        use std::cell::Cell;
+
+        // Single-chunk reads and scoped limit 1 return before starting the pool.
+        let started = Cell::new(false);
+        assert_eq!(
+            resolve_decode_budget(
+                1,
+                false,
+                None,
+                || None,
+                || {
+                    started.set(true);
+                    4
+                }
+            ),
+            None
+        );
+        assert!(!started.get());
+
+        assert_eq!(
+            resolve_decode_budget(
+                4,
+                false,
+                Some(1),
+                || None,
+                || {
+                    started.set(true);
+                    4
+                }
+            ),
+            None
+        );
+        assert!(!started.get());
+
+        assert_eq!(
+            resolve_decode_budget(
+                4,
+                true,
+                Some(4),
+                || None,
+                || {
+                    started.set(true);
+                    4
+                }
+            ),
+            None
+        );
+        assert!(!started.get());
+
+        // Concurrent set_max_threads(2) between initial check and pool startup applies the capped rules.
+        let explicit = Cell::new(None);
+        let budget = resolve_decode_budget(
+            4,
+            false,
+            None,
+            || explicit.get(),
+            || {
+                explicit.set(Some(2));
+                2
+            },
+        );
+        assert_eq!(budget, Some((1, 1, 1)));
+
+        // Concurrent set_max_threads(1) or CPU-pool codec with concurrent cap falls back to serial.
+        let explicit = Cell::new(None);
+        assert_eq!(
+            resolve_decode_budget(
+                4,
+                false,
+                None,
+                || explicit.get(),
+                || {
+                    explicit.set(Some(1));
+                    1
+                }
+            ),
+            None
+        );
+        let explicit = Cell::new(None);
+        assert_eq!(
+            resolve_decode_budget(
+                4,
+                true,
+                None,
+                || explicit.get(),
+                || {
+                    explicit.set(Some(2));
+                    2
+                }
+            ),
+            None
+        );
+
+        // Concurrent set_max_threads(2) with a larger scoped cap takes the stricter explicit cap.
+        let explicit = Cell::new(None);
+        let budget = resolve_decode_budget(
+            4,
+            false,
+            Some(4),
+            || explicit.get(),
+            || {
+                explicit.set(Some(2));
+                2
+            },
+        );
+        assert_eq!(budget, Some((1, 1, 1)));
+
+        // Uncapped path uses pool_threads() and decode_worker_limit().
+        let budget = resolve_decode_budget(4, false, None, || None, || 4);
+        assert_eq!(budget, Some((4, 2, decode_worker_limit(4))));
     }
 }

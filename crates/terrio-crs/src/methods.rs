@@ -158,8 +158,8 @@ pub(crate) struct Conversion {
     pub name: Option<String>,
     /// Its EPSG code, when it has one (a UTM zone's).
     pub conversion_code: Option<u32>,
-    /// Its method's name, and EPSG code (none for a method PROJ has without one, Miller
-    /// Cylindrical).
+    /// Its method's name, and EPSG code (none for a method PROJ has without one, such as Miller
+    /// Cylindrical or Robinson).
     pub method: &'static str,
     pub method_code: Option<u32>,
     /// Its parameters' values, in degrees, metres and unity, in the order PROJ writes them.
@@ -184,7 +184,7 @@ pub(crate) fn pseudo_mercator(p: &Params) -> bool {
         && !p.has("R")
         && on_sphere(p)
         && p.f64("a") == Some(6378137.0)
-        && p.angle("lat_ts").map(f64::to_degrees).unwrap_or(0.0) == 0.0
+        && p.degrees("lat_ts").unwrap_or(0.0) == 0.0
         && k0 == 1.0
 }
 
@@ -197,7 +197,7 @@ pub(crate) fn pseudo_mercator(p: &Params) -> bool {
 /// itself (`projjson_write::refuse_unwritten`, by [`Conversion::written`]).
 pub(crate) fn conversion_from_proj(p: &Params) -> Result<Conversion, String> {
     let proj = p.str("proj").unwrap_or("");
-    let deg = |k: &str| p.angle(k).map(f64::to_degrees);
+    let deg = |k: &str| p.degrees(k);
     let num = |k: &str| p.f64(k);
     let k0 = num("k_0").or_else(|| num("k")).unwrap_or(1.0);
     let (lat0, lon0) = (deg("lat_0").unwrap_or(0.0), deg("lon_0").unwrap_or(0.0));
@@ -415,8 +415,9 @@ pub(crate) fn conversion_from_proj(p: &Params) -> Result<Conversion, String> {
             let (method, code) = if sphere { ("Equidistant Cylindrical (Spherical)", 1029) } else { ("Equidistant Cylindrical", 1028) };
             (method, code, values, &["lat_0", "lat_ts", "lon_0", "x_0", "y_0"])
         }
-        // A method PROJ has without an EPSG code (0 here).
+        // Methods PROJ has without an EPSG code (0 here).
         "mill" => ("Miller Cylindrical", 0, vec![(LON_NAT, lon0), (FE, x0), (FN, y0)], &["lon_0", "x_0", "y_0"]),
+        "robin" => ("Robinson", 0, vec![(LON_NAT, lon0), (FE, x0), (FN, y0)], &["lon_0", "x_0", "y_0"]),
         // On a sphere, PROJ 9.9.0 ignores `+hyperbolic` and writes Cassini-Soldner.
         "cass" if p.has("hyperbolic") => {
             let (name, code) = if sphere { ("Cassini-Soldner", 9806) } else { ("Hyperbolic Cassini-Soldner", 9833) };
@@ -540,9 +541,14 @@ mod tests {
         // Its false easting and northing negated, as terrio reads `+axis=wsu` (W = FE - x).
         let south = conversion_from_proj(&Params::parse("+proj=tmerc +axis=wsu +lon_0=25 +x_0=1000 +y_0=2000 +ellps=WGS84")).unwrap();
         assert!(south.values.contains(&(FE, -1000.0)) && south.values.contains(&(FN, -2000.0)), "{:?}", south.values);
-        // Miller Cylindrical, which PROJ writes without an EPSG code.
+        // Miller Cylindrical and Robinson, which PROJ writes without an EPSG code.
         let mill = conversion_from_proj(&Params::parse("+proj=mill +lon_0=10 +R=6371000")).unwrap();
         assert_eq!((mill.method, mill.method_code, mill.values), ("Miller Cylindrical", None, vec![(LON_NAT, 10.0), (FE, 0.0), (FN, 0.0)]));
+        let robin = conversion_from_proj(&Params::parse("+proj=robin +lon_0=15 +x_0=500000 +y_0=-100000 +ellps=WGS84")).unwrap();
+        assert_eq!(
+            (robin.method, robin.method_code, robin.values),
+            ("Robinson", None, vec![(LON_NAT, 15.0), (FE, 500_000.0), (FN, -100_000.0)])
+        );
         // An oblique Mercator without `lonc` is centred on the prime meridian, whatever `lon_0`.
         let omerc = conversion_from_proj(&Params::parse("+proj=omerc +lat_0=4 +lon_0=115 +alpha=53 +k=0.99984 +ellps=GRS80")).unwrap();
         assert!(omerc.values.contains(&(LON_CENTRE, 0.0)), "{:?}", omerc.values);

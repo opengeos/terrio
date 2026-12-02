@@ -98,7 +98,13 @@ fn crs_from_ref(name: &str, path: &Path) -> Option<CrsInfo> {
 
 /// Writes an Idrisi raster: `.rst` and `.rdc`. Byte, Int16 and Float32 are stored as they are;
 /// other types become Int16 (Int8) or Float32.
-pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path) -> Result<()> {
+pub(crate) fn write(
+    r: &Raster,
+    nodata: Option<f64>,
+    path: &Path,
+    band_metadata: &[crate::BandMetadata],
+    color_table: &[[u8; 4]],
+) -> Result<()> {
     let (to, name) = match (r.data_type, r.bands) {
         (DataType::U8, 1) => (DataType::U8, "byte"),
         (DataType::U8, 3) => (DataType::U8, "RGB24"),
@@ -153,9 +159,7 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path) -> Result<()> 
     }
     h.push_str("legend cats : 0\nlineage     : \ncomment     : \n");
     common::write_replacing(path.with_extension("rdc"), h)?;
-    if pam {
-        common::write_pam(&data, &r.crs)?;
-    }
+    common::write_pam_with_bands(&data, pam.then_some(&r.crs), None, r.bands, band_metadata, color_table)?;
     Ok(())
 }
 
@@ -199,5 +203,38 @@ mod tests {
             let want: Vec<u8> = bands.iter().flat_map(|b| [5u8, 6, 7, 9, 10, 11].map(|i| [10, 100, 200][b - 1] + i)).collect();
             assert_eq!(got, want, "{bands:?}");
         }
+    }
+
+    #[test]
+    fn overwriting_rst_and_ers_without_pam_removes_stale_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let raster = super::common::make_raster(
+            2,
+            2,
+            1,
+            RasterData::U8(vec![0, 1, 2, 3]),
+            [0.0, 1.0, 0.0, 2.0, 0.0, -1.0],
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        let stale_pam =
+            "<PAMDataset><PAMRasterBand band=\"1\"><CategoryNames><Category>stale</Category></CategoryNames></PAMRasterBand></PAMDataset>";
+
+        // RST overwrite without CRS or band metadata removes any pre-existing .rst.aux.xml.
+        let rst = dir.path().join("plain.rst");
+        let rst_aux = dir.path().join("plain.rst.aux.xml");
+        std::fs::write(&rst_aux, stale_pam).unwrap();
+        super::write(&raster, None, &rst, &[], &[]).unwrap();
+        assert!(!rst_aux.exists());
+        assert!(crate::open_raster(rst.to_str().unwrap()).unwrap().band_categories(1).is_empty());
+
+        // ERS overwrite without CRS or band metadata removes any pre-existing .ers.aux.xml.
+        let ers = dir.path().join("plain.ers");
+        let ers_aux = dir.path().join("plain.ers.aux.xml");
+        std::fs::write(&ers_aux, stale_pam).unwrap();
+        crate::drivers::ers::write(&raster, None, &ers, &[], &[]).unwrap();
+        assert!(!ers_aux.exists());
+        assert!(crate::open_raster(ers.to_str().unwrap()).unwrap().band_categories(1).is_empty());
     }
 }

@@ -196,10 +196,44 @@ def compare_convert(data: Path, work: Path, terrio: Path) -> list[str]:
     counties = data / "UScounties.gpkg"
     cables = data / "cables.geojson"
     tn = data / "TN_Counties.geojson"
+    # Synthetic GPKG with a binary column for OGRSQL IN / NOT IN NULL and incomparable-type parity.
+    blob_src = work / "where_in_blob.gpkg"
+    blob_src.unlink(missing_ok=True)
+    blob_ds = ogr.GetDriverByName("GPKG").CreateDataSource(str(blob_src))
+    blob_lyr = blob_ds.CreateLayer("items", geom_type=ogr.wkbNone)
+    blob_lyr.CreateField(ogr.FieldDefn("pop", ogr.OFTInteger))
+    blob_lyr.CreateField(ogr.FieldDefn("raw", ogr.OFTBinary))
+    for pop_val, hex_val in ((1, "DEADBEEF"), (2, "01020304")):
+        feat = ogr.Feature(blob_lyr.GetLayerDefn())
+        feat.SetField("pop", pop_val)
+        feat.SetFieldBinaryFromHexString("raw", hex_val)
+        blob_lyr.CreateFeature(feat)
+    blob_ds = None
     cases = [
         ("where numeric", countries, ["-where", "POP_EST > 50000000"]),
         ("where AND/OR/NOT", countries, ["-where", "NOT (CONTINENT = 'Africa' OR CONTINENT = 'Asia') AND POP_EST >= 1e7"]),
         ("where IN", countries, ["-where", "continent IN ('Europe', 'Oceania')"]),
+        ("where IN NULL", countries, ["-where", "CONTINENT IN ('Europe', NULL)"]),
+        ("where NOT IN NULL", countries, ["-where", "CONTINENT NOT IN ('Europe', NULL)"]),
+        ("where NOT (IN NULL)", countries, ["-where", "NOT (CONTINENT IN ('Europe', NULL))"]),
+        (
+            "where blob IN text",
+            blob_src,
+            ["-dialect", "OGRSQL", "-sql", "SELECT * FROM items WHERE raw IN ('a', 'b')"],
+            ["--where", "raw IN ('a', 'b')"],
+        ),
+        (
+            "where blob NOT IN text",
+            blob_src,
+            ["-dialect", "OGRSQL", "-sql", "SELECT * FROM items WHERE raw NOT IN ('a', 'b')"],
+            ["--where", "raw NOT IN ('a', 'b')"],
+        ),
+        (
+            "where blob NOT IN NULL",
+            blob_src,
+            ["-dialect", "OGRSQL", "-sql", "SELECT * FROM items WHERE raw NOT IN ('a', NULL)"],
+            ["--where", "raw NOT IN ('a', NULL)"],
+        ),
         ("where LIKE", countries, ["-where", "ADMIN LIKE '%Republic%' OR ADMIN LIKE '%republic%'"]),
         ("where ILIKE", countries, ["-where", "ADMIN ILIKE '%REPUBLIC%'"]),
         ("where LIKE _", places, ["-where", "name LIKE 'S_n %'"]),
@@ -227,22 +261,25 @@ def compare_convert(data: Path, work: Path, terrio: Path) -> list[str]:
         ("sql", countries, ["-sql", "SELECT ADMIN, POP_EST AS pop FROM ne_110m_admin_0_countries WHERE CONTINENT = 'Asia' ORDER BY POP_EST DESC"]),
     ]
     lines = []
-    for label, src, gdal_args in cases:
+    for label, src, gdal_args, *terrio_override in cases:
         # GeoPackage outputs: terrio's GeoJSON writer always writes WGS 84 coordinates.
         g_out, t_out = work / "g.gpkg", work / "t.gpkg"
         for p in (g_out, t_out):
             p.unlink(missing_ok=True)
-        terrio_args = []
-        i = 0
-        while i < len(gdal_args):
-            a = gdal_args[i]
-            if a == "-explodecollections":
-                terrio_args.append("--explodecollections")
-                i += 1
-                continue
-            n = 4 if a == "-spat" else 1
-            terrio_args += ["--" + a.lstrip("-").replace("_", "-")] + gdal_args[i + 1 : i + 1 + n]
-            i += 1 + n
+        if terrio_override:
+            terrio_args = list(terrio_override[0])
+        else:
+            terrio_args = []
+            i = 0
+            while i < len(gdal_args):
+                a = gdal_args[i]
+                if a == "-explodecollections":
+                    terrio_args.append("--explodecollections")
+                    i += 1
+                    continue
+                n = 4 if a == "-spat" else 1
+                terrio_args += ["--" + a.lstrip("-").replace("_", "-")] + gdal_args[i + 1 : i + 1 + n]
+                i += 1 + n
         try:
             run(["ogr2ogr", "-f", "GPKG", g_out, src, *gdal_args])
             run([terrio, "convert", src, t_out, *terrio_args])

@@ -87,6 +87,8 @@ struct View {
     /// Its own lock, so that a tile being drawn does not hold up the session's other requests.
     /// Tiles are still drawn one at a time: the reader is not shared between threads.
     renderer: Arc<Mutex<Renderer>>,
+    /// Per-view thread limit requested via `--threads` when opening the map, if any.
+    threads: Option<usize>,
 }
 
 /// Arguments of `terrio view`.
@@ -127,7 +129,7 @@ pub fn view(args: ViewArgs) -> terrio::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", args.port))?;
     let mut session = session(Vec::new(), listener.local_addr()?.port())?;
     session.map_only = true;
-    *lock(&session.view) = Some(View { name: args.input, generation: 1, renderer: Arc::new(Mutex::new(renderer)) });
+    *lock(&session.view) = Some(View { name: args.input, generation: 1, renderer: Arc::new(Mutex::new(renderer)), threads: None });
     let url = format!("http://127.0.0.1:{}/map#token={}", session.port, session.token);
     let mut out = std::io::stdout();
     let _ = writeln!(out, "terrio view: {url}\nPress Ctrl-C to stop.");
@@ -176,6 +178,24 @@ fn random_hex() -> std::io::Result<String> {
     Ok(secret.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Spawns a connection worker with the CLI stack size, propagating any active scoped thread limit
+/// from the calling thread without changing the uncapped path.
+fn spawn_connection<F>(closed: Closed, f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let inherited = terrio::__private::scoped_thread_limit();
+    // The stack of `run_as`: checking a command's name builds the command catalog. A thread
+    // that cannot start drops its connection, and the server carries on.
+    let _ = std::thread::Builder::new().stack_size(crate::STACK_SIZE).spawn(move || {
+        let _closed = closed;
+        match inherited {
+            Some(limit) => terrio::with_thread_limit(limit, f),
+            None => f(),
+        }
+    });
+}
+
 /// Answers connections, each on a thread of its own, since a run lasts as long as its command.
 fn accept(listener: &TcpListener, session: &Arc<Session>) {
     let open = Arc::new(AtomicUsize::new(0));
@@ -191,12 +211,7 @@ fn accept(listener: &TcpListener, session: &Arc<Session>) {
         open.fetch_add(1, Ordering::Relaxed);
         let closed = Closed(open.clone());
         let session = session.clone();
-        // The stack of `run_as`: checking a command's name builds the command catalog. A thread
-        // that cannot start drops its connection, and the server carries on.
-        let _ = std::thread::Builder::new().stack_size(crate::STACK_SIZE).spawn(move || {
-            let _closed = closed;
-            connection(stream, &session);
-        });
+        spawn_connection(closed, move || connection(stream, &session));
     }
 }
 
@@ -518,22 +533,30 @@ fn draw_tiles(renderer: &mut Renderer, spec: &str, out: &mut impl Write) -> terr
 
 /// Opens the dataset named by a `preview` command line (`{"args": […]}`) for the map, replacing any.
 fn open_view(body: &[u8], session: &Session) -> Result<(), Reply> {
-    use clap::{Args as _, FromArgMatches as _};
+    use clap::FromArgMatches as _;
     let bad = |message: String| failure(400, &message);
     let params: Value = serde_json::from_slice(body).map_err(|e| bad(e.to_string()))?;
     let args: Vec<String> = params
         .get("args")
         .and_then(|a| serde_json::from_value(a.clone()).ok())
         .ok_or_else(|| bad("args must be an array of strings".into()))?;
-    let matches = crate::cmd::preview::Args::augment_args(clap::Command::new("preview"))
-        .no_binary_name(true)
-        .try_get_matches_from(&args)
-        .map_err(|e| bad(e.to_string()))?;
+    let matches = crate::usage::preview_command().try_get_matches_from(&args).map_err(|e| bad(e.to_string()))?;
+    if matches.get_flag("json_usage") {
+        return Err(bad("JSON usage is not available for this command".into()));
+    }
+    let threads = matches.get_one::<usize>("threads").copied();
+    if threads == Some(0) {
+        return Err(bad("--threads must be at least 1".into()));
+    }
     let parsed = crate::cmd::preview::Args::from_arg_matches(&matches).map_err(|e| bad(e.to_string()))?;
-    let renderer = crate::cmd::preview::renderer(&parsed.input, &parsed.style).map_err(|e| render_failure(&e))?;
+    let renderer = match threads {
+        Some(limit) => terrio::with_thread_limit(limit, || crate::cmd::preview::renderer(&parsed.input, &parsed.style)),
+        None => crate::cmd::preview::renderer(&parsed.input, &parsed.style),
+    }
+    .map_err(|e| render_failure(&e))?;
     let mut view = lock(&session.view);
     let generation = view.as_ref().map_or(1, |v| v.generation + 1);
-    *view = Some(View { name: parsed.input, generation, renderer: Arc::new(Mutex::new(renderer)) });
+    *view = Some(View { name: parsed.input, generation, renderer: Arc::new(Mutex::new(renderer)), threads });
     Ok(())
 }
 
@@ -554,13 +577,17 @@ fn tile(query: &str, session: &Session) -> Result<Vec<u8>, Reply> {
         return Err(failure(400, "the tile is too large"));
     }
     let generation = number("g")?;
-    let renderer = match &*lock(&session.view) {
+    let (renderer, threads) = match &*lock(&session.view) {
         None => return Err(failure(404, "no dataset is open")),
         Some(view) if view.generation != generation => return Err(failure(409, "another dataset has been opened: reload this page")),
-        Some(view) => view.renderer.clone(),
+        Some(view) => (view.renderer.clone(), view.threads),
     };
-    let image = lock(&renderer).region(window, tw, th);
-    image.and_then(|image| image.to_png()).map_err(|e| render_failure(&e))
+    let draw = || lock(&renderer).region(window, tw, th).and_then(|image| image.to_png());
+    let png = match threads {
+        Some(limit) => terrio::with_thread_limit(limit, draw),
+        None => draw(),
+    };
+    png.map_err(|e| render_failure(&e))
 }
 
 /// A request asked for wrongly, or a raster that needs overviews to be drawn, is the page's
@@ -947,6 +974,45 @@ mod tests {
         }
         let refused = json!({"args": [path.to_str().unwrap(), "-c", "nope"]}).to_string();
         assert_eq!(route(&request(&s, "POST", "/api/view", &refused), &s).0, 400);
+
+        let with_threads = json!({"args": ["--threads=2", path.to_str().unwrap()]}).to_string();
+        let opened = route(&request(&s, "POST", "/api/view", &with_threads), &s);
+        assert_eq!(opened.0, 200, "{}", opened.2);
+        assert_eq!(lock(&s.view).as_ref().and_then(|v| v.threads), Some(2));
+        let png = tile("g=2&x=0&y=0&w=2&h=2&tw=2&th=2", &s).unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+
+        let zero_threads = json!({"args": ["--threads=0", path.to_str().unwrap()]}).to_string();
+        assert_eq!(route(&request(&s, "POST", "/api/view", &zero_threads), &s).0, 400);
+    }
+
+    #[test]
+    fn connection_threads_propagate_scoped_thread_limit_when_active() {
+        let caller = std::thread::current().id();
+        let observe = || {
+            let open = Arc::new(AtomicUsize::new(1));
+            let (tx, rx) = std::sync::mpsc::channel();
+            spawn_connection(Closed(open.clone()), move || {
+                let _ = tx.send((std::thread::current().id(), terrio::__private::scoped_thread_limit()));
+            });
+            rx.recv_timeout(Duration::from_secs(5)).expect("connection thread ran")
+        };
+
+        let (worker, limit) = observe();
+        assert_ne!(worker, caller);
+        assert_eq!(limit, None);
+
+        terrio::with_thread_limit(1, || {
+            let (worker, limit) = observe();
+            assert_ne!(worker, caller);
+            assert_eq!(limit, Some(1));
+        });
+
+        terrio::with_thread_limit(2, || {
+            let (worker, limit) = observe();
+            assert_ne!(worker, caller);
+            assert_eq!(limit, Some(2));
+        });
     }
 
     #[test]

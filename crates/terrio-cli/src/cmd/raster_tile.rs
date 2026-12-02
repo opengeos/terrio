@@ -126,37 +126,30 @@ pub fn run(args: &Args) -> terrio::Result<()> {
 }
 
 fn read_mapml_template(path: &std::path::Path) -> terrio::Result<String> {
-    let file = std::fs::File::open(path)?;
-    let length = file.metadata()?.len();
-    bounded_template(file, length)
-}
-
-fn bounded_template(reader: impl std::io::Read, length: u64) -> terrio::Result<String> {
-    use std::io::Read;
-    let limit = terrio::ops::raster_publication::MAX_METADATA;
-    let too_large = || terrio::Error::InvalidArgument("MapML template exceeds its 16 MiB byte budget".into());
-    if length > limit as u64 {
-        return Err(too_large());
-    }
-    let mut text = String::new();
-    reader.take((limit + 1) as u64).read_to_string(&mut text)?;
-    if text.len() > limit {
-        return Err(too_large());
-    }
-    Ok(text)
+    let limit = terrio::ops::raster_publication::MAX_METADATA as u64;
+    super::read_regular_file_string(path, limit, "MapML template").map_err(|err| match err {
+        terrio::Error::InvalidArgument(msg) if msg.contains(": larger than ") => {
+            terrio::Error::InvalidArgument(format!("MapML template exceeds its {} MiB byte budget: {}", limit >> 20, path.display()))
+        }
+        other => other,
+    })
 }
 
 #[cfg(test)]
 mod template_tests {
     #[test]
     fn oversized_templates_are_rejected_before_reading() {
-        struct NoRead;
-        impl std::io::Read for NoRead {
-            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-                panic!("oversized template must not be read")
-            }
-        }
-        assert!(super::bounded_template(NoRead, (terrio::ops::raster_publication::MAX_METADATA + 1) as u64).is_err());
-        assert_eq!(super::bounded_template(&b"<mapml/>"[..], 8).unwrap(), "<mapml/>");
+        let dir = tempfile::tempdir().unwrap();
+        let huge = dir.path().join("huge.mapml");
+        std::fs::File::create(&huge).unwrap().set_len((terrio::ops::raster_publication::MAX_METADATA + 1) as u64).unwrap();
+        let err = super::read_mapml_template(&huge).unwrap_err();
+        assert!(err.to_string().contains("template exceeds"), "{err}");
+
+        let ok = dir.path().join("ok.mapml");
+        std::fs::write(&ok, "<mapml/>").unwrap();
+        assert_eq!(super::read_mapml_template(&ok).unwrap(), "<mapml/>");
+
+        let dir_err = super::read_mapml_template(dir.path()).unwrap_err();
+        assert!(dir_err.to_string().contains("not a regular file"), "{dir_err}");
     }
 }

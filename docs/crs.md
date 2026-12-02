@@ -216,10 +216,10 @@ than Terrio's raster/vector library:
 
 ```toml
 [dependencies]
-terrio-crs = "0.3.0"
+terrio-crs = "0.3.1"
 ```
 
-The [published crate](https://crates.io/crates/terrio-crs/0.3.0) works offline by
+The [published crate](https://crates.io/crates/terrio-crs/0.3.1) works offline by
 default. Enable `wbprojection-fallback` when Terrio's wider projection coverage
 is required; the feature matrix below describes the supported configurations.
 Since 0.2.4, Eckert IV and Natural Earth are in the default build; 0.2.3 and earlier

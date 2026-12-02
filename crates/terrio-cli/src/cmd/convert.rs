@@ -127,7 +127,7 @@ fn kmz_resources(values: &[String]) -> terrio::Result<Vec<(String, Vec<u8>)>> {
         .map(|v| {
             let whole = (v.as_str(), v.as_str());
             let (path, file) = if std::path::Path::new(v).is_file() { whole } else { v.split_once('=').unwrap_or(whole) };
-            Ok((path.to_string(), std::fs::read(file)?))
+            Ok((path.to_string(), super::read_regular_file_bytes(file, super::MAX_KMZ_RESOURCE, "the KMZ resource")?))
         })
         .collect()
 }
