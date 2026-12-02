@@ -205,10 +205,12 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
     read_matrix(&db, Matrix::open(&db, None, path)?, path.to_str())
 }
 
-/// Reads a raster table of a GeoPackage held in memory (the first when `table` is `None`).
-pub(crate) fn read_bytes(bytes: Vec<u8>, table: Option<&str>) -> Result<RasterDataset> {
+/// Reads a raster table of a GeoPackage held in memory (the first when `table` is `None`); the
+/// pixels no tile covers hold the nodata value of the `.aux.xml` beside `pam` when the GeoPackage
+/// records none (the caller applies that sidecar to the dataset).
+pub(crate) fn read_bytes(bytes: Vec<u8>, table: Option<&str>, pam: Option<&str>) -> Result<RasterDataset> {
     let db = Db::new(bytes)?;
-    read_matrix(&db, Matrix::open(&db, table, Path::new("GeoPackage"))?, None)
+    read_matrix(&db, Matrix::open(&db, table, Path::new("GeoPackage"))?, pam)
 }
 
 /// Opens a GeoPackage: its vector layers when it has some, otherwise its first raster.
@@ -1553,7 +1555,7 @@ mod tests {
         // Opens as its layers; the raster by its table.
         let crate::Dataset::Vector(v) = open_bytes(bytes.clone(), "m.gpkg", &Default::default()).unwrap() else { panic!() };
         assert_eq!(v.layers[0].name, "points");
-        let r = read_bytes(bytes, Some("grid")).unwrap();
+        let r = read_bytes(bytes, Some("grid"), None).unwrap();
         assert_eq!((r.raster.cols, r.raster.rows, r.raster.data_type), (300, 2, DataType::U16));
         assert_eq!(r.raster.data.to_f64_vec(), raster.data.to_f64_vec());
         assert_eq!(parse_subdataset("GPKG:C:\\x.gpkg:grid"), Some(("C:\\x.gpkg".into(), "grid".into())));
@@ -1684,7 +1686,7 @@ mod tests {
 
     /// The pixels no tile covers hold band 1's nodata value as GDAL 3.13.3 converts it to a byte
     /// (rounded and clamped), the GeoPackage's or, when it records none, the `.aux.xml`'s, whole
-    /// and by window. The nodata value is reported as written.
+    /// (by file and subdataset name) and by window. The nodata value is reported as written.
     #[test]
     fn missing_tiles_hold_the_nodata_value_as_gdal_converts_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1710,8 +1712,11 @@ mod tests {
             let whole = crate::open_raster(path).unwrap();
             // The missing tile (1, 1).
             let window = LazyRaster::open(path).unwrap().read_window(Window::new(8, 8, 8, 8), &WindowOptions::default()).unwrap();
-            assert_eq!((whole.nodata(), window.nodata()), (nodata, nodata), "case {i}");
+            // Whole by the subdataset name GDAL gives the table too.
+            let table = crate::open_raster(&format!("GPKG:{path}:rgb")).unwrap();
+            assert_eq!((whole.nodata(), window.nodata(), table.nodata()), (nodata, nodata, nodata), "case {i}");
             assert_eq!(whole.raster.data.to_f64_vec()[8 * 32 + 8], f64::from(fill), "case {i}");
+            assert_eq!(table.raster.data.to_f64_vec()[8 * 32 + 8], f64::from(fill), "case {i}");
             assert_eq!(window.raster.data.to_f64_vec(), vec![f64::from(fill); 3 * 64], "case {i}");
         }
     }

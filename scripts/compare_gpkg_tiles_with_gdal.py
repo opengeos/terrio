@@ -32,6 +32,7 @@ FIXTURES = {
     "png_custom": ("PNG", "CUSTOM"),
     "jpeg_custom": ("JPEG", "CUSTOM"),
     "webp_custom": ("WEBP", "CUSTOM"),
+    # Written with PNG tiles, then re-encoded as lossless WebP tiles by `write`.
     "webp_lossless": ("PNG", "CUSTOM"),
     "webp_mercator": ("WEBP", "GoogleMapsCompatible"),
     "png_rgba_missing": ("PNG", "CUSTOM"),
