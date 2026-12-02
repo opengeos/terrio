@@ -774,9 +774,11 @@ impl LazyRaster {
     /// when bands may be resampled `together`: the first bands sharing a mask together, the
     /// others band by band.
     fn at_level(&mut self, read: &Read, kinds: &[MaskKind], bands: Range<usize>, request: Request, together: bool) -> Vec<Part> {
-        let how = self.band_how(read, request, &read.bands[bands.clone()]);
+        if request.is_copy(read.buf) {
+            return vec![Part { bands, request, how: How::Copy }];
+        }
         if !together || read.buf == (request.window.2, request.window.3) {
-            return vec![Part { bands, request, how }];
+            return self.band_parts(read, bands, request);
         }
         let shared = self.shared_bands(read, kinds, request.level);
         let mut parts = Vec::new();

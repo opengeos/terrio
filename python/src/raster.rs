@@ -1225,7 +1225,7 @@ impl PyRaster {
         }
         options_.creation_options = validated_creation_options(options)?;
         options_.band_metadata = band_metadata.unwrap_or_default().iter().map(parse_band_metadata).collect::<PyResult<_>>()?;
-        options_.color_table = colormap.unwrap_or_default();
+        options_.color_table = promote_band1_color_table(&mut options_.band_metadata, colormap.unwrap_or_default())?;
         let overviews = overviews.unwrap_or_default();
         let factors: Vec<Option<usize>> = overviews.iter().map(|o| o.extract::<usize>().ok()).collect();
         if factors.iter().all(Option::is_some) {
@@ -1485,6 +1485,26 @@ fn parse_rat_dict(d: &Bound<'_, PyDict>) -> PyResult<terrio::RasterAttributeTabl
     Ok(terrio::RasterAttributeTable { table_type, linear_binning, columns, rows })
 }
 
+/// Promotes a band-1 `color_table` supplied via `band_metadata[0]` into the canonical
+/// `RasterWriteOptions::color_table`, rejecting conflicting definitions when `colormap` is also
+/// provided.
+pub(crate) fn promote_band1_color_table(
+    band_metadata: &mut [terrio::BandMetadata],
+    mut color_table: Vec<[u8; 4]>,
+) -> PyResult<Vec<[u8; 4]>> {
+    if let Some(first) = band_metadata.first_mut()
+        && !first.color_table.is_empty()
+    {
+        let meta_ct = std::mem::take(&mut first.color_table);
+        if color_table.is_empty() {
+            color_table = meta_ct;
+        } else if color_table != meta_ct {
+            return Err(invalid("conflicting color_table in colormap and band_metadata[0]"));
+        }
+    }
+    Ok(color_table)
+}
+
 /// A band's metadata from a dictionary with the keys `description`, `scale`, `offset`, `unit`,
 /// `color_interp`, `color_association`, `items`, `color_table`, `categories`, and `rat`.
 pub(crate) fn parse_band_metadata(d: &Bound<'_, PyDict>) -> PyResult<terrio::BandMetadata> {
@@ -1624,7 +1644,7 @@ impl PyGeoTiffWriter {
         let mut o = write_options(Some("GTiff"), compress, tile_size, bigtiff)?;
         o.creation_options = validated_creation_options(options)?;
         o.band_metadata = band_metadata.unwrap_or_default().iter().map(parse_band_metadata).collect::<PyResult<_>>()?;
-        o.color_table = colormap.unwrap_or_default();
+        o.color_table = promote_band1_color_table(&mut o.band_metadata, colormap.unwrap_or_default())?;
         o.gcps = parse_gcps(gcps);
         o.rpc = rpc.unwrap_or_default();
         if mask {

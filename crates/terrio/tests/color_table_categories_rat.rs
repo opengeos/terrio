@@ -889,6 +889,19 @@ fn copies_preserve_or_strip_per_band_color_tables_by_format() {
     assert_eq!(&b2_tif_lazy.band_color_table(1)[..3], blue_ct.as_slice());
     assert!(!Path::new(&format!("{}.aux.xml", b2_tif.to_str().unwrap())).exists());
 
+    // Extracting band 2 to an AAIGrid (.asc) preserves band 2's color table in PAM.
+    let b2_asc = dir.path().join("band2.asc");
+    translate_path_to_file(
+        img_str,
+        &TranslateOptions { bands: vec![2], ..Default::default() },
+        OverviewSelection::Auto,
+        b2_asc.to_str().unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    let b2_asc_lazy = open_raster_lazy(b2_asc.to_str().unwrap()).unwrap();
+    assert_eq!(b2_asc_lazy.band_color_table(1), blue_ct.as_slice());
+
     // Multi-band GeoTIFF copy of a 2-layer .img writes band 1's color table to PAM (which GDAL
     // reads) and does not write band 2's table (which GDAL ignores).
     let two_tif_direct = dir.path().join("two_ct_direct.tif");
@@ -1043,4 +1056,23 @@ fn paletted_later_band_resamples_by_its_own_palette() {
     assert_eq!(read(&mut lazy, vec![2], 3, Bilinear), [0, 0, 2, 0, 0, 2, 0, 0, 2]);
     assert_eq!(read(&mut lazy, vec![1, 2], 3, Bilinear), [15, 27, 39, 63, 75, 87, 111, 123, 135, 0, 0, 2, 0, 0, 2, 0, 0, 2]);
     assert_eq!(read(&mut lazy, vec![1, 2], 3, Cubic), [9, 23, 36, 62, 75, 88, 114, 127, 141, 0, 0, 2, 0, 0, 2, 0, 0, 2]);
+
+    // Fractional equal-size window on mixed numerical + paletted bands must still interpolate band 1
+    // while keeping band 2 nearest-neighbour (not collapse both bands to nearest).
+    let frac = |lazy: &mut LazyRaster, bands: Vec<usize>| {
+        let out = lazy
+            .read_resampled(&terrio::ResampledReadOptions {
+                bands,
+                window: Some((0.25, 0.25, 3.0, 3.0)),
+                size: (3, 3),
+                resampling: Bilinear,
+                ..Default::default()
+            })
+            .unwrap();
+        let RasterData::U8(values) = out.raster.data else { panic!("expected U8") };
+        values
+    };
+    let mut expected_mixed = frac(&mut lazy, vec![1]);
+    expected_mixed.extend(frac(&mut lazy, vec![2]));
+    assert_eq!(frac(&mut lazy, vec![1, 2]), expected_mixed);
 }

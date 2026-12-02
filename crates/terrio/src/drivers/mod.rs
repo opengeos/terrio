@@ -408,7 +408,8 @@ pub(crate) fn write(
     Some(match driver {
         RasterDriver::ENVI => envi::write(r, nodata, p),
         RasterDriver::EHdr => ehdr::write(r, nodata, p),
-        RasterDriver::AAIGrid => aaigrid::write(r, nodata, p),
+        RasterDriver::AAIGrid => aaigrid::write(r, nodata, p)
+            .and_then(|()| common::write_pam_with_bands(p, None, None, r.bands, &options.band_metadata, pam_color_table)),
         RasterDriver::ERS => ers::write(r, nodata, p, &options.band_metadata, pam_color_table),
         RasterDriver::GSBG => gsbg::write(r, nodata, p, &options.band_metadata, pam_color_table),
         RasterDriver::SRTMHGT => hgt::write(r, nodata, p),

@@ -2196,6 +2196,16 @@ impl LazyRaster {
         let gcp = |pixel: f64, line: f64| (pixel * lw as f64 / full_cols - x, line * lh as f64 / full_rows - y);
         let whole = options.overview.is_none() && window == Window::full(lw, lh);
         let mut dataset = self.window_dataset(&bands, band_nodata, data, (window.width, window.height), geo_transform, gcp, whole)?;
+        if options.overview.is_some() && !dataset.complex {
+            if let Some(&first_band) = bands.first() {
+                dataset.color_table = self.level_band_color_table(first_band, options.overview)?.to_vec();
+            }
+            for (out_idx, &src_band) in bands.iter().enumerate().skip(1) {
+                if let Some(md) = dataset.band_metadata.get_mut(out_idx) {
+                    md.color_table = self.level_band_color_table(src_band, options.overview)?.to_vec();
+                }
+            }
+        }
         if let Some(bits) = self.level_sample_bits(options.overview) {
             dataset.set_sample_bits(bits);
         } else if options.overview.is_some() {
