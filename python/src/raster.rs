@@ -442,8 +442,8 @@ impl PyRaster {
     /// The description and metadata of each band, for formats that report them per band:
     /// one dictionary per band with its `description`, `color_interp` (GDAL's name, or `None`),
     /// `items` (GDAL's default domain), and optionally `scale`, `offset` and `unit` (when the
-    /// band declares them, in the file or its `.aux.xml` sidecar), `color_association`,
-    /// `categories`, and `rat` (in `gdalinfo -json` structure), or an empty list.
+    /// band declares them, in the file or its `.aux.xml` sidecar, as GeoTIFF and VRT bands can),
+    /// `color_association`, `categories`, and `rat` (in `gdalinfo -json` structure), or an empty list.
     #[getter]
     fn band_metadata<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         self.inner

@@ -384,10 +384,25 @@ impl PansharpenVrt {
             })
             .collect::<Result<Vec<_>>>()?;
         header.driver = crate::formats::RasterDriver::VRT;
-        if let Some(metadata) = self.root.child("Metadata") {
-            header.raster.metadata =
-                metadata.children.iter().filter_map(|e| e.attr("key").map(|key| (key.to_string(), e.text.clone()))).collect();
-        }
+        // What each output band's element declares, found by its number as for nodata above. Its
+        // `<ColorInterp>` is read as for a plain VRT band (GDAL's name, without case; `Undefined`
+        // when absent, empty or unknown): GDAL does not take it from the spectral source band.
+        let mut domains = Vec::new();
+        header.band_metadata = (0..self.outputs.len())
+            .map(|i| {
+                let element = self
+                    .root
+                    .children
+                    .iter()
+                    .find(|e| e.name == "VRTRasterBand" && e.attr("band").and_then(|v| v.trim().parse::<usize>().ok()) == Some(i + 1));
+                let mut band = element.map(|e| crate::ops::vrt::declared_band_metadata(e, i, &mut domains)).unwrap_or_default();
+                let color_interp = element.and_then(|e| e.child("ColorInterp")).map(|c| crate::geotiff::color_interpretation(&c.text));
+                band.color_interp = Some(color_interp.unwrap_or("Undefined").to_string());
+                band
+            })
+            .collect();
+        header.metadata_domains = domains;
+        crate::ops::vrt::declared_dataset_metadata(&self.root, &mut header);
         Ok(LazyRaster::from_source(header, Box::new(Reader { description: self, layout, headers, cache })))
     }
 }
@@ -431,6 +446,10 @@ struct Reader {
 impl WindowSource for Reader {
     fn overviews(&self) -> Vec<(usize, usize)> {
         Vec::new()
+    }
+    /// The VRT's own `<Metadata>` items describe the whole image, as GDAL reports them.
+    fn whole_read_keeps_metadata(&self) -> bool {
+        true
     }
     fn block_size(&self) -> Option<(usize, usize)> {
         // XML block sizes are validated hints; request processing uses fixed,
