@@ -1484,7 +1484,10 @@ impl WindowSource for Reader {
         paths.dedup();
         Ok(paths)
     }
-    /// The VRT's implicit overviews ([`Reader::implicit_overviews`]).
+    /// The VRT's implicit overviews ([`Reader::implicit_overviews`]). Empty, without being kept,
+    /// while its first source is refused because eager sources hold the eager budget: this
+    /// listing cannot report the refusal (a level's size does), and cannot close this reader's
+    /// cached sources to make room, so it is listed once a later read has made room.
     fn overviews(&self) -> Vec<(usize, usize)> {
         self.listed_overviews().map(<[_]>::to_vec).unwrap_or_default()
     }
