@@ -24,7 +24,7 @@
 //! full-resolution image's compression, predictor and tile size (128 pixel tiles for a striped
 //! image), the images of a new `.ovr` sidecar of several bands are band-separate (pixel-interleaved
 //! in WebP, JPEG XL and JPEG, and for multi-band JPEG 2000 sources except JPEG or JPEG XL
-//! compressed ones of other than 3 bands, which GDAL interleaves too: see #1498), and a GeoTIFF
+//! compressed ones of other than 3 bands, which GDAL interleaves too), and a GeoTIFF
 //! with an internal mask gets internal mask overviews. Lazily read formats stream the
 //! full-resolution image once, by strips of rows, rather than whole; formats that are read only
 //! eagerly into memory are bounded by `TERRIO_OVERVIEW_MAX_EAGER_BYTES` (256 MiB by default; set to
@@ -436,7 +436,8 @@ pub fn delete_overviews_from_bytes(tiff: &[u8], options: &DeleteOptions) -> Resu
 /// -partial_refresh_from_projwin`). Returns the sizes of the overviews refreshed. Refreshing the
 /// `.ovr` sidecar leaves the source file itself as it is: it may be read-only and of any format
 /// supported for external overviews (partial extent refreshes via `bbox` currently require a
-/// GeoTIFF source).
+/// GeoTIFF source). An existing `.msk.ovr` beside it, the overviews of its `.msk` sidecar mask,
+/// is refreshed with it; a refresh creates none.
 pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(usize, usize)>> {
     let file = if options.external { gtiff_update::local_file(path)? } else { gtiff_update::writable_local_file(path)? };
     let mut src = open_source(path, options.external)?;
@@ -466,7 +467,9 @@ pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(us
         // too as the file refreshed (other operations compute every level from the image alone).
         src.attach_managed_ovr(path)?;
     }
-    let mask = if options.external && src.has_sidecar_mask() { Some(MaskSidecar::open(path)?) } else { None };
+    // An existing `.msk.ovr` is refreshed with the `.ovr`; a refresh creates none.
+    let mask_ovr = std::path::Path::new(&format!("{path}.msk.ovr")).is_file();
+    let mask = if options.external && mask_ovr && src.has_sidecar_mask() { Some(MaskSidecar::open(path)?) } else { None };
     if let Some(mut mask) = mask {
         let ((sizes, staged_mask), staged) = gtiff_update::stage_update(&target, |f, _| {
             let refreshed = refresh_with_methods(f, &mut src, options)?;
@@ -1642,7 +1645,7 @@ fn build_new_levels(
     // which GDAL 3.13.3 (`JP2OpenJPEGDataset::IBuildOverviews`) interleaves by pixel whatever the
     // compression and computes through `GDALRegenerateOverviewsMultiBand`. The GeoTIFF writer
     // encodes JPEG and JPEG XL tiles of 1 or 3 interleaved bands only, so those of other band
-    // counts stay band-separate, unlike GDAL's (#1498).
+    // counts stay band-separate, unlike GDAL's.
     let gdal_bands = gdal_band_count(src);
     let jp2_interleaved = src.driver() == RasterDriver::JP2
         && gdal_bands > 1

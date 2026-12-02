@@ -2181,6 +2181,18 @@ fn external_overview_refresh_synchronizes_msk_ovr_sidecar() {
         let m1 = r.read_level_mask(Window::full(8, 6), Some(1)).unwrap().unwrap();
         assert!(m1[..8 * 3].iter().all(|&v| v == 255) && m1[8 * 3..].iter().all(|&v| v == 0), "level 1 mask should be preserved");
     }
+
+    // Without a `.msk.ovr`, a refresh rewrites the `.ovr` alone and creates no `.msk.ovr`, even
+    // when the `.msk` holds internal overviews (whose external ones could not be added).
+    std::fs::remove_file(format!("{name}.msk.ovr")).unwrap();
+    let mask_cfg = RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::U8, ..Default::default() };
+    let mask_ds = RasterDataset::new(terrio::Raster::from_data_native(mask_cfg, RasterData::U8(vec![255; w * h])).unwrap(), false);
+    let tmp = dir.path().join("tmp_mask_ovr.tif");
+    let with_overviews = RasterWriteOptions { overviews: vec![2], ..Default::default() };
+    terrio::write_raster_dataset(&mask_ds, tmp.to_str().unwrap(), &with_overviews).unwrap();
+    std::fs::rename(&tmp, &msk).unwrap();
+    assert_eq!(refresh_overviews(name, &RefreshOptions { external: true, ..Default::default() }).unwrap(), vec![(16, 12), (8, 6)]);
+    assert!(!std::path::Path::new(&format!("{name}.msk.ovr")).exists());
 }
 
 /// Live GDAL 3.13.3 parity test: compares Terrio's external `.ovr` (and `.msk.ovr`) against
