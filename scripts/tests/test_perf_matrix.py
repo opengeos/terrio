@@ -712,7 +712,7 @@ def test_a_capped_worker_runs_in_its_own_cgroup_and_a_kill_is_reported_as_the_ca
             return SimpleNamespace(returncode=-signal.SIGKILL, stdout="", stderr="")
         if cmd == ["systemd-run", "--help"]:  # systemd 254+ has the option: off for --scope today, planned on
             return SimpleNamespace(returncode=0, stdout="  --expand-environment=BOOL  Control expansion\n", stderr="")
-        return SimpleNamespace(returncode=0, stdout=f"{limit} 0\n", stderr="")  # the probe: the scope's limits
+        return SimpleNamespace(returncode=0, stdout=f"{limit} 0 max\n", stderr="")  # the probe: the scope's limits, none above
 
     fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["full"], EXT=".tif", meta=lambda *_: {"need_bytes": 1},
                            axes=lambda _: {"codec": "none", "dtype": "uint8", "layout": "cog"})
@@ -722,27 +722,31 @@ def test_a_capped_worker_runs_in_its_own_cgroup_and_a_kill_is_reported_as_the_ca
     monkeypatch.setattr(perf_matrix.subprocess, "run", fake_run)
     out = tmp_path / "results.jsonl"
     perf_matrix.run(SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True, samples=1,
-                                    base=None, out=out, source=["http"], allow_battery=False, access=None, timeout=10, memory_max=cap))
+                                    base=None, out=out, source=["http"], allow_battery=False, access=None, timeout=10, memory_max=cap,
+                                    gdal_allcpus=True))  # its worker too: the capped budget, not GDAL's default
     head, row = [json.loads(line) for line in out.read_text().splitlines()]
     assert head["machine"]["memory_max_mb"] == limit / 2**20  # as enforced
     workers = [c for c in cmds if "_worker" in c]
     assert workers and all(c[:c.index("--") + 1] == ["systemd-run", "--user", "--scope", "--quiet", "--collect",
                                                      "-p", f"MemoryMax={limit}", "-p", "MemorySwapMax=0", "--expand-environment=no", "--"]
                                for c in workers)
-    assert row["terrio_error"] == row["gdal_error"] == f"SIGKILL under --memory-max {cap:g} MiB"
+    assert row["terrio_error"] == row["gdal_error"] == row["gdal_allcpus_error"] == f"SIGKILL under --memory-max {cap:g} MiB"
 
 
-@pytest.mark.parametrize("probe,no_swap,runs", [("max max", True, False), ("{limit} max", True, False),
-                                                 ("{limit} none", False, False), ("{limit} none", True, True), ("{limit} 0", False, True)])
-def test_a_cap_the_workers_cgroup_does_not_enforce_stops_the_run(tmp_path, monkeypatch, probe, no_swap, runs):
+@pytest.mark.parametrize("probe,no_swap,refusal", [
+    ("max max max", True, "memory.max and memory.swap.max"), ("{limit} max max", True, "memory.max and memory.swap.max"),
+    ("{limit} none max", False, "memory.max and memory.swap.max"), ("{limit} none max", True, None), ("{limit} 0 max", False, None),
+    ("{limit} 0 {limit}", False, None), ("{limit} 0 268435456", False, "a parent cgroup caps the workers at 256 MiB")])
+def test_a_cap_the_workers_cgroup_does_not_enforce_stops_the_run(tmp_path, monkeypatch, probe, no_swap, refusal):
     """A scope without the limit, or that could swap, refuses to run before any results file is made.
 
     Args:
         tmp_path: Isolated results directory.
         monkeypatch: Scoped dependency replacements.
-        probe: What the scope reports as its memory.max and memory.swap.max (`none`: no such file).
+        probe: What the scope reports as its memory.max and memory.swap.max (`none`: no such file), then the
+            lowest memory.max of its parent cgroups (`max`: none).
         no_swap: Whether the machine has no active swap.
-        runs: Whether the run goes on.
+        refusal: The run's refusal, or None when it goes on.
     """
     limit = 512 << 20
 
@@ -761,13 +765,40 @@ def test_a_cap_the_workers_cgroup_does_not_enforce_stops_the_run(tmp_path, monke
     out = tmp_path / "r.jsonl"
     args = SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True, samples=1,
                            base=None, out=out, source=["http"], allow_battery=False, access=None, timeout=10, memory_max=512.0)
-    if runs:
+    if refusal is None:
         perf_matrix.run(args)
         assert json.loads(out.read_text().splitlines()[0])["machine"]["memory_max_mb"] == 512
     else:
-        with pytest.raises(SystemExit, match="memory.max and memory.swap.max"):
+        with pytest.raises(SystemExit, match=refusal):
             perf_matrix.run(args)
         assert not out.exists()  # a rerun with the same --out is not refused
+
+
+def test_the_cgroup_probe_reads_the_lowest_memory_max_of_the_parent_cgroups(tmp_path):
+    """A parent slice's lower `memory.max` caps the scope too; levels without one (the root) or at `max` do not.
+
+    Args:
+        tmp_path: A fake cgroup v2 tree and `/proc/self/cgroup`.
+    """
+    scope = tmp_path / "cg" / "user.slice" / "low.slice" / "mid.slice" / "run-1.scope"
+    scope.mkdir(parents=True)
+    for d, limit in ((scope, "536870912"), (scope.parent, "max"), (scope.parent.parent, "268435456"), (scope.parents[2], "1073741824")):
+        (d / "memory.max").write_text(limit + "\n")
+    (scope / "memory.swap.max").write_text("0\n")
+    proc = tmp_path / "cgroup"
+    proc.write_text("0::/user.slice/low.slice/mid.slice/run-1.scope\n")
+    assert perf_matrix.cgroup_memory(tmp_path / "cg", proc) == ["536870912", "0", "268435456"]
+    (scope / "memory.swap.max").unlink()
+    (scope.parent.parent / "memory.max").write_text("max\n")
+    assert perf_matrix.cgroup_memory(tmp_path / "cg", proc) == ["536870912", "none", "1073741824"]
+    (scope.parents[2] / "memory.max").unlink()
+    assert perf_matrix.cgroup_memory(tmp_path / "cg", proc) == ["536870912", "none", "max"]
+
+
+@pytest.mark.skipif(not Path("/sys/fs/cgroup/cgroup.controllers").exists(), reason="cgroup v2")
+def test_the_cgroup_probe_reads_this_process_s_cgroup():
+    own, _swap, parents = perf_matrix.cgroup_memory()
+    assert (own == "max" or own.isdigit()) and (parents == "max" or parents.isdigit())
 
 
 def test_every_format_is_mapped_to_its_files_or_run_on_request_only():
@@ -849,6 +880,7 @@ def test_large_geotiff_translate_copies_the_whole_file_and_compares_it_in_strips
     assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith((".tiny", "_tiny"))) == sorted([Path(new).name, Path(meta["ref"]).name])
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="local byte counts need /proc/self/io")
 def test_an_access_without_remote_reads_is_not_run_over_http_or_s3(tmp_path, monkeypatch):
     def broken_meta(_path, _access):
         raise ValueError("measured")
@@ -865,6 +897,7 @@ def test_an_access_without_remote_reads_is_not_run_over_http_or_s3(tmp_path, mon
     assert [(r["access"], r["source"]) for r in rows] == [("full", "local"), ("full", "http"), ("full", "s3"), ("copy", "local")]
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="local byte counts need /proc/self/io")
 def test_the_runner_compares_a_pending_output_outside_the_worker(tmp_path, monkeypatch):
     """A worker's pending comparison is made by the runner after the sample and labels the case.
 
@@ -877,12 +910,12 @@ def test_the_runner_compares_a_pending_output_outside_the_worker(tmp_path, monke
 
     def fake_run(cmd, **kw):
         assert kw["env"]["GDAL_CACHEMAX"] == "512" and kw["env"]["TERRIO_CACHEMAX"] == str(512 << 20)  # one budget
-        tool = json.loads(cmd[-1])["tool"]
-        r = {**sample, "sum": 0, **({"compare": {**blank, "pending": "terrio-1.tif"}} if tool == "terrio" else {})}
+        spec = json.loads(cmd[-1])
+        r = {**sample, "sum": 0, **({"compare": {**blank, "pending": "terrio-1.tif"}} if spec["tool"] == "terrio" and spec["access"] == "copy" else {})}
         return SimpleNamespace(returncode=0, stdout=json.dumps(r), stderr="")
 
     compared = []
-    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["copy"], OUTPUT_ACCESS={"copy"}, EXT=".tif",
+    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["copy", "full"], OUTPUT_ACCESS={"copy"}, EXT=".tif",
                            meta=lambda *_: {"need_bytes": 1, "ref": "ref.tif"},
                            axes=lambda _: {"codec": "none", "dtype": "uint8", "layout": "cog"},
                            compare_output=lambda dst, meta: compared.append(dst) or {**blank, "n": 4, "differing": 1, "beyond_tol": 1})
@@ -891,14 +924,53 @@ def test_the_runner_compares_a_pending_output_outside_the_worker(tmp_path, monke
     monkeypatch.setattr(perf_matrix, "report", lambda _: "recorded")
     monkeypatch.setattr(perf_matrix.subprocess, "run", fake_run)
     monkeypatch.setattr(perf_matrix, "_spawned", lambda fn, *a, **_: fn(*a))
-    warmed = []  # each local sample of an output case starts with the fixture in the page cache
+    warmed = []  # each local sample of a copy, and a read after it, start with the fixture in the page cache
     monkeypatch.setattr(perf_matrix, "rewarm", warmed.append)
     out = tmp_path / "results.jsonl"
     perf_matrix.run(SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True, samples=1,
                                     base=None, out=out, source=["local"], allow_battery=False, access=None, timeout=10))
     row = json.loads(out.read_text().splitlines()[1])
-    assert compared == ["terrio-1.tif"] and warmed == [tmp_path / "a.tif"] * 3  # the case, then each sample
+    assert compared == ["terrio-1.tif"] and warmed == [tmp_path / "a.tif"] * 3  # each copy sample, then the read case
     assert row["values"] == "DIFFER: 1 of 4 values beyond 0 (max 0)"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="local byte counts need /proc/self/io")
+@pytest.mark.parametrize("expired,error", [(True, "comparison: timeout: over 900 s"),
+                                           (False, "comparison: TimeoutError: reference read failed")])
+def test_a_comparison_s_own_timeout_error_is_not_taken_for_its_wait_s(tmp_path, monkeypatch, expired, error):
+    """Only `_spawned`'s expired wait is reported as the comparison's timeout; the comparison's own error keeps its message.
+
+    Args:
+        tmp_path: Isolated results directory.
+        monkeypatch: Scoped dependency replacements.
+        expired: Whether the wait expires, or the comparison raises a `TimeoutError` of its own.
+        error: The terrio sample's error.
+    """
+    sample = {"init_s": 0, "open_s": 0, "read_s": 1.0, "open_bytes": 0, "read_bytes": 0, "rss_mb": 1, "n": 4, "digest": None, "sum": 0}
+
+    def compare_output(_dst, _meta):
+        raise TimeoutError("reference read failed")
+
+    def spawned(fn, *a, timeout):
+        if expired:
+            raise perf_matrix.SpawnTimeout(f"over {timeout:g} s")
+        return fn(*a)
+
+    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["copy"], OUTPUT_ACCESS={"copy"}, EXT=".tif",
+                           meta=lambda *_: {"need_bytes": 1}, compare_output=compare_output,
+                           axes=lambda _: {"codec": "none", "dtype": "uint8", "layout": "cog"})
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)
+    monkeypatch.setattr(perf_matrix, "machine", lambda: {"machine": {"on_ac": True}})
+    monkeypatch.setattr(perf_matrix, "report", lambda _: "recorded")
+    monkeypatch.setattr(perf_matrix, "rewarm", lambda _: None)
+    monkeypatch.setattr(perf_matrix.subprocess, "run", lambda cmd, **_: SimpleNamespace(
+        returncode=0, stdout=json.dumps({**sample, "compare": {"pending": "terrio-1.tif"}}), stderr=""))
+    monkeypatch.setattr(perf_matrix, "_spawned", spawned)
+    out = tmp_path / "results.jsonl"
+    perf_matrix.run(SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True, samples=1,
+                                    base=None, out=out, source=["local"], allow_battery=False, access=None, timeout=10,
+                                    tools=["terrio"]))
+    assert json.loads(out.read_text().splitlines()[1])["terrio_error"] == error
 
 
 def test_a_reference_compared_case_reports_the_tool_that_succeeded(monkeypatch):
@@ -930,8 +1002,9 @@ def test_a_reference_compared_case_reports_the_tool_that_succeeded(monkeypatch):
 
 def test_a_spawned_function_past_its_timeout_is_killed():
     t0 = time.perf_counter()
-    with pytest.raises(TimeoutError, match="over 0.5 s"):  # the builtin, on Python 3.10 too
+    with pytest.raises(perf_matrix.SpawnTimeout, match="over 0.5 s") as exc:
         perf_matrix._spawned(time.sleep, 60, timeout=0.5)
+    assert isinstance(exc.value, TimeoutError)  # the builtin, on Python 3.10 too
     assert time.perf_counter() - t0 < 30  # not the 60 s sleep
 
 
@@ -3473,5 +3546,6 @@ def test_jpeg2000_fixtures_parse_as_gdal_writes_them(tmp_path):
 
 def test_spawned_keeps_the_function_s_own_timeout_error():
     """A `TimeoutError` raised by the function is re-raised, not taken for the wait's timeout."""
-    with pytest.raises(TimeoutError, match="the function's own"):
+    with pytest.raises(TimeoutError, match="the function's own") as exc:
         perf_matrix._spawned(exec, "raise TimeoutError(\"the function's own\")")
+    assert not isinstance(exc.value, perf_matrix.SpawnTimeout)

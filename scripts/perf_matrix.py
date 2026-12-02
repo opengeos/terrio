@@ -2171,6 +2171,10 @@ def _writes_dir(parent: Path) -> Path:
     return out
 
 
+class SpawnTimeout(TimeoutError):
+    """`_spawned`'s wait expired: told apart from a `TimeoutError` the function raises itself."""
+
+
 def _spawned(fn, *args, timeout: float | None = None):
     """Runs a function in a fresh process: without `VmHWM`, a worker's peak memory is
     `ru_maxrss`, which can include the runner's, and a reference write would raise it.
@@ -2178,7 +2182,7 @@ def _spawned(fn, *args, timeout: float | None = None):
     Args:
         fn: A module-level function or a class's classmethod (both pickle by name).
         *args: Its arguments.
-        timeout: Seconds to wait, then kill the process and raise `TimeoutError`; no limit by default.
+        timeout: Seconds to wait, then kill the process and raise `SpawnTimeout`; no limit by default.
 
     Returns:
         What it returns.
@@ -2196,7 +2200,7 @@ def _spawned(fn, *args, timeout: float | None = None):
                 return future.result()
             for proc in list(pool._processes.values()):  # the executor has no public kill
                 proc.kill()
-            raise TimeoutError(f"over {timeout:g} s") from None
+            raise SpawnTimeout(f"over {timeout:g} s") from None
 
 
 class GeoTiffWrite:
@@ -6371,6 +6375,24 @@ def _clear_outputs(meta: dict) -> None:
             shutil.rmtree(f) if f.is_dir() else f.unlink()
 
 
+def cgroup_memory(root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/proc/self/cgroup")) -> list[str]:
+    """This process's cgroup v2 memory limits: its own and those of the cgroups above it, which cap it too.
+
+    Args:
+        root: The cgroup v2 mount.
+        proc: The process's cgroup file.
+
+    Returns:
+        Its `memory.max` and `memory.swap.max` (`none`: no such file), then the lowest finite
+        `memory.max` of its parent cgroups (`max`: none; the root has no such file).
+    """
+    d = root / next(x[3:] for x in proc.read_text().splitlines() if x.startswith("0::")).lstrip("/")
+    swap = d / "memory.swap.max"
+    parents = [_read(str(a / "memory.max")) for a in d.parents if a.is_relative_to(root)]
+    return [(d / "memory.max").read_text().strip(), swap.read_text().strip() if swap.exists() else "none",
+            str(min((int(v) for v in parents if v.isdigit()), default="max"))]
+
+
 def _no_active_swap() -> bool:
     """Whether the machine has no active swap (`/proc/swaps` lists none; Linux).
 
@@ -6437,7 +6459,7 @@ def run(args: argparse.Namespace) -> None:
             if not Path(module_file).resolve().is_relative_to(base_dir):
                 sys.exit(f"--base {base_dir}: terrio is imported from {version.stdout.strip()}, not from it")
             head["machine"]["base"] = f"{module_file} {module_version}"
-        if getattr(args, "gdal_allcpus", False):  # GDAL's second configuration: its own cache size, every CPU
+        if getattr(args, "gdal_allcpus", False):  # GDAL's second configuration: its own cache size (uncapped), every CPU
             envs["gdal_allcpus"] = {k: v for k, v in env.items() if k != "GDAL_CACHEMAX"} | {"GDAL_NUM_THREADS": "ALL_CPUS"}
             tools.append("gdal_allcpus")
             head["machine"]["gdal_allcpus"] = True
@@ -6458,12 +6480,9 @@ def run(args: argparse.Namespace) -> None:
             except (OSError, subprocess.TimeoutExpired):
                 pass  # the probe below reports it
             # The scope's own cgroup files: a manager without the memory controller starts the
-            # scope but enforces nothing.
-            probe = ("import pathlib; d = pathlib.Path('/sys/fs/cgroup' + next(x[3:] for x in open('/proc/self/cgroup').read().splitlines() if x.startswith('0::'))); "
-                     "swap = d / 'memory.swap.max'; "
-                     "print((d / 'memory.max').read_text().strip(), swap.read_text().strip() if swap.exists() else 'none')")
+            # scope but enforces nothing. A parent slice's lower memory.max would cap it too.
             try:
-                p = subprocess.run([*scope, sys.executable, "-c", probe], capture_output=True, text=True, timeout=60)
+                p = subprocess.run([*scope, sys.executable, __file__, "_cgroup"], capture_output=True, text=True, timeout=60)
                 seen, why = p.stdout.split(), f"exit {p.returncode} {p.stderr.strip()[-200:]}".strip()
             except (OSError, subprocess.TimeoutExpired) as exc:
                 p, seen, why = None, [], f"{type(exc).__name__}: {exc}"
@@ -6471,16 +6490,18 @@ def run(args: argparse.Namespace) -> None:
                 sys.exit(f"--memory-max {cap:g} MiB: killed before it could read its cgroup, too small for the interpreter")
             # Without the swap controller the cgroup cannot hold swap at 0: only no active swap will do.
             no_swap = _no_active_swap()
-            if seen not in ([str(limit), "0"], [str(limit), "none"] if no_swap else None):
+            if seen[:2] not in ([str(limit), "0"], [str(limit), "none"] if no_swap else None) or len(seen) != 3:
                 sys.exit("--memory-max needs systemd-run and a user systemd manager with the memory controller (cgroup v2)"
                          f" and no swap: the worker's cgroup has memory.max and memory.swap.max {seen or 'unreadable'}, "
                          f"{'no' if no_swap else 'some'} active swap ({why})")
-            # One block cache budget for both tools under the cap, GDAL's default share of it (5%), in
+            if seen[2] != "max" and int(seen[2]) < limit:  # the recorded cap and cache budget would be wrong
+                sys.exit(f"--memory-max {cap:g} MiB: a parent cgroup caps the workers at {int(seen[2]) / 2**20:g} MiB: choose that or less")
+            # One block cache budget for every worker under the cap, --gdal-allcpus's too (a GDAL
+            # configuration file could otherwise set its own): GDAL's default share of it (5%), in
             # bytes, which terrio and GDAL read alike (a plain number from 100,000 up); terrio reads
             # TERRIO_CACHEMAX (bytes) first.
             for e in envs.values():
-                if "GDAL_CACHEMAX" in e:
-                    e["GDAL_CACHEMAX"] = e["TERRIO_CACHEMAX"] = str(max(limit // 20, 100_000))
+                e["GDAL_CACHEMAX"] = e["TERRIO_CACHEMAX"] = str(max(limit // 20, 100_000))
             head["machine"]["memory_max_mb"] = limit / 2**20  # as enforced: whole pages
         try:
             out_file = open(results, "x")  # one run per file: report sums every row of a file
@@ -6520,8 +6541,9 @@ def run(args: argparse.Namespace) -> None:
                 for prefix, delimiter in itertools.product((path.name, path.name + "/"), ("", "/")):
                     _bucket_entries(os.path.abspath(data), prefix, delimiter)
             # A warm read after a cold one, or first; or after a whole-file copy and its comparison,
-            # which can evict the fixture: cache it.
-            if source != "cold" and "cold" in sources or source == "local" and getattr(fmt, "OUTPUT_ACCESS", ()):
+            # which can evict the fixture: cache it. A local copy's samples are each rewarmed below.
+            output = source == "local" and access in getattr(fmt, "OUTPUT_ACCESS", ())
+            if not output and (source != "cold" and "cold" in sources or source == "local" and getattr(fmt, "OUTPUT_ACCESS", ())):
                 rewarm(path)
             row = {"format": args.format, "fixture": name, "access": label, "source": source, "need_bytes": meta["need_bytes"], **fmt.axes(name)}
             for k in range(samples):
@@ -6533,7 +6555,7 @@ def run(args: argparse.Namespace) -> None:
                         _settled_log()  # a killed worker's requests end before the log is cleared
                         with _lock:
                             _log.clear()
-                        if source == "local" and access in getattr(fmt, "OUTPUT_ACCESS", ()):
+                        if output:
                             rewarm(path)  # an output's comparison may have evicted the fixture
                         spec = {"format": args.format, "tool": tool, "src": src, "access": access, "meta": meta, "cold": source == "cold"}
                         cmd = [*scope, sys.executable, __file__, "_worker", json.dumps(spec)]
@@ -6568,7 +6590,7 @@ def run(args: argparse.Namespace) -> None:
                             try:
                                 budget = max(args.timeout, COMPARE_TIMEOUT)  # not the read's: a 2 GB comparison
                                 r["compare"] = _spawned(fmt.compare_output, r["compare"]["pending"], meta, timeout=budget)
-                            except TimeoutError:
+                            except SpawnTimeout:
                                 _clear_outputs(meta)
                                 row[f"{tool}_error"] = f"comparison: timeout: over {budget:.0f} s"
                                 continue
@@ -6839,7 +6861,7 @@ def _gdal_allcpus_section(ok: list[dict], computed: list[dict]) -> list[str]:
         The section's lines.
     """
     both = [r for r in ok if "gdal_allcpus_ratio" in r]
-    lines = ["\n## GDAL with its default GDAL_CACHEMAX and GDAL_NUM_THREADS=ALL_CPUS (geometric means of terrio time / GDAL time, "
+    lines = ["\n## GDAL with its default GDAL_CACHEMAX (under --memory-max, the capped budget) and GDAL_NUM_THREADS=ALL_CPUS (geometric means of terrio time / GDAL time, "
              "GDAL's first configuration, then this one; cases in brackets)\n"]
     if both:
         gm = statistics.geometric_mean
@@ -7074,6 +7096,9 @@ def main() -> None:
     if len(sys.argv) > 2 and sys.argv[1] == "_worker":
         print(json.dumps(worker(json.loads(sys.argv[2]))))
         return
+    if sys.argv[1:] == ["_cgroup"]:  # run's --memory-max probe, in the workers' scope
+        print(*cgroup_memory())
+        return
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     for name in ("fixtures", "run"):
@@ -7096,7 +7121,8 @@ def main() -> None:
     r.add_argument("--out", type=Path, help="results JSONL, a new file (default: DIR/FORMAT/results-<time>.jsonl)")
     r.add_argument("--base", type=Path, help="another terrio build to time too: a directory with its terrio package")
     r.add_argument("--gdal-allcpus", action="store_true",
-                   help="also time GDAL with its default GDAL_CACHEMAX and GDAL_NUM_THREADS=ALL_CPUS, a second reference configuration")
+                   help="also time GDAL with its default GDAL_CACHEMAX (under --memory-max, the capped budget) and GDAL_NUM_THREADS=ALL_CPUS, "
+                        "a second reference configuration")
     r.add_argument("--allow-battery", action="store_true", help="run on battery power (timings slower and noisier)")
     c = sub.add_parser("counts", allow_abbrev=False, help="I/O counts of a few representative cases, terrio alone, against --base")
     c.add_argument("--dir", type=Path, default=Path("~/.cache/terrio-bench/matrix"), help="fixtures in DIR/FORMAT, made by `fixtures`")

@@ -902,12 +902,14 @@ peak resident memory the report shows can exceed the cap: a window read of `geot
 reports 86 MB under a 64 MiB cap, and a 40 MiB cap kills a 16-window read (the report's MB are
 MiB). With a cap, terrio and GDAL get one block cache budget, `GDAL_CACHEMAX` and
 `TERRIO_CACHEMAX` set to 5% of the cap in bytes in place of 512 MiB (GDAL's default share of the
-memory it sees; `--gdal-allcpus` keeps GDAL's default, which under the cap is the same 5%).
+memory it sees; `--gdal-allcpus`'s worker gets the same budget, not GDAL's default, which a GDAL
+configuration file can set).
 `run` refuses `--memory-max` for the writes, operations, CLI and MCP formats, whose workers compare
 their output with GDAL's: the cap would count the comparison against terrio. The
 cap is rounded down to whole pages, and before it opens its results file `run` checks that the
 worker's cgroup has the cap and no swap: `memory.swap.max` 0, or no such file and no active
-swap on the machine. `geotiff-large` is run on request only: a changed file never selects it, as
+swap on the machine. It refuses a cap above a parent cgroup's `memory.max`, which would cap the
+workers lower. `geotiff-large` is run on request only: a changed file never selects it, as
 it needs its 2.1 GB fixture and is meant to run with `--memory-max`.
 
 `geotiff-large` measures the peak memory and time of reads of a file several times the cap
@@ -940,9 +942,9 @@ the harness's worker (Python, numpy, the harness itself) adds the rest.
 base and GDAL: the report then lists the cases 10% or more slower or faster than the base. Install
 the base's wheel with `pip install --no-deps --target DIR terrio-*.whl`.
 
-`--gdal-allcpus` times GDAL a second time in each case, with its default `GDAL_CACHEMAX` and
-`GDAL_NUM_THREADS=ALL_CPUS`, so the comparison does not rest on one GDAL tuning; the other settings
-above stay. Each case then also gives terrio's time over GDAL's in that configuration, and the
+`--gdal-allcpus` times GDAL a second time in each case, with its default `GDAL_CACHEMAX` (under
+`--memory-max`, the capped budget) and `GDAL_NUM_THREADS=ALL_CPUS`, so the comparison does not
+rest on one GDAL tuning; the other settings above stay. Each case then also gives terrio's time over GDAL's in that configuration, and the
 report gives the geometric means of both ratios by source and access pattern, and the cases where
 terrio is faster than GDAL in one configuration only. A failure in that configuration, or read
 values that differ from GDAL's first configuration (for operations, a different pixel or feature
