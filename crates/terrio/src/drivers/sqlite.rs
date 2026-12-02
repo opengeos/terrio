@@ -1191,6 +1191,12 @@ pub(crate) fn find_index(schema: &[SchemaEntry], table: &str, table_sql: &str, w
     if want.iter().any(|&c| column_has_collation(table_sql, c)) {
         return None;
     }
+    // Nor one of a statement with comments, which the parsing below does not skip (it would number
+    // the automatic indexes otherwise than SQLite).
+    let code = without_quoted(table_sql);
+    if code.contains("/*") || code.contains("--") {
+        return None;
+    }
     // Nor an automatic index of a constraint with a descending column or a collation (such as
     // `UNIQUE (a, b COLLATE NOCASE)`), which `autoindex_columns` does not report. Other columns'
     // collations do not matter.
@@ -2153,6 +2159,23 @@ mod tests {
             column_defaults("CREATE TABLE t (a BOOLEAN DEFAULT TRUE, b BOOLEAN DEFAULT false, c BOOLEAN NOT NULL DEFAULT True)"),
             vec![Some(Value::Int(1)), Some(Value::Int(0)), Some(Value::Int(1))]
         );
+    }
+
+    /// No index is taken from a table whose statement has comments, which the statement parser
+    /// does not skip: SQLite numbers `UNIQUE/* note */ (note)`'s automatic index first, which the
+    /// parser does not see as a constraint.
+    #[test]
+    fn indexes_are_not_guessed_past_comments() {
+        let schema: Vec<SchemaEntry> = [("sqlite_autoindex_t_1", 3), ("sqlite_autoindex_t_2", 4)]
+            .map(|(n, root)| ("index".into(), n.into(), "t".into(), root, String::new()))
+            .into();
+        let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB, note TEXT, UNIQUE/* note */ (note), UNIQUE (zoom_level, tile_column, tile_row))";
+        assert_eq!(find_index(&schema, "t", sql, &[1, 2, 3]), None);
+        assert_eq!(find_index(&schema, "t", &sql.replace("/* note */", " -- note\n"), &[1, 2, 3]), None);
+        assert_eq!(find_index(&schema, "t", &sql.replace("/* note */", " "), &[1, 2, 3]), Some(4));
+        // In a quoted name, `--` is no comment.
+        let quoted = sql.replace("note TEXT", "\"a--b\" TEXT").replace("/* note */ (note)", " (\"a--b\")");
+        assert_eq!(find_index(&schema, "t", &quoted, &[1, 2, 3]), Some(4));
     }
 
     /// Index keys are compared as SQLite orders them: an integer past 2^53 and a real exactly,

@@ -205,7 +205,8 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
 
 /// Reads a raster table of a GeoPackage held in memory (the first when `table` is `None`).
 pub(crate) fn read_bytes(bytes: Vec<u8>, table: Option<&str>) -> Result<RasterDataset> {
-    read_db(&Db::new(bytes)?, table, Path::new("GeoPackage"))
+    let db = Db::new(bytes)?;
+    read_matrix(&db, Matrix::open(&db, table, Path::new("GeoPackage"))?, None)
 }
 
 /// Opens a GeoPackage: its vector layers when it has some, otherwise its first raster.
@@ -528,30 +529,38 @@ impl TileRows {
 }
 
 /// A tile pyramid (8-bit PNG, JPEG or WebP tiles) read by window: the full resolution and the
-/// lower zoom levels that have tiles, as overviews, as GDAL 3.13.3 reads them. Only the tiles a
-/// window covers are read and decoded.
+/// lower zoom levels that have tiles, as overviews, down to the first smaller than a tile both
+/// ways, as GDAL 3.13.3 reads them. Only the tiles a window covers are read and decoded.
 struct Pyramid {
     matrix: Matrix,
     tiles: TileRows,
     bands: usize,
-    /// The value of the pixels no tile covers: the nodata value, or 0.
+    /// The value of the pixels no tile covers: band 1's nodata value, or 0.
     fill: u8,
 }
 
 impl Pyramid {
-    fn new(db: &Db, mut matrix: Matrix) -> Result<Self> {
+    /// The pyramid of `matrix`, with its header, completed by the `.aux.xml` beside `pam` when it
+    /// has one, and that sidecar's path. The pixels no tile covers hold the header's band 1 nodata
+    /// value, rounded and clamped to a byte, as GDAL 3.13.3 fills them.
+    fn open(db: &Db, mut matrix: Matrix, pam: Option<&str>) -> Result<(Self, RasterDataset, Option<std::path::PathBuf>)> {
         let tiles = TileRows::new(db, &matrix.name)?;
-        let top = matrix.levels[0].zoom;
-        let mut levels = Vec::new();
-        for l in std::mem::take(&mut matrix.levels) {
-            if l.zoom == top || tiles.has_zoom(db, l.zoom)? {
+        let mut levels = vec![matrix.levels[0]];
+        for &l in &matrix.levels[1..] {
+            if tiles.has_zoom(db, l.zoom)? {
                 levels.push(l);
+                // GDAL opens no lower level once one is smaller than a tile both ways.
+                if l.cols < l.tw && l.rows < l.th {
+                    break;
+                }
             }
         }
         matrix.levels = levels;
         let bands = matrix.band_count.unwrap_or(4);
-        let fill = matrix.tile_nodata.unwrap_or(0.0) as u8;
-        Ok(Self { matrix, tiles, bands, fill })
+        let mut header = matrix.dataset(db, bands, None)?;
+        let aux = pam.and_then(|path| nodata::apply_pam(path, &mut header));
+        let fill = crate::ops::convert_value(header.nodata().unwrap_or(0.0), DataType::U8) as u8;
+        Ok((Self { matrix, tiles, bands, fill }, header, aux))
     }
 
     /// Reads a window of a level (0 for the full resolution, `i + 1` for overview `i`) for some
@@ -563,6 +572,7 @@ impl Pyramid {
         }
         let (w, h, n) = (win.width, win.height, bands.len());
         let len = fallible::len(&[w, h, n], "a GeoPackage raster window")?;
+        check_working_set(Some(len))?;
         let mut out = fallible::filled(len, self.fill, "a GeoPackage raster window")?;
         if len == 0 {
             return Ok(out);
@@ -658,39 +668,49 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
         None => return None,
     };
     let crate::vfs::Location::Local(local) = crate::vfs::Location::parse(&file) else { return None };
+    // A file named `.gpkg` that is no SQLite database (a GeoTIFF, say) is left to the readers that
+    // recognise it by its content, as GDAL identifies it; a `GPKG:` name is a GeoPackage's.
+    if table.is_none() {
+        use std::io::Read;
+        let mut head = [0; 16];
+        if std::fs::File::open(&local).and_then(|mut f| f.read_exact(&mut head)).is_err() || &head != b"SQLite format 3\0" {
+            return None;
+        }
+    }
     let result = super::check_recognised(RasterDriver::GPKG, &file).and_then(|()| open_lazy_table(&file, &local, table.as_deref()));
     #[cfg(feature = "gdal")]
     let result = crate::dataset::gdal_fallback(path, result, |p| crate::gdal_backend::open_raster(p).map(crate::LazyRaster::from));
     Some(result)
 }
 
-/// Opens a raster table of a GeoPackage file (the first when `table` is `None`) for reading by
-/// window: a tile pyramid is read a tile at a time, a gridded coverage whole.
-fn open_lazy_table(path: &str, file: &Path, table: Option<&str>) -> Result<crate::LazyRaster> {
-    let db = super::sqlite_edit::open_consistent(file)?;
-    let matrix = Matrix::open(&db, table, file)?;
+/// Opens a raster table of the GeoPackage `file` (`local` on disk; the first table when `table`
+/// is `None`) for reading by window: a tile pyramid is read a tile at a time, a gridded coverage
+/// whole.
+fn open_lazy_table(file: &str, local: &Path, table: Option<&str>) -> Result<crate::LazyRaster> {
+    let db = super::sqlite_edit::open_consistent(local)?;
+    let matrix = Matrix::open(&db, table, local)?;
     if matrix.gridded {
-        let mut ds = read_matrix(&db, matrix)?;
-        nodata::apply_pam(path, &mut ds);
+        let mut ds = read_matrix(&db, matrix, None)?;
+        nodata::apply_pam(file, &mut ds);
         return Ok(ds.into());
     }
-    let pyramid = Pyramid::new(&db, matrix)?;
-    let mut header = pyramid.matrix.dataset(&db, pyramid.bands, None)?;
-    let mut inputs = vec![path.to_string()];
-    inputs.extend(nodata::apply_pam(path, &mut header).map(|aux| aux.to_string_lossy().into_owned()));
+    let (pyramid, header, aux) = Pyramid::open(&db, matrix, Some(file))?;
+    let mut inputs = vec![file.to_string()];
+    inputs.extend(aux.map(|aux| aux.to_string_lossy().into_owned()));
     let source = TileSource { db: std::sync::Arc::new(db), pyramid: std::sync::Arc::new(pyramid), inputs };
     Ok(crate::LazyRaster::from_source(header, Box::new(source)))
 }
 
 /// Reads a raster table (the first when `table` is `None`).
 pub(crate) fn read_db(db: &Db, table: Option<&str>, path: &Path) -> Result<RasterDataset> {
-    read_matrix(db, Matrix::open(db, table, path)?)
+    read_matrix(db, Matrix::open(db, table, path)?, path.to_str())
 }
 
-/// Reads a raster table whole.
-fn read_matrix(db: &Db, matrix: Matrix) -> Result<RasterDataset> {
+/// Reads a raster table whole; the pixels no tile of a pyramid covers hold its nodata value, or
+/// that of the `.aux.xml` beside `pam` (see [`Pyramid::open`]).
+fn read_matrix(db: &Db, matrix: Matrix, pam: Option<&str>) -> Result<RasterDataset> {
     if !matrix.gridded {
-        let pyramid = Pyramid::new(db, matrix)?;
+        let (pyramid, ..) = Pyramid::open(db, matrix, pam)?;
         let top = pyramid.matrix.levels[0];
         let bands: Vec<usize> = (1..=pyramid.bands).collect();
         let data = pyramid.read(db, 0, crate::Window::full(top.cols, top.rows), &bands)?;
@@ -1142,6 +1162,11 @@ mod tests {
     /// tiles (32 x 32 pixels), without its tile (1, 1), and zoom level 0 of 2 x 2 tiles. `encode`
     /// encodes a tile's pixel-interleaved RGB samples.
     fn pyramid(encode: impl Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+        pyramid_with(encode, r#"<MDI key="BAND_COUNT">3</MDI><MDI key="NODATA_VALUE">7</MDI>"#)
+    }
+
+    /// [`pyramid`] with the `IMAGE_STRUCTURE` metadata items `items`.
+    fn pyramid_with(encode: impl Fn(&[u8]) -> Vec<u8>, items: &str) -> Vec<u8> {
         let mut tiles = Vec::new();
         for (z, n) in [(0, 2), (1, 4)] {
             for r in 0..n {
@@ -1156,8 +1181,8 @@ mod tests {
         let mut builder = super::super::vector::geopackage::Builder::new();
         let extent = [0., 0., 32., 32.];
         builder.add_tiles("rgb", "tiles", 0, extent, extent, &[(0, 2, 2, 8, 8, 2., 2.), (1, 4, 4, 8, 8, 1., 1.)], tiles).unwrap();
-        let md = r#"<GDALMultiDomainMetadata><Metadata domain="IMAGE_STRUCTURE"><MDI key="BAND_COUNT">3</MDI><MDI key="NODATA_VALUE">7</MDI></Metadata></GDALMultiDomainMetadata>"#;
-        builder.add_metadata("rgb", md.into());
+        let md = format!(r#"<GDALMultiDomainMetadata><Metadata domain="IMAGE_STRUCTURE">{items}</Metadata></GDALMultiDomainMetadata>"#);
+        builder.add_metadata("rgb", md);
         builder.finish().unwrap()
     }
 
@@ -1652,5 +1677,116 @@ mod tests {
             let err = read_db(&db, Some("grid"), Path::new("bad_tile_size.gpkg")).unwrap_err();
             assert!(matches!(err, Error::InvalidData(_)), "({tw}, {th}): expected InvalidData, got: {err:?}");
         }
+    }
+
+    /// The pixels no tile covers hold band 1's nodata value as GDAL 3.13.3 converts it to a byte
+    /// (rounded and clamped), the GeoPackage's or, when it records none, the `.aux.xml`'s, whole
+    /// and by window. The nodata value is reported as written.
+    #[test]
+    fn missing_tiles_hold_the_nodata_value_as_gdal_converts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = |rgb: &[u8]| encode_png(8, 8, 3, false, rgb).unwrap();
+        // (NODATA_VALUE, the sidecar's nodata, the nodata reported, the fill)
+        let cases = [
+            (Some("0.5"), None, Some(0.5), 1u8),
+            (Some("256"), None, Some(256.), 255),
+            (Some("-1"), None, Some(-1.), 0),
+            (Some("7"), Some(9), Some(7.), 7),
+            (None, Some(9), Some(9.), 9),
+            (None, None, None, 0),
+        ];
+        for (i, (recorded, sidecar, nodata, fill)) in cases.into_iter().enumerate() {
+            let path = dir.path().join(format!("{i}.gpkg"));
+            let recorded = recorded.map(|v| format!(r#"<MDI key="NODATA_VALUE">{v}</MDI>"#)).unwrap_or_default();
+            std::fs::write(&path, pyramid_with(png, &format!(r#"<MDI key="BAND_COUNT">3</MDI>{recorded}"#))).unwrap();
+            if let Some(v) = sidecar {
+                let xml = format!(r#"<PAMDataset><PAMRasterBand band="1"><NoDataValue>{v}</NoDataValue></PAMRasterBand></PAMDataset>"#);
+                std::fs::write(format!("{}.aux.xml", path.display()), xml).unwrap();
+            }
+            let path = path.to_str().unwrap();
+            let whole = crate::open_raster(path).unwrap();
+            // The missing tile (1, 1).
+            let window = LazyRaster::open(path).unwrap().read_window(Window::new(8, 8, 8, 8), &WindowOptions::default()).unwrap();
+            assert_eq!((whole.nodata(), window.nodata()), (nodata, nodata), "case {i}");
+            assert_eq!(whole.raster.data.to_f64_vec()[8 * 32 + 8], f64::from(fill), "case {i}");
+            assert_eq!(window.raster.data.to_f64_vec(), vec![f64::from(fill); 3 * 64], "case {i}");
+        }
+    }
+
+    /// Of the lower zoom levels that have tiles, the overviews stop after the first smaller than a
+    /// tile both ways, as in GDAL 3.13.3 (read-only opens): of 16, 8, 4 and 2 pixels with 8 x 8
+    /// tiles, the 2-pixel level is not one.
+    #[test]
+    fn overviews_stop_after_the_first_smaller_than_a_tile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("levels.gpkg");
+        let tile = encode_png(8, 8, 3, false, &[0; 192]).unwrap();
+        // Zoom levels 0 to 4, of 2 to 32 pixels: 16 to 1 units a pixel.
+        let matrices: Vec<_> = (0..5)
+            .map(|z| (z, [1, 1, 1, 2, 4][z as usize], [1, 1, 1, 2, 4][z as usize], 8, 8, f64::from(16 >> z), f64::from(16 >> z)))
+            .collect();
+        let tiles = (0..5).map(|z| (z, 0, 0, tile.clone())).collect();
+        let mut builder = super::super::vector::geopackage::Builder::new();
+        builder.add_tiles("rgb", "tiles", 0, [0., 0., 32., 32.], [0., 0., 32., 32.], &matrices, tiles).unwrap();
+        std::fs::write(&path, builder.finish().unwrap()).unwrap();
+        let lazy = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        assert_eq!((lazy.width(), lazy.overviews()), (32, vec![(16, 16), (8, 8), (4, 4)]));
+    }
+
+    /// A window of a tile pyramid is checked against the memory the process can use before it is
+    /// filled with the nodata value, even where no tile covers it (as the grid was before reads
+    /// went by window).
+    #[test]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn pyramid_window_is_checked_before_it_is_filled() {
+        const CHILD: &str = "TERRIO_TEST_GPKG_PYRAMID_MEMORY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "drivers::gpkg::tests::pyramid_window_is_checked_before_it_is_filled"])
+                .env(CHILD, "1")
+                .env_remove("TERRIO_MAX_DECLARED_BYTES")
+                .env_remove("TERRIO_MAX_BANDS")
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{}\n{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+            return;
+        }
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: valid pointers; only this isolated child's usable-memory policy is constrained.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_RSS, &mut limit), 0);
+            limit.rlim_cur = limit.rlim_max.min(128 << 20);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_RSS, &limit), 0);
+        }
+        // RGBA without tiles, nodata 7: 4 MB, then 144 MB.
+        for size in [1000i64, 6000] {
+            let mut builder = super::super::vector::geopackage::Builder::new();
+            let extent = [0., 0., size as f64, size as f64];
+            builder.add_tiles("rgba", "tiles", 0, extent, extent, &[(0, 1, 1, size, size, 1., 1.)], Vec::new()).unwrap();
+            let md = r#"<GDALMultiDomainMetadata><Metadata domain="IMAGE_STRUCTURE"><MDI key="NODATA_VALUE">7</MDI></Metadata></GDALMultiDomainMetadata>"#;
+            builder.add_metadata("rgba", md.into());
+            let db = Db::new(builder.finish().unwrap()).unwrap();
+            let result = read_db(&db, None, Path::new("empty.gpkg"));
+            if size == 1000 {
+                let RasterData::U8(values) = result.unwrap().raster.data else { panic!("expected Byte samples") };
+                assert!(values.len() == 4_000_000 && values.iter().all(|&v| v == 7));
+            } else {
+                let result = result.map(|_| ());
+                assert!(matches!(result, Err(Error::ResourceLimit(_))), "{result:?}");
+            }
+        }
+    }
+
+    /// A GeoTIFF named `.gpkg` opens by window as a GeoTIFF, as GDAL identifies a file by its
+    /// content; a `GPKG:` name is a GeoPackage's whatever the file holds.
+    #[test]
+    fn a_geotiff_named_gpkg_opens_by_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scene.gpkg");
+        let raster = common::make_raster(2, 1, 1, RasterData::U8(vec![3, 4]), common::NO_GEOTRANSFORM, Default::default(), None).unwrap();
+        std::fs::write(&path, super::super::gtiff_write::encode(&raster, &Default::default()).unwrap()).unwrap();
+        let ds = LazyRaster::open(path.to_str().unwrap()).unwrap().read().unwrap();
+        assert_eq!(ds.raster.data.to_f64_vec(), [3., 4.]);
+        assert!(LazyRaster::open(&format!("GPKG:{}:t", path.display())).is_err());
     }
 }

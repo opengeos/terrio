@@ -3602,9 +3602,11 @@ def suite_gpkg_tiles(ctx):
     for row in rows:
         status = IDENTICAL if row.get("status") == "identical" else DIFFERS
         suite.cases.append(Case("GeoPackage tiles", row["name"], status, row.get("detail", "missing comparison detail")))
-    if code:
-        errors = [f"{row['name']}: {row.get('detail', '')}" for row in rows if row.get("status") == "error"]
-        suite.error = tail(err) or "; ".join(errors) or "GeoPackage tile comparisons failed"
+    # A difference is a DIFFERS case; a fixture that could not be compared, or a failure no case
+    # explains, is a suite error.
+    errors = [f"{row['name']}: {row.get('detail', '')}" for row in rows if row.get("status") == "error"]
+    if errors or (code and not any(case.status == DIFFERS for case in suite.cases)):
+        suite.error = "; ".join(errors) or tail(err) or "GeoPackage tile comparisons failed"
     return suite
 
 
