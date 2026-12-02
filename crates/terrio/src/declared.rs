@@ -90,12 +90,15 @@ pub(crate) struct EagerBudget {
     max: u64,
     option: &'static str,
     held: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Set by [`EagerBudget::refusal`]: whether a raster was refused for this budget, rather than
+    /// for another bound, since [`EagerBudget::take_refused`] last read it.
+    refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl EagerBudget {
     /// A budget of `max` bytes, set by the option `option`, with nothing held.
     pub(crate) fn new(max: u64, option: &'static str) -> Self {
-        Self { max, option, held: Default::default() }
+        Self { max, option, held: Default::default(), refused: Default::default() }
     }
 
     /// The bytes left for another eager raster: `max` less what the holds account for.
@@ -108,6 +111,11 @@ impl EagerBudget {
         self.held.load(std::sync::atomic::Ordering::Acquire) > 0
     }
 
+    /// Whether this budget refused a raster since this was last asked, clearing it.
+    fn take_refused(&self) -> bool {
+        self.refused.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
     /// Accounts for `bytes` of an eager raster held open until the returned hold is dropped.
     pub(crate) fn hold(&self, bytes: u64) -> EagerHold {
         self.held.fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
@@ -118,6 +126,7 @@ impl EagerBudget {
     /// example `10 x 10 pixels in 1 band(s), 100 bytes`), or any eager raster when `None`, naming
     /// this budget's option.
     pub(crate) fn refusal(&self, declared: Option<&str>) -> Error {
+        self.refused.store(true, std::sync::atomic::Ordering::Release);
         let available = self.available();
         let limit = if available == self.max {
             format!("{}={}", self.option, self.max)
@@ -148,7 +157,7 @@ impl EagerBudget {
 
 /// Opens `path` for a reader that keeps the sources it opens (a VRT's): by window when its format
 /// allows, else under `budget` when one is given. A source that does not fit in what is held of
-/// `budget` calls `close_cached` to close the reader's sources (nested VRTs among them hold
+/// `budget` (refused by the budget, not by another bound) calls `close_cached` to close the reader's sources (nested VRTs among them hold
 /// their own eager sources), when `has_cached`, and is opened again. An eager source comes with
 /// its hold of `budget`, to keep while the source is kept.
 pub(crate) fn open_source_to_keep(
@@ -160,8 +169,10 @@ pub(crate) fn open_source_to_keep(
     let Some(budget) = budget else {
         return Ok((crate::open_raster_lazy(path)?, None));
     };
+    budget.take_refused();
     let source = match LazyRaster::open_with_eager_budget(path, budget) {
-        Err(Error::ResourceLimit(_)) if budget.is_held() && has_cached => {
+        // Refused by this budget, not by another bound such as `TERRIO_MAX_DECLARED_BYTES`.
+        Err(Error::ResourceLimit(_)) if budget.take_refused() && budget.is_held() && has_cached => {
             close_cached();
             LazyRaster::open_with_eager_budget(path, budget)?
         }
@@ -209,6 +220,32 @@ pub(crate) fn check_lazy(r: &LazyRaster) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::with_options;
+
+    #[test]
+    fn kept_sources_close_for_budget_refusals_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eager.asc");
+        let cfg = wbraster::RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::F32, ..Default::default() };
+        let raster = wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::F32(vec![1.0; 16])).unwrap();
+        crate::write_raster_dataset(&RasterDataset::new(raster, false), path.to_str().unwrap(), &Default::default()).unwrap();
+        let path = path.to_str().unwrap();
+        let budget = EagerBudget::new(64, "TEST_BUDGET");
+        let mut held = Some(budget.hold(32));
+        // Another bound refuses it: the kept sources stay open.
+        let mut closed = false;
+        let refused =
+            with_options(&[(MAX_DECLARED_BYTES_OPTION, "8")], || open_source_to_keep(path, Some(&budget), true, || closed = true));
+        assert!(matches!(refused, Err(Error::ResourceLimit(m)) if m.contains(MAX_DECLARED_BYTES_OPTION)));
+        assert!(!closed);
+        // The budget refuses it while held: the kept sources close, and it opens.
+        let opened = open_source_to_keep(path, Some(&budget), true, || {
+            closed = true;
+            held = None;
+        });
+        assert!(closed && held.is_none());
+        let (source, hold) = opened.unwrap();
+        assert!(!source.is_lazy() && hold.is_some());
+    }
 
     #[test]
     fn complex_component_counts_refuse_address_space_overflow() {
