@@ -494,12 +494,28 @@ fn translate_pixels(ds: &RasterDataset, o: &TranslateOptions, pixels: Option<Ras
     } else {
         bands.iter().map(|&b| ds.band_metadata.get(b - 1).cloned().unwrap_or_default()).collect()
     };
-    if out_type == r.data_type && o.scale.is_none() && o.exponent.is_none() {
-        // A copy of palette indices retains their color table. The lazy translation's
-        // second pass is such a copy after RasterIO has finished resampling.
-        if nearest && bands == [1] {
-            res.color_table.clone_from(&ds.color_table);
+    let retain_color_tables = retains_color_tables(r.data_type, out_type, o.scale.is_some(), o.exponent.is_some(), nearest, ds.complex);
+    if retain_color_tables {
+        // A copy of palette indices retains each selected band's color table. Band 1's single
+        // source of truth is `res.color_table`; bands 2+ live in `band_metadata[i].color_table`.
+        if let Some(first) = res.band_metadata.first_mut() {
+            first.color_table.clear();
         }
+        for (out_idx, &src_band) in bands.iter().enumerate() {
+            let table = ds.band_color_table(src_band);
+            if out_idx == 0 {
+                res.color_table = table.to_vec();
+            } else if let Some(md) = res.band_metadata.get_mut(out_idx) {
+                md.color_table = table.to_vec();
+            }
+        }
+    } else {
+        res.color_table.clear();
+        for band in &mut res.band_metadata {
+            band.color_table.clear();
+        }
+    }
+    if out_type == r.data_type && o.scale.is_none() && o.exponent.is_none() {
         res.metadata_domains = crate::dataset::selected_nbits(&ds.metadata_domains, &bands);
         // Aggregations such as SUM can leave the source's packed domain.
         // Inherit a width only when every output sample in that band still fits.
@@ -748,9 +764,45 @@ impl LazyRead {
                     band.items.retain(|(key, _)| !key.starts_with("STATISTICS_"));
                 }
             }
+            if retains_color_tables(
+                src.data_type(),
+                self.values.output_type.unwrap_or(src.data_type()),
+                self.values.scale.is_some(),
+                self.values.exponent.is_some(),
+                self.read.resampling == Resampling::Nearest,
+                src.is_complex(),
+            ) {
+                if let Some(&first_band) = self.read.bands.first() {
+                    header.color_table = src.band_color_table(first_band).to_vec();
+                }
+                if let Some(first) = header.band_metadata.first_mut() {
+                    first.color_table.clear();
+                }
+                for (out_idx, &src_band) in self.read.bands.iter().enumerate().skip(1) {
+                    if let Some(md) = header.band_metadata.get_mut(out_idx) {
+                        md.color_table = src.band_color_table(src_band).to_vec();
+                    }
+                }
+            } else {
+                header.color_table.clear();
+                for band in &mut header.band_metadata {
+                    band.color_table.clear();
+                }
+            }
         }
         header
     }
+}
+
+fn retains_color_tables(
+    src_type: DataType,
+    out_type: DataType,
+    scale_present: bool,
+    exponent_present: bool,
+    nearest: bool,
+    complex: bool,
+) -> bool {
+    out_type == src_type && !scale_present && !exponent_present && nearest && !complex
 }
 
 /// Plans [`translate_lazy`]: the output translated from the source read whole, or its read.
@@ -846,7 +898,8 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
         covers.then(|| (s[0] - d[0] * rx, s[1] - d[1] * ry, ow as f64 * rx, oh as f64 * ry))
     });
     let source_type = src.data_type();
-    let palette_read = matches!(resampling, Resampling::Average | Resampling::Rms) && src.level_has_color_table(level);
+    let palette_read =
+        matches!(resampling, Resampling::Average | Resampling::Rms) && bands.iter().any(|&b| src.level_band_has_color_table(b, level));
     let lazy = (src.is_lazy() || !overviews.is_empty() || palette_read)
         && request.is_some()
         && o.scale.is_none()

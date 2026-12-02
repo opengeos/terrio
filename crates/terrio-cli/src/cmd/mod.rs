@@ -64,6 +64,35 @@ thread_local! {
     static EXIT_CODE: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
+/// Arity of a global CLI flag (excluding `--flag=value` inline forms, which consume 0 extra
+/// tokens). Kept in one place so subcommand argument rewriters stay in sync with `Cli`.
+pub(crate) fn global_flag_arity(s: &str) -> Option<usize> {
+    match s {
+        "--json-usage" => Some(0),
+        "--threads" => Some(1),
+        _ if s.starts_with("--threads=") => Some(0),
+        _ => None,
+    }
+}
+
+/// Returns `(index, word)` pairs for UTF-8 arguments after the program name, skipping global CLI
+/// options (such as `--json-usage` and `--threads`).
+pub(crate) fn command_words(args: &[std::ffi::OsString]) -> Vec<(usize, &str)> {
+    let mut words = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        if let Some(s) = args[i].to_str() {
+            if let Some(arity) = global_flag_arity(s) {
+                i += 1 + arity;
+                continue;
+            }
+            words.push((i, s));
+        }
+        i += 1;
+    }
+    words
+}
+
 /// Parses an optional CRS argument.
 pub fn srs(s: &Option<String>) -> terrio::Result<Option<terrio::crs::SpatialRef>> {
     s.as_deref().map(terrio::crs::SpatialRef::parse).transpose()
@@ -89,6 +118,99 @@ pub fn quiet<T>(f: impl FnOnce() -> T) -> T {
 
 /// The largest file list [`expand_file_lists`] reads: about a million paths.
 pub const MAX_FILE_LIST: u64 = 64 << 20;
+
+/// The largest auxiliary text file (color maps, LUT configs, OGR schemas) read by CLI flags.
+pub const MAX_AUX_FILE: u64 = 16 << 20;
+
+/// The largest single KMZ resource file bundled via `--kmz-resource`.
+pub const MAX_KMZ_RESOURCE: u64 = 64 << 20;
+
+/// Whether this command is running as a restricted MCP tool call (`TERRIO_MCP_TOOL` set without
+/// `TERRIO_UI_TOOL`), where indirect file-list flags (`@FILE`, `--inputs`, `--mapping @file`) are
+/// refused so errors cannot disclose arbitrary local file contents.
+pub fn is_mcp_restricted() -> bool {
+    std::env::var_os("TERRIO_MCP_TOOL").is_some() && std::env::var_os("TERRIO_UI_TOOL").is_none()
+}
+
+/// Strips parse diagnostics when running under a restricted MCP tool call so arbitrary local
+/// file contents (color names, percentages, XML/QML text, or other echoed tokens) cannot be
+/// disclosed through error messages.
+pub fn redact_color_parse_error(err: terrio::Error) -> terrio::Error {
+    redact_color_parse_error_if(err, is_mcp_restricted())
+}
+
+fn redact_color_parse_error_if(err: terrio::Error, restricted: bool) -> terrio::Error {
+    if !restricted {
+        return err;
+    }
+    match err {
+        terrio::Error::Io(_) | terrio::Error::ResourceLimit(_) | terrio::Error::DecodedLimitExceeded { .. } | terrio::Error::Cancelled => {
+            err
+        }
+        terrio::Error::InvalidArgument(msg) if msg.starts_with("unknown color: ") => {
+            terrio::Error::InvalidArgument("unknown color in color file".into())
+        }
+        terrio::Error::InvalidArgument(msg) if msg.starts_with("wrong value for a percentage: ") => {
+            terrio::Error::InvalidArgument("wrong value for a percentage in color file".into())
+        }
+        terrio::Error::InvalidData(_) => terrio::Error::InvalidData("invalid color file".into()),
+        _ => terrio::Error::InvalidArgument("invalid color file".into()),
+    }
+}
+
+/// Reads a regular file up to `max_bytes` bytes without blocking on FIFOs or pipes (`O_NONBLOCK`
+/// on Unix), verifying regular-file metadata both before and after opening.
+pub fn read_regular_file_bytes(path: impl AsRef<std::path::Path>, max_bytes: u64, what: &str) -> terrio::Result<Vec<u8>> {
+    use std::io::Read;
+    let path = path.as_ref();
+    let shown = path.display();
+    let too_large = || {
+        let mib = max_bytes >> 20;
+        let limit = if mib > 0 && (mib << 20) == max_bytes { format!("{mib} MiB") } else { format!("{max_bytes} bytes") };
+        terrio::Error::InvalidArgument(format!("cannot read {what} {shown}: larger than {limit}"))
+    };
+    let meta = std::fs::metadata(path).map_err(|e| terrio::Error::InvalidArgument(format!("cannot read {what} {shown}: {e}")))?;
+    if !meta.is_file() {
+        return Err(terrio::Error::InvalidArgument(format!("cannot read {what} {shown}: not a regular file")));
+    }
+    if meta.len() > max_bytes {
+        return Err(too_large());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A path swapped for a FIFO after the metadata check must not block the open.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| terrio::Error::InvalidArgument(format!("cannot read {what} {shown}: {e}")))?;
+    let opened_meta = file.metadata().map_err(|e| terrio::Error::InvalidArgument(format!("cannot read {what} {shown}: {e}")))?;
+    if !opened_meta.is_file() {
+        return Err(terrio::Error::InvalidArgument(format!("cannot read {what} {shown}: not a regular file")));
+    }
+    if opened_meta.len() > max_bytes {
+        return Err(too_large());
+    }
+    // The size is checked again on the bytes read: the file may have grown since `metadata`,
+    // and a pseudo-file reports a size of 0 while it yields data without end.
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| terrio::Error::InvalidArgument(format!("cannot read {what} {shown}: {e}")))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+/// Reads a regular UTF-8 text file up to `max_bytes` bytes without blocking on FIFOs or pipes.
+pub fn read_regular_file_string(path: impl AsRef<std::path::Path>, max_bytes: u64, what: &str) -> terrio::Result<String> {
+    let path = path.as_ref();
+    let bytes = read_regular_file_bytes(path, max_bytes, what)?;
+    String::from_utf8(bytes)
+        .map_err(|_| terrio::Error::InvalidArgument(format!("cannot read {what} {}: not UTF-8 text (save it as UTF-8)", path.display())))
+}
 
 /// The inputs with each `@FILE` replaced by the paths listed in `FILE`, one per line, as GDAL's
 /// commands read `--input @filelist.txt`. Lines are trimmed and blank lines skipped; listed paths
@@ -131,8 +253,7 @@ pub fn expand_file_lists(inputs: &[String]) -> terrio::Result<Vec<String>> {
 /// `what` before touching the file, since errors would echo its lines; the browser UI's runs
 /// (`TERRIO_UI_TOOL` set) read them.
 pub fn read_list_text(list: &str, what: &str) -> terrio::Result<String> {
-    use std::io::Read;
-    if std::env::var_os("TERRIO_MCP_TOOL").is_some() && std::env::var_os("TERRIO_UI_TOOL").is_none() {
+    if is_mcp_restricted() {
         let hint = if what.starts_with("--inputs") {
             "pass each raster as a --raster argument"
         } else {
@@ -140,25 +261,7 @@ pub fn read_list_text(list: &str, what: &str) -> terrio::Result<String> {
         };
         return Err(terrio::Error::InvalidArgument(format!("{what} are not read in MCP tool calls: {hint}")));
     }
-    let meta = std::fs::metadata(list).map_err(|e| unreadable(list, e))?;
-    if !meta.is_file() {
-        return Err(unreadable(list, "not a regular file"));
-    }
-    if meta.len() > MAX_FILE_LIST {
-        return Err(unreadable(list, format_args!("larger than {} MiB", MAX_FILE_LIST >> 20)));
-    }
-    // The size is checked again on the bytes read: the file may have grown since `metadata`,
-    // and a pseudo-file reports a size of 0 while it yields data without end.
-    let mut text = String::new();
-    let read = std::fs::File::open(list).and_then(|f| f.take(MAX_FILE_LIST + 1).read_to_string(&mut text));
-    match read {
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err(unreadable(list, "not UTF-8 text (save it as UTF-8)")),
-        Err(e) => return Err(unreadable(list, e)),
-        Ok(_) if text.len() as u64 > MAX_FILE_LIST => {
-            return Err(unreadable(list, format_args!("larger than {} MiB", MAX_FILE_LIST >> 20)));
-        }
-        Ok(_) => {}
-    }
+    let text = read_regular_file_string(list, MAX_FILE_LIST, "the file list")?;
     Ok(text.strip_prefix('\u{feff}').map(String::from).unwrap_or(text))
 }
 
@@ -243,11 +346,6 @@ fn wildcard_match(pattern: &[char], name: &[char]) -> bool {
     pattern[p..].iter().all(|&c| c == '*')
 }
 
-/// The error for an `@FILE` input whose list cannot be used, because of `why`.
-fn unreadable(list: &str, why: impl std::fmt::Display) -> terrio::Error {
-    terrio::Error::InvalidArgument(format!("cannot read the file list {list}: {why}"))
-}
-
 /// The input path to open with `driver`: `gdal` (any case) forces the GDAL backend, which needs
 /// a build with the `gdal` feature; other names leave the path to terrio's format detection.
 pub fn with_driver(input: &str, driver: Option<&str>) -> terrio::Result<String> {
@@ -303,5 +401,77 @@ mod tests {
         // Backtracking stays quadratic at worst.
         let long = "a".repeat(5000);
         assert!(!matches("*a*a*a*a*a*b", &long));
+    }
+
+    #[test]
+    fn global_flag_arity_matches_cli_global_options() {
+        std::thread::Builder::new()
+            .stack_size(crate::STACK_SIZE)
+            .spawn(|| {
+                let command = <crate::Cli as clap::CommandFactory>::command();
+                for arg in command.get_arguments().filter(|a| a.is_global_set()) {
+                    let arity = if arg.get_action().takes_values() { arg.get_num_args().map_or(1, |r| r.max_values()) } else { 0 };
+                    for long in arg.get_long().into_iter().chain(arg.get_all_aliases().unwrap_or_default()) {
+                        assert_eq!(super::global_flag_arity(&format!("--{long}")), Some(arity), "--{long}");
+                        if arity > 0 {
+                            assert_eq!(super::global_flag_arity(&format!("--{long}=1")), Some(0), "--{long}=1");
+                        }
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn command_words_skips_global_flags_and_preserves_indices() {
+        let args: Vec<std::ffi::OsString> =
+            ["terrio", "--json-usage", "--threads", "2", "raster", "--threads=4", "translate", "in.tif"].iter().map(Into::into).collect();
+        assert_eq!(super::command_words(&args), vec![(4, "raster"), (6, "translate"), (7, "in.tif")]);
+    }
+
+    #[test]
+    fn regular_file_reader_refuses_directories_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = super::read_regular_file_string(dir.path(), 1024, "test file").unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        let path = dir.path().join("big.txt");
+        std::fs::write(&path, "abcdefghij").unwrap();
+        assert_eq!(super::read_regular_file_string(&path, 10, "test file").unwrap(), "abcdefghij");
+        let err = super::read_regular_file_string(&path, 9, "test file").unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn regular_file_reader_refuses_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path for `mkfifo`.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let err = super::read_regular_file_bytes(&fifo, 1024, "test file").unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn redact_color_parse_error_strips_echoed_tokens_only_when_restricted() {
+        let color_err = || terrio::Error::InvalidArgument("unknown color: SECRET_LINE".into());
+        let pct_err = || terrio::Error::InvalidArgument("wrong value for a percentage: 999%".into());
+        let xml_err = || terrio::Error::InvalidData("XML: unresolved entity reference &SECRET_ENTITY;".into());
+        let other_parse = || terrio::Error::InvalidArgument("unexpected token 'SECRET_TOKEN' on line 1".into());
+        let io_err = || terrio::Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
+        assert_eq!(super::redact_color_parse_error_if(color_err(), false).to_string(), "unknown color: SECRET_LINE");
+        assert_eq!(super::redact_color_parse_error_if(color_err(), true).to_string(), "unknown color in color file");
+        assert_eq!(super::redact_color_parse_error_if(pct_err(), false).to_string(), "wrong value for a percentage: 999%");
+        assert_eq!(super::redact_color_parse_error_if(pct_err(), true).to_string(), "wrong value for a percentage in color file");
+        assert_eq!(super::redact_color_parse_error_if(xml_err(), false).to_string(), "XML: unresolved entity reference &SECRET_ENTITY;");
+        assert_eq!(super::redact_color_parse_error_if(xml_err(), true).to_string(), "invalid color file");
+        assert_eq!(super::redact_color_parse_error_if(other_parse(), true).to_string(), "invalid color file");
+        assert_eq!(super::redact_color_parse_error_if(io_err(), true).to_string(), "missing");
     }
 }

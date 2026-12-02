@@ -5,6 +5,7 @@
 //! is packed anew, including overflow chains, with new schema root pointers and pointer maps.
 use super::sqlite::varint;
 use super::vector::sqlite::{self as writer, PageStore};
+use crate::vector::cursor::DecodeBudget;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,14 +28,25 @@ fn serial_size(serial: u64) -> Result<usize> {
 }
 /// Raw record field ranges; UTF-16 text and expression keys are never re-encoded.
 fn fields(record: &[u8]) -> Result<Vec<(u64, std::ops::Range<usize>)>> {
+    bounded_fields(record, None)
+}
+
+/// As [`fields`], refusing a record with more than `max_columns` fields before growing the list.
+fn bounded_fields(record: &[u8], max_columns: Option<usize>) -> Result<Vec<(u64, std::ops::Range<usize>)>> {
     let (header, mut cursor) = varint(record, 0).ok_or_else(|| bad("record header"))?;
     let header = usize::try_from(header).map_err(|_| bad("record header size"))?;
     if header < cursor || header > record.len() {
         return Err(bad("record header bounds"));
     }
     let mut offset = header;
-    let mut fields = Vec::new();
+    let mut fields = match max_columns {
+        Some(max) => Vec::with_capacity(max.min(header - cursor)),
+        None => Vec::new(),
+    };
     while cursor < header {
+        if max_columns.is_some_and(|max| fields.len() >= max) {
+            return Err(bad("record has more columns than declared"));
+        }
         let (serial, length) = varint(record, cursor).ok_or_else(|| bad("record serial type"))?;
         if serial < 0 || cursor + length > header {
             return Err(bad("record serial type bounds"));
@@ -590,59 +602,121 @@ impl MapSource<'_> {
 /// Decode an encoded SQLite record with the database's declared text encoding. Unlike the
 /// permissive display reader, validation reports truncated fields and invalid text.
 pub(crate) fn decode_record(record: &[u8], encoding: u32) -> Result<Vec<super::sqlite::Value>> {
-    decode(record, encoding, false)
+    decode_columns(record, encoding, RecordMode::Strict, None, None, None)
 }
 
 /// As [`decode_record`], but invalid text becomes U+FFFD for display reads. This does not
 /// preserve raw SQLite text bytes. Malformed records remain errors.
 pub(crate) fn decode_record_lossy(record: &[u8], encoding: u32) -> Result<Vec<super::sqlite::Value>> {
-    decode(record, encoding, true)
+    decode_columns(record, encoding, RecordMode::Lossy, None, None, None)
 }
 
-fn decode(record: &[u8], encoding: u32, lossy: bool) -> Result<Vec<super::sqlite::Value>> {
+/// How a record decoder treats invalid text and stored REAL NaN values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordMode {
+    /// Invalid text is an error. A stored REAL NaN reads as NULL, as SQLite exposes it.
+    Strict,
+    /// Invalid text becomes U+FFFD for display reads. A stored REAL NaN reads as NULL.
+    Lossy,
+    /// As [`RecordMode::Strict`], but a stored REAL NaN is an error because NULL would not
+    /// preserve it. Feature cursors decode attribute values this way.
+    Preserving,
+}
+
+/// Decodes at most `max_columns` fields as `mode` says, leaving field `omit` NULL without
+/// allocating its value, and charging owned allocations to `budget` when one is given.
+pub(crate) fn decode_record_projected(
+    record: &[u8],
+    encoding: u32,
+    mode: RecordMode,
+    max_columns: usize,
+    omit: Option<usize>,
+    budget: Option<&mut DecodeBudget>,
+) -> Result<Vec<super::sqlite::Value>> {
+    decode_columns(record, encoding, mode, Some(max_columns), omit, budget)
+}
+
+fn decode_columns(
+    record: &[u8],
+    encoding: u32,
+    mode: RecordMode,
+    max_columns: Option<usize>,
+    omit: Option<usize>,
+    mut budget: Option<&mut DecodeBudget>,
+) -> Result<Vec<super::sqlite::Value>> {
     use super::sqlite::Value;
-    fields(record)?
-        .into_iter()
-        .map(|(serial, range)| {
-            let bytes = &record[range];
-            Ok(match serial {
-                0 => Value::Null,
-                // Big-endian two's complement, 1 to 8 bytes.
-                1..=6 => Value::Int(bytes.iter().fold(if bytes[0] & 0x80 != 0 { -1 } else { 0 }, |v, b| (v << 8) | i64::from(*b))),
-                // SQLite exposes a stored NaN REAL as SQL NULL, including in view expressions.
-                7 => match f64::from_bits(u64::from_be_bytes(bytes.try_into().map_err(|_| bad("record real"))?)) {
-                    x if x.is_nan() => Value::Null,
-                    x => Value::Real(x),
-                },
-                8 => Value::Int(0),
-                9 => Value::Int(1),
-                serial if serial % 2 == 0 => Value::Blob(bytes.to_vec()),
-                _ => Value::Text(match encoding {
-                    1 if lossy => String::from_utf8_lossy(bytes).into_owned(),
-                    1 => std::str::from_utf8(bytes).map_err(|_| bad("invalid UTF-8 record text"))?.to_owned(),
-                    2 | 3 => {
-                        let (words, rest) = bytes.as_chunks::<2>();
-                        if !rest.is_empty() && !lossy {
-                            return Err(bad("odd UTF-16 record length"));
-                        }
-                        let units =
-                            words.iter().map(|pair| if encoding == 2 { u16::from_le_bytes(*pair) } else { u16::from_be_bytes(*pair) });
-                        let mut text = String::with_capacity(bytes.len());
-                        for unit in char::decode_utf16(units) {
-                            text.push(unit.or_else(|_| {
-                                if lossy { Ok(char::REPLACEMENT_CHARACTER) } else { Err(bad("invalid UTF-16 record text")) }
-                            })?);
-                        }
-                        if !rest.is_empty() {
-                            text.push(char::REPLACEMENT_CHARACTER);
-                        }
-                        text
+    let lossy = mode == RecordMode::Lossy;
+    if let Some(budget) = &mut budget {
+        let columns = max_columns.unwrap_or(usize::MAX);
+        budget.claim_vec::<(u64, std::ops::Range<usize>)>(columns)?;
+        budget.claim_vec::<Value>(columns)?;
+    }
+    let bounded = budget.is_some();
+    let fields = bounded_fields(record, max_columns)?;
+    let count = fields.len();
+    let decoded = fields.into_iter().enumerate().map(|(column, (serial, range))| {
+        if omit == Some(column) {
+            return Ok(Value::Null);
+        }
+        let bytes = &record[range];
+        let mut text_capacity = bytes.len();
+        if let Some(budget) = &mut budget {
+            if serial >= 13 && serial % 2 == 1 && matches!(encoding, 2 | 3) {
+                // Each UTF-16 code unit decodes to no more than three UTF-8 bytes.
+                text_capacity = bytes.len().div_ceil(2).saturating_mul(3);
+            }
+            if serial >= 12 {
+                budget.claim(text_capacity)?;
+            }
+        }
+        Ok(match serial {
+            0 => Value::Null,
+            // Big-endian two's complement, 1 to 8 bytes.
+            1..=6 => Value::Int(bytes.iter().fold(if bytes[0] & 0x80 != 0 { -1 } else { 0 }, |v, b| (v << 8) | i64::from(*b))),
+            // SQLite exposes a stored NaN REAL as SQL NULL, including in view expressions.
+            7 => match f64::from_bits(u64::from_be_bytes(bytes.try_into().map_err(|_| bad("record real"))?)) {
+                x if x.is_nan() && mode == RecordMode::Preserving => {
+                    return Err(bad("stored REAL NaN cannot be read as a GeoPackage attribute"));
+                }
+                x if x.is_nan() => Value::Null,
+                x => Value::Real(x),
+            },
+            8 => Value::Int(0),
+            9 => Value::Int(1),
+            serial if serial % 2 == 0 => Value::Blob(bytes.to_vec()),
+            _ => Value::Text(match encoding {
+                1 if lossy => String::from_utf8_lossy(bytes).into_owned(),
+                1 => std::str::from_utf8(bytes).map_err(|_| bad("invalid UTF-8 record text"))?.to_owned(),
+                2 | 3 => {
+                    let (words, rest) = bytes.as_chunks::<2>();
+                    if !rest.is_empty() && !lossy {
+                        return Err(bad("odd UTF-16 record length"));
                     }
-                    _ => return Err(bad("unknown text encoding")),
-                }),
-            })
+                    let units = words.iter().map(|pair| if encoding == 2 { u16::from_le_bytes(*pair) } else { u16::from_be_bytes(*pair) });
+                    let mut text = String::with_capacity(text_capacity);
+                    for unit in char::decode_utf16(units) {
+                        text.push(
+                            unit.or_else(|_| if lossy { Ok(char::REPLACEMENT_CHARACTER) } else { Err(bad("invalid UTF-16 record text")) })?,
+                        );
+                    }
+                    if !rest.is_empty() {
+                        text.push(char::REPLACEMENT_CHARACTER);
+                    }
+                    text
+                }
+                _ => return Err(bad("unknown text encoding")),
+            }),
         })
-        .collect()
+    });
+    if bounded {
+        let mut row = Vec::with_capacity(count);
+        for value in decoded {
+            row.push(value?);
+        }
+        Ok(row)
+    } else {
+        decoded.collect()
+    }
 }
 
 /// Inspect every encoded table/index and page owner without allocating a replacement image.

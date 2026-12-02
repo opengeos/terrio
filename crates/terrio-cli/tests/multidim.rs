@@ -182,3 +182,114 @@ fn mosaics_cli_tiles_and_preserves_existing_output_on_rejection() {
     assert!(!run().status.success());
     assert_eq!(std::fs::read(output).unwrap(), before);
 }
+
+#[test]
+fn incremental_schema_windows_and_shared_append_are_exposed_by_cli_and_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("incremental.nc");
+    let schema = dir.path().join("schema.json");
+    std::fs::write(
+        &schema,
+        serde_json::to_vec(&json!({
+            "dimensions":[{"name":"time","size":0,"unlimited":true,"indexing_variable":"time"},{"name":"x","size":2}],
+            "arrays":[{"name":"time","data_type":"Int64","dimensions":["time"],"chunks":[3]},
+            {"name":"mask","data_type":"Byte","dimensions":["time","x"],"chunks":[3,2],"attributes":{"_FillValue":255}}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_terrio")).args(args).output().unwrap();
+    assert!(run(&["mdcreate", path.to_str().unwrap(), schema.to_str().unwrap(), "--deflate", "1"]).status.success());
+    std::fs::write(dir.path().join("time.bin"), 9007199254741001i64.to_le_bytes()).unwrap();
+    std::fs::write(dir.path().join("mask.bin"), [0, 1]).unwrap();
+    let batches = dir.path().join("batches.json");
+    std::fs::write(
+        &batches,
+        serde_json::to_vec(&json!([
+            {"array":"time","data_type":"Int64","shape":[1],"data":"time.bin"},
+            {"array":"mask","data_type":"Byte","shape":[1,2],"data":"mask.bin"}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    // Data paths stay beside the batch list: absolute and parent-relative paths are refused
+    // before the file is opened for update.
+    let before = std::fs::read(&path).unwrap();
+    let escaped = dir.path().join("escaped.json");
+    for data in [dir.path().join("time.bin").to_str().unwrap().to_owned(), "../time.bin".to_owned(), "sub/../time.bin".to_owned()] {
+        std::fs::write(
+            &escaped,
+            serde_json::to_vec(&json!([
+                {"array":"time","data_type":"Int64","shape":[1],"data":data},
+                {"array":"mask","data_type":"Byte","shape":[1,2],"data":"mask.bin"}
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let output = run(&["mdappend", path.to_str().unwrap(), "--dimension", "time", "--batches", escaped.to_str().unwrap()]);
+        assert!(!output.status.success(), "{data} was accepted");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("relative to the batch file"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    let output = run(&["mdappend", path.to_str().unwrap(), "--dimension", "time", "--batches", batches.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    std::fs::write(dir.path().join("mask.bin"), [8]).unwrap();
+    let output = run(&[
+        "mdwrite",
+        path.to_str().unwrap(),
+        "--array",
+        "mask",
+        "--start",
+        "0,1",
+        "--shape",
+        "1,1",
+        "--data-type",
+        "Byte",
+        "--data",
+        dir.path().join("mask.bin").to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    // Window data must be a regular file of exactly the declared size; a device is never read.
+    let before = std::fs::read(&path).unwrap();
+    std::fs::write(dir.path().join("long.bin"), [1, 2]).unwrap();
+    let long = dir.path().join("long.bin");
+    let mut rejected = vec![(long.to_str().unwrap().to_owned(), "need 1")];
+    if cfg!(unix) {
+        rejected.push(("/dev/zero".to_owned(), "regular file"));
+    }
+    for (data, message) in rejected {
+        let output = run(&[
+            "mdwrite",
+            path.to_str().unwrap(),
+            "--array",
+            "mask",
+            "--start",
+            "0,1",
+            "--shape",
+            "1,1",
+            "--data-type",
+            "Byte",
+            "--data",
+            &data,
+        ]);
+        assert!(!output.status.success(), "{data} was accepted");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(message), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    let ds = terrio::multidim::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(ds.array("time").unwrap().read().unwrap().values().unwrap(), json!([9007199254741001i64]));
+    assert_eq!(ds.array("mask").unwrap().read().unwrap().values().unwrap(), json!([0, 8]));
+    assert!(!run(&["mdcreate", path.to_str().unwrap(), schema.to_str().unwrap()]).status.success());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_terrio")).arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+    let response: Value = serde_json::from_str(&BufReader::new(child.stdout.take().unwrap()).lines().next().unwrap().unwrap()).unwrap();
+    for name in ["mdcreate", "mdwrite", "mdappend"] {
+        let tool = response["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], false);
+    }
+    assert!(child.wait().unwrap().success());
+}

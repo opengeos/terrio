@@ -1,6 +1,6 @@
 //! The COG writer that writes a few rows at a time: `terrio.rio`'s COG writes stream through it.
 
-use crate::raster::{GcpTuple, parse_band_metadata, parse_gcps, raster_array_data, string_pairs, write_options};
+use crate::raster::{GcpTuple, parse_band_metadata, parse_gcps, promote_band1_color_table, raster_array_data, string_pairs, write_options};
 use crate::{PyResultExt, invalid, with_warnings};
 use numpy::{PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
@@ -107,7 +107,7 @@ impl PyCogWriter {
         let mut o = write_options(Some("COG"), compress, None, bigtiff)?;
         o.creation_options = crate::raster::validated_creation_options(options)?;
         o.band_metadata = band_metadata.unwrap_or_default().iter().map(parse_band_metadata).collect::<PyResult<_>>()?;
-        o.color_table = colormap.unwrap_or_default();
+        o.color_table = promote_band1_color_table(&mut o.band_metadata, colormap.unwrap_or_default())?;
         o.gcps = parse_gcps(gcps);
         o.rpc = rpc.unwrap_or_default();
         o.overview_resampling = overview_resampling;

@@ -45,6 +45,15 @@ M), typed attributes and a schema. Point clouds use a columnar `PointCloud` mode
 `PointCloudReader`, and multidimensional scientific stores expose hierarchical `multidim::Group`
 and `multidim::Array` views (`MdArray` in JavaScript) alongside their 2D raster views.
 
+Native incremental NetCDF-4 writes live in `multidim::netcdf_writer`: `rust-hdf5` owns HDF5
+encoding/chunk indexes; Terrio owns numeric schema validation, typed attributes and NetCDF
+dimension-scale relationships. Payload-free declarations use the existing multidimensional
+model. Native numeric snapshots copy source windows through that writer. The existing encoder
+retains explicit byte/WASM exports and compound-attribute snapshots. Updates require exclusive
+access and prevalidate complete shared-record batches; they provide no application transaction,
+locking/recovery policy or crash rollback. New outputs stage privately until successful close.
+
+
 ## Building on whitebox_next_gen
 
 The `wbraster`, `wbvector` and `wbprojection` crates supply the data model, many codecs and a
@@ -75,14 +84,25 @@ uses `par`'s functions: `par::map_range`, `par::for_each_owned` and the like for
 or a dependency that uses rayon by itself. `clippy.toml` disallows rayon's global-pool functions
 and parallel iterators everywhere else.
 
-Rust applications can call `terrio::set_max_threads(n)` once before the native pool starts.
-This sets the pool size in the process and its forked children and overrides `RAYON_NUM_THREADS`.
-Native GeoTIFF reads also count the caller when decoding chunks alongside placement.
-Band-copy workers share the explicit decode budget and join before a fork. With a
-limit of two, one thread decodes while the caller places the chunks. Codecs that use the pool
-start there from the primary reader instead. Concurrent readers still fall back to their own
-calling threads when the shared decode budget is in use. Network request workers, streaming
-pipelines and external backends have separate thread policies.
+Rust and Python applications can call `terrio::set_max_threads(n)` (`terrio.set_max_threads(n)`)
+once before the native pool starts, and inspect the configured cap with `terrio::max_threads()`
+(`terrio.max_threads()`). This sets the pool size in the process and its forked children and
+overrides `RAYON_NUM_THREADS`. The standalone `terrio` CLI binary exposes this cap via the global
+`--threads N` option (forwarded to child processes by `terrio mcp` and `terrio ui`), while
+in-process library and Python `cli_main` invocations apply `--threads N` as a scoped limit without
+mutating the host process's pool cap.
+
+For per-call limits without shrinking the process pool, `terrio::with_thread_limit(n, f)`
+(`with terrio.thread_limit(n):` in Python) bounds the
+calling thread's data-parallel work (overviews, warps, rasterization, etc.) and GeoTIFF chunk
+decoding/band-copy workers to at most `n` threads (composing nested scopes and any process cap
+by taking the minimum), while leaving other threads unaffected. Native GeoTIFF reads count the
+caller when decoding chunks alongside placement. Band-copy workers share the explicit or scoped
+decode budget and join before a fork. With a limit of two, one thread decodes while the caller
+places the chunks. Codecs that use the pool (`jpeg-decoder`, `jxl-oxide`) run from the primary
+reader under a cap and follow the process-wide pool size. Concurrent readers still fall back to
+their own calling threads when the shared decode budget is in use. Network request workers,
+streaming pipelines and external backends have separate thread policies.
 
 ## Pure Rust
 

@@ -69,6 +69,27 @@ geometry. SQLite and GDAL also validate the copy. JSON subtype selection uses
 the schema extension's `application/json` declaration, including for all-null
 columns. Unmarked text with identical content remains an ordinary string.
 
+## Declared FlatGeobuf output
+
+`cargo test -p terrio --lib stream::flatgeobuf` checks the stored header, types,
+coordinate vectors, order, index policy and spatial filtering. It also exercises
+value and size refusals, preservation of an existing destination, and temporary
+file cleanup. The `flatgeobuf-output` conformance suite opens a Terrio-written
+empty and populated Polygon ZM layer in GDAL. It checks exact Int16, Float32 and
+Boolean subtypes, values, coordinate bits and unindexed order. GDAL 3.10.3
+exposes the native FlatGeobuf JSON column as an ordinary String. The GDAL
+comparison checks the JSON text and accepts String with or without the JSON
+subtype. The Rust header check requires the native FlatGeobuf JSON column type.
+The suite compares every feature
+of two Terrio-written copies of `UScounties.fgb` with the source in GDAL, including
+a spatial filter on the indexed copy.
+
+```sh
+cargo build --release
+cargo build --release -p terrio --example flatgeobuf_output
+python scripts/conformance.py ../terrio-data --only flatgeobuf-output --strict
+```
+
 ## Grid confinement and diagnostics
 
 `python -m pytest python/tests/test_grid_policy.py` checks the Python confinement
@@ -520,6 +541,21 @@ filter, compare a rotated storage layout, and retain finite-clipping controls
 for regional sources. A full-world filter on constant rows gives the global
 mean. These replace finite-edge expectations that conflict with periodic
 source extension, across both kernel versions and exact/approximate transforms.
+
+## Declared vector feature cursors
+
+`cargo test -p terrio --lib vector::cursor::tests` checks empty declarations, exact
+ring coordinates, both FlatGeobuf index modes, signed GeoPackage IDs, locators,
+and refusal of oversized or unsupported records. `cargo test -p terrio --test
+vector_cursor_limits` tests a FlatGeobuf record with repeated references to one
+coordinate array. On Linux, an isolated subprocess verifies refusal before the
+decoded array would exceed its address-space limit. The `vector-cursor` conformance
+suite compares the Rust cursor's declared field names and types, CRS authority
+code, native GeoPackage IDs, field values, and geometry WKB against GDAL/OGR. It
+uses `UScounties.fgb`, `countries.gpkg`, and an unindexed FlatGeobuf written by
+GDAL from `countries.geojson` in a temporary directory. Run
+`python scripts/conformance.py DATA --only vector-cursor --strict` with the GDAL
+Python bindings installed. The real-data check only runs on explicit request.
 
 ## Vector source ranges
 
@@ -1530,6 +1566,7 @@ large compressed GeoTIFF. Here `default` selects the environment's ordinary pool
 cargo build --release -p terrio --example thread_limit_latency
 RAYON_NUM_THREADS=8 target/release/examples/thread_limit_latency terrain.tif default 15
 RAYON_NUM_THREADS=8 target/release/examples/thread_limit_latency terrain.tif 2 15
+RAYON_NUM_THREADS=8 target/release/examples/thread_limit_latency terrain.tif scoped:2 15
 ```
 
 The example disables terrio's decoded-block cache, warms the file cache and reports median and
@@ -2805,6 +2842,27 @@ Moving to another level still reads that image's directory and tables (the
 multi-chunk window of a local file or bytes in memory each open a decoder,
 which reads the first image's tables (and the level's). Opening is unchanged.
 
+## PAM band metadata (#1460)
+
+Band descriptions, scales, offsets, units and metadata items (default and named
+domains) in `.aux.xml` sidecars are read as GDAL 3.13.2 reads them, for GeoTIFF
+and the formats read through PAM. `crates/terrio/tests/pam_band_metadata.rs`
+holds frozen references measured with GDAL on the files the tests write: a
+sidecar overrides a GeoTIFF's `GDAL_METADATA` item by item (keys compared
+without case), and band by band for description, scale/offset and unit; a
+`<Scale>` without `<Offset>` (or the reverse) sets the other to 1 or 0; items
+come back sorted by upper-cased key. Writers that already emit a sidecar keep
+these items, without a scale of 1 or an offset of 0, as GDAL writes them.
+
+The `pam-metadata` conformance suite compares `terrio info --json` with
+`gdalinfo -json` on GDAL-written sidecars (GeoTIFF, PNG, EHdr, JPEG), a
+sidecar over a GeoTIFF's tag, a PNG copy terrio writes and the real files with
+sidecars, exactly:
+
+```sh
+python scripts/conformance.py ../terrio-data --only pam-metadata --strict
+```
+
 ## Floating-point window reads (#422)
 
 ```sh
@@ -2860,6 +2918,17 @@ python scripts/make_resampled_reads_fixtures.py --check-rasterio # rasterio
 python scripts/make_resampled_reads_fixtures.py --integer-windows # GDAL 3.13.2
 python scripts/conformance.py ../terrio-data --only translate-overviews
 ```
+
+The `integer-nodata-masks` conformance suite compares native Int64 and UInt64
+GeoTIFF samples and masks with GDAL. It covers adjacent values beyond double
+precision in full, cropped, overview, and nearest reads, plus nodata weights in
+an Average read. The real-data case uses a window of `landsat7.tif` and a UInt64
+derivative of its samples. Local reference validation uses GDAL 3.10.3 and 3.12.1.
+
+The Node.js regression `native 64-bit TIFF nodata masks preserve exact integer tags`
+checks signed/unsigned BigInt pixels, native ASCII nodata tags, cropped masks and
+combined reads through the WebAssembly bindings. Its four synthetic TIFF fixtures
+were independently checked with GDAL 3.10.3.
 
 `scripts/make_resampled_reads_fixtures.py` writes small GeoTIFFs with GDAL and, for 238 cases (a
 file, bands, a window, an output size, a resampling, an overview selection), the pixels and mask
@@ -4645,3 +4714,64 @@ checks 12-band pixel-interleaved windows with caps of 1, 2 and 16, concurrent re
 and reads after fork. Decoder and band-copy workers share the cap, counting the caller.
 Pending-fork and occupied-pool controls check serial fallback and copy completion without
 waiting for the CPU pool.
+
+
+## Incremental NetCDF-4 writes
+
+`cargo test -p terrio --test netcdf_incremental` exercises metadata-only declarations,
+compressed out-of-order/overlapping windows, cross-chunk and partial edges, skipped typed fill,
+scalar CRS, repeated dimensions, inherited dimension identity, exact signed Int64 values above
+2^53, numeric attribute widths, empty/nonempty append and two update reopens. The prior byte
+encoder supplies version-1 chunk B-tree input. Batch/window validation failures preserve extents
+and values, dropped creations remain unpublished, and a concurrently created destination is
+never replaced. Model-only two-dimensional and scalar auxiliary coordinates survive native
+creation, streamed snapshots, byte reopening and Zarr exports. Group-shadowed conflicting
+declarations, unresolved model references and mismatched `_FillValue` types are refused before
+creating output; compatible explicit coordinate attributes retain their text. Declared empty
+arrays and zero-count views refuse reads, while backed empty views succeed. Unix permission
+checks compare streamed and compound-buffered output with ordinary file creation under inherited
+permissions and child-process umasks 022, 027, 077, 0200 and 0700, and check private staging cleanup.
+`cargo test -p terrio-cli --test multidim` covers schema/window/append commands
+and MCP discovery/write annotations. Python checks the same APIs, dtype mismatches, inconsistent
+record counts, fill, exact integers and byte-order normalization with
+`python -m pytest python/tests/test_netcdf_incremental.py python/tests/test_multidim.py`.
+
+Existing multidimensional snapshot and NetCDF reader tests remain required: they cover native
+numeric and compound attribute snapshots (the latter use the compatible buffered encoder),
+classic CDF and explicit byte exports. Library WASM builds and existing Node multidimensional
+read/byte-export tests confirm that the native filesystem dependency does not enter WASM.
+Native oracle and resource-measurement evidence is recorded separately from these portable tests;
+prevalidation does not qualify an I/O failure as atomic or a process interruption as recoverable.
+
+The synthetic native comparison requires NumPy, h5py and netCDF4-python, with no downloaded
+data or GDAL. Run `python scripts/compare_incremental_netcdf.py --terrio target/release/terrio --json`
+or `python scripts/conformance.py . --only netcdf-incremental` with the intended binary selected.
+It reads all three mask resolutions with both native libraries, checks actual HDF5 scale targets,
+exact numeric types/attributes/fill/coordinates, overlapping edge windows and streamed copies,
+and appends complete batches to empty and populated netCDF-C files across two reopens.
+The rejected-only native update must preserve the complete original file bytes.
+An auxiliary-coordinate case checks model-only two-dimensional lat/lon and scalar height,
+group-shadowed parent references, compatible explicit aliases and native snapshot metadata
+with both libraries. Contradictory associations and mismatched fill types must fail before creation.
+The private source-window regression records logical reads of a 16 MiB array, for explicit and
+inferred chunks. A separate 16 MiB NetCDF payload uses counted reader storage to bound both the
+largest physical range and total transferred bytes during a native snapshot.
+
+The counted snapshot fixture measured 25,189,718 encoded source bytes and 16,777,216 numeric
+payload bytes. Copying requested 25,628,672 source bytes after metadata, with a largest physical
+range of 32,768 bytes. These counts include chunk-index traffic and qualify the fixture's I/O;
+they do not promise that index memory or I/O is constant for arbitrary files.
+
+The same native script includes an explicitly synthetic IMERG-layout HDF5 group: `Grid/lat`,
+`Grid/lon`, and `Grid/precipitation` in time/lon/lat storage order, Float32 `mm/hr`, typed -9999
+fill and valid zero. It checks a selected read and streamed NetCDF copy against the native
+libraries, and refuses updates to the raw anonymous-axis HDF input before mutation. This fixture
+does not qualify an actual IMERG provider granule or regional acquisition/registration route.
+
+An optimized Linux run declared a 16 GiB UInt8 array (`[64, 16384, 16384]`, chunks
+`[1, 256, 256]`, DEFLATE level 1) and submitted 1 GiB through a reused 8 MiB buffer, writing
+four frames in 512-row stripes with alternating zero/xorshift-generated samples. Peak RSS was
+24,636 KiB (about 24.1 MiB), process runtime 23.2096 s, and finalized output 985,687,942 bytes.
+The source was generated in memory, with no source-file I/O; the counted-storage copy above
+measures read traffic separately. This is one shared-host measurement, with no cross-library
+speed or compression comparison. Index memory remains dependent on the file's chunk layout.
