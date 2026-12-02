@@ -4133,11 +4133,12 @@ def suite_flatgeobuf_output(ctx):
         suite.skipped = "needs UScounties.fgb (scripts/fetch_test_data.sh)"
         return suite
     suite.reference = f"GDAL {gdal.__version__} (FlatGeobuf)"
+    # Prefer Cargo, which rebuilds the example when the source changed; a prebuilt example may be stale.
     probe = Path(ctx.terrio).parent / "examples" / ("flatgeobuf_output.exe" if os.name == "nt" else "flatgeobuf_output")
-    if probe.is_file():
-        cmd = [str(probe)]
-    elif shutil.which("cargo"):
+    if shutil.which("cargo"):
         cmd = ["cargo", "run", "--release", "--locked", "-p", "terrio", "--example", "flatgeobuf_output", "--"]
+    elif probe.is_file():
+        cmd = [str(probe)]
     else:
         suite.skipped = "needs the flatgeobuf_output Rust example or Cargo"
         return suite
