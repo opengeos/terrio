@@ -3260,8 +3260,8 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, compression: O
 
 /// Writes a raster as a Zarr group (see the module's documentation), with GDAL's creation options
 /// `FORMAT` (`ZARR_V2`, the default, or `ZARR_V3`), `COMPRESS` (`NONE`, `GZIP`, `ZSTD`, and `ZLIB`
-/// in v2; `compression` is preferred to it) and `GEOREFERENCING_CONVENTION` (`GDAL`, `SPATIAL_PROJ` or
-/// `CF`), and terrio's `OVERVIEW_LEVELS` and `OVERVIEW_RESAMPLING`.
+/// in v2; the `compression` argument takes precedence over it) and `GEOREFERENCING_CONVENTION`
+/// (`GDAL`, `SPATIAL_PROJ` or `CF`), and terrio's `OVERVIEW_LEVELS` and `OVERVIEW_RESAMPLING`.
 pub(crate) fn write_with(
     r: &Raster,
     nodata: Option<f64>,

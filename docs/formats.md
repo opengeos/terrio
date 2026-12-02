@@ -705,7 +705,7 @@ options say how a written store is compressed and georeferenced and whether it h
 | Creation option | Values |
 |---|---|
 | `FORMAT` | `ZARR_V2` (default), `ZARR_V3` |
-| `COMPRESS` | `NONE` (default), `GZIP`, `ZSTD`, or `ZLIB` (alias `DEFLATE`) in v2 only; the compression given apart (`compress=`) wins |
+| `COMPRESS` | `NONE` (default), `GZIP` or `ZSTD` (both versions), or `ZLIB` (alias `DEFLATE`) in v2 only; the compression given apart (`compress=`) wins |
 | `GEOREFERENCING_CONVENTION` | `GDAL` (default), `SPATIAL_PROJ` (GeoZarr, plus `_CRS` for GDAL 3.12), `CF` (rioxarray's `spatial_ref`) |
 | `OVERVIEW_LEVELS` | `2,4,8`..., or `AUTO` (halving until 256 pixels): `ovr_<N>x` groups and a `multiscales` layout, as GDAL lays out Zarr overviews |
 | `OVERVIEW_RESAMPLING` | `nearest` (default, sampled as `gdaladdo` samples), or any `terrio translate` method |
