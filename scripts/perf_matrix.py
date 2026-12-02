@@ -4122,8 +4122,9 @@ class Mcp(Cli):
     read once the session is closed after the timed call. Bytes are not counted (`COUNTS_BYTES`):
     the commands are the server's children, not the worker's. The server is not killed with the
     worker: a dead worker closes its standard input, and the server then kills its running
-    command, which a signal killing the server would leave running; its standard error goes
-    nowhere, so it cannot hold the runner's pipe. The server checks whether a command has exited
+    command, which a signal killing the server would leave running; its standard error goes to a
+    temporary file, so it cannot hold the runner's pipe, and a server that exits reports its last
+    line. The server checks whether a command has exited
     about every tenth of the time it has run, 1 to 50 ms apart, so a call takes at least the
     command and up to about a tenth of its time more. Reference: GDAL 3.13.3.
     """
@@ -4144,15 +4145,27 @@ class Mcp(Cli):
         """
         if sys.version_info < (3, 11):
             raise RuntimeError("the mcp formats need Python 3.11 or later (PYTHONSAFEPATH)")
+        # Its standard error goes to a file, not a pipe, so it cannot hold the runner's pipe, and
+        # the reason of a server that exits is still reported.
+        err = tempfile.TemporaryFile()
         p = subprocess.Popen([sys.executable, "-m", "terrio", "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL,
-                             text=True, encoding="utf-8", env={**os.environ, "PYTHONSAFEPATH": "1"})
+                             stderr=err, text=True, encoding="utf-8", env={**os.environ, "PYTHONSAFEPATH": "1"})
         ids, peak = itertools.count(), []
+
+        def exited():
+            """Why the server gave no reply.
+
+            Returns:
+                `the server exited`, with the last line of its standard error if it wrote one.
+            """
+            err.seek(0)
+            last = (err.read().decode(errors="replace").strip().splitlines() or [""])[-1][:300]
+            return "the server exited" + (f": {last}" if last else "")
 
         def rpc(method, params):
             p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": next(ids), "method": method, "params": params}) + "\n")
             p.stdin.flush()
-            reply = json.loads(p.stdout.readline() or "null") or {"error": "the server exited"}
+            reply = json.loads(p.stdout.readline() or "null") or {"error": exited()}
             if "error" in reply:
                 raise RuntimeError(f"terrio mcp {method}: {reply['error']}")
             return reply["result"]
@@ -4172,14 +4185,16 @@ class Mcp(Cli):
             return text
 
         def close():
-            if not peak:
+            if not peak:  # once: a second call returns the first's peak memory or raises its error
                 p.stdin.close()
                 _, status, usage = os.wait4(p.pid, 0)  # the server's rusage, with the commands it reaped
                 p.returncode = os.waitstatus_to_exitcode(status)
                 p.stdout.close()
-                if p.returncode:
-                    raise RuntimeError(f"terrio mcp exit {p.returncode}")
-                peak.append(usage.ru_maxrss / (1024**2 if sys.platform == "darwin" else 1024))
+                err.close()
+                peak.append(RuntimeError(f"terrio mcp exit {p.returncode}") if p.returncode
+                            else usage.ru_maxrss / (1024**2 if sys.platform == "darwin" else 1024))
+            if isinstance(peak[0], RuntimeError):
+                raise peak[0]
             return peak[0]
 
         return call, close
@@ -4267,7 +4282,9 @@ PATHS["cli"] = [
 ]
 PATHS["cli-vector"] = [*_CLI_PATHS, "crates/terrio-cli/src/cmd/convert.rs", "crates/terrio-cli/src/cmd/vector_opts.rs",
                        *_crates("flatgeobuf", "geopackage-write")]
-# The server and how it is started; the commands' own files select `cli` and `cli-vector`
+# The server and how it is started. The commands' own files select `cli` and `cli-vector`, not
+# these: an `mcp` row is read against its `cli` twin for the cost of the MCP layer, which only these
+# files change.
 PATHS["mcp"] = PATHS["mcp-vector"] = ["crates/terrio-cli/src/mcp.rs", "crates/terrio-cli/src/lib.rs", "python/src/cli.rs",
                                       "python/python/terrio/__init__.py", "python/python/terrio/__main__.py"]
 

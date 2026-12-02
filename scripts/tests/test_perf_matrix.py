@@ -1758,6 +1758,26 @@ def test_mcp_runs_a_command_as_a_tool_call_of_a_warm_session(tmp_path):
         close()
 
 
+def test_mcp_session_reports_why_the_server_exited_and_closes_once(tmp_path, monkeypatch):
+    """A server that exits gives its last line of standard error; a second `close` repeats the first."""
+    if sys.version_info < (3, 11):
+        pytest.skip("the mcp formats need Python 3.11")
+    fake = tmp_path / "fake"
+    (fake / "terrio").mkdir(parents=True)
+    (fake / "terrio" / "__init__.py").write_text("")
+    (fake / "terrio" / "__main__.py").write_text("import sys\nsys.stderr.write('no such server\\n')\nsys.exit(3)\n")
+    monkeypatch.setenv("PYTHONPATH", str(fake))
+    with pytest.raises(RuntimeError, match="terrio mcp initialize: the server exited: no such server"):
+        perf_matrix.Mcp.session()
+    (fake / "terrio" / "__main__.py").write_text("import sys\nfor line in sys.stdin:\n"
+                                                 "    print('{\"jsonrpc\": \"2.0\", \"id\": 0, \"result\": {}}', flush=True)\n"
+                                                 "    break\nsys.stdin.read()\nsys.exit(2)\n")
+    _, close = perf_matrix.Mcp.session()
+    for _ in range(2):  # the same error, not a second wait for a reaped server
+        with pytest.raises(RuntimeError, match="terrio mcp exit 2"):
+            close()
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
 def test_mcp_server_kills_its_command_when_the_worker_dies(tmp_path):
     """A worker killed on timeout leaves neither the server nor the command it runs."""
@@ -1765,6 +1785,8 @@ def test_mcp_server_kills_its_command_when_the_worker_dies(tmp_path):
     import time
 
     pytest.importorskip("terrio")
+    if not Path(f"/proc/{os.getpid()}/task/{os.getpid()}/children").exists():
+        pytest.skip("no /proc/PID/task/TID/children (a kernel without CONFIG_PROC_CHILDREN)")
     hang = socket.socket()  # accepts no connection: a read from it waits
     hang.bind(("127.0.0.1", 0))
     hang.listen(8)

@@ -757,23 +757,23 @@ resampling, so both are given
 The `mcp` and `mcp-vector` formats run the same commands as tool calls to terrio's MCP server
 (`terrio mcp`, started as `python -m terrio mcp` with `PYTHONSAFEPATH=1`, which the commands it
 starts inherit, as `-P` for `cli`), against the same GDAL programs, so a case compared with its
-`cli` twin gives the cost of the MCP layer. terrio's read is one `tools/call` on a warm session;
-its `init` is a cold session: the server's start, `initialize` and an `info` call of the warm-up
-file. The server runs each call as a `python -m terrio <command>` process of its own, so a warm
-call costs at least the command's process. The server checks whether the command has exited about
-every tenth of the time it has run, 1 to 50 ms apart, so a call's reply waits up to about a tenth of
-the command's time for the next check, and the `mcp` rows measure that wait too, not only the
-command. When the server checked every 50 ms, a quick run timed `info` at 53.9 ms as a tool call
-against 34.0 ms as a command; the gap with the adaptive check has not been measured.
-`info`'s output is the JSON document of the reply's text, followed by nothing but
-`terrio: warning:` lines, which `cli` leaves in its standard error: the server appends the
-command's standard error and cuts a text over 100,000 bytes. The server's own standard error is
-discarded. Peak memory is the largest of the server and the commands it ran, the warm-up's
-included; bytes are not counted (the report prints `-`), as the commands are the server's
-children. The server is not killed with a timed-out worker: the worker's end closes the server's
-standard input, and the server then kills the command it runs. These formats are selected by
-changes to the server and how it starts (`crates/terrio-cli/src/mcp.rs`, `lib.rs`, the Python
-command line); the commands' own changes select `cli` and `cli-vector`.
+`cli` twin gives the cost of the MCP layer. terrio's read is one `tools/call` on a warm session; its
+`init` is a cold session: the server's start, `initialize` and an `info` call of the warm-up file.
+The server runs each call as a `python -m terrio <command>` process of its own, so a warm call costs
+at least the command's process. The server checks whether the command has exited about every tenth
+of the time it has run, 1 to 50 ms apart, so a call's reply waits up to about a tenth of the
+command's time for the next check, and the `mcp` rows measure that wait too, not only the command.
+When the server checked every 50 ms, a quick run timed `info` at 53.9 ms as a tool call against 34.0
+ms as a command; the gap with the adaptive check has not been measured. `info`'s output is the JSON
+document of the reply's text, followed by nothing but `terrio: warning:` lines, which `cli` leaves
+in its standard error: the server appends the command's standard error and cuts a text over 100,000
+bytes. The server's own standard error goes to a temporary file, whose last line a session that ends
+early reports. Peak memory is the largest of the server and the commands it ran, the warm-up's
+included; bytes are not counted (the report prints `-`), as the commands are the server's children.
+The server is not killed with a timed-out worker: the worker's end closes the server's standard
+input, and the server then kills the command it runs. These formats are selected by changes to the
+server and how it starts (`crates/terrio-cli/src/mcp.rs`, `lib.rs`, the Python command line); the
+commands' own changes select `cli` and `cli-vector`.
 
 ### Real data
 
