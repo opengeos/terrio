@@ -84,7 +84,7 @@ fn serves_the_page_without_the_token_and_the_api_only_with_it() {
     let (status, _, catalog) = ui.send("GET", "/api/catalog", &token, "");
     assert_eq!(status, 200);
     let catalog: Value = serde_json::from_str(&catalog).unwrap();
-    assert_eq!(catalog["catalog"]["schema_version"], "0.1.18");
+    assert_eq!(catalog["catalog"]["schema_version"], "0.1.20");
     let names: Vec<&str> =
         catalog["catalog"]["command"]["subcommands"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"warp") && names.contains(&"vsi"));
@@ -143,6 +143,37 @@ fn lists_directories_for_the_file_picker() {
     assert_eq!(reply["entries"][0]["name"], "points.geojson");
     assert_eq!(reply["entries"][0]["size"], POINTS.len());
     let (status, _) = ui.api("/api/list", json!({"path": dir.path().join("missing")}));
+    assert_eq!(status, 400);
+}
+
+#[test]
+fn open_view_accepts_global_threads_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let grid = dir.path().join("grid.asc");
+    std::fs::write(&grid, "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2\n3 4\n").unwrap();
+    let ui = start(dir.path());
+
+    let (status, reply) = ui.api("/api/view", json!({"args": ["--threads=2", "grid.asc"]}));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["width"], 2);
+    assert_eq!(reply["height"], 2);
+    let generation = reply["generation"].as_u64().unwrap();
+
+    let mut stream = TcpStream::connect(&ui.addr).unwrap();
+    write!(
+        stream,
+        "GET /api/tile?g={generation}&x=0&y=0&w=2&h=2&tw=2&th=2 HTTP/1.1\r\nHost: {}\r\nX-Terrio-Token: {}\r\n\r\n",
+        ui.addr, ui.token
+    )
+    .unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&raw[..split]).unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    assert!(raw[split + 4..].starts_with(b"\x89PNG"));
+
+    let (status, _) = ui.api("/api/view", json!({"args": ["--threads=0", "grid.asc"]}));
     assert_eq!(status, 400);
 }
 

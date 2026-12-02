@@ -1545,6 +1545,7 @@ large compressed GeoTIFF. Here `default` selects the environment's ordinary pool
 cargo build --release -p terrio --example thread_limit_latency
 RAYON_NUM_THREADS=8 target/release/examples/thread_limit_latency terrain.tif default 15
 RAYON_NUM_THREADS=8 target/release/examples/thread_limit_latency terrain.tif 2 15
+RAYON_NUM_THREADS=8 target/release/examples/thread_limit_latency terrain.tif scoped:2 15
 ```
 
 The example disables terrio's decoded-block cache, warms the file cache and reports median and
@@ -2875,6 +2876,17 @@ python scripts/make_resampled_reads_fixtures.py --check-rasterio # rasterio
 python scripts/make_resampled_reads_fixtures.py --integer-windows # GDAL 3.13.2
 python scripts/conformance.py ../terrio-data --only translate-overviews
 ```
+
+The `integer-nodata-masks` conformance suite compares native Int64 and UInt64
+GeoTIFF samples and masks with GDAL. It covers adjacent values beyond double
+precision in full, cropped, overview, and nearest reads, plus nodata weights in
+an Average read. The real-data case uses a window of `landsat7.tif` and a UInt64
+derivative of its samples. Local reference validation uses GDAL 3.10.3 and 3.12.1.
+
+The Node.js regression `native 64-bit TIFF nodata masks preserve exact integer tags`
+checks signed/unsigned BigInt pixels, native ASCII nodata tags, cropped masks and
+combined reads through the WebAssembly bindings. Its four synthetic TIFF fixtures
+were independently checked with GDAL 3.10.3.
 
 `scripts/make_resampled_reads_fixtures.py` writes small GeoTIFFs with GDAL and, for 238 cases (a
 file, bands, a window, an output size, a resampling, an overview selection), the pixels and mask

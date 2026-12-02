@@ -734,6 +734,30 @@ fn parse_predictor(value: &str, cog: bool) -> Result<u16> {
     })
 }
 
+/// Parses the effective `NBITS` creation option (last-option precedence, trimmed),
+/// matching [`TiffOptions::from_write_options`].
+pub(crate) fn parse_nbits(options: &crate::RasterWriteOptions) -> Result<Option<u16>> {
+    options
+        .creation_options
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("NBITS"))
+        .map(|(_, v)| {
+            let bits = v.trim().parse::<u32>().map_err(|_| Error::InvalidArgument(format!("invalid NBITS '{v}'")))?;
+            u16::try_from(bits).map_err(|_| Error::InvalidArgument(format!("invalid NBITS '{bits}'")))
+        })
+        .transpose()
+}
+
+/// Parses the effective `ALPHA` creation option (last-option precedence, trimmed),
+/// matching [`TiffOptions::from_write_options`].
+pub(crate) fn parse_alpha(options: &crate::RasterWriteOptions) -> bool {
+    options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("ALPHA")).is_some_and(|(_, v)| {
+        let v = v.trim();
+        yes(v) || v.eq_ignore_ascii_case("NON-PREMULTIPLIED")
+    })
+}
+
 impl TiffOptions {
     /// The options for writing a GeoTIFF (or a COG) with `options`, its creation options read as
     /// GDAL's. `None` when the compression is one this writer does not handle (a lossy one).
@@ -762,9 +786,7 @@ impl TiffOptions {
             rpc: options.rpc.clone(),
             ..Default::default()
         };
-        if let Some(bits) = size("NBITS")? {
-            o.nbits = Some(u16::try_from(bits).map_err(|_| Error::InvalidArgument(format!("invalid NBITS '{bits}'")))?);
-        }
+        o.nbits = parse_nbits(options)?;
         if cog {
             if let Some(b) = size("BLOCKSIZE")? {
                 o.tile_size = Some(b);
@@ -942,7 +964,7 @@ impl TiffOptions {
         if o.compression == Compression::Jxl && co("JXL_LOSSLESS").is_some_and(|v| !yes(v)) {
             return Err(Error::Unsupported("lossy JPEG XL is not written: JXL_LOSSLESS=YES only".into()));
         }
-        o.alpha = co("ALPHA").is_some_and(|v| yes(v) || v.eq_ignore_ascii_case("NON-PREMULTIPLIED"));
+        o.alpha = parse_alpha(options);
         if !o.color_table.is_empty() && o.photometric.is_none() {
             o.photometric = Some(3);
         }
@@ -1199,8 +1221,11 @@ fn plan(raster: &Raster, opts: &TiffOptions) -> Result<Plan> {
         return Err(Error::InvalidArgument(format!("PHOTOMETRIC=RGB needs 3 bands or more, not {samples}")));
     }
     if photometric == 3 {
-        if samples != 1 || !matches!(raster.data_type, DataType::U8 | DataType::U16) {
-            return Err(Error::InvalidArgument("a color table needs a single Byte or UInt16 band".into()));
+        let palette_with_alpha = samples == 2 && opts.alpha;
+        if !(samples == 1 || palette_with_alpha) || !matches!(raster.data_type, DataType::U8 | DataType::U16) {
+            return Err(Error::InvalidArgument(
+                "a color table needs a single Byte or UInt16 band, or a palette band with an alpha band".into(),
+            ));
         }
         if opts.color_table.is_empty() {
             return Err(Error::InvalidArgument("PHOTOMETRIC=PALETTE needs a color table".into()));
@@ -2352,6 +2377,15 @@ fn gdal_metadata_xml(
     }
     for (k, v) in image_structure {
         item(k, v, None, None, Some("IMAGE_STRUCTURE"));
+    }
+    drop(item);
+    for (i, b) in bands.iter().enumerate() {
+        if let Some(rat) = b.rat.as_ref().filter(|r| !r.is_empty()) {
+            xml.push_str(&format!("  <Item name=\"DEFAULT_RASTER_ATTRIBUTE_TABLE\" sample=\"{i}\" role=\"rat\">\n"));
+            xml.push_str(&crate::rat::format_rat_xml(rat, 4));
+            xml.push_str("  </Item>\n");
+            any = true;
+        }
     }
     xml.push_str("</GDALMetadata>");
     any.then_some(xml)

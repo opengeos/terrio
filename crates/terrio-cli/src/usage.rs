@@ -24,6 +24,17 @@ pub(crate) fn commands() -> impl Iterator<Item = Command> {
     root().get_subcommands().filter(|c| exposed(c)).cloned().collect::<Vec<_>>().into_iter()
 }
 
+/// Returns a fresh clone of the built `preview` subcommand, including inherited global CLI options.
+pub(crate) fn preview_command() -> Command {
+    static PREVIEW: std::sync::OnceLock<Command> = std::sync::OnceLock::new();
+    PREVIEW
+        .get_or_init(|| {
+            let build = || root().find_subcommand("preview").cloned().expect("preview subcommand").no_binary_name(true);
+            std::thread::Builder::new().stack_size(crate::STACK_SIZE).spawn(build).ok().and_then(|t| t.join().ok()).unwrap_or_else(build)
+        })
+        .clone()
+}
+
 /// Detect the flag with clap itself, preserving option-value, variadic and `--` semantics.
 /// Ignoring parse errors here permits missing required operands; normal execution still uses
 /// the original strict parser when the flag was not parsed as a flag.
@@ -60,7 +71,7 @@ pub(crate) fn requested(args: &[OsString]) -> Option<Value> {
         return None;
     }
     Some(json!({
-        "schema_version": "0.1.18",
+        "schema_version": "0.1.20",
         "unstable": true,
         "program": "terrio",
         "version": env!("CARGO_PKG_VERSION"),
