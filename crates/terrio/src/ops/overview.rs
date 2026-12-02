@@ -23,14 +23,16 @@
 //! nodata, not masked out by a per-dataset mask) only, internal overviews take the
 //! full-resolution image's compression, predictor and tile size (128 pixel tiles for a striped
 //! image), the images of a new `.ovr` sidecar of several bands are band-separate (pixel-interleaved
-//! in WebP, JPEG XL, JPEG, and multi-band JPEG 2000 sources), and a GeoTIFF with an internal mask
-//! gets internal mask overviews. Lazily read formats stream the full-resolution image once, by
-//! strips of rows, rather than whole; formats that are read only eagerly into memory are bounded
-//! by `TERRIO_OVERVIEW_MAX_EAGER_BYTES` (256 MiB by default; set to `0` to refuse eager-only
-//! formats) before pixel decoding. The file is changed through a copy renamed over it, so a
-//! failure leaves it as it was. External overviews leave the source file untouched, so it may be
-//! read-only, as with `gdaladdo -ro`; for a raster with a `.msk` sidecar mask, the mask's
-//! overviews go to its `.msk.ovr`, as GDAL builds them.
+//! in WebP, JPEG XL and JPEG, and for multi-band JPEG 2000 sources except JPEG or JPEG XL
+//! compressed ones of other than 3 bands, which GDAL interleaves too: see #1498), and a GeoTIFF
+//! with an internal mask gets internal mask overviews. Lazily read formats stream the
+//! full-resolution image once, by strips of rows, rather than whole; formats that are read only
+//! eagerly into memory are bounded by `TERRIO_OVERVIEW_MAX_EAGER_BYTES` (256 MiB by default; set to
+//! `0` to refuse eager-only formats), before pixel decoding where their reader checks its header.
+//! The file is changed through a copy renamed over it, so a failure leaves it as it was. External
+//! overviews leave the source file untouched, so it may be read-only, as with `gdaladdo -ro`; for
+//! a raster with a `.msk` sidecar mask, the mask's overviews go to its `.msk.ovr`, as GDAL builds
+//! them.
 //! [`add_overviews_with_progress`] reports progress and can be cancelled.
 //!
 //! ```no_run
@@ -1637,8 +1639,10 @@ fn build_new_levels(
     let old = |size: (usize, usize)| existing.and_then(|dirs| dirs.iter().find(|d| !d.is_mask() && d.size() == size));
     let alpha = alpha_band(src);
     // New levels are band-separate as GDAL writes them, except multi-band JPEG 2000 sources,
-    // which GDAL 3.13.3 (`JP2OpenJPEGDataset::IBuildOverviews`) interleaves by pixel and computes
-    // through `GDALRegenerateOverviewsMultiBand`.
+    // which GDAL 3.13.3 (`JP2OpenJPEGDataset::IBuildOverviews`) interleaves by pixel whatever the
+    // compression and computes through `GDALRegenerateOverviewsMultiBand`. The GeoTIFF writer
+    // encodes JPEG and JPEG XL tiles of 1 or 3 interleaved bands only, so those of other band
+    // counts stay band-separate, unlike GDAL's (#1498).
     let gdal_bands = gdal_band_count(src);
     let jp2_interleaved = src.driver() == RasterDriver::JP2
         && gdal_bands > 1

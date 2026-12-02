@@ -445,12 +445,12 @@ impl Cache {
             let (raster, hold) = match self.eager_budget.clone() {
                 Some(budget) => {
                     let raster = match LazyRaster::open_with_eager_budget(&key, &budget) {
-                        // Too big for what the cached eager sources leave: close them and retry.
-                        Err(Error::ResourceLimit(_)) if !self.held.is_empty() => {
-                            for name in std::mem::take(&mut self.held).into_keys() {
-                                self.sources.remove(&name);
-                                self.recent.retain(|n| n != &name);
-                            }
+                        // Too big for what is held of the budget: close the cached sources
+                        // (nested VRTs among them hold their own) and retry.
+                        Err(Error::ResourceLimit(_)) if budget.is_held() && !self.sources.is_empty() => {
+                            self.sources.clear();
+                            self.recent.clear();
+                            self.held.clear();
                             LazyRaster::open_with_eager_budget(&key, &budget)?
                         }
                         opened => opened?,

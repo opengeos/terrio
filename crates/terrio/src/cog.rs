@@ -836,13 +836,26 @@ impl LazyRaster {
     /// [`Error::ResourceLimit`] naming the option: from its headers, before any pixel is read,
     /// where its reader reads headers first.
     pub fn open(path: &str) -> Result<Self> {
+        Self::open_budgeted(path, None)
+    }
+
+    /// [`LazyRaster::open`], an eager-only format bounded by `eager_budget` when one is given
+    /// ([`LazyRaster::open_with_eager_budget`]).
+    fn open_budgeted(path: &str, eager_budget: Option<&crate::declared::EagerBudget>) -> Result<Self> {
         let policy = crate::stac::AssetReadPolicy::nested(path)?;
         let _scope = policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()?;
         crate::formats::check_allowed(path, Some(crate::formats::Kind::Raster))?;
         // A missing file, or a directory, is named in the error.
-        let mut r = Self::open_without_sidecars(path).map_err(|e| e.naming_local_file(path))?;
+        let mut r = Self::open_without_sidecars(path, eager_budget).map_err(|e| e.naming_local_file(path))?;
         // What it declares, from its header (a format read whole was checked when it was read).
         crate::declared::check_lazy(&r)?;
+        // A raster read whole, whether by an eager-only reader or by a lazy opener that reads its
+        // target whole (a `STAC:` asset): within what the budget has left.
+        if let Some(budget) = eager_budget
+            && !r.is_lazy()
+        {
+            check_eager_budget(&r, path, budget)?;
+        }
         r.find_sidecar_ovr(path)?;
         r.find_sidecar_mask(path)?;
         if r.asset_policy.is_none() {
@@ -978,44 +991,18 @@ impl LazyRaster {
     /// from its header. A reader that decodes without such a check is refused by a size check once
     /// opened, after its decode.
     pub(crate) fn open_with_eager_budget(path: &str, budget: &crate::declared::EagerBudget) -> Result<Self> {
-        let policy = crate::stac::AssetReadPolicy::nested(path)?;
-        let _scope = policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()?;
-        crate::formats::check_allowed(path, Some(crate::formats::Kind::Raster))?;
-        let mut r = match Self::open_lazy_without_sidecars(path, Some(budget)).map_err(|e| e.naming_local_file(path))? {
-            Some(r) => {
-                crate::declared::check_lazy(&r)?;
-                // All lazy openers return `Inner::Tiff` / `Inner::Source`, except `STAC:` assets
-                // which already forward `budget` above; keep a post-open check as a guard.
-                if !r.is_lazy() {
-                    check_eager_budget(&r, path, budget)?;
-                }
-                r
-            }
-            None => {
-                if budget.available() == 0 {
-                    return Err(naming_eager_file(budget.refusal(None), path));
-                }
-                let r = budget
-                    .scope(|| Self::open_eager_without_sidecars(path))
-                    .map_err(|e| naming_eager_file(e, path).naming_local_file(path))?;
-                crate::declared::check_lazy(&r)?;
-                check_eager_budget(&r, path, budget)?;
-                r
-            }
-        };
-        r.find_sidecar_ovr(path)?;
-        r.find_sidecar_mask(path)?;
-        if r.asset_policy.is_none() {
-            r.asset_policy = policy;
-        }
-        Ok(r)
+        Self::open_budgeted(path, Some(budget))
     }
 
-    fn open_without_sidecars(path: &str) -> Result<Self> {
-        match Self::open_lazy_without_sidecars(path, None)? {
-            Some(r) => Ok(r),
-            None => Self::open_eager_without_sidecars(path),
+    fn open_without_sidecars(path: &str, eager_budget: Option<&crate::declared::EagerBudget>) -> Result<Self> {
+        if let Some(r) = Self::open_lazy_without_sidecars(path, eager_budget)? {
+            return Ok(r);
         }
+        let Some(budget) = eager_budget else { return Self::open_eager_without_sidecars(path) };
+        if budget.available() == 0 {
+            return Err(naming_eager_file(budget.refusal(None), path));
+        }
+        budget.scope(|| Self::open_eager_without_sidecars(path)).map_err(|e| naming_eager_file(e, path))
     }
 
     fn open_lazy_without_sidecars(path: &str, eager_budget: Option<&crate::declared::EagerBudget>) -> Result<Option<Self>> {

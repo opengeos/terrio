@@ -1949,6 +1949,19 @@ fn eager_budget_bounds_a_vrt_mosaic_of_eager_sources_as_a_whole() {
     assert_eq!(level(&bounded), level(&unbounded));
     assert_eq!(build(&by_content, one_source).unwrap(), vec![(w, h / 2)]);
     assert_eq!(level(&by_content), level(&unbounded));
+    // A nested VRT holding one source closes with the outer VRT's cache to make room.
+    std::fs::write(
+        dir.path().join("left.vrt"),
+        format!(
+            r#"<VRTDataset rasterXSize="{w}" rasterYSize="{h}"><VRTRasterBand dataType="Byte" band="1">{}</VRTRasterBand></VRTDataset>"#,
+            source("left.png", 0)
+        ),
+    )
+    .unwrap();
+    let nested = dir.path().join("nested.vrt");
+    std::fs::write(&nested, xml.replace("left.png", "left.vrt")).unwrap();
+    assert_eq!(build(&nested, one_source).unwrap(), vec![(w, h / 2)]);
+    assert_eq!(level(&nested), level(&unbounded));
     // A source larger than the whole budget is still refused.
     let err = build(&bounded, one_source - 1).unwrap_err();
     assert!(matches!(&err, terrio::Error::ResourceLimit(m) if m.contains(MAX_EAGER_BYTES_OPTION)), "{err:?}");

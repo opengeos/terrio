@@ -838,18 +838,18 @@ impl Reader {
     }
 
     /// Opens a source to keep in `cached`. Under an eager budget, an eager source that does not
-    /// fit in what the cached eager sources leave closes those and is opened again, and the
-    /// source opened holds its bytes of the budget while it is cached.
+    /// fit in what is held of it closes the cached sources (nested VRTs among them, which hold
+    /// their own eager sources) and is opened again, and the source opened holds its bytes of the
+    /// budget while it is cached.
     fn open_cached_source(&mut self, path: &str) -> Result<(LazyRaster, Option<crate::declared::EagerHold>)> {
         let Some(budget) = self.eager_budget.clone() else {
             return Ok((crate::open_raster_lazy(path)?, None));
         };
         let source = match LazyRaster::open_with_eager_budget(path, &budget) {
-            Err(Error::ResourceLimit(_)) if !self.held.is_empty() => {
-                for key in std::mem::take(&mut self.held).into_keys() {
-                    self.cached.remove(&key);
-                    self.lru.retain(|k| k != &key);
-                }
+            Err(Error::ResourceLimit(_)) if budget.is_held() && !self.cached.is_empty() => {
+                self.cached.clear();
+                self.lru.clear();
+                self.held.clear();
                 LazyRaster::open_with_eager_budget(path, &budget)?
             }
             opened => opened?,
