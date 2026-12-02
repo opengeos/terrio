@@ -298,6 +298,21 @@ impl RasterDataset {
         })
     }
 
+    /// The color table of a one-based band, `(red, green, blue, alpha)` entries from index 0, as
+    /// GDAL's `GetColorTable` reports it; empty when the band has none.
+    ///
+    /// Band 1's single source of truth is [`RasterDataset::color_table`]; bands 2+ store their
+    /// tables in [`BandMetadata::color_table`].
+    pub fn band_color_table(&self, band: usize) -> &[[u8; 4]] {
+        if band == 0 || band > self.band_count() {
+            return &[];
+        }
+        if band == 1 {
+            return &self.color_table;
+        }
+        self.band_metadata.get(band - 1).map_or(&[], |b| b.color_table.as_slice())
+    }
+
     /// Category names of a one-based band, indexed from 0, as GDAL's `GetCategoryNames` reports
     /// them; empty when the band has none.
     pub fn band_categories(&self, band: usize) -> &[String] {
@@ -1946,6 +1961,9 @@ pub struct BandMetadata {
     pub color_association: Option<u16>,
     /// Metadata items (GDAL's band metadata, default domain).
     pub items: Vec<(String, String)>,
+    /// The band's color table, `(red, green, blue, alpha)` entries from index 0 (as GDAL's
+    /// `GetColorTable`); empty when the band has none.
+    pub color_table: Vec<[u8; 4]>,
     /// Category names of a classified band, indexed from 0 (as GDAL's `GetCategoryNames`).
     pub categories: Vec<String>,
     /// The band's raster attribute table (as GDAL's `GetDefaultRAT`), when present.
@@ -2010,12 +2028,40 @@ pub fn write_raster_dataset(ds: &RasterDataset, path: &str, options: &RasterWrit
         aux.push(".aux.xml");
         let exists = crate::memfs::exists(Path::new(&aux));
         let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
-        if pam || exists || has_categories {
+        let band1_ct = tiff_pam_band1_color_table(ds, &options);
+        if pam || exists || has_categories || band1_ct.is_some() {
             let nodata_pam = (pam || exists).then_some(values.as_slice());
-            crate::drivers::common::write_band_pam(Path::new(path), nodata_pam, Some(&options.band_metadata))?;
+            crate::drivers::common::write_band_pam(Path::new(path), nodata_pam, Some(&options.band_metadata), band1_ct)?;
         }
     }
     Ok(())
+}
+
+/// Band 1 color table to record in a GeoTIFF/COG `.aux.xml` sidecar when TIFF cannot embed it as a
+/// `ColorMap` tag (e.g., multi-band outputs where band 1 is paletted), matching GDAL 3.13.2.
+/// Returns `None` when the palette is already embedded in TIFF, when band 1 is Alpha, or when the
+/// write options disable palettes (lossy JPEG/WEBP compression, non-palette photometric, or
+/// `ALPHA=NO` on a Palette+Alpha dataset).
+pub(crate) fn tiff_pam_band1_color_table<'a>(ds: &'a RasterDataset, options: &RasterWriteOptions) -> Option<&'a [[u8; 4]]> {
+    if !options.color_table.is_empty() || ds.color_table.is_empty() || ds.band_color_interp(1).eq_ignore_ascii_case("Alpha") {
+        return None;
+    }
+    let co = |key: &str| options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+    let compression = options.compression.as_deref().or_else(|| co("COMPRESS")).unwrap_or_default();
+    if compression.eq_ignore_ascii_case("JPEG") || compression.eq_ignore_ascii_case("WEBP") {
+        return None;
+    }
+    if co("PHOTOMETRIC").is_some_and(|p| !p.eq_ignore_ascii_case("PALETTE")) {
+        return None;
+    }
+    let palette_alpha_opt_out = ds.raster.bands == 2
+        && ds.band_color_interp(1).eq_ignore_ascii_case("Palette")
+        && ds.band_color_interp(2).eq_ignore_ascii_case("Alpha")
+        && !crate::drivers::gtiff_write::parse_alpha(options);
+    if palette_alpha_opt_out {
+        return None;
+    }
+    Some(ds.color_table.as_slice())
 }
 
 /// TIFF's shared nodata tag cannot be overridden to "no nodata" by PAM.
@@ -2498,15 +2544,14 @@ impl RasterWriteOptions {
                 && ds.band_color_interp(1).eq_ignore_ascii_case("Palette")
                 && ds.band_color_interp(2).eq_ignore_ascii_case("Alpha")
                 && (!tiff_driver || alpha_enabled));
-        let palette_allowed = palette_band_layout
-            && !compression.eq_ignore_ascii_case("JPEG")
-            && !compression.eq_ignore_ascii_case("WEBP")
-            && co("PHOTOMETRIC").is_none_or(|p| p.eq_ignore_ascii_case("PALETTE"));
+        let palette_compression_ok = !compression.eq_ignore_ascii_case("JPEG") && !compression.eq_ignore_ascii_case("WEBP");
+        let palette_photometric_ok = co("PHOTOMETRIC").is_none_or(|p| p.eq_ignore_ascii_case("PALETTE"));
+        let palette_allowed = palette_band_layout && palette_compression_ok && palette_photometric_ok;
         let color_table = if self.color_table.is_empty() && palette_allowed { ds.color_table.clone() } else { self.color_table.clone() };
         let mut band_metadata = if self.band_metadata.is_empty() { ds.band_metadata.clone() } else { self.band_metadata.clone() };
         // A caller requesting grayscale/unsupported palette compression writes indices
         // as gray values. Do not retain an inherited Palette color-interpretation role.
-        if color_table.is_empty() && !ds.color_table.is_empty() && self.band_metadata.is_empty() {
+        if color_table.is_empty() && !ds.color_table.is_empty() && self.band_metadata.is_empty() && tiff_driver {
             for b in &mut band_metadata {
                 if b.color_interp.as_deref() == Some("Palette") {
                     b.color_interp = Some("Gray".into());
@@ -2871,6 +2916,27 @@ mod tests {
                 assert_eq!(reopened.band_color_interp(1), "Gray", "{name}: band 1");
             }
         }
+    }
+
+    #[test]
+    fn unknown_driver_does_not_apply_tiff_palette_demotion() {
+        let raster = wbraster::Raster::from_data_native(
+            wbraster::RasterConfig { cols: 2, rows: 2, bands: 2, data_type: wbraster::DataType::U8, ..Default::default() },
+            wbraster::raster::RasterData::U8(vec![0, 1, 1, 0, 255, 128, 0, 255]),
+        )
+        .unwrap();
+        let mut ds = super::RasterDataset::new(raster, false);
+        let palette = vec![[255, 0, 0, 255], [0, 255, 0, 255]];
+        ds.color_table = palette.clone();
+        ds.band_metadata = vec![
+            super::BandMetadata { color_interp: Some("Palette".into()), color_table: palette.clone(), ..Default::default() },
+            super::BandMetadata { color_interp: Some("Alpha".into()), ..Default::default() },
+        ];
+        let opts = super::RasterWriteOptions { creation_options: vec![("ALPHA".into(), "NO".into())], ..Default::default() };
+        let inherited = opts.inherited_from(&ds, None);
+        assert_eq!(inherited.color_table, palette);
+        assert_eq!(inherited.band_metadata[0].color_interp.as_deref(), Some("Palette"));
+        assert_eq!(inherited.band_metadata[0].color_table, palette);
     }
 
     #[test]

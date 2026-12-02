@@ -17,12 +17,14 @@ time ratios by axis, so a round of optimization starts from the slow areas, not 
     python scripts/perf_matrix.py run --format zarr --only v3_zstd --access window --quick
     python scripts/perf_matrix.py report RESULTS.jsonl             # the summary of a run again
     python scripts/perf_matrix.py run --format zarr --base /tmp/terrio-main   # also time another build
+    python scripts/perf_matrix.py counts --out /tmp/counts --base /tmp/terrio-main  # exact I/O counts
 
 `--base DIR` times a second terrio build (`pip install --target DIR` of its wheel) in the same
 run, interleaved with this one and GDAL: the report then gives this build's time against the base.
 
 Formats: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv,
-geopackage-tiles (GeoPackage tile pyramids, PNG and WebP files); geotiff-write, zarr-write,
+geopackage-tiles (GeoPackage tile pyramids, PNG and WebP files), grib, netcdf, hdf5 (a variable
+of a netCDF-4 file read as HDF5), jpeg2000; geotiff-write, zarr-write,
 geoparquet-write, flatgeobuf-write and geopackage-write: writes of the GeoTIFF and GeoParquet
 fixtures, each compared with GDAL's output; the operations
 warp and terrain, which run on a GeoTIFF fixture and compare their output with GDAL's pixel by
@@ -31,17 +33,20 @@ GeoTIFF fixture per polygon, compared zone by zone; vectorize (polygonize and co
 vector-ops (reproject, simplify, clip and buffer of the FlatGeobuf fixtures), compared by feature id;
 cli and cli-vector: terrio's commands against GDAL's programs, each a process, outputs compared;
 mcp and mcp-vector: the same commands as tool calls to terrio's MCP server. Needs terrio's Python module (a release
-build: `maturin develop --release` in python/), GDAL's Python bindings, pyogrio and PyArrow
+build: `maturin develop --release` in python/), GDAL's Python bindings (with its GRIB and
+JP2OpenJPEG drivers for grib, netCDF and HDF5 drivers for netcdf and hdf5, JP2OpenJPEG for jpeg2000), pyogrio and PyArrow
 (the vector formats) and zarr-python 3 (Zarr fixtures) in one environment.
 Fixtures and results stay in --dir, out of the repository. docs/benchmarks.md describes the method.
 
 geotiff-real and geoparquet-real read public files, downloaded once and pinned by size and
-SHA-256, as the fixtures of their format are read.
+SHA-256, as the fixtures of their format are read; osm reads two OpenStreetMap PBF extracts,
+pinned likewise, layer by layer.
 """
 
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import errno
 import functools
@@ -57,6 +62,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -435,7 +441,7 @@ class GeoTiff:
             gdal.UseExceptions()
 
             def open_(p):
-                return gdal.Open(p if p.startswith("/") else "/vsicurl/" + p)
+                return gdal.Open(_vsi(p))
 
             def win(ds, w):
                 return ds.ReadAsArray(*w)
@@ -658,7 +664,7 @@ class Zarr:
             gdal.UseExceptions()
 
             def open_(p):
-                return gdal.Open(p if p.startswith("/") else f'ZARR:"/vsicurl/{p}"')
+                return gdal.Open(p if p.startswith("/") else f'ZARR:"{_vsi(p)}"')
 
             def win(ds, w):
                 return ds.ReadAsArray(*w)
@@ -894,7 +900,7 @@ class GeoParquet:
             import pyogrio as po
 
             def open_(p):
-                return p if p.startswith("/") else "/vsicurl/" + p
+                return _vsi(p)
 
         def read(p, **kw):
             return po.read_arrow(p, **kw)
@@ -1106,7 +1112,7 @@ class FlatGeobuf:
                 return pa.table(terrio.open_stream(p, columns=columns))
         else:
             def open_(p):
-                return p if p.startswith("/") else "/vsicurl/" + p
+                return _vsi(p)
 
             def read(p, **kw):
                 return gdal_read_arrow(p, **kw)
@@ -1622,7 +1628,7 @@ class GeoPackage:
                 return pa.table(terrio.open_stream(p, **kw))
         else:
             def open_(p):
-                return p if p.startswith("/") else "/vsicurl/" + p
+                return _vsi(p)
 
             def read(p, **kw):
                 return gdal_read_arrow(p, **kw)
@@ -1720,22 +1726,29 @@ PATHS = {
 
 
 class Shapefile:
-    """Shapefiles (by geometry, with or without a `.qix` spatial index, by `.cpg` encoding) and their reads.
+    """Shapefiles (by geometry, with or without a `.qix` spatial index, by encoding) and their reads.
 
     A shapefile is several files (`.shp`, `.shx`, `.dbf`, `.prj`, `.cpg` and `.qix`): each fixture
     is a directory holding one, so a case's HTTP requests are those under the fixture's name.
-    terrio reads a bbox with `terrio.open_vector`, which filters by bbox (`open_stream` does not
-    filter a local shapefile), and every feature or two columns with `terrio.open_stream`. It reads no
-    `.qix`, and downloads a URL's `.shp`, `.shx`, `.dbf`, `.prj` and `.cpg` whole before reading
-    them, where GDAL reads them, and the `.qix`, by range requests.
+    terrio reads a bbox with `terrio.open_vector`, and every feature or two columns with
+    `terrio.open_stream`. It searches a local file's `.qix`; for a URL it downloads the `.shp`, `.shx`,
+    `.dbf`, `.prj` and `.cpg` whole, without the `.qix`, before reading them. GDAL reads those files
+    and the `.qix` by range requests instead.
     """
 
-    # name: (geometry, rows, .qix, encoding); the features of GeoParquet's sources. The LATIN1
-    # fixture's `class` values with an `e` take an `é`, so that decoding them is measured.
+    # name: (geometry, rows, .qix, encoding); the features of GeoParquet's sources. The encoding is
+    # GDAL's `ENCODING` creation option: a `.cpg` naming it, or with `LDID/<n>` no `.cpg` and the
+    # `.dbf` header's language driver id n (77: GBK, code page 936), as older files declare it.
+    # Outside UTF-8, the `class` values with an `e` take `TEXT`'s character for the encoding, so
+    # that decoding them is measured: single-byte Western and Cyrillic, multi-byte Japanese and
+    # Chinese.
     FIXTURES = {
         "poly_qix": ("polygon", 400_000, True, "UTF-8"),
         "poly_noindex": ("polygon", 400_000, False, "UTF-8"),
         "poly_latin1": ("polygon", 400_000, False, "LATIN1"),
+        "poly_cp1251": ("polygon", 400_000, False, "CP1251"),
+        "poly_cp932": ("polygon", 400_000, False, "CP932"),
+        "poly_ldid77": ("polygon", 400_000, False, "LDID/77"),
         "point_qix": ("point", 2_000_000, True, "UTF-8"),
         "point_noindex": ("point", 2_000_000, False, "UTF-8"),
         "line_qix": ("line", 400_000, True, "UTF-8"),
@@ -1745,7 +1758,7 @@ class Shapefile:
     # bboxes; N threads sharing the 16 (`THREAD_COUNTS`).
     ACCESS = ["full", "columns", "bbox", "bbox16", "threads4"]
     EXT = ""  # a fixture is a directory
-    ACCENTED = "SELECT id, value, REPLACE(class, 'e', 'é') AS class, year, geometry FROM data"
+    TEXT = {"LATIN1": "é", "CP1251": "ж", "CP932": "森", "LDID/77": "林"}
 
     @staticmethod
     def axes(name: str) -> dict:
@@ -1781,7 +1794,10 @@ class Shapefile:
             if path.exists():
                 continue
             lco = [f"SPATIAL_INDEX={'YES' if qix else 'NO'}", f"ENCODING={encoding}"]
-            sql = {} if encoding == "UTF-8" else {"SQLStatement": Shapefile.ACCENTED, "SQLDialect": "SQLITE"}
+            sql = {}
+            if encoding != "UTF-8":
+                text = f"SELECT id, value, REPLACE(class, 'e', '{Shapefile.TEXT[encoding]}') AS class, year, geometry FROM data"
+                sql = {"SQLStatement": text, "SQLDialect": "SQLITE"}
             publish(path, lambda tmp: write(tmp, sources[geom], rows, lco, **sql))
             print(f"{name}: {sum(f.stat().st_size for f in path.iterdir()) >> 20} MB", flush=True)
         publish(out / "_warmup", lambda tmp: write(tmp, sources["point"], 100, ["ENCODING=UTF-8"]))
@@ -1949,7 +1965,7 @@ class Shapefile:
                 return pa.table(terrio.open_stream(p, columns=columns))
         else:
             def open_(p):
-                return shp(p) if p.startswith("/") else "/vsicurl/" + shp(p)
+                return _vsi(shp(p))
 
             def read(p, **kw):
                 return gdal_read_arrow(p, **kw)
@@ -2078,7 +2094,7 @@ class GeoJson:
                 return pa.table(terrio.open_stream(p, columns=columns))
         else:
             def open_(p):
-                return p if p.startswith("/") else "/vsicurl/" + p
+                return _vsi(p)
 
             def read(p, **kw):
                 return gdal_read_arrow(p, **cls.OPEN, **kw)
@@ -2925,7 +2941,8 @@ class FlatGeobufWrite(GeoParquetWrite):
     GDAL does by default (`SPATIAL_INDEX=YES`). After each terrio sample, the output is compared
     with GDAL's reference: every feature's attributes and normalized geometry, field names and
     types and the CRS (`benchmark_validation.compare_vectors`, in any order: both writers sort the
-    features along the index), then whether both have a spatial index. Reference: GDAL 3.13.3.
+    features along the index), then whether both have a spatial index and the same geometry column
+    name (none in FlatGeobuf). Reference: GDAL 3.13.3.
     """
 
     DRIVER = GDAL_FORMAT = "FlatGeobuf"
@@ -2975,6 +2992,9 @@ class FlatGeobufWrite(GeoParquetWrite):
         index = [ds.GetLayer(0).TestCapability(ogr.OLCFastSpatialFilter) for ds in (a, b)]
         if mismatch is None and index[0] != index[1]:
             mismatch = f"spatial index {index[0]} vs GDAL's {index[1]}"
+        column = [ds.GetLayer(0).GetGeometryColumn() for ds in (a, b)]  # FlatGeobuf: '' in both
+        if mismatch is None and column[0] != column[1]:
+            mismatch = f"geometry column {column[0]!r} vs GDAL's {column[1]!r}"
         return {"tol": 0, "n": a.GetLayer(0).GetFeatureCount(), "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "mismatch": mismatch}
 
 
@@ -2983,9 +3003,9 @@ class GeoPackageWrite(FlatGeobufWrite):
 
     terrio's GeoPackage writer takes no options: it writes an R-tree and names the geometry column
     `geom`; GDAL is given the same (`SPATIAL_INDEX=YES`, `GEOMETRY_NAME=geom`). The output is
-    compared as `FlatGeobufWrite`'s, the R-tree as the spatial index. A GeoPackage records its
-    write time (`gpkg_contents.last_change`), so its outputs normally differ and every sample is
-    compared.
+    compared as `FlatGeobufWrite`'s, the R-tree as the spatial index, and so is the geometry
+    column's name. A GeoPackage records its write time (`gpkg_contents.last_change`), so its
+    outputs normally differ and every sample is compared. Reference: GDAL 3.13.3.
     """
 
     DRIVER = GDAL_FORMAT = "GPKG"
@@ -3655,16 +3675,17 @@ class VectorOps(_Operation):
     `simplifyTolerance`), and `gdal vector clip` and `gdal vector buffer`, each to a `MEM`
     dataset. terrio's clip follows `gdal vector clip`, which splits a line leaving and entering
     the box into one feature per part in a single-type layer, where `ogr2ogr -clipsrc` makes a
-    multi-geometry. Outputs are compared by `id` (`compare_by_id`). The synthetic polygons
-    self-intersect, which terrio's clip and buffer refuse, so those two run on the lines. A line
+    multi-geometry. Outputs are compared by `id` (`compare_by_id`). Some of the synthetic polygons
+    self-intersect, which terrio's clip and buffer refuse, so those two run on the lines and on
+    `poly_valid_noindex`: the valid polygons of `poly_noindex` (GEOS's `ST_IsValid`). A line
     inside the box that crosses itself is split at the crossing by GDAL (GEOS's intersection nodes
     it) and kept whole by terrio, so `clip` differs on those lines. Reference: GDAL 3.13.3.
     """
 
     DIR, EXT = "flatgeobuf", ".fgb"
-    FIXTURES = {k: FlatGeobuf.FIXTURES[k] for k in ("poly_noindex", "line_noindex")}  # 400,000 features each
-    make = staticmethod(FlatGeobuf.make)
-    axes = staticmethod(FlatGeobuf.axes)
+    FIXTURES = {k: FlatGeobuf.FIXTURES[k] for k in ("poly_noindex", "line_noindex")}
+    # The valid polygons of `poly_noindex`, a subset of its features.
+    FIXTURES["poly_valid_noindex"] = ("polygon", f"valid of {FlatGeobuf.FIXTURES['poly_noindex'][1]}", False)
     size = staticmethod(Vectorize.size)
     compare = staticmethod(compare_by_id)
     # access: (input fixture, operation, its argument, relative tolerance of an id's geometry: see
@@ -3677,8 +3698,52 @@ class VectorOps(_Operation):
         # features) are self-crossing lines GDAL splits; a report with another count is a change.
         "clip": ("line_noindex", "clip", 0.5, 1e-9),
         "buffer": ("line_noindex", "buffer", 5.0, 5e-4),  # metres, 8 segments a quadrant
+        # One polygon wholly inside the box (id 374002) loses a collinear vertex in terrio's clip:
+        # its WKB differs from GDAL's, its area does not, so the case is within its tolerance.
+        "clip_polygons": ("poly_valid_noindex", "clip", 0.5, 1e-9),
+        "buffer_polygons": ("poly_valid_noindex", "buffer", 5.0, 5e-4),
     }
     ACCESS = list(CASES)
+
+    @staticmethod
+    def make(out: Path) -> None:
+        """Writes the FlatGeobuf fixtures, and the valid polygons of `poly_noindex`.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        FlatGeobuf.make(out)
+        publish(out / "poly_valid_noindex.fgb", lambda tmp: VectorOps.write_valid_polygons(out / "poly_noindex.fgb", tmp))
+
+    @staticmethod
+    def write_valid_polygons(src: Path, dst: Path) -> None:
+        """Writes the valid features of a FlatGeobuf file (GEOS's `ST_IsValid`), without a spatial index.
+
+        GEOS's warning for each invalid one is silenced.
+
+        Args:
+            src: The file, its layer named `data`.
+            dst: The FlatGeobuf file to write.
+        """
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        with gdal.quiet_errors():
+            gdal.VectorTranslate(str(dst), str(src), format="FlatGeobuf", layerName="data", SQLDialect="SQLITE",
+                                 SQLStatement="SELECT * FROM data WHERE ST_IsValid(geometry)", layerCreationOptions=["SPATIAL_INDEX=NO"])
+
+    @classmethod
+    def axes(cls, name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`, as `FlatGeobuf.axes`'s.
+        """
+        geom, rows, index = cls.FIXTURES[name]
+        return {"codec": "flatgeobuf", "dtype": geom, "layout": f"{'index' if index else 'no index'}/{rows}"}
 
     @classmethod
     def meta(cls, path: Path, access: str) -> dict | None:
@@ -4058,8 +4123,9 @@ class Mcp(Cli):
     the commands are the server's children, not the worker's. The server is not killed with the
     worker: a dead worker closes its standard input, and the server then kills its running
     command, which a signal killing the server would leave running; its standard error goes
-    nowhere, so it cannot hold the runner's pipe. The server checks every 50 ms whether a command
-    has exited, so a call takes at least the command and up to 50 ms more. Reference: GDAL 3.13.3.
+    nowhere, so it cannot hold the runner's pipe. The server checks whether a command has exited
+    about every tenth of the time it has run, 1 to 50 ms apart, so a call takes at least the
+    command and up to about a tenth of its time more. Reference: GDAL 3.13.3.
     """
 
     COUNTS_BYTES = False  # the report lists no bytes for these rows
@@ -4423,6 +4489,139 @@ FORMATS["geoparquet-real"] = GeoParquetReal
 PATHS["geoparquet-real"] = PATHS["geoparquet"]
 
 
+class OsmPbf:
+    """OpenStreetMap PBF extracts, downloaded once and pinned, read layer by layer.
+
+    GDAL cannot write PBF, so the fixtures are Geofabrik's extracts of 1 January 2026, which stay
+    published under their date (the `-latest` files change daily): Liechtenstein (3 MB) and
+    Luxembourg (46 MB), both sorted by type then id, with zlib blobs. The warm-up file is GDAL's
+    own `test.pbf` (autotest, v3.13.3). Both tools read the five layers of GDAL's OSM driver with
+    its default `osmconf.ini`: terrio through `open_stream` (and `open_vector` for `eager`), GDAL
+    through pyogrio's `read_arrow`, each layer in a fresh process. A PBF file has no index: a read
+    counts the whole file as needed, an upper bound for the layers of a sorted file's first blocks
+    (`points` needs its node blocks only). Reference: GDAL 3.13.3.
+    """
+
+    # name: (URL, size in bytes, SHA-256)
+    DOWNLOADS = {
+        "liechtenstein": ("https://download.geofabrik.de/europe/liechtenstein-260101.osm.pbf",
+                          3_255_783, "38c281920dcf599754a1e58f399b88c35d18b40dff932bd4dd926aa1a79cda76"),
+        "luxembourg": ("https://download.geofabrik.de/europe/luxembourg-260101.osm.pbf",
+                       45_765_496, "d8f3e1dabb4d9d5489500c35432eb393089c32222cfff8cf50706852f0696a80"),
+    }
+    WARMUP = ("https://raw.githubusercontent.com/OSGeo/gdal/v3.13.3/autotest/ogr/data/osm/test.pbf",
+              565, "61b0c092f157c8559c70758a042b71c19ffd2ae9b90ac98f4c92cfe1e7a12fba")
+    FIXTURES = {name: spec[1] for name, spec in DOWNLOADS.items()}  # name: size in bytes
+    LAYERS = ["points", "lines", "multipolygons", "multilinestrings", "other_relations"]
+    # Each layer whole; two columns of `lines`; `multipolygons` read eagerly (`open_vector`).
+    ACCESS = [*LAYERS, "columns", "eager"]
+    COLUMNS = ["name", "highway"]
+    EXT = ".osm.pbf"
+
+    @classmethod
+    def axes(cls, name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        return {"codec": "PBF/zlib", "dtype": "osm", "layout": f"sorted/{cls.FIXTURES[name] / 1e6:.0f} MB"}
+
+    @classmethod
+    def make(cls, out: Path) -> None:
+        """Downloads the files that are not there yet, and the warm-up file.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        for name, spec in cls.DOWNLOADS.items():
+            fetch(out / f"{name}{cls.EXT}", *spec)
+        fetch(out / f"_warmup{cls.EXT}", *cls.WARMUP)
+
+    @staticmethod
+    def meta(path: Path, access: str) -> dict:
+        """What a read of a fixture needs: the whole file, as PBF has no index (an upper bound).
+
+        Args:
+            path: The fixture.
+            access: The access pattern.
+
+        Returns:
+            `need_bytes`.
+        """
+        return {"need_bytes": path.stat().st_size}
+
+    @staticmethod
+    def check(table) -> tuple[float, int]:
+        """The sum of a read's OSM ids (`osm_id` and `osm_way_id`, text in both tools) and its rows.
+
+        Args:
+            table: A PyArrow table.
+
+        Returns:
+            `(sum, count)`; the sum is 0 when no id column is read (`columns`).
+        """
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        ids = [c for c in ("osm_id", "osm_way_id") if c in table.column_names]
+        return float(sum(pc.sum(pc.cast(table.column(c), pa.int64())).as_py() or 0 for c in ids)), table.num_rows
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
+        """How a tool reads a fixture in an access pattern.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The access pattern.
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            `(open, items, check, warm)`: `open(path)` opens the source, each item reads one part of
+            it, `check` turns an item's result into `(sum, count)` after the timed read, and `warm` is the
+            open and read of the warm-up file.
+        """
+        layer = "lines" if access == "columns" else "multipolygons" if access == "eager" else access
+        columns = cls.COLUMNS if access == "columns" else None
+        if tool == "terrio":
+            import pyarrow as pa
+            import terrio
+
+            def open_(p):
+                return p  # nothing is held between reads
+
+            def read(p, layer, columns=None):
+                if access == "eager":
+                    return pa.table(terrio.open_vector(p, layers=[layer]).layers[0])
+                return pa.table(terrio.open_stream(p, layer=layer, columns=columns))
+        else:
+            def open_(p):
+                return _vsi(p)
+
+            def read(p, layer, columns=None):
+                return gdal_read_arrow(p, layer=layer, columns=columns)
+
+        return open_, [lambda p: read(p, layer, columns)], cls.check, (open_, lambda p: read(p, layer))
+
+
+FORMATS["osm"] = OsmPbf
+PATHS["osm"] = [
+    "crates/terrio/src/drivers/vector/osm*",
+    "crates/terrio/src/drivers/vector/mod.rs",  # the eager read
+    "crates/terrio/src/dataset.rs",  # `open_vector`, and `open_stream` of a URL
+    "crates/terrio/src/stream/mod.rs",  # `open_stream`'s whole read (`crate::open_vector`): a PBF is not streamed
+    "crates/terrio/src/arrow.rs",
+    "crates/terrio/src/ops/simplify.rs",  # `open_ring` of way and relation polygons
+    "python/src/ops.rs",  # `terrio.open_vector`
+    "python/src/stream.rs",
+    "python/src/vector.rs",
+    "python/src/arrow.rs",
+]
+
+
 # =============================================================================================
 # GeoPackage tiles, PNG and WebP
 
@@ -4581,6 +4780,616 @@ PATHS["geopackage-tiles"] = [
 
 
 # =============================================================================================
+# GRIB
+
+
+class Grib(GeoTiff):
+    """GRIB2 fixtures (by data representation and message count), read as the GeoTIFF fixtures are.
+
+    GDAL's GRIB driver (GDAL 3.13.3) writes `terrain` data (float32, 2048 x 2048) on a
+    regular latitude/longitude grid (EPSG:4326, 0.05 degrees), one message per band, with its
+    default product (a parameter of category 255, without units, so no unit conversion applies),
+    packed at the bit width GDAL picks (11 to 16 bits; IEEE keeps float32). Both tools read the
+    values as float64. GRIB has no tiles: both tools decode a window's band whole.
+    """
+
+    # name: (bands, GDAL's creation options, data representation template and the bits a value
+    # is stored in, as GDAL 3.13.3 writes the fixtures)
+    FIXTURES = {
+        "simple": (3, ["DATA_ENCODING=SIMPLE_PACKING"], "5.0 simple 12-bit"),
+        "complex": (3, ["DATA_ENCODING=COMPLEX_PACKING"], "5.2 complex 12-bit"),
+        "complex_sd2": (3, ["DATA_ENCODING=COMPLEX_PACKING", "SPATIAL_DIFFERENCING_ORDER=2"], "5.3 complex+sd2 11-bit"),
+        "ieee": (3, ["DATA_ENCODING=IEEE_FLOATING_POINT"], "5.4 IEEE float32"),
+        "png": (3, ["DATA_ENCODING=PNG"], "5.41 PNG 16-bit"),
+        "jpeg2000": (3, ["DATA_ENCODING=JPEG2000"], "5.40 JPEG 2000 12-bit"),
+        "simple_12b": (12, ["DATA_ENCODING=SIMPLE_PACKING"], "5.0 simple 12-bit"),
+    }
+    # As GeoTIFF's, with `band` (one message) in place of an overview: GRIB has none.
+    ACCESS = ["window", "windows16", "full", "band", "threads4"]
+    EXT = ".grib2"
+    SIZE = 2048
+    BAND = 2  # the band `band` reads, as a band number (from 1)
+
+    @classmethod
+    def axes(cls, name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        bands, _, codec = cls.FIXTURES[name]
+        return {"codec": codec, "dtype": "float64", "layout": f"{bands} messages"}  # the type both tools read
+
+    @classmethod
+    def make(cls, out: Path) -> None:
+        """Writes the format's fixtures that are not there yet, and its warm-up file.
+
+        The warm-up file holds one small message in each of the fixtures' data representations,
+        so that its read loads every decoder (GDAL's JPEG 2000 plugin among them) before a timed
+        read.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        import numpy as np
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+
+        def image(size, bands):
+            mem = gdal.GetDriverByName("MEM").Create("", size, size, bands, gdal.GDT_Float32)
+            mem.SetGeoTransform((-0.025 * size, 0.05, 0, 0.025 * size, 0, -0.05))
+            mem.SetProjection("EPSG:4326")
+            for b, v in enumerate(terrain(np, size, bands, "float32")):
+                mem.GetRasterBand(b + 1).WriteArray(v)
+            return mem
+
+        def warmup(tmp):
+            warm, parts = image(256, 1), []
+            for opts in dict.fromkeys(tuple(opts) for _, opts, _ in cls.FIXTURES.values()):
+                part = tmp.with_name(f"part{len(parts)}{cls.EXT}")
+                gdal.Translate(str(part), warm, format="GRIB", creationOptions=list(opts))
+                parts.append(part.read_bytes())
+            tmp.write_bytes(b"".join(parts))  # GRIB messages concatenate
+
+        publish(out / f"_warmup{cls.EXT}", warmup)
+        for name, (bands, opts, _) in cls.FIXTURES.items():
+            path = out / f"{name}{cls.EXT}"
+            if path.exists():
+                continue
+            src = image(cls.SIZE, bands)
+            publish(path, lambda tmp: gdal.Translate(str(tmp), src, format="GRIB", creationOptions=opts))
+            print(f"{path.name}: {path.stat().st_size >> 20} MB", flush=True)
+
+    @staticmethod
+    def messages(path: Path) -> list[int]:
+        """The lengths of a GRIB2 file's messages, from each one's indicator section (section 0).
+
+        Args:
+            path: The file.
+
+        Returns:
+            Each message's total length, in bytes, in file order.
+
+        Raises:
+            ValueError: The file holds something other than GRIB2 messages, or a message's length
+                is shorter than its indicator section or runs past the end of the file.
+        """
+        out, size = [], path.stat().st_size
+        with open(path, "rb") as f:
+            while head := f.read(16):
+                start = f.tell() - len(head)
+                if len(head) < 16 or head[:4] != b"GRIB" or head[7] != 2:
+                    raise ValueError(f"{path}: not a GRIB2 message at byte {start}")
+                (n,) = struct.unpack(">Q", head[8:])
+                if n < 16 or start + n > size:
+                    raise ValueError(f"{path}: the GRIB2 message at byte {start} has a length of {n} bytes")
+                out.append(n)
+                f.seek(start + n)
+        return out
+
+    @classmethod
+    def meta(cls, path: Path, access: str) -> dict | None:
+        """What a read of a fixture needs: the messages of the bands it reads, whole.
+
+        Every message holds one band (GDAL writes one field a message), and a message has no
+        tiles, so a window of a band counts its whole message: exact for complex, PNG and JPEG 2000
+        packing, an upper bound for simple and IEEE packing, whose fixed-width values a reader
+        could read for the window's rows only. `band` counts its message only: a reader also
+        reads the other messages' headers to list the bands.
+
+        Args:
+            path: The fixture.
+            access: The access pattern.
+
+        Returns:
+            `size`, `xsize`, `ysize` and `need_bytes`, or `None` for an access GRIB does not
+            have (such as `overview`).
+        """
+        if access not in cls.ACCESS:
+            return None
+        lengths = cls.messages(path)
+        need = lengths[cls.BAND - 1] if access == "band" else sum(lengths)
+        return {"size": cls.SIZE, "xsize": cls.SIZE, "ysize": cls.SIZE, "need_bytes": need}
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
+        """How a tool reads a fixture in an access pattern: GeoTIFF's reads, and one band.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The access pattern.
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            `(open, items, check, warm)`, as `GeoTiff.reader`'s.
+        """
+        open_, items, check, warm = GeoTiff.reader(tool, "full" if access == "band" else access, meta)
+        if access == "band":
+            items = [(lambda ds: ds.read(cls.BAND)) if tool == "terrio" else (lambda ds: ds.GetRasterBand(cls.BAND).ReadAsArray())]
+        return open_, items, check, warm
+
+
+FORMATS["grib"] = Grib
+PATHS["grib"] = [
+    "crates/terrio/src/drivers/grib.rs",
+    "crates/terrio/src/drivers/grib/*",
+    "crates/terrio/src/drivers/jp2.rs",  # JPEG 2000 messages
+    "crates/terrio/src/drivers/jp2/*",  # `tile_index`: the codestream's tile reads
+    "crates/terrio/src/cog.rs",  # `WindowSource`: the lazy window and band reads
+    "crates/terrio/src/geotiff.rs",  # `FileCursor`, the local file's positioned reads
+    "crates/terrio/src/formats.rs",  # `remote_is_grib`: a URL's driver
+    "crates/terrio/src/drivers/mod.rs",  # `open_lazy`'s dispatch
+    "crates/terrio/src/drivers/common.rs",
+    "python/python/terrio/rio/*",
+    "python/src/pixel.rs",
+    "python/src/raster.rs",
+]
+
+
+# =============================================================================================
+# netCDF and HDF5
+
+
+class NetCdf(GeoTiff):
+    """netCDF fixtures (classic and netCDF-4, by compression, chunking and type) and reads of one variable.
+
+    GDAL's netCDF driver (GDAL 3.13.3) writes each fixture with its multidimensional API: a 2-D
+    variable `a` (y, x), then the variable read, `b` (time, y, x), of three time steps of the
+    GeoTIFF fixtures' `terrain` data in EPSG:32631 with a `_FillValue`. GDAL's raster API would
+    write one variable per band instead, each a subdataset. The y coordinate increases, as in GDAL's
+    own netCDF writes and most CF files, so both tools turn the grid north-up. Both read `b` by its
+    subdataset name (`NETCDF:"file.nc":b`), as a variable of a file with several is read, its time
+    steps as bands: a reader that decodes every variable pays for `a` too. netCDF-4 DEFLATE has
+    GDAL's shuffle filter.
+    """
+
+    # name: (file format, dtype, chunk (time, y, x) or None for contiguous, compress)
+    FIXTURES = {
+        "nc3_f32": ("NC", "float32", None, "NONE"),
+        "nc4_f32": ("NC4", "float32", None, "NONE"),
+        "nc4_f32_deflate_c512": ("NC4", "float32", (1, 512, 512), "DEFLATE"),
+        "nc4_f32_deflate_c256": ("NC4", "float32", (1, 256, 256), "DEFLATE"),
+        "nc4_f32_deflate_rows": ("NC4", "float32", (1, 1, 2048), "DEFLATE"),
+        "nc4_f32_deflate_t3": ("NC4", "float32", (3, 512, 512), "DEFLATE"),
+        "nc4_i16_deflate_c512": ("NC4", "int16", (1, 512, 512), "DEFLATE"),
+    }
+    # As GeoTIFF's, with `band` (one time step) in place of an overview: netCDF has none.
+    ACCESS = ["window", "windows16", "full", "band", "threads4"]
+    EXT = ".nc"
+    SIZE, STEPS = 2048, 3
+    FLIPS = True  # the readers turn the file's south-up rows north-up
+    BAND = 2  # the time step `band` reads, as a band number (from 1)
+
+    @staticmethod
+    def subdataset(path: str) -> str:
+        """The name of a fixture's variable `b`, as GDAL and terrio open it.
+
+        Args:
+            path: The fixture's path or URL (`/vsicurl/` or `/vsis3/` prefixed for GDAL).
+
+        Returns:
+            Its subdataset name.
+        """
+        return f'NETCDF:"{path}":b'
+
+    @classmethod
+    def axes(cls, name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        fmt, dtype, chunk, compress = cls.FIXTURES[name]
+        codec = compress.lower() + ("+shuffle" if compress == "DEFLATE" else "")
+        return {
+            "codec": codec if cls.EXT == ".h5" else f"{fmt}/{codec}",  # an HDF5 file has no netCDF format
+            "dtype": dtype,
+            "layout": ("chunk " + "x".join(map(str, chunk)) if chunk else "contiguous") + f"/{cls.STEPS} steps",
+        }
+
+    @staticmethod
+    def write(path: Path, fmt: str, data, chunk: tuple[int, int, int] | None, compress: str) -> None:
+        """Writes a fixture: the variables `a` and `b` on a south-up grid.
+
+        Args:
+            path: The file to write.
+            fmt: GDAL's netCDF `FORMAT`: `NC` (classic) or `NC4`.
+            data: `b`'s values, `(time, y, x)`, north-up; `a` is minus its first step.
+            chunk: `b`'s chunk shape, or `None` for contiguous storage.
+            compress: `NONE` or `DEFLATE`.
+        """
+        import numpy as np
+        from osgeo import gdal, osr
+
+        gdal.UseExceptions()
+        steps, size, _ = data.shape
+        srs = osr.SpatialReference()
+        srs.ImportFromEPSG(32631)
+        ds = gdal.GetDriverByName("netCDF").CreateMultiDimensional(str(path), [], [f"FORMAT={fmt}"])
+        root = ds.GetRootGroup()
+        time_, y, x = (root.CreateDimension("time", None, None, steps),
+                       root.CreateDimension("y", gdal.DIM_TYPE_HORIZONTAL_Y, None, size),
+                       root.CreateDimension("x", gdal.DIM_TYPE_HORIZONTAL_X, None, size))
+        f64 = gdal.ExtendedDataType.Create(gdal.GDT_Float64)
+        # Cell centres of the GeoTIFF fixtures' grid (500000, 5000000 top left, 10 m), y increasing.
+        for dim, values in ((time_, np.arange(steps, dtype="float64")),
+                            (y, 5000000 - 10 * size + 5 + 10 * np.arange(size, dtype="float64")),
+                            (x, 500005 + 10 * np.arange(size, dtype="float64"))):
+            root.CreateMDArray(dim.GetName(), [dim], f64).Write(values)
+        kind = gdal.ExtendedDataType.Create(gdal.GDT_Float32 if data.dtype == "float32" else gdal.GDT_Int16)
+        opts = [] if chunk is None else ["BLOCKSIZE=" + ",".join(map(str, chunk))]
+        opts += ["COMPRESS=DEFLATE", "ZLEVEL=4"] if compress == "DEFLATE" else []
+        nodata = -9999 if data.dtype == "float32" else -32768
+        for name, dims, values in (("a", [y, x], -data[0][::-1]), ("b", [time_, y, x], data[:, ::-1])):
+            arr = root.CreateMDArray(name, dims, kind, opts if name == "b" else [])
+            arr.SetNoDataValueDouble(nodata)
+            arr.SetSpatialRef(srs)
+            arr.Write(np.ascontiguousarray(values))
+
+    @classmethod
+    def make(cls, out: Path) -> None:
+        """Writes the format's fixtures that are not there yet, and its warm-up file.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        import numpy as np
+
+        warm = terrain(np, 256, 1, "float32")
+        publish(out / f"_warmup{cls.EXT}", lambda tmp: cls.write(tmp, "NC4", warm, (1, 256, 256), "DEFLATE"))
+        for name, (fmt, dtype, chunk, compress) in cls.FIXTURES.items():
+            path = out / f"{name}{cls.EXT}"
+            if path.exists():
+                continue
+            data = terrain(np, cls.SIZE, cls.STEPS, dtype)
+            publish(path, lambda tmp: cls.write(tmp, fmt, data, chunk, compress))
+            print(f"{path.name}: {path.stat().st_size >> 20} MB", flush=True)
+
+    @classmethod
+    def meta(cls, path: Path, access: str) -> dict | None:
+        """What a read of a fixture needs: the bytes of `b`'s chunks it touches, or its values.
+
+        A chunked variable's chunks are located by GDAL (`GetRawBlockInfo`) and each counted
+        once. A contiguous one is read at any granularity: its `need_bytes` is the values the read
+        covers, which a reader of whole rows exceeds. `a` is never needed.
+
+        Args:
+            path: The fixture.
+            access: The access pattern.
+
+        Returns:
+            `size`, `xsize`, `ysize` and `need_bytes`, or `None` for an access netCDF does not
+            have (such as `overview`).
+        """
+        if access not in cls.ACCESS:
+            return None
+        import numpy as np
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        arr = gdal.OpenEx(str(path), gdal.OF_MULTIDIM_RASTER).GetRootGroup().OpenMDArray("b")
+        steps, size, _ = (d.GetSize() for d in arr.GetDimensions())
+        wins = {"window": windows(size, 1), "windows16": windows(size, 16), "threads4": windows(size, 16)}.get(access, [(0, 0, size, size)])
+        bands = [cls.BAND - 1] if access == "band" else range(steps)
+        ct, ch, cw = arr.GetBlockSize()
+        if not ch:  # contiguous
+            covered = np.zeros((size, size), bool)
+            for x, y, w, h in wins:
+                covered[y : y + h, x : x + w] = True
+            need = int(covered.sum()) * len(bands) * arr.GetDataType().GetSize()
+        else:
+            # Flipped, the raster's rows [y, y + h) are the file's [size - y - h, size - y).
+            rows = [(size - y - h, size - y) if cls.FLIPS else (y, y + h) for _, y, _, h in wins]
+            chunks = {
+                (b // ct, cy, cx)
+                for b in bands
+                for (x, _, w, _), (r0, r1) in zip(wins, rows)
+                for cy in range(r0 // ch, (r1 - 1) // ch + 1)
+                for cx in range(x // cw, (x + w - 1) // cw + 1)
+            }
+            need = sum(arr.GetRawBlockInfo(list(c)).GetSize() for c in chunks)
+        return {"size": size, "xsize": size, "ysize": size, "need_bytes": need}
+
+    @classmethod
+    def reader(cls, tool: str, access: str, meta: dict):
+        """How a tool reads a fixture in an access pattern: GeoTIFF's reads of variable `b`.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The access pattern.
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            `(open, items, check, warm)`, as `GeoTiff.reader`'s.
+        """
+        _, items, check, (_, warm_read) = GeoTiff.reader(tool, "full" if access == "band" else access, meta)
+        if tool == "terrio":
+            import terrio.rio as rio
+
+            def open_(p):
+                return rio.open(cls.subdataset(p))
+
+            def band(ds):
+                return ds.read(cls.BAND)
+        else:
+            from osgeo import gdal
+
+            gdal.UseExceptions()
+
+            def open_(p):
+                return gdal.Open(cls.subdataset(_vsi(p)))
+
+            def band(ds):
+                return ds.GetRasterBand(cls.BAND).ReadAsArray()
+
+        return open_, [band] if access == "band" else items, check, (open_, warm_read)
+
+
+class Hdf5(NetCdf):
+    """netCDF-4 fixtures named `.h5`, read with GDAL's HDF5 driver and terrio's (`HDF5:"file.h5"://b`).
+
+    The files are those `NetCdf` writes; under an HDF5 name, GDAL and terrio read them as HDF5
+    datasets, without the netCDF conventions: neither finds the CRS or the geotransform, and both
+    read the rows as stored, south-up.
+    """
+
+    FIXTURES = {name: NetCdf.FIXTURES[name] for name in ("nc4_f32", "nc4_f32_deflate_c512", "nc4_f32_deflate_t3")}
+    EXT = ".h5"
+    FLIPS = False
+
+    @staticmethod
+    def subdataset(path: str) -> str:
+        """The name of a fixture's dataset `b`, as GDAL and terrio open it.
+
+        Args:
+            path: The fixture's path or URL (`/vsicurl/` or `/vsis3/` prefixed for GDAL).
+
+        Returns:
+            Its subdataset name.
+        """
+        return f'HDF5:"{path}"://b'
+
+
+FORMATS["netcdf"], FORMATS["hdf5"] = NetCdf, Hdf5
+PATHS["netcdf"] = [
+    "crates/terrio/src/drivers/netcdf.rs",
+    "crates/terrio/src/drivers/hdf5.rs",  # a netCDF-4 file's HDF5 structure
+    "crates/terrio/src/drivers/cf.rs",  # the CRS of a CF grid mapping
+    "crates/terrio/src/drivers/mod.rs",  # `open_subdataset`
+    "crates/terrio/src/dataset.rs",  # a subdataset name's open
+    "crates/terrio/src/formats.rs",  # the driver found by name and content
+    "crates/terrio/src/drivers/common.rs",
+    "crates/terrio/src/drivers/nodata.rs",  # `apply_pam`: every read looks for a sidecar, though none is written
+    "crates/terrio/src/declared.rs",  # the variable's declared size, checked before its values are read
+    "python/python/terrio/rio/*",
+    "python/src/pixel.rs",
+    "python/src/raster.rs",
+]
+# A 3-D HDF5 dataset has no georeferencing: `cf.rs` is not read.
+PATHS["hdf5"] = [p for p in PATHS["netcdf"] if not p.endswith(("/netcdf.rs", "/cf.rs"))] + ["crates/terrio/src/drivers/hdfeos.rs"]
+
+
+
+
+# =============================================================================================
+# JPEG 2000
+
+
+class Jpeg2000(GeoTiff):
+    """JPEG 2000 fixtures (by wavelet, quality, tile size and bands), read as the GeoTIFF fixtures are.
+
+    GDAL's JP2OpenJPEG driver (GDAL 3.13.3, OpenJPEG) writes the GeoTIFF fixtures' `terrain` data
+    as `.jp2` files with a GeoJP2 box: reversible 5/3 at `QUALITY=100` (lossless) or irreversible
+    9/7 at `QUALITY=25` (a quarter of the raw size), in tiles of 512, 1024 or 4096 (one tile)
+    pixels, with six resolution levels (the 8x decimated read decodes the fourth, counting from
+    full resolution), three (it decodes the 4x level and decimates it) or one (it decodes full
+    resolution). Three bands are coded with the multiple component transform (GDAL's `YCC=YES`,
+    its default for RGB).
+    """
+
+    # name: (dtype, bands, size, tile, reversible, resolution levels)
+    FIXTURES = {
+        "u16_rev_t1024": ("uint16", 1, 4096, 1024, True, 6),
+        "u16_rev_r3_t1024": ("uint16", 1, 4096, 1024, True, 3),
+        "u16_rev_r1_t1024": ("uint16", 1, 4096, 1024, True, 1),
+        "u16_rev_t512": ("uint16", 1, 4096, 512, True, 6),
+        "u16_rev_single": ("uint16", 1, 4096, 4096, True, 6),
+        "u16_lossy_t1024": ("uint16", 1, 4096, 1024, False, 6),
+        "u8_rgb_rev_t1024": ("uint8", 3, 4096, 1024, True, 6),
+        "u8_rgb_lossy_t1024": ("uint8", 3, 4096, 1024, False, 6),
+    }
+    EXT = ".jp2"
+
+    @staticmethod
+    def axes(name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        dtype, bands, size, tile, reversible, resolutions = Jpeg2000.FIXTURES[name]
+        grid = f"tile {tile}" if tile < size else "one tile"
+        return {
+            "codec": "5/3 lossless" if reversible else "9/7 q25",
+            "dtype": dtype,
+            "layout": f"{grid}/{resolutions} res/{bands}b",
+        }
+
+    @staticmethod
+    def options(tile: int, reversible: bool, resolutions: int = 6) -> list[str]:
+        """GDAL's JP2OpenJPEG creation options of a fixture.
+
+        Args:
+            tile: The tile side, in pixels.
+            reversible: Lossless 5/3, or 9/7 at a quarter of the raw size.
+            resolutions: The number of resolution levels, full resolution included.
+
+        Returns:
+            The creation options.
+        """
+        quality = ["REVERSIBLE=YES", "QUALITY=100"] if reversible else ["QUALITY=25"]
+        return [*quality, f"BLOCKXSIZE={tile}", f"BLOCKYSIZE={tile}", f"RESOLUTIONS={resolutions}"]
+
+    @staticmethod
+    def make(out: Path) -> None:
+        """Writes the format's fixtures that are not there yet, and its warm-up file.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        import numpy as np
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        warm = gdal.GetDriverByName("MEM").Create("", 256, 256, 1)
+        warm.SetGeoTransform((0, 1, 0, 0, 0, -1))
+        publish(out / "_warmup.jp2", lambda tmp: gdal.Translate(str(tmp), warm, format="JP2OpenJPEG", creationOptions=["REVERSIBLE=YES", "QUALITY=100"]))
+        types = {"uint8": "Byte", "uint16": "UInt16"}
+        for name, (dtype, bands, size, tile, reversible, resolutions) in Jpeg2000.FIXTURES.items():
+            path = out / f"{name}.jp2"
+            if path.exists():
+                continue
+            mem = gdal.GetDriverByName("MEM").Create("", size, size, bands, gdal.GetDataTypeByName(types[dtype]))
+            mem.SetGeoTransform((500000, 10, 0, 5000000, 0, -10))
+            mem.SetProjection("EPSG:32631")
+            for b, v in enumerate(terrain(np, size, bands, dtype)):
+                mem.GetRasterBand(b + 1).WriteArray(v)
+            opts = Jpeg2000.options(tile, reversible, resolutions)
+            publish(path, lambda tmp: gdal.Translate(str(tmp), mem, format="JP2OpenJPEG", creationOptions=opts))
+            print(f"{path.name}: {path.stat().st_size >> 20} MB", flush=True)
+
+    @staticmethod
+    def tiles(path: Path) -> tuple[tuple[int, ...], dict[int, int]]:
+        """A JPEG 2000 file's tile grid and each tile's bytes, from its codestream's markers.
+
+        Args:
+            path: A `.jp2` file (its `jp2c` box holds the codestream) or a bare codestream.
+
+        Returns:
+            `((Xsiz, Ysiz, XOsiz, YOsiz, XTsiz, YTsiz, XTOsiz, YTOsiz), {tile index: bytes})`: the
+            SIZ marker's image and tile grid, and the summed length (`Psot`) of each tile's
+            tile-parts, their SOT marker segments included.
+
+        Raises:
+            ValueError: The file holds no codestream, or one not starting with SOC and SIZ.
+        """
+        b = path.read_bytes()
+        cs, end = 0, len(b)  # the codestream's start and end
+        if not b.startswith(b"\xff\x4f"):  # JP2 boxes: find the codestream's
+            while True:
+                if cs + 8 > len(b):
+                    raise ValueError(f"{path}: no codestream")
+                n, kind = struct.unpack_from(">I4s", b, cs)
+                head = 8
+                if n == 1:  # a 64-bit box length follows the type
+                    n, head = struct.unpack_from(">Q", b, cs + 8)[0], 16
+                if kind == b"jp2c":
+                    end = cs + n if n else len(b)  # boxes may follow it
+                    cs += head
+                    break
+                if n < head:  # 0 (the box runs to the end of the file) or malformed: no codestream after it
+                    raise ValueError(f"{path}: no codestream")
+                cs += n
+        if b[cs : cs + 4] != b"\xff\x4f\xff\x51":
+            raise ValueError(f"{path}: the codestream does not start with SOC and SIZ")
+        grid = struct.unpack_from(">8I", b, cs + 8)
+        parts: dict[int, int] = {}
+        pos = cs + 2
+        while pos + 4 <= end:
+            marker, length = struct.unpack_from(">2H", b, pos)
+            if marker == 0xFFD9:  # EOC
+                break
+            if marker == 0xFF90:  # SOT: Lsot, Isot, Psot (0: the last tile-part, up to EOC), TPsot, TNsot
+                isot, psot = struct.unpack_from(">HI", b, pos + 4)
+                psot = psot or end - 2 - pos
+                parts[isot] = parts.get(isot, 0) + psot
+                pos += psot
+            else:
+                pos += 2 + length
+        return grid, parts
+
+    @staticmethod
+    def meta(path: Path, access: str) -> dict:
+        """What a read of a fixture needs, from the codestream's tile-parts.
+
+        A read needs the tile-parts of the tiles it touches, each once. The decimated read
+        (`overview`) of a file with lower resolution levels decodes only those of every tile,
+        which the file does not locate (it has no TLM or PLT markers), so its `need_bytes` is every
+        tile's: an upper bound. A window's is an upper bound too, at tile-part granularity: it
+        needs only the precincts it covers (GDAL's default precincts are 512 x 512 at full
+        resolution).
+
+        Args:
+            path: The fixture.
+            access: The access pattern.
+
+        Returns:
+            `size`, `xsize`, `ysize` and `need_bytes`, as `GeoTiff.meta`.
+        """
+        (xsiz, ysiz, xo, yo, xt, yt, xto, yto), parts = Jpeg2000.tiles(path)
+        xsize, ysize = xsiz - xo, ysiz - yo
+        size = min(xsize, ysize)
+        across = -(-(xsiz - xto) // xt)
+        wins = {"window": windows(size, 1), "windows16": windows(size, 16), "threads4": windows(size, 16)}.get(access, [(0, 0, xsize, ysize)])
+        touched = {
+            ty * across + tx
+            for x, y, w, h in wins
+            for ty in range((yo + y - yto) // yt, (yo + y + h - 1 - yto) // yt + 1)
+            for tx in range((xo + x - xto) // xt, (xo + x + w - 1 - xto) // xt + 1)
+        }
+        return {"size": size, "xsize": xsize, "ysize": ysize, "need_bytes": sum(parts.get(t, 0) for t in touched)}
+
+
+FORMATS["jpeg2000"] = Jpeg2000
+PATHS["jpeg2000"] = [
+    "crates/terrio/src/drivers/jp2.rs",
+    "crates/terrio/src/drivers/jp2/*",  # `tile_index`: the codestream's tile reads
+    "crates/terrio/src/drivers/gdal_overview.rs",  # the decimated read's resampling
+    "crates/terrio/src/cog.rs",  # the lazy window reads `Jp2Window` serves
+    "crates/terrio/src/drivers/mod.rs",  # `open_lazy`'s dispatch
+    "crates/terrio/src/declared.rs",  # the header's checks
+    "crates/terrio/src/drivers/nodata.rs",  # PAM sidecars
+    "crates/terrio/src/geotiff.rs",  # GeoJP2's GeoTIFF tags
+    "crates/terrio/src/resampled_read.rs",
+    "python/python/terrio/rio/*",
+    "python/src/pixel.rs",
+    "python/src/raster.rs",
+]
+
+
+
+
+# =============================================================================================
 # HTTP server with a simulated round-trip time, logging every request.
 
 _lock = threading.Condition()
@@ -4598,14 +5407,211 @@ def _settled_log() -> list[tuple[float, float, int, str]]:
         TimeoutError: If handlers remain active after the accounting timeout.
     """
     with _lock:
-        if not _lock.wait_for(lambda: _busy == 0, timeout=10):
-            raise TimeoutError("HTTP handlers did not finish accounting")
+        # On a limited link, a killed worker's connections may still hold reservations: wait
+        # while the link has any, then 10 s more.
+        while not _lock.wait_for(lambda: _busy == 0, timeout=max(0.0, _link_free - time.perf_counter()) + 10):
+            if _link_free + 10 <= time.perf_counter():
+                raise TimeoutError("HTTP handlers did not finish accounting")
         return list(_log)
+
+
+# `--source s3` reads `s3://BUCKET/<file>` through each tool's S3 client, signed with dummy keys,
+# from the same server: path-style requests for `/BUCKET/<file>` answer `<file>`.
+BUCKET = "perf-matrix"
+# Plain HTTP, path-style, dummy keys: never the user's credentials. `run` gives it to S3 samples
+# only, with the server as the endpoint, and drops the user's other AWS settings there, which could
+# add a session token or a profile; local and HTTP samples keep the user's environment.
+S3_ENV = {"AWS_HTTPS": "NO", "AWS_VIRTUAL_HOSTING": "FALSE", "AWS_REGION": "us-east-1",
+          "AWS_ACCESS_KEY_ID": "perf-matrix", "AWS_SECRET_ACCESS_KEY": "perf-matrix",
+          # no configuration or credentials file of the user's, wherever it is
+          "AWS_CONFIG_FILE": os.devnull, "AWS_SHARED_CREDENTIALS_FILE": os.devnull, "CPL_AWS_CREDENTIALS_FILE": os.devnull,
+          # nor a GDAL configuration file of the user's that could set AWS options
+          "GDAL_CONFIG_FILE": os.devnull}
+_AWS_USER = ("AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_NO_SIGN_REQUEST", "AWS_DEFAULT_REGION",
+             "AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+             "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_REQUEST_PAYER")
+
+
+def _vsi(p: str) -> str:
+    """GDAL's path for a fixture: a local path as it is, else through `/vsis3/` or `/vsicurl/`.
+
+    Args:
+        p: A local path, an `s3://` URL or an HTTP URL.
+
+    Returns:
+        The path GDAL opens.
+    """
+    if p.startswith("/"):
+        return p
+    return "/vsis3/" + p.removeprefix("s3://") if p.startswith("s3://") else "/vsicurl/" + p
+
+
+def _harness_output(name: str) -> bool:
+    """Whether a file in the fixture directory is the harness's own: a results file or writes.
+
+    Args:
+        name: The file's name.
+
+    Returns:
+        True for `results-*.jsonl` and `.writes-*`, which listings leave out.
+    """
+    return name.startswith(".writes-") or name.startswith("results-") and name.endswith(".jsonl")
+
+
+@functools.lru_cache(maxsize=256)
+def _bucket_entries(root: str, prefix: str, delimiter: str) -> tuple[tuple[str, int | None], ...]:
+    """The sorted `(key, size)` entries a listing of `prefix` pages through (None for a common prefix).
+
+    Cached: the fixtures do not change during a run, so a listing's later pages are slices of
+    one walk instead of walks of their own inside timed requests. `root` is in the key, so each
+    served directory has its own entries.
+
+    Args:
+        root: The served directory, absolute.
+        prefix: The listing's key prefix.
+        delimiter: Empty, or `/` for one level.
+
+    Returns:
+        The entries, sorted by key.
+    """
+    top = os.path.normpath(os.path.join(root, os.path.dirname(prefix)))
+
+    def key(path):
+        return os.path.relpath(path, root).replace(os.sep, "/")
+
+    def scan(d, top_level, ancestors=frozenset()):
+        """`(key, size)` below `d` (None for a common prefix): at the top, what the prefix names.
+
+        A link back to a directory being listed (an ancestor) is not followed; two names of one
+        directory both list it, as both serve it.
+        """
+        try:
+            st = os.stat(d)
+            if (st.st_dev, st.st_ino) in ancestors:
+                return
+            ancestors = ancestors | {(st.st_dev, st.st_ino)}
+            listing = list(os.scandir(d))
+        except OSError:
+            return
+        for e in listing:
+            k = key(e.path)
+            if top_level and not k.startswith(prefix) or _harness_output(e.name):
+                continue
+            try:
+                if not e.is_dir():
+                    yield k, e.stat().st_size
+                elif top_level and delimiter == "/":
+                    if next(scan(e.path, False, ancestors), None):  # S3 has no empty prefixes
+                        yield k + "/", None
+                else:
+                    yield from scan(e.path, False, ancestors)
+            except OSError:  # a dangling link
+                continue
+
+    if prefix.startswith("/") or ".." in prefix.split("/"):  # nothing out of the bucket, and no scan
+        return ()
+    return tuple(sorted(scan(top, True)))
+
+
+def _listing(root: str, query: dict[str, list[str]]) -> bytes:
+    """An S3 ListObjects answer (v1 or v2) for the files under `root`, as the bucket's keys.
+
+    Keys start with `prefix`. Without a delimiter every file below is a key; with `delimiter=/`,
+    a subdirectory is one common prefix. Pages hold `max-keys` entries (0 to 1,000, 1,000 by
+    default) after `continuation-token`, `start-after` or `marker`, the last entry of the previous
+    page: a marker inside a common prefix is compared as a key, not rolled up into the prefix as
+    S3 does. Paths are not resolved, as `translate_path` serves them: a store that is a symbolic
+    link lists as a directory of the bucket, a link loop is listed once, and a dangling link not at
+    all. A query parameter that is not a listing's is refused, as a sub-resource (`?location`).
+
+    Args:
+        root: The served directory.
+        query: The request's parsed query.
+
+    Returns:
+        The `ListBucketResult` XML.
+
+    Raises:
+        ValueError: For a `max-keys` that is not a non-negative integer, a delimiter other than
+            `/`, an `encoding-type` (keys are sent as they are), or another query parameter.
+    """
+    from xml.sax.saxutils import escape
+
+    q = {k: v[0] for k, v in query.items()}
+    if unknown := set(q) - {"prefix", "delimiter", "list-type", "max-keys", "continuation-token", "start-after", "marker", "fetch-owner", "encoding-type"}:
+        raise ValueError(f"{', '.join(sorted(unknown))}: not a listing")
+    prefix, delimiter, v2 = q.get("prefix", ""), q.get("delimiter", ""), q.get("list-type") == "2"
+    after = q.get("continuation-token") or q.get("start-after") or q.get("marker") or ""
+    limit = min(1000, int(q.get("max-keys", 1000)))
+    if limit < 0:
+        raise ValueError(f"max-keys {limit}: must not be negative")
+    if delimiter not in ("", "/"):
+        raise ValueError(f"delimiter {delimiter!r}: only '/' is supported")
+    if "encoding-type" in q:
+        raise ValueError("encoding-type is not supported")
+    entries = _bucket_entries(os.path.abspath(root), prefix, delimiter)
+    rest = entries[bisect.bisect_right(entries, after, key=lambda x: x[0]):]
+    page = rest[:limit]
+    more = limit > 0 and len(rest) > len(page)  # S3 answers max-keys=0 with an empty, final page
+    contents = "".join(f"<Contents><Key>{escape(k)}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified>"
+                       f'<ETag>"0"</ETag><Size>{n}</Size><StorageClass>STANDARD</StorageClass></Contents>' for k, n in page if n is not None)
+    prefixes = "".join(f"<CommonPrefixes><Prefix>{escape(k)}</Prefix></CommonPrefixes>" for k, n in page if n is None)
+    nxt = f"<{'NextContinuationToken' if v2 else 'NextMarker'}>{escape(page[-1][0])}</{'NextContinuationToken' if v2 else 'NextMarker'}>" if more and page else ""
+    return ('<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            f"<Name>{BUCKET}</Name><Prefix>{escape(prefix)}</Prefix><KeyCount>{len(page)}</KeyCount><MaxKeys>{limit}</MaxKeys>"
+            f"<Delimiter>{escape(delimiter)}</Delimiter><IsTruncated>{str(more).lower()}</IsTruncated>{nxt}"
+            f"{contents}{prefixes}</ListBucketResult>").encode()
+
+
+def _sample_requests(log: list[tuple[float, float, int, str]], t0: float) -> list[tuple[float, float, int, str]]:
+    """The requests a sample started from its timed open on.
+
+    Every one counts, wherever it points: probes outside the fixture's path (GDAL 3.13.3's Zarr
+    asks for `<dimension>/zarr.json` beside a v3 store), bucket listings, and any after the read
+    (a close). The warm-up's requests end before `t0`, and none to a `_warmup` path or prefix
+    counts. `perf_counter` is one monotonic clock for every process (`CLOCK_MONOTONIC` on Linux),
+    so the worker's times order with the server's request starts.
+
+    Args:
+        log: The server's log since the sample began: `(start, end, bytes, path)`.
+        t0: When the worker started its timed open.
+
+    Returns:
+        The requests that started at or after `t0`, but the warm-up file's.
+    """
+    return [x for x in log if x[0] >= t0 and "_warmup" not in x[3]]
+
+
+# The simulated link that `--bandwidth-mbps` limits: one budget shared by every connection, so a
+# tool cannot exceed it by opening more connections. Each piece of a body reserves its
+# transmission time on the link, after the pieces reserved before it.
+_link = threading.Lock()
+_link_free = 0.0
+
+
+def _transmit(n: int, rate: float, continued: bool) -> None:
+    """Waits until `n` bytes have crossed the shared link at `rate` bytes per second.
+
+    Args:
+        n: The bytes about to be sent.
+        rate: The link's bytes per second.
+        continued: Whether the same response sent a piece before. Its next piece may then
+            start up to one piece's time in the past, so that the sender's own wake-up and
+            write do not leave the link idle between its pieces; a stalled sender regains at
+            most that one piece. A response's first piece starts no earlier than now.
+    """
+    global _link_free
+    with _link:
+        now = time.perf_counter()
+        _link_free = max(now - n / rate if continued else now, _link_free) + n / rate
+        done = _link_free
+    time.sleep(max(0.0, done - time.perf_counter()))
 
 
 class _Handler(SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     latency = 0.02
+    rate = 0.0  # bytes per second of the shared link; 0 is unlimited
 
     def log_message(self, *args):
         pass
@@ -4629,7 +5635,22 @@ class _Handler(SimpleHTTPRequestHandler):
             _busy += 1
         try:
             time.sleep(self.latency)
-            path = self.translate_path(self.path)
+            url = urllib.parse.urlsplit(self.path)
+            if url.path.rstrip("/") == f"/{BUCKET}":  # the bucket: a HEAD finds it, a GET lists it
+                try:
+                    body = b"" if head else _listing(self.directory, urllib.parse.parse_qs(url.query, keep_blank_values=True))
+                except ValueError as exc:
+                    self.send_error(400, str(exc))
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if not head:
+                    self.wfile.write(body)
+                    sent = len(body)
+                return
+            path = self.translate_path(self.path.removeprefix("/" + BUCKET) if self.path.startswith(f"/{BUCKET}/") else self.path)
             if not os.path.isfile(path):
                 self.send_error(404)
                 return
@@ -4660,9 +5681,14 @@ class _Handler(SimpleHTTPRequestHandler):
             if not head:
                 # In 1 MiB pieces: without `VmHWM`, a worker's peak memory is `ru_maxrss`,
                 # which can include the runner's, so whole-file answers held here would inflate it.
+                # On a limited link, 64 KiB pieces share it between connections more evenly.
+                rate = self.rate  # once: `run` resets it on exit, possibly mid-response
+                step = 1 << 16 if rate else 1 << 20
                 with open(path, "rb") as f:
                     f.seek(start)
-                    while sent < end - start + 1 and (piece := f.read(min(1 << 20, end - start + 1 - sent))):
+                    while sent < end - start + 1 and (piece := f.read(min(step, end - start + 1 - sent))):
+                        if rate:
+                            _transmit(len(piece), rate, sent > 0)
                         self.wfile.write(piece)
                         sent += len(piece)
         finally:
@@ -4940,6 +5966,7 @@ def worker(spec: dict) -> dict:
         "read_s": t2 - t1,
         # A command under `Mcp`'s server is not this process's child: its bytes are not counted
         **({"open_bytes": r1 - r0, "read_bytes": r2 - r1} if tool == "gdal" or getattr(fmt, "COUNTS_BYTES", True) else {}),
+        "t0": t0,  # the runner counts the HTTP requests from here, and drops it
         "rss_mb": rss,
         "sum": sum(s[0] for s in sums),
         "n": sum(s[1] for s in sums),
@@ -5007,6 +6034,7 @@ def run(args: argparse.Namespace) -> None:
         fmt = FORMATS[args.format]
         data = args.dir
         _Handler.latency = args.latency_ms / 1000
+        bandwidth = getattr(args, "bandwidth_mbps", None)
         server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: _Handler(*a, directory=str(data), **k), bind_and_activate=False)
         cleanup.callback(server.server_close)  # the socket exists from here, even if binding fails
         # Eight reading threads connect at once: with socketserver's backlog of 5, a dropped
@@ -5027,6 +6055,8 @@ def run(args: argparse.Namespace) -> None:
             GDAL_HTTP_MERGE_CONSECUTIVE_RANGES="YES",
             GDAL_CACHEMAX="512",
         )
+        # An S3 sample's environment: the server as the endpoint, none of the user's AWS settings.
+        s3_env = {**S3_ENV, "AWS_S3_ENDPOINT": f"127.0.0.1:{server.server_address[1]}"}
         names = [f for f in fmt.FIXTURES if not args.only or any(o in f for o in args.only)]
         if not names:
             sys.exit("no fixtures match --only")
@@ -5038,7 +6068,7 @@ def run(args: argparse.Namespace) -> None:
         if "cold" in sources and not hasattr(os, "posix_fadvise"):
             sys.exit("cold reads need posix_fadvise and mincore (Linux)")
         head = machine()
-        tools = ["terrio", "gdal"]
+        tools = list(getattr(args, "tools", None) or ("terrio", "gdal"))  # `counts` runs terrio alone
         envs = {"terrio": env, "gdal": env}
         if args.base:
             base_dir = args.base.expanduser().resolve()
@@ -5061,6 +6091,13 @@ def run(args: argparse.Namespace) -> None:
             sys.exit(f"{results} exists: choose another --out")
         cleanup.callback(out_file.close)
         head["machine"]["threads"] = args.threads
+        head["machine"]["requests"] = "from_open"  # a sample's HTTP requests from its timed open on
+        if not {"http", "s3"} & set(sources):
+            bandwidth = None  # no HTTP or S3 read to limit: neither applied nor recorded
+        cleanup.callback(setattr, _Handler, "rate", _Handler.rate)
+        _Handler.rate = bandwidth * 1e6 / 8 if bandwidth else 0.0
+        if bandwidth:
+            head["machine"]["bandwidth_mbps"] = bandwidth
         out_file.write(json.dumps(head) + "\n")
         rows = []
         for case_index, (name, access, source) in enumerate(itertools.product(names, args.access or accesses(fmt), sources)):
@@ -5078,7 +6115,10 @@ def run(args: argparse.Namespace) -> None:
                 continue
             if meta is None:
                 continue
-            src = base + path.name if source == "http" else str(path)
+            src = {"http": base + path.name, "s3": f"s3://{BUCKET}/{path.name}"}.get(source, str(path))
+            if source == "s3":  # the fixture's listings, walked before the timed samples (a store's)
+                for prefix, delimiter in itertools.product((path.name, path.name + "/"), ("", "/")):
+                    _bucket_entries(os.path.abspath(data), prefix, delimiter)
             if source != "cold" and "cold" in sources:  # a warm read after a cold one, or first: cache it
                 rewarm(path)
             row = {"format": args.format, "fixture": name, "access": label, "source": source, "need_bytes": meta["need_bytes"], **fmt.axes(name)}
@@ -5093,7 +6133,8 @@ def run(args: argparse.Namespace) -> None:
                             _log.clear()
                         spec = {"format": args.format, "tool": tool, "src": src, "access": access, "meta": meta, "cold": source == "cold"}
                         cmd = [sys.executable, __file__, "_worker", json.dumps(spec)]
-                        p = subprocess.run(cmd, env=envs[tool], capture_output=True, text=True, timeout=args.timeout)
+                        tool_env = envs[tool] if source != "s3" else {k: v for k, v in envs[tool].items() if k not in _AWS_USER} | s3_env
+                        p = subprocess.run(cmd, env=tool_env, capture_output=True, text=True, timeout=args.timeout)
                         if p.returncode:
                             err = p.stderr.strip().splitlines()
                             row[f"{tool}_error"] = err[-1][:300] if err else f"exit {p.returncode}"
@@ -5108,8 +6149,8 @@ def run(args: argparse.Namespace) -> None:
                             row[f"{tool}_error"] = "not cold: the read took no bytes from a block device"
                             continue
                         # this case's requests, not the warm-up's
-                        log = [x for x in _settled_log() if x[3].split("?")[0].startswith("/" + path.name)]
-                        if source == "http":
+                        log = _sample_requests(_settled_log(), r.pop("t0", -math.inf))
+                        if source in ("http", "s3"):
                             r["requests"], r["rounds"] = len(log), rounds(log)
                             r["read_bytes"], r["open_bytes"] = sum(x[2] for x in log), 0  # transferred, open included
                     except subprocess.TimeoutExpired:
@@ -5124,7 +6165,8 @@ def run(args: argparse.Namespace) -> None:
             out_file.write(json.dumps(rows[-1]) + "\n")
             out_file.flush()
         print(f"\n{results}")
-        print(report([head, *rows]))
+        if "gdal" in tools:
+            print(report([head, *rows]))
 
 
 def summarize(row: dict) -> dict:
@@ -5157,6 +6199,7 @@ def summarize(row: dict) -> dict:
         out[tool] = {k: statistics.median(r[k] for r in rs) for k in rs[0] if k not in ("sum", "n", "compare", "digest")}
         out[tool]["total_s"] = statistics.median(r["open_s"] + r["read_s"] for r in rs)
         out[f"{tool}_sum"], out[f"{tool}_n"] = rs[0]["sum"], rs[0]["n"]
+        out[f"{tool}_digest"] = rs[0].get("digest")  # `counts` compares the values read with the base's
     base_ok = "base" in out and "base_error" not in row
     if base_ok and "gdal" in out and "gdal_error" not in row:
         ref = row["gdal"][0]
@@ -5294,6 +6337,11 @@ def fmt_row(r: dict) -> str:
     """
     t, g = r.get("terrio"), r.get("gdal")
     s = f"{r['fixture']:34} {r['access']:9} {r['source']:5}"
+    if t and "gdal" not in r and "gdal_error" not in r:  # a `counts` run: terrio's I/O only
+        s += f" | KiB {_bytes(t) >> 10:7} need {r['need_bytes'] >> 10:7}" + (f" | req {t['requests']:4.0f}" if "requests" in t else "")
+        if b := r.get("base"):
+            s += f" | base KiB {_bytes(b) >> 10:7}" + (f" req {b['requests']:4.0f}" if "requests" in b else "")
+        return s + (f" | base {r['base_error']}" if "base_error" in r else "")
     if "time_ratio" not in r:
         return s + "  error: " + (" | ".join(_errors(r)) or "no sample")
     s += f" {t['total_s'] * 1000:8.1f} ms vs {g['total_s'] * 1000:8.1f} x{r['time_ratio']:5.2f}"
@@ -5370,9 +6418,16 @@ def report(rows: list[dict]) -> str:
     rows = [r for r in rows if "machine" not in r]
     lines = []
     for h in heads:
-        lines.append(f"machine: {h['cpu']}, {h['cpus']} CPUs (quota {h['cpu_quota']}), {h['mem_gb']} GB, {h['os']}, AC {h['on_ac']}, load {h['load']:.1f}, {h['versions']}")
+        lines.append(f"machine: {h['cpu']}, {h['cpus']} CPUs (quota {h['cpu_quota']}), {h['mem_gb']} GB, {h['os']}, AC {h['on_ac']}, load {h['load']:.1f}, {h['versions']}"
+                     + (f", HTTP link {h['bandwidth_mbps']:g} Mbit/s" if h.get("bandwidth_mbps") else ""))
     if len({(h["cpu"], h["cpus"], h["cpu_quota"], h["mem_gb"]) for h in heads}) > 1:
         lines.append("WARNING: these results come from different machines: compare ratios within one machine only")
+    # Only files with remote rows count requests; none: the fixture's path only, before the S3 source
+    remote_runs = {run_of[id(r)] for r in rows if r.get("source") in ("http", "s3")}
+    if len({h.get("requests") for i, h in enumerate(heads, 1) if i in remote_runs}) > 1:
+        lines.append("WARNING: these results count HTTP requests by different rules: compare request counts within one rule only")
+    if len({h.get("bandwidth_mbps") for i, h in enumerate(heads, 1) if i in remote_runs}) > 1:
+        lines.append("WARNING: these results mix HTTP links of different --bandwidth-mbps, and the HTTP geometric means mix them: compare HTTP ratios within one link only")
     pools = {h.get("threads") for h in heads}
     if len(pools) > 1:
         lines.append(f"WARNING: these results mix --threads {sorted(pools, key=str)}: the thread scaling is left out")
@@ -5424,13 +6479,16 @@ def report(rows: list[dict]) -> str:
         lines.append("\n## Thread scaling (time with 1 reading thread / time with N; geometric means, cases in brackets)\n")
         lines += scaling
     lines += _cold_section(ok, run_of)
-    http = [r for r in ok if r["source"] == "http"]
-    more_rounds = [r for r in http if r["terrio"]["rounds"] > r["gdal"]["rounds"]]
     counted = [r for r in ok if _counts_bytes(r)]
     more_bytes = [r for r in counted if _bytes(r["terrio"]) > 1.25 * _bytes(r["gdal"]) + 65536]
     over_need = [r for r in counted if _bytes(r["terrio"]) > 1.5 * r["need_bytes"] + 262144]
-    lines.append(f"\n## I/O\n\nmore request rounds than GDAL: {len(more_rounds)}/{len(http)}")
-    lines += ["  " + fmt_row(r) for r in more_rounds]
+    lines.append("\n## I/O\n")
+    for source in ("http", "s3"):  # each source's own: S3 adds listings and drops size requests
+        remote = [r for r in ok if r["source"] == source]
+        if remote:
+            more_rounds = [r for r in remote if r["terrio"]["rounds"] > r["gdal"]["rounds"]]
+            lines.append(f"more request rounds than GDAL ({source}): {len(more_rounds)}/{len(remote)}")
+            lines += ["  " + fmt_row(r) for r in more_rounds]
     lines.append(f"more bytes than GDAL (>1.25x + 64 KiB): {len(more_bytes)}/{len(counted)}")
     lines += ["  " + fmt_row(r) for r in more_bytes]
     lines.append(f"more than 1.5x the bytes needed (+ 256 KiB): {len(over_need)}/{len(counted)}")
@@ -5448,8 +6506,103 @@ def report(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
+# `counts`: representative reads over HTTP, whose bytes transferred and requests repeated exactly
+# from run to run (measured on one machine), so a pull request's compare with its base's exactly:
+# (format, fixture, accesses). Local reads are left out: their `rchar` also counts other files
+# (procfs) and varied by up to 8 KiB between runs; so are threaded reads, whose bytes vary with
+# which thread fetches a shared block first.
+COUNT_CASES = [
+    ("geotiff", "u16_zstd_p2", ["window", "windows16", "full", "overview"]),
+    ("zarr", "v3_zstd_c512", ["window", "windows16", "full"]),
+    ("zarr", "v3_shard2048_c256", ["window", "windows16", "full"]),
+    ("geoparquet", "poly_wkb_rg64k_zstd_bbox_sorted", ["bbox", "full"]),
+    ("flatgeobuf", "poly_index", ["bbox", "bbox16", "full"]),
+    ("geopackage", "poly_rtree_sorted", ["bbox", "full"]),
+    ("shapefile", "poly_qix", ["bbox"]),  # a URL's shapefile is downloaded whole: full reads the same
+]
+
+
+def counts(args: argparse.Namespace) -> list[dict]:
+    """Reads `COUNT_CASES` with terrio alone, one sample each, and with `args.base` too if given.
+
+    Args:
+        args: The parsed `counts` command line.
+
+    Returns:
+        The cases' summarized rows.
+    """
+    rows = []
+    for k, (fmt, fixture, access) in enumerate(COUNT_CASES):
+        out = args.out / f"{k:02}-{fmt}-{fixture}.jsonl"
+        with contextlib.redirect_stdout(sys.stderr):  # standard output is the counts table alone
+            run(argparse.Namespace(
+                format=fmt, dir=args.dir / getattr(FORMATS[fmt], "DIR", fmt), only=[fixture], access=access, source=["http"],
+                # One thread in terrio's pools. Its HTTP reads still send up to PARALLEL_RUNS range
+                # requests at once (http.rs), but each fetch plans its requests before sending, so
+                # bytes and requests stay exact; only their rounds vary.
+                threads=1, latency_ms=20, samples=1, quick=True, timeout=args.timeout, out=out, base=args.base,
+                allow_battery=True, tools=["terrio"]))
+        new = [json.loads(line) for line in out.read_text().splitlines()[1:]]
+        # A read the fixture does not have (`meta` None) writes no row: list it as not compared
+        ran = {r["access"] for r in new}
+        new += [{"format": fmt, "fixture": fixture, "access": a, "source": "http", "meta_error": "not run: no such read of the fixture"}
+                for a in access if a not in ran]
+        rows += new
+    return rows
+
+
+def counts_report(rows: list[dict]) -> str:
+    """The I/O counts of `counts` rows, and the cases whose counts or values differ from the base's.
+
+    Bytes are those the server sent, open included, and requests the HTTP requests: both repeat
+    exactly from run to run. Request rounds are left out: they vary with how concurrent requests
+    overlap in time. A case is marked DIFFERS when its bytes or requests differ from the base's,
+    VALUES DIFFER when the values read do (their count, sum, NaN equal to NaN, or digest), and not
+    compared when either build failed, with the error listed.
+
+    Args:
+        rows: Summarized rows of a `counts` run.
+
+    Returns:
+        Plain text in aligned columns: the workflow posts it in a code block.
+    """
+    with_base = any("base" in r or "base_error" in r for r in rows)
+    table, differ, errors, compared = [], [], [], 0
+    cell = lambda x: "" if x is None else f"{int(x):,}"  # noqa: E731
+    for r in rows:
+        case = f"{r['format']} {r['fixture']} {r['access']} {r['source']}"
+        t, b = r.get("terrio"), r.get("base")
+        marks = []
+        if not t or (with_base and not b):
+            errors.append(f"{case}: {' | '.join(_errors(r)) or 'no sample'}")
+            marks.append("not compared")
+        elif b:
+            compared += 1
+            if (_bytes(t), t.get("requests")) != (_bytes(b), b.get("requests")):
+                marks.append("DIFFERS")
+            sums = (r["terrio_sum"], r["base_sum"])
+            digests = (r.get("terrio_digest"), r.get("base_digest"))
+            if (r["terrio_n"] != r["base_n"] or (sums[0] != sums[1] and not all(map(math.isnan, sums)))
+                    or (None not in digests and digests[0] != digests[1])):
+                marks.append("VALUES DIFFER")
+            if marks:
+                differ.append(case)
+        mine = (_bytes(t), t.get("requests")) if t else (None, None)
+        theirs = (_bytes(b), b.get("requests")) if b else (None, None)
+        table.append((case, *map(cell, mine + theirs), " ".join(marks)))
+    width = max([len("case")] + [len(row[0]) for row in table])
+    lines = [f"{'case':{width}} {'bytes':>13} {'requests':>8} {'base bytes':>13} {'base req':>8}"]
+    lines += [f"{c:{width}} {b1:>13} {q1:>8} {b2:>13} {q2:>8}  {m}".rstrip() for c, b1, q1, b2, q2, m in table]
+    if with_base:
+        head = f"{len(differ)} of {compared} cases differ from the base (bytes, requests or values)"
+    else:
+        head = f"{len(rows) - len(errors)} cases"
+    head += f"; {len(errors)} failed, not compared" if errors else ""
+    return "\n".join([head, ""] + lines + ([""] + [f"error: {e}" for e in errors] if errors else []))
+
+
 def main() -> None:
-    """Runs the command line: `fixtures`, `run`, `touched`, `report` or a worker."""
+    """Runs the command line: `fixtures`, `run`, `counts`, `touched`, `report` or a worker."""
     if len(sys.argv) > 2 and sys.argv[1] == "_worker":
         print(json.dumps(worker(json.loads(sys.argv[2]))))
         return
@@ -5462,10 +6615,12 @@ def main() -> None:
     r = sub.choices["run"]
     r.add_argument("--only", nargs="*", help="fixture name substrings")
     r.add_argument("--access", nargs="*", help="access patterns (default: all of the format's)")
-    r.add_argument("--source", nargs="*", choices=["local", "http", "cold"],
-                   help="local (from the page cache after the first read), http, or cold: the local file dropped from the page cache before each sample (Linux)")
+    r.add_argument("--source", nargs="*", choices=["local", "http", "cold", "s3"],
+                   help="local (from the page cache after the first read), http, cold: the local file dropped from the page cache before each sample (Linux), or s3: the HTTP source as an S3 bucket")
     r.add_argument("--threads", type=int, default=4, help="RAYON_NUM_THREADS and GDAL_NUM_THREADS, for every access (GDAL's second configuration takes ALL_CPUS)")
     r.add_argument("--latency-ms", type=float, default=20, help="simulated round-trip time of the HTTP source")
+    r.add_argument("--bandwidth-mbps", type=float,
+                   help="limit the HTTP and S3 sources to this many megabits per second, shared by all connections (default: unlimited)")
     r.add_argument("--samples", type=int, default=3, help="samples per tool, in alternating order; the median")
     r.add_argument("--quick", action="store_true", help="one sample per tool")
     r.add_argument("--timeout", type=float, default=120, help="seconds a read may take before it is reported as a timeout")
@@ -5474,24 +6629,41 @@ def main() -> None:
     r.add_argument("--gdal-allcpus", action="store_true",
                    help="also time GDAL with its default GDAL_CACHEMAX and GDAL_NUM_THREADS=ALL_CPUS, a second reference configuration")
     r.add_argument("--allow-battery", action="store_true", help="run on battery power (timings slower and noisier)")
+    c = sub.add_parser("counts", allow_abbrev=False, help="I/O counts of a few representative cases, terrio alone, against --base")
+    c.add_argument("--dir", type=Path, default=Path("~/.cache/terrio-bench/matrix"), help="fixtures in DIR/FORMAT, made by `fixtures`")
+    c.add_argument("--out", type=Path, required=True, help="a new directory for the results files")
+    c.add_argument("--base", type=Path, help="another terrio build: a directory with its terrio package")
+    c.add_argument("--timeout", type=float, default=300, help="seconds a read may take")
     sub.add_parser("touched", help="the formats whose files the paths on standard input change, one a line")
     rep = sub.add_parser("report")
     rep.add_argument("results", type=Path, nargs="+", help="results files, one or several formats")
     a = p.parse_args()
     if a.cmd == "run":
-        for name in ("samples", "threads", "timeout"):
+        for name in ("samples", "threads", "timeout", "bandwidth_mbps"):
             value = getattr(a, name)
-            if not math.isfinite(value) or value <= 0:
-                p.error(f"--{name} must be positive and finite")
+            if value is not None and (not math.isfinite(value) or value <= 0):
+                p.error(f"--{name.replace('_', '-')} must be positive and finite")
     if a.cmd == "touched":
         print(" ".join(touched([line.strip() for line in sys.stdin if line.strip()])))
+        return
+    if a.cmd == "counts":
+        if not math.isfinite(a.timeout) or a.timeout <= 0:
+            p.error("--timeout must be positive and finite")
+        a.dir, a.out = a.dir.expanduser().resolve(), a.out.expanduser().resolve()
+        if a.out.exists():  # new: `run` refuses to overwrite a results file
+            p.error(f"--out {a.out} exists: choose another --out")
+        a.out.mkdir(parents=True)
+        rows = counts(a)
+        print(counts_report(rows))
+        if not any(r.get("terrio") and (r.get("base") or not a.base) for r in rows):
+            sys.exit(1)  # nothing was compared: no green run on nothing
         return
     if a.cmd == "report":
         print(report([json.loads(line) for f in a.results for line in f.read_text().splitlines() if line.strip()]))
         return
     if a.cmd == "run" and a.access and (bad := set(a.access) - set(accesses(FORMATS[a.format]))):
         p.error(f"--access {' '.join(sorted(bad))}: {a.format} reads are {' '.join(accesses(FORMATS[a.format]))}")
-    sources = getattr(FORMATS[a.format], "SOURCES", ["local", "http", "cold"])  # cold on request only
+    sources = getattr(FORMATS[a.format], "SOURCES", ["local", "http", "cold", "s3"])  # cold and s3 on request only
     if a.cmd == "run" and a.source and (bad := set(a.source) - set(sources)):
         p.error(f"--source {' '.join(sorted(bad))}: {a.format} runs from {' '.join(sources)}")
     # absolute: the readers take a relative path as a URL

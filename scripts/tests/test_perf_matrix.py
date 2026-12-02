@@ -1,10 +1,12 @@
 """The performance matrix counts rounds, windows and needed bytes, and ranks only valid cases."""
 
 import json
+import math
 import os
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -106,6 +108,102 @@ def test_report_lists_mismatches_and_failures_apart_and_warns_on_mixed_machines(
     assert "values differ from GDAL (not ranked): 1\n  f32_none" in text
     assert "errors: 1\n  f64_deflate_p3" in text and "terrio exit 1" in text
     assert "different machines" in text
+
+
+def test_counts_flag_a_case_whose_bytes_requests_or_values_differ_from_the_base():
+    web = {**_sample(2), "requests": 3, "rounds": 2}
+    same = summarize({**_row(terrio=[web], base=[web]), "source": "http"})
+    # The base read 100 more bytes: flagged. Rounds alone may differ (they depend on timing).
+    more = summarize({**_row(terrio=[web], base=[{**web, "read_bytes": 200, "rounds": 1}]), "fixture": "f32_none", "source": "http"})
+    failed = summarize({**_row(terrio_error="exit 1"), "fixture": "f64_deflate_p3"})
+    # One request more, the same bytes: also a difference.
+    extra = summarize({**_row(terrio=[web], base=[{**web, "requests": 4}]), "fixture": "u8_rgb_jpeg", "source": "http"})
+    # The same I/O but other values read.
+    other = summarize({**_row(terrio=[web], base=[{**web, "sum": 11.0}]), "fixture": "u8_rgb_webp", "source": "http"})
+    # NaN sums (NaN values read) are the same values.
+    nan = summarize({**_row(terrio=[{**web, "sum": math.nan}], base=[{**web, "sum": math.nan}]), "fixture": "u8_classes", "source": "http"})
+    # terrio read, the base failed: not compared, its error listed.
+    no_base = summarize({**_row(terrio=[web], base_error="exit 2"), "fixture": "f32_lzw_p3", "source": "http"})
+    # The same count and sum, but other values (another order): the digests differ.
+    order = summarize({**_row(terrio=[{**web, "digest": "a"}], base=[{**web, "digest": "b"}]), "fixture": "u8_none", "access": "full", "source": "http"})
+    text = perf_matrix.counts_report([same, more, failed, extra, other, nan, no_base, order])
+    assert text.startswith("4 of 6 cases differ from the base (bytes, requests or values); 2 failed, not compared")
+    line = {x.split()[1] + " " + x.split()[2]: x for x in text.splitlines() if x.startswith("geotiff ")}
+    assert line["u8_none window"].split()[4:] == ["100", "3", "100", "3"]
+    assert line["f32_none window"].split()[4:] == ["100", "3", "200", "3", "DIFFERS"]
+    assert line["u8_rgb_jpeg window"].split()[4:] == ["100", "3", "100", "4", "DIFFERS"]
+    assert line["u8_rgb_webp window"].endswith("  VALUES DIFFER")
+    assert line["u8_classes window"].split()[4:] == ["100", "3", "100", "3"]
+    assert line["u8_none full"].endswith("  VALUES DIFFER")
+    assert line["f32_lzw_p3 window"].split()[4:] == ["100", "3", "not", "compared"]
+    # Columns line up: every compared row is as long before its mark.
+    compared = [x for x in text.splitlines() if x.startswith("geotiff ") and "not compared" not in x]
+    assert len({len(x.split("  DIFFERS")[0].split("  VALUES DIFFER")[0]) for x in compared}) == 1
+    assert "|" not in text and "**" not in text
+    assert "error: geotiff f64_deflate_p3 window local: terrio exit 1" in text
+    assert "error: geotiff f32_lzw_p3 window http: base exit 2" in text
+    # A terrio-only run prints its counts as `run` goes, and the base's, or its error.
+    assert "base KiB" in perf_matrix.fmt_row(same) and "error" not in perf_matrix.fmt_row(same)
+    assert perf_matrix.fmt_row(no_base).endswith("| base exit 2")
+
+
+def test_count_cases_name_one_fixture_and_valid_reads_each():
+    for fmt, fixture, access in perf_matrix.COUNT_CASES:
+        f = perf_matrix.FORMATS[fmt]
+        # `run --only` matches substrings: each case must select its fixture alone.
+        assert [n for n in f.FIXTURES if fixture in n] == [fixture], (fmt, fixture)
+        # Threaded reads' bytes vary with which thread fetches a shared block first.
+        assert set(access) <= set(perf_matrix.accesses(f)) and not any(a.startswith("threads") for a in access)
+    assert 15 <= sum(len(a) for _, _, a in perf_matrix.COUNT_CASES) <= 25
+
+
+def test_report_prints_the_http_link_and_warns_when_files_mix_links():
+    web = {**_sample(2), "requests": 1, "rounds": 1}
+    http = summarize({**_row(terrio=[web], gdal=[web]), "source": "http"})
+    local = summarize(_row(terrio=[_sample(2)], gdal=[_sample(1)]))
+    limited = {"machine": {**_MACHINE, "bandwidth_mbps": 100.0}}
+    text = report([limited, http, {"machine": _MACHINE}, dict(http)])  # rows are told apart by identity
+    assert ", HTTP link 100 Mbit/s" in text and "mix HTTP links" in text
+    # A file without HTTP rows has no link to mix.
+    assert "mix HTTP links" not in report([limited, http, {"machine": _MACHINE}, local])
+
+
+def test_a_limited_link_carries_a_responses_pieces_back_to_back_and_credits_one_piece(monkeypatch):
+    clock, slept = [100.0], []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(perf_matrix, "time", SimpleNamespace(perf_counter=lambda: clock[0], sleep=sleep))
+    monkeypatch.setattr(perf_matrix, "_link_free", 0.0)
+    perf_matrix._transmit(1000, 1e6, False)  # a first piece starts now: 1 ms
+    assert slept[-1] == pytest.approx(1e-3)
+    clock[0] += 5e-4  # the sender's own write: the next piece does not wait for it
+    perf_matrix._transmit(1000, 1e6, True)
+    assert perf_matrix._link_free == pytest.approx(100.002) and slept[-1] == pytest.approx(5e-4)
+    clock[0] = 101.0  # a stalled sender regains one piece, not the whole second
+    perf_matrix._transmit(1000, 1e6, True)
+    perf_matrix._transmit(1000, 1e6, True)
+    assert slept[-2:] == [pytest.approx(0), pytest.approx(1e-3)]
+
+
+@pytest.mark.parametrize("source,recorded", [(["http"], 8.0), (["s3"], 8.0), (["local"], None)])
+def test_run_records_the_link_only_when_it_reads_over_http(tmp_path, monkeypatch, source, recorded):
+    def broken_meta(_path, _access):
+        raise ValueError("no fixture")
+
+    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["full"], EXT=".parquet",
+                           meta=broken_meta, axes=lambda _: {"codec": "none", "dtype": "point", "layout": "arrow"})
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)
+    monkeypatch.setattr(perf_matrix, "machine", lambda: {"machine": {"on_ac": True}})
+    monkeypatch.setattr(perf_matrix, "report", lambda _: "recorded")
+    out = tmp_path / "results.jsonl"
+    perf_matrix.run(SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True,
+                                    samples=1, base=None, out=out, source=source, allow_battery=False,
+                                    access=None, bandwidth_mbps=8.0))
+    assert json.loads(out.read_text().splitlines()[0])["machine"].get("bandwidth_mbps") == recorded
+    assert perf_matrix._Handler.rate == 0  # restored for later servers in the process
 
 
 def test_report_counts_no_bytes_for_mcp_rows():
@@ -259,6 +357,266 @@ def test_http_ranges_larger_than_a_piece_are_served_whole_and_counted(tmp_path, 
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_s3_source_reads_the_served_files_as_a_bucket_through_gdal(tmp_path, monkeypatch):
+    """GDAL's `/vsis3/` reads `s3://BUCKET/<file>` from the HTTP source, path-style and signed.
+
+    Args:
+        tmp_path: Isolated served directory.
+        monkeypatch: Scoped handler latency.
+    """
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    assert perf_matrix._vsi("/data/f.tif") == "/data/f.tif"
+    assert perf_matrix._vsi("http://h/f.tif") == "/vsicurl/http://h/f.tif"
+    assert perf_matrix._vsi(f"s3://{perf_matrix.BUCKET}/f.tif") == f"/vsis3/{perf_matrix.BUCKET}/f.tif"
+    gdal = pytest.importorskip("osgeo.gdal")
+    for name in perf_matrix._AWS_USER:  # as `run`: none of the user's AWS settings
+        monkeypatch.delenv(name, raising=False)
+    data = bytes(range(256)) * 64
+    (tmp_path / "f.bin").write_bytes(data)
+    monkeypatch.setattr(perf_matrix._Handler, "latency", 0)
+    signatures = []
+
+    class Signed(perf_matrix._Handler):
+        def _serve(self, head):
+            signatures.append(self.headers.get("Authorization", ""))
+            super()._serve(head)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: Signed(*a, directory=str(tmp_path), **k))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    # As `run`: no directory listing on open, so the file's own requests only.
+    options = {**perf_matrix.S3_ENV, "AWS_S3_ENDPOINT": f"127.0.0.1:{server.server_address[1]}", "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR"}
+    try:
+        with perf_matrix._lock:
+            perf_matrix._log.clear()
+        with gdal.config_options(options):
+            f = gdal.VSIFOpenL(perf_matrix._vsi(f"s3://{perf_matrix.BUCKET}/f.bin"), "rb")
+            gdal.VSIFSeekL(f, 100, 0)
+            assert gdal.VSIFReadL(1, 50, f) == data[100:150]
+            gdal.VSIFCloseL(f)
+        assert {x[3] for x in perf_matrix._settled_log()} == {f"/{perf_matrix.BUCKET}/f.bin"}
+        assert signatures and all(s.startswith("AWS4-HMAC-SHA256") for s in signatures)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_s3_source_reads_the_served_files_as_a_bucket_through_terrio(tmp_path, monkeypatch):
+    """terrio's `s3://` reader reads `s3://BUCKET/<file>` from the HTTP source, path-style and signed.
+
+    Args:
+        tmp_path: Isolated served directory.
+        monkeypatch: Scoped handler latency and environment.
+    """
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    np = pytest.importorskip("numpy")
+    rio = pytest.importorskip("terrio.rio")
+    from affine import Affine
+
+    values = np.arange(64 * 64, dtype="uint16").reshape(64, 64)
+    with rio.open(tmp_path / "f.tif", "w", driver="GTiff", width=64, height=64, count=1, dtype="uint16",
+                  transform=Affine(1, 0, 0, 0, -1, 64), crs="EPSG:3857") as ds:
+        ds.write(values, 1)
+    monkeypatch.setattr(perf_matrix._Handler, "latency", 0)
+    signatures = []
+
+    class Signed(perf_matrix._Handler):
+        def _serve(self, head):
+            signatures.append(self.headers.get("Authorization", ""))
+            super()._serve(head)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: Signed(*a, directory=str(tmp_path), **k))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    for name in perf_matrix._AWS_USER:  # as an S3 sample: none of the user's AWS settings
+        monkeypatch.delenv(name, raising=False)
+    for name, value in {**perf_matrix.S3_ENV, "AWS_S3_ENDPOINT": f"127.0.0.1:{server.server_address[1]}"}.items():
+        monkeypatch.setenv(name, value)
+    try:
+        with perf_matrix._lock:
+            perf_matrix._log.clear()
+        with rio.open(f"s3://{perf_matrix.BUCKET}/f.tif") as ds:
+            assert (ds.read(1, window=((8, 16), (4, 12))) == values[8:16, 4:12]).all()
+        assert {x[3] for x in perf_matrix._settled_log()} == {f"/{perf_matrix.BUCKET}/f.tif"}
+        assert signatures and all(s.startswith("AWS4-HMAC-SHA256") for s in signatures)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_s3_listings_answer_the_bucket_keys_in_pages(tmp_path):
+    import xml.etree.ElementTree as ET
+
+    (tmp_path / "a.zarr" / "c" / "0").mkdir(parents=True)
+    (tmp_path / "a.zarr" / "zarr.json").write_bytes(b"{}")
+    (tmp_path / "a.zarr" / "c" / "0" / "0").write_bytes(b"xyz")
+    (tmp_path / "b.tif").write_bytes(b"12")
+    ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
+
+    def page(**query):
+        return ET.fromstring(perf_matrix._listing(str(tmp_path), {k.replace("_", "-"): [v] for k, v in query.items()}))
+
+    def listed(**query):
+        xml = page(**query)
+        return ([(c.find("s3:Key", ns).text, int(c.find("s3:Size", ns).text)) for c in xml.findall("s3:Contents", ns)],
+                [c.find("s3:Prefix", ns).text for c in xml.findall("s3:CommonPrefixes", ns)])
+
+    assert listed(prefix="a.zarr/", delimiter="/") == ([("a.zarr/zarr.json", 2)], ["a.zarr/c/"])
+    assert listed(prefix="a.zarr/") == ([("a.zarr/c/0/0", 3), ("a.zarr/zarr.json", 2)], [])
+    assert listed(delimiter="/") == ([("b.tif", 2)], ["a.zarr/"])
+    assert listed(prefix="a.zarr") == ([("a.zarr/c/0/0", 3), ("a.zarr/zarr.json", 2)], [])  # a prefix without "/"
+    assert listed(prefix="../", delimiter="/") == ([], [])  # nothing outside the served directory
+    assert listed(prefix="/etc/") == ([], []) and listed(prefix="/") == ([], [])
+    # Pages of max-keys entries, continued after the last one.
+    first = page(list_type="2", max_keys="1", delimiter="/")
+    assert first.find("s3:IsTruncated", ns).text == "true"
+    token = first.find("s3:NextContinuationToken", ns).text
+    assert listed(delimiter="/", max_keys="1") == ([], ["a.zarr/"]) and token == "a.zarr/"
+    assert listed(delimiter="/", continuation_token=token) == ([("b.tif", 2)], [])
+    assert page(max_keys="1", marker="a.zarr/zarr.json").find("s3:IsTruncated", ns).text == "false"
+    empty = page(max_keys="0")  # as S3: an empty, final page
+    assert (empty.find("s3:KeyCount", ns).text, empty.find("s3:IsTruncated", ns).text) == ("0", "false")
+    assert page(max_keys="5000").find("s3:MaxKeys", ns).text == "1000"
+    for bad in ({"max-keys": ["ten"]}, {"max-keys": ["-1"]}, {"delimiter": [","]}, {"encoding-type": ["url"]}, {"location": [""]}):  # 400
+        with pytest.raises(ValueError):
+            perf_matrix._listing(str(tmp_path), bad)
+
+
+def test_s3_listings_list_a_symlinked_store_as_its_reads_serve_it(tmp_path):
+    elsewhere = tmp_path / "elsewhere" / "s.zarr"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "zarr.json").write_bytes(b"{}")
+    served = tmp_path / "served"
+    served.mkdir()
+    (served / "s.zarr").symlink_to(elsewhere)
+    listed = perf_matrix._listing(str(served), {"prefix": ["s.zarr/"], "delimiter": ["/"]})
+    assert b"<Key>s.zarr/zarr.json</Key>" in listed
+    assert b"<Key>s.zarr/zarr.json</Key>" in perf_matrix._listing(str(served), {"prefix": ["s"]})
+
+
+def test_s3_listings_leave_the_harness_outputs_out(tmp_path):
+    for name in ("f.tif", "results-20261201-120000.jsonl", ".writes-123"):
+        (tmp_path / name).write_bytes(b"x")
+    listed = perf_matrix._listing(str(tmp_path), {})
+    assert listed.count(b"<Key>") == 1 and b"<Key>f.tif</Key>" in listed
+
+
+def test_s3_listing_pages_come_from_one_walk(tmp_path, monkeypatch):
+    for i in range(5):
+        (tmp_path / f"k{i}").write_bytes(b"x")
+    scans = []
+    scandir = os.scandir
+    monkeypatch.setattr(perf_matrix.os, "scandir", lambda d: scans.append(d) or scandir(d))
+    token, keys = "", []
+    while True:  # pages of two entries, continued by their tokens
+        page = perf_matrix._listing(str(tmp_path), {"list-type": ["2"], "max-keys": ["2"], "continuation-token": [token]})
+        keys += [k.split(b"<")[0].decode() for k in page.split(b"<Key>")[1:]]
+        if b"<NextContinuationToken>" not in page:
+            break
+        token = page.split(b"<NextContinuationToken>")[1].split(b"<")[0].decode()
+    assert keys == [f"k{i}" for i in range(5)] and len(scans) == 1
+
+
+def test_s3_listings_list_every_name_of_a_store_and_no_empty_prefix(tmp_path):
+    (tmp_path / "real" / "x.zarr").mkdir(parents=True)
+    (tmp_path / "real" / "x.zarr" / "zarr.json").write_bytes(b"{}")
+    (tmp_path / "empty" / "sub").mkdir(parents=True)  # no file below: S3 has no such prefix
+    for alias in ("a.zarr", "b.zarr"):
+        (tmp_path / alias).symlink_to(tmp_path / "real" / "x.zarr")
+    listed = perf_matrix._listing(str(tmp_path), {"delimiter": ["/"]})
+    assert all(f"<Prefix>{p}/</Prefix>".encode() in listed for p in ("a.zarr", "b.zarr", "real"))
+    assert b"empty/" not in listed
+    recursive = perf_matrix._listing(str(tmp_path), {})
+    assert b"<Key>a.zarr/zarr.json</Key>" in recursive and b"<Key>b.zarr/zarr.json</Key>" in recursive
+
+
+def test_report_counts_request_rounds_per_remote_source():
+    def remote(source, rounds):
+        sample = {**_sample(1), "requests": rounds, "rounds": rounds}
+        return summarize({**_row(terrio=[sample], gdal=[{**sample, "rounds": 2}]), "source": source})
+
+    text = report([remote("http", 3), remote("s3", 1), remote("s3", 1)])
+    assert "more request rounds than GDAL (http): 1/1" in text and "more request rounds than GDAL (s3): 0/2" in text
+    assert "(s3)" not in report([remote("http", 3)]) and "(http)" not in report([remote("s3", 3)])
+    # Files counting requests by different rules are flagged.
+    assert "different rules" in report([{"machine": {**_MACHINE, "requests": "from_open"}}, remote("http", 3),
+                                        {"machine": _MACHINE}, remote("http", 3)])
+    local = summarize(_row(terrio=[_sample(1)], gdal=[_sample(1)]))
+    assert "different rules" not in report([{"machine": {**_MACHINE, "requests": "from_open"}}, remote("http", 3),
+                                            {"machine": _MACHINE}, local])  # no request counted there
+
+
+def test_s3_bucket_head_finds_it_without_a_listing(tmp_path, monkeypatch):
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    monkeypatch.setattr(perf_matrix, "_listing", lambda *a: pytest.fail("a HEAD lists the bucket"))
+    monkeypatch.setattr(perf_matrix._Handler, "latency", 0)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: perf_matrix._Handler(*a, directory=str(tmp_path), **k))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        request = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}/{perf_matrix.BUCKET}/", method="HEAD")
+        with urllib.request.urlopen(request) as answer:
+            assert answer.status == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_http_bandwidth_is_one_budget_shared_by_connections(tmp_path, monkeypatch):
+    """Two concurrent reads on a limited link take as long as their bytes at its rate together.
+
+    Args:
+        tmp_path: Isolated served directory.
+        monkeypatch: Scoped handler latency and rate.
+    """
+    import threading
+    import urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+    from http.server import ThreadingHTTPServer
+
+    data = bytes(range(256)) * 1024  # 256 KiB
+    (tmp_path / "f.bin").write_bytes(data)
+    monkeypatch.setattr(perf_matrix._Handler, "latency", 0)
+    monkeypatch.setattr(perf_matrix._Handler, "rate", 2 * len(data))  # each read alone: 0.5 s
+    server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: perf_matrix._Handler(*a, directory=str(tmp_path), **k))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/f.bin"
+    try:
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(2) as pool:
+            assert list(pool.map(lambda _: urllib.request.urlopen(url).read(), range(2))) == [data, data]
+        # A budget per connection would let both finish in 0.5 s.
+        assert time.perf_counter() - t0 >= 0.95
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_s3_listings_survive_a_link_loop_and_a_dangling_link(tmp_path):
+    store = tmp_path / "s.zarr"
+    (store / "c").mkdir(parents=True)
+    (store / "c" / "0").write_bytes(b"x")
+    (store / "c" / "loop").symlink_to("..")  # back to the store: listed once, not forever
+    (store / "gone").symlink_to(tmp_path / "missing")
+    listed = perf_matrix._listing(str(tmp_path), {"prefix": ["s.zarr/"]})
+    assert listed.count(b"<Key>") == 1 and b"<Key>s.zarr/c/0</Key>" in listed
+
+
+def test_a_samples_requests_are_those_from_its_timed_open_on():
+    # The warm-up's requests end before the timed open; a probe outside the fixture still counts.
+    # So does a request after the timed read.
+    log = [(1.0, 1.1, 10, "/_warmup.zarr/zarr.json"), (2.0, 2.1, 20, "/f.zarr/zarr.json"), (2.2, 2.3, 0, "/y/zarr.json"),
+           (3.5, 3.6, 0, "/f.zarr/zarr.json")]
+    assert perf_matrix._sample_requests(log, 2.0) == log[1:]
+    # Nor does a request for the warm-up's file that starts late, a listing of it included.
+    late = [(2.5, 2.6, 0, "/_warmup.tif"), (2.5, 2.6, 0, "/perf-matrix/?list-type=2&prefix=_warmup.zarr%2F")]
+    assert perf_matrix._sample_requests(log + late, 2.0) == log[1:]
 
 
 def test_flatgeobuf_needed_bytes_come_from_the_spatial_index(tmp_path, monkeypatch):
@@ -745,28 +1103,42 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                    "geojsonseq", "csv", "geotiff-write", "zarr-write",
                                                    "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "vector-ops",
-                                                   "cli", "cli-vector", "mcp", "mcp-vector", "geotiff-real", "geoparquet-real", "geopackage-tiles"]
+                                                   "cli", "cli-vector", "mcp", "mcp-vector", "geotiff-real", "geoparquet-real", "osm", "geopackage-tiles", "grib", "netcdf", "hdf5",
+                                                   "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/stream/sqlite.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                                          "geojsonseq", "csv", "cli-vector", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/stream/mod.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
-                                                                      "geojsonseq", "csv", "cli-vector", "geoparquet-real"]
+                                                                      "geojsonseq", "csv", "cli-vector", "geoparquet-real", "osm"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/vector/osm_pbf.rs"]) == ["osm"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/csv.rs"]) == ["csv"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/wkt.rs"]) == ["csv"]
     assert "geojson" in perf_matrix.touched(["crates/terrio/src/dataset.rs"])
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geojson_lists.rs"]) == ["geojson", "geojsonseq"]
     assert perf_matrix.touched(["crates/terrio/src/ops/sql/select.rs"]) == ["geopackage"]
-    assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "zarr-write", "geotiff-real", "geopackage-tiles"]
+    assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "zarr-write", "geotiff-real", "geopackage-tiles",
+                                                         "grib", "netcdf", "hdf5", "jpeg2000"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/grib/remote.rs"]) == ["grib"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/jp2.rs"]) == ["grib", "jpeg2000"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/jp2/tile_index.rs"]) == ["grib", "jpeg2000"]
+    assert perf_matrix.touched(["crates/terrio/src/cog.rs"]) == ["geotiff", "geotiff-write", "cli", "geotiff-real", "grib", "jpeg2000"]
+    assert perf_matrix.touched(["crates/terrio/src/geotiff.rs"]) == ["geotiff", "cli", "geotiff-real", "grib", "jpeg2000"]
+    assert perf_matrix.touched(["crates/terrio/src/formats.rs"]) == ["grib", "netcdf", "hdf5"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/netcdf.rs"]) == ["netcdf"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/hdf5.rs"]) == ["netcdf", "hdf5"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/hdfeos.rs"]) == ["hdf5"]
+    assert perf_matrix.touched(["crates/terrio/src/drivers/cf.rs"]) == ["netcdf"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/gpkg.rs"]) == ["geopackage-tiles"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/webp.rs"]) == ["geotiff", "cli", "geotiff-real", "geopackage-tiles"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/gtiff_write.rs"]) == ["geotiff-write", "zarr-write", "cli"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/zarr.rs"]) == ["zarr", "zarr-write"]
+    assert "jpeg2000" in perf_matrix.touched(["crates/terrio/src/drivers/gdal_overview.rs"])
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geoparquet.rs"]) == ["geoparquet", "geoparquet-write", "geoparquet-real"]
     assert perf_matrix.touched(["python/src/vector.rs"]) == ["flatgeobuf", "shapefile", "geojson", "geojsonseq", "csv", "geoparquet-write", "flatgeobuf-write",
-                                                          "geopackage-write", "vectorize", "vector-ops"]
+                                                          "geopackage-write", "vectorize", "vector-ops", "osm"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/shapefile_codepages.rs"]) == ["shapefile"]
     assert perf_matrix.touched(["python/src/ops.rs"]) == ["geopackage", "shapefile", "geojson", "geojsonseq", "csv", "geotiff-write", "zarr-write",
                                                        "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "warp", "vectorize",
-                                                       "vector-ops"]
+                                                       "vector-ops", "osm"]
     assert perf_matrix.touched(["crates/terrio-crs/src/bodies.rs"]) == ["warp", "vector-ops"]
     assert perf_matrix.touched(["crates/terrio/src/ops/warp/window.rs"]) == ["warp"]
     assert perf_matrix.touched(["crates/terrio/src/ops/dem.rs", "crates/terrio/src/ops/calc/eval.rs"]) == ["terrain"]
@@ -782,7 +1154,8 @@ def test_changed_files_choose_the_formats_to_measure():
 
 
 @pytest.mark.parametrize("option,value", [("samples", "0"), ("threads", "-1"),
-                                         ("timeout", "0"), ("timeout", "nan"), ("timeout", "inf")])
+                                         ("timeout", "0"), ("timeout", "nan"), ("timeout", "inf"),
+                                         ("bandwidth-mbps", "0"), ("bandwidth-mbps", "-5"), ("bandwidth-mbps", "nan")])
 def test_run_rejects_invalid_measurement_limits(tmp_path, monkeypatch, option, value):
     """Reject invalid limits before creating fixtures or launching workers.
 
@@ -798,6 +1171,44 @@ def test_run_rejects_invalid_measurement_limits(tmp_path, monkeypatch, option, v
         perf_matrix.main()
     assert exc.value.code == 2
     assert not (tmp_path / "geotiff").exists()
+
+
+@pytest.mark.parametrize("value", ["0", "nan"])
+def test_counts_rejects_an_invalid_timeout(tmp_path, monkeypatch, value):
+    monkeypatch.setattr(sys, "argv", ["perf_matrix.py", "counts", "--dir", str(tmp_path), "--out", str(tmp_path / "c"), "--timeout", value])
+    with pytest.raises(SystemExit) as exc:
+        perf_matrix.main()
+    assert exc.value.code == 2 and not (tmp_path / "c").exists()
+
+
+def test_counts_refuses_an_existing_out_directory(tmp_path, monkeypatch, capsys):
+    (tmp_path / "c").mkdir()
+    monkeypatch.setattr(sys, "argv", ["perf_matrix.py", "counts", "--dir", str(tmp_path), "--out", str(tmp_path / "c")])
+    with pytest.raises(SystemExit) as exc:
+        perf_matrix.main()
+    assert exc.value.code == 2 and "exists: choose another --out" in capsys.readouterr().err
+
+
+def test_counts_exits_1_when_no_case_was_compared(tmp_path, monkeypatch):
+    failed = summarize({**_row(terrio=[_sample(2)], base_error="exit 2"), "source": "http"})
+    monkeypatch.setattr(perf_matrix, "counts", lambda _: [failed])
+    monkeypatch.setattr(sys, "argv", ["perf_matrix.py", "counts", "--dir", str(tmp_path), "--out", str(tmp_path / "c"), "--base", str(tmp_path)])
+    with pytest.raises(SystemExit) as exc:
+        perf_matrix.main()
+    assert exc.value.code == 1
+
+
+def test_counts_lists_a_case_that_wrote_no_row_as_not_compared(tmp_path, monkeypatch):
+    # `run` writes no row for a read the fixture lacks (an overview of a file without levels)
+    monkeypatch.setattr(perf_matrix, "COUNT_CASES", [("geotiff", "u8_none", ["window", "overview"])])
+
+    def fake_run(a):
+        a.out.write_text(json.dumps({"machine": {}}) + "\n" + json.dumps(summarize({**_row(terrio=[_sample(2)]), "source": "http"})) + "\n")
+
+    monkeypatch.setattr(perf_matrix, "run", fake_run)
+    rows = perf_matrix.counts(SimpleNamespace(out=tmp_path, dir=tmp_path, timeout=60, base=None))
+    assert [(r["access"], "meta_error" in r) for r in rows] == [("window", False), ("overview", True)]
+    assert "geotiff u8_none overview http: meta not run" in perf_matrix.counts_report(rows)
 
 
 def test_operations_refuse_an_http_source(tmp_path, monkeypatch):
@@ -1585,8 +1996,8 @@ def test_zarr_write_output_with_other_codecs_than_gdals_differs_with_equal_pixel
 
 
 @pytest.mark.parametrize("fmt", ["flatgeobuf-write", "geopackage-write"])
-def test_indexed_vector_write_comparison_checks_features_and_index(tmp_path, fmt):
-    """Equal files, a changed attribute, and an output without the spatial index GDAL writes."""
+def test_indexed_vector_write_comparison_checks_features_index_and_geometry_column(tmp_path, fmt):
+    """Equal files, a changed attribute, an output without the spatial index GDAL writes, and a renamed geometry column."""
     gdal = pytest.importorskip("osgeo.gdal")
     ogr = pytest.importorskip("osgeo.ogr")
     if ogr.GetGEOSVersionMajor() == 0:
@@ -1614,6 +2025,9 @@ def test_indexed_vector_write_comparison_checks_features_and_index(tmp_path, fmt
     assert "attributes" in w.compare(write("value", value=2.5), ref)["mismatch"]
     no_index = [o.replace("=YES", "=NO") for o in w.LCO]
     assert w.compare(write("noindex", lco=no_index), ref)["mismatch"] == "spatial index False vs GDAL's True"
+    if fmt == "geopackage-write":  # FlatGeobuf names no geometry column
+        renamed = [o for o in w.LCO if not o.startswith("GEOMETRY_NAME=")] + ["GEOMETRY_NAME=geometry"]
+        assert w.compare(write("renamed", lco=renamed), ref)["mismatch"] == "geometry column 'geometry' vs GDAL's 'geom'"
     layout = {"flatgeobuf-write": "spatial index", "geopackage-write": "R-tree"}[fmt]
     for name, src in w.FIXTURES.items():
         dtype = perf_matrix.GeoParquet.FIXTURES[src][0]
@@ -2032,7 +2446,7 @@ def test_shapefile_fixtures_are_directories_whose_bbox_reads_need_the_qix_search
         f.SetGeometry(ogr.CreateGeometryFromWkt(f"POINT ({x} {y})"))
         lyr.CreateFeature(f)
     lyr = ds = None
-    fixtures = {"grid_qix": ("point", len(points), True, "UTF-8"), "grid_latin1": ("point", len(points), False, "LATIN1")}
+    fixtures = {"grid_qix": ("point", len(points), True, "UTF-8"), "grid_latin1": ("point", len(points), False, "LATIN1"), "grid_ldid": ("point", len(points), False, "LDID/77")}
     monkeypatch.setattr(perf_matrix.Shapefile, "FIXTURES", fixtures)
     monkeypatch.setattr(perf_matrix.GeoParquet, "sources", lambda out: {"point": src})
     out = tmp_path / "shapefile"
@@ -2043,13 +2457,16 @@ def test_shapefile_fixtures_are_directories_whose_bbox_reads_need_the_qix_search
     assert (qix / "grid_qix.qix").is_file() and not (latin1 / "grid_latin1.qix").exists()
     assert (latin1 / "grid_latin1.cpg").read_text() == "LATIN1"
     assert "forést".encode("latin-1") in (latin1 / "grid_latin1.dbf").read_bytes()
+    # A language driver id and no `.cpg`: GBK text.
+    ldid = (out / "grid_ldid" / "grid_ldid.dbf").read_bytes()
+    assert not (out / "grid_ldid" / "grid_ldid.cpg").exists() and ldid[29] == 77 and "for林st".encode("gbk") in ldid
 
     def size(d, ext):
         p = d / f"{d.name}.{ext}"
         return p.stat().st_size if p.exists() else 0
 
     meta = perf_matrix.Shapefile.meta
-    for d in (qix, latin1):
+    for d in (qix, latin1, out / "grid_ldid"):  # the last without a `.cpg`
         assert meta(d, "full")["need_bytes"] == meta(d, "columns")["need_bytes"] == sum(size(d, e) for e in ("shp", "dbf", "prj", "cpg"))
     # The quadtree: a box over the extent reads every node, one beside it the root alone.
     shapes, nodes = perf_matrix.Shapefile.quadtree(qix / "grid_qix.qix", [(0, 0, 100_000, 100_000)])
@@ -2066,8 +2483,9 @@ def test_shapefile_fixtures_are_directories_whose_bbox_reads_need_the_qix_search
         assert 0 < len(found) < len(points)
         assert perf_matrix.Shapefile.found(qix / "grid_qix.shp", len(boxes)) == found
         small = size(qix, "prj") + size(qix, "cpg")
-        # Without a .qix every shape is read; the .dbf rows of the features found.
-        assert meta(latin1, access)["need_bytes"] == size(latin1, "prj") + size(latin1, "cpg") + size(latin1, "shp") + header + row * len(found)
+        # Without a .qix every shape is read; the .dbf rows of the features found. No .cpg: none counted.
+        for d in (latin1, out / "grid_ldid"):
+            assert meta(d, access)["need_bytes"] == size(d, "prj") + size(d, "cpg") + size(d, "shp") + header + row * len(found)
         shapes, nodes = perf_matrix.Shapefile.quadtree(qix / "grid_qix.qix", boxes)
         assert found <= shapes < set(range(len(points))) and nodes < size(qix, "qix") - 16
         # The .qix header and nodes, the .shx and .shp headers, an 8-byte .shx entry and a 28-byte
@@ -2082,11 +2500,14 @@ def test_shapefile_fixture_names_keep_each_cases_http_requests_apart():
     assert not [(a, b) for a in names for b in names if a != b and b.startswith(a)]
 
 
-def test_shapefile_reads_give_both_tools_the_same_values_and_latin1_text(tmp_path):
-    """Read a fixture directory's `<dir>/<dir>.shp` with both tools: the same values, LATIN1 text decoded.
+@pytest.mark.parametrize(("encoding", "text"), [("LATIN1", "forêt"), ("CP1251", "лес"), ("CP932", "森林"), ("LDID/77", "森林")])
+def test_shapefile_reads_give_both_tools_the_same_values_and_decoded_text(tmp_path, encoding, text):
+    """Read a fixture directory's `<dir>/<dir>.shp` with both tools: the same values, the text decoded.
 
     Args:
         tmp_path: Isolated fixture directory.
+        encoding: GDAL's `ENCODING` creation option, as a fixture's.
+        text: A `class` value in that encoding.
     """
     ogr = pytest.importorskip("osgeo.ogr")
     pytest.importorskip("pyogrio")
@@ -2096,12 +2517,12 @@ def test_shapefile_reads_give_both_tools_the_same_values_and_latin1_text(tmp_pat
     d = tmp_path / "tiny"
     d.mkdir()
     ds = ogr.GetDriverByName("ESRI Shapefile").CreateDataSource(str(d / "tiny.shp"))
-    lyr = ds.CreateLayer("tiny", None, ogr.wkbPoint, ["ENCODING=LATIN1"])
+    lyr = ds.CreateLayer("tiny", None, ogr.wkbPoint, [f"ENCODING={encoding}"])
     for name, kind in (("id", ogr.OFTInteger64), ("value", ogr.OFTReal), ("class", ogr.OFTString)):
         lyr.CreateField(ogr.FieldDefn(name, kind))
     for i, (x, y) in enumerate([(45000, 45000), (1000, 1000)]):
         f = ogr.Feature(lyr.GetLayerDefn())
-        f["id"], f["value"], f["class"] = i + 1, 1.5, "forêt"
+        f["id"], f["value"], f["class"] = i + 1, 1.5, text
         f.SetGeometry(ogr.CreateGeometryFromWkt(f"POINT ({x} {y})"))
         lyr.CreateFeature(f)
     lyr = ds = None
@@ -2112,7 +2533,7 @@ def test_shapefile_reads_give_both_tools_the_same_values_and_latin1_text(tmp_pat
             reads.append([item(open_(str(d))) for item in items])
         assert [check(t) for t in reads[0]] == [check(t) for t in reads[1]]
         assert reads[0][0].num_rows == rows
-        assert reads[0][0].column("class").to_pylist() == ["forêt"] * rows
+        assert reads[0][0].column("class").to_pylist() == [text] * rows
         assert perf_matrix.digest(reads[0]) == perf_matrix.digest(reads[1]), (access, terrio.__version__)
 
 
@@ -2564,3 +2985,189 @@ def test_vector_ops_features_match_gdal_by_id():
     assert compare(rows, against=gdal)["beyond_tol"] == 0
     assert perf_matrix.compare_by_id(_Layer(rows, wkt), gdal, 0.0)["mismatch"] == "no id field"
     assert perf_matrix.compare_by_id(_Layer(rows, None, field="id"), gdal, 0.0)["mismatch"] == "crs"
+
+
+def test_netcdf_fixtures_read_north_up_and_windows_need_the_chunks_of_the_south_up_rows(tmp_path):
+    """A window's chunks are found in the file's south-up rows; contiguous storage needs the values read."""
+    np = pytest.importorskip("numpy")
+    gdal = pytest.importorskip("osgeo.gdal")
+    gdal.UseExceptions()
+    if gdal.GetDriverByName("netCDF") is None:
+        pytest.skip("GDAL without its netCDF driver")
+    # North half zeros, south half noise: the chunks of either half differ in size.
+    data = np.zeros((3, 1024, 1024), "float32")
+    data[:, 512:] = np.random.default_rng(0).standard_normal((3, 512, 1024), dtype="float32")
+    chunked, contiguous = tmp_path / "chunked.nc", tmp_path / "contiguous.nc"
+    perf_matrix.NetCdf.write(chunked, "NC4", data, (1, 256, 256), "DEFLATE")
+    perf_matrix.NetCdf.write(contiguous, "NC", data, None, "NONE")
+    ds = gdal.Open(perf_matrix.NetCdf.subdataset(str(chunked)))
+    assert ds.GetGeoTransform() == (500000, 10, 0, 5000000, 0, -10)
+    assert np.array_equal(ds.ReadAsArray(), data)
+    b = gdal.OpenEx(str(chunked), gdal.OF_MULTIDIM_RASTER).GetRootGroup().OpenMDArray("b")
+
+    def chunk_bytes(steps, rows, cols):
+        return sum(b.GetRawBlockInfo([t, r, c]).GetSize() for t in steps for r in rows for c in cols)
+
+    # The window (100, 37, 512 x 512) covers raster rows 37-548, the file's rows 475-986: chunk rows 1-3.
+    assert windows(1024, 1) == [(100, 37, 512, 512)]
+    need = perf_matrix.NetCdf.meta(chunked, "window")["need_bytes"]
+    assert need == chunk_bytes(range(3), range(1, 4), range(3)) != chunk_bytes(range(3), range(3), range(3))
+    assert perf_matrix.NetCdf.meta(chunked, "band")["need_bytes"] == chunk_bytes([1], range(4), range(4))
+    assert perf_matrix.NetCdf.meta(chunked, "full")["need_bytes"] == chunk_bytes(range(3), range(4), range(4))
+    assert perf_matrix.NetCdf.meta(contiguous, "window")["need_bytes"] == 3 * 512 * 512 * 4
+    assert perf_matrix.NetCdf.meta(contiguous, "band")["need_bytes"] == 1024 * 1024 * 4
+    assert perf_matrix.NetCdf.meta(contiguous, "overview") is None  # netCDF has no overviews
+    assert all(set(perf_matrix.NetCdf.axes(name)) == {"codec", "dtype", "layout"} for name in perf_matrix.NetCdf.FIXTURES)
+    assert perf_matrix.NetCdf.axes("nc4_f32_deflate_c512")["codec"] == "NC4/deflate+shuffle"
+    assert perf_matrix.Hdf5.axes("nc4_f32_deflate_c512")["codec"] == "deflate+shuffle"
+
+
+def test_hdf5_fixtures_are_netcdf_4_files_read_as_stored(tmp_path):
+    """A netCDF-4 file named `.h5` opens with GDAL's HDF5 driver, south-up, and a window needs the chunks of its rows unflipped."""
+    np = pytest.importorskip("numpy")
+    gdal = pytest.importorskip("osgeo.gdal")
+    gdal.UseExceptions()
+    if gdal.GetDriverByName("netCDF") is None or gdal.GetDriverByName("HDF5") is None:
+        pytest.skip("GDAL without its netCDF or HDF5 driver")
+    data = np.zeros((3, 1024, 1024), "float32")
+    data[:, 512:] = np.random.default_rng(0).standard_normal((3, 512, 1024), dtype="float32")
+    path = tmp_path / "chunked.h5"
+    perf_matrix.Hdf5.write(path, "NC4", data, (1, 256, 256), "DEFLATE")
+    ds = gdal.Open(perf_matrix.Hdf5.subdataset(str(path)))
+    assert ds.GetDriver().ShortName == "HDF5Image"
+    assert np.array_equal(ds.ReadAsArray(), data[:, ::-1])
+    b = gdal.OpenEx(str(path), gdal.OF_MULTIDIM_RASTER).GetRootGroup().OpenMDArray("b")
+
+    def chunk_bytes(rows):
+        return sum(b.GetRawBlockInfo([t, r, c]).GetSize() for t in range(3) for r in rows for c in range(3))
+
+    assert perf_matrix.Hdf5.meta(path, "window")["need_bytes"] == chunk_bytes(range(3)) != chunk_bytes(range(1, 4))
+
+
+def test_grib_reads_need_the_whole_messages_of_the_bands_read(tmp_path):
+    """Each band is one message; a window needs every band's message, `band` only the second's."""
+    np = pytest.importorskip("numpy")
+    gdal = pytest.importorskip("osgeo.gdal")
+    gdal.UseExceptions()
+    if gdal.GetDriverByName("GRIB") is None:
+        pytest.skip("GDAL without its GRIB driver")
+    src = gdal.GetDriverByName("MEM").Create("", 64, 64, 3, gdal.GDT_Float32)
+    src.SetGeoTransform((-1.6, 0.05, 0, 1.6, 0, -0.05))
+    src.SetProjection("EPSG:4326")
+    for b in range(3):  # messages of different lengths: constant, ramp, noise
+        v = [np.zeros((64, 64)), np.arange(64 * 64).reshape(64, 64), np.random.default_rng(0).standard_normal((64, 64))][b]
+        src.GetRasterBand(b + 1).WriteArray(v.astype("float32"))
+    path = tmp_path / "three.grib2"
+    gdal.Translate(str(path), src, format="GRIB", creationOptions=["DATA_ENCODING=SIMPLE_PACKING"])
+    lengths = perf_matrix.Grib.messages(path)
+    assert len(lengths) == 3 and len(set(lengths)) == 3 and sum(lengths) == path.stat().st_size
+    assert perf_matrix.Grib.meta(path, "band")["need_bytes"] == lengths[1]
+    assert perf_matrix.Grib.meta(path, "window")["need_bytes"] == perf_matrix.Grib.meta(path, "full")["need_bytes"] == sum(lengths)
+    assert perf_matrix.Grib.meta(path, "overview") is None  # GRIB has no overviews
+    (tmp_path / "trailing.grib2").write_bytes(path.read_bytes() + b"7777")
+    with pytest.raises(ValueError, match="not a GRIB2 message"):
+        perf_matrix.Grib.messages(tmp_path / "trailing.grib2")
+    # A length shorter than the indicator section, or past the end of the file, is refused.
+    for name, n in (("short.grib2", 15), ("cut.grib2", path.stat().st_size + 1)):
+        (tmp_path / name).write_bytes(b"GRIB\0\0\0\2" + struct.pack(">Q", n) + path.read_bytes()[16:])
+        with pytest.raises(ValueError, match="has a length of"):
+            perf_matrix.Grib.messages(tmp_path / name)
+    assert all(set(perf_matrix.Grib.axes(name)) == {"codec", "dtype", "layout"} for name in perf_matrix.Grib.FIXTURES)
+
+
+def test_osm_check_sums_the_ids_of_points_and_ways_given_as_text():
+    """`osm_id` and `osm_way_id` are text in both tools; a multipolygon has one of the two, and a `columns` read neither."""
+    pa = pytest.importorskip("pyarrow")
+    rows = pa.table({"osm_id": ["12", None, "5"], "osm_way_id": [None, "100", None], "name": ["a", "b", None]})
+    assert perf_matrix.OsmPbf.check(rows) == (117.0, 3)
+    assert perf_matrix.OsmPbf.check(rows.select(["name"])) == (0.0, 3)
+    assert all("-latest" not in url for url, _, _ in [*perf_matrix.OsmPbf.DOWNLOADS.values(), perf_matrix.OsmPbf.WARMUP])
+
+
+def test_vector_ops_polygon_fixture_keeps_the_valid_polygons_only(tmp_path):
+    """A self-intersecting ring (a bow tie) is left out; a valid polygon keeps its fields."""
+    gdal = pytest.importorskip("osgeo.gdal")
+    ogr = pytest.importorskip("osgeo.ogr")
+    gdal.UseExceptions()
+    if ogr.GetGEOSVersionMajor() == 0:
+        pytest.skip("GDAL without GEOS: no ST_IsValid")
+    src, dst = tmp_path / "src.fgb", tmp_path / "valid.fgb"
+    ds = ogr.GetDriverByName("FlatGeobuf").CreateDataSource(str(src))
+    lyr = ds.CreateLayer("data", None, ogr.wkbPolygon)
+    lyr.CreateField(ogr.FieldDefn("id", ogr.OFTInteger64))
+    lyr.CreateField(ogr.FieldDefn("name", ogr.OFTString))
+    for i, wkt in enumerate(["POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))", "POLYGON ((0 0, 1 1, 1 0, 0 1, 0 0))"]):
+        f = ogr.Feature(lyr.GetLayerDefn())
+        f["id"], f["name"] = i, f"zone {i}"
+        f.SetGeometry(ogr.CreateGeometryFromWkt(wkt))
+        lyr.CreateFeature(f)
+    lyr = ds = None
+    perf_matrix.VectorOps.write_valid_polygons(src, dst)
+    out = ogr.Open(str(dst))
+    assert out.GetLayer(0).GetName() == "data" and [(f["id"], f["name"]) for f in out.GetLayer(0)] == [(0, "zone 0")]
+    assert perf_matrix.VectorOps.axes("poly_valid_noindex") == {"codec": "flatgeobuf", "dtype": "polygon", "layout": "no index/valid of 400000"}
+    assert perf_matrix.VectorOps.axes("line_noindex") == perf_matrix.FlatGeobuf.axes("line_noindex")
+
+
+def _codestream(parts: list[tuple[int, int, bool]], tile: int = 512) -> bytes:
+    """A JPEG 2000 codestream of 1024 x 1024 pixels in square tiles, with the given tile-parts.
+
+    Args:
+        parts: `(tile index, bytes after the SOT marker segment, last)`: a last tile-part's `Psot` is
+            0, so that it runs to EOC.
+        tile: The tile side, in pixels.
+
+    Returns:
+        SOC, SIZ, a COD segment, the tile-parts (each SOT, SOD and zeros) and EOC.
+    """
+    siz = struct.pack(">HHH8IHBBB", 0xFF51, 41, 0, 1024, 1024, 0, 0, tile, tile, 0, 0, 1, 7, 1, 1)
+    out = b"\xff\x4f" + siz + struct.pack(">HH", 0xFF52, 12) + b"\1" * 10
+    for tile, n, last in parts:
+        out += struct.pack(">HHHIBB", 0xFF90, 10, tile, 0 if last else 12 + n, 0, 1) + b"\xff\x93" + b"\0" * (n - 2)
+    return out + b"\xff\xd9"
+
+
+def test_jpeg2000_needed_bytes_are_the_tile_parts_of_the_tiles_touched(tmp_path):
+    """Tile 1 comes in two tile-parts; the last tile-part's `Psot` of 0 runs to EOC; JP2 boxes wrap the codestream."""
+    cs = _codestream([(0, 100, False), (1, 50, False), (2, 40, False), (1, 30, False), (3, 60, True)])
+    tile_bytes = {0: 112, 1: 62 + 42, 2: 52, 3: 72}
+    raw = tmp_path / "tiny.j2k"
+    raw.write_bytes(cs)
+    jp2 = tmp_path / "tiny.jp2"
+    signature, ftyp = struct.pack(">I4sI", 12, b"jP  ", 0x0D0A870A), struct.pack(">I4s4sI4s", 20, b"ftyp", b"jp2 ", 0, b"jp2 ")
+    # The codestream box with a 64-bit length, as a writer may give a large one.
+    jp2.write_bytes(signature + ftyp + struct.pack(">I4sQ", 1, b"jp2c", 16 + len(cs)) + cs)
+    for path in (raw, jp2):
+        assert perf_matrix.Jpeg2000.tiles(path) == ((1024, 1024, 0, 0, 512, 512, 0, 0), tile_bytes)
+        for access in ("full", "overview"):
+            assert perf_matrix.Jpeg2000.meta(path, access)["need_bytes"] == sum(tile_bytes.values())
+        x, y, w, h = windows(1024, 1)[0]
+        touched = {ty * 2 + tx for ty in range(y // 512, (y + h - 1) // 512 + 1) for tx in range(x // 512, (x + w - 1) // 512 + 1)}
+        assert perf_matrix.Jpeg2000.meta(path, "window")["need_bytes"] == sum(tile_bytes[t] for t in touched)
+    # A box after the codestream is not the last tile-part's, whose Psot is 0.
+    trailing = tmp_path / "trailing.jp2"
+    trailing.write_bytes(signature + ftyp + struct.pack(">I4s", 8 + len(cs), b"jp2c") + cs + struct.pack(">I4s", 40, b"xml ") + bytes(32))
+    assert perf_matrix.Jpeg2000.tiles(trailing)[1] == tile_bytes
+    # In 256-pixel tiles, the window at (100, 37), 512 pixels wide, touches columns and rows 0 to 2.
+    fine = tmp_path / "fine.j2k"
+    fine.write_bytes(_codestream([(t, 20 + t, False) for t in range(16)], tile=256))
+    assert perf_matrix.Jpeg2000.meta(fine, "window")["need_bytes"] == sum(32 + t for t in (0, 1, 2, 4, 5, 6, 8, 9, 10))
+    (tmp_path / "none.jp2").write_bytes(signature + ftyp)
+    with pytest.raises(ValueError, match="no codestream"):
+        perf_matrix.Jpeg2000.tiles(tmp_path / "none.jp2")
+
+
+def test_jpeg2000_fixtures_parse_as_gdal_writes_them(tmp_path):
+    """A file GDAL's JP2OpenJPEG driver writes has the grid it was asked for, and its tile-parts fill its codestream."""
+    np = pytest.importorskip("numpy")
+    gdal = pytest.importorskip("osgeo.gdal")
+    gdal.UseExceptions()
+    if gdal.GetDriverByName("JP2OpenJPEG") is None:
+        pytest.skip("GDAL without its JP2OpenJPEG driver")
+    path = tmp_path / "small.jp2"
+    src = _mem(np, gdal, (np.arange(1024 * 1024) % 251).astype("uint8").reshape(1024, 1024))
+    gdal.Translate(str(path), src, format="JP2OpenJPEG", creationOptions=perf_matrix.Jpeg2000.options(512, True))
+    grid, parts = perf_matrix.Jpeg2000.tiles(path)
+    assert grid[:2] == (1024, 1024) and grid[4:6] == (512, 512) and sorted(parts) == [0, 1, 2, 3]
+    assert perf_matrix.Jpeg2000.meta(path, "full")["need_bytes"] == sum(parts.values()) > path.stat().st_size * 0.9
+    assert all(set(perf_matrix.Jpeg2000.axes(name)) == {"codec", "dtype", "layout"} for name in perf_matrix.Jpeg2000.FIXTURES)

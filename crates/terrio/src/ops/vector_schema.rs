@@ -952,7 +952,8 @@ fn export_schema_typed(
     type_of: &dyn Fn(&Layer, usize) -> OgrType,
 ) -> OgrSchema {
     let (geom_name, fid) = driver_columns(driver);
-    let geojson = matches!(driver, Some(crate::formats::VectorDriver::GeoJSON | crate::formats::VectorDriver::GeoJSONSeq));
+    use crate::formats::VectorDriver as D;
+    let geojson = matches!(driver, Some(D::GeoJSON | D::GeoJSONSeq | D::TopoJSON));
     let layers = layers
         .iter()
         .enumerate()
@@ -967,7 +968,7 @@ fn export_schema_typed(
                         name: Some(f.name.clone()),
                         field_type: Some(t.field_type.name().into()),
                         sub_type: (t.subtype != OgrFieldSubType::None).then(|| t.subtype.name().into()),
-                        // GDAL's GeoJSON readers give every boolean field of a GeoJSON layer, scalar or list, a width of 1.
+                        // GDAL's GeoJSON readers (TopoJSON's among them) give every boolean field, scalar or list, a width of 1.
                         width: if t.subtype == OgrFieldSubType::Boolean && geojson {
                             Some(1)
                         } else {

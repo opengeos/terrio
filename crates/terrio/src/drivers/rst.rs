@@ -159,7 +159,7 @@ pub(crate) fn write(
     }
     h.push_str("legend cats : 0\nlineage     : \ncomment     : \n");
     common::write_replacing(path.with_extension("rdc"), h)?;
-    common::write_pam_with_bands(&data, pam.then_some(&r.crs), None, r.bands, band_metadata, color_table)?;
+    common::write_pam_with_bands(&data, pam.then_some(&r.crs), None, r.bands, &r.metadata, band_metadata, color_table)?;
     Ok(())
 }
 

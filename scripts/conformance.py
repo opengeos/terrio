@@ -12,18 +12,22 @@ Suites:
     summaries         ``terrio info`` and the pixels of every file vs GDAL (compare_with_gdal.py)
     subdatasets       netCDF groups and HDF5 datasets, one subdataset at a time (compare_with_gdal.py)
     histograms        ``terrio info --hist`` vs ``gdalinfo -hist`` (compare_hist_with_gdal.py)
+    vector-cursor     byte-bounded feature scans and named-layer rereads against OGR
     vector-roundtrip  vector files converted by terrio, read back by GDAL (compare_with_gdal.py)
     raster-roundtrip  raster drivers, GDAL writing and terrio reading and back (raster_roundtrip.py)
     windows           windowed and overview reads of GeoTIFFs, JPEG 2000 and raw-layout rasters
                       (compare_windows_with_gdal.py)
     ops               translate, warp, mosaic vs GDAL's tools (compare_ops_with_gdal.py)
     raster-masks      per-dataset masks in convert/warp, including COG overviews
+    integer-nodata-masks  exact signed and unsigned 64-bit TIFF nodata masks
     parquet-zstd      Zstandard GeoParquet pages read without the zstd C library vs GDAL
     catalogs          indexed real DEM mosaics and HTTP window I/O vs GDAL GTI
                       (compare_catalogs_with_gdal.py)
     stac-metadata     local STAC mosaic band fields vs GDAL and declared raster metadata
     vrt               serialized warped/derived/kernel VRTs, masks and lazy windows
     jp2-colors        JPEG 2000 component roles and masks on real Landsat data
+    pam-metadata      band descriptions, metadata, scales, offsets and units from .aux.xml
+                      sidecars vs gdalinfo -json (compare_pam_metadata_with_gdal.py)
     overviews         source overview selection and HTTP COG bytes vs gdalwarp -ovr
     supplied-overviews  COG overviews supplied as arrays vs GDAL's OVERVIEWS=FORCE_USE_EXISTING copy
                       (compare_supplied_overviews_with_gdal.py)
@@ -54,6 +58,7 @@ Suites:
     coverage-simplify shared-edge topology-preserving coverage simplification
     vector-dataset    concat, partition, set-field-type, make-point, create, export-schema, rename-layer, edit, update
     schema-dimensions declared Z and M of generated empty FlatGeobuf layers, export-schema vs GDAL (osgeo)
+    flatgeobuf-output fixed-schema writes, unindexed order and spatial filters vs GDAL (osgeo)
     vector-geom       simplify, segmentize, hulls, swap-xy, set-geom-type, combine and sort vs
                       gdal vector and GEOS (compare_vector_geom_with_gdal.py)
     arrow             Arrow and GeoArrow export and import (compare_arrow_with_gdal.py)
@@ -134,6 +139,7 @@ GDAL_FREE_SUITES = frozenset(
         "jp2-writer",
         "lerc-writer",
         "longitude-period",
+        "netcdf-incremental",
         "pointclouds",
         "pyogrio-buffers",
         "vsi",
@@ -632,7 +638,7 @@ def classify_raster(r):
     return DIFFERS, detail
 
 
-def suite_json_ops(ctx, key, script, title, reference, criteria, group_words, extra=(), warp_grid="GDAL"):
+def suite_json_ops(ctx, key, script, title, reference, criteria, group_words, extra=(), warp_grid="GDAL", classify=None):
     """A suite of raster operations from a comparison script's JSON output.
 
     Args:
@@ -645,6 +651,7 @@ def suite_json_ops(ctx, key, script, title, reference, criteria, group_words, ex
         group_words: How many words of a case's name name its operation.
         extra: Optional arguments passed to the comparison script.
         warp_grid: GDAL sampling for pixel references; None tests the unconfigured default.
+        classify: How one result is classified, :func:`classify_raster` when None.
 
     Returns:
         The suite.
@@ -661,7 +668,7 @@ def suite_json_ops(ctx, key, script, title, reference, criteria, group_words, ex
         s.error = tail(err or out)
         return s
     for r in results:
-        status, detail = classify_raster(r)
+        status, detail = (classify or classify_raster)(r)
         words = r["name"].split()
         s.cases.append(Case(" ".join(words[:group_words]), r["name"], status, detail))
     return s
@@ -1165,6 +1172,37 @@ def suite_raster_masks(ctx):
     return suite
 
 
+def suite_integer_nodata_masks(ctx):
+    """Compare exact native TIFF integer masks with the GDAL mask band."""
+    suite = Suite("integer-nodata-masks", "Native integer nodata masks", "GDAL GetMaskBand",
+                  "Synthetic signed and unsigned 64-bit GeoTIFFs and real Landsat samples. "
+                  "Exact native pixels and masks for base resolution, windows, overviews and "
+                  "nearest reads, with an Average case checking nodata weights.")
+    missing = missing_modules("pytest", "terrio")
+    if missing:
+        suite.skipped = "needs the Python modules " + ", ".join(missing)
+        return suite
+    code, version, err = run([sys.executable, "-c",
+                             "from osgeo import gdal; print(gdal.VersionInfo('RELEASE_NAME'))"])
+    if code:
+        suite.error = tail(err)
+        return suite
+    suite.reference = "GDAL " + version.strip() + " GetMaskBand"
+    module = "test_integer_nodata_masks.py"
+    complete, detail = _pytest_module_conformance(
+        ctx, module, selection="test_native_integer_nodata_masks_match_gdal", expected_count=4)
+    suite.cases.append(Case("Synthetic GeoTIFF", "Native Int64/UInt64 samples and masks",
+                            IDENTICAL if complete else DIFFERS, detail))
+    if (Path(ctx.data) / "landsat7.tif").is_file():
+        complete, detail = _pytest_module_conformance(
+            ctx, module, selection="test_native_integer_nodata_masks_on_landsat_samples", expected_count=1)
+        status = IDENTICAL if complete else DIFFERS
+    else:
+        status, detail = NOT_COMPARED, "needs landsat7.tif"
+    suite.cases.append(Case("landsat7.tif", "UInt64 derivative of Landsat samples", status, detail))
+    return suite
+
+
 def suite_benchmark_metadata(ctx):
     """Full real-data regressions for the metadata/schema defects from #253."""
     return suite_json_ops(
@@ -1266,7 +1304,9 @@ def suite_vrt(ctx):
         "Real USGS pixels through derived bands, kernel filters, masks, source-aware resampling and warped VRTs, "
         "including polynomial GCPs, TPS, homographies and RPCs. Whole and cropped reads "
         "must preserve types, nodata, georeferencing and values; Terrio-authored warped "
-        "descriptions are also read by GDAL. Datum grid availability is matched.",
+        "descriptions are also read by GDAL. The band descriptions and default-domain items "
+        "a VRT declares are compared in `info`; a GeoTIFF written by convert must also keep "
+        "its scales, offsets and units. Datum grid availability is matched.",
         2,
     )
 
@@ -1295,6 +1335,39 @@ def suite_packed_tiff(ctx):
     ):
         suite.error = tail(err or out) or "incomplete packed TIFF comparisons"
     return suite
+
+
+def classify_metadata(r):
+    """Classifies a metadata-only comparison, which compares no pixels.
+
+    Args:
+        r: One result, with ``same_metadata`` and optionally ``error`` and ``differences``, or
+            ``not_compared`` giving why a case did not run.
+
+    Returns:
+        A ``(status, detail)`` tuple.
+    """
+    if "error" in r:
+        return DIFFERS, f"error: {r['error']}"
+    if "not_compared" in r:
+        return NOT_COMPARED, r["not_compared"]
+    if r.get("same_metadata") is not True:
+        return DIFFERS, f"metadata differs: {json.dumps(r.get('differences'))}"
+    return IDENTICAL, ""
+
+
+def suite_pam_metadata(ctx):
+    """Band descriptions, metadata, scales, offsets and units from PAM sidecars."""
+    return suite_json_ops(
+        ctx, "pam-metadata", "compare_pam_metadata_with_gdal.py", "PAM band metadata",
+        "gdalinfo -json",
+        "Dataset items and band descriptions, offsets, scales, units and items read from GDAL-written "
+        ".aux.xml sidecars (GeoTIFF, PNG, EHdr, JPEG), a sidecar overriding a GeoTIFF's GDAL_METADATA, "
+        "a PNG copy terrio writes, and the real files with sidecars: exactly equal.", 3,
+        # No warp output is compared; the script's records, not its exit code, judge each case.
+        warp_grid=None, classify=classify_metadata,
+    )
+
 
 def suite_jp2_colors(ctx):
     """Real Landsat component values, channel roles and masks through each writer."""
@@ -1531,6 +1604,37 @@ def suite_multidim(ctx):
     for result in results:
         status = IDENTICAL if result["status"] == "identical" else DIFFERS
         suite.cases.append(Case(result["operation"], result["name"], status, result.get("detail", "")))
+    return suite
+
+
+def suite_incremental_netcdf(ctx):
+    """Synthetic incremental NetCDF-4 fixtures against independent native libraries."""
+    suite = Suite(
+        "netcdf-incremental", "Incremental NetCDF-4 writes", "netCDF-C and HDF5 through netCDF4/h5py",
+        "Numeric schema without payloads; compressed arbitrary windows, typed fill/attributes, "
+        "physical dimension scales, streamed copies and native-file batch appends across reopens. "
+        "Input refusal must precede mutation. No crash atomicity is claimed.",
+    )
+    if missing_modules("numpy", "h5py", "netCDF4"):
+        suite.skipped = "needs numpy, h5py and netCDF4"
+        return suite
+    code, out, err = run([sys.executable, str(SCRIPTS / "compare_incremental_netcdf.py"), "--terrio", ctx.terrio, "--json"])
+    try:
+        results = json.loads(out)
+    except json.JSONDecodeError:
+        suite.error = tail(err or out)
+        return suite
+    # Harness faults are suite errors, not format divergences.
+    faults = [result for result in results if result["status"] == "error"]
+    for result in results:
+        if result["status"] != "error":
+            suite.cases.append(Case(result["operation"], result["name"],
+                                    IDENTICAL if result["status"] == "identical" else DIFFERS,
+                                    result.get("detail", "")))
+    if faults:
+        suite.error = "; ".join(f"{result['name']}: {result['detail']}" for result in faults)
+    elif code and not any(result["status"] != "identical" for result in results):
+        suite.error = tail(err or out)
     return suite
 
 
@@ -3502,6 +3606,39 @@ def suite_gpkg(ctx):
     return s
 
 
+def suite_vector_cursor(ctx):
+    """Compare Rust feature cursors with GDAL/OGR on real FlatGeobuf and GeoPackage files.
+
+    Args:
+        ctx: Conformance execution context.
+
+    Returns:
+        Suite: Declared field, CRS, native ID, value and ISO WKB comparisons.
+    """
+    suite = Suite("vector-cursor", "Declared vector feature cursors", "GDAL/OGR 3.12.1",
+                  "Real county and Natural Earth data. Field names and types, authority code, native IDs, "
+                  "values and ISO WKB checked on indexed/unindexed FlatGeobuf and GeoPackage.")
+    if missing_modules("osgeo"):
+        suite.skipped = "needs osgeo"
+        return suite
+    needed = ("UScounties.fgb", "countries.gpkg", "countries.geojson")
+    if missing := [name for name in needed if not os.path.isfile(os.path.join(ctx.data, name))]:
+        suite.skipped = "needs " + ", ".join(missing)
+        return suite
+    # Cargo runs the test from the package directory, so a relative data path would not resolve.
+    env = {"TERRIO_TEST_DATA": os.path.abspath(ctx.data), "GDAL_PYTHON": sys.executable}
+    code, out, err = run(["cargo", "test", "--locked", "-p", "terrio", "--test", "vector_cursor_reference",
+                          "--", "--ignored", "--nocapture"], env)
+    for name, label in (("UScounties.fgb", "Indexed FlatGeobuf"), ("countries.gpkg", "GeoPackage"),
+                        ("unindexed.fgb", "Unindexed FlatGeobuf")):
+        matched = next((line for line in out.splitlines() if f"{name}:" in line and "matched OGR" in line), None)
+        detail = matched.rsplit(": ", 1)[-1] if matched else tail(err or out, 5)
+        suite.cases.append(Case("Feature cursors", label, IDENTICAL if matched else DIFFERS, detail))
+    if code and all(case.status == IDENTICAL for case in suite.cases):
+        suite.error = tail(err or out)
+    return suite
+
+
 def suite_vector_ranges(ctx):
     """Compare STAC vector asset ranges with GDAL on Natural Earth point data.
 
@@ -3834,7 +3971,7 @@ def suite_zonal_bindings(ctx):
 def suite_analysis_bindings(ctx):
     """Real-data analysis results through the installed Python and optional Node APIs."""
     suite = Suite("analysis-bindings", "Analysis language bindings", "GDAL 3.13.3 / OGR / GEOS",
-                  "Real DEM contours (levels, counts, Z, relative length and pixel-scaled Hausdorff distance); imagery footprints; county/road buffers; grouped dissolve; invalid-county diagnostics and repair. Attributes/CRS and valid polygon output are checked. Geometry tolerances and diagnostic wording limits are explicit per case.")
+                  "Real DEM contours (levels, counts, Z, relative length and pixel-scaled Hausdorff distance) and contour polygons (bands, attributes, rings and vertex order, Z, pixel-scaled vertex distance and relative area 1e-10); imagery footprints; county/road buffers; grouped dissolve; invalid-county diagnostics and repair. Attributes/CRS are checked, and footprint, buffer, dissolve and repair output must be valid polygons; contour polygons are compared ring by ring with GDAL's, whose bands can hold a degenerate hole. Geometry tolerances and diagnostic wording limits are explicit per case.")
     if missing_modules("osgeo", "numpy", "shapely", "terrio"):
         suite.skipped = "needs current terrio Python bindings, GDAL 3.13, NumPy and Shapely"
         return suite
@@ -3854,7 +3991,7 @@ def suite_analysis_bindings(ctx):
     except json.JSONDecodeError:
         suite.error = tail(err or out)
         return suite
-    expected = 16 if node else 8
+    expected = 20 if node else 10
     if len(results) != expected:
         suite.cases.append(Case("Analysis bindings", "case count", DIFFERS, f"expected {expected} results, got {len(results)}"))
     for result in results:
@@ -4079,6 +4216,107 @@ def suite_schema_dimensions(ctx):
     return suite
 
 
+def suite_flatgeobuf_output(ctx):
+    """Read Terrio's fixed-schema FlatGeobuf files in GDAL/OGR."""
+    suite = Suite(
+        "flatgeobuf-output",
+        "Declared FlatGeobuf output",
+        "GDAL/OGR FlatGeobuf",
+        "Empty and populated Polygon ZM declarations, Int16, Float32 and Boolean subtypes, exact values and "
+        "coordinate bits. GDAL may expose native FlatGeobuf JSON as plain strings (for example, GDAL 3.10.3); "
+        "either String subtype is accepted if the JSON text is exact. The Rust tests assert the native JSON "
+        "column type. Ordered US county attributes and geometry, and indexed US county attributes and a spatial filter.",
+    )
+    if missing_modules("osgeo"):
+        suite.skipped = "needs GDAL Python bindings"
+        return suite
+    from osgeo import gdal, ogr
+
+    source = Path(ctx.data).resolve() / "UScounties.fgb"
+    if not source.is_file():
+        suite.skipped = "needs UScounties.fgb (scripts/fetch_test_data.sh)"
+        return suite
+    suite.reference = f"GDAL {gdal.__version__} (FlatGeobuf)"
+    # Prefer Cargo, which rebuilds the example when the source changed; a prebuilt example may be stale.
+    probe = Path(ctx.terrio).parent / "examples" / ("flatgeobuf_output.exe" if os.name == "nt" else "flatgeobuf_output")
+    if shutil.which("cargo"):
+        cmd = ["cargo", "run", "--release", "--locked", "-p", "terrio", "--example", "flatgeobuf_output", "--"]
+    elif probe.is_file():
+        cmd = [str(probe)]
+    else:
+        suite.skipped = "needs the flatgeobuf_output Rust example or Cargo"
+        return suite
+
+    def compare(group, case, actual, expected):
+        detail = "" if actual == expected else "GDAL-read result differs from the reference"
+        suite.cases.append(Case(group, case, IDENTICAL if not detail else DIFFERS, detail))
+
+    def read(layer):
+        layer.ResetReading()
+        return [(tuple(f.items().values()), bytes(f.GetGeometryRef().ExportToIsoWkb())) for f in layer]
+
+    with tempfile.TemporaryDirectory(prefix="terrio-fgb-output-") as tmp:
+        code, out, err = run([*cmd, str(source), tmp])
+        if code:
+            suite.error = tail(err or out)
+            return suite
+        try:
+            expected_fields = [
+                ("rank", ogr.OFTInteger, {ogr.OFSTInt16}, False),
+                ("level", ogr.OFTReal, {ogr.OFSTFloat32}, True),
+                ("active", ogr.OFTInteger, {ogr.OFSTBoolean}, True),
+                ("details", ogr.OFTString, {ogr.OFSTNone, ogr.OFSTJSON}, True),
+            ]
+            for name, count in (("empty.fgb", 0), ("outlets.fgb", 4)):
+                data = ogr.Open(str(Path(tmp, name)))
+                layer = data.GetLayer(0)
+                definition = layer.GetLayerDefn()
+                fields = [definition.GetFieldDefn(i) for i in range(definition.GetFieldCount())]
+                declarations = [
+                    (f.GetName(), f.GetType(), f.GetSubType() in subtypes, bool(f.IsNullable()))
+                    for f, (_, _, subtypes, _) in zip(fields, expected_fields)
+                ]
+                expected = [(n, t, True, nullable) for n, t, _, nullable in expected_fields]
+                compare("Declared schema", name,
+                        (layer.GetGeomType(), declarations, len(fields), layer.GetFeatureCount()),
+                        (ogr.wkbPolygonZM, expected, len(expected_fields), count))
+                if not count:
+                    continue
+                actual = [
+                    (f["rank"], f["level"], f["active"], f["details"],
+                     [struct.pack("<4d", *ring.GetPointZM(i)) for i in range(ring.GetPointCount())])
+                    for f in layer for ring in [f.GetGeometryRef().GetGeometryRef(0)]
+                ]
+                expected = []
+                for i in (2, 0, 9, 1):
+                    x = float(i) if i else -0.0
+                    points = [(x, 0.0, 5.0, -0.0), (x + 0.5, 0.0, 6.0, 2.0), (x + 0.5, 1.0, 7.0, 3.0), (x, 0.0, 1.0, 4.0)]
+                    expected.append((i - 32768, float(i) + 0.25 if i else -0.0, i % 2 == 0,
+                                     f'{{ "rank": {i} }}' if i != 9 else None,
+                                     [struct.pack("<4d", *p) for p in points]))
+                compare("Declared schema", "unindexed feature order, attributes and ZM coordinate bits", actual, expected)
+                compare("Declared schema", "Float32 negative zero", struct.pack("<d", actual[1][1]), struct.pack("<d", -0.0))
+
+            orig = ogr.Open(str(source))
+            ordered = ogr.Open(str(Path(tmp, "counties-ordered.fgb")))
+            indexed = ogr.Open(str(Path(tmp, "counties-indexed.fgb")))
+            orig_layer, ordered_layer, indexed_layer = [d.GetLayer(0) for d in (orig, ordered, indexed)]
+            expected = read(orig_layer)
+            compare("US counties", "unindexed feature order, attributes and geometry", read(ordered_layer), expected)
+            compare("US counties", "indexed attributes and geometry", sorted(read(indexed_layer), key=repr), sorted(expected, key=repr))
+            compare("US counties", "CRS", bool(indexed_layer.GetSpatialRef().IsSame(orig_layer.GetSpatialRef())), True)
+            for layer in (orig_layer, indexed_layer):
+                layer.SetSpatialFilterRect(-85.0, 35.0, -84.0, 36.0)
+            control = read(orig_layer)
+            if not control or len(control) == len(expected):
+                suite.error = "county spatial-filter comparison selected an empty or complete layer"
+            else:
+                compare("US counties", "indexed spatial filter", sorted(read(indexed_layer), key=repr), sorted(control, key=repr))
+        except (AttributeError, IndexError, RuntimeError, TypeError, ValueError) as exc:
+            suite.error = f"GDAL could not read the FlatGeobuf output: {exc}"
+    return suite
+
+
 def suite_vector_dataset(ctx):
     """Dataset-level vector commands against GDAL's gdal vector commands."""
     s = Suite(
@@ -4087,7 +4325,7 @@ def suite_vector_dataset(ctx):
         "GDAL vector concat, partition, set-field-type, make-point, create, export-schema, rename-layer, edit and update",
         "Natural Earth countries and places, US and Tennessee counties, Las Vegas roads and "
         "a GPS trace: OGR_SCHEMA members, created schemas, field type conversions, "
-        "GeoJSON list properties (types, and values converted and read back by GDAL), "
+        "GeoJSON and TopoJSON list properties (types, and values converted and read back by GDAL), "
         "concatenated, partitioned and point layers read back by GDAL. Values exact; "
         "coordinates of layers reprojected to a common CRS within 1e-9 (degrees) or 1e-6 "
         "(metres). Int16, Float32 and JSON subtypes stored without the subtype are within "
@@ -4727,6 +4965,7 @@ SUITES = OrderedDict(
         ("subdatasets", suite_subdatasets),
         ("histograms", suite_histograms),
         ("vector-roundtrip", suite_vector_roundtrip),
+        ("vector-cursor", suite_vector_cursor),
         ("pyogrio-buffers", suite_pyogrio_buffers),
         ("cad", suite_cad),
         ("cityjson", suite_cityjson),
@@ -4748,6 +4987,7 @@ SUITES = OrderedDict(
         ("windows", suite_windows),
         ("ops", suite_ops),
         ("raster-masks", suite_raster_masks),
+        ("integer-nodata-masks", suite_integer_nodata_masks),
         ("warp-policy", suite_warp_policy),
         ("benchmark-metadata", suite_benchmark_metadata),
         ("benchmark-compat", suite_benchmark_compat),
@@ -4755,6 +4995,7 @@ SUITES = OrderedDict(
         ("stac-metadata", suite_stac_metadata),
         ("vrt", suite_vrt),
         ("jp2-colors", suite_jp2_colors),
+        ("pam-metadata", suite_pam_metadata),
         ("overviews", suite_overviews),
         ("packed-tiff", suite_packed_tiff),
         ("warp-grid", suite_warp_grid),
@@ -4792,6 +5033,7 @@ SUITES = OrderedDict(
         ("vector-ops", suite_vector_ops),
         ("grouped-spatial-sql", suite_grouped_spatial_sql),
         ("multidim", suite_multidim),
+        ("netcdf-incremental", suite_incremental_netcdf),
         ("mdmosaic", suite_mdmosaic),
         ("topology", suite_topology),
         ("layer-algebra", suite_layer_algebra),
@@ -4803,6 +5045,7 @@ SUITES = OrderedDict(
         ("vector-clip", suite_vector_clip),
         ("vector-dataset", suite_vector_dataset),
         ("schema-dimensions", suite_schema_dimensions),
+        ("flatgeobuf-output", suite_flatgeobuf_output),
         ("xlsx", suite_xlsx),
         ("xlsx-layout", suite_xlsx_layout),
         ("xlsx-workbook", suite_xlsx_workbook),

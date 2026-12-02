@@ -15,6 +15,8 @@
 //! backed by a consistent mapped file when possible, or by an owned byte input. Feature
 //! ranges bound record decoding; spatially filtered ranges count matching features.
 
+pub(crate) mod cursor;
+
 use std::collections::{HashMap, HashSet};
 
 use super::{geopackage::JSON_MIME_TYPE, wkb::from_wkb};

@@ -145,6 +145,97 @@ def compare_resampled_sources(tmp, terrio, env, template, pixels, transform, pro
     yield from compare_case("mosaic-overviews", mosaic, 192, (0, 0, 192, 80), (48, 20))
 
 
+def band_items(path):
+    """Read each band's description, scale, offset, unit and default-domain metadata with GDAL.
+
+    Only what the file holds is read (``GDAL_PAM_ENABLED=NO``): no ``.aux.xml`` sidecar.
+
+    Args:
+        path: The raster to read.
+
+    Returns:
+        list: One dictionary per band, scale and offset defaulting to 1 and 0 as for a VRT.
+    """
+    with gdal.config_option("GDAL_PAM_ENABLED", "NO"):
+        ds = gdal.Open(str(path))
+        bands = [ds.GetRasterBand(i + 1) for i in range(ds.RasterCount)]
+        return [{
+            "description": band.GetDescription(),
+            "scale": 1.0 if band.GetScale() is None else band.GetScale(),
+            "offset": 0.0 if band.GetOffset() is None else band.GetOffset(),
+            "unit": band.GetUnitType(),
+            "metadata": band.GetMetadata(),
+        } for band in bands]
+
+
+def compare_band_metadata(tmp, terrio, env, transform, projection):
+    """Compare the band metadata of a VRT as Terrio reads and copies it with GDAL's reading.
+
+    The VRT declares descriptions, default and named metadata domains, scale, offset and unit
+    over USGS terrain whose bands carry their own; GDAL reports the VRT's. ``terrio info
+    --json`` must list GDAL's descriptions and default-domain items, and a GeoTIFF written by
+    ``terrio convert`` must hold what GDAL reads from the VRT, with the same pixels.
+
+    Args:
+        tmp: Directory for generated fixtures and comparison outputs.
+        terrio: Terrio CLI executable.
+        env: Environment for Terrio subprocesses.
+        transform: Source geotransform.
+        projection: Source CRS WKT.
+
+    Returns:
+        dict: The comparison record.
+    """
+    described = tmp / "described.tif"
+    ds = gdal.Translate(str(described), str(tmp / "source.tif"))
+    band = ds.GetRasterBand(1)
+    band.SetDescription("source description")
+    band.SetMetadataItem("SOURCE_ITEM", "1")
+    band.SetScale(9)
+    band.SetOffset(-9)
+    band.SetUnitType("ft")
+    ds = None
+    source = '<SimpleSource><SourceFilename relativeToVRT="1">described.tif</SourceFilename><SourceBand>1</SourceBand></SimpleSource>'
+    path = tmp / "band-metadata.vrt"
+    path.write_text(
+        f'<VRTDataset rasterXSize="96" rasterYSize="80"><SRS>{projection}</SRS>'
+        f'<GeoTransform>{",".join(map(str, transform))}</GeoTransform>'
+        '<Metadata domain="CUSTOM_DS"><MDI key="DOMAIN_KEY">dv</MDI></Metadata>'
+        '<Metadata><MDI key="DS_KEY">ds_value</MDI></Metadata>'
+        '<VRTRasterBand dataType="Float32" band="1">'
+        '<Metadata domain="CUSTOM"><MDI key="C_KEY">c &amp; value</MDI></Metadata>'
+        '<Metadata><MDI key="NETCDF_DIM_time">101</MDI><MDI key="A">1</MDI></Metadata>'
+        '<Metadata><MDI key="a">2</MDI></Metadata>'
+        '<Description>elevation &lt;m&gt;</Description><UnitType>m</UnitType>'
+        f'<Offset>10</Offset><Scale>0.5</Scale>{source}</VRTRasterBand>'
+        f'<VRTRasterBand dataType="Float32" band="2"><Scale>2</Scale>{source}</VRTRasterBand>'
+        f'<VRTRasterBand dataType="Float32" band="3">{source}</VRTRasterBand>'
+        '</VRTDataset>'
+    )
+    actual = tmp / "band-metadata.tif"
+    try:
+        expected = band_items(path)
+        process = subprocess.run([terrio, "info", "--json", str(path)], capture_output=True, text=True, env=env)
+        if process.returncode:
+            raise RuntimeError(process.stderr)
+        info = json.loads(process.stdout)
+        listed = [{"description": band.get("description") or "", "metadata": dict(band.get("metadata", []))}
+                  for band in info["bands"]]
+        process = subprocess.run([terrio, "convert", str(path), str(actual)], capture_output=True, text=True, env=env)
+        if process.returncode:
+            raise RuntimeError(process.stderr)
+        record = compare(str(path), str(actual), 0)
+        copied = band_items(actual)
+        if listed != [{"description": b["description"], "metadata": b["metadata"]} for b in expected]:
+            record["error"] = f"terrio info bands {listed} differ from GDAL's {expected}"
+        elif copied != expected:
+            record["error"] = f"copied bands {copied} differ from GDAL's reading of the VRT {expected}"
+    except Exception as error:
+        record = {"error": str(error)}
+    record["name"] = "VRT band metadata (info and convert to GeoTIFF)"
+    return record
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data")
@@ -258,6 +349,7 @@ def main():
         selector = f'NETCDF:"{nc}":Band1'
         band = f'<VRTRasterBand dataType="Float32"><SimpleSource><SourceFilename relativeToVRT="0">{selector}</SourceFilename><SourceBand>1</SourceBand></SimpleSource></VRTRasterBand>'
         run("VRT netCDF subdataset source", write("netcdf-source", band))
+        records.append(compare_band_metadata(tmp, args.terrio, env, transform, projection))
         masked = tmp / "masked.tif"
         ds = gdal.Translate(str(masked), str(source))
         pixels = values.copy()

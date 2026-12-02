@@ -379,6 +379,11 @@ Command-group progress:
 - [x] Contour lines with interval/fixed levels, nodata handling and optional elevations in Z;
       multi-raster zonal statistics with GDAL's centre/all-touched pixel rules and per-raster CRS
       transformations; a standalone read-only SQL command using the existing query engine.
+- [ ] Contour polygons and lazy contouring
+      ([#1464](https://github.com/opengeos/terrio/issues/1464)): polygons between consecutive
+      levels and exponential levels (`gdal_contour -p`, `-amin`/`-amax`, `-e`, `-fl MIN/MAX`)
+      through Rust, CLI/MCP, Python and JavaScript, with GDAL 3.13.2's rings and attributes, are
+      done; lines and polygons from a `LazyRaster` read in row strips with bounded memory remain.
 - [x] Planar buffers, polygon overlay/dissolve, geometry validity/repair and explicit cleanup
       tolerances through the Rust API, CLI and MCP, completing the commands from
       [#211](https://github.com/opengeos/terrio/issues/211);
@@ -770,7 +775,7 @@ WebAssembly (the `terrio-js` npm package):
 - [x] NetCDF and HDF5 in pure Rust. Done: classic and netCDF-4 reading, with variables in groups
       below the root (`NETCDF:"file.nc":/group/var`) listed as `gdalinfo` lists them; classic
       (CDF-1/2/5) and netCDF-4 writing (`FORMAT=NC4`/`NC4C`, chunked, deflate and shuffle, CF
-      georeferencing, as GDAL writes them; terrio's own HDF5 writer); HDF5 rasters as GDAL's HDF5
+      georeferencing, as GDAL writes them); HDF5 rasters as GDAL's HDF5
       driver reads them (`HDF5:"file.h5"://group/dataset`, metadata, user blocks), checked on JPSS
       and Sentinel-5P products; HDF-EOS5 grids and swaths, COSMO-SkyMed and ODIM georeferencing,
       netCDF geolocation arrays and complex (compound) datasets, as GDAL 3.12 reads them;
@@ -886,9 +891,9 @@ Windows read as `f32` or `f64` values, NaN where GDAL's mask band marks pixels i
   the fallback for projections EPSG CRSs do not use. WKT 1 and the geographic and projected
   CRSs of WKT 2 are read by terrio's own reader.
 - NetCDF-4 and HDF5 are read with the pure-Rust `netcdf-reader` and `hdf5-reader` crates, and
-  netCDF-4 is written by terrio's own small HDF5 writer (superblock 2, version 2 object headers,
-  version 1 chunk B-trees, dimension scales), which the netCDF and HDF5 libraries read: no HDF5
-  write crate exists in pure Rust.
+  native incremental netCDF-4 writes use `rust-hdf5` for HDF5 encoding and chunk indexes, with
+  pure-Rust DEFLATE. Terrio owns NetCDF dimensions/scales and typed attributes. Explicit byte
+  exports, WASM and compound-attribute snapshot copies retain terrio's existing HDF5 encoder.
 - Point clouds use the `laz` crate for LASzip, and terrio's own LAS and COPC code rather than the
   `las` crate (whose header reader keeps only the first EVLR) or `wblidar` (which reads COPC points
   in hierarchy order and cannot read LASzip's unchunked compressor). Point clouds are not
