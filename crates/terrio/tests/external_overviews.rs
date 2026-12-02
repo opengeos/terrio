@@ -993,9 +993,10 @@ fn non_tiff_msk_and_msk_ovr_match_gdal_precedence() {
     for suffix in [".msk", ".ovr", ".msk.ovr"] {
         std::fs::copy(msk_fixture_dir().join(format!("masked.tif{suffix}")), format!("{png_path}{suffix}")).unwrap();
     }
-    // Every level's data and mask matches GDAL's `msk_overviews` fixture.
+    // Every level's data and mask matches GDAL's `msk_overviews` fixture, and `file_list()`
+    // matches GDAL 3.13.3's `GetFileList()`.
     assert_msk_levels(&png_path, &expected);
-    assert_eq!(file_names(&png_path), ["masked.png.ovr", "masked.png.msk.ovr", "masked.png.msk"]);
+    assert_eq!(file_names(&png_path), ["masked.png", "masked.png.ovr", "masked.png.msk.ovr", "masked.png.msk"]);
 
     // Adding `.ovr.msk` beside base `.msk` must NOT be read or listed.
     let (w, h) = expected[0].size;
@@ -1012,7 +1013,7 @@ fn non_tiff_msk_and_msk_ovr_match_gdal_precedence() {
     terrio::write_raster_dataset(&ovr_msk_ds, tmp.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
     std::fs::rename(&tmp, format!("{png_path}.ovr.msk")).unwrap();
     assert_msk_levels(&png_path, &expected);
-    assert_eq!(file_names(&png_path), ["masked.png.ovr", "masked.png.msk.ovr", "masked.png.msk"]);
+    assert_eq!(file_names(&png_path), ["masked.png", "masked.png.ovr", "masked.png.msk.ovr", "masked.png.msk"]);
 
     // Without `.msk.ovr`, base `.msk` still suppresses `.ovr.msk` (levels have no mask).
     std::fs::remove_file(format!("{png_path}.msk.ovr")).unwrap();
@@ -1030,7 +1031,7 @@ fn non_tiff_msk_and_msk_ovr_match_gdal_precedence() {
     assert!(!r.has_mask());
     assert!(r.level_has_own_mask(0));
     assert_eq!(r.read_level_mask(Window::full(w, h), Some(0)).unwrap(), Some(vec![0; w * h]));
-    assert_eq!(file_names(&png_path), ["masked.png.ovr", "masked.png.ovr.msk"]);
+    assert_eq!(file_names(&png_path), ["masked.png", "masked.png.ovr", "masked.png.ovr.msk"]);
 }
 
 /// Mismatched bands/types and corrupt `.ovr` sidecars beside non-TIFF formats are ignored without
@@ -1490,6 +1491,18 @@ fn minimal_imagine(cols: u32, rows: u32, values: &[u8]) -> Vec<u8> {
     b
 }
 
+/// Writes a single-band Float32 AAIGrid, a format read only eagerly (whole into memory), and
+/// returns the bytes it declares.
+fn write_eager_asc(path: &std::path::Path, w: usize, h: usize, seed: usize) -> u64 {
+    let cfg = RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::F32, ..Default::default() };
+    let px: Vec<f32> = (0..w * h).map(|i| ((i * seed + 1) % 251) as f32).collect();
+    let ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::F32(px)).unwrap(), false);
+    terrio::write_raster_dataset(&ds, path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let r = terrio::open_raster_lazy(path.to_str().unwrap()).unwrap();
+    assert!(!r.is_lazy(), "AAIGrid is read eagerly");
+    (r.width() * r.height() * r.band_count() * r.data_type().size_bytes()) as u64
+}
+
 fn write_simple_vrt(vrt_path: &std::path::Path, src_name: &str, w: usize, h: usize, bands: usize, dtype: &str) {
     let mut xml = format!("<VRTDataset rasterXSize=\"{w}\" rasterYSize=\"{h}\"><GeoTransform>0, 1, 0, {h}, 0, -1</GeoTransform>");
     for b in 1..=bands {
@@ -1841,17 +1854,12 @@ fn vrt_over_eager_source_obeys_overview_eager_memory_budget() {
 
     let dir = tempfile::tempdir().unwrap();
     let (w, h) = (32usize, 24usize);
-    let png = dir.path().join("eager.png");
-    let cfg = RasterConfig { cols: w, rows: h, bands: 3, data_type: DataType::U8, ..Default::default() };
-    let pixels: Vec<u8> = (0..3 * w * h).map(|i| ((i * 19 + 5) % 251) as u8).collect();
-    let ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::U8(pixels)).unwrap(), false);
-    terrio::write_raster_dataset(&ds, png.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
-    let png_bytes = (3 * w * h) as u64; // 2304 bytes
+    let png_bytes = write_eager_asc(&dir.path().join("eager.asc"), w, h, 19);
 
     let direct_vrt = dir.path().join("direct.vrt");
-    write_simple_vrt(&direct_vrt, "eager.png", w, h, 3, "Byte");
+    write_simple_vrt(&direct_vrt, "eager.asc", w, h, 1, "Float32");
     let nested_vrt = dir.path().join("nested.vrt");
-    write_simple_vrt(&nested_vrt, "direct.vrt", w, h, 3, "Byte");
+    write_simple_vrt(&nested_vrt, "direct.vrt", w, h, 1, "Float32");
 
     let opts = OverviewOptions { external: true, levels: vec![2], ..Default::default() };
     let with_budget = |val: &str, path: &std::path::Path| {
@@ -1876,31 +1884,8 @@ fn vrt_over_eager_source_obeys_overview_eager_memory_budget() {
     }
 }
 
-/// A progressive JPEG is bounded by `TERRIO_OVERVIEW_MAX_EAGER_BYTES` from its frame header,
-/// before its scans are decoded: a header declaring 30000 x 20000 x 3 bytes is refused with the
-/// option named, not decoded (or reported as invalid data once decoding fails).
-#[test]
-fn eager_budget_refuses_progressive_jpeg_from_its_frame_header() {
-    use terrio::ops::overview::{MAX_EAGER_BYTES_OPTION, OverviewOptions, add_overviews};
-
-    let dir = tempfile::tempdir().unwrap();
-    let jpg = dir.path().join("progressive.jpg");
-    // SOF2 (progressive), 8-bit, 20000 rows x 30000 columns, 3 components; no scans.
-    let header = [0xff, 0xd8, 0xff, 0xc2, 0, 17, 8, 0x4e, 0x20, 0x75, 0x30, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 0xff, 0xd9];
-    std::fs::write(&jpg, header).unwrap();
-    let opts = OverviewOptions { external: true, levels: vec![2], ..Default::default() };
-    let err = add_overviews(jpg.to_str().unwrap(), &opts).unwrap_err();
-    let declared = format!("{} bytes", 30000u64 * 20000 * 3);
-    assert!(
-        matches!(&err, terrio::Error::ResourceLimit(m)
-            if m.contains(MAX_EAGER_BYTES_OPTION) && m.contains(&declared) && m.contains("progressive.jpg")),
-        "{err:?}"
-    );
-    assert!(!dir.path().join("progressive.jpg.ovr").exists());
-}
-
 /// `TERRIO_OVERVIEW_MAX_EAGER_BYTES` bounds the eager sources a VRT holds open together, not
-/// each source alone: a mosaic of two eager PNGs builds under a budget that fits one of them, and
+/// each source alone: a mosaic of two eager AAIGrids builds under a budget that fits one of them, and
 /// gives the same overview as an unconstrained build, whether the VRT is named `.vrt` or
 /// identified by its content.
 #[test]
@@ -1909,22 +1894,18 @@ fn eager_budget_bounds_a_vrt_mosaic_of_eager_sources_as_a_whole() {
 
     let dir = tempfile::tempdir().unwrap();
     let (w, h) = (16usize, 12usize);
-    for (name, seed) in [("left.png", 3usize), ("right.png", 7)] {
-        let cfg = RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::U8, ..Default::default() };
-        let px: Vec<u8> = (0..w * h).map(|i| ((i * seed + 1) % 251) as u8).collect();
-        let ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::U8(px)).unwrap(), false);
-        terrio::write_raster_dataset(&ds, dir.path().join(name).to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
-    }
+    let one_source = write_eager_asc(&dir.path().join("left.asc"), w, h, 3);
+    write_eager_asc(&dir.path().join("right.asc"), w, h, 7);
     let source = |file: &str, x: usize| {
         format!(
             r#"<SimpleSource><SourceFilename relativeToVRT="1">{file}</SourceFilename><SourceBand>1</SourceBand><SrcRect xOff="0" yOff="0" xSize="{w}" ySize="{h}"/><DstRect xOff="{x}" yOff="0" xSize="{w}" ySize="{h}"/></SimpleSource>"#
         )
     };
     let xml = format!(
-        r#"<VRTDataset rasterXSize="{}" rasterYSize="{h}"><VRTRasterBand dataType="Byte" band="1">{}{}</VRTRasterBand></VRTDataset>"#,
+        r#"<VRTDataset rasterXSize="{}" rasterYSize="{h}"><VRTRasterBand dataType="Float32" band="1">{}{}</VRTRasterBand></VRTDataset>"#,
         2 * w,
-        source("left.png", 0),
-        source("right.png", w)
+        source("left.asc", 0),
+        source("right.asc", w)
     );
     let (bounded, unbounded) = (dir.path().join("bounded.vrt"), dir.path().join("unbounded.vrt"));
     // Named otherwise, a VRT is identified by its content, and bounded the same.
@@ -1939,7 +1920,6 @@ fn eager_budget_bounds_a_vrt_mosaic_of_eager_sources_as_a_whole() {
         terrio::config::pop_scope();
         res
     };
-    let one_source = (w * h) as u64;
     assert_eq!(build(&bounded, one_source).unwrap(), vec![(w, h / 2)]);
     assert_eq!(build(&unbounded, 4 * one_source).unwrap(), vec![(w, h / 2)]);
     let level = |vrt: &std::path::Path| {
@@ -1953,13 +1933,13 @@ fn eager_budget_bounds_a_vrt_mosaic_of_eager_sources_as_a_whole() {
     std::fs::write(
         dir.path().join("left.vrt"),
         format!(
-            r#"<VRTDataset rasterXSize="{w}" rasterYSize="{h}"><VRTRasterBand dataType="Byte" band="1">{}</VRTRasterBand></VRTDataset>"#,
-            source("left.png", 0)
+            r#"<VRTDataset rasterXSize="{w}" rasterYSize="{h}"><VRTRasterBand dataType="Float32" band="1">{}</VRTRasterBand></VRTDataset>"#,
+            source("left.asc", 0)
         ),
     )
     .unwrap();
     let nested = dir.path().join("nested.vrt");
-    std::fs::write(&nested, xml.replace("left.png", "left.vrt")).unwrap();
+    std::fs::write(&nested, xml.replace("left.asc", "left.vrt")).unwrap();
     assert_eq!(build(&nested, one_source).unwrap(), vec![(w, h / 2)]);
     assert_eq!(level(&nested), level(&unbounded));
     // A source larger than the whole budget is still refused.
@@ -1968,18 +1948,15 @@ fn eager_budget_bounds_a_vrt_mosaic_of_eager_sources_as_a_whole() {
 }
 
 /// The items of a `STACIT:` mosaic a VRT reads are opened under `TERRIO_OVERVIEW_MAX_EAGER_BYTES`:
-/// an eager PNG item larger than the budget is refused, and builds once the budget covers it.
+/// an eager item larger than the budget is refused, and builds once the budget covers it.
 #[test]
 fn eager_budget_bounds_stacit_mosaic_items_behind_a_vrt() {
     use terrio::ops::overview::{MAX_EAGER_BYTES_OPTION, OverviewOptions, add_overviews};
 
     let dir = tempfile::tempdir().unwrap();
     let (w, h) = (16usize, 12usize);
-    let cfg = RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::U8, ..Default::default() };
-    let px: Vec<u8> = (0..w * h).map(|i| (i % 251) as u8).collect();
-    let ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::U8(px)).unwrap(), false);
-    let png = dir.path().join("item.png");
-    terrio::write_raster_dataset(&ds, png.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let png = dir.path().join("item.asc");
+    let item_bytes = write_eager_asc(&png, w, h, 5);
     let cell = 1.0 / 1024.0;
     let (west, north) = (10.0, 48.0);
     let (east, south) = (west + w as f64 * cell, north - h as f64 * cell);
@@ -1989,7 +1966,7 @@ fn eager_budget_bounds_stacit_mosaic_items_behind_a_vrt() {
         "properties": {"datetime": "2024-01-01T00:00:00Z", "proj:epsg": 4326},
         "geometry": {"type": "Polygon", "coordinates": [[[west, south], [east, south], [east, north], [west, north], [west, south]]]},
         "bbox": [west, south, east, north], "links": [],
-        "assets": {"data": {"href": png.to_str().unwrap(), "type": "image/png", "roles": ["data"],
+        "assets": {"data": {"href": png.to_str().unwrap(), "type": "application/octet-stream", "roles": ["data"],
             "proj:shape": [h, w], "proj:transform": [cell, 0.0, west, 0.0, -cell, north, 0.0, 0.0, 1.0]}}
     }]});
     let items_path = dir.path().join("items.json");
@@ -1999,7 +1976,7 @@ fn eager_budget_bounds_stacit_mosaic_items_behind_a_vrt() {
     std::fs::write(
         &vrt,
         format!(
-            r#"<VRTDataset rasterXSize="{w}" rasterYSize="{h}"><VRTRasterBand dataType="Byte" band="1"><SimpleSource><SourceFilename relativeToVRT="0">{mosaic}</SourceFilename><SourceBand>1</SourceBand><SrcRect xOff="0" yOff="0" xSize="{w}" ySize="{h}"/><DstRect xOff="0" yOff="0" xSize="{w}" ySize="{h}"/></SimpleSource></VRTRasterBand></VRTDataset>"#
+            r#"<VRTDataset rasterXSize="{w}" rasterYSize="{h}"><VRTRasterBand dataType="Float32" band="1"><SimpleSource><SourceFilename relativeToVRT="0">{mosaic}</SourceFilename><SourceBand>1</SourceBand><SrcRect xOff="0" yOff="0" xSize="{w}" ySize="{h}"/><DstRect xOff="0" yOff="0" xSize="{w}" ySize="{h}"/></SimpleSource></VRTRasterBand></VRTDataset>"#
         ),
     )
     .unwrap();
@@ -2010,9 +1987,9 @@ fn eager_budget_bounds_stacit_mosaic_items_behind_a_vrt() {
         terrio::config::pop_scope();
         res
     };
-    let err = build((w * h) as u64 - 1).unwrap_err();
+    let err = build(item_bytes - 1).unwrap_err();
     assert!(matches!(&err, terrio::Error::ResourceLimit(m) if m.contains(MAX_EAGER_BYTES_OPTION)), "{err:?}");
-    assert_eq!(build((w * h) as u64).unwrap(), vec![(w / 2, h / 2)]);
+    assert_eq!(build(item_bytes).unwrap(), vec![(w / 2, h / 2)]);
 }
 
 /// Internal overviews of a Float32 GeoTIFF compare nodata in Float32, as GDAL 3.13.3's
@@ -2443,4 +2420,24 @@ for tag in ["gd", "tr"]:
         let info: serde_json::Value = serde_json::from_slice(&run("gdalinfo", &["-json", p_s])).unwrap();
         assert_eq!(info["bands"][0]["overviews"].as_array().unwrap().len(), 3);
     }
+}
+
+/// A JPEG's `.ovr` replaces its DCT-scaled overviews, as in GDAL 3.12.1 (`JPGRasterBand`
+/// prefers PAM overviews): a 1024 x 768 JPEG lists 512 x 384, 256 x 192 and 128 x 96 alone, and
+/// only the `.ovr` level with one beside it. GDAL lists `a.jpg, a.jpg.ovr` as its files.
+#[test]
+fn a_jpeg_ovr_replaces_its_dct_scaled_overviews() {
+    let dir = tempfile::tempdir().unwrap();
+    let jpg = dir.path().join("a.jpg");
+    write(&jpg, 1024, 768, |i| (i % 251) as u8, Vec::new());
+    let r = terrio::open_raster_lazy(jpg.to_str().unwrap()).unwrap();
+    assert!(r.is_lazy());
+    assert_eq!(r.overviews(), [(512, 384), (256, 192), (128, 96)]);
+
+    write(&dir.path().join("ovr.tif"), 342, 256, |_| 9, Vec::new());
+    std::fs::rename(dir.path().join("ovr.tif"), dir.path().join("a.jpg.ovr")).unwrap();
+    let r = terrio::open_raster_lazy(jpg.to_str().unwrap()).unwrap();
+    assert_eq!(r.overviews(), [(342, 256)]);
+    assert_eq!(overview(&jpg, Window::new(0, 0, 2, 1)), [9.0, 9.0]);
+    assert_eq!(file_names(jpg.to_str().unwrap()), ["a.jpg", "a.jpg.ovr"]);
 }

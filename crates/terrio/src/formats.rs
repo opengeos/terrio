@@ -183,16 +183,23 @@ pub struct DriverInfo {
 }
 
 impl RasterDriver {
-    /// Whether terrio reads files of this format by window, in place, rather than whole:
-    /// GeoTIFF, JPEG 2000, ERDAS Imagine (for local files; remote `.img` sources are not read
-    /// in place), VRT and the raw layouts (SRTM HGT, EHdr, ENVI, SAGA, ERS, Idrisi and Surfer 6
-    /// binary grids).
+    /// Whether this driver supports reading rasters by window, in place, rather than whole:
+    /// GeoTIFF, JPEG 2000, PNG, JPEG, ERDAS Imagine (for local files and in-memory buffers; remote
+    /// `.img` sources are not read in place), VRT and the raw layouts (SRTM HGT, EHdr, ENVI, SAGA,
+    /// ERS, Idrisi and Surfer 6 binary grids).
+    ///
+    /// This reports a driver capability, not a guarantee for every file: some variants (such as
+    /// interlaced Adam7 PNGs, or 4-component, fractional-sampling, 12-bit, lossless or
+    /// arithmetic-coded JPEGs, or remote `.img` sources) still fall back to whole-image reads.
+    /// Call [`crate::LazyRaster::reads_by_window`] to check a specific opened raster.
     pub fn reads_by_window(self) -> bool {
         matches!(
             self,
             Self::GTiff
                 | Self::Cog
                 | Self::JP2
+                | Self::PNG
+                | Self::JPEG
                 | Self::HFA
                 | Self::VRT
                 | Self::SRTMHGT

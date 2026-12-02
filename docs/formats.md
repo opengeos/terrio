@@ -77,6 +77,24 @@ least effort) to 9 (the most), 6 by default; another value is refused. PNG holds
 bands: Int8 is written as Byte and other types as UInt16, rounded and saturated, with a warning
 naming the declared and the written type. GDAL 3.13.3 warns too, but writes those types as Byte.
 
+Non-interlaced PNG and 1- or 3-component 8-bit Huffman baseline, extended sequential or
+progressive JPEG files with integer component sampling ratios are read lazily by rows through
+`LazyRaster::open` (and `open_raster_lazy_bytes`), so working memory follows the image width and
+the rows a read decodes rather than the full image. PNG decodes one scanline at a time, except
+that a band-subset read of a multi-band PNG keeps the strip's scanlines, for every band, so that
+reading its other bands does not decode it again: at most 16 MiB per open raster, released when a
+later read streams rows past the strip (or the stream restarts, or the raster is dropped). A VRT
+keeps up to 32 sources open, each with its own cache. A taller strip is decoded row by row. Interlaced (Adam7)
+PNGs and JPEGs outside those constraints (4-component CMYK/YCCK baseline or progressive JPEGs,
+fractional sampling ratios, 12-bit, arithmetic-coded and lossless JPEGs, and streams whose headers
+the lazy parser rejects) are read whole. Lazily read JPEG files expose libjpeg's DCT-scaled 1/2,
+1/4 and 1/8 sizes as overviews for each factor where `width / factor >= 128 || height / factor >=
+128`, the overview dimensions GDAL 3.13.3 reports. A `.ovr` beside a JPEG replaces those
+overviews, as GDAL's JPEG driver prefers external overviews. Their pixel values, at full resolution and
+for each overview, were compared by hand with GDAL 3.13.3 (libjpeg-turbo 3.2.1) and were equal
+on every file checked; the unit tests pin GDAL-derived reference values, but no
+`scripts/conformance.py` suite compares PNG or JPEG reads with GDAL yet (#1500).
+
 A raster without a geotransform and without a CRS (`GEOREFERENCED=NO`, which `terrio.rio`,
 `translate`, `convert` and pipelines give a source without a geotransform) is written to PNG,
 JPEG and WebP without a world file, and to JPEG 2000 without a GeoJP2 box. A world file an earlier
@@ -700,11 +718,12 @@ other dimensions, the last varying fastest, as GDAL numbers them, each band's po
 GDAL's `DIM_<name>_INDEX`, `DIM_<name>_VALUE` and `DIM_<name>_UNIT` band metadata (terrio's
 `BAND_<n>_DIM_<name>_...` items); only the chunks of the bands read are fetched
 (`terrio translate -b`). The creation
-options say how a written store is georeferenced and whether it holds overviews:
+options say how a written store is compressed and georeferenced and whether it holds overviews (the last of a repeated option wins):
 
 | Creation option | Values |
 |---|---|
 | `FORMAT` | `ZARR_V2` (default), `ZARR_V3` |
+| `COMPRESS` | `NONE` (default), `GZIP` or `ZSTD` (both versions), or `ZLIB` (alias `DEFLATE`) in v2 only; the compression given apart (`compress=`) wins |
 | `GEOREFERENCING_CONVENTION` | `GDAL` (default), `SPATIAL_PROJ` (GeoZarr, plus `_CRS` for GDAL 3.12), `CF` (rioxarray's `spatial_ref`) |
 | `OVERVIEW_LEVELS` | `2,4,8`..., or `AUTO` (halving until 256 pixels): `ovr_<N>x` groups and a `multiscales` layout, as GDAL lays out Zarr overviews |
 | `OVERVIEW_RESAMPLING` | `nearest` (default, sampled as `gdaladdo` samples), or any `terrio translate` method |

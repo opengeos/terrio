@@ -361,7 +361,7 @@ pub fn open_raster_bytes(bytes: Vec<u8>, name: &str) -> Result<RasterDataset> {
 }
 
 /// Opens a raster from its bytes for reading by window. GeoTIFF, ERDAS Imagine (`.img`), JPEG 2000,
-/// GRIB and tile archives are decoded on demand; other formats are decoded whole.
+/// PNG, JPEG, GRIB and tile archives are decoded on demand; other formats are decoded whole.
 pub fn open_raster_lazy_bytes(bytes: Vec<u8>, name: &str) -> Result<LazyRaster> {
     let r = open_raster_lazy_bytes_unchecked(bytes, name)?;
     // What it declares (see `crate::declared`), from its header when it is read by window.
@@ -393,6 +393,30 @@ fn open_raster_lazy_bytes_unchecked(bytes: Vec<u8>, name: &str) -> Result<LazyRa
         crate::drivers::check_recognised(RasterDriver::GRIB, name)?;
         return crate::drivers::grib::open_lazy_bytes(bytes);
     }
+    if crate::drivers::png::is_png_bytes(&bytes) {
+        crate::drivers::check_recognised(RasterDriver::PNG, name)?;
+        match crate::drivers::png::open_lazy_png_bytes(bytes)? {
+            crate::drivers::png::LazyOpen::Lazy(r) => return Ok(r),
+            crate::drivers::png::LazyOpen::Eager(b) => return open_raster_bytes(b, name).map(LazyRaster::from),
+        }
+    }
+    // Two bytes do not make a JPEG: the allow-list is checked once the headers parse (or fail for
+    // resources) as JPEG; other streams continue to the checks below, as before lazy JPEG reads.
+    let bytes = if crate::drivers::png::is_jpeg_bytes(&bytes) {
+        match crate::drivers::png::open_lazy_jpeg_bytes(bytes) {
+            Ok(crate::drivers::png::LazyOpen::Lazy(r)) => {
+                crate::drivers::check_recognised(RasterDriver::JPEG, name)?;
+                return Ok(r);
+            }
+            Ok(crate::drivers::png::LazyOpen::Eager(b)) => b,
+            Err(e) => {
+                crate::drivers::check_recognised(RasterDriver::JPEG, name)?;
+                return Err(e);
+            }
+        }
+    } else {
+        bytes
+    };
     if crate::drivers::hfa::is_hfa_bytes(&bytes) {
         crate::drivers::check_recognised(RasterDriver::HFA, name)?;
         return crate::drivers::hfa::open_lazy_bytes(bytes);
@@ -2000,6 +2024,14 @@ mod tests {
             }
             assert!(files.iter().any(|(n, _)| n == ".zgroup"));
             let back = open_zarr_store(files).unwrap();
+            assert_eq!(back.raster.data.to_f64_vec(), ds.raster.data.to_f64_vec());
+            // GDAL's COMPRESS creation option chooses the codec of a store written to memory too.
+            let options = RasterWriteOptions { creation_options: vec![("COMPRESS".into(), "ZSTD".into())], ..Default::default() };
+            let zipped = write_raster_bytes(&ds, "x.zarr", &options).unwrap();
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zipped.clone())).unwrap();
+            let zarray: serde_json::Value = serde_json::from_reader(zip.by_name("x.zarr/x/.zarray").unwrap()).unwrap();
+            assert_eq!(zarray["compressor"]["id"], "zstd");
+            let Dataset::Raster(back) = codec::open(zipped, "x.zip", &Default::default()).unwrap() else { panic!() };
             assert_eq!(back.raster.data.to_f64_vec(), ds.raster.data.to_f64_vec());
         }
     }
