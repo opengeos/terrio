@@ -1948,6 +1948,54 @@ fn eager_budget_bounds_a_vrt_mosaic_of_eager_sources_as_a_whole() {
     assert!(matches!(&err, terrio::Error::ResourceLimit(m) if m.contains(MAX_EAGER_BYTES_OPTION)), "{err:?}");
 }
 
+/// The items of a `STACIT:` mosaic a VRT reads are opened under `TERRIO_OVERVIEW_MAX_EAGER_BYTES`:
+/// an eager PNG item larger than the budget is refused, and builds once the budget covers it.
+#[test]
+fn eager_budget_bounds_stacit_mosaic_items_behind_a_vrt() {
+    use terrio::ops::overview::{MAX_EAGER_BYTES_OPTION, OverviewOptions, add_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (16usize, 12usize);
+    let cfg = RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::U8, ..Default::default() };
+    let px: Vec<u8> = (0..w * h).map(|i| (i % 251) as u8).collect();
+    let ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::U8(px)).unwrap(), false);
+    let png = dir.path().join("item.png");
+    terrio::write_raster_dataset(&ds, png.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let cell = 1.0 / 1024.0;
+    let (west, north) = (10.0, 48.0);
+    let (east, south) = (west + w as f64 * cell, north - h as f64 * cell);
+    let items = serde_json::json!({"type": "FeatureCollection", "links": [], "features": [{
+        "type": "Feature", "stac_version": "1.0.0", "id": "x0", "collection": "c",
+        "stac_extensions": ["https://stac-extensions.github.io/projection/v1.1.0/schema.json"],
+        "properties": {"datetime": "2024-01-01T00:00:00Z", "proj:epsg": 4326},
+        "geometry": {"type": "Polygon", "coordinates": [[[west, south], [east, south], [east, north], [west, north], [west, south]]]},
+        "bbox": [west, south, east, north], "links": [],
+        "assets": {"data": {"href": png.to_str().unwrap(), "type": "image/png", "roles": ["data"],
+            "proj:shape": [h, w], "proj:transform": [cell, 0.0, west, 0.0, -cell, north, 0.0, 0.0, 1.0]}}
+    }]});
+    let items_path = dir.path().join("items.json");
+    std::fs::write(&items_path, items.to_string()).unwrap();
+    let mosaic = format!("STACIT:&quot;{}&quot;:asset=data", items_path.display());
+    let vrt = dir.path().join("stacit.vrt");
+    std::fs::write(
+        &vrt,
+        format!(
+            r#"<VRTDataset rasterXSize="{w}" rasterYSize="{h}"><VRTRasterBand dataType="Byte" band="1"><SimpleSource><SourceFilename relativeToVRT="0">{mosaic}</SourceFilename><SourceBand>1</SourceBand><SrcRect xOff="0" yOff="0" xSize="{w}" ySize="{h}"/><DstRect xOff="0" yOff="0" xSize="{w}" ySize="{h}"/></SimpleSource></VRTRasterBand></VRTDataset>"#
+        ),
+    )
+    .unwrap();
+    let opts = OverviewOptions { external: true, levels: vec![2], ..Default::default() };
+    let build = |budget: u64| {
+        terrio::config::push_scope(HashMap::from([(MAX_EAGER_BYTES_OPTION.to_string(), Some(budget.to_string()))]));
+        let res = add_overviews(vrt.to_str().unwrap(), &opts);
+        terrio::config::pop_scope();
+        res
+    };
+    let err = build((w * h) as u64 - 1).unwrap_err();
+    assert!(matches!(&err, terrio::Error::ResourceLimit(m) if m.contains(MAX_EAGER_BYTES_OPTION)), "{err:?}");
+    assert_eq!(build((w * h) as u64).unwrap(), vec![(w / 2, h / 2)]);
+}
+
 /// Internal overviews of a Float32 GeoTIFF compare nodata in Float32, as GDAL 3.13.3's
 /// `GDALRegenerateOverviewsEx` does for every driver: samples stored as `0.1f32` are nodata for a
 /// declared nodata of `0.1`, so the average skips them (`gdaladdo -r average` gives 2 here, not

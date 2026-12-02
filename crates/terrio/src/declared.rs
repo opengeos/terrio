@@ -103,6 +103,11 @@ impl EagerBudget {
         self.max.saturating_sub(self.held.load(std::sync::atomic::Ordering::Acquire))
     }
 
+    /// Whether eager rasters hold part of this budget, through any clone.
+    pub(crate) fn is_held(&self) -> bool {
+        self.held.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
     /// Accounts for `bytes` of an eager raster held open until the returned hold is dropped.
     pub(crate) fn hold(&self, bytes: u64) -> EagerHold {
         self.held.fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);

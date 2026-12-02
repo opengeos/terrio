@@ -1504,11 +1504,15 @@ struct AssetItem {
 }
 
 impl AssetItem {
-    /// Opens the item's file, its href signed now if it is to be signed.
-    fn open(&self) -> Result<LazyRaster> {
+    /// Opens the item's file, its href signed now if it is to be signed, an eager-only file
+    /// bounded by `eager_budget` when one is given ([`LazyRaster::open_with_eager_budget`]).
+    fn open(&self, eager_budget: Option<&crate::declared::EagerBudget>) -> Result<LazyRaster> {
         check_asset_access(&self.document, &self.href)?;
         let href = if self.sign { signed(self.href.clone())? } else { self.href.clone() };
-        with_asset_read(&self.document, &href, || LazyRaster::open(&href))
+        with_asset_read(&self.document, &href, || match eager_budget {
+            Some(budget) => LazyRaster::open_with_eager_budget(&href, budget),
+            None => LazyRaster::open(&href),
+        })
     }
 }
 
@@ -1805,6 +1809,9 @@ struct Mosaic {
     geo_transform: [f64; 6],
     data_type: DataType,
     nodata: Option<f64>,
+    /// The budget each eager-only item's file is opened under, carried from
+    /// [`LazyRaster::open_with_eager_budget`].
+    eager_budget: Option<crate::declared::EagerBudget>,
 }
 
 impl Mosaic {
@@ -1824,19 +1831,20 @@ impl Mosaic {
             let slots: Vec<std::sync::Mutex<Option<LazyRaster>>> =
                 batch.iter().map(|(i, _)| std::sync::Mutex::new(self.items[*i].1.take())).collect();
             let items = &self.items;
+            let budget = self.eager_budget.as_ref();
             let fetched = crate::par::map_waiting(batch.len(), at_once, |k| {
                 let (i, job) = &batch[k];
                 let item = &items[*i].0;
                 let mut slot = slots[k].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if slot.is_none() {
-                    *slot = Some(item.open()?);
+                    *slot = Some(item.open(budget)?);
                 }
                 let r = slot.as_mut().ok_or_else(|| bad("unreachable"))?;
                 match read(job, item, r) {
                     // A signed URL whose token expired since the file was opened: open it again,
                     // signed anew, and read once more.
                     Err(Error::Http(_)) if item.sign => {
-                        *r = item.open()?;
+                        *r = item.open(budget)?;
                         read(job, item, r)
                     }
                     result => result,
@@ -2102,7 +2110,13 @@ fn mosaic_band(bands: &Value, raster_bands: &Value, i: usize, count: usize, item
 }
 
 /// Opens the one mosaic of grouped assets (GDAL's `STACITDataset::SetupDataset()`).
-fn open_mosaic(source: &str, groups: Groups, resolution: Option<&str>, kept: &str) -> Result<LazyRaster> {
+fn open_mosaic(
+    source: &str,
+    groups: Groups,
+    resolution: Option<&str>,
+    kept: &str,
+    eager_budget: Option<&crate::declared::EagerBudget>,
+) -> Result<LazyRaster> {
     let group_count: usize = groups.values().flat_map(|a| a.values()).map(|g| g.by_crs.len()).sum();
     if group_count == 0 {
         return Err(bad(format!("no compatible asset found in '{source}'")));
@@ -2153,7 +2167,7 @@ fn open_mosaic(source: &str, groups: Groups, resolution: Option<&str>, kept: &st
     let (w, h) = (w as usize, h as usize);
     // The first item tells the band count, data type and nodata value.
     let first_href = items[0].href.clone();
-    let first = items[0].open()?;
+    let first = items[0].open(eager_budget)?;
     let (bands, data_type, nodata) = (first.band_count(), first.data_type(), first.nodata());
     let first_header = first.header();
     let band_metadata =
@@ -2190,7 +2204,8 @@ fn open_mosaic(source: &str, groups: Groups, resolution: Option<&str>, kept: &st
     let at_once = items_at_once(items.iter().map(|(i, _)| i.href.as_str()));
     let open = items.iter().position(|(_, r)| r.is_some()).into_iter().collect();
     let geo_transform = [xmin, rx, 0.0, ymax, 0.0, -ry];
-    let mosaic = Mosaic { items, at_once, open, max_open: max_open_items(), geo_transform, data_type, nodata };
+    let eager_budget = eager_budget.cloned();
+    let mosaic = Mosaic { items, at_once, open, max_open: max_open_items(), geo_transform, data_type, nodata, eager_budget };
     Ok(LazyRaster::from_source(header, Box::new(mosaic)))
 }
 
@@ -2447,7 +2462,8 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<LazyRaster>> {
     open_lazy_with_eager_budget(path, None)
 }
 
-/// Like [`open_lazy`], forwarding `eager_budget` when a `STAC:` asset resolves to an eager format.
+/// Like [`open_lazy`], forwarding `eager_budget` to a `STAC:` asset and to each item a `STACIT:`
+/// mosaic opens, bounding each eager-only file.
 pub(crate) fn open_lazy_with_eager_budget(path: &str, eager_budget: Option<&crate::declared::EagerBudget>) -> Option<Result<LazyRaster>> {
     if let Some(r) = crate::stacta::open_lazy(path) {
         return Some(r);
@@ -2472,7 +2488,7 @@ pub(crate) fn open_lazy_with_eager_budget(path: &str, eager_budget: Option<&crat
             }
             let items = load_items_from(doc, &request, max)?;
             let groups = group_assets(&items.items, &filters);
-            open_mosaic(&source, groups, filters.resolution.as_deref(), &filters.kept_options())
+            open_mosaic(&source, groups, filters.resolution.as_deref(), &filters.kept_options(), eager_budget)
         })(),
     })
 }
@@ -2607,6 +2623,7 @@ mod tests {
             geo_transform: [0.0, 1.0, 0.0, 0.0, 0.0, -1.0],
             data_type: DataType::U8,
             nodata: None,
+            eager_budget: None,
         };
         let result = mosaic.read(0, Window::new(0, 0, usize::MAX, 2), &[1]);
         assert!(result.is_err_and(|error| error.is_resource_refusal()));
@@ -2676,10 +2693,19 @@ mod tests {
         sorted.sort_by(|a, b| a.datetime.cmp(&b.datetime));
         let read_kept_open = |at_once: usize, max_open: usize| {
             // The first item open, as `open_mosaic` leaves it: its tiles size the batches.
-            let items = sorted.iter().enumerate().map(|(k, i)| (i.clone(), (k == 0).then(|| i.open().unwrap()))).collect();
+            let items = sorted.iter().enumerate().map(|(k, i)| (i.clone(), (k == 0).then(|| i.open(None).unwrap()))).collect();
             let gt = [500000.0, 10.0, 0.0, 4400000.0, 0.0, -10.0];
             let open = Default::default();
-            let mut m = Mosaic { items, at_once, open, max_open, geo_transform: gt, data_type: DataType::U16, nodata: Some(0.0) };
+            let mut m = Mosaic {
+                items,
+                at_once,
+                open,
+                max_open,
+                geo_transform: gt,
+                data_type: DataType::U16,
+                nodata: Some(0.0),
+                eager_budget: None,
+            };
             let v = m.read(0, Window::new(0, 0, 14, 4), &[1]).unwrap().to_f64_vec();
             // Twice: the second read reopens what the first closed.
             assert_eq!(m.read(0, Window::new(0, 0, 14, 4), &[1]).unwrap().to_f64_vec(), v);

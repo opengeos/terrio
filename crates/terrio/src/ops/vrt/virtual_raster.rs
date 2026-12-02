@@ -867,9 +867,9 @@ impl Reader {
     /// kernel spans full-resolution pixels, or a first source that cannot be opened.
     /// The listing is fixed for this reader's lifetime ([`Reader::listed_overviews`]), including
     /// an empty listing after a failed source open; open a new reader to retry discovery after a
-    /// transient failure. The exception is an eager first source refused because the eager
-    /// sources this reader keeps open hold the budget: that refusal is the error, and the listing
-    /// is tried again once they make room.
+    /// transient failure. The exception is a first source refused while eager sources hold part
+    /// of the eager budget (this reader's, or those of readers sharing it): that refusal is the
+    /// error, and the listing is tried again once they make room.
     fn implicit_overviews(&self) -> Result<Vec<(usize, usize)>> {
         let description: &VirtualRaster = &self.description;
         let Ok(_depth) = ReadDepth::enter() else {
@@ -898,7 +898,7 @@ impl Reader {
                     opened = source;
                     &opened
                 }
-                Err(e @ Error::ResourceLimit(_)) if !self.held.is_empty() => return Err(e),
+                Err(e @ Error::ResourceLimit(_)) if self.eager_budget.as_ref().is_some_and(|b| b.is_held()) => return Err(e),
                 Err(_) => return Ok(Vec::new()),
             },
         };
@@ -2369,6 +2369,14 @@ mod tests {
         assert!(r.overviews().is_empty());
         // Once the left source is open (closing the right one), the level is listed.
         r.read_window(Window::new(0, 0, 5, 5), &WindowOptions { bands: vec![1], overview: None }).unwrap();
+        assert_eq!(r.overviews(), [(6, 3)]);
+        drop(r);
+        // Held by another reader sharing the budget: this reader holds nothing, and the listing
+        // still waits until the budget has room.
+        let other = budget.hold(one);
+        let r = open_virtual_raster_with_eager_budget(vrt.to_str().unwrap(), Some(&budget)).unwrap();
+        assert!(r.overviews().is_empty());
+        drop(other);
         assert_eq!(r.overviews(), [(6, 3)]);
     }
 
