@@ -400,13 +400,23 @@ fn open_raster_lazy_bytes_unchecked(bytes: Vec<u8>, name: &str) -> Result<LazyRa
             crate::drivers::png::LazyOpen::Eager(b) => return open_raster_bytes(b, name).map(LazyRaster::from),
         }
     }
-    if crate::drivers::png::is_jpeg_bytes(&bytes) {
-        crate::drivers::check_recognised(RasterDriver::JPEG, name)?;
-        match crate::drivers::png::open_lazy_jpeg_bytes(bytes)? {
-            crate::drivers::png::LazyOpen::Lazy(r) => return Ok(r),
-            crate::drivers::png::LazyOpen::Eager(b) => return open_raster_bytes(b, name).map(LazyRaster::from),
+    // Two bytes do not make a JPEG: the allow-list is checked once the headers parse (or fail for
+    // resources) as JPEG; other streams continue to the checks below, as before lazy JPEG reads.
+    let bytes = if crate::drivers::png::is_jpeg_bytes(&bytes) {
+        match crate::drivers::png::open_lazy_jpeg_bytes(bytes) {
+            Ok(crate::drivers::png::LazyOpen::Lazy(r)) => {
+                crate::drivers::check_recognised(RasterDriver::JPEG, name)?;
+                return Ok(r);
+            }
+            Ok(crate::drivers::png::LazyOpen::Eager(b)) => b,
+            Err(e) => {
+                crate::drivers::check_recognised(RasterDriver::JPEG, name)?;
+                return Err(e);
+            }
         }
-    }
+    } else {
+        bytes
+    };
     if crate::drivers::hfa::is_hfa_bytes(&bytes) {
         crate::drivers::check_recognised(RasterDriver::HFA, name)?;
         return crate::drivers::hfa::open_lazy_bytes(bytes);

@@ -707,17 +707,20 @@ pub(crate) fn open_lazy_jpeg(path: &str) -> Option<Result<crate::LazyRaster>> {
     if !is_jpeg_bytes(&head) {
         return None;
     }
-    if let Err(e) = super::check_recognised(RasterDriver::JPEG, path) {
-        return Some(Err(e));
-    }
+    // Two bytes do not make a JPEG: the driver allow-list is checked only once the headers parse
+    // (or fail for resources) as JPEG, so another raster starting `FF D8` falls through to its own
+    // driver.
     let cursor = crate::geotiff::FileCursor::new(file);
     match JpegWindow::open(crate::jpeg::JpegSource::File(cursor), Some(&p)) {
         Ok(Some((reader, mut ds))) => {
+            if let Err(e) = super::check_recognised(RasterDriver::JPEG, path) {
+                return Some(Err(e));
+            }
             super::nodata::apply_pam(path, &mut ds);
             Some(Ok(crate::LazyRaster::from_source(ds, Box::new(reader))))
         }
         Ok(None) => None,
-        Err(e) => Some(Err(e)),
+        Err(e) => Some(super::check_recognised(RasterDriver::JPEG, path).and(Err(e))),
     }
 }
 
@@ -1744,6 +1747,35 @@ mod tests {
         let next = window.read(0, crate::Window::new(0, 6, cols, 2), &[1, 2, 3]).unwrap();
         assert_eq!(&next.to_f64_vec()[..cols], band(1, 6).as_slice());
         assert_eq!(buffer_len(&mut window).unwrap(), (line_size, line_size), "the strip buffer is released");
+    }
+
+    /// The two-byte `FF D8` test alone does not refuse a raster under an allow-list without JPEG:
+    /// a stream the lazy JPEG parser rejects falls through to the other drivers, as before lazy
+    /// JPEG reads, while a real JPEG is still refused, locally and in memory.
+    #[test]
+    fn jpeg_allow_list_refuses_only_streams_parsed_as_jpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut not_jpeg = vec![0xffu8, 0xd8];
+        not_jpeg.extend([0u8; 62]);
+        let mut jpg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpg, 90).encode(&[7u8; 64], 8, 8, jpeg_encoder::ColorType::Luma).unwrap();
+        let (not_path, jpg_path) = (dir.path().join("not.bin"), dir.path().join("real.jpg"));
+        std::fs::write(&not_path, &not_jpeg).unwrap();
+        std::fs::write(&jpg_path, &jpg).unwrap();
+
+        let option = ("TERRIO_ALLOWED_DRIVERS".to_string(), Some("GTiff".to_string()));
+        crate::config::push_scope(std::collections::HashMap::from([option]));
+        let refused = |e: &Error| e.to_string().contains("JPEG driver is not allowed");
+        let local_not = crate::LazyRaster::open(not_path.to_str().unwrap()).err();
+        let mem_not = crate::memory::open_raster_lazy_bytes(not_jpeg, "not.bin").err();
+        let local_jpg = crate::LazyRaster::open(jpg_path.to_str().unwrap()).err();
+        let mem_jpg = crate::memory::open_raster_lazy_bytes(jpg, "real.jpg").err();
+        crate::config::pop_scope();
+
+        assert!(local_not.as_ref().is_none_or(|e| !refused(e)), "{local_not:?}");
+        assert!(mem_not.as_ref().is_none_or(|e| !refused(e)), "{mem_not:?}");
+        assert!(local_jpg.as_ref().is_some_and(refused), "{local_jpg:?}");
+        assert!(mem_jpg.as_ref().is_some_and(refused), "{mem_jpg:?}");
     }
 
     /// When in-memory lazy probes decline (Adam7 PNG or 4-component CMYK JPEG), they return the
