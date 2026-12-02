@@ -1769,6 +1769,19 @@ def test_mcp_session_reports_why_the_server_exited_and_closes_once(tmp_path, mon
     monkeypatch.setenv("PYTHONPATH", str(fake))
     with pytest.raises(RuntimeError, match="terrio mcp initialize: the server exited: no such server"):
         perf_matrix.Mcp.session()
+    if hasattr(os, "waitid"):  # the same reason when the server is gone before the request is written
+        popen = subprocess.Popen
+
+        def exited_first(*a, **k):
+            p = popen(*a, **k)
+            os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
+            return p
+
+        monkeypatch.setattr(perf_matrix.subprocess, "Popen", exited_first)
+        with pytest.raises(RuntimeError, match="terrio mcp initialize: the server exited: no such server"):
+            perf_matrix.Mcp.session()
+        monkeypatch.undo()
+        monkeypatch.setenv("PYTHONPATH", str(fake))
     (fake / "terrio" / "__main__.py").write_text("import sys\nfor line in sys.stdin:\n"
                                                  "    print('{\"jsonrpc\": \"2.0\", \"id\": 0, \"result\": {}}', flush=True)\n"
                                                  "    break\nsys.stdin.read()\nsys.exit(2)\n")

@@ -770,8 +770,8 @@ in its standard error: the server appends the command's standard error and cuts 
 bytes. The server's own standard error goes to a temporary file, whose last line a session that ends
 early reports. Peak memory is the largest of the server and the commands it ran, the warm-up's
 included; bytes are not counted (the report prints `-`), as the commands are the server's children.
-The server is not killed with a timed-out worker: the worker's end closes the server's standard
-input, and the server then kills the command it runs. These formats are selected by changes to the
+The runner kills only a timed-out worker; the worker's end closes the server's standard input, and
+the server then exits, killing the command it runs. These formats are selected by changes to the
 server and how it starts (`crates/terrio-cli/src/mcp.rs`, `lib.rs`, the Python command line); the
 commands' own changes select `cli` and `cli-vector`.
 

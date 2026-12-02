@@ -4162,17 +4162,26 @@ class Mcp(Cli):
             last = (err.read().decode(errors="replace").strip().splitlines() or [""])[-1][:300]
             return "the server exited" + (f": {last}" if last else "")
 
+        def send(message):
+            """Writes a JSON-RPC message; a server that has exited is left to the reply read next to report."""
+            if p.stdin.closed:
+                return
+            try:
+                p.stdin.write(json.dumps(message) + "\n")
+                p.stdin.flush()
+            except BrokenPipeError:  # the server exited: the empty reply read next says why
+                with contextlib.suppress(BrokenPipeError):
+                    p.stdin.close()
+
         def rpc(method, params):
-            p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": next(ids), "method": method, "params": params}) + "\n")
-            p.stdin.flush()
+            send({"jsonrpc": "2.0", "id": next(ids), "method": method, "params": params})
             reply = json.loads(p.stdout.readline() or "null") or {"error": exited()}
             if "error" in reply:
                 raise RuntimeError(f"terrio mcp {method}: {reply['error']}")
             return reply["result"]
 
         rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "perf_matrix", "version": "1"}})
-        p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
-        p.stdin.flush()
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
         def call(name, args):
             r = rpc("tools/call", {"name": name, "arguments": {"args": args}})
