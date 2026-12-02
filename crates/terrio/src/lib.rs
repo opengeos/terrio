@@ -300,6 +300,7 @@ mod pixel;
 #[cfg(feature = "pointcloud")]
 #[cfg_attr(docsrs, doc(cfg(feature = "pointcloud")))]
 pub mod pointcloud;
+mod rat;
 mod resampled_read;
 #[cfg(remote)]
 #[cfg_attr(docsrs, doc(cfg(feature = "remote")))]
@@ -364,6 +365,7 @@ pub use float_read::FloatReadOptions;
 #[cfg(feature = "ndarray")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ndarray")))]
 pub use ndarray;
+pub use rat::{RasterAttributeTable, RatColumn, RatFieldType, RatFieldUsage, RatLinearBinning, RatTableType, RatValue};
 pub use resampled_read::{ResampledReadOptions, WindowSampling};
 // Raster pixels as `ndarray` arrays, without copying them.
 #[cfg(feature = "ndarray")]
@@ -485,8 +487,29 @@ fn grow_heap_ahead(pages_before: usize) {
 /// The version of this crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub use par::with_thread_limit;
 #[cfg(not(target_family = "wasm"))]
-pub use par::set_max_threads;
+pub use par::{max_threads, set_max_threads};
+
+/// Internal hooks for workspace bindings and tests. Not part of the public API.
+#[doc(hidden)]
+pub mod __private {
+    /// Enters a scoped thread limit on the calling thread and returns an opaque token for
+    /// [`exit_thread_limit`].
+    pub fn enter_thread_limit(limit: usize) -> usize {
+        crate::par::enter_thread_limit(limit)
+    }
+
+    /// Restores the scoped thread limit saved by [`enter_thread_limit`].
+    pub fn exit_thread_limit(previous: usize) {
+        crate::par::exit_thread_limit(previous);
+    }
+
+    /// Returns the active scoped thread limit on the calling thread, if any.
+    pub fn scoped_thread_limit() -> Option<usize> {
+        crate::par::scoped_thread_limit()
+    }
+}
 
 /// The thread pool of WebAssembly builds with threads: see [`par::set_thread_pool`].
 #[cfg(all(threads, target_family = "wasm"))]

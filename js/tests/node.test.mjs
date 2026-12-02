@@ -2101,6 +2101,62 @@ test("fixed empty resampled windows keep typed nodata and masks", () => {
   }
 });
 
+test("native 64-bit TIFF nodata masks preserve exact integer tags", () => {
+  // Minimal uncompressed TIFFs, with an ASCII nodata tag independent of JavaScript Number.
+  // Their native integer values and masks were also checked with GDAL 3.10.3.
+  const fixture = (nodata, adjacent, signed) => {
+    const text = new TextEncoder().encode(`${nodata}\0`);
+    // Offsets are filled in once the IFD size is known from the tag list itself.
+    const tags = [
+      [256, 4, 1, 4], [257, 4, 1, 1], [258, 3, 1, 64], [259, 3, 1, 1],
+      [262, 3, 1, 1], [273, 4, 1, null], [277, 3, 1, 1], [278, 4, 1, 1],
+      [279, 4, 1, 32], [339, 3, 1, signed ? 2 : 1], [42113, 2, text.length, null],
+    ];
+    const tagCount = tags.length;
+    const textOffset = 8 + 2 + tagCount * 12 + 4;
+    const dataOffset = Math.ceil((textOffset + text.length) / 8) * 8;
+    tags.find(([tag]) => tag === 273)[3] = dataOffset;
+    tags.find(([tag]) => tag === 42113)[3] = textOffset;
+    const bytes = new Uint8Array(dataOffset + 32);
+    const view = new DataView(bytes.buffer);
+    view.setUint16(0, 0x4949, true);
+    view.setUint16(2, 42, true);
+    view.setUint32(4, 8, true);
+    view.setUint16(8, tagCount, true);
+    tags.forEach(([tag, type, count, value], i) => {
+      const at = 10 + i * 12;
+      view.setUint16(at, tag, true);
+      view.setUint16(at + 2, type, true);
+      view.setUint32(at + 4, count, true);
+      view.setUint32(at + 8, value, true);
+    });
+    bytes.set(text, textOffset);
+    [nodata, adjacent, nodata, 10n].forEach((value, i) => {
+      if (signed) view.setBigInt64(dataOffset + i * 8, value, true);
+      else view.setBigUint64(dataOffset + i * 8, value, true);
+    });
+    return bytes;
+  };
+  for (const [nodata, adjacent, signed] of [
+    [18446744073709551614n, 18446744073709551615n, false],
+    [9007199254740993n, 9007199254740992n, false],
+    [9007199254740993n, 9007199254740992n, true],
+    [-9007199254740993n, -9007199254740992n, true],
+  ]) {
+    const source = terrio.open(fixture(nodata, adjacent, signed), "integer.tif");
+    try {
+      const options = { bands: [1], size: [4, 1], overview: "NONE" };
+      assert.deepEqual([...source.readResampledMasks(options)], [0, 255, 0, 255]);
+      const together = source.readResampledWithMasks(options);
+      assert.deepEqual([...together.data], [nodata, adjacent, nodata, 10n]);
+      assert.deepEqual([...together.masks], [0, 255, 0, 255]);
+      assert.deepEqual([...source.readResampledMasks({ ...options, window: [1, 0, 2, 1] })], [255, 255, 0, 0]);
+    } finally {
+      source.free();
+    }
+  }
+});
+
 test("resampled reads from overviews, local and remote", async () => {
   const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");

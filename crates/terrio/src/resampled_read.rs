@@ -287,7 +287,10 @@ impl LazyRaster {
     ///   all valid, from its own overviews (the levels with a mask of their own, the sidecar's)
     ///   chosen as for pixels, else from full resolution.
     /// - A nodata value masks the pixels [`LazyRaster::read_resampled`] reads that are that value
-    ///   (NaN for NaN), none when it is not one of the band's type's values.
+    ///   (NaN for NaN), none when it is not one of the band's type's values. The Int64 and
+    ///   UInt64 nodata tag of a GeoTIFF (or of a `.ovr` level, when that level's nodata is its
+    ///   own) is compared at its original precision; other nodata values, including PAM
+    ///   overrides, are compared as Float64.
     /// - The alpha band of a two- or four-band raster is the other bands' mask: a Byte one read as
     ///   a band, a UInt16 one rescaled to 0–255 as GDAL's `GDALRescaledAlphaBand` does, from full
     ///   resolution.
@@ -596,7 +599,12 @@ impl LazyRaster {
     /// The pixels of a read, `(bands, rows, cols)`.
     fn resample_bands(&mut self, read: &Read, kinds: &[MaskKind]) -> Result<RasterData> {
         let vrt = self.driver() == crate::formats::RasterDriver::VRT;
-        if !read.full.is_copy(read.buf) && (read.fixed.is_none() || (vrt && read.fixed == Some(None))) {
+        // When a non-TIFF source (such as a VRT) has an external `.ovr` sidecar and Auto overview
+        // selection chooses one of those `.ovr` levels, GDAL 3.13.3 reads from the `.ovr` rather
+        // than forwarding the read to the VRT's underlying sources.
+        let uses_sidecar_ovr =
+            self.has_sidecar_ovr() && read.fixed.is_none() && self.overview_of(read, read.full, &self.level_overviews(None)).is_some();
+        if !read.full.is_copy(read.buf) && !uses_sidecar_ovr && (read.fixed.is_none() || (vrt && read.fixed == Some(None))) {
             let mut options = ResampledReadOptions {
                 bands: read.bands.clone(),
                 window: Some(read.full.fwindow),
@@ -704,7 +712,7 @@ impl LazyRaster {
             } else if level.is_some() {
                 dataset.set_sample_bits(0);
             }
-        } else if self.dataset().is_none() {
+        } else if self.dataset().is_none() || self.has_sidecar_ovr() {
             // Include the base even without overviews. Every candidate width must be known.
             dataset.set_sample_bits(self.widest_sample_bits().unwrap_or(0));
         }
@@ -893,7 +901,7 @@ impl LazyRaster {
             How::Fill => {
                 let n = read.buf.0 * read.buf.1;
                 let nodata = self.level_band_nodata(&bands, request.level);
-                filled_bands(self.band_data_type(bands[0]), n, &nodata)
+                filled_bands_with_native(self.band_data_type(bands[0]), n, &nodata, |k| self.band_integer_nodata(bands[k], request.level))
             }
             How::Copy => {
                 let (x, y, w, h) = request.window;
@@ -926,12 +934,17 @@ impl LazyRaster {
                     None
                 };
                 let mut resampled = self.resampled_read(read, request, dataset);
-                let maxima: Option<Vec<Option<f64>>> = self.dataset().map(|ds| {
-                    bands
-                        .iter()
-                        .map(|&band| ds.band_sample_bits(band - 1).and_then(|bits| nbits_max(u32::from(bits), ds.raster.data_type)))
-                        .collect()
-                });
+                // Overview levels keep their own sample width (from their `.ovr`), not the base's NBITS.
+                let maxima: Option<Vec<Option<f64>>> = if request.level.is_none() {
+                    self.dataset().map(|ds| {
+                        bands
+                            .iter()
+                            .map(|&band| ds.band_sample_bits(band - 1).and_then(|bits| nbits_max(u32::from(bits), ds.raster.data_type)))
+                            .collect()
+                    })
+                } else {
+                    None
+                };
                 if dataset && let Some(maxima) = &maxima {
                     // GDAL 3.13.3's shared dataset kernel uses the final selected band's NBITS.
                     resampled.max = maxima.last().copied().flatten();
@@ -1014,7 +1027,7 @@ impl LazyRaster {
         for (k, kind) in kinds.iter().enumerate() {
             out.push(match *kind {
                 MaskKind::AllValid => None,
-                MaskKind::Nodata => nodata[k].and_then(|nd| nodata_mask(data, k, n, nd)),
+                MaskKind::Nodata => nodata[k].and_then(|nd| nodata_mask(data, k, n, nd, || self.band_integer_nodata(bands[k], level))),
                 MaskKind::PerDataset => {
                     if dataset.is_none() {
                         dataset = Some(self.read_level_mask(window, level)?);
@@ -1053,10 +1066,11 @@ impl LazyRaster {
             match kinds[k] {
                 MaskKind::AllValid => out.resize(out.len() + n, 255),
                 MaskKind::Nodata => {
-                    let nd = self.level_band_nodata(&[b], read.fixed.flatten())[0]
+                    let level = read.fixed.flatten();
+                    let nd = self.level_band_nodata(&[b], level)[0]
                         .ok_or_else(|| Error::InvalidData(format!("band {b} has a nodata mask but no nodata value")))?;
                     let (data, j) = nodata(k).ok_or_else(|| Error::InvalidData("the pixels of a nodata mask were not read".into()))?;
-                    out.extend(nodata_mask(data, j, n, nd).unwrap_or_else(|| vec![255; n]));
+                    out.extend(nodata_mask(data, j, n, nd, || self.band_integer_nodata(b, level)).unwrap_or_else(|| vec![255; n]));
                 }
                 MaskKind::PerDataset => {
                     if dataset.is_none() {
@@ -1117,7 +1131,7 @@ impl LazyRaster {
         // A nodata value the band's type cannot hold is no nodata to GDAL (`IsNoDataInRange`):
         // the alpha band, if any, is then the mask.
         if let Some(nodata) = self.level_band_nodata(&[band], overview)[0]
-            && let Some(mask) = nodata_mask(&samples(self, band)?, 0, n, nodata)
+            && let Some(mask) = nodata_mask(&samples(self, band)?, 0, n, nodata, || self.band_integer_nodata(band, overview))
         {
             return Ok(mask);
         }
@@ -1643,17 +1657,39 @@ fn resample(
 }
 
 /// Fill selected bands directly in the output type, preserving the empty-window nodata
-/// policy without a full Float64 temporary. Casts match RasterData::from_f64_vec.
+/// policy without a full Float64 temporary. Casts match RasterData::from_f64_vec; see
+/// `filled_bands_with_native` for exact Int64/UInt64 sentinels.
 /// Reference: GDAL 3.13.3 RasterIO empty-window nodata fills.
 pub(crate) fn filled_bands(data_type: DataType, n: usize, nodata: &[Option<f64>]) -> Result<RasterData> {
+    filled_bands_with_native(data_type, n, nodata, |_| None)
+}
+
+/// Fills each band with its exact native sentinel when one is available.
+/// `native(k)` is used only where [`exact_nodata`] finds it refines `nodata[k]`; a native value
+/// the type cannot hold falls back to the float cast, as `filled_bands` does.
+fn filled_bands_with_native(
+    data_type: DataType,
+    n: usize,
+    nodata: &[Option<f64>],
+    mut native: impl FnMut(usize) -> Option<i128>,
+) -> Result<RasterData> {
     let what = "an empty resampled window";
     let len = fallible::len(&[n, nodata.len()], what)?;
     macro_rules! fill {
-        ($variant:ident, $sample:ty) => {{
+        ($variant:ident, $sample:ty, exact) => {
+            fill!($variant, $sample, |k, nd: Option<f64>| {
+                exact_nodata(native(k), nd).and_then(|v| <$sample>::try_from(v).ok()).unwrap_or(nd.unwrap_or(0.0) as $sample)
+            })
+        };
+        ($variant:ident, $sample:ty) => {
+            fill!($variant, $sample, |_, nd: Option<f64>| nd.unwrap_or(0.0) as $sample)
+        };
+        ($variant:ident, $sample:ty, $value:expr) => {{
             let mut values = Vec::new();
             fallible::reserve(&mut values, len, what)?;
-            for nd in nodata {
-                values.extend(std::iter::repeat_n(nd.unwrap_or(0.0) as $sample, n));
+            for (k, &nd) in nodata.iter().enumerate() {
+                let value = ($value)(k, nd);
+                values.extend(std::iter::repeat_n(value, n));
             }
             Ok(RasterData::$variant(values))
         }};
@@ -1665,8 +1701,8 @@ pub(crate) fn filled_bands(data_type: DataType, n: usize, nodata: &[Option<f64>]
         DataType::I16 => fill!(I16, i16),
         DataType::U32 => fill!(U32, u32),
         DataType::I32 => fill!(I32, i32),
-        DataType::U64 => fill!(U64, u64),
-        DataType::I64 => fill!(I64, i64),
+        DataType::U64 => fill!(U64, u64, exact),
+        DataType::I64 => fill!(I64, i64, exact),
         DataType::F32 => fill!(F32, f32),
         DataType::F64 => fill!(F64, f64),
     }
@@ -1760,14 +1796,37 @@ fn concat(parts: Vec<RasterData>) -> RasterData {
     out
 }
 
+/// The exact Int64/UInt64 nodata `native` when it is the value the float `nodata` was rounded
+/// from, else `None`. A GeoTIFF's float nodata is its integer tag as `f64`, so they agree when
+/// both come from one tag; a float value inherited from elsewhere (a `.ovr` level of a non-TIFF
+/// base takes the base's per-band nodata) keeps the float comparison.
+fn exact_nodata(native: Option<i128>, nodata: Option<f64>) -> Option<i128> {
+    native.filter(|&v| nodata == Some(v as f64))
+}
+
 /// The mask GDAL's `GDALNoDataMaskBand` gives band `band` (of `n` values) of a buffer: 0 where
 /// the value is the nodata value, else 255; `None` when the nodata value is not one of the
-/// type's values (the band is then all valid).
-fn nodata_mask(data: &RasterData, band: usize, n: usize, nodata: f64) -> Option<Vec<u8>> {
+/// type's values (the band is then all valid). Only 64-bit integer buffers can use `native`.
+fn nodata_mask(data: &RasterData, band: usize, n: usize, nodata: f64, native: impl FnOnce() -> Option<i128>) -> Option<Vec<u8>> {
     fn mask<T: Sample>(v: &[T], nd: f64) -> Option<Vec<u8>> {
-        T::nodata_in_range(nd).then(|| v.iter().map(|x| if x.is_nodata(nd) { 0 } else { 255 }).collect())
+        T::nodata_in_range(nd).then(|| v.iter().map(move |x| if x.is_nodata(nd) { 0 } else { 255 }).collect())
     }
-    crate::pixel::with_data!(data, v => mask(&v[band * n..(band + 1) * n], nodata))
+    fn int64_mask<T: Sample + TryFrom<i128>>(v: &[T], nd: f64, native: Option<i128>) -> Option<Vec<u8>> {
+        // A native value the type cannot hold is out of range, as `nodata_in_range` finds of
+        // the float value it equals: no pixel is nodata.
+        if let Some(native) = exact_nodata(native, Some(nd)) {
+            let native = T::try_from(native).ok()?;
+            Some(v.iter().map(move |&x| if x == native { 0 } else { 255 }).collect())
+        } else {
+            mask(v, nd)
+        }
+    }
+    let span = band * n..(band + 1) * n;
+    match data {
+        RasterData::I64(v) => int64_mask(&v[span], nodata, native()),
+        RasterData::U64(v) => int64_mask(&v[span], nodata, native()),
+        _ => crate::pixel::with_data!(data, v => mask(&v[span], nodata)),
+    }
 }
 
 /// An alpha band's values as the mask band GDAL makes of it: a Byte band's as they are, a UInt16
@@ -1984,9 +2043,135 @@ mod tests {
         assert_eq!(masks, expected);
         let mut r = raster(RasterData::U8(vec![7, 1, 7, 2]), 2, 2, 1, Some(-1.0));
         assert!(r.read_resampled_masks(&o).unwrap().iter().all(|&m| m == 255));
+        assert_eq!(r.read_band_mask(1, Window::full(2, 2), None).unwrap(), [255; 4]);
+        let mut r = raster(RasterData::U8(vec![7, 1, 7, 2]), 2, 2, 1, Some(7.5));
+        assert_eq!(r.read_band_mask(1, Window::full(2, 2), None).unwrap(), [0, 255, 0, 255]);
+        let mut r = raster(RasterData::F32(vec![-9999.1, -9999.0]), 2, 1, 1, Some(-9999.1));
+        assert_eq!(r.read_band_mask(1, Window::full(2, 1), None).unwrap(), [0, 255]);
         let mut r = raster(RasterData::F32(vec![f32::NAN, 1.0, 2.0, 3.0]), 2, 2, 1, Some(f64::NAN));
         let masks = r.read_resampled_masks(&ResampledReadOptions { size: (2, 2), ..Default::default() }).unwrap();
         assert_eq!(masks, [0, 255, 255, 255]);
+        assert_eq!(r.read_band_mask(1, Window::full(2, 2), None).unwrap(), masks);
+    }
+
+    /// GDAL 3.10.3 and 3.12.1 compare TIFF Int64/UInt64 nodata before rounding to double.
+    #[test]
+    fn native_integer_nodata_masks_distinguish_adjacent_values() {
+        use std::io::Cursor;
+        use tiff::encoder::{TiffEncoder, colortype};
+        use tiff::tags::Tag;
+
+        fn check<C: colortype::ColorType>(nodata: &str, values: &[C::Inner])
+        where
+            [C::Inner]: tiff::encoder::TiffValue,
+        {
+            let mut bytes = Cursor::new(Vec::new());
+            let mut encoder = TiffEncoder::new(&mut bytes).unwrap();
+            let mut base = encoder.new_image::<C>(4, 1).unwrap();
+            base.encoder().write_tag(Tag::Unknown(42113), nodata).unwrap();
+            base.write_data(values).unwrap();
+            let mut overview = encoder.new_image::<C>(2, 1).unwrap();
+            overview.encoder().write_tag(Tag::NewSubfileType, 1u32).unwrap();
+            overview.encoder().write_tag(Tag::Unknown(42113), nodata).unwrap();
+            overview.write_data(&values[1..3]).unwrap();
+
+            let mut source = LazyRaster::from_tiff_bytes(bytes.into_inner()).unwrap().unwrap();
+            assert_eq!(source.read_band_mask(1, Window::full(4, 1), None).unwrap(), [0, 255, 0, 255]);
+            assert_eq!(source.read_band_mask(1, Window::new(1, 0, 2, 1), None).unwrap(), [255, 0]);
+            assert_eq!(source.read_band_mask(1, Window::full(2, 1), Some(0)).unwrap(), [255, 0]);
+
+            for overview in [OverviewSelection::None, OverviewSelection::Level(0)] {
+                let window = (overview == OverviewSelection::None).then_some((1.0, 0.0, 2.0, 1.0));
+                let options = ResampledReadOptions { size: (4, 1), window, overview, ..Default::default() };
+                let expected = [255, 255, 0, 0];
+                assert_eq!(source.read_resampled_masks(&options).unwrap(), expected);
+                assert_eq!(source.read_resampled_with_masks(&options).unwrap().1, expected);
+            }
+
+            let average = ResampledReadOptions {
+                window: Some((2.0, 0.0, 2.0, 1.0)),
+                size: (1, 1),
+                resampling: Resampling::Average,
+                overview: OverviewSelection::None,
+                ..Default::default()
+            };
+            let (pixels, masks) = source.read_resampled_with_masks(&average).unwrap();
+            crate::pixel::with_data!(&pixels.raster.data, samples => assert_eq!(samples[0].to_f64(), 10.0));
+            assert_eq!(masks, [255]);
+
+            let empty = ResampledReadOptions {
+                window: Some((3.9999, 0.0, 0.0001, 1.0)),
+                size: (2, 1),
+                overview: OverviewSelection::None,
+                ..Default::default()
+            };
+            assert_eq!(source.read_resampled_with_masks(&empty).unwrap().1, [0, 0]);
+        }
+
+        for (nodata, adjacent) in [(u64::MAX - 1, u64::MAX), ((1 << 53) + 1, 1 << 53)] {
+            check::<colortype::Gray64>(&nodata.to_string(), &[nodata, adjacent, nodata, 10]);
+        }
+        for (nodata, adjacent) in [(9_007_199_254_740_993i64, 9_007_199_254_740_992), (-9_007_199_254_740_993, -9_007_199_254_740_992)] {
+            check::<colortype::GrayI64>(&nodata.to_string(), &[nodata, adjacent, nodata, 10]);
+        }
+    }
+
+    /// A native value that is not the one the float nodata was rounded from (a `.ovr` tag under
+    /// a base's inherited nodata) is ignored, in masks and in empty-window fills.
+    #[test]
+    fn native_integer_nodata_applies_only_when_it_refines_the_float_value() {
+        let nodata = (1u64 << 53) as f64;
+        let data = RasterData::U64(vec![(1 << 53) + 1, 1 << 53, 7]);
+        let refines = || Some((1i128 << 53) + 1);
+        let other = || Some(7i128);
+        assert_eq!(nodata_mask(&data, 0, 3, nodata, refines), Some(vec![0, 255, 255]));
+        assert_eq!(nodata_mask(&data, 0, 3, nodata, other), Some(vec![255, 0, 255]));
+        assert_eq!(nodata_mask(&data, 0, 3, nodata, || None), Some(vec![255, 0, 255]));
+
+        let filled = |native: Option<i128>, nodata: Option<f64>| match filled_bands_with_native(DataType::I64, 1, &[nodata], |_| native) {
+            Ok(RasterData::I64(v)) => v,
+            other => panic!("expected Int64 values, got {other:?}"),
+        };
+        assert_eq!(filled(Some(-(1 << 53) - 1), Some(-(2f64.powi(53)))), [-(1 << 53) - 1]);
+        assert_eq!(filled(Some(7), Some(-1.0)), [-1]);
+        assert_eq!(filled(Some(7), None), [0]);
+        let unsigned = filled_bands_with_native(DataType::U64, 1, &[Some(u64::MAX as f64)], |_| Some(u64::MAX as i128 - 1));
+        assert!(matches!(unsigned, Ok(RasterData::U64(v)) if v == [u64::MAX - 1]));
+    }
+
+    /// Per-band PAM nodata overrides and explicit mask precedence also apply to native TIFF nodata.
+    #[test]
+    fn native_integer_nodata_masks_respect_sidecars() {
+        use tiff::encoder::{TiffEncoder, colortype};
+        use tiff::tags::Tag;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("integer.tif");
+        let path = path.to_str().unwrap();
+        let mut encoder = TiffEncoder::new(std::fs::File::create(path).unwrap()).unwrap();
+        let mut image = encoder.new_image::<colortype::Gray64>(4, 1).unwrap();
+        image.encoder().write_tag(Tag::Unknown(42113), "18446744073709551614").unwrap();
+        image.write_data(&[u64::MAX - 1, 10, u64::MAX, 10]).unwrap();
+        std::fs::write(
+            format!("{path}.aux.xml"),
+            "<PAMDataset><PAMRasterBand band=\"1\"><NoDataValue>10</NoDataValue></PAMRasterBand></PAMDataset>",
+        )
+        .unwrap();
+        let window = Window::full(4, 1);
+        let options = ResampledReadOptions { size: (4, 1), ..Default::default() };
+        let mut source = LazyRaster::open(path).unwrap();
+        assert_eq!(source.read_band_mask(1, window, None).unwrap(), [255, 0, 255, 0]);
+        assert_eq!(source.read_resampled_masks(&options).unwrap(), [255, 0, 255, 0]);
+
+        let mut encoder = TiffEncoder::new(std::fs::File::create(format!("{path}.msk")).unwrap()).unwrap();
+        let mut mask = encoder.new_image::<colortype::Gray8>(4, 1).unwrap();
+        mask.encoder()
+            .write_tag(Tag::Unknown(42112), "<GDALMetadata><Item name=\"INTERNAL_MASK_FLAGS_1\">2</Item></GDALMetadata>")
+            .unwrap();
+        mask.write_data(&[255, 255, 0, 255]).unwrap();
+        let mut source = LazyRaster::open(path).unwrap();
+        assert_eq!(source.read_band_mask(1, window, None).unwrap(), [255, 255, 0, 255]);
+        assert_eq!(source.read_resampled_masks(&options).unwrap(), [255, 255, 0, 255]);
     }
 
     fn read_values_u8(data: &RasterData) -> Vec<u8> {

@@ -1693,6 +1693,122 @@ class TerrioArray(XRasterBase):
         add_attrs_proj(new_data_array=cropped, src_data_array=self._obj)
         return cropped
 
+    def _disk_wrapper_and_indexes(self) -> tuple[Any, int | list[int]] | None:
+        """Resolves the lazy wrapper and file band indexes without trusting mutable coords."""
+        from collections.abc import Mapping
+
+        from xarray.core import indexing
+
+        from terrio.xarray._io import TerrioArrayWrapper
+
+        if self._source is None:
+            return None
+        data: Any = self._obj._variable._data
+        chunked_shape: tuple[int, ...] | None = None
+        chunked_dtype: Any = None
+        dask_layers = getattr(getattr(data, "dask", None), "layers", None)
+        dask_name = getattr(data, "name", None)
+        if (
+            isinstance(dask_layers, Mapping)
+            and isinstance(dask_name, str)
+            and dask_name.startswith("open_rasterio-")
+            and len(dask_layers) == 2
+            and dask_name in dask_layers
+            and f"original-{dask_name}" in dask_layers
+        ):
+            orig_layer = dask_layers[f"original-{dask_name}"]
+            if isinstance(orig_layer, Mapping) and len(orig_layer) == 1:
+                chunked_shape = getattr(data, "shape", None)
+                chunked_dtype = getattr(data, "dtype", None)
+                data = next(iter(orig_layer.values()))
+        lazy_key: Any = None
+        while not isinstance(data, TerrioArrayWrapper):
+            if isinstance(data, indexing.LazilyIndexedArray):
+                if lazy_key is not None:
+                    return None
+                lazy_key = data.key
+                data = data.array
+            elif isinstance(
+                data,
+                (
+                    indexing.MemoryCachedArray,
+                    indexing.CopyOnWriteArray,
+                    indexing.ImplicitToExplicitIndexingAdapter,
+                ),
+            ):
+                data = data.array
+            else:
+                return None
+        if data.source is not self._source:
+            return None
+        if chunked_shape is not None and (
+            chunked_shape != data.shape or chunked_dtype != data.dtype
+        ):
+            return None
+        if lazy_key is None:
+            band_key: Any = slice(None)
+            y_key: Any = slice(None)
+            x_key: Any = slice(None)
+        elif (
+            isinstance(lazy_key, (indexing.BasicIndexer, indexing.OuterIndexer))
+            and len(lazy_key.tuple) == 3
+        ):
+            band_key, y_key, x_key = lazy_key.tuple
+        else:
+            return None
+        if not (
+            isinstance(y_key, slice)
+            and y_key.indices(self._source.height) == (0, self._source.height, 1)
+        ):
+            return None
+        if not (
+            isinstance(x_key, slice)
+            and x_key.indices(self._source.width) == (0, self._source.width, 1)
+        ):
+            return None
+        source_bands = data.bands
+        if self._obj.dims == (self.y_dim, self.x_dim):
+            if isinstance(band_key, bool) or not isinstance(band_key, (int, np.integer)):
+                return None
+            pos = int(band_key)
+            if pos < 0:
+                pos += len(source_bands)
+            if not 0 <= pos < len(source_bands):
+                return None
+            band_index = int(source_bands[pos])
+            if not 1 <= band_index <= self._source.count:
+                return None
+            return data, band_index
+        if self._obj.dims == ("band", self.y_dim, self.x_dim):
+            if isinstance(band_key, slice):
+                positions = list(range(*band_key.indices(len(source_bands))))
+            elif isinstance(band_key, (np.ndarray, list, tuple)):
+                arr = np.asarray(band_key)
+                if arr.ndim != 1 or not np.issubdtype(arr.dtype, np.integer):
+                    return None
+                positions = [int(p) for p in arr.tolist()]
+            else:
+                return None
+            band_list: list[int] = []
+            for pos in positions:
+                if pos < 0:
+                    pos += len(source_bands)
+                if not 0 <= pos < len(source_bands):
+                    return None
+                b = int(source_bands[pos])
+                if not 1 <= b <= self._source.count:
+                    return None
+                band_list.append(b)
+            if not band_list or len(band_list) != self._obj.sizes["band"]:
+                return None
+            return data, band_list
+        return None
+
+    def _disk_band_indexes(self) -> int | list[int] | None:
+        """Resolves file band indexes from the lazy wrapper without trusting mutable coords."""
+        spec = self._disk_wrapper_and_indexes()
+        return None if spec is None else spec[1]
+
     def _clip_from_disk(
         self, geometries: list[Any], *, all_touched: bool, drop: bool, invert: bool
     ) -> xarray.DataArray | None:
@@ -1710,14 +1826,70 @@ class TerrioArray(XRasterBase):
         if self._source is None or self._source.overview is not None:
             warnings.warn("File object not available, clipping in-memory.", stacklevel=3)
             return None
-        with rio_open(self._source.name) as rio_dataset:
-            out_image, out_transform = rio_mask.mask(
-                rio_dataset, geometries, all_touched=all_touched, invert=invert, crop=drop
-            )
-        encoded = self.encoded_nodata
-        if encoded is not None and not np.isnan(encoded):
-            out_image = out_image.astype(np.float64)
-            out_image[out_image == encoded] = np.nan
+        if self._source.alpha_band is not None or any(f & 2 for f in self._source.mask_flags):
+            return None
+        if (
+            self._obj.sizes.get(self.y_dim) != self._source.height
+            or self._obj.sizes.get(self.x_dim) != self._source.width
+        ):
+            return None
+        spec = self._disk_wrapper_and_indexes()
+        if spec is None:
+            return None
+        wrapper, indexes = spec
+        enc = self._obj.encoding
+        has_cf_encoding = any(
+            k in enc for k in ("scale_factor", "scales", "add_offset", "offsets", "_Unsigned")
+        )
+        if has_cf_encoding and not wrapper.mask_and_scale:
+            return None
+        if wrapper.mask_and_scale:
+            with rio_open(self._source.name) as rio_dataset:
+                masked_image, out_transform = rio_mask.mask(
+                    rio_dataset,
+                    geometries,
+                    all_touched=all_touched,
+                    invert=invert,
+                    crop=drop,
+                    indexes=indexes,
+                    filled=False,
+                )
+            raw = np.asarray(masked_image.data)
+            mask = np.ma.getmaskarray(masked_image)
+            if wrapper._unsigned_dtype is not None:
+                raw = raw.astype(wrapper._unsigned_dtype)
+            out_image = raw.astype(wrapper.dtype, copy=True)
+            if mask.any():
+                np.copyto(out_image, wrapper.fill_value, where=mask)
+            if isinstance(indexes, int):
+                scale = self._source.scales[indexes - 1]
+                offset = self._source.offsets[indexes - 1]
+                if scale != 1:
+                    np.multiply(out_image, scale, out=out_image)
+                if offset != 0:
+                    np.add(out_image, offset, out=out_image)
+            else:
+                for i, b in enumerate(indexes):
+                    scale = self._source.scales[b - 1]
+                    offset = self._source.offsets[b - 1]
+                    if scale != 1:
+                        np.multiply(out_image[i], scale, out=out_image[i])
+                    if offset != 0:
+                        np.add(out_image[i], offset, out=out_image[i])
+        else:
+            with rio_open(self._source.name) as rio_dataset:
+                out_image, out_transform = rio_mask.mask(
+                    rio_dataset,
+                    geometries,
+                    all_touched=all_touched,
+                    invert=invert,
+                    crop=drop,
+                    indexes=indexes,
+                )
+            encoded = self.encoded_nodata
+            if encoded is not None and not np.isnan(encoded):
+                out_image = out_image.astype(np.float64)
+                out_image[out_image == encoded] = np.nan
         height, width = out_image.shape[-2:]
         cropped = xarray.DataArray(
             name=self._obj.name,
@@ -1731,7 +1903,7 @@ class TerrioArray(XRasterBase):
             dims=self._obj.dims,
             attrs=self._obj.attrs,
         )
-        cropped.encoding = self._obj.encoding
+        cropped.encoding = self._obj.encoding.copy()
         return cropped
 
     # Filling.

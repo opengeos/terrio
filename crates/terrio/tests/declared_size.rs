@@ -778,15 +778,9 @@ fn every_driver_is_refused_by_what_its_rasters_declare() {
     }
 }
 
-/// Only Imagine reads its entire uncompressed file before its declaration is available.
-/// ASCII and fallback binary readers now preflight their headers before reading pixel buffers.
-/// XYZ infers its grid from the coordinate records and checks before allocating the dense grid.
+/// Every native driver now preflights its headers before allocating or reading pixel buffers.
 fn held_first_opens() -> Vec<String> {
-    let drivers: &[RasterDriver] = &[
-        #[cfg(feature = "gdal")]
-        RasterDriver::HFA,
-    ];
-    drivers.iter().flat_map(|d| ["eager", "lazy", "generic", "info"].map(|how| format!("{} {how}", d.name()))).collect()
+    Vec::new()
 }
 
 // ─── Every public entry point ───────────────────────────────────────────────────────────────────
@@ -1468,6 +1462,28 @@ fn sidecar_mask_declaration_refusals_are_not_discarded() {
     mask.raster.data = RasterData::U16(vec![1; 256]);
     let sidecar = directory.path().join("masked.tif.msk");
     terrio::write_raster_dataset(&mask, sidecar.to_str().unwrap(), &options).unwrap();
+    let result = scoped(&[("TERRIO_MAX_DECLARED_BYTES", "256")], || terrio::open_raster_lazy(path.to_str().unwrap()));
+    assert!(matches!(result, Err(terrio::Error::ResourceLimit(_))));
+}
+
+/// An oversized `.ovr` sidecar beside a non-TIFF raster propagates `Error::ResourceLimit` rather
+/// than being silently ignored, matching GeoTIFF `.tif.ovr` and `.msk` sidecars.
+#[test]
+fn sidecar_ovr_declaration_refusals_are_not_discarded() {
+    let _serial = serial();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("base.png");
+    let mut image = header(16, 16, 1);
+    image.raster.data = RasterData::U8(vec![1; 16 * 16]);
+    let png_options = RasterWriteOptions { driver: Some(RasterDriver::PNG), ..Default::default() };
+    terrio::write_raster_dataset(&image, path.to_str().unwrap(), &png_options).unwrap();
+    let mut ovr = header(32, 32, 1);
+    ovr.raster.data = RasterData::U8(vec![2; 32 * 32]);
+    let tiff_options = RasterWriteOptions { driver: Some(RasterDriver::GTiff), ..Default::default() };
+    let sidecar = directory.path().join("base.png.ovr");
+    terrio::write_raster_dataset(&ovr, sidecar.to_str().unwrap(), &tiff_options).unwrap();
+    // Without the limit, the matching `.ovr` attaches cleanly; under the limit, it is refused.
+    assert_eq!(terrio::open_raster_lazy(path.to_str().unwrap()).unwrap().overviews(), vec![(32, 32)]);
     let result = scoped(&[("TERRIO_MAX_DECLARED_BYTES", "256")], || terrio::open_raster_lazy(path.to_str().unwrap()));
     assert!(matches!(result, Err(terrio::Error::ResourceLimit(_))));
 }

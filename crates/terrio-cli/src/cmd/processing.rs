@@ -17,14 +17,17 @@ pub struct VectorInput {
 }
 
 impl VectorInput {
-    pub(crate) fn open(&self) -> Result<Vec<Layer>> {
-        Ok(super::quiet(|| {
+    pub(crate) fn open_dataset(&self) -> Result<terrio::VectorDataset> {
+        super::quiet(|| {
             terrio::memory::open_vector_or_geometries(
                 &self.input,
                 &terrio::VectorOpenOptions { layers: self.layers.clone(), ..Default::default() },
             )
-        })?
-        .into_resolved_layers())
+        })
+    }
+
+    pub(crate) fn open(&self) -> Result<Vec<Layer>> {
+        Ok(self.open_dataset()?.into_resolved_layers())
     }
 }
 
