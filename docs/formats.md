@@ -1445,9 +1445,10 @@ geometry-column options to distinguish it from coordinate-like attributes.
   encodings, and WKB collections with mixed dimensional declarations. A GeoPackage REAL
   attribute that stores NaN is refused, because SQLite and GDAL read it as NULL; SQLite itself
   never stores one, so only other writers produce it. A FlatGeobuf Float64 NaN is kept as stored,
-  while a Float32 NaN is refused because widening it would not preserve its payload. A GeoPackage `GEOMETRYCOLLECTION` column also admits its multipart subtypes. Scans with
-  `GeometryRead::Omit` neither read nor validate stored geometries, so a geometry that a
-  decoding read refuses is reported only when that feature's geometry is decoded.
+  while a Float32 NaN is refused because widening it would not preserve its payload. A GeoPackage
+  `GEOMETRYCOLLECTION` column also admits its multipart subtypes. Scans with `GeometryRead::Omit`
+  still read each record but do not decode its geometry, so a geometry that a decoding read
+  refuses is reported only when that feature's geometry is decoded.
 - **Streaming**: GeoPackage, FlatGeobuf, GeoParquet, Shapefile, GeoJSON, GeoJSONSeq and CSV
   layers are read a chunk of features at a time (GeoPackages a leaf page of the table at a time,
   through the R-tree with `--spat`; GeoParquet a record batch at a time), and FlatGeobuf,

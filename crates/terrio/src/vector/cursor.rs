@@ -75,9 +75,10 @@ impl DecodeBudget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeometryRead {
     /// Read attributes and locators without allocating decoded geometries. The stored geometry
-    /// is not read or validated: a GeoPackage scan skips the geometry column's payload, and a
-    /// FlatGeobuf scan skips the geometry table. A geometry that [`GeometryRead::Decode`]
-    /// refuses is reported only when it is decoded, for example by [`FeatureCursor::reread`].
+    /// is not decoded or checked, but each record is still read in full: a GeoPackage scan reads
+    /// the whole row, and a FlatGeobuf feature is still verified as a FlatBuffer. A geometry that
+    /// [`GeometryRead::Decode`] refuses is reported only when it is decoded, for example by
+    /// [`FeatureCursor::reread`].
     Omit,
     /// Preserve stored coordinates, including ring closing coordinates and Z/M ordinates.
     Decode,
