@@ -116,6 +116,7 @@ pub(crate) fn is_resource_refusal(error: &DecodeError) -> bool {
 }
 
 /// Streams this decoder intentionally leaves to another decoder (lossless, arithmetic, 12-bit).
+#[cfg(test)]
 pub(crate) fn is_unsupported(error: &DecodeError) -> bool {
     matches!(error, DecodeError::Unsupported(_))
 }
@@ -511,30 +512,40 @@ pub(crate) fn decode_file(b: &[u8]) -> Result<Image> {
             return Err(e);
         }
         // Try our streaming progressive / multi-scan decoder before falling back to `jpeg-decoder`.
-        match decode_streaming_bytes(b, Color::Auto) {
+        let streaming = match decode_streaming_bytes(b, Color::Auto) {
             Ok(img) => return Ok(img),
             Err(err) if is_resource_refusal(&err) => return Err(err),
-            Err(_) => {}
-        }
-        let mut d = jpeg_decoder::Decoder::new(std::io::Cursor::new(b));
-        d.read_info().map_err(|e| e.to_string())?;
-        // `jpeg-decoder` allocates infallibly, about four bytes a sample (coefficients, planes,
-        // the image): within this decoder's limit, and only once that much could be reserved.
-        let info = d.info().ok_or("no JPEG header")?;
-        let samples =
-            crate::dataset::fallible::len(&[info.width as usize, info.height as usize, info.pixel_format.pixel_bytes()], "a JPEG image")
-                .map_err(|e| DecodeError::Resource(e.to_string()))?;
-        if samples > 1 << 31 {
-            return Err(DecodeError::Resource(format!("JPEG image too large ({} x {})", info.width, info.height)));
-        }
-        drop(zeroed(&[samples, 4], "a JPEG image")?);
-        // On terrio's thread pool: `jpeg-decoder` decodes large images with rayon (see `par`).
-        let data = crate::par::install(|| d.decode()).map_err(|e| e.to_string())?;
-        let info = d.info().ok_or("no JPEG header")?;
-        let (width, height) = (info.width as usize, info.height as usize);
-        let components = (data.len() / (width * height).max(1)).clamp(1, 4);
-        Ok(Image { width, height, components, data })
+            Err(err) => err,
+        };
+        // When `jpeg-decoder` fails too, report both decoders' errors: the streaming decoder's is
+        // usually the more specific one for corrupt progressive streams.
+        decode_with_jpeg_decoder(b).map_err(|e| match e {
+            DecodeError::InvalidData(m) => DecodeError::InvalidData(format!("{m} (streaming decoder: {streaming})")),
+            other => other,
+        })
     })
+}
+
+/// Decodes `b` with `jpeg-decoder`, for the streams this decoder does not read.
+fn decode_with_jpeg_decoder(b: &[u8]) -> Result<Image> {
+    let mut d = jpeg_decoder::Decoder::new(std::io::Cursor::new(b));
+    d.read_info().map_err(|e| e.to_string())?;
+    // `jpeg-decoder` allocates infallibly, about four bytes a sample (coefficients, planes,
+    // the image): within this decoder's limit, and only once that much could be reserved.
+    let info = d.info().ok_or("no JPEG header")?;
+    let samples =
+        crate::dataset::fallible::len(&[info.width as usize, info.height as usize, info.pixel_format.pixel_bytes()], "a JPEG image")
+            .map_err(|e| DecodeError::Resource(e.to_string()))?;
+    if samples > 1 << 31 {
+        return Err(DecodeError::Resource(format!("JPEG image too large ({} x {})", info.width, info.height)));
+    }
+    drop(zeroed(&[samples, 4], "a JPEG image")?);
+    // On terrio's thread pool: `jpeg-decoder` decodes large images with rayon (see `par`).
+    let data = crate::par::install(|| d.decode()).map_err(|e| e.to_string())?;
+    let info = d.info().ok_or("no JPEG header")?;
+    let (width, height) = (info.width as usize, info.height as usize);
+    let components = (data.len() / (width * height).max(1)).clamp(1, 4);
+    Ok(Image { width, height, components, data })
 }
 
 /// Decodes the entropy-coded segment of a scan starting at `pos`; returns where it ends.
@@ -1655,6 +1666,13 @@ impl JpegHeader {
     /// components), this returns immediately in O(1) without scanning past the entropy body for
     /// trailing markers. Multi-scan streams (progressive and non-interleaved sequential) scan all
     /// markers and enforce [`MAX_SCANS`].
+    ///
+    /// The fast path decodes only that first scan, as libjpeg-turbo 3.2.1 does: a sequential
+    /// stream whose first scan covers every component has no multiple scans (`jdinput.c`
+    /// `initial_setup`), and a later `SOS` stops the decoder with `JERR_EOI_EXPECTED` after the
+    /// image's rows are produced. The eager `decode_frame` processes every `SOS` instead, so a
+    /// malformed sequential stream repeating an all-component scan can decode differently whole
+    /// than by window.
     fn index_scans(&self, handle: &mut SourceHandle<'_>) -> Result<ScanIndex> {
         let first_scan = self.first_scan.as_ref().ok_or("no JPEG scan")?;
         let mut latched: Vec<Option<[u16; 64]>> = vec![None; self.comps.len()];
@@ -2662,6 +2680,12 @@ impl<'a> JpegStreamReader<'a> {
                 let rem = height_in_blocks % c.v;
                 if rem == 0 { c.v } else { rem }
             };
+            // libjpeg-turbo's `decompress_smooth_data` indexes block rows with the current iMCU
+            // row's `block_rows`, not the component's `height_in_blocks`: `image_block_rows =
+            // block_rows * total_iMCU_rows` and `image_block_row = output_iMCU_row * block_rows +
+            // block_row`. In a partial last iMCU row (`height_in_blocks % v != 0`) these are not
+            // true block-row indices, but they choose libjpeg's (and so GDAL's) 5x5 DC neighbours;
+            // keep them as they are. `smoothing_partial_last_mcu_row_matches_libjpeg` pins this.
             let image_block_rows = block_rows * mcuy;
             let last_col = width_in_blocks - 1;
             let bits = &smooth.coef_bits[ci];
@@ -4044,12 +4068,65 @@ mod tests {
         out
     }
 
+    /// Reads a binary PPM (`P6`, 8-bit) into `(width, height, interleaved RGB samples)`.
+    fn read_ppm(bytes: &[u8]) -> (usize, usize, Vec<u8>) {
+        let mut fields = Vec::new();
+        let mut pos = 0;
+        while fields.len() < 4 {
+            while bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            let start = pos;
+            while !bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            fields.push(std::str::from_utf8(&bytes[start..pos]).unwrap().to_string());
+        }
+        assert_eq!(fields[0], "P6");
+        let (w, h) = (fields[1].parse().unwrap(), fields[2].parse().unwrap());
+        (w, h, bytes[pos + 1..].to_vec())
+    }
+
+    /// Progressive 4:2:0 JPEGs whose luma block-row count is not a multiple of its vertical
+    /// sampling factor (17 and 40 rows: 3 and 5 luma block rows in 2-row iMCU rows) have a partial
+    /// last iMCU row. DC-only scans make block smoothing predict every low-frequency coefficient
+    /// from the 5x5 DC neighbourhood, so the edge rows libjpeg-turbo picks there decide the output.
+    /// Full-resolution and 1/2-scaled decodes, eager and lazy, equal libjpeg-turbo 3.2.1's `djpeg`
+    /// exactly; GDAL 3.12.1 (libjpeg-turbo 3.1.2) decodes the same pixels. Fixtures and references:
+    /// `tests/data/progressive_smoothing/README.md`.
+    #[test]
+    fn smoothing_partial_last_mcu_row_matches_libjpeg() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/progressive_smoothing");
+        for name in ["dc_only_420_40x17", "dc_only_420_37x40"] {
+            let jpg = std::fs::read(dir.join(format!("{name}.jpg"))).unwrap();
+            let (w, h, full) = read_ppm(&std::fs::read(dir.join(format!("{name}.ppm"))).unwrap());
+            let (hw, hh, half) = read_ppm(&std::fs::read(dir.join(format!("{name}_half.ppm"))).unwrap());
+            let eager = decode_file(&jpg).unwrap();
+            assert_eq!((eager.width, eager.height, eager.components), (w, h, 3), "{name}");
+            assert!(eager.data == full, "{name}: eager decode differs from libjpeg-turbo");
+
+            let planar = |rgb: &[u8], n: usize| {
+                (0..3).flat_map(|b| rgb.iter().skip(b).step_by(3).take(n).copied().collect::<Vec<_>>()).collect::<Vec<u8>>()
+            };
+            let src = JpegSource::Bytes(Arc::new(jpg));
+            let hdr = JpegHeader::parse(&src, Color::Auto).unwrap();
+            let mut state = LazyJpegState::new(src, hdr);
+            assert!(state.read_window(1, 0, 0, w, h, &[1, 2, 3]).unwrap() == planar(&full, w * h), "{name}: lazy full resolution");
+            assert!(state.read_window(2, 0, 0, hw, hh, &[1, 2, 3]).unwrap() == planar(&half, hw * hh), "{name}: lazy 1/2 scale");
+            // The partial last iMCU row alone, after a backward seek.
+            let last = h - 8;
+            let tail = state.read_window(1, 0, last, w, 8, &[1]).unwrap();
+            let expected: Vec<u8> = full[last * w * 3..].iter().step_by(3).copied().collect();
+            assert!(tail == expected, "{name}: lazy last rows");
+        }
+    }
+
     /// Progressive JPEGs that omit or leave unrefined low-frequency AC coefficients apply
     /// libjpeg-turbo 3.2.1's interblock smoothing (`src/jdcoefct.c` `decompress_smooth_data`),
     /// matching live GDAL 3.13.3 bit-for-bit across full resolution, overviews and random windows,
     /// while full-precision progressive streams keep the direct IDCT path.
     #[test]
-    fn progressive_block_smoothing_matches_gdal_313() {
+    fn progressive_block_smoothing_matches_gdal_reference() {
         let dcs = [-640, -320, 0, 320, 640];
 
         // 1. Omitted AC[1], AC[2..=63]=0 at Al=0 (change_dc = false).

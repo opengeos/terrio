@@ -450,6 +450,10 @@ name = "lazy_png_jpeg_memory"
 path = "tests/lazy_png_jpeg_memory.rs"
 
 [[test]]
+name = "lazy_png_jpeg_cwd"
+path = "tests/lazy_png_jpeg_cwd.rs"
+
+[[test]]
 name = "zarr_input_limits"
 path = "tests/zarr_input_limits.rs"
 

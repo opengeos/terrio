@@ -396,15 +396,15 @@ fn open_raster_lazy_bytes_unchecked(bytes: Vec<u8>, name: &str) -> Result<LazyRa
     if crate::drivers::png::is_png_bytes(&bytes) {
         crate::drivers::check_recognised(RasterDriver::PNG, name)?;
         match crate::drivers::png::open_lazy_png_bytes(bytes)? {
-            Ok(r) => return Ok(r),
-            Err(b) => return open_raster_bytes(b, name).map(LazyRaster::from),
+            crate::drivers::png::LazyOpen::Lazy(r) => return Ok(r),
+            crate::drivers::png::LazyOpen::Eager(b) => return open_raster_bytes(b, name).map(LazyRaster::from),
         }
     }
     if crate::drivers::png::is_jpeg_bytes(&bytes) {
         crate::drivers::check_recognised(RasterDriver::JPEG, name)?;
         match crate::drivers::png::open_lazy_jpeg_bytes(bytes)? {
-            Ok(r) => return Ok(r),
-            Err(b) => return open_raster_bytes(b, name).map(LazyRaster::from),
+            crate::drivers::png::LazyOpen::Lazy(r) => return Ok(r),
+            crate::drivers::png::LazyOpen::Eager(b) => return open_raster_bytes(b, name).map(LazyRaster::from),
         }
     }
     if crate::drivers::hfa::is_hfa_bytes(&bytes) {

@@ -79,13 +79,19 @@ naming the declared and the written type. GDAL 3.13.3 warns too, but writes thos
 
 Non-interlaced PNG and 1- or 3-component 8-bit Huffman baseline, extended sequential or
 progressive JPEG files with integer component sampling ratios are read lazily by rows through
-`LazyRaster::open` (and `open_raster_lazy_bytes`), keeping working memory proportional to the
-image width rather than the full image. Interlaced (Adam7) PNGs and JPEGs outside those
-constraints — including 4-component (CMYK/YCCK) baseline or progressive JPEGs, fractional
-sampling ratios, 12-bit, arithmetic-coded and lossless JPEGs — are read whole. Lazily read JPEG
-files expose libjpeg's DCT-scaled 1/2, 1/4 and 1/8 sizes as overviews for each factor where
-`width / factor >= 128 || height / factor >= 128`, matching GDAL 3.13.3's overview dimensions and
-pixel values.
+`LazyRaster::open` (and `open_raster_lazy_bytes`), so working memory follows the image width and
+the rows a read decodes rather than the full image. PNG decodes one scanline at a time, except
+that a band-subset read of a multi-band PNG keeps the strip's scanlines, for every band, so that
+reading its other bands does not decode it again: at most 16 MiB per open raster, held until the
+stream restarts or the raster is dropped. A taller strip is decoded row by row. Interlaced (Adam7)
+PNGs and JPEGs outside those constraints (4-component CMYK/YCCK baseline or progressive JPEGs,
+fractional sampling ratios, 12-bit, arithmetic-coded and lossless JPEGs, and streams whose headers
+the lazy parser rejects) are read whole. Lazily read JPEG files expose libjpeg's DCT-scaled 1/2,
+1/4 and 1/8 sizes as overviews for each factor where `width / factor >= 128 || height / factor >=
+128`, the overview dimensions GDAL 3.13.3 reports. Their pixel values, at full resolution and
+for each overview, were compared by hand with GDAL 3.13.3 (libjpeg-turbo 3.2.1) and were equal
+on every file checked; the unit tests pin GDAL-derived reference values, but no
+`scripts/conformance.py` suite compares PNG or JPEG reads with GDAL yet.
 
 A raster without a geotransform and without a CRS (`GEOREFERENCED=NO`, which `terrio.rio`,
 `translate`, `convert` and pipelines give a source without a geotransform) is written to PNG,

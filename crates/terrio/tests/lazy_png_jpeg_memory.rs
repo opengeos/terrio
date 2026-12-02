@@ -1,8 +1,9 @@
 //! Bounded-memory tests for lazy row-streaming PNG and baseline/progressive JPEG reads.
 //!
 //! Uses a process-wide counting allocator to verify that reading a small window from a large
-//! non-interlaced PNG, baseline JPEG, or progressive JPEG scales with the rows decoded (O(width))
-//! rather than the full image size.
+//! non-interlaced PNG, baseline JPEG, or progressive JPEG scales with the window and the image
+//! width rather than the full image size, and that a band-subset PNG strip cache stays within its
+//! 16 MiB cap.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Write;
@@ -98,6 +99,23 @@ fn large_png_and_jpeg_window_reads_use_bounded_memory() {
         assert!(win_peak < full_bytes / 16, "PNG 128x128 window at y={y} peaked at {win_peak} bytes (full image is {full_bytes} bytes)");
     }
 
+    // A band-subset strip read of a multi-band PNG keeps the strip's decoded scanlines (every
+    // band) for the next band's read, up to a 16 MiB cap: 1000 rows of 4096 x 3 bytes (12 MB)
+    // are cached, while 2000 rows (24 MB) exceed the cap and stream row by row.
+    const STRIP_CACHE_CAP: usize = 16 * 1024 * 1024;
+    let band1 = WindowOptions { bands: vec![1], overview: None };
+    let (strip, strip_peak) = peak(|| png_lazy.read_window(Window::new(0, 0, cols, 1000), &band1).unwrap());
+    let strip_out = cols * 1000;
+    assert_eq!(strip.raster.data.len(), strip_out);
+    assert!(strip_peak > cols * 3 * 1000, "a 1000-row band-subset strip should be cached ({strip_peak} bytes)");
+    assert!(strip_peak < STRIP_CACHE_CAP + strip_out + (1 << 20), "cached 1000-row strip peaked at {strip_peak} bytes");
+    drop(strip);
+    let (tall, tall_peak) = peak(|| png_lazy.read_window(Window::new(0, 1000, cols, 2000), &band1).unwrap());
+    let tall_out = cols * 2000;
+    assert_eq!(tall.raster.data.len(), tall_out);
+    assert!(tall_peak < tall_out + (2 << 20), "uncached 2000-row band-subset strip peaked at {tall_peak} bytes");
+    drop(tall);
+
     // 2. Write a 4096x4096 baseline JPEG and a 4096x4096 progressive JPEG.
     let mut rgb = vec![0u8; cols * rows * 3];
     for r in 0..rows {
@@ -162,44 +180,4 @@ fn large_png_and_jpeg_window_reads_use_bounded_memory() {
     small_lazy.write(out_tif.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
     let back = terrio::open_raster(out_tif.to_str().unwrap()).unwrap();
     assert_eq!(back.raster.data.to_f64_vec(), small_ds.raster.data.to_f64_vec());
-
-    // Deferred PNG and JPEG reads remain bound to the file resolved at `LazyRaster::open` even
-    // after changing the process working directory (`chdir`) when opened via relative paths.
-    struct CwdGuard(std::path::PathBuf);
-    impl Drop for CwdGuard {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.0);
-        }
-    }
-    let _cwd_guard = CwdGuard(std::env::current_dir().unwrap());
-    let dir_a = dir.path().join("dir_a");
-    let dir_b = dir.path().join("dir_b");
-    std::fs::create_dir(&dir_a).unwrap();
-    std::fs::create_dir(&dir_b).unwrap();
-    for (sub, val) in [(&dir_a, 30u8), (&dir_b, 220u8)] {
-        let mut enc = png::Encoder::new(std::fs::File::create(sub.join("rel.png")).unwrap(), 64, 64);
-        enc.set_color(png::ColorType::Grayscale);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.write_header().unwrap().write_image_data(&vec![val; 64 * 64]).unwrap();
-
-        let jenc = jpeg_encoder::Encoder::new_file(sub.join("rel.jpg"), 95).unwrap();
-        jenc.encode(&vec![val; 300 * 300], 300, 300, jpeg_encoder::ColorType::Luma).unwrap();
-    }
-    std::env::set_current_dir(&dir_a).unwrap();
-    let mut rel_png = LazyRaster::open("rel.png").unwrap();
-    let mut rel_jpg = LazyRaster::open("rel.jpg").unwrap();
-    assert_eq!(rel_png.file_list().unwrap(), vec!["rel.png"]);
-    assert_eq!(rel_jpg.file_list().unwrap(), vec!["rel.jpg"]);
-
-    // Switch working directory to `dir_b` before any pixel read or overview switch.
-    std::env::set_current_dir(&dir_b).unwrap();
-    let p_mid = rel_png.read_window(Window::new(0, 32, 16, 16), &WindowOptions::default()).unwrap();
-    let p_top = rel_png.read_window(Window::new(0, 0, 16, 16), &WindowOptions::default()).unwrap();
-    assert!(p_mid.raster.data.to_f64_vec().iter().all(|&v| v == 30.0));
-    assert!(p_top.raster.data.to_f64_vec().iter().all(|&v| v == 30.0));
-
-    let j_full = rel_jpg.read_window(Window::new(0, 0, 16, 16), &WindowOptions::default()).unwrap();
-    let j_ovr = rel_jpg.read_window(Window::new(0, 0, 16, 16), &WindowOptions { bands: vec![], overview: Some(0) }).unwrap();
-    assert!(j_full.raster.data.to_f64_vec().iter().all(|&v| (v - 30.0).abs() <= 2.0));
-    assert!(j_ovr.raster.data.to_f64_vec().iter().all(|&v| (v - 30.0).abs() <= 2.0));
 }

@@ -888,15 +888,14 @@ impl Reader {
         {
             return false;
         }
-        if let Some(policy) = &self.asset_policy {
-            let Ok(_scope) = policy.enter() else {
-                return false;
-            };
-            if crate::stac::AssetReadPolicy::nested(resolved).is_err() {
-                return false;
-            }
-        }
-        crate::stac::AssetReadPolicy::nested(resolved).is_ok()
+        // A probe needs both policies to allow the path: the one this reader was opened under
+        // (a remote document's provenance, kept after its scope ends) and the one active at this
+        // call (a local VRT queried inside a remote scope). Either refusal denies the probe.
+        let opened_under = self
+            .asset_policy
+            .as_ref()
+            .is_none_or(|policy| policy.enter().is_ok_and(|_scope| crate::stac::AssetReadPolicy::nested(resolved).is_ok()));
+        opened_under && crate::stac::AssetReadPolicy::nested(resolved).is_ok()
     }
 
     fn source(&mut self, name: &str, relative: bool) -> Result<&mut LazyRaster> {

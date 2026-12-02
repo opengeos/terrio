@@ -163,7 +163,10 @@ fn png_meta(info: &png::Info<'_>, path: Option<&Path>) -> PngMeta {
 }
 
 /// Upper bound on raw scanline bytes retained in [`PngStream`] across partial-band strip reads
-/// (e.g. a multi-band VRT reading bands 1, 2, 3 of the same strip in sequence).
+/// (e.g. a multi-band VRT reading bands 1, 2, 3 of the same strip in sequence). The buffer is
+/// kept, at its largest size, until the stream restarts or the raster is dropped, so a lazy PNG
+/// holds `O(width)` bytes plus at most this much. A strip larger than this is not cached and is
+/// decoded row by row (`tests/lazy_png_jpeg_memory.rs` measures both).
 const MAX_STRIP_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Active sequential row-streaming state for a non-interlaced PNG.
@@ -528,9 +531,10 @@ pub(crate) fn open_lazy_png(path: &str) -> Option<Result<crate::LazyRaster>> {
     }
     let cursor = crate::geotiff::FileCursor::new(file);
     match PngWindow::open(ByteSource::File { cursor, path: p }) {
-        Ok(Some((mut reader, mut ds))) => {
+        Ok(Some((reader, mut ds))) => {
+            // `has_color_table` is set in `PngWindow::open`: like GDAL's PNG driver, PAM never
+            // supplies a PNG color table (`common::pam_supports_color_table`).
             super::nodata::apply_pam(path, &mut ds);
-            reader.has_color_table = !ds.color_table.is_empty();
             Some(Ok(crate::LazyRaster::from_source(ds, Box::new(reader))))
         }
         Ok(None) => None,
@@ -538,13 +542,23 @@ pub(crate) fn open_lazy_png(path: &str) -> Option<Result<crate::LazyRaster>> {
     }
 }
 
-/// Opens an in-memory non-interlaced PNG for row-by-row lazy reading. Returns `Ok(Err(bytes))` for
-/// interlaced PNGs (left to the eager reader), giving the original buffer back without copying.
-pub(crate) fn open_lazy_png_bytes(bytes: Vec<u8>) -> Result<std::result::Result<crate::LazyRaster, Vec<u8>>> {
+/// The outcome of an in-memory lazy open: a row-streaming raster, or the caller's buffer handed
+/// back for the eager reader.
+pub(crate) enum LazyOpen {
+    /// The stream is read lazily, by rows.
+    Lazy(crate::LazyRaster),
+    /// The stream is left to the eager reader; this is the original buffer, not a copy.
+    Eager(Vec<u8>),
+}
+
+/// Opens an in-memory non-interlaced PNG for row-by-row lazy reading. Returns
+/// [`LazyOpen::Eager`] for interlaced PNGs (left to the eager reader), giving the original buffer
+/// back without copying.
+pub(crate) fn open_lazy_png_bytes(bytes: Vec<u8>) -> Result<LazyOpen> {
     let shared = Arc::new(bytes);
     match PngWindow::open(ByteSource::Bytes(SharedBytes(Arc::clone(&shared))))? {
-        Some((reader, ds)) => Ok(Ok(crate::LazyRaster::from_source(ds, Box::new(reader)))),
-        None => Ok(Err(Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone()))),
+        Some((reader, ds)) => Ok(LazyOpen::Lazy(crate::LazyRaster::from_source(ds, Box::new(reader)))),
+        None => Ok(LazyOpen::Eager(Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone()))),
     }
 }
 
@@ -586,8 +600,12 @@ impl JpegWindow {
     fn open(source: crate::jpeg::JpegSource, path: Option<&Path>) -> Result<Option<(Self, RasterDataset)>> {
         let header = match crate::jpeg::JpegHeader::parse(&source, crate::jpeg::Color::Auto) {
             Ok(h) => h,
-            Err(e) if crate::jpeg::is_unsupported(&e) => return Ok(None),
-            Err(e) => return Err(jpeg_err(path, e)),
+            // Resource refusals stay errors. Any other header error (an unsupported coding mode,
+            // or a stream this strict prefix parser rejects) is left to the eager reader, whose
+            // `jpeg::decode_file` falls back to `jpeg-decoder`, so files that opened before keep
+            // opening.
+            Err(e) if crate::jpeg::is_resource_refusal(&e) => return Err(jpeg_err(path, e)),
+            Err(_) => return Ok(None),
         };
         let gt = path.and_then(read_world_file);
         let raster = common::raster_header(
@@ -697,13 +715,13 @@ pub(crate) fn open_lazy_jpeg(path: &str) -> Option<Result<crate::LazyRaster>> {
 }
 
 /// Opens an in-memory baseline or progressive JPEG for row-by-row lazy reading and DCT-scaled
-/// overviews. Returns `Ok(Err(bytes))` for unsupported coding modes (left to the eager reader),
-/// giving the original buffer back without copying.
-pub(crate) fn open_lazy_jpeg_bytes(bytes: Vec<u8>) -> Result<std::result::Result<crate::LazyRaster, Vec<u8>>> {
+/// overviews. Returns [`LazyOpen::Eager`] for unsupported coding modes or headers the lazy
+/// parser rejects (left to the eager reader), giving the original buffer back without copying.
+pub(crate) fn open_lazy_jpeg_bytes(bytes: Vec<u8>) -> Result<LazyOpen> {
     let shared = Arc::new(bytes);
     match JpegWindow::open(crate::jpeg::JpegSource::Bytes(Arc::clone(&shared)), None)? {
-        Some((reader, ds)) => Ok(Ok(crate::LazyRaster::from_source(ds, Box::new(reader)))),
-        None => Ok(Err(Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone()))),
+        Some((reader, ds)) => Ok(LazyOpen::Lazy(crate::LazyRaster::from_source(ds, Box::new(reader)))),
+        None => Ok(LazyOpen::Eager(Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone()))),
     }
 }
 
@@ -1038,6 +1056,21 @@ pub(crate) fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Appends a PNG chunk of `kind` and `data`, with its IEEE CRC-32, to `out`.
+    fn chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
+        out.extend((data.len() as u32).to_be_bytes());
+        out.extend(kind);
+        out.extend(data);
+        let mut crc = 0xffff_ffffu32;
+        for &b in kind.iter().chain(data.iter()) {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+        out.extend((!crc).to_be_bytes());
+    }
 
     /// Writes a PNG of 8-bit palette indices: `entries` colours `(i, 255 - i, 3i)`, and the
     /// alphas of a tRNS chunk.
@@ -1484,20 +1517,6 @@ mod tests {
     #[test]
     fn interlaced_png_stays_eager_and_matches_values() {
         use std::io::Write;
-        fn chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
-            out.extend((data.len() as u32).to_be_bytes());
-            out.extend(kind);
-            out.extend(data);
-            // IEEE CRC-32 over kind + data
-            let mut crc = 0xffff_ffffu32;
-            for &b in kind.iter().chain(data.iter()) {
-                crc ^= b as u32;
-                for _ in 0..8 {
-                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
-                }
-            }
-            out.extend((!crc).to_be_bytes());
-        }
         // 4x4 8-bit grayscale grid with pixel (r, c) = r * 10 + c.
         let px = |r: u8, c: u8| r * 10 + c;
         // Adam7 passes for 4x4:
@@ -1657,24 +1676,45 @@ mod tests {
         }
     }
 
+    /// A JPEG whose headers the strict lazy parser rejects with an error other than a resource
+    /// refusal (here a baseline scan declaring successive approximation `Ah = Al = 15`, which
+    /// libjpeg-turbo 3.2.1 only warns about) still opens, local and in memory, through the eager
+    /// reader, with the eager pixels, as it did before lazy JPEG reads.
+    #[test]
+    fn jpeg_rejected_by_lazy_header_parser_opens_eagerly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (24u16, 16u16);
+        let gray: Vec<u8> = (0..cols as usize * rows as usize).map(|i| (i * 7 % 251) as u8).collect();
+        let mut jpg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpg, 90).encode(&gray, cols, rows, jpeg_encoder::ColorType::Luma).unwrap();
+        let sos = jpg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+        let len = u16::from_be_bytes([jpg[sos + 2], jpg[sos + 3]]) as usize;
+        let ah_al = sos + 2 + len - 1;
+        assert_eq!(jpg[ah_al], 0);
+        jpg[ah_al] = 0xff;
+
+        let source = crate::jpeg::JpegSource::Bytes(Arc::new(jpg.clone()));
+        let Err(err) = crate::jpeg::JpegHeader::parse(&source, crate::jpeg::Color::Auto) else {
+            panic!("lazy header parser should reject Ah/Al = 15");
+        };
+        assert!(!crate::jpeg::is_resource_refusal(&err) && !crate::jpeg::is_unsupported(&err), "{err}");
+
+        let path = dir.path().join("ah_al.jpg");
+        std::fs::write(&path, &jpg).unwrap();
+        let eager = read_jpeg(&path).unwrap();
+        let mut lazy = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
+        assert!(!lazy.is_lazy());
+        assert_eq!(lazy.read().unwrap().raster.data.to_f64_vec(), eager.raster.data.to_f64_vec());
+        let mut lazy_mem = crate::memory::open_raster_lazy_bytes(jpg, "ah_al.jpg").unwrap();
+        assert!(!lazy_mem.is_lazy());
+        assert_eq!(lazy_mem.read().unwrap().raster.data.to_f64_vec(), eager.raster.data.to_f64_vec());
+    }
+
     /// When in-memory lazy probes decline (Adam7 PNG or 4-component CMYK JPEG), they return the
     /// caller's original `Vec<u8>` buffer without copying.
     #[test]
     fn in_memory_lazy_fallback_returns_original_buffer_without_copying() {
         use std::io::Write;
-        fn chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
-            out.extend((data.len() as u32).to_be_bytes());
-            out.extend(kind);
-            out.extend(data);
-            let mut crc = 0xffff_ffffu32;
-            for &b in kind.iter().chain(data.iter()) {
-                crc ^= b as u32;
-                for _ in 0..8 {
-                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
-                }
-            }
-            out.extend((!crc).to_be_bytes());
-        }
         let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         z.write_all(&[0, 1]).unwrap();
         let compressed = z.finish().unwrap();
@@ -1684,8 +1724,8 @@ mod tests {
         chunk(b"IEND", &[], &mut adam7);
         let png_ptr = adam7.as_ptr();
         let returned_png = match open_lazy_png_bytes(adam7).unwrap() {
-            Ok(_) => panic!("Adam7 PNG should decline lazy open"),
-            Err(buf) => buf,
+            LazyOpen::Lazy(_) => panic!("Adam7 PNG should decline lazy open"),
+            LazyOpen::Eager(buf) => buf,
         };
         assert_eq!(returned_png.as_ptr(), png_ptr, "Adam7 fallback must return the original Vec without copying");
 
@@ -1694,8 +1734,8 @@ mod tests {
         enc.encode(&[10u8, 20, 30, 40].repeat(64), 8, 8, jpeg_encoder::ColorType::Cmyk).unwrap();
         let jpg_ptr = cmyk_jpg.as_ptr();
         let returned_jpg = match open_lazy_jpeg_bytes(cmyk_jpg).unwrap() {
-            Ok(_) => panic!("4-component CMYK JPEG should decline lazy open"),
-            Err(buf) => buf,
+            LazyOpen::Lazy(_) => panic!("4-component CMYK JPEG should decline lazy open"),
+            LazyOpen::Eager(buf) => buf,
         };
         assert_eq!(returned_jpg.as_ptr(), jpg_ptr, "CMYK JPEG fallback must return the original Vec without copying");
     }
@@ -1893,8 +1933,9 @@ mod tests {
         };
         let band_meta = vec![BandMetadata { categories: categories.clone(), rat: Some(rat.clone()), ..Default::default() }];
 
-        // Grayscale PNG fallback (pixel value 10 outside 3-entry palette) stores ColorTable,
-        // CategoryNames, and RAT in PAM; lazy open must expose all of them.
+        // Grayscale PNG fallback (pixel value 10 outside 3-entry palette) stores CategoryNames and
+        // the RAT in PAM; lazy open exposes them. GDAL's PNG driver reads no PAM ColorTable, so the
+        // band has no color table, lazily or eagerly.
         let p_gray = dir.path().join("pam_gray.png");
         let r_gray =
             common::make_raster(2, 2, 1, RasterData::U8(vec![0, 1, 2, 10]), [100.0, 2.0, 0.0, 200.0, 0.0, -2.0], Default::default(), None)
@@ -1902,13 +1943,14 @@ mod tests {
         write(&r_gray, None, &p_gray, None, true, &band_meta, &palette).unwrap();
         let mut lazy_gray = crate::LazyRaster::open(p_gray.to_str().unwrap()).unwrap();
         assert!(lazy_gray.is_lazy());
-        assert!(lazy_gray.has_color_table_metadata());
+        assert!(!lazy_gray.has_color_table_metadata());
         assert!(lazy_gray.geotransform_present());
-        assert_eq!(lazy_gray.color_table(), palette.as_slice());
+        assert!(lazy_gray.color_table().is_empty());
+        assert!(crate::open_raster(p_gray.to_str().unwrap()).unwrap().color_table.is_empty());
         assert_eq!(lazy_gray.band_categories(1), categories.as_slice());
         assert_eq!(lazy_gray.band_rat(1), Some(&rat));
         let full_gray = lazy_gray.read().unwrap();
-        assert_eq!(full_gray.color_table, palette);
+        assert!(full_gray.color_table.is_empty());
         assert_eq!(full_gray.band_categories(1), categories.as_slice());
         assert_eq!(full_gray.band_rat(1), Some(&rat));
 
@@ -1969,8 +2011,8 @@ mod tests {
         let eager_err = read(&bad_crc_path).unwrap_err();
         assert!(matches!(eager_err, Error::InvalidData(_)));
         let mut lazy_crc = match open_lazy_png_bytes(bad_crc).unwrap() {
-            Ok(r) => r,
-            Err(_) => panic!("non-interlaced PNG should open lazily"),
+            LazyOpen::Lazy(r) => r,
+            LazyOpen::Eager(_) => panic!("non-interlaced PNG should open lazily"),
         };
         let lazy_err = lazy_crc.read_window(crate::Window::new(0, 0, 8, 4), &crate::WindowOptions::default()).unwrap_err();
         assert!(matches!(lazy_err, Error::InvalidData(_)), "expected InvalidData for corrupt IDAT CRC, got {lazy_err:?}");
@@ -1981,8 +2023,8 @@ mod tests {
         std::fs::write(&trunc_path, &truncated).unwrap();
         assert!(read(&trunc_path).is_err());
         let mut lazy_trunc = match open_lazy_png_bytes(truncated).unwrap() {
-            Ok(r) => r,
-            Err(_) => panic!("non-interlaced PNG should open lazily"),
+            LazyOpen::Lazy(r) => r,
+            LazyOpen::Eager(_) => panic!("non-interlaced PNG should open lazily"),
         };
         let trunc_err = lazy_trunc.read_window(crate::Window::new(0, 0, 8, 4), &crate::WindowOptions::default()).unwrap_err();
         assert!(matches!(trunc_err, Error::InvalidData(_)), "expected InvalidData for truncated IDAT, got {trunc_err:?}");
@@ -1990,8 +2032,8 @@ mod tests {
         // 3. Partial-width horizontal reads across the final row still keep the decoder alive
         //    for the left tile and finish/validate once the right edge completes.
         let mut lazy_ok = match open_lazy_png_bytes(valid).unwrap() {
-            Ok(r) => r,
-            Err(_) => panic!("valid non-interlaced PNG should open lazily"),
+            LazyOpen::Lazy(r) => r,
+            LazyOpen::Eager(_) => panic!("valid non-interlaced PNG should open lazily"),
         };
         let left = lazy_ok.read_window(crate::Window::new(0, 3, 4, 1), &crate::WindowOptions::default()).unwrap();
         let right = lazy_ok.read_window(crate::Window::new(4, 3, 4, 1), &crate::WindowOptions::default()).unwrap();
