@@ -18,7 +18,7 @@ pub(crate) mod integrity;
 mod metadata;
 mod relations;
 mod rtree;
-mod schema;
+pub(crate) mod schema;
 mod schema_extension;
 mod sqlite_expr;
 mod tiles;

@@ -2,7 +2,9 @@
 //! feature tables of GeoPackages larger than memory are read a leaf page at a time.
 
 use crate::drivers::sqlite::{self, PageSet, SchemaEntry, Table, Value, bad, cell_pointer, varint};
+use crate::drivers::sqlite_repack::RecordMode;
 use crate::drivers::vector::gpkg_read::Tables;
+use crate::vector::cursor::DecodeBudget;
 use crate::{Error, Result};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Mutex;
@@ -60,7 +62,13 @@ impl FileDb {
         }
         let file = std::fs::File::open(path)?;
         let len = file.metadata()?.len();
-        Self::read(Pages::File(file), len)
+        Self::read(Pages::File(file), len, None)
+    }
+
+    /// Opens an unchanged local file supplied by the feature cursor, with a schema budget.
+    pub(crate) fn open_bounded(file: std::fs::File, metadata_bytes: &mut usize) -> Result<Self> {
+        let len = file.metadata()?.len();
+        Self::read(Pages::File(file), len, Some(metadata_bytes))
     }
 
     /// Opens a remote database file, reading its header and schema by range requests through
@@ -69,11 +77,11 @@ impl FileDb {
     #[cfg(remote)]
     pub(crate) fn open_remote(reader: crate::http::RangeReader, options: &crate::http::HttpOptions) -> Result<Self> {
         let len = reader.len();
-        Self::read(Pages::Http { reader, cache_size: options.cache_size, block_size: options.block_size.max(1) }, len)
+        Self::read(Pages::Http { reader, cache_size: options.cache_size, block_size: options.block_size.max(1) }, len, None)
     }
 
     /// Reads a database's header and schema from its pages; `len` is the file's length.
-    fn read(mut file: Pages, len: u64) -> Result<Self> {
+    fn read(mut file: Pages, len: u64, metadata_bytes: Option<&mut usize>) -> Result<Self> {
         let mut h = [0u8; 100];
         file.read_exact_at(0, &mut h).map_err(|_| bad("not an SQLite database"))?;
         if !h.starts_with(b"SQLite format 3\0") {
@@ -97,13 +105,24 @@ impl FileDb {
             #[cfg(test)]
             reads: Mutex::default(),
         };
+        fn entry(r: &[Value]) -> SchemaEntry {
+            let text = |i: usize| r.get(i).and_then(Value::as_str).unwrap_or_default().to_string();
+            (text(0), text(1), text(2), r.get(3).and_then(Value::as_i64).unwrap_or(0) as u32, text(4))
+        }
         let mut entries = Vec::new();
-        let mut cursor = db.cursor(1);
-        while let Some(rows) = cursor.next_leaf(&db)? {
-            for (_, payload) in rows {
-                let r = db.decode_record(&payload)?;
-                let text = |i: usize| r.get(i).and_then(Value::as_str).unwrap_or_default().to_string();
-                entries.push((text(0), text(1), text(2), r.get(3).and_then(Value::as_i64).unwrap_or(0) as u32, text(4)));
+        if let Some(bytes) = metadata_bytes {
+            let mut cursor = db.record_cursor(1);
+            while let Some((_, size)) = cursor.peek(&db)? {
+                spend_metadata(bytes, size)?;
+                entries.push(entry(&db.decode_projected(&cursor.read(&db)?, RecordMode::Strict, 5, None, None)?));
+                cursor.advance();
+            }
+        } else {
+            let mut cursor = db.cursor(1);
+            while let Some(rows) = cursor.next_leaf(&db)? {
+                for (_, payload) in rows {
+                    entries.push(entry(&db.decode_record(&payload)?));
+                }
             }
         }
         db.schema = entries;
@@ -315,9 +334,9 @@ impl FileDb {
     }
 
     /// A cell's payload, following overflow pages.
-    fn payload(&self, page_num: u32, page: &[u8], start: usize, size: usize) -> Result<Vec<u8>> {
+    fn payload(&self, page_num: u32, page: &[u8], start: usize, size: usize, bounded: bool) -> Result<Vec<u8>> {
         let mut seen = std::collections::HashSet::new();
-        self.payload_checked(page, start, size, |p| {
+        self.payload_checked(page, start, size, bounded, |p| {
             if p == page_num || !seen.insert(p) {
                 return Err(bad("overflow page reached twice"));
             }
@@ -332,6 +351,7 @@ impl FileDb {
         page: &[u8],
         start: usize,
         size: usize,
+        bounded: bool,
         mut visit_overflow: impl FnMut(u32) -> Result<()>,
     ) -> Result<Vec<u8>> {
         let u = self.usable;
@@ -344,9 +364,16 @@ impl FileDb {
             return Err(bad("payload"));
         }
         let local = sqlite::local_payload_size(u, size, x);
-        let mut out = page.get(start..start + local).ok_or_else(|| bad("payload"))?.to_vec();
+        let prefix = page.get(start..start + local).ok_or_else(|| bad("payload"))?;
         let mut next =
             u32::from_be_bytes(page.get(start + local..start + local + 4).and_then(|b| b.try_into().ok()).ok_or_else(|| bad("overflow"))?);
+        let mut out = if bounded {
+            let mut out = Vec::with_capacity(size);
+            out.extend_from_slice(prefix);
+            out
+        } else {
+            prefix.to_vec()
+        };
         // Over the network, the pages of a chain no prefetch fetched (one longer than a
         // prefetch's budget) are asked for as runs: from its first page, the rest of it (at most
         // a budget); past a jump, a page, then runs twice as long while it goes on in order.
@@ -377,7 +404,61 @@ impl FileDb {
 
     /// A cursor over the rows of the table b-tree rooted at `root`, in rowid order.
     pub(crate) fn cursor(&self, root: u32) -> Cursor {
-        Cursor { stack: vec![Level { pages: vec![root], next: 0, fetched: 0, children_fetched: 0 }], visited: PageSet::new(self.pages) }
+        Cursor {
+            stack: vec![Level { pages: vec![root], next: 0, fetched: 0, children_fetched: 0 }],
+            visited: Some(PageSet::new(self.pages)),
+            pages_left: self.pages,
+        }
+    }
+
+    /// A bounded read-only record scan. The stack holds only the path to the current leaf.
+    pub(crate) fn record_cursor(&self, root: u32) -> RecordCursor {
+        RecordCursor {
+            tree: Cursor {
+                stack: vec![Level { pages: vec![root], next: 0, fetched: 0, children_fetched: 0 }],
+                visited: None,
+                pages_left: self.pages,
+            },
+            leaf: None,
+            index: 0,
+            previous: None,
+        }
+    }
+
+    /// Reads one metadata table with a shared raw record budget.
+    pub(crate) fn table_bounded(&self, name: &str, bytes: &mut usize) -> Result<Option<Table>> {
+        if !self.schema.iter().any(|(kind, table, ..)| kind == "table" && table.eq_ignore_ascii_case(name)) {
+            return Ok(None);
+        }
+        let (root, sql) = self.table_root(name)?;
+        let schema = crate::gpkg_validation::schema::Schema::parse(&sql)?;
+        let columns: Vec<_> = schema.columns.into_iter().map(|c| c.name).collect();
+        let mut cursor = self.record_cursor(root);
+        let mut rows = Vec::new();
+        while let Some((rowid, size)) = cursor.peek(self)? {
+            spend_metadata(bytes, size)?;
+            let mut values = self.decode_projected(&cursor.read(self)?, RecordMode::Strict, columns.len(), None, None)?;
+            if let Some(i) = schema.rowid_alias {
+                values.resize(columns.len(), Value::Null);
+                values[i] = Value::Int(rowid);
+            }
+            rows.push(values);
+            cursor.advance();
+        }
+        Ok(Some(Table { columns, rows }))
+    }
+
+    /// Decodes at most `columns` fields as `mode` says, with an optional field omitted before
+    /// allocating its value.
+    pub(crate) fn decode_projected(
+        &self,
+        payload: &[u8],
+        mode: RecordMode,
+        columns: usize,
+        omit: Option<usize>,
+        budget: Option<&mut DecodeBudget>,
+    ) -> Result<Vec<Value>> {
+        crate::drivers::sqlite_repack::decode_record_projected(payload, self.encoding, mode, columns, omit, budget)
     }
 
     /// Decodes a record for reading, as [`crate::drivers::sqlite::Db::decode_record`] does.
@@ -413,7 +494,9 @@ pub(crate) struct Cursor {
     /// The pages visited: a b-tree reaches each page once, so a page reached twice is corrupt
     /// (a cycle, or interior pages sharing children, which would otherwise visit exponentially
     /// many leaves).
-    visited: PageSet,
+    visited: Option<PageSet>,
+    /// A bounded traversal caps page visits without keeping a dataset-sized visited set.
+    pages_left: u64,
 }
 
 /// The pages of a level of a [`Cursor`]: `pages[next..]` are still to visit. A remote file's
@@ -429,6 +512,19 @@ struct Level {
 impl Cursor {
     /// The rows `(rowid, payload)` of the next leaf page; `None` past the last.
     pub(crate) fn next_leaf(&mut self, db: &FileDb) -> Result<Option<Rows>> {
+        let Some(LeafPage { page, cells, .. }) = self.next_leaf_page(db)? else { return Ok(None) };
+        let mut out = Vec::with_capacity(cells.len());
+        for cell in cells {
+            let payload = db.payload_checked(&page, cell.payload_start, cell.payload_size, false, |p| match self.visited.as_mut() {
+                Some(visited) => visited.insert(p),
+                None => Err(bad("missing page tracking")),
+            })?;
+            out.push((cell.rowid, payload));
+        }
+        Ok(Some(out))
+    }
+
+    fn next_leaf_page(&mut self, db: &FileDb) -> Result<Option<LeafPage>> {
         loop {
             let depth = self.stack.len();
             let Some(level) = self.stack.last_mut() else { break };
@@ -446,7 +542,12 @@ impl Cursor {
             if depth > 64 {
                 return Err(bad("b-tree too deep"));
             }
-            self.visited.insert(n)?;
+            if let Some(visited) = &mut self.visited {
+                visited.insert(n)?;
+            } else {
+                self.pages_left =
+                    self.pages_left.checked_sub(1).ok_or_else(|| bad("b-tree visits more pages than the database contains"))?;
+            }
             let page = db.page(n)?;
             let h = if n == 1 { 100 } else { 0 };
             match page[h] {
@@ -486,18 +587,62 @@ impl Cursor {
                 }
                 0x0d => {
                     let cells = sqlite::table_leaf_cells(&page, n, db.usable)?;
-                    let mut out = Vec::with_capacity(cells.len());
-                    for cell in cells {
-                        let payload = db.payload_checked(&page, cell.payload_start, cell.payload_size, |p| self.visited.insert(p))?;
-                        out.push((cell.rowid, payload));
-                    }
-                    return Ok(Some(out));
+                    return Ok(Some(LeafPage { number: n, page, cells }));
                 }
                 _ => return Err(bad("unsupported page type")),
             }
         }
         Ok(None)
     }
+}
+
+struct LeafPage {
+    number: u32,
+    page: Vec<u8>,
+    cells: Vec<sqlite::TableLeafCell>,
+}
+
+/// A cursor that inspects one leaf's rowid and payload lengths before reading overflow pages.
+pub(crate) struct RecordCursor {
+    tree: Cursor,
+    leaf: Option<LeafPage>,
+    index: usize,
+    previous: Option<i64>,
+}
+
+impl RecordCursor {
+    pub(crate) fn peek(&mut self, db: &FileDb) -> Result<Option<(i64, usize)>> {
+        loop {
+            if let Some(cell) = self.leaf.as_ref().and_then(|leaf| leaf.cells.get(self.index)) {
+                if self.previous.is_some_and(|previous| cell.rowid <= previous) {
+                    return Err(bad("table rowids are not strictly increasing"));
+                }
+                return Ok(Some((cell.rowid, cell.payload_size)));
+            }
+            self.leaf = self.tree.next_leaf_page(db)?;
+            self.index = 0;
+            if self.leaf.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+
+    pub(crate) fn read(&self, db: &FileDb) -> Result<Vec<u8>> {
+        let leaf = self.leaf.as_ref().ok_or_else(|| bad("no current leaf page"))?;
+        let cell = leaf.cells.get(self.index).ok_or_else(|| bad("no current row"))?;
+        db.payload(leaf.number, &leaf.page, cell.payload_start, cell.payload_size, true)
+    }
+
+    pub(crate) fn advance(&mut self) {
+        self.previous = self.leaf.as_ref().and_then(|leaf| leaf.cells.get(self.index)).map(|cell| cell.rowid);
+        self.index += 1;
+    }
+}
+
+fn spend_metadata(remaining: &mut usize, size: usize) -> Result<()> {
+    *remaining =
+        remaining.checked_sub(size).ok_or_else(|| Error::ResourceLimit("SQLite metadata exceeds the feature cursor limit".into()))?;
+    Ok(())
 }
 
 impl Tables for FileDb {
@@ -533,6 +678,14 @@ impl Tables for FileDb {
     }
 
     fn lookup(&self, root: u32, rowid: i64) -> Result<Option<Vec<u8>>> {
+        self.lookup_bounded(root, rowid, None).map(|record| record.map(|(_, payload)| payload))
+    }
+}
+
+impl FileDb {
+    /// Looks up an encoded record. A payload `limit`, when given, is checked before overflow
+    /// allocation, and the payload buffer is then allocated once at its full size.
+    pub(crate) fn lookup_bounded(&self, root: u32, rowid: i64, limit: Option<usize>) -> Result<Option<(usize, Vec<u8>)>> {
         let mut path = self.lookup_path.lock().map_err(|_| bad("page path lock"))?;
         let mut n = root;
         for depth in 0..64 {
@@ -546,7 +699,13 @@ impl Tables for FileDb {
                 0x05 => n = child(page, h, rowid)?,
                 0x0d => {
                     return match sqlite::table_leaf_find(page, n, self.usable, rowid)? {
-                        Some(cell) => self.payload(n, page, cell.payload_start, cell.payload_size).map(Some),
+                        Some(cell) => {
+                            if let Some(limit) = limit {
+                                crate::vector::cursor::check_size(cell.payload_size, limit, "stored GeoPackage feature record")?;
+                            }
+                            self.payload(n, page, cell.payload_start, cell.payload_size, limit.is_some())
+                                .map(|payload| Some((cell.payload_size, payload)))
+                        }
                         None => Ok(None),
                     };
                 }
@@ -842,11 +1001,11 @@ mod tests {
         bytes[100] = 0x0d; // empty schema leaf on page 1
         std::fs::write(&path, bytes).unwrap();
         let file = std::fs::File::open(&path).unwrap();
-        let db = FileDb::read(Pages::File(file), (u64::from(u32::MAX) + 100) * 512).unwrap();
+        let db = FileDb::read(Pages::File(file), (u64::from(u32::MAX) + 100) * 512, None).unwrap();
         assert_eq!(db.pages, u64::from(u32::MAX));
 
         let file = std::fs::File::open(&path).unwrap();
-        let db = FileDb::read(Pages::File(file), u64::MAX).unwrap();
+        let db = FileDb::read(Pages::File(file), u64::MAX, None).unwrap();
         assert_eq!(db.pages, u64::from(u32::MAX));
     }
 }

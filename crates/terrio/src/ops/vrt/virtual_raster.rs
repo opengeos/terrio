@@ -445,19 +445,17 @@ impl VirtualRaster {
         )?;
         header.driver = crate::formats::RasterDriver::VRT;
         header.band_nodata = self.layout.bands.iter().map(|b| b.nodata).collect();
-        header.band_metadata = self
-            .layout
-            .bands
-            .iter()
-            .map(|b| crate::BandMetadata {
-                color_interp: Some(b.color_interp.clone().unwrap_or_else(|| "Undefined".into())),
-                ..Default::default()
-            })
-            .collect();
-        if let Some(metadata) = self.root.child("Metadata") {
-            header.raster.metadata =
-                metadata.children.iter().filter_map(|e| e.attr("key").map(|k| (k.to_string(), e.text.clone()))).collect();
+        // The band's own elements, not its sources': GDAL reports what the VRT declares.
+        let band_elements = self.root.children.iter().filter(|e| e.name == "VRTRasterBand");
+        header.band_metadata = Vec::with_capacity(self.layout.bands.len());
+        for (index, (band, element)) in self.layout.bands.iter().zip(band_elements).enumerate() {
+            let mut declared = declared_band_metadata(element, index, &mut header.metadata_domains);
+            // GDAL's name for it, matched without case; `Undefined` when absent, empty or unknown.
+            declared.color_interp =
+                Some(band.color_interp.as_deref().map_or("Undefined", crate::geotiff::color_interpretation).to_string());
+            header.band_metadata.push(declared);
         }
+        declared_dataset_metadata(&self.root, &mut header);
         let mask = if let Some(band) = self.root.child("MaskBand").and_then(|e| e.child("VRTRasterBand")) {
             let mut root = self.root.clone();
             root.attrs.retain(|(k, _)| k != "subClass");
@@ -481,6 +479,89 @@ impl VirtualRaster {
                 sources,
             }),
         ))
+    }
+}
+
+/// An element's text as CPL MiniXML gives it to GDAL (GDAL 3.13.2): without leading whitespace.
+fn xml_text(element: &xml::Element) -> &str {
+    element.text.trim_start_matches([' ', '\t', '\r', '\n'])
+}
+
+/// The `<Metadata>` domains of a VRT dataset or band element, the default one named `""`, in
+/// the order of their first element, as GDAL's `GDALMultiDomainMetadata::XMLInit` reads them
+/// (GDAL 3.13.2): the elements of a domain merge, an item replacing an earlier one of the same
+/// key (compared without case) in place; `MDI`s without a key are skipped. Domains given as an
+/// XML or JSON document (`format="xml"`, `format="json"`) hold no items and are left out, as are
+/// domains left empty. Domains and keys are found through maps of their lower-case names, so a
+/// VRT declaring many items opens in time linear in their number.
+fn vrt_metadata(element: &xml::Element) -> Vec<(String, Vec<(String, String)>)> {
+    let mut domains: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    // Domain index by lower-case name, and each domain's item index by lower-case key.
+    let mut domain_index: HashMap<String, usize> = HashMap::new();
+    let mut key_index: Vec<HashMap<String, usize>> = Vec::new();
+    for metadata in element.children.iter().filter(|e| e.name == "Metadata") {
+        if metadata.attr("format").is_some_and(|f| f.eq_ignore_ascii_case("xml") || f.eq_ignore_ascii_case("json")) {
+            continue;
+        }
+        let domain = metadata.attr("domain").unwrap_or("");
+        let index = *domain_index.entry(domain.to_ascii_lowercase()).or_insert_with(|| {
+            domains.push((domain.to_string(), Vec::new()));
+            key_index.push(HashMap::new());
+            domains.len() - 1
+        });
+        let (items, keys) = (&mut domains[index].1, &mut key_index[index]);
+        for mdi in metadata.children.iter().filter(|e| e.name == "MDI") {
+            let Some(key) = mdi.attr("key") else { continue };
+            let item = (key.to_string(), xml_text(mdi).to_string());
+            match keys.get(&key.to_ascii_lowercase()) {
+                Some(&at) => items[at] = item,
+                None => {
+                    keys.insert(key.to_ascii_lowercase(), items.len());
+                    items.push(item);
+                }
+            }
+        }
+    }
+    domains.retain(|(_, items)| !items.is_empty());
+    domains
+}
+
+/// The description, scale, offset, unit and default-domain metadata a `VRTRasterBand` element
+/// declares, as GDAL's `VRTRasterBand::XMLInit` reads them (GDAL 3.13.2); its named metadata
+/// domains are added to `domains` as band `index` (from 0). Scale and offset are read as C's
+/// `atof` reads them (`abc` is 0); empty elements, like absent ones, declare nothing.
+pub(crate) fn declared_band_metadata(
+    element: &xml::Element,
+    index: usize,
+    domains: &mut Vec<crate::dataset::MetadataDomain>,
+) -> crate::BandMetadata {
+    let text = |name: &str| element.child(name).map(xml_text).filter(|t| !t.is_empty());
+    let mut band = crate::BandMetadata {
+        description: text("Description").map(str::to_string),
+        scale: text("Scale").map(crate::ops::dem::atof),
+        offset: text("Offset").map(crate::ops::dem::atof),
+        unit: text("UnitType").map(str::to_string),
+        ..Default::default()
+    };
+    for (domain, items) in vrt_metadata(element) {
+        if domain.is_empty() {
+            band.items = items;
+        } else {
+            domains.push((Some(index), domain, items));
+        }
+    }
+    band
+}
+
+/// Sets `header`'s dataset metadata items and named domains from the `<Metadata>` of a VRT's
+/// root element (see [`vrt_metadata`]).
+pub(crate) fn declared_dataset_metadata(root: &xml::Element, header: &mut crate::RasterDataset) {
+    for (domain, items) in vrt_metadata(root) {
+        if domain.is_empty() {
+            header.raster.metadata = items;
+        } else {
+            header.metadata_domains.push((None, domain, items));
+        }
     }
 }
 
@@ -1354,6 +1435,10 @@ impl WindowSource for Reader {
     }
     fn has_mask(&self) -> bool {
         self.description.root.child("MaskBand").is_some()
+    }
+    /// The VRT's own `<Metadata>` items describe the whole image, as GDAL reports them.
+    fn whole_read_keeps_metadata(&self) -> bool {
+        true
     }
     /// A window reads the parts of the sources that overlap it, the values a whole read gives
     /// them, when each source reads by window itself and is copied or picked by nearest

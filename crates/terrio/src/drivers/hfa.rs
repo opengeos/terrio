@@ -2155,13 +2155,19 @@ fn open_source(
             items.push(("LAYER_TYPE".to_string(), lt.to_string()));
         }
         let color_interp = if !palette.is_empty() { Some("Palette".to_string()) } else { None };
-        if layer_idx == 0 && !palette.is_empty() {
-            color_table = palette;
-        }
+        let band_color_table = if layer_idx == 0 {
+            if !palette.is_empty() {
+                color_table = palette;
+            }
+            Vec::new()
+        } else {
+            palette
+        };
         band_metadata.push(BandMetadata {
             description: (!layer_node.name.is_empty()).then(|| layer_node.name.clone()),
             color_interp,
             items,
+            color_table: band_color_table,
             rat,
             ..Default::default()
         });
@@ -2437,8 +2443,15 @@ mod tests {
     #[test]
     fn a_raster_larger_than_memory_is_refused() {
         // 4294967295 x 4294967295 pixels in a 2 KB file: refused before allocating pixel memory.
+        // Its bytes fit a 64-bit address space, so only the usable memory refuses them as a
+        // resource; where `usable_memory` reads nothing (no `/proc`: macOS, Windows), the short
+        // block index refuses the file instead.
         let e = read_temp_file(&imagine(u32::MAX, u32::MAX, 1, 1, 1, &packed_block(0, &[7]))).unwrap_err();
-        assert!(e.is_resource_refusal(), "{e:?}");
+        if crate::usable_memory().is_some() || cfg!(target_pointer_width = "32") {
+            assert!(e.is_resource_refusal(), "{e:?}");
+        } else {
+            assert!(e.to_string().contains("block entries"), "{e}");
+        }
         // Same raster as UInt16 overflows even the 64-bit byte address space.
         let mut u16_huge = imagine(u32::MAX, u32::MAX, 1, 1, 1, &packed_block(0, &[7]));
         u16_huge[910..912].copy_from_slice(&5u16.to_le_bytes());

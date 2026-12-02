@@ -283,6 +283,25 @@ fn attribute_types<'a>(attrs: &[NcAttribute], named: &dyn Fn() -> &'a NamedTypes
     }
     types
 }
+/// Resolves actual HDF5 dimension-scale references using the existing reader's heap resolver.
+/// NetCDF updates require one target per axis; general HDF5 reads may select the first scale.
+pub(super) fn dimension_references(hdf: &hdf5_reader::Hdf5File, path: &str) -> Result<Vec<Vec<u64>>> {
+    let dataset = hdf.dataset(path).map_err(error)?;
+    let attr = dataset.attribute("DIMENSION_LIST").map_err(error)?;
+    let width = dataset.vlen_reference_size();
+    let offset_size = hdf.superblock().offset_size;
+    if attr.shape != [dataset.ndim() as u64] || attr.raw_data.len() != width * dataset.ndim() {
+        return Err(bad("invalid DIMENSION_LIST shape"));
+    }
+    attr.raw_data
+        .chunks_exact(width)
+        .map(|reference| {
+            let bytes = dataset.resolve_vlen_reference_bytes(reference, offset_size as usize).map_err(error)?;
+            hdf5_reader::reference::read_object_references(&bytes, offset_size).map_err(error)
+        })
+        .collect()
+}
+
 fn group(g: &NcGroup, p: &str, file: &Arc<NcFile>, hdf: Option<&hdf5_reader::Hdf5File>, inherited: &[Dimension]) -> Result<Group> {
     let mut out = Group::new(p);
     out.attributes = attributes(&g.attributes);
@@ -309,10 +328,17 @@ fn group(g: &NcGroup, p: &str, file: &Arc<NcFile>, hdf: Option<&hdf5_reader::Hdf
             unlimited: d.is_unlimited,
             indexing_variable: g.variables.iter().any(|v| v.name == d.name && v.is_coordinate_variable()).then_some(full),
         };
-        visible.retain(|i| i.name != d.name);
+        visible.retain(|i| i.path != dimension.path);
         visible.push(dimension.clone());
         out.dimensions.push(dimension);
     }
+    let scale_dimensions: std::collections::BTreeMap<_, _> = visible
+        .iter()
+        .filter_map(|dimension| {
+            let scale = dimension.indexing_variable.as_ref().unwrap_or(&dimension.path);
+            hdf.and_then(|h| h.dataset(scale).ok()).map(|dataset| (dataset.address(), dimension.clone()))
+        })
+        .collect();
     for v in &g.variables {
         let full = path(p, &v.name);
         let Some(data_type) =
@@ -326,9 +352,12 @@ fn group(g: &NcGroup, p: &str, file: &Arc<NcFile>, hdf: Option<&hdf5_reader::Hdf
             continue;
         };
         let mut dimensions = Vec::new();
+        let references = hdf.and_then(|h| dimension_references(h, &full).ok());
         for (i, d) in v.dimensions.iter().enumerate() {
             let size = usize::try_from(d.size).map_err(error)?;
-            let dimension = match visible.iter().rev().find(|n| n.name == d.name && n.size == size) {
+            let physical =
+                references.as_ref().and_then(|r| r.get(i)).and_then(|r| r.first()).and_then(|target| scale_dimensions.get(target));
+            let dimension = match physical.or_else(|| visible.iter().rev().find(|n| n.name == d.name && n.size == size)) {
                 Some(d) => d.clone(),
                 None => {
                     let name = format!("{}_dim{i}", v.name);
@@ -689,6 +718,7 @@ mod tests {
     struct CountingStorage {
         inner: BytesStorage,
         bytes: Arc<AtomicU64>,
+        maximum: Arc<AtomicU64>,
     }
     impl Storage for CountingStorage {
         fn len(&self) -> u64 {
@@ -696,8 +726,57 @@ mod tests {
         }
         fn read_range(&self, offset: u64, length: usize) -> hdf5_reader::error::Result<StorageBuffer> {
             self.bytes.fetch_add(length as u64, Ordering::Relaxed);
+            self.maximum.fetch_max(length as u64, Ordering::Relaxed);
             self.inner.read_range(offset, length)
         }
+    }
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn native_snapshot_reads_counted_source_chunks_without_repeated_full_reads() {
+        let dimension =
+            Dimension { name: "sample".into(), path: "/sample".into(), size: 2097152, unlimited: false, indexing_variable: None };
+        let mut root = Group::new("/");
+        root.dimensions.push(dimension.clone());
+        root.arrays.push(
+            Array::from_bytes(
+                ArrayInfo {
+                    name: "values".into(),
+                    path: "/values".into(),
+                    data_type: DataType::I64,
+                    dimensions: vec![dimension],
+                    chunks: Some(vec![4096]),
+                    attributes: serde_json::json!({}),
+                    coordinates: vec![],
+                },
+                (0..2097152i64).flat_map(i64::to_le_bytes).collect(),
+            )
+            .unwrap(),
+        );
+        let encoded = Dataset { driver: "Memory".into(), root }.to_netcdf_bytes().unwrap();
+        let size = encoded.len() as u64;
+        let transferred = Arc::new(AtomicU64::new(0));
+        let maximum = Arc::new(AtomicU64::new(0));
+        let storage =
+            Arc::new(CountingStorage { inner: BytesStorage::new(encoded), bytes: Arc::clone(&transferred), maximum: Arc::clone(&maximum) });
+        let hdf = hdf5_reader::Hdf5File::from_storage(storage.clone()).unwrap();
+        let file = NcFile::from_storage_with_options(storage, NcOpenOptions { metadata_mode: NcMetadataMode::Lossy, ..Default::default() })
+            .unwrap();
+        let dataset = super::dataset(file, Some(hdf), "netCDF").unwrap();
+        let baseline = transferred.load(Ordering::Relaxed);
+        let temporary = tempfile::tempdir().unwrap();
+        let output = temporary.path().join("streamed.nc");
+        dataset.write(output.to_str().unwrap()).unwrap();
+        let source_bytes = transferred.load(Ordering::Relaxed) - baseline;
+        assert!(source_bytes < size * 4, "snapshot reread source payloads: {source_bytes} bytes from a {size}-byte file");
+        assert!(source_bytes >= 2097152 * 8, "the complete payload must be copied");
+        let maximum = maximum.load(Ordering::Relaxed);
+        eprintln!(
+            "streamed source: file_bytes={size}, payload_bytes={}, requested_bytes={source_bytes}, max_request_bytes={maximum}",
+            2097152 * 8
+        );
+        assert!(maximum <= 8 * 1024 * 1024, "snapshot requested a full source array range: {maximum} bytes");
+        let result = crate::multidim::open(output.to_str().unwrap()).unwrap().array("values").unwrap().read().unwrap();
+        assert_eq!(result.values().unwrap()[2097151], serde_json::json!(2097151));
     }
     #[test]
     fn selected_reads_request_a_fraction_of_the_array_bytes() {
@@ -726,7 +805,11 @@ mod tests {
         let raw = Dataset { driver: "Memory".into(), root }.to_netcdf_bytes().unwrap();
         let size = raw.len();
         let transferred = Arc::new(AtomicU64::new(0));
-        let storage = Arc::new(CountingStorage { inner: BytesStorage::new(raw), bytes: Arc::clone(&transferred) });
+        let storage = Arc::new(CountingStorage {
+            inner: BytesStorage::new(raw),
+            bytes: Arc::clone(&transferred),
+            maximum: Arc::new(AtomicU64::new(0)),
+        });
         let file = NcFile::from_storage_with_options(storage, NcOpenOptions { metadata_mode: NcMetadataMode::Lossy, ..Default::default() })
             .unwrap();
         let dataset = super::dataset(file, None, "netCDF").unwrap();

@@ -118,7 +118,7 @@ ring-fallback = ["remote", "rustls/ring"]
 ## AVIF tiles of PMTiles and MBTiles archives.
 avif = ["tiles", "dep:rusty_av1d"]
 ## NetCDF, HDF5 and HDF-EOS reading, netCDF writing.
-netcdf-hdf5 = ["dep:netcdf-reader", "dep:hdf5-reader"]
+netcdf-hdf5 = ["dep:netcdf-reader", "dep:hdf5-reader", "dep:rust-hdf5"]
 ## HEC-RAS geometry (`.g##.hdf`) and plan (`.p##.hdf`) HDF files as vector layers (read only),
 ## through the ras-commander-fast-hdf engine.
 ## Needs `netcdf-hdf5`: HEC-RAS files stay readable as HDF5 rasters, and in-memory opens find
@@ -167,6 +167,7 @@ gdal = ["dep:gdal", "dep:gdal-sys", "dep:chrono"]
 ndarray = ["dep:ndarray"]
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+rust-hdf5 = { workspace = true, optional = true }
 # Memory-mapped reads of SQLite files (`sqlite`) and OSM PBF files (`osm`).
 memmap2 = { workspace = true, optional = true }
 # `libzstd`: EPT tiles' Zstandard, natively (without it, and in WebAssembly, `zrip`).
@@ -423,6 +424,16 @@ name = "tiles"
 path = "tests/tiles.rs"
 
 [[test]]
+name = "vector_cursor_limits"
+path = "tests/vector_cursor_limits.rs"
+required-features = ["flatgeobuf"]
+
+[[test]]
+name = "vector_cursor_reference"
+path = "tests/vector_cursor_reference.rs"
+required-features = ["flatgeobuf", "sqlite"]
+
+[[test]]
 name = "vector_stream_ranges"
 path = "tests/vector_stream_ranges.rs"
 
@@ -450,3 +461,8 @@ path = "tests/zonal_scoped_options.rs"
 name = "lzw_write_reuse"
 path = "tests/lzw_write_reuse.rs"
 required-features = ["geotiff"]
+
+[[test]]
+name = "netcdf_incremental"
+path = "tests/netcdf_incremental.rs"
+required-features = ["netcdf-hdf5"]
