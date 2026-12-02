@@ -36,59 +36,6 @@ pub(crate) struct Image {
     pub palette: bool,
 }
 
-/// Verifies embedded VP8, VP8L, and ANMF frame headers (including sub-chunks inside ANMF)
-/// stay within the declared WebP canvas dimensions before `image-webp` allocates frame planes.
-fn validate_webp_frames(b: &[u8], canvas_w: u32, canvas_h: u32) -> Result<()> {
-    validate_webp_chunks(b.get(12..).unwrap_or(&[]), canvas_w, canvas_h, true)
-}
-
-fn validate_webp_chunks(chunks: &[u8], canvas_w: u32, canvas_h: u32, allow_anmf: bool) -> Result<()> {
-    let mut off = 0usize;
-    while off + 8 <= chunks.len() {
-        let tag = &chunks[off..off + 4];
-        let len = u32::from_le_bytes([chunks[off + 4], chunks[off + 5], chunks[off + 6], chunks[off + 7]]) as usize;
-        let Some(end) = off.checked_add(8).and_then(|s| s.checked_add(len)) else {
-            return Err(Error::InvalidData("tile image: WebP chunk length overflows".into()));
-        };
-        if end > chunks.len() {
-            break;
-        }
-        let payload = &chunks[off + 8..end];
-        let check = |fw: u32, fh: u32| -> Result<()> {
-            if fw == 0 || fh == 0 || fw > canvas_w || fh > canvas_h {
-                return Err(Error::ResourceLimit(format!(
-                    "tile image: WebP embedded frame {fw}x{fh} exceeds canvas {canvas_w}x{canvas_h}"
-                )));
-            }
-            Ok(())
-        };
-        match tag {
-            b"VP8 " if payload.len() >= 10 && payload[3..6] == [0x9d, 0x01, 0x2a] => {
-                let fw = u32::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3fff);
-                let fh = u32::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3fff);
-                check(fw, fh)?;
-            }
-            b"VP8L" if payload.len() >= 5 && payload[0] == 0x2f => {
-                let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
-                check((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)?;
-            }
-            b"ANMF" if allow_anmf && payload.len() >= 16 => {
-                let fw = (u32::from(payload[6]) | (u32::from(payload[7]) << 8) | (u32::from(payload[8]) << 16)) + 1;
-                let fh = (u32::from(payload[9]) | (u32::from(payload[10]) << 8) | (u32::from(payload[11]) << 16)) + 1;
-                check(fw, fh)?;
-                validate_webp_chunks(&payload[16..], canvas_w, canvas_h, false)?;
-            }
-            _ => {}
-        }
-        let padded = len.saturating_add(len & 1);
-        let Some(next) = off.checked_add(8).and_then(|s| s.checked_add(padded)) else {
-            break;
-        };
-        off = next;
-    }
-    Ok(())
-}
-
 /// Decodes a PNG, JPEG, WebP or AVIF tile to 8-bit samples.
 pub(crate) fn decode_image(b: &[u8]) -> Result<Image> {
     let err = |e: &dyn std::fmt::Display| Error::InvalidData(format!("tile image: {e}"));
@@ -127,7 +74,7 @@ pub(crate) fn decode_image(b: &[u8]) -> Result<Image> {
         if out_size > (64 << 20) {
             return Err(Error::ResourceLimit(format!("WebP tile decoded size {out_size} exceeds 64 MiB limit")));
         }
-        validate_webp_frames(b, w, h)?;
+        crate::drivers::webp::validate_frames(b, w, h)?;
         let mut data = crate::dataset::fallible::filled_now(out_size, 0u8, "a WebP tile")?;
         d.read_image(&mut data).map_err(|e| err(&e))?;
         return Ok(Image { w: w as usize, h: h as usize, channels, data, palette: false });
@@ -1669,7 +1616,7 @@ mod tests {
         let mut anim_webp = b"RIFF".to_vec();
         anim_webp.extend_from_slice(&(anim_body.len() as u32).to_le_bytes());
         anim_webp.extend_from_slice(&anim_body);
-        let Err(err) = validate_webp_frames(&anim_webp, 1, 1) else { panic!("expected ResourceLimit") };
+        let Err(err) = crate::drivers::webp::validate_frames(&anim_webp, 1, 1) else { panic!("expected ResourceLimit") };
         assert!(matches!(err, Error::ResourceLimit(_)), "got: {err:?}");
     }
 }

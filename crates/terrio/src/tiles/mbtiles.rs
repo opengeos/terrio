@@ -108,52 +108,6 @@ fn xyz(z: Option<i64>, x: Option<i64>, row: Option<i64>) -> Option<(u8, u32, u32
         .then(|| (z as u8, x as u32, ((1i64 << z) - 1 - row) as u32))
 }
 
-/// The root of an index on `table` whose leading columns are `want`, as written (an automatic
-/// index of a `UNIQUE` constraint, or a `CREATE INDEX` on plain columns).
-fn find_index(schema: &[SchemaEntry], table: &str, table_sql: &str, want: &[usize]) -> Option<u32> {
-    // An index ordered otherwise than the search compares (a column's own collation) is not used.
-    if want.iter().any(|&c| reader::column_has_collation(table_sql, c)) {
-        return None;
-    }
-    // Nor an automatic index of a constraint with a descending column or a collation (such as
-    // `UNIQUE (a, b COLLATE NOCASE)`), which `autoindex_columns` does not report. Other columns'
-    // collations do not matter.
-    let unusual = reader::constraint_items(table_sql).iter().any(|item| {
-        without_quoted(item)
-            .to_ascii_uppercase()
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .any(|w| w == "DESC" || w == "COLLATE")
-    });
-    let automatic = if unusual { Vec::new() } else { reader::autoindex_columns(table_sql) };
-    schema.iter().filter(|e| e.0 == "index" && e.2.eq_ignore_ascii_case(table) && e.3 != 0).find_map(|(_, name, _, root, sql)| {
-        let columns = if sql.trim().is_empty() {
-            let n: usize = name.rsplit('_').next()?.parse().ok()?;
-            automatic.get(n.checked_sub(1)?)?.clone()
-        } else {
-            reader::index_columns(sql, table_sql)?
-        };
-        columns.starts_with(want).then_some(*root)
-    })
-}
-
-/// `sql` without its quoted strings and identifiers, so that a word in them (`DEFAULT 'desc'`)
-/// is not taken for a keyword.
-fn without_quoted(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len());
-    let mut quote = None;
-    for c in sql.chars() {
-        match quote {
-            // A doubled quote ends one quoted span and starts the next, dropping both.
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if matches!(c, '\'' | '"' | '`') => quote = Some(c),
-            None if c == '[' => quote = Some(']'),
-            None => out.push(c),
-        }
-    }
-    out
-}
-
 /// The position of each of `names` among a table's columns.
 fn column_positions(table: &str, sql: &str, names: &[&str]) -> Result<Vec<usize>> {
     let columns: Vec<String> = reader::column_types(sql).into_iter().map(|(n, _)| n).collect();
@@ -169,7 +123,7 @@ impl Rows {
         let (root, sql) = db.table_root(table).map_err(|_| bad(format!("no {table} table")))?;
         let columns = column_positions(table, &sql, &["zoom_level", "tile_column", "tile_row", value])?;
         let alias = reader::rowid_column(&sql);
-        let keys = match find_index(schema, table, &sql, &columns[..3]) {
+        let keys = match reader::find_index(schema, table, &sql, &columns[..3]) {
             Some(index) => Keys::Index(index),
             None => {
                 let mut rowids = HashMap::new();
@@ -200,7 +154,7 @@ impl Images {
         let id = columns[1];
         let ids = if reader::rowid_column(&sql) == Some(id) {
             Ids::Rowid
-        } else if let Some(index) = find_index(schema, "images", &sql, &[id]) {
+        } else if let Some(index) = reader::find_index(schema, "images", &sql, &[id]) {
             Ids::Index(index)
         } else {
             let mut rowids = HashMap::new();

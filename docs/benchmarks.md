@@ -456,10 +456,8 @@ highest, or for `overview` the level nearest a decimation by 8. A PNG or WebP re
 file as needed, which has no tiles or lower levels, so `overview` is not measured for them; for a
 window it is an upper bound, as rows need only be decoded down to the window's last. terrio
 memory-maps a local GeoPackage, so its local byte counts leave out what the mapping reads.
-terrio decodes a GeoPackage's highest zoom level whole when it opens it, downloads a remote file
-whole, and does not read the lower levels: its `overview` reads decimate the highest level, so they
-differ from GDAL's, which reads the level built with average resampling. Of tile pyramids, terrio
-reads PNG and JPEG tiles: the WebP-tiled GeoPackage is kept and its cases report terrio's error.
+terrio reads a local GeoPackage's tiles by window, decoding only the tiles a window covers, and
+reads its lower zoom levels as overviews, as GDAL does; it downloads a remote file whole.
 Not measured: gridded coverages (16-bit PNG or float TIFF tiles), palette PNG and mixed
 (`TILE_FORMAT=AUTO`) tiles, `GoogleMapsCompatible` tiling (the needed bytes assume the raster's own
 grid), single-band, alpha and 16-bit images, and other tile sizes.
