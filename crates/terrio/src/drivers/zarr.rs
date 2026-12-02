@@ -3270,7 +3270,8 @@ pub(crate) fn write_with(
     co: &[(String, String)],
     band_metadata: &[crate::BandMetadata],
 ) -> Result<()> {
-    let opt = |key: &str| co.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+    // The last of a repeated option wins, as in the GeoTIFF writer.
+    let opt = |key: &str| co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
     let version = match opt("FORMAT").map(str::to_ascii_uppercase).as_deref() {
         None | Some("ZARR_V2") | Some("V2") | Some("2") => Version::V2,
         Some("ZARR_V3") | Some("V3") | Some("3") => Version::V3,
@@ -3714,6 +3715,12 @@ mod tests {
         let p = dir.path().join("both.zarr");
         write_with(&r, None, &p, Some("ZSTD"), &co("ZARR_V3", "gzip"), &[]).unwrap();
         let meta: Value = serde_json::from_slice(&std::fs::read(p.join("both/zarr.json")).unwrap()).unwrap();
+        assert_eq!(meta["codecs"][1]["name"], json!("zstd"));
+        // The last of a repeated option wins, as in the GeoTIFF writer.
+        let p = dir.path().join("twice.zarr");
+        let twice = [co("ZARR_V2", "NONE"), co("ZARR_V3", "zstd")].concat();
+        write_with(&r, None, &p, None, &twice, &[]).unwrap();
+        let meta: Value = serde_json::from_slice(&std::fs::read(p.join("twice/zarr.json")).unwrap()).unwrap();
         assert_eq!(meta["codecs"][1]["name"], json!("zstd"));
         let p = dir.path().join("x.zarr");
         let e = write_with(&r, None, &p, None, &co("ZARR_V3", "lzma"), &[]).unwrap_err();
