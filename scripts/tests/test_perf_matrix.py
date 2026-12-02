@@ -188,7 +188,7 @@ def test_a_limited_link_carries_a_responses_pieces_back_to_back_and_credits_one_
     assert slept[-2:] == [pytest.approx(0), pytest.approx(1e-3)]
 
 
-@pytest.mark.parametrize("source,recorded", [(["http"], 8.0), (["local"], None)])
+@pytest.mark.parametrize("source,recorded", [(["http"], 8.0), (["s3"], 8.0), (["local"], None)])
 def test_run_records_the_link_only_when_it_reads_over_http(tmp_path, monkeypatch, source, recorded):
     def broken_meta(_path, _access):
         raise ValueError("no fixture")
@@ -332,6 +332,215 @@ def test_http_ranges_larger_than_a_piece_are_served_whole_and_counted(tmp_path, 
         server.server_close()
 
 
+def test_s3_source_reads_the_served_files_as_a_bucket_through_gdal(tmp_path, monkeypatch):
+    """GDAL's `/vsis3/` reads `s3://BUCKET/<file>` from the HTTP source, path-style and signed.
+
+    Args:
+        tmp_path: Isolated served directory.
+        monkeypatch: Scoped handler latency.
+    """
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    assert perf_matrix._vsi("/data/f.tif") == "/data/f.tif"
+    assert perf_matrix._vsi("http://h/f.tif") == "/vsicurl/http://h/f.tif"
+    assert perf_matrix._vsi(f"s3://{perf_matrix.BUCKET}/f.tif") == f"/vsis3/{perf_matrix.BUCKET}/f.tif"
+    gdal = pytest.importorskip("osgeo.gdal")
+    for name in perf_matrix._AWS_USER:  # as `run`: none of the user's AWS settings
+        monkeypatch.delenv(name, raising=False)
+    data = bytes(range(256)) * 64
+    (tmp_path / "f.bin").write_bytes(data)
+    monkeypatch.setattr(perf_matrix._Handler, "latency", 0)
+    signatures = []
+
+    class Signed(perf_matrix._Handler):
+        def _serve(self, head):
+            signatures.append(self.headers.get("Authorization", ""))
+            super()._serve(head)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: Signed(*a, directory=str(tmp_path), **k))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    # As `run`: no directory listing on open, so the file's own requests only.
+    options = {**perf_matrix.S3_ENV, "AWS_S3_ENDPOINT": f"127.0.0.1:{server.server_address[1]}", "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR"}
+    try:
+        with perf_matrix._lock:
+            perf_matrix._log.clear()
+        with gdal.config_options(options):
+            f = gdal.VSIFOpenL(perf_matrix._vsi(f"s3://{perf_matrix.BUCKET}/f.bin"), "rb")
+            gdal.VSIFSeekL(f, 100, 0)
+            assert gdal.VSIFReadL(1, 50, f) == data[100:150]
+            gdal.VSIFCloseL(f)
+        assert {x[3] for x in perf_matrix._settled_log()} == {f"/{perf_matrix.BUCKET}/f.bin"}
+        assert signatures and all(s.startswith("AWS4-HMAC-SHA256") for s in signatures)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_s3_source_reads_the_served_files_as_a_bucket_through_terrio(tmp_path, monkeypatch):
+    """terrio's `s3://` reader reads `s3://BUCKET/<file>` from the HTTP source, path-style and signed.
+
+    Args:
+        tmp_path: Isolated served directory.
+        monkeypatch: Scoped handler latency and environment.
+    """
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    np = pytest.importorskip("numpy")
+    rio = pytest.importorskip("terrio.rio")
+    from affine import Affine
+
+    values = np.arange(64 * 64, dtype="uint16").reshape(64, 64)
+    with rio.open(tmp_path / "f.tif", "w", driver="GTiff", width=64, height=64, count=1, dtype="uint16",
+                  transform=Affine(1, 0, 0, 0, -1, 64), crs="EPSG:3857") as ds:
+        ds.write(values, 1)
+    monkeypatch.setattr(perf_matrix._Handler, "latency", 0)
+    signatures = []
+
+    class Signed(perf_matrix._Handler):
+        def _serve(self, head):
+            signatures.append(self.headers.get("Authorization", ""))
+            super()._serve(head)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: Signed(*a, directory=str(tmp_path), **k))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    for name in perf_matrix._AWS_USER:  # as an S3 sample: none of the user's AWS settings
+        monkeypatch.delenv(name, raising=False)
+    for name, value in {**perf_matrix.S3_ENV, "AWS_S3_ENDPOINT": f"127.0.0.1:{server.server_address[1]}"}.items():
+        monkeypatch.setenv(name, value)
+    try:
+        with perf_matrix._lock:
+            perf_matrix._log.clear()
+        with rio.open(f"s3://{perf_matrix.BUCKET}/f.tif") as ds:
+            assert (ds.read(1, window=((8, 16), (4, 12))) == values[8:16, 4:12]).all()
+        assert {x[3] for x in perf_matrix._settled_log()} == {f"/{perf_matrix.BUCKET}/f.tif"}
+        assert signatures and all(s.startswith("AWS4-HMAC-SHA256") for s in signatures)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_s3_listings_answer_the_bucket_keys_in_pages(tmp_path):
+    import xml.etree.ElementTree as ET
+
+    (tmp_path / "a.zarr" / "c" / "0").mkdir(parents=True)
+    (tmp_path / "a.zarr" / "zarr.json").write_bytes(b"{}")
+    (tmp_path / "a.zarr" / "c" / "0" / "0").write_bytes(b"xyz")
+    (tmp_path / "b.tif").write_bytes(b"12")
+    ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
+
+    def page(**query):
+        return ET.fromstring(perf_matrix._listing(str(tmp_path), {k.replace("_", "-"): [v] for k, v in query.items()}))
+
+    def listed(**query):
+        xml = page(**query)
+        return ([(c.find("s3:Key", ns).text, int(c.find("s3:Size", ns).text)) for c in xml.findall("s3:Contents", ns)],
+                [c.find("s3:Prefix", ns).text for c in xml.findall("s3:CommonPrefixes", ns)])
+
+    assert listed(prefix="a.zarr/", delimiter="/") == ([("a.zarr/zarr.json", 2)], ["a.zarr/c/"])
+    assert listed(prefix="a.zarr/") == ([("a.zarr/c/0/0", 3), ("a.zarr/zarr.json", 2)], [])
+    assert listed(delimiter="/") == ([("b.tif", 2)], ["a.zarr/"])
+    assert listed(prefix="a.zarr") == ([("a.zarr/c/0/0", 3), ("a.zarr/zarr.json", 2)], [])  # a prefix without "/"
+    assert listed(prefix="../", delimiter="/") == ([], [])  # nothing outside the served directory
+    assert listed(prefix="/etc/") == ([], []) and listed(prefix="/") == ([], [])
+    # Pages of max-keys entries, continued after the last one.
+    first = page(list_type="2", max_keys="1", delimiter="/")
+    assert first.find("s3:IsTruncated", ns).text == "true"
+    token = first.find("s3:NextContinuationToken", ns).text
+    assert listed(delimiter="/", max_keys="1") == ([], ["a.zarr/"]) and token == "a.zarr/"
+    assert listed(delimiter="/", continuation_token=token) == ([("b.tif", 2)], [])
+    assert page(max_keys="1", marker="a.zarr/zarr.json").find("s3:IsTruncated", ns).text == "false"
+    empty = page(max_keys="0")  # as S3: an empty, final page
+    assert (empty.find("s3:KeyCount", ns).text, empty.find("s3:IsTruncated", ns).text) == ("0", "false")
+    assert page(max_keys="5000").find("s3:MaxKeys", ns).text == "1000"
+    for bad in ({"max-keys": ["ten"]}, {"max-keys": ["-1"]}, {"delimiter": [","]}, {"encoding-type": ["url"]}, {"location": [""]}):  # 400
+        with pytest.raises(ValueError):
+            perf_matrix._listing(str(tmp_path), bad)
+
+
+def test_s3_listings_list_a_symlinked_store_as_its_reads_serve_it(tmp_path):
+    elsewhere = tmp_path / "elsewhere" / "s.zarr"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "zarr.json").write_bytes(b"{}")
+    served = tmp_path / "served"
+    served.mkdir()
+    (served / "s.zarr").symlink_to(elsewhere)
+    listed = perf_matrix._listing(str(served), {"prefix": ["s.zarr/"], "delimiter": ["/"]})
+    assert b"<Key>s.zarr/zarr.json</Key>" in listed
+    assert b"<Key>s.zarr/zarr.json</Key>" in perf_matrix._listing(str(served), {"prefix": ["s"]})
+
+
+def test_s3_listings_leave_the_harness_outputs_out(tmp_path):
+    for name in ("f.tif", "results-20261201-120000.jsonl", ".writes-123"):
+        (tmp_path / name).write_bytes(b"x")
+    listed = perf_matrix._listing(str(tmp_path), {})
+    assert listed.count(b"<Key>") == 1 and b"<Key>f.tif</Key>" in listed
+
+
+def test_s3_listing_pages_come_from_one_walk(tmp_path, monkeypatch):
+    for i in range(5):
+        (tmp_path / f"k{i}").write_bytes(b"x")
+    scans = []
+    scandir = os.scandir
+    monkeypatch.setattr(perf_matrix.os, "scandir", lambda d: scans.append(d) or scandir(d))
+    token, keys = "", []
+    while True:  # pages of two entries, continued by their tokens
+        page = perf_matrix._listing(str(tmp_path), {"list-type": ["2"], "max-keys": ["2"], "continuation-token": [token]})
+        keys += [k.split(b"<")[0].decode() for k in page.split(b"<Key>")[1:]]
+        if b"<NextContinuationToken>" not in page:
+            break
+        token = page.split(b"<NextContinuationToken>")[1].split(b"<")[0].decode()
+    assert keys == [f"k{i}" for i in range(5)] and len(scans) == 1
+
+
+def test_s3_listings_list_every_name_of_a_store_and_no_empty_prefix(tmp_path):
+    (tmp_path / "real" / "x.zarr").mkdir(parents=True)
+    (tmp_path / "real" / "x.zarr" / "zarr.json").write_bytes(b"{}")
+    (tmp_path / "empty" / "sub").mkdir(parents=True)  # no file below: S3 has no such prefix
+    for alias in ("a.zarr", "b.zarr"):
+        (tmp_path / alias).symlink_to(tmp_path / "real" / "x.zarr")
+    listed = perf_matrix._listing(str(tmp_path), {"delimiter": ["/"]})
+    assert all(f"<Prefix>{p}/</Prefix>".encode() in listed for p in ("a.zarr", "b.zarr", "real"))
+    assert b"empty/" not in listed
+    recursive = perf_matrix._listing(str(tmp_path), {})
+    assert b"<Key>a.zarr/zarr.json</Key>" in recursive and b"<Key>b.zarr/zarr.json</Key>" in recursive
+
+
+def test_report_counts_request_rounds_per_remote_source():
+    def remote(source, rounds):
+        sample = {**_sample(1), "requests": rounds, "rounds": rounds}
+        return summarize({**_row(terrio=[sample], gdal=[{**sample, "rounds": 2}]), "source": source})
+
+    text = report([remote("http", 3), remote("s3", 1), remote("s3", 1)])
+    assert "more request rounds than GDAL (http): 1/1" in text and "more request rounds than GDAL (s3): 0/2" in text
+    assert "(s3)" not in report([remote("http", 3)]) and "(http)" not in report([remote("s3", 3)])
+    # Files counting requests by different rules are flagged.
+    assert "different rules" in report([{"machine": {**_MACHINE, "requests": "from_open"}}, remote("http", 3),
+                                        {"machine": _MACHINE}, remote("http", 3)])
+    local = summarize(_row(terrio=[_sample(1)], gdal=[_sample(1)]))
+    assert "different rules" not in report([{"machine": {**_MACHINE, "requests": "from_open"}}, remote("http", 3),
+                                            {"machine": _MACHINE}, local])  # no request counted there
+
+
+def test_s3_bucket_head_finds_it_without_a_listing(tmp_path, monkeypatch):
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    monkeypatch.setattr(perf_matrix, "_listing", lambda *a: pytest.fail("a HEAD lists the bucket"))
+    monkeypatch.setattr(perf_matrix._Handler, "latency", 0)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: perf_matrix._Handler(*a, directory=str(tmp_path), **k))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        request = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}/{perf_matrix.BUCKET}/", method="HEAD")
+        with urllib.request.urlopen(request) as answer:
+            assert answer.status == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_http_bandwidth_is_one_budget_shared_by_connections(tmp_path, monkeypatch):
     """Two concurrent reads on a limited link take as long as their bytes at its rate together.
 
@@ -360,6 +569,27 @@ def test_http_bandwidth_is_one_budget_shared_by_connections(tmp_path, monkeypatc
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_s3_listings_survive_a_link_loop_and_a_dangling_link(tmp_path):
+    store = tmp_path / "s.zarr"
+    (store / "c").mkdir(parents=True)
+    (store / "c" / "0").write_bytes(b"x")
+    (store / "c" / "loop").symlink_to("..")  # back to the store: listed once, not forever
+    (store / "gone").symlink_to(tmp_path / "missing")
+    listed = perf_matrix._listing(str(tmp_path), {"prefix": ["s.zarr/"]})
+    assert listed.count(b"<Key>") == 1 and b"<Key>s.zarr/c/0</Key>" in listed
+
+
+def test_a_samples_requests_are_those_from_its_timed_open_on():
+    # The warm-up's requests end before the timed open; a probe outside the fixture still counts.
+    # So does a request after the timed read.
+    log = [(1.0, 1.1, 10, "/_warmup.zarr/zarr.json"), (2.0, 2.1, 20, "/f.zarr/zarr.json"), (2.2, 2.3, 0, "/y/zarr.json"),
+           (3.5, 3.6, 0, "/f.zarr/zarr.json")]
+    assert perf_matrix._sample_requests(log, 2.0) == log[1:]
+    # Nor does a request for the warm-up's file that starts late, a listing of it included.
+    late = [(2.5, 2.6, 0, "/_warmup.tif"), (2.5, 2.6, 0, "/perf-matrix/?list-type=2&prefix=_warmup.zarr%2F")]
+    assert perf_matrix._sample_requests(log + late, 2.0) == log[1:]
 
 
 def test_flatgeobuf_needed_bytes_come_from_the_spatial_index(tmp_path, monkeypatch):
