@@ -141,12 +141,18 @@ pub(crate) fn read_jpeg(path: &Path) -> Result<RasterDataset> {
 }
 
 /// Writes a JPEG file (see [`encode_jpeg`]), its world file and its CRS sidecar.
-pub(crate) fn write_jpeg(r: &Raster, path: &Path, quality: Option<&str>, georeferenced: bool) -> Result<()> {
+pub(crate) fn write_jpeg(
+    r: &Raster,
+    path: &Path,
+    quality: Option<&str>,
+    georeferenced: bool,
+    band_metadata: &[BandMetadata],
+) -> Result<()> {
     let bytes = encode_jpeg(r, quality)?;
     common::write_replacing(path, bytes)?;
     remove_stale_world_file(r, path, georeferenced)?;
     write_world_file(r, path, georeferenced)?;
-    common::write_pam(path, &r.crs)
+    common::write_pam_with_bands(path, Some(&r.crs), None, r.bands, band_metadata, &[])
 }
 
 /// Encodes a JPEG as GDAL's JPEG driver does (`JPGDataset::CreateCopy`, GDAL 3.12.1, with
@@ -281,7 +287,15 @@ pub(crate) fn write_world_file(r: &Raster, path: &Path, georeferenced: bool) -> 
 /// [`crate::warnings`]). `zlevel` is the `ZLEVEL` creation option: the Deflate level of the image
 /// data, from 1 (the least effort) to 9 (the most), 6 when it is not given; another value is
 /// refused.
-pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, zlevel: Option<&str>, georeferenced: bool) -> Result<()> {
+pub(crate) fn write(
+    r: &Raster,
+    nodata: Option<f64>,
+    path: &Path,
+    zlevel: Option<&str>,
+    georeferenced: bool,
+    band_metadata: &[BandMetadata],
+    color_table: &[[u8; 4]],
+) -> Result<()> {
     let level = match zlevel {
         None => 6,
         Some(z) => z
@@ -291,13 +305,6 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, zlevel: Option
             .filter(|z| (1..=9).contains(z))
             .ok_or_else(|| Error::InvalidArgument(format!("invalid ZLEVEL '{z}' (1 to 9)")))?,
     };
-    let color = match r.bands {
-        1 => png::ColorType::Grayscale,
-        2 => png::ColorType::GrayscaleAlpha,
-        3 => png::ColorType::Rgb,
-        4 => png::ColorType::Rgba,
-        n => return Err(Error::Unsupported(format!("PNG holds 1 to 4 bands, not {n}"))),
-    };
     let target = if matches!(r.data_type, DataType::U8 | DataType::I8) { DataType::U8 } else { DataType::U16 };
     let sixteen = target == DataType::U16;
     let converted;
@@ -306,6 +313,22 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, zlevel: Option
     } else {
         converted = convert_with_warning(r, target, "PNG");
         &converted
+    };
+    let indexed = r.bands == 1
+        && !sixteen
+        && !color_table.is_empty()
+        && color_table.len() <= 256
+        && match &r.data {
+            RasterData::U8(v) => v.iter().copied().max().is_none_or(|m| usize::from(m) < color_table.len()),
+            _ => false,
+        };
+    let color = match r.bands {
+        1 if indexed => png::ColorType::Indexed,
+        1 => png::ColorType::Grayscale,
+        2 => png::ColorType::GrayscaleAlpha,
+        3 => png::ColorType::Rgb,
+        4 => png::ColorType::Rgba,
+        n => return Err(Error::Unsupported(format!("PNG holds 1 to 4 bands, not {n}"))),
     };
     let n = r.cols * r.rows;
     let mut bytes = Vec::with_capacity(n * r.bands * if sixteen { 2 } else { 1 });
@@ -323,7 +346,34 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, zlevel: Option
     enc.set_color(color);
     enc.set_depth(if sixteen { png::BitDepth::Sixteen } else { png::BitDepth::Eight });
     enc.set_deflate_compression(png::DeflateCompression::Level(level));
-    if let (Some(nd), png::ColorType::Grayscale) = (nodata, color)
+    let mut pam_nodata = None;
+    if indexed {
+        let mut plte = Vec::with_capacity(color_table.len() * 3);
+        let mut trns = Vec::with_capacity(color_table.len());
+        let nodata_idx = nodata.filter(|nd| nd.is_finite() && *nd >= 0.0 && nd.fract() == 0.0).map(|nd| nd as usize);
+        let mut transparent_count = 0usize;
+        for (i, c) in color_table.iter().enumerate() {
+            plte.extend_from_slice(&[c[0], c[1], c[2]]);
+            let alpha = if nodata_idx == Some(i) { 0 } else { c[3] };
+            if alpha == 0 {
+                transparent_count += 1;
+            }
+            trns.push(alpha);
+        }
+        // As GDAL 3.13.3's PNG driver does, record explicit nodata in PAM when tRNS alone cannot
+        // uniquely identify it (another palette entry is also transparent, or nodata is outside PLTE).
+        let trns_encodes_nodata = nodata_idx.is_some_and(|i| i < color_table.len()) && transparent_count == 1;
+        if !trns_encodes_nodata {
+            pam_nodata = nodata;
+        }
+        enc.set_palette(plte);
+        while trns.last() == Some(&255) {
+            trns.pop();
+        }
+        if !trns.is_empty() {
+            enc.set_trns(trns);
+        }
+    } else if let (Some(nd), png::ColorType::Grayscale) = (nodata, color)
         && nd >= 0.0
         && nd <= if sixteen { 65535.0 } else { 255.0 }
         && nd.fract() == 0.0
@@ -336,7 +386,7 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, zlevel: Option
     file.into_inner().map_err(std::io::IntoInnerError::into_error)?.finish()?;
     remove_stale_world_file(r, path, georeferenced)?;
     write_world_file(r, path, georeferenced)?;
-    common::write_pam(path, &r.crs)
+    common::write_pam_with_bands(path, Some(&r.crs), pam_nodata, r.bands, band_metadata, if indexed { &[] } else { color_table })
 }
 
 #[cfg(test)]
@@ -383,7 +433,7 @@ mod tests {
         // A grayscale PNG has no color table.
         let gray = common::make_raster(3, 2, 1, RasterData::U8(vec![0, 1, 2, 3, 4, 5]), common::NO_GEOTRANSFORM, Default::default(), None)
             .unwrap();
-        write(&gray, None, &p, None, true).unwrap();
+        write(&gray, None, &p, None, true, &[], &[]).unwrap();
         let ds = read(&p).unwrap();
         assert!(ds.color_table.is_empty());
         assert!(ds.band_metadata.is_empty());
@@ -399,7 +449,7 @@ mod tests {
         for (bands, names) in (1..=4).zip(expected) {
             let r = common::make_raster(2, 2, bands, RasterData::U8(vec![7; 4 * bands]), common::NO_GEOTRANSFORM, Default::default(), None)
                 .unwrap();
-            write(&r, None, &p, None, true).unwrap();
+            write(&r, None, &p, None, true, &[], &[]).unwrap();
             let ds = read(&p).unwrap();
             let got: Vec<&str> = ds.band_metadata.iter().filter_map(|m| m.color_interp.as_deref()).collect();
             assert_eq!(got, names, "{bands} bands");
@@ -680,5 +730,50 @@ mod tests {
         std::fs::write(&empty_ext, b"").unwrap();
         std::fs::write(dir.path().join("emptyext.wld"), "1.0\n0.0\n0.0\n-1.0\n10.5\n20.5\n").unwrap();
         assert_eq!(read_world_file(&empty_ext), Some([10.0, 1.0, 0.0, 21.0, 0.0, -1.0]));
+    }
+
+    #[test]
+    fn out_of_range_palette_indices_fall_back_to_grayscale_and_pam() {
+        // Pixel value 10 exceeds the 3-entry color table: falls through to a valid grayscale PNG
+        // and preserves the exact color table in PAM rather than writing an invalid PLTE index.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("short_ct.png");
+        let palette = vec![[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+        let r = common::make_raster(2, 2, 1, RasterData::U8(vec![0, 1, 2, 10]), common::NO_GEOTRANSFORM, Default::default(), None).unwrap();
+        write(&r, None, &p, None, false, &[], &palette).unwrap();
+        // Verify the PNG itself is valid grayscale (not Indexed with an out-of-range PLTE index).
+        let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&p).unwrap()));
+        let reader = decoder.read_info().unwrap();
+        assert_eq!(reader.info().color_type, png::ColorType::Grayscale);
+        let ds = crate::open_raster(p.to_str().unwrap()).unwrap();
+        let RasterData::U8(vals) = &ds.raster.data else { panic!("expected U8") };
+        assert_eq!(vals, &[0, 1, 2, 10]);
+        assert_eq!(ds.color_table, palette);
+    }
+
+    #[test]
+    fn indexed_png_preserves_explicit_nodata_when_another_entry_is_transparent() {
+        // Palette entry 0 is transparent and explicit nodata is 2: both entries stay transparent
+        // in tRNS, and PAM records NoDataValue=2 so reopening restores nodata=2 (matching GDAL 3.13.3).
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("two_trans.png");
+        let palette = vec![[255, 0, 0, 0], [0, 255, 0, 255], [0, 0, 255, 255]];
+        let r =
+            common::make_raster(3, 1, 1, RasterData::U8(vec![0, 1, 2]), common::NO_GEOTRANSFORM, Default::default(), Some(2.0)).unwrap();
+        write(&r, Some(2.0), &p, None, false, &[], &palette).unwrap();
+        assert!(dir.path().join("two_trans.png.aux.xml").is_file());
+        let ds = crate::open_raster(p.to_str().unwrap()).unwrap();
+        assert_eq!(ds.nodata(), Some(2.0));
+        assert_eq!(ds.color_table, vec![[255, 0, 0, 0], [0, 255, 0, 255], [0, 0, 255, 0]]);
+
+        // Opaque palette with explicit nodata=2: tRNS alone uniquely identifies nodata, so no PAM
+        // sidecar is needed (matching GDAL 3.13.3).
+        let p2 = dir.path().join("one_trans.png");
+        let opaque = vec![[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+        write(&r, Some(2.0), &p2, None, false, &[], &opaque).unwrap();
+        assert!(!dir.path().join("one_trans.png.aux.xml").exists());
+        let ds2 = crate::open_raster(p2.to_str().unwrap()).unwrap();
+        assert_eq!(ds2.nodata(), Some(2.0));
+        assert_eq!(ds2.color_table, vec![[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 0]]);
     }
 }

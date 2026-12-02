@@ -215,12 +215,9 @@ fn pixel_tools_are_discoverable_and_execute() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("classes.asc");
     std::fs::write(&input, "ncols 3\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n1 -9999 30\n").unwrap();
-    let mapping = dir.path().join("map.txt");
-    std::fs::write(&mapping, "[0,10)=1 # low\n[10,100)=2\nNO_DATA=NO_DATA\n").unwrap();
     let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
     let (unscaled, alpha, classes, pixels) = (path("unscaled.tif"), path("alpha.tif"), path("classes.tif"), path("pixels.csv"));
     let input = input.to_str().unwrap();
-    let at_mapping = format!("@{}", mapping.to_str().unwrap());
     let image = path("byte.tif");
     let blended = path("blended.tif");
     let cfg = terrio::RasterConfig { cols: 3, rows: 1, data_type: terrio::DataType::U8, ..Default::default() };
@@ -230,7 +227,7 @@ fn pixel_tools_are_discoverable_and_execute() {
         json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
         call(2, "unscale", &[input, &unscaled, "--ot", "Float64"]),
         call(3, "nodata-to-alpha", &[input, &alpha]),
-        call(4, "reclassify", &[input, &classes, "-m", &at_mapping]),
+        call(4, "reclassify", &[input, &classes, "-m", "[0,10)=1;[10,100)=2;NO_DATA=NO_DATA"]),
         call(5, "as-features", &[input, &pixels, "--skip-nodata", "--include-row-col"]),
         call(6, "blend", &[&image, &image, &blended, "--operator", "multiply"]),
     ]);
@@ -896,6 +893,28 @@ fn preview_returns_the_image_it_draws() {
     assert_eq!(replies[&3]["result"]["isError"], true);
 }
 
+#[test]
+fn preview_with_global_threads_option_returns_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("grid.asc");
+    std::fs::write(&input, "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2\n3 4\n").unwrap();
+    let path = input.to_str().unwrap();
+    let replies = session(&[
+        call(1, "preview", &["--threads=2", path]),
+        call(2, "preview", &[path, "--threads", "2"]),
+        call(3, "preview", &["--threads=0", path]),
+    ]);
+    for id in [1, 2] {
+        let result = &replies[&id]["result"];
+        assert_eq!(result["isError"], false, "{result}");
+        let image = result["content"].as_array().unwrap().iter().find(|c| c["type"] == "image").expect("an image");
+        assert_eq!(image["mimeType"], "image/png");
+        assert!(image["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+    }
+    assert_eq!(replies[&3]["result"]["isError"], true);
+    assert!(replies[&3]["result"]["content"][0]["text"].as_str().unwrap().contains("--threads"));
+}
+
 /// A failed redirected write must fail the command, rather than report truncated output as success.
 #[cfg(target_os = "linux")]
 #[test]
@@ -963,4 +982,34 @@ fn crs_tools_confine_grids_to_host_search_directories() {
     assert!(replies[&1]["result"]["content"][0]["text"].as_str().unwrap().contains("cannot transform"));
     assert_eq!(replies[&2]["result"]["isError"], false);
     assert!(replies[&2]["result"]["content"][0]["text"].as_str().unwrap().contains("122.5"));
+}
+
+#[test]
+fn reclassify_at_file_mapping_is_refused_over_mcp_and_allowed_in_ui() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let cfg = terrio::RasterConfig { cols: 2, rows: 2, data_type: terrio::DataType::U8, cell_size: 1.0, ..Default::default() };
+    let r = terrio::RasterDataset::new(terrio::Raster::from_data(cfg, vec![1.0, 2.0, 1.0, 2.0]).unwrap(), false);
+    let src = d.join("in.tif");
+    terrio::write_raster_dataset(&r, src.to_str().unwrap(), &Default::default()).unwrap();
+    let map_file = d.join("map.txt");
+    std::fs::write(&map_file, "1=10\n2=20\n").unwrap();
+    let at_map = format!("@{}", map_file.display());
+    let dst_mcp = d.join("out_mcp.tif");
+    let dst_ui = d.join("out_ui.tif");
+
+    let replies = session(&[call(1, "reclassify", &[src.to_str().unwrap(), dst_mcp.to_str().unwrap(), "--mapping", &at_map])]);
+    assert_eq!(replies[&1]["result"]["isError"], true);
+    let text = replies[&1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("@file mappings are not read in MCP tool calls"), "{text}");
+    assert!(!dst_mcp.exists());
+
+    let ui = Command::new(env!("CARGO_BIN_EXE_terrio"))
+        .args(["reclassify", src.to_str().unwrap(), dst_ui.to_str().unwrap(), "--mapping", &at_map])
+        .env("TERRIO_MCP_TOOL", "1")
+        .env("TERRIO_UI_TOOL", "1")
+        .output()
+        .unwrap();
+    assert!(ui.status.success(), "{}", String::from_utf8_lossy(&ui.stderr));
+    assert_eq!(terrio::open_raster(dst_ui.to_str().unwrap()).unwrap().raster.data.to_f64_vec(), vec![10.0, 20.0, 10.0, 20.0]);
 }
