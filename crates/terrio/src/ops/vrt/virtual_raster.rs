@@ -865,12 +865,15 @@ impl Reader {
     /// ([`Reader::source_values`]), so the first source alone is opened to list them, once, for
     /// its header. Empty for a warped or pansharpened VRT, a VRT with a kernel source, whose
     /// kernel spans full-resolution pixels, or a first source that cannot be opened.
-    /// The listing is fixed for this reader's lifetime, including an empty listing after a
-    /// failed source open; open a new reader to retry discovery after a transient failure.
-    fn implicit_overviews(&self) -> Vec<(usize, usize)> {
+    /// The listing is fixed for this reader's lifetime ([`Reader::listed_overviews`]), including
+    /// an empty listing after a failed source open; open a new reader to retry discovery after a
+    /// transient failure. The exception is an eager first source refused because the eager
+    /// sources this reader keeps open hold the budget: that refusal is the error, and the listing
+    /// is tried again once they make room.
+    fn implicit_overviews(&self) -> Result<Vec<(usize, usize)>> {
         let description: &VirtualRaster = &self.description;
         let Ok(_depth) = ReadDepth::enter() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let kernel = [Some(description), self.mask.as_deref()]
             .into_iter()
@@ -878,13 +881,13 @@ impl Reader {
             .flat_map(|d| d.root.children.iter().filter(|e| e.name == "VRTRasterBand"))
             .any(|band| band.children.iter().any(|s| s.name == "KernelFilteredSource"));
         if description.warped || description.pansharpen.is_some() || kernel {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let Some(first) = description.layout.bands.iter().flat_map(|b| &b.sources).next() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         if !self.allow_unmapped && !self.sources.contains_key(&first.filename) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let path = resolve_reference(&self.base, &first.filename, first.relative_to_vrt);
         let opened;
@@ -895,7 +898,8 @@ impl Reader {
                     opened = source;
                     &opened
                 }
-                Err(_) => return Vec::new(),
+                Err(e @ Error::ResourceLimit(_)) if !self.held.is_empty() => return Err(e),
+                Err(_) => return Ok(Vec::new()),
             },
         };
         let (sw, sh) = (source.width() as f64, source.height() as f64);
@@ -903,7 +907,7 @@ impl Reader {
         // The first source's pixels in a VRT pixel, along x and y.
         let (rx, ry) = (rect[2] / first.dst_rect[2], rect[3] / first.dst_rect[3]);
         if !(rx.is_finite() && ry.is_finite() && rx > 0. && ry > 0.) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let (w, h) = (description.layout.width, description.layout.height);
         let mut levels: Vec<(usize, usize)> = Vec::new();
@@ -916,7 +920,16 @@ impl Reader {
                 levels.push(size);
             }
         }
-        levels
+        Ok(levels)
+    }
+
+    /// [`Reader::implicit_overviews`], listed once.
+    fn listed_overviews(&self) -> Result<&[(usize, usize)]> {
+        if let Some(levels) = self.levels.get() {
+            return Ok(levels);
+        }
+        let levels = self.implicit_overviews()?;
+        Ok(self.levels.get_or_init(|| levels))
     }
 
     /// The size of level `level` of the VRT: its own at 0, its overview `level - 1` above.
@@ -924,7 +937,7 @@ impl Reader {
         if level == 0 {
             return Ok((self.description.layout.width, self.description.layout.height));
         }
-        self.levels.get_or_init(|| self.implicit_overviews()).get(level - 1).copied().ok_or_else(|| invalid("no such overview"))
+        self.listed_overviews()?.get(level - 1).copied().ok_or_else(|| invalid("no such overview"))
     }
 
     fn source(&mut self, name: &str, relative: bool) -> Result<&mut LazyRaster> {
@@ -1473,7 +1486,7 @@ impl WindowSource for Reader {
     }
     /// The VRT's implicit overviews ([`Reader::implicit_overviews`]).
     fn overviews(&self) -> Vec<(usize, usize)> {
-        self.levels.get_or_init(|| self.implicit_overviews()).clone()
+        self.listed_overviews().map(<[_]>::to_vec).unwrap_or_default()
     }
     fn block_size(&self) -> Option<(usize, usize)> {
         Some(if self.description.warped { (512, 128) } else { (128, 128) })
@@ -2328,6 +2341,35 @@ mod tests {
         assert_eq!(tight.available(), one / 2);
         drop(reader);
         assert_eq!(tight.available(), one + one / 2);
+    }
+
+    #[test]
+    fn implicit_overviews_wait_for_room_under_a_held_eager_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let (left, right) = (dir.path().join("left.asc"), dir.path().join("right.asc"));
+        for path in [&left, &right] {
+            crate::write_raster_dataset(&raster(), path.to_str().unwrap(), &Default::default()).unwrap();
+        }
+        // The first source's `.ovr` gives the VRT its implicit level.
+        let external = crate::ops::overview::OverviewOptions { external: true, levels: vec![2], ..Default::default() };
+        crate::ops::overview::add_overviews(left.to_str().unwrap(), &external).unwrap();
+        let one = u64::try_from(crate::declared::lazy_declared_bytes(&crate::open_raster_lazy(left.to_str().unwrap()).unwrap())).unwrap();
+        let source = |path: &Path, x: usize| {
+            simple_source(path, "1", Some([0, 0, 5, 5])).replace("<DstRect xOff=\"0\"", &format!("<DstRect xOff=\"{x}\""))
+        };
+        let band = format!("<VRTRasterBand dataType=\"Float64\">{}{}</VRTRasterBand>", source(&left, 0), source(&right, 5));
+        let vrt = dir.path().join("mosaic.vrt");
+        std::fs::write(&vrt, document(&band).replace("rasterXSize=\"5\"", "rasterXSize=\"10\"")).unwrap();
+        // Room for one source: reading the right half keeps the right source open.
+        let budget = crate::declared::EagerBudget::new(one + one / 2, "TEST_BUDGET");
+        let mut r = open_virtual_raster_with_eager_budget(vrt.to_str().unwrap(), Some(&budget)).unwrap();
+        r.read_window(Window::new(5, 0, 5, 5), &WindowOptions { bands: vec![1], overview: None }).unwrap();
+        // Listing the levels needs the left source, which does not fit: nothing is listed yet, and
+        // the empty listing is not kept.
+        assert!(r.overviews().is_empty());
+        // Once the left source is open (closing the right one), the level is listed.
+        r.read_window(Window::new(0, 0, 5, 5), &WindowOptions { bands: vec![1], overview: None }).unwrap();
+        assert_eq!(r.overviews(), [(6, 3)]);
     }
 
     #[test]
