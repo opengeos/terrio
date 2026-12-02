@@ -220,6 +220,31 @@ mod flatgeobuf {
         let mut cursor = FeatureCursor::open(file.path(), None, limits).unwrap();
         assert!(matches!(cursor.read_batch(1024, GeometryRead::Omit), Err(Error::ResourceLimit(_))));
     }
+
+    #[test]
+    fn record_above_the_batch_limit_is_refused_instead_of_ending_the_scan() {
+        let label = "é".repeat(900);
+        let file = temporary(".fgb", &fixture(false, &[record(1, label.as_bytes(), false), record(2, b"ok", false)]));
+        let limits = CursorLimits { max_record_bytes: 1 << 20, max_batch_bytes: 1024, ..Default::default() };
+        let mut cursor = FeatureCursor::open(file.path(), None, limits).unwrap();
+        assert!(matches!(cursor.read_batch(8, GeometryRead::Omit), Err(Error::ResourceLimit(_))));
+    }
+
+    #[test]
+    fn failed_check_after_a_batch_ends_the_scan_instead_of_skipping_rows() {
+        let file = temporary(".fgb", &fixture(false, &[record(1, b"first", false), record(2, b"second", false)]));
+        let mut cursor = FeatureCursor::open(file.path(), None, Default::default()).unwrap();
+        // The check before the batch passes; the check after it fails once.
+        cursor.snapshot.fail_next_checks = Some(vec![None, Some("transient metadata failure")].into_iter());
+        assert!(matches!(cursor.read_batch(1, GeometryRead::Omit), Err(Error::Io(_))));
+        for _ in 0..2 {
+            let error = cursor.read_batch(1, GeometryRead::Omit).unwrap_err();
+            assert!(matches!(error, Error::InvalidData(_)) && error.to_string().contains("reopen"), "{error}");
+        }
+        let mut reopened = FeatureCursor::open(file.path(), None, Default::default()).unwrap();
+        let rows = reopened.read_batch(8, GeometryRead::Omit).unwrap().unwrap().features;
+        assert_eq!(rows.iter().map(|row| row.attributes[0].as_i64().unwrap()).collect::<Vec<_>>(), [1, 2]);
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -419,5 +444,95 @@ mod geopackage {
         assert!(matches!(cursor.reread(&batch.features[0].locator, GeometryRead::Omit), Err(Error::InvalidData(_))));
         std::fs::remove_file(wal).unwrap();
         assert!(matches!(cursor.reread(&batch.features[0].locator, GeometryRead::Omit), Err(Error::InvalidData(_))));
+    }
+
+    fn gp(wkb: Vec<u8>) -> Value {
+        let mut blob = b"GP\0\x01".to_vec();
+        blob.extend(4326_i32.to_le_bytes());
+        blob.extend(wkb);
+        Value::Blob(blob)
+    }
+
+    fn wkb(kind: u32, counts: &[u32], coordinates: &[f64]) -> Vec<u8> {
+        let mut out = vec![1];
+        out.extend(kind.to_le_bytes());
+        for count in counts {
+            out.extend(count.to_le_bytes());
+        }
+        for value in coordinates {
+            out.extend(value.to_le_bytes());
+        }
+        out
+    }
+
+    fn layer(geometry_type: &str, declaration: &str, rows: Vec<(i64, Vec<Value>)>, min_x: Value) -> tempfile::NamedTempFile {
+        let tables = vec![
+            table(
+                "gpkg_contents",
+                "table_name TEXT PRIMARY KEY, data_type TEXT, min_x DOUBLE",
+                vec![(1, vec![text("layer"), text("features"), min_x])],
+            ),
+            table(
+                "gpkg_geometry_columns",
+                "table_name TEXT, column_name TEXT, geometry_type_name TEXT, srs_id INTEGER, z TINYINT, m TINYINT",
+                vec![(1, vec![text("layer"), text("shape"), text(geometry_type), Value::Int(4326), Value::Int(0), Value::Int(0)])],
+            ),
+            table(
+                "gpkg_spatial_ref_sys",
+                "srs_id INTEGER PRIMARY KEY, organization TEXT, organization_coordsys_id INTEGER, definition TEXT",
+                vec![(4326, vec![Value::Null, text("EPSG"), Value::Int(4326), text("stored definition")])],
+            ),
+            table("layer", declaration, rows),
+        ];
+        temporary(".gpkg", &write_database(&tables, &[], 10400, 0x47504b47).unwrap())
+    }
+
+    #[test]
+    fn geometry_collection_columns_accept_multipart_subtypes_only() {
+        let square = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0];
+        let mut multipolygon = wkb(6, &[1], &[]);
+        multipolygon.extend(wkb(3, &[1, 4], &square));
+        let file = layer(
+            "GEOMETRYCOLLECTION",
+            "id INTEGER PRIMARY KEY, shape GEOMETRYCOLLECTION",
+            vec![(1, vec![Value::Null, gp(multipolygon)])],
+            Value::Real(0.0),
+        );
+        let mut cursor = FeatureCursor::open(file.path(), None, Default::default()).unwrap();
+        let rows = cursor.read_batch(8, GeometryRead::Decode).unwrap().unwrap().features;
+        assert!(matches!(rows[0].geometry, Some(Geometry::MultiPolygon(_))));
+        assert!(matches!(cursor.reread(&rows[0].locator, GeometryRead::Decode).unwrap().geometry, Some(Geometry::MultiPolygon(_))));
+
+        let line = wkb(2, &[2], &[0.0, 0.0, 1.0, 1.0]);
+        let file = layer("POINT", "id INTEGER PRIMARY KEY, shape POINT", vec![(1, vec![Value::Null, gp(line)])], Value::Real(0.0));
+        let mut cursor = FeatureCursor::open(file.path(), None, Default::default()).unwrap();
+        assert!(matches!(cursor.read_batch(8, GeometryRead::Decode), Err(Error::InvalidData(_))));
+    }
+
+    #[test]
+    fn boolean_literal_defaults_fill_records_written_before_the_column() {
+        let file = layer(
+            "POINT",
+            "id INTEGER PRIMARY KEY, shape POINT, label TEXT, flag BOOLEAN NOT NULL DEFAULT TRUE, off BOOLEAN DEFAULT false",
+            vec![(1, vec![Value::Null, Value::Null, text("old")])],
+            Value::Real(0.0),
+        );
+        let mut cursor = FeatureCursor::open(file.path(), None, Default::default()).unwrap();
+        let rows = cursor.read_batch(8, GeometryRead::Decode).unwrap().unwrap().features;
+        assert_eq!(rows[0].attributes, [FieldValue::Text("old".into()), FieldValue::Boolean(true), FieldValue::Boolean(false)]);
+    }
+
+    #[test]
+    fn stored_nan_reads_as_null_in_metadata_and_is_refused_as_an_attribute() {
+        let declaration = "id INTEGER PRIMARY KEY, shape POINT, value DOUBLE";
+        let file = layer("POINT", declaration, vec![(1, vec![Value::Null, Value::Null, Value::Real(1.5)])], Value::Real(f64::NAN));
+        let mut cursor = FeatureCursor::open(file.path(), None, Default::default()).unwrap();
+        let rows = cursor.read_batch(8, GeometryRead::Omit).unwrap().unwrap().features;
+        assert_eq!(rows[0].attributes, [FieldValue::Float(1.5)]);
+
+        let file = layer("POINT", declaration, vec![(1, vec![Value::Null, Value::Null, Value::Real(f64::NAN)])], Value::Real(0.0));
+        let mut cursor = FeatureCursor::open(file.path(), None, Default::default()).unwrap();
+        let error = cursor.read_batch(8, GeometryRead::Omit).unwrap_err();
+        assert!(error.to_string().contains("NaN"), "{error}");
     }
 }

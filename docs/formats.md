@@ -1441,9 +1441,13 @@ geometry-column options to distinguish it from coordinate-like attributes.
   columns. Record and metadata limits are checked on encoded sizes, and the batch limit also
   charges decoded feature and value capacities. Each feature is also checked against that
   byte limit before allocating its decoded coordinates, parts, and attributes. The cursor
-  refuses values it cannot preserve,
-  such as oversized unsigned integers, unsupported geometry encodings, and WKB collections with
-  mixed dimensional declarations.
+  refuses values it cannot preserve, such as oversized unsigned integers, unsupported geometry
+  encodings, and WKB collections with mixed dimensional declarations. A GeoPackage REAL
+  attribute that stores NaN is refused, because SQLite and GDAL read it as NULL; SQLite itself
+  never stores one, so only other writers produce it. FlatGeobuf stores NaN as a value and keeps
+  it. A GeoPackage `GEOMETRYCOLLECTION` column also admits its multipart subtypes. Scans with
+  `GeometryRead::Omit` neither read nor validate stored geometries, so a geometry that a
+  decoding read refuses is reported only when that feature's geometry is decoded.
 - **Streaming**: GeoPackage, FlatGeobuf, GeoParquet, Shapefile, GeoJSON, GeoJSONSeq and CSV
   layers are read a chunk of features at a time (GeoPackages a leaf page of the table at a time,
   through the R-tree with `--spat`; GeoParquet a record batch at a time), and FlatGeobuf,

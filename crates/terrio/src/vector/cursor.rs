@@ -74,7 +74,10 @@ impl DecodeBudget {
 /// Whether to build geometries when reading features.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeometryRead {
-    /// Read attributes and locators without allocating decoded geometries.
+    /// Read attributes and locators without allocating decoded geometries. The stored geometry
+    /// is not read or validated: a GeoPackage scan skips the geometry column's payload, and a
+    /// FlatGeobuf scan skips the geometry table. A geometry that [`GeometryRead::Decode`]
+    /// refuses is reported only when it is decoded, for example by [`FeatureCursor::reread`].
     Omit,
     /// Preserve stored coordinates, including ring closing coordinates and Z/M ordinates.
     Decode,
@@ -171,6 +174,8 @@ pub struct FeatureCursor {
     ordinal: u64,
     finished: bool,
     scan_error: Option<Error>,
+    /// A batch was read but not delivered because the source check after it failed.
+    interrupted: bool,
 }
 
 enum Source {
@@ -225,7 +230,17 @@ impl FeatureCursor {
             _ => return Err(Error::disabled(if driver == "GPKG" { "sqlite" } else { "flatgeobuf" })),
         };
         snapshot.check()?;
-        Ok(Self { source, snapshot, schema, token: Arc::new(()), limits, ordinal: 0, finished: false, scan_error: None })
+        Ok(Self {
+            source,
+            snapshot,
+            schema,
+            token: Arc::new(()),
+            limits,
+            ordinal: 0,
+            finished: false,
+            scan_error: None,
+            interrupted: false,
+        })
     }
 
     /// Returns the stored schema without scanning any features.
@@ -235,10 +250,15 @@ impl FeatureCursor {
 
     /// Reads at most `max_features` features and at most [`CursorLimits::max_batch_bytes`].
     /// Returns `None` after the layer ends. A record exceeding a limit is refused. Any preceding
-    /// features are returned first, and the next call returns the scan error.
+    /// features are returned first, and the next call returns the scan error. If the source
+    /// check after reading a batch fails, the batch is not delivered and every later call fails:
+    /// reopen the cursor to scan again.
     pub fn read_batch(&mut self, max_features: usize, geometry: GeometryRead) -> Result<Option<FeatureBatch>> {
         if max_features == 0 {
             return Err(Error::InvalidArgument("feature cursor batch size must be positive".into()));
+        }
+        if self.interrupted {
+            return Err(Error::InvalidData("feature cursor scan was interrupted after an undelivered batch; reopen the cursor".into()));
         }
         self.snapshot.check()?;
         if let Some(error) = self.scan_error.take() {
@@ -255,7 +275,11 @@ impl FeatureCursor {
                 }
             }
         }
-        self.snapshot.check()?;
+        if let Err(error) = self.snapshot.check() {
+            // The scan has advanced past rows the caller never receives.
+            self.interrupted |= !batch.features.is_empty();
+            return Err(error);
+        }
         if batch.features.is_empty() {
             return self.scan_error.take().map_or(Ok(None), Err);
         }
@@ -411,6 +435,9 @@ struct Snapshot {
     metadata: std::fs::Metadata,
     sidecars: Option<[PathBuf; 2]>,
     changed: bool,
+    /// Injected outcomes of the next checks: `Some(message)` fails that check.
+    #[cfg(test)]
+    fail_next_checks: Option<std::vec::IntoIter<Option<&'static str>>>,
 }
 
 impl Snapshot {
@@ -439,7 +466,14 @@ impl Snapshot {
                 PathBuf::from(sidecar)
             })
         });
-        let snapshot = Self { file, metadata, sidecars, changed: false };
+        let snapshot = Self {
+            file,
+            metadata,
+            sidecars,
+            changed: false,
+            #[cfg(test)]
+            fail_next_checks: None,
+        };
         if snapshot.has_sidecar()? {
             return Err(Error::Unsupported("feature cursor requires a checkpointed GeoPackage without a rollback journal".into()));
         }
@@ -447,6 +481,10 @@ impl Snapshot {
     }
 
     fn check(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(error) = self.fail_next_checks.as_mut().and_then(Iterator::next).flatten() {
+            return Err(Error::Io(std::io::Error::other(error)));
+        }
         if !self.changed {
             let current = self.file.metadata()?;
             self.changed = !same_revision(&self.metadata, &current)? || self.has_sidecar()?;

@@ -1,4 +1,8 @@
 //! Explicit real-file cross-reads through the public Rust API against the installed GDAL/OGR.
+//!
+//! Reference: GDAL 3.12.1 and 3.10.3 Python bindings. Both sides are normalized to one JSON
+//! form before comparison: Boolean values as integers 0 and 1, binary values as lowercase hex,
+//! dates as `YYYY-MM-DD` and date-times in GDAL's ISO 8601 form.
 #![cfg(fs)]
 
 use serde_json::{Value, json};
@@ -20,6 +24,23 @@ layer = source.GetLayer(0)
 definition = layer.GetLayerDefn()
 fields = [definition.GetFieldDefn(i) for i in range(definition.GetFieldCount())]
 srs = layer.GetSpatialRef()
+
+
+def normalized(feature, index):
+    # GetField reports these types differently across GDAL versions; use one JSON form.
+    if not feature.IsFieldSetAndNotNull(index):
+        return None
+    kind = fields[index].GetType()
+    if kind == ogr.OFTBinary:
+        return feature.GetFieldAsBinary(index).hex()
+    if kind == ogr.OFTDate:
+        return feature.GetFieldAsString(index).replace('/', '-')
+    if kind == ogr.OFTDateTime:
+        return feature.GetFieldAsISO8601DateTime(index)
+    value = feature.GetField(index)
+    return int(value) if isinstance(value, bool) else value
+
+
 print(json.dumps({
     'count': layer.GetFeatureCount(),
     'fields': [[field.GetName(), field.GetTypeName()] for field in fields],
@@ -29,7 +50,7 @@ for feature in layer:
     geometry = feature.GetGeometryRef()
     print(json.dumps({
         'fid': feature.GetFID(),
-        'values': [feature.GetField(i) for i in range(len(fields))],
+        'values': [normalized(feature, i) for i in range(len(fields))],
         'wkb': geometry.ExportToIsoWkb(ogr.wkbNDR).hex() if geometry is not None else None,
     }))
 "#;
@@ -39,7 +60,7 @@ fn value(value: &FieldValue) -> Value {
         FieldValue::Integer(i) => json!(i),
         FieldValue::Float(f) => json!(f),
         FieldValue::Text(s) | FieldValue::Date(s) | FieldValue::DateTime(s) => json!(s),
-        FieldValue::Boolean(b) => json!(b),
+        FieldValue::Boolean(b) => json!(i64::from(*b)),
         FieldValue::Blob(b) => json!(hex(b)),
         FieldValue::Null => Value::Null,
     }

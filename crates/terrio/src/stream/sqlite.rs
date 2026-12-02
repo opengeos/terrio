@@ -2,6 +2,7 @@
 //! feature tables of GeoPackages larger than memory are read a leaf page at a time.
 
 use crate::drivers::sqlite::{self, PageSet, SchemaEntry, Table, Value, bad, cell_pointer, varint};
+use crate::drivers::sqlite_repack::RecordMode;
 use crate::drivers::vector::gpkg_read::Tables;
 use crate::vector::cursor::DecodeBudget;
 use crate::{Error, Result};
@@ -113,7 +114,7 @@ impl FileDb {
             let mut cursor = db.record_cursor(1);
             while let Some((_, size)) = cursor.peek(&db)? {
                 spend_metadata(bytes, size)?;
-                entries.push(entry(&db.decode_projected(&cursor.read(&db)?, 5, None, None)?));
+                entries.push(entry(&db.decode_projected(&cursor.read(&db)?, RecordMode::Strict, 5, None, None)?));
                 cursor.advance();
             }
         } else {
@@ -436,7 +437,7 @@ impl FileDb {
         let mut rows = Vec::new();
         while let Some((rowid, size)) = cursor.peek(self)? {
             spend_metadata(bytes, size)?;
-            let mut values = self.decode_projected(&cursor.read(self)?, columns.len(), None, None)?;
+            let mut values = self.decode_projected(&cursor.read(self)?, RecordMode::Strict, columns.len(), None, None)?;
             if let Some(i) = schema.rowid_alias {
                 values.resize(columns.len(), Value::Null);
                 values[i] = Value::Int(rowid);
@@ -447,15 +448,17 @@ impl FileDb {
         Ok(Some(Table { columns, rows }))
     }
 
-    /// Strict record decoding with an optional field omitted before allocating its value.
+    /// Decodes at most `columns` fields as `mode` says, with an optional field omitted before
+    /// allocating its value.
     pub(crate) fn decode_projected(
         &self,
         payload: &[u8],
+        mode: RecordMode,
         columns: usize,
         omit: Option<usize>,
         budget: Option<&mut DecodeBudget>,
     ) -> Result<Vec<Value>> {
-        crate::drivers::sqlite_repack::decode_record_projected(payload, self.encoding, columns, omit, budget)
+        crate::drivers::sqlite_repack::decode_record_projected(payload, self.encoding, mode, columns, omit, budget)
     }
 
     /// Decodes a record for reading, as [`crate::drivers::sqlite::Db::decode_record`] does.
@@ -675,13 +678,14 @@ impl Tables for FileDb {
     }
 
     fn lookup(&self, root: u32, rowid: i64) -> Result<Option<Vec<u8>>> {
-        self.lookup_bounded(root, rowid, usize::MAX).map(|record| record.map(|(_, payload)| payload))
+        self.lookup_bounded(root, rowid, None).map(|record| record.map(|(_, payload)| payload))
     }
 }
 
 impl FileDb {
-    /// Looks up an encoded record with its payload limit checked before overflow allocation.
-    pub(crate) fn lookup_bounded(&self, root: u32, rowid: i64, limit: usize) -> Result<Option<(usize, Vec<u8>)>> {
+    /// Looks up an encoded record. A payload `limit`, when given, is checked before overflow
+    /// allocation, and the payload buffer is then allocated once at its full size.
+    pub(crate) fn lookup_bounded(&self, root: u32, rowid: i64, limit: Option<usize>) -> Result<Option<(usize, Vec<u8>)>> {
         let mut path = self.lookup_path.lock().map_err(|_| bad("page path lock"))?;
         let mut n = root;
         for depth in 0..64 {
@@ -696,8 +700,10 @@ impl FileDb {
                 0x0d => {
                     return match sqlite::table_leaf_find(page, n, self.usable, rowid)? {
                         Some(cell) => {
-                            crate::vector::cursor::check_size(cell.payload_size, limit, "stored GeoPackage feature record")?;
-                            self.payload(n, page, cell.payload_start, cell.payload_size, limit != usize::MAX)
+                            if let Some(limit) = limit {
+                                crate::vector::cursor::check_size(cell.payload_size, limit, "stored GeoPackage feature record")?;
+                            }
+                            self.payload(n, page, cell.payload_start, cell.payload_size, limit.is_some())
                                 .map(|payload| Some((cell.payload_size, payload)))
                         }
                         None => Ok(None),

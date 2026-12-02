@@ -3536,7 +3536,15 @@ def suite_gpkg(ctx):
 
 
 def suite_vector_cursor(ctx):
-    suite = Suite("vector-cursor", "Declared vector feature cursors", "GDAL/OGR",
+    """Compare Rust feature cursors with GDAL/OGR on real FlatGeobuf and GeoPackage files.
+
+    Args:
+        ctx: Conformance execution context.
+
+    Returns:
+        Suite: Declared field, CRS, native ID, value and ISO WKB comparisons.
+    """
+    suite = Suite("vector-cursor", "Declared vector feature cursors", "GDAL/OGR 3.12.1",
                   "Real county and Natural Earth data. Field names and types, authority code, native IDs, "
                   "values and ISO WKB checked on indexed/unindexed FlatGeobuf and GeoPackage.")
     if missing_modules("osgeo"):
@@ -3546,8 +3554,10 @@ def suite_vector_cursor(ctx):
     if missing := [name for name in needed if not os.path.isfile(os.path.join(ctx.data, name))]:
         suite.skipped = "needs " + ", ".join(missing)
         return suite
+    # Cargo runs the test from the package directory, so a relative data path would not resolve.
+    env = {"TERRIO_TEST_DATA": os.path.abspath(ctx.data), "GDAL_PYTHON": sys.executable}
     code, out, err = run(["cargo", "test", "--locked", "-p", "terrio", "--test", "vector_cursor_reference",
-                          "--", "--ignored", "--nocapture"], {"TERRIO_TEST_DATA": ctx.data, "GDAL_PYTHON": sys.executable})
+                          "--", "--ignored", "--nocapture"], env)
     for name, label in (("UScounties.fgb", "Indexed FlatGeobuf"), ("countries.gpkg", "GeoPackage"),
                         ("unindexed.fgb", "Unindexed FlatGeobuf")):
         matched = next((line for line in out.splitlines() if f"{name}:" in line and "matched OGR" in line), None)

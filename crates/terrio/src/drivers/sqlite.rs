@@ -1514,6 +1514,13 @@ pub(crate) fn column_defaults(sql: &str) -> Vec<Option<Value>> {
             if token.eq_ignore_ascii_case("NULL") {
                 return Some(Value::Null);
             }
+            // SQLite stores the TRUE and FALSE keywords as the integers 1 and 0.
+            if token.eq_ignore_ascii_case("TRUE") {
+                return Some(Value::Int(1));
+            }
+            if token.eq_ignore_ascii_case("FALSE") {
+                return Some(Value::Int(0));
+            }
             if let Ok(i) = token.parse::<i64>() {
                 return Some(Value::Int(i));
             }
@@ -2095,6 +2102,10 @@ mod tests {
         assert_eq!(
             column_defaults("CREATE TABLE t (a TEXT DEFAULT 'it''s', b INTEGER DEFAULT 3, c REAL DEFAULT (1+1), d TEXT)"),
             vec![Some(Value::Text("it's".into())), Some(Value::Int(3)), None, None]
+        );
+        assert_eq!(
+            column_defaults("CREATE TABLE t (a BOOLEAN DEFAULT TRUE, b BOOLEAN DEFAULT false, c BOOLEAN NOT NULL DEFAULT True)"),
+            vec![Some(Value::Int(1)), Some(Value::Int(0)), Some(Value::Int(1))]
         );
     }
 

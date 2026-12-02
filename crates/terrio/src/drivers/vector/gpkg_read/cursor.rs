@@ -3,12 +3,13 @@
 
 use super::{bad, geometry_type};
 use crate::drivers::sqlite::{self, Table, Value};
+use crate::drivers::sqlite_repack::RecordMode;
 use crate::drivers::vector::wkb::from_wkb_exact;
 use crate::gpkg_validation::schema::{Column, Schema};
 use crate::stream::sqlite::{FileDb, RecordCursor};
 use crate::vector::cursor::{CursorLimits, DecodeBudget, Decoded, GeometryRead, Position, Record};
 use crate::vector::schema::{DeclaredCrs, DeclaredField, DeclaredGeometry, DeclaredSchema, Dimension, FieldKind};
-use crate::{Error, FieldValue, Geometry, Result};
+use crate::{Error, FieldValue, Geometry, GeometryType, Result};
 use std::fs::File;
 
 pub(crate) struct GeoPackageCursor {
@@ -125,7 +126,7 @@ impl GeoPackageCursor {
     pub(crate) fn reread(&self, position: Position, geometry: GeometryRead, limits: CursorLimits) -> Result<(usize, Decoded)> {
         let id = rowid(position)?;
         let (size, payload) =
-            self.db.lookup_bounded(self.root, id, limits.record_limit())?.ok_or_else(|| bad("located feature is missing"))?;
+            self.db.lookup_bounded(self.root, id, Some(limits.record_limit()))?.ok_or_else(|| bad("located feature is missing"))?;
         Ok((size, self.decode_payload(&payload, id, geometry, &mut limits.decode_budget(size)?)?))
     }
 
@@ -133,7 +134,7 @@ impl GeoPackageCursor {
         let geom_col = self.layout.geometry.as_ref();
         let omit = geom_col.filter(|_| geometry == GeometryRead::Omit).map(|g| g.index);
         budget.claim_vec::<FieldValue>(self.layout.fields.len())?;
-        let mut row = self.db.decode_projected(payload, self.layout.columns, omit, Some(budget))?;
+        let mut row = self.db.decode_projected(payload, RecordMode::Preserving, self.layout.columns, omit, Some(budget))?;
         let mut attributes = Vec::with_capacity(self.layout.fields.len());
         for field in &self.layout.fields {
             let value = match row.get_mut(field.index) {
@@ -330,7 +331,7 @@ fn geometry_value(bytes: &[u8], column: &GeometryColumn, budget: &mut DecodeBudg
         Dimension::Required => present,
         Dimension::Optional => true,
     };
-    if column.declaration.kind.is_some_and(|kind| kind != geometry.geom_type())
+    if column.declaration.kind.is_some_and(|kind| !assignable(geometry.geom_type(), kind))
         || !accepts(column.declaration.z, dimensions.0)
         || !accepts(column.declaration.m, dimensions.1)
     {
@@ -341,4 +342,12 @@ fn geometry_value(bytes: &[u8], column: &GeometryColumn, budget: &mut DecodeBudg
         return Err(bad("empty geometry flag on nonempty WKB"));
     }
     Ok((geometry, dimensions))
+}
+
+/// A concrete GeoPackage geometry declaration admits its own type and its subtypes. Among the
+/// representable types, only GeometryCollection has subtypes: the three multipart types.
+fn assignable(actual: GeometryType, declared: GeometryType) -> bool {
+    actual == declared
+        || (declared == GeometryType::GeometryCollection
+            && matches!(actual, GeometryType::MultiPoint | GeometryType::MultiLineString | GeometryType::MultiPolygon))
 }
