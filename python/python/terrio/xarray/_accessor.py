@@ -2077,13 +2077,13 @@ class TerrioArray(XRasterBase):
         return _terrio.polygonize(_ops.to_raster(self._obj), **kwargs)
 
     def contour(self, **kwargs: Any) -> _terrio.Layer:
-        """Contour lines with `terrio.contour`.
+        """Contour lines, or polygons between levels, with `terrio.contour`.
 
         Args:
-            **kwargs: Options of `terrio.contour` (`interval`, `levels`, `offset`, ...).
+            **kwargs: Options of `terrio.contour` (`interval`, `levels`, `offset`, `polygons`, ...).
 
         Returns:
-            terrio.Layer: The contour lines.
+            terrio.Layer: The contour lines or polygons.
         """
         return _terrio.contour(_ops.to_raster(self._obj), **kwargs)
 

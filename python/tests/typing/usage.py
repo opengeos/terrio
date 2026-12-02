@@ -176,6 +176,10 @@ def vectors(tmp: Path, raster: terrio.Raster) -> None:
     _ = algebra.to_geojson()
 
     contours: terrio.Layer = terrio.contour(raster, interval=10, with_z=True)
+    bands: terrio.Layer = terrio.contour(
+        raster, levels=["min", 100, "max"], polygons=True, max_field_name="top"
+    )
+    _ = bands.to_geojson()
     footprint: terrio.Layer = terrio.footprint(
         raster, bands=[1], intersection=True, attributes={"source": "typed"}
     )

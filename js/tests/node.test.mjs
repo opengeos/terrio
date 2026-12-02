@@ -5137,6 +5137,21 @@ test("contour exposes band selection, elevation fields and 3D vertices", () => {
 
 });
 
+test("contour writes gdal_contour -p polygons between levels", () => {
+  const source=terrio.rasterFromArray(new Float64Array([0,0,0,0,10,0,0,0,0]),3,3,[0,1,0,3,0,-1],"EPSG:4326");
+  const bands=terrio.contour(source,{levels:["min",5,"MAX"],polygons:true,withZ:true,minFieldName:"lo",maxFieldName:"hi"}).toGeoJSON().features;
+  assert.deepEqual(bands.map(f=>[f.properties.ID,f.properties.lo,f.properties.hi]),[[0,0,5],[1,5,10]]);
+  for (const f of bands) {
+    assert.equal(f.geometry.type,"MultiPolygon");
+    assert.ok(f.geometry.coordinates.flat(2).every(p=>p[2]===f.properties.hi));
+  }
+  const upper=terrio.contour(source,{expBase:2,polygons:true}).toGeoJSON().features.map(f=>f.properties.ELEV_MAX);
+  assert.deepEqual(upper,[1,2,4,8,10]);
+  assert.throws(()=>terrio.contour(source,{levels:["lowest"],polygons:true}),/invalid contour level/);
+  assert.throws(()=>terrio.contour(source,{interval:2,expBase:2}),/exponential base/);
+  assert.throws(()=>terrio.contour(source,{expBase:null}),/cannot be null/);
+});
+
 test("footprint exposes mask, band combination and explicit attributes", () => {
   const source=terrio.rasterFromArray(new Uint8Array([1,0,0,0,0,1,0,0]),2,2,[0,1,0,2,0,-1],"EPSG:4326",0);
   const geo=result=>result.toGeoJSON();
