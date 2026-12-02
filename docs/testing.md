@@ -135,6 +135,20 @@ behavior with HTTP ranges and a one-row conversion limit. Remote conversion
 regressions also check credentialed STAC policy refusal before any request and
 removal of a partial output after a corrupt Parquet page fails decoding.
 
+A bbox read of a GeoParquet file with a covering column through the Arrow stream
+(`open_geoparquet`, `terrio.pyogrio`, `open_stream(bbox=...)`) reads the covering
+column of the candidate row groups when it opens, then the other columns of the
+row groups with rows in the rectangle only. Like the predicate pass, it reads the
+covering column of every candidate before the first batch.
+`cargo test -p terrio --lib a_remote_bbox_read_fetches_only_the_covering_column`
+checks over HTTP that row groups whose statistics overlap the rectangle but hold
+none of its rows fetch no more of their other columns than the block or two a
+neighbouring read covers. The covering column is announced to
+the prefetcher within its budget
+(`the_covering_pass_announces_within_the_prefetchers_budget`), and a failed
+announcement loses only its prefetch
+(`a_failed_covering_announcement_does_not_fail_the_open`).
+
 ## Repeated GeoParquet columns through Arrow
 
 `python -m pytest python/tests/test_vector_duplicate_columns.py python/tests/test_pyogrio_arrow.py`
