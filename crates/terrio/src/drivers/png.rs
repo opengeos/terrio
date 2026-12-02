@@ -795,9 +795,9 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
 /// output, see [`crate::jpeg`]).
 pub(crate) fn read_jpeg(path: &Path) -> Result<RasterDataset> {
     let bytes = std::fs::read(path)?;
-    // What a baseline frame header declares, before the scans are decoded (see `crate::declared`);
-    // other frames are checked once decoded.
-    if let Ok((cols, rows, bands)) = crate::jpeg::frame_dimensions(&bytes) {
+    // What the frame header declares (any frame type, progressive included), before the scans
+    // are decoded (see `crate::declared`).
+    if let Ok((cols, rows, bands)) = crate::jpeg::declared_frame_dimensions(&bytes) {
         crate::declared::check(cols, rows, bands, DataType::U8, false)?;
     }
     let img = crate::jpeg::decode_file(&bytes).map_err(|e| {
@@ -1073,6 +1073,24 @@ pub(crate) fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The eager JPEG reader checks what a progressive frame header declares before decoding: a
+    /// header declaring 30000 x 20000 x 3 bytes is refused naming the bound, not decoded.
+    #[test]
+    fn read_jpeg_bounds_progressive_frames_from_their_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progressive.jpg");
+        // SOF2 (progressive), 8-bit, 20000 rows x 30000 columns, 3 components; no scans.
+        let header = [0xff, 0xd8, 0xff, 0xc2, 0, 17, 8, 0x4e, 0x20, 0x75, 0x30, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 0xff, 0xd9];
+        std::fs::write(&path, header).unwrap();
+        let refused = crate::config::with_options(&[(crate::declared::MAX_DECLARED_BYTES_OPTION, "1000000")], || read_jpeg(&path));
+        let declared = format!("{} bytes", 30000u64 * 20000 * 3);
+        assert!(
+            matches!(&refused, Err(Error::ResourceLimit(m)) if m.contains(crate::declared::MAX_DECLARED_BYTES_OPTION) && m.contains(&declared)),
+            "{:?}",
+            refused.err()
+        );
+    }
 
     /// Appends a PNG chunk of `kind` and `data`, with its IEEE CRC-32, to `out`.
     fn chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {

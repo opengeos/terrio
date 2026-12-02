@@ -683,6 +683,28 @@ fn declared_allowed(opened: Result<Option<LazyRaster>>) -> Result<Option<LazyRas
     Ok(opened)
 }
 
+/// Refuses an eager raster `r` opened from `path` that declares more than `budget` has left.
+fn check_eager_budget(r: &LazyRaster, path: &str, budget: &crate::declared::EagerBudget) -> Result<()> {
+    let bytes = crate::declared::lazy_declared_bytes(r);
+    if bytes > u128::from(budget.available()) {
+        let shown = if r.is_complex() { r.band_count() / 2 } else { r.band_count() };
+        return Err(naming_eager_file(
+            budget.refusal(Some(&format!("{} x {} pixels in {shown} band(s), {bytes} bytes", r.width(), r.height()))),
+            path,
+        ));
+    }
+    Ok(())
+}
+
+/// Names `path` in an eager budget's [`Error::ResourceLimit`], which [`crate::declared`] words
+/// without the file it was checking.
+fn naming_eager_file(err: Error, path: &str) -> Error {
+    match err {
+        Error::ResourceLimit(msg) => Error::ResourceLimit(format!("'{path}': {msg}")),
+        other => other,
+    }
+}
+
 impl LazyRaster {
     pub(crate) fn enter_asset_read(&self) -> Result<Option<crate::stac::AssetReadScope>> {
         self.asset_policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()
@@ -822,13 +844,26 @@ impl LazyRaster {
     /// [`Error::ResourceLimit`] naming the option: from its headers, before any pixel is read,
     /// where its reader reads headers first.
     pub fn open(path: &str) -> Result<Self> {
+        Self::open_budgeted(path, None)
+    }
+
+    /// [`LazyRaster::open`], an eager-only format bounded by `eager_budget` when one is given
+    /// ([`LazyRaster::open_with_eager_budget`]).
+    fn open_budgeted(path: &str, eager_budget: Option<&crate::declared::EagerBudget>) -> Result<Self> {
         let policy = crate::stac::AssetReadPolicy::nested(path)?;
         let _scope = policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()?;
         crate::formats::check_allowed(path, Some(crate::formats::Kind::Raster))?;
         // A missing file, or a directory, is named in the error.
-        let mut r = Self::open_without_sidecars(path).map_err(|e| e.naming_local_file(path))?;
+        let mut r = Self::open_without_sidecars(path, eager_budget).map_err(|e| e.naming_local_file(path))?;
         // What it declares, from its header (a format read whole was checked when it was read).
         crate::declared::check_lazy(&r)?;
+        // A raster read whole, whether by an eager-only reader or by a lazy opener that reads its
+        // target whole (a `STAC:` asset): within what the budget has left.
+        if let Some(budget) = eager_budget
+            && !r.is_lazy()
+        {
+            check_eager_budget(&r, path, budget)?;
+        }
         r.find_sidecar_ovr(path)?;
         r.find_sidecar_mask(path)?;
         if r.asset_policy.is_none() {
@@ -952,47 +987,79 @@ impl LazyRaster {
         Ok(())
     }
 
-    fn open_without_sidecars(path: &str) -> Result<Self> {
+    /// Opens a raster like [`LazyRaster::open`], bounding eager-only formats (formats decoded
+    /// whole into memory rather than read lazily) to what `budget` has left. Lazy formats bypass
+    /// the budget and continue to follow any caller-configured `TERRIO_MAX_DECLARED_BYTES`; a VRT
+    /// carries `budget` into its sources. A budget with nothing left refuses eager-only formats
+    /// without decoding.
+    ///
+    /// The budget bounds memory before pixel decoding for readers that check what their header
+    /// declares on the calling thread ([`crate::declared::check`], under
+    /// [`crate::declared::EagerBudget::scope`]): including JPEG, whose every frame type is checked
+    /// from its header. A reader that decodes without such a check is refused by a size check once
+    /// opened, after its decode.
+    pub(crate) fn open_with_eager_budget(path: &str, budget: &crate::declared::EagerBudget) -> Result<Self> {
+        Self::open_budgeted(path, Some(budget))
+    }
+
+    fn open_without_sidecars(path: &str, eager_budget: Option<&crate::declared::EagerBudget>) -> Result<Self> {
+        if let Some(r) = Self::open_lazy_without_sidecars(path, eager_budget)? {
+            return Ok(r);
+        }
+        let Some(budget) = eager_budget else { return Self::open_eager_without_sidecars(path) };
+        if budget.available() == 0 {
+            return Err(naming_eager_file(budget.refusal(None), path));
+        }
+        budget.scope(|| Self::open_eager_without_sidecars(path)).map_err(|e| naming_eager_file(e, path))
+    }
+
+    fn open_lazy_without_sidecars(path: &str, eager_budget: Option<&crate::declared::EagerBudget>) -> Result<Option<Self>> {
         if let Some(result) = crate::catalog::open_lazy(path) {
-            return result;
+            return result.map(Some);
         }
-        if let Some(result) = crate::stac::open_lazy(path) {
-            return result;
+        if let Some(result) = crate::stac::open_lazy_with_eager_budget(path, eager_budget) {
+            return result.map(Some);
         }
-        if crate::dataset::is_vrt_location(path) {
-            return crate::ops::vrt::open_virtual_raster(path);
+        // Under an eager budget, a local VRT identified by its content (whatever its name) is read
+        // by window too, so the budget reaches its sources.
+        if crate::dataset::is_vrt_location(path) || (eager_budget.is_some() && is_local_vrt(path)) {
+            return crate::ops::vrt::open_virtual_raster_with_eager_budget(path, eager_budget).map(Some);
         }
         if let Some(result) = crate::drivers::open_lazy(path) {
-            return result;
+            return result.map(Some);
         }
         // GeoPackage rasters open here rather than in `drivers::open_lazy`, which `info` uses for a
         // file's whole dataset: `info` lists a GeoPackage's vector layers and raster tables.
         #[cfg(feature = "sqlite")]
         if let Some(result) = crate::drivers::gpkg::open_lazy(path) {
-            return result;
+            return result.map(Some);
         }
         #[cfg(feature = "tiles")]
         if let Some(t) = crate::tiles::raster::open_lazy(path)? {
-            return Ok(Self::from_tiles(t));
+            return Ok(Some(Self::from_tiles(t)));
         }
         // `LazyRaster::open` checks what it declares before looking for a sidecar mask, and looks
         // for the `.ovr`'s own mask once it knows whether the base has a `.msk`.
-        match Self::open_tiff_using(path, TiffReadLimits::from_config, true)? {
-            Some(r) => Ok(r),
-            // A local VRT whatever its name, as GDAL's VRT driver identifies it by its content,
-            // read as a `.vrt` is. An allow-list without VRT has refused it.
-            None if is_local_vrt(path) => crate::ops::vrt::read_vrt(path).map(|ds| Self {
+        Self::open_tiff_using(path, TiffReadLimits::from_config, true)
+    }
+
+    fn open_eager_without_sidecars(path: &str) -> Result<Self> {
+        // A local VRT whatever its name, as GDAL's VRT driver identifies it by its content,
+        // read as a `.vrt` is. An allow-list without VRT has refused it.
+        if is_local_vrt(path) {
+            crate::ops::vrt::read_vrt(path).map(|ds| Self {
                 inner: Inner::Memory(Arc::new(ds)),
                 sidecar_mask: None,
                 sidecar_ovr: None,
                 asset_policy: crate::stac::AssetReadPolicy::current(),
-            }),
-            None => crate::open_raster(path).map(|ds| Self {
+            })
+        } else {
+            crate::open_raster(path).map(|ds| Self {
                 inner: Inner::Memory(Arc::new(ds)),
                 sidecar_mask: None,
                 sidecar_ovr: None,
                 asset_policy: crate::stac::AssetReadPolicy::current(),
-            }),
+            })
         }
     }
 

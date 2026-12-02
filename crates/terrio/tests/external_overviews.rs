@@ -1456,6 +1456,1024 @@ with open(os.path.join(d, "meta.json"), "w") as f:
     }
 }
 
+/// Builds a minimal valid ERDAS Imagine (`.img`) file of `cols` x `rows` Byte pixels in a single
+/// run-length-compressed block for self-contained tests without GDAL.
+fn minimal_imagine(cols: u32, rows: u32, values: &[u8]) -> Vec<u8> {
+    assert_eq!(values.len(), (cols * rows) as usize);
+    let mut block = Vec::with_capacity(13 + values.len());
+    block.extend(0i32.to_le_bytes()); // min
+    block.extend((-1i32).to_le_bytes()); // num_runs = -1 (uncompressed raw bytes)
+    block.extend(13i32.to_le_bytes()); // data offset
+    block.push(8); // 8 bits per pixel
+    block.extend_from_slice(values);
+    let mut b = vec![0u8; 1500 + block.len()];
+    let put = |b: &mut Vec<u8>, at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
+    put(&mut b, 0, b"EHFA_HEADER_TAG");
+    put(&mut b, 16, &32u32.to_le_bytes());
+    put(&mut b, 40, &100u32.to_le_bytes());
+    for (at, child, data, kind) in [(100, 300u32, 0u32, &b"root"[..]), (300, 500, 900, b"Eimg_Layer"), (500, 0, 1000, b"Edms_State")] {
+        put(&mut b, at + 12, &child.to_le_bytes());
+        put(&mut b, at + 16, &data.to_le_bytes());
+        put(&mut b, at + 88, kind);
+    }
+    put(&mut b, 900, &cols.to_le_bytes());
+    put(&mut b, 904, &rows.to_le_bytes());
+    put(&mut b, 910, &3u16.to_le_bytes()); // U8
+    put(&mut b, 912, &cols.to_le_bytes());
+    put(&mut b, 916, &rows.to_le_bytes());
+    put(&mut b, 1000, &1u32.to_le_bytes());
+    put(&mut b, 1014, &1u32.to_le_bytes());
+    put(&mut b, 1024, &1500u32.to_le_bytes());
+    put(&mut b, 1028, &(block.len() as u32).to_le_bytes());
+    put(&mut b, 1032, &1u16.to_le_bytes());
+    put(&mut b, 1034, &1u16.to_le_bytes());
+    put(&mut b, 1500, &block);
+    b
+}
+
+/// Writes a single-band Float32 AAIGrid, a format read only eagerly (whole into memory), and
+/// returns the bytes it declares.
+fn write_eager_asc(path: &std::path::Path, w: usize, h: usize, seed: usize) -> u64 {
+    let cfg = RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::F32, ..Default::default() };
+    let px: Vec<f32> = (0..w * h).map(|i| ((i * seed + 1) % 251) as f32).collect();
+    let ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::F32(px)).unwrap(), false);
+    terrio::write_raster_dataset(&ds, path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let r = terrio::open_raster_lazy(path.to_str().unwrap()).unwrap();
+    assert!(!r.is_lazy(), "AAIGrid is read eagerly");
+    (r.width() * r.height() * r.band_count() * r.data_type().size_bytes()) as u64
+}
+
+fn write_simple_vrt(vrt_path: &std::path::Path, src_name: &str, w: usize, h: usize, bands: usize, dtype: &str) {
+    let mut xml = format!("<VRTDataset rasterXSize=\"{w}\" rasterYSize=\"{h}\"><GeoTransform>0, 1, 0, {h}, 0, -1</GeoTransform>");
+    for b in 1..=bands {
+        xml.push_str(&format!(
+            "<VRTRasterBand dataType=\"{dtype}\" band=\"{b}\"><SimpleSource><SourceFilename relativeToVRT=\"1\">{src_name}</SourceFilename><SourceBand>{b}</SourceBand><SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{w}\" ySize=\"{h}\"/><DstRect xOff=\"0\" yOff=\"0\" xSize=\"{w}\" ySize=\"{h}\"/></SimpleSource></VRTRasterBand>"
+        ));
+    }
+    xml.push_str("</VRTDataset>");
+    std::fs::write(vrt_path, xml).unwrap();
+}
+
+/// Issue #1378: external overviews build cleanly beside read-only VRT, PNG (RGB, RGBA, paletted),
+/// JPEG, JP2, Imagine, ENVI and AAIGrid rasters, leaving source bytes untouched; internal
+/// overviews remain GeoTIFF-only.
+#[test]
+fn external_overviews_build_for_non_geotiff_formats_without_touching_readonly_sources() {
+    use terrio::formats::RasterDriver;
+    use terrio::ops::Resampling;
+    use terrio::ops::overview::{DeleteOptions, OverviewOptions, RefreshOptions, add_overviews, delete_overviews, refresh_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (33usize, 25usize);
+    let expected_sizes = vec![(17, 13), (9, 7)];
+
+    // 1. RGB U8 source fixtures: PNG, JPEG, JP2 (if feature enabled), plus VRT over a GeoTIFF.
+    let rgb_pixels: Vec<u8> = (0..3 * w * h).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+    let rgb_cfg = RasterConfig { cols: w, rows: h, bands: 3, data_type: DataType::U8, ..Default::default() };
+    let rgb_ds = RasterDataset::new(terrio::Raster::from_data_native(rgb_cfg, RasterData::U8(rgb_pixels)).unwrap(), false);
+
+    let tif_for_vrt = dir.path().join("base.tif");
+    terrio::write_raster_dataset(&rgb_ds, tif_for_vrt.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let vrt = dir.path().join("mosaic.vrt");
+    write_simple_vrt(&vrt, "base.tif", w, h, 3, "Byte");
+
+    let png_rgb = dir.path().join("rgb.png");
+    terrio::write_raster_dataset(&rgb_ds, png_rgb.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+
+    let jpg_rgb = dir.path().join("rgb.jpg");
+    terrio::write_raster_dataset(&rgb_ds, jpg_rgb.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+
+    // 2. RGBA U8 PNG (with transparent pixels)
+    let mut rgba_pixels: Vec<u8> = (0..4 * w * h).map(|i| ((i * 29 + 5) % 251) as u8).collect();
+    for i in 0..w * h {
+        rgba_pixels[3 * w * h + i] = if i % 5 == 0 { 0 } else { 255 };
+    }
+    let rgba_cfg = RasterConfig { cols: w, rows: h, bands: 4, data_type: DataType::U8, ..Default::default() };
+    let rgba_ds = RasterDataset::new(terrio::Raster::from_data_native(rgba_cfg, RasterData::U8(rgba_pixels)).unwrap(), false);
+    let png_rgba = dir.path().join("rgba.png");
+    terrio::write_raster_dataset(&rgba_ds, png_rgba.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+
+    // 3. ENVI (2-band Float32 with nodata -0.1)
+    let f32_pixels: Vec<f32> = (0..2 * w * h).map(|i| if i % 7 == 0 { -0.1_f32 } else { (i % 101) as f32 * 0.5 }).collect();
+    let f32_cfg = RasterConfig { cols: w, rows: h, bands: 2, data_type: DataType::F32, nodata: -0.1, ..Default::default() };
+    let f32_ds = RasterDataset::new(terrio::Raster::from_data_native(f32_cfg, RasterData::F32(f32_pixels)).unwrap(), true);
+    let envi = dir.path().join("grid.bin");
+    terrio::write_raster_dataset(
+        &f32_ds,
+        envi.to_str().unwrap(),
+        &RasterWriteOptions { driver: Some(RasterDriver::ENVI), ..Default::default() },
+    )
+    .unwrap();
+
+    // 4. AAIGrid (single-band Float32 with nodata)
+    let asc_pixels: Vec<f32> = (0..w * h).map(|i| if i % 9 == 0 { -9999.0 } else { (i % 53) as f32 + 1.5 }).collect();
+    let asc_cfg = RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::F32, nodata: -9999.0, ..Default::default() };
+    let asc_ds = RasterDataset::new(terrio::Raster::from_data_native(asc_cfg, RasterData::F32(asc_pixels)).unwrap(), true);
+    let asc = dir.path().join("grid.asc");
+    terrio::write_raster_dataset(&asc_ds, asc.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+
+    // 5. Imagine (.img)
+    let img = dir.path().join("grid.img");
+    let img_vals: Vec<u8> = (0..w * h).map(|i| ((i * 19 + 3) % 251) as u8).collect();
+    std::fs::write(&img, minimal_imagine(w as u32, h as u32, &img_vals)).unwrap();
+
+    #[cfg_attr(not(feature = "jp2"), allow(unused_mut))]
+    let mut cases: Vec<(&str, std::path::PathBuf, usize, DataType)> = vec![
+        ("vrt", vrt, 3, DataType::U8),
+        ("png_rgb", png_rgb, 3, DataType::U8),
+        ("jpg_rgb", jpg_rgb, 3, DataType::U8),
+        ("png_rgba", png_rgba, 4, DataType::U8),
+        ("envi", envi, 2, DataType::F32),
+        ("aaigrid", asc, 1, DataType::F32),
+        ("imagine", img, 1, DataType::U8),
+    ];
+
+    #[cfg(feature = "jp2")]
+    {
+        let jp2 = dir.path().join("rgb.jp2");
+        terrio::write_raster_dataset(&rgb_ds, jp2.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+        cases.push(("jp2", jp2, 3, DataType::U8));
+    }
+
+    let ext_opts = OverviewOptions {
+        external: true,
+        levels: vec![2, 4],
+        resampling: Resampling::Average,
+        compression: Some("DEFLATE".into()),
+        ..Default::default()
+    };
+
+    for (label, path, bands, dtype) in cases {
+        let name = path.to_str().unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        // Internal overviews remain GeoTIFF-only.
+        let int_err = add_overviews(name, &OverviewOptions { external: false, levels: vec![2], ..Default::default() }).unwrap_err();
+        assert!(matches!(int_err, terrio::Error::Unsupported(_)), "{label}: expected Unsupported, got {int_err:?}");
+
+        // Mark source file read-only (0o444 on Unix) before building external overviews.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+
+        let built = add_overviews(name, &ext_opts).unwrap();
+        assert_eq!(built, expected_sizes, "{label}");
+
+        // Source file bytes and read-only mode are untouched.
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{label}: source modified");
+        #[cfg(unix)]
+        assert!(std::fs::metadata(&path).unwrap().permissions().readonly(), "{label}: permissions changed");
+
+        // The .ovr sidecar is a valid multi-level TIFF with matching bands, type, and sizes.
+        let ovr_path = format!("{name}.ovr");
+        let ovr = terrio::LazyRaster::open(&ovr_path).unwrap();
+        assert_eq!((ovr.width(), ovr.height()), (17, 13), "{label}");
+        assert_eq!(ovr.overviews(), vec![(9, 7)], "{label}");
+        assert_eq!(ovr.band_count(), bands, "{label}");
+        assert_eq!(ovr.data_type(), dtype, "{label}");
+        if label == "png_rgba" {
+            assert_eq!(ovr.alpha_band(), Some(4), "{label}: alpha band missing in .ovr");
+        }
+        if label == "envi" {
+            assert_eq!(ovr.nodata(), Some(f64::from(-0.1_f32)), "{label}: nodata mismatch");
+        }
+        if label == "aaigrid" {
+            assert_eq!(ovr.nodata(), Some(-9999.0), "{label}: nodata mismatch");
+        }
+        drop(ovr);
+
+        // Opening the source raster directly exposes the newly built `.ovr` sidecar (#1377 + #1378).
+        let base = terrio::LazyRaster::open(name).unwrap();
+        assert_eq!(base.overviews(), expected_sizes, "{label}: LazyRaster::open did not attach built .ovr");
+        drop(base);
+
+        // Partial external refresh (bbox) on non-GeoTIFF sources returns Unsupported and leaves `.ovr` untouched.
+        let ovr_before = std::fs::read(&ovr_path).unwrap();
+        let partial_err =
+            refresh_overviews(name, &RefreshOptions { external: true, bbox: vec![[0.0, 0.0, 10.0, 10.0]], ..Default::default() })
+                .unwrap_err();
+        assert!(
+            matches!(partial_err, terrio::Error::Unsupported(_)),
+            "{label}: expected Unsupported for partial bbox refresh, got {partial_err:?}"
+        );
+        assert_eq!(std::fs::read(&ovr_path).unwrap(), ovr_before, "{label}: .ovr modified on unsupported partial refresh");
+
+        // Whole external refresh succeeds while source remains read-only.
+        let refreshed = refresh_overviews(name, &RefreshOptions { external: true, ..Default::default() }).unwrap();
+        assert_eq!(refreshed, expected_sizes, "{label}: refresh");
+
+        // External delete removes .ovr without touching source.
+        delete_overviews(name, &DeleteOptions { external: true, ..Default::default() }).unwrap();
+        assert!(!std::path::Path::new(&ovr_path).exists(), "{label}: .ovr not deleted");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{label}: source modified after delete");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+}
+
+/// Paletted PNG external overviews carry ColorMap (tag 320), work with nearest/mode, and refuse
+/// average with the same message as paletted GeoTIFFs.
+#[test]
+fn external_overviews_of_paletted_png_preserve_colormap_and_refuse_average() {
+    use terrio::ops::Resampling;
+    use terrio::ops::overview::{OverviewOptions, add_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (33usize, 25usize);
+    let palette = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]];
+    let values: Vec<u8> = (0..w * h).map(|i| (i * 3 % 4) as u8).collect();
+    let png = dir.path().join("pal.png");
+    {
+        let file = std::io::BufWriter::new(std::fs::File::create(&png).unwrap());
+        let mut enc = png::Encoder::new(file, w as u32, h as u32);
+        enc.set_color(png::ColorType::Indexed);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_palette(palette.iter().flat_map(|c| [c[0], c[1], c[2]]).collect::<Vec<u8>>());
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&values).unwrap();
+        writer.finish().unwrap();
+    }
+    let name = png.to_str().unwrap();
+
+    // Average is refused for palette images (GDAL averages RGB colors, not indices).
+    let avg_err =
+        add_overviews(name, &OverviewOptions { external: true, levels: vec![2], resampling: Resampling::Average, ..Default::default() })
+            .unwrap_err();
+    assert!(matches!(&avg_err, terrio::Error::Unsupported(m) if m.contains("palette")), "{avg_err}");
+    assert!(!std::path::Path::new(&format!("{name}.ovr")).exists());
+
+    // Nearest and Mode succeed and preserve the ColorMap tag in .ovr.
+    for method in [Resampling::Nearest, Resampling::Mode] {
+        let sizes =
+            add_overviews(name, &OverviewOptions { external: true, levels: vec![2, 4], resampling: method, ..Default::default() }).unwrap();
+        assert_eq!(sizes, vec![(17, 13), (9, 7)]);
+        let mut ovr = terrio::LazyRaster::open(&format!("{name}.ovr")).unwrap();
+        assert_eq!(ovr.header().band_color_interp(1), "Palette");
+        let ovr_ct = ovr.read().unwrap().color_table;
+        assert_eq!(&ovr_ct[..4], &palette[..]);
+    }
+}
+
+/// Non-GeoTIFF external overviews with a `.msk` sidecar write `.msk.ovr`, report monotonic
+/// progress, preserve both sidecars byte-for-byte on cancellation, and remove both on external
+/// `delete_overviews`.
+#[test]
+fn non_geotiff_external_overviews_progress_cancellation_and_msk_sidecar() {
+    use terrio::ops::Resampling;
+    use terrio::ops::overview::{DeleteOptions, OverviewOptions, add_overviews, add_overviews_with_progress, delete_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (67usize, 45usize);
+    let rgb_pixels: Vec<u8> = (0..3 * w * h).map(|i| ((i * 23 + 7) % 251) as u8).collect();
+    let cfg = RasterConfig { cols: w, rows: h, bands: 3, data_type: DataType::U8, ..Default::default() };
+    let ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::U8(rgb_pixels)).unwrap(), false);
+    let png = dir.path().join("masked.png");
+    terrio::write_raster_dataset(&ds, png.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+
+    // Create a per-dataset `.msk` sidecar beside the PNG.
+    let mask_cfg = RasterConfig {
+        cols: w,
+        rows: h,
+        bands: 1,
+        data_type: DataType::U8,
+        metadata: vec![("INTERNAL_MASK_FLAGS_1".into(), "2".into())],
+        ..Default::default()
+    };
+    let mask_vals: Vec<u8> = (0..w * h).map(|i| if (i / w) < 10 && (i % w) < 10 { 0 } else { 255 }).collect();
+    let mask_ds = RasterDataset::new(terrio::Raster::from_data_native(mask_cfg, RasterData::U8(mask_vals)).unwrap(), false);
+    let mask_tmp = dir.path().join("tmp.tif");
+    terrio::write_raster_dataset(&mask_ds, mask_tmp.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let msk = dir.path().join("masked.png.msk");
+    std::fs::rename(&mask_tmp, &msk).unwrap();
+
+    let name = png.to_str().unwrap();
+    let opts = OverviewOptions { external: true, levels: vec![2], resampling: Resampling::Average, ..Default::default() };
+
+    // Initial build: strictly monotonic progress in [0.0, 1.0].
+    let mut progress = Vec::new();
+    let sizes = add_overviews_with_progress(name, &opts, &mut |f| {
+        progress.push(f);
+        true
+    })
+    .unwrap();
+    assert_eq!(sizes, vec![(34, 23)]);
+    assert_eq!((progress.first(), progress.last()), (Some(&0.0), Some(&1.0)));
+    assert!(progress.windows(2).all(|p| p[0] <= p[1]), "{progress:?}");
+    assert!(std::path::Path::new(&format!("{name}.ovr")).is_file());
+    assert!(std::path::Path::new(&format!("{name}.msk.ovr")).is_file());
+
+    // Cancelling a rebuild at several progress thresholds preserves both sidecars byte-for-byte.
+    let saved = [std::fs::read(format!("{name}.ovr")).unwrap(), std::fs::read(format!("{name}.msk.ovr")).unwrap()];
+    let more = OverviewOptions { levels: vec![2, 4], ..opts.clone() };
+    for stop in [0.0, 0.3, 0.85, 1.0] {
+        let mut calls = Vec::new();
+        let err = add_overviews_with_progress(name, &more, &mut |f| {
+            calls.push(f);
+            f < stop
+        })
+        .unwrap_err();
+        assert!(matches!(err, terrio::Error::Cancelled), "stop={stop}: {err:?}");
+        assert!(calls.windows(2).all(|p| p[0] <= p[1]), "stop={stop}: {calls:?}");
+        let after = [std::fs::read(format!("{name}.ovr")).unwrap(), std::fs::read(format!("{name}.msk.ovr")).unwrap()];
+        assert_eq!(after, saved, "stop={stop}: sidecars mutated on cancel");
+    }
+
+    // Complete rebuild adds level 4 cleanly; external delete cleans both `.ovr` and `.msk.ovr`.
+    assert_eq!(add_overviews(name, &more).unwrap(), vec![(34, 23), (17, 12)]);
+    delete_overviews(name, &DeleteOptions { external: true, ..Default::default() }).unwrap();
+    assert!(!std::path::Path::new(&format!("{name}.ovr")).exists());
+    assert!(!std::path::Path::new(&format!("{name}.msk.ovr")).exists());
+    assert!(png.is_file() && msk.is_file());
+}
+
+/// Eager-only formats obey `TERRIO_OVERVIEW_MAX_EAGER_BYTES` before pixel decoding, while lazily
+/// read formats bypass the eager budget and stream windows.
+#[test]
+fn eager_overview_memory_budget_bounds_eager_formats_and_allows_lazy_formats() {
+    use terrio::ops::overview::{MAX_EAGER_BYTES_OPTION, OverviewOptions, add_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (32usize, 24usize); // 768 bytes for single-band U8
+    let cfg = RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::U8, ..Default::default() };
+    let ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::U8(vec![42; w * h])).unwrap(), false);
+
+    // Eager-only format: AAIGrid (always read eagerly into memory).
+    let asc = dir.path().join("eager.asc");
+    let fcfg = RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::F32, ..Default::default() };
+    let fds = RasterDataset::new(terrio::Raster::from_data_native(fcfg, RasterData::F32(vec![1.5; w * h])).unwrap(), false);
+    terrio::write_raster_dataset(&fds, asc.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let asc_bytes = (w * h * 4) as u64; // 3072 bytes
+
+    // Lazy format: VRT over a GeoTIFF.
+    let tif = dir.path().join("lazy.tif");
+    terrio::write_raster_dataset(&ds, tif.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let vrt = dir.path().join("lazy.vrt");
+    write_simple_vrt(&vrt, "lazy.tif", w, h, 1, "Byte");
+
+    let opts = OverviewOptions { external: true, levels: vec![2], ..Default::default() };
+
+    let with_budget = |val: &str, f: &dyn Fn() -> terrio::Result<Vec<(usize, usize)>>| {
+        terrio::config::push_scope(HashMap::from([(MAX_EAGER_BYTES_OPTION.to_string(), Some(val.to_string()))]));
+        let res = f();
+        terrio::config::pop_scope();
+        res
+    };
+
+    // Budget smaller than eager raster refuses before building `.ovr`.
+    let err = with_budget(&(asc_bytes - 1).to_string(), &|| add_overviews(asc.to_str().unwrap(), &opts)).unwrap_err();
+    assert!(matches!(&err, terrio::Error::ResourceLimit(m) if m.contains(MAX_EAGER_BYTES_OPTION)), "{err:?}");
+    assert!(!std::path::Path::new(&format!("{}.ovr", asc.display())).exists());
+
+    // Budget = 0 refuses all eager-only formats, but lazy VRT still streams and succeeds!
+    let err = with_budget("0", &|| add_overviews(asc.to_str().unwrap(), &opts)).unwrap_err();
+    assert!(matches!(&err, terrio::Error::ResourceLimit(m) if m.contains(MAX_EAGER_BYTES_OPTION)), "{err:?}");
+    assert_eq!(with_budget("0", &|| add_overviews(vrt.to_str().unwrap(), &opts)).unwrap(), vec![(16, 12)]);
+
+    // Exact budget allows the eager raster.
+    assert_eq!(with_budget(&asc_bytes.to_string(), &|| add_overviews(asc.to_str().unwrap(), &opts)).unwrap(), vec![(16, 12)]);
+
+    // Invalid budget value fails with InvalidArgument naming the option.
+    for bad in ["-1", "256M", "abc"] {
+        let err = with_budget(bad, &|| add_overviews(asc.to_str().unwrap(), &opts)).unwrap_err();
+        assert!(matches!(&err, terrio::Error::InvalidArgument(m) if m.contains(MAX_EAGER_BYTES_OPTION)), "{bad}: {err:?}");
+    }
+}
+
+/// A local VRT (including a nested VRT-of-VRT) over an eager-only source propagates
+/// `TERRIO_OVERVIEW_MAX_EAGER_BYTES` to its deferred source opens, refusing when `0` or too small
+/// and succeeding when the budget covers the eager source.
+#[test]
+fn vrt_over_eager_source_obeys_overview_eager_memory_budget() {
+    use terrio::ops::overview::{MAX_EAGER_BYTES_OPTION, OverviewOptions, add_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (32usize, 24usize);
+    let png_bytes = write_eager_asc(&dir.path().join("eager.asc"), w, h, 19);
+
+    let direct_vrt = dir.path().join("direct.vrt");
+    write_simple_vrt(&direct_vrt, "eager.asc", w, h, 1, "Float32");
+    let nested_vrt = dir.path().join("nested.vrt");
+    write_simple_vrt(&nested_vrt, "direct.vrt", w, h, 1, "Float32");
+
+    let opts = OverviewOptions { external: true, levels: vec![2], ..Default::default() };
+    let with_budget = |val: &str, path: &std::path::Path| {
+        terrio::config::push_scope(HashMap::from([(MAX_EAGER_BYTES_OPTION.to_string(), Some(val.to_string()))]));
+        let res = add_overviews(path.to_str().unwrap(), &opts);
+        terrio::config::pop_scope();
+        res
+    };
+
+    for (label, vrt) in [("direct", &direct_vrt), ("nested", &nested_vrt)] {
+        let ovr_path = format!("{}.ovr", vrt.display());
+        for budget in ["0".to_string(), (png_bytes - 1).to_string()] {
+            let err = with_budget(&budget, vrt).unwrap_err();
+            assert!(
+                matches!(&err, terrio::Error::ResourceLimit(m) if m.contains(MAX_EAGER_BYTES_OPTION)),
+                "{label} budget={budget}: {err:?}"
+            );
+            assert!(!std::path::Path::new(&ovr_path).exists(), "{label} budget={budget}: .ovr must not be created");
+        }
+        assert_eq!(with_budget(&png_bytes.to_string(), vrt).unwrap(), vec![(16, 12)], "{label}: exact budget");
+        assert!(std::path::Path::new(&ovr_path).is_file(), "{label}: .ovr created");
+    }
+}
+
+/// `TERRIO_OVERVIEW_MAX_EAGER_BYTES` bounds the eager sources a VRT holds open together, not
+/// each source alone: a mosaic of two eager AAIGrids builds under a budget that fits one of them, and
+/// gives the same overview as an unconstrained build, whether the VRT is named `.vrt` or
+/// identified by its content.
+#[test]
+fn eager_budget_bounds_a_vrt_mosaic_of_eager_sources_as_a_whole() {
+    use terrio::ops::overview::{MAX_EAGER_BYTES_OPTION, OverviewOptions, add_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (16usize, 12usize);
+    let one_source = write_eager_asc(&dir.path().join("left.asc"), w, h, 3);
+    write_eager_asc(&dir.path().join("right.asc"), w, h, 7);
+    let source = |file: &str, x: usize| {
+        format!(
+            r#"<SimpleSource><SourceFilename relativeToVRT="1">{file}</SourceFilename><SourceBand>1</SourceBand><SrcRect xOff="0" yOff="0" xSize="{w}" ySize="{h}"/><DstRect xOff="{x}" yOff="0" xSize="{w}" ySize="{h}"/></SimpleSource>"#
+        )
+    };
+    let xml = format!(
+        r#"<VRTDataset rasterXSize="{}" rasterYSize="{h}"><VRTRasterBand dataType="Float32" band="1">{}{}</VRTRasterBand></VRTDataset>"#,
+        2 * w,
+        source("left.asc", 0),
+        source("right.asc", w)
+    );
+    let (bounded, unbounded) = (dir.path().join("bounded.vrt"), dir.path().join("unbounded.vrt"));
+    // Named otherwise, a VRT is identified by its content, and bounded the same.
+    let by_content = dir.path().join("bounded.xml");
+    for path in [&bounded, &unbounded, &by_content] {
+        std::fs::write(path, &xml).unwrap();
+    }
+    let opts = OverviewOptions { external: true, levels: vec![2], ..Default::default() };
+    let build = |vrt: &std::path::Path, budget: u64| {
+        terrio::config::push_scope(HashMap::from([(MAX_EAGER_BYTES_OPTION.to_string(), Some(budget.to_string()))]));
+        let res = add_overviews(vrt.to_str().unwrap(), &opts);
+        terrio::config::pop_scope();
+        res
+    };
+    assert_eq!(build(&bounded, one_source).unwrap(), vec![(w, h / 2)]);
+    assert_eq!(build(&unbounded, 4 * one_source).unwrap(), vec![(w, h / 2)]);
+    let level = |vrt: &std::path::Path| {
+        let mut r = terrio::LazyRaster::open(&format!("{}.ovr", vrt.display())).unwrap();
+        r.read_window(Window::full(w, h / 2), &WindowOptions { bands: vec![1], overview: None }).unwrap().raster.data.to_f64_vec()
+    };
+    assert_eq!(level(&bounded), level(&unbounded));
+    assert_eq!(build(&by_content, one_source).unwrap(), vec![(w, h / 2)]);
+    assert_eq!(level(&by_content), level(&unbounded));
+    // A nested VRT holding one source closes with the outer VRT's cache to make room.
+    std::fs::write(
+        dir.path().join("left.vrt"),
+        format!(
+            r#"<VRTDataset rasterXSize="{w}" rasterYSize="{h}"><VRTRasterBand dataType="Float32" band="1">{}</VRTRasterBand></VRTDataset>"#,
+            source("left.asc", 0)
+        ),
+    )
+    .unwrap();
+    let nested = dir.path().join("nested.vrt");
+    std::fs::write(&nested, xml.replace("left.asc", "left.vrt")).unwrap();
+    assert_eq!(build(&nested, one_source).unwrap(), vec![(w, h / 2)]);
+    assert_eq!(level(&nested), level(&unbounded));
+    // A source larger than the whole budget is still refused.
+    let err = build(&bounded, one_source - 1).unwrap_err();
+    assert!(matches!(&err, terrio::Error::ResourceLimit(m) if m.contains(MAX_EAGER_BYTES_OPTION)), "{err:?}");
+}
+
+/// The items of a `STACIT:` mosaic a VRT reads are opened under `TERRIO_OVERVIEW_MAX_EAGER_BYTES`:
+/// an eager item larger than the budget is refused, and builds once the budget covers it.
+#[test]
+fn eager_budget_bounds_stacit_mosaic_items_behind_a_vrt() {
+    use terrio::ops::overview::{MAX_EAGER_BYTES_OPTION, OverviewOptions, add_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (16usize, 12usize);
+    let png = dir.path().join("item.asc");
+    let item_bytes = write_eager_asc(&png, w, h, 5);
+    let cell = 1.0 / 1024.0;
+    let (west, north) = (10.0, 48.0);
+    let (east, south) = (west + w as f64 * cell, north - h as f64 * cell);
+    let items = serde_json::json!({"type": "FeatureCollection", "links": [], "features": [{
+        "type": "Feature", "stac_version": "1.0.0", "id": "x0", "collection": "c",
+        "stac_extensions": ["https://stac-extensions.github.io/projection/v1.1.0/schema.json"],
+        "properties": {"datetime": "2024-01-01T00:00:00Z", "proj:epsg": 4326},
+        "geometry": {"type": "Polygon", "coordinates": [[[west, south], [east, south], [east, north], [west, north], [west, south]]]},
+        "bbox": [west, south, east, north], "links": [],
+        "assets": {"data": {"href": png.to_str().unwrap(), "type": "application/octet-stream", "roles": ["data"],
+            "proj:shape": [h, w], "proj:transform": [cell, 0.0, west, 0.0, -cell, north, 0.0, 0.0, 1.0]}}
+    }]});
+    let items_path = dir.path().join("items.json");
+    std::fs::write(&items_path, items.to_string()).unwrap();
+    let mosaic = format!("STACIT:&quot;{}&quot;:asset=data", items_path.display());
+    let vrt = dir.path().join("stacit.vrt");
+    std::fs::write(
+        &vrt,
+        format!(
+            r#"<VRTDataset rasterXSize="{w}" rasterYSize="{h}"><VRTRasterBand dataType="Float32" band="1"><SimpleSource><SourceFilename relativeToVRT="0">{mosaic}</SourceFilename><SourceBand>1</SourceBand><SrcRect xOff="0" yOff="0" xSize="{w}" ySize="{h}"/><DstRect xOff="0" yOff="0" xSize="{w}" ySize="{h}"/></SimpleSource></VRTRasterBand></VRTDataset>"#
+        ),
+    )
+    .unwrap();
+    let opts = OverviewOptions { external: true, levels: vec![2], ..Default::default() };
+    let build = |budget: u64| {
+        terrio::config::push_scope(HashMap::from([(MAX_EAGER_BYTES_OPTION.to_string(), Some(budget.to_string()))]));
+        let res = add_overviews(vrt.to_str().unwrap(), &opts);
+        terrio::config::pop_scope();
+        res
+    };
+    let err = build(item_bytes - 1).unwrap_err();
+    assert!(matches!(&err, terrio::Error::ResourceLimit(m) if m.contains(MAX_EAGER_BYTES_OPTION)), "{err:?}");
+    assert_eq!(build(item_bytes).unwrap(), vec![(w / 2, h / 2)]);
+}
+
+/// Internal overviews of a Float32 GeoTIFF compare nodata in Float32, as GDAL 3.13.3's
+/// `GDALRegenerateOverviewsEx` does for every driver: samples stored as `0.1f32` are nodata for a
+/// declared nodata of `0.1`, so the average skips them (`gdaladdo -r average` gives 2 here, not
+/// the 1.05 of comparing in f64).
+#[test]
+fn float32_geotiff_internal_overviews_compare_nodata_in_float32() {
+    use terrio::ops::Resampling;
+    use terrio::ops::overview::{OverviewOptions, add_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let tif = dir.path().join("f32_nodata.tif");
+    let nd = 0.1f32;
+    let cfg = RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::F32, nodata: 0.1, ..Default::default() };
+    let r = terrio::Raster::from_data_native(cfg, RasterData::F32(vec![nd, nd, 1.0, 3.0])).unwrap();
+    terrio::write_raster_dataset(&RasterDataset::new(r, true), tif.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let opts = OverviewOptions { levels: vec![2], resampling: Resampling::Average, ..Default::default() };
+    assert_eq!(add_overviews(tif.to_str().unwrap(), &opts).unwrap(), vec![(1, 1)]);
+    let mut lazy = terrio::LazyRaster::open(tif.to_str().unwrap()).unwrap();
+    assert_eq!(lazy.band_nodata(1), Some(0.1));
+    let level = lazy.read_window(Window::full(1, 1), &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
+    assert_eq!(level.raster.data.to_f64_vec(), vec![2.0]);
+}
+
+/// An in-place refresh of a paletted GeoTIFF's internal overviews refuses `Average`, as building
+/// them does (GDAL averages palette colors, not indices), leaving the file unchanged.
+#[test]
+fn paletted_geotiff_internal_refresh_refuses_average() {
+    use terrio::ops::Resampling;
+    use terrio::ops::overview::{OverviewOptions, RefreshOptions, add_overviews, refresh_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let tif = dir.path().join("pal.tif");
+    let (w, h) = (8usize, 6usize);
+    let cfg = RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::U8, ..Default::default() };
+    let mut ds = RasterDataset::new(
+        terrio::Raster::from_data_native(cfg, RasterData::U8((0..w * h).map(|i| (i % 4) as u8).collect())).unwrap(),
+        false,
+    );
+    ds.color_table = vec![[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]];
+    let name = tif.to_str().unwrap();
+    terrio::write_raster_dataset(&ds, name, &RasterWriteOptions::default()).unwrap();
+    let average = OverviewOptions { levels: vec![2], resampling: Resampling::Average, ..Default::default() };
+    assert!(matches!(add_overviews(name, &average), Err(terrio::Error::Unsupported(_))));
+    let nearest = OverviewOptions { levels: vec![2], resampling: Resampling::Nearest, ..Default::default() };
+    assert_eq!(add_overviews(name, &nearest).unwrap(), vec![(4, 3)]);
+    let saved = std::fs::read(&tif).unwrap();
+    let err = refresh_overviews(name, &RefreshOptions { resampling: Some(Resampling::Average), ..Default::default() }).unwrap_err();
+    assert!(matches!(&err, terrio::Error::Unsupported(m) if m.contains("palette")), "{err:?}");
+    assert_eq!(std::fs::read(&tif).unwrap(), saved);
+    assert_eq!(
+        refresh_overviews(name, &RefreshOptions { resampling: Some(Resampling::Mode), ..Default::default() }).unwrap(),
+        vec![(4, 3)]
+    );
+}
+
+/// Refreshing external overviews of a palette raster refuses `Average` without modifying the
+/// existing `.ovr`, while `Nearest` and `Mode` refreshes succeed and keep the ColorMap.
+#[test]
+fn palette_overview_refresh_refuses_average_and_allows_nearest_and_mode() {
+    use terrio::ops::Resampling;
+    use terrio::ops::overview::{OverviewOptions, RefreshOptions, add_overviews, refresh_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (32usize, 24usize);
+    let palette = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]];
+    let write_pal_png = |path: &std::path::Path, values: &[u8]| {
+        let file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        let mut enc = png::Encoder::new(file, w as u32, h as u32);
+        enc.set_color(png::ColorType::Indexed);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_palette(palette.iter().flat_map(|c| [c[0], c[1], c[2]]).collect::<Vec<u8>>());
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(values).unwrap();
+        writer.finish().unwrap();
+    };
+
+    let png = dir.path().join("pal_refresh.png");
+    let initial: Vec<u8> = (0..w * h).map(|i| (i % 4) as u8).collect();
+    write_pal_png(&png, &initial);
+    let name = png.to_str().unwrap();
+    let ovr_path = format!("{name}.ovr");
+
+    assert_eq!(
+        add_overviews(name, &OverviewOptions { external: true, levels: vec![2, 4], resampling: Resampling::Nearest, ..Default::default() })
+            .unwrap(),
+        vec![(16, 12), (8, 6)]
+    );
+    let saved_ovr = std::fs::read(&ovr_path).unwrap();
+
+    // Average refresh must fail with Unsupported before touching `.ovr`.
+    let avg_err = refresh_overviews(name, &RefreshOptions { external: true, resampling: Some(Resampling::Average), ..Default::default() })
+        .unwrap_err();
+    assert!(matches!(&avg_err, terrio::Error::Unsupported(m) if m.contains("palette")), "{avg_err:?}");
+    assert_eq!(std::fs::read(&ovr_path).unwrap(), saved_ovr, ".ovr must remain unchanged on refused average refresh");
+
+    // Mutate the source image and verify Nearest and Mode refreshes succeed and preserve ColorMap.
+    let updated: Vec<u8> = vec![2; w * h];
+    write_pal_png(&png, &updated);
+    for method in [Resampling::Nearest, Resampling::Mode] {
+        let sizes = refresh_overviews(name, &RefreshOptions { external: true, resampling: Some(method), ..Default::default() }).unwrap();
+        assert_eq!(sizes, vec![(16, 12), (8, 6)]);
+        let mut r = terrio::LazyRaster::open(name).unwrap();
+        let ovr_data = r.read_window(Window::full(16, 12), &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
+        assert_eq!(ovr_data.raster.data.to_f64_vec(), vec![2.0; 16 * 12]);
+        let mut ovr = terrio::LazyRaster::open(&ovr_path).unwrap();
+        assert_eq!(ovr.header().band_color_interp(1), "Palette");
+        assert_eq!(&ovr.read().unwrap().color_table[..4], &palette[..]);
+    }
+}
+
+/// Whole external overview refresh rebuilds `.msk.ovr` alongside `.ovr` when a `.msk` sidecar
+/// exists, keeping overview validity masks synchronized after the full-resolution `.msk` changes.
+#[test]
+fn external_overview_refresh_synchronizes_msk_ovr_sidecar() {
+    use terrio::ops::Resampling;
+    use terrio::ops::overview::{OverviewOptions, RefreshOptions, add_overviews, refresh_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (32usize, 24usize);
+    let rgb_pixels: Vec<u8> = (0..3 * w * h).map(|i| ((i * 17 + 11) % 251) as u8).collect();
+    let cfg = RasterConfig { cols: w, rows: h, bands: 3, data_type: DataType::U8, ..Default::default() };
+    let ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::U8(rgb_pixels)).unwrap(), false);
+    let png = dir.path().join("masked_refresh.png");
+    terrio::write_raster_dataset(&ds, png.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+
+    let msk = dir.path().join("masked_refresh.png.msk");
+    let write_mask = |vals: Vec<u8>| {
+        let mask_cfg = RasterConfig {
+            cols: w,
+            rows: h,
+            bands: 1,
+            data_type: DataType::U8,
+            metadata: vec![("INTERNAL_MASK_FLAGS_1".into(), "2".into())],
+            ..Default::default()
+        };
+        let mask_ds = RasterDataset::new(terrio::Raster::from_data_native(mask_cfg, RasterData::U8(vals)).unwrap(), false);
+        let tmp = dir.path().join("tmp_mask.tif");
+        terrio::write_raster_dataset(&mask_ds, tmp.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+        std::fs::rename(&tmp, &msk).unwrap();
+    };
+
+    // Initially top half is invalid (0) and bottom half is valid (255).
+    write_mask((0..w * h).map(|i| if (i / w) < h / 2 { 0 } else { 255 }).collect());
+
+    let name = png.to_str().unwrap();
+    assert_eq!(
+        add_overviews(name, &OverviewOptions { external: true, levels: vec![2, 4], resampling: Resampling::Average, ..Default::default() })
+            .unwrap(),
+        vec![(16, 12), (8, 6)]
+    );
+    assert!(std::path::Path::new(&format!("{name}.ovr")).is_file());
+    assert!(std::path::Path::new(&format!("{name}.msk.ovr")).is_file());
+
+    // Confirm initial overview masks reflect top=0, bottom=255.
+    {
+        let mut r = terrio::LazyRaster::open(name).unwrap();
+        let m0 = r.read_level_mask(Window::full(16, 12), Some(0)).unwrap().unwrap();
+        assert!(m0[..16 * 6].iter().all(|&v| v == 0));
+        assert!(m0[16 * 6..].iter().all(|&v| v == 255));
+        let m1 = r.read_level_mask(Window::full(8, 6), Some(1)).unwrap().unwrap();
+        assert!(m1[..8 * 3].iter().all(|&v| v == 0));
+        assert!(m1[8 * 3..].iter().all(|&v| v == 255));
+    }
+
+    // Flip `.msk` so top half is valid (255) and bottom half is invalid (0), then refresh whole.
+    write_mask((0..w * h).map(|i| if (i / w) < h / 2 { 255 } else { 0 }).collect());
+    assert_eq!(refresh_overviews(name, &RefreshOptions { external: true, ..Default::default() }).unwrap(), vec![(16, 12), (8, 6)]);
+
+    // Reopen and verify both overview levels' masks in `.msk.ovr` reflect the updated `.msk`.
+    {
+        let mut r = terrio::LazyRaster::open(name).unwrap();
+        let m0 = r.read_level_mask(Window::full(16, 12), Some(0)).unwrap().unwrap();
+        assert!(m0[..16 * 6].iter().all(|&v| v == 255), "level 0 top half should now be valid");
+        assert!(m0[16 * 6..].iter().all(|&v| v == 0), "level 0 bottom half should now be invalid");
+        let m1 = r.read_level_mask(Window::full(8, 6), Some(1)).unwrap().unwrap();
+        assert!(m1[..8 * 3].iter().all(|&v| v == 255), "level 1 top half should now be valid");
+        assert!(m1[8 * 3..].iter().all(|&v| v == 0), "level 1 bottom half should now be invalid");
+    }
+
+    // Refreshing only level 2 updates level 0's mask while keeping level 1's mask intact.
+    write_mask(vec![255; w * h]);
+    assert_eq!(refresh_overviews(name, &RefreshOptions { external: true, levels: vec![2], ..Default::default() }).unwrap(), vec![(16, 12)]);
+    {
+        let mut r = terrio::LazyRaster::open(name).unwrap();
+        let m0 = r.read_level_mask(Window::full(16, 12), Some(0)).unwrap().unwrap();
+        assert!(m0.iter().all(|&v| v == 255), "level 0 should now be all valid");
+        let m1 = r.read_level_mask(Window::full(8, 6), Some(1)).unwrap().unwrap();
+        assert!(m1[..8 * 3].iter().all(|&v| v == 255) && m1[8 * 3..].iter().all(|&v| v == 0), "level 1 mask should be preserved");
+    }
+
+    // Without a `.msk.ovr`, a refresh rewrites the `.ovr` alone and creates no `.msk.ovr`, even
+    // when the `.msk` holds internal overviews (whose external ones could not be added).
+    std::fs::remove_file(format!("{name}.msk.ovr")).unwrap();
+    let mask_cfg = RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::U8, ..Default::default() };
+    let mask_ds = RasterDataset::new(terrio::Raster::from_data_native(mask_cfg, RasterData::U8(vec![255; w * h])).unwrap(), false);
+    let tmp = dir.path().join("tmp_mask_ovr.tif");
+    let with_overviews = RasterWriteOptions { overviews: vec![2], ..Default::default() };
+    terrio::write_raster_dataset(&mask_ds, tmp.to_str().unwrap(), &with_overviews).unwrap();
+    std::fs::rename(&tmp, &msk).unwrap();
+    assert_eq!(refresh_overviews(name, &RefreshOptions { external: true, ..Default::default() }).unwrap(), vec![(16, 12), (8, 6)]);
+    assert!(!std::path::Path::new(&format!("{name}.msk.ovr")).exists());
+}
+
+/// An external refresh over an extent rewrites the `.ovr` there and leaves the `.msk.ovr` as it
+/// is, so the mask's levels outside the extent keep their pixels.
+#[test]
+fn external_refresh_over_an_extent_leaves_the_msk_ovr() {
+    use terrio::ops::overview::{OverviewOptions, RefreshOptions, add_overviews, refresh_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (32usize, 24usize);
+    let tif = dir.path().join("masked.tif");
+    write(&tif, w, h, |i| (i % 13) as u8, Vec::new());
+    let msk = dir.path().join("masked.tif.msk");
+    let write_mask = |valid: u8| {
+        let cfg = RasterConfig {
+            cols: w,
+            rows: h,
+            bands: 1,
+            data_type: DataType::U8,
+            metadata: vec![("INTERNAL_MASK_FLAGS_1".into(), "2".into())],
+            ..Default::default()
+        };
+        let ds = RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::U8(vec![valid; w * h])).unwrap(), false);
+        let tmp = dir.path().join("tmp_mask.tif");
+        terrio::write_raster_dataset(&ds, tmp.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+        std::fs::rename(&tmp, &msk).unwrap();
+    };
+    write_mask(255);
+    let name = tif.to_str().unwrap();
+    assert_eq!(add_overviews(name, &OverviewOptions { external: true, levels: vec![2], ..Default::default() }).unwrap(), vec![(16, 12)]);
+    let msk_ovr = format!("{name}.msk.ovr");
+    let saved = std::fs::read(&msk_ovr).unwrap();
+    write_mask(0);
+    let bounds = terrio::LazyRaster::open(name).unwrap().level_geo_transform(None).unwrap();
+    let (x0, y0) = (bounds[0], bounds[3]);
+    let bbox = [x0, y0 + 4.0 * bounds[5], x0 + 4.0 * bounds[1], y0];
+    let options =
+        RefreshOptions { external: true, bbox: vec![[bbox[0], bbox[1].min(bbox[3]), bbox[2], bbox[1].max(bbox[3])]], ..Default::default() };
+    assert_eq!(refresh_overviews(name, &options).unwrap(), vec![(16, 12)]);
+    assert_eq!(std::fs::read(&msk_ovr).unwrap(), saved);
+}
+
+/// Live GDAL 3.13.3 parity test: compares Terrio's external `.ovr` (and `.msk.ovr`) against
+/// `gdaladdo -ro -r average|mode|nearest` across VRT, PNG (RGB, RGBA, masked), JPEG, JP2 (RGB and RGBA), and
+/// Imagine (`.img`) on odd-sized multi-level fixtures with nodata and masks.
+#[test]
+#[ignore = "requires gdaladdo, gdalinfo, gdal_translate and GDAL Python bindings"]
+fn gdal_parity_for_external_overviews_across_formats() {
+    use std::process::Command;
+    use terrio::ops::Resampling;
+    use terrio::ops::overview::{OverviewOptions, add_overviews};
+
+    let gdal_bin = std::env::var("TERRIO_GDAL_BIN").unwrap_or_default();
+    let tool = |name: &str| {
+        if gdal_bin.is_empty() { name.to_string() } else { std::path::Path::new(&gdal_bin).join(name).to_string_lossy().into_owned() }
+    };
+    let run = |exe: &str, args: &[&str]| {
+        let out = Command::new(tool(exe)).args(args).output().unwrap_or_else(|e| panic!("{exe}: {e}"));
+        assert!(out.status.success(), "{exe} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (257usize, 193usize);
+    let levels_expected = vec![(129, 97), (65, 49), (33, 25)];
+
+    // Generate clean odd-sized fixtures via GDAL Python so we cover VRT, PNG (RGB, RGBA, masked),
+    // JPEG, JP2 (lossless), and Imagine (.img) Float32 with nodata.
+    let py_script = format!(
+        r#"
+import os, numpy as np
+from osgeo import gdal
+gdal.UseExceptions()
+td = {td:?}
+w, h = {w}, {h}
+
+# 1. VRT: 2-band Float32 with nodata -9999 and -0.1 mixed
+tif_f = os.path.join(td, "src_f32.tif")
+ds = gdal.GetDriverByName("GTiff").Create(tif_f, w, h, 2, gdal.GDT_Float32)
+ds.SetGeoTransform([100.0, 2.0, 0.0, 500.0, 0.0, -2.0])
+for b in range(2):
+    arr = ((np.arange(w*h).reshape(h, w) * (b + 1) * 13 + b * 7) % 1009).astype(np.float32) * 0.25 - 50.0
+    arr[::7, ::9] = -9999.0
+    ds.GetRasterBand(b + 1).SetNoDataValue(-9999.0)
+    ds.GetRasterBand(b + 1).WriteArray(arr)
+ds = None
+for tag in ["gd", "tr"]:
+    gdal.BuildVRT(os.path.join(td, f"mosaic_{{tag}}.vrt"), [tif_f]).FlushCache()
+
+# 2. RGB U8 base -> PNG, JPEG, JP2 (lossless)
+mem_rgb = gdal.GetDriverByName("MEM").Create("", w, h, 3, gdal.GDT_Byte)
+for b in range(3):
+    arr = ((np.arange(w*h).reshape(h, w) * (b + 2) * 37 + b * 13) % 256).astype(np.uint8)
+    mem_rgb.GetRasterBand(b + 1).WriteArray(arr)
+for tag in ["gd", "tr"]:
+    gdal.GetDriverByName("PNG").CreateCopy(os.path.join(td, f"rgb_{{tag}}.png"), mem_rgb)
+    gdal.GetDriverByName("JPEG").CreateCopy(os.path.join(td, f"rgb_{{tag}}.jpg"), mem_rgb)
+    gdal.GetDriverByName("JP2OpenJPEG").CreateCopy(os.path.join(td, f"rgb_{{tag}}.jp2"), mem_rgb, options=["QUALITY=100", "REVERSIBLE=YES"])
+
+# 3. RGBA PNG with alpha=0 pixels
+mem_rgba = gdal.GetDriverByName("MEM").Create("", w, h, 4, gdal.GDT_Byte)
+for b in range(3):
+    arr = ((np.arange(w*h).reshape(h, w) * (b + 2) * 31 + b * 17) % 256).astype(np.uint8)
+    mem_rgba.GetRasterBand(b + 1).WriteArray(arr)
+alpha = np.full((h, w), 255, dtype=np.uint8)
+alpha[::5, ::6] = 0
+mem_rgba.GetRasterBand(4).WriteArray(alpha)
+mem_rgba.GetRasterBand(4).SetColorInterpretation(gdal.GCI_AlphaBand)
+for tag in ["gd", "tr"]:
+    gdal.GetDriverByName("PNG").CreateCopy(os.path.join(td, f"rgba_{{tag}}.png"), mem_rgba)
+    gdal.GetDriverByName("JP2OpenJPEG").CreateCopy(os.path.join(td, f"rgba_{{tag}}.jp2"), mem_rgba, options=["QUALITY=100", "REVERSIBLE=YES"])
+
+# 4. Masked PNG (RGB PNG + .msk sidecar)
+mask = np.full((h, w), 255, dtype=np.uint8)
+mask[:40, :50] = 0
+mask[::8, ::5] = 0
+for tag in ["gd", "tr"]:
+    p = os.path.join(td, f"masked_{{tag}}.png")
+    gdal.GetDriverByName("PNG").CreateCopy(p, mem_rgb)
+    d = gdal.Open(p, gdal.GA_ReadOnly)
+    d.CreateMaskBand(gdal.GMF_PER_DATASET)
+    d.GetRasterBand(1).GetMaskBand().WriteArray(mask)
+    d = None
+
+# 5. Imagine (.img) Float32 with nodata -9999
+for tag in ["gd", "tr"]:
+    p = os.path.join(td, f"dem_{{tag}}.img")
+    d = gdal.GetDriverByName("HFA").Create(p, w, h, 1, gdal.GDT_Float32)
+    arr = ((np.arange(w*h).reshape(h, w) * 17 + 5) % 997).astype(np.float32) * 0.5 - 100.0
+    arr[::6, ::7] = -9999.0
+    d.GetRasterBand(1).SetNoDataValue(-9999.0)
+    d.GetRasterBand(1).WriteArray(arr)
+    d = None
+
+# 6. VRT with internal <MaskBand> (wrapping a GeoTIFF with an internal per-dataset mask)
+tif_m = os.path.join(td, "intmask_src.tif")
+dm = gdal.GetDriverByName("GTiff").Create(tif_m, w, h, 1, gdal.GDT_Byte, options=["TILED=YES"])
+dm.SetGeoTransform([0.0, 1.0, 0.0, float(h), 0.0, -1.0])
+dm.GetRasterBand(1).WriteArray(((np.arange(w*h).reshape(h, w) * 19 + 3) % 256).astype(np.uint8))
+gdal.SetConfigOption("GDAL_TIFF_INTERNAL_MASK", "YES")
+dm.CreateMaskBand(gdal.GMF_PER_DATASET)
+dm.GetRasterBand(1).GetMaskBand().WriteArray(mask)
+dm = None
+gdal.SetConfigOption("GDAL_TIFF_INTERNAL_MASK", None)
+for tag in ["gd", "tr"]:
+    gdal.BuildVRT(os.path.join(td, f"vrtmask_{{tag}}.vrt"), [tif_m]).FlushCache()
+
+# 7. Paletted PNG (4-entry palette)
+mem_pal = gdal.GetDriverByName("MEM").Create("", w, h, 1, gdal.GDT_Byte)
+mem_pal.GetRasterBand(1).WriteArray(((np.arange(w*h).reshape(h, w) * 3 + 1) % 4).astype(np.uint8))
+ct = gdal.ColorTable()
+ct.SetColorEntry(0, (255, 0, 0, 255))
+ct.SetColorEntry(1, (0, 255, 0, 255))
+ct.SetColorEntry(2, (0, 0, 255, 255))
+ct.SetColorEntry(3, (255, 255, 0, 255))
+mem_pal.GetRasterBand(1).SetColorTable(ct)
+for tag in ["gd", "tr"]:
+    gdal.GetDriverByName("PNG").CreateCopy(os.path.join(td, f"pal_{{tag}}.png"), mem_pal)
+
+# 8. ENVI Float32 with -0.1 nodata
+for tag in ["gd", "tr"]:
+    p = os.path.join(td, f"envi_{{tag}}.bin")
+    d = gdal.GetDriverByName("ENVI").Create(p, w, h, 1, gdal.GDT_Float32)
+    arr = ((np.arange(w*h).reshape(h, w) * 11 + 2) % 503).astype(np.float32) * 0.25
+    arr[::5, ::7] = -0.1
+    d.GetRasterBand(1).SetNoDataValue(-0.1)
+    d.GetRasterBand(1).WriteArray(arr)
+    d = None
+"#,
+        td = dir.path().to_str().unwrap()
+    );
+    // `TERRIO_PYTHON` names the interpreter with GDAL's bindings; else `python3` (in
+    // `TERRIO_GDAL_BIN` when it is set, as conda environments provide it).
+    let python = std::env::var("TERRIO_PYTHON").unwrap_or_else(|_| "python3".into());
+    run(&python, &["-c", &py_script]);
+
+    let formats = [
+        ("vrt", "mosaic", "vrt", 2, DataType::F32, false, false),
+        ("vrt_maskband", "vrtmask", "vrt", 1, DataType::U8, false, false),
+        ("png_rgb", "rgb", "png", 3, DataType::U8, false, false),
+        ("jpg_rgb", "rgb", "jpg", 3, DataType::U8, false, false),
+        ("jp2_rgb", "rgb", "jp2", 3, DataType::U8, false, false),
+        ("png_rgba", "rgba", "png", 4, DataType::U8, false, false),
+        ("jp2_rgba", "rgba", "jp2", 4, DataType::U8, false, false),
+        ("png_masked", "masked", "png", 3, DataType::U8, true, false),
+        ("png_palette", "pal", "png", 1, DataType::U8, false, true),
+        ("imagine", "dem", "img", 1, DataType::F32, false, false),
+        ("envi_f32", "envi", "bin", 1, DataType::F32, false, false),
+    ];
+
+    for (label, stem, ext, bands, dtype, has_msk, is_palette) in formats {
+        let methods: &[(Resampling, &str)] = if is_palette {
+            &[(Resampling::Mode, "mode"), (Resampling::Nearest, "nearest")]
+        } else {
+            &[(Resampling::Average, "average"), (Resampling::Mode, "mode"), (Resampling::Nearest, "nearest")]
+        };
+        for &(method, gdal_method) in methods {
+            for comp in ["NONE", "DEFLATE"] {
+                let gd = dir.path().join(format!("{stem}_gd.{ext}"));
+                let tr = dir.path().join(format!("{stem}_tr.{ext}"));
+                for base in [&gd, &tr] {
+                    let _ = std::fs::remove_file(format!("{}.ovr", base.display()));
+                    let _ = std::fs::remove_file(format!("{}.msk.ovr", base.display()));
+                }
+                let (gd_s, tr_s) = (gd.to_str().unwrap(), tr.to_str().unwrap());
+                run("gdaladdo", &["-q", "-ro", "-r", gdal_method, "--config", "COMPRESS_OVERVIEW", comp, gd_s, "2", "4", "8"]);
+                let opts = OverviewOptions {
+                    external: true,
+                    levels: vec![2, 4, 8],
+                    resampling: method,
+                    compression: Some(comp.into()),
+                    ..Default::default()
+                };
+                assert_eq!(add_overviews(tr_s, &opts).unwrap(), levels_expected, "{label} {gdal_method} {comp}");
+
+                // Confirm GDAL reads Terrio's `.ovr` sidecar natively with the exact same overview count & sizes.
+                let info: serde_json::Value = serde_json::from_slice(&run("gdalinfo", &["-json", tr_s])).unwrap();
+                let ovrs = info["bands"][0]["overviews"].as_array().unwrap();
+                assert_eq!(ovrs.len(), 3, "{label} {gdal_method} {comp}");
+                for (i, &(ow, oh)) in levels_expected.iter().enumerate() {
+                    assert_eq!(ovrs[i]["size"], serde_json::json!([ow, oh]), "{label} {gdal_method} {comp} level {i}");
+                }
+
+                // Compare every level & band between GDAL's `.ovr` and Terrio's `.ovr`.
+                let mut gd_ovr = terrio::LazyRaster::open(&format!("{gd_s}.ovr")).unwrap();
+                let mut tr_ovr = terrio::LazyRaster::open(&format!("{tr_s}.ovr")).unwrap();
+                assert_eq!((gd_ovr.width(), gd_ovr.height()), (tr_ovr.width(), tr_ovr.height()));
+                assert_eq!(gd_ovr.overviews(), tr_ovr.overviews());
+                assert_eq!(gd_ovr.band_count(), bands);
+                assert_eq!(tr_ovr.band_count(), bands);
+                let tol = if dtype == DataType::F32 { 1e-4 } else { 0.0 };
+                let mut max_diff = 0.0_f64;
+                for (i, &(ow, oh)) in levels_expected.iter().enumerate() {
+                    let level = i.checked_sub(1);
+                    let win = Window::full(ow, oh);
+                    let g = gd_ovr.read_window(win, &WindowOptions { bands: Vec::new(), overview: level }).unwrap();
+                    let t = tr_ovr.read_window(win, &WindowOptions { bands: Vec::new(), overview: level }).unwrap();
+                    let gv = g.raster.data.to_f64_vec();
+                    let tv = t.raster.data.to_f64_vec();
+                    assert_eq!(gv.len(), tv.len(), "{label} {gdal_method} {comp} level {i}");
+                    for (px, (a, b)) in gv.iter().zip(tv.iter()).enumerate() {
+                        let d = (a - b).abs();
+                        if d > max_diff {
+                            max_diff = d;
+                        }
+                        assert!(d <= tol, "{label} {gdal_method} {comp} level {i} pixel {px}: gdal={a} vs terrio={b}");
+                    }
+                }
+                if has_msk {
+                    let mut gd_m = terrio::LazyRaster::open(&format!("{gd_s}.msk.ovr")).unwrap();
+                    let mut tr_m = terrio::LazyRaster::open(&format!("{tr_s}.msk.ovr")).unwrap();
+                    for (i, &(ow, oh)) in levels_expected.iter().enumerate() {
+                        let level = i.checked_sub(1);
+                        let win = Window::full(ow, oh);
+                        let g = gd_m.read_window(win, &WindowOptions { bands: Vec::new(), overview: level }).unwrap();
+                        let t = tr_m.read_window(win, &WindowOptions { bands: Vec::new(), overview: level }).unwrap();
+                        assert_eq!(g.raster.data.to_f64_vec(), t.raster.data.to_f64_vec(), "{label} {gdal_method} {comp} mask level {i}");
+                    }
+                }
+                eprintln!("PARITY OK: {label:12} {gdal_method:7} {comp:7} max_abs_diff={max_diff:e}");
+            }
+        }
+    }
+
+    // Verify updating an existing GDAL-built `.ovr` (rebuilding level 2 and adding level 8) on VRT & PNG.
+    for (stem, ext) in [("mosaic", "vrt"), ("rgb", "png")] {
+        let p = dir.path().join(format!("{stem}_gd.{ext}"));
+        let p_s = p.to_str().unwrap();
+        let _ = std::fs::remove_file(format!("{p_s}.ovr"));
+        run("gdaladdo", &["-q", "-ro", "-r", "average", p_s, "2", "4"]);
+        let updated = add_overviews(
+            p_s,
+            &OverviewOptions { external: true, levels: vec![2, 8], resampling: Resampling::Average, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(updated, levels_expected, "update existing GDAL .ovr for {stem}.{ext}");
+        let info: serde_json::Value = serde_json::from_slice(&run("gdalinfo", &["-json", p_s])).unwrap();
+        assert_eq!(info["bands"][0]["overviews"].as_array().unwrap().len(), 3);
+    }
+}
+
 /// A JPEG's `.ovr` replaces its DCT-scaled overviews, as in GDAL 3.12.1 (`JPGRasterBand`
 /// prefers PAM overviews): a 1024 x 768 JPEG lists 512 x 384, 256 x 192 and 128 x 96 alone, and
 /// only the `.ovr` level with one beside it. GDAL lists `a.jpg, a.jpg.ovr` as its files.
