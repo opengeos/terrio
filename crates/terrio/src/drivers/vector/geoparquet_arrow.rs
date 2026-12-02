@@ -401,10 +401,9 @@ impl GeoParquetBatches {
         // fetched. Its chunks are announced to the prefetcher as many row groups at a time as its
         // budget takes (one when it is larger), and decoded in parallel. Every row group announced
         // is decoded at once, as a window's own row groups are, so the share that bounds what the
-        // windows announce ahead ([`READ_AHEAD_SHARE`]) does not apply: within that share, bbox
-        // reads of the 2,000,000-point matrix fixture took 1.3 to 3 times the request rounds, and
-        // up to 2.3% more bytes, for no lower peak memory. A failed announcement only loses the
-        // prefetch: the reads fetch the chunks.
+        // windows announce ahead ([`READ_AHEAD_SHARE`]) does not apply: the whole budget saves
+        // request rounds for a little more peak memory, which the budget bounds. A failed
+        // announcement only loses the prefetch: the reads fetch the chunks.
         let queue: Vec<(usize, Option<RowSelection>)> = match (&cover_mask, &filter) {
             (Some(cover), Some((rect, f))) => {
                 let select = |g: usize| -> Result<Option<RowSelection>> {
@@ -984,7 +983,9 @@ mod tests {
             .clone();
         // The bbox column's four leaves, 2 to 5, of each row group.
         let cover = |g: usize| (2..6).map(|i| meta.row_group(g).column(i).byte_range().1).sum::<u64>();
-        // A budget that takes two row groups' covering chunks.
+        // A budget that takes two row groups' covering chunks: they all take the same bytes (as
+        // many x values in each row group, constant y values), so the pass makes 4 announcements
+        // of 2.
         let budget = cover(0) * 5 / 2;
         let calls = Arc::new(Mutex::new(Vec::new()));
         let record = calls.clone();
@@ -996,8 +997,11 @@ mod tests {
             budget,
         );
         assert_eq!(sparse_rows_ids(Some(prefetch)).unwrap(), (1510..=1599).collect::<Vec<_>>());
-        // The covering pass's announcements, before the window's of row group 3.
+        // The covering pass's announcements, then the window's: row group 3's id, text and
+        // geometry chunks.
         let calls = calls.lock().unwrap();
+        let window: Vec<(u64, u64)> = [0, 1, 6].map(|i| meta.row_group(3).column(i).byte_range()).into();
+        assert_eq!(calls.last(), Some(&window));
         let covering: Vec<u64> = calls[..calls.len() - 1].iter().map(|c| c.iter().map(|r| r.1).sum()).collect();
         assert_eq!(covering.len(), 4, "{covering:?}");
         assert!(covering.iter().all(|&b| b <= budget), "{covering:?}");
