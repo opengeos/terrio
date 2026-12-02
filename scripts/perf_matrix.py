@@ -2188,9 +2188,12 @@ def _spawned(fn, *args, timeout: float | None = None):
     from concurrent.futures import TimeoutError as FutureTimeout  # the builtin's alias from Python 3.11 only
 
     with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        future = pool.submit(fn, *args)
         try:
-            return pool.submit(fn, *args).result(timeout=timeout)
+            return future.result(timeout=timeout)
         except FutureTimeout:
+            if future.done():  # the function's own TimeoutError, not the wait's
+                raise
             for proc in list(pool._processes.values()):  # the executor has no public kill
                 proc.kill()
             raise TimeoutError(f"over {timeout:g} s") from None

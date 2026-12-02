@@ -3469,3 +3469,9 @@ def test_jpeg2000_fixtures_parse_as_gdal_writes_them(tmp_path):
     assert grid[:2] == (1024, 1024) and grid[4:6] == (512, 512) and sorted(parts) == [0, 1, 2, 3]
     assert perf_matrix.Jpeg2000.meta(path, "full")["need_bytes"] == sum(parts.values()) > path.stat().st_size * 0.9
     assert all(set(perf_matrix.Jpeg2000.axes(name)) == {"codec", "dtype", "layout"} for name in perf_matrix.Jpeg2000.FIXTURES)
+
+
+def test_spawned_keeps_the_function_s_own_timeout_error():
+    """A `TimeoutError` raised by the function is re-raised, not taken for the wait's timeout."""
+    with pytest.raises(TimeoutError, match="the function's own"):
+        perf_matrix._spawned(exec, "raise TimeoutError(\"the function's own\")")
