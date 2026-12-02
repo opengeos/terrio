@@ -2830,8 +2830,8 @@ Used by:
 
 Used by:
 
-- [clap 4.6.9](https://github.com/clap-rs/clap)
-- [clap_builder 4.6.7](https://github.com/clap-rs/clap)
+- [clap 4.6.10](https://github.com/clap-rs/clap)
+- [clap_builder 4.6.10](https://github.com/clap-rs/clap)
 - [clap_derive 4.6.9](https://github.com/clap-rs/clap)
 - [clap_lex 1.1.1](https://github.com/clap-rs/clap)
 
@@ -7315,7 +7315,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [zstd-sys 2.1.3+zstd.1.5.7](https://github.com/gyscos/zstd-rs)
+- [zstd-sys 2.2.0+zstd.1.6.0](https://github.com/gyscos/zstd-rs)
 
 ```text
 The decoders for legacy formats, in zstd/lib/legacy/, include code under the
@@ -7419,10 +7419,10 @@ pub(crate) static GB18030_2022_OVERRIDE_BYTES: [[u8; 2]; 18] = [
 Used by:
 
 - [zstd-safe 7.4.0](https://github.com/gyscos/zstd-rs)
-- [zstd-safe 8.3.0](https://github.com/gyscos/zstd-rs)
-- [zstd-sys 2.1.3+zstd.1.5.7](https://github.com/gyscos/zstd-rs)
+- [zstd-safe 8.4.0](https://github.com/gyscos/zstd-rs)
+- [zstd-sys 2.2.0+zstd.1.6.0](https://github.com/gyscos/zstd-rs)
 - [zstd 0.13.4](https://github.com/gyscos/zstd-rs)
-- [zstd 0.14.4](https://github.com/gyscos/zstd-rs)
+- [zstd 0.14.5](https://github.com/gyscos/zstd-rs)
 
 ```text
 BSD 3-Clause License
@@ -7460,7 +7460,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [zstd-sys 2.1.3+zstd.1.5.7](https://github.com/gyscos/zstd-rs)
+- [zstd-sys 2.2.0+zstd.1.6.0](https://github.com/gyscos/zstd-rs)
 
 ```text
 BSD License
@@ -7657,7 +7657,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 
-- [zstd-sys 2.1.3+zstd.1.5.7](https://github.com/gyscos/zstd-rs)
+- [zstd-sys 2.2.0+zstd.1.6.0](https://github.com/gyscos/zstd-rs)
 
 ```text
 The auto-generated bindings are under the 3-clause BSD license:
@@ -8580,7 +8580,7 @@ THIS SOFTWARE.
 
 Used by:
 
-- [ras-commander-fast-hdf 0.5.0](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
+- [ras-commander-fast-hdf 0.5.1](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
 
 ```text
 Supercluster 8.0.1: ISC License
@@ -8609,7 +8609,7 @@ THIS SOFTWARE.
 
 Used by:
 
-- [ras-commander-fast-hdf 0.5.0](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
+- [ras-commander-fast-hdf 0.5.1](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
 
 ```text
 # MIT License
@@ -8929,7 +8929,7 @@ OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [e57 0.11.13](https://github.com/cry-inc/e57)
+- [e57 0.11.15](https://github.com/cry-inc/e57)
 
 ```text
 Copyright (c) 2023 cry-inc
@@ -9342,7 +9342,7 @@ SOFTWARE.
 
 Used by:
 
-- [ras-commander-fast-hdf 0.5.0](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
+- [ras-commander-fast-hdf 0.5.1](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
 
 ```text
 MIT License
@@ -9440,7 +9440,10 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [zrip 0.8.25](https://github.com/paddor/zrip)
+- [zrip-core 0.14.6](https://github.com/paddor/zrip)
+- [zrip-decode 0.8.24](https://github.com/paddor/zrip)
+- [zrip-encode 0.10.9](https://github.com/paddor/zrip)
+- [zrip 0.8.32](https://github.com/paddor/zrip)
 
 ```text
 MIT License
@@ -9552,9 +9555,6 @@ Used by:
 - [gdal 0.19.0](https://github.com/georust/gdal)
 - [i_key_sort 0.10.3](https://github.com/iShape-Rust/iKeySort)
 - [libm 0.2.16](https://github.com/rust-lang/compiler-builtins)
-- [zrip-core 0.14.1](https://github.com/paddor/zrip)
-- [zrip-decode 0.8.19](https://github.com/paddor/zrip)
-- [zrip-encode 0.10.2](https://github.com/paddor/zrip)
 
 ```text
 MIT License
@@ -9681,7 +9681,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [ras-commander-fast-hdf 0.5.0](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
+- [ras-commander-fast-hdf 0.5.1](https://github.com/gpt-cmdr/ras-commander-fast-hdf)
 
 ```text
 MIT License
@@ -9814,7 +9814,7 @@ Used by:
 
 - [tracing-core 0.1.36](https://github.com/tokio-rs/tracing)
 - [zip 8.6.0](https://github.com/zip-rs/zip2)
-- [zip 9.8.2](https://github.com/zip-rs/zip2)
+- [zip 9.9.0](https://github.com/zip-rs/zip2)
 
 ```text
 The MIT License (MIT)
@@ -9909,7 +9909,7 @@ THE SOFTWARE.
 
 Used by:
 
-- [nix 0.31.3](https://github.com/nix-rust/nix)
+- [nix 0.32.0](https://github.com/nix-rust/nix)
 
 ```text
 The MIT License (MIT)
@@ -11047,7 +11047,7 @@ authorization of the copyright holder.
 
 Used by:
 
-- [zlib-rs 0.6.8](https://github.com/trifectatechfoundation/zlib-rs)
+- [zlib-rs 0.6.9](https://github.com/trifectatechfoundation/zlib-rs)
 
 ```text
 (C) 2024 Trifecta Tech Foundation 
