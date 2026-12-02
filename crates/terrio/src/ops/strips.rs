@@ -90,6 +90,7 @@ pub(crate) struct StripWriter {
     width: usize,
     nodata_pam: Option<Vec<Option<f64>>>,
     band_metadata_pam: Option<Vec<crate::BandMetadata>>,
+    band1_color_table_pam: Option<Vec<[u8; 4]>>,
     source_mask: bool,
 }
 
@@ -145,7 +146,8 @@ impl StripWriter {
         let pam = crate::dataset::needs_nodata_pam(header) || crate::memfs::exists(std::path::Path::new(&aux));
         let nodata_pam: Option<Vec<Option<f64>>> = pam.then(|| (1..=bands).map(|b| header.band_nodata(b)).collect());
         let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
-        let band_metadata_pam = (pam || has_categories).then(|| options.band_metadata.clone());
+        let band1_color_table_pam = crate::dataset::tiff_pam_band1_color_table(header, options).map(<[[u8; 4]]>::to_vec);
+        let band_metadata_pam = (pam || has_categories || band1_color_table_pam.is_some()).then(|| options.band_metadata.clone());
         if let Some(tiff) = Tiff::create(header, path, options, source_mask, nodata_pam.as_deref())? {
             let inner = {
                 #[cfg(not(target_family = "wasm"))]
@@ -166,7 +168,17 @@ impl StripWriter {
                 #[cfg(target_family = "wasm")]
                 Inner::Tiff(tiff)
             };
-            return Ok(Self { inner: Some(inner), path: path.to_string(), rows, bands, width, nodata_pam, band_metadata_pam, source_mask });
+            return Ok(Self {
+                inner: Some(inner),
+                path: path.to_string(),
+                rows,
+                bands,
+                width,
+                nodata_pam,
+                band_metadata_pam,
+                band1_color_table_pam,
+                source_mask,
+            });
         }
         let mut ds = header.clone();
         // The whole output, held until it is written: refused when the process cannot hold it.
@@ -180,6 +192,7 @@ impl StripWriter {
             width,
             nodata_pam: None,
             band_metadata_pam: None,
+            band1_color_table_pam: None,
             source_mask,
         })
     }
@@ -256,6 +269,7 @@ impl StripWriter {
                     std::path::Path::new(&self.path),
                     self.nodata_pam.as_deref(),
                     self.band_metadata_pam.as_deref(),
+                    self.band1_color_table_pam.as_deref(),
                 )?;
             }
             Ok(())

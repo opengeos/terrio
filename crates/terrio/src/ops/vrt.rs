@@ -31,6 +31,7 @@ pub use virtual_raster::{SUPPLIED_VRT_DEPTH, SuppliedSource, VirtualRaster, open
 pub(crate) use virtual_raster::{
     SourceInventoryScope, open_virtual_raster_with_eager_budget, resolve_reference, source_input_paths, subdataset_parts,
 };
+pub(crate) use virtual_raster::{declared_band_metadata, declared_dataset_metadata};
 
 use super::{Grid, Resampling, common_type, convert_value, data_type_name, parse_data_type};
 use crate::crs::SpatialRef;

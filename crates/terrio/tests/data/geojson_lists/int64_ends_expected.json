@@ -1,0 +1,78 @@
+{
+ "gdal_version": "3.13.2",
+ "fields": {
+  "id": {
+   "type": "String",
+   "subtype": "None",
+   "values": [
+    null,
+    null
+   ]
+  },
+  "max": {
+   "type": "Integer64",
+   "subtype": "None",
+   "values": [
+    9223372036854775807,
+    1
+   ]
+  },
+  "min": {
+   "type": "Integer64",
+   "subtype": "None",
+   "values": [
+    -9223372036854775808,
+    1
+   ]
+  },
+  "ends": {
+   "type": "Integer64List",
+   "subtype": "None",
+   "values": [
+    [
+     9223372036854775807,
+     -9223372036854775808
+    ],
+    [
+     1
+    ]
+   ]
+  },
+  "min_then_list": {
+   "type": "Integer64List",
+   "subtype": "None",
+   "values": [
+    [
+     -9223372036854775808
+    ],
+    [
+     1
+    ]
+   ]
+  },
+  "list_then_max": {
+   "type": "Integer64List",
+   "subtype": "None",
+   "values": [
+    [
+     1
+    ],
+    [
+     9223372036854775807
+    ]
+   ]
+  },
+  "min_then_real": {
+   "type": "RealList",
+   "subtype": "None",
+   "values": [
+    [
+     -9.223372036854776e+18
+    ],
+    [
+     1.5
+    ]
+   ]
+  }
+ }
+}

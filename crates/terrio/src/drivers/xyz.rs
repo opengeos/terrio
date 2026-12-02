@@ -128,7 +128,7 @@ pub(crate) fn write(r: &Raster, path: &Path, band_metadata: &[crate::BandMetadat
     // Truncated first: a reader skips the lines it cannot parse, so an interrupted write over the old
     // file would open as a grid of old and new points.
     std::fs::write(path, s)?;
-    common::write_pam_with_bands(path, Some(&r.crs), None, r.bands, band_metadata, color_table)
+    common::write_pam_with_bands(path, Some(&r.crs), None, r.bands, &r.metadata, band_metadata, color_table)
 }
 
 #[cfg(test)]

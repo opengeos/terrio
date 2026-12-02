@@ -19,7 +19,7 @@
 //!
 //! [`convert`] combines them, as `terrio convert` does for vector layers: the features flow from
 //! the reader through the `ogr2ogr`-style options ([`crate::ops::vector_filter::Translator`]) to
-//! the writer, with memory bounded by the chunk size.
+//! the writer. An indexed FlatGeobuf also keeps per-feature index data in memory.
 //!
 //! ```no_run
 //! let mut readers = terrio::stream::open_layers("buildings.gpkg", &Default::default(), 65536)?;
@@ -30,7 +30,13 @@
 //! # Ok::<(), terrio::Error>(())
 //! ```
 
+mod flatgeobuf;
 mod json;
+
+pub use flatgeobuf::{FlatGeobufIndex, FlatGeobufWriteLimits, FlatGeobufWriteOptions};
+
+#[cfg(feature = "flatgeobuf")]
+use flatgeobuf::FgbSink;
 #[cfg(feature = "sqlite")]
 pub(crate) mod sqlite;
 
@@ -48,7 +54,7 @@ use crate::formats::VectorDriver;
 use crate::ops::vector_filter::{Translator, VectorTranslateOptions};
 use crate::ops::vector_schema::OgrType;
 use crate::{Error, Result};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use wbvector::{Feature, FieldValue, Layer};
@@ -212,6 +218,8 @@ pub struct FeatureReader {
     chunk_bytes: usize,
     /// The OGR types of the fields that hold lists, by name.
     list_types: BTreeMap<String, OgrType>,
+    /// The `Integer` fields whose values, read whole before the stream, go beyond 32 bits.
+    int64_fields: BTreeSet<String>,
 }
 
 impl FeatureReader {
@@ -224,7 +232,19 @@ impl FeatureReader {
             done: false,
             chunk_bytes: CHUNK_BYTES,
             list_types: BTreeMap::new(),
+            int64_fields: BTreeSet::new(),
         }
+    }
+
+    /// A stream of the features of a layer read whole, whose `Integer` fields are typed from
+    /// those features (see [`Self::ogr_type`]).
+    fn whole(mut layer: Layer, batch: usize) -> Self {
+        let int64_fields = (0..layer.schema.len())
+            .filter(|&i| crate::ops::vector_schema::ogr_type(&layer, i).field_type == crate::ops::vector_schema::OgrFieldType::Integer64)
+            .map(|i| layer.schema.fields()[i].name.clone())
+            .collect();
+        let features = std::mem::take(&mut layer.features);
+        Self { int64_fields, ..Self::new(layer, Box::new(MemorySource { features: features.into_iter(), batch })) }
     }
 
     /// The OGR types of the fields that hold lists, by name, as
@@ -235,9 +255,16 @@ impl FeatureReader {
 
     /// The OGR type of field `i`, as [`crate::VectorDataset::ogr_type`] gives it (an `Integer`
     /// field holding values beyond 32 bits is told apart from its features, which a stream has
-    /// not read: it is `Integer64` only when it declares a width of 10 or more).
+    /// not read: it is `Integer64` only when it declares a width of 10 or more, or when the
+    /// format is read whole before it is streamed and its features hold such values).
     pub fn ogr_type(&self, i: usize) -> OgrType {
-        crate::dataset::typed_field(Some(&self.list_types), &self.layer, i)
+        use crate::ops::vector_schema::{OgrFieldSubType, OgrFieldType};
+        let t = crate::dataset::typed_field(Some(&self.list_types), &self.layer, i);
+        let wide = self.layer.schema.fields().get(i).is_some_and(|f| self.int64_fields.contains(&f.name));
+        if wide && t == OgrType::new(OgrFieldType::Integer) {
+            return OgrType { field_type: OgrFieldType::Integer64, subtype: OgrFieldSubType::None };
+        }
+        t
     }
 
     /// Limits raw streamed sources once; whole-read fallbacks already kept their range.
@@ -279,8 +306,10 @@ impl FeatureReader {
             layer.schema.add_field(fields[i].clone());
         }
         let chunk_bytes = self.chunk_bytes;
+        let (list_types, int64_fields) = (self.list_types.clone(), self.int64_fields.clone());
         let mut reader = FeatureReader::new(layer, Box::new(SelectedFields { inner: self, keep, batch }));
         reader.chunk_bytes = chunk_bytes;
+        (reader.list_types, reader.int64_fields) = (list_types, int64_fields);
         Ok(reader)
     }
 
@@ -444,14 +473,7 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
     }
     let Some(driver) = driver.filter(|d| local && can_read_stream(*d)) else {
         let ds = crate::open_vector(path, options)?;
-        return Ok(ds
-            .into_resolved_layers()
-            .into_iter()
-            .map(|mut l| {
-                let features = std::mem::take(&mut l.features);
-                FeatureReader::new(l, Box::new(MemorySource { features: features.into_iter(), batch }))
-            })
-            .collect());
+        return Ok(ds.into_resolved_layers().into_iter().map(|l| FeatureReader::whole(l, batch)).collect());
     };
     // Read by the driver its extension names, as `open_vector` would read it: judged as that open
     // judges a dataset, by its name and its first bytes.
@@ -1146,14 +1168,7 @@ fn open_gpkg(
 
 fn open_layers_whole(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec<FeatureReader>> {
     let ds = crate::open_vector(path, options)?;
-    Ok(ds
-        .into_resolved_layers()
-        .into_iter()
-        .map(|mut l| {
-            let features = std::mem::take(&mut l.features);
-            FeatureReader::new(l, Box::new(MemorySource { features: features.into_iter(), batch }))
-        })
-        .collect())
+    Ok(ds.into_resolved_layers().into_iter().map(|l| FeatureReader::whole(l, batch)).collect())
 }
 
 // Writers
@@ -1161,6 +1176,9 @@ fn open_layers_whole(path: &str, options: &VectorOpenOptions, batch: usize) -> R
 /// A destination of features, written a chunk at a time.
 trait FeatureSink: Send {
     fn write(&mut self, chunk: &Layer) -> Result<()>;
+    fn write_features(&mut self, _features: &[Feature]) -> Result<()> {
+        Err(Error::Unsupported("writing bare features requires a declared FlatGeobuf writer".into()))
+    }
     /// Writes a chunk the sink may keep.
     fn write_owned(&mut self, chunk: Layer) -> Result<()> {
         self.write(&chunk)
@@ -1309,7 +1327,53 @@ impl FeatureWriter {
         Ok(Self { sink })
     }
 
-    /// Writes a chunk of features (a layer with the fields given to [`FeatureWriter::create`]).
+    /// Creates a local FlatGeobuf stream with a fixed schema and explicit index policy.
+    ///
+    /// Supply features in the declaration's field order. The schema is written even if no
+    /// features are supplied. See [`FlatGeobufWriteOptions`] for the supported declarations
+    /// and size limits. The destination is published on [`Self::finish`] only, and dropping
+    /// the writer or encountering a write error discards the temporary output.
+    ///
+    /// ```no_run
+    /// use terrio::stream::{FeatureWriter, FlatGeobufIndex, FlatGeobufWriteOptions};
+    /// use terrio::vector::schema::{DeclaredGeometry, DeclaredSchema};
+    ///
+    /// let schema = DeclaredSchema {
+    ///     name: Some("outlets".into()),
+    ///     geometry: Some(DeclaredGeometry { kind: Some(terrio::GeometryType::Point), ..Default::default() }),
+    ///     ..Default::default()
+    /// };
+    /// let options = FlatGeobufWriteOptions { index: FlatGeobufIndex::Disabled, ..Default::default() };
+    /// let mut writer = FeatureWriter::create_flatgeobuf("outlets.fgb", &schema, &options)?;
+    /// writer.write_features(&[terrio::Feature {
+    ///     fid: 0,
+    ///     geometry: Some(terrio::Geometry::point(0.0, 1.0)),
+    ///     attributes: vec![],
+    /// }])?;
+    /// writer.finish()?;
+    /// # Ok::<(), terrio::Error>(())
+    /// ```
+    pub fn create_flatgeobuf(path: &str, schema: &crate::vector::schema::DeclaredSchema, options: &FlatGeobufWriteOptions) -> Result<Self> {
+        crate::dataset::ensure_writable_location(path)?;
+        VectorDriver::FlatGeobuf.ensure_built()?;
+        #[cfg(feature = "flatgeobuf")]
+        return Ok(Self { sink: Box::new(FgbSink::declared(path, schema, options)?) });
+        #[cfg(not(feature = "flatgeobuf"))]
+        {
+            let _ = (schema, options);
+            Err(Error::disabled("flatgeobuf"))
+        }
+    }
+
+    /// Writes features in the declared field order of [`Self::create_flatgeobuf`].
+    ///
+    /// FlatGeobuf derives feature IDs from file order. Store any externally assigned IDs
+    /// in an attribute when they need to be retained.
+    pub fn write_features(&mut self, features: &[Feature]) -> Result<()> {
+        self.sink.write_features(features)
+    }
+
+    /// Writes a chunk of features with the fields specified when the writer was created.
     pub fn write(&mut self, chunk: &Layer) -> Result<()> {
         self.sink.write(chunk)
     }
@@ -1814,161 +1878,6 @@ impl FeatureSink for ShpSink {
     }
 }
 
-/// A FlatGeobuf written in one pass over the features. The column and geometry types depend on
-/// the values (32 or 64-bit integers, one geometry type or several, Z): they are decided from
-/// the features seen so far, and when a chunk widens them the features already spooled are
-/// re-encoded with the final types as the file is assembled, so that it is identical to the one
-/// [`crate::write_vector`] writes.
-#[cfg(feature = "flatgeobuf")]
-struct FgbSink {
-    path: String,
-    tmp_path: String,
-    tmp: BufWriter<File>,
-    layer: Layer,
-    profile: LayerProfile,
-    enc: fgb::FgbEncoder,
-    /// The features encoded with earlier types: where each run starts, and how to decode it. The
-    /// features from `fresh` on are encoded with `enc`.
-    stale: Vec<(usize, fgb::FgbHeader)>,
-    fresh: usize,
-    nodes: Vec<fgb::NodeItem>,
-    /// Each feature's offset in the temporary file, and the end of the last.
-    offsets: Vec<u64>,
-}
-
-#[cfg(feature = "flatgeobuf")]
-impl FgbSink {
-    fn create(path: &str, layer: &Layer) -> Result<Self> {
-        let tmp_path = format!("{path}.terrio-features");
-        let tmp = BufWriter::with_capacity(1 << 20, File::create(&tmp_path)?);
-        let profile = LayerProfile::new(layer);
-        Ok(Self {
-            path: path.to_string(),
-            tmp_path,
-            tmp,
-            layer: layer.clone(),
-            enc: fgb::FgbEncoder::new(layer, &profile),
-            profile,
-            stale: Vec::new(),
-            fresh: 0,
-            nodes: Vec::new(),
-            offsets: vec![0],
-        })
-    }
-
-    /// Re-encodes the features encoded with earlier types into a new temporary file, followed
-    /// by the others as they are.
-    fn reencode_stale(&mut self) -> Result<()> {
-        const BATCH: usize = 65536;
-        let new_path = format!("{}.2", self.tmp_path);
-        let mut out = BufWriter::with_capacity(1 << 20, File::create(&new_path)?);
-        let mut tmp = BufReader::with_capacity(1 << 20, File::open(&self.tmp_path)?);
-        let mut offsets = vec![0u64];
-        let mut offset = 0u64;
-        for (run, (start, header)) in self.stale.iter().enumerate() {
-            let end = self.stale.get(run + 1).map_or(self.fresh, |s| s.0);
-            for first in (*start..end).step_by(BATCH) {
-                let last = (first + BATCH).min(end);
-                let mut raw = Vec::with_capacity(last - first);
-                for i in first..last {
-                    let mut buf = vec![0; (self.offsets[i + 1] - self.offsets[i]) as usize];
-                    tmp.read_exact(&mut buf)?;
-                    raw.push(buf);
-                }
-                let features: Result<Vec<Feature>> =
-                    crate::par::map_range(raw.len(), |i| fgb::decode_feature_exact(&raw[i], header, (first + i) as u64))
-                        .into_iter()
-                        .collect();
-                for (bytes, _) in self.enc.encode(&features?, first as u64) {
-                    out.write_all(&bytes)?;
-                    offset += bytes.len() as u64;
-                    offsets.push(offset);
-                }
-            }
-        }
-        // The rest is copied as it is, shifted.
-        let shift = |o: u64| o - self.offsets[self.fresh] + offset;
-        offsets.extend(self.offsets[self.fresh + 1..].iter().map(|o| shift(*o)));
-        std::io::copy(&mut tmp, &mut out)?;
-        out.flush()?;
-        drop((out, tmp));
-        std::fs::rename(&new_path, &self.tmp_path)?;
-        self.offsets = offsets;
-        self.stale.clear();
-        self.fresh = 0;
-        Ok(())
-    }
-
-    fn assemble(&mut self) -> Result<()> {
-        self.tmp.flush()?;
-        if !self.stale.is_empty() {
-            self.reencode_stale()?;
-        }
-        let index = !self.profile.geometry.missing_bbox && !self.nodes.is_empty();
-        let extent = fgb::calc_extent(&self.nodes);
-        let mut out = BufWriter::with_capacity(1 << 20, File::create(&self.path)?);
-        out.write_all(&self.enc.header(&self.layer, self.nodes.len() as u64, &extent, index))?;
-        let mut tmp = File::open(&self.tmp_path)?;
-        if index {
-            let offsets = &self.offsets;
-            let (tree, order) = fgb::sorted_index(&mut self.nodes, &extent, |i| offsets[i + 1] - offsets[i])?;
-            tree.stream_write(&mut out)?;
-            drop(tree);
-            self.nodes = Vec::new();
-            let mut buf = Vec::new();
-            for i in order {
-                let (off, end) = (offsets[i as usize], offsets[i as usize + 1]);
-                buf.resize((end - off) as usize, 0);
-                tmp.seek(SeekFrom::Start(off))?;
-                tmp.read_exact(&mut buf)?;
-                out.write_all(&buf)?;
-            }
-        } else {
-            std::io::copy(&mut tmp, &mut out)?;
-        }
-        out.flush()?;
-        Ok(())
-    }
-}
-
-#[cfg(feature = "flatgeobuf")]
-impl FeatureSink for FgbSink {
-    fn write(&mut self, chunk: &Layer) -> Result<()> {
-        self.profile.add(&chunk.features);
-        let enc = fgb::FgbEncoder::new(&self.layer, &self.profile);
-        if !enc.same_encoding(&self.enc) {
-            let n = self.nodes.len();
-            if n > self.fresh {
-                self.stale.push((self.fresh, self.enc.decoder()));
-                self.fresh = n;
-            }
-            self.enc = enc;
-        }
-        let mut offset = *self.offsets.last().unwrap_or(&0);
-        for (bytes, node) in self.enc.encode(&chunk.features, self.nodes.len() as u64) {
-            self.tmp.write_all(&bytes)?;
-            offset += bytes.len() as u64;
-            self.offsets.push(offset);
-            self.nodes.push(node);
-        }
-        Ok(())
-    }
-
-    fn finish(mut self: Box<Self>) -> Result<()> {
-        let result = self.assemble();
-        let _ = std::fs::remove_file(&self.tmp_path);
-        result
-    }
-}
-
-#[cfg(feature = "flatgeobuf")]
-impl Drop for FgbSink {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.tmp_path);
-        let _ = std::fs::remove_file(format!("{}.2", self.tmp_path));
-    }
-}
-
 /// Record batches are built as chunks come, and encoded on a thread of their own (in WebAssembly,
 /// right away), so that reading goes on while row groups are encoded.
 #[cfg(feature = "parquet")]
@@ -2414,6 +2323,9 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     if matches!(driver, VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT) {
         return written;
     }
+    if driver == VectorDriver::FlatGeobuf {
+        return written; // The writer publishes its staged file on success.
+    }
     remove_on_error(dst, driver, written)
 }
 
@@ -2608,6 +2520,9 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
         })?;
         writer.finish()
     })();
+    if driver == VectorDriver::FlatGeobuf {
+        return written; // The writer publishes its staged file on success.
+    }
     remove_on_error(dst, driver, written)
 }
 

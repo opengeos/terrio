@@ -98,11 +98,18 @@ jobs:
         with:
           shared-key: bench
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # gungraun-runner must be the version of the gungraun dev-dependency of the side checked
+      # out (Cargo.toml): main and the pull request differ when the pull request updates it.
+      - if: steps.saved.outputs.cache-hit != 'true'
+        id: gungraun
+        run: |
+          version=$(sed -n 's/^gungraun = "=\(.*\)"$/\1/p' Cargo.toml)
+          [ -n "$version" ] || { echo "::error::no pinned gungraun version in Cargo.toml"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - if: steps.saved.outputs.cache-hit != 'true'
         uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
         with:
-          # The version of the gungraun dev-dependency (Cargo.toml).
-          tool: gungraun-runner@0.20.0
+          tool: gungraun-runner@${{ steps.gungraun.outputs.version }}
       - if: steps.saved.outputs.cache-hit != 'true'
         run: sudo apt-get update -q && sudo apt-get install -yq valgrind
       - if: steps.saved.outputs.cache-hit != 'true'

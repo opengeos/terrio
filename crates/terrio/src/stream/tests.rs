@@ -30,6 +30,25 @@ fn failed_shapefile_conversion_removes_only_normalized_components() {
 }
 
 #[test]
+fn abandoned_flatgeobuf_stream_keeps_the_previous_destination() {
+    // `convert` drops the writer without finishing it when reading or writing fails.
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("out.fgb");
+    std::fs::write(&dst, b"previous file").unwrap();
+    let layer = sample(10);
+    let mut w = FeatureWriter::create(dst.to_str().unwrap(), &layer, None, &Default::default()).unwrap();
+    for c in layer.features.chunks(4) {
+        let mut chunk = schema_of(&layer);
+        chunk.features = c.to_vec();
+        w.write(&chunk).unwrap();
+    }
+    drop(w);
+    assert_eq!(std::fs::read(&dst).unwrap(), b"previous file");
+    let names: Vec<_> = dir.path().read_dir().unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names, ["out.fgb"]);
+}
+
+#[test]
 fn range_source_stops_decoding_batches_at_its_limit() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

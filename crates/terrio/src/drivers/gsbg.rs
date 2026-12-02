@@ -105,5 +105,5 @@ pub(crate) fn write(
         }
     }
     common::write_replacing(path, out)?;
-    common::write_pam_with_bands(path, Some(&r.crs), None, r.bands, band_metadata, color_table)
+    common::write_pam_with_bands(path, Some(&r.crs), None, r.bands, &r.metadata, band_metadata, color_table)
 }

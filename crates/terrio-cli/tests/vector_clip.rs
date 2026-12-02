@@ -46,3 +46,19 @@ fn vector_clip_is_an_mcp_tool() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn vector_clip_accepts_inline_geojson_and_wkt_inputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
+    let geojson = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"id":1},"geometry":{"type":"LineString","coordinates":[[-1,1],[3,1]]}}]}"#;
+    let out = run(&["vector-clip", geojson, "clipped_json.geojson", "--bbox", "0,0,2,2"], path);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let result: serde_json::Value = serde_json::from_slice(&std::fs::read(path.join("clipped_json.geojson")).unwrap()).unwrap();
+    assert_eq!(result["features"][0]["geometry"]["coordinates"], serde_json::json!([[0.0, 1.0], [2.0, 1.0]]));
+
+    let out = run(&["vector-clip", "LINESTRING (-1 1, 3 1)", "clipped_wkt.geojson", "--bbox", "0,0,2,2"], path);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let result: serde_json::Value = serde_json::from_slice(&std::fs::read(path.join("clipped_wkt.geojson")).unwrap()).unwrap();
+    assert_eq!(result["features"][0]["geometry"]["coordinates"], serde_json::json!([[0.0, 1.0], [2.0, 1.0]]));
+}

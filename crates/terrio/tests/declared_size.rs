@@ -778,15 +778,9 @@ fn every_driver_is_refused_by_what_its_rasters_declare() {
     }
 }
 
-/// Only Imagine reads its entire uncompressed file before its declaration is available.
-/// ASCII and fallback binary readers now preflight their headers before reading pixel buffers.
-/// XYZ infers its grid from the coordinate records and checks before allocating the dense grid.
+/// Every native driver now preflights its headers before allocating or reading pixel buffers.
 fn held_first_opens() -> Vec<String> {
-    let drivers: &[RasterDriver] = &[
-        #[cfg(feature = "gdal")]
-        RasterDriver::HFA,
-    ];
-    drivers.iter().flat_map(|d| ["eager", "lazy", "generic", "info"].map(|how| format!("{} {how}", d.name()))).collect()
+    Vec::new()
 }
 
 // ─── Every public entry point ───────────────────────────────────────────────────────────────────

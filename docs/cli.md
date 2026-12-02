@@ -23,7 +23,7 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`compare`](#compare) | Compare two rasters |
 | [`concat`](#concat) | Concatenate vector layers and datasets |
 | [`concave-hull`](#vector-geometry-commands) | Compute the concave hull of each feature |
-| [`contour`](#contour) | Trace contour lines from a raster band |
+| [`contour`](#contour) | Trace contour lines or polygons from a raster band |
 | [`convert`](#convert) | Convert a dataset to another format |
 | [`convex-hull`](#vector-geometry-commands) | Compute the convex hull of each feature |
 | [`create`](#create) | Create a vector dataset or layer |
@@ -59,10 +59,13 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`make-point`](#make-point) | Make point geometries from coordinate fields |
 | [`make-valid`](#vector-topology) | Repair invalid geometries |
 | [`mcp`](#mcp) | Serve these commands to AI agents over MCP |
+| [`mdappend`](multidim.md#incremental-native-netcdf-4-writes) | Append shared records to an unlimited NetCDF-4 dimension |
 | [`mdconvert`](#native-multidimensional-arrays) | Convert native numeric data between netCDF-4 and Zarr |
+| [`mdcreate`](multidim.md#incremental-native-netcdf-4-writes) | Declare a numeric NetCDF-4 schema without payloads |
 | [`mdinfo`](#native-multidimensional-arrays) | Inspect native scientific groups, dimensions and arrays |
 | [`mdmosaic`](#multidimensional-mosaics) | Mosaic multidimensional arrays by dimension coordinates |
 | [`mdread`](#native-multidimensional-arrays) | Read a native multidimensional hyperslab |
+| [`mdwrite`](multidim.md#incremental-native-netcdf-4-writes) | Replace an arbitrary numeric NetCDF-4 window |
 | [`mosaic`](#mosaic) | Mosaic rasters into one, or into a virtual raster |
 | [`nearblack`](#clean-collar-and-nearblack) | Set nearly black or white borders to exact values |
 | [`neighbors`](#neighbors) | Focal statistics and convolution kernels |
@@ -2605,24 +2608,48 @@ that case; all other viewshed cases compare every pixel.
 terrio contour dem.tif contours.gpkg --interval 10
 terrio contour dem.tif contours.gpkg --levels 100,150,200 --3d
 terrio contour dem.tif contours.gpkg --interval 20 --offset 5 --levels 64.5
+terrio contour dem.tif bands.gpkg --polygons --interval 10 --amin low --amax high
+terrio contour dem.tif bands.gpkg -p --levels min,250,500,max
+terrio contour dem.tif contours.gpkg -e 10
 ```
 
 `contour` (alias `contours`) extracts line strings with `ID` and `ELEV` attributes; `--field`/`-a`
-renames `ELEV`. Supply a positive `--interval`/`-i`, fixed `--levels`, or both. Interval levels
-are `offset + k * interval`; explicit levels are sorted and deduplicated. The elevation field
-must be nonempty and different from `ID`. `--band`/`-b` selects a band from 1 (default 1).
-`--3d` puts the elevation in every vertex's Z coordinate.
+renames `ELEV`. Supply a positive `--interval`/`-i`, an exponential `--exp-base`/`-e`, fixed
+`--levels`, or fixed levels with one of the other two. Interval levels are
+`offset + k * interval`; exponential levels are `1, base, base^2, ...` for a base greater than 1
+(`--offset` does not apply). Explicit levels are sorted and deduplicated; a first `min` and a last
+`max` stand for the raster's minimum and maximum. The elevation field must be nonempty and
+different from `ID`. `--band`/`-b` selects a band from 1 (default 1). `--3d` puts the elevation in
+every vertex's Z coordinate.
+
+`--polygons`/`-p` writes, as `gdal_contour -p`, one multipolygon per band between consecutive
+levels, in ascending order, with `ID`, `ELEV_MIN` and `ELEV_MAX` attributes; `--min-field`/`--amin`
+and `--max-field`/`--amax` rename the last two (`--field` does not apply). Interval and exponential
+levels add bands bounded by the raster's minimum and maximum. Fixed levels alone bound bands on
+both sides: values below the first or above the last level are not written, and a single fixed
+level writes nothing. A value equal to a level belongs to the band above it, so the raster's
+maximum pixels leave small holes in the top band, and a band's lower level is the upper level of
+the previous band that has a ring, as in GDAL. With `--3d` every vertex carries the band's upper
+level. Rings, their vertex order and orientation, holes and part order match GDAL 3.13.2; ring
+orientation is not normalized and rings can touch or be degenerate where GDAL's are.
 
 Interpolation follows GDAL's marching squares, including its exact-level perturbation, fixed
 saddle connectivity and nodata-boundary subdivision. Boundaries extend from pixel centres to
-pixel edges. The source CRS and full affine geotransform are retained; feature ordering and
-line direction can differ from GDAL. Declared nodata values and non-finite pixels are excluded.
+pixel edges. The source CRS and full affine geotransform are retained; the ordering and direction
+of lines can differ from GDAL. Declared nodata values and non-finite pixels are excluded.
 `--nodata VALUE` overrides the nodata value; `--ignore-nodata` includes declared nodata as data.
 These two options cannot be combined. Non-finite pixels are always excluded.
 
+Levels derive from the raster's range as GDAL reads it: the band's `STATISTICS_MINIMUM` and
+`STATISTICS_MAXIMUM` metadata when both are present, otherwise its finite values other than the
+declared nodata, even with `--nodata` or `--ignore-nodata`. Nodata pixels included as data
+outside that range produce no interval levels. Conversely, a `--nodata` sentinel the file does not
+declare, such as `-9999` on a DEM without a nodata value, stays in the range: a small interval
+over that range can exceed the level limit below and fail, as `gdal_contour -snodata` does.
+Declaring the nodata value in the file, or a larger interval, avoids it.
+
 The raster and generated segments are held in memory. At most 100,000 levels are allowed.
-This command creates contour lines; contour polygons are not provided. Complex bands and
-geolocation arrays are unsupported. Standard vector output options apply.
+Complex bands and geolocation arrays are unsupported. Standard vector output options apply.
 
 ## footprint
 
@@ -3965,8 +3992,9 @@ one-dimensional indexing variables to plan the mosaic but fetches data only for 
 Python `mosaic_multidim(sources, dst=None, arrays=None)` and JavaScript
 `mosaicMultidim(sources, {arrays})` expose the same engine. Numeric values retain
 their native types, including Int64/UInt64 precision. Input handles may be closed
-after construction; mosaic views keep their sources alive. netCDF snapshots
-currently materialize arrays; Zarr snapshots iterate output chunks.
+after construction; mosaic views keep their sources alive. Native numeric netCDF
+snapshots and Zarr snapshots copy bounded source windows. Compound-attribute
+netCDF snapshots, explicit byte exports and WASM serialization use the buffered encoder.
 
 Selected arrays automatically retain their auxiliary coordinates, CF bounds and scalar
 CRS definitions. Auxiliary coordinates and bounds must resolve to the same array paths
@@ -3986,14 +4014,15 @@ are retained. Off-grid origins beyond that precision allowance are rejected;
 the allowance is capped at 0.001 grid cells. This can reject mathematically regular
 Float32 coordinates when large origins or wide tile separation amplify rounding
 beyond that cap (including 40 + index × 0.1 at 900-cell separation, also rejected
-by GDAL 3.13.3). Such inputs require higher-precision coordinates before mosaicking. Per-tile `actual_range` metadata on coordinates and data arrays may differ and is removed from the mosaic. Coordinate `comment`, `history`, `long_name`, `source` and `references` may differ; the first input supplies them. Other coordinate attributes, including validity limits, units and calendar, must match to preserve their interpretation. Source chunk shapes and other compatible descriptive metadata are inherited from the first input. Full-array reads and netCDF snapshots materialize the requested data; use selected reads or chunked Zarr output for large mosaics. Extended scalar CF `grid_mapping` clauses are retained; unresolved mapping references are rejected. Irregular axes are sorted with
+by GDAL 3.13.3). Such inputs require higher-precision coordinates before mosaicking. Per-tile `actual_range` metadata on coordinates and data arrays may differ and is removed from the mosaic. Coordinate `comment`, `history`, `long_name`, `source` and `references` may differ; the first input supplies them. Other coordinate attributes, including validity limits, units and calendar, must match to preserve their interpretation. Source chunk shapes and other compatible descriptive metadata are inherited from the first input. Full-array reads materialize the requested data. Native numeric netCDF snapshots and Zarr output copy bounded source windows; compound-attribute netCDF snapshots and explicit byte exports retain the buffered encoder. Extended scalar CF `grid_mapping` clauses are retained; unresolved mapping references are rejected. Irregular axes are sorted with
 equal coordinates deduplicated in either direction.
 
 Coordinate planning checks the actual in-memory element width before reading
 coordinates or allocating generated grids. Combined input coordinate storage per
 axis and each generated coordinate buffer are limited to 256 MiB. This is not a
-cap on data-array size: views remain lazy, Zarr writes iterate chunks, and netCDF
-snapshots materialize the requested data. String/compound arrays, serialized multidimensional VRT output,
+cap on data-array size: views remain lazy, and native numeric netCDF snapshots and
+Zarr writes iterate chunks. Compound-attribute netCDF snapshots, explicit byte exports
+and WASM serialization materialize arrays and encoded output. String/compound arrays, serialized multidimensional VRT output,
 creation/open options, automatic glob/list-file expansion and replacement of
 existing outputs are outside this supported subset. Output replacement is refused
 before writing. Descending axes work directly in Terrio; comparisons normalize
@@ -4329,7 +4358,7 @@ for one command and its descendants. Required dataset arguments may be omitted;
 metadata requests open no datasets or output files. The Python package supports
 identical requests with `python -m terrio`.
 
-The payload has `schema_version: "0.1.19"`, `unstable: true`, the program/version,
+The payload has `schema_version: "0.1.20"`, `unstable: true`, the program/version,
 and a recursive `command` object. Each command records its canonical name/path,
 aliases, description, arguments and subcommands. Arguments include flags and
 aliases, positional index, type, raw default tokens, choices, required status,

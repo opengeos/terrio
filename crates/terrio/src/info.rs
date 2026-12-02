@@ -114,6 +114,16 @@ pub struct BandInfo {
     /// The band's metadata items (GDAL's default domain), for drivers that give them (GRIB).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub metadata: Vec<(String, String)>,
+    /// The offset added to scaled pixel values, as `gdalinfo -json` gives it: with the scale,
+    /// when the band's scale is not 1 or its offset not 0 (an unset one is 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<f64>,
+    /// The scale applied to pixel values, given with [`BandInfo::offset`] (an unset one is 1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    /// The unit of the band's values, as `gdalinfo -json`'s `unit`: when not empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     /// The band's color table, matching `gdalinfo -json`'s `colorTable`.
     #[serde(rename = "colorTable", skip_serializing_if = "Option::is_none")]
     pub color_table: Option<ColorTableInfo>,
@@ -123,6 +133,14 @@ pub struct BandInfo {
     /// The band's raster attribute table, matching `gdalinfo -json`'s `rat`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rat: Option<crate::RasterAttributeTable>,
+}
+
+/// A band's `(offset, scale)` as `gdalinfo` reports them (GDAL 3.13.2): both, when the scale is
+/// not 1 or the offset not 0, with 0 and 1 for an unset one.
+fn offset_scale(md: Option<&crate::BandMetadata>) -> (Option<f64>, Option<f64>) {
+    let offset = md.and_then(|m| m.offset).unwrap_or(0.0);
+    let scale = md.and_then(|m| m.scale).unwrap_or(1.0);
+    if offset != 0.0 || scale != 1.0 { (Some(offset), Some(scale)) } else { (None, None) }
 }
 
 fn color_table_info(table: &[[u8; 4]], nodata: Option<f64>, driver: crate::formats::RasterDriver) -> Option<ColorTableInfo> {
@@ -299,6 +317,7 @@ fn raster_info_at(ds: &RasterDataset, options: &InfoOptions, path: Option<&str>,
                 })
                 .flatten();
             let md = ds.band_metadata.get(b);
+            let (offset, scale) = offset_scale(md);
             let nodata = ds.band_nodata(b * part + 1);
             BandInfo {
                 band: b + 1,
@@ -308,7 +327,10 @@ fn raster_info_at(ds: &RasterDataset, options: &InfoOptions, path: Option<&str>,
                 histogram,
                 description: md.and_then(|m| m.description.clone()),
                 metadata: md.map(|m| m.items.clone()).unwrap_or_default(),
-                color_table: if b == 0 { color_table_info(&ds.color_table, nodata, ds.driver) } else { None },
+                offset,
+                scale,
+                unit: md.and_then(|m| m.unit.clone()).filter(|u| !u.is_empty()),
+                color_table: color_table_info(ds.band_color_table(b + 1), nodata, ds.driver),
                 categories: md.map(|m| m.categories.clone()).unwrap_or_default(),
                 rat: md.and_then(|m| m.rat.clone()).filter(|rat| !rat.is_empty()),
             }
@@ -430,6 +452,7 @@ fn lazy_raster_info_at(r: &mut LazyRaster, options: &InfoOptions, path: Option<&
     let bands = (0..r.band_count() / part)
         .map(|b| {
             let md = r.band_metadata().get(b);
+            let (offset, scale) = offset_scale(md);
             let nodata = r.band_nodata(b * part + 1);
             BandInfo {
                 band: b + 1,
@@ -439,7 +462,10 @@ fn lazy_raster_info_at(r: &mut LazyRaster, options: &InfoOptions, path: Option<&
                 histogram: None,
                 description: md.and_then(|m| m.description.clone()),
                 metadata: md.map(|m| m.items.clone()).unwrap_or_default(),
-                color_table: if b == 0 { color_table_info(r.color_table(), nodata, r.driver()) } else { None },
+                offset,
+                scale,
+                unit: md.and_then(|m| m.unit.clone()).filter(|u| !u.is_empty()),
+                color_table: color_table_info(r.band_color_table(b + 1), nodata, r.driver()),
                 categories: md.map(|m| m.categories.clone()).unwrap_or_default(),
                 rat: md.and_then(|m| m.rat.clone()).filter(|rat| !rat.is_empty()),
             }
@@ -868,6 +894,12 @@ impl Info {
                     let _ = writeln!(s);
                     if let Some(d) = &b.description {
                         let _ = writeln!(s, "  Description = {d}");
+                    }
+                    if let (Some(offset), Some(scale)) = (b.offset, b.scale) {
+                        let _ = writeln!(s, "  Offset: {offset}, Scale: {scale}");
+                    }
+                    if let Some(unit) = &b.unit {
+                        let _ = writeln!(s, "  Unit Type: {unit}");
                     }
                     for (k, v) in &b.metadata {
                         let _ = writeln!(s, "  Metadata: {k}={v}");

@@ -394,7 +394,8 @@ pub(crate) trait WindowSource: Send + Sync {
         None
     }
     /// Whether [`LazyRaster::read`] gives the dataset's metadata items, as the driver's eager
-    /// read does, rather than a window's.
+    /// read does, rather than a window's. A GeoTIFF written strip by strip from the source keeps
+    /// them too (`gdal_translate` copies them); otherwise it keeps `AREA_OR_POINT` alone.
     fn whole_read_keeps_metadata(&self) -> bool {
         false
     }
@@ -1337,7 +1338,7 @@ impl LazyRaster {
     pub fn metadata_domains(&self) -> &[crate::dataset::MetadataDomain] {
         match &self.inner {
             Inner::Memory(ds) | Inner::Source(ds, _) => &ds.metadata_domains,
-            Inner::Tiff(_) => &[],
+            Inner::Tiff(t) => &t.tags.metadata_domains,
         }
     }
 
@@ -1348,6 +1349,19 @@ impl LazyRaster {
             Inner::Memory(ds) | Inner::Source(ds, _) => &ds.color_table,
             Inner::Tiff(t) => &t.tags.color_table,
         }
+    }
+
+    /// The color table of a one-based band, `(red, green, blue, alpha)` entries from index 0
+    /// (see [`RasterDataset::band_color_table`]).
+    pub fn band_color_table(&self, band: usize) -> &[[u8; 4]] {
+        let count = if self.is_complex() { self.band_count() / 2 } else { self.band_count() };
+        if band == 0 || band > count {
+            return &[];
+        }
+        if band == 1 {
+            return self.color_table();
+        }
+        self.band_metadata().get(band - 1).map_or(&[], |b| b.color_table.as_slice())
     }
 
     /// Category names of a one-based band, indexed from 0 (see
@@ -1959,6 +1973,7 @@ impl LazyRaster {
         ds.geotransform_present = Some(self.geotransform_present());
         if let Inner::Tiff(t) = &self.inner {
             ds.band_metadata = t.tags.band_properties.clone();
+            ds.metadata_domains.extend(t.tags.metadata_domains.iter().cloned());
             ds.color_table = t.tags.color_table.clone();
             ds.gcps = t.tags.gcps.clone();
         }
@@ -1973,10 +1988,14 @@ impl LazyRaster {
         let mut ds = self.read_window(window, &WindowOptions::default())?;
         // The whole image of a source read whole with its dataset's metadata items (which a
         // window leaves out), as its driver reads it eagerly.
-        if let Inner::Source(header, source) = &self.inner
-            && source.whole_read_keeps_metadata()
-        {
-            ds.raster.metadata = header.raster.metadata.clone();
+        // The metadata domains a VRT declares describe the whole image too, as GDAL reports them.
+        if let Inner::Source(header, source) = &self.inner {
+            if source.whole_read_keeps_metadata() {
+                ds.raster.metadata = header.raster.metadata.clone();
+            }
+            if header.driver == RasterDriver::VRT {
+                ds.metadata_domains = header.metadata_domains.clone();
+            }
         }
         Ok(ds)
     }
@@ -2278,6 +2297,16 @@ impl LazyRaster {
         let gcp = |pixel: f64, line: f64| (pixel * lw as f64 / full_cols - x, line * lh as f64 / full_rows - y);
         let whole = options.overview.is_none() && window == Window::full(lw, lh);
         let mut dataset = self.window_dataset(&bands, band_nodata, data, (window.width, window.height), geo_transform, gcp, whole)?;
+        if options.overview.is_some() && !dataset.complex {
+            if let Some(&first_band) = bands.first() {
+                dataset.color_table = self.level_band_color_table(first_band, options.overview)?.to_vec();
+            }
+            for (out_idx, &src_band) in bands.iter().enumerate().skip(1) {
+                if let Some(md) = dataset.band_metadata.get_mut(out_idx) {
+                    md.color_table = self.level_band_color_table(src_band, options.overview)?.to_vec();
+                }
+            }
+        }
         if let Some(bits) = self.level_sample_bits(options.overview) {
             dataset.set_sample_bits(bits);
         } else if options.overview.is_some() {
@@ -2402,9 +2431,9 @@ impl LazyRaster {
         let mut ds = RasterDataset::with_driver(raster, self.driver(), first_nodata.is_some());
         ds.set_geo_transform(geo_transform);
         ds.geotransform_present = Some(self.geotransform_present());
-        let (gcps, color_table) = match &self.inner {
-            Inner::Tiff(t) => (&t.tags.gcps, &t.tags.color_table),
-            Inner::Memory(source) | Inner::Source(source, _) => (&source.gcps, &source.color_table),
+        let gcps = match &self.inner {
+            Inner::Tiff(t) => &t.tags.gcps,
+            Inner::Memory(source) | Inner::Source(source, _) => &source.gcps,
         };
         ds.gcps = gcps
             .iter()
@@ -2420,8 +2449,22 @@ impl LazyRaster {
         }
         ds.band_nodata = band_nodata;
         ds.complex = self.reads_complex(bands);
-        if bands == [1] {
-            ds.color_table = color_table.clone();
+        if !ds.complex {
+            if let Some(&first_band) = bands.first() {
+                ds.color_table = self.band_color_table(first_band).to_vec();
+            }
+            if let Some(first) = ds.band_metadata.first_mut() {
+                first.color_table.clear();
+            }
+            for (out_idx, &src_band) in bands.iter().enumerate().skip(1) {
+                if let Some(md) = ds.band_metadata.get_mut(out_idx) {
+                    md.color_table = self.band_color_table(src_band).to_vec();
+                }
+            }
+        } else {
+            for band in &mut ds.band_metadata {
+                band.color_table.clear();
+            }
         }
         if !whole {
             for band in &mut ds.band_metadata {
@@ -2485,8 +2528,8 @@ impl LazyRaster {
         }
         match &self.inner {
             Inner::Tiff(t) => t.levels.iter().any(|level| level.has_color_table),
-            Inner::Memory(ds) => !ds.color_table.is_empty(),
-            Inner::Source(ds, source) => !ds.color_table.is_empty() || source.has_color_table_metadata(),
+            Inner::Memory(_) => !self.color_table().is_empty(),
+            Inner::Source(_, source) => !self.color_table().is_empty() || source.has_color_table_metadata(),
         }
     }
 
@@ -2501,6 +2544,25 @@ impl LazyRaster {
             (Inner::Source(_, source), Some(i)) => source.overview_has_color_table(i),
             (_, None) => !self.color_table().is_empty(),
             _ => false,
+        }
+    }
+
+    /// Whether one-based `band` of the selected level has a palette, as GDAL's
+    /// `GDALRasterBand::IRasterIO` checks each band's `GetColorTable`. Band 1 follows the level's
+    /// own table; a palette on a later band (an Imagine layer's) is known at full resolution only.
+    pub(crate) fn level_band_has_color_table(&self, band: usize, level: Option<usize>) -> bool {
+        if band == 1 { self.level_has_color_table(level) } else { level.is_none() && !self.band_color_table(band).is_empty() }
+    }
+
+    /// Color entries of one-based `band` at the selected level (see
+    /// [`LazyRaster::level_band_has_color_table`]).
+    pub(crate) fn level_band_color_table(&mut self, band: usize, level: Option<usize>) -> Result<Arc<[[u8; 4]]>> {
+        if band == 1 {
+            self.level_color_table(level)
+        } else if level.is_none() {
+            Ok(Arc::from(self.band_color_table(band)))
+        } else {
+            Ok(Arc::from([]))
         }
     }
 
@@ -3495,6 +3557,15 @@ pub(crate) fn open_ovr(
     }))
 }
 
+/// One item of a named metadata domain of the dataset (`band` `None`) or a band (from 0). Keys
+/// and domains match case-insensitively.
+fn domain_item(domains: &[crate::dataset::MetadataDomain], band: Option<usize>, key: &str, domain: &str) -> Option<String> {
+    domains
+        .iter()
+        .find(|(b, d, _)| *b == band && d.eq_ignore_ascii_case(domain))
+        .and_then(|(_, _, items)| items.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.clone()))
+}
+
 impl TiffRaster {
     /// Reads a local RPC sidecar lazily, without broadening the opening scope's permission.
     fn sidecar_rpc(&self) -> Result<Option<crate::ops::rpc::Rpc>> {
@@ -3770,18 +3841,21 @@ impl TiffRaster {
             let rpc = self.tags.rpc.as_ref().or(sidecar.as_ref())?;
             crate::ops::compare::rpc_items(rpc).into_iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v)
         } else {
-            None
+            domain_item(&self.tags.metadata_domains, None, key, domain)
         }
     }
 
     /// One band metadata item of a domain, as GDAL's band `GetMetadataItem(key, domain)` returns
     /// it (GDAL 3.13.3; band from 1): the default domain holds the `GDAL_METADATA` tag's band
-    /// items, `IMAGE_STRUCTURE` the stored width (`NBITS`, when the samples are narrower than
-    /// their unsigned type). Signed 8-bit bands use `DataType::I8`, as GDAL 3.13.3 does.
+    /// items (with a `.aux.xml` sidecar's over them, as GDAL 3.13.2 reads them), `IMAGE_STRUCTURE`
+    /// the stored width (`NBITS`, when the samples are narrower than their unsigned type). Signed
+    /// 8-bit bands use `DataType::I8`, as GDAL 3.13.3 does.
     fn band_metadata_item(&self, band: usize, key: &str, domain: &str) -> Option<String> {
         if domain.is_empty() {
+            // The tag's band items, with a sidecar's set over them.
             let index = if self.complex { (band - 1) / 2 } else { band - 1 };
-            self.tags.band_metadata.iter().find(|(b, k, _)| *b == index && k.eq_ignore_ascii_case(key)).map(|(_, _, v)| v.clone())
+            let items = self.tags.band_properties.get(index).map(|b| b.items.as_slice()).unwrap_or_default();
+            items.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.clone())
         } else if domain.eq_ignore_ascii_case("IMAGE_STRUCTURE") {
             match key.to_ascii_uppercase().as_str() {
                 "NBITS" => {
@@ -3791,7 +3865,7 @@ impl TiffRaster {
                 _ => None,
             }
         } else {
-            None
+            domain_item(&self.tags.metadata_domains, Some(if self.complex { (band - 1) / 2 } else { band - 1 }), key, domain)
         }
     }
 
@@ -4218,7 +4292,7 @@ impl TiffRaster {
         // cap after that race: pool codecs can occupy the entire cap while decoding a chunk.
         #[cfg(not(target_family = "wasm"))]
         let groups = if groups > 1
-            && crate::par::explicit_thread_limit().is_some()
+            && (crate::par::explicit_thread_limit().is_some() || crate::par::scoped_thread_limit().is_some())
             && codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool)
         {
             1
@@ -4532,7 +4606,7 @@ fn copy_groups(bands: usize, chunks: usize) -> usize {
         return 1;
     }
     let threads = crate::par::threads();
-    if chunks < threads {
+    if threads < 2 * DECODERS_PER_COPY_THREAD || chunks < threads {
         return 1;
     }
     (threads.min(crate::geotiff::decode_workers_free()) / DECODERS_PER_COPY_THREAD).clamp(1, bands)
@@ -4584,7 +4658,8 @@ impl ChunkSamples for f32 {
 /// all be waiting for a lock the read holds (a raster shared with the pool's tasks). `map` pairs
 /// the samples to copy with their output band, in every chunk (a pixel-interleaved image). With
 /// `cached` (the cache's handle and the image), the last group to copy a chunk keeps it in the
-/// cache. Returns false, having decoded nothing, when a thread cannot be started.
+/// cache. Returns false, having decoded nothing, when a fork is pending, the copy budget is taken,
+/// or a thread cannot be started.
 #[allow(clippy::too_many_arguments)]
 fn place_in_groups<T: ChunkSamples>(
     out: &mut [T],
@@ -4638,15 +4713,21 @@ fn place_in_groups<T: ChunkSamples>(
             }
         }
         let (senders, threads): (Vec<_>, Vec<_>) = copiers.into_iter().unzip();
-        let decoded = decode(&mut |chunk| {
-            // Sent to every group and not held here: the last group done with it keeps it.
-            let chunk = Arc::new(chunk);
-            let ended = || Error::InvalidData("a TIFF chunk copy thread ended".into());
-            for tx in &senders[1..] {
-                tx.send(chunk.clone()).map_err(|_| ended())?;
-            }
-            senders[0].send(chunk).map_err(|_| ended())
-        });
+        let mut run_decode = || {
+            decode(&mut |chunk| {
+                // Sent to every group and not held here: the last group done with it keeps it.
+                let chunk = Arc::new(chunk);
+                let ended = || Error::InvalidData("a TIFF chunk copy thread ended".into());
+                for tx in &senders[1..] {
+                    tx.send(chunk.clone()).map_err(|_| ended())?;
+                }
+                senders[0].send(chunk).map_err(|_| ended())
+            })
+        };
+        let decoded = match crate::par::scoped_thread_limit() {
+            Some(cap) => crate::par::with_thread_limit(cap.saturating_sub(groups).max(1), run_decode),
+            None => run_decode(),
+        };
         drop(senders);
         // A copy thread's error first: the send to a thread that ended failed on it.
         for thread in threads {
@@ -6247,6 +6328,56 @@ mod tests {
     #[test]
     fn sixteen_cpu_interleaved_reads_include_copy_workers() {
         crate::par::alone(60, || check_interleaved_cpu_budget(16));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn scoped_thread_limit_bounds_interleaved_copy_and_overviews() {
+        crate::par::alone(60, || {
+            use std::sync::atomic::Ordering::Relaxed;
+            let _serial = crate::block_cache::tests::cache_test_guard(0);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("scoped_interleaved.tif");
+            let (cols, rows, bands) = (160, 160, 12);
+            let data = sequence(DataType::U16, cols * rows * bands, 3);
+            write_tiled_tiff(&path, (cols, rows, bands), data.clone(), &[("INTERLEAVE", "PIXEL")]);
+
+            for cap in [1usize, 2] {
+                crate::geotiff::PEAK_CPU_WORKERS.store(0, Relaxed);
+                crate::with_thread_limit(cap, || {
+                    let mut reader = LazyRaster::open(path.to_str().unwrap()).unwrap();
+                    let got = reader.read_window(Window::full(cols, rows), &Default::default()).unwrap();
+                    assert_eq!(got.raster.data.to_f64_vec(), data.to_f64_vec());
+                });
+                assert!(crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed) < cap);
+                assert_eq!(crate::geotiff::LIVE_CPU_WORKERS.load(Relaxed), 0);
+            }
+
+            // Overview building under a scoped limit matches unconstrained overviews exactly.
+            let base = dir.path().join("ovr_base.tif");
+            let scoped = dir.path().join("ovr_scoped.tif");
+            let src_data = sequence(DataType::U16, 128 * 128, 11);
+            write_tiled_tiff(&base, (128, 128, 1), src_data.clone(), &[]);
+            write_tiled_tiff(&scoped, (128, 128, 1), src_data, &[]);
+            let opts = crate::ops::overview::OverviewOptions {
+                levels: vec![2, 4],
+                resampling: crate::ops::Resampling::Average,
+                ..Default::default()
+            };
+            crate::ops::overview::add_overviews(base.to_str().unwrap(), &opts).unwrap();
+            crate::with_thread_limit(2, || crate::ops::overview::add_overviews(scoped.to_str().unwrap(), &opts)).unwrap();
+            let mut r_base = LazyRaster::open(base.to_str().unwrap()).unwrap();
+            let mut r_scoped = LazyRaster::open(scoped.to_str().unwrap()).unwrap();
+            assert_eq!(r_base.overviews(), r_scoped.overviews());
+            for ovr in 0..r_base.overviews().len() {
+                let (ow, oh) = r_base.overviews()[ovr];
+                let wo = WindowOptions { bands: vec![1], overview: Some(ovr) };
+                let a = r_base.read_window(Window::full(ow, oh), &wo).unwrap();
+                let b = r_scoped.read_window(Window::full(ow, oh), &wo).unwrap();
+                assert_eq!(a.raster.data.to_f64_vec(), b.raster.data.to_f64_vec());
+            }
+            true
+        });
     }
 
     #[cfg(not(target_family = "wasm"))]

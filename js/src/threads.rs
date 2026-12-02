@@ -5,12 +5,17 @@
 //! other loops natively run on rayon.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 /// The channel the pool hands its threads to the workers on.
 type Threads = Mutex<mpsc::Receiver<rayon::ThreadBuilder>>;
+
+/// The address of the leaked receiver currently active for worker startup, validated by
+/// `__terrio_start_worker` before dereferencing.
+static WORKER_RECEIVER: AtomicUsize = AtomicUsize::new(0);
 
 #[wasm_bindgen(module = "/src/threads.js")]
 extern "C" {
@@ -53,10 +58,13 @@ pub async fn init_thread_pool(threads: usize) -> Result<(), JsError> {
     let (tx, rx) = mpsc::channel();
     // The workers take their threads from the channel for as long as the module lives.
     let rx: &'static Threads = Box::leak(Box::new(Mutex::new(rx)));
+    let receiver = rx as *const Threads as usize;
+    WORKER_RECEIVER.store(receiver, Ordering::Release);
     let main_js = MAIN_JS.with(|url| JsValue::from(url.clone()));
-    let started = start_workers(wasm_bindgen::module(), wasm_bindgen::memory(), main_js, threads, rx as *const Threads as usize);
+    let started = start_workers(wasm_bindgen::module(), wasm_bindgen::memory(), main_js, threads, receiver);
     if let Err(e) = JsFuture::from(started).await {
-        // No worker runs (those that started end with the channel): it may be tried again.
+        WORKER_RECEIVER.store(0, Ordering::Release);
+        // No worker runs (those that started were terminated by startWorkers): it may be tried again.
         STARTED.with(|s| s.set(false));
         return Err(JsError::new(&format!("initThreadPool: {}", js_message(&e))));
     }
@@ -87,8 +95,12 @@ fn js_message(e: &JsValue) -> String {
 /// Runs one of the pool's threads, in a worker: called by the worker's script (`threads.js`).
 #[wasm_bindgen(js_name = __terrio_start_worker, skip_typescript)]
 pub fn start_worker(receiver: usize) {
-    // SAFETY: the address of the channel `init_thread_pool` leaked, which lives as long as the
-    // module.
+    let expected = WORKER_RECEIVER.load(Ordering::Acquire);
+    if receiver == 0 || receiver != expected {
+        return;
+    }
+    // SAFETY: `receiver` matches the address of the channel `init_thread_pool` leaked into
+    // `WORKER_RECEIVER`, which lives as long as the module.
     let threads = unsafe { &*(receiver as *const Threads) };
     let thread = threads.lock().unwrap_or_else(|e| e.into_inner()).recv();
     if let Ok(thread) = thread {

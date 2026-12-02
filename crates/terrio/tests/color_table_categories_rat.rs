@@ -644,3 +644,435 @@ fn overwriting_geotiff_clears_stale_pam_color_table_and_rat() {
     assert_eq!(&reopened.color_table()[..5], sample_palette().as_slice());
     assert_eq!(reopened.band_rat(1), Some(&sample_rat()));
 }
+
+fn write_two_band_paletted_hfa(dir: &Path) -> (std::path::PathBuf, Vec<[u8; 4]>, Vec<[u8; 4]>) {
+    let red_ct = vec![[255, 0, 0, 255]; 3];
+    let blue_ct = vec![[0, 0, 255, 255]; 3];
+    let img_path = dir.join("two_ct.img");
+    let ones = [1.0; 3];
+    let zeros = [0.0; 3];
+    let bytes = build_hfa(
+        8,
+        8,
+        &[
+            HfaLayerSpec {
+                name: "Layer_1",
+                layer_type: 0,
+                bin_function: None,
+                empty_bin_function: false,
+                columns: vec![
+                    HfaColumnSpec { name: "Red", data_type: 1, ints: &[], reals: &ones, strings: &[] },
+                    HfaColumnSpec { name: "Green", data_type: 1, ints: &[], reals: &zeros, strings: &[] },
+                    HfaColumnSpec { name: "Blue", data_type: 1, ints: &[], reals: &zeros, strings: &[] },
+                ],
+            },
+            HfaLayerSpec {
+                name: "Layer_2",
+                layer_type: 0,
+                bin_function: None,
+                empty_bin_function: false,
+                columns: vec![
+                    HfaColumnSpec { name: "Red", data_type: 1, ints: &[], reals: &zeros, strings: &[] },
+                    HfaColumnSpec { name: "Green", data_type: 1, ints: &[], reals: &zeros, strings: &[] },
+                    HfaColumnSpec { name: "Blue", data_type: 1, ints: &[], reals: &ones, strings: &[] },
+                ],
+            },
+        ],
+    );
+    std::fs::write(&img_path, bytes).unwrap();
+    (img_path, red_ct, blue_ct)
+}
+
+#[test]
+fn hfa_layers_keep_per_band_color_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let (img_path, red_ct, blue_ct) = write_two_band_paletted_hfa(dir.path());
+    let img_str = img_path.to_str().unwrap();
+
+    let eager = open_raster(img_str).unwrap();
+    assert_eq!(eager.color_table, red_ct);
+    assert!(eager.band_metadata[0].color_table.is_empty(), "band 1 table must live only in ds.color_table");
+    assert_eq!(eager.band_color_table(1), red_ct.as_slice());
+    assert_eq!(eager.band_color_table(2), blue_ct.as_slice());
+    assert!(eager.band_color_table(0).is_empty());
+    assert!(eager.band_color_table(3).is_empty());
+
+    let lazy = open_raster_lazy(img_str).unwrap();
+    assert_eq!(lazy.color_table(), red_ct.as_slice());
+    assert_eq!(lazy.header().color_table, red_ct);
+    assert_eq!(lazy.band_color_table(1), red_ct.as_slice());
+    assert_eq!(lazy.band_color_table(2), blue_ct.as_slice());
+    assert!(lazy.band_color_table(0).is_empty());
+    assert!(lazy.band_color_table(3).is_empty());
+
+    let info = serde_json::to_value(info_path(img_str, &InfoOptions::default()).unwrap()).unwrap();
+    assert_eq!(info["bands"][0]["colorTable"]["palette"], "RGB");
+    assert_eq!(info["bands"][0]["colorTable"]["count"], 3);
+    assert_eq!(info["bands"][0]["colorTable"]["entries"], json!(red_ct));
+    assert_eq!(info["bands"][1]["colorTable"]["palette"], "RGB");
+    assert_eq!(info["bands"][1]["colorTable"]["count"], 3);
+    assert_eq!(info["bands"][1]["colorTable"]["entries"], json!(blue_ct));
+
+    // Three-layer HFA with only band 3 paletted (matching GDAL 3.13.2).
+    let three_img = dir.path().join("band3_only.img");
+    let ones = [1.0; 3];
+    let zeros = [0.0; 3];
+    let three_bytes = build_hfa(
+        8,
+        8,
+        &[
+            HfaLayerSpec { name: "Layer_1", layer_type: 1, bin_function: None, empty_bin_function: false, columns: vec![] },
+            HfaLayerSpec { name: "Layer_2", layer_type: 1, bin_function: None, empty_bin_function: false, columns: vec![] },
+            HfaLayerSpec {
+                name: "Layer_3",
+                layer_type: 0,
+                bin_function: None,
+                empty_bin_function: false,
+                columns: vec![
+                    HfaColumnSpec { name: "Red", data_type: 1, ints: &[], reals: &zeros, strings: &[] },
+                    HfaColumnSpec { name: "Green", data_type: 1, ints: &[], reals: &zeros, strings: &[] },
+                    HfaColumnSpec { name: "Blue", data_type: 1, ints: &[], reals: &ones, strings: &[] },
+                ],
+            },
+        ],
+    );
+    std::fs::write(&three_img, three_bytes).unwrap();
+    let three_str = three_img.to_str().unwrap();
+    let three_lazy = open_raster_lazy(three_str).unwrap();
+    assert!(three_lazy.color_table().is_empty());
+    assert!(three_lazy.band_color_table(1).is_empty());
+    assert!(three_lazy.band_color_table(2).is_empty());
+    assert_eq!(three_lazy.band_color_table(3), blue_ct.as_slice());
+
+    let b3_tif = dir.path().join("band3.tif");
+    translate_path_to_file(
+        three_str,
+        &TranslateOptions { bands: vec![3], ..Default::default() },
+        OverviewSelection::Auto,
+        b3_tif.to_str().unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    let b3_tif_lazy = open_raster_lazy(b3_tif.to_str().unwrap()).unwrap();
+    assert_eq!(&b3_tif_lazy.color_table()[..3], blue_ct.as_slice());
+    assert!(!Path::new(&format!("{}.aux.xml", b3_tif.to_str().unwrap())).exists());
+}
+
+#[test]
+fn clearing_dataset_color_table_clears_band1_everywhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let (img_path, red_ct, blue_ct) = write_two_band_paletted_hfa(dir.path());
+    let mut ds = open_raster(img_path.to_str().unwrap()).unwrap();
+    assert_eq!(ds.band_color_table(1), red_ct.as_slice());
+    assert_eq!(ds.band_color_table(2), blue_ct.as_slice());
+
+    ds.color_table.clear();
+    assert!(ds.band_color_table(1).is_empty());
+    assert_eq!(ds.band_color_table(2), blue_ct.as_slice());
+
+    let info = serde_json::to_value(terrio::info::raster_info(&ds, &InfoOptions::default())).unwrap();
+    assert!(info["bands"][0].get("colorTable").is_none());
+    assert_eq!(info["bands"][1]["colorTable"]["entries"], json!(blue_ct));
+
+    let out_tif = dir.path().join("cleared_b1.tif");
+    write_raster_dataset(&ds, out_tif.to_str().unwrap(), &Default::default()).unwrap();
+    let reopened = open_raster_lazy(out_tif.to_str().unwrap()).unwrap();
+    assert!(reopened.color_table().is_empty());
+    assert!(reopened.band_color_table(1).is_empty());
+}
+
+#[test]
+fn pam_color_tables_follow_gdal_per_driver_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let red_ct = vec![[255, 0, 0, 255]; 3];
+    let pam_two = r#"<PAMDataset>
+  <PAMRasterBand band="1">
+    <ColorTable>
+      <Entry c1="255" c2="0" c3="0" c4="255"/>
+      <Entry c1="255" c2="0" c3="0" c4="255"/>
+      <Entry c1="255" c2="0" c3="0" c4="255"/>
+    </ColorTable>
+  </PAMRasterBand>
+  <PAMRasterBand band="2">
+    <ColorTable>
+      <Entry c1="0" c2="0" c3="255" c4="255"/>
+      <Entry c1="0" c2="0" c3="255" c4="255"/>
+      <Entry c1="0" c2="0" c3="255" c4="255"/>
+    </ColorTable>
+  </PAMRasterBand>
+</PAMDataset>"#;
+    let pam_one = r#"<PAMDataset>
+  <PAMRasterBand band="1">
+    <ColorTable>
+      <Entry c1="255" c2="0" c3="0" c4="255"/>
+      <Entry c1="255" c2="0" c3="0" c4="255"/>
+      <Entry c1="255" c2="0" c3="0" c4="255"/>
+    </ColorTable>
+  </PAMRasterBand>
+</PAMDataset>"#;
+
+    // GeoTIFF: applies PAM <ColorTable> on band 1 only; ignores band 2+ (matching GDAL 3.13.2).
+    let pam_tif = dir.path().join("pam_two.tif");
+    let pam_str = pam_tif.to_str().unwrap();
+    write_raster_dataset(&byte_raster(8, 8, 2), pam_str, &Default::default()).unwrap();
+    std::fs::write(format!("{pam_str}.aux.xml"), pam_two).unwrap();
+    let pam_eager = open_raster(pam_str).unwrap();
+    assert_eq!(pam_eager.color_table, red_ct);
+    assert_eq!(pam_eager.band_color_table(1), red_ct.as_slice());
+    assert!(pam_eager.band_color_table(2).is_empty());
+    let pam_lazy = open_raster_lazy(pam_str).unwrap();
+    assert_eq!(pam_lazy.color_table(), red_ct.as_slice());
+    assert_eq!(pam_lazy.band_color_table(1), red_ct.as_slice());
+    assert!(pam_lazy.band_color_table(2).is_empty());
+    let pam_info = serde_json::to_value(info_path(pam_str, &InfoOptions::default()).unwrap()).unwrap();
+    assert_eq!(pam_info["bands"][0]["colorTable"]["entries"], json!(red_ct));
+    assert!(pam_info["bands"][1].get("colorTable").is_none());
+
+    // Drivers that defer band 1 to PAM: AAIGrid, GSBG, XYZ.
+    for ext in ["asc", "grd", "xyz"] {
+        let p = dir.path().join(format!("defer.{ext}"));
+        let p_str = p.to_str().unwrap();
+        write_raster_dataset(&byte_raster(4, 4, 1), p_str, &Default::default()).unwrap();
+        std::fs::write(format!("{p_str}.aux.xml"), pam_one).unwrap();
+        let reopened = open_raster_lazy(p_str).unwrap();
+        assert_eq!(reopened.band_color_table(1), red_ct.as_slice(), "{ext} should read PAM band 1 color table");
+    }
+
+    // Drivers that do NOT defer to PAM for color tables (matching GDAL 3.13.2):
+    // PNG, EHdr, ENVI, ERS, JPEG, RST.
+    for (name, bands, xml) in [
+        ("nodefer.png", 2, pam_two),
+        ("nodefer.bil", 2, pam_two),
+        ("nodefer.bsq", 2, pam_two),
+        ("nodefer.ers", 2, pam_two),
+        ("nodefer.jpg", 1, pam_one),
+        ("nodefer.rst", 1, pam_one),
+    ] {
+        let p = dir.path().join(name);
+        let p_str = p.to_str().unwrap();
+        write_raster_dataset(&byte_raster(4, 4, bands), p_str, &Default::default()).unwrap();
+        std::fs::write(format!("{p_str}.aux.xml"), xml).unwrap();
+        let reopened = open_raster_lazy(p_str).unwrap();
+        assert!(reopened.color_table().is_empty(), "{name} should ignore PAM color table on band 1");
+        assert!(reopened.band_color_table(1).is_empty(), "{name} should ignore PAM color table on band 1");
+        if bands > 1 {
+            assert!(reopened.band_color_table(2).is_empty(), "{name} should ignore PAM color table on band 2");
+        }
+        let info = serde_json::to_value(info_path(p_str, &InfoOptions::default()).unwrap()).unwrap();
+        assert!(info["bands"][0].get("colorTable").is_none(), "{name} info band 1");
+        if bands > 1 {
+            assert!(info["bands"][1].get("colorTable").is_none(), "{name} info band 2");
+        }
+    }
+}
+
+#[test]
+fn copies_preserve_or_strip_per_band_color_tables_by_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let (img_path, red_ct, blue_ct) = write_two_band_paletted_hfa(dir.path());
+    let img_str = img_path.to_str().unwrap();
+    let eager = open_raster(img_str).unwrap();
+
+    // Extracting band 2 to a single-band GeoTIFF preserves band 2's blue color table in the
+    // embedded TIFF ColorMap without creating a duplicate .aux.xml sidecar.
+    let b2_tif = dir.path().join("band2.tif");
+    translate_path_to_file(
+        img_str,
+        &TranslateOptions { bands: vec![2], ..Default::default() },
+        OverviewSelection::Auto,
+        b2_tif.to_str().unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    let b2_tif_lazy = open_raster_lazy(b2_tif.to_str().unwrap()).unwrap();
+    assert_eq!(&b2_tif_lazy.color_table()[..3], blue_ct.as_slice());
+    assert_eq!(&b2_tif_lazy.band_color_table(1)[..3], blue_ct.as_slice());
+    assert!(!Path::new(&format!("{}.aux.xml", b2_tif.to_str().unwrap())).exists());
+
+    // Extracting band 2 to an AAIGrid (.asc) preserves band 2's color table in PAM.
+    let b2_asc = dir.path().join("band2.asc");
+    translate_path_to_file(
+        img_str,
+        &TranslateOptions { bands: vec![2], ..Default::default() },
+        OverviewSelection::Auto,
+        b2_asc.to_str().unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    let b2_asc_lazy = open_raster_lazy(b2_asc.to_str().unwrap()).unwrap();
+    assert_eq!(b2_asc_lazy.band_color_table(1), blue_ct.as_slice());
+
+    // Multi-band GeoTIFF copy of a 2-layer .img writes band 1's color table to PAM (which GDAL
+    // reads) and does not write band 2's table (which GDAL ignores).
+    let two_tif_direct = dir.path().join("two_ct_direct.tif");
+    write_raster_dataset(&eager, two_tif_direct.to_str().unwrap(), &Default::default()).unwrap();
+    let two_tif_direct_lazy = open_raster_lazy(two_tif_direct.to_str().unwrap()).unwrap();
+    assert_eq!(two_tif_direct_lazy.band_color_table(1), red_ct.as_slice());
+    assert!(two_tif_direct_lazy.band_color_table(2).is_empty());
+
+    let two_tif_copy = dir.path().join("two_ct_copy.tif");
+    translate_path_to_file(
+        img_str,
+        &TranslateOptions::default(),
+        OverviewSelection::Auto,
+        two_tif_copy.to_str().unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    let two_tif_copy_lazy = open_raster_lazy(two_tif_copy.to_str().unwrap()).unwrap();
+    assert_eq!(two_tif_copy_lazy.band_color_table(1), red_ct.as_slice());
+    assert!(two_tif_copy_lazy.band_color_table(2).is_empty());
+
+    // Lossy formats and compressions (JPEG, WebP, JPEG-compressed GeoTIFF) and formats that do
+    // not read PAM color tables (ERS, multi-band PNG) do not emit PAM <ColorTable>.
+    let mut three_ct_ds = byte_raster(8, 8, 3);
+    three_ct_ds.color_table = red_ct.clone();
+    three_ct_ds.band_metadata =
+        vec![BandMetadata::default(), BandMetadata { color_table: blue_ct.clone(), ..Default::default() }, BandMetadata::default()];
+    let three_tif_jpeg = dir.path().join("three_ct_jpeg.tif");
+    write_raster_dataset(
+        &three_ct_ds,
+        three_tif_jpeg.to_str().unwrap(),
+        &RasterWriteOptions { compression: Some("JPEG".into()), ..Default::default() },
+    )
+    .unwrap();
+    let three_tif_jpeg_lazy = open_raster_lazy(three_tif_jpeg.to_str().unwrap()).unwrap();
+    assert!(three_tif_jpeg_lazy.band_color_table(1).is_empty());
+    assert!(three_tif_jpeg_lazy.band_color_table(2).is_empty());
+
+    for ext in ["ers", "png"] {
+        let out = dir.path().join(format!("two_ct.{ext}"));
+        translate_path_to_file(img_str, &TranslateOptions::default(), OverviewSelection::Auto, out.to_str().unwrap(), &Default::default())
+            .unwrap();
+        let reopened = open_raster_lazy(out.to_str().unwrap()).unwrap();
+        assert!(reopened.band_color_table(1).is_empty(), "{ext} band 1");
+        assert!(reopened.band_color_table(2).is_empty(), "{ext} band 2");
+        if let Ok(xml) = std::fs::read_to_string(format!("{}.aux.xml", out.display())) {
+            assert!(!xml.contains("<ColorTable>"), "{ext} should not write PAM ColorTable: {xml}");
+        }
+    }
+
+    let jpg_copy = dir.path().join("band1.jpg");
+    translate_path_to_file(
+        img_str,
+        &TranslateOptions { bands: vec![1], ..Default::default() },
+        OverviewSelection::Auto,
+        jpg_copy.to_str().unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    let jpg_reopened = open_raster_lazy(jpg_copy.to_str().unwrap()).unwrap();
+    assert!(jpg_reopened.color_table().is_empty());
+    assert!(jpg_reopened.band_color_table(1).is_empty());
+
+    let webp_copy = dir.path().join("rgb.webp");
+    write_raster_dataset(&three_ct_ds, webp_copy.to_str().unwrap(), &Default::default()).unwrap();
+    let webp_reopened = open_raster_lazy(webp_copy.to_str().unwrap()).unwrap();
+    assert!(webp_reopened.color_table().is_empty());
+    assert!(webp_reopened.band_color_table(1).is_empty());
+    assert!(webp_reopened.band_color_table(2).is_empty());
+}
+
+#[test]
+fn average_resampling_uses_extracted_band2_color_table() {
+    let pal_cfg = RasterConfig {
+        cols: 4,
+        rows: 4,
+        bands: 2,
+        x_min: 140.0,
+        y_min: -30.04,
+        cell_size: 0.01,
+        cell_size_y: Some(0.01),
+        data_type: DataType::U8,
+        ..Default::default()
+    };
+    // Band 2 alternates 0 (red) and 2 (blue) across each 2x2 block: palette-aware average is
+    // purple (3), whereas raw numeric average would be 1 (green).
+    let mut pixels = vec![0u8; 16];
+    pixels.extend((0..16).map(|i| if i % 2 == 0 { 0 } else { 2 }));
+    let pal_raster = terrio::Raster::from_data_native(pal_cfg, RasterData::U8(pixels)).unwrap();
+    let mut two_band = RasterDataset::new(pal_raster, false);
+    two_band.band_metadata = vec![
+        BandMetadata::default(),
+        BandMetadata { color_table: vec![[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [128, 0, 128, 255]], ..Default::default() },
+    ];
+    let mut src_lazy = LazyRaster::from(two_band);
+    let band2_ds = src_lazy
+        .read_window(terrio::Window { x: 0, y: 0, width: 4, height: 4 }, &terrio::WindowOptions { bands: vec![2], ..Default::default() })
+        .unwrap();
+    assert_eq!(band2_ds.color_table.len(), 4);
+    assert!(band2_ds.band_metadata[0].color_table.is_empty());
+
+    let mut pal_lazy = LazyRaster::from(band2_ds);
+    let resampled = pal_lazy
+        .read_resampled(&terrio::ResampledReadOptions { size: (2, 2), resampling: terrio::ops::Resampling::Average, ..Default::default() })
+        .unwrap();
+    let RasterData::U8(out_pixels) = &resampled.raster.data else { panic!("expected U8") };
+    assert_eq!(out_pixels.as_slice(), &[3, 3, 3, 3]);
+}
+
+/// A paletted band after the first (an Imagine layer's) is resampled as GDAL resamples it band by
+/// band: Average and RMS average its colors and an interpolating kernel falls back to nearest
+/// neighbour, while the unpaletted band beside it is resampled numerically. Values from GDAL
+/// 3.12.1 `ReadAsArray(buf_xsize, buf_ysize, resample_alg)` on the same pixels in an `.img`.
+#[test]
+fn paletted_later_band_resamples_by_its_own_palette() {
+    let cfg = RasterConfig {
+        cols: 4,
+        rows: 4,
+        bands: 2,
+        x_min: 140.0,
+        y_min: -30.04,
+        cell_size: 0.01,
+        cell_size_y: Some(0.01),
+        data_type: DataType::U8,
+        ..Default::default()
+    };
+    // Band 1 is a gradient without a palette; band 2 alternates red (0) and blue (2), whose
+    // palette-aware average is purple (3) rather than the numeric mean 1 (green).
+    let mut pixels: Vec<u8> = (0..16).map(|i| i * 10).collect();
+    pixels.extend((0..16).map(|i| if i % 2 == 0 { 0 } else { 2 }));
+    let raster = terrio::Raster::from_data_native(cfg, RasterData::U8(pixels)).unwrap();
+    let mut ds = RasterDataset::new(raster, false);
+    ds.band_metadata = vec![
+        BandMetadata::default(),
+        BandMetadata {
+            color_interp: Some("Palette".into()),
+            color_table: vec![[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [128, 0, 128, 255]],
+            ..Default::default()
+        },
+    ];
+    let mut lazy = LazyRaster::from(ds);
+    let read = |lazy: &mut LazyRaster, bands: Vec<usize>, size: usize, resampling: terrio::ops::Resampling| {
+        let out =
+            lazy.read_resampled(&terrio::ResampledReadOptions { bands, size: (size, size), resampling, ..Default::default() }).unwrap();
+        let RasterData::U8(values) = out.raster.data else { panic!("expected U8") };
+        values
+    };
+    use terrio::ops::Resampling::{Average, Bilinear, Cubic, Rms};
+    assert_eq!(read(&mut lazy, vec![2], 2, Average), [3, 3, 3, 3]);
+    assert_eq!(read(&mut lazy, vec![1, 2], 2, Average), [25, 45, 105, 125, 3, 3, 3, 3]);
+    assert_eq!(read(&mut lazy, vec![1, 2], 2, Rms), [32, 49, 107, 127, 3, 3, 3, 3]);
+    assert_eq!(read(&mut lazy, vec![2], 3, Bilinear), [0, 0, 2, 0, 0, 2, 0, 0, 2]);
+    assert_eq!(read(&mut lazy, vec![1, 2], 3, Bilinear), [15, 27, 39, 63, 75, 87, 111, 123, 135, 0, 0, 2, 0, 0, 2, 0, 0, 2]);
+    assert_eq!(read(&mut lazy, vec![1, 2], 3, Cubic), [9, 23, 36, 62, 75, 88, 114, 127, 141, 0, 0, 2, 0, 0, 2, 0, 0, 2]);
+
+    // Fractional equal-size window on mixed numerical + paletted bands must still interpolate band 1
+    // while keeping band 2 nearest-neighbour (not collapse both bands to nearest).
+    let frac = |lazy: &mut LazyRaster, bands: Vec<usize>| {
+        let out = lazy
+            .read_resampled(&terrio::ResampledReadOptions {
+                bands,
+                window: Some((0.25, 0.25, 3.0, 3.0)),
+                size: (3, 3),
+                resampling: Bilinear,
+                ..Default::default()
+            })
+            .unwrap();
+        let RasterData::U8(values) = out.raster.data else { panic!("expected U8") };
+        values
+    };
+    let mut expected_mixed = frac(&mut lazy, vec![1]);
+    expected_mixed.extend(frac(&mut lazy, vec![2]));
+    assert_eq!(frac(&mut lazy, vec![1, 2]), expected_mixed);
+}

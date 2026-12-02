@@ -28,6 +28,70 @@ def geometry_union(records):
     return union_all([g for g, _ in records])
 
 
+def open_ring(points):
+    """A ring's vertices without the closing vertex."""
+    points = [tuple(p) for p in points]
+    return points[:-1] if len(points) > 1 and points[0] == points[-1] else points
+
+
+def ogr_parts(geometry):
+    """A multipolygon's rings as vertex lists, by part."""
+    return [
+        [
+            open_ring(ring.GetPoints())
+            for ring in (part.GetGeometryRef(j) for j in range(part.GetGeometryCount()))
+        ]
+        for part in (geometry.GetGeometryRef(i) for i in range(geometry.GetGeometryCount()))
+    ]
+
+
+def ring_area(points):
+    xy = np.asarray(points, dtype=float)[:, :2]
+    if len(xy) < 3:
+        return 0.0
+    # Shoelace area is translation-invariant; centring on the first vertex avoids cancellation far
+    # from the origin.
+    xy = xy - xy[0]
+    x, y = xy[:, 0], xy[:, 1]
+    return abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))) / 2
+
+
+def parts_area(parts):
+    return sum(ring_area(rings[0]) - sum(ring_area(r) for r in rings[1:]) for rings in parts)
+
+
+def compare_contour_polygons(case, features):
+    """Bands in order with GDAL's ID/ELEV_MIN/ELEV_MAX, parts, rings and vertex order."""
+    expected = case["expected"]
+    if len(features) != len(expected):
+        raise AssertionError(f"contour band count {len(features)} differs from GDAL's {len(expected)}")
+    maximum, area_error = 0.0, 0.0
+    for feature, (fields, parts) in zip(features, expected):
+        if feature["properties"] != fields:
+            raise AssertionError(f"contour band attributes {feature['properties']} differ from {fields}")
+        if feature["geometry"]["type"] != "MultiPolygon":
+            raise AssertionError("contour band is not a multipolygon")
+        actual = [[open_ring(r) for r in rings] for rings in feature["geometry"]["coordinates"]]
+        if [[len(r) for r in rings] for rings in actual] != [[len(r) for r in rings] for rings in parts]:
+            raise AssertionError(f"contour band {fields['ID']} parts, rings or vertex counts differ")
+        for rings, reference in zip(actual, parts):
+            for ring, ring_reference in zip(rings, reference):
+                a, b = np.asarray(ring, dtype=float), np.asarray(ring_reference, dtype=float)
+                if case["options"].get("with_z") and not np.all(a[:, 2] == fields["ELEV_MAX"]):
+                    raise AssertionError("contour band Z does not equal its upper level")
+                maximum = max(maximum, float(np.abs(a[:, :2] - b[:, :2]).max(initial=0.0)))
+        x, y = parts_area(actual), parts_area(parts)
+        area_error = max(area_error, abs(x - y) / max(y, 1e-300))
+    if maximum > case["tolerance"] or area_error > 1e-10:
+        raise AssertionError(
+            f"contour band vertices differ by {maximum} (limit {case['tolerance']}) or areas by {area_error} (limit 1e-10)"
+        )
+    return (
+        "identical" if maximum == 0 else "tolerance",
+        f"{len(features)} bands; matching IDs, lower/upper levels, parts, rings, vertex order and Z; max vertex distance {maximum}, limit {case['tolerance']} CRS units; max relative area difference {area_error}, limit 1e-10",
+    )
+
+
 def compare(case, result):
     actual = [
         (from_geojson(json.dumps(f["geometry"])), f["properties"])
@@ -40,6 +104,8 @@ def compare(case, result):
     crs.SetFromUserInput(result["crs"])
     if not crs.IsSame(case["crs"], ["IGNORE_DATA_AXIS_TO_SRS_AXIS_MAPPING=YES"]):
         raise AssertionError("output CRS differs")
+    if case["operation"] == "contour" and case["options"].get("polygons"):
+        return compare_contour_polygons(case, result["geojson"]["features"])
     if case["operation"] == "contour":
 
         elevation_field = case["options"].get("field_name", "ELEV")
@@ -236,6 +302,39 @@ def fixtures(data, root):
         ds.GetSpatialRef().Clone(),
         tolerance,
     )
+    # gdal_contour -p -amin ELEV_MIN -amax ELEV_MAX, with interval levels and with fixed
+    # levels bounding the bands on both sides.
+    low, high = ds.GetRasterBand(1).ComputeRasterMinMax(False)
+    middle = round((low + high) / 2)
+    for name, options, gdal_options in [
+        ("contour-polygons-real-dem", dict(interval=25, polygons=True, with_z=True), ["LEVEL_INTERVAL=25"]),
+        (
+            "contour-polygons-fixed-real-dem",
+            dict(levels=["min", middle, "max"], polygons=True),
+            [f"FIXED_LEVELS=MIN,{middle},MAX"],
+        ),
+    ]:
+        expected_ds = ogr.GetDriverByName("MEM").CreateDataSource("")
+        z = options.get("with_z", False)
+        layer = expected_ds.CreateLayer(
+            "contour", ds.GetSpatialRef(), ogr.wkbMultiPolygon25D if z else ogr.wkbMultiPolygon
+        )
+        for field, kind in [("ID", ogr.OFTInteger), ("ELEV_MIN", ogr.OFTReal), ("ELEV_MAX", ogr.OFTReal)]:
+            layer.CreateField(ogr.FieldDefn(field, kind))
+        gdal.ContourGenerateEx(
+            ds.GetRasterBand(1),
+            layer,
+            options=gdal_options
+            + [
+                "POLYGONIZE=YES",
+                "ID_FIELD=0",
+                "ELEV_FIELD_MIN=1",
+                "ELEV_FIELD_MAX=2",
+                "NODATA=" + str(ds.GetRasterBand(1).GetNoDataValue()),
+            ],
+        )
+        expected = [(f.items(), ogr_parts(f.GetGeometryRef())) for f in layer]
+        add(name, "contour", source, options, expected, ds.GetSpatialRef().Clone(), tolerance)
     ds.Close()
     image = root / "landsat.tif"
     ds = gdal.Translate(
