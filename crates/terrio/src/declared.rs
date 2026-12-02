@@ -90,15 +90,12 @@ pub(crate) struct EagerBudget {
     max: u64,
     option: &'static str,
     held: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Set by [`EagerBudget::refusal`]: whether a raster was refused for this budget, rather than
-    /// for another bound, since [`EagerBudget::take_refused`] last read it.
-    refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl EagerBudget {
     /// A budget of `max` bytes, set by the option `option`, with nothing held.
     pub(crate) fn new(max: u64, option: &'static str) -> Self {
-        Self { max, option, held: Default::default(), refused: Default::default() }
+        Self { max, option, held: Default::default() }
     }
 
     /// The bytes left for another eager raster: `max` less what the holds account for.
@@ -111,9 +108,13 @@ impl EagerBudget {
         self.held.load(std::sync::atomic::Ordering::Acquire) > 0
     }
 
-    /// Whether this budget refused a raster since this was last asked, clearing it.
-    pub(crate) fn take_refused(&self) -> bool {
-        self.refused.swap(false, std::sync::atomic::Ordering::AcqRel)
+    /// Runs `open` on this thread, returning its result and whether an eager budget refused a
+    /// raster during it ([`EagerBudget::refusal`]), rather than another bound such as
+    /// [`MAX_DECLARED_BYTES_OPTION`]. Refusals on other threads, or outside `open`, do not count.
+    pub(crate) fn watch_refusals<T>(open: impl FnOnce() -> Result<T>) -> (Result<T>, bool) {
+        let before = REFUSALS.with(std::cell::Cell::get);
+        let result = open();
+        (result, REFUSALS.with(std::cell::Cell::get) != before)
     }
 
     /// Accounts for `bytes` of an eager raster held open until the returned hold is dropped.
@@ -126,7 +127,7 @@ impl EagerBudget {
     /// example `10 x 10 pixels in 1 band(s), 100 bytes`), or any eager raster when `None`, naming
     /// this budget's option.
     pub(crate) fn refusal(&self, declared: Option<&str>) -> Error {
-        self.refused.store(true, std::sync::atomic::Ordering::Release);
+        REFUSALS.with(|n| n.set(n.get().wrapping_add(1)));
         let available = self.available();
         let limit = if available == self.max {
             format!("{}={}", self.option, self.max)
@@ -156,10 +157,10 @@ impl EagerBudget {
 }
 
 /// Opens `path` for a reader that keeps the sources it opens (a VRT's): by window when its format
-/// allows, else under `budget` when one is given. A source that does not fit in what is held of
-/// `budget` (refused by the budget, not by another bound) calls `close_cached` to close the reader's sources (nested VRTs among them hold
-/// their own eager sources), when `has_cached`, and is opened again. An eager source comes with
-/// its hold of `budget`, to keep while the source is kept.
+/// allows, else under `budget` when one is given. A source the budget refuses (not another bound)
+/// while part of it is held calls `close_cached`, when `has_cached`, to close the reader's
+/// sources (nested VRTs among them hold their own eager sources), and is opened again. An eager
+/// source comes with its hold of `budget`, to keep while the source is kept.
 pub(crate) fn open_source_to_keep(
     path: &str,
     budget: Option<&EagerBudget>,
@@ -169,10 +170,9 @@ pub(crate) fn open_source_to_keep(
     let Some(budget) = budget else {
         return Ok((crate::open_raster_lazy(path)?, None));
     };
-    budget.take_refused();
-    let source = match LazyRaster::open_with_eager_budget(path, budget) {
-        // Refused by this budget, not by another bound such as `TERRIO_MAX_DECLARED_BYTES`.
-        Err(Error::ResourceLimit(_)) if budget.take_refused() && budget.is_held() && has_cached => {
+    let (opened, refused) = EagerBudget::watch_refusals(|| LazyRaster::open_with_eager_budget(path, budget));
+    let source = match opened {
+        Err(Error::ResourceLimit(_)) if refused && budget.is_held() && has_cached => {
             close_cached();
             LazyRaster::open_with_eager_budget(path, budget)?
         }
@@ -196,6 +196,8 @@ impl Drop for EagerHold {
 }
 
 thread_local! {
+    /// How many rasters an eager budget refused on this thread ([`EagerBudget::watch_refusals`]).
+    static REFUSALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The [`EagerBudget`] [`check`] applies on this thread, set by [`EagerBudget::scope`].
     static EAGER_SCOPE: std::cell::RefCell<Option<EagerBudget>> = const { std::cell::RefCell::new(None) };
 }

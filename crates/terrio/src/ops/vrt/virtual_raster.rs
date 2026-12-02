@@ -884,24 +884,18 @@ impl Reader {
         }
         let path = resolve_reference(&self.base, &first.filename, first.relative_to_vrt);
         let opened;
-        let open_first = || {
-            // Whether the budget itself refuses it, rather than another bound.
-            if let Some(budget) = &self.eager_budget {
-                budget.take_refused();
-            }
-            self.open_source(&path)
-        };
         let source = match self.sources.get(&first.filename).or_else(|| self.cached.get(&path)) {
             Some(source) => source,
-            None => match open_first() {
-                Ok(source) => {
+            // Whether an eager budget itself refuses it, rather than another bound.
+            None => match crate::declared::EagerBudget::watch_refusals(|| self.open_source(&path)) {
+                (Ok(source), _) => {
                     opened = source;
                     &opened
                 }
-                Err(e @ Error::ResourceLimit(_)) if self.eager_budget.as_ref().is_some_and(|b| b.take_refused() && b.is_held()) => {
+                (Err(e @ Error::ResourceLimit(_)), true) if self.eager_budget.as_ref().is_some_and(|b| b.is_held()) => {
                     return Err(e);
                 }
-                Err(_) => return Ok(Vec::new()),
+                (Err(_), _) => return Ok(Vec::new()),
             },
         };
         let (sw, sh) = (source.width() as f64, source.height() as f64);
