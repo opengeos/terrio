@@ -90,12 +90,12 @@ jobs:
           [[ "$args" =~ ^[A-Za-z0-9_.\ -]*$ ]] || { echo "Arguments may hold letters, digits, _ . - and spaces"; exit 1; }
           read -ra words <<< "$args"
           case "${words[0]:-}" in
-            geotiff|zarr|geoparquet|flatgeobuf|geopackage|shapefile|geojson|geojsonseq|csv|geopackage-tiles|geotiff-write|zarr-write|geoparquet-write|flatgeobuf-write|geopackage-write|warp|terrain|rasterize|zonal|vectorize|vector-ops|geotiff-real|geoparquet-real) formats=${words[0]}; rest=("${words[@]:1}") ;;
-            "" ) formats="geotiff zarr geoparquet flatgeobuf geopackage shapefile geojson geojsonseq csv geopackage-tiles geotiff-write zarr-write warp terrain rasterize zonal vectorize"; rest=(--quick) ;;
+            geotiff|zarr|geoparquet|flatgeobuf|geopackage|shapefile|geojson|geojsonseq|csv|geopackage-tiles|grib|geotiff-write|zarr-write|geoparquet-write|flatgeobuf-write|geopackage-write|warp|terrain|rasterize|zonal|vectorize|vector-ops|cli|cli-vector|geotiff-real|geoparquet-real|osm) formats=${words[0]}; rest=("${words[@]:1}") ;;
+            "" ) formats="geotiff zarr geoparquet flatgeobuf geopackage shapefile geojson geojsonseq csv geopackage-tiles grib geotiff-write zarr-write warp terrain rasterize zonal vectorize cli cli-vector"; rest=(--quick) ;;
             # Options alone go to the read formats, whose options they are; a write format or an
             # operation is named.
-            -*) formats="geotiff zarr geoparquet flatgeobuf geopackage shapefile geojson geojsonseq csv geopackage-tiles"; rest=("${words[@]}") ;;
-            *) echo "The first word is a format: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv, geopackage-tiles, geotiff-write, zarr-write, geoparquet-write, flatgeobuf-write, geopackage-write, warp, terrain, rasterize, zonal, vectorize, vector-ops, geotiff-real or geoparquet-real"; exit 1 ;;
+            -*) formats="geotiff zarr geoparquet flatgeobuf geopackage shapefile geojson geojsonseq csv geopackage-tiles grib"; rest=("${words[@]}") ;;
+            *) echo "The first word is a format: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv, geopackage-tiles, grib, geotiff-write, zarr-write, geoparquet-write, flatgeobuf-write, geopackage-write, warp, terrain, rasterize, zonal, vectorize, vector-ops, cli, cli-vector, geotiff-real, geoparquet-real or osm"; exit 1 ;;
           esac
           for w in "${rest[@]}"; do
             case "$w" in --out|--dir|--base|--format|--allow-battery) echo "$w is set by the workflow"; exit 1 ;; esac
@@ -116,9 +116,10 @@ jobs:
       - uses: mamba-org/setup-micromamba@v3
         with:
           environment-name: perf
-          # The GDAL of the matrix's published runs; pyogrio and PyArrow for the vector formats,
-          # zarr-python for the Zarr fixtures, affine for terrio.rio (installed with --no-deps).
-          create-args: python=3.12 gdal=3.13.3 libgdal-core=3.13.3 libgdal-arrow-parquet pyogrio pyarrow zarr>=3 numpy>=1.21 affine>=2.3 pip maturin
+          # The GDAL of the matrix's published runs and its GRIB and JPEG 2000 plugins (GRIB's
+          # JPEG 2000 messages); pyogrio and PyArrow for the vector formats, zarr-python for the
+          # Zarr fixtures, affine for terrio.rio (installed with --no-deps).
+          create-args: python=3.12 gdal=3.13.3 libgdal-core=3.13.3 libgdal-arrow-parquet libgdal-grib=3.13.3 libgdal-jp2openjpeg=3.13.3 pyogrio pyarrow zarr>=3 numpy>=1.21 affine>=2.3 pip maturin
           # Not cached: a cache saved after the pull request's code ran could carry its changes.
           cache-environment: false
       - name: Restore the fixtures
@@ -195,9 +196,10 @@ jobs:
       - uses: mamba-org/setup-micromamba@v3
         with:
           environment-name: perf
-          # The GDAL of the matrix's published runs; pyogrio and PyArrow for the vector formats,
-          # zarr-python for the Zarr fixtures, affine for terrio.rio (installed with --no-deps).
-          create-args: python=3.12 gdal=3.13.3 libgdal-core=3.13.3 libgdal-arrow-parquet pyogrio pyarrow zarr>=3 numpy>=1.21 affine>=2.3 pip maturin
+          # The GDAL of the matrix's published runs and its GRIB and JPEG 2000 plugins (GRIB's
+          # JPEG 2000 messages); pyogrio and PyArrow for the vector formats, zarr-python for the
+          # Zarr fixtures, affine for terrio.rio (installed with --no-deps).
+          create-args: python=3.12 gdal=3.13.3 libgdal-core=3.13.3 libgdal-arrow-parquet libgdal-grib=3.13.3 libgdal-jp2openjpeg=3.13.3 pyogrio pyarrow zarr>=3 numpy>=1.21 affine>=2.3 pip maturin
           # Not cached: a cache saved after the pull request's code ran could carry its changes.
           cache-environment: false
       - name: Restore the prepared fixtures

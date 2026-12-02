@@ -50,7 +50,8 @@ pub fn run(a: Args) -> terrio::Result<()> {
     let luts: Vec<BandLut> = if a.equalize {
         super::quiet(|| equalization_luts_from_path(&a.input, o.bins))?
     } else if let Some(config) = &a.config {
-        parse_luts(&std::fs::read_to_string(config)?, src.band_count(), o.bins)?
+        let text = super::read_regular_file_string(config, super::MAX_AUX_FILE, "the enhance config file")?;
+        parse_luts(&text, src.band_count(), o.bins)?
     } else if let Some(s) = &a.src_scale {
         linear_luts(src.band_count(), s[0], s[1])?
     } else {

@@ -156,17 +156,16 @@ pub struct PartitionArgs {
 
 /// `terrio partition`: `gdal vector partition`.
 pub fn partition(a: PartitionArgs) -> Result<()> {
-    if a.overwrite {
+    if a.overwrite && !terrio::memory::is_geometry_text(&a.input.input) {
         terrio::ops::partition::check_input_directory(&a.input.input, &a.output)?;
     }
-    let ds = super::quiet(|| {
-        terrio::open_vector(&a.input.input, &terrio::VectorOpenOptions { layers: a.input.layers.clone(), ..Default::default() })
-    })?;
+    let ds = a.input.open_dataset()?;
     let driver = match driver(a.format.as_deref())? {
         Some(d) => d,
         None if ds.driver.info().write && !ds.driver.info().extensions.is_empty() => ds.driver,
         None => return Err(Error::InvalidArgument("cannot infer the output format: give it with --format".into())),
     };
+    let layers = ds.into_resolved_layers();
     let o = PartitionOptions {
         fields: a.fields,
         scheme: PartitionScheme::parse(&a.scheme)?,
@@ -183,7 +182,7 @@ pub fn partition(a: PartitionArgs) -> Result<()> {
         PartitionWriteMode::Create
     };
     let options = terrio::VectorWriteOptions { driver: Some(driver), ..Default::default() };
-    let written = terrio::ops::partition::partition_to_dir(&ds.layers, &a.output, &o, &options, mode)?;
+    let written = terrio::ops::partition::partition_to_dir(&layers, &a.output, &o, &options, mode)?;
     eprintln!("terrio: wrote {} file(s)", written.len());
     Ok(())
 }
@@ -334,7 +333,11 @@ pub struct CreateArgs {
 pub fn create(a: CreateArgs) -> Result<()> {
     let schema = match (&a.schema, &a.like) {
         (Some(s), _) => {
-            let text = if s.trim_start().starts_with('{') { s.clone() } else { std::fs::read_to_string(s)? };
+            let text = if s.trim_start().starts_with('{') {
+                s.clone()
+            } else {
+                super::read_regular_file_string(s, super::MAX_AUX_FILE, "the schema file")?
+            };
             let mut schema = OgrSchema::from_json(&text)?;
             if !a.layers.is_empty() {
                 schema.layers.retain(|l| a.layers.contains(&l.name));

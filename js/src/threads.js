@@ -35,20 +35,50 @@ if (isNode) {
 // The workers, kept referenced: Firefox collects Web Workers that share memory with the page but
 // are not (https://bugzilla.mozilla.org/show_bug.cgi?id=1702191).
 let workers = [];
+// Temporary startup/teardown listener for Node.js workers so errors emitted before `waitFor`
+// attaches or while terminating sibling workers on failed startup never crash as uncaught
+// EventEmitter errors; replaced with `logWorkerError` once the pool reaches READY.
+const ignoreStartupError = () => {};
+// Logs uncaught post-READY worker thread errors rather than swallowing them silently or crashing
+// the host process with an unhandled EventEmitter 'error'.
+const logWorkerError = (err) => {
+  console.error("terrio worker thread error:", err);
+};
 
 /** Waits for a worker's message of a type. */
 function waitFor(worker, type) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let cleanup = () => {};
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn(value);
+    };
     const onMessage = (event) => {
       const data = isNode ? event : event.data;
-      if (data?.type === type) resolve(data);
+      if (data?.type === type) finish(resolve, data);
     };
     if (isNode) {
+      const onError = (err) => finish(reject, err);
+      const onExit = (code) => finish(reject, new Error(`worker exited with code ${code} before becoming ready`));
+      cleanup = () => {
+        worker.off("message", onMessage);
+        worker.off("error", onError);
+        worker.off("exit", onExit);
+      };
       worker.on("message", onMessage);
-      worker.once("error", reject);
+      worker.once("error", onError);
+      worker.once("exit", onExit);
     } else {
+      const onError = (e) => finish(reject, e.error ?? new Error(e.message));
+      cleanup = () => {
+        worker.removeEventListener("message", onMessage);
+        worker.removeEventListener("error", onError);
+      };
       worker.addEventListener("message", onMessage);
-      worker.addEventListener("error", (e) => reject(e.error ?? new Error(e.message)), { once: true });
+      worker.addEventListener("error", onError, { once: true });
     }
   });
 }
@@ -60,20 +90,32 @@ function waitFor(worker, type) {
 export async function startWorkers(module, memory, mainJS, count, receiver) {
   const data = { type: INIT, module, memory, mainJS, receiver };
   const url = new URL(import.meta.url);
-  let started;
-  if (isNode) {
-    started = Array.from({ length: count }, () => {
-      return new threads.Worker(url, { workerData: data });
-    });
-  } else {
-    started = Array.from({ length: count }, () => {
-      const worker = new Worker(url, { type: "module" });
-      worker.postMessage(data);
-      return worker;
-    });
+  const started = [];
+  try {
+    for (let i = 0; i < count; i++) {
+      if (isNode) {
+        const worker = new threads.Worker(url, { workerData: data });
+        worker.on("error", ignoreStartupError);
+        started.push(worker);
+      } else {
+        const worker = new Worker(url, { type: "module" });
+        started.push(worker);
+        worker.postMessage(data);
+      }
+    }
+    await Promise.all(started.map((w) => waitFor(w, READY)));
+  } catch (error) {
+    await Promise.allSettled(started.map((w) => Promise.resolve().then(() => w.terminate())));
+    throw error;
   }
-  await Promise.all(started.map((w) => waitFor(w, READY)));
-  // The pool's threads never end: once started, they must not keep the process alive.
-  if (isNode) started.forEach((w) => w.unref());
+  // The pool's threads never end: once started, surface any unexpected runtime errors via stderr
+  // and unref the workers so they do not keep the process alive.
+  if (isNode) {
+    for (const w of started) {
+      w.off("error", ignoreStartupError);
+      w.on("error", logWorkerError);
+      w.unref();
+    }
+  }
   workers = workers.concat(started);
 }

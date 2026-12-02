@@ -223,7 +223,7 @@ Vector geometry normalization also requires GDAL built with GEOS. Missing GEOS o
 normalization produces a validation failure and receives no ratio.
 
 ```sh
-conda create -n terrio-benchmark -c conda-forge gdal=3.13.3 libgdal-arrow-parquet=3.13.3 numpy
+conda create -n terrio-benchmark -c conda-forge gdal=3.13.3 libgdal-arrow-parquet=3.13.3 libgdal-grib=3.13.3 libgdal-jp2openjpeg=3.13.3 numpy
 conda activate terrio-benchmark
 export PROJ_DATA="$CONDA_PREFIX/share/proj"
 scripts/fetch_test_data.sh ../terrio-data
@@ -265,15 +265,17 @@ one file at a time. Each format lists the ways its files vary and the ways they 
 | GeoParquet | geometry type, WKB or GeoArrow, compression, row group size, covering bbox column, spatial sort | all columns, two columns, a bbox of 1% of the extent, 16 bboxes, 1, 2, 4 and 8 threads sharing 16 bboxes, an attribute filter |
 | FlatGeobuf | geometry type, with or without a spatial index | all columns, two columns, a bbox of 1% of the extent, 16 bboxes |
 | GeoPackage (vector) | geometry type, R-tree or none, rows in Hilbert order or not, 400,000 or 2,000,000 rows | as GeoParquet's |
-| Shapefile | geometry type, `.qix` spatial index or none, UTF-8 or LATIN1 `.cpg` | all columns, two columns, a bbox of 1% of the extent, 16 bboxes, 1, 2, 4 and 8 threads sharing 16 bboxes |
+| Shapefile | geometry type, `.qix` spatial index or none, encoding (a UTF-8, LATIN1, CP1251 or CP932 `.cpg`, or a GBK language driver id and no `.cpg`) | all columns, two columns, a bbox of 1% of the extent, 16 bboxes, 1, 2, 4 and 8 threads sharing 16 bboxes |
 | GeoJSON, GeoJSONSeq, CSV | geometry type (100,000 polygons or lines, 500,000 points; CSV geometry as WKT) | all columns streamed (`open_stream`), two columns, all columns read eagerly (`open_vector`) |
 | GeoPackage tiles, PNG, WebP (`geopackage-tiles`) | one 4096 x 4096 RGB image: GeoPackage tiles (PNG, JPEG or WebP, 256 x 256, five zoom levels), a PNG file, a lossless or lossy WebP file | as GeoTIFF's; 8x decimated for the GeoPackages only |
+| GRIB | GRIB2 data representation (simple, complex, complex with second-order spatial differencing, IEEE, PNG, JPEG 2000), 3 or 12 messages of 2048 x 2048 float32 values packed at GDAL's bit width (11 to 16 bits; IEEE float32), read as float64 | as GeoTIFF's, with one message (`band`) in place of an overview |
 | GeoTIFF writes (`geotiff-write`) | codec and predictor (none, DEFLATE, LZW and ZSTD with predictor 2 or 3, RGB and YCbCr JPEG), data type, tile size, band or pixel interleave, 1–12 bands | a COG with average overviews, a COG without overviews, a tiled GeoTIFF, the COG with one thread |
 | Zarr writes (`zarr-write`) | codec (none, ZLIB, GZIP, ZSTD), data type, 1 or 12 bands | Zarr v2, Zarr v3, v2 with one thread |
 | GeoParquet writes (`geoparquet-write`) | geometry type (400,000 polygons or lines, 2,000,000 points) | WKB, a covering bbox column, Snappy, row groups of 65,536 rows |
 | FlatGeobuf and GeoPackage writes (`flatgeobuf-write`, `geopackage-write`) | geometry type, as GeoParquet writes | with a spatial index (FlatGeobuf's packed R-tree, GeoPackage's R-tree) |
 | GeoTIFF, real data (`geotiff-real`) | public files: a Sentinel-2 band with nodata, a sparse COG and a COG with a mask band made from it, a big-endian DEM in strips | as GeoTIFF's, and every band's mask |
 | GeoParquet, real data (`geoparquet-real`) | one public file: 737,334 building footprints | as GeoParquet's, on the file's own extent and columns |
+| OpenStreetMap PBF (`osm`) | two public extracts: Liechtenstein (3 MB) and Luxembourg (46 MB) | each of the five layers of GDAL's OSM driver whole, two columns of `lines`, `multipolygons` read eagerly |
 
 GDAL or zarr-python writes one fixture per file combination. terrio and GDAL each read every
 fixture in every way, from a local path and over HTTP from a local server that adds a 20 ms
@@ -375,8 +377,9 @@ way, with `driver="FlatGeobuf"` or `"GPKG"` and GDAL's FlatGeobuf or GPKG driver
 writers take no options and write a spatial index, so GDAL is given `SPATIAL_INDEX=YES` (and, for
 GeoPackage, `GEOMETRY_NAME=geom`, terrio's column name). The FlatGeobuf writers order features
 along the index, so the features are compared in any order, then whether both outputs have a
-spatial index. A GeoPackage records its write time (`gpkg_contents.last_change`), so no two
-outputs have the same bytes and each sample's output is compared.
+spatial index and the same geometry column name. A GeoPackage records its write time
+(`gpkg_contents.last_change`), so no two outputs have the same bytes and each sample's output is
+compared.
 Like `geoparquet-write`, `/perf-matrix` with no format leaves them out: request them by name,
 with the same longer timeout for the 2,000,000 points (`/perf-matrix geopackage-write --timeout 600`).
 
@@ -404,19 +407,26 @@ downloads the file first. GDAL's HTTP bbox reads of the larger GeoPackage fixtur
 110 s to over 300 s at the 20 ms round-trip time, so the default `--timeout` of 120 s reports
 several of them as timeouts; three samples with `--timeout 300` take about 95 minutes.
 
-Shapefile fixtures are GDAL translations of the vector sources, written with
-`SPATIAL_INDEX=YES` (a `.qix` quadtree) or `NO` and `ENCODING=UTF-8` or `LATIN1` (a `.cpg`);
-the LATIN1 fixture's `class` values with an `e` take an `é`, so their decoding is compared. Each
-fixture is a directory holding one shapefile, since a shapefile is several files: a case's bytes
-and HTTP requests include its `.shx`, `.dbf`, `.prj`, `.cpg` and `.qix`, and GDAL's probes for
-sidecars that are not there. terrio reads a bbox with `terrio.open_vector(bbox=...)`, as
-`terrio.open_stream` does not filter a local shapefile by bbox, and whole and column reads with
-`terrio.open_stream`; GDAL reads all of them with `pyogrio.read_arrow`. A whole or column read
-needs the `.shp`, `.dbf`, `.prj` and `.cpg` (a `.dbf` row stores its fields together). A bbox
-read needs the `.prj`, the `.cpg`, the `.dbf` header and the rows of the features GDAL's spatial
-filter finds, and either the whole `.shp` or, through a `.qix`, the quadtree nodes shapelib's
-search reads and the `.shx` entries and `.shp` records of the shapes it gives. GDAL cannot
-write `.sbn` indexes, so they are not measured.
+Shapefile fixtures are GDAL translations of the vector sources, written with `SPATIAL_INDEX=YES`
+(a `.qix` quadtree) or `NO`, and an `ENCODING`: `UTF-8`, `LATIN1`, `CP1251` or `CP932` (a
+`.cpg`), or `LDID/77` (no `.cpg`, and GBK declared by the `.dbf` header's language driver id, as
+older files do). Outside UTF-8, the `class` values with an `e` take a character of the encoding
+(`é`, `ж`, `森` or `林`), so their decoding is compared. These characters decode alike in both
+tools; terrio (glibc's iconv mapping) and GDAL 3.13.3 (GNU libiconv) decode six CP932 codes
+differently, such as 0x8160 (`～` against the wave dash `〜`), and user-defined or unassigned CP936,
+CP949 and CP950 codes, so the fixtures avoid them (#1278). Each fixture is a directory holding one
+shapefile, since a shapefile is several files: a case's bytes include its `.shx`, `.dbf`, `.prj`,
+`.cpg` and `.qix`, and its HTTP requests also include requests for sidecars that are not there
+(terrio asks for each of the `.shx`, `.dbf`, `.prj` and `.cpg`, such as `poly_ldid77`'s missing
+`.cpg`, and GDAL probes for sidecars). terrio reads a bbox with `terrio.open_vector(bbox=...)` and
+whole and column reads with `terrio.open_stream`; GDAL reads all of them with
+`pyogrio.read_arrow`. terrio searches a local file's `.qix` (both calls do, since #1424), but
+downloads a URL's `.shp`, `.shx`, `.dbf`, `.prj` and `.cpg` without its `.qix`, so its HTTP bbox
+reads scan the whole `.shp`. A whole or column read needs the `.shp`, `.dbf`, `.prj` and `.cpg`
+(a `.dbf` row stores its fields together). A bbox read needs the `.prj`, the `.cpg`, the `.dbf`
+header and the rows of the features GDAL's spatial filter finds, and either the whole `.shp` or,
+through a `.qix`, the quadtree nodes shapelib's search reads and the `.shx` entries and `.shp`
+records of the shapes it gives. GDAL cannot write `.sbn` indexes, so they are not measured.
 
 GeoJSON, GeoJSONSeq and CSV fixtures are GDAL translations of the first features of the vector
 sources; GDAL writes GeoJSON text sequences in WGS 84, and CSV geometry as WKT in a `WKT` column.
@@ -445,6 +455,26 @@ reads PNG and JPEG tiles: the WebP-tiled GeoPackage is kept and its cases report
 Not measured: gridded coverages (16-bit PNG or float TIFF tiles), palette PNG and mixed
 (`TILE_FORMAT=AUTO`) tiles, `GoogleMapsCompatible` tiling (the needed bytes assume the raster's own
 grid), single-band, alpha and 16-bit images, and other tile sizes.
+
+GRIB fixtures are GRIB2 files that GDAL's GRIB driver writes from `terrain` data (float32,
+2048 x 2048) on a regular latitude/longitude grid in EPSG:4326, one message per band, in
+each data representation GDAL writes: simple packing, complex packing with and without second-order
+spatial differencing, IEEE floating point, PNG and JPEG 2000, three messages each, and simple
+packing in twelve messages. GDAL picks the bits a value is stored in: 12 for simple, complex and
+JPEG 2000, 11 with spatial differencing, 16 for PNG; IEEE keeps float32. GDAL's default product has
+no units, so no unit conversion applies. Both tools read them as GeoTIFF fixtures, as float64, with
+one message (`band`, the second) in place of an overview. The warm-up file holds a message in each
+data representation, so that every decoder is loaded before a timed read. A GRIB message has no
+tiles: a read counts as needing the whole message of every band it reads, from each message's
+length in its indicator section. That is exact for complex, PNG and JPEG 2000 packing, which decode
+from the start of the message, and an upper bound for a window of simple or IEEE packing, whose
+fixed-width values a reader could read for the window's rows only. `band` counts its own message
+only: a reader also reads the other messages' headers to list the bands. Over HTTP, GDAL also
+requests a `.idx` sidecar (a 404 from the harness's server), which its request counts include. Not
+measured: GRIB1 (GDAL does not write it), CCSDS packing, bitmaps (missing values), other grids (Lambert, polar stereographic,
+Mercator, Gaussian), several fields in one message, and files with an index (`.idx`). The conda
+environment needs GDAL's `libgdal-grib` and `libgdal-jp2openjpeg` plugins: the warm-up file and a
+fixture hold JPEG 2000 messages.
 
 The worker environment sets `GDAL_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` to avoid directory scans,
 `GDAL_HTTP_MERGE_CONSECUTIVE_RANGES=YES` to enable GDAL range merging, and `GDAL_CACHEMAX=512`
@@ -590,33 +620,74 @@ index, from the path to the features in memory:
 | `vector-ops` | `simplify`: 400,000 polygons, 10 m, topology-preserving | `terrio.simplify` | `gdal.VectorTranslate(simplifyTolerance=...)` | 0 |
 | `vector-ops` | `clip`: 400,000 lines to the middle half of the extent on each axis | `terrio.clip_vector` | `gdal vector clip` (`gdal.Run`) | vertices 1e-9, relative |
 | `vector-ops` | `buffer`: 400,000 lines, 5 m, 8 segments a quadrant | `terrio.buffer` | `gdal vector buffer` (`gdal.Run`) | symmetric difference 5e-4, relative |
+| `vector-ops` | `clip_polygons`: the 398,545 valid polygons to the middle half of the extent on each axis | `terrio.clip_vector` | `gdal vector clip` (`gdal.Run`) | symmetric difference 1e-9, relative |
+| `vector-ops` | `buffer_polygons`: the 398,545 valid polygons, 5 m, 8 segments a quadrant | `terrio.buffer` | `gdal vector buffer` (`gdal.Run`) | symmetric difference 5e-4, relative |
 
-The synthetic polygons self-intersect, which terrio's clip and buffer refuse as invalid input,
-so those two run on the lines. Outputs are compared by the sources' `id`: a clip splits a line
-that leaves and re-enters the box into parts, one feature each in a single-type layer, so each
+Some of the synthetic polygons self-intersect (1,455 of 400,000 with GEOS 3.15.1), which
+terrio's clip and buffer refuse as invalid input, so those two run on the lines and on the valid
+polygons, `poly_valid_noindex`, which GDAL selects with GEOS's `ST_IsValid` (SQLite dialect).
+Outputs are compared by the sources' `id`: a clip splits a line that leaves and re-enters the box into parts, one feature each in a single-type layer, so each
 `id`'s geometries are compared as their single parts, each normalized by GEOS (ring starts and
 orientation, line direction), in any order. An `id` whose parts have the same WKB as GDAL's is
 identical. Otherwise polygons differ by the area of their symmetric difference over the larger
-area, within the buffer's 5e-4 of `scripts/compare_topology_with_gdal.py`, and lines part by part
+area, within each case's tolerance in the table (5e-4 for buffers, as in
+`scripts/compare_topology_with_gdal.py`; 1e-9 for `clip_polygons`), and lines part by part
 by the largest difference of their vertices over the largest coordinate (a different part or vertex
 count differs beyond any tolerance). With a tolerance of 0, any difference is beyond it. Attributes
 other than `id` are not compared. A missing `id`, no `id` field or another CRS makes the case
-`DIFFER`. `/perf-matrix` with no format leaves `vector-ops` out (a buffer sample and its
-comparison take about a minute): request it by name.
+`DIFFER`. `/perf-matrix` with no format leaves `vector-ops` out (each buffer sample and its
+comparison take a minute or more): request it by name.
 
 `clip` differs from GDAL in a known way: a line inside the box that crosses itself is split at the
 crossing by GDAL (GEOS's intersection nodes it) and kept whole by terrio. In the author's run the
 105 clipped `id`s (of 105,480 features) that differ were such lines, with the same length as GDAL's
 parts; the harness does not check the length, so the case is labeled `DIFFER` and not ranked.
+`clip_polygons` differs in one polygon wholly inside the box (`id` 374002): GDAL returns it as it
+is, terrio without a vertex that lies on the line between its neighbours, so the areas are equal and
+the case is within its tolerance.
+
+### Command line
+
+The `cli` and `cli-vector` formats time terrio's commands against GDAL's programs, each run as a
+process to completion: process start, argument parsing, the read and the output written to local
+disk. terrio runs as `python -P -m terrio`, the `terrio` command that `pip install terrio`
+installs (the interpreter, then the extension module's command line, not a `cargo install
+terrio-cli` binary); `-P` keeps the working directory from shadowing the build installed or on
+`PYTHONPATH` (`--base`), so these formats need Python 3.11 or later (CI runs 3.12). GDAL's
+reference is its classic programs (`gdalinfo`, `gdal_translate`, `ogr2ogr`), not GDAL 3.11's
+`gdal raster ...` and `gdal vector ...` forms; they all come from `gdalinfo`'s directory (beside
+the interpreter, a conda environment's, else on `PATH`), whose `gdalinfo` must be the version of
+the GDAL bindings.
+
+| Format | Command | terrio | GDAL |
+|---|---|---|---|
+| `cli` | `info` | `terrio info --json` | `gdalinfo -json` |
+| `cli` | `translate_window`: a 2048 x 2048 window to an uncompressed GeoTIFF | `terrio translate --srcwin` | `gdal_translate -srcwin` |
+| `cli` | `convert_cog`: the whole raster to a DEFLATE COG with average overviews | `terrio convert -f COG` | `gdal_translate -of COG` |
+| `cli-vector` | `convert_gpkg`: 400,000 polygons from FlatGeobuf to GeoPackage | `terrio convert` | `ogr2ogr -f GPKG` |
+
+The raster commands read `u16_deflate_p2`, the vector one `poly_index`. `init` is the same tool's
+`info` of the warm-up file, a process start alone. Bytes are every byte the process read, its own
+start included (Python's modules for terrio, `proj.db` for GDAL), and `need` is the input file's
+size. Peak memory is the command's own; a command forked from the harness's worker reports at
+least about 14 MB (`true` started the same way reports 13.5 MB). After each terrio sample its output is compared with GDAL's:
+`info`'s size, geotransform (within 1e-12 relative or 1e-8), band count and each band's type and
+nodata, not its CRS or metadata, so an `info` case's "exact" covers those fields only; a raster's
+every pixel and overview level; a vector's features. GDAL's reference output is written once per
+case, untimed; a reference that takes over 900 s is the case's error. `gdal_translate -of COG`
+copies a source's overviews by default where `terrio convert -f COG` computes them with cubic
+resampling, so both are given
+`OVERVIEW_RESAMPLING=AVERAGE` and GDAL `OVERVIEWS=IGNORE_EXISTING`.
 
 ### Real data
 
-The `geotiff-real` and `geoparquet-real` formats read public files, and COGs GDAL makes from one
-of them, as the GeoTIFF and GeoParquet fixtures are read: from a local path and over the HTTP
-server, with the same access patterns and values check. `fixtures` downloads each file once into
+The `geotiff-real`, `geoparquet-real` and `osm` formats read public files, and COGs GDAL makes from one
+of them, from a local path and over the HTTP server. `geotiff-real` and `geoparquet-real` are read
+as the GeoTIFF and GeoParquet fixtures are, with the same access patterns and values check; `osm`
+has its own, below. `fixtures` downloads each file once into
 the format's fixture directory and keeps it only when its size and SHA-256 are the ones pinned in
 the script (`DOWNLOADS`), as it checks a file already there; a file that changed upstream stops
-the command. About 370 MB in all:
+the command. About 420 MB in all:
 
 | Fixture | File | What it exercises |
 |---|---|---|
@@ -625,6 +696,7 @@ the command. About 370 MB in all:
 | `s2_b04_mask` | made from `s2_b04_nodata` by GDAL's COG driver with `-mask mask,1 -a_nodata none` and 512-pixel tiles | an internal mask band in place of nodata, with its overviews |
 | `dem_i16_big_endian` | USGS 30 m DEM `m30dem.tif` of the GeoTIFF samples on download.osgeo.org, 5.5 MB | big-endian Int16, uncompressed, one-row strips, 1479 × 1863 (not square), no nodata, no overviews |
 | `buildings_est` | Estonia's buildings of the Google-Microsoft Open Buildings by VIDA (Source Cooperative), 101 MB | GeoParquet 1.1, 737,334 WKB polygons in WGS 84, all with `bf_source` "microsoft", Snappy, row groups of 5,000 rows clustered in space, a covering bbox column |
+| `liechtenstein`, `luxembourg` | Geofabrik's OpenStreetMap extracts of 1 January 2026 (`liechtenstein-260101.osm.pbf`, `luxembourg-260101.osm.pbf`), 3 MB and 46 MB | PBF sorted by type then id, zlib blobs; GDAL cannot write PBF, and the dated files stay published where `-latest` changes daily |
 
 `s2_b04_sparse` and `s2_b04_mask` are derived, not downloaded: GDAL makes them in `fixtures`, so
 their bytes depend on the GDAL version. Their source is pinned. The `masks` access reads every
@@ -636,6 +708,23 @@ file's extent, the two columns are `area_in_meters` and `bf_source`, the filter 
 `area_in_meters < 5.2` (1% of the rows; every row group holds smaller buildings, so statistics prune none), and the
 sum checked is that of `area_in_meters`. `/perf-matrix` runs these formats only by name, so that a
 run with no format downloads nothing.
+
+Both tools read the OSM extracts into the five layers of GDAL's OSM driver with its default
+`osmconf.ini` (`points`, `lines`, `multipolygons`, `multilinestrings`, `other_relations`), one layer
+a process: terrio through `open_stream` (`open_vector` for `eager`), GDAL through pyogrio's
+`read_arrow`. The sum checked is that of the `osm_id` and `osm_way_id` values; `columns` reads
+`name` and `highway` of `lines`, neither id, so only its row count is checked. A PBF file has no
+index, and neither tool filters it by bbox; a read counts the whole file as needed, an upper bound:
+the extracts are sorted, nodes then ways then relations, so `points` needs only the node blocks (54%
+of Luxembourg) and `lines` the nodes and ways (97%). The warm-up file is GDAL's
+`autotest/ogr/data/osm/test.pbf` (v3.13.3). In the author's run, every layer but `multipolygons` was
+identical to GDAL's; in `multipolygons` (and `eager`), the same rows and attributes, and 39 of
+Liechtenstein's 24,070 geometries with their rings in another order or orientation (equal once
+normalized), so those cases match by sum and count only. terrio decodes every layer of the file to
+return one: on Luxembourg, in one sample, its `points` read took 3.2 times GDAL's time and 2.9 times
+its peak memory, and read 3.6 times the file's bytes from the local file. Not measured: unsorted PBF
+files (terrio reads them by another path), OSM XML, LZ4 or Zstandard blobs, and other `osmconf.ini`
+configurations.
 
 ```sh
 # The same environment as above, with terrio's Python module built in release mode, pyogrio and
@@ -656,6 +745,8 @@ python scripts/perf_matrix.py fixtures --format vectorize    # the GeoTIFF fixtu
 python scripts/perf_matrix.py run --format vectorize --access contour
 python scripts/perf_matrix.py fixtures --format vector-ops   # the FlatGeobuf fixtures
 python scripts/perf_matrix.py run --format vector-ops --access clip
+python scripts/perf_matrix.py run --format cli             # commands, on the GeoTIFF fixtures
+python scripts/perf_matrix.py run --format cli-vector      # a command, on the FlatGeobuf fixtures
 
 python scripts/perf_matrix.py fixtures --format rasterize    # the FlatGeobuf fixtures
 python scripts/perf_matrix.py run --format rasterize
@@ -687,6 +778,15 @@ file whose first line describes the machine: CPU, CPUs and CPU quota, memory, OS
 and library versions. Both ratios and absolute times depend on the machine: compare builds in
 the same session. `report` warns when combined result files record different machines.
 
+`--bandwidth-mbps N` limits the HTTP source to N megabits per second (unlimited by default). The
+limit is one link shared by every connection of a read, as a network link is: a tool that opens
+more connections divides the same bandwidth rather than gaining a budget per connection.
+Response bodies queue on the link in 64 KiB pieces after `--latency-ms`; headers are not counted.
+A run without an HTTP source records no limit. The Python server itself reaches about 95% of a
+1 Gbit/s limit and 75–81% of a 4 Gbit/s one on a desktop, with one connection or four.
+The results' first line records the limit, the report prints it with the machine, and it warns
+when combined files mix limits.
+
 `--base DIR` times a second terrio build in the same run, each case alternating this build, the
 base and GDAL: the report then lists the cases 10% or more slower or faster than the base. Install
 the base's wheel with `pip install --no-deps --target DIR terrio-*.whl`.
@@ -706,11 +806,13 @@ reads keep `ALL_CPUS`.
 On a pull request, a maintainer's comment `/perf-matrix` runs the matrix on a GitHub runner
 (`.github/workflows/perf-matrix.yml`): the pull request's terrio, its base branch's and GDAL
 3.13.3, with the base branch's harness, and posts the report. With no arguments it runs every
-format but the vector writes, `vector-ops`, `geotiff-real` and `geoparquet-real` with one sample per tool;
+format but the vector writes, `vector-ops` and the real-data formats (`geotiff-real`, `geoparquet-real`,
+`osm`) with one sample per tool;
 `/perf-matrix geoparquet --only geoarrow` runs one format with the options of `run`; options
 alone (`/perf-matrix --samples 5`) run the read formats except the real-data ones;
 `/perf-matrix warp`, `/perf-matrix terrain`, `/perf-matrix rasterize`, `/perf-matrix zonal`,
-`/perf-matrix vectorize` and `/perf-matrix vector-ops` time the operations.
+`/perf-matrix vectorize` and `/perf-matrix vector-ops` time the operations, `/perf-matrix cli`
+and `/perf-matrix cli-vector` the commands.
 Runner timings vary more than a quiet desktop's, but each comparison is made within one run on
 one runner. The Actions tab runs the same workflow for a pull request
 number. Each format runs in its own job, in parallel.

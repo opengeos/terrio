@@ -4150,7 +4150,7 @@ impl TiffRaster {
         // cap after that race: pool codecs can occupy the entire cap while decoding a chunk.
         #[cfg(not(target_family = "wasm"))]
         let groups = if groups > 1
-            && crate::par::explicit_thread_limit().is_some()
+            && (crate::par::explicit_thread_limit().is_some() || crate::par::scoped_thread_limit().is_some())
             && codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool)
         {
             1
@@ -4464,7 +4464,7 @@ fn copy_groups(bands: usize, chunks: usize) -> usize {
         return 1;
     }
     let threads = crate::par::threads();
-    if chunks < threads {
+    if threads < 2 * DECODERS_PER_COPY_THREAD || chunks < threads {
         return 1;
     }
     (threads.min(crate::geotiff::decode_workers_free()) / DECODERS_PER_COPY_THREAD).clamp(1, bands)
@@ -4516,7 +4516,8 @@ impl ChunkSamples for f32 {
 /// all be waiting for a lock the read holds (a raster shared with the pool's tasks). `map` pairs
 /// the samples to copy with their output band, in every chunk (a pixel-interleaved image). With
 /// `cached` (the cache's handle and the image), the last group to copy a chunk keeps it in the
-/// cache. Returns false, having decoded nothing, when a thread cannot be started.
+/// cache. Returns false, having decoded nothing, when a fork is pending, the copy budget is taken,
+/// or a thread cannot be started.
 #[allow(clippy::too_many_arguments)]
 fn place_in_groups<T: ChunkSamples>(
     out: &mut [T],
@@ -4570,15 +4571,21 @@ fn place_in_groups<T: ChunkSamples>(
             }
         }
         let (senders, threads): (Vec<_>, Vec<_>) = copiers.into_iter().unzip();
-        let decoded = decode(&mut |chunk| {
-            // Sent to every group and not held here: the last group done with it keeps it.
-            let chunk = Arc::new(chunk);
-            let ended = || Error::InvalidData("a TIFF chunk copy thread ended".into());
-            for tx in &senders[1..] {
-                tx.send(chunk.clone()).map_err(|_| ended())?;
-            }
-            senders[0].send(chunk).map_err(|_| ended())
-        });
+        let mut run_decode = || {
+            decode(&mut |chunk| {
+                // Sent to every group and not held here: the last group done with it keeps it.
+                let chunk = Arc::new(chunk);
+                let ended = || Error::InvalidData("a TIFF chunk copy thread ended".into());
+                for tx in &senders[1..] {
+                    tx.send(chunk.clone()).map_err(|_| ended())?;
+                }
+                senders[0].send(chunk).map_err(|_| ended())
+            })
+        };
+        let decoded = match crate::par::scoped_thread_limit() {
+            Some(cap) => crate::par::with_thread_limit(cap.saturating_sub(groups).max(1), run_decode),
+            None => run_decode(),
+        };
         drop(senders);
         // A copy thread's error first: the send to a thread that ended failed on it.
         for thread in threads {
@@ -6179,6 +6186,56 @@ mod tests {
     #[test]
     fn sixteen_cpu_interleaved_reads_include_copy_workers() {
         crate::par::alone(60, || check_interleaved_cpu_budget(16));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn scoped_thread_limit_bounds_interleaved_copy_and_overviews() {
+        crate::par::alone(60, || {
+            use std::sync::atomic::Ordering::Relaxed;
+            let _serial = crate::block_cache::tests::cache_test_guard(0);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("scoped_interleaved.tif");
+            let (cols, rows, bands) = (160, 160, 12);
+            let data = sequence(DataType::U16, cols * rows * bands, 3);
+            write_tiled_tiff(&path, (cols, rows, bands), data.clone(), &[("INTERLEAVE", "PIXEL")]);
+
+            for cap in [1usize, 2] {
+                crate::geotiff::PEAK_CPU_WORKERS.store(0, Relaxed);
+                crate::with_thread_limit(cap, || {
+                    let mut reader = LazyRaster::open(path.to_str().unwrap()).unwrap();
+                    let got = reader.read_window(Window::full(cols, rows), &Default::default()).unwrap();
+                    assert_eq!(got.raster.data.to_f64_vec(), data.to_f64_vec());
+                });
+                assert!(crate::geotiff::PEAK_CPU_WORKERS.load(Relaxed) < cap);
+                assert_eq!(crate::geotiff::LIVE_CPU_WORKERS.load(Relaxed), 0);
+            }
+
+            // Overview building under a scoped limit matches unconstrained overviews exactly.
+            let base = dir.path().join("ovr_base.tif");
+            let scoped = dir.path().join("ovr_scoped.tif");
+            let src_data = sequence(DataType::U16, 128 * 128, 11);
+            write_tiled_tiff(&base, (128, 128, 1), src_data.clone(), &[]);
+            write_tiled_tiff(&scoped, (128, 128, 1), src_data, &[]);
+            let opts = crate::ops::overview::OverviewOptions {
+                levels: vec![2, 4],
+                resampling: crate::ops::Resampling::Average,
+                ..Default::default()
+            };
+            crate::ops::overview::add_overviews(base.to_str().unwrap(), &opts).unwrap();
+            crate::with_thread_limit(2, || crate::ops::overview::add_overviews(scoped.to_str().unwrap(), &opts)).unwrap();
+            let mut r_base = LazyRaster::open(base.to_str().unwrap()).unwrap();
+            let mut r_scoped = LazyRaster::open(scoped.to_str().unwrap()).unwrap();
+            assert_eq!(r_base.overviews(), r_scoped.overviews());
+            for ovr in 0..r_base.overviews().len() {
+                let (ow, oh) = r_base.overviews()[ovr];
+                let wo = WindowOptions { bands: vec![1], overview: Some(ovr) };
+                let a = r_base.read_window(Window::full(ow, oh), &wo).unwrap();
+                let b = r_scoped.read_window(Window::full(ow, oh), &wo).unwrap();
+                assert_eq!(a.raster.data.to_f64_vec(), b.raster.data.to_f64_vec());
+            }
+            true
+        });
     }
 
     #[cfg(not(target_family = "wasm"))]

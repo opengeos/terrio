@@ -390,7 +390,9 @@ function addRemote(url) {
 }
 
 function download(path) {
-  const a = el("a", { href: URL.createObjectURL(files.get(path)), download: path.split("/").pop() });
+  const blob = files.get(path);
+  if (!blob) return;
+  const a = el("a", { href: URL.createObjectURL(blob), download: path.split("/").pop() });
   document.body.append(a);
   a.click();
   a.remove();
@@ -574,7 +576,8 @@ function show(command) {
   for (const button of byId("commands").querySelectorAll("button")) {
     button.setAttribute("aria-current", String(button.dataset.path === command.path.join(" ")));
   }
-  const fields = command.arguments.filter(isShown).map((arg, i) => field(arg, `f${i}`));
+  const isShownFor = (arg) => isShown(arg) && !(command.path[1] === "preview" && arg.name === "display");
+  const fields = command.arguments.filter(isShownFor).map((arg, i) => field(arg, `f${i}`));
   const main = fields.filter((f) => f.arg.position != null || f.arg.required);
   main.sort((a, b) => (a.arg.position ?? 1e9) - (b.arg.position ?? 1e9));
   const optional = fields.filter((f) => !main.includes(f));
@@ -661,7 +664,9 @@ function show(command) {
     output.hidden = true;
     outputsTitle.hidden = true;
     outputs.replaceChildren();
-    for (const img of images.querySelectorAll("img")) URL.revokeObjectURL(img.src);
+    for (const img of images.querySelectorAll("img")) {
+      if (img.src.startsWith("blob:")) URL.revokeObjectURL(img.src);
+    }
     images.replaceChildren();
     const tokens = commandLine(command, workerFields(fields));
     // `preview` without an output: its PNG is shown here, as `terrio ui` shows it, from the bytes
@@ -724,6 +729,9 @@ function show(command) {
   });
 
   const content = byId("content");
+  for (const img of content.querySelectorAll("img")) {
+    if (img.src.startsWith("blob:")) URL.revokeObjectURL(img.src);
+  }
   content.replaceChildren(el("h1", { textContent: command.path.slice(1).join(" ") }), el("p", { className: "about", textContent: command.description }), form);
   content.parentElement.scrollTop = 0;
 }
