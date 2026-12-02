@@ -63,6 +63,8 @@ Suites:
                       gdal vector and GEOS (compare_vector_geom_with_gdal.py)
     arrow             Arrow and GeoArrow export and import (compare_arrow_with_gdal.py)
     gpkg              GeoPackage updates and R-tree filters (compare_gpkg_with_gdal.py)
+    gpkg-tiles        GeoPackage PNG, JPEG and WebP tile pyramids by window and overview
+                      (compare_gpkg_tiles_with_gdal.py)
     streams           streamed vector conversions vs whole ones and ogr2ogr
                       (compare_streams_with_gdal.py)
     tiles             PMTiles, MBTiles and MVT read and written vs GDAL (compare_tiles_with_gdal.py)
@@ -3587,6 +3589,38 @@ def suite_gpkg_paging(ctx):
     return suite
 
 
+def suite_gpkg_tiles(ctx):
+    """GeoPackage tile pyramids GDAL writes from real imagery, read by window and overview."""
+    suite = Suite("gpkg-tiles", "GeoPackage tile pyramids", "GDAL 3.13.3",
+                  "Exact size, bands, geotransform, overview sizes, nodata and every sample of the whole raster, a window "
+                  "across partial tiles, each overview and a nearest read decimated by 8, for PNG, JPEG, lossy and "
+                  "lossless WebP tiles, a GoogleMapsCompatible tiling and an RGBA pyramid with missing tiles. "
+                  "Lossy tiles are compared through each reader's own decoder (image-webp and terrio's JPEG decoder "
+                  "against libwebp and libjpeg): identical on these fixtures, not a decoder equality claim.")
+    missing = missing_modules("terrio", "numpy", "osgeo")
+    if missing:
+        suite.error = "missing modules: " + ", ".join(missing)
+        return suite
+    if not (Path(ctx.data) / "landsat7.tif").exists():
+        suite.error = "needs landsat7.tif from scripts/fetch_test_data.sh"
+        return suite
+    code, out, err = run([sys.executable, str(SCRIPTS / "compare_gpkg_tiles_with_gdal.py"), ctx.data, "--json"])
+    try:
+        rows = json.loads(out)
+    except json.JSONDecodeError:
+        suite.error = tail(err or out)
+        return suite
+    for row in rows:
+        status = IDENTICAL if row.get("status") == "identical" else DIFFERS
+        suite.cases.append(Case("GeoPackage tiles", row["name"], status, row.get("detail", "missing comparison detail")))
+    # A difference is a DIFFERS case; a fixture that could not be compared, or a failure no case
+    # explains, is a suite error.
+    errors = [f"{row['name']}: {row.get('detail', '')}" for row in rows if row.get("status") == "error"]
+    if errors or (code and not any(case.status == DIFFERS for case in suite.cases)):
+        suite.error = "; ".join(errors) or tail(err) or "GeoPackage tile comparisons failed"
+    return suite
+
+
 def suite_gpkg(ctx):
     """GeoPackage updates (append, overwrite, added layers) and R-tree spatial filters vs ogr2ogr."""
     s = Suite(
@@ -5068,6 +5102,7 @@ SUITES = OrderedDict(
         ("arrow", suite_arrow),
         ("gpkg", suite_gpkg),
         ("gpkg-paging", suite_gpkg_paging),
+        ("gpkg-tiles", suite_gpkg_tiles),
         ("streams", suite_streams),
         ("vector-ranges", suite_vector_ranges),
         ("wfs", suite_wfs),

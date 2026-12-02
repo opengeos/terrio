@@ -217,6 +217,59 @@ fn encode_alpha(alpha: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
     Ok(chunk)
 }
 
+/// Verifies embedded VP8, VP8L, and ANMF frame headers (including sub-chunks inside ANMF)
+/// stay within the declared WebP canvas dimensions before `image-webp` allocates frame planes.
+pub(crate) fn validate_frames(b: &[u8], canvas_w: u32, canvas_h: u32) -> Result<()> {
+    validate_chunks(b.get(12..).unwrap_or(&[]), canvas_w, canvas_h, true)
+}
+
+fn validate_chunks(chunks: &[u8], canvas_w: u32, canvas_h: u32, allow_anmf: bool) -> Result<()> {
+    let mut off = 0usize;
+    while off + 8 <= chunks.len() {
+        let tag = &chunks[off..off + 4];
+        let len = u32::from_le_bytes([chunks[off + 4], chunks[off + 5], chunks[off + 6], chunks[off + 7]]) as usize;
+        let Some(end) = off.checked_add(8).and_then(|s| s.checked_add(len)) else {
+            return Err(Error::InvalidData("tile image: WebP chunk length overflows".into()));
+        };
+        if end > chunks.len() {
+            break;
+        }
+        let payload = &chunks[off + 8..end];
+        let check = |fw: u32, fh: u32| -> Result<()> {
+            if fw == 0 || fh == 0 || fw > canvas_w || fh > canvas_h {
+                return Err(Error::ResourceLimit(format!(
+                    "tile image: WebP embedded frame {fw}x{fh} exceeds canvas {canvas_w}x{canvas_h}"
+                )));
+            }
+            Ok(())
+        };
+        match tag {
+            b"VP8 " if payload.len() >= 10 && payload[3..6] == [0x9d, 0x01, 0x2a] => {
+                let fw = u32::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3fff);
+                let fh = u32::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3fff);
+                check(fw, fh)?;
+            }
+            b"VP8L" if payload.len() >= 5 && payload[0] == 0x2f => {
+                let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+                check((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)?;
+            }
+            b"ANMF" if allow_anmf && payload.len() >= 16 => {
+                let fw = (u32::from(payload[6]) | (u32::from(payload[7]) << 8) | (u32::from(payload[8]) << 16)) + 1;
+                let fh = (u32::from(payload[9]) | (u32::from(payload[10]) << 8) | (u32::from(payload[11]) << 16)) + 1;
+                check(fw, fh)?;
+                validate_chunks(&payload[16..], canvas_w, canvas_h, false)?;
+            }
+            _ => {}
+        }
+        let padded = len.saturating_add(len & 1);
+        let Some(next) = off.checked_add(8).and_then(|s| s.checked_add(padded)) else {
+            break;
+        };
+        off = next;
+    }
+    Ok(())
+}
+
 /// Reads a WebP file, lossless or lossy, as GDAL's WEBP driver reads it.
 pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
     let bytes = std::fs::read(path)?;

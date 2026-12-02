@@ -1184,6 +1184,58 @@ impl Db {
     }
 }
 
+/// The root of an index on `table` whose leading columns are `want`, as written (an automatic
+/// index of a `UNIQUE` constraint, or a `CREATE INDEX` on plain columns).
+pub(crate) fn find_index(schema: &[SchemaEntry], table: &str, table_sql: &str, want: &[usize]) -> Option<u32> {
+    // An index ordered otherwise than the search compares (a column's own collation) is not used.
+    if want.iter().any(|&c| column_has_collation(table_sql, c)) {
+        return None;
+    }
+    // Nor one of a statement with comments, which the parsing below does not skip (it would number
+    // the automatic indexes otherwise than SQLite).
+    let code = without_quoted(table_sql);
+    if code.contains("/*") || code.contains("--") {
+        return None;
+    }
+    // Nor an automatic index of a constraint with a descending column or a collation (such as
+    // `UNIQUE (a, b COLLATE NOCASE)`), which `autoindex_columns` does not report. Other columns'
+    // collations do not matter.
+    let unusual = constraint_items(table_sql).iter().any(|item| {
+        without_quoted(item)
+            .to_ascii_uppercase()
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|w| w == "DESC" || w == "COLLATE")
+    });
+    let automatic = if unusual { Vec::new() } else { autoindex_columns(table_sql) };
+    schema.iter().filter(|e| e.0 == "index" && e.2.eq_ignore_ascii_case(table) && e.3 != 0).find_map(|(_, name, _, root, sql)| {
+        let columns = if sql.trim().is_empty() {
+            let n: usize = name.rsplit('_').next()?.parse().ok()?;
+            automatic.get(n.checked_sub(1)?)?.clone()
+        } else {
+            index_columns(sql, table_sql)?
+        };
+        columns.starts_with(want).then_some(*root)
+    })
+}
+
+/// `sql` without its quoted strings and identifiers, so that a word in them (`DEFAULT 'desc'`)
+/// is not taken for a keyword.
+fn without_quoted(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut quote = None;
+    for c in sql.chars() {
+        match quote {
+            // A doubled quote ends one quoted span and starts the next, dropping both.
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if matches!(c, '\'' | '"' | '`') => quote = Some(c),
+            None if c == '[' => quote = Some(']'),
+            None => out.push(c),
+        }
+    }
+    out
+}
+
 /// Whether column `i` of a `CREATE TABLE` statement declares a collation other than BINARY,
 /// which orders its indexes otherwise than [`compare_values`] does.
 pub(crate) fn column_has_collation(sql: &str, i: usize) -> bool {
@@ -2107,6 +2159,23 @@ mod tests {
             column_defaults("CREATE TABLE t (a BOOLEAN DEFAULT TRUE, b BOOLEAN DEFAULT false, c BOOLEAN NOT NULL DEFAULT True)"),
             vec![Some(Value::Int(1)), Some(Value::Int(0)), Some(Value::Int(1))]
         );
+    }
+
+    /// No index is taken from a table whose statement has comments, which the statement parser
+    /// does not skip: SQLite numbers `UNIQUE/* note */ (note)`'s automatic index first, which the
+    /// parser does not see as a constraint.
+    #[test]
+    fn indexes_are_not_guessed_past_comments() {
+        let schema: Vec<SchemaEntry> = [("sqlite_autoindex_t_1", 3), ("sqlite_autoindex_t_2", 4)]
+            .map(|(n, root)| ("index".into(), n.into(), "t".into(), root, String::new()))
+            .into();
+        let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB, note TEXT, UNIQUE/* note */ (note), UNIQUE (zoom_level, tile_column, tile_row))";
+        assert_eq!(find_index(&schema, "t", sql, &[1, 2, 3]), None);
+        assert_eq!(find_index(&schema, "t", &sql.replace("/* note */", " -- note\n"), &[1, 2, 3]), None);
+        assert_eq!(find_index(&schema, "t", &sql.replace("/* note */", " "), &[1, 2, 3]), Some(4));
+        // In a quoted name, `--` is no comment.
+        let quoted = sql.replace("note TEXT", "\"a--b\" TEXT").replace("/* note */ (note)", " (\"a--b\")");
+        assert_eq!(find_index(&schema, "t", &quoted, &[1, 2, 3]), Some(4));
     }
 
     /// Index keys are compared as SQLite orders them: an integer past 2^53 and a real exactly,

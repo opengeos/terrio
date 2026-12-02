@@ -324,7 +324,7 @@ pub(crate) fn open_subdataset(path: &str) -> Option<Result<RasterDataset>> {
     #[cfg(feature = "sqlite")]
     if let Some((file, table)) = gpkg::parse_subdataset(path) {
         return Some(crate::vfs::resolve(&file).and_then(|local| {
-            let mut ds = gpkg::read_bytes(std::fs::read(local.as_str())?, Some(&table))?;
+            let mut ds = gpkg::read_bytes(std::fs::read(local.as_str())?, Some(&table), Some(local.as_str()))?;
             nodata::apply_pam(local.as_str(), &mut ds);
             Ok(ds)
         }));

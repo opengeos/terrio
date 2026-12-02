@@ -4244,6 +4244,26 @@ The GDAL/OGR Python bindings (`osgeo`) are required; Terrio Python bindings and
 downloaded data are not. The positional data-directory argument is required by the
 conformance runner, but this suite generates its fixtures in a temporary directory.
 
+### GeoPackage tile pyramids
+
+The `gpkg-tiles` conformance suite has GDAL 3.13.3 write GeoPackage tile pyramids from a 700 x 600
+crop of the real `landsat7.tif` in a temporary directory: PNG, JPEG and WebP tiles on the
+raster's own grid (`TILING_SCHEME=CUSTOM`, partial right and bottom tiles, two overview levels),
+WebP tiles on the `GoogleMapsCompatible` grid (an offset into the tile matrix, partial tiles with
+alpha), lossless WebP tiles (GDAL's WEBP driver with `LOSSLESS=TRUE` in place of the PNG tiles, as
+the GeoPackage driver writes lossy WebP only) and an RGBA pyramid with missing tiles. Size,
+bands, geotransform, overview sizes, nodata and every sample of the whole raster, a window across
+partial tiles, each overview and a nearest read decimated by 8 are identical to GDAL's. Lossy
+JPEG and WebP tiles are decoded by each reader's own decoder; they are identical on these
+fixtures, which is not a claim that the decoders agree on every stream. Native tests count the
+tiles a window decodes and check that a table without an index on its tile keys finds the same
+tiles:
+
+```sh
+cargo test -p terrio --lib drivers::gpkg::tests
+python scripts/conformance.py ../terrio-data --only gpkg-tiles --strict
+```
+
 ### GeoPackage feature pages
 
 The `gpkg-paging` conformance suite compares the real `countries.gpkg` with GDAL
