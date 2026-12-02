@@ -898,7 +898,8 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
         covers.then(|| (s[0] - d[0] * rx, s[1] - d[1] * ry, ow as f64 * rx, oh as f64 * ry))
     });
     let source_type = src.data_type();
-    let palette_read = matches!(resampling, Resampling::Average | Resampling::Rms) && src.level_has_color_table(level);
+    let palette_read =
+        matches!(resampling, Resampling::Average | Resampling::Rms) && bands.iter().any(|&b| src.level_band_has_color_table(b, level));
     let lazy = (src.is_lazy() || !overviews.is_empty() || palette_read)
         && request.is_some()
         && o.scale.is_none()

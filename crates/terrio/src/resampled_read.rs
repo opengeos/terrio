@@ -35,6 +35,7 @@ use crate::ops::translate::round_if_close;
 use crate::pixel::Pixel;
 use crate::{Error, LazyRaster, RasterDataset, Result, Window, WindowOptions};
 use std::ops::Range;
+use std::sync::Arc;
 use wbraster::DataType;
 use wbraster::raster::RasterData;
 
@@ -759,21 +760,21 @@ impl LazyRaster {
                 return self.plan_from(read, kinds, request, &levels);
             }
             let request = self.auto_request(read, base, chosen);
-            return vec![Part { bands: all, request, how: self.band_how(read, request) }];
+            return self.band_parts(read, all, request);
         }
         if together {
             return self.at_level(read, kinds, all, base, true);
         }
         let chosen = self.overview_of(read, base, levels);
         let request = self.auto_request(read, base, chosen);
-        vec![Part { bands: all, request, how: self.band_how(read, request) }]
+        vec![Part { bands: all, request, how: self.band_how(read, request, &read.bands) }]
     }
 
     /// The parts of a read of some bands from a level, through `GDALDataset::IRasterIO` there
     /// when bands may be resampled `together`: the first bands sharing a mask together, the
     /// others band by band.
     fn at_level(&mut self, read: &Read, kinds: &[MaskKind], bands: Range<usize>, request: Request, together: bool) -> Vec<Part> {
-        let how = self.band_how(read, request);
+        let how = self.band_how(read, request, &read.bands[bands.clone()]);
         if !together || read.buf == (request.window.2, request.window.3) {
             return vec![Part { bands, request, how }];
         }
@@ -783,17 +784,34 @@ impl LazyRaster {
             parts.push(Part { bands: bands.start..bands.start + shared, request, how: How::Kernel { dataset: true } });
         }
         if bands.start + shared < bands.end {
-            parts.push(Part { bands: bands.start + shared..bands.end, request, how });
+            parts.extend(self.band_parts(read, bands.start + shared..bands.end, request));
         }
         parts
     }
 
-    /// How `GDALRasterBand::IRasterIO` reads a band from a level: a copy, by nearest neighbour
+    /// The parts of a read of `bands` from a level read band by band, as
+    /// `GDALRasterBand::IRasterIO` reads each: consecutive bands read the same way (by nearest
+    /// neighbour for a paletted band with an interpolating kernel, else resampled) share a part.
+    fn band_parts(&self, read: &Read, bands: Range<usize>, request: Request) -> Vec<Part> {
+        let mut parts: Vec<Part> = Vec::new();
+        for i in bands {
+            let how = self.band_how(read, request, &read.bands[i..=i]);
+            match parts.last_mut() {
+                Some(part) if part.how == how => part.bands.end = i + 1,
+                _ => parts.push(Part { bands: i..i + 1, request, how }),
+            }
+        }
+        parts
+    }
+
+    /// How `GDALRasterBand::IRasterIO` reads `bands` from a level: a copy, by nearest neighbour
     /// (for nearest neighbour, and a paletted band with an interpolating kernel), or resampled.
-    fn band_how(&self, read: &Read, request: Request) -> How {
+    fn band_how(&self, read: &Read, request: Request, bands: &[usize]) -> How {
         if request.is_copy(read.buf) {
             How::Copy
-        } else if read.resampling == Resampling::Nearest || (interpolates(read.resampling) && self.level_has_color_table(request.level)) {
+        } else if read.resampling == Resampling::Nearest
+            || (interpolates(read.resampling) && bands.iter().any(|&b| self.level_band_has_color_table(b, request.level)))
+        {
             How::Nearest
         } else {
             How::Kernel { dataset: false }
@@ -804,13 +822,12 @@ impl LazyRaster {
     /// one type, without a color table, sharing a mask band (the dataset's mask, an alpha band)
     /// or all valid, a nodata mask ending them.
     fn shared_bands(&mut self, read: &Read, kinds: &[MaskKind], level: Option<usize>) -> usize {
-        let paletted = self.level_has_color_table(level);
         let mut first: Option<(LevelMask, DataType)> = None;
         let mut count = 0;
         for (k, &b) in read.bands.iter().enumerate() {
             let mask = self.level_mask(self.kind_at(kinds[k], b, level), b, level);
             let data_type = self.band_data_type(b);
-            if (paletted && b == 1) || mask == LevelMask::Nodata {
+            if self.level_band_has_color_table(b, level) || mask == LevelMask::Nodata {
                 break;
             }
             match first {
@@ -925,14 +942,14 @@ impl LazyRaster {
                 sample_by_blocks(&cols, &rows, block, &mut |w| Ok(self.read_window(w, &options)?.raster.data))
             }
             How::Kernel { dataset } => {
-                let colors = if matches!(read.resampling, Resampling::Average | Resampling::Rms)
-                    && bands.contains(&1)
-                    && self.level_has_color_table(request.level)
-                {
-                    Some(self.level_color_table(request.level)?)
-                } else {
-                    None
-                };
+                // Each paletted band averages its colors, as GDAL 3.13.3 does band by band.
+                let mut palettes: Vec<Arc<[[u8; 4]]>> = Vec::new();
+                if matches!(read.resampling, Resampling::Average | Resampling::Rms) {
+                    for &band in &bands {
+                        let paletted = self.level_band_has_color_table(band, request.level);
+                        palettes.push(if paletted { self.level_band_color_table(band, request.level)? } else { Arc::from([]) });
+                    }
+                }
                 let mut resampled = self.resampled_read(read, request, dataset);
                 // Overview levels keep their own sample width (from their `.ovr`), not the base's NBITS.
                 let maxima: Option<Vec<Option<f64>>> = if request.level.is_none() {
@@ -950,16 +967,14 @@ impl LazyRaster {
                     resampled.max = maxima.last().copied().flatten();
                 }
                 let nodata = self.level_band_nodata(&bands, request.level);
-                if colors.is_some()
-                    && bands.iter().zip(&nodata).any(|(&band, &value)| {
-                        band == 1
-                            && value.is_some_and(|value| match self.band_data_type(band) {
-                                DataType::U8 => !(0.0..=f64::from(u8::MAX)).contains(&value.trunc()),
-                                DataType::U16 => !(0.0..=f64::from(u16::MAX)).contains(&value.trunc()),
-                                _ => false,
-                            })
-                    })
-                {
+                if bands.iter().zip(&nodata).zip(&palettes).any(|((&band, &value), palette)| {
+                    !palette.is_empty()
+                        && value.is_some_and(|value| match self.band_data_type(band) {
+                            DataType::U8 => !(0.0..=f64::from(u8::MAX)).contains(&value.trunc()),
+                            DataType::U16 => !(0.0..=f64::from(u16::MAX)).contains(&value.trunc()),
+                            _ => false,
+                        })
+                }) {
                     return Err(Error::Unsupported("palette Average/RMS requires nodata representable in the source data type".into()));
                 }
                 let kinds: Vec<MaskKind> =
@@ -968,8 +983,7 @@ impl LazyRaster {
                 let working_type = read.working_type;
                 let source_bytes = self.band_data_type(bands[0]).size_bytes();
                 let sample_bytes = working_type.map_or(source_bytes, |dtype| source_bytes + dtype.size_bytes());
-                let palette = colors.as_deref().map(|table| (bands.as_slice(), table));
-                resample(&resampled, &nodata, maxima.as_deref(), palette, sample_bytes, &mut |w| {
+                resample(&resampled, &nodata, maxima.as_deref(), &palettes, sample_bytes, &mut |w| {
                     let mut data = self.read_window_for_resampling(w, &options)?;
                     let masks = self.weights(w, request.level, &bands, kinds, &nodata, &data)?;
                     if let Some(dtype) = working_type.filter(|&dtype| dtype != data.data_type()) {
@@ -1220,7 +1234,7 @@ impl LazyRaster {
             self.prefetch_mask_band_window(Window::new(x, y, w, h), request.level)?;
             let max = self.mask_band_bits().and_then(|bits| nbits_max(u32::from(bits), DataType::U8));
             let resampled = resampled_read(read, request, false, block.0, max);
-            resample(&resampled, &[None], None, None, 1, &mut |w| {
+            resample(&resampled, &[None], None, &[], 1, &mut |w| {
                 Ok((RasterData::U8(self.read_mask_band(w, request.level, sampling)?), vec![None]))
             })?
         };
@@ -1269,7 +1283,7 @@ impl LazyRaster {
             self.prefetch_window(Window::new(x, y, w, h), &options)?;
             let block_width = self.level_block_size(request.level).map_or(request.size.0, |b| b.0);
             let resampled = resampled_read(read, request, false, block_width, None);
-            resample(&resampled, &[None], None, None, 1, &mut |w| Ok((rescaled(self, w)?, vec![None])))?
+            resample(&resampled, &[None], None, &[], 1, &mut |w| Ok((rescaled(self, w)?, vec![None])))?
         };
         Ok(alpha_mask(&data))
     }
@@ -1597,12 +1611,13 @@ type Weighted = (RasterData, Vec<Option<Vec<u8>>>);
 
 /// Resamples with `resampled`, reading the source through `read` a strip of rows of blocks at a
 /// time: `(bands, rows, cols)`. Bands read band by band take their own nodata value from
-/// `nodata`; materialized sources also supply each band's declared sample maximum.
+/// `nodata` and their palette from `palettes` (empty when not paletted); materialized sources
+/// also supply each band's declared sample maximum.
 fn resample(
     resampled: &ResampledRead,
     nodata: &[Option<f64>],
     maxima: Option<&[Option<f64>]>,
-    palette: Option<(&[usize], &[[u8; 4]])>,
+    palettes: &[Arc<[[u8; 4]]>],
     sample_bytes: usize,
     read: &mut dyn FnMut(Window) -> Result<Weighted>,
 ) -> Result<RasterData> {
@@ -1638,7 +1653,7 @@ fn resample(
                     if let Some(maxima) = maxima {
                         request.max = maxima[b];
                     }
-                    let palette = palette.filter(|(ids, _)| ids[b] == 1).map_or(&[][..], |(_, colors)| colors);
+                    let palette = palettes.get(b).map_or(&[][..], |colors| &colors[..]);
                     let band = BandResampling { nodata: nodata[b], palette };
                     request.read_rows(&band_of(&src, b, n), region, 1, &masks[b..b + 1], band, rows.clone())
                 })

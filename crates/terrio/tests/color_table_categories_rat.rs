@@ -997,3 +997,50 @@ fn average_resampling_uses_extracted_band2_color_table() {
     let RasterData::U8(out_pixels) = &resampled.raster.data else { panic!("expected U8") };
     assert_eq!(out_pixels.as_slice(), &[3, 3, 3, 3]);
 }
+
+/// A paletted band after the first (an Imagine layer's) is resampled as GDAL resamples it band by
+/// band: Average and RMS average its colors and an interpolating kernel falls back to nearest
+/// neighbour, while the unpaletted band beside it is resampled numerically. Values from GDAL
+/// 3.12.1 `ReadAsArray(buf_xsize, buf_ysize, resample_alg)` on the same pixels in an `.img`.
+#[test]
+fn paletted_later_band_resamples_by_its_own_palette() {
+    let cfg = RasterConfig {
+        cols: 4,
+        rows: 4,
+        bands: 2,
+        x_min: 140.0,
+        y_min: -30.04,
+        cell_size: 0.01,
+        cell_size_y: Some(0.01),
+        data_type: DataType::U8,
+        ..Default::default()
+    };
+    // Band 1 is a gradient without a palette; band 2 alternates red (0) and blue (2), whose
+    // palette-aware average is purple (3) rather than the numeric mean 1 (green).
+    let mut pixels: Vec<u8> = (0..16).map(|i| i * 10).collect();
+    pixels.extend((0..16).map(|i| if i % 2 == 0 { 0 } else { 2 }));
+    let raster = terrio::Raster::from_data_native(cfg, RasterData::U8(pixels)).unwrap();
+    let mut ds = RasterDataset::new(raster, false);
+    ds.band_metadata = vec![
+        BandMetadata::default(),
+        BandMetadata {
+            color_interp: Some("Palette".into()),
+            color_table: vec![[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [128, 0, 128, 255]],
+            ..Default::default()
+        },
+    ];
+    let mut lazy = LazyRaster::from(ds);
+    let read = |lazy: &mut LazyRaster, bands: Vec<usize>, size: usize, resampling: terrio::ops::Resampling| {
+        let out =
+            lazy.read_resampled(&terrio::ResampledReadOptions { bands, size: (size, size), resampling, ..Default::default() }).unwrap();
+        let RasterData::U8(values) = out.raster.data else { panic!("expected U8") };
+        values
+    };
+    use terrio::ops::Resampling::{Average, Bilinear, Cubic, Rms};
+    assert_eq!(read(&mut lazy, vec![2], 2, Average), [3, 3, 3, 3]);
+    assert_eq!(read(&mut lazy, vec![1, 2], 2, Average), [25, 45, 105, 125, 3, 3, 3, 3]);
+    assert_eq!(read(&mut lazy, vec![1, 2], 2, Rms), [32, 49, 107, 127, 3, 3, 3, 3]);
+    assert_eq!(read(&mut lazy, vec![2], 3, Bilinear), [0, 0, 2, 0, 0, 2, 0, 0, 2]);
+    assert_eq!(read(&mut lazy, vec![1, 2], 3, Bilinear), [15, 27, 39, 63, 75, 87, 111, 123, 135, 0, 0, 2, 0, 0, 2, 0, 0, 2]);
+    assert_eq!(read(&mut lazy, vec![1, 2], 3, Cubic), [9, 23, 36, 62, 75, 88, 114, 127, 141, 0, 0, 2, 0, 0, 2, 0, 0, 2]);
+}

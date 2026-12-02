@@ -2436,6 +2436,25 @@ impl LazyRaster {
         }
     }
 
+    /// Whether one-based `band` of the selected level has a palette, as GDAL's
+    /// `GDALRasterBand::IRasterIO` checks each band's `GetColorTable`. Band 1 follows the level's
+    /// own table; a palette on a later band (an Imagine layer's) is known at full resolution only.
+    pub(crate) fn level_band_has_color_table(&self, band: usize, level: Option<usize>) -> bool {
+        if band == 1 { self.level_has_color_table(level) } else { level.is_none() && !self.band_color_table(band).is_empty() }
+    }
+
+    /// Color entries of one-based `band` at the selected level (see
+    /// [`LazyRaster::level_band_has_color_table`]).
+    pub(crate) fn level_band_color_table(&mut self, band: usize, level: Option<usize>) -> Result<Arc<[[u8; 4]]>> {
+        if band == 1 {
+            self.level_color_table(level)
+        } else if level.is_none() {
+            Ok(Arc::from(self.band_color_table(band)))
+        } else {
+            Ok(Arc::from([]))
+        }
+    }
+
     /// Color entries for the selected level. Overview TIFF tables are loaded on demand.
     pub(crate) fn level_color_table(&mut self, level: Option<usize>) -> Result<Arc<[[u8; 4]]>> {
         let _scope = self.enter_asset_read()?;
