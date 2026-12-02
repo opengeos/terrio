@@ -403,18 +403,20 @@ pub(crate) fn write(
     let compression = options.compression.as_deref();
     let co = |key: &str| options.creation_options.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
     let georeferenced = common::georeferenced(&options.creation_options);
-    let pam_color_table = if r.bands == 1 { options.color_table.as_slice() } else { &[] };
+    let pam_color_table = if r.bands == 1 && common::pam_supports_color_table(driver, 1) { options.color_table.as_slice() } else { &[] };
+    let png_color_table = if r.bands == 1 { options.color_table.as_slice() } else { &[] };
     Some(match driver {
         RasterDriver::ENVI => envi::write(r, nodata, p),
         RasterDriver::EHdr => ehdr::write(r, nodata, p),
-        RasterDriver::AAIGrid => aaigrid::write(r, nodata, p),
+        RasterDriver::AAIGrid => aaigrid::write(r, nodata, p)
+            .and_then(|()| common::write_pam_with_bands(p, None, None, r.bands, &r.metadata, &options.band_metadata, pam_color_table)),
         RasterDriver::ERS => ers::write(r, nodata, p, &options.band_metadata, pam_color_table),
         RasterDriver::GSBG => gsbg::write(r, nodata, p, &options.band_metadata, pam_color_table),
         RasterDriver::SRTMHGT => hgt::write(r, nodata, p),
         RasterDriver::SAGA => saga::write(r, nodata, p),
         RasterDriver::XYZ => xyz::write(r, p, &options.band_metadata, pam_color_table),
         RasterDriver::RST => rst::write(r, nodata, p, &options.band_metadata, pam_color_table),
-        RasterDriver::PNG => png::write(r, nodata, p, co("ZLEVEL"), georeferenced, &options.band_metadata, pam_color_table),
+        RasterDriver::PNG => png::write(r, nodata, p, co("ZLEVEL"), georeferenced, &options.band_metadata, png_color_table),
         RasterDriver::JPEG => png::write_jpeg(r, p, co("QUALITY"), georeferenced, &options.band_metadata),
         RasterDriver::WEBP => webp::write(r, nodata, p, &options.creation_options, &options.band_metadata),
         #[cfg(feature = "grib")]

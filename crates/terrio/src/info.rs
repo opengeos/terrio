@@ -330,7 +330,7 @@ fn raster_info_at(ds: &RasterDataset, options: &InfoOptions, path: Option<&str>,
                 offset,
                 scale,
                 unit: md.and_then(|m| m.unit.clone()).filter(|u| !u.is_empty()),
-                color_table: if b == 0 { color_table_info(&ds.color_table, nodata, ds.driver) } else { None },
+                color_table: color_table_info(ds.band_color_table(b + 1), nodata, ds.driver),
                 categories: md.map(|m| m.categories.clone()).unwrap_or_default(),
                 rat: md.and_then(|m| m.rat.clone()).filter(|rat| !rat.is_empty()),
             }
@@ -465,7 +465,7 @@ fn lazy_raster_info_at(r: &mut LazyRaster, options: &InfoOptions, path: Option<&
                 offset,
                 scale,
                 unit: md.and_then(|m| m.unit.clone()).filter(|u| !u.is_empty()),
-                color_table: if b == 0 { color_table_info(r.color_table(), nodata, r.driver()) } else { None },
+                color_table: color_table_info(r.band_color_table(b + 1), nodata, r.driver()),
                 categories: md.map(|m| m.categories.clone()).unwrap_or_default(),
                 rat: md.and_then(|m| m.rat.clone()).filter(|rat| !rat.is_empty()),
             }

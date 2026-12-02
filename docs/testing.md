@@ -69,6 +69,27 @@ geometry. SQLite and GDAL also validate the copy. JSON subtype selection uses
 the schema extension's `application/json` declaration, including for all-null
 columns. Unmarked text with identical content remains an ordinary string.
 
+## Declared FlatGeobuf output
+
+`cargo test -p terrio --lib stream::flatgeobuf` checks the stored header, types,
+coordinate vectors, order, index policy and spatial filtering. It also exercises
+value and size refusals, preservation of an existing destination, and temporary
+file cleanup. The `flatgeobuf-output` conformance suite opens a Terrio-written
+empty and populated Polygon ZM layer in GDAL. It checks exact Int16, Float32 and
+Boolean subtypes, values, coordinate bits and unindexed order. GDAL 3.10.3
+exposes the native FlatGeobuf JSON column as an ordinary String. The GDAL
+comparison checks the JSON text and accepts String with or without the JSON
+subtype. The Rust header check requires the native FlatGeobuf JSON column type.
+The suite compares every feature
+of two Terrio-written copies of `UScounties.fgb` with the source in GDAL, including
+a spatial filter on the indexed copy.
+
+```sh
+cargo build --release
+cargo build --release -p terrio --example flatgeobuf_output
+python scripts/conformance.py ../terrio-data --only flatgeobuf-output --strict
+```
+
 ## Grid confinement and diagnostics
 
 `python -m pytest python/tests/test_grid_policy.py` checks the Python confinement
@@ -520,6 +541,21 @@ filter, compare a rotated storage layout, and retain finite-clipping controls
 for regional sources. A full-world filter on constant rows gives the global
 mean. These replace finite-edge expectations that conflict with periodic
 source extension, across both kernel versions and exact/approximate transforms.
+
+## Declared vector feature cursors
+
+`cargo test -p terrio --lib vector::cursor::tests` checks empty declarations, exact
+ring coordinates, both FlatGeobuf index modes, signed GeoPackage IDs, locators,
+and refusal of oversized or unsupported records. `cargo test -p terrio --test
+vector_cursor_limits` tests a FlatGeobuf record with repeated references to one
+coordinate array. On Linux, an isolated subprocess verifies refusal before the
+decoded array would exceed its address-space limit. The `vector-cursor` conformance
+suite compares the Rust cursor's declared field names and types, CRS authority
+code, native GeoPackage IDs, field values, and geometry WKB against GDAL/OGR. It
+uses `UScounties.fgb`, `countries.gpkg`, and an unindexed FlatGeobuf written by
+GDAL from `countries.geojson` in a temporary directory. Run
+`python scripts/conformance.py DATA --only vector-cursor --strict` with the GDAL
+Python bindings installed. The real-data check only runs on explicit request.
 
 ## Vector source ranges
 

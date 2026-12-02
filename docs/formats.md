@@ -1430,19 +1430,50 @@ geometry-column options to distinguish it from coordinate-like attributes.
   dimensions or out-of-bounds/decreasing part ends. In builds with the optional GDAL backend,
   eager opens can retry a native refusal through GDAL and retain GDAL's admission behavior.
   Range-backed and streaming FlatGeobuf reads use the native checks in either build.
+- **Feature cursors** in Rust (`terrio::vector::cursor`) read a named layer of a local
+  FlatGeobuf or GeoPackage. They expose stored field and geometry declarations, even for
+  empty layers. They can scan attributes without building geometries and reread a selected
+  feature through an opaque token issued by the same cursor. Geometry reads keep ring closing
+  coordinates and Z/M. The scan ordinal follows FlatGeobuf file order or signed SQLite rowid
+  order. A GeoPackage declares a native feature ID only when it has an `INTEGER PRIMARY KEY`
+  rowid alias. FlatGeobuf has no separate native ID. Keep the file unchanged while using a
+  cursor. GeoPackage cursors require a checkpointed database and a rowid table with stored
+  columns. Record and metadata limits are checked on encoded sizes, and the batch limit also
+  charges decoded feature and value capacities. Each feature is also checked against that
+  byte limit before allocating its decoded coordinates, parts, and attributes. The cursor
+  refuses values it cannot preserve, such as oversized unsigned integers, unsupported geometry
+  encodings, and WKB collections with mixed dimensional declarations. A GeoPackage REAL
+  attribute that stores NaN is refused, because SQLite and GDAL read it as NULL; SQLite itself
+  never stores one, so only other writers produce it. A FlatGeobuf Float64 NaN is kept as stored,
+  while a Float32 NaN is refused because widening it would not preserve its payload. A GeoPackage
+  `GEOMETRYCOLLECTION` column also admits its multipart subtypes. Scans with `GeometryRead::Omit`
+  still read each record but do not decode its geometry, so a geometry that a decoding read
+  refuses is reported only when that feature's geometry is decoded.
 - **Streaming**: GeoPackage, FlatGeobuf, GeoParquet, Shapefile, GeoJSON, GeoJSONSeq and CSV
   layers are read a chunk of features at a time (GeoPackages a leaf page of the table at a time,
   through the R-tree with `--spat`; GeoParquet a record batch at a time), and FlatGeobuf,
-  GeoParquet, Shapefile, GeoJSON, GeoJSONSeq and CSV are written that way, so `terrio convert`
-  between them works in bounded memory, whatever the size of the layer (see
-  [convert](cli.md#convert)). GeoJSON and CSV inputs are read twice, the first time to infer the
+  GeoParquet, Shapefile, GeoJSON, GeoJSONSeq and CSV are written that way (see
+  [convert](cli.md#convert)). Spatial index creation for FlatGeobuf also keeps per-feature
+  bookkeeping in memory. GeoJSON and CSV inputs are read twice, the first time to infer the
   fields, as GDAL does; CSV, Shapefile and GeoParquet outputs need the field widths, integer
   ranges and geometry types of all the features before the first is written, so the input is read
   twice for them too (GeoParquet only with integer, date or date-time fields). FlatGeobuf outputs
   read the input once: their features are spooled to a temporary file next to the output, with
   the types of the features seen so far (re-encoded if a later feature widens them), then written
   in the order of the spatial index. A streamed file is identical to the one written from the
-  whole layer.
+  whole layer. With Rust's `FeatureWriter::create_flatgeobuf`, a declared output schema fixes the
+  header before the first row, including empty layers. Choose `FlatGeobufIndex::Required` for a
+  spatial index or `Disabled` for input order and no per-feature index bookkeeping. The inferred
+  default and explicit `Auto` write an index when every feature has an XY bounding box and the
+  layer contains at least one feature. Indexed output is in Hilbert order. Index construction
+  uses memory proportional to the number of features. The inferred writer (used by
+  `terrio convert`) does not bound it. The declared writer (`create_flatgeobuf`) charges it to
+  `max_index_bytes`: about 140 to 190 bytes per feature, so the default 512 MiB indexes roughly
+  2.8 to 3.8 million features. Past that limit, a declared `Auto` writes the layer unindexed in
+  input order and `Required` fails; raise `max_index_bytes` to index larger layers. The declared
+  writer's other limits cover feature count, each feature's conservative encoded size and the
+  combined size of the spool and staged output. The destination is replaced when the staged file
+  is complete. See the Rust API documentation for declarations and admission limits.
 - **GeoJSON feature ids** are read as GDAL reads them: integer `id` members become the feature
   ids, and string or mixed ones an `id` field. When writing GeoJSON or GeoJSONSeq, the `ID_FIELD`
   creation option (`GeoJsonOptions::id_field`) writes a field as each feature's `id` member

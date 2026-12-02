@@ -96,7 +96,9 @@ pub(crate) fn apply(pam: common::Pam, ds: &mut RasterDataset) {
         ds.gcps = gcps;
     }
     let bands = ds.raster.bands;
-    let color_tables: Vec<(usize, Vec<[u8; 4]>)> = pam.band_color_table.into_iter().filter(|(b, _)| (1..=bands).contains(b)).collect();
+    let driver = ds.driver;
+    let color_tables: Vec<(usize, Vec<[u8; 4]>)> =
+        pam.band_color_table.into_iter().filter(|(b, _)| (1..=bands).contains(b) && common::pam_supports_color_table(driver, *b)).collect();
     let colors: Vec<(usize, String)> = pam.band_color_interp.into_iter().filter(|(b, _)| (1..=bands).contains(b)).collect();
     let categories: Vec<(usize, Vec<String>)> = pam.band_categories.into_iter().filter(|(b, _)| (1..=bands).contains(b)).collect();
     let rats: Vec<(usize, crate::RasterAttributeTable)> = pam.band_rat.into_iter().filter(|(b, _)| (1..=bands).contains(b)).collect();
@@ -106,8 +108,11 @@ pub(crate) fn apply(pam: common::Pam, ds: &mut RasterDataset) {
     for (band, table) in color_tables {
         if band == 1 {
             ds.color_table = table;
-            ds.band_metadata[0].color_interp = Some("Palette".into());
+            ds.band_metadata[0].color_table.clear();
+        } else {
+            ds.band_metadata[band - 1].color_table = table;
         }
+        ds.band_metadata[band - 1].color_interp = Some("Palette".into());
     }
     for (band, color) in colors {
         ds.band_metadata[band - 1].color_interp = Some(color);

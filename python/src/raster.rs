@@ -442,14 +442,15 @@ impl PyRaster {
     /// The description and metadata of each band, for formats that report them per band:
     /// one dictionary per band with its `description`, `color_interp` (GDAL's name, or `None`),
     /// `items` (GDAL's default domain), and optionally `scale`, `offset` and `unit` (when the
-    /// band declares them, in the file or its `.aux.xml` sidecar), `color_association`,
-    /// `categories`, and `rat` (in `gdalinfo -json` structure), or an empty list.
+    /// band declares them, in the file or its `.aux.xml` sidecar, as GeoTIFF and VRT bands can),
+    /// `color_association`, `categories`, and `rat` (in `gdalinfo -json` structure), or an empty list.
     #[getter]
     fn band_metadata<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         self.inner
             .band_metadata()
             .iter()
-            .map(|m| {
+            .enumerate()
+            .map(|(i, m)| {
                 let d = PyDict::new(py);
                 d.set_item("description", &m.description)?;
                 d.set_item("color_interp", &m.color_interp)?;
@@ -473,12 +474,25 @@ impl PyRaster {
                 if !m.categories.is_empty() {
                     d.set_item("categories", &m.categories)?;
                 }
+                let ct = self.inner.band_color_table(i + 1);
+                if !ct.is_empty() {
+                    let entries: Vec<(u8, u8, u8, u8)> = ct.iter().map(|c| (c[0], c[1], c[2], c[3])).collect();
+                    d.set_item("color_table", entries)?;
+                }
                 if let Some(rat) = m.rat.as_ref().filter(|r| !r.is_empty()) {
                     d.set_item("rat", rat_to_py(py, rat)?)?;
                 }
                 Ok(d)
             })
             .collect()
+    }
+
+    /// The color table of a one-based band: `(r, g, b, a)` entries from index 0 (GDAL's
+    /// `GetColorTable`), or `None` when the band has none.
+    #[pyo3(signature = (band=1))]
+    fn band_color_table(&self, band: usize) -> Option<Vec<(u8, u8, u8, u8)>> {
+        let table = self.inner.band_color_table(band);
+        (!table.is_empty()).then(|| table.iter().map(|c| (c[0], c[1], c[2], c[3])).collect())
     }
 
     /// Category names of a one-based band, indexed from 0 (GDAL's `GetCategoryNames`), or an
@@ -1221,7 +1235,7 @@ impl PyRaster {
         }
         options_.creation_options = validated_creation_options(options)?;
         options_.band_metadata = band_metadata.unwrap_or_default().iter().map(parse_band_metadata).collect::<PyResult<_>>()?;
-        options_.color_table = colormap.unwrap_or_default();
+        options_.color_table = promote_band1_color_table(&mut options_.band_metadata, colormap.unwrap_or_default())?;
         let overviews = overviews.unwrap_or_default();
         let factors: Vec<Option<usize>> = overviews.iter().map(|o| o.extract::<usize>().ok()).collect();
         if factors.iter().all(Option::is_some) {
@@ -1481,19 +1495,55 @@ fn parse_rat_dict(d: &Bound<'_, PyDict>) -> PyResult<terrio::RasterAttributeTabl
     Ok(terrio::RasterAttributeTable { table_type, linear_binning, columns, rows })
 }
 
+/// Promotes a band-1 `color_table` supplied via `band_metadata[0]` into the canonical
+/// `RasterWriteOptions::color_table`, rejecting conflicting definitions when `colormap` is also
+/// provided.
+pub(crate) fn promote_band1_color_table(
+    band_metadata: &mut [terrio::BandMetadata],
+    mut color_table: Vec<[u8; 4]>,
+) -> PyResult<Vec<[u8; 4]>> {
+    if let Some(first) = band_metadata.first_mut()
+        && !first.color_table.is_empty()
+    {
+        let meta_ct = std::mem::take(&mut first.color_table);
+        if color_table.is_empty() {
+            color_table = meta_ct;
+        } else if color_table != meta_ct {
+            return Err(invalid("conflicting color_table in colormap and band_metadata[0]"));
+        }
+    }
+    Ok(color_table)
+}
+
 /// A band's metadata from a dictionary with the keys `description`, `scale`, `offset`, `unit`,
-/// `color_interp`, `color_association`, `items`, `categories`, and `rat`.
+/// `color_interp`, `color_association`, `items`, `color_table`, `categories`, and `rat`.
 pub(crate) fn parse_band_metadata(d: &Bound<'_, PyDict>) -> PyResult<terrio::BandMetadata> {
     let get = |key: &str| -> PyResult<Option<Bound<'_, PyAny>>> { Ok(d.get_item(key)?.filter(|v| !v.is_none())) };
     for key in d.keys() {
         let key: String = key.extract()?;
         if !matches!(
             key.as_str(),
-            "description" | "scale" | "offset" | "unit" | "color_interp" | "color_association" | "items" | "categories" | "rat"
+            "description"
+                | "scale"
+                | "offset"
+                | "unit"
+                | "color_interp"
+                | "color_association"
+                | "items"
+                | "color_table"
+                | "categories"
+                | "rat"
         ) {
             return Err(invalid(format!("unknown band metadata key '{key}'")));
         }
     }
+    let color_table = get("color_table")?
+        .map(|v| -> PyResult<Vec<[u8; 4]>> {
+            let entries: Vec<(u8, u8, u8, u8)> = v.extract()?;
+            Ok(entries.into_iter().map(|(r, g, b, a)| [r, g, b, a]).collect())
+        })
+        .transpose()?
+        .unwrap_or_default();
     Ok(terrio::BandMetadata {
         description: get("description")?.map(|v| v.extract()).transpose()?,
         scale: get("scale")?.map(|v| v.extract()).transpose()?,
@@ -1502,6 +1552,7 @@ pub(crate) fn parse_band_metadata(d: &Bound<'_, PyDict>) -> PyResult<terrio::Ban
         color_interp: get("color_interp")?.map(|v| v.extract()).transpose()?,
         color_association: get("color_association")?.map(|v| v.extract()).transpose()?,
         items: get("items")?.map(|v| string_pairs(&v)).transpose()?.unwrap_or_default(),
+        color_table,
         categories: get("categories")?.map(|v| v.extract()).transpose()?.unwrap_or_default(),
         rat: get("rat")?.map(|v| parse_rat_dict(v.cast::<PyDict>()?)).transpose()?,
     })
@@ -1603,7 +1654,7 @@ impl PyGeoTiffWriter {
         let mut o = write_options(Some("GTiff"), compress, tile_size, bigtiff)?;
         o.creation_options = validated_creation_options(options)?;
         o.band_metadata = band_metadata.unwrap_or_default().iter().map(parse_band_metadata).collect::<PyResult<_>>()?;
-        o.color_table = colormap.unwrap_or_default();
+        o.color_table = promote_band1_color_table(&mut o.band_metadata, colormap.unwrap_or_default())?;
         o.gcps = parse_gcps(gcps);
         o.rpc = rpc.unwrap_or_default();
         if mask {
