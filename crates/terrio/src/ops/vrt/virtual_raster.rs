@@ -884,15 +884,16 @@ impl Reader {
         }
         let path = resolve_reference(&self.base, &first.filename, first.relative_to_vrt);
         let opened;
+        let open_first = || {
+            // Whether the budget itself refuses it, rather than another bound.
+            if let Some(budget) = &self.eager_budget {
+                budget.take_refused();
+            }
+            self.open_source(&path)
+        };
         let source = match self.sources.get(&first.filename).or_else(|| self.cached.get(&path)) {
             Some(source) => source,
-            None => match {
-                // Whether the budget itself refuses it, rather than another bound.
-                if let Some(budget) = &self.eager_budget {
-                    budget.take_refused();
-                }
-                self.open_source(&path)
-            } {
+            None => match open_first() {
                 Ok(source) => {
                     opened = source;
                     &opened
