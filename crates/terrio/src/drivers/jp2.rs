@@ -1569,7 +1569,14 @@ pub(crate) fn write(
     creation_options: &[(String, String)],
 ) -> Result<()> {
     common::write_replacing(path, to_bytes(r, georeferenced, geo_transform, band_metadata, creation_options)?)?;
-    common::write_pam_with_bands(path, None, nodata, r.bands, band_metadata, color_table)
+    common::write_pam_with_bands(path, None, nodata, r.bands, &sidecar_items(&r.metadata), band_metadata, color_table)
+}
+
+/// The dataset items a JP2's `.aux.xml` sidecar records: all but `AREA_OR_POINT`, which GDAL's
+/// JP2 drivers keep in the GeoJP2/GMLJP2 boxes rather than the sidecar (GDAL 3.12.1
+/// `gdal_translate -of JP2OpenJPEG`), so a GeoTIFF's `AREA_OR_POINT=Area` alone writes none.
+pub(crate) fn sidecar_items(items: &[(String, String)]) -> Vec<(String, String)> {
+    items.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("AREA_OR_POINT")).cloned().collect()
 }
 
 /// Encodes a raster as a JP2 file with a GeoJP2 box, unless it has neither a

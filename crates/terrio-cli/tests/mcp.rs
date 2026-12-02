@@ -893,6 +893,28 @@ fn preview_returns_the_image_it_draws() {
     assert_eq!(replies[&3]["result"]["isError"], true);
 }
 
+#[test]
+fn preview_with_global_threads_option_returns_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("grid.asc");
+    std::fs::write(&input, "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2\n3 4\n").unwrap();
+    let path = input.to_str().unwrap();
+    let replies = session(&[
+        call(1, "preview", &["--threads=2", path]),
+        call(2, "preview", &[path, "--threads", "2"]),
+        call(3, "preview", &["--threads=0", path]),
+    ]);
+    for id in [1, 2] {
+        let result = &replies[&id]["result"];
+        assert_eq!(result["isError"], false, "{result}");
+        let image = result["content"].as_array().unwrap().iter().find(|c| c["type"] == "image").expect("an image");
+        assert_eq!(image["mimeType"], "image/png");
+        assert!(image["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+    }
+    assert_eq!(replies[&3]["result"]["isError"], true);
+    assert!(replies[&3]["result"]["content"][0]["text"].as_str().unwrap().contains("--threads"));
+}
+
 /// A failed redirected write must fail the command, rather than report truncated output as success.
 #[cfg(target_os = "linux")]
 #[test]

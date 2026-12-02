@@ -293,7 +293,13 @@ pub(crate) fn md_write(dataset: &crate::multidim::Dataset, destination: &str) ->
     #[cfg(target_family = "wasm")]
     let output_root = root;
     let mut metadata = serde_json::Map::new();
-    fn group(g: &crate::multidim::Group, root: &Path, metadata: &mut serde_json::Map<String, Value>) -> Result<()> {
+    let names = dataset.root.array_paths_recursive().into_iter().map(str::to_owned).collect();
+    fn group(
+        g: &crate::multidim::Group,
+        root: &Path,
+        metadata: &mut serde_json::Map<String, Value>,
+        names: &std::collections::HashSet<String>,
+    ) -> Result<()> {
         let prefix = g.path.trim_matches('/');
         let directory = root.join(prefix);
         let mut group_attributes = g.attributes.clone();
@@ -313,7 +319,15 @@ pub(crate) fn md_write(dataset: &crate::multidim::Dataset, destination: &str) ->
             if !attrs.is_object() {
                 attrs = json!({});
             }
-            attrs["_terrio_attribute_types"] = crate::multidim::attribute_type_metadata(&array.attribute_types);
+            if let Some(coordinates) = crate::multidim::write::coordinate_attribute(&array.info, names)? {
+                attrs["coordinates"] = Value::String(coordinates);
+            }
+            // `_FillValue` is written in the array's type, as for netCDF, whatever type it was read with.
+            let mut attribute_types = array.attribute_types.clone();
+            if let Some(fill_type) = attribute_types.numeric.get_mut("_FillValue") {
+                *fill_type = array.info.data_type;
+            }
+            attrs["_terrio_attribute_types"] = crate::multidim::attribute_type_metadata(&attribute_types);
             attrs["_terrio_dimensions"] = serde_json::to_value(&array.info.dimensions).map_err(|e| bad(e.to_string()))?;
             attrs["_ARRAY_DIMENSIONS"] = Value::Array(array.info.dimensions.iter().map(|d| Value::String(d.name.clone())).collect());
             let fill = attrs.get("_FillValue").cloned().unwrap_or(Value::Null);
@@ -347,11 +361,11 @@ pub(crate) fn md_write(dataset: &crate::multidim::Dataset, destination: &str) ->
             }
         }
         for child in &g.groups {
-            group(child, root, metadata)?;
+            group(child, root, metadata, names)?;
         }
         Ok(())
     }
-    group(&dataset.root, output_root, &mut metadata)?;
+    group(&dataset.root, output_root, &mut metadata, &names)?;
     crate::memfs::write(
         &output_root.join(".zmetadata"),
         serde_json::to_vec(&json!({"zarr_consolidated_format":1,"metadata":metadata})).map_err(|e| bad(e.to_string()))?,
