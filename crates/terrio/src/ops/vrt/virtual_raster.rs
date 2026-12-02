@@ -1621,7 +1621,12 @@ fn retained_bytes_for_source_read(
             if has_owned_data {
                 Ok(retained_with_batch)
             } else {
-                retained_with_batch.checked_sub(borrowed_plane_bytes).ok_or_else(working_overflow)
+                // The borrowed plane is one of the batch's planes, already in `cached_batch_bytes`:
+                // an underflow is a bookkeeping bug, not a resource limit.
+                debug_assert!(borrowed_plane_bytes <= retained_with_batch, "borrowed VRT batch plane is not in the batch's bytes");
+                retained_with_batch.checked_sub(borrowed_plane_bytes).ok_or_else(|| {
+                    Error::InvalidData("VRT batch accounting: a borrowed plane is larger than the retained batch bytes".into())
+                })
             }
         }
     }
