@@ -1859,7 +1859,8 @@ pub struct RasterWriteOptions {
     /// Force BigTIFF.
     pub bigtiff: bool,
     /// Format-specific creation options, as GDAL names them (`KEY`, `VALUE`): Zarr
-    /// `FORMAT=ZARR_V2|ZARR_V3`; netCDF `FORMAT=NC|NC2|NC5`; GeoTIFF `TILED=YES`,
+    /// `FORMAT=ZARR_V2|ZARR_V3`, `COMPRESS=NONE|GZIP|ZSTD` (and `ZLIB` in v2); netCDF
+    /// `FORMAT=NC|NC2|NC5`; GeoTIFF `TILED=YES`,
     /// `BLOCKXSIZE`, `BLOCKYSIZE`, `INTERLEAVE=PIXEL|BAND`, `PHOTOMETRIC=MINISBLACK|RGB|PALETTE`,
     /// `ALPHA=YES`, `BIGTIFF=YES`, `COMPRESS`, and terrio's `GEOREFERENCED=NO` (no geotransform).
     pub creation_options: Vec<(String, String)>,
