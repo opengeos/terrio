@@ -89,7 +89,8 @@ PNGs and JPEGs outside those constraints (4-component CMYK/YCCK baseline or prog
 fractional sampling ratios, 12-bit, arithmetic-coded and lossless JPEGs, and streams whose headers
 the lazy parser rejects) are read whole. Lazily read JPEG files expose libjpeg's DCT-scaled 1/2,
 1/4 and 1/8 sizes as overviews for each factor where `width / factor >= 128 || height / factor >=
-128`, the overview dimensions GDAL 3.13.3 reports. Their pixel values, at full resolution and
+128`, the overview dimensions GDAL 3.13.3 reports. A `.ovr` beside a JPEG replaces those
+overviews, as GDAL's JPEG driver prefers external overviews. Their pixel values, at full resolution and
 for each overview, were compared by hand with GDAL 3.13.3 (libjpeg-turbo 3.2.1) and were equal
 on every file checked; the unit tests pin GDAL-derived reference values, but no
 `scripts/conformance.py` suite compares PNG or JPEG reads with GDAL yet.

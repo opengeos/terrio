@@ -1455,3 +1455,23 @@ with open(os.path.join(d, "meta.json"), "w") as f:
         eprintln!("  PASS {name}: overviews={want_ovrs:?}");
     }
 }
+
+/// A JPEG's `.ovr` replaces its DCT-scaled overviews, as in GDAL 3.12.1 (`JPGRasterBand`
+/// prefers PAM overviews): a 1024 x 768 JPEG lists 512 x 384, 256 x 192 and 128 x 96 alone, and
+/// only the `.ovr` level with one beside it. GDAL lists `a.jpg, a.jpg.ovr` as its files.
+#[test]
+fn a_jpeg_ovr_replaces_its_dct_scaled_overviews() {
+    let dir = tempfile::tempdir().unwrap();
+    let jpg = dir.path().join("a.jpg");
+    write(&jpg, 1024, 768, |i| (i % 251) as u8, Vec::new());
+    let r = terrio::open_raster_lazy(jpg.to_str().unwrap()).unwrap();
+    assert!(r.is_lazy());
+    assert_eq!(r.overviews(), [(512, 384), (256, 192), (128, 96)]);
+
+    write(&dir.path().join("ovr.tif"), 342, 256, |_| 9, Vec::new());
+    std::fs::rename(dir.path().join("ovr.tif"), dir.path().join("a.jpg.ovr")).unwrap();
+    let r = terrio::open_raster_lazy(jpg.to_str().unwrap()).unwrap();
+    assert_eq!(r.overviews(), [(342, 256)]);
+    assert_eq!(overview(&jpg, Window::new(0, 0, 2, 1)), [9.0, 9.0]);
+    assert_eq!(file_names(jpg.to_str().unwrap()), ["a.jpg", "a.jpg.ovr"]);
+}
