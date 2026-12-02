@@ -1901,7 +1901,8 @@ fn eager_budget_refuses_progressive_jpeg_from_its_frame_header() {
 
 /// `TERRIO_OVERVIEW_MAX_EAGER_BYTES` bounds the eager sources a VRT holds open together, not
 /// each source alone: a mosaic of two eager PNGs builds under a budget that fits one of them, and
-/// gives the same overview as an unconstrained build.
+/// gives the same overview as an unconstrained build, whether the VRT is named `.vrt` or
+/// identified by its content.
 #[test]
 fn eager_budget_bounds_a_vrt_mosaic_of_eager_sources_as_a_whole() {
     use terrio::ops::overview::{MAX_EAGER_BYTES_OPTION, OverviewOptions, add_overviews};
@@ -1926,8 +1927,11 @@ fn eager_budget_bounds_a_vrt_mosaic_of_eager_sources_as_a_whole() {
         source("right.png", w)
     );
     let (bounded, unbounded) = (dir.path().join("bounded.vrt"), dir.path().join("unbounded.vrt"));
-    std::fs::write(&bounded, &xml).unwrap();
-    std::fs::write(&unbounded, &xml).unwrap();
+    // Named otherwise, a VRT is identified by its content, and bounded the same.
+    let by_content = dir.path().join("bounded.xml");
+    for path in [&bounded, &unbounded, &by_content] {
+        std::fs::write(path, &xml).unwrap();
+    }
     let opts = OverviewOptions { external: true, levels: vec![2], ..Default::default() };
     let build = |vrt: &std::path::Path, budget: u64| {
         terrio::config::push_scope(HashMap::from([(MAX_EAGER_BYTES_OPTION.to_string(), Some(budget.to_string()))]));
@@ -1943,6 +1947,8 @@ fn eager_budget_bounds_a_vrt_mosaic_of_eager_sources_as_a_whole() {
         r.read_window(Window::full(w, h / 2), &WindowOptions { bands: vec![1], overview: None }).unwrap().raster.data.to_f64_vec()
     };
     assert_eq!(level(&bounded), level(&unbounded));
+    assert_eq!(build(&by_content, one_source).unwrap(), vec![(w, h / 2)]);
+    assert_eq!(level(&by_content), level(&unbounded));
     // A source larger than the whole budget is still refused.
     let err = build(&bounded, one_source - 1).unwrap_err();
     assert!(matches!(&err, terrio::Error::ResourceLimit(m) if m.contains(MAX_EAGER_BYTES_OPTION)), "{err:?}");

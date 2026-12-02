@@ -466,7 +466,7 @@ pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(us
     }
     let mask = if options.external && src.has_sidecar_mask() { Some(MaskSidecar::open(path)?) } else { None };
     if let Some(mut mask) = mask {
-        let ((sizes, mask), staged) = gtiff_update::stage_update(&target, |f, _| {
+        let ((sizes, staged_mask), staged) = gtiff_update::stage_update(&target, |f, _| {
             let refreshed = refresh_with_methods(f, &mut src, options)?;
             drop(src);
             let mask = if refreshed.is_empty() {
@@ -477,7 +477,7 @@ pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(us
             };
             Ok((refreshed.into_iter().map(|(s, _)| s).collect(), mask))
         })?;
-        publish_sidecars(staged, mask)?;
+        publish_sidecars(staged, staged_mask)?;
         return Ok(sizes);
     }
     gtiff_update::update_file(&target, move |f| {
@@ -548,7 +548,8 @@ pub const DEFAULT_MAX_EAGER_BYTES: u64 = 256 << 20;
 /// Configuration option bounding decoded pixel bytes when building external overviews for formats
 /// read only eagerly into memory (non-negative integer byte count; `0` refuses eager-only formats;
 /// unset defaults to [`DEFAULT_MAX_EAGER_BYTES`]). It bounds the eager sources a VRT keeps open
-/// together, closing cached ones to make room, and refuses a raster before decoding its pixels
+/// together, closing cached ones to make room; the items of a `STACIT:` mosaic are each bounded
+/// on their own, not together. It refuses a raster before decoding its pixels
 /// where its reader checks the dimensions its header declares; other eager readers are refused
 /// once decoded.
 pub const MAX_EAGER_BYTES_OPTION: &str = "TERRIO_OVERVIEW_MAX_EAGER_BYTES";
@@ -1831,6 +1832,9 @@ impl MaskSidecar {
         for method in methods {
             let sizes: Vec<(usize, usize)> = levels.iter().filter(|&&(_, m)| m == method).map(|&(s, _)| s).collect();
             for (size, img) in self.build_sized(&sizes, method, "NONE", false, &mut |_| Ok(()))? {
+                // Band-separate passes that add a level recompute the existing ones too
+                // (`build_sized`'s `first`): such a level, not of this method, keeps the image
+                // its own method computed.
                 if !sizes.contains(&size) && by_size.iter().any(|(s, _)| *s == size) {
                     continue;
                 }

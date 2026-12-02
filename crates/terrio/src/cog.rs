@@ -1025,7 +1025,9 @@ impl LazyRaster {
         if let Some(result) = crate::stac::open_lazy_with_eager_budget(path, eager_budget) {
             return result.map(Some);
         }
-        if crate::dataset::is_vrt_location(path) {
+        // Under an eager budget, a local VRT identified by its content (whatever its name) is read
+        // by window too, so the budget reaches its sources.
+        if crate::dataset::is_vrt_location(path) || (eager_budget.is_some() && is_local_vrt(path)) {
             return crate::ops::vrt::open_virtual_raster_with_eager_budget(path, eager_budget).map(Some);
         }
         if let Some(result) = crate::drivers::open_lazy(path) {
