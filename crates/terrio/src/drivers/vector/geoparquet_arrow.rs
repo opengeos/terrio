@@ -28,10 +28,9 @@ pub struct GeoParquetReadOptions {
     pub columns: Option<Vec<String>>,
     /// Only the rows whose bounding box intersects `(min_x, min_y, max_x, max_y)`, in the file's
     /// CRS: whole row groups are skipped by covering or native geometry statistics, and rows by covering
-    /// values (or by their geometries' bounding boxes without one). With a covering column,
-    /// opening reads it for every row group whose statistics overlap the rectangle, before the
-    /// first batch, and the other columns are read only of the row groups with rows in the
-    /// rectangle. An inverted rectangle (its corners swapped) is taken by its corners' extent.
+    /// values (or by their geometries' bounding boxes without one). With a covering column, the
+    /// other columns are fetched only for the row groups with rows in the rectangle. An inverted
+    /// rectangle (its corners swapped) is taken by its corners' extent.
     pub bbox: Option<(f64, f64, f64, f64)>,
     /// The most rows in a batch.
     pub batch_size: usize,
@@ -399,8 +398,13 @@ impl GeoParquetBatches {
         };
         // With a covering column, the covering column of the row groups is read first, alone, to
         // select their rows in the rectangle: the other columns of a row group with none are not
-        // fetched. Its chunks are announced to the prefetcher as many row groups at a time as it
-        // takes at once (one when it is larger), and decoded in parallel.
+        // fetched. Its chunks are announced to the prefetcher as many row groups at a time as its
+        // budget takes (one when it is larger), and decoded in parallel. Every row group announced
+        // is decoded at once, as a window's own row groups are, so the share that bounds what the
+        // windows announce ahead ([`READ_AHEAD_SHARE`]) does not apply: within that share, bbox
+        // reads of the 2,000,000-point matrix fixture took 1.3 to 3 times the request rounds, and
+        // up to 2.3% more bytes, for no lower peak memory. A failed announcement only loses the
+        // prefetch: the reads fetch the chunks.
         let queue: Vec<(usize, Option<RowSelection>)> = match (&cover_mask, &filter) {
             (Some(cover), Some((rect, f))) => {
                 let select = |g: usize| -> Result<Option<RowSelection>> {
@@ -415,6 +419,7 @@ impl GeoParquetBatches {
                     (0..rg.num_columns()).filter(|&i| cover.leaf_included(i)).map(|i| rg.column(i).byte_range()).collect::<Vec<_>>()
                 };
                 let budget = prefetch.as_ref().map_or(u64::MAX, |p| p.1);
+                let mut announce = prefetch.as_ref().map(|p| &p.0);
                 let context = crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current());
                 let mut queue = Vec::new();
                 let mut rest = groups.as_slice();
@@ -430,9 +435,11 @@ impl GeoParquetBatches {
                         ranges.extend(more);
                         n += 1;
                     }
-                    if let Some((prefetch, _)) = &prefetch {
+                    if let Some(prefetch) = announce {
                         ranges.sort_unstable();
-                        prefetch(&ranges)?;
+                        if prefetch(&ranges).is_err() {
+                            announce = None;
+                        }
                     }
                     let (span, next) = rest.split_at(n);
                     let selections = crate::par::map_range_coarse(n, |i| {
@@ -865,19 +872,13 @@ mod tests {
         drop(unread);
     }
 
-    /// A remote bbox read fetches the covering column of the row groups whose statistics overlap
-    /// the rectangle, then the other columns of those with rows in it only: a row group whose
-    /// statistics overlap it but which has no row in it costs its covering column alone.
-    #[cfg(remote)]
-    #[test]
-    fn a_remote_bbox_read_fetches_only_the_covering_column_of_row_groups_without_rows_in_it() {
-        use crate::arrow::{GeoParquetReadOptions, open_geoparquet};
+    /// 4000 points along x, in 8 row groups of 500, each row with 200 bytes of text. The first and
+    /// last points of each row group are far apart, so that every row group's statistics overlap
+    /// any rectangle; `(1510, -1, 1599.5, 1)` has rows in row group 3 alone.
+    fn sparse_rows_file() -> Vec<u8> {
         use arrow_array::{BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray, StructArray};
         use arrow_schema::{DataType, Field, Fields, Schema};
         use std::sync::Arc;
-        // 4000 points along x, in 8 row groups of 500, each row with 200 bytes of text. The first
-        // and last points of each row group are far apart, so that every row group's statistics
-        // overlap any rectangle; the one read has rows in row group 3 alone.
         let n = 4000;
         let xs: Vec<f64> = (0..n)
             .map(|i| match i % 500 {
@@ -916,6 +917,18 @@ mod tests {
         let mut w = parquet::arrow::ArrowWriter::try_new(&mut data, schema, Some(props)).unwrap();
         w.write(&batch).unwrap();
         w.close().unwrap();
+        data
+    }
+
+    /// A remote bbox read fetches the covering column of the row groups whose statistics overlap
+    /// the rectangle, then the other columns of those with rows in it only: a row group whose
+    /// statistics overlap it but which has no row in it costs its covering column alone.
+    #[cfg(remote)]
+    #[test]
+    fn a_remote_bbox_read_fetches_only_the_covering_column_of_row_groups_without_rows_in_it() {
+        use crate::arrow::{GeoParquetReadOptions, open_geoparquet};
+        use arrow_array::{Int64Array, RecordBatch};
+        let data = sparse_rows_file();
         let meta = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(data.clone()))
             .unwrap()
             .metadata()
@@ -948,6 +961,62 @@ mod tests {
                 assert!(fetched <= 2 * 4096, "row group {g}: {fetched} of {len} bytes fetched: {requested:?}");
             }
         }
+    }
+
+    /// The ids a bbox read of `sparse_rows_file` gives, its covering column announced to
+    /// `prefetch`.
+    fn sparse_rows_ids(prefetch: Option<super::Prefetcher>) -> crate::Result<Vec<i64>> {
+        use arrow_array::Int64Array;
+        let options = crate::arrow::GeoParquetReadOptions { bbox: Some((1510.0, -1.0, 1599.5, 1.0)), ..Default::default() };
+        let reader = super::GeoParquetBatches::open(bytes::Bytes::from(sparse_rows_file()), &options, prefetch)?;
+        let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
+        Ok(batches.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect())
+    }
+
+    /// The covering pass announces as many row groups at a time as the prefetcher's budget
+    /// takes, not every candidate row group at once.
+    #[test]
+    fn the_covering_pass_announces_within_the_prefetchers_budget() {
+        use std::sync::{Arc, Mutex};
+        let meta = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(sparse_rows_file()))
+            .unwrap()
+            .metadata()
+            .clone();
+        // The bbox column's four leaves, 2 to 5, of each row group.
+        let cover = |g: usize| (2..6).map(|i| meta.row_group(g).column(i).byte_range().1).sum::<u64>();
+        // A budget that takes two row groups' covering chunks.
+        let budget = cover(0) * 5 / 2;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let record = calls.clone();
+        let prefetch: super::Prefetcher = (
+            Box::new(move |r: &[(u64, u64)]| {
+                record.lock().unwrap().push(r.to_vec());
+                Ok(())
+            }),
+            budget,
+        );
+        assert_eq!(sparse_rows_ids(Some(prefetch)).unwrap(), (1510..=1599).collect::<Vec<_>>());
+        // The covering pass's announcements, before the window's of row group 3.
+        let calls = calls.lock().unwrap();
+        let covering: Vec<u64> = calls[..calls.len() - 1].iter().map(|c| c.iter().map(|r| r.1).sum()).collect();
+        assert_eq!(covering.len(), 4, "{covering:?}");
+        assert!(covering.iter().all(|&b| b <= budget), "{covering:?}");
+    }
+
+    /// A failed announcement of the covering pass loses its prefetch alone: the open reads the
+    /// covering column, and the batches are those read without a prefetcher.
+    #[test]
+    fn a_failed_covering_announcement_does_not_fail_the_open() {
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let prefetch: super::Prefetcher = (
+            Box::new(move |_: &[(u64, u64)]| match failed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                false => Err(crate::Error::InvalidArgument("a failed prefetch".into())),
+                true => Ok(()),
+            }),
+            u64::MAX,
+        );
+        assert_eq!(sparse_rows_ids(Some(prefetch)).unwrap(), (1510..=1599).collect::<Vec<_>>());
+        assert_eq!(sparse_rows_ids(None).unwrap(), (1510..=1599).collect::<Vec<_>>());
     }
 
     /// A remote file of many row groups read whole takes a few requests, the prefetcher told of

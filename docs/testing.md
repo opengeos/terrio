@@ -142,7 +142,11 @@ row groups with rows in the rectangle only. Like the predicate pass, it reads th
 covering column of every candidate before the first batch.
 `cargo test -p terrio --lib a_remote_bbox_read_fetches_only_the_covering_column`
 checks over HTTP that row groups whose statistics overlap the rectangle but hold
-none of its rows have no other column fetched.
+none of its rows have no other column fetched. The covering column is announced to
+the prefetcher within its budget
+(`the_covering_pass_announces_within_the_prefetchers_budget`), and a failed
+announcement loses only its prefetch
+(`a_failed_covering_announcement_does_not_fail_the_open`).
 
 ## Repeated GeoParquet columns through Arrow
 
