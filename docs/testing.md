@@ -69,6 +69,27 @@ geometry. SQLite and GDAL also validate the copy. JSON subtype selection uses
 the schema extension's `application/json` declaration, including for all-null
 columns. Unmarked text with identical content remains an ordinary string.
 
+## Declared FlatGeobuf output
+
+`cargo test -p terrio --lib stream::flatgeobuf` checks the stored header, types,
+coordinate vectors, order, index policy and spatial filtering. It also exercises
+value and size refusals, preservation of an existing destination, and temporary
+file cleanup. The `flatgeobuf-output` conformance suite opens a Terrio-written
+empty and populated Polygon ZM layer in GDAL. It checks exact Int16, Float32 and
+Boolean subtypes, values, coordinate bits and unindexed order. GDAL 3.10.3
+exposes the native FlatGeobuf JSON column as an ordinary String. The GDAL
+comparison checks the JSON text and accepts String with or without the JSON
+subtype. The Rust header check requires the native FlatGeobuf JSON column type.
+The suite compares every feature
+of two Terrio-written copies of `UScounties.fgb` with the source in GDAL, including
+a spatial filter on the indexed copy.
+
+```sh
+cargo build --release
+cargo build --release -p terrio --example flatgeobuf_output
+python scripts/conformance.py ../terrio-data --only flatgeobuf-output --strict
+```
+
 ## Grid confinement and diagnostics
 
 `python -m pytest python/tests/test_grid_policy.py` checks the Python confinement

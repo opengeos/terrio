@@ -19,6 +19,9 @@ use flatgeobuf::{
 };
 use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
+mod output;
+pub(crate) use output::DeclaredEncoder;
+
 const MAGIC: [u8; 8] = [b'f', b'g', b'b', 3, b'f', b'g', b'b', 0];
 const NODE_SIZE: u16 = 16;
 
@@ -816,6 +819,25 @@ pub(crate) fn to_bytes_with_metadata(layer: &Layer, metadata: Option<&str>) -> R
     Ok(out)
 }
 
+/// Serialized size of the output tree, using saturating arithmetic for admission.
+///
+/// Equals [`index_size`] with [`NODE_SIZE`], which the reader derives from [`level_bounds`].
+/// This copy avoids that function's allocation, since admission calls it for every feature.
+/// `output_index_bytes_matches_the_reader_layout` keeps the two in agreement.
+pub(crate) fn output_index_bytes(mut count: u64) -> u64 {
+    if count == 0 {
+        return 0;
+    }
+    let mut nodes = count;
+    loop {
+        count = count.div_ceil(u64::from(NODE_SIZE));
+        nodes = nodes.saturating_add(count);
+        if count == 1 {
+            return nodes.saturating_mul(NODE_ITEM_LEN);
+        }
+    }
+}
+
 /// Sorts index nodes (whose `offset` holds the feature number) along the Hilbert curve and
 /// builds the packed R-tree over them, with the byte offsets of the features in that order
 /// (`len` gives the size of feature `i`). Returns the tree and the feature numbers in order; the
@@ -888,7 +910,7 @@ impl FgbEncoder {
                 node.max_x = b.max_x;
                 node.max_y = b.max_y;
             }
-            let geometry = f.geometry.as_ref().map(|g| build_geometry(&mut fbb, g, geom_type == FgbType::Unknown, has_z));
+            let geometry = f.geometry.as_ref().map(|g| build_geometry(&mut fbb, g, geom_type == FgbType::Unknown, (has_z, false)));
             let mut props = Vec::new();
             for (ci, (v, t)) in f.attributes.iter().zip(col_types).enumerate() {
                 write_property(&mut props, ci as u16, v, *t);
@@ -958,7 +980,11 @@ fn layer_type(layer: &Layer, profile: &LayerProfile) -> FgbType {
         None if profile.no_geometry() => layer.geom_type,
         None => None,
     };
-    match t {
+    geometry_type(t)
+}
+
+fn geometry_type(kind: Option<GeometryType>) -> FgbType {
+    match kind {
         Some(GeometryType::Point) => FgbType::Point,
         Some(GeometryType::LineString) => FgbType::LineString,
         Some(GeometryType::Polygon) => FgbType::Polygon,
@@ -1024,95 +1050,102 @@ fn fgb_type(g: &Geometry) -> FgbType {
 
 /// Builds a geometry table. `typed` stores the type in the geometry (layers of mixed types and
 /// collection parts).
-fn build_geometry<'a>(fbb: &mut FlatBufferBuilder<'a>, g: &Geometry, typed: bool, has_z: bool) -> WIPOffset<FgbGeometry<'a>> {
-    let mut xy = Vec::new();
-    let mut z = Vec::new();
-    let mut ends = Vec::new();
-    let push = |cs: &[Coord], close: bool, xy: &mut Vec<f64>, z: &mut Vec<f64>| {
-        for c in cs {
-            xy.extend_from_slice(&[c.x, c.y]);
-            z.push(c.z.unwrap_or(0.0));
-        }
-        if close && cs.len() > 1 && (cs[0].x, cs[0].y) != (cs[cs.len() - 1].x, cs[cs.len() - 1].y) {
-            xy.extend_from_slice(&[cs[0].x, cs[0].y]);
-            z.push(cs[0].z.unwrap_or(0.0));
-        }
-    };
+fn build_geometry<'a>(fbb: &mut FlatBufferBuilder<'a>, g: &Geometry, typed: bool, dims: (bool, bool)) -> WIPOffset<FgbGeometry<'a>> {
+    let mut coords = GeometryBuffer::default();
     let mut parts = Vec::new();
     match g {
-        Geometry::Point(c) => push(std::slice::from_ref(c), false, &mut xy, &mut z),
-        Geometry::LineString(cs) | Geometry::MultiPoint(cs) => push(cs, false, &mut xy, &mut z),
+        Geometry::Point(c) => coords.push(std::slice::from_ref(c), false, dims),
+        Geometry::LineString(cs) | Geometry::MultiPoint(cs) => coords.push(cs, false, dims),
         Geometry::MultiLineString(ls) => {
-            for l in ls {
-                push(l, false, &mut xy, &mut z);
-                ends.push((xy.len() / 2) as u32);
+            for line in ls {
+                coords.push(line, false, dims);
+                coords.end();
             }
         }
-        Geometry::Polygon { exterior, interiors } => {
-            for r in std::iter::once(exterior).chain(interiors) {
-                push(&r.0, true, &mut xy, &mut z);
-                ends.push((xy.len() / 2) as u32);
-            }
-        }
+        Geometry::Polygon { exterior, interiors } => coords.push_polygon(exterior, interiors, dims),
         Geometry::MultiPolygon(ps) => {
             for (exterior, interiors) in ps {
-                parts.push(build_polygon(fbb, exterior, interiors, has_z));
+                let mut polygon = GeometryBuffer::default();
+                polygon.push_polygon(exterior, interiors, dims);
+                parts.push(polygon.build(fbb, FgbType::Unknown, &[]));
             }
         }
         Geometry::GeometryCollection(gs) => {
-            for p in gs {
-                parts.push(build_geometry(fbb, p, true, has_z));
+            for part in gs {
+                parts.push(build_geometry(fbb, part, true, dims));
             }
         }
     }
-    // A single part needs no ends.
-    if ends.len() <= 1 {
-        ends.clear();
-    }
-    let args = GeometryArgs {
-        ends: (!ends.is_empty()).then(|| fbb.create_vector(&ends)),
-        xy: (!xy.is_empty()).then(|| fbb.create_vector(&xy)),
-        z: (has_z && !z.is_empty()).then(|| fbb.create_vector(&z)),
-        parts: (!parts.is_empty()).then(|| fbb.create_vector(&parts)),
-        type_: if typed { fgb_type(g) } else { FgbType::Unknown },
-        ..Default::default()
-    };
-    FgbGeometry::create(fbb, &args)
+    coords.build(fbb, if typed { fgb_type(g) } else { FgbType::Unknown }, &parts)
 }
 
-/// Builds the geometry table of a polygon part of a multipolygon, as [`build_geometry`] builds an
-/// untyped polygon.
-fn build_polygon<'a>(fbb: &mut FlatBufferBuilder<'a>, exterior: &Ring, interiors: &[Ring], has_z: bool) -> WIPOffset<FgbGeometry<'a>> {
-    let (mut xy, mut z, mut ends) = (Vec::new(), Vec::new(), Vec::new());
-    for r in std::iter::once(exterior).chain(interiors) {
-        let cs = &r.0;
-        for c in cs {
-            xy.extend_from_slice(&[c.x, c.y]);
-            z.push(c.z.unwrap_or(0.0));
+#[derive(Default)]
+struct GeometryBuffer {
+    xy: Vec<f64>,
+    z: Vec<f64>,
+    m: Vec<f64>,
+    ends: Vec<u32>,
+}
+
+impl GeometryBuffer {
+    fn push(&mut self, coords: &[Coord], close: bool, (has_z, has_m): (bool, bool)) {
+        let closing = (close && needs_closing(coords)).then(|| &coords[0]);
+        for c in coords.iter().chain(closing) {
+            self.xy.extend_from_slice(&[c.x, c.y]);
+            if has_z {
+                self.z.push(c.z.unwrap_or(0.0));
+            }
+            if has_m {
+                self.m.push(c.m.unwrap_or(0.0));
+            }
         }
-        if cs.len() > 1 && (cs[0].x, cs[0].y) != (cs[cs.len() - 1].x, cs[cs.len() - 1].y) {
-            xy.extend_from_slice(&[cs[0].x, cs[0].y]);
-            z.push(cs[0].z.unwrap_or(0.0));
+    }
+
+    fn end(&mut self) {
+        self.ends.push((self.xy.len() / 2) as u32);
+    }
+
+    fn push_polygon(&mut self, exterior: &Ring, interiors: &[Ring], dims: (bool, bool)) {
+        for ring in std::iter::once(exterior).chain(interiors) {
+            self.push(&ring.0, true, dims);
+            self.end();
         }
-        ends.push((xy.len() / 2) as u32);
     }
-    // A single part needs no ends.
-    if ends.len() <= 1 {
-        ends.clear();
+
+    fn build<'a>(
+        &self,
+        fbb: &mut FlatBufferBuilder<'a>,
+        type_: FgbType,
+        parts: &[WIPOffset<FgbGeometry<'a>>],
+    ) -> WIPOffset<FgbGeometry<'a>> {
+        let args = GeometryArgs {
+            ends: (self.ends.len() > 1).then(|| fbb.create_vector(&self.ends)),
+            xy: (!self.xy.is_empty()).then(|| fbb.create_vector(&self.xy)),
+            z: (!self.z.is_empty()).then(|| fbb.create_vector(&self.z)),
+            m: (!self.m.is_empty()).then(|| fbb.create_vector(&self.m)),
+            parts: (!parts.is_empty()).then(|| fbb.create_vector(parts)),
+            type_,
+            ..Default::default()
+        };
+        FgbGeometry::create(fbb, &args)
     }
-    let args = GeometryArgs {
-        ends: (!ends.is_empty()).then(|| fbb.create_vector(&ends)),
-        xy: (!xy.is_empty()).then(|| fbb.create_vector(&xy)),
-        z: (has_z && !z.is_empty()).then(|| fbb.create_vector(&z)),
-        type_: FgbType::Unknown,
-        ..Default::default()
-    };
-    FgbGeometry::create(fbb, &args)
+}
+
+fn needs_closing(coords: &[Coord]) -> bool {
+    coords.len() > 1 && (coords[0].x, coords[0].y) != (coords[coords.len() - 1].x, coords[coords.len() - 1].y)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_index_bytes_matches_the_reader_layout() {
+        let counts = (0..=600).chain([4095, 4096, 4097, 65_535, 65_536, 65_537, 1_000_003]);
+        for count in counts {
+            assert_eq!(output_index_bytes(count), index_size(count, NODE_SIZE), "{count} features");
+        }
+    }
 
     #[test]
     fn stored_crs_keeps_declared_authority_and_definition_forms() {
