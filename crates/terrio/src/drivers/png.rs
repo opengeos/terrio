@@ -584,6 +584,13 @@ pub(crate) fn open_lazy_png_bytes_instrumented(
 }
 
 fn jpeg_err(path: Option<&Path>, e: crate::jpeg::DecodeError) -> Error {
+    if let crate::jpeg::DecodeError::Io(io) = e {
+        let message = match path {
+            Some(p) => format!("{}: {io}", p.display()),
+            None => format!("JPEG: {io}"),
+        };
+        return Error::Io(std::io::Error::new(io.kind(), message));
+    }
     let message = match path {
         Some(p) => format!("{}: {e}", p.display()),
         None => format!("JPEG: {e}"),
@@ -1776,6 +1783,17 @@ mod tests {
         assert!(mem_not.as_ref().is_none_or(|e| !refused(e)), "{mem_not:?}");
         assert!(local_jpg.as_ref().is_some_and(refused), "{local_jpg:?}");
         assert!(mem_jpg.as_ref().is_some_and(refused), "{mem_jpg:?}");
+    }
+
+    /// A failed read of a lazily read JPEG is an I/O error, while running out of input is a
+    /// truncated (invalid) stream.
+    #[test]
+    fn jpeg_read_failures_stay_io_errors_and_truncation_is_invalid_data() {
+        let failed = crate::jpeg::DecodeError::from(std::io::Error::other("device error"));
+        let err = jpeg_err(Some(Path::new("a.jpg")), failed);
+        assert!(matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::Other && e.to_string() == "a.jpg: device error"), "{err:?}");
+        let eof = crate::jpeg::DecodeError::from(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        assert!(matches!(jpeg_err(None, eof), Error::InvalidData(_)));
     }
 
     /// When in-memory lazy probes decline (Adam7 PNG or 4-component CMYK JPEG), they return the

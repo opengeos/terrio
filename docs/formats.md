@@ -93,7 +93,7 @@ the lazy parser rejects) are read whole. Lazily read JPEG files expose libjpeg's
 overviews, as GDAL's JPEG driver prefers external overviews. Their pixel values, at full resolution and
 for each overview, were compared by hand with GDAL 3.13.3 (libjpeg-turbo 3.2.1) and were equal
 on every file checked; the unit tests pin GDAL-derived reference values, but no
-`scripts/conformance.py` suite compares PNG or JPEG reads with GDAL yet.
+`scripts/conformance.py` suite compares PNG or JPEG reads with GDAL yet (#1500).
 
 A raster without a geotransform and without a CRS (`GEOREFERENCED=NO`, which `terrio.rio`,
 `translate`, `convert` and pipelines give a source without a geotransform) is written to PNG,

@@ -84,11 +84,14 @@ pub(crate) enum DecodeError {
     Resource(String),
     InvalidData(String),
     Unsupported(String),
+    /// A read failure of the underlying file (not a truncated or corrupt stream).
+    Io(std::io::Error),
 }
 impl std::fmt::Display for DecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Resource(message) | Self::InvalidData(message) | Self::Unsupported(message) => f.write_str(message),
+            Self::Io(error) => write!(f, "{error}"),
         }
     }
 }
@@ -104,8 +107,10 @@ impl From<&str> for DecodeError {
     }
 }
 impl From<std::io::Error> for DecodeError {
+    /// Running out of input is a truncated stream, so invalid data; any other read failure (EIO,
+    /// a failed remote read) stays an I/O error rather than being reported as a corrupt file.
     fn from(error: std::io::Error) -> Self {
-        Self::InvalidData(error.to_string())
+        if error.kind() == std::io::ErrorKind::UnexpectedEof { Self::InvalidData(error.to_string()) } else { Self::Io(error) }
     }
 }
 type Result<T> = std::result::Result<T, DecodeError>;
