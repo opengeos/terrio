@@ -820,6 +820,10 @@ pub(crate) fn to_bytes_with_metadata(layer: &Layer, metadata: Option<&str>) -> R
 }
 
 /// Serialized size of the output tree, using saturating arithmetic for admission.
+///
+/// Equals [`index_size`] with [`NODE_SIZE`], which the reader derives from [`level_bounds`].
+/// This copy avoids that function's allocation, since admission calls it for every feature.
+/// `output_index_bytes_matches_the_reader_layout` keeps the two in agreement.
 pub(crate) fn output_index_bytes(mut count: u64) -> u64 {
     if count == 0 {
         return 0;
@@ -1134,6 +1138,14 @@ fn needs_closing(coords: &[Coord]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_index_bytes_matches_the_reader_layout() {
+        let counts = (0..=600).chain([4095, 4096, 4097, 65_535, 65_536, 65_537, 1_000_003]);
+        for count in counts {
+            assert_eq!(output_index_bytes(count), index_size(count, NODE_SIZE), "{count} features");
+        }
+    }
 
     #[test]
     fn stored_crs_keeps_declared_authority_and_definition_forms() {
