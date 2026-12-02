@@ -82,8 +82,9 @@ progressive JPEG files with integer component sampling ratios are read lazily by
 `LazyRaster::open` (and `open_raster_lazy_bytes`), so working memory follows the image width and
 the rows a read decodes rather than the full image. PNG decodes one scanline at a time, except
 that a band-subset read of a multi-band PNG keeps the strip's scanlines, for every band, so that
-reading its other bands does not decode it again: at most 16 MiB per open raster, held until the
-stream restarts or the raster is dropped. A taller strip is decoded row by row. Interlaced (Adam7)
+reading its other bands does not decode it again: at most 16 MiB per open raster, released when a
+later read streams rows past the strip (or the stream restarts, or the raster is dropped). A VRT
+keeps up to 32 sources open, each with its own cache. A taller strip is decoded row by row. Interlaced (Adam7)
 PNGs and JPEGs outside those constraints (4-component CMYK/YCCK baseline or progressive JPEGs,
 fractional sampling ratios, 12-bit, arithmetic-coded and lossless JPEGs, and streams whose headers
 the lazy parser rejects) are read whole. Lazily read JPEG files expose libjpeg's DCT-scaled 1/2,

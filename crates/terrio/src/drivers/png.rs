@@ -164,9 +164,9 @@ fn png_meta(info: &png::Info<'_>, path: Option<&Path>) -> PngMeta {
 
 /// Upper bound on raw scanline bytes retained in [`PngStream`] across partial-band strip reads
 /// (e.g. a multi-band VRT reading bands 1, 2, 3 of the same strip in sequence). The buffer is
-/// kept, at its largest size, until the stream restarts or the raster is dropped, so a lazy PNG
-/// holds `O(width)` bytes plus at most this much. A strip larger than this is not cached and is
-/// decoded row by row (`tests/lazy_png_jpeg_memory.rs` measures both).
+/// kept until a read moves past the strip by streaming rows, the stream restarts or the raster is
+/// dropped, so a lazy PNG holds `O(width)` bytes plus at most this much. A strip larger than this
+/// is not cached and is decoded row by row (`tests/lazy_png_jpeg_memory.rs` measures both).
 const MAX_STRIP_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Active sequential row-streaming state for a non-interlaced PNG.
@@ -429,6 +429,13 @@ impl crate::cog::WindowSource for PngWindow {
                     extract_png_row(row, window, out_r, n, &bands, total_bands, bits, &mut out_u16, &mut out_u8);
                 }
             } else {
+                // A read wholly past the cached strip needs none of its rows: give the strip
+                // buffer back so an idle multi-band PNG keeps one scanline, not up to 16 MiB.
+                if window.y >= stream.next_row && stream.row_buf.len() > line_size {
+                    stream.cached_len = 0;
+                    stream.row_buf.truncate(line_size);
+                    stream.row_buf.shrink_to_fit();
+                }
                 for out_r in 0..window.height {
                     let target_y = window.y + out_r;
                     let cached_end = stream.cached_start + stream.cached_len;
@@ -1708,6 +1715,35 @@ mod tests {
         let mut lazy_mem = crate::memory::open_raster_lazy_bytes(jpg, "ah_al.jpg").unwrap();
         assert!(!lazy_mem.is_lazy());
         assert_eq!(lazy_mem.read().unwrap().raster.data.to_f64_vec(), eager.raster.data.to_f64_vec());
+    }
+
+    /// A band-subset strip read of a multi-band PNG caches the strip's scanlines for the other
+    /// bands, and a later read past that strip streams rows and releases the strip buffer.
+    #[test]
+    fn png_strip_cache_is_released_by_a_read_past_the_strip() {
+        use crate::cog::WindowSource;
+        let (cols, rows) = (16usize, 12usize);
+        let mut encoded = Vec::new();
+        let mut enc = png::Encoder::new(&mut encoded, cols as u32, rows as u32);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let pixels: Vec<u8> = (0..cols * rows * 3).map(|i| (i % 251) as u8).collect();
+        enc.write_header().unwrap().write_image_data(&pixels).unwrap();
+        let (mut window, _) = PngWindow::open(ByteSource::Bytes(SharedBytes(Arc::new(encoded)))).unwrap().unwrap();
+        let line_size = cols * 3;
+        let buffer_len = |w: &mut PngWindow| w.stream.get_mut().unwrap().as_ref().map(|s| (s.row_buf.len(), s.row_buf.capacity()));
+
+        let band = |b: usize, y: usize| (0..cols).map(|x| pixels[(y * cols + x) * 3 + b - 1] as f64).collect::<Vec<_>>();
+        let strip = window.read(0, crate::Window::new(0, 0, cols, 6), &[1]).unwrap();
+        assert_eq!(&strip.to_f64_vec()[..cols], band(1, 0).as_slice());
+        assert_eq!(buffer_len(&mut window).unwrap().0, 6 * line_size);
+        let green = window.read(0, crate::Window::new(0, 0, cols, 6), &[2]).unwrap();
+        assert_eq!(&green.to_f64_vec()[5 * cols..], band(2, 5).as_slice());
+        assert_eq!(window.decoder_opens.load(std::sync::atomic::Ordering::Relaxed), 1, "the second band reads the cached strip");
+
+        let next = window.read(0, crate::Window::new(0, 6, cols, 2), &[1, 2, 3]).unwrap();
+        assert_eq!(&next.to_f64_vec()[..cols], band(1, 6).as_slice());
+        assert_eq!(buffer_len(&mut window).unwrap(), (line_size, line_size), "the strip buffer is released");
     }
 
     /// When in-memory lazy probes decline (Adam7 PNG or 4-component CMYK JPEG), they return the
