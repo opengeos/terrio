@@ -4,7 +4,7 @@ use std::path::Path;
 use terrio::stream::{FeatureWriter, FlatGeobufIndex, FlatGeobufWriteOptions, open_layers};
 use terrio::vector::Coord;
 use terrio::vector::schema::{DeclaredCrs, DeclaredField, DeclaredGeometry, DeclaredSchema, Dimension, FieldKind};
-use terrio::{Feature, FieldValue, Geometry, GeometryType, Result};
+use terrio::{Feature, FieldType, FieldValue, Geometry, GeometryType, Result};
 
 fn writer(output: &Path, name: &str, schema: &DeclaredSchema, index: FlatGeobufIndex) -> Result<FeatureWriter> {
     let options = FlatGeobufWriteOptions { index, ..Default::default() };
@@ -55,12 +55,32 @@ fn synthetic(output: &Path) -> Result<()> {
     w.finish()
 }
 
+/// Declare the FlatGeobuf kind that reads back as the source field's type.
+fn kind(field_type: FieldType) -> Result<FieldKind> {
+    Ok(match field_type {
+        FieldType::Integer => FieldKind::Int64,
+        FieldType::Float => FieldKind::Float64,
+        FieldType::Boolean => FieldKind::Boolean,
+        FieldType::Text => FieldKind::Text,
+        FieldType::Json => FieldKind::Json,
+        FieldType::DateTime => FieldKind::DateTime,
+        FieldType::Blob => FieldKind::Binary,
+        other => return Err(terrio::Error::Unsupported(format!("FlatGeobuf has no {other:?} field type"))),
+    })
+}
+
 fn counties(source: &str, output: &Path) -> Result<()> {
     let mut layers = open_layers(source, &Default::default(), 256)?;
     let layer = layers.first_mut().ok_or_else(|| terrio::Error::InvalidData("expected a US counties layer".into()))?;
     let schema = DeclaredSchema {
         name: Some(layer.layer().name.clone()),
-        fields: layer.layer().schema.fields().iter().map(|f| DeclaredField::new(&f.name, FieldKind::Text)).collect(),
+        fields: layer
+            .layer()
+            .schema
+            .fields()
+            .iter()
+            .map(|f| Ok(DeclaredField::new(&f.name, kind(f.field_type)?)))
+            .collect::<Result<_>>()?,
         geometry: Some(DeclaredGeometry::default()),
         crs: Some(DeclaredCrs {
             authority: Some("EPSG".into()),

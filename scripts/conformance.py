@@ -4212,7 +4212,6 @@ def suite_flatgeobuf_output(ctx):
     return suite
 
 
-
 def suite_vector_dataset(ctx):
     """Dataset-level vector commands against GDAL's gdal vector commands."""
     s = Suite(

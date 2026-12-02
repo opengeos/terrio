@@ -196,6 +196,59 @@ fn declared_index_policy_preserves_order_or_supports_window_reads() {
 }
 
 #[test]
+fn auto_index_writes_input_order_once_index_limit_is_exceeded() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut schema = schema(Some(GeometryType::Point));
+    schema.fields.push(DeclaredField::new("id", FieldKind::Int32));
+    let features: Vec<_> =
+        [2, 0, 9, 1].into_iter().map(|id| row(Some(Geometry::point(id as f64, 5.0)), vec![FieldValue::Integer(id)])).collect();
+    // Enough index bookkeeping for two features, not for three.
+    let limits = FlatGeobufWriteLimits { max_index_bytes: 400, ..Default::default() };
+    for index in [FlatGeobufIndex::Auto, FlatGeobufIndex::Required] {
+        let path = dir.path().join(format!("budget_{index:?}.fgb"));
+        let mut w = FeatureWriter::create_flatgeobuf(path.to_str().unwrap(), &schema, &FlatGeobufWriteOptions { index, limits }).unwrap();
+        w.write_features(&features[..2]).unwrap();
+        if index == FlatGeobufIndex::Required {
+            assert!(matches!(w.write_features(&features[2..]), Err(Error::ResourceLimit(_))));
+            assert!(w.finish().is_err());
+            assert!(!path.exists());
+        } else {
+            w.write_features(&features[2..]).unwrap();
+            w.finish().unwrap();
+            let data = contents(&path);
+            assert_eq!(header(&data).index_node_size(), 0);
+            let ids: Vec<_> = fgb::parse(&data).unwrap().features.iter().map(|f| f.attributes[0].as_i64().unwrap()).collect();
+            assert_eq!(ids, [2, 0, 9, 1]);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn writer_keeps_a_symlink_to_a_missing_file_and_writes_its_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("new.fgb");
+    let link = dir.path().join("out.fgb");
+    std::os::unix::fs::symlink("new.fgb", &link).unwrap();
+    let f = row(Some(Geometry::point(1.0, 2.0)), vec![]);
+    let mut w = writer(&link, &schema(Some(GeometryType::Point)), FlatGeobufIndex::Auto);
+    w.write_features(std::slice::from_ref(&f)).unwrap();
+    w.finish().unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(header(&contents(&target)).features_count(), 1);
+
+    // The inferred writer follows the same link.
+    std::fs::remove_file(&target).unwrap();
+    let mut layer = crate::Layer::new("points");
+    layer.push(f);
+    let mut w = FeatureWriter::create(link.to_str().unwrap(), &layer, None, &Default::default()).unwrap();
+    w.write(&layer).unwrap();
+    w.finish().unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(header(&contents(&target)).features_count(), 1);
+}
+
+#[test]
 fn declared_writer_refuses_lossy_values_and_dimensions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("invalid.fgb");

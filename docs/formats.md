@@ -1447,7 +1447,10 @@ geometry-column options to distinguish it from coordinate-like attributes.
   spatial index or `Disabled` for input order and no per-feature index bookkeeping. The inferred
   default and explicit `Auto` write an index when every feature has an XY bounding box and the
   layer contains at least one feature. Indexed output is in Hilbert order. Index construction
-  uses memory proportional to the number of features, subject to the explicit writer's limit.
+  uses memory proportional to the number of features, subject to the explicit writer's limit:
+  about 140 to 190 bytes per feature, so the default 512 MiB indexes roughly 2.8 to 3.8 million
+  features. Past that limit, `Auto` writes the layer unindexed in input order and `Required`
+  fails; raise `max_index_bytes` to index larger layers.
   Its other limits cover feature count, each feature's conservative encoded size and the
   combined size of the spool and staged output. The destination is replaced when the staged file
   is complete. See the Rust API documentation for declarations and admission limits.

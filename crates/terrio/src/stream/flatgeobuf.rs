@@ -3,11 +3,14 @@
 /// Spatial index policy for fixed-schema FlatGeobuf output.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FlatGeobufIndex {
-    /// Index if the layer has features and every feature has an XY bounding box.
+    /// Index if the layer has features, every feature has an XY bounding box, and the index
+    /// bookkeeping fits [`FlatGeobufWriteLimits::max_index_bytes`]. Otherwise write the layer
+    /// unindexed, in input order.
     #[default]
     Auto,
     /// Require an XY bounding box for each feature and write a packed R-tree.
-    /// Empty layers have no packed tree.
+    /// Empty layers have no packed tree. A write fails once the index bookkeeping exceeds
+    /// [`FlatGeobufWriteLimits::max_index_bytes`].
     Required,
     /// Omit the spatial index and store features in input order.
     Disabled,
@@ -19,6 +22,11 @@ pub enum FlatGeobufIndex {
 /// allocator overhead, and fixed I/O buffers are outside these limits. The defaults admit
 /// any feature count, 64 MiB per feature, 512 MiB of index bookkeeping, and 1 TiB of
 /// combined temporary disk space.
+///
+/// Indexing costs about 140 to 190 bytes of bookkeeping per feature, depending on buffer
+/// growth, so the default index budget indexes roughly 2.8 to 3.8 million features. Beyond
+/// that, [`FlatGeobufIndex::Auto`] writes unindexed output and [`FlatGeobufIndex::Required`]
+/// fails. Raise `max_index_bytes` to index larger layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlatGeobufWriteLimits {
     /// Maximum number of features admitted to the writer.
@@ -55,8 +63,8 @@ impl Default for FlatGeobufWriteLimits {
 /// writes. FlatGeobuf has no header flags for those constraints.
 ///
 /// An indexed file may reorder features in Hilbert order. With `Auto`, a feature
-/// with no bounding box disables indexing for the entire layer. Any index bookkeeping
-/// accumulated before that feature is still subject to the index limit.
+/// with no bounding box, or index bookkeeping beyond the index limit, disables indexing
+/// for the entire layer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FlatGeobufWriteOptions {
     /// Whether to write a packed R-tree.
@@ -162,12 +170,7 @@ mod sink {
         }
 
         fn new(path: &str, encoding: Encoding, track_rows: bool) -> Result<Self> {
-            let path = Path::new(path);
-            let path = match std::fs::symlink_metadata(path) {
-                Ok(_) => std::fs::canonicalize(path)?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
-                Err(e) => return Err(e.into()),
-            };
+            let path = resolve(Path::new(path))?;
             let spool = BufWriter::with_capacity(IO_BYTES, new_spool(&path)?);
             Ok(Self {
                 path,
@@ -186,8 +189,21 @@ mod sink {
                 return Err(Error::InvalidData("FlatGeobuf writer has already failed".into()));
             }
             let result = self.write_batch_inner(features);
-            self.failed = result.is_err();
+            if result.is_err() {
+                self.fail();
+            }
             result
+        }
+
+        /// Mark the writer failed and release its index rows and spooled features.
+        fn fail(&mut self) {
+            self.failed = true;
+            self.rows = None;
+            // Discard buffered bytes without flushing them, then truncate the spool.
+            if let Ok(file) = self.spool.get_ref().try_clone() {
+                drop(std::mem::replace(&mut self.spool, BufWriter::with_capacity(0, file)).into_parts());
+                let _ = self.spool.get_mut().set_len(0);
+            }
         }
 
         fn write_batch_inner(&mut self, features: &[Feature]) -> Result<()> {
@@ -230,8 +246,13 @@ mod sink {
                             }
                             self.rows = None;
                         }
-                        if let Some(rows) = &mut self.rows {
-                            rows.admit(self.count + 1, limits.max_index_bytes)?;
+                        if let Some(rows) = &mut self.rows
+                            && let Err(e) = rows.admit(self.count + 1, limits.max_index_bytes)
+                        {
+                            if options.index == FlatGeobufIndex::Required {
+                                return Err(e);
+                            }
+                            self.rows = None;
                         }
                         let bytes = encoder.encode(feature, self.count, size, &mut builder)?;
                         let spool_bytes = self.spool_bytes.saturating_add(bytes.len() as u64);
@@ -358,7 +379,7 @@ mod sink {
             if let Encoding::Declared { encoder, .. } = &self.encoding
                 && !encoder.accepts_fields(chunk.schema.fields())
             {
-                self.failed = true;
+                self.fail();
                 return Err(Error::InvalidData("FlatGeobuf chunk fields differ from the declared field names, order or types".into()));
             }
             self.write_batch(&chunk.features)
@@ -392,6 +413,26 @@ mod sink {
         path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
     }
 
+    /// Resolve the destination to an absolute path when the writer opens, so a later change of
+    /// working directory cannot move it. Follow symbolic links, including links to a missing
+    /// file, so the link itself is kept and its target is written.
+    #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
+    fn resolve(path: &Path) -> Result<PathBuf> {
+        let mut path = std::path::absolute(path)?;
+        for _ in 0..40 {
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    let target = std::fs::read_link(&path)?;
+                    path = std::path::absolute(parent(&path).join(target))?;
+                }
+                Ok(_) => return Ok(std::fs::canonicalize(&path)?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(Error::InvalidArgument(format!("too many levels of symbolic links at {}", path.display())))
+    }
+
     #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
     fn new_spool(path: &Path) -> Result<File> {
         Ok(tempfile::tempfile_in(parent(path))?)
@@ -404,7 +445,11 @@ mod sink {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o666));
+            // Never expose staged data more widely than the file it replaces.
+            match std::fs::metadata(path) {
+                Ok(metadata) => builder.permissions(metadata.permissions()),
+                Err(_) => builder.permissions(std::fs::Permissions::from_mode(0o666)),
+            };
         }
         let mut stage = builder.tempfile_in(parent(path))?;
         write(stage.as_file_mut())?;
@@ -413,6 +458,11 @@ mod sink {
         }
         stage.persist(path).map_err(|e| e.error)?;
         Ok(())
+    }
+
+    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+    fn resolve(path: &Path) -> Result<PathBuf> {
+        Ok(path.to_path_buf())
     }
 
     #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
