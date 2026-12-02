@@ -1,6 +1,7 @@
 """The performance matrix counts rounds, windows and needed bytes, and ranks only valid cases."""
 
 import json
+import math
 import os
 import struct
 import subprocess
@@ -107,6 +108,53 @@ def test_report_lists_mismatches_and_failures_apart_and_warns_on_mixed_machines(
     assert "values differ from GDAL (not ranked): 1\n  f32_none" in text
     assert "errors: 1\n  f64_deflate_p3" in text and "terrio exit 1" in text
     assert "different machines" in text
+
+
+def test_counts_flag_a_case_whose_bytes_requests_or_values_differ_from_the_base():
+    web = {**_sample(2), "requests": 3, "rounds": 2}
+    same = summarize({**_row(terrio=[web], base=[web]), "source": "http"})
+    # The base read 100 more bytes: flagged. Rounds alone may differ (they depend on timing).
+    more = summarize({**_row(terrio=[web], base=[{**web, "read_bytes": 200, "rounds": 1}]), "fixture": "f32_none", "source": "http"})
+    failed = summarize({**_row(terrio_error="exit 1"), "fixture": "f64_deflate_p3"})
+    # One request more, the same bytes: also a difference.
+    extra = summarize({**_row(terrio=[web], base=[{**web, "requests": 4}]), "fixture": "u8_rgb_jpeg", "source": "http"})
+    # The same I/O but other values read.
+    other = summarize({**_row(terrio=[web], base=[{**web, "sum": 11.0}]), "fixture": "u8_rgb_webp", "source": "http"})
+    # NaN sums (NaN values read) are the same values.
+    nan = summarize({**_row(terrio=[{**web, "sum": math.nan}], base=[{**web, "sum": math.nan}]), "fixture": "u8_classes", "source": "http"})
+    # terrio read, the base failed: not compared, its error listed.
+    no_base = summarize({**_row(terrio=[web], base_error="exit 2"), "fixture": "f32_lzw_p3", "source": "http"})
+    # The same count and sum, but other values (another order): the digests differ.
+    order = summarize({**_row(terrio=[{**web, "digest": "a"}], base=[{**web, "digest": "b"}]), "fixture": "u8_none", "access": "full", "source": "http"})
+    text = perf_matrix.counts_report([same, more, failed, extra, other, nan, no_base, order])
+    assert text.startswith("4 of 6 cases differ from the base (bytes, requests or values); 2 failed, not compared")
+    line = {x.split()[1] + " " + x.split()[2]: x for x in text.splitlines() if x.startswith("geotiff ")}
+    assert line["u8_none window"].split()[4:] == ["100", "3", "100", "3"]
+    assert line["f32_none window"].split()[4:] == ["100", "3", "200", "3", "DIFFERS"]
+    assert line["u8_rgb_jpeg window"].split()[4:] == ["100", "3", "100", "4", "DIFFERS"]
+    assert line["u8_rgb_webp window"].endswith("  VALUES DIFFER")
+    assert line["u8_classes window"].split()[4:] == ["100", "3", "100", "3"]
+    assert line["u8_none full"].endswith("  VALUES DIFFER")
+    assert line["f32_lzw_p3 window"].split()[4:] == ["100", "3", "not", "compared"]
+    # Columns line up: every compared row is as long before its mark.
+    compared = [x for x in text.splitlines() if x.startswith("geotiff ") and "not compared" not in x]
+    assert len({len(x.split("  DIFFERS")[0].split("  VALUES DIFFER")[0]) for x in compared}) == 1
+    assert "|" not in text and "**" not in text
+    assert "error: geotiff f64_deflate_p3 window local: terrio exit 1" in text
+    assert "error: geotiff f32_lzw_p3 window http: base exit 2" in text
+    # A terrio-only run prints its counts as `run` goes, and the base's, or its error.
+    assert "base KiB" in perf_matrix.fmt_row(same) and "error" not in perf_matrix.fmt_row(same)
+    assert perf_matrix.fmt_row(no_base).endswith("| base exit 2")
+
+
+def test_count_cases_name_one_fixture_and_valid_reads_each():
+    for fmt, fixture, access in perf_matrix.COUNT_CASES:
+        f = perf_matrix.FORMATS[fmt]
+        # `run --only` matches substrings: each case must select its fixture alone.
+        assert [n for n in f.FIXTURES if fixture in n] == [fixture], (fmt, fixture)
+        # Threaded reads' bytes vary with which thread fetches a shared block first.
+        assert set(access) <= set(perf_matrix.accesses(f)) and not any(a.startswith("threads") for a in access)
+    assert 15 <= sum(len(a) for _, _, a in perf_matrix.COUNT_CASES) <= 25
 
 
 def test_report_prints_the_http_link_and_warns_when_files_mix_links():
@@ -865,6 +913,44 @@ def test_run_rejects_invalid_measurement_limits(tmp_path, monkeypatch, option, v
         perf_matrix.main()
     assert exc.value.code == 2
     assert not (tmp_path / "geotiff").exists()
+
+
+@pytest.mark.parametrize("value", ["0", "nan"])
+def test_counts_rejects_an_invalid_timeout(tmp_path, monkeypatch, value):
+    monkeypatch.setattr(sys, "argv", ["perf_matrix.py", "counts", "--dir", str(tmp_path), "--out", str(tmp_path / "c"), "--timeout", value])
+    with pytest.raises(SystemExit) as exc:
+        perf_matrix.main()
+    assert exc.value.code == 2 and not (tmp_path / "c").exists()
+
+
+def test_counts_refuses_an_existing_out_directory(tmp_path, monkeypatch, capsys):
+    (tmp_path / "c").mkdir()
+    monkeypatch.setattr(sys, "argv", ["perf_matrix.py", "counts", "--dir", str(tmp_path), "--out", str(tmp_path / "c")])
+    with pytest.raises(SystemExit) as exc:
+        perf_matrix.main()
+    assert exc.value.code == 2 and "exists: choose another --out" in capsys.readouterr().err
+
+
+def test_counts_exits_1_when_no_case_was_compared(tmp_path, monkeypatch):
+    failed = summarize({**_row(terrio=[_sample(2)], base_error="exit 2"), "source": "http"})
+    monkeypatch.setattr(perf_matrix, "counts", lambda _: [failed])
+    monkeypatch.setattr(sys, "argv", ["perf_matrix.py", "counts", "--dir", str(tmp_path), "--out", str(tmp_path / "c"), "--base", str(tmp_path)])
+    with pytest.raises(SystemExit) as exc:
+        perf_matrix.main()
+    assert exc.value.code == 1
+
+
+def test_counts_lists_a_case_that_wrote_no_row_as_not_compared(tmp_path, monkeypatch):
+    # `run` writes no row for a read the fixture lacks (an overview of a file without levels)
+    monkeypatch.setattr(perf_matrix, "COUNT_CASES", [("geotiff", "u8_none", ["window", "overview"])])
+
+    def fake_run(a):
+        a.out.write_text(json.dumps({"machine": {}}) + "\n" + json.dumps(summarize({**_row(terrio=[_sample(2)]), "source": "http"})) + "\n")
+
+    monkeypatch.setattr(perf_matrix, "run", fake_run)
+    rows = perf_matrix.counts(SimpleNamespace(out=tmp_path, dir=tmp_path, timeout=60, base=None))
+    assert [(r["access"], "meta_error" in r) for r in rows] == [("window", False), ("overview", True)]
+    assert "geotiff u8_none overview http: meta not run" in perf_matrix.counts_report(rows)
 
 
 def test_operations_refuse_an_http_source(tmp_path, monkeypatch):
