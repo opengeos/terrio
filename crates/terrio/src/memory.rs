@@ -2001,6 +2001,14 @@ mod tests {
             assert!(files.iter().any(|(n, _)| n == ".zgroup"));
             let back = open_zarr_store(files).unwrap();
             assert_eq!(back.raster.data.to_f64_vec(), ds.raster.data.to_f64_vec());
+            // GDAL's COMPRESS creation option chooses the codec of a store written to memory too.
+            let options = RasterWriteOptions { creation_options: vec![("COMPRESS".into(), "ZSTD".into())], ..Default::default() };
+            let zipped = write_raster_bytes(&ds, "x.zarr", &options).unwrap();
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zipped.clone())).unwrap();
+            let zarray: serde_json::Value = serde_json::from_reader(zip.by_name("x.zarr/x/.zarray").unwrap()).unwrap();
+            assert_eq!(zarray["compressor"]["id"], "zstd");
+            let Dataset::Raster(back) = codec::open(zipped, "x.zip", &Default::default()).unwrap() else { panic!() };
+            assert_eq!(back.raster.data.to_f64_vec(), ds.raster.data.to_f64_vec());
         }
     }
 

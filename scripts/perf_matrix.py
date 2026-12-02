@@ -2541,11 +2541,12 @@ class ZarrWrite(GeoTiffWrite):
 
     Timed and compared as `GeoTiffWrite`'s cases, with `driver="Zarr"` and GDAL's Zarr driver;
     neither writer is given a chunk size, and both write 256 x 256 chunks (one band per chunk).
-    terrio's Zarr writer takes its codec from `compress` (`COMPRESS` in `options` is not read) and
-    writes ZSTD at level 1, so GDAL is given `ZSTD_LEVEL=1` (its default is 13); ZLIB and GZIP are
-    level 6 in both, given to GDAL as `ZLIB_LEVEL` and `GZIP_LEVEL`. GDAL writes ZLIB in Zarr v2 only. Sharding, Blosc and other chunk sizes are not
-    measured: terrio's writer has none of them. GDAL's Zarr writer runs on one thread whatever
-    `GDAL_NUM_THREADS` is; terrio compresses chunks on its thread pool, hence `v2_threads1`.
+    terrio's Zarr writer is given its codec as `compress` (it also reads `COMPRESS` in `options`)
+    and writes ZSTD at level 1, so GDAL is given `ZSTD_LEVEL=1` (its default is 13); ZLIB and GZIP
+    are level 6 in both, given to GDAL as `ZLIB_LEVEL` and `GZIP_LEVEL`. GDAL writes ZLIB in Zarr v2
+    only. Sharding, Blosc and other chunk sizes are not measured: terrio's writer has none of them.
+    GDAL's Zarr writer runs on one thread whatever `GDAL_NUM_THREADS` is; terrio compresses chunks
+    on its thread pool, hence `v2_threads1`.
 
     Known differences GDAL 3.13.3 makes, worked around or reported: it keeps a multi-band array's
     CRS in a PAM sidecar it does not read back, so the reference is then compared through a VRT

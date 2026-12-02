@@ -3259,8 +3259,9 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, compression: O
 }
 
 /// Writes a raster as a Zarr group (see the module's documentation), with GDAL's creation options
-/// `FORMAT` (`ZARR_V2`, the default, or `ZARR_V3`) and `GEOREFERENCING_CONVENTION` (`GDAL`,
-/// `SPATIAL_PROJ` or `CF`), and terrio's `OVERVIEW_LEVELS` and `OVERVIEW_RESAMPLING`.
+/// `FORMAT` (`ZARR_V2`, the default, or `ZARR_V3`), `COMPRESS` (`NONE`, `GZIP`, `ZSTD`, and `ZLIB`
+/// in v2; the `compression` argument takes precedence over it) and `GEOREFERENCING_CONVENTION`
+/// (`GDAL`, `SPATIAL_PROJ` or `CF`), and terrio's `OVERVIEW_LEVELS` and `OVERVIEW_RESAMPLING`.
 pub(crate) fn write_with(
     r: &Raster,
     nodata: Option<f64>,
@@ -3269,7 +3270,8 @@ pub(crate) fn write_with(
     co: &[(String, String)],
     band_metadata: &[crate::BandMetadata],
 ) -> Result<()> {
-    let opt = |key: &str| co.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
+    // The last of a repeated option wins, as in the GeoTIFF writer.
+    let opt = |key: &str| co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str());
     let version = match opt("FORMAT").map(str::to_ascii_uppercase).as_deref() {
         None | Some("ZARR_V2") | Some("V2") | Some("2") => Version::V2,
         Some("ZARR_V3") | Some("V3") | Some("3") => Version::V3,
@@ -3290,6 +3292,8 @@ pub(crate) fn write_with(
         Some(m) => crate::ops::Resampling::parse(m)?,
         None => crate::ops::Resampling::Nearest,
     };
+    // GDAL's `COMPRESS` creation option, unless the compression is given apart (as for GeoTIFF).
+    let compression = compression.or(opt("COMPRESS"));
     // Fail on an unknown compression before creating anything.
     compressor(compression, version)?;
     if memfs::exists(path) {
@@ -3688,6 +3692,40 @@ mod tests {
             assert_eq!(header.band_color_interp(1), "Alpha");
             assert_eq!(header.band_color_interp(2), "Undefined");
         }
+    }
+
+    /// GDAL's `COMPRESS` creation option chooses the codec, its name and value in any case, unless
+    /// the compression is given apart; an unknown codec is refused before anything is written.
+    #[test]
+    fn the_compress_creation_option_chooses_the_codec() {
+        let r = common::make_raster(2, 2, 1, RasterData::U8(vec![0, 1, 2, 3]), common::NO_GEOTRANSFORM, CrsInfo::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let co =
+            |format: &str, compress: &str| vec![("format".to_string(), format.to_string()), ("compress".to_string(), compress.to_string())];
+        let p = dir.path().join("v2.zarr");
+        write_with(&r, None, &p, None, &co("ZARR_V2", "zstd"), &[]).unwrap();
+        let meta: Value = serde_json::from_slice(&std::fs::read(p.join("v2/.zarray")).unwrap()).unwrap();
+        assert_eq!(meta["compressor"]["id"], json!("zstd"));
+        let p = dir.path().join("v3.zarr");
+        write_with(&r, None, &p, None, &co("ZARR_V3", "gzip"), &[]).unwrap();
+        let meta: Value = serde_json::from_slice(&std::fs::read(p.join("v3/zarr.json")).unwrap()).unwrap();
+        assert_eq!(meta["codecs"][1]["name"], json!("gzip"));
+        assert_eq!(read(&p).unwrap().raster.data_u8().unwrap(), &[0, 1, 2, 3]);
+        // The compression given apart wins, as for GeoTIFF.
+        let p = dir.path().join("both.zarr");
+        write_with(&r, None, &p, Some("ZSTD"), &co("ZARR_V3", "gzip"), &[]).unwrap();
+        let meta: Value = serde_json::from_slice(&std::fs::read(p.join("both/zarr.json")).unwrap()).unwrap();
+        assert_eq!(meta["codecs"][1]["name"], json!("zstd"));
+        // The last of a repeated option wins, as in the GeoTIFF writer.
+        let p = dir.path().join("twice.zarr");
+        let twice = [co("ZARR_V2", "NONE"), co("ZARR_V3", "zstd")].concat();
+        write_with(&r, None, &p, None, &twice, &[]).unwrap();
+        let meta: Value = serde_json::from_slice(&std::fs::read(p.join("twice/zarr.json")).unwrap()).unwrap();
+        assert_eq!(meta["codecs"][1]["name"], json!("zstd"));
+        let p = dir.path().join("x.zarr");
+        let e = write_with(&r, None, &p, None, &co("ZARR_V3", "lzma"), &[]).unwrap_err();
+        assert!(e.to_string().contains("'LZMA' is not supported"), "{e}");
+        assert!(!p.exists());
     }
 
     #[test]

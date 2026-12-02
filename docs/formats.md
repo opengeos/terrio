@@ -700,11 +700,12 @@ other dimensions, the last varying fastest, as GDAL numbers them, each band's po
 GDAL's `DIM_<name>_INDEX`, `DIM_<name>_VALUE` and `DIM_<name>_UNIT` band metadata (terrio's
 `BAND_<n>_DIM_<name>_...` items); only the chunks of the bands read are fetched
 (`terrio translate -b`). The creation
-options say how a written store is georeferenced and whether it holds overviews:
+options say how a written store is compressed and georeferenced and whether it holds overviews (the last of a repeated option wins):
 
 | Creation option | Values |
 |---|---|
 | `FORMAT` | `ZARR_V2` (default), `ZARR_V3` |
+| `COMPRESS` | `NONE` (default), `GZIP` or `ZSTD` (both versions), or `ZLIB` (alias `DEFLATE`) in v2 only; the compression given apart (`compress=`) wins |
 | `GEOREFERENCING_CONVENTION` | `GDAL` (default), `SPATIAL_PROJ` (GeoZarr, plus `_CRS` for GDAL 3.12), `CF` (rioxarray's `spatial_ref`) |
 | `OVERVIEW_LEVELS` | `2,4,8`..., or `AUTO` (halving until 256 pixels): `ovr_<N>x` groups and a `multiscales` layout, as GDAL lays out Zarr overviews |
 | `OVERVIEW_RESAMPLING` | `nearest` (default, sampled as `gdaladdo` samples), or any `terrio translate` method |
