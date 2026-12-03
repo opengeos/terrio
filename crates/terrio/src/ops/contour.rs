@@ -17,8 +17,9 @@
 //     alg/marching_squares/contour_generator.h (rows fed one at a time)
 //     alg/marching_squares/polygon_ring_appender.h
 //     alg/contour.cpp (GDALContourGenerateEx level setup and polygon writer)
-//   Line order and row-by-row output checked against GDAL 3.13.3, whose contour sources match
-//   these files.
+//   Reference version: GDAL 3.13.2. These files, alg/marching_squares/contour_generator.h and
+//   alg/marching_squares/point.h are byte-identical in GDAL 3.13.3, which the tests and
+//   conformance comparisons also run against.
 
 //! Contour lines and polygons from a raster band, read a row at a time. The marching-squares
 //! interpolation, nodata subdivision, line and ring assembly and polygon level setup follow
