@@ -6435,9 +6435,16 @@ following conditions:
     /// at the same quality: the tables are libjpeg's for `JCS_UNKNOWN`, the luminance ones for all.
     #[test]
     fn jpeg_tiles_of_two_and_four_bands_decode_as_their_bands_in_gray() {
-        for bands in [2, 4] {
+        // Gradients, then a constant band beside a noisy one: per-band statistics that differ
+        // strongly, which tables optimised per stream would tell apart.
+        for (bands, contrasted) in [(2, false), (4, false), (2, true), (4, true)] {
             let (cols, rows) = (45, 37);
-            let value = |b: usize, i: usize| ((i % cols) * 2 + (i / cols) * 2 + b * 20) as u8;
+            let noisy = |b: usize| contrasted && b == 1;
+            let value = move |b: usize, i: usize| match b {
+                0 if contrasted => 128,
+                1 if contrasted => ((i as u64).wrapping_mul(2_654_435_761) >> 13) as u8,
+                _ => ((i % cols) * 2 + (i / cols) * 2 + b * 20) as u8,
+            };
             let data: Vec<u8> = (0..bands).flat_map(|b| (0..cols * rows).map(move |i| value(b, i))).collect();
             let cfg = wbraster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
             let raster = Raster::from_data_native(cfg, RasterData::U8(data)).unwrap();
@@ -6451,7 +6458,10 @@ following conditions:
                     let gray = Raster::from_data_native(cfg, RasterData::U8((0..cols * rows).map(|i| value(b, i)).collect())).unwrap();
                     let gray = crate::LazyRaster::from_tiff_bytes(encode(&gray, &options).unwrap()).unwrap().unwrap().read().unwrap();
                     let band = &back[b * cols * rows..(b + 1) * cols * rows];
-                    assert_eq!(band, gray.raster.data.to_f64_vec(), "{bands} bands, band {b}, {tile_size:?}");
+                    assert_eq!(band, gray.raster.data.to_f64_vec(), "{bands} bands, band {b}, {tile_size:?}, {contrasted}");
+                    if noisy(b) {
+                        continue;
+                    }
                     // Lossy, but close.
                     let mean = band.iter().enumerate().map(|(i, v)| (v - f64::from(value(b, i))).abs()).sum::<f64>() / band.len() as f64;
                     assert!(mean <= 2.0, "{bands} bands, band {b}: mean error {mean}");
