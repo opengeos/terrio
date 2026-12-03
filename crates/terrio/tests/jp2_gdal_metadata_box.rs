@@ -169,6 +169,6 @@ fn gdal_metadata_box_after_the_codestream_is_read() {
     let eager = terrio::open_raster(after.to_str().unwrap()).unwrap();
     assert_eq!(eager.raster.metadata, pairs(&[("AFTER", "yes")]));
     // The image still reads as written.
-    let values = |r: &Raster| (0..128).map(|i| r.get(i / 64, (i % 64 / 8) as isize, (i % 8) as isize)).collect::<Vec<_>>();
+    let values = |r: &Raster| (0..128isize).map(|i| r.get(i / 64, i % 64 / 8, i % 8)).collect::<Vec<_>>();
     assert_eq!(values(&eager.raster), (0..128).map(f64::from).collect::<Vec<_>>());
 }
