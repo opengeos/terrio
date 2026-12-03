@@ -2316,6 +2316,11 @@ impl Reader {
         self.sources.values().chain(self.cached.values()).fold(0usize, |sum, source| sum.saturating_add(source.retained_bytes()))
     }
 
+    /// The bytes of the VRT's own buffers ([`retained_buffers`]) and of what its sources retain.
+    fn retained_with_sources(&self, values: &Vec<f64>, out: &Vec<f64>, inputs: &[Vec<f64>]) -> Result<usize> {
+        retained_buffers(values, out, inputs)?.checked_add(self.sources_retained()).ok_or_else(working_overflow)
+    }
+
     /// Gives back what the sources this reader keeps open retain ([`Reader::sources_retained`]).
     fn release_sources_retained(&mut self) {
         for source in self.sources.values_mut().chain(self.cached.values_mut()) {
@@ -2375,8 +2380,7 @@ impl Reader {
             let mut out = fallible::filled(n, layout.nodata.unwrap_or(0.), "a VRT band window")?;
             let destination = BandWindow { window, data_type: layout.data_type, level, resampled_composite };
             for (source, xml) in layout.sources.iter().zip(sources) {
-                let retained =
-                    retained_buffers(&values, &out, &inputs)?.checked_add(self.sources_retained()).ok_or_else(working_overflow)?;
+                let retained = self.retained_with_sources(&values, &out, &inputs)?;
                 let input = self.source_values(source, xml, destination, retained, &mut batch)?;
                 if element.attr("subClass") == Some("VRTDerivedRasterBand") {
                     let transfer = element
@@ -2404,8 +2408,7 @@ impl Reader {
                 }
             }
             if element.attr("subClass") == Some("VRTDerivedRasterBand") {
-                let retained =
-                    retained_buffers(&values, &out, &inputs)?.checked_add(self.sources_retained()).ok_or_else(working_overflow)?;
+                let retained = self.retained_with_sources(&values, &out, &inputs)?;
                 let needed = n.checked_mul(std::mem::size_of::<f64>()).and_then(|b| b.checked_add(retained));
                 check_working_set_or_clear_batch(needed, &mut batch)?;
                 out = derived(element, &inputs, out.len())?;
@@ -3496,17 +3499,26 @@ mod tests {
         assert_eq!(strip.raster.data.to_f64_vec(), expected);
         let strip_bytes = 128 * cols * 3;
         assert_eq!(vrt.retained_bytes(), strip_bytes - cols * 3, "the strip beyond one scanline");
-        // Band 2 of the strip's first row, under a working set that fits the read alone: with the
+        let expected_band = |b: usize, rows: std::ops::Range<usize>| -> Vec<f64> {
+            rows.flat_map(|r| (0..cols).map(move |c| f64::from((((r * cols + c) * 3 + b - 1) % 251) as u8))).collect()
+        };
+        let opened = || opens.load(std::sync::atomic::Ordering::Relaxed);
+        // Band 2 of the strip's last row, under a working set that fits the read alone: with the
         // strip counted it does not fit, so the strip is given back, and the row is read from the
         // scanline kept, without reopening the decoder.
         {
             let _limit = TestWorkingSetLimit::set(8 * 1024);
-            let row = vrt.read_window(Window::new(0, 0, cols, 1), &band(2)).unwrap();
-            let expected: Vec<f64> = (0..cols).map(|i| f64::from(((i * 3 + 1) % 251) as u8)).collect();
-            assert_eq!(row.raster.data.to_f64_vec(), expected);
+            let row = vrt.read_window(Window::new(0, 127, cols, 1), &band(2)).unwrap();
+            assert_eq!(row.raster.data.to_f64_vec(), expected_band(2, 127..128));
         }
         assert_eq!(vrt.retained_bytes(), 0);
-        assert_eq!(opens.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(opened(), 1);
+        // The strip read again once given back (the kept scanline is its last row): decoded anew
+        // from the first row, every row right.
+        let strip = vrt.read_window(Window::new(0, 0, cols, 128), &band(2)).unwrap();
+        assert_eq!(strip.raster.data.to_f64_vec(), expected_band(2, 0..128));
+        assert_eq!(opened(), 2);
+
         // Without room for the read itself, the read is refused as before.
         let _limit = TestWorkingSetLimit::set(64);
         assert!(matches!(vrt.read_window(Window::new(0, 0, cols, 1), &band(2)), Err(Error::ResourceLimit(_))));

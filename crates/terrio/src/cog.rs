@@ -590,11 +590,12 @@ impl WindowSource for SharedRaster {
     fn shared_clone(&self) -> Option<Box<dyn WindowSource>> {
         Some(Box::new(self.clone()))
     }
+    /// 0 while another handle reads the source, rather than waiting for that read.
     fn retained_bytes(&self) -> usize {
-        self.lock().map_or(0, |reader| reader.retained_bytes())
+        self.reader.try_lock().map_or(0, |reader| reader.retained_bytes())
     }
     fn release_retained(&mut self) {
-        if let Ok(mut reader) = self.lock() {
+        if let Ok(mut reader) = self.reader.try_lock() {
             reader.release_retained();
         }
     }
