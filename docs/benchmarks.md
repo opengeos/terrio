@@ -527,6 +527,36 @@ for its raster cache, with `TERRIO_CACHEMAX` set to the same 512 MiB so that bot
 caches have one budget. The other GDAL settings apply to GDAL; Terrio uses its own I/O policies.
 HTTP request and round counts therefore compare these configured workflows.
 
+The HTTP source is plain HTTP, which both tools read over HTTP/1.1. Terrio's client speaks
+HTTP/1.1 only. GDAL 3.13.3, with `GDAL_HTTP_VERSION` unset, negotiated HTTP/2 over TLS in the probe
+below, and over plain HTTP it sent HTTP/1.1 with no h2c upgrade. The matrix does not measure
+HTTP/2: over HTTPS, the probe found GDAL's requests, bytes and connections the same under both
+versions in every case but threaded GeoParquet reads, where they varied from sample to sample under
+either version, and it did not establish a difference in GDAL's times with 3 samples per case
+under load.
+
+The probe was a one-off run and is not kept in the repository, so it cannot be rerun from here. It
+used the matrix's own worker, reading over HTTPS from a local Python server that offered HTTP/2 and
+HTTP/1.1 with 20 ms latency. It ran twice. In the first run, the first response on a new connection
+waited two more round trips, to model TCP and TLS setup; a few reused client ports skipped that
+delay, which favours HTTP/1.1. The second run had no setup delay. GDAL ran with
+`GDAL_HTTP_VERSION=2TLS` and with `1.1`, 3 samples per case. The cases were a COG's window, 16
+windows, 4 and 8 threads, whole and overview reads, and a GeoParquet file's bbox, 16 bbox,
+threaded and whole reads.
+
+The counts, from the server's log, agreed in both runs, with the threaded GeoParquet exception
+above; the rounds of threaded reads also varied from sample to sample under either version. Over
+HTTP/2, GDAL still opened 12 connections for the COG's 4-thread read and 24 for 8 threads, and put
+at most 2 requests on one connection at once.
+
+In the run with the setup delay, GDAL's median times over HTTP/2 were 0.91 times HTTP/1.1's on the
+whole COG read and 0.99 to 1.25 times on the COG's window, 16-window, 4-thread and 8-thread reads
+and the GeoParquet bbox and 16-bbox reads (provisional: load 6 to 16 on 32 CPUs). The times of the
+other cases were not kept.
+
+The probe server itself differs by protocol in both directions: over HTTP/2 it sent a whole 56 MB
+file in 0.13 to 0.17 s against 0.16 to 0.19 s, and 30 sequential 1 MB ranges 7 to 12% slower.
+
 A local file is read from the OS page cache after its first read. `--source cold` adds a third
 source, on request: the local path, dropped from the page cache before each sample of each tool,
 without root. After its warm-up, the worker flushes each of the fixture's files (`fsync`) and
