@@ -79,7 +79,7 @@ def compare_contour_polygons(case, features):
                 a, b = np.asarray(ring, dtype=float), np.asarray(ring_reference, dtype=float)
                 if case["options"].get("with_z") and not np.all(a[:, 2] == fields["ELEV_MAX"]):
                     raise AssertionError("contour band Z does not equal its upper level")
-                maximum = max(maximum, float(np.abs(a[:, :2] - b[:, :2]).max(initial=0.0)))
+                maximum = max(maximum, float(np.hypot(*(a[:, :2] - b[:, :2]).T).max(initial=0.0)))
         x, y = parts_area(actual), parts_area(parts)
         area_error = max(area_error, abs(x - y) / max(y, 1e-300))
     if maximum > case["tolerance"] or area_error > 1e-10:
@@ -120,7 +120,7 @@ def compare(case, result):
                 raise AssertionError("contour Z does not equal its elevation")
             if len(a) != len(b):
                 raise AssertionError(f"contour line {fields.get('ID')} has {len(a)} vertices, GDAL's {len(b)}")
-            maximum = max(maximum, float(np.abs(a[:, :2] - b[:, :2]).max(initial=0.0)))
+            maximum = max(maximum, float(np.hypot(*(a[:, :2] - b[:, :2]).T).max(initial=0.0)))
         if maximum > case["tolerance"]:
             raise AssertionError(f"contour vertices differ by {maximum} (limit {case['tolerance']})")
         return (

@@ -2633,12 +2633,13 @@ the previous band that has a ring, as in GDAL. With `--3d` every vertex carries 
 level. Rings, their vertex order and orientation, holes and part order match GDAL 3.13.2; ring
 orientation is not normalized and rings can touch or be degenerate where GDAL's are.
 
-Interpolation follows GDAL's marching squares, including its exact-level perturbation, fixed
-saddle connectivity and nodata-boundary subdivision. Boundaries extend from pixel centres to
-pixel edges. The source CRS and full affine geotransform are retained. Lines are written in
-GDAL's order, direction and vertex order: each once no later row can extend it. Declared nodata values and non-finite pixels are excluded.
-`--nodata VALUE` overrides the nodata value; `--ignore-nodata` includes declared nodata as data.
-These two options cannot be combined. Non-finite pixels are always excluded.
+Interpolation follows GDAL's marching squares, including its exact-level perturbation, fixed saddle
+connectivity and nodata-boundary subdivision. Boundaries extend from pixel centres to pixel edges.
+The source CRS and full affine geotransform are retained. Lines are written in GDAL's order,
+direction and vertex order: each once no later row can extend it. Declared nodata values and
+non-finite pixels are excluded. `--nodata VALUE` overrides the nodata value; `--ignore-nodata`
+includes declared nodata as data. These two options cannot be combined. Non-finite pixels are
+always excluded.
 
 Levels derive from the raster's range as GDAL reads it: the band's `STATISTICS_MINIMUM` and
 `STATISTICS_MAXIMUM` metadata when both are present, otherwise its finite values other than the

@@ -17,11 +17,13 @@
 //     alg/marching_squares/contour_generator.h (rows fed one at a time)
 //     alg/marching_squares/polygon_ring_appender.h
 //     alg/contour.cpp (GDALContourGenerateEx level setup and polygon writer)
+//   Line order and row-by-row output checked against GDAL 3.13.3, whose contour sources match
+//   these files.
 
 //! Contour lines and polygons from a raster band, read a row at a time. The marching-squares
 //! interpolation, nodata subdivision, line and ring assembly and polygon level setup follow
-//! GDAL's `alg/marching_squares` and
-//! `GDALContourGenerateEx` (MIT, Copyright 2018 Oslandia and the GDAL authors; see `NOTICE`).
+//! GDAL's `alg/marching_squares` and `GDALContourGenerateEx` (MIT, Copyright 2018 Oslandia and
+//! the GDAL authors; see `NOTICE`).
 
 use crate::{Error, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, RasterDataset, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
