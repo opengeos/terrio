@@ -408,10 +408,14 @@ JPEG 2000 is decoded and encoded with the Rust port of OpenJPEG, the codec of GD
 driver, so pixels are GDAL's (Sentinel-2 L1C and L2A bands included). Georeferencing comes from
 the GeoJP2 box or the GMLJP2 box (Sentinel-2's), a 1-bit alpha channel is promoted to 0 and 255 as
 GDAL does. Files default to lossless output with a GeoJP2 box, and nodata in a `.aux.xml`
-sidecar. The dataset metadata GDAL keeps in a JP2's GDAL metadata box (an `xml ` box written with
-`WRITE_METADATA=YES`) is read, its default-domain items and its named domains, under any
-`.aux.xml` sidecar's; `WRITE_METADATA=YES` writes the dataset's default-domain items in that box
-rather than in the sidecar (but `AREA_OR_POINT`, which the GeoJP2 box describes). `QUALITY` is a percentage of uncompressed size, as in
+sidecar. The dataset metadata GDAL keeps in a JP2's GDAL metadata box (an `xml ` box written
+with `WRITE_METADATA=YES`) is read, its default-domain items and its named domains, under any
+`.aux.xml` sidecar's. `WRITE_METADATA=YES` writes the dataset's default-domain items in that box
+rather than in the sidecar, as GDAL does: without `AREA_OR_POINT`, which the GeoJP2 box
+describes, and without `TIFFTAG_RESOLUTIONUNIT`, `TIFFTAG_YRESOLUTION` and `Corder`, which stay
+in the sidecar (GDAL writes the resolution in a resolution box, which terrio does not write).
+Control characters other than tab, line feed and carriage return are dropped from the box, as
+GDAL drops them. `QUALITY` is a percentage of uncompressed size, as in
 [GDAL's JP2OpenJPEG driver](https://gdal.org/en/stable/drivers/raster/jp2openjpeg.html#creation-options),
 not a PSNR target: 25 requests roughly one quarter of the uncompressed size. Supply one
 percentage or up to 100 strictly increasing comma-separated percentages for progressive

@@ -700,19 +700,32 @@ fn gdal_metadata_box(b: &[u8]) -> Vec<common::PamDomain> {
     domains
 }
 
+/// Whether GDAL's JPEG 2000 drivers leave a dataset item out of their GDAL metadata box
+/// (`GDALJP2Metadata::CreateGDALMultiDomainMetadataXMLBox`): `AREA_OR_POINT`, which the GeoJP2
+/// box describes, `TIFFTAG_RESOLUTIONUNIT`, `TIFFTAG_YRESOLUTION` and `Corder`. GDAL keeps
+/// `TIFFTAG_XRESOLUTION` in the box (measured with GDAL 3.12.1).
+fn left_out_of_box(key: &str) -> bool {
+    ["AREA_OR_POINT", "TIFFTAG_RESOLUTIONUNIT", "TIFFTAG_YRESOLUTION", "Corder"].iter().any(|l| key.eq_ignore_ascii_case(l))
+}
+
+/// Text as GDAL's XML writer gives it in the box (`CPLEscapeString`, GDAL 3.12.1, measured):
+/// escaped, its control characters other than tab, line feed and carriage return dropped.
+fn box_text(s: &str) -> String {
+    let kept: String = s.chars().filter(|c| *c >= ' ' || matches!(c, '\t' | '\n' | '\r')).collect();
+    common::xml_escape(&kept)
+}
+
 /// The GDAL metadata box GDAL's JPEG 2000 drivers write with `WRITE_METADATA=YES` (GDAL 3.13.3
-/// `GDALJP2Metadata::CreateGDALMultiDomainMetadataXMLBox`): the dataset's default-domain items,
-/// but `AREA_OR_POINT`, the `TIFFTAG_` resolution items and `Corder`, which the file's other
-/// boxes describe; `None` when no item is left.
+/// `GDALJP2Metadata::CreateGDALMultiDomainMetadataXMLBox`): the dataset's default-domain items but
+/// those [`left_out_of_box`]; `None` when no item is left.
 fn gdal_metadata_box_payload(items: &[(String, String)]) -> Option<Vec<u8>> {
-    const LEFT_OUT: [&str; 5] = ["AREA_OR_POINT", "TIFFTAG_RESOLUTIONUNIT", "TIFFTAG_XRESOLUTION", "TIFFTAG_YRESOLUTION", "Corder"];
-    let items: Vec<_> = items.iter().filter(|(k, _)| !LEFT_OUT.iter().any(|l| k.eq_ignore_ascii_case(l))).collect();
+    let items: Vec<_> = items.iter().filter(|(k, _)| !left_out_of_box(k)).collect();
     if items.is_empty() {
         return None;
     }
     let mut xml = String::from("<GDALMultiDomainMetadata>\n  <Metadata>\n");
     for (key, value) in items {
-        xml.push_str(&format!("    <MDI key=\"{}\">{}</MDI>\n", common::xml_escape(key), common::xml_escape(value)));
+        xml.push_str(&format!("    <MDI key=\"{}\">{}</MDI>\n", box_text(key), box_text(value)));
     }
     xml.push_str("  </Metadata>\n</GDALMultiDomainMetadata>\n");
     // GDAL writes the text with its NUL.
@@ -722,12 +735,13 @@ fn gdal_metadata_box_payload(items: &[(String, String)]) -> Option<Vec<u8>> {
 }
 
 /// Whether `WRITE_METADATA` asks for the GDAL metadata box: given, and not `NO`, `FALSE`, `OFF` or
-/// `0`, the first one given counting, as GDAL's `CSLFetchBoolean` reads it.
+/// `0` (without regard to case), the first one given counting, as GDAL's `CSLFetchBoolean` and
+/// `CPLTestBool` read it: `WRITE_METADATA=anything` writes the box (GDAL 3.12.1, measured).
 fn writes_metadata_box(creation_options: &[(String, String)]) -> bool {
     creation_options
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("WRITE_METADATA"))
-        .is_some_and(|(_, v)| !["NO", "FALSE", "OFF", "0"].iter().any(|n| v.trim().eq_ignore_ascii_case(n)))
+        .is_some_and(|(_, v)| !["NO", "FALSE", "OFF", "0"].iter().any(|n| v.eq_ignore_ascii_case(n)))
 }
 
 /// The index of the alpha component, from the channel definition box (`jp2h/cdef`).
@@ -1637,8 +1651,13 @@ pub(crate) fn write(
     creation_options: &[(String, String)],
 ) -> Result<()> {
     common::write_replacing(path, to_bytes(r, georeferenced, geo_transform, band_metadata, creation_options)?)?;
-    // With `WRITE_METADATA=YES`, the dataset items are in the file, as GDAL keeps them.
-    let items = if writes_metadata_box(creation_options) { Vec::new() } else { sidecar_items(&r.metadata) };
+    // With `WRITE_METADATA=YES`, the dataset items are in the file, as GDAL keeps them. GDAL
+    // writes the resolution items the box leaves out in a resolution box, which terrio does not
+    // write: they stay in the sidecar.
+    let mut items = sidecar_items(&r.metadata);
+    if writes_metadata_box(creation_options) {
+        items.retain(|(k, _)| left_out_of_box(k));
+    }
     common::write_pam_with_bands(path, None, nodata, r.bands, &items, band_metadata, color_table)
 }
 
@@ -1786,7 +1805,7 @@ mod tests {
     #[test]
     fn gdal_metadata_box_payload_round_trips() {
         let items: Vec<(String, String)> =
-            [("AREA_OR_POINT", "Point"), ("tiffTag_XResolution", "72"), ("K", "a<b & \"c\""), ("Corder", "RPCL")]
+            [("AREA_OR_POINT", "Point"), ("tiffTag_YResolution", "72"), ("K", "a<b & \"c\"\u{1}\t"), ("Corder", "RPCL")]
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
@@ -1794,9 +1813,11 @@ mod tests {
         assert_eq!(payload.last(), Some(&0));
         assert_eq!(
             gdal_metadata_box(&jp2_box(b"xml ", &payload)),
-            vec![(String::new(), vec![("K".to_string(), "a<b & \"c\"".to_string())])]
+            vec![(String::new(), vec![("K".to_string(), "a<b & \"c\"\t".to_string())])]
         );
-        assert!(gdal_metadata_box_payload(&items[..1]).is_none());
+        assert!(gdal_metadata_box_payload(&items[..2]).is_none());
+        // GDAL keeps the X resolution in the box.
+        assert!(gdal_metadata_box_payload(&[("TIFFTAG_XRESOLUTION".into(), "72".into())]).is_some());
         let options = |v: &str| vec![("write_metadata".to_string(), v.to_string()), ("WRITE_METADATA".to_string(), "NO".to_string())];
         assert!(writes_metadata_box(&options("YES")) && writes_metadata_box(&options("anything")));
         assert!(!writes_metadata_box(&options("off")) && !writes_metadata_box(&[]));

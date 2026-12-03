@@ -116,6 +116,17 @@ fn write_metadata_puts_the_items_in_the_file() {
     assert!(dir.path().join("plain.jp2.aux.xml").exists());
     assert_eq!(terrio::open_raster_lazy(plain.to_str().unwrap()).unwrap().metadata(), pairs(&[("A_KEY", "a<&>\""), ("Z_KEY", "z")]));
 
+    // The resolution items GDAL keeps in a resolution box, which terrio does not write, stay in
+    // the sidecar.
+    let resolution = dir.path().join("resolution.jp2");
+    let options = RasterWriteOptions { creation_options: vec![("WRITE_METADATA".into(), "YES".into())], ..Default::default() };
+    terrio::write_raster_dataset(&dataset(&[("K", "v"), ("TIFFTAG_YRESOLUTION", "72")]), resolution.to_str().unwrap(), &options).unwrap();
+    assert!(dir.path().join("resolution.jp2.aux.xml").exists());
+    assert_eq!(
+        terrio::open_raster_lazy(resolution.to_str().unwrap()).unwrap().metadata(),
+        pairs(&[("K", "v"), ("TIFFTAG_YRESOLUTION", "72")])
+    );
+
     // `WRITE_METADATA=NO`, and a dataset of no items but AREA_OR_POINT, write no box.
     let options = RasterWriteOptions { creation_options: vec![("WRITE_METADATA".into(), "NO".into())], ..Default::default() };
     let no = dir.path().join("no.jp2");
