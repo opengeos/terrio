@@ -1400,8 +1400,76 @@ fn scale_hfa_color(v: f64) -> u8 {
 /// raster attribute table, matching GDAL 3.13.3's `HFAGetPCT` and `HFARasterAttributeTable`.
 /// Malformed descriptor trees degrade to no color table / no RAT; declared tables whose total
 /// storage exceeds the RAT memory budget return [`Error::ResourceLimit`].
+/// The most bytes of `GDAL_MetaData` values read from one table, a bound on what a file whose
+/// columns all name one large span can make the reader hold.
+const MAX_GDAL_METADATA_BYTES: usize = 64 << 20;
+
+/// The metadata items of the `GDAL_MetaData` table among `children` (the root's for the dataset, a
+/// layer's for its band), as GDAL's `HFAGetMetadata` reads them (GDAL 3.13.3): the first child
+/// so named (without regard to case) must be an `Edsc_Table` of one row; each of its
+/// `Edsc_Column`s whose name does not start with `#` and whose type is `string` is an item, the
+/// column's name its key and its first `maxNumChars - 1` bytes, up to a NUL, its value (empty
+/// for a column of no characters). Columns whose data cannot be read are skipped. An item replaces
+/// an earlier one of the same key (compared without case), and the items are sorted as GDAL's
+/// lists are ([`common::sort_metadata_items`]).
+fn gdal_metadata(file: &RawBackend, children: &[Node]) -> Vec<(String, String)> {
+    let mut items = Vec::new();
+    let Some(table) = children.iter().find(|c| c.name.eq_ignore_ascii_case("GDAL_MetaData")) else {
+        return items;
+    };
+    // `Edsc_Table` is `{1:lnumrows,}`.
+    if table.kind != "Edsc_Table" || table.data == 0 || table.data_size < 4 || file.u32_at(u64::from(table.data)).ok() != Some(1) {
+        return items;
+    }
+    let Ok(columns) = file.children(table) else {
+        return items;
+    };
+    let mut budget = MAX_GDAL_METADATA_BYTES;
+    // Item index by lower-case key: a later column of a key replaces the earlier one's item.
+    let mut keys: HashMap<String, usize> = HashMap::new();
+    for column in columns.iter().filter(|c| !c.name.starts_with('#') && c.data != 0 && c.data_size >= 14) {
+        // `Edsc_Column` is `{1:lnumRows,1:LcolumnDataPtr,1:e4:integer,real,complex,string,dataType,1:lmaxNumChars,}`.
+        let mut header = [0u8; 14];
+        if file.read_at(u64::from(column.data), &mut header).is_err() {
+            continue;
+        }
+        let data_ptr = i32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        let data_type = u16::from_le_bytes([header[8], header[9]]);
+        let max_chars = i32::from_le_bytes([header[10], header[11], header[12], header[13]]);
+        if data_type != 3 || data_ptr <= 0 {
+            continue;
+        }
+        let value = if max_chars <= 0 {
+            String::new()
+        } else {
+            // GDAL reads what the file holds of the value, and skips a column with nothing there.
+            let at = u64::from(data_ptr.unsigned_abs());
+            let len = (max_chars as u64).min(file.len().saturating_sub(at)) as usize;
+            if len == 0 || len > budget {
+                continue;
+            }
+            budget -= len;
+            let Ok(mut bytes) = file.read_vec(at, len, "GDAL_MetaData value") else { continue };
+            // The last of `maxNumChars` bytes is a terminator.
+            bytes.truncate(len.min(max_chars as usize - 1));
+            c_string(&bytes)
+        };
+        match keys.entry(column.name.to_ascii_lowercase()) {
+            std::collections::hash_map::Entry::Occupied(at) => items[*at.get()] = (column.name.clone(), value),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(items.len());
+                items.push((column.name.clone(), value));
+            }
+        }
+    }
+    common::sort_metadata_items(&mut items);
+    items
+}
+
 fn read_descriptor_table(file: &RawBackend, children: &[Node], layer_type: u16) -> Result<(Vec<[u8; 4]>, Option<RasterAttributeTable>)> {
-    let Some(table) = children.iter().find(|c| c.kind == "Edsc_Table") else {
+    // GDAL finds the table by its name, `Descriptor_Table`: another `Edsc_Table`, such as the
+    // `GDAL_MetaData` one, holds no color table or attribute table.
+    let Some(table) = children.iter().find(|c| c.kind == "Edsc_Table" && c.name.eq_ignore_ascii_case("Descriptor_Table")) else {
         return Ok((Vec::new(), None));
     };
     let table_type = if layer_type == 0 { RatTableType::Thematic } else { RatTableType::Athematic };
@@ -2150,13 +2218,14 @@ fn open_source(
             return Err(Error::Unsupported("Imagine layers of different types are not supported".into()));
         }
         let (palette, rat) = read_descriptor_table(&file, &children, parsed.layer_type)?;
-        let mut items = Vec::new();
+        // GDAL sets the `GDAL_MetaData` items, then the layer type over them.
+        let mut items = gdal_metadata(&file, &children);
         if let Some(lt) = match parsed.layer_type {
             0 => Some("thematic"),
             1 => Some("athematic"),
             _ => None,
         } {
-            items.push(("LAYER_TYPE".to_string(), lt.to_string()));
+            common::set_metadata_items(&mut items, &[("LAYER_TYPE".to_string(), lt.to_string())]);
         }
         let color_interp = if !palette.is_empty() { Some("Palette".to_string()) } else { None };
         let band_color_table = if layer_idx == 0 {
@@ -2251,6 +2320,7 @@ fn open_source(
     }
     header.color_table = color_table;
     header.band_metadata = band_metadata;
+    header.raster.metadata = gdal_metadata(&file, &root_children);
 
     let inner = HfaInner { base: base_layers, data_type, complex, base_sample_bits, block_size, has_geotransform, overviews, inputs };
     Ok((inner, header))
@@ -2721,6 +2791,56 @@ mod tests {
         off
     }
 
+    /// A `GDAL_MetaData` table of `columns` (name, `Edsc_Column` data type, value bytes at the
+    /// column's data pointer, `maxNumChars`) and `rows` rows; returns the file and the table node.
+    fn gdal_metadata_table(rows: u32, columns: &[(&str, u16, &[u8], i32)]) -> (Arc<RawBackend>, Node) {
+        let mut b = vec![0u8; 16];
+        let table_data = b.len() as u32;
+        b.extend(rows.to_le_bytes());
+        let mut next = 0;
+        for (name, data_type, value, max_chars) in columns.iter().rev() {
+            let value_at = b.len() as u32;
+            b.extend_from_slice(value);
+            let column_at = b.len() as u32;
+            b.extend(1u32.to_le_bytes());
+            b.extend(if value.is_empty() { 0 } else { value_at }.to_le_bytes());
+            b.extend(data_type.to_le_bytes());
+            b.extend(max_chars.to_le_bytes());
+            next = push_test_node(&mut b, next, 0, column_at, 14, name.as_bytes(), b"Edsc_Column");
+        }
+        let bin = push_test_node(&mut b, next, 0, 0, 0, b"#Bin_Function#", b"Edsc_BinFunction");
+        let table = push_test_node(&mut b, 0, bin, table_data, 4, b"gdal_metadata", b"Edsc_Table");
+        let file = RawBackend::from_bytes(b);
+        let node = file.node(table).unwrap();
+        (file, node)
+    }
+
+    #[test]
+    fn gdal_metadata_reads_string_columns_as_gdal_does() {
+        let (file, table) = gdal_metadata_table(
+            1,
+            &[
+                ("ZED", 3, b"last\0", 5),
+                ("#Hidden", 3, b"no\0", 3),
+                ("number", 0, b"\x01\0\0\0", 4),
+                ("Key", 3, b"first\0", 6),
+                // Read up to `maxNumChars - 1` bytes, without the NUL a writer may leave out.
+                ("Cut", 3, b"abcdef", 4),
+                ("key", 3, b"second\0", 7),
+                ("Empty", 3, b"ignored", 0),
+                // A column without data is skipped.
+                ("Gone", 3, b"", 8),
+            ],
+        );
+        assert_eq!(
+            gdal_metadata(&file, &[table]),
+            [("Cut", "abc"), ("Empty", ""), ("key", "second"), ("ZED", "last")].map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+        // A table of other than one row holds no items, as GDAL reads it.
+        let (file, table) = gdal_metadata_table(2, &[("Key", 3, b"v\0", 2)]);
+        assert!(gdal_metadata(&file, &[table]).is_empty());
+    }
+
     #[test]
     fn projection_x_takes_priority_over_generic_emif_string() {
         let wgs84 = b"GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433],AUTHORITY[\"EPSG\",\"4326\"]]\0";
@@ -2829,6 +2949,7 @@ mod tests {
         b[1712..1716].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
         let kind = b"Edsc_Table";
         b[1788..1788 + kind.len()].copy_from_slice(kind);
+        b[1724..1724 + 16].copy_from_slice(b"Descriptor_Table");
         let ds = read_temp_file(&b).unwrap();
         assert_eq!(ds.raster.data.to_f64_vec(), vec![17.0]);
         assert!(ds.color_table.is_empty());
@@ -2853,6 +2974,7 @@ mod tests {
         b[500..504].copy_from_slice(&(table_at as u32).to_le_bytes());
         // Edsc_Table node: first child at cols_base.
         b[table_at + 12..table_at + 16].copy_from_slice(&(cols_base as u32).to_le_bytes());
+        b[table_at + 24..table_at + 24 + 16].copy_from_slice(b"Descriptor_Table");
         b[table_at + 88..table_at + 88 + 10].copy_from_slice(b"Edsc_Table");
         // Shared Edsc_Column data block: col_rows = 1_000_000, data_ptr = 0, raw_type = 3 (String), max_chars = 0.
         b[data_at..data_at + 4].copy_from_slice(&1_000_000u32.to_le_bytes());
@@ -2906,6 +3028,7 @@ mod tests {
 
         b[500..504].copy_from_slice(&(table_at as u32).to_le_bytes());
         b[table_at + 12..table_at + 16].copy_from_slice(&(cols_base as u32).to_le_bytes());
+        b[table_at + 24..table_at + 24 + 16].copy_from_slice(b"Descriptor_Table");
         b[table_at + 88..table_at + 88 + 10].copy_from_slice(b"Edsc_Table");
         for (i, name) in col_names.iter().enumerate() {
             let at = cols_base + i * col_stride;

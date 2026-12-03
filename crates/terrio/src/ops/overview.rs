@@ -570,9 +570,9 @@ pub const DEFAULT_MAX_EAGER_BYTES: u64 = 256 << 20;
 
 /// Configuration option bounding decoded pixel bytes when building external overviews for formats
 /// read only eagerly into memory (non-negative integer byte count; `0` refuses eager-only formats;
-/// unset defaults to [`DEFAULT_MAX_EAGER_BYTES`]). It bounds the eager sources a VRT keeps open
-/// together, closing cached ones to make room; the items of a `STACIT:` mosaic are each bounded
-/// on their own, not together. It refuses a raster before decoding its pixels
+/// unset defaults to [`DEFAULT_MAX_EAGER_BYTES`]). It bounds the eager sources a VRT, or the
+/// items a `STACIT:` mosaic, keeps open together, closing held ones to make room (a mosaic opens
+/// the items it reads at once one at a time under it). It refuses a raster before decoding its pixels
 /// where its reader checks the dimensions its header declares; other eager readers are refused
 /// once decoded.
 pub const MAX_EAGER_BYTES_OPTION: &str = "TERRIO_OVERVIEW_MAX_EAGER_BYTES";
