@@ -986,7 +986,8 @@ impl LazyRaster {
     /// Attaches the `.ovr` beside a local raster, even under
     /// `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR`, which keeps an ordinary open from reading it:
     /// for an external refresh over an extent, which keeps that `.ovr`'s pixels outside it
-    /// (`ops::overview`). A GeoTIFF's when it has no overviews of its own; another format's as
+    /// (`ops::overview`). A GeoTIFF's is attached without checking for internal overviews: the
+    /// caller refuses a GeoTIFF that has them first. Another format's is attached as
     /// [`LazyRaster::find_sidecar_ovr`] attaches it (in place of a VRT's or JPEG 2000 file's own
     /// levels), unless already attached.
     pub(crate) fn attach_managed_ovr(&mut self, path: &str) -> Result<()> {
