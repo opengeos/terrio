@@ -1645,12 +1645,15 @@ fn check_working_set(bytes: Option<usize>) -> Result<()> {
             return Err(working_overflow());
         };
         if b > limit {
-            return Err(Error::ResourceLimit(format!("a VRT working set is too large to allocate: {b} bytes exceeds test limit {limit}")));
+            return Err(Error::ResourceLimit(format!("{WORKING_SET_REFUSAL}: {b} bytes exceeds test limit {limit}")));
         }
         return Ok(());
     }
-    fallible::check_usable(bytes, || "a VRT working set is too large to allocate".into()).map(|_| ()).map_err(Error::ResourceLimit)
+    fallible::check_usable(bytes, || WORKING_SET_REFUSAL.into()).map(|_| ()).map_err(Error::ResourceLimit)
 }
+
+/// The start of the message of a read refused for its working set ([`check_working_set`]).
+const WORKING_SET_REFUSAL: &str = "a VRT working set is too large to allocate";
 
 /// Check `base_bytes` together with any cached batch buffers; if the cached batches alone push the
 /// working set over the limit, discard them and recheck `base_bytes` alone so reads that fit
@@ -1801,7 +1804,7 @@ fn apply_source_dataset(
 }
 
 fn working_overflow() -> Error {
-    Error::ResourceLimit("a VRT working set is too large to allocate".into())
+    Error::ResourceLimit(WORKING_SET_REFUSAL.into())
 }
 
 fn retained_buffers(values: &Vec<f64>, out: &Vec<f64>, inputs: &[Vec<f64>]) -> Result<usize> {
@@ -2330,7 +2333,7 @@ impl Reader {
 
     /// Reads `bands` of `window` of `description`, counting what its open sources retain in its
     /// working set ([`Reader::sources_retained`]). A read refused for its working set while they
-    /// retain memory gives that memory back and is tried once more.
+    /// retain memory gives that memory back and is tried once more; other refusals are not retried.
     fn read_description(
         &mut self,
         description: &VirtualRaster,
@@ -2340,7 +2343,7 @@ impl Reader {
         resampled_composite: bool,
     ) -> Result<RasterData> {
         match self.read_description_once(description, window, bands, level, resampled_composite) {
-            Err(Error::ResourceLimit(_)) if self.sources_retained() > 0 => {
+            Err(Error::ResourceLimit(message)) if message.starts_with(WORKING_SET_REFUSAL) && self.sources_retained() > 0 => {
                 self.release_sources_retained();
                 self.read_description_once(description, window, bands, level, resampled_composite)
             }

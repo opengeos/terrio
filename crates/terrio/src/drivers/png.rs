@@ -315,9 +315,8 @@ impl crate::cog::WindowSource for PngWindow {
         stream.as_ref().map_or(0, |s| s.row_buf.capacity().saturating_sub(self.line_size))
     }
 
-    /// Keeps the strip's last scanline as the cached row, so that the cached rows still end where
-    /// the decoder stands (`cached_start + cached_len == next_row`, which reads rely on), and the
-    /// stream's position.
+    /// Keeps only the strip's last scanline, as the cached row, so the cached rows still end where
+    /// the decoder stands (`cached_start + cached_len == next_row`, which reads rely on).
     fn release_retained(&mut self) {
         let line_size = self.line_size;
         let slot = self.stream.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
