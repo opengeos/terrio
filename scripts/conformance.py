@@ -862,25 +862,31 @@ def suite_raster_manage(ctx):
         suite.cases.append(Case("raster management", "Non-GeoTIFF external overviews across formats", TOLERANCE if code == 0 else DIFFERS,
                                 "Exact dimensions, band counts, masks and integer samples across VRT, PNG, JPEG, JP2, Imagine and ENVI; Float32 absolute tolerance 1e-4"
                                 if code == 0 else tail(out or err)))
-        code, out, err = run([
-            "cargo", "test", "--release", "-p", "terrio", "--test", "external_overviews",
-            "gdal_parity_for_partial_external_refreshes_of_vrt_and_png", "--", "--ignored", "--exact", "--nocapture",
-        ])
-        # The test prints a `PARITY OK: <ovr> <method> ...` line for each source and method that
-        # agrees, so each method's case stands on its own lines (a failure stops the test).
-        agreed = re.findall(r"PARITY OK: \S+\s+(\w+) partial refresh", out + err)
-        reference = ("VRT and PNG .ovr refreshed over an extent after the source changed, against gdaladdo "
-                     "--partial-refresh-from-projwin (GDAL refuses it under -ro; the PNG's reference is a VRT over it)")
-        suite.cases.append(Case("raster management", "Partial external refreshes of VRT and PNG (average)",
-                                IDENTICAL if agreed.count("average") == 2 else DIFFERS,
-                                f"{reference}: both levels identical, every band"
-                                if agreed.count("average") == 2 else tail(out or err)))
-        # Only the first nearest level is compared, so the case names it.
-        suite.cases.append(Case("raster management", "Partial external refreshes of VRT and PNG (nearest, first level)",
-                                IDENTICAL if agreed.count("nearest") == 2 else DIFFERS,
-                                f"{reference}: first level identical; the second level is not compared, as GDAL's differs over "
-                                "the extent from its own whole refresh (also for GeoTIFF), while Terrio's equals its whole refresh"
-                                if agreed.count("nearest") == 2 else tail(out or err)))
+        # The comparison also builds VRTs with gdalbuildvrt and reads GDAL's levels with osgeo.
+        if shutil.which("gdalbuildvrt") and importlib.util.find_spec("osgeo"):
+            code, out, err = run([
+                "cargo", "test", "--release", "-p", "terrio", "--test", "external_overviews",
+                "gdal_parity_for_partial_external_refreshes_of_vrt_and_png", "--", "--ignored", "--exact", "--nocapture",
+            ])
+            # The test prints a `PARITY OK: <ovr> <method> ...` line for each source and method that
+            # agrees, so each method's case stands on its own lines (a failure stops the test).
+            agreed = re.findall(r"PARITY OK: \S+\s+(\w+) partial refresh", out + err)
+            reference = ("VRT and PNG .ovr refreshed over an extent after the source changed, against gdaladdo "
+                         "--partial-refresh-from-projwin (GDAL refuses it under -ro; the PNG's reference is a VRT over it)")
+            suite.cases.append(Case("raster management", "Partial external refreshes of VRT and PNG (average)",
+                                    IDENTICAL if agreed.count("average") == 2 else DIFFERS,
+                                    f"{reference}: both levels identical, every band"
+                                    if agreed.count("average") == 2 else tail(out or err)))
+            # Only the first nearest level is compared, so the case names it.
+            suite.cases.append(Case("raster management", "Partial external refreshes of VRT and PNG (nearest, first level)",
+                                    IDENTICAL if agreed.count("nearest") == 2 else DIFFERS,
+                                    f"{reference}: first level identical; the second level is not compared, as GDAL's differs over "
+                                    "the extent from its own whole refresh (also for GeoTIFF), while Terrio's equals its whole refresh"
+                                    if agreed.count("nearest") == 2 else tail(out or err)))
+        else:
+            for method in ("average", "nearest, first level"):
+                suite.cases.append(Case("raster management", f"Partial external refreshes of VRT and PNG ({method})", NOT_COMPARED,
+                                        "Needs gdalbuildvrt and GDAL's Python bindings"))
     else:
         suite.cases.append(Case("raster management", "EHdr external overview round trips", NOT_COMPARED,
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
