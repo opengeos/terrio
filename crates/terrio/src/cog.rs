@@ -1974,13 +1974,18 @@ impl LazyRaster {
         let mut ds = self.read_window(window, &WindowOptions::default())?;
         // The whole image of a source read whole with its dataset's metadata items (which a
         // window leaves out), as its driver reads it eagerly.
-        // The metadata domains a VRT declares describe the whole image too, as GDAL reports them.
+        // The metadata domains a VRT declares describe the whole image too, as GDAL reports them,
+        // as do the dataset domains of a JPEG 2000 file's GDAL metadata box (its
+        // `IMAGE_STRUCTURE`, which describes how the image read is stored, aside).
         if let Inner::Source(header, source) = &self.inner {
             if source.whole_read_keeps_metadata() {
                 ds.raster.metadata = header.raster.metadata.clone();
             }
             if header.driver == RasterDriver::VRT {
                 ds.metadata_domains = header.metadata_domains.clone();
+            } else if header.driver == RasterDriver::JP2 {
+                let named = header.metadata_domains.iter().filter(|(band, name, _)| band.is_none() && name != "IMAGE_STRUCTURE");
+                ds.metadata_domains.extend(named.cloned());
             }
         }
         Ok(ds)

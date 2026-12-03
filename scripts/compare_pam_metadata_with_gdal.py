@@ -12,13 +12,16 @@ file: dataset and band ``<Metadata>``, band ``<Description>``, ``<Scale>``, ``<O
 ``info`` does not list) and each band's ``description``, ``offset``, ``scale``, ``unit`` and
 default-domain ``metadata``, exactly. Of a real file, only what its sidecar declares is compared.
 Items a file holds itself (an ERDAS Imagine file's ``GDAL_MetaData`` tables, layer names and
-``LAYER_TYPE``) are compared with GDAL's sidecars off (``GDAL_PAM_ENABLED=NO``), as is a GeoTIFF
-copy terrio writes of the file against ``gdal_translate``'s.
+``LAYER_TYPE``; a JPEG 2000 file's GDAL metadata box, written with ``WRITE_METADATA=YES``) are
+compared with GDAL's sidecars off (``GDAL_PAM_ENABLED=NO``), as is a GeoTIFF copy terrio writes of
+the file against ``gdal_translate``'s; so are the box's named domains (through the Python bindings,
+when installed) and the box of a JPEG 2000 copy terrio writes with ``WRITE_METADATA=YES``.
 
 Usage: ``compare_pam_metadata_with_gdal.py DATA_DIR [--terrio PATH] [--json]``.
 """
 
 import argparse
+import importlib.util
 import json
 import subprocess
 import tempfile
@@ -89,7 +92,7 @@ def sidecar_raster(root, driver, ext):
     return path
 
 
-def in_file_raster(root, driver, ext, options=()):
+def in_file_raster(root, driver, ext, options=(), data_type=gdal.GDT_Float32):
     """The dataset of issue #1461, written without a sidecar: what it holds is in the file.
 
     Args:
@@ -97,14 +100,16 @@ def in_file_raster(root, driver, ext, options=()):
         driver: GDAL's driver name.
         ext: The file extension.
         options: Creation options.
+        data_type: The bands' GDAL data type.
 
     Returns:
         The raster's path.
     """
     path = root / f"in_file_{driver}.{ext}"
-    mem = gdal.GetDriverByName("MEM").Create("", 32, 32, 2, gdal.GDT_Float32)
+    mem = gdal.GetDriverByName("MEM").Create("", 32, 32, 2, data_type)
     mem.SetGeoTransform([100, 1, 0, 200, 0, -1])
     mem.SetMetadataItem("DS_KEY", "ds_value")
+    mem.SetMetadataItem("DOM_KEY", "dom_value", "MY_DOMAIN")
     for b in (1, 2):
         band = mem.GetRasterBand(b)
         band.Fill(b)
@@ -316,9 +321,11 @@ def main():
 
         records.append(record("PAM PNG copy written by terrio", copied))
 
-        # Items a file holds itself (issue #1461), read with sidecars off on both sides.
-        for driver, ext in (("HFA", "img"),):
-            path = in_file_raster(root, driver, ext)
+        # Items a file holds itself (issue #1461), read with sidecars off on both sides: an
+        # Imagine file's, and the dataset's of a JPEG 2000 file's GDAL metadata box.
+        in_file = (("HFA", "img", (), gdal.GDT_Float32), ("JP2OpenJPEG", "jp2", ("WRITE_METADATA=YES",), gdal.GDT_UInt16))
+        for driver, ext, options, data_type in in_file:
+            path = in_file_raster(root, driver, ext, options, data_type)
             records.append(
                 record(f"In-file {driver} metadata", lambda p=path: differences(without_pam(summary_gdal, p), summary_terrio(args.terrio, p)))
             )
@@ -332,9 +339,49 @@ def main():
                     gdal.Translate(str(theirs), str(source))
                 finally:
                     gdal.SetConfigOption("GDAL_PAM_ENABLED", None)
-                return differences(without_pam(summary_gdal, theirs), without_pam(summary_gdal, ours))
+                expected, actual = without_pam(summary_gdal, theirs), without_pam(summary_gdal, ours)
+                # gdal_translate's GeoTIFF copy of a JPEG 2000 file declares AREA_OR_POINT=Area
+                # (GDAL 3.12.1), which the JPEG 2000 file does not list among its items and
+                # terrio's copy does not declare: a known difference of the copy's raster type,
+                # with or without the box, not of the items the file holds.
+                if driver == "JP2OpenJPEG":
+                    for summary in (expected, actual):
+                        summary["metadata"].pop("AREA_OR_POINT", None)
+                return differences(expected, actual)
 
             records.append(record(f"In-file {driver} metadata copied to GTiff by terrio", copied_in_file))
+
+        # The named domains of the JPEG 2000 box, through the Python bindings when installed.
+        def jp2_domains():
+            import terrio
+
+            path = root / "in_file_JP2OpenJPEG.jp2"
+            gdal.SetConfigOption("GDAL_PAM_ENABLED", "NO")
+            try:
+                ds = gdal.Open(str(path))
+                expected = {d: ds.GetMetadata(d) for d in ds.GetMetadataDomainList() or [] if d not in ("", "IMAGE_STRUCTURE", "DERIVED_SUBDATASETS")}
+            finally:
+                ds = None
+                gdal.SetConfigOption("GDAL_PAM_ENABLED", None)
+            domains = terrio.open_raster(str(path), lazy=True).metadata_domains
+            actual = {d: dict(items) for band, d, items in domains if band == 0 and d != "IMAGE_STRUCTURE"}
+            return [] if actual == expected else [dict(domains=dict(gdal=expected, other=actual))]
+
+        if importlib.util.find_spec("terrio") is None:
+            records.append(dict(name="In-file JP2OpenJPEG metadata domains", not_compared="the terrio Python package is not installed"))
+        else:
+            records.append(record("In-file JP2OpenJPEG metadata domains", jp2_domains))
+
+        # A JPEG 2000 file terrio writes with WRITE_METADATA=YES holds the items GDAL reads.
+        def written_box():
+            source, copy = root / "in_file_JP2OpenJPEG.jp2", root / "box_copy.jp2"
+            subprocess.run([args.terrio, "convert", str(source), str(copy), "--co", "WRITE_METADATA=YES"], capture_output=True, text=True, check=True)
+            # Sidecar items are compared elsewhere: only the box is read here.
+            copy.with_name(copy.name + ".aux.xml").unlink(missing_ok=True)
+            expected, actual = without_pam(summary_gdal, source), without_pam(summary_gdal, copy)
+            return [] if expected["metadata"] == actual["metadata"] else [dict(dataset=dict(gdal=expected["metadata"], other=actual["metadata"]))]
+
+        records.append(record("JP2 GDAL metadata box written by terrio", written_box))
     data = Path(args.data)
     real = 0
     for aux in sorted(data.rglob("*.aux.xml")) if data.is_dir() else []:

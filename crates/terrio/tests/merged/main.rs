@@ -82,6 +82,8 @@ mod hyperspectral;
 mod identify_features;
 #[path = "../io_hardening.rs"]
 mod io_hardening;
+#[path = "../jp2_gdal_metadata_box.rs"]
+mod jp2_gdal_metadata_box;
 #[path = "../jts_behavior.rs"]
 mod jts_behavior;
 #[path = "../layer_selection.rs"]

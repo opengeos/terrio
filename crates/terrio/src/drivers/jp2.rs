@@ -6,6 +6,7 @@
 //
 // Derived from (translated to Rust and modified):
 //   GDAL v3.13.3:
+//     gcore/gdaljp2abstractdataset.cpp
 //     gcore/gdaljp2metadata.cpp
 
 //! JPEG 2000 (`.jp2`, `.j2k`), coded with `openjp2`, a pure-Rust port of OpenJPEG (the codec
@@ -673,6 +674,62 @@ fn boxes(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
     out
 }
 
+/// The start of the text of the XML box GDAL writes its metadata in (`WRITE_METADATA=YES`).
+const GDAL_METADATA_BOX: &[u8] = b"<GDALMultiDomainMetadata>";
+
+/// The most metadata elements read from a GDAL metadata box.
+const MAX_GDAL_METADATA_ELEMENTS: usize = 1 << 20;
+
+/// The metadata domains of the GDAL metadata box of a JP2 file, as GDAL 3.13.3 reads them
+/// (`GDALJP2Metadata::ReadBoxes`, `GDALJP2AbstractDataset::LoadJP2Metadata`): the first top-level
+/// `xml ` box whose text starts with `<GDALMultiDomainMetadata>`, read up to its first NUL, its
+/// `<Metadata>` domains read as `GDALMultiDomainMetadata::XMLInit` reads them
+/// ([`common::pam_metadata`]): the default one named `""`. GDAL takes every domain but
+/// `IMAGE_STRUCTURE`, which the codestream describes. Empty when there is no such box or its XML
+/// does not parse.
+fn gdal_metadata_box(b: &[u8]) -> Vec<common::PamDomain> {
+    let Some((_, payload)) = boxes(b).into_iter().find(|(t, p)| t == b"xml " && p.starts_with(GDAL_METADATA_BOX)) else {
+        return Vec::new();
+    };
+    let text = &payload[..payload.iter().position(|&c| c == 0).unwrap_or(payload.len())];
+    let Ok(root) = crate::drivers::vector::xml::parse_limited(&String::from_utf8_lossy(text), MAX_GDAL_METADATA_ELEMENTS) else {
+        return Vec::new();
+    };
+    let mut domains = common::pam_metadata(&root);
+    domains.retain(|(name, _)| !name.eq_ignore_ascii_case("IMAGE_STRUCTURE"));
+    domains
+}
+
+/// The GDAL metadata box GDAL's JPEG 2000 drivers write with `WRITE_METADATA=YES` (GDAL 3.13.3
+/// `GDALJP2Metadata::CreateGDALMultiDomainMetadataXMLBox`): the dataset's default-domain items,
+/// but `AREA_OR_POINT`, the `TIFFTAG_` resolution items and `Corder`, which the file's other
+/// boxes describe; `None` when no item is left.
+fn gdal_metadata_box_payload(items: &[(String, String)]) -> Option<Vec<u8>> {
+    const LEFT_OUT: [&str; 5] = ["AREA_OR_POINT", "TIFFTAG_RESOLUTIONUNIT", "TIFFTAG_XRESOLUTION", "TIFFTAG_YRESOLUTION", "Corder"];
+    let items: Vec<_> = items.iter().filter(|(k, _)| !LEFT_OUT.iter().any(|l| k.eq_ignore_ascii_case(l))).collect();
+    if items.is_empty() {
+        return None;
+    }
+    let mut xml = String::from("<GDALMultiDomainMetadata>\n  <Metadata>\n");
+    for (key, value) in items {
+        xml.push_str(&format!("    <MDI key=\"{}\">{}</MDI>\n", common::xml_escape(key), common::xml_escape(value)));
+    }
+    xml.push_str("  </Metadata>\n</GDALMultiDomainMetadata>\n");
+    // GDAL writes the text with its NUL.
+    let mut payload = xml.into_bytes();
+    payload.push(0);
+    Some(payload)
+}
+
+/// Whether `WRITE_METADATA` asks for the GDAL metadata box: given, and not `NO`, `FALSE`, `OFF` or
+/// `0`, the first one given counting, as GDAL's `CSLFetchBoolean` reads it.
+fn writes_metadata_box(creation_options: &[(String, String)]) -> bool {
+    creation_options
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("WRITE_METADATA"))
+        .is_some_and(|(_, v)| !["NO", "FALSE", "OFF", "0"].iter().any(|n| v.trim().eq_ignore_ascii_case(n)))
+}
+
 /// The index of the alpha component, from the channel definition box (`jp2h/cdef`).
 fn alpha_channel(b: &[u8]) -> Option<usize> {
     let header = boxes(b).into_iter().find(|(t, _)| t == b"jp2h")?.1;
@@ -999,6 +1056,13 @@ impl Jp2Window {
         ds.set_geo_transform(gt.unwrap_or([0.0, 1.0, 0.0, h as f64, 0.0, -1.0]));
         ds.geotransform_present = Some(gt.is_some());
         ds.metadata_domains = image_structure(&header.precisions, alpha, inspected.reversibility);
+        for (name, items) in gdal_metadata_box(&boxes_bytes) {
+            if name.is_empty() {
+                ds.raster.metadata = items;
+            } else {
+                ds.metadata_domains.push((None, name, items));
+            }
+        }
         if !palette {
             let associations = color_associations(&boxes_bytes, bands);
             ds.band_metadata = color_interpretation(&boxes_bytes, bands)
@@ -1252,6 +1316,10 @@ fn levels(w: usize, h: usize, tile: (u32, u32), resolutions: u32) -> (Vec<(usize
 impl crate::cog::WindowSource for Jp2Window {
     fn geotransform_present(&self) -> Option<bool> {
         Some(self.referenced)
+    }
+    /// The items of the GDAL metadata box describe the whole image, as an eager read gives them.
+    fn whole_read_keeps_metadata(&self) -> bool {
+        true
     }
     /// JPEG 2000 resolutions retain their component precision (GDAL 3.13.3 NBITS).
     fn level_sample_bits(&self, overview: Option<usize>) -> Option<u16> {
@@ -1569,7 +1637,9 @@ pub(crate) fn write(
     creation_options: &[(String, String)],
 ) -> Result<()> {
     common::write_replacing(path, to_bytes(r, georeferenced, geo_transform, band_metadata, creation_options)?)?;
-    common::write_pam_with_bands(path, None, nodata, r.bands, &sidecar_items(&r.metadata), band_metadata, color_table)
+    // With `WRITE_METADATA=YES`, the dataset items are in the file, as GDAL keeps them.
+    let items = if writes_metadata_box(creation_options) { Vec::new() } else { sidecar_items(&r.metadata) };
+    common::write_pam_with_bands(path, None, nodata, r.bands, &items, band_metadata, color_table)
 }
 
 /// The dataset items a JP2's `.aux.xml` sidecar records: all but `AREA_OR_POINT`, which GDAL's
@@ -1580,7 +1650,8 @@ pub(crate) fn sidecar_items(items: &[(String, String)]) -> Vec<(String, String)>
 }
 
 /// Encodes a raster as a JP2 file with a GeoJP2 box, unless it has neither a
-/// geotransform (`georeferenced` false, `GEOREFERENCED=NO`) nor a CRS.
+/// geotransform (`georeferenced` false, `GEOREFERENCED=NO`) nor a CRS. With `WRITE_METADATA=YES`,
+/// the dataset's metadata items go in a GDAL metadata box (see [`gdal_metadata_box_payload`]).
 /// Full affine transforms use the embedded TIFF matrix (reference: GDAL 3.13.3).
 pub(crate) fn to_bytes(
     r: &Raster,
@@ -1671,6 +1742,11 @@ pub(crate) fn to_bytes(
         uuid.extend(tiff);
         put(b"uuid", &uuid);
     }
+    if writes_metadata_box(creation_options)
+        && let Some(payload) = gdal_metadata_box_payload(&r.metadata)
+    {
+        put(b"xml ", &payload);
+    }
     put(b"jp2c", &codestream);
     Ok(out)
 }
@@ -1678,6 +1754,53 @@ pub(crate) fn to_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A top-level box of `typ` holding `payload`.
+    fn jp2_box(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend(typ);
+        out.extend(payload);
+        out
+    }
+
+    #[test]
+    fn gdal_metadata_box_is_read_as_gdal_reads_it() {
+        let mut b = jp2_box(b"xml ", b"<?xml version=\"1.0\"?><other><Metadata><MDI key=\"X\">x</MDI></Metadata></other>");
+        // Items sorted by key, the later of a key (compared without case) kept, the text read up to
+        // its NUL; IMAGE_STRUCTURE and XML-document domains left out.
+        b.extend(jp2_box(
+            b"xml ",
+            b"<GDALMultiDomainMetadata><Metadata><MDI key=\"Z\">z</MDI><MDI key=\"b\">1</MDI><MDI key=\"B\">2</MDI></Metadata>\
+              <Metadata domain=\"IMAGE_STRUCTURE\"><MDI key=\"NBITS\">3</MDI></Metadata>\
+              <Metadata domain=\"xml:doc\" format=\"xml\"><doc/></Metadata>\
+              <Metadata domain=\"D\"><MDI key=\"k\">v</MDI></Metadata></GDALMultiDomainMetadata>\0trailing",
+        ));
+        // A second GDAL metadata box is ignored, as GDAL ignores it.
+        b.extend(jp2_box(b"xml ", b"<GDALMultiDomainMetadata><Metadata><MDI key=\"Second\">s</MDI></Metadata></GDALMultiDomainMetadata>"));
+        let owned = |items: &[(&str, &str)]| items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        assert_eq!(gdal_metadata_box(&b), vec![(String::new(), owned(&[("B", "2"), ("Z", "z")])), ("D".to_string(), owned(&[("k", "v")]))]);
+        // Unparsable XML gives nothing.
+        assert!(gdal_metadata_box(&jp2_box(b"xml ", b"<GDALMultiDomainMetadata><Metadata><MDI key=")).is_empty());
+    }
+
+    #[test]
+    fn gdal_metadata_box_payload_round_trips() {
+        let items: Vec<(String, String)> =
+            [("AREA_OR_POINT", "Point"), ("tiffTag_XResolution", "72"), ("K", "a<b & \"c\""), ("Corder", "RPCL")]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        let payload = gdal_metadata_box_payload(&items).unwrap();
+        assert_eq!(payload.last(), Some(&0));
+        assert_eq!(
+            gdal_metadata_box(&jp2_box(b"xml ", &payload)),
+            vec![(String::new(), vec![("K".to_string(), "a<b & \"c\"".to_string())])]
+        );
+        assert!(gdal_metadata_box_payload(&items[..1]).is_none());
+        let options = |v: &str| vec![("write_metadata".to_string(), v.to_string()), ("WRITE_METADATA".to_string(), "NO".to_string())];
+        assert!(writes_metadata_box(&options("YES")) && writes_metadata_box(&options("anything")));
+        assert!(!writes_metadata_box(&options("off")) && !writes_metadata_box(&[]));
+    }
 
     /// Eager JPEG 2000 reads retain their precision metadata (GDAL 3.13.3 NBITS).
     #[test]
