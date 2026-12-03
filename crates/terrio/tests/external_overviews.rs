@@ -12,6 +12,18 @@ fn write(path: &std::path::Path, cols: usize, rows: usize, value: impl Fn(usize)
     terrio::write_raster_dataset(&RasterDataset::new(r, false), path.to_str().unwrap(), &options).unwrap();
 }
 
+/// The interpreter with GDAL's Python bindings for the GDAL comparisons: `TERRIO_PYTHON`, else
+/// the `python3` in `TERRIO_GDAL_BIN` when there is one (as a conda environment provides it), else
+/// `python3` on PATH.
+fn gdal_python() -> String {
+    if let Ok(python) = std::env::var("TERRIO_PYTHON") {
+        return python;
+    }
+    let bin = std::env::var("TERRIO_GDAL_BIN").unwrap_or_default();
+    let beside = std::path::Path::new(&bin).join("python3");
+    if !bin.is_empty() && beside.is_file() { beside.to_string_lossy().into_owned() } else { "python3".into() }
+}
+
 fn overview(path: &std::path::Path, w: Window) -> Vec<f64> {
     let mut r = terrio::open_raster_lazy(path.to_str().unwrap()).unwrap();
     r.read_window(w, &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap().raster.data.to_f64_vec()
@@ -1959,8 +1971,7 @@ fn gdal_parity_for_partial_external_refreshes_of_vrt_and_png() {
     let tool = |name: &str| {
         if gdal_bin.is_empty() { name.to_string() } else { std::path::Path::new(&gdal_bin).join(name).to_string_lossy().into_owned() }
     };
-    // The interpreter is `TERRIO_PYTHON` (else `python3` on PATH), never one in `TERRIO_GDAL_BIN`.
-    let python = std::env::var("TERRIO_PYTHON").unwrap_or_else(|_| "python3".into());
+    let python = gdal_python();
     let run = |exe: &str, args: &[&str]| {
         let program = if exe == python { exe.to_string() } else { tool(exe) };
         let out = Command::new(program).args(args).output().unwrap_or_else(|e| panic!("{exe}: {e}"));
@@ -2725,9 +2736,7 @@ for tag in ["gd", "tr"]:
 "#,
         td = dir.path().to_str().unwrap()
     );
-    // `TERRIO_PYTHON` names the interpreter with GDAL's bindings; else `python3` (in
-    // `TERRIO_GDAL_BIN` when it is set, as conda environments provide it).
-    let python = std::env::var("TERRIO_PYTHON").unwrap_or_else(|_| "python3".into());
+    let python = gdal_python();
     run_program(&python, &["-c", &py_script]);
 
     let formats = [
@@ -2855,8 +2864,7 @@ fn gdal_parity_for_interleaved_jpeg_and_jpeg_xl_overviews_of_jpeg_2000() {
         if gdal_bin.is_empty() { name.to_string() } else { std::path::Path::new(&gdal_bin).join(name).to_string_lossy().into_owned() }
     };
     let run = |exe: &str, args: &[&str]| Command::new(tool(exe)).args(args).output().unwrap_or_else(|e| panic!("{exe}: {e}"));
-    // The interpreter is not one of GDAL's programs: it is run as named, not from TERRIO_GDAL_BIN.
-    let python = std::env::var("TERRIO_PYTHON").unwrap_or_else(|_| "python3".into());
+    let python = gdal_python();
     let run_python = |args: &[&str]| Command::new(&python).args(args).output().unwrap_or_else(|e| panic!("{python}: {e}"));
     let dir = tempfile::tempdir().unwrap();
     let (w, h) = (300usize, 213usize);

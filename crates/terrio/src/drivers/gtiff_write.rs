@@ -61,7 +61,9 @@ pub(crate) struct CodecParams {
     pub jpeg_ycbcr: bool,
     /// JPEG XL: the first three samples of a pixel of 4 or more are RGB colour channels (else the
     /// first is gray), as libtiff's JPEG XL codec reads `PHOTOMETRIC=RGB`; [`Level::sparse_image`]
-    /// sets it from the layout. Three samples are always RGB, one gray.
+    /// sets it from the layout. Three samples are always RGB, one gray, whatever the photometric
+    /// (as Terrio wrote them before 4 or more samples followed it), so 3 samples under
+    /// `PHOTOMETRIC=MINISBLACK`, such as UInt16 by default, are an RGB codestream.
     pub jxl_rgb: bool,
     /// JPEG XL: the extra channels (by bit, from the first after the colour channels) that are
     /// alpha, as the layout's `ExtraSamples` say; the others are optional channels.
