@@ -493,6 +493,21 @@ pub(crate) fn convert(r: &Raster, to: DataType) -> Raster {
     out
 }
 
+/// `r` converted to `to` (rounded and saturated, see [`convert`]), with a warning that
+/// names the type `driver` cannot hold and the type written. GDAL 3.13.3's PNG and JPEG drivers
+/// warn before they convert a type they cannot write. They differ from terrio in the type written:
+/// GDAL writes those PNG types as Byte where terrio writes UInt16, and writes Int16 and UInt16
+/// JPEGs as 12-bit (UInt16 with no type warning) where terrio writes Byte.
+pub(crate) fn convert_with_warning(r: &Raster, to: DataType, driver: &str) -> Raster {
+    let name = crate::info::gdal_type_name;
+    crate::warnings::warn(format!(
+        "{driver} driver doesn't support data type {}: written as {}, rounded and saturated to its range",
+        name(r.data_type),
+        name(to)
+    ));
+    convert(r, to)
+}
+
 /// Whether a type is an integer type.
 pub(crate) fn is_int(t: DataType) -> bool {
     !matches!(t, DataType::F32 | DataType::F64)

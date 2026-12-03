@@ -141,8 +141,8 @@ pub(crate) fn write(
     let (bytes, written_bands) = encode_with_bands(r, options)?;
     let georeferenced = common::georeferenced(options);
     common::write_replacing(path, bytes)?;
-    super::png::remove_stale_world_file(r, path, georeferenced)?;
-    super::png::write_world_file(r, path, georeferenced)?;
+    super::world_file::remove_stale_world_file(r, path, georeferenced)?;
+    super::world_file::write_world_file(r, path, georeferenced)?;
     let band_metadata = &band_metadata[..band_metadata.len().min(written_bands)];
     common::write_pam_with_bands(path, Some(&r.crs), nodata, written_bands, &r.metadata, band_metadata, &[])
 }
@@ -291,7 +291,7 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
             data[b * n + i] = *value;
         }
     }
-    let gt = super::png::read_world_file(path);
+    let gt = super::world_file::read_world_file(path);
     let raster =
         common::make_raster(cols, rows, bands, RasterData::U8(data), gt.unwrap_or(common::NO_GEOTRANSFORM), Default::default(), None)?;
     let mut ds = RasterDataset::with_driver(raster, RasterDriver::WEBP, false);
