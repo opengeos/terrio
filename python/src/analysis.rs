@@ -75,7 +75,15 @@ fn contour(
         max_field_name: max_field_name.into(),
         layer_name: layer_name.into(),
     };
-    let mut src = crate::ops::input_lazy_raster(py, src)?;
+    let opened = crate::ops::input_lazy_raster(py, src);
+    // With the GDAL backend, a path only GDAL reads (`GDAL:` or a format the native readers
+    // refuse) is read whole, as `open_raster` reads it.
+    #[cfg(feature = "gdal")]
+    let opened = opened.or_else(|error| match crate::ops::raster_path(src)? {
+        Some(_) => input_raster(py, src).map(|ds| terrio::LazyRaster::from(std::sync::Arc::unwrap_or_clone(ds))),
+        None => Err(error),
+    });
+    let mut src = opened?;
     let inner = py.detach_result(|| lines::contour_lazy(&mut src, &options)).py()?;
     Ok(PyLayer::from(inner))
 }

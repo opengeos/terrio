@@ -702,7 +702,12 @@ fn parse_contour_level(text: &str) -> std::result::Result<f64, String> {
 
 pub fn contour(a: ContourArgs) -> Result<()> {
     // Read by window a strip of rows at a time: a large DEM is never held whole.
-    let mut src = super::quiet(|| terrio::open_raster_lazy(&a.input))?;
+    let opened = super::quiet(|| terrio::open_raster_lazy(&a.input));
+    // With the GDAL backend, inputs only GDAL reads (a `GDAL:` path, or a format the native
+    // readers refuse) are read whole, as `open_raster` reads them.
+    #[cfg(feature = "gdal")]
+    let opened = opened.or_else(|_| super::quiet(|| terrio::open_raster(&a.input)).map(terrio::LazyRaster::from));
+    let mut src = opened?;
     let options = terrio::ops::contour::ContourOptions {
         band: a.band,
         interval: a.interval,
