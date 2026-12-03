@@ -818,7 +818,7 @@ both clients address virtual-hosted; `buildings_est` is
 whose bucket name has dots, so both address it path-style. The other fixtures are in no bucket and
 are skipped. The objects are the ones `fixtures` downloads and pins by size and SHA-256 (the bucket
 objects' own SHA-256 equalled the pins on 3 December 2026), and `fixtures` must have run: the
-local copy gives the bytes a read needs and the warm-up file. Before a fixture's samples, the
+local copy gives the metadata and the warm-up file. Before a fixture's samples, the
 runner checks with an unsigned `HEAD` that the object still has its pinned size and `ETag`; an
 object whose size or `ETag` differs, or that cannot be reached, is that case's error. Values are compared as for the other sources.
 
