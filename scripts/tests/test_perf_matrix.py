@@ -2192,6 +2192,77 @@ def test_cli_reference_command_times_out(monkeypatch):
     assert time.perf_counter() - start < 5
 
 
+def test_cli_native_tool_runs_the_binary_and_gdal_reads_over_vsicurl(tmp_path, monkeypatch):
+    """GDAL's program opens an HTTP source through `/vsicurl/`; terrio's command is the binary of the native tool's environment."""
+    import shutil
+
+    monkeypatch.setattr(perf_matrix.Cli, "program", staticmethod(lambda name: shutil.which(name)))
+    out = tmp_path / "out.txt"
+    perf_matrix.Cli.command("gdal", ["echo", "{src}"], "http://127.0.0.1:1/a.tif", out, worker=False)
+    assert out.read_text() == "/vsicurl/http://127.0.0.1:1/a.tif\n"
+    perf_matrix.Cli.command("gdal", ["echo", "{src}"], "/data/a.tif", out, worker=False)
+    assert out.read_text() == "/data/a.tif\n"
+    monkeypatch.setenv("PERF_MATRIX_TERRIO_BIN", shutil.which("echo"))
+    perf_matrix.Cli.command("terrio", ["info", "{src}"], "http://127.0.0.1:1/a.tif", out, worker=False)
+    assert out.read_text() == "info http://127.0.0.1:1/a.tif\n"
+
+
+def test_the_native_binary_is_a_tool_of_its_own_with_its_environment(tmp_path, monkeypatch):
+    """`--terrio-bin` adds a `native` tool, whose worker alone is given the binary, recorded in the head."""
+    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["info"], EXT=".tif", meta=lambda *_: {"need_bytes": 1},
+                           axes=lambda _: {})
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)
+    monkeypatch.setattr(perf_matrix, "machine", lambda: {"machine": {"on_ac": True}})
+    monkeypatch.setattr(perf_matrix, "report", lambda _: "recorded")
+    monkeypatch.setattr(perf_matrix, "_settled_log", lambda: [])
+    monkeypatch.setenv("PERF_MATRIX_TERRIO_BIN", "/elsewhere/terrio")  # the user's: no tool's but the native one
+    binary = tmp_path / "terrio"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    envs = {}
+
+    def worker(cmd, env=None, **_kwargs):
+        if cmd[-1] == "--version":
+            return SimpleNamespace(returncode=0, stdout="terrio 9.9.9\n", stderr="")
+        envs[json.loads(cmd[-1])["tool"]] = env.get("PERF_MATRIX_TERRIO_BIN")
+        return SimpleNamespace(returncode=0, stdout=json.dumps(_sample(1)), stderr="")
+
+    monkeypatch.setattr(perf_matrix.subprocess, "run", worker)
+    args = SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True, samples=1, base=None,
+                           out=tmp_path / "results.jsonl", source=["local"], allow_battery=False, access=None, timeout=1,
+                           terrio_bin=binary)
+    perf_matrix.run(args)
+    assert envs == {"terrio": None, "gdal": None, "native": str(binary)}
+    head, row = [json.loads(x) for x in args.out.read_text().splitlines()]
+    assert head["machine"]["native"] == f"{binary} terrio 9.9.9"
+    assert row["native"]["total_s"] == 1 and row["native_ratio"] == 1
+
+
+def test_the_native_binary_is_refused_where_terrio_is_not_its_command(tmp_path, monkeypatch, capsys):
+    """`--terrio-bin` is for `cli` and `cli-vector`, whose commands it runs; MCP tool calls stay local."""
+    for argv, error in ((["--format", "mcp", "--terrio-bin", "/bin/true"], "--terrio-bin: mcp does not run terrio's commands"),
+                        (["--format", "geotiff", "--terrio-bin", "/bin/true"], "--terrio-bin: geotiff does not run terrio's commands"),
+                        (["--format", "mcp", "--source", "http"], "--source http: mcp runs from local")):
+        monkeypatch.setattr(sys, "argv", ["perf_matrix.py", "run", "--dir", str(tmp_path), *argv])
+        with pytest.raises(SystemExit) as exc:
+            perf_matrix.main()
+        assert exc.value.code == 2 and error in capsys.readouterr().err
+
+
+def test_native_ratio_and_output_comparison():
+    """The binary's time is a ratio to GDAL's of its own; its failure leaves terrio's ratio; its output mismatch labels the case."""
+    ok = {"tol": 0, "n": 1, "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "mismatch": None}
+    row = summarize(_row(terrio=[{**_sample(2), "compare": ok}], gdal=[_sample(1)], native=[{**_sample(0.5), "compare": ok}]))
+    assert (row["time_ratio"], row["native_ratio"], row["values"]) == (2, 0.5, "exact")
+    assert "native" in perf_matrix.fmt_row(row)
+    failed = summarize(_row(terrio=[{**_sample(2), "compare": ok}], gdal=[_sample(1)], native_error="exit 1"))
+    assert failed["time_ratio"] == 2 and "native_ratio" not in failed
+    bad = {**ok, "mismatch": "size [2, 4] vs GDAL's [4, 2]"}
+    differ = summarize(_row(terrio=[{**_sample(2), "compare": ok}], gdal=[_sample(1)], native=[{**_sample(0.5), "compare": bad}]))
+    assert differ["values"] == "DIFFER: size [2, 4] vs GDAL's [4, 2]" and "native_ratio" not in differ
+    assert "native output differs" in perf_matrix.fmt_row(differ)  # the binary's output, not the Python entry's
+
+
 def test_cli_refuses_a_gdalinfo_of_another_version(tmp_path, monkeypatch):
     """GDAL's programs must be the bindings' GDAL, which writes and compares the references."""
     gdal = pytest.importorskip("osgeo.gdal")
