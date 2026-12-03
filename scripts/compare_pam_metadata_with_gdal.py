@@ -11,6 +11,9 @@ file: dataset and band ``<Metadata>``, band ``<Description>``, ``<Scale>``, ``<O
 ``gdalinfo -json``: the dataset's default-domain items (``TIFFTAG_*`` aside, which terrio's
 ``info`` does not list) and each band's ``description``, ``offset``, ``scale``, ``unit`` and
 default-domain ``metadata``, exactly. Of a real file, only what its sidecar declares is compared.
+Items a file holds itself (an ERDAS Imagine file's ``GDAL_MetaData`` tables, layer names and
+``LAYER_TYPE``) are compared with GDAL's sidecars off (``GDAL_PAM_ENABLED=NO``), as is a GeoTIFF
+copy terrio writes of the file against ``gdal_translate``'s.
 
 Usage: ``compare_pam_metadata_with_gdal.py DATA_DIR [--terrio PATH] [--json]``.
 """
@@ -84,6 +87,55 @@ def sidecar_raster(root, driver, ext):
         band.SetUnitType("m")
     ds = None
     return path
+
+
+def in_file_raster(root, driver, ext, options=()):
+    """The dataset of issue #1461, written without a sidecar: what it holds is in the file.
+
+    Args:
+        root: The directory to write in.
+        driver: GDAL's driver name.
+        ext: The file extension.
+        options: Creation options.
+
+    Returns:
+        The raster's path.
+    """
+    path = root / f"in_file_{driver}.{ext}"
+    mem = gdal.GetDriverByName("MEM").Create("", 32, 32, 2, gdal.GDT_Float32)
+    mem.SetGeoTransform([100, 1, 0, 200, 0, -1])
+    mem.SetMetadataItem("DS_KEY", "ds_value")
+    for b in (1, 2):
+        band = mem.GetRasterBand(b)
+        band.Fill(b)
+        band.SetDescription(f"band{b}_desc")
+        band.SetMetadataItem("NETCDF_DIM_time", str(100 + b))
+        band.SetScale(0.5)
+        band.SetOffset(10.0)
+        band.SetUnitType("m")
+    gdal.SetConfigOption("GDAL_PAM_ENABLED", "NO")
+    try:
+        gdal.GetDriverByName(driver).CreateCopy(str(path), mem, options=list(options))
+    finally:
+        gdal.SetConfigOption("GDAL_PAM_ENABLED", None)
+    return path
+
+
+def without_pam(summary, path):
+    """A summary made with GDAL's sidecars off, so of what the file alone holds.
+
+    Args:
+        summary: :func:`summary_gdal`.
+        path: The raster.
+
+    Returns:
+        The summary.
+    """
+    gdal.SetConfigOption("GDAL_PAM_ENABLED", "NO")
+    try:
+        return summary(path)
+    finally:
+        gdal.SetConfigOption("GDAL_PAM_ENABLED", None)
 
 
 def override_raster(root):
@@ -263,6 +315,26 @@ def main():
             return differences(summary_gdal(source), summary_gdal(copy))
 
         records.append(record("PAM PNG copy written by terrio", copied))
+
+        # Items a file holds itself (issue #1461), read with sidecars off on both sides.
+        for driver, ext in (("HFA", "img"),):
+            path = in_file_raster(root, driver, ext)
+            records.append(
+                record(f"In-file {driver} metadata", lambda p=path: differences(without_pam(summary_gdal, p), summary_terrio(args.terrio, p)))
+            )
+
+            # A GeoTIFF copy keeps them, as gdal_translate's does.
+            def copied_in_file(source=path, driver=driver):
+                ours, theirs = root / f"in_file_{driver}_terrio.tif", root / f"in_file_{driver}_gdal.tif"
+                subprocess.run([args.terrio, "convert", str(source), str(ours)], capture_output=True, text=True, check=True)
+                gdal.SetConfigOption("GDAL_PAM_ENABLED", "NO")
+                try:
+                    gdal.Translate(str(theirs), str(source))
+                finally:
+                    gdal.SetConfigOption("GDAL_PAM_ENABLED", None)
+                return differences(without_pam(summary_gdal, theirs), without_pam(summary_gdal, ours))
+
+            records.append(record(f"In-file {driver} metadata copied to GTiff by terrio", copied_in_file))
     data = Path(args.data)
     real = 0
     for aux in sorted(data.rglob("*.aux.xml")) if data.is_dir() else []:
