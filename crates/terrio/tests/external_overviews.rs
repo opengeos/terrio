@@ -1734,8 +1734,11 @@ fn partial_external_refreshes_of_vrt_png_and_jpeg_2000_keep_the_ovr_outside_the_
         }
         path.to_str().unwrap().to_string()
     };
-    for (name, empty_dir) in [("mosaic.vrt", false), ("mosaic.vrt", true), ("image.png", false), ("image.jp2", false), ("image.jp2", true)]
-    {
+    #[allow(unused_mut)]
+    let mut cases = vec![("mosaic.vrt", false), ("mosaic.vrt", true), ("image.png", false)];
+    #[cfg(feature = "jp2")]
+    cases.extend([("image.jp2", false), ("image.jp2", true)]);
+    for (name, empty_dir) in cases {
         let _ = std::fs::remove_file(dir.path().join(format!("{name}.ovr")));
         let path = write_source(name, 1);
         let build = OverviewOptions { external: true, levels: vec![2, 4], resampling: Resampling::Average, ..Default::default() };

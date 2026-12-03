@@ -770,7 +770,8 @@ under `EMPTY_DIR` an Imagine file's `.rrd` or `.aux` overviews are not read, so
 its `.ovr` is refreshed), and when the `.ovr` is not read as the raster's
 overviews (unreadable, or of other bands or another data type).
 Terrio and GDAL read the `.ovr` written beside any of these formats when they
-open the raster. Internal overviews (`external=False`) remain GeoTIFF-only. A refresh
+open the raster, except that under `EMPTY_DIR` an ordinary Terrio open does not
+look for it (only the refresh attaches it). Internal overviews (`external=False`) remain GeoTIFF-only. A refresh
 over an extent, internal or external, is refused for a raster without a
 geotransform of its own, as by GDAL 3.13.3 ("Dataset has no geotransform").
 
