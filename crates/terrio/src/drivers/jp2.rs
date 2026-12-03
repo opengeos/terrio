@@ -717,10 +717,13 @@ fn box_text(s: &str) -> String {
 
 /// The GDAL metadata box GDAL's JPEG 2000 drivers write with `WRITE_METADATA=YES` (GDAL 3.13.3
 /// `GDALJP2Metadata::CreateGDALMultiDomainMetadataXMLBox`): the dataset's default-domain items but
-/// those [`left_out_of_box`]; `None` when no item is left.
+/// those [`left_out_of_box`]. `None` when no item is left, or when the box would hold more than
+/// terrio reads back (more elements than [`MAX_GDAL_METADATA_ELEMENTS`], or a box larger than the
+/// 64 MiB [`header_boxes`] reads): the items then stay in the sidecar.
 fn gdal_metadata_box_payload(items: &[(String, String)]) -> Option<Vec<u8>> {
     let items: Vec<_> = items.iter().filter(|(k, _)| !left_out_of_box(k)).collect();
-    if items.is_empty() {
+    // The root, `<Metadata>` and an `<MDI>` per item.
+    if items.is_empty() || items.len() + 2 > MAX_GDAL_METADATA_ELEMENTS {
         return None;
     }
     let mut xml = String::from("<GDALMultiDomainMetadata>\n  <Metadata>\n");
@@ -731,7 +734,7 @@ fn gdal_metadata_box_payload(items: &[(String, String)]) -> Option<Vec<u8>> {
     // GDAL writes the text with its NUL.
     let mut payload = xml.into_bytes();
     payload.push(0);
-    Some(payload)
+    (payload.len() + 8 <= 64 << 20).then_some(payload)
 }
 
 /// Whether `WRITE_METADATA` asks for the GDAL metadata box: given, and not `NO`, `FALSE`, `OFF` or
@@ -1651,11 +1654,11 @@ pub(crate) fn write(
     creation_options: &[(String, String)],
 ) -> Result<()> {
     common::write_replacing(path, to_bytes(r, georeferenced, geo_transform, band_metadata, creation_options)?)?;
-    // With `WRITE_METADATA=YES`, the dataset items are in the file, as GDAL keeps them. GDAL
-    // writes the resolution items the box leaves out in a resolution box, which terrio does not
-    // write: they stay in the sidecar.
+    // With `WRITE_METADATA=YES`, the dataset items are in the file, as GDAL keeps them. The items
+    // the box leaves out (the resolution items, which GDAL writes in a resolution box terrio does
+    // not write, and `Corder`) stay in the sidecar, as do all of them when no box is written.
     let mut items = sidecar_items(&r.metadata);
-    if writes_metadata_box(creation_options) {
+    if writes_metadata_box(creation_options) && gdal_metadata_box_payload(&r.metadata).is_some() {
         items.retain(|(k, _)| left_out_of_box(k));
     }
     common::write_pam_with_bands(path, None, nodata, r.bands, &items, band_metadata, color_table)
@@ -1816,6 +1819,10 @@ mod tests {
             vec![(String::new(), vec![("K".to_string(), "a<b & \"c\"\t".to_string())])]
         );
         assert!(gdal_metadata_box_payload(&items[..2]).is_none());
+        // A box terrio could not read back is not written.
+        let many: Vec<(String, String)> = (0..MAX_GDAL_METADATA_ELEMENTS).map(|i| (format!("K{i}"), String::new())).collect();
+        assert!(gdal_metadata_box_payload(&many).is_none());
+        assert!(gdal_metadata_box_payload(&[("K".into(), "v".repeat(64 << 20))]).is_none());
         // GDAL keeps the X resolution in the box.
         assert!(gdal_metadata_box_payload(&[("TIFFTAG_XRESOLUTION".into(), "72".into())]).is_some());
         let options = |v: &str| vec![("write_metadata".to_string(), v.to_string()), ("WRITE_METADATA".to_string(), "NO".to_string())];
