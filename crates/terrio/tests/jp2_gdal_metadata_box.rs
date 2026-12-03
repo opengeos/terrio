@@ -137,3 +137,38 @@ fn write_metadata_puts_the_items_in_the_file() {
     terrio::write_raster_dataset(&dataset(&[("AREA_OR_POINT", "Area")]), empty.to_str().unwrap(), &options).unwrap();
     assert!(!std::fs::read(&empty).unwrap().windows(25).any(|w| w == b"<GDALMultiDomainMetadata>"));
 }
+
+#[test]
+fn write_metadata_in_memory_puts_the_items_in_the_box_alone() {
+    let ds = dataset(&[("Z_KEY", "z"), ("A_KEY", "a")]);
+    let options = RasterWriteOptions { creation_options: vec![("WRITE_METADATA".into(), "YES".into())], ..Default::default() };
+    let bytes = terrio::memory::write_raster_bytes(&ds, "boxed.jp2", &options).unwrap();
+    // The items are in the box, so no `.aux.xml` repeats them: the output is the JP2 file itself,
+    // not a zip of it and a sidecar.
+    assert!(bytes.windows(25).any(|w| w == b"<GDALMultiDomainMetadata>"));
+    assert!(!bytes.starts_with(b"PK"), "a sidecar was zipped with the file");
+    let read = terrio::memory::open_raster_lazy_bytes(bytes, "boxed.jp2").unwrap();
+    assert_eq!(read.metadata(), pairs(&[("A_KEY", "a"), ("Z_KEY", "z")]));
+}
+
+#[test]
+fn gdal_metadata_box_after_the_codestream_is_read() {
+    // GDAL 3.12.1 reads an `xml ` box that follows `jp2c`.
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain.jp2");
+    terrio::write_raster_dataset(&dataset(&[]), plain.to_str().unwrap(), &Default::default()).unwrap();
+    let mut bytes = std::fs::read(&plain).unwrap();
+    let xml = b"<GDALMultiDomainMetadata><Metadata><MDI key=\"AFTER\">yes</MDI></Metadata></GDALMultiDomainMetadata>\0";
+    bytes.extend(((8 + xml.len()) as u32).to_be_bytes());
+    bytes.extend(b"xml ");
+    bytes.extend(xml);
+    let after = dir.path().join("after.jp2");
+    std::fs::write(&after, &bytes).unwrap();
+    let lazy = terrio::open_raster_lazy(after.to_str().unwrap()).unwrap();
+    assert_eq!(lazy.metadata(), pairs(&[("AFTER", "yes")]));
+    let eager = terrio::open_raster(after.to_str().unwrap()).unwrap();
+    assert_eq!(eager.raster.metadata, pairs(&[("AFTER", "yes")]));
+    // The image still reads as written.
+    let values = |r: &Raster| (0..128).map(|i| r.get(i / 64, (i % 64 / 8) as isize, (i % 8) as isize)).collect::<Vec<_>>();
+    assert_eq!(values(&eager.raster), (0..128).map(f64::from).collect::<Vec<_>>());
+}

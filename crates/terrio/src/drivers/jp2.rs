@@ -739,7 +739,8 @@ fn gdal_metadata_box_payload(items: &[(String, String)]) -> Option<Vec<u8>> {
 
 /// Whether `WRITE_METADATA` asks for the GDAL metadata box: given, and not `NO`, `FALSE`, `OFF` or
 /// `0` (without regard to case), the first one given counting, as GDAL's `CSLFetchBoolean` and
-/// `CPLTestBool` read it: `WRITE_METADATA=anything` writes the box (GDAL 3.12.1, measured).
+/// `CPLTestBool` read it: `WRITE_METADATA=anything` and an empty `WRITE_METADATA=` write the box
+/// (JP2OpenJPEG `CreateCopy`, GDAL 3.12.1, measured).
 fn writes_metadata_box(creation_options: &[(String, String)]) -> bool {
     creation_options
         .iter()
@@ -863,15 +864,16 @@ pub(crate) fn is_jpeg2000(b: &[u8]) -> bool {
     b.starts_with(&[0, 0, 0, 0x0c, b'j', b'P', b' ', b' ', 0x0d, 0x0a, 0x87, 0x0a]) || b.starts_with(openjp2::J2K_CODESTREAM_MAGIC)
 }
 
-/// Boxes before `jp2c` and the `(start, end)` byte span of the `jp2c` payload.
+/// Boxes before `jp2c` (and `xml ` boxes after it) and the `(start, end)` byte span of the `jp2c`
+/// payload.
 struct HeaderBoxes {
     bytes: Vec<u8>,
     codestream_span: Option<(u64, u64)>,
 }
 
-/// Reads the boxes of a JP2 file before its codestream (`jp2c`), as a buffer of boxes that
-/// [`boxes`] parses, together with the `(start, end)` byte range of the `jp2c` payload, without
-/// reading the codestream.
+/// Reads the boxes of a JP2 file before its codestream (`jp2c`), and the `xml ` boxes after it, as
+/// a buffer of boxes that [`boxes`] parses, together with the `(start, end)` byte range of the
+/// `jp2c` payload, without reading the codestream.
 fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
     use std::io::SeekFrom;
     let mut pos = 0u64;
@@ -895,18 +897,26 @@ fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
             break;
         }
         if &h[4..8] == b"jp2c" {
+            if jp2c.is_some() {
+                break;
+            }
             // Clamp to `len` so truncated or partially downloaded JP2 files still expose their
             // codestream header (preserving reversibility metadata and available tiles).
             let end = pos.saturating_add(total).min(len);
             jp2c = Some((pos + header, end));
-            break;
+            // GDAL reads the top-level boxes after the codestream too (`GDALJP2Metadata::ReadBoxes`,
+            // measured with GDAL 3.12.1): terrio keeps their `xml ` boxes. A file that ends with
+            // its codestream, as most do, costs no further read.
+            pos = end;
+            continue;
         }
         let Some(end) = pos.checked_add(total) else { break };
         if end > len {
             break;
         }
-        // Metadata boxes are small; a box larger than this is not one terrio reads.
-        if total <= 64 << 20 {
+        // Metadata boxes are small; a box larger than this is not one terrio reads. After the
+        // codestream, only `xml ` boxes are kept.
+        if total <= 64 << 20 && (jp2c.is_none() || &h[4..8] == b"xml ") {
             let mut b = vec![0u8; total as usize];
             r.seek(SeekFrom::Start(pos))?;
             r.read_exact(&mut b)?;
@@ -1658,18 +1668,18 @@ pub(crate) fn write(
     // With `WRITE_METADATA=YES`, the dataset items are in the file, as GDAL keeps them. The items
     // the box leaves out (the resolution items, which GDAL writes in a resolution box terrio does
     // not write, and `Corder`) stay in the sidecar, as do all of them when no box is written.
-    let mut items = sidecar_items(&r.metadata);
-    if writes_metadata_box(creation_options) && gdal_metadata_box_payload(&r.metadata).is_some() {
-        items.retain(|(k, _)| left_out_of_box(k));
-    }
+    let items = sidecar_items(&r.metadata, creation_options);
     common::write_pam_with_bands(path, None, nodata, r.bands, &items, band_metadata, color_table)
 }
 
 /// The dataset items a JP2's `.aux.xml` sidecar records: all but `AREA_OR_POINT`, which GDAL's
 /// JP2 drivers keep in the GeoJP2/GMLJP2 boxes rather than the sidecar (GDAL 3.12.1
-/// `gdal_translate -of JP2OpenJPEG`), so a GeoTIFF's `AREA_OR_POINT=Area` alone writes none.
-pub(crate) fn sidecar_items(items: &[(String, String)]) -> Vec<(String, String)> {
-    items.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("AREA_OR_POINT")).cloned().collect()
+/// `gdal_translate -of JP2OpenJPEG`), so a GeoTIFF's `AREA_OR_POINT=Area` alone writes none. When
+/// `creation_options` write the GDAL metadata box, only the items it leaves out
+/// ([`left_out_of_box`]) remain for the sidecar.
+pub(crate) fn sidecar_items(items: &[(String, String)], creation_options: &[(String, String)]) -> Vec<(String, String)> {
+    let boxed = writes_metadata_box(creation_options) && gdal_metadata_box_payload(items).is_some();
+    items.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("AREA_OR_POINT") && (!boxed || left_out_of_box(k))).cloned().collect()
 }
 
 /// Encodes a raster as a JP2 file with a GeoJP2 box, unless it has neither a
@@ -1829,6 +1839,8 @@ mod tests {
         let options = |v: &str| vec![("write_metadata".to_string(), v.to_string()), ("WRITE_METADATA".to_string(), "NO".to_string())];
         assert!(writes_metadata_box(&options("YES")) && writes_metadata_box(&options("anything")));
         assert!(!writes_metadata_box(&options("off")) && !writes_metadata_box(&[]));
+        // GDAL 3.12.1 writes the box for `WRITE_METADATA=` too.
+        assert!(writes_metadata_box(&options("")));
     }
 
     /// Eager JPEG 2000 reads retain their precision metadata (GDAL 3.13.3 NBITS).

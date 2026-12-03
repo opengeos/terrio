@@ -409,8 +409,8 @@ driver, so pixels are GDAL's (Sentinel-2 L1C and L2A bands included). Georeferen
 the GeoJP2 box or the GMLJP2 box (Sentinel-2's), a 1-bit alpha channel is promoted to 0 and 255 as
 GDAL does. Files default to lossless output with a GeoJP2 box, and nodata in a `.aux.xml`
 sidecar. The dataset metadata GDAL keeps in a JP2's GDAL metadata box (an `xml ` box written
-with `WRITE_METADATA=YES`) is read, its default-domain items and its named domains, under any
-`.aux.xml` sidecar's. `WRITE_METADATA=YES` writes the dataset's default-domain items in that box
+with `WRITE_METADATA=YES`, before or after the codestream) is read, its default-domain items
+and its named domains, under any `.aux.xml` sidecar's. `WRITE_METADATA=YES` writes the dataset's default-domain items in that box
 rather than in the sidecar, as GDAL does: without `AREA_OR_POINT`, which the GeoJP2 box
 describes, and without `TIFFTAG_RESOLUTIONUNIT`, `TIFFTAG_YRESOLUTION` and `Corder`, which stay
 in the sidecar (GDAL writes the resolution in a resolution box, which terrio does not write).
