@@ -186,3 +186,20 @@ fn write_metadata_leaves_terrio_items_and_subdatasets_out() {
     assert_eq!(terrio::open_raster_lazy(path.to_str().unwrap()).unwrap().metadata(), pairs(&[("K", "v")]));
     assert_eq!(terrio::open_raster(path.to_str().unwrap()).unwrap().raster.metadata, pairs(&[("K", "v")]));
 }
+
+#[test]
+fn shared_handles_read_the_box_items_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = copy(dir.path());
+    let mut lazy = terrio::open_raster_lazy(&path).unwrap();
+    let before = lazy.read().unwrap();
+    assert_eq!(before.raster.metadata, expected_items());
+    // Both handles of a shared reader read whole as the reader did: the items and the named
+    // domains of the box, not a window's `AREA_OR_POINT` alone.
+    let mut alias = lazy.shared();
+    for handle in [&mut lazy, &mut alias] {
+        let after = handle.read().unwrap();
+        assert_eq!(after.raster.metadata, before.raster.metadata);
+        assert_eq!(named(&after.metadata_domains), named(&before.metadata_domains));
+    }
+}

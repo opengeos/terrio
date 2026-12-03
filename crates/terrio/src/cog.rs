@@ -542,6 +542,9 @@ struct SharedRaster {
     alpha: Option<usize>,
     mask: bool,
     mask_bits: Option<u16>,
+    /// The wrapped reader's [`WindowSource::whole_read_keeps_metadata`], so that both handles
+    /// of [`LazyRaster::shared`] read whole as the reader did.
+    keeps_metadata: bool,
 }
 impl SharedRaster {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, LazyRaster>> {
@@ -554,6 +557,9 @@ impl WindowSource for SharedRaster {
     }
     fn geotransform_present(&self) -> Option<bool> {
         Some(self.referenced)
+    }
+    fn whole_read_keeps_metadata(&self) -> bool {
+        self.keeps_metadata
     }
     fn band_data_type(&self, band: usize) -> Option<DataType> {
         self.lock().ok().map(|reader| reader.band_data_type(band))
@@ -743,10 +749,11 @@ impl LazyRaster {
         let mask = self.has_mask();
         let mask_bits = self.mask_band_bits();
         let referenced = self.geotransform_present();
+        let keeps_metadata = matches!(&self.inner, Inner::Source(_, source) if source.whole_read_keeps_metadata());
         let policy = self.asset_policy.clone();
         let replacement = Self::from(header.clone());
         let original = std::mem::replace(self, replacement);
-        let shared = SharedRaster { referenced, reader: Arc::new(Mutex::new(original)), block, alpha, mask, mask_bits };
+        let shared = SharedRaster { referenced, reader: Arc::new(Mutex::new(original)), block, alpha, mask, mask_bits, keeps_metadata };
         *self = Self::from_source(header.clone(), Box::new(shared.clone()));
         self.asset_policy = policy.clone();
         let mut alias = Self::from_source(header, Box::new(shared));

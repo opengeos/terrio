@@ -430,7 +430,11 @@ def main():
         print(json.dumps(records, indent=2))
     else:
         for r in records:
-            print(f"{r['name']}: {'identical' if passed(r) else json.dumps(r)}")
+            # A skipped comparison did not run: say so, with its reason, rather than "identical".
+            if "not_compared" in r:
+                print(f"{r['name']}: skipped ({r['not_compared']})")
+            else:
+                print(f"{r['name']}: {'identical' if passed(r) else json.dumps(r)}")
     return int(not all(passed(r) for r in records))
 
 

@@ -36,4 +36,6 @@ def test_write_metadata_round_trips(tmp_path):
     copy = tmp_path / "copy.jp2"
     terrio.open_raster(str(source)).write(str(copy), options={"WRITE_METADATA": "YES"})
     assert b"<GDALMultiDomainMetadata>" in copy.read_bytes()
+    # Without any sidecar, so the item is read from the box.
+    (tmp_path / "copy.jp2.aux.xml").unlink(missing_ok=True)
     assert ("DS_KEY", "ds_value") in terrio.open_raster(str(copy)).metadata
