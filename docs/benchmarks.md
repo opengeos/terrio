@@ -527,6 +527,39 @@ for its raster cache, with `TERRIO_CACHEMAX` set to the same 512 MiB so that bot
 caches have one budget. The other GDAL settings apply to GDAL; Terrio uses its own I/O policies.
 HTTP request and round counts therefore compare these configured workflows.
 
+Every sample starts with both tools' in-process caches cold: terrio's block cache and its cache of
+remote files' requests, and GDAL's block cache and `/vsicurl/` cache, live in the process that
+reads, each sample of each tool runs in a new worker process, and the worker's warm-up reads its
+own file (`_warmup` with the fixture's extension), never the fixture. A sample's bytes and requests
+therefore do not depend on the samples before it. Within a sample the caches fill as each tool
+reads: the items of `windows16` and `bbox16` share one handle (or one process, where each item
+opens the file, as GeoParquet's do), and the handles of a threaded read share each tool's
+process-wide remote cache. A second read in the same process, from warm caches, is not measured.
+In a probe over HTTP, a GeoTIFF opened again in the same process was read from terrio's remote
+cache without a request, while GDAL 3.13.3 requested nearly all of its bytes again, a window or
+the whole file, with a 16 MB or a 64 MiB remote cache; both requested a Zarr store's chunks again.
+Warm repeats would compare those caches more than the readers.
+
+The two tools' remote caches get one budget too. GDAL's `/vsicurl/` cache keeps 16 MB by default
+(`CPL_VSIL_CURL_CACHE_SIZE`) and terrio's 64 MiB (`TERRIO_HTTP_CACHE_SIZE`, else
+`CPL_VSIL_CURL_CACHE_SIZE`): the runner sets both variables to 64 MiB, unless the user's
+environment sets them (terrio then follows a user's `CPL_VSIL_CURL_CACHE_SIZE`, as it does when
+reading), and the results file's first line records them (`remote_cache_bytes`). The budget matters
+where a sample reads a file's bytes more than once and the file fits one budget but not the other.
+Reading 16 boxes of the 54 MiB `poly_wkb_rg64k_zstd_bbox_sorted` GeoParquet file over HTTP, GDAL
+3.13.3 transferred 692 MiB in 90 requests at its default and 54 MiB, the file once, in 6 with 64
+MiB; terrio transferred 53 MiB in 39 requests at its default and 306 MiB in 323 with 16 MB. Results
+files without `remote_cache_bytes` gave GDAL its 16 MB. In a quick run of the GeoParquet fixtures
+over HTTP, the one budget left terrio's bytes and requests as they were and cut GDAL's bytes 2.3 to
+16 times on `bbox16` and `threads1` and 2.7 to 7.8 times on `threads4`, and its single-box requests
+by up to 2. The geometric mean of terrio's time over GDAL's (provisional; load average 0.5 before,
+3.7 after) went from 0.19 to 0.40 on `bbox16` and from 0.23 to 0.47 on `threads4`. GDAL's counts
+did not change for a GeoTIFF window or whole read and a Zarr window, over HTTP and S3, a Shapefile
+bbox read through its `.qix`, over both, and a GeoPackage bbox read over HTTP; its GeoPackage
+`bbox16` reads took 3 to 5% fewer requests, and its Shapefile bbox read without an index 114
+requests over HTTP instead of 134. The netCDF figures above were not measured again. A file larger
+than 64 MiB can still be read more than once by either tool.
+
 A local file is read from the OS page cache after its first read. `--source cold` adds a third
 source, on request: the local path, dropped from the page cache before each sample of each tool,
 without root. After its warm-up, the worker flushes each of the fixture's files (`fsync`) and

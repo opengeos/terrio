@@ -2683,6 +2683,96 @@ def test_a_cold_worker_evicts_after_the_warm_up_and_counts_storage_bytes_over_th
     assert out["disk_bytes"] == 4096 and out["resident_after"] == 0 and out["cache_pages"] == 2
 
 
+def test_every_sample_runs_in_its_own_worker_process(tmp_path, monkeypatch):
+    """Start one worker process per sample of each tool and source: every sample reads with cold caches.
+
+    terrio's block cache and remote file cache, and GDAL's block cache and `/vsicurl/` cache,
+    live in the process that reads: a sample repeats the first one's requests and bytes only
+    because no process reads a case twice.
+
+    Args:
+        tmp_path: Isolated results directory.
+        monkeypatch: Scoped dependency replacements.
+    """
+    workers = []
+
+    def fake_run(cmd, **_kwargs):
+        workers.append(cmd)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(_sample(1.0)), stderr="")
+
+    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["full"], EXT=".tif", meta=lambda *_: {"need_bytes": 1},
+                           axes=lambda _: {"codec": "none", "dtype": "uint8", "layout": "cog"})
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)
+    monkeypatch.setattr(perf_matrix, "machine", lambda: {"machine": {"on_ac": True}})
+    monkeypatch.setattr(perf_matrix, "report", lambda _: "recorded")
+    monkeypatch.setattr(perf_matrix.subprocess, "run", fake_run)
+    perf_matrix.run(SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=False, samples=3,
+                                    base=None, out=tmp_path / "results.jsonl", source=["local", "http"], allow_battery=False,
+                                    access=None, timeout=10))
+    assert all(cmd[:3] == [sys.executable, perf_matrix.__file__, "_worker"] for cmd in workers)
+    specs = [json.loads(cmd[3]) for cmd in workers]
+    assert sorted((s["tool"], s["src"].startswith("http")) for s in specs) == sorted(
+        (tool, http) for tool in ("terrio", "gdal") for http in (False, True) for _ in range(3))
+
+
+@pytest.mark.parametrize("user,budgets", [
+    ({}, (str(64 << 20), str(64 << 20))),  # terrio's default for both
+    ({"CPL_VSIL_CURL_CACHE_SIZE": "16384000"}, ("16384000", "16384000")),  # terrio falls back to GDAL's variable
+    ({"CPL_VSIL_CURL_CACHE_SIZE": "16384000", "TERRIO_HTTP_CACHE_SIZE": "1000"}, ("16384000", "1000")),
+])
+def test_both_tools_remote_caches_get_one_budget_unless_the_user_sets_them(tmp_path, monkeypatch, user, budgets):
+    """Give terrio's remote cache and GDAL's `/vsicurl/` cache 64 MiB each, keep a user's own, and record them.
+
+    Args:
+        tmp_path: Isolated results directory.
+        monkeypatch: Scoped dependency replacements.
+        user: The user's environment variables.
+        budgets: The expected `CPL_VSIL_CURL_CACHE_SIZE` and `TERRIO_HTTP_CACHE_SIZE` of every worker.
+    """
+    envs = []
+
+    def fake_run(_cmd, env, **_kwargs):
+        envs.append(env)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(_sample(1.0)), stderr="")
+
+    for k in ("CPL_VSIL_CURL_CACHE_SIZE", "TERRIO_HTTP_CACHE_SIZE"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in user.items():
+        monkeypatch.setenv(k, v)
+    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["full"], EXT=".tif", meta=lambda *_: {"need_bytes": 1},
+                           axes=lambda _: {"codec": "none", "dtype": "uint8", "layout": "cog"})
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)
+    monkeypatch.setattr(perf_matrix, "machine", lambda: {"machine": {"on_ac": True}})
+    monkeypatch.setattr(perf_matrix, "report", lambda _: "recorded")
+    monkeypatch.setattr(perf_matrix.subprocess, "run", fake_run)
+    out = tmp_path / "results.jsonl"
+    perf_matrix.run(SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True, samples=1,
+                                    base=None, out=out, source=["http", "s3"], allow_battery=False, access=None, timeout=10))
+    assert envs and all((e["CPL_VSIL_CURL_CACHE_SIZE"], e["TERRIO_HTTP_CACHE_SIZE"]) == budgets for e in envs)
+    head = json.loads(out.read_text().splitlines()[0])
+    assert head["machine"]["remote_cache_bytes"] == {"gdal": budgets[0], "terrio": budgets[1]}
+
+
+def test_the_warm_up_reads_its_own_file_not_the_fixture(monkeypatch):
+    """Read the warm-up file, never the fixture, before the timed open, locally and over HTTP.
+
+    Args:
+        monkeypatch: Scoped format replacement.
+    """
+    opened = []
+
+    def reader(_tool, _access, _meta):
+        return (lambda p: opened.append(("open", p)) or p), [lambda _d: [1]], perf_matrix.checksum, (
+            lambda p: opened.append(("warm-up", p)) or p, lambda _d: None)
+
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", SimpleNamespace(EXT=".tif", reader=reader))
+    monkeypatch.setattr(perf_matrix, "_proc_io", lambda: {"rchar": 0, "read_bytes": 0})  # Linux's counters, anywhere
+    for src in ("/d/f.tif", "http://127.0.0.1:1/d/f.tif"):
+        opened.clear()
+        perf_matrix.worker({"format": "fake", "tool": "gdal", "src": src, "access": "full", "meta": {}})
+        assert opened == [("warm-up", src.rsplit("/", 1)[0] + "/_warmup.tif"), ("open", src)]
+
+
 def test_flatgeobuf_index_levels_end_at_one_root_and_refuse_no_features():
     """Lay out a packed R-tree's levels down to one root, and refuse an index of no features."""
     assert perf_matrix.FlatGeobuf.levels(1) == [(1, 2), (0, 1)]
