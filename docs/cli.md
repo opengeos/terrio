@@ -1602,8 +1602,15 @@ bands, without an alpha band) recompute the `.ovr`'s other levels with the new m
 as GDAL does. `--external` manages the supplied filename's `.ovr` sidecar,
 including when that filename is a symlink, and reads that `.ovr` under
 `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` too, where other opens do not (the `.msk`, `.aux.xml`
-and `.ovr.msk` beside the GeoTIFF still follow the option). Explicit compression applies to
-requested rebuilt levels. Updates retain destination pixels outside valid source
+and `.ovr.msk` beside the raster still follow the option). `--external --refresh` over an extent
+(`--bbox` or `--like`) keeps the `.ovr`'s pixels outside it for any local format external
+overviews are built for (VRT, PNG, JPEG, JPEG 2000, Imagine, ENVI, ...), reading that `.ovr` in
+place of a VRT's or JPEG 2000 file's own levels; it is refused for a raster with overviews of
+its own (a GeoTIFF's internal ones, an Imagine file's; under `EMPTY_DIR` an Imagine file's `.rrd`
+or `.aux` overviews are not read, so its `.ovr` is refreshed), and when the `.ovr` is not read as
+the raster's overviews (unreadable, or of other bands or another data type).
+Explicit compression applies to requested rebuilt levels. Updates retain
+destination pixels outside valid source
 coverage and refresh affected overviews unless `--no-update-overviews` is set.
 Georeferencing moves change the affine transform and CRS without resampling;
 `--t-srs` conflicts with other edits, and requires `--error-threshold` to write.
@@ -1639,6 +1646,8 @@ GDAL 3.13 (`GDALResampleChunkC32R`), the average takes each part (real and imagi
 its own: unweighted windows, no nodata or mask, computed in `CFloat32` (so `CFloat64` and
 `CInt32` parts round through `Float32`), and integer parts rounded half away from zero.
 Min, max and mode, and partial refreshes (`--bbox`), are refused for complex bands.
+A refresh over an extent (`--bbox` or `--like`), internal or external, is refused for a raster
+without a geotransform of its own, as by GDAL 3.13.3 ("Dataset has no geotransform").
 
 Raster in-place edits copy the whole TIFF, including for metadata-only changes, and
 need free disk space for that copy. Symlink targets and mode bits are preserved;

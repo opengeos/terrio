@@ -651,6 +651,26 @@ fn refresh_rejects_a_malformed_bounding_box_before_writing() {
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
 
+/// A refresh over an extent of an unreferenced GeoTIFF is refused, by path or in memory, leaving it
+/// as it is, as by GDAL 3.13.3 `gdaladdo --partial-refresh-from-projwin` ("Dataset has no
+/// geotransform"); a whole refresh is not.
+#[test]
+fn refresh_over_an_extent_of_an_unreferenced_geotiff_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = tiled();
+    options.creation_options.push(("GEOREFERENCED".into(), "NO".into()));
+    let path = write(dir.path(), "unreferenced.tif", &sample(64, 64), &options);
+    add_overviews(&path, &OverviewOptions { levels: vec![2], ..Default::default() }).unwrap();
+    assert!(!terrio::open_raster_lazy(&path).unwrap().has_geo_transform());
+    let bytes = std::fs::read(&path).unwrap();
+    let partial = RefreshOptions { bbox: vec![[0.0, 0.0, 16.0, 16.0]], ..Default::default() };
+    for err in [refresh_overviews(&path, &partial).unwrap_err(), refresh_overviews_in_bytes(&bytes, &partial).unwrap_err()] {
+        assert!(matches!(&err, terrio::Error::InvalidArgument(m) if m.contains("has no geotransform")), "{err}");
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    refresh_overviews_in_bytes(&bytes, &RefreshOptions::default()).unwrap();
+}
+
 /// Directory failure is detected before computing external levels (GDAL 3.13.3 reference).
 #[cfg(unix)]
 #[test]
