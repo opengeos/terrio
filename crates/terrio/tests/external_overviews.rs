@@ -1824,6 +1824,25 @@ fn partial_external_refreshes_keep_each_of_two_equal_sized_levels_outside_the_ex
     }
 }
 
+/// An Imagine file reads the images of its `.ovr` itself; two of one size stay two levels, each
+/// naming its own `.ovr` image, so that a refresh over an extent keeps each one's pixels.
+#[test]
+fn imagine_ovr_levels_of_one_size_name_their_own_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("grid.img");
+    write_minimal_imagine(&img, 64, 64, &[7; 64 * 64]);
+    let mut encoder = tiff::encoder::TiffEncoder::new(std::fs::File::create(dir.path().join("grid.img.ovr")).unwrap()).unwrap();
+    for value in [10u8, 20] {
+        let mut image = encoder.new_image::<tiff::encoder::colortype::Gray8>(32, 32).unwrap();
+        image.encoder().write_tag(tiff::tags::Tag::NewSubfileType, 1u32).unwrap();
+        image.write_data(&[value; 32 * 32]).unwrap();
+    }
+    drop(encoder);
+    let raster = terrio::LazyRaster::open(img.to_str().unwrap()).unwrap();
+    assert_eq!(raster.overviews(), vec![(32, 32), (32, 32)]);
+    assert_eq!((raster.tiff_overview_ifd(0), raster.tiff_overview_ifd(1)), (Some((true, 0)), Some((true, 1))));
+}
+
 /// A refresh over an extent keeps the `.ovr`'s other pixels from the raster's overviews, so it is
 /// refused, leaving the `.ovr` as it is, when those are not the `.ovr`'s: a GeoTIFF's internal
 /// overviews, or a `.ovr` the raster does not read (here one of another data type beside a VRT).
