@@ -864,12 +864,19 @@ def suite_raster_manage(ctx):
         suite.cases.append(Case("raster management", "Non-GeoTIFF external overviews across formats", TOLERANCE if code == 0 else DIFFERS,
                                 "Exact dimensions, band counts, masks and integer samples across VRT, PNG, JPEG, JP2, Imagine and ENVI; Float32 absolute tolerance 1e-4"
                                 if code == 0 else tail(out or err)))
-        # The reference needs GDAL's GTiff JPEG XL codec and its JP2OpenJPEG driver.
-        _, gtiff_info, _ = run(["gdalinfo", "--format", "GTiff"])
-        _, formats, _ = run(["gdalinfo", "--formats"])
+        # The reference needs GDAL's GTiff JPEG XL codec and its JP2OpenJPEG driver, probed with the
+        # gdalinfo the tests run (TERRIO_GDAL_BIN, else PATH).
+        gdal_bin = os.environ.get("TERRIO_GDAL_BIN", "")
+        gdalinfo = os.path.join(gdal_bin, "gdalinfo") if gdal_bin else "gdalinfo"
+        gtiff_code, gtiff_info, gtiff_err = run([gdalinfo, "--format", "GTiff"])
+        formats_code, formats, formats_err = run([gdalinfo, "--formats"])
+        probe_failed = gtiff_code != 0 or formats_code != 0
         missing = [name for name, found in (("GTiff JPEG XL compression", "JXL" in gtiff_info),
                                             ("the JP2OpenJPEG driver", "JP2OpenJPEG" in formats)) if not found]
-        if missing:
+        if probe_failed:
+            suite.cases.append(Case("raster management", "Interleaved JPEG and JPEG XL overviews of JPEG 2000", NOT_COMPARED,
+                                    "gdalinfo could not list GDAL's codecs: " + tail(gtiff_err + formats_err)))
+        elif missing:
             suite.cases.append(Case("raster management", "Interleaved JPEG and JPEG XL overviews of JPEG 2000", NOT_COMPARED,
                                     "GDAL lacks " + " and ".join(missing)))
         else:
@@ -885,7 +892,10 @@ def suite_raster_manage(ctx):
                                     "the exact levels at most 0.25 above GDAL's (5-band JPEG: GDAL fails, Terrio band-separate)"
                                     if code == 0 else tail(out + err)))
         # GDAL reading Terrio's interleaved JPEG and JPEG XL GeoTIFF tiles needs only its GTiff codecs.
-        if "JXL" not in gtiff_info:
+        if probe_failed:
+            suite.cases.append(Case("raster management", "GDAL reads interleaved JPEG and JPEG XL GeoTIFF tiles", NOT_COMPARED,
+                                    "gdalinfo could not list GDAL's codecs: " + tail(gtiff_err + formats_err)))
+        elif "JXL" not in gtiff_info:
             suite.cases.append(Case("raster management", "GDAL reads interleaved JPEG and JPEG XL GeoTIFF tiles", NOT_COMPARED,
                                     "GDAL lacks GTiff JPEG XL compression"))
         else:
@@ -902,7 +912,6 @@ def suite_raster_manage(ctx):
         # The comparison also builds VRTs with gdalbuildvrt and fixtures with osgeo and numpy (checked
         # for the whole suite above): it runs the GDAL tools from TERRIO_GDAL_BIN (else PATH) and,
         # given here, this interpreter.
-        gdal_bin = os.environ.get("TERRIO_GDAL_BIN", "")
         if shutil.which(os.path.join(gdal_bin, "gdalbuildvrt") if gdal_bin else "gdalbuildvrt"):
             code, out, err = run([
                 "cargo", "test", "--release", "-p", "terrio", "--test", "external_overviews",

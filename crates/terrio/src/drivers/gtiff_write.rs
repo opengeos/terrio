@@ -393,6 +393,9 @@ fn jpeg_encode(data: &[u8], c: &ChunkInfo, quality: u8, ycbcr: bool) -> Result<V
 /// component is the entropy-coded data of a gray JPEG of its samples, the same tables in force.
 fn jpeg_encode_components(data: &[u8], c: &ChunkInfo, quality: u8) -> Result<Vec<u8>> {
     let n = c.spp;
+    if data.len() != c.w * c.h * n {
+        return Err(Error::InvalidData(format!("JPEG: {} samples for a {}x{} chunk of {n} bands", data.len(), c.w, c.h)));
+    }
     let (w, h) = (u16::try_from(c.w), u16::try_from(c.h));
     let (Ok(w), Ok(h)) = (w, h) else { return Err(Error::Unsupported("JPEG chunks are at most 65535 pixels wide and high".into())) };
     let mut out = vec![0xff, 0xd8];
