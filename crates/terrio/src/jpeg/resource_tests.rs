@@ -16,7 +16,8 @@ fn declared_frame_dimensions_read_progressive_frames_baseline_ones_do_not() {
 
 #[test]
 fn progressive_oversized_frame_is_a_typed_resource_refusal() {
-    // SOF2 progressive frames fall through to jpeg-decoder.
+    // The whole-image decoder rejects SOF2; the streaming decoder that `decode_file` tries next
+    // refuses the frame as a resource while parsing its header, before jpeg-decoder is reached.
     let header = [0xff, 0xd8, 0xff, 0xc2, 0, 17, 8, 0xff, 0xff, 0xff, 0xff, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 0xff, 0xd9];
     assert!(matches!(super::decode_file(&header), Err(super::DecodeError::Resource(_))));
 }
