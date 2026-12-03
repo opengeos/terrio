@@ -390,9 +390,12 @@ pub(crate) fn pipelined<R: Send>(
     #[cfg(not(target_family = "wasm"))]
     std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        // The caller's scoped thread limit is thread-local: the reader thread takes it too.
+        // The caller's scoped thread limit and configuration scopes (such as HTTP headers for a
+        // VRT's sources, opened as they are read) are thread-local: the reader thread takes them too.
         let limit = crate::par::scoped_thread_limit();
+        let options = crate::config::ThreadOptions::capture();
         s.spawn(move || {
+            let _options = options.enter();
             for i in 0..n {
                 let r = match limit {
                     Some(limit) => crate::par::with_thread_limit(limit, || read(i)),
@@ -530,6 +533,36 @@ mod tests {
     use crate::crs::SpatialRef;
     use crate::ops::{Grid, raster_header};
     use wbraster::DataType;
+
+    /// The strip reader sees the caller's configuration scopes, as a read on the caller's thread
+    /// would (a VRT opening its sources as it reads them takes its HTTP headers from them).
+    #[test]
+    fn the_strip_reader_takes_the_callers_configuration_scopes() {
+        const KEY: &str = "TERRIO_TEST_PIPELINED_SCOPE";
+        let mut seen = Vec::new();
+        crate::config::with_options(&[(KEY, "caller")], || {
+            pipelined(
+                3,
+                |_| Ok(crate::config::get(KEY)),
+                |_, v| {
+                    seen.push(v);
+                    Ok(())
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(seen, vec![Some("caller".to_string()); 3]);
+        // Outside the scope, the reader sees none.
+        pipelined(
+            1,
+            |_| Ok(crate::config::get(KEY)),
+            |_, v| {
+                assert_eq!(v, None);
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
 
     /// An output gathered whole (a format other than GeoTIFF and COG) that the process cannot hold
     /// is refused when its writer is created, before it is allocated: 2^20 x 2^20 pixels of 2,048
