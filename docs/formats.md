@@ -421,7 +421,7 @@ and line feeds too, are written as character references, which GDAL reads back u
 box GDAL wrote, a raw tab, line feed or carriage return in a key reads as a space, and a raw
 carriage return in a value as a line feed, as XML readers normalize them, where GDAL keeps them.
 Leading whitespace of a value is not read back, as GDAL does not read it back either. A box
-over 64 MiB or of more than 2^20 XML elements is ignored (GDAL reads it), and so is any later box.
+over 64 MiB or of more than 2^16 XML elements is ignored (GDAL reads it), and so is any later box.
 `QUALITY` is a percentage of uncompressed size, as in
 [GDAL's JP2OpenJPEG driver](https://gdal.org/en/stable/drivers/raster/jp2openjpeg.html#creation-options),
 not a PSNR target: 25 requests roughly one quarter of the uncompressed size. Supply one

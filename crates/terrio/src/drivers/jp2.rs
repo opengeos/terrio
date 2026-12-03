@@ -677,8 +677,11 @@ fn boxes(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
 /// The start of the text of the XML box GDAL writes its metadata in (`WRITE_METADATA=YES`).
 const GDAL_METADATA_BOX: &[u8] = b"<GDALMultiDomainMetadata>";
 
-/// The most metadata elements read from a GDAL metadata box.
-const MAX_GDAL_METADATA_ELEMENTS: usize = 1 << 20;
+/// The most metadata elements read from a GDAL metadata box, which GDAL writes as one `<MDI>` per
+/// item: enough for any realistic metadata, while bounding what a crafted box costs on every open
+/// (about 31 MB more peak memory and 0.3 s in a debug build at the cap, measured; 2^20 elements
+/// cost about 580 MB and 5 s).
+const MAX_GDAL_METADATA_ELEMENTS: usize = 1 << 16;
 
 /// The metadata domains of the GDAL metadata box of a JP2 file, as GDAL 3.13.3 reads them
 /// (`GDALJP2Metadata::ReadBoxes`, `GDALJP2AbstractDataset::LoadJP2Metadata`): the first top-level
@@ -716,9 +719,9 @@ fn left_out_of_box(key: &str) -> bool {
 
 /// Text as GDAL's XML writer gives it in the box (`CPLEscapeString`, GDAL 3.12.1, measured):
 /// escaped, its C0 control characters other than tab, line feed and carriage return dropped (DEL
-/// is kept, as GDAL keeps it). A
-/// carriage return is written as a character reference, which an XML reader keeps where it reads
-/// a raw one as a line feed; GDAL reads either form back as a carriage return (measured).
+/// is kept, as GDAL keeps it). A carriage return is written as a character reference, which an
+/// XML reader keeps where it reads a raw one as a line feed; GDAL reads either form back as a
+/// carriage return (measured).
 fn box_xml_text(s: &str) -> String {
     // U+FFFE and U+FFFF are not XML characters either: one would leave the box unreadable.
     let kept: String =
