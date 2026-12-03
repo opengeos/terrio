@@ -256,7 +256,17 @@ JPEG XL, with horizontal and floating-point predictors, tiled or striped, chunky
 (in GeoTIFFs, GeoPackage and tile archive tiles, and `.jpg` files) is decoded exactly as GDAL's
 libjpeg decodes it: the same integer IDCT, chroma upsampling and YCbCr conversion, so the pixels are
 GDAL's. Lossy JPEG XL can differ from libjxl's by 1 in a few pixels. LERC (`--compress LERC`,
-`LERC_DEFLATE`, `LERC_ZSTD`) and lossless JPEG XL (`JXL`, for Byte and UInt16) are written too;
+`LERC_DEFLATE`, `LERC_ZSTD`) and lossless JPEG XL (`JXL`, for Byte and UInt16) are written too.
+Pixel-interleaved JPEG holds 1 to 4 Byte bands (libjpeg's limit): 2 or 4 bands are written with
+the same tables (the luminance ones for each component), colour interpretation
+(`PHOTOMETRIC=MINISBLACK` or `RGB`) and extra samples as GDAL writes them, each component a
+separate scan (libjpeg writes one interleaved scan). An alpha band (`ALPHA=YES`) is one of those lossy components, as GDAL
+writes it; a mask keeps transparency exact. Pixel-interleaved JPEG XL holds gray or RGB
+colour channels and up to 4096 other samples as extra channels (alpha, or optional), as libtiff's
+codec writes them: 3 or 4 bands are RGB(A) under `PHOTOMETRIC=RGB` (the default for 3 Byte bands)
+and gray with 2 or 3 extra channels under `MINISBLACK` (the default otherwise). Alpha is written
+among the first 64 extra samples only (a later one is refused), always as not premultiplied in the
+codestream (`ExtraSamples` still records associated alpha);
 LZMA is read, not written. Unsigned samples packed in 9 to 15 or 17 to 31 bits (GDAL's
 `NBITS`, as GDAL writes Sentinel-2's 15-bit bands) are read as UInt16 or UInt32, as GDAL reads them,
 in either bit order (`FillOrder`); packed signed samples and packed samples with a predictor are
@@ -410,7 +420,21 @@ JPEG 2000 is decoded and encoded with the Rust port of OpenJPEG, the codec of GD
 driver, so pixels are GDAL's (Sentinel-2 L1C and L2A bands included). Georeferencing comes from
 the GeoJP2 box or the GMLJP2 box (Sentinel-2's), a 1-bit alpha channel is promoted to 0 and 255 as
 GDAL does. Files default to lossless output with a GeoJP2 box, and nodata in a `.aux.xml`
-sidecar. `QUALITY` is a percentage of uncompressed size, as in
+sidecar. The dataset metadata GDAL keeps in a JP2's GDAL metadata box (an `xml ` box written
+with `WRITE_METADATA=YES`, before or after the codestream) is read, its default-domain items
+and its named domains, under any `.aux.xml` sidecar's. A `WRITE_METADATA` value other than
+`NO`, `FALSE`, `OFF` or `0` (empty included, as GDAL 3.12.1 reads it) writes the dataset's
+default-domain items in that box rather than in the sidecar, as GDAL does: without
+`AREA_OR_POINT`, which the GeoJP2 box describes, and without `TIFFTAG_RESOLUTIONUNIT`,
+`TIFFTAG_YRESOLUTION` and `Corder`, which stay in the sidecar (GDAL writes the resolution in a
+resolution box, which terrio does not write). Control characters other than tab, line feed and
+carriage return are dropped from the box, as GDAL drops them; carriage returns, and in keys tabs
+and line feeds too, are written as character references, which GDAL reads back unchanged. In a
+box GDAL wrote, a raw tab, line feed or carriage return in a key reads as a space, and a raw
+carriage return in a value as a line feed, as XML readers normalize them, where GDAL keeps them.
+Leading whitespace of a value is not read back, as GDAL does not read it back either. A box
+over 64 MiB or of more than 2^16 XML elements is ignored (GDAL reads it), and so is any later box.
+`QUALITY` is a percentage of uncompressed size, as in
 [GDAL's JP2OpenJPEG driver](https://gdal.org/en/stable/drivers/raster/jp2openjpeg.html#creation-options),
 not a PSNR target: 25 requests roughly one quarter of the uncompressed size. Supply one
 percentage or up to 100 strictly increasing comma-separated percentages for progressive

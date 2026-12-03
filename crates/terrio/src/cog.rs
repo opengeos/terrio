@@ -405,7 +405,10 @@ pub(crate) trait WindowSource: Send + Sync {
     }
     /// Whether [`LazyRaster::read`] gives the dataset's metadata items, as the driver's eager
     /// read does, rather than a window's. A GeoTIFF written strip by strip from the source keeps
-    /// them too (`gdal_translate` copies them); otherwise it keeps `AREA_OR_POINT` alone.
+    /// them too (`gdal_translate` copies them); otherwise it keeps `AREA_OR_POINT` alone. Named
+    /// metadata domains are not governed by this: [`LazyRaster::read`] copies those by driver
+    /// (VRT, JPEG 2000), whose eager reads are known to carry them, since many sources keep the
+    /// items without their eager reads giving the header's domains.
     fn whole_read_keeps_metadata(&self) -> bool {
         false
     }
@@ -553,6 +556,9 @@ struct SharedRaster {
     alpha: Option<usize>,
     mask: bool,
     mask_bits: Option<u16>,
+    /// The wrapped reader's [`WindowSource::whole_read_keeps_metadata`], so that both handles
+    /// of [`LazyRaster::shared`] read whole as the reader did.
+    keeps_metadata: bool,
 }
 impl SharedRaster {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, LazyRaster>> {
@@ -565,6 +571,9 @@ impl WindowSource for SharedRaster {
     }
     fn geotransform_present(&self) -> Option<bool> {
         Some(self.referenced)
+    }
+    fn whole_read_keeps_metadata(&self) -> bool {
+        self.keeps_metadata
     }
     fn band_data_type(&self, band: usize) -> Option<DataType> {
         self.lock().ok().map(|reader| reader.band_data_type(band))
@@ -766,10 +775,11 @@ impl LazyRaster {
         let mask = self.has_mask();
         let mask_bits = self.mask_band_bits();
         let referenced = self.geotransform_present();
+        let keeps_metadata = matches!(&self.inner, Inner::Source(_, source) if source.whole_read_keeps_metadata());
         let policy = self.asset_policy.clone();
         let replacement = Self::from(header.clone());
         let original = std::mem::replace(self, replacement);
-        let shared = SharedRaster { referenced, reader: Arc::new(Mutex::new(original)), block, alpha, mask, mask_bits };
+        let shared = SharedRaster { referenced, reader: Arc::new(Mutex::new(original)), block, alpha, mask, mask_bits, keeps_metadata };
         *self = Self::from_source(header.clone(), Box::new(shared.clone()));
         self.asset_policy = policy.clone();
         let mut alias = Self::from_source(header, Box::new(shared));
@@ -2036,13 +2046,23 @@ impl LazyRaster {
         let mut ds = self.read_window(window, &WindowOptions::default())?;
         // The whole image of a source read whole with its dataset's metadata items (which a
         // window leaves out), as its driver reads it eagerly.
-        // The metadata domains a VRT declares describe the whole image too, as GDAL reports them.
+        // The metadata domains a VRT declares describe the whole image too, as GDAL reports them,
+        // as do the named domains of a JPEG 2000 file and of its bands, from its GDAL metadata
+        // box and its `.aux.xml` sidecar, as its eager read gives them (but `IMAGE_STRUCTURE`, which describes
+        // how the image read is stored). Domains go by driver rather than by
+        // `whole_read_keeps_metadata`, which most sources set without their eager reads giving the
+        // header's domains.
         if let Inner::Source(header, source) = &self.inner {
             if source.whole_read_keeps_metadata() {
                 ds.raster.metadata = header.raster.metadata.clone();
             }
             if header.driver == RasterDriver::VRT {
                 ds.metadata_domains = header.metadata_domains.clone();
+            } else if header.driver == RasterDriver::JP2 {
+                // The header's `IMAGE_STRUCTURE` is the codestream's (reversibility, NBITS), which
+                // the decoded image read does not carry; the box's own is already dropped on read.
+                let named = header.metadata_domains.iter().filter(|(_, name, _)| !name.eq_ignore_ascii_case("IMAGE_STRUCTURE"));
+                ds.metadata_domains.extend(named.cloned());
             }
         }
         Ok(ds)

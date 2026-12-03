@@ -32,7 +32,8 @@ warp and terrain, which run on a GeoTIFF fixture and compare their output with G
 pixel; rasterize, of the FlatGeobuf fixtures, compared pixel by pixel; zonal, statistics of a
 GeoTIFF fixture per polygon, compared zone by zone; vectorize (polygonize and contour), compared feature by feature;
 vector-ops (reproject, simplify, clip and buffer of the FlatGeobuf fixtures), compared by feature id;
-cli and cli-vector: terrio's commands against GDAL's programs, each a process, outputs compared;
+cli and cli-vector: terrio's commands against GDAL's programs, each a process, outputs compared
+(--terrio-bin: terrio's command-line binary too);
 mcp and mcp-vector: the same commands as tool calls to terrio's MCP server. Needs terrio's Python module (a release
 build: `maturin develop --release` in python/), GDAL's Python bindings (with its GRIB and
 JP2OpenJPEG drivers for grib, netCDF and HDF5 drivers for netcdf and hdf5, JP2OpenJPEG for jpeg2000), pyogrio and PyArrow
@@ -40,8 +41,9 @@ JP2OpenJPEG drivers for grib, netCDF and HDF5 drivers for netcdf and hdf5, JP2Op
 Fixtures and results stay in --dir, out of the repository. docs/benchmarks.md describes the method.
 
 geotiff-real and geoparquet-real read public files, downloaded once and pinned by size and
-SHA-256, as the fixtures of their format are read; osm reads two OpenStreetMap PBF extracts,
-pinned likewise, layer by layer. geotiff-large is a GeoTIFF larger than a worker
+SHA-256, as the fixtures of their format are read; `--source s3-public` reads the two that are
+objects of public AWS buckets from AWS S3 itself, unsigned. osm reads two OpenStreetMap PBF
+extracts, pinned likewise, layer by layer. geotiff-large is a GeoTIFF larger than a worker
 capped with --memory-max (Linux, systemd-run --user), read in windows and decimated, and copied
 whole (translate, local and cold only), terrio's copy compared with GDAL's reference copy.
 """
@@ -1676,7 +1678,7 @@ PATHS = {
         "crates/terrio/src/float_read.rs",
         "crates/terrio/src/resampled_read.rs",
         "crates/terrio/src/sparse.rs",
-        "crates/terrio/src/jpeg.rs",
+        "crates/terrio/src/jpeg/*",
         "crates/terrio/src/deflate_compress.rs",
         "crates/terrio/src/drivers/webp*",
         "crates/terrio/src/drivers/gdal_overview.rs",
@@ -2581,7 +2583,7 @@ PATHS["geotiff-write"] = [
     "crates/terrio/src/cog.rs",
     "crates/terrio/src/tiff_*",
     "crates/terrio/src/deflate_compress.rs",
-    "crates/terrio/src/jpeg.rs",
+    "crates/terrio/src/jpeg/*",
     "crates/terrio/src/drivers/gdal_overview.rs",
     "python/src/ops.rs",
     "python/src/raster.rs",
@@ -3880,7 +3882,9 @@ class Cli:
     process start, argument parsing, the read and the output written to local disk. terrio runs
     as `python -P -m terrio`: the command `pip install terrio` installs (the interpreter, then the
     extension module's command line), with `-P` (Python 3.11+) so that the working directory
-    cannot shadow the build installed or on `PYTHONPATH` (`--base`). GDAL runs its classic
+    cannot shadow the build installed or on `PYTHONPATH` (`--base`); the `native` tool
+    (`--terrio-bin`) runs terrio's command-line binary instead. An HTTP source is the URL for
+    terrio and `/vsicurl/` and the URL for GDAL; its bytes are the server's. GDAL runs its classic
     programs (`gdalinfo`, `gdal_translate`, `ogr2ogr`, not `gdal raster ...`) from `gdalinfo`'s
     directory: the interpreter's, a conda environment's, else the one on `PATH`; the first case
     checks that `gdalinfo` is the version of the GDAL bindings. `init` is the same tool's `info`
@@ -3897,7 +3901,7 @@ class Cli:
     """
 
     DIR, EXT = "geotiff", ".tif"
-    SOURCES = ["local"]
+    SOURCES = ["local", "http"]
     FIXTURES = {"u16_deflate_p2": GeoTiff.FIXTURES["u16_deflate_p2"]}  # a 4096 x 4096 uint16 COG
     make = staticmethod(GeoTiff.make)
     axes = staticmethod(GeoTiff.axes)
@@ -3985,11 +3989,15 @@ class Cli:
             RuntimeError: The command could not start, timed out, or failed: its last line of
                 standard error.
         """
+        src = src if tool == "terrio" else _vsi(src)  # an HTTP source through /vsicurl/ for GDAL
         argv = [a.format(src=src, dst=dst, threads=os.environ.get("GDAL_NUM_THREADS", "1")) for a in args]
-        # -P: the working directory cannot shadow the terrio installed or on PYTHONPATH (--base)
-        if tool == "terrio" and sys.version_info < (3, 11):
+        # The native tool's binary (--terrio-bin), else `python -P -m terrio`: -P, so the working
+        # directory cannot shadow the terrio installed or on PYTHONPATH (--base)
+        native = os.environ.get("PERF_MATRIX_TERRIO_BIN")
+        if tool == "terrio" and not native and sys.version_info < (3, 11):
             raise RuntimeError("the cli formats need Python 3.11 or later (python -P)")
-        argv = [sys.executable, "-P", "-m", "terrio", *argv] if tool == "terrio" else [Cli.program(argv[0]), *argv[1:]]
+        entry = [native] if native else [sys.executable, "-P", "-m", "terrio"]
+        argv = [*entry, *argv] if tool == "terrio" else [Cli.program(argv[0]), *argv[1:]]
         hook = None
         if worker and sys.platform.startswith("linux"):
             parent, prctl = os.getpid(), _libc().prctl  # looked up before the fork
@@ -4186,6 +4194,7 @@ class Mcp(Cli):
     """
 
     COUNTS_BYTES = False  # the report lists no bytes for these rows
+    SOURCES = ["local"]
 
     @staticmethod
     def session() -> tuple:
@@ -4418,6 +4427,11 @@ class GeoTiffReal(GeoTiff):
             "https://download.osgeo.org/geotiff/samples/usgs/m30dem.tif",
             5_526_132, "b97f296164c39c4aab362a128eff05dea639341d9d6fce515b7bb20396a6ff6f"),
     }
+    # name: (the download's object in its public bucket, its ETag), read by `--source s3-public`
+    S3_PUBLIC = {
+        "s2_b04_nodata": ("s3://sentinel-cogs/sentinel-s2-l2a-cogs/31/U/ER/2024/7/S2B_31UER_20240730_0_L2A/B04.tif",
+                          '"8abd005a4c7522709f5564256c93b5e5-11"'),
+    }
     # name: (the download GDAL's COG driver translates, `gdal.Translate`'s options)
     DERIVED = {
         "s2_b04_sparse": ("s2_b04_nodata", {"creationOptions": ["COMPRESS=DEFLATE", "PREDICTOR=2", "BLOCKSIZE=512", "SPARSE_OK=TRUE",
@@ -4511,6 +4525,11 @@ class GeoParquetReal(GeoParquet):
         "buildings_est": (
             "https://data.source.coop/vida/google-microsoft-open-buildings/geoparquet/by_country/country_iso=EST/EST.parquet",
             100_824_895, "f1da47d6fc2fcc207339c508232c50ae11caf4fa6742caeb381109c30df025f6"),
+    }
+    # name: (the download's object in its public bucket, its ETag), read by `--source s3-public`
+    S3_PUBLIC = {
+        "buildings_est": ("s3://us-west-2.opendata.source.coop/vida/google-microsoft-open-buildings/geoparquet/by_country/country_iso=EST/EST.parquet",
+                          '"b43d53a776451b6cfc3cf6367f97bb71-13"'),
     }
     # name: (codec, dtype, layout)
     FIXTURES = {"buildings_est": ("WKB/SNAPPY", "polygon", "rg 5000/bbox/clustered")}
@@ -4854,7 +4873,7 @@ PATHS["geopackage-tiles"] = [
     "crates/terrio/src/drivers/nodata.rs",  # `apply_pam`: every read looks for a sidecar, though none is written
     "crates/terrio/src/drivers/png.rs",
     "crates/terrio/src/drivers/webp*",
-    "crates/terrio/src/jpeg.rs",
+    "crates/terrio/src/jpeg/*",
     "python/python/terrio/rio/*",
     "python/src/pixel.rs",
     "python/src/raster.rs",
@@ -5779,6 +5798,79 @@ def _vsi(p: str) -> str:
     return "/vsis3/" + p.removeprefix("s3://") if p.startswith("s3://") else "/vsicurl/" + p
 
 
+# `--source s3-public` reads a format's objects in public buckets (`S3_PUBLIC`) from AWS S3 itself,
+# over HTTPS, through each tool's S3 client, unsigned: no credentials, none of the user's AWS
+# settings. The harness's server sees none of these requests: each tool counts its own.
+S3_PUBLIC_REGION = "us-west-2"
+S3_PUBLIC_ENV = {"AWS_NO_SIGN_REQUEST": "YES", "AWS_REGION": S3_PUBLIC_REGION,
+                 "AWS_CONFIG_FILE": os.devnull, "AWS_SHARED_CREDENTIALS_FILE": os.devnull, "CPL_AWS_CREDENTIALS_FILE": os.devnull,
+                 "GDAL_CONFIG_FILE": os.devnull, "AWS_EC2_METADATA_DISABLED": "true",
+                 "CPL_VSIL_NETWORK_STATS_ENABLED": "YES"}  # GDAL's request and byte counters, which `network_counts` reads
+
+
+def s3_public_env(env: dict) -> dict:
+    """A public S3 sample's environment: unsigned, without any `AWS_` setting of the user's.
+
+    Args:
+        env: The worker environment.
+
+    Returns:
+        The environment without any `AWS_` variable (keys, session token, profile, endpoint), plus
+        `S3_PUBLIC_ENV`.
+    """
+    return {k: v for k, v in env.items() if not k.startswith("AWS_")} | S3_PUBLIC_ENV
+
+
+@functools.cache
+def check_public(url: str, size: int, etag: str) -> None:
+    """Checks, with an unsigned HEAD, that a public object is still the pinned one, once a run.
+
+    The ETag changes whenever the object is written again; the SHA-256 is pinned on its download.
+
+    Args:
+        url: The object's `s3://` URL.
+        size: Its pinned size in bytes.
+        etag: Its pinned ETag, quoted as S3 sends it.
+
+    Raises:
+        ValueError: If its size or ETag is not the pinned one.
+        OSError: If it cannot be reached.
+    """
+    import urllib.request
+
+    bucket, key = url.removeprefix("s3://").split("/", 1)
+    # path-style: a bucket name with dots matches no virtual-hosted certificate
+    request = urllib.request.Request(f"https://s3.{S3_PUBLIC_REGION}.amazonaws.com/{bucket}/{urllib.parse.quote(key)}", method="HEAD")
+    with urllib.request.urlopen(request, timeout=60) as answer:
+        got = (int(answer.headers["Content-Length"]), answer.headers["ETag"])
+    if got != (size, etag):
+        raise ValueError(f"{url}: {got[0]} bytes with ETag {got[1]}, not the pinned {size} bytes with {etag}")
+
+
+def network_counts(tool: str) -> dict:
+    """The requests and received bytes of this process so far, by the tool's own counters.
+
+    terrio's `network_stats` and GDAL's network statistics (with `CPL_VSIL_NETWORK_STATS_ENABLED`)
+    count alike: every response, its body's bytes.
+
+    Args:
+        tool: `terrio` or `gdal`.
+
+    Returns:
+        `requests`, and every byte as `read_bytes`, the open's included; `open_bytes` is 0.
+    """
+    if tool == "terrio":
+        import terrio
+
+        s = terrio.network_stats()
+        return {"requests": s["request_count"], "open_bytes": 0, "read_bytes": s["received_bytes"]}
+    from osgeo import gdal
+
+    methods = json.loads(gdal.NetworkStatsGetAsSerializedJSON() or "{}").get("methods", {})
+    return {"requests": sum(m["count"] for m in methods.values()), "open_bytes": 0,
+            "read_bytes": sum(m.get("downloaded_bytes", 0) for m in methods.values())}
+
+
 def _harness_output(name: str) -> bool:
     """Whether a file in the fixture directory is the harness's own: a results file or writes.
 
@@ -6327,9 +6419,9 @@ def worker(spec: dict) -> dict:
     fmt = FORMATS[spec["format"]]
     src, access = spec["src"], spec["access"]
     local = src.startswith("/")
-    # `base` is another terrio build, found first on PYTHONPATH; `gdal_allcpus` is GDAL in its
-    # second configuration, set by its environment
-    tool = {"base": "terrio", "gdal_allcpus": "gdal"}.get(spec["tool"], spec["tool"])
+    # `base` is another terrio build, found first on PYTHONPATH; `native`, terrio's command-line
+    # binary, named by its environment; `gdal_allcpus` is GDAL in its second configuration, set by its environment
+    tool = {"base": "terrio", "native": "terrio", "gdal_allcpus": "gdal"}.get(spec["tool"], spec["tool"])
     n_threads = threads(access)
     ti = time.perf_counter()
     # A format reads its 16 parts for `threads4`; any thread count reads the same parts.
@@ -6338,7 +6430,8 @@ def worker(spec: dict) -> dict:
     # measured on a tiny file apart from the case, as `init`.
     # The warm-up file has the format's extension, or for a format of several file types, the fixture's.
     ext = fmt.warmup_ext(src) if hasattr(fmt, "warmup_ext") else fmt.EXT
-    warm_read(warm_open(src.rsplit("/", 1)[0] + "/_warmup" + ext))
+    # A public object's warm-up file is the local one beside the fixture's local copy.
+    warm_read(warm_open(spec.get("local_copy", src).rsplit("/", 1)[0] + "/_warmup" + ext))
     # A cold read: the fixture leaves the page cache after the warm-up, so the read starts from storage.
     te = time.perf_counter()  # the eviction is neither `init` nor the read
     cold = {**evict(Path(src)), "disk_bytes": -_proc_io()["read_bytes"]} if spec.get("cold") else {}
@@ -6364,6 +6457,9 @@ def worker(spec: dict) -> dict:
         out = [item(ds) for item in items]
     t2 = time.perf_counter()
     r2 = _rchar(local)
+    # A public object's requests reach no server of the runner's: the tool counts them, from process
+    # start (the warm-up reads a local file).
+    counted = network_counts(tool) if "local_copy" in spec else {}
     if cold:  # block-device bytes of the whole process over the open and read, not only the fixture's
         cold["disk_bytes"] += _proc_io()["read_bytes"]
     # A command's (`Cli`): the timed command's own, which its item returns with the output
@@ -6379,6 +6475,7 @@ def worker(spec: dict) -> dict:
         "read_s": t2 - t1,
         # A command under `Mcp`'s server is not this process's child: its bytes are not counted
         **({"open_bytes": r1 - r0, "read_bytes": r2 - r1} if tool == "gdal" or getattr(fmt, "COUNTS_BYTES", True) else {}),
+        **counted,
         "t0": t0,  # the runner counts the HTTP requests from here, and drops it
         "rss_mb": rss,
         "sum": sum(s[0] for s in sums),
@@ -6510,6 +6607,7 @@ def run(args: argparse.Namespace) -> None:
         base = f"http://127.0.0.1:{server.server_address[1]}/"
 
         env = dict(os.environ)
+        env.pop("PERF_MATRIX_TERRIO_BIN", None)  # the native tool's alone
         env.update(
             RAYON_NUM_THREADS=str(args.threads),
             GDAL_NUM_THREADS=str(args.threads),
@@ -6542,6 +6640,15 @@ def run(args: argparse.Namespace) -> None:
             if not Path(module_file).resolve().is_relative_to(base_dir):
                 sys.exit(f"--base {base_dir}: terrio is imported from {version.stdout.strip()}, not from it")
             head["machine"]["base"] = f"{module_file} {module_version}"
+        if terrio_bin := getattr(args, "terrio_bin", None):  # terrio's command line as its binary, not `python -m terrio`
+            terrio_bin = Path(terrio_bin).expanduser().resolve()
+            try:
+                version = subprocess.run([str(terrio_bin), "--version"], capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+            except (OSError, subprocess.SubprocessError) as exc:
+                sys.exit(f"--terrio-bin {terrio_bin}: {exc}")
+            envs["native"] = {**env, "PERF_MATRIX_TERRIO_BIN": str(terrio_bin)}
+            tools.append("native")
+            head["machine"]["native"] = f"{terrio_bin} {version}"
         if getattr(args, "gdal_allcpus", False):  # GDAL's second configuration: its own cache size (uncapped), every CPU
             envs["gdal_allcpus"] = {k: v for k, v in env.items() if k != "GDAL_CACHEMAX"} | {"GDAL_NUM_THREADS": "ALL_CPUS"}
             tools.append("gdal_allcpus")
@@ -6615,10 +6722,15 @@ def run(args: argparse.Namespace) -> None:
             if source in ("http", "s3") and access in getattr(fmt, "NO_REMOTE", ()):
                 print(f"{name} {access} {source}: skipped, {access} does not read over HTTP or S3", flush=True)
                 continue
+            if source == "s3-public" and name not in getattr(fmt, "S3_PUBLIC", {}):
+                print(f"{name} {access} {source}: skipped, not in a public bucket", flush=True)
+                continue
             path = data / f"{name}{fmt.EXT}"
             label = "where/sql-vs-filter" if args.format in ("geoparquet", "geopackage", "geoparquet-real") and access == "where" else access
             try:
                 meta = fmt.meta(path, "threads4" if threads(access) else access)
+                if source == "s3-public":  # before its samples: still the pinned object
+                    check_public(fmt.S3_PUBLIC[name][0], fmt.DOWNLOADS[name][1], fmt.S3_PUBLIC[name][1])
             except Exception as exc:
                 row = {"format": args.format, "fixture": name, "access": label, "source": source,
                        "meta_error": f"{type(exc).__name__}: {exc}", **fmt.axes(name)}
@@ -6630,6 +6742,8 @@ def run(args: argparse.Namespace) -> None:
             if meta is None:
                 continue
             src = {"http": base + path.name, "s3": f"s3://{BUCKET}/{path.name}"}.get(source, str(path))
+            if source == "s3-public":
+                src = fmt.S3_PUBLIC[name][0]
             if source == "s3":  # the fixture's listings, walked before the timed samples (a store's)
                 for prefix, delimiter in itertools.product((path.name, path.name + "/"), ("", "/")):
                     _bucket_entries(os.path.abspath(data), prefix, delimiter)
@@ -6651,8 +6765,15 @@ def run(args: argparse.Namespace) -> None:
                         if output:
                             rewarm(path)  # an output's comparison may have evicted the fixture
                         spec = {"format": args.format, "tool": tool, "src": src, "access": access, "meta": meta, "cold": source == "cold"}
+                        if source == "s3-public":
+                            spec["local_copy"] = str(path)
                         cmd = [*scope, sys.executable, __file__, "_worker", json.dumps(spec)]
-                        tool_env = envs[tool] if source != "s3" else {k: v for k, v in envs[tool].items() if k not in _AWS_USER} | s3_env
+                        if source == "s3-public":
+                            tool_env = s3_public_env(envs[tool])
+                        elif source == "s3":
+                            tool_env = {k: v for k, v in envs[tool].items() if k not in _AWS_USER} | s3_env
+                        else:
+                            tool_env = envs[tool]
                         p = subprocess.run(cmd, env=tool_env, capture_output=True, text=True, timeout=args.timeout)
                         if p.returncode:
                             _clear_outputs(meta)
@@ -6749,7 +6870,9 @@ def summarize(row: dict) -> dict:
     (`gdal_allcpus_values_match`, by digest, else by sum and count): a reference, it does not change
     `values`. That check covers reads only: an operation's GDAL samples carry no digest and a zero
     sum, so it compares their pixel or feature count alone; a write's count is its source's and
-    always agrees.
+    always agrees. Likewise `native_ratio`, the native binary's time (`--terrio-bin`) against GDAL's,
+    when its samples succeeded and their outputs match GDAL's; a failure drops only that ratio, and
+    an output that differs also labels the case DIFFER, as terrio's would.
     `values` is `exact` when every sample's
     digest equals GDAL's first, else `checksum_match` when every sample's sum and count do, else the
     first that differs.
@@ -6761,7 +6884,7 @@ def summarize(row: dict) -> dict:
         The row with each tool's medians in place of its samples, the ratios and `values`.
     """
     out = {k: v for k, v in row.items() if not isinstance(v, list)}
-    tools = [t for t in ("terrio", "gdal", "base", "gdal_allcpus") if t in row]
+    tools = [t for t in ("terrio", "gdal", "base", "gdal_allcpus", "native") if t in row]
     for tool in tools:
         rs = row.get(tool)
         if not rs:
@@ -6778,7 +6901,7 @@ def summarize(row: dict) -> dict:
             for tool in ("base", "gdal") for r in row[tool]
         )
     # The base and GDAL's second configuration are optional: their failure drops only their ratio.
-    if "terrio" in out and "gdal" in out and not [e for e in _errors(row) if not e.startswith(("base ", "gdal_allcpus ", *(f"{t} " for t in JS_NAMES)))]:
+    if "terrio" in out and "gdal" in out and not [e for e in _errors(row) if not e.startswith(("base ", "gdal_allcpus ", "native ", *(f"{t} " for t in JS_NAMES)))]:
         out["time_ratio"] = out["terrio"]["total_s"] / out["gdal"]["total_s"]
         ref = row["gdal"][0]
         if base_ok:
@@ -6795,12 +6918,16 @@ def summarize(row: dict) -> dict:
             if out["gdal_allcpus_values_match"]:
                 out["gdal_allcpus_ratio"] = out["terrio"]["total_s"] / out["gdal_allcpus"]["total_s"]
         tools = [t for t in tools if t != "gdal_allcpus"]
+        if "native" in out and "native_error" not in row:
+            out["native_ratio"] = out["native"]["total_s"] / out["gdal"]["total_s"]
+        else:
+            tools = [t for t in tools if t != "native"]
         differ = next(((t, r) for t in tools for r in row[t] if r["n"] != ref["n"] or not math.isclose(r["sum"], ref["sum"], rel_tol=1e-6)), None)
         exact = ref.get("digest") is not None and all(r.get("digest") == ref["digest"] for t in tools for r in row[t])
         # Equal digests are exact first: a NaN read sums to NaN, which no sum check accepts.
         out["values"] = "exact" if exact else "checksum_match" if differ is None else f"DIFFER: {differ[0]} n {differ[1]['n']} sum {differ[1]['sum']:.6g} vs gdal n {ref['n']} sum {ref['sum']:.6g}"
-        # terrio's outputs label the case; the base build's comparisons stay in its own samples
-        compares = [r["compare"] for r in row["terrio"] if "compare" in r]
+        # terrio's outputs, the native binary's too, label the case; the base build's comparisons stay in its own samples
+        compares = [r["compare"] for t in ("terrio", "native") if t in tools for r in row[t] if "compare" in r]
         if compares:  # outputs compared with GDAL's, pixel by pixel or feature by feature: the worst sample labels the case
             c = out["compare"] = max(compares, key=_badness)
             out["values"] = _compare_values(c)
@@ -6813,6 +6940,8 @@ def summarize(row: dict) -> dict:
         # A base build whose output differs from GDAL's beyond the tolerance is not ranked against.
         if any(r["compare"]["mismatch"] or r["compare"]["beyond_tol"] for r in row.get("base", []) if "compare" in r):
             out.pop("base_ratio", None)
+        if any(r["compare"]["mismatch"] or r["compare"]["beyond_tol"] for r in row.get("native", []) if "compare" in r):
+            out.pop("native_ratio", None)
     # The Node.js readers (`--js`): each its medians, and its own ratio and values check against
     # GDAL's when every sample of both succeeded
     for t in (t for t in JS_NAMES if row.get(t)):
@@ -6940,7 +7069,9 @@ def fmt_row(r: dict) -> str:
     else:
         s += f" | KiB {'-':>7} vs {_bytes(g) >> 10:7} need {r['need_bytes'] >> 10:7}"
     if "requests" in t:
-        s += f" | req {t['requests']:4.0f}/{g['requests']:4.0f} rounds {t['rounds']:3.0f}/{g['rounds']:3.0f}"
+        s += f" | req {t['requests']:4.0f}/{g['requests']:4.0f}"
+        if "rounds" in t:  # not for a public object: the tools count requests, not their timing
+            s += f" rounds {t['rounds']:3.0f}/{g['rounds']:3.0f}"
     if "disk_bytes" in t:
         s += f" | disk KiB {int(t['disk_bytes']) >> 10:7} vs {int(g['disk_bytes']) >> 10:7}"
     label = r["values"] if r["values"] in MATCH else "DIFFER"
@@ -6949,6 +7080,14 @@ def fmt_row(r: dict) -> str:
     s += f" | init {t['init_s'] * 1000:3.0f}/{g['init_s'] * 1000:3.0f} ms rss {t['rss_mb']:4.0f}/{g['rss_mb']:4.0f} MB {label}"
     if "base_ratio" in r:
         s += f" | base {r['base']['total_s'] * 1000:8.1f} ms x{r['base_ratio']:5.2f}"
+    if "native_ratio" in r:
+        n = r["native"]
+        s += f" | native {n['total_s'] * 1000:8.1f} ms x{r['native_ratio']:5.2f} KiB {_bytes(n) >> 10:7}"
+        s += (f" req {n['requests']:4.0f} rounds {n['rounds']:3.0f}" if "requests" in n else "") + f" init {n['init_s'] * 1000:3.0f} ms rss {n['rss_mb']:4.0f} MB"
+    elif "native_error" in r:
+        s += f" | native {r['native_error']}"
+    elif "native" in r:  # no ratio: its output differs from GDAL's, the case's DIFFER
+        s += " | native output differs"
     if "gdal_allcpus_ratio" in r:
         s += f" | gdal ALL_CPUS {r['gdal_allcpus']['total_s'] * 1000:8.1f} ms x{r['gdal_allcpus_ratio']:5.2f}"
     elif "gdal_allcpus_error" in r or r.get("gdal_allcpus_values_match") is False:
@@ -7255,8 +7394,9 @@ def main() -> None:
     r = sub.choices["run"]
     r.add_argument("--only", nargs="*", help="fixture name substrings")
     r.add_argument("--access", nargs="*", help="access patterns (default: all of the format's)")
-    r.add_argument("--source", nargs="*", choices=["local", "http", "cold", "s3"],
-                   help="local (from the page cache after the first read), http, cold: the local file dropped from the page cache before each sample (Linux), or s3: the HTTP source as an S3 bucket")
+    r.add_argument("--source", nargs="*", choices=["local", "http", "cold", "s3", "s3-public"],
+                   help="local (from the page cache after the first read), http, cold: the local file dropped from the page cache before each sample (Linux), "
+                        "s3: the HTTP source as an S3 bucket, or s3-public: the fixtures' objects in public AWS buckets, unsigned (geotiff-real, geoparquet-real)")
     r.add_argument("--threads", type=int, default=4, help="RAYON_NUM_THREADS and GDAL_NUM_THREADS, for every access (GDAL's second configuration takes ALL_CPUS)")
     r.add_argument("--latency-ms", type=float, default=20, help="simulated round-trip time of the HTTP source")
     r.add_argument("--bandwidth-mbps", type=float,
@@ -7267,6 +7407,7 @@ def main() -> None:
     r.add_argument("--timeout", type=float, default=120, help="seconds a read may take before it is reported as a timeout")
     r.add_argument("--out", type=Path, help="results JSONL, a new file (default: DIR/FORMAT/results-<time>.jsonl)")
     r.add_argument("--base", type=Path, help="another terrio build to time too: a directory with its terrio package")
+    r.add_argument("--terrio-bin", type=Path, help="cli and cli-vector: also time terrio's command-line binary at this path (cargo build --release -p terrio-cli), as the tool `native`")
     r.add_argument("--gdal-allcpus", action="store_true",
                    help="also time GDAL with its default GDAL_CACHEMAX (under --memory-max, the capped budget) and GDAL_NUM_THREADS=ALL_CPUS, "
                         "a second reference configuration")
@@ -7293,6 +7434,8 @@ def main() -> None:
         if a.memory_max is not None and getattr(FORMATS[a.format], "COMPARES_OUTPUT", False):
             # their workers compare the output with GDAL's, which the cap would count as terrio's
             p.error(f"--memory-max: {a.format} compares its outputs in the capped worker; read formats and geotiff-large only")
+        if a.terrio_bin and FORMATS[a.format] not in (Cli, CliVector):  # whose terrio commands `Cli.command` runs
+            p.error(f"--terrio-bin: {a.format} does not run terrio's commands: cli and cli-vector only")
     if a.cmd == "touched":
         print(" ".join(touched([line.strip() for line in sys.stdin if line.strip()])))
         return
@@ -7314,6 +7457,7 @@ def main() -> None:
     if a.cmd == "run" and a.access and (bad := set(a.access) - set(accesses(FORMATS[a.format]))):
         p.error(f"--access {' '.join(sorted(bad))}: {a.format} reads are {' '.join(accesses(FORMATS[a.format]))}")
     sources = getattr(FORMATS[a.format], "SOURCES", ["local", "http", "cold", "s3"])  # cold and s3 on request only
+    sources = sources + (["s3-public"] if hasattr(FORMATS[a.format], "S3_PUBLIC") else [])  # on request only
     if a.cmd == "run" and a.source and (bad := set(a.source) - set(sources)):
         p.error(f"--source {' '.join(sorted(bad))}: {a.format} runs from {' '.join(sources)}")
     # absolute: the readers take a relative path as a URL

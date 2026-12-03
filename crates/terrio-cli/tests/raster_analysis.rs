@@ -457,3 +457,25 @@ fn zarr_cube_errors_name_the_files_and_come_before_reading() {
     .unwrap();
     fails(&["zonal-stats", "null.geojson", "null.zarr", "--raster", "missing.tif"], "no geometry");
 }
+
+#[cfg(feature = "gdal")]
+#[test]
+fn contour_of_a_gdal_path_matches_the_native_read() {
+    // A `GDAL:` path has no lazy reader: it is read whole through GDAL, as before contours were
+    // read by window, and gives the contours of the native read.
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let cfg = terrio::RasterConfig { cols: 5, rows: 4, data_type: terrio::DataType::F64, cell_size: 1., ..Default::default() };
+    let mut r = terrio::RasterDataset::new(terrio::Raster::from_data(cfg, (1..=20).map(|v| v as f64).collect()).unwrap(), false);
+    r.raster.crs.epsg = Some(4326);
+    terrio::write_raster_dataset(&r, d.join("dem.tif").to_str().unwrap(), &Default::default()).unwrap();
+    ok(&["contour", "dem.tif", "native.gpkg", "-i", "3"], d);
+    ok(&["contour", "GDAL:dem.tif", "gdal.gpkg", "-i", "3"], d);
+    // The prefix is matched in any case, as `open_raster` matches it.
+    ok(&["contour", "gdal:dem.tif", "lower.gpkg", "-i", "3"], d);
+    let native = layer(&d.join("native.gpkg"));
+    assert!(!native.features.is_empty());
+    for name in ["gdal.gpkg", "lower.gpkg"] {
+        assert_eq!(format!("{:?}", layer(&d.join(name)).features), format!("{:?}", native.features), "{name}");
+    }
+}

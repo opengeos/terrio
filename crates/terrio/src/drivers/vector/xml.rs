@@ -142,8 +142,9 @@ pub fn parse_limited(text: &str, max_elements: usize) -> Result<Element> {
     parse_with_limits(text, max_elements, 256, false)
 }
 
-/// Parse well-formed service XML within the same element and nesting budgets.
-#[cfg(remote)]
+/// Parse well-formed service XML within the same element and nesting budgets, and a JPEG 2000
+/// file's GDAL metadata box, which GDAL ignores unless it is well formed.
+#[cfg(any(remote, feature = "jp2"))]
 pub fn parse_strict_limited(text: &str, max_elements: usize) -> Result<Element> {
     parse_with_limits(text, max_elements, 256, true)
 }

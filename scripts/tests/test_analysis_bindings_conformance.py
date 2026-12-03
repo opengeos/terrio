@@ -85,23 +85,27 @@ def test_contour_comparison_accepts_matching_z_lines():
     status, detail = compare(
         case("contour", geometry, {"ELEV": 25}), output(geometry, {"ELEV": 25})
     )
-    assert status == "tolerance" and "matching levels/counts/Z" in detail
+    assert status == "identical" and "in GDAL's order" in detail
 
 
-def test_dense_contour_length_error_does_not_get_a_vertex_count_allowance():
-    expected = LineString([(0, 0, 25), (1e-8, 0, 25)])
-    actual = LineString([(i * 1e-8 / 1000, (i % 2) * 1e-8, 25) for i in range(1001)])
-    with pytest.raises(AssertionError, match="position/length"):
+@pytest.mark.parametrize("change", ["reversed", "extra-vertex"])
+def test_contour_comparison_checks_direction_and_vertex_order(change):
+    expected = LineString([(0, 0, 25), (5, 1, 25), (10, 0, 25)])
+    actual = {
+        "reversed": LineString([(10, 0, 25), (5, 1, 25), (0, 0, 25)]),
+        "extra-vertex": LineString([(0, 0, 25), (2.5, 0.5, 25), (5, 1, 25), (10, 0, 25)]),
+    }[change]
+    with pytest.raises(AssertionError, match="vertices"):
         compare(case("contour", expected, {"ELEV": 25}), output(actual, {"ELEV": 25}))
 
 
 def test_contour_comparison_reports_missing_and_custom_elevation_fields():
     geometry = LineString([(0, 0, 25), (10, 0, 25)])
-    with pytest.raises(AssertionError, match="elevation field"):
+    with pytest.raises(AssertionError, match="attributes"):
         compare(case("contour", geometry, {"ELEV": 25}), output(geometry, {}))
     reference = case("contour", geometry, {"height": 25})
     reference["options"]["field_name"] = "height"
-    assert compare(reference, output(geometry, {"height": 25}))[0] == "tolerance"
+    assert compare(reference, output(geometry, {"height": 25}))[0] == "identical"
 
 
 @pytest.mark.parametrize("missing", [None, "", "omitted"])

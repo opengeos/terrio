@@ -38,7 +38,9 @@ impl ContourLevel {
 }
 
 /// Extract contour lines, or with `polygons=True` the polygons between consecutive levels, from a
-/// Raster or path. The input raster is materialized.
+/// Raster or path. A raster read by window is read a strip of rows at a time, not held whole;
+/// a `GDAL:` path, a format the window reader refuses, or a raster already in memory is held
+/// whole.
 #[pyfunction]
 #[pyo3(signature=(src, *, band=1, interval=None, offset=0., exp_base=None, levels=None, nodata=None, ignore_nodata=false, with_z=false, field_name="ELEV", polygons=false, min_field_name="ELEV_MIN", max_field_name="ELEV_MAX", layer_name="contour"))]
 #[allow(clippy::too_many_arguments)]
@@ -60,7 +62,6 @@ fn contour(
     layer_name: &str,
 ) -> PyResult<PyLayer> {
     let levels = levels.unwrap_or_default().into_iter().map(ContourLevel::value).collect::<PyResult<Vec<_>>>()?;
-    let input = input_raster(py, src)?;
     let options = lines::ContourOptions {
         band,
         interval,
@@ -76,7 +77,12 @@ fn contour(
         max_field_name: max_field_name.into(),
         layer_name: layer_name.into(),
     };
-    let inner = py.detach_result(|| lines::contour(&input, &options)).py()?;
+    // A path the lazy reader refuses, or a `GDAL:` path, is read whole, as the CLI opens it.
+    let mut src = match crate::ops::raster_path(src)? {
+        Some(path) => crate::with_warnings(py, || terrio::open_raster_lazy_or_whole(&path).map(|r| r.into_lazy()))?,
+        None => crate::ops::input_lazy_raster(py, src)?,
+    };
+    let inner = py.detach_result(|| lines::contour_lazy(&mut src, &options)).py()?;
     Ok(PyLayer::from(inner))
 }
 
