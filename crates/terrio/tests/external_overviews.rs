@@ -1698,13 +1698,14 @@ fn ovr_levels(path: &str) -> Vec<Vec<f64>> {
         .collect()
 }
 
-/// A refresh over an extent of the external overviews of a VRT or a PNG (#1502) recomputes the
-/// pixels of each `.ovr` level over the extent from the changed source, as a whole refresh does,
-/// and keeps the `.ovr`'s other pixels: those of the `.ovr` attached to the source, in place of
-/// none, even under `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` (for the VRT, whose
-/// georeferencing is its own; the PNG's is in a world file, which the option keeps from being read).
+/// A refresh over an extent of the external overviews of a VRT, a PNG or a JPEG 2000 file (#1502)
+/// recomputes the pixels of each `.ovr` level over the extent from the changed source, as a whole
+/// refresh does, and keeps the `.ovr`'s other pixels: those of the `.ovr` attached to the source,
+/// in place of a VRT's implicit or a JPEG 2000 file's native levels, even under
+/// `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` (for the VRT and the JPEG 2000 file, whose
+/// georeferencing is their own; the PNG's is in a world file, which the option keeps from being read).
 #[test]
-fn partial_external_refreshes_of_vrt_and_png_keep_the_ovr_outside_the_extent() {
+fn partial_external_refreshes_of_vrt_png_and_jpeg_2000_keep_the_ovr_outside_the_extent() {
     use terrio::ops::Resampling;
     use terrio::ops::overview::{OverviewOptions, RefreshOptions, add_overviews, refresh_overviews};
 
@@ -1732,7 +1733,8 @@ fn partial_external_refreshes_of_vrt_and_png_keep_the_ovr_outside_the_extent() {
         }
         path.to_str().unwrap().to_string()
     };
-    for (name, empty_dir) in [("mosaic.vrt", false), ("mosaic.vrt", true), ("image.png", false)] {
+    for (name, empty_dir) in [("mosaic.vrt", false), ("mosaic.vrt", true), ("image.png", false), ("image.jp2", false), ("image.jp2", true)]
+    {
         let _ = std::fs::remove_file(dir.path().join(format!("{name}.ovr")));
         let path = write_source(name, 1);
         let build = OverviewOptions { external: true, levels: vec![2, 4], resampling: Resampling::Average, ..Default::default() };
