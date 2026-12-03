@@ -915,10 +915,7 @@ impl crate::cog::WindowSource for HfaWindow {
     /// that levels of one size stay apart, as [`LazyRaster::tiff_overview_ifd`] tells a sidecar's.
     fn tiff_overview_ifd(&self, overview: usize) -> Option<(bool, usize)> {
         let Overviews::Ovr(ovr) = &self.inner.overviews else { return None };
-        match ovr.levels.get(overview)?.1 {
-            None => Some((true, 0)),
-            Some(k) => ovr.reader.lock().ok()?.tiff_overview_ifd(k).map(|(_, ifd)| (true, ifd)),
-        }
+        crate::cog::ovr_level_ifd(&ovr.reader, ovr.levels.get(overview)?.1)
     }
 
     fn block_size(&self) -> Option<(usize, usize)> {

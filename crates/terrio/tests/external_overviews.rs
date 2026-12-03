@@ -1929,7 +1929,11 @@ fn partial_refreshes_of_a_raster_without_a_geotransform_are_refused() {
         }
         refused(&path, true, &path);
         if empty_dir {
+            // The message names the option that hides the world file.
+            let options = RefreshOptions { external: true, bbox: bbox.clone(), ..Default::default() };
+            let err = refresh_overviews(&path, &options).unwrap_err().to_string();
             terrio::config::pop_scope();
+            assert!(err.contains("EMPTY_DIR"), "{err}");
         }
         assert_eq!(std::fs::read(&ovr).unwrap(), before, "{path}: the .ovr changed");
     }

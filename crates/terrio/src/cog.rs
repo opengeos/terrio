@@ -1523,10 +1523,7 @@ impl LazyRaster {
     /// Returns whether its IFD belongs to the external overview file and its original index.
     pub fn tiff_overview_ifd(&self, overview: usize) -> Option<(bool, usize)> {
         if let Some(ovr) = &self.sidecar_ovr {
-            return ovr.levels.get(overview).and_then(|&(_, idx)| match idx {
-                None => Some((true, 0)),
-                Some(k) => ovr.reader.lock().ok()?.tiff_overview_ifd(k).map(|(_, ifd)| (true, ifd)),
-            });
+            return ovr_level_ifd(&ovr.reader, ovr.levels.get(overview)?.1);
         }
         match &self.inner {
             Inner::Tiff(t) => t.levels.get(overview.checked_add(1)?).map(|level| (level.external.is_some(), level.ifd)),
@@ -3540,6 +3537,15 @@ thread_local! {
 /// Security and resource-limit refusals ([`Error::is_resource_refusal`], including
 /// `TERRIO_MAX_DECLARED_BYTES`, `TERRIO_MAX_BANDS`, and `TiffReadLimits`) are propagated rather
 /// than silently discarded, matching GeoTIFF `.tif.ovr` and `.msk` sidecar policy.
+/// The `.ovr` image a level read from a `.ovr` comes from: `(true, IFD)`, IFD 0 for `None` and the
+/// image of the `.ovr`'s overview `k` for `Some(k)`, which tells levels of one size apart.
+pub(crate) fn ovr_level_ifd(reader: &Mutex<LazyRaster>, level: Option<usize>) -> Option<(bool, usize)> {
+    match level {
+        None => Some((true, 0)),
+        Some(k) => reader.lock().ok()?.tiff_overview_ifd(k).map(|(_, ifd)| (true, ifd)),
+    }
+}
+
 pub(crate) fn open_ovr(
     path: &std::path::Path,
     samples: (usize, DataType, bool),

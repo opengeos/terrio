@@ -517,7 +517,15 @@ pub fn refresh_overviews_in_bytes(tiff: &[u8], options: &RefreshOptions) -> Resu
 /// refuses it ("Dataset has no geotransform").
 fn extent_georeferenced(label: &str, src: &LazyRaster, options: &RefreshOptions) -> Result<()> {
     if !options.bbox.is_empty() && !src.has_geo_transform() {
-        return Err(Error::InvalidArgument(format!("{label} has no geotransform: its overviews cannot be refreshed over an extent")));
+        // A world file or `.aux.xml` is not read under `EMPTY_DIR`: say so, as the file may have one.
+        let hidden = if crate::config::sidecars_disabled() {
+            " (sidecars such as a world file are not read under TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR)"
+        } else {
+            ""
+        };
+        return Err(Error::InvalidArgument(format!(
+            "{label} has no geotransform{hidden}: its overviews cannot be refreshed over an extent"
+        )));
     }
     Ok(())
 }
