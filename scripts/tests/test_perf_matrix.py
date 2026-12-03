@@ -3981,8 +3981,6 @@ def test_javascript_readers_read_the_parts_the_python_readers_read():
     meta = {"size": 4096, "xsize": 4096, "ysize": 4096}
     assert items("geotiff", "threads4", meta) == [{"window": list(w)} for w in windows(4096, 16)]
     assert items("geotiff", "overview", meta) == [{"overview": [512, 512]}]
-    # GDAL sizes an 8x overview ceil(size / 8): a side not a multiple of 8 rounds up.
-    assert items("geotiff", "overview", {"size": 4093, "xsize": 4093, "ysize": 4100}) == [{"overview": [512, 513]}]
     assert items("zarr", "full", {"size": 2048}) == [{}]
     assert items("zarr", "band", {"size": 2048}) == [{"band": 6}]
     gp = perf_matrix.GeoParquet
@@ -4018,6 +4016,13 @@ def test_a_javascript_reader_is_ranked_against_gdal_when_terrio_failed():
     assert "terrio_js  x3.00 (2) / - (0)  local x3.00 (2) / - (0)" in text
     complete = summarize(_row(fixture="u8_lzw", terrio=[_sample(2)], gdal=[_sample(1)], terrio_js=[_sample(3)]))
     assert "terrio_js  x3.00 (3) / x1.50 (1)" in report([failed, partial, complete])
+
+
+def test_a_differing_base_build_keeps_the_javascript_readers_python_ratio():
+    """Compare a Node.js reader with terrio's Python time when only the base build's values differ."""
+    row = summarize(_row(fixture="u8_lzw", terrio=[_sample(2)], gdal=[_sample(1)], base=[_sample(2, n=5)], terrio_js=[_sample(3)]))
+    assert row["values"].startswith("DIFFER: base ")
+    assert "terrio_js  x3.00 (1) / x1.50 (1)" in report([row])
 
 
 def _node_tool(tool, *paths):

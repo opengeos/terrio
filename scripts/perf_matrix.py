@@ -6207,7 +6207,7 @@ def js_items(fmt: str, access: str, meta: dict) -> list[dict]:
     if n := {"window": 1, "windows16": 16, "threads4": 16}.get(access):
         return [{"window": list(w)} for w in windows(meta["size"], n)]
     if access == "overview":  # the overview GDAL reads a decimation by 8 from, whole
-        return [{"overview": [-(-meta["xsize"] // 8), -(-meta["ysize"] // 8)]}]  # GDAL's ceil(size / 8)
+        return [{"overview": [meta["xsize"] // 8, meta["ysize"] // 8]}]  # the size the Python readers ask for
     return [{"band": 6}] if access == "band" else [{}]
 
 
@@ -7164,10 +7164,13 @@ def _python_valid(r: dict) -> bool:
         r: A summarized row.
 
     Returns:
-        True when every terrio and GDAL sample succeeded (the row has a time ratio) and the values
-        match GDAL's: a case whose terrio samples failed, even some of them, is not compared.
+        True when every terrio and GDAL sample succeeded (the row has a time ratio) and terrio's
+        values match GDAL's: a case whose terrio samples failed, even some of them, is not
+        compared. A base build that differs does not exclude terrio: `summarize` names the first
+        tool that differs, terrio before base, so a `DIFFER: base` label means terrio matched.
     """
-    return "time_ratio" in r and "terrio_error" not in r and r.get("values") in MATCH
+    values = str(r.get("values"))
+    return "time_ratio" in r and "terrio_error" not in r and (values in MATCH or values.startswith("DIFFER: base "))
 
 
 def _js_section(rows: list[dict]) -> list[str]:
