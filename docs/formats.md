@@ -416,11 +416,12 @@ default-domain items in that box rather than in the sidecar, as GDAL does: witho
 `AREA_OR_POINT`, which the GeoJP2 box describes, and without `TIFFTAG_RESOLUTIONUNIT`,
 `TIFFTAG_YRESOLUTION` and `Corder`, which stay in the sidecar (GDAL writes the resolution in a
 resolution box, which terrio does not write). Control characters other than tab, line feed and
-carriage return are dropped from the box, as GDAL drops them; in keys, those three are written
-as character references. A raw tab, line feed or carriage return in a key of a box GDAL wrote
-reads as a space, as XML attribute values do, where GDAL keeps it. Leading whitespace of a value
-is not read back, as GDAL does not read it back either. `QUALITY` is a percentage of
-uncompressed size, as in
+carriage return are dropped from the box, as GDAL drops them; carriage returns, and in keys tabs
+and line feeds too, are written as character references, which GDAL reads back unchanged. In a
+box GDAL wrote, a raw tab, line feed or carriage return in a key reads as a space, and a raw
+carriage return in a value as a line feed, as XML readers normalize them, where GDAL keeps them.
+Leading whitespace of a value is not read back, as GDAL does not read it back either.
+`QUALITY` is a percentage of uncompressed size, as in
 [GDAL's JP2OpenJPEG driver](https://gdal.org/en/stable/drivers/raster/jp2openjpeg.html#creation-options),
 not a PSNR target: 25 requests roughly one quarter of the uncompressed size. Supply one
 percentage or up to 100 strictly increasing comma-separated percentages for progressive

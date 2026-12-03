@@ -709,17 +709,19 @@ fn left_out_of_box(key: &str) -> bool {
 }
 
 /// Text as GDAL's XML writer gives it in the box (`CPLEscapeString`, GDAL 3.12.1, measured):
-/// escaped, its control characters other than tab, line feed and carriage return dropped.
+/// escaped, its control characters other than tab, line feed and carriage return dropped. A
+/// carriage return is written as a character reference, which an XML reader keeps where it reads
+/// a raw one as a line feed; GDAL reads either form back as a carriage return (measured).
 fn box_xml_text(s: &str) -> String {
     let kept: String = s.chars().filter(|c| *c >= ' ' || matches!(c, '\t' | '\n' | '\r')).collect();
-    common::xml_escape(&kept)
+    common::xml_escape(&kept).replace('\r', "&#13;")
 }
 
-/// A key as [`box_xml_text`] gives it, its tabs, line feeds and carriage returns as character
-/// references, which an XML reader keeps in an attribute value where it reads the raw characters
-/// as spaces. GDAL 3.12.1 writes them raw and reads either form back as they were (measured).
+/// A key as [`box_xml_text`] gives it, its tabs and line feeds as character references too, which
+/// an XML reader keeps in an attribute value where it reads the raw characters as spaces. GDAL
+/// 3.12.1 writes them raw and reads either form back as they were (measured).
 fn box_xml_key(s: &str) -> String {
-    box_xml_text(s).replace('\t', "&#9;").replace('\n', "&#10;").replace('\r', "&#13;")
+    box_xml_text(s).replace('\t', "&#9;").replace('\n', "&#10;")
 }
 
 /// The GDAL metadata box GDAL's JPEG 2000 drivers write with `WRITE_METADATA=YES` (GDAL 3.13.3
@@ -1866,7 +1868,7 @@ mod tests {
         );
         assert!(gdal_metadata_box_payload(&items[..2]).is_none());
         // Whitespace in a key survives, as in a value.
-        let spaced = [("A\tB\nC\rD".to_string(), "v\tw".to_string())];
+        let spaced = [("A\tB\nC\rD".to_string(), "v\tw\rx\r\ny".to_string())];
         assert_eq!(
             gdal_metadata_box(&jp2_box(b"xml ", &gdal_metadata_box_payload(&spaced).unwrap())),
             vec![(String::new(), spaced.to_vec())]
