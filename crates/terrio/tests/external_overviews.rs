@@ -1887,11 +1887,13 @@ fn gdal_parity_for_partial_external_refreshes_of_vrt_and_png() {
     let tool = |name: &str| {
         if gdal_bin.is_empty() { name.to_string() } else { std::path::Path::new(&gdal_bin).join(name).to_string_lossy().into_owned() }
     };
+    // The interpreter is `TERRIO_PYTHON` (else `python3` on PATH), never one in `TERRIO_GDAL_BIN`.
+    let python = std::env::var("TERRIO_PYTHON").unwrap_or_else(|_| "python3".into());
     let run = |exe: &str, args: &[&str]| {
-        let out = Command::new(tool(exe)).args(args).output().unwrap_or_else(|e| panic!("{exe}: {e}"));
+        let program = if exe == python { exe.to_string() } else { tool(exe) };
+        let out = Command::new(program).args(args).output().unwrap_or_else(|e| panic!("{exe}: {e}"));
         assert!(out.status.success(), "{exe} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     };
-    let python = std::env::var("TERRIO_PYTHON").unwrap_or_else(|_| "python3".into());
     let dir = tempfile::tempdir().unwrap();
     let td = dir.path().to_str().unwrap();
     // `seed`'s 3-band pixels (257 x 193, 2 m pixels from (1000, 5000)) as `name` (PNG with a
