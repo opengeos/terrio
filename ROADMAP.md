@@ -384,8 +384,9 @@ Command-group progress:
       levels and exponential levels (`gdal_contour -p`, `-amin`/`-amax`, `-e`, `-fl MIN/MAX`)
       through Rust, CLI/MCP, Python and JavaScript, with GDAL 3.13.2's rings and attributes;
       lines and polygons from a `LazyRaster` read in row strips, lines in GDAL's order, with
-      memory bounded by the strips and the output rather than the raster (measured on a
-      14448 x 14448 DEM in `docs/testing.md`).
+      bounded raster memory measured on a 14448 x 14448 DEM in `docs/testing.md` (189 MiB
+      against 882 MiB for a whole read). Like `gdal_contour`, the output layer and polygon rings
+      are still held until they are written, so memory also grows with the output.
 - [x] Planar buffers, polygon overlay/dissolve, geometry validity/repair and explicit cleanup
       tolerances through the Rust API, CLI and MCP, completing the commands from
       [#211](https://github.com/opengeos/terrio/issues/211);

@@ -174,7 +174,7 @@ pub fn contour_lazy(src: &mut crate::LazyRaster, options: &ContourOptions) -> Re
     super::sample::check_band(&header, options.band)?;
     let size = src.band_data_type(options.band).size_bytes().max(1);
     // Strips follow the raster's rows of blocks only while a row of blocks holds at most 64 MiB,
-    // so that the three strips in flight stay small; taller blocks (4096-row tiles of a wide
+    // so that the three strips in flight hold at most about 192 MiB of values; taller blocks (4096-row tiles of a wide
     // raster) are read in strips of about 8 MiB, decoding again the blocks a strip edge splits.
     let row = src.width().saturating_mul(size);
     let block = src.block_size().map(|b| b.1).filter(|&h| h.saturating_mul(row) <= CONTOUR_BLOCK_ROW_BYTES);
@@ -577,7 +577,7 @@ impl LineMerger {
         Self { mergers: (0..levels).map(|_| Merger::new(false)).collect(), done: Vec::new() }
     }
 
-    /// Writes the lines left after the last row, by level and in list order.
+    /// Queues the lines left after the last row, by level and in list order, for writing.
     fn finish(&mut self) {
         for (slot, merger) in self.mergers.iter_mut().enumerate() {
             self.done.extend(std::mem::take(&mut merger.lines).into_values().map(|line| (slot, line.points)));
