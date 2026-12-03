@@ -203,3 +203,28 @@ fn shared_handles_read_the_box_items_whole() {
         assert_eq!(named(&after.metadata_domains), named(&before.metadata_domains));
     }
 }
+
+#[test]
+fn whole_lazy_read_keeps_sidecar_domains_as_an_eager_read() {
+    // A sidecar's named domains, of the dataset and of a band, under the box's.
+    let dir = tempfile::tempdir().unwrap();
+    let path = copy(dir.path());
+    std::fs::write(
+        format!("{path}.aux.xml"),
+        r#"<PAMDataset>
+  <Metadata domain="SIDE_DS"><MDI key="S">ds</MDI></Metadata>
+  <PAMRasterBand band="1"><Metadata domain="SIDE_BAND"><MDI key="B">band</MDI></Metadata></PAMRasterBand>
+</PAMDataset>"#,
+    )
+    .unwrap();
+    let eager = terrio::open_raster(&path).unwrap();
+    let read = terrio::open_raster_lazy(&path).unwrap().read().unwrap();
+    assert!(named(&eager.metadata_domains).iter().any(|(b, n, _)| b.is_none() && n == "SIDE_DS"), "{:?}", eager.metadata_domains);
+    assert!(eager.metadata_domains.iter().any(|(b, n, _)| *b == Some(0) && n == "SIDE_BAND"), "{:?}", eager.metadata_domains);
+    let sorted = |d: &[Domain]| {
+        let mut d: Vec<Domain> = d.iter().filter(|(_, n, _)| n != "IMAGE_STRUCTURE").cloned().collect();
+        d.sort();
+        d
+    };
+    assert_eq!(sorted(&read.metadata_domains), sorted(&eager.metadata_domains));
+}
