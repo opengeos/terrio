@@ -406,6 +406,11 @@ pub(crate) trait WindowSource: Send + Sync {
     fn has_sidecar_ovr(&self) -> bool {
         false
     }
+    /// Whether the overviews this source reads are an external `.ovr`'s: a sidecar it carries, or
+    /// one its driver attaches itself in place of overviews of its own (an Imagine file's).
+    fn overviews_are_ovr(&self) -> bool {
+        self.has_sidecar_ovr()
+    }
     /// The rows strips of the full-resolution image are best made of (a multiple of), so that
     /// each block of the files the source reads is read once: by default, its block height.
     fn row_alignment(&mut self) -> Option<usize> {
@@ -596,6 +601,9 @@ impl WindowSource for SharedRaster {
     }
     fn has_sidecar_ovr(&self) -> bool {
         self.lock().is_ok_and(|reader| reader.has_sidecar_ovr())
+    }
+    fn overviews_are_ovr(&self) -> bool {
+        self.lock().is_ok_and(|reader| reader.overviews_are_ovr())
     }
     fn block_size(&self) -> Option<(usize, usize)> {
         self.block
@@ -1743,6 +1751,13 @@ impl LazyRaster {
     /// Whether a non-TIFF raster has an external `.ovr` sidecar attached.
     pub(crate) fn has_sidecar_ovr(&self) -> bool {
         self.sidecar_ovr.is_some() || matches!(&self.inner, Inner::Source(_, s) if s.has_sidecar_ovr())
+    }
+
+    /// Whether a non-TIFF raster's overviews are an external `.ovr`'s: one attached as a sidecar,
+    /// or one its driver attaches itself (an Imagine file's `.ovr`, which reads otherwise take as
+    /// the file's own overviews).
+    pub(crate) fn overviews_are_ovr(&self) -> bool {
+        self.sidecar_ovr.is_some() || matches!(&self.inner, Inner::Source(_, s) if s.overviews_are_ovr())
     }
 
     /// The tile (or strip) size `(width, height)` of the full-resolution image, when it is read on

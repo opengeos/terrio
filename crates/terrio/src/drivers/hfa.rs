@@ -907,7 +907,7 @@ impl crate::cog::WindowSource for HfaWindow {
         }
     }
 
-    fn has_sidecar_ovr(&self) -> bool {
+    fn overviews_are_ovr(&self) -> bool {
         matches!(self.inner.overviews, Overviews::Ovr(_))
     }
 

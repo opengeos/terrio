@@ -897,7 +897,7 @@ def suite_raster_manage(ctx):
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
         for method in ("average", "nearest, first level"):
             suite.cases.append(Case("raster management", f"Partial external refreshes of VRT and PNG ({method})", NOT_COMPARED,
-                                    "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
+                                    "Needs cargo, gdaladdo, gdalbuildvrt and GDAL Python bindings"))
     return suite
 
 

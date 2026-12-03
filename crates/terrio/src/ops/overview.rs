@@ -464,7 +464,7 @@ pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(us
         // in place of a VRT's or JPEG 2000 file's own levels. Other formats read it unless the
         // raster has overviews of its own (an Imagine file) or it does not match the raster.
         src.attach_managed_ovr(path)?;
-        if !gtiff && !src.has_sidecar_ovr() {
+        if !gtiff && !src.overviews_are_ovr() {
             return Err(Error::InvalidArgument(format!(
                 "'{}' is not read as the overviews of '{path}' (the raster has overviews of its own, or the .ovr is unreadable, has \
                  other bands or another data type): its external overviews cannot be refreshed over an extent",
