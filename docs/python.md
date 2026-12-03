@@ -767,10 +767,11 @@ of a VRT's or JPEG 2000 file's own levels), while the `.msk`, `.aux.xml`, world
 file and `.ovr.msk` beside the raster still follow the option. It is refused for
 a raster with overviews of its own (a GeoTIFF's internal ones, an Imagine file's;
 under `EMPTY_DIR` an Imagine file's `.rrd` or `.aux` overviews are not read, so
-its `.ovr` is refreshed), and for a raster without a geotransform, whose extent
-GDAL refuses too.
+its `.ovr` is refreshed).
 Terrio and GDAL read the `.ovr` written beside any of these formats when they
-open the raster. Internal overviews (`external=False`) remain GeoTIFF-only.
+open the raster. Internal overviews (`external=False`) remain GeoTIFF-only. A refresh
+over an extent, internal or external, is refused for a raster without a
+geotransform of its own, as by GDAL 3.13.3 ("Dataset has no geotransform").
 
 `add_overviews(..., progress=callback)` calls `callback(fraction)` as the
 overviews are computed, with a fraction from 0 to 1 that never decreases (1 once

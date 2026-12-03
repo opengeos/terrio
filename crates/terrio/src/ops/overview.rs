@@ -437,7 +437,8 @@ pub fn delete_overviews_from_bytes(tiff: &[u8], options: &DeleteOptions) -> Resu
 /// `.ovr` sidecar leaves the source file itself as it is: it may be read-only and of any format
 /// supported for external overviews, whole or over extents. An existing `.msk.ovr` beside it, the
 /// overviews of its `.msk` sidecar mask, is refreshed with it by a whole refresh; a refresh
-/// creates none, and one over extents leaves it as it is.
+/// creates none, and one over extents leaves it as it is. A refresh over extents, internal or
+/// external, is refused for a raster without a geotransform of its own, as by GDAL.
 pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(usize, usize)>> {
     let file = if options.external { gtiff_update::local_file(path)? } else { gtiff_update::writable_local_file(path)? };
     let mut src = open_source(path, options.external)?;
@@ -471,8 +472,8 @@ pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(us
         src.attach_managed_ovr(path)?;
         if !gtiff && !src.has_sidecar_ovr() {
             return Err(Error::InvalidArgument(format!(
-                "'{}' is not read as the overviews of '{path}' (the raster has overviews of its own, or the .ovr has other bands or \
-                 another data type): its external overviews cannot be refreshed over an extent",
+                "'{}' is not read as the overviews of '{path}' (the raster has overviews of its own, or the .ovr is unreadable, has \
+                 other bands or another data type): its external overviews cannot be refreshed over an extent",
                 target.display()
             )));
         }
