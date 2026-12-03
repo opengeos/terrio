@@ -868,8 +868,12 @@ def suite_raster_manage(ctx):
         # gdalinfo the tests run (TERRIO_GDAL_BIN, else PATH).
         gdal_bin = os.environ.get("TERRIO_GDAL_BIN", "")
         gdalinfo = os.path.join(gdal_bin, "gdalinfo") if gdal_bin else "gdalinfo"
-        gtiff_code, gtiff_info, gtiff_err = run([gdalinfo, "--format", "GTiff"])
-        formats_code, formats, formats_err = run([gdalinfo, "--formats"])
+        if shutil.which(gdalinfo):
+            gtiff_code, gtiff_info, gtiff_err = run([gdalinfo, "--format", "GTiff"])
+            formats_code, formats, formats_err = run([gdalinfo, "--formats"])
+        else:
+            gtiff_code, gtiff_info, gtiff_err = 127, "", f"{gdalinfo} not found\n"
+            formats_code, formats, formats_err = 127, "", ""
         probe_failed = gtiff_code != 0 or formats_code != 0
         missing = [name for name, found in (("GTiff JPEG XL compression", "JXL" in gtiff_info),
                                             ("the JP2OpenJPEG driver", "JP2OpenJPEG" in formats)) if not found]
