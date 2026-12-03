@@ -527,6 +527,41 @@ for its raster cache, with `TERRIO_CACHEMAX` set to the same 512 MiB so that bot
 caches have one budget. The other GDAL settings apply to GDAL; Terrio uses its own I/O policies.
 HTTP request and round counts therefore compare these configured workflows.
 
+Every sample starts with both tools' in-process caches cold: terrio's block cache and its cache of
+remote files' requests, and GDAL's block cache and `/vsicurl/` cache, live in the process that
+reads, each sample of each tool runs in a new worker process, and the worker's warm-up reads a
+file of its own, never the fixture: `_warmup` with the format's extension, or with the fixture's
+extension for a format of several file types. A sample's bytes and requests therefore do not
+depend on the samples before it. Within a sample the caches fill as each tool
+reads: the items of `windows16` and `bbox16` share one handle (or one process, where each item
+opens the file, as GeoParquet's do), and the handles of a threaded read share each tool's
+process-wide remote cache. A second read in the same process, from warm caches, is not measured.
+In a probe over HTTP, a GeoTIFF opened again in the same process was read from terrio's remote
+cache without a request, while GDAL 3.13.3 requested nearly all of its bytes again, a window or
+the whole file, with a 16 MB or a 64 MiB remote cache; both requested a Zarr store's chunks again.
+Warm repeats would compare those caches more than the readers.
+
+The two tools' remote caches get one budget too. GDAL's `/vsicurl/` cache keeps 16 MB by default
+(`CPL_VSIL_CURL_CACHE_SIZE`) and terrio's 64 MiB (`TERRIO_HTTP_CACHE_SIZE`, else
+`CPL_VSIL_CURL_CACHE_SIZE`): the runner sets both variables to the user's value of either one,
+each keeping its own when the user sets both, or to 64 MiB when neither is set, and the results
+file's first line records them (`remote_cache_bytes`). Malformed values stop every run, local
+ones included. The budget matters
+where a sample reads a file's bytes more than once and the file fits one budget but not the other.
+Reading 16 boxes of the 54 MiB `poly_wkb_rg64k_zstd_bbox_sorted` GeoParquet file over HTTP, GDAL
+3.13.3 transferred 692 MiB in 90 requests at its default and 54 MiB, the file once, in 6 with 64
+MiB; terrio transferred 53 MiB in 39 requests at its default and 306 MiB in 323 with 16 MB. Results
+files without `remote_cache_bytes` gave GDAL its 16 MB default, unless `CPL_VSIL_CURL_CACHE_SIZE`
+was set in the environment. In a quick run of the GeoParquet fixtures over HTTP, the one budget left terrio's bytes and requests as they were and cut GDAL's bytes 2.3 to
+16 times on `bbox16` and `threads1` and 2.7 to 7.8 times on `threads4`, and its single-box requests
+by up to 2. The geometric mean of terrio's time over GDAL's (provisional; load average 0.5 before,
+3.7 after) went from 0.19 to 0.40 on `bbox16` and from 0.23 to 0.47 on `threads4`. GDAL's counts
+did not change for a GeoTIFF window or whole read and a Zarr window, over HTTP and S3, a Shapefile
+bbox read through its `.qix`, over both, and a GeoPackage bbox read over HTTP; its GeoPackage
+`bbox16` reads took 3 to 5% fewer requests, and its Shapefile bbox read without an index 114
+requests over HTTP instead of 134. The netCDF figures above were not measured again. A file larger
+than 64 MiB can still be read more than once by either tool.
+
 The HTTP source is plain HTTP, which both tools read over HTTP/1.1. Terrio's client speaks
 HTTP/1.1 only. GDAL 3.13.3, with `GDAL_HTTP_VERSION` unset, negotiated HTTP/2 over TLS in the probe
 below, and over plain HTTP it sent HTTP/1.1 with no h2c upgrade. The matrix does not measure
@@ -1016,7 +1051,9 @@ reports 86 MB under a 64 MiB cap, and a 40 MiB cap kills a 16-window read (the r
 MiB). With a cap, terrio and GDAL get one block cache budget, `GDAL_CACHEMAX` and
 `TERRIO_CACHEMAX` set to 5% of the cap in bytes in place of 512 MiB (GDAL's default share of the
 memory it sees; `--gdal-allcpus`'s worker gets the same budget, not GDAL's default, which a GDAL
-configuration file can set).
+configuration file can set). The remote cache budget (64 MiB by default, see above) is not part of
+that share and fills only on HTTP and S3 reads: a capped run of a remote source needs room for it
+beside the cap's block cache, and `run` warns when the two take more than half the cap.
 `run` refuses `--memory-max` for the writes, operations, CLI and MCP formats, whose workers compare
 their output with GDAL's: the cap would count the comparison against terrio. The
 cap is rounded down to whole pages, and before it opens its results file `run` checks that the
