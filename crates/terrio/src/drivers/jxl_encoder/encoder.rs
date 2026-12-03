@@ -12,15 +12,14 @@ use std::vec::Vec;
 
 use zune_core::bit_depth::BitDepth;
 use zune_core::bytestream::{ZByteWriterTrait, ZWriter};
+use zune_core::colorspace::ColorSpace;
 use zune_core::log::{Level, log_enabled, trace};
 use zune_core::options::EncoderOptions;
 
 use super::JxlEncodeErrors;
 use super::bit_depth::{JxlBitEncoder, MoreThan14Bits, UpTo8Bits};
 use super::bit_writer::{BitWriter, BorrowingBitWriter, encode_hybrid_uint_lz77, encode_hybrid_unit_000};
-use super::color_convert::{
-    fill_row_g8, fill_row_g16, fill_row_ga8, fill_row_ga16, fill_row_rgb8, fill_row_rgb16, fill_row_rgba8, fill_row_rgba16,
-};
+use super::color_convert::{fill_row_channels, fill_row_g8, fill_row_g16, fill_row_rgb8, fill_row_rgb16, fill_row_rgba8, fill_row_rgba16};
 use super::errors::SUPPORTED_COLORSPACES;
 
 const K_NUM_RAW_SYMBOLS: usize = 19;
@@ -31,10 +30,39 @@ const K_LZ77CACHE_SIZE: usize = 32;
 const K_CHUNK_SIZE: usize = 1 << K_LOG_CHUNK_SIZE;
 const K_MAX_NUM_SYMBOLS: usize = if K_NUM_RAW_SYMBOLS + 1 < K_NUM_LZ77 { K_NUM_LZ77 } else { K_NUM_RAW_SYMBOLS + 1 };
 
+/// The type of an extra channel (terrio): alpha, or optional (`kOptional`), as libjxl writes the
+/// extra samples of a TIFF other than alpha for GDAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtraChannel {
+    Alpha,
+    Optional,
+}
+
+/// The channels of an image (terrio): 1 (gray) or 3 (RGB, coded in YCoCg) colour channels, then
+/// the extra channels, interleaved by pixel in the input.
+#[derive(Clone, Debug)]
+struct Channels {
+    color: usize,
+    extra: Vec<ExtraChannel>,
+}
+
+impl Channels {
+    fn from_colorspace(colorspace: ColorSpace) -> Channels {
+        let color = if colorspace.num_components() > 2 { 3 } else { 1 };
+        let extra = if colorspace.has_alpha() { vec![ExtraChannel::Alpha] } else { Vec::new() };
+        Channels { color, extra }
+    }
+
+    fn count(&self) -> usize {
+        self.color + self.extra.len()
+    }
+}
+
 pub(crate) struct FrameState {
     option: EncoderOptions,
+    channels: Channels,
     header: BitWriter,
-    group_data: Vec<[BitWriter; 4]>,
+    group_data: Vec<Vec<BitWriter>>,
     current_bit_writer: usize,
     bit_writer_byte_pos: usize,
 }
@@ -49,6 +77,7 @@ pub(crate) struct FrameState {
 pub struct JxlSimpleEncoder<'a> {
     data: &'a [u8],
     options: EncoderOptions,
+    channels: Channels,
 }
 
 pub(crate) struct ChunkSampleCollector<'a, T: JxlBitEncoder> {
@@ -585,21 +614,25 @@ fn collect_samples<B>(
     row_count: usize,
     raw_counts: &mut [[u64; K_NUM_RAW_SYMBOLS]; 4],
     lz77_counts: &mut [[u64; K_NUM_LZ77]; 4],
-    channels: usize,
+    channels: &Channels,
 ) where
     B: JxlBitEncoder,
 {
-    let mut channel_row_processors: [Option<ChannelRowProcessor<ChunkSampleCollector<B>, B>>; 4] = [None, None, None, None];
+    // Channels past the fourth share its context (the tree's `channel > 2` leaf): terrio counts
+    // their samples in its histogram, after the fourth's.
+    let mut collected: Vec<([u64; K_NUM_RAW_SYMBOLS], [u64; K_NUM_LZ77])> =
+        vec![([0; K_NUM_RAW_SYMBOLS], [0; K_NUM_LZ77]); channels.count().saturating_sub(4)];
+    let (first, rest) = (raw_counts.iter_mut().zip(lz77_counts.iter_mut()).take(channels.count()), collected.iter_mut());
+    let channel_row_processors: Vec<Option<ChannelRowProcessor<ChunkSampleCollector<B>, B>>> = first
+        .chain(rest.map(|(raw, lz77)| (raw, lz77)))
+        .map(|(raw_c, lz7_c)| Some(ChannelRowProcessor::new(ChunkSampleCollector::<B>::new(raw_c, lz7_c))))
+        .collect();
 
-    for (c, (raw_c, lz7_c)) in raw_counts.iter_mut().zip(lz77_counts.iter_mut()).take(channels).enumerate() {
-        let chunk_collector = ChunkSampleCollector::<B>::new(raw_c, lz7_c);
-
-        let channel = ChannelRowProcessor::new(chunk_collector);
-
-        channel_row_processors[c] = Some(channel);
+    process_image_area(pixels, x0, y0, xs, 1, 1 + row_count, row_stride, channels, channel_row_processors);
+    for (raw, lz77) in &collected {
+        raw_counts[3].iter_mut().zip(raw).for_each(|(a, b)| *a += b);
+        lz77_counts[3].iter_mut().zip(lz77).for_each(|(a, b)| *a += b);
     }
-
-    process_image_area(pixels, x0, y0, xs, 1, 1 + row_count, row_stride, channels, channel_row_processors)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -611,8 +644,8 @@ fn process_image_area<A, BitDepth>(
     yskip: usize,
     ys: usize,
     row_stride: usize,
-    channels: usize,
-    mut processors: [Option<ChannelRowProcessor<A, BitDepth>>; 4],
+    layout: &Channels,
+    mut processors: Vec<Option<ChannelRowProcessor<A, BitDepth>>>,
 ) where
     BitDepth: JxlBitEncoder,
     A: Enc<BitDepth>,
@@ -625,6 +658,10 @@ fn process_image_area<A, BitDepth>(
     let g1 = vec![BitDepth::pixel_zero(); k_num_px];
     let g = [g1.clone(), g1];
 
+    let channels = layout.count();
+    // The layouts of zune-jpegxl 0.5.2's colour spaces but gray and alpha are filled as it fills
+    // them; terrio fills the others (and 16-bit gray and alpha, which zune-jpegxl reads as signed).
+    let generic = !matches!((layout.color, channels), (1, 1) | (3, 3) | (3, 4));
     let mut group_data = vec![g; channels];
 
     for y in 0..ys {
@@ -632,8 +669,8 @@ fn process_image_area<A, BitDepth>(
 
         let rgba_row = &pixels[row_start..];
 
-        let mut crow: [&mut [BitDepth::Pixel]; 4] = [&mut [], &mut [], &mut [], &mut []];
-        let mut prow: [&mut [BitDepth::Pixel]; 4] = [&mut [], &mut [], &mut [], &mut []];
+        let mut crow: Vec<&mut [BitDepth::Pixel]> = (0..channels).map(|_| <&mut [BitDepth::Pixel]>::default()).collect();
+        let mut prow: Vec<&mut [BitDepth::Pixel]> = (0..channels).map(|_| <&mut [BitDepth::Pixel]>::default()).collect();
 
         for (i, cd) in group_data.iter_mut().take(channels).enumerate() {
             let xe = cd.split_at_mut(1);
@@ -652,19 +689,14 @@ fn process_image_area<A, BitDepth>(
         }
         const K_OFFSET: usize = K_PADDING - 1;
 
-        if channels == 1 {
+        if generic {
+            let mut rows: Vec<&mut [BitDepth::Pixel]> = crow.iter_mut().map(|r| &mut r[K_PADDING..]).collect();
+            fill_row_channels::<BitDepth::Pixel>(rgba_row, xs, BitDepth::K_INPUT_BYTES, layout.color == 3, &mut rows);
+        } else if channels == 1 {
             if BitDepth::K_INPUT_BYTES == 1 {
                 fill_row_g8::<BitDepth::Pixel>(rgba_row, xs, &mut crow[0][K_PADDING..]);
             } else {
                 fill_row_g16::<BitDepth::Pixel>(rgba_row, xs, &mut crow[0][K_PADDING..]);
-            }
-        } else if channels == 2 {
-            let (l, a) = crow.split_at_mut(1);
-
-            if BitDepth::K_INPUT_BYTES == 1 {
-                fill_row_ga8::<BitDepth::Pixel>(rgba_row, xs, &mut l[0][K_PADDING..], &mut a[0][K_PADDING..]);
-            } else {
-                fill_row_ga16::<BitDepth::Pixel>(rgba_row, xs, &mut l[0][K_PADDING..], &mut a[0][K_PADDING..]);
             }
         } else if channels == 3 {
             let (yo, rest) = crow.split_at_mut(1);
@@ -824,10 +856,11 @@ fn write_a_c_section<B: JxlBitEncoder>(
     row_stride: usize,
     is_single_group: bool,
     depth: &B,
-    channels: usize,
+    layout: &Channels,
     prefix_code: &[PrefixCode],
-    output: &mut [BitWriter; 4],
+    output: &mut [BitWriter],
 ) {
+    let channels = layout.count();
     for i in 0..channels {
         if is_single_group && i == 0 {
             continue;
@@ -841,17 +874,15 @@ fn write_a_c_section<B: JxlBitEncoder>(
         output[0].put_bits(2, 0);
     }
 
-    let mut channel_row_processors: [Option<ChannelRowProcessor<ChunkEncoder<B>, B>>; 4] = [None, None, None, None];
+    // Channels past the fourth take its prefix code (its context).
+    let channel_row_processors: Vec<Option<ChannelRowProcessor<ChunkEncoder<B>, B>>> = output
+        .iter_mut()
+        .take(channels)
+        .enumerate()
+        .map(|(c, lz7_c)| Some(ChannelRowProcessor::new(ChunkEncoder::<B>::new(&prefix_code[c.min(3)], depth, lz7_c))))
+        .collect();
 
-    for (c, (pref_c, lz7_c)) in prefix_code.iter().zip(output.iter_mut()).take(channels).enumerate() {
-        let chunk_collector = ChunkEncoder::<B>::new(pref_c, depth, lz7_c);
-
-        let channel = ChannelRowProcessor::new(chunk_collector);
-
-        channel_row_processors[c] = Some(channel);
-    }
-
-    process_image_area(pixels, x0, y0, xs, 0, ys, row_stride, channels, channel_row_processors);
+    process_image_area(pixels, x0, y0, xs, 0, ys, row_stride, layout, channel_row_processors);
 }
 
 fn prepare_dc_global(
@@ -859,13 +890,13 @@ fn prepare_dc_global(
     width: usize,
     height: usize,
     max_bits_per_sample: usize,
-    channels: usize,
+    color: usize,
     code: &[PrefixCode],
     output: &mut BitWriter,
 ) {
     prepare_dc_global_common(is_single_group, width, height, max_bits_per_sample, code, output);
 
-    if channels > 2 {
+    if color == 3 {
         output.put_bits(2, 0b01); // 1 transform
         output.put_bits(2, 0b00); // RCT
         output.put_bits(5, 0b00000); // Starting from ch 0
@@ -885,7 +916,14 @@ impl<'a> JxlSimpleEncoder<'a> {
     /// - data: Raw pixel data
     /// - options: Encoder options for the raw pixels, this include the width, height colorspace, depth etc
     pub fn new(data: &'a [u8], options: EncoderOptions) -> JxlSimpleEncoder<'a> {
-        JxlSimpleEncoder { data, options }
+        JxlSimpleEncoder { data, options, channels: Channels::from_colorspace(options.colorspace()) }
+    }
+
+    /// The channels of the image, in place of the options' colour space (terrio): `color` gray
+    /// (1) or RGB (3) channels, then `extra` channels, of the options' depth.
+    pub fn with_channels(mut self, color: usize, extra: Vec<ExtraChannel>) -> JxlSimpleEncoder<'a> {
+        self.channels = Channels { color, extra };
+        self
     }
 
     /// Encode a jxl image producing the raw encoded
@@ -926,11 +964,15 @@ impl<'a> JxlSimpleEncoder<'a> {
         let height = self.options.height();
         let colorspace = self.options.colorspace();
         let effort = usize::from(self.options.effort()).clamp(0, 127);
-        let num_components = colorspace.num_components();
+        let layout = &self.channels;
+        let num_components = layout.count();
         let stride = depth.size_of() * width * num_components;
 
         if !SUPPORTED_COLORSPACES.contains(&colorspace) {
             return Err(JxlEncodeErrors::UnsupportedColorspace(colorspace));
+        }
+        if !matches!(layout.color, 1 | 3) {
+            return Err(JxlEncodeErrors::Generic("JPEG XL images are written with 1 or 3 colour channels"));
         }
         if width == 0 {
             return Err(JxlEncodeErrors::ZeroDimension("width"));
@@ -948,7 +990,7 @@ impl<'a> JxlSimpleEncoder<'a> {
             trace!("Configured threads: {:?}", self.options.num_threads());
         }
 
-        let expected = calculate_expected_input(&self.options);
+        let expected = calculate_expected_input(&self.options, num_components);
         let found = self.data.len();
 
         if expected != found {
@@ -974,13 +1016,13 @@ impl<'a> JxlSimpleEncoder<'a> {
             let y_count = min(2 * effort * y_max / 256, y_offset + y_max - y_begin - 1);
             let x_max = min(width - xg * 256, 256) / K_CHUNK_SIZE * K_CHUNK_SIZE;
 
-            collect_samples::<B>(self.data, xg * 256, y_begin, x_max, stride, y_count, &mut raw_counts, &mut lz77_counts, num_components);
+            collect_samples::<B>(self.data, xg * 256, y_begin, x_max, stride, y_count, &mut raw_counts, &mut lz77_counts, layout);
         }
 
         let mut base_raw_counts: [u64; K_NUM_RAW_SYMBOLS] =
             [3843, 852, 1270, 1214, 1014, 727, 481, 300, 159, 51, 5, 1, 1, 1, 1, 1, 1, 1, 1];
 
-        let doing_ycocg = num_components > 2;
+        let doing_ycocg = layout.color == 3;
 
         base_raw_counts[encoder.num_symbols(doing_ycocg)..K_NUM_RAW_SYMBOLS].fill(0);
 
@@ -1007,7 +1049,7 @@ impl<'a> JxlSimpleEncoder<'a> {
 
         let num_groups = if one_group { 1 } else { 2 + num_dc_groups_x * num_dc_groups_y + num_groups_x * num_groups_y };
 
-        let bit_writers = [BitWriter::new(), BitWriter::new(), BitWriter::new(), BitWriter::new()];
+        let bit_writers = vec![BitWriter::new(); num_components];
 
         {
             let mut group_data = vec![];
@@ -1017,7 +1059,7 @@ impl<'a> JxlSimpleEncoder<'a> {
 
             {
                 let writer = &mut group_data[0][0];
-                prepare_dc_global(one_group, width, height, encoder.max_encoded_bits_per_sample(), num_components, &codes, writer);
+                prepare_dc_global(one_group, width, height, encoder.max_encoded_bits_per_sample(), layout.color, &codes, writer);
             }
             let pixels = self.data;
 
@@ -1031,14 +1073,21 @@ impl<'a> JxlSimpleEncoder<'a> {
                 let y0 = yg * 256;
                 let writers = &mut group_data[group_id];
 
-                write_a_c_section(pixels, x0, y0, xs, ys, stride, one_group, &encoder, num_components, &codes, writers);
+                write_a_c_section(pixels, x0, y0, xs, ys, stride, one_group, &encoder, layout, &codes, writers);
             };
 
             for i in 0..num_groups_x * num_groups_y {
                 runner(i);
             }
 
-            Ok(FrameState { option: self.options, header: BitWriter::new(), group_data, current_bit_writer: 0, bit_writer_byte_pos: 0 })
+            Ok(FrameState {
+                option: self.options,
+                channels: layout.clone(),
+                header: BitWriter::new(),
+                group_data,
+                current_bit_writer: 0,
+                bit_writer_byte_pos: 0,
+            })
         }
     }
 }
@@ -1046,7 +1095,7 @@ impl<'a> JxlSimpleEncoder<'a> {
 /// Write output from the frame to `output`
 #[allow(clippy::never_loop)]
 fn fast_lossless_write_output<T: ZByteWriterTrait>(frame: &mut FrameState, output: &mut ZWriter<T>) -> Result<(), JxlEncodeErrors> {
-    let components = frame.option.colorspace().num_components();
+    let components = frame.channels.count();
 
     let mut out_writer = BorrowingBitWriter::new(output);
 
@@ -1062,7 +1111,7 @@ fn fast_lossless_write_output<T: ZByteWriterTrait>(frame: &mut FrameState, outpu
             return Ok(());
         }
 
-        let nbc = frame.option.colorspace().num_components();
+        let nbc = frame.channels.count();
 
         let writer = if *curr == 0 { &mut frame.header } else { &mut frame.group_data[(*curr - 1) / nbc][(*curr - 1) % nbc] };
 
@@ -1115,8 +1164,9 @@ fn fast_lossless_max_required_output(frame_state: &FrameState) -> usize {
 
 #[allow(clippy::needless_range_loop)]
 fn prepare_header(frame: &mut FrameState, add_image_header: bool, is_last: bool) {
-    let colorspace = frame.option.colorspace();
     let depth = frame.option.depth();
+    let extra = frame.channels.extra.clone();
+    let color = frame.channels.color;
 
     let output = &mut frame.header;
     output.allocate(1000 + frame.group_data.len() * 32);
@@ -1125,7 +1175,7 @@ fn prepare_header(frame: &mut FrameState, add_image_header: bool, is_last: bool)
 
     for i in 0..frame.group_data.len() {
         let mut sz = 0;
-        for j in 0..frame.option.colorspace().num_components() {
+        for j in 0..frame.channels.count() {
             let writer = &frame.group_data[i][j];
 
             sz += (writer.position * 8) + usize::from(writer.bits_in_buffer);
@@ -1133,8 +1183,6 @@ fn prepare_header(frame: &mut FrameState, add_image_header: bool, is_last: bool)
         sz = (sz + 7) / 8;
         group_sizes[i] = sz;
     }
-
-    let have_alpha = colorspace.has_alpha();
 
     if add_image_header {
         // signature
@@ -1184,17 +1232,51 @@ fn prepare_header(frame: &mut FrameState, add_image_header: bool, is_last: bool)
             // not sufficient
             output.put_bits(1, 0);
         }
-        if have_alpha {
-            output.put_bits(2, 1); // extra channel
-            output.put_bits(1, 1); // all default (8 bit alpha)
-        } else {
-            output.put_bits(2, 0); // no extra channel
+        // num_extra_channels: U32(0, 1, 2 + u(4), 1 + u(12)).
+        match extra.len() {
+            0 => output.put_bits(2, 0),
+            1 => output.put_bits(2, 1),
+            n @ 2..=17 => {
+                output.put_bits(2, 2);
+                output.put_bits(4, (n - 2) as u64);
+            }
+            n => {
+                output.put_bits(2, 3);
+                output.put_bits(12, (n - 1) as u64);
+            }
+        }
+        for channel in &extra {
+            if *channel == ExtraChannel::Alpha && depth == BitDepth::Eight {
+                output.put_bits(1, 1); // all default (8 bit alpha)
+                continue;
+            }
+            output.put_bits(1, 0); // not all default
+            match channel {
+                ExtraChannel::Alpha => output.put_bits(2, 0), // type: kAlpha
+                ExtraChannel::Optional => {
+                    output.put_bits(2, 2); // type: kOptional (16), as 2 + u(4)
+                    output.put_bits(4, 14);
+                }
+            }
+            output.put_bits(1, 0); // integer samples
+            match depth {
+                BitDepth::Eight => output.put_bits(2, 0),
+                _ => {
+                    output.put_bits(2, 0b11);
+                    output.put_bits(6, (depth.bit_size() - 1) as u64);
+                }
+            }
+            output.put_bits(2, 0); // dim_shift 0
+            output.put_bits(2, 0); // no name
+            if *channel == ExtraChannel::Alpha {
+                output.put_bits(1, 0); // not premultiplied
+            }
         }
 
         // TODO: Support XYB
         output.put_bits(1, 0); // not xyb
 
-        if colorspace.num_components() > 2 {
+        if color == 3 {
             output.put_bits(1, 1); // color_encoding.all_default (sRGB)
         } else {
             output.put_bits(1, 0); // color_encoding.all_default false
@@ -1222,15 +1304,15 @@ fn prepare_header(frame: &mut FrameState, add_image_header: bool, is_last: bool)
     output.put_bits(1, 0); // not YCbCr
     output.put_bits(2, 0b00); // no upsampling
 
-    if have_alpha {
-        output.put_bits(2, 0b00); // no alpha upsampling
+    for _ in &extra {
+        output.put_bits(2, 0b00); // no extra channel upsampling
     }
     output.put_bits(2, 0b01); // default group size
     output.put_bits(2, 0b00); // exactly one pass
     output.put_bits(1, 0); // no custom size or origin
     output.put_bits(2, 0b00); // kReplace blending mode
-    if have_alpha {
-        output.put_bits(2, 0b00); // kReplace blending mode for alpha channel
+    for _ in &extra {
+        output.put_bits(2, 0b00); // kReplace blending mode for the extra channel
     }
     output.put_bits(1, u64::from(is_last)); // is_last
     output.put_bits(2, 0b00); // a frame has no name
@@ -1263,15 +1345,8 @@ fn prepare_header(frame: &mut FrameState, add_image_header: bool, is_last: bool)
     output.zero_pad();
 }
 
-fn calculate_expected_input(options: &EncoderOptions) -> usize {
-    options
-        .width()
-        .checked_mul(options.depth().size_of())
-        .unwrap()
-        .checked_mul(options.height())
-        .unwrap()
-        .checked_mul(options.colorspace().num_components())
-        .unwrap()
+fn calculate_expected_input(options: &EncoderOptions, channels: usize) -> usize {
+    options.width().checked_mul(options.depth().size_of()).unwrap().checked_mul(options.height()).unwrap().checked_mul(channels).unwrap()
 }
 
 // #[test]

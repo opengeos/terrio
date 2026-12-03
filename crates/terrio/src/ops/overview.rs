@@ -23,8 +23,8 @@
 //! nodata, not masked out by a per-dataset mask) only, internal overviews take the
 //! full-resolution image's compression, predictor and tile size (128 pixel tiles for a striped
 //! image), the images of a new `.ovr` sidecar of several bands are band-separate (pixel-interleaved
-//! in WebP, JPEG XL and JPEG, and for multi-band JPEG 2000 sources except JPEG or JPEG XL
-//! compressed ones of other than 3 bands, which GDAL interleaves too), and a GeoTIFF
+//! in WebP and JPEG XL, in JPEG of 3 bands, and for multi-band JPEG 2000 sources, which GDAL
+//! interleaves too, except JPEG of 5 bands or more, which libjpeg cannot encode), and a GeoTIFF
 //! with an internal mask gets internal mask overviews. Lazily read formats stream the
 //! full-resolution image once, by strips of rows, rather than whole; formats that are read only
 //! eagerly into memory are bounded by `TERRIO_OVERVIEW_MAX_EAGER_BYTES` (256 MiB by default; set to
@@ -1028,14 +1028,13 @@ fn contiguous(dir: &Directory, bands: usize) -> bool {
 
 /// Whether the new images of an `.ovr` sidecar of `bands` bands are band-separate, as GDAL writes
 /// them (`GTIFFBuildOverviewsEx`, GDAL 3.13), whatever the interleaving of the full-resolution
-/// image: several bands are, except in WebP and JPEG XL, which GDAL interleaves. Terrio's JPEG and
-/// JPEG XL encoders take 1 or 3 interleaved bands, so it interleaves only those counts (GDAL
-/// separates JPEG bands) and separates the others. The layout decides how GDAL computes the levels
-/// ([`gdal_multiband`]), and so their windows.
+/// image: several bands are, except in WebP and JPEG XL, which GDAL interleaves. Terrio also
+/// interleaves 3 JPEG bands (GDAL separates JPEG bands). The layout decides how GDAL computes the
+/// levels ([`gdal_multiband`]), and so their windows.
 fn ovr_planar(bands: usize, compression: Compression) -> bool {
     let interleaved = match compression {
-        Compression::WebP => true,
-        Compression::Jxl | Compression::Jpeg => matches!(bands, 1 | 3),
+        Compression::WebP | Compression::Jxl => true,
+        Compression::Jpeg => matches!(bands, 1 | 3),
         _ => false,
     };
     bands > 1 && !interleaved
@@ -1645,13 +1644,10 @@ fn build_new_levels(
     let alpha = alpha_band(src);
     // New levels are band-separate as GDAL writes them, except multi-band JPEG 2000 sources,
     // which GDAL 3.13.3 (`JP2OpenJPEGDataset::IBuildOverviews`) interleaves by pixel whatever the
-    // compression and computes through `GDALRegenerateOverviewsMultiBand`. The GeoTIFF writer
-    // encodes JPEG and JPEG XL tiles of 1 or 3 interleaved bands only, so those of other band
-    // counts stay band-separate, unlike GDAL's.
+    // compression and computes through `GDALRegenerateOverviewsMultiBand`. libjpeg encodes 4
+    // components at most, so GDAL fails to write JPEG levels of more bands: Terrio separates them.
     let gdal_bands = gdal_band_count(src);
-    let jp2_interleaved = src.driver() == RasterDriver::JP2
-        && gdal_bands > 1
-        && (!matches!(new_compression, Compression::Jpeg | Compression::Jxl) || gdal_bands == 3);
+    let jp2_interleaved = src.driver() == RasterDriver::JP2 && gdal_bands > 1 && (new_compression != Compression::Jpeg || gdal_bands <= 4);
     let planar = if jp2_interleaved { false } else { ovr_planar(gdal_bands, new_compression) };
     let multiband = jp2_interleaved || gdal_multiband(!planar, true, new_compression != Compression::None, alpha.is_some());
     let had: Vec<(usize, usize)> =
@@ -2505,14 +2501,14 @@ mod tests {
     }
 
     #[test]
-    fn jpeg_and_jxl_overviews_separate_the_bands_their_encoders_cannot_interleave() {
+    fn jxl_overviews_interleave_every_band_count_and_jpeg_three() {
         assert!(!ovr_planar(3, Compression::Jpeg));
         assert!(!ovr_planar(3, Compression::Jxl));
         assert!(!ovr_planar(1, Compression::Jpeg));
         assert!(ovr_planar(2, Compression::Jpeg));
-        assert!(ovr_planar(2, Compression::Jxl));
-        assert!(ovr_planar(4, Compression::Jxl));
-        assert!(ovr_planar(5, Compression::Jxl));
+        assert!(!ovr_planar(2, Compression::Jxl));
+        assert!(!ovr_planar(4, Compression::Jxl));
+        assert!(!ovr_planar(5, Compression::Jxl));
         assert!(!ovr_planar(3, Compression::WebP));
         assert!(ovr_planar(3, Compression::Deflate));
     }

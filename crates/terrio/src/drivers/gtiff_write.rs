@@ -40,9 +40,10 @@ pub(crate) enum Compression {
     Lerc,
     LercDeflate,
     LercZstd,
-    /// Lossless JPEG XL (GDAL's code 50002), for Byte and UInt16 data of 1 to 4 bands.
+    /// Lossless JPEG XL (GDAL's code 50002), for Byte and UInt16 data: gray or RGB, and the other
+    /// samples of a pixel as extra channels.
     Jxl,
-    /// Baseline JPEG, for Byte data of 1 band, or 3 bands in YCbCr.
+    /// Baseline JPEG, for Byte data of 1 to 4 pixel-interleaved bands (3 in YCbCr or RGB).
     Jpeg,
     /// Pure Rust lossy/lossless WebP.
     WebP,
@@ -58,6 +59,13 @@ pub(crate) struct CodecParams {
     /// JPEG: three bands in YCbCr, subsampled; [`Level::sparse_image`] sets it from the layout's
     /// photometric.
     pub jpeg_ycbcr: bool,
+    /// JPEG XL: the first three samples of a pixel of 4 or more are RGB colour channels (else the
+    /// first is gray), as libtiff's JPEG XL codec reads `PHOTOMETRIC=RGB`; [`Level::sparse_image`]
+    /// sets it from the layout. Three samples are always RGB, one gray.
+    pub jxl_rgb: bool,
+    /// JPEG XL: the extra channels (by bit, from the first after the colour channels) that are
+    /// alpha, as the layout's `ExtraSamples` say; the others are optional channels.
+    pub jxl_alpha: u64,
     pub webp_quality: u8,
     pub webp_lossless: bool,
     /// Deflate and LERC_DEFLATE: the level (`ZLEVEL`, 1 to 9, default 6).
@@ -73,6 +81,8 @@ impl Default for CodecParams {
             max_z_error: 0.0,
             jpeg_quality: 75,
             jpeg_ycbcr: false,
+            jxl_rgb: false,
+            jxl_alpha: 0,
             webp_quality: 75,
             webp_lossless: false,
             deflate_level: crate::deflate_compress::Level::DEFAULT,
@@ -184,7 +194,7 @@ impl Compression {
             Self::Lerc => lerc_encode(&data, c, p.max_z_error)?,
             Self::LercDeflate => deflate(&lerc_encode(&data, c, p.max_z_error)?, p.deflate_level)?,
             Self::LercZstd => zstd_compress(&lerc_encode(&data, c, p.max_z_error)?, p.zstd_level)?,
-            Self::Jxl => jxl_encode(data, c)?,
+            Self::Jxl => jxl_encode(data, c, p)?,
             Self::Jpeg => jpeg_encode(&data, c, p.jpeg_quality, p.jpeg_ycbcr)?,
             Self::WebP => webp_encode(data, c, p)?,
         })
@@ -292,9 +302,11 @@ fn webp_encode(data: Vec<u8>, chunk: &ChunkInfo, options: &CodecParams) -> Resul
         .map_err(|error| Error::InvalidData(format!("WebP: {error}")))
 }
 
-/// Encodes a chunk as a lossless JPEG XL codestream: 1 to 4 channels (gray, gray and alpha, RGB,
-/// RGBA) of 8 or 16 bits.
-fn jxl_encode(mut data: Vec<u8>, c: &ChunkInfo) -> Result<Vec<u8>> {
+/// Encodes a chunk as a lossless JPEG XL codestream of 8 or 16 bits: gray or RGB colour channels,
+/// then the other samples of a pixel as extra channels (alpha, or optional), as libtiff's JPEG XL
+/// codec writes them for GDAL 3.13.3.
+fn jxl_encode(mut data: Vec<u8>, c: &ChunkInfo, p: &CodecParams) -> Result<Vec<u8>> {
+    use super::jxl_encoder::ExtraChannel;
     use zune_core::bit_depth::BitDepth;
     use zune_core::colorspace::ColorSpace;
     let depth = match c.t {
@@ -308,30 +320,35 @@ fn jxl_encode(mut data: Vec<u8>, c: &ChunkInfo) -> Result<Vec<u8>> {
         }
         t => return Err(Error::Unsupported(format!("JPEG XL is written for Byte and UInt16 data, not {t:?}"))),
     };
-    let colorspace = match c.spp {
-        1 => ColorSpace::Luma,
-        2 => ColorSpace::LumaA,
-        3 => ColorSpace::RGB,
-        4 => ColorSpace::RGBA,
-        n => return Err(Error::Unsupported(format!("JPEG XL is written for 1 to 4 bands per chunk, not {n}"))),
-    };
+    let color = if c.spp == 3 || (c.spp > 3 && p.jxl_rgb) { 3 } else { 1 };
+    let extra = (0..c.spp.saturating_sub(color))
+        .map(|i| if i < 64 && p.jxl_alpha >> i & 1 == 1 { ExtraChannel::Alpha } else { ExtraChannel::Optional })
+        .collect();
+    let colorspace = if color == 3 { ColorSpace::RGB } else { ColorSpace::Luma };
     let options = zune_core::options::EncoderOptions::new(c.w, c.h, colorspace, depth).set_num_threads(1);
     let mut out = Vec::new();
-    super::jxl_encoder::JxlSimpleEncoder::new(&data, options).encode(&mut out).map_err(|e| Error::InvalidData(format!("JPEG XL: {e}")))?;
+    super::jxl_encoder::JxlSimpleEncoder::new(&data, options)
+        .with_channels(color, extra)
+        .encode(&mut out)
+        .map_err(|e| Error::InvalidData(format!("JPEG XL: {e}")))?;
     Ok(out)
 }
 
 /// Encodes a chunk of Byte samples as a baseline JPEG: gray; RGB components as they are, all
 /// with the luminance quantization table, as libjpeg encodes `JCS_RGB` for GDAL's default
-/// `PHOTOMETRIC=RGB`; or YCbCr with 4:2:0 subsampling (`PHOTOMETRIC=YCBCR`).
+/// `PHOTOMETRIC=RGB`; or YCbCr with 4:2:0 subsampling (`PHOTOMETRIC=YCBCR`). Two or four
+/// components are written as libjpeg writes `JCS_UNKNOWN` (see [`jpeg_encode_components`]).
 fn jpeg_encode(data: &[u8], c: &ChunkInfo, quality: u8, ycbcr: bool) -> Result<Vec<u8>> {
+    if c.t == DataType::U8 && matches!(c.spp, 2 | 4) {
+        return jpeg_encode_components(data, c, quality);
+    }
     let color = match (c.t, c.spp) {
         (DataType::U8, 1) => jpeg_encoder::ColorType::Luma,
         // RGB input, converted to YCbCr by the encoder.
         (DataType::U8, 3) if ycbcr => jpeg_encoder::ColorType::Rgb,
         // Components written as given: no color transform.
         (DataType::U8, 3) => jpeg_encoder::ColorType::Ycbcr,
-        (t, n) => return Err(Error::Unsupported(format!("JPEG is written for 1 or 3 Byte bands, not {n} {t:?} bands"))),
+        (t, n) => return Err(Error::Unsupported(format!("JPEG is written for 1 to 4 Byte bands, not {n} {t:?} bands"))),
     };
     let (w, h) = (u16::try_from(c.w), u16::try_from(c.h));
     let (Ok(w), Ok(h)) = (w, h) else { return Err(Error::Unsupported("JPEG chunks are at most 65535 pixels wide and high".into())) };
@@ -357,6 +374,63 @@ fn jpeg_encode(data: &[u8], c: &ChunkInfo, quality: u8, ycbcr: bool) -> Result<V
         );
     }
     enc.encode(data, w, h, color).map_err(|e| Error::InvalidData(format!("JPEG: {e}")))?;
+    Ok(out)
+}
+
+/// Encodes a chunk of 2 or 4 pixel-interleaved Byte samples as a baseline JPEG of as many
+/// components, unsampled, each with the luminance quantization and Huffman tables, as libjpeg
+/// encodes `JCS_UNKNOWN` for libtiff (GDAL 3.13.3: `PHOTOMETRIC=MINISBLACK` or `RGB` and extra
+/// samples). Each component is its own scan (libjpeg writes one scan of them all): the scan of a
+/// component is the entropy-coded data of a gray JPEG of its samples, the same tables in force.
+fn jpeg_encode_components(data: &[u8], c: &ChunkInfo, quality: u8) -> Result<Vec<u8>> {
+    let n = c.spp;
+    let (w, h) = (u16::try_from(c.w), u16::try_from(c.h));
+    let (Ok(w), Ok(h)) = (w, h) else { return Err(Error::Unsupported("JPEG chunks are at most 65535 pixels wide and high".into())) };
+    let mut out = vec![0xff, 0xd8];
+    for band in 0..n {
+        let samples: Vec<u8> = data.iter().skip(band).step_by(n).copied().collect();
+        let mut gray = Vec::new();
+        jpeg_encoder::Encoder::new(&mut gray, quality.clamp(1, 100))
+            .encode(&samples, w, h, jpeg_encoder::ColorType::Luma)
+            .map_err(|e| Error::InvalidData(format!("JPEG: {e}")))?;
+        // The gray stream's segments: its tables, then the scan's header and entropy-coded data.
+        let mut pos = 2;
+        loop {
+            let (Some(&0xff), Some(&marker), Some(len)) =
+                (gray.get(pos), gray.get(pos + 1), gray.get(pos + 2..pos + 4).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize))
+            else {
+                return Err(Error::InvalidData("JPEG: a gray stream without a scan".into()));
+            };
+            let segment = gray.get(pos..pos + 2 + len).ok_or_else(|| Error::InvalidData("JPEG: a truncated gray stream".into()))?;
+            match marker {
+                // The tables (the same in each band's stream), and the frame for all bands.
+                0xdb | 0xc4 if band == 0 => out.extend_from_slice(segment),
+                0xc0 if band == 0 => {
+                    out.extend_from_slice(&[0xff, 0xc0]);
+                    out.extend_from_slice(&(8 + 3 * n as u16).to_be_bytes());
+                    out.push(8);
+                    out.extend_from_slice(&h.to_be_bytes());
+                    out.extend_from_slice(&w.to_be_bytes());
+                    out.push(n as u8);
+                    // Identifiers 0 to n - 1, as libjpeg numbers `JCS_UNKNOWN` components.
+                    for id in 0..n as u8 {
+                        out.extend_from_slice(&[id, 0x11, 0]);
+                    }
+                }
+                0xda => {
+                    // One component, DC and AC tables 0, the whole spectrum.
+                    out.extend_from_slice(&[0xff, 0xda, 0, 8, 1, band as u8, 0, 0, 63, 0]);
+                    // The entropy-coded data, up to the end of image.
+                    let data = gray.get(pos + 2 + len..gray.len().saturating_sub(2)).unwrap_or_default();
+                    out.extend_from_slice(data);
+                    break;
+                }
+                _ => {}
+            }
+            pos += 2 + len;
+        }
+    }
+    out.extend_from_slice(&[0xff, 0xd9]);
     Ok(out)
 }
 
@@ -1191,20 +1265,16 @@ fn plan(raster: &Raster, opts: &TiffOptions) -> Result<Plan> {
     let samples = raster.bands / parts;
     let jpeg = opts.compression == Compression::Jpeg;
     // One band is laid out the same, band- or pixel-interleaved.
+    // As libjpeg, which takes 4 components at most in a scan.
     if jpeg
-        && (raster.data_type != DataType::U8 || !matches!(samples, 1 | 3) || (opts.planar && samples > 1) || !opts.color_table.is_empty())
+        && (raster.data_type != DataType::U8 || !(1..=4).contains(&samples) || (opts.planar && samples > 1) || !opts.color_table.is_empty())
     {
-        return Err(Error::Unsupported("JPEG is written for 1 or 3 Byte bands, pixel-interleaved".into()));
+        return Err(Error::Unsupported("JPEG is written for 1 to 4 Byte bands, pixel-interleaved".into()));
     }
     if opts.compression == Compression::WebP
         && (raster.data_type != DataType::U8 || !matches!(samples, 3 | 4) || opts.planar || !opts.color_table.is_empty())
     {
         return Err(Error::Unsupported("WebP requires three or four pixel-interleaved Byte bands".into()));
-    }
-    // Two or four interleaved bands would be gray and alpha or RGBA in JPEG XL, which GDAL reads
-    // as extra channels.
-    if opts.compression == Compression::Jxl && !opts.planar && !matches!(samples, 1 | 3) {
-        return Err(Error::Unsupported("JPEG XL is written for 1 or 3 interleaved bands (others with INTERLEAVE=BAND)".into()));
     }
     let photometric = match opts.photometric {
         Some(6) if jpeg && samples == 3 => 6,
@@ -1859,7 +1929,8 @@ impl<'a> Level<'a> {
         layout: &Layout,
         empty: Option<f64>,
     ) -> Result<Image> {
-        let codec = &CodecParams { jpeg_ycbcr: layout.photometric == 6, ..*codec };
+        let alpha = layout.extra.iter().take(64).enumerate().filter(|(_, e)| matches!(e, 1 | 2)).fold(0, |bits, (i, _)| bits | 1 << i);
+        let codec = &CodecParams { jpeg_ycbcr: layout.photometric == 6, jxl_rgb: layout.photometric == 2, jxl_alpha: alpha, ..*codec };
         let parts = layout.parts;
         // The size of a sample's part, and the TIFF samples per pixel.
         let size = t.size_bytes();
@@ -6250,13 +6321,8 @@ following conditions:
     #[test]
     fn jpeg_xl_roundtrips_native_sample_depths_and_layouts() {
         for data_type in [DataType::U8, DataType::U16] {
-            for bands in [1, 3] {
-                let cfg = wbraster::RasterConfig { cols: 35, rows: 19, bands, data_type, ..Default::default() };
-                let data = match data_type {
-                    DataType::U8 => RasterData::U8((0..35 * 19 * bands).map(|i| (i * 37 % 256) as u8).collect()),
-                    _ => RasterData::U16((0..35 * 19 * bands).map(|i| (i * 113 % 65536) as u16).collect()),
-                };
-                let raster = Raster::from_data_native(cfg, data).unwrap();
+            for bands in 1..=5 {
+                let raster = jxl_raster(bands, data_type);
                 for tiled in [false, true] {
                     let bytes = encode(
                         &raster,
@@ -6267,6 +6333,143 @@ following conditions:
                     assert_eq!(back.raster.data.to_f64_vec(), raster.data.to_f64_vec(), "{data_type:?} x{bands} tiled={tiled}");
                 }
             }
+        }
+    }
+
+    /// `cols` x 19 pixels of `bands` bands, every sample different from its neighbours', UInt16
+    /// ones across the whole range.
+    fn jxl_raster(bands: usize, data_type: DataType) -> Raster {
+        let cfg = wbraster::RasterConfig { cols: 35, rows: 19, bands, data_type, ..Default::default() };
+        let data = match data_type {
+            DataType::U8 => RasterData::U8((0..35 * 19 * bands).map(|i| (i * 37 % 256) as u8).collect()),
+            _ => RasterData::U16((0..35 * 19 * bands).map(|i| (i * 113 % 65536) as u16).collect()),
+        };
+        Raster::from_data_native(cfg, data).unwrap()
+    }
+
+    /// Pixel-interleaved JPEG XL tiles of 2 bands or more hold gray (or RGB, under
+    /// `PHOTOMETRIC=RGB`) colour channels and the other samples as extra channels, optional or
+    /// alpha as the `ExtraSamples` say, as libtiff's JPEG XL codec writes them for GDAL 3.13.3.
+    #[cfg(feature = "jxl")]
+    #[test]
+    fn jpeg_xl_tiles_hold_the_samples_besides_the_colour_ones_as_extra_channels() {
+        let cases = [
+            (2, None, false, (1, vec![false])),
+            (4, None, false, (1, vec![false; 3])),
+            (4, Some(2), true, (3, vec![true])),
+            (5, Some(2), false, (3, vec![false; 2])),
+            (2, None, true, (1, vec![true])),
+        ];
+        for (bands, photometric, alpha, (color, extra)) in cases {
+            for data_type in [DataType::U8, DataType::U16] {
+                let raster = jxl_raster(bands, data_type);
+                let options = TiffOptions { compression: Compression::Jxl, tile_size: Some(16), photometric, alpha, ..Default::default() };
+                let bytes = encode(&raster, &options).unwrap();
+                let mut lazy = crate::LazyRaster::from_tiff_bytes(bytes.clone()).unwrap().unwrap();
+                assert_eq!(lazy.metadata_item("INTERLEAVE", "IMAGE_STRUCTURE").as_deref(), Some("PIXEL"));
+                let back = lazy.read().unwrap();
+                assert_eq!(back.raster.data.to_f64_vec(), raster.data.to_f64_vec(), "{bands} {photometric:?} {alpha} {data_type:?}");
+                // The first tile's codestream: its channels, and their bit depth.
+                let mut dec = tiff::decoder::Decoder::new(std::io::Cursor::new(&bytes)).unwrap();
+                let offset = dec.get_tag_u64_vec(tiff::tags::Tag::TileOffsets).unwrap()[0] as usize;
+                let size = dec.get_tag_u64_vec(tiff::tags::Tag::TileByteCounts).unwrap()[0] as usize;
+                let image = jxl_oxide::JxlImage::builder().read(&bytes[offset..offset + size]).unwrap();
+                let metadata = &image.image_header().metadata;
+                let bits = data_type.size_bytes() as u32 * 8;
+                assert_eq!(metadata.colour_encoding.colour_space() == jxl_oxide::color::ColourSpace::Grey, color == 1);
+                let found: Vec<bool> = metadata
+                    .ec_info
+                    .iter()
+                    .map(|ec| {
+                        assert_eq!(ec.bit_depth.bits_per_sample(), bits);
+                        assert!(ec.is_alpha() || matches!(ec.ty, jxl_oxide::image::ExtraChannelType::Optional));
+                        ec.is_alpha()
+                    })
+                    .collect();
+                assert_eq!(found, extra, "{bands} {photometric:?} {alpha} {data_type:?}");
+            }
+        }
+    }
+
+    /// Two or four interleaved JPEG components decode, each, as a gray JPEG of the band's samples
+    /// at the same quality: the tables are libjpeg's for `JCS_UNKNOWN`, the luminance ones for all.
+    #[test]
+    fn jpeg_tiles_of_two_and_four_bands_decode_as_their_bands_in_gray() {
+        for bands in [2, 4] {
+            let (cols, rows) = (45, 37);
+            let value = |b: usize, i: usize| ((i % cols) * 2 + (i / cols) * 2 + b * 20) as u8;
+            let data: Vec<u8> = (0..bands).flat_map(|b| (0..cols * rows).map(move |i| value(b, i))).collect();
+            let cfg = wbraster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
+            let raster = Raster::from_data_native(cfg, RasterData::U8(data)).unwrap();
+            for tile_size in [None, Some(16)] {
+                let options = TiffOptions { compression: Compression::Jpeg, tile_size, ..Default::default() };
+                let mut lazy = crate::LazyRaster::from_tiff_bytes(encode(&raster, &options).unwrap()).unwrap().unwrap();
+                assert_eq!(lazy.metadata_item("INTERLEAVE", "IMAGE_STRUCTURE").as_deref(), Some("PIXEL"));
+                let back = lazy.read().unwrap().raster.data.to_f64_vec();
+                for b in 0..bands {
+                    let cfg = wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+                    let gray = Raster::from_data_native(cfg, RasterData::U8((0..cols * rows).map(|i| value(b, i)).collect())).unwrap();
+                    let gray = crate::LazyRaster::from_tiff_bytes(encode(&gray, &options).unwrap()).unwrap().unwrap().read().unwrap();
+                    let band = &back[b * cols * rows..(b + 1) * cols * rows];
+                    assert_eq!(band, gray.raster.data.to_f64_vec(), "{bands} bands, band {b}, {tile_size:?}");
+                    // Lossy, but close.
+                    let mean = band.iter().enumerate().map(|(i, v)| (v - f64::from(value(b, i))).abs()).sum::<f64>() / band.len() as f64;
+                    assert!(mean <= 2.0, "{bands} bands, band {b}: mean error {mean}");
+                }
+            }
+        }
+        let cfg = wbraster::RasterConfig { cols: 16, rows: 16, bands: 5, data_type: DataType::U8, ..Default::default() };
+        let five = Raster::from_data_native(cfg, RasterData::U8(vec![0; 16 * 16 * 5])).unwrap();
+        let error = encode(&five, &TiffOptions { compression: Compression::Jpeg, ..Default::default() }).unwrap_err();
+        assert!(error.to_string().contains("JPEG is written for 1 to 4 Byte bands"), "{error}");
+    }
+
+    /// GDAL (reference: 3.13.3, libjpeg-turbo and libjxl through libtiff) reads interleaved JPEG XL
+    /// tiles of 2 to 5 bands as written, and JPEG tiles of 2 and 4 bands as terrio decodes them.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    #[ignore = "requires GDAL 3.13.3's Python bindings as python3"]
+    fn gdal_reads_interleaved_jpeg_and_jpeg_xl_tiles_of_two_bands_or_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cases = Vec::new();
+        for bands in 2..=5 {
+            for data_type in [DataType::U8, DataType::U16] {
+                for (photometric, alpha) in [(None, false), (Some(2), true)] {
+                    if photometric.is_some() && bands < 4 {
+                        continue;
+                    }
+                    let raster = jxl_raster(bands, data_type);
+                    let options =
+                        TiffOptions { compression: Compression::Jxl, tile_size: Some(16), photometric, alpha, ..Default::default() };
+                    cases.push((format!("jxl_{bands}_{data_type:?}_{photometric:?}"), raster.clone(), encode(&raster, &options).unwrap()));
+                }
+            }
+        }
+        for bands in [2, 4] {
+            let raster = jxl_raster(bands, DataType::U8);
+            let options = TiffOptions { compression: Compression::Jpeg, tile_size: Some(16), ..Default::default() };
+            let bytes = encode(&raster, &options).unwrap();
+            let read = crate::LazyRaster::from_tiff_bytes(bytes.clone()).unwrap().unwrap().read().unwrap().raster;
+            cases.push((format!("jpeg_{bands}"), read, bytes));
+        }
+        let paths: Vec<_> = cases
+            .iter()
+            .map(|(name, _, bytes)| {
+                let path = dir.path().join(format!("{name}.tif"));
+                std::fs::write(&path, bytes).unwrap();
+                path
+            })
+            .collect();
+        let script = "import sys\nfrom osgeo import gdal\ngdal.UseExceptions()\nfor p in sys.argv[1:]:\n ds = gdal.Open(p)\n assert ds.GetMetadataItem('INTERLEAVE', 'IMAGE_STRUCTURE') == 'PIXEL', p\n open(p + '.raw', 'wb').write(ds.ReadRaster())\n";
+        let output = std::process::Command::new("python3").arg("-c").arg(script).args(&paths).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        for ((name, raster, _), path) in cases.iter().zip(&paths) {
+            let raw = std::fs::read(path.with_extension("tif.raw")).unwrap();
+            let values: Vec<f64> = match raster.data_type {
+                DataType::U8 => raw.iter().map(|&v| f64::from(v)).collect(),
+                _ => raw.as_chunks::<2>().0.iter().map(|b| f64::from(u16::from_ne_bytes(*b))).collect(),
+            };
+            assert!(values == raster.data.to_f64_vec(), "{name}");
         }
     }
 

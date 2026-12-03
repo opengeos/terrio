@@ -12,6 +12,8 @@
 //!
 //! - `Luma[A]` to  `Luma[A]`
 //!
+//! - (terrio) gray or RGB, as `YCoCg`, then extra channels
+//!
 //! For both 8 bit and 16 bit images
 //!
 //! 16 bit images are treated as `&[u8]` bytes in **native endian**
@@ -51,29 +53,6 @@ where
         } else {
             debug_assert!(false, "Conversion failed")
         }
-    }
-}
-
-pub fn fill_row_ga8<T>(pixels: &[u8], oxs: usize, luma: &mut [T], alpha: &mut [T])
-where
-    T: From<u8>,
-{
-    for ((rg, lm), am) in pixels.chunks_exact(2).zip(luma).zip(alpha).take(oxs) {
-        *lm = T::from(rg[0]);
-        *am = T::from(rg[1]);
-    }
-}
-
-pub fn fill_row_ga16<T>(pixels: &[u8], oxs: usize, luma: &mut [T], alpha: &mut [T])
-where
-    T: From<i16>,
-{
-    for ((rg, lm), am) in pixels.chunks_exact(4).zip(luma).zip(alpha).take(oxs) {
-        let luma_bits = i16::from_ne_bytes([rg[0], rg[1]]);
-        let alpha_bits = i16::from_ne_bytes([rg[2], rg[3]]);
-
-        *lm = T::from(luma_bits);
-        *am = T::from(alpha_bits);
     }
 }
 
@@ -145,5 +124,31 @@ where
         *co = T::try_from(co_x).unwrap_or_default();
         *cg = T::try_from(cg_x).unwrap_or_default();
         *ca = T::try_from(a).unwrap_or_default();
+    }
+}
+
+/// Fills one row per channel of `rows` from `oxs` pixels of `pixels`, each of `rows.len()`
+/// interleaved samples of `bytes` bytes (1, or 2 in native endian, unsigned): the first three as
+/// `YCoCg` when `ycocg`, the others as they are (terrio).
+pub fn fill_row_channels<T>(pixels: &[u8], oxs: usize, bytes: usize, ycocg: bool, rows: &mut [&mut [T]])
+where
+    T: Copy + TryFrom<i32> + Default,
+{
+    let channels = rows.len();
+    for (x, px) in pixels.chunks_exact(channels * bytes).take(oxs).enumerate() {
+        let sample = |c: usize| if bytes == 1 { i32::from(px[c]) } else { i32::from(u16::from_ne_bytes([px[2 * c], px[2 * c + 1]])) };
+        let first = if ycocg {
+            let (mut y, mut co, mut cg) = (0, 0, 0);
+            convert_rgb_to_ycocg::<i32>(sample(0), sample(1), sample(2), &mut y, &mut co, &mut cg);
+            rows[0][x] = T::try_from(y).unwrap_or_default();
+            rows[1][x] = T::try_from(co).unwrap_or_default();
+            rows[2][x] = T::try_from(cg).unwrap_or_default();
+            3
+        } else {
+            0
+        };
+        for (c, row) in rows.iter_mut().enumerate().skip(first) {
+            row[x] = T::try_from(sample(c)).unwrap_or_default();
+        }
     }
 }

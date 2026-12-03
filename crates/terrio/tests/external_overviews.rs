@@ -2474,6 +2474,158 @@ for tag in ["gd", "tr"]:
     }
 }
 
+/// External JPEG and JPEG XL overviews of JPEG 2000 sources of 2, 4 and 5 bands against
+/// `gdaladdo -ro` (reference: GDAL 3.13.3, `JP2OpenJPEGDataset::IBuildOverviews`): pixel-interleaved,
+/// as GDAL builds them for every band count (JPEG of 5 bands, which libjpeg cannot encode,
+/// excepted: GDAL fails, Terrio writes them band-separate), with the same sizes, photometric and
+/// extra samples. Lossless JPEG XL levels are identical. JPEG is lossy and encoded by another
+/// encoder, so its levels are compared with the exact ones (GDAL's DEFLATE `.ovr`): Terrio's mean
+/// absolute error is at most 0.25 above GDAL's (Terrio pads partial edge tiles with zeros, GDAL
+/// with the edge pixels). GDAL reads Terrio's `.ovr` as Terrio does.
+#[test]
+#[ignore = "requires gdaladdo and GDAL 3.13 Python bindings"]
+fn gdal_parity_for_interleaved_jpeg_and_jpeg_xl_overviews_of_jpeg_2000() {
+    use std::process::Command;
+    use terrio::ops::Resampling;
+    use terrio::ops::overview::{OverviewOptions, add_overviews};
+
+    let gdal_bin = std::env::var("TERRIO_GDAL_BIN").unwrap_or_default();
+    let tool = |name: &str| {
+        if gdal_bin.is_empty() { name.to_string() } else { std::path::Path::new(&gdal_bin).join(name).to_string_lossy().into_owned() }
+    };
+    let run = |exe: &str, args: &[&str]| Command::new(tool(exe)).args(args).output().unwrap_or_else(|e| panic!("{exe}: {e}"));
+    let python = std::env::var("TERRIO_PYTHON").unwrap_or_else(|_| "python3".into());
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (300usize, 213usize);
+    let script = format!(
+        r#"
+import os, numpy as np
+from osgeo import gdal
+gdal.UseExceptions()
+td, w, h = {td:?}, {w}, {h}
+rng = np.random.default_rng(7)
+y, x = np.mgrid[0:h, 0:w]
+for n in (2, 4, 5):
+    mem = gdal.GetDriverByName("MEM").Create("", w, h, n, gdal.GDT_Byte)
+    for b in range(n):
+        a = (x * (b + 1) + y * 2 + 40 * np.sin((x + y * b) / 17.0) + rng.integers(0, 12, (h, w))) % 256
+        mem.GetRasterBand(b + 1).WriteArray(a.astype(np.uint8))
+    for tag in ("gd", "tr", "ref"):
+        gdal.GetDriverByName("JP2OpenJPEG").CreateCopy(os.path.join(td, f"b{{n}}_{{tag}}.jp2"), mem, options=["QUALITY=100", "REVERSIBLE=YES"])
+"#,
+        td = dir.path().to_str().unwrap()
+    );
+    let out = run(&python, &["-c", &script]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // Each `.ovr` level as GDAL reads it, band after band.
+    let gdal_levels = |ovr: &str| -> Vec<Vec<u8>> {
+        let script = "import struct, sys\nfrom osgeo import gdal\ngdal.UseExceptions()\nds = gdal.Open(sys.argv[1])\nlevels = [ds.ReadRaster()]\nfor i in range(ds.GetRasterBand(1).GetOverviewCount()):\n    levels.append(b''.join(ds.GetRasterBand(k + 1).GetOverview(i).ReadRaster() for k in range(ds.RasterCount)))\nfor level in levels:\n    sys.stdout.buffer.write(struct.pack('<Q', len(level)) + level)\n";
+        let out = run(&python, &["-c", script, ovr]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let mut levels: Vec<Vec<u8>> = Vec::new();
+        let mut rest = out.stdout.as_slice();
+        while let Some((len, tail)) = rest.split_first_chunk::<8>() {
+            let len = u64::from_le_bytes(*len) as usize;
+            levels.push(tail[..len].to_vec());
+            rest = &tail[len..];
+        }
+        levels
+    };
+    // Photometric, samples per pixel, planar configuration and extra samples of each image.
+    let tags = |ovr: &str| -> Vec<Vec<u64>> {
+        use tiff::tags::Tag;
+        let mut dec = tiff::decoder::Decoder::new(std::fs::File::open(ovr).unwrap()).unwrap();
+        let mut found = Vec::new();
+        for image in 0.. {
+            if dec.seek_to_image(image).is_err() {
+                break;
+            }
+            for tag in [Tag::PhotometricInterpretation, Tag::SamplesPerPixel, Tag::PlanarConfiguration, Tag::ExtraSamples] {
+                found.push(dec.find_tag(tag).unwrap().map(|v| v.into_u64_vec().unwrap()).unwrap_or_default());
+            }
+        }
+        found
+    };
+
+    for (bands, compression) in [(2, "JPEG"), (4, "JPEG"), (5, "JPEG"), (2, "JXL"), (4, "JXL"), (5, "JXL")] {
+        for (method, gdal_method) in [(Resampling::Average, "average"), (Resampling::Nearest, "nearest")] {
+            let label = format!("{bands} bands {compression} {gdal_method}");
+            let (gd, tr) = (dir.path().join(format!("b{bands}_gd.jp2")), dir.path().join(format!("b{bands}_tr.jp2")));
+            let (gd, tr) = (gd.to_str().unwrap(), tr.to_str().unwrap());
+            for p in [gd, tr] {
+                let _ = std::fs::remove_file(format!("{p}.ovr"));
+            }
+            let gdal = run("gdaladdo", &["-q", "-ro", "-r", gdal_method, "--config", "COMPRESS_OVERVIEW", compression, gd, "2", "4"]);
+            let opts = OverviewOptions {
+                external: true,
+                levels: vec![2, 4],
+                resampling: method,
+                compression: Some(compression.into()),
+                ..Default::default()
+            };
+            add_overviews(tr, &opts).unwrap();
+            let (gd_ovr, tr_ovr) = (format!("{gd}.ovr"), format!("{tr}.ovr"));
+            let mut terrio_ovr = terrio::LazyRaster::open(&tr_ovr).unwrap();
+            let interleave = terrio_ovr.metadata_item("INTERLEAVE", "IMAGE_STRUCTURE");
+            if compression == "JPEG" && bands == 5 {
+                // libjpeg encodes 4 components at most: GDAL fails, Terrio separates the bands.
+                assert!(!String::from_utf8_lossy(&gdal.stderr).is_empty(), "{label}: GDAL wrote 5 JPEG components");
+                assert_eq!(interleave.as_deref(), Some("BAND"), "{label}");
+                eprintln!("PARITY: {label:28} GDAL fails (libjpeg: 4 components at most); Terrio band-separate");
+                continue;
+            }
+            assert!(gdal.status.success(), "{label}: {}", String::from_utf8_lossy(&gdal.stderr));
+            assert_eq!(interleave.as_deref(), Some("PIXEL"), "{label}");
+            assert_eq!(tags(&tr_ovr), tags(&gd_ovr), "{label}: layout tags");
+            // Terrio's levels, as Terrio and as GDAL read them, against GDAL's.
+            let (gd_levels, tr_gdal_levels) = (gdal_levels(&gd_ovr), gdal_levels(&tr_ovr));
+            assert_eq!(gd_levels.len(), 2, "{label}");
+            assert_eq!(tr_gdal_levels.len(), 2, "{label}");
+            // The exact levels, for JPEG.
+            let exact = if compression == "JPEG" {
+                let reference = dir.path().join(format!("b{bands}_ref.jp2"));
+                let reference = reference.to_str().unwrap();
+                let _ = std::fs::remove_file(format!("{reference}.ovr"));
+                let out =
+                    run("gdaladdo", &["-q", "-ro", "-r", gdal_method, "--config", "COMPRESS_OVERVIEW", "DEFLATE", reference, "2", "4"]);
+                assert!(out.status.success(), "{label}: {}", String::from_utf8_lossy(&out.stderr));
+                gdal_levels(&format!("{reference}.ovr"))
+            } else {
+                Vec::new()
+            };
+            let mean_error = |level: &[u8], exact: &[u8]| {
+                level.iter().zip(exact).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / level.len() as f64
+            };
+            let mut max_diff = 0u8;
+            let mut errors = Vec::new();
+            for (level, (g, t)) in gd_levels.iter().zip(&tr_gdal_levels).enumerate() {
+                let (ow, oh) = if level == 0 { (terrio_ovr.width(), terrio_ovr.height()) } else { terrio_ovr.overviews()[0] };
+                let own = terrio_ovr
+                    .read_window(Window::full(ow, oh), &WindowOptions { bands: Vec::new(), overview: level.checked_sub(1) })
+                    .unwrap()
+                    .raster
+                    .data
+                    .to_f64_vec();
+                assert_eq!(own, t.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(), "{label} level {level}: GDAL reads Terrio's .ovr");
+                assert_eq!(g.len(), t.len(), "{label} level {level}");
+                max_diff = max_diff.max(g.iter().zip(t).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0));
+                if let Some(exact) = exact.get(level) {
+                    let (gdal_error, terrio_error) = (mean_error(g, exact), mean_error(t, exact));
+                    assert!(
+                        terrio_error <= gdal_error + 0.25,
+                        "{label} level {level}: mean error {terrio_error} against GDAL's {gdal_error}"
+                    );
+                    errors.push(format!("{gdal_error:.2}/{terrio_error:.2}"));
+                }
+            }
+            if compression == "JXL" {
+                assert_eq!(max_diff, 0, "{label}");
+            }
+            eprintln!("PARITY: {label:28} PIXEL, same tags, max_abs_diff={max_diff}, mean errors GDAL/Terrio {errors:?}");
+        }
+    }
+}
+
 /// A JPEG's `.ovr` replaces its DCT-scaled overviews, as in GDAL 3.12.1 (`JPGRasterBand`
 /// prefers PAM overviews): a 1024 x 768 JPEG lists 512 x 384, 256 x 192 and 128 x 96 alone, and
 /// only the `.ovr` level with one beside it. GDAL lists `a.jpg, a.jpg.ovr` as its files.
