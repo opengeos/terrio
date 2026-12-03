@@ -1649,16 +1649,22 @@ fn external_overviews_build_for_non_geotiff_formats_without_touching_readonly_so
         assert_eq!(base.overviews(), expected_sizes, "{label}: LazyRaster::open did not attach built .ovr");
         drop(base);
 
-        // A partial external refresh (bbox) of the unchanged source leaves the `.ovr`'s pixels as they were.
+        // A partial external refresh (bbox) of the unchanged source leaves the `.ovr`'s pixels as they
+        // were; a source without a geotransform (the minimal Imagine file) is refused, as by GDAL.
         let levels_before = ovr_levels(&ovr_path);
         let base = terrio::LazyRaster::open(name).unwrap();
-        let gt = base.geo_transform();
+        let (gt, georeferenced) = (base.geo_transform(), base.has_geo_transform());
         let (x0, y0) = (gt[0] + 4.0 * gt[1], gt[3] + 4.0 * gt[5]);
         let (x1, y1) = (gt[0] + 12.0 * gt[1], gt[3] + 12.0 * gt[5]);
         drop(base);
         let bbox = vec![[x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]];
-        let partial = refresh_overviews(name, &RefreshOptions { external: true, bbox, ..Default::default() }).unwrap();
-        assert_eq!(partial, expected_sizes, "{label}: partial refresh");
+        let partial = refresh_overviews(name, &RefreshOptions { external: true, bbox, ..Default::default() });
+        if georeferenced {
+            assert_eq!(partial.unwrap(), expected_sizes, "{label}: partial refresh");
+        } else {
+            let err = partial.unwrap_err();
+            assert!(matches!(&err, terrio::Error::InvalidArgument(m) if m.contains("has no geotransform")), "{label}: {err}");
+        }
         assert_eq!(ovr_levels(&ovr_path), levels_before, "{label}: .ovr changed by a partial refresh of an unchanged source");
 
         // Whole external refresh succeeds while source remains read-only.

@@ -1606,7 +1606,9 @@ and `.ovr.msk` beside the raster still follow the option). `--external --refresh
 (`--bbox` or `--like`) keeps the `.ovr`'s pixels outside it for any local format external
 overviews are built for (VRT, PNG, JPEG, JPEG 2000, Imagine, ENVI, ...), reading that `.ovr` in
 place of a VRT's or JPEG 2000 file's own levels; it is refused for a raster with overviews of
-its own (a GeoTIFF's internal ones, an Imagine file's). Explicit compression applies to
+its own (a GeoTIFF's internal ones, an Imagine file's; under `EMPTY_DIR` an Imagine file's `.rrd`
+or `.aux` overviews are not read, so its `.ovr` is refreshed). A refresh over an extent of a raster
+without a geotransform is refused, as by GDAL. Explicit compression applies to
 requested rebuilt levels. Updates retain destination pixels outside valid source
 coverage and refresh affected overviews unless `--no-update-overviews` is set.
 Georeferencing moves change the affine transform and CRS without resampling;

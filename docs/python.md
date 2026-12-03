@@ -765,7 +765,10 @@ readers are refused once decoded. An external refresh over an extent (`bbox` or
 reads that `.ovr` under `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` too (in place
 of a VRT's or JPEG 2000 file's own levels), while the `.msk`, `.aux.xml`, world
 file and `.ovr.msk` beside the raster still follow the option. It is refused for
-a raster with overviews of its own (a GeoTIFF's internal ones, an Imagine file's).
+a raster with overviews of its own (a GeoTIFF's internal ones, an Imagine file's;
+under `EMPTY_DIR` an Imagine file's `.rrd` or `.aux` overviews are not read, so
+its `.ovr` is refreshed), and for a raster without a geotransform, whose extent
+GDAL refuses too.
 Terrio and GDAL read the `.ovr` written beside any of these formats when they
 open the raster. Internal overviews (`external=False`) remain GeoTIFF-only.
 
