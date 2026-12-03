@@ -962,11 +962,14 @@ fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
         // skipped by their headers, and an `xml ` box's payload is read only once it starts as
         // that box does.
         if jp2c.is_some() {
-            if &h[4..8] == b"xml " && total <= 64 << 20 && starts_as_gdal_box(r, pos + header, total - header)? {
-                let mut b = vec![0u8; total as usize];
-                r.seek(SeekFrom::Start(pos))?;
-                r.read_exact(&mut b)?;
-                out.extend(b);
+            if &h[4..8] == b"xml " && starts_as_gdal_box(r, pos + header, total - header)? {
+                // Over the size cap it is still the first GDAL metadata box, which GDAL takes.
+                if total <= 64 << 20 {
+                    let mut b = vec![0u8; total as usize];
+                    r.seek(SeekFrom::Start(pos))?;
+                    r.read_exact(&mut b)?;
+                    out.extend(b);
+                }
                 break;
             }
             pos = end;
@@ -2003,6 +2006,15 @@ mod tests {
         // Neither the second box before the codestream nor the one after it is kept.
         assert!(!boxes.bytes.windows(second.len()).any(|w| w == second.as_slice()) && !boxes.bytes.ends_with(&xml));
         assert_eq!(bytes, 8 + 20 + 8 + 25 + 8 + second.len() as u64 + 8);
+
+        // The same after the codestream: an oversized GDAL metadata box there is the first, and a
+        // smaller one after it is not read.
+        let mut after = file.clone();
+        after.extend(jp2_box(b"xml ", &big_payload));
+        after.extend(&xml);
+        let (boxes, bytes) = scan(&after);
+        assert!(!boxes.bytes.ends_with(&xml));
+        assert_eq!(bytes, plain_bytes + 8 + 25);
     }
 
     /// Eager JPEG 2000 reads retain their precision metadata (GDAL 3.13.3 NBITS).
