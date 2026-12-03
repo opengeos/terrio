@@ -1029,15 +1029,23 @@ fn contiguous(dir: &Directory, bands: usize) -> bool {
 /// Whether the new images of an `.ovr` sidecar of `bands` bands are band-separate, as GDAL writes
 /// them (`GTIFFBuildOverviewsEx`, GDAL 3.13), whatever the interleaving of the full-resolution
 /// image: several bands are, except in WebP and JPEG XL, which GDAL interleaves. Terrio also
-/// interleaves 3 JPEG bands (GDAL separates JPEG bands). The layout decides how GDAL computes the
-/// levels ([`gdal_multiband`]), and so their windows.
+/// interleaves 3 JPEG bands (GDAL separates JPEG bands), and separates JPEG XL bands beyond what
+/// a codestream holds (a gray channel and [`gw::JXL_MAX_EXTRA_CHANNELS`] extra ones). The layout
+/// decides how GDAL computes the levels ([`gdal_multiband`]), and so their windows.
 fn ovr_planar(bands: usize, compression: Compression) -> bool {
     let interleaved = match compression {
-        Compression::WebP | Compression::Jxl => true,
+        Compression::WebP => true,
+        Compression::Jxl => jxl_interleavable(bands),
         Compression::Jpeg => matches!(bands, 1 | 3),
         _ => false,
     };
     bands > 1 && !interleaved
+}
+
+/// Whether `bands` pixel-interleaved bands fit one JPEG XL codestream: a gray channel and at most
+/// [`gw::JXL_MAX_EXTRA_CHANNELS`] extra channels.
+fn jxl_interleavable(bands: usize) -> bool {
+    bands <= 1 + gw::JXL_MAX_EXTRA_CHANNELS
 }
 
 /// The band GDAL takes as an alpha band (its color interpretation, which `GDAL_METADATA` may
@@ -1645,9 +1653,15 @@ fn build_new_levels(
     // New levels are band-separate as GDAL writes them, except multi-band JPEG 2000 sources,
     // which GDAL 3.13.3 (`JP2OpenJPEGDataset::IBuildOverviews`) interleaves by pixel whatever the
     // compression and computes through `GDALRegenerateOverviewsMultiBand`. libjpeg encodes 4
-    // components at most, so GDAL fails to write JPEG levels of more bands: Terrio separates them.
+    // components at most, so GDAL fails to write JPEG levels of more bands: Terrio separates them,
+    // and JPEG XL levels of more bands than a codestream holds.
     let gdal_bands = gdal_band_count(src);
-    let jp2_interleaved = src.driver() == RasterDriver::JP2 && gdal_bands > 1 && (new_compression != Compression::Jpeg || gdal_bands <= 4);
+    let fits = match new_compression {
+        Compression::Jpeg => gdal_bands <= 4,
+        Compression::Jxl => jxl_interleavable(gdal_bands),
+        _ => true,
+    };
+    let jp2_interleaved = src.driver() == RasterDriver::JP2 && gdal_bands > 1 && fits;
     let planar = if jp2_interleaved { false } else { ovr_planar(gdal_bands, new_compression) };
     let multiband = jp2_interleaved || gdal_multiband(!planar, true, new_compression != Compression::None, alpha.is_some());
     let had: Vec<(usize, usize)> =
@@ -2500,8 +2514,10 @@ mod tests {
         }
     }
 
+    /// JPEG XL sidecar levels are interleaved for every band count a codestream holds, as GDAL
+    /// writes them, and separated beyond; JPEG levels are interleaved for one or three bands only.
     #[test]
-    fn jxl_overviews_interleave_every_band_count_and_jpeg_three() {
+    fn jxl_overviews_interleave_the_bands_a_codestream_holds_and_jpeg_three() {
         assert!(!ovr_planar(3, Compression::Jpeg));
         assert!(!ovr_planar(3, Compression::Jxl));
         assert!(!ovr_planar(1, Compression::Jpeg));
@@ -2509,6 +2525,8 @@ mod tests {
         assert!(!ovr_planar(2, Compression::Jxl));
         assert!(!ovr_planar(4, Compression::Jxl));
         assert!(!ovr_planar(5, Compression::Jxl));
+        assert!(!ovr_planar(4097, Compression::Jxl));
+        assert!(ovr_planar(4098, Compression::Jxl));
         assert!(!ovr_planar(3, Compression::WebP));
         assert!(ovr_planar(3, Compression::Deflate));
     }

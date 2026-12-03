@@ -31,14 +31,16 @@ they end without a newline. Each file's header keeps the source's copyright line
 holder named by the crate's LICENSE-MIT. The snapshot
 remains inside the published terrio crate so the correction survives Cargo packaging.
 
-Terrio also writes any number of channels: `JxlSimpleEncoder::with_channels` takes gray or RGB
+Terrio also writes more channels: `JxlSimpleEncoder::with_channels` takes gray or RGB
 colour channels (RGB coded in YCoCg, as before) and extra channels, each alpha or optional
 (`kOptional`), as libtiff's JPEG XL codec writes the extra samples of a TIFF for GDAL. Each extra
 channel's info is written explicitly (8-bit alpha keeps the default one), with the image's bit
 depth; channels past the fourth share the fourth's context, as the MA tree's `channel > 2` leaf
 gives them. Rows are filled by `fill_row_channels` for the layouts zune-jpegxl 0.5.2 has no
 routine for and for gray and alpha, which zune-jpegxl read as signed 16-bit samples. Gray, RGB and
-RGBA images are encoded as before.
+8-bit RGBA images are encoded as before; 16-bit alpha now declares its 16 bits explicitly, where
+zune-jpegxl declared the default 8-bit alpha. At most 4096 extra channels are written, the
+header's `1 + u(12)` count.
 
 `jpeg_xl_tiles_of_noise_over_uniform_runs_read_back`,
 `jpeg_xl_uint16_tiles_of_the_widest_codes_read_back` and, with GDAL 3.13.3,

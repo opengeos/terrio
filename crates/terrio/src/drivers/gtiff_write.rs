@@ -302,6 +302,9 @@ fn webp_encode(data: Vec<u8>, chunk: &ChunkInfo, options: &CodecParams) -> Resul
         .map_err(|error| Error::InvalidData(format!("WebP: {error}")))
 }
 
+/// The most extra channels a JPEG XL codestream holds: its header counts them as `1 + u(12)`.
+pub(crate) const JXL_MAX_EXTRA_CHANNELS: usize = 4096;
+
 /// Encodes a chunk as a lossless JPEG XL codestream of 8 or 16 bits: gray or RGB colour channels,
 /// then the other samples of a pixel as extra channels (alpha, or optional), as libtiff's JPEG XL
 /// codec writes them for GDAL 3.13.3.
@@ -321,10 +324,9 @@ fn jxl_encode(mut data: Vec<u8>, c: &ChunkInfo, p: &CodecParams) -> Result<Vec<u
         t => return Err(Error::Unsupported(format!("JPEG XL is written for Byte and UInt16 data, not {t:?}"))),
     };
     let color = if c.spp == 3 || (c.spp > 3 && p.jxl_rgb) { 3 } else { 1 };
-    // The codestream header counts extra channels as `1 + u(12)`: at most 4096.
-    if c.spp.saturating_sub(color) > 4096 {
+    if c.spp.saturating_sub(color) > JXL_MAX_EXTRA_CHANNELS {
         return Err(Error::Unsupported(format!(
-            "JPEG XL holds at most 4096 extra channels, so {} bands with {color} colour channel(s) are not written",
+            "JPEG XL holds at most {JXL_MAX_EXTRA_CHANNELS} extra channels, so {} bands with {color} colour channel(s) are not written",
             c.spp
         )));
     }
