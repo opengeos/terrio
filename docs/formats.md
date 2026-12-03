@@ -263,8 +263,8 @@ the same tables (the luminance ones for each component), colour interpretation
 separate scan (libjpeg writes one interleaved scan). An alpha band (`ALPHA=YES`) is one of those lossy components, as GDAL
 writes it; a mask keeps transparency exact. Pixel-interleaved JPEG XL holds gray or RGB
 colour channels and up to 4096 other samples as extra channels (alpha, or optional), as libtiff's
-codec writes them: 4 bands are RGBA under `PHOTOMETRIC=RGB` and gray with 3 extra channels under
-`MINISBLACK`, while 3 bands are always RGB, as before, whatever the photometric. Alpha is written
+codec writes them: 3 or 4 bands are RGB(A) under `PHOTOMETRIC=RGB` (the default for 3 Byte bands)
+and gray with 2 or 3 extra channels under `MINISBLACK` (the default otherwise). Alpha is written
 among the first 64 extra samples only (a later one is refused), always as not premultiplied in the
 codestream (`ExtraSamples` still records associated alpha);
 LZMA is read, not written. Unsigned samples packed in 9 to 15 or 17 to 31 bits (GDAL's

@@ -59,11 +59,10 @@ pub(crate) struct CodecParams {
     /// JPEG: three bands in YCbCr, subsampled; [`Level::sparse_image`] sets it from the layout's
     /// photometric.
     pub jpeg_ycbcr: bool,
-    /// JPEG XL: the first three samples of a pixel of 4 or more are RGB colour channels (else the
-    /// first is gray), as libtiff's JPEG XL codec reads `PHOTOMETRIC=RGB`; [`Level::sparse_image`]
-    /// sets it from the layout. Three samples are always RGB, one gray, whatever the photometric
-    /// (as Terrio wrote them before 4 or more samples followed it), so 3 samples under
-    /// `PHOTOMETRIC=MINISBLACK`, such as UInt16 by default, are an RGB codestream.
+    /// JPEG XL: the first three samples of a pixel of 3 or more are RGB colour channels (else the
+    /// first is gray and the others extra channels), as libtiff's JPEG XL codec writes
+    /// `PHOTOMETRIC=RGB` for GDAL 3.13.3, which writes 3 `MINISBLACK` samples as gray and 2
+    /// extra channels; [`Level::sparse_image`] sets it from the layout.
     pub jxl_rgb: bool,
     /// JPEG XL: the extra channels (by bit, from the first after the colour channels) that are
     /// alpha, as the layout's `ExtraSamples` say; the others are optional channels.
@@ -325,7 +324,7 @@ fn jxl_encode(mut data: Vec<u8>, c: &ChunkInfo, p: &CodecParams) -> Result<Vec<u
         }
         t => return Err(Error::Unsupported(format!("JPEG XL is written for Byte and UInt16 data, not {t:?}"))),
     };
-    let color = if c.spp == 3 || (c.spp > 3 && p.jxl_rgb) { 3 } else { 1 };
+    let color = if c.spp >= 3 && p.jxl_rgb { 3 } else { 1 };
     if c.spp.saturating_sub(color) > JXL_MAX_EXTRA_CHANNELS {
         return Err(Error::Unsupported(format!(
             "JPEG XL holds at most {JXL_MAX_EXTRA_CHANNELS} extra channels, so {} bands with {color} colour channel(s) are not written",
@@ -451,6 +450,11 @@ fn jpeg_encode_components(data: &[u8], c: &ChunkInfo, quality: u8) -> Result<Vec
                     }
                 }
                 0xda => {
+                    // The gray scan: one component (Ns) with DC and AC table 0 (Td/Ta), as the scan
+                    // written below names them.
+                    if segment.get(4) != Some(&1) || segment.get(6) != Some(&0) {
+                        return Err(Error::InvalidData("JPEG: a gray scan with other components or Huffman tables".into()));
+                    }
                     if band == 0 {
                         first_tables = std::mem::take(&mut tables);
                     } else if tables != first_tables {
@@ -6404,6 +6408,9 @@ following conditions:
     fn jpeg_xl_tiles_hold_the_samples_besides_the_colour_ones_as_extra_channels() {
         let cases = [
             (2, None, false, (1, vec![false])),
+            // 3 bands follow the photometric too, as GDAL 3.13.3 writes them.
+            (3, Some(1), false, (1, vec![false; 2])),
+            (3, Some(2), false, (3, vec![])),
             (4, None, false, (1, vec![false; 3])),
             (4, Some(2), true, (3, vec![true])),
             (5, Some(2), false, (3, vec![false; 2])),
