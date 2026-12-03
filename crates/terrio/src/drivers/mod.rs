@@ -35,6 +35,7 @@ pub(crate) mod hfa;
 pub(crate) mod hgt;
 #[cfg(feature = "jp2")]
 pub(crate) mod jp2;
+pub(crate) mod jpeg;
 pub(crate) mod jxl_encoder;
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) mod netcdf;
@@ -54,11 +55,21 @@ mod tiff_lzw;
 pub(crate) mod vector;
 pub(crate) mod webp;
 pub(crate) mod wkt;
+pub(crate) mod world_file;
 mod xyz;
 #[cfg(feature = "zarr")]
 pub(crate) mod zarr;
 #[cfg(feature = "zarr")]
 mod zarr_store;
+
+/// The outcome of an in-memory lazy open: a row-streaming raster, or the caller's buffer handed
+/// back for the eager reader.
+pub(crate) enum LazyOpen {
+    /// The stream is read lazily, by rows.
+    Lazy(crate::LazyRaster),
+    /// The stream is left to the eager reader; this is the original buffer, not a copy.
+    Eager(Vec<u8>),
+}
 
 /// Reads a raster with one of terrio's own drivers. `None` when none of them handles the file.
 pub(crate) fn read(path: &str) -> Option<Result<RasterDataset>> {
@@ -110,7 +121,7 @@ fn read_own(path: &str) -> Option<Result<RasterDataset>> {
         RasterDriver::AAIGrid => aaigrid::read(p),
         RasterDriver::XYZ => xyz::read(p),
         RasterDriver::PNG => png::read(p),
-        RasterDriver::JPEG => png::read_jpeg(p),
+        RasterDriver::JPEG => jpeg::read(p),
         RasterDriver::GTiff if by_extension.is_none() => crate::geotiff::read_geotiff(p),
         RasterDriver::WEBP => webp::read(p),
         #[cfg(feature = "jp2")]
@@ -288,7 +299,7 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     if let Some(result) = png::open_lazy_png(path) {
         return Some(result);
     }
-    if let Some(result) = png::open_lazy_jpeg(path) {
+    if let Some(result) = jpeg::open_lazy(path) {
         return Some(result);
     }
     None
@@ -423,7 +434,7 @@ pub(crate) fn write(
         RasterDriver::XYZ => xyz::write(r, p, &options.band_metadata, pam_color_table),
         RasterDriver::RST => rst::write(r, nodata, p, &options.band_metadata, pam_color_table),
         RasterDriver::PNG => png::write(r, nodata, p, co("ZLEVEL"), georeferenced, &options.band_metadata, png_color_table),
-        RasterDriver::JPEG => png::write_jpeg(r, p, co("QUALITY"), georeferenced, &options.band_metadata),
+        RasterDriver::JPEG => jpeg::write(r, p, co("QUALITY"), georeferenced, &options.band_metadata),
         RasterDriver::WEBP => webp::write(r, nodata, p, &options.creation_options, &options.band_metadata),
         #[cfg(feature = "grib")]
         RasterDriver::GRIB => grib::write::write(r, nodata, p, options),
