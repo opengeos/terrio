@@ -65,6 +65,8 @@ Suites:
     gpkg              GeoPackage updates and R-tree filters (compare_gpkg_with_gdal.py)
     gpkg-tiles        GeoPackage PNG, JPEG and WebP tile pyramids by window and overview
                       (compare_gpkg_tiles_with_gdal.py)
+    png-jpeg-reads    lazy PNG and JPEG reads by window, band and DCT-scaled overview, progressive
+                      smoothing and .ovr/.msk sidecars (compare_png_jpeg_with_gdal.py)
     streams           streamed vector conversions vs whole ones and ogr2ogr
                       (compare_streams_with_gdal.py)
     tiles             PMTiles, MBTiles and MVT read and written vs GDAL (compare_tiles_with_gdal.py)
@@ -3621,6 +3623,43 @@ def suite_gpkg_tiles(ctx):
     return suite
 
 
+def suite_png_jpeg_reads(ctx):
+    """Lazy PNG and JPEG reads (windows, bands, DCT-scaled overviews, sidecars) vs GDAL's."""
+    suite = Suite("png-jpeg-reads", "PNG and JPEG reads", "GDAL",
+                  "Tolerance 0: size, bands, type, overview sizes, nodata, colour table, file set, laziness, "
+                  "masks and every sample of the whole raster, a forward and a backward window on one open "
+                  "raster, a single-band window, every overview (GetOverview) and a window of the first, "
+                  "for baseline and progressive grayscale, 4:2:0, 4:2:2, 4:4:0, 4:4:4 and restart-interval "
+                  "JPEGs (odd, threshold and strip sizes), progressive JPEGs with omitted or unrefined scans "
+                  "(libjpeg block smoothing), 1 to 16-bit gray, gray+alpha, RGB, RGBA, palette+tRNS and Adam7 "
+                  "PNGs, a PNG with .ovr and .msk and a JPEG with .ovr. GDAL writes the inputs except the "
+                  "committed cjpeg/jpegtran fixtures and the Adam7 PNG; the file set is compared as a set.")
+    missing = missing_modules("terrio", "numpy", "osgeo")
+    if missing:
+        suite.error = "missing modules: " + ", ".join(missing)
+        return suite
+    code, version, err = run([sys.executable, "-c", "from osgeo import gdal; print(gdal.VersionInfo('RELEASE_NAME'))"])
+    if code:
+        suite.error = tail(err)
+        return suite
+    suite.reference = "GDAL " + version.strip()
+    code, out, err = run([sys.executable, str(SCRIPTS / "compare_png_jpeg_with_gdal.py"), "--json"])
+    try:
+        rows = json.loads(out)
+    except json.JSONDecodeError:
+        suite.error = tail(err or out)
+        return suite
+    for row in rows:
+        status = IDENTICAL if row.get("status") == "identical" else DIFFERS
+        suite.cases.append(Case(row["group"], row["name"], status, row.get("detail", "missing comparison detail")))
+    # A difference is a DIFFERS case; a file that could not be compared, or a failure no case
+    # explains, is a suite error.
+    errors = [f"{row['name']}: {row.get('detail', '')}" for row in rows if row.get("status") == "error"]
+    if errors or (code and not any(case.status == DIFFERS for case in suite.cases)):
+        suite.error = "; ".join(errors) or tail(err) or "PNG and JPEG comparisons failed"
+    return suite
+
+
 def suite_gpkg(ctx):
     """GeoPackage updates (append, overwrite, added layers) and R-tree spatial filters vs ogr2ogr."""
     s = Suite(
@@ -5103,6 +5142,7 @@ SUITES = OrderedDict(
         ("gpkg", suite_gpkg),
         ("gpkg-paging", suite_gpkg_paging),
         ("gpkg-tiles", suite_gpkg_tiles),
+        ("png-jpeg-reads", suite_png_jpeg_reads),
         ("streams", suite_streams),
         ("vector-ranges", suite_vector_ranges),
         ("wfs", suite_wfs),
