@@ -1849,9 +1849,10 @@ fn partial_refreshes_of_a_raster_without_a_geotransform_are_refused() {
     let bare_options = RasterWriteOptions { overviews: vec![], ..unreferenced };
     terrio::write_raster_dataset(&dataset, bare.to_str().unwrap(), &bare_options).unwrap();
     terrio::write_raster_dataset(&dataset, png.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
-    for (path, empty_dir) in [(bare, false), (png, true)] {
+    // The PNG has a geotransform from its world file, which `EMPTY_DIR` hides.
+    for (path, georeferenced, empty_dir) in [(bare, false, false), (png, true, true)] {
         let path = path.to_str().unwrap().to_string();
-        assert_eq!(terrio::LazyRaster::open(&path).unwrap().has_geo_transform(), empty_dir, "{path}");
+        assert_eq!(terrio::LazyRaster::open(&path).unwrap().has_geo_transform(), georeferenced, "{path}");
         add_overviews(&path, &build).unwrap();
         let ovr = format!("{path}.ovr");
         let before = std::fs::read(&ovr).unwrap();
