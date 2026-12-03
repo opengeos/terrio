@@ -771,9 +771,10 @@ its `.ovr` is refreshed), and when the `.ovr` is not read as the raster's
 overviews (unreadable, or of other bands or another data type).
 Terrio and GDAL read the `.ovr` written beside any of these formats when they
 open the raster, except that under `EMPTY_DIR` an ordinary Terrio open does not
-look for it (only the refresh attaches it). Internal overviews (`external=False`) remain GeoTIFF-only. A refresh
-over an extent, internal or external, is refused for a raster without a
-geotransform of its own, as by GDAL 3.13.3 ("Dataset has no geotransform").
+look for it (only the refresh attaches it). Internal overviews
+(`external=False`) remain GeoTIFF-only. A refresh over an extent, internal or
+external, is refused for a raster without a geotransform of its own, as by GDAL
+3.13.3 ("Dataset has no geotransform").
 
 `add_overviews(..., progress=callback)` calls `callback(fraction)` as the
 overviews are computed, with a fraction from 0 to 1 that never decreases (1 once

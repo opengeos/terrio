@@ -1608,8 +1608,8 @@ overviews are built for (VRT, PNG, JPEG, JPEG 2000, Imagine, ENVI, ...), reading
 place of a VRT's or JPEG 2000 file's own levels; it is refused for a raster with overviews of
 its own (a GeoTIFF's internal ones, an Imagine file's; under `EMPTY_DIR` an Imagine file's `.rrd`
 or `.aux` overviews are not read, so its `.ovr` is refreshed), and when the `.ovr` is not read as
-the raster's overviews (unreadable, or of other bands or another data type). Explicit compression applies to
-requested rebuilt levels. Updates retain destination pixels outside valid source
+the raster's overviews (unreadable, or of other bands or another data type).
+Explicit compression applies to requested rebuilt levels. Updates retain destination pixels outside valid source
 coverage and refresh affected overviews unless `--no-update-overviews` is set.
 Georeferencing moves change the affine transform and CRS without resampling;
 `--t-srs` conflicts with other edits, and requires `--error-threshold` to write.
