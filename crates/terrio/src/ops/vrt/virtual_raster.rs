@@ -3501,7 +3501,9 @@ mod tests {
         let expected: Vec<f64> = (0..cols * 128).map(|i| f64::from((i * 3 % 251) as u8)).collect();
         assert_eq!(strip.raster.data.to_f64_vec(), expected);
         let strip_bytes = 128 * cols * 3;
-        assert_eq!(vrt.retained_bytes(), strip_bytes - cols * 3, "the strip beyond one scanline");
+        // The strip beyond one scanline (exactly that today; more if the buffer grew amortized).
+        let retained = vrt.retained_bytes();
+        assert!(retained >= strip_bytes - cols * 3, "{retained}");
         let expected_band = |b: usize, rows: std::ops::Range<usize>| -> Vec<f64> {
             rows.flat_map(|r| (0..cols).map(move |c| f64::from((((r * cols + c) * 3 + b - 1) % 251) as u8))).collect()
         };

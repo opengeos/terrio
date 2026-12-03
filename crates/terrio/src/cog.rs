@@ -396,7 +396,8 @@ pub(crate) trait WindowSource: Send + Sync {
     fn retained_bytes(&self) -> usize {
         0
     }
-    /// Gives back what [`WindowSource::retained_bytes`] counts; later reads decode it again.
+    /// Gives back what [`WindowSource::retained_bytes`] counts; later reads of what was given back
+    /// decode it again.
     fn release_retained(&mut self) {}
     /// The explicitly tagged source alpha band.
     fn alpha_band(&self) -> Option<usize> {
