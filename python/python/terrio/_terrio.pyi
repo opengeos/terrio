@@ -2726,7 +2726,7 @@ def contour(
     max_field_name: str = "ELEV_MAX",
     layer_name: str = "contour",
 ) -> Layer:
-    """Extract contour lines, or polygons between levels, materializing source pixels.
+    """Extract contour lines, or polygons between levels, reading the raster in strips of rows.
 
     Options match the shared engine; `polygons=True` writes the bands between consecutive levels
     (`gdal_contour -p`). Fixed `levels` may start with "min" and end with "max" for the range.

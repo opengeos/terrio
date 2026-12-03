@@ -701,7 +701,8 @@ fn parse_contour_level(text: &str) -> std::result::Result<f64, String> {
 }
 
 pub fn contour(a: ContourArgs) -> Result<()> {
-    let ds = super::quiet(|| terrio::open_raster(&a.input))?;
+    // Read by window a strip of rows at a time: a large DEM is never held whole.
+    let mut src = super::quiet(|| terrio::open_raster_lazy(&a.input))?;
     let options = terrio::ops::contour::ContourOptions {
         band: a.band,
         interval: a.interval,
@@ -717,7 +718,7 @@ pub fn contour(a: ContourArgs) -> Result<()> {
         ignore_nodata: a.ignore_nodata,
         ..Default::default()
     };
-    a.output.write(vec![terrio::ops::contour::contour(&ds, &options)?])
+    a.output.write(vec![terrio::ops::contour::contour_lazy(&mut src, &options)?])
 }
 
 #[cfg(test)]

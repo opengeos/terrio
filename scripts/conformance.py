@@ -4016,7 +4016,7 @@ def suite_zonal_bindings(ctx):
 def suite_analysis_bindings(ctx):
     """Real-data analysis results through the installed Python and optional Node APIs."""
     suite = Suite("analysis-bindings", "Analysis language bindings", "GDAL 3.13.3 / OGR / GEOS",
-                  "Real DEM contours (levels, counts, Z, relative length and pixel-scaled Hausdorff distance) and contour polygons (bands, attributes, rings and vertex order, Z, pixel-scaled vertex distance and relative area 1e-10); imagery footprints; county/road buffers; grouped dissolve; invalid-county diagnostics and repair. Attributes/CRS are checked, and footprint, buffer, dissolve and repair output must be valid polygons; contour polygons are compared ring by ring with GDAL's, whose bands can hold a degenerate hole. Geometry tolerances and diagnostic wording limits are explicit per case.")
+                  "Real DEM contour lines (GDAL's line order, IDs, elevations, Z, direction and vertex order, pixel-scaled vertex distance) and contour polygons (bands, attributes, rings and vertex order, Z, pixel-scaled vertex distance and relative area 1e-10), on a crop and on the whole DEM read by window in strips; imagery footprints; county/road buffers; grouped dissolve; invalid-county diagnostics and repair. Attributes/CRS are checked, and footprint, buffer, dissolve and repair output must be valid polygons; contour polygons are compared ring by ring with GDAL's, whose bands can hold a degenerate hole. Geometry tolerances and diagnostic wording limits are explicit per case.")
     if missing_modules("osgeo", "numpy", "shapely", "terrio"):
         suite.skipped = "needs current terrio Python bindings, GDAL 3.13, NumPy and Shapely"
         return suite
@@ -4036,7 +4036,7 @@ def suite_analysis_bindings(ctx):
     except json.JSONDecodeError:
         suite.error = tail(err or out)
         return suite
-    expected = 20 if node else 10
+    expected = 24 if node else 12
     if len(results) != expected:
         suite.cases.append(Case("Analysis bindings", "case count", DIFFERS, f"expected {expected} results, got {len(results)}"))
     for result in results:

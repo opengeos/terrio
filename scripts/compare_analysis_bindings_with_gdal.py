@@ -11,7 +11,7 @@ import tempfile
 
 import numpy as np
 from osgeo import gdal, ogr, osr
-from shapely import from_geojson, from_wkb, hausdorff_distance, union_all
+from shapely import from_geojson, from_wkb, union_all
 
 from compare_topology_with_gdal import prepare
 
@@ -107,41 +107,25 @@ def compare(case, result):
     if case["operation"] == "contour" and case["options"].get("polygons"):
         return compare_contour_polygons(case, result["geojson"]["features"])
     if case["operation"] == "contour":
-
+        # Lines come in GDAL's order, each with GDAL's ID, elevation, direction and vertex order.
         elevation_field = case["options"].get("field_name", "ELEV")
-
-        def grouped(records):
-            out = defaultdict(list)
-            for geometry, fields in records:
-                if elevation_field not in fields:
-                    raise AssertionError("contour elevation field is missing")
-                out[fields[elevation_field]].append(geometry)
-                if case["options"].get("with_z") and not geometry.has_z:
-                    raise AssertionError("contour lost its Z coordinates")
-                if geometry.has_z:
-                    if not np.all(np.asarray(geometry.coords)[:, 2] == fields[elevation_field]):
-                        raise AssertionError("contour Z does not equal its elevation")
-            return out
-
-        a, b = grouped(actual), grouped(expected)
-        if a.keys() != b.keys():
-            raise AssertionError("contour elevations differ")
+        if len(actual) != len(expected):
+            raise AssertionError(f"contour line count {len(actual)} differs from GDAL's {len(expected)}")
         maximum = 0.0
-        for key in a:
-            if len(a[key]) != len(b[key]):
-                raise AssertionError("contour line counts differ")
-            distance = float(hausdorff_distance(union_all(a[key]), union_all(b[key])))
-            if distance > case["tolerance"] or not math.isclose(
-                sum(g.length for g in a[key]),
-                sum(g.length for g in b[key]),
-                rel_tol=1e-10,
-                abs_tol=case["tolerance"],
-            ):
-                raise AssertionError("contour position/length differs beyond tolerance")
-            maximum = max(maximum, distance)
+        for (geometry, fields), (reference, reference_fields) in zip(actual, expected):
+            if fields != reference_fields:
+                raise AssertionError(f"contour line attributes {fields} differ from GDAL's {reference_fields}")
+            a, b = np.asarray(geometry.coords, dtype=float), np.asarray(reference.coords, dtype=float)
+            if case["options"].get("with_z") and not (geometry.has_z and np.all(a[:, 2] == fields[elevation_field])):
+                raise AssertionError("contour Z does not equal its elevation")
+            if len(a) != len(b):
+                raise AssertionError(f"contour line {fields['ID']} has {len(a)} vertices, GDAL's {len(b)}")
+            maximum = max(maximum, float(np.abs(a[:, :2] - b[:, :2]).max(initial=0.0)))
+        if maximum > case["tolerance"]:
+            raise AssertionError(f"contour vertices differ by {maximum} (limit {case['tolerance']})")
         return (
-            "tolerance",
-            f"{len(actual)} contours; matching levels/counts/Z; max Hausdorff distance {maximum}, limit {case['tolerance']} CRS units; length per elevation relative limit 1e-10, absolute limit {case['tolerance']} CRS units",
+            "identical" if maximum == 0 else "tolerance",
+            f"{len(actual)} lines in GDAL's order; matching IDs, elevations, Z, direction and vertex order; max vertex distance {maximum}, limit {case['tolerance']} CRS units",
         )
     if case["operation"] == "check_geometry":
         if len(actual) != len(expected):
@@ -279,41 +263,46 @@ def fixtures(data, root):
     ds = gdal.Translate(
         str(source), str(data / "usgs_dem.tif"), srcWin=[600, 500, 96, 96]
     )
-    expected_ds = ogr.GetDriverByName("MEM").CreateDataSource("")
-    layer = expected_ds.CreateLayer("contour", ds.GetSpatialRef(), ogr.wkbLineString25D)
-    layer.CreateField(ogr.FieldDefn("ELEV", ogr.OFTReal))
-    gdal.ContourGenerateEx(
-        ds.GetRasterBand(1),
-        layer,
-        options=[
-            "LEVEL_INTERVAL=25",
-            "ELEV_FIELD=0",
-            "NODATA=" + str(ds.GetRasterBand(1).GetNoDataValue()),
-        ],
-    )
     gt = ds.GetGeoTransform()
     tolerance = max(1e-9, abs(gt[1]) * 1e-8 + max(abs(gt[0]), abs(gt[3])) * 2e-15)
-    add(
-        "contour-real-dem",
-        "contour",
-        source,
-        dict(interval=25, with_z=True),
-        shapes(layer),
-        ds.GetSpatialRef().Clone(),
-        tolerance,
-    )
+    ds.Close()
+    # The whole DEM is read by window in several strips of rows.
+    whole = root / "dem-whole.tif"
+    gdal.Translate(str(whole), str(data / "usgs_dem.tif"), creationOptions=["TILED=YES"]).Close()
+    for name, path, options, gdal_options in [
+        ("contour-real-dem", source, dict(interval=25, with_z=True), ["LEVEL_INTERVAL=25"]),
+        ("contour-whole-dem", whole, dict(interval=100), ["LEVEL_INTERVAL=100"]),
+    ]:
+        ds = gdal.Open(str(path))
+        expected_ds = ogr.GetDriverByName("MEM").CreateDataSource("")
+        z = options.get("with_z", False)
+        layer = expected_ds.CreateLayer("contour", ds.GetSpatialRef(), ogr.wkbLineString25D if z else ogr.wkbLineString)
+        layer.CreateField(ogr.FieldDefn("ID", ogr.OFTInteger))
+        layer.CreateField(ogr.FieldDefn("ELEV", ogr.OFTReal))
+        gdal.ContourGenerateEx(
+            ds.GetRasterBand(1),
+            layer,
+            options=gdal_options + ["ID_FIELD=0", "ELEV_FIELD=1", "NODATA=" + str(ds.GetRasterBand(1).GetNoDataValue())],
+        )
+        add(name, "contour", path, options, shapes(layer), ds.GetSpatialRef().Clone(), tolerance)
+        ds.Close()
     # gdal_contour -p -amin ELEV_MIN -amax ELEV_MAX, with interval levels and with fixed
     # levels bounding the bands on both sides.
+    ds = gdal.Open(str(source))
     low, high = ds.GetRasterBand(1).ComputeRasterMinMax(False)
     middle = round((low + high) / 2)
-    for name, options, gdal_options in [
-        ("contour-polygons-real-dem", dict(interval=25, polygons=True, with_z=True), ["LEVEL_INTERVAL=25"]),
+    ds.Close()
+    for name, path, options, gdal_options in [
+        ("contour-polygons-real-dem", source, dict(interval=25, polygons=True, with_z=True), ["LEVEL_INTERVAL=25"]),
         (
             "contour-polygons-fixed-real-dem",
+            source,
             dict(levels=["min", middle, "max"], polygons=True),
             [f"FIXED_LEVELS=MIN,{middle},MAX"],
         ),
+        ("contour-polygons-whole-dem", whole, dict(interval=250, polygons=True), ["LEVEL_INTERVAL=250"]),
     ]:
+        ds = gdal.Open(str(path))
         expected_ds = ogr.GetDriverByName("MEM").CreateDataSource("")
         z = options.get("with_z", False)
         layer = expected_ds.CreateLayer(
@@ -334,8 +323,8 @@ def fixtures(data, root):
             ],
         )
         expected = [(f.items(), ogr_parts(f.GetGeometryRef())) for f in layer]
-        add(name, "contour", source, options, expected, ds.GetSpatialRef().Clone(), tolerance)
-    ds.Close()
+        add(name, "contour", path, options, expected, ds.GetSpatialRef().Clone(), tolerance)
+        ds.Close()
     image = root / "landsat.tif"
     ds = gdal.Translate(
         str(image),

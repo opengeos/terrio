@@ -97,7 +97,7 @@ pub fn contour(src: &JsValue, options: JsValue) -> Result<Dataset, JsError> {
         max_field_name: a.max_field_name,
         layer_name: a.layer_name,
     };
-    let layer = lines::contour(&input_raster(src)?, &options).map_err(js_err)?;
+    let layer = lines::contour_lazy(&mut crate::ops::input_lazy_raster(src)?, &options).map_err(js_err)?;
     Ok(Dataset::from_layers(vec![layer], VectorDriver::GeoJSON))
 }
 
