@@ -39,6 +39,14 @@ pub enum OpenedRaster {
 }
 
 impl OpenedRaster {
+    /// The raster as a [`LazyRaster`]: a raster decoded whole is held in memory.
+    pub fn into_lazy(self) -> LazyRaster {
+        match self {
+            Self::Lazy(src) => src,
+            Self::Whole(src) => LazyRaster::from(*src),
+        }
+    }
+
     fn translate(self, options: &TranslateOptions, overview: OverviewSelection) -> Result<RasterDataset> {
         match self {
             Self::Lazy(mut src) => translate_lazy(&mut src, options, overview),

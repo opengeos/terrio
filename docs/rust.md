@@ -470,7 +470,9 @@ levels, band, nodata override and optional Z coordinates), returning a line laye
 elevations, or with `polygons` the multipolygons between consecutive levels with IDs and
 lower/upper levels, as `gdal_contour -p`. `ops::contour::contour_lazy` takes a `LazyRaster`
 instead and reads the band a strip of rows at a time, giving the same output without holding the
-raster.
+raster. `terrio::open_raster_lazy_or_whole` opens a path as the CLI does: lazily, or whole when the
+lazy reader refuses it or the path is a `GDAL:` path (`OpenedRaster::into_lazy` gives a
+`LazyRaster` either way).
 `ops::zonal::zonal_stats` accepts a polygon layer, `ZonalSource`s (a `ZonalRaster` and its
 `ZonalBand`s) and `ZonalOptions`. A `ZonalRaster` is an open `LazyRaster` or a path
 (`ZonalRaster::Path`) opened only while it is read, so thousands of files stay within the

@@ -701,20 +701,9 @@ fn parse_contour_level(text: &str) -> std::result::Result<f64, String> {
 }
 
 pub fn contour(a: ContourArgs) -> Result<()> {
-    // Read by window a strip of rows at a time: a large DEM is never held whole. An input the lazy
-    // reader refuses is read whole as `open_raster` reads it (a TIFF the whole decode reads, and
-    // with the GDAL backend a `GDAL:` path or a format only GDAL reads); that repeats the native
-    // attempt first. When it fails too, the lazy reader's error is kept, except for a `GDAL:`
-    // path. Failures a whole read would repeat or worsen (I/O, HTTP, resource limits) are kept.
-    let opened = super::quiet(|| terrio::open_raster_lazy(&a.input)).or_else(|lazy| {
-        if !terrio::ops::contour::whole_read_may_open(&a.input, &lazy) {
-            return Err(lazy);
-        }
-        super::quiet(|| terrio::open_raster(&a.input))
-            .map(terrio::LazyRaster::from)
-            .map_err(|whole| if a.input.starts_with("GDAL:") { whole } else { lazy })
-    });
-    let mut src = opened?;
+    // Read by window a strip of rows at a time: a large DEM is never held whole. An input the
+    // lazy reader refuses, or a `GDAL:` path, is read whole, as `terrio translate` opens inputs.
+    let mut src = super::quiet(|| terrio::open_raster_lazy_or_whole(&a.input))?.into_lazy();
     let options = terrio::ops::contour::ContourOptions {
         band: a.band,
         interval: a.interval,

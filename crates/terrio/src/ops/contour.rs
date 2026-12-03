@@ -176,24 +176,6 @@ pub fn contour_lazy(src: &mut crate::LazyRaster, options: &ContourOptions) -> Re
     contour_in_strips(src, &header, options, strip)
 }
 
-/// Whether reading `path` whole, as [`crate::open_raster`] does, may open a raster that
-/// [`crate::open_raster_lazy`] refused with `error`: a `GDAL:` path (with the GDAL backend), or a
-/// refusal of the format or its layout. I/O, HTTP and TLS failures, resource and decoded-byte
-/// limits and invalid arguments are not retried: a whole read would repeat them, or fetch and
-/// decode the whole file to fail the same way.
-pub fn whole_read_may_open(path: &str, error: &Error) -> bool {
-    path.starts_with("GDAL:")
-        || !matches!(
-            error,
-            Error::Io(_)
-                | Error::Http(_)
-                | Error::Tls(_)
-                | Error::ResourceLimit(_)
-                | Error::DecodedLimitExceeded { .. }
-                | Error::InvalidArgument(_)
-        )
-}
-
 /// The most bytes of values in a row of blocks that [`contour_lazy`]'s strips are aligned to.
 const CONTOUR_BLOCK_ROW_BYTES: usize = 64 << 20;
 
@@ -1102,21 +1084,6 @@ mod tests {
         let mut r = RasterDataset::new(crate::Raster::from_data(cfg, values).unwrap(), true);
         r.set_geo_transform([500., 2., 0.25, 900., 0.1, -2.]);
         r
-    }
-
-    #[test]
-    fn only_format_refusals_and_gdal_paths_are_read_whole() {
-        let unsupported = Error::Unsupported("not readable by window".into());
-        assert!(whole_read_may_open("dem.tif", &unsupported));
-        assert!(whole_read_may_open("GDAL:dem.tif", &Error::Io(std::io::Error::other("no such file"))));
-        for error in [
-            Error::Io(std::io::Error::other("no such file")),
-            Error::Http("503".into()),
-            Error::ResourceLimit("too large".into()),
-            Error::InvalidArgument("bad".into()),
-        ] {
-            assert!(!whole_read_may_open("https://example.org/dem.tif", &error), "{error}");
-        }
     }
 
     #[test]

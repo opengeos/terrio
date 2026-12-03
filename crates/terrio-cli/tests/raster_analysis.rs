@@ -471,7 +471,11 @@ fn contour_of_a_gdal_path_matches_the_native_read() {
     terrio::write_raster_dataset(&r, d.join("dem.tif").to_str().unwrap(), &Default::default()).unwrap();
     ok(&["contour", "dem.tif", "native.gpkg", "-i", "3"], d);
     ok(&["contour", "GDAL:dem.tif", "gdal.gpkg", "-i", "3"], d);
-    let (native, gdal) = (layer(&d.join("native.gpkg")), layer(&d.join("gdal.gpkg")));
+    // The prefix is matched in any case, as `open_raster` matches it.
+    ok(&["contour", "gdal:dem.tif", "lower.gpkg", "-i", "3"], d);
+    let native = layer(&d.join("native.gpkg"));
     assert!(!native.features.is_empty());
-    assert_eq!(format!("{:?}", gdal.features), format!("{:?}", native.features));
+    for name in ["gdal.gpkg", "lower.gpkg"] {
+        assert_eq!(format!("{:?}", layer(&d.join(name)).features), format!("{:?}", native.features), "{name}");
+    }
 }

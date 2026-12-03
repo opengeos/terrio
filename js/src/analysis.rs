@@ -100,10 +100,7 @@ pub fn contour(src: &JsValue, options: JsValue) -> Result<Dataset, JsError> {
     // A file's bytes the lazy reader refuses (a TIFF the whole decode reads) are decoded whole.
     let mut raster = match crate::ops::file_bytes(src) {
         Some((bytes, name)) if Dataset::lookup(src).is_none() => {
-            match terrio::memory::open_raster_lazy_bytes_or_whole(bytes, &name).map_err(js_err)? {
-                terrio::memory::OpenedRasterBytes::Lazy(r) => r,
-                terrio::memory::OpenedRasterBytes::Whole(ds) => terrio::LazyRaster::from(*ds),
-            }
+            terrio::memory::open_raster_lazy_bytes_or_whole(bytes, &name).map_err(js_err)?.into_lazy()
         }
         _ => crate::ops::input_lazy_raster(src)?,
     };
