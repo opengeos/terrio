@@ -3549,3 +3549,88 @@ def test_spawned_keeps_the_function_s_own_timeout_error():
     with pytest.raises(TimeoutError, match="the function's own") as exc:
         perf_matrix._spawned(exec, "raise TimeoutError(\"the function's own\")")
     assert not isinstance(exc.value, perf_matrix.SpawnTimeout)
+
+
+def test_javascript_readers_read_the_parts_the_python_readers_read():
+    """Give a Node.js reader the windows, overview, band, boxes, columns and filter of the case."""
+    items = perf_matrix.js_items
+    meta = {"size": 4096, "xsize": 4096, "ysize": 4096}
+    assert items("geotiff", "threads4", meta) == [{"window": list(w)} for w in windows(4096, 16)]
+    assert items("geotiff", "overview", meta) == [{"overview": [512, 512]}]
+    assert items("zarr", "full", {"size": 2048}) == [{}]
+    assert items("zarr", "band", {"size": 2048}) == [{"band": 6}]
+    gp = perf_matrix.GeoParquet
+    assert items("geoparquet", "bbox16", {}) == [{"bbox": list(b)} for b in gp.bboxes(16)]
+    assert items("geoparquet", "columns", {}) == [{"columns": gp.COLUMNS}]
+    assert items("geoparquet", "where", {}) == [{"where": [gp.WHERE_COLUMN, gp.WHERE_BELOW]}]
+
+
+def test_a_javascript_reader_gets_its_own_ratio_and_values_check_and_its_failure_spares_terrio():
+    """Rank a Node.js reader against GDAL apart from terrio, whose ratio its failure leaves alone."""
+    row = summarize(_row(terrio=[_sample(2)], gdal=[_sample(1)], terrio_js=[_sample(3)], geotiff_js=[],
+                         geotiff_js_error="RuntimeError: geotiff_js: no WebP decoder"))
+    assert (row["time_ratio"], row["values"]) == (2, "checksum_match")
+    assert (row["terrio_js_ratio"], row["terrio_js_values"]) == (3, "checksum_match")
+    assert "geotiff_js_ratio" not in row
+    assert summarize(_row(terrio=[_sample(2)], gdal=[_sample(1)], terrio_js=[_sample(3, n=5)]))["terrio_js_values"].startswith("DIFFER")
+    text = report([row])
+    assert "## JavaScript in Node.js" in text
+    assert "terrio_js  x3.00 / x1.50 (1)  local x3.00 / x1.50 (1)" in text
+    assert "geotiff_js failed: 1\n  RuntimeError: geotiff_js: no WebP decoder (1): u8_none/window/local" in text
+
+
+def _node_tool(tool, *paths):
+    """Skip a test without Node.js or the JavaScript builds and libraries it reads with.
+
+    Args:
+        tool: The Node.js reader.
+        *paths: Files under js/ that it needs.
+    """
+    import shutil
+
+    js = Path(perf_matrix.__file__).resolve().parents[1] / "js"
+    missing = [p for p in paths if not (js / p).exists()]
+    if not shutil.which("node") or missing:
+        pytest.skip(f"{tool} needs node" + "".join(f" and js/{p}" for p in missing))
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the Node.js readers count bytes and memory from /proc")
+@pytest.mark.parametrize("tool, needs", [("terrio_js", "pkg-node/cog/terrio.js"), ("geotiff_js", "node_modules/geotiff")])
+def test_a_javascript_reader_reads_the_values_gdal_reads(tmp_path, monkeypatch, tool, needs):
+    """Hash a Node.js reader's windows and overview exactly as GDAL's.
+
+    Args:
+        tmp_path: The fixture directory.
+        monkeypatch: The JavaScript builds' directory.
+        tool: The Node.js reader.
+        needs: What it reads with.
+    """
+    _node_tool(tool, needs)
+    gdal = pytest.importorskip("osgeo.gdal")
+    import numpy as np
+
+    gdal.UseExceptions()
+    # 2048 x 2048 in 256-pixel tiles: overviews down to 256 x 256, the 8x decimation's
+    mem = gdal.GetDriverByName("MEM").Create("", 2048, 2048, 2, gdal.GDT_UInt16)
+    for b in (1, 2):
+        mem.GetRasterBand(b).WriteArray(np.arange(2048 * 2048, dtype="uint16").reshape(2048, 2048) * b)
+    opts = ["COMPRESS=DEFLATE", "PREDICTOR=2", "BLOCKSIZE=256", "OVERVIEW_RESAMPLING=AVERAGE"]
+    gdal.Translate(str(tmp_path / "dem.tif"), mem, format="COG", creationOptions=opts)
+    gdal.Translate(str(tmp_path / "_warmup.tif"), mem, format="COG", creationOptions=opts)
+    monkeypatch.setenv("TERRIO_JS_PKG", str(Path(perf_matrix.__file__).resolve().parents[1] / "js" / "pkg-node"))
+    for access in ("windows16", "overview", "threads2"):
+        meta = perf_matrix.GeoTiff.meta(tmp_path / "dem.tif", "threads4" if access == "threads2" else access)
+        spec = {"format": "geotiff", "src": str(tmp_path / "dem.tif"), "access": access, "meta": meta}
+        ref, js = perf_matrix.worker({**spec, "tool": "gdal"}), perf_matrix.js_worker({**spec, "tool": tool})
+        assert (js["digest"], js["n"]) == (ref["digest"], ref["n"]) and js["read_bytes"] > 0 and js["rss_mb"] > 0
+
+
+def test_the_worker_runs_a_javascript_reader_in_node(monkeypatch):
+    """Hand a Node.js reader's sample to `js_worker`, not to the format's Python readers.
+
+    Args:
+        monkeypatch: The Node.js sample.
+    """
+    monkeypatch.setattr(perf_matrix, "js_worker", lambda spec: {"node": spec["tool"]}, raising=False)
+    for tool in ("terrio_js", "geotiff_js", "zarrita", "hyparquet"):
+        assert perf_matrix.worker({"format": "geotiff", "tool": tool, "src": "/x.tif", "access": "window", "meta": {}}) == {"node": tool}
