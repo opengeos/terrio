@@ -3549,3 +3549,116 @@ def test_spawned_keeps_the_function_s_own_timeout_error():
     with pytest.raises(TimeoutError, match="the function's own") as exc:
         perf_matrix._spawned(exec, "raise TimeoutError(\"the function's own\")")
     assert not isinstance(exc.value, perf_matrix.SpawnTimeout)
+
+
+def test_a_rust_api_sample_gets_its_own_ratio_and_values_check():
+    """The `rust` tool's samples are checked against GDAL's as terrio's, and its time divides terrio's."""
+    row = summarize(_row(terrio=[_sample(3)], gdal=[_sample(1)], rust=[_sample(2)]))
+    assert (row["time_ratio"], row["rust_ratio"], row["values"]) == (3, 1.5, "checksum_match")
+    text = report([row])
+    assert "## terrio's Python module against its Rust API" in text and "x1.50" in text
+    assert summarize(_row(terrio=[_sample(3)], gdal=[_sample(1)], rust=[_sample(2, n=5)]))["values"].startswith("DIFFER: rust n 5")
+    # A failed Rust sample drops only its own ratio, and is listed in its section.
+    failed = summarize(_row(terrio=[_sample(3)], gdal=[_sample(1)], rust=[], rust_error="RuntimeError: perf_matrix_reader exit 1: no such file"))
+    assert failed["time_ratio"] == 3 and "rust_ratio" not in failed and failed["values"] == "checksum_match"
+    assert "the Rust API failed: 1" in report([failed]) and "no such file" in report([failed])
+
+
+def test_rust_spec_lists_the_reads_of_the_formats_reader():
+    """The Rust program reads what the format's reader reads, in order: windows, an overview, a band, bboxes, columns, SQL."""
+    meta = {"size": 4096, "xsize": 4096, "ysize": 4000}
+    spec = perf_matrix.rust_spec({"format": "geotiff", "src": "/d/u8_none.tif", "access": "windows16", "meta": meta})
+    assert spec["kind"] == "raster" and spec["threads"] == 0 and spec["warm"] == "/d/_warmup.tif"
+    assert spec["items"] == [{"window": list(w)} for w in windows(4096, 16)]
+    threaded = perf_matrix.rust_spec({"format": "geotiff", "src": "/d/u8_none.tif", "access": "threads8", "meta": meta})
+    assert threaded["threads"] == 8 and threaded["items"] == spec["items"]
+    overview = perf_matrix.rust_spec({"format": "geotiff", "src": "/d/u8_none.tif", "access": "overview", "meta": meta})
+    assert overview["items"] == [{"size": [512, 500]}]
+    assert perf_matrix.rust_spec({"format": "zarr", "src": "http://h/v3.zarr", "access": "band", "meta": meta})["items"] == [{"bands": [6]}]
+    assert perf_matrix.rust_spec({"format": "zarr", "src": "http://h/v3.zarr", "access": "full", "meta": meta})["warm"] == "http://h/_warmup.zarr"
+    gp = perf_matrix.GeoParquet
+    bbox = perf_matrix.rust_spec({"format": "geoparquet", "src": "/d/p.parquet", "access": "bbox16", "meta": {}})
+    assert bbox["kind"] == "table" and bbox["items"] == [{"bbox": list(b)} for b in gp.bboxes(16)]
+    assert perf_matrix.rust_spec({"format": "geoparquet", "src": "/d/p.parquet", "access": "columns", "meta": {}})["items"] == [{"columns": gp.COLUMNS}]
+    where = perf_matrix.rust_spec({"format": "geoparquet", "src": "s3://b/p.parquet", "access": "where", "meta": {}})
+    assert where["items"] == [{"sql": f"SELECT * FROM p WHERE {gp.WHERE}"}]
+
+
+_FAKE_READER = """
+import io, json, sys
+import numpy as np
+
+spec = json.loads(sys.argv[1])
+if spec["src"].endswith("fail.tif"):
+    sys.exit("perf_matrix_reader: no such file")
+print("ready", flush=True)
+sys.stdin.readline()
+print(json.dumps({"init_s": 0.5, "open_s": 0.25, "read_s": 2.0, "io": [[100, 7], [140, 7], [1140, 9]], "rss_mb": 12.0}), flush=True)
+for i, item in enumerate(spec["items"]):
+    x, y, w, h = item["window"]
+    buf = io.BytesIO()
+    np.save(buf, np.full((1, h, w), i + 1, "uint16"))
+    sys.stdout.buffer.write(len(buf.getvalue()).to_bytes(8, "little") + buf.getvalue())
+"""
+
+
+def test_the_rust_worker_times_the_programs_reads_and_checks_its_values_here(tmp_path, monkeypatch):
+    """The worker takes the program's times, bytes and memory, and digests the values it sends as terrio's."""
+    np = pytest.importorskip("numpy")
+    program = tmp_path / "perf_matrix_reader"
+    program.write_text(f"#!{sys.executable}\n{_FAKE_READER}")
+    program.chmod(0o755)
+    monkeypatch.setenv("PERF_MATRIX_RUST", str(program))
+    meta = {"size": 2048, "xsize": 2048, "ysize": 2048}
+    r = perf_matrix.worker({"format": "geotiff", "tool": "rust", "src": "/d/u16.tif", "access": "windows16", "meta": meta})
+    arrays = [np.full((1, WIN, WIN), i + 1, "uint16") for i in range(16)]
+    assert (r["init_s"], r["open_s"], r["read_s"], r["rss_mb"]) == (0.5, 0.25, 2.0, 12.0)
+    assert (r["open_bytes"], r["read_bytes"]) == (40, 1000)  # rchar, local
+    assert (r["sum"], r["n"], r["digest"]) == (sum(perf_matrix.checksum(a)[0] for a in arrays), 16 * WIN * WIN, perf_matrix.digest(arrays))
+    assert isinstance(r["t0"], float)
+    remote = perf_matrix.worker({"format": "geotiff", "tool": "rust", "src": "http://h/u16.tif", "access": "window", "meta": meta})
+    assert (remote["open_bytes"], remote["read_bytes"]) == (0, 0)  # the runner counts what the server sent
+    with pytest.raises(RuntimeError, match="exit 1: perf_matrix_reader: no such file"):
+        perf_matrix.worker({"format": "geotiff", "tool": "rust", "src": "/d/fail.tif", "access": "window", "meta": meta})
+
+
+@pytest.mark.parametrize("args", [["--format", "grib"], ["--format", "geotiff", "--memory-max", "512"]])
+def test_rust_is_refused_for_other_formats_and_under_a_memory_cap(monkeypatch, tmp_path, args):
+    monkeypatch.setattr(sys, "argv", ["perf_matrix.py", "run", "--dir", str(tmp_path), "--rust", str(tmp_path / "reader"), *args])
+    with pytest.raises(SystemExit) as exc:
+        perf_matrix.main()
+    assert exc.value.code == 2
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG is Linux's")
+def test_the_rust_program_dies_with_its_worker(tmp_path):
+    """A worker killed on timeout takes the Rust API's program with it, as `Cli`'s commands."""
+    import signal
+
+    pid_file, program = tmp_path / "pid", tmp_path / "perf_matrix_reader"
+    program.write_text(f"#!/bin/sh\necho $$ > {pid_file}\nexec sleep 60\n")
+    program.chmod(0o755)
+    spec = json.dumps({"format": "geotiff", "tool": "rust", "src": "/d/u16.tif", "access": "full", "meta": {}})
+    code = f"import json, sys; sys.path.insert(0, sys.argv[1]); import perf_matrix; perf_matrix.worker(json.loads({spec!r}))"
+    worker = subprocess.Popen([sys.executable, "-c", code, str(Path(perf_matrix.__file__).parent)],
+                              env={**os.environ, "PERF_MATRIX_RUST": str(program)})
+    try:
+        for _ in range(100):
+            if pid_file.exists() and pid_file.read_text().strip():
+                break
+            time.sleep(0.05)
+        pid = int(pid_file.read_text())
+        worker.kill()  # as the runner's timeout does
+        worker.wait()
+        for _ in range(100):
+            try:  # a zombie, killed but not reaped yet, is dead
+                if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                    break
+            except FileNotFoundError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(pid, signal.SIGKILL)
+            pytest.fail("the program outlived its worker")
+    finally:
+        worker.kill()
