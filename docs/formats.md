@@ -263,7 +263,8 @@ the same tables (the luminance ones for each component), colour interpretation
 separate scan (libjpeg writes one interleaved scan). Pixel-interleaved JPEG XL holds gray or RGB
 colour channels and up to 4096 other samples as extra channels (alpha, or optional), as libtiff's
 codec writes them: 4 bands are RGBA under `PHOTOMETRIC=RGB` and gray with 3 extra channels under
-`MINISBLACK`, and alpha is written among the first 64 extra samples only (a later one is refused);
+`MINISBLACK`, and alpha is written among the first 64 extra samples only (a later one is refused), always as
+not premultiplied in the codestream (`ExtraSamples` still records associated alpha);
 LZMA is read, not written. Unsigned samples packed in 9 to 15 or 17 to 31 bits (GDAL's
 `NBITS`, as GDAL writes Sentinel-2's 15-bit bands) are read as UInt16 or UInt32, as GDAL reads them,
 in either bit order (`FillOrder`); packed signed samples and packed samples with a predictor are
