@@ -13,13 +13,18 @@
 //   GDAL v3.13.2:
 //     alg/marching_squares/square.h (polygon borders)
 //     alg/marching_squares/level_generator.h (exponential levels)
-//     alg/marching_squares/segment_merger.h
+//     alg/marching_squares/segment_merger.h (polygon rings; line emission row by row)
+//     alg/marching_squares/contour_generator.h (rows fed one at a time)
 //     alg/marching_squares/polygon_ring_appender.h
 //     alg/contour.cpp (GDALContourGenerateEx level setup and polygon writer)
+//   Reference version: GDAL 3.13.2. These files, alg/marching_squares/contour_generator.h and
+//   alg/marching_squares/point.h are byte-identical in GDAL 3.13.3, which the tests and
+//   conformance comparisons also run against.
 
-//! Contour lines and polygons from a raster band. The marching-squares interpolation, nodata
-//! subdivision, ring assembly and polygon level setup follow GDAL's `alg/marching_squares` and
-//! `GDALContourGenerateEx` (MIT, Copyright 2018 Oslandia and the GDAL authors; see `NOTICE`).
+//! Contour lines and polygons from a raster band, read a row at a time. The marching-squares
+//! interpolation, nodata subdivision, line and ring assembly and polygon level setup follow
+//! GDAL's `alg/marching_squares` and `GDALContourGenerateEx` (MIT, Copyright 2018 Oslandia and
+//! the GDAL authors; see `NOTICE`).
 
 use crate::{Error, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, RasterDataset, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -97,20 +102,21 @@ pub fn parse_level(text: &str) -> Result<f64> {
 /// between pixel centres, extending to pixel edges at raster/nodata boundaries as GDAL does.
 /// Exact-level values use GDAL's 1e-6 perturbation and saddle cells use its fixed connectivity.
 ///
-/// Lines carry `ID` and elevation attributes; their ordering and direction may differ from
-/// GDAL's. Polygons follow `gdal_contour -p` (reference GDAL 3.13.2): one multipolygon per band,
-/// in ascending level order, with `ID` and lower/upper level attributes, and the same rings,
-/// vertex order and part order as GDAL. Interval and exponential levels add bands bounded by
-/// the raster's minimum and maximum; fixed levels alone bound bands on both sides, so values
-/// below the first or above the last level are left out. As in GDAL, a band's lower level is
-/// the upper level of the previous band that produced a ring, and a value equal to a level
-/// belongs to the band above it.
+/// The band is contoured a row at a time, as `GDALContourGenerateEx` does (reference GDAL
+/// 3.13.2). Lines follow `gdal_contour`: each has `ID` and elevation attributes and is written as
+/// soon as no later row can extend it, so lines come in GDAL's order, direction and vertex order.
+/// Polygons follow `gdal_contour -p`: one multipolygon per band, in ascending level order, with
+/// `ID` and lower/upper level attributes, and the same rings, vertex order and part order as GDAL.
+/// Interval and exponential levels add bands bounded by the raster's minimum and maximum; fixed
+/// levels alone bound bands on both sides, so values below the first or above the last level are
+/// left out. As in GDAL, a band's lower level is the upper level of the previous band that
+/// produced a ring, and a value equal to a level belongs to the band above it.
 ///
 /// The raster's range is its `STATISTICS_MINIMUM`/`MAXIMUM` metadata when both are present, or
 /// else its finite values other than the band's declared nodata, as GDAL's
 /// `GDALGetRasterMinimum`/`GDALComputeRasterMinMax` (a nodata override or `ignore_nodata` does
-/// not change it). Rasters and generated segments are held in memory; at most 100,000 levels are
-/// allowed. Complex rasters and geolocation arrays are unsupported.
+/// not change it). At most 100,000 levels are allowed. Complex rasters and geolocation arrays are
+/// unsupported. [`contour_lazy`] contours a raster read by window, giving the same output.
 ///
 /// ```no_run
 /// use terrio::ops::contour::{contour, ContourOptions};
@@ -123,6 +129,102 @@ pub fn parse_level(text: &str) -> Result<f64> {
 pub fn contour(ds: &RasterDataset, options: &ContourOptions) -> Result<Layer> {
     super::sample::check_raster(ds)?;
     super::sample::check_band(ds, options.band)?;
+    let r = &ds.raster;
+    let n = r.cols * r.rows;
+    let samples = (options.band - 1) * n..options.band * n;
+    let rows = |each: &mut dyn FnMut(super::BandView) -> Result<()>| {
+        for y in 0..r.rows {
+            let start = samples.start + y * r.cols;
+            each(super::BandView::of_samples(&r.data, start..start + r.cols))?;
+        }
+        Ok(())
+    };
+    generate(ds, options, rows)
+}
+
+/// [`contour`] of a raster read by window: the band is read a strip of rows at a time while the
+/// previous strip is contoured, so the raster is never held whole. A strip holds about 8 MiB of
+/// values, or a row of the raster's blocks when that is larger and at most 64 MiB; at most three
+/// strips are in flight. Without `STATISTICS_MINIMUM`/`MAXIMUM` metadata, levels from an
+/// interval, an exponential base, `min`/`max` placeholders or polygon bands need the band's range
+/// first: it is read in a pass of its own. Memory holds the strips in flight, the lines and
+/// polygon rings not yet closed, and the output layer; polygon rings are nested once the last row
+/// is read, as in GDAL. The output is that of [`contour`] on the whole raster. A raster already in
+/// memory is contoured in place, and a source whose windows do not give its whole read's values
+/// (a VRT of resampled sources, see [`crate::LazyRaster::reads_by_window`]) is read whole first.
+///
+/// ```no_run
+/// use terrio::ops::contour::{contour_lazy, ContourOptions};
+/// let mut dem = terrio::open_raster_lazy("dem.tif")?;
+/// let lines = contour_lazy(&mut dem, &ContourOptions { interval: Some(10.0), ..Default::default() })?;
+/// terrio::write_vector(&[lines], "contours.gpkg", &Default::default())?;
+/// # Ok::<(), terrio::Error>(())
+/// ```
+pub fn contour_lazy(src: &mut crate::LazyRaster, options: &ContourOptions) -> Result<Layer> {
+    if let Some(ds) = src.shared_dataset() {
+        return contour(&ds, options);
+    }
+    // A source whose windows are not its whole read's (a VRT of resampled sources) is read whole,
+    // as `translate` reads it.
+    if !src.reads_by_window() {
+        return contour(&src.read()?, options);
+    }
+    let header = src.header();
+    super::sample::check_raster(&header)?;
+    super::sample::check_band(&header, options.band)?;
+    let size = src.band_data_type(options.band).size_bytes();
+    let strip = contour_strip_rows(src.width(), size, src.block_size().map(|b| b.1));
+    contour_in_strips(src, &header, options, strip)
+}
+
+/// The rows of each strip [`contour_lazy`] reads from a raster `width` pixels wide, of values of
+/// `value_size` bytes in blocks `block_height` rows tall.
+///
+/// Strips follow the raster's rows of blocks only while a row of blocks holds at most 64 MiB, so
+/// that the three strips in flight hold at most about 192 MiB of values. Taller blocks (4096-row
+/// tiles of a wide raster) are read in strips of about 8 MiB, decoding again the blocks a strip
+/// edge splits.
+fn contour_strip_rows(width: usize, value_size: usize, block_height: Option<usize>) -> usize {
+    let size = value_size.max(1);
+    let row = width.saturating_mul(size);
+    let block = block_height.filter(|&h| h.saturating_mul(row) <= CONTOUR_BLOCK_ROW_BYTES);
+    super::strips::small_strip_rows(width, 1, size, block)
+}
+
+/// The most bytes of values in a row of blocks that [`contour_lazy`]'s strips are aligned to.
+const CONTOUR_BLOCK_ROW_BYTES: usize = 64 << 20;
+
+/// [`contour_lazy`] of a raster read by window, in strips of `strip` rows.
+fn contour_in_strips(src: &mut crate::LazyRaster, header: &RasterDataset, options: &ContourOptions, strip: usize) -> Result<Layer> {
+    let (w, h, strip) = (src.width(), src.height(), strip.max(1));
+    let read = crate::WindowOptions { bands: vec![options.band], ..Default::default() };
+    let rows = |each: &mut dyn FnMut(super::BandView) -> Result<()>| {
+        let src = &mut *src;
+        super::strips::pipelined(
+            h.div_ceil(strip),
+            |i| {
+                let y = i * strip;
+                src.read_window(crate::Window::new(0, y, w, strip.min(h - y)), &read)
+            },
+            |_, strip| {
+                let r = &strip.raster;
+                for y in 0..r.rows {
+                    each(super::BandView::of_samples(&r.data, y * w..(y + 1) * w))?;
+                }
+                Ok(())
+            },
+        )
+    };
+    generate(header, options, rows)
+}
+
+/// The contours of band `options.band` of `ds`, whose pixels (absent from a header) are read by
+/// `rows`: each call passes the band's rows to its callback in order, from the first.
+fn generate(
+    ds: &RasterDataset,
+    options: &ContourOptions,
+    mut rows: impl FnMut(&mut dyn FnMut(super::BandView) -> Result<()>) -> Result<()>,
+) -> Result<Layer> {
     let reserved = |name: &str| name.trim().is_empty() || name.eq_ignore_ascii_case("ID");
     if options.polygons {
         if reserved(&options.min_field_name)
@@ -159,7 +261,6 @@ pub fn contour(ds: &RasterDataset, options: &ContourOptions) -> Result<Layer> {
         return Err(Error::InvalidArgument("give an interval or an exponential base, or at least one fixed contour level".into()));
     }
     let r = &ds.raster;
-    let values = super::BandView::of(r, options.band - 1);
     // GDALContourGenerateEx compares Float32 nodata at the band's stored precision, clamping a
     // finite value outside the Float32 range to it (`GDALAdjustValueToDataType`).
     let stored = |v: f64| match r.data_type {
@@ -169,7 +270,6 @@ pub fn contour(ds: &RasterDataset, options: &ContourOptions) -> Result<Layer> {
     };
     let nodata = if options.ignore_nodata { None } else { options.nodata.or_else(|| ds.band_nodata(options.band)) };
     let nodata = nodata.map(stored);
-    let valid = |v: f64| v.is_finite() && nodata.is_none_or(|nd| v != nd);
 
     let mut out = Layer::new(options.layer_name.clone());
     ds.crs().apply_to_layer(&mut out);
@@ -182,12 +282,22 @@ pub fn contour(ds: &RasterDataset, options: &ContourOptions) -> Result<Layer> {
         out.geom_type = Some(GeometryType::LineString);
         out.schema.add_field(FieldDef::new(&options.field_name, FieldType::Float));
     }
-    // GDAL writes nothing when the band has no valid pixel, whatever the levels.
-    let Some((minimum, maximum)) = value_range(ds, options.band, &values, stored) else { return Ok(out) };
 
     let mut fixed = options.levels.clone();
     fixed.sort_by(f64::total_cmp);
     fixed.dedup();
+    // Fixed lines need no range, and write nothing without a valid pixel as GDAL does: the pass
+    // reading the range is skipped. Every other case writes nothing when no pixel is valid.
+    let placeholder = fixed.first() == Some(&f64::MIN) || fixed.last() == Some(&f64::MAX);
+    let needs_range = options.polygons || options.interval.is_some() || options.exp_base.is_some() || placeholder;
+    let (minimum, maximum) = if needs_range {
+        match value_range(ds, options.band, stored, &mut rows)? {
+            Some(range) => range,
+            None => return Ok(out),
+        }
+    } else {
+        (f64::NAN, f64::NAN)
+    };
     // `-fl MIN` and `-fl MAX` stand for the raster's range.
     if fixed.first() == Some(&f64::MIN) {
         fixed[0] = minimum;
@@ -239,35 +349,20 @@ pub fn contour(ds: &RasterDataset, options: &ContourOptions) -> Result<Layer> {
     if levels.is_empty() {
         return Ok(out);
     }
-    let sample = |row: isize, col: isize| {
-        if row < 0 || col < 0 || row >= r.rows as isize || col >= r.cols as isize {
-            return f64::NAN;
-        }
-        let v = values.get(row as usize * r.cols + col as usize);
-        if valid(v) { v } else { f64::NAN }
-    };
-    let scan = |sink: &mut dyn FnMut([Point; 4])| {
-        for row in 0..=r.rows as isize {
-            for col in -1..r.cols as isize {
-                let (x, y) = (col as f64 + 0.5, row as f64 - 0.5);
-                sink([
-                    Point { x, y, v: sample(row - 1, col) },
-                    Point { x: x + 1.0, y, v: sample(row - 1, col + 1) },
-                    Point { x, y: y + 1.0, v: sample(row, col) },
-                    Point { x: x + 1.0, y: y + 1.0, v: sample(row, col + 1) },
-                ]);
-            }
-        }
-    };
     let gt = ds.geo_transform();
     let coord = |p: Position, z: f64| {
         let (x, y) = super::apply_gt(&gt, p.0, p.1);
         if options.with_z { Coord::xyz(x, y, z) } else { Coord::xy(x, y) }
     };
+    let valid = |v: f64| v.is_finite() && nodata.is_none_or(|nd| v != nd);
     if options.polygons {
-        let mut polygons = Polygonizer::new(levels.clone(), top);
-        scan(&mut |square| process_square(square, 0, false, &levels, &mut polygons));
-        for (lower, upper, parts) in polygons.finish(lowest) {
+        let mut generator = Generator::new(r.cols, &levels, Polygonizer::new(levels.clone(), top));
+        rows(&mut |row| {
+            generator.feed(Some(row), valid);
+            Ok(())
+        })?;
+        generator.feed(None, valid);
+        for (lower, upper, parts) in generator.sink.finish(lowest) {
             let ring = |points: Vec<Position>| {
                 let mut coords: Vec<Coord> = points.into_iter().map(|p| coord(p, upper)).collect();
                 if coords.len() > 1 && coords.first() == coords.last() {
@@ -284,10 +379,10 @@ pub fn contour(ds: &RasterDataset, options: &ContourOptions) -> Result<Layer> {
             });
         }
     } else {
-        let mut lines = vec![Vec::new(); levels.len()];
-        scan(&mut |square| process_square(square, 0, false, &levels, &mut lines));
-        for (level, edges) in levels.into_iter().zip(lines) {
-            for line in join_segments(&edges) {
+        let mut generator = Generator::new(r.cols, &levels, LineMerger::new(levels.len()));
+        let mut write = |lines: &mut Vec<(usize, VecDeque<Position>)>| {
+            for (slot, line) in lines.drain(..) {
+                let level = levels[slot];
                 let coords = line.into_iter().map(|p| coord(p, level)).collect();
                 let id = out.features.len() as i64;
                 out.features.push(Feature {
@@ -296,31 +391,47 @@ pub fn contour(ds: &RasterDataset, options: &ContourOptions) -> Result<Layer> {
                     attributes: vec![FieldValue::Integer(id), FieldValue::Float(level)],
                 });
             }
-        }
+        };
+        rows(&mut |row| {
+            generator.feed(Some(row), valid);
+            write(&mut generator.sink.done);
+            Ok(())
+        })?;
+        generator.feed(None, valid);
+        generator.sink.finish();
+        write(&mut generator.sink.done);
     }
     Ok(out)
 }
 
 /// The band's range as `GDALContourGenerateEx` reads it: `STATISTICS_MINIMUM`/`MAXIMUM` metadata
 /// (`GDALGetRasterMinimum`/`Maximum`), or else the finite values other than the band's declared
-/// nodata (`GDALComputeRasterMinMax`). `None` when no value is valid.
-fn value_range(ds: &RasterDataset, band: usize, values: &super::BandView, stored: impl Fn(f64) -> f64) -> Option<(f64, f64)> {
+/// nodata (`GDALComputeRasterMinMax`), read from `rows`. `None` when no value is valid.
+fn value_range(
+    ds: &RasterDataset,
+    band: usize,
+    stored: impl Fn(f64) -> f64,
+    rows: &mut impl FnMut(&mut dyn FnMut(super::BandView) -> Result<()>) -> Result<()>,
+) -> Result<Option<(f64, f64)>> {
     let items = ds.band_metadata.get(band - 1).map(|m| m.items.as_slice()).unwrap_or_default();
     let statistic =
         |key: &str| items.iter().find(|(k, _)| k == key).and_then(|(_, v)| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
     if let (Some(min), Some(max)) = (statistic("STATISTICS_MINIMUM"), statistic("STATISTICS_MAXIMUM")) {
-        return Some((min, max));
+        return Ok(Some((min, max)));
     }
     let nodata = ds.band_nodata(band).map(stored);
     let (mut minimum, mut maximum) = (f64::INFINITY, f64::NEG_INFINITY);
-    for i in 0..ds.raster.cols * ds.raster.rows {
-        let v = values.get(i);
-        if v.is_finite() && nodata.is_none_or(|nd| v != nd) {
-            minimum = minimum.min(v);
-            maximum = maximum.max(v);
+    rows(&mut |row| {
+        for i in 0..row.len() {
+            let v = row.get(i);
+            if v.is_finite() && nodata.is_none_or(|nd| v != nd) {
+                minimum = minimum.min(v);
+                maximum = maximum.max(v);
+            }
         }
-    }
-    (minimum <= maximum).then_some((minimum, maximum))
+        Ok(())
+    })?;
+    Ok((minimum <= maximum).then_some((minimum, maximum)))
 }
 
 fn too_many_levels() -> Error {
@@ -389,7 +500,6 @@ struct Point {
     v: f64,
 }
 type Position = (f64, f64);
-type Segment = (Position, Position);
 
 fn fudge(value: f64, level: f64) -> f64 {
     if (level - value).abs() < 1e-6 { value + 1e-6 } else { value }
@@ -414,13 +524,87 @@ fn midpoint(a: Point, b: Point) -> Point {
 trait Sink {
     const POLYGONIZE: bool;
     fn segment(&mut self, slot: usize, start: Position, end: Position);
+    /// Called after each row of squares (GDAL's `SegmentMerger::endOfLine`).
+    fn end_of_row(&mut self) {}
 }
 
-impl Sink for Vec<Vec<Segment>> {
+/// GDAL's `ContourGenerator`: squares between consecutive rows, the band's rows fed in order.
+struct Generator<'a, S> {
+    levels: &'a [f64],
+    /// The previous and current rows, invalid values as NaN, with a NaN column on either side.
+    previous: Vec<f64>,
+    current: Vec<f64>,
+    row: usize,
+    sink: S,
+}
+
+impl<'a, S: Sink> Generator<'a, S> {
+    fn new(cols: usize, levels: &'a [f64], sink: S) -> Self {
+        Self { levels, previous: vec![f64::NAN; cols + 2], current: vec![f64::NAN; cols + 2], row: 0, sink }
+    }
+
+    /// Processes the squares between the previous row and `row`, or the row of NaN below the
+    /// raster when `None` (GDAL's `feedLine_`).
+    fn feed(&mut self, row: Option<super::BandView>, valid: impl Fn(f64) -> bool) {
+        let cols = self.current.len() - 2;
+        match row {
+            Some(row) => {
+                for (c, out) in self.current[1..=cols].iter_mut().enumerate() {
+                    let v = row.get(c);
+                    *out = if valid(v) { v } else { f64::NAN };
+                }
+            }
+            None => self.current.fill(f64::NAN),
+        }
+        let y = self.row as f64 - 0.5;
+        for i in 0..=cols {
+            let x = i as f64 - 0.5;
+            let square = [
+                Point { x, y, v: self.previous[i] },
+                Point { x: x + 1.0, y, v: self.previous[i + 1] },
+                Point { x, y: y + 1.0, v: self.current[i] },
+                Point { x: x + 1.0, y: y + 1.0, v: self.current[i + 1] },
+            ];
+            process_square(square, 0, false, self.levels, &mut self.sink);
+        }
+        std::mem::swap(&mut self.previous, &mut self.current);
+        self.row += 1;
+        self.sink.end_of_row();
+    }
+}
+
+/// GDAL's `SegmentMerger` for lines: a line is written once a row of squares has not extended it,
+/// or when joining two lines closes it.
+struct LineMerger {
+    mergers: Vec<Merger>,
+    /// Lines written and not yet taken, with their level slot, in GDAL's order.
+    done: Vec<(usize, VecDeque<Position>)>,
+}
+
+impl LineMerger {
+    fn new(levels: usize) -> Self {
+        Self { mergers: (0..levels).map(|_| Merger::new(false)).collect(), done: Vec::new() }
+    }
+
+    /// Queues the lines left after the last row, by level and in list order, for writing.
+    fn finish(&mut self) {
+        for (slot, merger) in self.mergers.iter_mut().enumerate() {
+            self.done.extend(std::mem::take(&mut merger.lines).into_values().map(|line| (slot, line.points)));
+        }
+    }
+}
+
+impl Sink for LineMerger {
     const POLYGONIZE: bool = false;
     fn segment(&mut self, slot: usize, start: Position, end: Position) {
-        if start != end {
-            self[slot].push((start, end));
+        if let Some(line) = self.mergers[slot].add(start, end) {
+            self.done.push((slot, line));
+        }
+    }
+
+    fn end_of_row(&mut self) {
+        for (slot, merger) in self.mergers.iter_mut().enumerate() {
+            self.done.extend(merger.take_unmerged().into_iter().map(|line| (slot, line)));
         }
     }
 }
@@ -564,59 +748,32 @@ fn key(p: Position) -> (u64, u64) {
     (if p.0 == 0.0 { 0 } else { p.0.to_bits() }, if p.1 == 0.0 { 0 } else { p.1.to_bits() })
 }
 
-fn join_segments(edges: &[Segment]) -> Vec<Vec<Position>> {
-    let mut adjacency: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
-    for (i, &(a, b)) in edges.iter().enumerate() {
-        adjacency.entry(key(a)).or_default().push(i);
-        adjacency.entry(key(b)).or_default().push(i);
-    }
-    let mut used = vec![false; edges.len()];
-    let mut out = Vec::new();
-    // Open contours first, then closed rings. Iterate edges rather than the hash map so that
-    // output order is deterministic across platforms and process hash seeds.
-    for open in [true, false] {
-        for &(a, b) in edges {
-            for start in [a, b] {
-                if open != (adjacency[&key(start)].len() == 1) {
-                    continue;
-                }
-                let Some(&first) = adjacency[&key(start)].iter().find(|&&i| !used[i]) else { continue };
-                let reverse = start == edges[first].1;
-                let mut line = vec![start];
-                let mut current = start;
-                while let Some(&i) = adjacency[&key(current)].iter().find(|&&i| !used[i]) {
-                    used[i] = true;
-                    current = if current == edges[i].0 { edges[i].1 } else { edges[i].0 };
-                    line.push(current);
-                    if current == start {
-                        break;
-                    }
-                }
-                if reverse {
-                    line.reverse();
-                }
-                out.push(line);
-            }
-        }
-    }
-    out
-}
-
-/// GDAL's `SegmentMerger` for one polygon level slot. Lines are kept in creation order, which is
-/// GDAL's list order (a merge keeps the earlier list position), and found through their end
-/// points instead of GDAL's linear scan; the first matching line in list order and GDAL's order
-/// of end-point tests are preserved, so rings start and run as GDAL's do.
-#[derive(Default)]
+/// GDAL's `SegmentMerger` for one level slot. Lines are kept in creation order, which is GDAL's
+/// list order (a merge keeps the earlier list position), and found through their end points
+/// instead of GDAL's linear scan; the first matching line in list order and GDAL's order of
+/// end-point tests are preserved, so lines and rings start and run as GDAL's do.
 struct Merger {
-    lines: HashMap<usize, VecDeque<Position>>,
+    /// Whether rings close as soon as a segment joins a line's two ends (GDAL's `polygonize`).
+    polygonize: bool,
+    lines: BTreeMap<usize, Line>,
     next: usize,
     fronts: HashMap<(u64, u64), Vec<usize>>,
     backs: HashMap<(u64, u64), Vec<usize>>,
 }
 
+/// GDAL's `LineStringEx`: a line and whether the current row extended it.
+struct Line {
+    points: VecDeque<Position>,
+    merged: bool,
+}
+
 impl Merger {
+    fn new(polygonize: bool) -> Self {
+        Self { polygonize, lines: BTreeMap::new(), next: 0, fronts: HashMap::new(), backs: HashMap::new() }
+    }
+
     fn ends(&self, id: usize) -> (Position, Position) {
-        let line = &self.lines[&id];
+        let line = &self.lines[&id].points;
         (line[0], line[line.len() - 1])
     }
 
@@ -651,7 +808,7 @@ impl Merger {
             .min()
     }
 
-    /// Adds a segment; returns the ring it closes.
+    /// Adds a segment; returns the line it closes into a ring, to be written.
     fn add(&mut self, start: Position, end: Position) -> Option<VecDeque<Position>> {
         if start == end {
             return None;
@@ -659,23 +816,25 @@ impl Merger {
         let Some(it) = self.first(None, [(false, end), (true, end), (false, start), (true, start)]) else {
             let id = self.next;
             self.next += 1;
-            self.lines.insert(id, VecDeque::from([start, end]));
+            self.lines.insert(id, Line { points: VecDeque::from([start, end]), merged: true });
             self.index(id);
             return None;
         };
         self.unindex(it);
         let line = self.lines.get_mut(&it)?;
-        if line.back() == Some(&end) {
-            line.push_back(start);
-        } else if line.front() == Some(&end) {
-            line.push_front(start);
-        } else if line.back() == Some(&start) {
-            line.push_back(end);
+        line.merged = true;
+        let points = &mut line.points;
+        if points.back() == Some(&end) {
+            points.push_back(start);
+        } else if points.front() == Some(&end) {
+            points.push_front(start);
+        } else if points.back() == Some(&start) {
+            points.push_back(end);
         } else {
-            line.push_front(end);
+            points.push_front(end);
         }
-        if line.front() == line.back() {
-            return self.lines.remove(&it);
+        if self.polygonize && points.front() == points.back() {
+            return self.lines.remove(&it).map(|line| line.points);
         }
         let (front, back) = self.ends(it);
         // A segment joins at most two lines; GDAL only looks at lines after the first match.
@@ -684,7 +843,7 @@ impl Merger {
             return None;
         };
         self.unindex(other);
-        let (mut line, mut next) = (self.lines.remove(&it)?, self.lines.remove(&other)?);
+        let (mut line, mut next) = (self.lines.remove(&it)?.points, self.lines.remove(&other)?.points);
         let (id, merged) = if line.back() == next.front() {
             line.pop_back();
             line.append(&mut next);
@@ -707,9 +866,30 @@ impl Merger {
         if merged.front() == merged.back() {
             return Some(merged);
         }
-        self.lines.insert(id, merged);
+        self.lines.insert(id, Line { points: merged, merged: true });
         self.index(id);
         None
+    }
+
+    /// Removes and returns, in list order, the lines the last row did not extend, and marks the
+    /// others as not extended (GDAL's `endOfLine` and `beginningOfLine` for lines).
+    fn take_unmerged(&mut self) -> Vec<VecDeque<Position>> {
+        let stale: Vec<usize> = self
+            .lines
+            .iter_mut()
+            .filter_map(|(&id, line)| {
+                let stale = !line.merged;
+                line.merged = false;
+                stale.then_some(id)
+            })
+            .collect();
+        stale
+            .into_iter()
+            .filter_map(|id| {
+                self.unindex(id);
+                self.lines.remove(&id).map(|line| line.points)
+            })
+            .collect()
     }
 }
 
@@ -844,7 +1024,7 @@ struct Polygonizer {
 
 impl Polygonizer {
     fn new(levels: Vec<f64>, top: f64) -> Self {
-        let mergers = (0..=levels.len()).map(|_| Merger::default()).collect();
+        let mergers = (0..=levels.len()).map(|_| Merger::new(true)).collect();
         Self { levels, top, mergers, rings: BTreeMap::new() }
     }
 
@@ -875,10 +1055,8 @@ impl Polygonizer {
             if self.skipped(slot) {
                 continue;
             }
-            let mut open: Vec<_> = std::mem::take(&mut self.mergers[slot].lines).into_iter().collect();
-            open.sort_by_key(|(id, _)| *id);
-            for (_, line) in open {
-                self.add_line(slot, line);
+            for line in std::mem::take(&mut self.mergers[slot].lines).into_values() {
+                self.add_line(slot, line.points);
             }
         }
         let mut current = lowest;
@@ -900,6 +1078,134 @@ impl Sink for Polygonizer {
     fn segment(&mut self, slot: usize, start: Position, end: Position) {
         if let Some(ring) = self.mergers[slot].add(start, end) {
             self.add_line(slot, ring);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A DEM with a peak, a pit, saddles, exact-level ties and nodata pixels.
+    fn dem() -> RasterDataset {
+        let (cols, rows) = (37usize, 29usize);
+        let values: Vec<f64> = (0..rows * cols)
+            .map(|i| {
+                let (x, y) = ((i % cols) as f64, (i / cols) as f64);
+                if (i * 7) % 23 == 0 { -9999. } else { ((x / 4.).sin() + (y / 3.).cos()) * 10. + (x * y % 5.).round() }
+            })
+            .collect();
+        let cfg = crate::RasterConfig { cols, rows, bands: 1, data_type: crate::DataType::F32, nodata: -9999., ..Default::default() };
+        let mut r = RasterDataset::new(crate::Raster::from_data(cfg, values).unwrap(), true);
+        r.set_geo_transform([500., 2., 0.25, 900., 0.1, -2.]);
+        r
+    }
+
+    #[test]
+    fn strips_of_any_height_give_the_in_memory_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dem.tif");
+        let path = path.to_str().unwrap();
+        let ds = dem();
+        crate::write_raster_dataset(&ds, path, &Default::default()).unwrap();
+        let mut src = crate::open_raster_lazy(path).unwrap();
+        assert!(src.shared_dataset().is_none());
+        let header = src.header();
+        for options in [
+            ContourOptions { interval: Some(2.5), with_z: true, ..Default::default() },
+            ContourOptions { levels: vec![-3., 0., 0.5, 7.], ..Default::default() },
+            ContourOptions { interval: Some(4.), offset: 1., polygons: true, ..Default::default() },
+            ContourOptions { levels: vec![f64::MIN, 0., 6., f64::MAX], polygons: true, with_z: true, ..Default::default() },
+            ContourOptions { exp_base: Some(2.), ignore_nodata: true, polygons: true, ..Default::default() },
+        ] {
+            let expected = contour(&ds, &options).unwrap();
+            assert!(!expected.features.is_empty());
+            for strip in [1, 2, 5, 29, 100] {
+                let out = contour_in_strips(&mut src, &header, &options, strip).unwrap();
+                // Features hold no `PartialEq`: their debug text compares every value, bit for bit.
+                assert_eq!(format!("{:?}", out.features), format!("{:?}", expected.features), "{options:?} in strips of {strip} rows");
+                assert_eq!(format!("{:?}", out.schema.fields()), format!("{:?}", expected.schema.fields()));
+                assert_eq!(out.geom_type, expected.geom_type);
+            }
+            assert_eq!(format!("{:?}", contour_lazy(&mut src, &options).unwrap().features), format!("{:?}", expected.features));
+        }
+    }
+
+    #[test]
+    fn strips_follow_rows_of_blocks_up_to_64_mib() {
+        // A row of 256-row Float32 blocks 1000 wide holds 1 MB: strips hold whole rows of blocks,
+        // as many as fit in about 8 MiB.
+        assert_eq!(contour_strip_rows(1000, 4, Some(256)), 2048);
+        // A row of blocks larger than about 8 MiB but at most 64 MiB is one strip.
+        assert_eq!(contour_strip_rows(16_384, 4, Some(1024)), 1024);
+        assert_eq!(contour_strip_rows(16_384, 4, Some(1025)), (8 << 20) / (16_384 * 4));
+        // 4096-row Float64 tiles of a raster 100,000 wide (3.2 GB a row of blocks) are not followed.
+        assert_eq!(contour_strip_rows(100_000, 8, Some(4096)), (8 << 20) / 800_000);
+        // Untiled, and a zero value size, give strips of about 8 MiB of at least one row.
+        assert_eq!(contour_strip_rows(1000, 1, None), (8 << 20) / 1000);
+        assert_eq!(contour_strip_rows(usize::MAX, 0, Some(16)), 1);
+    }
+
+    #[test]
+    fn a_source_not_read_by_window_gives_its_whole_reads_contours() {
+        // A VRT of a resampled source: its windows do not give its whole read's values.
+        let dir = tempfile::tempdir().unwrap();
+        let tif = dir.path().join("dem.tif");
+        let tif = tif.to_str().unwrap();
+        crate::write_raster_dataset(&dem(), tif, &Default::default()).unwrap();
+        let vrt = dir.path().join("lanczos.vrt");
+        std::fs::write(
+            &vrt,
+            format!(
+                "<VRTDataset rasterXSize=\"20\" rasterYSize=\"15\"><VRTRasterBand dataType=\"Float32\" band=\"1\">\
+                 <NoDataValue>-9999</NoDataValue><ComplexSource resampling=\"lanczos\"><SourceFilename relativeToVRT=\"0\">{tif}</SourceFilename>\
+                 <SourceBand>1</SourceBand><SrcRect xOff=\"0\" yOff=\"0\" xSize=\"37\" ySize=\"29\"/>\
+                 <DstRect xOff=\"0\" yOff=\"0\" xSize=\"20\" ySize=\"15\"/></ComplexSource></VRTRasterBand></VRTDataset>"
+            ),
+        )
+        .unwrap();
+        let mut src = crate::open_raster_lazy(vrt.to_str().unwrap()).unwrap();
+        assert!(!src.reads_by_window());
+        let whole = src.read().unwrap();
+        for options in [
+            ContourOptions { interval: Some(2.5), ..Default::default() },
+            ContourOptions { interval: Some(4.), polygons: true, ..Default::default() },
+        ] {
+            let expected = contour(&whole, &options).unwrap();
+            assert!(!expected.features.is_empty());
+            assert_eq!(format!("{:?}", contour_lazy(&mut src, &options).unwrap().features), format!("{:?}", expected.features));
+        }
+    }
+
+    #[test]
+    fn strips_of_a_later_band_give_its_in_memory_output() {
+        // Band 2 is the DEM and band 1 a ramp: a strip read must hold only the selected band.
+        let dem = dem();
+        let (cols, rows) = (dem.raster.cols, dem.raster.rows);
+        let mut values: Vec<f64> = (0..cols * rows).map(|i| (i % cols) as f64 * 3.).collect();
+        values.extend((0..cols * rows).map(|i| dem.raster.data.get_f64(i)));
+        let cfg = crate::RasterConfig { cols, rows, bands: 2, data_type: crate::DataType::F32, nodata: -9999., ..Default::default() };
+        let mut ds = RasterDataset::new(crate::Raster::from_data(cfg, values).unwrap(), true);
+        ds.set_geo_transform(dem.geo_transform());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bands.tif");
+        let path = path.to_str().unwrap();
+        crate::write_raster_dataset(&ds, path, &Default::default()).unwrap();
+        let mut src = crate::open_raster_lazy(path).unwrap();
+        let header = src.header();
+        for options in [
+            ContourOptions { band: 2, interval: Some(2.5), ..Default::default() },
+            ContourOptions { band: 2, interval: Some(4.), polygons: true, ..Default::default() },
+        ] {
+            let expected = contour(&ds, &options).unwrap();
+            assert_eq!(
+                format!("{:?}", expected.features),
+                format!("{:?}", contour(&dem, &ContourOptions { band: 1, ..options.clone() }).unwrap().features)
+            );
+            for strip in [1, 3, 29] {
+                let out = contour_in_strips(&mut src, &header, &options, strip).unwrap();
+                assert_eq!(format!("{:?}", out.features), format!("{:?}", expected.features), "{options:?} in strips of {strip} rows");
+            }
         }
     }
 }

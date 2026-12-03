@@ -218,6 +218,50 @@ fn contour_polygons_match_gdal_bands_on_a_bowl_with_nodata() {
 type Ring<'a> = &'a [(f64, f64)];
 
 #[test]
+fn contour_lines_come_in_gdal_order_direction_and_vertex_order() {
+    // GDAL 3.13.3 `gdal_contour -i 4 -off 1` (GDALContourGenerateEx) on the bowl: each line is
+    // written once a row has not extended it, or when joining two lines closes it. Rows are
+    // (ID, level, vertices, first vertex, last vertex).
+    type Line = (i64, f64, usize, (f64, f64), (f64, f64));
+    #[rustfmt::skip]
+    let expected: &[Line] = &[
+        (0, 17.0, 4, (101.92307692307692, 300.24038461538464), (100.58333333333333, 297.6666666666667)),
+        (1, 21.0, 4, (132.52777777777777, 301.8888888888889), (130.33333333333334, 303.7916666666667)),
+        (2, 5.0, 13, (126.70689655172413, 297.1508620689655), (110.75000014285706, 298.24999942857175)),
+        (3, 13.0, 8, (104.63636363636364, 300.57954545454544), (101.91666666666667, 292.3333333333333)),
+        (4, 17.0, 8, (133.7500006666649, 296.99999733334045), (128.07692307692307, 303.50961538461536)),
+        (5, -3.0, 5, (115.31666666666666, 292.35833333333335), (115.31666666666666, 292.35833333333335)),
+        (6, 1.0, 5, (125.35, 293.475), (125.35, 293.475)),
+        (7, 5.0, 13, (108.75000023076902, 297.9999990769239), (108.61111111111111, 290.30555555555554)),
+        (8, 1.0, 8, (110.42857142857143, 288.92857142857144), (110.94736842105263, 289.2105263157895)),
+        (9, 9.0, 18, (108.42857142857143, 301.05357142857144), (108.74999966666711, 281.50000133333157)),
+        (10, 1.0, 13, (117.66666666666666, 298.0833333333333), (117.80851063829788, 281.6010638297872)),
+        (11, 1.0, 20, (118.33333333333333, 281.6666666666667), (118.6, 298.2)),
+        (12, 5.0, 15, (108.88888888888889, 289.19444444444446), (117.06756756756756, 281.22972972972974)),
+        (13, 5.0, 20, (119.16666666666667, 281.0833333333333), (127.72, 295.215)),
+        (14, 9.0, 25, (126.78571428571428, 280.6607142857143), (121.57142857142857, 302.69642857142856)),
+        (15, 9.0, 6, (110.95930232558139, 280.91279069767444), (113.72727272727273, 276.96590909090907)),
+        (16, 9.0, 6, (116.27272727272728, 277.28409090909093), (118.14285714285714, 277.51785714285717)),
+        (17, 13.0, 11, (103.58333333333333, 285.6666666666667), (111.15384615384616, 276.6442307692308)),
+        (18, 13.0, 19, (130.6, 279.075), (125.36363636363636, 303.17045454545456)),
+        (19, 17.0, 6, (104.91666666666667, 280.3333333333333), (109.00000053333305, 276.37500006666664)),
+        (20, 17.0, 9, (134.77777777777777, 279.59722222222223), (135.7499993333351, 289.00000266665955)),
+        (21, 21.0, 5, (135.96774193548387, 279.7459677419355), (136.97222222222223, 284.1111111111111)),
+        (22, 21.0, 4, (105.70454545454545, 277.1818181818182), (107.11764705882354, 276.1397058823529)),
+        (23, 25.0, 4, (136.99999974193554, 279.8749999677419), (137.74999981818195, 281.0000007272722)),
+    ];
+    let out = contour(&bowl(), &ContourOptions { interval: Some(4.), offset: 1., ..Default::default() }).unwrap();
+    assert_eq!(out.features.len(), expected.len());
+    let close = |a: &Coord, b: (f64, f64)| (a.x - b.0).abs() < 1e-9 && (a.y - b.1).abs() < 1e-9;
+    for (f, &(id, level, count, first, last)) in out.features.iter().zip(expected) {
+        assert_eq!((f.attributes[0].as_i64(), f.attributes[1].as_f64()), (Some(id), Some(level)));
+        let G::LineString(coords) = f.geometry.as_ref().unwrap() else { panic!("not a line") };
+        assert_eq!(coords.len(), count, "line {id}");
+        assert!(close(&coords[0], first) && close(&coords[count - 1], last), "line {id}: {:?} {:?}", coords[0], coords[count - 1]);
+    }
+}
+
+#[test]
 fn contour_polygons_keep_gdal_ring_order_orientation_and_nodata_borders() {
     let r = raster(3, 3, 1, &[0., 4., 8., -9999., 5., 9., 0., 3., -9999.], Some(-9999.));
     let o = ContourOptions {
@@ -315,7 +359,9 @@ fn contour_range_excludes_declared_nodata_and_prefers_stored_statistics() {
     let mut no_nodata = r.clone();
     no_nodata.has_nodata = false;
     no_nodata.band_nodata.clear();
-    assert_eq!(levels(&no_nodata, ContourOptions::default()), [-9000., -6000., -3000., 0.]);
+    // GDAL 3.13.3 writes the four lines around the left nodata pixel, then those around the
+    // lower right one.
+    assert_eq!(levels(&no_nodata, ContourOptions::default()), [-9000., -6000., -3000., 0., -9000., -6000., -3000., 0.]);
     // STATISTICS_MINIMUM/MAXIMUM metadata, when both are present, is the range (GDAL's
     // GDALGetRasterMinimum/Maximum): it bounds the lowest band and adds the band above 10.
     let mut peak = raster(3, 3, 1, &[0., 0., 0., 0., 10., 0., 0., 0., 0.], None);
