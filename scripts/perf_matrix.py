@@ -6308,7 +6308,11 @@ def _rust_worker(spec: dict) -> dict:
                 p.stdin.flush()
                 r = json.loads(p.stdout.readline() or "null")
                 while head := p.stdout.read(8):
-                    buf = p.stdout.read(int.from_bytes(head, "little"))
+                    n = int.from_bytes(head, "little")
+                    buf = p.stdout.read(n)
+                    if len(head) < 8 or len(buf) < n:  # cut short: reported with the program's exit status below
+                        r = None
+                        break
                     if buf.startswith(b"\x93NUMPY"):
                         out.append(np.load(io.BytesIO(buf)))
                     else:

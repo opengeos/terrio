@@ -3594,6 +3594,10 @@ if spec["src"].endswith("fail.tif"):
 print("ready", flush=True)
 sys.stdin.readline()
 print(json.dumps({"init_s": 0.5, "open_s": 0.25, "read_s": 2.0, "io": [[100, 7], [140, 7], [1140, 9]], "rss_mb": 12.0}), flush=True)
+if spec["src"].endswith("short.tif"):  # dies in the middle of a value frame
+    sys.stdout.buffer.write((1000).to_bytes(8, "little") + bytes(10))
+    sys.stdout.flush()
+    sys.exit("perf_matrix_reader: killed mid-frame")
 for i, item in enumerate(spec["items"]):
     x, y, w, h = item["window"]
     buf = io.BytesIO()
@@ -3620,6 +3624,8 @@ def test_the_rust_worker_times_the_programs_reads_and_checks_its_values_here(tmp
     assert (remote["open_bytes"], remote["read_bytes"]) == (0, 0)  # the runner counts what the server sent
     with pytest.raises(RuntimeError, match="exit 1: perf_matrix_reader: no such file"):
         perf_matrix.worker({"format": "geotiff", "tool": "rust", "src": "/d/fail.tif", "access": "window", "meta": meta})
+    with pytest.raises(RuntimeError, match="exit 1: perf_matrix_reader: killed mid-frame"):
+        perf_matrix.worker({"format": "geotiff", "tool": "rust", "src": "/d/short.tif", "access": "window", "meta": meta})
 
 
 @pytest.mark.parametrize("args", [["--format", "grib"], ["--format", "geotiff", "--memory-max", "512"]])
