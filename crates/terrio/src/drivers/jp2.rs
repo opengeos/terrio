@@ -715,6 +715,13 @@ fn box_xml_text(s: &str) -> String {
     common::xml_escape(&kept)
 }
 
+/// A key as [`box_xml_text`] gives it, its tabs, line feeds and carriage returns as character
+/// references, which an XML reader keeps in an attribute value where it reads the raw characters
+/// as spaces. GDAL 3.12.1 writes them raw and reads either form back as they were (measured).
+fn box_xml_key(s: &str) -> String {
+    box_xml_text(s).replace('\t', "&#9;").replace('\n', "&#10;").replace('\r', "&#13;")
+}
+
 /// The GDAL metadata box GDAL's JPEG 2000 drivers write with `WRITE_METADATA=YES` (GDAL 3.13.3
 /// `GDALJP2Metadata::CreateGDALMultiDomainMetadataXMLBox`): the dataset's default-domain items but
 /// those [`left_out_of_box`]. `None` when no item is left, or when the box would hold more than
@@ -728,7 +735,7 @@ fn gdal_metadata_box_payload(items: &[(String, String)]) -> Option<Vec<u8>> {
     }
     let mut xml = String::from("<GDALMultiDomainMetadata>\n  <Metadata>\n");
     for (key, value) in items {
-        xml.push_str(&format!("    <MDI key=\"{}\">{}</MDI>\n", box_xml_text(key), box_xml_text(value)));
+        xml.push_str(&format!("    <MDI key=\"{}\">{}</MDI>\n", box_xml_key(key), box_xml_text(value)));
     }
     xml.push_str("  </Metadata>\n</GDALMultiDomainMetadata>\n");
     // GDAL writes the text with its NUL.
@@ -1836,6 +1843,12 @@ mod tests {
             vec![(String::new(), vec![("K".to_string(), "a<b & \"c\"\t".to_string())])]
         );
         assert!(gdal_metadata_box_payload(&items[..2]).is_none());
+        // Whitespace in a key survives, as in a value.
+        let spaced = [("A\tB\nC\rD".to_string(), "v\tw".to_string())];
+        assert_eq!(
+            gdal_metadata_box(&jp2_box(b"xml ", &gdal_metadata_box_payload(&spaced).unwrap())),
+            vec![(String::new(), spaced.to_vec())]
+        );
         // A box terrio could not read back is not written.
         let many: Vec<(String, String)> = (0..MAX_GDAL_METADATA_ELEMENTS).map(|i| (format!("K{i}"), String::new())).collect();
         assert!(gdal_metadata_box_payload(&many).is_none());

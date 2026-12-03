@@ -396,7 +396,10 @@ pub(crate) trait WindowSource: Send + Sync {
     }
     /// Whether [`LazyRaster::read`] gives the dataset's metadata items, as the driver's eager
     /// read does, rather than a window's. A GeoTIFF written strip by strip from the source keeps
-    /// them too (`gdal_translate` copies them); otherwise it keeps `AREA_OR_POINT` alone.
+    /// them too (`gdal_translate` copies them); otherwise it keeps `AREA_OR_POINT` alone. Named
+    /// metadata domains are not governed by this: [`LazyRaster::read`] copies those by driver
+    /// (VRT, JPEG 2000), whose eager reads are known to carry them, since many sources keep the
+    /// items without their eager reads giving the header's domains.
     fn whole_read_keeps_metadata(&self) -> bool {
         false
     }
@@ -1977,7 +1980,9 @@ impl LazyRaster {
         // The metadata domains a VRT declares describe the whole image too, as GDAL reports them,
         // as do the named dataset domains of a JPEG 2000 file, from its GDAL metadata box and its
         // `.aux.xml` sidecar, as its eager read gives them (but `IMAGE_STRUCTURE`, which describes
-        // how the image read is stored).
+        // how the image read is stored). Domains go by driver rather than by
+        // `whole_read_keeps_metadata`, which most sources set without their eager reads giving the
+        // header's domains.
         if let Inner::Source(header, source) = &self.inner {
             if source.whole_read_keeps_metadata() {
                 ds.raster.metadata = header.raster.metadata.clone();

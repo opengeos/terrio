@@ -410,12 +410,15 @@ the GeoJP2 box or the GMLJP2 box (Sentinel-2's), a 1-bit alpha channel is promot
 GDAL does. Files default to lossless output with a GeoJP2 box, and nodata in a `.aux.xml`
 sidecar. The dataset metadata GDAL keeps in a JP2's GDAL metadata box (an `xml ` box written
 with `WRITE_METADATA=YES`, before or after the codestream) is read, its default-domain items
-and its named domains, under any `.aux.xml` sidecar's. `WRITE_METADATA=YES` writes the dataset's default-domain items in that box
-rather than in the sidecar, as GDAL does: without `AREA_OR_POINT`, which the GeoJP2 box
-describes, and without `TIFFTAG_RESOLUTIONUNIT`, `TIFFTAG_YRESOLUTION` and `Corder`, which stay
-in the sidecar (GDAL writes the resolution in a resolution box, which terrio does not write).
-Control characters other than tab, line feed and carriage return are dropped from the box, as
-GDAL drops them. `QUALITY` is a percentage of uncompressed size, as in
+and its named domains, under any `.aux.xml` sidecar's. A `WRITE_METADATA` value other than
+`NO`, `FALSE`, `OFF` or `0` (empty included, as GDAL 3.12.1 reads it) writes the dataset's
+default-domain items in that box rather than in the sidecar, as GDAL does: without
+`AREA_OR_POINT`, which the GeoJP2 box describes, and without `TIFFTAG_RESOLUTIONUNIT`,
+`TIFFTAG_YRESOLUTION` and `Corder`, which stay in the sidecar (GDAL writes the resolution in a
+resolution box, which terrio does not write). Control characters other than tab, line feed and
+carriage return are dropped from the box, as GDAL drops them; in keys, those three are written
+as character references. A raw tab, line feed or carriage return in a key of a box GDAL wrote
+reads as a space, as XML attribute values do, where GDAL keeps it. `QUALITY` is a percentage of uncompressed size, as in
 [GDAL's JP2OpenJPEG driver](https://gdal.org/en/stable/drivers/raster/jp2openjpeg.html#creation-options),
 not a PSNR target: 25 requests roughly one quarter of the uncompressed size. Supply one
 percentage or up to 100 strictly increasing comma-separated percentages for progressive
