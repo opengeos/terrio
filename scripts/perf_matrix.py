@@ -6207,7 +6207,7 @@ def js_items(fmt: str, access: str, meta: dict) -> list[dict]:
     if n := {"window": 1, "windows16": 16, "threads4": 16}.get(access):
         return [{"window": list(w)} for w in windows(meta["size"], n)]
     if access == "overview":  # the overview GDAL reads a decimation by 8 from, whole
-        return [{"overview": [meta["xsize"] // 8, meta["ysize"] // 8]}]
+        return [{"overview": [-(-meta["xsize"] // 8), -(-meta["ysize"] // 8)]}]  # GDAL's ceil(size / 8)
     return [{"band": 6}] if access == "band" else [{}]
 
 

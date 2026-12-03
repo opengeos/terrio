@@ -66,7 +66,8 @@ const url = (src) => (local ? pathToFileURL(src).href : src);
 const loadTerrio = (name) => createRequire(import.meta.url)(join(job.pkg, name, "terrio.js"));
 const terrioOptions = local ? { fetch: fileFetch } : {};
 /** A typed array's numpy type name. */
-const dtype = (a) => (a instanceof Uint8ClampedArray ? "uint8" : a.constructor.name.replace("Array", "").replace("BigUint", "uint").replace("BigInt", "int").replace("Uint", "uint").replace("Int", "int").replace("Float", "float"));
+const NUMPY_DTYPE = { Uint8Array: "uint8", Int8Array: "int8", Uint16Array: "uint16", Int16Array: "int16", Uint32Array: "uint32", Int32Array: "int32", Float32Array: "float32", Float64Array: "float64", BigUint64Array: "uint64", BigInt64Array: "int64" };
+const dtype = (a) => (a instanceof Uint8ClampedArray ? "uint8" : NUMPY_DTYPE[a.constructor.name] ?? unsupported(`no numpy dtype for ${a.constructor.name}`));
 /** Bands of one shape, as one raster. */
 const raster = (bands, h, w) => ({ dtype: dtype(bands[0]), shape: [bands.length, h, w], parts: bands });
 const unsupported = (what) => {

@@ -3981,6 +3981,8 @@ def test_javascript_readers_read_the_parts_the_python_readers_read():
     meta = {"size": 4096, "xsize": 4096, "ysize": 4096}
     assert items("geotiff", "threads4", meta) == [{"window": list(w)} for w in windows(4096, 16)]
     assert items("geotiff", "overview", meta) == [{"overview": [512, 512]}]
+    # GDAL sizes an 8x overview ceil(size / 8): a side not a multiple of 8 rounds up.
+    assert items("geotiff", "overview", {"size": 4093, "xsize": 4093, "ysize": 4100}) == [{"overview": [512, 513]}]
     assert items("zarr", "full", {"size": 2048}) == [{}]
     assert items("zarr", "band", {"size": 2048}) == [{"band": 6}]
     gp = perf_matrix.GeoParquet
@@ -4070,7 +4072,7 @@ def test_the_worker_runs_a_javascript_reader_in_node(monkeypatch):
     Args:
         monkeypatch: The Node.js sample.
     """
-    monkeypatch.setattr(perf_matrix, "js_worker", lambda spec: {"node": spec["tool"]}, raising=False)
+    monkeypatch.setattr(perf_matrix, "js_worker", lambda spec: {"node": spec["tool"]})
     for tool in ("terrio_js", "geotiff_js", "zarrita", "hyparquet"):
         assert perf_matrix.worker({"format": "geotiff", "tool": tool, "src": "/x.tif", "access": "window", "meta": {}}) == {"node": tool}
 
