@@ -444,7 +444,10 @@ fn jpeg_encode_components(data: &[u8], c: &ChunkInfo, quality: u8) -> Result<Vec
                     // One component, DC and AC tables 0, the whole spectrum.
                     out.extend_from_slice(&[0xff, 0xda, 0, 8, 1, band as u8, 0, 0, 63, 0]);
                     // The entropy-coded data, up to the end of image.
-                    let data = gray.get(pos + 2 + len..gray.len().saturating_sub(2)).unwrap_or_default();
+                    let data = gray
+                        .strip_suffix(&[0xff, 0xd9])
+                        .and_then(|stream| stream.get(pos + 2 + len..))
+                        .ok_or_else(|| Error::InvalidData("JPEG: a gray stream without its scan data or end of image".into()))?;
                     out.extend_from_slice(data);
                     break;
                 }
@@ -6547,6 +6550,20 @@ following conditions:
         let raster = Raster::from_data_native(cfg, RasterData::U8(vec![3; 5])).unwrap();
         let error = encode(&raster, &TiffOptions { compression: Compression::Jxl, ..Default::default() }).unwrap_err().to_string();
         assert!(error.ends_with("JPEG XL: The width is less than 2"), "{error:?}");
+    }
+
+    /// The encoder itself refuses more extra channels than the header's 12-bit count holds,
+    /// whoever calls it.
+    #[cfg(feature = "jxl")]
+    #[test]
+    fn jpeg_xl_encoder_refuses_more_than_4096_extra_channels() {
+        use super::super::jxl_encoder::{ExtraChannel, JxlSimpleEncoder};
+        use zune_core::{bit_depth::BitDepth, colorspace::ColorSpace, options::EncoderOptions};
+        let data = vec![0u8; 2 * 2 * 4098];
+        let options = EncoderOptions::new(2, 2, ColorSpace::Luma, BitDepth::Eight).set_num_threads(1);
+        let error =
+            JxlSimpleEncoder::new(&data, options).with_channels(1, vec![ExtraChannel::Optional; 4097]).encode(&mut Vec::new()).unwrap_err();
+        assert!(format!("{error:?}").contains("4096"), "{error:?}");
     }
 
     #[test]

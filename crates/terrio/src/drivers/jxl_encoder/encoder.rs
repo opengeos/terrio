@@ -935,6 +935,10 @@ impl<'a> JxlSimpleEncoder<'a> {
     /// Err(e): The error incase one is encountered
     ///
     pub fn encode<T: ZByteWriterTrait>(&self, sink: T) -> Result<usize, JxlEncodeErrors> {
+        // The header counts extra channels as `1 + u(12)`: more would wrap the count.
+        if self.channels.extra.len() > 4096 {
+            return Err(JxlEncodeErrors::Generic("JPEG XL holds at most 4096 extra channels"));
+        }
         if self.options.width() <= 1 {
             return Err(JxlEncodeErrors::ZeroDimension("width"));
         }

@@ -2249,11 +2249,13 @@ fn gdal_parity_for_external_overviews_across_formats() {
     let tool = |name: &str| {
         if gdal_bin.is_empty() { name.to_string() } else { std::path::Path::new(&gdal_bin).join(name).to_string_lossy().into_owned() }
     };
-    let run = |exe: &str, args: &[&str]| {
-        let out = Command::new(tool(exe)).args(args).output().unwrap_or_else(|e| panic!("{exe}: {e}"));
+    // Runs a program as named; GDAL's programs are named through `tool`.
+    let run_program = |exe: &str, args: &[&str]| {
+        let out = Command::new(exe).args(args).output().unwrap_or_else(|e| panic!("{exe}: {e}"));
         assert!(out.status.success(), "{exe} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         out.stdout
     };
+    let run = |exe: &str, args: &[&str]| run_program(&tool(exe), args);
 
     let dir = tempfile::tempdir().unwrap();
     let (w, h) = (257usize, 193usize);
@@ -2367,7 +2369,7 @@ for tag in ["gd", "tr"]:
     // `TERRIO_PYTHON` names the interpreter with GDAL's bindings; else `python3` (in
     // `TERRIO_GDAL_BIN` when it is set, as conda environments provide it).
     let python = std::env::var("TERRIO_PYTHON").unwrap_or_else(|_| "python3".into());
-    run(&python, &["-c", &py_script]);
+    run_program(&python, &["-c", &py_script]);
 
     let formats = [
         ("vrt", "mosaic", "vrt", 2, DataType::F32, false, false),
@@ -2494,7 +2496,9 @@ fn gdal_parity_for_interleaved_jpeg_and_jpeg_xl_overviews_of_jpeg_2000() {
         if gdal_bin.is_empty() { name.to_string() } else { std::path::Path::new(&gdal_bin).join(name).to_string_lossy().into_owned() }
     };
     let run = |exe: &str, args: &[&str]| Command::new(tool(exe)).args(args).output().unwrap_or_else(|e| panic!("{exe}: {e}"));
+    // The interpreter is not one of GDAL's programs: it is run as named, not from TERRIO_GDAL_BIN.
     let python = std::env::var("TERRIO_PYTHON").unwrap_or_else(|_| "python3".into());
+    let run_python = |args: &[&str]| Command::new(&python).args(args).output().unwrap_or_else(|e| panic!("{python}: {e}"));
     let dir = tempfile::tempdir().unwrap();
     let (w, h) = (300usize, 213usize);
     let script = format!(
@@ -2515,12 +2519,12 @@ for n in (2, 4, 5):
 "#,
         td = dir.path().to_str().unwrap()
     );
-    let out = run(&python, &["-c", &script]);
+    let out = run_python(&["-c", &script]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     // Each `.ovr` level as GDAL reads it, band after band.
     let gdal_levels = |ovr: &str| -> Vec<Vec<u8>> {
         let script = "import struct, sys\nfrom osgeo import gdal\ngdal.UseExceptions()\nds = gdal.Open(sys.argv[1])\nlevels = [ds.ReadRaster()]\nfor i in range(ds.GetRasterBand(1).GetOverviewCount()):\n    levels.append(b''.join(ds.GetRasterBand(k + 1).GetOverview(i).ReadRaster() for k in range(ds.RasterCount)))\nfor level in levels:\n    sys.stdout.buffer.write(struct.pack('<Q', len(level)) + level)\n";
-        let out = run(&python, &["-c", script, ovr]);
+        let out = run_python(&["-c", script, ovr]);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let mut levels: Vec<Vec<u8>> = Vec::new();
         let mut rest = out.stdout.as_slice();
