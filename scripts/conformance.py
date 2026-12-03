@@ -866,19 +866,24 @@ def suite_raster_manage(ctx):
             "cargo", "test", "--release", "-p", "terrio", "--test", "external_overviews",
             "gdal_parity_for_partial_external_refreshes_of_vrt_and_png", "--", "--ignored", "--exact",
         ])
-        suite.cases.append(Case("raster management", "Partial external refreshes of VRT and PNG", IDENTICAL if code == 0 else DIFFERS,
-                                "VRT and PNG .ovr refreshed over an extent after the source changed, against gdaladdo "
-                                "--partial-refresh-from-projwin (GDAL refuses it under -ro; the PNG's reference is a VRT over it): "
-                                "average levels identical; nearest first level identical (GDAL's later nearest levels differ "
-                                "from its own whole refresh over the extent)"
+        reference = ("VRT and PNG .ovr refreshed over an extent after the source changed, against gdaladdo "
+                     "--partial-refresh-from-projwin (GDAL refuses it under -ro; the PNG's reference is a VRT over it)")
+        suite.cases.append(Case("raster management", "Partial external refreshes of VRT and PNG (average)",
+                                IDENTICAL if code == 0 else DIFFERS,
+                                f"{reference}: both levels identical, every band" if code == 0 else tail(out or err)))
+        suite.cases.append(Case("raster management", "Partial external refreshes of VRT and PNG (nearest)",
+                                DIFFERS,
+                                f"{reference}: first level identical; the second is not compared, as GDAL's differs over "
+                                "the extent from its own whole refresh (also for GeoTIFF), while Terrio's equals its whole refresh"
                                 if code == 0 else tail(out or err)))
     else:
         suite.cases.append(Case("raster management", "EHdr external overview round trips", NOT_COMPARED,
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
         suite.cases.append(Case("raster management", "Non-GeoTIFF external overviews across formats", NOT_COMPARED,
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
-        suite.cases.append(Case("raster management", "Partial external refreshes of VRT and PNG", NOT_COMPARED,
-                                "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
+        for method in ("average", "nearest"):
+            suite.cases.append(Case("raster management", f"Partial external refreshes of VRT and PNG ({method})", NOT_COMPARED,
+                                    "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
     return suite
 
 

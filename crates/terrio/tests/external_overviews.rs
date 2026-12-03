@@ -1769,6 +1769,46 @@ fn partial_external_refreshes_of_vrt_and_png_keep_the_ovr_outside_the_extent() {
     }
 }
 
+/// A refresh over an extent keeps the `.ovr`'s other pixels from the raster's overviews, so it is
+/// refused, leaving the `.ovr` as it is, when those are not the `.ovr`'s: a GeoTIFF's internal
+/// overviews, or a `.ovr` the raster does not read (here one of another data type beside a VRT).
+#[test]
+fn partial_external_refreshes_are_refused_when_the_ovr_is_not_the_rasters_overviews() {
+    use terrio::ops::overview::{RefreshOptions, refresh_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let options = RefreshOptions { external: true, bbox: vec![[0.0, 0.0, 16.0, 16.0]], ..Default::default() };
+    let write_u16 = |path: &std::path::Path, cols: usize, rows: usize| {
+        let cfg = RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let r = terrio::Raster::from_data_native(cfg, RasterData::U16(vec![7; cols * rows])).unwrap();
+        terrio::write_raster_dataset(&RasterDataset::new(r, false), path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    };
+
+    // A GeoTIFF with internal overviews and a `.ovr`.
+    let tif = dir.path().join("internal.tif");
+    write(&tif, 64, 64, |i| (i % 251) as u8, vec![2]);
+    write(&dir.path().join("ovr.tif"), 32, 32, |_| 9, vec![]);
+    std::fs::rename(dir.path().join("ovr.tif"), dir.path().join("internal.tif.ovr")).unwrap();
+    // A VRT of Byte with a UInt16 `.ovr`, which it does not read.
+    write(&dir.path().join("source.tif"), 64, 64, |i| (i % 251) as u8, vec![]);
+    let vrt = dir.path().join("mosaic.vrt");
+    write_simple_vrt(&vrt, "source.tif", 64, 64, 1, "Byte");
+    write_u16(&dir.path().join("ovr.tif"), 32, 32);
+    std::fs::rename(dir.path().join("ovr.tif"), dir.path().join("mosaic.vrt.ovr")).unwrap();
+
+    for (path, message) in [(&tif, "has internal overviews"), (&vrt, "is not read as the overviews of")] {
+        let path = path.to_str().unwrap();
+        let ovr = format!("{path}.ovr");
+        let before = std::fs::read(&ovr).unwrap();
+        let err = refresh_overviews(path, &options).unwrap_err();
+        assert!(
+            matches!(&err, terrio::Error::InvalidArgument(m) if m.contains(message) && m.contains("cannot be refreshed over an extent")),
+            "{path}: {err}"
+        );
+        assert_eq!(std::fs::read(&ovr).unwrap(), before, "{path}: the .ovr changed");
+    }
+}
+
 /// A refresh over an extent of the `.ovr` of a VRT and of a PNG against GDAL 3.13.3's (#1502):
 /// each source's `.ovr` is built by `gdaladdo -ro`, the source changes, and the `.ovr` is
 /// refreshed over the same extent, by `gdaladdo --partial-refresh-from-projwin` and by Terrio.
