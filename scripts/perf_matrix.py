@@ -6236,7 +6236,10 @@ def js_worker(spec: dict) -> dict:
     if spec.get("cold") or not src.startswith(("/", "http://")):
         raise RuntimeError(f"{spec['tool']}: the Node.js readers read the local and http sources only")
     prctl = _libc().prctl if sys.platform.startswith("linux") else None
-    with tempfile.TemporaryDirectory() as d:
+    # The runner's directory for the values, which it removes after this process ends, even killed
+    # at its timeout; called alone, this process's own.
+    given = spec.get("values_dir")
+    with contextlib.nullcontext(given) if given else tempfile.TemporaryDirectory() as d:
         job = {"tool": spec["tool"], "format": spec["format"], "src": src, "warm": src.rsplit("/", 1)[0] + "/_warmup" + FORMATS[spec["format"]].EXT,
                "items": js_items(spec["format"], "threads4" if n else spec["access"], spec["meta"]), "threads": n,
                "pkg": os.environ.get("TERRIO_JS_PKG", str(JS_SCRIPT.parents[1] / "pkg-node")), "out": f"{d}/values"}
@@ -6758,6 +6761,7 @@ def run(args: argparse.Namespace) -> None:
                 for tool in tools[start:] + tools[:start]:  # rotate even in one-sample runs
                     if f"{tool}_error" in row:  # failed or timed out once: not again
                         continue
+                    values_dir = None
                     try:
                         _settled_log()  # a killed worker's requests end before the log is cleared
                         with _lock:
@@ -6767,6 +6771,8 @@ def run(args: argparse.Namespace) -> None:
                         spec = {"format": args.format, "tool": tool, "src": src, "access": access, "meta": meta, "cold": source == "cold"}
                         if source == "s3-public":
                             spec["local_copy"] = str(path)
+                        if tool in JS_NAMES:  # Node.js's values: the runner's to remove, even after a timeout's kill
+                            spec["values_dir"] = values_dir = tempfile.mkdtemp(prefix="perf-matrix-js-")
                         cmd = [*scope, sys.executable, __file__, "_worker", json.dumps(spec)]
                         if source == "s3-public":
                             tool_env = s3_public_env(envs[tool])
@@ -6821,6 +6827,9 @@ def run(args: argparse.Namespace) -> None:
                         _clear_outputs(meta)
                         row[f"{tool}_error"] = f"{type(exc).__name__}: {exc}"
                         continue
+                    finally:  # the sample's processes have ended: killed at a timeout, or done
+                        if values_dir:
+                            shutil.rmtree(values_dir, ignore_errors=True)
                     row.setdefault(tool, []).append(r)
             rows.append(summarize(row))
             print(fmt_row(rows[-1]), flush=True)
@@ -7131,6 +7140,19 @@ def _gdal_allcpus_section(ok: list[dict], computed: list[dict]) -> list[str]:
     return lines
 
 
+def _python_valid(r: dict) -> bool:
+    """Whether a summarized row's terrio (Python) samples are complete and its values match GDAL's.
+
+    Args:
+        r: A summarized row.
+
+    Returns:
+        True when every terrio and GDAL sample succeeded (the row has a time ratio) and the values
+        match GDAL's: a case whose terrio samples failed, even some of them, is not compared.
+    """
+    return "time_ratio" in r and "terrio_error" not in r and r.get("values") in MATCH
+
+
 def _js_section(rows: list[dict]) -> list[str]:
     """The report's section on the Node.js readers (`--js`), if any ran.
 
@@ -7145,10 +7167,14 @@ def _js_section(rows: list[dict]) -> list[str]:
     gm = statistics.geometric_mean
     lines = []
     for t in (t for t in JS_NAMES if any(t in r or f"{t}_error" in r for r in rows)):
-        ok = [r for r in rows if r.get(f"{t}_values") in MATCH and "terrio" in r]
+        # Every case whose values match GDAL's has a GDAL ratio; the ratio to terrio's Python time
+        # only those whose Python samples all succeeded and matched GDAL's too.
+        ok = [r for r in rows if r.get(f"{t}_values") in MATCH and f"{t}_ratio" in r]
 
         def cell(rs, t=t):
-            return f"x{gm(r[f'{t}_ratio'] for r in rs):.2f} / x{gm(r[t]['total_s'] / r['terrio']['total_s'] for r in rs):.2f} ({len(rs)})"
+            py = [r for r in rs if _python_valid(r)]
+            vs_py = f"x{gm(r[t]['total_s'] / r['terrio']['total_s'] for r in py):.2f}" if py else "-"
+            return f"x{gm(r[f'{t}_ratio'] for r in rs):.2f} ({len(rs)}) / {vs_py} ({len(py)})"
 
         by_source = "".join(f"  {src} {cell(rs)}" for src in ("local", "http") if (rs := [r for r in ok if r["source"] == src]))
         lines.append(f"{t:10} {cell(ok)}{by_source}" if ok else f"{t:10} no case with values matching GDAL's")
@@ -7162,7 +7188,8 @@ def _js_section(rows: list[dict]) -> list[str]:
             f"\n  {e} ({len(cases)}): {', '.join(cases[:5])}{' ...' if len(cases) > 5 else ''}" for e, cases in errors.items()))
     if lines:
         lines.insert(0, "\n## JavaScript in Node.js (time / GDAL time and / terrio's Python time; geometric means over the cases "
-                        "whose values match GDAL's, cases in brackets)\n")
+                        "whose values match GDAL's, and for terrio's Python time those whose Python samples all succeeded "
+                        "and match GDAL's too; cases in brackets)\n")
     return lines
 
 

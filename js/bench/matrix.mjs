@@ -16,7 +16,9 @@
 // (`cog/`, `zarr/`, `geoparquet/`). The libraries come from js/node_modules. The script writes each
 // item's values to `out` one after another: a raster's samples band after band, a table's `id`
 // (else `value`) column as float64; and prints one JSON line: the times in seconds, `open_bytes`
-// and `read_bytes` (`rchar` of a local read), `t0` (CLOCK_MONOTONIC, as Python's `perf_counter`),
+// and `read_bytes` (`rchar` of a local read: the bytes this process read through system calls
+// between the probes, the fixture's and any other file's such as a module loaded on first use, less
+// the probes' own reads of /proc/self/io), `t0` (CLOCK_MONOTONIC, as Python's `perf_counter`),
 // `rss_mb` (`VmHWM`, taken before the values are written) and each item's `dtype` and `shape`.
 // A read a library cannot do throws, with what it cannot do.
 
@@ -30,14 +32,19 @@ const local = !/^https?:/.test(job.src);
 const now = () => Number(process.hrtime.bigint()) / 1e9;
 const proc = (file, key) => Number(new RegExp(`${key}:\\s+(\\d+)`).exec(readFileSync(`/proc/self/${file}`, "utf8"))[1]);
 const rchar = () => (local ? proc("io", "rchar") : 0); // over HTTP the matrix's server counts the bytes
+// Each probe reads /proc/self/io itself, which `rchar` counts at the next probe: the delta of two
+// back-to-back probes, subtracted from each interval, leaves the reader's bytes alone.
+const probeBytes = local ? -rchar() + rchar() : 0;
+const rcharSince = (r0, r1) => Math.max(0, r1 - r0 - probeBytes);
 
 /** `fetch` over local files, for terrio's modules, which read through `fetch`: ranges and HEAD. */
 async function fileFetch(url, init = {}) {
   let fd;
   try {
     fd = openSync(fileURLToPath(url));
-  } catch {
-    return new Response(null, { status: 404 });
+  } catch (e) {
+    if (e?.code === "ENOENT") return new Response(null, { status: 404 });
+    throw e; // a permission or other error is not a missing file
   }
   try {
     const size = fstatSync(fd).size;
@@ -59,7 +66,7 @@ const url = (src) => (local ? pathToFileURL(src).href : src);
 const loadTerrio = (name) => createRequire(import.meta.url)(join(job.pkg, name, "terrio.js"));
 const terrioOptions = local ? { fetch: fileFetch } : {};
 /** A typed array's numpy type name. */
-const dtype = (a) => a.constructor.name.replace("Array", "").replace("BigUint", "uint").replace("BigInt", "int").replace("Uint", "uint").replace("Int", "int").replace("Float", "float");
+const dtype = (a) => (a instanceof Uint8ClampedArray ? "uint8" : a.constructor.name.replace("Array", "").replace("BigUint", "uint").replace("BigInt", "int").replace("Uint", "uint").replace("Int", "int").replace("Float", "float"));
 /** Bands of one shape, as one raster. */
 const raster = (bands, h, w) => ({ dtype: dtype(bands[0]), shape: [bands.length, h, w], parts: bands });
 const unsupported = (what) => {
@@ -135,7 +142,7 @@ const READERS = {
       async read(f, item) {
         if (item.where) unsupported("no attribute filter");
         const fc = await f.read({ ...(item.bbox && { bbox: item.bbox }), ...(item.columns && { columns: item.columns }) });
-        return column(fc.features.map((x) => x.properties));
+        return { features: fc.features };
       },
     };
   },
@@ -153,14 +160,18 @@ const READERS = {
         // The geometry and the columns, as the other readers read them
         const geo = JSON.parse(handle.metadata.key_value_metadata.find((kv) => kv.key === "geo").value);
         const columns = item.columns && [geo.primary_column, ...item.columns];
-        return column(await parquetReadObjects({ ...handle, ...(columns && { columns }), ...(filter && { filter }) }));
+        return { rows: await parquetReadObjects({ ...handle, ...(columns && { columns }), ...(filter && { filter }) }) };
       },
     };
   },
 };
 
-/** A table's checked column: `id`, else `value` (as the matrix's `table_checksum`), as float64. */
-function column(rows) {
+/**
+ * A table's checked column: `id`, else `value` (as the matrix's `table_checksum`), as float64.
+ * Built after the timed read and the peak memory, as the Python worker checksums after them.
+ */
+function column({ rows, features }) {
+  rows ??= features.map((x) => x.properties);
   const key = rows.length && !("id" in rows[0]) ? "value" : "id";
   const values = Float64Array.from(rows, (r) => Number(r[key]));
   return { dtype: "float64", shape: [values.length], parts: [values] };
@@ -195,11 +206,19 @@ async function main() {
   const t2 = now();
   const r2 = rchar();
   const rss = proc("status", "VmHWM") / 1024;
+  out = out.map((x) => (x.parts ? x : column(x))); // a table's checked column, untimed
   const fd = openSync(job.out, "w");
-  for (const { parts } of out) for (const p of parts) writeSync(fd, new Uint8Array(p.buffer, p.byteOffset, p.byteLength));
+  for (const { parts } of out) {
+    for (const p of parts) {
+      const bytes = new Uint8Array(p.buffer, p.byteOffset, p.byteLength);
+      for (let at = 0; at < bytes.length; ) at += writeSync(fd, bytes, at); // a write may be partial
+    }
+  }
   closeSync(fd);
+  // In a threaded case `r1` is `r0`, one interval: its probe's bytes are subtracted once.
   console.log(JSON.stringify({
-    init_s: t0 - ti, open_s: t1 - t0, read_s: t2 - t1, open_bytes: r1 - r0, read_bytes: r2 - r1, t0, rss_mb: rss,
+    init_s: t0 - ti, open_s: t1 - t0, read_s: t2 - t1, open_bytes: job.threads ? 0 : rcharSince(r0, r1),
+    read_bytes: rcharSince(r1, r2), t0, rss_mb: rss,
     items: out.map(({ dtype, shape }) => ({ dtype, shape })),
   }));
 }

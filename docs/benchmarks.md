@@ -835,8 +835,14 @@ gets its own time ratio to GDAL and values check against GDAL's; a failure of ei
 own ratio. `js/bench/matrix.mjs` runs one sample in a Node.js process of its own, started by the
 matrix's worker: it times the warm-up file's open and read (`init`, the module or library loaded
 with it), then the open and the read, and takes the bytes read (`rchar`, local reads), the peak
-memory (`VmHWM` of the Node.js process) and the values read; the worker hashes and sums those as it
-does a Python reader's. HTTP requests are counted by the server from the timed open, as for the
+memory (`VmHWM` of the Node.js process, taken before a table's checked column is built) and the
+values read; the worker hashes and sums those as it does a Python reader's. `rchar` counts every
+byte the Node.js process read through system calls during the open or the read, the fixture's and
+any other file's (a module loaded on first use); the script reads `/proc/self/io` for it, and the
+bytes of that read, measured once from two back-to-back probes, are subtracted from each interval.
+The report ranks a reader against GDAL in every case whose values match GDAL's, whether terrio's
+Python samples succeeded or not; its ratio to terrio's Python time covers only the cases whose
+Python samples all succeeded and match GDAL's, with its own case count. HTTP requests are counted by the server from the timed open, as for the
 other tools (`process.hrtime` and Python's `perf_counter` share Linux's `CLOCK_MONOTONIC`).
 
 | Format | terrio | Reference | What a reader cannot do (the case's error) |

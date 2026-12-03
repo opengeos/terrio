@@ -3860,8 +3860,23 @@ def test_a_javascript_reader_gets_its_own_ratio_and_values_check_and_its_failure
     assert summarize(_row(terrio=[_sample(2)], gdal=[_sample(1)], terrio_js=[_sample(3, n=5)]))["terrio_js_values"].startswith("DIFFER")
     text = report([row])
     assert "## JavaScript in Node.js" in text
-    assert "terrio_js  x3.00 / x1.50 (1)  local x3.00 / x1.50 (1)" in text
+    assert "terrio_js  x3.00 (1) / x1.50 (1)  local x3.00 (1) / x1.50 (1)" in text
     assert "geotiff_js failed: 1\n  RuntimeError: geotiff_js: no WebP decoder (1): u8_none/window/local" in text
+
+
+def test_a_javascript_reader_is_ranked_against_gdal_when_terrio_failed():
+    """Keep a Node.js reader's GDAL ratio in the report when terrio's Python samples failed or are partial."""
+    failed = summarize(_row(terrio=[], gdal=[_sample(1)], terrio_js=[_sample(3)], terrio_error="RuntimeError: boom"))
+    partial = summarize(_row(fixture="u8_deflate", terrio=[_sample(100)], gdal=[_sample(1), _sample(1)],
+                             terrio_js=[_sample(3), _sample(3)], terrio_error="timeout: over 120 s"))
+    assert "time_ratio" not in failed and "time_ratio" not in partial
+    assert failed["terrio_js_ratio"] == partial["terrio_js_ratio"] == 3
+    text = report([failed, partial])
+    # Both cases count for the GDAL ratio; neither for terrio's Python time, the partial one's
+    # 100 s median included.
+    assert "terrio_js  x3.00 (2) / - (0)  local x3.00 (2) / - (0)" in text
+    complete = summarize(_row(fixture="u8_lzw", terrio=[_sample(2)], gdal=[_sample(1)], terrio_js=[_sample(3)]))
+    assert "terrio_js  x3.00 (3) / x1.50 (1)" in report([failed, partial, complete])
 
 
 def _node_tool(tool, *paths):
@@ -3919,3 +3934,25 @@ def test_the_worker_runs_a_javascript_reader_in_node(monkeypatch):
     monkeypatch.setattr(perf_matrix, "js_worker", lambda spec: {"node": spec["tool"]}, raising=False)
     for tool in ("terrio_js", "geotiff_js", "zarrita", "hyparquet"):
         assert perf_matrix.worker({"format": "geotiff", "tool": tool, "src": "/x.tif", "access": "window", "meta": {}}) == {"node": tool}
+
+
+def test_a_javascript_sample_writes_its_values_in_the_runner_s_directory(tmp_path, monkeypatch):
+    """Write Node.js's values in the directory the runner owns and removes, and leave it there.
+
+    Args:
+        tmp_path: The runner's values directory.
+        monkeypatch: A stand-in for Node.js.
+    """
+    import numpy as np
+
+    def node(cmd, **kwargs):
+        job = json.loads(cmd[-1])
+        np.arange(4, dtype="uint8").tofile(job["out"])
+        line = {"init_s": 0, "open_s": 0, "read_s": 0, "open_bytes": 0, "read_bytes": 4, "t0": 0, "rss_mb": 1,
+                "items": [{"dtype": "uint8", "shape": [1, 2, 2]}]}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(line) + "\n", "")
+
+    monkeypatch.setattr(perf_matrix.subprocess, "run", node)
+    spec = {"format": "geotiff", "tool": "terrio_js", "src": "/data/x.tif", "access": "full", "meta": {}, "values_dir": str(tmp_path)}
+    r = perf_matrix.js_worker(spec)
+    assert (r["n"], r["sum"]) == (4, 6) and (tmp_path / "values").exists()
