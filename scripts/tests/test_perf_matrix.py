@@ -2987,7 +2987,7 @@ def test_public_s3_env_signs_nothing_and_keeps_none_of_the_users_aws_settings():
             "AWS_HTTPS": "NO", "AWS_VIRTUAL_HOSTING": "FALSE", "AWS_PROFILE": "p", "PATH": "/bin"}
     env = perf_matrix.s3_public_env(user)
     assert env["PATH"] == "/bin" and env["AWS_NO_SIGN_REQUEST"] == "YES" and env["AWS_REGION"] == "us-west-2"
-    assert not set(user) - {"PATH"} & set(env)
+    assert not ((set(user) - {"PATH"}) & set(env))
     assert env["AWS_CONFIG_FILE"] == env["AWS_SHARED_CREDENTIALS_FILE"] == env["GDAL_CONFIG_FILE"] == os.devnull
     assert env["CPL_VSIL_NETWORK_STATS_ENABLED"] == "YES"  # GDAL's own counts
 
@@ -3041,7 +3041,7 @@ def test_unsigned_s3_reads_send_no_signature_and_count_as_the_server_does(tmp_pa
         signatures.clear()
         for name, value in env.items():
             monkeypatch.setenv(name, value)
-        for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):  # as the sample's: gone from the environment
+        for name in [k for k in os.environ if k.startswith("AWS_") and k not in env]:  # as the sample's: gone
             monkeypatch.delenv(name, raising=False)
         with perf_matrix._lock:
             perf_matrix._log.clear()

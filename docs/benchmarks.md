@@ -819,9 +819,8 @@ whose bucket name has dots, so both address it path-style. The other fixtures ar
 are skipped. The objects are the ones `fixtures` downloads and pins by size and SHA-256 (the bucket
 objects' own SHA-256 equalled the pins on 3 December 2026), and `fixtures` must have run: the
 local copy gives the bytes a read needs and the warm-up file. Before a fixture's samples, the
-runner checks with an unsigned `HEAD` that the object still has its pinned size and `ETag`, which
-S3 changes whenever an object is written again; a changed or unreachable object is that case's
-error. Values are compared as for the other sources.
+runner checks with an unsigned `HEAD` that the object still has its pinned size and `ETag`; an
+object whose size or `ETag` differs, or that cannot be reached, is that case's error. Values are compared as for the other sources.
 
 The harness's server sees none of these requests, so it counts no request rounds, and
 `--latency-ms` and `--bandwidth-mbps` do not apply: the link is the machine's own. Each tool counts
