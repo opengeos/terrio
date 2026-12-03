@@ -119,7 +119,7 @@ def compare(case, result):
             if case["options"].get("with_z") and not (geometry.has_z and np.all(a[:, 2] == fields[elevation_field])):
                 raise AssertionError("contour Z does not equal its elevation")
             if len(a) != len(b):
-                raise AssertionError(f"contour line {fields['ID']} has {len(a)} vertices, GDAL's {len(b)}")
+                raise AssertionError(f"contour line {fields.get('ID')} has {len(a)} vertices, GDAL's {len(b)}")
             maximum = max(maximum, float(np.abs(a[:, :2] - b[:, :2]).max(initial=0.0)))
         if maximum > case["tolerance"]:
             raise AssertionError(f"contour vertices differ by {maximum} (limit {case['tolerance']})")
