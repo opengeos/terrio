@@ -23,8 +23,9 @@
 //! nodata, not masked out by a per-dataset mask) only, internal overviews take the
 //! full-resolution image's compression, predictor and tile size (128 pixel tiles for a striped
 //! image), the images of a new `.ovr` sidecar of several bands are band-separate (pixel-interleaved
-//! in WebP and JPEG XL, in JPEG of 3 bands, and for multi-band JPEG 2000 sources, which GDAL
-//! interleaves too, except JPEG of 5 bands or more, which libjpeg cannot encode), and a GeoTIFF
+//! in WebP, in JPEG XL within a codestream's limits (see `jxl_interleavable`), in JPEG of 3 bands,
+//! and for multi-band JPEG 2000 sources, which GDAL interleaves too, except JPEG of 5 bands or
+//! more, which libjpeg cannot encode, and JPEG XL beyond those limits), and a GeoTIFF
 //! with an internal mask gets internal mask overviews. Lazily read formats stream the
 //! full-resolution image once, by strips of rows, rather than whole; formats that are read only
 //! eagerly into memory are bounded by `TERRIO_OVERVIEW_MAX_EAGER_BYTES` (256 MiB by default; set to
