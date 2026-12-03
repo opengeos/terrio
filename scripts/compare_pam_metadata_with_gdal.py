@@ -345,10 +345,10 @@ def main():
                 # gdal_translate's GeoTIFF copy of a JPEG 2000 file declares AREA_OR_POINT=Area
                 # (GDAL 3.12.1), which the JPEG 2000 file does not list among its items and
                 # terrio's copy does not declare: a known difference of the copy's raster type,
-                # with or without the box, not of the items the file holds.
+                # with or without the box, not of the items the file holds. Only GDAL's side is
+                # dropped, so terrio's copy declaring it would still be reported.
                 if driver == "JP2OpenJPEG":
-                    for summary in (expected, actual):
-                        summary["metadata"].pop("AREA_OR_POINT", None)
+                    expected["metadata"].pop("AREA_OR_POINT", None)
                 return differences(expected, actual)
 
             records.append(record(f"In-file {driver} metadata copied to GTiff by terrio", copied_in_file))

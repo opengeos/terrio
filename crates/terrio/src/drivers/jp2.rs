@@ -710,7 +710,7 @@ fn left_out_of_box(key: &str) -> bool {
 
 /// Text as GDAL's XML writer gives it in the box (`CPLEscapeString`, GDAL 3.12.1, measured):
 /// escaped, its control characters other than tab, line feed and carriage return dropped.
-fn box_text(s: &str) -> String {
+fn box_xml_text(s: &str) -> String {
     let kept: String = s.chars().filter(|c| *c >= ' ' || matches!(c, '\t' | '\n' | '\r')).collect();
     common::xml_escape(&kept)
 }
@@ -728,13 +728,19 @@ fn gdal_metadata_box_payload(items: &[(String, String)]) -> Option<Vec<u8>> {
     }
     let mut xml = String::from("<GDALMultiDomainMetadata>\n  <Metadata>\n");
     for (key, value) in items {
-        xml.push_str(&format!("    <MDI key=\"{}\">{}</MDI>\n", box_text(key), box_text(value)));
+        xml.push_str(&format!("    <MDI key=\"{}\">{}</MDI>\n", box_xml_text(key), box_xml_text(value)));
     }
     xml.push_str("  </Metadata>\n</GDALMultiDomainMetadata>\n");
     // GDAL writes the text with its NUL.
     let mut payload = xml.into_bytes();
     payload.push(0);
     (payload.len() + 8 <= 64 << 20).then_some(payload)
+}
+
+/// The GDAL metadata box a JPEG 2000 file written with `creation_options` holds, if any: the one
+/// place deciding whether the box is written, for [`to_bytes`] and [`sidecar_items`].
+fn metadata_box(items: &[(String, String)], creation_options: &[(String, String)]) -> Option<Vec<u8>> {
+    if writes_metadata_box(creation_options) { gdal_metadata_box_payload(items) } else { None }
 }
 
 /// Whether `WRITE_METADATA` asks for the GDAL metadata box: given, and not `NO`, `FALSE`, `OFF` or
@@ -1678,7 +1684,7 @@ pub(crate) fn write(
 /// `creation_options` write the GDAL metadata box, only the items it leaves out
 /// ([`left_out_of_box`]) remain for the sidecar.
 pub(crate) fn sidecar_items(items: &[(String, String)], creation_options: &[(String, String)]) -> Vec<(String, String)> {
-    let boxed = writes_metadata_box(creation_options) && gdal_metadata_box_payload(items).is_some();
+    let boxed = metadata_box(items, creation_options).is_some();
     items.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("AREA_OR_POINT") && (!boxed || left_out_of_box(k))).cloned().collect()
 }
 
@@ -1775,9 +1781,7 @@ pub(crate) fn to_bytes(
         uuid.extend(tiff);
         put(b"uuid", &uuid);
     }
-    if writes_metadata_box(creation_options)
-        && let Some(payload) = gdal_metadata_box_payload(&r.metadata)
-    {
+    if let Some(payload) = metadata_box(&r.metadata, creation_options) {
         put(b"xml ", &payload);
     }
     put(b"jp2c", &codestream);
@@ -1841,6 +1845,54 @@ mod tests {
         assert!(!writes_metadata_box(&options("off")) && !writes_metadata_box(&[]));
         // GDAL 3.12.1 writes the box for `WRITE_METADATA=` too.
         assert!(writes_metadata_box(&options("")));
+    }
+
+    /// Scanning past the codestream for `xml ` boxes reads nothing more from a file that ends with
+    /// its codestream, only each trailing box's 8-byte header otherwise, and the payload of a
+    /// trailing `xml ` box alone.
+    #[test]
+    fn boxes_after_the_codestream_cost_their_headers() {
+        struct Counting<R> {
+            inner: R,
+            bytes: u64,
+            reads: u64,
+        }
+        impl<R: std::io::Read> std::io::Read for Counting<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes += n as u64;
+                self.reads += 1;
+                Ok(n)
+            }
+        }
+        impl<R: std::io::Seek> std::io::Seek for Counting<R> {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+        let scan = |b: &[u8]| {
+            let mut r = Counting { inner: std::io::Cursor::new(b), bytes: 0, reads: 0 };
+            let boxes = header_boxes(&mut r, b.len() as u64).unwrap();
+            (boxes, r.bytes)
+        };
+        let mut file = jp2_box(b"ftyp", b"jp2 \0\0\0\0jp2 ");
+        file.extend(jp2_box(b"jp2c", &[0xff, 0x4f, 0xff, 0x51]));
+        let (plain, plain_bytes) = scan(&file);
+        // The `ftyp` header, then that box whole, and the `jp2c` header: nothing of the codestream,
+        // nothing after it.
+        assert_eq!(plain_bytes, 8 + 20 + 8);
+        assert_eq!(plain.codestream_span, Some((28, 32)));
+
+        let free = jp2_box(b"free", &[0; 1000]);
+        let xml = jp2_box(b"xml ", b"<GDALMultiDomainMetadata/>");
+        let mut trailing = file.clone();
+        trailing.extend(&free);
+        trailing.extend(&xml);
+        let (boxes, bytes) = scan(&trailing);
+        // A header per trailing box, and the `xml ` box read whole: the `free` payload is not read.
+        assert_eq!(bytes, plain_bytes + 8 + 8 + xml.len() as u64);
+        assert_eq!(boxes.codestream_span, plain.codestream_span);
+        assert!(boxes.bytes.ends_with(&xml) && !boxes.bytes.windows(4).any(|w| w == b"free"));
     }
 
     /// Eager JPEG 2000 reads retain their precision metadata (GDAL 3.13.3 NBITS).
