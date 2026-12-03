@@ -884,12 +884,29 @@ def suite_raster_manage(ctx):
                                     "same photometric and extra samples; JPEG XL levels identical; JPEG mean absolute error against "
                                     "the exact levels at most 0.25 above GDAL's (5-band JPEG: GDAL fails, Terrio band-separate)"
                                     if code == 0 else tail(out + err)))
+        # GDAL reading Terrio's interleaved JPEG and JPEG XL GeoTIFF tiles needs only its GTiff codecs.
+        if "JXL" not in gtiff_info:
+            suite.cases.append(Case("raster management", "GDAL reads interleaved JPEG and JPEG XL GeoTIFF tiles", NOT_COMPARED,
+                                    "GDAL lacks GTiff JPEG XL compression"))
+        else:
+            code, out, err = run([
+                "cargo", "test", "--release", "-p", "terrio", "--lib",
+                "drivers::gtiff_write::tests::gdal_reads_interleaved_jpeg_and_jpeg_xl_tiles_of_two_bands_or_more",
+                "--", "--ignored", "--exact",
+            ], env={"TERRIO_PYTHON": sys.executable})
+            suite.cases.append(Case("raster management", "GDAL reads interleaved JPEG and JPEG XL GeoTIFF tiles",
+                                    IDENTICAL if code == 0 else DIFFERS,
+                                    "2- to 5-band Byte and UInt16 JPEG XL and 2- and 4-band JPEG tiles: GDAL reports INTERLEAVE=PIXEL "
+                                    "and reads the samples Terrio decodes"
+                                    if code == 0 else tail(out + err)))
     else:
         suite.cases.append(Case("raster management", "EHdr external overview round trips", NOT_COMPARED,
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
         suite.cases.append(Case("raster management", "Non-GeoTIFF external overviews across formats", NOT_COMPARED,
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
         suite.cases.append(Case("raster management", "Interleaved JPEG and JPEG XL overviews of JPEG 2000", NOT_COMPARED,
+                                "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
+        suite.cases.append(Case("raster management", "GDAL reads interleaved JPEG and JPEG XL GeoTIFF tiles", NOT_COMPARED,
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
     return suite
 

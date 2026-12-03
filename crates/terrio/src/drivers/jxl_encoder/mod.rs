@@ -17,5 +17,5 @@ mod color_convert;
 mod encoder;
 mod errors;
 
-pub(crate) use encoder::{ExtraChannel, JxlSimpleEncoder};
+pub(crate) use encoder::{ExtraChannel, JxlSimpleEncoder, MAX_EXTRA_CHANNELS};
 use errors::JxlEncodeErrors;

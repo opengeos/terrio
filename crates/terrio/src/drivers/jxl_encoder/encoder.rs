@@ -30,6 +30,8 @@ const K_LZ77CACHE_SIZE: usize = 32;
 const K_CHUNK_SIZE: usize = 1 << K_LOG_CHUNK_SIZE;
 const K_MAX_NUM_SYMBOLS: usize = if K_NUM_RAW_SYMBOLS + 1 < K_NUM_LZ77 { K_NUM_LZ77 } else { K_NUM_RAW_SYMBOLS + 1 };
 
+/// The most extra channels a codestream holds: the header counts them as `1 + u(12)`.
+pub(crate) const MAX_EXTRA_CHANNELS: usize = 4096;
 /// The type of an extra channel (terrio): alpha, or optional (`kOptional`), as libjxl writes the
 /// extra samples of a TIFF other than alpha for GDAL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -659,8 +661,9 @@ fn process_image_area<A, BitDepth>(
     let g = [g1.clone(), g1];
 
     let channels = layout.count();
-    // The layouts of zune-jpegxl 0.5.2's colour spaces but gray and alpha are filled as it fills
-    // them; terrio fills the others (and 16-bit gray and alpha, which zune-jpegxl reads as signed).
+    // Gray, RGB and RGBA keep zune-jpegxl 0.5.2's row routines. `fill_row_channels` fills every
+    // other layout: those zune-jpegxl has no routine for, and gray+alpha, whose 16-bit samples
+    // zune-jpegxl reads as signed.
     let generic = !matches!((layout.color, channels), (1, 1) | (3, 3) | (3, 4));
     let mut group_data = vec![g; channels];
 
@@ -936,7 +939,7 @@ impl<'a> JxlSimpleEncoder<'a> {
     ///
     pub fn encode<T: ZByteWriterTrait>(&self, sink: T) -> Result<usize, JxlEncodeErrors> {
         // The header counts extra channels as `1 + u(12)`: more would wrap the count.
-        if self.channels.extra.len() > 4096 {
+        if self.channels.extra.len() > MAX_EXTRA_CHANNELS {
             return Err(JxlEncodeErrors::Generic("JPEG XL holds at most 4096 extra channels"));
         }
         if self.options.width() <= 1 {

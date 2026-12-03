@@ -303,7 +303,7 @@ fn webp_encode(data: Vec<u8>, chunk: &ChunkInfo, options: &CodecParams) -> Resul
 }
 
 /// The most extra channels a JPEG XL codestream holds: its header counts them as `1 + u(12)`.
-pub(crate) const JXL_MAX_EXTRA_CHANNELS: usize = 4096;
+pub(crate) const JXL_MAX_EXTRA_CHANNELS: usize = super::jxl_encoder::MAX_EXTRA_CHANNELS;
 
 /// Encodes a chunk as a lossless JPEG XL codestream of 8 or 16 bits: gray or RGB colour channels,
 /// then the other samples of a pixel as extra channels (alpha, or optional), as libtiff's JPEG XL
@@ -6468,7 +6468,7 @@ following conditions:
     /// tiles of 2 to 5 bands as written, and JPEG tiles of 2 and 4 bands as terrio decodes them.
     #[cfg(not(target_family = "wasm"))]
     #[test]
-    #[ignore = "requires GDAL 3.13.3's Python bindings as python3"]
+    #[ignore = "requires GDAL 3.13.3's Python bindings (TERRIO_PYTHON, else python3)"]
     fn gdal_reads_interleaved_jpeg_and_jpeg_xl_tiles_of_two_bands_or_more() {
         let dir = tempfile::tempdir().unwrap();
         let mut cases = Vec::new();
@@ -6501,7 +6501,9 @@ following conditions:
             })
             .collect();
         let script = "import sys\nfrom osgeo import gdal\ngdal.UseExceptions()\nfor p in sys.argv[1:]:\n ds = gdal.Open(p)\n assert ds.GetMetadataItem('INTERLEAVE', 'IMAGE_STRUCTURE') == 'PIXEL', p\n open(p + '.raw', 'wb').write(ds.ReadRaster())\n";
-        let output = std::process::Command::new("python3").arg("-c").arg(script).args(&paths).output().unwrap();
+        let python = std::env::var("TERRIO_PYTHON").unwrap_or_else(|_| "python3".into());
+        let output =
+            std::process::Command::new(&python).arg("-c").arg(script).args(&paths).output().unwrap_or_else(|e| panic!("{python}: {e}"));
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         for ((name, raster, _), path) in cases.iter().zip(&paths) {
             let raw = std::fs::read(path.with_extension("tif.raw")).unwrap();
@@ -6619,7 +6621,7 @@ following conditions:
     /// `jxl_noise_over_uniform_runs` and `jxl_uint16_widest_codes` to the written samples.
     #[cfg(not(target_family = "wasm"))]
     #[test]
-    #[ignore = "requires GDAL 3.13.3's Python bindings as python3"]
+    #[ignore = "requires GDAL 3.13.3's Python bindings (TERRIO_PYTHON, else python3)"]
     fn gdal_reads_jpeg_xl_tiles_of_noise_over_uniform_runs() {
         let dir = tempfile::tempdir().unwrap();
         let cases: Vec<_> = jxl_noise_over_uniform_runs().into_iter().chain(jxl_uint16_widest_codes()).collect();
@@ -6633,7 +6635,9 @@ following conditions:
             .collect();
         // Each file's samples as GDAL reads them, band after band, in native byte order.
         let script = "import sys\nfrom osgeo import gdal\ngdal.UseExceptions()\nfor p in sys.argv[1:]:\n open(p + '.raw', 'wb').write(gdal.Open(p).ReadRaster())\n";
-        let output = std::process::Command::new("python3").arg("-c").arg(script).args(&paths).output().unwrap();
+        let python = std::env::var("TERRIO_PYTHON").unwrap_or_else(|_| "python3".into());
+        let output =
+            std::process::Command::new(&python).arg("-c").arg(script).args(&paths).output().unwrap_or_else(|e| panic!("{python}: {e}"));
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         for ((name, raster, _), path) in cases.iter().zip(&paths) {
             let raw = std::fs::read(path.with_extension("tif.raw")).unwrap();
