@@ -1534,7 +1534,7 @@ impl WindowSource for Reader {
                         self.allows_local_probe(&resolved) && crate::drivers::png::local_png_is_non_interlaced(&resolved)
                     }
                     Some(crate::formats::RasterDriver::JPEG) => {
-                        self.allows_local_probe(&resolved) && crate::drivers::png::local_jpeg_is_window_readable(&resolved)
+                        self.allows_local_probe(&resolved) && crate::drivers::jpeg::local_jpeg_is_window_readable(&resolved)
                     }
                     Some(d) => d.reads_by_window() && d != crate::formats::RasterDriver::VRT,
                     None => false,
@@ -3309,7 +3309,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            crate::drivers::png::write_jpeg(&rgb_raster, Path::new(&rgb_jpg), Some("85"), false, &[]).unwrap();
+            crate::drivers::jpeg::write(&rgb_raster, Path::new(&rgb_jpg), Some("85"), false, &[]).unwrap();
         }
         assert!(reads_by_window(one(&rgb_jpg, 20, "nearest")));
         let cmyk_jpg = at("cmyk.jpg");
@@ -3630,7 +3630,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            crate::drivers::png::write_jpeg(&rgb, &jpg_path, Some("85"), false, &[]).unwrap();
+            crate::drivers::jpeg::write(&rgb, &jpg_path, Some("85"), false, &[]).unwrap();
         }
 
         let vrt_for = |source: &str| {
