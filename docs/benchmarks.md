@@ -530,8 +530,8 @@ HTTP request and round counts therefore compare these configured workflows.
 The HTTP source is plain HTTP, which both tools read over HTTP/1.1. Terrio's client speaks
 HTTP/1.1 only. GDAL 3.13.3, with `GDAL_HTTP_VERSION` unset, negotiated HTTP/2 over TLS in the probe
 below, and over plain HTTP it sent HTTP/1.1 with no h2c upgrade. HTTP/2 is not measured: over
-HTTPS, the probe found GDAL's requests, bytes and connections the same under both versions, and its
-times not reliably different.
+HTTPS, the probe found GDAL's requests, bytes and connections the same under both versions, and did
+not establish a difference in its times with 3 samples per case under load.
 
 The probe was a one-off run and is not kept in the repository, so it cannot be rerun from here. It
 used the matrix's own worker, reading over HTTPS from a local Python server that offered HTTP/2 and
@@ -542,12 +542,13 @@ delay, which favours HTTP/1.1. The second run had no setup delay. GDAL ran with
 windows, 4 and 8 threads, whole and overview reads, and a GeoParquet file's bbox, 16 bbox and whole
 reads.
 
-In both runs, GDAL sent the same requests and bytes and opened the same connections under either
-version. Rounds of threaded reads, and the requests and bytes of threaded GeoParquet reads, varied
-from sample to sample with either version. Over HTTP/2, GDAL still opened 12 connections for the
+In both runs, and in every case, GDAL opened the same connections under either version, and sent
+the same requests and bytes except in threaded GeoParquet reads, whose requests and bytes varied
+from sample to sample with either version, as did the rounds of every threaded read. Over HTTP/2, GDAL still opened 12 connections for the
 COG's 4-thread read and 24 for 8 threads, and put at most 2 requests on one connection at once. In
 the run with the setup delay, its median times over HTTP/2 were 0.91 to 1.25 times HTTP/1.1's
-(provisional: load 6 to 16 on 32 CPUs), 0.91 on the whole COG read and 0.99 or more on the others.
+(provisional: load 6 to 16 on 32 CPUs), 0.91 on the whole COG read and 0.99 or more on the others;
+timings are given here for the cases other than the overview read.
 The probe server itself differs by protocol in both directions: over HTTP/2 it sent a whole 56 MB
 file in 0.13 to 0.17 s against 0.16 to 0.19 s, and 30 sequential 1 MB ranges 7 to 12% slower.
 
