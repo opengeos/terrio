@@ -1781,6 +1781,49 @@ fn partial_external_refreshes_of_vrt_png_and_jpeg_2000_keep_the_ovr_outside_the_
     }
 }
 
+/// A `.ovr` may hold two images of one size, which GDAL and Terrio read as two levels: a refresh
+/// over an extent keeps each one's own pixels outside it, not the first one's for both, beside a
+/// GeoTIFF and beside a VRT.
+#[test]
+fn partial_external_refreshes_keep_each_of_two_equal_sized_levels_outside_the_extent() {
+    use terrio::ops::overview::{RefreshOptions, refresh_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.tif");
+    write(&base, 64, 64, |_| 200, vec![]);
+    let vrt = dir.path().join("mosaic.vrt");
+    write_simple_vrt(&vrt, "base.tif", 64, 64, 1, "Byte");
+    // Two 32 x 32 images, of 10 and of 20.
+    let write_ovr = |path: &std::path::Path| {
+        let mut encoder = tiff::encoder::TiffEncoder::new(std::fs::File::create(path).unwrap()).unwrap();
+        for value in [10u8, 20] {
+            // Reduced-resolution images (NewSubfileType 1), as GDAL writes them.
+            let mut image = encoder.new_image::<tiff::encoder::colortype::Gray8>(32, 32).unwrap();
+            image.encoder().write_tag(tiff::tags::Tag::NewSubfileType, 1u32).unwrap();
+            image.write_data(&[value; 32 * 32]).unwrap();
+        }
+    };
+    // Columns 0 to 16 and rows 0 to 16 of the full resolution: 0 to 8 of each level.
+    let options = RefreshOptions { external: true, bbox: vec![[0.0, 48.0, 16.0, 64.0]], ..Default::default() };
+
+    let base_ovr = dir.path().join("base.tif.ovr");
+    let vrt_ovr = dir.path().join("mosaic.vrt.ovr");
+    for (path, ovr) in [(base.to_str().unwrap(), &base_ovr), (vrt.to_str().unwrap(), &vrt_ovr)] {
+        write_ovr(ovr);
+        assert_eq!(terrio::LazyRaster::open(path).unwrap().overviews(), vec![(32, 32), (32, 32)], "{path}");
+        refresh_overviews(path, &options).unwrap();
+        let levels = ovr_levels(ovr.to_str().unwrap());
+        for (level, kept) in [(0usize, 10.0), (1, 20.0)] {
+            for y in 0..32 {
+                for x in 0..32 {
+                    let (inside, v) = (x < 8 && y < 8, levels[level][y * 32 + x]);
+                    assert_eq!(v == kept, !inside, "{path} level {level} ({x}, {y}) inside={inside}: {v}");
+                }
+            }
+        }
+    }
+}
+
 /// A refresh over an extent keeps the `.ovr`'s other pixels from the raster's overviews, so it is
 /// refused, leaving the `.ovr` as it is, when those are not the `.ovr`'s: a GeoTIFF's internal
 /// overviews, or a `.ovr` the raster does not read (here one of another data type beside a VRT).

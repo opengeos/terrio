@@ -2368,10 +2368,21 @@ fn refresh_with_methods<F: Read + Write + Seek>(
             let (r0, r1) = (dy0 / ch * ch, (dy1.div_ceil(ch) * ch).min(size.1));
             let mut c = compute(&mut srcs, size, r0..r1, prev.as_ref(), l.method, l.data, l.mask, dx0)?;
             if (dx0, dy0, dx1, dy1) != (0, 0, size.0, size.1) {
-                // Outside the region, the overview keeps its pixels.
-                let level = srcs.src.overviews().iter().position(|s| *s == size).ok_or_else(|| {
-                    Error::InvalidData(format!("the raster has no stored overview of {}x{} to keep its pixels from", size.0, size.1))
-                })?;
+                // Outside the region, the overview keeps its pixels: those of the stored level read
+                // from the target's own image, levels of one size told apart by their IFD. A level
+                // whose IFD is unknown stands for its size; one of another image is refused (a
+                // non-TIFF raster reads one image of each size of its `.ovr`).
+                let sizes = srcs.src.overviews();
+                let ifd = targets[k].1;
+                let level = (0..sizes.len())
+                    .filter(|&j| sizes[j] == size)
+                    .find(|&j| srcs.src.tiff_overview_ifd(j).is_none_or(|(_, d)| d == ifd))
+                    .ok_or_else(|| {
+                        Error::InvalidData(format!(
+                            "the raster reads no stored overview of {}x{} from image {ifd} to keep its pixels from",
+                            size.0, size.1
+                        ))
+                    })?;
                 let (old, old_mask) = srcs.rows(Some(level), size, r0..r1, None, c.mask.is_some())?;
                 keep_outside(&mut c, &old, old_mask.as_deref(), dx0..dx1, dy0..dy1, srcs.src.band_count());
             }
