@@ -18,6 +18,17 @@ import perf_matrix
 from perf_matrix import WIN, Zarr, report, rounds, summarize, windows
 
 
+@pytest.fixture(autouse=True)
+def _no_user_remote_cache_budget(monkeypatch):
+    """Run every test without the user's remote cache budgets, which `run` reads and validates.
+
+    Args:
+        monkeypatch: Scoped environment replacements.
+    """
+    monkeypatch.delenv("CPL_VSIL_CURL_CACHE_SIZE", raising=False)
+    monkeypatch.delenv("TERRIO_HTTP_CACHE_SIZE", raising=False)
+
+
 def test_rounds_counts_requests_that_waited_for_the_previous_ones():
     # Two overlapping requests, then one after both ended, then two more in parallel.
     log = [(0.0, 1.0, 0, ""), (0.5, 1.2, 0, ""), (1.3, 2.0, 0, ""), (2.1, 3.0, 0, ""), (2.2, 2.5, 0, "")]
@@ -156,6 +167,22 @@ def test_count_cases_name_one_fixture_and_valid_reads_each():
         # Threaded reads' bytes vary with which thread fetches a shared block first.
         assert set(access) <= set(perf_matrix.accesses(f)) and not any(a.startswith("threads") for a in access)
     assert 15 <= sum(len(a) for _, _, a in perf_matrix.COUNT_CASES) <= 25
+
+
+def test_report_warns_when_files_mix_remote_cache_budgets():
+    """Warn when merged files with remote rows ran under different remote cache budgets."""
+    web = {**_sample(2), "requests": 1, "rounds": 1}
+    http = summarize({**_row(terrio=[web], gdal=[web]), "source": "http"})
+    local = summarize(_row(terrio=[_sample(2)], gdal=[_sample(1)]))
+    small = {"machine": {**_MACHINE, "remote_cache_bytes": {"gdal": 1 << 20, "terrio": 1 << 20}}}
+    large = {"machine": {**_MACHINE, "remote_cache_bytes": {"gdal": 64 << 20, "terrio": 64 << 20}}}
+    assert "mix remote cache budgets" in report([small, http, large, dict(http)])
+    assert "mix remote cache budgets" not in report([small, http, dict(small), dict(http)])
+    # A file without remote rows has no budget in use.
+    assert "mix remote cache budgets" not in report([small, http, large, local])
+    # Public S3 rows use the budget too.
+    public = summarize({**_row(terrio=[web], gdal=[web]), "source": "s3-public"})
+    assert "mix remote cache budgets" in report([dict(small), public, dict(large), dict(public)])
 
 
 def test_report_prints_the_http_link_and_warns_when_files_mix_links():
@@ -2753,6 +2780,118 @@ def test_a_cold_worker_evicts_after_the_warm_up_and_counts_storage_bytes_over_th
     out = perf_matrix.worker({"format": "fake", "tool": "terrio", "src": "/d/f.tif", "access": "full", "meta": {}, "cold": True})
     assert events == ["warm-up", "evict", "open", "read"]
     assert out["disk_bytes"] == 4096 and out["resident_after"] == 0 and out["cache_pages"] == 2
+
+
+def test_every_sample_runs_in_its_own_worker_process(tmp_path, monkeypatch):
+    """Start one worker process per sample of each tool and source: every sample reads with cold caches.
+
+    terrio's block cache and remote file cache, and GDAL's block cache and `/vsicurl/` cache,
+    live in the process that reads: a sample repeats the first one's requests and bytes only
+    because no process reads a case twice.
+
+    Args:
+        tmp_path: Isolated results directory.
+        monkeypatch: Scoped dependency replacements.
+    """
+    workers = []
+
+    def fake_run(cmd, **_kwargs):
+        workers.append(cmd)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(_sample(1.0)), stderr="")
+
+    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["full"], EXT=".tif", meta=lambda *_: {"need_bytes": 1},
+                           axes=lambda _: {"codec": "none", "dtype": "uint8", "layout": "cog"})
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)
+    monkeypatch.setattr(perf_matrix, "machine", lambda: {"machine": {"on_ac": True}})
+    monkeypatch.setattr(perf_matrix, "report", lambda _: "recorded")
+    monkeypatch.setattr(perf_matrix.subprocess, "run", fake_run)
+    perf_matrix.run(SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=False, samples=3,
+                                    base=None, out=tmp_path / "results.jsonl", source=["local", "http"], allow_battery=False,
+                                    access=None, timeout=10))
+    assert all(cmd[:3] == [sys.executable, perf_matrix.__file__, "_worker"] for cmd in workers)
+    specs = [json.loads(cmd[3]) for cmd in workers]
+    assert sorted((s["tool"], s["src"].startswith("http")) for s in specs) == sorted(
+        (tool, http) for tool in ("terrio", "gdal") for http in (False, True) for _ in range(3))
+
+
+@pytest.mark.parametrize("user,budgets", [
+    ({}, (str(64 << 20), str(64 << 20))),  # terrio's default for both
+    ({"CPL_VSIL_CURL_CACHE_SIZE": "16384000"}, ("16384000", "16384000")),  # terrio falls back to GDAL's variable
+    ({"CPL_VSIL_CURL_CACHE_SIZE": "16384000", "TERRIO_HTTP_CACHE_SIZE": "1000"}, ("16384000", "1000")),
+    ({"TERRIO_HTTP_CACHE_SIZE": "1000"}, ("1000", "1000")),  # GDAL takes terrio's, one budget
+])
+def test_both_tools_remote_caches_get_one_budget_unless_the_user_sets_them(tmp_path, monkeypatch, user, budgets):
+    """Give terrio's remote cache and GDAL's `/vsicurl/` cache 64 MiB each, keep a user's own, and record them.
+
+    Args:
+        tmp_path: Isolated results directory.
+        monkeypatch: Scoped dependency replacements.
+        user: The user's environment variables.
+        budgets: The expected `CPL_VSIL_CURL_CACHE_SIZE` and `TERRIO_HTTP_CACHE_SIZE` of every worker.
+    """
+    envs = []
+
+    def fake_run(_cmd, env, **_kwargs):
+        envs.append(env)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(_sample(1.0)), stderr="")
+
+    for k, v in user.items():
+        monkeypatch.setenv(k, v)
+    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["full"], EXT=".tif", meta=lambda *_: {"need_bytes": 1},
+                           axes=lambda _: {"codec": "none", "dtype": "uint8", "layout": "cog"})
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)
+    monkeypatch.setattr(perf_matrix, "machine", lambda: {"machine": {"on_ac": True}})
+    monkeypatch.setattr(perf_matrix, "report", lambda _: "recorded")
+    monkeypatch.setattr(perf_matrix.subprocess, "run", fake_run)
+    out = tmp_path / "results.jsonl"
+    perf_matrix.run(SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True, samples=1,
+                                    base=None, out=out, source=["http", "s3"], allow_battery=False, access=None, timeout=10))
+    assert envs and all((e["CPL_VSIL_CURL_CACHE_SIZE"], e["TERRIO_HTTP_CACHE_SIZE"]) == budgets for e in envs)
+    head = json.loads(out.read_text().splitlines()[0])
+    assert head["machine"]["remote_cache_bytes"] == {"gdal": int(budgets[0]), "terrio": int(budgets[1])}
+
+
+@pytest.mark.parametrize("value", ["64M", "²", "١٦", str(1 << 63)])
+@pytest.mark.parametrize("var", ["CPL_VSIL_CURL_CACHE_SIZE", "TERRIO_HTTP_CACHE_SIZE"])
+def test_a_remote_cache_budget_that_is_not_a_byte_count_is_rejected(tmp_path, monkeypatch, var, value):
+    """Refuse a remote cache budget such as `64M`, which the results could not record as bytes.
+
+    Args:
+        tmp_path: Isolated results directory.
+        monkeypatch: Scoped dependency replacements.
+        var: The environment variable given an unparseable value.
+        value: A value terrio would not parse as a byte count.
+    """
+    monkeypatch.setenv(var, value)
+    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["full"], EXT=".tif", meta=lambda *_: {"need_bytes": 1},
+                           axes=lambda _: {"codec": "none", "dtype": "uint8", "layout": "cog"})
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)
+    monkeypatch.setattr(perf_matrix, "machine", lambda: {"machine": {"on_ac": True}})
+    monkeypatch.setattr(perf_matrix.subprocess, "run", lambda *_a, **_k: pytest.fail("no worker may run"))
+    with pytest.raises(SystemExit, match=var):
+        perf_matrix.run(SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True,
+                                        samples=1, base=None, out=tmp_path / "results.jsonl", source=["http"],
+                                        allow_battery=False, access=None, timeout=10))
+
+
+def test_the_warm_up_reads_its_own_file_not_the_fixture(monkeypatch):
+    """Read the warm-up file, never the fixture, before the timed open, locally and over HTTP.
+
+    Args:
+        monkeypatch: Scoped format replacement.
+    """
+    opened = []
+
+    def reader(_tool, _access, _meta):
+        return (lambda p: opened.append(("open", p)) or p), [lambda _d: [1]], perf_matrix.checksum, (
+            lambda p: opened.append(("warm-up", p)) or p, lambda _d: None)
+
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", SimpleNamespace(EXT=".tif", reader=reader))
+    monkeypatch.setattr(perf_matrix, "_proc_io", lambda: {"rchar": 0, "read_bytes": 0})  # Linux's counters, anywhere
+    for src in ("/d/f.tif", "http://127.0.0.1:1/d/f.tif"):
+        opened.clear()
+        perf_matrix.worker({"format": "fake", "tool": "gdal", "src": src, "access": "full", "meta": {}})
+        assert opened == [("warm-up", src.rsplit("/", 1)[0] + "/_warmup.tif"), ("open", src)]
 
 
 def test_flatgeobuf_index_levels_end_at_one_root_and_refuse_no_features():
