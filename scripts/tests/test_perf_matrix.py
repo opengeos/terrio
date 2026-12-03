@@ -157,6 +157,19 @@ def test_count_cases_name_one_fixture_and_valid_reads_each():
     assert 15 <= sum(len(a) for _, _, a in perf_matrix.COUNT_CASES) <= 25
 
 
+def test_report_warns_when_files_mix_remote_cache_budgets():
+    """Warn when merged files with remote rows ran under different remote cache budgets."""
+    web = {**_sample(2), "requests": 1, "rounds": 1}
+    http = summarize({**_row(terrio=[web], gdal=[web]), "source": "http"})
+    local = summarize(_row(terrio=[_sample(2)], gdal=[_sample(1)]))
+    small = {"machine": {**_MACHINE, "remote_cache_bytes": {"gdal": 1 << 20, "terrio": 1 << 20}}}
+    large = {"machine": {**_MACHINE, "remote_cache_bytes": {"gdal": 64 << 20, "terrio": 64 << 20}}}
+    assert "mix remote cache budgets" in report([small, http, large, dict(http)])
+    assert "mix remote cache budgets" not in report([small, http, dict(small), dict(http)])
+    # A file without remote rows has no budget in use.
+    assert "mix remote cache budgets" not in report([small, http, large, local])
+
+
 def test_report_prints_the_http_link_and_warns_when_files_mix_links():
     web = {**_sample(2), "requests": 1, "rounds": 1}
     http = summarize({**_row(terrio=[web], gdal=[web]), "source": "http"})

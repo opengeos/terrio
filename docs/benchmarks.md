@@ -934,7 +934,9 @@ reports 86 MB under a 64 MiB cap, and a 40 MiB cap kills a 16-window read (the r
 MiB). With a cap, terrio and GDAL get one block cache budget, `GDAL_CACHEMAX` and
 `TERRIO_CACHEMAX` set to 5% of the cap in bytes in place of 512 MiB (GDAL's default share of the
 memory it sees; `--gdal-allcpus`'s worker gets the same budget, not GDAL's default, which a GDAL
-configuration file can set).
+configuration file can set). The remote cache budget (64 MiB by default, see above) is not part of that share and
+fills only on HTTP and S3 reads: a capped run of a remote source needs room for it beside the cap's
+block cache.
 `run` refuses `--memory-max` for the writes, operations, CLI and MCP formats, whose workers compare
 their output with GDAL's: the cap would count the comparison against terrio. The
 cap is rounded down to whole pages, and before it opens its results file `run` checks that the

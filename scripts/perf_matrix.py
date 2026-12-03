@@ -6441,7 +6441,7 @@ def run(args: argparse.Namespace) -> None:
         env["CPL_VSIL_CURL_CACHE_SIZE"] = env.get("CPL_VSIL_CURL_CACHE_SIZE") or str(64 << 20)
         env["TERRIO_HTTP_CACHE_SIZE"] = env.get("TERRIO_HTTP_CACHE_SIZE") or env["CPL_VSIL_CURL_CACHE_SIZE"]
         for var in ("CPL_VSIL_CURL_CACHE_SIZE", "TERRIO_HTTP_CACHE_SIZE"):
-            if not env[var].isdigit():  # the results record the budget in force, in bytes
+            if not env[var].isdecimal():  # the results record the budget in force, in bytes
                 sys.exit(f"{var}={env[var]!r}: give the remote cache budget as a whole number of bytes")
         # An S3 sample's environment: the server as the endpoint, none of the user's AWS settings.
         s3_env = {**S3_ENV, "AWS_S3_ENDPOINT": f"127.0.0.1:{server.server_address[1]}"}
@@ -6924,6 +6924,8 @@ def report(rows: list[dict]) -> str:
         lines.append("WARNING: these results mix HTTP links of different --bandwidth-mbps, and the HTTP geometric means mix them: compare HTTP ratios within one link only")
     if len({h.get("memory_max_mb") for h in heads}) > 1:
         lines.append("WARNING: these results mix workers capped at different --memory-max (or none): compare within one cap only")
+    if len({json.dumps(h.get("remote_cache_bytes"), sort_keys=True) for i, h in enumerate(heads, 1) if i in remote_runs}) > 1:
+        lines.append("WARNING: these results mix remote cache budgets: compare HTTP bytes and requests within one budget only")
     pools = {h.get("threads") for h in heads}
     if len(pools) > 1:
         lines.append(f"WARNING: these results mix --threads {sorted(pools, key=str)}: the thread scaling is left out")
