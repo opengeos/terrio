@@ -6440,6 +6440,9 @@ def run(args: argparse.Namespace) -> None:
         # user's own kept: terrio falls back to GDAL's variable, as it does when reading.
         env["CPL_VSIL_CURL_CACHE_SIZE"] = env.get("CPL_VSIL_CURL_CACHE_SIZE") or str(64 << 20)
         env["TERRIO_HTTP_CACHE_SIZE"] = env.get("TERRIO_HTTP_CACHE_SIZE") or env["CPL_VSIL_CURL_CACHE_SIZE"]
+        for var in ("CPL_VSIL_CURL_CACHE_SIZE", "TERRIO_HTTP_CACHE_SIZE"):
+            if not env[var].isdigit():  # the results record the budget in force, in bytes
+                sys.exit(f"{var}={env[var]!r}: give the remote cache budget as a whole number of bytes")
         # An S3 sample's environment: the server as the endpoint, none of the user's AWS settings.
         s3_env = {**S3_ENV, "AWS_S3_ENDPOINT": f"127.0.0.1:{server.server_address[1]}"}
         names = [f for f in fmt.FIXTURES if not args.only or any(o in f for o in args.only)]
@@ -6514,8 +6517,8 @@ def run(args: argparse.Namespace) -> None:
             sys.exit(f"{results} exists: choose another --out")
         cleanup.callback(out_file.close)
         head["machine"]["threads"] = args.threads
-        head["machine"]["remote_cache_bytes"] = {"gdal": env["CPL_VSIL_CURL_CACHE_SIZE"],
-                                                 "terrio": env["TERRIO_HTTP_CACHE_SIZE"]}
+        head["machine"]["remote_cache_bytes"] = {"gdal": int(env["CPL_VSIL_CURL_CACHE_SIZE"]),
+                                                 "terrio": int(env["TERRIO_HTTP_CACHE_SIZE"])}
         head["machine"]["requests"] = "from_open"  # a sample's HTTP requests from its timed open on
         if not {"http", "s3"} & set(sources):
             bandwidth = None  # no HTTP or S3 read to limit: neither applied nor recorded

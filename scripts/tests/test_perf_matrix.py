@@ -2750,7 +2750,30 @@ def test_both_tools_remote_caches_get_one_budget_unless_the_user_sets_them(tmp_p
                                     base=None, out=out, source=["http", "s3"], allow_battery=False, access=None, timeout=10))
     assert envs and all((e["CPL_VSIL_CURL_CACHE_SIZE"], e["TERRIO_HTTP_CACHE_SIZE"]) == budgets for e in envs)
     head = json.loads(out.read_text().splitlines()[0])
-    assert head["machine"]["remote_cache_bytes"] == {"gdal": budgets[0], "terrio": budgets[1]}
+    assert head["machine"]["remote_cache_bytes"] == {"gdal": int(budgets[0]), "terrio": int(budgets[1])}
+
+
+@pytest.mark.parametrize("var", ["CPL_VSIL_CURL_CACHE_SIZE", "TERRIO_HTTP_CACHE_SIZE"])
+def test_a_remote_cache_budget_that_is_not_a_byte_count_is_rejected(tmp_path, monkeypatch, var):
+    """Refuse a remote cache budget such as `64M`, which the results could not record as bytes.
+
+    Args:
+        tmp_path: Isolated results directory.
+        monkeypatch: Scoped dependency replacements.
+        var: The environment variable given an unparseable value.
+    """
+    for k in ("CPL_VSIL_CURL_CACHE_SIZE", "TERRIO_HTTP_CACHE_SIZE"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv(var, "64M")
+    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["full"], EXT=".tif", meta=lambda *_: {"need_bytes": 1},
+                           axes=lambda _: {"codec": "none", "dtype": "uint8", "layout": "cog"})
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)
+    monkeypatch.setattr(perf_matrix, "machine", lambda: {"machine": {"on_ac": True}})
+    monkeypatch.setattr(perf_matrix.subprocess, "run", lambda *_a, **_k: pytest.fail("no worker may run"))
+    with pytest.raises(SystemExit, match=var):
+        perf_matrix.run(SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True,
+                                        samples=1, base=None, out=tmp_path / "results.jsonl", source=["http"],
+                                        allow_battery=False, access=None, timeout=10))
 
 
 def test_the_warm_up_reads_its_own_file_not_the_fixture(monkeypatch):

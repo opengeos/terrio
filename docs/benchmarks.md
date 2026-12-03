@@ -530,7 +530,7 @@ HTTP request and round counts therefore compare these configured workflows.
 Every sample starts with both tools' in-process caches cold: terrio's block cache and its cache of
 remote files' requests, and GDAL's block cache and `/vsicurl/` cache, live in the process that
 reads, each sample of each tool runs in a new worker process, and the worker's warm-up reads its
-own file (`_warmup` with the fixture's extension), never the fixture. A sample's bytes and requests
+own file (`_warmup` with the format's extension, or the fixture's for a format of several file types), never the fixture. A sample's bytes and requests
 therefore do not depend on the samples before it. Within a sample the caches fill as each tool
 reads: the items of `windows16` and `bbox16` share one handle (or one process, where each item
 opens the file, as GeoParquet's do), and the handles of a threaded read share each tool's
