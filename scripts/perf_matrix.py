@@ -6658,9 +6658,12 @@ def run(args: argparse.Namespace) -> None:
                         if source == "s3-public":
                             spec["local_copy"] = str(path)
                         cmd = [*scope, sys.executable, __file__, "_worker", json.dumps(spec)]
-                        tool_env = envs[tool] if source != "s3" else {k: v for k, v in envs[tool].items() if k not in _AWS_USER} | s3_env
                         if source == "s3-public":
                             tool_env = s3_public_env(envs[tool])
+                        elif source == "s3":
+                            tool_env = {k: v for k, v in envs[tool].items() if k not in _AWS_USER} | s3_env
+                        else:
+                            tool_env = envs[tool]
                         p = subprocess.run(cmd, env=tool_env, capture_output=True, text=True, timeout=args.timeout)
                         if p.returncode:
                             _clear_outputs(meta)

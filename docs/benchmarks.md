@@ -861,7 +861,8 @@ within 1%; the other ratios cross 1. Against the harness's server at 20 ms (`--s
 `http`, one quick run each), the same reads took x0.68 (`window`), x0.89–0.93 (GeoParquet `full`)
 and x1.59–1.69 (`where`) GDAL's time. A `window` read takes 80 KiB in two requests where GDAL takes
 32 KiB. A whole GeoParquet read takes 79 requests in 14 rounds where GDAL takes 11 in 11 (rounds
-counted by the harness's server), and over this link moves 34–40 Mbit/s where GDAL moves 60–65.
+counted by the harness's server in the emulated `--source s3` run, as it sees none of the public
+requests), and over this link moves 34–40 Mbit/s where GDAL moves 60–65.
 The `where` read (`area_in_meters < 5.2`, which no row group's statistics exclude) sends 237
 requests for 1.14 times the file's bytes, against GDAL's 11 requests for the file once, on every
 source.
