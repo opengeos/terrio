@@ -2732,6 +2732,7 @@ def test_every_sample_runs_in_its_own_worker_process(tmp_path, monkeypatch):
     ({}, (str(64 << 20), str(64 << 20))),  # terrio's default for both
     ({"CPL_VSIL_CURL_CACHE_SIZE": "16384000"}, ("16384000", "16384000")),  # terrio falls back to GDAL's variable
     ({"CPL_VSIL_CURL_CACHE_SIZE": "16384000", "TERRIO_HTTP_CACHE_SIZE": "1000"}, ("16384000", "1000")),
+    ({"TERRIO_HTTP_CACHE_SIZE": "1000"}, ("1000", "1000")),  # GDAL takes terrio's, one budget
 ])
 def test_both_tools_remote_caches_get_one_budget_unless_the_user_sets_them(tmp_path, monkeypatch, user, budgets):
     """Give terrio's remote cache and GDAL's `/vsicurl/` cache 64 MiB each, keep a user's own, and record them.
@@ -2766,18 +2767,20 @@ def test_both_tools_remote_caches_get_one_budget_unless_the_user_sets_them(tmp_p
     assert head["machine"]["remote_cache_bytes"] == {"gdal": int(budgets[0]), "terrio": int(budgets[1])}
 
 
+@pytest.mark.parametrize("value", ["64M", "²", str(1 << 63)])
 @pytest.mark.parametrize("var", ["CPL_VSIL_CURL_CACHE_SIZE", "TERRIO_HTTP_CACHE_SIZE"])
-def test_a_remote_cache_budget_that_is_not_a_byte_count_is_rejected(tmp_path, monkeypatch, var):
+def test_a_remote_cache_budget_that_is_not_a_byte_count_is_rejected(tmp_path, monkeypatch, var, value):
     """Refuse a remote cache budget such as `64M`, which the results could not record as bytes.
 
     Args:
         tmp_path: Isolated results directory.
         monkeypatch: Scoped dependency replacements.
         var: The environment variable given an unparseable value.
+        value: A value terrio would not parse as a byte count.
     """
     for k in ("CPL_VSIL_CURL_CACHE_SIZE", "TERRIO_HTTP_CACHE_SIZE"):
         monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv(var, "64M")
+    monkeypatch.setenv(var, value)
     fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["full"], EXT=".tif", meta=lambda *_: {"need_bytes": 1},
                            axes=lambda _: {"codec": "none", "dtype": "uint8", "layout": "cog"})
     monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)

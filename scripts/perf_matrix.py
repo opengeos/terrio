@@ -6437,12 +6437,15 @@ def run(args: argparse.Namespace) -> None:
             TERRIO_CACHEMAX=str(512 << 20),  # which terrio reads first
         )
         # One remote cache budget (GDAL's `/vsicurl/` defaults to 16 MB, terrio's to 64 MiB), a
-        # user's own kept: terrio falls back to GDAL's variable, as it does when reading.
-        env["CPL_VSIL_CURL_CACHE_SIZE"] = env.get("CPL_VSIL_CURL_CACHE_SIZE") or str(64 << 20)
-        env["TERRIO_HTTP_CACHE_SIZE"] = env.get("TERRIO_HTTP_CACHE_SIZE") or env["CPL_VSIL_CURL_CACHE_SIZE"]
+        # user's own kept: a variable the user leaves unset takes the other's value, so one set
+        # budget applies to both tools (terrio falls back to GDAL's variable, as it does when reading).
         for var in ("CPL_VSIL_CURL_CACHE_SIZE", "TERRIO_HTTP_CACHE_SIZE"):
-            if not env[var].isdecimal():  # the results record the budget in force, in bytes
-                sys.exit(f"{var}={env[var]!r}: give the remote cache budget as a whole number of bytes")
+            # The results record the budget in force, in bytes: one that terrio parses (a u64).
+            if (v := env.get(var)) and (not v.isdecimal() or int(v) >= 1 << 63):
+                sys.exit(f"{var}={v!r}: give the remote cache budget as a whole number of bytes below 2^63")
+        user = env.get("CPL_VSIL_CURL_CACHE_SIZE") or env.get("TERRIO_HTTP_CACHE_SIZE") or str(64 << 20)
+        env["CPL_VSIL_CURL_CACHE_SIZE"] = env.get("CPL_VSIL_CURL_CACHE_SIZE") or user
+        env["TERRIO_HTTP_CACHE_SIZE"] = env.get("TERRIO_HTTP_CACHE_SIZE") or env["CPL_VSIL_CURL_CACHE_SIZE"]
         # An S3 sample's environment: the server as the endpoint, none of the user's AWS settings.
         s3_env = {**S3_ENV, "AWS_S3_ENDPOINT": f"127.0.0.1:{server.server_address[1]}"}
         names = [f for f in fmt.FIXTURES if not args.only or any(o in f for o in args.only)]
