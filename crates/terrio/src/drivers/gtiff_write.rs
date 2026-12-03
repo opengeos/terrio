@@ -321,6 +321,13 @@ fn jxl_encode(mut data: Vec<u8>, c: &ChunkInfo, p: &CodecParams) -> Result<Vec<u
         t => return Err(Error::Unsupported(format!("JPEG XL is written for Byte and UInt16 data, not {t:?}"))),
     };
     let color = if c.spp == 3 || (c.spp > 3 && p.jxl_rgb) { 3 } else { 1 };
+    // The codestream header counts extra channels as `1 + u(12)`: at most 4096.
+    if c.spp.saturating_sub(color) > 4096 {
+        return Err(Error::Unsupported(format!(
+            "JPEG XL holds at most 4096 extra channels, so {} bands with {color} colour channel(s) are not written",
+            c.spp
+        )));
+    }
     let extra = (0..c.spp.saturating_sub(color))
         .map(|i| if i < 64 && p.jxl_alpha >> i & 1 == 1 { ExtraChannel::Alpha } else { ExtraChannel::Optional })
         .collect();
@@ -6400,6 +6407,9 @@ following conditions:
         // rather than written as an optional channel.
         let options = TiffOptions { compression: Compression::Jxl, tile_size: Some(16), alpha: true, ..Default::default() };
         assert!(matches!(encode(&jxl_raster(66, DataType::U8), &options), Err(Error::Unsupported(_))));
+        // 4098 gray bands: 4097 extra channels overflow the header's 12-bit count and are refused.
+        let options = TiffOptions { compression: Compression::Jxl, tile_size: Some(16), ..Default::default() };
+        assert!(matches!(encode(&jxl_raster(4098, DataType::U8), &options), Err(Error::Unsupported(m)) if m.contains("4096")));
     }
 
     /// Two or four interleaved JPEG components decode, each, as a gray JPEG of the band's samples

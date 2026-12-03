@@ -259,8 +259,9 @@ GDAL's. Lossy JPEG XL can differ from libjxl's by 1 in a few pixels. LERC (`--co
 `LERC_DEFLATE`, `LERC_ZSTD`) and lossless JPEG XL (`JXL`, for Byte and UInt16) are written too.
 Pixel-interleaved JPEG holds 1 to 4 Byte bands (libjpeg's limit): 2 or 4 bands are written as
 GDAL writes them, `PHOTOMETRIC=MINISBLACK` (or `RGB`) with extra samples, each component with the
-luminance tables. Pixel-interleaved JPEG XL holds any number of bands: gray or RGB colour channels
-and the other samples as extra channels (alpha, or optional), as libtiff's codec writes them;
+luminance tables. Pixel-interleaved JPEG XL holds gray or RGB colour channels and up to 4096 other
+samples as extra channels (alpha, or optional), as libtiff's codec writes them: 4 bands are RGBA
+under `PHOTOMETRIC=RGB` and gray with 3 extra channels under `MINISBLACK`;
 LZMA is read, not written. Unsigned samples packed in 9 to 15 or 17 to 31 bits (GDAL's
 `NBITS`, as GDAL writes Sentinel-2's 15-bit bands) are read as UInt16 or UInt32, as GDAL reads them,
 in either bit order (`FillOrder`); packed signed samples and packed samples with a predictor are
