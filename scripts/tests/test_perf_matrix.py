@@ -24,6 +24,8 @@ def _no_user_remote_cache_budget(monkeypatch):
     Args:
         monkeypatch: Scoped environment replacements.
     """
+    monkeypatch.delenv("CPL_VSIL_CURL_CACHE_SIZE", raising=False)
+    monkeypatch.delenv("TERRIO_HTTP_CACHE_SIZE", raising=False)
 
 
 def test_rounds_counts_requests_that_waited_for_the_previous_ones():
