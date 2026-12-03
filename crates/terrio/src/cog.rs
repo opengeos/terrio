@@ -390,6 +390,15 @@ pub(crate) trait WindowSource: Send + Sync {
     fn shared_clone(&self) -> Option<Box<dyn WindowSource>> {
         None
     }
+    /// The bytes of decoded data the source keeps between reads for later ones (a PNG's strip
+    /// of scanlines, the sources a VRT keeps open), which [`WindowSource::release_retained`]
+    /// gives back. Readers that keep sources open count them in their working set.
+    fn retained_bytes(&self) -> usize {
+        0
+    }
+    /// Gives back what [`WindowSource::retained_bytes`] counts; later reads of what was given back
+    /// decode it again.
+    fn release_retained(&mut self) {}
     /// The explicitly tagged source alpha band.
     fn alpha_band(&self) -> Option<usize> {
         None
@@ -581,6 +590,15 @@ impl WindowSource for SharedRaster {
     }
     fn shared_clone(&self) -> Option<Box<dyn WindowSource>> {
         Some(Box::new(self.clone()))
+    }
+    /// 0 while another handle reads the source, rather than waiting for that read.
+    fn retained_bytes(&self) -> usize {
+        self.reader.try_lock().map_or(0, |reader| reader.retained_bytes())
+    }
+    fn release_retained(&mut self) {
+        if let Ok(mut reader) = self.reader.try_lock() {
+            reader.release_retained();
+        }
     }
     fn read_resampled(&mut self, options: &crate::ResampledReadOptions) -> Result<Option<RasterData>> {
         self.lock()?.source_read_resampled(options)
@@ -1378,6 +1396,21 @@ impl LazyRaster {
             return crate::ops::rpc::Rpc::from_tiff_tag(tag).map(Some);
         }
         t.sidecar_rpc()
+    }
+
+    /// The bytes its reader keeps between reads for later ones ([`WindowSource::retained_bytes`]).
+    pub(crate) fn retained_bytes(&self) -> usize {
+        match &self.inner {
+            Inner::Source(_, source) => source.retained_bytes(),
+            Inner::Tiff(_) | Inner::Memory(_) => 0,
+        }
+    }
+
+    /// Gives back what [`LazyRaster::retained_bytes`] counts ([`WindowSource::release_retained`]).
+    pub(crate) fn release_retained(&mut self) {
+        if let Inner::Source(_, source) = &mut self.inner {
+            source.release_retained();
+        }
     }
 
     /// Whether the pixels are read on demand (a GeoTIFF), rather than already in memory.

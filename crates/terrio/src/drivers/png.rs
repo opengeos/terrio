@@ -309,6 +309,31 @@ impl crate::cog::WindowSource for PngWindow {
         self.has_color_table
     }
 
+    /// The strip of scanlines kept for band-subset reads, beyond the one scanline a stream needs.
+    fn retained_bytes(&self) -> usize {
+        let stream = self.stream.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        stream.as_ref().map_or(0, |s| s.row_buf.capacity().saturating_sub(self.line_size))
+    }
+
+    /// Keeps only the strip's last scanline, as the cached row, so the cached rows still end where
+    /// the decoder stands (`cached_start + cached_len == next_row`, which reads rely on).
+    fn release_retained(&mut self) {
+        let line_size = self.line_size;
+        let slot = self.stream.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(s) = slot.as_mut()
+            && s.row_buf.capacity() > line_size
+        {
+            if s.cached_len > 1 {
+                let last = s.cached_len - 1;
+                s.row_buf.copy_within(last * line_size..(last + 1) * line_size, 0);
+                s.cached_start += last;
+                s.cached_len = 1;
+            }
+            s.row_buf.truncate(line_size);
+            s.row_buf.shrink_to_fit();
+        }
+    }
+
     fn overviews(&self) -> Vec<(usize, usize)> {
         Vec::new()
     }
