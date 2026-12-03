@@ -553,7 +553,10 @@ supported; in-memory-only opens cannot access external `.ige` spill files or ext
 Reduced-resolution overviews are exposed in GDAL's order from internal `Eimg_Layer_SubSample`
 layers (`RRDNamesList` or direct children), and for local files from external `.rrd` and HFA
 `.aux` sidecars (including renamed `.img`/`.rrd` pairs) or, when no HFA overviews are present,
-external GeoTIFF `.ovr` sidecars.
+external GeoTIFF `.ovr` sidecars. The metadata the file holds is read as GDAL reads it: the
+dataset's items from the root's `GDAL_MetaData` table, and for each band the layer's name as its
+description, its items from the layer's `GDAL_MetaData` table and its `LAYER_TYPE`; only a layer's
+`Descriptor_Table` holds its color table and attribute table.
 
 Raw-layout rasters (SRTM HGT tiles, EHdr, ENVI, SAGA, ERS, Idrisi and Surfer 6 binary grids) are
 read in place, as GDAL's raw drivers read them: opening reads the header (for SRTM tiles, only the
