@@ -713,7 +713,9 @@ fn left_out_of_box(key: &str) -> bool {
 /// carriage return is written as a character reference, which an XML reader keeps where it reads
 /// a raw one as a line feed; GDAL reads either form back as a carriage return (measured).
 fn box_xml_text(s: &str) -> String {
-    let kept: String = s.chars().filter(|c| *c >= ' ' || matches!(c, '\t' | '\n' | '\r')).collect();
+    // U+FFFE and U+FFFF are not XML characters either: one would leave the box unreadable.
+    let kept: String =
+        s.chars().filter(|c| (*c >= ' ' || matches!(c, '\t' | '\n' | '\r')) && !matches!(c, '\u{FFFE}' | '\u{FFFF}')).collect();
     common::xml_escape(&kept).replace('\r', "&#13;")
 }
 
@@ -1857,7 +1859,7 @@ mod tests {
     #[test]
     fn gdal_metadata_box_payload_round_trips() {
         let items: Vec<(String, String)> =
-            [("AREA_OR_POINT", "Point"), ("tiffTag_YResolution", "72"), ("K", "a<b & \"c\"\u{1}\t"), ("Corder", "RPCL")]
+            [("AREA_OR_POINT", "Point"), ("tiffTag_YResolution", "72"), ("K", "a<b & \"c\"\u{1}\u{FFFF}\t"), ("Corder", "RPCL")]
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
