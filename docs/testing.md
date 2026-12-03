@@ -1287,8 +1287,9 @@ cold-cache Python contour run at elevation 2500 on the real `usgs_dem.tif` serve
 HTTP, measured when contour still read the whole raster, read 16,384 bytes while opening lazily
 and another 38,182,736 bytes during contour extraction (38,199,120 payload bytes total, two
 range GETs, one source file; 51,486,544-byte file, 214 output contours). Contour
-conformance bounds length per elevation by relative `1e-10` or the reported absolute
-distance tolerance, without an allowance proportional to vertex count.
+conformance compares lines in GDAL's order, vertex by vertex: the Euclidean distance between
+corresponding vertices is bounded by the pixel-scaled tolerance, and vertex counts, IDs,
+elevations and Z must be equal.
 
 The direct zonal bindings use the existing eager raster engine. A cold-cache
 zonal run on the same 51,486,544-byte HTTP-served USGS raster reads 16,384 bytes

@@ -97,7 +97,17 @@ pub fn contour(src: &JsValue, options: JsValue) -> Result<Dataset, JsError> {
         max_field_name: a.max_field_name,
         layer_name: a.layer_name,
     };
-    let layer = lines::contour_lazy(&mut crate::ops::input_lazy_raster(src)?, &options).map_err(js_err)?;
+    // A file's bytes the lazy reader refuses (a TIFF the whole decode reads) are decoded whole.
+    let mut raster = match crate::ops::file_bytes(src) {
+        Some((bytes, name)) if Dataset::lookup(src).is_none() => {
+            match terrio::memory::open_raster_lazy_bytes_or_whole(bytes, &name).map_err(js_err)? {
+                terrio::memory::OpenedRasterBytes::Lazy(r) => r,
+                terrio::memory::OpenedRasterBytes::Whole(ds) => terrio::LazyRaster::from(*ds),
+            }
+        }
+        _ => crate::ops::input_lazy_raster(src)?,
+    };
+    let layer = lines::contour_lazy(&mut raster, &options).map_err(js_err)?;
     Ok(Dataset::from_layers(vec![layer], VectorDriver::GeoJSON))
 }
 
