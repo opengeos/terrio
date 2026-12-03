@@ -435,10 +435,10 @@ pub fn delete_overviews_from_bytes(tiff: &[u8], options: &DeleteOptions) -> Resu
 /// over some extents only (`gdal raster overview refresh`, `gdaladdo
 /// -partial_refresh_from_projwin`). Returns the sizes of the overviews refreshed. Refreshing the
 /// `.ovr` sidecar leaves the source file itself as it is: it may be read-only and of any format
-/// supported for external overviews (partial extent refreshes via `bbox` currently require a
-/// GeoTIFF source). An existing `.msk.ovr` beside it, the overviews of its `.msk` sidecar mask,
-/// is refreshed with it by a whole refresh; a refresh creates none, and one over extents leaves
-/// it as it is.
+/// supported for external overviews, whole or over extents. An existing `.msk.ovr` beside it, the
+/// overviews of its `.msk` sidecar mask, is refreshed with it by a whole refresh; a refresh
+/// creates none, and one over extents leaves it as it is. A refresh over extents, internal or
+/// external, is refused for a raster without a geotransform of its own, as by GDAL.
 pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(usize, usize)>> {
     let file = if options.external { gtiff_update::local_file(path)? } else { gtiff_update::writable_local_file(path)? };
     let mut src = open_source(path, options.external)?;
@@ -449,24 +449,28 @@ pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(us
     if options.external {
         gtiff_update::writable_local_file(&target.to_string_lossy())?;
     }
+    extent_georeferenced(&format!("'{path}'"), &src, options)?;
     // Over an extent, the sidecar keeps its other pixels from the raster's overviews, which are
-    // its internal ones when a GeoTIFF has them. Partial external refresh is currently limited to
-    // GeoTIFF sources (its `attach_managed_ovr` path under `EMPTY_DIR` is GeoTIFF-only).
+    // its internal ones when a GeoTIFF has them.
     if options.external && !options.bbox.is_empty() {
-        if src.driver() != RasterDriver::GTiff {
-            return Err(Error::Unsupported(format!(
-                "partial external overview refresh over an extent is only supported for GeoTIFF sources, not {} ('{path}')",
-                src.driver().name()
-            )));
-        }
-        if parse_file(std::path::Path::new(path))?.dirs.iter().any(Directory::is_overview) {
+        let gtiff = src.driver() == RasterDriver::GTiff;
+        if gtiff && parse_file(std::path::Path::new(path))?.dirs.iter().any(Directory::is_overview) {
             return Err(Error::InvalidArgument(format!(
                 "'{path}' has internal overviews: its external overviews cannot be refreshed over an extent"
             )));
         }
         // Otherwise they are the `.ovr`'s, attached under `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR`
-        // too as the file refreshed (other operations compute every level from the image alone).
+        // too as the file refreshed (other operations compute every level from the image alone),
+        // in place of a VRT's or JPEG 2000 file's own levels. Other formats read it unless the
+        // raster has overviews of its own (an Imagine file) or it does not match the raster.
         src.attach_managed_ovr(path)?;
+        if !gtiff && !src.overviews_are_ovr() {
+            return Err(Error::InvalidArgument(format!(
+                "'{}' is not read as the overviews of '{path}' (the raster has overviews of its own, or the .ovr is unreadable, has \
+                 other bands or another data type): its external overviews cannot be refreshed over an extent",
+                target.display()
+            )));
+        }
     }
     // An existing `.msk.ovr` is refreshed with the `.ovr` when it is refreshed whole; a refresh
     // creates none, and one over an extent leaves it as it is.
@@ -501,9 +505,29 @@ pub fn refresh_overviews_in_bytes(tiff: &[u8], options: &RefreshOptions) -> Resu
         return Err(Error::Unsupported("a GeoTIFF in memory has no external overviews".into()));
     }
     let mut src = LazyRaster::from_tiff_bytes(tiff.to_vec())?.ok_or_else(|| Error::InvalidData("not a TIFF file".into()))?;
+    extent_georeferenced("the GeoTIFF in memory", &src, options)?;
     let mut out = std::io::Cursor::new(tiff.to_vec());
     refresh(&mut out, &mut src, options)?;
     Ok(out.into_inner())
+}
+
+/// Refuses a refresh over extents of a raster without a geotransform of its own (unreferenced,
+/// GCP-only, or a PNG whose world file `EMPTY_DIR` hides): an extent is in georeferenced
+/// coordinates. Internal or external, as GDAL 3.13.3 `gdaladdo --partial-refresh-from-projwin`
+/// refuses it ("Dataset has no geotransform").
+fn extent_georeferenced(label: &str, src: &LazyRaster, options: &RefreshOptions) -> Result<()> {
+    if !options.bbox.is_empty() && !src.has_geo_transform() {
+        // A world file or `.aux.xml` is not read under `EMPTY_DIR`: say so, as the file may have one.
+        let hidden = if crate::config::sidecars_disabled() {
+            " (sidecars such as a world file are not read under TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR)"
+        } else {
+            ""
+        };
+        return Err(Error::InvalidArgument(format!(
+            "{label} has no geotransform{hidden}: its overviews cannot be refreshed over an extent"
+        )));
+    }
+    Ok(())
 }
 
 /// The extent `[min_x, min_y, max_x, max_y]` of a raster, in `crs` (the extent's corners and
@@ -2352,10 +2376,21 @@ fn refresh_with_methods<F: Read + Write + Seek>(
             let (r0, r1) = (dy0 / ch * ch, (dy1.div_ceil(ch) * ch).min(size.1));
             let mut c = compute(&mut srcs, size, r0..r1, prev.as_ref(), l.method, l.data, l.mask, dx0)?;
             if (dx0, dy0, dx1, dy1) != (0, 0, size.0, size.1) {
-                // Outside the region, the overview keeps its pixels.
-                let level = srcs.src.overviews().iter().position(|s| *s == size).ok_or_else(|| {
-                    Error::InvalidData(format!("the raster has no stored overview of {}x{} to keep its pixels from", size.0, size.1))
-                })?;
+                // Outside the region, the overview keeps its pixels: those of the stored level read
+                // from the target's own image, levels of one size told apart by their IFD. A level
+                // whose IFD is unknown stands for its size; one of another image is refused (a
+                // non-TIFF raster reads one image of each size of its `.ovr`).
+                let sizes = srcs.src.overviews();
+                let ifd = targets[k].1;
+                let level = (0..sizes.len())
+                    .filter(|&j| sizes[j] == size)
+                    .find(|&j| srcs.src.tiff_overview_ifd(j).is_none_or(|(_, d)| d == ifd))
+                    .ok_or_else(|| {
+                        Error::InvalidData(format!(
+                            "the raster reads no overview of {}x{} from the image being refreshed to keep its pixels from",
+                            size.0, size.1
+                        ))
+                    })?;
                 let (old, old_mask) = srcs.rows(Some(level), size, r0..r1, None, c.mask.is_some())?;
                 keep_outside(&mut c, &old, old_mask.as_deref(), dx0..dx1, dy0..dy1, srcs.src.band_count());
             }

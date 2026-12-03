@@ -390,6 +390,15 @@ pub(crate) trait WindowSource: Send + Sync {
     fn shared_clone(&self) -> Option<Box<dyn WindowSource>> {
         None
     }
+    /// The bytes of decoded data the source keeps between reads for later ones (a PNG's strip
+    /// of scanlines, the sources a VRT keeps open), which [`WindowSource::release_retained`]
+    /// gives back. Readers that keep sources open count them in their working set.
+    fn retained_bytes(&self) -> usize {
+        0
+    }
+    /// Gives back what [`WindowSource::retained_bytes`] counts; later reads of what was given back
+    /// decode it again.
+    fn release_retained(&mut self) {}
     /// The explicitly tagged source alpha band.
     fn alpha_band(&self) -> Option<usize> {
         None
@@ -405,6 +414,11 @@ pub(crate) trait WindowSource: Send + Sync {
     /// Whether this source carries an external `.ovr` sidecar (through a shared wrapper).
     fn has_sidecar_ovr(&self) -> bool {
         false
+    }
+    /// Whether the overviews this source reads are an external `.ovr`'s: a sidecar it carries, or
+    /// one its driver attaches itself in place of overviews of its own (an Imagine file's).
+    fn overviews_are_ovr(&self) -> bool {
+        self.has_sidecar_ovr()
     }
     /// The rows strips of the full-resolution image are best made of (a multiple of), so that
     /// each block of the files the source reads is read once: by default, its block height.
@@ -582,6 +596,15 @@ impl WindowSource for SharedRaster {
     fn shared_clone(&self) -> Option<Box<dyn WindowSource>> {
         Some(Box::new(self.clone()))
     }
+    /// 0 while another handle reads the source, rather than waiting for that read.
+    fn retained_bytes(&self) -> usize {
+        self.reader.try_lock().map_or(0, |reader| reader.retained_bytes())
+    }
+    fn release_retained(&mut self) {
+        if let Ok(mut reader) = self.reader.try_lock() {
+            reader.release_retained();
+        }
+    }
     fn read_resampled(&mut self, options: &crate::ResampledReadOptions) -> Result<Option<RasterData>> {
         self.lock()?.source_read_resampled(options)
     }
@@ -596,6 +619,9 @@ impl WindowSource for SharedRaster {
     }
     fn has_sidecar_ovr(&self) -> bool {
         self.lock().is_ok_and(|reader| reader.has_sidecar_ovr())
+    }
+    fn overviews_are_ovr(&self) -> bool {
+        self.lock().is_ok_and(|reader| reader.overviews_are_ovr())
     }
     fn block_size(&self) -> Option<(usize, usize)> {
         self.block
@@ -889,7 +915,16 @@ impl LazyRaster {
     /// `TiffReadLimits`) propagate as [`Error::ResourceLimit`], matching GeoTIFF `.tif.ovr` and
     /// `.msk` sidecars.
     pub(crate) fn find_sidecar_ovr(&mut self, path: &str) -> Result<()> {
-        if matches!(self.inner, Inner::Tiff(_)) || crate::config::sidecars_disabled() {
+        if crate::config::sidecars_disabled() {
+            return Ok(());
+        }
+        self.attach_sidecar_ovr(path)
+    }
+
+    /// Attaches the `.ovr` as [`LazyRaster::find_sidecar_ovr`] does, without checking whether
+    /// sidecar probing is enabled.
+    fn attach_sidecar_ovr(&mut self, path: &str) -> Result<()> {
+        if matches!(self.inner, Inner::Tiff(_)) {
             return Ok(());
         }
         let Location::Local(p) = Location::parse(path) else { return Ok(()) };
@@ -974,15 +1009,23 @@ impl LazyRaster {
         Ok(())
     }
 
-    /// Attaches the `.ovr` beside a local GeoTIFF that has no overviews of its own, even under
+    /// Attaches the `.ovr` beside a local raster, even under
     /// `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR`, which keeps an ordinary open from reading it:
     /// for an external refresh over an extent, which keeps that `.ovr`'s pixels outside it
-    /// (`ops::overview`).
+    /// (`ops::overview`). A GeoTIFF's is attached without checking for internal overviews: the
+    /// caller refuses a GeoTIFF that has them first. Another format's is attached as
+    /// [`LazyRaster::find_sidecar_ovr`] attaches it (in place of a VRT's or JPEG 2000 file's own
+    /// levels), unless already attached.
     pub(crate) fn attach_managed_ovr(&mut self, path: &str) -> Result<()> {
-        if let (Inner::Tiff(t), Location::Local(p)) = (&mut self.inner, Location::parse(path)) {
-            let mut ovr = p.into_os_string();
-            ovr.push(".ovr");
-            t.attach_ovr(std::path::Path::new(&ovr), true)?;
+        match (&mut self.inner, Location::parse(path)) {
+            (Inner::Tiff(t), Location::Local(p)) => {
+                let mut ovr = p.into_os_string();
+                ovr.push(".ovr");
+                t.attach_ovr(std::path::Path::new(&ovr), true)?;
+            }
+            (Inner::Tiff(_), _) => (),
+            _ if self.sidecar_ovr.is_some() => (),
+            _ => self.attach_sidecar_ovr(path)?,
         }
         Ok(())
     }
@@ -1380,6 +1423,21 @@ impl LazyRaster {
         t.sidecar_rpc()
     }
 
+    /// The bytes its reader keeps between reads for later ones ([`WindowSource::retained_bytes`]).
+    pub(crate) fn retained_bytes(&self) -> usize {
+        match &self.inner {
+            Inner::Source(_, source) => source.retained_bytes(),
+            Inner::Tiff(_) | Inner::Memory(_) => 0,
+        }
+    }
+
+    /// Gives back what [`LazyRaster::retained_bytes`] counts ([`WindowSource::release_retained`]).
+    pub(crate) fn release_retained(&mut self) {
+        if let Inner::Source(_, source) = &mut self.inner {
+            source.release_retained();
+        }
+    }
+
     /// Whether the pixels are read on demand (a GeoTIFF), rather than already in memory.
     pub fn is_lazy(&self) -> bool {
         matches!(self.inner, Inner::Tiff(_) | Inner::Source(..))
@@ -1498,10 +1556,7 @@ impl LazyRaster {
     /// Returns whether its IFD belongs to the external overview file and its original index.
     pub fn tiff_overview_ifd(&self, overview: usize) -> Option<(bool, usize)> {
         if let Some(ovr) = &self.sidecar_ovr {
-            return ovr.levels.get(overview).and_then(|&(_, idx)| match idx {
-                None => Some((true, 0)),
-                Some(k) => ovr.reader.lock().ok()?.tiff_overview_ifd(k).map(|(_, ifd)| (true, ifd)),
-            });
+            return ovr_level_ifd(&ovr.reader, ovr.levels.get(overview)?.1);
         }
         match &self.inner {
             Inner::Tiff(t) => t.levels.get(overview.checked_add(1)?).map(|level| (level.external.is_some(), level.ifd)),
@@ -1726,6 +1781,13 @@ impl LazyRaster {
     /// Whether a non-TIFF raster has an external `.ovr` sidecar attached.
     pub(crate) fn has_sidecar_ovr(&self) -> bool {
         self.sidecar_ovr.is_some() || matches!(&self.inner, Inner::Source(_, s) if s.has_sidecar_ovr())
+    }
+
+    /// Whether a non-TIFF raster's overviews are an external `.ovr`'s: one attached as a sidecar,
+    /// or one its driver attaches itself (an Imagine file's `.ovr`, which reads otherwise take as
+    /// the file's own overviews).
+    pub(crate) fn overviews_are_ovr(&self) -> bool {
+        self.sidecar_ovr.is_some() || matches!(&self.inner, Inner::Source(_, s) if s.overviews_are_ovr())
     }
 
     /// The tile (or strip) size `(width, height)` of the full-resolution image, when it is read on
@@ -3500,6 +3562,15 @@ pub(crate) fn ovr_path(file: &std::path::Path) -> std::path::PathBuf {
 thread_local! {
     /// Count of `.ovr` sidecar existence checks performed on the current thread, for tests.
     static OVR_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The `.ovr` image a level read from a `.ovr` comes from: `(true, IFD)`, IFD 0 for `None` and the
+/// image of the `.ovr`'s overview `k` for `Some(k)`, which tells levels of one size apart.
+pub(crate) fn ovr_level_ifd(reader: &Mutex<LazyRaster>, level: Option<usize>) -> Option<(bool, usize)> {
+    match level {
+        None => Some((true, 0)),
+        Some(k) => reader.lock().ok()?.tiff_overview_ifd(k).map(|(_, ifd)| (true, ifd)),
+    }
 }
 
 /// Opens a matching TIFF overview sidecar without looking for another pyramid beside it.

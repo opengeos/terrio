@@ -67,8 +67,9 @@ def register_rio_accessor(force: bool = False) -> bool:
     if "rioxarray" in sys.modules and not force:
         return False
     # `.rio` shares the state of `.terrio`: both see the same
-    _xarray.DataArray.rio = _StateCachedAccessor("terrio", TerrioArray)  # type: ignore[attr-defined]
-    _xarray.Dataset.rio = _StateCachedAccessor("terrio", TerrioDataset)  # type: ignore[attr-defined]
+    # With rioxarray installed, its typed `.rio` accessors make this an assignment of another type.
+    _xarray.DataArray.rio = _StateCachedAccessor("terrio", TerrioArray)  # type: ignore[attr-defined,assignment,unused-ignore]
+    _xarray.Dataset.rio = _StateCachedAccessor("terrio", TerrioDataset)  # type: ignore[attr-defined,assignment,unused-ignore]
     return True
 
 
