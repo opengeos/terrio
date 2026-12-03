@@ -74,6 +74,8 @@ mod hecras_driver;
 mod hecras_results;
 #[path = "../hecras_synthetic.rs"]
 mod hecras_synthetic;
+#[path = "../hfa_band_metadata.rs"]
+mod hfa_band_metadata;
 #[path = "../hyperspectral.rs"]
 mod hyperspectral;
 #[path = "../identify_features.rs"]

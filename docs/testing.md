@@ -4301,6 +4301,45 @@ cargo test -p terrio --lib drivers::gpkg::tests
 python scripts/conformance.py ../terrio-data --only gpkg-tiles --strict
 ```
 
+### PNG and JPEG reads
+
+The `png-jpeg-reads` conformance suite (`scripts/compare_png_jpeg_with_gdal.py`) compares
+terrio's lazy PNG and JPEG reads with GDAL's, with a tolerance of 0. It needs `osgeo`, NumPy and
+the terrio Python bindings, but no downloaded data: GDAL writes its inputs in a temporary
+directory.
+
+- JPEG: baseline and progressive (`PROGRESSIVE=ON`) grayscale and 4:2:0 files of 1031 x 773,
+  255 x 255, 256 x 255 and 254 x 256 (around the size where the first DCT-scaled overview
+  appears), and 4:2:0 strips of 1024 x 1, 1024 x 2, 1024 x 3, 1 x 1024, 2 x 1024, 3 x 1024 and
+  5 x 1024. GDAL writes only 4:2:0 and no restart interval, so 4:2:2, 4:4:0, 4:4:4 and
+  restart-interval files are committed `cjpeg` output in `crates/terrio/tests/data/jpeg_sampling`
+  (its README reproduces them byte for byte).
+- Progressive smoothing: GDAL's progressive files with whole scans removed by the script (DC only,
+  an unrefined DC, unrefined AC, omitted luma AC 6-63, omitted chroma AC), on 4:2:0 sizes whose
+  luma block-row count is odd (40 x 17, 37 x 40, 299 x 105, 1031 x 773), plus the two `jpegtran`
+  fixtures of `crates/terrio/tests/data/progressive_smoothing`. GDAL fails on any libjpeg
+  warning, so these remain valid progressions. libjpeg-turbo smooths these color files, and
+  `djpeg -nosmooth` output differs from them. On the grayscale files with removed scans,
+  libjpeg-turbo's output equals `djpeg -nosmooth`; terrio's equals GDAL's.
+- PNG: 1, 2, 4, 8 and 16-bit grayscale (8 and 16-bit also with a `tRNS` nodata value), 8 and
+  16-bit gray+alpha, RGB and RGBA, 8 and 4-bit palettes with `tRNS` alpha, and an Adam7 RGB file
+  the script writes itself, as GDAL does not write interlaced PNGs.
+- Sidecars: a PNG with GDAL's `.ovr`, `.msk` and `.msk.ovr`, and a JPEG with an `.ovr`, whose
+  levels replace the DCT-scaled ones.
+
+Each file is compared on size, bands, data type, overview sizes, nodata, color table, file set
+(`dataset_files` against `GetFileList()`, as sets), whether terrio reads it lazily (every file but
+the Adam7 PNG), every band's mask, and every sample of the whole raster, a window read forward
+and another backward on the same open raster, a single-band window, every overview
+(`GetOverview(i)`) and a window of the first. With GDAL 3.12.1 (libjpeg-turbo 3.1.2, libpng
+1.6.54) all 84 files are identical. The file set's order is not compared; `tests/file_list.rs`
+and `tests/external_overviews.rs` pin GDAL's order.
+
+```sh
+python scripts/compare_png_jpeg_with_gdal.py
+python scripts/conformance.py ../terrio-data --only png-jpeg-reads --strict
+```
+
 ### GeoPackage feature pages
 
 The `gpkg-paging` conformance suite compares the real `countries.gpkg` with GDAL
