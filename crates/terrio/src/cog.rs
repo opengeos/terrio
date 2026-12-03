@@ -3531,12 +3531,6 @@ thread_local! {
     static OVR_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Opens a matching TIFF overview sidecar without looking for another pyramid beside it.
-///
-/// Missing, unreadable, corrupt, or band/type-mismatched `.ovr` files return `Ok(None)`.
-/// Security and resource-limit refusals ([`Error::is_resource_refusal`], including
-/// `TERRIO_MAX_DECLARED_BYTES`, `TERRIO_MAX_BANDS`, and `TiffReadLimits`) are propagated rather
-/// than silently discarded, matching GeoTIFF `.tif.ovr` and `.msk` sidecar policy.
 /// The `.ovr` image a level read from a `.ovr` comes from: `(true, IFD)`, IFD 0 for `None` and the
 /// image of the `.ovr`'s overview `k` for `Some(k)`, which tells levels of one size apart.
 pub(crate) fn ovr_level_ifd(reader: &Mutex<LazyRaster>, level: Option<usize>) -> Option<(bool, usize)> {
@@ -3546,6 +3540,12 @@ pub(crate) fn ovr_level_ifd(reader: &Mutex<LazyRaster>, level: Option<usize>) ->
     }
 }
 
+/// Opens a matching TIFF overview sidecar without looking for another pyramid beside it.
+///
+/// Missing, unreadable, corrupt, or band/type-mismatched `.ovr` files return `Ok(None)`.
+/// Security and resource-limit refusals ([`Error::is_resource_refusal`], including
+/// `TERRIO_MAX_DECLARED_BYTES`, `TERRIO_MAX_BANDS`, and `TiffReadLimits`) are propagated rather
+/// than silently discarded, matching GeoTIFF `.tif.ovr` and `.msk` sidecar policy.
 pub(crate) fn open_ovr(
     path: &std::path::Path,
     samples: (usize, DataType, bool),
