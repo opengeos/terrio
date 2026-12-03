@@ -879,15 +879,15 @@ pub(crate) fn is_jpeg2000(b: &[u8]) -> bool {
     b.starts_with(&[0, 0, 0, 0x0c, b'j', b'P', b' ', b' ', 0x0d, 0x0a, 0x87, 0x0a]) || b.starts_with(openjp2::J2K_CODESTREAM_MAGIC)
 }
 
-/// Boxes before `jp2c` (and `xml ` boxes after it) and the `(start, end)` byte span of the `jp2c`
-/// payload.
+/// Boxes before `jp2c` (and a GDAL metadata box after it) and the `(start, end)` byte span of the
+/// `jp2c` payload.
 struct HeaderBoxes {
     bytes: Vec<u8>,
     codestream_span: Option<(u64, u64)>,
 }
 
-/// Reads the boxes of a JP2 file before its codestream (`jp2c`), and the `xml ` boxes after it, as
-/// a buffer of boxes that [`boxes`] parses, together with the `(start, end)` byte range of the
+/// Reads the boxes of a JP2 file before its codestream (`jp2c`), and the first GDAL metadata box
+/// after it when none came before, as a buffer of boxes that [`boxes`] parses, together with the `(start, end)` byte range of the
 /// `jp2c` payload, without reading the codestream.
 fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
     use std::io::SeekFrom;
@@ -920,8 +920,12 @@ fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
             let end = pos.saturating_add(total).min(len);
             jp2c = Some((pos + header, end));
             // GDAL reads the top-level boxes after the codestream too (`GDALJP2Metadata::ReadBoxes`,
-            // measured with GDAL 3.12.1): terrio keeps their `xml ` boxes. A file that ends with
-            // its codestream, as most do, costs no further read.
+            // measured with GDAL 3.12.1), where terrio looks for the GDAL metadata box alone: not
+            // at all when one came before, as GDAL takes the first. A file that ends with its
+            // codestream, as most do, costs no further read.
+            if boxes(&out).iter().any(|(t, p)| t == b"xml " && p.starts_with(GDAL_METADATA_BOX)) {
+                break;
+            }
             pos = end;
             continue;
         }
@@ -929,9 +933,27 @@ fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
         if end > len {
             break;
         }
-        // Metadata boxes are small; a box larger than this is not one terrio reads. After the
-        // codestream, only `xml ` boxes are kept.
-        if total <= 64 << 20 && (jp2c.is_none() || &h[4..8] == b"xml ") {
+        // After the codestream, only the first GDAL metadata box is kept: other boxes are
+        // skipped by their headers, and an `xml ` box's payload is read only once it starts as
+        // that box does.
+        if jp2c.is_some() {
+            if &h[4..8] == b"xml " && total <= 64 << 20 && total >= header + GDAL_METADATA_BOX.len() as u64 {
+                let mut start = vec![0u8; GDAL_METADATA_BOX.len()];
+                r.seek(SeekFrom::Start(pos + header))?;
+                r.read_exact(&mut start)?;
+                if start == GDAL_METADATA_BOX {
+                    let mut b = vec![0u8; total as usize];
+                    r.seek(SeekFrom::Start(pos))?;
+                    r.read_exact(&mut b)?;
+                    out.extend(b);
+                    break;
+                }
+            }
+            pos = end;
+            continue;
+        }
+        // Metadata boxes are small; a box larger than this is not one terrio reads.
+        if total <= 64 << 20 {
             let mut b = vec![0u8; total as usize];
             r.seek(SeekFrom::Start(pos))?;
             r.read_exact(&mut b)?;
@@ -1849,6 +1871,13 @@ mod tests {
             gdal_metadata_box(&jp2_box(b"xml ", &gdal_metadata_box_payload(&spaced).unwrap())),
             vec![(String::new(), spaced.to_vec())]
         );
+        // A value's leading whitespace is not read back, as GDAL 3.12.1 does not read it back
+        // ("  x" and "\ty" read as "x" and "y", trailing whitespace kept; measured).
+        let leading = [("L".to_string(), " \tx ".to_string())];
+        assert_eq!(
+            gdal_metadata_box(&jp2_box(b"xml ", &gdal_metadata_box_payload(&leading).unwrap())),
+            vec![(String::new(), vec![("L".to_string(), "x ".to_string())])]
+        );
         // A box terrio could not read back is not written.
         let many: Vec<(String, String)> = (0..MAX_GDAL_METADATA_ELEMENTS).map(|i| (format!("K{i}"), String::new())).collect();
         assert!(gdal_metadata_box_payload(&many).is_none());
@@ -1899,15 +1928,27 @@ mod tests {
         assert_eq!(plain.codestream_span, Some((28, 32)));
 
         let free = jp2_box(b"free", &[0; 1000]);
-        let xml = jp2_box(b"xml ", b"<GDALMultiDomainMetadata/>");
+        let other = jp2_box(b"xml ", &[b'x'; 1000]);
+        let xml = jp2_box(b"xml ", b"<GDALMultiDomainMetadata></GDALMultiDomainMetadata>");
         let mut trailing = file.clone();
-        trailing.extend(&free);
-        trailing.extend(&xml);
+        for b in [&free, &other, &xml, &xml] {
+            trailing.extend(b);
+        }
         let (boxes, bytes) = scan(&trailing);
-        // A header per trailing box, and the `xml ` box read whole: the `free` payload is not read.
-        assert_eq!(bytes, plain_bytes + 8 + 8 + xml.len() as u64);
+        // A header per trailing box up to the first GDAL metadata box, the first 25 payload bytes
+        // of each `xml ` box, and that box read whole: no other payload, and nothing after it.
+        assert_eq!(bytes, plain_bytes + 8 + (8 + 25) + (8 + 25) + xml.len() as u64);
         assert_eq!(boxes.codestream_span, plain.codestream_span);
-        assert!(boxes.bytes.ends_with(&xml) && !boxes.bytes.windows(4).any(|w| w == b"free"));
+        assert!(boxes.bytes.ends_with(&xml) && !boxes.bytes.ends_with(&[xml.clone(), xml.clone()].concat()));
+        assert!(!boxes.bytes.windows(4).any(|w| w == b"free") && !boxes.bytes.windows(4).any(|w| w == b"xxxx"));
+
+        // A GDAL metadata box before the codestream: nothing after the codestream is read.
+        let mut before = jp2_box(b"ftyp", b"jp2 \0\0\0\0jp2 ");
+        before.extend(&xml);
+        before.extend(jp2_box(b"jp2c", &[0xff, 0x4f, 0xff, 0x51]));
+        let (_, before_bytes) = scan(&before);
+        before.extend(&free);
+        assert_eq!(scan(&before).1, before_bytes);
     }
 
     /// Eager JPEG 2000 reads retain their precision metadata (GDAL 3.13.3 NBITS).

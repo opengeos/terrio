@@ -418,7 +418,9 @@ default-domain items in that box rather than in the sidecar, as GDAL does: witho
 resolution box, which terrio does not write). Control characters other than tab, line feed and
 carriage return are dropped from the box, as GDAL drops them; in keys, those three are written
 as character references. A raw tab, line feed or carriage return in a key of a box GDAL wrote
-reads as a space, as XML attribute values do, where GDAL keeps it. `QUALITY` is a percentage of uncompressed size, as in
+reads as a space, as XML attribute values do, where GDAL keeps it. Leading whitespace of a value
+is not read back, as GDAL does not read it back either. `QUALITY` is a percentage of
+uncompressed size, as in
 [GDAL's JP2OpenJPEG driver](https://gdal.org/en/stable/drivers/raster/jp2openjpeg.html#creation-options),
 not a PSNR target: 25 requests roughly one quarter of the uncompressed size. Supply one
 percentage or up to 100 strictly increasing comma-separated percentages for progressive
