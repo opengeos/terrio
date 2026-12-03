@@ -449,13 +449,7 @@ pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(us
     if options.external {
         gtiff_update::writable_local_file(&target.to_string_lossy())?;
     }
-    // An extent is in georeferenced coordinates, which a raster without a geotransform of its own
-    // (unreferenced, GCP-only, or a PNG whose world file `EMPTY_DIR` hides) does not have: refused,
-    // internal or external, as by GDAL 3.13.3 `gdaladdo --partial-refresh-from-projwin` ("Dataset
-    // has no geotransform").
-    if !options.bbox.is_empty() && !src.has_geo_transform() {
-        return Err(Error::InvalidArgument(format!("'{path}' has no geotransform: its overviews cannot be refreshed over an extent")));
-    }
+    extent_georeferenced(&format!("'{path}'"), &src, options)?;
     // Over an extent, the sidecar keeps its other pixels from the raster's overviews, which are
     // its internal ones when a GeoTIFF has them.
     if options.external && !options.bbox.is_empty() {
@@ -511,9 +505,21 @@ pub fn refresh_overviews_in_bytes(tiff: &[u8], options: &RefreshOptions) -> Resu
         return Err(Error::Unsupported("a GeoTIFF in memory has no external overviews".into()));
     }
     let mut src = LazyRaster::from_tiff_bytes(tiff.to_vec())?.ok_or_else(|| Error::InvalidData("not a TIFF file".into()))?;
+    extent_georeferenced("the GeoTIFF in memory", &src, options)?;
     let mut out = std::io::Cursor::new(tiff.to_vec());
     refresh(&mut out, &mut src, options)?;
     Ok(out.into_inner())
+}
+
+/// Refuses a refresh over extents of a raster without a geotransform of its own (unreferenced,
+/// GCP-only, or a PNG whose world file `EMPTY_DIR` hides): an extent is in georeferenced
+/// coordinates. Internal or external, as GDAL 3.13.3 `gdaladdo --partial-refresh-from-projwin`
+/// refuses it ("Dataset has no geotransform").
+fn extent_georeferenced(label: &str, src: &LazyRaster, options: &RefreshOptions) -> Result<()> {
+    if !options.bbox.is_empty() && !src.has_geo_transform() {
+        return Err(Error::InvalidArgument(format!("{label} has no geotransform: its overviews cannot be refreshed over an extent")));
+    }
+    Ok(())
 }
 
 /// The extent `[min_x, min_y, max_x, max_y]` of a raster, in `crs` (the extent's corners and
