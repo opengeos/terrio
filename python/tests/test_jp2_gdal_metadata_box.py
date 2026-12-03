@@ -36,9 +36,7 @@ def test_write_metadata_round_trips(tmp_path):
     copy = tmp_path / "copy.jp2"
     terrio.open_raster(str(source)).write(str(copy), options={"WRITE_METADATA": "YES"})
     assert b"<GDALMultiDomainMetadata>" in copy.read_bytes()
-    # The item is in the box, not in a sidecar; read without any sidecar, it comes from the box.
+    # The items are in the box alone: no sidecar is written, so the read below comes from the box.
     sidecar = tmp_path / "copy.jp2.aux.xml"
-    if sidecar.exists():
-        assert "DS_KEY" not in sidecar.read_text()
-    sidecar.unlink(missing_ok=True)
+    assert not sidecar.exists(), "WRITE_METADATA=YES should leave the items out of the sidecar"
     assert ("DS_KEY", "ds_value") in terrio.open_raster(str(copy)).metadata
