@@ -895,6 +895,10 @@ pub(crate) fn is_jpeg2000(b: &[u8]) -> bool {
     b.starts_with(&[0, 0, 0, 0x0c, b'j', b'P', b' ', b' ', 0x0d, 0x0a, 0x87, 0x0a]) || b.starts_with(openjp2::J2K_CODESTREAM_MAGIC)
 }
 
+/// The most top-level boxes after the codestream looked at for a GDAL metadata box, so that a file
+/// of many small trailing boxes costs a bounded number of reads.
+const MAX_TRAILING_BOXES: usize = 64;
+
 /// Boxes before `jp2c` (and a GDAL metadata box after it) and the `(start, end)` byte span of the
 /// `jp2c` payload.
 struct HeaderBoxes {
@@ -912,9 +916,11 @@ fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
     let mut jp2c = None;
     // Whether a GDAL metadata box came before the codestream, read or (over the size cap) not.
     let mut gdal_box_before = false;
+    // The boxes after the codestream looked at, each a read (an HTTP request for a remote file).
+    let mut trailing = 0;
     // Whether the payload of the box at `pos` starts as a GDAL metadata box does.
-    let starts_as_gdal_box = |r: &mut dyn codec::ReadSeek, payload: u64, total: u64| -> Result<bool> {
-        if total < GDAL_METADATA_BOX.len() as u64 {
+    let starts_as_gdal_box = |r: &mut dyn codec::ReadSeek, payload: u64, payload_len: u64| -> Result<bool> {
+        if payload_len < GDAL_METADATA_BOX.len() as u64 {
             return Ok(false);
         }
         let mut start = vec![0u8; GDAL_METADATA_BOX.len()];
@@ -965,6 +971,10 @@ fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
         // skipped by their headers, and an `xml ` box's payload is read only once it starts as
         // that box does.
         if jp2c.is_some() {
+            trailing += 1;
+            if trailing > MAX_TRAILING_BOXES {
+                break;
+            }
             if &h[4..8] == b"xml " && starts_as_gdal_box(r, pos + header, total - header)? {
                 // Over the size cap it is still the first GDAL metadata box, which GDAL takes.
                 if total <= 64 << 20 {
@@ -2018,6 +2028,23 @@ mod tests {
         let (boxes, bytes) = scan(&after);
         assert!(!boxes.bytes.ends_with(&xml));
         assert_eq!(bytes, plain_bytes + 8 + 25);
+
+        // At most MAX_TRAILING_BOXES boxes after the codestream are looked at.
+        let tiny = jp2_box(b"free", &[]);
+        let mut many = file.clone();
+        for _ in 0..MAX_TRAILING_BOXES {
+            many.extend(&tiny);
+        }
+        let mut found = many.clone();
+        found.extend(&xml);
+        assert!(!scan(&found).0.bytes.ends_with(&xml));
+        assert_eq!(scan(&found).1, plain_bytes + 8 * MAX_TRAILING_BOXES as u64 + 8);
+        let mut within = file.clone();
+        for _ in 1..MAX_TRAILING_BOXES {
+            within.extend(&tiny);
+        }
+        within.extend(&xml);
+        assert!(scan(&within).0.bytes.ends_with(&xml));
     }
 
     /// Eager JPEG 2000 reads retain their precision metadata (GDAL 3.13.3 NBITS).
