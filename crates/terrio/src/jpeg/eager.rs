@@ -56,7 +56,12 @@ pub(super) fn decode_frame(data: &[u8], color: Color) -> Result<(usize, usize, V
                 if frame.is_some() {
                     return Err("multiple JPEG frame headers".into());
                 }
-                let Frame { width, height, comps: metas } = parse_frame(seg)?;
+                // The whole-image decoder reports other precisions as invalid data, as it always
+                // has; the lazy parser keeps `parse_frame`'s `Unsupported`.
+                let Frame { width, height, comps: metas } = parse_frame(seg).map_err(|e| match e {
+                    DecodeError::Unsupported(message) => DecodeError::InvalidData(message),
+                    e => e,
+                })?;
                 let mut comps: Vec<Component> =
                     metas.iter().map(|c| Component { h: c.h, v: c.v, tq: c.tq, bw: 0, bh: 0, w: 0, hgt: 0, plane: Vec::new() }).collect();
                 let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);

@@ -128,7 +128,7 @@ pub(super) fn scan_components(seg: &[u8], comps: &[CompMeta]) -> Result<Vec<(usi
 }
 
 /// Latches the quantization table of each component of `scan` that enters a scan for the first
-/// time, as libjpeg-turbo's `latch_quant_tables` (`jdinput.c`) does, so that a later `DQT`
+/// time, with the behaviour (not the code) of libjpeg-turbo's `latch_quant_tables` (`jdinput.c`), so that a later `DQT`
 /// redefining the slot does not alter a component already being decoded.
 pub(super) fn latch_quant_tables(
     latched: &mut [Option<[u16; 64]>],

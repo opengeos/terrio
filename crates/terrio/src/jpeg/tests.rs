@@ -1,3 +1,24 @@
+// SPDX-FileCopyrightText: Copyright (C) 1991-1998, Thomas G. Lane.
+// SPDX-FileCopyrightText: Modification developed 2002-2018 by Guido Vollbeding.
+// SPDX-FileCopyrightText: Copyright (C) 2015, 2020, 2022, 2026, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 1991-1996, Thomas G. Lane.
+// SPDX-FileCopyrightText: Copyright 2009 Pierre Ossman <ossman@cendio.se> for Cendio AB
+// SPDX-FileCopyrightText: Copyright (C) 2010, 2015-2016, 2022, 2024-2026, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 2015, Google, Inc.
+// SPDX-FileCopyrightText: Copyright (C) 2019-2020, Arm Limited.
+// SPDX-FileCopyrightText: Copyright (C) 1991-1997, Thomas G. Lane.
+// SPDX-FileCopyrightText: Modified 2011 by Guido Vollbeding.
+// SPDX-FileCopyrightText: Copyright (C) 2009, 2011-2012, 2014-2015, 2022, 2024-2025, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 2013, Linaro Limited.
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT AND IJG
+//
+// The reference transforms in `mod reference` are derived from (translated to Rust and modified):
+//   libjpeg-turbo 3.2.1:
+//     src/jidctint.c
+//     src/jdsample.c
+//     src/jdcolor.c
+
 use super::*;
 
 /// The decoder's output stages as first written: the reference of the faster ones.
@@ -282,6 +303,19 @@ fn scan_with_an_invalid_table_selector_is_an_error() {
     bytes[sos + 6] = 0x44;
     let err = decode(&bytes, Color::Auto).err().unwrap();
     assert!(matches!(&err, super::DecodeError::InvalidData(message) if message.contains("selector")), "{err}");
+}
+
+/// The whole-image decoder reports a frame of another precision (a 12-bit `SOF1`) as invalid data.
+#[test]
+fn twelve_bit_frame_is_invalid_data_to_the_whole_image_decoder() {
+    let mut bytes = Vec::new();
+    jpeg_encoder::Encoder::new(&mut bytes, 75).encode(&[128; 64], 8, 8, jpeg_encoder::ColorType::Luma).unwrap();
+    // SOF0: the marker, its length, then the sample precision.
+    let sof = bytes.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+    bytes[sof + 1] = 0xc1;
+    bytes[sof + 4] = 12;
+    let err = decode(&bytes, Color::Auto).err().unwrap();
+    assert!(matches!(&err, super::DecodeError::InvalidData(message) if message.contains("12-bit")), "{err}");
 }
 
 /// Pseudo-random bytes from `seed`.

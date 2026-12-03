@@ -914,6 +914,7 @@ Terrio files derived from libjpeg-turbo source files (each file's header names t
   crates/terrio/src/jpeg/markers.rs
   crates/terrio/src/jpeg/smooth.rs
   crates/terrio/src/jpeg/stream.rs
+  crates/terrio/src/jpeg/tests.rs (its reference transforms)
 
 The copyright notices of those source files:
   Copyright (C) 1991-1998, Thomas G. Lane.
