@@ -303,14 +303,11 @@ fn webp_encode(data: Vec<u8>, chunk: &ChunkInfo, options: &CodecParams) -> Resul
         .map_err(|error| Error::InvalidData(format!("WebP: {error}")))
 }
 
-/// The most extra channels a JPEG XL codestream holds: its header counts them as `1 + u(12)`.
-pub(crate) const JXL_MAX_EXTRA_CHANNELS: usize = super::jxl_encoder::MAX_EXTRA_CHANNELS;
-
 /// Encodes a chunk as a lossless JPEG XL codestream of 8 or 16 bits: gray or RGB colour channels,
 /// then the other samples of a pixel as extra channels (alpha, or optional), as libtiff's JPEG XL
 /// codec writes them for GDAL 3.13.3.
 fn jxl_encode(mut data: Vec<u8>, c: &ChunkInfo, p: &CodecParams) -> Result<Vec<u8>> {
-    use super::jxl_encoder::ExtraChannel;
+    use super::jxl_encoder::{ExtraChannel, MAX_EXTRA_CHANNELS};
     use zune_core::bit_depth::BitDepth;
     use zune_core::colorspace::ColorSpace;
     let depth = match c.t {
@@ -325,9 +322,9 @@ fn jxl_encode(mut data: Vec<u8>, c: &ChunkInfo, p: &CodecParams) -> Result<Vec<u
         t => return Err(Error::Unsupported(format!("JPEG XL is written for Byte and UInt16 data, not {t:?}"))),
     };
     let color = if c.spp >= 3 && p.jxl_rgb { 3 } else { 1 };
-    if c.spp.saturating_sub(color) > JXL_MAX_EXTRA_CHANNELS {
+    if c.spp.saturating_sub(color) > MAX_EXTRA_CHANNELS {
         return Err(Error::Unsupported(format!(
-            "JPEG XL holds at most {JXL_MAX_EXTRA_CHANNELS} extra channels, so {} bands with {color} colour channel(s) are not written",
+            "JPEG XL holds at most {MAX_EXTRA_CHANNELS} extra channels, so {} bands with {color} colour channel(s) are not written",
             c.spp
         )));
     }
@@ -6520,6 +6517,16 @@ following conditions:
             let jpeg = jpeg_encode_components(&data, &chunk, quality).unwrap();
             let natural = libjpeg_luma_table(quality);
             let expected: Vec<u8> = ZIGZAG.iter().map(|&i| natural[i] as u8).collect();
+            if quality == 75 {
+                // The DQT of GDAL 3.13.3's 2-band JPEG GeoTIFF at its default quality, 75
+                // (`gdal_create -co COMPRESS=JPEG`, its JPEGTables), in zigzag order.
+                const GDAL_Q75: [u8; 64] = [
+                    8, 6, 6, 7, 6, 5, 8, 7, 7, 7, 9, 9, 8, 10, 12, 20, 13, 12, 11, 11, 12, 25, 18, 19, 15, 20, 29, 26, 31, 30, 29, 26, 28,
+                    28, 32, 36, 46, 39, 32, 34, 44, 35, 28, 28, 40, 55, 41, 44, 48, 49, 52, 52, 52, 31, 39, 57, 61, 56, 50, 60, 46, 51, 52,
+                    50,
+                ];
+                assert_eq!(expected, GDAL_Q75);
+            }
             // Every table of every DQT segment.
             let mut found = Vec::new();
             let mut pos = 2;

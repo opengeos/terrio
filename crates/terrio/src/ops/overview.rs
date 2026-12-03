@@ -1068,13 +1068,15 @@ fn ovr_planar(bands: usize, compression: Compression, alpha: Option<usize>, extr
 }
 
 /// Whether the writer interleaves `bands` JPEG XL bands: a gray channel and at most
-/// [`gw::JXL_MAX_EXTRA_CHANNELS`] extra channels fit a codestream, and the writer takes alpha
-/// among the first 64 extra samples only. Both views of alpha are checked: the level's
+/// [`crate::drivers::jxl_encoder::MAX_EXTRA_CHANNELS`] extra channels fit a codestream, and the
+/// writer takes alpha among the first 64 extra samples only. Both views of alpha are checked: the level's
 /// `ExtraSamples` (`extra`, which the writer checks), and GDAL's alpha band `alpha` (from 0),
 /// which may be marked by its colour interpretation alone. Band 64 is the 64th extra sample of a
 /// gray image, so the band check is stricter than needed for RGB, which is safe.
 fn jxl_interleavable(bands: usize, alpha: Option<usize>, extra: &[u16]) -> bool {
-    bands <= 1 + gw::JXL_MAX_EXTRA_CHANNELS && alpha.is_none_or(|a| a <= 64) && !extra.iter().skip(64).any(|e| matches!(e, 1 | 2))
+    bands <= 1 + crate::drivers::jxl_encoder::MAX_EXTRA_CHANNELS
+        && alpha.is_none_or(|a| a <= 64)
+        && !extra.iter().skip(64).any(|e| matches!(e, 1 | 2))
 }
 
 /// The band GDAL takes as an alpha band (its color interpretation, which `GDAL_METADATA` may
