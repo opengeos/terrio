@@ -549,8 +549,8 @@ where a sample reads a file's bytes more than once and the file fits one budget 
 Reading 16 boxes of the 54 MiB `poly_wkb_rg64k_zstd_bbox_sorted` GeoParquet file over HTTP, GDAL
 3.13.3 transferred 692 MiB in 90 requests at its default and 54 MiB, the file once, in 6 with 64
 MiB; terrio transferred 53 MiB in 39 requests at its default and 306 MiB in 323 with 16 MB. Results
-files without `remote_cache_bytes` gave GDAL its 16 MB. In a quick run of the GeoParquet fixtures
-over HTTP, the one budget left terrio's bytes and requests as they were and cut GDAL's bytes 2.3 to
+files without `remote_cache_bytes` gave GDAL its 16 MB default, unless `CPL_VSIL_CURL_CACHE_SIZE`
+was set in the environment. In a quick run of the GeoParquet fixtures over HTTP, the one budget left terrio's bytes and requests as they were and cut GDAL's bytes 2.3 to
 16 times on `bbox16` and `threads1` and 2.7 to 7.8 times on `threads4`, and its single-box requests
 by up to 2. The geometric mean of terrio's time over GDAL's (provisional; load average 0.5 before,
 3.7 after) went from 0.19 to 0.40 on `bbox16` and from 0.23 to 0.47 on `threads4`. GDAL's counts
