@@ -222,6 +222,12 @@ harness = false
 name = "xlsx_workbook"
 required-features = ["xlsx"]
 
+# The `rust` tool of scripts/perf_matrix.py: its reads through the Rust API (GeoTIFF, Zarr and GeoParquet).
+[[example]]
+name = "perf_matrix_reader"
+required-features = ["parquet"]
+test = true
+
 # Integration tests. Most are modules of one binary (tests/merged/main.rs). A file that sets driver
 # allow-lists, environment variables, configuration or CRS settings, reads process-wide counters,
 # installs a global allocator, measures the process's memory, runs its own test binary again, or is

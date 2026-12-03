@@ -21,6 +21,8 @@ time ratios by axis, so a round of optimization starts from the slow areas, not 
 
 `--base DIR` times a second terrio build (`pip install --target DIR` of its wheel) in the same
 run, interleaved with this one and GDAL: the report then gives this build's time against the base.
+`--rust PROGRAM` times the same reads through terrio's Rust API, without Python (geotiff, zarr and
+geoparquet; PROGRAM: `cargo build --release -p terrio --example perf_matrix_reader`).
 
 Formats: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv,
 geopackage-tiles (GeoPackage tile pyramids, PNG and WebP files), grib, netcdf, hdf5 (a variable
@@ -6319,6 +6321,130 @@ def rewarm(path: Path) -> None:
                 pass
 
 
+RUST_FORMATS = ("geotiff", "zarr", "geoparquet")  # the formats the `rust` tool (`--rust`) reads
+
+
+def rust_spec(spec: dict) -> dict:
+    """What the `rust` tool's program (`crates/terrio/examples/perf_matrix_reader.rs`) reads for a case.
+
+    The items are the format's `reader`'s, in order: GeoTIFF's windows, whole raster and
+    decimation by 8 (`overview`); Zarr's windows, whole array and band 6; GeoParquet's bboxes,
+    columns, whole file and `where` (terrio's SQL, as terrio's reader runs it).
+
+    Args:
+        spec: The worker's spec of the case.
+
+    Returns:
+        The program's spec: `kind` (`raster` or `table`), `src`, `warm` (the warm-up file),
+        `threads` (0 for a read in one thread) and `items`.
+    """
+    fmt, src, meta, n_threads = spec["format"], spec["src"], spec["meta"], threads(spec["access"])
+    access = "threads4" if n_threads else spec["access"]  # every threadsN reads threads4's 16 parts, as the Python readers do
+    parts = {"window": 1, "windows16": 16, "bbox": 1, "bbox16": 16, "threads4": 16}.get(access)
+    if fmt == "geoparquet":
+        kind = "table"
+        layer = src.rsplit("/", 1)[-1].removesuffix(GeoParquet.EXT)
+        items = ([{"bbox": list(b)} for b in GeoParquet.bboxes(parts)] if parts
+                 else [{"columns": GeoParquet.COLUMNS}] if access == "columns"
+                 else [{"sql": f"SELECT * FROM {layer} WHERE {GeoParquet.WHERE}"}] if access == "where" else [{}])
+    else:
+        kind = "raster"
+        items = ([{"window": list(w)} for w in windows(meta["size"], parts)] if parts
+                 else [{"size": [meta["xsize"] // 8, meta["ysize"] // 8]}] if access == "overview"
+                 else [{"bands": [6]}] if access == "band" else [{}])
+    warm = src.rsplit("/", 1)[0] + "/_warmup" + FORMATS[fmt].EXT
+    return {"kind": kind, "src": src, "warm": warm, "threads": n_threads, "items": items}
+
+
+def _rust_worker(spec: dict) -> dict:
+    """One sample of the `rust` tool: its program reads the case, this worker checks the values.
+
+    The program (`PERF_MATRIX_RUST`) reads the warm-up file and says `ready`; the worker then
+    evicts a cold fixture, takes `t0` and lets it read. On Linux it dies with the worker, as
+    `Cli`'s commands do. Times, `rchar`, block-device bytes and
+    peak memory are the program's own; the values it sends after them are summed and hashed here,
+    as the other tools' are.
+
+    Args:
+        spec: The worker's spec of the case.
+
+    Returns:
+        The sample, as `worker`'s.
+
+    Raises:
+        RuntimeError: The program failed: its exit status and last line of standard error.
+    """
+    import io
+
+    import numpy as np
+
+    src, local = spec["src"], spec["src"].startswith("/")
+    hook = None
+    if sys.platform.startswith("linux"):  # a timed-out worker's program does not read on into the next sample
+        parent, prctl = os.getpid(), _libc().prctl
+
+        def hook():
+            prctl(1, 9)  # PR_SET_PDEATHSIG, SIGKILL
+            if os.getppid() != parent:  # the worker died before the call
+                os._exit(1)
+
+    with tempfile.TemporaryFile() as err:
+        p = subprocess.Popen([os.environ["PERF_MATRIX_RUST"], json.dumps(rust_spec(spec))],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, preexec_fn=hook)
+        r, out, cold, t0 = None, [], {}, 0.0
+        try:
+            if p.stdout.readline() == b"ready\n":
+                cold = evict(Path(src)) if spec.get("cold") else {}
+                t0 = time.perf_counter()
+                try:
+                    p.stdin.write(b"go\n")
+                    p.stdin.flush()
+                except BrokenPipeError:  # it died after `ready`: reported with its exit status below
+                    pass
+                r = json.loads(p.stdout.readline() or "null")
+                while r is not None and (head := p.stdout.read(8)):
+                    n = int.from_bytes(head, "little")
+                    buf = p.stdout.read(n)
+                    if len(head) < 8 or len(buf) < n:  # cut short: reported with the program's exit status below
+                        r = None
+                        break
+                    if buf.startswith(b"\x93NUMPY"):
+                        out.append(np.load(io.BytesIO(buf)))
+                    else:
+                        import pyarrow as pa
+
+                        out.append(pa.ipc.open_stream(buf).read_all())
+        except BaseException:
+            p.kill()  # a program blocked on a full stdout pipe would never exit
+            raise
+        finally:
+            try:
+                p.stdin.close()
+            except BrokenPipeError:  # "go" still buffered for a program that exited
+                pass
+            code = p.wait()
+        if code or r is None:
+            err.seek(0)
+            last = (err.read().decode(errors="replace").strip().splitlines() or [""])[-1][:300]
+            raise RuntimeError(f"perf_matrix_reader exit {code}: {last}")
+    (c0, d0), (c1, _), (c2, d2) = r["io"]
+    check = table_checksum if spec["format"] == "geoparquet" else checksum
+    sums = [check(x) for x in out]
+    return {
+        **({**cold, "disk_bytes": d2 - d0} if cold else {}),
+        "init_s": r["init_s"],
+        "open_s": r["open_s"],
+        "read_s": r["read_s"],
+        "open_bytes": c1 - c0 if local else 0,
+        "read_bytes": c2 - c1 if local else 0,
+        "t0": t0,
+        "rss_mb": r["rss_mb"],
+        "sum": sum(s[0] for s in sums),
+        "n": sum(s[1] for s in sums),
+        "digest": digest(out),
+    }
+
+
 def worker(spec: dict) -> dict:
     """Reads one case in this process, timed: one sample of one tool.
 
@@ -6334,6 +6460,8 @@ def worker(spec: dict) -> dict:
     """
     from concurrent.futures import ThreadPoolExecutor
 
+    if spec["tool"] == "rust":
+        return _rust_worker(spec)
     fmt = FORMATS[spec["format"]]
     src, access = spec["src"], spec["access"]
     local = src.startswith("/")
@@ -6569,6 +6697,15 @@ def run(args: argparse.Namespace) -> None:
             if not Path(module_file).resolve().is_relative_to(base_dir):
                 sys.exit(f"--base {base_dir}: terrio is imported from {version.stdout.strip()}, not from it")
             head["machine"]["base"] = f"{module_file} {module_version}"
+        if getattr(args, "rust", None):  # terrio's Rust API: the perf_matrix_reader example's program
+            if not PROC_IO.exists():  # the program reads its bytes and peak memory from /proc
+                sys.exit("--rust: needs /proc/self/io and /proc/self/status (Linux)")
+            program = args.rust.expanduser().resolve()
+            if not os.access(program, os.X_OK):
+                sys.exit(f"--rust {program}: not an executable (cargo build --release -p terrio --example perf_matrix_reader)")
+            envs["rust"] = {**env, "PERF_MATRIX_RUST": str(program)}
+            tools.append("rust")
+            head["machine"]["rust"] = str(program)
         if terrio_bin := getattr(args, "terrio_bin", None):  # terrio's command line as its binary, not `python -m terrio`
             terrio_bin = Path(terrio_bin).expanduser().resolve()
             try:
@@ -6795,7 +6932,9 @@ def summarize(row: dict) -> dict:
     (`gdal_allcpus_values_match`, by digest, else by sum and count): a reference, it does not change
     `values`. That check covers reads only: an operation's GDAL samples carry no digest and a zero
     sum, so it compares their pixel or feature count alone; a write's count is its source's and
-    always agrees. Likewise `native_ratio`, the native binary's time (`--terrio-bin`) against GDAL's,
+    always agrees. Likewise `rust_ratio`, terrio's time over the `rust` tool's (its Rust API), when
+    its samples succeeded; their values are checked with GDAL's in `values`, as the base's are.
+    Likewise `native_ratio`, the native binary's time (`--terrio-bin`) against GDAL's,
     when its samples succeeded and their outputs match GDAL's; a failure drops only that ratio, and
     an output that differs also labels the case DIFFER, as terrio's would.
     `values` is `exact` when every sample's
@@ -6809,7 +6948,7 @@ def summarize(row: dict) -> dict:
         The row with each tool's medians in place of its samples, the ratios and `values`.
     """
     out = {k: v for k, v in row.items() if not isinstance(v, list)}
-    tools = [t for t in ("terrio", "gdal", "base", "gdal_allcpus", "native") if t in row]
+    tools = [t for t in ("terrio", "gdal", "base", "gdal_allcpus", "rust", "native") if t in row]
     for tool in tools:
         rs = row.get(tool)
         if not rs:
@@ -6826,13 +6965,17 @@ def summarize(row: dict) -> dict:
             for tool in ("base", "gdal") for r in row[tool]
         )
     # The base and GDAL's second configuration are optional: their failure drops only their ratio.
-    if "terrio" in out and "gdal" in out and not [e for e in _errors(row) if not e.startswith(("base ", "gdal_allcpus ", "native "))]:
+    if "terrio" in out and "gdal" in out and not [e for e in _errors(row) if not e.startswith(("base ", "gdal_allcpus ", "rust ", "native "))]:
         out["time_ratio"] = out["terrio"]["total_s"] / out["gdal"]["total_s"]
         ref = row["gdal"][0]
         if base_ok:
             out["base_ratio"] = out["terrio"]["total_s"] / out["base"]["total_s"]
         else:
             tools = [t for t in tools if t != "base"]
+        if "rust" in out and "rust_error" not in row:  # the Python module's time against the Rust API's
+            out["rust_ratio"] = out["terrio"]["total_s"] / out["rust"]["total_s"]
+        else:
+            tools = [t for t in tools if t != "rust"]
         if "gdal_allcpus" in out and "gdal_allcpus_error" not in row:
             # Equal digests first, as for `values`: a NaN read sums to NaN, which no sum check accepts.
             out["gdal_allcpus_values_match"] = all(
@@ -6991,6 +7134,10 @@ def fmt_row(r: dict) -> str:
     s += f" | init {t['init_s'] * 1000:3.0f}/{g['init_s'] * 1000:3.0f} ms rss {t['rss_mb']:4.0f}/{g['rss_mb']:4.0f} MB {label}"
     if "base_ratio" in r:
         s += f" | base {r['base']['total_s'] * 1000:8.1f} ms x{r['base_ratio']:5.2f}"
+    if "rust_ratio" in r:
+        u = r["rust"]
+        s += (f" | rust {u['total_s'] * 1000:8.1f} ms x{r['rust_ratio']:5.2f} KiB {_bytes(u) >> 10:7}"
+              + (f" req {u['requests']:4.0f}" if "requests" in u else "") + f" rss {u['rss_mb']:4.0f} MB")
     if "native_ratio" in r:
         n = r["native"]
         s += f" | native {n['total_s'] * 1000:8.1f} ms x{r['native_ratio']:5.2f} KiB {_bytes(n) >> 10:7}"
@@ -7035,6 +7182,42 @@ def _gdal_allcpus_section(ok: list[dict], computed: list[dict]) -> list[str]:
     failed = [r for r in computed if "gdal_allcpus_error" in r or r.get("gdal_allcpus_values_match") is False]
     lines.append(f"GDAL failed or read other values in this configuration only (no second ratio): {len(failed)}")
     lines += ["  " + fmt_row(r) for r in failed]
+    return lines
+
+
+def _rust_section(ok: list[dict], rows: list[dict]) -> list[str]:
+    """The report's section on the `rust` tool: terrio's Python module against its Rust API.
+
+    Args:
+        ok: The ranked cases, for the ratios.
+        rows: Every case, for the Rust API's failures.
+
+    Returns:
+        The section's lines.
+    """
+    both = [r for r in ok if "rust_ratio" in r]
+    gm = statistics.geometric_mean
+    lines = ["\n## terrio's Python module against its Rust API (geometric means of terrio time / Rust time, >1: the Python module "
+             "is slower; cases in brackets)\n"]
+    if both:
+        lines.append(f"all     x{gm(r['rust_ratio'] for r in both):.2f}({len(both)})")
+        for axis in ("source", "access"):
+            groups: dict[str, list[float]] = {}
+            for r in both:
+                groups.setdefault(r[axis], []).append(r["rust_ratio"])
+            lines.append(f"{axis:7} " + "  ".join(f"{k} x{gm(v):.2f}({len(v)})" for k, v in sorted(groups.items())))
+        slow = sorted((r for r in both if r["rust_ratio"] >= 1.1), key=lambda r: -r["rust_ratio"])
+        lines.append(f"the Python module slower by 10% or more: {len(slow)}")
+        lines += ["  " + fmt_row(r) for r in slow[:20]]
+        # Remote reads in one thread transfer the same bytes in the same requests from run to run:
+        # a difference is another call path, not the binding's cost.
+        exact = [r for r in both if r["source"] in ("http", "s3") and not threads(r["access"])]
+        io = [r for r in exact if (_bytes(r["rust"]), r["rust"]["requests"]) != (_bytes(r["terrio"]), r["terrio"]["requests"])]
+        lines.append(f"other bytes or requests than the Python module (remote, one thread): {len(io)}/{len(exact)}")
+        lines += ["  " + fmt_row(r) for r in io]
+    failed = [r for r in rows if "rust_error" in r]
+    lines.append(f"the Rust API failed: {len(failed)}")
+    lines += [f"  {r['fixture']} {r['access']} {r['source']}: {r['rust_error']}" for r in failed]
     return lines
 
 
@@ -7103,6 +7286,8 @@ def report(rows: list[dict]) -> str:
         lines += ["  " + fmt_row(r) for r in broken]
     if any(h.get("gdal_allcpus") for h in heads) or any("gdal_allcpus_error" in r for r in rows):
         lines += _gdal_allcpus_section(ok, computed)
+    if any("rust" in r or "rust_error" in r for r in rows):
+        lines += _rust_section(ok, rows)
     lines.append("\n## Worst cases (terrio time / GDAL time)\n")
     lines += [fmt_row(r) for r in sorted(ok, key=lambda r: -r["time_ratio"])[:20]]
     lines.append("\n## Geometric mean of the time ratios by axis (>1: terrio slower; cases in brackets)\n")
@@ -7286,6 +7471,9 @@ def main() -> None:
     r.add_argument("--gdal-allcpus", action="store_true",
                    help="also time GDAL with its default GDAL_CACHEMAX (under --memory-max, the capped budget) and GDAL_NUM_THREADS=ALL_CPUS, "
                         "a second reference configuration")
+    r.add_argument("--rust", type=Path, help="also time terrio's Rust API, without Python: the program "
+                   "`cargo build --release -p terrio --example perf_matrix_reader` builds (target/release/examples/perf_matrix_reader); "
+                   + ", ".join(RUST_FORMATS) + " only")
     r.add_argument("--allow-battery", action="store_true", help="run on battery power (timings slower and noisier)")
     c = sub.add_parser("counts", allow_abbrev=False, help="I/O counts of a few representative cases, terrio alone, against --base")
     c.add_argument("--dir", type=Path, default=Path("~/.cache/terrio-bench/matrix"), help="fixtures in DIR/FORMAT, made by `fixtures`")
@@ -7304,6 +7492,10 @@ def main() -> None:
         if a.memory_max is not None and getattr(FORMATS[a.format], "COMPARES_OUTPUT", False):
             # their workers compare the output with GDAL's, which the cap would count as terrio's
             p.error(f"--memory-max: {a.format} compares its outputs in the capped worker; read formats and geotiff-large only")
+        if a.rust and a.format not in RUST_FORMATS:
+            p.error(f"--rust: {a.format} is not read by the Rust API's program: {', '.join(RUST_FORMATS)} only")
+        if a.rust and a.memory_max is not None:  # the worker holds a copy of the values the capped program sends it
+            p.error("--rust: not with --memory-max, which would count the worker's copy of the values as the program's")
         if a.terrio_bin and FORMATS[a.format] not in (Cli, CliVector):  # whose terrio commands `Cli.command` runs
             p.error(f"--terrio-bin: {a.format} does not run terrio's commands: cli and cli-vector only")
     if a.cmd == "touched":

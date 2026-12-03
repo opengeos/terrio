@@ -861,6 +861,63 @@ the server then exits, killing the command it runs. These formats are selected b
 server and how it starts (`crates/terrio-cli/src/mcp.rs`, `lib.rs`, the Python command line); the
 commands' own changes select `cli` and `cli-vector`. They read local files only.
 
+### Rust API
+
+`--rust PROGRAM` adds a third tool to the `geotiff`, `zarr` and `geoparquet` cases: the same reads
+through terrio's Rust API, without Python, so a case gives terrio's Python time over its Rust time
+(`rust_ratio`) beside terrio's time over GDAL's. PROGRAM is the `perf_matrix_reader` example,
+built as the extension module is (release profile, default features):
+
+```sh
+cargo build --release -p terrio --example perf_matrix_reader
+python scripts/perf_matrix.py run --format geotiff --rust target/release/examples/perf_matrix_reader
+```
+
+The worker passes the program the case's items, the format's reads in order: a raster's windows
+with `LazyRaster::read_window`, its decimation by 8 (`overview`) with `LazyRaster::read_resampled`
+by nearest neighbour (as the Python reader's `out_shape` read), a Zarr band; a GeoParquet file's
+whole rows, columns and bboxes with `arrow::open_geoparquet`, and `where` with `ops::sql::query_path`
+and `arrow::layer_to_arrow` (as `terrio.sql`). The program opens and reads the warm-up file (its
+`init`, from the program's start, so without the process start and library loading that terrio's
+`init` includes as the module's import), then waits while the worker evicts a cold fixture and marks
+where the case's HTTP requests begin, then reads the case as the other tools do: one handle, or with
+`threadsN` a handle per thread opened in the thread. Its times, bytes read (`rchar`, block-device
+bytes for cold reads) and peak memory (`VmHWM`) are its own, measured before it sends the values;
+the worker sums and hashes those values (`.npy` arrays, Arrow IPC streams) as terrio's and GDAL's, so
+a Rust read whose values differ from GDAL's makes the case's `values` differ, as a base build's
+does. The report's section gives the geometric means of `rust_ratio` by source and access pattern,
+the cases where the Python module is 10% or more slower, the remote reads in one thread whose bytes
+or requests differ from the Python module's (none expected: both run the same reader), and the
+Rust API's failures, which drop only its ratio.
+
+The difference is what Python adds to a read, and what its process does besides: the module's
+per-call work, NumPy and PyArrow (and what they load on first use), and the extension module's
+allocator, which advises transparent huge pages for buffers of 4 MiB and more, where the program
+uses the system allocator. Peak memory compares a Python process (interpreter, NumPy, PyArrow) with
+a small native one. Not covered: the other formats, `geotiff-real` and `geoparquet-real`'s own
+reads, and `--memory-max`, under which the worker's copy of the values would count against the
+program's cap. Linux only (`/proc`).
+
+A first run on 3 December 2026 (i9-14900K, load 1 to 10, three samples; times provisional) read
+four GeoTIFF, three Zarr and two GeoParquet fixtures, 108 cases locally and over HTTP, and a few
+cold and over S3 (one sample each). The Rust reads' values hashed as the Python module's in every
+case, and as GDAL's wherever terrio's did; the remote reads in one thread transferred the same
+bytes in the same requests. Over HTTP the module cost nothing measurable (geometric means x1.00
+GeoTIFF and Zarr, x1.03 GeoParquet; S3 x1.00 to x1.08 but `where`). Locally its reads first looked
+1.8 times slower, but that was the environment: after `import numpy` (conda-forge's, with OpenBLAS)
+the process had 32 threads, and with `OMP_NUM_THREADS=1` or `OPENBLAS_NUM_THREADS=1` it had 5 and
+a fresh worker's first window read took 3 ms instead of 3 to 20. With both set to 1 in the run's
+environment, local GeoTIFF reads took the Rust time (x0.98 over 24 cases), the Rust times did not
+change, and GDAL's, whose bindings import NumPy too, fell (terrio over GDAL x1.41 before, x1.26
+after): set them for local timings. In one process, a repeated window read through `terrio.rio`
+or `terrio.open_raster` costs 0.02 to 0.2 ms besides the reader. GeoParquet's `where` took 1.2 to
+2.6 times the Rust time, but the first `pyarrow.table()` of a process imports pandas (about 110 ms
+here); a second `pyarrow.table(terrio.sql(...))` took 57 ms against the Rust read's 68. Whole Zarr
+arrays took 0.49 to 0.77 times the Rust time in Python: for `v2_blosc_lz4_shuffle` (25 against
+51 ms), with transparent huge pages disabled for the Python process it took the Rust time (49 to
+51 ms), so there a Rust caller of `LazyRaster` gets slower page faults under the `madvise`
+setting; whole GeoTIFF reads showed no such gain (x0.91 to x1.12).
+
 ### Real data
 
 The `geotiff-real`, `geoparquet-real` and `osm` formats read public files, and COGs GDAL makes from one
