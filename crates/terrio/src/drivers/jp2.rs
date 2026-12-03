@@ -688,7 +688,7 @@ const MAX_GDAL_METADATA_ELEMENTS: usize = 1 << 20;
 /// `IMAGE_STRUCTURE`, which the codestream describes. Empty when there is no such box or its XML
 /// does not parse.
 fn gdal_metadata_box(b: &[u8]) -> Vec<common::PamDomain> {
-    let Some((_, payload)) = boxes(b).into_iter().find(|(t, p)| t == b"xml " && p.starts_with(GDAL_METADATA_BOX)) else {
+    let Some((_, payload)) = boxes(b).into_iter().find(|(t, p)| is_gdal_metadata_box(t, p)) else {
         return Vec::new();
     };
     let text = &payload[..payload.iter().position(|&c| c == 0).unwrap_or(payload.len())];
@@ -700,6 +700,12 @@ fn gdal_metadata_box(b: &[u8]) -> Vec<common::PamDomain> {
     domains
 }
 
+/// Whether a box of type `typ`, whose payload starts with `payload_start`, is a GDAL metadata box:
+/// an `xml ` box whose text starts with `<GDALMultiDomainMetadata>`.
+fn is_gdal_metadata_box(typ: &[u8], payload_start: &[u8]) -> bool {
+    typ == b"xml " && payload_start.starts_with(GDAL_METADATA_BOX)
+}
+
 /// Whether GDAL's JPEG 2000 drivers leave a dataset item out of their GDAL metadata box
 /// (`GDALJP2Metadata::CreateGDALMultiDomainMetadataXMLBox`): `AREA_OR_POINT`, which the GeoJP2
 /// box describes, `TIFFTAG_RESOLUTIONUNIT`, `TIFFTAG_YRESOLUTION` and `Corder`. GDAL keeps
@@ -709,7 +715,8 @@ fn left_out_of_box(key: &str) -> bool {
 }
 
 /// Text as GDAL's XML writer gives it in the box (`CPLEscapeString`, GDAL 3.12.1, measured):
-/// escaped, its control characters other than tab, line feed and carriage return dropped. A
+/// escaped, its C0 control characters other than tab, line feed and carriage return dropped (DEL
+/// is kept, as GDAL keeps it). A
 /// carriage return is written as a character reference, which an XML reader keeps where it reads
 /// a raw one as a line feed; GDAL reads either form back as a carriage return (measured).
 fn box_xml_text(s: &str) -> String {
@@ -728,9 +735,10 @@ fn box_xml_key(s: &str) -> String {
 
 /// The GDAL metadata box GDAL's JPEG 2000 drivers write with `WRITE_METADATA=YES` (GDAL 3.13.3
 /// `GDALJP2Metadata::CreateGDALMultiDomainMetadataXMLBox`): the dataset's default-domain items a
-/// sidecar would record (not terrio's own nor the subdatasets), but those [`left_out_of_box`]. `None` when no item is left, or when the box would hold more than
-/// terrio reads back (more elements than [`MAX_GDAL_METADATA_ELEMENTS`], or a box larger than the
-/// 64 MiB [`header_boxes`] reads): the items then stay in the sidecar.
+/// sidecar would record (not terrio's own nor the subdatasets), but those [`left_out_of_box`].
+/// `None` when no item is left, or when the box would hold more than terrio reads back (more
+/// elements than [`MAX_GDAL_METADATA_ELEMENTS`], or a box larger than the 64 MiB
+/// [`header_boxes`] reads): the items then stay in the sidecar.
 fn gdal_metadata_box_payload(items: &[(String, String)]) -> Option<Vec<u8>> {
     // As a sidecar records them: not terrio's own (`TERRIO#`) items nor the subdatasets.
     let items: Vec<_> = common::pam_dataset_items(items).filter(|(k, _)| !left_out_of_box(k)).collect();
@@ -899,6 +907,18 @@ fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
     let mut pos = 0u64;
     let mut out = Vec::new();
     let mut jp2c = None;
+    // Whether a GDAL metadata box came before the codestream, read or (over the size cap) not.
+    let mut gdal_box_before = false;
+    // Whether the payload of the box at `pos` starts as a GDAL metadata box does.
+    let starts_as_gdal_box = |r: &mut dyn codec::ReadSeek, payload: u64, total: u64| -> Result<bool> {
+        if total < GDAL_METADATA_BOX.len() as u64 {
+            return Ok(false);
+        }
+        let mut start = vec![0u8; GDAL_METADATA_BOX.len()];
+        r.seek(SeekFrom::Start(payload))?;
+        r.read_exact(&mut start)?;
+        Ok(is_gdal_metadata_box(b"xml ", &start))
+    };
     while pos + 8 <= len {
         r.seek(SeekFrom::Start(pos))?;
         let mut h = [0u8; 16];
@@ -928,7 +948,7 @@ fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
             // measured with GDAL 3.12.1), where terrio looks for the GDAL metadata box alone: not
             // at all when one came before, as GDAL takes the first. A file that ends with its
             // codestream, as most do, costs no further read.
-            if boxes(&out).iter().any(|(t, p)| t == b"xml " && p.starts_with(GDAL_METADATA_BOX)) {
+            if gdal_box_before {
                 break;
             }
             pos = end;
@@ -942,17 +962,12 @@ fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
         // skipped by their headers, and an `xml ` box's payload is read only once it starts as
         // that box does.
         if jp2c.is_some() {
-            if &h[4..8] == b"xml " && total <= 64 << 20 && total >= header + GDAL_METADATA_BOX.len() as u64 {
-                let mut start = vec![0u8; GDAL_METADATA_BOX.len()];
-                r.seek(SeekFrom::Start(pos + header))?;
-                r.read_exact(&mut start)?;
-                if start == GDAL_METADATA_BOX {
-                    let mut b = vec![0u8; total as usize];
-                    r.seek(SeekFrom::Start(pos))?;
-                    r.read_exact(&mut b)?;
-                    out.extend(b);
-                    break;
-                }
+            if &h[4..8] == b"xml " && total <= 64 << 20 && starts_as_gdal_box(r, pos + header, total - header)? {
+                let mut b = vec![0u8; total as usize];
+                r.seek(SeekFrom::Start(pos))?;
+                r.read_exact(&mut b)?;
+                out.extend(b);
+                break;
             }
             pos = end;
             continue;
@@ -962,7 +977,11 @@ fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
             let mut b = vec![0u8; total as usize];
             r.seek(SeekFrom::Start(pos))?;
             r.read_exact(&mut b)?;
+            gdal_box_before |= is_gdal_metadata_box(&h[4..8], &b[header as usize..]);
             out.extend(b);
+        } else if &h[4..8] == b"xml " {
+            // A GDAL metadata box too large to read still is the first, as GDAL takes it.
+            gdal_box_before |= starts_as_gdal_box(r, pos + header, total - header)?;
         }
         pos = end;
     }
@@ -1964,6 +1983,18 @@ mod tests {
         let (_, before_bytes) = scan(&before);
         before.extend(&free);
         assert_eq!(scan(&before).1, before_bytes);
+
+        // A GDAL metadata box before the codestream too large to read is still the first: a later
+        // one after the codestream is not taken in its place, and only its start is read.
+        let mut big_payload = b"<GDALMultiDomainMetadata>".to_vec();
+        big_payload.resize((64 << 20) + 1, b' ');
+        let mut big = jp2_box(b"ftyp", b"jp2 \0\0\0\0jp2 ");
+        big.extend(jp2_box(b"xml ", &big_payload));
+        big.extend(jp2_box(b"jp2c", &[0xff, 0x4f, 0xff, 0x51]));
+        big.extend(&xml);
+        let (boxes, bytes) = scan(&big);
+        assert!(!boxes.bytes.ends_with(&xml));
+        assert_eq!(bytes, 8 + 20 + 8 + 25 + 8);
     }
 
     /// Eager JPEG 2000 reads retain their precision metadata (GDAL 3.13.3 NBITS).
