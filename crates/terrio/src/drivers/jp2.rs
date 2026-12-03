@@ -689,13 +689,13 @@ const MAX_GDAL_METADATA_ELEMENTS: usize = 1 << 16;
 /// `<Metadata>` domains read as `GDALMultiDomainMetadata::XMLInit` reads them
 /// ([`common::pam_metadata`]): the default one named `""`. GDAL takes every domain but
 /// `IMAGE_STRUCTURE`, which the codestream describes. Empty when there is no such box or its XML
-/// does not parse.
+/// is not well formed (a mismatched or unclosed element), which GDAL ignores too (measured).
 fn gdal_metadata_box(b: &[u8]) -> Vec<common::PamDomain> {
     let Some((_, payload)) = boxes(b).into_iter().find(|(t, p)| is_gdal_metadata_box(t, p)) else {
         return Vec::new();
     };
     let text = &payload[..payload.iter().position(|&c| c == 0).unwrap_or(payload.len())];
-    let Ok(root) = crate::drivers::vector::xml::parse_limited(&String::from_utf8_lossy(text), MAX_GDAL_METADATA_ELEMENTS) else {
+    let Ok(root) = crate::drivers::vector::xml::parse_strict_limited(&String::from_utf8_lossy(text), MAX_GDAL_METADATA_ELEMENTS) else {
         return Vec::new();
     };
     let mut domains = common::pam_metadata(&root);
@@ -1894,6 +1894,11 @@ mod tests {
         b.extend(jp2_box(b"xml ", b"<GDALMultiDomainMetadata><Metadata><MDI key=\"Second\">s</MDI></Metadata></GDALMultiDomainMetadata>"));
         let owned = |items: &[(&str, &str)]| items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
         assert_eq!(gdal_metadata_box(&b), vec![(String::new(), owned(&[("B", "2"), ("Z", "z")])), ("D".to_string(), owned(&[("k", "v")]))]);
+        // XML that is not well formed gives nothing, as GDAL 3.12.1 reads nothing from it.
+        let mismatched = b"<GDALMultiDomainMetadata><Metadata><MDI key=\"K\">v</MDX></Metadata></GDALMultiDomainMetadata>";
+        assert!(gdal_metadata_box(&jp2_box(b"xml ", mismatched)).is_empty());
+        let unclosed = b"<GDALMultiDomainMetadata><Metadata><MDI key=\"K\">v</MDI></Metadata>";
+        assert!(gdal_metadata_box(&jp2_box(b"xml ", unclosed)).is_empty());
         // Unparsable XML gives nothing.
         assert!(gdal_metadata_box(&jp2_box(b"xml ", b"<GDALMultiDomainMetadata><Metadata><MDI key=")).is_empty());
     }

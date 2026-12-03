@@ -1381,8 +1381,8 @@ def suite_pam_metadata(ctx):
         "a PNG copy terrio writes, and the real files with sidecars; and, with sidecars off, the items an "
         "ERDAS Imagine file holds itself, a JPEG 2000 file's GDAL metadata box (its named domains too) "
         "and GeoTIFF and JPEG 2000 copies of them: exactly equal, but for AREA_OR_POINT=Area, which "
-        "gdal_translate's GeoTIFF copy of a JPEG 2000 file declares and terrio's does not (a known "
-        "difference, left out of that one comparison).", 3,
+        "gdal_translate's GeoTIFF copy of a JPEG 2000 file declares and terrio's does not: a known "
+        "difference, which that case reports as differing.", 3,
         # No warp output is compared; the script's records, not its exit code, judge each case.
         warp_grid=None, classify=classify_metadata,
     )
