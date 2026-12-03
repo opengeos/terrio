@@ -396,6 +396,8 @@ fn jpeg_encode_components(data: &[u8], c: &ChunkInfo, quality: u8) -> Result<Vec
     let (w, h) = (u16::try_from(c.w), u16::try_from(c.h));
     let (Ok(w), Ok(h)) = (w, h) else { return Err(Error::Unsupported("JPEG chunks are at most 65535 pixels wide and high".into())) };
     let mut out = vec![0xff, 0xd8];
+    // Band 0's table segments, which every scan refers to.
+    let mut first_tables = Vec::new();
     for band in 0..n {
         let samples: Vec<u8> = data.iter().skip(band).step_by(n).copied().collect();
         let mut gray = Vec::new();
@@ -403,6 +405,7 @@ fn jpeg_encode_components(data: &[u8], c: &ChunkInfo, quality: u8) -> Result<Vec
             .encode(&samples, w, h, jpeg_encoder::ColorType::Luma)
             .map_err(|e| Error::InvalidData(format!("JPEG: {e}")))?;
         // The gray stream's segments: its tables, then the scan's header and entropy-coded data.
+        let mut tables = Vec::new();
         let mut pos = 2;
         loop {
             let (Some(&0xff), Some(&marker), Some(len)) =
@@ -412,8 +415,14 @@ fn jpeg_encode_components(data: &[u8], c: &ChunkInfo, quality: u8) -> Result<Vec
             };
             let segment = gray.get(pos..pos + 2 + len).ok_or_else(|| Error::InvalidData("JPEG: a truncated gray stream".into()))?;
             match marker {
-                // The tables (the same in each band's stream), and the frame for all bands.
-                0xdb | 0xc4 if band == 0 => out.extend_from_slice(segment),
+                // The tables, written once and checked to be the same in each band's stream, and
+                // the frame for all bands.
+                0xdb | 0xc4 => {
+                    tables.extend_from_slice(segment);
+                    if band == 0 {
+                        out.extend_from_slice(segment);
+                    }
+                }
                 0xc0 if band == 0 => {
                     out.extend_from_slice(&[0xff, 0xc0]);
                     out.extend_from_slice(&(8 + 3 * n as u16).to_be_bytes());
@@ -427,6 +436,11 @@ fn jpeg_encode_components(data: &[u8], c: &ChunkInfo, quality: u8) -> Result<Vec
                     }
                 }
                 0xda => {
+                    if band == 0 {
+                        first_tables = std::mem::take(&mut tables);
+                    } else if tables != first_tables {
+                        return Err(Error::InvalidData(format!("JPEG: band {band}'s gray stream has other tables than band 0's")));
+                    }
                     // One component, DC and AC tables 0, the whole spectrum.
                     out.extend_from_slice(&[0xff, 0xda, 0, 8, 1, band as u8, 0, 0, 63, 0]);
                     // The entropy-coded data, up to the end of image.
