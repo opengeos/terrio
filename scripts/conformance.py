@@ -862,10 +862,10 @@ def suite_raster_manage(ctx):
         suite.cases.append(Case("raster management", "Non-GeoTIFF external overviews across formats", TOLERANCE if code == 0 else DIFFERS,
                                 "Exact dimensions, band counts, masks and integer samples across VRT, PNG, JPEG, JP2, Imagine and ENVI; Float32 absolute tolerance 1e-4"
                                 if code == 0 else tail(out or err)))
-        # The comparison also builds VRTs with gdalbuildvrt and reads GDAL's levels with osgeo: it
+        # The comparison also builds VRTs with gdalbuildvrt and fixtures with osgeo and numpy: it
         # runs the GDAL tools from TERRIO_GDAL_BIN (else PATH) and, given here, this interpreter.
         gdal_bin = os.environ.get("TERRIO_GDAL_BIN", "")
-        if shutil.which(os.path.join(gdal_bin, "gdalbuildvrt") if gdal_bin else "gdalbuildvrt") and importlib.util.find_spec("osgeo"):
+        if shutil.which(os.path.join(gdal_bin, "gdalbuildvrt") if gdal_bin else "gdalbuildvrt") and not missing_modules("osgeo", "numpy"):
             code, out, err = run([
                 "cargo", "test", "--release", "-p", "terrio", "--test", "external_overviews",
                 "gdal_parity_for_partial_external_refreshes_of_vrt_and_png", "--", "--ignored", "--exact", "--nocapture",
@@ -888,7 +888,7 @@ def suite_raster_manage(ctx):
         else:
             for method in ("average", "nearest, first level"):
                 suite.cases.append(Case("raster management", f"Partial external refreshes of VRT and PNG ({method})", NOT_COMPARED,
-                                        "Needs gdalbuildvrt and GDAL's Python bindings"))
+                                        "Needs gdalbuildvrt, GDAL's Python bindings and numpy"))
     else:
         suite.cases.append(Case("raster management", "EHdr external overview round trips", NOT_COMPARED,
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))

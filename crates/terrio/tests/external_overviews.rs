@@ -1651,7 +1651,7 @@ fn external_overviews_build_for_non_geotiff_formats_without_touching_readonly_so
 
         // A partial external refresh (bbox) of the unchanged source leaves the `.ovr`'s pixels as they
         // were; a source without a geotransform (the minimal Imagine file) is refused, as by GDAL.
-        let levels_before = ovr_levels(&ovr_path);
+        let (levels_before, bytes_before) = (ovr_levels(&ovr_path), std::fs::read(&ovr_path).unwrap());
         let base = terrio::LazyRaster::open(name).unwrap();
         let (gt, georeferenced) = (base.geo_transform(), base.has_geo_transform());
         let (x0, y0) = (gt[0] + 4.0 * gt[1], gt[3] + 4.0 * gt[5]);
@@ -1661,11 +1661,12 @@ fn external_overviews_build_for_non_geotiff_formats_without_touching_readonly_so
         let partial = refresh_overviews(name, &RefreshOptions { external: true, bbox, ..Default::default() });
         if georeferenced {
             assert_eq!(partial.unwrap(), expected_sizes, "{label}: partial refresh");
+            assert_eq!(ovr_levels(&ovr_path), levels_before, "{label}: .ovr changed by a partial refresh of an unchanged source");
         } else {
             let err = partial.unwrap_err();
             assert!(matches!(&err, terrio::Error::InvalidArgument(m) if m.contains("has no geotransform")), "{label}: {err}");
+            assert_eq!(std::fs::read(&ovr_path).unwrap(), bytes_before, "{label}: .ovr rewritten by a refused refresh");
         }
-        assert_eq!(ovr_levels(&ovr_path), levels_before, "{label}: .ovr changed by a partial refresh of an unchanged source");
 
         // Whole external refresh succeeds while source remains read-only.
         let refreshed = refresh_overviews(name, &RefreshOptions { external: true, ..Default::default() }).unwrap();
