@@ -2214,6 +2214,77 @@ def test_cli_reference_command_times_out(monkeypatch):
     assert time.perf_counter() - start < 5
 
 
+def test_cli_native_tool_runs_the_binary_and_gdal_reads_over_vsicurl(tmp_path, monkeypatch):
+    """GDAL's program opens an HTTP source through `/vsicurl/`; terrio's command is the binary of the native tool's environment."""
+    import shutil
+
+    monkeypatch.setattr(perf_matrix.Cli, "program", staticmethod(lambda name: shutil.which(name)))
+    out = tmp_path / "out.txt"
+    perf_matrix.Cli.command("gdal", ["echo", "{src}"], "http://127.0.0.1:1/a.tif", out, worker=False)
+    assert out.read_text() == "/vsicurl/http://127.0.0.1:1/a.tif\n"
+    perf_matrix.Cli.command("gdal", ["echo", "{src}"], "/data/a.tif", out, worker=False)
+    assert out.read_text() == "/data/a.tif\n"
+    monkeypatch.setenv("PERF_MATRIX_TERRIO_BIN", shutil.which("echo"))
+    perf_matrix.Cli.command("terrio", ["info", "{src}"], "http://127.0.0.1:1/a.tif", out, worker=False)
+    assert out.read_text() == "info http://127.0.0.1:1/a.tif\n"
+
+
+def test_the_native_binary_is_a_tool_of_its_own_with_its_environment(tmp_path, monkeypatch):
+    """`--terrio-bin` adds a `native` tool, whose worker alone is given the binary, recorded in the head."""
+    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["info"], EXT=".tif", meta=lambda *_: {"need_bytes": 1},
+                           axes=lambda _: {})
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)
+    monkeypatch.setattr(perf_matrix, "machine", lambda: {"machine": {"on_ac": True}})
+    monkeypatch.setattr(perf_matrix, "report", lambda _: "recorded")
+    monkeypatch.setattr(perf_matrix, "_settled_log", lambda: [])
+    monkeypatch.setenv("PERF_MATRIX_TERRIO_BIN", "/elsewhere/terrio")  # the user's: no tool's but the native one
+    binary = tmp_path / "terrio"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    envs = {}
+
+    def worker(cmd, env=None, **_kwargs):
+        if cmd[-1] == "--version":
+            return SimpleNamespace(returncode=0, stdout="terrio 9.9.9\n", stderr="")
+        envs[json.loads(cmd[-1])["tool"]] = env.get("PERF_MATRIX_TERRIO_BIN")
+        return SimpleNamespace(returncode=0, stdout=json.dumps(_sample(1)), stderr="")
+
+    monkeypatch.setattr(perf_matrix.subprocess, "run", worker)
+    args = SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True, samples=1, base=None,
+                           out=tmp_path / "results.jsonl", source=["local"], allow_battery=False, access=None, timeout=1,
+                           terrio_bin=binary)
+    perf_matrix.run(args)
+    assert envs == {"terrio": None, "gdal": None, "native": str(binary)}
+    head, row = [json.loads(x) for x in args.out.read_text().splitlines()]
+    assert head["machine"]["native"] == f"{binary} terrio 9.9.9"
+    assert row["native"]["total_s"] == 1 and row["native_ratio"] == 1
+
+
+def test_the_native_binary_is_refused_where_terrio_is_not_its_command(tmp_path, monkeypatch, capsys):
+    """`--terrio-bin` is for `cli` and `cli-vector`, whose commands it runs; MCP tool calls stay local."""
+    for argv, error in ((["--format", "mcp", "--terrio-bin", "/bin/true"], "--terrio-bin: mcp does not run terrio's commands"),
+                        (["--format", "geotiff", "--terrio-bin", "/bin/true"], "--terrio-bin: geotiff does not run terrio's commands"),
+                        (["--format", "mcp", "--source", "http"], "--source http: mcp runs from local")):
+        monkeypatch.setattr(sys, "argv", ["perf_matrix.py", "run", "--dir", str(tmp_path), *argv])
+        with pytest.raises(SystemExit) as exc:
+            perf_matrix.main()
+        assert exc.value.code == 2 and error in capsys.readouterr().err
+
+
+def test_native_ratio_and_output_comparison():
+    """The binary's time is a ratio to GDAL's of its own; its failure leaves terrio's ratio; its output mismatch labels the case."""
+    ok = {"tol": 0, "n": 1, "differing": 0, "beyond_tol": 0, "max_diff": 0.0, "mismatch": None}
+    row = summarize(_row(terrio=[{**_sample(2), "compare": ok}], gdal=[_sample(1)], native=[{**_sample(0.5), "compare": ok}]))
+    assert (row["time_ratio"], row["native_ratio"], row["values"]) == (2, 0.5, "exact")
+    assert "native" in perf_matrix.fmt_row(row)
+    failed = summarize(_row(terrio=[{**_sample(2), "compare": ok}], gdal=[_sample(1)], native_error="exit 1"))
+    assert failed["time_ratio"] == 2 and "native_ratio" not in failed
+    bad = {**ok, "mismatch": "size [2, 4] vs GDAL's [4, 2]"}
+    differ = summarize(_row(terrio=[{**_sample(2), "compare": ok}], gdal=[_sample(1)], native=[{**_sample(0.5), "compare": bad}]))
+    assert differ["values"] == "DIFFER: size [2, 4] vs GDAL's [4, 2]" and "native_ratio" not in differ
+    assert "native output differs" in perf_matrix.fmt_row(differ)  # the binary's output, not the Python entry's
+
+
 def test_cli_refuses_a_gdalinfo_of_another_version(tmp_path, monkeypatch):
     """GDAL's programs must be the bindings' GDAL, which writes and compares the references."""
     gdal = pytest.importorskip("osgeo.gdal")
@@ -3083,6 +3154,220 @@ def test_real_data_formats_are_registered_and_pinned():
         assert all(src in fmt.DOWNLOADS for src, _ in getattr(fmt, "DERIVED", {}).values())
     assert perf_matrix.accesses(perf_matrix.GeoTiffReal)[-1] == "masks"
     assert "masks" not in perf_matrix.accesses(perf_matrix.GeoTiff)
+
+
+@pytest.mark.parametrize("fmt,ok", [("geotiff-real", True), ("geoparquet-real", True), ("geotiff", False)])
+def test_public_s3_is_a_source_of_the_formats_with_public_objects(tmp_path, monkeypatch, fmt, ok):
+    """Accept `--source s3-public` only for a format whose fixtures include objects of a public bucket.
+
+    Args:
+        tmp_path: Isolated fixture directory.
+        monkeypatch: Scoped argument and runner replacements.
+        fmt: The format.
+        ok: Whether the command line is accepted.
+    """
+    ran = []
+    monkeypatch.setattr(perf_matrix, "run", ran.append)
+    monkeypatch.setattr(sys, "argv", ["perf_matrix.py", "run", "--dir", str(tmp_path), "--format", fmt, "--source", "s3-public"])
+    if ok:
+        perf_matrix.main()
+        assert ran[0].source == ["s3-public"]
+    else:
+        with pytest.raises(SystemExit) as exc:
+            perf_matrix.main()
+        assert exc.value.code == 2 and not ran
+
+
+def test_public_objects_are_the_pinned_downloads_keys_in_a_bucket():
+    """Each public object is the key a pinned download names, so the fixture's SHA-256 is that object's."""
+    for fmt in (perf_matrix.GeoTiffReal, perf_matrix.GeoParquetReal):
+        assert fmt.S3_PUBLIC and set(fmt.S3_PUBLIC) <= set(fmt.DOWNLOADS)
+        for name, (url, etag) in fmt.S3_PUBLIC.items():
+            assert url.startswith("s3://") and etag.startswith('"') and etag.endswith('"')
+            assert fmt.DOWNLOADS[name][0].endswith("/" + url.removeprefix("s3://").split("/", 1)[1])
+
+
+def test_public_s3_env_signs_nothing_and_keeps_none_of_the_users_aws_settings():
+    user = {"AWS_ACCESS_KEY_ID": "k", "AWS_SECRET_ACCESS_KEY": "s", "AWS_SESSION_TOKEN": "t", "AWS_S3_ENDPOINT": "h:9",
+            "AWS_HTTPS": "NO", "AWS_VIRTUAL_HOSTING": "FALSE", "AWS_PROFILE": "p", "PATH": "/bin"}
+    env = perf_matrix.s3_public_env(user)
+    assert env["PATH"] == "/bin" and env["AWS_NO_SIGN_REQUEST"] == "YES" and env["AWS_REGION"] == "us-west-2"
+    assert not ((set(user) - {"PATH"}) & set(env))
+    assert env["AWS_CONFIG_FILE"] == env["AWS_SHARED_CREDENTIALS_FILE"] == env["GDAL_CONFIG_FILE"] == os.devnull
+    assert env["CPL_VSIL_NETWORK_STATS_ENABLED"] == "YES"  # GDAL's own counts
+
+
+def test_unsigned_s3_reads_send_no_signature_and_count_as_the_server_does(tmp_path, monkeypatch):
+    """Under the public source's environment both tools send unsigned requests, which their own counters count.
+
+    The harness's server stands in for the bucket: the counters `network_counts` reads give the
+    requests and bytes the server logged.
+
+    Args:
+        tmp_path: Isolated served directory.
+        monkeypatch: Scoped handler latency and environment.
+    """
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    gdal = pytest.importorskip("osgeo.gdal")
+    data = bytes(range(256)) * 1024
+    (tmp_path / "f.bin").write_bytes(data)
+    monkeypatch.setattr(perf_matrix._Handler, "latency", 0)
+    signatures = []
+
+    class Signed(perf_matrix._Handler):
+        def _serve(self, head):
+            signatures.append(self.headers.get("Authorization"))
+            super()._serve(head)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: Signed(*a, directory=str(tmp_path), **k))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = perf_matrix.s3_public_env({"AWS_ACCESS_KEY_ID": "user", "AWS_SECRET_ACCESS_KEY": "user"}) | {
+        "AWS_S3_ENDPOINT": f"127.0.0.1:{server.server_address[1]}", "AWS_HTTPS": "NO", "AWS_VIRTUAL_HOSTING": "FALSE",
+        "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR"}
+    try:
+        with perf_matrix._lock:
+            perf_matrix._log.clear()
+        with gdal.config_options(env):
+            gdal.NetworkStatsReset()
+            f = gdal.VSIFOpenL(perf_matrix._vsi(f"s3://{perf_matrix.BUCKET}/f.bin"), "rb")
+            gdal.VSIFSeekL(f, 100_000, 0)
+            assert gdal.VSIFReadL(1, 50, f) == data[100_000:100_050]
+            gdal.VSIFCloseL(f)
+            counts = perf_matrix.network_counts("gdal")
+        log = perf_matrix._settled_log()
+        assert signatures and not any(signatures)
+        assert counts == {"requests": len(log), "open_bytes": 0, "read_bytes": sum(x[2] for x in log)}
+        rio = pytest.importorskip("terrio.rio")
+        import terrio
+
+        gdal.GetDriverByName("GTiff").Create(str(tmp_path / "f.tif"), 64, 64, 1, gdal.GDT_UInt16).Close()
+        signatures.clear()
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        for name in [k for k in os.environ if k.startswith("AWS_") and k not in env]:  # as the sample's: gone
+            monkeypatch.delenv(name, raising=False)
+        with perf_matrix._lock:
+            perf_matrix._log.clear()
+        terrio.reset_network_stats()
+        with rio.open(f"s3://{perf_matrix.BUCKET}/f.tif") as ds:
+            assert (ds.read(1, window=((8, 16), (4, 12))) == 0).all()
+        counts = perf_matrix.network_counts("terrio")
+        log = perf_matrix._settled_log()
+        assert signatures and not any(signatures)
+        assert counts == {"requests": len(log), "open_bytes": 0, "read_bytes": sum(x[2] for x in log)}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _public_fake(tmp_path, monkeypatch, check):
+    """A format of two fixtures, one of them in a public bucket, run from `s3-public` with fake workers.
+
+    Args:
+        tmp_path: Isolated fixture directory.
+        monkeypatch: Scoped replacements.
+        check: What stands for `check_public`.
+
+    Returns:
+        The specs and environments the workers got, and the result rows.
+    """
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "user")
+    monkeypatch.setenv("AWS_S3_ENDPOINT", "127.0.0.1:9")
+    specs, envs = [], []
+
+    def worker(cmd, **kw):
+        specs.append(json.loads(cmd[-1]))
+        envs.append(kw["env"])
+        return SimpleNamespace(returncode=0, stdout=json.dumps({**_sample(1), "requests": 7, "read_bytes": 4096}), stderr="")
+
+    fake = SimpleNamespace(FIXTURES={"a": None, "b": None}, ACCESS=["full"], EXT=".tif",
+                           DOWNLOADS={"a": ("https://h/k/a.tif", 10, "0" * 64), "b": ("https://h/k/b.tif", 20, "0" * 64)},
+                           S3_PUBLIC={"a": ("s3://bkt/k/a.tif", '"e"')}, meta=lambda *_: {"need_bytes": 1},
+                           axes=lambda _: {"codec": "none", "dtype": "uint8", "layout": "cog"})
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)
+    monkeypatch.setattr(perf_matrix, "machine", lambda: {"machine": {"on_ac": True}})
+    monkeypatch.setattr(perf_matrix, "report", lambda _: "recorded")
+    monkeypatch.setattr(perf_matrix.subprocess, "run", worker)
+    monkeypatch.setattr(perf_matrix, "check_public", check)
+    out = tmp_path / "results.jsonl"
+    perf_matrix.run(SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True, samples=1,
+                                    base=None, out=out, source=["s3-public"], allow_battery=False, access=None, timeout=1))
+    return specs, envs, [json.loads(line) for line in out.read_text().splitlines()[1:]]
+
+
+def test_public_s3_samples_read_the_bucket_object_unsigned_and_count_their_own_requests(tmp_path, monkeypatch):
+    pinned = []
+    specs, envs, rows = _public_fake(tmp_path, monkeypatch, lambda *a: pinned.append(a))
+    assert pinned == [("s3://bkt/k/a.tif", 10, '"e"')]  # before its samples; `b` is in no bucket: skipped
+    assert [(s["tool"], s["src"], s["local_copy"]) for s in specs] == [
+        ("terrio", "s3://bkt/k/a.tif", str(tmp_path / "a.tif")), ("gdal", "s3://bkt/k/a.tif", str(tmp_path / "a.tif"))]
+    assert all(e["AWS_NO_SIGN_REQUEST"] == "YES" and "AWS_ACCESS_KEY_ID" not in e and "AWS_S3_ENDPOINT" not in e for e in envs)
+    [row] = rows
+    assert row["source"] == "s3-public" and row["terrio"]["requests"] == 7 and row["terrio"]["read_bytes"] == 4096
+    line = perf_matrix.fmt_row(row)  # no request rounds: the server saw none of the requests
+    assert "req    7/   7 |" in line and "rounds" not in line
+
+
+def test_a_public_object_that_cannot_be_checked_is_an_error_of_its_case(tmp_path, monkeypatch):
+    def offline(*_):
+        raise OSError("no network")
+
+    specs, _, rows = _public_fake(tmp_path, monkeypatch, offline)
+    assert not specs and rows[0]["meta_error"] == "OSError: no network"
+
+
+def test_a_public_sample_warms_up_on_the_local_file_and_reports_the_tools_own_counts(tmp_path, monkeypatch):
+    opened = []
+
+    def reader(tool, access, meta):
+        return opened.append, [lambda _ds: (1.0, 1)], lambda x: x, (opened.append, lambda _ds: None)
+
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", SimpleNamespace(EXT=".tif", reader=reader))
+    monkeypatch.setattr(perf_matrix, "network_counts", lambda tool: {"requests": 5, "open_bytes": 0, "read_bytes": 9 if tool == "gdal" else 0})
+    result = perf_matrix.worker({"format": "fake", "tool": "gdal", "src": "s3://bkt/k/a.tif", "access": "full", "meta": {},
+                                 "local_copy": str(tmp_path / "a.tif")})
+    assert opened == [str(tmp_path / "_warmup.tif"), "s3://bkt/k/a.tif"]
+    assert (result["requests"], result["open_bytes"], result["read_bytes"]) == (5, 0, 9)
+
+
+def test_check_public_heads_the_object_unsigned_and_refuses_another(monkeypatch):
+    import urllib.request
+
+    seen = []
+
+    class Answer:
+        headers = {"Content-Length": "10", "ETag": '"other"'}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: seen.append(req) or Answer())
+    with pytest.raises(ValueError, match="not the pinned"):
+        perf_matrix.check_public("s3://bkt/k/a b.tif", 10, '"e"')
+    assert seen[0].get_method() == "HEAD" and seen[0].full_url == "https://s3.us-west-2.amazonaws.com/bkt/k/a%20b.tif"
+    assert not seen[0].has_header("Authorization")
+    Answer.headers = {"Content-Length": "10", "ETag": '"e"'}
+    perf_matrix.check_public("s3://bkt/k/a b.tif", 10, '"e"')
+
+
+@pytest.mark.skipif(not os.environ.get("TERRIO_TEST_REMOTE"), reason="TERRIO_TEST_REMOTE is not set")
+def test_the_public_objects_are_still_the_pinned_ones():
+    """Each public object answers an unsigned HEAD with its pinned size and ETag (with `TERRIO_TEST_REMOTE`; skipped offline)."""
+    import urllib.error
+
+    for fmt in (perf_matrix.GeoTiffReal, perf_matrix.GeoParquetReal):
+        for name, (url, etag) in fmt.S3_PUBLIC.items():
+            try:
+                perf_matrix.check_public(url, fmt.DOWNLOADS[name][1], etag)
+            except urllib.error.HTTPError:
+                raise
+            except OSError as exc:
+                pytest.skip(f"offline: {exc}")
 
 
 def test_geoparquet_real_reads_its_own_extent_columns_and_filter(tmp_path):

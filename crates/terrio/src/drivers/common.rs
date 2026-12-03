@@ -1301,7 +1301,7 @@ pub(crate) fn pam_xml(crs: Option<&CrsInfo>, nodata: Option<f64>, bands: usize) 
 
 /// The dataset metadata items a sidecar records: not terrio's own (`TERRIO#`) nor the
 /// subdatasets, which GDAL keeps in a domain of their own.
-fn pam_dataset_items(items: &[(String, String)]) -> impl Iterator<Item = &(String, String)> {
+pub(crate) fn pam_dataset_items(items: &[(String, String)]) -> impl Iterator<Item = &(String, String)> {
     items.iter().filter(|(k, _)| {
         !k.starts_with(crate::info::INTERNAL) && !(k.starts_with("SUBDATASET_") && (k.ends_with("_NAME") || k.ends_with("_DESC")))
     })

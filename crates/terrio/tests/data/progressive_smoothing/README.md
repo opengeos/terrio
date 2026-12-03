@@ -2,7 +2,7 @@
 
 Synthetic progressive 4:2:0 JPEGs with DC-only scans, whose luma block-row count is not a
 multiple of the luma vertical sampling factor (a partial last iMCU row). Used by
-`smoothing_partial_last_mcu_row_matches_libjpeg` in `crates/terrio/src/jpeg.rs`.
+`smoothing_partial_last_mcu_row_matches_libjpeg` in `crates/terrio/src/jpeg/tests.rs`.
 
 - `dc_only_420_40x17.jpg`: 40 x 17 (3 luma block rows, 2 iMCU rows).
 - `dc_only_420_37x40.jpg`: 37 x 40 (5 luma block rows, 3 iMCU rows).

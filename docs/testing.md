@@ -1199,7 +1199,7 @@ rule rather than treating the outputs as pixel-identical or excluding edge pixel
 | Layer algebra | `scripts/compare_layer_algebra_with_gdal.py` (`layer-algebra`) | All seven operations, both lower-dimension settings, holes/collections/null/empty inputs and real projected Tennessee counties/Las Vegas roads. Schema, attributes, sequential IDs, CRS, geometry types and validity; exact normalized WKB or explicit polygon relative area tolerance 1e-7, line relative length 1e-8 with bidirectional vertex distance 1e-7 CRS units. |
 | Coverage cleaning | `scripts/compare_coverage_clean_with_gdal.py` (`coverage-clean`) | GDAL 3.13.3 / GEOS 3.14.1: real projected Tennessee counties, overlapping boundaries, duplicates, contained features, enclosed gaps/inlets, snapping and all four overlap merge strategies. Schema, attributes, IDs, feature types and CRS; exact normalized WKB when equal, otherwise relative symmetric-difference area tolerance 1e-8. GDAL independently checks output coverage validity. Ordering-dependent results are reported separately: exact equivalent cyclic-input references or independent legal greedy-merge witnesses on GDAL-polygonized faces, with unchanged union and output correspondence. These cases do not claim per-feature geometry equality. |
 | Vector topology | `scripts/compare_topology_with_gdal.py` | Tennessee county polygons and Las Vegas roads projected to metre-based CRSs: buffer, all four polygon overlays, dissolve, validity, repair of a deliberately corrupted county boundary and snap cleanup against GDAL/GEOS; attributes, source IDs and CRS, with relative symmetric-difference area tolerance 1e-7 (5e-4 for buffer curves). Registered in conformance as `topology`. |
-| Analysis bindings | `scripts/compare_analysis_bindings_with_gdal.py` | Direct Python and Node APIs on real DEM contours (levels, counts, Z, pixel-scaled Hausdorff distance and length), contour polygons from interval and `MIN`/fixed/`MAX` levels (band order, `ID`/`ELEV_MIN`/`ELEV_MAX`, parts, rings and vertex order, Z, pixel-scaled vertex distance and relative area 1e-10), Landsat union/intersection footprints, county/road buffers, grouped dissolve, invalid-county diagnostics and repair. CRS and attributes are checked; relative symmetric-difference area limits are 5e-4 for buffer, 1e-7 for dissolve/repair and 1e-12 for footprints. Registered as `analysis-bindings`; optional Node checks require `js/pkg-node/terrio.js`. |
+| Analysis bindings | `scripts/compare_analysis_bindings_with_gdal.py` | Direct Python and Node APIs on real DEM contour lines (GDAL's line order, IDs, elevations, Z, direction and vertex order, pixel-scaled vertex distance), on a crop and on the whole DEM read by window in strips, contour polygons from interval and `MIN`/fixed/`MAX` levels (also on the whole DEM) (band order, `ID`/`ELEV_MIN`/`ELEV_MAX`, parts, rings and vertex order, Z, pixel-scaled vertex distance and relative area 1e-10), Landsat union/intersection footprints, county/road buffers, grouped dissolve, invalid-county diagnostics and repair. CRS and attributes are checked; relative symmetric-difference area limits are 5e-4 for buffer, 1e-7 for dissolve/repair and 1e-12 for footprints. Registered as `analysis-bindings`; optional Node checks require `js/pkg-node/terrio.js`. |
 | Vector dataset commands | `scripts/compare_vector_dataset_with_gdal.py` | `concat` (all modes, source-layer fields, intersection, reprojection; also `ogrmerge.py -single`), `partition` (Hive and flat, string and integer fields, feature limits, patterns), `set-field-type` (a 77-conversion matrix of edge values, every type to every type, and conversions of real fields), `make-point` (GPS trace, places with Z), `create` (`--like`, `--schema`, fields) and `export-schema` (GeoPackage, Shapefile, GeoJSON, FlatGeobuf, GeoParquet) plus `rename-layer`, `edit` and `update`, against GDAL 3.13.3's vector commands/API, OGRLayer::Rename and `ogrinfo -json`; GeoPackage validity and R-tree checks, with exact JSON subtype, text and nulls; values exact, coordinates within 1e-9 degrees (or 1e-6 metres) after reprojection; Int16 and Float32 subtypes are reported within tolerance. Registered in conformance as `vector-dataset`. |
 | Terrain and raster algebra | `scripts/compare_dem_calc_with_gdal.py` | every `gdaldem` mode and option, `gdal_calc.py` expressions, types, nodata and extents, `gdal_proximity.py`, `gdal_sieve.py` |
 | STAC and GeoZarr | `scripts/compare_stac_geozarr.py` (`stac`, `stacta`, `geozarr`) | STACIT subdatasets, mosaic sizes, geotransforms, CRSs and windows on Earth Search; STACTA items (GDAL's test data and pyramids `gdal raster tile` writes from real rasters, local, over HTTP and with a missing tile): summaries, subdatasets, metadata, whole rasters, windows and overviews vs GDAL's STACTA driver; STAC footprint fields vs `ogrinfo`; GeoZarr stores read by GDAL and rioxarray, overviews vs `gdaladdo` |
@@ -1281,20 +1281,58 @@ frame names are rejected. Counts may vary with source placement and are not
 hardcoded. The polar sample is pinned to the GDAL 3.13.3 commit and its SHA-256 digest is
 verified both after download and when using an existing fixture.
 
-The direct analysis bindings use the existing materialized raster engines. A cold-cache
-Python contour run at elevation 2500 on the real `usgs_dem.tif` served over local HTTP
-read 16,384 bytes while opening lazily and another 38,182,736 bytes during contour
-extraction (38,199,120 payload bytes total, two range GETs, one source file;
-51,486,544-byte file, 214 output contours). This measures the eager processing read;
-these wrappers do not provide windowed contour or footprint execution. Contour
-conformance bounds length per elevation by relative `1e-10` or the reported absolute
-distance tolerance, without an allowance proportional to vertex count.
+The direct footprint binding uses the materialized raster engine; contour reads the raster
+by window a strip of rows at a time (see "Contours from lazily read rasters" below). A
+cold-cache Python contour run at elevation 2500 on the real `usgs_dem.tif` served over local
+HTTP, measured when contour still read the whole raster, read 16,384 bytes while opening lazily
+and another 38,182,736 bytes during contour extraction (38,199,120 payload bytes total, two
+range GETs, one source file; 51,486,544-byte file, 214 output contours). Contour
+conformance compares lines in GDAL's order, vertex by vertex: the Euclidean distance between
+corresponding vertices is bounded by the pixel-scaled tolerance, and vertex counts, IDs,
+elevations and Z must be equal.
 
 The direct zonal bindings use the existing eager raster engine. A cold-cache
 zonal run on the same 51,486,544-byte HTTP-served USGS raster reads 16,384 bytes
 at lazy open and another 38,182,736 during analysis: 38,199,120 bytes total,
 two range GETs and one source file, even for one small zone. The adapters do not
 provide windowed zonal execution.
+
+### Contours from lazily read rasters
+
+`terrio contour`, `terrio.contour` and the JavaScript `contour` read the band by window a strip
+of rows at a time (`ops::contour::contour_lazy`). The unit test
+`strips_of_any_height_give_the_in_memory_output` checks that strips of 1, 2, 5, 29 and 100 rows
+give the in-memory output bit for bit, for lines and polygons from interval, fixed, `MIN`/`MAX`
+and exponential levels. Peak resident memory, measured on Linux with an optimized build on a
+14448 x 14448 Float32 DEM (the real `usgs_dem.tif` resampled 4x, tiled and compressed: 835 MB
+of values, 342 MB on disk), against the previous whole-raster read and GDAL 3.13.3
+`gdal_contour` (whose default block cache holds part of the raster):
+
+| Run | Output | Whole raster | Strips | GDAL |
+| --- | --- | --- | --- | --- |
+| `--levels 3000` to GeoPackage | 162 lines, 275,804 vertices | 882 MiB | 189 MiB | 877 MiB |
+| `-i 50` to GeoPackage | 5,548 lines, 9,139,967 vertices | 1,866 MiB | 1,120 MiB | 1,043 MiB |
+| `-i 50` to FlatGeobuf | as above | | 905 MiB | |
+| `-p -i 100` to GeoPackage | 29 bands, 9,265,190 vertices | | 998 MiB | 1,355 MiB |
+
+Memory no longer grows with the raster: what remains is the output layer, which is built before
+it is written, and for polygons the rings, which are nested after the last row as in GDAL. Line
+and band counts and vertex totals equal GDAL's on this DEM.
+
+Bytes read over HTTP, measured with the optimized CLI against a local range server that counts
+response bytes (each run in a new process, so caches start cold). The DEM was not read whole: only
+the full-resolution tiles a strip needs were fetched, without the overviews. A pass reading the
+range comes first when the levels depend on it and the band has no `STATISTICS_*` metadata. Its
+tiles are fetched again by the contouring pass unless they fit the per-file HTTP block cache
+(`TERRIO_HTTP_CACHE_SIZE`, 64 MiB by default), as `GDALComputeRasterMinMax` followed by
+`GDALContourGenerateEx` reads the band twice through GDAL's block cache:
+
+| Raster (file size) | Run | Requests | Bytes | Whole-raster read |
+| --- | --- | --- | --- | --- |
+| `usgs_dem.tif` with statistics (51,486,544) | `-i 100`, `--levels 2500` or `-p -i 250` | 36 | 38,199,120 | 2 requests, 51,486,544 bytes |
+| the same without statistics (51,569,471) | `-i 100`, `--levels 2500` or `-p -i 250` | 36 | 38,216,511 | 2 requests, 51,569,471 bytes |
+| the 14448 x 14448 DEM above, no statistics (342,359,260) | `--levels 3000` (one pass) | 230 | 343,145,692 | |
+| the same | `-i 100` (range pass, then contours) | 458 | 686,275,000 | |
 
 ## Running the tests
 
