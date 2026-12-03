@@ -2379,7 +2379,7 @@ fn refresh_with_methods<F: Read + Write + Seek>(
                     .find(|&j| srcs.src.tiff_overview_ifd(j).is_none_or(|(_, d)| d == ifd))
                     .ok_or_else(|| {
                         Error::InvalidData(format!(
-                            "the raster reads no stored overview of {}x{} from image {ifd} to keep its pixels from",
+                            "the raster reads no overview of {}x{} from the image being refreshed to keep its pixels from",
                             size.0, size.1
                         ))
                     })?;
