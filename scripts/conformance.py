@@ -1462,7 +1462,11 @@ def suite_pam_metadata(ctx):
         "Dataset items and band descriptions, offsets, scales, units and items read from GDAL-written "
         ".aux.xml sidecars (GeoTIFF, PNG, EHdr, JPEG), a sidecar overriding a GeoTIFF's GDAL_METADATA, "
         "a PNG copy terrio writes, and the real files with sidecars; and, with sidecars off, the items an "
-        "ERDAS Imagine file holds itself and a GeoTIFF copy of them: exactly equal.", 3,
+        "ERDAS Imagine file holds itself, a JPEG 2000 file's GDAL metadata box (its named domains too) "
+        "and GeoTIFF and JPEG 2000 copies of them: exactly equal, but for AREA_OR_POINT=Area, which "
+        "gdal_translate's GeoTIFF copy of a JPEG 2000 file declares and terrio's does not: a known "
+        "difference, compared in a case of its own, which reports it as differing, so that the copy's "
+        "other items are compared exactly.", 3,
         # No warp output is compared; the script's records, not its exit code, judge each case.
         warp_grid=None, classify=classify_metadata,
     )

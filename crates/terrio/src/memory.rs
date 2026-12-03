@@ -1079,7 +1079,7 @@ pub(crate) mod codec {
                     None,
                     ds.nodata(),
                     ds.raster.bands,
-                    &crate::drivers::jp2::sidecar_items(&ds.raster.metadata),
+                    &crate::drivers::jp2::sidecar_items(&ds.raster.metadata, &inherited.creation_options),
                     &inherited.band_metadata,
                     pam_color_table,
                 ) else {
