@@ -6440,8 +6440,9 @@ def run(args: argparse.Namespace) -> None:
         # user's own kept: a variable the user leaves unset takes the other's value, so one set
         # budget applies to both tools (terrio falls back to GDAL's variable, as it does when reading).
         for var in ("CPL_VSIL_CURL_CACHE_SIZE", "TERRIO_HTTP_CACHE_SIZE"):
-            # The results record the budget in force, in bytes: one that terrio parses (a u64).
-            if (v := env.get(var)) and (not v.isdecimal() or int(v) >= 1 << 63):
+            # The results record the budget in force, in bytes: ASCII digits, as both tools parse
+            # them, below 2^63 so that GDAL's signed parse takes it too.
+            if (v := env.get(var)) and (not (v.isascii() and v.isdigit()) or int(v) >= 1 << 63):
                 sys.exit(f"{var}={v!r}: give the remote cache budget as a whole number of bytes below 2^63")
         user = env.get("CPL_VSIL_CURL_CACHE_SIZE") or env.get("TERRIO_HTTP_CACHE_SIZE") or str(64 << 20)
         env["CPL_VSIL_CURL_CACHE_SIZE"] = env.get("CPL_VSIL_CURL_CACHE_SIZE") or user
