@@ -1318,6 +1318,21 @@ Memory no longer grows with the raster: what remains is the output layer, which 
 it is written, and for polygons the rings, which are nested after the last row as in GDAL. Line
 and band counts and vertex totals equal GDAL's on this DEM.
 
+Bytes read over HTTP, measured with the optimized CLI against a local range server that counts
+response bytes (each run in a new process, so caches start cold). The DEM was not read whole: only
+the full-resolution tiles a strip needs were fetched, without the overviews. A pass reading the
+range comes first when the levels depend on it and the band has no `STATISTICS_*` metadata. Its
+tiles are fetched again by the contouring pass unless they fit the per-file HTTP block cache
+(`TERRIO_HTTP_CACHE_SIZE`, 64 MiB by default), as `GDALComputeRasterMinMax` followed by
+`GDALContourGenerateEx` reads the band twice through GDAL's block cache:
+
+| Raster (file size) | Run | Requests | Bytes | Whole-raster read |
+| --- | --- | --- | --- | --- |
+| `usgs_dem.tif` with statistics (51,486,544) | `-i 100`, `--levels 2500` or `-p -i 250` | 36 | 38,199,120 | 2 requests, 51,486,544 bytes |
+| the same without statistics (51,569,471) | `-i 100`, `--levels 2500` or `-p -i 250` | 36 | 38,216,511 | 2 requests, 51,569,471 bytes |
+| the 14448 x 14448 DEM above, no statistics (342,359,260) | `--levels 3000` (one pass) | 230 | 343,145,692 | |
+| the same | `-i 100` (range pass, then contours) | 458 | 686,275,000 | |
+
 ## Running the tests
 
 ```sh

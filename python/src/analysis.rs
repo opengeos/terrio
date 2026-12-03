@@ -75,15 +75,8 @@ fn contour(
         max_field_name: max_field_name.into(),
         layer_name: layer_name.into(),
     };
-    let inner = match crate::ops::raster_path(src)? {
-        Some(path) => crate::with_warnings(py, || lines::contour_lazy(&mut terrio::open_raster_lazy(&path)?, &options))?,
-        None => {
-            let mut r =
-                src.cast::<crate::raster::PyRaster>().map_err(|_| crate::invalid("expected a path or a terrio.Raster"))?.borrow_mut();
-            let inner = &mut r.inner;
-            py.detach_result(|| lines::contour_lazy(inner, &options)).py()?
-        }
-    };
+    let mut src = crate::ops::input_lazy_raster(py, src)?;
+    let inner = py.detach_result(|| lines::contour_lazy(&mut src, &options)).py()?;
     Ok(PyLayer::from(inner))
 }
 

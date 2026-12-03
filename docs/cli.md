@@ -2648,12 +2648,13 @@ declare, such as `-9999` on a DEM without a nodata value, stays in the range: a 
 over that range can exceed the level limit below and fail, as `gdal_contour -snodata` does.
 Declaring the nodata value in the file, or a larger interval, avoids it.
 
-The raster is read by window a strip of rows at a time (about 8 MB of values, or a row of its
-blocks), as `gdal_contour` reads scanlines, so a DEM larger than memory can be contoured. Levels
-that depend on the range (an interval, an exponential base, `min`/`max`, or polygons) take a first
-pass over the band unless `STATISTICS_*` metadata gives the range. Lines are written as they
-finish; polygon rings are kept until the last row, then nested, as in GDAL. At most 100,000
-levels are allowed.
+The raster is read by window a strip of rows at a time (about 8 MiB of values, or a row of its
+blocks when that is larger and at most 64 MiB), as `gdal_contour` reads scanlines, so a DEM larger
+than memory can be contoured. Levels that depend on the range (an interval, an exponential base,
+`min`/`max`, or polygons) take a first pass over the band unless `STATISTICS_*` metadata gives the
+range; on a remote raster larger than the HTTP block cache, that pass fetches the band once more,
+as GDAL does. Lines are written as they finish; polygon rings are kept until the last row, then
+nested, as in GDAL. At most 100,000 levels are allowed.
 Complex bands and geolocation arrays are unsupported. Standard vector output options apply.
 
 ## footprint

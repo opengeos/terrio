@@ -139,9 +139,10 @@ pub fn contour(ds: &RasterDataset, options: &ContourOptions) -> Result<Layer> {
     generate(ds, options, rows)
 }
 
-/// [`contour`] of a raster read by window: the band is read a strip of rows at a time (about 8 MB
-/// of values, or a row of the raster's blocks) while the previous strip is contoured, so the
-/// raster is never held whole. Without `STATISTICS_MINIMUM`/`MAXIMUM` metadata, levels from an
+/// [`contour`] of a raster read by window: the band is read a strip of rows at a time while the
+/// previous strip is contoured, so the raster is never held whole. A strip holds about 8 MiB of
+/// values, or a row of the raster's blocks when that is larger and at most 64 MiB; at most three
+/// strips are in flight. Without `STATISTICS_MINIMUM`/`MAXIMUM` metadata, levels from an
 /// interval, an exponential base, `min`/`max` placeholders or polygon bands need the band's range
 /// first: it is read in a pass of its own. Memory holds the strips in flight, the lines and
 /// polygon rings not yet closed, and the output layer; polygon rings are nested once the last row
@@ -163,10 +164,17 @@ pub fn contour_lazy(src: &mut crate::LazyRaster, options: &ContourOptions) -> Re
     super::sample::check_raster(&header)?;
     super::sample::check_band(&header, options.band)?;
     let size = src.band_data_type(options.band).size_bytes().max(1);
-    let block = super::strips::bounded_alignment(src.width(), 1, size, src.block_size().map(|b| b.1));
+    // Strips follow the raster's rows of blocks only while a row of blocks holds at most 64 MiB,
+    // so that the three strips in flight stay small; taller blocks (4096-row tiles of a wide
+    // raster) are read in strips of about 8 MiB, decoding again the blocks a strip edge splits.
+    let row = src.width().saturating_mul(size);
+    let block = src.block_size().map(|b| b.1).filter(|&h| h.saturating_mul(row) <= MAX_ALIGNED_STRIP_BYTES);
     let strip = super::strips::small_strip_rows(src.width(), 1, size, block);
     contour_in_strips(src, &header, options, strip)
 }
+
+/// The most bytes of values in a row of blocks that [`contour_lazy`]'s strips are aligned to.
+const MAX_ALIGNED_STRIP_BYTES: usize = 64 << 20;
 
 /// [`contour_lazy`] of a raster read by window, in strips of `strip` rows.
 fn contour_in_strips(src: &mut crate::LazyRaster, header: &RasterDataset, options: &ContourOptions, strip: usize) -> Result<Layer> {
