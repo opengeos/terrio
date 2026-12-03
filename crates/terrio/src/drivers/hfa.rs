@@ -907,6 +907,17 @@ impl crate::cog::WindowSource for HfaWindow {
         }
     }
 
+    fn overviews_are_ovr(&self) -> bool {
+        matches!(self.inner.overviews, Overviews::Ovr(_))
+    }
+
+    /// The `.ovr` image of an overview read from the `.ovr` (IFD 0 or the image of its level), so
+    /// that levels of one size stay apart, as [`LazyRaster::tiff_overview_ifd`] tells a sidecar's.
+    fn tiff_overview_ifd(&self, overview: usize) -> Option<(bool, usize)> {
+        let Overviews::Ovr(ovr) = &self.inner.overviews else { return None };
+        crate::cog::ovr_level_ifd(&ovr.reader, ovr.levels.get(overview)?.1)
+    }
+
     fn block_size(&self) -> Option<(usize, usize)> {
         Some(self.inner.block_size)
     }

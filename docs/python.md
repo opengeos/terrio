@@ -760,13 +760,21 @@ refuses eager-only formats). The budget covers the eager sources a VRT, or the
 items a `STACIT:` mosaic, keeps open together, closing held ones to make room,
 and refuses a raster from its header where its reader checks one first (such as
 AAIGrid, interlaced PNG, and JPEG of any frame type read whole); other eager
-readers are refused once decoded. For GeoTIFFs, external refresh reads `.ovr`
-under `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` too; the `.msk`, `.aux.xml` and
-`.ovr.msk` beside the GeoTIFF still follow the option. Terrio and GDAL read the
-`.ovr` written beside any of these formats when they open the raster. Refreshing
-external overviews over an extent (`bbox` or `like`) is supported for GeoTIFF
-sources only; other formats refresh them whole. Internal overviews
-(`external=False`) remain GeoTIFF-only.
+readers are refused once decoded. An external refresh over an extent (`bbox` or
+`like`) keeps the `.ovr`'s pixels outside it, for every one of these formats: it
+reads that `.ovr` under `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` too (in place
+of a VRT's or JPEG 2000 file's own levels), while the `.msk`, `.aux.xml`, world
+file and `.ovr.msk` beside the raster still follow the option. It is refused for
+a raster with overviews of its own (a GeoTIFF's internal ones, an Imagine file's;
+under `EMPTY_DIR` an Imagine file's `.rrd` or `.aux` overviews are not read, so
+its `.ovr` is refreshed), and when the `.ovr` is not read as the raster's
+overviews (unreadable, or of other bands or another data type).
+Terrio and GDAL read the `.ovr` written beside any of these formats when they
+open the raster, except that under `EMPTY_DIR` an ordinary Terrio open does not
+look for it (only the refresh attaches it). Internal overviews
+(`external=False`) remain GeoTIFF-only. A refresh over an extent, internal or
+external, is refused for a raster without a geotransform of its own, as by GDAL
+3.13.3 ("Dataset has no geotransform").
 
 `add_overviews(..., progress=callback)` calls `callback(fraction)` as the
 overviews are computed, with a fraction from 0 to 1 that never decreases (1 once
