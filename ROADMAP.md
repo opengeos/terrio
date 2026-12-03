@@ -379,11 +379,14 @@ Command-group progress:
 - [x] Contour lines with interval/fixed levels, nodata handling and optional elevations in Z;
       multi-raster zonal statistics with GDAL's centre/all-touched pixel rules and per-raster CRS
       transformations; a standalone read-only SQL command using the existing query engine.
-- [ ] Contour polygons and lazy contouring
+- [x] Contour polygons and lazy contouring
       ([#1464](https://github.com/opengeos/terrio/issues/1464)): polygons between consecutive
       levels and exponential levels (`gdal_contour -p`, `-amin`/`-amax`, `-e`, `-fl MIN/MAX`)
-      through Rust, CLI/MCP, Python and JavaScript, with GDAL 3.13.2's rings and attributes, are
-      done; lines and polygons from a `LazyRaster` read in row strips with bounded memory remain.
+      through Rust, CLI/MCP, Python and JavaScript, with GDAL 3.13.2's rings and attributes;
+      lines and polygons from a `LazyRaster` read in row strips, lines in GDAL's order, with
+      bounded raster memory measured on a 14448 x 14448 DEM in `docs/testing.md` (189 MiB
+      against 882 MiB for a whole read). The output layer and polygon rings are still held until
+      they are written, so memory also grows with the output.
 - [x] Planar buffers, polygon overlay/dissolve, geometry validity/repair and explicit cleanup
       tolerances through the Rust API, CLI and MCP, completing the commands from
       [#211](https://github.com/opengeos/terrio/issues/211);

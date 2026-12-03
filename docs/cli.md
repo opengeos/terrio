@@ -2642,12 +2642,13 @@ the previous band that has a ring, as in GDAL. With `--3d` every vertex carries 
 level. Rings, their vertex order and orientation, holes and part order match GDAL 3.13.2; ring
 orientation is not normalized and rings can touch or be degenerate where GDAL's are.
 
-Interpolation follows GDAL's marching squares, including its exact-level perturbation, fixed
-saddle connectivity and nodata-boundary subdivision. Boundaries extend from pixel centres to
-pixel edges. The source CRS and full affine geotransform are retained; the ordering and direction
-of lines can differ from GDAL. Declared nodata values and non-finite pixels are excluded.
-`--nodata VALUE` overrides the nodata value; `--ignore-nodata` includes declared nodata as data.
-These two options cannot be combined. Non-finite pixels are always excluded.
+Interpolation follows GDAL's marching squares, including its exact-level perturbation, fixed saddle
+connectivity and nodata-boundary subdivision. Boundaries extend from pixel centres to pixel edges.
+The source CRS and full affine geotransform are retained. Lines are written in GDAL's order,
+direction and vertex order: each once no later row can extend it. Declared nodata values and
+non-finite pixels are excluded. `--nodata VALUE` overrides the nodata value; `--ignore-nodata`
+includes declared nodata as data. These two options cannot be combined. Non-finite pixels are
+always excluded.
 
 Levels derive from the raster's range as GDAL reads it: the band's `STATISTICS_MINIMUM` and
 `STATISTICS_MAXIMUM` metadata when both are present, otherwise its finite values other than the
@@ -2657,7 +2658,17 @@ declare, such as `-9999` on a DEM without a nodata value, stays in the range: a 
 over that range can exceed the level limit below and fail, as `gdal_contour -snodata` does.
 Declaring the nodata value in the file, or a larger interval, avoids it.
 
-The raster and generated segments are held in memory. At most 100,000 levels are allowed.
+The raster is read by window a strip of rows at a time (about 8 MiB of values, or a row of its
+blocks when that is larger and at most 64 MiB), as `gdal_contour` reads scanlines, so a DEM larger
+than memory can be contoured. Levels that depend on the range (an interval, an exponential base,
+`min`/`max`, or polygons) take a first pass over the band unless `STATISTICS_*` metadata gives the
+range; on a remote raster larger than the HTTP block cache, that pass fetches the band once more,
+as GDAL does. Lines are finished as the rows are read and polygon rings are kept until the last
+row, then nested, as in GDAL; the output layer is held in memory until it is written, so memory
+grows with the output as well as the strips. An input the window reader refuses (a TIFF it cannot
+read by window, or with the GDAL backend a `GDAL:` path or a format only GDAL reads) is decoded
+whole, as `open_raster` does, so it must fit in memory, and a VRT of resampled sources is read
+whole as `translate` reads it. At most 100,000 levels are allowed.
 Complex bands and geolocation arrays are unsupported. Standard vector output options apply.
 
 ## footprint

@@ -39,6 +39,14 @@ pub enum OpenedRaster {
 }
 
 impl OpenedRaster {
+    /// The raster as a [`LazyRaster`]: a raster decoded whole is held in memory.
+    pub fn into_lazy(self) -> LazyRaster {
+        match self {
+            Self::Lazy(src) => src,
+            Self::Whole(src) => LazyRaster::from(*src),
+        }
+    }
+
     fn translate(self, options: &TranslateOptions, overview: OverviewSelection) -> Result<RasterDataset> {
         match self {
             Self::Lazy(mut src) => translate_lazy(&mut src, options, overview),
@@ -127,6 +135,19 @@ fn require_whole_read(overview: OverviewSelection, name: &str, cause: Option<&Er
         )));
     }
     Ok(())
+}
+
+/// Opens a raster to read by window, as `terrio translate` does: lazily, or whole (as
+/// [`crate::open_raster`] reads it) when the lazy reader refuses it or the path is a `GDAL:` path,
+/// in any case. Invalid arguments, HTTP and TLS failures, resource refusals and missing local files
+/// are returned without a whole read. [`crate::memory::open_raster_lazy_bytes_or_whole`] is its
+/// counterpart for a file's bytes.
+///
+/// # Errors
+///
+/// The lazy reader's terminal errors, or [`crate::open_raster`]'s after a fallback.
+pub fn open_raster_lazy_or_whole(path: &str) -> Result<OpenedRaster> {
+    open_path(path, OverviewSelection::Auto)
 }
 
 pub(crate) fn open_path(path: &str, overview: OverviewSelection) -> Result<OpenedRaster> {

@@ -527,6 +527,36 @@ for its raster cache, with `TERRIO_CACHEMAX` set to the same 512 MiB so that bot
 caches have one budget. The other GDAL settings apply to GDAL; Terrio uses its own I/O policies.
 HTTP request and round counts therefore compare these configured workflows.
 
+The HTTP source is plain HTTP, which both tools read over HTTP/1.1. Terrio's client speaks
+HTTP/1.1 only. GDAL 3.13.3, with `GDAL_HTTP_VERSION` unset, negotiated HTTP/2 over TLS in the probe
+below, and over plain HTTP it sent HTTP/1.1 with no h2c upgrade. The matrix does not measure
+HTTP/2: over HTTPS, the probe found GDAL's requests, bytes and connections the same under both
+versions in every case but threaded GeoParquet reads, where they varied from sample to sample under
+either version, and it did not establish a difference in GDAL's times with 3 samples per case
+under load.
+
+The probe was a one-off run and is not kept in the repository, so it cannot be rerun from here. It
+used the matrix's own worker, reading over HTTPS from a local Python server that offered HTTP/2 and
+HTTP/1.1 with 20 ms latency. It ran twice. In the first run, the first response on a new connection
+waited two more round trips, to model TCP and TLS setup; a few reused client ports skipped that
+delay, which favours HTTP/1.1. The second run had no setup delay. GDAL ran with
+`GDAL_HTTP_VERSION=2TLS` and with `1.1`, 3 samples per case. The cases were a COG's window, 16
+windows, 4 and 8 threads, whole and overview reads, and a GeoParquet file's bbox, 16 bbox,
+threaded and whole reads.
+
+The counts, from the server's log, agreed in both runs, with the threaded GeoParquet exception
+above; the rounds of threaded reads also varied from sample to sample under either version. Over
+HTTP/2, GDAL still opened 12 connections for the COG's 4-thread read and 24 for 8 threads, and put
+at most 2 requests on one connection at once.
+
+In the run with the setup delay, GDAL's median times over HTTP/2 were 0.91 times HTTP/1.1's on the
+whole COG read and 0.99 to 1.25 times on the COG's window, 16-window, 4-thread and 8-thread reads
+and the GeoParquet bbox and 16-bbox reads (provisional: load 6 to 16 on 32 CPUs). The times of the
+other cases were not kept.
+
+The probe server itself differs by protocol in both directions: over HTTP/2 it sent a whole 56 MB
+file in 0.13 to 0.17 s against 0.16 to 0.19 s, and 30 sequential 1 MB ranges 7 to 12% slower.
+
 A local file is read from the OS page cache after its first read. `--source cold` adds a third
 source, on request: the local path, dropped from the page cache before each sample of each tool,
 without root. After its warm-up, the worker flushes each of the fixture's files (`fsync`) and
@@ -569,9 +599,10 @@ probes each missing file, its dimensions' included, and follows each 404 with a 
 directory: a window took 23 requests in 20 rounds against 15 in 12. As an emulation, the server does
 not verify signatures, answers a missing key with an HTML 404 rather than S3's `NoSuchKey` XML,
 gives objects no `ETag` or `Last-Modified`, and answers GDAL's probes outside the bucket
-(`/y/zarr.json`, which S3 would read as bucket `y`) from the served directory. Not measured: a real
-S3 service (MinIO or a public bucket), virtual-hosted URLs, HTTPS and credential lookup (environment
-keys only).
+(`/y/zarr.json`, which S3 would read as bucket `y`) from the served directory. Not measured here:
+virtual-hosted URLs, HTTPS and credential lookup (environment keys only). `--source s3-public`
+(Real data, below) reads two public objects from AWS S3 itself, unsigned and over HTTPS; signed
+requests to a real service (MinIO or a private bucket) are not measured.
 
 The report ranks the worst cases, gives the geometric mean of the time ratios for each value of
 each axis (by codec, layout, access pattern and source), and lists matching-checksum cases with
@@ -726,9 +757,17 @@ the case is within its tolerance.
 The `cli` and `cli-vector` formats time terrio's commands against GDAL's programs, each run as a
 process to completion: process start, argument parsing, the read and the output written to local
 disk. terrio runs as `python -P -m terrio`, the `terrio` command that `pip install terrio`
-installs (the interpreter, then the extension module's command line, not a `cargo install
-terrio-cli` binary); `-P` keeps the working directory from shadowing the build installed or on
-`PYTHONPATH` (`--base`), so these formats need Python 3.11 or later (CI runs 3.12). GDAL's
+installs (the interpreter, then the extension module's command line); `-P` keeps the working
+directory from shadowing the build installed or on `PYTHONPATH` (`--base`), so these formats need
+Python 3.11 or later (CI runs 3.12). `--terrio-bin PATH` also times terrio's command-line binary,
+the `terrio` of `cargo install terrio-cli` (build it with `cargo build --release -p terrio-cli`),
+as a third tool, `native`, in each case, alternating with the other two: the same commands without
+the interpreter, its output compared with GDAL's as the Python entry's, and its time over GDAL's
+reported beside terrio's (`native ... x`). The run records the binary's path and `--version`. A
+failed `native` sample drops only its ratio; a native output that differs from GDAL's drops it
+too and labels the case DIFFER (`native output differs`), listed with the mismatches. The option
+is for `cli` and `cli-vector` only: the MCP server starts its commands with the interpreter, and
+the CI workflow builds no binary. GDAL's
 reference is its classic programs (`gdalinfo`, `gdal_translate`, `ogr2ogr`), not GDAL 3.11's
 `gdal raster ...` and `gdal vector ...` forms; they all come from `gdalinfo`'s directory (beside
 the interpreter, a conda environment's, else on `PATH`), whose `gdalinfo` must be the version of
@@ -741,8 +780,13 @@ the GDAL bindings.
 | `cli` | `convert_cog`: the whole raster to a DEFLATE COG with average overviews | `terrio convert -f COG` | `gdal_translate -of COG` |
 | `cli-vector` | `convert_gpkg`: 400,000 polygons from FlatGeobuf to GeoPackage | `terrio convert` | `ogr2ogr -f GPKG` |
 
-The raster commands read `u16_deflate_p2`, the vector one `poly_index`. `init` is the same tool's
-`info` of the warm-up file, a process start alone. Bytes are every byte the process read, its own
+The raster commands read `u16_deflate_p2`, the vector one `poly_index`, from a local path and over
+the harness's HTTP server, with its latency and bandwidth (`--latency-ms`, `--bandwidth-mbps`):
+terrio's commands open the `http://` URL, GDAL's programs `/vsicurl/` and the URL. An HTTP case
+gives requests, rounds and the bytes the server sent, from the command's start (the warm-up's are
+not counted). `init` is the same tool's `info` of the warm-up file, a process start alone; over
+HTTP it also waits for that file's requests, so a process start is read from the local rows. A
+local case's bytes are every byte the process read, its own
 start included (Python's modules for terrio, `proj.db` for GDAL), and `need` is the input file's
 size. Peak memory is the command's own; a command forked from the harness's worker reports at
 least about 14 MB (`true` started the same way reports 13.5 MB). After each terrio sample its output is compared with GDAL's:
@@ -753,6 +797,13 @@ case, untimed; a reference that takes over 900 s is the case's error. `gdal_tran
 copies a source's overviews by default where `terrio convert -f COG` computes them with cubic
 resampling, so both are given
 `OVERVIEW_RESAMPLING=AVERAGE` and GDAL `OVERVIEWS=IGNORE_EXISTING`.
+
+A run on 3 December 2026 (32-CPU desktop, load 6.8 to 9.9, 20 ms latency) gave process starts
+(`init`, local) of 7 to 13 ms for the binary, 21 to 37 ms for `python -m terrio` and 18 to 34 ms
+for GDAL's programs; every output equal to GDAL's. Over HTTP terrio's `info` made 1 request against
+GDAL's 3. `convert` of the FlatGeobuf over HTTP downloads the whole file in 2 requests and converts
+the layer whole, as remote FlatGeobuf inputs do not stream: it peaked at 1.4 GB against 143 MB for
+`ogr2ogr` (72 requests) and 142 MB for the local conversion.
 
 The `mcp` and `mcp-vector` formats run the same commands as tool calls to terrio's MCP server
 (`terrio mcp`, started as `python -m terrio mcp` with `PYTHONSAFEPATH=1`, which the commands it
@@ -773,7 +824,7 @@ included; bytes are not counted (the report prints `-`), as the commands are the
 The runner kills only a timed-out worker; the worker's end closes the server's standard input, and
 the server then exits, killing the command it runs. These formats are selected by changes to the
 server and how it starts (`crates/terrio-cli/src/mcp.rs`, `lib.rs`, the Python command line); the
-commands' own changes select `cli` and `cli-vector`.
+commands' own changes select `cli` and `cli-vector`. They read local files only.
 
 ### Rust API
 
@@ -835,7 +886,8 @@ setting; whole GeoTIFF reads showed no such gain (x0.91 to x1.12).
 ### Real data
 
 The `geotiff-real`, `geoparquet-real` and `osm` formats read public files, and COGs GDAL makes from one
-of them, from a local path and over the HTTP server. `geotiff-real` and `geoparquet-real` are read
+of them, from a local path and over the HTTP server, and two of them from their public AWS buckets
+on request (`--source s3-public`, below). `geotiff-real` and `geoparquet-real` are read
 as the GeoTIFF and GeoParquet fixtures are, with the same access patterns and values check; `osm`
 has its own, below. `fixtures` downloads each file once into
 the format's fixture directory and keeps it only when its size and SHA-256 are the ones pinned in
@@ -861,6 +913,66 @@ file's extent, the two columns are `area_in_meters` and `bf_source`, the filter 
 `area_in_meters < 5.2` (1% of the rows; every row group holds smaller buildings, so statistics prune none), and the
 sum checked is that of `area_in_meters`. `/perf-matrix` runs these formats only by name, so that a
 run with no format downloads nothing.
+
+`--source s3-public`, on request, reads the two downloads that are objects of public AWS buckets
+(region `us-west-2`) from AWS S3 itself, through each tool's S3 client: terrio's
+`s3://` reader and GDAL's `/vsis3/`, over HTTPS, unsigned (`AWS_NO_SIGN_REQUEST=YES`). Its samples
+run without any `AWS_` variable of the user's (keys, session token, profile, endpoint) and without
+their AWS configuration, credentials and GDAL configuration files. `s2_b04_nodata` is
+`s3://sentinel-cogs/sentinel-s2-l2a-cogs/31/U/ER/2024/7/S2B_31UER_20240730_0_L2A/B04.tif`, which
+both clients address virtual-hosted; `buildings_est` is
+`s3://us-west-2.opendata.source.coop/vida/google-microsoft-open-buildings/geoparquet/by_country/country_iso=EST/EST.parquet`,
+whose bucket name has dots, so both address it path-style. The other fixtures are in no bucket and
+are skipped. The objects are the ones `fixtures` downloads and pins by size and SHA-256 (the bucket
+objects' own SHA-256 equalled the pins on 3 December 2026), and `fixtures` must have run: the
+local copy gives the metadata and the warm-up file. Before a fixture's samples, the
+runner checks with an unsigned `HEAD` that the object still has its pinned size and `ETag`; an
+object whose size or `ETag` differs, or that cannot be reached, is that case's error. Values are compared as for the other sources.
+
+The harness's server sees none of these requests, so it counts no request rounds, and
+`--latency-ms` and `--bandwidth-mbps` do not apply: the link is the machine's own. Each tool counts
+its own requests and the bytes of their response bodies, from process start (the warm-up reads the
+local file): terrio's `network_stats` and GDAL's network statistics
+(`CPL_VSIL_NETWORK_STATS_ENABLED=YES`). Against the emulated bucket (`--source s3`) both counters
+gave the server's bytes, and terrio's its requests; GDAL 3.13.3's counted 17 requests where the
+server logged 25 for `windows16`: its `AdviseRead` prefetch counted 10 of the 18 requests it sent.
+GDAL's request counts here are a lower bound. Each sample's process opens its
+connections in its timed open: DNS, TLS and the first round trips to the region are part of both
+tools' times. The times depend on the machine's link and its distance to `us-west-2`, and vary
+from run to run: treat them as provisional, with their spread over runs.
+
+In the author's three runs on 3 December 2026 (terrio built in release mode from main at
+813d6c73, GDAL 3.13.3, 4 threads, an i9-14900K desktop whose TCP connection to `us-west-2` took
+about 170 ms with DNS, three samples per run, one-minute load 0.7–6.5 at the start of a run),
+every case read values identical to GDAL's, and each tool's request and byte counts were the same
+in every run. The times are the range of the three runs' medians:
+
+| Case | terrio | GDAL | terrio / GDAL | Requests, terrio / GDAL | KiB, terrio / GDAL (need) |
+|---|---|---|---|---|---|
+| `s2_b04_nodata` `window` | 0.92–1.01 s | 0.80–0.81 s | 1.14–1.25 | 2 / 2 | 80 / 32 (2) |
+| `s2_b04_nodata` `windows16` | 7.5–9.9 s | 9.5–11.5 s | 0.80–1.03 | 23 / 17 | 16,976 / 15,892 (15,796) |
+| `s2_b04_nodata` `overview` | 1.59–1.62 s | 1.60–1.64 s | 0.99–1.00 | 2 / 2 | 1,232 / 1,152 (1,122) |
+| `s2_b04_nodata` `full` | 4.7–17.3 s | 7.8–9.1 s | 0.56–1.90 | 9 / 2 | 62,680 / 62,630 (62,614) |
+| `buildings_est` `bbox` | 3.6–5.3 s | 4.0–6.2 s | 0.76–1.05 | 27 / 8 | 8,877 / 8,669 (8,572) |
+| `buildings_est` `bbox16` | 13.3–13.4 s | 15.8–17.8 s | 0.75–0.84 | 133 / 41 | 44,013 / 54,429 (43,220) |
+| `buildings_est` `full` | 20.0–23.7 s | 12.4–13.4 s | 1.49–1.91 | 79 / 11 | 97,117 / 98,747 (98,201) |
+| `buildings_est` `where` | 26.1–29.6 s | 11.5–14.3 s | 1.90–2.40 | 237 / 11 | 112,669 / 98,747 (98,201) |
+
+The table covers four reads of each file. The threaded reads (`threads1` to `threads8`), `masks`
+and `columns` ran in one quick run of an earlier build only, with identical values; their times
+swung further (GeoParquet `threads8` x0.13, GDAL taking 41 s there against 12–17 s at 2 and 4
+threads). The counts equal those the server logged for the same reads from the emulated bucket
+(`--source s3`, one quick run), but for GDAL's `windows16`, where the server logged 25. `window`,
+the GeoParquet `full` and `where` are slower than GDAL in every run, `bbox16` faster, `overview`
+within 1%; the other ratios cross 1. Against the harness's server at 20 ms (`--source s3` and
+`http`, one quick run each), the same reads took x0.68 (`window`), x0.89–0.93 (GeoParquet `full`)
+and x1.59–1.69 (`where`) GDAL's time. A `window` read takes 80 KiB in two requests where GDAL takes
+32 KiB. A whole GeoParquet read takes 79 requests in 14 rounds where GDAL takes 11 in 11 (rounds
+counted by the harness's server in the emulated `--source s3` run, as it sees none of the public
+requests), and over this link moves 34–40 Mbit/s where GDAL moves 60–65.
+The `where` read (`area_in_meters < 5.2`, which no row group's statistics exclude) sends 237
+requests for 1.14 times the file's bytes, against GDAL's 11 requests for the file once, on every
+source.
 
 Both tools read the OSM extracts into the five layers of GDAL's OSM driver with its default
 `osmconf.ini` (`points`, `lines`, `multipolygons`, `multilinestrings`, `other_relations`), one layer
@@ -900,6 +1012,8 @@ python scripts/perf_matrix.py fixtures --format vector-ops   # the FlatGeobuf fi
 python scripts/perf_matrix.py run --format vector-ops --access clip
 python scripts/perf_matrix.py run --format cli             # commands, on the GeoTIFF fixtures
 python scripts/perf_matrix.py run --format cli-vector      # a command, on the FlatGeobuf fixtures
+cargo build --release -p terrio-cli                        # then the same with terrio's binary too:
+python scripts/perf_matrix.py run --format cli --terrio-bin target/release/terrio
 python scripts/perf_matrix.py run --format mcp             # the same commands as MCP tool calls
 
 python scripts/perf_matrix.py fixtures --format rasterize    # the FlatGeobuf fixtures
@@ -908,6 +1022,7 @@ python scripts/perf_matrix.py fixtures --format zonal        # the GeoTIFF fixtu
 python scripts/perf_matrix.py run --format zonal
 python scripts/perf_matrix.py fixtures --format geotiff-real # 93 MB downloaded, 174 MB made from it
 python scripts/perf_matrix.py run --format geotiff-real --quick
+python scripts/perf_matrix.py run --format geoparquet-real --source s3-public  # from AWS S3, unsigned
 python scripts/perf_matrix.py fixtures --format geotiff-large # 2.1 GB
 python scripts/perf_matrix.py run --format geotiff-large --memory-max 256  # MiB
 # `run` prints its results file path; report summarizes one again:

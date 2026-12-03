@@ -864,10 +864,58 @@ def suite_raster_manage(ctx):
         suite.cases.append(Case("raster management", "Non-GeoTIFF external overviews across formats", TOLERANCE if code == 0 else DIFFERS,
                                 "Exact dimensions, band counts, masks and integer samples across VRT, PNG, JPEG, JP2, Imagine and ENVI; Float32 absolute tolerance 1e-4"
                                 if code == 0 else tail(out or err)))
+        # The reference needs GDAL's GTiff JPEG XL codec and its JP2OpenJPEG driver, probed with the
+        # gdalinfo the tests run (TERRIO_GDAL_BIN, else PATH).
+        gdal_bin = os.environ.get("TERRIO_GDAL_BIN", "")
+        gdalinfo = os.path.join(gdal_bin, "gdalinfo") if gdal_bin else "gdalinfo"
+        if shutil.which(gdalinfo):
+            gtiff_code, gtiff_info, gtiff_err = run([gdalinfo, "--format", "GTiff"])
+            formats_code, formats, formats_err = run([gdalinfo, "--formats"])
+        else:
+            gtiff_code, gtiff_info, gtiff_err = 127, "", f"{gdalinfo} not found\n"
+            formats_code, formats, formats_err = 127, "", ""
+        probe_failed = gtiff_code != 0 or formats_code != 0
+        missing = [name for name, found in (("GTiff JPEG XL compression", "JXL" in gtiff_info),
+                                            ("the JP2OpenJPEG driver", "JP2OpenJPEG" in formats)) if not found]
+        if probe_failed:
+            suite.cases.append(Case("raster management", "Interleaved JPEG and JPEG XL overviews of JPEG 2000", NOT_COMPARED,
+                                    "gdalinfo could not list GDAL's codecs: " + tail(gtiff_err + formats_err)))
+        elif missing:
+            suite.cases.append(Case("raster management", "Interleaved JPEG and JPEG XL overviews of JPEG 2000", NOT_COMPARED,
+                                    "GDAL lacks " + " and ".join(missing)))
+        else:
+            # The test runs the interpreter whose osgeo and numpy the suite checked.
+            code, out, err = run([
+                "cargo", "test", "--release", "-p", "terrio", "--test", "external_overviews",
+                "gdal_parity_for_interleaved_jpeg_and_jpeg_xl_overviews_of_jpeg_2000", "--", "--ignored", "--exact",
+            ], env={"TERRIO_PYTHON": sys.executable})
+            suite.cases.append(Case("raster management", "Interleaved JPEG and JPEG XL overviews of JPEG 2000",
+                                    TOLERANCE if code == 0 else DIFFERS,
+                                    "2-, 4- and 5-band JP2 .ovr against gdaladdo -ro: pixel-interleaved, the codec asked for (JPEG XL as 50002, GDAL 52546), "
+                                    "same photometric and extra samples; JPEG XL levels identical; JPEG mean absolute error against "
+                                    "the exact levels at most 0.25 above GDAL's (5-band JPEG: GDAL fails, Terrio band-separate)"
+                                    if code == 0 else tail(out + err)))
+        # GDAL reading Terrio's interleaved JPEG and JPEG XL GeoTIFF tiles needs only its GTiff codecs.
+        if probe_failed:
+            suite.cases.append(Case("raster management", "GDAL reads interleaved JPEG and JPEG XL GeoTIFF tiles", NOT_COMPARED,
+                                    "gdalinfo could not list GDAL's codecs: " + tail(gtiff_err + formats_err)))
+        elif "JXL" not in gtiff_info:
+            suite.cases.append(Case("raster management", "GDAL reads interleaved JPEG and JPEG XL GeoTIFF tiles", NOT_COMPARED,
+                                    "GDAL lacks GTiff JPEG XL compression"))
+        else:
+            code, out, err = run([
+                "cargo", "test", "--release", "-p", "terrio", "--lib",
+                "drivers::gtiff_write::tests::gdal_reads_interleaved_jpeg_and_jpeg_xl_tiles_of_two_bands_or_more",
+                "--", "--ignored", "--exact",
+            ], env={"TERRIO_PYTHON": sys.executable})
+            suite.cases.append(Case("raster management", "GDAL reads interleaved JPEG and JPEG XL GeoTIFF tiles",
+                                    IDENTICAL if code == 0 else DIFFERS,
+                                    "2- to 5-band Byte and UInt16 JPEG XL and 2- and 4-band JPEG tiles: GDAL reports INTERLEAVE=PIXEL "
+                                    "and reads the samples Terrio decodes"
+                                    if code == 0 else tail(out + err)))
         # The comparison also builds VRTs with gdalbuildvrt and fixtures with osgeo and numpy (checked
         # for the whole suite above): it runs the GDAL tools from TERRIO_GDAL_BIN (else PATH) and,
         # given here, this interpreter.
-        gdal_bin = os.environ.get("TERRIO_GDAL_BIN", "")
         if shutil.which(os.path.join(gdal_bin, "gdalbuildvrt") if gdal_bin else "gdalbuildvrt"):
             code, out, err = run([
                 "cargo", "test", "--release", "-p", "terrio", "--test", "external_overviews",
@@ -896,6 +944,10 @@ def suite_raster_manage(ctx):
         suite.cases.append(Case("raster management", "EHdr external overview round trips", NOT_COMPARED,
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
         suite.cases.append(Case("raster management", "Non-GeoTIFF external overviews across formats", NOT_COMPARED,
+                                "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
+        suite.cases.append(Case("raster management", "Interleaved JPEG and JPEG XL overviews of JPEG 2000", NOT_COMPARED,
+                                "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
+        suite.cases.append(Case("raster management", "GDAL reads interleaved JPEG and JPEG XL GeoTIFF tiles", NOT_COMPARED,
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
         for method in ("average", "nearest, first level"):
             suite.cases.append(Case("raster management", f"Partial external refreshes of VRT and PNG ({method})", NOT_COMPARED,
@@ -1410,7 +1462,11 @@ def suite_pam_metadata(ctx):
         "Dataset items and band descriptions, offsets, scales, units and items read from GDAL-written "
         ".aux.xml sidecars (GeoTIFF, PNG, EHdr, JPEG), a sidecar overriding a GeoTIFF's GDAL_METADATA, "
         "a PNG copy terrio writes, and the real files with sidecars; and, with sidecars off, the items an "
-        "ERDAS Imagine file holds itself and a GeoTIFF copy of them: exactly equal.", 3,
+        "ERDAS Imagine file holds itself, a JPEG 2000 file's GDAL metadata box (its named domains too) "
+        "and GeoTIFF and JPEG 2000 copies of them: exactly equal, but for AREA_OR_POINT=Area, which "
+        "gdal_translate's GeoTIFF copy of a JPEG 2000 file declares and terrio's does not: a known "
+        "difference, compared in a case of its own, which reports it as differing, so that the copy's "
+        "other items are compared exactly.", 3,
         # No warp output is compared; the script's records, not its exit code, judge each case.
         warp_grid=None, classify=classify_metadata,
     )
@@ -4087,7 +4143,7 @@ def suite_zonal_bindings(ctx):
 def suite_analysis_bindings(ctx):
     """Real-data analysis results through the installed Python and optional Node APIs."""
     suite = Suite("analysis-bindings", "Analysis language bindings", "GDAL 3.13.3 / OGR / GEOS",
-                  "Real DEM contours (levels, counts, Z, relative length and pixel-scaled Hausdorff distance) and contour polygons (bands, attributes, rings and vertex order, Z, pixel-scaled vertex distance and relative area 1e-10); imagery footprints; county/road buffers; grouped dissolve; invalid-county diagnostics and repair. Attributes/CRS are checked, and footprint, buffer, dissolve and repair output must be valid polygons; contour polygons are compared ring by ring with GDAL's, whose bands can hold a degenerate hole. Geometry tolerances and diagnostic wording limits are explicit per case.")
+                  "Real DEM contour lines (GDAL's line order, IDs, elevations, Z, direction and vertex order, pixel-scaled vertex distance) and contour polygons (bands, attributes, rings and vertex order, Z, pixel-scaled vertex distance and relative area 1e-10), on a crop and on the whole DEM read by window in strips; imagery footprints; county/road buffers; grouped dissolve; invalid-county diagnostics and repair. Attributes/CRS are checked, and footprint, buffer, dissolve and repair output must be valid polygons; contour polygons are compared ring by ring with GDAL's, whose bands can hold a degenerate hole. Geometry tolerances and diagnostic wording limits are explicit per case.")
     if missing_modules("osgeo", "numpy", "shapely", "terrio"):
         suite.skipped = "needs current terrio Python bindings, GDAL 3.13, NumPy and Shapely"
         return suite
@@ -4107,7 +4163,7 @@ def suite_analysis_bindings(ctx):
     except json.JSONDecodeError:
         suite.error = tail(err or out)
         return suite
-    expected = 20 if node else 10
+    expected = 24 if node else 12
     if len(results) != expected:
         suite.cases.append(Case("Analysis bindings", "case count", DIFFERS, f"expected {expected} results, got {len(results)}"))
     for result in results:
