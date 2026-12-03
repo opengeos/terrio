@@ -24,8 +24,6 @@ def _no_user_remote_cache_budget(monkeypatch):
     Args:
         monkeypatch: Scoped environment replacements.
     """
-    for k in ("CPL_VSIL_CURL_CACHE_SIZE", "TERRIO_HTTP_CACHE_SIZE"):
-        monkeypatch.delenv(k, raising=False)
 
 
 def test_rounds_counts_requests_that_waited_for_the_previous_ones():
@@ -2760,8 +2758,6 @@ def test_both_tools_remote_caches_get_one_budget_unless_the_user_sets_them(tmp_p
         envs.append(env)
         return SimpleNamespace(returncode=0, stdout=json.dumps(_sample(1.0)), stderr="")
 
-    for k in ("CPL_VSIL_CURL_CACHE_SIZE", "TERRIO_HTTP_CACHE_SIZE"):
-        monkeypatch.delenv(k, raising=False)
     for k, v in user.items():
         monkeypatch.setenv(k, v)
     fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["full"], EXT=".tif", meta=lambda *_: {"need_bytes": 1},
@@ -2789,8 +2785,6 @@ def test_a_remote_cache_budget_that_is_not_a_byte_count_is_rejected(tmp_path, mo
         var: The environment variable given an unparseable value.
         value: A value terrio would not parse as a byte count.
     """
-    for k in ("CPL_VSIL_CURL_CACHE_SIZE", "TERRIO_HTTP_CACHE_SIZE"):
-        monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv(var, value)
     fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["full"], EXT=".tif", meta=lambda *_: {"need_bytes": 1},
                            axes=lambda _: {"codec": "none", "dtype": "uint8", "layout": "cog"})

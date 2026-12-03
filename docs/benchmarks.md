@@ -543,9 +543,10 @@ Warm repeats would compare those caches more than the readers.
 
 The two tools' remote caches get one budget too. GDAL's `/vsicurl/` cache keeps 16 MB by default
 (`CPL_VSIL_CURL_CACHE_SIZE`) and terrio's 64 MiB (`TERRIO_HTTP_CACHE_SIZE`, else
-`CPL_VSIL_CURL_CACHE_SIZE`): the runner sets both variables to 64 MiB, unless the user's
-environment sets them (terrio then follows a user's `CPL_VSIL_CURL_CACHE_SIZE`, as it does when
-reading), and the results file's first line records them (`remote_cache_bytes`). The budget matters
+`CPL_VSIL_CURL_CACHE_SIZE`): the runner sets both variables to the user's value of either one,
+each keeping its own when the user sets both, or to 64 MiB when neither is set, and the results
+file's first line records them (`remote_cache_bytes`). Malformed values stop every run, local
+ones included. The budget matters
 where a sample reads a file's bytes more than once and the file fits one budget but not the other.
 Reading 16 boxes of the 54 MiB `poly_wkb_rg64k_zstd_bbox_sorted` GeoParquet file over HTTP, GDAL
 3.13.3 transferred 692 MiB in 90 requests at its default and 54 MiB, the file once, in 6 with 64
@@ -935,9 +936,9 @@ reports 86 MB under a 64 MiB cap, and a 40 MiB cap kills a 16-window read (the r
 MiB). With a cap, terrio and GDAL get one block cache budget, `GDAL_CACHEMAX` and
 `TERRIO_CACHEMAX` set to 5% of the cap in bytes in place of 512 MiB (GDAL's default share of the
 memory it sees; `--gdal-allcpus`'s worker gets the same budget, not GDAL's default, which a GDAL
-configuration file can set). The remote cache budget (64 MiB by default, see above) is not part of that share and
-fills only on HTTP and S3 reads: a capped run of a remote source needs room for it beside the cap's
-block cache.
+configuration file can set). The remote cache budget (64 MiB by default, see above) is not part of
+that share and fills only on HTTP and S3 reads: a capped run of a remote source needs room for it
+beside the cap's block cache, and `run` warns when the two take more than half the cap.
 `run` refuses `--memory-max` for the writes, operations, CLI and MCP formats, whose workers compare
 their output with GDAL's: the cap would count the comparison against terrio. The
 cap is rounded down to whole pages, and before it opens its results file `run` checks that the

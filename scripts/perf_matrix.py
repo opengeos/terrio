@@ -6444,8 +6444,8 @@ def run(args: argparse.Namespace) -> None:
             # them, below 2^63 so that GDAL's signed parse takes it too.
             if (v := env.get(var)) and (not (v.isascii() and v.isdigit()) or int(v) >= 1 << 63):
                 sys.exit(f"{var}={v!r}: give the remote cache budget as a whole number of bytes below 2^63")
-        user = env.get("CPL_VSIL_CURL_CACHE_SIZE") or env.get("TERRIO_HTTP_CACHE_SIZE") or str(64 << 20)
-        env["CPL_VSIL_CURL_CACHE_SIZE"] = env.get("CPL_VSIL_CURL_CACHE_SIZE") or user
+        budget = env.get("CPL_VSIL_CURL_CACHE_SIZE") or env.get("TERRIO_HTTP_CACHE_SIZE") or str(64 << 20)
+        env["CPL_VSIL_CURL_CACHE_SIZE"] = env.get("CPL_VSIL_CURL_CACHE_SIZE") or budget
         env["TERRIO_HTTP_CACHE_SIZE"] = env.get("TERRIO_HTTP_CACHE_SIZE") or env["CPL_VSIL_CURL_CACHE_SIZE"]
         # An S3 sample's environment: the server as the endpoint, none of the user's AWS settings.
         s3_env = {**S3_ENV, "AWS_S3_ENDPOINT": f"127.0.0.1:{server.server_address[1]}"}
@@ -6515,6 +6515,10 @@ def run(args: argparse.Namespace) -> None:
             for e in envs.values():
                 e["GDAL_CACHEMAX"] = e["TERRIO_CACHEMAX"] = str(max(limit // 20, 100_000))
             head["machine"]["memory_max_mb"] = limit / 2**20  # as enforced: whole pages
+            remote = max(int(env["CPL_VSIL_CURL_CACHE_SIZE"]), int(env["TERRIO_HTTP_CACHE_SIZE"]))
+            if {"http", "s3", "s3-public"} & set(sources) and remote + max(limit // 20, 100_000) > limit // 2:
+                print(f"warning: --memory-max {cap:g} MiB: the remote cache budget ({remote / 2**20:g} MiB) is outside the"
+                      " cap's block cache share; HTTP and S3 workers may be killed at the cap", file=sys.stderr)
         try:
             out_file = open(results, "x")  # one run per file: report sums every row of a file
         except FileExistsError:
