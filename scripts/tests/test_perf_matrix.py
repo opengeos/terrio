@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import shlex
 import struct
 import subprocess
 import sys
@@ -3876,6 +3877,11 @@ import numpy as np
 spec = json.loads(sys.argv[1])
 if spec["src"].endswith("fail.tif"):
     sys.exit("perf_matrix_reader: no such file")
+if spec["src"].endswith("gone.tif"):  # dies after `ready`, its standard input closed: the worker's "go" meets a broken pipe
+    import os
+    os.close(0)
+    print("ready", flush=True)
+    sys.exit("perf_matrix_reader: died before go")
 print("ready", flush=True)
 sys.stdin.readline()
 print(json.dumps({"init_s": 0.5, "open_s": 0.25, "read_s": 2.0, "io": [[100, 7], [140, 7], [1140, 9]], "rss_mb": 12.0}), flush=True)
@@ -3911,6 +3917,8 @@ def test_the_rust_worker_times_the_programs_reads_and_checks_its_values_here(tmp
         perf_matrix.worker({"format": "geotiff", "tool": "rust", "src": "/d/fail.tif", "access": "window", "meta": meta})
     with pytest.raises(RuntimeError, match="exit 1: perf_matrix_reader: killed mid-frame"):
         perf_matrix.worker({"format": "geotiff", "tool": "rust", "src": "/d/short.tif", "access": "window", "meta": meta})
+    with pytest.raises(RuntimeError, match="exit 1: perf_matrix_reader: died before go"):
+        perf_matrix.worker({"format": "geotiff", "tool": "rust", "src": "/d/gone.tif", "access": "window", "meta": meta})
 
 
 @pytest.mark.parametrize("args", [["--format", "grib"], ["--format", "geotiff", "--memory-max", "512"]])
@@ -3927,7 +3935,7 @@ def test_the_rust_program_dies_with_its_worker(tmp_path):
     import signal
 
     pid_file, program = tmp_path / "pid", tmp_path / "perf_matrix_reader"
-    program.write_text(f"#!/bin/sh\necho $$ > {pid_file}\nexec sleep 60\n")
+    program.write_text(f"#!/bin/sh\necho $$ > {shlex.quote(str(pid_file))}\nexec sleep 60\n")
     program.chmod(0o755)
     spec = json.dumps({"format": "geotiff", "tool": "rust", "src": "/d/u16.tif", "access": "full", "meta": {}})
     code = f"import json, sys; sys.path.insert(0, sys.argv[1]); import perf_matrix; perf_matrix.worker(json.loads({spec!r}))"

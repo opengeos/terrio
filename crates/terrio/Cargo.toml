@@ -222,7 +222,7 @@ harness = false
 name = "xlsx_workbook"
 required-features = ["xlsx"]
 
-# The `rust` tool of scripts/perf_matrix.py: its reads through the Rust API (GeoParquet with Arrow).
+# The `rust` tool of scripts/perf_matrix.py: its reads through the Rust API (GeoTIFF, Zarr and GeoParquet).
 [[example]]
 name = "perf_matrix_reader"
 required-features = ["parquet"]

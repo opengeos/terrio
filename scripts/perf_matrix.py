@@ -6396,10 +6396,13 @@ def _rust_worker(spec: dict) -> dict:
             if p.stdout.readline() == b"ready\n":
                 cold = evict(Path(src)) if spec.get("cold") else {}
                 t0 = time.perf_counter()
-                p.stdin.write(b"go\n")
-                p.stdin.flush()
+                try:
+                    p.stdin.write(b"go\n")
+                    p.stdin.flush()
+                except BrokenPipeError:  # it died after `ready`: reported with its exit status below
+                    pass
                 r = json.loads(p.stdout.readline() or "null")
-                while head := p.stdout.read(8):
+                while r is not None and (head := p.stdout.read(8)):
                     n = int.from_bytes(head, "little")
                     buf = p.stdout.read(n)
                     if len(head) < 8 or len(buf) < n:  # cut short: reported with the program's exit status below
@@ -6415,7 +6418,10 @@ def _rust_worker(spec: dict) -> dict:
             p.kill()  # a program blocked on a full stdout pipe would never exit
             raise
         finally:
-            p.stdin.close()
+            try:
+                p.stdin.close()
+            except BrokenPipeError:  # "go" still buffered for a program that exited
+                pass
             code = p.wait()
         if code or r is None:
             err.seek(0)

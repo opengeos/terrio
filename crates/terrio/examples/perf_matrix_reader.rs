@@ -60,19 +60,27 @@ fn open(kind: &str, path: &str) -> Result<Handle> {
     })
 }
 
-/// The unsigned integers of a JSON array (empty when absent).
-fn ints(v: Option<&Value>) -> Vec<usize> {
-    v.and_then(Value::as_array).map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect())
+/// The unsigned integers of an item's array `key` (`None` when absent); an error for anything else.
+fn ints(item: &Value, key: &str) -> Result<Option<Vec<usize>>> {
+    let Some(v) = item.get(key) else { return Ok(None) };
+    let a = v.as_array().ok_or_else(|| format!("{key}: not an array: {v}"))?;
+    let ints =
+        a.iter().map(|x| x.as_u64().and_then(|x| usize::try_from(x).ok()).ok_or_else(|| format!("{key}: not an unsigned integer: {x}")));
+    Ok(Some(ints.collect::<std::result::Result<_, _>>()?))
+}
+
+/// The `N` numbers of an item's array `key` (`None` when absent); an error for another length.
+fn fixed<T: Copy, const N: usize>(key: &str, values: Option<Vec<T>>) -> Result<Option<[T; N]>> {
+    values.map(|v| <[T; N]>::try_from(v).map_err(|v| format!("{key}: {} numbers, not {N}", v.len()).into())).transpose()
 }
 
 fn read(handle: &mut Handle, item: &Value) -> Result<Values> {
     match handle {
         Handle::Raster(r) => {
-            let bands = ints(item.get("bands"));
-            let window = item.get("window").map(|w| ints(Some(w)));
-            let ds = match item.get("size") {
+            let bands = ints(item, "bands")?.unwrap_or_default();
+            let window: Option<[usize; 4]> = fixed("window", ints(item, "window")?)?;
+            let ds = match fixed::<usize, 2>("size", ints(item, "size")?)? {
                 Some(size) => {
-                    let size = ints(Some(size));
                     let window = window.map(|w| (w[0] as f64, w[1] as f64, w[2] as f64, w[3] as f64));
                     let options = ResampledReadOptions {
                         bands,
@@ -84,7 +92,7 @@ fn read(handle: &mut Handle, item: &Value) -> Result<Values> {
                     r.read_resampled(&options)?
                 }
                 None => {
-                    let w = window.unwrap_or_else(|| vec![0, 0, r.width(), r.height()]);
+                    let w = window.unwrap_or([0, 0, r.width(), r.height()]);
                     let window = Window { x: w[0], y: w[1], width: w[2], height: w[3] };
                     r.read_window(window, &WindowOptions { bands, overview: None })?
                 }
@@ -98,12 +106,24 @@ fn read(handle: &mut Handle, item: &Value) -> Result<Values> {
                 let table = terrio::arrow::layer_to_arrow(&layer, &Default::default())?;
                 return Ok(Values::Table(table.schema, table.batches));
             }
-            let columns =
-                item.get("columns").map(|c| c.as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect());
-            let bbox = item.get("bbox").and_then(Value::as_array).map(|b| {
-                let b: Vec<f64> = b.iter().filter_map(Value::as_f64).collect();
-                (b[0], b[1], b[2], b[3])
-            });
+            let columns = match item.get("columns") {
+                Some(c) => Some(
+                    c.as_array()
+                        .ok_or_else(|| format!("columns: not an array: {c}"))?
+                        .iter()
+                        .map(|x| x.as_str().map(String::from).ok_or_else(|| format!("columns: not a string: {x}")))
+                        .collect::<std::result::Result<Vec<_>, _>>()?,
+                ),
+                None => None,
+            };
+            let bbox = match item.get("bbox") {
+                Some(b) => {
+                    let a = b.as_array().ok_or_else(|| format!("bbox: not an array: {b}"))?;
+                    let numbers = a.iter().map(|x| x.as_f64().ok_or_else(|| format!("bbox: not a number: {x}")));
+                    fixed::<f64, 4>("bbox", Some(numbers.collect::<std::result::Result<_, _>>()?))?.map(|b| (b[0], b[1], b[2], b[3]))
+                }
+                None => None,
+            };
             let batches = terrio::arrow::open_geoparquet(path, &GeoParquetReadOptions { columns, bbox, batch_size: 65536 })?;
             let schema = batches.schema();
             Ok(Values::Table(schema, batches.collect::<std::result::Result<_, _>>()?))
@@ -233,7 +253,17 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::npy_header;
+    use super::{fixed, ints, npy_header};
+    use serde_json::json;
+
+    #[test]
+    fn spec_arrays_of_the_wrong_length_or_type_are_errors() {
+        let item = json!({"window": [0, 0, 64], "bands": [1, "2"], "size": [8, 8]});
+        assert!(fixed::<usize, 4>("window", ints(&item, "window").unwrap()).unwrap_err().to_string().contains("3 numbers, not 4"));
+        assert!(ints(&item, "bands").unwrap_err().to_string().contains("not an unsigned integer"));
+        assert_eq!(fixed::<usize, 2>("size", ints(&item, "size").unwrap()).unwrap(), Some([8, 8]));
+        assert_eq!(ints(&item, "missing").unwrap(), None);
+    }
 
     #[test]
     fn npy_header_is_padded_to_64_bytes_and_ends_with_a_newline() {
