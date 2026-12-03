@@ -895,7 +895,8 @@ impl LazyRaster {
         self.attach_sidecar_ovr(path)
     }
 
-    /// [`LazyRaster::find_sidecar_ovr`] whether sidecar probing is enabled or not.
+    /// Attaches the `.ovr` as [`LazyRaster::find_sidecar_ovr`] does, without checking whether
+    /// sidecar probing is enabled.
     fn attach_sidecar_ovr(&mut self, path: &str) -> Result<()> {
         if matches!(self.inner, Inner::Tiff(_)) {
             return Ok(());

@@ -864,18 +864,22 @@ def suite_raster_manage(ctx):
                                 if code == 0 else tail(out or err)))
         code, out, err = run([
             "cargo", "test", "--release", "-p", "terrio", "--test", "external_overviews",
-            "gdal_parity_for_partial_external_refreshes_of_vrt_and_png", "--", "--ignored", "--exact",
+            "gdal_parity_for_partial_external_refreshes_of_vrt_and_png", "--", "--ignored", "--exact", "--nocapture",
         ])
+        # The test prints a `PARITY OK: <ovr> <method> ...` line for each source and method that
+        # agrees, so each method's case stands on its own lines (a failure stops the test).
+        agreed = re.findall(r"PARITY OK: \S+\s+(\w+) partial refresh", out + err)
         reference = ("VRT and PNG .ovr refreshed over an extent after the source changed, against gdaladdo "
                      "--partial-refresh-from-projwin (GDAL refuses it under -ro; the PNG's reference is a VRT over it)")
         suite.cases.append(Case("raster management", "Partial external refreshes of VRT and PNG (average)",
-                                IDENTICAL if code == 0 else DIFFERS,
-                                f"{reference}: both levels identical, every band" if code == 0 else tail(out or err)))
-        suite.cases.append(Case("raster management", "Partial external refreshes of VRT and PNG (nearest)",
-                                DIFFERS,
+                                IDENTICAL if agreed.count("average") == 2 else DIFFERS,
+                                f"{reference}: both levels identical, every band"
+                                if agreed.count("average") == 2 else tail(out or err)))
+        # Reported as a difference even when the first levels agree: the second is not compared.
+        suite.cases.append(Case("raster management", "Partial external refreshes of VRT and PNG (nearest)", DIFFERS,
                                 f"{reference}: first level identical; the second is not compared, as GDAL's differs over "
                                 "the extent from its own whole refresh (also for GeoTIFF), while Terrio's equals its whole refresh"
-                                if code == 0 else tail(out or err)))
+                                if agreed.count("nearest") == 2 else tail(out or err)))
     else:
         suite.cases.append(Case("raster management", "EHdr external overview round trips", NOT_COMPARED,
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))

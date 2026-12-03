@@ -464,7 +464,7 @@ pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(us
         src.attach_managed_ovr(path)?;
         if !gtiff && !src.has_sidecar_ovr() {
             return Err(Error::InvalidArgument(format!(
-                "'{}' is not read as the overviews of '{path}' (it has overviews of its own, or the .ovr has other bands or \
+                "'{}' is not read as the overviews of '{path}' (the raster has overviews of its own, or the .ovr has other bands or \
                  another data type): its external overviews cannot be refreshed over an extent",
                 target.display()
             )));
