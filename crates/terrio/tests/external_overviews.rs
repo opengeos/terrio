@@ -1734,7 +1734,7 @@ fn partial_external_refreshes_of_vrt_png_and_jpeg_2000_keep_the_ovr_outside_the_
         }
         path.to_str().unwrap().to_string()
     };
-    #[allow(unused_mut)]
+    #[cfg_attr(not(feature = "jp2"), allow(unused_mut))]
     let mut cases = vec![("mosaic.vrt", false), ("mosaic.vrt", true), ("image.png", false)];
     #[cfg(feature = "jp2")]
     cases.extend([("image.jp2", false), ("image.jp2", true)]);
@@ -1967,13 +1967,12 @@ fn gdal_parity_for_partial_external_refreshes_of_vrt_and_png() {
         assert!(out.status.success(), "{exe} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     };
     let dir = tempfile::tempdir().unwrap();
-    let td = dir.path().to_str().unwrap();
     // `seed`'s 3-band pixels (257 x 193, 2 m pixels from (1000, 5000)) as `name` (PNG with a
     // world file, or GeoTIFF).
     let make = |seed: u32, name: &str| {
         let script = format!(
             r#"
-import os, numpy as np
+import sys, numpy as np
 from osgeo import gdal
 gdal.UseExceptions()
 w, h = 257, 193
@@ -1983,14 +1982,16 @@ rng = np.random.default_rng({seed})
 y, x = np.mgrid[0:h, 0:w]
 for b in range(3):
     mem.GetRasterBand(b + 1).WriteArray(((x * (b + 1) + y * {seed} + rng.integers(0, 64, (h, w))) % 256).astype(np.uint8))
-path = os.path.join({td:?}, {name:?})
+path = sys.argv[1]
 if path.endswith(".png"):
     gdal.GetDriverByName("PNG").CreateCopy(path, mem, options=["WORLDFILE=YES"])
 else:
     gdal.GetDriverByName("GTiff").CreateCopy(path, mem)
 "#
         );
-        run(&python, &["-c", &script]);
+        // The path is an argument, not a Python literal.
+        let out = dir.path().join(name);
+        run(&python, &["-c", &script, out.to_str().unwrap()]);
     };
     let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
     // Columns 50 to 100 and rows 50 to 100 of the full resolution, and a whole level's corner.

@@ -453,7 +453,7 @@ pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(us
     // Over an extent, the sidecar keeps its other pixels from the raster's overviews, which are
     // its internal ones when a GeoTIFF has them.
     if options.external && !options.bbox.is_empty() {
-        let gtiff = matches!(src.driver(), RasterDriver::GTiff | RasterDriver::Cog);
+        let gtiff = src.driver() == RasterDriver::GTiff;
         if gtiff && parse_file(std::path::Path::new(path))?.dirs.iter().any(Directory::is_overview) {
             return Err(Error::InvalidArgument(format!(
                 "'{path}' has internal overviews: its external overviews cannot be refreshed over an extent"
