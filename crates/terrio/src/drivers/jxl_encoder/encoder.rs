@@ -1169,7 +1169,9 @@ fn prepare_header(frame: &mut FrameState, add_image_header: bool, is_last: bool)
     let color = frame.channels.color;
 
     let output = &mut frame.header;
-    output.allocate(1000 + frame.group_data.len() * 32);
+    // Each extra channel adds at most 64 bits: its `ExtraChannelInfo` in the image header and its
+    // upsampling and blending fields in the frame header.
+    output.allocate(1000 + frame.group_data.len() * 32 + extra.len() * 64);
 
     let mut group_sizes = vec![0; frame.group_data.len()];
 

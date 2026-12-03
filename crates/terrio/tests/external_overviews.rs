@@ -2531,7 +2531,8 @@ for n in (2, 4, 5):
         }
         levels
     };
-    // Photometric, samples per pixel, planar configuration and extra samples of each image.
+    // Compression, photometric, samples per pixel, planar configuration and extra samples of each
+    // image.
     let tags = |ovr: &str| -> Vec<Vec<u64>> {
         use tiff::tags::Tag;
         let mut dec = tiff::decoder::Decoder::new(std::fs::File::open(ovr).unwrap()).unwrap();
@@ -2540,7 +2541,8 @@ for n in (2, 4, 5):
             if dec.seek_to_image(image).is_err() {
                 break;
             }
-            for tag in [Tag::PhotometricInterpretation, Tag::SamplesPerPixel, Tag::PlanarConfiguration, Tag::ExtraSamples] {
+            for tag in [Tag::Compression, Tag::PhotometricInterpretation, Tag::SamplesPerPixel, Tag::PlanarConfiguration, Tag::ExtraSamples]
+            {
                 found.push(dec.find_tag(tag).unwrap().map(|v| v.into_u64_vec().unwrap()).unwrap_or_default());
             }
         }
@@ -2569,14 +2571,19 @@ for n in (2, 4, 5):
             let interleave = terrio_ovr.metadata_item("INTERLEAVE", "IMAGE_STRUCTURE");
             if compression == "JPEG" && bands == 5 {
                 // libjpeg encodes 4 components at most: GDAL fails, Terrio separates the bands.
-                assert!(!String::from_utf8_lossy(&gdal.stderr).is_empty(), "{label}: GDAL wrote 5 JPEG components");
+                let stderr = String::from_utf8_lossy(&gdal.stderr);
+                assert!(stderr.contains("Too many color components"), "{label}: GDAL did not fail on 5 JPEG components: {stderr}");
                 assert_eq!(interleave.as_deref(), Some("BAND"), "{label}");
                 eprintln!("PARITY: {label:28} GDAL fails (libjpeg: 4 components at most); Terrio band-separate");
                 continue;
             }
             assert!(gdal.status.success(), "{label}: {}", String::from_utf8_lossy(&gdal.stderr));
             assert_eq!(interleave.as_deref(), Some("PIXEL"), "{label}");
-            assert_eq!(tags(&tr_ovr), tags(&gd_ovr), "{label}: layout tags");
+            let tr_tags = tags(&tr_ovr);
+            assert_eq!(tr_tags, tags(&gd_ovr), "{label}: layout tags");
+            // Each image holds the codec asked for (JPEG 7, JPEG XL 50002), the same as GDAL's.
+            let code = if compression == "JPEG" { 7 } else { 50002 };
+            assert!(tr_tags.chunks(5).all(|image| image[0] == [code]), "{label}: compression {tr_tags:?}");
             // Terrio's levels, as Terrio and as GDAL read them, against GDAL's.
             let (gd_levels, tr_gdal_levels) = (gdal_levels(&gd_ovr), gdal_levels(&tr_ovr));
             assert_eq!(gd_levels.len(), 2, "{label}");

@@ -1929,7 +1929,13 @@ impl<'a> Level<'a> {
         layout: &Layout,
         empty: Option<f64>,
     ) -> Result<Image> {
-        let alpha = layout.extra.iter().take(64).enumerate().filter(|(_, e)| matches!(e, 1 | 2)).fold(0, |bits, (i, _)| bits | 1 << i);
+        let is_alpha = |e: &u16| matches!(e, 1 | 2);
+        // The alpha extra samples are a 64-bit mask: JPEG XL is refused for an alpha sample
+        // beyond it rather than written with it as an optional channel.
+        if compression == Compression::Jxl && layout.extra.iter().skip(64).any(is_alpha) {
+            return Err(Error::Unsupported("JPEG XL is written with alpha among the first 64 extra samples only".into()));
+        }
+        let alpha = layout.extra.iter().take(64).enumerate().filter(|(_, e)| is_alpha(e)).fold(0, |bits, (i, _)| bits | 1 << i);
         let codec = &CodecParams { jpeg_ycbcr: layout.photometric == 6, jxl_rgb: layout.photometric == 2, jxl_alpha: alpha, ..*codec };
         let parts = layout.parts;
         // The size of a sample's part, and the TIFF samples per pixel.
@@ -6321,7 +6327,8 @@ following conditions:
     #[test]
     fn jpeg_xl_roundtrips_native_sample_depths_and_layouts() {
         for data_type in [DataType::U8, DataType::U16] {
-            for bands in 1..=5 {
+            // 128 bands: 127 extra channels, whose header records outgrow a small header buffer.
+            for bands in (1..=5).chain([128]) {
                 let raster = jxl_raster(bands, data_type);
                 for tiled in [false, true] {
                     let bytes = encode(
@@ -6389,6 +6396,10 @@ following conditions:
                 assert_eq!(found, extra, "{bands} {photometric:?} {alpha} {data_type:?}");
             }
         }
+        // 66 gray bands, the last alpha: extra sample 64, beyond the alpha mask, is refused
+        // rather than written as an optional channel.
+        let options = TiffOptions { compression: Compression::Jxl, tile_size: Some(16), alpha: true, ..Default::default() };
+        assert!(matches!(encode(&jxl_raster(66, DataType::U8), &options), Err(Error::Unsupported(_))));
     }
 
     /// Two or four interleaved JPEG components decode, each, as a gray JPEG of the band's samples

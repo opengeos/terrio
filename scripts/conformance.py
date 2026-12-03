@@ -862,15 +862,26 @@ def suite_raster_manage(ctx):
         suite.cases.append(Case("raster management", "Non-GeoTIFF external overviews across formats", TOLERANCE if code == 0 else DIFFERS,
                                 "Exact dimensions, band counts, masks and integer samples across VRT, PNG, JPEG, JP2, Imagine and ENVI; Float32 absolute tolerance 1e-4"
                                 if code == 0 else tail(out or err)))
-        code, out, err = run([
-            "cargo", "test", "--release", "-p", "terrio", "--test", "external_overviews",
-            "gdal_parity_for_interleaved_jpeg_and_jpeg_xl_overviews_of_jpeg_2000", "--", "--ignored", "--exact",
-        ])
-        suite.cases.append(Case("raster management", "Interleaved JPEG and JPEG XL overviews of JPEG 2000", TOLERANCE if code == 0 else DIFFERS,
-                                "2-, 4- and 5-band JP2 .ovr against gdaladdo -ro: pixel-interleaved, same photometric and extra "
-                                "samples; JPEG XL levels identical; JPEG mean absolute error against the exact levels at most 0.25 above "
-                                "GDAL's (5-band JPEG: GDAL fails, Terrio band-separate)"
-                                if code == 0 else tail(out or err)))
+        # The reference needs GDAL's GTiff JPEG XL codec and its JP2OpenJPEG driver.
+        _, gtiff_info, _ = run(["gdalinfo", "--format", "GTiff"])
+        _, formats, _ = run(["gdalinfo", "--formats"])
+        missing = [name for name, found in (("GTiff JPEG XL compression", "JXL" in gtiff_info),
+                                            ("the JP2OpenJPEG driver", "JP2OpenJPEG" in formats)) if not found]
+        if missing:
+            suite.cases.append(Case("raster management", "Interleaved JPEG and JPEG XL overviews of JPEG 2000", NOT_COMPARED,
+                                    "GDAL lacks " + " and ".join(missing)))
+        else:
+            # The test runs the interpreter whose osgeo and numpy the suite checked.
+            code, out, err = run([
+                "cargo", "test", "--release", "-p", "terrio", "--test", "external_overviews",
+                "gdal_parity_for_interleaved_jpeg_and_jpeg_xl_overviews_of_jpeg_2000", "--", "--ignored", "--exact",
+            ], env={"TERRIO_PYTHON": sys.executable})
+            suite.cases.append(Case("raster management", "Interleaved JPEG and JPEG XL overviews of JPEG 2000",
+                                    TOLERANCE if code == 0 else DIFFERS,
+                                    "2-, 4- and 5-band JP2 .ovr against gdaladdo -ro: pixel-interleaved, same compression, "
+                                    "photometric and extra samples; JPEG XL levels identical; JPEG mean absolute error against "
+                                    "the exact levels at most 0.25 above GDAL's (5-band JPEG: GDAL fails, Terrio band-separate)"
+                                    if code == 0 else tail(out + err)))
     else:
         suite.cases.append(Case("raster management", "EHdr external overview round trips", NOT_COMPARED,
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
