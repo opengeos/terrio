@@ -17,6 +17,17 @@ import perf_matrix
 from perf_matrix import WIN, Zarr, report, rounds, summarize, windows
 
 
+@pytest.fixture(autouse=True)
+def _no_user_remote_cache_budget(monkeypatch):
+    """Run every test without the user's remote cache budgets, which `run` reads and validates.
+
+    Args:
+        monkeypatch: Scoped environment replacements.
+    """
+    for k in ("CPL_VSIL_CURL_CACHE_SIZE", "TERRIO_HTTP_CACHE_SIZE"):
+        monkeypatch.delenv(k, raising=False)
+
+
 def test_rounds_counts_requests_that_waited_for_the_previous_ones():
     # Two overlapping requests, then one after both ended, then two more in parallel.
     log = [(0.0, 1.0, 0, ""), (0.5, 1.2, 0, ""), (1.3, 2.0, 0, ""), (2.1, 3.0, 0, ""), (2.2, 2.5, 0, "")]
@@ -2707,8 +2718,6 @@ def test_every_sample_runs_in_its_own_worker_process(tmp_path, monkeypatch):
         tmp_path: Isolated results directory.
         monkeypatch: Scoped dependency replacements.
     """
-    for k in ("CPL_VSIL_CURL_CACHE_SIZE", "TERRIO_HTTP_CACHE_SIZE"):
-        monkeypatch.delenv(k, raising=False)
     workers = []
 
     def fake_run(cmd, **_kwargs):
