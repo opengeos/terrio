@@ -90,12 +90,14 @@ pub(crate) struct EagerBudget {
     max: u64,
     option: &'static str,
     held: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The most `held` has been ([`EagerBudget::peak`]).
+    peak: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl EagerBudget {
     /// A budget of `max` bytes, set by the option `option`, with nothing held.
     pub(crate) fn new(max: u64, option: &'static str) -> Self {
-        Self { max, option, held: Default::default() }
+        Self { max, option, held: Default::default(), peak: Default::default() }
     }
 
     /// The bytes left for another eager raster: `max` less what the holds account for.
@@ -119,8 +121,21 @@ impl EagerBudget {
 
     /// Accounts for `bytes` of an eager raster held open until the returned hold is dropped.
     pub(crate) fn hold(&self, bytes: u64) -> EagerHold {
-        self.held.fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
+        let now = self.held.fetch_add(bytes, std::sync::atomic::Ordering::AcqRel).saturating_add(bytes);
+        self.peak.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
         EagerHold { held: self.held.clone(), bytes }
+    }
+
+    /// The hold of `source`'s declared bytes when it is eager (read whole), `None` when it is
+    /// read by window.
+    pub(crate) fn hold_for(&self, source: &LazyRaster) -> Option<EagerHold> {
+        (!source.is_lazy()).then(|| self.hold(u64::try_from(lazy_declared_bytes(source)).unwrap_or(u64::MAX)))
+    }
+
+    /// The most the holds have accounted for at once, through any clone.
+    #[cfg(test)]
+    pub(crate) fn peak(&self) -> u64 {
+        self.peak.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The [`Error::ResourceLimit`] refusing an eager raster that declares `declared` (for
@@ -170,15 +185,26 @@ pub(crate) fn open_source_to_keep(
     let Some(budget) = budget else {
         return Ok((crate::open_raster_lazy(path)?, None));
     };
-    let (opened, refused) = EagerBudget::watch_refusals(|| LazyRaster::open_with_eager_budget(path, budget));
+    open_to_keep(budget, has_cached, close_cached, |budget| LazyRaster::open_with_eager_budget(path, budget))
+}
+
+/// [`open_source_to_keep`] of a raster `open` opens under `budget`, for a reader that opens its
+/// sources its own way (a STAC mosaic's items, each checked and signed before it is opened).
+pub(crate) fn open_to_keep(
+    budget: &EagerBudget,
+    has_cached: bool,
+    close_cached: impl FnOnce(),
+    open: impl Fn(&EagerBudget) -> Result<LazyRaster>,
+) -> Result<(LazyRaster, Option<EagerHold>)> {
+    let (opened, refused) = EagerBudget::watch_refusals(|| open(budget));
     let source = match opened {
         Err(Error::ResourceLimit(_)) if refused && budget.is_held() && has_cached => {
             close_cached();
-            LazyRaster::open_with_eager_budget(path, budget)?
+            open(budget)?
         }
         opened => opened?,
     };
-    let hold = (!source.is_lazy()).then(|| budget.hold(u64::try_from(lazy_declared_bytes(&source)).unwrap_or(u64::MAX)));
+    let hold = budget.hold_for(&source);
     Ok((source, hold))
 }
 

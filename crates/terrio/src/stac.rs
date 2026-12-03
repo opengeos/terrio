@@ -41,7 +41,7 @@ use crate::info::{Info, InfoOptions, Subdataset};
 use crate::ops::vrt::SourceRead;
 use crate::{Dataset, Error, RasterDataset, Result, VectorDataset};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use wbraster::DataType;
 use wbraster::raster::RasterData;
 
@@ -1514,6 +1514,13 @@ impl AssetItem {
             None => LazyRaster::open(&href),
         })
     }
+
+    /// [`AssetItem::open`], with the hold of `eager_budget` an eager-only file keeps while open.
+    fn open_held(&self, eager_budget: Option<&crate::declared::EagerBudget>) -> Result<(LazyRaster, Option<crate::declared::EagerHold>)> {
+        let r = self.open(eager_budget)?;
+        let hold = eager_budget.and_then(|budget| budget.hold_for(&r));
+        Ok((r, hold))
+    }
 }
 
 /// Assets of one asset name, by CRS.
@@ -1809,16 +1816,64 @@ struct Mosaic {
     geo_transform: [f64; 6],
     data_type: DataType,
     nodata: Option<f64>,
-    /// The budget each eager-only item's file is opened under, carried from
-    /// [`LazyRaster::open_with_eager_budget`].
+    /// The budget the eager-only items' files are opened under, carried from
+    /// [`LazyRaster::open_with_eager_budget`]: those open together stay within it.
     eager_budget: Option<crate::declared::EagerBudget>,
+    /// What each eager item open in `items` holds of `eager_budget`, by index, released when its
+    /// file closes.
+    held: HashMap<usize, crate::declared::EagerHold>,
 }
 
 impl Mosaic {
+    /// Closes item `i`'s file, releasing what it holds of the eager budget.
+    fn close(&mut self, i: usize) {
+        self.items[i].1 = None;
+        self.held.remove(&i);
+        self.open.retain(|j| *j != i);
+    }
+
+    /// Opens the files of the items `batch` (indices into `items`) not yet open under `budget`,
+    /// one at a time, rather than in the batch's parallel reads, so that each eager one is opened
+    /// within what the others leave of the budget and holds its bytes of it while open. One the
+    /// budget refuses closes the open items outside the batch (and the batch's later ones) to make
+    /// room, and is opened again. When it still does not fit beside the batch's earlier eager
+    /// items, the batch ends before it. Returns how many of `batch` are open, at least one.
+    fn open_within_budget(&mut self, batch: &[usize], budget: &crate::declared::EagerBudget) -> Result<usize> {
+        for (k, &i) in batch.iter().enumerate() {
+            if self.items[i].1.is_some() {
+                continue;
+            }
+            let others: Vec<usize> = self.open.iter().copied().filter(|j| !batch[..k].contains(j)).collect();
+            let item = self.items[i].0.clone();
+            let (opened, refused) = crate::declared::EagerBudget::watch_refusals(|| {
+                crate::declared::open_to_keep(
+                    budget,
+                    !others.is_empty(),
+                    || others.iter().for_each(|&j| self.close(j)),
+                    |budget| item.open(Some(budget)),
+                )
+            });
+            match opened {
+                Ok((r, hold)) => {
+                    self.items[i].1 = Some(r);
+                    if let Some(hold) = hold {
+                        self.held.insert(i, hold);
+                    }
+                    self.open.push_back(i);
+                }
+                Err(Error::ResourceLimit(_)) if refused && batch[..k].iter().any(|j| self.held.contains_key(j)) => return Ok(k),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(batch.len())
+    }
+
     /// Reads the items of `jobs` (an item's index and what to read of it, in drawing order) with
     /// `read`, `at_once` at a time, and hands each result to `draw` in that order. A file is
     /// opened at its first read and stays open for the next windows, whether or not its batch
-    /// failed.
+    /// failed. Under an eager budget, a batch's files are opened before its reads, one at a time
+    /// ([`Mosaic::open_within_budget`]), and a batch is cut short where its eager files do not
+    /// fit in the budget together.
     fn read_items<J: Sync, T: Send>(
         &mut self,
         jobs: &[(usize, J)],
@@ -1827,43 +1882,61 @@ impl Mosaic {
         mut draw: impl FnMut(&J, &AssetItem, T) -> Result<()>,
     ) -> Result<()> {
         let at_once = at_once.max(1);
-        for batch in jobs.chunks(at_once) {
-            let slots: Vec<std::sync::Mutex<Option<LazyRaster>>> =
-                batch.iter().map(|(i, _)| std::sync::Mutex::new(self.items[*i].1.take())).collect();
+        let mut start = 0;
+        while start < jobs.len() {
+            let mut end = (start + at_once).min(jobs.len());
+            if let Some(budget) = self.eager_budget.clone() {
+                let indices: Vec<usize> = jobs[start..end].iter().map(|(i, _)| *i).collect();
+                end = start + self.open_within_budget(&indices, &budget)?;
+            }
+            let batch = &jobs[start..end];
+            start = end;
+            type Slot = (Option<LazyRaster>, Option<crate::declared::EagerHold>);
+            let slots: Vec<std::sync::Mutex<Slot>> =
+                batch.iter().map(|(i, _)| std::sync::Mutex::new((self.items[*i].1.take(), self.held.remove(i)))).collect();
             let items = &self.items;
             let budget = self.eager_budget.as_ref();
             let fetched = crate::par::map_waiting(batch.len(), at_once, |k| {
                 let (i, job) = &batch[k];
                 let item = &items[*i].0;
                 let mut slot = slots[k].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if slot.is_none() {
-                    *slot = Some(item.open(budget)?);
+                let (raster, hold) = &mut *slot;
+                if raster.is_none() {
+                    let (r, h) = item.open_held(budget)?;
+                    (*raster, *hold) = (Some(r), h);
                 }
-                let r = slot.as_mut().ok_or_else(|| bad("unreachable"))?;
+                let r = raster.as_mut().ok_or_else(|| bad("unreachable"))?;
                 match read(job, item, r) {
                     // A signed URL whose token expired since the file was opened: open it again,
-                    // signed anew, and read once more.
+                    // signed anew, and read once more. Closed first, so that it fits again in
+                    // what it held of an eager budget.
                     Err(Error::Http(_)) if item.sign => {
-                        *r = item.open(budget)?;
-                        read(job, item, r)
+                        (*raster, *hold) = (None, None);
+                        let (r, h) = item.open_held(budget)?;
+                        *hold = h;
+                        read(job, item, raster.insert(r))
                     }
                     result => result,
                 }
             });
             for ((i, _), slot) in batch.iter().zip(slots) {
-                self.items[*i].1 = slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (raster, hold) = slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
                 self.open.retain(|j| j != i);
-                if self.items[*i].1.is_some() {
+                if raster.is_some() {
                     self.open.push_back(*i);
+                    if let Some(hold) = hold {
+                        self.held.insert(*i, hold);
+                    }
                 }
+                self.items[*i].1 = raster;
             }
             // Beyond the bound, the file read most recently before this batch closes: every window
             // reads its items in the same order, so the earliest read are the next needed, and those
             // kept open stay the same from window to window. Never below a batch.
             while self.open.len() > self.max_open.max(at_once) {
                 let k = self.open.len() - batch.len() - 1;
-                if let Some(j) = self.open.remove(k) {
-                    self.items[j].1 = None;
+                if let Some(&j) = self.open.get(k) {
+                    self.close(j);
                 }
             }
             for ((i, job), value) in batch.iter().zip(fetched?) {
@@ -2167,7 +2240,7 @@ fn open_mosaic(
     let (w, h) = (w as usize, h as usize);
     // The first item tells the band count, data type and nodata value.
     let first_href = items[0].href.clone();
-    let first = items[0].open(eager_budget)?;
+    let (first, first_hold) = items[0].open_held(eager_budget)?;
     let (bands, data_type, nodata) = (first.band_count(), first.data_type(), first.nodata());
     let first_header = first.header();
     let band_metadata =
@@ -2198,14 +2271,16 @@ fn open_mosaic(
     let mut header = RasterDataset::with_driver(raster, RasterDriver::STACIT, nodata.is_some());
     header.band_metadata = band_metadata;
     let mut items: Vec<(AssetItem, Option<LazyRaster>)> = items.into_iter().map(|i| (i, None)).collect();
-    if let Some(slot) = items.iter_mut().find(|(i, _)| i.href == first_href) {
-        slot.1 = Some(first);
+    let first_index = items.iter().position(|(i, _)| i.href == first_href);
+    if let Some(k) = first_index {
+        items[k].1 = Some(first);
     }
     let at_once = items_at_once(items.iter().map(|(i, _)| i.href.as_str()));
-    let open = items.iter().position(|(_, r)| r.is_some()).into_iter().collect();
+    let open = first_index.into_iter().collect();
+    let held = first_index.zip(first_hold).into_iter().collect();
     let geo_transform = [xmin, rx, 0.0, ymax, 0.0, -ry];
     let eager_budget = eager_budget.cloned();
-    let mosaic = Mosaic { items, at_once, open, max_open: max_open_items(), geo_transform, data_type, nodata, eager_budget };
+    let mosaic = Mosaic { items, at_once, open, max_open: max_open_items(), geo_transform, data_type, nodata, eager_budget, held };
     Ok(LazyRaster::from_source(header, Box::new(mosaic)))
 }
 
@@ -2624,6 +2699,7 @@ mod tests {
             data_type: DataType::U8,
             nodata: None,
             eager_budget: None,
+            held: Default::default(),
         };
         let result = mosaic.read(0, Window::new(0, 0, usize::MAX, 2), &[1]);
         assert!(result.is_err_and(|error| error.is_resource_refusal()));
@@ -2705,6 +2781,7 @@ mod tests {
                 data_type: DataType::U16,
                 nodata: Some(0.0),
                 eager_budget: None,
+                held: Default::default(),
             };
             let v = m.read(0, Window::new(0, 0, 14, 4), &[1]).unwrap().to_f64_vec();
             // Twice: the second read reopens what the first closed.
@@ -2730,6 +2807,126 @@ mod tests {
         // Fewer files kept open than items: the least recently read close, and the mosaic is the same.
         assert_eq!(read_kept_open(1, 2), one);
         assert_eq!(read_kept_open(3, 2), one);
+    }
+
+    /// A 4 x 4 8-bit grayscale Adam7-interlaced PNG of `value`, which terrio reads eagerly.
+    fn interlaced_png(value: u8) -> Vec<u8> {
+        use std::io::Write;
+        fn chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
+            out.extend((data.len() as u32).to_be_bytes());
+            out.extend(kind);
+            out.extend(data);
+            let mut crc = 0xffff_ffffu32;
+            for &b in kind.iter().chain(data) {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+                }
+            }
+            out.extend((!crc).to_be_bytes());
+        }
+        // The scanlines of Adam7's passes 1, 4, 5, 6 (two) and 7 (two) of a 4 x 4 image, each
+        // after its filter byte (none).
+        let mut raw = Vec::new();
+        for width in [1, 1, 2, 2, 2, 4, 4] {
+            raw.push(0);
+            raw.extend(std::iter::repeat_n(value, width));
+        }
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&raw).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(b"IHDR", &[0, 0, 0, 4, 0, 0, 0, 4, 8, 0, 0, 0, 1], &mut png);
+        chunk(b"IDAT", &z.finish().unwrap(), &mut png);
+        chunk(b"IEND", &[], &mut png);
+        png
+    }
+
+    /// The eager items a mosaic keeps open together stay within its eager budget: under a budget
+    /// that fits one item, each item read closes the one held before, read one at a time or
+    /// several at once, and the mosaic is the one read without a budget.
+    #[test]
+    fn eager_budget_bounds_the_eager_items_a_mosaic_holds_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut features = Vec::new();
+        for k in 0..4u8 {
+            let path = dir.path().join(format!("{k}.png"));
+            std::fs::write(&path, interlaced_png(10 * (k + 1))).unwrap();
+            let x0 = 500000.0 + 40.0 * f64::from(k);
+            features.push(json!({
+                "type": "Feature", "stac_version": "1.0.0", "id": k.to_string(), "stac_extensions": ["proj"],
+                "properties": {"datetime": format!("2023-07-0{}T00:00:00Z", k + 1), "proj:epsg": 32613,
+                               "proj:shape": [4, 4], "proj:transform": [10.0, 0.0, x0, 0.0, -10.0, 4400000.0]},
+                "assets": {"data": {"href": path.to_string_lossy()}},
+            }));
+        }
+        let doc = dir.path().join("items.json");
+        std::fs::write(&doc, json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
+        let name = format!("STACIT:\"{}\":asset=data", doc.display());
+        let first = LazyRaster::open(&dir.path().join("0.png").to_string_lossy()).unwrap();
+        assert!(!first.is_lazy(), "an interlaced PNG is read eagerly");
+        let one = u64::try_from(crate::declared::lazy_declared_bytes(&first)).unwrap();
+        let expected: Vec<f64> = (0..4).flat_map(|_| (1..=4).flat_map(|k| [10.0 * f64::from(k); 4])).collect();
+        let open = |budget: &crate::declared::EagerBudget| open_lazy_with_eager_budget(&name, Some(budget)).unwrap().unwrap();
+        // Room for all: each stays open, holding its bytes until the mosaic closes.
+        let roomy = crate::declared::EagerBudget::new(8 * one, "TEST_BUDGET");
+        let mut r = open(&roomy);
+        assert_eq!(r.read().unwrap().raster.data.to_f64_vec(), expected);
+        assert_eq!(roomy.available(), 4 * one);
+        drop(r);
+        assert_eq!(roomy.available(), 8 * one);
+        // Room for one and a half: each item closes the one held before it, twice over.
+        let tight = crate::declared::EagerBudget::new(one + one / 2, "TEST_BUDGET");
+        let mut r = open(&tight);
+        assert_eq!(tight.available(), one / 2, "the first item is held from the open");
+        for _ in 0..2 {
+            assert_eq!(r.read().unwrap().raster.data.to_f64_vec(), expected);
+            assert_eq!(tight.available(), one / 2);
+        }
+        assert_eq!(tight.peak(), one);
+        drop(r);
+        assert_eq!(tight.available(), one + one / 2);
+        // Several read at once (as remote items are): each batch is cut where its eager items do
+        // not fit together, at two items under room for two and a half.
+        let groups = group_assets(
+            &features.iter().map(|f| (f.clone(), doc.to_string_lossy().into_owned())).collect::<Vec<_>>(),
+            &Filters::default(),
+        );
+        let (_, mut assets) = groups.into_iter().next().unwrap();
+        let (_, group) = assets.pop_first().unwrap();
+        let (_, sorted) = group.by_crs.into_iter().next().unwrap();
+        let pair = crate::declared::EagerBudget::new(2 * one + one / 2, "TEST_BUDGET");
+        let mut m = Mosaic {
+            items: sorted.into_iter().map(|i| (i, None)).collect(),
+            at_once: 3,
+            open: Default::default(),
+            max_open: 100,
+            geo_transform: [500000.0, 10.0, 0.0, 4400000.0, 0.0, -10.0],
+            data_type: DataType::U8,
+            nodata: None,
+            eager_budget: Some(pair.clone()),
+            held: Default::default(),
+        };
+        let read_items = |m: &mut Mosaic| {
+            let jobs: Vec<(usize, ())> = (0..4).map(|i| (i, ())).collect();
+            let mut values = Vec::new();
+            m.read_items(
+                &jobs,
+                3,
+                |_, _, r| r.read(),
+                |_, _, ds| {
+                    values.push(ds.raster.data.to_f64_vec()[0]);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            values
+        };
+        assert_eq!(read_items(&mut m), [10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(pair.peak(), 2 * one);
+        assert_eq!(pair.available(), one / 2, "the last batch's two items stay open");
+        assert_eq!(m.held.len(), 2);
+        drop(m);
+        assert_eq!(pair.available(), 2 * one + one / 2);
     }
 
     /// Assets without the proj metadata that places them are left out with one warning that
