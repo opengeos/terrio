@@ -1334,7 +1334,8 @@ impl crate::cog::WindowSource for Jp2Window {
     fn geotransform_present(&self) -> Option<bool> {
         Some(self.referenced)
     }
-    /// The items of the GDAL metadata box describe the whole image, as an eager read gives them.
+    /// The dataset's items (from the GDAL metadata box and the `.aux.xml` sidecar) describe the
+    /// whole image, as an eager read gives them.
     fn whole_read_keeps_metadata(&self) -> bool {
         true
     }

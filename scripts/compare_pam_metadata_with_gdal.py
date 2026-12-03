@@ -109,6 +109,8 @@ def in_file_raster(root, driver, ext, options=(), data_type=gdal.GDT_Float32):
     mem = gdal.GetDriverByName("MEM").Create("", 32, 32, 2, data_type)
     mem.SetGeoTransform([100, 1, 0, 200, 0, -1])
     mem.SetMetadataItem("DS_KEY", "ds_value")
+    # A named domain, which the JPEG 2000 box holds; HFA does not store it, and its case does not
+    # compare named domains.
     mem.SetMetadataItem("DOM_KEY", "dom_value", "MY_DOMAIN")
     for b in (1, 2):
         band = mem.GetRasterBand(b)
