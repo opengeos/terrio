@@ -450,14 +450,15 @@ pub fn refresh_overviews(path: &str, options: &RefreshOptions) -> Result<Vec<(us
     }
     // An extent is in georeferenced coordinates, which a raster without a geotransform of its own
     // (unreferenced, GCP-only, or a PNG whose world file `EMPTY_DIR` hides) does not have: refused,
-    // as by GDAL 3.13.3 `gdaladdo --partial-refresh-from-projwin` ("Dataset has no geotransform").
+    // internal or external, as by GDAL 3.13.3 `gdaladdo --partial-refresh-from-projwin` ("Dataset
+    // has no geotransform").
     if !options.bbox.is_empty() && !src.has_geo_transform() {
         return Err(Error::InvalidArgument(format!("'{path}' has no geotransform: its overviews cannot be refreshed over an extent")));
     }
     // Over an extent, the sidecar keeps its other pixels from the raster's overviews, which are
     // its internal ones when a GeoTIFF has them.
     if options.external && !options.bbox.is_empty() {
-        let gtiff = src.driver() == RasterDriver::GTiff;
+        let gtiff = matches!(src.driver(), RasterDriver::GTiff | RasterDriver::Cog);
         if gtiff && parse_file(std::path::Path::new(path))?.dirs.iter().any(Directory::is_overview) {
             return Err(Error::InvalidArgument(format!(
                 "'{path}' has internal overviews: its external overviews cannot be refreshed over an extent"

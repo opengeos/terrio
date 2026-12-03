@@ -875,9 +875,10 @@ def suite_raster_manage(ctx):
                                 IDENTICAL if agreed.count("average") == 2 else DIFFERS,
                                 f"{reference}: both levels identical, every band"
                                 if agreed.count("average") == 2 else tail(out or err)))
-        # Reported as a difference even when the first levels agree: the second is not compared.
-        suite.cases.append(Case("raster management", "Partial external refreshes of VRT and PNG (nearest)", DIFFERS,
-                                f"{reference}: first level identical; the second is not compared, as GDAL's differs over "
+        # Only the first nearest level is compared, so the case names it.
+        suite.cases.append(Case("raster management", "Partial external refreshes of VRT and PNG (nearest, first level)",
+                                IDENTICAL if agreed.count("nearest") == 2 else DIFFERS,
+                                f"{reference}: first level identical; the second level is not compared, as GDAL's differs over "
                                 "the extent from its own whole refresh (also for GeoTIFF), while Terrio's equals its whole refresh"
                                 if agreed.count("nearest") == 2 else tail(out or err)))
     else:
@@ -885,7 +886,7 @@ def suite_raster_manage(ctx):
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
         suite.cases.append(Case("raster management", "Non-GeoTIFF external overviews across formats", NOT_COMPARED,
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
-        for method in ("average", "nearest"):
+        for method in ("average", "nearest, first level"):
             suite.cases.append(Case("raster management", f"Partial external refreshes of VRT and PNG ({method})", NOT_COMPARED,
                                     "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
     return suite

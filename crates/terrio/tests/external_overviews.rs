@@ -1815,6 +1815,57 @@ fn partial_external_refreshes_are_refused_when_the_ovr_is_not_the_rasters_overvi
     }
 }
 
+/// An extent is in georeferenced coordinates, so a refresh over one of a raster without a
+/// geotransform is refused, internal or external, leaving the overviews as they are, as by GDAL
+/// 3.13.3 `gdaladdo --partial-refresh-from-projwin` ("Dataset has no geotransform"): an
+/// unreferenced GeoTIFF, and a PNG whose world file `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` hides.
+#[test]
+fn partial_refreshes_of_a_raster_without_a_geotransform_are_refused() {
+    use terrio::ops::Resampling;
+    use terrio::ops::overview::{OverviewOptions, RefreshOptions, add_overviews, refresh_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = RasterConfig { cols: 64, rows: 64, bands: 1, data_type: DataType::U8, ..Default::default() };
+    let raster = terrio::Raster::from_data_native(cfg, RasterData::U8((0..64 * 64).map(|i| (i % 251) as u8).collect())).unwrap();
+    let dataset = RasterDataset::new(raster, false);
+    let bbox = vec![[0.0, 0.0, 16.0, 16.0]];
+    let refused = |path: &str, external: bool, label: &str| {
+        let err = refresh_overviews(path, &RefreshOptions { external, bbox: bbox.clone(), ..Default::default() }).unwrap_err();
+        assert!(matches!(&err, terrio::Error::InvalidArgument(m) if m.contains("has no geotransform")), "{label}: {err}");
+    };
+
+    // An unreferenced GeoTIFF: its internal overviews, then its `.ovr`.
+    let tif = dir.path().join("unreferenced.tif");
+    let unreferenced =
+        RasterWriteOptions { creation_options: vec![("GEOREFERENCED".into(), "NO".into())], overviews: vec![2], ..Default::default() };
+    terrio::write_raster_dataset(&dataset, tif.to_str().unwrap(), &unreferenced).unwrap();
+    let tif = tif.to_str().unwrap();
+    assert!(!terrio::LazyRaster::open(tif).unwrap().has_geo_transform());
+    let before = std::fs::read(tif).unwrap();
+    refused(tif, false, "internal");
+    assert_eq!(std::fs::read(tif).unwrap(), before, "internal: the GeoTIFF changed");
+    let build = OverviewOptions { external: true, levels: vec![2], resampling: Resampling::Average, ..Default::default() };
+    let (bare, png) = (dir.path().join("bare.tif"), dir.path().join("image.png"));
+    let bare_options = RasterWriteOptions { overviews: vec![], ..unreferenced };
+    terrio::write_raster_dataset(&dataset, bare.to_str().unwrap(), &bare_options).unwrap();
+    terrio::write_raster_dataset(&dataset, png.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    for (path, empty_dir) in [(bare, false), (png, true)] {
+        let path = path.to_str().unwrap().to_string();
+        assert_eq!(terrio::LazyRaster::open(&path).unwrap().has_geo_transform(), empty_dir, "{path}");
+        add_overviews(&path, &build).unwrap();
+        let ovr = format!("{path}.ovr");
+        let before = std::fs::read(&ovr).unwrap();
+        if empty_dir {
+            terrio::config::push_scope(HashMap::from([("TERRIO_DISABLE_READDIR_ON_OPEN".to_string(), Some("EMPTY_DIR".to_string()))]));
+        }
+        refused(&path, true, &path);
+        if empty_dir {
+            terrio::config::pop_scope();
+        }
+        assert_eq!(std::fs::read(&ovr).unwrap(), before, "{path}: the .ovr changed");
+    }
+}
+
 /// A refresh over an extent of the `.ovr` of a VRT and of a PNG against GDAL 3.13.3's (#1502):
 /// each source's `.ovr` is built by `gdaladdo -ro`, the source changes, and the `.ovr` is
 /// refreshed over the same extent, by `gdaladdo --partial-refresh-from-projwin` and by Terrio.
