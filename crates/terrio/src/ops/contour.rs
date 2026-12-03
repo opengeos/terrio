@@ -170,13 +170,13 @@ pub fn contour_lazy(src: &mut crate::LazyRaster, options: &ContourOptions) -> Re
     // so that the three strips in flight stay small; taller blocks (4096-row tiles of a wide
     // raster) are read in strips of about 8 MiB, decoding again the blocks a strip edge splits.
     let row = src.width().saturating_mul(size);
-    let block = src.block_size().map(|b| b.1).filter(|&h| h.saturating_mul(row) <= MAX_ALIGNED_STRIP_BYTES);
+    let block = src.block_size().map(|b| b.1).filter(|&h| h.saturating_mul(row) <= CONTOUR_BLOCK_ROW_BYTES);
     let strip = super::strips::small_strip_rows(src.width(), 1, size, block);
     contour_in_strips(src, &header, options, strip)
 }
 
 /// The most bytes of values in a row of blocks that [`contour_lazy`]'s strips are aligned to.
-const MAX_ALIGNED_STRIP_BYTES: usize = 64 << 20;
+const CONTOUR_BLOCK_ROW_BYTES: usize = 64 << 20;
 
 /// [`contour_lazy`] of a raster read by window, in strips of `strip` rows.
 fn contour_in_strips(src: &mut crate::LazyRaster, header: &RasterDataset, options: &ContourOptions, strip: usize) -> Result<Layer> {

@@ -460,7 +460,7 @@ fn zarr_cube_errors_name_the_files_and_come_before_reading() {
 
 #[cfg(feature = "gdal")]
 #[test]
-fn contour_reads_gdal_paths_whole_with_the_gdal_backend() {
+fn contour_of_a_gdal_path_matches_the_native_read() {
     // A `GDAL:` path has no lazy reader: it is read whole through GDAL, as before contours were
     // read by window, and gives the contours of the native read.
     let tmp = tempfile::tempdir().unwrap();

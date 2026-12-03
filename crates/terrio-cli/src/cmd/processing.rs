@@ -704,9 +704,14 @@ pub fn contour(a: ContourArgs) -> Result<()> {
     // Read by window a strip of rows at a time: a large DEM is never held whole.
     let opened = super::quiet(|| terrio::open_raster_lazy(&a.input));
     // With the GDAL backend, inputs only GDAL reads (a `GDAL:` path, or a format the native
-    // readers refuse) are read whole, as `open_raster` reads them.
+    // readers refuse) are read whole, as `open_raster` reads them. When that fails too, the
+    // native error is kept, except for a `GDAL:` path, which only GDAL reads.
     #[cfg(feature = "gdal")]
-    let opened = opened.or_else(|_| super::quiet(|| terrio::open_raster(&a.input)).map(terrio::LazyRaster::from));
+    let opened = opened.or_else(|native| {
+        super::quiet(|| terrio::open_raster(&a.input))
+            .map(terrio::LazyRaster::from)
+            .map_err(|gdal| if a.input.starts_with("GDAL:") { gdal } else { native })
+    });
     let mut src = opened?;
     let options = terrio::ops::contour::ContourOptions {
         band: a.band,

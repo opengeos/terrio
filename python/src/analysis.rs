@@ -77,11 +77,14 @@ fn contour(
     };
     let opened = crate::ops::input_lazy_raster(py, src);
     // With the GDAL backend, a path only GDAL reads (`GDAL:` or a format the native readers
-    // refuse) is read whole, as `open_raster` reads it.
+    // refuse) is read whole, as `open_raster` reads it. When that fails too, the native error is
+    // kept, except for a `GDAL:` path, which only GDAL reads.
     #[cfg(feature = "gdal")]
-    let opened = opened.or_else(|error| match crate::ops::raster_path(src)? {
-        Some(_) => input_raster(py, src).map(|ds| terrio::LazyRaster::from(std::sync::Arc::unwrap_or_clone(ds))),
-        None => Err(error),
+    let opened = opened.or_else(|native| match crate::ops::raster_path(src)? {
+        Some(path) => input_raster(py, src)
+            .map(|ds| terrio::LazyRaster::from(std::sync::Arc::unwrap_or_clone(ds)))
+            .map_err(|gdal| if path.starts_with("GDAL:") { gdal } else { native }),
+        None => Err(native),
     });
     let mut src = opened?;
     let inner = py.detach_result(|| lines::contour_lazy(&mut src, &options)).py()?;
