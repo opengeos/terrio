@@ -726,9 +726,17 @@ the case is within its tolerance.
 The `cli` and `cli-vector` formats time terrio's commands against GDAL's programs, each run as a
 process to completion: process start, argument parsing, the read and the output written to local
 disk. terrio runs as `python -P -m terrio`, the `terrio` command that `pip install terrio`
-installs (the interpreter, then the extension module's command line, not a `cargo install
-terrio-cli` binary); `-P` keeps the working directory from shadowing the build installed or on
-`PYTHONPATH` (`--base`), so these formats need Python 3.11 or later (CI runs 3.12). GDAL's
+installs (the interpreter, then the extension module's command line); `-P` keeps the working
+directory from shadowing the build installed or on `PYTHONPATH` (`--base`), so these formats need
+Python 3.11 or later (CI runs 3.12). `--terrio-bin PATH` also times terrio's command-line binary,
+the `terrio` of `cargo install terrio-cli` (build it with `cargo build --release -p terrio-cli`),
+as a third tool, `native`, in each case, alternating with the other two: the same commands without
+the interpreter, its output compared with GDAL's as the Python entry's, and its time over GDAL's
+reported beside terrio's (`native ... x`). The run records the binary's path and `--version`. A
+failed `native` sample drops only its ratio; a native output that differs from GDAL's drops it
+too and labels the case DIFFER (`native output differs`), listed with the mismatches. The option
+is for `cli` and `cli-vector` only: the MCP server starts its commands with the interpreter, and
+the CI workflow builds no binary. GDAL's
 reference is its classic programs (`gdalinfo`, `gdal_translate`, `ogr2ogr`), not GDAL 3.11's
 `gdal raster ...` and `gdal vector ...` forms; they all come from `gdalinfo`'s directory (beside
 the interpreter, a conda environment's, else on `PATH`), whose `gdalinfo` must be the version of
@@ -741,8 +749,13 @@ the GDAL bindings.
 | `cli` | `convert_cog`: the whole raster to a DEFLATE COG with average overviews | `terrio convert -f COG` | `gdal_translate -of COG` |
 | `cli-vector` | `convert_gpkg`: 400,000 polygons from FlatGeobuf to GeoPackage | `terrio convert` | `ogr2ogr -f GPKG` |
 
-The raster commands read `u16_deflate_p2`, the vector one `poly_index`. `init` is the same tool's
-`info` of the warm-up file, a process start alone. Bytes are every byte the process read, its own
+The raster commands read `u16_deflate_p2`, the vector one `poly_index`, from a local path and over
+the harness's HTTP server, with its latency and bandwidth (`--latency-ms`, `--bandwidth-mbps`):
+terrio's commands open the `http://` URL, GDAL's programs `/vsicurl/` and the URL. An HTTP case
+gives requests, rounds and the bytes the server sent, from the command's start (the warm-up's are
+not counted). `init` is the same tool's `info` of the warm-up file, a process start alone; over
+HTTP it also waits for that file's requests, so a process start is read from the local rows. A
+local case's bytes are every byte the process read, its own
 start included (Python's modules for terrio, `proj.db` for GDAL), and `need` is the input file's
 size. Peak memory is the command's own; a command forked from the harness's worker reports at
 least about 14 MB (`true` started the same way reports 13.5 MB). After each terrio sample its output is compared with GDAL's:
@@ -753,6 +766,13 @@ case, untimed; a reference that takes over 900 s is the case's error. `gdal_tran
 copies a source's overviews by default where `terrio convert -f COG` computes them with cubic
 resampling, so both are given
 `OVERVIEW_RESAMPLING=AVERAGE` and GDAL `OVERVIEWS=IGNORE_EXISTING`.
+
+A run on 3 December 2026 (32-CPU desktop, load 6.8 to 9.9, 20 ms latency) gave process starts
+(`init`, local) of 7 to 13 ms for the binary, 21 to 37 ms for `python -m terrio` and 18 to 34 ms
+for GDAL's programs; every output equal to GDAL's. Over HTTP terrio's `info` made 1 request against
+GDAL's 3. `convert` of the FlatGeobuf over HTTP downloads the whole file in 2 requests and converts
+the layer whole, as remote FlatGeobuf inputs do not stream: it peaked at 1.4 GB against 143 MB for
+`ogr2ogr` (72 requests) and 142 MB for the local conversion.
 
 The `mcp` and `mcp-vector` formats run the same commands as tool calls to terrio's MCP server
 (`terrio mcp`, started as `python -m terrio mcp` with `PYTHONSAFEPATH=1`, which the commands it
@@ -773,7 +793,7 @@ included; bytes are not counted (the report prints `-`), as the commands are the
 The runner kills only a timed-out worker; the worker's end closes the server's standard input, and
 the server then exits, killing the command it runs. These formats are selected by changes to the
 server and how it starts (`crates/terrio-cli/src/mcp.rs`, `lib.rs`, the Python command line); the
-commands' own changes select `cli` and `cli-vector`.
+commands' own changes select `cli` and `cli-vector`. They read local files only.
 
 ### Real data
 
@@ -843,6 +863,8 @@ python scripts/perf_matrix.py fixtures --format vector-ops   # the FlatGeobuf fi
 python scripts/perf_matrix.py run --format vector-ops --access clip
 python scripts/perf_matrix.py run --format cli             # commands, on the GeoTIFF fixtures
 python scripts/perf_matrix.py run --format cli-vector      # a command, on the FlatGeobuf fixtures
+cargo build --release -p terrio-cli                        # then the same with terrio's binary too:
+python scripts/perf_matrix.py run --format cli --terrio-bin target/release/terrio
 python scripts/perf_matrix.py run --format mcp             # the same commands as MCP tool calls
 
 python scripts/perf_matrix.py fixtures --format rasterize    # the FlatGeobuf fixtures

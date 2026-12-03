@@ -31,7 +31,8 @@ warp and terrain, which run on a GeoTIFF fixture and compare their output with G
 pixel; rasterize, of the FlatGeobuf fixtures, compared pixel by pixel; zonal, statistics of a
 GeoTIFF fixture per polygon, compared zone by zone; vectorize (polygonize and contour), compared feature by feature;
 vector-ops (reproject, simplify, clip and buffer of the FlatGeobuf fixtures), compared by feature id;
-cli and cli-vector: terrio's commands against GDAL's programs, each a process, outputs compared;
+cli and cli-vector: terrio's commands against GDAL's programs, each a process, outputs compared
+(--terrio-bin: terrio's command-line binary too);
 mcp and mcp-vector: the same commands as tool calls to terrio's MCP server. Needs terrio's Python module (a release
 build: `maturin develop --release` in python/), GDAL's Python bindings (with its GRIB and
 JP2OpenJPEG drivers for grib, netCDF and HDF5 drivers for netcdf and hdf5, JP2OpenJPEG for jpeg2000), pyogrio and PyArrow
@@ -3878,7 +3879,9 @@ class Cli:
     process start, argument parsing, the read and the output written to local disk. terrio runs
     as `python -P -m terrio`: the command `pip install terrio` installs (the interpreter, then the
     extension module's command line), with `-P` (Python 3.11+) so that the working directory
-    cannot shadow the build installed or on `PYTHONPATH` (`--base`). GDAL runs its classic
+    cannot shadow the build installed or on `PYTHONPATH` (`--base`); the `native` tool
+    (`--terrio-bin`) runs terrio's command-line binary instead. An HTTP source is the URL for
+    terrio and `/vsicurl/` and the URL for GDAL; its bytes are the server's. GDAL runs its classic
     programs (`gdalinfo`, `gdal_translate`, `ogr2ogr`, not `gdal raster ...`) from `gdalinfo`'s
     directory: the interpreter's, a conda environment's, else the one on `PATH`; the first case
     checks that `gdalinfo` is the version of the GDAL bindings. `init` is the same tool's `info`
@@ -3895,7 +3898,7 @@ class Cli:
     """
 
     DIR, EXT = "geotiff", ".tif"
-    SOURCES = ["local"]
+    SOURCES = ["local", "http"]
     FIXTURES = {"u16_deflate_p2": GeoTiff.FIXTURES["u16_deflate_p2"]}  # a 4096 x 4096 uint16 COG
     make = staticmethod(GeoTiff.make)
     axes = staticmethod(GeoTiff.axes)
@@ -3983,11 +3986,15 @@ class Cli:
             RuntimeError: The command could not start, timed out, or failed: its last line of
                 standard error.
         """
+        src = src if tool == "terrio" else _vsi(src)  # an HTTP source through /vsicurl/ for GDAL
         argv = [a.format(src=src, dst=dst, threads=os.environ.get("GDAL_NUM_THREADS", "1")) for a in args]
-        # -P: the working directory cannot shadow the terrio installed or on PYTHONPATH (--base)
-        if tool == "terrio" and sys.version_info < (3, 11):
+        # The native tool's binary (--terrio-bin), else `python -P -m terrio`: -P, so the working
+        # directory cannot shadow the terrio installed or on PYTHONPATH (--base)
+        native = os.environ.get("PERF_MATRIX_TERRIO_BIN")
+        if tool == "terrio" and not native and sys.version_info < (3, 11):
             raise RuntimeError("the cli formats need Python 3.11 or later (python -P)")
-        argv = [sys.executable, "-P", "-m", "terrio", *argv] if tool == "terrio" else [Cli.program(argv[0]), *argv[1:]]
+        entry = [native] if native else [sys.executable, "-P", "-m", "terrio"]
+        argv = [*entry, *argv] if tool == "terrio" else [Cli.program(argv[0]), *argv[1:]]
         hook = None
         if worker and sys.platform.startswith("linux"):
             parent, prctl = os.getpid(), _libc().prctl  # looked up before the fork
@@ -4184,6 +4191,7 @@ class Mcp(Cli):
     """
 
     COUNTS_BYTES = False  # the report lists no bytes for these rows
+    SOURCES = ["local"]
 
     @staticmethod
     def session() -> tuple:
@@ -6245,9 +6253,9 @@ def worker(spec: dict) -> dict:
     fmt = FORMATS[spec["format"]]
     src, access = spec["src"], spec["access"]
     local = src.startswith("/")
-    # `base` is another terrio build, found first on PYTHONPATH; `gdal_allcpus` is GDAL in its
-    # second configuration, set by its environment
-    tool = {"base": "terrio", "gdal_allcpus": "gdal"}.get(spec["tool"], spec["tool"])
+    # `base` is another terrio build, found first on PYTHONPATH; `native`, terrio's command-line
+    # binary, named by its environment; `gdal_allcpus` is GDAL in its second configuration, set by its environment
+    tool = {"base": "terrio", "native": "terrio", "gdal_allcpus": "gdal"}.get(spec["tool"], spec["tool"])
     n_threads = threads(access)
     ti = time.perf_counter()
     # A format reads its 16 parts for `threads4`; any thread count reads the same parts.
@@ -6428,6 +6436,7 @@ def run(args: argparse.Namespace) -> None:
         base = f"http://127.0.0.1:{server.server_address[1]}/"
 
         env = dict(os.environ)
+        env.pop("PERF_MATRIX_TERRIO_BIN", None)  # the native tool's alone
         env.update(
             RAYON_NUM_THREADS=str(args.threads),
             GDAL_NUM_THREADS=str(args.threads),
@@ -6460,6 +6469,15 @@ def run(args: argparse.Namespace) -> None:
             if not Path(module_file).resolve().is_relative_to(base_dir):
                 sys.exit(f"--base {base_dir}: terrio is imported from {version.stdout.strip()}, not from it")
             head["machine"]["base"] = f"{module_file} {module_version}"
+        if terrio_bin := getattr(args, "terrio_bin", None):  # terrio's command line as its binary, not `python -m terrio`
+            terrio_bin = Path(terrio_bin).expanduser().resolve()
+            try:
+                version = subprocess.run([str(terrio_bin), "--version"], capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+            except (OSError, subprocess.SubprocessError) as exc:
+                sys.exit(f"--terrio-bin {terrio_bin}: {exc}")
+            envs["native"] = {**env, "PERF_MATRIX_TERRIO_BIN": str(terrio_bin)}
+            tools.append("native")
+            head["machine"]["native"] = f"{terrio_bin} {version}"
         if getattr(args, "gdal_allcpus", False):  # GDAL's second configuration: its own cache size (uncapped), every CPU
             envs["gdal_allcpus"] = {k: v for k, v in env.items() if k != "GDAL_CACHEMAX"} | {"GDAL_NUM_THREADS": "ALL_CPUS"}
             tools.append("gdal_allcpus")
@@ -6657,7 +6675,9 @@ def summarize(row: dict) -> dict:
     (`gdal_allcpus_values_match`, by digest, else by sum and count): a reference, it does not change
     `values`. That check covers reads only: an operation's GDAL samples carry no digest and a zero
     sum, so it compares their pixel or feature count alone; a write's count is its source's and
-    always agrees.
+    always agrees. Likewise `native_ratio`, the native binary's time (`--terrio-bin`) against GDAL's,
+    when its samples succeeded and their outputs match GDAL's; a failure drops only that ratio, and
+    an output that differs also labels the case DIFFER, as terrio's would.
     `values` is `exact` when every sample's
     digest equals GDAL's first, else `checksum_match` when every sample's sum and count do, else the
     first that differs.
@@ -6669,7 +6689,7 @@ def summarize(row: dict) -> dict:
         The row with each tool's medians in place of its samples, the ratios and `values`.
     """
     out = {k: v for k, v in row.items() if not isinstance(v, list)}
-    tools = [t for t in ("terrio", "gdal", "base", "gdal_allcpus") if t in row]
+    tools = [t for t in ("terrio", "gdal", "base", "gdal_allcpus", "native") if t in row]
     for tool in tools:
         rs = row.get(tool)
         if not rs:
@@ -6686,7 +6706,7 @@ def summarize(row: dict) -> dict:
             for tool in ("base", "gdal") for r in row[tool]
         )
     # The base and GDAL's second configuration are optional: their failure drops only their ratio.
-    if "terrio" in out and "gdal" in out and not [e for e in _errors(row) if not e.startswith(("base ", "gdal_allcpus "))]:
+    if "terrio" in out and "gdal" in out and not [e for e in _errors(row) if not e.startswith(("base ", "gdal_allcpus ", "native "))]:
         out["time_ratio"] = out["terrio"]["total_s"] / out["gdal"]["total_s"]
         ref = row["gdal"][0]
         if base_ok:
@@ -6703,12 +6723,16 @@ def summarize(row: dict) -> dict:
             if out["gdal_allcpus_values_match"]:
                 out["gdal_allcpus_ratio"] = out["terrio"]["total_s"] / out["gdal_allcpus"]["total_s"]
         tools = [t for t in tools if t != "gdal_allcpus"]
+        if "native" in out and "native_error" not in row:
+            out["native_ratio"] = out["native"]["total_s"] / out["gdal"]["total_s"]
+        else:
+            tools = [t for t in tools if t != "native"]
         differ = next(((t, r) for t in tools for r in row[t] if r["n"] != ref["n"] or not math.isclose(r["sum"], ref["sum"], rel_tol=1e-6)), None)
         exact = ref.get("digest") is not None and all(r.get("digest") == ref["digest"] for t in tools for r in row[t])
         # Equal digests are exact first: a NaN read sums to NaN, which no sum check accepts.
         out["values"] = "exact" if exact else "checksum_match" if differ is None else f"DIFFER: {differ[0]} n {differ[1]['n']} sum {differ[1]['sum']:.6g} vs gdal n {ref['n']} sum {ref['sum']:.6g}"
-        # terrio's outputs label the case; the base build's comparisons stay in its own samples
-        compares = [r["compare"] for r in row["terrio"] if "compare" in r]
+        # terrio's outputs, the native binary's too, label the case; the base build's comparisons stay in its own samples
+        compares = [r["compare"] for t in ("terrio", "native") if t in tools for r in row[t] if "compare" in r]
         if compares:  # outputs compared with GDAL's, pixel by pixel or feature by feature: the worst sample labels the case
             c = out["compare"] = max(compares, key=_badness)
             out["values"] = _compare_values(c)
@@ -6721,6 +6745,8 @@ def summarize(row: dict) -> dict:
         # A base build whose output differs from GDAL's beyond the tolerance is not ranked against.
         if any(r["compare"]["mismatch"] or r["compare"]["beyond_tol"] for r in row.get("base", []) if "compare" in r):
             out.pop("base_ratio", None)
+        if any(r["compare"]["mismatch"] or r["compare"]["beyond_tol"] for r in row.get("native", []) if "compare" in r):
+            out.pop("native_ratio", None)
     return out
 
 
@@ -6843,6 +6869,14 @@ def fmt_row(r: dict) -> str:
     s += f" | init {t['init_s'] * 1000:3.0f}/{g['init_s'] * 1000:3.0f} ms rss {t['rss_mb']:4.0f}/{g['rss_mb']:4.0f} MB {label}"
     if "base_ratio" in r:
         s += f" | base {r['base']['total_s'] * 1000:8.1f} ms x{r['base_ratio']:5.2f}"
+    if "native_ratio" in r:
+        n = r["native"]
+        s += f" | native {n['total_s'] * 1000:8.1f} ms x{r['native_ratio']:5.2f} KiB {_bytes(n) >> 10:7}"
+        s += (f" req {n['requests']:4.0f} rounds {n['rounds']:3.0f}" if "requests" in n else "") + f" init {n['init_s'] * 1000:3.0f} ms rss {n['rss_mb']:4.0f} MB"
+    elif "native_error" in r:
+        s += f" | native {r['native_error']}"
+    elif "native" in r:  # no ratio: its output differs from GDAL's, the case's DIFFER
+        s += " | native output differs"
     if "gdal_allcpus_ratio" in r:
         s += f" | gdal ALL_CPUS {r['gdal_allcpus']['total_s'] * 1000:8.1f} ms x{r['gdal_allcpus_ratio']:5.2f}"
     elif "gdal_allcpus_error" in r or r.get("gdal_allcpus_values_match") is False:
@@ -7121,6 +7155,7 @@ def main() -> None:
     r.add_argument("--timeout", type=float, default=120, help="seconds a read may take before it is reported as a timeout")
     r.add_argument("--out", type=Path, help="results JSONL, a new file (default: DIR/FORMAT/results-<time>.jsonl)")
     r.add_argument("--base", type=Path, help="another terrio build to time too: a directory with its terrio package")
+    r.add_argument("--terrio-bin", type=Path, help="cli and cli-vector: also time terrio's command-line binary at this path (cargo build --release -p terrio-cli), as the tool `native`")
     r.add_argument("--gdal-allcpus", action="store_true",
                    help="also time GDAL with its default GDAL_CACHEMAX (under --memory-max, the capped budget) and GDAL_NUM_THREADS=ALL_CPUS, "
                         "a second reference configuration")
@@ -7142,6 +7177,8 @@ def main() -> None:
         if a.memory_max is not None and getattr(FORMATS[a.format], "COMPARES_OUTPUT", False):
             # their workers compare the output with GDAL's, which the cap would count as terrio's
             p.error(f"--memory-max: {a.format} compares its outputs in the capped worker; read formats and geotiff-large only")
+        if a.terrio_bin and FORMATS[a.format] not in (Cli, CliVector):  # whose terrio commands `Cli.command` runs
+            p.error(f"--terrio-bin: {a.format} does not run terrio's commands: cli and cli-vector only")
     if a.cmd == "touched":
         print(" ".join(touched([line.strip() for line in sys.stdin if line.strip()])))
         return
