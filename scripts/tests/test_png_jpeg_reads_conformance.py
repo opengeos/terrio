@@ -51,6 +51,12 @@ class PngJpegReadsSuiteTests(unittest.TestCase):
         suite = self.suite([{"group": "PNG", "name": "rgb8", "status": "identical"}], 1)
         self.assertTrue(suite.error)
 
+    def test_missing_modules_skip_the_suite(self):
+        with patch.object(conformance, "missing_modules", return_value=["osgeo"]):
+            suite = conformance.suite_png_jpeg_reads(SimpleNamespace(data="unused"))
+        self.assertIn("osgeo", suite.skipped)
+        self.assertFalse(suite.error)
+
 
 @unittest.skipIf(compare is None, "needs osgeo and terrio")
 class ScanRemovalTests(unittest.TestCase):

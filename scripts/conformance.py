@@ -3636,7 +3636,7 @@ def suite_png_jpeg_reads(ctx):
                   "committed cjpeg/jpegtran fixtures and the Adam7 PNG; the file set is compared as a set.")
     missing = missing_modules("terrio", "numpy", "osgeo")
     if missing:
-        suite.error = "missing modules: " + ", ".join(missing)
+        suite.skipped = "needs the Python modules " + ", ".join(missing)
         return suite
     code, version, err = run([sys.executable, "-c", "from osgeo import gdal; print(gdal.VersionInfo('RELEASE_NAME'))"])
     if code:
