@@ -76,10 +76,10 @@ fn gdal_metadata_box_items_are_kept_by_a_geotiff_copy() {
     let eager = dir.path().join("eager.tif");
     terrio::write_raster_dataset(&terrio::open_raster(&path).unwrap(), eager.to_str().unwrap(), &Default::default()).unwrap();
     // gdal_translate meta_box.jp2 copy.tif keeps the default-domain items (and AREA_OR_POINT).
-    for copy in [out, eager.to_str().unwrap()] {
-        let copied = terrio::open_raster_lazy(copy).unwrap();
+    for written in [out, eager.to_str().unwrap()] {
+        let copied = terrio::open_raster_lazy(written).unwrap();
         let items: Vec<_> = copied.metadata().into_iter().filter(|(k, _)| k != "AREA_OR_POINT").collect();
-        assert_eq!(items, expected_items(), "{copy}");
+        assert_eq!(items, expected_items(), "{written}");
     }
 }
 

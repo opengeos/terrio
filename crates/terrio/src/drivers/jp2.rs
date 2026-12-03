@@ -746,7 +746,9 @@ fn metadata_box(items: &[(String, String)], creation_options: &[(String, String)
 /// Whether `WRITE_METADATA` asks for the GDAL metadata box: given, and not `NO`, `FALSE`, `OFF` or
 /// `0` (without regard to case), the first one given counting, as GDAL's `CSLFetchBoolean` and
 /// `CPLTestBool` read it: `WRITE_METADATA=anything` and an empty `WRITE_METADATA=` write the box
-/// (JP2OpenJPEG `CreateCopy`, GDAL 3.12.1, measured).
+/// (JP2OpenJPEG `CreateCopy`, GDAL 3.12.1, measured; compared for `YES`, `NO`, `anything`, empty,
+/// `off` and `0` by the "JP2 WRITE_METADATA values that write the box" case of
+/// `scripts/compare_pam_metadata_with_gdal.py`).
 fn writes_metadata_box(creation_options: &[(String, String)]) -> bool {
     creation_options
         .iter()

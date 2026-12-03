@@ -384,6 +384,27 @@ def main():
             return [] if expected["metadata"] == actual["metadata"] else [dict(dataset=dict(gdal=expected["metadata"], other=actual["metadata"]))]
 
         records.append(record("JP2 GDAL metadata box written by terrio", written_box))
+
+        # Which WRITE_METADATA values write the box: GDAL's JP2OpenJPEG CreateCopy against terrio.
+        def write_metadata_values():
+            source = root / "in_file_JP2OpenJPEG.jp2"
+            gdal.SetConfigOption("GDAL_PAM_ENABLED", "NO")
+            try:
+                src = gdal.Open(str(source))
+                differs = []
+                for i, value in enumerate(("YES", "NO", "anything", "", "off", "0")):
+                    theirs, ours = root / f"wm_gdal_{i}.jp2", root / f"wm_terrio_{i}.jp2"
+                    gdal.GetDriverByName("JP2OpenJPEG").CreateCopy(str(theirs), src, options=[f"WRITE_METADATA={value}"])
+                    subprocess.run([args.terrio, "convert", str(source), str(ours), "--co", f"WRITE_METADATA={value}"], capture_output=True, text=True, check=True)
+                    boxed = {name: b"<GDALMultiDomainMetadata>" in path.read_bytes() for name, path in (("gdal", theirs), ("other", ours))}
+                    if boxed["gdal"] != boxed["other"]:
+                        differs.append({f"WRITE_METADATA={value!r} writes the box": boxed})
+            finally:
+                src = None
+                gdal.SetConfigOption("GDAL_PAM_ENABLED", None)
+            return differs
+
+        records.append(record("JP2 WRITE_METADATA values that write the box", write_metadata_values))
     data = Path(args.data)
     real = 0
     for aux in sorted(data.rglob("*.aux.xml")) if data.is_dir() else []:
