@@ -172,3 +172,17 @@ fn gdal_metadata_box_after_the_codestream_is_read() {
     let values = |r: &Raster| (0..128isize).map(|i| r.get(i / 64, i % 64 / 8, i % 8)).collect::<Vec<_>>();
     assert_eq!(values(&eager.raster), (0..128).map(f64::from).collect::<Vec<_>>());
 }
+
+#[test]
+fn write_metadata_leaves_terrio_items_and_subdatasets_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("internal.jp2");
+    let ds = dataset(&[("TERRIO#BAND_1_SCALE", "2"), ("SUBDATASET_1_NAME", "x"), ("SUBDATASET_1_DESC", "y"), ("K", "v")]);
+    let options = RasterWriteOptions { creation_options: vec![("WRITE_METADATA".into(), "YES".into())], ..Default::default() };
+    terrio::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
+    // Neither the box nor a sidecar carries them, as a sidecar alone never did.
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(!bytes.windows(7).any(|w| w == b"TERRIO#") && !bytes.windows(10).any(|w| w == b"SUBDATASET"));
+    assert_eq!(terrio::open_raster_lazy(path.to_str().unwrap()).unwrap().metadata(), pairs(&[("K", "v")]));
+    assert_eq!(terrio::open_raster(path.to_str().unwrap()).unwrap().raster.metadata, pairs(&[("K", "v")]));
+}

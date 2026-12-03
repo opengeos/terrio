@@ -725,12 +725,13 @@ fn box_xml_key(s: &str) -> String {
 }
 
 /// The GDAL metadata box GDAL's JPEG 2000 drivers write with `WRITE_METADATA=YES` (GDAL 3.13.3
-/// `GDALJP2Metadata::CreateGDALMultiDomainMetadataXMLBox`): the dataset's default-domain items but
-/// those [`left_out_of_box`]. `None` when no item is left, or when the box would hold more than
+/// `GDALJP2Metadata::CreateGDALMultiDomainMetadataXMLBox`): the dataset's default-domain items a
+/// sidecar would record (not terrio's own nor the subdatasets), but those [`left_out_of_box`]. `None` when no item is left, or when the box would hold more than
 /// terrio reads back (more elements than [`MAX_GDAL_METADATA_ELEMENTS`], or a box larger than the
 /// 64 MiB [`header_boxes`] reads): the items then stay in the sidecar.
 fn gdal_metadata_box_payload(items: &[(String, String)]) -> Option<Vec<u8>> {
-    let items: Vec<_> = items.iter().filter(|(k, _)| !left_out_of_box(k)).collect();
+    // As a sidecar records them: not terrio's own (`TERRIO#`) items nor the subdatasets.
+    let items: Vec<_> = common::pam_dataset_items(items).filter(|(k, _)| !left_out_of_box(k)).collect();
     // The root, `<Metadata>` and an `<MDI>` per item.
     if items.is_empty() || items.len() + 2 > MAX_GDAL_METADATA_ELEMENTS {
         return None;
@@ -889,8 +890,8 @@ struct HeaderBoxes {
 }
 
 /// Reads the boxes of a JP2 file before its codestream (`jp2c`), and the first GDAL metadata box
-/// after it when none came before, as a buffer of boxes that [`boxes`] parses, together with the `(start, end)` byte range of the
-/// `jp2c` payload, without reading the codestream.
+/// after it when none came before, as a buffer of boxes that [`boxes`] parses, together with the
+/// `(start, end)` byte range of the `jp2c` payload, without reading the codestream.
 fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
     use std::io::SeekFrom;
     let mut pos = 0u64;
@@ -1880,6 +1881,16 @@ mod tests {
             gdal_metadata_box(&jp2_box(b"xml ", &gdal_metadata_box_payload(&leading).unwrap())),
             vec![(String::new(), vec![("L".to_string(), "x ".to_string())])]
         );
+        // terrio's own items and the subdatasets are not written, as a sidecar does not record them.
+        let internal: Vec<(String, String)> =
+            [("TERRIO#BAND_1_SCALE", "2"), ("SUBDATASET_1_NAME", "x"), ("SUBDATASET_1_DESC", "y"), ("K", "v")]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        let payload = gdal_metadata_box_payload(&internal).unwrap();
+        assert!(!payload.windows(7).any(|w| w == b"TERRIO#") && !payload.windows(10).any(|w| w == b"SUBDATASET"));
+        assert_eq!(gdal_metadata_box(&jp2_box(b"xml ", &payload)), vec![(String::new(), vec![("K".to_string(), "v".to_string())])]);
+        assert!(gdal_metadata_box_payload(&internal[..3]).is_none());
         // A box terrio could not read back is not written.
         let many: Vec<(String, String)> = (0..MAX_GDAL_METADATA_ELEMENTS).map(|i| (format!("K{i}"), String::new())).collect();
         assert!(gdal_metadata_box_payload(&many).is_none());
