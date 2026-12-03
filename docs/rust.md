@@ -471,9 +471,9 @@ elevations, or with `polygons` the multipolygons between consecutive levels with
 lower/upper levels, as `gdal_contour -p`. `ops::contour::contour_lazy` takes a `LazyRaster`
 instead and reads the band a strip of rows at a time, giving the same output without holding the
 raster (a raster in memory, or a source whose windows differ from its whole read, such as a VRT of
-resampled sources, is contoured whole). `terrio::open_raster_lazy_or_whole` opens a path as the CLI does: lazily, or whole when the
-lazy reader refuses it or the path is a `GDAL:` path (`OpenedRaster::into_lazy` gives a
-`LazyRaster` either way).
+resampled sources, is contoured whole). `terrio::open_raster_lazy_or_whole` opens a path as the
+CLI does: lazily, or whole when the lazy reader refuses it or the path is a `GDAL:` path
+(`OpenedRaster::into_lazy` gives a `LazyRaster` either way).
 `ops::zonal::zonal_stats` accepts a polygon layer, `ZonalSource`s (a `ZonalRaster` and its
 `ZonalBand`s) and `ZonalOptions`. A `ZonalRaster` is an open `LazyRaster` or a path
 (`ZonalRaster::Path`) opened only while it is read, so thousands of files stay within the

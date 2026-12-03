@@ -172,14 +172,23 @@ pub fn contour_lazy(src: &mut crate::LazyRaster, options: &ContourOptions) -> Re
     let header = src.header();
     super::sample::check_raster(&header)?;
     super::sample::check_band(&header, options.band)?;
-    let size = src.band_data_type(options.band).size_bytes().max(1);
-    // Strips follow the raster's rows of blocks only while a row of blocks holds at most 64 MiB,
-    // so that the three strips in flight hold at most about 192 MiB of values; taller blocks (4096-row tiles of a wide
-    // raster) are read in strips of about 8 MiB, decoding again the blocks a strip edge splits.
-    let row = src.width().saturating_mul(size);
-    let block = src.block_size().map(|b| b.1).filter(|&h| h.saturating_mul(row) <= CONTOUR_BLOCK_ROW_BYTES);
-    let strip = super::strips::small_strip_rows(src.width(), 1, size, block);
+    let size = src.band_data_type(options.band).size_bytes();
+    let strip = contour_strip_rows(src.width(), size, src.block_size().map(|b| b.1));
     contour_in_strips(src, &header, options, strip)
+}
+
+/// The rows of each strip [`contour_lazy`] reads from a raster `width` pixels wide, of values of
+/// `value_size` bytes in blocks `block_height` rows tall.
+///
+/// Strips follow the raster's rows of blocks only while a row of blocks holds at most 64 MiB, so
+/// that the three strips in flight hold at most about 192 MiB of values. Taller blocks (4096-row
+/// tiles of a wide raster) are read in strips of about 8 MiB, decoding again the blocks a strip
+/// edge splits.
+fn contour_strip_rows(width: usize, value_size: usize, block_height: Option<usize>) -> usize {
+    let size = value_size.max(1);
+    let row = width.saturating_mul(size);
+    let block = block_height.filter(|&h| h.saturating_mul(row) <= CONTOUR_BLOCK_ROW_BYTES);
+    super::strips::small_strip_rows(width, 1, size, block)
 }
 
 /// The most bytes of values in a row of blocks that [`contour_lazy`]'s strips are aligned to.
@@ -1118,6 +1127,52 @@ mod tests {
                 assert_eq!(format!("{:?}", out.schema.fields()), format!("{:?}", expected.schema.fields()));
                 assert_eq!(out.geom_type, expected.geom_type);
             }
+            assert_eq!(format!("{:?}", contour_lazy(&mut src, &options).unwrap().features), format!("{:?}", expected.features));
+        }
+    }
+
+    #[test]
+    fn strips_follow_rows_of_blocks_up_to_64_mib() {
+        // A row of 256-row Float32 blocks 1000 wide holds 1 MB: strips hold whole rows of blocks,
+        // as many as fit in about 8 MiB.
+        assert_eq!(contour_strip_rows(1000, 4, Some(256)), 2048);
+        // A row of blocks larger than about 8 MiB but at most 64 MiB is one strip.
+        assert_eq!(contour_strip_rows(16_384, 4, Some(1024)), 1024);
+        assert_eq!(contour_strip_rows(16_384, 4, Some(1025)), (8 << 20) / (16_384 * 4));
+        // 4096-row Float64 tiles of a raster 100,000 wide (3.2 GB a row of blocks) are not followed.
+        assert_eq!(contour_strip_rows(100_000, 8, Some(4096)), (8 << 20) / 800_000);
+        // Untiled, and a zero value size, give strips of about 8 MiB of at least one row.
+        assert_eq!(contour_strip_rows(1000, 1, None), (8 << 20) / 1000);
+        assert_eq!(contour_strip_rows(usize::MAX, 0, Some(16)), 1);
+    }
+
+    #[test]
+    fn a_source_not_read_by_window_gives_its_whole_reads_contours() {
+        // A VRT of a resampled source: its windows do not give its whole read's values.
+        let dir = tempfile::tempdir().unwrap();
+        let tif = dir.path().join("dem.tif");
+        let tif = tif.to_str().unwrap();
+        crate::write_raster_dataset(&dem(), tif, &Default::default()).unwrap();
+        let vrt = dir.path().join("lanczos.vrt");
+        std::fs::write(
+            &vrt,
+            format!(
+                "<VRTDataset rasterXSize=\"20\" rasterYSize=\"15\"><VRTRasterBand dataType=\"Float32\" band=\"1\">\
+                 <NoDataValue>-9999</NoDataValue><ComplexSource resampling=\"lanczos\"><SourceFilename relativeToVRT=\"0\">{tif}</SourceFilename>\
+                 <SourceBand>1</SourceBand><SrcRect xOff=\"0\" yOff=\"0\" xSize=\"37\" ySize=\"29\"/>\
+                 <DstRect xOff=\"0\" yOff=\"0\" xSize=\"20\" ySize=\"15\"/></ComplexSource></VRTRasterBand></VRTDataset>"
+            ),
+        )
+        .unwrap();
+        let mut src = crate::open_raster_lazy(vrt.to_str().unwrap()).unwrap();
+        assert!(!src.reads_by_window());
+        let whole = src.read().unwrap();
+        for options in [
+            ContourOptions { interval: Some(2.5), ..Default::default() },
+            ContourOptions { interval: Some(4.), polygons: true, ..Default::default() },
+        ] {
+            let expected = contour(&whole, &options).unwrap();
+            assert!(!expected.features.is_empty());
             assert_eq!(format!("{:?}", contour_lazy(&mut src, &options).unwrap().features), format!("{:?}", expected.features));
         }
     }
