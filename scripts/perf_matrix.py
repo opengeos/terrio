@@ -6698,6 +6698,8 @@ def run(args: argparse.Namespace) -> None:
                 sys.exit(f"--base {base_dir}: terrio is imported from {version.stdout.strip()}, not from it")
             head["machine"]["base"] = f"{module_file} {module_version}"
         if getattr(args, "rust", None):  # terrio's Rust API: the perf_matrix_reader example's program
+            if not PROC_IO.exists():  # the program reads its bytes and peak memory from /proc
+                sys.exit("--rust: needs /proc/self/io and /proc/self/status (Linux)")
             program = args.rust.expanduser().resolve()
             if not os.access(program, os.X_OK):
                 sys.exit(f"--rust {program}: not an executable (cargo build --release -p terrio --example perf_matrix_reader)")

@@ -4068,6 +4068,25 @@ def test_rust_is_refused_for_other_formats_and_under_a_memory_cap(monkeypatch, t
     assert exc.value.code == 2
 
 
+def test_rust_is_refused_without_proc(tmp_path, monkeypatch):
+    """Refuse `--rust` where `/proc` is missing, for an HTTP source too: the program reads it.
+
+    Args:
+        tmp_path: Isolated results directory.
+        monkeypatch: Scoped dependency replacements.
+    """
+    fake = SimpleNamespace(FIXTURES={"a": None}, ACCESS=["full"], EXT=".tif", meta=lambda *_: {"need_bytes": 1},
+                           axes=lambda _: {"codec": "none", "dtype": "uint8", "layout": "cog"})
+    monkeypatch.setitem(perf_matrix.FORMATS, "fake", fake)
+    monkeypatch.setattr(perf_matrix, "machine", lambda: {"machine": {"on_ac": True}})
+    monkeypatch.setattr(perf_matrix, "PROC_IO", tmp_path / "no-proc-io")
+    monkeypatch.setattr(perf_matrix.subprocess, "run", lambda *_a, **_k: pytest.fail("no worker may run"))
+    with pytest.raises(SystemExit, match="--rust"):
+        perf_matrix.run(SimpleNamespace(format="fake", dir=tmp_path, latency_ms=0, threads=1, only=None, quick=True, samples=1,
+                                        base=None, out=tmp_path / "results.jsonl", source=["http"], allow_battery=False,
+                                        access=None, timeout=10, rust=tmp_path / "reader"))
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG is Linux's")
 def test_the_rust_program_dies_with_its_worker(tmp_path):
     """A worker killed on timeout takes the Rust API's program with it, as `Cli`'s commands."""
