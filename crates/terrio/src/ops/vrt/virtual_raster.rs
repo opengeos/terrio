@@ -1446,6 +1446,14 @@ impl Reader {
 }
 
 impl WindowSource for Reader {
+    fn retained_bytes(&self) -> usize {
+        self.sources_retained()
+    }
+
+    fn release_retained(&mut self) {
+        self.release_sources_retained();
+    }
+
     fn geotransform_present(&self) -> Option<bool> {
         Some(self.description.layout.geo_transform.is_some())
     }
@@ -2302,7 +2310,40 @@ impl Reader {
         Ok(Some(out))
     }
 
+    /// What the sources this reader keeps open retain between reads
+    /// ([`WindowSource::retained_bytes`]): memory its working set counts beside its own buffers.
+    fn sources_retained(&self) -> usize {
+        self.sources.values().chain(self.cached.values()).fold(0usize, |sum, source| sum.saturating_add(source.retained_bytes()))
+    }
+
+    /// Gives back what the sources this reader keeps open retain ([`Reader::sources_retained`]).
+    fn release_sources_retained(&mut self) {
+        for source in self.sources.values_mut().chain(self.cached.values_mut()) {
+            source.release_retained();
+        }
+    }
+
+    /// Reads `bands` of `window` of `description`, counting what its open sources retain in its
+    /// working set ([`Reader::sources_retained`]). A read refused for its working set while they
+    /// retain memory gives that memory back and is tried once more.
     fn read_description(
+        &mut self,
+        description: &VirtualRaster,
+        window: Window,
+        bands: &[usize],
+        level: (usize, usize),
+        resampled_composite: bool,
+    ) -> Result<RasterData> {
+        match self.read_description_once(description, window, bands, level, resampled_composite) {
+            Err(Error::ResourceLimit(_)) if self.sources_retained() > 0 => {
+                self.release_sources_retained();
+                self.read_description_once(description, window, bands, level, resampled_composite)
+            }
+            result => result,
+        }
+    }
+
+    fn read_description_once(
         &mut self,
         description: &VirtualRaster,
         window: Window,
@@ -2321,7 +2362,7 @@ impl Reader {
             .zip(n.checked_mul(std::mem::size_of::<f64>()))
             .zip(conversion)
             .and_then(|((floats, band), conversion)| floats.checked_add(band.max(conversion)));
-        check_working_set(peak)?;
+        check_working_set(peak.and_then(|b| b.checked_add(self.sources_retained())))?;
         let mut values = Vec::new();
         fallible::reserve(&mut values, len, "a VRT window")?;
         let elements = description.root.children.iter().filter(|e| e.name == "VRTRasterBand").collect::<Vec<_>>();
@@ -2334,7 +2375,8 @@ impl Reader {
             let mut out = fallible::filled(n, layout.nodata.unwrap_or(0.), "a VRT band window")?;
             let destination = BandWindow { window, data_type: layout.data_type, level, resampled_composite };
             for (source, xml) in layout.sources.iter().zip(sources) {
-                let retained = retained_buffers(&values, &out, &inputs)?;
+                let retained =
+                    retained_buffers(&values, &out, &inputs)?.checked_add(self.sources_retained()).ok_or_else(working_overflow)?;
                 let input = self.source_values(source, xml, destination, retained, &mut batch)?;
                 if element.attr("subClass") == Some("VRTDerivedRasterBand") {
                     let transfer = element
@@ -2362,7 +2404,8 @@ impl Reader {
                 }
             }
             if element.attr("subClass") == Some("VRTDerivedRasterBand") {
-                let retained = retained_buffers(&values, &out, &inputs)?;
+                let retained =
+                    retained_buffers(&values, &out, &inputs)?.checked_add(self.sources_retained()).ok_or_else(working_overflow)?;
                 let needed = n.checked_mul(std::mem::size_of::<f64>()).and_then(|b| b.checked_add(retained));
                 check_working_set_or_clear_batch(needed, &mut batch)?;
                 out = derived(element, &inputs, out.len())?;
@@ -3417,6 +3460,56 @@ mod tests {
         }
         assert_eq!(opens2.load(Ordering::Relaxed), 1, "multi-strip VRT read must open PNG decoder once");
         assert_eq!(rows_decoded2.load(Ordering::Relaxed), rows, "multi-strip VRT read must decode every PNG row once");
+    }
+
+    /// The strip of scanlines a PNG source keeps for band-subset reads counts in the VRT's
+    /// working set: a read that fits only without it gives it back and reads, and the VRT reports
+    /// it as memory it retains.
+    #[test]
+    fn png_strip_cache_counts_in_the_vrt_working_set() {
+        let (cols, rows) = (64usize, 256usize);
+        let rgb: Vec<u8> = (0..cols * rows * 3).map(|i| (i % 251) as u8).collect();
+        let mut encoded = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut encoded, cols as u32, rows as u32);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&rgb).unwrap();
+        }
+        let xml = format!(
+            "<VRTDataset rasterXSize=\"{cols}\" rasterYSize=\"{rows}\">{}</VRTDataset>",
+            (1..=3)
+                .map(|b| format!(
+                    "<VRTRasterBand dataType=\"Byte\" band=\"{b}\"><SimpleSource><SourceFilename>rgb.png</SourceFilename>\
+                     <SourceBand>{b}</SourceBand></SimpleSource></VRTRasterBand>"
+                ))
+                .collect::<String>()
+        );
+        let (png_lazy, opens, _) = crate::drivers::png::open_lazy_png_bytes_instrumented(encoded).unwrap();
+        let sources = HashMap::from([("rgb.png".to_string(), png_lazy)]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut vrt = VirtualRaster::from_xml(&xml).unwrap().into_lazy_with_files(dir.path(), sources).unwrap();
+        let band = |b: usize| WindowOptions { bands: vec![b], overview: None };
+        // Band 1 of a 128-row strip: the PNG keeps the strip's three bands for the others.
+        let strip = vrt.read_window(Window::new(0, 0, cols, 128), &band(1)).unwrap();
+        let expected: Vec<f64> = (0..cols * 128).map(|i| f64::from((i * 3 % 251) as u8)).collect();
+        assert_eq!(strip.raster.data.to_f64_vec(), expected);
+        let strip_bytes = 128 * cols * 3;
+        assert_eq!(vrt.retained_bytes(), strip_bytes - cols * 3, "the strip beyond one scanline");
+        // Band 2 of the strip's first row, under a working set that fits the read alone: with the
+        // strip counted it does not fit, so the strip is given back, and the row is read from the
+        // scanline kept, without reopening the decoder.
+        {
+            let _limit = TestWorkingSetLimit::set(8 * 1024);
+            let row = vrt.read_window(Window::new(0, 0, cols, 1), &band(2)).unwrap();
+            let expected: Vec<f64> = (0..cols).map(|i| f64::from(((i * 3 + 1) % 251) as u8)).collect();
+            assert_eq!(row.raster.data.to_f64_vec(), expected);
+        }
+        assert_eq!(vrt.retained_bytes(), 0);
+        assert_eq!(opens.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // Without room for the read itself, the read is refused as before.
+        let _limit = TestWorkingSetLimit::set(64);
+        assert!(matches!(vrt.read_window(Window::new(0, 0, cols, 1), &band(2)), Err(Error::ResourceLimit(_))));
     }
 
     struct TestWorkingSetLimit(Option<usize>);
