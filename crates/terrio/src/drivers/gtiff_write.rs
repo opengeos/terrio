@@ -343,6 +343,19 @@ fn jxl_encode(mut data: Vec<u8>, c: &ChunkInfo, p: &CodecParams) -> Result<Vec<u
     Ok(out)
 }
 
+/// The JPEG Annex K luminance quantization table scaled by `quality` as libjpeg scales it
+/// (`jpeg_quality_scaling`, baseline values), in the natural order jpeg-encoder takes.
+fn libjpeg_luma_table(quality: u8) -> [u16; 64] {
+    const ANNEX_K_LUMA: [u16; 64] = [
+        16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18,
+        22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103,
+        99,
+    ];
+    let q = quality.clamp(1, 100) as u32;
+    let scale = if q < 50 { 5000 / q } else { 200 - 2 * q };
+    ANNEX_K_LUMA.map(|v| ((v as u32 * scale + 50) / 100).clamp(1, 255) as u16)
+}
+
 /// Encodes a chunk of Byte samples as a baseline JPEG: gray; RGB components as they are, all
 /// with the luminance quantization table, as libjpeg encodes `JCS_RGB` for GDAL's default
 /// `PHOTOMETRIC=RGB`; or YCbCr with 4:2:0 subsampling (`PHOTOMETRIC=YCBCR`). Two or four
@@ -367,16 +380,7 @@ fn jpeg_encode(data: &[u8], c: &ChunkInfo, quality: u8, ycbcr: bool) -> Result<V
         enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
     } else if c.spp == 3 {
         enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
-        const ANNEX_K_LUMA: [u16; 64] = [
-            16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
-            18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112,
-            100, 103, 99,
-        ];
-        // The luminance table for every component, scaled by the quality as libjpeg scales it
-        // (`jpeg_quality_scaling`, baseline values).
-        let q = quality.clamp(1, 100) as u32;
-        let scale = if q < 50 { 5000 / q } else { 200 - 2 * q };
-        let table = ANNEX_K_LUMA.map(|v| ((v as u32 * scale + 50) / 100).clamp(1, 255) as u16);
+        let table = libjpeg_luma_table(quality);
         enc.set_quantization_tables(
             jpeg_encoder::QuantizationTableType::Custom(Box::new(table)),
             jpeg_encoder::QuantizationTableType::Custom(Box::new(table)),
@@ -404,9 +408,15 @@ fn jpeg_encode_components(data: &[u8], c: &ChunkInfo, quality: u8) -> Result<Vec
     for band in 0..n {
         let samples: Vec<u8> = data.iter().skip(band).step_by(n).copied().collect();
         let mut gray = Vec::new();
-        jpeg_encoder::Encoder::new(&mut gray, quality.clamp(1, 100))
-            .encode(&samples, w, h, jpeg_encoder::ColorType::Luma)
-            .map_err(|e| Error::InvalidData(format!("JPEG: {e}")))?;
+        // libjpeg's scaled luminance table, set explicitly, and jpeg-encoder's fixed standard
+        // Huffman tables: every band's stream has the same tables by construction (checked below).
+        let table = libjpeg_luma_table(quality);
+        let mut enc = jpeg_encoder::Encoder::new(&mut gray, quality.clamp(1, 100));
+        enc.set_quantization_tables(
+            jpeg_encoder::QuantizationTableType::Custom(Box::new(table)),
+            jpeg_encoder::QuantizationTableType::Custom(Box::new(table)),
+        );
+        enc.encode(&samples, w, h, jpeg_encoder::ColorType::Luma).map_err(|e| Error::InvalidData(format!("JPEG: {e}")))?;
         // The gray stream's segments: its tables, then the scan's header and entropy-coded data.
         let mut tables = Vec::new();
         let mut pos = 2;
@@ -6478,6 +6488,41 @@ following conditions:
         assert!(error.to_string().contains("JPEG is written for 1 to 4 Byte bands"), "{error}");
     }
 
+    /// Each component of a 2- or 4-band JPEG uses one quantization table: Annex K's luminance table
+    /// scaled as libjpeg scales it for the quality (GDAL 3.13.3's 2-band tiles at quality 75 carry
+    /// the same DQT bytes), stored in zigzag order.
+    #[test]
+    fn jpeg_components_share_libjpegs_scaled_luminance_table() {
+        const ZIGZAG: [usize; 64] = [
+            0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42,
+            49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+        ];
+        for (bands, quality) in [(2, 75), (4, 75), (2, 30), (4, 95)] {
+            let data: Vec<u8> = (0..16 * 16 * bands).map(|i| (i * 37 % 256) as u8).collect();
+            let chunk = ChunkInfo { w: 16, h: 16, spp: bands, t: DataType::U8, valid: (16, 16) };
+            let jpeg = jpeg_encode_components(&data, &chunk, quality).unwrap();
+            let natural = libjpeg_luma_table(quality);
+            let expected: Vec<u8> = ZIGZAG.iter().map(|&i| natural[i] as u8).collect();
+            // Every table of every DQT segment.
+            let mut found = Vec::new();
+            let mut pos = 2;
+            while pos + 4 <= jpeg.len() && jpeg[pos] == 0xff && jpeg[pos + 1] != 0xda {
+                let len = u16::from_be_bytes([jpeg[pos + 2], jpeg[pos + 3]]) as usize;
+                if jpeg[pos + 1] == 0xdb {
+                    found.push(jpeg[pos + 4..pos + 2 + len].to_vec());
+                }
+                pos += 2 + len;
+            }
+            let tables: Vec<Vec<u8>> = found.iter().flat_map(|seg| seg.chunks(65).map(<[u8]>::to_vec)).collect();
+            assert!(!tables.is_empty(), "{bands} bands q{quality}");
+            for table in &tables {
+                // 8-bit precision; jpeg-encoder also writes the same values as table 1, unused.
+                assert_eq!(table[0] >> 4, 0, "{bands} bands q{quality}: 8-bit table");
+                assert_eq!(&table[1..], &expected[..], "{bands} bands q{quality}");
+            }
+        }
+    }
+
     /// GDAL (reference: 3.13.3, libjpeg-turbo and libjxl through libtiff) reads interleaved JPEG XL
     /// tiles of 2 to 5 bands as written, and JPEG tiles of 2 and 4 bands as terrio decodes them.
     #[cfg(not(target_family = "wasm"))]
@@ -6568,11 +6613,10 @@ following conditions:
         assert!(error.ends_with("JPEG XL: The width is less than 2"), "{error:?}");
     }
 
-    /// The encoder itself refuses more extra channels than the header's 12-bit count holds,
-    /// whoever calls it.
-    #[cfg(feature = "jxl")]
+    /// The encoder itself refuses more extra channels than the header's 12-bit count holds, and
+    /// colour channels its options' colour space does not have, whoever calls it.
     #[test]
-    fn jpeg_xl_encoder_refuses_more_than_4096_extra_channels() {
+    fn jpeg_xl_encoder_refuses_more_than_4096_extra_channels_and_mismatched_colour() {
         use super::super::jxl_encoder::{ExtraChannel, JxlSimpleEncoder};
         use zune_core::{bit_depth::BitDepth, colorspace::ColorSpace, options::EncoderOptions};
         let data = vec![0u8; 2 * 2 * 4098];
@@ -6580,6 +6624,11 @@ following conditions:
         let error =
             JxlSimpleEncoder::new(&data, options).with_channels(1, vec![ExtraChannel::Optional; 4097]).encode(&mut Vec::new()).unwrap_err();
         assert!(format!("{error:?}").contains("4096"), "{error:?}");
+        // RGB channels on gray options are refused rather than encoded with mixed metadata.
+        let data = vec![0u8; 2 * 2 * 3];
+        let options = EncoderOptions::new(2, 2, ColorSpace::Luma, BitDepth::Eight).set_num_threads(1);
+        let error = JxlSimpleEncoder::new(&data, options).with_channels(3, Vec::new()).encode(&mut Vec::new()).unwrap_err();
+        assert!(format!("{error:?}").contains("colour space"), "{error:?}");
     }
 
     #[test]

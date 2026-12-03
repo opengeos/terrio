@@ -922,8 +922,9 @@ impl<'a> JxlSimpleEncoder<'a> {
         JxlSimpleEncoder { data, options, channels: Channels::from_colorspace(options.colorspace()) }
     }
 
-    /// The channels of the image, in place of the options' colour space (terrio): `color` gray
-    /// (1) or RGB (3) channels, then `extra` channels, of the options' depth.
+    /// The channels of the image, in place of the options' channel layout (terrio): `color` gray
+    /// (1) or RGB (3) channels, then `extra` channels, of the options' depth. The options' colour
+    /// space must agree (gray or gray+alpha for 1, RGB or RGBA for 3): `encode` refuses a mismatch.
     pub fn with_channels(mut self, color: usize, extra: Vec<ExtraChannel>) -> JxlSimpleEncoder<'a> {
         self.channels = Channels { color, extra };
         self
@@ -980,6 +981,12 @@ impl<'a> JxlSimpleEncoder<'a> {
         }
         if !matches!(layout.color, 1 | 3) {
             return Err(JxlEncodeErrors::Generic("JPEG XL images are written with 1 or 3 colour channels"));
+        }
+        // The options' colour space decides the colour encoding: it must have as many colour
+        // channels as the layout (gray for 1, RGB for 3).
+        let options_color = if matches!(colorspace, ColorSpace::RGB | ColorSpace::RGBA) { 3 } else { 1 };
+        if layout.color != options_color {
+            return Err(JxlEncodeErrors::Generic("the colour channels differ from the options' colour space"));
         }
         if width == 0 {
             return Err(JxlEncodeErrors::ZeroDimension("width"));
