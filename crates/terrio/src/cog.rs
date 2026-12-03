@@ -1997,6 +1997,8 @@ impl LazyRaster {
             if header.driver == RasterDriver::VRT {
                 ds.metadata_domains = header.metadata_domains.clone();
             } else if header.driver == RasterDriver::JP2 {
+                // The header's `IMAGE_STRUCTURE` is the codestream's (reversibility, NBITS), which
+                // the decoded image read does not carry; the box's own is already dropped on read.
                 let named = header
                     .metadata_domains
                     .iter()

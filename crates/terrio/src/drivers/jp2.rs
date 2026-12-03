@@ -675,7 +675,7 @@ fn boxes(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
 }
 
 /// The start of the text of the XML box GDAL writes its metadata in (`WRITE_METADATA=YES`).
-const GDAL_METADATA_BOX: &[u8] = b"<GDALMultiDomainMetadata>";
+const GDAL_METADATA_ROOT: &[u8] = b"<GDALMultiDomainMetadata>";
 
 /// The most metadata elements read from a GDAL metadata box, which GDAL writes as one `<MDI>` per
 /// item: enough for any realistic metadata, while bounding what a crafted box costs on every open
@@ -706,7 +706,19 @@ fn gdal_metadata_box(b: &[u8]) -> Vec<common::PamDomain> {
 /// Whether a box of type `typ`, whose payload starts with `payload_start`, is a GDAL metadata box:
 /// an `xml ` box whose text starts with `<GDALMultiDomainMetadata>`.
 fn is_gdal_metadata_box(typ: &[u8], payload_start: &[u8]) -> bool {
-    typ == b"xml " && payload_start.starts_with(GDAL_METADATA_BOX)
+    typ == b"xml " && payload_start.starts_with(GDAL_METADATA_ROOT)
+}
+
+/// Whether the payload at byte `payload` of a box, `payload_len` bytes long, starts as a GDAL
+/// metadata box's does, read without the rest of it.
+fn payload_starts_as_gdal_box(r: &mut dyn codec::ReadSeek, payload: u64, payload_len: u64) -> Result<bool> {
+    if payload_len < GDAL_METADATA_ROOT.len() as u64 {
+        return Ok(false);
+    }
+    let mut start = vec![0u8; GDAL_METADATA_ROOT.len()];
+    r.seek(std::io::SeekFrom::Start(payload))?;
+    r.read_exact(&mut start)?;
+    Ok(is_gdal_metadata_box(b"xml ", &start))
 }
 
 /// Whether GDAL's JPEG 2000 drivers leave a dataset item out of their GDAL metadata box
@@ -918,16 +930,6 @@ fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
     let mut gdal_box_before = false;
     // The boxes after the codestream looked at, each a read (an HTTP request for a remote file).
     let mut trailing = 0;
-    // Whether the payload of the box at `pos` starts as a GDAL metadata box does.
-    let starts_as_gdal_box = |r: &mut dyn codec::ReadSeek, payload: u64, payload_len: u64| -> Result<bool> {
-        if payload_len < GDAL_METADATA_BOX.len() as u64 {
-            return Ok(false);
-        }
-        let mut start = vec![0u8; GDAL_METADATA_BOX.len()];
-        r.seek(SeekFrom::Start(payload))?;
-        r.read_exact(&mut start)?;
-        Ok(is_gdal_metadata_box(b"xml ", &start))
-    };
     while pos + 8 <= len {
         r.seek(SeekFrom::Start(pos))?;
         let mut h = [0u8; 16];
@@ -975,7 +977,7 @@ fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
             if trailing > MAX_TRAILING_BOXES {
                 break;
             }
-            if &h[4..8] == b"xml " && starts_as_gdal_box(r, pos + header, total - header)? {
+            if &h[4..8] == b"xml " && payload_starts_as_gdal_box(r, pos + header, total - header)? {
                 // Over the size cap it is still the first GDAL metadata box, which GDAL takes.
                 if total <= 64 << 20 {
                     let mut b = vec![0u8; total as usize];
@@ -1002,7 +1004,7 @@ fn header_boxes(r: &mut dyn codec::ReadSeek, len: u64) -> Result<HeaderBoxes> {
             gdal_box_before |= gdal;
         } else if &h[4..8] == b"xml " {
             // A GDAL metadata box too large to read still is the first, as GDAL takes it.
-            gdal_box_before |= starts_as_gdal_box(r, pos + header, total - header)?;
+            gdal_box_before |= payload_starts_as_gdal_box(r, pos + header, total - header)?;
         }
         pos = end;
     }
