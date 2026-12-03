@@ -3033,17 +3033,27 @@ fn jpeg_xl_ovr_levels_of_alpha_beyond_the_64th_extra_sample_are_band_separate() 
     use terrio::ops::overview::{OverviewOptions, add_overviews};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("alpha66.tif");
+    let copy = dir.path().join("alpha66_deflate.tif");
     let (cols, rows, bands) = (20usize, 18usize, 66usize);
     let cfg = RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
     let data = (0..cols * rows * bands).map(|i| (i * 7 % 251) as u8).collect();
     let r = terrio::Raster::from_data_native(cfg, RasterData::U8(data)).unwrap();
     let options = RasterWriteOptions { creation_options: vec![("ALPHA".into(), "YES".into())], ..Default::default() };
-    terrio::write_raster_dataset(&RasterDataset::new(r, false), path.to_str().unwrap(), &options).unwrap();
+    let ds = RasterDataset::new(r, false);
+    terrio::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
+    terrio::write_raster_dataset(&ds, copy.to_str().unwrap(), &options).unwrap();
     let opts = OverviewOptions { external: true, levels: vec![2], compression: Some("JXL".into()), ..Default::default() };
     add_overviews(path.to_str().unwrap(), &opts).unwrap();
+    // The same level, losslessly, from a copy in Deflate: lossless JPEG XL holds the same samples.
+    let deflate = OverviewOptions { compression: Some("DEFLATE".into()), ..opts };
+    add_overviews(copy.to_str().unwrap(), &deflate).unwrap();
     let ovr = terrio::open_raster_lazy(&format!("{}.ovr", path.display())).unwrap();
     assert_eq!(ovr.metadata_item("INTERLEAVE", "IMAGE_STRUCTURE").as_deref(), Some("BAND"));
-    let mut src = terrio::open_raster_lazy(path.to_str().unwrap()).unwrap();
-    let level = src.read_window(Window::full(10, 9), &WindowOptions { bands: vec![1, 66], overview: Some(0) }).unwrap();
-    assert_eq!(level.raster.data.to_f64_vec().len(), 10 * 9 * 2);
+    let level = |p: &std::path::Path| {
+        let mut src = terrio::open_raster_lazy(p.to_str().unwrap()).unwrap();
+        src.read_window(Window::full(10, 9), &WindowOptions { bands: Vec::new(), overview: Some(0) }).unwrap().raster.data.to_f64_vec()
+    };
+    let (jxl, expected) = (level(&path), level(&copy));
+    assert_eq!(jxl.len(), 10 * 9 * bands);
+    assert_eq!(jxl, expected);
 }
