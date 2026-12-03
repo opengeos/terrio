@@ -260,7 +260,8 @@ GDAL's. Lossy JPEG XL can differ from libjxl's by 1 in a few pixels. LERC (`--co
 Pixel-interleaved JPEG holds 1 to 4 Byte bands (libjpeg's limit): 2 or 4 bands are written with
 the same tables (the luminance ones for each component), colour interpretation
 (`PHOTOMETRIC=MINISBLACK` or `RGB`) and extra samples as GDAL writes them, each component a
-separate scan (libjpeg writes one interleaved scan). Pixel-interleaved JPEG XL holds gray or RGB
+separate scan (libjpeg writes one interleaved scan). An alpha band (`ALPHA=YES`) is one of those lossy components, as GDAL
+writes it; a mask keeps transparency exact. Pixel-interleaved JPEG XL holds gray or RGB
 colour channels and up to 4096 other samples as extra channels (alpha, or optional), as libtiff's
 codec writes them: 4 bands are RGBA under `PHOTOMETRIC=RGB` and gray with 3 extra channels under
 `MINISBLACK`, and alpha is written among the first 64 extra samples only (a later one is refused), always as

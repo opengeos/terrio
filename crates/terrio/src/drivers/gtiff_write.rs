@@ -444,11 +444,11 @@ fn jpeg_encode_components(data: &[u8], c: &ChunkInfo, quality: u8) -> Result<Vec
                     // One component, DC and AC tables 0, the whole spectrum.
                     out.extend_from_slice(&[0xff, 0xda, 0, 8, 1, band as u8, 0, 0, 63, 0]);
                     // The entropy-coded data, up to the end of image.
-                    let data = gray
+                    let entropy = gray
                         .strip_suffix(&[0xff, 0xd9])
                         .and_then(|stream| stream.get(pos + 2 + len..))
                         .ok_or_else(|| Error::InvalidData("JPEG: a gray stream without its scan data or end of image".into()))?;
-                    out.extend_from_slice(data);
+                    out.extend_from_slice(entropy);
                     break;
                 }
                 _ => {}
