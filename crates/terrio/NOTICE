@@ -908,7 +908,12 @@ libjpeg-turbo (https://github.com/libjpeg-turbo/libjpeg-turbo)
 -------------------------------------------------------------------------------
 
 Terrio files derived from libjpeg-turbo source files (each file's header names them):
-  crates/terrio/src/jpeg.rs
+  crates/terrio/src/jpeg/color.rs
+  crates/terrio/src/jpeg/entropy.rs
+  crates/terrio/src/jpeg/idct.rs
+  crates/terrio/src/jpeg/markers.rs
+  crates/terrio/src/jpeg/smooth.rs
+  crates/terrio/src/jpeg/stream.rs
 
 The copyright notices of those source files:
   Copyright (C) 1991-1998, Thomas G. Lane.
