@@ -7071,7 +7071,9 @@ def report(rows: list[dict]) -> str:
         lines.append("WARNING: these results mix HTTP links of different --bandwidth-mbps, and the HTTP geometric means mix them: compare HTTP ratios within one link only")
     if len({h.get("memory_max_mb") for h in heads}) > 1:
         lines.append("WARNING: these results mix workers capped at different --memory-max (or none): compare within one cap only")
-    if len({json.dumps(h.get("remote_cache_bytes"), sort_keys=True) for i, h in enumerate(heads, 1) if i in remote_runs}) > 1:
+    # Every remote read uses the budget, public S3's too (which the server counts no requests of)
+    cached_runs = {run_of[id(r)] for r in rows if r.get("source") in ("http", "s3", "s3-public")}
+    if len({json.dumps(h.get("remote_cache_bytes"), sort_keys=True) for i, h in enumerate(heads, 1) if i in cached_runs}) > 1:
         lines.append("WARNING: these results mix remote cache budgets: compare HTTP bytes and requests within one budget only")
     pools = {h.get("threads") for h in heads}
     if len(pools) > 1:

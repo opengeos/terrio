@@ -179,6 +179,9 @@ def test_report_warns_when_files_mix_remote_cache_budgets():
     assert "mix remote cache budgets" not in report([small, http, dict(small), dict(http)])
     # A file without remote rows has no budget in use.
     assert "mix remote cache budgets" not in report([small, http, large, local])
+    # Public S3 rows use the budget too.
+    public = summarize({**_row(terrio=[web], gdal=[web]), "source": "s3-public"})
+    assert "mix remote cache budgets" in report([dict(small), public, dict(large), dict(public)])
 
 
 def test_report_prints_the_http_link_and_warns_when_files_mix_links():
