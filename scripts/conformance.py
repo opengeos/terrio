@@ -880,8 +880,8 @@ def suite_raster_manage(ctx):
             ], env={"TERRIO_PYTHON": sys.executable})
             suite.cases.append(Case("raster management", "Interleaved JPEG and JPEG XL overviews of JPEG 2000",
                                     TOLERANCE if code == 0 else DIFFERS,
-                                    "2-, 4- and 5-band JP2 .ovr against gdaladdo -ro: pixel-interleaved, same compression, "
-                                    "photometric and extra samples; JPEG XL levels identical; JPEG mean absolute error against "
+                                    "2-, 4- and 5-band JP2 .ovr against gdaladdo -ro: pixel-interleaved, the codec asked for (JPEG XL as 50002, GDAL 52546), "
+                                    "same photometric and extra samples; JPEG XL levels identical; JPEG mean absolute error against "
                                     "the exact levels at most 0.25 above GDAL's (5-band JPEG: GDAL fails, Terrio band-separate)"
                                     if code == 0 else tail(out + err)))
     else:

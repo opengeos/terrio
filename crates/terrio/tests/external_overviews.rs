@@ -2579,11 +2579,18 @@ for n in (2, 4, 5):
             }
             assert!(gdal.status.success(), "{label}: {}", String::from_utf8_lossy(&gdal.stderr));
             assert_eq!(interleave.as_deref(), Some("PIXEL"), "{label}");
-            let tr_tags = tags(&tr_ovr);
-            assert_eq!(tr_tags, tags(&gd_ovr), "{label}: layout tags");
-            // Each image holds the codec asked for (JPEG 7, JPEG XL 50002), the same as GDAL's.
-            let code = if compression == "JPEG" { 7 } else { 50002 };
-            assert!(tr_tags.chunks(5).all(|image| image[0] == [code]), "{label}: compression {tr_tags:?}");
+            // Each image of both holds the codec asked for: JPEG is 7, and JPEG XL either of its
+            // registered codes (GDAL 3.13.3 writes 52546, Terrio 50002, which GDAL reads too).
+            let (tr_tags, gd_tags) = (tags(&tr_ovr), tags(&gd_ovr));
+            let codes: &[u64] = if compression == "JPEG" { &[7] } else { &[50002, 52546] };
+            for (side, found) in [("Terrio", &tr_tags), ("GDAL", &gd_tags)] {
+                assert!(
+                    found.chunks(5).all(|image| image[0].len() == 1 && codes.contains(&image[0][0])),
+                    "{label}: {side} compression {found:?}"
+                );
+            }
+            let layout = |found: &[Vec<u64>]| found.chunks(5).map(|image| image[1..].to_vec()).collect::<Vec<_>>();
+            assert_eq!(layout(&tr_tags), layout(&gd_tags), "{label}: layout tags");
             // Terrio's levels, as Terrio and as GDAL read them, against GDAL's.
             let (gd_levels, tr_gdal_levels) = (gdal_levels(&gd_ovr), gdal_levels(&tr_ovr));
             assert_eq!(gd_levels.len(), 2, "{label}");
