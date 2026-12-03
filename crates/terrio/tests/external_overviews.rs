@@ -2638,7 +2638,8 @@ fn gdal_parity_for_external_overviews_across_formats() {
 import os, numpy as np
 from osgeo import gdal
 gdal.UseExceptions()
-td = {td:?}
+import sys
+td = sys.argv[1]
 w, h = {w}, {h}
 
 # 1. VRT: 2-band Float32 with nodata -9999 and -0.1 mixed
@@ -2733,11 +2734,10 @@ for tag in ["gd", "tr"]:
     d.GetRasterBand(1).SetNoDataValue(-0.1)
     d.GetRasterBand(1).WriteArray(arr)
     d = None
-"#,
-        td = dir.path().to_str().unwrap()
+"#
     );
     let python = gdal_python();
-    run_program(&python, &["-c", &py_script]);
+    run_program(&python, &["-c", &py_script, dir.path().to_str().unwrap()]);
 
     let formats = [
         ("vrt", "mosaic", "vrt", 2, DataType::F32, false, false),
@@ -2873,7 +2873,8 @@ fn gdal_parity_for_interleaved_jpeg_and_jpeg_xl_overviews_of_jpeg_2000() {
 import os, numpy as np
 from osgeo import gdal
 gdal.UseExceptions()
-td, w, h = {td:?}, {w}, {h}
+import sys
+td, w, h = sys.argv[1], {w}, {h}
 rng = np.random.default_rng(7)
 y, x = np.mgrid[0:h, 0:w]
 for n in (2, 4, 5):
@@ -2883,10 +2884,9 @@ for n in (2, 4, 5):
         mem.GetRasterBand(b + 1).WriteArray(a.astype(np.uint8))
     for tag in ("gd", "tr", "ref"):
         gdal.GetDriverByName("JP2OpenJPEG").CreateCopy(os.path.join(td, f"b{{n}}_{{tag}}.jp2"), mem, options=["QUALITY=100", "REVERSIBLE=YES"])
-"#,
-        td = dir.path().to_str().unwrap()
+"#
     );
-    let out = run_python(&["-c", &script]);
+    let out = run_python(&["-c", &script, dir.path().to_str().unwrap()]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     // Each `.ovr` level as GDAL reads it, band after band.
     let gdal_levels = |ovr: &str| -> Vec<Vec<u8>> {

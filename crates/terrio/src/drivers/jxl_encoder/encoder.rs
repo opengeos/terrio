@@ -616,21 +616,21 @@ fn collect_samples<B>(
     row_count: usize,
     raw_counts: &mut [[u64; K_NUM_RAW_SYMBOLS]; 4],
     lz77_counts: &mut [[u64; K_NUM_LZ77]; 4],
-    channels: &Channels,
+    layout: &Channels,
 ) where
     B: JxlBitEncoder,
 {
     // Channels past the fourth share its context (the tree's `channel > 2` leaf): terrio counts
     // their samples in its histogram, after the fourth's.
     let mut collected: Vec<([u64; K_NUM_RAW_SYMBOLS], [u64; K_NUM_LZ77])> =
-        vec![([0; K_NUM_RAW_SYMBOLS], [0; K_NUM_LZ77]); channels.count().saturating_sub(4)];
-    let (first, rest) = (raw_counts.iter_mut().zip(lz77_counts.iter_mut()).take(channels.count()), collected.iter_mut());
+        vec![([0; K_NUM_RAW_SYMBOLS], [0; K_NUM_LZ77]); layout.count().saturating_sub(4)];
+    let (first, rest) = (raw_counts.iter_mut().zip(lz77_counts.iter_mut()).take(layout.count()), collected.iter_mut());
     let channel_row_processors: Vec<Option<ChannelRowProcessor<ChunkSampleCollector<B>, B>>> = first
         .chain(rest.map(|(raw, lz77)| (raw, lz77)))
         .map(|(raw_c, lz7_c)| Some(ChannelRowProcessor::new(ChunkSampleCollector::<B>::new(raw_c, lz7_c))))
         .collect();
 
-    process_image_area(pixels, x0, y0, xs, 1, 1 + row_count, row_stride, channels, channel_row_processors);
+    process_image_area(pixels, x0, y0, xs, 1, 1 + row_count, row_stride, layout, channel_row_processors);
     for (raw, lz77) in &collected {
         raw_counts[3].iter_mut().zip(raw).for_each(|(a, b)| *a += b);
         lz77_counts[3].iter_mut().zip(lz77).for_each(|(a, b)| *a += b);
@@ -973,8 +973,8 @@ impl<'a> JxlSimpleEncoder<'a> {
         let colorspace = self.options.colorspace();
         let effort = usize::from(self.options.effort()).clamp(0, 127);
         let layout = &self.channels;
-        let num_components = layout.count();
-        let stride = depth.size_of() * width * num_components;
+        let channel_count = layout.count();
+        let stride = depth.size_of() * width * channel_count;
 
         if !SUPPORTED_COLORSPACES.contains(&colorspace) {
             return Err(JxlEncodeErrors::UnsupportedColorspace(colorspace));
@@ -1004,7 +1004,7 @@ impl<'a> JxlSimpleEncoder<'a> {
             trace!("Configured threads: {:?}", self.options.num_threads());
         }
 
-        let expected = calculate_expected_input(&self.options, num_components);
+        let expected = calculate_expected_input(&self.options, channel_count);
         let found = self.data.len();
 
         if expected != found {
@@ -1063,7 +1063,7 @@ impl<'a> JxlSimpleEncoder<'a> {
 
         let num_groups = if one_group { 1 } else { 2 + num_dc_groups_x * num_dc_groups_y + num_groups_x * num_groups_y };
 
-        let bit_writers = vec![BitWriter::new(); num_components];
+        let bit_writers = vec![BitWriter::new(); channel_count];
 
         {
             let mut group_data = vec![];

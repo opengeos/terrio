@@ -396,6 +396,14 @@ fn jpeg_encode(data: &[u8], c: &ChunkInfo, quality: u8, ycbcr: bool) -> Result<V
 /// encodes `JCS_UNKNOWN` for libtiff (GDAL 3.13.3: `PHOTOMETRIC=MINISBLACK` or `RGB` and extra
 /// samples). Each component is its own scan (libjpeg writes one scan of them all): the scan of a
 /// component is the entropy-coded data of a gray JPEG of its samples, the same tables in force.
+///
+/// The stream is spliced from jpeg-encoder's gray streams, which relies on, and checks, what
+/// jpeg-encoder writes for a gray image: DQT and DHT segments before one SOF0 and one SOS naming
+/// one component with DC and AC table 0, then the entropy-coded data up to EOI; and the same
+/// tables for every band (the quantization table is set to [`libjpeg_luma_table`] and the
+/// Huffman tables are its fixed standard ones). Band 0's tables are written once and the SOF is
+/// rewritten for all components; a stream that breaks one of these is refused with
+/// `InvalidData`, never spliced.
 fn jpeg_encode_components(data: &[u8], c: &ChunkInfo, quality: u8) -> Result<Vec<u8>> {
     let n = c.spp;
     if data.len() != c.w * c.h * n {
