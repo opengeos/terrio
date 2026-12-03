@@ -907,6 +907,10 @@ impl crate::cog::WindowSource for HfaWindow {
         }
     }
 
+    fn has_sidecar_ovr(&self) -> bool {
+        matches!(self.inner.overviews, Overviews::Ovr(_))
+    }
+
     fn block_size(&self) -> Option<(usize, usize)> {
         Some(self.inner.block_size)
     }

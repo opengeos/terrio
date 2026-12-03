@@ -1602,7 +1602,11 @@ bands, without an alpha band) recompute the `.ovr`'s other levels with the new m
 as GDAL does. `--external` manages the supplied filename's `.ovr` sidecar,
 including when that filename is a symlink, and reads that `.ovr` under
 `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` too, where other opens do not (the `.msk`, `.aux.xml`
-and `.ovr.msk` beside the GeoTIFF still follow the option). Explicit compression applies to
+and `.ovr.msk` beside the raster still follow the option). `--external --refresh` over an extent
+(`--bbox` or `--like`) keeps the `.ovr`'s pixels outside it for any local format external
+overviews are built for (VRT, PNG, JPEG, JPEG 2000, Imagine, ENVI, ...), reading that `.ovr` in
+place of a VRT's or JPEG 2000 file's own levels; it is refused for a raster with overviews of
+its own (a GeoTIFF's internal ones, an Imagine file's). Explicit compression applies to
 requested rebuilt levels. Updates retain destination pixels outside valid source
 coverage and refresh affected overviews unless `--no-update-overviews` is set.
 Georeferencing moves change the affine transform and CRS without resampling;

@@ -889,7 +889,15 @@ impl LazyRaster {
     /// `TiffReadLimits`) propagate as [`Error::ResourceLimit`], matching GeoTIFF `.tif.ovr` and
     /// `.msk` sidecars.
     pub(crate) fn find_sidecar_ovr(&mut self, path: &str) -> Result<()> {
-        if matches!(self.inner, Inner::Tiff(_)) || crate::config::sidecars_disabled() {
+        if crate::config::sidecars_disabled() {
+            return Ok(());
+        }
+        self.attach_sidecar_ovr(path)
+    }
+
+    /// [`LazyRaster::find_sidecar_ovr`] whether sidecar probing is enabled or not.
+    fn attach_sidecar_ovr(&mut self, path: &str) -> Result<()> {
+        if matches!(self.inner, Inner::Tiff(_)) {
             return Ok(());
         }
         let Location::Local(p) = Location::parse(path) else { return Ok(()) };
@@ -974,15 +982,22 @@ impl LazyRaster {
         Ok(())
     }
 
-    /// Attaches the `.ovr` beside a local GeoTIFF that has no overviews of its own, even under
+    /// Attaches the `.ovr` beside a local raster, even under
     /// `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR`, which keeps an ordinary open from reading it:
     /// for an external refresh over an extent, which keeps that `.ovr`'s pixels outside it
-    /// (`ops::overview`).
+    /// (`ops::overview`). A GeoTIFF's when it has no overviews of its own; another format's as
+    /// [`LazyRaster::find_sidecar_ovr`] attaches it (in place of a VRT's or JPEG 2000 file's own
+    /// levels), unless already attached.
     pub(crate) fn attach_managed_ovr(&mut self, path: &str) -> Result<()> {
-        if let (Inner::Tiff(t), Location::Local(p)) = (&mut self.inner, Location::parse(path)) {
-            let mut ovr = p.into_os_string();
-            ovr.push(".ovr");
-            t.attach_ovr(std::path::Path::new(&ovr), true)?;
+        match (&mut self.inner, Location::parse(path)) {
+            (Inner::Tiff(t), Location::Local(p)) => {
+                let mut ovr = p.into_os_string();
+                ovr.push(".ovr");
+                t.attach_ovr(std::path::Path::new(&ovr), true)?;
+            }
+            (Inner::Tiff(_), _) => (),
+            _ if self.sidecar_ovr.is_some() => (),
+            _ => self.attach_sidecar_ovr(path)?,
         }
         Ok(())
     }

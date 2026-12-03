@@ -216,6 +216,35 @@ def test_external_overviews_of_read_only_file(tmp_path):
         path.chmod(0o644)
 
 
+def test_partial_external_refresh_of_a_vrt_keeps_the_ovr_outside_the_extent(tmp_path):
+    """A VRT's `.ovr` is refreshed over an extent (#1502), keeping its pixels outside."""
+    source = tmp_path / "source.tif"
+    _float_raster(source)
+    vrt = tmp_path / "mosaic.vrt"
+    bands = (
+        '<VRTRasterBand dataType="Float32" band="1"><SimpleSource>'
+        '<SourceFilename relativeToVRT="1">source.tif</SourceFilename><SourceBand>1</SourceBand>'
+        "</SimpleSource></VRTRasterBand>"
+    )
+    vrt.write_text(
+        '<VRTDataset rasterXSize="256" rasterYSize="192">'
+        f"<GeoTransform>0, 1, 0, 192, 0, -1</GeoTransform>{bands}</VRTDataset>"
+    )
+    sizes = [(128, 96), (64, 48)]
+    assert terrio.add_overviews(str(vrt), [2, 4], resampling="average", external=True) == sizes
+    before = terrio.open_raster(str(vrt), lazy=True).read(1, overview=0)
+    # The source changes; columns 64 to 128 and rows 32 to 96 are refreshed.
+    terrio.Raster.from_array(
+        np.zeros((192, 256), dtype="float32"), (0, 1, 0, 192, 0, -1), crs="EPSG:3857"
+    ).write(str(source))
+    assert terrio.refresh_overviews(str(vrt), bbox=[(64, 96, 128, 160)], external=True) == sizes
+    after = terrio.open_raster(str(vrt), lazy=True).read(1, overview=0)
+    np.testing.assert_array_equal(after[16:48, 32:64], 0)
+    outside = np.ones(after.shape, dtype=bool)
+    outside[16:48, 32:64] = False
+    np.testing.assert_array_equal(after[outside], before[outside])
+
+
 @pytest.mark.parametrize("result", [False, 0, "", [], {}])
 def test_overview_falsy_callback_cancels(tmp_path, result):
     path = tmp_path / "cancel.tif"

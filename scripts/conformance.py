@@ -862,10 +862,22 @@ def suite_raster_manage(ctx):
         suite.cases.append(Case("raster management", "Non-GeoTIFF external overviews across formats", TOLERANCE if code == 0 else DIFFERS,
                                 "Exact dimensions, band counts, masks and integer samples across VRT, PNG, JPEG, JP2, Imagine and ENVI; Float32 absolute tolerance 1e-4"
                                 if code == 0 else tail(out or err)))
+        code, out, err = run([
+            "cargo", "test", "--release", "-p", "terrio", "--test", "external_overviews",
+            "gdal_parity_for_partial_external_refreshes_of_vrt_and_png", "--", "--ignored", "--exact",
+        ])
+        suite.cases.append(Case("raster management", "Partial external refreshes of VRT and PNG", IDENTICAL if code == 0 else DIFFERS,
+                                "VRT and PNG .ovr refreshed over an extent after the source changed, against gdaladdo "
+                                "--partial-refresh-from-projwin (GDAL refuses it under -ro; the PNG's reference is a VRT over it): "
+                                "average levels identical; nearest first level identical (GDAL's later nearest levels differ "
+                                "from its own whole refresh over the extent)"
+                                if code == 0 else tail(out or err)))
     else:
         suite.cases.append(Case("raster management", "EHdr external overview round trips", NOT_COMPARED,
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
         suite.cases.append(Case("raster management", "Non-GeoTIFF external overviews across formats", NOT_COMPARED,
+                                "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
+        suite.cases.append(Case("raster management", "Partial external refreshes of VRT and PNG", NOT_COMPARED,
                                 "Needs cargo, gdaladdo, gdalinfo and gdal_translate"))
     return suite
 

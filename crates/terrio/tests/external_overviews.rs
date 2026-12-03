@@ -1649,16 +1649,17 @@ fn external_overviews_build_for_non_geotiff_formats_without_touching_readonly_so
         assert_eq!(base.overviews(), expected_sizes, "{label}: LazyRaster::open did not attach built .ovr");
         drop(base);
 
-        // Partial external refresh (bbox) on non-GeoTIFF sources returns Unsupported and leaves `.ovr` untouched.
-        let ovr_before = std::fs::read(&ovr_path).unwrap();
-        let partial_err =
-            refresh_overviews(name, &RefreshOptions { external: true, bbox: vec![[0.0, 0.0, 10.0, 10.0]], ..Default::default() })
-                .unwrap_err();
-        assert!(
-            matches!(partial_err, terrio::Error::Unsupported(_)),
-            "{label}: expected Unsupported for partial bbox refresh, got {partial_err:?}"
-        );
-        assert_eq!(std::fs::read(&ovr_path).unwrap(), ovr_before, "{label}: .ovr modified on unsupported partial refresh");
+        // A partial external refresh (bbox) of the unchanged source leaves the `.ovr`'s pixels as they were.
+        let levels_before = ovr_levels(&ovr_path);
+        let base = terrio::LazyRaster::open(name).unwrap();
+        let gt = base.geo_transform();
+        let (x0, y0) = (gt[0] + 4.0 * gt[1], gt[3] + 4.0 * gt[5]);
+        let (x1, y1) = (gt[0] + 12.0 * gt[1], gt[3] + 12.0 * gt[5]);
+        drop(base);
+        let bbox = vec![[x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]];
+        let partial = refresh_overviews(name, &RefreshOptions { external: true, bbox, ..Default::default() }).unwrap();
+        assert_eq!(partial, expected_sizes, "{label}: partial refresh");
+        assert_eq!(ovr_levels(&ovr_path), levels_before, "{label}: .ovr changed by a partial refresh of an unchanged source");
 
         // Whole external refresh succeeds while source remains read-only.
         let refreshed = refresh_overviews(name, &RefreshOptions { external: true, ..Default::default() }).unwrap();
@@ -1673,6 +1674,191 @@ fn external_overviews_build_for_non_geotiff_formats_without_touching_readonly_so
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+}
+
+/// The levels of an `.ovr`, each band after band.
+fn ovr_levels(path: &str) -> Vec<Vec<f64>> {
+    let mut ovr = terrio::LazyRaster::open(path).unwrap();
+    let sizes: Vec<(usize, usize)> = std::iter::once((ovr.width(), ovr.height())).chain(ovr.overviews()).collect();
+    sizes
+        .iter()
+        .enumerate()
+        .map(|(i, &(w, h))| {
+            let options = WindowOptions { bands: Vec::new(), overview: i.checked_sub(1) };
+            ovr.read_window(Window::full(w, h), &options).unwrap().raster.data.to_f64_vec()
+        })
+        .collect()
+}
+
+/// A refresh over an extent of the external overviews of a VRT or a PNG (#1502) recomputes the
+/// pixels of each `.ovr` level over the extent from the changed source, as a whole refresh does,
+/// and keeps the `.ovr`'s other pixels: those of the `.ovr` attached to the source, in place of
+/// none, even under `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` (for the VRT, whose
+/// georeferencing is its own; the PNG's is in a world file, which the option keeps from being read).
+#[test]
+fn partial_external_refreshes_of_vrt_and_png_keep_the_ovr_outside_the_extent() {
+    use terrio::ops::Resampling;
+    use terrio::ops::overview::{OverviewOptions, RefreshOptions, add_overviews, refresh_overviews};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (256usize, 192usize);
+    let dataset = |seed: usize| {
+        let pixels: Vec<u8> = (0..3 * w * h).map(|i| ((i * (37 + seed) + 11 * seed) % 251) as u8).collect();
+        let cfg = RasterConfig { cols: w, rows: h, bands: 3, data_type: DataType::U8, ..Default::default() };
+        RasterDataset::new(terrio::Raster::from_data_native(cfg, RasterData::U8(pixels)).unwrap(), false)
+    };
+    // The source, `seed`'s pixels, written over the source of `name` (keeping its `.ovr`).
+    let write_source = |name: &str, seed: usize| -> String {
+        let path = dir.path().join(name);
+        let ovr = dir.path().join(format!("{name}.ovr"));
+        let kept = std::fs::read(&ovr).ok();
+        if name.ends_with(".vrt") {
+            let tif = dir.path().join("vrt_source.tif");
+            terrio::write_raster_dataset(&dataset(seed), tif.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+            write_simple_vrt(&path, "vrt_source.tif", w, h, 3, "Byte");
+        } else {
+            terrio::write_raster_dataset(&dataset(seed), path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+        }
+        if let Some(kept) = kept {
+            std::fs::write(&ovr, kept).unwrap();
+        }
+        path.to_str().unwrap().to_string()
+    };
+    for (name, empty_dir) in [("mosaic.vrt", false), ("mosaic.vrt", true), ("image.png", false)] {
+        let _ = std::fs::remove_file(dir.path().join(format!("{name}.ovr")));
+        let path = write_source(name, 1);
+        let build = OverviewOptions { external: true, levels: vec![2, 4], resampling: Resampling::Average, ..Default::default() };
+        assert_eq!(add_overviews(&path, &build).unwrap(), vec![(128, 96), (64, 48)]);
+        let ovr = format!("{path}.ovr");
+        let (old, old_bytes) = (ovr_levels(&ovr), std::fs::read(&ovr).unwrap());
+        // The source changes: a whole refresh recomputes every pixel.
+        write_source(name, 2);
+        refresh_overviews(&path, &RefreshOptions { external: true, ..Default::default() }).unwrap();
+        let new = ovr_levels(&ovr);
+        std::fs::write(&ovr, &old_bytes).unwrap();
+        // Columns 64 to 128 and rows 32 to 96 of the full resolution.
+        let gt = terrio::LazyRaster::open(&path).unwrap().geo_transform();
+        let corner = |c: f64, r: f64| (gt[0] + c * gt[1], gt[3] + r * gt[5]);
+        let ((x0, y0), (x1, y1)) = (corner(64.0, 32.0), corner(128.0, 96.0));
+        let bbox = vec![[x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]];
+        if empty_dir {
+            terrio::config::push_scope(HashMap::from([("TERRIO_DISABLE_READDIR_ON_OPEN".to_string(), Some("EMPTY_DIR".to_string()))]));
+        }
+        let refreshed = refresh_overviews(&path, &RefreshOptions { external: true, bbox, ..Default::default() });
+        if empty_dir {
+            terrio::config::pop_scope();
+        }
+        assert_eq!(refreshed.unwrap(), vec![(128, 96), (64, 48)], "{name}");
+        let partial = ovr_levels(&ovr);
+        for (level, &(lw, lh, f)) in [(128usize, 96usize, 2usize), (64, 48, 4)].iter().enumerate() {
+            let (cols, rows) = (64 / f..128 / f, 32 / f..96 / f);
+            for b in 0..3 {
+                for y in 0..lh {
+                    for x in 0..lw {
+                        let i = (b * lh + y) * lw + x;
+                        let inside = cols.contains(&x) && rows.contains(&y);
+                        let expected = if inside { new[level][i] } else { old[level][i] };
+                        assert_eq!(partial[level][i], expected, "{name} {empty_dir} level {level} band {b} ({x}, {y}) inside={inside}");
+                    }
+                }
+            }
+            assert_ne!(new[level], old[level], "{name}: the source did not change");
+        }
+    }
+}
+
+/// A refresh over an extent of the `.ovr` of a VRT and of a PNG against GDAL 3.13.3's (#1502):
+/// each source's `.ovr` is built by `gdaladdo -ro`, the source changes, and the `.ovr` is
+/// refreshed over the same extent, by `gdaladdo --partial-refresh-from-projwin` and by Terrio.
+/// GDAL 3.13.3 refuses that refresh under `-ro` (it writes to the `.ovr` opened read-only) and
+/// opens a PNG read-only only, so GDAL refreshes the VRT opened for update, and the PNG's
+/// reference is GDAL's refresh of the `.ovr` of a VRT over that PNG (the same pixels). Average
+/// levels are identical, every band. Of nearest levels, the first is identical; GDAL's later ones
+/// differ over the extent from GDAL's own whole refresh, as for a GeoTIFF source, while Terrio's
+/// equal its whole refresh there.
+#[test]
+#[ignore = "requires gdaladdo, gdalbuildvrt and GDAL Python bindings"]
+fn gdal_parity_for_partial_external_refreshes_of_vrt_and_png() {
+    use std::process::Command;
+    use terrio::ops::Resampling;
+    use terrio::ops::overview::{RefreshOptions, refresh_overviews};
+
+    let gdal_bin = std::env::var("TERRIO_GDAL_BIN").unwrap_or_default();
+    let tool = |name: &str| {
+        if gdal_bin.is_empty() { name.to_string() } else { std::path::Path::new(&gdal_bin).join(name).to_string_lossy().into_owned() }
+    };
+    let run = |exe: &str, args: &[&str]| {
+        let out = Command::new(tool(exe)).args(args).output().unwrap_or_else(|e| panic!("{exe}: {e}"));
+        assert!(out.status.success(), "{exe} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let python = std::env::var("TERRIO_PYTHON").unwrap_or_else(|_| "python3".into());
+    let dir = tempfile::tempdir().unwrap();
+    let td = dir.path().to_str().unwrap();
+    // `seed`'s 3-band pixels (257 x 193, 2 m pixels from (1000, 5000)) as `name` (PNG with a
+    // world file, or GeoTIFF).
+    let make = |seed: u32, name: &str| {
+        let script = format!(
+            r#"
+import os, numpy as np
+from osgeo import gdal
+gdal.UseExceptions()
+w, h = 257, 193
+mem = gdal.GetDriverByName("MEM").Create("", w, h, 3, gdal.GDT_Byte)
+mem.SetGeoTransform([1000.0, 2.0, 0.0, 5000.0, 0.0, -2.0])
+rng = np.random.default_rng({seed})
+y, x = np.mgrid[0:h, 0:w]
+for b in range(3):
+    mem.GetRasterBand(b + 1).WriteArray(((x * (b + 1) + y * {seed} + rng.integers(0, 64, (h, w))) % 256).astype(np.uint8))
+path = os.path.join({td:?}, {name:?})
+if path.endswith(".png"):
+    gdal.GetDriverByName("PNG").CreateCopy(path, mem, options=["WORLDFILE=YES"])
+else:
+    gdal.GetDriverByName("GTiff").CreateCopy(path, mem)
+"#
+        );
+        run(&python, &["-c", &script]);
+    };
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    // Columns 50 to 100 and rows 50 to 100 of the full resolution, and a whole level's corner.
+    let (ulx, uly, lrx, lry) = (1100.0, 4900.0, 1200.0, 4800.0);
+    let projwin = [ulx, uly, lrx, lry].map(|v: f64| v.to_string());
+    let projwin: Vec<&str> = projwin.iter().map(String::as_str).collect();
+    for method in ["average", "nearest"] {
+        // VRT over a GeoTIFF: both refreshed by their tools.
+        for tag in ["gd", "tr"] {
+            make(1, &format!("src_{tag}.tif"));
+            run("gdalbuildvrt", &["-q", "-overwrite", &path(&format!("m_{tag}.vrt")), &path(&format!("src_{tag}.tif"))]);
+            run("gdaladdo", &["-q", "-ro", "-r", method, &path(&format!("m_{tag}.vrt")), "2", "4"]);
+            make(2, &format!("src_{tag}.tif"));
+        }
+        // PNG: Terrio refreshes the PNG's `.ovr`, GDAL a VRT's over the same changed PNG.
+        make(1, "p.png");
+        run("gdalbuildvrt", &["-q", "-overwrite", &path("p.vrt"), &path("p.png")]);
+        run("gdaladdo", &["-q", "-ro", "-r", method, &path("p.png"), "2", "4"]);
+        std::fs::copy(path("p.png.ovr"), path("p.vrt.ovr")).unwrap();
+        let kept = std::fs::read(path("p.png.ovr")).unwrap();
+        make(2, "p.png");
+        std::fs::write(path("p.png.ovr"), kept).unwrap();
+
+        let mut args = vec!["-q", "-r", method, "--partial-refresh-from-projwin"];
+        args.extend(&projwin);
+        for vrt in [path("m_gd.vrt"), path("p.vrt")] {
+            run("gdaladdo", &[&args[..], &[vrt.as_str()]].concat());
+        }
+        let resampling = if method == "average" { Resampling::Average } else { Resampling::Nearest };
+        let options =
+            RefreshOptions { external: true, bbox: vec![[ulx, lry, lrx, uly]], resampling: Some(resampling), ..Default::default() };
+        for source in [path("m_tr.vrt"), path("p.png")] {
+            assert_eq!(refresh_overviews(&source, &options).unwrap(), vec![(129, 97), (65, 49)], "{source} {method}");
+        }
+        for (gdal, terrio_ovr) in [("m_gd.vrt.ovr", "m_tr.vrt.ovr"), ("p.vrt.ovr", "p.png.ovr")] {
+            let (g, t) = (ovr_levels(&path(gdal)), ovr_levels(&path(terrio_ovr)));
+            assert_eq!(g.len(), 2, "{gdal}");
+            let compared = if method == "average" { 2 } else { 1 };
+            assert!(g[..compared] == t[..compared], "{terrio_ovr} {method}: refreshed levels differ from GDAL's");
+            eprintln!("PARITY OK: {terrio_ovr:14} {method:7} partial refresh identical ({compared} of 2 levels compared)");
         }
     }
 }
