@@ -333,7 +333,7 @@ def main():
             )
 
             # A GeoTIFF copy keeps them, as gdal_translate's does.
-            def copied_in_file(source=path, driver=driver):
+            def copies(source=path, driver=driver):
                 ours, theirs = root / f"in_file_{driver}_terrio.tif", root / f"in_file_{driver}_gdal.tif"
                 subprocess.run([args.terrio, "convert", str(source), str(ours)], capture_output=True, text=True, check=True)
                 gdal.SetConfigOption("GDAL_PAM_ENABLED", "NO")
@@ -341,14 +341,30 @@ def main():
                     gdal.Translate(str(theirs), str(source))
                 finally:
                     gdal.SetConfigOption("GDAL_PAM_ENABLED", None)
-                expected, actual = without_pam(summary_gdal, theirs), without_pam(summary_gdal, ours)
+                return without_pam(summary_gdal, theirs), without_pam(summary_gdal, ours)
+
+            def copied_in_file(driver=driver):
+                expected, actual = copies()
                 # gdal_translate's GeoTIFF copy of a JPEG 2000 file declares AREA_OR_POINT=Area
                 # (GDAL 3.12.1), which the JPEG 2000 file does not list among its items and
                 # terrio's copy does not declare: a known difference of the copy's raster type,
-                # with or without the box. It is reported, not left out.
+                # with or without the box. It is reported by a case of its own below, so that this
+                # one differs only for an unexpected reason.
+                if driver == "JP2OpenJPEG":
+                    for summary in (expected, actual):
+                        summary["metadata"].pop("AREA_OR_POINT", None)
                 return differences(expected, actual)
 
             records.append(record(f"In-file {driver} metadata copied to GTiff by terrio", copied_in_file))
+
+            if driver == "JP2OpenJPEG":
+                # The known difference itself, compared alone and reported as it is.
+                def copied_area_or_point():
+                    expected, actual = copies()
+                    gdal_value, ours = expected["metadata"].get("AREA_OR_POINT"), actual["metadata"].get("AREA_OR_POINT")
+                    return [] if gdal_value == ours else [dict(AREA_OR_POINT=dict(gdal=gdal_value, other=ours))]
+
+                records.append(record("JP2OpenJPEG copy to GTiff: AREA_OR_POINT (known difference)", copied_area_or_point))
 
         # The named domains of the JPEG 2000 box, through the Python bindings when installed.
         def jp2_domains():
