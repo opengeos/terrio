@@ -3024,3 +3024,26 @@ fn a_jpeg_ovr_replaces_its_dct_scaled_overviews() {
     assert_eq!(overview(&jpg, Window::new(0, 0, 2, 1)), [9.0, 9.0]);
     assert_eq!(file_names(jpg.to_str().unwrap()), ["a.jpg", "a.jpg.ovr"]);
 }
+
+/// A GeoTIFF whose alpha band lies beyond the 64th extra sample gets band-separate JPEG XL
+/// `.ovr` levels: the writer interleaves alpha among the first 64 extra samples only.
+#[cfg(feature = "jxl")]
+#[test]
+fn jpeg_xl_ovr_levels_of_alpha_beyond_the_64th_extra_sample_are_band_separate() {
+    use terrio::ops::overview::{OverviewOptions, add_overviews};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alpha66.tif");
+    let (cols, rows, bands) = (20usize, 18usize, 66usize);
+    let cfg = RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
+    let data = (0..cols * rows * bands).map(|i| (i * 7 % 251) as u8).collect();
+    let r = terrio::Raster::from_data_native(cfg, RasterData::U8(data)).unwrap();
+    let options = RasterWriteOptions { creation_options: vec![("ALPHA".into(), "YES".into())], ..Default::default() };
+    terrio::write_raster_dataset(&RasterDataset::new(r, false), path.to_str().unwrap(), &options).unwrap();
+    let opts = OverviewOptions { external: true, levels: vec![2], compression: Some("JXL".into()), ..Default::default() };
+    add_overviews(path.to_str().unwrap(), &opts).unwrap();
+    let ovr = terrio::open_raster_lazy(&format!("{}.ovr", path.display())).unwrap();
+    assert_eq!(ovr.metadata_item("INTERLEAVE", "IMAGE_STRUCTURE").as_deref(), Some("BAND"));
+    let mut src = terrio::open_raster_lazy(path.to_str().unwrap()).unwrap();
+    let level = src.read_window(Window::full(10, 9), &WindowOptions { bands: vec![1, 66], overview: Some(0) }).unwrap();
+    assert_eq!(level.raster.data.to_f64_vec().len(), 10 * 9 * 2);
+}

@@ -1956,9 +1956,10 @@ impl<'a> Level<'a> {
         empty: Option<f64>,
     ) -> Result<Image> {
         let is_alpha = |e: &u16| matches!(e, 1 | 2);
-        // The alpha extra samples are a 64-bit mask: JPEG XL is refused for an alpha sample
-        // beyond it rather than written with it as an optional channel.
-        if compression == Compression::Jxl && layout.extra.iter().skip(64).any(is_alpha) {
+        // The alpha extra samples are a 64-bit mask: pixel-interleaved JPEG XL is refused for an
+        // alpha sample beyond it rather than written with it as an optional channel. A
+        // band-separate image codes each band alone, with no extra channels.
+        if compression == Compression::Jxl && !layout.planar && layout.extra.iter().skip(64).any(is_alpha) {
             return Err(Error::Unsupported("JPEG XL is written with alpha among the first 64 extra samples only".into()));
         }
         let alpha = layout.extra.iter().take(64).enumerate().filter(|(_, e)| is_alpha(e)).fold(0, |bits, (i, _)| bits | 1 << i);
