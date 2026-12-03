@@ -6107,8 +6107,11 @@ def js_items(fmt: str, access: str, meta: dict) -> list[dict]:
     if fmt == "geoparquet":
         if boxes := GeoParquet.bboxes({"bbox": 1, "bbox16": 16, "threads4": 16}.get(access, 0)):
             return [{"bbox": list(b)} for b in boxes]
-        return ([{"columns": GeoParquet.COLUMNS}] if access == "columns"
-                else [{"where": [GeoParquet.WHERE_COLUMN, GeoParquet.WHERE_BELOW]}] if access == "where" else [{}])
+        if access == "columns":
+            return [{"columns": GeoParquet.COLUMNS}]
+        if access == "where":
+            return [{"where": [GeoParquet.WHERE_COLUMN, GeoParquet.WHERE_BELOW]}]
+        return [{}]
     if n := {"window": 1, "windows16": 16, "threads4": 16}.get(access):
         return [{"window": list(w)} for w in windows(meta["size"], n)]
     if access == "overview":  # the overview GDAL reads a decimation by 8 from, whole

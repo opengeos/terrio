@@ -824,7 +824,7 @@ only, and every GeoParquet fixture:
 | `zarr`, `terrio_js` (132) | exact in every case | x2.46, x0.44 | x2.60, x1.91 |
 | `zarr`, `zarrita` (132) | exact in every case | x2.07, x0.47 | x2.19, x2.06 |
 | `geoparquet`, `terrio_js` (100) | sum and count in every case but `where` (fails) | x4.56, x1.39 | x11.37, x3.62 |
-| `geoparquet`, `hyparquet` (56) | sum and count in `full`, `columns` and `where`; bbox reads fail | x10.68, x3.23 | x14.89, x4.88 |
+| `geoparquet`, `hyparquet` (56) | sum and count in `full` and `columns`, and in `where` on the WKB fixtures (on GeoArrow, GDAL's `where` returns no rows); bbox reads fail | x10.68, x3.23 | x14.89, x4.88 |
 
 On the GeoArrow fixtures, GDAL's `where` returns no rows where terrio and hyparquet return the
 same 4,000, so those cases count as mismatches. terrio-js reads 16 windows of the 12-band Zarr cubes

@@ -23,6 +23,7 @@
 import { closeSync, fstatSync, openSync, readFileSync, readSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const job = JSON.parse(process.argv[2]);
 const local = !/^https?:/.test(job.src);
@@ -34,7 +35,7 @@ const rchar = () => (local ? proc("io", "rchar") : 0); // over HTTP the matrix's
 async function fileFetch(url, init = {}) {
   let fd;
   try {
-    fd = openSync(decodeURIComponent(new URL(url).pathname));
+    fd = openSync(fileURLToPath(url));
   } catch {
     return new Response(null, { status: 404 });
   }
@@ -54,7 +55,7 @@ async function fileFetch(url, init = {}) {
   }
 }
 
-const url = (src) => (local ? `file://${src}` : src);
+const url = (src) => (local ? pathToFileURL(src).href : src);
 const loadTerrio = (name) => createRequire(import.meta.url)(join(job.pkg, name, "terrio.js"));
 const terrioOptions = local ? { fetch: fileFetch } : {};
 /** A typed array's numpy type name. */
