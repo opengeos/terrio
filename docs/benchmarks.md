@@ -527,23 +527,29 @@ for its raster cache, with `TERRIO_CACHEMAX` set to the same 512 MiB so that bot
 caches have one budget. The other GDAL settings apply to GDAL; Terrio uses its own I/O policies.
 HTTP request and round counts therefore compare these configured workflows.
 
-The HTTP source is plain HTTP, which both tools read over HTTP/1.1: terrio's client speaks HTTP/1.1
-only, and GDAL 3.13.3 with `GDAL_HTTP_VERSION` unset offers HTTP/2 only over TLS. HTTP/2 is not
-measured: over HTTPS a probe found GDAL's requests, bytes and connections the same under both
-versions and its times not reliably different. The probe, a one-off run not kept in the
-repository, read over HTTPS from a local server offering HTTP/2 and HTTP/1.1, with the 20 ms
-latency and two more round trips before the first response on a new connection (TCP and TLS
-setup). With `GDAL_HTTP_VERSION` unset, GDAL
-negotiated HTTP/2. With `GDAL_HTTP_VERSION=2TLS` and with `1.1`, it sent the same requests and bytes
-and opened the same connections on a COG's window, 16 windows, 4 and 8 threads, whole and overview
-reads, and a GeoParquet file's bbox, 16 bbox and whole reads. Rounds of threaded reads, and the
-requests and bytes of threaded GeoParquet reads, varied from sample to sample with either version.
-Over HTTP/2, GDAL still opened 12 connections for the COG's 4-thread read and 24 for 8 threads, and
-put at most 2 requests on one connection at once. Its median times over HTTP/2 were 0.91 to 1.25
-times HTTP/1.1's (provisional: load 6 to 16 on 32 CPUs), 0.91 on the whole COG read and 0.99 or
-more on the others. The probe's Python server itself differs by protocol in both directions: over
-HTTP/2 it sent a whole 56 MB file in 0.13 to 0.17 s against 0.16 to 0.19 s, and 30 sequential 1 MB
-ranges 7 to 12% slower.
+The HTTP source is plain HTTP, which both tools read over HTTP/1.1. Terrio's client speaks
+HTTP/1.1 only. GDAL 3.13.3, with `GDAL_HTTP_VERSION` unset, negotiated HTTP/2 over TLS in the probe
+below, and over plain HTTP it sent HTTP/1.1 with no h2c upgrade. HTTP/2 is not measured: over
+HTTPS, the probe found GDAL's requests, bytes and connections the same under both versions, and its
+times not reliably different.
+
+The probe was a one-off run and is not kept in the repository, so it cannot be rerun from here. It
+used the matrix's own worker, reading over HTTPS from a local Python server that offered HTTP/2 and
+HTTP/1.1 with 20 ms latency. It ran twice. In the first run, the first response on a new connection
+waited two more round trips, to model TCP and TLS setup; a few reused client ports skipped that
+delay, which favours HTTP/1.1. The second run had no setup delay. GDAL ran with
+`GDAL_HTTP_VERSION=2TLS` and with `1.1`, 3 samples per case. The cases were a COG's window, 16
+windows, 4 and 8 threads, whole and overview reads, and a GeoParquet file's bbox, 16 bbox and whole
+reads.
+
+In both runs, GDAL sent the same requests and bytes and opened the same connections under either
+version. Rounds of threaded reads, and the requests and bytes of threaded GeoParquet reads, varied
+from sample to sample with either version. Over HTTP/2, GDAL still opened 12 connections for the
+COG's 4-thread read and 24 for 8 threads, and put at most 2 requests on one connection at once. In
+the run with the setup delay, its median times over HTTP/2 were 0.91 to 1.25 times HTTP/1.1's
+(provisional: load 6 to 16 on 32 CPUs), 0.91 on the whole COG read and 0.99 or more on the others.
+The probe server itself differs by protocol in both directions: over HTTP/2 it sent a whole 56 MB
+file in 0.13 to 0.17 s against 0.16 to 0.19 s, and 30 sequential 1 MB ranges 7 to 12% slower.
 
 A local file is read from the OS page cache after its first read. `--source cold` adds a third
 source, on request: the local path, dropped from the page cache before each sample of each tool,
