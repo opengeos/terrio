@@ -3,10 +3,11 @@
 //     frmts/jpeg/jpgdataset.cpp
 // No code is translated from these sources.
 
-//! JPEG rasters, read and written as GDAL's JPEG driver does: 8-bit, 1 or 3 bands (and 4-band
-//! CMYK read), a world file for the georeferencing and the CRS in a `.aux.xml` sidecar. Baseline
-//! and progressive files are read lazily by rows, with GDAL's DCT-scaled overviews; the codec is
-//! [`crate::jpeg`].
+//! JPEG rasters, read and written as GDAL's JPEG driver does: 8-bit, 1 or 3 bands written (and
+//! 4-band CMYK or YCCK read), a world file for the georeferencing and the CRS in a `.aux.xml`
+//! sidecar. 8-bit baseline and progressive JPEGs of 1 or 3 components with integer sampling ratios
+//! are read lazily by rows, with GDAL's DCT-scaled overviews; other JPEGs (CMYK and YCCK among
+//! them) are read whole. The codec is [`crate::jpeg`].
 
 use super::LazyOpen;
 use super::common;
