@@ -90,10 +90,12 @@ fractional sampling ratios, 12-bit, arithmetic-coded and lossless JPEGs, and str
 the lazy parser rejects) are read whole. Lazily read JPEG files expose libjpeg's DCT-scaled 1/2,
 1/4 and 1/8 sizes as overviews for each factor where `width / factor >= 128 || height / factor >=
 128`, the overview dimensions GDAL 3.13.3 reports. A `.ovr` beside a JPEG replaces those
-overviews, as GDAL's JPEG driver prefers external overviews. Their pixel values, at full resolution and
-for each overview, were compared by hand with GDAL 3.13.3 (libjpeg-turbo 3.2.1) and were equal
-on every file checked; the unit tests pin GDAL-derived reference values, but no
-`scripts/conformance.py` suite compares PNG or JPEG reads with GDAL yet (#1500).
+overviews, as GDAL's JPEG driver prefers external overviews. The `png-jpeg-reads` suite of
+`scripts/conformance.py` compares these reads with GDAL's with a tolerance of 0: every sample at
+full resolution, by window (forward and backward) and band, and of every overview, on JPEGs with
+each chroma sampling, a restart interval, threshold and strip sizes and progressive streams
+whose omitted scans make libjpeg smooth blocks, and on PNGs of every colour type and bit depth
+(see `docs/testing.md`). It found no difference with GDAL 3.12.1 (libjpeg-turbo 3.1.2).
 
 A raster without a geotransform and without a CRS (`GEOREFERENCED=NO`, which `terrio.rio`,
 `translate`, `convert` and pipelines give a source without a geotransform) is written to PNG,
