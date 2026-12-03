@@ -299,6 +299,32 @@ def test_geoparquet_without_statistics_counts_all_row_groups(tmp_path):
                                           for g in range(md.num_row_groups) for c in range(md.num_columns))
     assert perf_matrix.GeoParquet.meta(path, "where")["need_bytes"] == expected
     assert perf_matrix.GeoParquet.meta(path, "bbox")["need_bytes"] == expected
+    # WKB keeps GDAL's optimized filter
+    assert not perf_matrix.GeoParquet.meta(path, "where")["separated_xy"]
+
+
+def test_gdal_where_returns_the_rows_of_separated_geoarrow_coordinates(tmp_path):
+    """GDAL's `where` read of x/y struct coordinates returns the matching rows, not none.
+
+    Args:
+        tmp_path: Isolated fixture directory.
+    """
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    pyogrio = pytest.importorskip("pyogrio")
+    if "Parquet" not in pyogrio.list_drivers():
+        pytest.skip("pyogrio's GDAL has no Parquet driver")
+    xy = pa.StructArray.from_arrays([pa.array([0.0, 1.0, 2.0]), pa.array([0.0, 1.0, 2.0])], names=["x", "y"])
+    geo = {"version": "1.1.0", "primary_column": "geometry", "columns": {"geometry": {"encoding": "point", "geometry_types": ["Point"]}}}
+    table = pa.table({"id": pa.array([0, 3999, 4000], pa.int64()), "geometry": xy})
+    path = tmp_path / "separated.parquet"
+    pq.write_table(table.replace_schema_metadata({"geo": json.dumps(geo)}), path)
+    meta = perf_matrix.GeoParquet.meta(path, "where")
+    open_, items, check, _ = perf_matrix.GeoParquet.reader("gdal", "where", meta)
+    assert meta["separated_xy"]
+    assert check(items[0](open_(str(path)))) == (3999.0, 2)
+    # The option that gives the rows is GDAL's for this read only.
+    assert pyogrio.get_gdal_config_option("OGR_PARQUET_OPTIMIZED_ATTRIBUTE_FILTER") is None
 
 
 def test_geopackage_pages_come_from_the_table_b_tree_and_the_r_tree(tmp_path):

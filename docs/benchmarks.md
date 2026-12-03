@@ -395,7 +395,17 @@ with the same longer timeout for the 2,000,000 points (`/perf-matrix geopackage-
 The GeoParquet `where` request is reported separately as `where/sql-vs-filter`: Terrio uses
 `terrio.sql`, while GDAL uses `pyogrio.read_arrow(where=...)`. This compares complete filtering
 workflows, including their different execution paths. Unsupported HTTP SQL inputs appear as
-errors and are excluded from rankings.
+errors and are excluded from rankings. On the GeoArrow fixtures, whose coordinates are separate
+x and y columns, GDAL's optimized attribute filter returns no rows when no spatial filter is set:
+it tests each row group's x and y statistics against an empty envelope and skips every group
+(GDAL 3.13.3, [`ogrparquetlayer.cpp`](https://github.com/OSGeo/gdal/blob/25b8361d578c4e362d07206df84b783ca076ab60/ogr/ogrsf_frmts/parquet/ogrparquetlayer.cpp#L2024-L2130)).
+GDAL therefore reads any fixture with separated coordinates (here these two) with
+`OGR_PARQUET_OPTIMIZED_ATTRIBUTE_FILTER=NO`, set only for the read. It then returns the 4,000 matching rows and reads 50.0 and 48.5 MB where the
+read needs 50.0 and 48.4 MB. The `id` statistics prune no row group of these spatially sorted
+files: on the WKB fixtures sorted the same way GDAL's generic filter took 408 and 195 ms against
+420 and 185 ms for its optimized one (points, polygons; provisional), and about 5 times as long
+on the unsorted fixture, whose groups the statistics prune (175 against 33 ms). terrio's SQL returns their
+geometry as WKB and GDAL as native GeoArrow, so these cases are `checksum_match` at best.
 
 FlatGeobuf reads use two Terrio entry points: `terrio.open_vector(bbox=...)` for the bbox
 reads, since it searches the spatial index, and `terrio.open_stream` for whole and column
