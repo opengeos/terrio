@@ -38,7 +38,9 @@ impl ContourLevel {
 }
 
 /// Extract contour lines, or with `polygons=True` the polygons between consecutive levels, from a
-/// Raster or path. The raster is read a strip of rows at a time, not held whole.
+/// Raster or path. A raster read by window is read a strip of rows at a time, not held whole;
+/// a `GDAL:` path, a format the window reader refuses, or a raster already in memory is held
+/// whole.
 #[pyfunction]
 #[pyo3(signature=(src, *, band=1, interval=None, offset=0., exp_base=None, levels=None, nodata=None, ignore_nodata=false, with_z=false, field_name="ELEV", polygons=false, min_field_name="ELEV_MIN", max_field_name="ELEV_MAX", layer_name="contour"))]
 #[allow(clippy::too_many_arguments)]

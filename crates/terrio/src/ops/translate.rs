@@ -137,6 +137,19 @@ fn require_whole_read(overview: OverviewSelection, name: &str, cause: Option<&Er
     Ok(())
 }
 
+/// Opens a raster to read by window, as `terrio translate` does: lazily, or whole (as
+/// [`crate::open_raster`] reads it) when the lazy reader refuses it or the path is a `GDAL:` path,
+/// in any case. Invalid arguments, HTTP and TLS failures, resource refusals and missing local files
+/// are returned without a whole read. [`crate::memory::open_raster_lazy_bytes_or_whole`] is its
+/// counterpart for a file's bytes.
+///
+/// # Errors
+///
+/// The lazy reader's terminal errors, or [`crate::open_raster`]'s after a fallback.
+pub fn open_raster_lazy_or_whole(path: &str) -> Result<OpenedRaster> {
+    open_path(path, OverviewSelection::Auto)
+}
+
 pub(crate) fn open_path(path: &str, overview: OverviewSelection) -> Result<OpenedRaster> {
     let cause = if path.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("gdal:")) {
         None

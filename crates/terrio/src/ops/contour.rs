@@ -150,7 +150,8 @@ pub fn contour(ds: &RasterDataset, options: &ContourOptions) -> Result<Layer> {
 /// first: it is read in a pass of its own. Memory holds the strips in flight, the lines and
 /// polygon rings not yet closed, and the output layer; polygon rings are nested once the last row
 /// is read, as in GDAL. The output is that of [`contour`] on the whole raster. A raster already in
-/// memory is contoured in place.
+/// memory is contoured in place, and a source whose windows do not give its whole read's values
+/// (a VRT of resampled sources, see [`crate::LazyRaster::reads_by_window`]) is read whole first.
 ///
 /// ```no_run
 /// use terrio::ops::contour::{contour_lazy, ContourOptions};
@@ -162,6 +163,11 @@ pub fn contour(ds: &RasterDataset, options: &ContourOptions) -> Result<Layer> {
 pub fn contour_lazy(src: &mut crate::LazyRaster, options: &ContourOptions) -> Result<Layer> {
     if let Some(ds) = src.shared_dataset() {
         return contour(&ds, options);
+    }
+    // A source whose windows are not its whole read's (a VRT of resampled sources) is read whole,
+    // as `translate` reads it.
+    if !src.reads_by_window() {
+        return contour(&src.read()?, options);
     }
     let header = src.header();
     super::sample::check_raster(&header)?;
@@ -1113,6 +1119,38 @@ mod tests {
                 assert_eq!(out.geom_type, expected.geom_type);
             }
             assert_eq!(format!("{:?}", contour_lazy(&mut src, &options).unwrap().features), format!("{:?}", expected.features));
+        }
+    }
+
+    #[test]
+    fn strips_of_a_later_band_give_its_in_memory_output() {
+        // Band 2 is the DEM and band 1 a ramp: a strip read must hold only the selected band.
+        let dem = dem();
+        let (cols, rows) = (dem.raster.cols, dem.raster.rows);
+        let mut values: Vec<f64> = (0..cols * rows).map(|i| (i % cols) as f64 * 3.).collect();
+        values.extend((0..cols * rows).map(|i| dem.raster.data.get_f64(i)));
+        let cfg = crate::RasterConfig { cols, rows, bands: 2, data_type: crate::DataType::F32, nodata: -9999., ..Default::default() };
+        let mut ds = RasterDataset::new(crate::Raster::from_data(cfg, values).unwrap(), true);
+        ds.set_geo_transform(dem.geo_transform());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bands.tif");
+        let path = path.to_str().unwrap();
+        crate::write_raster_dataset(&ds, path, &Default::default()).unwrap();
+        let mut src = crate::open_raster_lazy(path).unwrap();
+        let header = src.header();
+        for options in [
+            ContourOptions { band: 2, interval: Some(2.5), ..Default::default() },
+            ContourOptions { band: 2, interval: Some(4.), polygons: true, ..Default::default() },
+        ] {
+            let expected = contour(&ds, &options).unwrap();
+            assert_eq!(
+                format!("{:?}", expected.features),
+                format!("{:?}", contour(&dem, &ContourOptions { band: 1, ..options.clone() }).unwrap().features)
+            );
+            for strip in [1, 3, 29] {
+                let out = contour_in_strips(&mut src, &header, &options, strip).unwrap();
+                assert_eq!(format!("{:?}", out.features), format!("{:?}", expected.features), "{options:?} in strips of {strip} rows");
+            }
         }
     }
 }

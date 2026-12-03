@@ -672,18 +672,6 @@ pub fn open_raster_lazy(path: &str) -> Result<LazyRaster> {
     LazyRaster::open(path)
 }
 
-/// Opens a raster to read by window, as `terrio translate` does: lazily, or whole (as
-/// [`crate::open_raster`] reads it) when the lazy reader refuses it or the path is a `GDAL:` path,
-/// in any case. Invalid arguments, HTTP and TLS failures, resource refusals and missing local files
-/// are returned without a whole read.
-///
-/// # Errors
-///
-/// The lazy reader's terminal errors, or [`crate::open_raster`]'s after a fallback.
-pub fn open_raster_lazy_or_whole(path: &str) -> Result<crate::ops::translate::OpenedRaster> {
-    crate::ops::translate::open_path(path, crate::ops::overview::OverviewSelection::Auto)
-}
-
 /// A raster a public constructor opened (callers may hand them untrusted files), unless it
 /// declares more than `TERRIO_MAX_DECLARED_BYTES` or `TERRIO_MAX_BANDS` allow (see
 /// [`crate::declared`]).

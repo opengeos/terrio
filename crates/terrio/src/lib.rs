@@ -335,7 +335,7 @@ pub mod xlsx {
     };
 }
 
-pub use cog::{LazyRaster, TiffReadLimits, Window, WindowOptions, open_raster_lazy, open_raster_lazy_or_whole};
+pub use cog::{LazyRaster, TiffReadLimits, Window, WindowOptions, open_raster_lazy};
 pub use cog_validate::{
     CogValidation, CogValidationOptions, CogValidationProfile, gdal_infers_cog_layout, validate_cog, validate_cog_bytes,
     validate_cog_with_options,
@@ -365,6 +365,7 @@ pub use float_read::FloatReadOptions;
 #[cfg(feature = "ndarray")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ndarray")))]
 pub use ndarray;
+pub use ops::translate::open_raster_lazy_or_whole;
 pub use rat::{RasterAttributeTable, RatColumn, RatFieldType, RatFieldUsage, RatLinearBinning, RatTableType, RatValue};
 pub use resampled_read::{ResampledReadOptions, WindowSampling};
 // Raster pixels as `ndarray` arrays, without copying them.

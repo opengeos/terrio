@@ -390,9 +390,14 @@ pub(crate) fn pipelined<R: Send>(
     #[cfg(not(target_family = "wasm"))]
     std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        // The caller's scoped thread limit is thread-local: the reader thread takes it too.
+        let limit = crate::par::scoped_thread_limit();
         s.spawn(move || {
             for i in 0..n {
-                let r = read(i);
+                let r = match limit {
+                    Some(limit) => crate::par::with_thread_limit(limit, || read(i)),
+                    None => read(i),
+                };
                 let failed = r.is_err();
                 // The receiver is gone when work failed.
                 if tx.send(r).is_err() || failed {
