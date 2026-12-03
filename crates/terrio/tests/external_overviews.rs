@@ -2596,6 +2596,8 @@ for n in (2, 4, 5):
             let layout = |found: &[Vec<u64>]| found.chunks(5).map(|image| image[1..].to_vec()).collect::<Vec<_>>();
             assert_eq!(layout(&tr_tags), layout(&gd_tags), "{label}: layout tags");
             // Terrio's levels, as Terrio and as GDAL read them, against GDAL's.
+            // Opened by itself, an `.ovr` of levels 2 and 4 has the level-2 image as its base and the
+            // level-4 one as its only overview: two levels.
             let (gd_levels, tr_gdal_levels) = (gdal_levels(&gd_ovr), gdal_levels(&tr_ovr));
             assert_eq!(gd_levels.len(), 2, "{label}");
             assert_eq!(tr_gdal_levels.len(), 2, "{label}");
@@ -2617,7 +2619,7 @@ for n in (2, 4, 5):
             let mut max_diff = 0u8;
             let mut errors = Vec::new();
             for (level, (g, t)) in gd_levels.iter().zip(&tr_gdal_levels).enumerate() {
-                let (ow, oh) = if level == 0 { (terrio_ovr.width(), terrio_ovr.height()) } else { terrio_ovr.overviews()[0] };
+                let (ow, oh) = if level == 0 { (terrio_ovr.width(), terrio_ovr.height()) } else { terrio_ovr.overviews()[level - 1] };
                 let own = terrio_ovr
                     .read_window(Window::full(ow, oh), &WindowOptions { bands: Vec::new(), overview: level.checked_sub(1) })
                     .unwrap()
