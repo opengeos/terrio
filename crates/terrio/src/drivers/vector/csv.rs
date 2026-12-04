@@ -402,7 +402,11 @@ impl SridScan {
 
 /// What a WKT column's EWKT SRIDs decide about the layer CRS.
 enum SridCrs {
-    /// Nothing: no SRIDs, or one that gives no EPSG CRS.
+    /// Nothing: no SRIDs, or one that gives no EPSG CRS. Such an SRID is often a PostGIS custom
+    /// `spatial_ref_sys` entry (a local or legacy code), whose definition only a `.prj` sidecar
+    /// can supply, so the sidecar and, without one, the WGS 84 inference apply as for plain WKT.
+    /// Different or malformed SRIDs are [`SridCrs::Unset`] instead: the rows contradict each
+    /// other or cannot be read, so no CRS describes them all.
     Undecided,
     /// No CRS: different SRIDs, or a malformed one.
     Unset,
