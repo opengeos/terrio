@@ -80,6 +80,8 @@ fn forced_swap_reads_a_layer_that_mixes_axis_declarations() {
     let at = text.rfind("urn:ogc:def:crs:EPSG::2180").unwrap();
     std::fs::write(&path, format!("{}EPSG:2180{}", &text[..at], &text[at + "urn:ogc:def:crs:EPSG::2180".len()..])).unwrap();
     let path = path.to_str().unwrap();
+    // The native reader refuses it; with the `gdal` feature, GDAL's reader takes the file instead.
+    #[cfg(not(feature = "gdal"))]
     assert!(open(path, &[]).unwrap_err().to_string().contains("mixed coordinate axis conventions"));
     assert_eq!(first_vertices(&open(path, &[("SWAP_COORDINATES", "YES")]).unwrap()), EAST_NORTH);
     assert_eq!(first_vertices(&open(path, &[("SWAP_COORDINATES", "NO")]).unwrap()), NORTH_EAST);
