@@ -322,9 +322,10 @@ def test_gdal_where_returns_the_rows_of_separated_geoarrow_coordinates(tmp_path)
     meta = perf_matrix.GeoParquet.meta(path, "where")
     open_, items, check, _ = perf_matrix.GeoParquet.reader("gdal", "where", meta)
     assert meta["separated_xy"]
+    before = pyogrio.get_gdal_config_option("OGR_PARQUET_OPTIMIZED_ATTRIBUTE_FILTER")
     assert check(items[0](open_(str(path)))) == (3999.0, 2)
-    # The option that gives the rows is GDAL's for this read only.
-    assert pyogrio.get_gdal_config_option("OGR_PARQUET_OPTIMIZED_ATTRIBUTE_FILTER") is None
+    # The option that gives the rows is GDAL's for this read only: its value before is restored.
+    assert pyogrio.get_gdal_config_option("OGR_PARQUET_OPTIMIZED_ATTRIBUTE_FILTER") == before
 
 
 def test_geopackage_pages_come_from_the_table_b_tree_and_the_r_tree(tmp_path):

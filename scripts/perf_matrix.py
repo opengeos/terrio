@@ -935,6 +935,8 @@ class GeoParquet:
             # GDAL's optimized filter drops every row group of separated coordinates when no
             # spatial filter is set: it tests their x/y statistics against an unset envelope
             # (GDAL 3.13.3, point and polygon fixtures). Its generic filter returns the rows.
+            # The option is process-wide: this relies on the `where` read running alone in its
+            # worker (`threads4` covers bbox reads only).
             def where(p):
                 prev = po.get_gdal_config_option("OGR_PARQUET_OPTIMIZED_ATTRIBUTE_FILTER")
                 po.set_gdal_config_options({"OGR_PARQUET_OPTIMIZED_ATTRIBUTE_FILTER": "NO"})
