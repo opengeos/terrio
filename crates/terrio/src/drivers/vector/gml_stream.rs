@@ -1185,8 +1185,8 @@ mod tests {
         );
         // A closing tag that closes no element, after a feature.
         none("stray.gml", format!("{}</wfs:member>", one("", "")).as_bytes());
-        // Whose whole reading reports the error.
+        // Whose whole reading reports the error (natively: a GDAL build may read it).
         let path = write(&dir, "mixed.gml", mixed.as_bytes());
-        assert!(crate::open_vector(&path, &Default::default()).is_err());
+        assert!(parse_path_bytes(mixed.as_bytes(), &path, &Default::default()).is_err());
     }
 }
