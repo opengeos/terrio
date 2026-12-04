@@ -281,7 +281,9 @@ non-HTTP computation are outside this cancellation mechanism.
 allocation, exact range coverage, block alignment, partial final blocks, small
 and already saturated rounds, large block sizes and overflow boundaries. The
 shared `sparse::parallel_ranges` planner fills up to twelve slots, with pieces
-of at least 256 KiB or one larger block. Existing short ranges stay intact.
+of at least 1 MiB (the native HTTP client's pieces) or one larger block, so a
+window's tile runs of under 2 MiB stay one request each, as terrio's Python
+module sends them. Existing short ranges stay intact.
 
 After rebuilding the Node package, run:
 
@@ -295,6 +297,11 @@ It checks concurrent pieces in a server runtime, the unchanged merged request
 with a browser document present, exact UInt8 values, identical fetched bytes,
 and no new requests on a warm read. Opening/header probes keep their existing
 request growth policy.
+
+`node --test --test-name-pattern='tile rows' js/tests/cog.test.mjs` reads a
+window across four uncompressed 512 KiB tiles with terrio-js/cog, from one
+handle and from four handles at once. Each read sends two requests, one per
+tile row, and returns the full module's values exactly.
 
 A local comparison used the existing `usgs_dem.tif` fixture (3612 by 3612,
 Float32, 51,486,544 bytes), Node.js 26.13.1 and geotiff.js 3.0.5. Baseline and

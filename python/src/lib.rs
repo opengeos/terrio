@@ -11,8 +11,6 @@ mod dataset_files;
 mod focal;
 mod gpkg_maintenance;
 mod grid;
-#[cfg(target_os = "linux")]
-mod hugepage_alloc;
 mod hyperspectral;
 mod inspection;
 mod manage;
@@ -41,6 +39,11 @@ mod vsi;
 
 use pyo3::prelude::*;
 use pyo3::types::PyType;
+
+/// Large buffers backed by transparent huge pages: see [`terrio::HugePageAllocator`].
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: terrio::HugePageAllocator = terrio::HugePageAllocator;
 
 /// Remove URL credentials from user-facing diagnostics without changing I/O locations.
 #[pyfunction]
