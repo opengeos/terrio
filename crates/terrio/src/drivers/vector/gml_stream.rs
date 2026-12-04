@@ -2,15 +2,17 @@
 // SPDX-License-Identifier: MIT
 
 //! GML documents read as streams, a feature at a time, in memory that does not grow with the
-//! document.
+//! number of features (a batch of features is held whole, at least one however large).
 //!
-//! A document is read twice, as GDAL's GML reader reads it: a first pass learns the layers (one
+//! A document is read twice, as GDAL's GML reader reads it (GDAL 3.13.3, the reference version
+//! of the whole-document reader in `gml.rs`): a first pass learns the layers (one
 //! per feature type), their fields and types (from the application schema, or inferred from the
 //! values with GDAL's prescan) and their CRS; each layer's stream then reads the document again,
 //! decoding its features in order. Both passes cut the text of each feature out of the document
 //! (the collection is read as XML events; a feature's markup is only delimited, while the next
-//! batch is built), build the elements of a batch of features in parallel, as [`xml::parse`] builds them in the whole document, and hand them to the decoding the
-//! whole-document reader uses, so that the features are the same.
+//! batch is built), build the elements of a batch of features in parallel, as [`xml::parse`]
+//! builds them in the whole document, and hand them to the decoding the whole-document reader
+//! uses, so that the features are the same.
 //!
 //! Documents the stream does not take are read whole, which reports what is wrong with them:
 //! UTF-16 documents, a root that is itself the feature, three-dimensional compound CRSs (whose
@@ -202,7 +204,8 @@ impl GmlFeatures {
     /// The next features of the layer, in order: at most `max`, and those of about `bytes` of the
     /// document at most (at least one); none after the last. Their elements are built and their
     /// geometries decoded in parallel, their attributes in turn, as GDAL's inference reads them;
-    /// the next batch is cut out of the document meanwhile.
+    /// the next batch is cut out of the document meanwhile, with the same `max` and `bytes`: a
+    /// call that changes them takes effect from the batch after the one it returns.
     pub(crate) fn next_features(&mut self, max: usize, bytes: u64) -> Result<Vec<Feature>> {
         let count = self.plan.count;
         let frames = match self.ahead.take() {
