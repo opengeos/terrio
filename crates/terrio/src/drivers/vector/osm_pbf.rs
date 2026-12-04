@@ -30,6 +30,23 @@ pub(super) enum Object {
     Node(Node),
     Way(Way),
     Relation(Relation),
+    /// A way not decoded (see [`Decode`]).
+    SkippedWay,
+    /// A relation not decoded (see [`Decode`]).
+    SkippedRelation,
+}
+
+/// What [`decode`] decodes: the objects not decoded are reported by kind, in their order, and
+/// the tags of dense nodes not decoded are only checked to be well formed.
+#[derive(Clone, Copy)]
+pub(super) struct Decode {
+    pub node_tags: bool,
+    pub ways: bool,
+    pub relations: bool,
+}
+
+impl Decode {
+    pub const ALL: Self = Self { node_tags: true, ways: true, relations: true };
 }
 
 pub(super) fn bad() -> Error {
@@ -122,7 +139,7 @@ pub(super) fn header_sorted(blob: &[u8]) -> Result<bool> {
 }
 
 /// Borrow the blob from one complete fileblock, checking framing before slicing.
-pub(super) fn decode(span: &[u8], emit: &mut dyn FnMut(Object) -> Result<()>) -> Result<()> {
+pub(super) fn decode(span: &[u8], what: Decode, emit: &mut dyn FnMut(Object) -> Result<()>) -> Result<()> {
     let prefix: [u8; 4] = span.get(..4).ok_or_else(bad)?.try_into().map_err(|_| bad())?;
     let n = u32::from_be_bytes(prefix) as usize;
     if n > 64 * 1024 {
@@ -143,7 +160,7 @@ pub(super) fn decode(span: &[u8], emit: &mut dyn FnMut(Object) -> Result<()>) ->
         return Err(bad());
     }
     let bytes = payload(span.get(end..).ok_or_else(bad)?)?.ok_or_else(bad)?;
-    primitives(&bytes, emit)
+    primitives(&bytes, what, emit)
 }
 
 // Repeated integer fields accept both packed and unpacked encodings, including
@@ -241,7 +258,7 @@ impl<'a> Context<'a> {
             tags,
         }))
     }
-    fn dense(&self, bytes: &[u8], emit: &mut dyn FnMut(Object) -> Result<()>) -> Result<()> {
+    fn dense(&self, bytes: &[u8], node_tags: bool, emit: &mut dyn FnMut(Object) -> Result<()>) -> Result<()> {
         let ids = deltas(numbers(bytes, 1)?)?;
         let lat = deltas(numbers(bytes, 8)?)?;
         let lon = deltas(numbers(bytes, 9)?)?;
@@ -251,7 +268,7 @@ impl<'a> Context<'a> {
         let kv = numbers(bytes, 10)?;
         let mut tags = kv.iter().copied();
         for ((id, lat), lon) in ids.into_iter().zip(lat).zip(lon) {
-            let mut node_tags = Tags::new();
+            let mut tags_of_node = Tags::new();
             if !kv.is_empty() {
                 loop {
                     let key = tags.next().ok_or_else(bad)?;
@@ -259,12 +276,19 @@ impl<'a> Context<'a> {
                         break;
                     }
                     let value = tags.next().ok_or_else(bad)?;
+                    if !node_tags {
+                        // The indices `string` would refuse, without decoding the strings.
+                        if [key, value].iter().any(|&i| !usize::try_from(i).is_ok_and(|i| i < self.strings.len())) {
+                            return Err(bad());
+                        }
+                        continue;
+                    }
                     // Preserve osmpbfreader 0.19.1 DenseNodes::next: insertion keeps the last
                     // duplicate, unlike the simple-object collection path.
-                    node_tags.insert(self.string(key)?, self.string(value)?);
+                    tags_of_node.insert(self.string(key)?, self.string(value)?);
                 }
             }
-            emit(self.node(id, lat, lon, node_tags)?)?;
+            emit(self.node(id, lat, lon, tags_of_node)?)?;
         }
         if tags.next().is_some() {
             return Err(bad());
@@ -304,7 +328,7 @@ impl<'a> Context<'a> {
     }
 }
 
-fn primitives(bytes: &[u8], emit: &mut dyn FnMut(Object) -> Result<()>) -> Result<()> {
+fn primitives(bytes: &[u8], what: Decode, emit: &mut dyn FnMut(Object) -> Result<()>) -> Result<()> {
     let mut c = Context { strings: Vec::new(), decoded: RefCell::new(HashMap::new()), granularity: 100, lat_offset: 0, lon_offset: 0 };
     let mut has_table = false;
     for (field, value) in pb_fields(bytes).ok_or_else(bad)? {
@@ -351,7 +375,7 @@ fn primitives(bytes: &[u8], emit: &mut dyn FnMut(Object) -> Result<()>) -> Resul
                         }
                     }
                     if let Some(dense) = dense {
-                        c.dense(&dense, emit)?;
+                        c.dense(&dense, what.node_tags, emit)?;
                     }
                     continue;
                 }
@@ -360,7 +384,11 @@ fn primitives(bytes: &[u8], emit: &mut dyn FnMut(Object) -> Result<()>) -> Resul
                         if n != kind {
                             continue;
                         }
-                        emit(c.object(kind, object)?)?;
+                        match kind {
+                            3 if !what.ways => emit(Object::SkippedWay)?,
+                            4 if !what.relations => emit(Object::SkippedRelation)?,
+                            _ => emit(c.object(kind, object)?)?,
+                        }
                     }
                 }
             }

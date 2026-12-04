@@ -66,7 +66,31 @@ fn open_reader(
     columns: Option<&[String]>,
     batch_size: usize,
 ) -> terrio::Result<FeatureReader> {
-    let reader = pick(terrio::stream::open_layers(path, options, batch_size)?, layer)?;
+    // A local OpenStreetMap PBF file opens only the layer named, which it decodes alone, and
+    // refuses a name not among its layers before reading it. Its layer names are lowercase: a name
+    // in another case is tried in lowercase, as `pick` matches names, and a name matching neither
+    // gets the selection's error, which `pick` gives too. Other sources open every layer.
+    let osm = terrio::vfs::Location::parse(path).is_local()
+        && std::path::Path::new(path).is_file()
+        && path.to_ascii_lowercase().ends_with(".osm.pbf");
+    let readers = match layer.filter(|_| osm) {
+        Some(name) => {
+            let open = |name: &str| {
+                let only = VectorOpenOptions { layers: vec![name.to_string()], ..options.clone() };
+                terrio::stream::open_layers(path, &only, batch_size)
+            };
+            let lower = name.to_ascii_lowercase();
+            match open(name) {
+                Err(refused @ terrio::Error::InvalidArgument(_)) if lower != name => match open(&lower) {
+                    Err(terrio::Error::InvalidArgument(_)) => return Err(refused),
+                    readers => readers?,
+                },
+                readers => readers?,
+            }
+        }
+        None => terrio::stream::open_layers(path, options, batch_size)?,
+    };
+    let reader = pick(readers, layer)?;
     match columns {
         Some(columns) => reader.select_fields(columns, batch_size),
         None => Ok(reader),
@@ -266,10 +290,7 @@ impl PyFeatureStream {
         let stream = py
             .detach_result(|| -> terrio::Result<ArrowStream> {
                 let profile = if terrio::arrow::ArrowEncoder::needs_profile(reader.layer(), &arrow) {
-                    let mut first = pick(terrio::stream::open_layers(&path, &options, arrow.batch_size)?, Some(&name))?;
-                    if let Some(columns) = &columns {
-                        first = first.select_fields(columns, arrow.batch_size)?;
-                    }
+                    let mut first = open_reader(&path, &options, Some(&name), columns.as_deref(), arrow.batch_size)?;
                     let mut p = terrio::stream::LayerProfile::new(first.layer());
                     while let Some(c) = first.read_chunk(arrow.batch_size)? {
                         p.add(&c.features);
