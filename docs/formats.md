@@ -1049,7 +1049,9 @@ GML documents take GDAL's GML open options, by their GDAL names, through `terrio
 and `terrio info --oo` (and so MCP), Python's `options` on `open_vector` and `info`, JavaScript's
 `openOptions` on `openVector`, and Rust's `VectorOpenOptions::gml` (`terrio::GmlOpenOptions`). They
 apply to GML files, GML bytes and GML documents read from a URL (a direct GetFeature URL
-included). The `WFS:` service driver does not take them yet.
+included). The `WFS:` service driver does not take them yet. In a build with the `gdal` feature, a GML
+document terrio refuses is retried through GDAL only under the default options: GDAL would
+ignore options set here, so with any of them set the refusal is returned instead.
 
 | Option | Values | Meaning |
 |---|---|---|

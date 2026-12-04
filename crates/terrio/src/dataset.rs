@@ -1289,6 +1289,7 @@ pub(crate) fn gdal_fallback<T>(path: &str, result: Result<T>, gdal: impl FnOnce(
         Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => vfs::is_gdal_name(path),
         Error::Io(io) if crate::error::is_http_io(io) => false,
         error if crate::drivers::vector::is_document_error(error) => false,
+        error if crate::drivers::vector::gml::keeps_native(error) => false,
         // VFS uses the same leading words for archives containing only unsupported formats.
         // Those remain eligible for GDAL (for example a zipped File Geodatabase).
         Error::Unsupported(message) if message.starts_with(NO_ARCHIVE_DATASET) && message.ends_with(NO_ARCHIVE_LAYERS) => false,
@@ -1776,7 +1777,10 @@ fn read_vector_local(path: &str, driver: VectorDriver, options: &VectorOpenOptio
         return Ok(VectorDataset { style_table, ..finish_vector(layers, path, driver) });
     }
     let native = match preloaded {
-        Some(bytes) if driver == VectorDriver::GML => Some(crate::drivers::vector::gml::parse_path_bytes(&bytes, path, &options.gml)?),
+        Some(bytes) if driver == VectorDriver::GML => Some(
+            crate::drivers::vector::gml::parse_path_bytes(&bytes, path, &options.gml)
+                .map_err(|e| crate::drivers::vector::gml::keep_native(e, &options.gml))?,
+        ),
         Some(bytes) => crate::drivers::vector::read_bytes(bytes, path, driver, options)?,
         None => crate::drivers::vector::read(path, driver, options)?,
     };

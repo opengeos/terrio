@@ -94,6 +94,41 @@ fn explicit_schema(options: &GmlOpenOptions) -> Result<Option<Element>> {
     Ok(Some(root))
 }
 
+/// Ends a native GML refusal that is not retried through GDAL: GDAL would read the file without
+/// the caller's GML open options and return attribute types or coordinates they did not ask for.
+pub(crate) const OPTIONS_KEEP_NATIVE: &str = "; GDAL is not tried because it would ignore the GML open options";
+
+/// `error`, marked as final when `options` differ from the defaults, so that a build with the
+/// `gdal` feature does not retry the read through GDAL without them. Defaults leave it unchanged.
+///
+/// Args:
+///     error: The native reader's error.
+///     options: The GML open options of the read.
+///
+/// Returns:
+///     The error, with [`OPTIONS_KEEP_NATIVE`] appended when it would otherwise be retried.
+pub(crate) fn keep_native(error: Error, options: &GmlOpenOptions) -> Error {
+    if *options == GmlOpenOptions::default() {
+        return error;
+    }
+    match error {
+        Error::InvalidData(message) => Error::InvalidData(format!("{message}{OPTIONS_KEEP_NATIVE}")),
+        Error::Unsupported(message) => Error::Unsupported(format!("{message}{OPTIONS_KEEP_NATIVE}")),
+        Error::Crs(message) => Error::Crs(format!("{message}{OPTIONS_KEEP_NATIVE}")),
+        Error::Vector(e) => Error::InvalidData(format!("{e}{OPTIONS_KEEP_NATIVE}")),
+        Error::Io(e) if e.kind() != std::io::ErrorKind::NotFound && !crate::error::is_http_io(&e) => {
+            Error::InvalidData(format!("{e}{OPTIONS_KEEP_NATIVE}"))
+        }
+        error => error,
+    }
+}
+
+/// Whether `error` is a native GML refusal marked by [`keep_native`].
+#[cfg_attr(not(feature = "gdal"), allow(dead_code))]
+pub(crate) fn keeps_native(error: &Error) -> bool {
+    matches!(error, Error::InvalidData(m) | Error::Unsupported(m) | Error::Crs(m) if m.ends_with(OPTIONS_KEEP_NATIVE))
+}
+
 /// The most bytes of an application schema read for the `XSD` option, from a file or as a WFS
 /// DescribeFeatureType answer.
 const SCHEMA_CAP: u64 = 16 << 20;
@@ -113,7 +148,7 @@ fn read_local_schema(path: &str) -> std::io::Result<Vec<u8>> {
 #[cfg(remote)]
 fn fetch_schema(url: &str) -> Result<Vec<u8>> {
     use std::io::Read;
-    let cap = SCHEMA_CAP.min(crate::http::json_max_size());
+    let cap = SCHEMA_CAP;
     crate::http::with_reader_status(&crate::http::Remote::Url(url.into()), true, |status, reader| {
         // An error answer is reported by its status, without reading its body.
         if !(200..300).contains(&status) {
@@ -428,7 +463,8 @@ fn parse_impl(
             // The layer keeps a north/east CRS that terrio holds in east/north order.
             crate::warnings::warn(format!(
                 "GML: layer {name} keeps its north/east coordinates in file order (SWAP_COORDINATES or \
-                 INVERT_AXIS_ORDER_IF_LAT_LONG); its CRS no longer describes their order: set the intended CRS with --s-srs before reprojecting"
+                 INVERT_AXIS_ORDER_IF_LAT_LONG); its CRS no longer describes their order: set the intended source CRS before \
+                 reprojecting (the CLI's --s-srs, or the source CRS argument of a reprojection in the bindings)"
             ));
         }
         // Forced (or disabled) swapping applies to every geometry alike: only the automatic swap
@@ -1319,6 +1355,19 @@ mod tests {
         // Identifier styles can mix when both describe the same effective E/N convention.
         let body = format!("{}{}", feature(&point("urn:ogc:def:crs:EPSG::7792", "1 2")), feature(&point("EPSG:7792", "3 4")));
         assert_eq!(parse(&xml::parse(&collection(&body)).unwrap(), None).unwrap()[0].features.len(), 2);
+    }
+
+    #[test]
+    fn non_default_options_keep_native_refusals_from_gdal() {
+        let refusal = || Error::Unsupported("GML: mixed coordinate axis conventions within a layer".into());
+        assert!(!keeps_native(&keep_native(refusal(), &GmlOpenOptions::default())));
+        let options = GmlOpenOptions { field_types: GmlFieldTypes::AlwaysString, ..GmlOpenOptions::default() };
+        let kept = keep_native(refusal(), &options);
+        assert!(keeps_native(&kept) && matches!(kept, Error::Unsupported(_)), "{kept}");
+        // A missing file and a caller error keep their own kind.
+        let missing = keep_native(std::io::Error::from(std::io::ErrorKind::NotFound).into(), &options);
+        assert!(matches!(missing, Error::Io(_)) && !keeps_native(&missing));
+        assert!(matches!(keep_native(Error::InvalidArgument("x".into()), &options), Error::InvalidArgument(_)));
     }
 
     #[test]

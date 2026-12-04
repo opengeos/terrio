@@ -96,6 +96,9 @@ fn forced_swap_reads_a_layer_that_mixes_axis_declarations() {
     );
     assert_eq!(first_vertices(&open(path, &[("SWAP_COORDINATES", "YES")]).unwrap()), EAST_NORTH);
     assert_eq!(first_vertices(&open(path, &[("SWAP_COORDINATES", "NO")]).unwrap()), NORTH_EAST);
+    // With options set, the refusal is final in every build: GDAL would read the file without them.
+    let error = open(path, &[("GML_FIELDTYPES", "ALWAYS_STRING")]).unwrap_err().to_string();
+    assert!(error.contains("mixed coordinate axis conventions") && error.ends_with("ignore the GML open options"), "{error}");
 }
 
 #[test]
