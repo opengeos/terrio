@@ -213,7 +213,7 @@ pub(crate) fn read(path: &str, driver: VectorDriver, options: &VectorOpenOptions
         VectorDriver::MapInfo if crate::formats::extension(path).as_deref() == Some("tab") => vec![tab::read(path)?],
         VectorDriver::MapInfo => vec![mapinfo::read(path)?],
         #[cfg(feature = "osm")]
-        VectorDriver::OSM => osm::read(path)?,
+        VectorDriver::OSM => osm::read(path, &options.layers)?,
         #[cfg(feature = "hecras")]
         VectorDriver::HECRAS => crate::drivers::hecras::driver::read(path, options)?,
         _ => return Ok(None),
@@ -293,7 +293,7 @@ pub(crate) fn read_bytes(bytes: Vec<u8>, name: &str, driver: VectorDriver, optio
         VectorDriver::KMZ => kml::parse_kmz(bytes, stem)?,
         VectorDriver::TopoJSON => topojson::parse(&bytes)?,
         #[cfg(feature = "osm")]
-        VectorDriver::OSM => osm::parse(bytes)?,
+        VectorDriver::OSM => osm::parse(bytes, &options.layers)?,
         #[cfg(feature = "sqlite")]
         VectorDriver::GPKG => gpkg_read::parse(bytes, &[])?,
         #[cfg(feature = "hecras")]

@@ -520,23 +520,35 @@ fn relation_layer(rtype: Option<&str>) -> usize {
     }
 }
 
-/// Reads an OSM file, PBF (`.osm.pbf`) or XML (`.osm`), into GDAL's five layers.
-pub fn read(path: &str) -> Result<Vec<Layer>> {
+/// Reads an OSM file, PBF (`.osm.pbf`) or XML (`.osm`), into GDAL's five layers. Of a PBF file,
+/// a name of `layers` not among the five is refused after its header blob, before its data is
+/// read, and when it is sorted by type then id, only the `layers` named (all when none) get their
+/// features.
+pub fn read(path: &str, layers: &[String]) -> Result<Vec<Layer>> {
     let mut file = std::fs::File::open(path)?;
-    if is_sorted_pbf(&mut file)
-        && let Some(layers) = read_sorted_layers(&mut file)?
-    {
-        return Ok(layers);
+    if let Some(sorted) = pbf_header(&mut file) {
+        let mask = layer_mask(layers)?;
+        if sorted && let Some(layers) = read_sorted_layers(&mut file, mask)? {
+            return Ok(layers);
+        }
     }
     let bytes = std::fs::read(path)?;
-    if is_xml(&bytes) { parse_xml(&bytes) } else { parse(bytes) }
+    if is_xml(&bytes) { parse_xml(&bytes) } else { parse(bytes, layers) }
 }
 
-/// GDAL's five layers of a PBF file sorted by type then id; `None` for other files, those that
-/// say they are sorted but are not among them (the reader holding everything reads those).
-fn read_sorted_layers(input: &mut dyn PbfInput) -> Result<Option<Vec<Layer>>> {
+/// The layers named (all when none) among GDAL's five, as `open_vector` selects them.
+fn layer_mask(layers: &[String]) -> Result<[bool; 5]> {
+    let names = SPECS.map(|s| s.name);
+    let selected = crate::dataset::layer_selection(layers, &names, None, false)?;
+    Ok(std::array::from_fn(|l| selected[l]))
+}
+
+/// GDAL's five layers of a PBF file sorted by type then id, those not `wanted` empty; `None` for
+/// other files, those that say they are sorted but are not among them (the reader holding
+/// everything reads those).
+fn read_sorted_layers(input: &mut dyn PbfInput, wanted: [bool; 5]) -> Result<Option<Vec<Layer>>> {
     let mut layers: Vec<Layer> = SPECS.iter().map(Spec::layer).collect();
-    let sorted = read_sorted_pbf(input, [true; 5], &mut |l, features| {
+    let sorted = read_sorted_pbf(input, wanted, &mut |l, features| {
         layers[l].features.extend(features);
         Ok(())
     });
@@ -578,13 +590,16 @@ fn grid(v: f64) -> f64 {
     (v * 1e7 + 0.5).floor() as i64 as f64 / 1e7
 }
 
-/// Parses an OSM PBF file held in memory into GDAL's five layers.
-pub fn parse(bytes: Vec<u8>) -> Result<Vec<Layer>> {
+/// Parses an OSM file held in memory into GDAL's five layers; see [`read`] for `layers`.
+pub fn parse(bytes: Vec<u8>, layers: &[String]) -> Result<Vec<Layer>> {
     if is_xml(&bytes) {
         return parse_xml(&bytes);
     }
-    if let Some(layers) = read_sorted_layers(&mut std::io::Cursor::new(&bytes))? {
-        return Ok(layers);
+    if let Some(sorted) = pbf_header(&mut std::io::Cursor::new(&bytes)) {
+        let mask = layer_mask(layers)?;
+        if sorted && let Some(layers) = read_sorted_layers(&mut std::io::Cursor::new(&bytes), mask)? {
+            return Ok(layers);
+        }
     }
     parse_any_order(bytes)
 }
@@ -594,7 +609,7 @@ fn parse_any_order(bytes: Vec<u8>) -> Result<Vec<Layer>> {
     let (spans, _) = blob_spans(&mut std::io::Cursor::new(&bytes))?;
     let mut b = Builder::new();
     for span in spans {
-        pbf::decode(&bytes[span.start as usize..span.end as usize], &mut |obj| {
+        pbf::decode(&bytes[span.start as usize..span.end as usize], pbf::Decode::ALL, &mut |obj| {
             match obj {
                 OsmObj::Node(n) => {
                     let (point, stored) = node_coords(n.decimicro_lon, n.decimicro_lat);
@@ -602,6 +617,7 @@ fn parse_any_order(bytes: Vec<u8>) -> Result<Vec<Layer>> {
                 }
                 OsmObj::Way(w) => b.way(w.id, w.nodes, &tag_list(&w.tags)),
                 OsmObj::Relation(r) => b.relations.push(r),
+                OsmObj::SkippedWay | OsmObj::SkippedRelation => unreachable!("everything is decoded"),
             }
             Ok(())
         })?;
@@ -838,16 +854,16 @@ impl<T: std::io::Read + std::io::Seek> PbfInput for T {}
 
 /// The spans of a PBF file's data blobs (each with its length prefix and header, as
 /// the block decoder reads them), and whether its header says it is sorted by type then id. Only
-/// the blob headers (and the file header) are read.
+/// the blob headers (and the file header) are read: unbuffered, as a buffer would read on into
+/// each blob.
 fn blob_spans(r: &mut dyn PbfInput) -> Result<(Vec<std::ops::Range<u64>>, bool)> {
-    use std::io::{Read, SeekFrom};
+    use std::io::SeekFrom;
     let bad = pbf::bad;
     let len = r.seek(SeekFrom::End(0))?;
     if len == 0 {
         return Err(super::document_error("OSM", "empty input has no XML root or PBF header"));
     }
     r.seek(SeekFrom::Start(0))?;
-    let mut r = std::io::BufReader::with_capacity(1 << 16, r);
     let mut spans = Vec::new();
     let mut sorted = false;
     let mut saw_header = false;
@@ -878,7 +894,7 @@ fn blob_spans(r: &mut dyn PbfInput) -> Result<(Vec<std::ops::Range<u64>>, bool)>
         match kind {
             b"OSMData" => {
                 spans.push(o..end);
-                r.seek_relative(size as i64)?;
+                r.seek(SeekFrom::Start(end))?;
             }
             b"OSMHeader" => {
                 let mut blob = vec![0u8; size as usize];
@@ -886,7 +902,9 @@ fn blob_spans(r: &mut dyn PbfInput) -> Result<(Vec<std::ops::Range<u64>>, bool)>
                 sorted = pbf::header_sorted(&blob)?;
                 saw_header = true;
             }
-            _ => r.seek_relative(size as i64)?,
+            _ => {
+                r.seek(SeekFrom::Start(end))?;
+            }
         }
         o = end;
     }
@@ -1080,23 +1098,34 @@ impl NodeStore {
 }
 
 /// What a block of a sorted file holds: its nodes `(id, lon, lat)` in decimicro degrees, its
-/// points (when wanted), its ways, and what kinds of objects it has.
+/// points (when wanted), its ways (when decoded), and what kinds of objects it has.
 struct Block {
     nodes: Vec<(i64, i32, i32)>,
     points: Vec<Feature>,
     ways: Vec<pbf::Way>,
     has_nodes: bool,
+    has_ways: bool,
     has_relations: bool,
     out_of_order: bool,
 }
 
-fn read_block(span: &[u8], points: bool, schema: &wbvector::Schema) -> Result<Block> {
-    let mut b =
-        Block { nodes: Vec::new(), points: Vec::new(), ways: Vec::new(), has_nodes: false, has_relations: false, out_of_order: false };
-    pbf::decode(span, &mut |obj| {
+/// A block of a sorted file, its points built when wanted, its ways decoded when `ways`; its
+/// relations are not decoded (those wanted are read before, see [`read_sorted_pbf`]).
+fn read_block(span: &[u8], points: bool, ways: bool, schema: &wbvector::Schema) -> Result<Block> {
+    let mut b = Block {
+        nodes: Vec::new(),
+        points: Vec::new(),
+        ways: Vec::new(),
+        has_nodes: false,
+        has_ways: false,
+        has_relations: false,
+        out_of_order: false,
+    };
+    let what = pbf::Decode { node_tags: points, ways, relations: false };
+    pbf::decode(span, what, &mut |obj| {
         match obj {
             OsmObj::Node(nd) => {
-                b.out_of_order |= !b.ways.is_empty() || b.has_relations;
+                b.out_of_order |= b.has_ways || b.has_relations;
                 b.has_nodes = true;
                 b.nodes.push((nd.id, nd.decimicro_lon, nd.decimicro_lat));
                 if points {
@@ -1108,11 +1137,14 @@ fn read_block(span: &[u8], points: bool, schema: &wbvector::Schema) -> Result<Bl
                     }
                 }
             }
-            OsmObj::Way(w) => {
+            OsmObj::Way(_) | OsmObj::SkippedWay => {
                 b.out_of_order |= b.has_relations;
-                b.ways.push(w);
+                b.has_ways = true;
+                if let OsmObj::Way(w) = obj {
+                    b.ways.push(w);
+                }
             }
-            OsmObj::Relation(_) => b.has_relations = true,
+            OsmObj::Relation(_) | OsmObj::SkippedRelation => b.has_relations = true,
         }
         Ok(())
     })?;
@@ -1326,6 +1358,12 @@ fn relation_chunks<'r>(
 /// Whether a PBF file says it is sorted by type then id, so that [`read_sorted_pbf`] reads it:
 /// only its first blob, the file header, is read. `false` for other files (OSM XML, vector tiles).
 pub(crate) fn is_sorted_pbf(input: &mut dyn PbfInput) -> bool {
+    pbf_header(input) == Some(true)
+}
+
+/// Whether the first blob of a PBF file, its file header, says the file is sorted by type then id;
+/// `None` for files that do not start with an OpenStreetMap header (OSM XML, vector tiles).
+fn pbf_header(input: &mut dyn PbfInput) -> Option<bool> {
     let mut header = || -> Option<bool> {
         input.seek(std::io::SeekFrom::Start(0)).ok()?;
         let mut prefix = [0u8; 4];
@@ -1351,7 +1389,7 @@ pub(crate) fn is_sorted_pbf(input: &mut dyn PbfInput) -> bool {
         input.read_exact(&mut blob).ok()?;
         pbf::header_sorted(&blob).ok()
     };
-    header().unwrap_or(false)
+    header()
 }
 
 /// The schemas of GDAL's five layers (no features).
@@ -1384,6 +1422,8 @@ pub(crate) fn read_sorted_pbf(
     let unsorted = || Error::InvalidData(UNSORTED.into());
     let schemas: Vec<wbvector::Schema> = SPECS.iter().map(|s| s.layer().schema).collect();
     let need_relations = wanted[2] || wanted[3] || wanted[4];
+    // Nodes are kept, and ways decoded, for the layers other than `points`.
+    let need_ways = need_relations || wanted[1];
 
     // The relations, from the blocks at the end, and the ways they use.
     let mut tail: Vec<Vec<Relation>> = Vec::new();
@@ -1392,10 +1432,18 @@ pub(crate) fn read_sorted_pbf(
         while last > 0 {
             let mut rels = Vec::new();
             let mut only_relations = true;
-            pbf::decode(&read_spans(input, &spans[last - 1..last])?, &mut |obj| {
+            // The nodes and ways of the block before the relations are read with the others.
+            let what = pbf::Decode { node_tags: false, ways: false, relations: true };
+            pbf::decode(&read_spans(input, &spans[last - 1..last])?, what, &mut |obj| {
                 match obj {
-                    OsmObj::Relation(r) => rels.push(r),
-                    _ => only_relations = false,
+                    OsmObj::Relation(r) => {
+                        let rtype = r.tags.iter().find(|(k, _)| k.as_ref() == "type").map(|(_, v)| v.as_ref());
+                        if wanted[relation_layer(rtype)] {
+                            rels.push(r);
+                        }
+                    }
+                    OsmObj::SkippedRelation => unreachable!("relations are decoded"),
+                    OsmObj::Node(_) | OsmObj::SkippedWay | OsmObj::Way(_) => only_relations = false,
                 }
                 Ok(())
             })?;
@@ -1418,6 +1466,7 @@ pub(crate) fn read_sorted_pbf(
     // Candidate areas wait for the relations in a temporary file.
     let mut areas = std::io::BufWriter::with_capacity(1 << 20, super::spill()?);
     let (mut in_ways, mut in_relations) = (false, false);
+    let mut last_node = None;
     let batch = (crate::par::threads().max(1) * 2).min(MAX_BLOCKS);
     // Blocks from `last` on hold only relations; the one before, the last read here, may hold the
     // first relations too (read above).
@@ -1429,35 +1478,38 @@ pub(crate) fn read_sorted_pbf(
         let base = spans[i].start;
         let blocks = crate::par::map_range(n, |k| {
             let span = &spans[i + k];
-            read_block(&bytes[(span.start - base) as usize..(span.end - base) as usize], wanted[0], &schemas[0])
+            read_block(&bytes[(span.start - base) as usize..(span.end - base) as usize], wanted[0], need_ways, &schemas[0])
         });
         for (k, block) in blocks.into_iter().enumerate() {
             let block = block?;
             let at_relations = need_relations && i + k + 1 == end;
-            let has_ways = !block.ways.is_empty();
             if block.out_of_order
                 || (block.has_nodes && in_ways)
-                || ((block.has_nodes || has_ways) && in_relations)
+                || ((block.has_nodes || block.has_ways) && in_relations)
                 || (block.has_relations && need_relations && !at_relations)
             {
                 return Err(unsorted());
             }
             in_relations |= block.has_relations;
             for &(id, lon, lat) in &block.nodes {
-                if !nodes.push(id, lon, lat)? {
+                if last_node.is_some_and(|prev| id <= prev) {
                     return Err(unsorted());
+                }
+                last_node = Some(id);
+                if need_ways {
+                    nodes.push(id, lon, lat)?;
                 }
             }
             if !block.points.is_empty() {
                 emit(0, block.points)?;
             }
+            if block.has_ways && !in_ways {
+                nodes.bytes.seal()?;
+                in_ways = true;
+            }
             if block.ways.is_empty() {
                 continue;
             }
-            if !in_ways {
-                nodes.bytes.seal()?;
-            }
-            in_ways = true;
             let ways = block.ways;
             // Each node looked up reads a page of the node store's mapping, which stays in the
             // process's memory until released: released every few hundred ways, by whichever
@@ -1572,7 +1624,7 @@ mod tests {
         let zstd = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0, 1, 0, 0];
         let blob = Msg::default().bytes(7, &zstd).int(2, 0);
         let file = fileblock("OSMHeader", &blob.0);
-        assert!(parse(file).err().unwrap().to_string().contains("unsupported blob compression"));
+        assert!(parse(file, &[]).err().unwrap().to_string().contains("unsupported blob compression"));
     }
 
     #[test]
@@ -1580,7 +1632,7 @@ mod tests {
         assert!(!pbf::header_sorted(&[]).unwrap());
         let file = fileblock("OSMHeader", &[]);
         assert!(!is_sorted_pbf(&mut std::io::Cursor::new(&file)));
-        assert_eq!(parse(file).unwrap().iter().map(Layer::len).collect::<Vec<_>>(), [0; 5]);
+        assert_eq!(parse(file, &[]).unwrap().iter().map(Layer::len).collect::<Vec<_>>(), [0; 5]);
         assert!(decoded(&fileblock("OSMData", &[])).is_err());
     }
 
@@ -1643,7 +1695,7 @@ mod tests {
             <way id="2"><tag k="building" v="yes"/><nd ref="1"/><nd ref="4"/><nd ref="2"/><nd ref="5"/><nd ref="1"/></way>
             <relation id="7"><member type="node" ref="3" role=""/><tag k="type" v="site"/></relation>
             </osm>"#;
-        let layers = parse(xml.as_bytes().to_vec()).unwrap();
+        let layers = parse(xml.as_bytes().to_vec(), &[]).unwrap();
         let counts: Vec<usize> = layers.iter().map(Layer::len).collect();
         assert_eq!(counts, [1, 1, 0, 1, 1]);
         let tags = layers[0].schema.len() - 1;
@@ -1668,7 +1720,7 @@ mod tests {
         }
         for path in files {
             let bytes = std::fs::read(&path).unwrap();
-            let sorted = read_sorted_layers(&mut std::io::Cursor::new(&bytes)).unwrap().expect("a sorted file");
+            let sorted = read_sorted_layers(&mut std::io::Cursor::new(&bytes), [true; 5]).unwrap().expect("a sorted file");
             let any = parse_any_order(bytes).unwrap();
             for (a, b) in sorted.iter().zip(&any) {
                 assert_eq!((a.name.as_str(), a.len()), (b.name.as_str(), b.len()), "{}", path.display());
@@ -1736,7 +1788,7 @@ mod tests {
 
     fn decoded(bytes: &[u8]) -> Result<Vec<OsmObj>> {
         let mut out = Vec::new();
-        pbf::decode(bytes, &mut |o| {
+        pbf::decode(bytes, pbf::Decode::ALL, &mut |o| {
             out.push(o);
             Ok(())
         })?;
@@ -1835,6 +1887,30 @@ mod tests {
         }
         let block = primitive(Msg::default().bytes(1, &node().int(8, zz(i64::MAX)).0)).int(17, 1000);
         assert!(decoded(&fileblock("OSMData", &Msg::default().bytes(1, &block.0).0)).is_err());
+    }
+
+    /// Dense node tags not decoded are still checked: an index past the string table is refused.
+    #[test]
+    fn dense_node_tags_not_decoded_are_checked() {
+        let dense = |kv: &[u64]| {
+            let group = Msg::default().bytes(2, &Msg::default().packed(1, &[zz(1)]).packed(8, &[0]).packed(9, &[0]).packed(10, kv).0);
+            fileblock("OSMData", &Msg::default().bytes(1, &primitive(group).0).0)
+        };
+        let without_tags = |span: &[u8]| {
+            let mut tags = Vec::new();
+            pbf::decode(span, pbf::Decode { node_tags: false, ways: true, relations: true }, &mut |o| {
+                if let OsmObj::Node(n) = o {
+                    tags.push(n.tags.len());
+                }
+                Ok(())
+            })
+            .map(|()| tags)
+        };
+        assert_eq!(without_tags(&dense(&[1, 2, 0])).unwrap(), [0]);
+        for kv in [&[1, 4, 0][..], &[4, 1, 0], &[1, 2]] {
+            assert!(decoded(&dense(kv)).is_err(), "{kv:?}");
+            assert!(without_tags(&dense(kv)).is_err(), "{kv:?}");
+        }
     }
 
     #[test]
@@ -2028,13 +2104,14 @@ mod tests {
         assert!(pbf::header_sorted(&compressed(&header.0)).unwrap());
         let file = fileblock("OSMHeader", &compressed(&header.0));
         assert!(is_sorted_pbf(&mut std::io::Cursor::new(&file)));
-        assert_eq!(parse(file).unwrap().iter().map(Layer::len).collect::<Vec<_>>(), [0; 5]);
+        assert_eq!(parse(file, &[]).unwrap().iter().map(Layer::len).collect::<Vec<_>>(), [0; 5]);
     }
 
     /// A PBF file of blocks, each a list of groups (nodes, ways or relations), sorted by type then
     /// id as its header says.
     fn pbf(blocks: &[Vec<Msg>]) -> Vec<u8> {
-        let strings = ["", "building", "yes", "highway", "residential", "type", "multipolygon", "name", "lake", "outer"];
+        let strings =
+            ["", "building", "yes", "highway", "residential", "type", "multipolygon", "name", "lake", "outer", "route", "restriction"];
         let table = strings.iter().fold(Msg::default(), |m, s| m.bytes(1, s.as_bytes()));
         let mut out = Vec::new();
         let mut blob = |kind: &str, data: Vec<u8>| {
@@ -2078,7 +2155,7 @@ mod tests {
             let (n, w, r) = objects();
             pbf(&[vec![n], vec![w], vec![r]])
         };
-        let expected = read_sorted_layers(&mut std::io::Cursor::new(&separate)).unwrap().unwrap();
+        let expected = read_sorted_layers(&mut std::io::Cursor::new(&separate), [true; 5]).unwrap().unwrap();
         assert_eq!(expected.iter().map(Layer::len).collect::<Vec<_>>(), [0, 1, 0, 1, 0]);
         let mixed: Vec<Vec<u8>> = vec![
             {
@@ -2095,7 +2172,7 @@ mod tests {
             },
         ];
         for (k, bytes) in mixed.iter().enumerate() {
-            let sorted = read_sorted_layers(&mut std::io::Cursor::new(bytes)).unwrap().unwrap();
+            let sorted = read_sorted_layers(&mut std::io::Cursor::new(bytes), [true; 5]).unwrap().unwrap();
             let any = parse_any_order(bytes.clone()).unwrap();
             let content = |l: &Layer| l.features.iter().map(|f| (f.fid, f.attributes.clone(), f.geometry.clone())).collect::<Vec<_>>();
             for ((a, b), c) in sorted.iter().zip(&any).zip(&expected) {
@@ -2115,8 +2192,8 @@ mod tests {
             let (n, w, r) = objects();
             parse_any_order(pbf(&[vec![n], vec![w], vec![r]])).unwrap()
         };
-        assert!(read_sorted_layers(&mut std::io::Cursor::new(&ways_first)).unwrap().is_none());
-        let read = parse(ways_first).unwrap();
+        assert!(read_sorted_layers(&mut std::io::Cursor::new(&ways_first), [true; 5]).unwrap().is_none());
+        let read = parse(ways_first, &[]).unwrap();
         let content = |l: &Layer| l.features.iter().map(|f| (f.fid, f.attributes.clone(), f.geometry.clone())).collect::<Vec<_>>();
         for (a, b) in read.iter().zip(&expected) {
             assert_eq!(content(a), content(b), "{}", a.name);
@@ -2149,36 +2226,113 @@ mod tests {
         assert!(target.exists());
     }
 
-    /// A layer read alone (its relations built, the others skipped) has the features it has when
-    /// every layer is read.
+    /// [`objects`] with a feature in every layer: node 6, tagged with a name (a point), a route
+    /// using the street (a multilinestring) and a restriction using node 5 and the street (an
+    /// other relation).
+    fn objects_of_every_layer() -> (Msg, Msg, Msg) {
+        let (nodes, ways, relations) = objects();
+        let named = Msg::default().int(1, zz(6)).packed(2, &[7]).packed(3, &[8]).int(8, zz(2_000)).int(9, zz(3_000));
+        let route = Msg::default().int(1, 21).packed(2, &[5]).packed(3, &[10]).packed(8, &[0]).packed(9, &[zz(11)]).packed(10, &[1]);
+        let restriction =
+            Msg::default().int(1, 22).packed(2, &[5]).packed(3, &[11]).packed(8, &[0, 0]).packed(9, &[zz(5), zz(6)]).packed(10, &[0, 1]);
+        (nodes.bytes(1, &named.0), ways, relations.bytes(4, &route.0).bytes(4, &restriction.0))
+    }
+
+    /// Any set of layers read together (as conversions read them) has the features those layers
+    /// have when every layer is read, and the others none.
     #[test]
-    fn layers_read_alone_match_all_layers() {
+    fn layer_sets_read_alone_match_all_layers() {
         let bytes = {
-            let (n, w, r) = objects();
+            let (n, w, r) = objects_of_every_layer();
             pbf(&[vec![n], vec![w], vec![r]])
         };
-        let mut all: Vec<Vec<Feature>> = vec![Vec::new(); 5];
-        read_sorted_pbf(&mut std::io::Cursor::new(&bytes), [true; 5], &mut |l, f| {
-            all[l].extend(f);
+        let content = |fs: &[Feature]| fs.iter().map(|f| (f.fid, f.attributes.clone(), f.geometry.clone())).collect::<Vec<_>>();
+        let read = |wanted: [bool; 5]| {
+            let mut out: Vec<Vec<Feature>> = vec![Vec::new(); 5];
+            assert!(
+                read_sorted_pbf(&mut std::io::Cursor::new(&bytes), wanted, &mut |k, f| {
+                    out[k].extend(f);
+                    Ok(())
+                })
+                .unwrap()
+            );
+            out
+        };
+        let all = read([true; 5]);
+        assert_eq!(all.iter().map(Vec::len).collect::<Vec<_>>(), [1; 5]);
+        for set in 1..32 {
+            let wanted: [bool; 5] = std::array::from_fn(|l| set & (1 << l) != 0);
+            let alone = read(wanted);
+            for l in 0..5 {
+                let expected = if wanted[l] { content(&all[l]) } else { Vec::new() };
+                assert_eq!(content(&alone[l]), expected, "layer {l} with {wanted:?} wanted");
+            }
+        }
+    }
+
+    /// A read of the `points` layer reads each byte of a file once, but for the headers of its
+    /// data blobs (here 3 of at most 20 bytes), read once more where its blobs are listed.
+    #[test]
+    fn points_read_reads_the_file_once() {
+        struct Counted<'a> {
+            inner: std::io::Cursor<&'a [u8]>,
+            read: usize,
+        }
+        impl std::io::Read for Counted<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(out)?;
+                self.read += n;
+                Ok(n)
+            }
+        }
+        impl std::io::Seek for Counted<'_> {
+            fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(position)
+            }
+        }
+        let (n, w, r) = objects_of_every_layer();
+        let bytes = pbf(&[vec![n], vec![w], vec![r]]);
+        let mut input = Counted { inner: std::io::Cursor::new(&bytes), read: 0 };
+        let mut points = 0;
+        read_sorted_pbf(&mut input, [true, false, false, false, false], &mut |_, f| {
+            points += f.len();
             Ok(())
         })
         .unwrap();
-        for l in 0..5 {
-            let mut wanted = [false; 5];
-            wanted[l] = true;
-            let mut alone: Vec<Vec<Feature>> = vec![Vec::new(); 5];
-            read_sorted_pbf(&mut std::io::Cursor::new(&bytes), wanted, &mut |k, f| {
-                alone[k].extend(f);
-                Ok(())
-            })
-            .unwrap();
-            let content = |fs: &[Feature]| fs.iter().map(|f| (f.fid, f.attributes.clone(), f.geometry.clone())).collect::<Vec<_>>();
-            for k in 0..5 {
-                let expected = if k == l { content(&all[k]) } else { Vec::new() };
-                assert_eq!(content(&alone[k]), expected, "layer {k} with {l} wanted");
-            }
-        }
-        assert_eq!(all[3].len(), 1);
+        assert_eq!(points, 1);
+        assert!(input.read <= bytes.len() + 3 * 20, "{} bytes read of {}", input.read, bytes.len());
+    }
+
+    /// A read of the `points` layer does not decode ways (nor relations): a malformed way, which
+    /// the `lines` layer reports, does not stop it.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn points_read_does_not_decode_ways() {
+        let (n, w, r) = objects_of_every_layer();
+        let overflowing = Msg::default().int(1, 12).packed(8, &[zz(i64::MAX), zz(1)]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map.osm.pbf");
+        std::fs::write(&path, pbf(&[vec![n], vec![w.bytes(3, &overflowing.0)], vec![r]])).unwrap();
+        let open = |layer: &str| {
+            let options = crate::VectorOpenOptions { layers: vec![layer.into()], ..Default::default() };
+            crate::open_vector(path.to_str().unwrap(), &options)
+        };
+        let points = open("points").unwrap();
+        assert_eq!(points.layers.iter().map(|l| (l.name.as_str(), l.len())).collect::<Vec<_>>(), [("points", 1)]);
+        // The refusals are this reader's: with the `gdal` feature, `open_vector` would hand them
+        // to GDAL, which reads the malformed way.
+        let native = |layer: &str| read(path.to_str().unwrap(), &[layer.to_string()]);
+        assert!(native("lines").is_err());
+        // A name not among the layers is refused before its data is read, sorted or not.
+        let error = native("pionts").unwrap_err().to_string();
+        assert!(error.starts_with("no layer named pionts (layers: points, lines,"), "{error}");
+        let bytes = std::fs::read(&path).unwrap();
+        let at = bytes.windows(17).position(|w| w == b"Sort.Type_then_ID").unwrap();
+        let mut unsorted = bytes.clone();
+        unsorted[at..at + 17].copy_from_slice(b"Sort.Type_then_XX");
+        std::fs::write(&path, &unsorted).unwrap();
+        let error = native("pionts").unwrap_err().to_string();
+        assert!(error.starts_with("no layer named pionts (layers: points, lines,"), "{error}");
     }
 
     /// Relations are built in chunks of at most 8192, and of at most about four million member
