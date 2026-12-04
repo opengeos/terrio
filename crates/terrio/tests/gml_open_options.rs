@@ -225,6 +225,11 @@ fn xsd_names_the_schema_instead_of_the_sidecar() {
     #[cfg(unix)]
     {
         assert!(open(path, &[("XSD", "/dev/null")]).unwrap_err().to_string().contains("not a regular file"));
+        // A socket fails to open (ENXIO), as a directory does on Windows: the error still names it.
+        let socket = dir.path().join("schema.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let error = open(path, &[("XSD", socket.to_str().unwrap())]).unwrap_err().to_string();
+        assert!(error.contains("not a regular file ("), "{error}");
         // A FIFO is refused before it is opened: opening it would wait for a writer.
         let fifo = dir.path().join("schema.fifo");
         if std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|status| status.success()) {
