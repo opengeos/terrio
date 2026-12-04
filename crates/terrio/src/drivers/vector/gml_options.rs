@@ -95,7 +95,7 @@ impl GmlOpenOptions {
                 }
             }
             "INVERT_AXIS_ORDER_IF_LAT_LONG" | "GML_INVERT_AXIS_ORDER_IF_LAT_LONG" => {
-                self.invert_axis_order_if_lat_long = crate::tiles::parse_bool(value)
+                self.invert_axis_order_if_lat_long = crate::tiles::parse_bool(&upper)
                     .map_err(|_| Error::InvalidArgument(format!("{key} must be YES or NO, not '{value}'")))?;
             }
             "GML_FIELDTYPES" => {

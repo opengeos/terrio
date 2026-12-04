@@ -115,10 +115,6 @@ pub(crate) fn keep_native(error: Error, options: &GmlOpenOptions) -> Error {
         Error::InvalidData(message) => Error::InvalidData(format!("{message}{OPTIONS_KEEP_NATIVE}")),
         Error::Unsupported(message) => Error::Unsupported(format!("{message}{OPTIONS_KEEP_NATIVE}")),
         Error::Crs(message) => Error::Crs(format!("{message}{OPTIONS_KEEP_NATIVE}")),
-        Error::Vector(e) => Error::InvalidData(format!("{e}{OPTIONS_KEEP_NATIVE}")),
-        Error::Io(e) if e.kind() != std::io::ErrorKind::NotFound && !crate::error::is_http_io(&e) => {
-            Error::InvalidData(format!("{e}{OPTIONS_KEEP_NATIVE}"))
-        }
         error => error,
     }
 }
@@ -137,6 +133,10 @@ const SCHEMA_CAP: u64 = 16 << 20;
 fn read_local_schema(path: &str) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
+    // A FIFO or device could block the read forever, whatever the cap.
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
     let mut bytes = Vec::new();
     file.by_ref().take(SCHEMA_CAP + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > SCHEMA_CAP {
@@ -269,9 +269,10 @@ fn parse_impl(
         // depends on unavailable imports. A WFS read supplies a strict compiled model.
         let owned = match xsd.map(|schema| ApplicationSchema::compile(schema, &name)).transpose() {
             Err(error @ Error::ResourceLimit(_)) => return Err(error),
-            Err(error) => {
+            Err(_) => {
                 if options.xsd.is_some() {
-                    crate::warnings::warn(format!("GML: the XSD schema does not describe {name} ({error}); inferring its fields"));
+                    // The compiler's diagnostic is left out: it quotes names from a caller-chosen file.
+                    crate::warnings::warn(format!("GML: the XSD schema does not describe {name}; inferring its fields"));
                 }
                 None
             }
@@ -459,14 +460,6 @@ fn parse_impl(
         let authority_north_east =
             srs_name.is_some_and(authority_axis_order) && srs.as_ref().is_some_and(SpatialRef::has_north_east_axis_order);
         let swap = options.swaps(authority_north_east);
-        if authority_north_east && !swap {
-            // The layer keeps a north/east CRS that terrio holds in east/north order.
-            crate::warnings::warn(format!(
-                "GML: layer {name} keeps its north/east coordinates in file order (SWAP_COORDINATES or \
-                 INVERT_AXIS_ORDER_IF_LAT_LONG); its CRS no longer describes their order: set the intended source CRS before \
-                 reprojecting (the CLI's --s-srs, or the source CRS argument of a reprojection in the bindings)"
-            ));
-        }
         // Forced (or disabled) swapping applies to every geometry alike: only the automatic swap
         // needs one declared axis convention per layer.
         let convention = options.follows_declared_axes().then_some(authority_north_east);
@@ -476,13 +469,22 @@ fn parse_impl(
         }
         // One layer uses one coordinate convention. Refuse conflicting declarations,
         // including nested geometry members, before applying its shared XY normalization.
+        let mut north_east_declared = authority_north_east;
         for raw in &raws {
             if let Some(node) = raw.geometry {
-                check_geometry_reference(node, srs_name, srs.as_ref(), convention)?;
+                check_geometry_reference(node, srs_name, srs.as_ref(), convention, &mut north_east_declared)?;
                 if dimension == 3 {
                     validate_geometry_dimensions(node, dimension)?;
                 }
             }
+        }
+        if north_east_declared && !swap {
+            // The layer keeps a north/east CRS that terrio holds in east/north order.
+            crate::warnings::warn(format!(
+                "GML: layer {name} keeps its north/east coordinates in file order (SWAP_COORDINATES or \
+                 INVERT_AXIS_ORDER_IF_LAT_LONG); its CRS no longer describes their order: set the intended source CRS before \
+                 reprojecting (the CLI's --s-srs, or the source CRS argument of a reprojection in the bindings)"
+            ));
         }
         let mut reading = prescan.clone().map(Inference::from_states);
         let mut subs: Vec<Vec<Sub<'_>>> = vec![Vec::new(); fields.len()];
@@ -607,12 +609,14 @@ fn validate_coordinate_dimensions(node: &Element, dimension: usize) -> Result<()
 }
 
 /// Refuses a geometry whose CRS differs from the layer's, or, when `convention` gives the layer's
-/// declared north/east authority order, whose declared axis order differs from it.
+/// declared north/east authority order, whose declared axis order differs from it. Sets
+/// `north_east_declared` when a differing reference declares north/east authority order.
 fn check_geometry_reference(
     node: &Element,
     reference: Option<&str>,
     layer_srs: Option<&SpatialRef>,
     convention: Option<bool>,
+    north_east_declared: &mut bool,
 ) -> Result<()> {
     if let Some(name) = node.attr("srsName")
         && Some(name) != reference
@@ -623,7 +627,9 @@ fn check_geometry_reference(
         if !layer_srs.same_as(&srs) {
             return Err(Error::Unsupported("GML: mixed coordinate reference systems within a layer".into()));
         }
-        if convention.is_some_and(|north_east| (authority_axis_order(name) && srs.has_north_east_axis_order()) != north_east) {
+        let north_east = authority_axis_order(name) && srs.has_north_east_axis_order();
+        *north_east_declared |= north_east;
+        if convention.is_some_and(|convention| north_east != convention) {
             return Err(Error::Unsupported(
                 "GML: mixed coordinate axis conventions within a layer; set SWAP_COORDINATES=YES or NO to read them as one convention"
                     .into(),
@@ -631,7 +637,7 @@ fn check_geometry_reference(
         }
     }
     for child in &node.children {
-        check_geometry_reference(child, reference, layer_srs, convention)?;
+        check_geometry_reference(child, reference, layer_srs, convention, north_east_declared)?;
     }
     Ok(())
 }
@@ -1364,9 +1370,9 @@ mod tests {
         let options = GmlOpenOptions { field_types: GmlFieldTypes::AlwaysString, ..GmlOpenOptions::default() };
         let kept = keep_native(refusal(), &options);
         assert!(keeps_native(&kept) && matches!(kept, Error::Unsupported(_)), "{kept}");
-        // A missing file and a caller error keep their own kind.
-        let missing = keep_native(std::io::Error::from(std::io::ErrorKind::NotFound).into(), &options);
-        assert!(matches!(missing, Error::Io(_)) && !keeps_native(&missing));
+        // I/O and caller errors keep their own kind.
+        let denied = keep_native(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(), &options);
+        assert!(matches!(denied, Error::Io(_)) && !keeps_native(&denied));
         assert!(matches!(keep_native(Error::InvalidArgument("x".into()), &options), Error::InvalidArgument(_)));
     }
 

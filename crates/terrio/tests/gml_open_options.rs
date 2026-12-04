@@ -99,6 +99,14 @@ fn forced_swap_reads_a_layer_that_mixes_axis_declarations() {
     // With options set, the refusal is final in every build: GDAL would read the file without them.
     let error = open(path, &[("GML_FIELDTYPES", "ALWAYS_STRING")]).unwrap_err().to_string();
     assert!(error.contains("mixed coordinate axis conventions") && error.ends_with("ignore the GML open options"), "{error}");
+
+    // A URN geometry after a short first name is flagged too when it stays in file order.
+    let first = text.find("urn:ogc:def:crs:EPSG::2180").unwrap();
+    let path = dir.path().join("short_first.gml");
+    std::fs::write(&path, format!("{}EPSG:2180{}", &text[..first], &text[first + "urn:ogc:def:crs:EPSG::2180".len()..])).unwrap();
+    terrio::warnings::take();
+    open(path.to_str().unwrap(), &[("SWAP_COORDINATES", "NO")]).unwrap();
+    assert!(terrio::warnings::take().iter().any(|w| w.contains("keeps its north/east coordinates in file order")));
 }
 
 #[test]
@@ -173,6 +181,11 @@ fn xsd_names_the_schema_instead_of_the_sidecar() {
     assert!(error.contains("is not XML") && !error.contains("secret"), "{error}");
     let not_schema = fixture("parcels_short.gml");
     assert!(open(path, &[("XSD", &not_schema)]).unwrap_err().to_string().contains("not an XML schema"));
+    // A directory or device is refused before it is read: a FIFO could block the read forever.
+    let error = open(path, &[("XSD", dir.path().to_str().unwrap())]).unwrap_err().to_string();
+    assert!(error.contains("not a regular file"), "{error}");
+    #[cfg(unix)]
+    assert!(open(path, &[("XSD", "/dev/null")]).unwrap_err().to_string().contains("not a regular file"));
 }
 
 #[test]
