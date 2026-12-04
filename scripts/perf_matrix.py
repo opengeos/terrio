@@ -18,6 +18,7 @@ time ratios by axis, so a round of optimization starts from the slow areas, not 
     python scripts/perf_matrix.py report RESULTS.jsonl             # the summary of a run again
     python scripts/perf_matrix.py run --format zarr --base /tmp/terrio-main   # also time another build
     python scripts/perf_matrix.py counts --out /tmp/counts --base /tmp/terrio-main  # exact I/O counts
+    python scripts/perf_matrix.py run --format zarr --js           # also terrio-js/zarr and zarrita in Node.js
 
 `--base DIR` times a second terrio build (`pip install --target DIR` of its wheel) in the same
 run, interleaved with this one and GDAL: the report then gives this build's time against the base.
@@ -61,6 +62,7 @@ import json
 import math
 import os
 import resource
+import shutil
 import signal
 import statistics
 import struct
@@ -6175,6 +6177,87 @@ def threads(access: str) -> int:
 
 
 # =============================================================================================
+# JavaScript: readers in Node.js (`run --js`), timed by js/bench/matrix.mjs
+
+
+JS_SCRIPT = Path(__file__).resolve().parent.parent / "js" / "bench" / "matrix.mjs"
+# A format's Node.js readers: terrio's lean WebAssembly module (terrio-js/cog, /zarr, /geoparquet)
+# and the reference JavaScript library.
+JS_TOOLS = {"geotiff": ("terrio_js", "geotiff_js"), "zarr": ("terrio_js", "zarrita"), "geoparquet": ("terrio_js", "hyparquet")}
+JS_NAMES = ("terrio_js", "geotiff_js", "zarrita", "hyparquet")
+
+
+def js_items(fmt: str, access: str, meta: dict) -> list[dict]:
+    """The parts a Node.js reader reads in an access pattern: those the format's Python readers read.
+
+    Args:
+        fmt: `geotiff`, `zarr` or `geoparquet`.
+        access: The access pattern (`threads4` for every thread count).
+        meta: What the format's `meta` returned for the fixture.
+
+    Returns:
+        One item per part, as js/bench/matrix.mjs takes them.
+    """
+    if fmt == "geoparquet":
+        if boxes := GeoParquet.bboxes({"bbox": 1, "bbox16": 16, "threads4": 16}.get(access, 0)):
+            return [{"bbox": list(b)} for b in boxes]
+        if access == "columns":
+            return [{"columns": GeoParquet.COLUMNS}]
+        if access == "where":
+            return [{"where": [GeoParquet.WHERE_COLUMN, GeoParquet.WHERE_BELOW]}]
+        return [{}]
+    if n := {"window": 1, "windows16": 16, "threads4": 16}.get(access):
+        return [{"window": list(w)} for w in windows(meta["size"], n)]
+    if access == "overview":  # the overview GDAL reads a decimation by 8 from, whole
+        return [{"overview": [meta["xsize"] // 8, meta["ysize"] // 8]}]  # the size the Python readers ask for
+    return [{"band": 6}] if access == "band" else [{}]
+
+
+def js_worker(spec: dict) -> dict:
+    """Reads one case in Node.js: one sample of a JavaScript reader, as `worker`'s.
+
+    js/bench/matrix.mjs times the warm-up (`init`, the module or library loaded), the open and
+    the read in its own process, and takes its bytes (`rchar`) and peak memory (`VmHWM`); this
+    process then hashes and sums the values it wrote, as `worker` does a Python reader's. A
+    table's values are its `id` (else `value`) column alone, so a table case has no digest and
+    matches by sum and count at most. Node.js dies with this worker (`PR_SET_PDEATHSIG`).
+
+    Args:
+        spec: As `worker`'s; the environment's `TERRIO_JS_PKG` is the directory of terrio's modules.
+
+    Returns:
+        The sample, as `worker`'s.
+
+    Raises:
+        RuntimeError: A source other than a local path or HTTP, or the reader's failure: what
+            js/bench/matrix.mjs reports, such as a read the library cannot do.
+    """
+    import numpy as np
+
+    src, n = spec["src"], threads(spec["access"])
+    if spec.get("cold") or not src.startswith(("/", "http://")):
+        raise RuntimeError(f"{spec['tool']}: the Node.js readers read the local and http sources only")
+    prctl = _libc().prctl if sys.platform.startswith("linux") else None
+    # The runner's directory for the values, which it removes after this process ends, even killed
+    # at its timeout; called alone, this process's own.
+    given = spec.get("values_dir")
+    with contextlib.nullcontext(given) if given else tempfile.TemporaryDirectory() as d:
+        job = {"tool": spec["tool"], "format": spec["format"], "src": src, "warm": src.rsplit("/", 1)[0] + "/_warmup" + FORMATS[spec["format"]].EXT,
+               "items": js_items(spec["format"], "threads4" if n else spec["access"], spec["meta"]), "threads": n,
+               "pkg": os.environ.get("TERRIO_JS_PKG", str(JS_SCRIPT.parents[1] / "pkg-node")), "out": f"{d}/values"}
+        p = subprocess.run(["node", str(JS_SCRIPT), json.dumps(job)], capture_output=True, text=True,
+                           preexec_fn=(lambda: prctl(1, 9)) if prctl else None)  # PR_SET_PDEATHSIG, SIGKILL
+        if p.returncode:
+            raise RuntimeError((p.stderr.strip().splitlines() or [f"node exit {p.returncode}"])[-1][:300])
+        r = json.loads(p.stdout.strip().splitlines()[-1])
+        with open(job["out"], "rb") as f:
+            out = [np.fromfile(f, it["dtype"], math.prod(it["shape"])).reshape(it["shape"]) for it in r.pop("items")]
+    sums = [checksum(a) for a in out]
+    return {**r, "sum": sum(s[0] for s in sums), "n": sum(s[1] for s in sums),
+            "digest": None if spec["format"] == "geoparquet" else digest(out)}
+
+
+# =============================================================================================
 # Worker: one fresh process per sample, so caches, pools and counters start empty.
 
 
@@ -6460,6 +6543,8 @@ def worker(spec: dict) -> dict:
     """
     from concurrent.futures import ThreadPoolExecutor
 
+    if spec["tool"] in JS_NAMES:
+        return js_worker(spec)
     if spec["tool"] == "rust":
         return _rust_worker(spec)
     fmt = FORMATS[spec["format"]]
@@ -6719,6 +6804,16 @@ def run(args: argparse.Namespace) -> None:
             envs["gdal_allcpus"] = {k: v for k, v in env.items() if k != "GDAL_CACHEMAX"} | {"GDAL_NUM_THREADS": "ALL_CPUS"}
             tools.append("gdal_allcpus")
             head["machine"]["gdal_allcpus"] = True
+        if getattr(args, "js", None):  # the format's Node.js readers, terrio's modules from --js
+            for t in JS_TOOLS[args.format]:
+                tools.append(t)
+                envs[t] = {**env, "TERRIO_JS_PKG": str(args.js.expanduser().resolve())}
+            if not shutil.which("node"):
+                sys.exit("--js needs Node.js (`node`) on PATH")
+            head["machine"]["node"] = subprocess.run(["node", "--version"], capture_output=True, text=True, check=True).stdout.strip()
+            modules = JS_SCRIPT.parents[1] / "node_modules"
+            head["machine"]["versions"] |= {m: json.loads((modules / m / "package.json").read_text())["version"]
+                                            for m in ("geotiff", "zarrita", "@zarrita/storage", "hyparquet", "hyparquet-compressors") if (modules / m).is_dir()}
         if head["machine"]["on_ac"] is False and not args.allow_battery:
             sys.exit("on battery, timings are slower and vary: plug in, or pass --allow-battery")
         # Each worker in its own cgroup: past the cap its anonymous memory is not reclaimable (no
@@ -6820,6 +6915,7 @@ def run(args: argparse.Namespace) -> None:
                 for tool in tools[start:] + tools[:start]:  # rotate even in one-sample runs
                     if f"{tool}_error" in row:  # failed or timed out once: not again
                         continue
+                    values_dir = None
                     try:
                         _settled_log()  # a killed worker's requests end before the log is cleared
                         with _lock:
@@ -6829,6 +6925,8 @@ def run(args: argparse.Namespace) -> None:
                         spec = {"format": args.format, "tool": tool, "src": src, "access": access, "meta": meta, "cold": source == "cold"}
                         if source == "s3-public":
                             spec["local_copy"] = str(path)
+                        if tool in JS_NAMES:  # Node.js's values: the runner's to remove, even after a timeout's kill
+                            spec["values_dir"] = values_dir = tempfile.mkdtemp(prefix="perf-matrix-js-")
                         cmd = [*scope, sys.executable, __file__, "_worker", json.dumps(spec)]
                         if source == "s3-public":
                             tool_env = s3_public_env(envs[tool])
@@ -6883,6 +6981,9 @@ def run(args: argparse.Namespace) -> None:
                         _clear_outputs(meta)
                         row[f"{tool}_error"] = f"{type(exc).__name__}: {exc}"
                         continue
+                    finally:  # the sample's processes have ended: killed at a timeout, or done
+                        if values_dir:
+                            shutil.rmtree(values_dir, ignore_errors=True)
                     row.setdefault(tool, []).append(r)
             rows.append(summarize(row))
             print(fmt_row(rows[-1]), flush=True)
@@ -6965,7 +7066,7 @@ def summarize(row: dict) -> dict:
             for tool in ("base", "gdal") for r in row[tool]
         )
     # The base and GDAL's second configuration are optional: their failure drops only their ratio.
-    if "terrio" in out and "gdal" in out and not [e for e in _errors(row) if not e.startswith(("base ", "gdal_allcpus ", "rust ", "native "))]:
+    if "terrio" in out and "gdal" in out and not [e for e in _errors(row) if not e.startswith(("base ", "gdal_allcpus ", "rust ", "native ", *(f"{t} " for t in JS_NAMES)))]:
         out["time_ratio"] = out["terrio"]["total_s"] / out["gdal"]["total_s"]
         ref = row["gdal"][0]
         if base_ok:
@@ -7010,6 +7111,20 @@ def summarize(row: dict) -> dict:
             out.pop("base_ratio", None)
         if any(r["compare"]["mismatch"] or r["compare"]["beyond_tol"] for r in row.get("native", []) if "compare" in r):
             out.pop("native_ratio", None)
+    # The Node.js readers (`--js`): each its medians, and its own ratio and values check against
+    # GDAL's when every sample of both succeeded
+    for t in (t for t in JS_NAMES if row.get(t)):
+        rs = row[t]
+        out[t] = {k: statistics.median(r[k] for r in rs) for k in rs[0] if k not in ("sum", "n", "digest")}
+        out[t]["total_s"] = statistics.median(r["open_s"] + r["read_s"] for r in rs)
+        if f"{t}_error" in row or "gdal_error" in row or not row.get("gdal"):
+            continue
+        ref = row["gdal"][0]
+        out[f"{t}_ratio"] = out[t]["total_s"] / out["gdal"]["total_s"]
+        differ = next((r for r in rs if r["n"] != ref["n"] or not math.isclose(r["sum"], ref["sum"], rel_tol=1e-6)), None)
+        out[f"{t}_values"] = ("exact" if ref.get("digest") is not None and all(r.get("digest") == ref["digest"] for r in rs)
+                              else "checksum_match" if differ is None
+                              else f"DIFFER: n {differ['n']} sum {differ['sum']:.6g} vs gdal n {ref['n']} sum {ref['sum']:.6g}")
     return out
 
 
@@ -7150,6 +7265,10 @@ def fmt_row(r: dict) -> str:
         s += f" | gdal ALL_CPUS {r['gdal_allcpus']['total_s'] * 1000:8.1f} ms x{r['gdal_allcpus_ratio']:5.2f}"
     elif "gdal_allcpus_error" in r or r.get("gdal_allcpus_values_match") is False:
         s += f" | gdal ALL_CPUS {r.get('gdal_allcpus_error') or 'values differ from the first configuration'}"
+    for x in (x for x in JS_NAMES if f"{x}_ratio" in r):
+        s += (f" | {x} {r[x]['total_s'] * 1000:8.1f} ms x{r[f'{x}_ratio']:5.2f} KiB {_bytes(r[x]) >> 10:7}"
+              + (f" req {r[x]['requests']:4.0f} rounds {r[x]['rounds']:3.0f}" if "requests" in r[x] else "")
+              + f" rss {r[x]['rss_mb']:4.0f} MB {r[f'{x}_values'].split(':')[0]}")
     return s
 
 
@@ -7182,6 +7301,62 @@ def _gdal_allcpus_section(ok: list[dict], computed: list[dict]) -> list[str]:
     failed = [r for r in computed if "gdal_allcpus_error" in r or r.get("gdal_allcpus_values_match") is False]
     lines.append(f"GDAL failed or read other values in this configuration only (no second ratio): {len(failed)}")
     lines += ["  " + fmt_row(r) for r in failed]
+    return lines
+
+
+def _python_valid(r: dict) -> bool:
+    """Whether a summarized row's terrio (Python) samples are complete and its values match GDAL's.
+
+    Args:
+        r: A summarized row.
+
+    Returns:
+        True when every terrio and GDAL sample succeeded (the row has a time ratio) and terrio's
+        values match GDAL's: a case whose terrio samples failed, even some of them, is not
+        compared. A base build that differs does not exclude terrio: `summarize` names the first
+        tool that differs, terrio before base, so a `DIFFER: base` label means terrio matched.
+    """
+    values = str(r.get("values"))
+    return "time_ratio" in r and "terrio_error" not in r and (values in MATCH or values.startswith("DIFFER: base "))
+
+
+def _js_section(rows: list[dict]) -> list[str]:
+    """The report's section on the Node.js readers (`--js`), if any ran.
+
+    Args:
+        rows: Summarized rows.
+
+    Returns:
+        The section's lines: per reader, the geometric means of its time / GDAL's and / terrio's
+        (Python) over the cases whose values match GDAL's, by source; then its value mismatches and
+        failures, one line per distinct error with the cases it ended.
+    """
+    gm = statistics.geometric_mean
+    lines = []
+    for t in (t for t in JS_NAMES if any(t in r or f"{t}_error" in r for r in rows)):
+        # Every case whose values match GDAL's has a GDAL ratio; the ratio to terrio's Python time
+        # only those whose Python samples all succeeded and matched GDAL's too.
+        ok = [r for r in rows if r.get(f"{t}_values") in MATCH and f"{t}_ratio" in r]
+
+        def cell(rs, t=t):
+            py = [r for r in rs if _python_valid(r)]
+            vs_py = f"x{gm(r[t]['total_s'] / r['terrio']['total_s'] for r in py):.2f}" if py else "-"
+            return f"x{gm(r[f'{t}_ratio'] for r in rs):.2f} ({len(rs)}) / {vs_py} ({len(py)})"
+
+        by_source = "".join(f"  {src} {cell(rs)}" for src in ("local", "http") if (rs := [r for r in ok if r["source"] == src]))
+        lines.append(f"{t:10} {cell(ok)}{by_source}" if ok else f"{t:10} no case with values matching GDAL's")
+        differ = [r for r in rows if f"{t}_values" in r and r[f"{t}_values"] not in MATCH]
+        lines.append(f"{t} values differ from GDAL's: {len(differ)}" + "".join(
+            f"\n  {r['fixture']}/{r['access']}/{r['source']}: {r[f'{t}_values']}" for r in differ))
+        errors: dict[str, list[str]] = {}
+        for r in (r for r in rows if f"{t}_error" in r):
+            errors.setdefault(r[f"{t}_error"], []).append(f"{r['fixture']}/{r['access']}/{r['source']}")
+        lines.append(f"{t} failed: {sum(map(len, errors.values()))}" + "".join(
+            f"\n  {e} ({len(cases)}): {', '.join(cases[:5])}{' ...' if len(cases) > 5 else ''}" for e, cases in errors.items()))
+    if lines:
+        lines.insert(0, "\n## JavaScript in Node.js (time / GDAL time and / terrio's Python time; geometric means over the cases "
+                        "whose values match GDAL's, and for terrio's Python time those whose Python samples all succeeded "
+                        "and match GDAL's too; cases in brackets)\n")
     return lines
 
 
@@ -7286,6 +7461,7 @@ def report(rows: list[dict]) -> str:
         lines += ["  " + fmt_row(r) for r in broken]
     if any(h.get("gdal_allcpus") for h in heads) or any("gdal_allcpus_error" in r for r in rows):
         lines += _gdal_allcpus_section(ok, computed)
+    lines += _js_section(rows)
     if any("rust" in r or "rust_error" in r for r in rows):
         lines += _rust_section(ok, rows)
     lines.append("\n## Worst cases (terrio time / GDAL time)\n")
@@ -7471,6 +7647,9 @@ def main() -> None:
     r.add_argument("--gdal-allcpus", action="store_true",
                    help="also time GDAL with its default GDAL_CACHEMAX (under --memory-max, the capped budget) and GDAL_NUM_THREADS=ALL_CPUS, "
                         "a second reference configuration")
+    r.add_argument("--js", type=Path, nargs="?", const=JS_SCRIPT.parents[1] / "pkg-node", metavar="PKG",
+                   help=f"also time the format's Node.js readers ({', '.join(f'{f}: {a} and {b}' for f, (a, b) in JS_TOOLS.items())}), "
+                        "terrio's modules built for Node.js in PKG (default js/pkg-node), the libraries in js/node_modules; local and http sources")
     r.add_argument("--rust", type=Path, help="also time terrio's Rust API, without Python: the program "
                    "`cargo build --release -p terrio --example perf_matrix_reader` builds (target/release/examples/perf_matrix_reader); "
                    + ", ".join(RUST_FORMATS) + " only")
@@ -7489,6 +7668,8 @@ def main() -> None:
             value = getattr(a, name)
             if value is not None and (not math.isfinite(value) or value <= 0):
                 p.error(f"--{name.replace('_', '-')} must be positive and finite")
+        if a.js and a.format not in JS_TOOLS:
+            p.error(f"--js: the Node.js readers read {', '.join(JS_TOOLS)}")
         if a.memory_max is not None and getattr(FORMATS[a.format], "COMPARES_OUTPUT", False):
             # their workers compare the output with GDAL's, which the cap would count as terrio's
             p.error(f"--memory-max: {a.format} compares its outputs in the capped worker; read formats and geotiff-large only")

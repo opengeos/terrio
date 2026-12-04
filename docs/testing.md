@@ -660,6 +660,16 @@ options override the filename. Round trips check geometry and attribute values,
 including quoted tabs, commas, quotes and newlines. CSV's inferred WKT column and
 its existing CRS limitations are unchanged.
 
+`ewkt_output_is_identical_whole_in_memory_and_streamed` checks that terrio's
+`GEOMETRY=AS_EWKT` extension writes byte-identical whole, in-memory and streamed
+(one feature per chunk) files from an EPSG:2180 layer with polygons, a multipolygon
+and a null geometry, and that they read back with EPSG:2180. The `csv` unit tests
+cover the refusal of a layer without an EPSG code, the absent CRS warning, SRID
+precedence over `.prj` and WGS 84 inference, and mixed SRIDs.
+`python/tests/test_csv_ewkt.py` checks the CLI output and its read-back from Python.
+GDAL has no EWKT CSV output to compare with; PostGIS's EWKT input is the reference
+for the `SRID=n;` syntax.
+
 `python/tests/test_tsv_writing.py` checks Layer, VectorDataset, byte, convert and
 CLI exports against CSV controls. The Node test `TSV byte output uses tabs and preserves polygon commas`
 exercises the filesystem-free WebAssembly writer and reader with polygon WKT.

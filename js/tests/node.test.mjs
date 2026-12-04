@@ -6265,6 +6265,23 @@ test("TSV byte output uses tabs and preserves polygon commas", () => {
   } finally { source.free(); }
 });
 
+test("CSV EWKT with one SRID reads with that EPSG CRS", () => {
+  // As terrio's GEOMETRY=AS_EWKT writes it; different SRIDs leave the CRS unset.
+  const read = (text) => terrio.open(new TextEncoder().encode(text), "parcels.csv");
+  const one = read('WKT,id\n"SRID=2180;POLYGON ((500000 300000,500100 300000,500100 300100,500000 300000))",1\n,2\n');
+  try {
+    assert.equal(one.crs, "EPSG:2180");
+    const features = one.toGeoJSON().features;
+    assert.equal(features.length, 2);
+    assert.equal(features[0].geometry.type, "Polygon");
+    assert.equal(features[1].geometry, null);
+  } finally { one.free(); }
+  const mixed = read("WKT,id\nSRID=2180;POINT (19 52),1\nSRID=4326;POINT (19 52),2\n");
+  try {
+    assert.ok(!mixed.crs, mixed.crs);
+  } finally { mixed.free(); }
+});
+
 test("CSV WKT geometry precedes coordinate-named attributes", () => {
   const geometries = [
     {type: "Point", coordinates: [10, 46]},
