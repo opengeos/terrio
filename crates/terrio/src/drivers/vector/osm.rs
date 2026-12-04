@@ -1492,7 +1492,7 @@ pub(crate) fn read_sorted_pbf(
             }
             in_relations |= block.has_relations;
             for &(id, lon, lat) in &block.nodes {
-                if last_node.is_some_and(|last| id <= last) {
+                if last_node.is_some_and(|prev| id <= prev) {
                     return Err(unsorted());
                 }
                 last_node = Some(id);

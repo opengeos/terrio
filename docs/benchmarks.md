@@ -1098,8 +1098,8 @@ of Luxembourg) and `lines` the nodes and ways (97%). The warm-up file is GDAL's
 identical to GDAL's; in `multipolygons` (and `eager`), the same rows and attributes, and 39 of
 Liechtenstein's 24,070 geometries with their rings in another order or orientation (equal once
 normalized), so those cases match by sum and count only. terrio decodes what the layer read needs:
-the nodes for `points`, the nodes and ways for `lines`, and for the other layers their relations and
-the ways these use. On Luxembourg, in one sample, its `points` read took 0.5 times GDAL's time and
+the nodes for `points`, the nodes and ways for `lines`, and for the other layers all nodes and ways,
+plus their relations. On Luxembourg, in one sample, its `points` read took 0.5 times GDAL's time and
 0.8 times its peak memory, and read the file once; `multipolygons` also reads back the candidate
 areas it spills to a temporary file (95 MB). Not measured: unsorted PBF
 files (terrio reads them by another path), OSM XML, LZ4 or Zstandard blobs, and other `osmconf.ini`
