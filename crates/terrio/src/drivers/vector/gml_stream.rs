@@ -79,10 +79,11 @@ pub(crate) fn open(path: &str, options: &GmlOpenOptions) -> Result<Option<Vec<Gm
         Ok(None) => None,
         Err(_) => return Ok(None),
     };
-    let (scans, encoding) = match first_pass(path, start, Encoding::Utf8, xsd.as_ref(), options) {
+    let version = version(&File::open(path)?)?;
+    let (scans, encoding) = match first_pass(path, start, version, Encoding::Utf8, xsd.as_ref(), options) {
         Ok(Some(found)) => (found, Encoding::Utf8),
         Ok(None) => return Ok(None),
-        Err(FirstPass::NotUtf8) => match first_pass(path, start, Encoding::Latin1, xsd.as_ref(), options) {
+        Err(FirstPass::NotUtf8) => match first_pass(path, start, version, Encoding::Latin1, xsd.as_ref(), options) {
             Ok(Some(found)) => (found, Encoding::Latin1),
             _ => return Ok(None),
         },
@@ -120,7 +121,7 @@ pub(crate) fn open(path: &str, options: &GmlOpenOptions) -> Result<Option<Vec<Gm
     for plan in plans {
         plan.declare_list_types();
         let wide_fields = plan.wide_fields().map(str::to_owned).collect();
-        let source = Source { path: path.into(), start, encoding };
+        let source = Source { path: path.into(), start, encoding, version };
         streams.push(GmlLayerStream { layer: plan.layer.clone(), wide_fields, features: GmlFeatures::new(source, plan)? });
     }
     Ok(Some(streams))
@@ -132,6 +133,17 @@ struct Source {
     path: String,
     start: u64,
     encoding: Encoding,
+    /// The file's length and modification time when it was opened: every pass reads the same.
+    version: Version,
+}
+
+/// A file's length and modification time.
+type Version = (u64, Option<std::time::SystemTime>);
+
+/// The [`Version`] of an open file.
+fn version(file: &File) -> Result<Version> {
+    let metadata = file.metadata()?;
+    Ok((metadata.len(), metadata.modified().ok()))
 }
 
 /// What the decoding of a feature's attributes takes from its element, owned: its identifier and
@@ -194,11 +206,13 @@ pub(crate) struct GmlFeatures {
     cut: usize,
     /// The next batch, cut out while the last was decoded.
     ahead: Option<Result<Batch>>,
+    /// Whether a batch failed: the stream reads no further.
+    failed: bool,
 }
 
 impl GmlFeatures {
     fn new(source: Source, plan: LayerPlan) -> Result<Self> {
-        Ok(Self { source, walker: None, reading: plan.reading(), plan, fid: 0, cut: 0, ahead: None })
+        Ok(Self { source, walker: None, reading: plan.reading(), plan, fid: 0, cut: 0, ahead: None, failed: false })
     }
 
     /// The features of the layer from the first, read again without a first pass.
@@ -212,6 +226,16 @@ impl GmlFeatures {
     /// the next batch is cut out of the document meanwhile, with the same `max` and `bytes`: a
     /// call that changes them takes effect from the batch after the one it returns.
     pub(crate) fn next_features(&mut self, max: usize, bytes: u64) -> Result<Vec<Feature>> {
+        // After an error the stream does not go on: what follows would skip features.
+        if self.failed {
+            return Err(Error::InvalidData("GML: the stream stopped at an earlier error".into()));
+        }
+        let features = self.next_batch(max, bytes);
+        self.failed = features.is_err();
+        features
+    }
+
+    fn next_batch(&mut self, max: usize, bytes: u64) -> Result<Vec<Feature>> {
         let count = self.plan.count;
         let walker = match &mut self.walker {
             Some(walker) => walker,
@@ -278,11 +302,12 @@ type Scans = (Vec<(LayerScan, Option<String>)>, Option<String>);
 fn first_pass(
     path: &str,
     start: u64,
+    version: Version,
     encoding: Encoding,
     xsd: Option<&Element>,
     options: &GmlOpenOptions,
 ) -> std::result::Result<Option<Scans>, FirstPass> {
-    let source = Source { path: path.into(), start, encoding };
+    let source = Source { path: path.into(), start, encoding, version };
     let mut walker = Walker::open(&source, None).map_err(|_| FirstPass::Refused)?;
     let mut layers: Vec<(LayerScan, Option<String>)> = Vec::new();
     let mut cut = 0;
@@ -430,6 +455,10 @@ struct Walker {
 impl Walker {
     fn open(source: &Source, only: Option<String>) -> Result<Self> {
         let mut file = File::open(&source.path)?;
+        // The layers were learnt from the file as the first pass read it.
+        if version(&file)? != source.version {
+            return Err(Error::InvalidData("GML: the document changed while it was read".into()));
+        }
         file.seek(SeekFrom::Start(source.start))?;
         let decoded = Decoded {
             inner: file,
@@ -1209,6 +1238,11 @@ mod tests {
         let features = &mut streams[0].features;
         assert!(features.next_features(10, 1 << 20).is_err());
         assert!(features.next_features(10, 1 << 20).is_err());
+        // An edit that keeps the number of features is refused too.
+        let path = write(&dir, "edited.gml", document(4).as_bytes());
+        let mut streams = open(&path, &Default::default()).unwrap().unwrap();
+        std::fs::write(&path, document(4).replace("<t:n>1</t:n>", "<t:n>x</t:n><t:m>1</t:m>")).unwrap();
+        assert!(streams[0].features.next_features(10, 1 << 20).is_err());
     }
 
     #[test]
