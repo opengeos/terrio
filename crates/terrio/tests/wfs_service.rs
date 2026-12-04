@@ -335,6 +335,10 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                                 );
                             }
                         }
+                        if mode == "large-page" {
+                            // A trailing comment makes the page larger than any metadata document.
+                            data.push_str(&format!("<!--{}-->", " ".repeat(8000)));
+                        }
                         if mode == "repeat-small-matched" {
                             data = data.replace(r#" numberMatched="5""#, r#" numberMatched="4""#);
                         }
@@ -1226,4 +1230,17 @@ fn explicit_limits_above_a_server_cap_warn() {
         let warnings = terrio::warnings::take();
         assert!(!warnings.iter().any(|w| w.contains("paging disabled")), "{mode}: {warnings:?}");
     }
+}
+
+/// An unpaged response over the per-response cap names the option that reads it in pages.
+#[test]
+fn oversized_unpaged_responses_suggest_paging() {
+    let (source, _) = serve("2.0.0", "large-page");
+    let mut options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    options.wfs.paging = Some(false);
+    terrio::config::push_scope(std::collections::HashMap::from([("TERRIO_JSON_MAX_SIZE".into(), Some("6000".into()))]));
+    let result = terrio::open_vector(&source, &options);
+    terrio::config::pop_scope();
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("larger than the 6000 bytes allowed") && error.contains("set WFS_PAGING=YES"), "{error}");
 }

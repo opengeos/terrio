@@ -225,14 +225,23 @@ fn parse_xml(bytes: &[u8], retained: usize) -> Result<Element> {
     Ok(root)
 }
 
-fn fetch(url: &str, cap: u64) -> Result<Vec<u8>> {
+/// Fetches `url`, refusing a body larger than `cap`.
+///
+/// Args:
+///     url: The request URL.
+///     cap: The largest accepted body, further bounded by the JSON size limit.
+///     over_cap_hint: Advice appended to the error for an oversized body, if any.
+fn fetch(url: &str, cap: u64, over_cap_hint: Option<&str>) -> Result<Vec<u8>> {
     use std::io::Read;
     let cap = cap.min(crate::http::json_max_size());
     crate::http::with_reader_status(&Remote::Url(url.into()), true, |status, reader| {
         let mut bytes = Vec::new();
         reader.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > cap {
-            return Err(crate::http::over_cap(url, cap));
+            return Err(match (crate::http::over_cap(url, cap), over_cap_hint) {
+                (Error::Http(message), Some(hint)) => Error::Http(format!("{message}; {hint}")),
+                (error, _) => error,
+            });
         }
         if !(200..300).contains(&status) {
             return Err(if super::is_exception(&bytes) {
@@ -275,7 +284,7 @@ pub(crate) fn capabilities_head(source: &str, maximum: u64) -> Result<Vec<u8>> {
 impl Service {
     fn load(source: &str, requested_version: Option<&str>) -> Result<Self> {
         let url = capabilities_url(source, requested_version)?;
-        let root = parse_xml(&fetch(&url, METADATA_CAP)?, 0)?;
+        let root = parse_xml(&fetch(&url, METADATA_CAP, None)?, 0)?;
         if root.name != "WFS_Capabilities" {
             return Err(invalid(format!("expected WFS_Capabilities at {}, got {}", safe_url(source), root.name)));
         }
@@ -618,7 +627,7 @@ fn validate_simple(
 
 fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptions, budget: &mut Budget) -> Result<Layer> {
     let schema_kvp = service.request("DescribeFeatureType", feature);
-    let schema = parse_xml(&fetch(&request_url(&service.schema_url, &schema_kvp), METADATA_CAP)?, budget.used)?;
+    let schema = parse_xml(&fetch(&request_url(&service.schema_url, &schema_kvp), METADATA_CAP, None)?, budget.used)?;
     if schema.name != "schema" {
         return Err(invalid("DescribeFeatureType did not return an XML schema"));
     }
@@ -642,7 +651,7 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
     let budget_start = budget.used;
     // GDAL 3.13.3 pages WFS 2 only when the service advertises ImplementsResultPaging.
     let mut paging = options.wfs.paging.unwrap_or(service.version.starts_with('2') && service.paging == Some(true));
-    let mut single_page = options.wfs.paging == Some(false);
+    let single_page = options.wfs.paging == Some(false);
     let mut offset = if paging { options.skip_features } else { 0 };
     let mut previous_range: Option<(usize, usize)> = None;
     let mut fell_back = false;
@@ -679,7 +688,13 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
             kvp.push(("BBOX", bbox));
         }
         let url = request_url(&service.feature_url, &kvp);
-        let bytes = fetch(&url, PAGE_CAP)?;
+        // An unpaged read of a large layer can exceed the per-response cap.
+        let hint = match (paging, fell_back) {
+            (true, _) => None,
+            (false, true) => Some("the server ignores STARTINDEX; narrow the read with a spatial filter or feature limit"),
+            (false, false) => Some("set WFS_PAGING=YES to read it in pages, or narrow it with a spatial filter or feature limit"),
+        };
+        let bytes = fetch(&url, PAGE_CAP, hint)?;
         let (mut page, matched) = if bytes.iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|b| *b == b'{') {
             return Err(Error::Unsupported("WFS: this service returned GeoJSON instead of GML; open its GetFeature URL directly".into()));
         } else {
@@ -778,7 +793,6 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
             layer.extent = None;
             budget.used = budget_start;
             paging = false;
-            single_page = false;
             fell_back = true;
             offset = 0;
             previous_range = None;
