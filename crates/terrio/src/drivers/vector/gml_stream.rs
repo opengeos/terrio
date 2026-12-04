@@ -141,6 +141,16 @@ struct Source {
 type Version = (u64, Option<std::time::SystemTime>);
 
 /// The [`Version`] of an open file.
+/// The refusal of a feature larger than [`MAX_FEATURE_BYTES`].
+fn feature_too_large() -> Error {
+    Error::ResourceLimit(format!("GML: a feature exceeds {MAX_FEATURE_BYTES} bytes"))
+}
+
+/// The refusal of a document written to after its first pass.
+fn changed() -> Error {
+    Error::InvalidData("GML: the document changed while it was read".into())
+}
+
 fn version(file: &File) -> Result<Version> {
     let metadata = file.metadata()?;
     Ok((metadata.len(), metadata.modified().ok()))
@@ -245,6 +255,11 @@ impl GmlFeatures {
             Some(frames) => frames?,
             None => walker.frames(&mut self.cut, count, max, bytes)?,
         };
+        // Each batch is read from the file as the first pass read it: a file written since (its
+        // length or modification time changed) is not decoded with a plan learnt from another.
+        if version(&File::open(&self.source.path)?)? != self.source.version {
+            return Err(changed());
+        }
         let (plan, cut) = (&self.plan, &mut self.cut);
         let (built, ahead) = overlap(
             || {
@@ -457,7 +472,7 @@ impl Walker {
         let mut file = File::open(&source.path)?;
         // The layers were learnt from the file as the first pass read it.
         if version(&file)? != source.version {
-            return Err(Error::InvalidData("GML: the document changed while it was read".into()));
+            return Err(changed());
         }
         file.seek(SeekFrom::Start(source.start))?;
         let decoded = Decoded {
@@ -546,7 +561,8 @@ impl Walker {
     fn cut_feature(&mut self) -> Result<Frame> {
         let reader = self.reader.take().expect("the walker's reader is put back after each feature");
         let mut tee = reader.into_inner();
-        let closed = tee.cut_element(self.depth);
+        let feature = self.cutting.map_or(tee.out.len(), |(_, _, start)| start);
+        let closed = tee.cut_element(self.depth, feature);
         // A reader started again: the feature's start tag, which it read, is left behind.
         self.reader = Some(xml_reader(tee));
         if closed? {
@@ -678,6 +694,9 @@ impl Walker {
                             out.extend_from_slice(e.as_bytes());
                             out.extend_from_slice(b"/>");
                             let end = out.len();
+                            if end - start > MAX_FEATURE_BYTES {
+                                return Err(feature_too_large());
+                            }
                             return Ok(Some(Frame { start, end, member: self.member.clone(), root: self.root.clone() }));
                         }
                         _ => {}
@@ -811,8 +830,9 @@ impl Tee {
     /// document, through its end tag: `false` when the document ends first. Its markup is
     /// delimited as `quick_xml` delimits it (the cut is read again as XML), without building
     /// events: comments, CDATA sections and processing instructions are skipped, quotes are
-    /// matched in tags, and any closing tag closes the innermost element.
-    fn cut_element(&mut self, depth: usize) -> Result<bool> {
+    /// matched in tags, and any closing tag closes the innermost element. The element, from
+    /// `feature` (where its start tag was copied), may not exceed [`MAX_FEATURE_BYTES`].
+    fn cut_element(&mut self, depth: usize, feature: usize) -> Result<bool> {
         let start = self.out.len();
         let mut scan = Scan { at: start, open: 1, depth, resume: None };
         // Text is copied in steps that grow, so that little is copied beyond the end tag.
@@ -832,8 +852,8 @@ impl Tee {
             }
             let before = self.out.len();
             // A feature is held whole: one larger than a whole document may be is refused.
-            if before - start > MAX_FEATURE_BYTES {
-                return Err(Error::ResourceLimit(format!("GML: a feature exceeds {MAX_FEATURE_BYTES} bytes")));
+            if before - feature > MAX_FEATURE_BYTES {
+                return Err(feature_too_large());
             }
             let n = chunk.len().min(step);
             step = step.saturating_mul(2);
@@ -844,6 +864,9 @@ impl Tee {
             self.consumed += used as u64;
             if let Some(end) = end {
                 self.out.truncate(end);
+                if end - feature > MAX_FEATURE_BYTES {
+                    return Err(feature_too_large());
+                }
                 return Ok(true);
             }
         }
@@ -1268,6 +1291,15 @@ mod tests {
         let mut streams = open(&path, &Default::default()).unwrap().unwrap();
         std::fs::write(&path, document(4).replace("<t:n>1</t:n>", "<t:n>x</t:n><t:m>1</t:m>")).unwrap();
         assert!(streams[0].features.next_features(10, 1 << 20).is_err());
+        // An edit after a batch was read stops the next batch, though its frames were cut first.
+        let path = write(&dir, "later.gml", document(4).as_bytes());
+        let mut streams = open(&path, &Default::default()).unwrap().unwrap();
+        let features = &mut streams[0].features;
+        assert_eq!(features.next_features(1, 1 << 20).unwrap().len(), 1);
+        std::fs::write(&path, document(4).replace("<t:n>2</t:n>", "<t:n>9</t:n>")).unwrap();
+        let earlier = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(earlier).unwrap();
+        assert!(features.next_features(10, 1 << 20).is_err());
     }
 
     #[test]

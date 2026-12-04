@@ -1046,9 +1046,12 @@ cannot distinguish those old files from valid GML.
 
 ### GML streaming
 
-Local GML feature collections are read a feature at a time, in memory that does not grow with the
-document, by `terrio convert`, `open_vector`, and the stream readers (`terrio::stream::open_layers`,
-Python's `open_stream` and `iter_features`). As GDAL's GML reader does, the document is read
+Local GML feature collections are read a feature at a time, without a tree of the whole document,
+by `terrio convert`, `open_vector`, and the stream readers (`terrio::stream::open_layers`, Python's
+`open_stream` and `iter_features`). `terrio convert` and the stream readers hand on each batch of
+features before the next is read, so their memory does not grow with the document; `open_vector`
+returns whole layers, so its memory grows with the decoded features (not with the document's
+tree). As GDAL's GML reader does, the document is read
 twice: a first pass finds the layers (one per feature type, under `featureMember`, `member` or
 `featureMembers`), their fields and types (from the application schema, or inferred from the
 values) and their CRS (from the first geometry's `srsName`, or the collection's `boundedBy`); a
