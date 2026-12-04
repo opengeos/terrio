@@ -3,9 +3,10 @@
 //! [`open_layers`] opens the layers of a dataset as [`FeatureReader`]s, which read the features a
 //! chunk at a time: GeoPackage (a leaf page of the table at a time, through the R-tree with a
 //! spatial filter), FlatGeobuf, GeoParquet (a record batch at a time, skipping row groups outside
-//! a spatial filter), Shapefile, GeoJSON and GeoJSON text sequences, and CSV. GeoJSON and CSV
-//! files are read twice: once to infer the fields, as GDAL does, then for the features. Other
-//! formats are read whole and handed out in chunks.
+//! a spatial filter), Shapefile, GeoJSON and GeoJSON text sequences, CSV, and GML (a feature at
+//! a time, one layer per feature type). GeoJSON, CSV and GML files are read twice: once to infer
+//! the fields, as GDAL does, then for the features (each GML layer reads the document again).
+//! Other formats are read whole and handed out in chunks.
 //!
 //! [`FeatureWriter`] writes a layer chunk by chunk: GeoJSON, GeoJSON text sequences, CSV,
 //! Shapefile, FlatGeobuf (its features spooled to a temporary file, then sorted along the
@@ -49,7 +50,7 @@ use crate::drivers::vector::flatgeobuf as fgb;
 use crate::drivers::vector::geoparquet;
 #[cfg(feature = "sqlite")]
 use crate::drivers::vector::gpkg_read;
-use crate::drivers::vector::{csv, geojson, shapefile};
+use crate::drivers::vector::{csv, geojson, gml, shapefile};
 use crate::formats::VectorDriver;
 use crate::ops::vector_filter::{Translator, VectorTranslateOptions};
 use crate::ops::vector_schema::OgrType;
@@ -103,6 +104,12 @@ trait FeatureSource: Send {
     fn select_columns(&mut self, _keep: &[usize]) -> Result<bool> {
         Ok(false)
     }
+
+    /// The same source from its first feature, as it was opened (before any batch was read or
+    /// column selected), when it can start over without opening the dataset again.
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        None
+    }
 }
 
 /// A range over live features emitted by a source, after its candidate filtering.
@@ -138,6 +145,11 @@ impl FeatureSource for RangedSource {
 
     fn select_columns(&mut self, keep: &[usize]) -> Result<bool> {
         self.inner.select_columns(keep)
+    }
+
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        let (skip, remaining) = (self.skip, self.remaining);
+        Some(self.inner.reopen()?.map(|inner| Box::new(RangedSource { inner, skip, remaining }) as Box<dyn FeatureSource>))
     }
 
     /// Not forwarded: `skip` and `max` count the source's rows before any WHERE clause, so a
@@ -265,6 +277,17 @@ impl FeatureReader {
             return OgrType { field_type: OgrFieldType::Integer64, subtype: OgrFieldSubType::None };
         }
         t
+    }
+
+    /// The layer read again from its first feature, without opening the dataset again, when its
+    /// source can (see [`FeatureSource::reopen`]). Called before any feature is read.
+    fn reopen(&self) -> Option<Result<Self>> {
+        let source = self.source.reopen()?;
+        Some(source.map(|source| Self {
+            list_types: self.list_types.clone(),
+            int64_fields: self.int64_fields.clone(),
+            ..Self::new(self.layer.clone(), source)
+        }))
     }
 
     /// Limits raw streamed sources once; whole-read fallbacks already kept their range.
@@ -423,6 +446,7 @@ pub fn can_read_stream(driver: VectorDriver) -> bool {
                 | VectorDriver::GeoJSON
                 | VectorDriver::GeoJSONSeq
                 | VectorDriver::CSV
+                | VectorDriver::GML
         )
 }
 
@@ -482,6 +506,9 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
     if driver == VectorDriver::GPKG {
         return open_gpkg(path, options, batch, || sqlite::FileDb::open(path));
     }
+    if driver == VectorDriver::GML {
+        return open_gml(path, options, batch);
+    }
     let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
     let (layer, source): (Layer, Box<dyn FeatureSource>) = match driver {
         VectorDriver::GeoJSON => open_geojson(path, stem, batch)?,
@@ -503,6 +530,52 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
     let layer = crate::dataset::fix_layer(layer, path, driver);
     crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(path), false)?;
     Ok(vec![FeatureReader::new(layer, source).with_range(options)])
+}
+
+// GML
+
+/// The features of a layer of a GML document, read a feature at a time.
+struct GmlSource {
+    features: gml::GmlFeatures,
+    batch: usize,
+    bytes: usize,
+}
+
+impl FeatureSource for GmlSource {
+    fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
+        let features = self.features.next_features(self.batch, self.bytes as u64)?;
+        Ok((!features.is_empty()).then_some(features))
+    }
+
+    fn set_batch_bytes(&mut self, bytes: usize) {
+        self.bytes = bytes;
+    }
+
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        let (batch, bytes) = (self.batch, source_bytes(CHUNK_BYTES));
+        Some(self.features.reopen().map(|features| Box::new(GmlSource { features, batch, bytes }) as Box<dyn FeatureSource>))
+    }
+}
+
+/// Opens the layers of a local GML file, one per feature type, as streams: each reads the
+/// document again for its features. Documents the stream does not take are read whole (see
+/// [`gml::open_stream`]).
+fn open_gml(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec<FeatureReader>> {
+    let Some(streams) = gml::open_stream(path, &options.gml)? else { return open_layers_whole(path, options, batch) };
+    let names: Vec<&str> = streams.iter().map(|s| s.layer.name.as_str()).collect();
+    let selected = crate::dataset::layer_selection(&options.layers, &names, Some(path), false)?;
+    Ok(streams
+        .into_iter()
+        .zip(selected)
+        .filter(|(_, keep)| *keep)
+        .map(|(stream, _)| {
+            let layer = crate::dataset::fix_layer(stream.layer, path, VectorDriver::GML);
+            let source = GmlSource { features: stream.features, batch, bytes: source_bytes(CHUNK_BYTES) };
+            let mut reader = FeatureReader::new(layer, Box::new(source)).with_range(options);
+            reader.int64_fields = stream.wide_fields.into_iter().collect();
+            reader
+        })
+        .collect())
 }
 
 // GeoJSON
@@ -2289,11 +2362,16 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         matches!(driver, VectorDriver::GPKG | VectorDriver::FlatGeobuf | VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT);
     let chunk_bytes = if ahead { AHEAD_CHUNK_BYTES } else { CHUNK_BYTES };
     let mut reader = readers.remove(0);
+    // A GML layer is read again without the first pass that found its fields.
+    let again = reader.reopen().transpose()?;
     reader.set_chunk_bytes(chunk_bytes);
     select_early(&mut reader, &options.translate)?;
     let mut translator = Translator::new(reader.layer(), &options.translate)?;
     let profile = if needs_profile(driver, translator.schema()) {
-        let mut first = open_layers(src, &options.open, chunk)?.remove(0);
+        let mut first = match again {
+            Some(again) => again,
+            None => open_layers(src, &options.open, chunk)?.remove(0),
+        };
         first.set_chunk_bytes(chunk_bytes);
         select_early(&mut first, &options.translate)?;
         let mut t = Translator::new(first.layer(), &options.translate)?;

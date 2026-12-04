@@ -43,7 +43,7 @@ def squares(n):
     )
 
 
-@pytest.fixture(params=["gpkg", "fgb", "parquet", "shp", "geojson", "geojsonl", "csv"])
+@pytest.fixture(params=["gpkg", "fgb", "parquet", "shp", "geojson", "geojsonl", "csv", "gml"])
 def path(request, tmp_path):
     p = str(tmp_path / f"squares.{request.param}")
     squares(1000).write(p)
@@ -306,3 +306,44 @@ def test_streams_match_gdal(tmp_path, ogr, ext):
     assert [r[0] for r in gdal_rows] == [r[0] for r in ours]
     for (_, env), (_, x0, x1) in zip(gdal_rows, ours, strict=True):
         assert env[0] == pytest.approx(x0) and env[1] == pytest.approx(x1)
+
+
+def test_gml_streams_one_layer_per_feature_type(tmp_path):
+    member = (
+        "<wfs:member><t:{kind} gml:id='{kind}.{i}'><t:code>{code}</t:code><t:area>{area}</t:area>"
+        "<t:geom><gml:Polygon srsName='urn:ogc:def:crs:EPSG::2180'><gml:exterior><gml:LinearRing>"
+        "<gml:posList>{y} {x} {y} {x1} {y1} {x1} {y} {x}</gml:posList>"
+        "</gml:LinearRing></gml:exterior></gml:Polygon></t:geom></t:{kind}></wfs:member>"
+    )
+    members = "".join(
+        member.format(
+            kind="parcel" if i % 3 else "building",
+            i=i,
+            code=f"{i:04d}",
+            area=i / 4,
+            x=500000 + i,
+            x1=500010 + i,
+            y=600000 + i,
+            y1=600010 + i,
+        )
+        for i in range(600)
+    )
+    path = tmp_path / "egib.gml"
+    path.write_text(
+        "<wfs:FeatureCollection xmlns:wfs='http://www.opengis.net/wfs/2.0' "
+        "xmlns:gml='http://www.opengis.net/gml/3.2' xmlns:t='urn:t'>"
+        + members
+        + "</wfs:FeatureCollection>"
+    )
+    whole = {layer.name: layer for layer in terrio.open_vector(str(path))}
+    assert sorted(whole) == ["building", "parcel"]
+    for name, layer in whole.items():
+        stream = terrio.open_stream(str(path), name, batch_size=50)
+        assert stream.fields == layer.fields
+        assert stream.crs == layer.crs
+        features = list(terrio.iter_features(str(path), name, batch_size=50))
+        assert features == layer.__geo_interface__["features"]
+        # leading zeros keep a code text; the axes are swapped to east/north
+        assert features[0]["properties"]["code"] in ("0000", "0001")
+        assert features[0]["geometry"]["coordinates"][0][0][0] < 510000
+    assert len(whole["parcel"]) == 400 and len(whole["building"]) == 200

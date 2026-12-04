@@ -1238,3 +1238,49 @@ fn sql_on_a_geopackage_matches_the_query_on_the_whole_layer() {
     std::fs::write(format!("{local}-wal"), b"frames").unwrap();
     check(&local);
 }
+
+/// A GML layer streams as the whole document reads it: its OGR types (a wide integer included),
+/// its features, and the file a streamed conversion (read twice for the CSV profile) writes.
+#[test]
+fn gml_layers_stream_as_the_whole_document_reads_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let member = |i: usize| {
+        let kind = if i % 3 == 0 { "building" } else { "parcel" };
+        let big = if i == 7 { 5_000_000_000 } else { i as i64 };
+        format!(
+            r#"<wfs:member><t:{kind} gml:id="{kind}.{i}"><t:code>{i:04}</t:code><t:big>{big}</t:big><t:tag>a</t:tag><t:tag>{i}</t:tag><t:g><gml:Point srsName="urn:ogc:def:crs:EPSG::2180"><gml:pos>{y} {x}</gml:pos></gml:Point></t:g></t:{kind}></wfs:member>"#,
+            y = 600000 + i,
+            x = 500000 + i
+        )
+    };
+    let members: String = (0..50).map(member).collect();
+    let src = dir.path().join("egib.gml");
+    std::fs::write(
+        &src,
+        format!(
+            r#"<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs/2.0" xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:t="urn:t">{members}</wfs:FeatureCollection>"#
+        ),
+    )
+    .unwrap();
+    let src = src.to_str().unwrap();
+    let (layers, lists) = geojson::with_list_types(|| gml::read_with_options(src, &Default::default()));
+    let whole = crate::dataset::finish_vector(layers.unwrap(), src, VectorDriver::GML).with_list_types(lists);
+    let readers = open_layers(src, &Default::default(), 4).unwrap();
+    assert_eq!(readers.iter().map(|r| r.layer().name.as_str()).collect::<Vec<_>>(), ["building", "parcel"]);
+    for (reader, layer) in readers.into_iter().zip(&whole.layers) {
+        let types: Vec<_> = (0..layer.schema.len()).map(|i| whole.ogr_type(layer, i)).collect();
+        assert_eq!((0..types.len()).map(|i| reader.ogr_type(i)).collect::<Vec<_>>(), types);
+        assert_eq!(reader.list_types(), whole.list_types.get(&layer.name).unwrap());
+        assert_eq!(format!("{:?}", reader.read_all().unwrap().features), format!("{:?}", layer.features));
+    }
+    assert_eq!(whole.ogr_type(&whole.layers[1], 2).field_type.name(), "Integer64");
+    let options = ConvertOptions { open: VectorOpenOptions { layers: vec!["parcel".into()], ..Default::default() }, ..Default::default() };
+    let streamed = dir.path().join("streamed.csv");
+    let streamed = streamed.to_str().unwrap();
+    assert!(can_convert_stream(src, streamed, &options));
+    convert(src, streamed, &options).unwrap();
+    let expected = dir.path().join("expected.csv");
+    let parcel = whole.into_resolved_layers().remove(1);
+    crate::write_vector(&[parcel], expected.to_str().unwrap(), &options.write).unwrap();
+    assert_eq!(std::fs::read_to_string(streamed).unwrap(), std::fs::read_to_string(expected).unwrap());
+}

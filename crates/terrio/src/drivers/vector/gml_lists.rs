@@ -468,6 +468,16 @@ impl Inference {
         Self { states, prefix: vec![STATES; n], first: vec![None; n], count: vec![0; n], feature: vec![0; n] }
     }
 
+    /// Adds a property of type `state`, with no values yet: the property a streamed reading
+    /// meets after others, inferred as if it had been known from the start.
+    pub(crate) fn push(&mut self, state: State) {
+        self.states.push(state);
+        self.prefix.push(STATES);
+        self.first.push(None);
+        self.count.push(0);
+        self.feature.push(0);
+    }
+
     /// Adds a value of property `i` in feature `feature` (`GMLReader::SetFeaturePropertyDirectly`):
     /// GDAL analyses the property's values in the feature, except when the value added is null.
     /// The null marker remains in the collected prefix: a later non-null addition re-analyses

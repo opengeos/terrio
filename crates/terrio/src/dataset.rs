@@ -1729,6 +1729,13 @@ fn read_raster_local(path: &str) -> Result<RasterDataset> {
 }
 
 fn read_vector_local(path: &str, driver: VectorDriver, options: &VectorOpenOptions) -> Result<VectorDataset> {
+    // A GML feature collection is read a feature at a time, rather than as a document tree many
+    // times its size; CityGML models and documents the stream does not take are read whole.
+    if driver == VectorDriver::GML
+        && let Some(layers) = read_gml_stream(path, options)?
+    {
+        return Ok(finish_vector(layers, path, driver));
+    }
     // `.json` is shared with GeoJSON. The root type may follow megabytes of vertices or
     // CityObjects, beyond the bounded identifier. These formats already require a whole
     // document read; inspect those same bytes rather than opening the file twice.
@@ -1792,6 +1799,29 @@ fn read_vector_local(path: &str, driver: VectorDriver, options: &VectorOpenOptio
         layers.iter_mut().for_each(|l| options.keep_range(l));
     }
     Ok(finish_vector(layers, path, driver))
+}
+
+/// The layers of a local GML file [`crate::drivers::vector::gml::open_stream`] reads as streams,
+/// those `options` selects, with their range kept; `None` when the file is read whole.
+fn read_gml_stream(path: &str, options: &VectorOpenOptions) -> Result<Option<Vec<Layer>>> {
+    let Some(streams) = crate::drivers::vector::gml::open_stream(path, &options.gml)? else { return Ok(None) };
+    crate::formats::check_driver_allowed(VectorDriver::GML.name(), path, crate::formats::Kind::Vector)?;
+    let names: Vec<&str> = streams.iter().map(|s| s.layer.name.as_str()).collect();
+    let selected = layer_selection(&options.layers, &names, Some(path), false)?;
+    let mut layers = Vec::new();
+    for (mut stream, _) in streams.into_iter().zip(selected).filter(|(_, keep)| *keep) {
+        let mut layer = stream.layer;
+        loop {
+            let features = stream.features.next_features(4096, 8 << 20)?;
+            if features.is_empty() {
+                break;
+            }
+            layer.features.extend(features);
+        }
+        options.keep_range(&mut layer);
+        layers.push(layer);
+    }
+    Ok(Some(layers))
 }
 
 /// A vector dataset of layers a driver read, normalized.
