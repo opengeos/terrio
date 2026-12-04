@@ -105,7 +105,7 @@ pub fn vertices(layer: &Layer) -> Layer {
             let mut emit = |coords: &[Coord], ring: Option<usize>| {
                 // Drivers may omit a ring's closing coordinate in the data model. Include it
                 // consistently, whether or not the source format stored it explicitly.
-                let close = ring.is_some() && coords.first().zip(coords.last()).is_some_and(|(a, b)| a.x != b.x || a.y != b.y);
+                let close = ring.is_some() && crate::vector::ring_needs_closing(coords);
                 for (vertex, c) in coords.iter().chain(coords.first().filter(|_| close)).enumerate() {
                     let mut attributes = Vec::with_capacity(out.schema.len());
                     attributes.extend_from_slice(base_attributes.as_ref());

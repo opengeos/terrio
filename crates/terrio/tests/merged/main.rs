@@ -169,6 +169,8 @@ mod vector_ops;
 mod vector_pc_hardening;
 #[path = "../vector_sql.rs"]
 mod vector_sql;
+#[path = "../vertical_ring_closure.rs"]
+mod vertical_ring_closure;
 #[path = "../vrt_band_metadata.rs"]
 mod vrt_band_metadata;
 #[path = "../white_is_zero.rs"]

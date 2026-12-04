@@ -38,7 +38,7 @@ fn synthetic(output: &Path) -> Result<()> {
         let x = if i == 0 { -0.0 } else { f64::from(i) };
         let zm = |x, y, z, m| Coord { x, y, z: Some(z), m: Some(m) };
         let geometry = Geometry::polygon(
-            vec![zm(x, 0.0, 5.0, -0.0), zm(x + 0.5, 0.0, 6.0, 2.0), zm(x + 0.5, 1.0, 7.0, 3.0), zm(x, 0.0, 1.0, 4.0)],
+            vec![zm(x, 0.0, 5.0, -0.0), zm(x + 0.5, 0.0, 6.0, 2.0), zm(x + 0.5, 1.0, 7.0, 3.0), zm(x, 0.0, 5.0, 4.0)],
             vec![],
         );
         w.write_features(&[Feature {

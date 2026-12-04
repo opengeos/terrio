@@ -986,7 +986,7 @@ fn split_parts(parts: Vec<Vec<Coord>>) -> (Vec<Vec<Coord>>, bool) {
     let mut rings = Vec::with_capacity(parts.len());
     let mut pieces = Vec::new();
     for mut cs in parts {
-        if cs.len() > 1 && (cs[0].x, cs[0].y) == (cs[cs.len() - 1].x, cs[cs.len() - 1].y) {
+        if cs.len() > 1 && crate::vector::coord_eq(&cs[0], &cs[cs.len() - 1]) {
             cs.pop();
         }
         match split_self_touching(cs) {
@@ -1020,7 +1020,7 @@ fn organize_rings(parts: Vec<Vec<Coord>>) -> Geometry {
     let mut rings: Vec<Ring> = Vec::with_capacity(parts.len());
     let mut split_loops: Vec<Ring> = Vec::new();
     for mut cs in parts {
-        if cs.len() > 1 && (cs[0].x, cs[0].y) == (cs[cs.len() - 1].x, cs[cs.len() - 1].y) {
+        if cs.len() > 1 && crate::vector::coord_eq(&cs[0], &cs[cs.len() - 1]) {
             cs.pop();
         }
         let (ring, loops) = if several { split_self_touching(cs) } else { (cs, Vec::new()) };
@@ -1800,7 +1800,7 @@ impl ShpEncoder {
 /// Closes a ring and orients it: clockwise for exterior rings, counter-clockwise for holes.
 fn oriented(r: &Ring, exterior: bool) -> Vec<Coord> {
     let mut cs = r.0.clone();
-    if cs.len() > 1 && (cs[0].x, cs[0].y) != (cs[cs.len() - 1].x, cs[cs.len() - 1].y) {
+    if crate::vector::ring_needs_closing(&cs) {
         cs.push(cs[0].clone());
     }
     let clockwise = Ring::new(cs.clone()).signed_area() < 0.0;

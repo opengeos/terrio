@@ -609,9 +609,9 @@ fn flatgeobuf_streams_without_a_profile_when_types_widen() {
     assert!(!dir.path().read_dir().unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains("terrio-features")));
 }
 
-/// Re-encoded FlatGeobuf features keep what they had: rings closed with a different Z, rings of
-/// two equal points, multipolygons, and float, date, date-time and blob values, when an integer
-/// widens after them.
+/// Re-encoded FlatGeobuf features keep what they had: rings with a vertical closing edge, rings
+/// with a distinct closing measure, rings of two equal points, multipolygons, and float, date,
+/// date-time and blob values, when an integer widens after them.
 #[test]
 fn flatgeobuf_reencodes_rings_and_values_as_they_were() {
     let dir = tempfile::tempdir().unwrap();
@@ -628,7 +628,7 @@ fn flatgeobuf_reencodes_rings_and_values_as_they_were() {
     }
     for k in 0..30i64 {
         let x = 10.0 * k as f64;
-        // Closed explicitly, with another Z on the closing vertex.
+        // Last vertex shares XY with the first but has a different Z (vertical closing edge).
         let closed = vec![Coord::xyz(x, 0.0, 1.0), Coord::xyz(x + 5.0, 0.0, 2.0), Coord::xyz(x + 5.0, 5.0, 3.0), Coord::xyz(x, 0.0, 9.0)];
         let degenerate = vec![Coord::xyz(x, 1.0, 1.0), Coord::xyz(x, 1.0, 1.0)];
         let geometry = match k % 3 {

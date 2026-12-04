@@ -4462,7 +4462,7 @@ def suite_flatgeobuf_output(ctx):
                 expected = []
                 for i in (2, 0, 9, 1):
                     x = float(i) if i else -0.0
-                    points = [(x, 0.0, 5.0, -0.0), (x + 0.5, 0.0, 6.0, 2.0), (x + 0.5, 1.0, 7.0, 3.0), (x, 0.0, 1.0, 4.0)]
+                    points = [(x, 0.0, 5.0, -0.0), (x + 0.5, 0.0, 6.0, 2.0), (x + 0.5, 1.0, 7.0, 3.0), (x, 0.0, 5.0, 4.0)]
                     expected.append((i - 32768, float(i) + 0.25 if i else -0.0, i % 2 == 0,
                                      f'{{ "rank": {i} }}' if i != 9 else None,
                                      [struct.pack("<4d", *p) for p in points]))

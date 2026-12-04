@@ -170,7 +170,7 @@ impl Geometries {
     /// A ring, closed: its first position repeated at its end, unless it already ends there (as
     /// `arrow.rs`'s `push_ring` does).
     fn ring(&mut self, r: &Ring) {
-        let closed = r.0.len() > 1 && r.0.first().zip(r.0.last()).is_some_and(|(f, l)| f.x == l.x && f.y == l.y);
+        let closed = r.0.len() > 1 && !terrio::vector::ring_needs_closing(&r.0);
         self.list(r.0.iter().chain(r.0.first().filter(|_| !closed)));
     }
 

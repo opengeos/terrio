@@ -452,16 +452,7 @@ pub(crate) fn uniform_type(layer: &Layer) -> Option<GeometryType> {
 /// multipolygon.
 pub(crate) fn polygons_from_rings(rings: Vec<Vec<wbvector::Coord>>) -> Option<wbvector::Geometry> {
     use wbvector::{Geometry, Ring};
-    let rings: Vec<Ring> = rings
-        .into_iter()
-        .map(|mut cs| {
-            if cs.len() > 1 && cs.first().map(|c| (c.x, c.y)) == cs.last().map(|c| (c.x, c.y)) {
-                cs.pop();
-            }
-            Ring::new(cs)
-        })
-        .filter(|r| r.len() >= 3)
-        .collect();
+    let rings: Vec<Ring> = rings.into_iter().map(crate::vector::open_ring).filter(|r| r.len() >= 3).collect();
     // Like GDAL, decide with the first vertex not on the other ring's boundary.
     let inside = |a: &Ring, b: &Ring| a.0.iter().find(|p| !on_boundary(b, p.x, p.y)).is_some_and(|p| shapefile::ring_contains(b, p.x, p.y));
     let depth: Vec<usize> =

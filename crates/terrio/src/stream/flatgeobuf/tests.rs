@@ -112,7 +112,7 @@ fn declared_polygon_ordinates_and_native_attributes_are_encoded_exactly() {
         DeclaredField::new("data", FieldKind::Binary),
     ];
     let zm = |x, y, z, m| Coord { x, y, z: Some(z), m: Some(m) };
-    let points = vec![zm(-0.0, 0.0, 5.0, -0.0), zm(1.0, 1.0, 6.0, 2.0), zm(1.0, 0.0, 7.0, 3.0), zm(0.0, 0.0, 1.0, 4.0)];
+    let points = vec![zm(-0.0, 0.0, 5.0, -0.0), zm(1.0, 1.0, 6.0, 2.0), zm(1.0, 0.0, 7.0, 3.0), zm(0.0, 0.0, 5.0, 4.0)];
     let geometry = Some(Geometry::polygon(points.clone(), vec![]));
     let attrs = vec![
         FieldValue::Integer(-32768),
@@ -142,6 +142,31 @@ fn declared_polygon_ordinates_and_native_attributes_are_encoded_exactly() {
     assert_eq!(feature.attributes, attrs);
     let FieldValue::Float(x) = feature.attributes[1] else { panic!("expected a Float") };
     assert_eq!(x.to_bits(), (-0.0f64).to_bits());
+}
+
+#[test]
+fn declared_vertical_ring_appends_closing_vertex() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vertical.fgb");
+    let mut schema = schema(Some(GeometryType::Polygon));
+    schema.geometry.as_mut().unwrap().z = Dimension::Required;
+    let a = Coord::xyz(0.0, 0.0, 1.0);
+    let b = Coord::xyz(1.0, 1.0, 1.0);
+    let c = Coord::xyz(0.0, 0.0, 0.0);
+    let mut w = writer(&path, &schema, FlatGeobufIndex::Disabled);
+    w.write_features(&[row(Some(Geometry::polygon(vec![a.clone(), b.clone(), c.clone()], vec![])), vec![])]).unwrap();
+    w.finish().unwrap();
+    let data = contents(&path);
+    let start = fgb::header_len(&data).unwrap();
+    let f = size_prefixed_root_as_feature(&data[start..]).unwrap();
+    let g = f.geometry().unwrap();
+    assert_eq!(g.xy().unwrap().iter().collect::<Vec<_>>(), vec![0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(g.z().unwrap().iter().collect::<Vec<_>>(), vec![1.0, 1.0, 0.0, 1.0]);
+    let (_, h) = fgb::parse_header(&data).unwrap();
+    let exact = fgb::decode_feature_exact(&data[start..], &h, 0).unwrap();
+    assert_eq!(exact.geometry, Some(Geometry::polygon(vec![a.clone(), b.clone(), c.clone(), a.clone()], vec![])));
+    let opened = fgb::parse(&data).unwrap();
+    assert_eq!(opened.features[0].geometry, Some(Geometry::polygon(vec![a, b, c], vec![])));
 }
 
 #[test]

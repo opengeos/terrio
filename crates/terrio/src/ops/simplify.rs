@@ -272,20 +272,15 @@ impl TaggedSimplifier {
 
 pub(crate) fn closed_ring(r: &[Coord]) -> Vec<Coord> {
     let mut cs = r.to_vec();
-    if let (Some(a), Some(b)) = (cs.first(), cs.last())
-        && (a.x != b.x || a.y != b.y)
-    {
-        cs.push(a.clone());
+    if crate::vector::ring_needs_closing(&cs) {
+        cs.push(cs[0].clone());
     }
     cs
 }
 
 /// A ring as terrio's layers hold them: without the closing point, which writers add.
-pub(crate) fn open_ring(mut cs: Vec<Coord>) -> Ring {
-    if cs.len() > 1 && cs.first().zip(cs.last()).is_some_and(|(a, b)| a.x == b.x && a.y == b.y) {
-        cs.pop();
-    }
-    Ring(cs)
+pub(crate) fn open_ring(cs: Vec<Coord>) -> Ring {
+    crate::vector::open_ring(cs)
 }
 
 /// Visits linear components in geometry order (polygon shells before their

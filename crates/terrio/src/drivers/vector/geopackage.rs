@@ -90,7 +90,7 @@ fn write_iso_wkb(out: &mut Vec<u8>, geometry: &Geometry) {
         }
     }
     fn ring(out: &mut Vec<u8>, r: &wbvector::Ring, z: bool, m: bool) {
-        let close = r.0.first().zip(r.0.last()).is_some_and(|(a, b)| a.x != b.x || a.y != b.y);
+        let close = crate::vector::ring_needs_closing(&r.0);
         count(out, r.0.len() + usize::from(close));
         for c in &r.0 {
             coord(out, c, z, m);
@@ -1326,8 +1326,8 @@ mod tests {
     }
 
     #[test]
-    fn xy_closed_rings_keep_the_last_zm_without_an_extra_vertex() {
-        let coords = [(0., 0., 1., 10.), (2., 0., 2., 20.), (0., 2., 3., 30.), (0., 0., 9., 90.)]
+    fn xyz_closed_rings_keep_the_last_m_without_an_extra_vertex() {
+        let coords = [(0., 0., 1., 10.), (2., 0., 2., 20.), (0., 2., 3., 30.), (0., 0., 1., 90.)]
             .into_iter()
             .map(|(x, y, z, m)| Coord { x, y, z: Some(z), m: Some(m) })
             .collect();
@@ -1336,7 +1336,29 @@ mod tests {
         write_iso_wkb(&mut bytes, &geometry);
         assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 4);
         let last: Vec<_> = bytes[bytes.len() - 32..].as_chunks::<8>().0.iter().map(|v| f64::from_le_bytes(*v)).collect();
-        assert_eq!(last, vec![0., 0., 9., 90.]);
+        assert_eq!(last, vec![0., 0., 1., 90.]);
+    }
+
+    #[test]
+    fn vertical_closing_edge_appends_closing_vertex_in_wkb() {
+        let coords = [(0., 0., 1.), (1., 1., 1.), (0., 0., 0.)].into_iter().map(|(x, y, z)| Coord::xyz(x, y, z)).collect();
+        let geometry = Geometry::Polygon { exterior: wbvector::Ring(coords), interiors: vec![] };
+        let mut bytes = Vec::new();
+        write_iso_wkb(&mut bytes, &geometry);
+        assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 4);
+        let last: Vec<_> = bytes[bytes.len() - 24..].as_chunks::<8>().0.iter().map(|v| f64::from_le_bytes(*v)).collect();
+        assert_eq!(last, vec![0., 0., 1.]);
+
+        let zm_coords = [(0., 0., 1., 10.), (2., 0., 2., 20.), (0., 2., 3., 30.), (0., 0., 9., 90.)]
+            .into_iter()
+            .map(|(x, y, z, m)| Coord { x, y, z: Some(z), m: Some(m) })
+            .collect();
+        let geometry = Geometry::Polygon { exterior: wbvector::Ring(zm_coords), interiors: vec![] };
+        bytes.clear();
+        write_iso_wkb(&mut bytes, &geometry);
+        assert_eq!(u32::from_le_bytes(bytes[9..13].try_into().unwrap()), 5);
+        let last: Vec<_> = bytes[bytes.len() - 32..].as_chunks::<8>().0.iter().map(|v| f64::from_le_bytes(*v)).collect();
+        assert_eq!(last, vec![0., 0., 1., 10.]);
     }
 
     #[test]

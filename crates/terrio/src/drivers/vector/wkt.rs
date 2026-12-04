@@ -87,7 +87,7 @@ fn write_polygon(s: &mut String, exterior: &Ring, interiors: &[Ring], z: bool) {
 
 fn write_coords(s: &mut String, cs: &[Coord], close: bool, z: bool) {
     s.push('(');
-    let first = cs.first().filter(|f| close && cs.len() > 1 && cs.last().map(|l| (l.x, l.y)) != Some((f.x, f.y)));
+    let first = (close && crate::vector::ring_needs_closing(cs)).then(|| &cs[0]);
     for (i, c) in cs.iter().chain(first).enumerate() {
         if i > 0 {
             s.push(',');
@@ -269,12 +269,7 @@ impl Parser<'_> {
     }
 
     fn polygon(&mut self, dims: Dims) -> Option<(Ring, Vec<Ring>)> {
-        let mut rings = self.list(|p| p.coords(dims))?.into_iter().map(|mut cs| {
-            if cs.len() > 1 && cs.first().map(|c| (c.x, c.y)) == cs.last().map(|c| (c.x, c.y)) {
-                cs.pop();
-            }
-            Ring::new(cs)
-        });
+        let mut rings = self.list(|p| p.coords(dims))?.into_iter().map(crate::vector::open_ring);
         let exterior = rings.next()?;
         Some((exterior, rings.collect()))
     }

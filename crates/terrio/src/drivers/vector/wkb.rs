@@ -105,12 +105,9 @@ impl Wkb<'_> {
     }
 
     fn ring(&mut self, le: bool, z: bool, m: bool) -> Option<Ring> {
-        let mut cs = self.coords(le, z, m)?;
-        // The closing point is dropped.
-        if !self.exact && cs.len() > 1 && cs.first() == cs.last() {
-            cs.pop();
-        }
-        Some(Ring::new(cs))
+        let cs = self.coords(le, z, m)?;
+        // The closing point is dropped unless exact coordinates are requested.
+        Some(if self.exact { Ring::new(cs) } else { crate::vector::open_ring(cs) })
     }
 
     /// The members of a collection, each a WKB geometry, mapped by `f`.

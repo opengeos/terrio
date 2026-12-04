@@ -811,11 +811,8 @@ fn split(cs: Vec<Coord>, ends: Option<Vector<u32>>) -> Vec<Vec<Coord>> {
 }
 
 /// A ring without its closing coordinate (with it, as stored, when `exact`).
-fn ring(mut cs: Vec<Coord>, exact: bool) -> Ring {
-    if !exact && cs.len() > 1 && cs.first().map(|c| (c.x, c.y)) == cs.last().map(|c| (c.x, c.y)) {
-        cs.pop();
-    }
-    Ring::new(cs)
+fn ring(cs: Vec<Coord>, exact: bool) -> Ring {
+    if exact { Ring::new(cs) } else { crate::vector::open_ring(cs) }
 }
 
 fn polygon_rings(g: &FgbGeometry, has_z: bool, has_m: bool, exact: bool) -> Option<(Ring, Vec<Ring>)> {
@@ -1224,7 +1221,7 @@ impl GeometryBuffer {
 }
 
 fn needs_closing(coords: &[Coord]) -> bool {
-    coords.len() > 1 && (coords[0].x, coords[0].y) != (coords[coords.len() - 1].x, coords[coords.len() - 1].y)
+    crate::vector::ring_needs_closing(coords)
 }
 
 #[cfg(test)]
@@ -1866,5 +1863,40 @@ mod tests {
         assert_eq!(back.len(), 40);
         let z: f64 = back.features.iter().map(|f| f.geometry.as_ref().unwrap().all_coords()[0].z.unwrap()).sum();
         assert_eq!(z, (0..40).map(|i| 100.0 + i as f64).sum::<f64>());
+    }
+
+    #[test]
+    fn unclosed_vertical_ring_keeps_last_vertex_on_read() {
+        let mut fbb = FlatBufferBuilder::new();
+        let name = fbb.create_string("vertical");
+        let header = Header::create(
+            &mut fbb,
+            &HeaderArgs {
+                name: Some(name),
+                geometry_type: FgbType::Polygon,
+                has_z: true,
+                features_count: 1,
+                index_node_size: 0,
+                ..Default::default()
+            },
+        );
+        fbb.finish_size_prefixed(header, None);
+        let mut data = MAGIC.to_vec();
+        data.extend_from_slice(fbb.finished_data());
+
+        // Craft an unclosed 3-vertex ring whose last vertex shares XY with the first but differs in Z.
+        let mut fbb = FlatBufferBuilder::new();
+        let xy = fbb.create_vector(&[0.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+        let z = fbb.create_vector(&[1.0, 1.0, 0.0]);
+        let geom = FgbGeometry::create(&mut fbb, &GeometryArgs { xy: Some(xy), z: Some(z), ..Default::default() });
+        let feat = FgbFeature::create(&mut fbb, &FeatureArgs { geometry: Some(geom), ..Default::default() });
+        fbb.finish_size_prefixed(feat, None);
+        data.extend_from_slice(fbb.finished_data());
+
+        let layer = parse(&data).unwrap();
+        assert_eq!(
+            layer.features[0].geometry,
+            Some(Geometry::polygon(vec![Coord::xyz(0.0, 0.0, 1.0), Coord::xyz(1.0, 1.0, 1.0), Coord::xyz(0.0, 0.0, 0.0)], vec![]))
+        );
     }
 }

@@ -104,11 +104,7 @@ impl Topology {
     }
 
     fn ring(&mut self, arcs: &Value) -> Result<Ring> {
-        let mut cs = self.line(arcs)?;
-        if cs.len() > 1 && cs.first().map(|c| (c.x, c.y)) == cs.last().map(|c| (c.x, c.y)) {
-            cs.pop();
-        }
-        Ok(Ring::new(cs))
+        Ok(crate::vector::open_ring(self.line(arcs)?))
     }
 
     /// A polygon's rings, without degenerate rings of fewer than three points (dropped by GDAL).

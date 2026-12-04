@@ -568,11 +568,7 @@ fn coords(e: &Element, dim: usize) -> Vec<Coord> {
 }
 
 fn ring(e: &Element, dim: usize) -> Ring {
-    let mut cs = coords(e, dim);
-    if cs.len() > 1 && cs.first().map(|c| (c.x, c.y)) == cs.last().map(|c| (c.x, c.y)) {
-        cs.pop();
-    }
-    Ring::new(cs)
+    crate::vector::open_ring(coords(e, dim))
 }
 
 fn polygon(e: &Element, dim: usize) -> Option<(Ring, Vec<Ring>)> {
@@ -813,7 +809,7 @@ pub fn to_string(layer: &Layer, schema: &str) -> Result<String> {
 
 fn pos_list(s: &mut String, cs: &[Coord], close: bool, swap: bool) {
     let z = cs.iter().any(|c| c.z.is_some());
-    let first = cs.first().filter(|f| close && cs.len() > 1 && cs.last().map(|l| (l.x, l.y)) != Some((f.x, f.y)));
+    let first = (close && crate::vector::ring_needs_closing(cs)).then(|| &cs[0]);
     for (i, c) in cs.iter().chain(first).enumerate() {
         if i > 0 {
             s.push(' ');

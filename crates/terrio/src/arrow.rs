@@ -411,8 +411,8 @@ impl CoordBuf {
     /// A closed ring: its coordinates, and the first again when the ring does not end on it.
     fn push_ring(&mut self, r: &Ring) {
         r.0.iter().for_each(|c| self.push(c));
-        if let (Some(first), Some(last)) = (r.0.first(), r.0.last())
-            && (r.0.len() == 1 || first.x != last.x || first.y != last.y)
+        if let Some(first) = r.0.first()
+            && (r.0.len() == 1 || crate::vector::ring_needs_closing(&r.0))
         {
             self.push(first);
         }
