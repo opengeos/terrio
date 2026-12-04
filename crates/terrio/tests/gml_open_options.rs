@@ -138,6 +138,23 @@ fn always_string_keeps_the_source_text_of_every_attribute() {
 }
 
 #[test]
+fn repeated_values_with_a_leading_zero_make_a_string_list() {
+    // As GDAL 3.12.1 reads it: `0025` repeated is a StringList, as a single `0025` is a String.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repeated.gml");
+    std::fs::write(
+        &path,
+        r#"<FeatureCollection><featureMember><p><code>0025</code><code>0103</code></p></featureMember><featureMember><p><code>7</code></p></featureMember></FeatureCollection>"#,
+    )
+    .unwrap();
+    let ds = terrio::open_vector(path.to_str().unwrap(), &VectorOpenOptions::default()).unwrap();
+    let layer = &ds.layers[0];
+    let code = layer.schema.fields().iter().position(|f| f.name == "code").unwrap();
+    assert_eq!(ds.ogr_type(layer, code).field_type.name(), "StringList");
+    assert_eq!(field(layer, "code").1, text(&[r#"["0025","0103"]"#, r#"["7"]"#]));
+}
+
+#[test]
 fn always_string_lists_repeated_properties_as_strings() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("repeated.gml");
