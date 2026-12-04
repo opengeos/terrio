@@ -391,7 +391,7 @@ impl SridScan {
     /// The state after a geometry with this SRID prefix.
     fn add(self, prefix: SridPrefix) -> Self {
         match (self, prefix) {
-            (Self::Invalid, _) | (_, SridPrefix::Invalid) => Self::Invalid,
+            (Self::Invalid, _) | (_, SridPrefix::Malformed) => Self::Invalid,
             (Self::Unseen | Self::Plain, SridPrefix::Absent) => Self::Plain,
             (Self::Unseen, SridPrefix::Srid(code)) => Self::Same(code),
             (Self::Same(a), SridPrefix::Srid(b)) if a == b => self,
@@ -418,7 +418,7 @@ enum SridPrefix {
     /// A nonzero SRID.
     Srid(u32),
     /// A prefix without a nonnegative integer SRID that fits a `u32`.
-    Invalid,
+    Malformed,
 }
 
 /// The EWKT `SRID=n;` prefix of `text`.
@@ -426,16 +426,16 @@ fn ewkt_prefix_srid(text: &str) -> SridPrefix {
     let code = match super::wkt::split_srid_prefix(text) {
         None => return SridPrefix::Absent,
         Some((code, Some(_))) => code.trim(),
-        Some((_, None)) => return SridPrefix::Invalid,
+        Some((_, None)) => return SridPrefix::Malformed,
     };
     // Digits only: `u32` parsing alone also takes a `+` sign, which PostGIS refuses.
     if code.is_empty() || !code.bytes().all(|b| b.is_ascii_digit()) {
-        return SridPrefix::Invalid;
+        return SridPrefix::Malformed;
     }
     match code.parse::<u32>() {
         Ok(0) => SridPrefix::Absent,
         Ok(code) => SridPrefix::Srid(code),
-        Err(_) => SridPrefix::Invalid,
+        Err(_) => SridPrefix::Malformed,
     }
 }
 
