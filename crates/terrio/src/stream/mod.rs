@@ -552,7 +552,7 @@ impl FeatureSource for GmlSource {
     }
 
     fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
-        let (batch, bytes) = (self.batch, source_bytes(CHUNK_BYTES));
+        let (batch, bytes) = (self.batch, self.bytes);
         Some(self.features.reopen().map(|features| Box::new(GmlSource { features, batch, bytes }) as Box<dyn FeatureSource>))
     }
 }
