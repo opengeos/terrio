@@ -154,7 +154,7 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                         r#"<ows:Constraint name="CountDefault"><ows:NoValues/><ows:DefaultValue>3</ows:DefaultValue></ows:Constraint>"#,
                     );
                 }
-                if matches!(mode, "no-paging-constraint" | "repeat" | "repeat-capped") {
+                if matches!(mode, "no-paging-constraint" | "repeat" | "repeat-capped" | "repeat-small-matched") {
                     caps = caps
                         .replace(
                             r#"<ows:Constraint name="ImplementsResultPaging"><ows:DefaultValue>TRUE</ows:DefaultValue></ows:Constraint>"#,
@@ -261,7 +261,7 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                 } else if matches!(mode, "exception" | "exception-status" | "retry-exception") {
                     r#"<ows:ExceptionReport xmlns:ows="http://www.opengis.net/ows"><ows:Exception><ows:ExceptionText>Layer unavailable</ows:ExceptionText></ows:Exception></ows:ExceptionReport>"#.into()
                 } else {
-                    let offset = if matches!(mode, "repeat" | "repeat-no-ids" | "repeat-capped") {
+                    let offset = if matches!(mode, "repeat" | "repeat-no-ids" | "repeat-capped" | "repeat-small-matched") {
                         0
                     } else {
                         parameter(&target, "STARTINDEX").and_then(|s| s.parse().ok()).unwrap_or(0)
@@ -334,6 +334,9 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                                     },
                                 );
                             }
+                        }
+                        if mode == "repeat-small-matched" {
+                            data = data.replace(r#" numberMatched="5""#, r#" numberMatched="4""#);
                         }
                         if mode == "count-default" {
                             data = data.replace(r#" numberMatched="5""#, "");
@@ -1089,6 +1092,15 @@ fn ignored_startindex_falls_back_to_one_unpaged_request() {
     let ds = terrio::open_vector(&source, &limited).unwrap();
     assert_eq!(ds.layers[0].features.iter().map(|f| f.fid).collect::<Vec<_>>(), [1, 2, 3]);
     assert!(requests.lock().unwrap().last().unwrap().contains("COUNT=4"));
+
+    // A repeated page that also overruns numberMatched (4, pages of 3) falls back instead of
+    // failing the range check first.
+    let (source, _) = serve("2.0.0", "repeat-small-matched");
+    let mut overrun = options.clone();
+    overrun.wfs.page_size = 3;
+    terrio::warnings::take();
+    assert_eq!(terrio::open_vector(&source, &overrun).unwrap().layers[0].features.len(), 5);
+    assert!(terrio::warnings::take().iter().any(|w| w.contains("ignoring STARTINDEX")));
 
     // A capped unpaged response still warns, without suggesting paging.
     let (source, _) = serve("2.0.0", "repeat-capped");

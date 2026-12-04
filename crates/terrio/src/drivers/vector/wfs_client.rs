@@ -753,9 +753,6 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
             }
             break;
         }
-        if paging && matched.is_some_and(|total| offset.saturating_add(page.features.len()) > total) {
-            return Err(invalid("numberMatched is smaller than the returned feature range"));
-        }
         if paging
             && previous_range.is_some_and(|(start, len)| {
                 len == page.features.len()
@@ -786,6 +783,10 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
             offset = 0;
             previous_range = None;
             continue;
+        }
+        // After the repeat check, so a server ignoring STARTINDEX reaches the fallback.
+        if paging && matched.is_some_and(|total| offset.saturating_add(page.features.len()) > total) {
+            return Err(invalid("numberMatched is smaller than the returned feature range"));
         }
         let expected: Vec<_> = layer.schema.fields().iter().map(|f| (&f.name, f.field_type)).collect();
         let actual: Vec<_> = page.schema.fields().iter().map(|f| (&f.name, f.field_type)).collect();
