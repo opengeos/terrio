@@ -1094,7 +1094,9 @@ makes every field a string, schema or not, so that declared decimals keep their 
 GDAL also drops an attribute's leading spaces, which `ALWAYS_STRING` keeps. With
 `INVERT_AXIS_ORDER_IF_LAT_LONG=NO`, GDAL reports the CRS with its authority axis mapping;
 terrio layers always use the traditional GIS order, so the coordinates no longer follow the
-layer's CRS: set the right one with `--s-srs` or `--a-srs` before reprojecting. Without a schema,
+layer's CRS: override it with `--s-srs` in the same conversion that reprojects with `--t-srs`
+(`--a-srs` assigns the output CRS after any reprojection, so use it only in a conversion that
+does not reproject). Without a schema,
 a number written with a leading zero (`0025`) is text, as in GDAL.
 
 ### GML list properties

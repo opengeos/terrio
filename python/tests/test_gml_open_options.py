@@ -171,7 +171,7 @@ def test_always_string_and_xsd(fixtures):
     ],
 )
 def test_gml_open_options_agree_with_gdal(fixtures, name, options):
-    """Matches GDAL's GML driver with the same options, apart from leading spaces.
+    """Matches GDAL's GML driver with the same options; `opis` is checked apart.
 
     Args:
         fixtures: Directory of fixture copies.
@@ -188,14 +188,37 @@ def test_gml_open_options_agree_with_gdal(fixtures, name, options):
     for mine, theirs in zip(ours["rows"], gdal["rows"], strict=True):
         assert mine.keys() == theirs.keys()
         for key, value in mine.items():
-            if key == "opis" and ("XSD" in options or "GML_FIELDTYPES" in options):
-                # GDAL drops leading spaces, which schema strings and ALWAYS_STRING keep.
-                assert theirs[key] == value.lstrip()
-            elif key == "opis":
-                # terrio trims both ends of inferred text; GDAL only the leading spaces.
-                assert theirs[key].strip() == value
-            else:
+            # `opis` holds surrounding spaces, which test_leading_spaces_differ_from_gdal checks.
+            if key != "opis":
                 assert value == theirs[key], key
+
+
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        # terrio trims both ends of inferred text; GDAL drops only the leading spaces.
+        ({}, "padded"),
+        # Schema strings and ALWAYS_STRING keep the source text; GDAL drops leading spaces.
+        ({"GML_FIELDTYPES": "ALWAYS_STRING"}, " padded "),
+        ({"XSD": "dzialka_schema.xsd"}, " padded "),
+    ],
+)
+def test_leading_spaces_differ_from_gdal(fixtures, options, expected):
+    """Documents the whitespace difference on the text field `opis` (`" padded "` in the file).
+
+    Args:
+        fixtures: Directory of fixture copies.
+        options: Open options; an XSD names a fixture.
+        expected: terrio's value of the first feature's `opis`.
+    """
+    pytest.importorskip("osgeo.gdal")
+    options = {k: str(fixtures / v) if k == "XSD" else v for k, v in options.items()}
+    path = fixtures / "parcels_urn.gml"
+    ours = terrio_read(path, options)
+    gdal = gdal_read(path, options)
+    assert ours["rows"][0]["opis"] == expected
+    assert gdal["rows"][0]["opis"] == "padded "
+    assert ours["rows"][1]["opis"] == gdal["rows"][1]["opis"] == "x"
 
 
 def test_always_string_with_a_schema_differs_from_gdal(fixtures):
