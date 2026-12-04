@@ -1245,7 +1245,7 @@ fn sql_on_a_geopackage_matches_the_query_on_the_whole_layer() {
 fn gml_layers_stream_as_the_whole_document_reads_them() {
     let dir = tempfile::tempdir().unwrap();
     let member = |i: usize| {
-        let kind = if i % 3 == 0 { "building" } else { "parcel" };
+        let kind = if i.is_multiple_of(3) { "building" } else { "parcel" };
         let big = if i == 7 { 5_000_000_000 } else { i as i64 };
         format!(
             r#"<wfs:member><t:{kind} gml:id="{kind}.{i}"><t:code>{i:04}</t:code><t:big>{big}</t:big><t:tag>a</t:tag><t:tag>{i}</t:tag><t:g><gml:Point srsName="urn:ogc:def:crs:EPSG::2180"><gml:pos>{y} {x}</gml:pos></gml:Point></t:g></t:{kind}></wfs:member>"#,

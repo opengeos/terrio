@@ -27,10 +27,10 @@ use crate::{Error, Result};
 use lists::{Inference, State, Sub};
 pub use options::{GmlFieldTypes, GmlOpenOptions, GmlSwapCoordinates};
 pub(crate) use schema::{ApplicationSchema, PropertyKind};
-pub(crate) use stream::{GmlFeatures, open as open_stream};
 use schema::{Scalar, is_gml};
 use std::fmt::Write as _;
 use std::path::Path;
+pub(crate) use stream::{GmlFeatures, open as open_stream};
 use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 
 pub(crate) const GEOMETRIES: &[&str] = &[
@@ -250,13 +250,18 @@ fn parse_impl(
 
 /// The application schema of feature type `name` in the schema document `xsd`, and the warning
 /// to give when the document does not describe it although the `XSD` option named it.
-fn layer_model<'x>(xsd: Option<&'x Element>, name: &str, options: &GmlOpenOptions) -> Result<(Option<ApplicationSchema<'x>>, Option<String>)> {
+fn layer_model<'x>(
+    xsd: Option<&'x Element>,
+    name: &str,
+    options: &GmlOpenOptions,
+) -> Result<(Option<ApplicationSchema<'x>>, Option<String>)> {
     // Local GML has historically inferred fields when its companion schema
     // depends on unavailable imports. A WFS read supplies a strict compiled model.
     match xsd.map(|schema| ApplicationSchema::compile(schema, name)).transpose() {
         Err(error @ Error::ResourceLimit(_)) => Err(error),
         Err(error) => {
-            let warning = options.xsd.is_some().then(|| format!("GML: the XSD schema does not describe {name} ({error}); inferring its fields"));
+            let warning =
+                options.xsd.is_some().then(|| format!("GML: the XSD schema does not describe {name} ({error}); inferring its fields"));
             Ok((None, warning))
         }
         Ok(model) => Ok((model, None)),
@@ -373,9 +378,8 @@ impl LayerScan {
         // or, without one, GDAL's inference, which goes on while GDAL reads the features.
         let infers_lists = !compiled
             && (inferred || fields.iter().any(|(name, _)| model.and_then(|model| model.list(name)) == Some(lists::ListRule::Infer)));
-        let inference = infers_lists.then(|| {
-            if always_string { Inference::from_states(vec![State::String; fields.len()]) } else { Inference::new(fields.len()) }
-        });
+        let inference = infers_lists
+            .then(|| if always_string { Inference::from_states(vec![State::String; fields.len()]) } else { Inference::new(fields.len()) });
         let n = fields.len();
         Self {
             name: name.into(),

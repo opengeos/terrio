@@ -8,8 +8,8 @@
 //! per feature type), their fields and types (from the application schema, or inferred from the
 //! values with GDAL's prescan) and their CRS; each layer's stream then reads the document again,
 //! decoding its features in order. Both passes cut the text of each feature out of the document
-//! (a pull reading that builds no elements), build the elements of a batch of features in
-//! parallel, as [`xml::parse`] builds them in the whole document, and hand them to the decoding the
+//! (the collection is read as XML events; a feature's markup is only delimited, while the next
+//! batch is built), build the elements of a batch of features in parallel, as [`xml::parse`] builds them in the whole document, and hand them to the decoding the
 //! whole-document reader uses, so that the features are the same.
 //!
 //! Documents the stream does not take are read whole, which reports what is wrong with them:
@@ -483,7 +483,8 @@ impl Walker {
         match cut {
             Cut::Feature => Ok(Some(Frame { start, end: tee.out.len(), member: self.member.clone(), root: self.root.clone() })),
             Cut::BoundedBy => {
-                let text = std::str::from_utf8(&tee.out[start..]).map_err(|_| Error::InvalidData("XML: the document is not UTF-8".into()))?;
+                let text =
+                    std::str::from_utf8(&tee.out[start..]).map_err(|_| Error::InvalidData("XML: the document is not UTF-8".into()))?;
                 self.bounded_by = Some(xml::parse(text)?);
                 tee.out.truncate(start);
                 Ok(None)
@@ -545,7 +546,12 @@ impl Walker {
                 return Ok(None);
             }
             buf.clear();
-            let event = self.reader.as_mut().expect("the walker's reader is put back after each feature").read_event_into(buf).map_err(|e| err(&e))?;
+            let event = self
+                .reader
+                .as_mut()
+                .expect("the walker's reader is put back after each feature")
+                .read_event_into(buf)
+                .map_err(|e| err(&e))?;
             if matches!(&event, Event::Start(_) | Event::Empty(_)) && self.depth + 1 > MAX_DEPTH {
                 return Err(Error::ResourceLimit(format!("XML: nesting exceeds {MAX_DEPTH} element levels")));
             }
@@ -578,10 +584,11 @@ impl Walker {
                             }
                         }
                         3 => {
-                            if self.takes_feature() && self.wanted(qname) {
-                                self.start_cut(Cut::Feature, &e);
-                                return self.cut_feature().map(Some);
+                            if !(self.takes_feature() && self.wanted(qname)) {
+                                continue;
                             }
+                            self.start_cut(Cut::Feature, &e);
+                            return self.cut_feature().map(Some);
                         }
                         _ => {}
                     }
@@ -603,15 +610,16 @@ impl Walker {
                             self.bounded_by = Some(xml::element(&e, false)?);
                         }
                         2 => {
-                            if self.takes_feature() && self.wanted(qname) {
-                                let out = &mut self.tee().out;
-                                let start = out.len();
-                                out.push(b'<');
-                                out.extend_from_slice(e.as_bytes());
-                                out.extend_from_slice(b"/>");
-                                let end = out.len();
-                                return Ok(Some(Frame { start, end, member: self.member.clone(), root: self.root.clone() }));
+                            if !(self.takes_feature() && self.wanted(qname)) {
+                                continue;
                             }
+                            let out = &mut self.tee().out;
+                            let start = out.len();
+                            out.push(b'<');
+                            out.extend_from_slice(e.as_bytes());
+                            out.extend_from_slice(b"/>");
+                            let end = out.len();
+                            return Ok(Some(Frame { start, end, member: self.member.clone(), root: self.root.clone() }));
                         }
                         _ => {}
                     }
@@ -809,9 +817,9 @@ impl Scan {
                     };
                     // As `quick_xml` ends them: at the first `>` after `--` (`]]`), at least
                     // `<!---->` long for a comment.
-                    let found = memchr::memchr_iter(b'>', &text[i + 2..]).map(|j| i + 2 + j).find(|&j| {
-                        j >= i + 4 && &text[j - 2..j] == close && (bang == b'[' || j - i > 5)
-                    });
+                    let found = memchr::memchr_iter(b'>', &text[i + 2..])
+                        .map(|j| i + 2 + j)
+                        .find(|&j| j >= i + 4 && &text[j - 2..j] == close && (bang == b'[' || j - i > 5));
                     let Some(j) = found else { return Ok(None) };
                     let prefix: &[u8] = if bang == b'-' { b"<!--" } else { b"<![CDATA[" };
                     if !text[i..=j].starts_with(prefix) {
@@ -978,18 +986,25 @@ mod tests {
 
     /// The layers, as text that tells every difference (their schemas' name index aside).
     fn shown(layers: &[Layer]) -> String {
-        layers.iter().map(|l| format!("{} {:?} {:?} {:?} {:?} {:?}\n", l.name, l.geom_type, l.crs, l.schema.fields(), l.extent, l.features)).collect()
+        layers
+            .iter()
+            .map(|l| format!("{} {:?} {:?} {:?} {:?} {:?}\n", l.name, l.geom_type, l.crs, l.schema.fields(), l.extent, l.features))
+            .collect()
     }
 
+    /// The OGR types declared for list fields, by layer.
+    type ListTypes = Vec<(String, Vec<(String, crate::ops::vector_schema::OgrType)>)>;
+
     /// The layers of a file read whole, with their list types.
-    fn whole(path: &str, options: &GmlOpenOptions) -> (String, Vec<(String, Vec<(String, crate::ops::vector_schema::OgrType)>)>) {
-        let (layers, lists) = super::super::super::geojson::with_list_types(|| parse_path_bytes(&std::fs::read(path).unwrap(), path, options));
+    fn whole(path: &str, options: &GmlOpenOptions) -> (String, ListTypes) {
+        let (layers, lists) =
+            super::super::super::geojson::with_list_types(|| parse_path_bytes(&std::fs::read(path).unwrap(), path, options));
         (shown(&layers.unwrap()), lists)
     }
 
     /// The layers of a file read as streams, with their list types and wide fields; `None` when
     /// the file is read whole.
-    fn streamed(path: &str, options: &GmlOpenOptions) -> Option<(String, Vec<(String, Vec<(String, crate::ops::vector_schema::OgrType)>)>, Vec<Vec<String>>)> {
+    fn streamed(path: &str, options: &GmlOpenOptions) -> Option<(String, ListTypes, Vec<Vec<String>>)> {
         let (streams, lists) = super::super::super::geojson::with_list_types(|| open(path, options).unwrap());
         let mut layers = Vec::new();
         let mut wide = Vec::new();
@@ -1117,7 +1132,9 @@ mod tests {
         // A multi-byte character cut by the reader's buffer.
         let long = format!(
             r#"<wfs:FeatureCollection {NS}>{}</wfs:FeatureCollection>"#,
-            (0..3000).map(|i| format!("<wfs:member><t:a><t:name>é{i}ü€😀</t:name><t:g>{}</t:g></t:a></wfs:member>", polygon(urn, i as f64))).collect::<String>()
+            (0..3000)
+                .map(|i| format!("<wfs:member><t:a><t:name>é{i}ü€😀</t:name><t:g>{}</t:g></t:a></wfs:member>", polygon(urn, i as f64)))
+                .collect::<String>()
         );
         assert_same(&write(&dir, "long.gml", long.as_bytes()), &Default::default());
         // Markup that holds what looks like tags, and features many buffers long, whose markup
@@ -1143,7 +1160,10 @@ mod tests {
     fn documents_the_stream_does_not_take_are_read_whole() {
         let dir = tempfile::tempdir().unwrap();
         let one = |srs: &str, g: &str| {
-            format!(r#"<wfs:FeatureCollection {NS}><wfs:member><t:a><t:g>{}</t:g></t:a></wfs:member><wfs:member><t:a><t:g>{g}</t:g></t:a></wfs:member></wfs:FeatureCollection>"#, polygon(srs, 1.0))
+            format!(
+                r#"<wfs:FeatureCollection {NS}><wfs:member><t:a><t:g>{}</t:g></t:a></wfs:member><wfs:member><t:a><t:g>{g}</t:g></t:a></wfs:member></wfs:FeatureCollection>"#,
+                polygon(srs, 1.0)
+            )
         };
         let none = |name: &str, text: &[u8]| {
             let path = write(&dir, name, text);
@@ -1158,7 +1178,11 @@ mod tests {
         none("city.gml", br#"<core:CityModel xmlns:core="http://www.opengis.net/citygml/2.0"/>"#);
         let mixed = one(r#" srsName="EPSG:2180""#, &polygon(r#" srsName="EPSG:4326""#, 1.0));
         none("mixed.gml", mixed.as_bytes());
-        none("gml_id.gml", format!(r#"<wfs:FeatureCollection {NS}><wfs:member><t:a><t:gml_id>1</t:gml_id></t:a></wfs:member></wfs:FeatureCollection>"#).as_bytes());
+        none(
+            "gml_id.gml",
+            format!(r#"<wfs:FeatureCollection {NS}><wfs:member><t:a><t:gml_id>1</t:gml_id></t:a></wfs:member></wfs:FeatureCollection>"#)
+                .as_bytes(),
+        );
         // A closing tag that closes no element, after a feature.
         none("stray.gml", format!("{}</wfs:member>", one("", "")).as_bytes());
         // Whose whole reading reports the error.
