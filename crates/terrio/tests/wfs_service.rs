@@ -1177,6 +1177,13 @@ fn unpaged_responses_at_the_advertised_default_maximum_warn() {
     let warnings = terrio::warnings::take();
     assert!(warnings.iter().any(|w| w.contains("returned 3 features, the service's default maximum")), "{warnings:?}");
     assert_eq!(requests.lock().unwrap().iter().filter(|q| q.contains("REQUEST=GetFeature")).count(), 1);
+    // A COUNT that the client requested is not a server cap.
+    let (source, _) = serve("2.0.0", "count-default");
+    let mut single = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    single.set("WFS_PAGING", "NO").unwrap();
+    single.set("WFS_PAGE_SIZE", "3").unwrap();
+    assert_eq!(terrio::open_vector(&source, &single).unwrap().layers[0].features.len(), 3);
+    assert!(!terrio::warnings::take().iter().any(|w| w.contains("default maximum")));
     // An explicit limit is not a truncation.
     let (source, _) = serve("2.0.0", "count-default");
     let limited = VectorOpenOptions { layers: vec!["roads".into()], max_features: Some(3), ..Default::default() };

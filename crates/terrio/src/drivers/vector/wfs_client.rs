@@ -832,6 +832,8 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
             && options.max_features.is_none()
             && matched.is_none()
             && service.count_default.is_some_and(|limit| returned >= limit)
+            // A response as large as an explicitly requested COUNT is not a cap.
+            && count.is_none_or(|requested| returned < requested)
         {
             // Without numberMatched, a response as large as the advertised default maximum
             // is likely capped.

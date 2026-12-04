@@ -881,15 +881,18 @@ fn wfs_conversion_through_mcp_sends_limits_bbox_and_open_options() {
     assert_eq!(std::fs::read_to_string(&limited).unwrap().lines().count(), 4);
     let features: Vec<_> = requests.lock().unwrap().iter().filter(|q| q.contains("REQUEST=GetFeature")).cloned().collect();
     assert_eq!(features.len(), 2, "{features:?}");
-    assert!(features[0].contains("COUNT=3") && !features[0].contains("STARTINDEX"), "{features:?}");
+    // The tool calls may run concurrently: pick each request by its parameters, not its order.
+    let limited_request = features.iter().find(|q| !q.contains("BBOX")).expect("the limited request");
+    let boxed_request = features.iter().find(|q| q.contains("BBOX")).expect("the BBOX request");
+    assert!(limited_request.contains("COUNT=3") && !limited_request.contains("STARTINDEX"), "{features:?}");
     // The URN form of EPSG:4326 is latitude first on the wire.
     let srs = "urn%3Aogc%3Adef%3Acrs%3AEPSG%3A%3A4326";
     assert!(
-        features[1].contains(&format!("SRSNAME={srs}")) && features[1].contains(&format!("BBOX=50%2C10%2C52%2C30%2C{srs}")),
+        boxed_request.contains(&format!("SRSNAME={srs}")) && boxed_request.contains(&format!("BBOX=50%2C10%2C52%2C30%2C{srs}")),
         "{features:?}"
     );
     let capabilities = requests.lock().unwrap().iter().filter(|q| q.contains("GetCapabilities")).cloned().collect::<Vec<_>>();
-    assert!(capabilities[1].contains("VERSION=2.0.0"), "{capabilities:?}");
+    assert_eq!(capabilities.iter().filter(|q| q.contains("VERSION=2.0.0")).count(), 1, "{capabilities:?}");
     // The BBOX request still filters locally: features 50..52 of the 10 returned.
     let boxed = terrio::open_vector(boxed.to_str().unwrap(), &Default::default()).unwrap();
     assert_eq!(boxed.layers[0].len(), 3);
