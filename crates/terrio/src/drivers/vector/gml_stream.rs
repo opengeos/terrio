@@ -240,21 +240,21 @@ impl GmlFeatures {
     }
 }
 
-/// Runs `a`, and `b` on a thread of its own meanwhile (in turn without threads).
+/// Runs `a`, and `b` on a thread of its own meanwhile (in turn without threads). The thread is
+/// counted as a scoped worker of [`crate::par`] until it has joined, so that a `fork()` waits for
+/// it (it holds no lock, and cuts one batch); while a fork is in progress, `b` runs after `a` on
+/// the calling thread instead.
 fn overlap<A, B: Send>(a: impl FnOnce() -> A, b: impl FnOnce() -> B + Send) -> (A, B) {
     #[cfg(not(target_family = "wasm"))]
-    {
-        std::thread::scope(|scope| {
+    if let Some(_running) = crate::par::count_scoped_workers() {
+        return std::thread::scope(|scope| {
             let other = scope.spawn(b);
             let a = a();
             (a, other.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-        })
+        });
     }
-    #[cfg(target_family = "wasm")]
-    {
-        let a = a();
-        (a, b())
-    }
+    let a = a();
+    (a, b())
 }
 
 /// Why a first pass gave up.

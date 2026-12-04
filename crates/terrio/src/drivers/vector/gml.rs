@@ -590,6 +590,10 @@ const MAX_REFERENCE_NAMES: usize = 64;
 
 /// Adds the `srsName` of a geometry element and of the elements under it to `names`, each once.
 fn reference_names(node: &Element, names: &mut Vec<String>) {
+    // Past the most a stream takes, the walk stops: the layer is read whole.
+    if names.len() > MAX_REFERENCE_NAMES {
+        return;
+    }
     if let Some(name) = node.attr("srsName")
         && !names.iter().any(|known| known == name)
     {
