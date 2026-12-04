@@ -100,13 +100,28 @@ fn write_coords(s: &mut String, cs: &[Coord], close: bool, z: bool) {
     s.push(')');
 }
 
+/// The EWKT `SRID=n;` prefix of `text` (after leading whitespace), case-insensitive: `None`
+/// without one, else the text between `SRID=` and the first `;`, and the text after that `;`
+/// (`None` when there is no `;`). The parser and readers that take the SRID share this rule.
+pub(crate) fn split_srid_prefix(text: &str) -> Option<(&str, Option<&str>)> {
+    let text = text.trim_start();
+    let rest = match text.get(..5) {
+        Some(p) if p.eq_ignore_ascii_case("SRID=") => &text[5..],
+        _ => return None,
+    };
+    Some(match rest.split_once(';') {
+        Some((code, geometry)) => (code, Some(geometry)),
+        None => (rest, None),
+    })
+}
+
 /// Parses a WKT geometry such as `POINT (1 2)` or `MULTIPOLYGON Z (((...)))`, with an optional
 /// EWKT `SRID=4326;` prefix. Returns `None` for empty geometries and text that is not WKT.
 pub fn parse(text: &str) -> Option<Geometry> {
     let text = text.trim();
-    let text = match text.get(..5) {
-        Some(p) if p.eq_ignore_ascii_case("SRID=") => text.split_once(';')?.1,
-        _ => text,
+    let text = match split_srid_prefix(text) {
+        Some((_, geometry)) => geometry?,
+        None => text,
     };
     let mut p = Parser { s: text.as_bytes(), i: 0, depth: 0 };
     let g = p.geometry()?;
@@ -303,8 +318,8 @@ impl Parser<'_> {
 /// `Z`, `M` or `ZM`, then `(` or `EMPTY`), valid or not: a path or URL never has it.
 pub fn looks_like(text: &str) -> bool {
     let mut t = text.trim_start();
-    if t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("SRID=")) {
-        let Some((_, rest)) = t.split_once(';') else { return false };
+    if let Some((_, geometry)) = split_srid_prefix(t) {
+        let Some(rest) = geometry else { return false };
         t = rest.trim_start();
     }
     let word = t.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
