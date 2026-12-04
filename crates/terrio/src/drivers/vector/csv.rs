@@ -383,26 +383,33 @@ enum SridScan {
     Same(u32),
     /// Geometries with different SRIDs, or with and without one.
     Mixed,
+    /// A geometry whose `SRID=` prefix does not hold an integer SRID.
+    Invalid,
 }
 
 impl SridScan {
-    /// The state after a geometry with this SRID (`None` for none).
-    fn add(self, srid: Option<u32>) -> Self {
+    /// The state after a geometry with this SRID (`Ok(None)` for none, `Err` for a prefix
+    /// without an integer SRID).
+    fn add(self, srid: std::result::Result<Option<u32>, ()>) -> Self {
         match (self, srid) {
-            (Self::Unseen | Self::Plain, None) => Self::Plain,
-            (Self::Unseen, Some(code)) => Self::Same(code),
-            (Self::Same(a), Some(b)) if a == b => self,
+            (Self::Invalid, _) | (_, Err(())) => Self::Invalid,
+            (Self::Unseen | Self::Plain, Ok(None)) => Self::Plain,
+            (Self::Unseen, Ok(Some(code))) => Self::Same(code),
+            (Self::Same(a), Ok(Some(b))) if a == b => self,
             _ => Self::Mixed,
         }
     }
 }
 
-/// The SRID of an EWKT `SRID=n;` prefix; `None` without one, and for SRID 0 (unknown).
-fn ewkt_prefix_srid(text: &str) -> Option<u32> {
+/// The SRID of an EWKT `SRID=n;` prefix: `Ok(None)` without one and for SRID 0 (unknown),
+/// `Err` when the prefix does not hold a nonnegative integer that fits a `u32`.
+fn ewkt_prefix_srid(text: &str) -> std::result::Result<Option<u32>, ()> {
     let text = text.trim_start();
-    let rest = text.get(..5).filter(|p| p.eq_ignore_ascii_case("SRID=")).and_then(|_| text.get(5..))?;
-    let (code, _) = rest.split_once(';')?;
-    code.trim().parse::<u32>().ok().filter(|&code| code > 0)
+    let Some(rest) = text.get(..5).filter(|p| p.eq_ignore_ascii_case("SRID=")).and_then(|_| text.get(5..)) else {
+        return Ok(None);
+    };
+    let (code, _) = rest.split_once(';').ok_or(())?;
+    code.trim().parse::<u32>().map(|code| (code > 0).then_some(code)).map_err(|_| ())
 }
 
 /// What a scan of a CSV file's rows finds: the geometry columns, the field types, whether the
@@ -571,6 +578,12 @@ impl CsvScan {
             (None, SridScan::Mixed) => {
                 crate::warnings::warn(
                     "CSV: the WKT column's geometries do not all have the same EWKT SRID; the layer CRS is not set from them".into(),
+                );
+                srids_decide_crs = true;
+            }
+            (None, SridScan::Invalid) => {
+                crate::warnings::warn(
+                    "CSV: an EWKT SRID= prefix in the WKT column is not an integer SRID; the layer CRS is not set".into(),
                 );
                 srids_decide_crs = true;
             }
@@ -1005,6 +1018,13 @@ mod tests {
         let l = parse("WKT\nSRID=999999;POINT (1 2)\n", "t", &Default::default()).unwrap();
         assert_eq!(l.crs_epsg(), Some(4326));
         assert!(crate::warnings::take()[0].contains("not an EPSG code"));
+        // A malformed prefix declares an SRID it does not give: no CRS, with a warning.
+        for malformed in ["WKT\nSRID=2180.0;POINT (1 2)\n", "WKT\nSRID=abc;POINT (1 2)\n", "WKT\nSRID=99999999999;POINT (1 2)\n"] {
+            let l = parse(malformed, "t", &Default::default()).unwrap();
+            assert_eq!(l.crs_epsg(), None, "{malformed}");
+            assert!(l.features[0].geometry.is_some(), "{malformed}");
+            assert!(crate::warnings::take().iter().any(|w| w.contains("not an integer SRID")), "{malformed}");
+        }
         // An explicit CRS takes precedence.
         let options = CsvOptions { crs: Some(SpatialRef::from_epsg(2177).unwrap()), ..Default::default() };
         assert_eq!(parse("WKT\nSRID=2180;POINT (1 2)\n", "t", &options).unwrap().crs_epsg(), Some(2177));
