@@ -32,8 +32,9 @@ pub enum CsvGeometry {
     AsXy,
     /// A first `WKT` column with each geometry as PostGIS extended WKT, `SRID=<EPSG code>;` and
     /// the WKT, so that the CRS survives a PostgreSQL `COPY` into a geometry column. The layer
-    /// CRS must have an EPSG code. A terrio extension: GDAL's CSV driver (3.13) has no
-    /// `GEOMETRY=AS_EWKT`.
+    /// CRS must have an EPSG code. A terrio extension: GDAL's CSV driver has no
+    /// `GEOMETRY=AS_EWKT` (its layer creation option list in GDAL 3.13.0's `ogrcsvdriver.cpp`
+    /// offers `AS_WKT`, `AS_XYZ`, `AS_XY` and `AS_YX`).
     AsEwkt,
     /// No geometry columns.
     None,
@@ -591,10 +592,7 @@ impl CsvScan {
         };
         // EWKT geometries that all carry one SRID give the layer that EPSG CRS (a terrio
         // extension: GDAL 3.12.1's CSV driver ignores EWKT as invalid WKT).
-        let srid = match wkt {
-            Some(c) if self.x_col.is_none() => c.srid,
-            _ => SridScan::Unseen,
-        };
+        let srid = wkt.map_or(SridScan::Unseen, |c| c.srid);
         // An explicit CRS comes first: the SRIDs then decide nothing and are not reported.
         let srid = if options.crs.is_some() { SridScan::Unseen } else { srid };
         let srid_crs = match srid {

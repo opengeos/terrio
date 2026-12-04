@@ -1380,8 +1380,9 @@ write EWKT (below) or use a format that stores CRS definitions. Without one, the
 reader can infer WGS 84 for longitude/latitude-shaped coordinates, including a
 local grid near its origin.
 
-`--lco GEOMETRY=AS_EWKT` is a terrio extension (GDAL 3.13's CSV driver offers
-`AS_WKT`, `AS_XY`, `AS_XYZ` and `AS_YX`, and no EWKT). It writes the WKT column as
+`--lco GEOMETRY=AS_EWKT` is a terrio extension: GDAL's CSV driver offers `AS_WKT`,
+`AS_XY`, `AS_XYZ` and `AS_YX` and no EWKT (the layer creation option list of GDAL 3.13.0's
+`ogrcsvdriver.cpp`, and of the 3.12.1 driver's metadata). It writes the WKT column as
 PostGIS extended WKT, `SRID=2180;POLYGON ((...))`, with the EPSG code of the layer
 CRS as the SRID, so that PostgreSQL's `COPY ... (FORMAT csv, HEADER)` loads the
 column straight into a `geometry` column with its SRID. A null geometry is an empty
