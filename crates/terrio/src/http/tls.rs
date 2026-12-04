@@ -193,15 +193,16 @@ pub(super) fn legacy_hint(error: &rustls::Error) -> Option<String> {
             let digest = weak_digest(signature_algorithm_id)?;
             format!(
                 "a certificate of the server's chain is signed with {digest}, which terrio refuses, as OpenSSL 3 does from \
-                 SECLEVEL=1. TERRIO_HTTP_UNSAFESSL=YES (GDAL_HTTP_UNSAFESSL) reads it without verifying the certificate \
-                 chain or hostname, which lets anyone on the network impersonate the server; ask the server's operator \
-                 for a SHA-256 certificate"
+                 SECLEVEL=1. Ask the server's operator for a SHA-256 certificate, or read it through a TLS-terminating \
+                 proxy on a trusted network. As a last resort, TERRIO_HTTP_UNSAFESSL=YES (GDAL_HTTP_UNSAFESSL) reads it \
+                 without verifying any certificate chain or hostname, which lets anyone on the network impersonate the \
+                 server"
             )
         }
         rustls::Error::InvalidCertificate(CertificateError::BadSignature) => format!(
-            "a signature of the server did not verify. Apart from a tampered connection, this is how an RSA key shorter \
-             than 2048 bits (which OpenSSL accepts at SECLEVEL=1) is refused, at any setting, TERRIO_HTTP_UNSAFESSL \
-             included. {REMEDY}"
+            "a signature of the server did not verify. The likely cause is an RSA key shorter than 2048 bits (which \
+             OpenSSL accepts at SECLEVEL=1), which terrio refuses at any setting, TERRIO_HTTP_UNSAFESSL included; a \
+             misconfigured server or a tampered connection fails this way too. {REMEDY}"
         ),
         _ => return None,
     };
@@ -362,10 +363,10 @@ pub(super) fn with_default_roots(config: ureq::config::Config, unavailable: Opti
 }
 
 /// An HTTPS connection that the server closed or reset before sending a single byte, during the
-/// TLS handshake. Servers that accept only TLS 1.0 or 1.1, or only CBC cipher suites, answer
-/// rustls' ClientHello this way (observed: `gis.police.pl` and `uslugi.wrotamazowsza.pl` reset or
-/// close it, offering only `ECDHE-RSA-AES256-SHA384`); so do firewalls and overloaded servers,
-/// so it stays a transient error. The I/O error it wraps is its source.
+/// TLS handshake. Servers that offer only CBC cipher suites answer rustls' ClientHello this way
+/// (observed: `gis.police.pl` and `uslugi.wrotamazowsza.pl` reset or close it, offering only
+/// `ECDHE-RSA-AES256-SHA384`); so do firewalls and overloaded servers, so it stays a transient
+/// error. The I/O error it wraps is its source.
 #[derive(Debug)]
 pub(super) struct HandshakeInterrupted(io::Error);
 
@@ -384,8 +385,8 @@ impl std::error::Error for HandshakeInterrupted {
 /// What to do about a [`HandshakeInterrupted`] connection, for its error message.
 pub(super) fn interrupted_hint() -> String {
     format!(
-        "servers that accept only TLS 1.0 or 1.1, or only CBC cipher suites, close the connection this way, as can \
-         a firewall or an overloaded server; {SUPPORTED}. {REMEDY}"
+        "servers that offer only CBC cipher suites have been seen to close the connection this way, as can a \
+         firewall or an overloaded server; {SUPPORTED}. {REMEDY}"
     )
 }
 

@@ -369,11 +369,7 @@ operator for TLS 1.2 or 1.3 with modern cipher suites, read the server through a
 TLS-terminating proxy on a trusted network (a local `stunnel` or `nginx` that connects to the
 server with OpenSSL and serves plain HTTP or modern TLS to terrio), or use a terrio built with
 the `gdal` feature and a `GDAL:` path, whose curl and OpenSSL take their usual settings (an
-`OPENSSL_CONF` file with `CipherString = DEFAULT@SECLEVEL=1`, say). In a survey of the
-download services of the Polish register of spatial data services (December 2026), every
-county cadastral (EGiB) WFS that answered spoke TLS 1.2 or 1.3 with modern suites; a few
-other services offered only `ECDHE-RSA-AES256-SHA384`, a CBC suite, and closed rustls'
-connections.
+`OPENSSL_CONF` file with `CipherString = DEFAULT@SECLEVEL=1`, say).
 
 Redirects are followed, up to 10 of them. `TERRIO_HTTP_FOLLOW_CROSS_ORIGIN=NO` keeps the
 requests of a read on the origin of its URL (scheme, host and port): a redirect to another origin

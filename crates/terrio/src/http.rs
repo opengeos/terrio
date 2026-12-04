@@ -1687,7 +1687,7 @@ fn error_in<'a, T: std::error::Error + 'static>(io: &'a (dyn std::error::Error +
 }
 
 /// The `T` of a ureq error's I/O error or rustls error, if any (see [`is_tls_error`]).
-fn error_of<T: std::error::Error + 'static>(e: &ureq::Error) -> Option<&T> {
+fn ureq_error_source<T: std::error::Error + 'static>(e: &ureq::Error) -> Option<&T> {
     match e {
         ureq::Error::Rustls(error) => error_in(error),
         ureq::Error::Io(io) => error_in(io),
@@ -1721,7 +1721,7 @@ fn http_io_error(url: &str, error: io::Error) -> Error {
 /// TLS failure too, after its retries.
 pub(crate) fn http_error(url: &str, e: ureq::Error) -> Error {
     let message = format!("{}: {e}", redact(url));
-    let interrupted = error_of::<tls::HandshakeInterrupted>(&e).is_some();
+    let interrupted = ureq_error_source::<tls::HandshakeInterrupted>(&e).is_some();
     if (is_tls_error(&e) || interrupted) && valid_tls_hostname(url) {
         let hint = match &e {
             ureq::Error::Rustls(error) => with_legacy_hint(message, error),
