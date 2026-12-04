@@ -197,7 +197,7 @@ fn fetch_schema(url: &str) -> Result<Vec<u8>> {
 
 #[cfg(not(remote))]
 fn fetch_schema(_url: &str) -> Result<Vec<u8>> {
-    Err(Error::disabled("remote"))
+    Err(Error::InvalidArgument("GML: an XSD URL needs a build with the remote feature".into()))
 }
 
 /// A feature and the namespace scopes on its collection/member path.
