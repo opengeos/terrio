@@ -1124,6 +1124,11 @@ fn wfs_version_option_selects_the_requested_version() {
     assert_eq!(terrio::open_vector(&source, &other).unwrap().layers[0].features.len(), 5);
     assert!(terrio::warnings::take().iter().any(|w| w.contains("requested version 2.0.0")));
     assert!(VectorOpenOptions::default().set("WFS_VERSION", "3.0.0").is_err());
+    let (source, requests) = serve("1.1.0", "normal");
+    let mut direct = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    direct.wfs.version = Some("1.1.0&x=1".into());
+    assert!(matches!(terrio::open_vector(&source, &direct), Err(terrio::Error::InvalidArgument(_))));
+    assert!(requests.lock().unwrap().is_empty());
 }
 
 /// WFS_SRSNAME replaces the advertised default CRS in GetFeature, its BBOX and CRS checks.

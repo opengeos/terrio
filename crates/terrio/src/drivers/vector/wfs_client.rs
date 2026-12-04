@@ -855,6 +855,12 @@ pub(crate) fn open(source: &str, options: &VectorOpenOptions) -> Result<VectorDa
     if options.wfs.page_size == 0 || options.wfs.max_vector_bytes == 0 {
         return Err(Error::InvalidArgument("WFS_PAGE_SIZE and WFS_MAX_VECTOR_BYTES must be positive".into()));
     }
+    // The fields are public: check what `WfsOpenOptions::set` checks for direct assignments.
+    if let Some(version) = options.wfs.version.as_deref()
+        && !super::VERSIONS.contains(&version)
+    {
+        return Err(Error::InvalidArgument(format!("WFS_VERSION must be one of {}", super::VERSIONS.join(", "))));
+    }
     let srs_name = options.wfs.srs_name.as_deref();
     if let Some(srs) = srs_name
         && gml::parse_srs_name(srs).is_err()
