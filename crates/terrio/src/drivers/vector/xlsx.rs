@@ -1321,9 +1321,9 @@ pub(super) fn geometry_header(layer: &Layer, options: &XlsxOptions) -> Result<Ve
     let geometries = || layer.features.iter().filter_map(|f| f.geometry.as_ref());
     Ok(match options.geometry {
         CsvGeometry::None => vec![],
+        CsvGeometry::AsEwkt => return Err(Error::InvalidArgument("XLSX: GEOMETRY=AS_EWKT is a CSV option; write AS_WKT or AS_XY".into())),
         _ if geometries().next().is_none() => vec![],
         CsvGeometry::AsWkt => vec!["WKT"],
-        CsvGeometry::AsEwkt => return Err(Error::InvalidArgument("XLSX: GEOMETRY=AS_EWKT is a CSV option; write AS_WKT or AS_XY".into())),
         CsvGeometry::AsXy => {
             if geometries().any(|g| !matches!(g, Geometry::Point(_))) {
                 return Err(Error::InvalidArgument("XLSX: writing geometries as X/Y columns needs a point layer".into()));

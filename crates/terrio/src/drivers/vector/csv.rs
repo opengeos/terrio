@@ -270,9 +270,9 @@ impl CsvStream {
         let decoder = scan.finish(header, name, &options, utf8);
         let mut layer = decoder.layer.clone();
         // As GDAL's CSV driver, the CRS of a `.prj` file next to it (which GDAL writes with
-        // CREATE_CSVT=YES), for a layer with geometries. An EWKT SRID on every geometry takes
-        // precedence: it is stored with the rows themselves.
-        if options.crs.is_none() && decoder.has_geometry && !decoder.crs_from_srid {
+        // CREATE_CSVT=YES), for a layer with geometries. EWKT SRIDs take precedence: they are
+        // stored with the rows themselves, and different ones leave the CRS unset.
+        if options.crs.is_none() && decoder.has_geometry && !decoder.srids_decide_crs {
             let prj = std::path::Path::new(path).with_extension("prj");
             if let Some(crs) = std::fs::read(&prj).ok().and_then(|b| SpatialRef::parse_literal(String::from_utf8_lossy(&b).trim()).ok()) {
                 crs.apply_to_layer(&mut layer);
@@ -549,13 +549,14 @@ impl CsvScan {
             Some(c) if self.x_col.is_none() => c.srid,
             _ => SridScan::Unseen,
         };
-        let mut crs_from_srid = false;
+        // Whether the SRIDs decide the CRS, so that a `.prj` sidecar does not.
+        let mut srids_decide_crs = false;
         match (&options.crs, srid) {
             (Some(crs), _) => crs.apply_to_layer(&mut layer),
             (None, SridScan::Same(code)) => match SpatialRef::from_epsg(code) {
                 Ok(crs) => {
                     crs.apply_to_layer(&mut layer);
-                    crs_from_srid = true;
+                    srids_decide_crs = true;
                 }
                 Err(_) => {
                     crate::warnings::warn(format!(
@@ -567,13 +568,16 @@ impl CsvScan {
                     }
                 }
             },
-            (None, SridScan::Mixed) => crate::warnings::warn(
-                "CSV: the WKT column's geometries do not all have the same EWKT SRID; the layer CRS is not set from them".into(),
-            ),
+            (None, SridScan::Mixed) => {
+                crate::warnings::warn(
+                    "CSV: the WKT column's geometries do not all have the same EWKT SRID; the layer CRS is not set from them".into(),
+                );
+                srids_decide_crs = true;
+            }
             (None, _) if has_geometry && lonlat => layer.set_crs_epsg(Some(4326)),
             (None, _) => {}
         }
-        RowDecoder { layer, fields, x_col: self.x_col, y_col: self.y_col, z_col: self.z_col, wkt_col, utf8, has_geometry, crs_from_srid }
+        RowDecoder { layer, fields, x_col: self.x_col, y_col: self.y_col, z_col: self.z_col, wkt_col, utf8, has_geometry, srids_decide_crs }
     }
 }
 
@@ -587,8 +591,9 @@ struct RowDecoder {
     wkt_col: Option<usize>,
     utf8: bool,
     has_geometry: bool,
-    /// Whether the layer CRS comes from the geometries' EWKT SRID.
-    crs_from_srid: bool,
+    /// Whether the geometries' EWKT SRIDs decide the layer CRS: one SRID sets it, different
+    /// ones leave it unset. A `.prj` sidecar is then not read.
+    srids_decide_crs: bool,
 }
 
 impl RowDecoder {
@@ -952,8 +957,12 @@ mod tests {
         #[cfg(feature = "xlsx")]
         {
             let xlsx = crate::XlsxOptions { geometry: CsvGeometry::AsEwkt, ..Default::default() };
-            let error = super::super::xlsx::geometry_header(&puwg_1992_layer(), &xlsx).unwrap_err().to_string();
+            let mut layer = puwg_1992_layer();
+            let error = super::super::xlsx::geometry_header(&layer, &xlsx).unwrap_err().to_string();
             assert!(error.contains("AS_EWKT is a CSV option"), "{error}");
+            // Also when every geometry is null.
+            layer.features.iter_mut().for_each(|f| f.geometry = None);
+            assert!(super::super::xlsx::geometry_header(&layer, &xlsx).is_err());
         }
     }
 
@@ -1008,6 +1017,15 @@ mod tests {
         std::fs::write(&csv, "WKT,id\nSRID=2180;POINT (500000 300000),1\n").unwrap();
         std::fs::write(dir.path().join("parcels.prj"), SpatialRef::from_epsg(32633).unwrap().to_wkt().unwrap()).unwrap();
         assert_eq!(read(csv.to_str().unwrap(), &CsvOptions::default()).unwrap().crs_epsg(), Some(2180));
+        // Different SRIDs leave the CRS unset rather than taking the sidecar's.
+        std::fs::write(&csv, "WKT,id\nSRID=2180;POINT (500000 300000),1\nSRID=4326;POINT (10 46),2\n").unwrap();
+        crate::warnings::take();
+        assert_eq!(read(csv.to_str().unwrap(), &CsvOptions::default()).unwrap().crs_epsg(), None);
+        assert!(crate::warnings::take().iter().any(|w| w.contains("same EWKT SRID")));
+        // An unknown SRID is ignored, so the sidecar applies as without one.
+        std::fs::write(&csv, "WKT,id\nSRID=999999;POINT (500000 300000),1\n").unwrap();
+        assert_eq!(read(csv.to_str().unwrap(), &CsvOptions::default()).unwrap().crs_epsg(), Some(32633));
+        crate::warnings::take();
     }
 
     #[test]
