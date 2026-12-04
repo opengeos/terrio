@@ -18,7 +18,8 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::time::{Duration, Instant};
 use ureq::unversioned::transport::{
-    Buffers, ConnectProxyConnector, ConnectionDetails, Connector, LazyBuffers, NextTimeout, TcpConnector, Transport, TransportAdapter,
+    Buffers, ConnectProxyConnector, ConnectionDetails, Connector, LazyBuffers, NextTimeout, RustlsConnector, TcpConnector, Transport,
+    TransportAdapter,
 };
 
 use super::Http10CloseConnector;
@@ -139,6 +140,72 @@ impl Connector<()> for TlsUnavailable {
             _ => Ok(chained),
         }
     }
+}
+
+/// What terrio's TLS accepts, for the hints of [`legacy_hint`].
+const SUPPORTED: &str = "terrio's TLS (rustls) supports only TLS 1.3, and TLS 1.2 with ECDHE key exchange and AES-GCM \
+     or ChaCha20-Poly1305 cipher suites, whatever the settings";
+
+/// What to do about a server terrio's TLS cannot talk to, for the hints of [`legacy_hint`].
+const REMEDY: &str = "Ask the server's operator to enable TLS 1.2 or 1.3 with modern cipher suites, or read it through \
+     a TLS-terminating proxy on a trusted network, or with a terrio built with the `gdal` feature (`GDAL:` prefix), whose \
+     curl and OpenSSL can be configured for legacy servers";
+
+/// The DER of the signature algorithm OIDs that SHA-1 or MD5 certificate signatures name:
+/// `sha1WithRSAEncryption` (1.2.840.113549.1.1.5), `md5WithRSAEncryption` (1.2.840.113549.1.1.4)
+/// and `ecdsa-with-SHA1` (1.2.840.10045.4.1).
+const WEAK_SIGNATURE_OIDS: [(&[u8], &str); 3] = [
+    (&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05], "SHA-1"),
+    (&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x04], "MD5"),
+    (&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01], "SHA-1"),
+];
+
+/// The digest a certificate's signature algorithm identifier names, when it is SHA-1 or MD5.
+fn weak_digest(algorithm: &[u8]) -> Option<&'static str> {
+    WEAK_SIGNATURE_OIDS.iter().find(|(oid, _)| algorithm.windows(oid.len()).any(|window| window == *oid)).map(|(_, digest)| *digest)
+}
+
+/// Why a TLS handshake with a legacy server failed, and what to do, for an error message: the
+/// failures of servers that OpenSSL 3 reaches only at a lowered security level (RSA keys shorter
+/// than 2048 bits at `SECLEVEL=1`; TLS 1.0 and 1.1 and SHA-1 signatures at `SECLEVEL=0`) or
+/// with cipher suites rustls does not implement (CBC, static RSA, finite-field DHE), which rustls
+/// refuses at any setting. `None` for other TLS errors. Written from the
+/// handshakes of rustls 0.23.46 with OpenSSL 4.1 `s_server` configured as such servers.
+pub(super) fn legacy_hint(error: &rustls::Error) -> Option<String> {
+    use rustls::{AlertDescription, CertificateError, PeerIncompatible};
+    let hint = match error {
+        rustls::Error::AlertReceived(AlertDescription::ProtocolVersion)
+        | rustls::Error::PeerIncompatible(
+            PeerIncompatible::ServerDoesNotSupportTls12Or13 | PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig,
+        ) => format!(
+            "the server refused TLS 1.2 and 1.3, so it likely offers only TLS 1.0 or 1.1 (which OpenSSL 3 allows only at \
+             SECLEVEL=0); {SUPPORTED}. {REMEDY}"
+        ),
+        rustls::Error::AlertReceived(AlertDescription::HandshakeFailure | AlertDescription::InsufficientSecurity)
+        | rustls::Error::PeerIncompatible(
+            PeerIncompatible::NoCipherSuitesInCommon | PeerIncompatible::NoKxGroupsInCommon | PeerIncompatible::NoSignatureSchemesInCommon,
+        ) => format!(
+            "the server shares no cipher suite, key exchange or signature algorithm with terrio; {SUPPORTED}. A server \
+             that requires CBC, static RSA or finite-field DHE cipher suites, or SHA-1 handshake signatures (which \
+             OpenSSL 3 allows only at SECLEVEL=0), cannot be reached. {REMEDY}"
+        ),
+        rustls::Error::InvalidCertificate(CertificateError::UnsupportedSignatureAlgorithmContext { signature_algorithm_id, .. }) => {
+            let digest = weak_digest(signature_algorithm_id)?;
+            format!(
+                "a certificate of the server's chain is signed with {digest}, which terrio refuses, as OpenSSL 3 does from \
+                 SECLEVEL=1. TERRIO_HTTP_UNSAFESSL=YES (GDAL_HTTP_UNSAFESSL) reads it without verifying the certificate \
+                 chain or hostname, which lets anyone on the network impersonate the server; ask the server's operator \
+                 for a SHA-256 certificate"
+            )
+        }
+        rustls::Error::InvalidCertificate(CertificateError::BadSignature) => format!(
+            "a signature of the server did not verify. Apart from a tampered connection, this is how an RSA key shorter \
+             than 2048 bits (which OpenSSL accepts at SECLEVEL=1) is refused, at any setting, TERRIO_HTTP_UNSAFESSL \
+             included. {REMEDY}"
+        ),
+        _ => return None,
+    };
+    Some(hint)
 }
 
 /// Keep default anchors byte-for-byte, including constraints applied outside the DER.
@@ -275,9 +342,129 @@ fn agent_with_tls(config: ureq::config::Config, tls: Option<Arc<ClientConfig>>, 
     let connector = BundleGuard(error)
         .chain(ConnectProxyConnector::default())
         .chain(TcpConnector::default())
+        .chain(HandshakeWatch)
         .chain(CustomTlsConnector(tls))
         .chain(Http10CloseConnector);
     ureq::Agent::with_parts(config, connector, DefaultResolver::default())
+}
+
+/// The agent of the default TLS configuration: ureq's `DefaultConnector` (a CONNECT proxy, TCP,
+/// then rustls with the compiled Mozilla roots), with [`HandshakeWatch`] between TCP and TLS.
+/// HTTPS fails with `unavailable` when there is no TLS cryptography.
+pub(super) fn with_default_roots(config: ureq::config::Config, unavailable: Option<String>) -> ureq::Agent {
+    let connector = TlsUnavailable(unavailable)
+        .chain(ConnectProxyConnector::default())
+        .chain(TcpConnector::default())
+        .chain(HandshakeWatch)
+        .chain(RustlsConnector::default())
+        .chain(Http10CloseConnector);
+    ureq::Agent::with_parts(config, connector, DefaultResolver::default())
+}
+
+/// An HTTPS connection that the server closed or reset before sending a single byte, during the
+/// TLS handshake. Servers that accept only TLS 1.0 or 1.1, or only CBC cipher suites, answer
+/// rustls' ClientHello this way (observed: `gis.police.pl` and `uslugi.wrotamazowsza.pl` reset or
+/// close it, offering only `ECDHE-RSA-AES256-SHA384`); so do firewalls and overloaded servers,
+/// so it stays a transient error. The I/O error it wraps is its source.
+#[derive(Debug)]
+pub(super) struct HandshakeInterrupted(io::Error);
+
+impl fmt::Display for HandshakeInterrupted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the server closed the connection during the TLS handshake without answering ({})", self.0)
+    }
+}
+
+impl std::error::Error for HandshakeInterrupted {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// What to do about a [`HandshakeInterrupted`] connection, for its error message.
+pub(super) fn interrupted_hint() -> String {
+    format!(
+        "servers that accept only TLS 1.0 or 1.1, or only CBC cipher suites, close the connection this way, as can \
+         a firewall or an overloaded server; {SUPPORTED}. {REMEDY}"
+    )
+}
+
+/// Marks the I/O failures of an HTTPS connection that has received nothing yet as
+/// [`HandshakeInterrupted`], placed between TCP and TLS. Plain HTTP connections pass through.
+#[derive(Debug)]
+struct HandshakeWatch;
+
+impl<In: Transport> Connector<In> for HandshakeWatch {
+    type Out = Box<dyn Transport>;
+
+    fn connect(&self, details: &ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, ureq::Error> {
+        Ok(chained.map(|transport| {
+            if details.needs_tls() && !transport.is_tls() {
+                Box::new(Watched { inner: transport.boxed(), received: false }) as Box<dyn Transport>
+            } else {
+                transport.boxed()
+            }
+        }))
+    }
+}
+
+/// A TCP connection under TLS that has `received` its first bytes or not (see [`HandshakeWatch`]).
+#[derive(Debug)]
+struct Watched {
+    inner: Box<dyn Transport>,
+    received: bool,
+}
+
+impl Watched {
+    /// `error` marked as [`HandshakeInterrupted`] while nothing was received, as it is otherwise.
+    fn mark(&self, error: ureq::Error) -> ureq::Error {
+        match error {
+            ureq::Error::Io(io) if !self.received && interrupted_kind(io.kind()) => {
+                ureq::Error::Io(io::Error::new(io.kind(), HandshakeInterrupted(io)))
+            }
+            other => other,
+        }
+    }
+}
+
+/// Whether an I/O error of this kind means that the peer closed or reset the connection.
+fn interrupted_kind(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+    )
+}
+
+impl Transport for Watched {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.inner.transmit_output(amount, timeout).map_err(|error| self.mark(error))
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        match self.inner.await_input(timeout) {
+            Ok(true) => {
+                self.received = true;
+                Ok(true)
+            }
+            // The end of the stream before the server said anything: rustls would report it as
+            // an unexpected end of file.
+            Ok(false) if !self.received => Err(self.mark(io::Error::new(io::ErrorKind::UnexpectedEof, "end of stream").into())),
+            Ok(false) => Ok(false),
+            Err(error) => Err(self.mark(error)),
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
 }
 
 #[derive(Debug)]
@@ -472,5 +659,45 @@ mod tests {
         assert_ne!(unconstrained.roots[0].name_constraints, constrained.name_constraints);
         let augmented = augmented_roots([certificate.clone()]).unwrap();
         assert_eq!(augmented.roots.as_slice(), defaults);
+    }
+
+    /// A certificate signed with SHA-1 (`sha1WithRSAEncryption`, as webpki 0.103 reports the
+    /// leaf of OpenSSL's `x509 -sha1`) or MD5 gets a hint naming the digest and the unverified
+    /// escape hatch; another unsupported algorithm gets none. An RSA key shorter than 2048 bits
+    /// (`BadSignature`, even with `TERRIO_HTTP_UNSAFESSL`) gets the key-size hint.
+    #[test]
+    fn weak_certificate_signatures_and_small_keys_name_the_cause() {
+        use rustls::CertificateError;
+        let unsupported = |id: &[u8]| {
+            rustls::Error::InvalidCertificate(CertificateError::UnsupportedSignatureAlgorithmContext {
+                signature_algorithm_id: id.to_vec(),
+                supported_algorithms: Vec::new(),
+            })
+        };
+        let sha1_rsa = [6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 5, 5, 0];
+        let hint = legacy_hint(&unsupported(&sha1_rsa)).unwrap();
+        assert!(hint.contains("signed with SHA-1") && hint.contains("TERRIO_HTTP_UNSAFESSL=YES"), "{hint}");
+        let md5_rsa = [6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 4, 5, 0];
+        assert!(legacy_hint(&unsupported(&md5_rsa)).unwrap().contains("signed with MD5"));
+        let sha1_ecdsa = [6, 7, 42, 134, 72, 206, 61, 4, 1];
+        assert!(legacy_hint(&unsupported(&sha1_ecdsa)).unwrap().contains("signed with SHA-1"));
+        // RSASSA-PSS (1.2.840.113549.1.1.10) is not a weak digest.
+        assert_eq!(legacy_hint(&unsupported(&[6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 10])), None);
+        let hint = legacy_hint(&rustls::Error::InvalidCertificate(CertificateError::BadSignature)).unwrap();
+        assert!(hint.contains("shorter than 2048 bits") && hint.contains("SECLEVEL=1"), "{hint}");
+        assert_eq!(legacy_hint(&rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)), None);
+        assert_eq!(legacy_hint(&rustls::Error::InvalidCertificate(CertificateError::Expired)), None);
+    }
+
+    /// A client-side refusal of the server's TLS version or of every cipher suite (rustls'
+    /// `PeerIncompatible`) gets the same hints as the server's alerts.
+    #[test]
+    fn incompatible_servers_name_the_cause() {
+        use rustls::PeerIncompatible;
+        let hint = legacy_hint(&PeerIncompatible::ServerDoesNotSupportTls12Or13.into()).unwrap();
+        assert!(hint.contains("only TLS 1.0 or 1.1"), "{hint}");
+        let hint = legacy_hint(&PeerIncompatible::NoCipherSuitesInCommon.into()).unwrap();
+        assert!(hint.contains("shares no cipher suite"), "{hint}");
+        assert_eq!(legacy_hint(&rustls::Error::AlertReceived(rustls::AlertDescription::BadCertificate)), None);
     }
 }
