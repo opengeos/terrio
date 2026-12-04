@@ -83,20 +83,32 @@ fn explicit_schema(options: &GmlOpenOptions) -> Result<Option<Element>> {
     let bytes = if lower.starts_with("http://") || lower.starts_with("https://") {
         fetch_schema(location)?
     } else {
-        std::fs::read(location).map_err(|e| Error::InvalidArgument(format!("GML: cannot read the XSD schema '{}': {e}", shown())))?
+        read_local_schema(location).map_err(|e| Error::InvalidArgument(format!("GML: cannot read the XSD schema '{}': {e}", shown())))?
     };
-    let root = xml::parse(&xml::decode(&bytes))
-        .map_err(|e| Error::InvalidArgument(format!("GML: the XSD schema '{}' is not XML: {e}", shown())))?;
+    // The parser's diagnostic is left out: it can quote the file, which the caller may not see.
+    let root =
+        xml::parse(&xml::decode(&bytes)).map_err(|_| Error::InvalidArgument(format!("GML: the XSD schema '{}' is not XML", shown())))?;
     if root.name != "schema" {
         return Err(Error::InvalidArgument(format!("GML: the XSD option '{}' is not an XML schema", shown())));
     }
     Ok(Some(root))
 }
 
-/// The most bytes of an application schema fetched for the `XSD` option, as for a WFS
+/// The most bytes of an application schema read for the `XSD` option, from a file or as a WFS
 /// DescribeFeatureType answer.
-#[cfg(remote)]
 const SCHEMA_CAP: u64 = 16 << 20;
+
+/// A local schema file, refused above [`SCHEMA_CAP`] before it is read.
+fn read_local_schema(path: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.by_ref().take(SCHEMA_CAP + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > SCHEMA_CAP {
+        return Err(std::io::Error::other(format!("larger than {SCHEMA_CAP} bytes")));
+    }
+    Ok(bytes)
+}
 
 #[cfg(remote)]
 fn fetch_schema(url: &str) -> Result<Vec<u8>> {
@@ -576,7 +588,10 @@ fn check_geometry_reference(
             return Err(Error::Unsupported("GML: mixed coordinate reference systems within a layer".into()));
         }
         if convention.is_some_and(|north_east| (authority_axis_order(name) && srs.has_north_east_axis_order()) != north_east) {
-            return Err(Error::Unsupported("GML: mixed coordinate axis conventions within a layer".into()));
+            return Err(Error::Unsupported(
+                "GML: mixed coordinate axis conventions within a layer; set SWAP_COORDINATES=YES or NO to read them as one convention"
+                    .into(),
+            ));
         }
     }
     for child in &node.children {

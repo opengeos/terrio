@@ -88,7 +88,12 @@ fn forced_swap_reads_a_layer_that_mixes_axis_declarations() {
     let path = path.to_str().unwrap();
     // The native reader refuses it; with the `gdal` feature, GDAL's reader takes the file instead.
     #[cfg(not(feature = "gdal"))]
-    assert!(open(path, &[]).unwrap_err().to_string().contains("mixed coordinate axis conventions"));
+    assert!(
+        open(path, &[])
+            .unwrap_err()
+            .to_string()
+            .contains("mixed coordinate axis conventions within a layer; set SWAP_COORDINATES=YES or NO")
+    );
     assert_eq!(first_vertices(&open(path, &[("SWAP_COORDINATES", "YES")]).unwrap()), EAST_NORTH);
     assert_eq!(first_vertices(&open(path, &[("SWAP_COORDINATES", "NO")]).unwrap()), NORTH_EAST);
 }
@@ -156,6 +161,13 @@ fn xsd_names_the_schema_instead_of_the_sidecar() {
     let missing = dir.path().join("absent.xsd");
     let error = open(path, &[("XSD", missing.to_str().unwrap())]).unwrap_err();
     assert!(error.to_string().contains("cannot read the XSD schema"), "{error}");
+    let large = dir.path().join("large.xsd");
+    std::fs::File::create(&large).unwrap().set_len((16 << 20) + 1).unwrap();
+    assert!(open(path, &[("XSD", large.to_str().unwrap())]).unwrap_err().to_string().contains("larger than"));
+    let garbage = dir.path().join("garbage.xsd");
+    std::fs::write(&garbage, "secret text, not XML").unwrap();
+    let error = open(path, &[("XSD", garbage.to_str().unwrap())]).unwrap_err().to_string();
+    assert!(error.contains("is not XML") && !error.contains("secret"), "{error}");
     let not_schema = fixture("parcels_short.gml");
     assert!(open(path, &[("XSD", &not_schema)]).unwrap_err().to_string().contains("not an XML schema"));
 }
