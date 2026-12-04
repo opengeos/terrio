@@ -2319,16 +2319,19 @@ mod tests {
         };
         let points = open("points").unwrap();
         assert_eq!(points.layers.iter().map(|l| (l.name.as_str(), l.len())).collect::<Vec<_>>(), [("points", 1)]);
-        assert!(open("lines").is_err());
+        // The refusals are this reader's: with the `gdal` feature, `open_vector` would hand them
+        // to GDAL, which reads the malformed way.
+        let native = |layer: &str| read(path.to_str().unwrap(), &[layer.to_string()]);
+        assert!(native("lines").is_err());
         // A name not among the layers is refused before its data is read, sorted or not.
-        let error = open("pionts").unwrap_err().to_string();
+        let error = native("pionts").unwrap_err().to_string();
         assert!(error.starts_with("no layer named pionts (layers: points, lines,"), "{error}");
         let bytes = std::fs::read(&path).unwrap();
         let at = bytes.windows(17).position(|w| w == b"Sort.Type_then_ID").unwrap();
         let mut unsorted = bytes.clone();
         unsorted[at..at + 17].copy_from_slice(b"Sort.Type_then_XX");
         std::fs::write(&path, &unsorted).unwrap();
-        let error = open("pionts").unwrap_err().to_string();
+        let error = native("pionts").unwrap_err().to_string();
         assert!(error.starts_with("no layer named pionts (layers: points, lines,"), "{error}");
     }
 
