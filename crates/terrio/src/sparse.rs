@@ -518,9 +518,9 @@ mod tests {
         assert!(pieces.iter().map(|&(_, len)| len).max().unwrap() < ranges[0].1);
     }
 
-    /// A window's tile rows, runs of 64 KiB blocks of 832 KiB, stay one request each, as the native
-    /// HTTP client sends them; so does a run one block short of 2 MiB, while a 2 MiB run splits in
-    /// two.
+    /// A window's tile rows, each a run of 832 KiB (13 blocks of 64 KiB), stay one request each,
+    /// as the native HTTP client sends them. So does a run one block short of 2 MiB; a 2 MiB run
+    /// splits in two.
     #[test]
     fn parallel_pieces_leave_runs_under_two_mib_whole() {
         let block = 64 << 10;
