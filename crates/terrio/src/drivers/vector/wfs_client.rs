@@ -97,6 +97,9 @@ struct Service {
     feature_url: String,
     schema_url: String,
     paging: Option<bool>,
+    /// The advertised default maximum of a response: WFS 2 `CountDefault`, or the
+    /// `DefaultMaxFeatures` of MapServer's WFS 1.1.
+    count_default: Option<usize>,
     types: Vec<FeatureType>,
 }
 
@@ -349,7 +352,13 @@ impl Service {
             .find(|n| n.attr("name") == Some("ImplementsResultPaging"))
             .and_then(|n| n.child_text("DefaultValue"))
             .map(|v| v.eq_ignore_ascii_case("true") || v == "1");
-        Ok(Self { source: source.to_string(), version, feature_url, schema_url, paging, types })
+        let count_default = constraints
+            .iter()
+            .filter(|n| matches!(n.attr("name"), Some("CountDefault" | "DefaultMaxFeatures")))
+            .find_map(|n| n.child_text("DefaultValue").or_else(|| n.child_text("Value")))
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n > 0);
+        Ok(Self { source: source.to_string(), version, feature_url, schema_url, paging, count_default, types })
     }
 
     fn info(&self) -> ServiceInfo {
@@ -818,6 +827,18 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
                 "WFS: {} returned {offset} of {} matching features with paging disabled; {hint}",
                 feature.name,
                 matched.unwrap()
+            ));
+        } else if !paging
+            && options.max_features.is_none()
+            && matched.is_none()
+            && service.count_default.is_some_and(|limit| returned >= limit)
+        {
+            // Without numberMatched, a response as large as the advertised default maximum
+            // is likely capped.
+            let hint = if fell_back { "the server ignores STARTINDEX" } else { "enable WFS_PAGING=YES if the server supports it" };
+            crate::warnings::warn(format!(
+                "WFS: {} returned {returned} features, the service's default maximum, with paging disabled; more may match ({hint})",
+                feature.name
             ));
         }
         if !paging || options.max_features.is_some_and(|max| layer.features.len() >= max) || matched.is_some_and(|total| offset >= total) {

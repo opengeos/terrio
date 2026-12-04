@@ -148,6 +148,12 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                 }
                 // geoportal2 (EwMapa): WFS 2.0 without an ImplementsResultPaging constraint,
                 // ignoring STARTINDEX, its prefix declared on each Name.
+                if mode == "count-default" {
+                    caps = caps.replace(
+                        r#"<ows:Constraint name="ImplementsResultPaging"><ows:DefaultValue>TRUE</ows:DefaultValue></ows:Constraint>"#,
+                        r#"<ows:Constraint name="CountDefault"><ows:NoValues/><ows:DefaultValue>3</ows:DefaultValue></ows:Constraint>"#,
+                    );
+                }
                 if matches!(mode, "no-paging-constraint" | "repeat" | "repeat-capped") {
                     caps = caps
                         .replace(
@@ -263,7 +269,7 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                     let count =
                         parameter(&target, "COUNT").or_else(|| parameter(&target, "MAXFEATURES")).and_then(|s| s.parse().ok()).unwrap_or(
                             // A server capping unpaged responses below its numberMatched.
-                            if mode == "repeat-capped" { 3 } else { 5 },
+                            if matches!(mode, "repeat-capped" | "count-default") { 3 } else { 5 },
                         );
                     if mode == "dense" {
                         let features = (0..500)
@@ -324,6 +330,9 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                                     },
                                 );
                             }
+                        }
+                        if mode == "count-default" {
+                            data = data.replace(r#" numberMatched="5""#, "");
                         }
                         if mode == "srsname" && target.contains("6708") {
                             data = data.replace("EPSG::4326", "EPSG::6708");
@@ -1141,4 +1150,22 @@ fn wfs_srsname_option_overrides_the_default_crs() {
     let (source, requests) = serve("2.0.0", "normal");
     assert!(matches!(terrio::open_vector(&source, &bad), Err(terrio::Error::InvalidArgument(_))));
     assert!(requests.lock().unwrap().is_empty(), "refused before any request");
+}
+
+/// A WFS 2 service that advertises no paging, caps a response at its CountDefault and reports
+/// no numberMatched warns instead of returning a silently short layer.
+#[test]
+fn unpaged_responses_at_the_advertised_default_maximum_warn() {
+    let (source, requests) = serve("2.0.0", "count-default");
+    let options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    terrio::warnings::take();
+    assert_eq!(terrio::open_vector(&source, &options).unwrap().layers[0].features.len(), 3);
+    let warnings = terrio::warnings::take();
+    assert!(warnings.iter().any(|w| w.contains("returned 3 features, the service's default maximum")), "{warnings:?}");
+    assert_eq!(requests.lock().unwrap().iter().filter(|q| q.contains("REQUEST=GetFeature")).count(), 1);
+    // An explicit limit is not a truncation.
+    let (source, _) = serve("2.0.0", "count-default");
+    let limited = VectorOpenOptions { layers: vec!["roads".into()], max_features: Some(3), ..Default::default() };
+    terrio::open_vector(&source, &limited).unwrap();
+    assert!(!terrio::warnings::take().iter().any(|w| w.contains("default maximum")));
 }
