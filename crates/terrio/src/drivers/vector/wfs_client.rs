@@ -807,9 +807,15 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
         layer.features.append(&mut page.features);
         layer.extent = None;
         offset = offset.checked_add(returned).ok_or_else(|| limited("feature offset overflow"))?;
-        if !paging && !fell_back && options.max_features.is_none() && matched.is_some_and(|total| offset < total) {
+        if !paging && options.max_features.is_none() && matched.is_some_and(|total| offset < total) {
+            // After the fallback the server is known to ignore STARTINDEX: paging cannot help.
+            let hint = if fell_back {
+                "the server ignores STARTINDEX, so the rest cannot be paged"
+            } else {
+                "enable WFS_PAGING=YES to read the rest"
+            };
             crate::warnings::warn(format!(
-                "WFS: {} returned {offset} of {} matching features with paging disabled; enable WFS_PAGING=YES to read the rest",
+                "WFS: {} returned {offset} of {} matching features with paging disabled; {hint}",
                 feature.name,
                 matched.unwrap()
             ));

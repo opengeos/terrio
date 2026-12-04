@@ -148,7 +148,7 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                 }
                 // geoportal2 (EwMapa): WFS 2.0 without an ImplementsResultPaging constraint,
                 // ignoring STARTINDEX, its prefix declared on each Name.
-                if matches!(mode, "no-paging-constraint" | "repeat") {
+                if matches!(mode, "no-paging-constraint" | "repeat" | "repeat-capped") {
                     caps = caps
                         .replace(
                             r#"<ows:Constraint name="ImplementsResultPaging"><ows:DefaultValue>TRUE</ows:DefaultValue></ows:Constraint>"#,
@@ -255,13 +255,16 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                 } else if matches!(mode, "exception" | "exception-status" | "retry-exception") {
                     r#"<ows:ExceptionReport xmlns:ows="http://www.opengis.net/ows"><ows:Exception><ows:ExceptionText>Layer unavailable</ows:ExceptionText></ows:Exception></ows:ExceptionReport>"#.into()
                 } else {
-                    let offset = if matches!(mode, "repeat" | "repeat-no-ids") {
+                    let offset = if matches!(mode, "repeat" | "repeat-no-ids" | "repeat-capped") {
                         0
                     } else {
                         parameter(&target, "STARTINDEX").and_then(|s| s.parse().ok()).unwrap_or(0)
                     };
                     let count =
-                        parameter(&target, "COUNT").or_else(|| parameter(&target, "MAXFEATURES")).and_then(|s| s.parse().ok()).unwrap_or(5);
+                        parameter(&target, "COUNT").or_else(|| parameter(&target, "MAXFEATURES")).and_then(|s| s.parse().ok()).unwrap_or(
+                            // A server capping unpaged responses below its numberMatched.
+                            if mode == "repeat-capped" { 3 } else { 5 },
+                        );
                     if mode == "dense" {
                         let features = (0..500)
                             .map(|i| {
@@ -1073,6 +1076,16 @@ fn ignored_startindex_falls_back_to_one_unpaged_request() {
     let ds = terrio::open_vector(&source, &limited).unwrap();
     assert_eq!(ds.layers[0].features.iter().map(|f| f.fid).collect::<Vec<_>>(), [1, 2, 3]);
     assert!(requests.lock().unwrap().last().unwrap().contains("COUNT=4"));
+
+    // A capped unpaged response still warns, without suggesting paging.
+    let (source, _) = serve("2.0.0", "repeat-capped");
+    terrio::warnings::take();
+    assert_eq!(terrio::open_vector(&source, &options).unwrap().layers[0].features.len(), 3);
+    let warnings = terrio::warnings::take();
+    assert!(
+        warnings.iter().any(|w| w.contains("3 of 5") && w.contains("ignores STARTINDEX") && !w.contains("WFS_PAGING=YES")),
+        "{warnings:?}"
+    );
 
     assert!(options.set("WFS_PAGING_FALLBACK", "NO").unwrap());
     let (source, _) = serve("2.0.0", "repeat");
