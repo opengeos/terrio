@@ -75,13 +75,13 @@
 //! origin than the file's, or a request it made carried other credentials, headers or TLS settings
 //! than its open's (path-specific options are read anew for each band fetched), or if it reads
 //! under a STAC asset read policy. It shares none of the bands it fetched in that state. A read of
-//! shared bands runs the consent check that a read of the file's cached bytes runs. A reader that misses a band
-//! another reader sharing it is decoding to keep whole waits for it (30 seconds at most), then
-//! reads it from the cache, rather than decode it too; one on a thread of a rayon pool (which could
-//! hold, further up its stack, the very decode it would wait for) decodes it itself, as does a
-//! reader that finds it evicted. A band that a read keeps only in part (larger than its share of
-//! the cache) is neither claimed nor waited for: each reader that needs rows the cache does not
-//! hold decodes it.
+//! shared bands runs the consent check that a read of the file's cached bytes runs. A reader that
+//! misses a band another reader sharing it is decoding to keep whole waits for it (30 seconds at
+//! most), then reads it from the cache, rather than decode it too; one on a thread of a rayon pool
+//! (which could hold, further up its stack, the very decode it would wait for) decodes it itself,
+//! as does a reader that finds it evicted. A band that a read keeps only in part (larger than its
+//! share of the cache) is neither claimed nor waited for: each reader that needs rows the cache
+//! does not hold decodes it.
 //!
 //! ```no_run
 //! use terrio::{Window, WindowOptions};
@@ -509,8 +509,9 @@ const WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 static DECODED: std::sync::Condvar = std::sync::Condvar::new();
 
 /// A chunk a reader of a shared handle decodes, so that the other readers that miss it meanwhile
-/// wait for it ([`wait_decoded`]) rather than decode it too. Dropped once the chunk is cached, or
-/// its decode failed (an error or a panic): the readers waiting then go on.
+/// wait for it ([`wait_decoded`]) rather than decode it too. Dropped when its decode ends, whether
+/// or not the chunk was cached (an error, a panic, or a read that keeps no rows): the readers
+/// waiting then go on, and decode it themselves if the cache does not hold it.
 #[cfg(feature = "grib")]
 pub(crate) struct Decoding {
     key: (u64, usize, u32),

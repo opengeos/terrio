@@ -606,7 +606,9 @@ pub(crate) fn fork_generation() -> u64 {
 }
 
 /// Whether a fork is waiting for the background work running: work waiting on another thread
-/// stops waiting then, as the fork cancels I/O batches (see [`with_waiting_workers`]).
+/// stops waiting then, as the fork cancels I/O batches (see [`with_waiting_workers`]), and a
+/// GRIB reader waiting for a band another reader decodes ([`crate::block_cache::wait_decoded`])
+/// stops waiting and decodes it itself.
 #[cfg(any(remote, feature = "grib"))]
 pub(crate) fn fork_pending() -> bool {
     #[cfg(all(unix, not(target_family = "wasm")))]
