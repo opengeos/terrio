@@ -493,6 +493,7 @@ mod tests {
     #[test]
     fn parallel_pieces_preserve_ranges_and_partial_blocks() {
         let block = 16 << 10;
+        // 11 MiB: at 1 MiB a piece, a 5 MiB run fills only 7 of the 12 slots asserted below.
         let ranges = [(2 * block, (11 << 20) + 17), (20 << 20, 2 << 20)];
         let pieces = parallel_ranges(&ranges, block).unwrap();
         assert_eq!(pieces.len(), PARALLEL_REQUESTS);
@@ -517,8 +518,9 @@ mod tests {
         assert!(pieces.iter().map(|&(_, len)| len).max().unwrap() < ranges[0].1);
     }
 
-    /// The tile rows of a window, runs of 64 KiB blocks of 832 KiB and of one block under 2 MiB,
-    /// are one request each, as the native HTTP client sends them; a 2 MiB run splits in two.
+    /// A window's tile rows, runs of 64 KiB blocks of 832 KiB, stay one request each, as the native
+    /// HTTP client sends them; so does a run one block short of 2 MiB, while a 2 MiB run splits in
+    /// two.
     #[test]
     fn parallel_pieces_leave_runs_under_two_mib_whole() {
         let block = 64 << 10;
