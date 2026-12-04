@@ -84,8 +84,9 @@ impl WfsOpenOptions {
             }
             "WFS_SRSNAME" => {
                 let srs = value.trim();
-                if srs.is_empty() {
-                    return Err(Error::InvalidArgument(format!("{key} must name a CRS")));
+                // The check `open` applies to a directly assigned field, made here as early.
+                if srs.is_empty() || super::gml::parse_srs_name(srs).is_err() {
+                    return Err(Error::InvalidArgument(format!("{key} {srs:?} is not a recognized CRS")));
                 }
                 self.srs_name = Some(srs.to_string());
             }

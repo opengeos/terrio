@@ -1203,8 +1203,13 @@ fn wfs_srsname_option_overrides_the_default_crs() {
     assert!(matches!(error, terrio::Error::InvalidArgument(_)) && error.to_string().contains("WFS 1.0"), "{error}");
     assert!(!requests.lock().unwrap().iter().any(|q| q.contains("GetFeature")));
 
+    // `set` refuses an unrecognized CRS at once; `open` refuses one assigned directly.
     let mut bad = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
-    bad.set("WFS_SRSNAME", "not a crs").unwrap();
+    for value in ["not a crs", " "] {
+        let error = bad.set("WFS_SRSNAME", value).unwrap_err();
+        assert!(matches!(error, terrio::Error::InvalidArgument(_)) && error.to_string().contains("not a recognized CRS"), "{error}");
+    }
+    bad.wfs.srs_name = Some("not a crs".into());
     let (source, requests) = serve("2.0.0", "normal");
     assert!(matches!(terrio::open_vector(&source, &bad), Err(terrio::Error::InvalidArgument(_))));
     assert!(requests.lock().unwrap().is_empty(), "refused before any request");
@@ -1285,4 +1290,12 @@ fn bbox_matches_outside_the_box_as_read_warn() {
         assert_eq!(read, 5);
         assert_eq!(warned, warns, "{bbox:?} {warnings:?}");
     }
+    // Features without geometries say nothing about the axes: no warning.
+    let (source, _) = serve("2.0.0", "empty-geometry");
+    let options =
+        VectorOpenOptions { layers: vec!["roads".into()], spatial_filter: Some((1000.0, 1000.0, 1001.0, 1001.0)), ..Default::default() };
+    terrio::warnings::take();
+    assert_eq!(terrio::open_vector(&source, &options).unwrap().layers[0].features.len(), 5);
+    let warnings = terrio::warnings::take();
+    assert!(!warnings.iter().any(|w| w.contains("returned for the BBOX")), "{warnings:?}");
 }

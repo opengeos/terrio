@@ -886,12 +886,13 @@ fn warn_if_bbox_matches_lie_outside(name: &str, layer: &Layer, (xmin, ymin, xmax
     let meets = |f: &wbvector::Feature| {
         f.geometry.as_ref().and_then(|g| g.bbox()).is_some_and(|b| b.min_x <= xmax && b.max_x >= xmin && b.min_y <= ymax && b.max_y >= ymin)
     };
-    if !layer.features.is_empty() && !layer.features.iter().any(meets) {
+    // Only features with an envelope decide: geometry-less ones say nothing about the axes.
+    let located = layer.features.iter().filter(|f| f.geometry.as_ref().and_then(|g| g.bbox()).is_some()).count();
+    if located > 0 && !layer.features.iter().any(meets) {
         crate::warnings::warn(format!(
-            "WFS: none of the {} features {name} returned for the BBOX lies inside it, so a spatial filter on the same box keeps none; \
+            "WFS: none of the {located} located features {name} returned for the BBOX lies inside it, so a spatial filter on the same box keeps none; \
              one possible cause is coordinates in a different axis order than their CRS label (some MapServer services label \
-             northing-first coordinates with a short EPSG: code)",
-            layer.features.len()
+             northing-first coordinates with a short EPSG: code)"
         ));
     }
 }

@@ -921,7 +921,10 @@ fn wfs_spat_dropping_every_matched_feature_warns() {
     };
     // The mock ignores BBOX: its features lie near longitude 20, outside this box.
     let stderr = run(["0", "0", "1", "1"], "none.geojson");
-    assert!(stderr.contains("terrio: warning: WFS: none of the 10 features ewns:dzialki returned for the BBOX lies inside it"), "{stderr}");
+    assert!(
+        stderr.contains("terrio: warning: WFS: none of the 10 located features ewns:dzialki returned for the BBOX lies inside it"),
+        "{stderr}"
+    );
     let stderr = run(["10", "50", "30", "52"], "some.geojson");
     assert!(!stderr.contains("returned for the BBOX"), "{stderr}");
 }
