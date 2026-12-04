@@ -352,6 +352,7 @@ pub use drivers::vector::citygml_write::{CityGmlLod0Surface, CityGmlVersion};
 pub use drivers::vector::cityjson_write::CityJsonVersion;
 pub use drivers::vector::csv::{CsvGeometry, CsvOptions};
 pub use drivers::vector::geojson::{GeoJsonIdType, GeoJsonOptions};
+pub use drivers::vector::gml::{GmlFieldTypes, GmlOpenOptions, GmlSwapCoordinates};
 pub use drivers::vector::hecras_options::HecRasOpenOptions;
 pub use drivers::vector::kml::KmzOptions;
 pub use drivers::vector::shapefile::{OrganizePolygons, ShapefileOptions};

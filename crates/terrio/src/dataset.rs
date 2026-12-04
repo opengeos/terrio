@@ -482,6 +482,8 @@ pub struct VectorOpenOptions {
     pub hecras: crate::drivers::vector::hecras_options::HecRasOpenOptions,
     /// How to read XLSX workbooks: header rows, field types and geometry columns.
     pub xlsx: crate::drivers::vector::xlsx_options::XlsxOptions,
+    /// How to read GML documents: axis order, field types and the application schema.
+    pub gml: crate::drivers::vector::gml::GmlOpenOptions,
 }
 
 impl VectorOpenOptions {
@@ -489,8 +491,10 @@ impl VectorOpenOptions {
     /// [`CsvOptions::set`](crate::CsvOptions::set)), the shapefile options
     /// ([`ShapefileOptions::set`](crate::ShapefileOptions::set)), the tile archive options
     /// ([`TileOpenOptions::set`](crate::tiles::TileOpenOptions::set)) and the HECRAS options
-    /// ([`HecRasOpenOptions::set`](crate::HecRasOpenOptions::set)) and the XLSX options
-    /// ([`XlsxOptions::set`](crate::XlsxOptions::set)). Returns `false` for a name none of them knows.
+    /// ([`HecRasOpenOptions::set`](crate::HecRasOpenOptions::set)), the XLSX options
+    /// ([`XlsxOptions::set`](crate::XlsxOptions::set)) and the GML options
+    /// ([`GmlOpenOptions::set`](crate::GmlOpenOptions::set)). Returns `false` for a name none of
+    /// them knows.
     ///
     /// ```
     /// let mut options = terrio::VectorOpenOptions::default();
@@ -519,7 +523,8 @@ impl VectorOpenOptions {
             || self.tiles.set(key, value)?
             || self.hecras.set(key, value)?
             || self.wfs.set(key, value)?
-            || self.oapif.set(key, value)?;
+            || self.oapif.set(key, value)?
+            || self.gml.set(key, value)?;
         Ok(self.xlsx.set(key, value)? || known)
     }
 
@@ -1771,7 +1776,7 @@ fn read_vector_local(path: &str, driver: VectorDriver, options: &VectorOpenOptio
         return Ok(VectorDataset { style_table, ..finish_vector(layers, path, driver) });
     }
     let native = match preloaded {
-        Some(bytes) if driver == VectorDriver::GML => Some(crate::drivers::vector::gml::parse_path_bytes(&bytes, path)?),
+        Some(bytes) if driver == VectorDriver::GML => Some(crate::drivers::vector::gml::parse_path_bytes(&bytes, path, &options.gml)?),
         Some(bytes) => crate::drivers::vector::read_bytes(bytes, path, driver, options)?,
         None => crate::drivers::vector::read(path, driver, options)?,
     };

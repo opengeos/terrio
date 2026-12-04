@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:egb="urn:terrio:test:egib" targetNamespace="urn:terrio:test:egib" elementFormDefault="qualified">
+  <xs:import namespace="http://www.opengis.net/gml/3.2" schemaLocation="http://schemas.opengis.net/gml/3.2.1/gml.xsd"/>
+  <xs:element name="dzialka" type="egb:dzialkaType" substitutionGroup="gml:AbstractFeature"/>
+  <xs:complexType name="dzialkaType">
+    <xs:complexContent>
+      <xs:extension base="gml:AbstractFeatureType">
+        <xs:sequence>
+          <xs:element name="numer_obrebu" type="xs:integer" minOccurs="0"/>
+          <xs:element name="powierzchnia" type="xs:decimal" minOccurs="0"/>
+          <xs:element name="opis" type="xs:string" minOccurs="0"/>
+          <xs:element name="geometria" type="gml:SurfacePropertyType" minOccurs="0"/>
+        </xs:sequence>
+      </xs:extension>
+    </xs:complexContent>
+  </xs:complexType>
+</xs:schema>

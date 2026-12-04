@@ -1039,8 +1039,43 @@ and coordinates. GeoJSON and TopoJSON refuse an unresolved CRS name before
 creating output because their name-only metadata cannot preserve the definition.
 
 Older Terrio versions wrote XY coordinates under northing-first projected EPSG URNs. Such
-files need their `srsName` changed to the short `EPSG:` form before reading; the current reader
-honors the declared authority order and cannot distinguish those old files from valid GML.
+files can be read with `--oo SWAP_COORDINATES=NO` (see below), or with their `srsName` changed
+to the short `EPSG:` form; the automatic axis handling honors the declared authority order and
+cannot distinguish those old files from valid GML.
+
+### GML open options
+
+GML documents take GDAL's GML open options, by their GDAL names, through `terrio convert --oo`
+and `terrio info --oo` (and so MCP), Python's `options` on `open_vector` and `info`, JavaScript's
+`openOptions` on `openVector`, and Rust's `VectorOpenOptions::gml` (`terrio::GmlOpenOptions`). They
+apply to GML files, GML bytes and GML documents read from a URL (a direct GetFeature URL
+included). The `WFS:` service driver does not take them yet.
+
+| Option | Values | Meaning |
+|---|---|---|
+| `SWAP_COORDINATES` | `AUTO` (default), `YES`, `NO` | `AUTO` swaps a layer's coordinates when its `srsName` declares authority order (a URN or an OGC `/def/crs/` URL) and the CRS is north/east or latitude/longitude. `YES` swaps the first two coordinates of every geometry, whatever its `srsName` says or lacks; `NO` never swaps. |
+| `INVERT_AXIS_ORDER_IF_LAT_LONG` | `YES` (default), `NO` | With `NO`, `SWAP_COORDINATES=AUTO` does not swap: coordinates keep the file's order. |
+| `GML_FIELDTYPES` | `AUTO` (default), `ALWAYS_STRING` | `ALWAYS_STRING` reads every attribute as a String field holding the element's text exactly as the document gives it: `0025` stays `0025`, `0.1500` stays `0.1500`, and surrounding spaces are kept. An empty element is null. A property repeated in a feature is a `StringList`. |
+| `XSD` | path or HTTP(S) URL | The application schema to use instead of the `.xsd` file next to the document (and for bytes and URLs, which have none). A schema that cannot be read is an error; one that does not describe a feature type falls back to inference with a warning. URLs need the `remote` feature (16 MiB at most); WebAssembly builds have no file system for paths. |
+
+`GML_SWAP_COORDINATES` and `GML_INVERT_AXIS_ORDER_IF_LAT_LONG`, GDAL's configuration option
+names, are accepted as aliases. To fix servers that write EPSG:2176-2180 northing first under a
+short `EPSG:` name, or that declare the wrong CRS, combine the options with `--s-srs`, which
+replaces the source CRS before `--t-srs` reprojects:
+
+```sh
+terrio convert parcels.gml parcels.gpkg --oo SWAP_COORDINATES=YES --s-srs EPSG:2180 --t-srs EPSG:4326
+terrio convert parcels.gml parcels.csv --oo GML_FIELDTYPES=ALWAYS_STRING --oo XSD=describe_feature_type.xsd
+```
+
+Differences from GDAL (compared with 3.12.1): GDAL takes `GML_FIELDTYPES` only as a configuration option
+and applies it only to fields found without a schema, keeping the types a schema declares; terrio
+makes every field a string, schema or not, so that declared decimals keep their source text.
+GDAL also drops an attribute's leading spaces, which `ALWAYS_STRING` keeps. With
+`INVERT_AXIS_ORDER_IF_LAT_LONG=NO`, GDAL reports the CRS with its authority axis mapping;
+terrio layers always use the traditional GIS order, so the coordinates no longer follow the
+layer's CRS: set the right one with `--s-srs` or `--a-srs` before reprojecting. Without a schema,
+a number written with a leading zero (`0025`) is text, as in GDAL.
 
 ### GML list properties
 

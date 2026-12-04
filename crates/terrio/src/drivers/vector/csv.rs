@@ -336,6 +336,11 @@ impl TypeInference {
         });
     }
 
+    /// Makes the column text, whatever its other values are.
+    pub(crate) fn set_text(&mut self) {
+        self.text = true;
+    }
+
     /// The type inferred.
     pub(crate) fn field_type(&self) -> FieldType {
         if self.text { FieldType::Text } else { self.t.unwrap_or(FieldType::Text) }

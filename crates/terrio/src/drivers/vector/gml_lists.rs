@@ -238,6 +238,19 @@ fn value_type(s: &str) -> ValueType {
     if real { ValueType::Real } else { ValueType::Integer }
 }
 
+/// A number GDAL types as text because it is written with a leading zero (`0025`, `-007`), as
+/// `CPLGetValueType` does: a zero followed by anything but a decimal point. `0`, `0.5` and
+/// non-numeric text are not.
+pub(crate) fn has_leading_zero(v: &str) -> bool {
+    let t = v.trim_matches(|c: char| c.is_ascii() && is_c_space(c as u8));
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    digits.len() > 1
+        && digits.starts_with('0')
+        && !digits[1..].starts_with('.')
+        && value_type(t) == ValueType::String
+        && t.parse::<f64>().is_ok()
+}
+
 /// C's `atoll` (`strtoll`): the leading integer, clamped to 64 bits, 0 when there is none.
 fn atoll(s: &str) -> i64 {
     let b = s.as_bytes();
@@ -636,6 +649,16 @@ mod tests {
             ("abc", ValueType::String),
         ] {
             assert_eq!(value_type(v), t, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn numbers_with_leading_zeros_are_text() {
+        for v in ["0025", " 0103 ", "-007", "00.5", "01e3"] {
+            assert!(has_leading_zero(v), "{v:?}");
+        }
+        for v in ["0", "0.15", "25", "-0.5", "abc", "0x10", "2020-01-01", "08:30:00", ""] {
+            assert!(!has_leading_zero(v), "{v:?}");
         }
     }
 

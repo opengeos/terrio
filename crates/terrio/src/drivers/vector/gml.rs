@@ -16,11 +16,14 @@
 use super::xml::{self, Element};
 #[path = "gml_lists.rs"]
 mod lists;
+#[path = "gml_options.rs"]
+mod options;
 #[path = "gml_schema.rs"]
 mod schema;
 use crate::crs::SpatialRef;
 use crate::{Error, Result};
 use lists::{Inference, State, Sub};
+pub use options::{GmlFieldTypes, GmlOpenOptions, GmlSwapCoordinates};
 pub(crate) use schema::{ApplicationSchema, PropertyKind};
 use schema::{Scalar, is_gml};
 use std::fmt::Write as _;
@@ -46,17 +49,77 @@ pub(crate) const GEOMETRIES: &[&str] = &[
     "OrientableSurface",
 ];
 
-/// Reads a GML file: one layer per feature type.
-pub fn read(path: &str) -> Result<Vec<Layer>> {
-    parse_path_bytes(&std::fs::read(path)?, path)
+/// Reads a GML file with open options: one layer per feature type.
+pub fn read_with_options(path: &str, options: &GmlOpenOptions) -> Result<Vec<Layer>> {
+    parse_path_bytes(&std::fs::read(path)?, path, options)
 }
 
-/// Parse already-read GML bytes while retaining the native sibling schema lookup.
-pub(crate) fn parse_path_bytes(bytes: &[u8], path: &str) -> Result<Vec<Layer>> {
+/// Parse already-read GML bytes while retaining the native sibling schema lookup, unless the
+/// options name a schema.
+pub(crate) fn parse_path_bytes(bytes: &[u8], path: &str, options: &GmlOpenOptions) -> Result<Vec<Layer>> {
     let text = xml::decode(bytes);
     let root = xml::parse(&text)?;
-    let xsd = std::fs::read(Path::new(path).with_extension("xsd")).ok().and_then(|b| xml::parse(&xml::decode(&b)).ok());
-    parse(&root, xsd.as_ref())
+    let xsd = match explicit_schema(options)? {
+        Some(xsd) => Some(xsd),
+        None if options.xsd.is_none() => {
+            std::fs::read(Path::new(path).with_extension("xsd")).ok().and_then(|b| xml::parse(&xml::decode(&b)).ok())
+        }
+        None => None,
+    };
+    parse_with_options(&root, xsd.as_ref(), options)
+}
+
+/// Parses GML bytes without a file name: only the schema the options name applies.
+pub(crate) fn parse_bytes(bytes: &[u8], options: &GmlOpenOptions) -> Result<Vec<Layer>> {
+    let root = xml::parse(&xml::decode(bytes))?;
+    let xsd = explicit_schema(options)?;
+    parse_with_options(&root, xsd.as_ref(), options)
+}
+
+/// The application schema named by the `XSD` open option: a local path or, with the `remote`
+/// feature, an HTTP(S) URL. A schema that cannot be read or parsed is an error.
+fn explicit_schema(options: &GmlOpenOptions) -> Result<Option<Element>> {
+    let Some(location) = options.xsd.as_deref() else { return Ok(None) };
+    let shown = || crate::vsi::redact_diagnostic_location(location);
+    let lower = location.to_ascii_lowercase();
+    let bytes = if lower.starts_with("http://") || lower.starts_with("https://") {
+        fetch_schema(location)?
+    } else {
+        std::fs::read(location).map_err(|e| Error::InvalidArgument(format!("GML: cannot read the XSD schema '{}': {e}", shown())))?
+    };
+    let root =
+        xml::parse(&xml::decode(&bytes)).map_err(|e| Error::InvalidData(format!("GML: the XSD schema '{}' is not XML: {e}", shown())))?;
+    if root.name != "schema" {
+        return Err(Error::InvalidData(format!("GML: '{}' is not an XML schema", shown())));
+    }
+    Ok(Some(root))
+}
+
+/// The most bytes of an application schema fetched for the `XSD` option, as for a WFS
+/// DescribeFeatureType answer.
+#[cfg(remote)]
+const SCHEMA_CAP: u64 = 16 << 20;
+
+#[cfg(remote)]
+fn fetch_schema(url: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let cap = SCHEMA_CAP.min(crate::http::json_max_size());
+    crate::http::with_reader_status(&crate::http::Remote::Url(url.into()), true, |status, reader| {
+        let mut bytes = Vec::new();
+        reader.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > cap {
+            return Err(crate::http::over_cap(url, cap));
+        }
+        if !(200..300).contains(&status) {
+            return Err(Error::Http(format!("GML XSD {}: status {status}", crate::vsi::redact_diagnostic_location(url))));
+        }
+        Ok(bytes)
+    })
+}
+
+#[cfg(not(remote))]
+fn fetch_schema(_url: &str) -> Result<Vec<u8>> {
+    Err(Error::disabled("remote"))
 }
 
 /// A feature and the namespace scopes on its collection/member path.
@@ -118,15 +181,29 @@ fn geometry_child(prop: &Element) -> Option<&Element> {
 }
 
 /// Parses a GML document into layers.
+#[cfg(test)]
 pub fn parse(root: &Element, xsd: Option<&Element>) -> Result<Vec<Layer>> {
-    parse_impl(root, xsd, None)
+    parse_impl(root, xsd, None, &GmlOpenOptions::default())
 }
 
+/// Parses a GML document into layers with open options. `xsd` is the application schema; the
+/// options' `xsd` location is not read here.
+pub fn parse_with_options(root: &Element, xsd: Option<&Element>, options: &GmlOpenOptions) -> Result<Vec<Layer>> {
+    parse_impl(root, xsd, None, options)
+}
+
+/// A WFS page, under the strict schema DescribeFeatureType gave. The WFS driver does not take
+/// the GML open options.
 pub(crate) fn parse_with_schema(root: &Element, schema: &ApplicationSchema<'_>) -> Result<Vec<Layer>> {
-    parse_impl(root, None, Some(schema))
+    parse_impl(root, None, Some(schema), &GmlOpenOptions::default())
 }
 
-fn parse_impl(root: &Element, xsd: Option<&Element>, compiled: Option<&ApplicationSchema<'_>>) -> Result<Vec<Layer>> {
+fn parse_impl(
+    root: &Element,
+    xsd: Option<&Element>,
+    compiled: Option<&ApplicationSchema<'_>>,
+    options: &GmlOpenOptions,
+) -> Result<Vec<Layer>> {
     struct Raw<'a> {
         id: Option<&'a str>,
         geometry: Option<&'a Element>,
@@ -146,7 +223,12 @@ fn parse_impl(root: &Element, xsd: Option<&Element>, compiled: Option<&Applicati
         // depends on unavailable imports. A WFS read supplies a strict compiled model.
         let owned = match xsd.map(|schema| ApplicationSchema::compile(schema, &name)).transpose() {
             Err(error @ Error::ResourceLimit(_)) => return Err(error),
-            Err(_) => None,
+            Err(error) => {
+                if options.xsd.is_some() {
+                    crate::warnings::warn(format!("GML: the XSD schema does not describe {name} ({error}); inferring its fields"));
+                }
+                None
+            }
             Ok(model) => model,
         };
         let model = compiled.or(owned.as_ref());
@@ -191,10 +273,24 @@ fn parse_impl(root: &Element, xsd: Option<&Element>, compiled: Option<&Applicati
         }
         let mut layer = Layer::new(&name);
         layer.add_field(FieldDef::new("gml_id", FieldType::Text));
-        let mut fields: Vec<(String, Scalar)> =
-            model.map(|model| model.scalars().map(|(name, scalar)| (name.into(), scalar)).collect()).unwrap_or_default();
+        // GML_FIELDTYPES=ALWAYS_STRING: every field holds its text as the document gives it,
+        // the types a schema declares included (GDAL applies it to fields found without one).
+        let always_string = compiled.is_none() && options.always_string();
+        let text_scalar = Scalar::inferred(FieldType::Text);
+        let mut fields: Vec<(String, Scalar)> = model
+            .map(|model| model.scalars().map(|(name, scalar)| (name.into(), if always_string { text_scalar } else { scalar })).collect())
+            .unwrap_or_default();
         let inferred = compiled.is_none() && fields.is_empty();
-        if inferred {
+        if inferred && always_string {
+            let mut seen = std::collections::HashSet::new();
+            for raw in &raws {
+                for (key, _) in &raw.values {
+                    if seen.insert(*key) {
+                        fields.push(((*key).into(), text_scalar));
+                    }
+                }
+            }
+        } else if inferred {
             let mut seen = std::collections::HashMap::new();
             let mut types = Vec::new();
             for raw in &raws {
@@ -205,7 +301,12 @@ fn parse_impl(root: &Element, xsd: Option<&Element>, compiled: Option<&Applicati
                         types.len() - 1
                     });
                     if let Sub::Text(text) = sub {
-                        types[i].add(text);
+                        // GDAL reads a number written with a leading zero (`0025`) as text.
+                        if lists::has_leading_zero(text) {
+                            types[i].set_text();
+                        } else {
+                            types[i].add(text);
+                        }
                     }
                 }
             }
@@ -220,12 +321,21 @@ fn parse_impl(root: &Element, xsd: Option<&Element>, compiled: Option<&Applicati
         // The list fields of a local file (a WFS read keeps scalars): those the schema declares,
         // or, without one, GDAL's inference, which goes on while GDAL reads the features.
         let mut prescan = None;
-        let rules: Vec<_> = fields.iter().map(|(name, _)| model.and_then(|model| model.list(name))).collect();
+        let rules: Vec<_> = fields
+            .iter()
+            .map(|(name, _)| {
+                model.and_then(|model| model.list(name)).map(|rule| match rule {
+                    lists::ListRule::Typed(_) if always_string => lists::ListRule::Typed(State::StringList),
+                    rule => rule,
+                })
+            })
+            .collect();
         let infer_fields: Vec<_> = rules.iter().map(|rule| inferred || *rule == Some(lists::ListRule::Infer)).collect();
         let listed: Vec<Option<State>> = if compiled.is_some() {
             vec![None; fields.len()]
         } else if inferred || infer_fields.iter().any(|infer| *infer) {
-            let mut inference = Inference::new(fields.len());
+            let mut inference =
+                if always_string { Inference::from_states(vec![State::String; fields.len()]) } else { Inference::new(fields.len()) };
             for (fid, raw) in raws.iter().enumerate() {
                 for (key, sub) in &raw.values {
                     if let Some(&i) = index.get(key) {
@@ -300,7 +410,12 @@ fn parse_impl(root: &Element, xsd: Option<&Element>, compiled: Option<&Applicati
             },
             None => None,
         };
-        let swap = srs_name.is_some_and(authority_axis_order) && srs.as_ref().is_some_and(SpatialRef::has_north_east_axis_order);
+        let authority_north_east =
+            srs_name.is_some_and(authority_axis_order) && srs.as_ref().is_some_and(SpatialRef::has_north_east_axis_order);
+        let swap = options.swaps(authority_north_east);
+        // Forced (or disabled) swapping applies to every geometry alike: only the automatic swap
+        // needs one declared axis convention per layer.
+        let convention = options.follows_declared_axes().then_some(authority_north_east);
         let dimension = if srs.as_ref().is_some_and(|srs| srs.compound_parts().is_some()) { 3 } else { 2 };
         if let Some(srs) = &srs {
             srs.apply_to_layer(&mut layer);
@@ -309,7 +424,7 @@ fn parse_impl(root: &Element, xsd: Option<&Element>, compiled: Option<&Applicati
         // including nested geometry members, before applying its shared XY normalization.
         for raw in &raws {
             if let Some(node) = raw.geometry {
-                check_geometry_reference(node, srs_name, srs.as_ref(), swap)?;
+                check_geometry_reference(node, srs_name, srs.as_ref(), convention)?;
                 if dimension == 3 {
                     validate_geometry_dimensions(node, dimension)?;
                 }
@@ -344,6 +459,10 @@ fn parse_impl(root: &Element, xsd: Option<&Element>, compiled: Option<&Applicati
                     .filter(|_| infer_fields[i])
                     .and_then(|(p, r)| lists::scalar_read(p[i], r.state(i), values.len()));
                 let Some(Sub::Text(text)) = values.first().copied().filter(|_| read != Some(false)) else { continue };
+                if always_string {
+                    attributes[i + 1] = FieldValue::Text(text.into());
+                    continue;
+                }
                 let scalar = fields[i].1;
                 let text = scalar.normalize(if inferred { text.trim() } else { text });
                 let parsed = if text.is_empty() { FieldValue::Null } else { value(&text, scalar.field_type) };
@@ -433,7 +552,14 @@ fn validate_coordinate_dimensions(node: &Element, dimension: usize) -> Result<()
     Ok(())
 }
 
-fn check_geometry_reference(node: &Element, reference: Option<&str>, layer_srs: Option<&SpatialRef>, swap: bool) -> Result<()> {
+/// Refuses a geometry whose CRS differs from the layer's, or, when `convention` gives the layer's
+/// declared north/east authority order, whose declared axis order differs from it.
+fn check_geometry_reference(
+    node: &Element,
+    reference: Option<&str>,
+    layer_srs: Option<&SpatialRef>,
+    convention: Option<bool>,
+) -> Result<()> {
     if let Some(name) = node.attr("srsName")
         && Some(name) != reference
     {
@@ -443,12 +569,12 @@ fn check_geometry_reference(node: &Element, reference: Option<&str>, layer_srs: 
         if !layer_srs.same_as(&srs) {
             return Err(Error::Unsupported("GML: mixed coordinate reference systems within a layer".into()));
         }
-        if (authority_axis_order(name) && srs.has_north_east_axis_order()) != swap {
+        if convention.is_some_and(|north_east| (authority_axis_order(name) && srs.has_north_east_axis_order()) != north_east) {
             return Err(Error::Unsupported("GML: mixed coordinate axis conventions within a layer".into()));
         }
     }
     for child in &node.children {
-        check_geometry_reference(child, reference, layer_srs, swap)?;
+        check_geometry_reference(child, reference, layer_srs, convention)?;
     }
     Ok(())
 }
@@ -1208,7 +1334,8 @@ mod tests {
         let layers = parse(&root, Some(&schema)).unwrap();
         assert_eq!(layers[0].features.len(), 1);
         assert_eq!(layers[0].features[0].geometry, Some(Geometry::point(1., 2.)));
-        assert_eq!(layers[0].features[0].attributes[1], FieldValue::Integer(7));
+        // Inferred as GDAL infers it: a number with a leading zero stays text.
+        assert_eq!(layers[0].features[0].attributes[1], FieldValue::Text("007".into()));
     }
 
     #[test]

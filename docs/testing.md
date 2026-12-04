@@ -4059,6 +4059,22 @@ python scripts/compare_wfs_with_gdal.py --terrio target/release/terrio
 
 These generated controls compare GeoPackage, Shapefile and GML exports, plus
 reprojection to EPSG:4326. They are also registered in the `wfs` conformance suite.
+
+The GML open options (`SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`, `GML_FIELDTYPES`,
+`XSD`; issues #1510 and #1511) are checked on northing-first EPSG:2180 parcel fixtures with URN
+and short `srsName` forms (`crates/terrio/tests/data/gml_options`). Rust tests cover files,
+bytes, explicit schema paths and a loopback schema URL; the CLI test checks `--s-srs` with
+`SWAP_COORDINATES` before `--t-srs`. The Python module compares 12 option sets with GDAL's GML
+driver (locally GDAL 3.12.1): coordinates, CRS, field names, field types and values are exact.
+Known differences are asserted rather than tolerated: GDAL drops an attribute's leading spaces,
+terrio trims both ends of inferred text, and GDAL keeps schema-declared types under
+`GML_FIELDTYPES=ALWAYS_STRING`, where terrio reads every field as its source text.
+
+```sh
+cargo test -p terrio --test merged gml_open_options::
+cargo test -p terrio-cli --test gml_open_options
+python -m pytest python/tests/test_gml_open_options.py
+```
 GDAL 3.12.1 cannot resolve legacy `epsg.xml#` dictionary URLs offline; these reference
 reads are reported as not compared, while native unit/binding tests cover their XY behavior.
 

@@ -4944,7 +4944,9 @@ def suite_wfs(ctx):
                   "Local GML EPSG/ESRI/IAU authority exports and northing-first/easting-first/geographic controls with URN/URL/legacy names and reprojection. "
                   "Public WFS 1.0/1.1/2.0 catalogs; selected complete layers and opaque GetFeature URLs. "
                   "Exact field names, attributes, source IDs and CRS; field types checked, with direct GML integer inference differences reported. "
-                  "Every linear geometry vertex within 1e-8 CRS units. Unavailable reference services are not compared. Generated numeric FIDs are ignored.")
+                  "Every linear geometry vertex within 1e-8 CRS units. Unavailable reference services are not compared. Generated numeric FIDs are ignored. "
+                  "GML open options on northing-first EPSG:2180 parcels: exact coordinates, CRS, field names, types and values, "
+                  "with GDAL's dropped leading spaces and its schema types under GML_FIELDTYPES=ALWAYS_STRING asserted as known differences.")
     if missing_modules("osgeo"):
         suite.skipped = "needs GDAL Python bindings"
         return suite
@@ -4962,6 +4964,10 @@ def suite_wfs(ctx):
     complete, detail = _pytest_module_conformance(
         ctx, "test_vector_export_crs_loss.py", selection="named_gml_coordinates_agree_with_gdal", expected_count=3)
     suite.cases.append(Case("GML", "EPSG, ESRI and IAU authority-order exports", IDENTICAL if complete else DIFFERS, detail))
+    complete, detail = _pytest_module_conformance(
+        ctx, "test_gml_open_options.py", selection="agree_with_gdal or differs_from_gdal", expected_count=13)
+    suite.cases.append(Case("GML", "SWAP_COORDINATES, INVERT_AXIS_ORDER_IF_LAT_LONG, GML_FIELDTYPES and XSD open options",
+                            IDENTICAL if complete else DIFFERS, detail))
     return suite
 
 

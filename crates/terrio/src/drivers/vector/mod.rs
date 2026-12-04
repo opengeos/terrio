@@ -205,7 +205,7 @@ pub(crate) fn read(path: &str, driver: VectorDriver, options: &VectorOpenOptions
             None if options.has_range() => shapefile::read_range(path, options.skip_features, options.max_features, &options.shapefile)?,
             None => shapefile::read(path, &options.shapefile)?,
         }],
-        VectorDriver::GML => gml::read(path)?,
+        VectorDriver::GML => gml::read_with_options(path, &options.gml)?,
         VectorDriver::GPX => gpx::read(path)?,
         VectorDriver::KML => kml::read(path)?,
         VectorDriver::KMZ => kml::read_kmz(path)?,
@@ -287,7 +287,7 @@ pub(crate) fn read_bytes(bytes: Vec<u8>, name: &str, driver: VectorDriver, optio
         VectorDriver::XLSX => xlsx::parse_named(bytes, &options.layers, &options.xlsx, Some(name))?,
         #[cfg(feature = "parquet")]
         VectorDriver::Parquet => vec![geoparquet::parse(bytes, stem)?],
-        VectorDriver::GML => gml::parse(&xml::parse(&xml::decode(&bytes))?, None)?,
+        VectorDriver::GML => gml::parse_bytes(&bytes, &options.gml)?,
         VectorDriver::GPX => gpx::parse(&xml::decode(&bytes))?,
         VectorDriver::KML => kml::parse(&xml::decode(&bytes), stem)?,
         VectorDriver::KMZ => kml::parse_kmz(bytes, stem)?,
