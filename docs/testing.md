@@ -257,6 +257,19 @@ file. These are native TLS trust-policy tests, not a GDAL
 conformance claim. OpenSSL is only a test fixture generator, not a runtime
 dependency.
 
+## Legacy TLS servers
+
+The `http` tests answer terrio's ClientHello as legacy servers do, from loopback TCP servers
+without OpenSSL: with a `protocol_version` alert (a TLS 1.0 or 1.1 server), a
+`handshake_failure` alert (no cipher suite in common), and by closing the connection without
+a word (servers offering only CBC suites). Each error must name the cause on the default client
+and on the `TERRIO_HTTP_UNSAFESSL` one, and the same close on plain HTTP must stay an HTTP
+error. The certificate hints (SHA-1 or MD5 signed chains, RSA keys shorter than 2048 bits) are
+checked from rustls' errors. The responses and errors were taken from OpenSSL 4.1 `s_server`
+configured as each kind of server (`-tls1_1`, `-cipher AES128-SHA`, `-sigalgs RSA+SHA1`, a
+1024-bit RSA key, a certificate signed with `-sha1`), and from `gis.police.pl` and
+`uslugi.wrotamazowsza.pl`, which offer only `ECDHE-RSA-AES256-SHA384`.
+
 ## Failed native Zarr reads
 
 `cargo test -p terrio --lib a_failed_waiting_read_cancels_a_stalled_response`
@@ -281,7 +294,9 @@ non-HTTP computation are outside this cancellation mechanism.
 allocation, exact range coverage, block alignment, partial final blocks, small
 and already saturated rounds, large block sizes and overflow boundaries. The
 shared `sparse::parallel_ranges` planner fills up to twelve slots, with pieces
-of at least 256 KiB or one larger block. Existing short ranges stay intact.
+of at least 1 MiB (the native HTTP client's pieces) or one larger block, so a
+window's tile runs of under 2 MiB stay one request each, as terrio's Python
+module sends them. Existing short ranges stay intact.
 
 After rebuilding the Node package, run:
 
@@ -295,6 +310,11 @@ It checks concurrent pieces in a server runtime, the unchanged merged request
 with a browser document present, exact UInt8 values, identical fetched bytes,
 and no new requests on a warm read. Opening/header probes keep their existing
 request growth policy.
+
+`node --test --test-name-pattern='tile rows' js/tests/cog.test.mjs` reads a
+window across four uncompressed 512 KiB tiles with terrio-js/cog, from one
+handle and from four handles at once. Each read sends two requests, one per
+tile row, and returns the full module's values exactly.
 
 A local comparison used the existing `usgs_dem.tif` fixture (3612 by 3612,
 Float32, 51,486,544 bytes), Node.js 26.13.1 and geotiff.js 3.0.5. Baseline and

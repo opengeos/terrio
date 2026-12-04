@@ -395,7 +395,18 @@ with the same longer timeout for the 2,000,000 points (`/perf-matrix geopackage-
 The GeoParquet `where` request is reported separately as `where/sql-vs-filter`: Terrio uses
 `terrio.sql`, while GDAL uses `pyogrio.read_arrow(where=...)`. This compares complete filtering
 workflows, including their different execution paths. Unsupported HTTP SQL inputs appear as
-errors and are excluded from rankings.
+errors and are excluded from rankings. On the GeoArrow fixtures, whose coordinates are separate
+x and y columns, GDAL's optimized attribute filter returns no rows when no spatial filter is set:
+it tests each row group's x and y statistics against an empty envelope and skips every group
+(GDAL 3.13.3, [`ogrparquetlayer.cpp`](https://github.com/OSGeo/gdal/blob/25b8361d578c4e362d07206df84b783ca076ab60/ogr/ogrsf_frmts/parquet/ogrparquetlayer.cpp#L2024-L2130)).
+GDAL therefore reads any fixture with separated coordinates (here these two) with
+`OGR_PARQUET_OPTIMIZED_ATTRIBUTE_FILTER=NO`, set only for the read. It then returns the 4,000
+matching rows and reads 48.8 and 47.4 MiB where the read needs 48.8 and 47.3 MiB. The `id`
+statistics prune no row group of these spatially sorted files: on the WKB fixtures sorted the
+same way GDAL's generic filter took 408 and 195 ms against
+420 and 185 ms for its optimized one (points, polygons; provisional), and about 5 times as long
+on the unsorted fixture, whose groups the statistics prune (175 against 33 ms). terrio's SQL returns their
+geometry as WKB and GDAL as native GeoArrow, so these cases are `checksum_match` at best.
 
 FlatGeobuf reads use two Terrio entry points: `terrio.open_vector(bbox=...)` for the bbox
 reads, since it searches the spatial index, and `terrio.open_stream` for whole and column
@@ -1097,9 +1108,11 @@ of Luxembourg) and `lines` the nodes and ways (97%). The warm-up file is GDAL's
 `autotest/ogr/data/osm/test.pbf` (v3.13.3). In the author's run, every layer but `multipolygons` was
 identical to GDAL's; in `multipolygons` (and `eager`), the same rows and attributes, and 39 of
 Liechtenstein's 24,070 geometries with their rings in another order or orientation (equal once
-normalized), so those cases match by sum and count only. terrio decodes every layer of the file to
-return one: on Luxembourg, in one sample, its `points` read took 3.2 times GDAL's time and 2.9 times
-its peak memory, and read 3.6 times the file's bytes from the local file. Not measured: unsorted PBF
+normalized), so those cases match by sum and count only. terrio decodes what the layer read needs:
+the nodes for `points`, the nodes and ways for `lines`, and for the other layers all nodes and ways,
+plus their relations. On Luxembourg, in one sample, its `points` read took 0.5 times GDAL's time and
+0.8 times its peak memory, and read the file once; `multipolygons` also reads back the candidate
+areas it spills to a temporary file (95 MB). Not measured: unsorted PBF
 files (terrio reads them by another path), OSM XML, LZ4 or Zstandard blobs, and other `osmconf.ini`
 configurations.
 

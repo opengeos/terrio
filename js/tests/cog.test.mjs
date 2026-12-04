@@ -168,6 +168,31 @@ test("terrio-js/cog runs reads awaited together at once, within twelve requests,
   }
 });
 
+test("terrio-js/cog reads a window's tile rows of under 2 MiB in a request each, alone or beside other handles", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "terrio-cog-"));
+  // Uncompressed Uint16 tiles of 512 KiB: a window across four tiles needs two runs of two tiles.
+  const [w, h] = [2048, 2048];
+  const src = terrio.rasterFromArray(new Uint16Array(w * h).map((_, i) => i % 7919), w, h, [0, 1, 0, h, 0, -1], "EPSG:4326");
+  writeFileSync(join(dir, "rows.tif"), src.toBytes("rows.tif", { format: "COG", compress: "NONE", tileSize: 512 }));
+  const server = await serve(dir);
+  try {
+    const windows = Array.from({ length: 4 }, (_, k) => [100 + 256 * k, 100 + 512 * (k % 2), 512, 512]);
+    // One handle, then a handle per window read at once (as the perf matrix's threads4 does).
+    for (const handles of [1, 4]) {
+      const rasters = await Promise.all(Array.from({ length: handles }, () => cog.openCog(server.url + "rows.tif")));
+      const opened = rasters.map((r) => r.stats().requests);
+      const out = await Promise.all(rasters.map((r, k) => r.read({ window: windows[k] })));
+      rasters.forEach((r, k) => {
+        assert.deepEqual([...out[k][0]], [...src.readBand(1, windows[k])]);
+        assert.equal(r.stats().requests - opened[k], 2, `handles ${handles}: a request per tile row`);
+      });
+    }
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
 test("terrio-js/cog refuses unknown options and options of the wrong type", async () => {
   for (const options of ["x", 5, true]) {
     await assert.rejects(cog.openCog("http://127.0.0.1:9/a.tif", options), /options must be an object/);

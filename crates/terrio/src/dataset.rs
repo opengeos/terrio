@@ -789,7 +789,7 @@ fn naming_dataset(e: Error, path: &str, local: &str) -> Error {
     naming_dataset_copy(e, path, local, None)
 }
 
-fn naming_resolved_dataset(e: Error, path: &str, local: &vfs::LocalPath) -> Error {
+pub(crate) fn naming_resolved_dataset(e: Error, path: &str, local: &vfs::LocalPath) -> Error {
     naming_dataset_copy(e, path, local.as_str(), local.temporary_directory().and_then(Path::to_str))
 }
 

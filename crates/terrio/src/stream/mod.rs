@@ -1041,26 +1041,64 @@ impl FeatureSource for FgbSource {
 fn open_fgb(path: &str, batch: usize, bbox: Option<(f64, f64, f64, f64)>) -> Result<(Layer, Box<dyn FeatureSource>)> {
     let bbox = bbox.map(crate::drivers::vector::corners_extent);
     let mut r = BufReader::with_capacity(1 << 20, File::open(path)?);
-    let mut start = [0u8; 12];
-    let n = read_full(&mut r, &mut start)?;
-    let len = fgb::header_len(&start[..n])?;
     let file_len = r.get_ref().metadata()?.len();
+    let (_, layer, header) = read_fgb_header(&mut r, file_len)?;
+    r.seek_relative(header.index_size as i64)?;
+    // The features whose bounding box intersects the bbox, as the eager reader keeps them (through
+    // the index when there is one): found while scanning, without the index.
+    Ok((layer, Box::new(FgbSource { r, header, fid: 0, batch, batch_bytes: source_bytes(CHUNK_BYTES), bbox })))
+}
+
+/// The header of a FlatGeobuf file of `file_len` bytes, read from its start: its length, layer and
+/// parsed header, its index checked to end within the file.
+#[cfg(feature = "flatgeobuf")]
+fn read_fgb_header(r: &mut impl Read, file_len: u64) -> Result<(u64, Layer, fgb::FgbHeader)> {
+    let mut start = [0u8; 12];
+    let n = read_full(r, &mut start)?;
+    let len = fgb::header_len(&start[..n])?;
     if len as u64 > file_len {
         return Err(Error::InvalidData("FlatGeobuf: truncated header".into()));
     }
     let mut buf = start.to_vec();
     buf.resize(len, 0);
-    if read_full(&mut r, &mut buf[12..])? < len - 12 {
+    if read_full(r, &mut buf[12..])? < len - 12 {
         return Err(Error::InvalidData("FlatGeobuf: truncated header".into()));
     }
     let (layer, header) = fgb::parse_header(&buf)?;
     if (len as u64).checked_add(header.index_size).is_none_or(|end| end > file_len) {
         return Err(Error::InvalidData("FlatGeobuf: truncated index".into()));
     }
-    r.seek_relative(header.index_size as i64)?;
-    // The features whose bounding box intersects the bbox, as the eager reader keeps them (through
-    // the index when there is one): found while scanning, without the index.
-    Ok((layer, Box::new(FgbSource { r, header, fid: 0, batch, batch_bytes: source_bytes(CHUNK_BYTES), bbox })))
+    Ok((len as u64, layer, header))
+}
+
+/// Whether [`convert`] reads `src` from a local copy of a remote FlatGeobuf file (named so by its
+/// URL's file name, a query string aside): not with a spatial filter, which the whole read answers
+/// from the file's index, fetching only its nodes on the way and the features found.
+fn remote_flatgeobuf(src: &str, options: &ConvertOptions) -> bool {
+    #[cfg(all(remote, feature = "flatgeobuf"))]
+    {
+        let location = crate::vfs::Location::parse(src);
+        options.open.spatial_filter.is_none()
+            && location.remote().is_some()
+            && VectorDriver::for_extension(&location.file_name()) == Some(VectorDriver::FlatGeobuf)
+    }
+    #[cfg(not(all(remote, feature = "flatgeobuf")))]
+    {
+        let _ = (src, options);
+        false
+    }
+}
+
+/// A local copy of a remote FlatGeobuf file for reading its features in order: downloaded as
+/// [`crate::vfs::resolve`] downloads it (its first bytes, then the rest in one request), but
+/// without its spatial index, which is left as a hole of zeros in the copy. Its header still
+/// declares the index, so only the scanning reader ([`open_fgb`], which skips it) may read the copy.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+fn flatgeobuf_copy(src: &str) -> Result<crate::vfs::LocalPath> {
+    crate::vfs::download_without(&crate::vfs::Location::parse(src), |r| {
+        let (len, _, header) = read_fgb_header(r, r.len())?;
+        Ok(len..len + header.index_size)
+    })
 }
 
 // GeoParquet
@@ -2181,8 +2219,11 @@ pub fn can_convert_stream(src: &str, dst: &str, options: &ConvertOptions) -> boo
     let remote_gpkg = || location.remote().is_some() && VectorDriver::for_extension(&location.file_name()) == Some(VectorDriver::GPKG);
     #[cfg(not(remote))]
     let remote_gpkg = || false;
-    let input =
-        VectorDriver::for_extension(src).or_else(|| remote_gpkg().then_some(VectorDriver::GPKG)).filter(|_| ext.as_deref() != Some("json"));
+    let remote_fgb = remote_flatgeobuf(src, options);
+    let input = VectorDriver::for_extension(src)
+        .or_else(|| remote_gpkg().then_some(VectorDriver::GPKG))
+        .or_else(|| remote_fgb.then_some(VectorDriver::FlatGeobuf))
+        .filter(|_| ext.as_deref() != Some("json"));
     let pbf = || input == Some(VectorDriver::OSM) && ext.as_deref() == Some("pbf") && osm_sorted(src);
     // Last: for a remote file, it reads the file.
     let raster_only_gpkg = || input == Some(VectorDriver::GPKG) && gpkg_is_raster_only(src);
@@ -2195,10 +2236,12 @@ pub fn can_convert_stream(src: &str, dst: &str, options: &ConvertOptions) -> boo
             // without a profile: those that need one read the stream twice, the file twice over
             // the network, where the whole conversion downloads it once. GeoParquet needs one for
             // integer and date fields, which are not known before the file is opened, so every
-            // GeoParquet output is converted whole.
+            // GeoParquet output is converted whole. A FlatGeobuf is copied once, without its
+            // index, and read from the copy (see `remote_flatgeobuf`).
             #[cfg(remote)]
             {
-                ((cfg!(feature = "parquet") && input == Some(VectorDriver::Parquet))
+                (remote_fgb
+                    || (cfg!(feature = "parquet") && input == Some(VectorDriver::Parquet))
                     || (cfg!(feature = "sqlite")
                         && input == Some(VectorDriver::GPKG)
                         && !out.is_some_and(|d| {
@@ -2302,6 +2345,13 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     }
     if !can_convert_stream(src, dst, options) || VectorDriver::for_extension(src) == Some(VectorDriver::OSM) {
         return convert_whole(src, dst, options);
+    }
+    // A remote FlatGeobuf is downloaded once without its index, then read from the copy (twice for
+    // outputs that need a profile).
+    #[cfg(all(remote, feature = "flatgeobuf"))]
+    if remote_flatgeobuf(src, options) {
+        let copy = flatgeobuf_copy(src)?;
+        return convert(copy.as_str(), dst, options).map_err(|e| crate::dataset::naming_resolved_dataset(e, src, &copy));
     }
     let driver = output_driver(dst, options);
     let chunk = options.chunk_size.max(1);

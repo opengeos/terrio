@@ -279,6 +279,8 @@ mod gpkg_validate;
 mod gpkg_validation;
 pub use gpkg_validate::{GpkgRequirement, GpkgValidation, GpkgValidationOptions, GpkgViolation, validate_gpkg, validate_gpkg_bytes};
 mod histogram;
+mod hugepage_alloc;
+pub use hugepage_alloc::HugePageAllocator;
 #[cfg(remote)]
 #[cfg_attr(docsrs, doc(cfg(feature = "remote")))]
 pub mod http;
