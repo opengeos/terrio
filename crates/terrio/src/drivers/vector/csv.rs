@@ -537,13 +537,17 @@ impl CsvScan {
             if c.is_wkt.is_none() {
                 c.is_wkt = Some(g.is_some());
             }
-            if let Some(g) = g {
-                c.any = true;
-                c.lonlat &= in_lonlat(&g).unwrap_or(true);
-                c.srid = c.srid.add(ewkt_prefix_srid(v));
-            } else if ewkt_prefix_srid(v) == SridPrefix::Invalid {
-                // A malformed prefix on a cell that does not parse still declares a bad SRID.
-                c.srid = c.srid.add(SridPrefix::Invalid);
+            let prefix = ewkt_prefix_srid(v);
+            match g {
+                Some(g) => {
+                    c.any = true;
+                    c.lonlat &= in_lonlat(&g).unwrap_or(true);
+                    c.srid = c.srid.add(prefix);
+                }
+                // A cell that does not parse still declares an SRID when it has a prefix; other
+                // text (`n/a`) does not count.
+                None if prefix != SridPrefix::Absent => c.srid = c.srid.add(prefix),
+                None => {}
             }
         }
     }
@@ -1037,13 +1041,20 @@ mod tests {
         let l = parse("WKT\nSRID=0;POINT (19 52)\n", "t", &Default::default()).unwrap();
         assert_eq!(l.crs_epsg(), Some(4326));
         crate::warnings::take();
-        for mixed in ["WKT\nSRID=2180;POINT (1 2)\nSRID=2177;POINT (1 2)\n", "WKT\nSRID=2180;POINT (1 2)\nPOINT (1 2)\n"] {
+        for mixed in [
+            "WKT\nSRID=2180;POINT (1 2)\nSRID=4326;POLYGON ((1 2\n",
+            "WKT\nSRID=2180;POINT (1 2)\nSRID=2177;POINT (1 2)\n",
+            "WKT\nSRID=2180;POINT (1 2)\nPOINT (1 2)\n",
+        ] {
             let l = parse(mixed, "t", &Default::default()).unwrap();
             assert_eq!(l.crs_epsg(), None, "{mixed}");
             assert_eq!(l.features.len(), 2);
             let warnings = crate::warnings::take();
             assert!(warnings.len() == 1 && warnings[0].contains("different EWKT SRIDs"), "{warnings:?}");
         }
+        // Other text that does not parse leaves one SRID deciding.
+        assert_eq!(parse("WKT\nSRID=2180;POINT (1 2)\nn/a\n", "t", &Default::default()).unwrap().crs_epsg(), Some(2180));
+        assert!(crate::warnings::take().is_empty());
         // An unknown code falls back to the inference without an SRID.
         let l = parse("WKT\nSRID=999999;POINT (1 2)\n", "t", &Default::default()).unwrap();
         assert_eq!(l.crs_epsg(), Some(4326));
