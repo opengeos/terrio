@@ -400,6 +400,16 @@ impl SridScan {
     }
 }
 
+/// What a WKT column's EWKT SRIDs decide about the layer CRS.
+enum SridCrs {
+    /// Nothing: no SRIDs, or one that gives no EPSG CRS.
+    Undecided,
+    /// No CRS: different SRIDs, or a malformed one.
+    Unset,
+    /// The EPSG CRS of the one SRID.
+    Epsg(SpatialRef),
+}
+
 /// The EWKT `SRID=n;` prefix of a geometry's text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SridPrefix {
@@ -531,6 +541,9 @@ impl CsvScan {
                 c.any = true;
                 c.lonlat &= in_lonlat(&g).unwrap_or(true);
                 c.srid = c.srid.add(ewkt_prefix_srid(v));
+            } else if ewkt_prefix_srid(v) == SridPrefix::Invalid {
+                // A malformed prefix on a cell that does not parse still declares a bad SRID.
+                c.srid = c.srid.add(SridPrefix::Invalid);
             }
         }
     }
@@ -571,41 +584,40 @@ impl CsvScan {
             Some(c) if self.x_col.is_none() => c.srid,
             _ => SridScan::Unseen,
         };
-        // What the SRIDs decide, without an explicit CRS: `Some(Some(crs))` for one known SRID,
-        // `Some(None)` (no CRS) for different or malformed ones, `None` when they decide nothing.
-        // When they decide, neither a `.prj` sidecar nor the WGS 84 inference applies.
         let srid_crs = match srid {
-            _ if options.crs.is_some() => None,
             SridScan::Same(code) => match SpatialRef::from_epsg(code) {
-                Ok(crs) => Some(Some(crs)),
+                Ok(crs) => SridCrs::Epsg(crs),
                 Err(e) => {
                     crate::warnings::warn(format!(
                         "CSV: the geometries' SRID {code} gives no EPSG CRS ({e}); the layer CRS is not set from it"
                     ));
-                    None
+                    SridCrs::Undecided
                 }
             },
             SridScan::Mixed => {
                 crate::warnings::warn(
                     "CSV: the WKT column's geometries have different EWKT SRIDs, or some have none; the layer CRS is not set".into(),
                 );
-                Some(None)
+                SridCrs::Unset
             }
             SridScan::Invalid => {
                 crate::warnings::warn(
                     "CSV: an EWKT SRID= prefix in the WKT column is not a valid SRID (an integer that fits a u32); the layer CRS is not set"
                         .into(),
                 );
-                Some(None)
+                SridCrs::Unset
             }
-            SridScan::Unseen | SridScan::Plain => None,
+            SridScan::Unseen | SridScan::Plain => SridCrs::Undecided,
         };
-        let srids_decide_crs = srid_crs.is_some();
+        // An explicit CRS comes first; SRIDs that decide leave neither a `.prj` sidecar nor the
+        // WGS 84 inference to apply.
+        let srids_decide_crs = options.crs.is_none() && !matches!(srid_crs, SridCrs::Undecided);
         match (&options.crs, srid_crs) {
             (Some(crs), _) => crs.apply_to_layer(&mut layer),
-            (None, Some(crs)) => crs.iter().for_each(|crs| crs.apply_to_layer(&mut layer)),
-            (None, None) if has_geometry && lonlat => layer.set_crs_epsg(Some(4326)),
-            (None, None) => {}
+            (None, SridCrs::Epsg(crs)) => crs.apply_to_layer(&mut layer),
+            (None, SridCrs::Unset) => {}
+            (None, SridCrs::Undecided) if has_geometry && lonlat => layer.set_crs_epsg(Some(4326)),
+            (None, SridCrs::Undecided) => {}
         }
         RowDecoder { layer, fields, x_col: self.x_col, y_col: self.y_col, z_col: self.z_col, wkt_col, utf8, has_geometry, srids_decide_crs }
     }
@@ -1041,6 +1053,8 @@ mod tests {
             "WKT\nSRID=abc;POINT (1 2)\n",
             "WKT\nSRID=+2180;POINT (1 2)\n",
             "WKT\nSRID=99999999999;POINT (1 2)\n",
+            // The second row does not parse, but its prefix still declares a bad SRID.
+            "WKT\nSRID=2180;POINT (1 2)\nSRID=abcPOINT (3 4)\n",
         ] {
             let l = parse(malformed, "t", &Default::default()).unwrap();
             assert_eq!(l.crs_epsg(), None, "{malformed}");
