@@ -67,6 +67,12 @@ fn swap_coordinates_controls_northing_first_epsg_2180() {
         assert_eq!(first_vertices(&layer), expected, "{path} {options:?}");
         assert_eq!(layer.crs_epsg(), Some(2180), "{path} {options:?}");
     }
+    // Coordinates left in a north/east file order are flagged, as their CRS no longer fits them.
+    terrio::warnings::take();
+    open(&urn, &[("SWAP_COORDINATES", "NO")]).unwrap();
+    assert!(terrio::warnings::take().iter().any(|w| w.contains("keeps its north/east coordinates in file order")));
+    open(&short, &[("SWAP_COORDINATES", "NO")]).unwrap();
+    assert!(!terrio::warnings::take().iter().any(|w| w.contains("file order")));
     let error = open(&urn, &[("SWAP_COORDINATES", "MAYBE")]).unwrap_err();
     assert!(matches!(error, terrio::Error::InvalidArgument(_)), "{error}");
 }

@@ -546,6 +546,13 @@ impl LayerScan {
         let authority_north_east =
             srs_name.as_deref().is_some_and(authority_axis_order) && srs.as_ref().is_some_and(SpatialRef::has_north_east_axis_order);
         let swap = options.swaps(authority_north_east);
+        if authority_north_east && !swap {
+            // The layer keeps a north/east CRS that terrio holds in east/north order.
+            crate::warnings::warn(format!(
+                "GML: layer {name} keeps its north/east coordinates in file order (SWAP_COORDINATES or \
+                 INVERT_AXIS_ORDER_IF_LAT_LONG); its CRS no longer describes their order: set the intended CRS with --s-srs before reprojecting"
+            ));
+        }
         // Forced (or disabled) swapping applies to every geometry alike: only the automatic swap
         // needs one declared axis convention per layer.
         let convention = options.follows_declared_axes().then_some(authority_north_east);
