@@ -98,18 +98,6 @@ impl VectorArgs {
         self.to_options(None).ok()?.read_filter(input)
     }
 
-    /// Whether `input` is a WFS service read with `--spat` as its BBOX and no `--where`: the
-    /// local filter should then keep every feature the server matched.
-    ///
-    /// Args:
-    ///     input: The source path or WFS connection string.
-    ///
-    /// Returns:
-    ///     True when only the spatial filter selects the features read from a WFS service.
-    pub fn wfs_bbox_only(&self, input: &str) -> bool {
-        terrio::is_wfs_service(input) && self.where_clause.is_none() && self.spatial_hint(input).is_some()
-    }
-
     /// Bound OAPIF and WFS reads only when no earlier row filter can change the requested limit.
     pub fn source_limit(&self, input: &str) -> Option<usize> {
         let service = input.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("OAPIF:")) || terrio::is_wfs_service(input);

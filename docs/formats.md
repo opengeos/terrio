@@ -1214,7 +1214,7 @@ becomes its `BBOX` unless `--sql`, `--spat-srs` or `--s-srs` is given. The featu
 filtered locally afterwards, including by any `--where`. Some MapServer services label
 northing-first coordinates with a short `EPSG:` code, so they are read northing first, as GDAL
 reads them, and the local filter then keeps none of the features the server matched;
-`convert` warns when that happens. In Rust and Python,
+the reader warns when no returned feature lies inside the box. In Rust and Python,
 `VectorOpenOptions.max_features` and `spatial_filter` set them.
 `info` and `list_layers` take a version from a `VERSION` parameter in the endpoint URL.
 

@@ -869,7 +869,31 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
     if !paging {
         options.keep_range(&mut layer);
     }
+    if let Some(bbox) = options.spatial_filter {
+        warn_if_bbox_matches_lie_outside(&feature.name, &layer, bbox);
+    }
     Ok(layer)
+}
+
+/// Warns when the server returned features for a BBOX but none of their envelopes meets the box
+/// in the coordinates as read, so a local spatial filter on the same box keeps none of them.
+///
+/// Args:
+///     name: The feature type, named in the warning.
+///     layer: The features read for the BBOX request.
+///     bbox: The requested box `(xmin, ymin, xmax, ymax)` in the layer's coordinates.
+fn warn_if_bbox_matches_lie_outside(name: &str, layer: &Layer, (xmin, ymin, xmax, ymax): (f64, f64, f64, f64)) {
+    let meets = |f: &wbvector::Feature| {
+        f.geometry.as_ref().and_then(|g| g.bbox()).is_some_and(|b| b.min_x <= xmax && b.max_x >= xmin && b.min_y <= ymax && b.max_y >= ymin)
+    };
+    if !layer.features.is_empty() && !layer.features.iter().any(meets) {
+        crate::warnings::warn(format!(
+            "WFS: none of the {} features {name} returned for the BBOX lies inside it, so a spatial filter on the same box keeps none; \
+             one possible cause is coordinates in a different axis order than their CRS label (some MapServer services label \
+             northing-first coordinates with a short EPSG: code)",
+            layer.features.len()
+        ));
+    }
 }
 
 pub(crate) fn open(source: &str, options: &VectorOpenOptions) -> Result<VectorDataset> {

@@ -1268,3 +1268,21 @@ fn oversized_unpaged_responses_suggest_paging() {
     let error = result.unwrap_err().to_string();
     assert!(error.contains("larger than the 6000 bytes allowed") && error.contains("set WFS_PAGING=YES"), "{error}");
 }
+
+/// Features returned for a BBOX that all lie outside it in the coordinates as read warn, so
+/// every caller of the reader learns why a spatial filter on the same box keeps none.
+#[test]
+fn bbox_matches_outside_the_box_as_read_warn() {
+    for (bbox, warns) in [((1000.0, 1000.0, 1001.0, 1001.0), true), ((-180.0, -90.0, 180.0, 90.0), false)] {
+        let (source, requests) = serve("2.0.0", "normal");
+        let options = VectorOpenOptions { layers: vec!["roads".into()], spatial_filter: Some(bbox), ..Default::default() };
+        terrio::warnings::take();
+        let read = terrio::open_vector(&source, &options).unwrap().layers[0].features.len();
+        let warnings = terrio::warnings::take();
+        assert!(requests.lock().unwrap().iter().any(|q| q.contains("BBOX=")), "{bbox:?}");
+        let warned = warnings.iter().any(|w| w.contains("returned for the BBOX lies inside it"));
+        // The mock ignores BBOX, returning its five features either way.
+        assert_eq!(read, 5);
+        assert_eq!(warned, warns, "{bbox:?} {warnings:?}");
+    }
+}
