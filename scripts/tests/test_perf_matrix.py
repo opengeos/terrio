@@ -3976,6 +3976,135 @@ def test_spawned_keeps_the_function_s_own_timeout_error():
     assert not isinstance(exc.value, perf_matrix.SpawnTimeout)
 
 
+def test_javascript_readers_read_the_parts_the_python_readers_read():
+    """Give a Node.js reader the windows, overview, band, boxes, columns and filter of the case."""
+    items = perf_matrix.js_items
+    meta = {"size": 4096, "xsize": 4096, "ysize": 4096}
+    assert items("geotiff", "threads4", meta) == [{"window": list(w)} for w in windows(4096, 16)]
+    assert items("geotiff", "overview", meta) == [{"overview": [512, 512]}]
+    assert items("zarr", "full", {"size": 2048}) == [{}]
+    assert items("zarr", "band", {"size": 2048}) == [{"band": 6}]
+    gp = perf_matrix.GeoParquet
+    assert items("geoparquet", "bbox16", {}) == [{"bbox": list(b)} for b in gp.bboxes(16)]
+    assert items("geoparquet", "columns", {}) == [{"columns": gp.COLUMNS}]
+    assert items("geoparquet", "where", {}) == [{"where": [gp.WHERE_COLUMN, gp.WHERE_BELOW]}]
+
+
+def test_a_javascript_reader_gets_its_own_ratio_and_values_check_and_its_failure_spares_terrio():
+    """Rank a Node.js reader against GDAL apart from terrio, whose ratio its failure leaves alone."""
+    row = summarize(_row(terrio=[_sample(2)], gdal=[_sample(1)], terrio_js=[_sample(3)], geotiff_js=[],
+                         geotiff_js_error="RuntimeError: geotiff_js: no WebP decoder"))
+    assert (row["time_ratio"], row["values"]) == (2, "checksum_match")
+    assert (row["terrio_js_ratio"], row["terrio_js_values"]) == (3, "checksum_match")
+    assert "geotiff_js_ratio" not in row
+    assert summarize(_row(terrio=[_sample(2)], gdal=[_sample(1)], terrio_js=[_sample(3, n=5)]))["terrio_js_values"].startswith("DIFFER")
+    text = report([row])
+    assert "## JavaScript in Node.js" in text
+    assert "terrio_js  x3.00 (1) / x1.50 (1)  local x3.00 (1) / x1.50 (1)" in text
+    assert "geotiff_js failed: 1\n  RuntimeError: geotiff_js: no WebP decoder (1): u8_none/window/local" in text
+
+
+def test_a_javascript_reader_is_ranked_against_gdal_when_terrio_failed():
+    """Keep a Node.js reader's GDAL ratio in the report when terrio's Python samples failed or are partial."""
+    failed = summarize(_row(terrio=[], gdal=[_sample(1)], terrio_js=[_sample(3)], terrio_error="RuntimeError: boom"))
+    partial = summarize(_row(fixture="u8_deflate", terrio=[_sample(100)], gdal=[_sample(1), _sample(1)],
+                             terrio_js=[_sample(3), _sample(3)], terrio_error="timeout: over 120 s"))
+    assert "time_ratio" not in failed and "time_ratio" not in partial
+    assert failed["terrio_js_ratio"] == partial["terrio_js_ratio"] == 3
+    text = report([failed, partial])
+    # Both cases count for the GDAL ratio; neither for terrio's Python time, the partial one's
+    # 100 s median included.
+    assert "terrio_js  x3.00 (2) / - (0)  local x3.00 (2) / - (0)" in text
+    complete = summarize(_row(fixture="u8_lzw", terrio=[_sample(2)], gdal=[_sample(1)], terrio_js=[_sample(3)]))
+    assert "terrio_js  x3.00 (3) / x1.50 (1)" in report([failed, partial, complete])
+
+
+def test_a_differing_base_build_keeps_the_javascript_readers_python_ratio():
+    """Compare a Node.js reader with terrio's Python time when only the base build's values differ."""
+    row = summarize(_row(fixture="u8_lzw", terrio=[_sample(2)], gdal=[_sample(1)], base=[_sample(2, n=5)], terrio_js=[_sample(3)]))
+    assert row["values"].startswith("DIFFER: base ")
+    assert "terrio_js  x3.00 (1) / x1.50 (1)" in report([row])
+
+
+def _node_tool(tool, *paths):
+    """Skip a test without Node.js or the JavaScript builds and libraries it reads with.
+
+    Args:
+        tool: The Node.js reader.
+        *paths: Files under js/ that it needs.
+    """
+    import shutil
+
+    js = Path(perf_matrix.__file__).resolve().parents[1] / "js"
+    missing = [p for p in paths if not (js / p).exists()]
+    if not shutil.which("node") or missing:
+        pytest.skip(f"{tool} needs node" + "".join(f" and js/{p}" for p in missing))
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the Node.js readers count bytes and memory from /proc")
+@pytest.mark.parametrize("tool, needs", [("terrio_js", "pkg-node/cog/terrio.js"), ("geotiff_js", "node_modules/geotiff")])
+def test_a_javascript_reader_reads_the_values_gdal_reads(tmp_path, monkeypatch, tool, needs):
+    """Hash a Node.js reader's windows and overview exactly as GDAL's.
+
+    Args:
+        tmp_path: The fixture directory.
+        monkeypatch: The JavaScript builds' directory.
+        tool: The Node.js reader.
+        needs: What it reads with.
+    """
+    _node_tool(tool, needs)
+    gdal = pytest.importorskip("osgeo.gdal")
+    import numpy as np
+
+    gdal.UseExceptions()
+    # 2048 x 2048 in 256-pixel tiles: overviews down to 256 x 256, the 8x decimation's
+    mem = gdal.GetDriverByName("MEM").Create("", 2048, 2048, 2, gdal.GDT_UInt16)
+    for b in (1, 2):
+        mem.GetRasterBand(b).WriteArray(np.arange(2048 * 2048, dtype="uint16").reshape(2048, 2048) * b)
+    opts = ["COMPRESS=DEFLATE", "PREDICTOR=2", "BLOCKSIZE=256", "OVERVIEW_RESAMPLING=AVERAGE"]
+    gdal.Translate(str(tmp_path / "dem.tif"), mem, format="COG", creationOptions=opts)
+    gdal.Translate(str(tmp_path / "_warmup.tif"), mem, format="COG", creationOptions=opts)
+    monkeypatch.setenv("TERRIO_JS_PKG", str(Path(perf_matrix.__file__).resolve().parents[1] / "js" / "pkg-node"))
+    for access in ("windows16", "overview", "threads2"):
+        meta = perf_matrix.GeoTiff.meta(tmp_path / "dem.tif", "threads4" if access == "threads2" else access)
+        spec = {"format": "geotiff", "src": str(tmp_path / "dem.tif"), "access": access, "meta": meta}
+        ref, js = perf_matrix.worker({**spec, "tool": "gdal"}), perf_matrix.js_worker({**spec, "tool": tool})
+        assert (js["digest"], js["n"]) == (ref["digest"], ref["n"]) and js["read_bytes"] > 0 and js["rss_mb"] > 0
+
+
+def test_the_worker_runs_a_javascript_reader_in_node(monkeypatch):
+    """Hand a Node.js reader's sample to `js_worker`, not to the format's Python readers.
+
+    Args:
+        monkeypatch: The Node.js sample.
+    """
+    monkeypatch.setattr(perf_matrix, "js_worker", lambda spec: {"node": spec["tool"]})
+    for tool in ("terrio_js", "geotiff_js", "zarrita", "hyparquet"):
+        assert perf_matrix.worker({"format": "geotiff", "tool": tool, "src": "/x.tif", "access": "window", "meta": {}}) == {"node": tool}
+
+
+def test_a_javascript_sample_writes_its_values_in_the_runner_s_directory(tmp_path, monkeypatch):
+    """Write Node.js's values in the directory the runner owns and removes, and leave it there.
+
+    Args:
+        tmp_path: The runner's values directory.
+        monkeypatch: A stand-in for Node.js.
+    """
+    import numpy as np
+
+    def node(cmd, **kwargs):
+        job = json.loads(cmd[-1])
+        np.arange(4, dtype="uint8").tofile(job["out"])
+        line = {"init_s": 0, "open_s": 0, "read_s": 0, "open_bytes": 0, "read_bytes": 4, "t0": 0, "rss_mb": 1,
+                "items": [{"dtype": "uint8", "shape": [1, 2, 2]}]}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(line) + "\n", "")
+
+    monkeypatch.setattr(perf_matrix.subprocess, "run", node)
+    spec = {"format": "geotiff", "tool": "terrio_js", "src": "/data/x.tif", "access": "full", "meta": {}, "values_dir": str(tmp_path)}
+    r = perf_matrix.js_worker(spec)
+    assert (r["n"], r["sum"]) == (4, 6) and (tmp_path / "values").exists()
+
+
 def test_a_rust_api_sample_gets_its_own_ratio_and_values_check():
     """The `rust` tool's samples are checked against GDAL's as terrio's, and its time divides terrio's."""
     row = summarize(_row(terrio=[_sample(3)], gdal=[_sample(1)], rust=[_sample(2)]))
