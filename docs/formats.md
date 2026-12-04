@@ -1210,8 +1210,10 @@ terrio convert 'WFS:https://example.org/ows' parcels.gpkg --layer parcels --spat
 
 The CLI's `--limit` becomes the request's `COUNT` (WFS 2) or `MAXFEATURES` (WFS 1) unless
 `--where`, `--sql` or `--spat` has to see the features first. `--spat`, in the layer's CRS,
-becomes its `BBOX` unless `--sql` or `--spat-srs` is given. The features are still filtered
-locally afterwards, including by any `--where`. In Rust and Python,
+becomes its `BBOX` unless `--sql`, `--spat-srs` or `--s-srs` is given. The features are still
+filtered locally afterwards, including by any `--where`. Some MapServer services label
+northing-first coordinates with a short `EPSG:` code, so they are read northing first, as GDAL
+reads them, and the local filter then keeps none of the features the server matched. In Rust and Python,
 `VectorOpenOptions.max_features` and `spatial_filter` set them.
 `info` and `list_layers` take a version from a `VERSION` parameter in the endpoint URL.
 
