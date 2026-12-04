@@ -484,9 +484,11 @@ share of the cache) is neither waited for nor shared that way: each reader that 
 does not hold decodes it. The open readers of a remote GRIB file share its bands in the same way
 when their requests carry the same credentials, headers and TLS settings (as the HTTP cache above
 keys a file) and the file has the same length, unless `terrio::http::clear_cache` ran between their
-opens. A reader whose response came from another origin than the file's (a redirect), at open or
-later, or that reads under a STAC asset read policy, keeps its own bands from then on, and a read of
-a shared band runs the consent check a read of the file's cached bytes runs. Of N threads, each with
+opens or during one. A reader whose response came from another origin than the file's (a redirect),
+or whose request carried other credentials, headers or TLS settings than its open's (path-specific
+options, read anew for each band fetched, changed), at open or later, or that reads under a STAC
+asset read policy, keeps its own bands from then on, and shares none it fetched so, and a read of a
+shared band runs the consent check a read of the file's cached bytes runs. Of N threads, each with
 its own dataset of a remote file, one fetches and decodes a band the others then read from the
 cache. A remote file replaced on its server by one of the same length while its readers are open is
 read by the readers opened then from the bands decoded of the original, until the cache is cleared.

@@ -331,39 +331,44 @@ pub(in crate::drivers::grib) mod tests {
     #[cfg(unix)]
     #[test]
     fn readers_that_miss_a_band_at_once_decode_it_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let (cols, rows) = (2048, 1024);
-        let (path, bytes) = grib_file(dir.path(), cols, rows, 3);
-        std::thread::sleep(std::time::Duration::from_millis(2100));
-        let _serial = cache_test_guard(64 << 20);
-        let spans = super::super::message_spans(&bytes).unwrap();
-        let whole = super::super::read_bytes(&bytes).unwrap();
-        let w = Window::new(7, 100, 1000, 180);
-        let at = |r: usize, c: usize| whole.raster.data.get_f64((rows + r) * cols + c);
-        let expected: Vec<f64> = (w.y..w.y + w.height).flat_map(|r| (w.x..w.x + w.width).map(move |c| at(r, c))).collect();
-        let readers: Vec<_> = (0..4).map(|_| crate::LazyRaster::open(&path).unwrap()).collect();
-        let start = &std::sync::Barrier::new(readers.len());
-        let read: u64 = std::thread::scope(|s| {
-            let jobs: Vec<_> = readers
-                .into_iter()
-                .map(|mut r| {
-                    s.spawn(move || {
-                        start.wait();
-                        let before = bytes_read();
-                        let values = window(&mut r, 2, w);
-                        (bytes_read() - before, values)
+        // In a process of its own: another test's fork would end a wait early, and its
+        // reader would then read the band itself.
+        crate::par::alone(60, || {
+            let dir = tempfile::tempdir().unwrap();
+            let (cols, rows) = (2048, 1024);
+            let (path, bytes) = grib_file(dir.path(), cols, rows, 3);
+            std::thread::sleep(std::time::Duration::from_millis(2100));
+            let _serial = cache_test_guard(64 << 20);
+            let spans = super::super::message_spans(&bytes).unwrap();
+            let whole = super::super::read_bytes(&bytes).unwrap();
+            let w = Window::new(7, 100, 1000, 180);
+            let at = |r: usize, c: usize| whole.raster.data.get_f64((rows + r) * cols + c);
+            let expected: Vec<f64> = (w.y..w.y + w.height).flat_map(|r| (w.x..w.x + w.width).map(move |c| at(r, c))).collect();
+            let readers: Vec<_> = (0..4).map(|_| crate::LazyRaster::open(&path).unwrap()).collect();
+            let start = &std::sync::Barrier::new(readers.len());
+            let read: u64 = std::thread::scope(|s| {
+                let jobs: Vec<_> = readers
+                    .into_iter()
+                    .map(|mut r| {
+                        s.spawn(move || {
+                            start.wait();
+                            let before = bytes_read();
+                            let values = window(&mut r, 2, w);
+                            (bytes_read() - before, values)
+                        })
                     })
-                })
-                .collect();
-            jobs.into_iter()
-                .map(|job| {
-                    let (read, values) = job.join().unwrap();
-                    assert_eq!(values, expected);
-                    read
-                })
-                .sum()
+                    .collect();
+                jobs.into_iter()
+                    .map(|job| {
+                        let (read, values) = job.join().unwrap();
+                        assert_eq!(values, expected);
+                        read
+                    })
+                    .sum()
+            });
+            assert_eq!(read, spans[1].1 as u64, "band 2's message read once");
+            true
         });
-        assert_eq!(read, spans[1].1 as u64, "band 2's message read once");
     }
 
     /// Catches a reader that waited for a band another reader claimed going without it when that
@@ -372,33 +377,39 @@ pub(in crate::drivers::grib) mod tests {
     #[cfg(unix)]
     #[test]
     fn a_reader_decodes_a_band_itself_when_the_reader_it_waited_for_cached_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let (cols, rows) = (1024, 300);
-        let (path, bytes) = grib_file(dir.path(), cols, rows, 3);
-        std::thread::sleep(std::time::Duration::from_millis(2100));
-        let _serial = cache_test_guard(64 << 20);
-        let spans = super::super::message_spans(&bytes).unwrap();
-        let whole = super::super::read_bytes(&bytes).unwrap();
-        let w = Window::new(7, 100, 1000, 180);
-        let at = |r: usize, c: usize| whole.raster.data.get_f64((rows + r) * cols + c);
-        let expected: Vec<f64> = (w.y..w.y + w.height).flat_map(|r| (w.x..w.x + w.width).map(move |c| at(r, c))).collect();
-        let mut reader = crate::LazyRaster::open(&path).unwrap();
-        let metadata = std::fs::metadata(&path).unwrap();
-        let shared = crate::block_cache::Handle::of_file(&metadata, super::super::normalize_units() as u64, std::time::SystemTime::now());
-        let claim = crate::block_cache::claim(shared.id(), 2, super::super::BAND_CHUNK).expect("nobody decodes band 2");
-        let (read, values) = std::thread::scope(|s| {
-            let job = s.spawn(move || {
-                let before = bytes_read();
-                let values = window(&mut reader, 2, w);
-                (bytes_read() - before, values)
+        // In a process of its own: another test's fork would end a wait early, and its
+        // reader would then read the band itself.
+        crate::par::alone(60, || {
+            let dir = tempfile::tempdir().unwrap();
+            let (cols, rows) = (1024, 300);
+            let (path, bytes) = grib_file(dir.path(), cols, rows, 3);
+            std::thread::sleep(std::time::Duration::from_millis(2100));
+            let _serial = cache_test_guard(64 << 20);
+            let spans = super::super::message_spans(&bytes).unwrap();
+            let whole = super::super::read_bytes(&bytes).unwrap();
+            let w = Window::new(7, 100, 1000, 180);
+            let at = |r: usize, c: usize| whole.raster.data.get_f64((rows + r) * cols + c);
+            let expected: Vec<f64> = (w.y..w.y + w.height).flat_map(|r| (w.x..w.x + w.width).map(move |c| at(r, c))).collect();
+            let mut reader = crate::LazyRaster::open(&path).unwrap();
+            let metadata = std::fs::metadata(&path).unwrap();
+            let shared =
+                crate::block_cache::Handle::of_file(&metadata, super::super::normalize_units() as u64, std::time::SystemTime::now());
+            let claim = crate::block_cache::claim(shared.id(), 2, super::super::BAND_CHUNK).expect("nobody decodes band 2");
+            let (read, values) = std::thread::scope(|s| {
+                let job = s.spawn(move || {
+                    let before = bytes_read();
+                    let values = window(&mut reader, 2, w);
+                    (bytes_read() - before, values)
+                });
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                assert!(!job.is_finished(), "the reader waits while band 2 is claimed");
+                drop(claim);
+                job.join().unwrap()
             });
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            assert!(!job.is_finished(), "the reader waits while band 2 is claimed");
-            drop(claim);
-            job.join().unwrap()
+            assert_eq!(values, expected);
+            assert_eq!(read, spans[1].1 as u64, "band 2's message read once, by the reader");
+            true
         });
-        assert_eq!(values, expected);
-        assert_eq!(read, spans[1].1 as u64, "band 2's message read once, by the reader");
     }
 
     /// The GRIB2 messages `bytes` (of one field each) made one message of their fields: sections 4

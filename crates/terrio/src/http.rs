@@ -1529,6 +1529,10 @@ pub(crate) struct ObjectFetcher {
     config: crate::config::ThreadOptions,
     /// Whether a response it fetched came from another origin than the URL asked (a redirect).
     crossed_origin: AtomicBool,
+    /// The process-wide cache's key of the file whose requests must carry the same settings
+    /// ([`ObjectFetcher::expect_key`]), and whether a fetch's did not.
+    expected_key: std::sync::OnceLock<String>,
+    other_key: AtomicBool,
 }
 
 impl ObjectFetcher {
@@ -1542,15 +1546,27 @@ impl ObjectFetcher {
             options,
             region: Mutex::new(None),
             crossed_origin: AtomicBool::new(false),
+            expected_key: std::sync::OnceLock::new(),
+            other_key: AtomicBool::new(false),
             auth,
             config: crate::config::ThreadOptions::capture(),
         }
     }
 
-    /// Whether a response this fetcher fetched came from another origin than the URL asked.
+    /// Whether every response this fetcher fetched came from the URL's origin, and with the
+    /// credentials, headers and TLS settings of the key given to [`ObjectFetcher::expect_key`]
+    /// (path-specific options are read anew for each fetch, and may have changed): what it
+    /// fetched may then be shared with the other readers of that key.
     #[cfg(feature = "grib")]
-    pub(crate) fn crossed_origin(&self) -> bool {
-        self.crossed_origin.load(Ordering::Relaxed)
+    pub(crate) fn fetched_as_expected(&self) -> bool {
+        !self.crossed_origin.load(Ordering::Relaxed) && !self.other_key.load(Ordering::Relaxed)
+    }
+
+    /// Sets the process-wide cache's key that each fetch's settings are compared with (see
+    /// [`ObjectFetcher::fetched_as_expected`]); a key set already is kept.
+    #[cfg(feature = "grib")]
+    pub(crate) fn expect_key(&self, key: String) {
+        let _ = self.expected_key.set(key);
     }
 
     /// Fetches an object, or part of it. `None` when the object does not exist (status 404, or
@@ -1587,6 +1603,9 @@ impl ObjectFetcher {
             }
             ByteRange::Suffix(n) => Some(format!("bytes=-{n}")),
         };
+        if self.expected_key.get().is_some_and(|key| *key != client.cache_key()) {
+            self.other_key.store(true, Ordering::Relaxed);
+        }
         let fetched = client.fetch_range(header);
         if client.crossed_origin.load(Ordering::Relaxed) {
             self.crossed_origin.store(true, Ordering::Relaxed);
@@ -2592,6 +2611,8 @@ struct Shared {
     client: Client,
     /// The file's key in the process-wide cache.
     key: String,
+    /// How many times [`clear_cache`] had run when the reader was opened.
+    generation: u64,
     len: u64,
     block_size: u64,
     max_blocks: usize,
@@ -2638,6 +2659,8 @@ impl RangeReader {
 
     /// A document read whose cap applies to the initial response and subsequent range bodies.
     fn open_following_capped(remote: &Remote, options: HttpOptions, redirects: Redirects, cap: Option<u64>) -> Result<Self> {
+        // Before any byte is read (see `RangeReader::sharing_key`).
+        let generation = CACHE_GENERATION.load(Ordering::Relaxed);
         let block_size = options.block_size.max(1);
         let max_blocks = (options.cache_size / block_size).max(16) as usize;
         let shared_budget = options.cache_size;
@@ -2666,6 +2689,7 @@ impl RangeReader {
             prefetch_fits: false,
             response_origin: None,
             mixed_origins: false,
+            generation,
         };
         if let Some(missing) = shared.load_cached(first_len) {
             // The blocks of the first bytes that the process-wide cache no longer holds, each run
@@ -2713,11 +2737,20 @@ impl RangeReader {
     /// bands, see [`crate::block_cache::Handle::of_remote`]): its key in the process-wide cache
     /// (its URL, and a digest of the credentials, headers, redirects and TLS settings of its
     /// requests) and the number of [`clear_cache`] calls before it was opened. `None` for a reader
-    /// that may not share them ([`RangeReader::may_share`]).
+    /// that may not share them ([`RangeReader::may_share`]), and for one whose open (or the reads
+    /// after it so far) overlapped a [`clear_cache`]: its bytes may be older than the clear.
     #[cfg(feature = "grib")]
     pub(crate) fn sharing_key(&self) -> Option<String> {
         let s = self.lock().ok()?;
-        Self::shares(&s).then(|| format!("{}\n{}", s.key, CACHE_GENERATION.load(Ordering::Relaxed)))
+        let cleared = CACHE_GENERATION.load(Ordering::Relaxed) != s.generation;
+        (Self::shares(&s) && !cleared).then(|| format!("{}\n{}", s.key, s.generation))
+    }
+
+    /// The file's key in the process-wide cache: its URL, and a digest of the credentials,
+    /// headers, redirects and TLS settings of its requests.
+    #[cfg(feature = "grib")]
+    pub(crate) fn cache_key(&self) -> Option<String> {
+        self.lock().ok().map(|s| s.key.clone())
     }
 
     /// Whether this reader may share what it decodes with the other readers of its file: not once
@@ -6349,6 +6382,22 @@ pub(crate) mod tests {
         assert_eq!(header_values(&seen, "range"), vec!["bytes=0-16383".to_string(), "bytes=16384-65535".to_string()]);
         assert_eq!(read_range(&mut r, 0, 65_536), data[..65_536]);
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    /// Catches a reader keyed for sharing by the generation of the process-wide cache after its
+    /// open rather than at it: a reader whose open overlapped a `clear_cache` (here, the
+    /// generation moved after the open) has no sharing key, since its bytes may predate it.
+    #[cfg(feature = "grib")]
+    #[test]
+    fn a_reader_open_across_a_cache_clear_has_no_sharing_key() {
+        let _serial = cache_test_guard();
+        let (url, _) = serve(test_data(), Mode::Ranges);
+        let r = RangeReader::open(&Remote::Url(url.clone())).unwrap();
+        assert!(r.sharing_key().is_some_and(|k| k.ends_with(&format!("\n{}", CACHE_GENERATION.load(Ordering::Relaxed)))));
+        CACHE_GENERATION.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(r.sharing_key(), None, "the generation moved since the open");
+        let again = RangeReader::open(&Remote::Url(url)).unwrap();
+        assert!(again.sharing_key().is_some(), "a reader opened since");
     }
 
     #[test]

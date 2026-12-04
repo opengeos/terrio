@@ -70,15 +70,18 @@
 //! read it as it is when they read. The bands of a remote GRIB file are shared likewise by its open
 //! readers whose requests carry the same credentials, headers and TLS settings (as the process-wide
 //! cache of remote files keys a file, [`crate::http`]), of the same length, opened since the same
-//! [`crate::http::clear_cache`]. A reader a response of which came from another origin than the
-//! file's, at open or later, or that reads under a STAC asset read policy, keeps its own bands from
-//! then on, and a read of shared bands runs the consent check that a read of the file's cached
-//! bytes runs. A reader that misses a band another reader sharing it is decoding to keep whole
-//! waits for it (30 seconds at most), then reads it from the cache, rather than decode it too; one
-//! on a thread of a rayon pool (which could hold, further up its stack, the very decode it would
-//! wait for) decodes it itself, as does a reader that finds it evicted. A band that a read keeps
-//! only in part (larger than its share of the cache) is neither claimed nor waited for: each reader
-//! that needs rows the cache does not hold decodes it.
+//! [`crate::http::clear_cache`] (a reader whose open overlapped one keeps its own bands). A reader
+//! a response of which came from another origin than the file's, or a request of which carried
+//! other credentials, headers or TLS settings than its open's (path-specific options are read anew
+//! for each band fetched), at open or later, or that reads under a STAC asset read policy, keeps
+//! its own bands from then on, and shares none of those it fetched so, and a read of shared bands
+//! runs the consent check that a read of the file's cached bytes runs. A reader that misses a band
+//! another reader sharing it is decoding to keep whole waits for it (30 seconds at most), then
+//! reads it from the cache, rather than decode it too; one on a thread of a rayon pool (which could
+//! hold, further up its stack, the very decode it would wait for) decodes it itself, as does a
+//! reader that finds it evicted. A band that a read keeps only in part (larger than its share of
+//! the cache) is neither claimed nor waited for: each reader that needs rows the cache does not
+//! hold decodes it.
 //!
 //! ```no_run
 //! use terrio::{Window, WindowOptions};

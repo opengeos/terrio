@@ -90,9 +90,10 @@ impl Messages {
 
     /// Whether the reader may share its bands with the other readers of the file (see
     /// [`RangeReader::may_share`]): not once a response it fetched, at open or since, came from
-    /// another origin than the file's.
+    /// another origin than the file's, or a request carried other credentials, headers or TLS
+    /// settings than the reader's open ([`ObjectFetcher::fetched_as_expected`]).
     pub(crate) fn may_share(&self) -> bool {
-        !self.fetch.fetcher.crossed_origin() && self.fetch.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).may_share()
+        self.fetch.fetcher.fetched_as_expected() && self.fetch.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).may_share()
     }
 
     /// The consent check a read of the file's cached bytes runs ([`RangeReader::check_consent`]),
@@ -138,7 +139,13 @@ pub(crate) fn open(remote: &Remote) -> Result<crate::LazyRaster> {
     // The first block, which opening the reader fetched.
     let mut first = vec![0u8; BLOCK.min(file_len)];
     reader.read_exact(&mut first)?;
-    let fetch = Fetch { remote: remote.clone(), fetcher: ObjectFetcher::new(), reader: std::sync::Mutex::new(reader) };
+    // Band requests go through the fetcher, which reads path-specific options anew for each: a
+    // band fetched with other settings than the reader's is not shared.
+    let fetcher = ObjectFetcher::new();
+    if let Some(key) = reader.cache_key() {
+        fetcher.expect_key(key);
+    }
+    let fetch = Fetch { remote: remote.clone(), fetcher, reader: std::sync::Mutex::new(reader) };
     let find = |b: &[u8]| b.windows(8).position(|w| &w[..4] == b"GRIB" && (w[7] == 1 || w[7] == 2));
     // Each message's offset, length and header, held until the dataset's header is built.
     let mut heads: Vec<(usize, usize, Head)> = Vec::new();
@@ -230,7 +237,7 @@ pub(crate) fn open(remote: &Remote) -> Result<crate::LazyRaster> {
     let messages = heads.into_iter().map(|(start, len, head)| Message { start, len, prefix: head.into_first() }).collect();
     let messages = Messages { fetch, file_len, messages, bands };
     // The open readers of the file share the bands they decode, as those of a local file do,
-    // unless the headers just read came from another origin.
+    // unless the headers just read came from another origin or with other settings.
     // The reader's lock is let go before `may_share` takes it again.
     let key = messages.fetch.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sharing_key();
     let key = key.filter(|_| messages.may_share());
@@ -321,5 +328,34 @@ mod tests {
         let _scope = crate::config::with_options(&[("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "YES")], || policy.enter()).unwrap();
         let refused = crate::config::with_options(&[("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO")], || band_2(&mut second, w));
         assert!(refused.is_err(), "a read of {:?} values", refused.map(|v| v.len()));
+    }
+
+    /// Catches a band fetched with other request headers than those the shared bands are keyed by
+    /// given to the readers keyed by them: two readers open with the path-specific header
+    /// `Authorization: A`; the first reads band 2 once the header is `B`, and the second, the
+    /// header `A` again, fetches band 2 itself rather than read the band fetched with `B`.
+    #[test]
+    fn a_band_fetched_with_other_request_headers_is_not_shared() {
+        let _http = crate::http::cache_test_guard();
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
+        let (bytes, w, expected) = file_and_window();
+        let (url, requests) = crate::http::tests::serve(bytes, crate::http::tests::Mode::Ranges);
+        let url = url.replace("/data", "/f.grib2");
+        struct Unset(String);
+        impl Drop for Unset {
+            fn drop(&mut self) {
+                crate::http::clear_path_specific_options(Some(&self.0));
+            }
+        }
+        let _unset = Unset(url.clone());
+        let header = |value: &str| crate::http::set_path_specific_option(&url, "GDAL_HTTP_HEADERS", Some(value));
+        header("Authorization: A");
+        let (mut first, mut second) = (crate::LazyRaster::open(&url).unwrap(), crate::LazyRaster::open(&url).unwrap());
+        header("Authorization: B");
+        assert_eq!(band_2(&mut first, w).unwrap(), expected);
+        header("Authorization: A");
+        let before = requests.load(Ordering::SeqCst);
+        assert_eq!(band_2(&mut second, w).unwrap(), expected);
+        assert_eq!(requests.load(Ordering::SeqCst) - before, 1, "band 2 fetched with the reader's own header");
     }
 }

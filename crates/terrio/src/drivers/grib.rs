@@ -522,7 +522,8 @@ impl Source {
 
     /// Whether what this reader decodes may go in its handle's chunks: not, for a remote file's
     /// reader that shares them with other readers, once a response it fetched came from another
-    /// origin (it leaves them at its next read, [`Source::leave_shared_if_refused`]).
+    /// origin or a request carried other settings than its open's (it leaves them at its next
+    /// read, [`Source::leave_shared_if_refused`]).
     fn may_keep_shared(&self) -> bool {
         #[cfg(remote)]
         if let Store::Remote(messages) = &self.store
@@ -536,8 +537,8 @@ impl Source {
     /// For a remote file's reader that shares its bands with other readers: runs the consent
     /// check that a read of the file's cached bytes runs (a refusal fails the read), and gives the
     /// reader a handle of its own once it may no longer share them (it reads under a STAC asset
-    /// read policy, or a response it fetched came from another origin). A reader of its own handle
-    /// reads as before.
+    /// read policy, or a fetch came from another origin or with other settings). A reader of its
+    /// own handle reads as before.
     fn leave_shared_if_refused(&mut self) -> Result<()> {
         #[cfg(remote)]
         if let Store::Remote(messages) = &self.store
@@ -733,8 +734,8 @@ impl crate::cog::WindowSource for Source {
             // own are decoded, then looked up again, and decoded here if the cache does not hold
             // them then (a read that failed, a chunk evicted).
             let (mut claims, mut theirs) = (Vec::new(), Vec::new());
-            // A reader that will not keep what it decodes (its responses crossed origins) claims
-            // nothing, so no reader waits for a band that never reaches the cache.
+            // A reader that will not keep what it decodes (its fetches crossed origins or changed
+            // settings) claims nothing, so no reader waits for a band that never reaches the cache.
             let shared = self.may_keep_shared();
             missing.retain(|&b| {
                 if !shared || !self.keeps_whole(b, share) {
