@@ -1775,12 +1775,35 @@ pub(crate) fn download(remote: &Remote, path: &std::path::Path) -> Result<()> {
 /// times its range, as GDAL refuses it ("Range downloading not supported by this server!"), and a
 /// smaller file is taken from that request's body.
 pub(crate) fn download_checked(remote: &Remote, path: &std::path::Path, check: &FileHeaderCheck<'_>) -> Result<()> {
+    download_checked_without(remote, path, check, |_| Ok(0..0))
+}
+
+/// [`download_checked`], leaving out the bytes `skip` names once `check` passed, read from the
+/// file through the reader it is given (the first bytes are not fetched again): the copy keeps
+/// the file's length and offsets, those bytes a hole of zeros (sparse where the file system
+/// allows), and the bytes after them come in one request.
+pub(crate) fn download_checked_without(
+    remote: &Remote,
+    path: &std::path::Path,
+    check: &FileHeaderCheck<'_>,
+    skip: impl FnOnce(&mut RangeReader) -> Result<std::ops::Range<u64>>,
+) -> Result<()> {
     let reader = RangeReader::open(remote)?;
+    {
+        let mut s = reader.lock()?;
+        let head = s.head(FIRST_READ)?;
+        check(&head, s.len)?;
+    }
+    let gap = skip(&mut reader.clone())?;
+    if gap.start > gap.end || gap.end > reader.len {
+        return Err(Error::InvalidData(format!("bytes {}..{} to skip are not in a {}-byte file", gap.start, gap.end, reader.len)));
+    }
     let mut s = reader.lock()?;
-    let head = s.head(FIRST_READ)?;
-    check(&head, s.len)?;
     let mut file = std::fs::File::create(path)?;
-    s.copy_to(&mut file)
+    io::Write::write_all(&mut file, &s.head(gap.start)?)?;
+    file.set_len(gap.end)?;
+    file.seek(SeekFrom::Start(gap.end))?;
+    s.copy_from(gap.end, &mut file)
 }
 
 /// The first `n` bytes of a remote file (fewer when it is shorter), read as a [`RangeReader`]
@@ -3394,18 +3417,25 @@ impl Shared {
         Ok(out)
     }
 
-    /// Writes the whole file to `out`: the bytes held from its start, then the rest in one
-    /// request (see [`Client::stream_range`]).
+    /// Writes the whole file to `out`: see [`Shared::copy_from`].
     fn copy_to(&mut self, out: &mut dyn io::Write) -> Result<()> {
+        self.copy_from(0, out)
+    }
+
+    /// Writes the file from byte `from` to its end to `out`: the bytes held from there, then the
+    /// rest in one request (see [`Client::stream_range`]).
+    fn copy_from(&mut self, from: u64, out: &mut dyn io::Write) -> Result<()> {
         self.client.check_cached_consent()?;
         if let Some(whole) = &self.whole {
-            out.write_all(whole)?;
+            out.write_all(whole.get(from as usize..).unwrap_or_default())?;
             return Ok(());
         }
-        // The bytes held from the start: the first bytes, or the first blocks.
-        let mut at = 0u64;
-        if let Some(p) = &self.prefix {
-            out.write_all(p)?;
+        // The bytes held from `from`: of the first bytes, or of the first blocks.
+        let mut at = from;
+        if let Some(p) = &self.prefix
+            && at < p.len() as u64
+        {
+            out.write_all(&p[at as usize..])?;
             at = p.len() as u64;
         }
         while at < self.len {
@@ -6593,6 +6623,30 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), png);
         assert_eq!(header_values(&seen, "range"), vec!["bytes=0-16383".to_string(), format!("bytes=16384-{}", png.len() - 1)]);
+    }
+
+    /// A download that leaves out a range keeps the file's length and offsets, the range zeros:
+    /// the bytes after it in one request from there, or from the first response when it held the
+    /// whole file (a server that ignores ranges, for a small file); a range outside the file is
+    /// refused.
+    #[test]
+    fn a_download_leaves_out_the_bytes_skipped() {
+        let data = test_data();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copy");
+        for (mode, len, gap, requests) in
+            [(Mode::Ranges, data.len(), 1_000..200_000, 2), (Mode::Ranges, data.len(), 0..0, 2), (Mode::NoRanges, 100_000, 1_000..5_000, 1)]
+        {
+            let (url, count) = serve(data[..len].to_vec(), mode);
+            download_checked_without(&Remote::Url(url), &path, &|_, _| Ok(()), |_| Ok(gap.clone())).unwrap();
+            let mut want = data[..len].to_vec();
+            want[gap.start as usize..gap.end as usize].fill(0);
+            assert_eq!(std::fs::read(&path).unwrap(), want, "{gap:?}");
+            assert_eq!(count.load(Ordering::SeqCst), requests, "{gap:?}");
+        }
+        let (url, _) = serve(data.clone(), Mode::Ranges);
+        let past = data.len() as u64 + 1;
+        assert!(download_checked_without(&Remote::Url(url), &path, &|_, _| Ok(()), |_| Ok(5..past)).is_err());
     }
 
     /// Documents a raster open refuses, of about `len` bytes each: GeoJSON, random bytes, CSV
