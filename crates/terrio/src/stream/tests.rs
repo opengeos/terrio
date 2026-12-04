@@ -1126,8 +1126,10 @@ fn remote_flatgeobuf_converts_as_a_stream_without_its_index() {
     let data_start = fgb::header_len(&bytes).unwrap() as u64 + header.index_size;
     assert!(header.index_size > 0 && data_start > 16_384, "an index past the first request: {data_start}");
     let (base, seen) = crate::http::test_server(bytes.clone());
-    for (k, ext) in ["gpkg", "csv", "geojsonl", "fgb"].into_iter().enumerate() {
-        let url = format!("{base}/{k}/cut.fgb");
+    // GeoPackage output needs `sqlite`; a query string after the file name keeps the route.
+    let outputs = ["gpkg", "csv", "geojsonl", "fgb"].into_iter().filter(|&e| e != "gpkg" || cfg!(feature = "sqlite"));
+    for (k, ext) in outputs.enumerate() {
+        let url = if k % 2 == 1 { format!("{base}/{k}/cut.fgb?token=a%2Fb") } else { format!("{base}/{k}/cut.fgb") };
         let (want, got) = (dir.path().join(format!("local.{ext}")), dir.path().join(format!("url.{ext}")));
         assert!(can_convert_stream(&url, got.to_str().unwrap(), &Default::default()), "{ext}");
         convert(&local, want.to_str().unwrap(), &Default::default()).unwrap();
