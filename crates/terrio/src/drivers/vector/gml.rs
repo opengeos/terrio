@@ -161,9 +161,14 @@ fn read_local_schema(path: &str) -> std::io::Result<Vec<u8>> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
     let mut file = open.open(path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
+    if metadata.len() > SCHEMA_CAP {
+        return Err(std::io::Error::other(format!("larger than {SCHEMA_CAP} bytes")));
+    }
+    // The cap holds even if the file grows after its size was read.
     let mut bytes = Vec::new();
     file.by_ref().take(SCHEMA_CAP + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > SCHEMA_CAP {
