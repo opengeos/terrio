@@ -516,8 +516,16 @@ impl Source {
             return None;
         }
         let file_len = self.store.file_len();
-        crate::block_cache::get(self.handle.id(), b, BAND_CHUNK)
-            .filter(|c| grid_of(c).is_some_and(|g| g.holds(rows.clone())) && point_count(c.dims.0, c.dims.1, file_len).is_ok())
+        crate::block_cache::get(self.handle.id(), b, BAND_CHUNK).filter(|c| self.covers_in(c, rows.clone(), file_len))
+    }
+
+    /// Whether a cached chunk holds the rows `rows` of its band, as [`Self::cached`] requires.
+    fn covers(&self, c: &crate::block_cache::CachedChunk, rows: std::ops::Range<usize>) -> bool {
+        self.covers_in(c, rows, self.store.file_len())
+    }
+
+    fn covers_in(&self, c: &crate::block_cache::CachedChunk, rows: std::ops::Range<usize>, file_len: usize) -> bool {
+        grid_of(c).is_some_and(|g| g.holds(rows)) && point_count(c.dims.0, c.dims.1, file_len).is_ok()
     }
 
     /// Whether what this reader decodes may go in its handle's chunks: not, for a remote file's
@@ -741,7 +749,7 @@ impl crate::cog::WindowSource for Source {
                 if !shared || !self.keeps_whole(b, share) {
                     return true;
                 }
-                match crate::block_cache::claim(self.handle.id(), b, BAND_CHUNK) {
+                match crate::block_cache::claim(self.handle.id(), b, BAND_CHUNK, |c| self.covers(c, rows.clone())) {
                     Some(claim) => {
                         claims.push(claim);
                         true

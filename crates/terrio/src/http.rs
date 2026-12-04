@@ -2737,8 +2737,10 @@ impl RangeReader {
     /// bands, see [`crate::block_cache::Handle::of_remote`]): its key in the process-wide cache
     /// (its URL, and a digest of the credentials, headers, redirects and TLS settings of its
     /// requests) and the number of [`clear_cache`] calls before it was opened. `None` for a reader
-    /// that may not share them ([`RangeReader::may_share`]), and for one whose open (or the reads
-    /// after it so far) overlapped a [`clear_cache`]: its bytes may be older than the clear.
+    /// that may not share them ([`RangeReader::may_share`]), and for one that a [`clear_cache`]
+    /// overlapped between its open and this call: its bytes may be older than the clear. The key
+    /// is taken once, when the reader is opened: readers opened before a clear keep sharing with
+    /// one another after it, and share nothing with readers opened after it.
     #[cfg(feature = "grib")]
     pub(crate) fn sharing_key(&self) -> Option<String> {
         let s = self.lock().ok()?;
@@ -6389,7 +6391,7 @@ pub(crate) mod tests {
     /// generation moved after the open) has no sharing key, since its bytes may predate it.
     #[cfg(feature = "grib")]
     #[test]
-    fn a_reader_open_across_a_cache_clear_has_no_sharing_key() {
+    fn a_reader_whose_cache_generation_moved_after_open_has_no_sharing_key() {
         let _serial = cache_test_guard();
         let (url, _) = serve(test_data(), Mode::Ranges);
         let r = RangeReader::open(&Remote::Url(url.clone())).unwrap();

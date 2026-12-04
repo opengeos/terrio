@@ -531,14 +531,15 @@ impl Drop for Decoding {
 
 /// Claims chunk `chunk` of image `ifd` of the handle `handle`, which the calling reader missed,
 /// for the reader to decode: `None` when another reader is decoding it (or the calling thread
-/// itself, further up its stack), or when it was cached since it was missed. The reader then
-/// waits for it ([`wait_decoded`]) and looks it up again, decoding it after all if the cache does
-/// not hold what it needs.
+/// itself, further up its stack), or when a chunk that `covers` what the reader needs was cached
+/// since it was missed. A cached chunk that does not cover it (part of a band another read kept)
+/// does not stop the claim. The reader then waits for it ([`wait_decoded`]) and looks it up
+/// again, decoding it after all if the cache does not hold what it needs.
 #[cfg(feature = "grib")]
-pub(crate) fn claim(handle: u64, ifd: usize, chunk: u32) -> Option<Decoding> {
+pub(crate) fn claim(handle: u64, ifd: usize, chunk: u32, covers: impl FnOnce(&CachedChunk) -> bool) -> Option<Decoding> {
     let key = (handle, ifd, chunk);
     let mut cache = cache();
-    if cache.handles.get(&handle).is_some_and(|held| held.chunks.contains_key(&(ifd, chunk))) {
+    if cache.handles.get(&handle).and_then(|held| held.chunks.get(&(ifd, chunk))).is_some_and(|entry| covers(&entry.chunk)) {
         return None;
     }
     match cache.live_claims().entry(key) {
@@ -763,8 +764,8 @@ pub(crate) mod tests {
         use std::time::{Duration, Instant};
         let _serial = cache_test_guard(1 << 20);
         let handle = new_handle();
-        let decoding = claim(handle, 1, 0).expect("nobody decodes it");
-        assert!(claim(handle, 1, 0).is_none(), "claimed already");
+        let decoding = claim(handle, 1, 0, |_| true).expect("nobody decodes it");
+        assert!(claim(handle, 1, 0, |_| true).is_none(), "claimed already");
         let started = Instant::now();
         crate::par::install(|| wait_decoded(handle, &[1], 0));
         assert!(started.elapsed() < Duration::from_secs(5), "a worker of the pool waited");
@@ -773,7 +774,7 @@ pub(crate) mod tests {
         // must wait until the claim drops, and none for long after it.
         let waits: Vec<Duration> = (0..3)
             .map(|_| {
-                let decoding = claim(handle, 1, 0).expect("nobody decodes it");
+                let decoding = claim(handle, 1, 0, |_| true).expect("nobody decodes it");
                 let started = Instant::now();
                 std::thread::scope(|s| {
                     let waiter = s.spawn(|| wait_decoded(handle, &[1], 0));
@@ -786,8 +787,13 @@ pub(crate) mod tests {
             .collect();
         assert!(waits.iter().any(|w| *w >= Duration::from_millis(200)) && waits.iter().all(|w| *w < Duration::from_secs(5)), "{waits:?}");
         insert(handle, 1, 0, DecodingResult::F64(vec![1.0]), (1, 1));
-        assert!(claim(handle, 1, 0).is_none(), "cached since it was missed");
-        assert!(claim(handle, 2, 0).is_some(), "another chunk");
+        assert!(claim(handle, 1, 0, |_| true).is_none(), "cached since it was missed");
+        // Part of a band another read kept does not hold what this reader needs: it claims the
+        // band, so that the other readers missing the rest of it wait rather than decode it too.
+        let partial = claim(handle, 1, 0, |_| false).expect("a cached chunk that does not cover the rows");
+        assert!(claim(handle, 1, 0, |_| false).is_none(), "claimed already");
+        drop(partial);
+        assert!(claim(handle, 2, 0, |_| true).is_some(), "another chunk");
         remove_handle(handle);
     }
 

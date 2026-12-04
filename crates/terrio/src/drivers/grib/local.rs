@@ -394,7 +394,7 @@ pub(in crate::drivers::grib) mod tests {
             let metadata = std::fs::metadata(&path).unwrap();
             let shared =
                 crate::block_cache::Handle::of_file(&metadata, super::super::normalize_units() as u64, std::time::SystemTime::now());
-            let claim = crate::block_cache::claim(shared.id(), 2, super::super::BAND_CHUNK).expect("nobody decodes band 2");
+            let claim = crate::block_cache::claim(shared.id(), 2, super::super::BAND_CHUNK, |_| true).expect("nobody decodes band 2");
             let (read, values) = std::thread::scope(|s| {
                 let job = s.spawn(move || {
                     let before = bytes_read();
