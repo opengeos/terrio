@@ -388,28 +388,40 @@ enum SridScan {
 }
 
 impl SridScan {
-    /// The state after a geometry with this SRID (`Ok(None)` for none, `Err` for a prefix
-    /// without an integer SRID).
-    fn add(self, srid: std::result::Result<Option<u32>, ()>) -> Self {
-        match (self, srid) {
-            (Self::Invalid, _) | (_, Err(())) => Self::Invalid,
-            (Self::Unseen | Self::Plain, Ok(None)) => Self::Plain,
-            (Self::Unseen, Ok(Some(code))) => Self::Same(code),
-            (Self::Same(a), Ok(Some(b))) if a == b => self,
+    /// The state after a geometry with this SRID prefix.
+    fn add(self, prefix: SridPrefix) -> Self {
+        match (self, prefix) {
+            (Self::Invalid, _) | (_, SridPrefix::Invalid) => Self::Invalid,
+            (Self::Unseen | Self::Plain, SridPrefix::Absent) => Self::Plain,
+            (Self::Unseen, SridPrefix::Srid(code)) => Self::Same(code),
+            (Self::Same(a), SridPrefix::Srid(b)) if a == b => self,
             _ => Self::Mixed,
         }
     }
 }
 
-/// The SRID of an EWKT `SRID=n;` prefix: `Ok(None)` without one and for SRID 0 (unknown),
-/// `Err` when the prefix does not hold a nonnegative integer that fits a `u32`.
-fn ewkt_prefix_srid(text: &str) -> std::result::Result<Option<u32>, ()> {
+/// The EWKT `SRID=n;` prefix of a geometry's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SridPrefix {
+    /// No prefix, or `SRID=0;` (PostGIS's unknown SRID).
+    Absent,
+    /// A nonzero SRID.
+    Srid(u32),
+    /// A prefix without a nonnegative integer SRID that fits a `u32`.
+    Invalid,
+}
+
+/// The EWKT `SRID=n;` prefix of `text`.
+fn ewkt_prefix_srid(text: &str) -> SridPrefix {
     let text = text.trim_start();
     let Some(rest) = text.get(..5).filter(|p| p.eq_ignore_ascii_case("SRID=")).and_then(|_| text.get(5..)) else {
-        return Ok(None);
+        return SridPrefix::Absent;
     };
-    let (code, _) = rest.split_once(';').ok_or(())?;
-    code.trim().parse::<u32>().map(|code| (code > 0).then_some(code)).map_err(|_| ())
+    match rest.split_once(';').map(|(code, _)| code.trim().parse::<u32>()) {
+        Some(Ok(0)) => SridPrefix::Absent,
+        Some(Ok(code)) => SridPrefix::Srid(code),
+        _ => SridPrefix::Invalid,
+    }
 }
 
 /// What a scan of a CSV file's rows finds: the geometry columns, the field types, whether the
@@ -565,9 +577,9 @@ impl CsvScan {
                     crs.apply_to_layer(&mut layer);
                     srids_decide_crs = true;
                 }
-                Err(_) => {
+                Err(e) => {
                     crate::warnings::warn(format!(
-                        "CSV: the geometries' SRID {code} is not an EPSG code; the layer CRS is not set from it"
+                        "CSV: the geometries' SRID {code} gives no EPSG CRS ({e}); the layer CRS is not set from it"
                     ));
                     // As without an SRID.
                     if has_geometry && lonlat {
@@ -1017,7 +1029,7 @@ mod tests {
         // An unknown code falls back to the inference without an SRID.
         let l = parse("WKT\nSRID=999999;POINT (1 2)\n", "t", &Default::default()).unwrap();
         assert_eq!(l.crs_epsg(), Some(4326));
-        assert!(crate::warnings::take()[0].contains("not an EPSG code"));
+        assert!(crate::warnings::take()[0].contains("gives no EPSG CRS"));
         // A malformed prefix declares an SRID it does not give: no CRS, with a warning.
         for malformed in ["WKT\nSRID=2180.0;POINT (1 2)\n", "WKT\nSRID=abc;POINT (1 2)\n", "WKT\nSRID=99999999999;POINT (1 2)\n"] {
             let l = parse(malformed, "t", &Default::default()).unwrap();

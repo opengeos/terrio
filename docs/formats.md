@@ -1393,7 +1393,7 @@ When reading, a WKT column whose geometries all carry the same `SRID=n;` prefix 
 the layer EPSG:n. This takes precedence over a `.prj` sidecar and the WGS 84
 inference, but not over an explicit CRS. Geometries with different SRIDs, or with and
 without one, leave the CRS unset with a warning. `SRID=0;` counts as no SRID, and an
-SRID that is not an EPSG code is reported and otherwise ignored (a `.prj` sidecar or the
+SRID that gives no EPSG CRS is reported and otherwise ignored (a `.prj` sidecar or the
 WGS 84 inference then applies as without one). A `SRID=` prefix without an integer SRID
 (`SRID=2180.0;`) leaves the CRS unset with a warning.
 GDAL's CSV driver (checked with 3.12.1) ignores EWKT as invalid WKT, so it reads such a
