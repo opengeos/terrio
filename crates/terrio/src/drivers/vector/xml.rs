@@ -138,9 +138,12 @@ pub fn decode(bytes: &[u8]) -> String {
     }
 }
 
-/// Parses a document and returns its root element. Nesting is bounded at 1024 levels.
+/// The most element levels [`parse`] nests.
+pub(crate) const MAX_DEPTH: usize = 1024;
+
+/// Parses a document and returns its root element. Nesting is bounded at [`MAX_DEPTH`] levels.
 pub fn parse(text: &str) -> Result<Element> {
-    parse_with_limits(text, usize::MAX, 1024, false)
+    parse_with_limits(text, usize::MAX, MAX_DEPTH, false)
 }
 
 /// Parse legacy XML with a caller-specific element bound and a 256-level nesting bound.

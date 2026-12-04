@@ -18,7 +18,7 @@
 //! UTF-16 documents, a root that is itself the feature, three-dimensional compound CRSs (whose
 //! coordinates are checked before any feature is read) and documents the first pass refuses.
 
-use super::super::xml::{self, Element};
+use super::super::xml::{self, Element, MAX_DEPTH};
 use super::lists::Sub;
 use super::{
     FeatureRef, GmlOpenOptions, LayerPlan, LayerScan, MAX_REFERENCE_NAMES, Raw, check_reference_name, envelope_srs_name, explicit_schema,
@@ -32,9 +32,6 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 use wbvector::{Feature, Layer};
-
-/// The most nesting [`xml::parse`] accepts.
-const MAX_DEPTH: usize = 1024;
 
 /// The most features, and bytes of the document, a first pass builds the elements of at once.
 const FIRST_PASS_BATCH: usize = 4096;
@@ -64,6 +61,11 @@ pub(crate) struct GmlLayerStream {
 /// fields are declared (see [`super::super::geojson::with_list_types`]) and warnings given only
 /// when the file streams.
 pub(crate) fn open(path: &str, options: &GmlOpenOptions) -> Result<Option<Vec<GmlLayerStream>>> {
+    // Without the GML driver allowed, the file is not streamed: the whole reading judges it (a
+    // CityGML model may still be allowed).
+    if crate::formats::check_driver_allowed(crate::formats::VectorDriver::GML.name(), path, crate::formats::Kind::Vector).is_err() {
+        return Ok(None);
+    }
     let Some(start) = text_start(path)? else { return Ok(None) };
     // The schema the options name, or the one beside the file, as the whole reading takes it.
     let xsd = match explicit_schema(options) {
@@ -89,7 +91,8 @@ pub(crate) fn open(path: &str, options: &GmlOpenOptions) -> Result<Option<Vec<Gm
     for (scan, warning) in layers {
         let name = scan.name.clone();
         warnings.extend(warning);
-        // Compiled again: the plan outlives the schema's borrow of the pass.
+        // The scan keeps no schema model (it borrows the schema only while the first pass
+        // runs), so the layer's model is compiled again here, once per layer.
         let model = match layer_model(xsd.as_ref(), &name, options) {
             Ok((model, _)) => model,
             Err(_) => return Ok(None),

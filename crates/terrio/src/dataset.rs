@@ -1804,11 +1804,6 @@ fn read_vector_local(path: &str, driver: VectorDriver, options: &VectorOpenOptio
 /// The layers of a local GML file [`crate::drivers::vector::gml::open_stream`] reads as streams,
 /// those `options` selects, with their range kept; `None` when the file is read whole.
 fn read_gml_stream(path: &str, options: &VectorOpenOptions) -> Result<Option<Vec<Layer>>> {
-    // Without the GML driver allowed, the file is not streamed: the whole reading judges it (a
-    // CityGML model may still be allowed).
-    if crate::formats::check_driver_allowed(VectorDriver::GML.name(), path, crate::formats::Kind::Vector).is_err() {
-        return Ok(None);
-    }
     let Some(streams) = crate::drivers::vector::gml::open_stream(path, &options.gml)? else { return Ok(None) };
     let names: Vec<&str> = streams.iter().map(|s| s.layer.name.as_str()).collect();
     let selected = layer_selection(&options.layers, &names, Some(path), false)?;
