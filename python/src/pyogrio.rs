@@ -121,10 +121,10 @@ fn iso_wkb(g: &Geometry, out: &mut Vec<u8>) {
     };
     let ring = |out: &mut Vec<u8>, r: &terrio::vector::Ring| {
         let cs = &r.0;
-        let closed = cs.len() > 1 && (cs[0].x, cs[0].y) != (cs[cs.len() - 1].x, cs[cs.len() - 1].y);
-        out.extend_from_slice(&((cs.len() + usize::from(closed)) as u32).to_le_bytes());
+        let needs_close = terrio::vector::ring_needs_closing(cs);
+        out.extend_from_slice(&((cs.len() + usize::from(needs_close)) as u32).to_le_bytes());
         cs.iter().for_each(|c| coord(out, c));
-        if closed {
+        if needs_close {
             coord(out, &cs[0]);
         }
     };

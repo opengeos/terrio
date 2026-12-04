@@ -6447,3 +6447,33 @@ test("hyperspectral SpectralCube opens, selects wavelengths, extracts profiles, 
     cube.free();
   }
 });
+
+test("3D rings with a vertical closing edge stay closed across GeoJSON, FlatGeobuf, and GeoPackage", () => {
+  const ring = [[0, 0, 1], [1, 1, 1], [0, 0, 0], [0, 0, 1]];
+  const source = terrio.fromGeoJSON({
+    type: "FeatureCollection",
+    features: [{
+      type: "Feature",
+      properties: {id: 1},
+      geometry: {type: "Polygon", coordinates: [ring]},
+    }],
+  }, "vertical", "EPSG:3011");
+  try {
+    assert.deepEqual(source.toGeoJSON().features[0].geometry.coordinates[0], ring);
+    for (const ext of ["geojson", "fgb", "gpkg"]) {
+      const bytes = source.toBytes(`vertical.${ext}`);
+      if (ext === "geojson") {
+        const raw = JSON.parse(new TextDecoder().decode(bytes));
+        assert.deepEqual(raw.features[0].geometry.coordinates[0], ring);
+      }
+      const reopened = terrio.open(bytes, `vertical.${ext}`);
+      try {
+        assert.deepEqual(reopened.toGeoJSON().features[0].geometry.coordinates[0], ring);
+      } finally {
+        reopened.free();
+      }
+    }
+  } finally {
+    source.free();
+  }
+});

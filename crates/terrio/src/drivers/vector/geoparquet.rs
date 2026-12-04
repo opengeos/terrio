@@ -954,13 +954,7 @@ fn list_item(a: &dyn Array, row: usize) -> Option<ArrayRef> {
 }
 
 fn polygon(rings: &dyn Array) -> Option<(Ring, Vec<Ring>)> {
-    let mut rs = (0..rings.len()).filter_map(|i| list_item(rings, i)).map(|r| {
-        let mut cs = coords(r.as_ref());
-        if cs.len() > 1 && cs.first().map(|c| (c.x, c.y)) == cs.last().map(|c| (c.x, c.y)) {
-            cs.pop();
-        }
-        Ring::new(cs)
-    });
+    let mut rs = (0..rings.len()).filter_map(|i| list_item(rings, i)).map(|r| crate::vector::open_ring(coords(r.as_ref())));
     let exterior = rs.next()?;
     Some((exterior, rs.collect()))
 }

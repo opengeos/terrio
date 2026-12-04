@@ -74,6 +74,53 @@ pub fn geometry_has_z(g: &Geometry) -> bool {
     }
 }
 
+fn ordinate_eq(a: f64, b: f64) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
+fn opt_ordinate_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => ordinate_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Whether two coordinates match in every ordinate (X, Y, Z and M), treating `NaN` as equal to
+/// `NaN` so rings with missing-Z/M `NaN` sentinels do not grow on round-trip.
+pub fn coord_eq(a: &Coord, b: &Coord) -> bool {
+    ordinate_eq(a.x, b.x) && ordinate_eq(a.y, b.y) && opt_ordinate_eq(a.z, b.z) && opt_ordinate_eq(a.m, b.m)
+}
+
+/// Whether two coordinates share the same spatial position (X, Y and Z when present).
+///
+/// Matches GDAL 3.13.3 (`OGRLinearRing::closeRings`): a ring is closed when its start and end
+/// agree in X, Y and Z, so a 3D ring whose last edge is vertical (`first.xy == last.xy`,
+/// `first.z != last.z`) is not treated as already closed. Measure (`m`) is not a spatial ordinate
+/// and may differ between the start and closing vertices (for example, cumulative perimeter
+/// distance along a ring).
+pub fn coord_spatial_eq(a: &Coord, b: &Coord) -> bool {
+    ordinate_eq(a.x, b.x) && ordinate_eq(a.y, b.y) && opt_ordinate_eq(a.z, b.z)
+}
+
+/// Whether a ring's coordinate sequence needs a closing copy of its first vertex when encoded.
+///
+/// Returns `true` when the ring has at least two vertices and its first and last coordinates
+/// differ in spatial position (X, Y or Z).
+pub fn ring_needs_closing(coords: &[Coord]) -> bool {
+    coords.len() > 1 && !coord_spatial_eq(&coords[0], &coords[coords.len() - 1])
+}
+
+/// Converts a ring coordinate sequence to Terrio's open-ring representation by dropping a redundant
+/// closing vertex only when the first and last coordinates match in every ordinate (X, Y, Z and
+/// M). Unclosed vertical 3D rings and rings with a distinct closing measure are kept intact.
+pub fn open_ring(mut coords: Vec<Coord>) -> Ring {
+    if coords.len() > 1 && coord_eq(&coords[0], &coords[coords.len() - 1]) {
+        coords.pop();
+    }
+    Ring::new(coords)
+}
+
 /// Whether some coordinate of a geometry has a Z value, and whether some has an M value.
 pub(crate) fn geometry_dims(g: &Geometry) -> (bool, bool) {
     let (mut z, mut m) = (false, false);
@@ -345,5 +392,40 @@ mod tests {
         assert!((cs[0].x - -73.98647263351127).abs() < 1e-9 && (cs[0].y - 40.71562970330491).abs() < 1e-9, "{:?}", cs[0]);
         assert_eq!(cs[1].z, Some(12.5));
         assert_eq!(out.crs_epsg(), Some(4326));
+    }
+
+    #[test]
+    fn ring_closure_compares_xyz_and_allows_distinct_closing_m() {
+        let a = Coord::xyz(0.0, 0.0, 1.0);
+        let b = Coord::xyz(1.0, 1.0, 1.0);
+        let c = Coord::xyz(0.0, 0.0, 0.0);
+        assert!(ring_needs_closing(&[a.clone(), b.clone(), c.clone()]));
+        assert!(!ring_needs_closing(&[a.clone(), b.clone(), c.clone(), a.clone()]));
+        assert_eq!(open_ring(vec![a.clone(), b.clone(), c.clone(), a.clone()]).0, vec![a.clone(), b.clone(), c.clone()]);
+        // An unclosed ring with a vertical last edge must not drop C.
+        assert_eq!(open_ring(vec![a.clone(), b.clone(), c.clone()]).0, vec![a.clone(), b.clone(), c.clone()]);
+
+        // Same XYZ, different M: valid closed ring in GDAL/OGC; open_ring preserves the closing M.
+        let m0 = Coord { x: 0.0, y: 0.0, z: Some(1.0), m: Some(0.0) };
+        let m1 = Coord { x: 1.0, y: 0.0, z: Some(1.0), m: Some(1.0) };
+        let m2 = Coord { x: 1.0, y: 1.0, z: Some(1.0), m: Some(2.0) };
+        let m3 = Coord { x: 0.0, y: 0.0, z: Some(1.0), m: Some(3.5) };
+        let measured = vec![m0.clone(), m1.clone(), m2.clone(), m3.clone()];
+        assert!(!ring_needs_closing(&measured));
+        assert_eq!(open_ring(measured.clone()).0, measured);
+
+        // Different Z and different M: vertical closing edge still needs closure.
+        let m3_vert = Coord { x: 0.0, y: 0.0, z: Some(0.0), m: Some(3.5) };
+        assert!(ring_needs_closing(&[m0, m1, m2, m3_vert]));
+
+        // Signed zero and NaN sentinels.
+        let neg_zero = Coord::xyz(-0.0, 0.0, 1.0);
+        assert!(!ring_needs_closing(&[neg_zero, b.clone(), c.clone(), a.clone()]));
+        let nan_a = Coord::xyz(0.0, 0.0, f64::NAN);
+        let nan_d = Coord::xyz(0.0, 0.0, f64::NAN);
+        assert!(!ring_needs_closing(&[nan_a.clone(), b.clone(), c.clone(), nan_d.clone()]));
+        assert!(ring_needs_closing(&[nan_a, b, c]));
+        assert!(!ring_needs_closing(&[a]));
+        assert!(!ring_needs_closing(&[]));
     }
 }

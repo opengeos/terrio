@@ -604,7 +604,8 @@ fn native_polygon(
     exterior: &wbvector::Ring,
     interiors: &[wbvector::Ring],
 ) -> Option<(wbvector::Ring, Vec<wbvector::Ring>)> {
-    use super::simplify::{closed_ring, open_ring};
+    use super::simplify::closed_ring;
+    use crate::vector::open_ring;
     let exterior = open_ring(native_line(run, &closed_ring(&exterior.0), true)?);
     let interiors = interiors.iter().filter_map(|ring| native_line(run, &closed_ring(&ring.0), true).map(open_ring)).collect();
     Some((exterior, interiors))

@@ -272,20 +272,10 @@ impl TaggedSimplifier {
 
 pub(crate) fn closed_ring(r: &[Coord]) -> Vec<Coord> {
     let mut cs = r.to_vec();
-    if let (Some(a), Some(b)) = (cs.first(), cs.last())
-        && (a.x != b.x || a.y != b.y)
-    {
-        cs.push(a.clone());
+    if crate::vector::ring_needs_closing(&cs) {
+        cs.push(cs[0].clone());
     }
     cs
-}
-
-/// A ring as terrio's layers hold them: without the closing point, which writers add.
-pub(crate) fn open_ring(mut cs: Vec<Coord>) -> Ring {
-    if cs.len() > 1 && cs.first().zip(cs.last()).is_some_and(|(a, b)| a.x == b.x && a.y == b.y) {
-        cs.pop();
-    }
-    Ring(cs)
 }
 
 /// Visits linear components in geometry order (polygon shells before their
@@ -322,7 +312,7 @@ fn components(g: &Geometry, out: &mut Vec<(Vec<Coord>, bool)>) {
 /// Rebuilds a geometry from the simplified coordinates of its components, taken in order.
 fn rebuild(g: &Geometry, results: &mut std::vec::IntoIter<Vec<Coord>>) -> Geometry {
     let xyz = |c: &Coord| Coord { x: c.x, y: c.y, z: c.z, m: None };
-    let mut ring = |r: &Ring| if r.0.is_empty() { Ring(Vec::new()) } else { open_ring(results.next().unwrap_or_default()) };
+    let mut ring = |r: &Ring| if r.0.is_empty() { Ring(Vec::new()) } else { crate::vector::open_ring(results.next().unwrap_or_default()) };
     match g {
         Geometry::Point(c) => Geometry::Point(xyz(c)),
         Geometry::MultiPoint(cs) => Geometry::MultiPoint(cs.iter().map(xyz).collect()),
@@ -396,7 +386,7 @@ fn segmentize_ring(r: &Ring, max_length: f64, remaining: &mut usize) -> Result<R
     if r.0.len() > *remaining {
         return Err(Error::InvalidArgument("too many points in a segmentized feature (limit: 10,000,000 vertices)".into()));
     }
-    Ok(open_ring(segmentize_line(&closed_ring(&r.0), max_length, remaining)?))
+    Ok(crate::vector::open_ring(segmentize_line(&closed_ring(&r.0), max_length, remaining)?))
 }
 
 fn segmentize_budget(g: &Geometry, max_length: f64, remaining: &mut usize) -> Result<Geometry> {

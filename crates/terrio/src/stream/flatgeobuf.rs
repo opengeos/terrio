@@ -58,7 +58,8 @@ impl Default for FlatGeobufWriteLimits {
 /// value ranges and nullability and requires each coordinate's Z and M presence to match
 /// the declaration. The writer requires finite XY and refuses empty MultiLineString and
 /// MultiPolygon geometries. Polygon rings may omit their closing position. The writer copies
-/// the first position to close them, and preserves all ordinates of an explicit closing position.
+/// the first position to close them when start and end differ in X, Y or Z, and preserves all
+/// ordinates (such as M or signed zero) of an explicit closing position whose X, Y and Z match.
 /// Geometry nullability and an attribute-only declaration constrain
 /// writes. FlatGeobuf has no header flags for those constraints.
 ///

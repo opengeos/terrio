@@ -1221,11 +1221,7 @@ fn positions(v: &Value) -> Vec<Coord> {
 }
 
 fn ring(v: &Value) -> Ring {
-    let mut cs = positions(v);
-    if cs.len() > 1 && cs.first().map(|c| (c.x, c.y)) == cs.last().map(|c| (c.x, c.y)) {
-        cs.pop();
-    }
-    Ring::new(cs)
+    crate::vector::open_ring(positions(v))
 }
 
 fn polygon(v: &Value) -> Option<(Ring, Vec<Ring>)> {
@@ -1458,11 +1454,8 @@ fn ring_json(r: &Ring, exterior: bool, ccw: bool) -> Value {
     if ccw && (r.signed_area() > 0.0) != exterior {
         cs.reverse();
     }
-    if let Some(first) = cs.first().cloned()
-        && cs.len() > 1
-        && cs.last().map(|l| (l.x, l.y)) != Some((first.x, first.y))
-    {
-        cs.push(first);
+    if crate::vector::ring_needs_closing(&cs) {
+        cs.push(cs[0].clone());
     }
     Value::Array(cs.iter().map(pos).collect())
 }

@@ -551,11 +551,8 @@ fn coords(e: Option<&Element>) -> Vec<Coord> {
 }
 
 fn ring(e: Option<&Element>) -> Option<Ring> {
-    let mut cs = coords(e?.child("LinearRing")?.child("coordinates"));
-    if cs.len() > 1 && cs.first().map(|c| (c.x, c.y)) == cs.last().map(|c| (c.x, c.y)) {
-        cs.pop();
-    }
-    Some(Ring::new(cs))
+    let cs = coords(e?.child("LinearRing")?.child("coordinates"));
+    Some(crate::vector::open_ring(cs))
 }
 
 fn geometry(e: &Element) -> Option<Geometry> {
@@ -903,7 +900,7 @@ fn write_flags(s: &mut String, flags: &Flags) {
 
 fn write_coords(s: &mut String, cs: &[Coord], close: bool) {
     s.push_str("<coordinates>");
-    let first = cs.first().filter(|f| close && cs.len() > 1 && cs.last().map(|l| (l.x, l.y)) != Some((f.x, f.y)));
+    let first = (close && crate::vector::ring_needs_closing(cs)).then(|| &cs[0]);
     for (i, c) in cs.iter().chain(first).enumerate() {
         if i > 0 {
             s.push(' ');
