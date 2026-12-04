@@ -601,8 +601,9 @@ impl CsvScan {
         // EWKT geometries that all carry one SRID give the layer that EPSG CRS (a terrio
         // extension: GDAL 3.12.1's CSV driver ignores EWKT as invalid WKT).
         let srid = wkt.map_or(SridScan::Unseen, |c| c.srid);
-        // An explicit CRS comes first: the SRIDs then decide nothing and are not reported.
-        let srid = if options.crs.is_some() { SridScan::Unseen } else { srid };
+        // An explicit CRS comes first: the SRIDs then decide nothing and are not reported. Without
+        // geometries, as for a `.prj` sidecar, they decide nothing either.
+        let srid = if options.crs.is_some() || !has_geometry { SridScan::Unseen } else { srid };
         let srid_crs = match srid {
             SridScan::Same(code) => match SpatialRef::from_epsg(code) {
                 Ok(crs) => SridCrs::Epsg(crs),
@@ -1065,6 +1066,11 @@ mod tests {
             let warnings = crate::warnings::take();
             assert!(warnings.len() == 1 && warnings[0].contains("different EWKT SRIDs"), "{warnings:?}");
         }
+        // SRID prefixes without geometries give no CRS.
+        for text in ["WKT\nSRID=2180;\n", "__terrio_wkt\nSRID=2180;\n"] {
+            assert_eq!(parse(text, "t", &Default::default()).unwrap().crs_epsg(), None, "{text}");
+        }
+        crate::warnings::take();
         // Other text that does not parse leaves one SRID deciding.
         assert_eq!(parse("WKT\nSRID=2180;POINT (1 2)\nn/a\n", "t", &Default::default()).unwrap().crs_epsg(), Some(2180));
         assert!(crate::warnings::take().is_empty());
