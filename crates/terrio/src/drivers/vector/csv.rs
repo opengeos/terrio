@@ -417,7 +417,10 @@ fn ewkt_prefix_srid(text: &str) -> SridPrefix {
     let Some(rest) = text.get(..5).filter(|p| p.eq_ignore_ascii_case("SRID=")).and_then(|_| text.get(5..)) else {
         return SridPrefix::Absent;
     };
-    match rest.split_once(';').map(|(code, _)| code.trim().parse::<u32>()) {
+    // Digits only: `u32` parsing alone also takes a `+` sign, which PostGIS refuses.
+    let code =
+        rest.split_once(';').map(|(code, _)| code.trim()).filter(|code| !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()));
+    match code.map(str::parse::<u32>) {
         Some(Ok(0)) => SridPrefix::Absent,
         Some(Ok(code)) => SridPrefix::Srid(code),
         _ => SridPrefix::Invalid,
@@ -1033,7 +1036,12 @@ mod tests {
         assert_eq!(l.crs_epsg(), Some(4326));
         assert!(crate::warnings::take()[0].contains("gives no EPSG CRS"));
         // A malformed prefix declares an SRID it does not give: no CRS, with a warning.
-        for malformed in ["WKT\nSRID=2180.0;POINT (1 2)\n", "WKT\nSRID=abc;POINT (1 2)\n", "WKT\nSRID=99999999999;POINT (1 2)\n"] {
+        for malformed in [
+            "WKT\nSRID=2180.0;POINT (1 2)\n",
+            "WKT\nSRID=abc;POINT (1 2)\n",
+            "WKT\nSRID=+2180;POINT (1 2)\n",
+            "WKT\nSRID=99999999999;POINT (1 2)\n",
+        ] {
             let l = parse(malformed, "t", &Default::default()).unwrap();
             assert_eq!(l.crs_epsg(), None, "{malformed}");
             assert!(l.features[0].geometry.is_some(), "{malformed}");
