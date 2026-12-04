@@ -1145,6 +1145,15 @@ fn wfs_srsname_option_overrides_the_default_crs() {
     assert!(page.contains("BBOX=200000%2C100000%2C400000%2C300000%2Curn%3Aogc%3Adef%3Acrs%3AEPSG%3A%3A6708"), "{page}");
     drop(requests);
 
+    // A WFS 1.0 BBOX carries no CRS, so it cannot follow the override.
+    let (source, requests) = serve("1.0.0", "normal");
+    let mut legacy =
+        VectorOpenOptions { layers: vec!["roads".into()], spatial_filter: Some((10.0, 50.0, 12.0, 52.0)), ..Default::default() };
+    legacy.set("WFS_SRSNAME", "EPSG:3857").unwrap();
+    let error = terrio::open_vector(&source, &legacy).unwrap_err();
+    assert!(matches!(error, terrio::Error::InvalidArgument(_)) && error.to_string().contains("WFS 1.0"), "{error}");
+    assert!(!requests.lock().unwrap().iter().any(|q| q.contains("GetFeature")));
+
     let mut bad = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
     bad.set("WFS_SRSNAME", "not a crs").unwrap();
     let (source, requests) = serve("2.0.0", "normal");

@@ -862,6 +862,10 @@ pub(crate) fn open(source: &str, options: &VectorOpenOptions) -> Result<VectorDa
         return Err(Error::InvalidArgument(format!("WFS_SRSNAME {srs:?} is not a recognized CRS")));
     }
     let service = Service::load(source, options.wfs.version.as_deref())?;
+    if service.version.starts_with("1.0") && srs_name.is_some() && options.spatial_filter.is_some() {
+        // A WFS 1.0 BBOX carries no CRS: the server would read it in the default SRS.
+        return Err(Error::InvalidArgument("WFS_SRSNAME with a spatial filter needs WFS 1.1 or 2.0: a WFS 1.0 BBOX carries no CRS".into()));
+    }
     let selected: Vec<_> = if options.layers.is_empty() {
         service.types.iter().collect()
     } else {
