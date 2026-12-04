@@ -117,7 +117,7 @@ fn explicit_schema(options: &GmlOpenOptions) -> Result<Option<Element>> {
 
 /// Ends a native GML refusal that is not retried through GDAL: GDAL would read the file without
 /// the caller's GML open options and return attribute types or coordinates they did not ask for.
-pub(crate) const OPTIONS_KEEP_NATIVE: &str = "; GDAL is not tried because it would ignore the GML open options";
+pub(crate) const OPTIONS_KEEP_NATIVE: &str = "; no fallback reader is tried because it would ignore the GML open options";
 
 /// `error`, marked as final when `options` differ from the defaults, so that a build with the
 /// `gdal` feature does not retry the read through GDAL without them. Defaults leave it unchanged.

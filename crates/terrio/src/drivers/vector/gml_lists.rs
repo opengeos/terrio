@@ -244,11 +244,7 @@ fn value_type(s: &str) -> ValueType {
 pub(crate) fn has_leading_zero(v: &str) -> bool {
     let t = v.trim_matches(|c: char| c.is_ascii() && is_c_space(c as u8));
     let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
-    digits.len() > 1
-        && digits.starts_with('0')
-        && !digits[1..].starts_with('.')
-        && value_type(t) == ValueType::String
-        && t.parse::<f64>().is_ok()
+    digits.len() > 1 && digits.starts_with('0') && !digits[1..].starts_with('.') && t.parse::<f64>().is_ok()
 }
 
 /// C's `atoll` (`strtoll`): the leading integer, clamped to 64 bits, 0 when there is none.
