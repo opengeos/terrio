@@ -429,11 +429,13 @@ fn ewkt_prefix_srid(text: &str) -> SridPrefix {
         Some((_, None)) => return SridPrefix::Invalid,
     };
     // Digits only: `u32` parsing alone also takes a `+` sign, which PostGIS refuses.
-    let code = Some(code).filter(|code| !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()));
-    match code.map(str::parse::<u32>) {
-        Some(Ok(0)) => SridPrefix::Absent,
-        Some(Ok(code)) => SridPrefix::Srid(code),
-        _ => SridPrefix::Invalid,
+    if code.is_empty() || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return SridPrefix::Invalid;
+    }
+    match code.parse::<u32>() {
+        Ok(0) => SridPrefix::Absent,
+        Ok(code) => SridPrefix::Srid(code),
+        Err(_) => SridPrefix::Invalid,
     }
 }
 
