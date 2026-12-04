@@ -402,7 +402,8 @@ it tests each row group's x and y statistics against an empty envelope and skips
 GDAL therefore reads any fixture with separated coordinates (here these two) with
 `OGR_PARQUET_OPTIMIZED_ATTRIBUTE_FILTER=NO`, set only for the read. It then returns the 4,000
 matching rows and reads 48.8 and 47.4 MiB where the read needs 48.8 and 47.3 MiB. The `id`
-statistics prune no row group of these spatially sorted files: on the WKB fixtures sorted the same way GDAL's generic filter took 408 and 195 ms against
+statistics prune no row group of these spatially sorted files: on the WKB fixtures sorted the
+same way GDAL's generic filter took 408 and 195 ms against
 420 and 185 ms for its optimized one (points, polygons; provisional), and about 5 times as long
 on the unsorted fixture, whose groups the statistics prune (175 against 33 ms). terrio's SQL returns their
 geometry as WKB and GDAL as native GeoArrow, so these cases are `checksum_match` at best.
