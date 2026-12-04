@@ -561,14 +561,10 @@ impl FeatureSource for GmlSource {
 /// document again for its features. Documents the stream does not take are read whole (see
 /// [`gml::open_stream`]).
 fn open_gml(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec<FeatureReader>> {
-    let Some(streams) = gml::open_stream(path, &options.gml)? else { return open_layers_whole(path, options, batch) };
-    let names: Vec<&str> = streams.iter().map(|s| s.layer.name.as_str()).collect();
-    let selected = crate::dataset::layer_selection(&options.layers, &names, Some(path), false)?;
+    let Some(streams) = crate::dataset::gml_streams(path, options)? else { return open_layers_whole(path, options, batch) };
     Ok(streams
         .into_iter()
-        .zip(selected)
-        .filter(|(_, keep)| *keep)
-        .map(|(stream, _)| {
+        .map(|stream| {
             let layer = crate::dataset::fix_layer(stream.layer, path, VectorDriver::GML);
             let source = GmlSource { features: stream.features, batch, bytes: source_bytes(CHUNK_BYTES) };
             let mut reader = FeatureReader::new(layer, Box::new(source)).with_range(options);

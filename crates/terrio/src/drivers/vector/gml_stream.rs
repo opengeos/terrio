@@ -32,6 +32,11 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use wbvector::{Feature, Layer};
 
+/// The most bytes of one feature the stream holds, which it keeps whole: the XML input limit of
+/// CityGML documents ([`super::super::citygml::MAX_INPUT_BYTES`]). A first pass that meets a larger
+/// feature gives up, and the document is read whole.
+const MAX_FEATURE_BYTES: usize = super::super::citygml::MAX_INPUT_BYTES;
+
 /// The most features, and bytes of the document, a first pass builds the elements of at once.
 const FIRST_PASS_BATCH: usize = 4096;
 const FIRST_PASS_BYTES: u64 = 16 << 20;
@@ -409,6 +414,8 @@ struct Walker {
     only: Option<String>,
     /// Whether the root has closed: what follows is not part of the collection.
     ended: bool,
+    /// Whether reading failed: the walker reads no further.
+    failed: bool,
 }
 
 impl Walker {
@@ -437,6 +444,7 @@ impl Walker {
             cutting: None,
             only,
             ended: false,
+            failed: false,
         })
     }
 
@@ -516,6 +524,16 @@ impl Walker {
     /// most (at least one), and `count` in all, counted in `cut`; none at the end of the
     /// collection.
     fn frames(&mut self, cut: &mut usize, count: usize, max: usize, bytes: u64) -> Result<Batch> {
+        // A walker that failed is left where it stopped, possibly in a feature: it does not go on.
+        if self.failed {
+            return Err(Error::InvalidData("GML: the stream stopped at an earlier error".into()));
+        }
+        let batch = self.frames_from(cut, count, max, bytes);
+        self.failed = batch.is_err();
+        batch
+    }
+
+    fn frames_from(&mut self, cut: &mut usize, count: usize, max: usize, bytes: u64) -> Result<Batch> {
         let start = self.position();
         let mut frames = Vec::new();
         self.tee().out.clear();
@@ -757,7 +775,8 @@ impl Tee {
     /// events: comments, CDATA sections and processing instructions are skipped, quotes are
     /// matched in tags, and any closing tag closes the innermost element.
     fn cut_element(&mut self, depth: usize) -> Result<bool> {
-        let mut scan = Scan { at: self.out.len(), open: 1, depth };
+        let start = self.out.len();
+        let mut scan = Scan { at: start, open: 1, depth };
         // Text is copied in steps that grow, so that little is copied beyond the end tag.
         let mut step = 512;
         loop {
@@ -774,6 +793,10 @@ impl Tee {
                 };
             }
             let before = self.out.len();
+            // A feature is held whole: one larger than a whole document may be is refused.
+            if before - start > MAX_FEATURE_BYTES {
+                return Err(Error::ResourceLimit(format!("GML: a feature exceeds {MAX_FEATURE_BYTES} bytes")));
+            }
             let n = chunk.len().min(step);
             step = step.saturating_mul(2);
             self.out.extend_from_slice(&chunk[..n]);
@@ -1160,6 +1183,23 @@ mod tests {
         }
         let (layers, _, _) = streamed(&write(&dir, "markup.gml", markup.as_bytes()), &Default::default()).unwrap();
         assert!(layers.contains("</t:a>399"), "{}", &layers[..300]);
+    }
+
+    #[test]
+    fn a_stream_that_failed_reads_no_further() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = |i: usize| format!("<wfs:member><t:a><t:n>{i}</t:n><t:g>{}</t:g></t:a></wfs:member>", polygon("", i as f64));
+        let document =
+            |n: usize| format!(r#"<wfs:FeatureCollection {NS}>{}</wfs:FeatureCollection>"#, (0..n).map(member).collect::<String>());
+        let path = write(&dir, "changed.gml", document(4).as_bytes());
+        let mut streams = open(&path, &Default::default()).unwrap().unwrap();
+        // The document loses a feature in a markup it cuts across, after its first pass.
+        let mut changed = document(3);
+        changed.truncate(changed.len() - 40);
+        std::fs::write(&path, changed).unwrap();
+        let features = &mut streams[0].features;
+        assert!(features.next_features(10, 1 << 20).is_err());
+        assert!(features.next_features(10, 1 << 20).is_err());
     }
 
     #[test]

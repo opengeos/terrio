@@ -30,7 +30,7 @@ pub(crate) use schema::{ApplicationSchema, PropertyKind};
 use schema::{Scalar, is_gml};
 use std::fmt::Write as _;
 use std::path::Path;
-pub(crate) use stream::{GmlFeatures, open as open_stream};
+pub(crate) use stream::{GmlFeatures, GmlLayerStream, open as open_stream};
 use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 
 pub(crate) const GEOMETRIES: &[&str] = &[
@@ -948,8 +948,6 @@ fn check_geometry_reference(
     Ok(())
 }
 
-/// Refuses the `srsName` of a geometry element when it names another CRS than the layer's
-/// `reference`, or, as [`check_geometry_reference`] tells, another axis convention.
 /// Refuses a geometry `srsName` that differs from the layer's `reference` and names another CRS,
 /// or, when `convention` gives the layer's declared north/east authority order, another axis
 /// order. Sets `north_east_declared` when a differing name declares north/east authority order.
