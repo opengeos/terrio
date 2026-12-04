@@ -203,6 +203,11 @@ impl Band<'_> {
         }
     }
 
+    /// The points of its grid: 0 when the grid cannot be read, which its decode then reports.
+    fn points(&self) -> usize {
+        self.grid().map_or(0, |g| (g.nx as usize).saturating_mul(g.ny as usize))
+    }
+
     /// The band's nodata, as GDAL reports it.
     fn nodata(&self) -> Result<Option<f64>> {
         match self {
@@ -364,8 +369,7 @@ struct BandAt {
 
 impl BandAt {
     fn of(start: usize, len: usize, k: usize, band: &Band) -> BandAt {
-        let points = band.grid().map_or(0, |g| (g.nx as usize).saturating_mul(g.ny as usize));
-        BandAt { start, len, k, points }
+        BandAt { start, len, k, points: band.points() }
     }
 }
 
@@ -402,6 +406,15 @@ impl Store {
         found.ok_or_else(|| Error::InvalidArgument(format!("band {b} out of range")))
     }
 
+    /// The points of the grid of band `b` (from 1): 0 when it cannot be read.
+    fn points(&self, b: usize) -> Option<usize> {
+        match self {
+            Store::Bytes(_, index) | Store::File(_, index) => index.get(b.wrapping_sub(1)).map(|at| at.points),
+            #[cfg(remote)]
+            Store::Remote(messages) => messages.points(b.wrapping_sub(1)),
+        }
+    }
+
     /// The message of band `b` (from 1), and the band's index among the message's bands.
     fn message(&self, b: usize) -> Result<(std::borrow::Cow<'_, [u8]>, usize)> {
         let out_of_range = || Error::InvalidArgument(format!("band {b} out of range"));
@@ -428,7 +441,9 @@ impl Store {
 /// one chunk a band, with the decoded chunks of other files. A read shares the cache equally among
 /// the bands it reads, and keeps of each band the rows it needed and as many of those after them
 /// (then before them) as its share holds: the whole band when it fits. A later read of rows the
-/// cache no longer holds decodes the band again.
+/// cache no longer holds decodes the band again. A band that a read keeps whole is claimed while
+/// it is decoded: the other readers of the file that miss it meanwhile wait for it. A band kept in
+/// part is not claimed: each reader that needs rows the cache does not hold decodes it.
 struct Source {
     store: Store,
     cols: usize,
@@ -505,6 +520,40 @@ impl Source {
             .filter(|c| grid_of(c).is_some_and(|g| g.holds(rows.clone())) && point_count(c.dims.0, c.dims.1, file_len).is_ok())
     }
 
+    /// Whether what this reader decodes may go in its handle's chunks: not, for a remote file's
+    /// reader that shares them with other readers, once a response it fetched came from another
+    /// origin (it leaves them at its next read, [`Source::leave_shared_if_refused`]).
+    fn may_keep_shared(&self) -> bool {
+        #[cfg(remote)]
+        if let Store::Remote(messages) = &self.store
+            && self.handle.is_shared()
+        {
+            return messages.may_share();
+        }
+        true
+    }
+
+    /// For a remote file's reader that shares its bands with other readers: runs the consent
+    /// check that a read of the file's cached bytes runs (a refusal fails the read), and gives the
+    /// reader a handle of its own once it may no longer share them (it reads under a STAC asset
+    /// read policy, or a response it fetched came from another origin). A reader of its own handle
+    /// reads as before.
+    fn leave_shared_if_refused(&mut self) -> Result<()> {
+        #[cfg(remote)]
+        if let Store::Remote(messages) = &self.store
+            && self.handle.is_shared()
+            && !messages.check_sharing()?
+        {
+            self.handle = crate::block_cache::Handle::new();
+        }
+        Ok(())
+    }
+
+    /// Whether a read that decodes band `b` keeps it whole in its `share` of the block cache.
+    fn keeps_whole(&self, b: usize, share: u64) -> bool {
+        self.store.points(b).is_some_and(|p| p > 0 && crate::block_cache::entry_cost((p as u64).saturating_mul(8)) <= share)
+    }
+
     /// Band `b` (from 1), band `k` of `message`, decoded: the values of `window`, placed north up.
     /// The rows of the band its `share` of the block cache holds go in it ([`kept_rows`]): moved to
     /// the front of the decoded values, whose end is given back, so that keeping part of a band
@@ -523,7 +572,7 @@ impl Source {
         let rows = kept_rows(wanted.clone(), ny, held.min(ny));
         // A window below a grid shorter than its band keeps no row but the grid's size, which
         // serves the windows below it.
-        if share < crate::block_cache::entry_cost(0) || (rows.is_empty() && !wanted.is_empty()) {
+        if share < crate::block_cache::entry_cost(0) || (rows.is_empty() && !wanted.is_empty()) || !self.may_keep_shared() {
             return Ok(out);
         }
         // The grid's rows are south to north: the band's rows `rows` are its rows from `first`.
@@ -657,6 +706,7 @@ impl crate::cog::WindowSource for Source {
         if window.x + window.width > self.cols || window.y + window.height > self.rows {
             return Err(Error::InvalidArgument("window outside the raster".into()));
         }
+        self.leave_shared_if_refused()?;
         let mut out = try_vec(window.width * window.height * bands.len())?;
         let rows = window.y..window.y + window.height;
         // The cache shared equally among the bands read at once, so that none of them pushes the
@@ -677,7 +727,40 @@ impl crate::cog::WindowSource for Source {
                     None => missing.push(b),
                 }
             }
-            let decoded = self.decode(missing, window, share)?;
+            // The bands missed that this read keeps whole are claimed: the other readers of the file
+            // that miss them meanwhile (its other datasets, on other threads) wait for them rather
+            // than decode them too. Those another reader decodes are waited for once this read's
+            // own are decoded, then looked up again, and decoded here if the cache does not hold
+            // them then (a read that failed, a chunk evicted).
+            let (mut claims, mut theirs) = (Vec::new(), Vec::new());
+            missing.retain(|&b| {
+                if !self.keeps_whole(b, share) {
+                    return true;
+                }
+                match crate::block_cache::claim(self.handle.id(), b, BAND_CHUNK) {
+                    Some(claim) => {
+                        claims.push(claim);
+                        true
+                    }
+                    None => {
+                        theirs.push(b);
+                        false
+                    }
+                }
+            });
+            let mut decoded = self.decode(missing, window, share)?;
+            drop(claims);
+            if !theirs.is_empty() {
+                crate::block_cache::wait_decoded(self.handle.id(), &theirs, BAND_CHUNK);
+                let mut again = Vec::new();
+                for b in theirs {
+                    match self.cached(b, rows.clone()) {
+                        Some(chunk) => cached.push((b, chunk)),
+                        None => again.push(b),
+                    }
+                }
+                decoded.extend(self.decode(again, window, share)?);
+            }
             for &b in group {
                 if let Some((_, values)) = decoded.iter().find(|(k, _)| *k == b) {
                     out.extend_from_slice(values);

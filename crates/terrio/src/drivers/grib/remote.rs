@@ -15,9 +15,11 @@
 //! nodata depends on its data (degrib's `resetPrim`) is read whole at open, and dropped once its
 //! nodata is worked out: a read of its band fetches it again. The open dataset keeps of each
 //! message the bytes read in a row from its start, which a read of its bands does not fetch again.
-//! Bytes received: the headers, those messages, and the messages of the bands read. A server that
-//! ignores ranges is read only if the file came whole with the first request (a small file): the
-//! rest of the reads are then served from it.
+//! Bytes received: the headers, those messages, and the messages of the bands read. The open
+//! readers of a file share the bands they decode in the block cache, as those of a local file do
+//! ([`crate::block_cache`]): a band that one of them fetched and decoded is not fetched again by
+//! another while the cache holds it. A server that ignores ranges is read only if the file came
+//! whole with the first request (a small file): the rest of the reads are then served from it.
 
 use super::{Band, Head, Source, Store, be, grib1, header_with, normalize_units, read_head, try_vec};
 use crate::http::{ByteRange, HttpOptions, ObjectFetcher, RangeReader, Remote};
@@ -71,8 +73,9 @@ pub(crate) struct Messages {
     fetch: Fetch,
     file_len: usize,
     messages: Vec<Message>,
-    /// Each band: its message, and its index among the message's bands.
-    bands: Vec<(usize, usize)>,
+    /// Each band: its message, its index among the message's bands, and the points of its grid
+    /// (0 when the grid cannot be read).
+    bands: Vec<(usize, usize, usize)>,
 }
 
 impl Messages {
@@ -82,7 +85,26 @@ impl Messages {
 
     /// The message of band `i` (from 0) and the band's index in it.
     pub(crate) fn band(&self, i: usize) -> Option<(usize, usize)> {
-        self.bands.get(i).copied()
+        self.bands.get(i).map(|&(m, k, _)| (m, k))
+    }
+
+    /// Whether the reader may share its bands with the other readers of the file (see
+    /// [`RangeReader::may_share`]): not once a response it fetched, at open or since, came from
+    /// another origin than the file's.
+    pub(crate) fn may_share(&self) -> bool {
+        !self.fetch.fetcher.crossed_origin() && self.fetch.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).may_share()
+    }
+
+    /// The consent check a read of the file's cached bytes runs ([`RangeReader::check_consent`]),
+    /// then [`Messages::may_share`]: for a read of bands other readers of the file decoded.
+    pub(crate) fn check_sharing(&self) -> Result<bool> {
+        self.fetch.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).check_consent()?;
+        Ok(self.may_share())
+    }
+
+    /// The points of the grid of band `i` (from 0): 0 when it cannot be read.
+    pub(crate) fn points(&self, i: usize) -> Option<usize> {
+        self.bands.get(i).map(|&(_, _, points)| points)
     }
 
     /// Message `m`, whole: the start read at open, and the rest.
@@ -198,7 +220,7 @@ pub(crate) fn open(remote: &Remote) -> Result<crate::LazyRaster> {
             first_grid = found.first().map(Band::grid);
         }
         for (k, band) in found.iter().enumerate() {
-            bands.push((m, k));
+            bands.push((m, k, band.points()));
             band_nodata.push(whole.take().unwrap_or_else(|| band.nodata()));
             band_metadata.push(band.metadata());
         }
@@ -206,6 +228,98 @@ pub(crate) fn open(remote: &Remote) -> Result<crate::LazyRaster> {
     let (ds, split) = header_with(first_grid, bands.len(), band_nodata.into_iter(), band_metadata.into_iter(), file_len)?;
     // Of each header, the bytes read in a row from the message's start.
     let messages = heads.into_iter().map(|(start, len, head)| Message { start, len, prefix: head.into_first() }).collect();
-    let store = Store::Remote(Box::new(Messages { fetch, file_len, messages, bands }));
-    Ok(Source::lazy(Source::new(ds, split, normalize, store, crate::block_cache::Handle::new())))
+    let messages = Messages { fetch, file_len, messages, bands };
+    // The open readers of the file share the bands they decode, as those of a local file do,
+    // unless the headers just read came from another origin.
+    // The reader's lock is let go before `may_share` takes it again.
+    let key = messages.fetch.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sharing_key();
+    let key = key.filter(|_| messages.may_share());
+    let handle = crate::block_cache::Handle::of_remote(key, file_len as u64, normalize as u64);
+    Ok(Source::lazy(Source::new(ds, split, normalize, Store::Remote(Box::new(messages)), handle)))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Window, WindowOptions};
+    use std::sync::atomic::Ordering;
+
+    /// A GRIB2 file of three 1024 x 300 bands, the window of band 2 the tests read, and its values
+    /// as the file read whole gives them.
+    fn file_and_window() -> (Vec<u8>, Window, Vec<f64>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (1024, 300);
+        let (_, bytes) = super::super::local::tests::grib_file(dir.path(), cols, rows, 3);
+        let whole = super::super::read_bytes(&bytes).unwrap();
+        let w = Window::new(7, 100, 1000, 180);
+        let at = |r: usize, c: usize| whole.raster.data.get_f64((rows + r) * cols + c);
+        let expected: Vec<f64> = (w.y..w.y + w.height).flat_map(|r| (w.x..w.x + w.width).map(move |c| at(r, c))).collect();
+        (bytes, w, expected)
+    }
+
+    fn band_2(r: &mut crate::LazyRaster, w: Window) -> crate::Result<Vec<f64>> {
+        Ok(r.read_window(w, &WindowOptions { bands: vec![2], overview: None })?.raster.data.to_f64_vec())
+    }
+
+    /// Catches the open readers of a remote file each fetching and decoding a band another of them
+    /// decoded: of two readers open at once, the second reads band 2 from the block cache as the
+    /// first decoded it, without a request, while a reader opened after the process-wide cache of
+    /// remote files was cleared fetches it again. The values are those of the file read whole.
+    #[test]
+    fn the_open_readers_of_a_remote_file_share_its_bands() {
+        let _http = crate::http::cache_test_guard();
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
+        let (bytes, w, expected) = file_and_window();
+        let (url, requests) = crate::http::tests::serve(bytes, crate::http::tests::Mode::Ranges);
+        let url = url.replace("/data", "/f.grib2");
+        let read = |r: &mut crate::LazyRaster| {
+            let before = requests.load(Ordering::SeqCst);
+            assert_eq!(band_2(r, w).unwrap(), expected);
+            requests.load(Ordering::SeqCst) - before
+        };
+        let (mut first, mut second) = (crate::LazyRaster::open(&url).unwrap(), crate::LazyRaster::open(&url).unwrap());
+        assert_eq!(read(&mut first), 1, "band 2's message");
+        assert_eq!(read(&mut second), 0, "band 2 from the block cache");
+        crate::http::clear_cache();
+        let mut third = crate::LazyRaster::open(&url).unwrap();
+        assert_eq!(read(&mut third), 1, "a reader opened after the cache was cleared fetches band 2 again");
+    }
+
+    /// Catches bands that came from another origin than the file's shared with the other readers
+    /// of its URL: the file's first block comes from its own origin, and every later request is
+    /// redirected to another one, so each of two readers fetches band 2 there itself.
+    #[test]
+    fn readers_whose_requests_cross_origins_keep_their_bands() {
+        let _http = crate::http::cache_test_guard();
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
+        let (bytes, w, expected) = file_and_window();
+        let (other, requests) = crate::http::tests::serve(bytes.clone(), crate::http::tests::Mode::Ranges);
+        let origin = crate::http::tests::serve_first_block_then_redirect(bytes, other.trim_end_matches("/data").to_string());
+        let url = format!("{origin}/f.grib2");
+        let (mut first, mut second) = (crate::LazyRaster::open(&url).unwrap(), crate::LazyRaster::open(&url).unwrap());
+        for r in [&mut first, &mut second] {
+            let before = requests.load(Ordering::SeqCst);
+            assert_eq!(band_2(r, w).unwrap(), expected);
+            assert_eq!(requests.load(Ordering::SeqCst) - before, 1, "band 2's message, from the other origin");
+        }
+    }
+
+    /// Catches a band in the block cache read without the consent a read of the file's cached
+    /// bytes needs: of two readers open at once without a STAC asset read policy, the second reads
+    /// band 2, which the first decoded, under a policy of a credentialed asset whose reads are not
+    /// allowed (`TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS` unset), and is refused.
+    #[test]
+    fn a_shared_band_is_refused_without_the_consent_of_the_asset_policy_read_under() {
+        let _http = crate::http::cache_test_guard();
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
+        let (bytes, w, expected) = file_and_window();
+        let (url, _) = crate::http::tests::serve(bytes, crate::http::tests::Mode::Ranges);
+        let item = url.replace("/data", "/item.json");
+        let url = url.replace("/data", "/f.grib2");
+        let (mut first, mut second) = (crate::LazyRaster::open(&url).unwrap(), crate::LazyRaster::open(&url).unwrap());
+        assert_eq!(band_2(&mut first, w).unwrap(), expected);
+        let policy = crate::stac::AssetReadPolicy::for_tests(&item, true);
+        let _scope = crate::config::with_options(&[("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "YES")], || policy.enter()).unwrap();
+        let refused = crate::config::with_options(&[("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "NO")], || band_2(&mut second, w));
+        assert!(refused.is_err(), "a read of {:?} values", refused.map(|v| v.len()));
+    }
 }

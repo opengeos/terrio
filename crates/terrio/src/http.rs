@@ -1527,6 +1527,8 @@ pub(crate) struct ObjectFetcher {
     auth: (Option<Credentials>, Option<String>),
     /// The creating thread's options (see [`crate::config`]): objects are fetched from any thread.
     config: crate::config::ThreadOptions,
+    /// Whether a response it fetched came from another origin than the URL asked (a redirect).
+    crossed_origin: AtomicBool,
 }
 
 impl ObjectFetcher {
@@ -1539,9 +1541,16 @@ impl ObjectFetcher {
             pid: std::process::id(),
             options,
             region: Mutex::new(None),
+            crossed_origin: AtomicBool::new(false),
             auth,
             config: crate::config::ThreadOptions::capture(),
         }
+    }
+
+    /// Whether a response this fetcher fetched came from another origin than the URL asked.
+    #[cfg(feature = "grib")]
+    pub(crate) fn crossed_origin(&self) -> bool {
+        self.crossed_origin.load(Ordering::Relaxed)
     }
 
     /// Fetches an object, or part of it. `None` when the object does not exist (status 404, or
@@ -1578,7 +1587,11 @@ impl ObjectFetcher {
             }
             ByteRange::Suffix(n) => Some(format!("bytes=-{n}")),
         };
-        let fetched = client.fetch_range(header)?;
+        let fetched = client.fetch_range(header);
+        if client.crossed_origin.load(Ordering::Relaxed) {
+            self.crossed_origin.store(true, Ordering::Relaxed);
+        }
+        let fetched = fetched?;
         if let Some(S3Auth { region: Some(r), discovered: true, .. }) = &client.s3
             && let Ok(mut known) = self.region.lock()
         {
@@ -2343,13 +2356,19 @@ fn path_options_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<String, B
 }
 
 /// Empties the process-wide cache of remote files (GDAL's `VSICurlClearCache`): files opened after
-/// it are requested again.
+/// it are requested again, and a GRIB file's readers opened after it share none of the bands its
+/// readers opened before it decoded.
 pub fn clear_cache() {
     let mut cache = file_cache();
     cache.files.clear();
     cache.order.clear();
     cache.bytes = 0;
+    CACHE_GENERATION.fetch_add(1, Ordering::Relaxed);
 }
+
+/// How many times [`clear_cache`] ran: part of the key under which the readers of a remote file
+/// share what they decode, so that a file opened after it never shares with one opened before.
+static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// What the process-wide cache holds of one file.
 #[derive(Default)]
@@ -2688,6 +2707,38 @@ impl RangeReader {
     /// Whether the file is empty.
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// The key under which the open readers of this file share what they decode from it (GRIB
+    /// bands, see [`crate::block_cache::Handle::of_remote`]): its key in the process-wide cache
+    /// (its URL, and a digest of the credentials, headers, redirects and TLS settings of its
+    /// requests) and the number of [`clear_cache`] calls before it was opened. `None` for a reader
+    /// that may not share them ([`RangeReader::may_share`]).
+    #[cfg(feature = "grib")]
+    pub(crate) fn sharing_key(&self) -> Option<String> {
+        let s = self.lock().ok()?;
+        Self::shares(&s).then(|| format!("{}\n{}", s.key, CACHE_GENERATION.load(Ordering::Relaxed)))
+    }
+
+    /// Whether this reader may share what it decodes with the other readers of its file: not once
+    /// it reads under a STAC asset read policy, whose consent each of its reads checks, nor once
+    /// its responses crossed origins. Either can happen after it was opened.
+    #[cfg(feature = "grib")]
+    pub(crate) fn may_share(&self) -> bool {
+        self.lock().is_ok_and(|s| Self::shares(&s))
+    }
+
+    #[cfg(feature = "grib")]
+    fn shares(s: &Shared) -> bool {
+        s.client.asset_policy.is_none() && !s.mixed_origins && !s.client.crossed_origin.load(Ordering::Relaxed)
+    }
+
+    /// The consent check a read of this file's cached bytes runs (a STAC asset read policy in
+    /// force on the calling thread is adopted, as such a read adopts it), for a read of what was
+    /// decoded from them.
+    #[cfg(feature = "grib")]
+    pub(crate) fn check_consent(&self) -> Result<()> {
+        self.lock()?.client.check_cached_consent()
     }
 
     /// The URL requests go to.
@@ -3583,7 +3634,7 @@ pub(crate) fn test_routes_with(make_routes: impl FnOnce(&str) -> Vec<TestRoute>)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::vsi::listing::{xml_elements, xml_unescape};
 
@@ -3813,7 +3864,7 @@ mod tests {
     use std::net::TcpListener;
 
     #[derive(Clone, Copy)]
-    enum Mode {
+    pub(crate) enum Mode {
         Ranges,
         NoRanges,
         /// The first response closes before its declared body length.
@@ -3844,7 +3895,7 @@ mod tests {
     }
 
     /// Serves `data` on a local port. Returns the URL and a counter of the requests served.
-    fn serve(data: Vec<u8>, mode: Mode) -> (String, Arc<AtomicU64>) {
+    pub(crate) fn serve(data: Vec<u8>, mode: Mode) -> (String, Arc<AtomicU64>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/data", listener.local_addr().unwrap());
         let count = Arc::new(AtomicU64::new(0));
@@ -5797,7 +5848,7 @@ mod tests {
 
     /// Serves `data` with ranges to the requests of its first block (a range from 0), and
     /// redirects every other request to the same path on `to`. Returns its base URL.
-    fn serve_first_block_then_redirect(data: Vec<u8>, to: String) -> String {
+    pub(crate) fn serve_first_block_then_redirect(data: Vec<u8>, to: String) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {

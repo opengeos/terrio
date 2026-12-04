@@ -58,16 +58,27 @@
 //! The bands of a local GRIB file are keyed by the version of the file their readers read, so that
 //! the readers open at once of one version (a dataset and the readers Python opens to read it from
 //! several threads, or the same file opened twice) read the rows of a band that one of them decoded
-//! from the cache, rather than decode the band again (readers that miss it at the same time each
-//! decode it): on Unix, the version is the file's device, inode, size and modification and change
-//! times, and how its values are decoded (`GRIB_NORMALIZE_UNITS`); elsewhere each reader keeps its
-//! own. A reader opened less than 2 seconds after the file's last change keeps its own too: a
-//! second change within the same tick of the file's timestamps would leave its version as it was. A
-//! version's bands are dropped when its last reader is closed. A file replaced since is another
-//! version, whose readers never see them, and so is a file changed in place after its readers were
-//! opened, whose times then show the change (unless they come from a network file system's server
-//! whose clock is more than those 2 seconds behind the reader's): close the readers of a file
-//! before changing it in place, as they read it as it is when they read.
+//! from the cache, rather than decode the band again: on Unix, the version is the file's device,
+//! inode, size and modification and change times, and how its values are decoded
+//! (`GRIB_NORMALIZE_UNITS`); elsewhere each reader keeps its own. A reader opened less than 2
+//! seconds after the file's last change keeps its own too: a second change within the same tick of
+//! the file's timestamps would leave its version as it was. A version's bands are dropped when its
+//! last reader is closed. A file replaced since is another version, whose readers never see them,
+//! and so is a file changed in place after its readers were opened, whose times then show the
+//! change (unless they come from a network file system's server whose clock is more than those 2
+//! seconds behind the reader's): close the readers of a file before changing it in place, as they
+//! read it as it is when they read. The bands of a remote GRIB file are shared likewise by its open
+//! readers whose requests carry the same credentials, headers and TLS settings (as the process-wide
+//! cache of remote files keys a file, [`crate::http`]), of the same length, opened since the same
+//! [`crate::http::clear_cache`]. A reader a response of which came from another origin than the
+//! file's, at open or later, or that reads under a STAC asset read policy, keeps its own bands from
+//! then on, and a read of shared bands runs the consent check that a read of the file's cached
+//! bytes runs. A reader that misses a band another reader sharing it is decoding to keep whole
+//! waits for it (30 seconds at most), then reads it from the cache, rather than decode it too; one
+//! on a thread of a rayon pool (which could hold, further up its stack, the very decode it would
+//! wait for) decodes it itself, as does a reader that finds it evicted. A band that a read keeps
+//! only in part (larger than its share of the cache) is neither claimed nor waited for: each reader
+//! that needs rows the cache does not hold decodes it.
 //!
 //! ```no_run
 //! use terrio::{Window, WindowOptions};
@@ -245,10 +256,17 @@ struct Cache {
     tick: u64,
     /// The most bytes held; `None` until it is read from the environment.
     max: Option<u64>,
-    /// The handles the open readers of a file version share (see [`Handle::of_file`]), and how
-    /// many readers hold each.
+    /// The handles the open readers of a file version share (see [`Handle::of_file`] and
+    /// [`Handle::of_remote`]), and how many readers hold each.
     #[cfg(feature = "grib")]
-    shared: BTreeMap<FileVersion, (u64, usize)>,
+    shared: BTreeMap<Version, (u64, usize)>,
+    /// The chunks that readers are decoding now, by `(handle, ifd, chunk)`, and the thread
+    /// decoding each (see [`claim`]), in the process `decoding_pid` (on Unix, where a process
+    /// can fork).
+    #[cfg(feature = "grib")]
+    decoding: BTreeMap<(u64, usize, u32), std::thread::ThreadId>,
+    #[cfg(all(feature = "grib", unix))]
+    decoding_pid: u32,
 }
 
 impl Cache {
@@ -262,6 +280,10 @@ impl Cache {
             max: None,
             #[cfg(feature = "grib")]
             shared: BTreeMap::new(),
+            #[cfg(feature = "grib")]
+            decoding: BTreeMap::new(),
+            #[cfg(all(feature = "grib", unix))]
+            decoding_pid: 0,
         }
     }
 
@@ -369,15 +391,27 @@ impl Cache {
 
     /// The handle of a file version's readers, which one more reader holds now.
     #[cfg(feature = "grib")]
-    fn share(&mut self, version: FileVersion) -> u64 {
+    fn share(&mut self, version: Version) -> u64 {
         let (handle, readers) = self.shared.entry(version).or_insert_with(|| (new_handle(), 0));
         *readers += 1;
         *handle
     }
 
+    /// The chunks readers are decoding, emptied first in a process that did not fill it (a forked
+    /// child, which has none of the threads decoding them).
+    #[cfg(feature = "grib")]
+    fn live_claims(&mut self) -> &mut BTreeMap<(u64, usize, u32), std::thread::ThreadId> {
+        #[cfg(unix)]
+        if self.decoding_pid != std::process::id() {
+            self.decoding_pid = std::process::id();
+            self.decoding.clear();
+        }
+        &mut self.decoding
+    }
+
     /// Gives back a reader's hold on a file version's handle: the last one drops its chunks.
     #[cfg(feature = "grib")]
-    fn unshare(&mut self, version: &FileVersion) {
+    fn unshare(&mut self, version: &Version) {
         let Some((handle, readers)) = self.shared.get_mut(version) else { return };
         *readers -= 1;
         if *readers == 0 {
@@ -458,6 +492,82 @@ pub(crate) fn remove_handle(handle: u64) {
     cache().remove_handle(handle);
 }
 
+/// How long a reader waits at most for the chunks another reader is decoding ([`wait_decoded`])
+/// before it decodes them itself, as it would have without that reader.
+#[cfg(feature = "grib")]
+const WAIT_DECODED: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often a reader waiting for chunks looks whether a fork waits for it to stop.
+#[cfg(feature = "grib")]
+const WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Signalled when a reader is done decoding a chunk ([`Decoding`] dropped).
+#[cfg(feature = "grib")]
+static DECODED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// A chunk a reader of a shared handle decodes, so that the other readers that miss it meanwhile
+/// wait for it ([`wait_decoded`]) rather than decode it too. Dropped once the chunk is cached, or
+/// its decode failed (an error or a panic): the readers waiting then go on.
+#[cfg(feature = "grib")]
+pub(crate) struct Decoding {
+    key: (u64, usize, u32),
+}
+
+#[cfg(feature = "grib")]
+impl Drop for Decoding {
+    fn drop(&mut self) {
+        let mut cache = cache();
+        let me = std::thread::current().id();
+        if cache.live_claims().get(&self.key) == Some(&me) {
+            cache.live_claims().remove(&self.key);
+        }
+        drop(cache);
+        DECODED.notify_all();
+    }
+}
+
+/// Claims chunk `chunk` of image `ifd` of the handle `handle`, which the calling reader missed,
+/// for the reader to decode: `None` when another reader is decoding it (or the calling thread
+/// itself, further up its stack), or when it was cached since it was missed. The reader then
+/// waits for it ([`wait_decoded`]) and looks it up again, decoding it after all if the cache does
+/// not hold what it needs.
+#[cfg(feature = "grib")]
+pub(crate) fn claim(handle: u64, ifd: usize, chunk: u32) -> Option<Decoding> {
+    let key = (handle, ifd, chunk);
+    let mut cache = cache();
+    if cache.handles.get(&handle).is_some_and(|held| held.chunks.contains_key(&(ifd, chunk))) {
+        return None;
+    }
+    match cache.live_claims().entry(key) {
+        std::collections::btree_map::Entry::Vacant(v) => {
+            v.insert(std::thread::current().id());
+            Some(Decoding { key })
+        }
+        std::collections::btree_map::Entry::Occupied(_) => None,
+    }
+}
+
+/// Waits until no other thread decodes the chunks `chunk` of the images `ifds` of the handle
+/// `handle` ([`claim`]): for [`WAIT_DECODED`] at most, until a fork begins, and not at all on a
+/// thread that must not block ([`crate::par::may_wait_for_others`]). A reader must not hold a
+/// claim of its own as it waits.
+#[cfg(feature = "grib")]
+pub(crate) fn wait_decoded(handle: u64, ifds: &[usize], chunk: u32) {
+    if ifds.is_empty() || !crate::par::may_wait_for_others() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let me = std::thread::current().id();
+    let mut cache = cache();
+    while ifds.iter().any(|&ifd| cache.live_claims().get(&(handle, ifd, chunk)).is_some_and(|t| *t != me)) {
+        let Some(left) = WAIT_DECODED.checked_sub(started.elapsed()).filter(|left| !left.is_zero()) else { break };
+        if crate::par::fork_pending() {
+            break;
+        }
+        cache = DECODED.wait_timeout(cache, left.min(WAIT_POLL)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+    }
+}
+
 /// The bytes a chunk of `bytes` bytes of samples counts for in the cache, its entry included.
 #[cfg(feature = "grib")]
 pub(crate) fn entry_cost(bytes: u64) -> u64 {
@@ -471,8 +581,22 @@ pub(crate) fn entry_cost(bytes: u64) -> u64 {
 #[cfg(feature = "grib")]
 const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// A version of a local file, and how a reader decodes it (`variant`): what the readers that share
-/// a [`Handle`] have in common.
+/// What the readers that share a [`Handle`] have in common: a version of a local file, or a remote
+/// file as the process-wide cache of remote files keys it, and how they decode it (`variant`).
+#[cfg(feature = "grib")]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Version {
+    File(FileVersion),
+    /// A remote file's [`crate::http::RangeReader::sharing_key`] and length.
+    #[cfg(remote)]
+    Remote {
+        key: String,
+        len: u64,
+        variant: u64,
+    },
+}
+
+/// A version of a local file, and how a reader decodes it (`variant`).
 #[cfg(feature = "grib")]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -525,7 +649,7 @@ impl FileVersion {
 #[cfg(feature = "grib")]
 pub(crate) struct Handle {
     id: u64,
-    shared: Option<FileVersion>,
+    shared: Option<Version>,
 }
 
 #[cfg(feature = "grib")]
@@ -546,13 +670,25 @@ impl Handle {
     /// the bands its readers decoded before it. `opened` is captured before reading metadata,
     /// so time spent indexing cannot make a recently changed file eligible for sharing.
     pub(crate) fn of_file(metadata: &std::fs::Metadata, variant: u64, opened: std::time::SystemTime) -> Self {
-        Self::of_version(FileVersion::of(metadata, variant).filter(|v| v.settled(opened)))
+        Self::of_version(FileVersion::of(metadata, variant).filter(|v| v.settled(opened)).map(Version::File))
+    }
+
+    /// The handle the open readers of a remote file share, given the key of the file a reader
+    /// opened ([`crate::http::RangeReader::sharing_key`]: `None` keeps the reader's own), its
+    /// length and how the reader decodes it (`variant`). The key names the file's URL and the
+    /// settings of its requests, as the process-wide cache of remote files does, and changes with
+    /// [`crate::http::clear_cache`]: a file replaced on its server by one of the same length while
+    /// its readers are open is read by the readers opened then as those readers read it, unless the
+    /// cache was cleared in between, as its bytes in that cache are.
+    #[cfg(remote)]
+    pub(crate) fn of_remote(key: Option<String>, len: u64, variant: u64) -> Self {
+        Self::of_version(key.map(|key| Version::Remote { key, len, variant }))
     }
 
     /// The handle the open readers of `version` share, or one of the reader's own without one.
-    fn of_version(version: Option<FileVersion>) -> Self {
+    fn of_version(version: Option<Version>) -> Self {
         match version {
-            Some(version) => Self { id: cache().share(version), shared: Some(version) },
+            Some(version) => Self { id: cache().share(version.clone()), shared: Some(version) },
             None => Self::new(),
         }
     }
@@ -560,6 +696,12 @@ impl Handle {
     /// The handle's chunks are keyed by this.
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Whether other readers share it.
+    #[cfg(remote)]
+    pub(crate) fn is_shared(&self) -> bool {
+        self.shared.is_some()
     }
 }
 
@@ -605,6 +747,44 @@ pub(crate) mod tests {
         set_max_bytes(size);
         take_lookups();
         CacheTestGuard { _serial: serial }
+    }
+
+    /// Catches a chunk decoded by two readers that miss it at once, or a reader that waits when it
+    /// must not: a chunk is claimed once until its claim drops, a chunk cached since it was missed
+    /// is not claimed, a thread waits for a chunk another one claimed until that claim drops, and a
+    /// worker of the pool does not wait at all.
+    #[cfg(feature = "grib")]
+    #[test]
+    fn a_chunk_being_decoded_is_claimed_once_and_waited_for() {
+        use std::time::{Duration, Instant};
+        let _serial = cache_test_guard(1 << 20);
+        let handle = new_handle();
+        let decoding = claim(handle, 1, 0).expect("nobody decodes it");
+        assert!(claim(handle, 1, 0).is_none(), "claimed already");
+        let started = Instant::now();
+        crate::par::install(|| wait_decoded(handle, &[1], 0));
+        assert!(started.elapsed() < Duration::from_secs(5), "a worker of the pool waited");
+        drop(decoding);
+        // A fork elsewhere in the process (other tests fork) ends a wait early: one of three tries
+        // must wait until the claim drops, and none for long after it.
+        let waits: Vec<Duration> = (0..3)
+            .map(|_| {
+                let decoding = claim(handle, 1, 0).expect("nobody decodes it");
+                let started = Instant::now();
+                std::thread::scope(|s| {
+                    let waiter = s.spawn(|| wait_decoded(handle, &[1], 0));
+                    std::thread::sleep(Duration::from_millis(200));
+                    drop(decoding);
+                    waiter.join().unwrap();
+                });
+                started.elapsed()
+            })
+            .collect();
+        assert!(waits.iter().any(|w| *w >= Duration::from_millis(200)) && waits.iter().all(|w| *w < Duration::from_secs(5)), "{waits:?}");
+        insert(handle, 1, 0, DecodingResult::F64(vec![1.0]), (1, 1));
+        assert!(claim(handle, 1, 0).is_none(), "cached since it was missed");
+        assert!(claim(handle, 2, 0).is_some(), "another chunk");
+        remove_handle(handle);
     }
 
     /// See [`cache_test_guard`].
@@ -784,7 +964,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f");
         std::fs::write(&path, b"one").unwrap();
-        let version = |variant| FileVersion::of(&std::fs::File::open(&path).unwrap().metadata().unwrap(), variant);
+        let version = |variant| FileVersion::of(&std::fs::File::open(&path).unwrap().metadata().unwrap(), variant).map(Version::File);
         let (a, b) = (Handle::of_version(version(0)), Handle::of_version(version(0)));
         assert_eq!(a.id(), b.id());
         assert_ne!(Handle::of_version(version(1)).id(), a.id());
