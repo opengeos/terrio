@@ -160,7 +160,12 @@ fn read_local_schema(path: &str) -> std::io::Result<Vec<u8>> {
     // A regular file reads the same with the flag.
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
-    let mut file = open.open(path)?;
+    // Windows refuses to open a directory as a file ("Access is denied"): name the cause, as the
+    // check of the opened handle below does where the open succeeds.
+    let mut file = open.open(path).map_err(|error| match std::fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() => std::io::Error::other("not a regular file"),
+        _ => error,
+    })?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(std::io::Error::other("not a regular file"));
