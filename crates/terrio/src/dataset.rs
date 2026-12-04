@@ -944,6 +944,11 @@ pub(crate) fn open_remote_vector(path: &str, options: &VectorOpenOptions) -> Opt
         }
     }
     if let Some(target) = crate::drivers::vector::wfs::service_target(path) {
+        // The service reader does not apply the GML options yet: refuse them rather than read
+        // coordinates or types other than those asked for.
+        if let Some(name) = options.gml.first_set() {
+            return Some(Err(Error::InvalidArgument(format!("the GML open option {name} does not apply to WFS: services yet"))));
+        }
         #[cfg(remote)]
         return Some(crate::drivers::vector::wfs::open(target, options));
         #[cfg(not(remote))]

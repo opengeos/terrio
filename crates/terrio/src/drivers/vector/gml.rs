@@ -62,9 +62,25 @@ pub(crate) fn parse_path_bytes(bytes: &[u8], path: &str, options: &GmlOpenOption
     // `explicit_schema` gives a schema whenever the option names one, so `None` means the sidecar.
     let xsd = match explicit_schema(options)? {
         Some(xsd) => Some(xsd),
-        None => std::fs::read(Path::new(path).with_extension("xsd")).ok().and_then(|b| xml::parse(&xml::decode(&b)).ok()),
+        None => sidecar_schema(path),
     };
     parse_with_options(&root, xsd.as_ref(), options)
+}
+
+/// The parsed `.xsd` next to a GML file, read with the guards of the `XSD` option. A missing or
+/// unparsable sidecar leaves the fields to inference, as before; one refused by those guards
+/// (not a regular file, or above [`SCHEMA_CAP`]) does so with a warning.
+fn sidecar_schema(path: &str) -> Option<Element> {
+    let sidecar = Path::new(path).with_extension("xsd");
+    let bytes = match read_local_schema(&sidecar.to_string_lossy()) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            crate::warnings::warn(format!("GML: the schema next to the document is not used ({e}); inferring its fields"));
+            return None;
+        }
+    };
+    xml::parse(&xml::decode(&bytes)).ok()
 }
 
 /// Parses GML bytes without a file name: only the schema the options name applies.
@@ -132,15 +148,16 @@ const SCHEMA_CAP: u64 = 16 << 20;
 /// A local schema file, refused above [`SCHEMA_CAP`] before it is read.
 fn read_local_schema(path: &str) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
-    // Checked before opening, since opening a FIFO for reading blocks until a writer appears, and
-    // again on the handle, in case the path was replaced in between (a device could block the read).
-    let not_regular = || std::io::Error::other("not a regular file");
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(not_regular());
-    }
-    let mut file = std::fs::File::open(path)?;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    // Opening a FIFO for reading would wait for a writer: open without blocking, then refuse
+    // anything but a regular file from the handle itself, so a swapped path cannot slip through.
+    // A regular file reads the same with the flag.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    let mut file = open.open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(not_regular());
+        return Err(std::io::Error::other("not a regular file"));
     }
     let mut bytes = Vec::new();
     file.by_ref().take(SCHEMA_CAP + 1).read_to_end(&mut bytes)?;

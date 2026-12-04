@@ -157,6 +157,26 @@ fn always_string_lists_repeated_properties_as_strings() {
 }
 
 #[test]
+fn wfs_services_refuse_gml_options() {
+    let mut options = VectorOpenOptions::default();
+    options.set("SWAP_COORDINATES", "YES").unwrap();
+    let error = terrio::open_vector("WFS:https://example.invalid/wfs", &options).unwrap_err();
+    assert!(matches!(&error, terrio::Error::InvalidArgument(m) if m.contains("SWAP_COORDINATES")), "{error}");
+}
+
+#[test]
+fn a_refused_sidecar_schema_is_skipped_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("parcels.gml");
+    std::fs::copy(fixture("parcels_urn.gml"), &path).unwrap();
+    std::fs::File::create(dir.path().join("parcels.xsd")).unwrap().set_len((16 << 20) + 1).unwrap();
+    terrio::warnings::take();
+    let layer = open(path.to_str().unwrap(), &[]).unwrap();
+    assert_eq!(field(&layer, "numer_obrebu").0, FieldType::Text);
+    assert!(terrio::warnings::take().iter().any(|w| w.contains("schema next to the document is not used")));
+}
+
+#[test]
 fn xsd_names_the_schema_instead_of_the_sidecar() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("parcels.gml");
