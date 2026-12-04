@@ -383,7 +383,7 @@ enum SridScan {
     Same(u32),
     /// Geometries with different SRIDs, or with and without one.
     Mixed,
-    /// A geometry whose `SRID=` prefix does not hold an integer SRID.
+    /// A geometry whose `SRID=` prefix does not hold a valid SRID.
     Invalid,
 }
 
@@ -568,39 +568,41 @@ impl CsvScan {
             Some(c) if self.x_col.is_none() => c.srid,
             _ => SridScan::Unseen,
         };
-        // Whether the SRIDs decide the CRS, so that a `.prj` sidecar does not.
-        let mut srids_decide_crs = false;
-        match (&options.crs, srid) {
-            (Some(crs), _) => crs.apply_to_layer(&mut layer),
-            (None, SridScan::Same(code)) => match SpatialRef::from_epsg(code) {
-                Ok(crs) => {
-                    crs.apply_to_layer(&mut layer);
-                    srids_decide_crs = true;
-                }
+        // What the SRIDs decide, without an explicit CRS: `Some(Some(crs))` for one known SRID,
+        // `Some(None)` (no CRS) for different or malformed ones, `None` when they decide nothing.
+        // When they decide, neither a `.prj` sidecar nor the WGS 84 inference applies.
+        let srid_crs = match srid {
+            _ if options.crs.is_some() => None,
+            SridScan::Same(code) => match SpatialRef::from_epsg(code) {
+                Ok(crs) => Some(Some(crs)),
                 Err(e) => {
                     crate::warnings::warn(format!(
                         "CSV: the geometries' SRID {code} gives no EPSG CRS ({e}); the layer CRS is not set from it"
                     ));
-                    // As without an SRID.
-                    if has_geometry && lonlat {
-                        layer.set_crs_epsg(Some(4326));
-                    }
+                    None
                 }
             },
-            (None, SridScan::Mixed) => {
+            SridScan::Mixed => {
                 crate::warnings::warn(
-                    "CSV: the WKT column's geometries do not all have the same EWKT SRID; the layer CRS is not set from them".into(),
+                    "CSV: the WKT column's geometries have different EWKT SRIDs, or some have none; the layer CRS is not set".into(),
                 );
-                srids_decide_crs = true;
+                Some(None)
             }
-            (None, SridScan::Invalid) => {
+            SridScan::Invalid => {
                 crate::warnings::warn(
-                    "CSV: an EWKT SRID= prefix in the WKT column is not an integer SRID; the layer CRS is not set".into(),
+                    "CSV: an EWKT SRID= prefix in the WKT column is not a valid SRID (an integer that fits a u32); the layer CRS is not set"
+                        .into(),
                 );
-                srids_decide_crs = true;
+                Some(None)
             }
-            (None, _) if has_geometry && lonlat => layer.set_crs_epsg(Some(4326)),
-            (None, _) => {}
+            SridScan::Unseen | SridScan::Plain => None,
+        };
+        let srids_decide_crs = srid_crs.is_some();
+        match (&options.crs, srid_crs) {
+            (Some(crs), _) => crs.apply_to_layer(&mut layer),
+            (None, Some(crs)) => crs.iter().for_each(|crs| crs.apply_to_layer(&mut layer)),
+            (None, None) if has_geometry && lonlat => layer.set_crs_epsg(Some(4326)),
+            (None, None) => {}
         }
         RowDecoder { layer, fields, x_col: self.x_col, y_col: self.y_col, z_col: self.z_col, wkt_col, utf8, has_geometry, srids_decide_crs }
     }
@@ -945,7 +947,7 @@ mod tests {
     }
 
     /// A layer in EPSG:2180 with a polygon and a null geometry.
-    fn puwg_1992_layer() -> Layer {
+    fn epsg_2180_polygon_layer() -> Layer {
         let options = CsvOptions { keep_geom_columns: false, ..Default::default() };
         let mut layer =
             parse("WKT,id\n\"POLYGON ((500000 300000,500100 300000,500100 300100,500000 300000))\",1\n,2\n", "parcels", &options).unwrap();
@@ -955,7 +957,7 @@ mod tests {
 
     #[test]
     fn ewkt_writes_the_epsg_code_as_srid_without_the_crs_warning() {
-        let layer = puwg_1992_layer();
+        let layer = epsg_2180_polygon_layer();
         let options = CsvOptions { geometry: CsvGeometry::AsEwkt, ..Default::default() };
         crate::warnings::take();
         let text = to_string(&layer, &options).unwrap();
@@ -982,7 +984,7 @@ mod tests {
         #[cfg(feature = "xlsx")]
         {
             let xlsx = crate::XlsxOptions { geometry: CsvGeometry::AsEwkt, ..Default::default() };
-            let mut layer = puwg_1992_layer();
+            let mut layer = epsg_2180_polygon_layer();
             let error = super::super::xlsx::geometry_header(&layer, &xlsx).unwrap_err().to_string();
             assert!(error.contains("AS_EWKT is a CSV option"), "{error}");
             // Also when every geometry is null.
@@ -994,7 +996,7 @@ mod tests {
     #[test]
     fn ewkt_refuses_a_layer_crs_without_an_epsg_code() {
         let options = CsvOptions { geometry: CsvGeometry::AsEwkt, ..Default::default() };
-        let mut layer = puwg_1992_layer();
+        let mut layer = epsg_2180_polygon_layer();
         layer.set_crs_epsg(None);
         layer.set_crs_wkt(None);
         let error = to_string(&layer, &options).unwrap_err().to_string();
@@ -1024,7 +1026,7 @@ mod tests {
             assert_eq!(l.crs_epsg(), None, "{mixed}");
             assert_eq!(l.features.len(), 2);
             let warnings = crate::warnings::take();
-            assert!(warnings.len() == 1 && warnings[0].contains("same EWKT SRID"), "{warnings:?}");
+            assert!(warnings.len() == 1 && warnings[0].contains("different EWKT SRIDs"), "{warnings:?}");
         }
         // An unknown code falls back to the inference without an SRID.
         let l = parse("WKT\nSRID=999999;POINT (1 2)\n", "t", &Default::default()).unwrap();
@@ -1035,7 +1037,7 @@ mod tests {
             let l = parse(malformed, "t", &Default::default()).unwrap();
             assert_eq!(l.crs_epsg(), None, "{malformed}");
             assert!(l.features[0].geometry.is_some(), "{malformed}");
-            assert!(crate::warnings::take().iter().any(|w| w.contains("not an integer SRID")), "{malformed}");
+            assert!(crate::warnings::take().iter().any(|w| w.contains("not a valid SRID")), "{malformed}");
         }
         // An explicit CRS takes precedence.
         let options = CsvOptions { crs: Some(SpatialRef::from_epsg(2177).unwrap()), ..Default::default() };
@@ -1053,7 +1055,7 @@ mod tests {
         std::fs::write(&csv, "WKT,id\nSRID=2180;POINT (500000 300000),1\nSRID=4326;POINT (10 46),2\n").unwrap();
         crate::warnings::take();
         assert_eq!(read(csv.to_str().unwrap(), &CsvOptions::default()).unwrap().crs_epsg(), None);
-        assert!(crate::warnings::take().iter().any(|w| w.contains("same EWKT SRID")));
+        assert!(crate::warnings::take().iter().any(|w| w.contains("different EWKT SRIDs")));
         // An unknown SRID is ignored, so the sidecar applies as without one.
         std::fs::write(&csv, "WKT,id\nSRID=999999;POINT (500000 300000),1\n").unwrap();
         assert_eq!(read(csv.to_str().unwrap(), &CsvOptions::default()).unwrap().crs_epsg(), Some(32633));
