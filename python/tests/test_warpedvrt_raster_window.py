@@ -610,6 +610,11 @@ def test_the_counting_interpreter_ends_when_its_read_fails(tmp_path):
 # The shortest read whose counting rates the GIL test compares, in seconds: 20 of the GIL's
 # 5 ms switch intervals (`sys.getswitchinterval()`), so that each rate spans many of them.
 MIN_READ = 0.1
+# How many times the GIL test reads until both of its bounds hold. A shared CI runner can slow the
+# count during one read alone: a macOS runner measured 0.487 of the hashing rate while the longest
+# stop was 0.8% of the read. A step that holds the GIL stops the count for a quarter of the read
+# or more, so it fails every attempt.
+ATTEMPTS = 3
 
 
 @pytest.mark.skipif(cpus() < 2, reason="the warp and the counting thread need a CPU each")
@@ -641,6 +646,12 @@ def test_a_warped_vrt_lets_other_threads_run_while_it_warps(tmp_path, method, co
             break
     else:
         pytest.skip(f"a read of {n} x {n} took {out['read']:.3f} s, too short to compare rates")
-    assert out["stall"] < out["read"] / 8, out
-    assert out["during"] > out["alone"] / 2, out
+    tries = [out]
+    while len(tries) < ATTEMPTS and not (
+        out["stall"] < out["read"] / 8 and out["during"] > out["alone"] / 2
+    ):
+        out = run(COUNTING, path, method, env={**os.environ, "RAYON_NUM_THREADS": "1"})
+        tries.append(out)
+    assert out["stall"] < out["read"] / 8, tries
+    assert out["during"] > out["alone"] / 2, tries
     assert out["paths"] and all(out["paths"]), out
