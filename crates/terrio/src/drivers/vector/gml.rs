@@ -132,10 +132,15 @@ const SCHEMA_CAP: u64 = 16 << 20;
 /// A local schema file, refused above [`SCHEMA_CAP`] before it is read.
 fn read_local_schema(path: &str) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
+    // Checked before opening, since opening a FIFO for reading blocks until a writer appears, and
+    // again on the handle, in case the path was replaced in between (a device could block the read).
+    let not_regular = || std::io::Error::other("not a regular file");
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(not_regular());
+    }
     let mut file = std::fs::File::open(path)?;
-    // A FIFO or device could block the read forever, whatever the cap.
     if !file.metadata()?.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
+        return Err(not_regular());
     }
     let mut bytes = Vec::new();
     file.by_ref().take(SCHEMA_CAP + 1).read_to_end(&mut bytes)?;

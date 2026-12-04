@@ -185,7 +185,18 @@ fn xsd_names_the_schema_instead_of_the_sidecar() {
     let error = open(path, &[("XSD", dir.path().to_str().unwrap())]).unwrap_err().to_string();
     assert!(error.contains("not a regular file"), "{error}");
     #[cfg(unix)]
-    assert!(open(path, &[("XSD", "/dev/null")]).unwrap_err().to_string().contains("not a regular file"));
+    {
+        assert!(open(path, &[("XSD", "/dev/null")]).unwrap_err().to_string().contains("not a regular file"));
+        // A FIFO is refused before it is opened: opening it would wait for a writer.
+        let fifo = dir.path().join("schema.fifo");
+        if std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|status| status.success()) {
+            let (send, receive) = std::sync::mpsc::channel();
+            let (gml, fifo) = (path.to_string(), fifo.to_str().unwrap().to_string());
+            std::thread::spawn(move || send.send(open(&gml, &[("XSD", &fifo)]).map(|_| ()).map_err(|e| e.to_string())));
+            let error = receive.recv_timeout(std::time::Duration::from_secs(10)).expect("a FIFO XSD blocked the read").unwrap_err();
+            assert!(error.contains("not a regular file"), "{error}");
+        }
+    }
 }
 
 #[test]
