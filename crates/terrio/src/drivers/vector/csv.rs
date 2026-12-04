@@ -558,7 +558,13 @@ impl CsvScan {
                     crs_from_srid = true;
                 }
                 Err(_) => {
-                    crate::warnings::warn(format!("CSV: the geometries' SRID {code} is not an EPSG code; the layer CRS is not set from it"))
+                    crate::warnings::warn(format!(
+                        "CSV: the geometries' SRID {code} is not an EPSG code; the layer CRS is not set from it"
+                    ));
+                    // As without an SRID.
+                    if has_geometry && lonlat {
+                        layer.set_crs_epsg(Some(4326));
+                    }
                 }
             },
             (None, SridScan::Mixed) => crate::warnings::warn(
@@ -986,8 +992,9 @@ mod tests {
             let warnings = crate::warnings::take();
             assert!(warnings.len() == 1 && warnings[0].contains("same EWKT SRID"), "{warnings:?}");
         }
+        // An unknown code falls back to the inference without an SRID.
         let l = parse("WKT\nSRID=999999;POINT (1 2)\n", "t", &Default::default()).unwrap();
-        assert_eq!(l.crs_epsg(), None);
+        assert_eq!(l.crs_epsg(), Some(4326));
         assert!(crate::warnings::take()[0].contains("not an EPSG code"));
         // An explicit CRS takes precedence.
         let options = CsvOptions { crs: Some(SpatialRef::from_epsg(2177).unwrap()), ..Default::default() };
