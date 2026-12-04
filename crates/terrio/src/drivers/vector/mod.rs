@@ -452,7 +452,14 @@ pub(crate) fn uniform_type(layer: &Layer) -> Option<GeometryType> {
 /// multipolygon.
 pub(crate) fn polygons_from_rings(rings: Vec<Vec<wbvector::Coord>>) -> Option<wbvector::Geometry> {
     use wbvector::{Geometry, Ring};
-    let rings: Vec<Ring> = rings.into_iter().map(crate::vector::open_ring).filter(|r| r.len() >= 3).collect();
+    let rings: Vec<Ring> = rings
+        .into_iter()
+        .map(crate::vector::open_ring)
+        .filter(|r| {
+            let distinct_spatial = r.len() - usize::from(r.len() > 1 && !crate::vector::ring_needs_closing(&r.0));
+            distinct_spatial >= 3
+        })
+        .collect();
     // Like GDAL, decide with the first vertex not on the other ring's boundary.
     let inside = |a: &Ring, b: &Ring| a.0.iter().find(|p| !on_boundary(b, p.x, p.y)).is_some_and(|p| shapefile::ring_contains(b, p.x, p.y));
     let depth: Vec<usize> =
@@ -544,5 +551,14 @@ mod byte_writer_layer_tests {
         let output = write_bytes(&layers[..1], VectorDriver::GeoJSON, &Default::default()).unwrap().unwrap();
         let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(value["features"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn polygons_from_rings_drops_two_vertex_ring_with_distinct_closing_m() {
+        let zm = |x, y, z, m| wbvector::Coord { x, y, z: Some(z), m: Some(m) };
+        let degenerate = vec![zm(0.0, 0.0, 1.0, 0.0), zm(1.0, 1.0, 1.0, 1.0), zm(0.0, 0.0, 1.0, 2.0)];
+        assert_eq!(polygons_from_rings(vec![degenerate]), None);
+        let vertical = vec![zm(0.0, 0.0, 1.0, 0.0), zm(1.0, 1.0, 1.0, 1.0), zm(0.0, 0.0, 0.0, 2.0)];
+        assert!(matches!(polygons_from_rings(vec![vertical]), Some(wbvector::Geometry::Polygon { exterior, .. }) if exterior.0.len() == 3));
     }
 }

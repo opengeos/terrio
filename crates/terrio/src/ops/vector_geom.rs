@@ -620,7 +620,7 @@ fn force_to_polygon(g: Geometry) -> Geometry {
     match g {
         Geometry::Polygon { .. } => g,
         Geometry::LineString(cs) => {
-            let closed = cs.len() >= 3 && cs.first().zip(cs.last()).is_some_and(|(a, b)| a.x == b.x && a.y == b.y);
+            let closed = cs.len() >= 3 && cs.first().zip(cs.last()).is_some_and(|(a, b)| crate::vector::coord_spatial_eq(a, b));
             if closed {
                 Geometry::Polygon { exterior: crate::vector::open_ring(cs), interiors: Vec::new() }
             } else {
@@ -1237,5 +1237,25 @@ mod tests {
             let result = sort(&l, method);
             assert_eq!(result.features[0].fid, 2);
         }
+    }
+
+    #[test]
+    fn force_to_polygon_requires_matching_z_for_closed_linestrings() {
+        let closed_3d = Geometry::LineString(vec![
+            Coord::xyz(0.0, 0.0, 1.0),
+            Coord::xyz(1.0, 0.0, 1.0),
+            Coord::xyz(1.0, 1.0, 1.0),
+            Coord::xyz(0.0, 0.0, 1.0),
+        ]);
+        assert!(matches!(force_to_polygon(closed_3d), Geometry::Polygon { exterior, .. } if exterior.0.len() == 3));
+
+        // Matches GDAL 3.13.3 ogr.ForceToPolygon: differing Z on start and end stays a LineString.
+        let unclosed_3d = Geometry::LineString(vec![
+            Coord::xyz(0.0, 0.0, 1.0),
+            Coord::xyz(1.0, 0.0, 1.0),
+            Coord::xyz(1.0, 1.0, 1.0),
+            Coord::xyz(0.0, 0.0, 0.0),
+        ]);
+        assert_eq!(force_to_polygon(unclosed_3d.clone()), unclosed_3d);
     }
 }
