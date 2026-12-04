@@ -87,8 +87,8 @@ fn explicit_schema(options: &GmlOpenOptions) -> Result<Option<Element>> {
     } else {
         std::fs::read(location).map_err(|e| Error::InvalidArgument(format!("GML: cannot read the XSD schema '{}': {e}", shown())))?
     };
-    let root =
-        xml::parse(&xml::decode(&bytes)).map_err(|e| Error::InvalidArgument(format!("GML: the XSD schema '{}' is not XML: {e}", shown())))?;
+    let root = xml::parse(&xml::decode(&bytes))
+        .map_err(|e| Error::InvalidArgument(format!("GML: the XSD schema '{}' is not XML: {e}", shown())))?;
     if root.name != "schema" {
         return Err(Error::InvalidArgument(format!("GML: the XSD option '{}' is not an XML schema", shown())));
     }
