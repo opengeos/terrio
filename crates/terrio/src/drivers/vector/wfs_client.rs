@@ -238,10 +238,7 @@ fn fetch(url: &str, cap: u64, over_cap_hint: Option<&str>) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         reader.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > cap {
-            return Err(match (crate::http::over_cap(url, cap), over_cap_hint) {
-                (Error::Http(message), Some(hint)) => Error::Http(format!("{message}; {hint}")),
-                (error, _) => error,
-            });
+            return Err(crate::http::over_cap_with_hint(url, cap, over_cap_hint));
         }
         if !(200..300).contains(&status) {
             return Err(if super::is_exception(&bytes) {

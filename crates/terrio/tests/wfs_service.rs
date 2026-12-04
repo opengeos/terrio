@@ -1056,7 +1056,7 @@ fn capabilities_whose_wfs_prefix_names_a_workspace_are_read() {
 /// geoportal2 (EwMapa) advertises no ImplementsResultPaging, as GDAL 3.13.3 requires before
 /// it pages a WFS 2 service: the default read is one request without STARTINDEX.
 #[test]
-fn wfs2_without_advertised_paging_reads_one_unpaged_request() {
+fn unadvertised_paging_reads_one_unpaged_request() {
     let (source, requests) = serve("2.0.0", "no-paging-constraint");
     let options = VectorOpenOptions { layers: vec!["t:roads".into()], max_features: Some(3), ..Default::default() };
     let ds = terrio::open_vector(&source, &options).unwrap();
