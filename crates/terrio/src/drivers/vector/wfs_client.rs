@@ -365,9 +365,13 @@ impl Service {
         let count_default = constraints
             .iter()
             .filter(|n| matches!(n.attr("name"), Some("CountDefault" | "DefaultMaxFeatures")))
-            .find_map(|n| n.child_text("DefaultValue").or_else(|| n.child_text("Value")))
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|n| *n > 0);
+            // The first constraint with a positive count: one saying `unbounded` does not hide it.
+            .find_map(|n| {
+                n.child_text("DefaultValue")
+                    .or_else(|| n.child_text("Value"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .filter(|n| *n > 0)
+            });
         Ok(Self { source: source.to_string(), version, feature_url, schema_url, paging, count_default, types })
     }
 
@@ -903,7 +907,9 @@ pub(crate) fn open(source: &str, options: &VectorOpenOptions) -> Result<VectorDa
         return Err(Error::InvalidArgument("WFS_PAGE_SIZE and WFS_MAX_VECTOR_BYTES must be positive".into()));
     }
     // The fields are public: check what `WfsOpenOptions::set` checks for direct assignments.
-    if let Some(version) = options.wfs.version.as_deref()
+    // Trimmed as `set` trims it.
+    let version = options.wfs.version.as_deref().map(str::trim);
+    if let Some(version) = version
         && !super::VERSIONS.contains(&version)
     {
         return Err(Error::InvalidArgument(format!("WFS_VERSION must be one of {}", super::VERSIONS.join(", "))));
@@ -914,7 +920,7 @@ pub(crate) fn open(source: &str, options: &VectorOpenOptions) -> Result<VectorDa
     {
         return Err(Error::InvalidArgument(format!("WFS_SRSNAME {srs:?} is not a recognized CRS")));
     }
-    let service = Service::load(source, options.wfs.version.as_deref())?;
+    let service = Service::load(source, version)?;
     if service.version.starts_with("1.0") && srs_name.is_some() && options.spatial_filter.is_some() {
         // A WFS 1.0 BBOX carries no CRS: the server would read it in the default SRS.
         return Err(Error::InvalidArgument("WFS_SRSNAME with a spatial filter needs WFS 1.1 or 2.0: a WFS 1.0 BBOX carries no CRS".into()));

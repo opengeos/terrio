@@ -156,6 +156,13 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                         r#"<ows:Constraint name="CountDefault"><ows:NoValues/><ows:DefaultValue>3</ows:DefaultValue></ows:Constraint>"#,
                     );
                 }
+                // A non-numeric default maximum listed first does not hide the numeric one.
+                if mode == "count-default" {
+                    caps = caps.replace(
+                        r#"<ows:Constraint name="CountDefault">"#,
+                        r#"<ows:Constraint name="DefaultMaxFeatures"><ows:NoValues/><ows:DefaultValue>unbounded</ows:DefaultValue></ows:Constraint><ows:Constraint name="CountDefault">"#,
+                    );
+                }
                 // Paging listed only as AllowedValues, with no DefaultValue.
                 if mode == "paging-allowed-values" {
                     caps = caps.replace(
@@ -1173,6 +1180,12 @@ fn wfs_version_option_selects_the_requested_version() {
     direct.wfs.version = Some("1.1.0&x=1".into());
     assert!(matches!(terrio::open_vector(&source, &direct), Err(terrio::Error::InvalidArgument(_))));
     assert!(requests.lock().unwrap().is_empty());
+    // A directly assigned version is trimmed, as `set` trims it.
+    let (source, requests) = serve("1.1.0", "normal");
+    direct.wfs.version = Some(" 1.1.0 ".into());
+    assert_eq!(terrio::open_vector(&source, &direct).unwrap().layers[0].features.len(), 5);
+    let requests = requests.lock().unwrap();
+    assert!(requests.iter().all(|q| q.contains("VERSION=1.1.0") && !q.contains("%20")), "{requests:?}");
 }
 
 /// WFS_SRSNAME replaces the advertised default CRS in GetFeature, its BBOX and CRS checks.
