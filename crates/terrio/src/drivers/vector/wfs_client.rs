@@ -641,7 +641,8 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
         return Err(invalid("DescribeFeatureType returned a different feature namespace"));
     }
     // WFS_SRSNAME replaces the advertised default CRS in requests, bounding boxes and checks.
-    let srs_name = options.wfs.srs_name.as_deref().or(feature.srs.as_deref());
+    // Trimmed as `WfsOpenOptions::set` trims it, for a field assigned directly.
+    let srs_name = options.wfs.srs_name.as_deref().map(str::trim).or(feature.srs.as_deref());
     let mut expected_crs = srs_name.and_then(|s| gml::parse_srs_name(s).ok());
     let model = gml::ApplicationSchema::compile(&schema, feature.name.rsplit(':').next().unwrap_or(&feature.name))?;
     let mut layer = empty_layer(&feature.name, &model, srs_name);
@@ -890,7 +891,7 @@ fn warn_if_bbox_matches_lie_outside(name: &str, layer: &Layer, (xmin, ymin, xmax
     let located = layer.features.iter().filter(|f| f.geometry.as_ref().and_then(|g| g.bbox()).is_some()).count();
     if located > 0 && !layer.features.iter().any(meets) {
         crate::warnings::warn(format!(
-            "WFS: none of the {located} located features {name} returned for the BBOX lies inside it, so a spatial filter on the same box keeps none; \
+            "WFS: none of the {located} located features returned for {name} intersects the BBOX, so a spatial filter on the same box keeps none; \
              one possible cause is coordinates in a different axis order than their CRS label (some MapServer services label \
              northing-first coordinates with a short EPSG: code)"
         ));
@@ -907,7 +908,7 @@ pub(crate) fn open(source: &str, options: &VectorOpenOptions) -> Result<VectorDa
     {
         return Err(Error::InvalidArgument(format!("WFS_VERSION must be one of {}", super::VERSIONS.join(", "))));
     }
-    let srs_name = options.wfs.srs_name.as_deref();
+    let srs_name = options.wfs.srs_name.as_deref().map(str::trim);
     if let Some(srs) = srs_name
         && gml::parse_srs_name(srs).is_err()
     {

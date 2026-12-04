@@ -1178,21 +1178,32 @@ fn wfs_version_option_selects_the_requested_version() {
 /// WFS_SRSNAME replaces the advertised default CRS in GetFeature, its BBOX and CRS checks.
 #[test]
 fn wfs_srsname_option_overrides_the_default_crs() {
-    let (source, requests) = serve("2.0.0", "srsname");
-    let mut options = VectorOpenOptions {
-        layers: vec!["roads".into()],
-        spatial_filter: Some((100000.0, 200000.0, 300000.0, 400000.0)),
-        ..Default::default()
-    };
-    assert!(options.set("WFS_SRSNAME", "urn:ogc:def:crs:EPSG::6708").unwrap());
-    let ds = terrio::open_vector(&source, &options).unwrap();
-    assert_eq!(ds.layers[0].crs_epsg(), Some(6708));
-    let requests = requests.lock().unwrap();
-    let page = requests.iter().find(|q| q.contains("REQUEST=GetFeature")).unwrap();
-    assert!(page.contains("SRSNAME=urn%3Aogc%3Adef%3Acrs%3AEPSG%3A%3A6708"), "{page}");
-    // EPSG:6708 is northing first, as the advertised URN form declares.
-    assert!(page.contains("BBOX=200000%2C100000%2C400000%2C300000%2Curn%3Aogc%3Adef%3Acrs%3AEPSG%3A%3A6708"), "{page}");
-    drop(requests);
+    // Through `set`, and assigned directly with surrounding spaces, which are trimmed alike.
+    for direct in [false, true] {
+        let (source, requests) = serve("2.0.0", "srsname");
+        let mut options = VectorOpenOptions {
+            layers: vec!["roads".into()],
+            spatial_filter: Some((100000.0, 200000.0, 300000.0, 400000.0)),
+            ..Default::default()
+        };
+        if direct {
+            options.wfs.srs_name = Some(" urn:ogc:def:crs:EPSG::6708 ".into());
+        } else {
+            assert!(options.set("WFS_SRSNAME", "urn:ogc:def:crs:EPSG::6708").unwrap());
+        }
+        let ds = terrio::open_vector(&source, &options).unwrap();
+        assert_eq!(ds.layers[0].crs_epsg(), Some(6708));
+        let requests = requests.lock().unwrap();
+        let page = requests.iter().find(|q| q.contains("REQUEST=GetFeature")).unwrap();
+        assert!(
+            page.contains("SRSNAME=urn%3Aogc%3Adef%3Acrs%3AEPSG%3A%3A6708&")
+                || page.ends_with("SRSNAME=urn%3Aogc%3Adef%3Acrs%3AEPSG%3A%3A6708"),
+            "{page}"
+        );
+        // EPSG:6708 is northing first, as the advertised URN form declares.
+        assert!(page.contains("BBOX=200000%2C100000%2C400000%2C300000%2Curn%3Aogc%3Adef%3Acrs%3AEPSG%3A%3A6708"), "{page}");
+        assert!(!page.contains("%20") && !page.contains('+'), "{page}");
+    }
 
     // A WFS 1.0 BBOX carries no CRS, so it cannot follow the override.
     let (source, requests) = serve("1.0.0", "normal");
@@ -1285,7 +1296,7 @@ fn bbox_matches_outside_the_box_as_read_warn() {
         let read = terrio::open_vector(&source, &options).unwrap().layers[0].features.len();
         let warnings = terrio::warnings::take();
         assert!(requests.lock().unwrap().iter().any(|q| q.contains("BBOX=")), "{bbox:?}");
-        let warned = warnings.iter().any(|w| w.contains("returned for the BBOX lies inside it"));
+        let warned = warnings.iter().any(|w| w.contains("intersects the BBOX"));
         // The mock ignores BBOX, returning its five features either way.
         assert_eq!(read, 5);
         assert_eq!(warned, warns, "{bbox:?} {warnings:?}");
@@ -1297,5 +1308,5 @@ fn bbox_matches_outside_the_box_as_read_warn() {
     terrio::warnings::take();
     assert_eq!(terrio::open_vector(&source, &options).unwrap().layers[0].features.len(), 5);
     let warnings = terrio::warnings::take();
-    assert!(!warnings.iter().any(|w| w.contains("returned for the BBOX")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("intersects the BBOX")), "{warnings:?}");
 }
