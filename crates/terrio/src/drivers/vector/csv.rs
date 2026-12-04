@@ -584,6 +584,8 @@ impl CsvScan {
             Some(c) if self.x_col.is_none() => c.srid,
             _ => SridScan::Unseen,
         };
+        // An explicit CRS comes first: the SRIDs then decide nothing and are not reported.
+        let srid = if options.crs.is_some() { SridScan::Unseen } else { srid };
         let srid_crs = match srid {
             SridScan::Same(code) => match SpatialRef::from_epsg(code) {
                 Ok(crs) => SridCrs::Epsg(crs),
@@ -609,9 +611,8 @@ impl CsvScan {
             }
             SridScan::Unseen | SridScan::Plain => SridCrs::Undecided,
         };
-        // An explicit CRS comes first; SRIDs that decide leave neither a `.prj` sidecar nor the
-        // WGS 84 inference to apply.
-        let srids_decide_crs = options.crs.is_none() && !matches!(srid_crs, SridCrs::Undecided);
+        // SRIDs that decide leave neither a `.prj` sidecar nor the WGS 84 inference to apply.
+        let srids_decide_crs = !matches!(srid_crs, SridCrs::Undecided);
         match (&options.crs, srid_crs) {
             (Some(crs), _) => crs.apply_to_layer(&mut layer),
             (None, SridCrs::Epsg(crs)) => crs.apply_to_layer(&mut layer),
@@ -1061,9 +1062,18 @@ mod tests {
             assert!(l.features[0].geometry.is_some(), "{malformed}");
             assert!(crate::warnings::take().iter().any(|w| w.contains("not a valid SRID")), "{malformed}");
         }
-        // An explicit CRS takes precedence.
+        // An explicit CRS takes precedence, and the SRIDs are then not reported.
         let options = CsvOptions { crs: Some(SpatialRef::from_epsg(2177).unwrap()), ..Default::default() };
-        assert_eq!(parse("WKT\nSRID=2180;POINT (1 2)\n", "t", &options).unwrap().crs_epsg(), Some(2177));
+        crate::warnings::take();
+        for text in [
+            "WKT\nSRID=2180;POINT (1 2)\n",
+            "WKT\nSRID=2180;POINT (1 2)\nSRID=2177;POINT (1 2)\n",
+            "WKT\nSRID=abc;POINT (1 2)\n",
+            "WKT\nSRID=999999;POINT (1 2)\n",
+        ] {
+            assert_eq!(parse(text, "t", &options).unwrap().crs_epsg(), Some(2177), "{text}");
+            assert!(crate::warnings::take().is_empty(), "{text}");
+        }
     }
 
     #[test]
