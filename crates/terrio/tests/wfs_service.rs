@@ -146,6 +146,10 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                 if mode == "workspace-wfs-ogc" {
                     caps = caps.replace("<Name>t:", "<Name>wfs:");
                 }
+                // `wfs` bound on each Name to the WFS namespace spelled with HTTPS.
+                if mode == "workspace-wfs-ogc-https" {
+                    caps = caps.replace("<Name>t:", r#"<Name xmlns:wfs="https://www.opengis.net/wfs/2.0">wfs:"#);
+                }
                 if matches!(mode, "count-default" | "capped-matched") {
                     caps = caps.replace(
                         r#"<ows:Constraint name="ImplementsResultPaging"><ows:DefaultValue>TRUE</ows:DefaultValue></ows:Constraint>"#,
@@ -1048,7 +1052,7 @@ fn feature_type_prefixes_unbound_in_capabilities_use_the_schema_namespace() {
 /// capabilities root, which GDAL 3.13.3 accepts by ignoring its namespace.
 #[test]
 fn capabilities_whose_wfs_prefix_names_a_workspace_are_read() {
-    for mode in ["workspace-wfs", "workspace-wfs-ogc"] {
+    for mode in ["workspace-wfs", "workspace-wfs-ogc", "workspace-wfs-ogc-https"] {
         for version in ["1.1.0", "2.0.0"] {
             let (source, _) = serve(version, mode);
             let info = serde_json::to_value(terrio::info::info_path(&source, &Default::default()).unwrap()).unwrap();

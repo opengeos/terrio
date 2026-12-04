@@ -444,7 +444,7 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
             let kml_output = kml_output.is_some_and(|d| d.holds_style_table());
             let style_table = if kml_output { v.style_table.clone() } else { Vec::new() };
             let source = if kml_output { v.layers } else { v.into_resolved_layers() };
-            // A WFS BBOX that matched features which the local --spat filter then drops points to
+            // A WFS BBOX that matched features which the local --spat filter then drops all: often
             // coordinates whose axis order differs from their CRS label.
             let bbox_matches: Option<Vec<usize>> =
                 a.vector.wfs_bbox_only(&a.input).then(|| source.iter().map(|l| l.features.len()).collect());
@@ -453,8 +453,8 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
                 if *matched > 0 && layer.features.is_empty() {
                     eprintln!(
                         "terrio: warning: WFS: --spat kept none of the {matched} features the server matched for its BBOX in {}; \
-                         the coordinates may not follow the axis order of their CRS label (some MapServer \
-                         services label northing-first coordinates with a short EPSG: code)",
+                         one possible cause is coordinates in a different axis order than their CRS label (some \
+                         MapServer services label northing-first coordinates with a short EPSG: code)",
                         layer.name
                     );
                 }

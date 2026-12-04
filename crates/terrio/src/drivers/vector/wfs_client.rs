@@ -103,9 +103,11 @@ struct Service {
     types: Vec<FeatureType>,
 }
 
-/// A namespace of the OGC service schemas (WFS, OWS, GML, FES), never an application's.
+/// A namespace of the OGC service and encoding schemas (WFS, WMS, OWS, GML, OGC filter, FES)
+/// under `www.opengis.net`, over HTTP or HTTPS, which no feature type defines.
 fn is_ogc_namespace(uri: &str) -> bool {
-    uri.strip_prefix("http://www.opengis.net/").is_some_and(|rest| {
+    let rest = uri.strip_prefix("http://www.opengis.net/").or_else(|| uri.strip_prefix("https://www.opengis.net/"));
+    rest.is_some_and(|rest| {
         let family = rest.split('/').next().unwrap_or(rest);
         matches!(family, "wfs" | "ows" | "gml" | "ogc" | "fes" | "wms")
     })
