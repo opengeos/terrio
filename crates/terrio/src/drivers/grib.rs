@@ -516,15 +516,12 @@ impl Source {
             return None;
         }
         let file_len = self.store.file_len();
-        crate::block_cache::get(self.handle.id(), b, BAND_CHUNK).filter(|c| self.covers_in(c, rows.clone(), file_len))
+        crate::block_cache::get(self.handle.id(), b, BAND_CHUNK).filter(|c| Self::covers(c, rows.clone(), file_len))
     }
 
-    /// Whether a cached chunk holds the rows `rows` of its band, as [`Self::cached`] requires.
-    fn covers(&self, c: &crate::block_cache::CachedChunk, rows: std::ops::Range<usize>) -> bool {
-        self.covers_in(c, rows, self.store.file_len())
-    }
-
-    fn covers_in(&self, c: &crate::block_cache::CachedChunk, rows: std::ops::Range<usize>, file_len: usize) -> bool {
+    /// Whether a cached chunk holds the rows `rows` of its band, of a file of `file_len` bytes, as
+    /// [`Self::cached`] requires.
+    fn covers(c: &crate::block_cache::CachedChunk, rows: std::ops::Range<usize>, file_len: usize) -> bool {
         grid_of(c).is_some_and(|g| g.holds(rows)) && point_count(c.dims.0, c.dims.1, file_len).is_ok()
     }
 
@@ -745,11 +742,12 @@ impl crate::cog::WindowSource for Source {
             // A reader that will not keep what it decodes (its fetches crossed origins or changed
             // settings) claims nothing, so no reader waits for a band that never reaches the cache.
             let shared = self.may_keep_shared();
+            let file_len = self.store.file_len();
             missing.retain(|&b| {
                 if !shared || !self.keeps_whole(b, share) {
                     return true;
                 }
-                match crate::block_cache::claim(self.handle.id(), b, BAND_CHUNK, |c| self.covers(c, rows.clone())) {
+                match crate::block_cache::claim(self.handle.id(), b, BAND_CHUNK, |c| Self::covers(c, rows.clone(), file_len)) {
                     Some(claim) => {
                         claims.push(claim);
                         true

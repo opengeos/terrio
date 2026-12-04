@@ -262,7 +262,7 @@ struct Cache {
     /// The handles the open readers of a file version share (see [`Handle::of_file`] and
     /// [`Handle::of_remote`]), and how many readers hold each.
     #[cfg(feature = "grib")]
-    shared: BTreeMap<Version, (u64, usize)>,
+    shared: BTreeMap<SharedFile, (u64, usize)>,
     /// The chunks that readers are decoding now, by `(handle, ifd, chunk)`, and the thread
     /// decoding each (see [`claim`]), in the process `decoding_pid` (on Unix, where a process
     /// can fork).
@@ -394,7 +394,7 @@ impl Cache {
 
     /// The handle of a file version's readers, which one more reader holds now.
     #[cfg(feature = "grib")]
-    fn share(&mut self, version: Version) -> u64 {
+    fn share(&mut self, version: SharedFile) -> u64 {
         let (handle, readers) = self.shared.entry(version).or_insert_with(|| (new_handle(), 0));
         *readers += 1;
         *handle
@@ -414,7 +414,7 @@ impl Cache {
 
     /// Gives back a reader's hold on a file version's handle: the last one drops its chunks.
     #[cfg(feature = "grib")]
-    fn unshare(&mut self, version: &Version) {
+    fn unshare(&mut self, version: &SharedFile) {
         let Some((handle, readers)) = self.shared.get_mut(version) else { return };
         *readers -= 1;
         if *readers == 0 {
@@ -590,7 +590,7 @@ const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 /// file as the process-wide cache of remote files keys it, and how they decode it (`variant`).
 #[cfg(feature = "grib")]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Version {
+enum SharedFile {
     File(FileVersion),
     /// A remote file's [`crate::http::RangeReader::sharing_key`] and length.
     #[cfg(remote)]
@@ -654,7 +654,7 @@ impl FileVersion {
 #[cfg(feature = "grib")]
 pub(crate) struct Handle {
     id: u64,
-    shared: Option<Version>,
+    shared: Option<SharedFile>,
 }
 
 #[cfg(feature = "grib")]
@@ -675,7 +675,7 @@ impl Handle {
     /// the bands its readers decoded before it. `opened` is captured before reading metadata,
     /// so time spent indexing cannot make a recently changed file eligible for sharing.
     pub(crate) fn of_file(metadata: &std::fs::Metadata, variant: u64, opened: std::time::SystemTime) -> Self {
-        Self::of_version(FileVersion::of(metadata, variant).filter(|v| v.settled(opened)).map(Version::File))
+        Self::of_shared_file(FileVersion::of(metadata, variant).filter(|v| v.settled(opened)).map(SharedFile::File))
     }
 
     /// The handle the open readers of a remote file share, given the key of the file a reader
@@ -688,11 +688,11 @@ impl Handle {
     /// remote files no longer holds the original's bytes (no validator such as an ETag is kept).
     #[cfg(remote)]
     pub(crate) fn of_remote(key: Option<String>, len: u64, variant: u64) -> Self {
-        Self::of_version(key.map(|key| Version::Remote { key, len, variant }))
+        Self::of_shared_file(key.map(|key| SharedFile::Remote { key, len, variant }))
     }
 
     /// The handle the open readers of `version` share, or one of the reader's own without one.
-    fn of_version(version: Option<Version>) -> Self {
+    fn of_shared_file(version: Option<SharedFile>) -> Self {
         match version {
             Some(version) => Self { id: cache().share(version.clone()), shared: Some(version) },
             None => Self::new(),
@@ -977,19 +977,19 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f");
         std::fs::write(&path, b"one").unwrap();
-        let version = |variant| FileVersion::of(&std::fs::File::open(&path).unwrap().metadata().unwrap(), variant).map(Version::File);
-        let (a, b) = (Handle::of_version(version(0)), Handle::of_version(version(0)));
+        let version = |variant| FileVersion::of(&std::fs::File::open(&path).unwrap().metadata().unwrap(), variant).map(SharedFile::File);
+        let (a, b) = (Handle::of_shared_file(version(0)), Handle::of_shared_file(version(0)));
         assert_eq!(a.id(), b.id());
-        assert_ne!(Handle::of_version(version(1)).id(), a.id());
+        assert_ne!(Handle::of_shared_file(version(1)).id(), a.id());
         insert(a.id(), 0, 0, chunk(100, 1), (1, 1));
         drop(a);
         assert!(contains(b.id(), 0, 0), "a reader is left");
         let id = b.id();
         drop(b);
         assert!(!contains(id, 0, 0), "no reader is left");
-        let c = Handle::of_version(version(0));
+        let c = Handle::of_shared_file(version(0));
         std::fs::write(&path, b"other").unwrap();
-        assert_ne!(Handle::of_version(version(0)).id(), c.id());
+        assert_ne!(Handle::of_shared_file(version(0)).id(), c.id());
         let own = Handle::new();
         insert(own.id(), 0, 0, chunk(100, 1), (1, 1));
         let id = own.id();
