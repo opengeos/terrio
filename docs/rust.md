@@ -841,6 +841,23 @@ terrio is heading for a stable 1.0 API. What to rely on, and the decisions behin
 - **Minimum supported Rust version**: 1.90, raised only when needed, never to a release less
   than six months old (see [Contributing](contributing.md#minimum-supported-rust-version)).
 
+## Huge pages
+
+On Linux, terrio's Python package and its `terrio` command allocate through
+`terrio::HugePageAllocator`, which advises buffers of 4 MiB or more to use transparent huge pages,
+as NumPy does for its arrays. Under the kernel's THP `madvise` mode (the default of some
+distributions), a large raster buffer is otherwise backed by 4 KiB pages, with a page fault every
+4 KiB on its first write. The library does not choose a program's allocator; a Rust program opts
+in with:
+
+```rust
+#[global_allocator]
+static ALLOCATOR: terrio::HugePageAllocator = terrio::HugePageAllocator;
+```
+
+Elsewhere than Linux it is the system allocator. Programs that read JPEG 2000 in WebAssembly need
+`terrio::NullSafeAllocator` (below) instead.
+
 ## WebAssembly
 
 The library builds for `wasm32-unknown-unknown`, with any features; network access and

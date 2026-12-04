@@ -175,6 +175,12 @@ fn is_c_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
+/// `CPLGetValueType`'s leading-zero rule, on the bytes after any sign: a zero followed by
+/// anything but a decimal point (or the end) makes the value text.
+fn zero_led(digits: &[u8]) -> bool {
+    digits.first() == Some(&b'0') && !matches!(digits.get(1), None | Some(0) | Some(b'.'))
+}
+
 /// `CPLGetValueType`: whether a string is an integer, a real or other text.
 fn value_type(s: &str) -> ValueType {
     let b = s.as_bytes();
@@ -189,7 +195,7 @@ fn value_type(s: &str) -> ValueType {
         i += 1;
     }
     let at = |k: usize| b.get(k).copied().unwrap_or(0);
-    if at(i) == b'0' && at(i + 1) != 0 && at(i + 1) != b'.' {
+    if zero_led(&b[i..]) {
         return ValueType::String;
     }
     let (mut dot, mut exponent, mut last_exponent, mut real, mut mantissa) = (false, false, false, false, false);
@@ -236,6 +242,15 @@ fn value_type(s: &str) -> ValueType {
         return ValueType::String;
     }
     if real { ValueType::Real } else { ValueType::Integer }
+}
+
+/// A number GDAL types as text because it is written with a leading zero (`0025`, `-007`), as
+/// `CPLGetValueType` does: a zero followed by anything but a decimal point. `0`, `0.5` and
+/// non-numeric text are not.
+pub(crate) fn has_leading_zero(v: &str) -> bool {
+    let t = v.trim_matches(|c: char| c.is_ascii() && is_c_space(c as u8));
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    zero_led(digits.as_bytes()) && t.parse::<f64>().is_ok()
 }
 
 /// C's `atoll` (`strtoll`): the leading integer, clamped to 64 bits, 0 when there is none.
@@ -536,6 +551,22 @@ pub(crate) fn list_value(subs: &[Sub<'_>], s: State) -> FieldValue {
     FieldValue::Text(String::from_utf8(out).unwrap_or_default())
 }
 
+/// A string list holding each value's text as the document gives it, leading spaces included,
+/// for `GML_FIELDTYPES=ALWAYS_STRING`; [`list_value`] trims them as GDAL does.
+pub(crate) fn verbatim_string_list(subs: &[Sub<'_>]) -> FieldValue {
+    if subs.first().is_none_or(|sub| *sub == Sub::Nil) {
+        return FieldValue::Null;
+    }
+    let values: Vec<&str> = subs
+        .iter()
+        .map(|sub| match sub {
+            Sub::Nil => NULL_MARKER,
+            Sub::Text(text) => text,
+        })
+        .collect();
+    FieldValue::Text(serde_json::to_string(&values).unwrap_or_default())
+}
+
 /// The type of a property GDAL reads from an application schema (`GMLParseFeatureType` and
 /// `GetSimpleTypeProperties`), for the types it lists: from the element's `type`, from a
 /// top-level `simpleType` it names, or from the element's own `simpleType`, by the (unprefixed)
@@ -636,6 +667,16 @@ mod tests {
             ("abc", ValueType::String),
         ] {
             assert_eq!(value_type(v), t, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn numbers_with_leading_zeros_are_text() {
+        for v in ["0025", " 0103 ", "-007", "00.5", "01e3"] {
+            assert!(has_leading_zero(v), "{v:?}");
+        }
+        for v in ["0", "0.15", "25", "-0.5", "abc", "0x10", "2020-01-01", "08:30:00", ""] {
+            assert!(!has_leading_zero(v), "{v:?}");
         }
     }
 

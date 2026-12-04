@@ -78,6 +78,14 @@ them, a quarter of the cache at a time for longer rows; past a jump in a chain o
 then runs twice as long each time it goes on in order. A `-wal` file beside a remote GeoPackage is
 not read. `terrio.open_vector`, `terrio.sql` and a GeoPackage's tiles download the file first.
 
+A FlatGeobuf file at a URL whose file name ends in `.fgb`, converted by `terrio convert` or
+`terrio.convert` to an output written as a stream, is downloaded once without its spatial index
+(its first bytes, then its features in one request) to a temporary file, which the conversion
+reads a chunk of features at a time; `--spat` filters the features as they are read. A library
+read given a spatial filter (`VectorOpenOptions::spatial_filter`) reads the index by range requests
+and fetches only the features found. `terrio.open_stream` and `terrio.open_vector` download the
+whole file first.
+
 ```sh
 # A 30 GB archive of terrain tiles: the header and one tile for info, a few tiles for a window.
 terrio info https://r2-public.protomaps.com/protomaps-sample-datasets/terrarium_z9.pmtiles
@@ -348,6 +356,28 @@ Handshake signatures are still validated. The option is off by default, takes
 precedence over `TERRIO_HTTP_CAINFO`, and connections and cached bytes made under
 it never mix with verified ones. **Warning:** with it set, any server can
 impersonate any host, so only use it against servers you control.
+
+### Servers with legacy TLS
+
+Native HTTPS uses rustls, which speaks TLS 1.3, and TLS 1.2 with ECDHE key exchange and
+AES-GCM or ChaCha20-Poly1305 cipher suites. It has no setting that lowers this, so some
+servers that OpenSSL reaches cannot be read natively:
+
+| The server needs | OpenSSL 3 | terrio's error says |
+|---|---|---|
+| TLS 1.0 or 1.1 | `SECLEVEL=0` | the server refused TLS 1.2 and 1.3 |
+| CBC, static RSA or finite-field DHE cipher suites only | default | the server shares no cipher suite, or closed the connection during the TLS handshake |
+| SHA-1 handshake signatures | `SECLEVEL=0` | the server shares no cipher suite |
+| An RSA key shorter than 2048 bits | `SECLEVEL=1` | a signature of the server did not verify |
+| A certificate chain signed with SHA-1 or MD5 | `SECLEVEL=0` | a certificate is signed with SHA-1 |
+
+The last case alone can be read natively, with `TERRIO_HTTP_UNSAFESSL=YES`, which skips
+certificate verification altogether (see the warning above). For the others, ask the server's
+operator for TLS 1.2 or 1.3 with modern cipher suites, read the server through a
+TLS-terminating proxy on a trusted network (a local `stunnel` or `nginx` that connects to the
+server with OpenSSL and serves plain HTTP or modern TLS to terrio), or use a terrio built with
+the `gdal` feature and a `GDAL:` path, whose curl and OpenSSL take their usual settings (an
+`OPENSSL_CONF` file with `CipherString = DEFAULT@SECLEVEL=1`, say).
 
 Redirects are followed, up to 10 of them. `TERRIO_HTTP_FOLLOW_CROSS_ORIGIN=NO` keeps the
 requests of a read on the origin of its URL (scheme, host and port): a redirect to another origin

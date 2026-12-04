@@ -55,6 +55,8 @@ pub struct Args {
     /// FIELD_TYPES, the geometry column options of CSV; Shapefile:
     /// ORGANIZE_POLYGONS, the methods of GDAL's OGR_ORGANIZE_POLYGONS; PMTiles, MBTiles and MVT:
     /// ZOOM_LEVEL, CLIP; WFS: WFS_PAGE_SIZE, WFS_PAGING, WFS_MAX_VECTOR_BYTES;
+    /// GML: SWAP_COORDINATES, INVERT_AXIS_ORDER_IF_LAT_LONG, GML_FIELDTYPES, XSD (not accepted in
+    /// MCP tool calls);
     /// HECRAS: MESHES, GEOMETRY_POLICY, CELL_SUMMARIES, FACE_SUMMARIES,
     /// CELL_ATTRIBUTES, FACE_ATTRIBUTES, CELL_SERIES, FACE_SERIES, CELL_MAXIMUM, CELL_MINIMUM,
     /// FACE_MAXIMUM, FACE_MINIMUM, TIME_STEP, XS_SUMMARIES, XS_RESULTS, XS_PROFILE, XS_GEOMETRY,
@@ -163,6 +165,7 @@ fn stream_options(a: &Args) -> terrio::Result<Option<terrio::stream::ConvertOpti
         ..Default::default()
     };
     for (k, v) in key_values(&a.open_options)? {
+        super::check_mcp_open_option(k)?;
         if !open.set(k, v)? {
             return Err(terrio::Error::InvalidArgument(format!("unknown open option '{k}'")));
         }
@@ -335,6 +338,7 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
             ..Default::default()
         };
         for (k, v) in key_values(&a.open_options)? {
+            super::check_mcp_open_option(k)?;
             if !options.set(k, v)? {
                 return Err(terrio::Error::InvalidArgument(format!("unknown open option '{k}'")));
             }

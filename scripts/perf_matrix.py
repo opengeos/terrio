@@ -855,7 +855,8 @@ class GeoParquet:
             access: The access pattern.
 
         Returns:
-            `need_bytes` (and what the reader needs), or `None` when the access does not apply.
+            `need_bytes` and `separated_xy` (whether the geometry's coordinates are in GeoArrow's
+            separated encoding: the geometry column has more than one leaf, GDAL's own test).
         """
         import pyarrow.parquet as pq
 
@@ -884,7 +885,9 @@ class GeoParquet:
                     continue
             keep = [n for n in names if n.split(".")[0] in (gcol, *cls.COLUMNS)] if access == "columns" else names
             need += sum(cols[n].total_compressed_size for n in keep)
-        return {"need_bytes": need}
+        # GeoArrow's separated encoding: the coordinates in x and y leaves (points and polygons)
+        separated = sum(n.split(".")[0] == gcol for n in names) >= 2
+        return {"need_bytes": need, "separated_xy": separated}
 
     @classmethod
     def reader(cls, tool: str, access: str, meta: dict):
@@ -926,6 +929,21 @@ class GeoParquet:
             def where(p):
                 layer = p.rsplit("/", 1)[-1].removesuffix(".parquet")
                 return pa.table(terrio.sql(p, f"SELECT * FROM {layer} WHERE {cls.WHERE}"))
+
+            items = [where]
+        elif access == "where" and meta.get("separated_xy"):
+            # GDAL's optimized filter drops every row group of separated coordinates when no
+            # spatial filter is set: it tests their x/y statistics against an unset envelope
+            # (GDAL 3.13.3, point and polygon fixtures). Its generic filter returns the rows.
+            # The option is process-wide: this relies on the `where` read running alone in its
+            # worker (`threads4` covers bbox reads only).
+            def where(p):
+                prev = po.get_gdal_config_option("OGR_PARQUET_OPTIMIZED_ATTRIBUTE_FILTER")
+                po.set_gdal_config_options({"OGR_PARQUET_OPTIMIZED_ATTRIBUTE_FILTER": "NO"})
+                try:
+                    return read(p, where=cls.WHERE)
+                finally:
+                    po.set_gdal_config_options({"OGR_PARQUET_OPTIMIZED_ATTRIBUTE_FILTER": prev})
 
             items = [where]
         elif access == "where":

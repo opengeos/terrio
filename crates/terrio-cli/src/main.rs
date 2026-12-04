@@ -2,6 +2,12 @@
 
 use std::process::ExitCode;
 
+/// Large buffers backed by transparent huge pages, as in the Python package: see
+/// [`terrio::HugePageAllocator`].
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: terrio::HugePageAllocator = terrio::HugePageAllocator;
+
 fn main() -> ExitCode {
     // Exit quietly when the reader of our output goes away (`terrio formats | head`).
     #[cfg(unix)]

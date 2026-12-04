@@ -613,7 +613,9 @@ struct VectorOpenOptions {
 /// (its extension tells the format when the content does not); `options` takes `layers` (names)
 /// `skipFeatures` and `maxFeatures` (a range per selected layer), and `openOptions`,
 /// the driver's open options by their GDAL names: the CSV and XLSX options, the
-/// tile archive options and those of the HECRAS driver for HEC-RAS geometry and plan HDF files
+/// tile archive options, the GML options (`SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`,
+/// `GML_FIELDTYPES`; `XSD` needs a file system or the `remote` feature, which this build lacks)
+/// and those of the HECRAS driver for HEC-RAS geometry and plan HDF files
 /// (`CELL_SUMMARIES`, `TIME_STEP`, ...). A list option takes a comma-separated string or an
 /// array of names.
 ///

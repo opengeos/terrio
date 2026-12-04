@@ -205,7 +205,7 @@ pub(crate) fn read(path: &str, driver: VectorDriver, options: &VectorOpenOptions
             None if options.has_range() => shapefile::read_range(path, options.skip_features, options.max_features, &options.shapefile)?,
             None => shapefile::read(path, &options.shapefile)?,
         }],
-        VectorDriver::GML => gml::read(path)?,
+        VectorDriver::GML => gml::read_with_options(path, &options.gml).map_err(|e| gml::keep_native(e, &options.gml))?,
         VectorDriver::GPX => gpx::read(path)?,
         VectorDriver::KML => kml::read(path)?,
         VectorDriver::KMZ => kml::read_kmz(path)?,
@@ -213,7 +213,7 @@ pub(crate) fn read(path: &str, driver: VectorDriver, options: &VectorOpenOptions
         VectorDriver::MapInfo if crate::formats::extension(path).as_deref() == Some("tab") => vec![tab::read(path)?],
         VectorDriver::MapInfo => vec![mapinfo::read(path)?],
         #[cfg(feature = "osm")]
-        VectorDriver::OSM => osm::read(path)?,
+        VectorDriver::OSM => osm::read(path, &options.layers)?,
         #[cfg(feature = "hecras")]
         VectorDriver::HECRAS => crate::drivers::hecras::driver::read(path, options)?,
         _ => return Ok(None),
@@ -287,13 +287,13 @@ pub(crate) fn read_bytes(bytes: Vec<u8>, name: &str, driver: VectorDriver, optio
         VectorDriver::XLSX => xlsx::parse_named(bytes, &options.layers, &options.xlsx, Some(name))?,
         #[cfg(feature = "parquet")]
         VectorDriver::Parquet => vec![geoparquet::parse(bytes, stem)?],
-        VectorDriver::GML => gml::parse(&xml::parse(&xml::decode(&bytes))?, None)?,
+        VectorDriver::GML => gml::parse_bytes(&bytes, &options.gml).map_err(|e| gml::keep_native(e, &options.gml))?,
         VectorDriver::GPX => gpx::parse(&xml::decode(&bytes))?,
         VectorDriver::KML => kml::parse(&xml::decode(&bytes), stem)?,
         VectorDriver::KMZ => kml::parse_kmz(bytes, stem)?,
         VectorDriver::TopoJSON => topojson::parse(&bytes)?,
         #[cfg(feature = "osm")]
-        VectorDriver::OSM => osm::parse(bytes)?,
+        VectorDriver::OSM => osm::parse(bytes, &options.layers)?,
         #[cfg(feature = "sqlite")]
         VectorDriver::GPKG => gpkg_read::parse(bytes, &[])?,
         #[cfg(feature = "hecras")]

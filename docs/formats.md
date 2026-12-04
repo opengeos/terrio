@@ -1039,8 +1039,57 @@ and coordinates. GeoJSON and TopoJSON refuse an unresolved CRS name before
 creating output because their name-only metadata cannot preserve the definition.
 
 Older Terrio versions wrote XY coordinates under northing-first projected EPSG URNs. Such
-files need their `srsName` changed to the short `EPSG:` form before reading; the current reader
-honors the declared authority order and cannot distinguish those old files from valid GML.
+files can be read with `--oo SWAP_COORDINATES=NO` (see below; the warning that their coordinates
+stay in file order is expected for them, and their CRS is correct), or with their `srsName` changed
+to the short `EPSG:` form; the automatic axis handling honors the declared authority order and
+cannot distinguish those old files from valid GML.
+
+### GML open options
+
+GML documents take GDAL's GML open options, by their GDAL names, through `terrio convert --oo`
+and `terrio info --oo` (and so MCP), Python's `options` on `open_vector` and `info`, JavaScript's
+`openOptions` on `openVector`, and Rust's `VectorOpenOptions::gml` (`terrio::GmlOpenOptions`). They
+apply to GML files, GML bytes and GML documents read from a URL (a direct GetFeature URL
+included). The `WFS:` service driver does not take them yet and refuses them with an error. In a build with the `gdal` feature, a GML
+document terrio refuses is retried through GDAL (or the `TERRIO_WBVECTOR_FALLBACK` reader) only
+under the default options: those readers would ignore options set here, so with any of them set
+the refusal is returned instead.
+
+| Option | Values | Meaning |
+|---|---|---|
+| `SWAP_COORDINATES` | `AUTO` (default), `YES`, `NO` | `AUTO` swaps a layer's coordinates when its `srsName` declares authority order (a URN or an OGC `/def/crs/` URL) and the CRS is north/east or latitude/longitude. `YES` swaps the first two coordinates of every geometry, whatever its `srsName` says or lacks; `NO` never swaps. |
+| `INVERT_AXIS_ORDER_IF_LAT_LONG` | `YES` (default), `NO` | With `NO`, `SWAP_COORDINATES=AUTO` does not swap: coordinates keep the file's order. A layer whose authority-order coordinates stay in file order this way (or with `SWAP_COORDINATES=NO`) is read with a warning: unless the file wrote them east/north, its CRS no longer describes their order. |
+| `GML_FIELDTYPES` | `AUTO` (default), `ALWAYS_STRING` | `ALWAYS_STRING` reads every attribute as a String field holding the element's text exactly as the document gives it: `0025` stays `0025`, `0.1500` stays `0.1500`, and surrounding spaces are kept. An empty element is null. A property repeated in a feature is a `StringList` whose items keep their text the same way. |
+| `XSD` | path or HTTP(S) URL | The application schema to use instead of the `.xsd` file next to the document (and for bytes and URLs, which have none). A schema that cannot be read is an error (an argument error for a path, an HTTP error for a URL that cannot be fetched or is answered with an error status); one that does not describe a feature type falls back to inference with a warning. A relative path resolves against the working directory, not the document's directory. A local schema must be a regular file; the `.xsd` next to a document gets the same checks, and one they refuse is skipped with a warning. A schema is read up to 16 MiB, and neither a parse error nor the warning for a schema that does not describe a feature type quotes its text. URLs need the `remote` feature; WebAssembly builds have no file system for paths. |
+
+`XSD` is an explicit read, like an input path or URL: a URL goes through the same HTTP client,
+TLS, proxy and redirect settings as an input URL, and a path is not confined to a directory, as
+input paths are not. The driver allow-list (`TERRIO_ALLOWED_DRIVERS`) does not apply to it, and its
+errors say whether the location could be read and parsed. Services
+that pass untrusted option dictionaries (an MCP host, a web service) should allowlist the
+options they accept, and leave `XSD` out unless callers may read files and URLs. Restricted MCP tool calls
+(`terrio mcp`) refuse `XSD`; the browser UI's runs accept it.
+
+`GML_SWAP_COORDINATES` and `GML_INVERT_AXIS_ORDER_IF_LAT_LONG`, GDAL's configuration option
+names, are accepted as aliases. To fix servers that write EPSG:2176-2180 northing first under a
+short `EPSG:` name, or that declare the wrong CRS, combine the options with `--s-srs`, which
+replaces the source CRS before `--t-srs` reprojects:
+
+```sh
+terrio convert parcels.gml parcels.gpkg --oo SWAP_COORDINATES=YES --s-srs EPSG:2180 --t-srs EPSG:4326
+terrio convert parcels.gml parcels.csv --oo GML_FIELDTYPES=ALWAYS_STRING --oo XSD=describe_feature_type.xsd
+```
+
+Differences from GDAL (compared with 3.12.1): GDAL takes `GML_FIELDTYPES` only as a configuration option
+and applies it only to fields found without a schema, keeping the types a schema declares; terrio
+makes every field a string, schema or not, so that declared decimals keep their source text.
+GDAL also drops an attribute's leading spaces, which `ALWAYS_STRING` keeps. With
+`INVERT_AXIS_ORDER_IF_LAT_LONG=NO`, GDAL reports the CRS with its authority axis mapping;
+terrio layers always use the traditional GIS order, so the coordinates no longer follow the
+layer's CRS: override it with `--s-srs` in the same conversion that reprojects with `--t-srs`
+(`--a-srs` assigns the output CRS after any reprojection, so use it only in a conversion that
+does not reproject). Without a schema,
+a number written with a leading zero (`0025`) is text, as in GDAL.
 
 ### GML list properties
 
