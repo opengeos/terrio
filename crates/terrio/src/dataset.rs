@@ -1550,8 +1550,8 @@ fn open_local(path: &str, options: &VectorOpenOptions) -> Result<Dataset> {
         if let Some(driver) = driver {
             let result = read_vector_local(path, driver, options);
             // A GeoJSON or GML document its reader refuses goes on to the `wbvector` fallback when
-            // that is allowed.
-            let to_fallback = matches!(found, Some("GeoJSON" | "GML"))
+            // that is allowed; GML only under default GML options, which the fallback ignores.
+            let to_fallback = (found == Some("GeoJSON") || (found == Some("GML") && options.gml.first_set().is_none()))
                 && wbvector_fallback_allowed()
                 && result.as_ref().is_err_and(|e| !e.is_resource_refusal() && !crate::drivers::vector::geojson::is_crs_refusal(e));
             match result {
