@@ -93,14 +93,14 @@ impl VectorArgs {
     }
 
     /// The `--spat` rectangle, for the drivers of `input` that can skip features outside it
-    /// while reading (GeoPackage, GeoParquet), when it is in the layer's CRS.
+    /// while reading (GeoPackage, GeoParquet, OAPIF, WFS), when it is in the layer's CRS.
     pub fn spatial_hint(&self, input: &str) -> Option<(f64, f64, f64, f64)> {
         self.to_options(None).ok()?.read_filter(input)
     }
 
-    /// Bound OAPIF reads only when no earlier row filter can change the requested limit.
+    /// Bound OAPIF and WFS reads only when no earlier row filter can change the requested limit.
     pub fn source_limit(&self, input: &str) -> Option<usize> {
-        let service = input.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("OAPIF:"));
+        let service = input.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("OAPIF:")) || terrio::is_wfs_service(input);
         if service && self.where_clause.is_none() && self.sql.is_none() && self.spat.is_none() { self.limit } else { None }
     }
 

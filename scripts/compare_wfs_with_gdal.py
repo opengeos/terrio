@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from osgeo import gdal
+from osgeo import gdal, ogr
 
 BOLZANO = "https://geoservices1.civis.bz.it/geoserver/p_bz-TransportNetwork/ows"
 SERVICES = [
@@ -36,6 +36,16 @@ SERVICES = [
     (
         "PCN landslides",
         "http://wms.pcn.minambiente.it/ogc?map=/ms_ogc/wfs/Catalogo_Frane.map&service=wfs&request=getCapabilities",
+    ),
+    # #1512: MapServer declaring `ms:` only in DescribeFeatureType and its features.
+    (
+        "Sopot MapServer WFS 1.1",
+        "https://wms.um.sopot.pl/iip/ows?SERVICE=WFS&REQUEST=GetCapabilities",
+    ),
+    # #1512: geoportal2 (EwMapa) WFS 2.0 without ImplementsResultPaging, ignoring STARTINDEX.
+    (
+        "Glogow geoportal2 WFS 2.0",
+        "https://glogow.geoportal2.pl/map/geoportal/wfs.php?SERVICE=WFS&REQUEST=GetCapabilities",
     ),
 ]
 
@@ -365,7 +375,14 @@ def main():
                         "--oo",
                         "WFS_PAGE_SIZE=500",
                     )
-                    actual = gdal.OpenEx(output, gdal.OF_VECTOR)
+                    # GDAL's GeoJSON reader infers dates from strings; keep schema strings.
+                    temporal = {ogr.OFTDate, ogr.OFTTime, ogr.OFTDateTime}
+                    as_string = not temporal & set(first["fields"].values())
+                    actual = gdal.OpenEx(
+                        output,
+                        gdal.OF_VECTOR,
+                        open_options=["DATE_AS_STRING=YES"] if as_string else [],
+                    )
                     detail = compare_layer(first, actual.GetLayer(0))
                     record(name + " features", "within tolerance", detail)
                 except Exception as error:

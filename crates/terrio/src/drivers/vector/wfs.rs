@@ -23,25 +23,44 @@ pub(crate) fn is_feature_request(url: &str) -> bool {
         && parameter(url, "service").is_none_or(|service| service.eq_ignore_ascii_case("WFS"))
 }
 
+/// The WFS versions this client reads.
+pub(crate) const VERSIONS: [&str; 4] = ["1.0.0", "1.1.0", "2.0.0", "2.0.2"];
+
 /// Native WFS open options, used by Rust, CLI/MCP and Python.
 #[derive(Debug, Clone)]
 pub struct WfsOpenOptions {
     /// Features requested per page. The default is 1000.
     pub page_size: usize,
-    /// Paging override. By default enabled for WFS 2, disabled for WFS 1.
+    /// Paging override. By default enabled for WFS 2 services that advertise
+    /// `ImplementsResultPaging`, as GDAL 3.13.3 does, and disabled otherwise.
     pub paging: Option<bool>,
+    /// When a server ignores STARTINDEX and repeats a page, read the layer again with one
+    /// unpaged request and a warning instead of failing (default true).
+    pub paging_fallback: bool,
     /// Estimated retained vector bytes across selected layers (default 1 GiB).
     pub max_vector_bytes: usize,
+    /// The WFS version requested in GetCapabilities, overriding a VERSION in the URL.
+    pub version: Option<String>,
+    /// The SRSNAME requested in GetFeature, overriding each layer's advertised default CRS.
+    pub srs_name: Option<String>,
 }
 
 impl Default for WfsOpenOptions {
     fn default() -> Self {
-        Self { page_size: 1000, paging: None, max_vector_bytes: 1 << 30 }
+        Self { page_size: 1000, paging: None, paging_fallback: true, max_vector_bytes: 1 << 30, version: None, srs_name: None }
     }
 }
 
 impl WfsOpenOptions {
-    /// Sets WFS_PAGE_SIZE, WFS_PAGING or WFS_MAX_VECTOR_BYTES.
+    /// Sets WFS_PAGE_SIZE, WFS_PAGING, WFS_PAGING_FALLBACK, WFS_MAX_VECTOR_BYTES, WFS_VERSION
+    /// or WFS_SRSNAME.
+    ///
+    /// Args:
+    ///     key: The option name, case-insensitive.
+    ///     value: The option value.
+    ///
+    /// Returns:
+    ///     Whether the key is a WFS option.
     pub fn set(&mut self, key: &str, value: &str) -> Result<bool> {
         let positive = || {
             value
@@ -54,7 +73,22 @@ impl WfsOpenOptions {
         match key.to_ascii_uppercase().as_str() {
             "WFS_PAGE_SIZE" => self.page_size = positive()?,
             "WFS_PAGING" => self.paging = Some(crate::tiles::parse_bool(value)?),
+            "WFS_PAGING_FALLBACK" => self.paging_fallback = crate::tiles::parse_bool(value)?,
             "WFS_MAX_VECTOR_BYTES" => self.max_vector_bytes = positive()?,
+            "WFS_VERSION" => {
+                let version = value.trim();
+                if !VERSIONS.contains(&version) {
+                    return Err(Error::InvalidArgument(format!("{key} must be one of {}", VERSIONS.join(", "))));
+                }
+                self.version = Some(version.to_string());
+            }
+            "WFS_SRSNAME" => {
+                let srs = value.trim();
+                if srs.is_empty() {
+                    return Err(Error::InvalidArgument(format!("{key} must name a CRS")));
+                }
+                self.srs_name = Some(srs.to_string());
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -82,6 +116,18 @@ fn has_root(bytes: &[u8], names: &[&str]) -> bool {
             _ => {}
         }
     }
+}
+
+/// Whether a path names a WFS endpoint (`WFS:` or a GetCapabilities URL), whose reads accept
+/// feature limits and bounding boxes as GetFeature parameters.
+///
+/// Args:
+///     path: The dataset name.
+///
+/// Returns:
+///     True for a WFS service endpoint.
+pub fn is_service(path: &str) -> bool {
+    service_target(path).is_some()
 }
 
 /// The endpoint of a WFS: name or an unprefixed SERVICE=WFS capabilities URL.

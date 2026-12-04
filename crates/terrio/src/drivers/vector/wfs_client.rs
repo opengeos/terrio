@@ -100,6 +100,14 @@ struct Service {
     types: Vec<FeatureType>,
 }
 
+/// A namespace of the OGC service schemas (WFS, OWS, GML, FES), never an application's.
+fn is_ogc_namespace(uri: &str) -> bool {
+    uri.strip_prefix("http://www.opengis.net/").is_some_and(|rest| {
+        let family = rest.split('/').next().unwrap_or(rest);
+        matches!(family, "wfs" | "ows" | "gml" | "ogc" | "fes" | "wms")
+    })
+}
+
 fn safe_url(url: &str) -> std::borrow::Cow<'_, str> {
     crate::vsi::redact_diagnostic_location(url)
 }
@@ -234,40 +242,48 @@ fn fetch(url: &str, cap: u64) -> Result<Vec<u8>> {
     })
 }
 
-fn capabilities_url(source: &str) -> Result<String> {
+fn capabilities_url(source: &str, version: Option<&str>) -> Result<String> {
     if !(source.starts_with("https://") || source.starts_with("http://")) {
         return Err(Error::InvalidArgument("WFS requires an HTTP(S) endpoint".into()));
     }
-    Ok(if parameter(source, "request").is_some_and(|value| value.eq_ignore_ascii_case("GetCapabilities")) {
-        source.to_string()
-    } else {
-        let mut values = vec![("SERVICE", "WFS".into()), ("REQUEST", "GetCapabilities".into())];
-        if let Some(version) = parameter(source, "version") {
-            values.push(("VERSION", version.into()));
+    let capabilities = parameter(source, "request").is_some_and(|value| value.eq_ignore_ascii_case("GetCapabilities"));
+    Ok(match version {
+        // WFS_VERSION replaces a VERSION the URL carries, as GDAL 3.13.3's VERSION in the
+        // connection string selects the version it requests.
+        Some(version) => {
+            request_url(source, &[("SERVICE", "WFS".into()), ("REQUEST", "GetCapabilities".into()), ("VERSION", version.into())])
         }
-        request_url(source, &values)
+        None if capabilities => source.to_string(),
+        None => {
+            let mut values = vec![("SERVICE", "WFS".into()), ("REQUEST", "GetCapabilities".into())];
+            if let Some(version) = parameter(source, "version") {
+                values.push(("VERSION", version.into()));
+            }
+            request_url(source, &values)
+        }
     })
 }
 
 pub(crate) fn capabilities_head(source: &str, maximum: u64) -> Result<Vec<u8>> {
-    let url = capabilities_url(source)?;
+    let url = capabilities_url(source, None)?;
     crate::drivers::vector::featureservice::query_head(&Remote::Url(url), maximum)
 }
 
 impl Service {
-    fn load(source: &str) -> Result<Self> {
-        let url = capabilities_url(source)?;
+    fn load(source: &str, requested_version: Option<&str>) -> Result<Self> {
+        let url = capabilities_url(source, requested_version)?;
         let root = parse_xml(&fetch(&url, METADATA_CAP)?, 0)?;
         if root.name != "WFS_Capabilities" {
             return Err(invalid(format!("expected WFS_Capabilities at {}, got {}", safe_url(source), root.name)));
         }
-        let ns = root.namespace(&root.prefix);
-        if !matches!(ns, Some("http://www.opengis.net/wfs" | "http://www.opengis.net/wfs/2.0")) {
-            return Err(invalid("capabilities have no WFS namespace"));
-        }
+        // The root's namespace is not checked, as GDAL 3.13.3 ignores it: a GeoServer workspace
+        // whose prefix is `wfs` rebinds the prefix of the capabilities elements to its own URI.
         let version = root.attr("version").ok_or_else(|| invalid("capabilities have no version"))?.to_string();
-        if !matches!(version.as_str(), "1.0.0" | "1.1.0" | "2.0.0" | "2.0.2") {
+        if !super::VERSIONS.contains(&version.as_str()) {
             return Err(Error::Unsupported(format!("WFS: version {version} is not supported")));
+        }
+        if let Some(requested) = requested_version.filter(|requested| *requested != version) {
+            crate::warnings::warn(format!("WFS: requested version {requested}, the service answered with version {version}"));
         }
         let feature_url = operation_endpoint(&root, "GetFeature", source);
         let schema_url = operation_endpoint(&root, "DescribeFeatureType", source);
@@ -305,22 +321,23 @@ impl Service {
                 .filter(|b| b.iter().all(|v| v.is_finite()) && b[0] <= b[2] && b[1] <= b[3]);
             let namespace = if let Some((prefix, _)) = name.split_once(':') {
                 let node = item.child("Name").ok_or_else(|| invalid("feature type has no Name"))?;
-                Some(
-                    node.namespace(prefix)
-                        .or_else(|| item.namespace(prefix))
-                        .or_else(|| list.namespace(prefix))
-                        .or_else(|| root.namespace(prefix))
-                        .filter(|uri| !uri.is_empty())
-                        .ok_or_else(|| invalid(format!("feature type {name} has an unbound namespace prefix")))?
-                        .to_string(),
-                )
+                // MapServer declares the `ms` prefix only in DescribeFeatureType and GetFeature,
+                // and a GeoServer workspace named `wfs` shares its prefix with the service's
+                // elements. Neither binding identifies the feature type: DescribeFeatureType's
+                // target namespace then does, as GDAL 3.13.3 matches feature types by name.
+                node.namespace(prefix)
+                    .or_else(|| item.namespace(prefix))
+                    .or_else(|| list.namespace(prefix))
+                    .or_else(|| root.namespace(prefix))
+                    .filter(|uri| !uri.is_empty() && !is_ogc_namespace(uri))
+                    .map(str::to_string)
             } else {
                 item.child("Name")
                     .and_then(|node| node.namespace(""))
                     .or_else(|| item.namespace(""))
                     .or_else(|| list.namespace(""))
                     .or_else(|| root.namespace(""))
-                    .filter(|uri| !uri.is_empty() && !matches!(*uri, "http://www.opengis.net/wfs" | "http://www.opengis.net/wfs/2.0"))
+                    .filter(|uri| !uri.is_empty() && !is_ogc_namespace(uri))
                     .map(str::to_string)
             };
             types.push(FeatureType { name, namespace, title: item.child_text("Title").map(str::to_string), srs, wgs84: bbox });
@@ -372,10 +389,10 @@ impl Service {
 }
 
 pub(crate) fn info(source: &str) -> Result<ServiceInfo> {
-    Ok(Service::load(source)?.info())
+    Ok(Service::load(source, None)?.info())
 }
 pub(crate) fn list_layers(source: &str) -> Result<Vec<String>> {
-    Ok(Service::load(source)?.types.into_iter().map(|t| t.name).collect())
+    Ok(Service::load(source, None)?.types.into_iter().map(|t| t.name).collect())
 }
 
 pub(crate) fn feature_exception(bytes: &[u8]) -> Error {
@@ -596,21 +613,30 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
     if schema.name != "schema" {
         return Err(invalid("DescribeFeatureType did not return an XML schema"));
     }
-    let namespace = feature.namespace.as_deref().or_else(|| schema.attr("targetNamespace"));
-    if feature.namespace.as_deref().is_some_and(|ns| schema.attr("targetNamespace") != Some(ns)) {
+    let target_namespace = schema.attr("targetNamespace").filter(|uri| !uri.is_empty());
+    // A prefix unbound in the capabilities (MapServer's `ms`) takes DescribeFeatureType's
+    // target namespace; without one, the first returned feature's namespace binds the rest.
+    let mut namespace: Option<String> = feature.namespace.clone().or_else(|| target_namespace.map(str::to_string));
+    let mut namespace_known = namespace.is_some() || !feature.name.contains(':');
+    if feature.namespace.as_deref().is_some_and(|ns| target_namespace != Some(ns)) {
         return Err(invalid("DescribeFeatureType returned a different feature namespace"));
     }
-    let mut expected_crs = feature.srs.as_deref().and_then(|s| gml::parse_srs_name(s).ok());
+    // WFS_SRSNAME replaces the advertised default CRS in requests, bounding boxes and checks.
+    let srs_name = options.wfs.srs_name.as_deref().or(feature.srs.as_deref());
+    let mut expected_crs = srs_name.and_then(|s| gml::parse_srs_name(s).ok());
     let model = gml::ApplicationSchema::compile(&schema, feature.name.rsplit(':').next().unwrap_or(&feature.name))?;
-    let mut layer = empty_layer(&feature.name, &model, feature.srs.as_deref());
+    let mut layer = empty_layer(&feature.name, &model, srs_name);
     budget.charge(layer_bytes(&layer))?;
     if options.max_features == Some(0) {
         return Ok(layer);
     }
-    let paging = options.wfs.paging.unwrap_or(service.version.starts_with('2') && service.paging != Some(false));
-    let single_page = options.wfs.paging == Some(false);
+    let budget_start = budget.used;
+    // GDAL 3.13.3 pages WFS 2 only when the service advertises ImplementsResultPaging.
+    let mut paging = options.wfs.paging.unwrap_or(service.version.starts_with('2') && service.paging == Some(true));
+    let mut single_page = options.wfs.paging == Some(false);
     let mut offset = if paging { options.skip_features } else { 0 };
     let mut previous_range: Option<(usize, usize)> = None;
+    let mut fell_back = false;
     loop {
         let mut kvp = service.request("GetFeature", feature);
         let remaining = options.max_features.map(|n| n.saturating_sub(layer.features.len()));
@@ -627,16 +653,16 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
         if paging {
             kvp.push(("STARTINDEX", offset.to_string()));
         }
-        if let Some(srs) = &feature.srs {
-            kvp.push(("SRSNAME", srs.clone()));
+        if let Some(srs) = srs_name {
+            kvp.push(("SRSNAME", srs.to_string()));
         }
         if let Some((xmin, ymin, xmax, ymax)) = options.spatial_filter {
             let swap = !service.version.starts_with("1.0")
-                && feature.srs.as_deref().is_some_and(gml::authority_axis_order)
-                && feature.srs.as_deref().and_then(|s| gml::parse_srs_name(s).ok()).is_some_and(|s| s.has_north_east_axis_order());
+                && srs_name.is_some_and(gml::authority_axis_order)
+                && srs_name.and_then(|s| gml::parse_srs_name(s).ok()).is_some_and(|s| s.has_north_east_axis_order());
             let mut bbox = if swap { format!("{ymin},{xmin},{ymax},{xmax}") } else { format!("{xmin},{ymin},{xmax},{ymax}") };
             if !service.version.starts_with("1.0")
-                && let Some(srs) = &feature.srs
+                && let Some(srs) = srs_name
             {
                 bbox.push(',');
                 bbox.push_str(srs);
@@ -679,7 +705,11 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
                             .or_else(|| member.namespace(prefix))
                             .or_else(|| root.namespace(prefix))
                             .filter(|s| !s.is_empty());
-                        if actual != namespace {
+                        if !namespace_known {
+                            namespace = actual.map(str::to_string);
+                            namespace_known = true;
+                        }
+                        if actual != namespace.as_deref() {
                             return Err(invalid("GetFeature returned a different feature namespace"));
                         }
                         validate_simple(
@@ -699,7 +729,7 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
                 }
                 layers.remove(0)
             } else {
-                empty_layer(&feature.name, &model, feature.srs.as_deref())
+                empty_layer(&feature.name, &model, srs_name)
             };
             (page, matched)
         };
@@ -728,7 +758,25 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
                     })
             })
         {
-            return Err(invalid(format!("page at offset {offset} repeats the previous page; the server ignores STARTINDEX")));
+            if !options.wfs.paging_fallback {
+                return Err(invalid(format!(
+                    "page at offset {offset} repeats the previous page; the server ignores STARTINDEX (WFS_PAGING_FALLBACK=YES reads it unpaged)"
+                )));
+            }
+            crate::warnings::warn(format!(
+                "WFS: {} repeats the previous page at offset {offset}, ignoring STARTINDEX; reading it again with one unpaged request",
+                feature.name
+            ));
+            // Discard the pages read so far and their budget, then request the range once.
+            layer.features = Vec::new();
+            layer.extent = None;
+            budget.used = budget_start;
+            paging = false;
+            single_page = false;
+            fell_back = true;
+            offset = 0;
+            previous_range = None;
+            continue;
         }
         let expected: Vec<_> = layer.schema.fields().iter().map(|f| (&f.name, f.field_type)).collect();
         let actual: Vec<_> = page.schema.fields().iter().map(|f| (&f.name, f.field_type)).collect();
@@ -759,7 +807,7 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
         layer.features.append(&mut page.features);
         layer.extent = None;
         offset = offset.checked_add(returned).ok_or_else(|| limited("feature offset overflow"))?;
-        if !paging && options.max_features.is_none() && matched.is_some_and(|total| offset < total) {
+        if !paging && !fell_back && options.max_features.is_none() && matched.is_some_and(|total| offset < total) {
             crate::warnings::warn(format!(
                 "WFS: {} returned {offset} of {} matching features with paging disabled; enable WFS_PAGING=YES to read the rest",
                 feature.name,
@@ -780,7 +828,13 @@ pub(crate) fn open(source: &str, options: &VectorOpenOptions) -> Result<VectorDa
     if options.wfs.page_size == 0 || options.wfs.max_vector_bytes == 0 {
         return Err(Error::InvalidArgument("WFS_PAGE_SIZE and WFS_MAX_VECTOR_BYTES must be positive".into()));
     }
-    let service = Service::load(source)?;
+    let srs_name = options.wfs.srs_name.as_deref();
+    if let Some(srs) = srs_name
+        && gml::parse_srs_name(srs).is_err()
+    {
+        return Err(Error::InvalidArgument(format!("WFS_SRSNAME {srs:?} is not a recognized CRS")));
+    }
+    let service = Service::load(source, options.wfs.version.as_deref())?;
     let selected: Vec<_> = if options.layers.is_empty() {
         service.types.iter().collect()
     } else {

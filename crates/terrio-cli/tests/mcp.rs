@@ -801,6 +801,100 @@ fn oapif_conversion_through_mcp_bounds_plain_limits_and_keeps_filter_order() {
     assert_eq!(server.requests.lock().unwrap().iter().filter(|(u, _)| u.contains("/items")).count(), 5);
 }
 
+/// A WFS 2.0 endpoint shaped like geoportal2 (no paging constraint, prefix declared on the
+/// Name), answering GetFeature with COUNT features and recording each request.
+#[cfg(not(target_family = "wasm"))]
+fn wfs_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let requests: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let record = requests.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
+                line.clear();
+            }
+            let target = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+            record.lock().unwrap().push(target.clone());
+            let value = |key: &str| {
+                target.split_once('?').and_then(|(_, q)| {
+                    q.split('&').find_map(|p| p.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.to_string()))
+                })
+            };
+            let body = match value("REQUEST").unwrap_or_default().as_str() {
+                "GetCapabilities" => r#"<WFS_Capabilities version="2.0.0" xmlns="http://www.opengis.net/wfs/2.0"><FeatureTypeList><FeatureType><Name xmlns:ewns="urn:ewns">ewns:dzialki</Name><DefaultCRS>urn:ogc:def:crs:EPSG::4326</DefaultCRS></FeatureType></FeatureTypeList></WFS_Capabilities>"#.to_string(),
+                "DescribeFeatureType" => r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:ewns="urn:ewns" targetNamespace="urn:ewns" elementFormDefault="qualified"><xs:complexType name="dzialkiType"><xs:complexContent><xs:extension base="gml:AbstractFeatureType"><xs:sequence><xs:element name="geom" type="gml:PointPropertyType"/><xs:element name="n" type="xs:int"/></xs:sequence></xs:extension></xs:complexContent></xs:complexType><xs:element name="dzialki" type="ewns:dzialkiType"/></xs:schema>"#.to_string(),
+                _ => {
+                    let count = value("COUNT").and_then(|c| c.parse().ok()).unwrap_or(10usize).min(10);
+                    let members = (0..count).map(|i| format!(r#"<wfs:member><ewns:dzialki gml:id="d.{i}"><ewns:geom><gml:Point srsName="urn:ogc:def:crs:EPSG::4326"><gml:pos>{} 20</gml:pos></gml:Point></ewns:geom><ewns:n>{i}</ewns:n></ewns:dzialki></wfs:member>"#, 50 + i)).collect::<String>();
+                    format!(r#"<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs/2.0" xmlns:gml="http://www.opengis.net/gml/3.2" xmlns:ewns="urn:ewns">{members}</wfs:FeatureCollection>"#)
+                }
+            };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    (format!("WFS:{base}/wfs.php"), requests)
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn wfs_conversion_through_mcp_sends_limits_bbox_and_open_options() {
+    if !terrio::formats::VectorDriver::WFS.info().read {
+        return;
+    }
+    let (url, requests) = wfs_server();
+    let dir = tempfile::tempdir().unwrap();
+    let limited = dir.path().join("limited.csv");
+    let boxed = dir.path().join("boxed.geojson");
+    let replies = session(&[
+        call(1, "convert", &[&url, limited.to_str().unwrap(), "-f", "CSV", "--layer", "ewns:dzialki", "--limit", "3"]),
+        call(
+            2,
+            "convert",
+            &[
+                &url,
+                boxed.to_str().unwrap(),
+                "--layer",
+                "dzialki",
+                "--spat",
+                "10",
+                "50",
+                "30",
+                "52",
+                "--oo",
+                "WFS_SRSNAME=urn:ogc:def:crs:EPSG::4326",
+                "--oo",
+                "WFS_VERSION=2.0.0",
+            ],
+        ),
+    ]);
+    for id in [1, 2] {
+        assert_eq!(replies[&id]["result"]["isError"], false, "{}", replies[&id]);
+    }
+    assert_eq!(std::fs::read_to_string(&limited).unwrap().lines().count(), 4);
+    let features: Vec<_> = requests.lock().unwrap().iter().filter(|q| q.contains("REQUEST=GetFeature")).cloned().collect();
+    assert_eq!(features.len(), 2, "{features:?}");
+    assert!(features[0].contains("COUNT=3") && !features[0].contains("STARTINDEX"), "{features:?}");
+    // The URN form of EPSG:4326 is latitude first on the wire.
+    let srs = "urn%3Aogc%3Adef%3Acrs%3AEPSG%3A%3A4326";
+    assert!(
+        features[1].contains(&format!("SRSNAME={srs}")) && features[1].contains(&format!("BBOX=50%2C10%2C52%2C30%2C{srs}")),
+        "{features:?}"
+    );
+    let capabilities = requests.lock().unwrap().iter().filter(|q| q.contains("GetCapabilities")).cloned().collect::<Vec<_>>();
+    assert!(capabilities[1].contains("VERSION=2.0.0"), "{capabilities:?}");
+    // The BBOX request still filters locally: features 50..52 of the 10 returned.
+    let boxed = terrio::open_vector(boxed.to_str().unwrap(), &Default::default()).unwrap();
+    assert_eq!(boxed.layers[0].len(), 3);
+}
+
 #[test]
 fn oapif_open_options_are_rejected_on_other_vector_sources() {
     let dir = tempfile::tempdir().unwrap();

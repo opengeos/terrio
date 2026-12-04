@@ -109,13 +109,14 @@ pub struct VectorTranslateOptions {
 
 impl VectorTranslateOptions {
     /// The `-spat` rectangle for readers of `input` that use it to skip features (GeoPackage's
-    /// R-tree, GeoParquet's bounding boxes): when it is in the layer's CRS (no `-spat_srs` or
+    /// R-tree, GeoParquet's bounding boxes, the BBOX of OAPIF and WFS requests): when it is in the layer's CRS (no `-spat_srs` or
     /// `-s_srs`) and applies to the layers as read (no `-sql`). [`translate`] still filters the
     /// features by their geometries.
     pub fn read_filter(&self, input: &str) -> Option<(f64, f64, f64, f64)> {
         use crate::formats::VectorDriver;
         let indexed = matches!(VectorDriver::for_extension(input), Some(VectorDriver::Parquet | VectorDriver::GPKG))
-            || crate::drivers::vector::oapif::service_target(input).is_some();
+            || crate::drivers::vector::oapif::service_target(input).is_some()
+            || crate::drivers::vector::wfs::is_service(input);
         let plain = self.spatial_filter_srs.is_none() && self.src_srs.is_none() && self.sql.is_none();
         self.spatial_filter.filter(|_| indexed && plain)
     }

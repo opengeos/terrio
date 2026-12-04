@@ -355,7 +355,7 @@ pub use drivers::vector::geojson::{GeoJsonIdType, GeoJsonOptions};
 pub use drivers::vector::hecras_options::HecRasOpenOptions;
 pub use drivers::vector::kml::KmzOptions;
 pub use drivers::vector::shapefile::{OrganizePolygons, ShapefileOptions};
-pub use drivers::vector::wfs::WfsOpenOptions;
+pub use drivers::vector::wfs::{WfsOpenOptions, is_service as is_wfs_service};
 pub use drivers::vector::xlsx_options::{XlsxColumnWidth, XlsxFieldTypes, XlsxHeaders, XlsxOptions};
 #[cfg(feature = "zarr")]
 pub use drivers::zarr::ZarrArray;

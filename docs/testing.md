@@ -4064,7 +4064,12 @@ reads are reported as not compared, while native unit/binding tests cover their 
 
 `cargo test -p terrio --test wfs_service --test remote_vector_response` exercises
 HTTP request counts, WFS 1.0/1.1/2.0, empty schemas, axis order, paging, exceptions,
-allowlists and allocation refusals. Linux also checks a sparse page under an
+allowlists and allocation refusals. It also reproduces three server shapes from #1512:
+MapServer binding `ms:` only in DescribeFeatureType, a GeoServer workspace whose prefix
+is `wfs`, and geoportal2 advertising no paging and ignoring STARTINDEX, plus the
+`WFS_PAGING_FALLBACK`, `WFS_VERSION` and `WFS_SRSNAME` options.
+`cargo test -p terrio-cli --test mcp wfs_` checks that `--limit`, `--spat` and `--oo`
+reach the GetFeature request. Linux also checks a sparse page under an
 address-space limit in an isolated child process.
 
 ```sh
@@ -4073,11 +4078,14 @@ python scripts/conformance.py ../terrio-data --only wfs --remote --strict
 ```
 
 The live comparison uses the public GeoServer, QGIS Server and MapServer endpoints
-from #494/#495, with GDAL 3.13.3 as the reference. It checks layer catalogs and all
+from #494/#495, and the Sopot MapServer and Glogow geoportal2 endpoints from #1512,
+with GDAL 3.13.3 as the reference. It checks layer catalogs and all
 features of the first layer: source IDs, field names, attribute values and CRS,
 plus every linear geometry type and vertex within absolute 1e-8 CRS units. Linear
 GML MultiSurface containers are compared as MultiPolygon; nonlinear curves remain
-unsupported. Direct GML URLs have no companion XSD: integral values inferred as
+unsupported. terrio's GeoJSON output is reopened with `DATE_AS_STRING=YES` when the
+reference has no temporal fields, so GDAL does not infer dates from schema strings.
+Direct GML URLs have no companion XSD: integral values inferred as
 integers instead of GDAL's schema-declared Real fields are reported explicitly as
 a known schema difference. WFS service reads use DescribeFeatureType. Generated
 numeric FIDs are excluded. Unreachable references are reported as **not compared**.
