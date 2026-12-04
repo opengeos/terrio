@@ -148,7 +148,7 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                 }
                 // geoportal2 (EwMapa): WFS 2.0 without an ImplementsResultPaging constraint,
                 // ignoring STARTINDEX, its prefix declared on each Name.
-                if mode == "count-default" {
+                if matches!(mode, "count-default" | "capped-matched") {
                     caps = caps.replace(
                         r#"<ows:Constraint name="ImplementsResultPaging"><ows:DefaultValue>TRUE</ows:DefaultValue></ows:Constraint>"#,
                         r#"<ows:Constraint name="CountDefault"><ows:NoValues/><ows:DefaultValue>3</ows:DefaultValue></ows:Constraint>"#,
@@ -266,11 +266,15 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                     } else {
                         parameter(&target, "STARTINDEX").and_then(|s| s.parse().ok()).unwrap_or(0)
                     };
-                    let count =
+                    let mut count =
                         parameter(&target, "COUNT").or_else(|| parameter(&target, "MAXFEATURES")).and_then(|s| s.parse().ok()).unwrap_or(
                             // A server capping unpaged responses below its numberMatched.
                             if matches!(mode, "repeat-capped" | "count-default") { 3 } else { 5 },
                         );
+                    // Servers whose maximum of 3 also caps a larger requested COUNT.
+                    if matches!(mode, "count-default" | "capped-matched") {
+                        count = count.min(3);
+                    }
                     if mode == "dense" {
                         let features = (0..500)
                             .map(|i| {
@@ -1189,4 +1193,25 @@ fn unpaged_responses_at_the_advertised_default_maximum_warn() {
     let limited = VectorOpenOptions { layers: vec!["roads".into()], max_features: Some(3), ..Default::default() };
     terrio::open_vector(&source, &limited).unwrap();
     assert!(!terrio::warnings::take().iter().any(|w| w.contains("default maximum")));
+}
+
+/// An explicit limit larger than a non-paging server's cap warns rather than returning the
+/// cap silently, with or without numberMatched; a limit the server meets does not.
+#[test]
+fn explicit_limits_above_a_server_cap_warn() {
+    for (mode, needle) in [("capped-matched", "returned 3 of 5 matching features"), ("count-default", "the service's default maximum")] {
+        let (source, requests) = serve("2.0.0", mode);
+        let options = VectorOpenOptions { layers: vec!["roads".into()], max_features: Some(5), ..Default::default() };
+        terrio::warnings::take();
+        assert_eq!(terrio::open_vector(&source, &options).unwrap().layers[0].features.len(), 3, "{mode}");
+        let warnings = terrio::warnings::take();
+        assert!(warnings.iter().any(|w| w.contains(needle)), "{mode}: {warnings:?}");
+        assert!(requests.lock().unwrap().iter().any(|q| q.contains("COUNT=5")), "{mode}");
+
+        let (source, _) = serve("2.0.0", mode);
+        let met = VectorOpenOptions { layers: vec!["roads".into()], max_features: Some(2), ..Default::default() };
+        assert_eq!(terrio::open_vector(&source, &met).unwrap().layers[0].features.len(), 2, "{mode}");
+        let warnings = terrio::warnings::take();
+        assert!(!warnings.iter().any(|w| w.contains("paging disabled")), "{mode}: {warnings:?}");
+    }
 }

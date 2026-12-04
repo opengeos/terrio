@@ -1244,9 +1244,10 @@ supports it. WFS 1 `numberOfFeatures` describes the returned page, so it is not
 used as a total matching count. With paging disabled explicitly, the single response is limited to
 `WFS_PAGE_SIZE` returned features unless a feature limit is supplied. Skip is
 included in the requested count. An advertised matching count larger than an
-unpaged read produces a warning when no explicit feature limit was requested. Without a
-matching count, an unpaged response as large as the advertised default maximum (WFS 2
-`CountDefault`, MapServer's `DefaultMaxFeatures`) also produces a warning.
+unpaged read produces a warning when no explicit feature limit was requested, or when the
+response is shorter than the limit. Without a matching count, an unpaged response as large
+as the advertised default maximum (WFS 2 `CountDefault`, MapServer's `DefaultMaxFeatures`)
+and shorter than any requested count also produces a warning.
 Pages are retained in memory, with fallible
 allocation checks. Each feature response is capped at 64 MiB and metadata at
 16 MiB, also respecting `TERRIO_JSON_MAX_SIZE`. These limits bound individual

@@ -816,7 +816,9 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
         layer.features.append(&mut page.features);
         layer.extent = None;
         offset = offset.checked_add(returned).ok_or_else(|| limited("feature offset overflow"))?;
-        if !paging && options.max_features.is_none() && matched.is_some_and(|total| offset < total) {
+        // A response shorter than an explicit limit is capped as surely as an unlimited one.
+        let short_of_limit = options.max_features.is_none() || count.is_some_and(|requested| returned < requested);
+        if !paging && short_of_limit && matched.is_some_and(|total| offset < total) {
             // After the fallback the server is known to ignore STARTINDEX: paging cannot help.
             let hint = if fell_back {
                 "the server ignores STARTINDEX, so the rest cannot be paged"
@@ -829,7 +831,6 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
                 matched.unwrap()
             ));
         } else if !paging
-            && options.max_features.is_none()
             && matched.is_none()
             && service.count_default.is_some_and(|limit| returned >= limit)
             // A response as large as an explicitly requested COUNT is not a cap.
