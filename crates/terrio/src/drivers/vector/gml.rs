@@ -100,10 +100,10 @@ fn explicit_schema(options: &GmlOpenOptions) -> Result<Option<Element>> {
     let shown = || crate::vsi::redact_diagnostic_location(location);
     let lower = location.to_ascii_lowercase();
     let bytes = if lower.starts_with("http://") || lower.starts_with("https://") {
-        // A transfer that fails below HTTP is the caller's location too, and is not retried
-        // through GDAL, which would read the document without the schema.
+        // A transfer that fails below HTTP (a refused connection, a timeout) is a network error,
+        // which is not retried through GDAL, which would read the document without the schema.
         fetch_schema(location).map_err(|e| match e {
-            Error::Io(io) => Error::InvalidArgument(format!("GML: cannot read the XSD schema '{}': {io}", shown())),
+            Error::Io(io) => Error::Http(format!("GML XSD {}: {io}", shown())),
             e => e,
         })?
     } else {

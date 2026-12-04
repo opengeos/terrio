@@ -175,6 +175,12 @@ fn is_c_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
+/// `CPLGetValueType`'s leading-zero rule, on the bytes after any sign: a zero followed by
+/// anything but a decimal point (or the end) makes the value text.
+fn zero_led(digits: &[u8]) -> bool {
+    digits.first() == Some(&b'0') && !matches!(digits.get(1), None | Some(0) | Some(b'.'))
+}
+
 /// `CPLGetValueType`: whether a string is an integer, a real or other text.
 fn value_type(s: &str) -> ValueType {
     let b = s.as_bytes();
@@ -189,7 +195,7 @@ fn value_type(s: &str) -> ValueType {
         i += 1;
     }
     let at = |k: usize| b.get(k).copied().unwrap_or(0);
-    if at(i) == b'0' && at(i + 1) != 0 && at(i + 1) != b'.' {
+    if zero_led(&b[i..]) {
         return ValueType::String;
     }
     let (mut dot, mut exponent, mut last_exponent, mut real, mut mantissa) = (false, false, false, false, false);
@@ -244,7 +250,7 @@ fn value_type(s: &str) -> ValueType {
 pub(crate) fn has_leading_zero(v: &str) -> bool {
     let t = v.trim_matches(|c: char| c.is_ascii() && is_c_space(c as u8));
     let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
-    digits.len() > 1 && digits.starts_with('0') && !digits[1..].starts_with('.') && t.parse::<f64>().is_ok()
+    zero_led(digits.as_bytes()) && t.parse::<f64>().is_ok()
 }
 
 /// C's `atoll` (`strtoll`): the leading integer, clamped to 64 bits, 0 when there is none.
