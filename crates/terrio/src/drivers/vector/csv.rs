@@ -413,13 +413,13 @@ enum SridPrefix {
 
 /// The EWKT `SRID=n;` prefix of `text`.
 fn ewkt_prefix_srid(text: &str) -> SridPrefix {
-    let text = text.trim_start();
-    let Some(rest) = text.get(..5).filter(|p| p.eq_ignore_ascii_case("SRID=")).and_then(|_| text.get(5..)) else {
-        return SridPrefix::Absent;
+    let code = match super::wkt::split_srid_prefix(text) {
+        None => return SridPrefix::Absent,
+        Some((code, Some(_))) => code.trim(),
+        Some((_, None)) => return SridPrefix::Invalid,
     };
     // Digits only: `u32` parsing alone also takes a `+` sign, which PostGIS refuses.
-    let code =
-        rest.split_once(';').map(|(code, _)| code.trim()).filter(|code| !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()));
+    let code = Some(code).filter(|code| !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()));
     match code.map(str::parse::<u32>) {
         Some(Ok(0)) => SridPrefix::Absent,
         Some(Ok(code)) => SridPrefix::Srid(code),
@@ -901,13 +901,13 @@ fn ewkt_srid(layer: &Layer) -> Result<u32> {
     let crs = SpatialRef::from_layer(layer);
     if crs.is_unknown() {
         return Err(Error::InvalidArgument(
-            "CSV GEOMETRY=AS_EWKT needs a layer CRS with an EPSG code, and this layer has no CRS: assign one (--a-srs) or write GEOMETRY=AS_WKT".into(),
+            "CSV GEOMETRY=AS_EWKT needs a layer CRS with an EPSG code, and this layer has no CRS: assign one (CLI: --a-srs) or write GEOMETRY=AS_WKT".into(),
         ));
     }
     match crs.authority() {
         Some(("EPSG", code)) => Ok(code),
         _ => Err(Error::InvalidArgument(format!(
-            "CSV GEOMETRY=AS_EWKT needs a layer CRS with an EPSG code, and {} has none: reproject to an EPSG CRS (--t-srs) or write GEOMETRY=AS_WKT",
+            "CSV GEOMETRY=AS_EWKT needs a layer CRS with an EPSG code, and {} has none: reproject to an EPSG CRS (CLI: --t-srs) or write GEOMETRY=AS_WKT",
             crs.label()
         ))),
     }
