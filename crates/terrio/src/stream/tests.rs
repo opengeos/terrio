@@ -1134,7 +1134,20 @@ fn remote_flatgeobuf_converts_as_a_stream_without_its_index() {
         assert!(can_convert_stream(&url, got.to_str().unwrap(), &Default::default()), "{ext}");
         convert(&local, want.to_str().unwrap(), &Default::default()).unwrap();
         convert(&url, got.to_str().unwrap(), &Default::default()).unwrap();
-        assert_eq!(std::fs::read(want).unwrap(), std::fs::read(got).unwrap(), "{ext}");
+        if ext == "gpkg" {
+            // A GeoPackage records when it was written (`last_change`, to the second): two
+            // conversions on either side of a second differ there, so compare what they hold.
+            let (want, got) = (
+                crate::open_vector(want.to_str().unwrap(), &Default::default()).unwrap().layers,
+                crate::open_vector(got.to_str().unwrap(), &Default::default()).unwrap().layers,
+            );
+            assert_eq!(want.len(), got.len(), "{ext}");
+            for (a, b) in want.iter().zip(&got) {
+                same_features(a, b);
+            }
+        } else {
+            assert_eq!(std::fs::read(want).unwrap(), std::fs::read(got).unwrap(), "{ext}");
+        }
         let ranges = std::mem::take(&mut *seen.lock().unwrap());
         assert_eq!(ranges, [Some("bytes=0-16383".to_string()), Some(format!("bytes={data_start}-{}", bytes.len() - 1))], "{ext}");
     }
