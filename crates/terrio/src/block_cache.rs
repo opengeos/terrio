@@ -682,7 +682,8 @@ impl Handle {
     /// settings of its requests, as the process-wide cache of remote files does, and changes with
     /// [`crate::http::clear_cache`]: a file replaced on its server by one of the same length while
     /// its readers are open is read by the readers opened then as those readers read it, unless the
-    /// cache was cleared in between, as its bytes in that cache are.
+    /// cache was cleared in between: for as long as one of them is open, even once the cache of
+    /// remote files no longer holds the original's bytes (no validator such as an ETag is kept).
     #[cfg(remote)]
     pub(crate) fn of_remote(key: Option<String>, len: u64, variant: u64) -> Self {
         Self::of_version(key.map(|key| Version::Remote { key, len, variant }))

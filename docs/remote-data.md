@@ -491,7 +491,8 @@ asset read policy, keeps its own bands from then on, and shares none it fetched 
 shared band runs the consent check a read of the file's cached bytes runs. Of N threads, each with
 its own dataset of a remote file, one fetches and decodes a band the others then read from the
 cache. A remote file replaced on its server by one of the same length while its readers are open is
-read by the readers opened then from the bands decoded of the original, until the cache is cleared.
+read by the readers opened then from the bands decoded of the original, until the cache is cleared
+or the last reader of it closes, even once the cache no longer holds the original's bytes.
 When another file is renamed over a local file's path, an open reader goes on reading the original
 and a reader opened afterwards reads the replacement. A file changed in place is not snapshotted: a
 read may combine cached chunks of the old pixels with chunks decoded from the new ones. A GRIB
