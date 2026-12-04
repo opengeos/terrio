@@ -71,11 +71,11 @@
 //! readers whose requests carry the same credentials, headers and TLS settings (as the process-wide
 //! cache of remote files keys a file, [`crate::http`]), of the same length, opened since the same
 //! [`crate::http::clear_cache`] (a reader whose open overlapped one keeps its own bands). A reader
-//! a response of which came from another origin than the file's, or a request of which carried
-//! other credentials, headers or TLS settings than its open's (path-specific options are read anew
-//! for each band fetched), at open or later, or that reads under a STAC asset read policy, keeps
-//! its own bands from then on, and shares none of those it fetched so, and a read of shared bands
-//! runs the consent check that a read of the file's cached bytes runs. A reader that misses a band
+//! keeps its own bands from then on if, at open or later, a response it fetched came from another
+//! origin than the file's, or a request it made carried other credentials, headers or TLS settings
+//! than its open's (path-specific options are read anew for each band fetched), or if it reads
+//! under a STAC asset read policy. It shares none of the bands it fetched in that state. A read of
+//! shared bands runs the consent check that a read of the file's cached bytes runs. A reader that misses a band
 //! another reader sharing it is decoding to keep whole waits for it (30 seconds at most), then
 //! reads it from the cache, rather than decode it too; one on a thread of a rayon pool (which could
 //! hold, further up its stack, the very decode it would wait for) decodes it itself, as does a

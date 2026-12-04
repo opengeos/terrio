@@ -6460,6 +6460,9 @@ pub(crate) mod tests {
     #[cfg(feature = "grib")]
     #[test]
     fn a_reader_whose_cache_generation_moved_after_open_has_no_sharing_key() {
+        // The generation is bumped and not restored, as every `clear_cache` call in other tests
+        // bumps it: readers and tests only compare a reader's generation with the current one,
+        // never with a fixed value, so moving it forward cannot change another test's outcome.
         let _serial = cache_test_guard();
         let (url, _) = serve(test_data(), Mode::Ranges);
         let r = RangeReader::open(&Remote::Url(url.clone())).unwrap();
