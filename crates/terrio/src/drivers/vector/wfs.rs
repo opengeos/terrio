@@ -75,25 +75,63 @@ impl WfsOpenOptions {
             "WFS_PAGING" => self.paging = Some(crate::tiles::parse_bool(value)?),
             "WFS_PAGING_FALLBACK" => self.paging_fallback = crate::tiles::parse_bool(value)?,
             "WFS_MAX_VECTOR_BYTES" => self.max_vector_bytes = positive()?,
-            "WFS_VERSION" => {
-                let version = value.trim();
-                if !VERSIONS.contains(&version) {
-                    return Err(Error::InvalidArgument(format!("{key} must be one of {}", VERSIONS.join(", "))));
-                }
-                self.version = Some(version.to_string());
-            }
-            "WFS_SRSNAME" => {
-                let srs = value.trim();
-                // The check `open` applies to a directly assigned field, made here as early.
-                if srs.is_empty() || super::gml::parse_srs_name(srs).is_err() {
-                    return Err(Error::InvalidArgument(format!("{key} {srs:?} is not a recognized CRS")));
-                }
-                self.srs_name = Some(srs.to_string());
-            }
+            "WFS_VERSION" => self.version = Some(checked_version(value)?.to_string()),
+            "WFS_SRSNAME" => self.srs_name = Some(checked_srs_name(value)?.to_string()),
             _ => return Ok(false),
         }
         Ok(true)
     }
+}
+
+impl WfsOpenOptions {
+    /// The requested version, trimmed and checked as [`WfsOpenOptions::set`] checks it, for a
+    /// field that may also have been assigned directly.
+    ///
+    /// Returns:
+    ///     The version, if one is set, or an error naming the supported versions.
+    pub(crate) fn checked_version(&self) -> Result<Option<&str>> {
+        self.version.as_deref().map(checked_version).transpose()
+    }
+
+    /// The requested SRSNAME, trimmed and checked as [`WfsOpenOptions::set`] checks it, for a
+    /// field that may also have been assigned directly.
+    ///
+    /// Returns:
+    ///     The SRSNAME, if one is set, or an error for an unrecognized CRS.
+    pub(crate) fn checked_srs_name(&self) -> Result<Option<&str>> {
+        self.srs_name.as_deref().map(checked_srs_name).transpose()
+    }
+}
+
+/// A WFS_VERSION value, trimmed, if it is one of [`VERSIONS`].
+///
+/// Args:
+///     value: The option value.
+///
+/// Returns:
+///     The trimmed version, or an error naming the supported versions.
+fn checked_version(value: &str) -> Result<&str> {
+    let version = value.trim();
+    if VERSIONS.contains(&version) {
+        Ok(version)
+    } else {
+        Err(Error::InvalidArgument(format!("WFS_VERSION must be one of {}", VERSIONS.join(", "))))
+    }
+}
+
+/// A WFS_SRSNAME value, trimmed, if it names a CRS that GML reading recognizes.
+///
+/// Args:
+///     value: The option value.
+///
+/// Returns:
+///     The trimmed SRSNAME, or an error for an empty or unrecognized CRS.
+fn checked_srs_name(value: &str) -> Result<&str> {
+    let srs = value.trim();
+    if srs.is_empty() || super::gml::parse_srs_name(srs).is_err() {
+        return Err(Error::InvalidArgument(format!("WFS_SRSNAME {srs:?} is not a recognized CRS")));
+    }
+    Ok(srs)
 }
 
 /// A capabilities document, distinguished from GML feature data by its root.

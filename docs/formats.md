@@ -1283,7 +1283,7 @@ same options as CLI/MCP `--oo`:
 | Option | Default | Behavior |
 | --- | --- | --- |
 | `WFS_PAGE_SIZE` | 1000 | Positive feature count requested per page. |
-| `WFS_PAGING` | automatic | WFS 2 pages when the service advertises `ImplementsResultPaging`, as GDAL 3.13.3 does; otherwise, and for WFS 1, one response is read. `YES` pages anyway and also requests the WFS 1 vendor paging extension; `NO` requests a single page. |
+| `WFS_PAGING` | automatic | WFS 2 pages when the service advertises `ImplementsResultPaging`, as GDAL 3.13.3 does; otherwise, and for WFS 1, one response is read. That response holds the whole layer, so a layer whose response exceeds the 64 MiB response limit fails with an error suggesting `WFS_PAGING=YES` or a narrower read. A server that caps it without reporting a total or default maximum returns fewer features without a warning. `YES` pages anyway and also requests the WFS 1 vendor paging extension; `NO` requests a single page of `WFS_PAGE_SIZE`, and a full one without a total warns. |
 | `WFS_PAGING_FALLBACK` | `YES` | When a page repeats the previous one because the server ignores `STARTINDEX`, warn and read the layer again with one unpaged request. `NO` makes the repeat an error. |
 | `WFS_MAX_VECTOR_BYTES` | 1073741824 | Positive retained-data estimate across selected layers, including dense attribute cells. |
 | `WFS_VERSION` | the service's | `1.0.0`, `1.1.0`, `2.0.0` or `2.0.2`, requested in GetCapabilities and replacing a `VERSION` in the URL, like GDAL's `VERSION` in the connection string. A service that answers with another version is read with a warning. |

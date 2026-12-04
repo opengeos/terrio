@@ -645,8 +645,7 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
         return Err(invalid("DescribeFeatureType returned a different feature namespace"));
     }
     // WFS_SRSNAME replaces the advertised default CRS in requests, bounding boxes and checks.
-    // Trimmed as `WfsOpenOptions::set` trims it, for a field assigned directly.
-    let srs_name = options.wfs.srs_name.as_deref().map(str::trim).or(feature.srs.as_deref());
+    let srs_name = options.wfs.checked_srs_name()?.or(feature.srs.as_deref());
     let mut expected_crs = srs_name.and_then(|s| gml::parse_srs_name(s).ok());
     let model = gml::ApplicationSchema::compile(&schema, feature.name.rsplit(':').next().unwrap_or(&feature.name))?;
     let mut layer = empty_layer(&feature.name, &model, srs_name);
@@ -866,6 +865,14 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
                 "WFS: {} returned {returned} features, the service's default maximum, with paging disabled; more may match ({hint})",
                 feature.name
             ));
+        } else if single_page && matched.is_none() && options.max_features.is_none() && count.is_some_and(|page| returned >= page) {
+            // WFS_PAGING=NO reads one page of WFS_PAGE_SIZE: a full one, with no total to
+            // compare, may be cut by that page size or by a server cap of the same size.
+            crate::warnings::warn(format!(
+                "WFS: {} returned a full page of {returned} features with paging disabled and no matching count; more may match \
+                 (enable WFS_PAGING=YES or raise WFS_PAGE_SIZE to read the rest)",
+                feature.name
+            ));
         }
         if !paging || options.max_features.is_some_and(|max| layer.features.len() >= max) || matched.is_some_and(|total| offset >= total) {
             break;
@@ -907,19 +914,8 @@ pub(crate) fn open(source: &str, options: &VectorOpenOptions) -> Result<VectorDa
         return Err(Error::InvalidArgument("WFS_PAGE_SIZE and WFS_MAX_VECTOR_BYTES must be positive".into()));
     }
     // The fields are public: check what `WfsOpenOptions::set` checks for direct assignments.
-    // Trimmed as `set` trims it.
-    let version = options.wfs.version.as_deref().map(str::trim);
-    if let Some(version) = version
-        && !super::VERSIONS.contains(&version)
-    {
-        return Err(Error::InvalidArgument(format!("WFS_VERSION must be one of {}", super::VERSIONS.join(", "))));
-    }
-    let srs_name = options.wfs.srs_name.as_deref().map(str::trim);
-    if let Some(srs) = srs_name
-        && gml::parse_srs_name(srs).is_err()
-    {
-        return Err(Error::InvalidArgument(format!("WFS_SRSNAME {srs:?} is not a recognized CRS")));
-    }
+    let version = options.wfs.checked_version()?;
+    let srs_name = options.wfs.checked_srs_name()?;
     let service = Service::load(source, version)?;
     if service.version.starts_with("1.0") && srs_name.is_some() && options.spatial_filter.is_some() {
         // A WFS 1.0 BBOX carries no CRS: the server would read it in the default SRS.

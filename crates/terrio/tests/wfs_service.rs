@@ -157,10 +157,17 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                     );
                 }
                 // A non-numeric default maximum listed first does not hide the numeric one.
-                if mode == "count-default" {
+                if mode == "count-default" && version.starts_with('2') {
                     caps = caps.replace(
                         r#"<ows:Constraint name="CountDefault">"#,
                         r#"<ows:Constraint name="DefaultMaxFeatures"><ows:NoValues/><ows:DefaultValue>unbounded</ows:DefaultValue></ows:Constraint><ows:Constraint name="CountDefault">"#,
+                    );
+                }
+                // MapServer's WFS 1.1 (OWS 1.0): the default maximum as a direct ows:Value.
+                if mode == "count-default" && version == "1.1.0" {
+                    caps = caps.replace(
+                        r#"<ows:Constraint name="CountDefault"><ows:NoValues/><ows:DefaultValue>3</ows:DefaultValue></ows:Constraint>"#,
+                        r#"<ows:Constraint name="DefaultMaxFeatures"><ows:Value>3</ows:Value></ows:Constraint>"#,
                     );
                 }
                 // Paging listed only as AllowedValues, with no DefaultValue.
@@ -1243,20 +1250,30 @@ fn wfs_srsname_option_overrides_the_default_crs() {
 /// no numberMatched warns instead of returning a silently short layer.
 #[test]
 fn unpaged_responses_at_the_advertised_default_maximum_warn() {
-    let (source, requests) = serve("2.0.0", "count-default");
-    let options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
-    terrio::warnings::take();
-    assert_eq!(terrio::open_vector(&source, &options).unwrap().layers[0].features.len(), 3);
-    let warnings = terrio::warnings::take();
-    assert!(warnings.iter().any(|w| w.contains("returned 3 features, the service's default maximum")), "{warnings:?}");
-    assert_eq!(requests.lock().unwrap().iter().filter(|q| q.contains("REQUEST=GetFeature")).count(), 1);
-    // A COUNT that the client requested is not a server cap.
-    let (source, _) = serve("2.0.0", "count-default");
-    let mut single = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
-    single.set("WFS_PAGING", "NO").unwrap();
-    single.set("WFS_PAGE_SIZE", "3").unwrap();
-    assert_eq!(terrio::open_vector(&source, &single).unwrap().layers[0].features.len(), 3);
-    assert!(!terrio::warnings::take().iter().any(|w| w.contains("default maximum")));
+    // WFS 2 CountDefault, and MapServer's WFS 1.1 DefaultMaxFeatures as a direct ows:Value.
+    for version in ["2.0.0", "1.1.0"] {
+        let (source, requests) = serve(version, "count-default");
+        let options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+        terrio::warnings::take();
+        assert_eq!(terrio::open_vector(&source, &options).unwrap().layers[0].features.len(), 3, "{version}");
+        let warnings = terrio::warnings::take();
+        assert!(warnings.iter().any(|w| w.contains("returned 3 features, the service's default maximum")), "{version}: {warnings:?}");
+        assert_eq!(requests.lock().unwrap().iter().filter(|q| q.contains("REQUEST=GetFeature")).count(), 1);
+    }
+    // A COUNT that the client requested is not named a server cap, but a full page read with
+    // paging disabled and no total still warns: the page size itself may have cut the layer,
+    // whether it was set or left at its default.
+    for page_size in [Some("3"), None] {
+        let (source, _) = serve("2.0.0", "count-default");
+        let mut single = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+        single.set("WFS_PAGING", "NO").unwrap();
+        if let Some(size) = page_size {
+            single.set("WFS_PAGE_SIZE", size).unwrap();
+        }
+        assert_eq!(terrio::open_vector(&source, &single).unwrap().layers[0].features.len(), 3);
+        let warnings = terrio::warnings::take();
+        assert!(warnings.iter().any(|w| w.contains("default maximum") || w.contains("full page of 3")), "{page_size:?}: {warnings:?}");
+    }
     // An explicit limit is not a truncation.
     let (source, _) = serve("2.0.0", "count-default");
     let limited = VectorOpenOptions { layers: vec!["roads".into()], max_features: Some(3), ..Default::default() };
