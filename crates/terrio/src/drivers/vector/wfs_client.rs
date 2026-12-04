@@ -779,6 +779,8 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
             && previous_range.is_some_and(|(start, len)| {
                 len == page.features.len()
                     && layer.features[start..start + len].iter().zip(&page.features).all(|(a, b)| {
+                        // Attribute 0 is always gml_id (`empty_layer`): features are compared by
+                        // their identifiers, and in full only when the server gives none.
                         match (a.attributes.first(), b.attributes.first()) {
                             (Some(FieldValue::Text(a)), Some(FieldValue::Text(b))) => a == b,
                             _ => a.attributes == b.attributes && a.geometry == b.geometry,

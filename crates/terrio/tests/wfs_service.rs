@@ -364,6 +364,14 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                             // A trailing comment makes the page larger than any metadata document.
                             data.push_str(&format!("<!--{}-->", " ".repeat(8000)));
                         }
+                        // Every feature with the same name and rank: only gml:id and geometry differ.
+                        if mode == "same-attributes" {
+                            for i in 1..=5 {
+                                data = data
+                                    .replace(&format!("<t:name>point{i}</t:name>"), "<t:name>same</t:name>")
+                                    .replace(&format!("<t:rank>{i}</t:rank>"), "<t:rank>1</t:rank>");
+                            }
+                        }
                         if mode == "repeat-small-matched" {
                             data = data.replace(r#" numberMatched="5""#, r#" numberMatched="4""#);
                         }
@@ -1357,4 +1365,21 @@ fn wfs_options_coexist_with_the_refusal_of_gml_options() {
     let error = terrio::open_vector(&source, &options).unwrap_err();
     assert!(error.to_string().contains("SWAP_COORDINATES") && error.to_string().contains("WFS"), "{error}");
     assert!(requests.lock().unwrap().is_empty());
+}
+
+/// Pages whose features share every text attribute but their gml:id are not repeats: features
+/// are compared by identifier, so a constant column such as a category code reads normally.
+#[test]
+fn pages_sharing_attributes_but_not_identifiers_are_not_repeats() {
+    let (source, requests) = serve("2.0.0", "same-attributes");
+    let mut options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    options.set("WFS_PAGING", "YES").unwrap();
+    options.set("WFS_PAGE_SIZE", "2").unwrap();
+    terrio::warnings::take();
+    let ds = terrio::open_vector(&source, &options).unwrap();
+    assert_eq!(ds.layers[0].features.len(), 5);
+    assert!(ds.layers[0].features.iter().all(|f| f.attributes[1] == FieldValue::Text("same".into())));
+    let warnings = terrio::warnings::take();
+    assert!(!warnings.iter().any(|w| w.contains("repeats")), "{warnings:?}");
+    assert!(requests.lock().unwrap().iter().any(|q| q.contains("STARTINDEX=4")));
 }

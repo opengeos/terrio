@@ -75,8 +75,8 @@ impl WfsOpenOptions {
             "WFS_PAGING" => self.paging = Some(crate::tiles::parse_bool(value)?),
             "WFS_PAGING_FALLBACK" => self.paging_fallback = crate::tiles::parse_bool(value)?,
             "WFS_MAX_VECTOR_BYTES" => self.max_vector_bytes = positive()?,
-            "WFS_VERSION" => self.version = Some(checked_version(value)?.to_string()),
-            "WFS_SRSNAME" => self.srs_name = Some(checked_srs_name(value)?.to_string()),
+            "WFS_VERSION" => self.version = Some(validate_version(value)?.to_string()),
+            "WFS_SRSNAME" => self.srs_name = Some(validate_srs_name(value)?.to_string()),
             _ => return Ok(false),
         }
         Ok(true)
@@ -90,7 +90,7 @@ impl WfsOpenOptions {
     /// Returns:
     ///     The version, if one is set, or an error naming the supported versions.
     pub(crate) fn checked_version(&self) -> Result<Option<&str>> {
-        self.version.as_deref().map(checked_version).transpose()
+        self.version.as_deref().map(validate_version).transpose()
     }
 
     /// The requested SRSNAME, trimmed and checked as [`WfsOpenOptions::set`] checks it, for a
@@ -99,7 +99,7 @@ impl WfsOpenOptions {
     /// Returns:
     ///     The SRSNAME, if one is set, or an error for an unrecognized CRS.
     pub(crate) fn checked_srs_name(&self) -> Result<Option<&str>> {
-        self.srs_name.as_deref().map(checked_srs_name).transpose()
+        self.srs_name.as_deref().map(validate_srs_name).transpose()
     }
 }
 
@@ -110,7 +110,7 @@ impl WfsOpenOptions {
 ///
 /// Returns:
 ///     The trimmed version, or an error naming the supported versions.
-fn checked_version(value: &str) -> Result<&str> {
+fn validate_version(value: &str) -> Result<&str> {
     let version = value.trim();
     if VERSIONS.contains(&version) {
         Ok(version)
@@ -126,7 +126,7 @@ fn checked_version(value: &str) -> Result<&str> {
 ///
 /// Returns:
 ///     The trimmed SRSNAME, or an error for an empty or unrecognized CRS.
-fn checked_srs_name(value: &str) -> Result<&str> {
+fn validate_srs_name(value: &str) -> Result<&str> {
     let srs = value.trim();
     if srs.is_empty() || super::gml::parse_srs_name(srs).is_err() {
         return Err(Error::InvalidArgument(format!("WFS_SRSNAME {srs:?} is not a recognized CRS")));
