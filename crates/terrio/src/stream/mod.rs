@@ -1022,7 +1022,8 @@ fn remote_flatgeobuf(src: &str, options: &ConvertOptions) -> bool {
 
 /// A local copy of a remote FlatGeobuf file for reading its features in order: downloaded as
 /// [`crate::vfs::resolve`] downloads it (its first bytes, then the rest in one request), but
-/// without its spatial index, which is left as a hole of zeros in the copy.
+/// without its spatial index, which is left as a hole of zeros in the copy. Its header still
+/// declares the index, so only the scanning reader ([`open_fgb`], which skips it) may read the copy.
 #[cfg(all(remote, feature = "flatgeobuf"))]
 fn flatgeobuf_copy(src: &str) -> Result<crate::vfs::LocalPath> {
     crate::vfs::download_without(&crate::vfs::Location::parse(src), |r| {
