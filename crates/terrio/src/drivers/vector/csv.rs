@@ -415,6 +415,14 @@ enum SridCrs {
     Epsg(SpatialRef),
 }
 
+impl SridCrs {
+    /// Whether the SRIDs decide the CRS, so that neither a `.prj` sidecar nor the WGS 84
+    /// inference applies.
+    fn decides(&self) -> bool {
+        !matches!(self, Self::Undecided)
+    }
+}
+
 /// The EWKT `SRID=n;` prefix of a geometry's text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SridPrefix {
@@ -621,7 +629,7 @@ impl CsvScan {
             SridScan::Unseen | SridScan::Plain => SridCrs::Undecided,
         };
         // SRIDs that decide leave neither a `.prj` sidecar nor the WGS 84 inference to apply.
-        let srids_decide_crs = !matches!(srid_crs, SridCrs::Undecided);
+        let srids_decide_crs = srid_crs.decides();
         match (&options.crs, srid_crs) {
             (Some(crs), _) => crs.apply_to_layer(&mut layer),
             (None, SridCrs::Epsg(crs)) => crs.apply_to_layer(&mut layer),

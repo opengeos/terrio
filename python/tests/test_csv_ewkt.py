@@ -6,10 +6,17 @@ AS_EWKT is a terrio extension: GDAL 3.13's CSV driver has no EWKT output.
 import subprocess
 import sys
 
-from test_geojson_write_crs import CUSTOM
-
 import terrio
 
+# A transverse Mercator CRS without an EPSG code.
+CUSTOM_TM = (
+    'PROJCS["custom TM",GEOGCS["WGS 84",DATUM["WGS_1984",'
+    'SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],'
+    'UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],'
+    'PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",-93.5],'
+    'PARAMETER["scale_factor",1],PARAMETER["false_easting",0],'
+    'PARAMETER["false_northing",0],UNIT["metre",1]]'
+)
 POLYGON = [[[500000, 300000], [500100, 300000], [500100, 300100], [500000, 300000]]]
 
 
@@ -95,7 +102,7 @@ def test_cli_refuses_ewkt_without_an_epsg_code(tmp_path):
         tmp_path: Temporary dataset directory.
     """
     source, target = tmp_path / "parcels.gpkg", tmp_path / "parcels.csv"
-    parcels(CUSTOM).write(str(source))
+    parcels(CUSTOM_TM).write(str(source))
     result = convert(source, target)
     assert result.returncode != 0
     assert "GEOMETRY=AS_EWKT needs a layer CRS with an EPSG code" in result.stderr
