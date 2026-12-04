@@ -23,7 +23,8 @@
 //! The polygon mesh includes JTS's finite frame. Rings are assembled from
 //! the surviving directed boundary edges without rounding or overlay snapping.
 
-use super::simplify::{dist, open_ring, orient};
+use super::simplify::{dist, orient};
+use crate::vector::open_ring;
 use crate::{Error, Geometry, Result};
 use rstar::{
     AABB, Envelope, RTree,

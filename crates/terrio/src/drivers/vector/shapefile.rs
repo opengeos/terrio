@@ -23,7 +23,7 @@
 use super::profile::LayerProfile;
 use super::stored_crs::quote_text;
 use crate::crs::SpatialRef;
-use crate::ops::simplify::open_ring;
+use crate::vector::open_ring;
 use crate::{Error, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -976,6 +976,25 @@ fn organize(parts: Vec<Vec<Coord>>, method: OrganizePolygons) -> Option<Geometry
     }
 }
 
+/// Strips a spatially closing vertex before [`split_self_touching`] so a distinct closing M does
+/// not look like a duplicate start vertex to the 2D loop splitter, while keeping that closing M
+/// intact when the ring is not split.
+fn split_ring_for_self_touching(mut cs: Vec<Coord>, split: bool) -> (Vec<Coord>, Vec<Vec<Coord>>) {
+    let distinct_closing = if cs.len() > 1 && crate::vector::coord_spatial_eq(&cs[0], &cs[cs.len() - 1]) {
+        let last = cs.pop().unwrap();
+        (!crate::vector::coord_eq(&cs[0], &last)).then_some(last)
+    } else {
+        None
+    };
+    let (mut ring, loops) = if split { split_self_touching(cs) } else { (cs, Vec::new()) };
+    if loops.is_empty()
+        && let Some(last) = distinct_closing
+    {
+        ring.push(last);
+    }
+    (ring, loops)
+}
+
 /// The rings of a record as GDAL's `organizePolygons` takes them since 3.13: in a record of
 /// several parts, each ring that touches itself to enclose loops (see [`split_self_touching`]) is
 /// replaced by its pieces, after the other rings. Also whether a ring was split.
@@ -985,11 +1004,8 @@ fn split_parts(parts: Vec<Vec<Coord>>) -> (Vec<Vec<Coord>>, bool) {
     }
     let mut rings = Vec::with_capacity(parts.len());
     let mut pieces = Vec::new();
-    for mut cs in parts {
-        if cs.len() > 1 && crate::vector::coord_eq(&cs[0], &cs[cs.len() - 1]) {
-            cs.pop();
-        }
-        match split_self_touching(cs) {
+    for cs in parts {
+        match split_ring_for_self_touching(cs, true) {
             (ring, loops) if loops.is_empty() => rings.push(ring),
             (ring, loops) => {
                 pieces.push(ring);
@@ -1019,11 +1035,8 @@ fn organize_rings(parts: Vec<Vec<Coord>>) -> Geometry {
     let several = parts.len() > 1;
     let mut rings: Vec<Ring> = Vec::with_capacity(parts.len());
     let mut split_loops: Vec<Ring> = Vec::new();
-    for mut cs in parts {
-        if cs.len() > 1 && crate::vector::coord_eq(&cs[0], &cs[cs.len() - 1]) {
-            cs.pop();
-        }
-        let (ring, loops) = if several { split_self_touching(cs) } else { (cs, Vec::new()) };
+    for cs in parts {
+        let (ring, loops) = split_ring_for_self_touching(cs, several);
         rings.push(Ring::new(ring));
         split_loops.extend(loops.into_iter().map(Ring::new));
     }
@@ -2337,6 +2350,37 @@ mod tests {
         );
         // GDAL reads a record of a single ring as it is stored.
         assert_eq!(polygon_rings(&organize_rings(vec![closed(&ring)])), [vec![ring.to_vec()]]);
+    }
+
+    #[test]
+    fn splits_self_touching_measured_ring_with_distinct_closing_m() {
+        let zm = |x, y, z, m| Coord { x, y, z: Some(z), m: Some(m) };
+        let self_touching = vec![
+            zm(0.0, 0.0, 1.0, 0.0),
+            zm(0.0, 10.0, 1.0, 1.0),
+            zm(10.0, 10.0, 1.0, 2.0),
+            zm(10.0, 0.0, 1.0, 3.0),
+            zm(5.0, 0.0, 1.0, 4.0),
+            zm(6.0, 2.0, 1.0, 5.0),
+            zm(4.0, 2.0, 1.0, 6.0),
+            zm(5.0, 0.0, 1.0, 7.0),
+            zm(0.0, 0.0, 1.0, 8.0),
+        ];
+        let hole =
+            vec![zm(1.0, 5.0, 1.0, 0.0), zm(3.0, 5.0, 1.0, 1.0), zm(3.0, 7.0, 1.0, 2.0), zm(1.0, 7.0, 1.0, 3.0), zm(1.0, 5.0, 1.0, 4.0)];
+        let organized = organize_rings(vec![self_touching.clone(), hole.clone()]);
+        let Geometry::Polygon { exterior, interiors } = organized else {
+            panic!("expected split polygon, got {organized:?}");
+        };
+        assert_eq!(interiors.len(), 2, "self-touching measured ring must still split its loop");
+        assert_eq!(exterior.0.len(), 5);
+        // The non-split hole preserves its distinct closing M.
+        assert_eq!(interiors[0].0.last().and_then(|c| c.m), Some(4.0));
+        // split_parts (Containment/Skip path) also splits the self-touching measured ring.
+        let (parts, did_split) = split_parts(vec![self_touching, hole]);
+        assert!(did_split);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].last().and_then(|c| c.m), Some(4.0));
     }
 
     #[test]

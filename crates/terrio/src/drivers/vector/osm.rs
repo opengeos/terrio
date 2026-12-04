@@ -21,7 +21,7 @@
 //! hstore syntax (`"key"=>"value"`). Tags are listed in key order, where GDAL keeps the file's
 //! order.
 
-use crate::ops::simplify::open_ring;
+use crate::vector::open_ring;
 use crate::{Error, Result};
 // Keep the decoder beside this driver while sharing its private protobuf reader
 // (Pb/pb_fields/unzigzag) and OSM member/relation model.

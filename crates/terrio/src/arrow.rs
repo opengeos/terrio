@@ -38,7 +38,7 @@ use crate::crs::SpatialRef;
 use crate::drivers::vector::datetime;
 use crate::drivers::vector::geoparquet as gp;
 use crate::drivers::vector::profile::LayerProfile;
-use crate::ops::simplify::open_ring;
+use crate::vector::open_ring;
 use crate::{Error, Result};
 use arrow_array::builder::{BinaryBuilder, StringBuilder};
 use arrow_array::cast::AsArray;

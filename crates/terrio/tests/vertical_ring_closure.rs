@@ -5,12 +5,15 @@
 //! whether a ring is closed, while allowing distinct M values on an explicitly closed ring.
 
 use std::fs;
+#[cfg(feature = "parquet")]
 use terrio::arrow::{ArrowWriteOptions, CoordinateLayout, GeometryEncoding, layer_from_arrow, layer_to_arrow};
 use terrio::formats::VectorDriver;
 use terrio::memory::{open_bytes, parse_geometries};
 use terrio::ops::geometry::vertices;
 use terrio::ops::simplify::segmentize;
+#[cfg(all(feature = "sqlite", feature = "flatgeobuf"))]
 use terrio::stream::FeatureWriter;
+#[cfg(all(feature = "sqlite", feature = "flatgeobuf"))]
 use terrio::vector::cursor::{FeatureCursor, GeometryRead};
 use terrio::vector::{Coord, Ring};
 use terrio::{Dataset, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, VectorWriteOptions};
@@ -50,6 +53,7 @@ fn open_vector_bytes(bytes: &[u8], name: &str) -> Layer {
     }
 }
 
+#[cfg(all(feature = "sqlite", feature = "flatgeobuf"))]
 fn assert_cursor_exact_rings(path: &std::path::Path, multipolygon: bool) {
     let mut cursor = FeatureCursor::open(path, None, Default::default()).unwrap();
     let batch = cursor.read_batch(16, GeometryRead::Decode).unwrap().unwrap();
@@ -89,6 +93,7 @@ fn assert_open_vector_round_trip(path: &std::path::Path, multipolygon: bool) {
     }
 }
 
+#[cfg(all(feature = "sqlite", feature = "flatgeobuf"))]
 #[test]
 fn geopackage_and_flatgeobuf_store_closed_vertical_rings() {
     let dir = tempfile::tempdir().unwrap();
@@ -108,6 +113,40 @@ fn geopackage_and_flatgeobuf_store_closed_vertical_rings() {
             writer.finish().unwrap();
             assert_cursor_exact_rings(&streamed, multipolygon);
             assert_open_vector_round_trip(&streamed, multipolygon);
+        }
+    }
+}
+
+/// An input ring `[A, B, C, A']` whose last vertex shares XY with `A` but differs in Z is unclosed
+/// in 3D (as GDAL 3.13.3 reports): writing closes it once to `[A, B, C, A', A]` (5 vertices), and
+/// subsequent read/write round-trips stabilize at 5 vertices without growing.
+#[cfg(all(feature = "sqlite", feature = "flatgeobuf"))]
+#[test]
+fn four_vertex_vertical_closing_edge_stabilizes_at_five_vertices_across_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Coord::xyz(0.0, 0.0, 1.0);
+    let b = Coord::xyz(2.0, 0.0, 2.0);
+    let c = Coord::xyz(0.0, 2.0, 3.0);
+    let a_prime = Coord::xyz(0.0, 0.0, 9.0);
+    let open_quad = vec![a.clone(), b.clone(), c.clone(), a_prime.clone()];
+    let closed_quad = vec![a.clone(), b, c, a_prime, a];
+
+    let mut layer = Layer::new("quad").with_epsg(3011);
+    layer.push(Feature { fid: 1, geometry: Some(Geometry::polygon(open_quad.clone(), vec![])), attributes: vec![] });
+
+    for (ext, driver) in [("gpkg", VectorDriver::GPKG), ("fgb", VectorDriver::FlatGeobuf)] {
+        let p1 = dir.path().join(format!("pass1.{ext}"));
+        let p2 = dir.path().join(format!("pass2.{ext}"));
+        let opts = VectorWriteOptions { driver: Some(driver), ..Default::default() };
+        terrio::write_vector(std::slice::from_ref(&layer), p1.to_str().unwrap(), &opts).unwrap();
+        let reopened1 = terrio::open_vector(p1.to_str().unwrap(), &Default::default()).unwrap();
+        assert_eq!(reopened1.layers[0].features[0].geometry, Some(Geometry::polygon(open_quad.clone(), vec![])));
+
+        terrio::write_vector(&reopened1.layers, p2.to_str().unwrap(), &opts).unwrap();
+        for p in [&p1, &p2] {
+            let mut cursor = FeatureCursor::open(p, None, Default::default()).unwrap();
+            let batch = cursor.read_batch(8, GeometryRead::Decode).unwrap().unwrap();
+            assert_eq!(batch.features[0].geometry, Some(Geometry::polygon(closed_quad.clone(), vec![])), "{}", p.display());
         }
     }
 }
@@ -251,34 +290,8 @@ fn shapefile_stores_closed_vertical_ring_with_four_vertices() {
 }
 
 #[test]
-fn geoparquet_geoarrow_and_ops_preserve_vertical_ring_closure() {
-    let dir = tempfile::tempdir().unwrap();
+fn geometry_ops_preserve_vertical_ring_closure() {
     let layer = vertical_polygon_layer(false);
-
-    // GeoParquet WKB round-trip
-    let pq_path = dir.path().join("vertical.parquet");
-    terrio::write_vector(
-        std::slice::from_ref(&layer),
-        pq_path.to_str().unwrap(),
-        &VectorWriteOptions { driver: Some(VectorDriver::Parquet), ..Default::default() },
-    )
-    .unwrap();
-    assert_open_vector_round_trip(&pq_path, false);
-
-    // GeoArrow (both separated and interleaved)
-    for layout in [CoordinateLayout::Separated, CoordinateLayout::Interleaved] {
-        let opts = ArrowWriteOptions { geometry_encoding: GeometryEncoding::GeoArrow, coordinates: layout, ..Default::default() };
-        let table = layer_to_arrow(&layer, &opts).unwrap();
-        let geom_col = table.batches[0].column_by_name("geometry").unwrap();
-        let poly_arr = geom_col.as_any().downcast_ref::<arrow_array::ListArray>().unwrap();
-        let rings = poly_arr.value(0);
-        let ring_list = rings.as_any().downcast_ref::<arrow_array::ListArray>().unwrap();
-        assert_eq!(ring_list.value(0).len(), 4, "GeoArrow exterior ring must store 4 closed vertices ({layout:?})");
-        assert_eq!(ring_list.value(1).len(), 4, "GeoArrow hole ring must store 4 closed vertices ({layout:?})");
-
-        let back = layer_from_arrow(&table.schema, &table.batches, "vertical").unwrap();
-        assert_eq!(back.features[0].geometry, layer.features[0].geometry);
-    }
 
     // ops::geometry::vertices emits all 4 closed vertices per ring.
     let pts_layer = vertices(&layer);
@@ -309,6 +322,39 @@ fn geoparquet_geoarrow_and_ops_preserve_vertical_ring_closure() {
     assert_eq!(seg, layer.features[0].geometry.clone().unwrap());
 }
 
+#[cfg(feature = "parquet")]
+#[test]
+fn geoparquet_and_geoarrow_preserve_vertical_ring_closure() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = vertical_polygon_layer(false);
+
+    // GeoParquet WKB round-trip
+    let pq_path = dir.path().join("vertical.parquet");
+    terrio::write_vector(
+        std::slice::from_ref(&layer),
+        pq_path.to_str().unwrap(),
+        &VectorWriteOptions { driver: Some(VectorDriver::Parquet), ..Default::default() },
+    )
+    .unwrap();
+    assert_open_vector_round_trip(&pq_path, false);
+
+    // GeoArrow (both separated and interleaved)
+    for layout in [CoordinateLayout::Separated, CoordinateLayout::Interleaved] {
+        let opts = ArrowWriteOptions { geometry_encoding: GeometryEncoding::GeoArrow, coordinates: layout, ..Default::default() };
+        let table = layer_to_arrow(&layer, &opts).unwrap();
+        let geom_col = table.batches[0].column_by_name("geometry").unwrap();
+        let poly_arr = geom_col.as_any().downcast_ref::<arrow_array::ListArray>().unwrap();
+        let rings = poly_arr.value(0);
+        let ring_list = rings.as_any().downcast_ref::<arrow_array::ListArray>().unwrap();
+        assert_eq!(ring_list.value(0).len(), 4, "GeoArrow exterior ring must store 4 closed vertices ({layout:?})");
+        assert_eq!(ring_list.value(1).len(), 4, "GeoArrow hole ring must store 4 closed vertices ({layout:?})");
+
+        let back = layer_from_arrow(&table.schema, &table.batches, "vertical").unwrap();
+        assert_eq!(back.features[0].geometry, layer.features[0].geometry);
+    }
+}
+
+#[cfg(all(feature = "sqlite", feature = "flatgeobuf"))]
 #[test]
 fn measured_rings_with_matching_xyz_keep_distinct_closing_m() {
     use terrio::stream::{FlatGeobufIndex, FlatGeobufWriteOptions};
