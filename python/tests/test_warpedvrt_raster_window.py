@@ -613,7 +613,8 @@ MIN_READ = 0.1
 # How many times the GIL test reads until both of its bounds hold. A shared CI runner can slow the
 # count during one read alone: a macOS runner measured 0.487 of the hashing rate while the longest
 # stop was 0.8% of the read. A step that holds the GIL stops the count for a quarter of the read
-# or more, so it fails every attempt.
+# or more, so it fails the stall bound on every attempt (and is expected to miss the rate bound,
+# measured at about a third). Every attempt must also read for at least `MIN_READ`.
 ATTEMPTS = 3
 
 
@@ -638,20 +639,37 @@ def test_a_warped_vrt_lets_other_threads_run_while_it_warps(tmp_path, method, co
     # slows both alike, but they alone miss a held window read, which slows the count less.
     # The raster is 2048 x 2048, or 4096 x 4096 where the smaller one reads in under `MIN_READ`;
     # a read shorter still is too short to compare the rates, and the test is skipped.
+    env = {**os.environ, "RAYON_NUM_THREADS": "1"}
     for n in (2048, 4096):
         data = (np.arange(n * n, dtype="uint32") % 997).astype("float32").reshape(1, n, n)
         path = write(tmp_path / f"{n}.tif", data, compress=compress)
-        out = run(COUNTING, path, method, env={**os.environ, "RAYON_NUM_THREADS": "1"})
+        out = run(COUNTING, path, method, env=env)
         if out["read"] >= MIN_READ:
             break
     else:
         pytest.skip(f"a read of {n} x {n} took {out['read']:.3f} s, too short to compare rates")
+
+    def holds(out):
+        """Whether one measurement is long enough and meets both GIL bounds.
+
+        Args:
+            out: The counting interpreter's measurement.
+
+        Returns:
+            True when the read lasted `MIN_READ` or longer, the count never stood still for an
+            eighth of it, and the count ran at least half as fast as while hashing.
+        """
+        return (
+            out["read"] >= MIN_READ
+            and out["stall"] < out["read"] / 8
+            and out["during"] > out["alone"] / 2
+        )
+
     tries = [out]
-    while len(tries) < ATTEMPTS and not (
-        out["stall"] < out["read"] / 8 and out["during"] > out["alone"] / 2
-    ):
-        out = run(COUNTING, path, method, env={**os.environ, "RAYON_NUM_THREADS": "1"})
+    while len(tries) < ATTEMPTS and not holds(out):
+        out = run(COUNTING, path, method, env=env)
         tries.append(out)
+    assert out["read"] >= MIN_READ, tries
     assert out["stall"] < out["read"] / 8, tries
     assert out["during"] > out["alone"] / 2, tries
     assert out["paths"] and all(out["paths"]), out
