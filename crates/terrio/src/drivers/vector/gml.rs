@@ -150,6 +150,9 @@ pub(crate) fn keeps_native(error: &Error) -> bool {
 /// DescribeFeatureType answer.
 const SCHEMA_CAP: u64 = 16 << 20;
 
+/// Why a local schema that is a directory, a FIFO or a device is refused.
+const NOT_A_FILE: &str = "not a regular file";
+
 /// A local schema file, refused above [`SCHEMA_CAP`] before it is read.
 fn read_local_schema(path: &str) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
@@ -163,12 +166,12 @@ fn read_local_schema(path: &str) -> std::io::Result<Vec<u8>> {
     // Windows refuses to open a directory as a file ("Access is denied"): name the cause, as the
     // check of the opened handle below does where the open succeeds.
     let mut file = open.open(path).map_err(|error| match std::fs::metadata(path) {
-        Ok(metadata) if !metadata.is_file() => std::io::Error::other("not a regular file"),
+        Ok(metadata) if !metadata.is_file() => std::io::Error::other(format!("{NOT_A_FILE} ({error})")),
         _ => error,
     })?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
+        return Err(std::io::Error::other(NOT_A_FILE));
     }
     if metadata.len() > SCHEMA_CAP {
         return Err(std::io::Error::other(format!("larger than {SCHEMA_CAP} bytes")));
