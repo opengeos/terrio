@@ -133,7 +133,7 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                 }
                 // MapServer (wms.um.sopot.pl): `ms:` is declared only in DescribeFeatureType
                 // and the feature collection, not in the capabilities.
-                if mode == "unbound-prefix" {
+                if matches!(mode, "unbound-prefix" | "unbound-prefix-foreign") {
                     caps = caps.replace(r#" xmlns:t="urn:test""#, "");
                 }
                 // GeoServer (wms2.um.warszawa.pl): the workspace prefix is `wfs`, rebinding the
@@ -387,7 +387,7 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                         if mode == "no-features" {
                             data = page("empty", version, 0, 0);
                         }
-                        if mode == "wrong-namespace" {
+                        if matches!(mode, "wrong-namespace" | "unbound-prefix-foreign") {
                             data = data.replace("urn:test", "urn:other");
                         }
                         if mode == "namespace-alias" {
@@ -1019,11 +1019,11 @@ fn feature_type_prefixes_unbound_in_capabilities_use_the_schema_namespace() {
         assert_eq!(ds.layers[0].name, "t:roads");
         assert_eq!(ds.layers[0].features.len(), 5, "{version} {layer}");
     }
-    // The schema namespace still has to match the returned features.
-    let (source, _) = serve("2.0.0", "unbound-prefix");
-    let mut options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
-    options.wfs.page_size = 2;
-    assert!(terrio::open_vector(&source, &options).is_ok());
+    // The schema's target namespace binds the type: features in another namespace are refused.
+    let (source, _) = serve("2.0.0", "unbound-prefix-foreign");
+    let options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    let error = terrio::open_vector(&source, &options).unwrap_err();
+    assert!(error.to_string().contains("GetFeature returned a different feature namespace"), "{error}");
 }
 
 /// GeoServer (wms2.um.warszawa.pl, `wfs:dzialki`): the workspace prefix `wfs` rebinds the

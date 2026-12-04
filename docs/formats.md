@@ -1208,10 +1208,11 @@ terrio convert 'WFS:https://example.org/ows' parcels.gpkg --layer parcels --spat
     --oo WFS_VERSION=1.1.0 --oo WFS_SRSNAME=urn:ogc:def:crs:EPSG::2177
 ```
 
-The CLI's `--limit` becomes the request's `COUNT` (WFS 2) or `MAXFEATURES` (WFS 1), and
-`--spat`, in the layer's CRS, becomes its `BBOX`, when no `--where`, `--sql` or
-`--spat-srs` has to see the features first; the features are still filtered locally
-afterwards. In Rust and Python, `VectorOpenOptions.max_features` and `spatial_filter` set them.
+The CLI's `--limit` becomes the request's `COUNT` (WFS 2) or `MAXFEATURES` (WFS 1) unless
+`--where`, `--sql` or `--spat` has to see the features first. `--spat`, in the layer's CRS,
+becomes its `BBOX` unless `--sql` or `--spat-srs` is given. The features are still filtered
+locally afterwards, including by any `--where`. In Rust and Python,
+`VectorOpenOptions.max_features` and `spatial_filter` set them.
 `info` and `list_layers` take a version from a `VERSION` parameter in the endpoint URL.
 
 A service summary and `list_layers` fetch capabilities only. JSON summaries have
