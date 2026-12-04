@@ -106,8 +106,8 @@ impl GmlOpenOptions {
                 }
             }
             "XSD" => {
-                let path = value.trim();
-                self.xsd = (!path.is_empty()).then(|| path.to_string());
+                // Only emptiness is judged on the trimmed value: the path is kept as given.
+                self.xsd = (!value.trim().is_empty()).then(|| value.to_string());
             }
             _ => return Ok(false),
         }
@@ -157,8 +157,12 @@ mod tests {
         assert!(o.set("GML_FIELDTYPES", "always_string").unwrap());
         assert!(o.always_string());
         assert!(o.set("GML_FIELDTYPES", "ALWAYS_TEXT").is_err());
-        assert!(o.set("XSD", " https://example.org/schema.xsd ").unwrap());
+        assert!(o.set("XSD", "https://example.org/schema.xsd").unwrap());
         assert_eq!(o.xsd.as_deref(), Some("https://example.org/schema.xsd"));
+        assert!(o.set("XSD", " named schema.xsd").unwrap());
+        assert_eq!(o.xsd.as_deref(), Some(" named schema.xsd"));
+        assert!(o.set("XSD", "  ").unwrap());
+        assert_eq!(o.xsd, None);
         assert!(!o.set("FIELD_TYPES", "AUTO").unwrap());
     }
 

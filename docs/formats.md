@@ -1054,7 +1054,7 @@ included). The `WFS:` service driver does not take them yet.
 | Option | Values | Meaning |
 |---|---|---|
 | `SWAP_COORDINATES` | `AUTO` (default), `YES`, `NO` | `AUTO` swaps a layer's coordinates when its `srsName` declares authority order (a URN or an OGC `/def/crs/` URL) and the CRS is north/east or latitude/longitude. `YES` swaps the first two coordinates of every geometry, whatever its `srsName` says or lacks; `NO` never swaps. |
-| `INVERT_AXIS_ORDER_IF_LAT_LONG` | `YES` (default), `NO` | With `NO`, `SWAP_COORDINATES=AUTO` does not swap: coordinates keep the file's order. |
+| `INVERT_AXIS_ORDER_IF_LAT_LONG` | `YES` (default), `NO` | With `NO`, `SWAP_COORDINATES=AUTO` does not swap: coordinates keep the file's order. A layer whose authority-order coordinates stay in file order this way (or with `SWAP_COORDINATES=NO`) is read with a warning, since its CRS no longer describes their order. |
 | `GML_FIELDTYPES` | `AUTO` (default), `ALWAYS_STRING` | `ALWAYS_STRING` reads every attribute as a String field holding the element's text exactly as the document gives it: `0025` stays `0025`, `0.1500` stays `0.1500`, and surrounding spaces are kept. An empty element is null. A property repeated in a feature is a `StringList`. |
 | `XSD` | path or HTTP(S) URL | The application schema to use instead of the `.xsd` file next to the document (and for bytes and URLs, which have none). A schema that cannot be read is an error; one that does not describe a feature type falls back to inference with a warning. A relative path resolves against the working directory, not the document's directory. URLs need the `remote` feature (16 MiB at most); WebAssembly builds have no file system for paths. |
 
