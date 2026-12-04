@@ -1677,6 +1677,7 @@ dependencies = [
  "lerc-writer",
  "libc",
  "lzma-rust2",
+ "memchr",
  "memmap2",
  "netcdf-reader",
  "png 0.18.1",
