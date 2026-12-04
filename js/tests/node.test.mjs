@@ -510,6 +510,31 @@ test("GML projected authority axes keep GIS XY through byte reads and writes", (
   }
 });
 
+test("GML open options swap axes and keep attribute text", () => {
+  // GDAL 3.12.1 with the same options swaps a URN's northing-first EPSG:2180 coordinates under
+  // AUTO and YES, and keeps them under NO; ALWAYS_STRING keeps 0025 and 0.1500 as written.
+  const xml = new TextEncoder().encode(
+    `<FeatureCollection xmlns:gml="http://www.opengis.net/gml/3.2"><featureMember><p gml:id="p.1"><n>0025</n><a>0.1500</a><geom><gml:Point srsName="urn:ogc:def:crs:EPSG::2180"><gml:pos>520000.5 640000.25</gml:pos></gml:Point></geom></p></featureMember></FeatureCollection>`,
+  );
+  const read = (openOptions) => {
+    const ds = terrio.openVector(xml, "parcels.gml", { openOptions });
+    const feature = ds.toGeoJSON().features[0];
+    ds.free();
+    return feature;
+  };
+  assert.deepEqual(read({}).geometry.coordinates, [640000.25, 520000.5]);
+  assert.deepEqual(read({ SWAP_COORDINATES: "YES" }).geometry.coordinates, [640000.25, 520000.5]);
+  assert.deepEqual(read({ SWAP_COORDINATES: "NO" }).geometry.coordinates, [520000.5, 640000.25]);
+  assert.deepEqual(read({ INVERT_AXIS_ORDER_IF_LAT_LONG: "NO" }).geometry.coordinates, [520000.5, 640000.25]);
+  assert.equal(read({}).properties.a, 0.15);
+  const text = read({ GML_FIELDTYPES: "ALWAYS_STRING" }).properties;
+  assert.equal(text.n, "0025");
+  assert.equal(text.a, "0.1500");
+  assert.throws(() => read({ SWAP_COORDINATES: "SOMETIMES" }), /SWAP_COORDINATES/);
+  // This build reads no files and has no HTTP client: an XSD location cannot be read.
+  assert.throws(() => read({ XSD: "parcels.xsd" }), /XSD/);
+});
+
 test("vector document kinds are checked before creating empty layers", () => {
   const encode = (text) => new TextEncoder().encode(text);
   for (const name of ["wrong.kml", "wrong.gpx"]) {

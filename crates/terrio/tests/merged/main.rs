@@ -60,6 +60,8 @@ mod geotiff_compound_crs;
 mod geotiff_unit_names;
 #[path = "../gml_lists.rs"]
 mod gml_lists;
+#[path = "../gml_open_options.rs"]
+mod gml_open_options;
 #[path = "../gpkg_layers_writer.rs"]
 mod gpkg_layers_writer;
 #[path = "../grib.rs"]

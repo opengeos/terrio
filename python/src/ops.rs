@@ -201,8 +201,9 @@ fn open_raster<'py>(py: Python<'py>, path: &str, lazy: bool) -> PyResult<Bound<'
 ///         filtered.
 ///     options: Driver open options by their GDAL names, as `terrio convert --oo` takes them:
 ///         the CSV options (`X_POSSIBLE_NAMES`, ...), the tile archive options (`ZOOM_LEVEL`,
-///         ...) and the HECRAS options of HEC-RAS geometry and plan files (`CELL_SUMMARIES`,
-///         `TIME_STEP`, ...; see the HEC-RAS page of the documentation).
+///         ...), the GML options (`SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`,
+///         `GML_FIELDTYPES`, `XSD`) and the HECRAS options of HEC-RAS geometry and plan files
+///         (`CELL_SUMMARIES`, `TIME_STEP`, ...; see the HEC-RAS page of the documentation).
 ///
 /// Returns:
 ///     VectorDataset: The dataset.
