@@ -59,12 +59,10 @@ pub fn read_with_options(path: &str, options: &GmlOpenOptions) -> Result<Vec<Lay
 pub(crate) fn parse_path_bytes(bytes: &[u8], path: &str, options: &GmlOpenOptions) -> Result<Vec<Layer>> {
     let text = xml::decode(bytes);
     let root = xml::parse(&text)?;
+    // `explicit_schema` gives a schema whenever the option names one, so `None` means the sidecar.
     let xsd = match explicit_schema(options)? {
         Some(xsd) => Some(xsd),
-        None if options.xsd.is_none() => {
-            std::fs::read(Path::new(path).with_extension("xsd")).ok().and_then(|b| xml::parse(&xml::decode(&b)).ok())
-        }
-        None => None,
+        None => std::fs::read(Path::new(path).with_extension("xsd")).ok().and_then(|b| xml::parse(&xml::decode(&b)).ok()),
     };
     parse_with_options(&root, xsd.as_ref(), options)
 }
@@ -105,13 +103,14 @@ fn fetch_schema(url: &str) -> Result<Vec<u8>> {
     use std::io::Read;
     let cap = SCHEMA_CAP.min(crate::http::json_max_size());
     crate::http::with_reader_status(&crate::http::Remote::Url(url.into()), true, |status, reader| {
+        // An error answer is reported by its status, without reading its body.
+        if !(200..300).contains(&status) {
+            return Err(Error::Http(format!("GML XSD {}: status {status}", crate::vsi::redact_diagnostic_location(url))));
+        }
         let mut bytes = Vec::new();
         reader.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > cap {
             return Err(crate::http::over_cap(url, cap));
-        }
-        if !(200..300).contains(&status) {
-            return Err(Error::Http(format!("GML XSD {}: status {status}", crate::vsi::redact_diagnostic_location(url))));
         }
         Ok(bytes)
     })

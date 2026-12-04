@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 // Written to match the behavior of:
-//   GDAL v3.13.3:
+//   GDAL v3.12.1 (the version compared against in tests):
 //     ogr/ogrsf_frmts/gml/ogrgmldatasource.cpp (SWAP_COORDINATES, INVERT_AXIS_ORDER_IF_LAT_LONG, XSD)
 //     ogr/ogrsf_frmts/gml/gmlreader.cpp (GML_FIELDTYPES=ALWAYS_STRING)
 //     ogr/ogrsf_frmts/gmlutils/gmlutils.cpp (GML_BuildOGRGeometryFromList, the coordinate swap)
