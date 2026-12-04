@@ -134,7 +134,9 @@ back).
 Driver open options go in `options` on `open_vector` and `info`, by their GDAL names, as `terrio
 convert --oo` takes them (`HEADERS`, `FIELD_TYPES`, `HEADER_ROWS`, `FIRST_ROW` and `RANGE` for XLSX;
 `X_POSSIBLE_NAMES` and `Y_POSSIBLE_NAMES` for CSV and XLSX; `ZOOM_LEVEL` and `CLIP` for vector tiles;
-`WFS_*`; and `DATETIME`, `CRS`, `PAGE_SIZE`, `IGNORE_SCHEMA` and `OAPIF_*` limits for OAPIF);
+`WFS_*`; `SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`, `GML_FIELDTYPES` and `XSD` for GML,
+see [GML open options](formats.md#gml-open-options); and `DATETIME`, `CRS`, `PAGE_SIZE`,
+`IGNORE_SCHEMA` and `OAPIF_*` limits for OAPIF);
 `write_vector`, `Layer.write`, `Layer.to_bytes`, `VectorDataset.write` and `convert` take
 `cityjson_version`, `citygml_version` and `citygml_lod0_surface` for CityJSON and CityGML writes.
 HEC-RAS geometry and plan HDF files (the package is built with the `hecras` feature) read as

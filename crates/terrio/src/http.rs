@@ -49,8 +49,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use ureq::unversioned::resolver::DefaultResolver;
-use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport};
+use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, NextTimeout, Transport};
 
 pub(crate) mod store;
 mod tls;
@@ -1355,19 +1354,18 @@ fn new_agent_with(options: &HttpOptions, provider: tls::Provider) -> ureq::Agent
     if let Some(path) = &options.ca_bundle {
         return tls::with_bundle(config, path, provider);
     }
-    let connector = tls::TlsUnavailable(provider.err()).chain(DefaultConnector::new()).chain(Http10CloseConnector);
-    ureq::Agent::with_parts(config, connector, DefaultResolver::default())
+    tls::with_default_roots(config, provider.err())
 }
 
 /// Wraps each connection in [`Http10Close`], after TLS, where it sees the responses in plain text.
 #[derive(Debug)]
 struct Http10CloseConnector;
 
-impl Connector<Box<dyn Transport>> for Http10CloseConnector {
+impl<In: Transport> Connector<In> for Http10CloseConnector {
     type Out = Http10Close;
 
-    fn connect(&self, _: &ConnectionDetails, chained: Option<Box<dyn Transport>>) -> std::result::Result<Option<Http10Close>, ureq::Error> {
-        Ok(chained.map(|inner| Http10Close { inner, response_head: false, closing: false }))
+    fn connect(&self, _: &ConnectionDetails, chained: Option<In>) -> std::result::Result<Option<Http10Close>, ureq::Error> {
+        Ok(chained.map(|inner| Http10Close { inner: inner.boxed(), response_head: false, closing: false }))
     }
 }
 
@@ -1686,10 +1684,15 @@ fn is_tls_error(e: &ureq::Error) -> bool {
 
 /// Finds rustls failures in both I/O payloads and ordinary error source chains.
 fn is_tls_io(io: &io::Error) -> bool {
+    error_in::<rustls::Error>(io).is_some()
+}
+
+/// The `T` in an I/O payload or an ordinary error source chain, if any.
+fn error_in<'a, T: std::error::Error + 'static>(io: &'a (dyn std::error::Error + 'static)) -> Option<&'a T> {
     let mut source: Option<&dyn std::error::Error> = Some(io);
     while let Some(error) = source {
-        if error.is::<rustls::Error>() {
-            return true;
+        if let Some(found) = error.downcast_ref::<T>() {
+            return Some(found);
         }
         source = error
             .downcast_ref::<io::Error>()
@@ -1697,20 +1700,55 @@ fn is_tls_io(io: &io::Error) -> bool {
             .map(|inner| inner as &dyn std::error::Error)
             .or_else(|| error.source());
     }
-    false
+    None
+}
+
+/// The `T` of a ureq error's I/O error or rustls error, if any (see [`is_tls_error`]).
+fn ureq_error_source<T: std::error::Error + 'static>(e: &ureq::Error) -> Option<&T> {
+    match e {
+        ureq::Error::Rustls(error) => error_in(error),
+        ureq::Error::Io(io) => error_in(io),
+        _ => None,
+    }
+}
+
+/// `message`, followed by why the handshake with a legacy server failed and what to do (see
+/// [`tls::legacy_hint`] and [`tls::HandshakeInterrupted`]) when `error` is such a failure.
+fn with_legacy_hint(message: String, error: &(dyn std::error::Error + 'static)) -> String {
+    let hint = match error_in::<rustls::Error>(error) {
+        Some(rustls) => tls::legacy_hint(rustls),
+        None => error_in::<tls::HandshakeInterrupted>(error).map(|_| tls::interrupted_hint()),
+    };
+    match hint {
+        Some(hint) => format!("{message} ({hint})"),
+        None => message,
+    }
 }
 
 /// Preserves TLS failures during streamed response-body reads, with a redacted locator.
 fn http_io_error(url: &str, error: io::Error) -> Error {
     let message = format!("{}: {error}", redact(url));
-    if is_tls_io(&error) { Error::Tls(message) } else { Error::Http(message) }
+    if is_tls_io(&error) { Error::Tls(with_legacy_hint(message, &error)) } else { Error::Http(message) }
 }
 
 /// A ureq request error as a terrio error: a TLS failure keeps its own [`Error::Tls`] variant, so
-/// callers can tell a certificate or handshake failure from another HTTP failure.
+/// callers can tell a certificate or handshake failure from another HTTP failure. A handshake that
+/// failed as those of legacy servers do (TLS 1.0 or 1.1, CBC cipher suites, SHA-1 signatures, small
+/// RSA keys) says so, and what to do. A connection the server closed during the handshake is a
+/// TLS failure too, after its retries.
 pub(crate) fn http_error(url: &str, e: ureq::Error) -> Error {
     let message = format!("{}: {e}", redact(url));
-    if is_tls_error(&e) && valid_tls_hostname(url) { Error::Tls(message) } else { Error::Http(message) }
+    let interrupted = ureq_error_source::<tls::HandshakeInterrupted>(&e).is_some();
+    if (is_tls_error(&e) || interrupted) && valid_tls_hostname(url) {
+        let hint = match &e {
+            ureq::Error::Rustls(error) => with_legacy_hint(message, error),
+            ureq::Error::Io(io) => with_legacy_hint(message, io),
+            _ => message,
+        };
+        Error::Tls(hint)
+    } else {
+        Error::Http(message)
+    }
 }
 
 /// Checks URL host syntax, independently of certificate name verification.
@@ -7571,6 +7609,93 @@ mod tests {
         let url = serve_tls_self_signed(b"x".to_vec());
         let err = get(&Remote::Url(url)).unwrap_err();
         assert!(matches!(err, Error::Tls(_)), "{err}");
+    }
+
+    /// Answers each connection's first bytes (a ClientHello) with `reply`, then closes it, as a
+    /// legacy server does. Returns the address.
+    fn serve_legacy_handshake(reply: &'static [u8]) -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut hello = [0u8; 4096];
+                if stream.read(&mut hello).is_ok() {
+                    let _ = stream.write_all(reply);
+                }
+            }
+        });
+        address
+    }
+
+    /// `get` of `url` without retries, with `options` scoped.
+    fn get_once(url: &str, options: &[(&str, &str)]) -> Error {
+        let mut scope = HashMap::from([("TERRIO_HTTP_MAX_RETRY".to_string(), Some("0".to_string()))]);
+        scope.extend(options.iter().map(|(name, value)| (name.to_string(), Some(value.to_string()))));
+        crate::config::push_scope(scope);
+        let result = get(&Remote::Url(url.to_string()));
+        crate::config::pop_scope();
+        result.unwrap_err()
+    }
+
+    /// A server that refuses TLS 1.2 and 1.3 with a `protocol_version` alert (as one offering only
+    /// TLS 1.0 or 1.1 does, observed with OpenSSL 4.1 `s_server -tls1_1`), or that shares no cipher
+    /// suite with rustls and answers `handshake_failure` (`s_server -cipher AES128-SHA`), fails with
+    /// an error that names the cause and what to do, on the default client and the custom ones.
+    #[test]
+    fn legacy_tls_alerts_name_the_cause() {
+        if tls::crypto_provider().is_err() {
+            eprintln!("legacy TLS check skipped: no TLS cryptography on this CPU");
+            return;
+        }
+        // Fatal alerts in a TLS 1.0 record: protocol_version (70) and handshake_failure (40).
+        let protocol_version = serve_legacy_handshake(&[0x15, 0x03, 0x01, 0x00, 0x02, 0x02, 70]);
+        let handshake_failure = serve_legacy_handshake(&[0x15, 0x03, 0x01, 0x00, 0x02, 0x02, 40]);
+        for options in [&[][..], &[("TERRIO_HTTP_UNSAFESSL", "YES")][..]] {
+            let error = get_once(&format!("https://{protocol_version}/wfs"), options);
+            let Error::Tls(message) = &error else { panic!("{error}") };
+            assert!(message.contains("ProtocolVersion") && message.contains("only TLS 1.0 or 1.1"), "{message}");
+            assert!(message.contains("TLS-terminating proxy") && message.contains("`gdal` feature"), "{message}");
+            let error = get_once(&format!("https://{handshake_failure}/wfs"), options);
+            let Error::Tls(message) = &error else { panic!("{error}") };
+            assert!(message.contains("HandshakeFailure") && message.contains("shares no cipher suite"), "{message}");
+            assert!(message.contains("CBC"), "{message}");
+        }
+    }
+
+    /// A server that closes the connection after the ClientHello without a word (observed:
+    /// `gis.police.pl` and `uslugi.wrotamazowsza.pl`, which offer only the CBC suite
+    /// `ECDHE-RSA-AES256-SHA384`) fails with a TLS error that says what such servers do, on the
+    /// default client and the custom ones. The same close on plain HTTP stays an HTTP error.
+    #[test]
+    fn a_handshake_the_server_closes_names_legacy_servers() {
+        if tls::crypto_provider().is_err() {
+            eprintln!("legacy TLS check skipped: no TLS cryptography on this CPU");
+            return;
+        }
+        let silent = serve_legacy_handshake(b"");
+        for options in [&[][..], &[("TERRIO_HTTP_UNSAFESSL", "YES")][..]] {
+            let error = get_once(&format!("https://{silent}/wfs"), options);
+            let Error::Tls(message) = &error else { panic!("{error}") };
+            assert!(message.contains("closed the connection during the TLS handshake"), "{message}");
+            assert!(message.contains("only CBC cipher suites"), "{message}");
+        }
+        let error = get_once(&format!("http://{silent}/wfs"), &[]);
+        assert!(matches!(&error, Error::Http(message) if !message.contains("TLS handshake")), "{error}");
+    }
+
+    /// A connection that received bytes is not marked when it closes: an ordinary TLS failure
+    /// (a refused self-signed certificate) has no legacy hint.
+    #[test]
+    fn ordinary_tls_failures_have_no_legacy_hint() {
+        if tls::crypto_provider().is_err() {
+            eprintln!("legacy TLS check skipped: no TLS cryptography on this CPU");
+            return;
+        }
+        let url = serve_tls_self_signed(b"x".to_vec());
+        let error = get_once(&url, &[]);
+        let Error::Tls(message) = &error else { panic!("{error}") };
+        assert!(!message.contains("TLS-terminating proxy") && !message.contains("TLS handshake"), "{message}");
     }
 
     #[test]

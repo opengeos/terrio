@@ -257,6 +257,19 @@ file. These are native TLS trust-policy tests, not a GDAL
 conformance claim. OpenSSL is only a test fixture generator, not a runtime
 dependency.
 
+## Legacy TLS servers
+
+The `http` tests answer terrio's ClientHello as legacy servers do, from loopback TCP servers
+without OpenSSL: with a `protocol_version` alert (a TLS 1.0 or 1.1 server), a
+`handshake_failure` alert (no cipher suite in common), and by closing the connection without
+a word (servers offering only CBC suites). Each error must name the cause on the default client
+and on the `TERRIO_HTTP_UNSAFESSL` one, and the same close on plain HTTP must stay an HTTP
+error. The certificate hints (SHA-1 or MD5 signed chains, RSA keys shorter than 2048 bits) are
+checked from rustls' errors. The responses and errors were taken from OpenSSL 4.1 `s_server`
+configured as each kind of server (`-tls1_1`, `-cipher AES128-SHA`, `-sigalgs RSA+SHA1`, a
+1024-bit RSA key, a certificate signed with `-sha1`), and from `gis.police.pl` and
+`uslugi.wrotamazowsza.pl`, which offer only `ECDHE-RSA-AES256-SHA384`.
+
 ## Failed native Zarr reads
 
 `cargo test -p terrio --lib a_failed_waiting_read_cancels_a_stalled_response`
@@ -4078,6 +4091,24 @@ These generated controls compare GeoPackage, Shapefile and GML exports, plus
 reprojection to EPSG:4326. They are also registered in the `wfs` conformance suite.
 GDAL 3.12.1 cannot resolve legacy `epsg.xml#` dictionary URLs offline; these reference
 reads are reported as not compared, while native unit/binding tests cover their XY behavior.
+
+The GML open options (`SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`, `GML_FIELDTYPES`,
+`XSD`; issues #1510 and #1511) are checked on northing-first EPSG:2180 parcel fixtures with URN
+and short `srsName` forms (`crates/terrio/tests/data/gml_options`). Rust tests cover files,
+bytes, explicit schema paths and a loopback schema URL; the CLI test checks `--s-srs` with
+`SWAP_COORDINATES` before `--t-srs`. The Python module compares 12 option sets with GDAL's GML
+driver (locally GDAL 3.12.1): coordinates, CRS, field names, field types and the other values
+are exact.
+The text field `opis` is compared separately: GDAL drops an attribute's leading spaces and
+terrio trims both ends of inferred text. That difference and GDAL keeping schema-declared types
+under `GML_FIELDTYPES=ALWAYS_STRING` (where terrio reads every field as its source text) are
+asserted by their own tests and reported as `differs` in the `wfs` conformance suite.
+
+```sh
+cargo test -p terrio --test merged gml_open_options::
+cargo test -p terrio-cli --test gml_open_options
+python -m pytest python/tests/test_gml_open_options.py
+```
 
 `cargo test -p terrio --test wfs_service --test remote_vector_response` exercises
 HTTP request counts, WFS 1.0/1.1/2.0, empty schemas, axis order, paging, exceptions,

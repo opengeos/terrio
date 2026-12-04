@@ -93,7 +93,9 @@ def test_report_keeps_failed_comparisons_visible(monkeypatch):
     context = SimpleNamespace(terrio="terrio", remote=True, data=Path("data"), max_details=10)
     suite = report.suite_wfs(context)
     assert not suite.error
-    assert report.tally(suite.cases)[-1] == 1
+    # The service row, and the documented GML open-option differences, which always differ.
+    assert report.tally(suite.cases)[-1] == 2
+    assert any("known differences" in case.name for case in suite.cases)
     rendered = report.markdown([suite], context, [])
     assert "attribute mismatch" in rendered
     assert "The suite could not run" not in rendered

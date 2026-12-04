@@ -16,11 +16,14 @@
 use super::xml::{self, Element};
 #[path = "gml_lists.rs"]
 mod lists;
+#[path = "gml_options.rs"]
+mod options;
 #[path = "gml_schema.rs"]
 mod schema;
 use crate::crs::SpatialRef;
 use crate::{Error, Result};
 use lists::{Inference, State, Sub};
+pub use options::{GmlFieldTypes, GmlOpenOptions, GmlSwapCoordinates};
 pub(crate) use schema::{ApplicationSchema, PropertyKind};
 use schema::{Scalar, is_gml};
 use std::fmt::Write as _;
@@ -46,17 +49,155 @@ pub(crate) const GEOMETRIES: &[&str] = &[
     "OrientableSurface",
 ];
 
-/// Reads a GML file: one layer per feature type.
-pub fn read(path: &str) -> Result<Vec<Layer>> {
-    parse_path_bytes(&std::fs::read(path)?, path)
+/// Reads a GML file with open options: one layer per feature type.
+pub fn read_with_options(path: &str, options: &GmlOpenOptions) -> Result<Vec<Layer>> {
+    parse_path_bytes(&std::fs::read(path)?, path, options)
 }
 
-/// Parse already-read GML bytes while retaining the native sibling schema lookup.
-pub(crate) fn parse_path_bytes(bytes: &[u8], path: &str) -> Result<Vec<Layer>> {
+/// Parse already-read GML bytes while retaining the native sibling schema lookup, unless the
+/// options name a schema.
+pub(crate) fn parse_path_bytes(bytes: &[u8], path: &str, options: &GmlOpenOptions) -> Result<Vec<Layer>> {
     let text = xml::decode(bytes);
     let root = xml::parse(&text)?;
-    let xsd = std::fs::read(Path::new(path).with_extension("xsd")).ok().and_then(|b| xml::parse(&xml::decode(&b)).ok());
-    parse(&root, xsd.as_ref())
+    // `explicit_schema` gives a schema whenever the option names one, so `None` means the sidecar.
+    let xsd = match explicit_schema(options)? {
+        Some(xsd) => Some(xsd),
+        None => sidecar_schema(path),
+    };
+    parse_with_options(&root, xsd.as_ref(), options)
+}
+
+/// The parsed `.xsd` next to a GML file, read with the guards of the `XSD` option. A missing or
+/// unparsable sidecar leaves the fields to inference, as before; one refused by those guards
+/// (not a regular file, or above [`SCHEMA_CAP`]) does so with a warning.
+fn sidecar_schema(path: &str) -> Option<Element> {
+    let sidecar = Path::new(path).with_extension("xsd");
+    let bytes = match read_local_schema(&sidecar.to_string_lossy()) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            crate::warnings::warn(format!("GML: the schema next to the document is not used ({e}); inferring its fields"));
+            return None;
+        }
+    };
+    xml::parse(&xml::decode(&bytes)).ok()
+}
+
+/// Parses GML bytes without a file name: only the schema the options name applies.
+pub(crate) fn parse_bytes(bytes: &[u8], options: &GmlOpenOptions) -> Result<Vec<Layer>> {
+    let root = xml::parse(&xml::decode(bytes))?;
+    let xsd = explicit_schema(options)?;
+    parse_with_options(&root, xsd.as_ref(), options)
+}
+
+/// The application schema named by the `XSD` open option: a local path or, with the `remote`
+/// feature, an HTTP(S) URL. A schema that cannot be read or parsed is an error.
+fn explicit_schema(options: &GmlOpenOptions) -> Result<Option<Element>> {
+    let Some(location) = options.xsd.as_deref() else { return Ok(None) };
+    let shown = || crate::vsi::redact_diagnostic_location(location);
+    let lower = location.to_ascii_lowercase();
+    let bytes = if lower.starts_with("http://") || lower.starts_with("https://") {
+        // A transfer that fails below HTTP (a refused connection, a timeout) is a network error,
+        // which is not retried through GDAL, which would read the document without the schema.
+        fetch_schema(location).map_err(|e| match e {
+            Error::Io(io) => Error::Http(format!("GML XSD {}: {io}", shown())),
+            e => e,
+        })?
+    } else {
+        read_local_schema(location).map_err(|e| Error::InvalidArgument(format!("GML: cannot read the XSD schema '{}': {e}", shown())))?
+    };
+    // The parser's diagnostic is left out: it can quote the file, which the caller may not see.
+    let root =
+        xml::parse(&xml::decode(&bytes)).map_err(|_| Error::InvalidArgument(format!("GML: the XSD schema '{}' is not XML", shown())))?;
+    if root.name != "schema" {
+        return Err(Error::InvalidArgument(format!("GML: the XSD option '{}' is not an XML schema", shown())));
+    }
+    Ok(Some(root))
+}
+
+/// Ends a native GML refusal that is not retried through GDAL: GDAL would read the file without
+/// the caller's GML open options and return attribute types or coordinates they did not ask for.
+pub(crate) const OPTIONS_KEEP_NATIVE: &str = "; no fallback reader is tried because it would ignore the GML open options";
+
+/// `error`, marked as final when `options` differ from the defaults, so that a build with the
+/// `gdal` feature does not retry the read through GDAL without them. Defaults leave it unchanged.
+///
+/// Args:
+///     error: The native reader's error.
+///     options: The GML open options of the read.
+///
+/// Returns:
+///     The error, with [`OPTIONS_KEEP_NATIVE`] appended when it would otherwise be retried.
+pub(crate) fn keep_native(error: Error, options: &GmlOpenOptions) -> Error {
+    if *options == GmlOpenOptions::default() {
+        return error;
+    }
+    match error {
+        Error::InvalidData(message) => Error::InvalidData(format!("{message}{OPTIONS_KEEP_NATIVE}")),
+        Error::Unsupported(message) => Error::Unsupported(format!("{message}{OPTIONS_KEEP_NATIVE}")),
+        Error::Crs(message) => Error::Crs(format!("{message}{OPTIONS_KEEP_NATIVE}")),
+        error => error,
+    }
+}
+
+/// Whether `error` is a native GML refusal marked by [`keep_native`].
+#[cfg_attr(not(feature = "gdal"), allow(dead_code))]
+pub(crate) fn keeps_native(error: &Error) -> bool {
+    matches!(error, Error::InvalidData(m) | Error::Unsupported(m) | Error::Crs(m) if m.ends_with(OPTIONS_KEEP_NATIVE))
+}
+
+/// The most bytes of an application schema read for the `XSD` option, from a file or as a WFS
+/// DescribeFeatureType answer.
+const SCHEMA_CAP: u64 = 16 << 20;
+
+/// A local schema file, refused above [`SCHEMA_CAP`] before it is read.
+fn read_local_schema(path: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    // Opening a FIFO for reading would wait for a writer: open without blocking, then refuse
+    // anything but a regular file from the handle itself, so a swapped path cannot slip through.
+    // A regular file reads the same with the flag.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    let mut file = open.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    if metadata.len() > SCHEMA_CAP {
+        return Err(std::io::Error::other(format!("larger than {SCHEMA_CAP} bytes")));
+    }
+    // The cap holds even if the file grows after its size was read.
+    let mut bytes = Vec::new();
+    file.by_ref().take(SCHEMA_CAP + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > SCHEMA_CAP {
+        return Err(std::io::Error::other(format!("larger than {SCHEMA_CAP} bytes")));
+    }
+    Ok(bytes)
+}
+
+#[cfg(remote)]
+fn fetch_schema(url: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let cap = SCHEMA_CAP;
+    crate::http::with_reader_status(&crate::http::Remote::Url(url.into()), true, |status, reader| {
+        // An error answer is reported by its status, without reading its body.
+        if !(200..300).contains(&status) {
+            return Err(Error::Http(format!("GML XSD {}: status {status}", crate::vsi::redact_diagnostic_location(url))));
+        }
+        let mut bytes = Vec::new();
+        reader.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > cap {
+            return Err(crate::http::over_cap(url, cap));
+        }
+        Ok(bytes)
+    })
+}
+
+#[cfg(not(remote))]
+fn fetch_schema(_url: &str) -> Result<Vec<u8>> {
+    Err(Error::InvalidArgument("GML: an XSD URL needs a build with the remote feature".into()))
 }
 
 /// A feature and the namespace scopes on its collection/member path.
@@ -118,15 +259,29 @@ fn geometry_child(prop: &Element) -> Option<&Element> {
 }
 
 /// Parses a GML document into layers.
+#[cfg(test)]
 pub fn parse(root: &Element, xsd: Option<&Element>) -> Result<Vec<Layer>> {
-    parse_impl(root, xsd, None)
+    parse_impl(root, xsd, None, &GmlOpenOptions::default())
 }
 
+/// Parses a GML document into layers with open options. `xsd` is the application schema; the
+/// options' `xsd` location is not read here.
+pub fn parse_with_options(root: &Element, xsd: Option<&Element>, options: &GmlOpenOptions) -> Result<Vec<Layer>> {
+    parse_impl(root, xsd, None, options)
+}
+
+/// A WFS page, under the strict schema DescribeFeatureType gave. The WFS driver does not take
+/// the GML open options.
 pub(crate) fn parse_with_schema(root: &Element, schema: &ApplicationSchema<'_>) -> Result<Vec<Layer>> {
-    parse_impl(root, None, Some(schema))
+    parse_impl(root, None, Some(schema), &GmlOpenOptions::default())
 }
 
-fn parse_impl(root: &Element, xsd: Option<&Element>, compiled: Option<&ApplicationSchema<'_>>) -> Result<Vec<Layer>> {
+fn parse_impl(
+    root: &Element,
+    xsd: Option<&Element>,
+    compiled: Option<&ApplicationSchema<'_>>,
+    options: &GmlOpenOptions,
+) -> Result<Vec<Layer>> {
     struct Raw<'a> {
         id: Option<&'a str>,
         geometry: Option<&'a Element>,
@@ -146,7 +301,13 @@ fn parse_impl(root: &Element, xsd: Option<&Element>, compiled: Option<&Applicati
         // depends on unavailable imports. A WFS read supplies a strict compiled model.
         let owned = match xsd.map(|schema| ApplicationSchema::compile(schema, &name)).transpose() {
             Err(error @ Error::ResourceLimit(_)) => return Err(error),
-            Err(_) => None,
+            Err(_) => {
+                if options.xsd.is_some() {
+                    // The compiler's diagnostic is left out: it quotes names from a caller-chosen file.
+                    crate::warnings::warn(format!("GML: the XSD schema does not describe {name}; inferring its fields"));
+                }
+                None
+            }
             Ok(model) => model,
         };
         let model = compiled.or(owned.as_ref());
@@ -191,10 +352,24 @@ fn parse_impl(root: &Element, xsd: Option<&Element>, compiled: Option<&Applicati
         }
         let mut layer = Layer::new(&name);
         layer.add_field(FieldDef::new("gml_id", FieldType::Text));
-        let mut fields: Vec<(String, Scalar)> =
-            model.map(|model| model.scalars().map(|(name, scalar)| (name.into(), scalar)).collect()).unwrap_or_default();
+        // GML_FIELDTYPES=ALWAYS_STRING: every field holds its text as the document gives it,
+        // the types a schema declares included (GDAL applies it to fields found without one).
+        let always_string = compiled.is_none() && options.always_string();
+        let text_scalar = Scalar::inferred(FieldType::Text);
+        let mut fields: Vec<(String, Scalar)> = model
+            .map(|model| model.scalars().map(|(name, scalar)| (name.into(), if always_string { text_scalar } else { scalar })).collect())
+            .unwrap_or_default();
         let inferred = compiled.is_none() && fields.is_empty();
-        if inferred {
+        if inferred && always_string {
+            let mut seen = std::collections::HashSet::new();
+            for raw in &raws {
+                for (key, _) in &raw.values {
+                    if seen.insert(*key) {
+                        fields.push(((*key).into(), text_scalar));
+                    }
+                }
+            }
+        } else if inferred {
             let mut seen = std::collections::HashMap::new();
             let mut types = Vec::new();
             for raw in &raws {
@@ -205,7 +380,12 @@ fn parse_impl(root: &Element, xsd: Option<&Element>, compiled: Option<&Applicati
                         types.len() - 1
                     });
                     if let Sub::Text(text) = sub {
-                        types[i].add(text);
+                        // GDAL reads a number written with a leading zero (`0025`) as text.
+                        if lists::has_leading_zero(text) {
+                            types[i].set_text();
+                        } else {
+                            types[i].add(text);
+                        }
                     }
                 }
             }
@@ -220,12 +400,21 @@ fn parse_impl(root: &Element, xsd: Option<&Element>, compiled: Option<&Applicati
         // The list fields of a local file (a WFS read keeps scalars): those the schema declares,
         // or, without one, GDAL's inference, which goes on while GDAL reads the features.
         let mut prescan = None;
-        let rules: Vec<_> = fields.iter().map(|(name, _)| model.and_then(|model| model.list(name))).collect();
+        let rules: Vec<_> = fields
+            .iter()
+            .map(|(name, _)| {
+                model.and_then(|model| model.list(name)).map(|rule| match rule {
+                    lists::ListRule::Typed(_) if always_string => lists::ListRule::Typed(State::StringList),
+                    rule => rule,
+                })
+            })
+            .collect();
         let infer_fields: Vec<_> = rules.iter().map(|rule| inferred || *rule == Some(lists::ListRule::Infer)).collect();
         let listed: Vec<Option<State>> = if compiled.is_some() {
             vec![None; fields.len()]
         } else if inferred || infer_fields.iter().any(|infer| *infer) {
-            let mut inference = Inference::new(fields.len());
+            let mut inference =
+                if always_string { Inference::from_states(vec![State::String; fields.len()]) } else { Inference::new(fields.len()) };
             for (fid, raw) in raws.iter().enumerate() {
                 for (key, sub) in &raw.values {
                     if let Some(&i) = index.get(key) {
@@ -300,20 +489,35 @@ fn parse_impl(root: &Element, xsd: Option<&Element>, compiled: Option<&Applicati
             },
             None => None,
         };
-        let swap = srs_name.is_some_and(authority_axis_order) && srs.as_ref().is_some_and(SpatialRef::has_north_east_axis_order);
+        let authority_north_east =
+            srs_name.is_some_and(authority_axis_order) && srs.as_ref().is_some_and(SpatialRef::has_north_east_axis_order);
+        let swap = options.swaps(authority_north_east);
+        // Forced (or disabled) swapping applies to every geometry alike: only the automatic swap
+        // needs one declared axis convention per layer.
+        let convention = options.follows_declared_axes().then_some(authority_north_east);
         let dimension = if srs.as_ref().is_some_and(|srs| srs.compound_parts().is_some()) { 3 } else { 2 };
         if let Some(srs) = &srs {
             srs.apply_to_layer(&mut layer);
         }
         // One layer uses one coordinate convention. Refuse conflicting declarations,
         // including nested geometry members, before applying its shared XY normalization.
+        let mut north_east_declared = authority_north_east;
         for raw in &raws {
             if let Some(node) = raw.geometry {
-                check_geometry_reference(node, srs_name, srs.as_ref(), swap)?;
+                check_geometry_reference(node, srs_name, srs.as_ref(), convention, &mut north_east_declared)?;
                 if dimension == 3 {
                     validate_geometry_dimensions(node, dimension)?;
                 }
             }
+        }
+        if north_east_declared && !swap {
+            // The layer keeps a north/east CRS that terrio holds in east/north order.
+            crate::warnings::warn(format!(
+                "GML: layer {name} keeps its north/east coordinates in file order (SWAP_COORDINATES or \
+                 INVERT_AXIS_ORDER_IF_LAT_LONG). If the file holds them north/east, its CRS no longer describes their order: \
+                 set the intended source CRS before reprojecting (the CLI's --s-srs, or the source CRS argument of a \
+                 reprojection in the bindings). A file that wrote them east/north, as older terrio versions did, needs nothing more"
+            ));
         }
         let mut reading = prescan.clone().map(Inference::from_states);
         let mut subs: Vec<Vec<Sub<'_>>> = vec![Vec::new(); fields.len()];
@@ -334,7 +538,7 @@ fn parse_impl(root: &Element, xsd: Option<&Element>, compiled: Option<&Applicati
             for &i in &present {
                 let values = &subs[i];
                 if let Some(list) = listed[i] {
-                    attributes[i + 1] = lists::list_value(values, list);
+                    attributes[i + 1] = if always_string { lists::verbatim_string_list(values) } else { lists::list_value(values, list) };
                     continue;
                 }
                 // GDAL sets a scalar property's first value, unless its reading made it a list.
@@ -344,6 +548,10 @@ fn parse_impl(root: &Element, xsd: Option<&Element>, compiled: Option<&Applicati
                     .filter(|_| infer_fields[i])
                     .and_then(|(p, r)| lists::scalar_read(p[i], r.state(i), values.len()));
                 let Some(Sub::Text(text)) = values.first().copied().filter(|_| read != Some(false)) else { continue };
+                if always_string {
+                    attributes[i + 1] = FieldValue::Text(text.into());
+                    continue;
+                }
                 let scalar = fields[i].1;
                 let text = scalar.normalize(if inferred { text.trim() } else { text });
                 let parsed = if text.is_empty() { FieldValue::Null } else { value(&text, scalar.field_type) };
@@ -433,7 +641,16 @@ fn validate_coordinate_dimensions(node: &Element, dimension: usize) -> Result<()
     Ok(())
 }
 
-fn check_geometry_reference(node: &Element, reference: Option<&str>, layer_srs: Option<&SpatialRef>, swap: bool) -> Result<()> {
+/// Refuses a geometry whose CRS differs from the layer's, or, when `convention` gives the layer's
+/// declared north/east authority order, whose declared axis order differs from it. Sets
+/// `north_east_declared` when a differing reference declares north/east authority order.
+fn check_geometry_reference(
+    node: &Element,
+    reference: Option<&str>,
+    layer_srs: Option<&SpatialRef>,
+    convention: Option<bool>,
+    north_east_declared: &mut bool,
+) -> Result<()> {
     if let Some(name) = node.attr("srsName")
         && Some(name) != reference
     {
@@ -443,12 +660,17 @@ fn check_geometry_reference(node: &Element, reference: Option<&str>, layer_srs: 
         if !layer_srs.same_as(&srs) {
             return Err(Error::Unsupported("GML: mixed coordinate reference systems within a layer".into()));
         }
-        if (authority_axis_order(name) && srs.has_north_east_axis_order()) != swap {
-            return Err(Error::Unsupported("GML: mixed coordinate axis conventions within a layer".into()));
+        let north_east = authority_axis_order(name) && srs.has_north_east_axis_order();
+        *north_east_declared |= north_east;
+        if convention.is_some_and(|convention| north_east != convention) {
+            return Err(Error::Unsupported(
+                "GML: mixed coordinate axis conventions within a layer; set SWAP_COORDINATES=YES or NO to read them as one convention"
+                    .into(),
+            ));
         }
     }
     for child in &node.children {
-        check_geometry_reference(child, reference, layer_srs, swap)?;
+        check_geometry_reference(child, reference, layer_srs, convention, north_east_declared)?;
     }
     Ok(())
 }
@@ -1175,6 +1397,19 @@ mod tests {
     }
 
     #[test]
+    fn non_default_options_keep_native_refusals_from_gdal() {
+        let refusal = || Error::Unsupported("GML: mixed coordinate axis conventions within a layer".into());
+        assert!(!keeps_native(&keep_native(refusal(), &GmlOpenOptions::default())));
+        let options = GmlOpenOptions { field_types: GmlFieldTypes::AlwaysString, ..GmlOpenOptions::default() };
+        let kept = keep_native(refusal(), &options);
+        assert!(keeps_native(&kept) && matches!(kept, Error::Unsupported(_)), "{kept}");
+        // I/O and caller errors keep their own kind.
+        let denied = keep_native(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(), &options);
+        assert!(matches!(denied, Error::Io(_)) && !keeps_native(&denied));
+        assert!(matches!(keep_native(Error::InvalidArgument("x".into()), &options), Error::InvalidArgument(_)));
+    }
+
+    #[test]
     fn reads_gml2_and_gml3() {
         let gml2 = r#"<wfs:FeatureCollection xmlns:wfs="w" xmlns:gml="http://www.opengis.net/gml" xmlns:x="x"><gml:featureMember><x:roads fid="r.1"><x:name>A</x:name><x:lanes>2</x:lanes>
             <x:geom><gml:MultiLineString srsName="EPSG:4326"><gml:lineStringMember><gml:LineString><gml:coordinates>1,2 3,4</gml:coordinates></gml:LineString></gml:lineStringMember></gml:MultiLineString></x:geom></x:roads></gml:featureMember></wfs:FeatureCollection>"#;
@@ -1208,7 +1443,8 @@ mod tests {
         let layers = parse(&root, Some(&schema)).unwrap();
         assert_eq!(layers[0].features.len(), 1);
         assert_eq!(layers[0].features[0].geometry, Some(Geometry::point(1., 2.)));
-        assert_eq!(layers[0].features[0].attributes[1], FieldValue::Integer(7));
+        // Inferred as GDAL infers it: a number with a leading zero stays text.
+        assert_eq!(layers[0].features[0].attributes[1], FieldValue::Text("007".into()));
     }
 
     #[test]

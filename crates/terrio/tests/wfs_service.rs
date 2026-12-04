@@ -1323,3 +1323,21 @@ fn bbox_matches_outside_the_box_as_read_warn() {
     let warnings = terrio::warnings::take();
     assert!(!warnings.iter().any(|w| w.contains("intersects the BBOX")), "{warnings:?}");
 }
+
+/// The WFS options apply to a WFS service, and a GML option beside them is refused by name
+/// before any request, as the service reader does not apply GML options.
+#[test]
+fn wfs_options_coexist_with_the_refusal_of_gml_options() {
+    let (source, requests) = serve("2.0.0", "normal");
+    let mut options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    assert!(options.set("WFS_VERSION", "2.0.0").unwrap());
+    assert!(options.set("WFS_SRSNAME", "urn:ogc:def:crs:EPSG::4326").unwrap());
+    assert_eq!(terrio::open_vector(&source, &options).unwrap().layers[0].features.len(), 5);
+    drop(requests);
+
+    let (source, requests) = serve("2.0.0", "normal");
+    assert!(options.set("SWAP_COORDINATES", "YES").unwrap());
+    let error = terrio::open_vector(&source, &options).unwrap_err();
+    assert!(error.to_string().contains("SWAP_COORDINATES") && error.to_string().contains("WFS"), "{error}");
+    assert!(requests.lock().unwrap().is_empty());
+}

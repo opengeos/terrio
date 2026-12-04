@@ -132,6 +132,26 @@ pub fn is_mcp_restricted() -> bool {
     std::env::var_os("TERRIO_MCP_TOOL").is_some() && std::env::var_os("TERRIO_UI_TOOL").is_none()
 }
 
+/// Refuses an open option that reads a further file or URL (GML's `XSD`) in a restricted MCP
+/// tool call: a host forwarding a model's options would otherwise let it read any schema file or
+/// fetch any URL, outside the driver allow-list. The browser UI's runs accept it.
+///
+/// Args:
+///     key: The open option's name, as given to `--oo`.
+///
+/// Returns:
+///     An `InvalidArgument` error for such an option in a restricted MCP call, else `Ok(())`.
+pub fn check_mcp_open_option(key: &str) -> terrio::Result<()> {
+    check_mcp_open_option_if(key, is_mcp_restricted())
+}
+
+fn check_mcp_open_option_if(key: &str, restricted: bool) -> terrio::Result<()> {
+    if restricted && key.trim().eq_ignore_ascii_case("XSD") {
+        return Err(terrio::Error::InvalidArgument(format!("the open option {key} is not accepted in MCP tool calls")));
+    }
+    Ok(())
+}
+
 /// Strips parse diagnostics when running under a restricted MCP tool call so arbitrary local
 /// file contents (color names, percentages, XML/QML text, or other echoed tokens) cannot be
 /// disclosed through error messages.
@@ -370,6 +390,13 @@ pub mod rpftoc;
 #[cfg(test)]
 mod tests {
     use super::wildcard_match;
+
+    #[test]
+    fn mcp_calls_refuse_the_xsd_open_option() {
+        assert!(super::check_mcp_open_option_if(" xsd ", true).is_err());
+        assert!(super::check_mcp_open_option_if("XSD", false).is_ok());
+        assert!(super::check_mcp_open_option_if("SWAP_COORDINATES", true).is_ok());
+    }
 
     fn matches(pattern: &str, name: &str) -> bool {
         wildcard_match(&pattern.chars().collect::<Vec<_>>(), &name.chars().collect::<Vec<_>>())
