@@ -1108,6 +1108,111 @@ fn remote_geopackages_stream_by_range() {
     assert!(requests <= 150, "a full read of overflowing rows took {requests} requests for {size} bytes");
 }
 
+/// A remote FlatGeobuf converts as a stream from one local copy of its header and features, to
+/// outputs that profile the layer first (a second pass over the copy) and to those that do not:
+/// its first bytes, then its features in one request, never its spatial index; the output is the
+/// local file's.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+#[test]
+fn remote_flatgeobuf_converts_as_a_stream_without_its_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("cut.fgb").to_string_lossy().into_owned();
+    // Indexed: every feature has a geometry.
+    let mut layer = sample(4000);
+    layer.features.retain(|f| f.geometry.is_some());
+    crate::write_vector(&[layer], &local, &Default::default()).unwrap();
+    let bytes = std::fs::read(&local).unwrap();
+    let (_, header) = fgb::parse_header(&bytes).unwrap();
+    let data_start = fgb::header_len(&bytes).unwrap() as u64 + header.index_size;
+    assert!(header.index_size > 0 && data_start > 16_384, "an index past the first request: {data_start}");
+    let (base, seen) = crate::http::test_server(bytes.clone());
+    for (k, ext) in ["gpkg", "csv", "geojsonl", "fgb"].into_iter().enumerate() {
+        let url = format!("{base}/{k}/cut.fgb");
+        let (want, got) = (dir.path().join(format!("local.{ext}")), dir.path().join(format!("url.{ext}")));
+        assert!(can_convert_stream(&url, got.to_str().unwrap(), &Default::default()), "{ext}");
+        convert(&local, want.to_str().unwrap(), &Default::default()).unwrap();
+        convert(&url, got.to_str().unwrap(), &Default::default()).unwrap();
+        assert_eq!(std::fs::read(want).unwrap(), std::fs::read(got).unwrap(), "{ext}");
+        let ranges = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(ranges, [Some("bytes=0-16383".to_string()), Some(format!("bytes={data_start}-{}", bytes.len() - 1))], "{ext}");
+    }
+    // A spatial filter keeps the route that reads the index nodes and the features found.
+    let filtered = ConvertOptions {
+        open: VectorOpenOptions { spatial_filter: Some((-100.0, -20.0, -90.0, 50.0)), ..Default::default() },
+        ..Default::default()
+    };
+    assert!(!can_convert_stream(&format!("{base}/cut.fgb"), dir.path().join("f.geojsonl").to_str().unwrap(), &filtered));
+    // `--spat` (the translator's filter, as the CLI and Python set it for FlatGeobuf) filters the
+    // streamed copy: the same requests, and the local file's filtered output.
+    let spat = ConvertOptions {
+        translate: VectorTranslateOptions { spatial_filter: Some((-100.0, -20.0, -90.0, 50.0)), ..Default::default() },
+        ..Default::default()
+    };
+    let url = format!("{base}/spat/cut.fgb");
+    let (want, got) = (dir.path().join("spat-local.geojsonl"), dir.path().join("spat-url.geojsonl"));
+    assert!(can_convert_stream(&url, got.to_str().unwrap(), &spat));
+    convert(&local, want.to_str().unwrap(), &spat).unwrap();
+    convert(&url, got.to_str().unwrap(), &spat).unwrap();
+    let (want, got) = (std::fs::read(want).unwrap(), std::fs::read(got).unwrap());
+    assert_eq!(want, got);
+    let kept = want.iter().filter(|&&b| b == b'\n').count();
+    assert!(kept > 0 && kept < 4000, "the filter kept {kept} features");
+    let ranges = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(ranges, [Some("bytes=0-16383".to_string()), Some(format!("bytes={data_start}-{}", bytes.len() - 1))]);
+    // A file the allowed drivers refuse is not downloaded.
+    crate::config::push_scope(std::collections::HashMap::from([("TERRIO_ALLOWED_DRIVERS".to_string(), Some("GTiff".to_string()))]));
+    let refused = convert(&format!("{base}/refused/cut.fgb"), dir.path().join("refused.geojsonl").to_str().unwrap(), &Default::default());
+    crate::config::pop_scope();
+    let err = refused.unwrap_err().to_string();
+    assert!(err.to_lowercase().contains("flatgeobuf driver is not allowed"), "{err}");
+    assert!(seen.lock().unwrap().is_empty(), "the refused file was requested");
+}
+
+/// A remote FlatGeobuf whose header is longer than the first request, without an index, and one
+/// that the first request holds whole, convert as streams, each byte fetched once.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+#[test]
+fn remote_flatgeobuf_streams_long_headers_and_small_files() {
+    use crate::vector::schema::{DeclaredGeometry, DeclaredSchema};
+    let dir = tempfile::tempdir().unwrap();
+    let long = dir.path().join("long.fgb");
+    let schema = DeclaredSchema {
+        name: Some("long".into()),
+        description: Some("d".repeat(40_000)),
+        geometry: Some(DeclaredGeometry { kind: Some(wbvector::GeometryType::Point), ..Default::default() }),
+        ..Default::default()
+    };
+    let options = FlatGeobufWriteOptions { index: FlatGeobufIndex::Disabled, ..Default::default() };
+    let mut w = FeatureWriter::create_flatgeobuf(long.to_str().unwrap(), &schema, &options).unwrap();
+    let points: Vec<Feature> =
+        (0..3000).map(|k| Feature { fid: k, geometry: Some(Geometry::point(k as f64, 1.0)), attributes: vec![] }).collect();
+    w.write_features(&points).unwrap();
+    w.finish().unwrap();
+    let small = dir.path().join("small.fgb");
+    crate::write_vector(&[sample(10)], small.to_str().unwrap(), &Default::default()).unwrap();
+    for (path, header_longer, requests) in [(long, true, 3), (small, false, 1)] {
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(fgb::header_len(&bytes).unwrap() > 16_384, header_longer);
+        let name = path.file_name().unwrap().to_str().unwrap().to_string();
+        let (base, seen) = crate::http::test_server(bytes.clone());
+        let (want, got) = (dir.path().join(format!("{name}.local.geojsonl")), dir.path().join(format!("{name}.url.geojsonl")));
+        let url = format!("{base}/{name}");
+        assert!(can_convert_stream(&url, got.to_str().unwrap(), &Default::default()), "{name}");
+        convert(path.to_str().unwrap(), want.to_str().unwrap(), &Default::default()).unwrap();
+        convert(&url, got.to_str().unwrap(), &Default::default()).unwrap();
+        assert_eq!(std::fs::read(want).unwrap(), std::fs::read(got).unwrap(), "{name}");
+        let ranges = std::mem::take(&mut *seen.lock().unwrap());
+        let fetched: usize = ranges
+            .iter()
+            .map(|r| {
+                let (a, b) = r.as_deref().unwrap().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                b.parse::<usize>().unwrap().min(bytes.len() - 1) + 1 - a.parse::<usize>().unwrap()
+            })
+            .sum();
+        assert_eq!((ranges.len(), fetched), (requests, bytes.len()), "{name}: {ranges:?}");
+    }
+}
+
 /// A query on a GeoPackage on disk filters the rows of the streamed table, reading no other
 /// table, and gives what the same query gives on the layer read whole, also when the reader
 /// cannot evaluate the clause, at a URL (read whole) and with a write-ahead log (read whole).

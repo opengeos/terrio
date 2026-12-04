@@ -78,6 +78,14 @@ them, a quarter of the cache at a time for longer rows; past a jump in a chain o
 then runs twice as long each time it goes on in order. A `-wal` file beside a remote GeoPackage is
 not read. `terrio.open_vector`, `terrio.sql` and a GeoPackage's tiles download the file first.
 
+A FlatGeobuf file at a URL whose file name ends in `.fgb`, converted by `terrio convert` or
+`terrio.convert` to an output written as a stream, is downloaded once without its spatial index
+(its first bytes, then its features in one request) to a temporary file, which the conversion
+reads a chunk of features at a time; `--spat` filters the features as they are read. A library
+read given a spatial filter (`VectorOpenOptions::spatial_filter`) reads the index by range requests
+and fetches only the features found. `terrio.open_stream` and `terrio.open_vector` download the
+whole file first.
+
 ```sh
 # A 30 GB archive of terrain tiles: the header and one tile for info, a few tiles for a window.
 terrio info https://r2-public.protomaps.com/protomaps-sample-datasets/terrarium_z9.pmtiles

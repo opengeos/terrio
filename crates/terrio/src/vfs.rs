@@ -514,13 +514,24 @@ fn download_file_name(name: &str) -> String {
 
 #[cfg(remote)]
 fn download(loc: &Location) -> Result<LocalPath> {
+    download_without(loc, |_| Ok(0..0))
+}
+
+/// [`download`], leaving out of the copy the bytes `skip` names: see
+/// [`crate::http::download_checked_without`].
+#[cfg(remote)]
+pub(crate) fn download_without(
+    loc: &Location,
+    skip: impl FnOnce(&mut crate::http::RangeReader) -> Result<std::ops::Range<u64>>,
+) -> Result<LocalPath> {
     let remote = loc.remote().ok_or_else(|| Error::InvalidArgument("not a remote location".into()))?;
     let temp = tempfile::Builder::new().prefix("terrio-").tempdir()?;
     let name = download_file_name(&loc.file_name());
     let path = temp.path().join(&name);
     // By range, and refused after its first bytes when they, or its size, are not what its name
     // says (see `formats::check_remote_head`).
-    crate::http::download_checked(&remote, &path, &|head, len| crate::formats::check_remote_head(&name, &loc.shown(), head, len))?;
+    let check = |head: &[u8], len| crate::formats::check_remote_head(&name, &loc.shown(), head, len);
+    crate::http::download_checked_without(&remote, &path, &check, skip)?;
     if extension_of(&name).as_deref() == Some("shp") {
         let stem = Path::new(&name).file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
         for ext in SHAPEFILE_SIDECARS {
