@@ -504,8 +504,9 @@ fn parse_impl(
             // The layer keeps a north/east CRS that terrio holds in east/north order.
             crate::warnings::warn(format!(
                 "GML: layer {name} keeps its north/east coordinates in file order (SWAP_COORDINATES or \
-                 INVERT_AXIS_ORDER_IF_LAT_LONG); its CRS no longer describes their order: set the intended source CRS before \
-                 reprojecting (the CLI's --s-srs, or the source CRS argument of a reprojection in the bindings)"
+                 INVERT_AXIS_ORDER_IF_LAT_LONG). If the file holds them north/east, its CRS no longer describes their order: \
+                 set the intended source CRS before reprojecting (the CLI's --s-srs, or the source CRS argument of a \
+                 reprojection in the bindings). A file that wrote them east/north, as older terrio versions did, needs nothing more"
             ));
         }
         let mut reading = prescan.clone().map(Inference::from_states);
@@ -527,7 +528,7 @@ fn parse_impl(
             for &i in &present {
                 let values = &subs[i];
                 if let Some(list) = listed[i] {
-                    attributes[i + 1] = lists::list_value(values, list);
+                    attributes[i + 1] = if always_string { lists::verbatim_string_list(values) } else { lists::list_value(values, list) };
                     continue;
                 }
                 // GDAL sets a scalar property's first value, unless its reading made it a list.

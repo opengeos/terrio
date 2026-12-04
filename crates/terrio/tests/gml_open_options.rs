@@ -143,7 +143,7 @@ fn always_string_lists_repeated_properties_as_strings() {
     let path = dir.path().join("repeated.gml");
     std::fs::write(
         &path,
-        r#"<FeatureCollection><featureMember><p><code>007</code><code>8</code><n>1.50</n></p></featureMember><featureMember><p><code>9</code><n>2</n></p></featureMember></FeatureCollection>"#,
+        r#"<FeatureCollection><featureMember><p><code> 007</code><code>8</code><n>1.50</n></p></featureMember><featureMember><p><code>9</code><n>2</n></p></featureMember></FeatureCollection>"#,
     )
     .unwrap();
     let mut options = VectorOpenOptions::default();
@@ -152,7 +152,8 @@ fn always_string_lists_repeated_properties_as_strings() {
     let layer = &ds.layers[0];
     let code = layer.schema.fields().iter().position(|f| f.name == "code").unwrap();
     assert_eq!(ds.ogr_type(layer, code).field_type.name(), "StringList");
-    assert_eq!(field(layer, "code").1, text(&[r#"["007","8"]"#, r#"["9"]"#]));
+    // List items keep their leading spaces too, as scalars do.
+    assert_eq!(field(layer, "code").1, text(&[r#"[" 007","8"]"#, r#"["9"]"#]));
     assert_eq!(field(layer, "n"), (FieldType::Text, text(&["1.50", "2"])));
 }
 

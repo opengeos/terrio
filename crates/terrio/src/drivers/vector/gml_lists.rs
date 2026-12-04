@@ -549,6 +549,22 @@ pub(crate) fn list_value(subs: &[Sub<'_>], s: State) -> FieldValue {
     FieldValue::Text(String::from_utf8(out).unwrap_or_default())
 }
 
+/// A string list holding each value's text as the document gives it, leading spaces included,
+/// for `GML_FIELDTYPES=ALWAYS_STRING`; [`list_value`] trims them as GDAL does.
+pub(crate) fn verbatim_string_list(subs: &[Sub<'_>]) -> FieldValue {
+    if subs.first().is_none_or(|sub| *sub == Sub::Nil) {
+        return FieldValue::Null;
+    }
+    let values: Vec<&str> = subs
+        .iter()
+        .map(|sub| match sub {
+            Sub::Nil => NULL_MARKER,
+            Sub::Text(text) => text,
+        })
+        .collect();
+    FieldValue::Text(serde_json::to_string(&values).unwrap_or_default())
+}
+
 /// The type of a property GDAL reads from an application schema (`GMLParseFeatureType` and
 /// `GetSimpleTypeProperties`), for the types it lists: from the element's `type`, from a
 /// top-level `simpleType` it names, or from the element's own `simpleType`, by the (unprefixed)
