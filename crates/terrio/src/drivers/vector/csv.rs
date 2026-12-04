@@ -609,7 +609,7 @@ impl CsvScan {
                 Ok(crs) => SridCrs::Epsg(crs),
                 Err(e) => {
                     crate::warnings::warn(format!(
-                        "CSV: the geometries' SRID {code} gives no EPSG CRS ({e}); the layer CRS is not set from it"
+                        "CSV: the geometries' SRID {code} gives no EPSG CRS ({e}); the layer CRS is not taken from it (a .prj sidecar or the WGS 84 inference may apply instead)"
                     ));
                     SridCrs::Undecided
                 }
@@ -1113,12 +1113,23 @@ mod tests {
         let csv = dir.path().join("parcels.csv");
         std::fs::write(&csv, "WKT,id\nSRID=2180;POINT (500000 300000),1\n").unwrap();
         std::fs::write(dir.path().join("parcels.prj"), SpatialRef::from_epsg(32633).unwrap().to_wkt().unwrap()).unwrap();
+        let read_file = |text: &str| {
+            std::fs::write(&csv, text).unwrap();
+            read(csv.to_str().unwrap(), &CsvOptions::default()).unwrap().crs_epsg()
+        };
         assert_eq!(read(csv.to_str().unwrap(), &CsvOptions::default()).unwrap().crs_epsg(), Some(2180));
         // Different SRIDs leave the CRS unset rather than taking the sidecar's.
         std::fs::write(&csv, "WKT,id\nSRID=2180;POINT (500000 300000),1\nSRID=4326;POINT (10 46),2\n").unwrap();
         crate::warnings::take();
         assert_eq!(read(csv.to_str().unwrap(), &CsvOptions::default()).unwrap().crs_epsg(), None);
         assert!(crate::warnings::take().iter().any(|w| w.contains("different EWKT SRIDs")));
+        // So do a mix of prefixed and plain WKT, and a malformed prefix.
+        for text in
+            ["WKT,id\nSRID=2180;POINT (500000 300000),1\nPOINT (500000 300000),2\n", "WKT,id\nSRID=2180.0;POINT (500000 300000),1\n"]
+        {
+            assert_eq!(read_file(text), None, "{text}");
+            assert!(!crate::warnings::take().is_empty(), "{text}");
+        }
         // An unknown SRID is ignored, so the sidecar applies as without one.
         std::fs::write(&csv, "WKT,id\nSRID=999999;POINT (500000 300000),1\n").unwrap();
         assert_eq!(read(csv.to_str().unwrap(), &CsvOptions::default()).unwrap().crs_epsg(), Some(32633));
