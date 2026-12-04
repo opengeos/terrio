@@ -733,8 +733,11 @@ impl crate::cog::WindowSource for Source {
             // own are decoded, then looked up again, and decoded here if the cache does not hold
             // them then (a read that failed, a chunk evicted).
             let (mut claims, mut theirs) = (Vec::new(), Vec::new());
+            // A reader that will not keep what it decodes (its responses crossed origins) claims
+            // nothing, so no reader waits for a band that never reaches the cache.
+            let shared = self.may_keep_shared();
             missing.retain(|&b| {
-                if !self.keeps_whole(b, share) {
+                if !shared || !self.keeps_whole(b, share) {
                     return true;
                 }
                 match crate::block_cache::claim(self.handle.id(), b, BAND_CHUNK) {
