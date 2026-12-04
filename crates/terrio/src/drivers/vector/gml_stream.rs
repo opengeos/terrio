@@ -22,7 +22,7 @@ use super::super::xml::{self, Element, MAX_DEPTH};
 use super::lists::Sub;
 use super::{
     FeatureRef, GmlOpenOptions, LayerPlan, LayerScan, MAX_REFERENCE_NAMES, Raw, envelope_srs_name, explicit_schema, first_geometry,
-    layer_model, sidecar_schema,
+    layer_model, sidecar_schema_warning,
 };
 use crate::{Error, Result};
 use quick_xml::Reader;
@@ -71,10 +71,11 @@ pub(crate) fn open(path: &str, options: &GmlOpenOptions) -> Result<Option<Vec<Gm
         return Ok(None);
     }
     let Some(start) = text_start(path)? else { return Ok(None) };
+    let mut warnings = Vec::new();
     // The schema the options name, or the one beside the file, as the whole reading takes it.
     let xsd = match explicit_schema(options) {
         Ok(Some(xsd)) => Some(xsd),
-        Ok(None) if options.xsd.is_none() => sidecar_schema(path),
+        Ok(None) if options.xsd.is_none() => sidecar_schema_warning(path, |w| warnings.push(w)),
         Ok(None) => None,
         Err(_) => return Ok(None),
     };
@@ -88,7 +89,6 @@ pub(crate) fn open(path: &str, options: &GmlOpenOptions) -> Result<Option<Vec<Gm
         Err(FirstPass::Refused) => return Ok(None),
     };
     let (layers, collection_srs) = scans;
-    let mut warnings = Vec::new();
     let mut plans = Vec::with_capacity(layers.len());
     for (scan, warning) in layers {
         let name = scan.name.clone();
@@ -185,7 +185,8 @@ impl Owned {
 /// The features of a layer of a GML document, decoded one at a time.
 pub(crate) struct GmlFeatures {
     source: Source,
-    walker: Walker,
+    /// The walker, opened at the first batch: a layer that is not read opens no file.
+    walker: Option<Walker>,
     plan: LayerPlan,
     reading: Option<super::lists::Inference>,
     /// The features decoded, and those cut out of the document.
@@ -197,8 +198,7 @@ pub(crate) struct GmlFeatures {
 
 impl GmlFeatures {
     fn new(source: Source, plan: LayerPlan) -> Result<Self> {
-        let walker = Walker::open(&source, Some(plan.layer.name.clone()))?;
-        Ok(Self { source, walker, reading: plan.reading(), plan, fid: 0, cut: 0, ahead: None })
+        Ok(Self { source, walker: None, reading: plan.reading(), plan, fid: 0, cut: 0, ahead: None })
     }
 
     /// The features of the layer from the first, read again without a first pass.
@@ -213,11 +213,15 @@ impl GmlFeatures {
     /// call that changes them takes effect from the batch after the one it returns.
     pub(crate) fn next_features(&mut self, max: usize, bytes: u64) -> Result<Vec<Feature>> {
         let count = self.plan.count;
+        let walker = match &mut self.walker {
+            Some(walker) => walker,
+            None => self.walker.insert(Walker::open(&self.source, Some(self.plan.layer.name.clone()))?),
+        };
         let frames = match self.ahead.take() {
             Some(frames) => frames?,
-            None => self.walker.frames(&mut self.cut, count, max, bytes)?,
+            None => walker.frames(&mut self.cut, count, max, bytes)?,
         };
-        let (plan, walker, cut) = (&self.plan, &mut self.walker, &mut self.cut);
+        let (plan, cut) = (&self.plan, &mut self.cut);
         let (built, ahead) = overlap(
             || {
                 crate::par::map_range(frames.len(), |i| {
@@ -329,6 +333,11 @@ fn first_pass(
 /// Where the text of a local file starts (after a UTF-8 byte order mark), or `None` when it is
 /// not read as a stream: a UTF-16 document, or a CityGML model.
 fn text_start(path: &str) -> Result<Option<u64>> {
+    // A document is opened again for each pass: one that is not a regular file (a FIFO, which
+    // opening would also wait on) is read whole, once.
+    if !std::fs::metadata(path)?.is_file() {
+        return Ok(None);
+    }
     let mut file = File::open(path)?;
     let mut prefix = Vec::new();
     file.by_ref().take(crate::inspection::IDENTIFICATION_HEADER_BYTES as u64).read_to_end(&mut prefix)?;
@@ -1229,6 +1238,15 @@ mod tests {
             format!(r#"<wfs:FeatureCollection {NS}><wfs:member><t:a><t:gml_id>1</t:gml_id></t:a></wfs:member></wfs:FeatureCollection>"#)
                 .as_bytes(),
         );
+        // A FIFO, which a second pass could not read again: read whole, and not opened here.
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("fifo.gml");
+            let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            // SAFETY: `name` is a NUL-terminated path that outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            assert!(open(fifo.to_str().unwrap(), &Default::default()).unwrap().is_none());
+        }
         // A closing tag that closes no element, after a feature.
         none("stray.gml", format!("{}</wfs:member>", one("", "")).as_bytes());
         // Whose whole reading reports the error (natively: a GDAL build may read it).

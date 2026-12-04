@@ -335,8 +335,14 @@ def test_gml_streams_one_layer_per_feature_type(tmp_path):
         + members
         + "</wfs:FeatureCollection>"
     )
-    whole = {layer.name: layer for layer in terrio.open_vector(str(path))}
+    # `open_vector` streams a local file too: the reference is the document read whole from
+    # its bytes.
+    whole = {layer.name: layer for layer in terrio.open_bytes(path.read_bytes(), "egib.gml")}
     assert sorted(whole) == ["building", "parcel"]
+    opened = {layer.name: layer for layer in terrio.open_vector(str(path))}
+    for name, layer in whole.items():
+        assert opened[name].fields == layer.fields
+        assert opened[name].__geo_interface__ == layer.__geo_interface__
     for name, layer in whole.items():
         stream = terrio.open_stream(str(path), name, batch_size=50)
         assert stream.fields == layer.fields

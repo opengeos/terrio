@@ -74,12 +74,17 @@ pub(crate) fn parse_path_bytes(bytes: &[u8], path: &str, options: &GmlOpenOption
 /// unparsable sidecar leaves the fields to inference, as before; one refused by those guards
 /// (not a regular file, or above [`SCHEMA_CAP`]) does so with a warning.
 fn sidecar_schema(path: &str) -> Option<Element> {
+    sidecar_schema_warning(path, crate::warnings::warn)
+}
+
+/// [`sidecar_schema`], its warning given to `warn`.
+fn sidecar_schema_warning(path: &str, warn: impl FnOnce(String)) -> Option<Element> {
     let sidecar = Path::new(path).with_extension("xsd");
     let bytes = match read_local_schema(&sidecar.to_string_lossy()) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
-            crate::warnings::warn(format!("GML: the schema next to the document is not used ({e}); inferring its fields"));
+            warn(format!("GML: the schema next to the document is not used ({e}); inferring its fields"));
             return None;
         }
     };
