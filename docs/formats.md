@@ -1375,9 +1375,26 @@ reads it.
 
 CSV/TSV exports do not write a `.prj` sidecar. When geometry is exported from a
 layer with a known CRS, writers warn once that the CRS is not stored. This also
-applies to byte exports and streamed conversions. Supply a matching `.prj` or
-use a format that stores CRS definitions. Without one, the reader can infer
-WGS 84 for longitude/latitude-shaped coordinates, including a local grid near its origin.
+applies to byte exports and streamed conversions. Supply a matching `.prj`,
+write EWKT (below) or use a format that stores CRS definitions. Without one, the
+reader can infer WGS 84 for longitude/latitude-shaped coordinates, including a
+local grid near its origin.
+
+`--lco GEOMETRY=AS_EWKT` is a terrio extension (GDAL 3.13's CSV driver offers
+`AS_WKT`, `AS_XY`, `AS_XYZ` and `AS_YX`, and no EWKT). It writes the WKT column as
+PostGIS extended WKT, `SRID=2180;POLYGON ((...))`, with the EPSG code of the layer
+CRS as the SRID, so that PostgreSQL's `COPY ... (FORMAT csv, HEADER)` loads the
+column straight into a `geometry` column with its SRID. A null geometry is an empty
+cell, which `COPY` loads as NULL. The writer does not warn about the CRS, since the
+SRID records it. A layer without a CRS, or whose CRS has no EPSG code (a custom PROJ
+or WKT definition, an ESRI or IAU code), is refused: assign one with `--a-srs` or
+reproject with `--t-srs`. Whole, byte and streamed writes produce identical files.
+When reading, a WKT column whose geometries all carry the same `SRID=n;` prefix gives
+the layer EPSG:n. This takes precedence over a `.prj` sidecar and the WGS 84
+inference, but not over an explicit CRS. Geometries with different SRIDs, or with and
+without one, leave the CRS unset with a warning. `SRID=0;` counts as no SRID.
+GDAL's CSV driver (checked with 3.12.1) ignores EWKT as invalid WKT, so it reads such a
+file's geometry column as text only; use `AS_WKT` for files that GDAL should read.
 
 CSV/TSV writers write each geometry as WKT in a leading `WKT` column by default.
 A `.tsv` filename selects tab separators, including byte exports; `.csv` defaults
