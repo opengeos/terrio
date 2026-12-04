@@ -21,15 +21,14 @@
 use super::super::xml::{self, Element, MAX_DEPTH};
 use super::lists::Sub;
 use super::{
-    FeatureRef, GmlOpenOptions, LayerPlan, LayerScan, MAX_REFERENCE_NAMES, Raw, check_reference_name, envelope_srs_name, explicit_schema,
-    first_geometry, layer_model,
+    FeatureRef, GmlOpenOptions, LayerPlan, LayerScan, MAX_REFERENCE_NAMES, Raw, envelope_srs_name, explicit_schema, first_geometry,
+    layer_model, sidecar_schema,
 };
 use crate::{Error, Result};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
 use std::sync::Arc;
 use wbvector::{Feature, Layer};
 
@@ -70,9 +69,7 @@ pub(crate) fn open(path: &str, options: &GmlOpenOptions) -> Result<Option<Vec<Gm
     // The schema the options name, or the one beside the file, as the whole reading takes it.
     let xsd = match explicit_schema(options) {
         Ok(Some(xsd)) => Some(xsd),
-        Ok(None) if options.xsd.is_none() => {
-            std::fs::read(Path::new(path).with_extension("xsd")).ok().and_then(|b| xml::parse(&xml::decode(&b)).ok())
-        }
+        Ok(None) if options.xsd.is_none() => sidecar_schema(path),
         Ok(None) => None,
         Err(_) => return Ok(None),
     };
@@ -97,18 +94,18 @@ pub(crate) fn open(path: &str, options: &GmlOpenOptions) -> Result<Option<Vec<Gm
             Ok((model, _)) => model,
             Err(_) => return Ok(None),
         };
-        let Ok(plan) = scan.finish(model.as_ref(), collection_srs.as_deref(), options, |w| warnings.push(w)) else { return Ok(None) };
+        let Ok(mut plan) = scan.finish(model.as_ref(), collection_srs.as_deref(), options, |w| warnings.push(w)) else { return Ok(None) };
         // A three-dimensional layer checks its coordinates before reading any feature; a
         // geometry naming another CRS or axis convention is refused: both read whole.
-        if plan.dimension == 3
-            || plan.reference_names.len() > MAX_REFERENCE_NAMES
-            || plan
-                .reference_names
-                .iter()
-                .any(|name| check_reference_name(name, plan.srs_name.as_deref(), plan.srs.as_ref(), plan.convention).is_err())
-        {
+        if plan.dimension == 3 || plan.reference_names.len() > MAX_REFERENCE_NAMES {
             return Ok(None);
         }
+        for name in plan.reference_names.clone() {
+            if plan.check_reference_name(&name).is_err() {
+                return Ok(None);
+            }
+        }
+        plan.warn_file_order(|w| warnings.push(w));
         plans.push(plan);
     }
     for warning in warnings {
@@ -1031,10 +1028,13 @@ mod tests {
     }
 
     fn assert_same(path: &str, options: &GmlOpenOptions) -> Vec<Vec<String>> {
+        let _ = crate::warnings::take();
         let (layers, lists) = whole(path, options);
+        let warnings = crate::warnings::take();
         let (streamed, streamed_lists, wide) = streamed(path, options).unwrap_or_else(|| panic!("{path} is read whole"));
         assert_eq!(streamed, layers, "{path} {options:?}");
         assert_eq!(streamed_lists, lists, "{path} {options:?}");
+        assert_eq!(crate::warnings::take(), warnings, "{path} {options:?}");
         wide
     }
 
@@ -1103,7 +1103,7 @@ mod tests {
 <wfs:FeatureCollection {NS}>
   <wfs:boundedBy><gml:Envelope{urn}><gml:lowerCorner>0 0</gml:lowerCorner></gml:Envelope></wfs:boundedBy>
   <gml:featureMember><t:parcel gml:id="p.1"><t:id>0012</t:id><t:n>1</t:n><t:big>1</t:big><t:name>A &amp; B</t:name><t:geom>{p1}</t:geom></t:parcel><t:ignored/></gml:featureMember>
-  <wfs:member><t:building gml:id="b.1"><t:tag>x</t:tag><t:tag>y</t:tag><t:geom>{p2}</t:geom></t:building></wfs:member>
+  <wfs:member><t:building gml:id="b.1"><t:tag>x</t:tag><t:tag>  y</t:tag><t:geom>{p2}</t:geom></t:building></wfs:member>
   <gml:featureMembers>
     <t:parcel gml:id="p.2"><t:id>13</t:id><t:n>2</t:n><t:big>5000000000</t:big><t:name><![CDATA[<c>]]></t:name><t:geom>{p3}</t:geom></t:parcel>
     <t:building gml:id="b.2"><t:tag xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="true"/><t:geom>{p4}</t:geom></t:building>

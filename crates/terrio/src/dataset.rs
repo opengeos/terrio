@@ -944,6 +944,11 @@ pub(crate) fn open_remote_vector(path: &str, options: &VectorOpenOptions) -> Opt
         }
     }
     if let Some(target) = crate::drivers::vector::wfs::service_target(path) {
+        // The service reader does not apply the GML options yet: refuse them rather than read
+        // coordinates or types other than those asked for.
+        if let Some(name) = options.gml.first_set() {
+            return Some(Err(Error::InvalidArgument(format!("the GML open option {name} does not apply to WFS services yet"))));
+        }
         #[cfg(remote)]
         return Some(crate::drivers::vector::wfs::open(target, options));
         #[cfg(not(remote))]
@@ -1289,6 +1294,7 @@ pub(crate) fn gdal_fallback<T>(path: &str, result: Result<T>, gdal: impl FnOnce(
         Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => vfs::is_gdal_name(path),
         Error::Io(io) if crate::error::is_http_io(io) => false,
         error if crate::drivers::vector::is_document_error(error) => false,
+        error if crate::drivers::vector::gml::keeps_native(error) => false,
         // VFS uses the same leading words for archives containing only unsupported formats.
         // Those remain eligible for GDAL (for example a zipped File Geodatabase).
         Error::Unsupported(message) if message.starts_with(NO_ARCHIVE_DATASET) && message.ends_with(NO_ARCHIVE_LAYERS) => false,
@@ -1544,8 +1550,8 @@ fn open_local(path: &str, options: &VectorOpenOptions) -> Result<Dataset> {
         if let Some(driver) = driver {
             let result = read_vector_local(path, driver, options);
             // A GeoJSON or GML document its reader refuses goes on to the `wbvector` fallback when
-            // that is allowed.
-            let to_fallback = matches!(found, Some("GeoJSON" | "GML"))
+            // that is allowed; GML only under default GML options, which the fallback ignores.
+            let to_fallback = (found == Some("GeoJSON") || (found == Some("GML") && options.gml.first_set().is_none()))
                 && wbvector_fallback_allowed()
                 && result.as_ref().is_err_and(|e| !e.is_resource_refusal() && !crate::drivers::vector::geojson::is_crs_refusal(e));
             match result {
@@ -1732,7 +1738,7 @@ fn read_vector_local(path: &str, driver: VectorDriver, options: &VectorOpenOptio
     // A GML feature collection is read a feature at a time, rather than as a document tree many
     // times its size; CityGML models and documents the stream does not take are read whole.
     if driver == VectorDriver::GML
-        && let Some(layers) = read_gml_stream(path, options)?
+        && let Some(layers) = read_gml_stream(path, options).map_err(|e| crate::drivers::vector::gml::keep_native(e, &options.gml))?
     {
         return Ok(finish_vector(layers, path, driver));
     }
@@ -1783,7 +1789,10 @@ fn read_vector_local(path: &str, driver: VectorDriver, options: &VectorOpenOptio
         return Ok(VectorDataset { style_table, ..finish_vector(layers, path, driver) });
     }
     let native = match preloaded {
-        Some(bytes) if driver == VectorDriver::GML => Some(crate::drivers::vector::gml::parse_path_bytes(&bytes, path, &options.gml)?),
+        Some(bytes) if driver == VectorDriver::GML => Some(
+            crate::drivers::vector::gml::parse_path_bytes(&bytes, path, &options.gml)
+                .map_err(|e| crate::drivers::vector::gml::keep_native(e, &options.gml))?,
+        ),
         Some(bytes) => crate::drivers::vector::read_bytes(bytes, path, driver, options)?,
         None => crate::drivers::vector::read(path, driver, options)?,
     };

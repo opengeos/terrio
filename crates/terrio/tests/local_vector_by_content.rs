@@ -134,6 +134,11 @@ fn the_wbvector_fallback_reads_a_document_terrios_reader_refuses() {
     assert_eq!(read.driver.name(), "GML");
     let layers = read.layers;
     assert_eq!(layers.iter().map(|l| (l.name.as_str(), l.features.len())).collect::<Vec<_>>(), [("mixed", 2)]);
+    // The fallback ignores GML open options, so with any of them set the reader's refusal stands.
+    let mut options = terrio::VectorOpenOptions::default();
+    options.set("GML_FIELDTYPES", "ALWAYS_STRING").unwrap();
+    let error = terrio::open_vector(&mixed, &options).map(|_| ()).unwrap_err().to_string();
+    assert!(error.ends_with("ignore the GML open options"), "{error}");
 }
 
 /// Without the `gdal` feature, with `TERRIO_WBVECTOR_FALLBACK=YES`, a document that the fallback

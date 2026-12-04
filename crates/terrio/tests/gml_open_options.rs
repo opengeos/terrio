@@ -88,9 +88,25 @@ fn forced_swap_reads_a_layer_that_mixes_axis_declarations() {
     let path = path.to_str().unwrap();
     // The native reader refuses it; with the `gdal` feature, GDAL's reader takes the file instead.
     #[cfg(not(feature = "gdal"))]
-    assert!(open(path, &[]).unwrap_err().to_string().contains("mixed coordinate axis conventions"));
+    assert!(
+        open(path, &[])
+            .unwrap_err()
+            .to_string()
+            .contains("mixed coordinate axis conventions within a layer; set SWAP_COORDINATES=YES or NO")
+    );
     assert_eq!(first_vertices(&open(path, &[("SWAP_COORDINATES", "YES")]).unwrap()), EAST_NORTH);
     assert_eq!(first_vertices(&open(path, &[("SWAP_COORDINATES", "NO")]).unwrap()), NORTH_EAST);
+    // With options set, the refusal is final in every build: GDAL would read the file without them.
+    let error = open(path, &[("GML_FIELDTYPES", "ALWAYS_STRING")]).unwrap_err().to_string();
+    assert!(error.contains("mixed coordinate axis conventions") && error.ends_with("ignore the GML open options"), "{error}");
+
+    // A URN geometry after a short first name is flagged too when it stays in file order.
+    let first = text.find("urn:ogc:def:crs:EPSG::2180").unwrap();
+    let path = dir.path().join("short_first.gml");
+    std::fs::write(&path, format!("{}EPSG:2180{}", &text[..first], &text[first + "urn:ogc:def:crs:EPSG::2180".len()..])).unwrap();
+    terrio::warnings::take();
+    open(path.to_str().unwrap(), &[("SWAP_COORDINATES", "NO")]).unwrap();
+    assert!(terrio::warnings::take().iter().any(|w| w.contains("keeps its north/east coordinates in file order")));
 }
 
 #[test]
@@ -122,12 +138,29 @@ fn always_string_keeps_the_source_text_of_every_attribute() {
 }
 
 #[test]
+fn repeated_values_with_a_leading_zero_make_a_string_list() {
+    // As GDAL 3.12.1 reads it: `0025` repeated is a StringList, as a single `0025` is a String.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repeated.gml");
+    std::fs::write(
+        &path,
+        r#"<FeatureCollection><featureMember><p><code>0025</code><code>0103</code></p></featureMember><featureMember><p><code>7</code></p></featureMember></FeatureCollection>"#,
+    )
+    .unwrap();
+    let ds = terrio::open_vector(path.to_str().unwrap(), &VectorOpenOptions::default()).unwrap();
+    let layer = &ds.layers[0];
+    let code = layer.schema.fields().iter().position(|f| f.name == "code").unwrap();
+    assert_eq!(ds.ogr_type(layer, code).field_type.name(), "StringList");
+    assert_eq!(field(layer, "code").1, text(&[r#"["0025","0103"]"#, r#"["7"]"#]));
+}
+
+#[test]
 fn always_string_lists_repeated_properties_as_strings() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("repeated.gml");
     std::fs::write(
         &path,
-        r#"<FeatureCollection><featureMember><p><code>007</code><code>8</code><n>1.50</n></p></featureMember><featureMember><p><code>9</code><n>2</n></p></featureMember></FeatureCollection>"#,
+        r#"<FeatureCollection><featureMember><p><code> 007</code><code>8</code><n>1.50</n></p></featureMember><featureMember><p><code>9</code><n>2</n></p></featureMember></FeatureCollection>"#,
     )
     .unwrap();
     let mut options = VectorOpenOptions::default();
@@ -136,8 +169,29 @@ fn always_string_lists_repeated_properties_as_strings() {
     let layer = &ds.layers[0];
     let code = layer.schema.fields().iter().position(|f| f.name == "code").unwrap();
     assert_eq!(ds.ogr_type(layer, code).field_type.name(), "StringList");
-    assert_eq!(field(layer, "code").1, text(&[r#"["007","8"]"#, r#"["9"]"#]));
+    // List items keep their leading spaces too, as scalars do.
+    assert_eq!(field(layer, "code").1, text(&[r#"[" 007","8"]"#, r#"["9"]"#]));
     assert_eq!(field(layer, "n"), (FieldType::Text, text(&["1.50", "2"])));
+}
+
+#[test]
+fn wfs_services_refuse_gml_options() {
+    let mut options = VectorOpenOptions::default();
+    options.set("SWAP_COORDINATES", "YES").unwrap();
+    let error = terrio::open_vector("WFS:https://example.invalid/wfs", &options).unwrap_err();
+    assert!(matches!(&error, terrio::Error::InvalidArgument(m) if m.contains("SWAP_COORDINATES")), "{error}");
+}
+
+#[test]
+fn a_refused_sidecar_schema_is_skipped_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("parcels.gml");
+    std::fs::copy(fixture("parcels_urn.gml"), &path).unwrap();
+    std::fs::File::create(dir.path().join("parcels.xsd")).unwrap().set_len((16 << 20) + 1).unwrap();
+    terrio::warnings::take();
+    let layer = open(path.to_str().unwrap(), &[]).unwrap();
+    assert_eq!(field(&layer, "numer_obrebu").0, FieldType::Text);
+    assert!(terrio::warnings::take().iter().any(|w| w.contains("schema next to the document is not used")));
 }
 
 #[test]
@@ -156,8 +210,31 @@ fn xsd_names_the_schema_instead_of_the_sidecar() {
     let missing = dir.path().join("absent.xsd");
     let error = open(path, &[("XSD", missing.to_str().unwrap())]).unwrap_err();
     assert!(error.to_string().contains("cannot read the XSD schema"), "{error}");
+    let large = dir.path().join("large.xsd");
+    std::fs::File::create(&large).unwrap().set_len((16 << 20) + 1).unwrap();
+    assert!(open(path, &[("XSD", large.to_str().unwrap())]).unwrap_err().to_string().contains("larger than"));
+    let garbage = dir.path().join("garbage.xsd");
+    std::fs::write(&garbage, "secret text, not XML").unwrap();
+    let error = open(path, &[("XSD", garbage.to_str().unwrap())]).unwrap_err().to_string();
+    assert!(error.contains("is not XML") && !error.contains("secret"), "{error}");
     let not_schema = fixture("parcels_short.gml");
     assert!(open(path, &[("XSD", &not_schema)]).unwrap_err().to_string().contains("not an XML schema"));
+    // A directory or device is refused before it is read: a FIFO could block the read forever.
+    let error = open(path, &[("XSD", dir.path().to_str().unwrap())]).unwrap_err().to_string();
+    assert!(error.contains("not a regular file"), "{error}");
+    #[cfg(unix)]
+    {
+        assert!(open(path, &[("XSD", "/dev/null")]).unwrap_err().to_string().contains("not a regular file"));
+        // A FIFO is refused before it is opened: opening it would wait for a writer.
+        let fifo = dir.path().join("schema.fifo");
+        if std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|status| status.success()) {
+            let (send, receive) = std::sync::mpsc::channel();
+            let (gml, fifo) = (path.to_string(), fifo.to_str().unwrap().to_string());
+            std::thread::spawn(move || send.send(open(&gml, &[("XSD", &fifo)]).map(|_| ()).map_err(|e| e.to_string())));
+            let error = receive.recv_timeout(std::time::Duration::from_secs(10)).expect("a FIFO XSD blocked the read").unwrap_err();
+            assert!(error.contains("not a regular file"), "{error}");
+        }
+    }
 }
 
 #[test]

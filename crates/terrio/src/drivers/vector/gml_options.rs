@@ -95,7 +95,7 @@ impl GmlOpenOptions {
                 }
             }
             "INVERT_AXIS_ORDER_IF_LAT_LONG" | "GML_INVERT_AXIS_ORDER_IF_LAT_LONG" => {
-                self.invert_axis_order_if_lat_long = crate::tiles::parse_bool(value)
+                self.invert_axis_order_if_lat_long = crate::tiles::parse_bool(&upper)
                     .map_err(|_| Error::InvalidArgument(format!("{key} must be YES or NO, not '{value}'")))?;
             }
             "GML_FIELDTYPES" => {
@@ -130,6 +130,19 @@ impl GmlOpenOptions {
         self.swap_coordinates == GmlSwapCoordinates::Auto && self.invert_axis_order_if_lat_long
     }
 
+    /// The GDAL name of the first option set to other than its default, if any.
+    pub(crate) fn first_set(&self) -> Option<&'static str> {
+        let defaults = Self::default();
+        [
+            (self.swap_coordinates != defaults.swap_coordinates, "SWAP_COORDINATES"),
+            (self.invert_axis_order_if_lat_long != defaults.invert_axis_order_if_lat_long, "INVERT_AXIS_ORDER_IF_LAT_LONG"),
+            (self.field_types != defaults.field_types, "GML_FIELDTYPES"),
+            (self.xsd.is_some(), "XSD"),
+        ]
+        .into_iter()
+        .find_map(|(set, name)| set.then_some(name))
+    }
+
     /// Whether every attribute is read as text.
     pub(crate) fn always_string(&self) -> bool {
         self.field_types == GmlFieldTypes::AlwaysString
@@ -139,6 +152,16 @@ impl GmlOpenOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_set_names_a_non_default_option() {
+        let mut options = GmlOpenOptions::default();
+        assert_eq!(options.first_set(), None);
+        options.set("GML_INVERT_AXIS_ORDER_IF_LAT_LONG", "no").unwrap();
+        assert_eq!(options.first_set(), Some("INVERT_AXIS_ORDER_IF_LAT_LONG"));
+        let options = GmlOpenOptions { xsd: Some("s.xsd".into()), ..GmlOpenOptions::default() };
+        assert_eq!(options.first_set(), Some("XSD"));
+    }
 
     #[test]
     fn options_parse_gdal_names_and_values() {

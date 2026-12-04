@@ -1039,7 +1039,8 @@ and coordinates. GeoJSON and TopoJSON refuse an unresolved CRS name before
 creating output because their name-only metadata cannot preserve the definition.
 
 Older Terrio versions wrote XY coordinates under northing-first projected EPSG URNs. Such
-files can be read with `--oo SWAP_COORDINATES=NO` (see below), or with their `srsName` changed
+files can be read with `--oo SWAP_COORDINATES=NO` (see below; the warning that their coordinates
+stay in file order is expected for them, and their CRS is correct), or with their `srsName` changed
 to the short `EPSG:` form; the automatic axis handling honors the declared authority order and
 cannot distinguish those old files from valid GML.
 
@@ -1069,21 +1070,25 @@ GML documents take GDAL's GML open options, by their GDAL names, through `terrio
 and `terrio info --oo` (and so MCP), Python's `options` on `open_vector` and `info`, JavaScript's
 `openOptions` on `openVector`, and Rust's `VectorOpenOptions::gml` (`terrio::GmlOpenOptions`). They
 apply to GML files, GML bytes and GML documents read from a URL (a direct GetFeature URL
-included). The `WFS:` service driver does not take them yet.
+included). The `WFS:` service driver does not take them yet and refuses them with an error. In a build with the `gdal` feature, a GML
+document terrio refuses is retried through GDAL (or the `TERRIO_WBVECTOR_FALLBACK` reader) only
+under the default options: those readers would ignore options set here, so with any of them set
+the refusal is returned instead.
 
 | Option | Values | Meaning |
 |---|---|---|
 | `SWAP_COORDINATES` | `AUTO` (default), `YES`, `NO` | `AUTO` swaps a layer's coordinates when its `srsName` declares authority order (a URN or an OGC `/def/crs/` URL) and the CRS is north/east or latitude/longitude. `YES` swaps the first two coordinates of every geometry, whatever its `srsName` says or lacks; `NO` never swaps. |
-| `INVERT_AXIS_ORDER_IF_LAT_LONG` | `YES` (default), `NO` | With `NO`, `SWAP_COORDINATES=AUTO` does not swap: coordinates keep the file's order. A layer whose authority-order coordinates stay in file order this way (or with `SWAP_COORDINATES=NO`) is read with a warning, since its CRS no longer describes their order. |
-| `GML_FIELDTYPES` | `AUTO` (default), `ALWAYS_STRING` | `ALWAYS_STRING` reads every attribute as a String field holding the element's text exactly as the document gives it: `0025` stays `0025`, `0.1500` stays `0.1500`, and surrounding spaces are kept. An empty element is null. A property repeated in a feature is a `StringList`. |
-| `XSD` | path or HTTP(S) URL | The application schema to use instead of the `.xsd` file next to the document (and for bytes and URLs, which have none). A schema that cannot be read is an error; one that does not describe a feature type falls back to inference with a warning. A relative path resolves against the working directory, not the document's directory. URLs need the `remote` feature (16 MiB at most); WebAssembly builds have no file system for paths. |
+| `INVERT_AXIS_ORDER_IF_LAT_LONG` | `YES` (default), `NO` | With `NO`, `SWAP_COORDINATES=AUTO` does not swap: coordinates keep the file's order. A layer whose authority-order coordinates stay in file order this way (or with `SWAP_COORDINATES=NO`) is read with a warning: unless the file wrote them east/north, its CRS no longer describes their order. |
+| `GML_FIELDTYPES` | `AUTO` (default), `ALWAYS_STRING` | `ALWAYS_STRING` reads every attribute as a String field holding the element's text exactly as the document gives it: `0025` stays `0025`, `0.1500` stays `0.1500`, and surrounding spaces are kept. An empty element is null. A property repeated in a feature is a `StringList` whose items keep their text the same way. |
+| `XSD` | path or HTTP(S) URL | The application schema to use instead of the `.xsd` file next to the document (and for bytes and URLs, which have none). A schema that cannot be read is an error (an argument error for a path, an HTTP error for a URL answered with an error status); one that does not describe a feature type falls back to inference with a warning. A relative path resolves against the working directory, not the document's directory. A local schema must be a regular file; the `.xsd` next to a document gets the same checks, and one they refuse is skipped with a warning. A schema is read up to 16 MiB, and neither a parse error nor the warning for a schema that does not describe a feature type quotes its text. URLs need the `remote` feature; WebAssembly builds have no file system for paths. |
 
 `XSD` is an explicit read, like an input path or URL: a URL goes through the same HTTP client,
 TLS, proxy and redirect settings as an input URL, and a path is not confined to a directory, as
 input paths are not. The driver allow-list (`TERRIO_ALLOWED_DRIVERS`) does not apply to it, and its
 errors say whether the location could be read and parsed. Services
 that pass untrusted option dictionaries (an MCP host, a web service) should allowlist the
-options they accept, and leave `XSD` out unless callers may read files and URLs.
+options they accept, and leave `XSD` out unless callers may read files and URLs. Restricted MCP tool calls
+(`terrio mcp`) refuse `XSD`; the browser UI's runs accept it.
 
 `GML_SWAP_COORDINATES` and `GML_INVERT_AXIS_ORDER_IF_LAT_LONG`, GDAL's configuration option
 names, are accepted as aliases. To fix servers that write EPSG:2176-2180 northing first under a
@@ -1439,9 +1444,30 @@ reads it.
 
 CSV/TSV exports do not write a `.prj` sidecar. When geometry is exported from a
 layer with a known CRS, writers warn once that the CRS is not stored. This also
-applies to byte exports and streamed conversions. Supply a matching `.prj` or
-use a format that stores CRS definitions. Without one, the reader can infer
-WGS 84 for longitude/latitude-shaped coordinates, including a local grid near its origin.
+applies to byte exports and streamed conversions. Supply a matching `.prj`,
+write EWKT (below) or use a format that stores CRS definitions. Without one, the
+reader can infer WGS 84 for longitude/latitude-shaped coordinates, including a
+local grid near its origin.
+
+`--lco GEOMETRY=AS_EWKT` is a terrio extension: GDAL's CSV driver offers `AS_WKT`,
+`AS_XY`, `AS_XYZ` and `AS_YX` and no EWKT (the layer creation option list of GDAL 3.13.0's
+`ogrcsvdriver.cpp`, and of the 3.12.1 driver's metadata). It writes the WKT column as
+PostGIS extended WKT, `SRID=2180;POLYGON ((...))`, with the EPSG code of the layer
+CRS as the SRID, so that PostgreSQL's `COPY ... (FORMAT csv, HEADER)` loads the
+column straight into a `geometry` column with its SRID. A null geometry is an empty
+cell, which `COPY` loads as NULL. The writer does not warn about the CRS, since the
+SRID records it. A layer without a CRS, or whose CRS has no EPSG code (a custom PROJ
+or WKT definition, an ESRI or IAU code), is refused: assign one with `--a-srs` or
+reproject with `--t-srs`. Whole, byte and streamed writes produce identical files.
+When reading, a WKT column whose geometries all carry the same `SRID=n;` prefix gives
+the layer EPSG:n. This takes precedence over a `.prj` sidecar and the WGS 84
+inference, but not over an explicit CRS. Geometries with different SRIDs, or with and
+without one, leave the CRS unset with a warning. `SRID=0;` counts as no SRID, and an
+SRID that gives no EPSG CRS is reported and otherwise ignored (a `.prj` sidecar or the
+WGS 84 inference then applies as without one). A `SRID=` prefix without an integer SRID
+(`SRID=2180.0;`) leaves the CRS unset with a warning.
+GDAL's CSV driver (checked with 3.12.1) ignores EWKT as invalid WKT, so it reads such a
+file's geometry column as text only; use `AS_WKT` for files that GDAL should read.
 
 CSV/TSV writers write each geometry as WKT in a leading `WKT` column by default.
 A `.tsv` filename selects tab separators, including byte exports; `.csv` defaults

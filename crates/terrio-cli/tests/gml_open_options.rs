@@ -78,3 +78,41 @@ fn swap_coordinates_and_source_srs_apply_before_reprojection() {
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("SWAP_COORDINATES"));
 }
+
+#[test]
+fn mcp_tool_calls_refuse_the_xsd_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = fixture("parcels_urn.gml");
+    let xsd = format!("XSD={}", fixture("dzialka_schema.xsd"));
+    let out = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let (streamed, whole) = (out("streamed.geojson"), out("whole.gpkg"));
+    // GML is read whole; GeoJSON to GeoJSON takes the streaming path, which reads the options too.
+    let points = out("points.geojson");
+    std::fs::write(
+        &points,
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#,
+    )
+    .unwrap();
+    let run = |mcp: bool, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_terrio"));
+        command.env_remove("TERRIO_ALLOWED_DRIVERS").env_remove("TERRIO_UI_TOOL").env_remove("TERRIO_MCP_TOOL");
+        if mcp {
+            command.env("TERRIO_MCP_TOOL", args[0]);
+        }
+        command.args(args).output().unwrap()
+    };
+    // `convert` checks the options on its streaming path and on its whole-dataset path (which
+    // `--preserve-fid` selects); `info` checks them too.
+    let calls: [Vec<&str>; 3] = [
+        vec!["convert", &points, &streamed, "--oo", &xsd],
+        vec!["convert", &input, &whole, "--preserve-fid", "--oo", &xsd],
+        vec!["info", &input, "--oo", &xsd],
+    ];
+    for args in &calls {
+        let refused = run(true, args);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success() && stderr.contains("not accepted in MCP tool calls"), "{args:?}: {stderr}");
+        let accepted = run(false, args);
+        assert!(accepted.status.success(), "{args:?}: {}", String::from_utf8_lossy(&accepted.stderr));
+    }
+}

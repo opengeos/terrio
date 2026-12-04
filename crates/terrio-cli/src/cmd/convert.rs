@@ -55,7 +55,8 @@ pub struct Args {
     /// FIELD_TYPES, the geometry column options of CSV; Shapefile:
     /// ORGANIZE_POLYGONS, the methods of GDAL's OGR_ORGANIZE_POLYGONS; PMTiles, MBTiles and MVT:
     /// ZOOM_LEVEL, CLIP; WFS: WFS_PAGE_SIZE, WFS_PAGING, WFS_MAX_VECTOR_BYTES;
-    /// GML: SWAP_COORDINATES, INVERT_AXIS_ORDER_IF_LAT_LONG, GML_FIELDTYPES, XSD;
+    /// GML: SWAP_COORDINATES, INVERT_AXIS_ORDER_IF_LAT_LONG, GML_FIELDTYPES, XSD (not accepted in
+    /// MCP tool calls);
     /// HECRAS: MESHES, GEOMETRY_POLICY, CELL_SUMMARIES, FACE_SUMMARIES,
     /// CELL_ATTRIBUTES, FACE_ATTRIBUTES, CELL_SERIES, FACE_SERIES, CELL_MAXIMUM, CELL_MINIMUM,
     /// FACE_MAXIMUM, FACE_MINIMUM, TIME_STEP, XS_SUMMARIES, XS_RESULTS, XS_PROFILE, XS_GEOMETRY,
@@ -63,7 +64,8 @@ pub struct Args {
     /// METADATA_MAX_BYTES, MAX_BYTES).
     #[arg(long = "oo", value_name = "KEY=VALUE")]
     open_options: Vec<String>,
-    /// A vector layer creation option, as GDAL names it: `KEY=VALUE` (CSV: GEOMETRY=AS_WKT|AS_XY;
+    /// A vector layer creation option, as GDAL names it: `KEY=VALUE` (CSV: GEOMETRY=AS_WKT|AS_XY|AS_EWKT,
+    /// where AS_EWKT writes terrio's PostGIS EWKT, `SRID=<EPSG code>;WKT`;
     /// XLSX: GEOMETRY=AS_XY|AS_WKT|NONE, HEADER_STYLE=BOLD, FREEZE_HEADER=YES, AUTOFILTER=YES,
     /// COLUMN_WIDTH=AUTO|<n>, DATE_FORMAT, DATETIME_FORMAT, CREATION_TIME; GeoJSON: RFC7946=YES,
     /// ID_FIELD, ID_TYPE; GeoJSONSeq:
@@ -163,6 +165,7 @@ fn stream_options(a: &Args) -> terrio::Result<Option<terrio::stream::ConvertOpti
         ..Default::default()
     };
     for (k, v) in key_values(&a.open_options)? {
+        super::check_mcp_open_option(k)?;
         if !open.set(k, v)? {
             return Err(terrio::Error::InvalidArgument(format!("unknown open option '{k}'")));
         }
@@ -335,6 +338,7 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
             ..Default::default()
         };
         for (k, v) in key_values(&a.open_options)? {
+            super::check_mcp_open_option(k)?;
             if !options.set(k, v)? {
                 return Err(terrio::Error::InvalidArgument(format!("unknown open option '{k}'")));
             }

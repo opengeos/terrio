@@ -840,6 +840,8 @@ node --test js/tests/node.test.mjs        # TERRIO_TEST_DATA=... adds real files
 wasm-pack build js --release --target nodejs --out-dir pkg-node/core --out-name terrio --no-pack -- --no-default-features --features core
 TERRIO_JS_PKG=../pkg-node/core/terrio.js node --test js/tests/node.test.mjs
 node js/bench/bench.mjs ../terrio-data    # timings of decoding and writing real files
+# needs js/node_modules and js/pkg-node/cog: install and build them as docs/benchmarks.md says
+python scripts/perf_matrix.py run --format geotiff --js  # terrio-js/cog against geotiff.js and GDAL, in the matrix
 ```
 
 To build one module with only the scientific formats, see
