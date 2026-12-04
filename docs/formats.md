@@ -1058,7 +1058,9 @@ values) and their CRS (from the first geometry's `srsName`, or the collection's 
 second pass decodes the features. Each layer opened as a stream reads the document again for its
 own features. The features, fields, types and CRS are those of reading the whole document, the
 open options included. A feature is held whole while it is decoded: a document with a feature
-larger than 256 MiB is read whole instead.
+larger than 256 MiB is read whole instead. Keep the file unchanged while it streams: a stream stops with an error
+when the file's length or modification time differs from the first pass's, but an edit that
+keeps both is not detected.
 
 These are read as a whole document tree, as before: CityGML models, UTF-16 documents, a document
 whose root element is itself the feature, layers with a three-dimensional compound CRS, layers

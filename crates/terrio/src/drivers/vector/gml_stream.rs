@@ -79,11 +79,11 @@ pub(crate) fn open(path: &str, options: &GmlOpenOptions) -> Result<Option<Vec<Gm
         Ok(None) => None,
         Err(_) => return Ok(None),
     };
-    let version = version(&File::open(path)?)?;
-    let (scans, encoding) = match first_pass(path, start, version, Encoding::Utf8, xsd.as_ref(), options) {
+    let file_version = version(&File::open(path)?)?;
+    let (scans, encoding) = match first_pass(path, start, file_version, Encoding::Utf8, xsd.as_ref(), options) {
         Ok(Some(found)) => (found, Encoding::Utf8),
         Ok(None) => return Ok(None),
-        Err(FirstPass::NotUtf8) => match first_pass(path, start, version, Encoding::Latin1, xsd.as_ref(), options) {
+        Err(FirstPass::NotUtf8) => match first_pass(path, start, file_version, Encoding::Latin1, xsd.as_ref(), options) {
             Ok(Some(found)) => (found, Encoding::Latin1),
             _ => return Ok(None),
         },
@@ -121,7 +121,7 @@ pub(crate) fn open(path: &str, options: &GmlOpenOptions) -> Result<Option<Vec<Gm
     for plan in plans {
         plan.declare_list_types();
         let wide_fields = plan.wide_fields().map(str::to_owned).collect();
-        let source = Source { path: path.into(), start, encoding, version };
+        let source = Source { path: path.into(), start, encoding, version: file_version };
         streams.push(GmlLayerStream { layer: plan.layer.clone(), wide_fields, features: GmlFeatures::new(source, plan)? });
     }
     Ok(Some(streams))
@@ -140,7 +140,6 @@ struct Source {
 /// A file's length and modification time.
 type Version = (u64, Option<std::time::SystemTime>);
 
-/// The [`Version`] of an open file.
 /// The refusal of a feature larger than [`MAX_FEATURE_BYTES`].
 fn feature_too_large() -> Error {
     Error::ResourceLimit(format!("GML: a feature exceeds {MAX_FEATURE_BYTES} bytes"))
@@ -151,6 +150,7 @@ fn changed() -> Error {
     Error::InvalidData("GML: the document changed while it was read".into())
 }
 
+/// The [`Version`] of an open file.
 fn version(file: &File) -> Result<Version> {
     let metadata = file.metadata()?;
     Ok((metadata.len(), metadata.modified().ok()))
@@ -371,7 +371,8 @@ fn first_pass(
 }
 
 /// Where the text of a local file starts (after a UTF-8 byte order mark), or `None` when it is
-/// not read as a stream: a UTF-16 document, or a CityGML model.
+/// not read as a stream: a path that is not a regular file (a FIFO), a UTF-16 document, a start
+/// that is not XML, or a root the probe does not show to be other than a CityGML model.
 fn text_start(path: &str) -> Result<Option<u64>> {
     // A document is opened again for each pass: one that is not a regular file (a FIFO, which
     // opening would also wait on) is read whole, once.
