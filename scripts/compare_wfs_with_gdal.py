@@ -375,7 +375,9 @@ def main():
                         "--oo",
                         "WFS_PAGE_SIZE=500",
                     )
-                    # GDAL's GeoJSON reader infers dates from strings; keep schema strings.
+                    # Only to stop GDAL's GeoJSON reader from inferring dates from strings
+                    # that both readers type as String; other field types are still compared,
+                    # and a reference with temporal fields is reopened without the flag.
                     temporal = {ogr.OFTDate, ogr.OFTTime, ogr.OFTDateTime}
                     as_string = not temporal & set(first["fields"].values())
                     actual = gdal.OpenEx(

@@ -1204,8 +1204,8 @@ terrio info 'WFS:https://example.org/ows' --json
 terrio info 'WFS:https://example.org/ows' --layer 'namespace:roads'
 terrio convert 'WFS:https://example.org/ows' roads.gpkg --layer 'namespace:roads' --oo WFS_PAGE_SIZE=500
 terrio convert 'WFS:https://example.org/ows' parcels.csv -f CSV --lco GEOMETRY=AS_WKT --layer parcels --limit 3
-terrio convert 'WFS:https://example.org/ows' parcels.gpkg --layer parcels --spat 6534000 6034000 6536000 6036000 \
-    --oo WFS_VERSION=1.1.0 --oo WFS_SRSNAME=urn:ogc:def:crs:EPSG::2177
+terrio convert 'WFS:https://example.org/ows' parcels.gpkg --layer parcels --spat 2066000 7253000 2068000 7255000 \
+    --oo WFS_VERSION=1.1.0 --oo WFS_SRSNAME=EPSG:3857
 ```
 
 The CLI's `--limit` becomes the request's `COUNT` (WFS 2) or `MAXFEATURES` (WFS 1) unless
