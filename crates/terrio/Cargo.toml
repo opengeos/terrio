@@ -48,6 +48,7 @@ arrow-buffer = { workspace = true, optional = true }
 arrow-select = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 quick-xml.workspace = true
+memchr.workspace = true
 encoding_rs.workspace = true
 half.workspace = true
 flate2.workspace = true

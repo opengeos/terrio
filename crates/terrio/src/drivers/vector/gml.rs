@@ -20,6 +20,8 @@ mod lists;
 mod options;
 #[path = "gml_schema.rs"]
 mod schema;
+#[path = "gml_stream.rs"]
+mod stream;
 use crate::crs::SpatialRef;
 use crate::{Error, Result};
 use lists::{Inference, State, Sub};
@@ -28,6 +30,7 @@ pub(crate) use schema::{ApplicationSchema, PropertyKind};
 use schema::{Scalar, is_gml};
 use std::fmt::Write as _;
 use std::path::Path;
+pub(crate) use stream::{GmlFeatures, GmlLayerStream, open as open_stream};
 use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer, Ring};
 
 pub(crate) const GEOMETRIES: &[&str] = &[
@@ -71,12 +74,17 @@ pub(crate) fn parse_path_bytes(bytes: &[u8], path: &str, options: &GmlOpenOption
 /// unparsable sidecar leaves the fields to inference, as before; one refused by those guards
 /// (not a regular file, or above [`SCHEMA_CAP`]) does so with a warning.
 fn sidecar_schema(path: &str) -> Option<Element> {
+    sidecar_schema_warning(path, crate::warnings::warn)
+}
+
+/// [`sidecar_schema`], its warning given to `warn`.
+fn sidecar_schema_warning(path: &str, warn: impl FnOnce(String)) -> Option<Element> {
     let sidecar = Path::new(path).with_extension("xsd");
     let bytes = match read_local_schema(&sidecar.to_string_lossy()) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
-            crate::warnings::warn(format!("GML: the schema next to the document is not used ({e}); inferring its fields"));
+            warn(format!("GML: the schema next to the document is not used ({e}); inferring its fields"));
             return None;
         }
     };
@@ -282,12 +290,6 @@ fn parse_impl(
     compiled: Option<&ApplicationSchema<'_>>,
     options: &GmlOpenOptions,
 ) -> Result<Vec<Layer>> {
-    struct Raw<'a> {
-        id: Option<&'a str>,
-        geometry: Option<&'a Element>,
-        /// The scalar properties, in document order.
-        values: Vec<(&'a str, Sub<'a>)>,
-    }
     let mut groups: Vec<(String, Vec<FeatureRef<'_>>)> = Vec::new();
     for feature in feature_refs(root) {
         match groups.iter_mut().find(|(name, _)| *name == feature.element.name) {
@@ -295,162 +297,306 @@ fn parse_impl(
             None => groups.push((feature.element.name.clone(), vec![feature])),
         }
     }
+    let collection_srs = envelope_srs_name(root.child("boundedBy"));
     let mut layers = Vec::new();
     for (name, features) in groups {
-        // Local GML has historically inferred fields when its companion schema
-        // depends on unavailable imports. A WFS read supplies a strict compiled model.
-        let owned = match xsd.map(|schema| ApplicationSchema::compile(schema, &name)).transpose() {
-            Err(error @ Error::ResourceLimit(_)) => return Err(error),
-            Err(_) => {
-                if options.xsd.is_some() {
-                    // The compiler's diagnostic is left out: it quotes names from a caller-chosen file.
-                    crate::warnings::warn(format!("GML: the XSD schema does not describe {name}; inferring its fields"));
-                }
-                None
-            }
-            Ok(model) => model,
-        };
-        let model = compiled.or(owned.as_ref());
-        let mut raws = Vec::new();
-        for feature in features {
-            if let Some(model) = compiled
-                && feature.namespace(feature.element, &feature.element.prefix) != model.namespace
-            {
-                return Err(Error::InvalidData("GML: feature namespace differs from application schema".into()));
-            }
-            let mut raw = Raw { id: feature.id(), geometry: None, values: Vec::new() };
-            for property in &feature.element.children {
-                if property.name == "gml_id" {
-                    return Err(Error::Unsupported("GML: application property gml_id conflicts with the source identifier".into()));
-                }
-                if let Some(model) = compiled {
-                    match feature.property_kind(property, model)? {
-                        PropertyKind::Metadata => continue,
-                        PropertyKind::Scalar(_) => {
-                            if !property.children.is_empty() {
-                                return Err(Error::Unsupported("GML: complex scalar properties are unsupported".into()));
-                            }
-                            raw.values.extend(Sub::of(property).map(|sub| (property.name.as_str(), sub)));
-                        }
-                        PropertyKind::Geometry(_) => {
-                            if raw.geometry.is_none() {
-                                raw.geometry = geometry_child(property);
-                            }
-                        }
-                    }
-                } else if property.name != "boundedBy" {
-                    match geometry_child(property) {
-                        Some(geometry) if raw.geometry.is_none() => raw.geometry = Some(geometry),
-                        None if property.children.is_empty() => {
-                            raw.values.extend(Sub::of(property).map(|sub| (property.name.as_str(), sub)))
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            raws.push(raw);
+        let (owned, warning) = layer_model(xsd, &name, options)?;
+        if let Some(warning) = warning {
+            crate::warnings::warn(warning);
         }
-        let mut layer = Layer::new(&name);
-        layer.add_field(FieldDef::new("gml_id", FieldType::Text));
+        let model = compiled.or(owned.as_ref());
+        let raws = features.into_iter().map(|feature| Raw::of(feature, compiled)).collect::<Result<Vec<_>>>()?;
+        let mut scan = LayerScan::new(&name, model, compiled.is_some(), options, false);
+        for raw in &raws {
+            scan.observe(raw);
+        }
+        let mut plan = scan.finish(model, collection_srs, options, crate::warnings::warn)?;
+        plan.declare_list_types();
+        // One layer uses one coordinate convention. Refuse conflicting declarations,
+        // including nested geometry members, before applying its shared XY normalization.
+        for raw in &raws {
+            if let Some(node) = raw.geometry {
+                plan.check_geometry(node)?;
+            }
+        }
+        plan.warn_file_order(crate::warnings::warn);
+        let mut layer = plan.layer.clone();
+        let mut reading = plan.reading();
+        for (fid, raw) in raws.iter().enumerate() {
+            layer.push(plan.decode(&mut reading, fid, raw)?);
+        }
+        layers.push(layer);
+    }
+    if layers.is_empty() {
+        return Err(Error::InvalidData("GML: no features".into()));
+    }
+    Ok(layers)
+}
+
+/// The application schema of feature type `name` in the schema document `xsd`, and the warning
+/// to give when the document does not describe it although the `XSD` option named it.
+fn layer_model<'x>(
+    xsd: Option<&'x Element>,
+    name: &str,
+    options: &GmlOpenOptions,
+) -> Result<(Option<ApplicationSchema<'x>>, Option<String>)> {
+    // Local GML has historically inferred fields when its companion schema
+    // depends on unavailable imports. A WFS read supplies a strict compiled model.
+    match xsd.map(|schema| ApplicationSchema::compile(schema, name)).transpose() {
+        Err(error @ Error::ResourceLimit(_)) => Err(error),
+        Err(_) => {
+            // The compiler's diagnostic is left out: it quotes names from a caller-chosen file.
+            let warning = options.xsd.is_some().then(|| format!("GML: the XSD schema does not describe {name}; inferring its fields"));
+            Ok((None, warning))
+        }
+        Ok(model) => Ok((model, None)),
+    }
+}
+
+/// The `srsName` of the `Envelope` in a collection's `boundedBy`, the CRS of features whose
+/// geometries name none.
+fn envelope_srs_name(bounded_by: Option<&Element>) -> Option<&str> {
+    bounded_by.and_then(|node| node.find("Envelope")).and_then(|node| node.attr("srsName"))
+}
+
+/// A feature's identifier, geometry and scalar properties.
+struct Raw<'a> {
+    id: Option<&'a str>,
+    geometry: Option<&'a Element>,
+    /// The scalar properties, in document order.
+    values: Vec<(&'a str, Sub<'a>)>,
+}
+
+impl<'a> Raw<'a> {
+    /// The identifier, geometry and scalar properties of a feature, under the strict schema of a
+    /// WFS read when `compiled` gives one.
+    fn of(feature: FeatureRef<'a>, compiled: Option<&ApplicationSchema<'_>>) -> Result<Self> {
+        if let Some(model) = compiled
+            && feature.namespace(feature.element, &feature.element.prefix) != model.namespace
+        {
+            return Err(Error::InvalidData("GML: feature namespace differs from application schema".into()));
+        }
+        let mut raw = Raw { id: feature.id(), geometry: None, values: Vec::new() };
+        for property in &feature.element.children {
+            if property.name == "gml_id" {
+                return Err(Error::Unsupported("GML: application property gml_id conflicts with the source identifier".into()));
+            }
+            if let Some(model) = compiled {
+                match feature.property_kind(property, model)? {
+                    PropertyKind::Metadata => continue,
+                    PropertyKind::Scalar(_) => {
+                        if !property.children.is_empty() {
+                            return Err(Error::Unsupported("GML: complex scalar properties are unsupported".into()));
+                        }
+                        raw.values.extend(Sub::of(property).map(|sub| (property.name.as_str(), sub)));
+                    }
+                    PropertyKind::Geometry(_) => {
+                        if raw.geometry.is_none() {
+                            raw.geometry = geometry_child(property);
+                        }
+                    }
+                }
+            } else if property.name != "boundedBy" {
+                // The first geometry, as `first_geometry` finds it.
+                match geometry_child(property) {
+                    Some(geometry) if raw.geometry.is_none() => raw.geometry = Some(geometry),
+                    None if property.children.is_empty() => raw.values.extend(Sub::of(property).map(|sub| (property.name.as_str(), sub))),
+                    _ => {}
+                }
+            }
+        }
+        Ok(raw)
+    }
+}
+
+/// The geometry element of a feature [`Raw::of`] takes without a strict schema: the first a
+/// property other than `boundedBy` holds.
+fn first_geometry(feature: &Element) -> Option<&Element> {
+    feature.children.iter().filter(|property| property.name != "boundedBy").find_map(geometry_child)
+}
+
+/// What reading the features of a layer once learns before they are decoded: its fields and
+/// their types (GDAL's prescan), and the CRS its geometries declare.
+struct LayerScan {
+    name: String,
+    /// Whether a WFS read gave the strict schema, which keeps scalars.
+    compiled: bool,
+    always_string: bool,
+    /// Whether the fields are found in the features rather than in a schema.
+    inferred: bool,
+    fields: Vec<(String, Scalar)>,
+    index: std::collections::HashMap<String, usize>,
+    /// The scalar type each inferred field's values make.
+    types: Vec<super::csv::TypeInference>,
+    /// GDAL's list inference, when some field needs it.
+    inference: Option<Inference>,
+    /// The first `srsName` a geometry declares.
+    srs_name: Option<String>,
+    /// Every `srsName` the geometries' elements declare, each once, in document order: kept by a
+    /// streamed reading, which checks them against the layer's CRS without the geometries.
+    reference_names: Option<Vec<String>>,
+    /// Whether the first value of a field in some feature is an integer beyond 32 bits.
+    wide: Vec<bool>,
+    /// For each field, the feature it last had a value in, plus one.
+    last: Vec<usize>,
+    /// The features observed.
+    count: usize,
+}
+
+impl LayerScan {
+    /// The scan of layer `name` under its application schema `model`, if any. `compiled` tells a
+    /// WFS read's strict schema; `reference_names` keeps the geometries' CRS names.
+    fn new(name: &str, model: Option<&ApplicationSchema<'_>>, compiled: bool, options: &GmlOpenOptions, reference_names: bool) -> Self {
         // GML_FIELDTYPES=ALWAYS_STRING: every field holds its text as the document gives it,
         // the types a schema declares included (GDAL applies it to fields found without one).
-        let always_string = compiled.is_none() && options.always_string();
+        let always_string = !compiled && options.always_string();
         let text_scalar = Scalar::inferred(FieldType::Text);
-        let mut fields: Vec<(String, Scalar)> = model
+        let fields: Vec<(String, Scalar)> = model
             .map(|model| model.scalars().map(|(name, scalar)| (name.into(), if always_string { text_scalar } else { scalar })).collect())
             .unwrap_or_default();
-        let inferred = compiled.is_none() && fields.is_empty();
-        if inferred && always_string {
-            let mut seen = std::collections::HashSet::new();
-            for raw in &raws {
-                for (key, _) in &raw.values {
-                    if seen.insert(*key) {
-                        fields.push(((*key).into(), text_scalar));
-                    }
-                }
-            }
-        } else if inferred {
-            let mut seen = std::collections::HashMap::new();
-            let mut types = Vec::new();
-            for raw in &raws {
-                for (key, sub) in &raw.values {
-                    let i = *seen.entry(*key).or_insert_with(|| {
-                        fields.push(((*key).into(), Scalar::inferred(FieldType::Text)));
-                        types.push(super::csv::TypeInference::default());
-                        types.len() - 1
-                    });
-                    if let Sub::Text(text) = sub {
-                        // GDAL reads a number written with a leading zero (`0025`) as text.
-                        if lists::has_leading_zero(text) {
-                            types[i].set_text();
-                        } else {
-                            types[i].add(text);
-                        }
-                    }
-                }
-            }
-            for ((_, scalar), t) in fields.iter_mut().zip(&types) {
-                *scalar = Scalar::inferred(t.field_type());
-            }
-        }
+        let inferred = !compiled && fields.is_empty();
         let mut index = std::collections::HashMap::with_capacity(fields.len());
         for (i, (name, _)) in fields.iter().enumerate() {
-            index.entry(name.as_str()).or_insert(i);
+            index.entry(name.clone()).or_insert(i);
         }
         // The list fields of a local file (a WFS read keeps scalars): those the schema declares,
         // or, without one, GDAL's inference, which goes on while GDAL reads the features.
-        let mut prescan = None;
-        let rules: Vec<_> = fields
+        let infers_lists = !compiled
+            && (inferred || fields.iter().any(|(name, _)| model.and_then(|model| model.list(name)) == Some(lists::ListRule::Infer)));
+        let inference = infers_lists
+            .then(|| if always_string { Inference::from_states(vec![State::String; fields.len()]) } else { Inference::new(fields.len()) });
+        let n = fields.len();
+        Self {
+            name: name.into(),
+            compiled,
+            always_string,
+            inferred,
+            fields,
+            index,
+            types: Vec::new(),
+            inference,
+            srs_name: None,
+            reference_names: reference_names.then(Vec::new),
+            wide: vec![false; n],
+            last: vec![0; n],
+            count: 0,
+        }
+    }
+
+    /// Learns from the next feature of the layer.
+    fn observe(&mut self, raw: &Raw<'_>) {
+        let mut names = Vec::new();
+        if self.reference_names.is_some()
+            && let Some(geometry) = raw.geometry
+        {
+            reference_names(geometry, &mut names);
+        }
+        self.observe_values(&raw.values, raw.geometry.and_then(srs_name_of), &names);
+    }
+
+    /// Learns from the next feature of the layer: its scalar properties, the first `srsName` its
+    /// geometry declares and those its geometry's elements declare.
+    fn observe_values(&mut self, values: &[(&str, Sub<'_>)], srs_name: Option<&str>, names: &[String]) {
+        let fid = self.count;
+        self.count += 1;
+        if self.srs_name.is_none() {
+            self.srs_name = srs_name.map(str::to_owned);
+        }
+        if let Some(known) = &mut self.reference_names {
+            for name in names {
+                // One beyond the most a stream takes is enough to refuse it.
+                if known.len() <= MAX_REFERENCE_NAMES && !known.contains(name) {
+                    known.push(name.clone());
+                }
+            }
+        }
+        for (key, sub) in values {
+            let i = match self.index.get(*key) {
+                Some(&i) => i,
+                None if self.inferred => {
+                    let i = self.fields.len();
+                    self.fields.push(((*key).into(), Scalar::inferred(FieldType::Text)));
+                    self.index.insert((*key).into(), i);
+                    self.types.push(super::csv::TypeInference::default());
+                    if let Some(inference) = &mut self.inference {
+                        inference.push(if self.always_string { State::String } else { State::Untyped });
+                    }
+                    self.wide.push(false);
+                    self.last.push(0);
+                    i
+                }
+                None => continue,
+            };
+            if let Sub::Text(text) = sub {
+                if self.inferred && !self.always_string {
+                    // GDAL reads a number written with a leading zero (`0025`) as text.
+                    if lists::has_leading_zero(text) {
+                        self.types[i].set_text();
+                    } else {
+                        self.types[i].add(text);
+                    }
+                }
+                // The value a feature sets is its first. A layer read whole tells wide integers
+                // from its features.
+                if self.reference_names.is_some() && self.last[i] != fid + 1 {
+                    let text = self.fields[i].1.normalize(if self.inferred { text.trim() } else { text });
+                    self.wide[i] |= text.parse::<i64>().is_ok_and(|v| i32::try_from(v).is_err());
+                }
+            }
+            self.last[i] = fid + 1;
+            if let Some(inference) = &mut self.inference {
+                inference.add(fid, i, *sub);
+            }
+        }
+    }
+
+    /// The layer the observed features make: its fields, their types and its CRS, from the
+    /// collection's `srsName` when no geometry declares one. Warnings go to `warn`.
+    fn finish(
+        mut self,
+        model: Option<&ApplicationSchema<'_>>,
+        collection_srs: Option<&str>,
+        options: &GmlOpenOptions,
+        mut warn: impl FnMut(String),
+    ) -> Result<LayerPlan> {
+        if self.inferred && !self.always_string {
+            for ((_, scalar), t) in self.fields.iter_mut().zip(&self.types) {
+                *scalar = Scalar::inferred(t.field_type());
+            }
+        }
+        let rules: Vec<_> = self
+            .fields
             .iter()
             .map(|(name, _)| {
                 model.and_then(|model| model.list(name)).map(|rule| match rule {
-                    lists::ListRule::Typed(_) if always_string => lists::ListRule::Typed(State::StringList),
+                    lists::ListRule::Typed(_) if self.always_string => lists::ListRule::Typed(State::StringList),
                     rule => rule,
                 })
             })
             .collect();
-        let infer_fields: Vec<_> = rules.iter().map(|rule| inferred || *rule == Some(lists::ListRule::Infer)).collect();
-        let listed: Vec<Option<State>> = if compiled.is_some() {
-            vec![None; fields.len()]
-        } else if inferred || infer_fields.iter().any(|infer| *infer) {
-            let mut inference =
-                if always_string { Inference::from_states(vec![State::String; fields.len()]) } else { Inference::new(fields.len()) };
-            for (fid, raw) in raws.iter().enumerate() {
-                for (key, sub) in &raw.values {
-                    if let Some(&i) = index.get(key) {
-                        inference.add(fid, i, *sub);
-                    }
-                }
-            }
+        let infer_fields: Vec<_> = rules.iter().map(|rule| self.inferred || *rule == Some(lists::ListRule::Infer)).collect();
+        let typed = |rule: &Option<lists::ListRule>| match rule {
+            Some(lists::ListRule::Typed(state)) => Some(*state),
+            _ => None,
+        };
+        let (listed, prescan): (Vec<Option<State>>, _) = if self.compiled {
+            (vec![None; self.fields.len()], None)
+        } else if let Some(inference) = self.inference {
             let states = inference.into_states();
             let listed = states
                 .iter()
                 .zip(&rules)
                 .zip(&infer_fields)
-                .map(|((s, rule), infer)| {
-                    if *infer {
-                        s.list_type().map(|_| *s)
-                    } else {
-                        match rule {
-                            Some(lists::ListRule::Typed(state)) => Some(*state),
-                            _ => None,
-                        }
-                    }
-                })
+                .map(|((s, rule), infer)| if *infer { s.list_type().map(|_| *s) } else { typed(rule) })
                 .collect();
-            prescan = Some(states);
-            listed
+            (listed, Some(states))
         } else {
-            rules
-                .iter()
-                .map(|rule| match rule {
-                    Some(lists::ListRule::Typed(state)) => Some(*state),
-                    _ => None,
-                })
-                .collect()
+            (rules.iter().map(typed).collect(), None)
         };
+        let mut layer = Layer::new(&self.name);
+        layer.add_field(FieldDef::new("gml_id", FieldType::Text));
         let mut list_types = Vec::new();
-        for ((name, scalar), list) in fields.iter().zip(&listed) {
+        for ((name, scalar), list) in self.fields.iter().zip(&listed) {
             match list.and_then(|s| s.list_type()) {
                 Some(t) => {
                     layer.add_field(FieldDef::new(name, FieldType::Json));
@@ -459,15 +605,8 @@ fn parse_impl(
                 None => layer.add_field(FieldDef::new(name, scalar.field_type)),
             }
         }
-        if !list_types.is_empty() {
-            super::geojson::declare_list_types(&layer.name, list_types);
-        }
-        let srs_name = raws
-            .iter()
-            .filter_map(|raw| raw.geometry)
-            .find_map(srs_name_of)
-            .or_else(|| root.child("boundedBy").and_then(|node| node.find("Envelope")).and_then(|node| node.attr("srsName")));
-        let srs = match srs_name {
+        let srs_name = self.srs_name.or_else(|| collection_srs.map(str::to_owned));
+        let srs = match srs_name.as_deref() {
             // A partially recognized compound reference would attach the wrong CRS to
             // three-dimensional coordinates. Refuse the entire declaration instead.
             Some(name)
@@ -483,14 +622,14 @@ fn parse_impl(
                 Err(_) => {
                     let shown = crate::vsi::redact_diagnostic_location(name);
                     let shown: String = shown.chars().take(120).flat_map(char::escape_debug).collect();
-                    crate::warnings::warn(format!("GML srsName '{shown}' cannot be resolved; reading features without a CRS"));
+                    warn(format!("GML srsName '{shown}' cannot be resolved; reading features without a CRS"));
                     None
                 }
             },
             None => None,
         };
         let authority_north_east =
-            srs_name.is_some_and(authority_axis_order) && srs.as_ref().is_some_and(SpatialRef::has_north_east_axis_order);
+            srs_name.as_deref().is_some_and(authority_axis_order) && srs.as_ref().is_some_and(SpatialRef::has_north_east_axis_order);
         let swap = options.swaps(authority_north_east);
         // Forced (or disabled) swapping applies to every geometry alike: only the automatic swap
         // needs one declared axis convention per layer.
@@ -499,86 +638,240 @@ fn parse_impl(
         if let Some(srs) = &srs {
             srs.apply_to_layer(&mut layer);
         }
-        // One layer uses one coordinate convention. Refuse conflicting declarations,
-        // including nested geometry members, before applying its shared XY normalization.
-        let mut north_east_declared = authority_north_east;
-        for raw in &raws {
-            if let Some(node) = raw.geometry {
-                check_geometry_reference(node, srs_name, srs.as_ref(), convention, &mut north_east_declared)?;
-                if dimension == 3 {
-                    validate_geometry_dimensions(node, dimension)?;
-                }
-            }
+        Ok(LayerPlan {
+            layer,
+            list_types,
+            fields: self.fields,
+            index: self.index,
+            listed,
+            prescan,
+            infer_fields,
+            always_string: self.always_string,
+            inferred: self.inferred,
+            compiled: self.compiled,
+            srs_name,
+            srs,
+            convention,
+            swap,
+            north_east_declared: authority_north_east,
+            dimension,
+            wide: self.wide,
+            reference_names: self.reference_names.unwrap_or_default(),
+            count: self.count,
+        })
+    }
+}
+
+/// The most distinct `srsName` values the geometries of a layer read as a stream may declare;
+/// layers with more are read whole.
+const MAX_REFERENCE_NAMES: usize = 64;
+
+/// Adds the `srsName` of a geometry element and of the elements under it to `names`, each once.
+fn reference_names(node: &Element, names: &mut Vec<String>) {
+    // Past the most a stream takes, the walk stops: the layer is read whole.
+    if names.len() > MAX_REFERENCE_NAMES {
+        return;
+    }
+    if let Some(name) = node.attr("srsName")
+        && !names.iter().any(|known| known == name)
+    {
+        names.push(name.into());
+    }
+    for child in &node.children {
+        reference_names(child, names);
+    }
+}
+
+/// How the features of a layer are decoded: its schema and what its first reading found.
+#[derive(Clone)]
+struct LayerPlan {
+    /// The layer, without features.
+    layer: Layer,
+    list_types: Vec<(String, crate::ops::vector_schema::OgrType)>,
+    fields: Vec<(String, Scalar)>,
+    index: std::collections::HashMap<String, usize>,
+    /// The list type of each field that holds lists.
+    listed: Vec<Option<State>>,
+    /// The types GDAL's prescan gave, when it inferred lists.
+    prescan: Option<Vec<State>>,
+    infer_fields: Vec<bool>,
+    always_string: bool,
+    inferred: bool,
+    compiled: bool,
+    srs_name: Option<String>,
+    srs: Option<SpatialRef>,
+    convention: Option<bool>,
+    swap: bool,
+    /// Whether the layer, or a geometry checked so far, declares north/east authority order.
+    north_east_declared: bool,
+    dimension: usize,
+    wide: Vec<bool>,
+    reference_names: Vec<String>,
+    count: usize,
+}
+
+impl LayerPlan {
+    /// Records the OGR types of the list fields (see [`super::geojson::with_list_types`]).
+    fn declare_list_types(&self) {
+        if !self.list_types.is_empty() {
+            super::geojson::declare_list_types(&self.layer.name, self.list_types.clone());
         }
-        if north_east_declared && !swap {
+    }
+
+    /// Refuses a geometry whose CRS or axis convention differs from the layer's, or whose
+    /// coordinates do not fill the layer's three dimensions.
+    fn check_geometry(&mut self, node: &Element) -> Result<()> {
+        check_geometry_reference(node, self.srs_name.as_deref(), self.srs.as_ref(), self.convention, &mut self.north_east_declared)?;
+        if self.dimension == 3 {
+            validate_geometry_dimensions(node, self.dimension)?;
+        }
+        Ok(())
+    }
+
+    /// Refuses a geometry `srsName` whose CRS or axis convention differs from the layer's (see
+    /// [`check_reference_name`]).
+    fn check_reference_name(&mut self, name: &str) -> Result<()> {
+        check_reference_name(name, self.srs_name.as_deref(), self.srs.as_ref(), self.convention, &mut self.north_east_declared)
+    }
+
+    /// Warns, once the geometries are checked, when coordinates that a north/east CRS declares
+    /// stay in file order.
+    fn warn_file_order(&self, mut warn: impl FnMut(String)) {
+        if self.north_east_declared && !self.swap {
             // The layer keeps a north/east CRS that terrio holds in east/north order.
-            crate::warnings::warn(format!(
-                "GML: layer {name} keeps its north/east coordinates in file order (SWAP_COORDINATES or \
+            warn(format!(
+                "GML: layer {} keeps its north/east coordinates in file order (SWAP_COORDINATES or \
                  INVERT_AXIS_ORDER_IF_LAT_LONG). If the file holds them north/east, its CRS no longer describes their order: \
                  set the intended source CRS before reprojecting (the CLI's --s-srs, or the source CRS argument of a \
-                 reprojection in the bindings). A file that wrote them east/north, as older terrio versions did, needs nothing more"
+                 reprojection in the bindings). A file that wrote them east/north, as older terrio versions did, needs nothing more",
+                self.layer.name
             ));
         }
-        let mut reading = prescan.clone().map(Inference::from_states);
+    }
+
+    /// The names of the `Integer` fields holding values beyond 32 bits (64-bit in OGR terms).
+    fn wide_fields(&self) -> impl Iterator<Item = &str> {
+        self.fields.iter().zip(&self.listed).zip(&self.wide).filter_map(|(((name, scalar), list), wide)| {
+            (*wide && list.is_none() && !self.always_string && scalar.field_type == FieldType::Integer).then_some(name.as_str())
+        })
+    }
+
+    /// The list inference GDAL goes on with while it reads the features, from its prescan.
+    fn reading(&self) -> Option<Inference> {
+        self.prescan.clone().map(Inference::from_states)
+    }
+
+    /// Decodes the feature `fid` of the layer, in order: `reading` is [`Self::reading`], carried
+    /// from feature to feature.
+    fn decode(&self, reading: &mut Option<Inference>, fid: usize, raw: &Raw<'_>) -> Result<Feature> {
+        let attributes = self.decode_attributes(reading, fid, raw)?;
+        let geometry = raw.geometry.and_then(|node| self.decode_geometry(node));
+        Ok(Feature { fid: fid as u64, geometry, attributes })
+    }
+
+    /// The geometry of a geometry element, in the layer's dimension and axis order.
+    fn decode_geometry(&self, node: &Element) -> Option<Geometry> {
+        geometry(node, self.dimension).map(|geometry| if self.swap { swap_xy(geometry) } else { geometry })
+    }
+
+    /// The attributes of the feature `fid` (see [`Self::decode`]): its `gml_id`, then its fields.
+    fn decode_attributes(&self, reading: &mut Option<Inference>, fid: usize, raw: &Raw<'_>) -> Result<Vec<FieldValue>> {
+        let prepared = self.prepare_attributes(raw);
+        self.finish_attributes(reading, fid, raw, prepared)
+    }
+
+    /// What the attributes of a feature are before the reading of the features before it decides
+    /// which scalar properties are kept: in any order, in parallel.
+    fn prepare_attributes(&self, raw: &Raw<'_>) -> Prepared {
+        let fields = &self.fields;
+        let mut attributes = vec![FieldValue::Null; fields.len() + 1];
+        attributes[0] = raw.id.map_or(FieldValue::Null, |id| FieldValue::Text(id.into()));
         let mut subs: Vec<Vec<Sub<'_>>> = vec![Vec::new(); fields.len()];
         let mut present = Vec::new();
-        for (fid, raw) in raws.iter().enumerate() {
-            let mut attributes = vec![FieldValue::Null; fields.len() + 1];
-            attributes[0] = raw.id.map_or(FieldValue::Null, |id| FieldValue::Text(id.into()));
+        for (key, sub) in &raw.values {
+            let Some(&i) = self.index.get(*key) else { continue };
+            if subs[i].is_empty() {
+                present.push(i);
+            }
+            subs[i].push(*sub);
+        }
+        let mut scalars = Vec::new();
+        for &i in &present {
+            let values = &subs[i];
+            if let Some(list) = self.listed[i] {
+                attributes[i + 1] = if self.always_string { lists::verbatim_string_list(values) } else { lists::list_value(values, list) };
+                continue;
+            }
+            // GDAL sets a scalar property's first value, unless its reading made it a list.
+            let value = match values.first() {
+                Some(Sub::Text(text)) => Some(self.scalar_value(i, text)),
+                _ => None,
+            };
+            scalars.push(ScalarProperty { field: i, count: values.len(), value });
+        }
+        Prepared { attributes, scalars }
+    }
+
+    /// The value of the scalar property of field `i` whose text is `text`.
+    fn scalar_value(&self, i: usize, text: &str) -> Result<FieldValue> {
+        if self.always_string {
+            return Ok(FieldValue::Text(text.into()));
+        }
+        let (name, scalar) = &self.fields[i];
+        let text = scalar.normalize(if self.inferred { text.trim() } else { text });
+        let parsed = if text.is_empty() { FieldValue::Null } else { value(&text, scalar.field_type) };
+        if self.compiled
+            && !text.is_empty()
+            && ((matches!(scalar.field_type, FieldType::Integer | FieldType::Float) && matches!(&parsed, FieldValue::Text(_)))
+                || scalar.field_type == FieldType::Boolean && !matches!(text.as_ref(), "true" | "false" | "1" | "0"))
+        {
+            return Err(Error::InvalidData(format!("WFS: malformed value for field {name}")));
+        }
+        Ok(parsed)
+    }
+
+    /// The attributes of the feature `fid` that `prepared` prepared from `raw`, in order (see
+    /// [`Self::decode_attributes`]).
+    fn finish_attributes(&self, reading: &mut Option<Inference>, fid: usize, raw: &Raw<'_>, prepared: Prepared) -> Result<Vec<FieldValue>> {
+        let Prepared { mut attributes, scalars } = prepared;
+        if let Some(reading) = reading {
             for (key, sub) in &raw.values {
-                let Some(&i) = index.get(key) else { continue };
-                if subs[i].is_empty() {
-                    present.push(i);
-                }
-                subs[i].push(*sub);
-                if let Some(reading) = &mut reading {
+                if let Some(&i) = self.index.get(*key) {
                     reading.add(fid, i, *sub);
                 }
             }
-            for &i in &present {
-                let values = &subs[i];
-                if let Some(list) = listed[i] {
-                    attributes[i + 1] = if always_string { lists::verbatim_string_list(values) } else { lists::list_value(values, list) };
-                    continue;
-                }
-                // GDAL sets a scalar property's first value, unless its reading made it a list.
-                let read = prescan
-                    .as_ref()
-                    .zip(reading.as_ref())
-                    .filter(|_| infer_fields[i])
-                    .and_then(|(p, r)| lists::scalar_read(p[i], r.state(i), values.len()));
-                let Some(Sub::Text(text)) = values.first().copied().filter(|_| read != Some(false)) else { continue };
-                if always_string {
-                    attributes[i + 1] = FieldValue::Text(text.into());
-                    continue;
-                }
-                let scalar = fields[i].1;
-                let text = scalar.normalize(if inferred { text.trim() } else { text });
-                let parsed = if text.is_empty() { FieldValue::Null } else { value(&text, scalar.field_type) };
-                if compiled.is_some()
-                    && !text.is_empty()
-                    && ((matches!(scalar.field_type, FieldType::Integer | FieldType::Float) && matches!(&parsed, FieldValue::Text(_)))
-                        || scalar.field_type == FieldType::Boolean && !matches!(text.as_ref(), "true" | "false" | "1" | "0"))
-                {
-                    return Err(Error::InvalidData(format!("WFS: malformed value for field {}", fields[i].0)));
-                }
-                attributes[i + 1] = parsed;
-            }
-            for i in present.drain(..) {
-                subs[i].clear();
-            }
-            let geometry = raw
-                .geometry
-                .and_then(|geometry_node| geometry(geometry_node, dimension))
-                .map(|geometry| if swap { swap_xy(geometry) } else { geometry });
-            layer.push(Feature { fid: fid as u64, geometry, attributes });
         }
-        layers.push(layer);
+        for ScalarProperty { field: i, count, value } in scalars {
+            let read = self
+                .prescan
+                .as_ref()
+                .zip(reading.as_ref())
+                .filter(|_| self.infer_fields[i])
+                .and_then(|(p, r)| lists::scalar_read(p[i], r.state(i), count));
+            if read == Some(false) {
+                continue;
+            }
+            if let Some(value) = value {
+                attributes[i + 1] = value?;
+            }
+        }
+        Ok(attributes)
     }
-    if layers.is_empty() {
-        return Err(Error::InvalidData("GML: no features".into()));
-    }
-    Ok(layers)
+}
+
+/// The attributes of a feature, prepared (see [`LayerPlan::prepare_attributes`]): the
+/// identifier and lists set, and the scalar properties that its reading may keep.
+pub(super) struct Prepared {
+    attributes: Vec<FieldValue>,
+    scalars: Vec<ScalarProperty>,
+}
+
+/// A scalar property of a feature: its field, how many times the feature gives it and the
+/// value of the first, if it is not nil.
+struct ScalarProperty {
+    field: usize,
+    count: usize,
+    value: Option<Result<FieldValue>>,
 }
 
 fn validate_geometry_dimensions(node: &Element, dimension: usize) -> Result<()> {
@@ -651,26 +944,40 @@ fn check_geometry_reference(
     convention: Option<bool>,
     north_east_declared: &mut bool,
 ) -> Result<()> {
-    if let Some(name) = node.attr("srsName")
-        && Some(name) != reference
-    {
-        let srs = parse_srs_name(name).map_err(|_| Error::Unsupported("GML: a differing geometry CRS cannot be resolved".into()))?;
-        let layer_srs =
-            layer_srs.ok_or_else(|| Error::Unsupported("GML: layer CRS is unresolved; cannot validate a differing geometry CRS".into()))?;
-        if !layer_srs.same_as(&srs) {
-            return Err(Error::Unsupported("GML: mixed coordinate reference systems within a layer".into()));
-        }
-        let north_east = authority_axis_order(name) && srs.has_north_east_axis_order();
-        *north_east_declared |= north_east;
-        if convention.is_some_and(|convention| north_east != convention) {
-            return Err(Error::Unsupported(
-                "GML: mixed coordinate axis conventions within a layer; set SWAP_COORDINATES=YES or NO to read them as one convention"
-                    .into(),
-            ));
-        }
+    if let Some(name) = node.attr("srsName") {
+        check_reference_name(name, reference, layer_srs, convention, north_east_declared)?;
     }
     for child in &node.children {
         check_geometry_reference(child, reference, layer_srs, convention, north_east_declared)?;
+    }
+    Ok(())
+}
+
+/// Refuses a geometry `srsName` that differs from the layer's `reference` and names another CRS,
+/// or, when `convention` gives the layer's declared north/east authority order, another axis
+/// order. Sets `north_east_declared` when a differing name declares north/east authority order.
+fn check_reference_name(
+    name: &str,
+    reference: Option<&str>,
+    layer_srs: Option<&SpatialRef>,
+    convention: Option<bool>,
+    north_east_declared: &mut bool,
+) -> Result<()> {
+    if Some(name) == reference {
+        return Ok(());
+    }
+    let srs = parse_srs_name(name).map_err(|_| Error::Unsupported("GML: a differing geometry CRS cannot be resolved".into()))?;
+    let layer_srs =
+        layer_srs.ok_or_else(|| Error::Unsupported("GML: layer CRS is unresolved; cannot validate a differing geometry CRS".into()))?;
+    if !layer_srs.same_as(&srs) {
+        return Err(Error::Unsupported("GML: mixed coordinate reference systems within a layer".into()));
+    }
+    let north_east = authority_axis_order(name) && srs.has_north_east_axis_order();
+    *north_east_declared |= north_east;
+    if convention.is_some_and(|convention| north_east != convention) {
+        return Err(Error::Unsupported(
+            "GML: mixed coordinate axis conventions within a layer; set SWAP_COORDINATES=YES or NO to read them as one convention".into(),
+        ));
     }
     Ok(())
 }

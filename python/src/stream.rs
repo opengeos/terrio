@@ -114,9 +114,9 @@ fn pick(readers: Vec<FeatureReader>, layer: Option<&str>) -> terrio::Result<Feat
 /// Opens a vector layer as a stream of features.
 ///
 /// GeoPackage, FlatGeobuf, GeoParquet, Shapefile, GeoJSON, GeoJSON text sequences
-/// (`.geojsonl`) and CSV files are read a chunk at a time, in bounded memory (GeoJSON and CSV
-/// files are read twice: first to infer the fields, as GDAL does); other formats are read whole
-/// and handed out in chunks.
+/// (`.geojsonl`), CSV and GML files are read a chunk at a time, in bounded memory (GeoJSON, CSV
+/// and GML files are read twice: first to infer the fields, as GDAL does); other formats are
+/// read whole and handed out in chunks.
 /// A GeoParquet bbox filter is opened when features are first read, so read errors can surface
 /// from iteration or `read_all()` instead of this call. A failed open can be retried.
 ///

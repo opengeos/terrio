@@ -86,11 +86,17 @@ impl Element {
     }
 }
 
-fn local(name: &str) -> String {
-    name.rsplit_once(':').map_or(name, |(_, l)| l).to_string()
+/// The local name of a qualified name.
+pub(crate) fn local_name(name: &str) -> &str {
+    name.rsplit_once(':').map_or(name, |(_, l)| l)
 }
 
-fn element(e: &BytesStart, strict: bool) -> Result<Element> {
+fn local(name: &str) -> String {
+    local_name(name).to_string()
+}
+
+/// The element a start (or empty) tag opens, without children or text.
+pub(crate) fn element(e: &BytesStart, strict: bool) -> Result<Element> {
     let mut attrs = Vec::new();
     for attribute in e.attributes() {
         let attribute = match attribute {
@@ -132,9 +138,12 @@ pub fn decode(bytes: &[u8]) -> String {
     }
 }
 
-/// Parses a document and returns its root element. Nesting is bounded at 1024 levels.
+/// The most element levels [`parse`] nests.
+pub(crate) const MAX_DEPTH: usize = 1024;
+
+/// Parses a document and returns its root element. Nesting is bounded at [`MAX_DEPTH`] levels.
 pub fn parse(text: &str) -> Result<Element> {
-    parse_with_limits(text, usize::MAX, 1024, false)
+    parse_with_limits(text, usize::MAX, MAX_DEPTH, false)
 }
 
 /// Parse legacy XML with a caller-specific element bound and a 256-level nesting bound.
@@ -182,35 +191,10 @@ fn parse_with_limits(text: &str, max_elements: usize, max_depth: usize, strict: 
                     }
                 }
             }
-            Event::Text(t) => {
-                if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&t.xml10_content());
-                }
-            }
-            Event::CData(t) => {
-                if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&t.xml10_content());
-                }
-            }
-            Event::GeneralRef(r) => {
-                let c = match r.resolve_char_ref().ok().flatten() {
-                    Some(c) => Some(c),
-                    None => match &*r {
-                        "amp" => Some('&'),
-                        "lt" => Some('<'),
-                        "gt" => Some('>'),
-                        "quot" => Some('"'),
-                        "apos" => Some('\''),
-                        _ => None,
-                    },
-                };
-                if strict && c.is_none() {
-                    return Err(Error::InvalidData(format!("XML: unresolved entity reference &{};", &*r)));
-                }
-                if let (Some(c), Some(top)) = (c, stack.last_mut()) {
-                    top.text.push(c);
-                }
-            }
+            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => match stack.last_mut() {
+                Some(top) => append_text(&mut top.text, &event, strict)?,
+                None => append_text(&mut String::new(), &event, strict)?,
+            },
             Event::Eof => break,
             _ => {}
         }
@@ -230,6 +214,34 @@ fn parse_with_limits(text: &str, max_elements: usize, max_depth: usize, strict: 
         return Err(Error::InvalidData("XML: expected one root element".into()));
     }
     doc.children.into_iter().next().ok_or_else(|| Error::InvalidData("XML: no root element".into()))
+}
+
+/// Adds the text of a text, CDATA or entity reference event to an element's `text`. Unknown
+/// entities are left out, or refused when `strict`.
+pub(crate) fn append_text(text: &mut String, event: &Event<'_>, strict: bool) -> Result<()> {
+    match event {
+        Event::Text(t) => text.push_str(&t.xml10_content()),
+        Event::CData(t) => text.push_str(&t.xml10_content()),
+        Event::GeneralRef(r) => {
+            let c = match r.resolve_char_ref().ok().flatten() {
+                Some(c) => Some(c),
+                None => match &**r {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    _ => None,
+                },
+            };
+            if strict && c.is_none() {
+                return Err(Error::InvalidData(format!("XML: unresolved entity reference &{};", &**r)));
+            }
+            text.extend(c);
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Escapes text for XML content and attribute values, `'` included (unlike

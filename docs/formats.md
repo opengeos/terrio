@@ -1044,6 +1044,32 @@ stay in file order is expected for them, and their CRS is correct), or with thei
 to the short `EPSG:` form; the automatic axis handling honors the declared authority order and
 cannot distinguish those old files from valid GML.
 
+### GML streaming
+
+Local GML feature collections are read a feature at a time, without a tree of the whole document,
+by `terrio convert`, `open_vector`, and the stream readers (`terrio::stream::open_layers`, Python's
+`open_stream` and `iter_features`). `terrio convert` and the stream readers hand on each batch of
+features before the next is read, so their memory does not grow with the document; `open_vector`
+returns whole layers, so its memory grows with the decoded features (not with the document's
+tree). As GDAL's GML reader does, the document is read
+twice: a first pass finds the layers (one per feature type, under `featureMember`, `member` or
+`featureMembers`), their fields and types (from the application schema, or inferred from the
+values) and their CRS (from the first geometry's `srsName`, or the collection's `boundedBy`); a
+second pass decodes the features. Each layer opened as a stream reads the document again for its
+own features. The features, fields, types and CRS are those of reading the whole document, the
+open options included. A feature is held whole while it is decoded: a document with a feature
+larger than 256 MiB is read whole instead. Keep the file unchanged while it streams: a stream stops with an error
+when the file's length or modification time differs from the first pass's, but an edit that
+keeps both is not detected.
+
+These are read as a whole document tree, as before: CityGML models, UTF-16 documents, a document
+whose root element is itself the feature, layers with a three-dimensional compound CRS, layers
+whose geometries name another CRS or axis convention than the layer's (or more than 64 distinct
+`srsName` values), and documents the first pass cannot read, whose whole reading reports the
+error. Documents that are not UTF-8 stream as Latin-1, as they are read whole. The stream readers
+stream local files named `.gml`; other GML sources (URLs, files in archives) are opened as
+`open_vector` opens them, and their layers handed out from memory.
+
 ### GML open options
 
 GML documents take GDAL's GML open options, by their GDAL names, through `terrio convert --oo`
@@ -1567,12 +1593,13 @@ geometry-column options to distinguish it from coordinate-like attributes.
   `GEOMETRYCOLLECTION` column also admits its multipart subtypes. Scans with `GeometryRead::Omit`
   still read each record but do not decode its geometry, so a geometry that a decoding read
   refuses is reported only when that feature's geometry is decoded.
-- **Streaming**: GeoPackage, FlatGeobuf, GeoParquet, Shapefile, GeoJSON, GeoJSONSeq and CSV
+- **Streaming**: GeoPackage, FlatGeobuf, GeoParquet, Shapefile, GeoJSON, GeoJSONSeq, CSV and GML
   layers are read a chunk of features at a time (GeoPackages a leaf page of the table at a time,
-  through the R-tree with `--spat`; GeoParquet a record batch at a time), and FlatGeobuf,
+  through the R-tree with `--spat`; GeoParquet a record batch at a time; GML a feature at a time,
+  see [GML streaming](#gml-streaming)), and FlatGeobuf,
   GeoParquet, Shapefile, GeoJSON, GeoJSONSeq and CSV are written that way (see
   [convert](cli.md#convert)). Spatial index creation for FlatGeobuf also keeps per-feature
-  bookkeeping in memory. GeoJSON and CSV inputs are read twice, the first time to infer the
+  bookkeeping in memory. GeoJSON, CSV and GML inputs are read twice, the first time to infer the
   fields, as GDAL does; CSV, Shapefile and GeoParquet outputs need the field widths, integer
   ranges and geometry types of all the features before the first is written, so the input is read
   twice for them too (GeoParquet only with integer, date or date-time fields). FlatGeobuf outputs

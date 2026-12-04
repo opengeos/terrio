@@ -2702,6 +2702,7 @@ dependencies = [
  "libc",
  "lz4_flex 0.14.2",
  "lzma-rust2",
+ "memchr",
  "memmap2",
  "ndarray",
  "netcdf-reader",

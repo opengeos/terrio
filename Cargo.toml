@@ -53,6 +53,8 @@ arrow-buffer = "58"
 arrow-select = "58"
 bytes = "1"
 quick-xml = "0.42"
+# Finds markup in the features of a GML stream (drivers/vector/gml_stream.rs); quick-xml's own.
+memchr = "2"
 # Multi-byte DBF code pages (CP932, CP936, CP949, CP950) of shapefiles, with the differences of
 # GDAL's iconv recoding applied on top (drivers/vector/shapefile_cjk.rs).
 encoding_rs = "0.8.35"
