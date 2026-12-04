@@ -422,14 +422,16 @@ pub fn grow_ranges(ranges: &[(u64, u64)], least: u64, block: u64, len: u64) -> V
     out.into_iter().map(|(start, end)| (start, end - start)).collect()
 }
 
-/// The least payload worth another server-runtime request. Small windows keep their merged
-/// runs; large reads can fill the request window without multiplying requests in saturated rounds.
-const MIN_PARALLEL_PIECE: u64 = 256 << 10;
+/// The least payload worth another server-runtime request: 1 MiB, as the native HTTP client's
+/// pieces (`SPLIT_RUN_BYTES` in `http.rs`), so that a window's tile rows of under 2 MiB stay a
+/// request each, as terrio's Python module sends them; large reads can fill the request window
+/// without multiplying requests in saturated rounds.
+const MIN_PARALLEL_PIECE: u64 = 1 << 20;
 
 /// Splits a round with fewer runs than request slots, balancing pieces across its largest runs.
 /// Boundaries remain on the sparse file's block grid, with the original final partial block.
 /// No bytes are added or duplicated. `None` leaves an already saturated or small round intact.
-/// Long runs get pieces of at least 256 KiB (or a whole larger block); existing short ranges
+/// Long runs get pieces of at least 1 MiB (or a whole larger block); existing short ranges
 /// remain intact. Ranges that overflow or do not start on the block grid remain for the
 /// caller's usual range validation.
 ///
@@ -491,7 +493,7 @@ mod tests {
     #[test]
     fn parallel_pieces_preserve_ranges_and_partial_blocks() {
         let block = 16 << 10;
-        let ranges = [(2 * block, (5 << 20) + 17), (20 << 20, 2 << 20)];
+        let ranges = [(2 * block, (11 << 20) + 17), (20 << 20, 2 << 20)];
         let pieces = parallel_ranges(&ranges, block).unwrap();
         assert_eq!(pieces.len(), PARALLEL_REQUESTS);
         let mut merged: Vec<(u64, u64)> = Vec::new();
@@ -513,6 +515,16 @@ mod tests {
         }
         assert_eq!(merged, ranges);
         assert!(pieces.iter().map(|&(_, len)| len).max().unwrap() < ranges[0].1);
+    }
+
+    /// The tile rows of a window, runs of 64 KiB blocks of 832 KiB and of one block under 2 MiB,
+    /// are one request each, as the native HTTP client sends them; a 2 MiB run splits in two.
+    #[test]
+    fn parallel_pieces_leave_runs_under_two_mib_whole() {
+        let block = 64 << 10;
+        assert!(parallel_ranges(&[(7_208_960, 832 << 10), (10_289_152, 832 << 10)], block).is_none());
+        assert!(parallel_ranges(&[(0, (2 << 20) - block)], block).is_none());
+        assert_eq!(parallel_ranges(&[(0, 2 << 20)], block).unwrap(), [(0, 1 << 20), (1 << 20, 1 << 20)]);
     }
 
     #[test]
