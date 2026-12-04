@@ -146,14 +146,21 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                 if mode == "workspace-wfs-ogc" {
                     caps = caps.replace("<Name>t:", "<Name>wfs:");
                 }
-                // geoportal2 (EwMapa): WFS 2.0 without an ImplementsResultPaging constraint,
-                // ignoring STARTINDEX, its prefix declared on each Name.
                 if matches!(mode, "count-default" | "capped-matched") {
                     caps = caps.replace(
                         r#"<ows:Constraint name="ImplementsResultPaging"><ows:DefaultValue>TRUE</ows:DefaultValue></ows:Constraint>"#,
                         r#"<ows:Constraint name="CountDefault"><ows:NoValues/><ows:DefaultValue>3</ows:DefaultValue></ows:Constraint>"#,
                     );
                 }
+                // Paging listed only as AllowedValues, with no DefaultValue.
+                if mode == "paging-allowed-values" {
+                    caps = caps.replace(
+                        r#"<ows:Constraint name="ImplementsResultPaging"><ows:DefaultValue>TRUE</ows:DefaultValue></ows:Constraint>"#,
+                        r#"<ows:Constraint name="ImplementsResultPaging"><ows:AllowedValues><ows:Value>TRUE</ows:Value><ows:Value>FALSE</ows:Value></ows:AllowedValues></ows:Constraint>"#,
+                    );
+                }
+                // geoportal2 (EwMapa): WFS 2.0 without an ImplementsResultPaging constraint,
+                // ignoring STARTINDEX, its prefix declared on each Name.
                 if matches!(mode, "no-paging-constraint" | "repeat" | "repeat-capped" | "repeat-small-matched") {
                     caps = caps
                         .replace(
@@ -1065,6 +1072,19 @@ fn unadvertised_paging_reads_one_unpaged_request() {
     let pages: Vec<_> = requests.iter().filter(|q| q.contains("REQUEST=GetFeature")).collect();
     assert_eq!(pages.len(), 1, "{requests:?}");
     assert!(pages[0].contains("COUNT=3") && !pages[0].contains("STARTINDEX"), "{requests:?}");
+}
+
+/// ImplementsResultPaging listed only as AllowedValues does not turn paging on: GDAL 3.13.3
+/// reads its DefaultValue alone.
+#[test]
+fn paging_listed_only_in_allowed_values_reads_one_unpaged_request() {
+    let (source, requests) = serve("2.0.0", "paging-allowed-values");
+    let options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    assert_eq!(terrio::open_vector(&source, &options).unwrap().layers[0].features.len(), 5);
+    let requests = requests.lock().unwrap();
+    let pages: Vec<_> = requests.iter().filter(|q| q.contains("REQUEST=GetFeature")).collect();
+    assert_eq!(pages.len(), 1, "{requests:?}");
+    assert!(!pages[0].contains("STARTINDEX") && !pages[0].contains("COUNT="), "{requests:?}");
 }
 
 /// A server that ignores STARTINDEX (geoportal2 with WFS_PAGING=YES) is read again with one

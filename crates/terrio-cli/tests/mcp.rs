@@ -898,6 +898,34 @@ fn wfs_conversion_through_mcp_sends_limits_bbox_and_open_options() {
     assert_eq!(boxed.layers[0].len(), 3);
 }
 
+/// Features the server matched for a WFS BBOX that the local `--spat` filter then drops all
+/// point to mislabelled axes, and the conversion says so rather than writing an empty layer
+/// silently.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn wfs_spat_dropping_every_matched_feature_warns() {
+    if !terrio::formats::VectorDriver::WFS.info().read {
+        return;
+    }
+    let (url, _) = wfs_server();
+    let dir = tempfile::tempdir().unwrap();
+    let run = |spat: [&str; 4], name: &str| {
+        let out = dir.path().join(name);
+        let output = Command::new(env!("CARGO_BIN_EXE_terrio"))
+            .args(["convert", &url, out.to_str().unwrap(), "--layer", "dzialki", "--spat"])
+            .args(spat)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    // The mock ignores BBOX: its features lie near longitude 20, outside this box.
+    let stderr = run(["0", "0", "1", "1"], "none.geojson");
+    assert!(stderr.contains("--spat kept none of the 10 features the server matched"), "{stderr}");
+    let stderr = run(["10", "50", "30", "52"], "some.geojson");
+    assert!(!stderr.contains("--spat kept none"), "{stderr}");
+}
+
 #[test]
 fn oapif_open_options_are_rejected_on_other_vector_sources() {
     let dir = tempfile::tempdir().unwrap();

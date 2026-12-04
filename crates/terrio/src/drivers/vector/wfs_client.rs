@@ -353,6 +353,8 @@ impl Service {
         }
         let mut constraints = Vec::new();
         root.find_all("Constraint", &mut constraints);
+        // GDAL 3.13.3 (DetectSupportPagingWFS2) reads only DefaultValue: a constraint listing
+        // AllowedValues alone does not turn paging on.
         let paging = constraints
             .iter()
             .find(|n| n.attr("name") == Some("ImplementsResultPaging"))
@@ -689,7 +691,9 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
         let hint = match (paging, fell_back) {
             (true, _) => None,
             (false, true) => Some("the server ignores STARTINDEX; narrow the read with a spatial filter or feature limit"),
-            (false, false) => Some("set WFS_PAGING=YES to read it in pages, or narrow it with a spatial filter or feature limit"),
+            (false, false) => {
+                Some("narrow it with a spatial filter or feature limit, or set WFS_PAGING=YES if the server honors STARTINDEX")
+            }
         };
         let bytes = fetch(&url, PAGE_CAP, hint)?;
         let (mut page, matched) = if bytes.iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|b| *b == b'{') {
