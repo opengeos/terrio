@@ -1058,8 +1058,10 @@ included). The `WFS:` service driver does not take them yet.
 | `GML_FIELDTYPES` | `AUTO` (default), `ALWAYS_STRING` | `ALWAYS_STRING` reads every attribute as a String field holding the element's text exactly as the document gives it: `0025` stays `0025`, `0.1500` stays `0.1500`, and surrounding spaces are kept. An empty element is null. A property repeated in a feature is a `StringList`. |
 | `XSD` | path or HTTP(S) URL | The application schema to use instead of the `.xsd` file next to the document (and for bytes and URLs, which have none). A schema that cannot be read is an error; one that does not describe a feature type falls back to inference with a warning. A relative path resolves against the working directory, not the document's directory. URLs need the `remote` feature (16 MiB at most); WebAssembly builds have no file system for paths. |
 
-`XSD` is an explicit read, like an input path or URL: it is not limited by the driver allow-list
-or a host policy, and its errors say whether the location could be read and parsed. Services
+`XSD` is an explicit read, like an input path or URL: a URL goes through the same HTTP client,
+TLS, proxy and redirect settings as an input URL, and a path is not confined to a directory, as
+input paths are not. The driver allow-list (`TERRIO_ALLOWED_DRIVERS`) does not apply to it, and its
+errors say whether the location could be read and parsed. Services
 that pass untrusted option dictionaries (an MCP host, a web service) should allowlist the
 options they accept, and leave `XSD` out unless callers may read files and URLs.
 
