@@ -78,3 +78,24 @@ fn swap_coordinates_and_source_srs_apply_before_reprojection() {
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("SWAP_COORDINATES"));
 }
+
+#[test]
+fn mcp_tool_calls_refuse_the_xsd_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = fixture("dzialka_schema.xsd");
+    let xsd = format!("XSD={schema}");
+    let run = |mcp: bool, output: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_terrio"));
+        command.env_remove("TERRIO_ALLOWED_DRIVERS").env_remove("TERRIO_UI_TOOL").env_remove("TERRIO_MCP_TOOL");
+        if mcp {
+            command.env("TERRIO_MCP_TOOL", "convert");
+        }
+        let output = dir.path().join(output);
+        command.args(["convert", &fixture("parcels_urn.gml"), output.to_str().unwrap(), "--oo", &xsd]).output().unwrap()
+    };
+    let refused = run(true, "mcp.geojson");
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("not accepted in MCP tool calls"), "{stderr}");
+    assert!(run(false, "cli.geojson").status.success());
+}

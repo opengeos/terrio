@@ -164,6 +164,7 @@ fn stream_options(a: &Args) -> terrio::Result<Option<terrio::stream::ConvertOpti
         ..Default::default()
     };
     for (k, v) in key_values(&a.open_options)? {
+        super::check_mcp_open_option(k)?;
         if !open.set(k, v)? {
             return Err(terrio::Error::InvalidArgument(format!("unknown open option '{k}'")));
         }
@@ -336,6 +337,7 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
             ..Default::default()
         };
         for (k, v) in key_values(&a.open_options)? {
+            super::check_mcp_open_option(k)?;
             if !options.set(k, v)? {
                 return Err(terrio::Error::InvalidArgument(format!("unknown open option '{k}'")));
             }

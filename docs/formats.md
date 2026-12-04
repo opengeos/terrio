@@ -1066,7 +1066,8 @@ TLS, proxy and redirect settings as an input URL, and a path is not confined to 
 input paths are not. The driver allow-list (`TERRIO_ALLOWED_DRIVERS`) does not apply to it, and its
 errors say whether the location could be read and parsed. Services
 that pass untrusted option dictionaries (an MCP host, a web service) should allowlist the
-options they accept, and leave `XSD` out unless callers may read files and URLs.
+options they accept, and leave `XSD` out unless callers may read files and URLs. Restricted MCP tool calls
+(`terrio mcp`) refuse `XSD`; the browser UI's runs accept it.
 
 `GML_SWAP_COORDINATES` and `GML_INVERT_AXIS_ORDER_IF_LAT_LONG`, GDAL's configuration option
 names, are accepted as aliases. To fix servers that write EPSG:2176-2180 northing first under a
