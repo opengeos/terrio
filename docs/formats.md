@@ -1287,7 +1287,7 @@ same options as CLI/MCP `--oo`:
 | `WFS_PAGING_FALLBACK` | `YES` | When a page repeats the previous one because the server ignores `STARTINDEX`, warn and read the layer again with one unpaged request. `NO` makes the repeat an error. |
 | `WFS_MAX_VECTOR_BYTES` | 1073741824 | Positive retained-data estimate across selected layers, including dense attribute cells. |
 | `WFS_VERSION` | the service's | `1.0.0`, `1.1.0`, `2.0.0` or `2.0.2`, requested in GetCapabilities and replacing a `VERSION` in the URL, like GDAL's `VERSION` in the connection string. A service that answers with another version is read with a warning. |
-| `WFS_SRSNAME` | each layer's default CRS | The `SRSNAME` of GetFeature requests, also used for their `BBOX` and to check returned geometries, such as `urn:ogc:def:crs:EPSG::2180` or `EPSG:4326`. With WFS 1.0, whose `BBOX` carries no CRS, it cannot be combined with a spatial filter. |
+| `WFS_SRSNAME` | each layer's default CRS | The `SRSNAME` of GetFeature requests, also used for their `BBOX` and to check returned geometries, such as `urn:ogc:def:crs:EPSG::2180` or `EPSG:4326`. It needs WFS 1.1 or 2.0: WFS 1.0 GetFeature has no `SRSNAME` parameter and its `BBOX` carries no CRS, so a WFS 1.0 read refuses it. |
 
 WFS 1 services can cap an unpaged response; enable paging only if the server
 supports it. WFS 1 `numberOfFeatures` describes the returned page, so it is not

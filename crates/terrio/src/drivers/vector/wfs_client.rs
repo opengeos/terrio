@@ -780,9 +780,10 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
                 len == page.features.len()
                     && layer.features[start..start + len].iter().zip(&page.features).all(|(a, b)| {
                         // Attribute 0 is always gml_id (`empty_layer`): features are compared by
-                        // their identifiers, and in full only when the server gives none.
+                        // their identifiers and geometries (a server may number its identifiers
+                        // per response), and in full only when the server gives no identifiers.
                         match (a.attributes.first(), b.attributes.first()) {
-                            (Some(FieldValue::Text(a)), Some(FieldValue::Text(b))) => a == b,
+                            (Some(FieldValue::Text(x)), Some(FieldValue::Text(y))) => x == y && a.geometry == b.geometry,
                             _ => a.attributes == b.attributes && a.geometry == b.geometry,
                         }
                     })
@@ -919,9 +920,12 @@ pub(crate) fn open(source: &str, options: &VectorOpenOptions) -> Result<VectorDa
     let version = options.wfs.checked_version()?;
     let srs_name = options.wfs.checked_srs_name()?;
     let service = Service::load(source, version)?;
-    if service.version.starts_with("1.0") && srs_name.is_some() && options.spatial_filter.is_some() {
-        // A WFS 1.0 BBOX carries no CRS: the server would read it in the default SRS.
-        return Err(Error::InvalidArgument("WFS_SRSNAME with a spatial filter needs WFS 1.1 or 2.0: a WFS 1.0 BBOX carries no CRS".into()));
+    if service.version.starts_with("1.0") && srs_name.is_some() {
+        // WFS 1.0 GetFeature has no SRSNAME parameter and its BBOX carries no CRS: a server
+        // would answer in its default SRS, and the layer would be labelled with the other one.
+        return Err(Error::InvalidArgument(
+            "WFS_SRSNAME needs WFS 1.1 or 2.0: WFS 1.0 GetFeature has no SRSNAME parameter (set WFS_VERSION=1.1.0 or 2.0.0)".into(),
+        ));
     }
     let selected: Vec<_> = if options.layers.is_empty() {
         service.types.iter().collect()

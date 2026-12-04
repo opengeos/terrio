@@ -481,6 +481,12 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                                 .replace("<gml:Arc>", "<gml:Curve><gml:segments><gml:CubicSpline>")
                                 .replace("</gml:Arc>", "</gml:CubicSpline></gml:segments></gml:Curve>");
                         }
+                        if mode == "restart-ids" {
+                            // A server numbering its identifiers per response: distinct pages share them.
+                            for i in offset + 1..=offset + count {
+                                data = data.replace(&format!(r#"gml:id="roads.{i}""#), &format!(r#"gml:id="roads.{}""#, i - offset));
+                            }
+                        }
                         if mode == "repeat-no-ids" {
                             data = data.replace(r#"numberMatched="5""#, r#"numberMatched="4""#);
                             for i in 1..=5 {
@@ -654,6 +660,21 @@ fn crs84_filters_keep_longitude_latitude_order() {
         let feature = requests.iter().find(|q| q.contains("REQUEST=GetFeature")).unwrap();
         assert!(feature.contains("BBOX=9%2C49%2C12%2C52%2C"), "{feature}");
     }
+}
+
+/// Catches a page taken for a repeat by its identifiers alone: a server that numbers them per
+/// response returns distinct pages with the same identifiers, which are read as pages.
+#[test]
+fn pages_with_identifiers_numbered_per_response_are_not_repeats() {
+    let (source, _) = serve("2.0.0", "restart-ids");
+    let mut options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    options.set("WFS_PAGING", "YES").unwrap();
+    options.set("WFS_PAGE_SIZE", "2").unwrap();
+    options.wfs.paging_fallback = false;
+    let ds = terrio::open_vector(&source, &options).unwrap();
+    let names: Vec<_> = ds.layers[0].features.iter().map(|f| f.attributes[1].clone()).collect();
+    assert_eq!(names.len(), 5, "{names:?}");
+    assert_eq!(names[4], terrio::FieldValue::Text("point5".into()), "{names:?}");
 }
 
 #[test]
@@ -1233,14 +1254,16 @@ fn wfs_srsname_option_overrides_the_default_crs() {
         assert!(!page.contains("%20") && !page.contains('+'), "{page}");
     }
 
-    // A WFS 1.0 BBOX carries no CRS, so it cannot follow the override.
-    let (source, requests) = serve("1.0.0", "normal");
-    let mut legacy =
-        VectorOpenOptions { layers: vec!["roads".into()], spatial_filter: Some((10.0, 50.0, 12.0, 52.0)), ..Default::default() };
-    legacy.set("WFS_SRSNAME", "EPSG:3857").unwrap();
-    let error = terrio::open_vector(&source, &legacy).unwrap_err();
-    assert!(matches!(error, terrio::Error::InvalidArgument(_)) && error.to_string().contains("WFS 1.0"), "{error}");
-    assert!(!requests.lock().unwrap().iter().any(|q| q.contains("GetFeature")));
+    // WFS 1.0 has no SRSNAME parameter and its BBOX carries no CRS, so it cannot follow the
+    // override, with or without a spatial filter.
+    for spatial_filter in [Some((10.0, 50.0, 12.0, 52.0)), None] {
+        let (source, requests) = serve("1.0.0", "normal");
+        let mut legacy = VectorOpenOptions { layers: vec!["roads".into()], spatial_filter, ..Default::default() };
+        legacy.set("WFS_SRSNAME", "EPSG:3857").unwrap();
+        let error = terrio::open_vector(&source, &legacy).unwrap_err();
+        assert!(matches!(error, terrio::Error::InvalidArgument(_)) && error.to_string().contains("WFS 1.0"), "{error}");
+        assert!(!requests.lock().unwrap().iter().any(|q| q.contains("GetFeature")));
+    }
 
     // `set` refuses an unrecognized CRS at once; `open` refuses one assigned directly.
     let mut bad = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
