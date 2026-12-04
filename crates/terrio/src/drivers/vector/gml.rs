@@ -166,7 +166,7 @@ fn read_local_schema(path: &str) -> std::io::Result<Vec<u8>> {
     // Windows refuses to open a directory as a file ("Access is denied"): name the cause, as the
     // check of the opened handle below does where the open succeeds.
     let mut file = open.open(path).map_err(|error| match std::fs::metadata(path) {
-        Ok(metadata) if !metadata.is_file() => std::io::Error::other(format!("{NOT_A_FILE} ({error})")),
+        Ok(metadata) if !metadata.is_file() => std::io::Error::new(error.kind(), format!("{NOT_A_FILE} ({error})")),
         _ => error,
     })?;
     let metadata = file.metadata()?;
