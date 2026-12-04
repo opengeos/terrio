@@ -429,10 +429,11 @@ enum SridPrefix {
 fn ewkt_prefix_srid(text: &str) -> SridPrefix {
     let code = match super::wkt::split_srid_prefix(text) {
         None => return SridPrefix::Absent,
-        Some((code, Some(_))) => code.trim(),
+        Some((code, Some(_))) => code,
         Some((_, None)) => return SridPrefix::Malformed,
     };
-    // Digits only: `u32` parsing alone also takes a `+` sign, which PostGIS refuses.
+    // Digits only, as PostGIS reads the prefix: no sign (`u32` parsing alone takes `+`) and no
+    // whitespace around the code.
     if code.is_empty() || !code.bytes().all(|b| b.is_ascii_digit()) {
         return SridPrefix::Malformed;
     }
@@ -1070,6 +1071,7 @@ mod tests {
             "WKT\nSRID=2180.0;POINT (1 2)\n",
             "WKT\nSRID=abc;POINT (1 2)\n",
             "WKT\nSRID=+2180;POINT (1 2)\n",
+            "WKT\nSRID= 2180;POINT (1 2)\n",
             "WKT\nSRID=99999999999;POINT (1 2)\n",
             // The second row does not parse, but its prefix still declares a bad SRID.
             "WKT\nSRID=2180;POINT (1 2)\nSRID=abcPOINT (3 4)\n",
