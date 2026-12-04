@@ -814,7 +814,7 @@ impl Tee {
     /// matched in tags, and any closing tag closes the innermost element.
     fn cut_element(&mut self, depth: usize) -> Result<bool> {
         let start = self.out.len();
-        let mut scan = Scan { at: start, open: 1, depth };
+        let mut scan = Scan { at: start, open: 1, depth, resume: None };
         // Text is copied in steps that grow, so that little is copied beyond the end tag.
         let mut step = 512;
         loop {
@@ -856,6 +856,9 @@ struct Scan {
     at: usize,
     open: usize,
     depth: usize,
+    /// For markup at `at` that the text read so far does not end: where the search for its end
+    /// goes on, and the quote a tag has open there, so that no byte is searched twice.
+    resume: Option<(usize, Option<u8>)>,
 }
 
 impl Scan {
@@ -871,6 +874,7 @@ impl Scan {
             let i = self.at + lt;
             self.at = i;
             let Some(&kind) = text.get(i + 1) else { return Ok(None) };
+            let (from, quote) = self.resume.take().unwrap_or((i + 1, None));
             let end = match kind {
                 b'!' => {
                     let Some(&bang) = text.get(i + 2) else { return Ok(None) };
@@ -881,10 +885,14 @@ impl Scan {
                     };
                     // As `quick_xml` ends them: at the first `>` after `--` (`]]`), at least
                     // `<!---->` long for a comment.
-                    let found = memchr::memchr_iter(b'>', &text[i + 2..])
-                        .map(|j| i + 2 + j)
+                    let from = from.max(i + 2);
+                    let found = memchr::memchr_iter(b'>', &text[from..])
+                        .map(|j| from + j)
                         .find(|&j| j >= i + 4 && &text[j - 2..j] == close && (bang == b'[' || j - i > 5));
-                    let Some(j) = found else { return Ok(None) };
+                    let Some(j) = found else {
+                        self.resume = Some((text.len(), None));
+                        return Ok(None);
+                    };
                     let prefix: &[u8] = if bang == b'-' { b"<!--" } else { b"<![CDATA[" };
                     if !text[i..=j].starts_with(prefix) {
                         return Err(ill("unsupported markup in a feature"));
@@ -892,15 +900,19 @@ impl Scan {
                     j
                 }
                 b'?' => {
-                    let found = memchr::memchr_iter(b'>', &text[i + 2..]).map(|j| i + 2 + j).find(|&j| text[j - 1] == b'?');
-                    let Some(j) = found else { return Ok(None) };
+                    let from = from.max(i + 2);
+                    let found = memchr::memchr_iter(b'>', &text[from..]).map(|j| from + j).find(|&j| text[j - 1] == b'?');
+                    let Some(j) = found else {
+                        self.resume = Some((text.len(), None));
+                        return Ok(None);
+                    };
                     j
                 }
                 _ => {
                     // A tag, its quoted values skipped.
-                    let mut quote = None;
+                    let mut quote = quote;
                     let mut found = None;
-                    for j in memchr::memchr3_iter(b'>', b'\'', b'"', &text[i + 1..]).map(|j| i + 1 + j) {
+                    for j in memchr::memchr3_iter(b'>', b'\'', b'"', &text[from..]).map(|j| from + j) {
                         match (quote, text[j]) {
                             (None, b'>') => {
                                 found = Some(j);
@@ -911,7 +923,10 @@ impl Scan {
                             _ => {}
                         }
                     }
-                    let Some(j) = found else { return Ok(None) };
+                    let Some(j) = found else {
+                        self.resume = Some((text.len(), quote));
+                        return Ok(None);
+                    };
                     if kind == b'/' {
                         self.open -= 1;
                         if self.open == 0 {
@@ -1219,6 +1234,16 @@ mod tests {
         for options in option_variants() {
             assert_same(&write(&dir, "markup.gml", markup.as_bytes()), &options);
         }
+        // Markup many read buffers long (a CDATA section, a comment, a processing instruction and
+        // a quoted value), each searched once.
+        let long = "x>]-?".repeat(1 << 20);
+        let big = format!(
+            r#"<wfs:FeatureCollection {NS}><wfs:member><t:a note="{long}"><!--{long}--><?pi {long}?><t:name><![CDATA[{long}]]></t:name><t:g>{}</t:g></t:a></wfs:member></wfs:FeatureCollection>"#,
+            polygon(urn, 1.0)
+        );
+        let started = std::time::Instant::now();
+        assert_same(&write(&dir, "big.gml", big.as_bytes()), &Default::default());
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
         let (layers, _, _) = streamed(&write(&dir, "markup.gml", markup.as_bytes()), &Default::default()).unwrap();
         assert!(layers.contains("</t:a>399"), "{}", &layers[..300]);
     }
