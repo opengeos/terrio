@@ -192,11 +192,10 @@ fn stream_options(a: &Args) -> terrio::Result<Option<terrio::stream::ConvertOpti
     } else if a.minzoom.is_some() || a.maxzoom.is_some() {
         return Ok(None);
     }
-    // An output only vector data is written to (a vector format, not a raster one) reports the
-    // options it refuses now, before the input is read; for other outputs the whole conversion
-    // reports them once the input turns out to be vector data.
-    let vector_only = out_driver.is_some()
-        && a.format.as_deref().map_or_else(|| RasterDriver::for_extension(&a.output), RasterDriver::from_name).is_none();
+    // An output only vector data is written to reports the options it refuses now, before the
+    // input is read; for other outputs the whole conversion reports them once the input turns
+    // out to be vector data.
+    let vector_only = VectorDriver::is_vector_only_output(a.format.as_deref(), &a.output);
     match write.set_creation_options(&a.output, key_values(&a.creation_options)?) {
         Err(e) if vector_only => return Err(e),
         Err(_) => return Ok(None),

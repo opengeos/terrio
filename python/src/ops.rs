@@ -647,13 +647,11 @@ fn convert(
     };
     // The layer creation options, set when the input is a vector dataset.
     let layer_options = |o: &mut VectorWriteOptions| o.set_creation_options(dst, creation_options.iter().map(|(k, v)| (k, v)));
-    // An output only a vector dataset can be written to (a vector format, not a raster one)
-    // refuses its options before the input is read. Other outputs check them once the input
-    // turns out to be a vector dataset, so a raster input reports its own errors.
-    let raster_output = format.map_or_else(|| terrio::formats::RasterDriver::for_extension(dst), terrio::formats::RasterDriver::from_name);
-    if raster_output.is_none()
+    // An output only a vector dataset can be written to refuses its options before the input is
+    // read. Other outputs check them once the input turns out to be a vector dataset, so a
+    // raster input reports its own errors.
+    if VectorDriver::is_vector_only_output(format, dst)
         && let Some(o) = &vector_write
-        && o.driver.or_else(|| VectorDriver::for_extension(dst)).is_some()
     {
         layer_options(&mut o.clone()).py()?;
     }

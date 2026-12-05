@@ -157,7 +157,7 @@ def test_convert_refuses_options_before_reading_the_input(tmp_path):
         terrio.convert(str(missing), str(tmp_path / "out.csv"), options={"NO_SUCH_OPTION": "1"})
 
 
-def test_raster_options_to_an_unknown_output_are_not_layer_options(tmp_path):
+def test_unknown_output_format_is_reported_before_layer_options(tmp_path):
     """A raster input to an output of no known format reports the format, not its options.
 
     Args:
