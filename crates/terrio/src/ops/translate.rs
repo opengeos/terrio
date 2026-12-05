@@ -354,6 +354,52 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
     Ok(Geometry { win, size: (ow, oh), gt, rects })
 }
 
+/// The default-domain dataset items a translation copies from `items`, as `gdal_translate`
+/// (GDAL 3.13.3, `GDALTranslate`) copies them: all of them, but terrio's own (`TERRIO#`) and the
+/// subdatasets, which the PAM writers leave out too, and
+///
+/// - `TIFFTAG_MINSAMPLEVALUE` and `TIFFTAG_MAXSAMPLEVALUE` when the values may change (`-ot`, even
+///   to the source's type, `-scale` or `-exponent`);
+/// - `NITF_BLOCKA_*` when the georeferencing changes: a window other than the whole raster
+///   (`-srcwin`, `-projwin`) or assigned bounds (`-a_ullr`), but not a resized output;
+/// - `NODATA_VALUES` unless the output has every band in order;
+/// - `CACHE_PATH` (the WMS driver's cache) unless the source is copied as it is (`copy`):
+///   gdal_translate then copies it with the driver's `CreateCopy`, not through its virtual dataset.
+///
+/// `whole` tells whether the source window is the whole raster (of the level read, with
+/// `-ovr`), `in_order` whether the output has every band of the source in order.
+fn translated_items(items: &[(String, String)], o: &TranslateOptions, whole: bool, in_order: bool, copy: bool) -> Vec<(String, String)> {
+    let values_change = o.output_type.is_some() || o.scale.is_some() || o.exponent.is_some();
+    let georeferencing_changes = !whole || o.assign_ullr.is_some();
+    let starts = |k: &str, prefix: &str| k.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix));
+    crate::drivers::common::pam_dataset_items(items)
+        .filter(|(k, _)| {
+            !(values_change && (k.eq_ignore_ascii_case("TIFFTAG_MINSAMPLEVALUE") || k.eq_ignore_ascii_case("TIFFTAG_MAXSAMPLEVALUE"))
+                || georeferencing_changes && starts(k, "NITF_BLOCKA_")
+                || !copy && k.eq_ignore_ascii_case("CACHE_PATH")
+                || !in_order && k.eq_ignore_ascii_case("NODATA_VALUES"))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether `gdal_translate` copies the source as it is, with the output driver's `CreateCopy`
+/// (GDAL 3.13.3): every band in order, the whole raster at its own size from the resolution
+/// `RasterIO` chooses, its values and georeferencing unchanged.
+fn copies_as_is(o: &TranslateOptions, whole: bool, in_order: bool, overview: OverviewSelection) -> bool {
+    whole
+        && in_order
+        && overview == OverviewSelection::Auto
+        && o.output_type.is_none()
+        && o.scale.is_none()
+        && o.exponent.is_none()
+        && o.out_size.is_none()
+        && o.resolution.is_none()
+        && o.assign_nodata.is_none()
+        && o.assign_srs.is_none()
+        && o.assign_ullr.is_none()
+}
+
 /// Copies a window of a raster to a new one, optionally resized, rescaled, retyped and with new
 /// georeferencing, as `gdal_translate` does.
 ///
@@ -507,7 +553,10 @@ fn translate_pixels(ds: &RasterDataset, o: &TranslateOptions, pixels: Option<Ras
         && matches!(out_type, DataType::I16 | DataType::I32 | DataType::F32 | DataType::F64)
         && bands.len().is_multiple_of(2)
         && bands.as_chunks::<2>().0.iter().all(|p| p[0] % 2 == 1 && p[1] == p[0] + 1);
-    res.raster.metadata = ds.raster.metadata.iter().filter(|(k, _)| k == "AREA_OR_POINT").cloned().collect();
+    let whole = win == (0., 0., w, h);
+    let in_order = bands.iter().copied().eq(1..=r.bands);
+    let copy = copies_as_is(o, whole, in_order, OverviewSelection::Auto);
+    res.raster.metadata = translated_items(&ds.raster.metadata, o, whole, in_order, copy);
     res.band_metadata = if res.complex {
         bands.as_chunks::<2>().0.iter().map(|p| ds.band_metadata.get((p[0] - 1) / 2).cloned().unwrap_or_default()).collect()
     } else if ds.complex {
@@ -724,6 +773,8 @@ struct LazyRead {
     sample_bits: Option<u16>,
     /// The conversion of the values read: type, nodata and georeferencing.
     values: TranslateOptions,
+    /// The output's dataset items ([`translated_items`]), the same for every strip of rows.
+    metadata: Vec<(String, String)>,
 }
 
 impl LazyRead {
@@ -758,7 +809,9 @@ impl LazyRead {
                 g
             })
             .collect();
-        translate_owned(resized, &self.values)
+        let mut out = translate_owned(resized, &self.values)?;
+        out.raster.metadata.clone_from(&self.metadata);
+        Ok(out)
     }
 
     /// The header of the whole output, of `oh` rows, from `first`, its first rows (their pixels
@@ -896,6 +949,12 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     };
     let (ow, oh) = geom.size;
     let (x, y, xs, ys) = geom.win;
+    // The dataset items, as the source (or the level read alone) has them: a level or a window
+    // read may not carry them all.
+    let whole_window = geom.win == (0.0, 0.0, level_header.raster.cols as f64, level_header.raster.rows as f64);
+    let in_order = bands.iter().copied().eq(1..=count);
+    let copy_as_is = copies_as_is(o, whole_window, in_order, overview);
+    let metadata = translated_items(&level_header.raster.metadata, o, whole_window, in_order, copy_as_is);
     // The window within the raster, mapped onto the whole output (or, with `-tr` and resampling,
     // most of its last row or column): the window of the output requested from the source, as
     // `gdal_translate`'s VRT source requests it (`VRTSimpleSource::GetSrcDstWindow`), possibly
@@ -944,18 +1003,19 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
                 "palette Average/RMS translation does not support partial output coverage, scaling or changing the output type".into(),
             ));
         }
-        return match level {
+        let mut out = match level {
             Some(i) => {
                 let (lw, lh) = overviews[i];
                 let ds = src.read_window(crate::Window::full(lw, lh), &crate::WindowOptions { bands: Vec::new(), overview: Some(i) })?;
-                translate_owned(ds, &level_options)
+                translate_owned(ds, &level_options)?
             }
             None => match src.dataset() {
-                Some(ds) => translate(ds, o),
-                None => translate_owned(src.read()?, o),
+                Some(ds) => translate(ds, o)?,
+                None => translate_owned(src.read()?, o)?,
             },
-        }
-        .map(Planned::Translated);
+        };
+        out.raster.metadata = metadata;
+        return Ok(Planned::Translated(out));
     }
     // The request in full-resolution pixels, which `read_resampled` scales to a level read
     // alone as `gdal_translate -ovr` does, rounding it there as the VRT source does.
@@ -1019,7 +1079,7 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
             }
         })
         .flatten();
-    Ok(Planned::Read(LazyRead { read, together, gt: geom.gt, gcps, whole, by_strips, copy, sample_bits, values }))
+    Ok(Planned::Read(LazyRead { read, together, gt: geom.gt, gcps, whole, by_strips, copy, sample_bits, values, metadata }))
 }
 
 /// A value within 0.001 of a whole number, rounded to it, as `gdal_translate`'s VRT source rounds
@@ -1595,6 +1655,94 @@ mod tests {
         assert!(!src.reads_by_window());
         let o = TranslateOptions { src_win: Some((2.0, 3.0, 10.0, 8.0)), bands: vec![2], ..Default::default() };
         assert!(matches!(plan_lazy(&mut src, &o, OverviewSelection::Auto).unwrap(), Planned::Read(r) if r.copy && !r.together));
+    }
+
+    /// Dataset items exercising each of `gdal_translate`'s rules.
+    const ITEMS: [(&str, &str); 7] = [
+        ("DS_KEY", "ds_value"),
+        ("TIFFTAG_MINSAMPLEVALUE", "1"),
+        ("TIFFTAG_MAXSAMPLEVALUE", "2"),
+        ("NITF_BLOCKA_X", "b"),
+        ("CACHE_PATH", "/c"),
+        ("NODATA_VALUES", "0 0"),
+        ("AREA_OR_POINT", "Point"),
+    ];
+
+    /// Each case's options and the items `gdal_translate` leaves out of its output.
+    fn item_cases() -> Vec<(&'static str, TranslateOptions, Vec<&'static str>)> {
+        let values = vec!["TIFFTAG_MINSAMPLEVALUE", "TIFFTAG_MAXSAMPLEVALUE", "CACHE_PATH"];
+        vec![
+            ("copy", TranslateOptions::default(), vec![]),
+            ("-ot Float64", TranslateOptions { output_type: Some(DataType::F64), ..Default::default() }, values.clone()),
+            ("-ot Float32 (the source's)", TranslateOptions { output_type: Some(DataType::F32), ..Default::default() }, values.clone()),
+            ("-scale", TranslateOptions { scale: Some(Scale::default()), ..Default::default() }, values),
+            ("-a_nodata", TranslateOptions { assign_nodata: Some(Some(5.0)), ..Default::default() }, vec!["CACHE_PATH"]),
+            (
+                "-srcwin",
+                TranslateOptions { src_win: Some((1.0, 1.0, 10.0, 10.0)), ..Default::default() },
+                vec!["NITF_BLOCKA_X", "CACHE_PATH"],
+            ),
+            (
+                "-projwin",
+                TranslateOptions { proj_win: Some((110.0, 190.0, 210.0, 90.0)), ..Default::default() },
+                vec!["NITF_BLOCKA_X", "CACHE_PATH"],
+            ),
+            (
+                "-outsize",
+                TranslateOptions { out_size: Some((Size::Pixels(16), Size::Pixels(16))), ..Default::default() },
+                vec!["CACHE_PATH"],
+            ),
+            (
+                "-a_ullr",
+                TranslateOptions { assign_ullr: Some((0.0, 10.0, 10.0, 0.0)), ..Default::default() },
+                vec!["NITF_BLOCKA_X", "CACHE_PATH"],
+            ),
+            ("-b 1", TranslateOptions { bands: vec![1], ..Default::default() }, vec!["NODATA_VALUES", "CACHE_PATH"]),
+            ("-b 2 -b 1", TranslateOptions { bands: vec![2, 1], ..Default::default() }, vec!["NODATA_VALUES", "CACHE_PATH"]),
+        ]
+    }
+
+    /// The source's dataset items are copied as `gdal_translate` of GDAL 3.13.3 copies them
+    /// (measured on VRT, ERDAS Imagine and JPEG 2000 sources, copied to GeoTIFF and ENVI), but
+    /// for terrio's own items and the subdatasets.
+    #[test]
+    fn dataset_items_are_copied_as_gdal_translate_copies_them() {
+        let mut d = ds(32, 32);
+        d.raster.metadata = ITEMS.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        d.raster.metadata.push(("TERRIO#BAND_1_SCALE".into(), "2".into()));
+        d.raster.metadata.push(("SUBDATASET_1_NAME".into(), "x".into()));
+        d.raster.metadata.push(("SUBDATASET_1_DESC".into(), "y".into()));
+        for (case, o, dropped) in item_cases() {
+            let expected: Vec<(String, String)> =
+                ITEMS.iter().filter(|(k, _)| !dropped.contains(k)).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            assert_eq!(translate(&d, &o).unwrap().raster.metadata, expected, "{case}");
+        }
+    }
+
+    /// A translate read by window, whole or written by strips, copies the items the translate of
+    /// the raster in memory copies.
+    #[test]
+    fn dataset_items_agree_read_whole_by_window_and_by_strips() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let mut d = ds(32, 32);
+        d.raster.metadata = ITEMS.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let source = at("items.tif");
+        crate::write_raster_dataset(&d, &source, &Default::default()).unwrap();
+        let whole = crate::open_raster(&source).unwrap();
+        assert!(whole.raster.metadata.iter().any(|(k, _)| k == "DS_KEY"), "{:?}", whole.raster.metadata);
+        for (case, o, dropped) in item_cases() {
+            let expected = translate(&whole, &o).unwrap().raster.metadata;
+            assert!(expected.iter().any(|(k, _)| k == "DS_KEY") && !expected.iter().any(|(k, _)| dropped.contains(&k.as_str())), "{case}");
+            let mut src = crate::open_raster_lazy(&source).unwrap();
+            assert_eq!(translate_lazy(&mut src, &o, OverviewSelection::Auto).unwrap().raster.metadata, expected, "{case}");
+            let strips = at("strips.tif");
+            write_lazy(&mut src, &o, OverviewSelection::Auto, &strips, &Default::default(), Some(3)).unwrap();
+            let written = crate::open_raster(&strips).unwrap().raster.metadata;
+            let written_whole = at("whole.tif");
+            crate::write_raster_dataset(&translate(&whole, &o).unwrap(), &written_whole, &Default::default()).unwrap();
+            assert_eq!(written, crate::open_raster(&written_whole).unwrap().raster.metadata, "{case}");
+        }
     }
 
     #[test]

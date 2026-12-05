@@ -1028,6 +1028,19 @@ terrio translate INPUT OUTPUT [options]
 (`--ovr`), `--a-nodata`, `--a-srs`, `--a-ullr`, and the output format options. Type conversion
 rounds and clamps as GDAL does.
 
+The input's dataset metadata items (its default domain) are copied to outputs that can store them
+(GeoTIFF's `GDAL_METADATA` tag, a PAM `.aux.xml` sidecar, and so on), as `gdal_translate` copies
+them, whether the output is made whole or written by strips: terrio's own `TERRIO#` items and
+subdataset names are left out. As GDAL 3.13.3 does, `TIFFTAG_MINSAMPLEVALUE` and
+`TIFFTAG_MAXSAMPLEVALUE` are dropped when `--ot` (even to the input's type), `--scale` or
+`--exponent` is given; `NITF_BLOCKA_*` items when `--srcwin`, `--projwin` or `--a-ullr` changes the
+georeferencing (a resized output keeps them); `NODATA_VALUES` unless every band is kept in order;
+and the WMS driver's `CACHE_PATH` unless the input is copied as it is (no option that changes the
+values, the grid, the bands or the georeferencing, and `--overview AUTO`). `--a-nodata` and
+`--outsize` alone change no dataset item. `gdal_translate` has no option to leave the items out
+(`-nomd` is `gdalwarp`'s), so neither has `translate`. Band descriptions and band items are copied
+as before; band `STATISTICS_*` items are dropped when the values or the grid change.
+
 A window read at its own size is copied pixel for pixel only on whole-pixel offsets, or by
 `nearest` from the pixel holding each output pixel's centre (a `--projwin` read by `nearest` starts
 on a whole pixel). At a fractional offset it is resampled there by `-r`, its kernels and areas
