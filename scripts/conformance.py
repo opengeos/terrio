@@ -3719,7 +3719,9 @@ def suite_png_jpeg_reads(ctx):
                   "raster, a single-band window, every overview (GetOverview) and a window of the first, "
                   "for baseline and progressive grayscale, 4:2:0, 4:2:2, 4:4:0, 4:4:4 and restart-interval "
                   "JPEGs (odd, threshold and strip sizes), progressive JPEGs with omitted or unrefined scans "
-                  "(libjpeg block smoothing), 1 to 16-bit gray, gray+alpha, RGB, RGBA, palette+tRNS and Adam7 "
+                  "(libjpeg block smoothing), restart intervals cut short by a following SOS, DHT or EOI and "
+                  "restart markers renumbered ahead or behind (libjpeg's resynchronization, with its warning "
+                  "required), 1 to 16-bit gray, gray+alpha, RGB, RGBA, palette+tRNS and Adam7 "
                   "PNGs, a PNG with .ovr and .msk and a JPEG with .ovr. GDAL writes the inputs except the "
                   "committed cjpeg/jpegtran fixtures and the Adam7 PNG; the file set is compared as a set.")
     missing = missing_modules("terrio", "numpy", "osgeo")

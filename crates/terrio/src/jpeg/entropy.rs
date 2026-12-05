@@ -1,15 +1,23 @@
 // SPDX-FileCopyrightText: Copyright (C) 1995-1997, Thomas G. Lane.
 // SPDX-FileCopyrightText: Copyright (C) 1999, Ken Murchison.
 // SPDX-FileCopyrightText: Copyright (C) 2015-2016, 2018-2022, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 1991-1998, Thomas G. Lane.
+// SPDX-FileCopyrightText: Copyright (C) 2012, 2015, 2022, 2024, 2026, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 1991-1997, Thomas G. Lane.
+// SPDX-FileCopyrightText: Copyright (C) 2009-2011, 2016, 2018-2019, 2022, D. R. Commander.
+// SPDX-FileCopyrightText: Copyright (C) 2018, Matthias Räncker.
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT AND IJG
 //
 // Derived from (translated to Rust and modified):
 //   libjpeg-turbo 3.2.1:
 //     src/jdphuff.c
+//     src/jdmarker.c (read_restart_marker, next_marker, jpeg_resync_to_restart)
+//     src/jdhuff.c (jpeg_fill_bit_buffer, process_restart: the insufficient-data flag)
 
 //! Huffman entropy decoding: the tables, the bit readers over a slice and over a
-//! [`super::source::SourceHandle`], and the sequential and progressive (`jdphuff.c`) block decoders.
+//! [`super::source::SourceHandle`], restart marker resynchronization (`jdmarker.c`), and the
+//! sequential and progressive (`jdphuff.c`) block decoders.
 
 use super::*;
 
@@ -73,11 +81,19 @@ pub(super) struct Bits<'a> {
     pub(super) count: u32,
     /// A marker was reached: zero bits follow, as libjpeg supplies.
     pub(super) marker: bool,
+    /// How many of the low `count` bits of `acc` are those zero bits.
+    pub(super) pad: u32,
+    /// libjpeg's `insufficient_data`: a zero bit past the marker was consumed. MCUs that start
+    /// while it is set are not decoded (they keep their coefficients) until a restart moves
+    /// past a marker.
+    pub(super) insufficient: bool,
+    /// The number (0-7) of the next expected `RSTn` marker.
+    pub(super) next_restart: u8,
 }
 
 impl<'a> Bits<'a> {
     pub(super) fn new(data: &'a [u8], pos: usize) -> Self {
-        Self { data, pos, acc: 0, count: 0, marker: false }
+        Self { data, pos, acc: 0, count: 0, marker: false, pad: 0, insufficient: false, next_restart: 0 }
     }
 
     pub(super) fn fill(&mut self) {
@@ -99,6 +115,9 @@ impl<'a> Bits<'a> {
                     None => self.marker = true,
                 }
             }
+            if self.marker {
+                self.pad += 8;
+            }
             self.acc |= (byte as u64) << (56 - self.count);
             self.count += 8;
         }
@@ -114,6 +133,10 @@ impl<'a> Bits<'a> {
     pub(super) fn skip(&mut self, n: u32) {
         self.acc <<= n;
         self.count -= n;
+        if self.count < self.pad {
+            self.pad = self.count;
+            self.insufficient = true;
+        }
     }
 
     pub(super) fn bits(&mut self, n: u32) -> u32 {
@@ -151,18 +174,133 @@ impl<'a> Bits<'a> {
         if v < 1 << (s - 1) { v - (1 << s) + 1 } else { v }
     }
 
-    /// Moves past a restart marker, discarding the remaining bits.
-    pub(super) fn restart(&mut self) {
+    /// Ends a restart interval as libjpeg's `process_restart` does: discards the remaining bits
+    /// and reads the expected `RSTn` marker, or resynchronizes with [`read_restart_marker`].
+    pub(super) fn restart(&mut self) -> Result<()> {
         self.acc = 0;
         self.count = 0;
-        self.marker = false;
-        while self.pos + 1 < self.data.len() {
-            if self.data[self.pos] == 0xff && (0xd0..=0xd7).contains(&self.data[self.pos + 1]) {
-                self.pos += 2;
-                return;
+        self.pad = 0;
+        let mut next = self.next_restart;
+        let left = read_restart_marker(self, &mut next)?;
+        self.next_restart = next;
+        end_restart(left, &mut self.marker, &mut self.insufficient);
+        Ok(())
+    }
+}
+
+impl MarkerInput for Bits<'_> {
+    fn find_marker(&mut self) -> Result<u8> {
+        loop {
+            match self.data.get(self.pos) {
+                None => return Ok(EOI),
+                Some(0xff) => {}
+                Some(_) => {
+                    // Entropy bytes the decoder did not use: skip to the next `0xFF`.
+                    let rest = &self.data[self.pos..];
+                    self.pos += rest.iter().position(|&b| b == 0xff).unwrap_or(rest.len());
+                    continue;
+                }
             }
-            self.pos += 1;
+            match self.data.get(self.pos + 1) {
+                None => return Ok(EOI),
+                // A fill byte: the marker starts at the last `0xFF`.
+                Some(0xff) => self.pos += 1,
+                // A stuffed zero byte.
+                Some(0x00) => self.pos += 2,
+                Some(&code) => return Ok(code),
+            }
         }
+    }
+
+    fn consume_marker(&mut self) {
+        self.pos = (self.pos + 2).min(self.data.len());
+    }
+}
+
+/// The `EOI` marker code, which libjpeg's data source managers supply at the end of the data.
+const EOI: u8 = 0xd9;
+/// The first restart marker code, `RST0`.
+const RST0: u8 = 0xd0;
+/// The first frame marker code, `SOF0`: lower codes are not valid markers.
+const SOF0: u8 = 0xc0;
+
+/// What libjpeg's `jpeg_resync_to_restart` does with a marker found where a restart marker was
+/// expected (libjpeg-turbo 3.2.1, `src/jdmarker.c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Resync {
+    /// Discard the marker and decode the bytes after it (libjpeg's action 1): a restart marker
+    /// more than two counts from the expected one.
+    Discard,
+    /// Discard the marker, scan to the next one and decide again (action 2): an invalid marker
+    /// code (below `SOF0`) or a restart marker one or two counts behind the expected one.
+    ScanForward,
+    /// Leave the marker unread (action 3): a valid non-restart marker (`SOS`, `DHT`, `EOI`, ...)
+    /// or a restart marker one or two counts ahead. The interval then decodes as an empty
+    /// segment, so a following scan is not overrun and a missed `RSTn` costs one interval.
+    Leave,
+}
+
+/// libjpeg's `jpeg_resync_to_restart` decision for `marker` when `RST{desired}` was expected.
+pub(super) fn resync_action(marker: u8, desired: u8) -> Resync {
+    let rst = |offset: u8| RST0 + (desired.wrapping_add(offset) & 7);
+    if marker < SOF0 {
+        Resync::ScanForward
+    } else if !(RST0..=RST0 + 7).contains(&marker) || marker == rst(1) || marker == rst(2) {
+        // A valid non-restart marker, or one of the next two expected restart markers.
+        Resync::Leave
+    } else if marker == rst(7) || marker == rst(6) {
+        Resync::ScanForward
+    } else {
+        Resync::Discard
+    }
+}
+
+/// The input of a bit reader as libjpeg's marker reader sees it at a restart.
+pub(super) trait MarkerInput {
+    /// libjpeg's `next_marker`: skips entropy bytes, stuffed `0xFF 0x00` pairs and `0xFF` fill
+    /// bytes to the next marker and returns its code, leaving the input at the marker's `0xFF`.
+    /// The end of the data reads as `EOI`.
+    fn find_marker(&mut self) -> Result<u8>;
+    /// Moves past the marker [`Self::find_marker`] stopped at.
+    fn consume_marker(&mut self);
+}
+
+/// libjpeg's `read_restart_marker` with its default `jpeg_resync_to_restart` (libjpeg-turbo
+/// 3.2.1, `src/jdmarker.c`): reads the next marker, consumes it when it is `RST{next_restart}`
+/// and otherwise resynchronizes as [`resync_action`] decides, then advances `next_restart`.
+/// Returns whether a marker was left unread, in front of the next interval.
+pub(super) fn read_restart_marker(input: &mut impl MarkerInput, next_restart: &mut u8) -> Result<bool> {
+    let desired = *next_restart;
+    let mut marker = input.find_marker()?;
+    let left = if marker == RST0 + desired {
+        input.consume_marker();
+        false
+    } else {
+        loop {
+            match resync_action(marker, desired) {
+                Resync::Discard => {
+                    input.consume_marker();
+                    break false;
+                }
+                Resync::ScanForward => {
+                    input.consume_marker();
+                    marker = input.find_marker()?;
+                }
+                Resync::Leave => break true,
+            }
+        }
+    };
+    *next_restart = (desired + 1) & 7;
+    Ok(left)
+}
+
+/// The bit reader state after [`read_restart_marker`], as libjpeg's `process_restart` leaves it:
+/// a marker left unread stops the reader (zero bits follow) and keeps `insufficient` as it was,
+/// so the interval after a truncated one stays empty; otherwise decoding resumes.
+fn end_restart(left: bool, marker: &mut bool, insufficient: &mut bool) {
+    *marker = left;
+    if !left {
+        *insufficient = false;
     }
 }
 
@@ -174,13 +312,28 @@ pub(super) struct StreamBits {
     pub(super) buf_len: usize,
     pub(super) acc: u64,
     pub(super) count: u32,
+    /// As [`Bits::marker`], [`Bits::pad`], [`Bits::insufficient`] and [`Bits::next_restart`].
     pub(super) marker: bool,
+    pub(super) pad: u32,
+    pub(super) insufficient: bool,
+    pub(super) next_restart: u8,
 }
 
 impl StreamBits {
     pub(super) fn new(start_offset: u64, buf_cap: usize) -> Result<Self> {
         let buf = zeroed(&[buf_cap.max(64)], "a JPEG scan buffer")?;
-        Ok(Self { file_pos: start_offset, buf, buf_pos: 0, buf_len: 0, acc: 0, count: 0, marker: false })
+        Ok(Self {
+            file_pos: start_offset,
+            buf,
+            buf_pos: 0,
+            buf_len: 0,
+            acc: 0,
+            count: 0,
+            marker: false,
+            pad: 0,
+            insufficient: false,
+            next_restart: 0,
+        })
     }
 
     pub(super) fn reset(&mut self, start_offset: u64) {
@@ -190,6 +343,9 @@ impl StreamBits {
         self.acc = 0;
         self.count = 0;
         self.marker = false;
+        self.pad = 0;
+        self.insufficient = false;
+        self.next_restart = 0;
     }
 
     pub(super) fn ensure_two(&mut self, handle: &mut SourceHandle<'_>) -> Result<()> {
@@ -232,6 +388,9 @@ impl StreamBits {
                     }
                 }
             }
+            if self.marker {
+                self.pad += 8;
+            }
             self.acc |= (byte as u64) << (56 - self.count);
             self.count += 8;
         }
@@ -250,6 +409,10 @@ impl StreamBits {
     pub(super) fn skip(&mut self, n: u32) {
         self.acc <<= n;
         self.count -= n;
+        if self.count < self.pad {
+            self.pad = self.count;
+            self.insufficient = true;
+        }
     }
 
     #[inline]
@@ -288,40 +451,56 @@ impl StreamBits {
         Ok(if v < 1 << (s - 1) { v - (1 << s) + 1 } else { v })
     }
 
-    /// Advances past the next restart marker (`0xFF 0xD0..=0xD7`), discarding buffered bits.
+    /// As [`Bits::restart`].
     pub(super) fn restart(&mut self, handle: &mut SourceHandle<'_>) -> Result<()> {
         self.acc = 0;
         self.count = 0;
-        self.marker = false;
+        self.pad = 0;
+        let mut next = self.next_restart;
+        let left = read_restart_marker(&mut StreamInput { bits: self, handle }, &mut next)?;
+        self.next_restart = next;
+        end_restart(left, &mut self.marker, &mut self.insufficient);
+        Ok(())
+    }
+}
+
+/// A [`StreamBits`] with the handle it reads from, for [`read_restart_marker`].
+struct StreamInput<'b, 'h, 'a> {
+    bits: &'b mut StreamBits,
+    handle: &'h mut SourceHandle<'a>,
+}
+
+impl MarkerInput for StreamInput<'_, '_, '_> {
+    fn find_marker(&mut self) -> Result<u8> {
+        let bits = &mut *self.bits;
         loop {
-            if self.buf_pos + 1 >= self.buf_len {
-                self.ensure_two(handle)?;
+            if bits.buf_pos + 1 >= bits.buf_len {
+                // Refilling keeps a final `0xFF` in the buffer, so a marker left unread stays
+                // where `fill` finds it.
+                bits.ensure_two(self.handle)?;
             }
-            if self.buf_pos >= self.buf_len {
-                return Ok(());
+            if bits.buf_pos >= bits.buf_len {
+                return Ok(EOI);
             }
-            if self.buf[self.buf_pos] == 0xff {
-                self.buf_pos += 1;
-                loop {
-                    if self.buf_pos >= self.buf_len {
-                        self.ensure_two(handle)?;
-                        if self.buf_pos >= self.buf_len {
-                            return Ok(());
-                        }
-                    }
-                    let m = self.buf[self.buf_pos];
-                    self.buf_pos += 1;
-                    if m != 0xff {
-                        if (0xd0..=0xd7).contains(&m) {
-                            return Ok(());
-                        }
-                        break;
-                    }
-                }
-            } else {
-                self.buf_pos += 1;
+            if bits.buf[bits.buf_pos] != 0xff {
+                bits.buf_pos += 1;
+                continue;
+            }
+            if bits.buf_pos + 1 >= bits.buf_len {
+                return Ok(EOI);
+            }
+            match bits.buf[bits.buf_pos + 1] {
+                // A fill byte: the marker starts at the last `0xFF`.
+                0xff => bits.buf_pos += 1,
+                // A stuffed zero byte.
+                0x00 => bits.buf_pos += 2,
+                code => return Ok(code),
             }
         }
+    }
+
+    fn consume_marker(&mut self) {
+        self.bits.buf_pos = (self.bits.buf_pos + 2).min(self.bits.buf_len);
     }
 }
 
@@ -473,6 +652,13 @@ pub(super) fn decode_prog_ac_refine(
                 }
                 k += 1;
                 if k > se {
+                    // Corrupt data (such as the zero bits after a truncated interval) can run
+                    // past the band before reaching the target zero coefficient: libjpeg then
+                    // writes the new coefficient at the position after the band, and its
+                    // `jpeg_natural_order` padding maps a position past 63 to 63.
+                    if new_val != 0 {
+                        block[ZIGZAG[k.min(63)]] = new_val;
+                    }
                     break;
                 }
             }

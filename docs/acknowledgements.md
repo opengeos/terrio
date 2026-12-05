@@ -230,6 +230,11 @@ constraints while adding private roots; see `NOTICE` for the source files.
 JPEG writing (through `jpeg-encoder`) is based in part on the work of the Independent JPEG
 Group.
 
+JPEG decoding ports the Huffman decoding, restart marker resynchronization, IDCTs, upsampling,
+colour conversion and progressive block smoothing of
+[libjpeg-turbo 3.2.1](https://libjpeg-turbo.org) under the IJG License; see `NOTICE` for the
+source files.
+
 Polygon coverage simplification ports JTS's shared-edge topology construction,
 TPVW corner removal and ring rebuilding from commit
 `3460207216f3091cd7f72d48d6ddd1b561b2b8fd`, using the Eclipse Distribution License

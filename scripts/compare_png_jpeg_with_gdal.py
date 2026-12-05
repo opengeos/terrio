@@ -16,6 +16,11 @@ Every input is written in a temporary directory, by GDAL where it can write it:
   interlaced file this script writes itself (GDAL does not write interlaced PNGs).
 - Sidecars: a PNG with GDAL's external ``.ovr`` and ``.msk``, and a JPEG with an ``.ovr``, whose
   levels replace the DCT-scaled ones.
+- Restart resynchronization: the baseline and progressive ``DRI`` fixtures with a restart
+  interval cut short by the following ``SOS``, ``DHT`` or ``EOI``, or a restart marker renumbered
+  ahead or behind (`corrupt_restart`), as written to the 64 x 48 fixtures in
+  ``crates/terrio/tests/data/jpeg_restart_resync``, which are compared too. libjpeg warns about
+  each of these files: a warning is required for them and an error elsewhere.
 
 GDAL writes JPEG with 4:2:0 chroma subsampling only and without a restart interval, so 4:2:2,
 4:4:0, 4:4:4 and ``DRI`` files come from ``crates/terrio/tests/data/jpeg_sampling`` (libjpeg-turbo
@@ -191,6 +196,59 @@ def drop_scans(path, profile):
     return kept
 
 
+def corrupt_restart(data, scan, marker, change):
+    """Corrupts one restart marker, or the interval it ends, in a scan of a JPEG.
+
+    Args:
+        data: The JPEG bytes, with a restart interval.
+        scan: The index of the scan (``SOS``) to corrupt.
+        marker: The index of the ``RSTn`` marker in that scan's entropy-coded data.
+        change: ``"truncate"`` cuts the scan's data halfway through the interval that `marker`
+            ends and ``"truncate_at_marker"`` cuts it at `marker`, so that the next segment
+            (``SOS``, ``DHT`` or ``EOI``) follows; an integer renumbers `marker` by that many
+            counts, modulo 8.
+
+    Returns:
+        The corrupted JPEG bytes.
+    """
+    offsets, at = [], 0
+    for code, segment in jpeg_segments(data):
+        offsets.append((code, at, at + len(segment)))
+        at += len(segment)
+    start, end = [(s, e) for code, s, e in offsets if code == 0xDA][scan]
+    body = start + 2 + struct.unpack(">H", data[start + 2 : start + 4])[0]
+    restarts = [i for i in range(body, end - 1) if data[i] == 0xFF and 0xD0 <= data[i + 1] <= 0xD7]
+    at = restarts[marker]
+    if change == "truncate_at_marker":
+        return data[:at] + data[end:]
+    if change == "truncate":
+        cut = ((restarts[marker - 1] + 2 if marker else body) + at) // 2
+        # Never split a stuffed 0xFF 0x00 pair.
+        cut -= data[cut - 1] == 0xFF
+        return data[:cut] + data[end:]
+    out = bytearray(data)
+    out[at + 1] = 0xD0 + ((data[at + 1] - 0xD0 + change) & 7)
+    return bytes(out)
+
+
+# Corruptions of the cjpeg restart-interval files: (name, progressive, scan, marker, change). The
+# progressive scans follow cjpeg's 4:2:0 script: 0 is the DC first scan (DHT follows), 1 the
+# luma AC 1-5 first scan, 5 the luma AC 1-63 refinement (another SOS follows), 9 the last scan.
+RESYNC_CASES = (
+    ("baseline_truncated_eoi", False, 0, 5, "truncate"),
+    ("baseline_truncated_at_marker_eoi", False, 0, 4, "truncate_at_marker"),
+    ("baseline_rst_two_ahead", False, 0, 2, 2),
+    ("baseline_rst_one_behind", False, 0, 2, -1),
+    ("baseline_rst_four_ahead", False, 0, 2, 4),
+    ("progressive_dc_truncated_dht", True, 0, 4, "truncate"),
+    ("progressive_ac_refine_truncated_sos", True, 5, 19, "truncate"),
+    ("progressive_ac_refine_truncated_eoi", True, 9, 29, "truncate"),
+    ("progressive_ac_first_rst_two_ahead", True, 1, 9, 2),
+    ("progressive_ac_first_rst_one_behind", True, 1, 9, -1),
+)
+RESYNC_GROUP = "JPEG restart resynchronization"
+
+
 def write_adam7(path, array):
     """Writes an 8-bit RGB Adam7-interlaced PNG, which GDAL cannot write.
 
@@ -251,6 +309,15 @@ def build_inputs(tmp):
             jpeg(f"{kind}_rgb420_{width}x{height}", width, height, 3, progressive)
     for name in sorted((FIXTURES / "jpeg_sampling").glob("*.jpg")):
         cases.append(("JPEG (cjpeg fixtures)", name.stem, str(name), True))
+
+    # Restart resynchronization: corrupted restart intervals, which libjpeg warns about.
+    for name, progressive, scan, marker, change in RESYNC_CASES:
+        source = FIXTURES / "jpeg_sampling" / f"{'progressive' if progressive else 'baseline'}_420_dri7_1031x133.jpg"
+        path = tmp / f"{name}_1031x133.jpg"
+        path.write_bytes(corrupt_restart(source.read_bytes(), scan, marker, change))
+        cases.append((RESYNC_GROUP, path.stem, str(path), True))
+    for name in sorted((FIXTURES / "jpeg_restart_resync").glob("*.jpg")):
+        cases.append((RESYNC_GROUP, f"fixture_{name.stem}", str(name), True))
 
     # Progressive smoothing: scans removed from GDAL's progressive files.
     for bands, label, sizes, profiles in (
@@ -330,12 +397,13 @@ def gdal_overviews(ds):
     return [[ds.GetRasterBand(b + 1).GetOverview(i) for b in range(ds.RasterCount)] for i in range(band.GetOverviewCount())]
 
 
-def compare(path, expect_lazy):
+def compare(path, expect_lazy, expect_warning=False):
     """Compares terrio's reads of one file with GDAL's.
 
     Args:
         path: The file.
         expect_lazy: Whether terrio should read it lazily by rows.
+        expect_warning: Whether the file is corrupt, so that GDAL (libjpeg) must warn about it.
 
     Returns:
         ``(status, detail)``: ``identical`` when every check agrees exactly.
@@ -350,7 +418,9 @@ def compare(path, expect_lazy):
         ref_overview_pixels = [np.stack([b.ReadAsArray() for b in level]) for level in ref_overviews]
     finally:
         gdal.PopErrorHandler()
-    if messages:
+    if expect_warning and not messages:
+        return "error", "GDAL read the corrupted file without a warning"
+    if messages and not expect_warning:
         return "error", "GDAL warned: " + "; ".join(messages)
     raster = terrio.open_raster(path, lazy=True)
     band = ref.GetRasterBand(1)
@@ -404,6 +474,8 @@ def compare(path, expect_lazy):
             details.append(f"{label} max |diff| {diff}")
     status = "identical" if worst == 0 else "differs"
     summary = f"{w} x {h} x {n} {dtype}, overviews {[(lvl[0].XSize, lvl[0].YSize) for lvl in ref_overviews]}, {len(reads)} reads"
+    if expect_warning:
+        summary += f" (GDAL warned: {messages[0].strip()})"
     return status, summary + ("; " + "; ".join(details) if details else ", max |diff| 0")
 
 
@@ -416,7 +488,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         for group, name, path, expect_lazy in build_inputs(Path(tmp)):
             try:
-                status, detail = compare(path, expect_lazy)
+                status, detail = compare(path, expect_lazy, expect_warning=group == RESYNC_GROUP)
             except Exception as e:  # noqa: BLE001 - every file is reported
                 status, detail = "error", f"{type(e).__name__}: {e}"
             results.append({"group": group, "name": name, "status": status, "detail": detail})

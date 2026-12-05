@@ -124,9 +124,18 @@ pub(super) fn decode_scan(
         })
         .collect::<Result<_>>()?;
     let mut block = [0i32; 64];
-    let mut decode_block =
-        |bits: &mut Bits, c: &mut Component, (dct, act): (&Huffman, &Huffman), pred: &mut i32, bx: usize, by: usize| -> Result<()> {
-            block.fill(0);
+    // A block of an MCU that starts with the reader out of data keeps zero coefficients, as
+    // libjpeg-turbo 3.2.1's `decode_mcu` leaves it (`src/jdhuff.c`): uniform gray up to the
+    // next restart marker the reader moves past.
+    let mut decode_block = |bits: &mut Bits,
+                            c: &mut Component,
+                            (dct, act): (&Huffman, &Huffman),
+                            pred: &mut i32,
+                            (bx, by): (usize, usize),
+                            skip: bool|
+     -> Result<()> {
+        block.fill(0);
+        if !skip {
             let s = bits.decode(dct)?;
             if s > 11 {
                 return Err("invalid JPEG DC coefficient".into());
@@ -151,13 +160,14 @@ pub(super) fn decode_scan(
                 block[ZIGZAG[k]] = bits.receive_extend(s);
                 k += 1;
             }
-            if bx < c.bw && by < c.bh {
-                let stride = c.bw * 8;
-                let at = by * 8 * stride + bx * 8;
-                idct_islow(&block, &qt[c.tq], &mut c.plane[at..], stride);
-            }
-            Ok(())
-        };
+        }
+        if bx < c.bw && by < c.bh {
+            let stride = c.bw * 8;
+            let at = by * 8 * stride + bx * 8;
+            idct_islow(&block, &qt[c.tq], &mut c.plane[at..], stride);
+        }
+        Ok(())
+    };
     let single = scan.len() == 1;
     let (units_x, units_y) = if single {
         let c = &comps[scan[0].0];
@@ -170,17 +180,18 @@ pub(super) fn decode_scan(
     for uy in 0..units_y {
         for ux in 0..units_x {
             if restart_interval > 0 && done > 0 && done.is_multiple_of(restart_interval) {
-                bits.restart();
+                bits.restart()?;
                 pred.fill(0);
             }
+            let skip = bits.insufficient;
             for (si, &(ci, _, _)) in scan.iter().enumerate() {
                 let c = &mut comps[ci];
                 if single {
-                    decode_block(&mut bits, c, tables[si], &mut pred[ci], ux, uy)?;
+                    decode_block(&mut bits, c, tables[si], &mut pred[ci], (ux, uy), skip)?;
                 } else {
                     for v in 0..c.v {
                         for h in 0..c.h {
-                            decode_block(&mut bits, c, tables[si], &mut pred[ci], ux * c.h + h, uy * c.v + v)?;
+                            decode_block(&mut bits, c, tables[si], &mut pred[ci], (ux * c.h + h, uy * c.v + v), skip)?;
                         }
                     }
                 }

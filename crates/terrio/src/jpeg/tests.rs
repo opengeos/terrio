@@ -1295,3 +1295,107 @@ fn duplicate_component_selector_in_sos_is_rejected() {
     let lazy = state.read_window(1, 0, 0, 8, 8, &[1, 2, 3]).unwrap();
     assert_eq!(lazy.len(), 8 * 8 * 3);
 }
+
+/// Restart intervals cut short by the following `SOS`, `DHT` or `EOI`, and restart markers
+/// renumbered ahead or behind, decode as libjpeg-turbo 3.2.1 resynchronizes
+/// (`jpeg_resync_to_restart` in `src/jdmarker.c`): the eager and streaming readers, whole and by
+/// window after a backward seek, equal `djpeg`'s pixels exactly, which GDAL 3.12.1 also decodes.
+/// Fixtures and references: `tests/data/jpeg_restart_resync/README.md`.
+#[test]
+fn restart_resync_matches_libjpeg() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/jpeg_restart_resync");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.unwrap().file_name().into_string().ok()?.strip_suffix(".jpg").map(str::to_owned))
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 10, "{names:?}");
+    for name in &names {
+        let jpg = std::fs::read(dir.join(format!("{name}.jpg"))).unwrap();
+        let (w, h, expected) = read_rgb_png(&dir.join(format!("{name}.png")));
+        // Baseline files decode with the eager reader, progressive ones with the streaming one.
+        assert!(decode_file(&jpg).unwrap().data == expected, "{name}: decode_file");
+        assert!(decode_streaming_bytes(&jpg, Color::Auto).unwrap().data == expected, "{name}: streaming");
+        // Without its EOI, the file ends where libjpeg supplies one.
+        if name.ends_with("_eoi") {
+            let cut = &jpg[..jpg.len() - 2];
+            assert!(decode_file(cut).unwrap().data == expected, "{name}: decode_file, no EOI");
+            assert!(decode_streaming_bytes(cut, Color::Auto).unwrap().data == expected, "{name}: streaming, no EOI");
+        }
+
+        let src = JpegSource::Bytes(Arc::new(jpg));
+        let hdr = JpegHeader::parse(&src, Color::Auto).unwrap();
+        let mut state = LazyJpegState::new(src, hdr);
+        let band = |b: usize, rows: std::ops::Range<usize>| -> Vec<u8> {
+            rows.flat_map(|y| (0..w).map(move |x| (y, x))).map(|(y, x)| expected[(y * w + x) * 3 + b]).collect()
+        };
+        let all: Vec<u8> = (0..3).flat_map(|b| band(b, 0..h)).collect();
+        assert!(state.read_window(1, 0, 0, w, h, &[1, 2, 3]).unwrap() == all, "{name}: lazy whole");
+        assert!(state.read_window(1, 0, 24, w, h - 24, &[2]).unwrap() == band(1, 24..h), "{name}: lazy lower rows");
+        assert!(state.read_window(1, 0, 0, w, 16, &[3]).unwrap() == band(2, 0..16), "{name}: lazy backward seek");
+    }
+}
+
+/// libjpeg-turbo 3.2.1's `jpeg_resync_to_restart` table: invalid codes scan forward, valid
+/// non-restart markers and the next two restart markers stay unread, the previous two restart
+/// markers scan forward, and the others are discarded.
+#[test]
+fn restart_resync_action_follows_libjpeg() {
+    for desired in 0u8..8 {
+        let rst = |offset: u8| 0xd0 + (desired.wrapping_add(offset) & 7);
+        for invalid in [0x01, 0x02, 0x80, 0xbf] {
+            assert_eq!(resync_action(invalid, desired), Resync::ScanForward, "{invalid:#x} for RST{desired}");
+        }
+        for valid in [0xc0, 0xc2, 0xc4, 0xd8, 0xd9, 0xda, 0xdb, 0xdd, 0xe0, 0xfe] {
+            assert_eq!(resync_action(valid, desired), Resync::Leave, "{valid:#x} for RST{desired}");
+        }
+        assert_eq!(resync_action(rst(1), desired), Resync::Leave);
+        assert_eq!(resync_action(rst(2), desired), Resync::Leave);
+        assert_eq!(resync_action(rst(7), desired), Resync::ScanForward);
+        assert_eq!(resync_action(rst(6), desired), Resync::ScanForward);
+        for far in [0, 3, 4, 5] {
+            assert_eq!(resync_action(rst(far), desired), Resync::Discard, "RST{} for RST{desired}", (desired + far) & 7);
+        }
+    }
+}
+
+/// The slice and the buffered streaming bit readers resynchronize alike, wherever their
+/// 64-byte refills split the markers, stuffed bytes and fill bytes they scan over.
+#[test]
+fn restart_resync_slice_and_stream_readers_agree() {
+    let tails: [&[u8]; 4] = [
+        // A stuffed byte, then RST2 behind fill bytes, then RST3.
+        &[0xff, 0x00, 0x11, 0xff, 0xff, 0xd2, 0x22, 0x33, 0xff, 0xd3, 0x44],
+        // An invalid marker, then SOS.
+        &[0xff, 0x05, 0x55, 0xff, 0xda, 0x00],
+        // A trailing fill byte at the end of the data.
+        &[0x66, 0xff],
+        // Nothing more: the end of the data.
+        &[],
+    ];
+    for tail in tails {
+        for lead in 0..140 {
+            let mut data: Vec<u8> = (0..lead).map(|i| (i % 0xfe) as u8).collect();
+            data.extend_from_slice(tail);
+            for desired in 0u8..8 {
+                let mut bits = Bits::new(&data, 0);
+                bits.next_restart = desired;
+                bits.restart().unwrap();
+
+                let mut handle = SourceHandle::Slice(&data);
+                let mut stream = StreamBits::new(0, 64).unwrap();
+                stream.next_restart = desired;
+                stream.restart(&mut handle).unwrap();
+                let stream_pos = stream.file_pos as usize - (stream.buf_len - stream.buf_pos);
+
+                let what = format!("lead {lead}, tail {tail:x?}, RST{desired}");
+                assert_eq!((bits.marker, bits.next_restart), (stream.marker, stream.next_restart), "{what}");
+                assert_eq!(bits.pos, stream_pos, "{what}");
+                // A marker left unread is where both readers stop at it.
+                if bits.marker && bits.pos < data.len() {
+                    assert_eq!(data[bits.pos], 0xff, "{what}");
+                }
+            }
+        }
+    }
+}
