@@ -508,10 +508,10 @@ those Python opens to read a raster from several threads) share them until the l
 the file has gone unchanged for 2 seconds. A reader opened sooner after a change keeps its bands to
 itself, since a second change within the same tick of the file's timestamps would leave its version
 as it was. A reader that misses a band another reader of the file is decoding to keep whole waits
-for it (30 seconds at most in all for one read) and reads it from the cache, rather than decode it too; a reader called
-from a thread of a rayon pool decodes it itself. A band a read keeps only in part (larger than its
-share of the cache) is neither waited for nor shared that way: each reader that needs rows the cache
-does not hold decodes it. The open readers of a remote GRIB file share its bands in the same way
+for it (30 seconds at most in all for one read) and reads it from the cache, rather than decode
+it too; a reader on a thread of a rayon pool decodes it itself. A band a read keeps only in part
+(larger than its share of the cache) is neither waited for nor shared that way: each reader that
+needs rows the cache does not hold decodes it. The open readers of a remote GRIB file share its bands in the same way
 when their requests carry the same credentials, headers and TLS settings (as the HTTP cache above
 keys a file) and the file has the same length, unless `terrio::http::clear_cache` ran between their
 opens or during one. A reader keeps its own bands from then on if, at open or later, a response it

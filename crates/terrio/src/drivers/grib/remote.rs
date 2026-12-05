@@ -330,6 +330,31 @@ mod tests {
         assert!(refused.is_err(), "a read of {:?} values", refused.map(|v| v.len()));
     }
 
+    /// Catches a reader whose consent check passes under a STAC asset read policy (so that it leaves
+    /// the shared bands for a handle of its own) failing to read, or disturbing the reader it
+    /// shared with: it reads the band's values under the policy, twice, and the other reader reads
+    /// them as before.
+    #[test]
+    fn a_reader_that_consents_under_an_asset_policy_reads_the_band_and_leaves_the_others_as_they_were() {
+        let _http = crate::http::cache_test_guard();
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
+        let (bytes, w, expected) = file_and_window();
+        let (url, _) = crate::http::tests::serve(bytes, crate::http::tests::Mode::Ranges);
+        let item = url.replace("/data", "/item.json");
+        let url = url.replace("/data", "/f.grib2");
+        let (mut first, mut second) = (crate::LazyRaster::open(&url).unwrap(), crate::LazyRaster::open(&url).unwrap());
+        assert_eq!(band_2(&mut first, w).unwrap(), expected);
+        {
+            let policy = crate::stac::AssetReadPolicy::for_tests(&item, true);
+            let _scope = crate::config::with_options(&[("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "YES")], || policy.enter()).unwrap();
+            let read = crate::config::with_options(&[("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "YES")], || band_2(&mut second, w));
+            assert_eq!(read.unwrap(), expected, "read under the policy it consented to");
+            let again = crate::config::with_options(&[("TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS", "YES")], || band_2(&mut second, w));
+            assert_eq!(again.unwrap(), expected, "read again from its own handle");
+        }
+        assert_eq!(band_2(&mut first, w).unwrap(), expected, "the sharing reader reads as before");
+    }
+
     /// Catches a band fetched with other request headers than those the shared bands are keyed by
     /// given to the readers keyed by them: two readers open with the path-specific header
     /// `Authorization: A`; the first reads band 2 once the header is `B`, and the second, the
