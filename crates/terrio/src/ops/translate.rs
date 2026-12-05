@@ -366,21 +366,37 @@ fn geometry(ds: &RasterDataset, o: &TranslateOptions) -> Result<Geometry> {
 /// - `CACHE_PATH` (the WMS driver's cache) unless the source is copied as it is (`copy`):
 ///   gdal_translate then copies it with the driver's `CreateCopy`, not through its virtual dataset.
 ///
-/// `whole` tells whether the source window is the whole raster (of the level read, with
-/// `-ovr`), `in_order` whether the output has every band of the source in order.
-fn translated_items(items: &[(String, String)], o: &TranslateOptions, whole: bool, in_order: bool, copy: bool) -> Vec<(String, String)> {
+/// `win` is the source window and `size` the size of the raster it is in (the level read alone,
+/// with `-ovr`), compared exactly as `GDALTranslate` compares them; `bands` are the output's bands
+/// of the `count` the source has, and `overview` the stored resolution selected.
+fn translated_items(
+    items: &[(String, String)],
+    o: &TranslateOptions,
+    win: (f64, f64, f64, f64),
+    size: (usize, usize),
+    bands: &[usize],
+    count: usize,
+    overview: OverviewSelection,
+) -> Vec<(String, String)> {
+    let whole = win == (0.0, 0.0, size.0 as f64, size.1 as f64);
+    let in_order = bands.iter().copied().eq(1..=count);
+    let copy = copies_as_is(o, whole, in_order, overview);
     let values_change = o.output_type.is_some() || o.scale.is_some() || o.exponent.is_some();
     let georeferencing_changes = !whole || o.assign_ullr.is_some();
-    let starts = |k: &str, prefix: &str| k.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix));
     crate::drivers::common::pam_dataset_items(items)
         .filter(|(k, _)| {
             !(values_change && (k.eq_ignore_ascii_case("TIFFTAG_MINSAMPLEVALUE") || k.eq_ignore_ascii_case("TIFFTAG_MAXSAMPLEVALUE"))
-                || georeferencing_changes && starts(k, "NITF_BLOCKA_")
+                || georeferencing_changes && has_prefix_ignore_case(k, "NITF_BLOCKA_")
                 || !copy && k.eq_ignore_ascii_case("CACHE_PATH")
                 || !in_order && k.eq_ignore_ascii_case("NODATA_VALUES"))
         })
         .cloned()
         .collect()
+}
+
+/// Whether `key` starts with `prefix`, case ignored, as GDAL's `STARTS_WITH_CI`.
+fn has_prefix_ignore_case(key: &str, prefix: &str) -> bool {
+    key.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
 }
 
 /// Whether `gdal_translate` copies the source as it is, with the output driver's `CreateCopy`
@@ -568,12 +584,9 @@ fn translate_pixels(
         && matches!(out_type, DataType::I16 | DataType::I32 | DataType::F32 | DataType::F64)
         && bands.len().is_multiple_of(2)
         && bands.as_chunks::<2>().0.iter().all(|p| p[0] % 2 == 1 && p[1] == p[0] + 1);
-    let whole = win == (0., 0., w, h);
-    let in_order = bands.iter().copied().eq(1..=r.bands);
     // `plan_lazy` sets the items of outputs read from a `LazyRaster` itself, with the overview
     // selected.
-    let copy = copies_as_is(o, whole, in_order, overview);
-    res.raster.metadata = translated_items(&ds.raster.metadata, o, whole, in_order, copy);
+    res.raster.metadata = translated_items(&ds.raster.metadata, o, win, (r.cols, r.rows), &bands, r.bands, overview);
     res.band_metadata = if res.complex {
         bands.as_chunks::<2>().0.iter().map(|p| ds.band_metadata.get((p[0] - 1) / 2).cloned().unwrap_or_default()).collect()
     } else if ds.complex {
@@ -966,13 +979,12 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     };
     let (ow, oh) = geom.size;
     let (x, y, xs, ys) = geom.win;
-    // The dataset items, as the source (or the level read alone) has them: a level or a window
-    // read may not carry them all. The window is compared with the level's size exactly, as
-    // `GDALTranslate` compares its window scaled to the level (by the same divisions) with it.
-    let whole_window = geom.win == (0.0, 0.0, level_header.raster.cols as f64, level_header.raster.rows as f64);
-    let in_order = bands.iter().copied().eq(1..=count);
-    let copy_as_is = copies_as_is(o, whole_window, in_order, overview);
-    let metadata = translated_items(&level_header.raster.metadata, o, whole_window, in_order, copy_as_is);
+    // The dataset items of the source, which a window read may not carry: an explicit level
+    // (`-ovr`) keeps them too, `level_header` taking only the level's size and geotransform. The
+    // window is compared with the level's size exactly, as `GDALTranslate` compares its window
+    // scaled to the level (by the same divisions) with it.
+    let level_size = (level_header.raster.cols, level_header.raster.rows);
+    let metadata = translated_items(&level_header.raster.metadata, o, geom.win, level_size, &bands, count, overview);
     // The window within the raster, mapped onto the whole output (or, with `-tr` and resampling,
     // most of its last row or column): the window of the output requested from the source, as
     // `gdal_translate`'s VRT source requests it (`VRTSimpleSource::GetSrcDstWindow`), possibly
