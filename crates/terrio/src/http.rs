@@ -1681,7 +1681,7 @@ impl ObjectFetcher {
 
     /// Records that the file changed since its open ([`ObjectFetcher::changed`]), and drops its
     /// entry in the process-wide cache. Returns the error a read of the change fails with.
-    pub(crate) fn saw_change(&self, url: &str) -> Error {
+    pub(crate) fn record_change(&self, url: &str) -> Error {
         self.changed.store(true, Ordering::Relaxed);
         if let Some(key) = self.expected_key.get() {
             file_cache().forget(key);
@@ -1739,7 +1739,7 @@ impl ObjectFetcher {
             self.crossed_origin.store(true, Ordering::Relaxed);
         }
         if client.changed {
-            return Err(self.saw_change(&client.url));
+            return Err(self.record_change(&client.url));
         }
         let fetched = fetched?;
         if let Some(S3Auth { region: Some(r), discovered: true, .. }) = &client.s3
@@ -2639,7 +2639,8 @@ impl FileCache {
     /// validator than the parts held (another one, one where they had none, or none where they had
     /// one) replace them all, so that the parts of a file never come from responses with different
     /// validators. This is stricter than [`validators_differ`]: a part dropped is only fetched
-    /// again.
+    /// again, but a server that sends a validator on some responses and none on others makes each
+    /// such switch drop the parts held.
     fn store(&mut self, source: Source<'_>, len: u64, slot: Slot, data: Arc<[u8]>, budget: u64) {
         let (key, response_url, crossed_origin, validator) = source;
         if data.len() as u64 > budget {
@@ -3167,9 +3168,10 @@ impl Shared {
         if origin(&self.client.response_url) != origin(&self.client.url) {
             return;
         }
-        if validators_differ(self.validator.as_deref(), validator.as_deref()) {
+        // When the change is first seen, what the cache holds of the file is of the older version,
+        // or of both: dropped.
+        if !self.changed && validators_differ(self.validator.as_deref(), validator.as_deref()) {
             self.changed = true;
-            // What the cache holds of the file is of the older version, or of both.
             file_cache().forget(&self.key);
         }
         if validator.is_some() {

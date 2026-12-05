@@ -62,7 +62,7 @@ impl Fetch {
                 reader.read_exact(&mut out)?;
                 // Bytes the reader fetched after the file changed would join two versions.
                 if reader.changed() {
-                    return Err(self.fetcher.saw_change(&reader.url()));
+                    return Err(self.fetcher.record_change(&reader.url()));
                 }
                 Ok(out)
             }
@@ -161,7 +161,7 @@ fn open_once(remote: &Remote, fetcher: std::sync::Arc<ObjectFetcher>) -> Result<
     // First bytes of two versions (cached blocks of the older one, then fetched blocks of the
     // newer): the open is made again, from the newer version.
     if reader.changed() {
-        return Err(fetcher.saw_change(&reader.url()));
+        return Err(fetcher.record_change(&reader.url()));
     }
     let file_len = usize::try_from(reader.len()).map_err(|_| Error::ResourceLimit("remote GRIB file exceeds addressable size".into()))?;
     // The first block, which opening the reader fetched.

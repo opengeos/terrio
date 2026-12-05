@@ -428,8 +428,10 @@ it. What requests return is kept process-wide, as GDAL's `/vsicurl/` cache keeps
 opened again costs no request for the bytes already read; entries are keyed by the URL and by the
 headers and credentials sent, so bytes fetched with a credential are never returned to an open
 without it. Each entry records the file's validator (its `ETag`, else its `Last-Modified` date):
-bytes received with another validator replace the parts held, so an entry never holds parts of two
-versions of a file, and a reader does not take a part of another version than the one it opened.
+bytes received with another validator (or with one where the parts held had none) replace the
+parts held, so an entry never holds parts of two versions of a file, and a reader does not take a
+part of another version than the one it opened. A server that sends a validator on some responses
+and none on others thus makes the parts held be dropped, and fetched again, at each switch.
 As with GDAL's cache, an open of a file whose first bytes are cached sends no request for them and
 so starts from the cached version; a remote GRIB open that then finds another version while reading
 its headers opens the new one. The headers and credentials a file's requests carry (path-specific
