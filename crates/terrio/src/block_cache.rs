@@ -69,19 +69,21 @@
 //! seconds behind the reader's): close the readers of a file before changing it in place, as they
 //! read it as it is when they read. The bands of a remote GRIB file are shared likewise by its open
 //! readers whose requests carry the same credentials, headers and TLS settings (as the process-wide
-//! cache of remote files keys a file, [`crate::http`]), of the same length, opened since the same
+//! cache of remote files keys a file, [`crate::http`]), of the same length and validator (the
+//! `ETag`, else the `Last-Modified` date, its open saw), opened since the same
 //! [`crate::http::clear_cache`] (a reader whose open overlapped one keeps its own bands). A reader
 //! keeps its own bands from then on if, at open or later, a response it fetched came from another
 //! origin than the file's, or a request it made carried other credentials, headers or TLS settings
 //! than its open's (path-specific options are read anew for each band fetched), or if it reads
-//! under a STAC asset read policy. It shares none of the bands it fetched in that state. A read of
-//! shared bands runs the consent check that a read of the file's cached bytes runs. A reader that
-//! misses a band another reader sharing it is decoding to keep whole waits for it (30 seconds at
-//! most in all for one read), then reads it from the cache, rather than decode it too; one on a
-//! thread of a rayon pool (which could hold, further up its stack, the very decode it would wait
-//! for) decodes it itself, as does a reader that finds it evicted. A band that a read keeps only in
-//! part (larger than its share of the cache) is neither claimed nor waited for: each reader that
-//! needs rows the cache does not hold decodes it.
+//! under a STAC asset read policy. It shares none of the bands it fetched in that state. A band
+//! read once the file's validator changed on its server fails with an error saying so. A
+//! read of shared bands runs the consent check that a read of the file's cached bytes runs. A
+//! reader that misses a band another reader sharing it is decoding to keep whole waits for it (30
+//! seconds at most in all for one read), then reads it from the cache, rather than decode it too;
+//! one on a thread of a rayon pool (which could hold, further up its stack, the very decode it
+//! would wait for) decodes it itself, as does a reader that finds it evicted. A band that a read
+//! keeps only in part (larger than its share of the cache) is neither claimed nor waited for: each
+//! reader that needs rows the cache does not hold decodes it.
 //!
 //! ```no_run
 //! use terrio::{Window, WindowOptions};
@@ -685,11 +687,14 @@ impl Handle {
     /// The handle the open readers of a remote file share, given the key of the file a reader
     /// opened ([`crate::http::RangeReader::sharing_key`]: `None` keeps the reader's own), its
     /// length and how the reader decodes it (`variant`). The key names the file's URL and the
-    /// settings of its requests, as the process-wide cache of remote files does, and changes with
-    /// [`crate::http::clear_cache`]: a file replaced on its server by one of the same length while
-    /// its readers are open is read by the readers opened then as those readers read it, unless the
-    /// cache was cleared in between: for as long as one of them is open, even once the cache of
-    /// remote files no longer holds the original's bytes (no validator such as an ETag is kept).
+    /// settings of its requests, as the process-wide cache of remote files does, the file's
+    /// validator as the reader's open saw it (its `ETag`, else its `Last-Modified` date), and
+    /// changes with [`crate::http::clear_cache`]: a reader whose open received the file as replaced
+    /// on its server shares nothing with the readers of the original, and a band of the original's
+    /// readers fetched after the replacement fails rather than being shared. An open that takes all
+    /// that it reads from the cache of remote files sees the cached version's validator, and shares
+    /// with its readers until a band request finds the change. A server that sends neither
+    /// validator leaves only the file's length and the cache's generation to tell versions apart.
     #[cfg(remote)]
     pub(crate) fn of_remote(key: Option<String>, len: u64, variant: u64) -> Self {
         Self::of_shared_file(key.map(|key| SharedFile::Remote { key, len, variant }))

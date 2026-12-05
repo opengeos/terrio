@@ -495,7 +495,66 @@ struct Fetched {
     total_len: Option<u64>,
     /// The `Content-Range` header, for the error of a 206 response that gives no file length.
     content_range: Option<String>,
+    /// The response's validator ([`validator_of`]).
+    validator: Option<String>,
     data: Vec<u8>,
+}
+
+/// The validator of a response, which changes when the file does: its `ETag` as sent, else its
+/// `Last-Modified` date after [`DATE_VALIDATOR`], so that the header a validator came from, not
+/// its spelling, gives its kind (an unquoted `ETag` is still an entity tag).
+fn validator_of(headers: &ureq::http::HeaderMap) -> Option<String> {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty());
+    header("etag").map(str::to_owned).or_else(|| header("last-modified").map(|date| format!("{DATE_VALIDATOR}{date}")))
+}
+
+/// What a validator taken from `Last-Modified` starts with ([`validator_of`]).
+const DATE_VALIDATOR: &str = "Last-Modified: ";
+
+/// Whether a response to a range request from the file's origin, with `status` and `validator`,
+/// shows that the file no longer has the validator `expected` its open saw. A whole file (200) in
+/// answer to `If-Range` (sent when `expected` is a strong `ETag`) means so (RFC 9110) unless it
+/// carries that tag, compared weakly (a server that ignores ranges, and may weaken the tag of a
+/// whole file); one with no validator, or with a date, is a change. Any other 200 or 206 shows a
+/// change when its validator differs from `expected` ([`validators_differ`]).
+fn shows_change(expected: Option<&str>, status: u16, validator: Option<&str>) -> bool {
+    let if_range = expected.filter(|e| is_strong_tag(e));
+    match (status, if_range) {
+        (200, Some(sent)) => !validator.is_some_and(|v| is_entity_tag(v) && v.trim_start_matches("W/") == sent),
+        (200 | 206, _) => validators_differ(expected, validator),
+        _ => false,
+    }
+}
+
+/// Whether a validator came from `ETag` rather than `Last-Modified` ([`validator_of`]): the one
+/// place the two kinds are told apart.
+fn is_entity_tag(validator: &str) -> bool {
+    !validator.starts_with(DATE_VALIDATOR)
+}
+
+/// Whether a validator is a strong `ETag`, which `If-Range` may carry (RFC 9110: not a weak tag,
+/// nor a date, whose strength the client cannot tell).
+fn is_strong_tag(validator: &str) -> bool {
+    is_entity_tag(validator) && validator.starts_with('"')
+}
+
+/// Whether two validators name different versions of a file: both known, of the same kind, and
+/// not the same. Two entity tags are compared weakly (RFC 9110: `W/"x"` matches `"x"`), two
+/// `Last-Modified` dates as written; an entity tag and a date (a server or proxy that sends one
+/// on some responses and the other on others) cannot be compared, and do not differ.
+fn validators_differ(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) if is_entity_tag(a) && is_entity_tag(b) => a.trim_start_matches("W/") != b.trim_start_matches("W/"),
+        (Some(a), Some(b)) if !is_entity_tag(a) && !is_entity_tag(b) => a != b,
+        _ => false,
+    }
+}
+
+/// The error of a read of a file whose server answered with another validator than the one its
+/// open saw (see [`ObjectFetcher::expect_validator`]). It stays an HTTP error, as the bindings and
+/// the GDAL fallback classify it; [`ObjectFetcher::changed`] tells a caller that it happened.
+fn file_changed(url: &str) -> Error {
+    Error::Http(format!("{}: the file changed on its server since it was opened; open it again to read the new version", redact(url)))
 }
 
 /// Makes requests for one remote file: signing, redirects, region discovery and retries.
@@ -546,6 +605,14 @@ struct Client {
     /// Set when the requests of this copy of the client are no longer wanted (a parallel
     /// prefetch's other run failed): no further request or retry is sent, and a retry's wait ends.
     cancel: Option<Arc<AtomicBool>>,
+    /// The validator the file's range responses must have ([`validator_of`]): a range request to
+    /// the file's own origin carries it in `If-Range` when it is a strong `ETag`, so that a server
+    /// whose file no longer has it answers with the whole file (200) rather than a range of
+    /// another version, and a response from that origin with another validator is refused before
+    /// its body is read (see [`ObjectFetcher::expect_validator`]).
+    expected_validator: Option<String>,
+    /// Set when a response showed another validator than [`Client::expected_validator`].
+    changed: bool,
 }
 
 /// Where a request's redirects may lead.
@@ -664,6 +731,8 @@ impl Client {
             on_azure_endpoint: false,
             redirects: Redirects::Any,
             cancel: None,
+            expected_validator: None,
+            changed: false,
         };
         client.on_azure_endpoint = client.azure && client.resolve_on_azure_endpoint();
         client.headers = client.resolve_headers();
@@ -831,6 +900,13 @@ impl Client {
             let mut req = agent_in(self.pid, &self.agent, || own_agent(&self.options)).get(&url);
             if let Some(r) = &range_header {
                 req = req.header("Range", r);
+                // A weak `ETag` is never sent in `If-Range` (RFC 9110), nor a date (whose strength
+                // the client cannot tell), nor a validator to another origin, which has its own.
+                if let Some(tag) = self.expected_validator.as_ref().filter(|v| is_strong_tag(v))
+                    && origin(&url) == origin(&self.url)
+                {
+                    req = req.header("If-Range", tag);
+                }
             }
             // Configured headers and tokens go only to the origin that was asked for: a redirect to
             // another host does not get them, as it does not get the S3 signature below. They are
@@ -1029,6 +1105,19 @@ impl Client {
             let content_range_header = header("content-range");
             let content_range = content_range_header.as_deref().and_then(content_range_total);
             let declared = header("content-length").and_then(|v| v.trim().parse::<u64>().ok());
+            let validator = validator_of(response.headers());
+            // A range answered from the file's origin in a way that shows the file changed
+            // ([`shows_change`]). Checked before a whole file is refused as a server that ignores
+            // ranges, and its body is not read. Another origin's validators are its own, and its
+            // requests carry no `If-Range`.
+            if range.is_some()
+                && origin(&self.response_url) == origin(&self.url)
+                && shows_change(self.expected_validator.as_deref(), status, validator.as_deref())
+            {
+                record_fetch(&self.url, &self.stats_name(), 0);
+                self.changed = true;
+                return Err(file_changed(&self.url));
+            }
             let limit = match explicit_range(range.as_deref()) {
                 Some((_, len)) if status == 206 => Some(len),
                 Some((first, len)) if status == 200 && content_range.is_none() => {
@@ -1095,7 +1184,7 @@ impl Client {
                 eprintln!("terrio:   received {} bytes", data.len());
             }
             let total_len = if status == 200 { Some(data.len() as u64) } else { content_range };
-            return Ok(Fetched { status, total_len, content_range: content_range_header, data });
+            return Ok(Fetched { status, total_len, content_range: content_range_header, validator, data });
         }
     }
 
@@ -1548,6 +1637,10 @@ pub(crate) struct ObjectFetcher {
     /// ([`ObjectFetcher::expect_key`]), and whether a fetch's did not.
     expected_key: std::sync::OnceLock<String>,
     other_key: AtomicBool,
+    /// The validator of the file's open ([`ObjectFetcher::expect_validator`]), and whether a
+    /// response showed another.
+    expected_validator: std::sync::OnceLock<String>,
+    changed: AtomicBool,
 }
 
 impl ObjectFetcher {
@@ -1563,6 +1656,8 @@ impl ObjectFetcher {
             crossed_origin: AtomicBool::new(false),
             expected_key: std::sync::OnceLock::new(),
             other_key: AtomicBool::new(false),
+            expected_validator: std::sync::OnceLock::new(),
+            changed: AtomicBool::new(false),
             auth,
             config: crate::config::ThreadOptions::capture(),
         }
@@ -1574,7 +1669,38 @@ impl ObjectFetcher {
     /// fetched may then be shared with the other readers of that key.
     #[cfg(feature = "grib")]
     pub(crate) fn fetched_as_expected(&self) -> bool {
-        !self.crossed_origin.load(Ordering::Relaxed) && !self.other_key.load(Ordering::Relaxed)
+        !self.crossed_origin.load(Ordering::Relaxed) && !self.other_key.load(Ordering::Relaxed) && !self.changed()
+    }
+
+    /// Sets the validator of the file as its open saw it ([`RangeReader::validator`]); one set
+    /// already is kept. Each range request to the file's origin then carries it in `If-Range` when
+    /// it is a strong `ETag`, and a response from that origin showing another validator of the
+    /// same kind (a whole file in answer to `If-Range`, or a range with another `ETag` or
+    /// `Last-Modified` date) fails with [`file_changed`], rather than return bytes of another
+    /// version of the file than the one its open read. The process-wide cache's entry of the key
+    /// given to [`ObjectFetcher::expect_key`] is dropped then, so that the next open reads the new
+    /// version. Responses a redirect brought from another origin are not compared: their
+    /// validators are that origin's.
+    #[cfg(feature = "grib")]
+    pub(crate) fn expect_validator(&self, validator: String) {
+        let _ = self.expected_validator.set(validator);
+    }
+
+    /// Whether a response showed that the file changed since its open
+    /// ([`ObjectFetcher::expect_validator`]).
+    #[cfg(feature = "grib")]
+    pub(crate) fn changed(&self) -> bool {
+        self.changed.load(Ordering::Relaxed)
+    }
+
+    /// Records that the file changed since its open ([`ObjectFetcher::changed`]), and drops its
+    /// entry in the process-wide cache. Returns the error a read of the change fails with.
+    pub(crate) fn record_change(&self, url: &str) -> Error {
+        self.changed.store(true, Ordering::Relaxed);
+        if let Some(key) = self.expected_key.get() {
+            file_cache().forget(key);
+        }
+        file_changed(url)
     }
 
     /// Sets the process-wide cache's key that each fetch's settings are compared with (see
@@ -1621,9 +1747,13 @@ impl ObjectFetcher {
         if self.expected_key.get().is_some_and(|key| *key != client.cache_key()) {
             self.other_key.store(true, Ordering::Relaxed);
         }
+        client.expected_validator = self.expected_validator.get().cloned();
         let fetched = client.fetch_range(header);
         if client.crossed_origin.load(Ordering::Relaxed) {
             self.crossed_origin.store(true, Ordering::Relaxed);
+        }
+        if client.changed {
+            return Err(self.record_change(&client.url));
         }
         let fetched = fetched?;
         if let Some(S3Auth { region: Some(r), discovered: true, .. }) = &client.s3
@@ -2475,6 +2605,8 @@ struct CachedFile {
     response_url: String,
     /// Any retained part crossed origins, even when the final URL returned to the requested one.
     crossed_origin: bool,
+    /// The validator of the responses its parts came from ([`validator_of`]), when they had one.
+    validator: Option<String>,
     /// The whole file, from a server that ignored a range.
     whole: Option<Arc<[u8]>>,
     /// The file's first bytes, from a first request shorter than a block.
@@ -2482,6 +2614,10 @@ struct CachedFile {
     /// Blocks, by block size and index.
     blocks: HashMap<(u64, u64), Arc<[u8]>>,
 }
+
+/// Where bytes stored in the process-wide cache came from: the file's cache key, the response's
+/// URL, whether it crossed origins, and its validator.
+type CacheSource<'a> = (&'a str, &'a str, bool, Option<&'a str>);
 
 /// A part of a cached file.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2512,20 +2648,30 @@ impl FileCache {
         self.order.retain(|(old, _)| old != key);
     }
 
-    /// Stores bytes with their cache key and effective response URL, then drops parts beyond
-    /// `budget` bytes. A part larger than the budget is not kept.
-    fn store(&mut self, source: (&str, &str, bool), len: u64, slot: Slot, data: Arc<[u8]>, budget: u64) {
-        let (key, response_url, crossed_origin) = source;
+    /// Stores bytes with their cache key, effective response URL and validator, then drops parts
+    /// beyond `budget` bytes. A part larger than the budget is not kept. Bytes stored with another
+    /// validator than the parts held (another one, one where they had none, or none where they had
+    /// one) replace them all, so that the parts of a file never come from responses with different
+    /// validators. This is stricter than [`validators_differ`]: a part dropped is only fetched
+    /// again, but a server that sends a validator on some responses and none on others makes each
+    /// such switch drop the parts held.
+    fn store(&mut self, source: CacheSource<'_>, len: u64, slot: Slot, data: Arc<[u8]>, budget: u64) {
+        let (key, response_url, crossed_origin, validator) = source;
         if data.len() as u64 > budget {
             return;
         }
-        if self.files.get(key).is_some_and(|file| !same_response_origin(&file.response_url, response_url)) {
+        if self
+            .files
+            .get(key)
+            .is_some_and(|file| !same_response_origin(&file.response_url, response_url) || file.validator.as_deref() != validator)
+        {
             self.forget(key);
         }
         let file = self.files.entry(key.to_string()).or_default();
         file.len = len;
         file.response_url = response_url.to_string();
         file.crossed_origin |= crossed_origin;
+        file.validator = validator.map(str::to_owned);
         let old = match slot {
             Slot::Whole => file.whole.replace(data.clone()),
             Slot::Prefix => file.prefix.replace(data.clone()),
@@ -2714,6 +2860,13 @@ struct Shared {
     prefetch_fits: bool,
     response_origin: Option<String>,
     mixed_origins: bool,
+    /// The file's validator as the open saw it ([`validator_of`]): from its first response, or
+    /// from the process-wide cache when that held its first bytes.
+    validator: Option<String>,
+    /// The validator of the last response, which the bytes stored from it are cached with.
+    response_validator: Option<String>,
+    /// Set once a response showed another validator than the open's: the file changed.
+    changed: bool,
 }
 
 impl RangeReader {
@@ -2767,22 +2920,33 @@ impl RangeReader {
             prefetch_fits: false,
             response_origin: None,
             mixed_origins: false,
+            validator: None,
+            response_validator: None,
+            changed: false,
             generation,
         };
         if let Some(missing) = shared.load_cached(first_len) {
             // The blocks of the first bytes that the process-wide cache no longer holds, each run
             // of them in one request.
             shared.fetch_blocks(&missing, 0)?;
+            // First bytes from the cache with another validator than a response's (one where they
+            // had none, or none where they had one) may be of another version: compared exactly,
+            // as the cache compares them, and dropped from the cache.
+            if !shared.changed && shared.validator != shared.response_validator {
+                shared.changed = true;
+                file_cache().forget(&shared.key);
+            }
         } else {
             let first = shared.client.fetch(Some((0, first_len - 1)))?;
             shared.observe_source();
+            shared.observe_validator(first.validator.clone());
             match first.status {
                 206 => {
                     shared.len = first.total_len.ok_or_else(|| {
                         Error::Http(format!("{}: {}", redact(&shared.client.url), no_total_length(first.content_range.as_deref())))
                     })?;
                     if first.data.len() as u64 >= shared.len.min(block_size) {
-                        shared.store(0, first.data);
+                        shared.store(0, first.data, true);
                     } else {
                         shared.store_prefix(first.data.into());
                     }
@@ -2797,6 +2961,9 @@ impl RangeReader {
         }
         if shared.client.crossed_origin.load(Ordering::Relaxed) {
             shared.client.check_asset_request(&shared.client.url.clone())?;
+        }
+        if shared.validator.is_none() {
+            shared.validator = shared.response_validator.clone();
         }
         Ok(Self { len: shared.len, shared: Arc::new(Mutex::new(shared)), pos: 0 })
     }
@@ -2814,16 +2981,34 @@ impl RangeReader {
     /// The key under which the open readers of this file share what they decode from it (GRIB
     /// bands, see [`crate::block_cache::Handle::of_remote`]): its key in the process-wide cache
     /// (its URL, and a digest of the credentials, headers, redirects and TLS settings of its
-    /// requests) and the number of [`clear_cache`] calls before it was opened. `None` for a reader
-    /// that may not share them ([`RangeReader::may_share`]), and for one that a [`clear_cache`]
-    /// overlapped between its open and this call: its bytes may be older than the clear. The key
-    /// is taken once, when the reader is opened: readers opened before a clear keep sharing with
-    /// one another after it, and share nothing with readers opened after it.
+    /// requests), the number of [`clear_cache`] calls before it was opened, and the file's
+    /// validator as the open saw it ([`RangeReader::validator`]; empty when the server sent none).
+    /// `None` for a reader that may not share them ([`RangeReader::may_share`]), and for one that
+    /// a [`clear_cache`] overlapped between its open and this call: its bytes may be older than the
+    /// clear. The key is taken once, when the reader is opened: readers opened before a clear keep
+    /// sharing with one another after it, and share nothing with readers opened after it, nor with
+    /// readers that saw another version of the file.
     #[cfg(feature = "grib")]
     pub(crate) fn sharing_key(&self) -> Option<String> {
         let s = self.lock().ok()?;
         let cleared = CACHE_GENERATION.load(Ordering::Relaxed) != s.generation;
-        (Self::shares(&s) && !cleared).then(|| format!("{}\n{}", s.key, s.generation))
+        (Self::shares(&s) && !cleared).then(|| format!("{}\n{}\n{}", s.key, s.generation, s.validator.as_deref().unwrap_or_default()))
+    }
+
+    /// The file's validator as the open saw it: the `ETag`, else the `Last-Modified` date, of its
+    /// first response (or of the response the process-wide cache took its first bytes from).
+    /// `None` when the server sent neither.
+    #[cfg(feature = "grib")]
+    pub(crate) fn validator(&self) -> Option<String> {
+        self.lock().ok().and_then(|s| s.validator.clone())
+    }
+
+    /// Whether a response this reader received, at open or since, showed another validator than
+    /// its open's ([`RangeReader::validator`]): the file changed on its server, and the bytes it
+    /// holds may come from two versions.
+    #[cfg(feature = "grib")]
+    pub(crate) fn changed(&self) -> bool {
+        self.lock().is_ok_and(|s| s.changed)
     }
 
     /// The file's key in the process-wide cache: its URL, and a digest of the credentials,
@@ -2835,7 +3020,8 @@ impl RangeReader {
 
     /// Whether this reader may share what it decodes with the other readers of its file: not once
     /// it reads under a STAC asset read policy, whose consent each of its reads checks, nor once
-    /// its responses crossed origins. Either can happen after it was opened.
+    /// its responses crossed origins or showed another validator than its open's. Each can happen
+    /// after it was opened.
     #[cfg(feature = "grib")]
     pub(crate) fn may_share(&self) -> bool {
         self.lock().is_ok_and(|s| Self::shares(&s))
@@ -2843,7 +3029,7 @@ impl RangeReader {
 
     #[cfg(feature = "grib")]
     fn shares(s: &Shared) -> bool {
-        s.client.asset_policy.is_none() && !s.mixed_origins && !s.client.crossed_origin.load(Ordering::Relaxed)
+        s.client.asset_policy.is_none() && !s.mixed_origins && !s.changed && !s.client.crossed_origin.load(Ordering::Relaxed)
     }
 
     /// The consent check a read of this file's cached bytes runs (a STAC asset read policy in
@@ -2960,6 +3146,8 @@ impl Shared {
         self.len = file.len;
         self.whole = file.whole.clone();
         self.prefix = file.prefix.clone();
+        self.validator = file.validator.clone();
+        self.response_validator = file.validator.clone();
         if self.whole.is_some() || self.prefix.is_some() {
             self.client.response_url = file.response_url.clone();
             self.response_origin = Some(origin(&file.response_url).to_string());
@@ -2989,6 +3177,29 @@ impl Shared {
         Some(missing)
     }
 
+    /// Where the bytes this reader stores in the process-wide cache came from.
+    fn source(&self) -> CacheSource<'_> {
+        (&self.key, &self.client.response_url, self.client.crossed_origin.load(Ordering::Relaxed), self.response_validator.as_deref())
+    }
+
+    /// Takes the validator of a response: the bytes stored from it are cached with it, and one
+    /// other than the open's shows that the file changed (see [`RangeReader::may_share`]).
+    fn observe_validator(&mut self, validator: Option<String>) {
+        // A validator is only compared with one from the same origin.
+        if origin(&self.client.response_url) != origin(&self.client.url) {
+            return;
+        }
+        // When the change is first seen, what the cache holds of the file is of the older version,
+        // or of both: dropped.
+        if !self.changed && validators_differ(self.validator.as_deref(), validator.as_deref()) {
+            self.changed = true;
+            file_cache().forget(&self.key);
+        }
+        // A response without a validator stores its bytes with none, which drops parts cached
+        // with one: they may be of another version.
+        self.response_validator = validator;
+    }
+
     fn observe_source(&mut self) {
         let received = origin(&self.client.response_url);
         if self.response_origin.as_deref().is_some_and(|expected| !same_response_origin(expected, received)) {
@@ -3004,6 +3215,8 @@ impl Shared {
             .files
             .get(&self.key)
             .filter(|file| self.response_origin.as_deref().is_none_or(|expected| same_response_origin(expected, &file.response_url)))
+            // Not a block of another version of the file than the one this reader opened.
+            .filter(|file| file.validator == self.validator)
             .and_then(|f| f.blocks.get(&(self.block_size, b)).map(|data| (data.clone(), f.crossed_origin)));
         match data {
             Some((d, crossed_origin)) => {
@@ -3023,26 +3236,14 @@ impl Shared {
 
     fn store_whole(&mut self, data: Arc<[u8]>) {
         if !self.mixed_origins {
-            file_cache().store(
-                (&self.key, &self.client.response_url, self.client.crossed_origin.load(Ordering::Relaxed)),
-                self.len,
-                Slot::Whole,
-                data.clone(),
-                self.shared_budget,
-            );
+            file_cache().store(self.source(), self.len, Slot::Whole, data.clone(), self.shared_budget);
         }
         self.whole = Some(data);
     }
 
     fn store_prefix(&mut self, data: Arc<[u8]>) {
         if !self.mixed_origins {
-            file_cache().store(
-                (&self.key, &self.client.response_url, self.client.crossed_origin.load(Ordering::Relaxed)),
-                self.len,
-                Slot::Prefix,
-                data.clone(),
-                self.shared_budget,
-            );
+            file_cache().store(self.source(), self.len, Slot::Prefix, data.clone(), self.shared_budget);
         }
         self.prefix = Some(data);
     }
@@ -3168,21 +3369,17 @@ impl Shared {
         self.fetch_blocks(&next, Self::PLAN_GAP)
     }
 
-    fn store(&mut self, first_block: u64, data: Vec<u8>) {
+    /// Stores `data` from block `first_block` in this reader's cache and, when `publish`, in the
+    /// process-wide one.
+    fn store(&mut self, first_block: u64, data: Vec<u8>, publish: bool) {
         let bs = self.block_size as usize;
         let stored = first_block..first_block + data.len().div_ceil(bs) as u64;
         let mut cache = file_cache();
         for (i, chunk) in data.chunks(bs).enumerate() {
             let b = first_block + i as u64;
             let chunk: Arc<[u8]> = chunk.into();
-            if !self.mixed_origins {
-                cache.store(
-                    (&self.key, &self.client.response_url, self.client.crossed_origin.load(Ordering::Relaxed)),
-                    self.len,
-                    Slot::Block(self.block_size, b),
-                    chunk.clone(),
-                    self.shared_budget,
-                );
+            if publish && !self.mixed_origins {
+                cache.store(self.source(), self.len, Slot::Block(self.block_size, b), chunk.clone(), self.shared_budget);
             }
             if self.blocks.insert(b, chunk).is_none() {
                 self.order.push_back(b);
@@ -3460,9 +3657,15 @@ impl Shared {
             Some(p) if held > 0 => p[first..first + held].to_vec(),
             _ => Vec::new(),
         };
+        // A block joined from the held first bytes and a response with another validator (or
+        // with one where the first bytes had none) may hold two versions: kept for this reader,
+        // but not cached for others, as the cache compares validators exactly.
+        let mut publish = true;
         if let Some(fetched) = fetched {
             let fetched = fetched.map_err(io::Error::other)?;
             self.observe_source();
+            publish = held == 0 || self.validator == fetched.validator;
+            self.observe_validator(fetched.validator.clone());
             match fetched.status {
                 // the response itself when nothing was held: one copy of the run less
                 206 if fetched.data.len() as u64 == last - from + 1 && data.is_empty() => data = fetched.data,
@@ -3480,7 +3683,7 @@ impl Shared {
                 }
             }
         }
-        self.store(start, data);
+        self.store(start, data, publish);
         Ok(false)
     }
 
@@ -3846,13 +4049,13 @@ pub(crate) mod tests {
     #[test]
     fn response_origin_changes_invalidate_all_cached_parts() {
         let mut cache = FileCache::new();
-        cache.store(("source", "https://b.example/item.json", false), 128, Slot::Block(64, 0), Arc::from(&b"bbbb"[..]), 1024);
-        cache.store(("source", "https://a.example/item.json", true), 128, Slot::Block(32, 0), Arc::from(&b"aaaa"[..]), 1024);
+        cache.store(("source", "https://b.example/item.json", false, None), 128, Slot::Block(64, 0), Arc::from(&b"bbbb"[..]), 1024);
+        cache.store(("source", "https://a.example/item.json", true, None), 128, Slot::Block(32, 0), Arc::from(&b"aaaa"[..]), 1024);
         let file = cache.files.get("source").unwrap();
         assert!(!file.blocks.contains_key(&(64, 0)));
         assert_eq!(file.blocks[&(32, 0)].as_ref(), b"aaaa");
         assert_eq!(cache.bytes, 4);
-        cache.store(("source", "https://A.example:443/other.json", false), 128, Slot::Block(64, 1), Arc::from(&b"same"[..]), 1024);
+        cache.store(("source", "https://A.example:443/other.json", false, None), 128, Slot::Block(64, 1), Arc::from(&b"same"[..]), 1024);
         assert!(cache.files["source"].crossed_origin, "later parts cannot erase redirect history");
         assert!(cache.files["source"].blocks.contains_key(&(32, 0)), "equivalent normalized origins keep their parts");
         assert_eq!(cache.bytes, 8);
@@ -3865,7 +4068,7 @@ pub(crate) mod tests {
         let remote = Remote::Url(format!("{base}/item.json"));
         let key = Client::new(&remote, HttpOptions::from_env()).cache_key();
         file_cache().store(
-            (&key, "https://other.example/item.json", true),
+            (&key, "https://other.example/item.json", true, None),
             64 * 1024,
             Slot::Prefix,
             Arc::from(vec![b'b'; FIRST_READ as usize]),
@@ -5969,6 +6172,12 @@ pub(crate) mod tests {
     /// Serves `data` with ranges to the requests of its first block (a range from 0), and
     /// redirects every other request to the same path on `to`. Returns its base URL.
     pub(crate) fn serve_first_block_then_redirect(data: Vec<u8>, to: String) -> String {
+        serve_first_block_with_etag_then_redirect(data, to, None)
+    }
+
+    /// [`serve_first_block_then_redirect`], the first block's responses carrying `etag`, if any.
+    pub(crate) fn serve_first_block_with_etag_then_redirect(data: Vec<u8>, to: String, etag: Option<&str>) -> String {
+        let etag = etag.map_or_else(String::new, |tag| format!("ETag: {tag}\r\n"));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
@@ -5987,7 +6196,7 @@ pub(crate) mod tests {
                     Some((0, b)) => {
                         let b = b.min(data.len() - 1);
                         let head = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-{b}/{}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-{b}/{}\r\n{etag}Connection: close\r\n\r\n",
                             b + 1,
                             data.len()
                         );
@@ -6001,6 +6210,168 @@ pub(crate) mod tests {
             }
         });
         base
+    }
+
+    /// A file whose content and validator a test changes, served at `/<any name>` as a server
+    /// that keeps an `ETag` (or a `Last-Modified` date when it starts with no quote) does.
+    pub(crate) struct Versioned {
+        /// The file and its validator.
+        pub(crate) file: Mutex<(Vec<u8>, String)>,
+        /// The requests served.
+        pub(crate) requests: AtomicU64,
+        /// The requests that carried `If-Range`.
+        pub(crate) if_range: AtomicU64,
+    }
+
+    impl Versioned {
+        /// Replaces the file and its validator.
+        pub(crate) fn replace(&self, data: Vec<u8>, validator: &str) {
+            *self.file.lock().unwrap() = (data, validator.to_string());
+        }
+    }
+
+    /// Serves `data` with `validator` on a local port, answering ranges with 206 and a range with
+    /// an `If-Range` that is not the file's validator with the whole file (200), as RFC 9110 has
+    /// it. Returns the base URL and the served state.
+    pub(crate) fn serve_versioned(data: Vec<u8>, validator: &str) -> (String, Arc<Versioned>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let state = Arc::new(Versioned {
+            file: Mutex::new((data, validator.to_string())),
+            requests: AtomicU64::new(0),
+            if_range: AtomicU64::new(0),
+        });
+        let served = state.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                let _ = reader.read_line(&mut request_line);
+                let head = read_head(&mut reader);
+                let value = |name: &str| {
+                    head.iter().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                    })
+                };
+                let range = value("range").and_then(|v| {
+                    let (a, b) = v.strip_prefix("bytes=")?.split_once('-')?;
+                    Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+                });
+                let if_range = value("if-range");
+                served.requests.fetch_add(1, Ordering::SeqCst);
+                served.if_range.fetch_add(u64::from(if_range.is_some()), Ordering::SeqCst);
+                let (data, validator) = served.file.lock().unwrap().clone();
+                let header = if validator.starts_with('"') || validator.starts_with("W/") { "ETag" } else { "Last-Modified" };
+                let response = match range.filter(|_| if_range.as_deref().is_none_or(|v| v == validator)) {
+                    Some((a, b)) => {
+                        let b = b.min(data.len() - 1);
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {a}-{b}/{}\r\n{header}: {validator}\r\nConnection: close\r\n\r\n",
+                            b + 1 - a,
+                            data.len()
+                        );
+                        [head.into_bytes(), data[a..=b].to_vec()].concat()
+                    }
+                    None => {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{header}: {validator}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        [head.into_bytes(), data].concat()
+                    }
+                };
+                let _ = stream.write_all(&response);
+            }
+        });
+        (base, state)
+    }
+
+    /// Drops every file from the process-wide cache as its eviction does, without the new
+    /// generation [`clear_cache`] starts.
+    pub(crate) fn evict_cached_files() {
+        let mut cache = file_cache();
+        cache.files.clear();
+        cache.order.clear();
+        cache.bytes = 0;
+    }
+
+    /// Catches an open that takes its first block from the process-wide cache, stored without a
+    /// validator, and fetches its second from a server that now sends an `ETag`, adopting that
+    /// tag as its version: it records a change instead.
+    #[cfg(feature = "grib")]
+    #[test]
+    fn an_open_joining_cached_bytes_without_a_validator_and_a_tagged_response_records_a_change() {
+        let _serial = cache_test_guard();
+        let data = test_data();
+        let (base, served) = serve_versioned(data.clone(), "");
+        let remote = Remote::Url(format!("{base}/first-bytes.bin"));
+        let options =
+            |blocks: u64| HttpOptions { block_size: 4096, ingested_bytes_at_open: Some(blocks * 4096), ..HttpOptions::from_env() };
+        let first = RangeReader::open_with(&remote, options(1)).unwrap();
+        assert!(!first.changed() && first.validator().is_none());
+        served.replace(data, "\"2\"");
+        let second = RangeReader::open_with(&remote, options(2)).unwrap();
+        assert!(second.changed(), "block 0 from the cache without a validator, block 1 with \"2\"");
+        let third = RangeReader::open_with(&remote, options(2)).unwrap();
+        assert!(!third.changed(), "the cache's entry was dropped: the next open fetches both blocks");
+    }
+
+    /// Catches validators of different kinds, or an entity tag and its weak form, taken for two
+    /// versions of a file: only two tags whose opaque parts differ, or two different dates, do.
+    #[test]
+    fn validators_differ_only_within_their_kind() {
+        let differ = |a: &str, b: &str| validators_differ(Some(a), Some(b));
+        let date = |d: &str| format!("{DATE_VALIDATOR}{d}");
+        assert!(differ("\"1\"", "\"2\""));
+        assert!(differ("W/\"1\"", "\"2\""));
+        assert!(differ(&date("Sat, 05 Dec 2026 00:00:00 GMT"), &date("Sat, 05 Dec 2026 00:00:01 GMT")));
+        assert!(!differ("W/\"1\"", "\"1\""), "a weak comparison");
+        assert!(!differ("\"1\"", &date("Sat, 05 Dec 2026 00:00:00 GMT")), "an entity tag and a date are not comparable");
+        assert!(!differ("abc", &date("Sat, 05 Dec 2026 00:00:00 GMT")), "an unquoted entity tag is still a tag");
+        assert!(!validators_differ(Some("\"1\""), None) && !validators_differ(None, None));
+    }
+
+    /// Catches a server that ignores ranges taken for a changed file, or a changed file taken for
+    /// one: a whole file in answer to `If-Range` with the tag sent, or its weak form, is no change;
+    /// with another tag, no validator or a date, it is. A range with another tag is a change.
+    #[test]
+    fn a_whole_file_in_answer_to_if_range_shows_a_change_unless_it_has_the_tag() {
+        let date = format!("{DATE_VALIDATOR}Sat, 05 Dec 2026 00:00:00 GMT");
+        let sent = Some("\"1\"");
+        assert!(!shows_change(sent, 200, Some("\"1\"")));
+        assert!(!shows_change(sent, 200, Some("W/\"1\"")), "a weakened tag");
+        assert!(shows_change(sent, 200, Some("\"2\"")));
+        assert!(shows_change(sent, 200, None), "no validator");
+        assert!(shows_change(sent, 200, Some(&date)), "a date");
+        assert!(shows_change(sent, 206, Some("\"2\"")));
+        assert!(!shows_change(sent, 206, None), "a range without a validator");
+        assert!(shows_change(Some("W/\"1\""), 206, Some("W/\"2\"")), "a weak tag, compared");
+        assert!(!shows_change(None, 200, Some("\"2\"")), "nothing expected");
+    }
+
+    /// Catches the process-wide cache holding parts of two versions of a file: a block stored
+    /// with another validator than the parts held (or with one where they had none) replaces them
+    /// all, and one stored with the same validator keeps them.
+    #[test]
+    fn a_part_of_another_version_replaces_the_cached_parts() {
+        let mut cache = FileCache::new();
+        let url = "https://a.example/f.grib2";
+        cache.store(("f", url, false, Some("\"1\"")), 128, Slot::Block(64, 0), Arc::from(&b"old0"[..]), 1024);
+        cache.store(("f", url, false, Some("\"1\"")), 128, Slot::Block(64, 1), Arc::from(&b"old1"[..]), 1024);
+        cache.store(("f", url, false, Some("\"1\"")), 128, Slot::Prefix, Arc::from(&b"o"[..]), 1024);
+        assert_eq!(cache.files["f"].blocks.len(), 2, "the same version keeps the parts");
+        cache.store(("f", url, false, Some("\"2\"")), 128, Slot::Block(64, 1), Arc::from(&b"new1"[..]), 1024);
+        let file = &cache.files["f"];
+        assert!(file.prefix.is_none() && !file.blocks.contains_key(&(64, 0)), "the older version's parts are dropped");
+        assert_eq!(file.blocks[&(64, 1)].as_ref(), b"new1");
+        assert_eq!(file.validator.as_deref(), Some("\"2\""));
+        assert_eq!(cache.bytes, 4);
+        // Parts stored without a validator, then a response with one: replaced too.
+        cache.store(("g", url, false, None), 128, Slot::Block(64, 0), Arc::from(&b"none"[..]), 1024);
+        cache.store(("g", url, false, Some("\"3\"")), 128, Slot::Block(64, 1), Arc::from(&b"tag3"[..]), 1024);
+        assert!(!cache.files["g"].blocks.contains_key(&(64, 0)), "a part without a validator is dropped");
     }
 
     /// A read kept on its origin keeps its later requests there too: a file whose first block
@@ -6447,10 +6818,10 @@ pub(crate) mod tests {
     fn the_cache_test_guard_holds_the_caches_eviction() {
         let _serial = cache_test_guard();
         let mut cache = file_cache();
-        cache.store(("guard-test://first", "guard-test://first", false), 5, Slot::Whole, Arc::from(&b"first"[..]), 1 << 20);
+        cache.store(("guard-test://first", "guard-test://first", false, None), 5, Slot::Whole, Arc::from(&b"first"[..]), 1 << 20);
         // A budget the cache is already over: without the guard, this store evicts the oldest
         // entries, the one above among them.
-        cache.store(("guard-test://second", "guard-test://second", false), 6, Slot::Whole, Arc::from(&b"second"[..]), 6);
+        cache.store(("guard-test://second", "guard-test://second", false, None), 6, Slot::Whole, Arc::from(&b"second"[..]), 6);
         assert!(cache.files.get("guard-test://first").is_some_and(|f| f.whole.is_some()), "evicted while the guard was held");
     }
 
@@ -6483,7 +6854,9 @@ pub(crate) mod tests {
         let _serial = cache_test_guard();
         let (url, _) = serve(test_data(), Mode::Ranges);
         let r = RangeReader::open(&Remote::Url(url.clone())).unwrap();
-        assert!(r.sharing_key().is_some_and(|k| k.ends_with(&format!("\n{}", CACHE_GENERATION.load(Ordering::Relaxed)))));
+        let generation = CACHE_GENERATION.load(Ordering::Relaxed).to_string();
+        let key = r.sharing_key().unwrap();
+        assert_eq!(key.split('\n').nth(1), Some(generation.as_str()), "the key's generation: {key:?}");
         CACHE_GENERATION.fetch_add(1, Ordering::Relaxed);
         assert_eq!(r.sharing_key(), None, "the generation moved since the open");
         let again = RangeReader::open(&Remote::Url(url)).unwrap();

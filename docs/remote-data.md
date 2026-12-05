@@ -400,37 +400,43 @@ either way. In WebAssembly, `openUrl` sends its requests through the host's `fet
 follows redirects itself; a `fetch` that refuses them (`redirect: "error"`) keeps reads on their
 origin.
 
-The first request of a remote file asks for its first 16,384 bytes, as GDAL's `/vsicurl/` does:
-a file that is not what its name says (64 MiB of noise named `.tif`, say) is refused after them,
-not downloaded. A feature-service query (`f=json`, `f=pjson`, `f=pbf` or `resultRecordCount=`)
-or a WFS `GetFeature` URL is not requested at all when no allowed driver could read its answer:
-for a vector open, when the list leaves out the ESRIJSON, ESRIPBF, GeoJSON and GML drivers (and
-GDAL, with the `gdal` feature), and for `open` and `info`, every raster driver too. A remote
-`.json` or `.geojson` document opened as a raster is identified by its
-first 32,768 bytes, as GDAL's STACTA and STACIT drivers identify one: unless they show a STAC
-document, it is refused after them rather than fetched whole to be read as GeoJSON. A remote file
-opened as a raster whose name points to no raster driver (`x`, `x.bin`, `dir.json/x`, a vector
-file's name) or to a labelled raw raster, read with a `.hdr` a remote file comes without (ENVI's
-`.dat`, `.bsq`, `.bip`; EHdr's `.bil`, `.flt`), is judged by its first 16,384 bytes too: it is
-downloaded whole only when they show a format the whole read takes under that name (PNG, JPEG,
-TIFF, HDF5, netCDF or GRIB named for no raster driver, or a Surfer 6 binary grid under either).
-Other documents and STAC items are refused after that probe (GDAL refuses a document after
-49,152 bytes). Whole-raster and generic dataset opens intentionally download the complete
-extensionless image, including TIFF. For large remote TIFFs, use `open_raster(..., lazy=True)`
-or `rio.open`: their window and overview reads work by range under any name. `info` judges the names it
-reads by content alone the same way. The refusal, and the errors of a whole read that follows,
-name the dataset as it was given, not its local copy. With `TERRIO_WBRASTER_FALLBACK=YES` (for
-`info`, also `TERRIO_WBVECTOR_FALLBACK=YES`), a file named for no driver is still downloaded whole,
-for their detection. Files read
-whole (PNG, JPEG, vector files) are downloaded by range, and a server
-that ignores ranges is refused for a file more than ten times the first request, as GDAL refuses
-it. What requests return is kept process-wide, as GDAL's `/vsicurl/` cache keeps it, so a file
-opened again costs no request for the bytes already read; entries are keyed by the URL and by the
-headers and credentials sent, so bytes fetched with a credential are never returned to an open
-without it. The headers and credentials a file's requests carry (path-specific options included)
-are read when it is opened, as GDAL's `/vsicurl/` handle reads its options when it is created: an
-option changed while a file is open applies to the next open, not to the open file's later reads.
-`terrio.clear_http_cache()` empties the cache (GDAL's `VSICurlClearCache`).
+The first request of a remote file asks for its first 16,384 bytes, as GDAL's `/vsicurl/` does: a
+file that is not what its name says (64 MiB of noise named `.tif`, say) is refused after them, not
+downloaded. A feature-service query (`f=json`, `f=pjson`, `f=pbf` or `resultRecordCount=`) or a WFS
+`GetFeature` URL is not requested at all when no allowed driver could read its answer: for a vector
+open, when the list leaves out the ESRIJSON, ESRIPBF, GeoJSON and GML drivers (and GDAL, with the
+`gdal` feature), and for `open` and `info`, every raster driver too. A remote `.json` or `.geojson`
+document opened as a raster is identified by its first 32,768 bytes, as GDAL's STACTA and STACIT
+drivers identify one: unless they show a STAC document, it is refused after them rather than fetched
+whole to be read as GeoJSON. A remote file opened as a raster whose name points to no raster driver
+(`x`, `x.bin`, `dir.json/x`, a vector file's name) or to a labelled raw raster, read with a `.hdr` a
+remote file comes without (ENVI's `.dat`, `.bsq`, `.bip`; EHdr's `.bil`, `.flt`), is judged by its
+first 16,384 bytes too: it is downloaded whole only when they show a format the whole read takes
+under that name (PNG, JPEG, TIFF, HDF5, netCDF or GRIB named for no raster driver, or a Surfer 6
+binary grid under either). Other documents and STAC items are refused after that probe (GDAL refuses
+a document after 49,152 bytes). Whole-raster and generic dataset opens intentionally download the
+complete extensionless image, including TIFF. For large remote TIFFs, use `open_raster(...,
+lazy=True)` or `rio.open`: their window and overview reads work by range under any name. `info`
+judges the names it reads by content alone the same way. The refusal, and the errors of a whole read
+that follows, name the dataset as it was given, not its local copy. With
+`TERRIO_WBRASTER_FALLBACK=YES` (for `info`, also `TERRIO_WBVECTOR_FALLBACK=YES`), a file named for
+no driver is still downloaded whole, for their detection. Files read whole (PNG, JPEG, vector files)
+are downloaded by range, and a server that ignores ranges is refused for a file more than ten times
+the first request, as GDAL refuses it. What requests return is kept process-wide, as GDAL's
+`/vsicurl/` cache keeps it, so a file opened again costs no request for the bytes already read;
+entries are keyed by the URL and by the headers and credentials sent, so bytes fetched with a
+credential are never returned to an open without it. Each entry records the file's validator (its
+`ETag`, else its `Last-Modified` date): bytes received with another validator (or with one where the
+parts held had none) replace the parts held, so an entry never holds parts of two versions of a
+file, and a reader does not take a part of another version than the one it opened. A server that
+sends a validator on some responses and none on others thus makes the parts held be dropped, and
+fetched again, at each switch. As with GDAL's cache, an open of a file whose first bytes are cached
+sends no request for them and so starts from the cached version; a remote GRIB open that then finds
+another version while reading its headers opens the new one. The headers and credentials a file's
+requests carry (path-specific options included) are read when it is opened, as GDAL's `/vsicurl/`
+handle reads its options when it is created: an option changed while a file is open applies to the
+next open, not to the open file's later reads. `terrio.clear_http_cache()` empties the cache (GDAL's
+`VSICurlClearCache`).
 
 Bodies fetched whole are capped: a JSON document at `CPL_JSON_MAX_SIZE` (GDAL's 100 MB), a page of
 an object store's listing (remote Zarr groups) at 64 MiB, a STAC signing token response at 64 KiB.
@@ -508,31 +514,42 @@ those Python opens to read a raster from several threads) share them until the l
 the file has gone unchanged for 2 seconds. A reader opened sooner after a change keeps its bands to
 itself, since a second change within the same tick of the file's timestamps would leave its version
 as it was. A reader that misses a band another reader of the file is decoding to keep whole waits
-for it (30 seconds at most in all for one read) and reads it from the cache, rather than decode
-it too; a reader on a thread of a rayon pool decodes it itself. A band a read keeps only in part
+for it (30 seconds at most in all for one read) and reads it from the cache, rather than decode it
+too; a reader on a thread of a rayon pool decodes it itself. A band a read keeps only in part
 (larger than its share of the cache) is neither waited for nor shared that way: each reader that
-needs rows the cache does not hold decodes it. The open readers of a remote GRIB file share its bands in the same way
-when their requests carry the same credentials, headers and TLS settings (as the HTTP cache above
-keys a file) and the file has the same length, unless `terrio::http::clear_cache` ran between their
-opens or during one. A reader keeps its own bands from then on if, at open or later, a response it
-fetched came from another origin than the file's (a redirect), or a request it made carried other
-credentials, headers or TLS settings than its open's (path-specific options, read anew for each band
-fetched, changed), or if it reads under a STAC asset read policy. It shares none of the bands it
-fetched in that state. A read of a shared band runs the consent check a read of the file's cached
-bytes runs. Of N threads, each with its own dataset of a remote file, one fetches and decodes a band
-the others then read from the cache. A remote file replaced on its server by one of the same length
-while its readers are open is read by the readers opened then from the bands decoded of the
-original, until the cache is cleared or the last reader of it closes, even once the cache no longer
-holds the original's bytes.
-When another file is renamed over a local file's path, an open reader goes on reading the original
-and a reader opened afterwards reads the replacement. A file changed in place is not snapshotted: a
-read may combine cached chunks of the old pixels with chunks decoded from the new ones. A GRIB
-reader opened after the change is not given bands of the old bytes, unless the file's times come
-from a network file system's server whose clock is more than 2 seconds behind the reader's. So close
-its readers before changing it in place and open them again afterwards. A remote file opened again
-decodes its chunks anew (but for the bands of a remote GRIB file another open reader shares, above),
-from the bytes the HTTP cache above may still hold for its URL: `terrio::http::clear_cache` (Python:
-`terrio.clear_http_cache()`) drops them.
+needs rows the cache does not hold decodes it. The open readers of a remote GRIB file share its
+bands in the same way when their requests carry the same credentials, headers and TLS settings (as
+the HTTP cache above keys a file), the file has the same length and the same validator (its `ETag`,
+else its `Last-Modified` date, as each open saw it), and `terrio::http::clear_cache` did not run
+between their opens or during one. A reader keeps its own bands from then on if, at open or later, a
+response it fetched came from another origin than the file's (a redirect), or a request it made
+carried other credentials, headers or TLS settings than its open's (path-specific options, read anew
+for each band fetched, changed), or if it reads under a STAC asset read policy. It shares none of
+the bands it fetched in that state. A read of a shared band runs the consent check a read of the
+file's cached bytes runs. Of N threads, each with its own dataset of a remote file, one fetches and
+decodes a band the others then read from the cache. A remote GRIB file replaced on its server while
+its readers are open is another version once a response shows its new validator: a reader whose open
+received the new version shares no band with the readers of the original, and each band request of a
+reader carries the validator its open saw (in `If-Range` when it is a strong `ETag`, otherwise
+compared with the response's), so that a band read after the replacement fails with an error saying
+the file changed rather than being decoded under the original's header. Open the file again to read
+the new version. Validators are compared only for responses from the file's own origin, and an
+`ETag` is never compared with a date. A whole file sent in answer to `If-Range` without the tag sent
+is taken as a change too, so a proxy that strips the `ETag` from such responses makes band reads
+fail. An open that takes all its headers from the HTTP cache above sends no request, so it opens the
+cached version and shares its bands with the original's readers until a band request finds the
+change; `terrio::http::clear_cache` makes the next open fetch fresh headers. A server that sends
+neither an `ETag` nor a `Last-Modified` date gives nothing to compare: its readers of a file of the
+same length share bands across a replacement until the cache is cleared or the last reader of the
+original closes. When another file is renamed over a local file's path, an open reader goes on
+reading the original and a reader opened afterwards reads the replacement. A file changed in place
+is not snapshotted: a read may combine cached chunks of the old pixels with chunks decoded from the
+new ones. A GRIB reader opened after the change is not given bands of the old bytes, unless the
+file's times come from a network file system's server whose clock is more than 2 seconds behind the
+reader's. So close its readers before changing it in place and open them again afterwards. A remote
+file opened again decodes its chunks anew (but for the bands of a remote GRIB file another open
+reader shares, above), from the bytes the HTTP cache above may still hold for its URL:
+`terrio::http::clear_cache` (Python: `terrio.clear_http_cache()`) drops them.
 
 ## Allowed drivers
 
