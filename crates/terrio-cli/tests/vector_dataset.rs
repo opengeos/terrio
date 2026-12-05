@@ -142,6 +142,17 @@ fn nlt_none_drops_the_geometry() {
     assert_eq!(std::fs::read_to_string(d.join("convert.csv")).unwrap(), "state,n\nTN,1\nTN,3\n");
     ok(&["sql", "places.parquet", "sql.csv", "--nlt", "NONE", "--query", "SELECT state, n FROM places WHERE state = 'TN'"], d);
     assert_eq!(std::fs::read_to_string(d.join("sql.csv")).unwrap(), "state,n\nTN,1\nTN,3\n");
+    // A standalone --where cannot test the geometry, with or without --nlt NONE (the WHERE of a
+    // SQL query can): skipping its column changes no filter's result.
+    for nlt in [&[][..], &["--nlt", "NONE"][..]] {
+        let args = [&["convert", "places.parquet", "present.csv", "--where", "geometry IS NOT NULL"][..], nlt].concat();
+        assert!(fails(&args, d).contains("no field named 'geometry'"));
+    }
+    // A GeoParquet output of a layer without geometry reads back without one.
+    ok(&["convert", "places.parquet", "table.parquet", "--nlt", "NONE"], d);
+    let table = layers(&d.join("table.parquet")).remove(0);
+    assert_eq!(table.features.len(), 3);
+    assert!(table.features.iter().all(|f| f.geometry.is_none()));
     ok(&["sql", "places.parquet", "kept.csv", "--query", "SELECT state FROM places WHERE state = 'TN'"], d);
     assert_eq!(std::fs::read_to_string(d.join("kept.csv")).unwrap().lines().next(), Some("WKT,state"));
 

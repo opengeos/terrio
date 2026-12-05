@@ -1136,8 +1136,8 @@ struct SqlArgs {
 /// `ogr2ogr -sql ... -nlt` does (`"NONE"` drops them, `"PROMOTE_TO_MULTI"`, `"POINT"`...).
 /// Supports the spatial-function subset in docs/sql.md; explicit geometry expressions replace primary geometry.
 #[wasm_bindgen]
-pub fn sql(src: JsValue, query: &str, options: JsValue) -> Result<Dataset, JsError> {
-    let a: SqlArgs = parse_options(&options)?;
+pub fn sql(src: JsValue, query: &str, options: Option<JsValue>) -> Result<Dataset, JsError> {
+    let a: SqlArgs = parse_options(&options.unwrap_or(JsValue::UNDEFINED))?;
     let geometry_type = a.nlt.as_deref().map(terrio::ops::vector_filter::GeometryConversion::parse).transpose().map_err(js_err)?;
     let layers = input_layers(&src)?;
     let result = terrio::ops::sql::query_with(&layers, query, geometry_type).map_err(js_err)?;

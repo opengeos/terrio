@@ -116,13 +116,18 @@ impl VectorTranslateOptions {
     /// Whether translating needs the geometries the reader decodes: `false` when `-nlt NONE`
     /// drops them and no option uses them first (a spatial filter, exploding collections, a
     /// geometry operation, a `-sql` statement). A GeoParquet reader then fetches no geometry
-    /// column chunk.
+    /// column chunk. A `-where` clause that names `geometry` (a field of that name, as a
+    /// standalone filter cannot test the geometry) or does not parse keeps it read, to be safe.
     pub fn reads_geometry(&self) -> bool {
         self.geometry_type != Some(GeometryConversion::NoGeometry)
             || self.spatial_filter.is_some()
             || self.explode_collections
             || self.geometry_op.is_some()
             || self.sql.is_some()
+            || self.where_clause.as_deref().is_some_and(|w| match crate::ops::sql::Expression::parse(w) {
+                Ok(e) => e.fields().iter().any(|f| f.eq_ignore_ascii_case("geometry")),
+                Err(_) => true,
+            })
     }
 
     /// The `-spat` rectangle for readers of `input` that use it to skip features (GeoPackage's
@@ -547,7 +552,9 @@ fn single_type(t: GeometryType) -> GeometryType {
 pub fn convert_geometry(g: Geometry, conv: GeometryConversion) -> Geometry {
     use GeometryType as T;
     let target = match conv {
-        GeometryConversion::Keep | GeometryConversion::Any | GeometryConversion::NoGeometry => return g,
+        GeometryConversion::Keep | GeometryConversion::Any => return g,
+        // `translate` removes the geometries before converting: one geometry is left as it is.
+        GeometryConversion::NoGeometry => return g,
         GeometryConversion::PromoteToMulti => match g.geom_type() {
             T::Point | T::LineString | T::Polygon => promote_type(g.geom_type()),
             _ => return g,
@@ -903,6 +910,11 @@ mod tests {
         let o = VectorTranslateOptions { explode_collections: false, spatial_filter: Some((0.0, 0.0, 1.0, 1.0)), ..o };
         assert!(o.reads_geometry());
         assert_eq!(translate(std::slice::from_ref(&l), &o).unwrap()[0].len(), 3);
+
+        // A WHERE clause that tests the geometry needs it read.
+        let o = VectorTranslateOptions { spatial_filter: None, where_clause: Some("geometry IS NOT NULL".into()), ..o };
+        assert!(o.reads_geometry());
+        assert!(!VectorTranslateOptions { where_clause: Some("v > 1".into()), ..o }.reads_geometry());
     }
 
     #[test]
