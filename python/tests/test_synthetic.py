@@ -362,7 +362,7 @@ def test_translate():
     assert scaled.read(2).max() == 255
 
 
-def test_translate_keeps_dataset_items(tmp_path):
+def test_translate_copies_dataset_items_as_gdal_translate(tmp_path):
     """Dataset items are copied as gdal_translate copies them (GDAL 3.13.3), whole or by window."""
     gdal = pytest.importorskip("osgeo.gdal")
     src = tmp_path / "items.tif"

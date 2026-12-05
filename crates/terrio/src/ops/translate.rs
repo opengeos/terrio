@@ -50,7 +50,7 @@ impl OpenedRaster {
     fn translate(self, options: &TranslateOptions, overview: OverviewSelection) -> Result<RasterDataset> {
         match self {
             Self::Lazy(mut src) => translate_lazy(&mut src, options, overview),
-            Self::Whole(src) => translate_whole(&src, options, overview),
+            Self::Whole(src) => translate_with_overview(&src, options, overview),
         }
     }
 }
@@ -86,7 +86,7 @@ pub fn translate_path_to_file(
             if options.assign_ullr.is_none() {
                 crate::drivers::common::keep_unreferenced(&mut write_options, destination, src.geotransform_present.unwrap_or(true));
             }
-            crate::write_raster_dataset(&translate_whole(&src, options, overview)?, destination, &write_options)
+            crate::write_raster_dataset(&translate_with_overview(&src, options, overview)?, destination, &write_options)
         }
     }
 }
@@ -413,10 +413,9 @@ pub fn translate(ds: &RasterDataset, o: &TranslateOptions) -> Result<RasterDatas
     translate_pixels(ds, o, None, OverviewSelection::Auto)
 }
 
-/// [`translate`] of a raster read whole when `overview` was selected for it: read at full
-/// resolution, but with the dataset items of an output read with `overview`, as `gdal_translate`
-/// copies them (`-ovr NONE` is not a copy as it is).
-fn translate_whole(ds: &RasterDataset, o: &TranslateOptions, overview: OverviewSelection) -> Result<RasterDataset> {
+/// [`translate`], with the dataset items `gdal_translate` copies to an output read with
+/// `overview` (`-ovr NONE` is not a copy as it is). The pixels are those of `ds`.
+fn translate_with_overview(ds: &RasterDataset, o: &TranslateOptions, overview: OverviewSelection) -> Result<RasterDataset> {
     translate_pixels(ds, o, None, overview)
 }
 
@@ -1746,7 +1745,7 @@ mod tests {
             assert_eq!(translate(&d, &o).unwrap().raster.metadata, expected, "{case}");
         }
         // A raster read whole for `-ovr NONE` is not copied as it is: CACHE_PATH is dropped.
-        let none = translate_whole(&d, &TranslateOptions::default(), OverviewSelection::None).unwrap().raster.metadata;
+        let none = translate_with_overview(&d, &TranslateOptions::default(), OverviewSelection::None).unwrap().raster.metadata;
         let expected: Vec<(String, String)> =
             ITEMS.iter().filter(|(k, _)| *k != "CACHE_PATH").map(|(k, v)| (k.to_string(), v.to_string())).collect();
         assert_eq!(none, expected);
