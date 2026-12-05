@@ -96,13 +96,18 @@ impl ActiveScan {
         self.done = 0;
     }
 
-    pub(super) fn check_restart(&mut self, handle: &mut SourceHandle<'_>) -> Result<()> {
+    /// Starts an MCU: processes a restart marker when an interval ends, then returns whether to
+    /// decode the MCU. As libjpeg-turbo 3.2.1's `decode_mcu` functions (`src/jdhuff.c`,
+    /// `src/jdphuff.c`), an MCU that starts with the reader out of data is not decoded: its
+    /// blocks keep their coefficients (zero in a sequential scan) and the predictors and EOB
+    /// run are left as they are.
+    pub(super) fn start_mcu(&mut self, handle: &mut SourceHandle<'_>) -> Result<bool> {
         if self.meta.restart_interval > 0 && self.done > 0 && self.done.is_multiple_of(self.meta.restart_interval) {
             self.bits.restart(handle)?;
             self.pred.fill(0);
             self.eobrun = 0;
         }
-        Ok(())
+        Ok(!self.bits.insufficient)
     }
 }
 
@@ -148,13 +153,14 @@ pub(super) fn decode_prog_coef_row(
                 let by_end = ((my + 1) * c.v).min(scan.meta.units_y);
                 for by in by_start..by_end {
                     for bx in 0..scan.meta.units_x {
-                        scan.check_restart(handle)?;
-                        let mut discard = [0i16; 64];
-                        let blk = if bx < bw { &mut coef_row[ci][(by - by_start) * bw + bx] } else { &mut discard };
-                        if let Some(dct) = dct.as_deref() {
-                            decode_prog_dc_first(&mut scan.bits, handle, dct, &mut scan.pred[ci], al, blk)?;
-                        } else {
-                            decode_prog_dc_refine(&mut scan.bits, handle, al, blk)?;
+                        if scan.start_mcu(handle)? {
+                            let mut discard = [0i16; 64];
+                            let blk = if bx < bw { &mut coef_row[ci][(by - by_start) * bw + bx] } else { &mut discard };
+                            if let Some(dct) = dct.as_deref() {
+                                decode_prog_dc_first(&mut scan.bits, handle, dct, &mut scan.pred[ci], al, blk)?;
+                            } else {
+                                decode_prog_dc_refine(&mut scan.bits, handle, al, blk)?;
+                            }
                         }
                         scan.done += 1;
                     }
@@ -171,8 +177,8 @@ pub(super) fn decode_prog_coef_row(
                     )
                     .collect::<Result<_>>()?;
                 for ux in 0..mcux {
-                    scan.check_restart(handle)?;
-                    for (si, &(ci, _, _)) in scan.meta.comps.iter().enumerate() {
+                    let decode = scan.start_mcu(handle)?;
+                    for (si, &(ci, _, _)) in scan.meta.comps.iter().enumerate().filter(|_| decode) {
                         let c = &header.comps[ci];
                         let bw = mcux * c.h;
                         for v in 0..c.v {
@@ -199,13 +205,14 @@ pub(super) fn decode_prog_coef_row(
             let by_end = ((my + 1) * c.v).min(scan.meta.units_y);
             for by in by_start..by_end {
                 for bx in 0..scan.meta.units_x {
-                    scan.check_restart(handle)?;
-                    let mut discard = [0i16; 64];
-                    let blk = if bx < bw { &mut coef_row[ci][(by - by_start) * bw + bx] } else { &mut discard };
-                    if ah == 0 {
-                        decode_prog_ac_first(&mut scan.bits, handle, &act, ss, se, al, &mut scan.eobrun, blk)?;
-                    } else {
-                        decode_prog_ac_refine(&mut scan.bits, handle, &act, ss, se, al, &mut scan.eobrun, blk)?;
+                    if scan.start_mcu(handle)? {
+                        let mut discard = [0i16; 64];
+                        let blk = if bx < bw { &mut coef_row[ci][(by - by_start) * bw + bx] } else { &mut discard };
+                        if ah == 0 {
+                            decode_prog_ac_first(&mut scan.bits, handle, &act, ss, se, al, &mut scan.eobrun, blk)?;
+                        } else {
+                            decode_prog_ac_refine(&mut scan.bits, handle, &act, ss, se, al, &mut scan.eobrun, blk)?;
+                        }
                     }
                     scan.done += 1;
                 }
@@ -370,8 +377,11 @@ impl<'a> JpegStreamReader<'a> {
                     let by_end = ((my + 1) * c.v).min(scan.meta.units_y);
                     for by in by_start..by_end {
                         for bx in 0..scan.meta.units_x {
-                            scan.check_restart(&mut self.handle)?;
-                            decode_baseline_block(&mut scan.bits, &mut self.handle, &dct, &act, &mut scan.pred[ci], &mut block)?;
+                            if scan.start_mcu(&mut self.handle)? {
+                                decode_baseline_block(&mut scan.bits, &mut self.handle, &dct, &act, &mut scan.pred[ci], &mut block)?;
+                            } else {
+                                block.fill(0);
+                            }
                             if run_idct && bx < mcux * c.h {
                                 let at = (by - by_start) * cs.dct * cs.stride + bx * cs.dct;
                                 idct_scaled(cs.dct, &block, &self.comp_qt[ci], &mut dst[ci][at..], cs.stride);
@@ -392,14 +402,18 @@ impl<'a> JpegStreamReader<'a> {
                         })
                         .collect::<Result<_>>()?;
                     for ux in 0..mcux {
-                        scan.check_restart(&mut self.handle)?;
+                        let decode = scan.start_mcu(&mut self.handle)?;
                         for (si, &(ci, _, _)) in scan.meta.comps.iter().enumerate() {
                             let c = &self.header.comps[ci];
                             let cs = &self.layout.comps[ci];
                             let (dct, act) = (&tables[si].0, &tables[si].1);
                             for v in 0..c.v {
                                 for h in 0..c.h {
-                                    decode_baseline_block(&mut scan.bits, &mut self.handle, dct, act, &mut scan.pred[ci], &mut block)?;
+                                    if decode {
+                                        decode_baseline_block(&mut scan.bits, &mut self.handle, dct, act, &mut scan.pred[ci], &mut block)?;
+                                    } else {
+                                        block.fill(0);
+                                    }
                                     if run_idct {
                                         let bx = ux * c.h + h;
                                         let at = v * cs.dct * cs.stride + bx * cs.dct;

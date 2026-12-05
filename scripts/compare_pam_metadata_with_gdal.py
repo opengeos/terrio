@@ -16,6 +16,11 @@ Items a file holds itself (an ERDAS Imagine file's ``GDAL_MetaData`` tables, lay
 compared with GDAL's sidecars off (``GDAL_PAM_ENABLED=NO``), as is a GeoTIFF copy terrio writes of
 the file against ``gdal_translate``'s; so are the box's named domains (through the Python bindings,
 when installed) and the box of a JPEG 2000 copy terrio writes with ``WRITE_METADATA=YES``.
+The dataset items ``terrio translate`` copies from VRT, ERDAS Imagine and JPEG 2000 files holding
+them, to a GeoTIFF and to an ERMapper file's sidecar, are compared with ``gdal_translate``'s for
+each option that changes which items GDAL copies (``-ot``, ``-scale``, ``-a_nodata``, ``-srcwin``,
+``-projwin``, ``-outsize``, ``-tr``, ``-a_ullr``, ``-a_srs``, ``-ovr NONE``, ``-b``), both outputs
+read by GDAL.
 
 Usage: ``compare_pam_metadata_with_gdal.py DATA_DIR [--terrio PATH] [--json]``.
 """
@@ -277,6 +282,102 @@ def declared(summary, aux):
     return out
 
 
+# Dataset items exercising each rule of gdal_translate's copy (GDAL 3.13.3, GDALTranslate).
+TRANSLATE_ITEMS = {
+    "DS_KEY": "ds_value",
+    "TIFFTAG_MINSAMPLEVALUE": "1",
+    "TIFFTAG_MAXSAMPLEVALUE": "2",
+    "NITF_BLOCKA_X": "b",
+    "CACHE_PATH": "/c",
+    "NODATA_VALUES": "0 0",
+    # A dataset-level statistic, which gdal_translate copies whatever the options, unlike a band's.
+    "STATISTICS_MINIMUM": "1",
+}
+
+# gdal_translate's options and terrio translate's equivalents: each changes which items GDAL copies.
+TRANSLATE_CASES = (
+    ("copy", [], []),
+    ("-ot Int32", ["-ot", "Int32"], ["--ot", "Int32"]),
+    ("-ot Float32", ["-ot", "Float32"], ["--ot", "Float32"]),
+    ("-scale", ["-scale"], ["--scale"]),
+    ("-scale -exponent 2", ["-scale", "-exponent", "2"], ["--scale", "--exponent", "2"]),
+    ("-a_nodata", ["-a_nodata", "5"], ["--a-nodata", "5"]),
+    ("-srcwin", ["-srcwin", "1", "1", "10", "10"], ["--srcwin", "1", "1", "10", "10"]),
+    ("-projwin", ["-projwin", "101", "199", "111", "189"], ["--projwin", "101", "199", "111", "189"]),
+    # A window covering the whole raster is the whole raster: GDAL compares the window itself.
+    ("-srcwin (whole)", ["-srcwin", "0", "0", "32", "32"], ["--srcwin", "0", "0", "32", "32"]),
+    ("-projwin (whole)", ["-projwin", "100", "200", "132", "168"], ["--projwin", "100", "200", "132", "168"]),
+    ("-outsize", ["-outsize", "16", "16"], ["--outsize", "16", "16"]),
+    ("-a_ullr", ["-a_ullr", "0", "10", "10", "0"], ["--a-ullr", "0", "10", "10", "0"]),
+    ("-tr", ["-tr", "2", "2"], ["--tr", "2", "2"]),
+    ("-a_srs", ["-a_srs", "EPSG:4326"], ["--a-srs", "EPSG:4326"]),
+    ("-ovr NONE", ["-ovr", "NONE"], ["--overview", "NONE"]),
+    ("-b 1", ["-b", "1"], ["-b", "1"]),
+    ("-b 2 -b 1", ["-b", "2", "-b", "1"], ["-b", "2", "-b", "1"]),
+)
+
+
+def translate_sources(root):
+    """VRT, ERDAS Imagine and JPEG 2000 files holding :data:`TRANSLATE_ITEMS`, without sidecars.
+
+    Args:
+        root: The directory to write in.
+
+    Returns:
+        The files' paths.
+    """
+    mem = gdal.GetDriverByName("MEM").Create("", 32, 32, 2, gdal.GDT_Float32)
+    mem.SetGeoTransform([100, 1, 0, 200, 0, -1])
+    mem.SetMetadata(TRANSLATE_ITEMS)
+    for b in (1, 2):
+        mem.GetRasterBand(b).Fill(b)
+    paths = [root / "items.vrt", root / "items.img", root / "items.jp2"]
+    gdal.SetConfigOption("GDAL_PAM_ENABLED", "NO")
+    try:
+        gdal.GetDriverByName("GTiff").CreateCopy(str(root / "items.tif"), mem)
+        gdal.Translate(str(paths[0]), str(root / "items.tif"), format="VRT")
+        gdal.GetDriverByName("HFA").CreateCopy(str(paths[1]), mem)
+        uint16 = gdal.Translate("", mem, format="MEM", outputType=gdal.GDT_UInt16)
+        gdal.GetDriverByName("JP2OpenJPEG").CreateCopy(str(paths[2]), uint16, options=["WRITE_METADATA=YES"])
+    finally:
+        gdal.SetConfigOption("GDAL_PAM_ENABLED", None)
+    return paths
+
+
+def translated_items_differences(terrio, root, source, driver, ext):
+    """The dataset items of ``gdal_translate`` and ``terrio translate`` outputs that differ.
+
+    Both outputs are read by GDAL, their sidecars included, for every case of
+    :data:`TRANSLATE_CASES`.
+
+    Args:
+        terrio: The terrio CLI.
+        root: The directory to write in.
+        source: The source raster.
+        driver: GDAL's output driver.
+        ext: The output's extension.
+
+    Returns:
+        A list of differences, empty when every case agrees.
+    """
+    out = []
+    for i, (name, gdal_args, terrio_args) in enumerate(TRANSLATE_CASES):
+        stem = f"tr_{source.suffix[1:]}_{driver}_{i}"
+        theirs, ours = root / f"{stem}_gdal.{ext}", root / f"{stem}_terrio.{ext}"
+        gdal.Translate(str(theirs), str(source), options=["-of", driver, *gdal_args])
+        command = [terrio, "translate", str(source), str(ours), "--of", driver, *terrio_args]
+        subprocess.run(command, capture_output=True, text=True, check=True)
+        expected, actual = (gdal.Info(str(p), format="json").get("metadata", {}).get("", {}) for p in (theirs, ours))
+        # gdal_translate's copy of a JPEG 2000 file declares AREA_OR_POINT=Area, which the JPEG
+        # 2000 file does not list and terrio's copy does not declare: the known difference the
+        # "AREA_OR_POINT (known difference)" case reports. Only that difference is left out.
+        if source.suffix == ".jp2" and expected.get("AREA_OR_POINT") == "Area" and "AREA_OR_POINT" not in actual:
+            expected.pop("AREA_OR_POINT")
+        if expected != actual:
+            out.append({name: dict(gdal=expected, other=actual)})
+    return out
+
+
 def record(name, compare):
     """Runs one comparison.
 
@@ -418,6 +519,18 @@ def main():
             return differs
 
         records.append(record("JP2 WRITE_METADATA values that write the box", write_metadata_values))
+
+        # The dataset items translate copies (issue #1521), from VRT, Imagine and JPEG 2000 files
+        # holding them, to a GeoTIFF and to an ERMapper file's sidecar, for each option that changes
+        # what gdal_translate copies.
+        for source in translate_sources(root):
+            for driver, ext in (("GTiff", "tif"), ("ERS", "ers")):
+                records.append(
+                    record(
+                        f"translate {source.suffix[1:].upper()} items to {driver}",
+                        lambda s=source, d=driver, e=ext: translated_items_differences(args.terrio, root, s, d, e),
+                    )
+                )
     data = Path(args.data)
     real = 0
     for aux in sorted(data.rglob("*.aux.xml")) if data.is_dir() else []:

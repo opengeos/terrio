@@ -1466,7 +1466,10 @@ def suite_pam_metadata(ctx):
         "and GeoTIFF and JPEG 2000 copies of them: exactly equal, but for AREA_OR_POINT=Area, which "
         "gdal_translate's GeoTIFF copy of a JPEG 2000 file declares and terrio's does not: a known "
         "difference, compared in a case of its own, which reports it as differing, so that the copy's "
-        "other items are compared exactly.", 3,
+        "other items are compared exactly. The dataset items terrio translate copies from VRT, ERDAS Imagine "
+        "and JPEG 2000 files to GeoTIFF and ERMapper (sidecar) outputs, for each option that changes which "
+        "items gdal_translate copies (-ot, -scale, -a_nodata, -srcwin, -projwin, -outsize, -tr, -a_ullr, -a_srs, -ovr NONE, -b), "
+        "both outputs read by GDAL: exactly equal, AREA_OR_POINT of a JPEG 2000 source aside.", 3,
         # No warp output is compared; the script's records, not its exit code, judge each case.
         warp_grid=None, classify=classify_metadata,
     )
@@ -3719,7 +3722,9 @@ def suite_png_jpeg_reads(ctx):
                   "raster, a single-band window, every overview (GetOverview) and a window of the first, "
                   "for baseline and progressive grayscale, 4:2:0, 4:2:2, 4:4:0, 4:4:4 and restart-interval "
                   "JPEGs (odd, threshold and strip sizes), progressive JPEGs with omitted or unrefined scans "
-                  "(libjpeg block smoothing), 1 to 16-bit gray, gray+alpha, RGB, RGBA, palette+tRNS and Adam7 "
+                  "(libjpeg block smoothing), restart intervals cut short by a following SOS, DHT or EOI and "
+                  "restart markers renumbered ahead or behind (libjpeg's resynchronization, with its warning "
+                  "required), 1 to 16-bit gray, gray+alpha, RGB, RGBA, palette+tRNS and Adam7 "
                   "PNGs, a PNG with .ovr and .msk and a JPEG with .ovr. GDAL writes the inputs except the "
                   "committed cjpeg/jpegtran fixtures and the Adam7 PNG; the file set is compared as a set.")
     missing = missing_modules("terrio", "numpy", "osgeo")

@@ -2939,7 +2939,20 @@ these items, without a scale of 1 or an offset of 0, as GDAL writes them.
 The `pam-metadata` conformance suite compares `terrio info --json` with
 `gdalinfo -json` on GDAL-written sidecars (GeoTIFF, PNG, EHdr, JPEG), a
 sidecar over a GeoTIFF's tag, a PNG copy terrio writes and the real files with
-sidecars, exactly:
+sidecars, exactly. It also compares the dataset items `terrio translate` copies
+(#1521) with `gdal_translate`'s (GDAL 3.13.3), from VRT, ERDAS Imagine and
+JPEG 2000 files holding them, to GeoTIFF and ERMapper (sidecar) outputs, with
+no option and with each option that changes which items GDAL copies (`-ot` to
+another type and to the source's, `-scale`, `-a_nodata`, `-srcwin`, `-projwin`,
+`-outsize`, `-tr`, `-a_ullr`, `-a_srs`, `-ovr NONE`, `-b`), both outputs read by
+GDAL, exactly; a JPEG 2000
+source's `AREA_OR_POINT` is left out (`gdal_translate`'s GeoTIFF copy declares
+`Area`, a known difference the suite reports in a case of its own). The rules
+(`TIFFTAG_MINSAMPLEVALUE`/`TIFFTAG_MAXSAMPLEVALUE`, `NITF_BLOCKA_*`,
+`NODATA_VALUES`, `CACHE_PATH`) are frozen in
+`dataset_items_are_copied_as_gdal_translate_copies_them`, and
+`dataset_items_agree_read_whole_by_window_and_by_strips` checks that whole,
+window and strip-written outputs copy the same items:
 
 ```sh
 python scripts/conformance.py ../terrio-data --only pam-metadata --strict
@@ -4374,10 +4387,17 @@ directory.
 - Progressive smoothing: GDAL's progressive files with whole scans removed by the script (DC only,
   an unrefined DC, unrefined AC, omitted luma AC 6-63, omitted chroma AC), on 4:2:0 sizes whose
   luma block-row count is odd (40 x 17, 37 x 40, 299 x 105, 1031 x 773), plus the two `jpegtran`
-  fixtures of `crates/terrio/tests/data/progressive_smoothing`. GDAL fails on any libjpeg
+  fixtures of `crates/terrio/tests/data/progressive_smoothing`. The comparison fails on a libjpeg
   warning, so these remain valid progressions. libjpeg-turbo smooths these color files, and
   `djpeg -nosmooth` output differs from them. On the grayscale files with removed scans,
   libjpeg-turbo's output equals `djpeg -nosmooth`; terrio's equals GDAL's.
+- Restart resynchronization: the two restart-interval `cjpeg` files with an interval cut short
+  by the following `SOS`, `DHT` or `EOI` (halfway or at its marker) or a restart marker
+  renumbered two ahead, one behind or four ahead (`corrupt_restart`), and the 64 x 48 fixtures of
+  `crates/terrio/tests/data/jpeg_restart_resync` made the same way. libjpeg warns ("Corrupt JPEG
+  data") and resynchronizes as `jpeg_resync_to_restart` decides; the comparison requires that
+  warning on these files only. `restart_resync_matches_libjpeg` checks the fixtures against
+  libjpeg-turbo 3.2.1 `djpeg` output in `cargo test`.
 - PNG: 1, 2, 4, 8 and 16-bit grayscale (8 and 16-bit also with a `tRNS` nodata value), 8 and
   16-bit gray+alpha, RGB and RGBA, 8 and 4-bit palettes with `tRNS` alpha, and an Adam7 RGB file
   the script writes itself, as GDAL does not write interlaced PNGs.
@@ -4389,7 +4409,7 @@ Each file is compared on size, bands, data type, overview sizes, nodata, color t
 the Adam7 PNG), every band's mask, and every sample of the whole raster, a window read forward
 and another backward on the same open raster, a single-band window, every overview
 (`GetOverview(i)`) and a window of the first. With GDAL 3.12.1 (libjpeg-turbo 3.1.2, libpng
-1.6.54) all 84 files are identical. The file set's order is not compared; `tests/file_list.rs`
+1.6.54) all 104 files are identical. The file set's order is not compared; `tests/file_list.rs`
 and `tests/external_overviews.rs` pin GDAL's order.
 
 ```sh

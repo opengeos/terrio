@@ -379,6 +379,29 @@ def test_translate():
     assert scaled.read(2).max() == 255
 
 
+def test_translate_copies_dataset_items_as_gdal_translate(tmp_path):
+    """Dataset items are copied as gdal_translate copies them (GDAL 3.13.3), whole or by window."""
+    gdal = pytest.importorskip("osgeo.gdal")
+    src = tmp_path / "items.tif"
+    ds = gdal.GetDriverByName("GTiff").Create(str(src), 16, 16, 2, gdal.GDT_Float32)
+    ds.SetGeoTransform(TRANSFORM)
+    ds.SetMetadata({"DS_KEY": "ds_value", "NITF_BLOCKA_X": "b", "NODATA_VALUES": "0 0"})
+    ds = None
+    copy = dict(terrio.translate(str(src)).metadata)
+    assert {k: copy[k] for k in ("DS_KEY", "NITF_BLOCKA_X", "NODATA_VALUES")} == {
+        "DS_KEY": "ds_value",
+        "NITF_BLOCKA_X": "b",
+        "NODATA_VALUES": "0 0",
+    }
+    # A window drops NITF_BLOCKA_*, one band of two NODATA_VALUES.
+    window = dict(terrio.translate(str(src), srcwin=(1, 1, 8, 8), bands=[1]).metadata)
+    assert window["DS_KEY"] == "ds_value"
+    assert "NITF_BLOCKA_X" not in window and "NODATA_VALUES" not in window
+    out = tmp_path / "window.tif"
+    terrio.translate(str(src), str(out), srcwin=(1, 1, 8, 8), bands=[1])
+    assert dict(terrio.open_raster(str(out)).metadata) == window
+
+
 def test_warp_and_mosaic(tmp_path):
     data, r = make_raster("float32", bands=1)
     geo = terrio.warp(r, t_srs="EPSG:4326")

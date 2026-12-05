@@ -305,9 +305,9 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     None
 }
 
-/// Whether a name starts with a GDAL driver prefix (`NETCDF:`), case-insensitively.
-#[allow(dead_code)]
-fn has_prefix(name: &str, prefix: &str) -> bool {
+/// Whether a name starts with a prefix (a GDAL driver's, `NETCDF:`), case-insensitively, as GDAL's
+/// `STARTS_WITH_CI`.
+pub(crate) fn has_prefix(name: &str, prefix: &str) -> bool {
     name.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
 }
 
