@@ -3188,9 +3188,9 @@ impl Shared {
             self.changed = true;
             file_cache().forget(&self.key);
         }
-        if validator.is_some() {
-            self.response_validator = validator;
-        }
+        // A response without a validator stores its bytes with none, which drops parts cached
+        // with one: they may be of another version.
+        self.response_validator = validator;
     }
 
     fn observe_source(&mut self) {
