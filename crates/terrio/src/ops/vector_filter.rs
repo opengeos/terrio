@@ -342,7 +342,8 @@ impl Translator {
         if let Some(conv) = o.geometry_type {
             for f in &mut out.features {
                 // `NONE` drops the geometries; the other conversions convert them.
-                f.geometry = f.geometry.take().filter(|_| conv != GeometryConversion::NoGeometry).map(|g| convert_geometry(g, conv));
+                f.geometry =
+                    if conv == GeometryConversion::NoGeometry { None } else { f.geometry.take().map(|g| convert_geometry(g, conv)) };
             }
             out.geom_type = match conv {
                 GeometryConversion::To(t) => Some(t),
