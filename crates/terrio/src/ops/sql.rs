@@ -175,13 +175,15 @@ fn filtered_layer(path: &str, statement: &str, options: &crate::VectorOpenOption
     }
     // A GeoPackage with a hot journal is read whole, as before: the stream reads the file's pages
     // as they are. So is one the stream fails to open, whatever the error (a write-ahead log,
-    // say): the whole read reports what is wrong with it.
+    // say): the whole read reports what is wrong with it. So is a GeoParquet file the stream
+    // fails to open for a query without a WHERE clause, which the whole read used to take (with
+    // GDAL as a fallback where it is built in).
     #[cfg(feature = "sqlite")]
     if gpkg && crate::drivers::sqlite_edit::has_hot_journal(std::path::Path::new(path))? {
         return Ok(None);
     }
     let readers = match crate::stream::open_layers(path, options, crate::stream::DEFAULT_CHUNK) {
-        Err(_) if gpkg => return Ok(None),
+        Err(_) if gpkg || filter.is_none() => return Ok(None),
         readers => readers?,
     };
     let Some(mut reader) = readers.into_iter().find(|r| r.layer().name.eq_ignore_ascii_case(&select.from)) else {
