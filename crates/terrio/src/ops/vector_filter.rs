@@ -116,8 +116,9 @@ impl VectorTranslateOptions {
     /// Whether translating needs the geometries the reader decodes: `false` when `-nlt NONE`
     /// drops them and no option uses them first (a spatial filter, exploding collections, a
     /// geometry operation, a `-sql` statement). A GeoParquet reader then fetches no geometry
-    /// column chunk. A `-where` clause that names `geometry` (a field of that name, as a
-    /// standalone filter cannot test the geometry) or does not parse keeps it read, to be safe.
+    /// column chunk. A standalone `-where` clause cannot test the geometry (it refuses
+    /// `geometry` unless a field has that name), so one that names `geometry` or does not parse
+    /// keeps the geometry read only as a conservative guard.
     pub fn reads_geometry(&self) -> bool {
         self.geometry_type != Some(GeometryConversion::NoGeometry)
             || self.spatial_filter.is_some()

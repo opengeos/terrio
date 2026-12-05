@@ -201,8 +201,8 @@ fn filtered_layer(path: &str, statement: &str, options: &crate::VectorOpenOption
 /// Narrows `reader` to the fields a query reads (all with `*`), and leaves its geometry unread
 /// unless `geometry` is set or the query refers to it, when its source can (a GeoParquet file).
 /// Names resolve as the query binds them: `geometry` and `FID` are the geometry and the feature
-/// id unless a field has that exact name. A name that is none of these leaves the reader as it
-/// is, for the query to report.
+/// id unless a field has that name (matched without case, as the binder matches it). A name
+/// that is none of these leaves the reader as it is, for the query to report.
 #[cfg(any(feature = "parquet", feature = "sqlite"))]
 fn narrow_to_reads(reader: &mut crate::stream::FeatureReader, reads: &Reads, mut geometry: bool) -> Result<()> {
     let schema = &reader.layer().schema;
