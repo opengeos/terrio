@@ -157,8 +157,8 @@ def test_convert_refuses_options_before_reading_the_input(tmp_path):
         terrio.convert(str(missing), str(tmp_path / "out.csv"), options={"NO_SUCH_OPTION": "1"})
 
 
-def test_convert_keeps_raster_options_off_the_layer_check(tmp_path):
-    """Raster creation options are not checked as layer options for an output of no format.
+def test_raster_options_to_an_unknown_output_are_not_layer_options(tmp_path):
+    """A raster input to an output of no known format reports the format, not its options.
 
     Args:
         tmp_path: Temporary dataset directory.
@@ -167,6 +167,5 @@ def test_convert_keeps_raster_options_off_the_layer_check(tmp_path):
 
     dem = tmp_path / "dem.tif"
     terrio.Raster.from_array(np.zeros((4, 4), "uint8"), (0, 1, 0, 4, 0, -1)).write(str(dem))
-    with pytest.raises(terrio.TerrioError) as raised:
+    with pytest.raises(terrio.InvalidArgumentError, match="cannot tell the output format"):
         terrio.convert(str(dem), str(tmp_path / "out.nosuchformat"), options={"COMPRESS": "LZW"})
-    assert "layer creation option" not in str(raised.value)
