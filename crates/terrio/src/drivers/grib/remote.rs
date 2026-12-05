@@ -167,6 +167,10 @@ fn open_once(remote: &Remote, fetcher: std::sync::Arc<ObjectFetcher>) -> Result<
     // The first block, which opening the reader fetched.
     let mut first = vec![0u8; BLOCK.min(file_len)];
     reader.read_exact(&mut first)?;
+    // Reading it may have fetched blocks the cache did not hold, of a newer version.
+    if reader.changed() {
+        return Err(fetcher.record_change(&reader.url()));
+    }
     // Band requests go through the fetcher, which reads path-specific options anew for each: a
     // band fetched with other settings than the reader's is not shared. They carry the file's
     // validator as the open saw it, and fail when the file changed since: a band of another

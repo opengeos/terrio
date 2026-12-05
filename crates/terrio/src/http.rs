@@ -2603,7 +2603,7 @@ struct CachedFile {
 
 /// Where bytes stored in the process-wide cache came from: the file's cache key, the response's
 /// URL, whether it crossed origins, and its validator.
-type Source<'a> = (&'a str, &'a str, bool, Option<&'a str>);
+type CacheSource<'a> = (&'a str, &'a str, bool, Option<&'a str>);
 
 /// A part of a cached file.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2641,7 +2641,7 @@ impl FileCache {
     /// validators. This is stricter than [`validators_differ`]: a part dropped is only fetched
     /// again, but a server that sends a validator on some responses and none on others makes each
     /// such switch drop the parts held.
-    fn store(&mut self, source: Source<'_>, len: u64, slot: Slot, data: Arc<[u8]>, budget: u64) {
+    fn store(&mut self, source: CacheSource<'_>, len: u64, slot: Slot, data: Arc<[u8]>, budget: u64) {
         let (key, response_url, crossed_origin, validator) = source;
         if data.len() as u64 > budget {
             return;
@@ -3157,7 +3157,7 @@ impl Shared {
     }
 
     /// Where the bytes this reader stores in the process-wide cache came from.
-    fn source(&self) -> Source<'_> {
+    fn source(&self) -> CacheSource<'_> {
         (&self.key, &self.client.response_url, self.client.crossed_origin.load(Ordering::Relaxed), self.response_validator.as_deref())
     }
 

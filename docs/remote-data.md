@@ -533,9 +533,10 @@ are open is another version once a response shows its new validator: a reader wh
 the new version shares no band with the readers of the original, and each band request of a reader
 carries the validator its open saw (in `If-Range` when it is a strong `ETag`, otherwise compared
 with the response's), so that a band read after the replacement fails with an error saying the file
-changed rather than be decoded under the original's header. Open the file again to read the new
+changed rather than being decoded under the original's header. Open the file again to read the new
 version. Validators are compared only for responses from the file's own origin, and an `ETag` is
-never compared with a date. An open that takes all its headers from the HTTP cache above sends no
+never compared with a date. A whole file sent in answer to `If-Range` without the tag sent is taken
+as a change too, so a proxy that strips the `ETag` from such responses makes band reads fail. An open that takes all its headers from the HTTP cache above sends no
 request, so it opens the cached version and shares its bands with the original's readers until a
 band request finds the change; `terrio::http::clear_cache` makes the next open fetch fresh headers.
 A server that sends neither an `ETag` nor a `Last-Modified` date gives nothing to compare: its

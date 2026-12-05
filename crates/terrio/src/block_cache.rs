@@ -691,10 +691,10 @@ impl Handle {
     /// validator as the reader's open saw it (its `ETag`, else its `Last-Modified` date), and
     /// changes with [`crate::http::clear_cache`]: a reader whose open received the file as replaced
     /// on its server shares nothing with the readers of the original, and a band of the original's
-    /// readers fetched after the replacement fails rather than be shared. An open that takes all it
-    /// reads from the cache of remote files sees the cached version's validator, and shares with
-    /// its readers until a band request finds the change. A server that sends neither validator
-    /// leaves only the file's length and the cache's generation to tell versions apart.
+    /// readers fetched after the replacement fails rather than being shared. An open that takes all
+    /// that it reads from the cache of remote files sees the cached version's validator, and shares
+    /// with its readers until a band request finds the change. A server that sends neither
+    /// validator leaves only the file's length and the cache's generation to tell versions apart.
     #[cfg(remote)]
     pub(crate) fn of_remote(key: Option<String>, len: u64, variant: u64) -> Self {
         Self::of_shared_file(key.map(|key| SharedFile::Remote { key, len, variant }))
