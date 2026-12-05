@@ -60,6 +60,10 @@ impl Fetch {
                 out.resize(n, 0);
                 reader.seek(SeekFrom::Start(at as u64))?;
                 reader.read_exact(&mut out)?;
+                // Bytes the reader fetched after the file changed would join two versions.
+                if reader.changed() {
+                    return Err(crate::http::file_changed(&reader.url()));
+                }
                 Ok(out)
             }
         }
@@ -152,6 +156,11 @@ fn open_once(remote: &Remote) -> Result<crate::LazyRaster> {
     let normalize = normalize_units();
     let options = HttpOptions { block_size: BLOCK as u64, ..HttpOptions::from_env() };
     let mut reader = RangeReader::open_with(remote, options)?;
+    // First bytes of two versions (cached blocks of the older one, then fetched blocks of the
+    // newer): the open is made again, from the newer version.
+    if reader.changed() {
+        return Err(crate::http::file_changed(&reader.url()));
+    }
     let file_len = usize::try_from(reader.len()).map_err(|_| Error::ResourceLimit("remote GRIB file exceeds addressable size".into()))?;
     // The first block, which opening the reader fetched.
     let mut first = vec![0u8; BLOCK.min(file_len)];
@@ -385,6 +394,20 @@ mod tests {
         let before = served.requests.load(Ordering::SeqCst);
         assert_eq!(band_2(&mut second, w).unwrap(), expected);
         assert_eq!(served.requests.load(Ordering::SeqCst) - before, 1, "band 2 of the new version, not shared with the first reader");
+    }
+
+    /// Catches a validator of another origin taken for a change of the file: the first block comes
+    /// from the file's origin with `ETag` "a", and every later request is redirected to another
+    /// origin whose responses carry `ETag` "b". The band is read.
+    #[test]
+    fn a_redirect_to_an_origin_with_its_own_etag_is_not_a_change() {
+        let _http = crate::http::cache_test_guard();
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
+        let (bytes, w, expected) = file_and_window();
+        let (other, _) = crate::http::tests::serve_versioned(bytes.clone(), "\"b\"");
+        let origin = crate::http::tests::serve_first_block_with_etag_then_redirect(bytes, other, Some("\"a\""));
+        let mut r = crate::LazyRaster::open(&format!("{origin}/f.grib2")).unwrap();
+        assert_eq!(band_2(&mut r, w).unwrap(), expected);
     }
 
     /// Catches bands that came from another origin than the file's shared with the other readers

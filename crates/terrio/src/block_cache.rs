@@ -76,7 +76,7 @@
 //! origin than the file's, or a request it made carried other credentials, headers or TLS settings
 //! than its open's (path-specific options are read anew for each band fetched), or if it reads
 //! under a STAC asset read policy. It shares none of the bands it fetched in that state. A band
-//! read once the file's validator changed on its server fails ([`crate::http::file_changed`]). A
+//! read once the file's validator changed on its server fails with an error saying so. A
 //! read of shared bands runs the consent check that a read of the file's cached bytes runs. A
 //! reader that misses a band another reader sharing it is decoding to keep whole waits for it (30
 //! seconds at most in all for one read), then reads it from the cache, rather than decode it too;
@@ -689,11 +689,12 @@ impl Handle {
     /// length and how the reader decodes it (`variant`). The key names the file's URL and the
     /// settings of its requests, as the process-wide cache of remote files does, the file's
     /// validator as the reader's open saw it (its `ETag`, else its `Last-Modified` date), and
-    /// changes with [`crate::http::clear_cache`]: a reader opened after the file was replaced on
-    /// its server shares nothing with the readers of the original, whatever the cache of remote
-    /// files still holds, and a band of the original's readers fetched after the replacement fails
-    /// rather than be shared. A server that sends neither validator leaves only the file's length
-    /// and the cache's generation to tell versions apart.
+    /// changes with [`crate::http::clear_cache`]: a reader whose open received the file as replaced
+    /// on its server shares nothing with the readers of the original, and a band of the original's
+    /// readers fetched after the replacement fails rather than be shared. An open that takes all it
+    /// reads from the cache of remote files sees the cached version's validator, and shares with
+    /// its readers until a band request finds the change. A server that sends neither validator
+    /// leaves only the file's length and the cache's generation to tell versions apart.
     #[cfg(remote)]
     pub(crate) fn of_remote(key: Option<String>, len: u64, variant: u64) -> Self {
         Self::of_shared_file(key.map(|key| SharedFile::Remote { key, len, variant }))

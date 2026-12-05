@@ -527,13 +527,18 @@ fetched, changed), or if it reads under a STAC asset read policy. It shares none
 fetched in that state. A read of a shared band runs the consent check a read of the file's cached
 bytes runs. Of N threads, each with its own dataset of a remote file, one fetches and decodes a band
 the others then read from the cache. A remote GRIB file replaced on its server while its readers
-are open is another version: a reader opened afterwards shares no band with them, and each band
-request of a reader carries the validator its open saw (in `If-Range` when it is a strong `ETag`,
-otherwise compared with the response's), so that a band read after the replacement fails with an
-error saying the file changed rather than be decoded under the original's header. Open the file
-again to read the new version. A server that sends neither an `ETag` nor a `Last-Modified` date
-gives nothing to compare: its readers of a file of the same length share bands across a replacement
-until the cache is cleared or the last reader of the original closes.
+are open is another version once a response shows its new validator: a reader whose open received
+the new version shares no band with the readers of the original, and each band request of a reader
+carries the validator its open saw (in `If-Range` when it is a strong `ETag`, otherwise compared
+with the response's), so that a band read after the replacement fails with an error saying the file
+changed rather than be decoded under the original's header. Open the file again to read the new
+version. Validators are compared only for responses from the file's own origin, and an `ETag` is
+never compared with a date. An open that takes all its headers from the HTTP cache above sends no
+request, so it opens the cached version and shares its bands with the original's readers until a
+band request finds the change; `terrio::http::clear_cache` makes the next open fetch fresh headers.
+A server that sends neither an `ETag` nor a `Last-Modified` date gives nothing to compare: its
+readers of a file of the same length share bands across a replacement until the cache is cleared or
+the last reader of the original closes.
 When another file is renamed over a local file's path, an open reader goes on reading the original
 and a reader opened afterwards reads the replacement. A file changed in place is not snapshotted: a
 read may combine cached chunks of the old pixels with chunks decoded from the new ones. A GRIB
