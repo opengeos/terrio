@@ -387,18 +387,13 @@ fn translated_items(
         .filter(|(k, _)| {
             let sample_range = k.eq_ignore_ascii_case("TIFFTAG_MINSAMPLEVALUE") || k.eq_ignore_ascii_case("TIFFTAG_MAXSAMPLEVALUE");
             let dropped = (values_change && sample_range)
-                || (georeferencing_changes && has_prefix_ignore_case(k, "NITF_BLOCKA_"))
+                || (georeferencing_changes && crate::drivers::has_prefix(k, "NITF_BLOCKA_"))
                 || (!copy && k.eq_ignore_ascii_case("CACHE_PATH"))
                 || (!in_order && k.eq_ignore_ascii_case("NODATA_VALUES"));
             !dropped
         })
         .cloned()
         .collect()
-}
-
-/// Whether `key` starts with `prefix`, case ignored, as GDAL's `STARTS_WITH_CI`.
-fn has_prefix_ignore_case(key: &str, prefix: &str) -> bool {
-    key.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
 }
 
 /// Whether `gdal_translate` copies the source as it is, with the output driver's `CreateCopy`
@@ -1707,7 +1702,8 @@ mod tests {
             ("copy", TranslateOptions::default(), vec![]),
             ("-ot Float64", TranslateOptions { output_type: Some(DataType::F64), ..Default::default() }, values.clone()),
             ("-ot Float32 (the source's)", TranslateOptions { output_type: Some(DataType::F32), ..Default::default() }, values.clone()),
-            ("-scale", TranslateOptions { scale: Some(Scale::default()), ..Default::default() }, values),
+            ("-scale", TranslateOptions { scale: Some(Scale::default()), ..Default::default() }, values.clone()),
+            ("-scale -exponent 2", TranslateOptions { scale: Some(Scale::default()), exponent: Some(2.0), ..Default::default() }, values),
             ("-a_nodata", TranslateOptions { assign_nodata: Some(Some(5.0)), ..Default::default() }, vec!["CACHE_PATH"]),
             (
                 "-srcwin",

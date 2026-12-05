@@ -298,6 +298,7 @@ TRANSLATE_CASES = (
     ("-ot Int32", ["-ot", "Int32"], ["--ot", "Int32"]),
     ("-ot Float32", ["-ot", "Float32"], ["--ot", "Float32"]),
     ("-scale", ["-scale"], ["--scale"]),
+    ("-scale -exponent 2", ["-scale", "-exponent", "2"], ["--scale", "--exponent", "2"]),
     ("-a_nodata", ["-a_nodata", "5"], ["--a-nodata", "5"]),
     ("-srcwin", ["-srcwin", "1", "1", "10", "10"], ["--srcwin", "1", "1", "10", "10"]),
     ("-projwin", ["-projwin", "101", "199", "111", "189"], ["--projwin", "101", "199", "111", "189"]),
