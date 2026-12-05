@@ -551,6 +551,23 @@ impl ParquetStream {
         Ok(stream)
     }
 
+    /// Reads only the columns under the schema roots `roots` (sorted, deduplicated) from now on:
+    /// the prefetcher announces their chunks only, and the decoder reads them only. An empty
+    /// `roots` changes nothing. `false`, changing nothing, when batches decoded with other
+    /// columns are held.
+    fn read_roots(&mut self, roots: Vec<usize>) -> bool {
+        if roots.is_empty() {
+            return true;
+        }
+        let mask = ProjectionMask::roots(self.meta.file_metadata().schema_descr(), roots.iter().copied());
+        if !self.windows.set_mask(&self.meta, &mask) {
+            return false;
+        }
+        *self.mask.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = mask;
+        self.roots = Some(roots);
+        true
+    }
+
     /// Reads only the fields `keep` (indices into the layer's fields, in the order kept) and the
     /// geometry: the columns that hold them are the only ones fetched and decoded. `false`,
     /// changing nothing, when batches decoded with other columns are held.
@@ -559,13 +576,8 @@ impl ParquetStream {
         roots.sort_unstable();
         roots.dedup();
         // Without a geometry or a field to read, the columns read stay as they are, none kept.
-        if !roots.is_empty() {
-            let mask = ProjectionMask::roots(self.meta.file_metadata().schema_descr(), roots.iter().copied());
-            if !self.windows.set_mask(&self.meta, &mask) {
-                return Ok(false);
-            }
-            *self.mask.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = mask;
-            self.roots = Some(roots);
+        if !self.read_roots(roots) {
+            return Ok(false);
         }
         self.columns = keep.iter().map(|&i| self.columns[i].clone()).collect();
         let fields = std::mem::replace(&mut self.layer.schema, wbvector::Schema::new());
@@ -601,13 +613,8 @@ impl ParquetStream {
             };
             roots.extend((0..self.file_schema.fields().len()).filter(|&r| Some(r) != self.geom_index).min_by_key(|&r| size(r)));
         }
-        if !roots.is_empty() {
-            let mask = ProjectionMask::roots(self.meta.file_metadata().schema_descr(), roots.iter().copied());
-            if !self.windows.set_mask(&self.meta, &mask) {
-                return Ok(false);
-            }
-            *self.mask.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = mask;
-            self.roots = Some(roots);
+        if !self.read_roots(roots) {
+            return Ok(false);
         }
         self.geom_index = None;
         Ok(true)

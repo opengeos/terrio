@@ -549,8 +549,9 @@ fn single_type(t: GeometryType) -> GeometryType {
 }
 
 /// Converts a geometry as `ogr2ogr -nlt` does (OGR's `forceTo`): conversions that cannot be made
-/// leave the geometry unchanged. [`GeometryConversion::NoGeometry`] drops the geometries of a
-/// layer, not one geometry's type: [`translate`] removes them, and this leaves `g` unchanged.
+/// leave the geometry unchanged. [`GeometryConversion::NoGeometry`] is not a conversion of one
+/// geometry: the caller drops the geometries (as [`translate`] does), and this returns `g`
+/// unchanged for it.
 pub fn convert_geometry(g: Geometry, conv: GeometryConversion) -> Geometry {
     use GeometryType as T;
     let target = match conv {
