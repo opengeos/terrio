@@ -1542,6 +1542,12 @@ pub(crate) struct ObjectFetcher {
     auth: (Option<Credentials>, Option<String>),
     /// The creating thread's options (see [`crate::config`]): objects are fetched from any thread.
     config: crate::config::ThreadOptions,
+    /// Whether a response it fetched came from another origin than the URL asked (a redirect).
+    crossed_origin: AtomicBool,
+    /// The process-wide cache's key of the file whose requests must carry the same settings
+    /// ([`ObjectFetcher::expect_key`]), and whether a fetch's did not.
+    expected_key: std::sync::OnceLock<String>,
+    other_key: AtomicBool,
 }
 
 impl ObjectFetcher {
@@ -1554,9 +1560,28 @@ impl ObjectFetcher {
             pid: std::process::id(),
             options,
             region: Mutex::new(None),
+            crossed_origin: AtomicBool::new(false),
+            expected_key: std::sync::OnceLock::new(),
+            other_key: AtomicBool::new(false),
             auth,
             config: crate::config::ThreadOptions::capture(),
         }
+    }
+
+    /// Whether every response this fetcher fetched came from the URL's origin, and with the
+    /// credentials, headers and TLS settings of the key given to [`ObjectFetcher::expect_key`]
+    /// (path-specific options are read anew for each fetch, and may have changed): what it
+    /// fetched may then be shared with the other readers of that key.
+    #[cfg(feature = "grib")]
+    pub(crate) fn fetched_as_expected(&self) -> bool {
+        !self.crossed_origin.load(Ordering::Relaxed) && !self.other_key.load(Ordering::Relaxed)
+    }
+
+    /// Sets the process-wide cache's key that each fetch's settings are compared with (see
+    /// [`ObjectFetcher::fetched_as_expected`]); a key set already is kept.
+    #[cfg(feature = "grib")]
+    pub(crate) fn expect_key(&self, key: String) {
+        let _ = self.expected_key.set(key);
     }
 
     /// Fetches an object, or part of it. `None` when the object does not exist (status 404, or
@@ -1593,7 +1618,14 @@ impl ObjectFetcher {
             }
             ByteRange::Suffix(n) => Some(format!("bytes=-{n}")),
         };
-        let fetched = client.fetch_range(header)?;
+        if self.expected_key.get().is_some_and(|key| *key != client.cache_key()) {
+            self.other_key.store(true, Ordering::Relaxed);
+        }
+        let fetched = client.fetch_range(header);
+        if client.crossed_origin.load(Ordering::Relaxed) {
+            self.crossed_origin.store(true, Ordering::Relaxed);
+        }
+        let fetched = fetched?;
         if let Some(S3Auth { region: Some(r), discovered: true, .. }) = &client.s3
             && let Ok(mut known) = self.region.lock()
         {
@@ -2421,13 +2453,19 @@ fn path_options_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<String, B
 }
 
 /// Empties the process-wide cache of remote files (GDAL's `VSICurlClearCache`): files opened after
-/// it are requested again.
+/// it are requested again, and a GRIB file's readers opened after it share none of the bands its
+/// readers opened before it decoded.
 pub fn clear_cache() {
     let mut cache = file_cache();
     cache.files.clear();
     cache.order.clear();
     cache.bytes = 0;
+    CACHE_GENERATION.fetch_add(1, Ordering::Relaxed);
 }
+
+/// How many times [`clear_cache`] ran: part of the key under which the readers of a remote file
+/// share what they decode, so that a file opened after it never shares with one opened before.
+static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// What the process-wide cache holds of one file.
 #[derive(Default)]
@@ -2651,6 +2689,8 @@ struct Shared {
     client: Client,
     /// The file's key in the process-wide cache.
     key: String,
+    /// How many times [`clear_cache`] had run when the reader was opened.
+    generation: u64,
     len: u64,
     block_size: u64,
     max_blocks: usize,
@@ -2697,6 +2737,8 @@ impl RangeReader {
 
     /// A document read whose cap applies to the initial response and subsequent range bodies.
     fn open_following_capped(remote: &Remote, options: HttpOptions, redirects: Redirects, cap: Option<u64>) -> Result<Self> {
+        // Before any byte is read (see `RangeReader::sharing_key`).
+        let generation = CACHE_GENERATION.load(Ordering::Relaxed);
         let block_size = options.block_size.max(1);
         let max_blocks = (options.cache_size / block_size).max(16) as usize;
         let shared_budget = options.cache_size;
@@ -2725,6 +2767,7 @@ impl RangeReader {
             prefetch_fits: false,
             response_origin: None,
             mixed_origins: false,
+            generation,
         };
         if let Some(missing) = shared.load_cached(first_len) {
             // The blocks of the first bytes that the process-wide cache no longer holds, each run
@@ -2766,6 +2809,49 @@ impl RangeReader {
     /// Whether the file is empty.
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// The key under which the open readers of this file share what they decode from it (GRIB
+    /// bands, see [`crate::block_cache::Handle::of_remote`]): its key in the process-wide cache
+    /// (its URL, and a digest of the credentials, headers, redirects and TLS settings of its
+    /// requests) and the number of [`clear_cache`] calls before it was opened. `None` for a reader
+    /// that may not share them ([`RangeReader::may_share`]), and for one that a [`clear_cache`]
+    /// overlapped between its open and this call: its bytes may be older than the clear. The key
+    /// is taken once, when the reader is opened: readers opened before a clear keep sharing with
+    /// one another after it, and share nothing with readers opened after it.
+    #[cfg(feature = "grib")]
+    pub(crate) fn sharing_key(&self) -> Option<String> {
+        let s = self.lock().ok()?;
+        let cleared = CACHE_GENERATION.load(Ordering::Relaxed) != s.generation;
+        (Self::shares(&s) && !cleared).then(|| format!("{}\n{}", s.key, s.generation))
+    }
+
+    /// The file's key in the process-wide cache: its URL, and a digest of the credentials,
+    /// headers, redirects and TLS settings of its requests.
+    #[cfg(feature = "grib")]
+    pub(crate) fn cache_key(&self) -> Option<String> {
+        self.lock().ok().map(|s| s.key.clone())
+    }
+
+    /// Whether this reader may share what it decodes with the other readers of its file: not once
+    /// it reads under a STAC asset read policy, whose consent each of its reads checks, nor once
+    /// its responses crossed origins. Either can happen after it was opened.
+    #[cfg(feature = "grib")]
+    pub(crate) fn may_share(&self) -> bool {
+        self.lock().is_ok_and(|s| Self::shares(&s))
+    }
+
+    #[cfg(feature = "grib")]
+    fn shares(s: &Shared) -> bool {
+        s.client.asset_policy.is_none() && !s.mixed_origins && !s.client.crossed_origin.load(Ordering::Relaxed)
+    }
+
+    /// The consent check a read of this file's cached bytes runs (a STAC asset read policy in
+    /// force on the calling thread is adopted, as such a read adopts it), for a read of what was
+    /// decoded from them.
+    #[cfg(feature = "grib")]
+    pub(crate) fn check_consent(&self) -> Result<()> {
+        self.lock()?.client.check_cached_consent()
     }
 
     /// The URL requests go to.
@@ -3668,7 +3754,7 @@ pub(crate) fn test_routes_with(make_routes: impl FnOnce(&str) -> Vec<TestRoute>)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::vsi::listing::{xml_elements, xml_unescape};
 
@@ -3898,7 +3984,7 @@ mod tests {
     use std::net::TcpListener;
 
     #[derive(Clone, Copy)]
-    enum Mode {
+    pub(crate) enum Mode {
         Ranges,
         NoRanges,
         /// The first response closes before its declared body length.
@@ -3929,7 +4015,7 @@ mod tests {
     }
 
     /// Serves `data` on a local port. Returns the URL and a counter of the requests served.
-    fn serve(data: Vec<u8>, mode: Mode) -> (String, Arc<AtomicU64>) {
+    pub(crate) fn serve(data: Vec<u8>, mode: Mode) -> (String, Arc<AtomicU64>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/data", listener.local_addr().unwrap());
         let count = Arc::new(AtomicU64::new(0));
@@ -5882,7 +5968,7 @@ mod tests {
 
     /// Serves `data` with ranges to the requests of its first block (a range from 0), and
     /// redirects every other request to the same path on `to`. Returns its base URL.
-    fn serve_first_block_then_redirect(data: Vec<u8>, to: String) -> String {
+    pub(crate) fn serve_first_block_then_redirect(data: Vec<u8>, to: String) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
@@ -6383,6 +6469,25 @@ mod tests {
         assert_eq!(header_values(&seen, "range"), vec!["bytes=0-16383".to_string(), "bytes=16384-65535".to_string()]);
         assert_eq!(read_range(&mut r, 0, 65_536), data[..65_536]);
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    /// Catches a reader keyed for sharing by the generation of the process-wide cache after its
+    /// open rather than at it: a reader whose open overlapped a `clear_cache` (here, the
+    /// generation moved after the open) has no sharing key, since its bytes may predate it.
+    #[cfg(feature = "grib")]
+    #[test]
+    fn a_reader_whose_cache_generation_moved_after_open_has_no_sharing_key() {
+        // The generation is bumped and not restored, as every `clear_cache` call in other tests
+        // bumps it: readers and tests only compare a reader's generation with the current one,
+        // never with a fixed value, so moving it forward cannot change another test's outcome.
+        let _serial = cache_test_guard();
+        let (url, _) = serve(test_data(), Mode::Ranges);
+        let r = RangeReader::open(&Remote::Url(url.clone())).unwrap();
+        assert!(r.sharing_key().is_some_and(|k| k.ends_with(&format!("\n{}", CACHE_GENERATION.load(Ordering::Relaxed)))));
+        CACHE_GENERATION.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(r.sharing_key(), None, "the generation moved since the open");
+        let again = RangeReader::open(&Remote::Url(url)).unwrap();
+        assert!(again.sharing_key().is_some(), "a reader opened since");
     }
 
     #[test]

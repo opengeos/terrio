@@ -606,8 +606,10 @@ pub(crate) fn fork_generation() -> u64 {
 }
 
 /// Whether a fork is waiting for the background work running: work waiting on another thread
-/// stops waiting then, as the fork cancels I/O batches (see [`with_waiting_workers`]).
-#[cfg(remote)]
+/// stops waiting then, as the fork cancels I/O batches (see [`with_waiting_workers`]), and a
+/// GRIB reader waiting for a band another reader decodes ([`crate::block_cache::wait_decoded`])
+/// stops waiting and decodes it itself.
+#[cfg(any(remote, feature = "grib"))]
 pub(crate) fn fork_pending() -> bool {
     #[cfg(all(unix, not(target_family = "wasm")))]
     return native::fork_in_progress();
@@ -774,6 +776,22 @@ fn pool_for(coarse: bool, pieces: usize, split: usize) -> Option<(Pool, Option<u
         let pool = POOL.get().filter(|_| coarse)?;
         let cap = scoped.filter(|&limit| limit < pool.current_num_threads());
         Some((Pool(pool), cap))
+    }
+}
+
+/// Whether the calling thread may block until another thread ends work it does for it too (a
+/// decode another reader of a file started): natively, a thread of no rayon pool. A worker of a
+/// pool must not: while it waits for work of its own further up its stack, it may have taken a job
+/// that waits for that very work. In WebAssembly, no thread blocks.
+#[cfg(feature = "grib")]
+pub(crate) fn may_wait_for_others() -> bool {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        rayon::current_thread_index().is_none()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        false
     }
 }
 

@@ -501,21 +501,38 @@ The size is read from the process environment at first use. Options set for one 
 `terrio.rio.Env`) do not change it.
 
 `terrio::block_cache::set_max_bytes` and `clear` change the size and empty the cache at run time.
-The chunks belong to the open reader that decoded them. On Unix, a local GRIB file's bands belong
-to the version of the file read (its device, inode, size, and modification and change times) and
-to how its values are decoded (`GRIB_NORMALIZE_UNITS`): the readers of that version open at once
-(such as those Python opens to read a raster from several threads) share them until the last is
-closed, once the file has gone unchanged for 2 seconds. A reader opened sooner after a change keeps
-its bands to itself, since a second change within the same tick of the file's timestamps would leave
-its version as it was. When another file is renamed over a local
-file's path, an open reader goes on reading the original and a reader opened afterwards reads the
-replacement. A file changed in place is not snapshotted: a read may combine cached chunks of the
-old pixels with chunks decoded from the new ones. A GRIB reader opened after the change is not given
-bands of the old bytes, unless the file's times come from a network file system's server whose
-clock is more than 2 seconds behind the reader's. So close its readers before changing it in place
-and open them again afterwards. A remote file
-opened again decodes its chunks anew, but from the bytes the HTTP cache above may still hold for its
-URL: `terrio::http::clear_cache` (Python: `terrio.clear_http_cache()`) drops them.
+The chunks belong to the open reader that decoded them. On Unix, a local GRIB file's bands belong to
+the version of the file read (its device, inode, size, and modification and change times) and to how
+its values are decoded (`GRIB_NORMALIZE_UNITS`): the readers of that version open at once (such as
+those Python opens to read a raster from several threads) share them until the last is closed, once
+the file has gone unchanged for 2 seconds. A reader opened sooner after a change keeps its bands to
+itself, since a second change within the same tick of the file's timestamps would leave its version
+as it was. A reader that misses a band another reader of the file is decoding to keep whole waits
+for it (30 seconds at most in all for one read) and reads it from the cache, rather than decode
+it too; a reader on a thread of a rayon pool decodes it itself. A band a read keeps only in part
+(larger than its share of the cache) is neither waited for nor shared that way: each reader that
+needs rows the cache does not hold decodes it. The open readers of a remote GRIB file share its bands in the same way
+when their requests carry the same credentials, headers and TLS settings (as the HTTP cache above
+keys a file) and the file has the same length, unless `terrio::http::clear_cache` ran between their
+opens or during one. A reader keeps its own bands from then on if, at open or later, a response it
+fetched came from another origin than the file's (a redirect), or a request it made carried other
+credentials, headers or TLS settings than its open's (path-specific options, read anew for each band
+fetched, changed), or if it reads under a STAC asset read policy. It shares none of the bands it
+fetched in that state. A read of a shared band runs the consent check a read of the file's cached
+bytes runs. Of N threads, each with its own dataset of a remote file, one fetches and decodes a band
+the others then read from the cache. A remote file replaced on its server by one of the same length
+while its readers are open is read by the readers opened then from the bands decoded of the
+original, until the cache is cleared or the last reader of it closes, even once the cache no longer
+holds the original's bytes.
+When another file is renamed over a local file's path, an open reader goes on reading the original
+and a reader opened afterwards reads the replacement. A file changed in place is not snapshotted: a
+read may combine cached chunks of the old pixels with chunks decoded from the new ones. A GRIB
+reader opened after the change is not given bands of the old bytes, unless the file's times come
+from a network file system's server whose clock is more than 2 seconds behind the reader's. So close
+its readers before changing it in place and open them again afterwards. A remote file opened again
+decodes its chunks anew (but for the bands of a remote GRIB file another open reader shares, above),
+from the bytes the HTTP cache above may still hold for its URL: `terrio::http::clear_cache` (Python:
+`terrio.clear_http_cache()`) drops them.
 
 ## Allowed drivers
 
