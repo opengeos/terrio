@@ -125,6 +125,23 @@ impl CsvOptions {
         }
         Ok(true)
     }
+
+    /// Sets a layer creation option by its GDAL name: `GEOMETRY` and `SEPARATOR`, which the
+    /// writer uses. Returns `false` for other names, the open-only options of
+    /// [`set`](Self::set) among them.
+    ///
+    /// ```
+    /// let mut options = terrio::CsvOptions::default();
+    /// assert!(options.set_creation("SEPARATOR", "SEMICOLON")?);
+    /// assert!(!options.set_creation("X_POSSIBLE_NAMES", "lon")?);
+    /// # Ok::<(), terrio::Error>(())
+    /// ```
+    pub fn set_creation(&mut self, key: &str, value: &str) -> Result<bool> {
+        if !matches!(key.to_ascii_uppercase().as_str(), "GEOMETRY" | "SEPARATOR") {
+            return Ok(false);
+        }
+        self.set(key, value)
+    }
 }
 
 const X_NAMES: &[&str] = &["x", "lon", "lng", "long", "longitude", "easting", "xcoord", "x_coord", "point_x"];

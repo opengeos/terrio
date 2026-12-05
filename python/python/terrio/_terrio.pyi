@@ -531,6 +531,7 @@ class Layer:
         cityjson_version: Literal["1.1", "2.0"] | None = None,
         citygml_version: Literal["2.0", "3.0"] | None = None,
         citygml_lod0_surface: Literal["footprint", "roof-edge"] | None = None,
+        options: Mapping[str, str] | None = None,
     ) -> None: ...
     def to_bytes(
         self,
@@ -544,6 +545,7 @@ class Layer:
         cityjson_version: Literal["1.1", "2.0"] | None = None,
         citygml_version: Literal["2.0", "3.0"] | None = None,
         citygml_lod0_surface: Literal["footprint", "roof-edge"] | None = None,
+        options: Mapping[str, str] | None = None,
     ) -> bytes: ...
 
 @final
@@ -572,6 +574,7 @@ class VectorDataset:
         cityjson_version: Literal["1.1", "2.0"] | None = None,
         citygml_version: Literal["2.0", "3.0"] | None = None,
         citygml_lod0_surface: Literal["footprint", "roof-edge"] | None = None,
+        options: Mapping[str, str] | None = None,
     ) -> None: ...
 
 @final
@@ -1007,6 +1010,7 @@ def write_vector(
     cityjson_version: Literal["1.1", "2.0"] | None = None,
     citygml_version: Literal["2.0", "3.0"] | None = None,
     citygml_lod0_surface: Literal["footprint", "roof-edge"] | None = None,
+    options: Mapping[str, str] | None = None,
 ) -> None: ...
 @final
 class FeatureStream:

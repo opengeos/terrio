@@ -2404,6 +2404,70 @@ pub struct VectorWriteOptions {
     pub style_table: Vec<(String, String)>,
 }
 
+impl VectorWriteOptions {
+    /// Sets a layer creation option, as GDAL names it (`ogr2ogr -lco`, `terrio convert --lco`),
+    /// for the output at `path` (in the format of [`driver`](Self::driver), else of the path's
+    /// extension): vector tiles (PMTiles, MBTiles, MVT) take [`TileWriteOptions::set`]'s
+    /// names, XLSX [`XlsxOptions::set_creation`]'s, and other formats CSV's
+    /// ([`CsvOptions::set_creation`]: `GEOMETRY` and `SEPARATOR`) and GeoJSON's
+    /// ([`GeoJsonOptions::set`]). Returns `false` for other names.
+    ///
+    /// [`TileWriteOptions::set`]: crate::tiles::TileWriteOptions::set
+    /// [`XlsxOptions::set_creation`]: crate::drivers::vector::xlsx_options::XlsxOptions::set_creation
+    /// [`CsvOptions::set_creation`]: crate::drivers::vector::csv::CsvOptions::set_creation
+    /// [`GeoJsonOptions::set`]: crate::drivers::vector::geojson::GeoJsonOptions::set
+    ///
+    /// ```
+    /// let mut options = terrio::VectorWriteOptions::default();
+    /// assert!(options.set_creation_option("points.csv", "GEOMETRY", "AS_XY")?);
+    /// assert!(!options.set_creation_option("points.csv", "NO_SUCH_OPTION", "1")?);
+    /// # Ok::<(), terrio::Error>(())
+    /// ```
+    pub fn set_creation_option(&mut self, path: &str, key: &str, value: &str) -> Result<bool> {
+        match self.driver.or_else(|| VectorDriver::for_extension(path)) {
+            Some(VectorDriver::MBTiles | VectorDriver::PMTiles | VectorDriver::MVT) => self.tiles.set(key, value),
+            Some(VectorDriver::XLSX) => self.xlsx.set_creation(key, value),
+            _ => Ok(self.csv.set_creation(key, value)? || self.geojson.set(key, value)?),
+        }
+    }
+
+    /// Sets layer creation options, `(key, value)` pairs, with
+    /// [`set_creation_option`](Self::set_creation_option).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for a name no writer of the output takes, a name given twice
+    /// (names are case-insensitive), or a value its option refuses. The options are then left
+    /// as they were: none of the pairs is set.
+    ///
+    /// ```
+    /// let mut options = terrio::VectorWriteOptions::default();
+    /// options.set_creation_options("points.csv", [("GEOMETRY", "AS_XY"), ("SEPARATOR", "SEMICOLON")])?;
+    /// assert!(options.set_creation_options("points.csv", [("NO_SUCH_OPTION", "1")]).is_err());
+    /// assert!(options.set_creation_options("points.csv", [("GEOMETRY", "AS_XY"), ("geometry", "AS_WKT")]).is_err());
+    /// # Ok::<(), terrio::Error>(())
+    /// ```
+    pub fn set_creation_options<K: AsRef<str>, V: AsRef<str>>(
+        &mut self,
+        path: &str,
+        options: impl IntoIterator<Item = (K, V)>,
+    ) -> Result<()> {
+        let mut names = std::collections::HashSet::new();
+        let mut set = self.clone();
+        for (key, value) in options {
+            let key = key.as_ref();
+            if !names.insert(key.to_ascii_uppercase()) {
+                return Err(Error::InvalidArgument(format!("duplicate layer creation option '{key}' (names are case-insensitive)")));
+            }
+            if !set.set_creation_option(path, key, value.as_ref())? {
+                return Err(Error::InvalidArgument(format!("unknown layer creation option '{key}'")));
+            }
+        }
+        *self = set;
+        Ok(())
+    }
+}
+
 /// Writes vector layers. GeoPackage, GPX, KML, KMZ, TopoJSON and XLSX hold several layers in one file;
 /// for the other formats, write one layer at a time.
 ///
@@ -2819,6 +2883,31 @@ pub(crate) mod fallible {
 
 #[cfg(test)]
 mod tests {
+    /// Layer creation options go to the options of the output's format, as `--lco` takes them:
+    /// XLSX's `GEOMETRY` is not CSV's, and vector tiles take their zoom levels.
+    #[test]
+    fn layer_creation_options_follow_the_output_format() {
+        use crate::{CsvGeometry, VectorWriteOptions, formats::VectorDriver};
+        let mut csv = VectorWriteOptions::default();
+        csv.set_creation_options("points.csv", [("GEOMETRY", "AS_XY"), ("SEPARATOR", "SEMICOLON"), ("RFC7946", "YES")]).unwrap();
+        assert_eq!(csv.csv.geometry, CsvGeometry::AsXy);
+        assert_eq!(csv.xlsx.geometry, CsvGeometry::None);
+        let mut xlsx = VectorWriteOptions::default();
+        xlsx.set_creation_options("points.xlsx", [("GEOMETRY", "AS_XY")]).unwrap();
+        assert_eq!((xlsx.xlsx.geometry, xlsx.csv.geometry), (CsvGeometry::AsXy, CsvGeometry::AsWkt));
+        let mut tiles = VectorWriteOptions { driver: Some(VectorDriver::PMTiles), ..Default::default() };
+        tiles.set_creation_options("out.bin", [("MAXZOOM", "7")]).unwrap();
+        assert_eq!(tiles.tiles.max_zoom, Some(7));
+        let repeated = csv.set_creation_options("points.csv", [("SEPARATOR", "TAB"), ("separator", "PIPE")]).unwrap_err();
+        assert_eq!(csv.csv.separator, Some(b';'), "a refused set leaves the options as they were");
+        assert!(repeated.to_string().contains("duplicate layer creation option 'separator'"), "{repeated}");
+        // CSV's open options do nothing on a write: they are not layer creation options.
+        let open_only = csv.set_creation_options("points.csv", [("X_POSSIBLE_NAMES", "lon")]).unwrap_err();
+        assert!(open_only.to_string().contains("unknown layer creation option 'X_POSSIBLE_NAMES'"), "{open_only}");
+        let unknown = tiles.set_creation_options("out.bin", [("SEPARATOR", "TAB")]).unwrap_err();
+        assert!(unknown.to_string().contains("unknown layer creation option 'SEPARATOR'"), "{unknown}");
+    }
+
     /// A compression outside the native writer must not silently store every block when sparse
     /// output was requested, even when COMPRESS is given only through creation options.
     #[test]

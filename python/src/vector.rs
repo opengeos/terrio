@@ -523,11 +523,16 @@ impl PyLayer {
     ///     citygml_lod0_surface: CityGML 2.0 LoD 0 fallback: "footprint" or "roof-edge".
     ///     kmz_resources: KMZ output: files packed into the archive, such as icon images, by the
     ///         relative path the styles refer to them with (`{"icons/pin.png": png_bytes}`).
+    ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
+    ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
+    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE` or vector tile `MAXZOOM`. A name no
+    ///         writer of the output takes raises `InvalidArgumentError` (outputs other than
+    ///         XLSX and vector tiles take the CSV and GeoJSON names, each for its own format).
     ///     style_table: KML and KMZ output: shared styles, by id, as OGR style strings, for the
     ///         features whose `OGR_STYLE` is `@id`. By default, the table of the dataset the layer
     ///         came from; other formats get each feature's style.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (path, driver=None, *, kmz_resources=None, style_table=None, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None))]
+    #[pyo3(signature = (path, driver=None, *, kmz_resources=None, style_table=None, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None, options=None))]
     fn write(
         &self,
         py: Python<'_>,
@@ -540,8 +545,9 @@ impl PyLayer {
         cityjson_version: Option<&str>,
         citygml_version: Option<&str>,
         citygml_lod0_surface: Option<&str>,
+        options: Option<std::collections::BTreeMap<String, String>>,
     ) -> PyResult<()> {
-        let mut options = crate::ops::vector_write_options(driver)?;
+        let mut options = crate::ops::layer_write_options(driver, path, options)?;
         options.preserve_declared_geometry_type = preserve_declared_geometry_type;
         options.preserve_fid = preserve_fid;
         options.cityjson_version = crate::ops::parse_cityjson_version(cityjson_version)?;
@@ -564,6 +570,11 @@ impl PyLayer {
     ///     citygml_lod0_surface: CityGML 2.0 LoD 0 fallback: "footprint" or "roof-edge".
     ///     kmz_resources: KMZ output: files packed into the archive, such as icon images, by the
     ///         relative path the styles refer to them with (`{"icons/pin.png": png_bytes}`).
+    ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
+    ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
+    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE` or vector tile `MAXZOOM`. A name no
+    ///         writer of the output takes raises `InvalidArgumentError` (outputs other than
+    ///         XLSX and vector tiles take the CSV and GeoJSON names, each for its own format).
     ///
     /// Returns:
     ///     bytes: The file's contents. Shapefiles require a `.shp.zip` filename and
@@ -575,7 +586,7 @@ impl PyLayer {
     ///     are not guaranteed. Use filesystem writing to retain the schema. Native MapInfo
     ///     output requires `.mif.zip` or `.tab.zip`; bare `.mif` and `.tab` are refused.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (filename="layer.geojson", driver=None, *, kmz_resources=None, style_table=None, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None))]
+    #[pyo3(signature = (filename="layer.geojson", driver=None, *, kmz_resources=None, style_table=None, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None, options=None))]
     fn to_bytes<'py>(
         &self,
         py: Python<'py>,
@@ -588,8 +599,9 @@ impl PyLayer {
         cityjson_version: Option<&str>,
         citygml_version: Option<&str>,
         citygml_lod0_surface: Option<&str>,
+        options: Option<std::collections::BTreeMap<String, String>>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let mut options = crate::ops::vector_write_options(driver)?;
+        let mut options = crate::ops::layer_write_options(driver, filename, options)?;
         options.preserve_declared_geometry_type = preserve_declared_geometry_type;
         options.preserve_fid = preserve_fid;
         options.cityjson_version = crate::ops::parse_cityjson_version(cityjson_version)?;
@@ -670,8 +682,13 @@ impl PyVectorDataset {
     ///     citygml_lod0_surface: CityGML 2.0 LoD 0 fallback: "footprint" or "roof-edge".
     ///     kmz_resources: KMZ output: files packed into the archive, such as icon images, by the
     ///         relative path the styles refer to them with (`{"icons/pin.png": png_bytes}`).
+    ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
+    ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
+    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE` or vector tile `MAXZOOM`. A name no
+    ///         writer of the output takes raises `InvalidArgumentError` (outputs other than
+    ///         XLSX and vector tiles take the CSV and GeoJSON names, each for its own format).
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (path, driver=None, *, kmz_resources=None, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None))]
+    #[pyo3(signature = (path, driver=None, *, kmz_resources=None, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None, options=None))]
     fn write(
         &self,
         py: Python<'_>,
@@ -683,8 +700,9 @@ impl PyVectorDataset {
         cityjson_version: Option<&str>,
         citygml_version: Option<&str>,
         citygml_lod0_surface: Option<&str>,
+        options: Option<std::collections::BTreeMap<String, String>>,
     ) -> PyResult<()> {
-        let mut options = crate::ops::vector_write_options(driver)?;
+        let mut options = crate::ops::layer_write_options(driver, path, options)?;
         options.preserve_declared_geometry_type = preserve_declared_geometry_type;
         options.preserve_fid = preserve_fid;
         options.cityjson_version = crate::ops::parse_cityjson_version(cityjson_version)?;
