@@ -518,19 +518,24 @@ const DATE_VALIDATOR: &str = "Last-Modified: ";
 /// whole file); one with no validator, or with a date, is a change. Any other 200 or 206 shows a
 /// change when its validator differs from `expected` ([`validators_differ`]).
 fn shows_change(expected: Option<&str>, status: u16, validator: Option<&str>) -> bool {
-    let tag = |v: &str| !v.starts_with(DATE_VALIDATOR);
     let if_range = expected.filter(|e| is_strong_tag(e));
     match (status, if_range) {
-        (200, Some(sent)) => !validator.is_some_and(|v| tag(v) && v.trim_start_matches("W/") == sent),
+        (200, Some(sent)) => !validator.is_some_and(|v| is_entity_tag(v) && v.trim_start_matches("W/") == sent),
         (200 | 206, _) => validators_differ(expected, validator),
         _ => false,
     }
 }
 
+/// Whether a validator came from `ETag` rather than `Last-Modified` ([`validator_of`]): the one
+/// place the two kinds are told apart.
+fn is_entity_tag(validator: &str) -> bool {
+    !validator.starts_with(DATE_VALIDATOR)
+}
+
 /// Whether a validator is a strong `ETag`, which `If-Range` may carry (RFC 9110: not a weak tag,
 /// nor a date, whose strength the client cannot tell).
 fn is_strong_tag(validator: &str) -> bool {
-    validator.starts_with('"')
+    is_entity_tag(validator) && validator.starts_with('"')
 }
 
 /// Whether two validators name different versions of a file: both known, of the same kind, and
@@ -538,10 +543,9 @@ fn is_strong_tag(validator: &str) -> bool {
 /// `Last-Modified` dates as written; an entity tag and a date (a server or proxy that sends one
 /// on some responses and the other on others) cannot be compared, and do not differ.
 fn validators_differ(a: Option<&str>, b: Option<&str>) -> bool {
-    let tag = |v: &str| !v.starts_with(DATE_VALIDATOR);
     match (a, b) {
-        (Some(a), Some(b)) if tag(a) && tag(b) => a.trim_start_matches("W/") != b.trim_start_matches("W/"),
-        (Some(a), Some(b)) if !tag(a) && !tag(b) => a != b,
+        (Some(a), Some(b)) if is_entity_tag(a) && is_entity_tag(b) => a.trim_start_matches("W/") != b.trim_start_matches("W/"),
+        (Some(a), Some(b)) if !is_entity_tag(a) && !is_entity_tag(b) => a != b,
         _ => false,
     }
 }
