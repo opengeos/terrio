@@ -2939,7 +2939,20 @@ these items, without a scale of 1 or an offset of 0, as GDAL writes them.
 The `pam-metadata` conformance suite compares `terrio info --json` with
 `gdalinfo -json` on GDAL-written sidecars (GeoTIFF, PNG, EHdr, JPEG), a
 sidecar over a GeoTIFF's tag, a PNG copy terrio writes and the real files with
-sidecars, exactly:
+sidecars, exactly. It also compares the dataset items `terrio translate` copies
+(#1521) with `gdal_translate`'s (GDAL 3.13.3), from VRT, ERDAS Imagine and
+JPEG 2000 files holding them, to GeoTIFF and ERMapper (sidecar) outputs, with
+no option and with each option that changes which items GDAL copies (`-ot` to
+another type and to the source's, `-scale`, `-a_nodata`, `-srcwin`, `-projwin`,
+`-outsize`, `-tr`, `-a_ullr`, `-a_srs`, `-ovr NONE`, `-b`), both outputs read by
+GDAL, exactly; a JPEG 2000
+source's `AREA_OR_POINT` is left out (`gdal_translate`'s GeoTIFF copy declares
+`Area`, a known difference the suite reports in a case of its own). The rules
+(`TIFFTAG_MINSAMPLEVALUE`/`TIFFTAG_MAXSAMPLEVALUE`, `NITF_BLOCKA_*`,
+`NODATA_VALUES`, `CACHE_PATH`) are frozen in
+`dataset_items_are_copied_as_gdal_translate_copies_them`, and
+`dataset_items_agree_read_whole_by_window_and_by_strips` checks that whole,
+window and strip-written outputs copy the same items:
 
 ```sh
 python scripts/conformance.py ../terrio-data --only pam-metadata --strict
