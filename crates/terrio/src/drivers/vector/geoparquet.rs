@@ -575,6 +575,29 @@ impl ParquetStream {
         Ok(true)
     }
 
+    /// Reads no geometry from now on: the features have none, and the geometry column (and the
+    /// covering column) is neither fetched nor decoded, only the fields' columns. A layer
+    /// without fields keeps the columns it reads, to count its rows. `false`, changing nothing,
+    /// when batches decoded with other columns are held.
+    pub(crate) fn skip_geometry(&mut self) -> Result<bool> {
+        if self.geom_index.is_none() {
+            return Ok(true);
+        }
+        let mut roots: Vec<usize> = self.columns.iter().map(|c| c.path[0]).collect();
+        roots.sort_unstable();
+        roots.dedup();
+        if !roots.is_empty() {
+            let mask = ProjectionMask::roots(self.meta.file_metadata().schema_descr(), roots.iter().copied());
+            if !self.windows.set_mask(&self.meta, &mask) {
+                return Ok(false);
+            }
+            *self.mask.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = mask;
+            self.roots = Some(roots);
+        }
+        self.geom_index = None;
+        Ok(true)
+    }
+
     /// The layer with all its features.
     pub(crate) fn read_all(mut self) -> Result<Layer> {
         let mut layer = std::mem::replace(&mut self.layer, Layer::new(""));
@@ -2021,6 +2044,176 @@ mod tests {
             }
             assert_eq!(s.layer.schema.fields().iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["c", "a"]);
         }
+    }
+
+    /// A stream told to skip the geometry announces and decodes the fields' column chunks only,
+    /// after a selection of fields or without one, and its features have no geometry.
+    #[test]
+    fn skipped_geometry_reads_only_field_chunks() {
+        let mut l = Layer::new("t").with_epsg(4326);
+        for name in ["a", "b", "c"] {
+            l.add_field(FieldDef::new(name, FieldType::Integer));
+        }
+        for i in 0..20 {
+            let attributes = (0..3).map(|k| FieldValue::Integer(i * 10 + k)).collect();
+            l.push(Feature { fid: i as u64, geometry: Some(Geometry::point(i as f64, 0.0)), attributes });
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        write(&l, path).unwrap();
+        let meta = ParquetRecordBatchReaderBuilder::try_new(open_file(path).unwrap()).unwrap().metadata().clone();
+        let roots = |names: &[&str]| -> Vec<(u64, u64)> {
+            let mut r: Vec<_> = meta.row_groups()[0]
+                .columns()
+                .iter()
+                .filter(|c| names.contains(&c.column_descr().path().parts()[0].as_str()))
+                .map(|c| c.byte_range())
+                .collect();
+            r.sort_unstable();
+            r
+        };
+        for (select, names) in [(Some(vec![2, 0]), vec!["a", "c"]), (None, vec!["a", "b", "c"])] {
+            let mut s = ParquetStream::open(|| open_file(path), "t", None, None, 64, None, None).unwrap();
+            if let Some(keep) = &select {
+                assert!(s.select_columns(keep).unwrap());
+            }
+            assert!(s.skip_geometry().unwrap());
+            let announced = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = announced.clone();
+            let record = move |r: &[(u64, u64)]| {
+                seen.lock().unwrap().extend_from_slice(r);
+                Ok(())
+            };
+            let mut s = s.with_prefetcher((Box::new(record), u64::MAX));
+            let features = s.next_batch().unwrap().unwrap();
+            assert_eq!(*announced.lock().unwrap(), roots(&names), "{select:?}");
+            assert_eq!(features.len(), 20);
+            assert!(features.iter().all(|f| f.geometry.is_none()));
+            let expected: Vec<FieldValue> = match &select {
+                Some(_) => vec![FieldValue::Integer(72), FieldValue::Integer(70)],
+                None => (0..3).map(|k| FieldValue::Integer(70 + k)).collect(),
+            };
+            assert_eq!(features[7].attributes, expected);
+        }
+    }
+
+    /// `-nlt NONE` on a remote GeoParquet file, in a conversion and in an SQL query, fetches no
+    /// geometry column chunk, and the outputs have no geometry. Without it, a query keeps the
+    /// geometry it does not name, as GDAL's OGR SQL does, and fetches only the columns it names.
+    #[cfg(remote)]
+    #[test]
+    fn dropped_geometry_is_not_fetched_remotely() {
+        use crate::ops::vector_filter::{GeometryConversion, VectorTranslateOptions};
+        let mut l = Layer::new("parcels").with_epsg(4326);
+        for name in ["foglio", "particella", "tipo", "payload"] {
+            l.add_field(FieldDef::new(name, FieldType::Text));
+        }
+        for i in 0..2000u64 {
+            // Polygons of 200 vertices: the geometry column outweighs the fields.
+            let ring: Vec<Coord> = (0..=200)
+                .map(|k| {
+                    let a = std::f64::consts::TAU * (k % 200) as f64 / 200.0;
+                    Coord::xy(i as f64 + a.cos() * 0.4, a.sin() * 0.4)
+                })
+                .collect();
+            let text = |s: String| FieldValue::Text(s);
+            let attributes = vec![
+                text(format!("{:04}", i / 100)),
+                text(format!("{:04}", i % 100)),
+                text("particella".into()),
+                text(format!("{i:0>40}")),
+            ];
+            l.push(Feature { fid: i, geometry: Some(Geometry::polygon(ring, vec![])), attributes });
+        }
+        let bytes = to_bytes(&l).unwrap();
+        let size = bytes.len() as u64;
+        let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone())).unwrap().metadata().clone();
+        let geometry: Vec<(u64, u64)> = meta
+            .row_groups()
+            .iter()
+            .flat_map(|g| g.columns().iter().filter(|c| c.column_descr().path().parts()[0] == "geometry").map(|c| c.byte_range()))
+            .collect();
+        let geometry_bytes: u64 = geometry.iter().map(|r| r.1).sum();
+        assert!(geometry_bytes * 2 > size, "the geometry is most of the file: {geometry_bytes} of {size}");
+        let (base, seen) = crate::http::test_server(bytes);
+        let block = 4096;
+        // The bytes requests since `before` read, and those of them in geometry column chunks.
+        let fetched = |before: usize| -> (u64, u64) {
+            let requests = seen.lock().unwrap();
+            let ranges: Vec<(u64, u64)> = requests[before..]
+                .iter()
+                .map(|r| {
+                    let (a, b) = r.as_deref().unwrap().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                    (a.parse().unwrap(), b.parse::<u64>().unwrap().min(size - 1))
+                })
+                .collect();
+            let total = ranges.iter().map(|&(a, b)| b - a + 1).sum();
+            let in_geometry = ranges
+                .iter()
+                .flat_map(|&(a, b)| geometry.iter().map(move |&(start, len)| (b + 1).min(start + len).saturating_sub(a.max(start))))
+                .sum();
+            (total, in_geometry)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let none = Some(GeometryConversion::NoGeometry);
+        let where_clause = "foglio = '0007'";
+        crate::config::with_options(&[("TERRIO_HTTP_BLOCK_SIZE", "4096")], || {
+            // A conversion, with and without a selection of fields.
+            for select in [Some(vec!["foglio".to_string(), "particella".to_string(), "tipo".to_string()]), None] {
+                let before = seen.lock().unwrap().len();
+                let output = dir.path().join("convert.csv");
+                let options = crate::stream::ConvertOptions {
+                    translate: VectorTranslateOptions {
+                        where_clause: Some(where_clause.into()),
+                        select: select.clone(),
+                        geometry_type: none,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                crate::stream::convert(&format!("{base}/convert.parquet"), output.to_str().unwrap(), &options).unwrap();
+                let csv = std::fs::read_to_string(&output).unwrap();
+                let header = if select.is_some() { "foglio,particella,tipo" } else { "foglio,particella,tipo,payload" };
+                assert_eq!(csv.lines().next(), Some(header));
+                assert_eq!(csv.lines().count(), 101);
+                assert!(csv.lines().nth(1).unwrap().starts_with("0007,0000,particella"), "{csv}");
+                let (total, in_geometry) = fetched(before);
+                // Blocks at the edges of the chunks read may overlap a geometry chunk.
+                assert!(in_geometry <= 2 * block * geometry.len() as u64, "{in_geometry} geometry bytes fetched of {total}");
+                assert!(total * 4 < geometry_bytes, "fetched {total} bytes, the geometry has {geometry_bytes}");
+            }
+
+            // An SQL query naming no geometry, with -nlt NONE.
+            let before = seen.lock().unwrap().len();
+            let sql = format!("SELECT foglio, particella FROM parcels WHERE {where_clause} ORDER BY particella DESC");
+            let result = crate::ops::sql::query_path_with(&format!("{base}/sql/parcels.parquet"), &sql, &Default::default(), none).unwrap();
+            assert_eq!(result.features.len(), 100);
+            assert!(result.features.iter().all(|f| f.geometry.is_none()));
+            assert!(result.geom_type.is_none() && result.crs.is_none());
+            assert_eq!(result.schema.fields().iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["foglio", "particella"]);
+            assert_eq!(result.features[0].attributes, [FieldValue::Text("0007".into()), FieldValue::Text("0099".into())]);
+            assert_eq!(result.features[0].fid, 799);
+            let (total, in_geometry) = fetched(before);
+            assert!(in_geometry <= 2 * block * geometry.len() as u64, "{in_geometry} geometry bytes fetched of {total}");
+            assert!(total * 4 < geometry_bytes, "fetched {total} bytes, the geometry has {geometry_bytes}");
+
+            // A query that uses the geometry reads it, even when the result drops it.
+            let sql = format!("SELECT foglio FROM parcels WHERE {where_clause} AND ST_Area(geometry) > 0");
+            let result =
+                crate::ops::sql::query_path_with(&format!("{base}/area/parcels.parquet"), &sql, &Default::default(), none).unwrap();
+            assert_eq!(result.features.len(), 100);
+            assert!(result.features.iter().all(|f| f.geometry.is_none()));
+
+            // Without -nlt NONE, the query keeps the geometry, as OGR SQL does.
+            let before = seen.lock().unwrap().len();
+            let sql = format!("SELECT particella FROM parcels WHERE {where_clause}");
+            let result = crate::ops::sql::query_path(&format!("{base}/keep/parcels.parquet"), &sql, &Default::default()).unwrap();
+            assert_eq!(result.features.len(), 100);
+            assert!(result.features.iter().all(|f| f.geometry.is_some()));
+            assert_eq!(result.crs_epsg(), Some(4326));
+            let (_, in_geometry) = fetched(before);
+            assert!(in_geometry > 0);
+        });
     }
 
     /// The reader WASI uses, as it has no `File::try_clone`, reads what a `File` does.

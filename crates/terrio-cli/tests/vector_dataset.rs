@@ -127,3 +127,29 @@ fn partition_accepts_inline_geojson_input() {
     assert_eq!(layers(&d.join("inline_parts/geometries/state=TN/part_0000000001.json"))[0].len(), 2);
     assert_eq!(layers(&d.join("inline_parts/geometries/state=NY/part_0000000001.json"))[0].len(), 1);
 }
+
+/// `--nlt NONE` drops the geometry as `ogr2ogr -nlt NONE` does, in `convert` (streamed from
+/// GeoParquet, and read whole) and `sql`: no WKT column in a CSV, an attribute table in a
+/// GeoPackage. Without it, `sql` keeps the geometry the query does not name, as OGR SQL does.
+#[test]
+fn nlt_none_drops_the_geometry() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(d.join("places.geojson"), PLACES).unwrap();
+    ok(&["convert", "places.geojson", "places.parquet"], d);
+
+    ok(&["convert", "places.parquet", "convert.csv", "--where", "state = 'TN'", "--select", "state,n", "--nlt", "NONE"], d);
+    assert_eq!(std::fs::read_to_string(d.join("convert.csv")).unwrap(), "state,n\nTN,1\nTN,3\n");
+    ok(&["sql", "places.parquet", "sql.csv", "--nlt", "NONE", "--query", "SELECT state, n FROM places WHERE state = 'TN'"], d);
+    assert_eq!(std::fs::read_to_string(d.join("sql.csv")).unwrap(), "state,n\nTN,1\nTN,3\n");
+    ok(&["sql", "places.parquet", "kept.csv", "--query", "SELECT state FROM places WHERE state = 'TN'"], d);
+    assert_eq!(std::fs::read_to_string(d.join("kept.csv")).unwrap().lines().next(), Some("WKT,state"));
+
+    ok(&["convert", "places.geojson", "table.gpkg", "--nlt", "NONE"], d);
+    let table = layers(&d.join("table.gpkg")).remove(0);
+    assert_eq!(table.features.len(), 3);
+    assert!(table.features.iter().all(|f| f.geometry.is_none()));
+    assert!(table.geom_type.is_none() && table.crs.is_none());
+
+    assert!(fails(&["convert", "places.geojson", "bad.csv", "--nlt", "NOTHING"], d).contains("unknown geometry type"));
+}

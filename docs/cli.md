@@ -597,7 +597,7 @@ COG conversion that streams strips uses [temporary tile spools](#mosaic) beside 
 | `--spat XMIN YMIN XMAX YMAX`, `--spat-srs` | vectors | Spatial filter |
 | `--select FIELDS`, `--limit N` | vectors | Fields to keep, number of features |
 | `--sql STATEMENT` | vectors | `SELECT ... FROM ... WHERE ... ORDER BY ... LIMIT` |
-| `--nln NAME`, `--nlt TYPE` | vectors | New layer name, geometry type (`PROMOTE_TO_MULTI`...) |
+| `--nln NAME`, `--nlt TYPE` | vectors | New layer name, geometry type (`PROMOTE_TO_MULTI`...; `NONE` drops the geometry) |
 | `--explodecollections` | vectors | One feature per part |
 | `--simplify TOL`, `--segmentize MAX_LEN` | vectors | Simplify geometries or bound segment lengths before reprojection |
 | `--s-srs`, `--a-srs` | vectors | Override or assign the CRS |
@@ -3195,6 +3195,24 @@ String predicates (comparisons, `IN` and `BETWEEN`) now ignore ASCII case to mat
 current OGRSQL; `ORDER BY` and `MIN`/`MAX` retain case-sensitive ordering.
 Output field names must be unique, ignoring case. The `convert --sql` path retains its legacy
 single-layer fallback for `FROM` and allows duplicate output field names.
+
+As GDAL's OGR SQL dialect does, a query keeps the layer's geometry without naming it
+(`ogr2ogr -sql "SELECT a FROM t"` writes the geometry too). `--nlt` converts the result's
+geometries as `ogr2ogr -sql ... -nlt` does, and `--nlt NONE` drops them. A GeoParquet file, on
+disk or remote, is read with the columns the query names only, plus the geometry column when the
+result holds the geometry or the query uses it:
+
+```sh
+P=https://example.com/parcels.parquet
+# Fetches the foglio, particella and tipo column chunks of the matching row groups only.
+terrio sql "$P" out.csv --nlt NONE \
+  --query "SELECT foglio, particella, tipo FROM parcels WHERE foglio = '0001'"
+# The same with convert: --nlt NONE leaves the geometry column unread.
+terrio convert "$P" out.csv --where "foglio = '0001'" --select foglio,particella,tipo --nlt NONE
+```
+
+`convert --nlt NONE` leaves the geometry unread unless `--spat`, `--explodecollections`,
+`--simplify` or `--segmentize` needs it first.
 
 ## Geometry operations
 

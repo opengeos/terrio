@@ -383,6 +383,9 @@ struct WriteOptions {
     select: Option<Vec<String>>,
     /// Keep at most this many features.
     limit: Option<usize>,
+    /// Convert geometries, as `ogr2ogr -nlt`: `PROMOTE_TO_MULTI`, `POINT`, `MULTIPOLYGON`...;
+    /// `NONE` drops them.
+    nlt: Option<String>,
     /// A raster window `[col_off, row_off, width, height]`.
     srcwin: Option<[usize; 4]>,
     /// A raster overview (0 is the largest).
@@ -1029,7 +1032,8 @@ impl Dataset {
 
     /// Writes the dataset in a format, to bytes: the format of `filename`'s extension, or
     /// `options.format`. Options: `format`, `tSrs` (reproject), and for vector datasets `layers`,
-    /// `where`, `select`, `limit` and `kmzResources` (files packed into a KMZ, such as icon images:
+    /// `where`, `select`, `limit`, `nlt` (`ogr2ogr -nlt`: `PROMOTE_TO_MULTI`, `MULTIPOLYGON`...,
+    /// or `NONE` to drop the geometries) and `kmzResources` (files packed into a KMZ, such as icon images:
     /// `{ "icons/pin.png": Uint8Array }`), for rasters `srcwin`, `overview`, `bands`, `compress`
     /// (GeoTIFF/COG: `NONE`, `LZW`, `DEFLATE`, `PACKBITS`, `ZSTD`, `LERC`, `LERC_DEFLATE`,
     /// `LERC_ZSTD`, `JXL`, `JPEG`), `tileSize` and `creationOptions` (GDAL's: `MAX_Z_ERROR`,
@@ -1068,6 +1072,7 @@ impl Dataset {
                     || o.r#where.is_some()
                     || o.select.is_some()
                     || o.limit.is_some()
+                    || o.nlt.is_some()
                     || !resources.is_empty()
                     || o.preserve_declared_geometry_type
                     || o.preserve_fid
@@ -1076,7 +1081,7 @@ impl Dataset {
                     || o.citygml_lod0_surface.is_some()
                 {
                     return Err(JsError::new(
-                        "layers, where, select, limit, kmzResources, cityjsonVersion, citygmlVersion, preserveDeclaredGeometryType and preserveFid apply to vector datasets",
+                        "layers, where, select, limit, nlt, kmzResources, cityjsonVersion, citygmlVersion, preserveDeclaredGeometryType and preserveFid apply to vector datasets",
                     ));
                 }
                 let driver = o
@@ -1160,6 +1165,12 @@ impl Dataset {
                     where_clause: o.r#where,
                     select: o.select,
                     limit: o.limit,
+                    geometry_type: o
+                        .nlt
+                        .as_deref()
+                        .map(terrio::ops::vector_filter::GeometryConversion::parse)
+                        .transpose()
+                        .map_err(js_err)?,
                     dst_srs: t_srs,
                     transform_options,
                     ..Default::default()

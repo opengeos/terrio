@@ -594,6 +594,10 @@ test("vector from GeoJSON, to other formats and back", () => {
   assert.deepEqual(fc.features[0].properties, { name: "east" });
   const info = filtered.info();
   assert.equal(info.layers[0].feature_count, 1);
+  // nlt: "NONE" drops the geometry, as ogr2ogr -nlt NONE: a CSV without a WKT column.
+  const table = new TextDecoder().decode(ds.toBytes("t.csv", { where: "value > 5", select: ["name"], nlt: "NONE" }));
+  assert.equal(table, "name\neast\n");
+  assert.throws(() => ds.toBytes("t.csv", { nlt: "NOTHING" }), /unknown geometry type/);
 });
 
 test("STAC items read as GDAL reads STAC GeoJSON", () => {

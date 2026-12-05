@@ -227,6 +227,23 @@ def test_convert_with_filters(tmp_path):
         terrio.convert(str(src), str(tmp_path / "x.fgb"), nlt="NOT_A_TYPE")
 
 
+def test_nlt_none_drops_the_geometry(tmp_path):
+    """nlt="NONE" drops the geometry, as ogr2ogr -nlt NONE, in convert and sql."""
+    src = tmp_path / "squares.parquet"
+    terrio.write_vector(POLYGONS, str(src))
+    dst = tmp_path / "east.csv"
+    terrio.convert(str(src), str(dst), where="value > 5", select=["name"], nlt="NONE")
+    assert dst.read_text() == "name\neast\n"
+    query = "SELECT name FROM squares WHERE value > 5"
+    table = terrio.sql(str(src), query, nlt="NONE")
+    assert table.to_geojson()["features"][0]["geometry"] is None
+    assert table.crs is None
+    # As in GDAL's OGR SQL, the geometry the query does not name is kept without nlt.
+    kept = terrio.sql(str(src), query)
+    assert kept.to_geojson()["features"][0]["geometry"]["type"] == "Polygon"
+    assert terrio.sql(POLYGONS, "SELECT name FROM layer", nlt="NONE").crs is None
+
+
 def test_convert_raster_window(tmp_path):
     data, r = make_raster("uint8")
     src = tmp_path / "src.tif"

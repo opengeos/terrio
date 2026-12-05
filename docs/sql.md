@@ -127,8 +127,12 @@ is supported, so combining it with a wildcard or another geometry selection is
 an error. Geometry values are rejected as scalar operands, sort keys and bare
 predicates; `IS NULL` tests remain supported. Geometry aliases do not create
 attribute fields. Projections without a transform preserve the original CRS
-metadata. Scalar-only projections retain the primary geometry, following Terrio's existing SQL behavior; select
-geometry explicitly when comparing with SQLite projections. Geometry result types
+metadata. Scalar-only projections retain the primary geometry, as GDAL's OGR SQL dialect does
+(checked with GDAL 3.13.3: `ogr2ogr -sql "SELECT a FROM t"` writes the geometry); select
+geometry explicitly when comparing with SQLite projections. To drop it, convert the result with
+`nlt="NONE"` (`terrio sql --nlt NONE`, as `ogr2ogr -sql ... -nlt NONE`): the result then has no
+geometry and no CRS, and a GeoParquet input's geometry column is not read unless the query
+refers to `geometry`. Geometry result types
 are known independently of the first row, whereas GDAL SQLite can infer a scalar
 column when its first geometry value is null. Terrio also retains static numeric
 types for empty grouped results and all-null scalar spatial expressions, where

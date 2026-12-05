@@ -2006,10 +2006,13 @@ def pansharpen(
     """Weighted Brovey pansharpening; persistent inputs and a .vrt destination create a lazy VRT."""
     ...
 
-def sql(src: Any, query: str, *, layers: list[str] | None = None) -> Layer:
+def sql(src: Any, query: str, *, layers: list[str] | None = None, nlt: str | None = None) -> Layer:
     """Run the documented SQL subset with grouped summaries and spatial functions.
 
-    DISTINCT, GROUP BY and summaries discard geometry.
+    As in GDAL's OGR SQL, the result keeps the geometry without the query naming it;
+    DISTINCT, GROUP BY and summaries discard it. ``nlt`` converts the result's geometries
+    as ``ogr2ogr -sql ... -nlt`` does: ``"NONE"`` drops them, and a GeoParquet path's
+    geometry column is then not read unless the query uses it.
     """
     ...
 

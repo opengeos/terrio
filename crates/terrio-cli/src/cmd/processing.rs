@@ -636,15 +636,22 @@ pub struct SqlArgs {
     /// Read-only SQL subset: expressions, DISTINCT, grouped summaries, attribute LEFT JOIN and spatial functions.
     #[arg(short = 'q', long = "query", alias = "sql")]
     query: String,
+    /// Convert the result's geometries, as ogr2ogr -sql ... -nlt does: NONE drops them (and a
+    /// GeoParquet input's geometry column is then not read unless the query uses it),
+    /// PROMOTE_TO_MULTI, POINT, MULTIPOLYGON... As in GDAL's OGR SQL, a query keeps the geometry
+    /// without naming it.
+    #[arg(long, value_name = "TYPE")]
+    nlt: Option<String>,
 }
 
 pub fn sql(a: SqlArgs) -> Result<()> {
     let options = terrio::VectorOpenOptions { layers: a.input.layers.clone(), ..Default::default() };
+    let geometry_type = a.nlt.as_deref().map(terrio::ops::vector_filter::GeometryConversion::parse).transpose()?;
     // A dataset on disk or at a URL passes the query's WHERE clause to its reader.
     let result = if terrio::memory::is_geometry_text(&a.input.input) {
-        terrio::ops::sql::query(&a.input.open()?, &a.query)?
+        terrio::ops::sql::query_with(&a.input.open()?, &a.query, geometry_type)?
     } else {
-        super::quiet(|| terrio::ops::sql::query_path(&a.input.input, &a.query, &options))?
+        super::quiet(|| terrio::ops::sql::query_path_with(&a.input.input, &a.query, &options, geometry_type))?
     };
     a.output.write(vec![result])
 }

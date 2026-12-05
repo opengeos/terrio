@@ -379,14 +379,18 @@ GeoPackage edits.
 
 ### SQL queries
 
-`terrio.sql(src, query, layers=None)` returns a `Layer`. Inputs may be a vector path,
+`terrio.sql(src, query, layers=None, nlt=None)` returns a `Layer`. Inputs may be a vector path,
 `VectorDataset`, `Layer`, list of layers, or GeoJSON. It implements the shared
 [SQL subset](sql.md), including computed columns, DISTINCT, grouped summaries,
-attribute joins and the documented spatial functions.
+attribute joins and the documented spatial functions. As in GDAL's OGR SQL, the result keeps
+the geometry without the query naming it; `nlt="NONE"` drops it (as `ogr2ogr -sql ... -nlt
+NONE`), and a GeoParquet path's geometry column is then not read unless the query uses it.
+`terrio.convert(..., nlt="NONE")` drops the geometry of a conversion the same way.
 
 ```python
 result = terrio.sql("countries.gpkg", "SELECT ADMIN, POP_EST/1000000.0 AS millions FROM countries")
 summary = terrio.sql("countries.gpkg", "SELECT COUNT(*) AS n, SUM(POP_EST) AS population FROM countries")
+table = terrio.sql("countries.parquet", "SELECT ADMIN FROM countries WHERE POP_EST > 1e8", nlt="NONE")
 ```
 
 Raw GeoJSON inputs use the layer name `layer`; use `Layer.from_geojson(..., name=...)`

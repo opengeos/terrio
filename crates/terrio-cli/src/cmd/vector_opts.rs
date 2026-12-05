@@ -35,7 +35,9 @@ pub struct VectorArgs {
     #[arg(long, value_name = "NAME", help_heading = "Vector options")]
     nln: Option<String>,
     /// Convert geometries: PROMOTE_TO_MULTI, POINT, LINESTRING, POLYGON, MULTIPOINT, MULTILINESTRING,
-    /// MULTIPOLYGON, GEOMETRYCOLLECTION, GEOMETRY or CONVERT_TO_LINEAR.
+    /// MULTIPOLYGON, GEOMETRYCOLLECTION, GEOMETRY or CONVERT_TO_LINEAR; NONE drops them (a
+    /// GeoParquet input's geometry column is then not read, unless --spat, --explodecollections,
+    /// --simplify or --segmentize needs it).
     #[arg(long, value_name = "TYPE", help_heading = "Vector options")]
     nlt: Option<String>,
     /// Write each part of multi-part geometries as its own feature.
