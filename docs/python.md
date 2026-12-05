@@ -143,8 +143,9 @@ and layer creation options in `options`, by their GDAL names, as `terrio convert
 them (`GEOMETRY`, `SEPARATOR` for CSV; `RFC7946`, `ID_FIELD`, `ID_TYPE` for GeoJSON;
 `GEOMETRY`, `HEADER_STYLE`, `FREEZE_HEADER`, `AUTOFILTER`, `COLUMN_WIDTH` and the date formats
 for XLSX; `MINZOOM`, `MAXZOOM`, `EXTENT`, `BUFFER`, `SIMPLIFICATION`... for vector tiles; see
-[`--lco`](cli.md#convert)). A name the output's format does not take raises
-`InvalidArgumentError`. On `convert`, `options` holds raster creation options for a raster input
+[`--lco`](cli.md#convert)). A name no writer of the output takes raises
+`InvalidArgumentError`; as with `--lco`, outputs other than XLSX and vector tiles accept both
+the CSV and the GeoJSON names, and each applies to its own format only. On `convert`, `options` holds raster creation options for a raster input
 and layer creation options for a vector input:
 
 ```python

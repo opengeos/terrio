@@ -525,8 +525,9 @@ impl PyLayer {
     ///         relative path the styles refer to them with (`{"icons/pin.png": png_bytes}`).
     ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
     ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
-    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE` or vector tile `MAXZOOM`. A name the
-    ///         output's format does not take raises `InvalidArgumentError`.
+    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE` or vector tile `MAXZOOM`. A name no
+    ///         writer of the output takes raises `InvalidArgumentError` (outputs other than
+    ///         XLSX and vector tiles take the CSV and GeoJSON names, each for its own format).
     ///     style_table: KML and KMZ output: shared styles, by id, as OGR style strings, for the
     ///         features whose `OGR_STYLE` is `@id`. By default, the table of the dataset the layer
     ///         came from; other formats get each feature's style.
@@ -573,8 +574,9 @@ impl PyLayer {
     ///         relative path the styles refer to them with (`{"icons/pin.png": png_bytes}`).
     ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
     ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
-    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE` or vector tile `MAXZOOM`. A name the
-    ///         output's format does not take raises `InvalidArgumentError`.
+    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE` or vector tile `MAXZOOM`. A name no
+    ///         writer of the output takes raises `InvalidArgumentError` (outputs other than
+    ///         XLSX and vector tiles take the CSV and GeoJSON names, each for its own format).
     ///
     /// Returns:
     ///     bytes: The file's contents. Shapefiles require a `.shp.zip` filename and
@@ -686,8 +688,9 @@ impl PyVectorDataset {
     ///         relative path the styles refer to them with (`{"icons/pin.png": png_bytes}`).
     ///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes
     ///         them (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`,
-    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE` or vector tile `MAXZOOM`. A name the
-    ///         output's format does not take raises `InvalidArgumentError`.
+    ///         GeoJSON `RFC7946`, XLSX `HEADER_STYLE` or vector tile `MAXZOOM`. A name no
+    ///         writer of the output takes raises `InvalidArgumentError` (outputs other than
+    ///         XLSX and vector tiles take the CSV and GeoJSON names, each for its own format).
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (path, driver=None, *, kmz_resources=None, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None, options=None))]
     fn write(

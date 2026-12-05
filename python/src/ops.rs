@@ -438,8 +438,9 @@ fn write_netcdf_groups(
 ///         `RFC7946`, XLSX `HEADER_STYLE` or vector tile `MAXZOOM`.
 ///
 /// Raises:
-///     InvalidArgumentError: If several layers go to a single-layer format, or the output's
-///         format does not take an option.
+///     InvalidArgumentError: If several layers go to a single-layer format, or no writer of
+///         the output takes an option (outputs other than XLSX and vector tiles take the CSV
+///         and GeoJSON names, each for its own format).
 #[pyfunction]
 #[pyo3(signature = (data, path, driver=None, layer_name=None, crs=None, append=false, overwrite=false, *, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None, options=None))]
 #[allow(clippy::too_many_arguments)]
@@ -644,12 +645,28 @@ fn convert(
             Some(options)
         }
     };
-    // The layer creation options, set when the input is a vector dataset.
-    let layer_options = |o: &mut VectorWriteOptions| o.set_creation_options(dst, creation_options.iter().map(|(k, v)| (k, v)));
+    // The layer creation options, set when the input is a vector dataset. As on the layer
+    // writers, a name may not repeat (case-insensitively).
+    let mut names = std::collections::HashSet::new();
+    let repeated = creation_options.iter().find(|(k, _)| !names.insert(k.to_ascii_uppercase())).map(|(k, _)| k.clone());
+    let layer_options = |o: &mut VectorWriteOptions| -> terrio::Result<()> {
+        if let Some(k) = &repeated {
+            return Err(terrio::Error::InvalidArgument(format!("duplicate creation option '{k}' (names are case-insensitive)")));
+        }
+        o.set_creation_options(dst, creation_options.iter().map(|(k, v)| (k, v)))
+    };
+    // An output only a vector dataset can be written to refuses its options before the input is
+    // read; one a raster can be written to too, when the input turns out to be a vector dataset.
+    let raster_output = format.map_or_else(|| terrio::formats::RasterDriver::for_extension(dst), terrio::formats::RasterDriver::from_name);
+    if raster_output.is_none()
+        && let Some(o) = &vector_write
+    {
+        layer_options(&mut o.clone()).py()?;
+    }
     crate::with_warnings(py, || -> terrio::Result<()> {
         // Vector conversions between formats read and written as streams go a chunk of
-        // features at a time, in bounded memory.
-        // Options a vector output refuses are reported when the input is read whole, below.
+        // features at a time, in bounded memory. Options a vector output refuses are reported
+        // when the input is read whole, below.
         let mut stream_write = vector_write.clone().unwrap_or_default();
         if srcwin.is_none()
             && overview.is_none()

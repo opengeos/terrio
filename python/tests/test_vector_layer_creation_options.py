@@ -137,3 +137,21 @@ def test_unknown_and_duplicate_options_are_refused(source, tmp_path):
         terrio.convert(str(source), str(tmp_path / "bad.csv"), options={"NO_SUCH_OPTION": "1"})
     with pytest.raises(terrio.InvalidArgumentError, match="NO_SUCH_OPTION"):
         terrio.write_vector(layer, str(tmp_path / "bad.csv"), options={"NO_SUCH_OPTION": "1"})
+    with pytest.raises(terrio.InvalidArgumentError, match="duplicate"):
+        terrio.convert(
+            str(source),
+            str(tmp_path / "repeated.csv"),
+            options=[("GEOMETRY", "AS_XY"), ("geometry", "AS_WKT")],
+        )
+    assert not (tmp_path / "repeated.csv").exists()
+
+
+def test_convert_refuses_options_before_reading_the_input(tmp_path):
+    """An output only vector data is written to checks its options before the input is read.
+
+    Args:
+        tmp_path: Temporary dataset directory.
+    """
+    missing = tmp_path / "missing.geojson"
+    with pytest.raises(terrio.InvalidArgumentError, match="NO_SUCH_OPTION"):
+        terrio.convert(str(missing), str(tmp_path / "out.csv"), options={"NO_SUCH_OPTION": "1"})
