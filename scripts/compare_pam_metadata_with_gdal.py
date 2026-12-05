@@ -365,12 +365,11 @@ def translated_items_differences(terrio, root, source, driver, ext):
         command = [terrio, "translate", str(source), str(ours), "--of", driver, *terrio_args]
         subprocess.run(command, capture_output=True, text=True, check=True)
         expected, actual = (gdal.Info(str(p), format="json").get("metadata", {}).get("", {}) for p in (theirs, ours))
-        # gdal_translate's GeoTIFF copy of a JPEG 2000 file declares AREA_OR_POINT=Area, which the
-        # JPEG 2000 file does not list and terrio's copy does not declare: the known difference
-        # the "AREA_OR_POINT (known difference)" case reports.
-        if source.suffix == ".jp2":
-            for items in (expected, actual):
-                items.pop("AREA_OR_POINT", None)
+        # gdal_translate's copy of a JPEG 2000 file declares AREA_OR_POINT=Area, which the JPEG
+        # 2000 file does not list and terrio's copy does not declare: the known difference the
+        # "AREA_OR_POINT (known difference)" case reports. Only that difference is left out.
+        if source.suffix == ".jp2" and expected.get("AREA_OR_POINT") == "Area" and "AREA_OR_POINT" not in actual:
+            expected.pop("AREA_OR_POINT")
         if expected != actual:
             out.append({name: dict(gdal=expected, other=actual)})
     return out

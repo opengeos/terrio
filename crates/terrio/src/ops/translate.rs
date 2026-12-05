@@ -385,10 +385,12 @@ fn translated_items(
     let georeferencing_changes = !whole || o.assign_ullr.is_some();
     crate::drivers::common::pam_dataset_items(items)
         .filter(|(k, _)| {
-            !(values_change && (k.eq_ignore_ascii_case("TIFFTAG_MINSAMPLEVALUE") || k.eq_ignore_ascii_case("TIFFTAG_MAXSAMPLEVALUE"))
-                || georeferencing_changes && has_prefix_ignore_case(k, "NITF_BLOCKA_")
-                || !copy && k.eq_ignore_ascii_case("CACHE_PATH")
-                || !in_order && k.eq_ignore_ascii_case("NODATA_VALUES"))
+            let sample_range = k.eq_ignore_ascii_case("TIFFTAG_MINSAMPLEVALUE") || k.eq_ignore_ascii_case("TIFFTAG_MAXSAMPLEVALUE");
+            let dropped = (values_change && sample_range)
+                || (georeferencing_changes && has_prefix_ignore_case(k, "NITF_BLOCKA_"))
+                || (!copy && k.eq_ignore_ascii_case("CACHE_PATH"))
+                || (!in_order && k.eq_ignore_ascii_case("NODATA_VALUES"));
+            !dropped
         })
         .cloned()
         .collect()
