@@ -385,11 +385,12 @@ fn translated_items(items: &[(String, String)], o: &TranslateOptions, whole: boo
 
 /// Whether `gdal_translate` copies the source as it is, with the output driver's `CreateCopy`
 /// (GDAL 3.13.3): every band in order, the whole raster at its own size from the resolution
-/// `RasterIO` chooses, its values and georeferencing unchanged.
+/// `RasterIO` chooses (`AUTO`, or `AUTO-0`, which GDAL parses as `AUTO`), its values and
+/// georeferencing unchanged.
 fn copies_as_is(o: &TranslateOptions, whole: bool, in_order: bool, overview: OverviewSelection) -> bool {
     whole
         && in_order
-        && overview == OverviewSelection::Auto
+        && matches!(overview, OverviewSelection::Auto | OverviewSelection::AutoOffset(0))
         && o.output_type.is_none()
         && o.scale.is_none()
         && o.exponent.is_none()
@@ -950,7 +951,8 @@ fn plan_lazy(src: &mut LazyRaster, o: &TranslateOptions, overview: OverviewSelec
     let (ow, oh) = geom.size;
     let (x, y, xs, ys) = geom.win;
     // The dataset items, as the source (or the level read alone) has them: a level or a window
-    // read may not carry them all.
+    // read may not carry them all. The window is compared with the level's size exactly, as
+    // `GDALTranslate` compares its window scaled to the level (by the same divisions) with it.
     let whole_window = geom.win == (0.0, 0.0, level_header.raster.cols as f64, level_header.raster.rows as f64);
     let in_order = bands.iter().copied().eq(1..=count);
     let copy_as_is = copies_as_is(o, whole_window, in_order, overview);
@@ -1692,10 +1694,16 @@ mod tests {
                 TranslateOptions { out_size: Some((Size::Pixels(16), Size::Pixels(16))), ..Default::default() },
                 vec!["CACHE_PATH"],
             ),
+            ("-tr", TranslateOptions { resolution: Some((20.0, 20.0)), ..Default::default() }, vec!["CACHE_PATH"]),
             (
                 "-a_ullr",
                 TranslateOptions { assign_ullr: Some((0.0, 10.0, 10.0, 0.0)), ..Default::default() },
                 vec!["NITF_BLOCKA_X", "CACHE_PATH"],
+            ),
+            (
+                "-a_srs",
+                TranslateOptions { assign_srs: Some(SpatialRef::from_epsg(4326).unwrap()), ..Default::default() },
+                vec!["CACHE_PATH"],
             ),
             ("-b 1", TranslateOptions { bands: vec![1], ..Default::default() }, vec!["NODATA_VALUES", "CACHE_PATH"]),
             ("-b 2 -b 1", TranslateOptions { bands: vec![2, 1], ..Default::default() }, vec!["NODATA_VALUES", "CACHE_PATH"]),
@@ -1743,6 +1751,16 @@ mod tests {
             crate::write_raster_dataset(&translate(&whole, &o).unwrap(), &written_whole, &Default::default()).unwrap();
             assert_eq!(written, crate::open_raster(&written_whole).unwrap().raster.metadata, "{case}");
         }
+        // A copy read from a stored level of the caller's choosing (`-ovr NONE`) is not copied as
+        // it is: CACHE_PATH alone is dropped (GDAL 3.13.3).
+        let mut src = crate::open_raster_lazy(&source).unwrap();
+        let none = translate_lazy(&mut src, &TranslateOptions::default(), OverviewSelection::None).unwrap().raster.metadata;
+        let auto = translate_lazy(&mut src, &TranslateOptions::default(), OverviewSelection::Auto).unwrap().raster.metadata;
+        assert_eq!(none, auto.iter().filter(|(k, _)| k != "CACHE_PATH").cloned().collect::<Vec<_>>());
+        assert!(none.iter().any(|(k, _)| k == "NITF_BLOCKA_X"));
+        // GDAL parses `AUTO-0` as `AUTO`: the copy keeps CACHE_PATH.
+        let zero = translate_lazy(&mut src, &TranslateOptions::default(), OverviewSelection::AutoOffset(0)).unwrap().raster.metadata;
+        assert_eq!(zero, auto);
     }
 
     #[test]

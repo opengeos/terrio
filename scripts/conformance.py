@@ -1468,7 +1468,7 @@ def suite_pam_metadata(ctx):
         "difference, compared in a case of its own, which reports it as differing, so that the copy's "
         "other items are compared exactly. The dataset items terrio translate copies from VRT, ERDAS Imagine "
         "and JPEG 2000 files to GeoTIFF and ERMapper (sidecar) outputs, for each option that changes which "
-        "items gdal_translate copies (-ot, -scale, -a_nodata, -srcwin, -projwin, -outsize, -a_ullr, -b), "
+        "items gdal_translate copies (-ot, -scale, -a_nodata, -srcwin, -projwin, -outsize, -tr, -a_ullr, -a_srs, -ovr NONE, -b), "
         "both outputs read by GDAL: exactly equal, AREA_OR_POINT of a JPEG 2000 source aside.", 3,
         # No warp output is compared; the script's records, not its exit code, judge each case.
         warp_grid=None, classify=classify_metadata,

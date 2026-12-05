@@ -19,7 +19,8 @@ when installed) and the box of a JPEG 2000 copy terrio writes with ``WRITE_METAD
 The dataset items ``terrio translate`` copies from VRT, ERDAS Imagine and JPEG 2000 files holding
 them, to a GeoTIFF and to an ERMapper file's sidecar, are compared with ``gdal_translate``'s for
 each option that changes which items GDAL copies (``-ot``, ``-scale``, ``-a_nodata``, ``-srcwin``,
-``-projwin``, ``-outsize``, ``-a_ullr``, ``-b``), both outputs read by GDAL.
+``-projwin``, ``-outsize``, ``-tr``, ``-a_ullr``, ``-a_srs``, ``-ovr NONE``, ``-b``), both outputs
+read by GDAL.
 
 Usage: ``compare_pam_metadata_with_gdal.py DATA_DIR [--terrio PATH] [--json]``.
 """
@@ -302,6 +303,9 @@ TRANSLATE_CASES = (
     ("-projwin", ["-projwin", "101", "199", "111", "189"], ["--projwin", "101", "199", "111", "189"]),
     ("-outsize", ["-outsize", "16", "16"], ["--outsize", "16", "16"]),
     ("-a_ullr", ["-a_ullr", "0", "10", "10", "0"], ["--a-ullr", "0", "10", "10", "0"]),
+    ("-tr", ["-tr", "2", "2"], ["--tr", "2", "2"]),
+    ("-a_srs", ["-a_srs", "EPSG:4326"], ["--a-srs", "EPSG:4326"]),
+    ("-ovr NONE", ["-ovr", "NONE"], ["--overview", "NONE"]),
     ("-b 1", ["-b", "1"], ["-b", "1"]),
     ("-b 2 -b 1", ["-b", "2", "-b", "1"], ["-b", "2", "-b", "1"]),
 )

@@ -1036,9 +1036,12 @@ subdataset names are left out. As GDAL 3.13.3 does, `TIFFTAG_MINSAMPLEVALUE` and
 `--exponent` is given; `NITF_BLOCKA_*` items when `--srcwin`, `--projwin` or `--a-ullr` changes the
 georeferencing (a resized output keeps them); `NODATA_VALUES` unless every band is kept in order;
 and the WMS driver's `CACHE_PATH` unless the input is copied as it is (no option that changes the
-values, the grid, the bands or the georeferencing, and `--overview AUTO`). `--a-nodata` and
-`--outsize` alone change no dataset item. `gdal_translate` has no option to leave the items out
-(`-nomd` is `gdalwarp`'s), so neither has `translate`. Band descriptions and band items are copied
+values, the grid, the bands or the georeferencing, and `--overview AUTO` or `AUTO-0`). `--a-nodata`,
+`--outsize`, `--tr`, `--a-srs` and `--overview` drop no other item. With an explicit `--overview`
+level, `gdal_translate` takes the items from the overview's own dataset where the format has one
+(a GeoTIFF overview lists little more than `AREA_OR_POINT`); `translate` copies the input's.
+`gdal_translate` has no option to leave the items out (`-nomd` is `gdalwarp`'s), so neither has
+`translate`. Band descriptions and band items are copied
 as before; band `STATISTICS_*` items are dropped when the values or the grid change.
 
 A window read at its own size is copied pixel for pixel only on whole-pixel offsets, or by

@@ -2944,7 +2944,8 @@ sidecars, exactly. It also compares the dataset items `terrio translate` copies
 JPEG 2000 files holding them, to GeoTIFF and ERMapper (sidecar) outputs, with
 no option and with each option that changes which items GDAL copies (`-ot` to
 another type and to the source's, `-scale`, `-a_nodata`, `-srcwin`, `-projwin`,
-`-outsize`, `-a_ullr`, `-b`), both outputs read by GDAL, exactly; a JPEG 2000
+`-outsize`, `-tr`, `-a_ullr`, `-a_srs`, `-ovr NONE`, `-b`), both outputs read by
+GDAL, exactly; a JPEG 2000
 source's `AREA_OR_POINT` is left out (`gdal_translate`'s GeoTIFF copy declares
 `Area`, a known difference the suite reports in a case of its own). The rules
 (`TIFFTAG_MINSAMPLEVALUE`/`TIFFTAG_MAXSAMPLEVALUE`, `NITF_BLOCKA_*`,
