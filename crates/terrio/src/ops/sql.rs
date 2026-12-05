@@ -19,6 +19,7 @@
 //! assert_eq!(e.fields(), vec!["pop_est", "continent"]);
 //! ```
 
+use crate::ops::vector_filter::GeometryConversion;
 use crate::{Error, Result};
 use std::cmp::Ordering;
 use wbvector::{Feature, FieldValue, Layer, Schema};
@@ -72,23 +73,84 @@ pub fn query(layers: &[Layer], statement: &str) -> Result<Layer> {
 /// # Ok::<(), terrio::Error>(())
 /// ```
 pub fn query_path(path: &str, statement: &str, options: &crate::VectorOpenOptions) -> Result<Layer> {
+    query_path_with(path, statement, options, None)
+}
+
+/// [`query`], with the geometries of the result converted as `ogr2ogr -sql ... -nlt` converts
+/// them (see [`GeometryConversion`]). As in GDAL's OGR SQL dialect (checked with GDAL 3.13.3), a
+/// query keeps the layer's geometry without naming it; [`GeometryConversion::NoGeometry`]
+/// (`-nlt NONE`) drops it.
+///
+/// ```
+/// use terrio::ops::vector_filter::GeometryConversion;
+/// use terrio::{FieldDef, FieldType, FieldValue, Geometry, Layer};
+/// let mut layer = Layer::new("t");
+/// layer.add_field(FieldDef::new("a", FieldType::Integer));
+/// layer.add_feature(Some(Geometry::point(1.0, 2.0)), &[("a", FieldValue::Integer(1))]).unwrap();
+/// let kept = terrio::ops::sql::query_with(&[layer.clone()], "SELECT a FROM t", None)?;
+/// assert!(kept.features[0].geometry.is_some());
+/// let dropped = terrio::ops::sql::query_with(&[layer], "SELECT a FROM t", Some(GeometryConversion::NoGeometry))?;
+/// assert!(dropped.features[0].geometry.is_none() && dropped.geom_type.is_none());
+/// # Ok::<(), terrio::Error>(())
+/// ```
+pub fn query_with(layers: &[Layer], statement: &str, geometry_type: Option<GeometryConversion>) -> Result<Layer> {
+    convert_result(query(layers, statement)?, geometry_type)
+}
+
+/// [`query_path`], with the geometries of the result converted as [`query_with`] converts them.
+/// A GeoParquet file, local or remote, is read with the columns the query names only, and the
+/// geometry column when the result holds the geometry or the query refers to it: with
+/// [`GeometryConversion::NoGeometry`], an attribute query fetches no geometry column chunk.
+///
+/// ```no_run
+/// use terrio::ops::vector_filter::GeometryConversion;
+/// let parcels = terrio::ops::sql::query_path_with(
+///     "https://example.com/parcels.parquet",
+///     "SELECT foglio, particella FROM parcels WHERE foglio = '0001'",
+///     &Default::default(),
+///     Some(GeometryConversion::NoGeometry),
+/// )?;
+/// # Ok::<(), terrio::Error>(())
+/// ```
+pub fn query_path_with(
+    path: &str,
+    statement: &str,
+    options: &crate::VectorOpenOptions,
+    geometry_type: Option<GeometryConversion>,
+) -> Result<Layer> {
     #[cfg(any(feature = "parquet", feature = "sqlite"))]
-    if let Some(layer) = filtered_layer(path, statement, options)? {
-        return query(&[layer], statement);
+    if let Some(layer) = filtered_layer(path, statement, options, geometry_type != Some(GeometryConversion::NoGeometry))? {
+        return convert_result(query(&[layer], statement)?, geometry_type);
     }
-    query(&crate::open_vector(path, options)?.into_resolved_layers(), statement)
+    query_with(&crate::open_vector(path, options)?.into_resolved_layers(), statement, geometry_type)
+}
+
+/// A query's result with its geometries converted (see [`query_with`]).
+fn convert_result(layer: Layer, geometry_type: Option<GeometryConversion>) -> Result<Layer> {
+    if geometry_type.is_none() {
+        return Ok(layer);
+    }
+    let options = super::vector_filter::VectorTranslateOptions { geometry_type, ..Default::default() };
+    let mut out = super::vector_filter::translate_owned(vec![layer], &options)?;
+    Ok(out.remove(0))
 }
 
 /// The layer a single-layer query with a WHERE clause reads from a GeoParquet file or a
 /// GeoPackage, its rows already filtered; `None` when the query or the file is not one, or the
 /// reader cannot evaluate the clause (spatial functions, unknown fields), which then applies to
-/// the layer read whole.
+/// the layer read whole. A GeoParquet file is read with the columns the query names only (see
+/// [`Select::reads`]), with or without a WHERE clause, and without its geometry column when the
+/// result does not hold the geometry (`keep_geometry` false, or a summary) and the query does
+/// not refer to it.
 #[cfg(any(feature = "parquet", feature = "sqlite"))]
-fn filtered_layer(path: &str, statement: &str, options: &crate::VectorOpenOptions) -> Result<Option<Layer>> {
+fn filtered_layer(path: &str, statement: &str, options: &crate::VectorOpenOptions, keep_geometry: bool) -> Result<Option<Layer>> {
     let Ok(select) = Select::parse(statement) else { return Ok(None) };
-    let Some(filter) = select.filter.as_ref().filter(|_| select.joins.is_empty()) else { return Ok(None) };
+    if !select.joins.is_empty() {
+        return Ok(None);
+    }
     // Names qualified by the layer's name or alias are bound as the query binds them.
-    let filter = &Expression(select::normalize(filter.0.clone(), &select));
+    let filter = select.filter.as_ref().map(|f| Expression(select::normalize(f.0.clone(), &select)));
+    let reads = select.reads();
     // GeoParquet files qualify on disk and remote (their predicate pass fetches the filter
     // columns of the row groups together); GeoPackages on disk only: a URL's table, read by
     // range requests a prefetch at a time, takes longer than the download it would replace.
@@ -105,26 +167,69 @@ fn filtered_layer(path: &str, statement: &str, options: &crate::VectorOpenOption
     {
         return Ok(None);
     }
+    // Without a WHERE clause, only a GeoParquet file the query reads part of is read here: some of
+    // its fields, or not its geometry.
+    let partial = !reads.all_fields || !(reads.geometry && keep_geometry);
+    if filter.is_none() && (gpkg || !partial) {
+        return Ok(None);
+    }
     // A GeoPackage with a hot journal is read whole, as before: the stream reads the file's pages
     // as they are. So is one the stream fails to open, whatever the error (a write-ahead log,
-    // say): the whole read reports what is wrong with it.
+    // say): the whole read reports what is wrong with it. So is a GeoParquet file the stream
+    // fails to open for a query without a WHERE clause, which the whole read used to take (with
+    // GDAL as a fallback where it is built in).
     #[cfg(feature = "sqlite")]
     if gpkg && crate::drivers::sqlite_edit::has_hot_journal(std::path::Path::new(path))? {
         return Ok(None);
     }
     let readers = match crate::stream::open_layers(path, options, crate::stream::DEFAULT_CHUNK) {
-        Err(_) if gpkg => return Ok(None),
+        Err(_) if gpkg || filter.is_none() => return Ok(None),
         readers => readers?,
     };
     let Some(mut reader) = readers.into_iter().find(|r| r.layer().name.eq_ignore_ascii_case(&select.from)) else {
         return Ok(None);
     };
     // Only a clause the reader cannot bind falls back to the whole read; read errors surface.
-    if filter.bind(&reader.layer().schema).is_err() {
-        return Ok(None);
+    if let Some(filter) = &filter {
+        if filter.bind(&reader.layer().schema).is_err() {
+            return Ok(None);
+        }
+        reader.filter_attributes(filter)?;
     }
-    reader.filter_attributes(filter)?;
+    narrow_to_reads(&mut reader, &reads, reads.geometry && keep_geometry)?;
     reader.read_all().map(Some)
+}
+
+/// Narrows `reader` to the fields a query reads (all with `*`), and leaves its geometry unread
+/// unless `geometry` is set or the query refers to it, when its source can (a GeoParquet file).
+/// Names resolve as the query binds them: `geometry` and `FID` are the geometry and the feature
+/// id unless a field has that name (matched without case, as the binder matches it). A name
+/// that is none of these leaves the reader as it is, for the query to report.
+#[cfg(any(feature = "parquet", feature = "sqlite"))]
+fn narrow_to_reads(reader: &mut crate::stream::FeatureReader, reads: &Reads, mut geometry: bool) -> Result<()> {
+    let schema = &reader.layer().schema;
+    let mut fields = Vec::new();
+    for name in &reads.names {
+        let pseudo = |special: &str| name.eq_ignore_ascii_case(special) && field_index(schema, name).is_none();
+        if pseudo("geometry") {
+            geometry = true;
+        } else if !pseudo("FID") {
+            if crate::stream::field_indices(schema, std::slice::from_ref(name)).is_err() {
+                return Ok(());
+            }
+            fields.push(name.clone());
+        }
+    }
+    // Sources that cannot skip columns (a GeoPackage) return `false` and are read whole: the
+    // query selects its fields and geometry from the full rows.
+    if !reads.all_fields {
+        let keep = crate::stream::field_indices(schema, &fields)?;
+        reader.narrow(&keep)?;
+    }
+    if !geometry {
+        reader.skip_geometry()?;
+    }
+    Ok(())
 }
 
 /// A parsed expression, not yet bound to a layer's fields.
@@ -474,6 +579,42 @@ impl Select {
             strict_output_names: false,
         })
     }
+
+    /// What a query of one layer reads from it (see [`Reads`]). Joined layers are not counted:
+    /// the caller reads a query with joins whole.
+    fn reads(&self) -> Reads {
+        let field = |name: &str| Expr::Field(select::primary_name(name, self).to_owned());
+        let mut expressions = Vec::new();
+        let mut all_fields = false;
+        for item in &self.items {
+            match item {
+                select::Item::Star(_) => all_fields = true,
+                select::Item::Column(e, _) => expressions.push(select::normalize(e.clone(), self)),
+                select::Item::Aggregate(_, name, _, _) => expressions.extend(name.as_deref().map(field)),
+            }
+        }
+        expressions.extend(self.filter.as_ref().map(|f| select::normalize(f.0.clone(), self)));
+        expressions.extend(self.order_by.as_ref().map(|(name, _)| field(name)));
+        expressions.extend(self.group_by.iter().map(|name| field(name)));
+        let mut names = Vec::new();
+        for e in &expressions {
+            collect_fields(e, &mut names);
+        }
+        let summary = self.items.iter().any(|i| matches!(i, select::Item::Aggregate(..)));
+        let geometry = !summary && !self.distinct && self.group_by.is_empty();
+        Reads { names: names.into_iter().map(str::to_owned).collect(), all_fields, geometry }
+    }
+}
+
+/// What a query of one layer reads from it (see [`Select::reads`]).
+struct Reads {
+    /// The names the query refers to: fields, and `geometry` or `FID`, as written.
+    names: Vec<String>,
+    /// Whether it reads every field (`*`).
+    all_fields: bool,
+    /// Whether the result holds the layer's geometry, which OGR SQL selects without the query
+    /// naming it, except in DISTINCT, GROUP BY and summary queries.
+    geometry: bool,
 }
 
 fn syntax(msg: String) -> Error {

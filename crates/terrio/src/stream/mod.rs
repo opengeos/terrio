@@ -104,6 +104,11 @@ trait FeatureSource: Send {
     fn select_columns(&mut self, _keep: &[usize]) -> Result<bool> {
         Ok(false)
     }
+    /// Reads no geometry from now on, when the source can skip it before decoding it (a
+    /// GeoParquet file's geometry column); `false` otherwise.
+    fn skip_geometry(&mut self) -> Result<bool> {
+        Ok(false)
+    }
 
     /// The same source from its first feature, as it was opened (before any batch was read or
     /// column selected), when it can start over without opening the dataset again.
@@ -145,6 +150,10 @@ impl FeatureSource for RangedSource {
 
     fn select_columns(&mut self, keep: &[usize]) -> Result<bool> {
         self.inner.select_columns(keep)
+    }
+
+    fn skip_geometry(&mut self) -> Result<bool> {
+        self.inner.skip_geometry()
     }
 
     fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
@@ -341,9 +350,19 @@ impl FeatureReader {
         field_indices(&self.layer.schema, columns)
     }
 
+    /// Reads features without their geometry from now on, when the source can leave it unread
+    /// (see [`FeatureSource::skip_geometry`]) and no feature is read yet; `false` otherwise, and
+    /// the features keep their geometries.
+    pub(crate) fn skip_geometry(&mut self) -> Result<bool> {
+        if !self.buffer.is_empty() || self.done {
+            return Ok(false);
+        }
+        self.source.skip_geometry()
+    }
+
     /// Keeps only the fields `keep` when the source reads only those from now on (see
     /// [`FeatureSource::select_columns`]) and no feature is read yet; `false` otherwise.
-    fn narrow(&mut self, keep: &[usize]) -> Result<bool> {
+    pub(crate) fn narrow(&mut self, keep: &[usize]) -> Result<bool> {
         if !self.buffer.is_empty() || self.done || !self.source.select_columns(keep)? {
             return Ok(false);
         }
@@ -1118,6 +1137,10 @@ impl FeatureSource for ParquetSource {
     fn select_columns(&mut self, keep: &[usize]) -> Result<bool> {
         self.0.select_columns(keep)
     }
+
+    fn skip_geometry(&mut self) -> Result<bool> {
+        self.0.skip_geometry()
+    }
 }
 
 // GeoPackage
@@ -1319,9 +1342,10 @@ pub fn can_write_stream(driver: VectorDriver) -> bool {
 }
 
 /// Narrows `reader` to the fields `-select` keeps when its source then reads only those (a
-/// GeoParquet file decodes only their columns), before the translator selects them. Attribute
-/// predicates include their referenced fields. SQL queries keep their full schema; names the
-/// reader does not know are left to the translator to report.
+/// GeoParquet file decodes only their columns), before the translator selects them, and leaves
+/// the geometry unread when `-nlt NONE` drops it (see [`VectorTranslateOptions::reads_geometry`]).
+/// Attribute predicates include their referenced fields. SQL queries keep their full schema;
+/// names the reader does not know are left to the translator to report.
 fn select_early(reader: &mut FeatureReader, o: &VectorTranslateOptions) -> Result<()> {
     if o.sql.is_some() {
         return Ok(());
@@ -1338,6 +1362,9 @@ fn select_early(reader: &mut FeatureReader, o: &VectorTranslateOptions) -> Resul
         if let Ok(keep) = reader.field_indices(&names) {
             reader.narrow(&keep)?;
         }
+    }
+    if !o.reads_geometry() {
+        reader.skip_geometry()?;
     }
     Ok(())
 }

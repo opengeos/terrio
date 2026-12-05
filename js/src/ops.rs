@@ -1122,13 +1122,25 @@ pub fn sieve(src: JsValue, options: JsValue) -> Result<Dataset, JsError> {
     Ok(Dataset::from_raster(terrio::ops::sieve::sieve(&ds, &o).map_err(js_err)?))
 }
 
+/// Options of [`sql`].
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+struct SqlArgs {
+    /// Convert the result's geometries, as `ogr2ogr -sql ... -nlt`: `NONE` drops them.
+    nlt: Option<String>,
+}
+
 /// Runs the documented read-only OGR SQL subset on vector inputs, returning a Dataset.
-/// Attribute expressions and LEFT JOIN retain primary geometry; DISTINCT, GROUP BY and summaries discard it.
+/// Attribute expressions and LEFT JOIN retain primary geometry, as GDAL's OGR SQL does; DISTINCT,
+/// GROUP BY and summaries discard it. Options: `nlt` converts the result's geometries as
+/// `ogr2ogr -sql ... -nlt` does (`"NONE"` drops them, `"PROMOTE_TO_MULTI"`, `"POINT"`...).
 /// Supports the spatial-function subset in docs/sql.md; explicit geometry expressions replace primary geometry.
 #[wasm_bindgen]
-pub fn sql(src: JsValue, query: &str) -> Result<Dataset, JsError> {
+pub fn sql(src: JsValue, query: &str, options: Option<JsValue>) -> Result<Dataset, JsError> {
+    let a: SqlArgs = parse_options(&options.unwrap_or(JsValue::UNDEFINED))?;
+    let geometry_type = a.nlt.as_deref().map(terrio::ops::vector_filter::GeometryConversion::parse).transpose().map_err(js_err)?;
     let layers = input_layers(&src)?;
-    let result = terrio::ops::sql::query(&layers, query).map_err(js_err)?;
+    let result = terrio::ops::sql::query_with(&layers, query, geometry_type).map_err(js_err)?;
     Ok(Dataset::from_layers(vec![result], VectorDriver::GeoJSON))
 }
 

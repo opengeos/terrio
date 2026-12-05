@@ -612,6 +612,10 @@ test("vector from GeoJSON, to other formats and back", () => {
   assert.deepEqual(fc.features[0].properties, { name: "east" });
   const info = filtered.info();
   assert.equal(info.layers[0].feature_count, 1);
+  // nlt: "NONE" drops the geometry, as ogr2ogr -nlt NONE: a CSV without a WKT column.
+  const table = new TextDecoder().decode(ds.toBytes("t.csv", { where: "value > 5", select: ["name"], nlt: "NONE" }));
+  assert.equal(table, "name\neast\n");
+  assert.throws(() => ds.toBytes("t.csv", { nlt: "NOTHING" }), /unknown geometry type/);
 });
 
 test("STAC items read as GDAL reads STAC GeoJSON", () => {
@@ -2775,6 +2779,11 @@ test("SQL computed columns, DISTINCT and summary aggregates", () => {
   })) };
   const computed = terrio.sql(src, "SELECT v*2 AS doubled FROM layer").toGeoJSON();
   assert.equal(computed.features[0].properties.doubled, 4);
+  // As in OGR SQL, the projection keeps the geometry; nlt: "NONE" drops it.
+  assert.equal(computed.features[0].geometry.type, "Point");
+  const dropped = terrio.sql(src, "SELECT v*2 AS doubled FROM layer", { nlt: "NONE" }).toGeoJSON();
+  assert.ok(dropped.features.every((f) => f.geometry === null));
+  assert.throws(() => terrio.sql(src, "SELECT v FROM layer", { nlt: "NOTHING" }), /unknown geometry type/);
   const summary = terrio.sql(src, "SELECT COUNT(*) AS n, SUM(v) AS total FROM layer").toGeoJSON();
   assert.deepEqual(summary.features[0].properties, { n: 3, total: 4 });
   assert.equal(summary.features[0].geometry, null);

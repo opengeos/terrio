@@ -498,7 +498,10 @@ fn write_vector(
 ///     sql: Read the documented SQL subset, including expressions, DISTINCT, grouped summaries,
 ///         LEFT JOIN and spatial functions.
 ///     nln: The output layer name.
-///     nlt: Convert geometries: `"PROMOTE_TO_MULTI"`, `"POINT"`, `"MULTIPOLYGON"`...
+///     nlt: Convert geometries: `"PROMOTE_TO_MULTI"`, `"POINT"`, `"MULTIPOLYGON"`...;
+///         `"NONE"` drops them, and a streamed conversion of GeoParquet (no `sql`) then
+///         leaves its geometry column unread unless `spat`, `explodecollections`, `simplify`
+///         or `segmentize` needs it.
 ///     explodecollections: Write each part of multi-part geometries as its own feature.
 ///     simplify: Simplify geometries with this tolerance, preserving topology, before
 ///         reprojection (`ogr2ogr -simplify`).
@@ -792,21 +795,27 @@ pub(crate) fn input_layers(py: Python<'_>, src: &Bound<'_, PyAny>, layers: Optio
 ///     query: SELECT statement, including computed columns, DISTINCT, grouped summaries,
 ///         LEFT JOIN or the documented spatial functions.
 ///     layers: Restrict the available input layers.
+///     nlt: Convert the result's geometries, as `ogr2ogr -sql ... -nlt` does: `"NONE"` drops
+///         them (a single-layer query of a GeoParquet path then leaves its geometry column
+///         unread unless it uses it; joins and WHERE clauses with spatial functions read the
+///         layer whole), `"PROMOTE_TO_MULTI"`, `"POINT"`, `"MULTIPOLYGON"`...
 ///
 /// Returns:
-///     Layer: The query result. DISTINCT, GROUP BY and summaries discard geometry.
-///     Spatial geometry expressions replace the primary geometry; see docs/sql.md for scope.
+///     Layer: The query result. As in GDAL's OGR SQL, it keeps the geometry without the query
+///     naming it; DISTINCT, GROUP BY and summaries discard geometry. Spatial geometry
+///     expressions replace the primary geometry; see docs/sql.md for scope.
 #[pyfunction]
-#[pyo3(signature = (src, query, *, layers=None))]
-fn sql(py: Python<'_>, src: &Bound<'_, PyAny>, query: &str, layers: Option<Vec<String>>) -> PyResult<PyLayer> {
+#[pyo3(signature = (src, query, *, layers=None, nlt=None))]
+fn sql(py: Python<'_>, src: &Bound<'_, PyAny>, query: &str, layers: Option<Vec<String>>, nlt: Option<&str>) -> PyResult<PyLayer> {
+    let geometry_type = nlt.map(GeometryConversion::parse).transpose().py()?;
     // A path passes the query's WHERE clause to its reader (GeoParquet row-group pruning, a
     // GeoPackage on disk streamed with its geometries decoded for matching rows only).
     if let Some(path) = crate::vector::vector_path(src)? {
         let options = VectorOpenOptions { layers: layers.unwrap_or_default(), ..Default::default() };
-        return Ok(PyLayer::from(py.detach_result(|| terrio::ops::sql::query_path(&path, query, &options)).py()?));
+        return Ok(PyLayer::from(py.detach_result(|| terrio::ops::sql::query_path_with(&path, query, &options, geometry_type)).py()?));
     }
     let inputs = input_layers(py, src, layers)?;
-    let inner = py.detach_result(|| terrio::ops::sql::query(&inputs, query)).py()?;
+    let inner = py.detach_result(|| terrio::ops::sql::query_with(&inputs, query, geometry_type)).py()?;
     Ok(PyLayer::from(inner))
 }
 

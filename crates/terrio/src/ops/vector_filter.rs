@@ -41,11 +41,15 @@ pub enum GeometryConversion {
     Any,
     /// Force every geometry to this type where it can be (`POINT`, `MULTIPOLYGON`...).
     To(GeometryType),
+    /// Drop the geometries (`NONE`): the layer has no geometry, and no CRS, which in OGR belongs
+    /// to a geometry field. A GeoParquet reader then leaves the geometry column unread (see
+    /// [`VectorTranslateOptions::reads_geometry`]).
+    NoGeometry,
 }
 
 impl GeometryConversion {
-    /// Parses an `-nlt` value such as `PROMOTE_TO_MULTI`, `MULTIPOLYGON` or `POINT25D` (heights
-    /// and measures suffixes are accepted and ignored).
+    /// Parses an `-nlt` value such as `PROMOTE_TO_MULTI`, `MULTIPOLYGON`, `POINT25D` (heights
+    /// and measures suffixes are accepted and ignored) or `NONE`.
     pub fn parse(s: &str) -> Result<Self> {
         let up = s.trim().to_ascii_uppercase();
         let base =
@@ -55,6 +59,7 @@ impl GeometryConversion {
             "PROMOTE_TO_MULTI" => Self::PromoteToMulti,
             "CONVERT_TO_LINEAR" | "CONVERT_TO_CURVE" => Self::Keep,
             "GEOMETRY" => Self::Any,
+            "NONE" => Self::NoGeometry,
             "POINT" => Self::To(GeometryType::Point),
             "LINESTRING" => Self::To(GeometryType::LineString),
             "POLYGON" => Self::To(GeometryType::Polygon),
@@ -108,6 +113,24 @@ pub struct VectorTranslateOptions {
 }
 
 impl VectorTranslateOptions {
+    /// Whether translating needs the geometries the reader decodes: `false` when `-nlt NONE`
+    /// drops them and no option uses them first (a spatial filter, exploding collections, a
+    /// geometry operation, a `-sql` statement). A GeoParquet reader then fetches no geometry
+    /// column chunk. A standalone `-where` clause cannot test the geometry (it refuses
+    /// `geometry` unless a field has that name), so one that names `geometry` or does not parse
+    /// keeps the geometry read only as a conservative guard.
+    pub fn reads_geometry(&self) -> bool {
+        self.geometry_type != Some(GeometryConversion::NoGeometry)
+            || self.spatial_filter.is_some()
+            || self.explode_collections
+            || self.geometry_op.is_some()
+            || self.sql.is_some()
+            || self.where_clause.as_deref().is_some_and(|w| match crate::ops::sql::Expression::parse(w) {
+                Ok(e) => e.fields().iter().any(|f| f.eq_ignore_ascii_case("geometry")),
+                Err(_) => true,
+            })
+    }
+
     /// The `-spat` rectangle for readers of `input` that use it to skip features (GeoPackage's
     /// R-tree, GeoParquet's bounding boxes, the BBOX of OAPIF and WFS requests): when it is in
     /// the layer's CRS (no `-spat_srs` or `-s_srs`) and applies to the layers as read (no
@@ -318,15 +341,16 @@ impl Translator {
         }
         if let Some(conv) = o.geometry_type {
             for f in &mut out.features {
-                if let Some(g) = f.geometry.take() {
-                    f.geometry = Some(convert_geometry(g, conv));
-                }
+                // `NONE` drops the geometries; the other conversions convert them.
+                f.geometry =
+                    if conv == GeometryConversion::NoGeometry { None } else { f.geometry.take().map(|g| convert_geometry(g, conv)) };
             }
             out.geom_type = match conv {
                 GeometryConversion::To(t) => Some(t),
                 GeometryConversion::Any => None,
                 GeometryConversion::Keep => out.geom_type,
                 GeometryConversion::PromoteToMulti => out.geom_type.map(promote_type),
+                GeometryConversion::NoGeometry => None,
             };
         } else if o.explode_collections {
             out.geom_type = out.geom_type.map(single_type);
@@ -334,11 +358,16 @@ impl Translator {
         if let Some(s) = &o.src_srs {
             s.apply_to_layer(&mut out);
         }
-        if let Some(dst) = &o.dst_srs {
+        // Without geometries there is nothing to reproject, and a layer without a CRS succeeds
+        // (as `ogr2ogr -t_srs ... -nlt NONE` does, checked with GDAL 3.13.3).
+        if let Some(dst) = o.dst_srs.as_ref().filter(|_| o.geometry_type != Some(GeometryConversion::NoGeometry)) {
             out = crate::vector::reproject_layer_with_options(out, dst, &o.transform_options)?;
         }
         if let Some(a) = &o.assign_srs {
             a.apply_to_layer(&mut out);
+        }
+        if o.geometry_type == Some(GeometryConversion::NoGeometry) {
+            out.crs = None;
         }
         if let Some(name) = &o.layer_name {
             out.name = name.clone();
@@ -522,11 +551,15 @@ fn single_type(t: GeometryType) -> GeometryType {
 }
 
 /// Converts a geometry as `ogr2ogr -nlt` does (OGR's `forceTo`): conversions that cannot be made
-/// leave the geometry unchanged.
+/// leave the geometry unchanged. [`GeometryConversion::NoGeometry`] is not a conversion of one
+/// geometry: the caller drops the geometries (as [`translate`] does), and this returns `g`
+/// unchanged for it.
 pub fn convert_geometry(g: Geometry, conv: GeometryConversion) -> Geometry {
     use GeometryType as T;
     let target = match conv {
         GeometryConversion::Keep | GeometryConversion::Any => return g,
+        // `translate` removes the geometries before converting: one geometry is left as it is.
+        GeometryConversion::NoGeometry => return g,
         GeometryConversion::PromoteToMulti => match g.geom_type() {
             T::Point | T::LineString | T::Polygon => promote_type(g.geom_type()),
             _ => return g,
@@ -853,6 +886,48 @@ mod tests {
         assert_eq!(names, vec!["f2", "f1"]);
 
         assert!(translate(&[l], &VectorTranslateOptions { select: Some(vec!["nope".into()]), ..Default::default() }).is_err());
+    }
+
+    /// `-nlt NONE`, as ogr2ogr: no geometry, no geometry type and no CRS, the fields kept; the
+    /// geometry is read only when an option uses it first.
+    #[test]
+    fn no_geometry_drops_geometries_and_crs() {
+        for name in ["NONE", "none", "NoneZ"] {
+            assert_eq!(GeometryConversion::parse(name).unwrap(), GeometryConversion::NoGeometry);
+        }
+        let mut l = layer();
+        l.set_crs_epsg(Some(4326));
+        let o = VectorTranslateOptions { geometry_type: Some(GeometryConversion::NoGeometry), ..Default::default() };
+        assert!(!o.reads_geometry());
+        let out = translate(std::slice::from_ref(&l), &o).unwrap();
+        assert_eq!(out[0].len(), l.len());
+        assert!(out[0].features.iter().all(|f| f.geometry.is_none()));
+        assert!(out[0].geom_type.is_none() && out[0].crs.is_none());
+        assert_eq!(out[0].schema.len(), l.schema.len());
+        let mut t = Translator::new(&l, &o).unwrap();
+        assert!(t.schema().geom_type.is_none() && t.schema().crs.is_none());
+        assert!(t.apply(l.clone()).unwrap().features.iter().all(|f| f.geometry.is_none()));
+
+        // A reprojection target has nothing to reproject, also from a layer without a CRS.
+        let unknown = layer();
+        let to = VectorTranslateOptions { dst_srs: Some(crate::crs::SpatialRef::parse("EPSG:3857").unwrap()), ..o.clone() };
+        assert!(crate::vector::reproject_layer_with_options(unknown.clone(), to.dst_srs.as_ref().unwrap(), &to.transform_options).is_err());
+        let out = translate(std::slice::from_ref(&unknown), &to).unwrap();
+        assert!(out[0].crs.is_none() && out[0].features.iter().all(|f| f.geometry.is_none()));
+        assert!(Translator::new(&unknown, &to).unwrap().apply(unknown.clone()).is_ok());
+
+        // Exploding collections counts the parts of each geometry before dropping it.
+        let o = VectorTranslateOptions { explode_collections: true, ..o };
+        assert!(o.reads_geometry());
+        assert_eq!(translate(std::slice::from_ref(&l), &o).unwrap()[0].len(), l.len() + 1);
+        let o = VectorTranslateOptions { explode_collections: false, spatial_filter: Some((0.0, 0.0, 1.0, 1.0)), ..o };
+        assert!(o.reads_geometry());
+        assert_eq!(translate(std::slice::from_ref(&l), &o).unwrap()[0].len(), 3);
+
+        // A WHERE clause that tests the geometry needs it read.
+        let o = VectorTranslateOptions { spatial_filter: None, where_clause: Some("geometry IS NOT NULL".into()), ..o };
+        assert!(o.reads_geometry());
+        assert!(!VectorTranslateOptions { where_clause: Some("v > 1".into()), ..o }.reads_geometry());
     }
 
     #[test]
