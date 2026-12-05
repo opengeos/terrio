@@ -557,8 +557,8 @@ pub(crate) fn claim(handle: u64, ifd: usize, chunk: u32, covers: impl FnOnce(&Ca
 /// `handle` ([`claim`]): until [`WAIT_DECODED`] after `started` at most, until a fork begins, and
 /// not at all on a thread that must not block ([`crate::par::may_wait_for_others`]). `started` is
 /// set when the first wait begins: a read that waits more than once passes the same one, so that
-/// it waits [`WAIT_DECODED`] in all. The clock is read only once a wait begins, as reading it
-/// panics where threads cannot wait (WebAssembly without threads). A reader must not hold a claim
+/// it waits [`WAIT_DECODED`] in all. The clock is read only on a thread that may wait, as reading
+/// it panics where threads cannot wait (WebAssembly without threads). A reader must not hold a claim
 /// of its own as it waits.
 #[cfg(feature = "grib")]
 pub(crate) fn wait_decoded(handle: u64, ifds: &[usize], chunk: u32, started: &mut Option<std::time::Instant>) {
