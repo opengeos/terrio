@@ -2409,12 +2409,12 @@ impl VectorWriteOptions {
     /// for the output at `path` (in the format of [`driver`](Self::driver), else of the path's
     /// extension): vector tiles (PMTiles, MBTiles, MVT) take [`TileWriteOptions::set`]'s
     /// names, XLSX [`XlsxOptions::set_creation`]'s, and other formats CSV's
-    /// ([`CsvOptions::set`], such as `GEOMETRY` and `SEPARATOR`) and GeoJSON's
+    /// ([`CsvOptions::set_creation`]: `GEOMETRY` and `SEPARATOR`) and GeoJSON's
     /// ([`GeoJsonOptions::set`]). Returns `false` for other names.
     ///
     /// [`TileWriteOptions::set`]: crate::tiles::TileWriteOptions::set
     /// [`XlsxOptions::set_creation`]: crate::drivers::vector::xlsx_options::XlsxOptions::set_creation
-    /// [`CsvOptions::set`]: crate::drivers::vector::csv::CsvOptions::set
+    /// [`CsvOptions::set_creation`]: crate::drivers::vector::csv::CsvOptions::set_creation
     /// [`GeoJsonOptions::set`]: crate::drivers::vector::geojson::GeoJsonOptions::set
     ///
     /// ```
@@ -2427,7 +2427,7 @@ impl VectorWriteOptions {
         match self.driver.or_else(|| VectorDriver::for_extension(path)) {
             Some(VectorDriver::MBTiles | VectorDriver::PMTiles | VectorDriver::MVT) => self.tiles.set(key, value),
             Some(VectorDriver::XLSX) => self.xlsx.set_creation(key, value),
-            _ => Ok(self.csv.set(key, value)? || self.geojson.set(key, value)?),
+            _ => Ok(self.csv.set_creation(key, value)? || self.geojson.set(key, value)?),
         }
     }
 
@@ -2897,6 +2897,9 @@ mod tests {
         assert_eq!(tiles.tiles.max_zoom, Some(7));
         let repeated = csv.set_creation_options("points.csv", [("SEPARATOR", "TAB"), ("separator", "PIPE")]).unwrap_err();
         assert!(repeated.to_string().contains("duplicate layer creation option 'separator'"), "{repeated}");
+        // CSV's open options do nothing on a write: they are not layer creation options.
+        let open_only = csv.set_creation_options("points.csv", [("X_POSSIBLE_NAMES", "lon")]).unwrap_err();
+        assert!(open_only.to_string().contains("unknown layer creation option 'X_POSSIBLE_NAMES'"), "{open_only}");
         let unknown = tiles.set_creation_options("out.bin", [("SEPARATOR", "TAB")]).unwrap_err();
         assert!(unknown.to_string().contains("unknown layer creation option 'SEPARATOR'"), "{unknown}");
     }

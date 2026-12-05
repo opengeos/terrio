@@ -131,6 +131,9 @@ def test_unknown_and_duplicate_options_are_refused(source, tmp_path):
     layer = terrio.open_vector(str(source))[0]
     with pytest.raises(terrio.InvalidArgumentError, match="NO_SUCH_OPTION"):
         layer.to_bytes("points.csv", options={"NO_SUCH_OPTION": "1"})
+    # CSV's open options are not layer creation options: a write would ignore them.
+    with pytest.raises(terrio.InvalidArgumentError, match="AUTODETECT_TYPE"):
+        layer.to_bytes("points.csv", options={"AUTODETECT_TYPE": "YES"})
     with pytest.raises(terrio.InvalidArgumentError, match="duplicate layer creation option"):
         layer.to_bytes("points.csv", options={"GEOMETRY": "AS_XY", "geometry": "AS_WKT"})
     with pytest.raises(terrio.InvalidArgumentError, match="NO_SUCH_OPTION"):
