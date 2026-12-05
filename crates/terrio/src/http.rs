@@ -3636,13 +3636,14 @@ impl Shared {
             Some(p) if held > 0 => p[first..first + held].to_vec(),
             _ => Vec::new(),
         };
-        // A block joined from the held first bytes and a response of another version holds two
-        // versions: kept for this reader, which then no longer shares, but not cached for others.
+        // A block joined from the held first bytes and a response with another validator (or
+        // with one where the first bytes had none) may hold two versions: kept for this reader,
+        // but not cached for others, as the cache compares validators exactly.
         let mut publish = true;
         if let Some(fetched) = fetched {
             let fetched = fetched.map_err(io::Error::other)?;
             self.observe_source();
-            publish = !(held > 0 && validators_differ(self.validator.as_deref(), fetched.validator.as_deref()));
+            publish = held == 0 || self.validator == fetched.validator;
             self.observe_validator(fetched.validator.clone());
             match fetched.status {
                 // the response itself when nothing was held: one copy of the run less
@@ -6793,7 +6794,9 @@ pub(crate) mod tests {
         let _serial = cache_test_guard();
         let (url, _) = serve(test_data(), Mode::Ranges);
         let r = RangeReader::open(&Remote::Url(url.clone())).unwrap();
-        assert!(r.sharing_key().is_some_and(|k| k.ends_with(&format!("\n{}\n", CACHE_GENERATION.load(Ordering::Relaxed)))));
+        let generation = CACHE_GENERATION.load(Ordering::Relaxed).to_string();
+        let key = r.sharing_key().unwrap();
+        assert_eq!(key.split('\n').nth(1), Some(generation.as_str()), "the key's generation: {key:?}");
         CACHE_GENERATION.fetch_add(1, Ordering::Relaxed);
         assert_eq!(r.sharing_key(), None, "the generation moved since the open");
         let again = RangeReader::open(&Remote::Url(url)).unwrap();
