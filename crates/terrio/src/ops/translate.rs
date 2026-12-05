@@ -50,7 +50,7 @@ impl OpenedRaster {
     fn translate(self, options: &TranslateOptions, overview: OverviewSelection) -> Result<RasterDataset> {
         match self {
             Self::Lazy(mut src) => translate_lazy(&mut src, options, overview),
-            Self::Whole(src) => translate(&src, options),
+            Self::Whole(src) => translate_whole(&src, options, overview),
         }
     }
 }
@@ -86,7 +86,7 @@ pub fn translate_path_to_file(
             if options.assign_ullr.is_none() {
                 crate::drivers::common::keep_unreferenced(&mut write_options, destination, src.geotransform_present.unwrap_or(true));
             }
-            crate::write_raster_dataset(&translate(&src, options)?, destination, &write_options)
+            crate::write_raster_dataset(&translate_whole(&src, options, overview)?, destination, &write_options)
         }
     }
 }
@@ -410,7 +410,14 @@ fn copies_as_is(o: &TranslateOptions, whole: bool, in_order: bool, overview: Ove
 /// This direct in-memory operation resamples numeric samples, including palette indices.
 /// Use [`translate_path`] for palette-color Average/RMS resampling through the window reader.
 pub fn translate(ds: &RasterDataset, o: &TranslateOptions) -> Result<RasterDataset> {
-    translate_pixels(ds, o, None)
+    translate_pixels(ds, o, None, OverviewSelection::Auto)
+}
+
+/// [`translate`] of a raster read whole when `overview` was selected for it: read at full
+/// resolution, but with the dataset items of an output read with `overview`, as `gdal_translate`
+/// copies them (`-ovr NONE` is not a copy as it is).
+fn translate_whole(ds: &RasterDataset, o: &TranslateOptions, overview: OverviewSelection) -> Result<RasterDataset> {
+    translate_pixels(ds, o, None, overview)
 }
 
 /// [`translate`] of a dataset it takes: an output that copies the whole of it, every band in
@@ -430,12 +437,17 @@ fn translate_owned(mut ds: RasterDataset, o: &TranslateOptions) -> Result<Raster
     }
     let empty = RasterData::new_filled(r.data_type, 0, 0.0);
     let pixels = std::mem::replace(&mut ds.raster.data, empty);
-    translate_pixels(&ds, o, Some(pixels))
+    translate_pixels(&ds, o, Some(pixels), OverviewSelection::Auto)
 }
 
 /// [`translate`], with the pixels of `ds` taken out as `pixels` when the output copies them all
 /// ([`translate_owned`]).
-fn translate_pixels(ds: &RasterDataset, o: &TranslateOptions, pixels: Option<RasterData>) -> Result<RasterDataset> {
+fn translate_pixels(
+    ds: &RasterDataset,
+    o: &TranslateOptions,
+    pixels: Option<RasterData>,
+    overview: OverviewSelection,
+) -> Result<RasterDataset> {
     let r = &ds.raster;
     let (w, h) = (r.cols as f64, r.rows as f64);
     let nearest = o.resampling.is_none_or(|m| m == Resampling::Nearest);
@@ -559,9 +571,9 @@ fn translate_pixels(ds: &RasterDataset, o: &TranslateOptions, pixels: Option<Ras
         && bands.as_chunks::<2>().0.iter().all(|p| p[0] % 2 == 1 && p[1] == p[0] + 1);
     let whole = win == (0., 0., w, h);
     let in_order = bands.iter().copied().eq(1..=r.bands);
-    // A raster in memory is read at its own resolution (`AUTO`). `plan_lazy` sets the items of
-    // outputs read from a `LazyRaster` itself, with the overview selected.
-    let copy = copies_as_is(o, whole, in_order, OverviewSelection::Auto);
+    // `plan_lazy` sets the items of outputs read from a `LazyRaster` itself, with the overview
+    // selected.
+    let copy = copies_as_is(o, whole, in_order, overview);
     res.raster.metadata = translated_items(&ds.raster.metadata, o, whole, in_order, copy);
     res.band_metadata = if res.complex {
         bands.as_chunks::<2>().0.iter().map(|p| ds.band_metadata.get((p[0] - 1) / 2).cloned().unwrap_or_default()).collect()
@@ -1733,6 +1745,11 @@ mod tests {
                 ITEMS.iter().filter(|(k, _)| !dropped.contains(k)).map(|(k, v)| (k.to_string(), v.to_string())).collect();
             assert_eq!(translate(&d, &o).unwrap().raster.metadata, expected, "{case}");
         }
+        // A raster read whole for `-ovr NONE` is not copied as it is: CACHE_PATH is dropped.
+        let none = translate_whole(&d, &TranslateOptions::default(), OverviewSelection::None).unwrap().raster.metadata;
+        let expected: Vec<(String, String)> =
+            ITEMS.iter().filter(|(k, _)| *k != "CACHE_PATH").map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(none, expected);
     }
 
     /// A translate read by window, whole or written by strips, copies the items the translate of
