@@ -648,8 +648,9 @@ fn convert(
     // The layer creation options, set when the input is a vector dataset.
     let layer_options = |o: &mut VectorWriteOptions| o.set_creation_options(dst, creation_options.iter().map(|(k, v)| (k, v)));
     // An output only a vector dataset can be written to refuses its options before the input is
-    // read. Other outputs check them once the input turns out to be a vector dataset, so a
-    // raster input reports its own errors.
+    // read, whatever the input (a raster cannot be written there either). Outputs a raster can be
+    // written to as well check them once the input turns out to be a vector dataset, so a raster
+    // input to those reports its own errors.
     if VectorDriver::is_vector_only_output(format, dst)
         && let Some(o) = &vector_write
     {
