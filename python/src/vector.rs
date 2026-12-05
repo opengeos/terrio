@@ -547,9 +547,7 @@ impl PyLayer {
         citygml_lod0_surface: Option<&str>,
         options: Option<std::collections::BTreeMap<String, String>>,
     ) -> PyResult<()> {
-        let creation_options = options;
-        let mut options = crate::ops::vector_write_options(driver)?;
-        crate::ops::set_layer_creation_options(&mut options, path, creation_options)?;
+        let mut options = crate::ops::layer_write_options(driver, path, options)?;
         options.preserve_declared_geometry_type = preserve_declared_geometry_type;
         options.preserve_fid = preserve_fid;
         options.cityjson_version = crate::ops::parse_cityjson_version(cityjson_version)?;
@@ -603,9 +601,7 @@ impl PyLayer {
         citygml_lod0_surface: Option<&str>,
         options: Option<std::collections::BTreeMap<String, String>>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let creation_options = options;
-        let mut options = crate::ops::vector_write_options(driver)?;
-        crate::ops::set_layer_creation_options(&mut options, filename, creation_options)?;
+        let mut options = crate::ops::layer_write_options(driver, filename, options)?;
         options.preserve_declared_geometry_type = preserve_declared_geometry_type;
         options.preserve_fid = preserve_fid;
         options.cityjson_version = crate::ops::parse_cityjson_version(cityjson_version)?;
@@ -706,9 +702,7 @@ impl PyVectorDataset {
         citygml_lod0_surface: Option<&str>,
         options: Option<std::collections::BTreeMap<String, String>>,
     ) -> PyResult<()> {
-        let creation_options = options;
-        let mut options = crate::ops::vector_write_options(driver)?;
-        crate::ops::set_layer_creation_options(&mut options, path, creation_options)?;
+        let mut options = crate::ops::layer_write_options(driver, path, options)?;
         options.preserve_declared_geometry_type = preserve_declared_geometry_type;
         options.preserve_fid = preserve_fid;
         options.cityjson_version = crate::ops::parse_cityjson_version(cityjson_version)?;

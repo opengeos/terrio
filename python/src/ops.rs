@@ -65,14 +65,17 @@ pub(crate) fn vector_write_options(driver: Option<&str>) -> PyResult<VectorWrite
     Ok(VectorWriteOptions { driver, ..Default::default() })
 }
 
-/// Sets vector layer creation options, as `--lco` sets them, for the output at `path`. Names are
-/// case-insensitive and must not repeat (see `VectorWriteOptions::set_creation_options`).
-pub(crate) fn set_layer_creation_options(
-    options: &mut VectorWriteOptions,
+/// Vector write options from a driver name and layer creation options, as `--lco` sets them,
+/// for the output at `path`. Names are case-insensitive and must not repeat (see
+/// `VectorWriteOptions::set_creation_options`).
+pub(crate) fn layer_write_options(
+    driver: Option<&str>,
     path: &str,
-    mapping: Option<std::collections::BTreeMap<String, String>>,
-) -> PyResult<()> {
-    options.set_creation_options(path, mapping.unwrap_or_default()).py()
+    creation_options: Option<std::collections::BTreeMap<String, String>>,
+) -> PyResult<VectorWriteOptions> {
+    let mut options = vector_write_options(driver)?;
+    options.set_creation_options(path, creation_options.unwrap_or_default()).py()?;
+    Ok(options)
 }
 
 pub(crate) fn parse_cityjson_version(value: Option<&str>) -> PyResult<Option<terrio::CityJsonVersion>> {
@@ -461,9 +464,7 @@ fn write_vector(
 ) -> PyResult<()> {
     let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
     let layers = layers_from_object(data, Some(layer_name.unwrap_or(&stem)), crs)?;
-    let creation_options = options;
-    let mut options = vector_write_options(driver)?;
-    set_layer_creation_options(&mut options, path, creation_options)?;
+    let mut options = layer_write_options(driver, path, options)?;
     options.preserve_declared_geometry_type = preserve_declared_geometry_type;
     options.preserve_fid = preserve_fid;
     options.cityjson_version = parse_cityjson_version(cityjson_version)?;
@@ -646,11 +647,13 @@ fn convert(
     };
     // The layer creation options, set when the input is a vector dataset.
     let layer_options = |o: &mut VectorWriteOptions| o.set_creation_options(dst, creation_options.iter().map(|(k, v)| (k, v)));
-    // An output only a vector dataset can be written to refuses its options before the input is
-    // read; one a raster can be written to too, when the input turns out to be a vector dataset.
+    // An output only a vector dataset can be written to (a vector format, not a raster one)
+    // refuses its options before the input is read. Other outputs check them once the input
+    // turns out to be a vector dataset, so a raster input reports its own errors.
     let raster_output = format.map_or_else(|| terrio::formats::RasterDriver::for_extension(dst), terrio::formats::RasterDriver::from_name);
     if raster_output.is_none()
         && let Some(o) = &vector_write
+        && o.driver.or_else(|| VectorDriver::for_extension(dst)).is_some()
     {
         layer_options(&mut o.clone()).py()?;
     }

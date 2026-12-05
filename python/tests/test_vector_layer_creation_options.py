@@ -155,3 +155,18 @@ def test_convert_refuses_options_before_reading_the_input(tmp_path):
     missing = tmp_path / "missing.geojson"
     with pytest.raises(terrio.InvalidArgumentError, match="NO_SUCH_OPTION"):
         terrio.convert(str(missing), str(tmp_path / "out.csv"), options={"NO_SUCH_OPTION": "1"})
+
+
+def test_convert_keeps_raster_options_off_the_layer_check(tmp_path):
+    """Raster creation options are not checked as layer options for an output of no format.
+
+    Args:
+        tmp_path: Temporary dataset directory.
+    """
+    import numpy as np
+
+    dem = tmp_path / "dem.tif"
+    terrio.Raster.from_array(np.zeros((4, 4), "uint8"), (0, 1, 0, 4, 0, -1)).write(str(dem))
+    with pytest.raises(terrio.TerrioError) as raised:
+        terrio.convert(str(dem), str(tmp_path / "out.nosuchformat"), options={"COMPRESS": "LZW"})
+    assert "layer creation option" not in str(raised.value)
