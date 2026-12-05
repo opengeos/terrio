@@ -529,10 +529,11 @@ pub(crate) fn file_changed(url: &str) -> Error {
 /// The message of [`file_changed`].
 const FILE_CHANGED: &str = "the file changed on its server since it was opened; open it again to read the new version";
 
-/// Whether `e` is the error of [`file_changed`].
+/// Whether `e` is the error of [`file_changed`], also once wrapped (in an `io::Error`, whose
+/// message is the wrapped error's).
 #[cfg(feature = "grib")]
 pub(crate) fn is_file_changed(e: &Error) -> bool {
-    matches!(e, Error::Http(m) if m.ends_with(FILE_CHANGED))
+    e.to_string().ends_with(FILE_CHANGED)
 }
 
 /// Makes requests for one remote file: signing, redirects, region discovery and retries.
@@ -2627,26 +2628,28 @@ impl FileCache {
     }
 
     /// Stores bytes with their cache key, effective response URL and validator, then drops parts
-    /// beyond `budget` bytes. A part larger than the budget is not kept. Bytes of another version
-    /// of the file than the parts held (another validator) replace them all, so that the parts of
-    /// a file never come from two versions.
+    /// beyond `budget` bytes. A part larger than the budget is not kept. Bytes stored with another
+    /// validator than the parts held (another one, one where they had none, or none where they had
+    /// one) replace them all, so that the parts of a file never come from responses with different
+    /// validators. This is stricter than [`validators_differ`]: a part dropped is only fetched
+    /// again.
     fn store(&mut self, source: Source<'_>, len: u64, slot: Slot, data: Arc<[u8]>, budget: u64) {
         let (key, response_url, crossed_origin, validator) = source;
         if data.len() as u64 > budget {
             return;
         }
-        if self.files.get(key).is_some_and(|file| {
-            !same_response_origin(&file.response_url, response_url) || validators_differ(file.validator.as_deref(), validator)
-        }) {
+        if self
+            .files
+            .get(key)
+            .is_some_and(|file| !same_response_origin(&file.response_url, response_url) || file.validator.as_deref() != validator)
+        {
             self.forget(key);
         }
         let file = self.files.entry(key.to_string()).or_default();
         file.len = len;
         file.response_url = response_url.to_string();
         file.crossed_origin |= crossed_origin;
-        if let Some(v) = validator {
-            file.validator = Some(v.to_string());
-        }
+        file.validator = validator.map(str::to_owned);
         let old = match slot {
             Slot::Whole => file.whole.replace(data.clone()),
             Slot::Prefix => file.prefix.replace(data.clone()),
@@ -3183,7 +3186,7 @@ impl Shared {
             .get(&self.key)
             .filter(|file| self.response_origin.as_deref().is_none_or(|expected| same_response_origin(expected, &file.response_url)))
             // Not a block of another version of the file than the one this reader opened.
-            .filter(|file| !validators_differ(self.validator.as_deref(), file.validator.as_deref()))
+            .filter(|file| file.validator == self.validator)
             .and_then(|f| f.blocks.get(&(self.block_size, b)).map(|data| (data.clone(), f.crossed_origin)));
         match data {
             Some((d, crossed_origin)) => {
@@ -6277,22 +6280,26 @@ pub(crate) mod tests {
     }
 
     /// Catches the process-wide cache holding parts of two versions of a file: a block stored
-    /// with another validator than the parts held replaces them all, and one stored with the same
-    /// validator, or with none, keeps them.
+    /// with another validator than the parts held (or with one where they had none) replaces them
+    /// all, and one stored with the same validator keeps them.
     #[test]
     fn a_part_of_another_version_replaces_the_cached_parts() {
         let mut cache = FileCache::new();
         let url = "https://a.example/f.grib2";
         cache.store(("f", url, false, Some("\"1\"")), 128, Slot::Block(64, 0), Arc::from(&b"old0"[..]), 1024);
         cache.store(("f", url, false, Some("\"1\"")), 128, Slot::Block(64, 1), Arc::from(&b"old1"[..]), 1024);
-        cache.store(("f", url, false, None), 128, Slot::Prefix, Arc::from(&b"o"[..]), 1024);
-        assert_eq!(cache.files["f"].blocks.len(), 2, "the same version, or an unknown one, keeps the parts");
+        cache.store(("f", url, false, Some("\"1\"")), 128, Slot::Prefix, Arc::from(&b"o"[..]), 1024);
+        assert_eq!(cache.files["f"].blocks.len(), 2, "the same version keeps the parts");
         cache.store(("f", url, false, Some("\"2\"")), 128, Slot::Block(64, 1), Arc::from(&b"new1"[..]), 1024);
         let file = &cache.files["f"];
         assert!(file.prefix.is_none() && !file.blocks.contains_key(&(64, 0)), "the older version's parts are dropped");
         assert_eq!(file.blocks[&(64, 1)].as_ref(), b"new1");
         assert_eq!(file.validator.as_deref(), Some("\"2\""));
         assert_eq!(cache.bytes, 4);
+        // Parts stored without a validator, then a response with one: replaced too.
+        cache.store(("g", url, false, None), 128, Slot::Block(64, 0), Arc::from(&b"none"[..]), 1024);
+        cache.store(("g", url, false, Some("\"3\"")), 128, Slot::Block(64, 1), Arc::from(&b"tag3"[..]), 1024);
+        assert!(!cache.files["g"].blocks.contains_key(&(64, 0)), "a part without a validator is dropped");
     }
 
     /// A read kept on its origin keeps its later requests there too: a file whose first block
