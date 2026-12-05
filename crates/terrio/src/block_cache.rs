@@ -554,14 +554,17 @@ pub(crate) fn claim(handle: u64, ifd: usize, chunk: u32, covers: impl FnOnce(&Ca
 
 /// Waits until no other thread decodes the chunks `chunk` of the images `ifds` of the handle
 /// `handle` ([`claim`]): until [`WAIT_DECODED`] after `started` at most, until a fork begins, and
-/// not at all on a thread that must not block ([`crate::par::may_wait_for_others`]). A read that
-/// waits more than once passes the time it began, so that it waits [`WAIT_DECODED`] in all. A
-/// reader must not hold a claim of its own as it waits.
+/// not at all on a thread that must not block ([`crate::par::may_wait_for_others`]). `started` is
+/// set when the first wait begins: a read that waits more than once passes the same one, so that
+/// it waits [`WAIT_DECODED`] in all. The clock is read only once a wait begins, as reading it
+/// panics where threads cannot wait (WebAssembly without threads). A reader must not hold a claim
+/// of its own as it waits.
 #[cfg(feature = "grib")]
-pub(crate) fn wait_decoded(handle: u64, ifds: &[usize], chunk: u32, started: std::time::Instant) {
+pub(crate) fn wait_decoded(handle: u64, ifds: &[usize], chunk: u32, started: &mut Option<std::time::Instant>) {
     if ifds.is_empty() || !crate::par::may_wait_for_others() {
         return;
     }
+    let started = *started.get_or_insert_with(std::time::Instant::now);
     let me = std::thread::current().id();
     let mut cache = cache();
     while ifds.iter().any(|&ifd| cache.live_claims().get(&(handle, ifd, chunk)).is_some_and(|t| *t != me)) {
@@ -771,7 +774,7 @@ pub(crate) mod tests {
             let decoding = claim(handle, 1, 0, |_| true).expect("nobody decodes it");
             assert!(claim(handle, 1, 0, |_| true).is_none(), "claimed already");
             let started = Instant::now();
-            crate::par::install(|| wait_decoded(handle, &[1], 0, Instant::now()));
+            crate::par::install(|| wait_decoded(handle, &[1], 0, &mut None));
             assert!(started.elapsed() < Duration::from_secs(5), "a worker of the pool waited");
             drop(decoding);
             // Each try waits until the claim drops, and not for long after it.
@@ -779,7 +782,7 @@ pub(crate) mod tests {
                 let decoding = claim(handle, 1, 0, |_| true).expect("nobody decodes it");
                 let started = Instant::now();
                 std::thread::scope(|s| {
-                    let waiter = s.spawn(|| wait_decoded(handle, &[1], 0, Instant::now()));
+                    let waiter = s.spawn(|| wait_decoded(handle, &[1], 0, &mut None));
                     std::thread::sleep(Duration::from_millis(200));
                     drop(decoding);
                     waiter.join().unwrap();
@@ -791,7 +794,7 @@ pub(crate) mod tests {
             let decoding = claim(handle, 1, 0, |_| true).expect("nobody decodes it");
             let begun = Instant::now().checked_sub(WAIT_DECODED).expect("a clock past the bound");
             let started = Instant::now();
-            wait_decoded(handle, &[1], 0, begun);
+            wait_decoded(handle, &[1], 0, &mut Some(begun));
             assert!(started.elapsed() < Duration::from_secs(1), "waited again: {:?}", started.elapsed());
             drop(decoding);
             insert(handle, 1, 0, DecodingResult::F64(vec![1.0]), (1, 1));
