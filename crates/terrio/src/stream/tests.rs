@@ -1108,6 +1108,26 @@ fn remote_geopackages_stream_by_range() {
     assert!(requests <= 150, "a full read of overflowing rows took {requests} requests for {size} bytes");
 }
 
+/// Zeroes every `YYYY-MM-DDTHH:MM:SS.000Z` in `bytes`, such as a GeoPackage's `last_change`, and
+/// counts them. The text keeps its length, so the files' layouts still compare byte for byte. The
+/// shape is what `geopackage::now` writes: whole seconds, `.000Z`.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+fn blank_timestamps(bytes: &mut [u8]) -> usize {
+    const SHAPE: &[u8; 24] = b"dddd-dd-ddTdd:dd:dd.000Z";
+    let fits = |w: &[u8]| w.iter().zip(SHAPE).all(|(b, s)| if *s == b'd' { b.is_ascii_digit() } else { b == s });
+    let (mut i, mut found) = (0, 0);
+    while i + SHAPE.len() <= bytes.len() {
+        if fits(&bytes[i..i + SHAPE.len()]) {
+            bytes[i..i + SHAPE.len()].fill(0);
+            i += SHAPE.len();
+            found += 1;
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
 /// A remote FlatGeobuf converts as a stream from one local copy of its header and features, to
 /// outputs that profile the layer first (a second pass over the copy) and to those that do not:
 /// its first bytes, then its features in one request, never its spatial index; the output is the
@@ -1134,7 +1154,16 @@ fn remote_flatgeobuf_converts_as_a_stream_without_its_index() {
         assert!(can_convert_stream(&url, got.to_str().unwrap(), &Default::default()), "{ext}");
         convert(&local, want.to_str().unwrap(), &Default::default()).unwrap();
         convert(&url, got.to_str().unwrap(), &Default::default()).unwrap();
-        assert_eq!(std::fs::read(want).unwrap(), std::fs::read(got).unwrap(), "{ext}");
+        // A GeoPackage records when it was written (`last_change`, to the second): two
+        // conversions on either side of a second differ there and nowhere else.
+        let read = |path: &std::path::Path| {
+            let mut data = std::fs::read(path).unwrap();
+            if ext == "gpkg" {
+                assert!(blank_timestamps(&mut data) > 0, "no last_change in {}", path.display());
+            }
+            data
+        };
+        assert_eq!(read(&want), read(&got), "{ext}");
         let ranges = std::mem::take(&mut *seen.lock().unwrap());
         assert_eq!(ranges, [Some("bytes=0-16383".to_string()), Some(format!("bytes={data_start}-{}", bytes.len() - 1))], "{ext}");
     }
