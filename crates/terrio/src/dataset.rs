@@ -2436,13 +2436,14 @@ impl VectorWriteOptions {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] for a name the output's format does not take, or a value its
-    /// option refuses.
+    /// [`Error::InvalidArgument`] for a name no writer of the output takes, a name given twice
+    /// (names are case-insensitive), or a value its option refuses.
     ///
     /// ```
     /// let mut options = terrio::VectorWriteOptions::default();
     /// options.set_creation_options("points.csv", [("GEOMETRY", "AS_XY"), ("SEPARATOR", "SEMICOLON")])?;
     /// assert!(options.set_creation_options("points.csv", [("NO_SUCH_OPTION", "1")]).is_err());
+    /// assert!(options.set_creation_options("points.csv", [("GEOMETRY", "AS_XY"), ("geometry", "AS_WKT")]).is_err());
     /// # Ok::<(), terrio::Error>(())
     /// ```
     pub fn set_creation_options<K: AsRef<str>, V: AsRef<str>>(
@@ -2450,8 +2451,12 @@ impl VectorWriteOptions {
         path: &str,
         options: impl IntoIterator<Item = (K, V)>,
     ) -> Result<()> {
+        let mut names = std::collections::HashSet::new();
         for (key, value) in options {
             let key = key.as_ref();
+            if !names.insert(key.to_ascii_uppercase()) {
+                return Err(Error::InvalidArgument(format!("duplicate layer creation option '{key}' (names are case-insensitive)")));
+            }
             if !self.set_creation_option(path, key, value.as_ref())? {
                 return Err(Error::InvalidArgument(format!("unknown layer creation option '{key}'")));
             }
@@ -2890,6 +2895,8 @@ mod tests {
         let mut tiles = VectorWriteOptions { driver: Some(VectorDriver::PMTiles), ..Default::default() };
         tiles.set_creation_options("out.bin", [("MAXZOOM", "7")]).unwrap();
         assert_eq!(tiles.tiles.max_zoom, Some(7));
+        let repeated = csv.set_creation_options("points.csv", [("SEPARATOR", "TAB"), ("separator", "PIPE")]).unwrap_err();
+        assert!(repeated.to_string().contains("duplicate layer creation option 'separator'"), "{repeated}");
         let unknown = tiles.set_creation_options("out.bin", [("SEPARATOR", "TAB")]).unwrap_err();
         assert!(unknown.to_string().contains("unknown layer creation option 'SEPARATOR'"), "{unknown}");
     }

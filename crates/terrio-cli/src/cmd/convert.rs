@@ -72,7 +72,8 @@ pub struct Args {
     /// ID_FIELD, ID_TYPE; GeoJSONSeq:
     /// ID_FIELD, ID_TYPE; vector tiles:
     /// MINZOOM, MAXZOOM, EXTENT, BUFFER, SIMPLIFICATION,
-    /// SIMPLIFICATION_MAX_ZOOM, MAX_SIZE, MAX_FEATURES, CONF, NAME, DESCRIPTION, TYPE).
+    /// SIMPLIFICATION_MAX_ZOOM, MAX_SIZE, MAX_FEATURES, CONF, NAME, DESCRIPTION, TYPE). A name
+    /// may be given once (names are case-insensitive).
     #[arg(long = "lco", value_name = "KEY=VALUE")]
     creation_options: Vec<String>,
     /// A dataset creation option of a GDAL vector driver (`ogr2ogr -dsco`): `KEY=VALUE`. Builds
@@ -191,10 +192,9 @@ fn stream_options(a: &Args) -> terrio::Result<Option<terrio::stream::ConvertOpti
     } else if a.minzoom.is_some() || a.maxzoom.is_some() {
         return Ok(None);
     }
-    for (k, v) in key_values(&a.creation_options)? {
-        if !write.set_creation_option(&a.output, k, v)? {
-            return Ok(None);
-        }
+    // Options the output refuses are reported by the whole conversion.
+    if write.set_creation_options(&a.output, key_values(&a.creation_options)?).is_err() {
+        return Ok(None);
     }
     let options = terrio::stream::ConvertOptions { open, translate, write, ..Default::default() };
     Ok(terrio::stream::can_convert_stream(&a.input, &a.output, &options).then_some(options))

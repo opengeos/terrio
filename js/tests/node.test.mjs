@@ -493,6 +493,7 @@ test("vector toBytes takes layer creation options as --lco does", () => {
     const geojson = JSON.parse(new TextDecoder().decode(source.toBytes("points.geojson", {creationOptions: {ID_FIELD: "name"}})));
     assert.deepEqual(geojson.features.map(f => f.id), ["a", "b"]);
     assert.throws(() => source.toBytes("points.csv", {creationOptions: {NO_SUCH_OPTION: "1"}}), /unknown layer creation option 'NO_SUCH_OPTION'/);
+    assert.throws(() => source.toBytes("points.csv", {creationOptions: {GEOMETRY: "AS_XY", geometry: "AS_WKT"}}), /duplicate layer creation option/);
     assert.throws(() => source.toBytes("points.csv", {compress: "DEFLATE"}), /apply to rasters/);
   } finally { source.free(); }
 });

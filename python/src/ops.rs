@@ -645,16 +645,8 @@ fn convert(
             Some(options)
         }
     };
-    // The layer creation options, set when the input is a vector dataset. As on the layer
-    // writers, a name may not repeat (case-insensitively).
-    let mut names = std::collections::HashSet::new();
-    let repeated = creation_options.iter().find(|(k, _)| !names.insert(k.to_ascii_uppercase())).map(|(k, _)| k.clone());
-    let layer_options = |o: &mut VectorWriteOptions| -> terrio::Result<()> {
-        if let Some(k) = &repeated {
-            return Err(terrio::Error::InvalidArgument(format!("duplicate creation option '{k}' (names are case-insensitive)")));
-        }
-        o.set_creation_options(dst, creation_options.iter().map(|(k, v)| (k, v)))
-    };
+    // The layer creation options, set when the input is a vector dataset.
+    let layer_options = |o: &mut VectorWriteOptions| o.set_creation_options(dst, creation_options.iter().map(|(k, v)| (k, v)));
     // An output only a vector dataset can be written to refuses its options before the input is
     // read; one a raster can be written to too, when the input turns out to be a vector dataset.
     let raster_output = format.map_or_else(|| terrio::formats::RasterDriver::for_extension(dst), terrio::formats::RasterDriver::from_name);
