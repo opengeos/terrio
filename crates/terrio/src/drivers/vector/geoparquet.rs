@@ -576,9 +576,10 @@ impl ParquetStream {
     }
 
     /// Reads no geometry from now on: the features have none, and the geometry column (and the
-    /// covering column) is neither fetched nor decoded, only the fields' columns. A layer
-    /// without fields keeps the columns it reads, to count its rows. `false`, changing nothing,
-    /// when batches decoded with other columns are held.
+    /// covering column) is neither fetched nor decoded, only the fields' columns. With no field
+    /// to read, the smallest other column is read to count the rows (the geometry only in a file
+    /// that has no other). `false`, changing nothing, when batches decoded with other columns are
+    /// held.
     pub(crate) fn skip_geometry(&mut self) -> Result<bool> {
         if self.geom_index.is_none() {
             return Ok(true);
@@ -586,6 +587,20 @@ impl ParquetStream {
         let mut roots: Vec<usize> = self.columns.iter().map(|c| c.path[0]).collect();
         roots.sort_unstable();
         roots.dedup();
+        if roots.is_empty() {
+            // The rows still have to be counted: by the column whose chunks are the smallest.
+            let descr = self.meta.file_metadata().schema_descr();
+            let size = |root: usize| -> i64 {
+                self.meta
+                    .row_groups()
+                    .iter()
+                    .flat_map(|g| g.columns().iter().enumerate())
+                    .filter(|(leaf, _)| descr.get_column_root_idx(*leaf) == root)
+                    .map(|(_, c)| c.compressed_size())
+                    .sum()
+            };
+            roots.extend((0..self.file_schema.fields().len()).filter(|&r| Some(r) != self.geom_index).min_by_key(|&r| size(r)));
+        }
         if !roots.is_empty() {
             let mask = ProjectionMask::roots(self.meta.file_metadata().schema_descr(), roots.iter().copied());
             if !self.windows.set_mask(&self.meta, &mask) {
@@ -2195,6 +2210,29 @@ mod tests {
             let (total, in_geometry) = fetched(before);
             assert!(in_geometry <= 2 * block * geometry.len() as u64, "{in_geometry} geometry bytes fetched of {total}");
             assert!(total * 4 < geometry_bytes, "fetched {total} bytes, the geometry has {geometry_bytes}");
+
+            // A count, which names no field, and `*`, with and without a WHERE clause, read no
+            // geometry with -nlt NONE either.
+            for (k, sql) in [
+                "SELECT COUNT(*) AS n FROM parcels",
+                "SELECT COUNT(*) AS n FROM parcels WHERE foglio = '0007'",
+                "SELECT * FROM parcels",
+                "SELECT * FROM parcels WHERE foglio = '0007'",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let before = seen.lock().unwrap().len();
+                let result =
+                    crate::ops::sql::query_path_with(&format!("{base}/q{k}/parcels.parquet"), sql, &Default::default(), none).unwrap();
+                assert!(result.features.iter().all(|f| f.geometry.is_none()), "{sql}");
+                match sql.starts_with("SELECT COUNT") {
+                    true => assert!(matches!(result.features[0].attributes[0], FieldValue::Integer(2000 | 100)), "{sql}"),
+                    false => assert_eq!(result.schema.len(), 4, "{sql}"),
+                }
+                let (total, in_geometry) = fetched(before);
+                assert!(in_geometry <= 2 * block * geometry.len() as u64, "{sql}: {in_geometry} geometry bytes fetched of {total}");
+            }
 
             // A query that uses the geometry reads it, even when the result drops it.
             let sql = format!("SELECT foglio FROM parcels WHERE {where_clause} AND ST_Area(geometry) > 0");

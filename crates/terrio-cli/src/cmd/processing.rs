@@ -637,7 +637,8 @@ pub struct SqlArgs {
     #[arg(short = 'q', long = "query", alias = "sql")]
     query: String,
     /// Convert the result's geometries, as ogr2ogr -sql ... -nlt does: NONE drops them (and a
-    /// GeoParquet input's geometry column is then not read unless the query uses it),
+    /// single-layer query of GeoParquet then leaves its geometry column unread unless it uses it,
+    /// except joins and WHERE clauses the reader cannot evaluate, which read the layer whole),
     /// PROMOTE_TO_MULTI, POINT, MULTIPOLYGON... As in GDAL's OGR SQL, a query keeps the geometry
     /// without naming it.
     #[arg(long, value_name = "TYPE")]

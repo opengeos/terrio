@@ -480,8 +480,9 @@ fn write_vector(
 ///         LEFT JOIN and spatial functions.
 ///     nln: The output layer name.
 ///     nlt: Convert geometries: `"PROMOTE_TO_MULTI"`, `"POINT"`, `"MULTIPOLYGON"`...;
-///         `"NONE"` drops them, and a GeoParquet input's geometry column is then not read
-///         unless `spat`, `explodecollections`, `simplify` or `segmentize` needs it.
+///         `"NONE"` drops them, and a streamed conversion of GeoParquet (no `sql`) then
+///         leaves its geometry column unread unless `spat`, `explodecollections`, `simplify`
+///         or `segmentize` needs it.
 ///     explodecollections: Write each part of multi-part geometries as its own feature.
 ///     simplify: Simplify geometries with this tolerance, preserving topology, before
 ///         reprojection (`ogr2ogr -simplify`).
@@ -755,8 +756,9 @@ pub(crate) fn input_layers(py: Python<'_>, src: &Bound<'_, PyAny>, layers: Optio
 ///         LEFT JOIN or the documented spatial functions.
 ///     layers: Restrict the available input layers.
 ///     nlt: Convert the result's geometries, as `ogr2ogr -sql ... -nlt` does: `"NONE"` drops
-///         them (a GeoParquet path's geometry column is then not read unless the query uses
-///         it), `"PROMOTE_TO_MULTI"`, `"POINT"`, `"MULTIPOLYGON"`...
+///         them (a single-layer query of a GeoParquet path then leaves its geometry column
+///         unread unless it uses it; joins and WHERE clauses with spatial functions read the
+///         layer whole), `"PROMOTE_TO_MULTI"`, `"POINT"`, `"MULTIPOLYGON"`...
 ///
 /// Returns:
 ///     Layer: The query result. As in GDAL's OGR SQL, it keeps the geometry without the query

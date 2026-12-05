@@ -200,7 +200,11 @@ def compare_convert(data: Path, work: Path, terrio: Path) -> list[str]:
     tn = data / "TN_Counties.geojson"
     countries_parquet = work / "countries.parquet"
     countries_parquet.unlink(missing_ok=True)
-    gdal.VectorTranslate(str(countries_parquet), str(countries), format="Parquet")
+    try:
+        gdal.VectorTranslate(str(countries_parquet), str(countries), format="Parquet")
+    except RuntimeError as e:
+        # Without GDAL's Parquet driver, the GeoParquet case reports the missing file as an ERROR.
+        print(f"cannot write {countries_parquet}: {e}", file=sys.stderr)
     # Synthetic GPKG with a binary column for OGRSQL IN / NOT IN NULL and incomparable-type parity.
     blob_src = work / "where_in_blob.gpkg"
     blob_src.unlink(missing_ok=True)

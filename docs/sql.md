@@ -131,8 +131,9 @@ metadata. Scalar-only projections retain the primary geometry, as GDAL's OGR SQL
 (checked with GDAL 3.13.3: `ogr2ogr -sql "SELECT a FROM t"` writes the geometry); select
 geometry explicitly when comparing with SQLite projections. To drop it, convert the result with
 `nlt="NONE"` (`terrio sql --nlt NONE`, as `ogr2ogr -sql ... -nlt NONE`): the result then has no
-geometry and no CRS, and a GeoParquet input's geometry column is not read unless the query
-refers to `geometry`. Geometry result types
+geometry and no CRS. A single-layer query of a GeoParquet file then leaves its geometry column
+unread unless it refers to `geometry`; joins, and WHERE clauses the reader cannot evaluate
+(spatial functions), read the layer whole and drop the geometry after. Geometry result types
 are known independently of the first row, whereas GDAL SQLite can infer a scalar
 column when its first geometry value is null. Terrio also retains static numeric
 types for empty grouped results and all-null scalar spatial expressions, where

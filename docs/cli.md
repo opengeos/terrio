@@ -3199,8 +3199,10 @@ single-layer fallback for `FROM` and allows duplicate output field names.
 As GDAL's OGR SQL dialect does, a query keeps the layer's geometry without naming it
 (`ogr2ogr -sql "SELECT a FROM t"` writes the geometry too). `--nlt` converts the result's
 geometries as `ogr2ogr -sql ... -nlt` does, and `--nlt NONE` drops them. A GeoParquet file, on
-disk or remote, is read with the columns the query names only, plus the geometry column when the
-result holds the geometry or the query uses it:
+disk or remote, is read with the columns the query names only (all with `*`), plus the geometry
+column when the result holds the geometry or the query uses it. Joins, and WHERE clauses the
+reader cannot evaluate (spatial functions), read the layer whole, as other formats are read, and
+`--nlt NONE` then drops the geometry after reading it:
 
 ```sh
 P=https://example.com/parcels.parquet
@@ -3211,8 +3213,10 @@ terrio sql "$P" out.csv --nlt NONE \
 terrio convert "$P" out.csv --where "foglio = '0001'" --select foglio,particella,tipo --nlt NONE
 ```
 
-`convert --nlt NONE` leaves the geometry unread unless `--spat`, `--explodecollections`,
-`--simplify` or `--segmentize` needs it first.
+In a streamed conversion (see [convert](#convert)), `convert --nlt NONE` leaves the geometry
+unread unless `--spat`, `--explodecollections`, `--simplify` or `--segmentize` needs it first.
+Conversions read whole (`--sql`, or outputs written whole such as XLSX) read the geometry, then
+drop it.
 
 ## Geometry operations
 

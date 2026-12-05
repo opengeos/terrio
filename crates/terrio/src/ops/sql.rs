@@ -167,8 +167,10 @@ fn filtered_layer(path: &str, statement: &str, options: &crate::VectorOpenOption
     {
         return Ok(None);
     }
-    // Without a WHERE clause, only a GeoParquet file whose columns the query names is read here.
-    if filter.is_none() && (gpkg || reads.is_none()) {
+    // Without a WHERE clause, only a GeoParquet file the query reads part of is read here: some of
+    // its fields, or not its geometry.
+    let partial = reads.as_ref().is_some_and(|r| !r.all_fields || !(r.geometry && keep_geometry));
+    if filter.is_none() && (gpkg || !partial) {
         return Ok(None);
     }
     // A GeoPackage with a hot journal is read whole, as before: the stream reads the file's pages
@@ -193,31 +195,37 @@ fn filtered_layer(path: &str, statement: &str, options: &crate::VectorOpenOption
         reader.filter_attributes(filter)?;
     }
     if let Some(reads) = reads {
-        narrow_to_reads(&mut reader, &reads.names, reads.geometry && keep_geometry)?;
+        narrow_to_reads(&mut reader, &reads, reads.geometry && keep_geometry)?;
     }
     reader.read_all().map(Some)
 }
 
-/// Narrows `reader` to the fields `names` refers to, and leaves its geometry unread unless
-/// `geometry` or a name refers to it, when its source can (a GeoParquet file); a name that is
-/// not a field, `geometry` or `FID` leaves the reader as it is, for the query to report.
+/// Narrows `reader` to the fields a query reads (all with `*`), and leaves its geometry unread
+/// unless `geometry` is set or the query refers to it, when its source can (a GeoParquet file).
+/// Names resolve as the query binds them: `geometry` and `FID` are the geometry and the feature
+/// id unless a field has that exact name. A name that is none of these leaves the reader as it
+/// is, for the query to report.
 #[cfg(any(feature = "parquet", feature = "sqlite"))]
-fn narrow_to_reads(reader: &mut crate::stream::FeatureReader, names: &[String], mut geometry: bool) -> Result<()> {
+fn narrow_to_reads(reader: &mut crate::stream::FeatureReader, reads: &Reads, mut geometry: bool) -> Result<()> {
     let schema = &reader.layer().schema;
     let mut fields = Vec::new();
-    for name in names {
-        if crate::stream::field_indices(schema, std::slice::from_ref(name)).is_ok() {
-            fields.push(name.clone());
-        } else if name.eq_ignore_ascii_case("geometry") {
+    for name in &reads.names {
+        let pseudo = |special: &str| name.eq_ignore_ascii_case(special) && field_index(schema, name).is_none();
+        if pseudo("geometry") {
             geometry = true;
-        } else if !name.eq_ignore_ascii_case("FID") {
-            return Ok(());
+        } else if !pseudo("FID") {
+            if crate::stream::field_indices(schema, std::slice::from_ref(name)).is_err() {
+                return Ok(());
+            }
+            fields.push(name.clone());
         }
     }
-    let keep = crate::stream::field_indices(schema, &fields)?;
     // Sources that cannot skip columns (a GeoPackage) return `false` and are read whole: the
     // query selects its fields and geometry from the full rows.
-    reader.narrow(&keep)?;
+    if !reads.all_fields {
+        let keep = crate::stream::field_indices(schema, &fields)?;
+        reader.narrow(&keep)?;
+    }
     if !geometry {
         reader.skip_geometry()?;
     }
@@ -572,17 +580,17 @@ impl Select {
         })
     }
 
-    /// What a query of one layer reads from it (see [`Reads`]); `None` when it reads every field
-    /// (`*`) or joins other layers.
+    /// What a query of one layer reads from it (see [`Reads`]); `None` when it joins other layers.
     fn reads(&self) -> Option<Reads> {
         if !self.joins.is_empty() {
             return None;
         }
         let field = |name: &str| Expr::Field(select::primary_name(name, self).to_owned());
         let mut expressions = Vec::new();
+        let mut all_fields = false;
         for item in &self.items {
             match item {
-                select::Item::Star(_) => return None,
+                select::Item::Star(_) => all_fields = true,
                 select::Item::Column(e, _) => expressions.push(select::normalize(e.clone(), self)),
                 select::Item::Aggregate(_, name, _, _) => expressions.extend(name.as_deref().map(field)),
             }
@@ -596,7 +604,7 @@ impl Select {
         }
         let summary = self.items.iter().any(|i| matches!(i, select::Item::Aggregate(..)));
         let geometry = !summary && !self.distinct && self.group_by.is_empty();
-        Some(Reads { names: names.into_iter().map(str::to_owned).collect(), geometry })
+        Some(Reads { names: names.into_iter().map(str::to_owned).collect(), all_fields, geometry })
     }
 }
 
@@ -604,6 +612,8 @@ impl Select {
 struct Reads {
     /// The names the query refers to: fields, and `geometry` or `FID`, as written.
     names: Vec<String>,
+    /// Whether it reads every field (`*`).
+    all_fields: bool,
     /// Whether the result holds the layer's geometry, which OGR SQL selects without the query
     /// naming it, except in DISTINCT, GROUP BY and summary queries.
     geometry: bool,

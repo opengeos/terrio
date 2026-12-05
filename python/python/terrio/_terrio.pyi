@@ -2011,8 +2011,9 @@ def sql(src: Any, query: str, *, layers: list[str] | None = None, nlt: str | Non
 
     As in GDAL's OGR SQL, the result keeps the geometry without the query naming it;
     DISTINCT, GROUP BY and summaries discard it. ``nlt`` converts the result's geometries
-    as ``ogr2ogr -sql ... -nlt`` does: ``"NONE"`` drops them, and a GeoParquet path's
-    geometry column is then not read unless the query uses it.
+    as ``ogr2ogr -sql ... -nlt`` does: ``"NONE"`` drops them, and a single-layer query of a
+    GeoParquet path then leaves its geometry column unread unless it uses it (joins and WHERE
+    clauses with spatial functions read the layer whole).
     """
     ...
 

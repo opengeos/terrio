@@ -384,8 +384,10 @@ GeoPackage edits.
 [SQL subset](sql.md), including computed columns, DISTINCT, grouped summaries,
 attribute joins and the documented spatial functions. As in GDAL's OGR SQL, the result keeps
 the geometry without the query naming it; `nlt="NONE"` drops it (as `ogr2ogr -sql ... -nlt
-NONE`), and a GeoParquet path's geometry column is then not read unless the query uses it.
-`terrio.convert(..., nlt="NONE")` drops the geometry of a conversion the same way.
+NONE`), and a single-layer query of a GeoParquet path then leaves its geometry column unread
+unless it uses it (joins and WHERE clauses with spatial functions read the layer whole first).
+`terrio.convert(..., nlt="NONE")` drops the geometry of a conversion the same way, leaving it
+unread in streamed conversions without `sql`.
 
 ```python
 result = terrio.sql("countries.gpkg", "SELECT ADMIN, POP_EST/1000000.0 AS millions FROM countries")
