@@ -290,6 +290,8 @@ TRANSLATE_ITEMS = {
     "NITF_BLOCKA_X": "b",
     "CACHE_PATH": "/c",
     "NODATA_VALUES": "0 0",
+    # A dataset-level statistic, which gdal_translate copies whatever the options, unlike a band's.
+    "STATISTICS_MINIMUM": "1",
 }
 
 # gdal_translate's options and terrio translate's equivalents: each changes which items GDAL copies.

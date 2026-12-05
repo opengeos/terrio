@@ -1684,8 +1684,10 @@ mod tests {
         assert!(matches!(plan_lazy(&mut src, &o, OverviewSelection::Auto).unwrap(), Planned::Read(r) if r.copy && !r.together));
     }
 
-    /// Dataset items exercising each of `gdal_translate`'s rules.
-    const ITEMS: [(&str, &str); 7] = [
+    /// Dataset items exercising each of `gdal_translate`'s rules, and a dataset-level statistic,
+    /// which it copies whatever the options (unlike a band's).
+    const ITEMS: [(&str, &str); 8] = [
+        ("STATISTICS_MINIMUM", "1"),
         ("DS_KEY", "ds_value"),
         ("TIFFTAG_MINSAMPLEVALUE", "1"),
         ("TIFFTAG_MAXSAMPLEVALUE", "2"),
@@ -1795,6 +1797,32 @@ mod tests {
         // GDAL parses `AUTO-0` as `AUTO`: the copy keeps CACHE_PATH.
         let zero = translate_lazy(&mut src, &TranslateOptions::default(), OverviewSelection::AutoOffset(0)).unwrap().raster.metadata;
         assert_eq!(zero, auto);
+    }
+
+    /// With an explicit level (`-ovr 0`), the whole level copies the source's items but
+    /// CACHE_PATH, and a window of it drops NITF_BLOCKA_* too. GDAL 3.13.3 takes them from the
+    /// overview's own dataset where the format has one: a documented difference.
+    #[test]
+    fn explicit_levels_copy_the_source_items() {
+        use crate::ops::overview::{OverviewOptions, add_overviews};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("levels.tif");
+        let path = path.to_str().unwrap();
+        let mut d = ds(64, 48);
+        d.raster.metadata = ITEMS.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        crate::write_raster_dataset(&d, path, &Default::default()).unwrap();
+        add_overviews(path, &OverviewOptions { levels: vec![2], ..Default::default() }).unwrap();
+        let mut src = crate::open_raster_lazy(path).unwrap();
+        let items = src.header().raster.metadata.clone();
+        assert!(items.iter().any(|(k, _)| k == "DS_KEY"), "{items:?}");
+        let without = |dropped: &[&str]| items.iter().filter(|(k, _)| !dropped.contains(&k.as_str())).cloned().collect::<Vec<_>>();
+        let level = OverviewSelection::Level(0);
+        let whole = translate_lazy(&mut src, &TranslateOptions::default(), level).unwrap();
+        assert_eq!((whole.raster.cols, whole.raster.rows), (32, 24));
+        assert_eq!(whole.raster.metadata, without(&["CACHE_PATH"]));
+        let window = TranslateOptions { src_win: Some((8.0, 8.0, 32.0, 24.0)), ..Default::default() };
+        let part = translate_lazy(&mut src, &window, level).unwrap();
+        assert_eq!(part.raster.metadata, without(&["CACHE_PATH", "NITF_BLOCKA_X"]));
     }
 
     #[test]
