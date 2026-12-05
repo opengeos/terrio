@@ -358,7 +358,9 @@ impl Translator {
         if let Some(s) = &o.src_srs {
             s.apply_to_layer(&mut out);
         }
-        if let Some(dst) = &o.dst_srs {
+        // Without geometries there is nothing to reproject, and a layer without a CRS succeeds
+        // (as `ogr2ogr -t_srs ... -nlt NONE` does, checked with GDAL 3.13.3).
+        if let Some(dst) = o.dst_srs.as_ref().filter(|_| o.geometry_type != Some(GeometryConversion::NoGeometry)) {
             out = crate::vector::reproject_layer_with_options(out, dst, &o.transform_options)?;
         }
         if let Some(a) = &o.assign_srs {
@@ -905,6 +907,14 @@ mod tests {
         let mut t = Translator::new(&l, &o).unwrap();
         assert!(t.schema().geom_type.is_none() && t.schema().crs.is_none());
         assert!(t.apply(l.clone()).unwrap().features.iter().all(|f| f.geometry.is_none()));
+
+        // A reprojection target has nothing to reproject, also from a layer without a CRS.
+        let unknown = layer();
+        let to = VectorTranslateOptions { dst_srs: Some(crate::crs::SpatialRef::parse("EPSG:3857").unwrap()), ..o.clone() };
+        assert!(crate::vector::reproject_layer_with_options(unknown.clone(), to.dst_srs.as_ref().unwrap(), &to.transform_options).is_err());
+        let out = translate(std::slice::from_ref(&unknown), &to).unwrap();
+        assert!(out[0].crs.is_none() && out[0].features.iter().all(|f| f.geometry.is_none()));
+        assert!(Translator::new(&unknown, &to).unwrap().apply(unknown.clone()).is_ok());
 
         // Exploding collections counts the parts of each geometry before dropping it.
         let o = VectorTranslateOptions { explode_collections: true, ..o };

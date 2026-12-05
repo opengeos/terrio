@@ -2233,9 +2233,10 @@ mod tests {
                 let result =
                     crate::ops::sql::query_path_with(&format!("{base}/q{k}/parcels.parquet"), sql, &Default::default(), none).unwrap();
                 assert!(result.features.iter().all(|f| f.geometry.is_none()), "{sql}");
-                match sql.starts_with("SELECT COUNT") {
-                    true => assert!(matches!(result.features[0].attributes[0], FieldValue::Integer(2000 | 100)), "{sql}"),
-                    false => assert_eq!(result.schema.len(), 4, "{sql}"),
+                if sql.starts_with("SELECT COUNT") {
+                    assert!(matches!(result.features[0].attributes[0], FieldValue::Integer(2000 | 100)), "{sql}");
+                } else {
+                    assert_eq!(result.schema.len(), 4, "{sql}");
                 }
                 let (total, in_geometry) = fetched(before);
                 assert!(in_geometry <= 2 * block * geometry.len() as u64, "{sql}: {in_geometry} geometry bytes fetched of {total}");
