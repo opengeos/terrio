@@ -41,7 +41,7 @@ const HEAD_MIN: usize = 512;
 /// server ignored the range (it then holds the whole file).
 struct Fetch {
     remote: Remote,
-    fetcher: ObjectFetcher,
+    fetcher: std::sync::Arc<ObjectFetcher>,
     reader: std::sync::Mutex<RangeReader>,
 }
 
@@ -62,7 +62,7 @@ impl Fetch {
                 reader.read_exact(&mut out)?;
                 // Bytes the reader fetched after the file changed would join two versions.
                 if reader.changed() {
-                    return Err(crate::http::file_changed(&reader.url()));
+                    return Err(self.fetcher.saw_change(&reader.url()));
                 }
                 Ok(out)
             }
@@ -145,21 +145,23 @@ fn get(fetcher: &ObjectFetcher, remote: &Remote, at: usize, n: usize) -> Result<
 /// the first bytes of an older version, or the file was replaced during the open) is made again
 /// once, from the new version.
 pub(crate) fn open(remote: &Remote) -> Result<crate::LazyRaster> {
-    match open_once(remote) {
-        Err(e) if crate::http::is_file_changed(&e) => open_once(remote),
+    let fetcher = std::sync::Arc::new(ObjectFetcher::new());
+    match open_once(remote, fetcher.clone()) {
+        Err(_) if fetcher.changed() => open_once(remote, std::sync::Arc::new(ObjectFetcher::new())),
         opened => opened,
     }
 }
 
-/// [`open`], once.
-fn open_once(remote: &Remote) -> Result<crate::LazyRaster> {
+/// [`open`], once, its requests after the first block sent by `fetcher`, which tells whether the
+/// open failed for a change of the file ([`ObjectFetcher::changed`]).
+fn open_once(remote: &Remote, fetcher: std::sync::Arc<ObjectFetcher>) -> Result<crate::LazyRaster> {
     let normalize = normalize_units();
     let options = HttpOptions { block_size: BLOCK as u64, ..HttpOptions::from_env() };
     let mut reader = RangeReader::open_with(remote, options)?;
     // First bytes of two versions (cached blocks of the older one, then fetched blocks of the
     // newer): the open is made again, from the newer version.
     if reader.changed() {
-        return Err(crate::http::file_changed(&reader.url()));
+        return Err(fetcher.saw_change(&reader.url()));
     }
     let file_len = usize::try_from(reader.len()).map_err(|_| Error::ResourceLimit("remote GRIB file exceeds addressable size".into()))?;
     // The first block, which opening the reader fetched.
@@ -169,7 +171,6 @@ fn open_once(remote: &Remote) -> Result<crate::LazyRaster> {
     // band fetched with other settings than the reader's is not shared. They carry the file's
     // validator as the open saw it, and fail when the file changed since: a band of another
     // version is neither read under this header nor shared.
-    let fetcher = ObjectFetcher::new();
     if let Some(key) = reader.cache_key() {
         fetcher.expect_key(key);
     }
@@ -351,8 +352,9 @@ mod tests {
 
     /// Catches a band of a remote file read after the file changed on its server decoded under
     /// the header of the version the reader opened: whether the open saw a strong `ETag` (sent in
-    /// `If-Range`), a weak one or a `Last-Modified` date (compared with the response's), the read
-    /// fails, and a reader opened afterwards reads the new version.
+    /// `If-Range`), a weak one or a `Last-Modified` date (compared with the response's), or the
+    /// server answers `If-Range` with a whole file that has no validator, the read fails, and a
+    /// reader opened afterwards reads the new version.
     #[test]
     fn a_band_read_after_its_remote_file_changed_fails() {
         let _http = crate::http::cache_test_guard();
@@ -362,6 +364,8 @@ mod tests {
             ("\"1\"", "\"2\"", true),
             ("W/\"1\"", "W/\"2\"", false),
             ("Sat, 05 Dec 2026 00:00:00 GMT", "Sat, 05 Dec 2026 00:00:01 GMT", false),
+            // A whole file in answer to `If-Range` without a validator is a change too.
+            ("\"1\"", "", true),
         ];
         for (old, new, if_range) in cases {
             crate::http::clear_cache();
@@ -371,7 +375,7 @@ mod tests {
             assert_eq!(served.if_range.load(Ordering::SeqCst) > 0, if_range, "{old}: If-Range sent at open");
             served.replace(bytes.clone(), new);
             let error = band_2(&mut first, w).unwrap_err();
-            assert!(crate::http::is_file_changed(&error), "{old}: {error}");
+            assert!(error.to_string().contains("the file changed on its server"), "{old}: {error}");
             let mut second = crate::LazyRaster::open(&url).unwrap();
             assert_eq!(band_2(&mut second, w).unwrap(), expected, "{old}: a reader opened after the change");
         }

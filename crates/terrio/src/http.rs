@@ -500,11 +500,21 @@ struct Fetched {
     data: Vec<u8>,
 }
 
-/// The validator of a response, which changes when the file does: its `ETag`, else its
-/// `Last-Modified` date.
+/// The validator of a response, which changes when the file does: its `ETag` as sent, else its
+/// `Last-Modified` date after [`DATE_VALIDATOR`], so that the header a validator came from, not
+/// its spelling, gives its kind (an unquoted `ETag` is still an entity tag).
 fn validator_of(headers: &ureq::http::HeaderMap) -> Option<String> {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty());
-    header("etag").or_else(|| header("last-modified")).map(str::to_owned)
+    header("etag").map(str::to_owned).or_else(|| header("last-modified").map(|date| format!("{DATE_VALIDATOR}{date}")))
+}
+
+/// What a validator taken from `Last-Modified` starts with ([`validator_of`]).
+const DATE_VALIDATOR: &str = "Last-Modified: ";
+
+/// Whether a validator is a strong `ETag`, which `If-Range` may carry (RFC 9110: not a weak tag,
+/// nor a date, whose strength the client cannot tell).
+fn is_strong_tag(validator: &str) -> bool {
+    validator.starts_with('"')
 }
 
 /// Whether two validators name different versions of a file: both known, of the same kind, and
@@ -512,7 +522,7 @@ fn validator_of(headers: &ureq::http::HeaderMap) -> Option<String> {
 /// `Last-Modified` dates as written; an entity tag and a date (a server or proxy that sends one
 /// on some responses and the other on others) cannot be compared, and do not differ.
 fn validators_differ(a: Option<&str>, b: Option<&str>) -> bool {
-    let tag = |v: &str| v.starts_with('"') || v.starts_with("W/");
+    let tag = |v: &str| !v.starts_with(DATE_VALIDATOR);
     match (a, b) {
         (Some(a), Some(b)) if tag(a) && tag(b) => a.trim_start_matches("W/") != b.trim_start_matches("W/"),
         (Some(a), Some(b)) if !tag(a) && !tag(b) => a != b,
@@ -521,19 +531,10 @@ fn validators_differ(a: Option<&str>, b: Option<&str>) -> bool {
 }
 
 /// The error of a read of a file whose server answered with another validator than the one its
-/// open saw (see [`ObjectFetcher::expect_validator`]).
-pub(crate) fn file_changed(url: &str) -> Error {
-    Error::Http(format!("{}: {FILE_CHANGED}", redact(url)))
-}
-
-/// The message of [`file_changed`].
-const FILE_CHANGED: &str = "the file changed on its server since it was opened; open it again to read the new version";
-
-/// Whether `e` is the error of [`file_changed`], also once wrapped (in an `io::Error`, whose
-/// message is the wrapped error's).
-#[cfg(feature = "grib")]
-pub(crate) fn is_file_changed(e: &Error) -> bool {
-    e.to_string().ends_with(FILE_CHANGED)
+/// open saw (see [`ObjectFetcher::expect_validator`]). It stays an HTTP error, as the bindings and
+/// the GDAL fallback classify it; [`ObjectFetcher::changed`] tells a caller that it happened.
+fn file_changed(url: &str) -> Error {
+    Error::Http(format!("{}: the file changed on its server since it was opened; open it again to read the new version", redact(url)))
 }
 
 /// Makes requests for one remote file: signing, redirects, region discovery and retries.
@@ -881,7 +882,7 @@ impl Client {
                 req = req.header("Range", r);
                 // A weak `ETag` is never sent in `If-Range` (RFC 9110), nor a date (whose strength
                 // the client cannot tell), nor a validator to another origin, which has its own.
-                if let Some(tag) = self.expected_validator.as_ref().filter(|v| v.starts_with('"'))
+                if let Some(tag) = self.expected_validator.as_ref().filter(|v| is_strong_tag(v))
                     && origin(&url) == origin(&self.url)
                 {
                     req = req.header("If-Range", tag);
@@ -1085,14 +1086,19 @@ impl Client {
             let content_range = content_range_header.as_deref().and_then(content_range_total);
             let declared = header("content-length").and_then(|v| v.trim().parse::<u64>().ok());
             let validator = validator_of(response.headers());
-            // A range answered from the file's origin with another validator than expected (the
-            // whole file in answer to `If-Range`, or a range or a whole file with another `ETag`
-            // or date): the file changed. Checked before a whole file is refused as a server that
-            // ignores ranges, and its body is not read. Another origin's validators are its own.
+            // A range answered from the file's origin with another validator than expected: the
+            // file changed. A whole file in answer to `If-Range` means so (RFC 9110) unless it
+            // carries the very tag sent (a server that ignores ranges); a range or a whole file
+            // otherwise, when its validator differs. Checked before a whole file is refused as a
+            // server that ignores ranges, and its body is not read. Another origin's validators
+            // are its own, and its requests carry no `If-Range`.
+            let expected = self.expected_validator.as_deref();
+            let same_origin = origin(&self.response_url) == origin(&self.url);
+            let if_range = expected.is_some_and(is_strong_tag);
             if range.is_some()
-                && matches!(status, 200 | 206)
-                && origin(&self.response_url) == origin(&self.url)
-                && validators_differ(self.expected_validator.as_deref(), validator.as_deref())
+                && same_origin
+                && ((status == 200 && if_range && validator.as_deref() != expected)
+                    || (matches!(status, 200 | 206) && validators_differ(expected, validator.as_deref())))
             {
                 record_fetch(&self.url, &self.stats_name(), 0);
                 self.changed = true;
@@ -1673,8 +1679,9 @@ impl ObjectFetcher {
         self.changed.load(Ordering::Relaxed)
     }
 
-    /// Records that the file changed since its open, and drops its entry in the process-wide cache.
-    fn saw_change(&self, url: &str) -> Error {
+    /// Records that the file changed since its open ([`ObjectFetcher::changed`]), and drops its
+    /// entry in the process-wide cache. Returns the error a read of the change fails with.
+    pub(crate) fn saw_change(&self, url: &str) -> Error {
         self.changed.store(true, Ordering::Relaxed);
         if let Some(key) = self.expected_key.get() {
             file_cache().forget(key);
@@ -6271,11 +6278,13 @@ pub(crate) mod tests {
     #[test]
     fn validators_differ_only_within_their_kind() {
         let differ = |a: &str, b: &str| validators_differ(Some(a), Some(b));
+        let date = |d: &str| format!("{DATE_VALIDATOR}{d}");
         assert!(differ("\"1\"", "\"2\""));
         assert!(differ("W/\"1\"", "\"2\""));
-        assert!(differ("Sat, 05 Dec 2026 00:00:00 GMT", "Sat, 05 Dec 2026 00:00:01 GMT"));
+        assert!(differ(&date("Sat, 05 Dec 2026 00:00:00 GMT"), &date("Sat, 05 Dec 2026 00:00:01 GMT")));
         assert!(!differ("W/\"1\"", "\"1\""), "a weak comparison");
-        assert!(!differ("\"1\"", "Sat, 05 Dec 2026 00:00:00 GMT"), "an entity tag and a date are not comparable");
+        assert!(!differ("\"1\"", &date("Sat, 05 Dec 2026 00:00:00 GMT")), "an entity tag and a date are not comparable");
+        assert!(!differ("abc", &date("Sat, 05 Dec 2026 00:00:00 GMT")), "an unquoted entity tag is still a tag");
         assert!(!validators_differ(Some("\"1\""), None) && !validators_differ(None, None));
     }
 
