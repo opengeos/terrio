@@ -481,6 +481,22 @@ test("GML names retained CRSs and CSV reports missing CRS metadata", () => {
   }
 });
 
+test("vector toBytes takes layer creation options as --lco does", () => {
+  const features = [[1.5, 2.5, "a"], [3, 4, "b"]].map(([x, y, name]) => ({
+    type: "Feature", properties: {name}, geometry: {type: "Point", coordinates: [x, y]},
+  }));
+  const source = terrio.fromGeoJSON({type: "FeatureCollection", features}, "points", "EPSG:4326");
+  try {
+    const text = (options) => new TextDecoder().decode(source.toBytes("points.csv", {creationOptions: options}));
+    assert.deepEqual(text({GEOMETRY: "AS_XY", SEPARATOR: "SEMICOLON"}).trim().split(/\r?\n/), ["X;Y;name", "1.5;2.5;a", "3;4;b"]);
+    assert.equal(text({GEOMETRY: "NONE"}).split(/\r?\n/)[0], "name");
+    const geojson = JSON.parse(new TextDecoder().decode(source.toBytes("points.geojson", {creationOptions: {ID_FIELD: "name"}})));
+    assert.deepEqual(geojson.features.map(f => f.id), ["a", "b"]);
+    assert.throws(() => source.toBytes("points.csv", {creationOptions: {NO_SUCH_OPTION: "1"}}), /unknown layer creation option 'NO_SUCH_OPTION'/);
+    assert.throws(() => source.toBytes("points.csv", {compress: "DEFLATE"}), /apply to rasters/);
+  } finally { source.free(); }
+});
+
 test("GML projected authority axes keep GIS XY through byte reads and writes", () => {
   // GDAL 3.12.1: authority identifiers use N-E for EPSG:6708 and latitude-longitude for EPSG:4326.
   for (const [code, authority, xy] of [

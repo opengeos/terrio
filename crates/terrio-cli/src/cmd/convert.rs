@@ -192,8 +192,7 @@ fn stream_options(a: &Args) -> terrio::Result<Option<terrio::stream::ConvertOpti
         return Ok(None);
     }
     for (k, v) in key_values(&a.creation_options)? {
-        let known = if tiles_out { write.tiles.set(k, v)? } else { write.csv.set(k, v)? || write.geojson.set(k, v)? };
-        if !known {
+        if !write.set_creation_option(&a.output, k, v)? {
             return Ok(None);
         }
     }
@@ -502,23 +501,7 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
                 }
                 options.kmz.resources = kmz_resources(&a.kmz_resources)?;
             }
-            let xlsx_out = matches!(driver.or_else(|| VectorDriver::for_extension(&a.output)), Some(VectorDriver::XLSX));
-            let tiles_out = matches!(
-                driver.or_else(|| VectorDriver::for_extension(&a.output)),
-                Some(VectorDriver::MBTiles | VectorDriver::PMTiles | VectorDriver::MVT)
-            );
-            for (k, v) in key_values(&a.creation_options)? {
-                let known = if tiles_out {
-                    options.tiles.set(k, v)?
-                } else if xlsx_out {
-                    options.xlsx.set_creation(k, v)?
-                } else {
-                    options.csv.set(k, v)? || options.geojson.set(k, v)?
-                };
-                if !known {
-                    return Err(terrio::Error::InvalidArgument(format!("unknown layer creation option '{k}'")));
-                }
-            }
+            options.set_creation_options(&a.output, key_values(&a.creation_options)?)?;
             terrio::ops::vector_filter::write_vector_with_mode(&layers, &a.output, &options, a.vector.write_mode())
         }
     }

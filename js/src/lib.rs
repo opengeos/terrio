@@ -154,6 +154,12 @@ extern "C" {
     fn stringify_options(value: &JsValue) -> Result<JsValue, JsValue>;
 }
 
+/// A creation option's value as text: a string as it is, other JSON values (numbers, booleans)
+/// as JSON writes them.
+fn option_text(value: &serde_json::Value) -> String {
+    value.as_str().map_or_else(|| value.to_string(), str::to_string)
+}
+
 /// Parses an options object (`undefined` or `null` for the defaults). Non-finite numbers
 /// (`NaN`, `Infinity`, `-Infinity`) reach the options as the strings `"nan"`, `"inf"` and
 /// `"-inf"`: a field taking a nodata value accepts them (see [`pixel::NodataValue`]), any other
@@ -404,7 +410,9 @@ struct WriteOptions {
     minzoom: Option<u8>,
     /// PMTiles, MBTiles: the highest zoom level written.
     maxzoom: Option<u8>,
-    /// Raster creation options, as GDAL's (`{ FORMAT: "NC4", MAX_Z_ERROR: "0.01" }`).
+    /// Creation options, as GDAL names them: raster creation options
+    /// (`{ FORMAT: "NC4", MAX_Z_ERROR: "0.01" }`), or a vector dataset's layer creation options,
+    /// as `terrio convert --lco` takes them (`{ GEOMETRY: "AS_XY", SEPARATOR: "SEMICOLON" }`).
     creation_options: Option<std::collections::BTreeMap<String, serde_json::Value>>,
 }
 
@@ -1029,8 +1037,10 @@ impl Dataset {
 
     /// Writes the dataset in a format, to bytes: the format of `filename`'s extension, or
     /// `options.format`. Options: `format`, `tSrs` (reproject), and for vector datasets `layers`,
-    /// `where`, `select`, `limit` and `kmzResources` (files packed into a KMZ, such as icon images:
-    /// `{ "icons/pin.png": Uint8Array }`), for rasters `srcwin`, `overview`, `bands`, `compress`
+    /// `where`, `select`, `limit`, `kmzResources` (files packed into a KMZ, such as icon images:
+    /// `{ "icons/pin.png": Uint8Array }`) and `creationOptions` (layer creation options, as
+    /// `terrio convert --lco` takes them: CSV `GEOMETRY` and `SEPARATOR`, GeoJSON `RFC7946`, XLSX
+    /// `HEADER_STYLE`, vector tile `MAXZOOM`...), for rasters `srcwin`, `overview`, `bands`, `compress`
     /// (GeoTIFF/COG: `NONE`, `LZW`, `DEFLATE`, `PACKBITS`, `ZSTD`, `LERC`, `LERC_DEFLATE`,
     /// `LERC_ZSTD`, `JXL`, `JPEG`), `tileSize` and `creationOptions` (GDAL's: `MAX_Z_ERROR`,
     /// `JPEG_QUALITY`, `PREDICTOR`, `FORMAT=NC4` for netCDF, `FORMAT=ZARR_V3` for Zarr...),
@@ -1111,12 +1121,8 @@ impl Dataset {
                     };
                     ds = terrio::ops::warp::warp(&[&ds], &o).map_err(js_err)?;
                 }
-                let mut creation_options: Vec<(String, String)> = o
-                    .creation_options
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(k, v)| (k, v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))
-                    .collect();
+                let mut creation_options: Vec<(String, String)> =
+                    o.creation_options.unwrap_or_default().iter().map(|(k, v)| (k.clone(), option_text(v))).collect();
                 creation_options.extend(o.minzoom.map(|z| ("MINZOOM".to_string(), z.to_string())));
                 creation_options.extend(o.maxzoom.map(|z| ("MAXZOOM".to_string(), z.to_string())));
                 let options = RasterWriteOptions {
@@ -1144,13 +1150,10 @@ impl Dataset {
                     || o.bands.is_some()
                     || o.compress.is_some()
                     || o.tile_size.is_some()
-                    || o.creation_options.is_some()
                     || !supplied.is_empty()
                     || o.metadata.is_some()
                 {
-                    return Err(JsError::new(
-                        "srcwin, overview, bands, compress, tileSize, creationOptions, overviewData and metadata apply to rasters",
-                    ));
+                    return Err(JsError::new("srcwin, overview, bands, compress, tileSize, overviewData and metadata apply to rasters"));
                 }
                 let chosen: Vec<Layer> = match &o.layers {
                     Some(names) => layers.iter().filter(|l| names.contains(&l.name)).cloned().collect(),
@@ -1177,6 +1180,9 @@ impl Dataset {
                 options.citygml_version = o.citygml_version.as_deref().map(str::parse).transpose().map_err(js_err)?;
                 options.citygml_lod0_surface = o.citygml_lod0_surface.as_deref().map(str::parse).transpose().map_err(js_err)?;
                 options.kmz.resources = resources;
+                options
+                    .set_creation_options(filename, o.creation_options.unwrap_or_default().iter().map(|(k, v)| (k, option_text(v))))
+                    .map_err(js_err)?;
                 // A KML or KMZ output holds the shared styles; elsewhere each feature gets its style.
                 let output = options.driver.or_else(|| VectorDriver::for_extension(filename));
                 let out = if output.is_some_and(|d| d.holds_style_table()) {
