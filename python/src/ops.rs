@@ -66,14 +66,13 @@ pub(crate) fn vector_write_options(driver: Option<&str>) -> PyResult<VectorWrite
 }
 
 /// Sets vector layer creation options, as `--lco` sets them, for the output at `path`. Names are
-/// case-insensitive and must not repeat.
+/// case-insensitive and must not repeat (see `VectorWriteOptions::set_creation_options`).
 pub(crate) fn set_layer_creation_options(
     options: &mut VectorWriteOptions,
     path: &str,
     mapping: Option<std::collections::BTreeMap<String, String>>,
 ) -> PyResult<()> {
-    let pairs = crate::raster::validated_creation_options(mapping)?;
-    options.set_creation_options(path, pairs).py()
+    options.set_creation_options(path, mapping.unwrap_or_default()).py()
 }
 
 pub(crate) fn parse_cityjson_version(value: Option<&str>) -> PyResult<Option<terrio::CityJsonVersion>> {

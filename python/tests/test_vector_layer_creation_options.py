@@ -131,13 +131,13 @@ def test_unknown_and_duplicate_options_are_refused(source, tmp_path):
     layer = terrio.open_vector(str(source))[0]
     with pytest.raises(terrio.InvalidArgumentError, match="NO_SUCH_OPTION"):
         layer.to_bytes("points.csv", options={"NO_SUCH_OPTION": "1"})
-    with pytest.raises(terrio.InvalidArgumentError, match="duplicate"):
+    with pytest.raises(terrio.InvalidArgumentError, match="duplicate layer creation option"):
         layer.to_bytes("points.csv", options={"GEOMETRY": "AS_XY", "geometry": "AS_WKT"})
     with pytest.raises(terrio.InvalidArgumentError, match="NO_SUCH_OPTION"):
         terrio.convert(str(source), str(tmp_path / "bad.csv"), options={"NO_SUCH_OPTION": "1"})
     with pytest.raises(terrio.InvalidArgumentError, match="NO_SUCH_OPTION"):
         terrio.write_vector(layer, str(tmp_path / "bad.csv"), options={"NO_SUCH_OPTION": "1"})
-    with pytest.raises(terrio.InvalidArgumentError, match="duplicate"):
+    with pytest.raises(terrio.InvalidArgumentError, match="duplicate layer creation option"):
         terrio.convert(
             str(source),
             str(tmp_path / "repeated.csv"),
