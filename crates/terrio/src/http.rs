@@ -2929,6 +2929,13 @@ impl RangeReader {
             // The blocks of the first bytes that the process-wide cache no longer holds, each run
             // of them in one request.
             shared.fetch_blocks(&missing, 0)?;
+            // First bytes from the cache with another validator than a response's (one where they
+            // had none, or none where they had one) may be of another version: compared exactly,
+            // as the cache compares them, and dropped from the cache.
+            if !shared.changed && shared.validator != shared.response_validator {
+                shared.changed = true;
+                file_cache().forget(&shared.key);
+            }
         } else {
             let first = shared.client.fetch(Some((0, first_len - 1)))?;
             shared.observe_source();
@@ -6288,6 +6295,27 @@ pub(crate) mod tests {
         cache.files.clear();
         cache.order.clear();
         cache.bytes = 0;
+    }
+
+    /// Catches an open that takes its first block from the process-wide cache, stored without a
+    /// validator, and fetches its second from a server that now sends an `ETag`, adopting that
+    /// tag as its version: it records a change instead.
+    #[cfg(feature = "grib")]
+    #[test]
+    fn an_open_joining_cached_bytes_without_a_validator_and_a_tagged_response_records_a_change() {
+        let _serial = cache_test_guard();
+        let data = test_data();
+        let (base, served) = serve_versioned(data.clone(), "");
+        let remote = Remote::Url(format!("{base}/first-bytes.bin"));
+        let options =
+            |blocks: u64| HttpOptions { block_size: 4096, ingested_bytes_at_open: Some(blocks * 4096), ..HttpOptions::from_env() };
+        let first = RangeReader::open_with(&remote, options(1)).unwrap();
+        assert!(!first.changed() && first.validator().is_none());
+        served.replace(data, "\"2\"");
+        let second = RangeReader::open_with(&remote, options(2)).unwrap();
+        assert!(second.changed(), "block 0 from the cache without a validator, block 1 with \"2\"");
+        let third = RangeReader::open_with(&remote, options(2)).unwrap();
+        assert!(!third.changed(), "the cache's entry was dropped: the next open fetches both blocks");
     }
 
     /// Catches validators of different kinds, or an entity tag and its weak form, taken for two
