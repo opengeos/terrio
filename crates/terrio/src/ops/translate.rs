@@ -404,6 +404,9 @@ fn copies_as_is(o: &TranslateOptions, whole: bool, in_order: bool, overview: Ove
 /// Copies a window of a raster to a new one, optionally resized, rescaled, retyped and with new
 /// georeferencing, as `gdal_translate` does.
 ///
+/// The dataset's default-domain items are copied as `gdal_translate` copies them, the raster
+/// being read at its own resolution (`-ovr AUTO`): see [`translate_lazy`] for a stored level.
+///
 /// This direct in-memory operation resamples numeric samples, including palette indices.
 /// Use [`translate_path`] for palette-color Average/RMS resampling through the window reader.
 pub fn translate(ds: &RasterDataset, o: &TranslateOptions) -> Result<RasterDataset> {
@@ -556,6 +559,8 @@ fn translate_pixels(ds: &RasterDataset, o: &TranslateOptions, pixels: Option<Ras
         && bands.as_chunks::<2>().0.iter().all(|p| p[0] % 2 == 1 && p[1] == p[0] + 1);
     let whole = win == (0., 0., w, h);
     let in_order = bands.iter().copied().eq(1..=r.bands);
+    // A raster in memory is read at its own resolution (`AUTO`). `plan_lazy` sets the items of
+    // outputs read from a `LazyRaster` itself, with the overview selected.
     let copy = copies_as_is(o, whole, in_order, OverviewSelection::Auto);
     res.raster.metadata = translated_items(&ds.raster.metadata, o, whole, in_order, copy);
     res.band_metadata = if res.complex {
@@ -1711,8 +1716,8 @@ mod tests {
     }
 
     /// The source's dataset items are copied as `gdal_translate` of GDAL 3.13.3 copies them
-    /// (measured on VRT, ERDAS Imagine and JPEG 2000 sources, copied to GeoTIFF and ENVI), but
-    /// for terrio's own items and the subdatasets.
+    /// (measured on VRT, ERDAS Imagine and JPEG 2000 sources, copied to GeoTIFF, ENVI and
+    /// ERMapper), but for terrio's own items and the subdatasets.
     #[test]
     fn dataset_items_are_copied_as_gdal_translate_copies_them() {
         let mut d = ds(32, 32);
