@@ -721,6 +721,8 @@ impl crate::cog::WindowSource for Source {
         distinct.sort_unstable();
         distinct.dedup();
         let share = crate::block_cache::max_bytes() / distinct.len().max(1) as u64;
+        // One bound on waiting for other readers' bands across the whole read, not one per group.
+        let started = std::time::Instant::now();
         for group in bands.chunks(decode_group(self.cols, self.rows)) {
             let mut cached = Vec::new();
             let mut missing = Vec::new();
@@ -761,7 +763,7 @@ impl crate::cog::WindowSource for Source {
             let mut decoded = self.decode(missing, window, share)?;
             drop(claims);
             if !theirs.is_empty() {
-                crate::block_cache::wait_decoded(self.handle.id(), &theirs, BAND_CHUNK);
+                crate::block_cache::wait_decoded(self.handle.id(), &theirs, BAND_CHUNK, started);
                 let mut again = Vec::new();
                 for b in theirs {
                     match self.cached(b, rows.clone()) {

@@ -77,7 +77,7 @@
 //! under a STAC asset read policy. It shares none of the bands it fetched in that state. A read of
 //! shared bands runs the consent check that a read of the file's cached bytes runs. A reader that
 //! misses a band another reader sharing it is decoding to keep whole waits for it (30 seconds at
-//! most), then reads it from the cache, rather than decode it too; one on a thread of a rayon pool
+//! most in all for one read), then reads it from the cache, rather than decode it too; one on a thread of a rayon pool
 //! (which could hold, further up its stack, the very decode it would wait for) decodes it itself,
 //! as does a reader that finds it evicted. A band that a read keeps only in part (larger than its
 //! share of the cache) is neither claimed nor waited for: each reader that needs rows the cache
@@ -553,15 +553,15 @@ pub(crate) fn claim(handle: u64, ifd: usize, chunk: u32, covers: impl FnOnce(&Ca
 }
 
 /// Waits until no other thread decodes the chunks `chunk` of the images `ifds` of the handle
-/// `handle` ([`claim`]): for [`WAIT_DECODED`] at most, until a fork begins, and not at all on a
-/// thread that must not block ([`crate::par::may_wait_for_others`]). A reader must not hold a
-/// claim of its own as it waits.
+/// `handle` ([`claim`]): until [`WAIT_DECODED`] after `started` at most, until a fork begins, and
+/// not at all on a thread that must not block ([`crate::par::may_wait_for_others`]). A read that
+/// waits more than once passes the time it began, so that it waits [`WAIT_DECODED`] in all. A
+/// reader must not hold a claim of its own as it waits.
 #[cfg(feature = "grib")]
-pub(crate) fn wait_decoded(handle: u64, ifds: &[usize], chunk: u32) {
+pub(crate) fn wait_decoded(handle: u64, ifds: &[usize], chunk: u32, started: std::time::Instant) {
     if ifds.is_empty() || !crate::par::may_wait_for_others() {
         return;
     }
-    let started = std::time::Instant::now();
     let me = std::thread::current().id();
     let mut cache = cache();
     while ifds.iter().any(|&ifd| cache.live_claims().get(&(handle, ifd, chunk)).is_some_and(|t| *t != me)) {
@@ -771,7 +771,7 @@ pub(crate) mod tests {
             let decoding = claim(handle, 1, 0, |_| true).expect("nobody decodes it");
             assert!(claim(handle, 1, 0, |_| true).is_none(), "claimed already");
             let started = Instant::now();
-            crate::par::install(|| wait_decoded(handle, &[1], 0));
+            crate::par::install(|| wait_decoded(handle, &[1], 0, Instant::now()));
             assert!(started.elapsed() < Duration::from_secs(5), "a worker of the pool waited");
             drop(decoding);
             // Each try waits until the claim drops, and not for long after it.
@@ -779,7 +779,7 @@ pub(crate) mod tests {
                 let decoding = claim(handle, 1, 0, |_| true).expect("nobody decodes it");
                 let started = Instant::now();
                 std::thread::scope(|s| {
-                    let waiter = s.spawn(|| wait_decoded(handle, &[1], 0));
+                    let waiter = s.spawn(|| wait_decoded(handle, &[1], 0, Instant::now()));
                     std::thread::sleep(Duration::from_millis(200));
                     drop(decoding);
                     waiter.join().unwrap();
@@ -787,6 +787,13 @@ pub(crate) mod tests {
                 let waited = started.elapsed();
                 assert!(waited >= Duration::from_millis(200) && waited < Duration::from_secs(5), "{waited:?}");
             }
+            // A read that already waited its time in an earlier group does not wait again.
+            let decoding = claim(handle, 1, 0, |_| true).expect("nobody decodes it");
+            let begun = Instant::now().checked_sub(WAIT_DECODED).expect("a clock past the bound");
+            let started = Instant::now();
+            wait_decoded(handle, &[1], 0, begun);
+            assert!(started.elapsed() < Duration::from_secs(1), "waited again: {:?}", started.elapsed());
+            drop(decoding);
             insert(handle, 1, 0, DecodingResult::F64(vec![1.0]), (1, 1));
             assert!(claim(handle, 1, 0, |_| true).is_none(), "cached since it was missed");
             // Part of a band another read kept does not hold what this reader needs: it claims the
