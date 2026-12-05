@@ -1109,7 +1109,8 @@ fn remote_geopackages_stream_by_range() {
 }
 
 /// Zeroes every `YYYY-MM-DDTHH:MM:SS.000Z` in `bytes`, such as a GeoPackage's `last_change`, and
-/// counts them. The text keeps its length, so the files' layouts still compare byte for byte.
+/// counts them. The text keeps its length, so the files' layouts still compare byte for byte. The
+/// shape is what `geopackage::now` writes: whole seconds, `.000Z`.
 #[cfg(all(remote, feature = "flatgeobuf"))]
 fn blank_timestamps(bytes: &mut [u8]) -> usize {
     const SHAPE: &[u8; 24] = b"dddd-dd-ddTdd:dd:dd.000Z";
@@ -1156,11 +1157,11 @@ fn remote_flatgeobuf_converts_as_a_stream_without_its_index() {
         // A GeoPackage records when it was written (`last_change`, to the second): two
         // conversions on either side of a second differ there and nowhere else.
         let read = |path: &std::path::Path| {
-            let mut bytes = std::fs::read(path).unwrap();
+            let mut data = std::fs::read(path).unwrap();
             if ext == "gpkg" {
-                assert!(blank_timestamps(&mut bytes) > 0, "no last_change in {}", path.display());
+                assert!(blank_timestamps(&mut data) > 0, "no last_change in {}", path.display());
             }
-            bytes
+            data
         };
         assert_eq!(read(&want), read(&got), "{ext}");
         let ranges = std::mem::take(&mut *seen.lock().unwrap());
