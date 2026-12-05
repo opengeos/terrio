@@ -1694,6 +1694,9 @@ mod tests {
                 TranslateOptions { proj_win: Some((110.0, 190.0, 210.0, 90.0)), ..Default::default() },
                 vec!["NITF_BLOCKA_X", "CACHE_PATH"],
             ),
+            // A window covering the whole raster is the whole raster: GDAL compares the window.
+            ("-srcwin (whole)", TranslateOptions { src_win: Some((0.0, 0.0, 32.0, 32.0)), ..Default::default() }, vec![]),
+            ("-projwin (whole)", TranslateOptions { proj_win: Some((100.0, 200.0, 420.0, -120.0)), ..Default::default() }, vec![]),
             (
                 "-outsize",
                 TranslateOptions { out_size: Some((Size::Pixels(16), Size::Pixels(16))), ..Default::default() },

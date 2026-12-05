@@ -301,6 +301,9 @@ TRANSLATE_CASES = (
     ("-a_nodata", ["-a_nodata", "5"], ["--a-nodata", "5"]),
     ("-srcwin", ["-srcwin", "1", "1", "10", "10"], ["--srcwin", "1", "1", "10", "10"]),
     ("-projwin", ["-projwin", "101", "199", "111", "189"], ["--projwin", "101", "199", "111", "189"]),
+    # A window covering the whole raster is the whole raster: GDAL compares the window itself.
+    ("-srcwin (whole)", ["-srcwin", "0", "0", "32", "32"], ["--srcwin", "0", "0", "32", "32"]),
+    ("-projwin (whole)", ["-projwin", "100", "200", "132", "168"], ["--projwin", "100", "200", "132", "168"]),
     ("-outsize", ["-outsize", "16", "16"], ["--outsize", "16", "16"]),
     ("-a_ullr", ["-a_ullr", "0", "10", "10", "0"], ["--a-ullr", "0", "10", "10", "0"]),
     ("-tr", ["-tr", "2", "2"], ["--tr", "2", "2"]),
