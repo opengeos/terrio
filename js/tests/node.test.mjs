@@ -2761,6 +2761,11 @@ test("SQL computed columns, DISTINCT and summary aggregates", () => {
   })) };
   const computed = terrio.sql(src, "SELECT v*2 AS doubled FROM layer").toGeoJSON();
   assert.equal(computed.features[0].properties.doubled, 4);
+  // As in OGR SQL, the projection keeps the geometry; nlt: "NONE" drops it.
+  assert.equal(computed.features[0].geometry.type, "Point");
+  const dropped = terrio.sql(src, "SELECT v*2 AS doubled FROM layer", { nlt: "NONE" }).toGeoJSON();
+  assert.ok(dropped.features.every((f) => f.geometry === null));
+  assert.throws(() => terrio.sql(src, "SELECT v FROM layer", { nlt: "NOTHING" }), /unknown geometry type/);
   const summary = terrio.sql(src, "SELECT COUNT(*) AS n, SUM(v) AS total FROM layer").toGeoJSON();
   assert.deepEqual(summary.features[0].properties, { n: 3, total: 4 });
   assert.equal(summary.features[0].geometry, null);

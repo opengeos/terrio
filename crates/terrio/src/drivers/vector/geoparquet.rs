@@ -2116,12 +2116,11 @@ mod tests {
                     Coord::xy(i as f64 + a.cos() * 0.4, a.sin() * 0.4)
                 })
                 .collect();
-            let text = |s: String| FieldValue::Text(s);
             let attributes = vec![
-                text(format!("{:04}", i / 100)),
-                text(format!("{:04}", i % 100)),
-                text("particella".into()),
-                text(format!("{i:0>40}")),
+                FieldValue::Text(format!("{:04}", i / 100)),
+                FieldValue::Text(format!("{:04}", i % 100)),
+                FieldValue::Text("particella".into()),
+                FieldValue::Text(format!("{i:0>40}")),
             ];
             l.push(Feature { fid: i, geometry: Some(Geometry::polygon(ring, vec![])), attributes });
         }

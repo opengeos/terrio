@@ -139,6 +139,8 @@ def compare_sql(data: Path, work: Path, terrio: Path) -> list[str]:
         ("computed predicate", "SELECT ADMIN, POP_EST>100000000 AS large FROM countries LIMIT 20"),
         ("computed nulls", "SELECT amount*2 AS doubled, amount/2 AS half, label='FIRST' AS same, label<='FIRST' AS ordered, label BETWEEN 'FIRST' AND 'FIRST' AS range_value FROM lookup"),
         ("computed empty schema", "SELECT POP_EST*2 AS doubled FROM countries WHERE POP_EST<0"),
+        # OGR SQL keeps the geometry a projection does not name.
+        ("projection keeps geometry", "SELECT ADMIN, POP_EST FROM countries WHERE POP_EST>100000000"),
         ("distinct", "SELECT DISTINCT CONTINENT FROM countries ORDER BY CONTINENT DESC LIMIT 5"),
         ("distinct null and case", "SELECT DISTINCT continent FROM lookup ORDER BY continent"),
         ("summary numeric", "SELECT COUNT(*) AS n, SUM(POP_EST) AS total, AVG(POP_EST) AS average, MIN(POP_EST) AS smallest, MAX(POP_EST) AS largest FROM countries"),
@@ -196,6 +198,9 @@ def compare_convert(data: Path, work: Path, terrio: Path) -> list[str]:
     counties = data / "UScounties.gpkg"
     cables = data / "cables.geojson"
     tn = data / "TN_Counties.geojson"
+    countries_parquet = work / "countries.parquet"
+    countries_parquet.unlink(missing_ok=True)
+    gdal.VectorTranslate(str(countries_parquet), str(countries), format="Parquet")
     # Synthetic GPKG with a binary column for OGRSQL IN / NOT IN NULL and incomparable-type parity.
     blob_src = work / "where_in_blob.gpkg"
     blob_src.unlink(missing_ok=True)
@@ -253,6 +258,10 @@ def compare_convert(data: Path, work: Path, terrio: Path) -> list[str]:
         ("nlt MULTILINESTRING", tn, ["-nlt", "MULTILINESTRING"]),
         ("nlt POLYGON", tn, ["-nlt", "POLYGON"]),
         ("nlt CONVERT_TO_LINEAR", countries, ["-nlt", "CONVERT_TO_LINEAR"]),
+        ("nlt NONE", countries, ["-nlt", "NONE"]),
+        ("where + select + nlt NONE", places, ["-where", "adm0name = 'China'", "-select", "name,pop_max", "-nlt", "NONE"]),
+        # GeoParquet input: terrio leaves the dropped geometry column unread.
+        ("parquet + nlt NONE", countries_parquet, ["-where", "POP_EST > 50000000", "-select", "ADMIN,POP_EST", "-nlt", "NONE"]),
         ("explodecollections", countries, ["-explodecollections"]),
         ("explode + limit", cables, ["-explodecollections", "-limit", "50"]),
         ("t_srs", tn, ["-t_srs", "EPSG:3857"]),

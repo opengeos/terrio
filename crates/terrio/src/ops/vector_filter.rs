@@ -333,16 +333,10 @@ impl Translator {
             }
             out.geom_type = op.layer_type(layer_type);
         }
-        if o.geometry_type == Some(GeometryConversion::NoGeometry) {
+        if let Some(conv) = o.geometry_type {
             for f in &mut out.features {
-                f.geometry = None;
-            }
-            out.geom_type = None;
-        } else if let Some(conv) = o.geometry_type {
-            for f in &mut out.features {
-                if let Some(g) = f.geometry.take() {
-                    f.geometry = Some(convert_geometry(g, conv));
-                }
+                // `NONE` drops the geometries; the other conversions convert them.
+                f.geometry = f.geometry.take().filter(|_| conv != GeometryConversion::NoGeometry).map(|g| convert_geometry(g, conv));
             }
             out.geom_type = match conv {
                 GeometryConversion::To(t) => Some(t),

@@ -77,8 +77,9 @@ pub fn query_path(path: &str, statement: &str, options: &crate::VectorOpenOption
 }
 
 /// [`query`], with the geometries of the result converted as `ogr2ogr -sql ... -nlt` converts
-/// them (see [`GeometryConversion`]). As in GDAL's OGR SQL dialect, a query keeps the layer's
-/// geometry without naming it; [`GeometryConversion::NoGeometry`] (`-nlt NONE`) drops it.
+/// them (see [`GeometryConversion`]). As in GDAL's OGR SQL dialect (checked with GDAL 3.13.3), a
+/// query keeps the layer's geometry without naming it; [`GeometryConversion::NoGeometry`]
+/// (`-nlt NONE`) drops it.
 ///
 /// ```
 /// use terrio::ops::vector_filter::GeometryConversion;
@@ -191,8 +192,8 @@ fn filtered_layer(path: &str, statement: &str, options: &crate::VectorOpenOption
         }
         reader.filter_attributes(filter)?;
     }
-    if let Some((names, geometry)) = reads {
-        read_only(&mut reader, &names, geometry && keep_geometry)?;
+    if let Some(reads) = reads {
+        narrow_to_reads(&mut reader, &reads.names, reads.geometry && keep_geometry)?;
     }
     reader.read_all().map(Some)
 }
@@ -201,7 +202,7 @@ fn filtered_layer(path: &str, statement: &str, options: &crate::VectorOpenOption
 /// `geometry` or a name refers to it, when its source can (a GeoParquet file); a name that is
 /// not a field, `geometry` or `FID` leaves the reader as it is, for the query to report.
 #[cfg(any(feature = "parquet", feature = "sqlite"))]
-fn read_only(reader: &mut crate::stream::FeatureReader, names: &[String], mut geometry: bool) -> Result<()> {
+fn narrow_to_reads(reader: &mut crate::stream::FeatureReader, names: &[String], mut geometry: bool) -> Result<()> {
     let schema = &reader.layer().schema;
     let mut fields = Vec::new();
     for name in names {
@@ -214,6 +215,8 @@ fn read_only(reader: &mut crate::stream::FeatureReader, names: &[String], mut ge
         }
     }
     let keep = crate::stream::field_indices(schema, &fields)?;
+    // Sources that cannot skip columns (a GeoPackage) return `false` and are read whole: the
+    // query selects its fields and geometry from the full rows.
     reader.narrow(&keep)?;
     if !geometry {
         reader.skip_geometry()?;
@@ -553,7 +556,7 @@ impl Select {
         if p.pos < p.tokens.len() {
             return Err(syntax(format!("unexpected '{}'", p.tokens[p.pos])));
         }
-        Ok(Self {
+        Ok(Select {
             columns,
             from,
             filter,
@@ -569,11 +572,9 @@ impl Select {
         })
     }
 
-    /// What a query of one layer reads from it: the names it refers to (fields, and `geometry`
-    /// or `FID`, as written), and whether its result holds the layer's geometry, which OGR SQL
-    /// selects without naming it, except in DISTINCT, GROUP BY and summary queries. `None` when it
-    /// reads every field (`*`) or joins other layers.
-    fn reads(&self) -> Option<(Vec<String>, bool)> {
+    /// What a query of one layer reads from it (see [`Reads`]); `None` when it reads every field
+    /// (`*`) or joins other layers.
+    fn reads(&self) -> Option<Reads> {
         if !self.joins.is_empty() {
             return None;
         }
@@ -595,8 +596,17 @@ impl Select {
         }
         let summary = self.items.iter().any(|i| matches!(i, select::Item::Aggregate(..)));
         let geometry = !summary && !self.distinct && self.group_by.is_empty();
-        Some((names.into_iter().map(str::to_owned).collect(), geometry))
+        Some(Reads { names: names.into_iter().map(str::to_owned).collect(), geometry })
     }
+}
+
+/// What a query of one layer reads from it (see [`Select::reads`]).
+struct Reads {
+    /// The names the query refers to: fields, and `geometry` or `FID`, as written.
+    names: Vec<String>,
+    /// Whether the result holds the layer's geometry, which OGR SQL selects without the query
+    /// naming it, except in DISTINCT, GROUP BY and summary queries.
+    geometry: bool,
 }
 
 fn syntax(msg: String) -> Error {

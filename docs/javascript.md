@@ -633,12 +633,15 @@ Update accepts `inputLayer`, `outputLayer`, `key`, `mode` (`merge`, `update-only
 
 ### SQL queries
 
-`sql(src, query)` returns a `Dataset` using the shared [OGR SQL subset](sql.md).
-Inputs may be a `Dataset`, file bytes, `{ bytes, filename }`, or GeoJSON.
+`sql(src, query, options)` returns a `Dataset` using the shared [OGR SQL subset](sql.md).
+Inputs may be a `Dataset`, file bytes, `{ bytes, filename }`, or GeoJSON. As in GDAL's OGR SQL,
+the result keeps the geometry without the query naming it; `{ nlt: "NONE" }` drops it, as
+`ogr2ogr -sql ... -nlt NONE` does (`toBytes` takes the same `nlt` option).
 
 ```js
 const result = sql(countries, "SELECT ADMIN, POP_EST/1000000.0 AS millions FROM countries");
 const summary = sql(countries, "SELECT COUNT(*) AS n, SUM(POP_EST) AS population FROM countries");
+const table = sql(countries, "SELECT ADMIN FROM countries", { nlt: "NONE" });
 ```
 
 Raw GeoJSON inputs use the layer name `layer`; use `Layer.from_geojson(..., name=...)`
