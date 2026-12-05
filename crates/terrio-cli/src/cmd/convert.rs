@@ -192,9 +192,15 @@ fn stream_options(a: &Args) -> terrio::Result<Option<terrio::stream::ConvertOpti
     } else if a.minzoom.is_some() || a.maxzoom.is_some() {
         return Ok(None);
     }
-    // Options the output refuses are reported by the whole conversion.
-    if write.set_creation_options(&a.output, key_values(&a.creation_options)?).is_err() {
-        return Ok(None);
+    // An output only vector data is written to (a vector format, not a raster one) reports the
+    // options it refuses now, before the input is read; for other outputs the whole conversion
+    // reports them once the input turns out to be vector data.
+    let vector_only = out_driver.is_some()
+        && a.format.as_deref().map_or_else(|| RasterDriver::for_extension(&a.output), RasterDriver::from_name).is_none();
+    match write.set_creation_options(&a.output, key_values(&a.creation_options)?) {
+        Err(e) if vector_only => return Err(e),
+        Err(_) => return Ok(None),
+        Ok(()) => {}
     }
     let options = terrio::stream::ConvertOptions { open, translate, write, ..Default::default() };
     Ok(terrio::stream::can_convert_stream(&a.input, &a.output, &options).then_some(options))
@@ -557,5 +563,26 @@ mod tests {
         assert_eq!(opts.write.tiles.max_zoom, Some(6));
         assert_eq!(opts.write.tiles.simplification, 1.0);
         assert_eq!(opts.write.tiles.conf.as_deref(), Some(conf.to_str().unwrap()));
+    }
+
+    /// A CSV output refuses a bad layer creation option before the input is read, as before the
+    /// options were shared with the bindings.
+    #[test]
+    fn stream_options_refuse_a_bad_csv_option_before_reading() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: super::Args,
+        }
+        for (lco, message) in [
+            (["GEOMETRY=BOGUS", "SEPARATOR=TAB"], "GEOMETRY"),
+            (["SEPARATOR=TAB", "separator=PIPE"], "duplicate layer creation option"),
+            (["NO_SUCH_OPTION=1", "SEPARATOR=TAB"], "unknown layer creation option"),
+        ] {
+            let cli = Cli::parse_from(["convert", "--lco", lco[0], "--lco", lco[1], "missing.geojson", "out.csv"]);
+            let e = super::stream_options(&cli.args).expect_err("refused");
+            assert!(e.to_string().contains(message), "{e}");
+        }
     }
 }
