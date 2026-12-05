@@ -1776,7 +1776,7 @@ mod tests {
             crate::write_raster_dataset(&translate(&whole, &o).unwrap(), &written_whole, &Default::default()).unwrap();
             assert_eq!(written, crate::open_raster(&written_whole).unwrap().raster.metadata, "{case}");
         }
-        // A copy read from a stored level of the caller's choosing (`-ovr NONE`) is not copied as
+        // A copy read at full resolution without overviews (`-ovr NONE`) is not copied as
         // it is: CACHE_PATH alone is dropped (GDAL 3.13.3).
         let mut src = crate::open_raster_lazy(&source).unwrap();
         let none = translate_lazy(&mut src, &TranslateOptions::default(), OverviewSelection::None).unwrap().raster.metadata;
