@@ -77,11 +77,11 @@
 //! under a STAC asset read policy. It shares none of the bands it fetched in that state. A read of
 //! shared bands runs the consent check that a read of the file's cached bytes runs. A reader that
 //! misses a band another reader sharing it is decoding to keep whole waits for it (30 seconds at
-//! most in all for one read), then reads it from the cache, rather than decode it too; one on a thread of a rayon pool
-//! (which could hold, further up its stack, the very decode it would wait for) decodes it itself,
-//! as does a reader that finds it evicted. A band that a read keeps only in part (larger than its
-//! share of the cache) is neither claimed nor waited for: each reader that needs rows the cache
-//! does not hold decodes it.
+//! most in all for one read), then reads it from the cache, rather than decode it too; one on a
+//! thread of a rayon pool (which could hold, further up its stack, the very decode it would wait
+//! for) decodes it itself, as does a reader that finds it evicted. A band that a read keeps only in
+//! part (larger than its share of the cache) is neither claimed nor waited for: each reader that
+//! needs rows the cache does not hold decodes it.
 //!
 //! ```no_run
 //! use terrio::{Window, WindowOptions};
@@ -447,7 +447,8 @@ pub(crate) fn new_handle() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// The cached chunk `chunk` of image `ifd` of the reader `handle`, marked as the most recently used.
+/// The cached chunk `chunk` of image `ifd` of the reader `handle`, marked as the most recently
+/// used.
 pub(crate) fn get(handle: u64, ifd: usize, chunk: u32) -> Option<Arc<CachedChunk>> {
     let found = cache().get(handle, ifd, chunk);
     #[cfg(test)]
@@ -584,8 +585,8 @@ pub(crate) fn entry_cost(bytes: u64) -> u64 {
 
 /// How long a local file must have gone unchanged for its readers to share its chunks
 /// ([`Handle::of_file`]): two changes in place within one tick of a file system's timestamps (a
-/// clock tick, one or two seconds on some file systems, such as FAT's 2 s) leave the file's size and
-/// times, and so its version, as they were.
+/// clock tick, one or two seconds on some file systems, such as FAT's 2 s) leave the file's size
+/// and times, and so its version, as they were.
 #[cfg(feature = "grib")]
 const SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -800,7 +801,8 @@ pub(crate) mod tests {
             insert(handle, 1, 0, DecodingResult::F64(vec![1.0]), (1, 1));
             assert!(claim(handle, 1, 0, |_| true).is_none(), "cached since it was missed");
             // Part of a band another read kept does not hold what this reader needs: it claims the
-            // band, so that the other readers missing the rest of it wait rather than decode it too.
+            // band, so that the other readers missing the rest of it wait rather than decode it
+            // too.
             let partial = claim(handle, 1, 0, |_| false).expect("a cached chunk that does not cover the rows");
             assert!(claim(handle, 1, 0, |_| false).is_none(), "claimed already");
             drop(partial);
