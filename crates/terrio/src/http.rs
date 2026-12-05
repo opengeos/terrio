@@ -511,6 +511,22 @@ fn validator_of(headers: &ureq::http::HeaderMap) -> Option<String> {
 /// What a validator taken from `Last-Modified` starts with ([`validator_of`]).
 const DATE_VALIDATOR: &str = "Last-Modified: ";
 
+/// Whether a response to a range request from the file's origin, with `status` and `validator`,
+/// shows that the file no longer has the validator `expected` its open saw. A whole file (200) in
+/// answer to `If-Range` (sent when `expected` is a strong `ETag`) means so (RFC 9110) unless it
+/// carries that tag, compared weakly (a server that ignores ranges, and may weaken the tag of a
+/// whole file); one with no validator, or with a date, is a change. Any other 200 or 206 shows a
+/// change when its validator differs from `expected` ([`validators_differ`]).
+fn shows_change(expected: Option<&str>, status: u16, validator: Option<&str>) -> bool {
+    let tag = |v: &str| !v.starts_with(DATE_VALIDATOR);
+    let if_range = expected.filter(|e| is_strong_tag(e));
+    match (status, if_range) {
+        (200, Some(sent)) => !validator.is_some_and(|v| tag(v) && v.trim_start_matches("W/") == sent),
+        (200 | 206, _) => validators_differ(expected, validator),
+        _ => false,
+    }
+}
+
 /// Whether a validator is a strong `ETag`, which `If-Range` may carry (RFC 9110: not a weak tag,
 /// nor a date, whose strength the client cannot tell).
 fn is_strong_tag(validator: &str) -> bool {
@@ -1086,19 +1102,13 @@ impl Client {
             let content_range = content_range_header.as_deref().and_then(content_range_total);
             let declared = header("content-length").and_then(|v| v.trim().parse::<u64>().ok());
             let validator = validator_of(response.headers());
-            // A range answered from the file's origin with another validator than expected: the
-            // file changed. A whole file in answer to `If-Range` means so (RFC 9110) unless it
-            // carries the very tag sent (a server that ignores ranges); a range or a whole file
-            // otherwise, when its validator differs. Checked before a whole file is refused as a
-            // server that ignores ranges, and its body is not read. Another origin's validators
-            // are its own, and its requests carry no `If-Range`.
-            let expected = self.expected_validator.as_deref();
-            let same_origin = origin(&self.response_url) == origin(&self.url);
-            let if_range = expected.is_some_and(is_strong_tag);
+            // A range answered from the file's origin in a way that shows the file changed
+            // ([`shows_change`]). Checked before a whole file is refused as a server that ignores
+            // ranges, and its body is not read. Another origin's validators are its own, and its
+            // requests carry no `If-Range`.
             if range.is_some()
-                && same_origin
-                && ((status == 200 && if_range && validator.as_deref() != expected)
-                    || (matches!(status, 200 | 206) && validators_differ(expected, validator.as_deref())))
+                && origin(&self.response_url) == origin(&self.url)
+                && shows_change(self.expected_validator.as_deref(), status, validator.as_deref())
             {
                 record_fetch(&self.url, &self.stats_name(), 0);
                 self.changed = true;
@@ -6289,6 +6299,24 @@ pub(crate) mod tests {
         assert!(!differ("\"1\"", &date("Sat, 05 Dec 2026 00:00:00 GMT")), "an entity tag and a date are not comparable");
         assert!(!differ("abc", &date("Sat, 05 Dec 2026 00:00:00 GMT")), "an unquoted entity tag is still a tag");
         assert!(!validators_differ(Some("\"1\""), None) && !validators_differ(None, None));
+    }
+
+    /// Catches a server that ignores ranges taken for a changed file, or a changed file taken for
+    /// one: a whole file in answer to `If-Range` with the tag sent, or its weak form, is no change;
+    /// with another tag, no validator or a date, it is. A range with another tag is a change.
+    #[test]
+    fn a_whole_file_in_answer_to_if_range_shows_a_change_unless_it_has_the_tag() {
+        let date = format!("{DATE_VALIDATOR}Sat, 05 Dec 2026 00:00:00 GMT");
+        let sent = Some("\"1\"");
+        assert!(!shows_change(sent, 200, Some("\"1\"")));
+        assert!(!shows_change(sent, 200, Some("W/\"1\"")), "a weakened tag");
+        assert!(shows_change(sent, 200, Some("\"2\"")));
+        assert!(shows_change(sent, 200, None), "no validator");
+        assert!(shows_change(sent, 200, Some(&date)), "a date");
+        assert!(shows_change(sent, 206, Some("\"2\"")));
+        assert!(!shows_change(sent, 206, None), "a range without a validator");
+        assert!(shows_change(Some("W/\"1\""), 206, Some("W/\"2\"")), "a weak tag, compared");
+        assert!(!shows_change(None, 200, Some("\"2\"")), "nothing expected");
     }
 
     /// Catches the process-wide cache holding parts of two versions of a file: a block stored
