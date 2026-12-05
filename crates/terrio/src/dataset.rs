@@ -2437,7 +2437,8 @@ impl VectorWriteOptions {
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] for a name no writer of the output takes, a name given twice
-    /// (names are case-insensitive), or a value its option refuses.
+    /// (names are case-insensitive), or a value its option refuses. The options are then left
+    /// as they were: none of the pairs is set.
     ///
     /// ```
     /// let mut options = terrio::VectorWriteOptions::default();
@@ -2452,15 +2453,17 @@ impl VectorWriteOptions {
         options: impl IntoIterator<Item = (K, V)>,
     ) -> Result<()> {
         let mut names = std::collections::HashSet::new();
+        let mut set = self.clone();
         for (key, value) in options {
             let key = key.as_ref();
             if !names.insert(key.to_ascii_uppercase()) {
                 return Err(Error::InvalidArgument(format!("duplicate layer creation option '{key}' (names are case-insensitive)")));
             }
-            if !self.set_creation_option(path, key, value.as_ref())? {
+            if !set.set_creation_option(path, key, value.as_ref())? {
                 return Err(Error::InvalidArgument(format!("unknown layer creation option '{key}'")));
             }
         }
+        *self = set;
         Ok(())
     }
 }
@@ -2896,6 +2899,7 @@ mod tests {
         tiles.set_creation_options("out.bin", [("MAXZOOM", "7")]).unwrap();
         assert_eq!(tiles.tiles.max_zoom, Some(7));
         let repeated = csv.set_creation_options("points.csv", [("SEPARATOR", "TAB"), ("separator", "PIPE")]).unwrap_err();
+        assert_eq!(csv.csv.separator, Some(b';'), "a refused set leaves the options as they were");
         assert!(repeated.to_string().contains("duplicate layer creation option 'separator'"), "{repeated}");
         // CSV's open options do nothing on a write: they are not layer creation options.
         let open_only = csv.set_creation_options("points.csv", [("X_POSSIBLE_NAMES", "lon")]).unwrap_err();
