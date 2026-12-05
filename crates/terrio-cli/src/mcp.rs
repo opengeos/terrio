@@ -809,9 +809,10 @@ mod tests {
             })
             .collect();
         times.sort();
-        // The old fixed 50 ms check put every call above 50 ms; 40 leaves room for a slow
-        // process start on a loaded runner.
-        assert!(times[2] < Duration::from_millis(40), "{times:?}");
+        // The old fixed 50 ms check put every call at 50 ms or more, so one call under it is
+        // proof enough; a bound on the median failed on a loaded runner whose process starts took
+        // 34 to 43 ms.
+        assert!(times[0] < Duration::from_millis(50), "{times:?}");
     }
 
     /// A tool call runs while the server answers other requests, and a cancelled one is killed
