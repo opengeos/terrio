@@ -1502,8 +1502,9 @@ file's geometry column as text only; use `AS_WKT` for files that GDAL should rea
 
 CSV/TSV writers write each geometry as WKT in a leading `WKT` column by default.
 A `.tsv` filename selects tab separators, including byte exports; `.csv` defaults
-to commas. An explicit CSV `SEPARATOR` option overrides the filename on Rust and
-CLI writes (`--lco SEPARATOR=COMMA|SEMICOLON|TAB|PIPE`).
+to commas. An explicit CSV `SEPARATOR` option overrides the filename on Rust, CLI,
+Python and JavaScript writes (`--lco SEPARATOR=COMMA|SEMICOLON|TAB|PIPE`; Python
+`options={"SEPARATOR": "SEMICOLON"}`; JavaScript `creationOptions: { SEPARATOR: "SEMICOLON" }`).
 
 When attribute names also form a recognized coordinate pair, such as `lon`/`lat`
 or `easting`/`northing`, the writer uses a distinct `__terrio_wkt` geometry column

@@ -531,6 +531,22 @@ impl VectorDriver {
         alias.or_else(|| Self::ALL.iter().copied().find(|d| d.name().eq_ignore_ascii_case(name)))
     }
 
+    /// Whether only vector data is written to `path` in `format` (a short name; by default the
+    /// path's extension): a vector format that is not also a raster one. Conversions check such an
+    /// output's layer creation options before reading the input; for an output a raster can be
+    /// written to as well (GeoPackage, PMTiles...), only once the input turns out to be vector data.
+    ///
+    /// ```
+    /// use terrio::formats::VectorDriver;
+    /// assert!(VectorDriver::is_vector_only_output(None, "points.csv"));
+    /// assert!(!VectorDriver::is_vector_only_output(None, "points.gpkg"));
+    /// assert!(!VectorDriver::is_vector_only_output(None, "dem.tif"));
+    /// ```
+    pub fn is_vector_only_output(format: Option<&str>, path: &str) -> bool {
+        format.map_or_else(|| Self::for_extension(path), Self::from_name).is_some()
+            && format.map_or_else(|| RasterDriver::for_extension(path), RasterDriver::from_name).is_none()
+    }
+
     /// The driver for a path's extension.
     pub fn for_extension(path: &str) -> Option<Self> {
         let lower = path.to_ascii_lowercase();

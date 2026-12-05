@@ -138,7 +138,22 @@ convert --oo` takes them (`HEADERS`, `FIELD_TYPES`, `HEADER_ROWS`, `FIRST_ROW` a
 see [GML open options](formats.md#gml-open-options); and `DATETIME`, `CRS`, `PAGE_SIZE`,
 `IGNORE_SCHEMA` and `OAPIF_*` limits for OAPIF);
 `write_vector`, `Layer.write`, `Layer.to_bytes`, `VectorDataset.write` and `convert` take
-`cityjson_version`, `citygml_version` and `citygml_lod0_surface` for CityJSON and CityGML writes.
+`cityjson_version`, `citygml_version` and `citygml_lod0_surface` for CityJSON and CityGML writes,
+and layer creation options in `options`, by their GDAL names, as `terrio convert --lco` takes
+them (`GEOMETRY`, `SEPARATOR` for CSV; `RFC7946`, `ID_FIELD`, `ID_TYPE` for GeoJSON;
+`GEOMETRY`, `HEADER_STYLE`, `FREEZE_HEADER`, `AUTOFILTER`, `COLUMN_WIDTH` and the date formats
+for XLSX; `MINZOOM`, `MAXZOOM`, `EXTENT`, `BUFFER`, `SIMPLIFICATION`... for vector tiles; see
+[`--lco`](cli.md#convert)). A name no writer of the output takes, or a name given twice (names
+are case-insensitive), raises `InvalidArgumentError`; as with `--lco`, outputs other than XLSX
+and vector tiles accept both the CSV and the GeoJSON names, and each applies to its own format
+only. On `convert`, `options` holds raster creation options for a raster input and layer
+creation options for a vector input:
+
+```python
+layer.write("points.csv", options={"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"})
+terrio.convert("parcels.gpkg", "parcels.csv", options={"GEOMETRY": "AS_EWKT"})
+```
+
 HEC-RAS geometry and plan HDF files (the package is built with the `hecras` feature) read as
 vector layers this way, with the results HEC-RAS stored joined by open options
 (see [HEC-RAS](hecras.md)):

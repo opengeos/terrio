@@ -191,11 +191,14 @@ fn stream_options(a: &Args) -> terrio::Result<Option<terrio::stream::ConvertOpti
     } else if a.minzoom.is_some() || a.maxzoom.is_some() {
         return Ok(None);
     }
-    for (k, v) in key_values(&a.creation_options)? {
-        let known = if tiles_out { write.tiles.set(k, v)? } else { write.csv.set(k, v)? || write.geojson.set(k, v)? };
-        if !known {
-            return Ok(None);
-        }
+    // An output only vector data is written to reports the options it refuses now, before the
+    // input is read; for other outputs the whole conversion reports them once the input turns
+    // out to be vector data.
+    let vector_only = VectorDriver::is_vector_only_output(a.format.as_deref(), &a.output);
+    match write.set_creation_options(&a.output, key_values(&a.creation_options)?) {
+        Err(e) if vector_only => return Err(e),
+        Err(_) => return Ok(None),
+        Ok(()) => {}
     }
     let options = terrio::stream::ConvertOptions { open, translate, write, ..Default::default() };
     Ok(terrio::stream::can_convert_stream(&a.input, &a.output, &options).then_some(options))
@@ -502,23 +505,7 @@ pub fn run(mut a: Args) -> terrio::Result<()> {
                 }
                 options.kmz.resources = kmz_resources(&a.kmz_resources)?;
             }
-            let xlsx_out = matches!(driver.or_else(|| VectorDriver::for_extension(&a.output)), Some(VectorDriver::XLSX));
-            let tiles_out = matches!(
-                driver.or_else(|| VectorDriver::for_extension(&a.output)),
-                Some(VectorDriver::MBTiles | VectorDriver::PMTiles | VectorDriver::MVT)
-            );
-            for (k, v) in key_values(&a.creation_options)? {
-                let known = if tiles_out {
-                    options.tiles.set(k, v)?
-                } else if xlsx_out {
-                    options.xlsx.set_creation(k, v)?
-                } else {
-                    options.csv.set(k, v)? || options.geojson.set(k, v)?
-                };
-                if !known {
-                    return Err(terrio::Error::InvalidArgument(format!("unknown layer creation option '{k}'")));
-                }
-            }
+            options.set_creation_options(&a.output, key_values(&a.creation_options)?)?;
             terrio::ops::vector_filter::write_vector_with_mode(&layers, &a.output, &options, a.vector.write_mode())
         }
     }
@@ -574,5 +561,26 @@ mod tests {
         assert_eq!(opts.write.tiles.max_zoom, Some(6));
         assert_eq!(opts.write.tiles.simplification, 1.0);
         assert_eq!(opts.write.tiles.conf.as_deref(), Some(conf.to_str().unwrap()));
+    }
+
+    /// A CSV output refuses a bad layer creation option before the input is read, as before the
+    /// options were shared with the bindings.
+    #[test]
+    fn stream_options_refuse_a_bad_csv_option_before_reading() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: super::Args,
+        }
+        for (lco, message) in [
+            (["GEOMETRY=BOGUS", "SEPARATOR=TAB"], "GEOMETRY"),
+            (["SEPARATOR=TAB", "separator=PIPE"], "duplicate layer creation option"),
+            (["NO_SUCH_OPTION=1", "SEPARATOR=TAB"], "unknown layer creation option"),
+        ] {
+            let cli = Cli::parse_from(["convert", "--lco", lco[0], "--lco", lco[1], "missing.geojson", "out.csv"]);
+            let e = super::stream_options(&cli.args).expect_err("refused");
+            assert!(e.to_string().contains(message), "{e}");
+        }
     }
 }

@@ -65,6 +65,19 @@ pub(crate) fn vector_write_options(driver: Option<&str>) -> PyResult<VectorWrite
     Ok(VectorWriteOptions { driver, ..Default::default() })
 }
 
+/// Vector write options from a driver name and layer creation options, as `--lco` sets them,
+/// for the output at `path`. Names are case-insensitive and must not repeat (see
+/// `VectorWriteOptions::set_creation_options`).
+pub(crate) fn layer_write_options(
+    driver: Option<&str>,
+    path: &str,
+    creation_options: Option<std::collections::BTreeMap<String, String>>,
+) -> PyResult<VectorWriteOptions> {
+    let mut options = vector_write_options(driver)?;
+    options.set_creation_options(path, creation_options.unwrap_or_default()).py()?;
+    Ok(options)
+}
+
 pub(crate) fn parse_cityjson_version(value: Option<&str>) -> PyResult<Option<terrio::CityJsonVersion>> {
     value.map(str::parse).transpose().py()
 }
@@ -422,11 +435,16 @@ fn write_netcdf_groups(
 ///     cityjson_version: CityJSON output: "1.1" or "2.0" (the default).
 ///     citygml_version: CityGML output: "2.0" or "3.0" (the default).
 ///     citygml_lod0_surface: CityGML 2.0 LoD 0 fallback: "footprint" or "roof-edge".
+///     options: Layer creation options, as GDAL names them and `terrio convert --lco` takes them
+///         (a mapping), such as CSV `{"GEOMETRY": "AS_XY", "SEPARATOR": "SEMICOLON"}`, GeoJSON
+///         `RFC7946`, XLSX `HEADER_STYLE` or vector tile `MAXZOOM`.
 ///
 /// Raises:
-///     InvalidArgumentError: If several layers go to a single-layer format.
+///     InvalidArgumentError: If several layers go to a single-layer format, or no writer of
+///         the output takes an option (outputs other than XLSX and vector tiles take the CSV
+///         and GeoJSON names, each for its own format).
 #[pyfunction]
-#[pyo3(signature = (data, path, driver=None, layer_name=None, crs=None, append=false, overwrite=false, *, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None))]
+#[pyo3(signature = (data, path, driver=None, layer_name=None, crs=None, append=false, overwrite=false, *, preserve_declared_geometry_type=false, preserve_fid=false, cityjson_version=None, citygml_version=None, citygml_lod0_surface=None, options=None))]
 #[allow(clippy::too_many_arguments)]
 fn write_vector(
     py: Python<'_>,
@@ -442,10 +460,11 @@ fn write_vector(
     cityjson_version: Option<&str>,
     citygml_version: Option<&str>,
     citygml_lod0_surface: Option<&str>,
+    options: Option<std::collections::BTreeMap<String, String>>,
 ) -> PyResult<()> {
     let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
     let layers = layers_from_object(data, Some(layer_name.unwrap_or(&stem)), crs)?;
-    let mut options = vector_write_options(driver)?;
+    let mut options = layer_write_options(driver, path, options)?;
     options.preserve_declared_geometry_type = preserve_declared_geometry_type;
     options.preserve_fid = preserve_fid;
     options.cityjson_version = parse_cityjson_version(cityjson_version)?;
@@ -490,8 +509,10 @@ fn write_vector(
 ///     append: Add the features to the layers of an existing output.
 ///     overwrite: Replace the layers of the same name in an existing output.
 ///     preserve_fid: GPKG: use feature IDs as primary keys. Conflicting keys raise an error.
-///     options: Raster creation options, as GDAL names them (a mapping or `(key, value)` pairs),
-///         such as COG `OVERVIEW_RESAMPLING`, `RESAMPLING` and `OVERVIEW_COUNT`.
+///     options: Creation options, as GDAL names them (a mapping or `(key, value)` pairs): for a
+///         raster, raster creation options (`terrio convert --co`), such as COG
+///         `OVERVIEW_RESAMPLING`, `RESAMPLING` and `OVERVIEW_COUNT`; for a vector dataset, layer
+///         creation options (`terrio convert --lco`), such as CSV `GEOMETRY` and `SEPARATOR`.
 ///     cityjson_version: CityJSON output: "1.1" or "2.0" (the default).
 ///     citygml_version: CityGML output: "2.0" or "3.0" (the default).
 ///     citygml_lod0_surface: CityGML 2.0 LoD 0 fallback: "footprint" or "roof-edge".
@@ -608,7 +629,7 @@ fn convert(
         Some(None) => None,
         _ => {
             let mut o = write_options(format, compress, tile_size, bigtiff)?;
-            o.creation_options = creation_options;
+            o.creation_options = creation_options.clone();
             o.overview_resampling = overview_resampling;
             Some(o)
         }
@@ -624,10 +645,28 @@ fn convert(
             Some(options)
         }
     };
+    // The layer creation options, set when the input is a vector dataset.
+    let layer_options = |o: &mut VectorWriteOptions| o.set_creation_options(dst, creation_options.iter().map(|(k, v)| (k, v)));
+    // An output only a vector dataset can be written to refuses its options before the input is
+    // read, whatever the input (a raster cannot be written there either). Outputs a raster can be
+    // written to as well check them once the input turns out to be a vector dataset, so a raster
+    // input to those reports its own errors.
+    if VectorDriver::is_vector_only_output(format, dst)
+        && let Some(o) = &vector_write
+    {
+        layer_options(&mut o.clone()).py()?;
+    }
     crate::with_warnings(py, || -> terrio::Result<()> {
         // Vector conversions between formats read and written as streams go a chunk of
-        // features at a time, in bounded memory.
-        if srcwin.is_none() && overview.is_none() && mode == WriteMode::Create && !terrio::tiles::is_archive(src) {
+        // features at a time, in bounded memory. Options a vector output refuses are reported
+        // when the input is read whole, below.
+        let mut stream_write = vector_write.clone().unwrap_or_default();
+        if srcwin.is_none()
+            && overview.is_none()
+            && mode == WriteMode::Create
+            && !terrio::tiles::is_archive(src)
+            && layer_options(&mut stream_write).is_ok()
+        {
             let stream = terrio::stream::ConvertOptions {
                 open: VectorOpenOptions {
                     layers: layers.clone().unwrap_or_default(),
@@ -635,7 +674,7 @@ fn convert(
                     ..Default::default()
                 },
                 translate: vector_options.clone(),
-                write: vector_write.clone().unwrap_or_default(),
+                write: stream_write,
                 ..Default::default()
             };
             if vector_write.is_some() && terrio::stream::can_convert_stream(src, dst, &stream) {
@@ -712,6 +751,7 @@ fn convert(
             Dataset::Vector(v) => {
                 let mut options = vector_write
                     .ok_or_else(|| terrio::Error::InvalidArgument(format!("unknown vector format '{}'", format.unwrap_or_default())))?;
+                layer_options(&mut options)?;
                 // A KML or KMZ output holds the shared styles; elsewhere each feature gets its style.
                 let output = options.driver.or_else(|| VectorDriver::for_extension(dst));
                 let source = if output.is_some_and(|d| d.holds_style_table()) {
