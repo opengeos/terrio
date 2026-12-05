@@ -224,7 +224,8 @@ def corrupt_restart(data, scan, marker, change):
     if change == "truncate":
         cut = ((restarts[marker - 1] + 2 if marker else body) + at) // 2
         # Never split a stuffed 0xFF 0x00 pair.
-        cut -= data[cut - 1] == 0xFF
+        if data[cut - 1] == 0xFF:
+            cut -= 1
         return data[:cut] + data[end:]
     out = bytearray(data)
     out[at + 1] = 0xD0 + ((data[at + 1] - 0xD0 + change) & 7)

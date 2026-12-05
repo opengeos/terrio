@@ -1313,7 +1313,8 @@ fn restart_resync_matches_libjpeg() {
     for name in &names {
         let jpg = std::fs::read(dir.join(format!("{name}.jpg"))).unwrap();
         let (w, h, expected) = read_rgb_png(&dir.join(format!("{name}.png")));
-        // Baseline files decode with the eager reader, progressive ones with the streaming one.
+        // `decode_file` takes the eager reader for baseline files and the streaming one for
+        // progressive files; `decode_streaming_bytes` takes the streaming reader for both.
         assert!(decode_file(&jpg).unwrap().data == expected, "{name}: decode_file");
         assert!(decode_streaming_bytes(&jpg, Color::Auto).unwrap().data == expected, "{name}: streaming");
         // Without its EOI, the file ends where libjpeg supplies one.
