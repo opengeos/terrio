@@ -18,7 +18,11 @@
 //! Bytes received: the headers, those messages, and the messages of the bands read. The open
 //! readers of a file share the bands they decode in the block cache, as those of a local file do
 //! ([`crate::block_cache`]): a band that one of them fetched and decoded is not fetched again by
-//! another while the cache holds it. A server that ignores ranges is read only if the file came
+//! another while the cache holds it. Only readers that saw the same version of the file share
+//! them: the file's validator (its `ETag`, else its `Last-Modified` date) as the open saw it is
+//! part of their key, and each request of a band checks it (sent in `If-Range` when it is a strong
+//! `ETag`, else compared with the response's): a band read after the file changed on its server
+//! fails rather than mix versions. A server that ignores ranges is read only if the file came
 //! whole with the first request (a small file): the rest of the reads are then served from it.
 
 use super::{Band, Head, Source, Store, be, grib1, header_with, normalize_units, read_head, try_vec};
@@ -46,6 +50,8 @@ impl Fetch {
     fn get(&self, at: usize, n: usize) -> Result<Vec<u8>> {
         match get(&self.fetcher, &self.remote, at, n) {
             Ok(data) => Ok(data),
+            // Not read from the open's reader either: the file is another version than its bytes.
+            Err(e) if self.fetcher.changed() => Err(e),
             Err(e) => {
                 // A server that ignores ranges: the reader has the file whole from its first
                 // request (it refuses a larger one), so this reads from memory.
@@ -130,8 +136,19 @@ fn get(fetcher: &ObjectFetcher, remote: &Remote, at: usize, n: usize) -> Result<
     Ok(data)
 }
 
-/// Opens a remote GRIB file to be read band by band.
+/// Opens a remote GRIB file to be read band by band. An open that finds the file changed on its
+/// server while it reads the headers ([`crate::http::file_changed`]: the process-wide cache held
+/// the first bytes of an older version, or the file was replaced during the open) is made again
+/// once, from the new version.
 pub(crate) fn open(remote: &Remote) -> Result<crate::LazyRaster> {
+    match open_once(remote) {
+        Err(e) if crate::http::is_file_changed(&e) => open_once(remote),
+        opened => opened,
+    }
+}
+
+/// [`open`], once.
+fn open_once(remote: &Remote) -> Result<crate::LazyRaster> {
     let normalize = normalize_units();
     let options = HttpOptions { block_size: BLOCK as u64, ..HttpOptions::from_env() };
     let mut reader = RangeReader::open_with(remote, options)?;
@@ -140,10 +157,15 @@ pub(crate) fn open(remote: &Remote) -> Result<crate::LazyRaster> {
     let mut first = vec![0u8; BLOCK.min(file_len)];
     reader.read_exact(&mut first)?;
     // Band requests go through the fetcher, which reads path-specific options anew for each: a
-    // band fetched with other settings than the reader's is not shared.
+    // band fetched with other settings than the reader's is not shared. They carry the file's
+    // validator as the open saw it, and fail when the file changed since: a band of another
+    // version is neither read under this header nor shared.
     let fetcher = ObjectFetcher::new();
     if let Some(key) = reader.cache_key() {
         fetcher.expect_key(key);
+    }
+    if let Some(validator) = reader.validator() {
+        fetcher.expect_validator(validator);
     }
     let fetch = Fetch { remote: remote.clone(), fetcher, reader: std::sync::Mutex::new(reader) };
     let find = |b: &[u8]| b.windows(8).position(|w| &w[..4] == b"GRIB" && (w[7] == 1 || w[7] == 2));
@@ -289,6 +311,80 @@ mod tests {
         crate::http::clear_cache();
         let mut third = crate::LazyRaster::open(&url).unwrap();
         assert_eq!(read(&mut third), 1, "a reader opened after the cache was cleared fetches band 2 again");
+    }
+
+    /// Catches a reader opened after its file was replaced on its server by one of the same length
+    /// given the bands that readers of the original decoded: the first reader reads band 2 of the
+    /// file as `ETag` "1" gives it; the file then has `ETag` "2", and the process-wide cache drops
+    /// the original's bytes as its eviction would (not as `clear_cache` does). A reader opened then
+    /// fetches band 2 itself.
+    #[test]
+    fn a_reader_of_another_version_of_a_remote_file_shares_none_of_its_bands() {
+        let _http = crate::http::cache_test_guard();
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
+        let (bytes, w, expected) = file_and_window();
+        let (base, served) = crate::http::tests::serve_versioned(bytes.clone(), "\"1\"");
+        let url = format!("{base}/f.grib2");
+        let read = |r: &mut crate::LazyRaster| {
+            let before = served.requests.load(Ordering::SeqCst);
+            assert_eq!(band_2(r, w).unwrap(), expected);
+            served.requests.load(Ordering::SeqCst) - before
+        };
+        let mut first = crate::LazyRaster::open(&url).unwrap();
+        assert_eq!(read(&mut first), 1, "band 2's message");
+        served.replace(bytes, "\"2\"");
+        crate::http::tests::evict_cached_files();
+        let mut second = crate::LazyRaster::open(&url).unwrap();
+        assert_eq!(read(&mut second), 1, "band 2 of the new version, fetched rather than shared");
+        let mut third = crate::LazyRaster::open(&url).unwrap();
+        assert_eq!(read(&mut third), 0, "shared with the reader of the same version");
+    }
+
+    /// Catches a band of a remote file read after the file changed on its server decoded under
+    /// the header of the version the reader opened: whether the open saw a strong `ETag` (sent in
+    /// `If-Range`), a weak one or a `Last-Modified` date (compared with the response's), the read
+    /// fails, and a reader opened afterwards reads the new version.
+    #[test]
+    fn a_band_read_after_its_remote_file_changed_fails() {
+        let _http = crate::http::cache_test_guard();
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
+        let (bytes, w, expected) = file_and_window();
+        let cases = [
+            ("\"1\"", "\"2\"", true),
+            ("W/\"1\"", "W/\"2\"", false),
+            ("Sat, 05 Dec 2026 00:00:00 GMT", "Sat, 05 Dec 2026 00:00:01 GMT", false),
+        ];
+        for (old, new, if_range) in cases {
+            crate::http::clear_cache();
+            let (base, served) = crate::http::tests::serve_versioned(bytes.clone(), old);
+            let url = format!("{base}/f.grib2");
+            let mut first = crate::LazyRaster::open(&url).unwrap();
+            assert_eq!(served.if_range.load(Ordering::SeqCst) > 0, if_range, "{old}: If-Range sent at open");
+            served.replace(bytes.clone(), new);
+            let error = band_2(&mut first, w).unwrap_err();
+            assert!(crate::http::is_file_changed(&error), "{old}: {error}");
+            let mut second = crate::LazyRaster::open(&url).unwrap();
+            assert_eq!(band_2(&mut second, w).unwrap(), expected, "{old}: a reader opened after the change");
+        }
+    }
+
+    /// Catches an open of a remote file failing, or mixing versions, when the process-wide cache
+    /// holds the first bytes of a version its server no longer has: the open finds the change
+    /// while it reads the headers past the first block, and reads the new version.
+    #[test]
+    fn an_open_over_cached_bytes_of_an_older_version_reads_the_new_one() {
+        let _http = crate::http::cache_test_guard();
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
+        let (bytes, w, expected) = file_and_window();
+        let (base, served) = crate::http::tests::serve_versioned(bytes.clone(), "\"1\"");
+        let url = format!("{base}/f.grib2");
+        let mut first = crate::LazyRaster::open(&url).unwrap();
+        assert_eq!(band_2(&mut first, w).unwrap(), expected);
+        served.replace(bytes, "\"2\"");
+        let mut second = crate::LazyRaster::open(&url).unwrap();
+        let before = served.requests.load(Ordering::SeqCst);
+        assert_eq!(band_2(&mut second, w).unwrap(), expected);
+        assert_eq!(served.requests.load(Ordering::SeqCst) - before, 1, "band 2 of the new version, not shared with the first reader");
     }
 
     /// Catches bands that came from another origin than the file's shared with the other readers

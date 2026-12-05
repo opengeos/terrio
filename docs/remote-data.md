@@ -427,9 +427,14 @@ that ignores ranges is refused for a file more than ten times the first request,
 it. What requests return is kept process-wide, as GDAL's `/vsicurl/` cache keeps it, so a file
 opened again costs no request for the bytes already read; entries are keyed by the URL and by the
 headers and credentials sent, so bytes fetched with a credential are never returned to an open
-without it. The headers and credentials a file's requests carry (path-specific options included)
-are read when it is opened, as GDAL's `/vsicurl/` handle reads its options when it is created: an
-option changed while a file is open applies to the next open, not to the open file's later reads.
+without it. Each entry records the file's validator (its `ETag`, else its `Last-Modified` date):
+bytes received with another validator replace the parts held, so an entry never holds parts of two
+versions of a file, and a reader does not take a part of another version than the one it opened.
+As with GDAL's cache, an open of a file whose first bytes are cached sends no request for them and
+so starts from the cached version; a remote GRIB open that then finds another version while reading
+its headers opens the new one. The headers and credentials a file's requests carry (path-specific
+options included) are read when it is opened, as GDAL's `/vsicurl/` handle reads its options when
+it is created: an option changed while a file is open applies to the next open, not to the open file's later reads.
 `terrio.clear_http_cache()` empties the cache (GDAL's `VSICurlClearCache`).
 
 Bodies fetched whole are capped: a JSON document at `CPL_JSON_MAX_SIZE` (GDAL's 100 MB), a page of
@@ -513,17 +518,22 @@ it too; a reader on a thread of a rayon pool decodes it itself. A band a read ke
 (larger than its share of the cache) is neither waited for nor shared that way: each reader that
 needs rows the cache does not hold decodes it. The open readers of a remote GRIB file share its bands in the same way
 when their requests carry the same credentials, headers and TLS settings (as the HTTP cache above
-keys a file) and the file has the same length, unless `terrio::http::clear_cache` ran between their
+keys a file), the file has the same length and the same validator (its `ETag`, else its
+`Last-Modified` date, as each open saw it), and `terrio::http::clear_cache` did not run between their
 opens or during one. A reader keeps its own bands from then on if, at open or later, a response it
 fetched came from another origin than the file's (a redirect), or a request it made carried other
 credentials, headers or TLS settings than its open's (path-specific options, read anew for each band
 fetched, changed), or if it reads under a STAC asset read policy. It shares none of the bands it
 fetched in that state. A read of a shared band runs the consent check a read of the file's cached
 bytes runs. Of N threads, each with its own dataset of a remote file, one fetches and decodes a band
-the others then read from the cache. A remote file replaced on its server by one of the same length
-while its readers are open is read by the readers opened then from the bands decoded of the
-original, until the cache is cleared or the last reader of it closes, even once the cache no longer
-holds the original's bytes.
+the others then read from the cache. A remote GRIB file replaced on its server while its readers
+are open is another version: a reader opened afterwards shares no band with them, and each band
+request of a reader carries the validator its open saw (in `If-Range` when it is a strong `ETag`,
+otherwise compared with the response's), so that a band read after the replacement fails with an
+error saying the file changed rather than be decoded under the original's header. Open the file
+again to read the new version. A server that sends neither an `ETag` nor a `Last-Modified` date
+gives nothing to compare: its readers of a file of the same length share bands across a replacement
+until the cache is cleared or the last reader of the original closes.
 When another file is renamed over a local file's path, an open reader goes on reading the original
 and a reader opened afterwards reads the replacement. A file changed in place is not snapshotted: a
 read may combine cached chunks of the old pixels with chunks decoded from the new ones. A GRIB
