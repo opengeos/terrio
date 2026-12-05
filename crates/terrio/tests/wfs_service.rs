@@ -131,6 +131,63 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                 if mode == "truncated" {
                     caps.truncate(caps.len() - 24);
                 }
+                // MapServer (wms.um.sopot.pl): `ms:` is declared only in DescribeFeatureType
+                // and the feature collection, not in the capabilities.
+                if matches!(mode, "unbound-prefix" | "unbound-prefix-foreign") {
+                    caps = caps.replace(r#" xmlns:t="urn:test""#, "");
+                }
+                // GeoServer (wms2.um.warszawa.pl): the workspace prefix is `wfs`, rebinding the
+                // prefix of the capabilities root to the workspace URI.
+                if mode == "workspace-wfs" {
+                    let ns = if version.starts_with('2') { "http://www.opengis.net/wfs/2.0" } else { "http://www.opengis.net/wfs" };
+                    caps = caps.replace(&format!(r#"xmlns:wfs="{ns}""#), r#"xmlns:wfs="urn:test""#).replace("<Name>t:", "<Name>wfs:");
+                }
+                // The same feature type names with `wfs` still bound to the WFS namespace.
+                if mode == "workspace-wfs-ogc" {
+                    caps = caps.replace("<Name>t:", "<Name>wfs:");
+                }
+                // `wfs` bound on each Name to the WFS namespace spelled with HTTPS.
+                if mode == "workspace-wfs-ogc-https" {
+                    caps = caps.replace("<Name>t:", r#"<Name xmlns:wfs="https://www.opengis.net/wfs/2.0">wfs:"#);
+                }
+                if matches!(mode, "count-default" | "capped-matched") {
+                    caps = caps.replace(
+                        r#"<ows:Constraint name="ImplementsResultPaging"><ows:DefaultValue>TRUE</ows:DefaultValue></ows:Constraint>"#,
+                        r#"<ows:Constraint name="CountDefault"><ows:NoValues/><ows:DefaultValue>3</ows:DefaultValue></ows:Constraint>"#,
+                    );
+                }
+                // A non-numeric default maximum listed first does not hide the numeric one.
+                if mode == "count-default" && version.starts_with('2') {
+                    caps = caps.replace(
+                        r#"<ows:Constraint name="CountDefault">"#,
+                        r#"<ows:Constraint name="DefaultMaxFeatures"><ows:NoValues/><ows:DefaultValue>unbounded</ows:DefaultValue></ows:Constraint><ows:Constraint name="CountDefault">"#,
+                    );
+                }
+                // MapServer's WFS 1.1 (OWS 1.0): the default maximum as a direct ows:Value.
+                if mode == "count-default" && version == "1.1.0" {
+                    caps = caps.replace(
+                        r#"<ows:Constraint name="CountDefault"><ows:NoValues/><ows:DefaultValue>3</ows:DefaultValue></ows:Constraint>"#,
+                        r#"<ows:Constraint name="DefaultMaxFeatures"><ows:Value>3</ows:Value></ows:Constraint>"#,
+                    );
+                }
+                // Paging listed only as AllowedValues, with no DefaultValue.
+                if mode == "paging-allowed-values" {
+                    caps = caps.replace(
+                        r#"<ows:Constraint name="ImplementsResultPaging"><ows:DefaultValue>TRUE</ows:DefaultValue></ows:Constraint>"#,
+                        r#"<ows:Constraint name="ImplementsResultPaging"><ows:AllowedValues><ows:Value>TRUE</ows:Value><ows:Value>FALSE</ows:Value></ows:AllowedValues></ows:Constraint>"#,
+                    );
+                }
+                // geoportal2 (EwMapa): WFS 2.0 without an ImplementsResultPaging constraint,
+                // ignoring STARTINDEX, its prefix declared on each Name.
+                if matches!(mode, "no-paging-constraint" | "repeat" | "repeat-capped" | "repeat-small-matched") {
+                    caps = caps
+                        .replace(
+                            r#"<ows:Constraint name="ImplementsResultPaging"><ows:DefaultValue>TRUE</ows:DefaultValue></ows:Constraint>"#,
+                            "",
+                        )
+                        .replace(r#" xmlns:t="urn:test""#, "")
+                        .replace("<FeatureType><Name>", r#"<FeatureType><Name xmlns:t="urn:test">"#);
+                }
                 caps
             } else if operation.eq_ignore_ascii_case("DescribeFeatureType") {
                 let name = if target.contains("empty") { "empty" } else { "roads" };
@@ -229,13 +286,20 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                 } else if matches!(mode, "exception" | "exception-status" | "retry-exception") {
                     r#"<ows:ExceptionReport xmlns:ows="http://www.opengis.net/ows"><ows:Exception><ows:ExceptionText>Layer unavailable</ows:ExceptionText></ows:Exception></ows:ExceptionReport>"#.into()
                 } else {
-                    let offset = if matches!(mode, "repeat" | "repeat-no-ids") {
+                    let offset = if matches!(mode, "repeat" | "repeat-no-ids" | "repeat-capped" | "repeat-small-matched") {
                         0
                     } else {
                         parameter(&target, "STARTINDEX").and_then(|s| s.parse().ok()).unwrap_or(0)
                     };
-                    let count =
-                        parameter(&target, "COUNT").or_else(|| parameter(&target, "MAXFEATURES")).and_then(|s| s.parse().ok()).unwrap_or(5);
+                    let mut count =
+                        parameter(&target, "COUNT").or_else(|| parameter(&target, "MAXFEATURES")).and_then(|s| s.parse().ok()).unwrap_or(
+                            // A server capping unpaged responses below its numberMatched.
+                            if matches!(mode, "repeat-capped" | "count-default") { 3 } else { 5 },
+                        );
+                    // Servers whose maximum of 3 also caps a larger requested COUNT.
+                    if matches!(mode, "count-default" | "capped-matched") {
+                        count = count.min(3);
+                    }
                     if mode == "dense" {
                         let features = (0..500)
                             .map(|i| {
@@ -296,6 +360,27 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                                 );
                             }
                         }
+                        if mode == "large-page" {
+                            // A trailing comment makes the page larger than any metadata document.
+                            data.push_str(&format!("<!--{}-->", " ".repeat(8000)));
+                        }
+                        // Every feature with the same name and rank: only gml:id and geometry differ.
+                        if mode == "same-attributes" {
+                            for i in 1..=5 {
+                                data = data
+                                    .replace(&format!("<t:name>point{i}</t:name>"), "<t:name>same</t:name>")
+                                    .replace(&format!("<t:rank>{i}</t:rank>"), "<t:rank>1</t:rank>");
+                            }
+                        }
+                        if mode == "repeat-small-matched" {
+                            data = data.replace(r#" numberMatched="5""#, r#" numberMatched="4""#);
+                        }
+                        if mode == "count-default" {
+                            data = data.replace(r#" numberMatched="5""#, "");
+                        }
+                        if mode == "srsname" && target.contains("6708") {
+                            data = data.replace("EPSG::4326", "EPSG::6708");
+                        }
                         if mode == "legacy-srs" {
                             data = data.replace("EPSG:4326", "http://www.opengis.net/gml/srs/epsg.xml#4326");
                         }
@@ -346,7 +431,7 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                         if mode == "no-features" {
                             data = page("empty", version, 0, 0);
                         }
-                        if mode == "wrong-namespace" {
+                        if matches!(mode, "wrong-namespace" | "unbound-prefix-foreign") {
                             data = data.replace("urn:test", "urn:other");
                         }
                         if mode == "namespace-alias" {
@@ -395,6 +480,12 @@ fn serve(version: &'static str, mode: &'static str) -> (String, Arc<Mutex<Vec<St
                             data = data
                                 .replace("<gml:Arc>", "<gml:Curve><gml:segments><gml:CubicSpline>")
                                 .replace("</gml:Arc>", "</gml:CubicSpline></gml:segments></gml:Curve>");
+                        }
+                        if mode == "restart-ids" {
+                            // A server numbering its identifiers per response: distinct pages share them.
+                            for i in offset + 1..=offset + count {
+                                data = data.replace(&format!(r#"gml:id="roads.{i}""#), &format!(r#"gml:id="roads.{}""#, i - offset));
+                            }
                         }
                         if mode == "repeat-no-ids" {
                             data = data.replace(r#"numberMatched="5""#, r#"numberMatched="4""#);
@@ -496,6 +587,8 @@ fn repeated_pages_and_service_exceptions_are_errors() {
         let (source, _) = serve("2.0.0", mode);
         let mut options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
         options.wfs.page_size = 2;
+        options.wfs.paging = Some(true);
+        options.wfs.paging_fallback = false;
         let error = terrio::open_vector(&source, &options).unwrap_err().to_string();
         assert!(error.contains(needle), "{error}");
     }
@@ -569,11 +662,27 @@ fn crs84_filters_keep_longitude_latitude_order() {
     }
 }
 
+/// Catches a page taken for a repeat by its identifiers alone: a server that numbers them per
+/// response returns distinct pages with the same identifiers, which are read as pages.
+#[test]
+fn pages_with_identifiers_numbered_per_response_are_not_repeats() {
+    let (source, _) = serve("2.0.0", "restart-ids");
+    let mut options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    options.set("WFS_PAGING", "YES").unwrap();
+    options.set("WFS_PAGE_SIZE", "2").unwrap();
+    options.wfs.paging_fallback = false;
+    let ds = terrio::open_vector(&source, &options).unwrap();
+    let names: Vec<_> = ds.layers[0].features.iter().map(|f| f.attributes[1].clone()).collect();
+    assert_eq!(names.len(), 5, "{names:?}");
+    assert_eq!(names[4], terrio::FieldValue::Text("point5".into()), "{names:?}");
+}
+
 #[test]
 fn repeated_pages_without_ids_are_refused() {
     let (source, _) = serve("2.0.0", "repeat-no-ids");
     let mut options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
     options.wfs.page_size = 2;
+    options.wfs.paging_fallback = false;
     let error = terrio::open_vector(&source, &options).unwrap_err();
     assert!(error.to_string().contains("STARTINDEX"), "{error}");
 }
@@ -961,4 +1070,339 @@ fn incompatible_multi_geometry_members_are_refused() {
             assert!(error.to_string().contains("geometry member"), "{mode}: {error}");
         }
     }
+}
+
+/// MapServer (wms.um.sopot.pl, `ms:dzialki`) declares `ms:` only in DescribeFeatureType and
+/// GetFeature. GDAL 3.13.3 reads it; the target namespace of the schema identifies the type.
+#[test]
+fn feature_type_prefixes_unbound_in_capabilities_use_the_schema_namespace() {
+    for (version, layer) in [("1.1.0", "t:roads"), ("1.1.0", "roads"), ("2.0.0", "roads")] {
+        let (source, _) = serve(version, "unbound-prefix");
+        assert_eq!(terrio::list_layers(&source).unwrap(), ["t:roads", "t:empty"]);
+        let options = VectorOpenOptions { layers: vec![layer.into()], ..Default::default() };
+        let ds = terrio::open_vector(&source, &options).unwrap();
+        assert_eq!(ds.layers[0].name, "t:roads");
+        assert_eq!(ds.layers[0].features.len(), 5, "{version} {layer}");
+    }
+    // The schema's target namespace binds the type: features in another namespace are refused.
+    let (source, _) = serve("2.0.0", "unbound-prefix-foreign");
+    let options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    let error = terrio::open_vector(&source, &options).unwrap_err();
+    assert!(error.to_string().contains("GetFeature returned a different feature namespace"), "{error}");
+}
+
+/// GeoServer (wms2.um.warszawa.pl, `wfs:dzialki`): the workspace prefix `wfs` rebinds the
+/// capabilities root, which GDAL 3.13.3 accepts by ignoring its namespace.
+#[test]
+fn capabilities_whose_wfs_prefix_names_a_workspace_are_read() {
+    for mode in ["workspace-wfs", "workspace-wfs-ogc", "workspace-wfs-ogc-https"] {
+        for version in ["1.1.0", "2.0.0"] {
+            let (source, _) = serve(version, mode);
+            let info = serde_json::to_value(terrio::info::info_path(&source, &Default::default()).unwrap()).unwrap();
+            assert_eq!(info["layers"][0]["name"], "wfs:roads", "{mode} {version}");
+            let options = VectorOpenOptions { layers: vec!["wfs:roads".into()], ..Default::default() };
+            let ds = terrio::open_vector(&source, &options).unwrap();
+            assert_eq!(ds.layers[0].features.len(), 5, "{mode} {version}");
+        }
+    }
+}
+
+/// geoportal2 (EwMapa) advertises no ImplementsResultPaging, as GDAL 3.13.3 requires before
+/// it pages a WFS 2 service: the default read is one request without STARTINDEX.
+#[test]
+fn unadvertised_paging_reads_one_unpaged_request() {
+    let (source, requests) = serve("2.0.0", "no-paging-constraint");
+    let options = VectorOpenOptions { layers: vec!["t:roads".into()], max_features: Some(3), ..Default::default() };
+    let ds = terrio::open_vector(&source, &options).unwrap();
+    assert_eq!(ds.layers[0].features.len(), 3);
+    let requests = requests.lock().unwrap();
+    let pages: Vec<_> = requests.iter().filter(|q| q.contains("REQUEST=GetFeature")).collect();
+    assert_eq!(pages.len(), 1, "{requests:?}");
+    assert!(pages[0].contains("COUNT=3") && !pages[0].contains("STARTINDEX"), "{requests:?}");
+}
+
+/// ImplementsResultPaging listed only as AllowedValues does not turn paging on: GDAL 3.13.3
+/// reads its DefaultValue alone.
+#[test]
+fn paging_listed_only_in_allowed_values_reads_one_unpaged_request() {
+    let (source, requests) = serve("2.0.0", "paging-allowed-values");
+    let options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    assert_eq!(terrio::open_vector(&source, &options).unwrap().layers[0].features.len(), 5);
+    let requests = requests.lock().unwrap();
+    let pages: Vec<_> = requests.iter().filter(|q| q.contains("REQUEST=GetFeature")).collect();
+    assert_eq!(pages.len(), 1, "{requests:?}");
+    assert!(!pages[0].contains("STARTINDEX") && !pages[0].contains("COUNT="), "{requests:?}");
+}
+
+/// A server that ignores STARTINDEX (geoportal2 with WFS_PAGING=YES) is read again with one
+/// unpaged request and a warning, unless WFS_PAGING_FALLBACK=NO.
+#[test]
+fn ignored_startindex_falls_back_to_one_unpaged_request() {
+    let (source, requests) = serve("2.0.0", "repeat");
+    let mut options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    assert!(options.set("WFS_PAGING", "YES").unwrap());
+    assert!(options.set("WFS_PAGE_SIZE", "2").unwrap());
+    terrio::warnings::take();
+    let ds = terrio::open_vector(&source, &options).unwrap();
+    let layer = &ds.layers[0];
+    assert_eq!(layer.features.len(), 5);
+    assert_eq!(layer.features.iter().map(|f| f.fid).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+    assert_eq!(layer.features[4].attributes[2], FieldValue::Integer(5));
+    assert!(terrio::warnings::take().iter().any(|w| w.contains("ignoring STARTINDEX") && w.contains("unpaged")));
+    let requests = requests.lock().unwrap();
+    let pages: Vec<_> = requests.iter().filter(|q| q.contains("REQUEST=GetFeature")).collect();
+    assert_eq!(pages.len(), 3, "{requests:?}");
+    assert!(!pages[2].contains("STARTINDEX") && !pages[2].contains("COUNT"), "{requests:?}");
+
+    // A feature limit bounds the unpaged request.
+    let (source, requests) = serve("2.0.0", "repeat");
+    let mut limited = options.clone();
+    limited.max_features = Some(3);
+    limited.skip_features = 1;
+    limited.wfs.page_size = 1;
+    let ds = terrio::open_vector(&source, &limited).unwrap();
+    assert_eq!(ds.layers[0].features.iter().map(|f| f.fid).collect::<Vec<_>>(), [1, 2, 3]);
+    assert!(requests.lock().unwrap().last().unwrap().contains("COUNT=4"));
+
+    // A repeated page that also overruns numberMatched (4, pages of 3) falls back instead of
+    // failing the range check first.
+    let (source, _) = serve("2.0.0", "repeat-small-matched");
+    let mut overrun = options.clone();
+    overrun.wfs.page_size = 3;
+    terrio::warnings::take();
+    assert_eq!(terrio::open_vector(&source, &overrun).unwrap().layers[0].features.len(), 5);
+    assert!(terrio::warnings::take().iter().any(|w| w.contains("ignoring STARTINDEX")));
+
+    // A capped unpaged response still warns, without suggesting paging.
+    let (source, _) = serve("2.0.0", "repeat-capped");
+    terrio::warnings::take();
+    assert_eq!(terrio::open_vector(&source, &options).unwrap().layers[0].features.len(), 3);
+    let warnings = terrio::warnings::take();
+    assert!(
+        warnings.iter().any(|w| w.contains("3 of 5") && w.contains("ignores STARTINDEX") && !w.contains("WFS_PAGING=YES")),
+        "{warnings:?}"
+    );
+
+    assert!(options.set("WFS_PAGING_FALLBACK", "NO").unwrap());
+    let (source, _) = serve("2.0.0", "repeat");
+    let error = terrio::open_vector(&source, &options).unwrap_err().to_string();
+    assert!(error.contains("ignores STARTINDEX") && error.contains("WFS_PAGING_FALLBACK"), "{error}");
+}
+
+/// WFS_VERSION replaces the VERSION of the GetCapabilities request, as GDAL's VERSION in the
+/// connection string does; a different answer is read with a warning.
+#[test]
+fn wfs_version_option_selects_the_requested_version() {
+    let (source, requests) = serve("1.1.0", "normal");
+    let mut options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    assert!(options.set("wfs_version", "1.1.0").unwrap());
+    let ds = terrio::open_vector(&format!("{source}&VERSION=2.0.0"), &options).unwrap();
+    assert_eq!(ds.layers[0].features.len(), 5);
+    let requests = requests.lock().unwrap();
+    assert!(requests[0].contains("REQUEST=GetCapabilities") && requests[0].contains("VERSION=1.1.0"), "{requests:?}");
+    assert!(!requests[0].contains("VERSION=2.0.0"), "{requests:?}");
+    assert!(requests.iter().filter(|q| q.contains("GetFeature")).all(|q| q.contains("VERSION=1.1.0")));
+    drop(requests);
+
+    let (source, _) = serve("1.1.0", "normal");
+    let mut other = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    other.set("WFS_VERSION", "2.0.0").unwrap();
+    terrio::warnings::take();
+    assert_eq!(terrio::open_vector(&source, &other).unwrap().layers[0].features.len(), 5);
+    assert!(terrio::warnings::take().iter().any(|w| w.contains("requested version 2.0.0")));
+    assert!(VectorOpenOptions::default().set("WFS_VERSION", "3.0.0").is_err());
+    let (source, requests) = serve("1.1.0", "normal");
+    let mut direct = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    direct.wfs.version = Some("1.1.0&x=1".into());
+    assert!(matches!(terrio::open_vector(&source, &direct), Err(terrio::Error::InvalidArgument(_))));
+    assert!(requests.lock().unwrap().is_empty());
+    // A directly assigned version is trimmed, as `set` trims it.
+    let (source, requests) = serve("1.1.0", "normal");
+    direct.wfs.version = Some(" 1.1.0 ".into());
+    assert_eq!(terrio::open_vector(&source, &direct).unwrap().layers[0].features.len(), 5);
+    let requests = requests.lock().unwrap();
+    assert!(requests.iter().all(|q| q.contains("VERSION=1.1.0") && !q.contains("%20")), "{requests:?}");
+}
+
+/// WFS_SRSNAME replaces the advertised default CRS in GetFeature, its BBOX and CRS checks.
+#[test]
+fn wfs_srsname_option_overrides_the_default_crs() {
+    // Through `set`, and assigned directly with surrounding spaces, which are trimmed alike.
+    for direct in [false, true] {
+        let (source, requests) = serve("2.0.0", "srsname");
+        let mut options = VectorOpenOptions {
+            layers: vec!["roads".into()],
+            spatial_filter: Some((100000.0, 200000.0, 300000.0, 400000.0)),
+            ..Default::default()
+        };
+        if direct {
+            options.wfs.srs_name = Some(" urn:ogc:def:crs:EPSG::6708 ".into());
+        } else {
+            assert!(options.set("WFS_SRSNAME", "urn:ogc:def:crs:EPSG::6708").unwrap());
+        }
+        let ds = terrio::open_vector(&source, &options).unwrap();
+        assert_eq!(ds.layers[0].crs_epsg(), Some(6708));
+        let requests = requests.lock().unwrap();
+        let page = requests.iter().find(|q| q.contains("REQUEST=GetFeature")).unwrap();
+        assert!(
+            page.contains("SRSNAME=urn%3Aogc%3Adef%3Acrs%3AEPSG%3A%3A6708&")
+                || page.ends_with("SRSNAME=urn%3Aogc%3Adef%3Acrs%3AEPSG%3A%3A6708"),
+            "{page}"
+        );
+        // EPSG:6708 is northing first, as the advertised URN form declares.
+        assert!(page.contains("BBOX=200000%2C100000%2C400000%2C300000%2Curn%3Aogc%3Adef%3Acrs%3AEPSG%3A%3A6708"), "{page}");
+        assert!(!page.contains("%20") && !page.contains('+'), "{page}");
+    }
+
+    // WFS 1.0 has no SRSNAME parameter and its BBOX carries no CRS, so it cannot follow the
+    // override, with or without a spatial filter.
+    for spatial_filter in [Some((10.0, 50.0, 12.0, 52.0)), None] {
+        let (source, requests) = serve("1.0.0", "normal");
+        let mut legacy = VectorOpenOptions { layers: vec!["roads".into()], spatial_filter, ..Default::default() };
+        legacy.set("WFS_SRSNAME", "EPSG:3857").unwrap();
+        let error = terrio::open_vector(&source, &legacy).unwrap_err();
+        assert!(matches!(error, terrio::Error::InvalidArgument(_)) && error.to_string().contains("WFS 1.0"), "{error}");
+        assert!(!requests.lock().unwrap().iter().any(|q| q.contains("GetFeature")));
+    }
+
+    // `set` refuses an unrecognized CRS at once; `open` refuses one assigned directly.
+    let mut bad = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    for value in ["not a crs", " "] {
+        let error = bad.set("WFS_SRSNAME", value).unwrap_err();
+        assert!(matches!(error, terrio::Error::InvalidArgument(_)) && error.to_string().contains("not a recognized CRS"), "{error}");
+    }
+    bad.wfs.srs_name = Some("not a crs".into());
+    let (source, requests) = serve("2.0.0", "normal");
+    assert!(matches!(terrio::open_vector(&source, &bad), Err(terrio::Error::InvalidArgument(_))));
+    assert!(requests.lock().unwrap().is_empty(), "refused before any request");
+}
+
+/// A WFS 2 service that advertises no paging, caps a response at its CountDefault and reports
+/// no numberMatched warns instead of returning a silently short layer.
+#[test]
+fn unpaged_responses_at_the_advertised_default_maximum_warn() {
+    // WFS 2 CountDefault, and MapServer's WFS 1.1 DefaultMaxFeatures as a direct ows:Value.
+    for version in ["2.0.0", "1.1.0"] {
+        let (source, requests) = serve(version, "count-default");
+        let options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+        terrio::warnings::take();
+        assert_eq!(terrio::open_vector(&source, &options).unwrap().layers[0].features.len(), 3, "{version}");
+        let warnings = terrio::warnings::take();
+        assert!(warnings.iter().any(|w| w.contains("returned 3 features, the service's default maximum")), "{version}: {warnings:?}");
+        assert_eq!(requests.lock().unwrap().iter().filter(|q| q.contains("REQUEST=GetFeature")).count(), 1);
+    }
+    // A COUNT that the client requested is not named a server cap, but a full page read with
+    // paging disabled and no total still warns: the page size itself may have cut the layer,
+    // whether it was set or left at its default.
+    for page_size in [Some("3"), None] {
+        let (source, _) = serve("2.0.0", "count-default");
+        let mut single = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+        single.set("WFS_PAGING", "NO").unwrap();
+        if let Some(size) = page_size {
+            single.set("WFS_PAGE_SIZE", size).unwrap();
+        }
+        assert_eq!(terrio::open_vector(&source, &single).unwrap().layers[0].features.len(), 3);
+        let warnings = terrio::warnings::take();
+        assert!(warnings.iter().any(|w| w.contains("default maximum") || w.contains("full page of 3")), "{page_size:?}: {warnings:?}");
+    }
+    // An explicit limit is not a truncation.
+    let (source, _) = serve("2.0.0", "count-default");
+    let limited = VectorOpenOptions { layers: vec!["roads".into()], max_features: Some(3), ..Default::default() };
+    terrio::open_vector(&source, &limited).unwrap();
+    assert!(!terrio::warnings::take().iter().any(|w| w.contains("default maximum")));
+}
+
+/// An explicit limit larger than a non-paging server's cap warns rather than returning the
+/// cap silently, with or without numberMatched; a limit the server meets does not.
+#[test]
+fn explicit_limits_above_a_server_cap_warn() {
+    for (mode, needle) in [("capped-matched", "returned 3 of 5 matching features"), ("count-default", "the service's default maximum")] {
+        let (source, requests) = serve("2.0.0", mode);
+        let options = VectorOpenOptions { layers: vec!["roads".into()], max_features: Some(5), ..Default::default() };
+        terrio::warnings::take();
+        assert_eq!(terrio::open_vector(&source, &options).unwrap().layers[0].features.len(), 3, "{mode}");
+        let warnings = terrio::warnings::take();
+        assert!(warnings.iter().any(|w| w.contains(needle)), "{mode}: {warnings:?}");
+        assert!(requests.lock().unwrap().iter().any(|q| q.contains("COUNT=5")), "{mode}");
+
+        let (source, _) = serve("2.0.0", mode);
+        let met = VectorOpenOptions { layers: vec!["roads".into()], max_features: Some(2), ..Default::default() };
+        assert_eq!(terrio::open_vector(&source, &met).unwrap().layers[0].features.len(), 2, "{mode}");
+        let warnings = terrio::warnings::take();
+        assert!(!warnings.iter().any(|w| w.contains("paging disabled")), "{mode}: {warnings:?}");
+    }
+}
+
+/// An unpaged response over the per-response cap names the option that reads it in pages.
+#[test]
+fn oversized_unpaged_responses_suggest_paging() {
+    let (source, _) = serve("2.0.0", "large-page");
+    let mut options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    options.wfs.paging = Some(false);
+    terrio::config::push_scope(std::collections::HashMap::from([("TERRIO_JSON_MAX_SIZE".into(), Some("6000".into()))]));
+    let result = terrio::open_vector(&source, &options);
+    terrio::config::pop_scope();
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("larger than the 6000 bytes allowed") && error.contains("set WFS_PAGING=YES"), "{error}");
+}
+
+/// Features returned for a BBOX that all lie outside it in the coordinates as read warn, so
+/// every caller of the reader learns why a spatial filter on the same box keeps none.
+#[test]
+fn bbox_matches_outside_the_box_as_read_warn() {
+    for (bbox, warns) in [((1000.0, 1000.0, 1001.0, 1001.0), true), ((-180.0, -90.0, 180.0, 90.0), false)] {
+        let (source, requests) = serve("2.0.0", "normal");
+        let options = VectorOpenOptions { layers: vec!["roads".into()], spatial_filter: Some(bbox), ..Default::default() };
+        terrio::warnings::take();
+        let read = terrio::open_vector(&source, &options).unwrap().layers[0].features.len();
+        let warnings = terrio::warnings::take();
+        assert!(requests.lock().unwrap().iter().any(|q| q.contains("BBOX=")), "{bbox:?}");
+        let warned = warnings.iter().any(|w| w.contains("intersects the BBOX"));
+        // The mock ignores BBOX, returning its five features either way.
+        assert_eq!(read, 5);
+        assert_eq!(warned, warns, "{bbox:?} {warnings:?}");
+    }
+    // Features without geometries say nothing about the axes: no warning.
+    let (source, _) = serve("2.0.0", "empty-geometry");
+    let options =
+        VectorOpenOptions { layers: vec!["roads".into()], spatial_filter: Some((1000.0, 1000.0, 1001.0, 1001.0)), ..Default::default() };
+    terrio::warnings::take();
+    assert_eq!(terrio::open_vector(&source, &options).unwrap().layers[0].features.len(), 5);
+    let warnings = terrio::warnings::take();
+    assert!(!warnings.iter().any(|w| w.contains("intersects the BBOX")), "{warnings:?}");
+}
+
+/// The WFS options apply to a WFS service, and a GML option beside them is refused by name
+/// before any request, as the service reader does not apply GML options.
+#[test]
+fn wfs_options_coexist_with_the_refusal_of_gml_options() {
+    let (source, requests) = serve("2.0.0", "normal");
+    let mut options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    assert!(options.set("WFS_VERSION", "2.0.0").unwrap());
+    assert!(options.set("WFS_SRSNAME", "urn:ogc:def:crs:EPSG::4326").unwrap());
+    assert_eq!(terrio::open_vector(&source, &options).unwrap().layers[0].features.len(), 5);
+    drop(requests);
+
+    let (source, requests) = serve("2.0.0", "normal");
+    assert!(options.set("SWAP_COORDINATES", "YES").unwrap());
+    let error = terrio::open_vector(&source, &options).unwrap_err();
+    assert!(error.to_string().contains("SWAP_COORDINATES") && error.to_string().contains("WFS"), "{error}");
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+/// Pages whose features share every text attribute but their gml:id are not repeats: features
+/// are compared by identifier, so a constant column such as a category code reads normally.
+#[test]
+fn pages_sharing_attributes_but_not_identifiers_are_not_repeats() {
+    let (source, requests) = serve("2.0.0", "same-attributes");
+    let mut options = VectorOpenOptions { layers: vec!["roads".into()], ..Default::default() };
+    options.set("WFS_PAGING", "YES").unwrap();
+    options.set("WFS_PAGE_SIZE", "2").unwrap();
+    terrio::warnings::take();
+    let ds = terrio::open_vector(&source, &options).unwrap();
+    assert_eq!(ds.layers[0].features.len(), 5);
+    assert!(ds.layers[0].features.iter().all(|f| f.attributes[1] == FieldValue::Text("same".into())));
+    let warnings = terrio::warnings::take();
+    assert!(!warnings.iter().any(|w| w.contains("repeats")), "{warnings:?}");
+    assert!(requests.lock().unwrap().iter().any(|q| q.contains("STARTINDEX=4")));
 }

@@ -1157,7 +1157,24 @@ pub(crate) fn uses_configured_credentials(remote: &Remote) -> bool {
 
 /// The error of a body over its cap.
 pub(crate) fn over_cap(url: &str, cap: u64) -> Error {
-    Error::Http(format!("{}: the response is larger than the {cap} bytes allowed", redact(url)))
+    over_cap_with_hint(url, cap, None)
+}
+
+/// The error of a body over its cap, followed by advice on avoiding it when there is some.
+///
+/// Args:
+///     url: The request URL, redacted in the message.
+///     cap: The largest accepted body in bytes.
+///     hint: Advice appended to the message, if any.
+///
+/// Returns:
+///     An [`Error::Http`] describing the oversized response.
+pub(crate) fn over_cap_with_hint(url: &str, cap: u64, hint: Option<&str>) -> Error {
+    let message = format!("{}: the response is larger than the {cap} bytes allowed", redact(url));
+    Error::Http(match hint {
+        Some(hint) => format!("{message}; {hint}"),
+        None => message,
+    })
 }
 
 thread_local! {

@@ -1278,7 +1278,20 @@ identified as WFS, rather than GML feature data.
 terrio info 'WFS:https://example.org/ows' --json
 terrio info 'WFS:https://example.org/ows' --layer 'namespace:roads'
 terrio convert 'WFS:https://example.org/ows' roads.gpkg --layer 'namespace:roads' --oo WFS_PAGE_SIZE=500
+terrio convert 'WFS:https://example.org/ows' parcels.csv -f CSV --lco GEOMETRY=AS_WKT --layer parcels --limit 3
+terrio convert 'WFS:https://example.org/ows' parcels.gpkg --layer parcels --spat 2066000 7253000 2068000 7255000 \
+    --oo WFS_VERSION=1.1.0 --oo WFS_SRSNAME=EPSG:3857
 ```
+
+The CLI's `--limit` becomes the request's `COUNT` (WFS 2) or `MAXFEATURES` (WFS 1) unless
+`--where`, `--sql` or `--spat` has to see the features first. `--spat`, in the layer's CRS,
+becomes its `BBOX` unless `--sql`, `--spat-srs` or `--s-srs` is given. The features are still
+filtered locally afterwards, including by any `--where`. Some MapServer services label
+northing-first coordinates with a short `EPSG:` code, so they are read northing first, as GDAL
+reads them, and the local filter then keeps none of the features the server matched;
+the reader warns when no returned feature intersects the box. In Rust and Python,
+`VectorOpenOptions.max_features` and `spatial_filter` set them.
+`info` and `list_layers` take a version from a `VERSION` parameter in the endpoint URL.
 
 A service summary and `list_layers` fetch capabilities only. JSON summaries have
 `metadata_only: true` and null feature counts, not zero; fields are empty until a
@@ -1296,15 +1309,21 @@ same options as CLI/MCP `--oo`:
 | Option | Default | Behavior |
 | --- | --- | --- |
 | `WFS_PAGE_SIZE` | 1000 | Positive feature count requested per page. |
-| `WFS_PAGING` | automatic | WFS 2 pages unless the service disables paging; WFS 1 reads one response. `YES` also requests the WFS 1 vendor paging extension; `NO` requests a single page. |
+| `WFS_PAGING` | automatic | WFS 2 pages when the service advertises `ImplementsResultPaging`, as GDAL 3.13.3 does; otherwise, and for WFS 1, one response is read. That response holds the whole layer, so a layer whose response exceeds the 64 MiB response limit fails with an error suggesting `WFS_PAGING=YES` or a narrower read. A server that caps it without reporting a total or default maximum returns fewer features without a warning. `YES` pages anyway and also requests the WFS 1 vendor paging extension; `NO` requests a single page of `WFS_PAGE_SIZE`, and a full one without a total warns. |
+| `WFS_PAGING_FALLBACK` | `YES` | When a page repeats the previous one because the server ignores `STARTINDEX`, warn and read the layer again with one unpaged request. `NO` makes the repeat an error. |
 | `WFS_MAX_VECTOR_BYTES` | 1073741824 | Positive retained-data estimate across selected layers, including dense attribute cells. |
+| `WFS_VERSION` | the service's | `1.0.0`, `1.1.0`, `2.0.0` or `2.0.2`, requested in GetCapabilities and replacing a `VERSION` in the URL, like GDAL's `VERSION` in the connection string. A service that answers with another version is read with a warning. |
+| `WFS_SRSNAME` | each layer's default CRS | The `SRSNAME` of GetFeature requests, also used for their `BBOX` and to check returned geometries, such as `urn:ogc:def:crs:EPSG::2180` or `EPSG:4326`. It needs WFS 1.1 or 2.0: WFS 1.0 GetFeature has no `SRSNAME` parameter and its `BBOX` carries no CRS, so a WFS 1.0 read refuses it. |
 
 WFS 1 services can cap an unpaged response; enable paging only if the server
 supports it. WFS 1 `numberOfFeatures` describes the returned page, so it is not
 used as a total matching count. With paging disabled explicitly, the single response is limited to
 `WFS_PAGE_SIZE` returned features unless a feature limit is supplied. Skip is
 included in the requested count. An advertised matching count larger than an
-unpaged read produces a warning when no explicit feature limit was requested.
+unpaged read produces a warning when no explicit feature limit was requested, or when the
+response is shorter than the limit. Without a matching count, an unpaged response as large
+as the advertised default maximum (WFS 2 `CountDefault`, MapServer's `DefaultMaxFeatures`)
+and shorter than any requested count also produces a warning.
 Pages are retained in memory, with fallible
 allocation checks. Each feature response is capped at 64 MiB and metadata at
 16 MiB, also respecting `TERRIO_JSON_MAX_SIZE`. These limits bound individual
@@ -1313,9 +1332,15 @@ preflights a workspace estimate of 64 times the response size plus retained data
 checking usable memory and virtual address space. A 64 MiB feature page therefore
 requires a 4 GiB workspace estimate and may be refused before reaching its byte cap.
 On platforms where allocations commit backing storage, this temporary reservation
-also requires that commit capacity. Service errors,
-malformed XML and repeated pages are errors. Spatial filters use the advertised
+also requires that commit capacity. Service errors and
+malformed XML are errors. Spatial filters use the advertised
 CRS and authority axis order; CRS84 keeps longitude first.
+
+Feature type names are matched as GDAL 3.13.3 matches them, by name. A prefix that the
+capabilities do not bind (MapServer declares `ms:` only in DescribeFeatureType and its
+feature collections), or bind to an OGC namespace (a GeoServer workspace named `wfs`),
+takes the target namespace of DescribeFeatureType, which the returned features must use.
+The namespace of the capabilities root is not checked, since such a workspace rebinds it.
 
 This driver reads inline GML 2/3/3.2 simple features. Local scalar restrictions
 and feature-type extensions are resolved with a maximum derivation depth of 256.

@@ -97,7 +97,20 @@ struct Service {
     feature_url: String,
     schema_url: String,
     paging: Option<bool>,
+    /// The advertised default maximum of a response: WFS 2 `CountDefault`, or the
+    /// `DefaultMaxFeatures` of MapServer's WFS 1.1.
+    count_default: Option<usize>,
     types: Vec<FeatureType>,
+}
+
+/// A namespace of the OGC service and encoding schemas (WFS, WMS, OWS, GML, OGC filter, FES)
+/// under `www.opengis.net`, over HTTP or HTTPS, which no feature type defines.
+fn is_ogc_namespace(uri: &str) -> bool {
+    let rest = uri.strip_prefix("http://www.opengis.net/").or_else(|| uri.strip_prefix("https://www.opengis.net/"));
+    rest.is_some_and(|rest| {
+        let family = rest.split('/').next().unwrap_or(rest);
+        matches!(family, "wfs" | "ows" | "gml" | "ogc" | "fes" | "wms")
+    })
 }
 
 fn safe_url(url: &str) -> std::borrow::Cow<'_, str> {
@@ -214,14 +227,20 @@ fn parse_xml(bytes: &[u8], retained: usize) -> Result<Element> {
     Ok(root)
 }
 
-fn fetch(url: &str, cap: u64) -> Result<Vec<u8>> {
+/// Fetches `url`, refusing a body larger than `cap`.
+///
+/// Args:
+///     url: The request URL.
+///     cap: The largest accepted body, further bounded by the JSON size limit.
+///     over_cap_hint: Advice appended to the error for an oversized body, if any.
+fn fetch(url: &str, cap: u64, over_cap_hint: Option<&str>) -> Result<Vec<u8>> {
     use std::io::Read;
     let cap = cap.min(crate::http::json_max_size());
     crate::http::with_reader_status(&Remote::Url(url.into()), true, |status, reader| {
         let mut bytes = Vec::new();
         reader.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > cap {
-            return Err(crate::http::over_cap(url, cap));
+            return Err(crate::http::over_cap_with_hint(url, cap, over_cap_hint));
         }
         if !(200..300).contains(&status) {
             return Err(if super::is_exception(&bytes) {
@@ -234,40 +253,48 @@ fn fetch(url: &str, cap: u64) -> Result<Vec<u8>> {
     })
 }
 
-fn capabilities_url(source: &str) -> Result<String> {
+fn capabilities_url(source: &str, version: Option<&str>) -> Result<String> {
     if !(source.starts_with("https://") || source.starts_with("http://")) {
         return Err(Error::InvalidArgument("WFS requires an HTTP(S) endpoint".into()));
     }
-    Ok(if parameter(source, "request").is_some_and(|value| value.eq_ignore_ascii_case("GetCapabilities")) {
-        source.to_string()
-    } else {
-        let mut values = vec![("SERVICE", "WFS".into()), ("REQUEST", "GetCapabilities".into())];
-        if let Some(version) = parameter(source, "version") {
-            values.push(("VERSION", version.into()));
+    let capabilities = parameter(source, "request").is_some_and(|value| value.eq_ignore_ascii_case("GetCapabilities"));
+    Ok(match version {
+        // WFS_VERSION replaces a VERSION the URL carries, as GDAL 3.13.3's VERSION in the
+        // connection string selects the version it requests.
+        Some(version) => {
+            request_url(source, &[("SERVICE", "WFS".into()), ("REQUEST", "GetCapabilities".into()), ("VERSION", version.into())])
         }
-        request_url(source, &values)
+        None if capabilities => source.to_string(),
+        None => {
+            let mut values = vec![("SERVICE", "WFS".into()), ("REQUEST", "GetCapabilities".into())];
+            if let Some(version) = parameter(source, "version") {
+                values.push(("VERSION", version.into()));
+            }
+            request_url(source, &values)
+        }
     })
 }
 
 pub(crate) fn capabilities_head(source: &str, maximum: u64) -> Result<Vec<u8>> {
-    let url = capabilities_url(source)?;
+    let url = capabilities_url(source, None)?;
     crate::drivers::vector::featureservice::query_head(&Remote::Url(url), maximum)
 }
 
 impl Service {
-    fn load(source: &str) -> Result<Self> {
-        let url = capabilities_url(source)?;
-        let root = parse_xml(&fetch(&url, METADATA_CAP)?, 0)?;
+    fn load(source: &str, requested_version: Option<&str>) -> Result<Self> {
+        let url = capabilities_url(source, requested_version)?;
+        let root = parse_xml(&fetch(&url, METADATA_CAP, None)?, 0)?;
         if root.name != "WFS_Capabilities" {
             return Err(invalid(format!("expected WFS_Capabilities at {}, got {}", safe_url(source), root.name)));
         }
-        let ns = root.namespace(&root.prefix);
-        if !matches!(ns, Some("http://www.opengis.net/wfs" | "http://www.opengis.net/wfs/2.0")) {
-            return Err(invalid("capabilities have no WFS namespace"));
-        }
+        // The root's namespace is not checked, as GDAL 3.13.3 ignores it: a GeoServer workspace
+        // whose prefix is `wfs` rebinds the prefix of the capabilities elements to its own URI.
         let version = root.attr("version").ok_or_else(|| invalid("capabilities have no version"))?.to_string();
-        if !matches!(version.as_str(), "1.0.0" | "1.1.0" | "2.0.0" | "2.0.2") {
+        if !super::VERSIONS.contains(&version.as_str()) {
             return Err(Error::Unsupported(format!("WFS: version {version} is not supported")));
+        }
+        if let Some(requested) = requested_version.filter(|requested| *requested != version) {
+            crate::warnings::warn(format!("WFS: requested version {requested}, the service answered with version {version}"));
         }
         let feature_url = operation_endpoint(&root, "GetFeature", source);
         let schema_url = operation_endpoint(&root, "DescribeFeatureType", source);
@@ -305,34 +332,47 @@ impl Service {
                 .filter(|b| b.iter().all(|v| v.is_finite()) && b[0] <= b[2] && b[1] <= b[3]);
             let namespace = if let Some((prefix, _)) = name.split_once(':') {
                 let node = item.child("Name").ok_or_else(|| invalid("feature type has no Name"))?;
-                Some(
-                    node.namespace(prefix)
-                        .or_else(|| item.namespace(prefix))
-                        .or_else(|| list.namespace(prefix))
-                        .or_else(|| root.namespace(prefix))
-                        .filter(|uri| !uri.is_empty())
-                        .ok_or_else(|| invalid(format!("feature type {name} has an unbound namespace prefix")))?
-                        .to_string(),
-                )
+                // MapServer declares the `ms` prefix only in DescribeFeatureType and GetFeature,
+                // and a GeoServer workspace named `wfs` shares its prefix with the service's
+                // elements. Neither binding identifies the feature type: DescribeFeatureType's
+                // target namespace then does, as GDAL 3.13.3 matches feature types by name.
+                node.namespace(prefix)
+                    .or_else(|| item.namespace(prefix))
+                    .or_else(|| list.namespace(prefix))
+                    .or_else(|| root.namespace(prefix))
+                    .filter(|uri| !uri.is_empty() && !is_ogc_namespace(uri))
+                    .map(str::to_string)
             } else {
                 item.child("Name")
                     .and_then(|node| node.namespace(""))
                     .or_else(|| item.namespace(""))
                     .or_else(|| list.namespace(""))
                     .or_else(|| root.namespace(""))
-                    .filter(|uri| !uri.is_empty() && !matches!(*uri, "http://www.opengis.net/wfs" | "http://www.opengis.net/wfs/2.0"))
+                    .filter(|uri| !uri.is_empty() && !is_ogc_namespace(uri))
                     .map(str::to_string)
             };
             types.push(FeatureType { name, namespace, title: item.child_text("Title").map(str::to_string), srs, wgs84: bbox });
         }
         let mut constraints = Vec::new();
         root.find_all("Constraint", &mut constraints);
+        // GDAL 3.13.3 (DetectSupportPagingWFS2) reads only DefaultValue: a constraint listing
+        // AllowedValues alone does not turn paging on.
         let paging = constraints
             .iter()
             .find(|n| n.attr("name") == Some("ImplementsResultPaging"))
             .and_then(|n| n.child_text("DefaultValue"))
             .map(|v| v.eq_ignore_ascii_case("true") || v == "1");
-        Ok(Self { source: source.to_string(), version, feature_url, schema_url, paging, types })
+        let count_default = constraints
+            .iter()
+            .filter(|n| matches!(n.attr("name"), Some("CountDefault" | "DefaultMaxFeatures")))
+            // The first constraint with a positive count: one saying `unbounded` does not hide it.
+            .find_map(|n| {
+                n.child_text("DefaultValue")
+                    .or_else(|| n.child_text("Value"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .filter(|n| *n > 0)
+            });
+        Ok(Self { source: source.to_string(), version, feature_url, schema_url, paging, count_default, types })
     }
 
     fn info(&self) -> ServiceInfo {
@@ -372,10 +412,10 @@ impl Service {
 }
 
 pub(crate) fn info(source: &str) -> Result<ServiceInfo> {
-    Ok(Service::load(source)?.info())
+    Ok(Service::load(source, None)?.info())
 }
 pub(crate) fn list_layers(source: &str) -> Result<Vec<String>> {
-    Ok(Service::load(source)?.types.into_iter().map(|t| t.name).collect())
+    Ok(Service::load(source, None)?.types.into_iter().map(|t| t.name).collect())
 }
 
 pub(crate) fn feature_exception(bytes: &[u8]) -> Error {
@@ -592,25 +632,34 @@ fn validate_simple(
 
 fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptions, budget: &mut Budget) -> Result<Layer> {
     let schema_kvp = service.request("DescribeFeatureType", feature);
-    let schema = parse_xml(&fetch(&request_url(&service.schema_url, &schema_kvp), METADATA_CAP)?, budget.used)?;
+    let schema = parse_xml(&fetch(&request_url(&service.schema_url, &schema_kvp), METADATA_CAP, None)?, budget.used)?;
     if schema.name != "schema" {
         return Err(invalid("DescribeFeatureType did not return an XML schema"));
     }
-    let namespace = feature.namespace.as_deref().or_else(|| schema.attr("targetNamespace"));
-    if feature.namespace.as_deref().is_some_and(|ns| schema.attr("targetNamespace") != Some(ns)) {
+    let target_namespace = schema.attr("targetNamespace").filter(|uri| !uri.is_empty());
+    // A prefix unbound in the capabilities (MapServer's `ms`) takes DescribeFeatureType's
+    // target namespace; without one, the first returned feature's namespace binds the rest.
+    let mut namespace: Option<String> = feature.namespace.clone().or_else(|| target_namespace.map(str::to_string));
+    let mut namespace_known = namespace.is_some() || !feature.name.contains(':');
+    if feature.namespace.as_deref().is_some_and(|ns| target_namespace != Some(ns)) {
         return Err(invalid("DescribeFeatureType returned a different feature namespace"));
     }
-    let mut expected_crs = feature.srs.as_deref().and_then(|s| gml::parse_srs_name(s).ok());
+    // WFS_SRSNAME replaces the advertised default CRS in requests, bounding boxes and checks.
+    let srs_name = options.wfs.checked_srs_name()?.or(feature.srs.as_deref());
+    let mut expected_crs = srs_name.and_then(|s| gml::parse_srs_name(s).ok());
     let model = gml::ApplicationSchema::compile(&schema, feature.name.rsplit(':').next().unwrap_or(&feature.name))?;
-    let mut layer = empty_layer(&feature.name, &model, feature.srs.as_deref());
+    let mut layer = empty_layer(&feature.name, &model, srs_name);
     budget.charge(layer_bytes(&layer))?;
     if options.max_features == Some(0) {
         return Ok(layer);
     }
-    let paging = options.wfs.paging.unwrap_or(service.version.starts_with('2') && service.paging != Some(false));
+    let budget_start = budget.used;
+    // GDAL 3.13.3 pages WFS 2 only when the service advertises ImplementsResultPaging.
+    let mut paging = options.wfs.paging.unwrap_or(service.version.starts_with('2') && service.paging == Some(true));
     let single_page = options.wfs.paging == Some(false);
     let mut offset = if paging { options.skip_features } else { 0 };
     let mut previous_range: Option<(usize, usize)> = None;
+    let mut fell_back = false;
     loop {
         let mut kvp = service.request("GetFeature", feature);
         let remaining = options.max_features.map(|n| n.saturating_sub(layer.features.len()));
@@ -627,16 +676,16 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
         if paging {
             kvp.push(("STARTINDEX", offset.to_string()));
         }
-        if let Some(srs) = &feature.srs {
-            kvp.push(("SRSNAME", srs.clone()));
+        if let Some(srs) = srs_name {
+            kvp.push(("SRSNAME", srs.to_string()));
         }
         if let Some((xmin, ymin, xmax, ymax)) = options.spatial_filter {
             let swap = !service.version.starts_with("1.0")
-                && feature.srs.as_deref().is_some_and(gml::authority_axis_order)
-                && feature.srs.as_deref().and_then(|s| gml::parse_srs_name(s).ok()).is_some_and(|s| s.has_north_east_axis_order());
+                && srs_name.is_some_and(gml::authority_axis_order)
+                && srs_name.and_then(|s| gml::parse_srs_name(s).ok()).is_some_and(|s| s.has_north_east_axis_order());
             let mut bbox = if swap { format!("{ymin},{xmin},{ymax},{xmax}") } else { format!("{xmin},{ymin},{xmax},{ymax}") };
             if !service.version.starts_with("1.0")
-                && let Some(srs) = &feature.srs
+                && let Some(srs) = srs_name
             {
                 bbox.push(',');
                 bbox.push_str(srs);
@@ -644,7 +693,15 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
             kvp.push(("BBOX", bbox));
         }
         let url = request_url(&service.feature_url, &kvp);
-        let bytes = fetch(&url, PAGE_CAP)?;
+        // An unpaged read of a large layer can exceed the per-response cap.
+        let hint = match (paging, fell_back) {
+            (true, _) => None,
+            (false, true) => Some("the server ignores STARTINDEX; narrow the read with a spatial filter or feature limit"),
+            (false, false) => {
+                Some("narrow it with a spatial filter or feature limit, or set WFS_PAGING=YES if the server honors STARTINDEX")
+            }
+        };
+        let bytes = fetch(&url, PAGE_CAP, hint)?;
         let (mut page, matched) = if bytes.iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|b| *b == b'{') {
             return Err(Error::Unsupported("WFS: this service returned GeoJSON instead of GML; open its GetFeature URL directly".into()));
         } else {
@@ -679,7 +736,11 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
                             .or_else(|| member.namespace(prefix))
                             .or_else(|| root.namespace(prefix))
                             .filter(|s| !s.is_empty());
-                        if actual != namespace {
+                        if !namespace_known {
+                            namespace = actual.map(str::to_string);
+                            namespace_known = true;
+                        }
+                        if actual != namespace.as_deref() {
                             return Err(invalid("GetFeature returned a different feature namespace"));
                         }
                         validate_simple(
@@ -699,7 +760,7 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
                 }
                 layers.remove(0)
             } else {
-                empty_layer(&feature.name, &model, feature.srs.as_deref())
+                empty_layer(&feature.name, &model, srs_name)
             };
             (page, matched)
         };
@@ -714,21 +775,42 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
             }
             break;
         }
-        if paging && matched.is_some_and(|total| offset.saturating_add(page.features.len()) > total) {
-            return Err(invalid("numberMatched is smaller than the returned feature range"));
-        }
         if paging
             && previous_range.is_some_and(|(start, len)| {
                 len == page.features.len()
                     && layer.features[start..start + len].iter().zip(&page.features).all(|(a, b)| {
+                        // Attribute 0 is always gml_id (`empty_layer`): features are compared by
+                        // their identifiers and geometries (a server may number its identifiers
+                        // per response), and in full only when the server gives no identifiers.
                         match (a.attributes.first(), b.attributes.first()) {
-                            (Some(FieldValue::Text(a)), Some(FieldValue::Text(b))) => a == b,
+                            (Some(FieldValue::Text(x)), Some(FieldValue::Text(y))) => x == y && a.geometry == b.geometry,
                             _ => a.attributes == b.attributes && a.geometry == b.geometry,
                         }
                     })
             })
         {
-            return Err(invalid(format!("page at offset {offset} repeats the previous page; the server ignores STARTINDEX")));
+            if !options.wfs.paging_fallback {
+                return Err(invalid(format!(
+                    "page at offset {offset} repeats the previous page; the server ignores STARTINDEX (WFS_PAGING_FALLBACK=YES reads it unpaged)"
+                )));
+            }
+            crate::warnings::warn(format!(
+                "WFS: {} repeats the previous page at offset {offset}, ignoring STARTINDEX; reading it again with one unpaged request",
+                feature.name
+            ));
+            // Discard the pages read so far and their budget, then request the range once.
+            layer.features = Vec::new();
+            layer.extent = None;
+            budget.used = budget_start;
+            paging = false;
+            fell_back = true;
+            offset = 0;
+            previous_range = None;
+            continue;
+        }
+        // After the repeat check, so a server ignoring STARTINDEX reaches the fallback.
+        if paging && matched.is_some_and(|total| offset.saturating_add(page.features.len()) > total) {
+            return Err(invalid("numberMatched is smaller than the returned feature range"));
         }
         let expected: Vec<_> = layer.schema.fields().iter().map(|f| (&f.name, f.field_type)).collect();
         let actual: Vec<_> = page.schema.fields().iter().map(|f| (&f.name, f.field_type)).collect();
@@ -759,11 +841,40 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
         layer.features.append(&mut page.features);
         layer.extent = None;
         offset = offset.checked_add(returned).ok_or_else(|| limited("feature offset overflow"))?;
-        if !paging && options.max_features.is_none() && matched.is_some_and(|total| offset < total) {
+        // A response shorter than an explicit limit is capped as surely as an unlimited one.
+        let short_of_limit = options.max_features.is_none() || count.is_some_and(|requested| returned < requested);
+        if !paging && short_of_limit && matched.is_some_and(|total| offset < total) {
+            // After the fallback the server is known to ignore STARTINDEX: paging cannot help.
+            let hint = if fell_back {
+                "the server ignores STARTINDEX, so the rest cannot be paged"
+            } else {
+                "enable WFS_PAGING=YES to read the rest"
+            };
             crate::warnings::warn(format!(
-                "WFS: {} returned {offset} of {} matching features with paging disabled; enable WFS_PAGING=YES to read the rest",
+                "WFS: {} returned {offset} of {} matching features with paging disabled; {hint}",
                 feature.name,
                 matched.unwrap()
+            ));
+        } else if !paging
+            && matched.is_none()
+            && service.count_default.is_some_and(|limit| returned >= limit)
+            // A response as large as an explicitly requested COUNT is not a cap.
+            && count.is_none_or(|requested| returned < requested)
+        {
+            // Without numberMatched, a response as large as the advertised default maximum
+            // is likely capped.
+            let hint = if fell_back { "the server ignores STARTINDEX" } else { "enable WFS_PAGING=YES if the server supports it" };
+            crate::warnings::warn(format!(
+                "WFS: {} returned {returned} features, the service's default maximum, with paging disabled; more may match ({hint})",
+                feature.name
+            ));
+        } else if single_page && matched.is_none() && options.max_features.is_none() && count.is_some_and(|page| returned >= page) {
+            // WFS_PAGING=NO reads one page of WFS_PAGE_SIZE: a full one, with no total to
+            // compare, may be cut by that page size or by a server cap of the same size.
+            crate::warnings::warn(format!(
+                "WFS: {} returned a full page of {returned} features with paging disabled and no matching count; more may match \
+                 (enable WFS_PAGING=YES or raise WFS_PAGE_SIZE to read the rest)",
+                feature.name
             ));
         }
         if !paging || options.max_features.is_some_and(|max| layer.features.len() >= max) || matched.is_some_and(|total| offset >= total) {
@@ -773,14 +884,49 @@ fn read_type(service: &Service, feature: &FeatureType, options: &VectorOpenOptio
     if !paging {
         options.keep_range(&mut layer);
     }
+    if let Some(bbox) = options.spatial_filter {
+        warn_if_bbox_matches_lie_outside(&feature.name, &layer, bbox);
+    }
     Ok(layer)
+}
+
+/// Warns when the server returned features for a BBOX but none of their envelopes meets the box
+/// in the coordinates as read, so a local spatial filter on the same box keeps none of them.
+///
+/// Args:
+///     name: The feature type, named in the warning.
+///     layer: The features read for the BBOX request.
+///     bbox: The requested box `(xmin, ymin, xmax, ymax)` in the layer's coordinates.
+fn warn_if_bbox_matches_lie_outside(name: &str, layer: &Layer, (xmin, ymin, xmax, ymax): (f64, f64, f64, f64)) {
+    let meets = |f: &wbvector::Feature| {
+        f.geometry.as_ref().and_then(|g| g.bbox()).is_some_and(|b| b.min_x <= xmax && b.max_x >= xmin && b.min_y <= ymax && b.max_y >= ymin)
+    };
+    // Only features with an envelope decide: geometry-less ones say nothing about the axes.
+    let located = layer.features.iter().filter(|f| f.geometry.as_ref().and_then(|g| g.bbox()).is_some()).count();
+    if located > 0 && !layer.features.iter().any(meets) {
+        crate::warnings::warn(format!(
+            "WFS: none of the {located} located features returned for {name} intersects the BBOX, so a spatial filter on the same box keeps none; \
+             one possible cause is coordinates in a different axis order than their CRS label (some MapServer services label \
+             northing-first coordinates with a short EPSG: code)"
+        ));
+    }
 }
 
 pub(crate) fn open(source: &str, options: &VectorOpenOptions) -> Result<VectorDataset> {
     if options.wfs.page_size == 0 || options.wfs.max_vector_bytes == 0 {
         return Err(Error::InvalidArgument("WFS_PAGE_SIZE and WFS_MAX_VECTOR_BYTES must be positive".into()));
     }
-    let service = Service::load(source)?;
+    // The fields are public: check what `WfsOpenOptions::set` checks for direct assignments.
+    let version = options.wfs.checked_version()?;
+    let srs_name = options.wfs.checked_srs_name()?;
+    let service = Service::load(source, version)?;
+    if service.version.starts_with("1.0") && srs_name.is_some() {
+        // WFS 1.0 GetFeature has no SRSNAME parameter and its BBOX carries no CRS: a server
+        // would answer in its default SRS, and the layer would be labelled with the other one.
+        return Err(Error::InvalidArgument(
+            "WFS_SRSNAME needs WFS 1.1 or 2.0: WFS 1.0 GetFeature has no SRSNAME parameter (set WFS_VERSION=1.1.0 or 2.0.0)".into(),
+        ));
+    }
     let selected: Vec<_> = if options.layers.is_empty() {
         service.types.iter().collect()
     } else {
