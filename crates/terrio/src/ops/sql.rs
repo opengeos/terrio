@@ -169,7 +169,7 @@ fn filtered_layer(path: &str, statement: &str, options: &crate::VectorOpenOption
     }
     // Without a WHERE clause, only a GeoParquet file the query reads part of is read here: some of
     // its fields, or not its geometry.
-    let partial = reads.as_ref().is_some_and(|r| !r.all_fields || !(r.geometry && keep_geometry));
+    let partial = !reads.all_fields || !(reads.geometry && keep_geometry);
     if filter.is_none() && (gpkg || !partial) {
         return Ok(None);
     }
@@ -194,9 +194,7 @@ fn filtered_layer(path: &str, statement: &str, options: &crate::VectorOpenOption
         }
         reader.filter_attributes(filter)?;
     }
-    if let Some(reads) = reads {
-        narrow_to_reads(&mut reader, &reads, reads.geometry && keep_geometry)?;
-    }
+    narrow_to_reads(&mut reader, &reads, reads.geometry && keep_geometry)?;
     reader.read_all().map(Some)
 }
 
@@ -580,11 +578,9 @@ impl Select {
         })
     }
 
-    /// What a query of one layer reads from it (see [`Reads`]); `None` when it joins other layers.
-    fn reads(&self) -> Option<Reads> {
-        if !self.joins.is_empty() {
-            return None;
-        }
+    /// What a query of one layer reads from it (see [`Reads`]). Joined layers are not counted:
+    /// the caller reads a query with joins whole.
+    fn reads(&self) -> Reads {
         let field = |name: &str| Expr::Field(select::primary_name(name, self).to_owned());
         let mut expressions = Vec::new();
         let mut all_fields = false;
@@ -604,7 +600,7 @@ impl Select {
         }
         let summary = self.items.iter().any(|i| matches!(i, select::Item::Aggregate(..)));
         let geometry = !summary && !self.distinct && self.group_by.is_empty();
-        Some(Reads { names: names.into_iter().map(str::to_owned).collect(), all_fields, geometry })
+        Reads { names: names.into_iter().map(str::to_owned).collect(), all_fields, geometry }
     }
 }
 
