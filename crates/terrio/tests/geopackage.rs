@@ -370,6 +370,55 @@ fn streamed_conversion_refuses_a_field_named_as_the_key_column() {
     assert_eq!(field_names(&open(dst, None)), ["fid", "FID_1", "name"]);
 }
 
+/// Spatial primary keys must not collide with the fixed geometry column.
+#[test]
+fn geometry_column_cannot_be_the_spatial_primary_key() {
+    use terrio::stream::{FeatureWriter, LayerProfile};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.gpkg");
+    let path = path.to_str().unwrap();
+    let layer = float_fid_layer();
+    for key in ["geom", "GeOm"] {
+        let options = VectorWriteOptions { fid_column: Some(key.into()), ..Default::default() };
+        std::fs::write(path, b"existing").unwrap();
+        let err = terrio::write_vector(std::slice::from_ref(&layer), path, &options).unwrap_err();
+        assert!(matches!(err, terrio::Error::InvalidArgument(ref msg) if msg.contains("float_fid") && msg.contains("FID=NAME")));
+        assert!(FeatureWriter::create(path, &layer, Some(&LayerProfile::of(&layer)), &options).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"existing");
+        let attributes = Layer::new("attributes");
+        terrio::write_vector(&[attributes], path, &options).unwrap();
+        assert_eq!(terrio::ops::vector_schema::export_schema_path(path, &[]).unwrap().layers[0].fid_column_name.as_deref(), Some(key));
+    }
+}
+
+#[test]
+fn refused_buffered_conversion_preserves_the_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("duplicates.geojson");
+    let dst = dir.path().join("out.gpkg");
+    let (src, dst) = (src.to_str().unwrap(), dst.to_str().unwrap());
+    let mut layer = Layer::new("duplicates").with_epsg(4326);
+    layer.add_field(FieldDef::new("fid", FieldType::Integer));
+    for value in [FieldValue::Integer(5), FieldValue::Null] {
+        layer.features = (0..2)
+            .map(|fid| Feature {
+                fid,
+                geometry: Some(Geometry::point(0., 0.)),
+                attributes: vec![if fid == 0 { FieldValue::Integer(5) } else { value.clone() }],
+            })
+            .collect();
+        terrio::write_vector(std::slice::from_ref(&layer), src, &Default::default()).unwrap();
+        terrio::write_vector(&[Layer::new("existing")], dst, &Default::default()).unwrap();
+        let before = std::fs::read(dst).unwrap();
+        let err = terrio::stream::convert(src, dst, &Default::default()).unwrap_err();
+        assert!(err.to_string().contains("not unique"), "{err}");
+        assert_eq!(std::fs::read(dst).unwrap(), before);
+        std::fs::remove_file(dst).unwrap();
+        assert!(terrio::stream::convert(src, dst, &Default::default()).is_err());
+        assert!(!std::path::Path::new(dst).exists());
+    }
+}
+
 /// A field renamed because its name is taken is reported, as GDAL warns of it.
 #[test]
 fn renamed_fields_are_reported() {

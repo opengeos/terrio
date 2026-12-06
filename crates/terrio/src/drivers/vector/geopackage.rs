@@ -845,6 +845,13 @@ impl Builder {
         let mut sql =
             format!("CREATE TABLE {} ( {} INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL", quote(&layer.name), quote(&self.fid_column));
         if spatial {
+            if self.fid_column.eq_ignore_ascii_case("geom") {
+                return Err(Error::InvalidArgument(format!(
+                    "GeoPackage layer '{}': primary key column '{}' conflicts with the geometry column; \
+                     choose another key with the FID layer creation option (FID=NAME)",
+                    layer.name, self.fid_column
+                )));
+            }
             col_names.push("geom".into());
             sql.push_str(&format!(", \"geom\" {type_name}"));
         }

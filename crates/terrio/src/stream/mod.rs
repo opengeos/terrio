@@ -1305,6 +1305,10 @@ fn open_layers_whole(path: &str, options: &VectorOpenOptions, batch: usize) -> R
 
 /// A destination of features, written a chunk at a time.
 trait FeatureSink: Send {
+    /// Whether conversion cleanup owns a file opened before `finish`.
+    fn has_output(&self) -> bool {
+        true
+    }
     fn write(&mut self, chunk: &Layer) -> Result<()>;
     fn write_features(&mut self, _features: &[Feature]) -> Result<()> {
         Err(Error::Unsupported("writing bare features requires a declared FlatGeobuf writer".into()))
@@ -1880,6 +1884,9 @@ struct WholeSink {
 }
 
 impl FeatureSink for WholeSink {
+    fn has_output(&self) -> bool {
+        false
+    }
     fn write(&mut self, chunk: &Layer) -> Result<()> {
         self.layer.features.extend(chunk.features.iter().cloned());
         Ok(())
@@ -2473,6 +2480,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         None
     };
     let mut writer = FeatureWriter::create(dst, translator.schema(), profile.as_ref(), &options.write)?;
+    let has_output = writer.sink.has_output();
     let written = (|| {
         let mut next = || if translator.is_done() { Ok(None) } else { reader.read_chunk(chunk)?.map(|c| translator.apply(c)).transpose() };
         if ahead {
@@ -2488,8 +2496,9 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     if matches!(driver, VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT) {
         return written;
     }
-    if driver == VectorDriver::FlatGeobuf {
-        return written; // The writer publishes its staged file on success.
+    if !has_output || driver == VectorDriver::FlatGeobuf {
+        // Buffered writers own their whole-write errors; FlatGeobuf publishes a staged file.
+        return written;
     }
     remove_on_error(dst, driver, written)
 }
@@ -2677,6 +2686,7 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
     };
     let translator = &mut translators[0];
     let mut writer = FeatureWriter::create(dst, translator.schema(), profile.as_ref(), &options.write)?;
+    let has_output = writer.sink.has_output();
     let written = (|| {
         osm::read_sorted_pbf(data, wanted, &mut |_, features| {
             if translator.is_done() {
@@ -2686,8 +2696,9 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
         })?;
         writer.finish()
     })();
-    if driver == VectorDriver::FlatGeobuf {
-        return written; // The writer publishes its staged file on success.
+    if !has_output || driver == VectorDriver::FlatGeobuf {
+        // Buffered writers own their whole-write errors; FlatGeobuf publishes a staged file.
+        return written;
     }
     remove_on_error(dst, driver, written)
 }

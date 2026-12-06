@@ -2388,7 +2388,7 @@ pub struct VectorWriteOptions {
     /// By default, the writer uses its existing attribute-based or sequential assignment.
     pub preserve_fid: bool,
     /// GeoPackage: the name of the primary key column of the layers created, `fid` by default
-    /// (GDAL's `FID` layer creation option). A field of that name (ignoring case) becomes the key
+    /// (GDAL 3.12's `FID` layer creation option). A field of that name (ignoring case) becomes the key
     /// when it is an integer field with unique, non-null values; any other such field is refused.
     /// Layers appended to keep their key column.
     pub fid_column: Option<String>,

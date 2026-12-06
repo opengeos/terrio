@@ -3754,7 +3754,7 @@ def suite_png_jpeg_reads(ctx):
 
 
 def suite_gpkg(ctx):
-    """GeoPackage updates (append, overwrite, added layers) and R-tree spatial filters vs ogr2ogr."""
+    """GeoPackage updates, FID column collisions and spatial filters vs ogr2ogr."""
     s = Suite(
         "gpkg",
         "GeoPackage updates and spatial filters",
@@ -3765,7 +3765,8 @@ def suite_gpkg(ctx):
         "to a file of 200,000 points compared with `ogr2ogr -append`, and terrio killed while it "
         "commits an append (SQLite must then find the file intact, with all or none of the new "
         "features). `--preserve-fid` compared with `ogr2ogr -preserve_fid`, including "
-        "the SQLite primary keys from the #1220 fixture.",
+        "the SQLite primary keys from the #1220 fixture. Non-integer and duplicate fid fields "
+        "are refused by both tools; FID=gpkg_fid preserves their names and values.",
     )
     _code, out, err = run(
         [sys.executable, str(SCRIPTS / "compare_gpkg_with_gdal.py"), ctx.data, "--terrio", ctx.terrio, "--points", "200000"]

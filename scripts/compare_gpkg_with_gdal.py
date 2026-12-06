@@ -291,6 +291,51 @@ def preserved_fid_cases(data: Path, terrio: str, work: Path) -> list[tuple[str, 
     return results
 
 
+def fid_column_cases(terrio: str, work: Path) -> list[tuple[str, list[str]]]:
+    """Compare key collisions and alternate key names with GDAL 3.12 and later.
+
+    Args:
+        terrio: Path to the Terrio executable.
+        work: Scratch directory for source and output files.
+
+    Returns:
+        Case names and differences in refusal, field values, keys and geometries.
+    """
+    src = work / "fid-collision.geojson"
+    results = []
+    for kind, values in (("real", [10.5, 20.5]), ("duplicate", [5, 5])):
+        src.write_text(json.dumps({
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "properties": {"fid": value},
+                 "geometry": {"type": "Point", "coordinates": [i, i]}}
+                for i, value in enumerate(values)
+            ],
+        }), encoding="utf-8")
+        a, b = work / f"{kind}-terrio.gpkg", work / f"{kind}-gdal.gpkg"
+        diffs = []
+        for program, dst in ((terrio, a), ("ogr2ogr", b)):
+            dst.unlink(missing_ok=True)
+            command = [program, "convert", src, dst] if program == terrio else [program, "-f", "GPKG", dst, src]
+            refused = subprocess.run([str(c) for c in command], capture_output=True)
+            # ogr2ogr can exit successfully after OGR refuses the field, omitting it.
+            # Terrio refuses the whole write instead of silently dropping the field.
+            field_refused = b"Wrong field type for fid" in refused.stderr
+            if refused.returncode == 0 and not field_refused:
+                diffs.append(f"{program}: accepted a {kind} fid field")
+            dst.unlink(missing_ok=True)
+            run(command + ["--lco" if program == terrio else "-lco", "FID=gpkg_fid"])
+            with closing(sqlite3.connect(dst)) as conn:
+                table = conn.execute("SELECT table_name FROM gpkg_contents").fetchone()[0]
+                keys = conn.execute("SELECT name FROM pragma_table_info(?) WHERE pk = 1", (table,)).fetchall()
+                if keys != [("gpkg_fid",)]:
+                    diffs.append(f"{program}: primary key {keys}")
+        if features(a) != features(b):
+            diffs.append("alternate key: feature IDs, attributes or geometries differ")
+        results.append((f"FID-column {kind}", diffs))
+    return results
+
+
 def update_cases(data: Path, terrio: str, work: Path) -> list[tuple[str, list[str]]]:
     """Runs the update cases.
 
@@ -686,6 +731,7 @@ def main() -> int:
     work.mkdir(parents=True, exist_ok=True)
     results = (
         preserved_fid_cases(args.data, args.terrio, work)
+        + fid_column_cases(args.terrio, work)
         + update_cases(args.data, args.terrio, work)
         + spatial_cases(args.data, args.terrio, work)
     )

@@ -774,6 +774,26 @@ fn geoparquet_row_groups_do_not_follow_chunks() {
 }
 
 #[test]
+fn geopackage_multilayer_sink_uses_the_configured_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("out.gpkg");
+    let dst = dst.to_str().unwrap();
+    let mut layer = Layer::new("points").with_epsg(4326);
+    layer.add_field(FieldDef::new("GPKG_FID", FieldType::Integer));
+    assert!(GpkgLayersSink::create(dst, &[schema_of(&layer)], false, "gpkg_fid").unwrap().is_none());
+    assert!(!std::path::Path::new(dst).exists());
+    let mut layer = Layer::new("points").with_epsg(4326);
+    layer.add_field(FieldDef::new("fid", FieldType::Integer));
+    layer.push(Feature { fid: 0, geometry: Some(Geometry::point(1., 2.)), attributes: vec![FieldValue::Integer(7)] });
+    let mut sink = GpkgLayersSink::create(dst, &[schema_of(&layer)], false, "gpkg_fid").unwrap().unwrap();
+    sink.write(0, &layer).unwrap();
+    sink.finish().unwrap();
+    let back = crate::open_vector(dst, &Default::default()).unwrap();
+    assert_eq!(back.layers[0].schema.fields()[0].name, "fid");
+    assert_eq!(back.layers[0].features[0].attributes, [FieldValue::Integer(7)]);
+}
+
+#[test]
 fn geopackage_streams_register_optional_measures_across_chunks() {
     let directory = tempfile::tempdir().unwrap();
     let mut layer = Layer::new("mixed").with_epsg(4326);
