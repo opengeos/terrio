@@ -2387,6 +2387,11 @@ pub struct VectorWriteOptions {
     /// leave the feature ID in effect. This preserves IDs already assigned by readers.
     /// By default, the writer uses its existing attribute-based or sequential assignment.
     pub preserve_fid: bool,
+    /// GeoPackage: the name of the primary key column of the layers created, `fid` by default
+    /// (GDAL 3.12's `FID` layer creation option). A field of that name (ignoring case) becomes the key
+    /// when it is an integer field with unique, non-null values; any other such field is refused.
+    /// Layers appended to keep their key column.
+    pub fid_column: Option<String>,
     /// How to write CSV files.
     pub csv: crate::drivers::vector::csv::CsvOptions,
     /// How to write GeoJSON files.
@@ -2408,7 +2413,8 @@ impl VectorWriteOptions {
     /// Sets a layer creation option, as GDAL names it (`ogr2ogr -lco`, `terrio convert --lco`),
     /// for the output at `path` (in the format of [`driver`](Self::driver), else of the path's
     /// extension): vector tiles (PMTiles, MBTiles, MVT) take [`TileWriteOptions::set`]'s
-    /// names, XLSX [`XlsxOptions::set_creation`]'s, and other formats CSV's
+    /// names, XLSX [`XlsxOptions::set_creation`]'s, GeoPackage `FID` (the primary key column,
+    /// [`fid_column`](Self::fid_column)), and other formats CSV's
     /// ([`CsvOptions::set_creation`]: `GEOMETRY` and `SEPARATOR`) and GeoJSON's
     /// ([`GeoJsonOptions::set`]). Returns `false` for other names.
     ///
@@ -2427,6 +2433,13 @@ impl VectorWriteOptions {
         match self.driver.or_else(|| VectorDriver::for_extension(path)) {
             Some(VectorDriver::MBTiles | VectorDriver::PMTiles | VectorDriver::MVT) => self.tiles.set(key, value),
             Some(VectorDriver::XLSX) => self.xlsx.set_creation(key, value),
+            Some(VectorDriver::GPKG) if key.eq_ignore_ascii_case("FID") => {
+                if value.is_empty() {
+                    return Err(Error::InvalidArgument("the FID layer creation option needs a column name".into()));
+                }
+                self.fid_column = Some(value.to_string());
+                Ok(true)
+            }
             _ => Ok(self.csv.set_creation(key, value)? || self.geojson.set(key, value)?),
         }
     }
@@ -2505,7 +2518,7 @@ pub fn write_vector(layers: &[Layer], path: &str, options: &VectorWriteOptions) 
         (_, []) => Err(Error::InvalidArgument("no layers to write".into())),
         #[cfg(feature = "sqlite")]
         (VectorDriver::GPKG, _) => {
-            if !options.preserve_fid && !options.preserve_declared_geometry_type {
+            if !options.preserve_fid && !options.preserve_declared_geometry_type && options.fid_column.is_none() {
                 return crate::drivers::vector::geopackage::write(layers, path);
             }
             std::fs::write(path, crate::drivers::vector::geopackage::to_bytes_with_options(layers, options)?)?;
@@ -2577,6 +2590,9 @@ pub(crate) fn ensure_vector_options_apply(options: &VectorWriteOptions, driver: 
     }
     if options.preserve_fid && driver != Some(VectorDriver::GPKG) {
         return Err(Error::InvalidArgument("preserve_fid applies to GPKG output".into()));
+    }
+    if options.fid_column.is_some() && driver != Some(VectorDriver::GPKG) {
+        return Err(Error::InvalidArgument("the FID layer creation option applies to GPKG output".into()));
     }
     let xlsx = &options.xlsx;
     if (xlsx.geometry != crate::CsvGeometry::None || xlsx.macro_enabled || xlsx.has_layout()) && driver != Some(VectorDriver::XLSX) {

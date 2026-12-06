@@ -1305,6 +1305,10 @@ fn open_layers_whole(path: &str, options: &VectorOpenOptions, batch: usize) -> R
 
 /// A destination of features, written a chunk at a time.
 trait FeatureSink: Send {
+    /// Whether conversion cleanup owns a file opened before `finish`.
+    fn has_output(&self) -> bool {
+        true
+    }
     fn write(&mut self, chunk: &Layer) -> Result<()>;
     fn write_features(&mut self, _features: &[Feature]) -> Result<()> {
         Err(Error::Unsupported("writing bare features requires a declared FlatGeobuf writer".into()))
@@ -1430,16 +1434,18 @@ impl FeatureWriter {
             #[cfg(feature = "flatgeobuf")]
             (true, VectorDriver::FlatGeobuf, _) => Box::new(FgbSink::create(path, &schema)?),
             #[cfg(feature = "sqlite")]
-            (true, VectorDriver::GPKG, Some(p)) => match GpkgSink::create(path, &schema, p, options.preserve_declared_geometry_type)? {
-                Some(sink) => Box::new(sink),
-                // A field named fid would give the rowids, which must then be checked unique over
-                // all the features: written whole.
-                None => Box::new(WholeSink {
-                    layer: schema,
-                    path: path.to_string(),
-                    options: VectorWriteOptions { driver: Some(driver), ..options.clone() },
-                }),
-            },
+            (true, VectorDriver::GPKG, Some(p)) => {
+                match GpkgSink::create(path, &schema, p, options.preserve_declared_geometry_type, gpkg_fid(options))? {
+                    Some(sink) => Box::new(sink),
+                    // A field named fid would give the rowids, which must then be checked unique over
+                    // all the features: written whole.
+                    None => Box::new(WholeSink {
+                        layer: schema,
+                        path: path.to_string(),
+                        options: VectorWriteOptions { driver: Some(driver), ..options.clone() },
+                    }),
+                }
+            }
             #[cfg(feature = "parquet")]
             (true, VectorDriver::Parquet, p) => {
                 let enc = geoparquet::ParquetEncoder::new(&schema, p.unwrap_or(&LayerProfile::new(&schema)));
@@ -1561,25 +1567,33 @@ struct GpkgSink {
     count: usize,
 }
 
+/// The name of the GeoPackage key column the options give, `fid` by default.
+#[cfg(feature = "sqlite")]
+fn gpkg_fid(options: &VectorWriteOptions) -> &str {
+    options.fid_column.as_deref().unwrap_or("fid")
+}
+
 #[cfg(feature = "sqlite")]
 impl GpkgSink {
-    /// `None` when the layer has an integer field named fid (see `FeatureWriter::create`).
-    fn create(path: &str, schema: &Layer, profile: &LayerProfile, preserve: bool) -> Result<Option<Self>> {
+    /// `None` when the layer has an integer field named as the key column `fid` (see
+    /// `FeatureWriter::create`).
+    fn create(path: &str, schema: &Layer, profile: &LayerProfile, preserve: bool, fid: &str) -> Result<Option<Self>> {
         use wbvector::FieldType;
         if preserve {
             crate::drivers::vector::profile::validate_geometry_profile(schema, profile)?;
         }
         let fields = schema.schema.fields();
-        if fields.iter().any(|f| f.name.eq_ignore_ascii_case("fid") && f.field_type == FieldType::Integer) {
+        if fields.iter().any(|f| f.name.eq_ignore_ascii_case(fid) && f.field_type == FieldType::Integer) {
             return Ok(None);
         }
         let mut builder = crate::drivers::vector::geopackage::Builder::new();
+        builder.set_fid_column(fid);
         builder.claim(&schema.name)?;
         let g = &profile.geometry;
         let all_none = g.count == 0;
         let declared = if preserve || all_none { schema.geom_type } else { g.first.filter(|(_, same)| *same).map(|(t, _)| t) };
         let small = |i: usize| profile.fields.get(i).is_none_or(|f| f.no_int_beyond_int32);
-        let mut cols = builder.layer_columns(schema, all_none, declared, g.any_z, None, small);
+        let mut cols = builder.layer_columns(schema, all_none, declared, g.any_z, None, small)?;
         cols.z_hint = crate::drivers::vector::profile::dimension_hint(g.any_z, g.missing_z);
         cols.m_hint = crate::drivers::vector::profile::dimension_hint(g.has_m, g.missing_m);
         if preserve && declared.is_none() && g.any_z {
@@ -1680,7 +1694,7 @@ impl GpkgLayersWriter {
                 return Err(Error::InvalidArgument(format!("'{}' is a reserved GeoPackage table name", schema.name)));
             }
         }
-        let sink = GpkgLayersSink::create(path, schemas, false)?.ok_or_else(|| {
+        let sink = GpkgLayersSink::create(path, schemas, false, "fid")?.ok_or_else(|| {
             Error::Unsupported("streaming GeoPackage layers require a geometry type or CRS and no integer fid field".into())
         })?;
         Ok(Self { sink })
@@ -1739,19 +1753,21 @@ struct SpilledLayer {
 impl GpkgLayersSink {
     /// `None` when a layer has an integer field named fid (which gives the rowids, to be checked
     /// unique over all the features), or neither a geometry type nor a CRS (whether it is a
-    /// spatial table depends on all its geometries): such layers are written whole.
-    pub(crate) fn create(path: &str, schemas: &[Layer], preserve: bool) -> Result<Option<Self>> {
+    /// spatial table depends on all its geometries): such layers are written whole. `fid` names
+    /// the key column.
+    pub(crate) fn create(path: &str, schemas: &[Layer], preserve: bool, fid: &str) -> Result<Option<Self>> {
         use wbvector::FieldType;
         let mut builder = crate::drivers::vector::geopackage::Builder::new();
+        builder.set_fid_column(fid);
         let mut layers = Vec::with_capacity(schemas.len());
         for schema in schemas {
-            let fid = schema.schema.fields().iter().any(|f| f.name.eq_ignore_ascii_case("fid") && f.field_type == FieldType::Integer);
-            if fid || (schema.geom_type.is_none() && crate::crs::SpatialRef::from_layer(schema).is_unknown()) {
+            let key = schema.schema.fields().iter().any(|f| f.name.eq_ignore_ascii_case(fid) && f.field_type == FieldType::Integer);
+            if key || (schema.geom_type.is_none() && crate::crs::SpatialRef::from_layer(schema).is_unknown()) {
                 return Ok(None);
             }
             builder.claim(&schema.name)?;
             // The columns as rows are encoded; their declared types are settled at the end.
-            let cols = builder.layer_columns(schema, false, None, false, None, |_| true);
+            let cols = builder.layer_columns(schema, false, None, false, None, |_| true)?;
             let rows = BufWriter::with_capacity(1 << 20, crate::drivers::vector::spill()?);
             layers.push(SpilledLayer { schema: schema_of(schema), cols, profile: LayerProfile::new(schema), rows, count: 0 });
         }
@@ -1841,7 +1857,7 @@ impl GpkgLayersSink {
             let all_none = g.count == 0;
             let declared = if preserve || all_none { l.schema.geom_type } else { l.profile.uniform_type() };
             let small = |i: usize| l.profile.fields.get(i).is_none_or(|f| f.no_int_beyond_int32);
-            let mut cols = builder.layer_columns(&l.schema, all_none, declared, g.any_z, None, small);
+            let mut cols = builder.layer_columns(&l.schema, all_none, declared, g.any_z, None, small)?;
             cols.z_hint = crate::drivers::vector::profile::dimension_hint(g.any_z, g.missing_z);
             cols.m_hint = crate::drivers::vector::profile::dimension_hint(g.has_m, g.missing_m);
             if preserve && declared.is_none() && g.any_z {
@@ -1868,6 +1884,9 @@ struct WholeSink {
 }
 
 impl FeatureSink for WholeSink {
+    fn has_output(&self) -> bool {
+        false
+    }
     fn write(&mut self, chunk: &Layer) -> Result<()> {
         self.layer.features.extend(chunk.features.iter().cloned());
         Ok(())
@@ -2396,7 +2415,9 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
             }
             let mut translators = readers.iter().map(|r| Translator::new(r.layer(), &options.translate)).collect::<Result<Vec<_>>>()?;
             let schemas: Vec<Layer> = translators.iter().map(|t| t.schema().clone()).collect();
-            let Some(mut sink) = GpkgLayersSink::create(dst, &schemas, options.write.preserve_declared_geometry_type)? else {
+            let Some(mut sink) =
+                GpkgLayersSink::create(dst, &schemas, options.write.preserve_declared_geometry_type, gpkg_fid(&options.write))?
+            else {
                 drop(readers);
                 return convert_whole(src, dst, options);
             };
@@ -2459,6 +2480,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
         None
     };
     let mut writer = FeatureWriter::create(dst, translator.schema(), profile.as_ref(), &options.write)?;
+    let has_output = writer.sink.has_output();
     let written = (|| {
         let mut next = || if translator.is_done() { Ok(None) } else { reader.read_chunk(chunk)?.map(|c| translator.apply(c)).transpose() };
         if ahead {
@@ -2474,8 +2496,9 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     if matches!(driver, VectorDriver::PMTiles | VectorDriver::MBTiles | VectorDriver::MVT) {
         return written;
     }
-    if driver == VectorDriver::FlatGeobuf {
-        return written; // The writer publishes its staged file on success.
+    if !has_output || driver == VectorDriver::FlatGeobuf {
+        // Buffered writers own their whole-write errors; FlatGeobuf publishes a staged file.
+        return written;
     }
     remove_on_error(dst, driver, written)
 }
@@ -2613,7 +2636,8 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
     #[cfg(feature = "sqlite")]
     if driver == VectorDriver::GPKG {
         let out: Vec<Layer> = translators.iter().map(|t| t.schema().clone()).collect();
-        let Some(mut sink) = GpkgLayersSink::create(dst, &out, options.write.preserve_declared_geometry_type)? else {
+        let Some(mut sink) = GpkgLayersSink::create(dst, &out, options.write.preserve_declared_geometry_type, gpkg_fid(&options.write))?
+        else {
             return convert_whole(src, dst, options);
         };
         let written = (|| {
@@ -2662,6 +2686,7 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
     };
     let translator = &mut translators[0];
     let mut writer = FeatureWriter::create(dst, translator.schema(), profile.as_ref(), &options.write)?;
+    let has_output = writer.sink.has_output();
     let written = (|| {
         osm::read_sorted_pbf(data, wanted, &mut |_, features| {
             if translator.is_done() {
@@ -2671,8 +2696,9 @@ fn convert_sorted_osm(data: &mut File, src: &str, dst: &str, options: &ConvertOp
         })?;
         writer.finish()
     })();
-    if driver == VectorDriver::FlatGeobuf {
-        return written; // The writer publishes its staged file on success.
+    if !has_output || driver == VectorDriver::FlatGeobuf {
+        // Buffered writers own their whole-write errors; FlatGeobuf publishes a staged file.
+        return written;
     }
     remove_on_error(dst, driver, written)
 }

@@ -123,7 +123,10 @@ Use `preserve_fid=True` on `write_vector`, `convert`, `Layer.write`,
 `Layer.to_bytes` or `VectorDataset.write` to use feature IDs as GeoPackage
 primary keys, including IDs substituted by a reader. Conflicting key attributes and
 duplicate IDs raise an error. See the [GeoPackage write options](rust.md#writing)
-for GeoJSON limitations, precedence and signed IDs.
+for GeoJSON limitations, precedence and signed IDs. A field named as the primary key column
+(`fid`, ignoring case) that is not an integer field with unique, non-null values raises
+`InvalidArgumentError`, as GDAL refuses it; `options={"FID": "gpkg_fid"}` names the key column
+otherwise and keeps the field.
 
 The GeoPackage is changed in place, as SQLite changes it: only the pages that change are written (new
 rows, R-tree nodes, the tables describing the layer), in a transaction protected by a rollback
@@ -142,7 +145,8 @@ see [GML open options](formats.md#gml-open-options); and `DATETIME`, `CRS`, `PAG
 and layer creation options in `options`, by their GDAL names, as `terrio convert --lco` takes
 them (`GEOMETRY`, `SEPARATOR` for CSV; `RFC7946`, `ID_FIELD`, `ID_TYPE` for GeoJSON;
 `GEOMETRY`, `HEADER_STYLE`, `FREEZE_HEADER`, `AUTOFILTER`, `COLUMN_WIDTH` and the date formats
-for XLSX; `MINZOOM`, `MAXZOOM`, `EXTENT`, `BUFFER`, `SIMPLIFICATION`... for vector tiles; see
+for XLSX; `FID`, the primary key column, for GeoPackage;
+`MINZOOM`, `MAXZOOM`, `EXTENT`, `BUFFER`, `SIMPLIFICATION`... for vector tiles; see
 [`--lco`](cli.md#convert)). A name no writer of the output takes, or a name given twice (names
 are case-insensitive), raises `InvalidArgumentError`; as with `--lco`, outputs other than XLSX
 and vector tiles accept both the CSV and the GeoJSON names, and each applies to its own format
