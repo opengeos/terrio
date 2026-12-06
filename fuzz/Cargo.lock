@@ -125,9 +125,9 @@ checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
 
 [[package]]
 name = "bytes"
-version = "1.12.1"
+version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
@@ -1096,9 +1096,9 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.3"
+version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -1290,9 +1290,9 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-hdf"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7ca62f52365bfc77864119c14847f9928d68641edec63c36dd0b7f0a9352d71"
+checksum = "3682ea3ff1d7fb86f85b36f9cc9c1c6756a62dffd35cb2e4c40e807e926979fc"
 dependencies = [
  "flate2",
  "hdf5-reader 0.12.1",
@@ -1528,7 +1528,7 @@ checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1624,9 +1624,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.9"
+version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d78c8dee4c7bf0e14673097256fed6142ce9d3b85a408189d07482442145823b"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1659,7 +1659,7 @@ dependencies = [
 
 [[package]]
 name = "terrio"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "encoding_rs",
  "fdeflate",
@@ -1707,7 +1707,7 @@ dependencies = [
  "webpki-roots",
  "weezl 0.2.1",
  "windows-sys 0.61.2",
- "zip 9.7.0",
+ "zip 9.9.0",
  "zlib-rs",
  "zrip",
  "zune-core",
@@ -1715,7 +1715,7 @@ dependencies = [
 
 [[package]]
 name = "terrio-crs"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "geographiclib-rs",
  "libc",
@@ -1773,7 +1773,7 @@ checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1919,7 +1919,7 @@ dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn 3.0.9",
+ "syn 3.0.10",
  "wasm-bindgen-shared",
 ]
 
@@ -2222,9 +2222,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.7.0"
+version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08687262e7c0f1284b259686f322805a8adaa8ef4d7210e76448950b3f083bf7"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
 dependencies = [
  "constant_time_eq",
  "crc32fast",
@@ -2241,9 +2241,9 @@ dependencies = [
 
 [[package]]
 name = "zlib-rs"
-version = "0.6.8"
+version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
+checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zmij"
@@ -2265,9 +2265,9 @@ dependencies = [
 
 [[package]]
 name = "zrip"
-version = "0.8.25"
+version = "0.8.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad872a715cf5f5cb507dd31e98b27d668bf134148ad289cedeb0ffb63210a40d"
+checksum = "3030a974626e31244e1496a87676b529dd587188001524cfdd16c5c64fb4990d"
 dependencies = [
  "zrip-core",
  "zrip-decode",
@@ -2276,15 +2276,15 @@ dependencies = [
 
 [[package]]
 name = "zrip-core"
-version = "0.14.1"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e993039e7fc684149bd45ca59a9dab374b7ce31d0e6248f60bbae2e459ef96e"
+checksum = "076b01de039bb18dce66629e4b457ce51c1cc5f2d15c7fbe74aa70cfbc8d09c1"
 
 [[package]]
 name = "zrip-decode"
-version = "0.8.19"
+version = "0.8.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01c0749875821430cad5671129c1c6414966ef30380144a82bb21771c4687e0a"
+checksum = "bd250219eadbaad8f43f48d956d33a49e3ac96d76e30299a17f8b1f477e57928"
 dependencies = [
  "fearless_simd",
  "zrip-core",
@@ -2292,9 +2292,9 @@ dependencies = [
 
 [[package]]
 name = "zrip-encode"
-version = "0.10.2"
+version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "087d47dbc4a7c2a6bd758cb48ab3e401a7be4cfdb92776ea1deb3c3918b434a7"
+checksum = "77a1ac683b3afdf9aaf3345683791dd8710439767a13c35795bce9ca3650fb51"
 dependencies = [
  "fearless_simd",
  "zrip-core",
