@@ -157,6 +157,14 @@ field name is an error. Without the option, a newly written layer still uses an
 eligible integer `fid` attribute or assigns keys from one in feature order, and
 an append continues the existing sequence.
 
+A field named as the key column (ignoring case) that cannot supply the keys, because it is not
+an integer field or its values are not unique and non-null, is an error, as GDAL 3.12 refuses to
+create it; terrio no longer renames it. Name the key column otherwise with
+`VectorWriteOptions::fid_column`, GDAL's `FID` layer creation option (`--lco FID=gpkg_fid`), to
+keep such a field by its name and values. A field renamed because its name is taken (by the
+geometry column, or an earlier field that differs only in case) is written with a numeric suffix
+and reported by `warnings::take`.
+
 The write option uses the IDs present on the `Feature` values. `Feature::fid`
 always holds a number, so the writer cannot distinguish reader-generated IDs from
 explicit source IDs. The GeoJSON reader substitutes zero-based positions for missing, negative or

@@ -58,17 +58,36 @@ def test_issue_fixture_default_and_preserved_ids(tmp_path):
     ("attributes", "expected", "error"),
     [
         ([{"fid": 701}, {"fid": 802}], [701, 802], "conflicts with feature ID 91"),
-        ([{"fid": 701}, {"fid": 701}], [1, 2], "conflicts with feature ID 91"),
-        ([{"fid": "91"}, {"fid": "205"}], [1, 2], "must be an integer field"),
-        ([{"fid": 91.5}, {"fid": 205.5}], [1, 2], "must be an integer field"),
-        ([{"fid": 91, "FID": 91}, {"fid": 205, "FID": 205}], [91, 205], "multiple attributes"),
+        ([{"fid": 701}, {"fid": 701}], None, "conflicts with feature ID 91"),
+        ([{"fid": "91"}, {"fid": "205"}], None, "must be an integer field"),
+        ([{"fid": 91.5}, {"fid": 205.5}], None, "must be an integer field"),
+        ([{"fid": 91, "FID": 91}, {"fid": 205, "FID": 205}], None, "multiple attributes"),
     ],
 )
 def test_attribute_precedence_and_invalid_keys(tmp_path, attributes, expected, error):
+    """Check which attribute supplies the keys, and the keys refused.
+
+    Args:
+        tmp_path: Temporary directory for the GeoPackage.
+        attributes: The features' attributes.
+        expected: The keys of a default write, or None when it is refused.
+        error: The error of a write with preserve_fid.
+    """
     data = points([91, 205], attributes)
     output = tmp_path / "points.gpkg"
-    terrio.write_vector(data, str(output))
-    assert sqlite_ids(output) == expected
+    if expected is None:
+        # A field named as the key column that cannot supply the keys is refused, as GDAL
+        # refuses it, rather than renamed.
+        with pytest.raises(ValueError, match="primary key column 'fid'"):
+            terrio.write_vector(data, str(output))
+        assert not output.exists()
+        terrio.write_vector(data, str(output), options={"FID": "gpkg_fid"})
+        with closing(sqlite3.connect(output)) as conn:
+            names = [r[0] for r in conn.execute("SELECT name FROM pragma_table_info('points')")]
+        assert names[:3] == ["gpkg_fid", "geom", "fid"]
+    else:
+        terrio.write_vector(data, str(output))
+        assert sqlite_ids(output) == expected
     before = output.read_bytes()
     with pytest.raises(ValueError, match=error):
         terrio.write_vector(data, str(output), preserve_fid=True)

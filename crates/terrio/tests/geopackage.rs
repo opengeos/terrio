@@ -77,8 +77,8 @@ fn layer_with_json_columns() -> Layer {
     layer.geom_type = Some(terrio::GeometryType::Point);
     layer.add_field(FieldDef::new("payload", FieldType::Json).width(80));
     layer.add_field(FieldDef::new("plain", FieldType::Text));
-    // The writer already reserves "fid" for the SQLite rowid.
-    layer.add_field(FieldDef::new("fid", FieldType::Json));
+    // The geometry column is named "geom": the field is renamed, with its declaration.
+    layer.add_field(FieldDef::new("geom", FieldType::Json));
     let text = FieldValue::Text("[9007199254740993, 2]".into());
     layer.push(Feature { fid: 1, geometry: Some(Geometry::point(151.2, -33.9)), attributes: vec![text.clone(), text, FieldValue::Null] });
     layer
@@ -96,14 +96,14 @@ fn json_subtype_survives_memory_and_streaming_copies() {
     let types = ["String(JSON)", "String", "String(JSON)"];
     assert_eq!(types, std::array::from_fn(|i| dataset.ogr_type(read, i).to_string()));
     assert_eq!(read.features[0].attributes, layer.features[0].attributes);
-    assert_eq!(read.schema.fields()[2].name, "fid_1");
+    assert_eq!(read.schema.fields()[2].name, "geom_1");
 
     let assert_schema = |schema: OgrSchema| {
         let fields = &schema.layers[0].fields;
         assert_eq!(fields[0].sub_type.as_deref(), Some("JSON"));
         assert_eq!(fields[0].width, Some(80));
         assert_eq!(fields[1].sub_type, None);
-        assert_eq!(fields[2].name.as_deref(), Some("fid_1"));
+        assert_eq!(fields[2].name.as_deref(), Some("geom_1"));
         assert_eq!(fields[2].sub_type.as_deref(), Some("JSON"));
     };
     assert_schema(export_schema_bytes(bytes.clone(), "source.gpkg", None).unwrap());
@@ -296,4 +296,95 @@ fn buffered_writer_checks_ids_across_chunks_before_replacing_output() {
     writer.write(&layer).unwrap();
     assert!(writer.finish().unwrap_err().to_string().contains("duplicate feature ID 91"));
     assert_eq!(std::fs::read(path).unwrap(), b"existing");
+}
+
+/// Polygons with a Real `fid`, an `FID_1` and a name, as in opengeos/terrio#1557.
+fn float_fid_layer() -> Layer {
+    let mut layer = Layer::new("float_fid").with_epsg(4326);
+    layer.add_field(FieldDef::new("fid", FieldType::Float));
+    layer.add_field(FieldDef::new("FID_1", FieldType::Float));
+    layer.add_field(FieldDef::new("name", FieldType::Text));
+    for (i, (fid, fid_1, name)) in [(10.5, 7.0, "a"), (20.5, 8.0, "b")].into_iter().enumerate() {
+        let attributes = vec![FieldValue::Float(fid), FieldValue::Float(fid_1), FieldValue::Text(name.into())];
+        layer.push(Feature { fid: i as u64, geometry: Some(Geometry::point(i as f64, 0.0)), attributes });
+    }
+    layer
+}
+
+fn field_names(layer: &Layer) -> Vec<&str> {
+    layer.schema.fields().iter().map(|f| f.name.as_str()).collect()
+}
+
+/// GDAL 3.12 refuses to create a field named as the key column that cannot hold the feature
+/// IDs (`Wrong field type for fid`, `UNIQUE constraint failed`): terrio refuses the layer rather
+/// than renaming the field. The `FID` layer creation option names the key column otherwise, and
+/// then the fields keep their names and values, as with GDAL's `-lco FID=gpkg_fid`.
+#[test]
+fn field_named_as_the_key_column_is_refused_unless_fid_names_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.gpkg");
+    let path = path.to_str().unwrap();
+    let real = float_fid_layer();
+    let err = terrio::write_vector(std::slice::from_ref(&real), path, &Default::default()).unwrap_err().to_string();
+    assert!(err.contains("field 'fid'") && err.contains("not an integer field") && err.contains("FID"), "{err}");
+
+    let mut duplicates = Layer::new("dups").with_epsg(4326);
+    duplicates.add_field(FieldDef::new("FID", FieldType::Integer));
+    for i in 0..2 {
+        duplicates.push(Feature { fid: i, geometry: Some(Geometry::point(0.0, 0.0)), attributes: vec![FieldValue::Integer(5)] });
+    }
+    let err = terrio::write_vector(std::slice::from_ref(&duplicates), path, &Default::default()).unwrap_err().to_string();
+    assert!(err.contains("field 'FID'") && err.contains("not unique"), "{err}");
+
+    let mut options = VectorWriteOptions::default();
+    options.set_creation_options(path, [("FID", "gpkg_fid")]).unwrap();
+    for layer in [&real, &duplicates] {
+        terrio::write_vector(std::slice::from_ref(layer), path, &options).unwrap();
+        let back = open(path, None);
+        assert_eq!(field_names(&back), field_names(layer));
+        assert_eq!(
+            back.features.iter().map(|f| &f.attributes).collect::<Vec<_>>(),
+            layer.features.iter().map(|f| &f.attributes).collect::<Vec<_>>()
+        );
+        let schema = terrio::ops::vector_schema::export_schema_path(path, &[]).unwrap();
+        assert_eq!(schema.layers[0].fid_column_name.as_deref(), Some("gpkg_fid"));
+    }
+    // Other formats do not take it.
+    assert!(VectorWriteOptions::default().set_creation_options("out.geojson", [("FID", "id")]).is_err());
+}
+
+/// The streamed conversion refuses the same field, and takes the same option.
+#[test]
+fn streamed_conversion_refuses_a_field_named_as_the_key_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("float_fid.geojson");
+    let dst = dir.path().join("out.gpkg");
+    terrio::write_vector(&[float_fid_layer()], src.to_str().unwrap(), &Default::default()).unwrap();
+    let (src, dst) = (src.to_str().unwrap(), dst.to_str().unwrap());
+    let err = terrio::stream::convert(src, dst, &Default::default()).unwrap_err().to_string();
+    assert!(err.contains("field 'fid'") && err.contains("not an integer field"), "{err}");
+
+    let mut options = terrio::stream::ConvertOptions::default();
+    options.write.set_creation_options(dst, [("FID", "gpkg_fid")]).unwrap();
+    terrio::stream::convert(src, dst, &options).unwrap();
+    assert_eq!(field_names(&open(dst, None)), ["fid", "FID_1", "name"]);
+}
+
+/// A field renamed because its name is taken is reported, as GDAL warns of it.
+#[test]
+fn renamed_fields_are_reported() {
+    let mut layer = Layer::new("names").with_epsg(4326);
+    layer.add_field(FieldDef::new("Name", FieldType::Text));
+    layer.add_field(FieldDef::new("name", FieldType::Text));
+    layer.push(Feature {
+        fid: 0,
+        geometry: Some(Geometry::point(0.0, 0.0)),
+        attributes: vec![FieldValue::Text("x".into()), FieldValue::Text("a".into())],
+    });
+    let _ = terrio::warnings::take();
+    let bytes = terrio::memory::write_vector_bytes(&[layer], "names.gpkg", &Default::default()).unwrap();
+    let warnings = terrio::warnings::take();
+    assert!(warnings.iter().any(|w| w.contains("field 'name' is written as 'name_1'")), "{warnings:?}");
+    let back = terrio::memory::open_vector_bytes(bytes, "names.gpkg", &Default::default()).unwrap();
+    assert_eq!(field_names(&back.layers[0]), ["Name", "name_1"]);
 }

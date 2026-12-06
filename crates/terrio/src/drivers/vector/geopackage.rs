@@ -753,6 +753,9 @@ impl Builder {
     }
 
     pub(super) fn add_layer_with_options(&mut self, layer: &Layer, options: &VectorWriteOptions) -> Result<()> {
+        if let Some(column) = &options.fid_column {
+            self.set_fid_column(column);
+        }
         let preserve_declared_geometry_type = options.preserve_declared_geometry_type;
         if preserve_declared_geometry_type {
             super::profile::validate_geometry_type(layer.geom_type, &layer.features)?;
@@ -783,7 +786,7 @@ impl Builder {
             })
         };
         let small = |i: usize| layer.features.iter().filter_map(|ft| ft.attributes.get(i)?.as_i64()).all(|v| i32::try_from(v).is_ok());
-        let mut cols = self.layer_columns(layer, all_none, declared, has_z, fid_field, small);
+        let mut cols = self.layer_columns(layer, all_none, declared, has_z, fid_field, small)?;
         cols.z_hint = super::profile::dimension_hint(has_z, missing_z);
         if preserve_declared_geometry_type && declared.is_none() && cols.spatial && has_z {
             cols.z_hint = 2;
@@ -817,6 +820,11 @@ impl Builder {
     /// The columns of a layer's table, as GDAL creates them: `fid`, the geometry column of a
     /// spatial layer (declared with `declared`, GEOMETRY when `None`), and the fields but
     /// `fid_field`, integers as MEDIUMINT when `small` says they fit 32 bits.
+    ///
+    /// A field other than `fid_field` named as the key column (ignoring case) is refused, as
+    /// GDAL 3.12 refuses to create it: it cannot hold the feature IDs, and renaming it would
+    /// give it a name the caller did not choose. A field named as the geometry column or as an
+    /// earlier field is renamed with a numeric suffix, with a warning.
     pub(crate) fn layer_columns(
         &mut self,
         layer: &Layer,
@@ -825,7 +833,7 @@ impl Builder {
         has_z: bool,
         fid_field: Option<usize>,
         small: impl Fn(usize) -> bool,
-    ) -> LayerColumns {
+    ) -> Result<LayerColumns> {
         let s = SpatialRef::from_layer(layer);
         let spatial = !(all_none && layer.geom_type.is_none() && s.is_unknown());
         let srs_id = if spatial { self.srs_id(&s, super::trusted_epsg(layer), super::output_wkt(layer)) } else { 0 };
@@ -844,11 +852,30 @@ impl Builder {
             if Some(i) == fid_field {
                 continue;
             }
+            if f.name.eq_ignore_ascii_case(&self.fid_column) {
+                let reason = if f.field_type == FieldType::Integer {
+                    "its values are not unique and non-null"
+                } else {
+                    "it is not an integer field"
+                };
+                return Err(Error::InvalidArgument(format!(
+                    "GeoPackage layer '{}': field '{}' has the name of the primary key column '{}' but cannot hold the \
+                     feature IDs ({reason}); name the key column otherwise with the FID layer creation option \
+                     (FID=NAME), or rename the field",
+                    layer.name, f.name, self.fid_column
+                )));
+            }
             let mut name = f.name.clone();
             let mut n = 1;
             while col_names.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
                 name = format!("{}_{n}", f.name);
                 n += 1;
+            }
+            if name != f.name {
+                crate::warnings::warn(format!(
+                    "GeoPackage layer '{}': field '{}' is written as '{name}', as its name is already taken",
+                    layer.name, f.name
+                ));
             }
             let t = match f.field_type {
                 FieldType::Integer => {
@@ -871,7 +898,7 @@ impl Builder {
             kept.push(i);
         }
         sql.push(')');
-        LayerColumns { sql, spatial, srs_id, type_name, z_hint: i64::from(has_z), m_hint: 0, fid_field, kept, json_columns }
+        Ok(LayerColumns { sql, spatial, srs_id, type_name, z_hint: i64::from(has_z), m_hint: 0, fid_field, kept, json_columns })
     }
 
     /// Records a layer's table and its metadata: `gpkg_contents` with the extent,
@@ -1383,7 +1410,7 @@ mod tests {
         layer.add_field(FieldDef::new("population", FieldType::Integer).width(10));
         layer.push(Feature { fid: 1, geometry: None, attributes: vec![FieldValue::Integer(42)] });
         let mut builder = Builder::new();
-        let columns = builder.layer_columns(&layer, true, None, false, None, |_| true);
+        let columns = builder.layer_columns(&layer, true, None, false, None, |_| true).unwrap();
         assert!(columns.sql.contains("\"population\" INTEGER"), "{}", columns.sql);
     }
 

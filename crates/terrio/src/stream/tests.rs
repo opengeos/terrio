@@ -800,7 +800,7 @@ fn geopackage_streams_register_optional_measures_across_chunks() {
     writer.finish().unwrap();
     check(&single);
     let multi = directory.path().join("multi.gpkg").to_string_lossy().into_owned();
-    let mut sink = GpkgLayersSink::create(&multi, &[schema_of(&layer)], false).unwrap().unwrap();
+    let mut sink = GpkgLayersSink::create(&multi, &[schema_of(&layer)], false, "fid").unwrap().unwrap();
     for feature in &layer.features {
         let mut chunk = schema_of(&layer);
         chunk.features.push(feature.clone());
@@ -838,7 +838,7 @@ fn geopackage_streams_register_optional_heights_across_chunks() {
     writer.finish().unwrap();
     check(&single);
     let multi = directory.path().join("multi.gpkg").to_string_lossy().into_owned();
-    let mut sink = GpkgLayersSink::create(&multi, &[schema_of(&layer)], false).unwrap().unwrap();
+    let mut sink = GpkgLayersSink::create(&multi, &[schema_of(&layer)], false, "fid").unwrap().unwrap();
     for feature in &layer.features {
         let mut chunk = schema_of(&layer);
         chunk.features.push(feature.clone());
@@ -901,7 +901,7 @@ fn geopackage_streams_preserve_measures_and_register_them() {
         writer.finish().unwrap();
         check(&single);
         let multi = dir.path().join(format!("multi-{preserve}.gpkg")).to_string_lossy().into_owned();
-        let mut sink = GpkgLayersSink::create(&multi, &[schema_of(&layer)], preserve).unwrap().unwrap();
+        let mut sink = GpkgLayersSink::create(&multi, &[schema_of(&layer)], preserve, "fid").unwrap().unwrap();
         sink.write(0, &layer).unwrap();
         sink.finish().unwrap();
         check(&multi);
@@ -939,7 +939,7 @@ fn geopackage_streams_reject_incompatible_preserved_types() {
     assert!(FeatureWriter::create(&single, &layer, Some(&LayerProfile::of(&layer)), &options).is_err());
     assert!(!std::path::Path::new(&single).exists());
     let multi = directory.path().join("bad-multi.gpkg").to_string_lossy().into_owned();
-    let mut sink = GpkgLayersSink::create(&multi, &[schema_of(&layer)], true).unwrap().unwrap();
+    let mut sink = GpkgLayersSink::create(&multi, &[schema_of(&layer)], true, "fid").unwrap().unwrap();
     assert!(sink.write(0, &layer).unwrap_err().to_string().contains("does not match declared"));
 }
 
