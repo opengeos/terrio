@@ -113,9 +113,10 @@ pub fn ring_needs_closing(coords: &[Coord]) -> bool {
 
 /// Converts a ring coordinate sequence to Terrio's open-ring representation by dropping a redundant
 /// closing vertex only when the first and last coordinates match in every ordinate (X, Y, Z and
-/// M). Unclosed vertical 3D rings and rings with a distinct closing measure are kept intact.
+/// M), and the remaining sequence would need that vertex re-appended on write. Consecutive
+/// closing copies are retained, as are unclosed vertical 3D rings and distinct closing measures.
 pub fn open_ring(mut coords: Vec<Coord>) -> Ring {
-    if coords.len() > 1 && coord_eq(&coords[0], &coords[coords.len() - 1]) {
+    if coords.len() > 1 && coord_eq(&coords[0], &coords[coords.len() - 1]) && ring_needs_closing(&coords[..coords.len() - 1]) {
         coords.pop();
     }
     Ring::new(coords)
@@ -392,6 +393,23 @@ mod tests {
         assert!((cs[0].x - -73.98647263351127).abs() < 1e-9 && (cs[0].y - 40.71562970330491).abs() < 1e-9, "{:?}", cs[0]);
         assert_eq!(cs[1].z, Some(12.5));
         assert_eq!(out.crs_epsg(), Some(4326));
+    }
+
+    #[test]
+    fn opening_rings_keeps_consecutive_closing_vertices() {
+        let a = Coord::xyz(0., 0., 0.);
+        let b = Coord::xyz(1., 0., 0.);
+        let c = Coord::xyz(1., 1., 0.);
+        for coords in [
+            vec![a.clone(), b.clone(), c.clone(), a.clone(), a.clone()],
+            vec![a.clone(), b.clone(), a.clone(), a.clone()],
+            vec![a.clone(), a.clone(), a.clone()],
+            vec![a.clone(), a.clone()],
+        ] {
+            assert_eq!(open_ring(coords.clone()).0, coords);
+        }
+        // A single closing copy can be omitted and restored losslessly on write.
+        assert_eq!(open_ring(vec![a.clone(), b.clone(), c.clone(), c.clone(), a.clone()]).0, vec![a, b, c.clone(), c]);
     }
 
     #[test]

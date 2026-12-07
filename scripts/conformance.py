@@ -3817,6 +3817,29 @@ def suite_vector_cursor(ctx):
     return suite
 
 
+def suite_ring_vertices(ctx):
+    """Verify repeated ring vertices in stored GeoPackage and FlatGeobuf geometries.
+
+    Args:
+        ctx: Conformance execution context.
+
+    Returns:
+        Suite: Exact coordinate comparisons independently decoded by GDAL/OGR.
+    """
+    suite = Suite("ring-vertices", "Repeated polygon ring vertices", "GDAL/OGR",
+                  "Exact XYZ coordinates and point counts for repeated terminal and interior vertices, "
+                  "including degenerate rings, holes and MultiPolygons; whole writes, streamed conversions "
+                  "and read/write cycles. GeoPackage SQLite integrity is also checked.")
+    missing = missing_modules("terrio", "pytest", "osgeo")
+    if missing:
+        suite.skipped = "needs " + ", ".join(missing)
+        return suite
+    complete, detail = _pytest_module_conformance(
+        ctx, "test_vertical_ring_closure.py", selection="repeated_closing_vertices", expected_count=4)
+    suite.cases.append(Case("ring sequences", "GeoPackage and FlatGeobuf", IDENTICAL if complete else DIFFERS, detail))
+    return suite
+
+
 def suite_vector_ranges(ctx):
     """Compare STAC vector asset ranges with GDAL on Natural Earth point data.
 
@@ -5252,6 +5275,7 @@ SUITES = OrderedDict(
         ("png-jpeg-reads", suite_png_jpeg_reads),
         ("streams", suite_streams),
         ("vector-ranges", suite_vector_ranges),
+        ("ring-vertices", suite_ring_vertices),
         ("wfs", suite_wfs),
         ("oapif", suite_oapif),
         ("tiles", suite_tiles),

@@ -50,6 +50,13 @@ handled as follows; none is changed to agree with the older database:
 
 Moving all of terrio's GDAL reference to GDAL 3.13.3 on PROJ 9.9.0 is a separate, later decision.
 
+## Polygon ring vertex preservation
+
+`python -m pytest python/tests/test_vertical_ring_closure.py` checks closing edges and repeated
+ring vertices. The `ring-vertices` conformance suite uses GDAL/OGR to inspect the exact stored
+XYZ sequence in GeoPackage and FlatGeobuf after whole writes, streamed conversions and
+read/write cycles, including degenerate rings, holes and MultiPolygons (issue #1562).
+
 ## GeoPackage feature ID preservation
 
 `cargo test -p terrio --test merged geopackage::` includes the #1220 GeoJSON
