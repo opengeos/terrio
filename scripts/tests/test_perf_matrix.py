@@ -1493,8 +1493,8 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["Cargo.lock"]) == ["geotiff", "zarr", "geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                    "geojsonseq", "csv", "geotiff-write", "zarr-write",
                                                    "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "zonal", "warp", "terrain", "vectorize", "vector-ops",
-                                                   "cli", "cli-vector", "mcp", "mcp-vector", "geotiff-real", "geoparquet-real", "osm", "geopackage-tiles", "grib", "netcdf", "hdf5",
-                                                   "jpeg2000"]
+                                                   "cli", "cli-vector", "mcp", "mcp-vector", "geotiff-real", "geoparquet-real", "osm", "geopackage-tiles", "warped-vrt", "grib",
+                                                   "netcdf", "hdf5", "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/stream/sqlite.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
                                                                          "geojsonseq", "csv", "cli-vector", "geoparquet-real"]
     assert perf_matrix.touched(["crates/terrio/src/stream/mod.rs"]) == ["geoparquet", "flatgeobuf", "geopackage", "shapefile", "geojson",
@@ -1506,12 +1506,12 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["crates/terrio/src/drivers/vector/geojson_lists.rs"]) == ["geojson", "geojsonseq"]
     assert perf_matrix.touched(["crates/terrio/src/ops/sql/select.rs"]) == ["geopackage"]
     assert perf_matrix.touched(["python/src/raster.rs"]) == ["geotiff", "zarr", "geotiff-write", "zarr-write", "geotiff-real", "geopackage-tiles",
-                                                         "grib", "netcdf", "hdf5", "jpeg2000"]
+                                                         "warped-vrt", "grib", "netcdf", "hdf5", "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/grib/remote.rs"]) == ["grib"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/jp2.rs"]) == ["grib", "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/jp2/tile_index.rs"]) == ["grib", "jpeg2000"]
-    assert perf_matrix.touched(["crates/terrio/src/cog.rs"]) == ["geotiff", "geotiff-write", "cli", "geotiff-real", "grib", "jpeg2000"]
-    assert perf_matrix.touched(["crates/terrio/src/geotiff.rs"]) == ["geotiff", "cli", "geotiff-real", "grib", "jpeg2000"]
+    assert perf_matrix.touched(["crates/terrio/src/cog.rs"]) == ["geotiff", "geotiff-write", "cli", "geotiff-real", "warped-vrt", "grib", "jpeg2000"]
+    assert perf_matrix.touched(["crates/terrio/src/geotiff.rs"]) == ["geotiff", "cli", "geotiff-real", "warped-vrt", "grib", "jpeg2000"]
     assert perf_matrix.touched(["crates/terrio/src/formats.rs"]) == ["grib", "netcdf", "hdf5"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/netcdf.rs"]) == ["netcdf"]
     assert perf_matrix.touched(["crates/terrio/src/drivers/hdf5.rs"]) == ["netcdf", "hdf5"]
@@ -1529,8 +1529,8 @@ def test_changed_files_choose_the_formats_to_measure():
     assert perf_matrix.touched(["python/src/ops.rs"]) == ["geopackage", "shapefile", "geojson", "geojsonseq", "csv", "geotiff-write", "zarr-write",
                                                        "geoparquet-write", "flatgeobuf-write", "geopackage-write", "rasterize", "warp", "vectorize",
                                                        "vector-ops", "osm"]
-    assert perf_matrix.touched(["crates/terrio-crs/src/bodies.rs"]) == ["warp", "vector-ops"]
-    assert perf_matrix.touched(["crates/terrio/src/ops/warp/window.rs"]) == ["warp"]
+    assert perf_matrix.touched(["crates/terrio-crs/src/bodies.rs"]) == ["warp", "vector-ops", "warped-vrt"]
+    assert perf_matrix.touched(["crates/terrio/src/ops/warp/window.rs"]) == ["warp", "warped-vrt"]
     assert perf_matrix.touched(["crates/terrio/src/ops/dem.rs", "crates/terrio/src/ops/calc/eval.rs"]) == ["terrain"]
     assert perf_matrix.touched(["crates/terrio/src/ops/contour.rs", "python/src/analysis.rs"]) == ["zonal", "vectorize", "vector-ops"]
     assert perf_matrix.touched(["crates/terrio/src/ops/vector_clip.rs"]) == ["vector-ops"]
@@ -4163,6 +4163,38 @@ def test_rust_spec_lists_the_reads_of_the_formats_reader():
     assert perf_matrix.rust_spec({"format": "geoparquet", "src": "/d/p.parquet", "access": "columns", "meta": {}})["items"] == [{"columns": gp.COLUMNS}]
     where = perf_matrix.rust_spec({"format": "geoparquet", "src": "s3://b/p.parquet", "access": "where", "meta": {}})
     assert where["items"] == [{"sql": f"SELECT * FROM p WHERE {gp.WHERE}"}]
+
+
+def test_warped_vrt_reads_rows_of_tiles_with_a_handle_per_thread(tmp_path, monkeypatch):
+    """A warped VRT's item is a row of adjacent tiles; threads read whole rows, and the Rust program the same rows.
+
+    Its read needs some of the source's blocks; terrio reads the same values in one thread or
+    several, as many as GDAL and close to its sum (its warp samples otherwise: see `WarpedVrt`).
+
+    Args:
+        tmp_path: Isolated fixture directory.
+        monkeypatch: Scoped size and fixture replacements.
+    """
+    pytest.importorskip("osgeo.gdal")
+    pytest.importorskip("terrio.rio")
+    vrt = perf_matrix.WarpedVrt
+    for name, value in {"SRC": (1024, 512), "TILE": 40, "ROWS": 4, "PER_ROW": 5, "FIXTURES": {"rgb_lzw_band_strip128": ["BLOCKYSIZE=128"]}}.items():
+        monkeypatch.setattr(vrt, name, value)
+    vrt.make(tmp_path)
+    path = tmp_path / "rgb_lzw_band_strip128.vrt"
+    meta = vrt.meta(path, "threads4")
+    assert 0 < meta["need_bytes"] < (tmp_path / "rgb_lzw_band_strip128_src.tif").stat().st_size
+    rows = vrt.rows(meta)
+    assert len(rows) == 4 and all(len(r) == 5 and r[1][0] - r[0][0] == 40 and len({w[1] for w in r}) == 1 for r in rows)
+    spec = perf_matrix.rust_spec({"format": "warped-vrt", "src": str(path), "access": "threads2", "meta": meta})
+    assert spec["threads"] == 2 and spec["items"] == [{"windows": [list(w) for w in r]} for r in rows]
+    assert spec["warm"] == str(tmp_path / "_warmup.vrt")
+    samples = {(tool, access): perf_matrix.worker({"format": "warped-vrt", "tool": tool, "src": str(path), "access": access, "meta": meta})
+               for tool, access in (("gdal", "tiles"), ("terrio", "tiles"), ("terrio", "threads2"))}
+    one, many, gdal = samples["terrio", "tiles"], samples["terrio", "threads2"], samples["gdal", "tiles"]
+    assert many["digest"] == one["digest"]
+    # terrio's grid-invariant sampling puts some values a few levels off GDAL's.
+    assert one["n"] == gdal["n"] == 4 * 5 * 3 * 40 * 40 and math.isclose(one["sum"], gdal["sum"], rel_tol=1e-4)
 
 
 _FAKE_READER = """

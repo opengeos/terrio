@@ -22,12 +22,13 @@ time ratios by axis, so a round of optimization starts from the slow areas, not 
 
 `--base DIR` times a second terrio build (`pip install --target DIR` of its wheel) in the same
 run, interleaved with this one and GDAL: the report then gives this build's time against the base.
-`--rust PROGRAM` times the same reads through terrio's Rust API, without Python (geotiff, zarr and
-geoparquet; PROGRAM: `cargo build --release -p terrio --example perf_matrix_reader`).
+`--rust PROGRAM` times the same reads through terrio's Rust API, without Python (geotiff, zarr,
+geoparquet and warped-vrt; PROGRAM: `cargo build --release -p terrio --example perf_matrix_reader`).
 
 Formats: geotiff, zarr, geoparquet, flatgeobuf, geopackage, shapefile, geojson, geojsonseq, csv,
 geopackage-tiles (GeoPackage tile pyramids, PNG and WebP files), grib, netcdf, hdf5 (a variable
-of a netCDF-4 file read as HDF5), jpeg2000; geotiff-write, zarr-write,
+of a netCDF-4 file read as HDF5), jpeg2000, warped-vrt (a warped VRT of a mosaic VRT of a GeoTIFF,
+read as rows of small tiles by 1 to 8 threads, a handle each); geotiff-write, zarr-write,
 geoparquet-write, flatgeobuf-write and geopackage-write: writes of the GeoTIFF and GeoParquet
 fixtures, each compared with GDAL's output; the operations
 warp and terrain, which run on a GeoTIFF fixture and compare their output with GDAL's pixel by
@@ -4900,6 +4901,187 @@ PATHS["geopackage-tiles"] = [
 ]
 
 
+class WarpedVrt(GeoTiff):
+    """A warped VRT over a mosaic VRT of a GeoTIFF, read as rows of small tiles by 1 to 8 threads (#1561).
+
+    The source is a 14400 x 7200 RGB uint8 GeoTIFF in EPSG:4326 (two copies of `terrain` side by
+    side), LZW, each band in its own plane, stored in one-row strips (GDAL's default), strips of
+    128 rows or 256 x 256 tiles. GDAL 3.13.3 writes a mosaic VRT of it (`gdalbuildvrt -r
+    bilinear`) and a warped VRT of the mosaic in EPSG:3857 (`gdalwarp -of VRT -r bilinear`), the
+    fixture. A tile generator's reads: rows of 235 x 235 windows through one handle (`tiles`), or N
+    threads with a handle each taking every N-th row (`threadsN`), each window warping its source
+    footprint. Both tools read the same VRT files. terrio warps with its default, grid-invariant
+    sampling, so about a third of its values differ from GDAL's by a few levels: the report lists
+    these cases as differing, with their times.
+    """
+
+    # name: the source's block layout, as GDAL creation options
+    FIXTURES = {
+        "rgb_lzw_band_strip1": [],
+        "rgb_lzw_band_strip128": ["BLOCKYSIZE=128"],
+        "rgb_lzw_band_tiled256": ["TILED=YES"],
+    }
+    # The rows through one handle; N threads each with a handle, taking every N-th row (`THREAD_COUNTS`).
+    ACCESS = ["tiles", "threads4"]
+    EXT = ".vrt"
+    SOURCES = ["local"]
+    SRC = (14400, 7200)  # the source's width and height: 1/120 degree pixels
+    TILE, ROWS, PER_ROW = 235, 8, 12
+
+    @staticmethod
+    def axes(name: str) -> dict:
+        """The values of the matrix's axes for a fixture.
+
+        Args:
+            name: The fixture's name.
+
+        Returns:
+            Its `codec`, `dtype` and `layout`.
+        """
+        return {"codec": "LZW", "dtype": "uint8", "layout": f"warped vrt/{name.rsplit('_', 1)[1]}/band/3b"}
+
+    @staticmethod
+    def make(out: Path) -> None:
+        """Writes the fixtures that are not there yet (each a source, its mosaic VRT and its warped VRT) and a warm-up VRT.
+
+        The VRTs name their sources by absolute path: a fixture is staged in a directory of its own
+        before it is published beside them.
+
+        Args:
+            out: The directory of the format's fixtures.
+        """
+        import numpy as np
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        out = out.resolve()
+
+        def source(width, height):
+            mem = gdal.GetDriverByName("MEM").Create("", width, height, 3)
+            mem.SetGeoTransform((-180, 120 / width, 0, 65, 0, -60 / height))
+            mem.SetProjection("EPSG:4326")
+            half = terrain(np, height, 3, "uint8")  # a square: the image is two of it side by side
+            for b in range(3):
+                for x in range(0, width, height):
+                    mem.GetRasterBand(b + 1).WriteArray(half[b][:, : width - x], x, 0)
+            return mem
+
+        def write(name, mem, opts):
+            src, merged, path = out / f"{name}_src.tif", out / f"{name}_merged.vrt", out / f"{name}.vrt"
+            publish(src, lambda tmp: gdal.Translate(str(tmp), mem, format="GTiff", creationOptions=["COMPRESS=LZW", "INTERLEAVE=BAND", "PHOTOMETRIC=RGB", *opts]).Close())
+            publish(merged, lambda tmp: gdal.BuildVRT(str(tmp), [str(src)], resampleAlg="bilinear").Close())
+            publish(path, lambda tmp: gdal.Warp(str(tmp), str(merged), format="VRT", dstSRS="EPSG:3857", resampleAlg="bilinear").Close())
+            return path
+
+        write("_warmup", source(512, 256), [])
+        mem = None
+        for name, opts in WarpedVrt.FIXTURES.items():
+            if (out / f"{name}.vrt").exists():
+                continue
+            mem = mem or source(*WarpedVrt.SRC)
+            path = write(name, mem, opts)
+            print(f"{path.name}: {(out / f'{name}_src.tif').stat().st_size >> 20} MB source", flush=True)
+
+    @staticmethod
+    def rows(meta: dict) -> list[list[tuple[int, int, int, int]]]:
+        """The rows of tiles read: `ROWS` rows spread over the raster, each `PER_ROW` adjacent tiles across its middle.
+
+        Args:
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            Each row's windows, `(x, y, width, height)`.
+        """
+        t, xsize, ysize = WarpedVrt.TILE, meta["xsize"], meta["ysize"]
+        x0 = (xsize - WarpedVrt.PER_ROW * t) // 2
+        ys = [int((r + 0.5) * (ysize - t) / WarpedVrt.ROWS) for r in range(WarpedVrt.ROWS)]
+        return [[(x0 + i * t, y, t, t) for i in range(WarpedVrt.PER_ROW)] for y in ys]
+
+    @staticmethod
+    def meta(path: Path, access: str) -> dict:
+        """What the reads need: the source's blocks under the windows' source footprints.
+
+        A window's footprint is the source pixels its edge maps to (every 8 pixels, through GDAL's
+        transformer from the warped VRT to the source), widened by the bilinear kernel's pixel;
+        each block it touches counts once, in each band.
+
+        Args:
+            path: The fixture.
+            access: The access pattern.
+
+        Returns:
+            `size`, `xsize`, `ysize` and `need_bytes`.
+        """
+        from osgeo import gdal
+
+        gdal.UseExceptions()
+        ds = gdal.Open(str(path))
+        src = gdal.Open(str(path.with_name(path.stem + "_src.tif")))
+        m = {"size": min(ds.RasterXSize, ds.RasterYSize), "xsize": ds.RasterXSize, "ysize": ds.RasterYSize}
+        to_src = gdal.Transformer(src, ds, [])
+        need, seen = 0, set()
+        for x, y, w, h in (win for row in WarpedVrt.rows(m) for win in row):
+            xs, ys = [*range(0, w, 8), w], [*range(0, h, 8), h]  # every 8 pixels, and the far edge
+            edge = [(x + i, y + j) for i in xs for j in (0, h)] + [(x + i, y + j) for i in (0, w) for j in ys]
+            pts = [p for ok, p in (to_src.TransformPoint(1, px, py) for px, py in edge) if ok]
+            x0, x1 = max(0, math.floor(min(p[0] for p in pts)) - 1), min(src.RasterXSize, math.ceil(max(p[0] for p in pts)) + 1)
+            y0, y1 = max(0, math.floor(min(p[1] for p in pts)) - 1), min(src.RasterYSize, math.ceil(max(p[1] for p in pts)) + 1)
+            for b in range(1, src.RasterCount + 1):
+                band = src.GetRasterBand(b)
+                bw, bh = band.GetBlockSize()
+                for by in range(y0 // bh, (y1 - 1) // bh + 1):
+                    for bx in range(x0 // bw, (x1 - 1) // bw + 1):
+                        off = band.GetMetadataItem(f"BLOCK_OFFSET_{bx}_{by}", "TIFF")
+                        if off is not None and off not in seen:
+                            seen.add(off)
+                            need += int(band.GetMetadataItem(f"BLOCK_SIZE_{bx}_{by}", "TIFF") or 0)
+        return {**m, "need_bytes": need}
+
+    @staticmethod
+    def reader(tool: str, access: str, meta: dict):
+        """How a tool reads a fixture: each item a row of tiles, its windows' bands one after another.
+
+        Args:
+            tool: `terrio` or `gdal`.
+            access: The access pattern.
+            meta: What `meta` returned for the fixture.
+
+        Returns:
+            `(open, items, check, warm)`, as `GeoTiff.reader`'s.
+        """
+        import numpy as np
+
+        open_, _, check, warm = GeoTiff.reader(tool, "window", meta)
+        if tool == "terrio":
+            from terrio.rio.windows import Window
+
+            def win(ds, w):
+                return ds.read(window=Window(*w))
+        else:
+
+            def win(ds, w):
+                return ds.ReadAsArray(*w)
+
+        items = [lambda ds, row=row: np.concatenate([win(ds, w) for w in row]) for row in WarpedVrt.rows(meta)]
+        return open_, items, check, warm
+
+
+FORMATS["warped-vrt"] = WarpedVrt
+PATHS["warped-vrt"] = [
+    "crates/terrio/src/ops/vrt*",
+    "crates/terrio/src/ops/warp*",
+    "crates/terrio/src/ops/mod.rs",  # the warp's shared grid and resampling code
+    "crates/terrio/src/crs.rs",
+    "crates/terrio-crs/src/*",
+    "crates/terrio/src/resampled_read.rs",
+    "crates/terrio/src/cog.rs",
+    "crates/terrio/src/geotiff.rs",
+    "crates/terrio/src/tiff_*",
+    "python/python/terrio/rio/*",
+    "python/src/raster.rs",
+]
+
+
 class GeoTiffLarge(GeoTiff):
     """A GeoTIFF larger than a capped worker's memory (`run --memory-max`): reads of bounded
     outputs (windows, threads, decimated) and a whole-file copy that must stream to fit.
@@ -6422,14 +6604,15 @@ def rewarm(path: Path) -> None:
                 pass
 
 
-RUST_FORMATS = ("geotiff", "zarr", "geoparquet")  # the formats the `rust` tool (`--rust`) reads
+RUST_FORMATS = ("geotiff", "zarr", "geoparquet", "warped-vrt")  # the formats the `rust` tool (`--rust`) reads
 
 
 def rust_spec(spec: dict) -> dict:
     """What the `rust` tool's program (`crates/terrio/examples/perf_matrix_reader.rs`) reads for a case.
 
     The items are the format's `reader`'s, in order: GeoTIFF's windows, whole raster and
-    decimation by 8 (`overview`); Zarr's windows, whole array and band 6; GeoParquet's bboxes,
+    decimation by 8 (`overview`); a warped VRT's rows of tiles, each item a row's windows; Zarr's
+    windows, whole array and band 6; GeoParquet's bboxes,
     columns, whole file and `where` (terrio's SQL, as terrio's reader runs it).
 
     Args:
@@ -6442,7 +6625,10 @@ def rust_spec(spec: dict) -> dict:
     fmt, src, meta, n_threads = spec["format"], spec["src"], spec["meta"], threads(spec["access"])
     access = "threads4" if n_threads else spec["access"]  # every threadsN reads threads4's 16 parts, as the Python readers do
     parts = {"window": 1, "windows16": 16, "bbox": 1, "bbox16": 16, "threads4": 16}.get(access)
-    if fmt == "geoparquet":
+    if fmt == "warped-vrt":  # a row of tiles per item, as WarpedVrt.reader's
+        kind = "raster"
+        items = [{"windows": [list(w) for w in row]} for row in WarpedVrt.rows(meta)]
+    elif fmt == "geoparquet":
         kind = "table"
         layer = src.rsplit("/", 1)[-1].removesuffix(GeoParquet.EXT)
         items = ([{"bbox": list(b)} for b in GeoParquet.bboxes(parts)] if parts
