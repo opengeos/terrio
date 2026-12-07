@@ -486,7 +486,8 @@ transformer and widened by a pixel for the bilinear kernel. Local reads only; `/
 it when named (`/perf-matrix warped-vrt`), its fixtures being about 1 GB. terrio warps a VRT
 with its default, grid-invariant sampling, not GDAL's chunk-dependent sampling: about a third of
 the values differ from GDAL's by a few levels (11 at most), so these cases are reported as
-differing and left out of the rankings; their times, thread scaling and `--base` ratios stand.
+differing, with their times, and left out of the rankings, the thread-scaling summary and the
+`--base` summary, which compare matching cases only.
 
 GRIB fixtures are GRIB2 files that GDAL's GRIB driver writes from `terrain` data (float32,
 2048 x 2048) on a regular latitude/longitude grid in EPSG:4326, one message per band, in
