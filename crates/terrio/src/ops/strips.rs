@@ -13,10 +13,17 @@ use wbraster::raster::RasterData;
 const STRIP_BYTES: usize = 64 << 20;
 
 /// The rows of the strips a raster of `width` pixels and `bands` bands of `value_size` bytes is
-/// processed in: about 64 MB of values, a multiple of `block` rows (the input's blocks, read
-/// whole), at least one block.
+/// processed in: about 64 MB of values (a sixteenth of the memory the process can use when that
+/// is less, at least 1 MB), a multiple of `block` rows (the input's blocks, read whole), at least
+/// one block.
 pub(crate) fn strip_rows(width: usize, bands: usize, value_size: usize, block: Option<usize>) -> usize {
-    rows_of(STRIP_BYTES, width, bands, value_size, block)
+    rows_of(strip_bytes(crate::usable_memory()), width, bands, value_size, block)
+}
+
+/// The bytes of values per strip when the process can use `usable` bytes: several strips are in
+/// flight at once, so a process under a memory limit (a cgroup's) takes smaller ones.
+fn strip_bytes(usable: Option<u64>) -> usize {
+    usable.map_or(STRIP_BYTES, |m| usize::try_from(m / 16).unwrap_or(usize::MAX).clamp(1 << 20, STRIP_BYTES))
 }
 
 /// About this many bytes of values per strip read by [`read_ahead`], which holds several.
@@ -562,6 +569,18 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    /// Strips are about 64 MB of values, a sixteenth of the usable memory when that is less (a
+    /// process in a 512 MiB cgroup), never under 1 MB.
+    #[test]
+    fn strips_shrink_with_the_memory_the_process_can_use() {
+        assert_eq!(strip_bytes(None), STRIP_BYTES);
+        assert_eq!(strip_bytes(Some(64 << 30)), STRIP_BYTES);
+        assert_eq!(strip_bytes(Some(512 << 20)), 32 << 20);
+        assert_eq!(strip_bytes(Some(4 << 20)), 1 << 20);
+        // Still a whole row of the input's blocks: 512 rows of 64 KiB, whatever the budget.
+        assert_eq!(rows_of(strip_bytes(Some(256 << 20)), 32768, 1, 2, Some(512)), 512);
     }
 
     /// An output gathered whole (a format other than GeoTIFF and COG) that the process cannot hold

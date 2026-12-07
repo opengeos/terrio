@@ -707,6 +707,20 @@ pub fn open_raster_lazy(path: &str) -> Result<LazyRaster> {
     LazyRaster::open(path)
 }
 
+/// Opens `path` to be copied a strip of rows at a time (see [`LazyRaster::write`]), or `None` when
+/// it is read whole: files of the formats [`crate::formats::RasterDriver::reads_by_window`] names
+/// are read by window, others (such as Esri ASCII grids) are not. A file the lazy reader cannot
+/// open (a `GDAL:` path, or one only GDAL's fallback reads) is read whole, which reports any
+/// error; so is a VRT it cannot read by window (its sources resampled, or read whole themselves).
+pub fn open_raster_by_window(path: &str) -> Option<LazyRaster> {
+    use crate::formats::RasterDriver;
+    let driver = RasterDriver::for_extension(path);
+    if !driver.is_some_and(RasterDriver::reads_by_window) {
+        return None;
+    }
+    LazyRaster::open(path).ok().filter(|r| driver != Some(RasterDriver::VRT) || r.reads_by_window())
+}
+
 /// A raster a public constructor opened (callers may hand them untrusted files), unless it
 /// declares more than `TERRIO_MAX_DECLARED_BYTES` or `TERRIO_MAX_BANDS` allow (see
 /// [`crate::declared`]).
@@ -4964,6 +4978,28 @@ pub(crate) fn sample_type<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<(DataT
 
 #[cfg(test)]
 mod tests {
+    /// A GeoTIFF is opened to be copied by window; a format read whole, or a file the lazy reader
+    /// cannot open (which the whole read may still read, through GDAL, or report), is left to
+    /// the whole read.
+    #[test]
+    fn open_raster_by_window_leaves_other_inputs_to_the_whole_read() {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        let opened = super::open_raster_by_window(data.join("approx_min_max_mask_blocks.tif").to_str().unwrap());
+        assert!(opened.is_some_and(|r| r.reads_by_window()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str, text: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, text).unwrap();
+            p.to_str().unwrap().to_string()
+        };
+        // A format read whole is not opened at all (a valid grid would be read whole all the same);
+        // a broken VRT or TIFF, or a `GDAL:` path, is left for the whole read to open or report.
+        assert!(super::open_raster_by_window(&path("a.asc", "not opened")).is_none());
+        assert!(super::open_raster_by_window(&path("a.vrt", "<VRTDataset broken")).is_none());
+        assert!(super::open_raster_by_window(&path("a.tif", "not a TIFF")).is_none());
+        assert!(super::open_raster_by_window(&format!("GDAL:{}", data.join("approx_min_max_mask_blocks.tif").display())).is_none());
+    }
+
     /// A transient metadata read must remain retryable, rather than become cached absence.
     #[test]
     fn overview_metadata_read_error_can_be_retried() {

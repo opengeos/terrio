@@ -2797,6 +2797,24 @@ pub(crate) mod fallible {
         usable_within(physical, &std::fs::read_to_string("/proc/self/limits").unwrap_or_default())
     }
 
+    /// The memory a cgroup's limit or the resident-set limit (`RLIMIT_RSS`) holds the process to,
+    /// when less than the physical memory (`MemTotal`); `None` when none does or none can be read.
+    /// Unlike [`usable_memory`], an address-space limit (`RLIMIT_AS`) is not counted: the pages
+    /// of the files a process writes are not in its address space.
+    pub(crate) fn resident_limit() -> Option<u64> {
+        let read = |path: &str| std::fs::read_to_string(path).ok();
+        // `MemTotal` alone: the cgroup files read as missing.
+        let total = physical_memory(&|path| if path == "/proc/meminfo" { read(path) } else { None });
+        resident_limit_within(total, physical_memory(&read), &read("/proc/self/limits").unwrap_or_default())
+    }
+
+    /// [`resident_limit`] for a machine of `total` bytes (`MemTotal`), `physical` within its
+    /// cgroups, with the limits `limits` (the text of `/proc/self/limits`).
+    fn resident_limit_within(total: Option<u64>, physical: Option<u64>, limits: &str) -> Option<u64> {
+        let limits: Vec<&str> = limits.lines().filter(|l| !l.starts_with("Max address space")).collect();
+        usable_within(physical, &limits.join("\n")).filter(|&limit| total.is_none_or(|total| limit < total))
+    }
+
     /// [`usable_memory`] read from the files `read` gives (the file's text, `None` when it cannot
     /// be read): those of [`physical_memory`] and `/proc/self/limits`. Nothing is read from the
     /// machine running the test.
@@ -2894,6 +2912,27 @@ pub(crate) mod fallible {
             DataType::F32 => RasterData::F32(filled(len, value as f32, what)?),
             DataType::F64 => RasterData::F64(filled(len, value, what)?),
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        /// A cgroup's limit or `RLIMIT_RSS` below the machine's memory is a resident limit; an
+        /// address-space limit is not, nor is a limit at or above the machine's memory.
+        #[test]
+        fn resident_limit_counts_cgroups_and_the_resident_set_only() {
+            const GIB: u64 = 1 << 30;
+            let limits = |address: &str, rss: &str| {
+                format!("Max address space         {address}   unlimited   bytes\nMax resident set          {rss}   unlimited   bytes\n")
+            };
+            let within = super::resident_limit_within;
+            assert_eq!(within(Some(64 * GIB), Some(64 * GIB), &limits("unlimited", "unlimited")), None);
+            assert_eq!(within(Some(64 * GIB), Some(64 * GIB), &limits("4294967296", "unlimited")), None);
+            assert_eq!(within(Some(64 * GIB), Some(64 * GIB), &limits("unlimited", "134217728")), Some(128 << 20));
+            assert_eq!(within(Some(64 * GIB), Some(512 << 20), &limits("unlimited", "unlimited")), Some(512 << 20));
+            assert_eq!(within(Some(64 * GIB), Some(512 << 20), &limits("unlimited", "134217728")), Some(128 << 20));
+            assert_eq!(within(Some(64 * GIB), Some(64 * GIB), &limits("unlimited", "137438953472")), None);
+            assert_eq!(within(None, None, ""), None);
+        }
     }
 }
 
