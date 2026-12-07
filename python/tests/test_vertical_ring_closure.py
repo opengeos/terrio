@@ -1,4 +1,4 @@
-"""Regression tests for 3D rings with a vertical closing edge (issue #1542)."""
+"""Regressions for vertical closing edges and repeated ring vertices (#1542, #1562)."""
 
 import json
 import sqlite3
@@ -68,6 +68,66 @@ DRIVER_CASES = [
     ("GML", "gml", True),
     ("KML", "kml", False),
 ]
+
+
+@pytest.mark.parametrize(("driver", "ext"), [("GPKG", "gpkg"), ("FlatGeobuf", "fgb")])
+@pytest.mark.parametrize("multipolygon", [False, True])
+def test_repeated_closing_vertices_are_stored_exactly(tmp_path, driver, ext, multipolygon):
+    """Preserve duplicate vertices, independently inspected with GDAL/OGR.
+
+    Args:
+        tmp_path: Scratch directory for source and destination files.
+        driver: Output driver name.
+        ext: Output filename extension.
+        multipolygon: Whether to wrap each polygon in a MultiPolygon.
+    """
+    ogr = pytest.importorskip("osgeo.ogr")
+    a, b, c = [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]
+    rings = [[a, b, c, a, a], [a, b, a, a], [a, a, a], [a, b, c, c, a]]
+    features = []
+    for i, ring in enumerate(rings):
+        # Exercise both exterior and interior rings, even for degenerate mesh faces.
+        coordinates = [[ring, ring]] if multipolygon else [ring, ring]
+        features.append(
+            {
+                "type": "Feature",
+                "properties": {"id": i},
+                "geometry": {
+                    "type": "MultiPolygon" if multipolygon else "Polygon",
+                    "coordinates": coordinates,
+                },
+            }
+        )
+    source = tmp_path / "duplicates.geojson"
+    source.write_text(
+        json.dumps({"type": "FeatureCollection", "features": features}), encoding="utf-8"
+    )
+    layer = terrio.Layer.from_geojson(json.loads(source.read_text()), name="t", crs="EPSG:3011")
+    output = tmp_path / f"duplicates.{ext}"
+    for mode in ("whole", "stream", "readback"):
+        if mode == "whole":
+            terrio.write_vector([layer], str(output), driver=driver)
+        elif mode == "stream":
+            terrio.convert(str(source), str(output), format=driver)
+        else:
+            terrio.write_vector(terrio.open_vector(str(output)).layers, str(output), driver=driver)
+        ds = ogr.Open(str(output))
+        assert ds is not None
+        assert ds.GetLayer(0).GetFeatureCount() == len(rings)
+        for feature in ds.GetLayer(0):
+            expected = rings[feature.GetField("id")]
+            geometry = feature.GetGeometryRef()
+            polygon = geometry.GetGeometryRef(0) if multipolygon else geometry
+            assert polygon.GetGeometryCount() == 2
+            for index in range(2):
+                ring = polygon.GetGeometryRef(index)
+                assert [list(ring.GetPoint(i)) for i in range(ring.GetPointCount())] == expected, (
+                    mode
+                )
+        ds = None
+        if driver == "GPKG":
+            with closing(sqlite3.connect(output)) as db:
+                assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
 
 @pytest.mark.parametrize(("driver", "ext", "multipolygon"), DRIVER_CASES)

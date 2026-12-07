@@ -6644,7 +6644,7 @@ Used by:
 - [serde 1.0.229](https://github.com/serde-rs/serde)
 - [serde_core 1.0.229](https://github.com/serde-rs/serde)
 - [serde_derive 1.0.229](https://github.com/serde-rs/serde)
-- [serde_json 1.0.154](https://github.com/serde-rs/json)
+- [serde_json 1.0.157](https://github.com/serde-rs/json)
 - [shlex 2.0.1](https://github.com/comex/rust-shlex)
 - [sif-itree 0.4.1](https://codeberg.org/adamreichold/sif-itree)
 - [simdutf8 0.1.5](https://github.com/rusticstuff/simdutf8)

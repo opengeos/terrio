@@ -6475,6 +6475,31 @@ test("hyperspectral SpectralCube opens, selects wavelengths, extracts profiles, 
   }
 });
 
+test("repeated closing vertices survive GeoJSON, FlatGeobuf, and GeoPackage writes", () => {
+  const a = [0, 0, 0], b = [1, 0, 0], c = [1, 1, 0];
+  const rings = [[a, b, c, a, a], [a, b, a, a], [a, a, a], [a, b, c, c, a]];
+  const source = terrio.fromGeoJSON({
+    type: "FeatureCollection",
+    features: rings.map((ring, id) => ({
+      type: "Feature", properties: {id}, geometry: {type: "Polygon", coordinates: [ring]},
+    })),
+  }, "duplicates", "EPSG:3011");
+  try {
+    for (const ext of ["geojson", "fgb", "gpkg"]) {
+      const reopened = terrio.open(source.toBytes(`duplicates.${ext}`), `duplicates.${ext}`);
+      try {
+        for (const feature of reopened.toGeoJSON().features) {
+          assert.deepEqual(feature.geometry.coordinates[0], rings[feature.properties.id]);
+        }
+      } finally {
+        reopened.free();
+      }
+    }
+  } finally {
+    source.free();
+  }
+});
+
 test("3D rings with a vertical closing edge stay closed across GeoJSON, FlatGeobuf, and GeoPackage", () => {
   const ring = [[0, 0, 1], [1, 1, 1], [0, 0, 0], [0, 0, 1]];
   const source = terrio.fromGeoJSON({
