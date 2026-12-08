@@ -809,9 +809,8 @@ comparison take a minute or more): request it by name.
 crossing by GDAL (GEOS's intersection nodes it) and kept whole by terrio. In the author's run the
 105 clipped `id`s (of 105,480 features) that differ were such lines, with the same length as GDAL's
 parts; the harness does not check the length, so the case is labeled `DIFFER` and not ranked.
-`clip_polygons` differs in one polygon wholly inside the box (`id` 374002): GDAL returns it as it
-is, terrio without a vertex that lies on the line between its neighbours, so the areas are equal and
-the case is within its tolerance.
+`clip_polygons` matches GDAL's parts `id` for `id` after GEOS's normalization (all 104,923 clipped
+`id`s, checked with `terrio vector-clip` against `gdal vector clip`).
 
 ### Command line
 

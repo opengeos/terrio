@@ -417,16 +417,13 @@ impl Mask {
         Ok(())
     }
     fn polygon_intersection(&self, shape: &geo::MultiPolygon<f64>) -> Result<geo::MultiPolygon<f64>> {
-        let result = shape.intersection(&self.area);
-        if result.0.is_empty() {
-            return Ok(result);
-        }
         // The polygon engine computes topology on an integer grid. Restore its
         // vertices from the original floating coordinates and robust segment
         // intersections, so shallow-angle cuts do not amplify grid rounding.
         // Every vertex of a linear polygon intersection belongs to this set.
         let source_index = Mask::new(shape.clone());
         let mut exact: Vec<[f64; 2]> = shape.coords_iter().filter(|c| self.covers(*c)).map(|c| [c.x, c.y]).collect();
+        let covered = exact.len();
         if let Some(bounds) = source_index.bounds {
             exact.extend(
                 self.vertices
@@ -449,6 +446,13 @@ impl Mask {
                 }
             }
         }
+        // A polygon wholly inside the region, which no region edge meets and no part of the
+        // region lies inside, is the intersection itself: returned with all its vertices, as GEOS
+        // returns it, where the polygon engine would drop those its grid makes collinear.
+        if covered == shape.coords_count() && exact.len() == covered {
+            return Ok(shape.clone());
+        }
+        let result = shape.intersection(&self.area);
         restore_polygon_vertices(result, exact)
     }
 
@@ -526,6 +530,23 @@ fn restore_polygon_vertices(mut result: geo::MultiPolygon<f64>, exact: Vec<[f64;
             c.y = p[1];
         }
         ring.0.dedup();
+        // The polygon engine drops vertices collinear with their neighbours. GEOS keeps every
+        // input vertex and edge intersection on the result's boundary, so they are put back.
+        let mut kept = Vec::with_capacity(ring.0.len());
+        for pair in ring.0.windows(2) {
+            let line = geo::Line::new(pair[0], pair[1]);
+            kept.push(line.start);
+            let mut on: Vec<_> = vertices
+                .locate_in_envelope_intersecting(envelope(line))
+                .map(|p| geo::coord! {x:p[0],y:p[1]})
+                .filter(|&p| p != line.start && p != line.end && RobustKernel::orient2d(line.start, line.end, p) == Orientation::Collinear)
+                .collect();
+            on.sort_by(|p, q| fraction(line, *p).total_cmp(&fraction(line, *q)));
+            on.dedup();
+            kept.extend(on);
+        }
+        kept.extend(ring.0.last().copied());
+        ring.0 = kept;
         if ring.0.len() < 4 || geo::Polygon::new(ring.clone(), vec![]).unsigned_area() == 0.0 {
             return Err(Error::InvalidData("polygon clip ring collapsed during floating-precision reconstruction".into()));
         }
@@ -606,6 +627,44 @@ mod tests {
     }
     fn bbox() -> ClipRegion {
         ClipRegion::bbox([0., 0., 2., 2.], None).unwrap()
+    }
+    /// A polygon inside the region keeps all its vertices, and a clipped one those collinear with
+    /// their neighbours on the result's boundary, as `gdal vector clip` (GDAL 3.13.3, GEOS) keeps
+    /// them; rings may start elsewhere and turn the other way.
+    #[test]
+    fn clipped_polygons_keep_collinear_vertices() {
+        for (wkt, gdal) in [
+            ("POLYGON ((0.5 0.5,1 0.5,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5))", "POLYGON ((0.5 1.5,1.5 1.5,1.5 0.5,1.0 0.5,0.5 0.5,0.5 1.5))"),
+            (
+                "POLYGON ((1.5 1.5,0.5 1.5,0.5 0.5,1 0.5,1.5 0.5,1.5 1.5),(0.8 0.8,1.2 0.8,1.2 1.2,1 1.2,0.8 1.2,0.8 0.8))",
+                "POLYGON ((1.5 0.5,1.0 0.5,0.5 0.5,0.5 1.5,1.5 1.5,1.5 0.5),(1.2 0.8,1.2 1.2,1.0 1.2,0.8 1.2,0.8 0.8,1.2 0.8))",
+            ),
+            // Nearly collinear: the polygon engine's grid would merge it.
+            (
+                "POLYGON ((0.5 0.5,1 0.50000000000000011,1.5 0.5,1.5 1.5,0.5 1.5,0.5 0.5))",
+                "POLYGON ((0.5 1.5,1.5 1.5,1.5 0.5,1.0 0.50000000000000011,0.5 0.5,0.5 1.5))",
+            ),
+            (
+                "POLYGON ((1.5 1.5,0.5 1.5,0.5 0.5,1 0.5,2.5 0.5,1.5 1.5))",
+                "POLYGON ((1.0 0.5,0.5 0.5,0.5 1.5,1.5 1.5,2 1,2.0 0.5,1.0 0.5))",
+            ),
+        ] {
+            let out = clip(&layer(wkt, Some(GeometryType::Polygon)), &bbox()).unwrap();
+            let rings = |g: &Geometry| -> Vec<Vec<[u64; 2]>> {
+                let Geometry::Polygon { exterior, interiors } = g else { panic!("{g:?}") };
+                std::iter::once(exterior)
+                    .chain(interiors)
+                    .map(|r| {
+                        let mut cs: Vec<_> = r.coords().iter().map(|c| [c.x.to_bits(), c.y.to_bits()]).collect();
+                        cs.sort();
+                        cs.dedup();
+                        cs
+                    })
+                    .collect()
+            };
+            assert_eq!(out.features.len(), 1, "{wkt}");
+            assert_eq!(rings(out.features[0].geometry.as_ref().unwrap()), rings(&geometry(gdal)), "{wkt}");
+        }
     }
     #[test]
     fn collapsed_restored_exteriors_and_holes_are_errors() {
