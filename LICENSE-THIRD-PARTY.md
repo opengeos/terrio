@@ -10,7 +10,7 @@ LICENSE-THIRD-PARTY.md`, from `about.toml`.
 
 ## Overview
 
-- Apache License 2.0 (257)
+- Apache License 2.0 (255)
 - MIT License (75)
 - ISC License (20)
 - BSD 3-Clause "New" or "Revised" License (15)
@@ -490,7 +490,7 @@ Used by:
 Used by:
 
 - [linux-raw-sys 0.12.1](https://github.com/sunfishcode/linux-raw-sys)
-- [rustix 1.1.5](https://github.com/bytecodealliance/rustix)
+- [rustix 1.1.6](https://github.com/bytecodealliance/rustix)
 - [wasi 0.11.1+wasi-snapshot-preview1](https://github.com/bytecodealliance/wasi)
 - [wasip2 1.0.4+wasi-0.2.12](https://github.com/bytecodealliance/wasi-rs)
 - [wit-bindgen 0.57.1](https://github.com/bytecodealliance/wit-bindgen)
@@ -4767,12 +4767,12 @@ Used by:
 - [fastrand 2.5.0](https://github.com/smol-rs/fastrand)
 - [filetime 0.2.29](https://github.com/alexcrichton/filetime)
 - [flate2 1.1.11](https://github.com/rust-lang/flate2-rs)
-- [geo-types 0.7.20](https://github.com/georust/geo)
+- [geo-types 0.7.21](https://github.com/georust/geo)
+- [geo 0.34.0](https://github.com/georust/geo)
 - [hash32 0.3.1](https://github.com/japaric/hash32)
 - [hashbrown 0.16.1](https://github.com/rust-lang/hashbrown)
 - [hashbrown 0.17.1](https://github.com/rust-lang/hashbrown)
-- [heapless 0.8.0](https://github.com/rust-embedded/heapless)
-- [heapless 0.9.3](https://github.com/rust-embedded/heapless)
+- [heapless 0.9.4](https://github.com/rust-embedded/heapless)
 - [heck 0.5.0](https://github.com/withoutboats/heck)
 - [httparse 1.10.1](https://github.com/seanmonstar/httparse)
 - [indexmap 2.14.2](https://github.com/indexmap-rs/indexmap)
@@ -4800,7 +4800,7 @@ Used by:
 - [ring 0.17.14](https://github.com/briansmith/ring)
 - [robust 1.2.0](https://github.com/georust/robust)
 - [roxmltree 0.21.1](https://github.com/RazrFalcon/roxmltree)
-- [rustix 1.1.5](https://github.com/bytecodealliance/rustix)
+- [rustix 1.1.6](https://github.com/bytecodealliance/rustix)
 - [rustls 0.23.46](https://github.com/rustls/rustls)
 - [scopeguard 1.2.0](https://github.com/bluss/scopeguard)
 - [smallvec 1.16.3](https://github.com/servo/rust-smallvec)
@@ -6374,7 +6374,6 @@ Used by:
 - [flatbuffers 24.12.23](https://github.com/google/flatbuffers)
 - [flatbuffers 25.12.19](https://github.com/google/flatbuffers)
 - [geo-traits 0.3.0](https://github.com/georust/geo)
-- [geo 0.33.1](https://github.com/georust/geo)
 - [geozero 0.15.1](https://github.com/georust/geozero)
 - [graviola 0.4.2](https://github.com/ctz/graviola/)
 - [half 2.7.1](https://github.com/VoidStarKat/half-rs)
@@ -6382,7 +6381,7 @@ Used by:
 - [hdf5-core 0.13.0](https://github.com/roteiro-gis/netcdf-rust)
 - [hdf5-reader 0.12.1](https://github.com/roteiro-gis/netcdf-rust)
 - [hdf5-reader 0.13.0](https://github.com/roteiro-gis/netcdf-rust)
-- [i_overlay 4.5.2](https://github.com/iShape-Rust/iOverlay)
+- [i_overlay 9.2.1](https://github.com/iShape-Rust/iOverlay)
 - [image-webp 0.2.4](https://github.com/image-rs/image-webp)
 - [itoa 1.0.18](https://github.com/dtolnay/itoa)
 - [jxl-bitstream 1.1.0](https://github.com/tirr-c/jxl-oxide.git)
@@ -6408,7 +6407,7 @@ Used by:
 - [netcdf-core 0.13.0](https://github.com/roteiro-gis/netcdf-rust)
 - [netcdf-reader 0.13.0](https://github.com/roteiro-gis/netcdf-rust)
 - [paste 1.0.15](https://github.com/dtolnay/paste)
-- [pin-project-lite 0.2.17](https://github.com/taiki-e/pin-project-lite)
+- [pin-project-lite 0.2.19](https://github.com/taiki-e/pin-project-lite)
 - [portable-atomic-util 0.2.8](https://github.com/taiki-e/portable-atomic-util)
 - [portable-atomic 1.15.0](https://github.com/taiki-e/portable-atomic)
 - [proc-macro2 1.0.107](https://github.com/dtolnay/proc-macro2)
@@ -6420,7 +6419,6 @@ Used by:
 - [r-efi 5.3.0](https://github.com/r-efi/r-efi)
 - [r-efi 6.0.0](https://github.com/r-efi/r-efi)
 - [rand 0.10.3](https://github.com/rust-random/rand)
-- [rstar 0.12.2](https://github.com/georust/rstar)
 - [rstar 0.14.0](https://github.com/georust/rstar)
 - [rustc-hash 2.1.3](https://github.com/rust-lang/rustc-hash)
 - [rustls-graviola 0.4.0](https://github.com/ctz/graviola/)
@@ -9059,8 +9057,8 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [i_float 1.16.0](https://github.com/iShape-Rust/iFloat)
-- [i_shape 1.18.0](https://github.com/iShape-Rust/iShape)
+- [i_float 5.0.0](https://github.com/iShape-Rust/iFloat)
+- [i_shape 5.0.0](https://github.com/iShape-Rust/i_shape)
 
 ```text
 MIT License
@@ -9122,7 +9120,7 @@ SOFTWARE.
 
 Used by:
 
-- [i_tree 0.18.0](https://github.com/iShape-Rust/iTree)
+- [i_tree 0.20.0](https://github.com/iShape-Rust/iTree)
 
 ```text
 MIT License
@@ -9303,7 +9301,7 @@ Used by:
 - terrio-js-zarr (terrio's own crate)
 - [gdal-sys 0.12.0](https://github.com/georust/gdal)
 - [gdal 0.19.0](https://github.com/georust/gdal)
-- [i_key_sort 0.10.3](https://github.com/iShape-Rust/iKeySort)
+- [i_key_sort 0.12.0](https://github.com/iShape-Rust/iKeySort)
 - [libm 0.2.16](https://github.com/rust-lang/compiler-builtins)
 
 ```text

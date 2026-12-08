@@ -753,6 +753,7 @@ options say how a written store is compressed and georeferenced and whether it h
 |---|---|
 | `FORMAT` | `ZARR_V2` (default), `ZARR_V3` |
 | `COMPRESS` | `NONE` (default), `GZIP` or `ZSTD` (both versions), or `ZLIB` (alias `DEFLATE`) in v2 only; the compression given apart (`compress=`) wins |
+| `ZLIB_LEVEL`, `GZIP_LEVEL`, `ZSTD_LEVEL` | The level of `ZLIB` and `GZIP` (1 to 9, 6 by default) and `ZSTD` (1 to 22, 1 by default, where GDAL takes 13; above 4 without the `libzstd` feature, compressed at 4); the level given is written in the codec's metadata, as GDAL writes it; as in GDAL, a level out of range is refused whatever the compression, and the levels of other codecs are ignored |
 | `GEOREFERENCING_CONVENTION` | `GDAL` (default), `SPATIAL_PROJ` (GeoZarr, plus `_CRS` for GDAL 3.12), `CF` (rioxarray's `spatial_ref`) |
 | `OVERVIEW_LEVELS` | `2,4,8`..., or `AUTO` (halving until 256 pixels): `ovr_<N>x` groups and a `multiscales` layout, as GDAL lays out Zarr overviews |
 | `OVERVIEW_RESAMPLING` | `nearest` (default, sampled as `gdaladdo` samples), or any `terrio translate` method |
