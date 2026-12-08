@@ -12,7 +12,7 @@ js/crs/LICENSE-THIRD-PARTY.md`, from `about.toml`.
 ## Overview
 
 - Apache License 2.0 (47)
-- MIT License (15)
+- MIT License (16)
 - BSD Zero Clause License (1)
 - Unicode License v3 (1)
 
@@ -1901,6 +1901,7 @@ licenses of the Rust crates terrio is built with.
 Used by:
 
 - terrio-crs-js (terrio's own crate)
+- terrio-crs-js-bindings (terrio's own crate)
 - [libm 0.2.16](https://github.com/rust-lang/compiler-builtins)
 
 ```text

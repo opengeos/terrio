@@ -132,11 +132,8 @@ pub(crate) fn not_built(feature: &str) -> terrio::Error {
     terrio::Error::Unsupported(format!("{NOT_BUILT}{feature}` feature"))
 }
 
-/// A JSON value as a JavaScript value.
-fn to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsError> {
-    let text = serde_json::to_string(value).map_err(|e| JsError::new(&e.to_string()))?;
-    js_sys::JSON::parse(&text).map_err(|_| JsError::new("invalid JSON"))
-}
+/// A serializable value as a JavaScript value, through JSON.
+pub(crate) use terrio_crs_js_bindings::to_js;
 
 /// A CRS as `EPSG:xxxx` (or `ESRI:xxxx`) when its code is known, otherwise its WKT.
 fn crs_string(crs: &SpatialRef) -> Option<String> {
@@ -1215,18 +1212,48 @@ impl Dataset {
     }
 }
 
-/// Options for [`transform_points`], as a JavaScript object.
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
-struct TransformPointsOptions {
-    allow_ballpark: Option<bool>,
-    only_best: bool,
-    /// Take the heights of 2D CRSs as ellipsoidal heights, as GDAL does after `PromoteTo3D`.
-    promote_to_3d: bool,
-    /// The coordinate epoch of the source coordinates (decimal year), for a dynamic source CRS.
-    s_coord_epoch: Option<f64>,
-    /// The coordinate epoch of the target coordinates, for a dynamic target CRS.
-    t_coord_epoch: Option<f64>,
+/// CRS backend for `terrio-js`: routes through `terrio::crs` so terrio's host hooks run and
+/// CRS warnings land in `terrio::warnings` alongside driver warnings.
+struct TerrioCrs;
+
+impl terrio_crs_js_bindings::CrsBackend for TerrioCrs {
+    type Transformer = Transformer;
+    type Error = terrio::Error;
+
+    fn parse_literal(crs: &str) -> Result<terrio_crs_js_bindings::SpatialRef, Self::Error> {
+        SpatialRef::parse_literal(crs).map(Into::into)
+    }
+
+    fn transformer(
+        src: &terrio_crs_js_bindings::SpatialRef,
+        dst: &terrio_crs_js_bindings::SpatialRef,
+        opts: &terrio_crs_js_bindings::TransformOptions,
+    ) -> Result<Self::Transformer, Self::Error> {
+        let src = SpatialRef::from(src.clone());
+        let dst = SpatialRef::from(dst.clone());
+        let opts = TransformOptions::from(opts.clone());
+        Transformer::with_options(&src, &dst, &opts)
+    }
+
+    fn transform(t: &Self::Transformer, x: f64, y: f64) -> Result<(f64, f64), Self::Error> {
+        t.transform(x, y)
+    }
+
+    fn transform_3d(t: &Self::Transformer, x: f64, y: f64, z: f64) -> Result<(f64, f64, f64), Self::Error> {
+        t.transform_3d(x, y, z)
+    }
+
+    fn register_grid(name: &str, bytes: Vec<u8>) {
+        terrio::crs::register_grid(name, bytes);
+    }
+
+    fn list_crs(query: &terrio_crs_js_bindings::CrsQuery) -> Vec<terrio_crs_js_bindings::CrsEntry> {
+        terrio::crs::list_crs(query)
+    }
+
+    fn take_warnings() -> Vec<String> {
+        terrio::warnings::take()
+    }
 }
 
 /// Rasters gathered into one netCDF-4 file, each in its group: `add` them, then `toBytes`.
@@ -1294,43 +1321,7 @@ pub fn transform_points(
     zs: Option<Vec<f64>>,
     options: JsValue,
 ) -> Result<js_sys::Array, JsError> {
-    if xs.len() != ys.len() || zs.as_ref().is_some_and(|z| z.len() != xs.len()) {
-        return Err(JsError::new("xs, ys and zs differ in length"));
-    }
-    let o: TransformPointsOptions = parse_options(&options)?;
-    let src = SpatialRef::parse_literal(src_crs).map_err(js_err)?;
-    let dst = SpatialRef::parse_literal(dst_crs).map_err(js_err)?;
-    let opts = TransformOptions {
-        source_coordinate_epoch: o.s_coord_epoch,
-        target_coordinate_epoch: o.t_coord_epoch,
-        allow_ballpark: o.allow_ballpark,
-        only_best: o.only_best,
-        promote_to_3d: o.promote_to_3d,
-    };
-    let t = Transformer::with_options(&src, &dst, &opts).map_err(js_err)?;
-    let (mut ox, mut oy, mut oz) = (Vec::with_capacity(xs.len()), Vec::with_capacity(ys.len()), Vec::new());
-    for (i, (x, y)) in xs.iter().zip(&ys).enumerate() {
-        match &zs {
-            Some(z) => {
-                let (a, b, c) = t.transform_3d(*x, *y, z[i]).map_err(js_err)?;
-                ox.push(a);
-                oy.push(b);
-                oz.push(c);
-            }
-            None => {
-                let (a, b) = t.transform(*x, *y).map_err(js_err)?;
-                ox.push(a);
-                oy.push(b);
-            }
-        }
-    }
-    let out = js_sys::Array::new();
-    out.push(&js_sys::Float64Array::from(&ox[..]));
-    out.push(&js_sys::Float64Array::from(&oy[..]));
-    if zs.is_some() {
-        out.push(&js_sys::Float64Array::from(&oz[..]));
-    }
-    Ok(out)
+    terrio_crs_js_bindings::transform_points::<TerrioCrs>(xs, ys, src_crs, dst_crs, zs, options)
 }
 
 /// Makes a datum shift or geoid grid (NTv2 `.gsb`, GTX, or a PROJ GeoTIFF grid from
@@ -1338,51 +1329,14 @@ pub fn transform_points(
 /// for the transformations that use it.
 #[wasm_bindgen(js_name = registerGrid)]
 pub fn register_grid(name: &str, bytes: Vec<u8>) {
-    terrio::crs::register_grid(name, bytes);
+    terrio_crs_js_bindings::register_grid::<TerrioCrs>(name, bytes);
 }
 
-/// Describes a CRS: `{ epsg, esri, name, geographic, wkt }` (`esri`: the ESRI code of a CRS
-/// without EPSG code).
+/// Describes a CRS: `{ epsg, esri, authority, name, geographic, geocentric, wkt }` (`esri`: the
+/// ESRI code of a CRS without EPSG code; `authority`: `["EPSG", 4326]`).
 #[wasm_bindgen(js_name = describeCrs)]
 pub fn describe_crs(crs: &str) -> Result<JsValue, JsError> {
-    let s = SpatialRef::parse_literal(crs).map_err(js_err)?;
-    to_js(&serde_json::json!({
-        "epsg": s.epsg,
-        "esri": s.esri,
-        "authority": s.authority(),
-        "name": s.name(),
-        "geographic": s.is_geographic(),
-        "geocentric": s.is_geocentric(),
-        "wkt": s.to_wkt(),
-    }))
-}
-
-/// One string, or an array of them.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum OneOrMany {
-    One(String),
-    Many(Vec<String>),
-}
-
-impl OneOrMany {
-    fn into_vec(self) -> Vec<String> {
-        match self {
-            OneOrMany::One(s) => vec![s],
-            OneOrMany::Many(v) => v,
-        }
-    }
-}
-
-/// Options for [`list_crs`], as a JavaScript object.
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
-struct ListCrsOptions {
-    /// An authority (`"EPSG"`, `"ESRI"`, `"IAU_2015"`) or an array of them.
-    authority: Option<OneOrMany>,
-    /// A kind or an array of kinds.
-    kind: Option<OneOrMany>,
-    include_deprecated: bool,
+    terrio_crs_js_bindings::describe_crs::<TerrioCrs>(crs)
 }
 
 /// The CRSs of the registries terrio carries (EPSG, ESRI and IAU_2015), for searchable CRS
@@ -1401,20 +1355,13 @@ struct ListCrsOptions {
 /// array) and `includeDeprecated`.
 #[wasm_bindgen(js_name = listCrs)]
 pub fn list_crs(text: Option<String>, options: JsValue) -> Result<JsValue, JsError> {
-    let o: ListCrsOptions = parse_options(&options)?;
-    let kinds = o.kind.map(OneOrMany::into_vec).unwrap_or_default();
-    let kinds =
-        kinds.iter().map(|k| k.parse::<terrio::crs::CrsKind>()).collect::<Result<Vec<_>, _>>().map_err(|e| JsError::new(&e.to_string()))?;
-    let authorities = o.authority.map(OneOrMany::into_vec).unwrap_or_default();
-    terrio::crs::check_authorities(&authorities).map_err(|e| JsError::new(&e.to_string()))?;
-    let query = terrio::crs::CrsQuery { authorities, kinds, include_deprecated: o.include_deprecated, text };
-    to_js(&terrio::crs::list_crs(&query))
+    terrio_crs_js_bindings::list_crs::<TerrioCrs>(text, options)
 }
 
 /// The PROJJSON v0.7 of a CRS; throws for a CRS it would describe wrongly.
 #[wasm_bindgen(js_name = crsToProjjson)]
 pub fn crs_to_projjson(crs: &str) -> Result<String, JsError> {
-    SpatialRef::parse_literal(crs).and_then(|s| s.to_projjson()).map_err(js_err)
+    terrio_crs_js_bindings::crs_to_projjson::<TerrioCrs>(crs)
 }
 
 /// The PROJ string of a CRS as PROJ 9.9.0 writes it (`projinfo -o PROJ`), `undefined` for a CRS
@@ -1422,7 +1369,7 @@ pub fn crs_to_projjson(crs: &str) -> Result<String, JsError> {
 /// an EPSG CRS: keep the code or WKT to keep the CRS.
 #[wasm_bindgen(js_name = crsToProj4)]
 pub fn crs_to_proj4(crs: &str) -> Result<Option<String>, JsError> {
-    SpatialRef::parse_literal(crs).map(|s| s.to_proj4()).map_err(js_err)
+    terrio_crs_js_bindings::crs_to_proj4::<TerrioCrs>(crs)
 }
 
 /// The PROJ string GDAL 3.13.3 writes for a CRS (`OSRExportToProj4`): `crsToProj4`'s without
@@ -1433,7 +1380,7 @@ pub fn crs_to_proj4(crs: &str) -> Result<Option<String>, JsError> {
 /// `+init=epsg:N`, compound CRSs given by a definition). `undefined` where `crsToProj4` is.
 #[wasm_bindgen(js_name = crsToProj4Gdal)]
 pub fn crs_to_proj4_gdal(crs: &str) -> Result<Option<String>, JsError> {
-    SpatialRef::parse_literal(crs).map(|s| s.to_proj4_gdal()).map_err(js_err)
+    terrio_crs_js_bindings::crs_to_proj4_gdal::<TerrioCrs>(crs)
 }
 
 /// The WKT 1 of a CRS without GDAL's `EXTENSION["PROJ4", ...]`, for formats whose readers ignore
@@ -1441,7 +1388,7 @@ pub fn crs_to_proj4_gdal(crs: &str) -> Result<Option<String>, JsError> {
 /// extension (a datum grid) or PROJ writes no WKT 1 (a geographic 3D CRS).
 #[wasm_bindgen(js_name = crsToWkt1Strict)]
 pub fn crs_to_wkt1_strict(crs: &str) -> Result<Option<String>, JsError> {
-    SpatialRef::parse_literal(crs).map(|s| s.to_wkt1_strict()).map_err(js_err)
+    terrio_crs_js_bindings::crs_to_wkt1_strict::<TerrioCrs>(crs)
 }
 
 /// The formats terrio reads and writes: `[{ name, long_name, kind, extensions, read, write }]`.
@@ -1558,5 +1505,5 @@ mod getrandom_custom {
 /// Take coordinate-operation and driver warnings recorded since the previous call.
 #[wasm_bindgen(js_name = takeWarnings)]
 pub fn take_warnings() -> js_sys::Array {
-    terrio::warnings::take().into_iter().map(JsValue::from).collect()
+    terrio_crs_js_bindings::take_warnings::<TerrioCrs>()
 }
