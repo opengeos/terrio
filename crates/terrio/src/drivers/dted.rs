@@ -107,6 +107,10 @@ pub(crate) fn read(path: &str) -> RasterResult<Raster> {
 }
 
 /// Write a raster as a DTED file.
+///
+/// Per MIL-PRF-89020B, the UHL header encodes cell intervals as integer tenths of an arc-second
+/// and the southwest cell-center origin as integer arc-seconds; non-integral spacings and origins
+/// are rounded to that grid.
 pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
     if raster.bands != 1 {
         return Err(RasterError::UnsupportedDataType("DTED writer supports single-band rasters only".into()));
@@ -186,6 +190,8 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
     Ok(())
 }
 
+/// Parse an 8-byte MIL-PRF-89020B UHL coordinate (`DDDMMSSH`, used for both longitude in
+/// `uhl[4..12]` and latitude in `uhl[12..20]`, matching GDAL's DTED driver).
 fn parse_dted_coord(bytes: &[u8]) -> RasterResult<f64> {
     if bytes.len() < 8 {
         return Err(RasterError::CorruptData("DTED: coordinate field too short".into()));
@@ -287,6 +293,15 @@ mod tests {
                 assert!((loaded.get(0, row, col) - raster.get(0, row, col)).abs() < 1.0);
             }
         }
+    }
+
+    #[test]
+    fn parses_gdal_uhl_8byte_lon_and_lat_coords() {
+        // Matches bytes produced by `gdal_translate -of DTED` for a tile at 10°E, 47°N:
+        // UHL stores both longitude (bytes 4..12) and latitude (bytes 12..20) as 8-byte DDDMMSSH.
+        let uhl = b"UHL10100000E0470000N03000300";
+        assert!((parse_dted_coord(&uhl[4..12]).unwrap() - 10.0).abs() < 1e-12);
+        assert!((parse_dted_coord(&uhl[12..20]).unwrap() - 47.0).abs() < 1e-12);
     }
 
     #[test]

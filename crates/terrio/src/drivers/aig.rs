@@ -120,6 +120,11 @@ fn read_hdr_adf(path: &str) -> RasterResult<HdrAdf> {
     if buf.len() < 50 {
         return Err(RasterError::CorruptData(format!("hdr.adf too short ({} bytes)", buf.len())));
     }
+    if buf[..8] != HDR_ADF_MAGIC {
+        return Err(RasterError::UnsupportedDataType(
+            "unsupported Esri Binary Grid hdr.adf header (only single-tile float32 AIG workspaces are supported)".into(),
+        ));
+    }
     let cols_i32 = read_i32_be(&buf, 16)?;
     let rows_i32 = read_i32_be(&buf, 20)?;
     if cols_i32 <= 0 || rows_i32 <= 0 {
@@ -167,6 +172,13 @@ fn read_tile_data(path: &str, cols: usize, rows: usize, nodata: f64) -> RasterRe
         return Err(RasterError::CorruptData(format!("tile data file {path} is {file_size} bytes; expected at least {expected_bytes}")));
     };
 
+    if data_offset >= 8 {
+        let mut magic = [0u8; 8];
+        file.read_exact(&mut magic)?;
+        if magic != DATA_MAGIC {
+            return Err(RasterError::CorruptData(format!("unrecognized Esri Binary Grid tile magic in {path}")));
+        }
+    }
     file.seek(SeekFrom::Start(data_offset as u64))?;
 
     let mut data = Vec::with_capacity(n);
@@ -295,5 +307,17 @@ mod tests {
         assert_eq!(parent_dir_or_dot(Path::new("hdr.adf")), ".");
         assert_eq!(parent_dir_or_dot(Path::new("sub/hdr.adf")), "sub");
         assert_eq!(parent_dir_or_dot(Path::new("/abs/hdr.adf")), "/abs");
+    }
+
+    #[test]
+    fn rejects_unrecognized_hdr_magic() {
+        let td = tempfile::tempdir().unwrap();
+        let dir = td.path().join("intgrid");
+        fs::create_dir_all(&dir).unwrap();
+        let mut hdr = vec![0u8; 64];
+        hdr[..8].copy_from_slice(b"GRID1.2\0");
+        fs::write(dir.join("hdr.adf"), hdr).unwrap();
+        fs::write(dir.join("w001001.adf"), vec![0u8; 16]).unwrap();
+        assert!(matches!(read(dir.to_str().unwrap()), Err(RasterError::UnsupportedDataType(_))));
     }
 }

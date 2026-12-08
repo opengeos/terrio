@@ -330,7 +330,8 @@ fn validate_write_profile(profile: WriteProfile) -> RasterResult<()> {
 }
 
 fn encode_value(v: f64, raster: &Raster, profile: WriteProfile) -> RasterResult<Option<Encoded>> {
-    if raster.is_nodata(v) {
+    let is_nodata = if raster.nodata.is_nan() { v.is_nan() } else { v == raster.nodata };
+    if is_nodata {
         return Ok(None);
     }
     if !v.is_finite() {

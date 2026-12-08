@@ -939,10 +939,11 @@ impl Raster {
         Ok(())
     }
 
-    /// Returns `true` if `v` equals this raster's nodata sentinel.
+    /// Returns `true` if `v` matches this raster's nodata sentinel within `wbraster`'s legacy
+    /// `1e-10 * max(|nodata|, 1)` relative tolerance (or if both are `NaN`).
     ///
-    /// Preserves `wbraster`'s `1e-10 * max(|nodata|, 1)` relative tolerance for legacy callers;
-    /// terrio's GDAL-parity operations compare nodata exactly.
+    /// Callers using large sentinels (such as Surfer's `1.70141e38`) or exact GDAL-parity
+    /// semantics should compare against `self.nodata` directly rather than using this helper.
     #[inline]
     pub fn is_nodata(&self, v: f64) -> bool {
         if self.nodata.is_nan() { v.is_nan() } else { (v - self.nodata).abs() < 1e-10 * self.nodata.abs().max(1.0) }

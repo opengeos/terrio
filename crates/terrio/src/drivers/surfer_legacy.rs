@@ -99,9 +99,9 @@ fn read_dsaa<R: BufRead>(reader: R) -> Result<Raster> {
     crate::declared::check(cols, rows, 1, DataType::F64, false)?;
     let n = rows.checked_mul(cols).ok_or_else(|| Error::Raster(RasterError::CorruptData("rows*cols overflow".into())))?;
 
-    let mut data = vec![SURFER_NODATA_ASCII; n];
-    let mut count = 0usize;
-
+    // Stream tokens into a growable buffer rather than pre-allocating `n` elements up front so a
+    // tiny file declaring huge dimensions fails at EOF without allocating for the declared size.
+    let mut data = Vec::new();
     for line in lines {
         let line = line?;
         let t = line.trim();
@@ -109,23 +109,26 @@ fn read_dsaa<R: BufRead>(reader: R) -> Result<Raster> {
             continue;
         }
         for tok in t.split_ascii_whitespace() {
-            if count >= n {
+            if data.len() >= n {
                 break;
             }
             let v = parse_f64("value", tok)?;
-            let south_row = count / cols;
-            let col = count % cols;
-            let north_row = rows - 1 - south_row;
-            data[north_row * cols + col] = if v >= SURFER_NODATA_ASCII { SURFER_NODATA_ASCII } else { v };
-            count += 1;
+            data.push(if v >= SURFER_NODATA_ASCII { SURFER_NODATA_ASCII } else { v });
         }
-        if count >= n {
+        if data.len() >= n {
             break;
         }
     }
 
-    if count < n {
-        return Err(Error::Raster(RasterError::CorruptData(format!("expected {n} values in DSAA grid, got {count}"))));
+    if data.len() < n {
+        return Err(Error::Raster(RasterError::CorruptData(format!("expected {n} values in DSAA grid, got {}", data.len()))));
+    }
+
+    // DSAA stores rows south-to-north; flip to north-to-south in place.
+    for south_row in 0..rows / 2 {
+        let north_row = rows - 1 - south_row;
+        let (top, bot) = data.split_at_mut(north_row * cols);
+        top[south_row * cols..(south_row + 1) * cols].swap_with_slice(&mut bot[..cols]);
     }
 
     // Surfer grid coordinates are node (cell-center) positions, matching GDAL's GSAG driver and
@@ -311,5 +314,14 @@ mod tests {
         assert_eq!(ds.raster.get(0, 0, 0), 1.0);
         assert!(ds.raster.is_nodata(ds.raster.get(0, 0, 1)));
         assert_eq!(ds.raster.get(0, 1, 1), 4.0);
+    }
+
+    #[test]
+    fn truncated_dsaa_with_huge_dimensions_fails_without_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("huge.grd");
+        std::fs::write(&bad, "DSAA\n100000 100000\n0 1\n0 1\n0 1\n1 2\n").unwrap();
+        let err = read(bad.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("expected 10000000000 values"), "{err}");
     }
 }
