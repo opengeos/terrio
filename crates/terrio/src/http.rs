@@ -7481,7 +7481,7 @@ pub(crate) mod tests {
                 bands,
                 x_min: 10.0,
                 y_min: 47.0,
-                cell_size: 0.5,
+                cell_size: 0.25,
                 nodata: -9999.0,
                 data_type: crate::raster::DataType::U8,
                 crs: crate::raster::CrsInfo::from_epsg(4326),

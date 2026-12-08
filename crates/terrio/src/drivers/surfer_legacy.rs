@@ -14,7 +14,7 @@ use super::esri_ascii_legacy::{parse_f64, parse_usize, read_prj_sidecar, wkt_lik
 use crate::raster::{CrsInfo, DataType, Raster, RasterConfig, RasterError};
 use crate::{Error, Result};
 
-const SURFER_NODATA_ASCII: f64 = 1.71041e38;
+const SURFER_NODATA_ASCII: f64 = 1.70141e38;
 
 /// Read a Surfer `DSAA` (ASCII) or `DSRB` (Surfer 7 binary) grid from `path`.
 pub(crate) fn read(path: &str) -> Result<Raster> {
@@ -116,7 +116,7 @@ fn read_dsaa<R: BufRead>(reader: R) -> Result<Raster> {
             let south_row = count / cols;
             let col = count % cols;
             let north_row = rows - 1 - south_row;
-            data[north_row * cols + col] = v;
+            data[north_row * cols + col] = if v >= SURFER_NODATA_ASCII { SURFER_NODATA_ASCII } else { v };
             count += 1;
         }
         if count >= n {
@@ -128,13 +128,17 @@ fn read_dsaa<R: BufRead>(reader: R) -> Result<Raster> {
         return Err(Error::Raster(RasterError::CorruptData(format!("expected {n} values in DSAA grid, got {count}"))));
     }
 
+    // Surfer grid coordinates are node (cell-center) positions, matching GDAL's GSAG driver and
+    // `drivers::gsbg`. Shift by half a cell to outer-edge `x_min`/`y_min`.
+    let dx = if cols > 1 { (east - west) / (cols - 1) as f64 } else { 1.0 };
+    let dy = if rows > 1 { (north - south) / (rows - 1) as f64 } else { 1.0 };
     let cfg = RasterConfig {
         cols,
         rows,
-        x_min: west,
-        y_min: south,
-        cell_size: (east - west) / cols as f64,
-        cell_size_y: Some((north - south) / rows as f64),
+        x_min: west - dx / 2.0,
+        y_min: south - dy / 2.0,
+        cell_size: dx,
+        cell_size_y: Some(dy),
         nodata: SURFER_NODATA_ASCII,
         data_type: DataType::F64,
         ..Default::default()
@@ -221,11 +225,13 @@ fn read_dsrb(path: &str) -> Result<Raster> {
         }
     }
 
+    // Surfer 7 GRID `xLL`/`yLL` are lower-left node (cell-center) coordinates, matching GDAL's
+    // GS7BG driver. Shift by half a cell to outer-edge `x_min`/`y_min`.
     let cfg = RasterConfig {
         cols,
         rows,
-        x_min: west,
-        y_min: south,
+        x_min: west - dx / 2.0,
+        y_min: south - dy / 2.0,
         cell_size: dx,
         cell_size_y: Some(dy),
         nodata,
@@ -261,11 +267,20 @@ mod tests {
     fn reads_dsaa_and_dsrb_grids() {
         let dir = tempfile::tempdir().unwrap();
         let dsaa = dir.path().join("ascii.grd");
-        std::fs::write(&dsaa, "DSAA\n2 2\n0 2\n0 2\n1 4\n3 4\n1 2\n").unwrap();
+        std::fs::write(&dsaa, "DSAA\n2 2\n0 2\n0 2\n1 4\n3 4\n1 1.70141e38\n").unwrap();
         let r = read(dsaa.to_str().unwrap()).unwrap();
         assert_eq!((r.cols, r.rows), (2, 2));
+        assert_eq!((r.x_min, r.y_min, r.cell_size_x, r.cell_size_y), (-1.0, -1.0, 2.0, 2.0));
+        assert_eq!(r.nodata, 1.70141e38);
         assert_eq!(r.get(0, 0, 0), 1.0);
+        assert!(r.is_nodata(r.get(0, 0, 1)));
         assert_eq!(r.get(0, 1, 1), 4.0);
+
+        let one = dir.path().join("one.grd");
+        std::fs::write(&one, "DSAA\n1 1\n10 10\n20 20\n5 5\n5\n").unwrap();
+        let r1 = read(one.to_str().unwrap()).unwrap();
+        assert_eq!((r1.cols, r1.rows), (1, 1));
+        assert!(r1.cell_size_x.is_finite() && r1.cell_size_y.is_finite());
 
         let dsrb = dir.path().join("surfer7.grd");
         let mut b = Vec::new();
@@ -286,13 +301,15 @@ mod tests {
         b.extend_from_slice(&1.70141e38_f64.to_le_bytes()); // blank
         b.extend_from_slice(&0x4154_4144_i32.to_le_bytes()); // DATA
         b.extend_from_slice(&32_i32.to_le_bytes());
-        for v in [3.0_f64, 4.0, 1.0, 2.0] {
+        for v in [3.0_f64, 4.0, 1.0, 1.70141e38] {
             b.extend_from_slice(&v.to_le_bytes());
         }
         std::fs::write(&dsrb, b).unwrap();
         let ds = crate::open_raster(dsrb.to_str().unwrap()).unwrap();
         assert_eq!((ds.raster.cols, ds.raster.rows), (2, 2));
+        assert_eq!((ds.raster.x_min, ds.raster.y_min, ds.raster.cell_size_x, ds.raster.cell_size_y), (7.5, 17.5, 5.0, 5.0));
         assert_eq!(ds.raster.get(0, 0, 0), 1.0);
+        assert!(ds.raster.is_nodata(ds.raster.get(0, 0, 1)));
         assert_eq!(ds.raster.get(0, 1, 1), 4.0);
     }
 }

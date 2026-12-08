@@ -32,20 +32,19 @@ pub(crate) fn read(path: &str) -> RasterResult<Raster> {
 }
 
 /// Write an Esri Binary Grid into a workspace directory.
+///
+/// An AIG workspace is a directory conventionally identified by `hdr.adf`, so paths ending in
+/// `.adf` (for example `grid/hdr.adf`) target their parent directory (`grid/`).
 pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
-    let dir = if path.ends_with(".adf") {
-        Path::new(path)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| ".".to_string())
-    } else {
-        path.trim_end_matches('/').to_string()
-    };
+    let dir = if path.ends_with(".adf") { parent_dir_or_dot(Path::new(path)) } else { path.trim_end_matches('/').to_string() };
     if raster.bands != 1 {
         return Err(RasterError::UnsupportedDataType("Esri Binary Grid writer currently supports single-band rasters only".into()));
     }
     write_to_dir(raster, &dir)
+}
+
+fn parent_dir_or_dot(path: &Path) -> String {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| ".".to_string())
 }
 
 fn resolve_grid_dir(path: &str) -> RasterResult<String> {
@@ -54,11 +53,7 @@ fn resolve_grid_dir(path: &str) -> RasterResult<String> {
         return Ok(path.trim_end_matches('/').to_string());
     }
     if p.is_file() {
-        return Ok(p
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .map(|d| d.to_string_lossy().to_string())
-            .unwrap_or_else(|| ".".to_string()));
+        return Ok(parent_dir_or_dot(p));
     }
     if p.exists() {
         return Ok(path.to_string());
@@ -297,11 +292,8 @@ mod tests {
 
     #[test]
     fn bare_relative_adf_parent_resolves_to_dot_not_root() {
-        let dir = Path::new("hdr.adf")
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .map(|d| d.to_string_lossy().to_string())
-            .unwrap_or_else(|| ".".to_string());
-        assert_eq!(dir, ".");
+        assert_eq!(parent_dir_or_dot(Path::new("hdr.adf")), ".");
+        assert_eq!(parent_dir_or_dot(Path::new("sub/hdr.adf")), "sub");
+        assert_eq!(parent_dir_or_dot(Path::new("/abs/hdr.adf")), "/abs");
     }
 }

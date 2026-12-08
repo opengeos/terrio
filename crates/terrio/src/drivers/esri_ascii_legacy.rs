@@ -47,15 +47,6 @@ pub(crate) fn with_extension(path: &str, ext: &str) -> String {
     Path::new(path).with_extension(ext).to_string_lossy().into_owned()
 }
 
-/// Format an `f64` with up to `decimals` decimal places, trimming trailing zeros.
-pub(crate) fn format_float(v: f64, decimals: usize) -> String {
-    if v.is_nan() || v.is_infinite() {
-        return format!("{v}");
-    }
-    let s = format!("{v:.decimals$}");
-    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
-}
-
 /// Whether `s` looks like an OGC WKT CRS definition.
 pub(crate) fn wkt_like(s: &str) -> bool {
     let t = s.trim();
@@ -209,15 +200,15 @@ pub(crate) fn write_to<W: Write>(w: &mut W, raster: &Raster) -> RasterResult<()>
     }
     writeln!(w, "ncols         {}", raster.cols)?;
     writeln!(w, "nrows         {}", raster.rows)?;
-    writeln!(w, "xllcorner     {}", format_float(raster.x_min, 10))?;
-    writeln!(w, "yllcorner     {}", format_float(raster.y_min, 10))?;
+    writeln!(w, "xllcorner     {}", super::common::format_value(raster.x_min, DataType::F64))?;
+    writeln!(w, "yllcorner     {}", super::common::format_value(raster.y_min, DataType::F64))?;
     if (raster.cell_size_x - raster.cell_size_y).abs() <= 1e-10 * raster.cell_size_x.abs() {
-        writeln!(w, "cellsize      {}", format_float(raster.cell_size_x, 10))?;
+        writeln!(w, "cellsize      {}", super::common::format_value(raster.cell_size_x, DataType::F64))?;
     } else {
-        writeln!(w, "dx            {}", format_float(raster.cell_size_x, 10))?;
-        writeln!(w, "dy            {}", format_float(raster.cell_size_y, 10))?;
+        writeln!(w, "dx            {}", super::common::format_value(raster.cell_size_x, DataType::F64))?;
+        writeln!(w, "dy            {}", super::common::format_value(raster.cell_size_y, DataType::F64))?;
     }
-    writeln!(w, "NODATA_value  {}", format_float(raster.nodata, 6))?;
+    writeln!(w, "NODATA_value  {}", super::common::format_value(raster.nodata, DataType::F64))?;
 
     for row in 0..raster.rows {
         let slice = raster.row_slice(0, row as isize);
@@ -227,7 +218,7 @@ pub(crate) fn write_to<W: Write>(w: &mut W, raster: &Raster) -> RasterResult<()>
                 write!(w, " ")?;
             }
             first = false;
-            write!(w, "{}", format_float(v, 6))?;
+            write!(w, "{}", super::common::format_value(v, raster.data_type))?;
         }
         writeln!(w)?;
     }
@@ -316,12 +307,14 @@ mod tests {
             data_type: DataType::F64,
             ..Default::default()
         };
-        let r = Raster::from_data(cfg, vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+        let r = Raster::from_data(cfg, vec![1e-9, 1.234_567_89, 3.0, 4.0]).unwrap();
         let mut buf = Vec::new();
         write_to(&mut buf, &r).unwrap();
         let text = std::str::from_utf8(&buf).unwrap();
         assert!(text.contains("dx") && text.contains("dy"), "{text}");
         let r2 = parse(Cursor::new(buf), "").unwrap();
         assert_eq!((r2.cell_size_x, r2.cell_size_y), (2.0, 5.0));
+        assert_eq!(r2.get(0, 0, 0), 1e-9);
+        assert_eq!(r2.get(0, 0, 1), 1.234_567_89);
     }
 }

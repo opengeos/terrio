@@ -9,7 +9,7 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 
-use super::esri_ascii_legacy::{format_float, parse_f64, parse_usize, read_prj_sidecar, wkt_like, write_prj_sidecar};
+use super::esri_ascii_legacy::{parse_f64, parse_usize, read_prj_sidecar, wkt_like, write_prj_sidecar};
 use crate::raster::{CrsInfo, DataType, Raster, RasterConfig, RasterError, RasterResult};
 
 /// Read a GRASS ASCII raster from `path`.
@@ -152,13 +152,13 @@ fn write_to<W: Write>(w: &mut W, raster: &Raster) -> RasterResult<()> {
         return Err(RasterError::UnsupportedDataType("GRASS ASCII writer currently supports single-band rasters only".into()));
     }
 
-    writeln!(w, "north: {}", format_float(raster.y_max(), 10))?;
-    writeln!(w, "south: {}", format_float(raster.y_min, 10))?;
-    writeln!(w, "east: {}", format_float(raster.x_max(), 10))?;
-    writeln!(w, "west: {}", format_float(raster.x_min, 10))?;
+    writeln!(w, "north: {}", super::common::format_value(raster.y_max(), DataType::F64))?;
+    writeln!(w, "south: {}", super::common::format_value(raster.y_min, DataType::F64))?;
+    writeln!(w, "east: {}", super::common::format_value(raster.x_max(), DataType::F64))?;
+    writeln!(w, "west: {}", super::common::format_value(raster.x_min, DataType::F64))?;
     writeln!(w, "rows: {}", raster.rows)?;
     writeln!(w, "cols: {}", raster.cols)?;
-    writeln!(w, "null: {}", format_float(raster.nodata, 10))?;
+    writeln!(w, "null: {}", super::common::format_value(raster.nodata, DataType::F64))?;
 
     let typ = match raster.data_type {
         DataType::F64 => "double",
@@ -166,11 +166,6 @@ fn write_to<W: Write>(w: &mut W, raster: &Raster) -> RasterResult<()> {
         _ => "int",
     };
     writeln!(w, "type: {typ}")?;
-
-    let decimals = match raster.data_type {
-        DataType::F32 | DataType::F64 => 6,
-        _ => 0,
-    };
 
     for row in 0..raster.rows {
         let slice = raster.row_slice(0, row as isize);
@@ -180,7 +175,11 @@ fn write_to<W: Write>(w: &mut W, raster: &Raster) -> RasterResult<()> {
                 write!(w, " ")?;
             }
             first = false;
-            write!(w, "{}", format_float(v, decimals))?;
+            if matches!(raster.data_type, DataType::F32 | DataType::F64) {
+                write!(w, "{}", super::common::format_value(v, raster.data_type))?;
+            } else {
+                write!(w, "{}", v.round() as i64)?;
+            }
         }
         writeln!(w)?;
     }
