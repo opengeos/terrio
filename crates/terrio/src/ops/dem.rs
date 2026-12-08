@@ -1543,7 +1543,7 @@ fn overwrites_input(src: &crate::LazyRaster, o: &DemOptions, path: &str) -> Resu
 
 /// The rows of the strips of a DEM read a strip at a time, `row` bytes in flight per row: as many
 /// as `max_memory_mib` holds, at least one, whole rows of the input's blocks when they fit; without
-/// a budget, about 64 MiB of input values ([`super::strips::strip_rows`]).
+/// a budget, about 64 MiB of input values, less under a memory limit ([`super::strips::strip_rows`]).
 fn budget_rows(src: &crate::LazyRaster, max_memory_mib: Option<f64>, row: usize) -> usize {
     let block = src.block_size().map(|b| b.1);
     let Some(mib) = max_memory_mib else {

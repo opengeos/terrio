@@ -85,6 +85,11 @@ impl JpegWindow {
 }
 
 impl crate::cog::WindowSource for JpegWindow {
+    /// The dataset's items (from the `.aux.xml` sidecar) describe the whole image, as an eager
+    /// read gives them.
+    fn whole_read_keeps_metadata(&self) -> bool {
+        true
+    }
     fn overviews(&self) -> Vec<(usize, usize)> {
         self.overviews.iter().map(|&(_, w, h)| (w, h)).collect()
     }

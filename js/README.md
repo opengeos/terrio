@@ -308,8 +308,8 @@ built on nightly with `-Z build-std`; its SIMD intrinsics, which zlib-rs uses, a
 ([rust-lang/rust#90599](https://github.com/rust-lang/rust/issues/90599)); wasm-pack builds for
 wasm32 only, so `js/build.mjs` runs cargo and wasm-bindgen (which supports wasm64) itself; and the
 wasm-opt wasm-pack downloads (binaryen 117) cannot read 64-bit tables, so the module is not
-passed through it. Three crates treat WebAssembly as wasm32 only, and the build patches copies of
-them (`target_arch = "wasm32"` read as `target_family = "wasm"`): `tar`, acadrust and
+passed through it. Two crates treat WebAssembly as wasm32 only, and the build patches copies of
+them (`target_arch = "wasm32"` read as `target_family = "wasm"`): acadrust and
 `arrow-buffer`; getrandom, which seeds ahash's hash maps, has no wasm64 backend
 and is given one (`crypto.getRandomValues`).
 

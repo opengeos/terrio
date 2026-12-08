@@ -707,6 +707,22 @@ pub fn open_raster_lazy(path: &str) -> Result<LazyRaster> {
     LazyRaster::open(path)
 }
 
+/// Opens `path` to be written through [`LazyRaster::write`] (a strip of rows at a time when its
+/// reader reads by window), or `None` when it is left to the whole read: files of the formats
+/// [`crate::formats::RasterDriver::reads_by_window`] names are opened, others (such as Esri ASCII
+/// grids) are not. A `GDAL:` path, or a file the lazy reader cannot open (one only GDAL's
+/// fallback reads), is left to the whole read, which reports any error; so is a VRT it cannot
+/// read by window (its sources resampled, or read whole themselves). A file its lazy reader
+/// reads whole at open (an interlaced PNG) is returned, read, and written whole.
+pub fn open_raster_by_window(path: &str) -> Option<LazyRaster> {
+    use crate::formats::RasterDriver;
+    let driver = RasterDriver::for_extension(path);
+    if !driver.is_some_and(RasterDriver::reads_by_window) || path.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("GDAL:")) {
+        return None;
+    }
+    LazyRaster::open(path).ok().filter(|r| driver != Some(RasterDriver::VRT) || r.reads_by_window())
+}
+
 /// A raster a public constructor opened (callers may hand them untrusted files), unless it
 /// declares more than `TERRIO_MAX_DECLARED_BYTES` or `TERRIO_MAX_BANDS` allow (see
 /// [`crate::declared`]).
@@ -4964,6 +4980,31 @@ pub(crate) fn sample_type<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<(DataT
 
 #[cfg(test)]
 mod tests {
+    /// A GeoTIFF is opened to be copied by window; a format read whole, or a file the lazy reader
+    /// cannot open (which the whole read may still read, through GDAL, or report), is left to
+    /// the whole read.
+    #[test]
+    fn open_raster_by_window_leaves_other_inputs_to_the_whole_read() {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        let opened = super::open_raster_by_window(data.join("approx_min_max_mask_blocks.tif").to_str().unwrap());
+        assert!(opened.is_some_and(|r| r.reads_by_window()));
+        // A JPEG 2000 file is opened lazily too: its mask, if any, is copied with it.
+        #[cfg(feature = "jp2")]
+        assert!(super::open_raster_by_window(data.join("jp2_gdal_metadata_box.jp2").to_str().unwrap()).is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str, text: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, text).unwrap();
+            p.to_str().unwrap().to_string()
+        };
+        // A format read whole is not opened at all (a valid grid would be read whole all the same);
+        // a broken VRT or TIFF, or a `GDAL:` path, is left for the whole read to open or report.
+        assert!(super::open_raster_by_window(&path("a.asc", "not opened")).is_none());
+        assert!(super::open_raster_by_window(&path("a.vrt", "<VRTDataset broken")).is_none());
+        assert!(super::open_raster_by_window(&path("a.tif", "not a TIFF")).is_none());
+        assert!(super::open_raster_by_window(&format!("GDAL:{}", data.join("approx_min_max_mask_blocks.tif").display())).is_none());
+    }
+
     /// A transient metadata read must remain retryable, rather than become cached absence.
     #[test]
     fn overview_metadata_read_error_can_be_retried() {
@@ -5238,7 +5279,9 @@ mod tests {
         source
             .write(path.to_str().unwrap(), &crate::RasterWriteOptions { compression: Some("DEFLATE".into()), ..Default::default() })
             .unwrap();
-        assert_eq!(reads.load(Ordering::Relaxed), 4, "two pixel strips and two mask strips");
+        // A pixel read and a mask read per strip (two strips of 64 MiB; more under a memory limit).
+        let strips = HEIGHT.div_ceil(crate::ops::strips::strip_rows(WIDTH, 1, 8, Some(16)));
+        assert_eq!(reads.load(Ordering::Relaxed), 2 * strips);
         let mut output = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
         let window = Window::new(WIDTH / 2 - 1, HEIGHT - 2, 2, 2);
         assert_eq!(output.read_mask(window, None).unwrap(), Some(vec![0, 255, 0, 255]));

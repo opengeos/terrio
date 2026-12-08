@@ -1549,6 +1549,13 @@ impl Rewrite {
         Ok(())
     }
 
+    /// Writes the file's data so far to its device: its pages can then be reclaimed without
+    /// writing them, where dirty pages count against a memory limit (a cgroup's). A no-op for a
+    /// device or a FIFO, which have no pages of their own to write back.
+    pub(crate) fn sync_data(&self) -> std::io::Result<()> {
+        if self.regular { self.file.sync_data() } else { Ok(()) }
+    }
+
     /// Whether writes go to the file as they come: a device or FIFO, or a finished file.
     fn direct(&self) -> bool {
         !self.regular || self.finished
