@@ -15,10 +15,17 @@
   integer values that are duplicated or null): the write now fails with `InvalidArgument`
   (`InvalidArgumentError`, a `ValueError` subclass, in Python) naming the field, matching GDAL 3.12.
   Pass `FID=<name>` to name the key column otherwise and keep the field (#1560).
+- **Behavior:** Zarr writes now validate `ZLIB_LEVEL`, `GZIP_LEVEL`, and `ZSTD_LEVEL` creation
+  options and refuse out-of-range or non-numeric values before creating anything, even when
+  `COMPRESS` is unset, matching GDAL 3.13.3; malformed levels were previously ignored (#1578).
 - The `--json-usage` catalog's `schema_version` is `0.1.28`, up from `0.1.27` in 0.12.0 (#1560).
 
 ### Features
 
+- Zarr writes accept GDAL's `ZLIB_LEVEL` and `GZIP_LEVEL` (1–9, default 6) and `ZSTD_LEVEL`
+  (1–22, default 1) creation options in v2 and v3, compressing with the chosen level (without the
+  `libzstd` feature, `ZSTD_LEVEL` above 4 compresses at level 4 while recording the requested
+  level) and recording it in array metadata as GDAL 3.13.3 writes it (#1578).
 - Python `terrio.convert` to a GeoTIFF or COG now streams inputs read by window (GeoTIFF,
   JPEG 2000, PNG, JPEG, ERDAS Imagine, VRT, and raw layouts) a strip of rows at a time via
   `terrio::open_raster_by_window`, matching `terrio convert`, keeping the input's mask and leaving
@@ -44,6 +51,14 @@
 
 ### Fixes
 
+- `clip_vector` and `terrio vector-clip` return polygons lying wholly inside the clipping region
+  with all their vertices and preserve vertices sitting exactly on a clipped polygon's boundary
+  that are collinear with their neighbours, matching `gdal vector clip` (GDAL 3.13.3, GEOS)
+  (#1579).
+- Updated `geo` to `0.34.0` (sharing `rstar 0.14`) and bumped `heapless` (`0.9.4`), `rustix`
+  (`1.1.6`), and `pin-project-lite` (`0.2.19`), clearing 20 `cargo audit` warnings
+  (`RUSTSEC-2026-0574` through `RUSTSEC-2026-0582` in `heapless`, `RUSTSEC-2026-0486` in
+  `rustix`, and yanked `pin-project-lite 0.2.17`) (#1581).
 - Polygon reads and writes preserve consecutive copies of the first ring vertex, including
   degenerate mesh faces. GeoPackage and FlatGeobuf now retain `[A, B, A, A]` and `[A, A, A]`
   exactly rather than dropping their final point (#1563).
