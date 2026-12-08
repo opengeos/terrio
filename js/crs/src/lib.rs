@@ -98,8 +98,6 @@ pub fn transform_points(
             }
         }
     }
-    // Before the caller takes them: dropping the transformer would record them too.
-    t.flush_warnings();
     let out = js_sys::Array::new();
     out.push(&js_sys::Float64Array::from(&ox[..]));
     out.push(&js_sys::Float64Array::from(&oy[..]));
