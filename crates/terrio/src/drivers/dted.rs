@@ -163,19 +163,22 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
         let mut rec_payload: Vec<u8> = Vec::with_capacity(4 + rows * 2);
         rec_payload.extend_from_slice(&(col as u16).to_be_bytes());
         rec_payload.extend_from_slice(&0u16.to_be_bytes());
-        let mut checksum: u32 = 0;
         for lat_idx in 0..rows {
             let raster_row = (rows - 1 - lat_idx) as isize;
             let z = raster.get(0, raster_row, col as isize);
             let elev: i16 = if z == raster.nodata || z.is_nan() { DTED_VOID } else { z.round().clamp(-32766.0, 32767.0) as i16 };
             rec_payload.extend_from_slice(&elev.to_be_bytes());
         }
+        let block_bytes = block_count.to_be_bytes();
+        // MIL-PRF-89020B checksum: algebraic sum of sentinel, 3-byte block count, and payload.
+        let mut checksum: u32 =
+            0xAAu32.wrapping_add(u32::from(block_bytes[1])).wrapping_add(u32::from(block_bytes[2])).wrapping_add(u32::from(block_bytes[3]));
         for b in &rec_payload {
-            checksum = checksum.wrapping_add(*b as u32);
+            checksum = checksum.wrapping_add(u32::from(*b));
         }
 
         w.write_all(&[0xAA])?;
-        w.write_all(&block_count.to_be_bytes()[1..4])?;
+        w.write_all(&block_bytes[1..4])?;
         w.write_all(&rec_payload)?;
         w.write_all(&checksum.to_be_bytes())?;
     }
@@ -270,6 +273,15 @@ mod tests {
         write(&raster, dt1_path.to_str().unwrap()).unwrap();
         let loaded = read(dt1_path.to_str().unwrap()).unwrap();
         assert_eq!((loaded.cols, loaded.rows, loaded.crs.epsg), (2, 3, Some(4326)));
+        // Verify MIL-PRF-89020B checksum includes sentinel 0xAA, 3-byte block count, and payload.
+        let bytes = std::fs::read(&dt1_path).unwrap();
+        let rec_len = 12 + 3 * 2;
+        for col in 0..2 {
+            let rec = &bytes[HEADER_SIZE + col * rec_len..HEADER_SIZE + (col + 1) * rec_len];
+            let expected: u32 = rec[..rec_len - 4].iter().map(|&b| u32::from(b)).sum();
+            let stored = u32::from_be_bytes(rec[rec_len - 4..].try_into().unwrap());
+            assert_eq!(stored, expected, "column {col} checksum mismatch");
+        }
         for row in 0..3isize {
             for col in 0..2isize {
                 assert!((loaded.get(0, row, col) - raster.get(0, row, col)).abs() < 1.0);

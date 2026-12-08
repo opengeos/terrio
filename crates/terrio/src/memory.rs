@@ -866,7 +866,8 @@ pub(crate) mod codec {
         }
         if RasterDriver::for_extension(name) == Some(RasterDriver::AAIGrid) {
             crate::drivers::declared_header::check_ascii_bytes(&bytes)?;
-            let raster = crate::drivers::esri_ascii_legacy::parse(Cursor::new(&bytes), name)?;
+            // Pass empty source so in-memory buffers never probe host `.prj` sidecars.
+            let raster = crate::drivers::esri_ascii_legacy::parse(Cursor::new(&bytes), "")?;
             return Ok(Dataset::Raster(RasterDataset::with_driver(raster, RasterDriver::AAIGrid, true)));
         }
         let driver = vector_driver(&bytes, name).ok_or_else(|| Error::Unsupported(format!("'{name}': format not recognized")))?;
@@ -2250,5 +2251,16 @@ mod tests {
         // No budget is left behind for later, unrelated archives.
         let fresh = zip_of(&[("c", &[b'z'; 2000])]);
         assert_eq!(LimitedZip::open(std::io::Cursor::new(fresh)).unwrap().read_name("c", u64::MAX).unwrap().len(), 2000);
+    }
+
+    #[test]
+    fn in_memory_ascii_grid_does_not_read_host_prj_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("secret.prj"), "SECRET_HOST_CONTENT").unwrap();
+        let name = dir.path().join("secret.asc");
+        let asc = b"ncols 2\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2\n".to_vec();
+        let ds = open_raster_bytes(asc, name.to_str().unwrap()).unwrap();
+        assert!(ds.raster.crs.is_unknown());
+        assert!(ds.raster.metadata.is_empty());
     }
 }

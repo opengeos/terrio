@@ -222,9 +222,6 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
     let profile = choose_write_profile(raster)?;
     validate_write_profile(profile)?;
 
-    let f = File::create(path)?;
-    let mut w = BufWriter::with_capacity(256 * 1024, f);
-
     let nodata = nodata_encoded(profile.cell_repr)?;
     let mut min_val: Option<Encoded> = None;
     let mut max_val: Option<Encoded> = None;
@@ -244,6 +241,9 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
     let min_hdr = min_val.unwrap_or(nodata);
     let max_hdr = max_val.unwrap_or(nodata);
     let y_ul = raster.y_max();
+
+    let f = File::create(path)?;
+    let mut w = BufWriter::with_capacity(256 * 1024, f);
 
     let mut sig = [0u8; 32];
     let sig_bytes = CSF_SIG.as_bytes();
@@ -588,5 +588,22 @@ mod tests {
         bytes[108..116].copy_from_slice(&f64::NAN.to_le_bytes());
         std::fs::write(&nan_path, &bytes).unwrap();
         assert!(matches!(read(nan_path.to_str().unwrap()), Err(RasterError::CorruptData(_))));
+
+        // Invalid boolean cell value fails before creating any output file.
+        let bad_bool = Raster::from_data(
+            RasterConfig {
+                cols: 1,
+                rows: 1,
+                nodata: 255.0,
+                data_type: DataType::U8,
+                metadata: vec![("pcraster_valuescale".into(), "boolean".into())],
+                ..Default::default()
+            },
+            vec![2.0],
+        )
+        .unwrap();
+        let bad_path = dir.path().join("bad_bool.map");
+        assert!(matches!(write(&bad_bool, bad_path.to_str().unwrap()), Err(RasterError::CorruptData(_))));
+        assert!(!bad_path.exists());
     }
 }
