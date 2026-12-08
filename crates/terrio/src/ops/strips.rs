@@ -54,10 +54,9 @@ fn rows_of(bytes: usize, width: usize, bands: usize, value_size: usize, block: O
 }
 
 /// Whether writing `output` would overwrite one of `inputs` (the same file, under any name, and on
-/// Unix a hard link to it): those inputs are read whole before the output is written. Callers
+/// Unix or Windows a hard link to it): those inputs are read whole before the output is written. Callers
 /// that would otherwise stream them refuse a memory budget or take none, so a large input is held
 /// in full.
-/// Off Unix, a hard link to an input is not detected (see `is_same_file`).
 pub(crate) fn overwrites(output: &str, inputs: &[String]) -> bool {
     let output_path = std::path::Path::new(output);
     let out = std::fs::canonicalize(output_path).or_else(|error| {
@@ -72,8 +71,9 @@ pub(crate) fn overwrites(output: &str, inputs: &[String]) -> bool {
         .any(|p| is_same_file(output_path, p) || std::fs::canonicalize(p).is_ok_and(|p| p == out || (p.is_dir() && out.starts_with(&p))))
 }
 
-/// Whether `a` and `b` are the same file: the same device and inode on Unix, which a hard link
-/// shares with its target. Elsewhere, the file identity is not read, so it is false.
+/// Whether `a` and `b` are the same file: the same device and inode on Unix, or the same volume
+/// and file index on Windows, which a hard link shares with its target. Elsewhere, the file
+/// identity is not read, so it is false.
 #[cfg(unix)]
 fn is_same_file(a: &std::path::Path, b: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -81,7 +81,12 @@ fn is_same_file(a: &std::path::Path, b: &str) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn is_same_file(a: &std::path::Path, b: &str) -> bool {
+    same_file::is_same_file(a, b).unwrap_or(false)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn is_same_file(_: &std::path::Path, _: &str) -> bool {
     false
 }
@@ -613,7 +618,7 @@ mod tests {
         assert_eq!(strip_rows(98304, 3, 8, bounded_alignment(98304, 3, 8, Some(512))), 512);
         // 4096 rows are 9.7 GB: split into strips of about 64 MB.
         assert_eq!(bounded_alignment(98304, 3, 8, Some(4096)), None);
-        assert_eq!(strip_rows(98304, 3, 8, bounded_alignment(98304, 3, 8, Some(4096))), 28);
+        assert_eq!(rows_of(STRIP_BYTES, 98304, 3, 8, bounded_alignment(98304, 3, 8, Some(4096))), 28);
         assert_eq!(bounded_alignment(1024, 1, 1, None), None);
     }
 
@@ -634,7 +639,7 @@ mod tests {
         assert!(super::overwrites(&relative, &[std::env::current_dir().unwrap().to_string_lossy().into_owned()]));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn overwrite_guard_includes_hard_links() {
         let dir = tempfile::tempdir().unwrap();

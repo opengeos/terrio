@@ -709,16 +709,17 @@ pub fn open_raster_lazy(path: &str) -> Result<LazyRaster> {
 
 /// Opens `path` to be copied a strip of rows at a time (see [`LazyRaster::write`]), or `None` when
 /// it is read whole: files of the formats [`crate::formats::RasterDriver::reads_by_window`] names
-/// are read by window, others (such as Esri ASCII grids) are not. A file the lazy reader cannot
-/// open (a `GDAL:` path, or one only GDAL's fallback reads) is read whole, which reports any
-/// error; so is a VRT it cannot read by window (its sources resampled, or read whole themselves).
+/// are read by window, others (such as Esri ASCII grids) are not. A `GDAL:` path, or a file the
+/// lazy reader cannot open (one only GDAL's fallback reads), is read whole, which reports any
+/// error; so is a file the lazy reader reads whole at open (an interlaced PNG), and a VRT it
+/// cannot read by window (its sources resampled, or read whole themselves).
 pub fn open_raster_by_window(path: &str) -> Option<LazyRaster> {
     use crate::formats::RasterDriver;
     let driver = RasterDriver::for_extension(path);
-    if !driver.is_some_and(RasterDriver::reads_by_window) {
+    if !driver.is_some_and(RasterDriver::reads_by_window) || path.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("GDAL:")) {
         return None;
     }
-    LazyRaster::open(path).ok().filter(|r| driver != Some(RasterDriver::VRT) || r.reads_by_window())
+    LazyRaster::open(path).ok().filter(|r| r.is_lazy() && (driver != Some(RasterDriver::VRT) || r.reads_by_window()))
 }
 
 /// A raster a public constructor opened (callers may hand them untrusted files), unless it
@@ -4986,6 +4987,8 @@ mod tests {
         let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
         let opened = super::open_raster_by_window(data.join("approx_min_max_mask_blocks.tif").to_str().unwrap());
         assert!(opened.is_some_and(|r| r.reads_by_window()));
+        // A JPEG 2000 file is opened lazily too: its mask, if any, is copied with it.
+        assert!(super::open_raster_by_window(data.join("jp2_gdal_metadata_box.jp2").to_str().unwrap()).is_some());
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str, text: &str| {
             let p = dir.path().join(name);
@@ -5274,7 +5277,9 @@ mod tests {
         source
             .write(path.to_str().unwrap(), &crate::RasterWriteOptions { compression: Some("DEFLATE".into()), ..Default::default() })
             .unwrap();
-        assert_eq!(reads.load(Ordering::Relaxed), 4, "two pixel strips and two mask strips");
+        // A pixel read and a mask read per strip (two strips of 64 MiB; more under a memory limit).
+        let strips = HEIGHT.div_ceil(crate::ops::strips::strip_rows(WIDTH, 1, 8, Some(16)));
+        assert_eq!(reads.load(Ordering::Relaxed), 2 * strips);
         let mut output = crate::open_raster_lazy(path.to_str().unwrap()).unwrap();
         let window = Window::new(WIDTH / 2 - 1, HEIGHT - 2, 2, 2);
         assert_eq!(output.read_mask(window, None).unwrap(), Some(vec![0, 255, 0, 255]));

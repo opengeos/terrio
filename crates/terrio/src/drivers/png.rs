@@ -306,6 +306,11 @@ fn extract_png_row(
 }
 
 impl crate::cog::WindowSource for PngWindow {
+    /// The dataset's items (from the `.aux.xml` sidecar) describe the whole image, as an eager
+    /// read gives them.
+    fn whole_read_keeps_metadata(&self) -> bool {
+        true
+    }
     fn has_color_table_metadata(&self) -> bool {
         self.has_color_table
     }
@@ -1122,6 +1127,8 @@ mod tests {
         let mut lazy = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
         assert!(!lazy.is_lazy(), "interlaced PNG should stay eager");
         assert_eq!(lazy.read().unwrap().raster.data.to_f64_vec(), expected);
+        // Read whole, it is not copied by window (see `crate::open_raster_by_window`).
+        assert!(crate::open_raster_by_window(path.to_str().unwrap()).is_none());
 
         let mut lazy_mem = crate::memory::open_raster_lazy_bytes(png_bytes, "adam7.png").unwrap();
         assert!(!lazy_mem.is_lazy(), "in-memory interlaced PNG should stay eager");
@@ -1233,6 +1240,40 @@ mod tests {
         let mut jpg_new = crate::LazyRaster::open(jpg_path.to_str().unwrap()).unwrap();
         let new_full = jpg_new.read_window(crate::Window::new(0, 0, 16, 16), &crate::WindowOptions::default()).unwrap();
         assert!(new_full.raster.data.to_f64_vec().iter().all(|&v| (v - 220.0).abs() <= 2.0));
+    }
+
+    /// A PNG or JPEG copied by window to a GeoTIFF keeps its `.aux.xml` dataset metadata items,
+    /// as its eager read gives them.
+    #[test]
+    fn png_and_jpeg_copied_by_window_keep_pam_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (16usize, 12usize);
+        let pixels = vec![42u8; cols * rows];
+        let pam_xml = "<PAMDataset><Metadata><MDI key=\"DS_KEY\">value</MDI></Metadata></PAMDataset>\n";
+        let png_path = dir.path().join("meta.png");
+        let mut enc = png::Encoder::new(std::fs::File::create(&png_path).unwrap(), cols as u32, rows as u32);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&pixels).unwrap();
+        std::fs::write(dir.path().join("meta.png.aux.xml"), pam_xml).unwrap();
+        let jpg_path = dir.path().join("meta.jpg");
+        let enc = jpeg_encoder::Encoder::new_file(&jpg_path, 90).unwrap();
+        enc.encode(&pixels, cols as u16, rows as u16, jpeg_encoder::ColorType::Luma).unwrap();
+        std::fs::write(dir.path().join("meta.jpg.aux.xml"), pam_xml).unwrap();
+        let item = ("DS_KEY".to_string(), "value".to_string());
+        for (label, src) in [("png", &png_path), ("jpeg", &jpg_path)] {
+            let src = src.to_str().unwrap();
+            let eager = match crate::open(src).unwrap() {
+                crate::Dataset::Raster(r) => r,
+                _ => panic!("{label} is a raster"),
+            };
+            assert!(eager.raster.metadata.contains(&item), "{label} eager read");
+            let mut r = crate::open_raster_by_window(src).expect("copied by window");
+            let out = dir.path().join(format!("{label}.tif"));
+            r.write(out.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
+            let written = crate::LazyRaster::open(out.to_str().unwrap()).unwrap();
+            assert!(written.header().raster.metadata.contains(&item), "{label} written by window");
+        }
     }
 
     /// Lazy PNG and JPEG rasters whose geotransform comes only from a PAM `.aux.xml` sidecar
