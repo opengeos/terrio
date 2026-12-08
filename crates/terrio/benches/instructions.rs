@@ -148,7 +148,7 @@ fn surface(epsg: u32, gt: [f64; 6]) -> RasterDataset {
         bands: 1,
         data_type: DataType::F32,
         nodata: NODATA,
-        crs: wbraster::CrsInfo::from_epsg(epsg),
+        crs: terrio::raster::CrsInfo::from_epsg(epsg),
         ..Default::default()
     };
     let mut ds = RasterDataset::new(Raster::from_data(cfg, values).expect("synthetic raster"), true);

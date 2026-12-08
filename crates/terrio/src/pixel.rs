@@ -94,9 +94,9 @@ pub(crate) use with_data;
 /// When the target is not a supported complex component type.
 pub fn complex_components_from_iter(
     components: impl Iterator<Item = f64>,
-    target: wbraster::DataType,
-) -> crate::Result<wbraster::raster::RasterData> {
-    use wbraster::{DataType, raster::RasterData};
+    target: crate::raster::DataType,
+) -> crate::Result<crate::raster::RasterData> {
+    use crate::raster::{DataType, RasterData};
     macro_rules! cast {
         ($t:ty, $v:ident) => {
             RasterData::$v(components.map(<$t as Pixel>::from_f64).collect())
@@ -130,7 +130,7 @@ macro_rules! map_data {
 }
 pub(crate) use map_data;
 
-// The fields are mapped as `wbraster::Raster::new` maps them (wbraster 0.2.1): keep the two in
+// The fields are mapped as `crate::raster::Raster::new` maps them (wbraster 0.2.1): keep the two in
 // step, which `raster_from_data_matches_from_data_native` checks.
 /// A raster of `data` (band-major, of `cfg.data_type`), as `Raster::from_data_native` builds it
 /// but without first allocating and filling a buffer of nodata values that `data` replaces.
@@ -140,16 +140,16 @@ pub(crate) use map_data;
 /// When the length of `data` is not `cols × rows × bands` (at least one band), or overflows, or
 /// its type is not `cfg.data_type`. Like `from_data_native`, nothing else is checked: zero
 /// columns or rows and any cell size are accepted as given.
-pub fn raster_from_data(cfg: wbraster::RasterConfig, data: wbraster::raster::RasterData) -> crate::Result<wbraster::Raster> {
+pub fn raster_from_data(cfg: crate::raster::RasterConfig, data: crate::raster::RasterData) -> crate::Result<crate::raster::Raster> {
     let bands = cfg.bands.max(1);
     let Some(len) = cfg.cols.checked_mul(cfg.rows).and_then(|n| n.checked_mul(bands)) else {
-        return Err(wbraster::RasterError::InvalidDimensions { cols: cfg.cols, rows: cfg.rows }.into());
+        return Err(crate::raster::RasterError::InvalidDimensions { cols: cfg.cols, rows: cfg.rows }.into());
     };
     if data.len() != len || cfg.data_type != data.data_type() {
         // Let wbraster report the error.
-        return Ok(wbraster::Raster::from_data_native(cfg, data)?);
+        return Ok(crate::raster::Raster::from_data_native(cfg, data)?);
     }
-    Ok(wbraster::Raster {
+    Ok(crate::raster::Raster {
         cols: cfg.cols,
         rows: cfg.rows,
         bands,
@@ -168,7 +168,7 @@ pub fn raster_from_data(cfg: wbraster::RasterConfig, data: wbraster::raster::Ras
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbraster::{CrsInfo, DataType, Raster, RasterConfig, raster::RasterData};
+    use crate::raster::{CrsInfo, DataType, Raster, RasterConfig, RasterData};
 
     fn cfg() -> RasterConfig {
         RasterConfig {

@@ -2,22 +2,25 @@
 //! Each reads and writes files the way GDAL does, so that both tools exchange them losslessly.
 
 use crate::formats::RasterDriver;
-use crate::{RasterDataset, Result};
+use crate::{Raster, RasterDataset, Result};
 use std::path::Path;
-use wbraster::Raster;
 
 pub(crate) mod aaigrid;
+pub(crate) mod aig;
 pub(crate) mod area_matched;
 #[cfg(any(feature = "netcdf-hdf5", feature = "zarr"))]
 mod cf;
 pub(crate) mod common;
 pub(crate) mod declared_header;
+pub(crate) mod dted;
 mod ehdr;
 pub(crate) mod envi;
 mod ers;
+pub(crate) mod esri_ascii_legacy;
 pub(crate) mod gdal_overview;
 #[cfg(feature = "sqlite")]
 pub(crate) mod gpkg;
+pub(crate) mod grass_ascii;
 #[cfg(feature = "grib")]
 pub(crate) mod grib;
 mod gsbg;
@@ -42,6 +45,7 @@ pub(crate) mod netcdf;
 #[cfg(feature = "netcdf-hdf5")]
 pub(crate) mod netcdf_write;
 pub(crate) mod nodata;
+pub(crate) mod pcraster;
 pub(crate) mod png;
 mod rst;
 mod saga;
@@ -51,6 +55,7 @@ pub(crate) mod sqlite;
 pub(crate) mod sqlite_edit;
 #[cfg(feature = "sqlite")]
 pub(crate) mod sqlite_repack;
+pub(crate) mod surfer_legacy;
 mod tiff_lzw;
 pub(crate) mod vector;
 pub(crate) mod webp;
@@ -488,13 +493,16 @@ pub(crate) fn write(
             let ds = RasterDataset::with_driver(r.clone(), driver, nodata.is_some());
             crate::tiles::write_raster(&ds, path, driver, options)
         }
+        // Legacy writers ported from wbraster read the nodata sentinel directly from `r.nodata`.
+        RasterDriver::AIG => aig::write(r, path).map_err(Into::into),
+        RasterDriver::DTED => dted::write(r, path).map_err(Into::into),
         // Formats without a CRS of their own: GDAL's sidecar holds it.
-        RasterDriver::PCRaster | RasterDriver::GRASSASCIIGrid => {
-            let format = driver.to_wb().ok_or_else(|| crate::Error::Unsupported(format!("the {} driver cannot write", driver.name())));
-            format.and_then(|format| r.write(path, format).map_err(Into::into)).and_then(|()| {
-                common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &r.metadata, &options.band_metadata, pam_color_table)
-            })
-        }
+        RasterDriver::PCRaster => pcraster::write(r, path).map_err(Into::into).and_then(|()| {
+            common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &r.metadata, &options.band_metadata, pam_color_table)
+        }),
+        RasterDriver::GRASSASCIIGrid => grass_ascii::write(r, path).map_err(Into::into).and_then(|()| {
+            common::write_pam_with_bands(p, Some(&r.crs), None, r.bands, &r.metadata, &options.band_metadata, pam_color_table)
+        }),
         _ => return None,
     })
 }
@@ -677,17 +685,17 @@ mod content_allow_list_tests {
             path.to_str().unwrap().to_string()
         };
         // A Zarr store in a directory named for GTiff.
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: 4,
             rows: 3,
             bands: 1,
             x_min: 10.0,
             y_min: 47.0,
             cell_size: 0.5,
-            data_type: wbraster::DataType::U8,
+            data_type: crate::raster::DataType::U8,
             ..Default::default()
         };
-        let raster = wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::U8((0..12).collect())).unwrap();
+        let raster = crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8((0..12).collect())).unwrap();
         let store = dir.path().join("s.zarr");
         crate::write_raster(&raster, store.to_str().unwrap(), &Default::default()).unwrap();
         let zarr = dir.path().join("z.tif");
@@ -724,18 +732,18 @@ mod content_allow_list_tests {
     #[test]
     fn the_wbraster_fallback_reads_only_allowed_drivers() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: 4,
             rows: 3,
             bands: 1,
             x_min: 10.0,
             y_min: 47.0,
             cell_size: 0.5,
-            data_type: wbraster::DataType::F32,
+            data_type: crate::raster::DataType::F32,
             ..Default::default()
         };
-        let data = wbraster::raster::RasterData::F32((0..12u8).map(f32::from).collect());
-        let raster = wbraster::Raster::from_data_native(cfg, data).unwrap();
+        let data = crate::raster::RasterData::F32((0..12u8).map(f32::from).collect());
+        let raster = crate::raster::Raster::from_data_native(cfg, data).unwrap();
         let map = dir.path().join("p.map");
         crate::write_raster(&raster, map.to_str().unwrap(), &Default::default()).unwrap();
         let path = dir.path().join("p.geojson");

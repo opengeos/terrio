@@ -10,8 +10,8 @@
 use super::{attr_f64, attr_f64_vec};
 use crate::hyperspectral::{CubeSource, Georeferencing, OpenOptions, Sensor, SpectralCube};
 use crate::multidim;
+use crate::raster::CrsInfo;
 use crate::{Error, Result};
-use wbraster::CrsInfo;
 
 /// Opens a PRISMA L2D `.he5` dataset lazily, merging and sorting VNIR and SWIR wavelengths.
 pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Result<SpectralCube> {

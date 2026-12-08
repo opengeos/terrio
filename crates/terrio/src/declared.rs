@@ -17,8 +17,8 @@
 //! [`Error::ResourceLimit`] (Python's `ResourceLimitError`) naming the option, which the optional
 //! GDAL backend does not retry.
 
+use crate::raster::DataType;
 use crate::{Error, LazyRaster, RasterDataset, Result};
-use wbraster::DataType;
 
 /// The option bounding the bytes of pixels a raster may declare.
 pub(crate) const MAX_DECLARED_BYTES_OPTION: &str = "TERRIO_MAX_DECLARED_BYTES";
@@ -253,8 +253,8 @@ mod tests {
     fn kept_sources_close_for_budget_refusals_only() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("eager.asc");
-        let cfg = wbraster::RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::F32, ..Default::default() };
-        let raster = wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::F32(vec![1.0; 16])).unwrap();
+        let cfg = crate::raster::RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::F32, ..Default::default() };
+        let raster = crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::F32(vec![1.0; 16])).unwrap();
         crate::write_raster_dataset(&RasterDataset::new(raster, false), path.to_str().unwrap(), &Default::default()).unwrap();
         let path = path.to_str().unwrap();
         let budget = EagerBudget::new(64, "TEST_BUDGET");

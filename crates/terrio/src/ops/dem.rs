@@ -35,10 +35,10 @@
 
 use super::Grid;
 use super::window::avx2_rows;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, RasterDataset, Result};
 use std::f64::consts::PI;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 const D2R: f64 = PI / 180.0;
 const R2D: f64 = 180.0 / PI;

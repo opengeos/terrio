@@ -119,7 +119,7 @@
 //!
 //! # The data model
 //!
-//! Rasters are [`wbraster::Raster`]s (re-exported as [`Raster`]): band-major typed pixels with
+//! Rasters are [`crate::raster::Raster`]s (re-exported as [`Raster`]): band-major typed pixels with
 //! georeferencing and a CRS, wrapped in a [`RasterDataset`] that records the driver and whether
 //! the nodata value is declared. Vector layers are [`wbvector::Layer`]s (re-exported as
 //! [`Layer`]), with [`Feature`]s, a field schema and [`Geometry`]s. These types belong to
@@ -314,14 +314,10 @@ pub mod tiles;
 pub mod vector;
 mod zstandard;
 
-/// Raster types from `wbraster`, terrio's raster data model: pixel storage, CRS records and
-/// reprojection options.
-pub mod raster {
-    pub use wbraster::raster::{BandView, RasterData};
-    pub use wbraster::{CrsInfo, RasterError, ReprojectOptions, ResampleMethod};
-}
 pub mod catalog;
 pub mod check;
+/// In-memory raster data model: pixel storage, georeferencing, CRS records and raster errors.
+pub mod raster;
 pub mod stac;
 mod stacta;
 pub mod stream;
@@ -377,7 +373,7 @@ pub use resampled_read::{ResampledReadOptions, WindowSampling};
 pub use ndarray_ext::{ArrayError, BandLayout, FloatElement, RasterArrayExt, RasterElement};
 
 /// The raster type: pixels, georeferencing and CRS, in memory.
-pub use wbraster::{DataType, Raster, RasterConfig};
+pub use raster::{DataType, Raster, RasterConfig};
 // Building a `Raster` from its pixels without a nodata fill.
 pub use pixel::{complex_components_from_iter, raster_from_data};
 /// The vector types: layers of features with geometries and attributes.

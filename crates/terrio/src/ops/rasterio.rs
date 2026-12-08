@@ -9,8 +9,8 @@
 //! GDAL's overviews (`crate::drivers::gdal_overview`), over floating-point windows.
 
 use crate::drivers::gdal_overview::{self, Method, ResampledRead};
+use crate::raster::RasterData;
 use crate::{Error, Result};
-use wbraster::raster::RasterData;
 
 /// A resampled read: the level read, its windows and the buffer.
 #[derive(Debug, Clone)]

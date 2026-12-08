@@ -14,10 +14,10 @@
 
 use super::{MAX_GM, TileArchive, TileFormat, TileWriteOptions, lonlat_to_mercator, mercator_to_lonlat};
 use crate::crs::SpatialRef;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, RasterDataset, Result};
 use std::collections::HashMap;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// The resolution of zoom level `z` with tiles of `ts` pixels.
 fn resolution(z: u8, ts: usize) -> f64 {
@@ -384,7 +384,7 @@ impl TileRaster {
         let gt = self.geo_transform();
         let (w, h) = (self.width(), self.height());
         let crs = SpatialRef::from_epsg(3857).map(|s| s.to_crs_info()).unwrap_or_default();
-        let raster = wbraster::Raster {
+        let raster = crate::raster::Raster {
             cols: w,
             rows: h,
             bands: self.bands,

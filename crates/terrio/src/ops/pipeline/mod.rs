@@ -1071,7 +1071,7 @@ mod tests {
         for gt in [[0., 1., 0., 0., 0., 1.], [2., -1., 0., 2., 0., -1.]] {
             let mut ds = crate::ops::raster_header(
                 crate::ops::Grid { width: 2, height: 2, geo_transform: [0., 1., 0., 2., 0., -1.] },
-                wbraster::DataType::U8,
+                crate::raster::DataType::U8,
                 1,
                 None,
                 &crate::crs::SpatialRef::default(),
@@ -1106,9 +1106,9 @@ mod tests {
         };
         header.geolocation = Some(metadata.clone());
         let mut longitude = header.clone();
-        longitude.raster.data = wbraster::raster::RasterData::F64((0..16).map(|i| (i % 4) as f64 + 10.).collect());
+        longitude.raster.data = crate::raster::RasterData::F64((0..16).map(|i| (i % 4) as f64 + 10.).collect());
         let mut latitude = header.clone();
-        latitude.raster.data = wbraster::raster::RasterData::F64((0..16).map(|i| 40. - (i / 4) as f64).collect());
+        latitude.raster.data = crate::raster::RasterData::F64((0..16).map(|i| 40. - (i / 4) as f64).collect());
         let original = GeolocationTransformer::new(&metadata, &longitude, &latitude, 4, 4).unwrap();
         let view = raster::view(LazyRaster::from(header), vec![], Some(Window::new(1, 2, 2, 2))).unwrap();
         let cropped = GeolocationTransformer::new(view.header().geolocation.as_ref().unwrap(), &longitude, &latitude, 2, 2).unwrap();
@@ -1122,7 +1122,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let grid = crate::ops::Grid { width: 4, height: 4, geo_transform: [0., 1., 0., 4., 0., -1.] };
         let values = (0..16).map(|v| (v * 10) as u8).collect();
-        let ds = crate::ops::build_raster_data(grid, wbraster::raster::RasterData::U8(values), 1, None, &Default::default()).unwrap();
+        let ds = crate::ops::build_raster_data(grid, crate::raster::RasterData::U8(values), 1, None, &Default::default()).unwrap();
         let (raw, masked) = (dir.path().join("raw.tif"), dir.path().join("masked.tif"));
         crate::write_raster_dataset(&ds, raw.to_str().unwrap(), &Default::default()).unwrap();
         let mut mask = vec![255; 16];
@@ -1149,15 +1149,15 @@ mod tests {
             fn overviews(&self) -> Vec<(usize, usize)> {
                 vec![(5, 5)]
             }
-            fn read(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<wbraster::raster::RasterData> {
+            fn read(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<crate::raster::RasterData> {
                 self.reads.lock().unwrap().push((level, window, bands.to_vec()));
-                Ok(wbraster::raster::RasterData::U64(vec![9007199254740993; window.width * window.height * bands.len()]))
+                Ok(crate::raster::RasterData::U64(vec![9007199254740993; window.width * window.height * bands.len()]))
             }
         }
         let reads = Arc::new(Mutex::new(vec![]));
         let header = crate::ops::raster_header(
             crate::ops::Grid { width: 10, height: 10, geo_transform: [0., 1., 0., 10., 0., -1.] },
-            wbraster::DataType::U64,
+            crate::raster::DataType::U64,
             2,
             None,
             &crate::crs::SpatialRef::parse("EPSG:4326").unwrap(),
@@ -1172,10 +1172,10 @@ mod tests {
         let PipelineData::Raster(mut raster) = result.data.unwrap() else { panic!("expected raster") };
         assert_eq!(raster.overviews(), vec![(3, 3)]);
         let sample = raster.read_window(Window::new(1, 1, 2, 2), &Default::default()).unwrap();
-        assert!(matches!(sample.raster.data, wbraster::raster::RasterData::U64(values) if values == vec![9007199254740993; 4]));
+        assert!(matches!(sample.raster.data, crate::raster::RasterData::U64(values) if values == vec![9007199254740993; 4]));
         assert_eq!(*reads.lock().unwrap(), vec![(0, Window::new(3, 3, 2, 2), vec![2])]);
         let overview = raster.read_window(Window::new(0, 0, 2, 2), &crate::WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
-        assert!(matches!(overview.raster.data, wbraster::raster::RasterData::U64(values) if values == vec![9007199254740993; 4]));
+        assert!(matches!(overview.raster.data, crate::raster::RasterData::U64(values) if values == vec![9007199254740993; 4]));
         assert_eq!(reads.lock().unwrap()[1], (1, Window::new(1, 1, 2, 2), vec![2]));
     }
     #[test]
@@ -1184,13 +1184,13 @@ mod tests {
         let input = dir.path().join("unreferenced.tif");
         let mut ds = crate::ops::raster_header(
             crate::ops::Grid { width: 2, height: 2, geo_transform: [0., 1., 0., 2., 0., -1.] },
-            wbraster::DataType::U8,
+            crate::raster::DataType::U8,
             1,
             None,
             &crate::crs::SpatialRef::default(),
         )
         .unwrap();
-        ds.raster.data = wbraster::raster::RasterData::U8(vec![1, 2, 3, 4]);
+        ds.raster.data = crate::raster::RasterData::U8(vec![1, 2, 3, 4]);
         ds.band_metadata = vec![crate::BandMetadata {
             description: Some("elevation".into()),
             items: vec![("quality".into(), "surveyed".into()), ("STATISTICS_MINIMUM".into(), "1".into())],
@@ -1248,13 +1248,13 @@ mod tests {
         for with_gcps in [false, true] {
             let mut ds = crate::ops::raster_header(
                 crate::ops::Grid { width: 2, height: 2, geo_transform: [0., 1., 0., 2., 0., -1.] },
-                wbraster::DataType::U8,
+                crate::raster::DataType::U8,
                 1,
                 None,
                 &crate::crs::SpatialRef::default(),
             )
             .unwrap();
-            ds.raster.data = wbraster::raster::RasterData::U8(vec![1, 2, 3, 4]);
+            ds.raster.data = crate::raster::RasterData::U8(vec![1, 2, 3, 4]);
             if with_gcps {
                 ds.gcps.push(crate::Gcp { id: "control".into(), info: String::new(), pixel: 0.5, line: 0.5, x: 10., y: 20., z: 30. });
             }
@@ -1283,14 +1283,14 @@ mod tests {
         let path = dir.path().join("values.tif");
         let mut ds = crate::ops::raster_header(
             crate::ops::Grid { width: 2, height: 2, geo_transform: [0., 1., 0., 2., 0., -1.] },
-            wbraster::DataType::U64,
+            crate::raster::DataType::U64,
             1,
             None,
             &crate::crs::SpatialRef::parse("EPSG:4326").unwrap(),
         )
         .unwrap();
         let values = vec![9007199254740993, 9007199254740995, u64::MAX - 1, 1];
-        ds.raster.data = wbraster::raster::RasterData::U64(values.clone());
+        ds.raster.data = crate::raster::RasterData::U64(values.clone());
         crate::write_raster_dataset(&ds, path.to_str().unwrap(), &Default::default()).unwrap();
         let tokens = vec![
             "raster".into(),
@@ -1306,9 +1306,9 @@ mod tests {
         ];
         let result = Pipeline::from_tokens(&tokens).unwrap().run().unwrap();
         let Dataset::Raster(mut output) = result.data.unwrap().into_dataset().unwrap() else { panic!("raster") };
-        assert!(matches!(&output.raster.data,wbraster::raster::RasterData::U64(v) if v==&values));
+        assert!(matches!(&output.raster.data,crate::raster::RasterData::U64(v) if v==&values));
         output = crate::open_raster(path.to_str().unwrap()).unwrap();
-        assert!(matches!(&output.raster.data,wbraster::raster::RasterData::U64(v) if v==&values));
+        assert!(matches!(&output.raster.data,crate::raster::RasterData::U64(v) if v==&values));
     }
 
     #[cfg(remote)]

@@ -22,10 +22,10 @@
 //! then decodes no more than a window over that many chunks at the limit decodes whole, however
 //! few bytes the strips store.
 
+use crate::raster::DataType;
 use std::io::{Read, Seek};
 use tiff::decoder::{Decoder, DecodingResult};
 use tiff::tags::Tag;
-use wbraster::DataType;
 
 use crate::dataset::fallible;
 use crate::{Error, Result};

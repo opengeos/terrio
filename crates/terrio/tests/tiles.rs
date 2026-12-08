@@ -41,7 +41,7 @@ fn rgb_raster() -> terrio::RasterDataset {
         crs: terrio::crs::SpatialRef::from_epsg(3857).unwrap().to_crs_info(),
         ..Default::default()
     };
-    let data = wbraster::raster::RasterData::from_f64_vec(terrio::DataType::U8, v);
+    let data = terrio::raster::RasterData::from_f64_vec(terrio::DataType::U8, v);
     terrio::RasterDataset::new(terrio::Raster::from_data_native(cfg, data).unwrap(), false)
 }
 
@@ -101,7 +101,7 @@ fn rasters_are_reprojected_with_an_alpha_band() {
         crs: terrio::crs::SpatialRef::from_epsg(4326).unwrap().to_crs_info(),
         ..Default::default()
     };
-    let data = wbraster::raster::RasterData::from_f64_vec(terrio::DataType::U8, (0..20000).map(|i| (i % 200) as f64).collect());
+    let data = terrio::raster::RasterData::from_f64_vec(terrio::DataType::U8, (0..20000).map(|i| (i % 200) as f64).collect());
     let ds = terrio::RasterDataset::new(terrio::Raster::from_data_native(cfg, data).unwrap(), false);
     let bytes = terrio::memory::write_raster_bytes(&ds, "gray.pmtiles", &Default::default()).unwrap();
     let mut lazy = terrio::memory::open_raster_lazy_bytes(bytes, "gray.pmtiles").unwrap();
@@ -202,7 +202,7 @@ fn remote_pmtiles_are_read_in_place() {
             (seed % 256) as f64
         })
         .collect();
-    let data = wbraster::raster::RasterData::from_f64_vec(terrio::DataType::U8, v);
+    let data = terrio::raster::RasterData::from_f64_vec(terrio::DataType::U8, v);
     let ds = terrio::RasterDataset::new(terrio::Raster::from_data_native(cfg, data).unwrap(), false);
     let bytes = terrio::memory::write_raster_bytes(&ds, "big.pmtiles", &Default::default()).unwrap();
     let len = bytes.len() as u64;

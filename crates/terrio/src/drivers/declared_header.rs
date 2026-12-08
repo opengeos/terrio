@@ -59,10 +59,14 @@ fn check_type(path: &Path, driver: RasterDriver, sample_type: Option<DataType>) 
     Ok(())
 }
 
-/// Check the fallback's binary signature before its first 32 raw ASCII lines with bounded memory.
-/// Detection must not reuse the declaration parser's canonicalized numeric/type fields.
-pub(crate) fn detect_ascii(path: &str) -> Result<Option<wbraster::RasterFormat>> {
+/// Check the legacy fallback's directory/binary signatures before its first 32 raw ASCII lines
+/// with bounded memory. Detection must not reuse the declaration parser's canonicalized
+/// numeric/type fields.
+pub(crate) fn detect_legacy(path: &str) -> Result<Option<RasterDriver>> {
     let p = Path::new(path);
+    if super::aig::is_aig_dir(p) {
+        return Ok(Some(RasterDriver::AIG));
+    }
     if !p.is_file() {
         return Ok(None);
     }
@@ -70,7 +74,7 @@ pub(crate) fn detect_ascii(path: &str) -> Result<Option<wbraster::RasterFormat>>
     let mut signature = Vec::new();
     file.by_ref().take(32).read_to_end(&mut signature)?;
     if signature.starts_with(b"RUU CROSS SYSTEM MAP FORMAT") {
-        return Ok(Some(wbraster::RasterFormat::Pcraster));
+        return Ok(Some(RasterDriver::PCRaster));
     }
     if !matches!(crate::formats::extension(path).as_deref(), Some("asc" | "txt")) {
         return Ok(None);
@@ -79,25 +83,25 @@ pub(crate) fn detect_ascii(path: &str) -> Result<Option<wbraster::RasterFormat>>
     detect_ascii_reader(BufReader::new(file)).map(Some)
 }
 
-fn detect_ascii_reader(mut reader: impl BufRead) -> Result<wbraster::RasterFormat> {
+fn detect_ascii_reader(mut reader: impl BufRead) -> Result<RasterDriver> {
     let mut grass = false;
     for _ in 0..32 {
         let Some(line) = detection_line(&mut reader)? else { break };
-        if let Some((key, _)) = wbraster::io_utils::parse_key_value(&line)
+        if let Some((key, _)) = super::esri_ascii_legacy::parse_key_value(&line)
             && matches!(
                 key.as_str(),
                 "ncols" | "nrows" | "xllcorner" | "yllcorner" | "xllcenter" | "yllcenter" | "cellsize" | "nodata_value"
             )
         {
             // An Esri key decides the result regardless of the following lines.
-            return Ok(wbraster::RasterFormat::EsriAscii);
+            return Ok(RasterDriver::AAIGrid);
         }
         if let Some((key, _)) = line.split_once(':') {
             grass |=
                 matches!(key.trim().to_ascii_lowercase().as_str(), "north" | "south" | "east" | "west" | "rows" | "cols" | "null" | "type");
         }
     }
-    Ok(if grass { wbraster::RasterFormat::GrassAscii } else { wbraster::RasterFormat::EsriAscii })
+    Ok(if grass { RasterDriver::GRASSASCIIGrid } else { RasterDriver::AAIGrid })
 }
 
 /// Retain only a short significant prefix and at most two characters per whitespace run:
@@ -185,7 +189,7 @@ fn fallback_ascii_shape<S: AsRef<str>>(lines: impl Iterator<Item = S>) -> Option
         if line.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '+') {
             break;
         }
-        if let Some((key, value)) = wbraster::io_utils::parse_key_value(line) {
+        if let Some((key, value)) = super::esri_ascii_legacy::parse_key_value(line) {
             match key.as_str() {
                 "ncols" => cols = value.parse().ok(),
                 "nrows" => rows = value.parse().ok(),
@@ -496,8 +500,8 @@ mod tests {
         }
         let reader = Failing(b"ncols 2\nnrows ");
         assert!(fallback_ascii_shape(header_lines(reader.clone(), RasterDriver::AAIGrid, true)).is_none());
-        let error = wbraster::formats::esri_ascii::parse(reader, "incomplete.txt").unwrap_err();
-        assert!(matches!(error, wbraster::RasterError::Io(ref e) if e.kind() == std::io::ErrorKind::Other), "{error:?}");
+        let error = super::super::esri_ascii_legacy::parse(reader, "incomplete.txt").unwrap_err();
+        assert!(matches!(error, crate::raster::RasterError::Io(ref e) if e.kind() == std::io::ErrorKind::Other), "{error:?}");
     }
 
     /// Reference: GDAL 3.13.3. Invalid pixel encoding cannot bypass a valid ASCII header.
@@ -510,7 +514,7 @@ mod tests {
         });
         crate::config::with_options(&[("TERRIO_MAX_DECLARED_BYTES", "32")], || {
             check_ascii_bytes(&bytes).unwrap();
-            assert!(wbraster::formats::esri_ascii::parse(std::io::Cursor::new(&bytes), "pixels.asc").is_err());
+            assert!(super::super::esri_ascii_legacy::parse(std::io::Cursor::new(&bytes), "pixels.asc").is_err());
         });
     }
 
@@ -528,7 +532,7 @@ mod tests {
         for token in ["nan", "inf", "*"] {
             let text =
                 format!("ncols 2\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n{token} {}\nncols 3\n1 2 3\n", "ignored".repeat(12000));
-            let reference = wbraster::formats::esri_ascii::parse(std::io::Cursor::new(text.as_bytes()), "grid.asc").unwrap();
+            let reference = super::super::esri_ascii_legacy::parse(std::io::Cursor::new(text.as_bytes()), "grid.asc").unwrap();
             assert_eq!((reference.cols, reference.rows), (3, 1));
             crate::config::with_options(&[("TERRIO_MAX_DECLARED_BYTES", "23")], || {
                 assert!(matches!(check_ascii_bytes(text.as_bytes()), Err(crate::Error::ResourceLimit(_))), "{token}");
@@ -536,7 +540,7 @@ mod tests {
         }
         for suffix in ["", "# ignored", "// ignored"] {
             let text = format!("ncols 3\nncols {}{suffix}\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2 3\n", " ".repeat(128 << 10));
-            let reference = wbraster::formats::esri_ascii::parse(std::io::Cursor::new(text.as_bytes()), "grid.asc").unwrap();
+            let reference = super::super::esri_ascii_legacy::parse(std::io::Cursor::new(text.as_bytes()), "grid.asc").unwrap();
             assert_eq!(reference.cols, 3);
             crate::config::with_options(&[("TERRIO_MAX_DECLARED_BYTES", "23")], || {
                 assert!(matches!(check_ascii_bytes(text.as_bytes()), Err(crate::Error::ResourceLimit(_))), "{suffix}");
@@ -547,7 +551,7 @@ mod tests {
             "\u{2003}".repeat(40000),
             "0".repeat(70000)
         );
-        let reference = wbraster::formats::esri_ascii::parse(std::io::Cursor::new(text.as_bytes()), "grid.asc").unwrap();
+        let reference = super::super::esri_ascii_legacy::parse(std::io::Cursor::new(text.as_bytes()), "grid.asc").unwrap();
         assert_eq!((reference.cols, reference.rows), (3, 1));
         crate::config::with_options(&[("TERRIO_MAX_DECLARED_BYTES", "23")], || {
             assert!(matches!(check_ascii_bytes(text.as_bytes()), Err(crate::Error::ResourceLimit(_))));
@@ -566,25 +570,24 @@ mod tests {
         let path = dir.path().join("grid.txt");
         let esri = "ncols 3\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2 3\n";
         let grass = "north: 1\nsouth: 0\neast: 3\nwest: 0\nrows: 1\ncols: 3\ntype: double\n1 2 3\n";
-        let mut cases: Vec<String> = [
-            format!("rows {}\n", "0".repeat(128 << 10)),
-            format!("type {}float\n", " ".repeat(128 << 10)),
-            format!("rows {}: ignored\n", "0".repeat(128 << 10)),
+        let mut cases: Vec<(String, RasterDriver)> = [
+            (format!("rows {}\n", "0".repeat(128 << 10)), RasterDriver::AAIGrid),
+            (format!("type {}float\n", " ".repeat(128 << 10)), RasterDriver::AAIGrid),
+            (format!("rows {}: ignored\n", "0".repeat(128 << 10)), RasterDriver::AAIGrid),
         ]
         .into_iter()
-        .map(|prefix| format!("{prefix}{}{esri}", "unknown header\n".repeat(32)))
+        .map(|(prefix, expected)| (format!("{prefix}{}{esri}", "unknown header\n".repeat(32)), expected))
         .collect();
-        cases.push(format!("ncols:{}\n{grass}", "0".repeat(128 << 10)));
-        cases.push("DSAA\n3 1\n0 3\n0 1\n1 3\n1 2 3\n".to_string());
-        cases.push("arbitrary non-grid text\n".to_string());
-        for text in cases {
+        cases.push((format!("ncols:{}\n{grass}", "0".repeat(128 << 10)), RasterDriver::GRASSASCIIGrid));
+        cases.push(("DSAA\n3 1\n0 3\n0 1\n1 3\n1 2 3\n".to_string(), RasterDriver::AAIGrid));
+        cases.push(("arbitrary non-grid text\n".to_string(), RasterDriver::AAIGrid));
+        for (text, expected) in cases {
             std::fs::write(&path, text).unwrap();
-            let reference = wbraster::RasterFormat::detect(path.to_str().unwrap()).unwrap();
             for limit in [None, Some("24".to_string())] {
                 crate::config::push_scope([("TERRIO_MAX_DECLARED_BYTES".into(), limit), ("TERRIO_MAX_BANDS".into(), None)].into());
-                let actual = detect_ascii(path.to_str().unwrap()).unwrap();
+                let actual = detect_legacy(path.to_str().unwrap()).unwrap();
                 crate::config::pop_scope();
-                assert_eq!(actual, Some(reference));
+                assert_eq!(actual, Some(expected));
             }
         }
     }
@@ -613,11 +616,11 @@ mod tests {
         }
         let text = format!("ncols 3\nnrows 1\n{}", "1 ".repeat(1 << 20));
         let mut reader = Counted { remaining: text.as_bytes(), bytes: 0 };
-        assert_eq!(detect_ascii_reader(&mut reader).unwrap(), wbraster::RasterFormat::EsriAscii);
+        assert_eq!(detect_ascii_reader(&mut reader).unwrap(), RasterDriver::AAIGrid);
         assert_eq!(reader.bytes, "ncols 3\n".len());
         let mut reader = Counted { remaining: text.as_bytes(), bytes: 0 };
         let buffered = BufReader::with_capacity(8192, &mut reader);
-        assert_eq!(detect_ascii_reader(buffered).unwrap(), wbraster::RasterFormat::EsriAscii);
+        assert_eq!(detect_ascii_reader(buffered).unwrap(), RasterDriver::AAIGrid);
         assert_eq!(reader.bytes, 8192, "the buffer reads ahead, without fetching the remaining pixel rows");
     }
 }

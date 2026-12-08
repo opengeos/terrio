@@ -33,7 +33,7 @@ scripts/             test data, comparisons with GDAL, benchmarks
 
 ## Data model
 
-Rasters are held as `wbraster::Raster`: typed pixel buffers, band after band and row after row,
+Rasters are held as `terrio::Raster` (in `crates/terrio/src/raster/`, adapted from `wbraster`): typed pixel buffers, band after band and row after row,
 with the georeferencing and CRS. `RasterDataset` adds the driver and whether nodata is declared.
 GeoTIFFs, tile archives (PMTiles, MBTiles), JPEG 2000, Zarr, VRTs, STAC mosaics (`STACIT`), tiled
 STAC assets (`STACTA`), GTI raster catalogs and raw-layout rasters can also be opened lazily
@@ -56,8 +56,10 @@ locking/recovery policy or crash rollback. New outputs stage privately until suc
 
 ## Building on whitebox_next_gen
 
-The `wbraster`, `wbvector` and `wbprojection` crates supply the data model, many codecs and a
-fallback for projections terrio does not compute itself. Testing them against GDAL found codecs that decoded wrong pixels or lost
+The `wbvector` and `wbprojection` crates supply the vector data model, vector fallback codecs and a
+fallback for projections terrio does not compute itself; the raster data model and legacy AIG, DTED,
+GRASS ASCII and PCRaster codecs were adapted from `wbraster` into `crates/terrio/src/` (MIT, see
+`NOTICE`). Testing upstream codecs against GDAL found codecs that decoded wrong pixels or lost
 georeferencing, so terrio has its own drivers for GeoTIFF, JPEG 2000, GRIB, Zarr, netCDF, HDF5, HFA,
 GeoPackage (on its own SQLite file reader and writer), PMTiles/MBTiles/MVT, the Esri formats, FlatGeobuf, CSV, XLSX,
 GeoJSON, GeoParquet, GML, GPX, KML, CityJSON, CityGML, DWG/DXF, TopoJSON, MapInfo, OSM, WFS,

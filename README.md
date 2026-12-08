@@ -23,8 +23,8 @@ C dependencies, so that it builds anywhere Rust does, including WebAssembly.
 **Status:** early development. The API may change before 1.0. See [ROADMAP.md](ROADMAP.md).
 
 terrio builds on the pure-Rust format libraries of
-[whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen) (`wbraster`, `wbvector`,
-`wbprojection`) and adds format detection, remote and archived inputs, a GeoTIFF reader built on the
+[whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen) (`wbvector`, `wbprojection`,
+and the raster model adapted from `wbraster`) and adds format detection, remote and archived inputs, a GeoTIFF reader built on the
 [`tiff`](https://crates.io/crates/tiff) crate, fixes for what the format libraries miss, and
 GDAL-style operations. terrio runs without installing GDAL, but it is not independent of GDAL: its
 commands and options follow GDAL's, many of its algorithms and drivers are ports of GDAL, PROJ and

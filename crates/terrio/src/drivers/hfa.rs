@@ -18,6 +18,8 @@
 use super::common;
 use crate::dataset::fallible;
 use crate::formats::RasterDriver;
+use crate::raster::RasterData;
+use crate::raster::{CrsInfo, DataType};
 use crate::{
     BandMetadata, Error, LazyRaster, RasterAttributeTable, RasterDataset, RatColumn, RatFieldType, RatFieldUsage, RatLinearBinning,
     RatTableType, RatValue, Result, Window,
@@ -26,8 +28,6 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use wbraster::raster::RasterData;
-use wbraster::{CrsInfo, DataType};
 
 const MAGIC: &[u8; 15] = b"EHFA_HEADER_TAG";
 const NODE_HEADER_LEN: usize = 120;

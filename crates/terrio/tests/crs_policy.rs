@@ -60,15 +60,15 @@ fn missing_best_grid_can_be_refused_and_outside_area_is_reported() {
     // diagnostic must not turn that independently valid point into a failure.
     assert!(t.transform(0.0, 0.0).is_ok());
     assert!(t.check_policy().is_err());
-    let raster = wbraster::Raster::from_data(
-        wbraster::RasterConfig {
+    let raster = terrio::raster::Raster::from_data(
+        terrio::raster::RasterConfig {
             cols: 4,
             rows: 4,
             bands: 1,
             x_min: 600000.0,
             y_min: 200000.0,
             cell_size: 10.0,
-            crs: wbraster::CrsInfo::from_epsg(21781),
+            crs: terrio::raster::CrsInfo::from_epsg(21781),
             ..Default::default()
         },
         vec![1.0; 16],
@@ -106,15 +106,15 @@ fn missing_best_grid_can_be_refused_and_outside_area_is_reported() {
     assert!(boundary.transform(2600000.0, 1200000.0).is_err());
     drop(boundary);
     let wide = terrio::RasterDataset::new(
-        wbraster::Raster::from_data(
-            wbraster::RasterConfig {
+        terrio::raster::Raster::from_data(
+            terrio::raster::RasterConfig {
                 cols: 8,
                 rows: 8,
                 bands: 1,
                 x_min: -1e6,
                 y_min: -1e6,
                 cell_size: 375000.0,
-                crs: wbraster::CrsInfo::from_epsg(21781),
+                crs: terrio::raster::CrsInfo::from_epsg(21781),
                 ..Default::default()
             },
             vec![1.0; 64],
@@ -145,7 +145,7 @@ fn missing_best_grid_can_be_refused_and_outside_area_is_reported() {
     // The source and target share a CRS; only the extent/cutline need a datum shift.
     // Their transforms must still enforce ONLY_BEST.
     let mut target_source = source.clone();
-    target_source.raster.crs = wbraster::CrsInfo::from_epsg(2056);
+    target_source.raster.crs = terrio::raster::CrsInfo::from_epsg(2056);
     let extent_options = terrio::ops::warp::WarpOptions {
         dst_srs: Some(dst.clone()),
         transform_options: options.transform_options.clone(),

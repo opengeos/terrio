@@ -36,10 +36,11 @@ licenses.
 terrio began on the pure-Rust format libraries of
 [whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen) by John Lindsay:
 [`wbraster`](https://crates.io/crates/wbraster), [`wbvector`](https://crates.io/crates/wbvector) and
-[`wbprojection`](https://crates.io/crates/wbprojection). They still read and write many of the
-formats terrio supports, and they made a C-free geospatial library in Rust a realistic goal.
-The declaration preflight reader adapts their DTED, PCRaster, Esri binary grid and GRASS ASCII
-header layouts, under the MIT license; see `NOTICE`.
+[`wbprojection`](https://crates.io/crates/wbprojection). They made a C-free geospatial library in
+Rust a realistic goal. terrio's in-memory raster model (`crates/terrio/src/raster/`), legacy
+AIG/DTED/GRASS ASCII/PCRaster/Esri ASCII codecs and declaration preflight reader are adapted from
+`wbraster 0.2.1` under the MIT license (see `NOTICE`), while `wbvector` and `wbprojection` remain
+direct dependencies.
 
 ## GDAL
 

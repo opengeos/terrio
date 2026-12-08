@@ -8,10 +8,10 @@
 use super::common;
 use crate::dataset::fallible;
 use crate::formats::RasterDriver;
+use crate::raster::RasterData;
+use crate::raster::{DataType, Raster};
 use crate::{Error, RasterDataset, Result};
 use std::path::Path;
-use wbraster::raster::RasterData;
-use wbraster::{DataType, Raster};
 
 /// The most cells a grid may have for each of its points, and the most any grid may have
 /// whatever its points: terrio's bounds, not GDAL's. GDAL 3.13.3 has no cell bound: it reads

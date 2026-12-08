@@ -26,9 +26,9 @@
 
 use super::Grid;
 use super::window::avx2_rows;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, LazyRaster, RasterDataset, Result, Window, WindowOptions};
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// How the weighted neighbours of a pixel are combined (`--method`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

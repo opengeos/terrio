@@ -1,7 +1,7 @@
 //! The CF conventions' grid mappings, shared by the netCDF, HDF5 and Zarr drivers.
 
 use super::common;
-use wbraster::CrsInfo;
+use crate::raster::CrsInfo;
 
 /// The CRS of CF grid mapping attributes, given by their text (`text`) and numeric (`numbers`)
 /// values: the WKT of `crs_wkt` or `spatial_ref` (as GDAL writes them), or the CF parameters.

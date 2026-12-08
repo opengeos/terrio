@@ -24,12 +24,12 @@ use super::common::{self, Interleave, Layout};
 use super::hdfeos::{Eos, FieldKind};
 use crate::dataset::fallible;
 use crate::formats::RasterDriver;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, RasterDataset, Result};
 use hdf5_reader::messages::datatype::{Datatype, StringSize, VarLenKind};
 use hdf5_reader::{Attribute, ByteOrder, Hdf5File};
 use std::path::Path;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// GDAL truncates long numeric metadata values (`MAX_METADATA_LEN`).
 const MAX_METADATA_LEN: usize = 32768;
@@ -849,7 +849,7 @@ fn attr_f64s(attrs: &[Attribute], name: &str) -> Option<Vec<f64>> {
 /// (GEC, GTC) the geotransform from the image's `Top Left East-North`, `Line Spacing` and
 /// `Column Spacing`, and the UTM or UPS projection of the root's `Map Projection` attributes;
 /// WGS 84 for the others (whose corners GDAL gives as GCPs, which terrio does not model).
-fn csk_georeferencing(f: &Hdf5File, w: &Walk, attrs: &[Attribute], level: &str) -> (Option<[f64; 6]>, Option<wbraster::CrsInfo>) {
+fn csk_georeferencing(f: &Hdf5File, w: &Walk, attrs: &[Attribute], level: &str) -> (Option<[f64; 6]>, Option<crate::raster::CrsInfo>) {
     let wgs84 = crate::crs::epsg_crs_info(4326);
     if !(starts_with_ci(level, "GEC") || starts_with_ci(level, "GTC")) {
         return (None, Some(wgs84));
@@ -902,7 +902,7 @@ fn csk_georeferencing(f: &Hdf5File, w: &Walk, attrs: &[Attribute], level: &str) 
 /// The georeferencing of an ODIM HDF5 radar composite (`where` group): its PROJ definition, and
 /// the geotransform of its lower left and upper right corners (longitudes and latitudes),
 /// projected, as GDAL's `CreateODIMH5Projection()`.
-fn odim_georeferencing(w: &Walk, cols: usize, rows: usize) -> (Option<[f64; 6]>, Option<wbraster::CrsInfo>) {
+fn odim_georeferencing(w: &Walk, cols: usize, rows: usize) -> (Option<[f64; 6]>, Option<crate::raster::CrsInfo>) {
     let get = |k: &str| group_item(w, k);
     let num = |k: &str| get(k).and_then(|v| v.trim().parse::<f64>().ok());
     let (Some(projdef), Some(ll_lon), Some(ll_lat), Some(ur_lon), Some(ur_lat)) =
@@ -923,7 +923,7 @@ fn odim_georeferencing(w: &Walk, cols: usize, rows: usize) -> (Option<[f64; 6]>,
 /// GDAL's generic georeferencing of a two-dimensional dataset (`CreateProjections()`): the CRS of
 /// its CF grid mapping (NISAR's `epsg_code`), and for NISAR products the geotransform of the
 /// `xCoordinates` and `yCoordinates` next to it.
-fn georeferencing(f: &Hdf5File, w: &Walk, e: &Entry, attrs: &[Attribute], nd: usize) -> (Option<[f64; 6]>, Option<wbraster::CrsInfo>) {
+fn georeferencing(f: &Hdf5File, w: &Walk, e: &Entry, attrs: &[Attribute], nd: usize) -> (Option<[f64; 6]>, Option<crate::raster::CrsInfo>) {
     if nd != 2 {
         return (None, None);
     }

@@ -8,9 +8,9 @@
 
 use super::common::{self, Interleave, Layout, RawRaster};
 use crate::formats::RasterDriver;
+use crate::raster::{DataType, Raster};
 use crate::{Error, RasterDataset, Result};
 use std::path::Path;
-use wbraster::{DataType, Raster};
 
 /// Whether `path` is a data file with an EHdr header (a `.hdr` next to it that is not ENVI's).
 pub(crate) fn is_ehdr(path: &Path) -> bool {

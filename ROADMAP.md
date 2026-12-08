@@ -8,8 +8,9 @@ of GDAL: the long tail of formats stays reachable through an optional GDAL backe
 
 - Pure Rust by default. Every default feature builds for `wasm32-unknown-unknown`; anything that
   needs C sits behind an opt-in feature.
-- Reuse the ecosystem. Many format codecs come from whitebox_next_gen's pure-Rust
-  crates (`wbraster`, `wbvector`), with `wbprojection` as a projection fallback, plus `tiff` for GeoTIFF decoding. Where a
+- Reuse the ecosystem. Vector fallback codecs come from whitebox_next_gen's `wbvector`, with
+  `wbprojection` as a projection fallback (and the raster data model adapted from `wbraster`), plus
+  `tiff` for GeoTIFF decoding. Where a
   codec is wrong or missing, terrio supplies its own driver and reports the problem upstream.
 - One data model across formats, so a driver is a small amount of code and conversions are free.
 - Read cloud data in place: range requests, lazy tiles and chunks, no full download.

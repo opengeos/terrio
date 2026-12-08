@@ -1160,8 +1160,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn vrt_whitespace_references_keep_the_correct_pixels_through_copy() {
+        use crate::raster::RasterData;
         use crate::{DataType, Raster, RasterConfig, RasterDataset, Window};
-        use wbraster::raster::RasterData;
         for (text, source_name, destination, expected) in [
             ("source.tif ", "source.vrt", "copied.vrt", 9.),
             (" source.tif", "source.vrt", "copied.vrt", 1.),
@@ -1865,8 +1865,8 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn vrt_copy_rebases_sources_but_delete_preserves_referenced_assets() {
+        use crate::raster::RasterData;
         use crate::{DataType, Raster, RasterConfig, RasterDataset};
-        use wbraster::raster::RasterData;
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("same.tif");
         let raster = Raster::from_data_native(

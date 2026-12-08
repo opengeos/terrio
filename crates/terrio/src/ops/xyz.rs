@@ -25,10 +25,10 @@
 //! # Ok::<(), terrio::Error>(())
 //! ```
 
+use crate::raster::DataType;
 use crate::{Error, LazyRaster, Result, Window, WindowOptions};
 use std::fmt::Write as _;
 use std::io::Write;
-use wbraster::DataType;
 
 /// Options of [`write_xyz`], as `gdal2xyz.py`'s.
 #[derive(Debug, Clone, PartialEq)]
@@ -278,7 +278,7 @@ pub fn write_xyz_file(_raster: &mut LazyRaster, _path: &std::path::Path, _option
 mod tests {
     use super::*;
     use crate::RasterDataset;
-    use wbraster::{Raster, RasterConfig};
+    use crate::raster::{Raster, RasterConfig};
 
     #[test]
     #[cfg(unix)]

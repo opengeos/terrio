@@ -10,8 +10,8 @@
 use super::common;
 use crate::RasterDataset;
 use crate::formats::RasterDriver;
+use crate::raster::Raster;
 use std::path::{Path, PathBuf};
-use wbraster::Raster;
 
 /// Wraps a raster read by wbraster, with what the file really declares.
 pub(crate) fn finish(path: &str, driver: RasterDriver, mut raster: Raster) -> RasterDataset {
@@ -27,7 +27,7 @@ pub(crate) fn finish(path: &str, driver: RasterDriver, mut raster: Raster) -> Ra
         }
         // PCRaster marks missing REAL4 cells with NaN, which GDAL reports as the lowest float.
         RasterDriver::PCRaster => {
-            if let wbraster::raster::RasterData::F32(v) = &mut raster.data {
+            if let crate::raster::RasterData::F32(v) = &mut raster.data {
                 for x in v.iter_mut().filter(|x| x.is_nan()) {
                     *x = -f32::MAX;
                 }
@@ -157,7 +157,7 @@ fn rst_flag(path: &Path, raster: &mut Raster) -> bool {
 mod tests {
     use super::*;
     use crate::Gcp;
-    use wbraster::{CrsInfo, DataType};
+    use crate::raster::{CrsInfo, DataType};
 
     fn two_band_dataset(band_nodata: Vec<Option<f64>>) -> RasterDataset {
         let first = band_nodata.first().copied().flatten();

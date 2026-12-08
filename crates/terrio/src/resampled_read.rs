@@ -33,11 +33,11 @@ use crate::ops::Resampling;
 use crate::ops::overview::OverviewSelection;
 use crate::ops::translate::round_if_close;
 use crate::pixel::Pixel;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, LazyRaster, RasterDataset, Result, Window, WindowOptions};
 use std::ops::Range;
 use std::sync::Arc;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// GDAL 3.13.2 keeps physical kernel precision separate from the requested buffer type.
 pub(crate) fn kernel_working_type(source: DataType, buffer: DataType, resampling: Resampling) -> Option<DataType> {
@@ -1864,7 +1864,7 @@ mod tests {
 
     /// A raster in memory of `bands` bands of `cols` x `rows` pixels holding `data`.
     fn raster(data: RasterData, cols: usize, rows: usize, bands: usize, nodata: Option<f64>) -> LazyRaster {
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols,
             rows,
             bands,
@@ -2224,7 +2224,7 @@ mod tests {
         let path = dir.path().join("palette.tif");
         let mut ds = RasterDataset::new(
             crate::pixel::raster_from_data(
-                wbraster::RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::U8, ..Default::default() },
+                crate::raster::RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::U8, ..Default::default() },
                 RasterData::U8(vec![1; 16]),
             )
             .unwrap(),
@@ -2290,7 +2290,7 @@ mod tests {
     fn resampled_palette_colors_return_palette_indices() {
         let mut ds = RasterDataset::new(
             crate::pixel::raster_from_data(
-                wbraster::RasterConfig { cols: 12, rows: 1, bands: 2, data_type: DataType::U8, ..Default::default() },
+                crate::raster::RasterConfig { cols: 12, rows: 1, bands: 2, data_type: DataType::U8, ..Default::default() },
                 RasterData::U8([vec![1, 7, 4, 4, 0, 2, 0, 1, 2, 7, 9, 9], [10, 20].repeat(6)].concat()),
             )
             .unwrap(),

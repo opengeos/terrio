@@ -16,10 +16,10 @@ pub(crate) mod wyvern;
 
 use super::{OpenOptions, Sensor, SpectralCube, buffer_to_f64};
 use crate::multidim;
+use crate::raster::CrsInfo;
 use crate::{Error, Result};
 use serde_json::Value;
 use std::path::Path;
-use wbraster::CrsInfo;
 
 /// Checks whether a path or URL looks like a NetCDF or HDF5 file by extension.
 pub(crate) fn is_hdf_or_netcdf_name(path: &str) -> bool {
@@ -318,7 +318,7 @@ mod tests {
     use super::*;
     use crate::drivers::hdf5_write::{self, Attr, Dataset as H5Ds, File as H5File, H5Type};
     use crate::hyperspectral::{WavelengthMethod, open, open_bytes};
-    use wbraster::raster::RasterData;
+    use crate::raster::RasterData;
 
     fn f32_bytes(vals: &[f32]) -> Vec<u8> {
         vals.iter().flat_map(|v| v.to_le_bytes()).collect()

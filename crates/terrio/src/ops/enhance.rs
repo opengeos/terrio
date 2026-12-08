@@ -25,9 +25,9 @@
 //!   parses `-src_scale` but does not apply it; Terrio does).
 
 use crate::info::{InfoOptions, raster_info};
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, LazyRaster, RasterDataset, Result, Window, WindowOptions};
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// The enhancement of one band.
 #[derive(Debug, Clone, PartialEq)]

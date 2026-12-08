@@ -28,11 +28,11 @@
 //! ```
 
 use crate::crs::SpatialRef;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, LazyRaster, Result, Window, WindowOptions};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// Which optional comparisons [`compare`] skips, as GDAL's `--skip-*` options. Sizes, band counts,
 /// band descriptions, data types, color interpretations, nodata values and pixels are always
@@ -1103,7 +1103,7 @@ fn level_mask_flags(r: &mut LazyRaster, band: usize, level: Level) -> u32 {
 mod tests {
     use super::*;
     use crate::RasterDataset;
-    use wbraster::{Raster, RasterConfig};
+    use crate::raster::{Raster, RasterConfig};
 
     #[cfg(remote)]
     #[test]

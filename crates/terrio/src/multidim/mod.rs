@@ -3,11 +3,11 @@
 //! Opening reads metadata. Array views select dimensions and transpose lazily; `read` fetches
 //! only the selected source hyperslab and preserves packed values and native integer widths.
 //! The existing raster interfaces remain available for spatial two-dimensional views.
+use crate::raster::RasterData;
 use crate::{DataType, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
-use wbraster::raster::RasterData;
 
 mod mosaic;
 #[cfg(feature = "netcdf-hdf5")]

@@ -10,8 +10,8 @@ use crate::ops::{
     Resampling,
     warp::{Nodata, WarpOptions, WarpSource, WarpSourceInfo},
 };
+use crate::raster::RasterData;
 use crate::{DataType, RasterDataset, RasterWriteOptions, Window, WindowOptions};
-use wbraster::raster::RasterData;
 
 /// Where lower-zoom tiles take their pixels from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -1004,7 +1004,7 @@ mod tests {
         }
     }
     fn source() -> crate::LazyRaster {
-        let config = wbraster::RasterConfig {
+        let config = crate::raster::RasterConfig {
             cols: 3,
             rows: 3,
             bands: 1,
@@ -1016,7 +1016,7 @@ mod tests {
             ..Default::default()
         };
         crate::LazyRaster::from(RasterDataset::new(
-            wbraster::Raster::from_data(config, vec![0., 1., 2., 3., 4., 5., 6., 7., 8.]).unwrap(),
+            crate::raster::Raster::from_data(config, vec![0., 1., 2., 3., 4., 5., 6., 7., 8.]).unwrap(),
             true,
         ))
     }
@@ -1253,7 +1253,7 @@ mod tests {
             x_min: 0.2,
             y_min: 0.2,
             cell_size: 1.0,
-            crs: wbraster::CrsInfo::from_epsg(4326),
+            crs: crate::raster::CrsInfo::from_epsg(4326),
             ..Default::default()
         };
         let mut values = vec![0.0; 64];
@@ -1675,7 +1675,7 @@ mod tests {
             bands: 3,
             data_type: DataType::U8,
             cell_size: 100.0,
-            crs: wbraster::CrsInfo::from_epsg(3857),
+            crs: crate::raster::CrsInfo::from_epsg(3857),
             ..Default::default()
         };
         let values = (0..3 * 64).map(|i| f64::from((i * 7 % 251) as u32)).collect();

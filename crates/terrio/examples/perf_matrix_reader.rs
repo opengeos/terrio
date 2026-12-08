@@ -35,8 +35,8 @@ use serde_json::{Value, json};
 use terrio::arrow::GeoParquetReadOptions;
 use terrio::ops::Resampling;
 use terrio::ops::overview::OverviewSelection;
+use terrio::raster::RasterData;
 use terrio::{LazyRaster, ResampledReadOptions, Window, WindowOptions};
-use wbraster::raster::RasterData;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 

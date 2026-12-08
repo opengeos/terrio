@@ -4,8 +4,8 @@
 //! the same values, bit for bit, and WhiteIsZero samples as stored. terrio decodes every ZSTD
 //! chunk itself, the `tiff` crate being built without its Zstandard.
 use std::path::{Path, PathBuf};
+use terrio::raster::RasterData;
 use terrio::{DataType, RasterDataset, Window, WindowOptions};
-use wbraster::raster::RasterData;
 
 /// The fixtures' size.
 const W: usize = 18;

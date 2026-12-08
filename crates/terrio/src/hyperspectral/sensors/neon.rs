@@ -10,8 +10,8 @@ use super::{attr_f64, read_array_f64};
 use crate::hyperspectral::tables::round2;
 use crate::hyperspectral::{CubeSource, Georeferencing, OpenOptions, Sensor, SpectralCube};
 use crate::multidim;
+use crate::raster::CrsInfo;
 use crate::{Error, Result};
-use wbraster::CrsInfo;
 
 /// Opens a NEON AOP HDF5 reflectance file lazily.
 pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Result<SpectralCube> {

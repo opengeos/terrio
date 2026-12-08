@@ -35,9 +35,9 @@
 use crate::crs::SpatialRef;
 use crate::drivers::gtiff_update::{self, Appender, Entry};
 use crate::drivers::gtiff_write::{self as gw, Value};
+use crate::raster::DataType;
 use crate::{Error, Gcp, LazyRaster, Result, Window, WindowOptions};
 use std::io::{Read, Seek, Write};
-use wbraster::DataType;
 
 /// What [`edit_raster`] changes. Fields left at their default leave the raster as it is.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -228,7 +228,7 @@ fn georeferencing(
     }
     let north_up = crate::is_north_up(&gt) && gt[1] > 0.0 && gt[5] < 0.0;
     let (cx, cy) = if north_up { (gt[1], -gt[5]) } else { (1.0, 1.0) };
-    let raster = wbraster::Raster {
+    let raster = crate::raster::Raster {
         cols,
         rows,
         bands: src.band_count(),
@@ -240,7 +240,7 @@ fn georeferencing(
         data_type: src.data_type(),
         crs: crs.to_crs_info(),
         metadata,
-        data: wbraster::raster::RasterData::new_filled(src.data_type(), 0, 0.0),
+        data: crate::raster::RasterData::new_filled(src.data_type(), 0, 0.0),
     };
     let opts = gw::TiffOptions { geo_transform: Some(gt), gcps: gcps.to_vec(), georeferenced, ..Default::default() };
     gw::georeferencing_tags(&raster, &opts)
@@ -636,8 +636,8 @@ mod tests {
     use super::*;
 
     fn tiff(opts: &gw::TiffOptions) -> Vec<u8> {
-        let cfg = wbraster::RasterConfig { cols: 4, rows: 3, bands: 1, data_type: DataType::U8, ..Default::default() };
-        let r = wbraster::Raster::from_data(cfg, vec![1.0; 12]).unwrap();
+        let cfg = crate::raster::RasterConfig { cols: 4, rows: 3, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let r = crate::raster::Raster::from_data(cfg, vec![1.0; 12]).unwrap();
         gw::encode(&r, opts).unwrap()
     }
 
@@ -716,9 +716,9 @@ mod tests {
     fn statistics_are_stored_and_removed_as_band_items() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.tif").to_string_lossy().into_owned();
-        let cfg = wbraster::RasterConfig { cols: 40, rows: 30, data_type: DataType::U8, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 40, rows: 30, data_type: DataType::U8, ..Default::default() };
         let values: Vec<f64> = (0..1200).map(|i| (i % 200) as f64).collect();
-        let ds = crate::RasterDataset::new(wbraster::Raster::from_data(cfg, values.clone()).unwrap(), false);
+        let ds = crate::RasterDataset::new(crate::raster::Raster::from_data(cfg, values.clone()).unwrap(), false);
         crate::write_raster_dataset(&ds, &path, &Default::default()).unwrap();
         edit_raster(&path, &EditOptions { nodata: Some(0.0), stats: true, ..Default::default() }).unwrap();
         let items = crate::geotiff::read_geo_tags(std::path::Path::new(&path)).unwrap().band_metadata;
@@ -747,8 +747,8 @@ mod tests {
     fn invalid_utf8_histogram_sidecar_is_preserved() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("raster.tif").to_string_lossy().into_owned();
-        let cfg = wbraster::RasterConfig { cols: 2, rows: 2, data_type: DataType::U8, ..Default::default() };
-        let ds = crate::RasterDataset::new(wbraster::Raster::from_data(cfg, vec![1., 2., 3., 4.]).unwrap(), false);
+        let cfg = crate::raster::RasterConfig { cols: 2, rows: 2, data_type: DataType::U8, ..Default::default() };
+        let ds = crate::RasterDataset::new(crate::raster::Raster::from_data(cfg, vec![1., 2., 3., 4.]).unwrap(), false);
         crate::write_raster_dataset(&ds, &path, &Default::default()).unwrap();
         let aux = format!("{path}.aux.xml");
         std::fs::write(&aux, [0xff]).unwrap();

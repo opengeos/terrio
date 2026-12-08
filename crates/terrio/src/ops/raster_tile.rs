@@ -542,7 +542,7 @@ mod tests {
     }
 
     fn pixels(width: usize, height: usize, gt: [f64; 6], values: Vec<f64>) -> crate::RasterDataset {
-        let config = wbraster::RasterConfig {
+        let config = crate::raster::RasterConfig {
             cols: width,
             rows: height,
             bands: 1,
@@ -552,10 +552,10 @@ mod tests {
             cell_size_y: Some(-gt[5]),
             nodata: 65535.0,
             data_type: crate::DataType::U16,
-            crs: wbraster::CrsInfo::from_epsg(3857),
+            crs: crate::raster::CrsInfo::from_epsg(3857),
             metadata: vec![],
         };
-        crate::RasterDataset::new(wbraster::Raster::from_data(config, values).unwrap(), true)
+        crate::RasterDataset::new(crate::raster::Raster::from_data(config, values).unwrap(), true)
     }
 
     struct Procedural {
@@ -567,7 +567,7 @@ mod tests {
             let mut header = pixels(1, 1, [0.0, 1.0, 0.0, 1.0, 0.0, -1.0], vec![0.0]);
             header.raster.cols = 100_000;
             header.raster.rows = 100_000;
-            header.raster.data = wbraster::raster::RasterData::new_filled(crate::DataType::U16, 0, 0.0);
+            header.raster.data = crate::raster::RasterData::new_filled(crate::DataType::U16, 0, 0.0);
             header.set_geo_transform([0.0, 1.0, 0.0, 100_000.0, 0.0, -1.0]);
             Self { header, windows: Vec::new() }
         }

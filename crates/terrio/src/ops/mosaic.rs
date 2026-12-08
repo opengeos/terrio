@@ -14,9 +14,9 @@ use super::vrt::{VrtBand, VrtDataset, VrtSource};
 use super::warp::{Nodata, WarpOptions, warp};
 use super::{Grid, Resampling};
 use crate::crs::SpatialRef;
+use crate::raster::RasterData;
 use crate::{Error, RasterDataset, Result};
 use std::path::Path;
-use wbraster::raster::RasterData;
 
 /// How the mosaic's resolution is chosen from the sources' (`gdalbuildvrt -resolution`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -522,7 +522,7 @@ fn vrt_from_memory(vrt: &VrtDataset, sources: &[MosaicSource]) -> Result<RasterD
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbraster::{DataType, Raster, RasterConfig};
+    use crate::raster::{DataType, Raster, RasterConfig};
 
     fn tile(x0: f64, y1: f64, value: f64) -> RasterDataset {
         let cfg = RasterConfig {
@@ -535,7 +535,7 @@ mod tests {
             cell_size_y: Some(1.0),
             nodata: -1.0,
             data_type: DataType::I16,
-            crs: wbraster::CrsInfo::from_epsg(32610),
+            crs: crate::raster::CrsInfo::from_epsg(32610),
             metadata: vec![],
         };
         let mut data = vec![value; 16];

@@ -106,9 +106,9 @@ pub mod zonal;
 pub mod zonal_cube;
 
 use crate::crs::SpatialRef;
+use crate::raster::RasterData;
+use crate::raster::{CrsInfo, DataType, Raster, RasterConfig};
 use crate::{Error, RasterDataset, Result};
-use wbraster::raster::RasterData;
-use wbraster::{CrsInfo, DataType, Raster, RasterConfig};
 
 /// A resampling method, named as GDAL names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -519,16 +519,16 @@ impl<'a> BandView<'a> {
 
     pub(crate) fn of_samples(data: &'a RasterData, s: std::ops::Range<usize>) -> Self {
         match data {
-            wbraster::raster::RasterData::U8(v) => Self::U8(&v[s]),
-            wbraster::raster::RasterData::I8(v) => Self::I8(&v[s]),
-            wbraster::raster::RasterData::U16(v) => Self::U16(&v[s]),
-            wbraster::raster::RasterData::I16(v) => Self::I16(&v[s]),
-            wbraster::raster::RasterData::U32(v) => Self::U32(&v[s]),
-            wbraster::raster::RasterData::I32(v) => Self::I32(&v[s]),
-            wbraster::raster::RasterData::U64(v) => Self::U64(&v[s]),
-            wbraster::raster::RasterData::I64(v) => Self::I64(&v[s]),
-            wbraster::raster::RasterData::F32(v) => Self::F32(&v[s]),
-            wbraster::raster::RasterData::F64(v) => Self::F64(&v[s]),
+            crate::raster::RasterData::U8(v) => Self::U8(&v[s]),
+            crate::raster::RasterData::I8(v) => Self::I8(&v[s]),
+            crate::raster::RasterData::U16(v) => Self::U16(&v[s]),
+            crate::raster::RasterData::I16(v) => Self::I16(&v[s]),
+            crate::raster::RasterData::U32(v) => Self::U32(&v[s]),
+            crate::raster::RasterData::I32(v) => Self::I32(&v[s]),
+            crate::raster::RasterData::U64(v) => Self::U64(&v[s]),
+            crate::raster::RasterData::I64(v) => Self::I64(&v[s]),
+            crate::raster::RasterData::F32(v) => Self::F32(&v[s]),
+            crate::raster::RasterData::F64(v) => Self::F64(&v[s]),
         }
     }
 

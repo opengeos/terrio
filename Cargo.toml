@@ -20,7 +20,6 @@ terrio-crs = { path = "crates/terrio-crs", version = "0.3.2", default-features =
 terrio-cli = { path = "crates/terrio-cli" }
 
 # Format drivers, coordinate reference systems
-wbraster = "0.2.1"
 # Without its optional readers (KMZ, with its zip 0.6; GeoParquet; OSM PBF): terrio's own drivers
 # read those formats.
 wbvector = "0.1.6"
@@ -83,11 +82,11 @@ rust-hdf5 = { version = "=0.7.16", default-features = false, features = ["deflat
 ras-commander-fast-hdf = { version = "0.5.0", default-features = false, features = ["hdf", "mesh", "results"] }
 # The portable decoder: the same pixels on every platform, closer to libjpeg's than its SIMD paths.
 jpeg-decoder = { version = "0.3", default-features = false, features = ["platform_independent"] }
-# GeoPackage JPEG tiles; the version wbraster already uses.
+# GeoPackage JPEG tiles.
 jpeg-encoder = "0.7"
 # WebP tiles of PMTiles and MBTiles archives; the version tiff already uses.
 image-webp = "0.2"
-# Pure-Rust WebP encoder for GeoTIFF/COG (wbgeotiff still uses 0.2).
+# Pure-Rust WebP encoder for GeoTIFF/COG.
 webp-rust = "0.5.0"
 openjp2 = { version = "0.6", default-features = false, features = ["std"] }
 # GeoTIFF compressions GDAL writes and the tiff crate does not read: LERC, JPEG XL and LZMA (XZ).
@@ -188,7 +187,6 @@ simd-adler32 = { opt-level = 3 }
 crc32fast = { opt-level = 3 }
 jpeg-decoder = { opt-level = 3 }
 zune-jpeg = { opt-level = 3 }
-zune-jpegxl = { opt-level = 3 }
 jxl-vardct = { opt-level = 3 }
 jxl-modular = { opt-level = 3 }
 jxl-render = { opt-level = 3 }

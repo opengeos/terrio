@@ -24,7 +24,7 @@ println!("{}", terrio::info::info(&ds, &Default::default()).to_text());
 ```
 
 - `terrio::open(path)` detects the format and returns a raster or a vector dataset.
-- `terrio::open_raster(path)` returns a `RasterDataset`: a `wbraster::Raster` (band-major typed
+- `terrio::open_raster(path)` returns a `RasterDataset`: a `terrio::Raster` (band-major typed
   pixels, georeferencing, CRS) with its driver and whether nodata is declared.
 - `terrio::open_vector(path, &VectorOpenOptions)` returns a `VectorDataset` of `wbvector::Layer`s.
 - `terrio::list_layers(path)` lists layers without reading features where the format allows.
@@ -824,21 +824,17 @@ that belong to one feature (`terrio::arrow`, `terrio::pointcloud`, `terrio::http
 `terrio::s3`, `tiles::TileArchive`, `terrio::ndarray`, `RasterArrayExt`, `BandLayout`) exist
 only with it.
 
-The `geotiff` build, even without `jxl`, still pulls the JPEG XL decoder and encoder
-(`jxl-oxide`, `zune-jpegxl`): `wbraster`, terrio's raster data model, depends on them through its
-GeoTIFF reader.
-
 ## API stability
 
 terrio is heading for a stable 1.0 API. What to rely on, and the decisions behind it:
 
-- **The data model is `wbraster`'s and `wbvector`'s.** Rasters are `wbraster::Raster`s and vector
-  layers `wbvector::Layer`s, re-exported by terrio (`terrio::Raster`, `terrio::Layer`,
-  `terrio::raster::RasterData`, `terrio::vector::Coord`...). Wrapping them in terrio types would
-  copy every pixel and coordinate through the bindings and the operations for no gain, so terrio
-  exposes them as they are: they are part of terrio's API, and a breaking release of either crate
-  that terrio adopts is a breaking release of terrio. Use them through terrio's re-exports rather
-  than depending on those crates yourself, so that the versions always match.
+- **The data model is `terrio::Raster` and `wbvector::Layer`.** Rasters are `terrio::Raster`s
+  (adapted from `wbraster`, owned in `terrio`) and vector layers are `wbvector::Layer`s,
+  re-exported by terrio (`terrio::Raster`, `terrio::Layer`, `terrio::raster::RasterData`,
+  `terrio::vector::Coord`...). Wrapping vector layers in terrio types would copy every coordinate
+  through the bindings and operations for no gain, so terrio exposes `wbvector` types as they are:
+  use them through terrio's re-exports rather than depending on `wbvector` yourself, so that the
+  versions always match.
 - **Options structs** (`RasterWriteOptions`, `WarpOptions`, `PointReadOptions`...) all implement
   `Default`: build them with `..Default::default()`. New options are added as new fields with a
   default that keeps the old behaviour, which is not considered a breaking change.

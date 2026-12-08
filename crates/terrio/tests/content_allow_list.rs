@@ -43,17 +43,17 @@ fn formats_found_by_content_or_a_header_are_refused_without_their_driver() {
     let ehdr = at("h.img", &(0..100u8).collect::<Vec<u8>>());
     at("h.hdr", b"ncols 10\nnrows 10\nnbands 1\nnbits 8\nbyteorder I\nlayout bil\n");
     let geotiff = dir.path().join("g.tif");
-    let cfg = wbraster::RasterConfig {
+    let cfg = terrio::raster::RasterConfig {
         cols: 4,
         rows: 3,
         bands: 1,
         x_min: 10.0,
         y_min: 47.0,
         cell_size: 0.5,
-        data_type: wbraster::DataType::F64,
+        data_type: terrio::raster::DataType::F64,
         ..Default::default()
     };
-    let raster = wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::F64(vec![1.0; 12])).unwrap();
+    let raster = terrio::raster::Raster::from_data_native(cfg, terrio::raster::RasterData::F64(vec![1.0; 12])).unwrap();
     terrio::write_raster(&raster, geotiff.to_str().unwrap(), &Default::default()).unwrap();
     // Without a list, each opens with the driver its content or its header shows.
     for (path, driver) in [(&tif, "GSBG"), (&png, "GSBG"), (&envi, "ENVI"), (&ehdr, "EHdr")] {

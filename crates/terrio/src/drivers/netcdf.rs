@@ -20,13 +20,13 @@
 
 use super::common;
 use crate::formats::RasterDriver;
+use crate::raster::CrsInfo;
+use crate::raster::RasterData;
 use crate::{Error, RasterDataset, Result};
 use hdf5_reader::messages::HdfMessage;
 use hdf5_reader::object_header::ObjectHeader;
 use netcdf_reader::{NcAttrValue, NcAttribute, NcFile, NcFormat, NcGroup, NcType, NcVariable};
 use std::path::Path;
-use wbraster::CrsInfo;
-use wbraster::raster::RasterData;
 
 fn err(path: &Path, e: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("{}: {e}", path.display()))
@@ -579,7 +579,7 @@ fn read_file(f: &NcFile, path: &Path, hdf5: &dyn Fn() -> Option<hdf5_reader::Hdf
     drop(h5);
     let data = match (var.dtype(), unsigned) {
         _ if complex.is_some() => {
-            let part = complex.unwrap_or(wbraster::DataType::F32);
+            let part = complex.unwrap_or(crate::raster::DataType::F32);
             let raw = f.read_variable_native_bytes(&name).map_err(|e| err(path, e))?;
             complex_bands(&raw, part, cols * rows, bands, interleaved)?
         }
@@ -899,17 +899,17 @@ fn cf_geolocation(f: &NcFile, var_ref: &VarRef, var: &NcVariable) -> Option<(Str
 
 /// The type of the parts of a complex variable, as GDAL's netCDF driver reads compounds: two
 /// members of the same type, `short`, `int`, `float` or `double`, one after the other.
-fn complex_part(t: &NcType) -> Option<wbraster::DataType> {
+fn complex_part(t: &NcType) -> Option<crate::raster::DataType> {
     let NcType::Compound { size, fields } = t else { return None };
     let [first, second] = fields.as_slice() else { return None };
     if second.dtype != first.dtype {
         return None;
     }
     let part = match first.dtype {
-        NcType::Short => wbraster::DataType::I16,
-        NcType::Int => wbraster::DataType::I32,
-        NcType::Float => wbraster::DataType::F32,
-        NcType::Double => wbraster::DataType::F64,
+        NcType::Short => crate::raster::DataType::I16,
+        NcType::Int => crate::raster::DataType::I32,
+        NcType::Float => crate::raster::DataType::F32,
+        NcType::Double => crate::raster::DataType::F64,
         _ => return None,
     };
     (first.offset == 0 && second.offset as usize == part.size_bytes() && *size as usize == 2 * part.size_bytes()).then_some(part)
@@ -917,7 +917,7 @@ fn complex_part(t: &NcType) -> Option<wbraster::DataType> {
 
 /// Splits complex elements (real then imaginary part, native byte order), band by band or
 /// pixel-interleaved (`interleaved`), into a real and an imaginary band per band.
-fn complex_bands(raw: &[u8], part: wbraster::DataType, plane: usize, bands: usize, interleaved: bool) -> Result<RasterData> {
+fn complex_bands(raw: &[u8], part: crate::raster::DataType, plane: usize, bands: usize, interleaved: bool) -> Result<RasterData> {
     let size = part.size_bytes();
     if raw.len() < plane * bands * 2 * size {
         return Err(Error::InvalidData("complex variable shorter than its dimensions".into()));
@@ -1001,7 +1001,7 @@ fn unwrap_longitudes(x: &mut [f64]) {
 }
 
 /// Reverses the row order of every band.
-fn flip(r: &mut wbraster::Raster) {
+fn flip(r: &mut crate::raster::Raster) {
     let (cols, rows) = (r.cols, r.rows);
     macro_rules! go {
         ($v:expr) => {
@@ -1110,7 +1110,7 @@ mod tests {
         let field = |name: &str, offset: u64, dtype: NcType| netcdf_reader::NcCompoundField { name: name.into(), offset, dtype };
         let compound = |size: u32, fields| NcType::Compound { size, fields };
         let ok = compound(8, vec![field("r", 0, NcType::Float), field("i", 4, NcType::Float)]);
-        assert_eq!(complex_part(&ok), Some(wbraster::DataType::F32));
+        assert_eq!(complex_part(&ok), Some(crate::raster::DataType::F32));
         // The second part of another type, or not right after the first.
         assert_eq!(complex_part(&compound(8, vec![field("r", 0, NcType::Float), field("i", 4, NcType::Int)])), None);
         assert_eq!(complex_part(&compound(16, vec![field("r", 0, NcType::Float), field("i", 8, NcType::Float)])), None);

@@ -1577,14 +1577,10 @@ Actions. Add
 The RustSec advisories job (`audit` in `ci.yml`) runs on every pull request and
 on pushes to `main`: advisories are published without the code changing. It runs
 `cargo audit` on `Cargo.lock` and on `fuzz/Cargo.lock`, the fuzz targets'
-lockfile, with `.cargo/audit.toml`, which ignores the five
-advisories of wbraster's zip 8.6.0 and ruzstd 0.8.3 and says why, then again
-without that file: since an ignore covers its advisory in every version of a
-crate, any vulnerability other than those five, in those two versions, fails the
-job. Unmaintained and unsound crates are listed without failing it. Run
-`cargo audit` locally from the repository root: it reads the same file, so it
-ignores those advisories in every version, and only the job checks the versions.
-`cargo audit --file fuzz/Cargo.lock` audits the fuzz targets' lockfile.
+lockfile, with `.cargo/audit.toml` (no ignored advisories). Any vulnerability
+fails the job; unmaintained and unsound crates are listed without failing it.
+Run `cargo audit` locally from the repository root, and
+`cargo audit --file fuzz/Cargo.lock` to audit the fuzz targets' lockfile.
 
 The fuzz targets job (`fuzz` in `ci.yml`) checks the targets in `fuzz/`, a
 workspace of their own that `cargo fuzz` builds with a nightly toolchain, against

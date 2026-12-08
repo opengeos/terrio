@@ -93,7 +93,7 @@ fn compressed_windows_are_order_independent_with_typed_fill_and_scalar() {
     );
     assert_eq!(ds.array("crs").unwrap().read().unwrap().values().unwrap(), json!([4326]));
     assert!(
-        matches!(ds.array("value").unwrap().read().unwrap().data().unwrap(), wbraster::raster::RasterData::F32(v) if v.iter().all(|v| v.is_nan()))
+        matches!(ds.array("value").unwrap().read().unwrap().data().unwrap(), terrio::raster::RasterData::F32(v) if v.iter().all(|v| v.is_nan()))
     );
     assert_eq!(ds.root.attribute_type("zero"), Some(DataType::I32));
     assert_eq!(ds.root.attributes["exact"], json!(9007199254741001i64));

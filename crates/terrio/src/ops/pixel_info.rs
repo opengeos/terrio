@@ -39,12 +39,12 @@
 
 use super::Resampling;
 use crate::crs::{SpatialRef, Transformer};
+use crate::raster::DataType;
 use crate::{Error, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, LazyRaster, Result, Window, WindowOptions};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use wbraster::DataType;
 
 /// What positions are expressed in.
 #[derive(Debug, Clone, PartialEq)]
@@ -1069,7 +1069,7 @@ impl PixelInfo {
 mod tests {
     use super::*;
     use crate::RasterDataset;
-    use wbraster::{Raster, RasterConfig};
+    use crate::raster::{Raster, RasterConfig};
 
     fn raster(cols: usize, rows: usize, nodata: Option<f64>) -> LazyRaster {
         let cfg = RasterConfig {

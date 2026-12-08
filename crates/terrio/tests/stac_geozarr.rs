@@ -25,11 +25,11 @@ fn tile(x0: f64, y1: f64, w: usize, h: usize, base: u16, zero_col: Option<usize>
         cell_size: 10.0,
         nodata: 0.0,
         data_type: DataType::U16,
-        crs: wbraster::CrsInfo::from_epsg(32613),
+        crs: terrio::raster::CrsInfo::from_epsg(32613),
         ..Default::default()
     };
     let values: Vec<f64> = (0..w * h).map(|i| if Some(i % w) == zero_col { 0.0 } else { (base as usize + i % w) as f64 }).collect();
-    let data = wbraster::raster::RasterData::from_f64_vec(DataType::U16, values);
+    let data = terrio::raster::RasterData::from_f64_vec(DataType::U16, values);
     RasterDataset::new(Raster::from_data_native(cfg, data).unwrap(), true)
 }
 
@@ -146,12 +146,12 @@ fn stacit_reduced_reads_take_the_items_overviews() {
             cell_size: 10.0,
             nodata: 0.0,
             data_type: DataType::U16,
-            crs: wbraster::CrsInfo::from_epsg(32613),
+            crs: terrio::raster::CrsInfo::from_epsg(32613),
             ..Default::default()
         };
         let values =
             (0..128).map(|i| if i % 16 < holes { 0.0 } else { (base as usize + 10 * (i % 2) + 20 * (i / 16 % 2)) as f64 }).collect();
-        let raster = Raster::from_data_native(cfg, wbraster::raster::RasterData::from_f64_vec(DataType::U16, values)).unwrap();
+        let raster = Raster::from_data_native(cfg, terrio::raster::RasterData::from_f64_vec(DataType::U16, values)).unwrap();
         let options = RasterWriteOptions { overviews: vec![2], overview_resampling: Some("average".into()), ..Default::default() };
         terrio::write_raster_dataset(&RasterDataset::new(raster, true), dir.path().join(name).to_str().unwrap(), &options).unwrap();
     };
@@ -282,10 +282,10 @@ fn sample_raster() -> RasterDataset {
         cell_size: 0.01,
         nodata: -1.0,
         data_type: DataType::F32,
-        crs: wbraster::CrsInfo::from_epsg(4326),
+        crs: terrio::raster::CrsInfo::from_epsg(4326),
         ..Default::default()
     };
-    let data = wbraster::raster::RasterData::from_f64_vec(DataType::F32, (0..600 * 300).map(|i| (i % 977) as f64).collect());
+    let data = terrio::raster::RasterData::from_f64_vec(DataType::F32, (0..600 * 300).map(|i| (i % 977) as f64).collect());
     RasterDataset::new(Raster::from_data_native(cfg, data).unwrap(), true)
 }
 

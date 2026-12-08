@@ -17,11 +17,11 @@
 use crate::crs::SpatialRef;
 use crate::formats::{RasterDriver, VectorDriver, extension};
 use crate::ops::vector_schema::OgrType;
+use crate::raster::Raster;
 use crate::vfs;
 use crate::{Error, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
-use wbraster::Raster;
 use wbvector::Layer;
 
 /// A raster dataset read into memory.
@@ -77,8 +77,8 @@ pub type MetadataDomain = (Option<usize>, String, Vec<(String, String)>);
 /// Whether samples of `data_type` can be stored packed narrower than the type and report `NBITS`
 /// (GDAL 3.13.3): the unsigned Byte, UInt16 and UInt32 containers, the ones the GeoTIFF writer's
 /// `NBITS` supports too, so reading and writing agree (a UInt64 container never reports NBITS).
-pub(crate) fn nbits_capable(data_type: wbraster::DataType) -> bool {
-    matches!(data_type, wbraster::DataType::U8 | wbraster::DataType::U16 | wbraster::DataType::U32)
+pub(crate) fn nbits_capable(data_type: crate::raster::DataType) -> bool {
+    matches!(data_type, crate::raster::DataType::U8 | crate::raster::DataType::U16 | crate::raster::DataType::U32)
 }
 
 /// Select and renumber per-band packing metadata without retaining unrelated source domains.
@@ -1696,6 +1696,18 @@ fn option_enabled(key: &str) -> bool {
     crate::config::get(key).is_some_and(|v| matches!(v.trim().to_ascii_uppercase().as_str(), "YES" | "TRUE" | "ON" | "1"))
 }
 
+fn read_legacy_raster(path: &str, driver: RasterDriver, fallback_ascii: bool) -> Result<Raster> {
+    match driver {
+        RasterDriver::AIG => crate::drivers::aig::read(path).map_err(Into::into),
+        RasterDriver::GRASSASCIIGrid => crate::drivers::grass_ascii::read(path).map_err(Into::into),
+        RasterDriver::PCRaster => crate::drivers::pcraster::read(path).map_err(Into::into),
+        RasterDriver::DTED => crate::drivers::dted::read(path).map_err(Into::into),
+        RasterDriver::GSBG => crate::drivers::surfer_legacy::read(path),
+        RasterDriver::AAIGrid if fallback_ascii => crate::drivers::esri_ascii_legacy::read(path).map_err(Into::into),
+        _ => Err(Error::Unsupported(format!("'{path}': no {} reader in this build", driver.name()))),
+    }
+}
+
 fn read_raster_local(path: &str) -> Result<RasterDataset> {
     if is_vrt_location(path) {
         return crate::ops::vrt::read_vrt(path);
@@ -1707,23 +1719,24 @@ fn read_raster_local(path: &str) -> Result<RasterDataset> {
         return crate::geotiff::read_geotiff(Path::new(path));
     }
     let (raster, driver) = match RasterDriver::for_extension(path) {
-        // No `wbraster` format: GRIB in a build with `gdal` and without `grib`, read by the GDAL backend.
-        Some(driver) => match driver.to_wb() {
-            Some(format) => {
-                crate::drivers::declared_header::check_fallback(Path::new(path), driver)?;
-                (Raster::read_with_format(path, format)?, driver)
-            }
-            None => return Err(Error::Unsupported(format!("'{path}': no {} reader in this build", driver.name()))),
-        },
+        Some(driver)
+            if matches!(
+                driver,
+                RasterDriver::AIG | RasterDriver::GRASSASCIIGrid | RasterDriver::PCRaster | RasterDriver::DTED | RasterDriver::GSBG
+            ) =>
+        {
+            crate::drivers::declared_header::check_fallback(Path::new(path), driver)?;
+            (read_legacy_raster(path, driver, false)?, driver)
+        }
+        Some(driver) => return Err(Error::Unsupported(format!("'{path}': no {} reader in this build", driver.name()))),
         None if wbraster_fallback_allowed() => {
-            let fmt = match crate::drivers::declared_header::detect_ascii(path)? {
-                Some(format) => format,
-                None => wbraster::RasterFormat::detect(path)?,
-            };
+            let driver = crate::drivers::declared_header::detect_legacy(path)?.ok_or_else(|| {
+                crate::raster::RasterError::UnknownFormat(format!(".{}", crate::formats::extension(path).unwrap_or_default()))
+            })?;
             // Found by its content or the files beside it: read only if its driver is allowed.
-            crate::drivers::check_recognised(RasterDriver::from_wb(fmt), path)?;
-            crate::drivers::declared_header::check_fallback(Path::new(path), RasterDriver::from_wb(fmt))?;
-            (fmt.read(path)?, RasterDriver::from_wb(fmt))
+            crate::drivers::check_recognised(driver, path)?;
+            crate::drivers::declared_header::check_fallback(Path::new(path), driver)?;
+            (read_legacy_raster(path, driver, true)?, driver)
         }
         None => {
             return Err(Error::Unsupported(format!("'{path}': format not recognized by terrio's drivers")));
@@ -2130,7 +2143,7 @@ pub(crate) fn needs_nodata_pam(ds: &RasterDataset) -> bool {
         });
     // GDAL's TIFF reader rounds its Float32 nodata tag to that type. As GDAL
     // Translate does, keep a raw double that cannot be represented there in PAM.
-    let raw_float32_nodata = ds.raster.data_type == wbraster::DataType::F32
+    let raw_float32_nodata = ds.raster.data_type == crate::raster::DataType::F32
         && (1..=ds.raster.bands).any(|band| ds.band_nodata(band).is_some_and(|value| value.is_finite() && value as f32 as f64 != value));
     distinct || raw_float32_nodata
 }
@@ -2163,7 +2176,7 @@ pub(crate) fn color_options(ds: &RasterDataset, path: &str, options: &RasterWrit
     let color_samples = match photometric.as_deref() {
         Some("RGB" | "YCBCR") => 3,
         Some(_) => 1,
-        None if rgb || (bands == 3 && ds.raster.data_type == wbraster::DataType::U8) => 3,
+        None if rgb || (bands == 3 && ds.raster.data_type == crate::raster::DataType::U8) => 3,
         None => 1,
     };
     let mut extra = Vec::new();
@@ -2224,43 +2237,39 @@ fn write_raster_with_nodata(
     }
     let tiff = matches!(driver, RasterDriver::GTiff | RasterDriver::Cog);
     if tiff {
-        // terrio's writer handles the compressions it encodes; wbraster the others.
-        if let Some(mut opts) = crate::drivers::gtiff_write::TiffOptions::from_write_options(options, driver == RasterDriver::Cog, nodata)?
-        {
-            let area_matched = if opts.cog {
-                opts.cog_area_matched.is_some()
-            } else {
-                matches!(opts.overview_resampling, crate::drivers::gtiff_write::OverviewResampling::AreaMatched(_))
-            };
-            // These overview images declare TIFF's one shared sentinel. Per-band PAM describes
-            // the base image only, so accepting distinct sentinels would misclassify their cells.
-            if area_matched
-                && band_nodata.iter().take(raster.bands).any(|value| match (*value, nodata) {
-                    (Some(a), Some(b)) => a != b && !(a.is_nan() && b.is_nan()),
-                    (None, None) => false,
-                    _ => true,
+        let Some(mut opts) = crate::drivers::gtiff_write::TiffOptions::from_write_options(options, driver == RasterDriver::Cog, nodata)?
+        else {
+            let other = options
+                .compression
+                .as_deref()
+                .or_else(|| {
+                    options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("COMPRESS")).map(|(_, v)| v.as_str())
                 })
-            {
-                return Err(Error::Unsupported("area-matched overviews require one shared nodata value across all bands".into()));
-            }
-            // Complex bands as complex samples, as GDAL writes CInt16... CFloat64 GeoTIFFs.
-            opts.complex = complex;
-            opts.sparse_unless_sidecar_differs(path, sidecar, raster.bands / if complex { 2 } else { 1 }, raster.data_type);
-            return crate::drivers::gtiff_write::write(raster, path, &opts);
-        }
-        if options
-            .creation_options
-            .iter()
-            .rev()
-            .find(|(key, _)| key.eq_ignore_ascii_case("SPARSE_OK"))
-            .is_some_and(|(_, value)| crate::drivers::gtiff_write::yes(value))
+                .unwrap_or("");
+            return Err(Error::InvalidArgument(format!(
+                "unknown compression '{other}' (NONE, LZW, DEFLATE, ZSTD, PACKBITS, LERC, LERC_DEFLATE, LERC_ZSTD, JXL, JPEG, WEBP)"
+            )));
+        };
+        let area_matched = if opts.cog {
+            opts.cog_area_matched.is_some()
+        } else {
+            matches!(opts.overview_resampling, crate::drivers::gtiff_write::OverviewResampling::AreaMatched(_))
+        };
+        // These overview images declare TIFF's one shared sentinel. Per-band PAM describes
+        // the base image only, so accepting distinct sentinels would misclassify their cells.
+        if area_matched
+            && band_nodata.iter().take(raster.bands).any(|value| match (*value, nodata) {
+                (Some(a), Some(b)) => a != b && !(a.is_nan() && b.is_nan()),
+                (None, None) => false,
+                _ => true,
+            })
         {
-            if driver == RasterDriver::Cog {
-                crate::warnings::warn(crate::drivers::gtiff_write::SPARSE_COG_WARNING.into());
-            } else {
-                return Err(Error::Unsupported("SPARSE_OK needs a compression handled by the native GeoTIFF writer".into()));
-            }
+            return Err(Error::Unsupported("area-matched overviews require one shared nodata value across all bands".into()));
         }
+        // Complex bands as complex samples, as GDAL writes CInt16... CFloat64 GeoTIFFs.
+        opts.complex = complex;
+        opts.sparse_unless_sidecar_differs(path, sidecar, raster.bands / if complex { 2 } else { 1 }, raster.data_type);
+        return crate::drivers::gtiff_write::write(raster, path, &opts);
     }
     options.check_written_by_tiff_writer(driver)?;
     // Complex samples: GeoTIFFs written above, and GDAL's HFA driver below.
@@ -2306,23 +2315,12 @@ fn write_raster_with_nodata(
     if driver == RasterDriver::GRIB {
         return crate::gdal_backend::write_raster_with(raster, nodata, complex, path, "GRIB", &options.creation_options);
     }
-    let compression = options.compression.as_deref().map(parse_compression).transpose()?;
     match driver {
-        RasterDriver::Cog => {
-            let opts = wbraster::CogWriteOptions { compression, bigtiff: Some(options.bigtiff), tile_size: options.tile_size };
-            raster.write_cog_with_options(path, &opts)?;
-        }
-        RasterDriver::GTiff => {
-            let layout = options.tile_size.map(|t| wbraster::GeoTiffLayout::Tiled { tile_width: t, tile_height: t });
-            let opts = wbraster::GeoTiffWriteOptions { compression, bigtiff: Some(options.bigtiff), layout };
-            raster.write_geotiff_with_options(path, &opts)?;
-        }
         RasterDriver::VRT => {
-            return Err(Error::Unsupported("a VRT references other files: build one with `terrio mosaic` (ops::mosaic::build_vrt)".into()));
+            Err(Error::Unsupported("a VRT references other files: build one with `terrio mosaic` (ops::mosaic::build_vrt)".into()))
         }
-        d => raster.write(path, d.to_wb().ok_or_else(|| Error::Unsupported(format!("the {} driver cannot write", d.name())))?)?,
+        d => Err(Error::Unsupported(format!("the {} driver cannot write", d.name()))),
     }
-    Ok(())
 }
 
 /// Writes rasters into one netCDF-4 file, each in its group: `/science/grid` (groups created as
@@ -2348,19 +2346,6 @@ pub fn write_netcdf_groups(rasters: &[(&str, &RasterDataset)], path: &str, optio
     return crate::drivers::write_netcdf_groups(rasters, path, options);
     #[cfg(not(feature = "netcdf-hdf5"))]
     Err(Error::disabled("netcdf-hdf5"))
-}
-
-fn parse_compression(s: &str) -> Result<wbraster::GeoTiffCompression> {
-    use wbraster::GeoTiffCompression as C;
-    Ok(match s.to_ascii_uppercase().as_str() {
-        "JPEG" => C::Jpeg,
-        "WEBP" => C::WebP,
-        other => {
-            return Err(Error::InvalidArgument(format!(
-                "unknown compression '{other}' (NONE, LZW, DEFLATE, ZSTD, PACKBITS, LERC, LERC_DEFLATE, LERC_ZSTD, JXL, JPEG, WEBP)"
-            )));
-        }
-    })
 }
 
 /// Options for writing vector datasets.
@@ -2624,7 +2609,7 @@ impl RasterWriteOptions {
     pub fn inherited_sample_bits(
         &self,
         driver: RasterDriver,
-        data_type: wbraster::DataType,
+        data_type: crate::raster::DataType,
         widths: &[Option<u16>],
         nodata: &[Option<f64>],
     ) -> Option<u16> {
@@ -2633,9 +2618,9 @@ impl RasterWriteOptions {
         }
         let first = widths.first().copied().flatten()?;
         let (minimum, capacity) = match data_type {
-            wbraster::DataType::U8 => (1, 8),
-            wbraster::DataType::U16 => (9, 16),
-            wbraster::DataType::U32 => (17, 32),
+            crate::raster::DataType::U8 => (1, 8),
+            crate::raster::DataType::U16 => (9, 16),
+            crate::raster::DataType::U32 => (17, 32),
             _ => return None,
         };
         let co = |key: &str| self.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, value)| value.as_str());
@@ -2741,8 +2726,8 @@ impl RasterWriteOptions {
 /// allocation fails, where GDAL and numpy report an error; a size taken from a header that no
 /// allocator can satisfy must fail the read of that file, not the worker serving it.
 pub(crate) mod fallible {
-    use wbraster::DataType;
-    use wbraster::raster::RasterData;
+    use crate::raster::DataType;
+    use crate::raster::RasterData;
 
     /// The error of an allocation of `bytes` (`None`: more than the address space) for `what`.
     pub(crate) fn out_of_memory(bytes: Option<usize>, what: &str) -> std::io::Error {
@@ -2924,42 +2909,51 @@ mod tests {
         assert!(unknown.to_string().contains("unknown layer creation option 'SEPARATOR'"), "{unknown}");
     }
 
-    /// A compression outside the native writer must not silently store every block when sparse
-    /// output was requested, even when COMPRESS is given only through creation options.
+    /// An unknown COMPRESS creation option fails cleanly for both GTiff and COG without publishing
+    /// a file, even when SPARSE_OK is also set.
     #[test]
-    fn sparse_writes_do_not_fall_back_to_a_dense_legacy_writer() {
-        let raster = wbraster::Raster::from_data_native(
-            wbraster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: wbraster::DataType::U8, ..Default::default() },
-            wbraster::raster::RasterData::U8(vec![0; 4]),
+    fn unknown_compression_creation_option_fails_without_publishing() {
+        let raster = crate::raster::Raster::from_data_native(
+            crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: crate::raster::DataType::U8, ..Default::default() },
+            crate::raster::RasterData::U8(vec![0; 4]),
         )
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("out.tif");
-        let options = super::RasterWriteOptions {
-            driver: Some(crate::formats::RasterDriver::GTiff),
-            creation_options: vec![("COMPRESS".into(), "UNKNOWN".into()), ("SPARSE_OK".into(), "YES".into())],
-            ..Default::default()
-        };
-        let error = super::write_raster(&raster, path.to_str().unwrap(), &options).unwrap_err();
-        assert!(matches!(error, crate::Error::Unsupported(_)), "{error}");
-        assert!(error.to_string().contains("SPARSE_OK"), "{error}");
-        assert!(!path.exists(), "no dense file is published");
+        for (name, driver) in [("gtiff.tif", crate::formats::RasterDriver::GTiff), ("cog.tif", crate::formats::RasterDriver::Cog)] {
+            let path = dir.path().join(name);
+            let options = super::RasterWriteOptions {
+                driver: Some(driver),
+                creation_options: vec![("COMPRESS".into(), "UNKNOWN".into()), ("SPARSE_OK".into(), "YES".into())],
+                ..Default::default()
+            };
+            let _ = crate::warnings::take();
+            let error = super::write_raster(&raster, path.to_str().unwrap(), &options).unwrap_err();
+            assert!(matches!(error, crate::Error::InvalidArgument(_)), "{name}: {error}");
+            assert!(error.to_string().contains("unknown compression"), "{name}: {error}");
+            assert!(!path.exists(), "{name}: no file is published");
+        }
     }
 
-    /// COG fallback keeps the same warn-and-write contract as the native COG writer, including
-    /// when the native compression parser declines an option supplied through creation options.
+    /// COG writes with SPARSE_OK=YES warn and store every tile.
     #[test]
-    fn sparse_cog_fallback_warns_and_writes_every_tile() {
-        let raster = wbraster::Raster::from_data_native(
-            wbraster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: wbraster::DataType::U8, nodata: 0., ..Default::default() },
-            wbraster::raster::RasterData::U8(vec![0; 4]),
+    fn sparse_cog_warns_and_writes_every_tile() {
+        let raster = crate::raster::Raster::from_data_native(
+            crate::raster::RasterConfig {
+                cols: 2,
+                rows: 2,
+                bands: 1,
+                data_type: crate::raster::DataType::U8,
+                nodata: 0.,
+                ..Default::default()
+            },
+            crate::raster::RasterData::U8(vec![0; 4]),
         )
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.tif");
         let options = super::RasterWriteOptions {
             driver: Some(crate::formats::RasterDriver::Cog),
-            creation_options: vec![("COMPRESS".into(), "UNKNOWN".into()), ("SPARSE_OK".into(), "YES".into())],
+            creation_options: vec![("COMPRESS".into(), "DEFLATE".into()), ("SPARSE_OK".into(), "YES".into())],
             ..Default::default()
         };
         let _ = crate::warnings::take();
@@ -3005,9 +2999,9 @@ mod tests {
     /// GDAL 3.13.3's NBITS item remains visible beside other IMAGE_STRUCTURE items.
     #[test]
     fn inherited_width_is_found_after_other_image_structure_domains() {
-        let raster = wbraster::Raster::from_data_native(
-            wbraster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: wbraster::DataType::U8, ..Default::default() },
-            wbraster::raster::RasterData::U8(vec![7; 4]),
+        let raster = crate::raster::Raster::from_data_native(
+            crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: crate::raster::DataType::U8, ..Default::default() },
+            crate::raster::RasterData::U8(vec![7; 4]),
         )
         .unwrap();
         let mut ds = super::RasterDataset::new(raster, false);
@@ -3027,9 +3021,9 @@ mod tests {
 
     #[test]
     fn alpha_option_parser_agrees_across_palette_inheritance_and_tiff_writing() {
-        let raster = wbraster::Raster::from_data_native(
-            wbraster::RasterConfig { cols: 2, rows: 2, bands: 2, data_type: wbraster::DataType::U8, ..Default::default() },
-            wbraster::raster::RasterData::U8(vec![0, 1, 1, 0, 255, 128, 0, 255]),
+        let raster = crate::raster::Raster::from_data_native(
+            crate::raster::RasterConfig { cols: 2, rows: 2, bands: 2, data_type: crate::raster::DataType::U8, ..Default::default() },
+            crate::raster::RasterData::U8(vec![0, 1, 1, 0, 255, 128, 0, 255]),
         )
         .unwrap();
         let mut ds = super::RasterDataset::new(raster, false);
@@ -3076,9 +3070,9 @@ mod tests {
 
     #[test]
     fn unknown_driver_does_not_apply_tiff_palette_demotion() {
-        let raster = wbraster::Raster::from_data_native(
-            wbraster::RasterConfig { cols: 2, rows: 2, bands: 2, data_type: wbraster::DataType::U8, ..Default::default() },
-            wbraster::raster::RasterData::U8(vec![0, 1, 1, 0, 255, 128, 0, 255]),
+        let raster = crate::raster::Raster::from_data_native(
+            crate::raster::RasterConfig { cols: 2, rows: 2, bands: 2, data_type: crate::raster::DataType::U8, ..Default::default() },
+            crate::raster::RasterData::U8(vec![0, 1, 1, 0, 255, 128, 0, 255]),
         )
         .unwrap();
         let mut ds = super::RasterDataset::new(raster, false);

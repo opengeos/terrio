@@ -16,8 +16,8 @@
 //!
 //! The recurrence is adapted from GDAL's `alg/viewshed/viewshed_executor.cpp` (MIT, see NOTICE).
 use super::{Grid, build_raster};
+use crate::raster::DataType;
 use crate::{Error, RasterDataset, Result};
-use wbraster::DataType;
 
 /// Information written by a viewshed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

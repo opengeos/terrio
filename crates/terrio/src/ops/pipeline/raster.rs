@@ -5,9 +5,9 @@ use crate::ops::{
     overview::OverviewSelection,
     warp::{WarpOptions, WarpSource, WarpSourceInfo},
 };
+use crate::raster::{DataType, RasterData};
 use crate::{Error, LazyRaster, RasterDataset, Result, Window, WindowOptions};
 use std::sync::Mutex;
-use wbraster::{DataType, raster::RasterData};
 
 pub(super) fn clear_statistics(dataset: &mut RasterDataset) {
     dataset.raster.metadata.retain(|(key, _)| !key.starts_with("STATISTICS_"));
@@ -406,8 +406,8 @@ mod tests {
 
     #[test]
     fn pipeline_view_keeps_nested_overviews_of_its_source() {
-        let cfg = wbraster::RasterConfig { cols: 1024, rows: 1024, bands: 2, data_type: DataType::U8, ..Default::default() };
-        let ds = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::U8(vec![7; 2 * 1024 * 1024])).unwrap(), false);
+        let cfg = crate::raster::RasterConfig { cols: 1024, rows: 1024, bands: 2, data_type: DataType::U8, ..Default::default() };
+        let ds = RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![7; 2 * 1024 * 1024])).unwrap(), false);
         let memory = LazyRaster::from(ds);
         let source = LazyRaster::from_source(memory.header(), Box::new(NestedSource));
         let pipeline = view(source, vec![1], None).unwrap();

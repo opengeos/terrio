@@ -12,10 +12,10 @@ use super::{attr_f64, attr_f64_vec, attr_str, crs_from_text, read_array_f64};
 use crate::hyperspectral::glt::Glt;
 use crate::hyperspectral::{CubeSource, Georeferencing, OpenOptions, Sensor, SpectralCube, buffer_to_i32};
 use crate::multidim;
+use crate::raster::CrsInfo;
 use crate::{Error, Result};
 use serde_json::Value;
 use std::sync::Arc;
-use wbraster::CrsInfo;
 
 /// Opens a NASA EMIT NetCDF-4 dataset lazily, optionally applying GLT orthorectification.
 pub(crate) fn open_multidim(md: multidim::Dataset, source_name: &str, options: &OpenOptions) -> Result<SpectralCube> {

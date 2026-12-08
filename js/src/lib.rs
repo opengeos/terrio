@@ -59,9 +59,9 @@ use std::rc::{Rc, Weak};
 use terrio::crs::{SpatialRef, TransformOptions, Transformer};
 use terrio::formats::{RasterDriver, VectorDriver};
 use terrio::ops::vector_filter::VectorTranslateOptions;
+use terrio::raster::RasterData;
 use terrio::{Layer, LazyRaster, RasterDataset, RasterWriteOptions, VectorWriteOptions, Window, WindowOptions};
 use wasm_bindgen::prelude::*;
-use wbraster::raster::RasterData;
 
 /// The allocator JPEG 2000 needs in WebAssembly: see [`terrio::NullSafeAllocator`].
 #[global_allocator]

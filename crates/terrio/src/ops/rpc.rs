@@ -446,7 +446,7 @@ impl Dem {
     fn from_dataset(ds: &crate::RasterDataset, o: &RpcOptions, rpc: &Rpc) -> Result<Self> {
         // Only band 1 is ever sampled: keep just it, as f64, in a fresh dataset (no clone of every
         // band), with the georeferencing and CRS carried over in the raster's own fields.
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: ds.raster.cols,
             rows: ds.raster.rows,
             bands: 1,
@@ -459,7 +459,7 @@ impl Dem {
             crs: ds.raster.crs.clone(),
             metadata: ds.raster.metadata.clone(),
         };
-        let raster = wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::F64(super::band_f64(&ds.raster, 0)))?;
+        let raster = crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::F64(super::band_f64(&ds.raster, 0)))?;
         let mut single = crate::RasterDataset::with_driver(raster, ds.driver, ds.has_nodata);
         single.band_nodata = vec![ds.band_nodata(1)];
         single.affine = ds.affine;
@@ -1230,7 +1230,7 @@ pub(crate) mod tests {
     pub(crate) fn dem(dir: &std::path::Path) -> std::path::PathBuf {
         let dem = dir.join("dem.tif");
         let (cols, rows) = (300usize, 260usize);
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols,
             rows,
             bands: 1,
@@ -1240,11 +1240,11 @@ pub(crate) mod tests {
             cell_size_y: Some(0.001),
             nodata: -9999.0,
             data_type: crate::DataType::F32,
-            crs: wbraster::CrsInfo::from_epsg(4326),
+            crs: crate::raster::CrsInfo::from_epsg(4326),
             metadata: vec![],
         };
         let data = (0..rows * cols).map(|i| 300.0 + ((i % cols) as f64 * 0.37).sin() * 200.0 + (i / cols) as f64).collect();
-        let ds = crate::RasterDataset::new(wbraster::Raster::from_data(cfg, data).unwrap(), true);
+        let ds = crate::RasterDataset::new(crate::raster::Raster::from_data(cfg, data).unwrap(), true);
         crate::write_raster_dataset(&ds, dem.to_str().unwrap(), &Default::default()).unwrap();
         dem
     }
@@ -1287,7 +1287,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dem = dir.path().join("big.tif");
         let (cols, rows) = (1024usize, 1024usize);
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols,
             rows,
             bands: 1,
@@ -1297,11 +1297,11 @@ pub(crate) mod tests {
             cell_size_y: Some(0.001),
             nodata: -9999.0,
             data_type: crate::DataType::F32,
-            crs: wbraster::CrsInfo::from_epsg(4326),
+            crs: crate::raster::CrsInfo::from_epsg(4326),
             metadata: vec![],
         };
         let data = (0..rows * cols).map(|i| 300.0 + ((i % cols) as f64 * 0.37).sin() * 200.0 + (i / cols) as f64).collect();
-        let ds = crate::RasterDataset::new(wbraster::Raster::from_data(cfg, data).unwrap(), true);
+        let ds = crate::RasterDataset::new(crate::raster::Raster::from_data(cfg, data).unwrap(), true);
         let options = crate::RasterWriteOptions {
             driver: Some(crate::formats::RasterDriver::GTiff),
             compression: Some("LZW".into()),
@@ -1370,7 +1370,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dem_path = dir.path().join("dem_nodata.tif");
         let (cols, rows) = (300usize, 260usize);
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols,
             rows,
             bands: 1,
@@ -1380,7 +1380,7 @@ pub(crate) mod tests {
             cell_size_y: Some(0.001),
             nodata: -9999.0,
             data_type: crate::DataType::F32,
-            crs: wbraster::CrsInfo::from_epsg(4326),
+            crs: crate::raster::CrsInfo::from_epsg(4326),
             metadata: vec![],
         };
         let mut data: Vec<f64> = (0..rows * cols).map(|i| 300.0 + ((i % cols) as f64 * 0.37).sin() * 200.0 + (i / cols) as f64).collect();
@@ -1390,7 +1390,7 @@ pub(crate) mod tests {
                 data[y * cols + x] = -9999.0;
             }
         }
-        let ds = crate::RasterDataset::new(wbraster::Raster::from_data(cfg, data).unwrap(), true);
+        let ds = crate::RasterDataset::new(crate::raster::Raster::from_data(cfg, data).unwrap(), true);
         crate::write_raster_dataset(&ds, dem_path.to_str().unwrap(), &Default::default()).unwrap();
         let r = rpc();
         let ds = crate::open_raster(dem_path.to_str().unwrap()).unwrap();
@@ -1432,7 +1432,7 @@ pub(crate) mod tests {
             fn overviews(&self) -> Vec<(usize, usize)> {
                 Vec::new()
             }
-            fn read(&mut self, _level: usize, window: crate::Window, bands: &[usize]) -> Result<wbraster::raster::RasterData> {
+            fn read(&mut self, _level: usize, window: crate::Window, bands: &[usize]) -> Result<crate::raster::RasterData> {
                 let fails = self.reads == self.successful_reads;
                 self.reads += 1;
                 if fails {
@@ -1440,7 +1440,7 @@ pub(crate) mod tests {
                         "simulated read failure for https://test-user:test-password@example.com/dem.tif?token=test-secret".into(),
                     ));
                 }
-                Ok(wbraster::raster::RasterData::F32(vec![100.0; window.width * window.height * bands.len()]))
+                Ok(crate::raster::RasterData::F32(vec![100.0; window.width * window.height * bands.len()]))
             }
         }
         let dir = tempfile::tempdir().unwrap();
@@ -1545,7 +1545,7 @@ pub(crate) mod tests {
     fn lazy_dem_wraps_longitudes_beyond_180() {
         let dir = tempfile::tempdir().unwrap();
         let dem = dir.path().join("world.tif");
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: 360,
             rows: 180,
             bands: 1,
@@ -1554,12 +1554,12 @@ pub(crate) mod tests {
             cell_size: 1.0,
             cell_size_y: Some(1.0),
             data_type: crate::DataType::F32,
-            crs: wbraster::CrsInfo::from_epsg(4326),
+            crs: crate::raster::CrsInfo::from_epsg(4326),
             metadata: vec![],
             ..Default::default()
         };
         let data = (0..360 * 180).map(|i| (i % 360) as f64).collect();
-        let ds = crate::RasterDataset::new(wbraster::Raster::from_data(cfg, data).unwrap(), true);
+        let ds = crate::RasterDataset::new(crate::raster::Raster::from_data(cfg, data).unwrap(), true);
         crate::write_raster_dataset(&ds, dem.to_str().unwrap(), &Default::default()).unwrap();
         let r = rpc();
         let o = RpcOptions { dem: Some(dem.to_str().unwrap().into()), ..Default::default() };

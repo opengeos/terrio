@@ -9,8 +9,8 @@
 //! Pure-Rust Geometry Lookup Table (GLT) orthorectification and EMIT mask helpers.
 
 use crate::dataset::fallible;
+use crate::raster::CrsInfo;
 use crate::{Error, Result};
-use wbraster::CrsInfo;
 
 /// A Geometry Lookup Table (GLT) mapping output grid pixels `(ortho_y, ortho_x)` to 1-based
 /// source swath indices `(glt_y, glt_x)`.

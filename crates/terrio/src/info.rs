@@ -680,8 +680,8 @@ fn lazy_band_statistics(r: &mut LazyRaster) -> crate::Result<Vec<Option<Statisti
 }
 
 /// GDAL's name for a data type.
-pub fn gdal_type_name(t: wbraster::DataType) -> &'static str {
-    use wbraster::DataType as T;
+pub fn gdal_type_name(t: crate::raster::DataType) -> &'static str {
+    use crate::raster::DataType as T;
     match t {
         T::U8 => "Byte",
         T::I8 => "Int8",

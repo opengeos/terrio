@@ -55,10 +55,10 @@ use crate::drivers::gtiff_write::{self as gw, AddOverviewsResampling as Overview
 use crate::formats::RasterDriver;
 use crate::ops::Resampling;
 use crate::ops::overview_kernel as kernel;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, LazyRaster, Result, Window, WindowOptions};
 use std::io::{Read, Seek, Write};
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// Which stored source resolution a warp reads. Overview levels start at zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2474,8 +2474,8 @@ mod tests {
     fn ovr_levels_recomputed_unrequested_keep_their_resampling_item() {
         // GDAL 3.13.3, band by band: adding a level recomputes the sidecar's others with its
         // method, and only a requested level takes that method's RESAMPLING item.
-        let raster = wbraster::Raster::from_data(
-            wbraster::RasterConfig { cols: 67, rows: 45, bands: 1, data_type: DataType::U8, ..Default::default() },
+        let raster = crate::raster::Raster::from_data(
+            crate::raster::RasterConfig { cols: 67, rows: 45, bands: 1, data_type: DataType::U8, ..Default::default() },
             (0..67 * 45).map(|i| (i * 3 % 251) as f64).collect(),
         )
         .unwrap();
@@ -2505,8 +2505,8 @@ mod tests {
     fn complex_refresh_replaces_the_stored_predictor_with_the_encoded_layout() {
         // GDAL 3.13.2 permits Predictor=2 on CInt16 (32 bits per complex sample).
         // Replacement does not decode the old chunks and must replace their predictor tag.
-        let raster = wbraster::Raster::from_data(
-            wbraster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::I16, ..Default::default() },
+        let raster = crate::raster::Raster::from_data(
+            crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::I16, ..Default::default() },
             vec![1., 2., 3., 4.],
         )
         .unwrap();
@@ -2584,8 +2584,8 @@ mod tests {
 
     #[test]
     fn like_datasets_without_a_geotransform_are_refused() {
-        let config = wbraster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U8, ..Default::default() };
-        let raster = wbraster::Raster::from_data(config, vec![1., 2., 3., 4.]).unwrap();
+        let config = crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let raster = crate::raster::Raster::from_data(config, vec![1., 2., 3., 4.]).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("unreferenced.tif");
         std::fs::write(&path, gw::encode(&raster, &gw::TiffOptions { georeferenced: false, ..Default::default() }).unwrap()).unwrap();
@@ -2595,8 +2595,8 @@ mod tests {
 
     #[test]
     fn whole_level_reads_share_the_pixel_buffer() {
-        let config = wbraster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U8, ..Default::default() };
-        let raster = wbraster::Raster::from_data(config, vec![1., 2., 3., 4.]).unwrap();
+        let config = crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let raster = crate::raster::Raster::from_data(config, vec![1., 2., 3., 4.]).unwrap();
         let mut src = LazyRaster::from(crate::RasterDataset::new(raster, false));
         let mut sources =
             Sources { src: &mut src, base: None, alpha: None, read_bytes: READ_BYTES, strip_values: STRIP_VALUES, ovr_levels: false };
@@ -2628,9 +2628,9 @@ mod tests {
                     _ => (i * 43 % 1009) as f64 * 0.37 - 100.0,
                 })
                 .collect();
-            let config = wbraster::RasterConfig { cols: w, rows: h, bands: 2, data_type, nodata, ..Default::default() };
+            let config = crate::raster::RasterConfig { cols: w, rows: h, bands: 2, data_type, nodata, ..Default::default() };
             let doubled: Vec<f64> = values.iter().chain(values.iter().rev()).copied().collect();
-            let raster = wbraster::Raster::from_data(config, doubled).unwrap();
+            let raster = crate::raster::Raster::from_data(config, doubled).unwrap();
             let options = gw::TiffOptions { tile_size: Some(64), nodata: Some(nodata), ..Default::default() };
             let tiff = gw::encode(&raster, &options).unwrap();
             for method in methods {
@@ -2716,8 +2716,9 @@ mod tests {
                     }
                 })
                 .collect();
-            let config = wbraster::RasterConfig { cols: w, rows: h, bands, data_type: DataType::F64, nodata: -1.0, ..Default::default() };
-            let raster = wbraster::Raster::from_data(config, values).unwrap();
+            let config =
+                crate::raster::RasterConfig { cols: w, rows: h, bands, data_type: DataType::F64, nodata: -1.0, ..Default::default() };
+            let raster = crate::raster::Raster::from_data(config, values).unwrap();
             let options = gw::TiffOptions {
                 tile_size: Some(256),
                 nodata: Some(-1.0),

@@ -455,7 +455,7 @@ fn geopackage_rasters_written_by_terrio_read_back() {
     for (name, t) in [("i16.gpkg", terrio::DataType::I16), ("f32.gpkg", terrio::DataType::F32)] {
         let mut src = ds.clone();
         if t == terrio::DataType::F32 {
-            src.raster.data = wbraster::raster::RasterData::from_f64_vec(t, ds.raster.data.to_f64_vec());
+            src.raster.data = terrio::raster::RasterData::from_f64_vec(t, ds.raster.data.to_f64_vec());
             src.raster.data_type = t;
         }
         let out = dir.path().join(name);

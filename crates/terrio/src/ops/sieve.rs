@@ -17,8 +17,8 @@
 //! by default) are left unchanged and neither merge nor take part in merges.
 
 use super::{Grid, build_raster};
+use crate::raster::DataType;
 use crate::{Error, RasterDataset, Result};
-use wbraster::DataType;
 
 /// Which pixels take part in the sieve.
 #[derive(Debug, Clone, Default)]

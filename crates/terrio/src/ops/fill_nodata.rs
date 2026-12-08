@@ -13,8 +13,8 @@
 //! Adapted from GDAL 3.12.2's `alg/rasterfill.cpp` (MIT; see NOTICE). Searches and
 //! smoothing use Float32 samples as GDAL does. Original valid samples are copied exactly.
 
+use crate::raster::RasterData;
 use crate::{Error, RasterDataset, Result};
-use wbraster::raster::RasterData;
 
 /// How values surrounding a hole are combined.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -67,7 +67,7 @@ pub fn raster_mask(mask: &RasterDataset, width: usize, height: usize) -> Result<
     if mask.complex || mask.raster.bands == 0 || (mask.raster.cols, mask.raster.rows) != (width, height) {
         return Err(Error::InvalidArgument("the mask must be a real raster of the input's size".into()));
     }
-    Ok(super::proximity::read_ints(mask, 1, wbraster::DataType::U8).into_iter().map(|v| v as u8).collect())
+    Ok(super::proximity::read_ints(mask, 1, crate::raster::DataType::U8).into_iter().map(|v| v as u8).collect())
 }
 
 /// Fills holes in one band using GDAL's four-quadrant search. Returns a single-band
@@ -125,7 +125,7 @@ pub fn fill_nodata(ds: &RasterDataset, o: &FillNodataOptions<'_>) -> Result<Rast
     };
     // Copy only the selected band, rather than cloning every input band and
     // immediately discarding the others (important for large multispectral inputs).
-    let raster = wbraster::Raster {
+    let raster = crate::raster::Raster {
         cols: w,
         rows: h,
         bands: 1,
@@ -295,7 +295,7 @@ pub fn fill_nodata(ds: &RasterDataset, o: &FillNodataOptions<'_>) -> Result<Rast
 mod tests {
     use super::*;
     use crate::ops::{Grid, build_raster, convert_value};
-    use wbraster::DataType;
+    use crate::raster::DataType;
 
     fn source(values: Vec<f64>, w: usize, h: usize, nodata: Option<f64>) -> RasterDataset {
         build_raster(

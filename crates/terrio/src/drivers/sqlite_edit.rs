@@ -1989,7 +1989,7 @@ mod tests {
             resolution: Some((1., 1.)),
             extent: Some((0., 0., 4., 4.)),
             bands: Some(1),
-            data_type: Some(wbraster::DataType::F64),
+            data_type: Some(crate::raster::DataType::F64),
             ..Default::default()
         };
         let catalog = crate::catalog::RasterCatalog::open(path.to_str().unwrap(), options).unwrap();

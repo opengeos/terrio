@@ -75,8 +75,8 @@ other without copying through files.
 ### whitebox_next_gen
 
 terrio builds on [whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen)'s
-`wbraster`, `wbvector` and `wbprojection` crates for its data model, many codecs and its projection
-engine. Testing them against GDAL found codecs that decoded wrong pixels or lost georeferencing,
+`wbvector` and `wbprojection` crates (and adapted its raster data model and legacy AIG, DTED,
+GRASS ASCII and PCRaster codecs from `wbraster` under the MIT license). Testing upstream codecs against GDAL found codecs that decoded wrong pixels or lost georeferencing,
 so terrio has its own drivers for GeoTIFF, JPEG 2000, Zarr, netCDF, GeoParquet, FlatGeobuf, KML,
 OSM and others, its own EPSG table and PROJ's projection formulas, and reports the problems
 upstream (see [Architecture](architecture.md)). On top it adds format detection, remote and

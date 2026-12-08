@@ -16,10 +16,10 @@
 
 use super::common::{self, Interleave, Layout, RawRaster};
 use crate::formats::RasterDriver;
+use crate::raster::{DataType, Raster};
 use crate::{Error, RasterDataset, Result};
 use std::io::Read;
 use std::path::Path;
-use wbraster::{DataType, Raster};
 
 /// The value of void cells.
 const NODATA: f64 = -32768.0;
@@ -249,8 +249,8 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbraster::CrsInfo;
-    use wbraster::raster::RasterData;
+    use crate::raster::CrsInfo;
+    use crate::raster::RasterData;
 
     #[test]
     fn tile_names() {

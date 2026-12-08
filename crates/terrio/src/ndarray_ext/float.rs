@@ -5,10 +5,10 @@
 
 use super::{RasterElement, sealed};
 use crate::float_read::float_bands;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, FloatReadOptions, LazyRaster, RasterDataset, Result, Window};
 use ndarray::{Array2, Array3, Axis};
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// Where the bands are in the three-dimensional arrays of floating-point window reads
 /// ([`LazyRaster::read_window_array3`], [`RasterDataset::read_window_array3`]).

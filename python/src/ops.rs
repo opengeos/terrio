@@ -20,8 +20,8 @@ use terrio::ops::rasterize::{Grid, MergeAlg, RasterizeOptions};
 use terrio::ops::translate::{Scale, Size, TranslateOptions};
 use terrio::ops::vector_filter::{GeometryConversion, VectorTranslateOptions, WriteMode};
 use terrio::ops::warp::{AlphaBand, Cutline, Nodata, ProgressCallback, RegionWarp, WarpOptions, window as warp_window};
+use terrio::raster::RasterData;
 use terrio::{DataType, Dataset, RasterDataset, VectorOpenOptions, VectorWriteOptions, Window, WindowOptions};
-use wbraster::raster::RasterData;
 
 /// Registers the functions in the module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -2249,7 +2249,7 @@ impl PyRegionWarp {
         let mask: Option<Vec<bool>> = match mask {
             None => None,
             Some(m) => Some(match crate::raster::from_numpy(m)? {
-                wbraster::raster::RasterData::U8(v) => v.into_iter().map(|x| x != 0).collect(),
+                terrio::raster::RasterData::U8(v) => v.into_iter().map(|x| x != 0).collect(),
                 other => other.to_f64_vec().into_iter().map(|x| x != 0.0).collect(),
             }),
         };

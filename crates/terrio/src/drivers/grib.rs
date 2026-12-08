@@ -60,10 +60,10 @@
 //! hostile file is an error, never an abort.
 
 use crate::formats::RasterDriver;
+use crate::raster::RasterData;
+use crate::raster::{CrsInfo, DataType};
 use crate::{Error, RasterDataset, Result};
 use std::path::Path;
-use wbraster::raster::RasterData;
-use wbraster::{CrsInfo, DataType};
 
 mod grib1;
 mod local;
@@ -255,7 +255,7 @@ fn header_with(
     point_count(cols, rows, file_len)?;
     let band_nodata: Vec<Option<f64>> = nodata.collect::<Result<_>>()?;
     let nodata = band_nodata[0];
-    let raster = wbraster::Raster {
+    let raster = crate::raster::Raster {
         cols,
         rows,
         bands: count,

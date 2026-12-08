@@ -14,9 +14,9 @@
 //! float type lies outside the integer type's range, so the clipped value would not fit it.
 //! [`converts`] tells which pairs [`convert`] takes.
 
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, Result};
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// An integer type a window is converted to.
 trait Int: Copy {

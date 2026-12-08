@@ -18,10 +18,10 @@ use super::Resampling;
 use super::overview::{Computed, RefreshOptions};
 use super::warp::{Cutline, Nodata, WarpOptions};
 use crate::drivers::gtiff_update::{self, Appender};
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, LazyRaster, Result, Window, WindowOptions};
 use std::io::{Read, Seek, Write};
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// How [`update_raster`] writes the source into the destination.
 #[derive(Debug, Clone, Default)]
@@ -295,8 +295,8 @@ mod update_boundary_tests {
     #[test]
     fn rasters_without_their_own_geotransform_are_refused() {
         use crate::drivers::gtiff_write as gw;
-        let cfg = wbraster::RasterConfig { cols: 4, rows: 3, bands: 1, data_type: wbraster::DataType::U8, ..Default::default() };
-        let r = wbraster::Raster::from_data(cfg, vec![1.0; 12]).unwrap();
+        let cfg = crate::raster::RasterConfig { cols: 4, rows: 3, bands: 1, data_type: crate::raster::DataType::U8, ..Default::default() };
+        let r = crate::raster::Raster::from_data(cfg, vec![1.0; 12]).unwrap();
         let referenced = gw::encode(&r, &gw::TiffOptions::default()).unwrap();
         let unreferenced = gw::encode(&r, &gw::TiffOptions { georeferenced: false, ..Default::default() }).unwrap();
         for (src, dst, which) in [(&referenced, &unreferenced, "destination"), (&unreferenced, &referenced, "source")] {

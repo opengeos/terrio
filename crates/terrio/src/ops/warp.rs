@@ -46,11 +46,11 @@ use super::Ct as Transformer;
 use super::overview::OverviewSelection;
 use super::{Grid, Resampling, apply_gt, invert_gt, is_nodata, warp_round};
 use crate::crs::{SpatialRef, TransformOptions};
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, RasterDataset, Result};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 pub mod window;
 
@@ -7837,7 +7837,7 @@ impl RegionWarp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbraster::{Raster, RasterConfig};
+    use crate::raster::{Raster, RasterConfig};
 
     /// RPCs of a 120 x 100 image near (10.0 E, 45.0 N), whose columns move with the height.
     fn test_rpc() -> super::super::rpc::Rpc {
@@ -8008,7 +8008,7 @@ mod tests {
             cell_size_y: Some(0.05),
             nodata: -9999.0,
             data_type: DataType::U8,
-            crs: wbraster::CrsInfo::from_epsg(4326),
+            crs: crate::raster::CrsInfo::from_epsg(4326),
             metadata: vec![],
         };
         let mut two_bands = RasterDataset::new(Raster::from_data(cfg, vec![1.0; 128]).unwrap(), false);
@@ -8062,7 +8062,7 @@ mod tests {
             cell_size_y: Some(-gt[5]),
             nodata: -9999.0,
             data_type,
-            crs: wbraster::CrsInfo::from_epsg(epsg),
+            crs: crate::raster::CrsInfo::from_epsg(epsg),
             metadata: vec![],
         };
         let data = (0..rows).flat_map(|r| (0..cols).map(move |c| (r, c))).map(|(r, c)| f(c, r)).collect();
@@ -10930,7 +10930,7 @@ mod tests {
             cell_size_y: Some(-gt[5]),
             nodata: -9999.0,
             data_type: DataType::F32,
-            crs: wbraster::CrsInfo::from_epsg(32610),
+            crs: crate::raster::CrsInfo::from_epsg(32610),
             metadata: vec![],
         };
         let data = (0..2).flat_map(|b| (0..rows).flat_map(move |r| (0..cols).map(move |c| value(b, c, r)))).collect();

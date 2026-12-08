@@ -114,7 +114,7 @@ fn remote_tiles_are_read_by_range() {
 #[test]
 fn labelled_grids_are_read_by_window() {
     // EHdr, ENVI, SAGA, ERS, Idrisi and Surfer grids written by terrio, read back by window.
-    let cfg = wbraster::RasterConfig {
+    let cfg = terrio::raster::RasterConfig {
         cols: 50,
         rows: 40,
         bands: 1,
@@ -123,12 +123,12 @@ fn labelled_grids_are_read_by_window() {
         cell_size: 30.0,
         nodata: -9999.0,
         data_type: terrio::DataType::F32,
-        crs: wbraster::CrsInfo::from_epsg(32611),
+        crs: terrio::raster::CrsInfo::from_epsg(32611),
         ..Default::default()
     };
     let values: Vec<f64> = (0..2000).map(|i| if i == 7 { -9999.0 } else { i as f64 * 0.5 }).collect();
-    let data = wbraster::raster::RasterData::from_f64_vec(terrio::DataType::F32, values);
-    let ds = terrio::RasterDataset::new(wbraster::Raster::from_data_native(cfg, data).unwrap(), true);
+    let data = terrio::raster::RasterData::from_f64_vec(terrio::DataType::F32, values);
+    let ds = terrio::RasterDataset::new(terrio::raster::Raster::from_data_native(cfg, data).unwrap(), true);
     let dir = tempfile::tempdir().unwrap();
     for (name, driver) in [("g.bil", "EHdr"), ("g.envi", "ENVI"), ("g.sdat", "SAGA"), ("g.ers", "ERS"), ("g.rst", "RST"), ("g.grd", "GSBG")]
     {
