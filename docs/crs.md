@@ -309,11 +309,11 @@ const [xs, ys] = transformPoints([-105.0], [40.0], "EPSG:4326", "EPSG:32613");
 ```
 
 It is the crate above built with `wbprojection-fallback`, so it transforms what `terrio-js`
-does, and its functions are those of `terrio-js` with the same names, arguments and results:
+does. Its functions are those of `terrio-js` with the same names, arguments, results and errors:
 `transformPoints`, `describeCrs`, `listCrs`, `crsToProjjson`, `crsToProj4`, `crsToProj4Gdal`,
 `crsToWkt1Strict`, `registerGrid` and `takeWarnings`, with `version` and `epsgVersion`. CI
-compares the two modules' results. One message differs: an option that is not a finite number
-is refused by its name (`options: sCoordEpoch is not a finite number`).
+compares the two modules' results and errors. One message differs: an option that is not a
+finite number is refused by its name (`options: sCoordEpoch is not a finite number`).
 
 The package also holds `crs.json`, the catalog as plain JSON for use without the module (a CRS
 picker, a lookup of a code's name or area): the 12,744 CRSs that

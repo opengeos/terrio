@@ -339,10 +339,15 @@ jobs:
           if grep -qaF Pulkovo js/pkg-node/geoparquet/terrio_bg.wasm; then echo "::error::terrio-js/geoparquet links the CRS engine"; exit 1; fi
       # The npm package `terrio-crs`: the CRS engine alone (its own crate, js/crs), whose results
       # are compared with those of the full module built above.
+      # With the one datum grid its registered-grid test uses (scripts/proj_grids.txt lists it),
+      # in a directory laid out as scripts/fetch_test_data.sh fills TERRIO_TEST_DATA.
       - name: Build and test terrio-crs (Node.js)
         run: |
           wasm-pack build js/crs --release --target nodejs --out-dir ../pkg-crs-node --out-name terrio_crs
-          node --test js/tests/crs.test.mjs
+          grid=us_noaa_nadcon5_nad27_nad83_1986_conus.tif
+          mkdir -p "$RUNNER_TEMP/crs-data/grids"
+          curl -sSfL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/crs-data/grids/$grid" "https://cdn.proj.org/$grid"
+          TERRIO_TEST_DATA="$RUNNER_TEMP/crs-data" TERRIO_CRS_REQUIRE_GRID=1 node --test js/tests/crs.test.mjs
       - name: Build the npm package terrio-crs as the release does, and test it
         run: |
           node js/crs/build.mjs

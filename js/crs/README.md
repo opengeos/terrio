@@ -82,6 +82,8 @@ geoid model) uses the grid once its bytes are registered, and otherwise falls ba
 without the grid, with a warning that names it:
 
 ```js
+import { registerGrid, takeWarnings, transformPoints } from "terrio-crs";
+
 transformPoints([-100], [40], "EPSG:4267", "EPSG:4269");
 takeWarnings(); // ["best coordinate operation needs a missing grid (us_noaa_nadcon5_nad27_nad83_1986_conus.tif); ..."]
 

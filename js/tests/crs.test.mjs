@@ -1,8 +1,10 @@
 // Tests of the npm package `terrio-crs` (js/crs) in Node.js. Build it with
 // `wasm-pack build js/crs --target nodejs --out-dir ../pkg-crs-node --out-name terrio_crs`, then
 // run `node --test js/tests/crs.test.mjs`. TERRIO_CRS_PKG names another build of the module,
-// TERRIO_JS_PKG a build of terrio-js to compare results with (skipped when it is not built), and
-// TERRIO_TEST_DATA the directory filled by scripts/fetch_test_data.sh, for the datum grid.
+// TERRIO_JS_PKG a build of terrio-js to compare results with (skipped when it is not built), both
+// relative to this directory (js/tests), and TERRIO_TEST_DATA the directory filled by
+// scripts/fetch_test_data.sh, for the datum grid; with TERRIO_CRS_REQUIRE_GRID=1 (CI), a missing
+// grid fails rather than skips its test.
 
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
@@ -63,7 +65,9 @@ test("a missing datum grid is reported", () => {
 const DATA = process.env.TERRIO_TEST_DATA;
 const GRID = "us_noaa_nadcon5_nad27_nad83_1986_conus.tif";
 const gridPath = DATA && join(DATA, "grids", GRID);
-test("a registered datum grid is used", { skip: !(gridPath && existsSync(gridPath)) && "TERRIO_TEST_DATA has no grid" }, () => {
+const hasGrid = Boolean(gridPath && existsSync(gridPath));
+if (process.env.TERRIO_CRS_REQUIRE_GRID === "1" && !hasGrid) throw new Error(`TERRIO_CRS_REQUIRE_GRID: no ${GRID} in TERRIO_TEST_DATA`);
+test("a registered datum grid is used", { skip: !hasGrid && "TERRIO_TEST_DATA has no grid" }, () => {
   crs.registerGrid(GRID, readFileSync(gridPath));
   crs.takeWarnings();
   const [lon, lat] = crs.transformPoints([-100], [40], "EPSG:4267", "EPSG:4269");
@@ -92,6 +96,7 @@ test("describeCrs and the CRS writers", () => {
 });
 
 test("listCrs lists the registry CRSs", () => {
+  assert.equal(crs.listCrs("australian albers")[0].code, 3577); // the README's example
   const [albers] = crs.listCrs("EPSG:3577");
   assert.equal(albers.name, "GDA94 / Australian Albers");
   assert.equal(albers.kind, "projected");
@@ -127,4 +132,27 @@ test("the results are terrio-js's", { skip: !existsSync(fullPath) && `${full} is
     assert.deepEqual(crs.transformPoints(...args), terrio.transformPoints(...args), target);
   }
   assert.deepEqual(crs.listCrs("utm zone 33"), terrio.listCrs("utm zone 33"));
+  // The same errors for the same bad input. The one documented difference, a non-finite option
+  // (refused by its name here), is not in the list.
+  const message = (f) => {
+    try {
+      f();
+    } catch (e) {
+      return e.message;
+    }
+    assert.fail("did not throw");
+  };
+  for (const [name, call] of Object.entries({
+    "an unparsable CRS": (m) => m.describeCrs("nonsense"),
+    "an unknown EPSG code": (m) => m.crsToProj4("EPSG:999999"),
+    "a bad PROJ flag": (m) => m.describeCrs("+proj=utm +zone=33 +south=maybe"),
+    "an unwritable PROJJSON": (m) => m.crsToProjjson("+proj=longlat +lon_0=10 +datum=WGS84"),
+    "arrays of different lengths": (m) => m.transformPoints([0, 1], [0], "EPSG:4326", "EPSG:3857"),
+    "an unknown option": (m) => m.transformPoints([0], [0], "EPSG:4326", "EPSG:3857", undefined, { sCoordEpoc: 2010 }),
+    "an option of the wrong type": (m) => m.transformPoints([0], [0], "EPSG:4326", "EPSG:3857", undefined, { onlyBest: "yes" }),
+    "an unknown authority": (m) => m.listCrs(undefined, { authority: "OGC" }),
+    "an unknown kind": (m) => m.listCrs(undefined, { kind: "geographic" }),
+  })) {
+    assert.equal(message(() => call(crs)), message(() => call(terrio)), name);
+  }
 });
