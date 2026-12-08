@@ -34,13 +34,21 @@ pub(crate) fn read(path: &str) -> RasterResult<Raster> {
 /// Write an Esri Binary Grid into a workspace directory.
 ///
 /// An AIG workspace is a directory conventionally identified by `hdr.adf`, so paths ending in
-/// `.adf` (for example `grid/hdr.adf`) target their parent directory (`grid/`).
+/// `.adf` (for example `grid/hdr.adf`) target their parent directory (`grid/`). Stores the
+/// raster's `nodata` value in `hdr.adf` and writes float32 tile samples verbatim (matching
+/// legacy `wbraster`).
 pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
     let dir = if path.ends_with(".adf") { parent_dir_or_dot(Path::new(path)) } else { path.trim_end_matches('/').to_string() };
     if raster.bands != 1 {
         return Err(RasterError::UnsupportedDataType("Esri Binary Grid writer currently supports single-band rasters only".into()));
     }
-    write_to_dir(raster, &dir)
+    let tile_bytes = raster
+        .cols
+        .checked_mul(raster.rows)
+        .and_then(|n| n.checked_mul(4))
+        .and_then(|b| u32::try_from(b).ok())
+        .ok_or_else(|| RasterError::CorruptData("Esri Binary Grid tile exceeds 4 GiB index limit".into()))?;
+    write_to_dir(raster, &dir, tile_bytes)
 }
 
 fn parent_dir_or_dot(path: &Path) -> String {
@@ -192,12 +200,12 @@ fn read_tile_data(path: &str, cols: usize, rows: usize, nodata: f64) -> RasterRe
     Ok(data)
 }
 
-fn write_to_dir(raster: &Raster, dir: &str) -> RasterResult<()> {
+fn write_to_dir(raster: &Raster, dir: &str, tile_bytes: u32) -> RasterResult<()> {
     fs::create_dir_all(dir)?;
     write_hdr_adf(raster, dir)?;
     write_dblbnd(raster, dir)?;
     write_tile_data(raster, dir)?;
-    write_tile_index(raster, dir)?;
+    write_tile_index(tile_bytes, dir)?;
     write_sta_adf(raster, dir)?;
     if !raster.crs.is_unknown() {
         write_prj_adf(raster, dir)?;
@@ -245,11 +253,10 @@ fn write_tile_data(raster: &Raster, dir: &str) -> RasterResult<()> {
     Ok(())
 }
 
-fn write_tile_index(raster: &Raster, dir: &str) -> RasterResult<()> {
+fn write_tile_index(size: u32, dir: &str) -> RasterResult<()> {
     let path = format!("{dir}/w001001x.adf");
     let mut w = BufWriter::new(File::create(&path)?);
     let offset: u32 = 8;
-    let size: u32 = (raster.cols * raster.rows * 4) as u32;
     w.write_all(&offset.to_be_bytes())?;
     w.write_all(&size.to_be_bytes())?;
     w.flush()?;

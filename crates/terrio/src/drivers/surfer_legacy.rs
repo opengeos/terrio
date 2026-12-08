@@ -224,7 +224,7 @@ fn read_dsrb(path: &str) -> Result<Raster> {
         for col in 0..cols {
             let v = read_f64_le_at(&raw, &mut pos)?;
             let north_row = rows - 1 - south_row;
-            data[north_row * cols + col] = if v >= nodata { nodata } else { v };
+            data[north_row * cols + col] = if v == nodata || v >= SURFER_NODATA_ASCII { nodata } else { v };
         }
     }
 
@@ -323,5 +323,39 @@ mod tests {
         std::fs::write(&bad, "DSAA\n100000 100000\n0 1\n0 1\n0 1\n1 2\n").unwrap();
         let err = read(bad.to_str().unwrap()).unwrap_err();
         assert!(err.to_string().contains("expected 10000000000 values"), "{err}");
+    }
+
+    #[test]
+    fn dsrb_negative_blank_value_preserves_valid_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let dsrb = dir.path().join("neg_blank.grd");
+        let blank = -99999.0_f64;
+        let mut b = Vec::new();
+        b.extend_from_slice(&0x4252_5344_i32.to_le_bytes()); // DSRB
+        b.extend_from_slice(&4_i32.to_le_bytes());
+        b.extend_from_slice(&1_i32.to_le_bytes());
+        b.extend_from_slice(&0x4449_5247_i32.to_le_bytes()); // GRID
+        b.extend_from_slice(&72_i32.to_le_bytes());
+        b.extend_from_slice(&2_i32.to_le_bytes()); // rows
+        b.extend_from_slice(&2_i32.to_le_bytes()); // cols
+        b.extend_from_slice(&0.0_f64.to_le_bytes()); // west
+        b.extend_from_slice(&0.0_f64.to_le_bytes()); // south
+        b.extend_from_slice(&1.0_f64.to_le_bytes()); // dx
+        b.extend_from_slice(&1.0_f64.to_le_bytes()); // dy
+        b.extend_from_slice(&1.0_f64.to_le_bytes()); // zmin
+        b.extend_from_slice(&3.0_f64.to_le_bytes()); // zmax
+        b.extend_from_slice(&0.0_f64.to_le_bytes()); // rotation
+        b.extend_from_slice(&blank.to_le_bytes()); // negative blank sentinel
+        b.extend_from_slice(&0x4154_4144_i32.to_le_bytes()); // DATA
+        b.extend_from_slice(&32_i32.to_le_bytes());
+        for v in [3.0_f64, blank, 1.0, 2.0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&dsrb, b).unwrap();
+        let r = read(dsrb.to_str().unwrap()).unwrap();
+        assert_eq!(r.get(0, 0, 0), 1.0);
+        assert_eq!(r.get(0, 0, 1), 2.0);
+        assert_eq!(r.get(0, 1, 0), 3.0);
+        assert_eq!(r.get(0, 1, 1), blank);
     }
 }

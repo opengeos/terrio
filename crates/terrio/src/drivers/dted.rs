@@ -279,6 +279,10 @@ mod tests {
         write(&raster, dt1_path.to_str().unwrap()).unwrap();
         let loaded = read(dt1_path.to_str().unwrap()).unwrap();
         assert_eq!((loaded.cols, loaded.rows, loaded.crs.epsg), (2, 3, Some(4326)));
+        assert!((loaded.x_min - raster.x_min).abs() < 1e-12);
+        assert!((loaded.y_min - raster.y_min).abs() < 1e-12);
+        assert!((loaded.cell_size_x - raster.cell_size_x).abs() < 1e-12);
+        assert!((loaded.cell_size_y.abs() - raster.cell_size_y.abs()).abs() < 1e-12);
         // Verify MIL-PRF-89020B checksum includes sentinel 0xAA, 3-byte block count, and payload.
         let bytes = std::fs::read(&dt1_path).unwrap();
         let rec_len = 12 + 3 * 2;
