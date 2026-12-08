@@ -96,7 +96,7 @@ pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster>
             continue;
         }
         let first = line.chars().next().unwrap_or(' ');
-        if first.is_ascii_digit() || first == '-' || first == '+' {
+        if first.is_ascii_digit() || matches!(first, '-' | '+' | '.') {
             parse_data_line(line, &mut data)?;
             break;
         }
@@ -316,5 +316,12 @@ mod tests {
         assert_eq!((r2.cell_size_x, r2.cell_size_y), (2.0, 5.0));
         assert_eq!(r2.get(0, 0, 0), 1e-9);
         assert_eq!(r2.get(0, 0, 1), 1.234_567_89);
+    }
+
+    #[test]
+    fn parses_first_data_row_starting_with_leading_dot() {
+        let asc = "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n.5 1.5\n2.5 3.5\n";
+        let r = parse(Cursor::new(asc.as_bytes()), "").unwrap();
+        assert_eq!((r.get(0, 0, 0), r.get(0, 0, 1), r.get(0, 1, 0), r.get(0, 1, 1)), (0.5, 1.5, 2.5, 3.5));
     }
 }

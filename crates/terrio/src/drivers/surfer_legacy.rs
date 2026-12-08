@@ -131,10 +131,14 @@ fn read_dsaa<R: BufRead>(reader: R) -> Result<Raster> {
         top[south_row * cols..(south_row + 1) * cols].swap_with_slice(&mut bot[..cols]);
     }
 
-    // Surfer grid coordinates are node (cell-center) positions, matching GDAL's GSAG driver and
-    // `drivers::gsbg`. Shift by half a cell to outer-edge `x_min`/`y_min`.
+    // Surfer grid coordinates are node (cell-center) positions (verified against GDAL 3.12.1 GSAG
+    // and `drivers::gsbg`). Shift by half a cell to outer-edge `x_min`/`y_min`. For 1-cell axes
+    // where node spacing is undetermined, fall back to a unit spacing so coordinates stay finite.
     let dx = if cols > 1 { (east - west) / (cols - 1) as f64 } else { 1.0 };
     let dy = if rows > 1 { (north - south) / (rows - 1) as f64 } else { 1.0 };
+    if !west.is_finite() || !south.is_finite() || !dx.is_finite() || dx <= 0.0 || !dy.is_finite() || dy <= 0.0 {
+        return Err(Error::Raster(RasterError::CorruptData(format!("invalid DSAA grid spacing/origin: dx={dx}, dy={dy}"))));
+    }
     let cfg = RasterConfig {
         cols,
         rows,
@@ -188,6 +192,9 @@ fn read_dsrb(path: &str) -> Result<Raster> {
     let south = read_f64_le_at(&hdr, &mut off)?;
     let dx = read_f64_le_at(&hdr, &mut off)?;
     let dy = read_f64_le_at(&hdr, &mut off)?;
+    if !west.is_finite() || !south.is_finite() || !dx.is_finite() || dx <= 0.0 || !dy.is_finite() || dy <= 0.0 {
+        return Err(Error::Raster(RasterError::CorruptData(format!("invalid DSRB grid spacing/origin: dx={dx}, dy={dy}"))));
+    }
     let _zmin = read_f64_le_at(&hdr, &mut off)?;
     let _zmax = read_f64_le_at(&hdr, &mut off)?;
     let _rotation = read_f64_le_at(&hdr, &mut off)?;
@@ -228,8 +235,8 @@ fn read_dsrb(path: &str) -> Result<Raster> {
         }
     }
 
-    // Surfer 7 GRID `xLL`/`yLL` are lower-left node (cell-center) coordinates, matching GDAL's
-    // GS7BG driver. Shift by half a cell to outer-edge `x_min`/`y_min`.
+    // Surfer 7 GRID `xLL`/`yLL` are lower-left node (cell-center) coordinates (verified against
+    // GDAL 3.12.1 GS7BG). Shift by half a cell to outer-edge `x_min`/`y_min`.
     let cfg = RasterConfig {
         cols,
         rows,

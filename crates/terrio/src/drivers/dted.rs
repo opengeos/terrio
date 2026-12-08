@@ -16,8 +16,8 @@ const DSI_SIZE: usize = 648;
 const ACC_SIZE: usize = 2700;
 const HEADER_SIZE: usize = UHL_SIZE + DSI_SIZE + ACC_SIZE;
 
-const DTED_VOID: i16 = -32767;
-const DTED_NULL: i16 = i16::MIN;
+const DTED_VOID_MAG: u16 = 0xFFFF; // -32767 in MIL-PRF-89020B sign-magnitude
+const DTED_NEG_ZERO: u16 = 0x8000; // -0 sentinel in sign-magnitude
 const NODATA: f64 = -32768.0;
 
 /// Read a DTED elevation file (`.dt0`, `.dt1`, or `.dt2`).
@@ -79,8 +79,16 @@ pub(crate) fn read(path: &str) -> RasterResult<Raster> {
 
         for lat_idx in 0..num_rows {
             let off = 8 + lat_idx * 2;
-            let raw_elev = i16::from_be_bytes([rec[off], rec[off + 1]]);
-            let z = if raw_elev == DTED_VOID || raw_elev == DTED_NULL { NODATA } else { raw_elev as f64 };
+            // MIL-PRF-89020B stores elevations as 16-bit big-endian sign-magnitude
+            // (bit 15 = sign, bits 14..0 = magnitude; 0xFFFF = void, matching GDAL 3.12.1).
+            let raw_u16 = u16::from_be_bytes([rec[off], rec[off + 1]]);
+            let z = if raw_u16 == DTED_VOID_MAG || raw_u16 == DTED_NEG_ZERO {
+                NODATA
+            } else if raw_u16 & 0x8000 != 0 {
+                -((raw_u16 & 0x7FFF) as i32) as f64
+            } else {
+                (raw_u16 & 0x7FFF) as f64
+            };
             let raster_row = num_rows - 1 - lat_idx;
             data[raster_row * num_cols + col] = z;
         }
@@ -170,8 +178,13 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
         for lat_idx in 0..rows {
             let raster_row = (rows - 1 - lat_idx) as isize;
             let z = raster.get(0, raster_row, col as isize);
-            let elev: i16 = if z == raster.nodata || z.is_nan() { DTED_VOID } else { z.round().clamp(-32766.0, 32767.0) as i16 };
-            rec_payload.extend_from_slice(&elev.to_be_bytes());
+            let encoded: u16 = if z == raster.nodata || z.is_nan() {
+                DTED_VOID_MAG
+            } else {
+                let rounded = z.round().clamp(-32766.0, 32767.0) as i32;
+                if rounded < 0 { 0x8000 | ((-rounded) as u16) } else { rounded as u16 }
+            };
+            rec_payload.extend_from_slice(&encoded.to_be_bytes());
         }
         let block_bytes = block_count.to_be_bytes();
         // MIL-PRF-89020B checksum: algebraic sum of sentinel, 3-byte block count, and payload.
@@ -191,7 +204,7 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
 }
 
 /// Parse an 8-byte MIL-PRF-89020B UHL coordinate (`DDDMMSSH`, used for both longitude in
-/// `uhl[4..12]` and latitude in `uhl[12..20]`, matching GDAL's DTED driver).
+/// `uhl[4..12]` and latitude in `uhl[12..20]`, verified against GDAL 3.12.1).
 fn parse_dted_coord(bytes: &[u8]) -> RasterResult<f64> {
     if bytes.len() < 8 {
         return Err(RasterError::CorruptData("DTED: coordinate field too short".into()));
@@ -275,7 +288,8 @@ mod tests {
             crs: CrsInfo { epsg: Some(4326), ..Default::default() },
             ..Default::default()
         };
-        let raster = Raster::from_data(cfg, vec![100.0, 200.0, 300.0, 400.0, 500.0, 600.0]).unwrap();
+        // Includes positive (250), negative (-100 -> 0x8064), and void (NODATA -> 0xFFFF).
+        let raster = Raster::from_data(cfg, vec![250.0, 200.0, NODATA, 400.0, -100.0, 600.0]).unwrap();
         write(&raster, dt1_path.to_str().unwrap()).unwrap();
         let loaded = read(dt1_path.to_str().unwrap()).unwrap();
         assert_eq!((loaded.cols, loaded.rows, loaded.crs.epsg), (2, 3, Some(4326)));
@@ -283,9 +297,14 @@ mod tests {
         assert!((loaded.y_min - raster.y_min).abs() < 1e-12);
         assert!((loaded.cell_size_x - raster.cell_size_x).abs() < 1e-12);
         assert!((loaded.cell_size_y.abs() - raster.cell_size_y.abs()).abs() < 1e-12);
-        // Verify MIL-PRF-89020B checksum includes sentinel 0xAA, 3-byte block count, and payload.
+        // Verify MIL-PRF-89020B sign-magnitude bytes and checksum.
         let bytes = std::fs::read(&dt1_path).unwrap();
         let rec_len = 12 + 3 * 2;
+        // Column 0 south-to-north: row 2 (-100 -> 0x8064), row 1 (void -> 0xFFFF), row 0 (250 -> 0x00FA).
+        let rec0 = &bytes[HEADER_SIZE..HEADER_SIZE + rec_len];
+        assert_eq!(u16::from_be_bytes([rec0[8], rec0[9]]), 0x8064);
+        assert_eq!(u16::from_be_bytes([rec0[10], rec0[11]]), 0xFFFF);
+        assert_eq!(u16::from_be_bytes([rec0[12], rec0[13]]), 0x00FA);
         for col in 0..2 {
             let rec = &bytes[HEADER_SIZE + col * rec_len..HEADER_SIZE + (col + 1) * rec_len];
             let expected: u32 = rec[..rec_len - 4].iter().map(|&b| u32::from(b)).sum();
@@ -294,7 +313,7 @@ mod tests {
         }
         for row in 0..3isize {
             for col in 0..2isize {
-                assert!((loaded.get(0, row, col) - raster.get(0, row, col)).abs() < 1.0);
+                assert_eq!(loaded.get(0, row, col), raster.get(0, row, col));
             }
         }
     }
