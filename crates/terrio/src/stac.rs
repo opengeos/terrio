@@ -930,25 +930,94 @@ pub(crate) fn resolve_href(base: &str, href: &str) -> String {
         } else {
             format!("{scheme}://{authority}/{}{href_tail}", parts.join("/"))
         };
-    } else if href.starts_with('/') || std::path::Path::new(href).is_absolute() {
+    } else if href.starts_with('/') || is_windows_drive_path(href) || href.starts_with(r"\\") || std::path::Path::new(href).is_absolute() {
         return href.to_string();
     }
-    let dir = base.split(['?', '#']).next().unwrap_or(base);
-    let dir = match dir.rfind(['/', '\\']) {
-        Some(i) => &dir[..i],
-        None => "",
+    if let Some(after_prefix) = base.strip_prefix(r"\\?\") {
+        let rest = after_prefix.split(['?', '#']).next().unwrap_or(after_prefix);
+        let dir = match rest.rfind(['/', '\\']) {
+            Some(i) => &rest[..i],
+            None => "",
+        };
+        let mut parts: Vec<&str> = if dir.is_empty() { Vec::new() } else { dir.split(['/', '\\']).collect() };
+        let root_len = if parts.first().is_some_and(|p| p.eq_ignore_ascii_case("UNC")) { 3 } else { 1 };
+        for seg in href.split(['/', '\\']) {
+            match seg {
+                "." | "" => {}
+                ".." if parts.len() > root_len && parts.last() != Some(&"..") => {
+                    parts.pop();
+                }
+                ".." if parts.len() <= root_len => {}
+                s => parts.push(s),
+            }
+        }
+        return format!(r"\\?\{}", parts.join(r"\"));
+    }
+    let base_clean = base.split(['?', '#']).next().unwrap_or(base);
+    if let Some(rest) = base_clean.strip_prefix(r"\\") {
+        let dir = match rest.rfind(['/', '\\']) {
+            Some(i) => &rest[..i],
+            None => "",
+        };
+        let mut parts: Vec<&str> = if dir.is_empty() { Vec::new() } else { dir.split(['/', '\\']).collect() };
+        for seg in href.split(['/', '\\']) {
+            match seg {
+                "." | "" => {}
+                ".." if parts.len() > 2 && parts.last() != Some(&"..") => {
+                    parts.pop();
+                }
+                ".." if parts.len() <= 2 => {}
+                s => parts.push(s),
+            }
+        }
+        return format!(r"\\{}", parts.join(r"\"));
+    }
+    let split_backslash = cfg!(windows) || is_windows_drive_path(base_clean);
+    let dir = if split_backslash {
+        match base_clean.rfind(['/', '\\']) {
+            Some(i) => &base_clean[..i],
+            None => "",
+        }
+    } else {
+        match base_clean.rfind('/') {
+            Some(i) => &base_clean[..i],
+            None => "",
+        }
     };
-    let mut parts: Vec<&str> = if dir.is_empty() { Vec::new() } else { dir.split('/').collect() };
-    for seg in href.split('/') {
+    let mut parts: Vec<&str> = if dir.is_empty() {
+        Vec::new()
+    } else if split_backslash {
+        dir.split(['/', '\\']).collect()
+    } else {
+        dir.split('/').collect()
+    };
+    let has_root = is_windows_drive_path(base_clean) || base_clean.starts_with('/');
+    fn apply<'a>(parts: &mut Vec<&'a str>, seg: &'a str, has_root: bool) {
         match seg {
             "." | "" => {}
             ".." if parts.len() > 1 && parts.last() != Some(&"..") => {
                 parts.pop();
             }
+            ".." if has_root && parts.len() == 1 => {}
             s => parts.push(s),
         }
     }
+    if split_backslash {
+        for seg in href.split(['/', '\\']) {
+            apply(&mut parts, seg, has_root);
+        }
+    } else {
+        for seg in href.split('/') {
+            apply(&mut parts, seg, has_root);
+        }
+    }
     parts.join("/")
+}
+
+/// Whether `path` starts with a Windows drive prefix such as `C:/` or `C:\`.
+fn is_windows_drive_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')
 }
 
 /// What kind of STAC document a JSON value is.
@@ -4684,5 +4753,23 @@ mod tests {
         // Empty segments of the base path are kept.
         assert_eq!(resolve_href("s3://bucket/a//item.json", "data.tif"), "s3://bucket/a//data.tif");
         assert_eq!(resolve_href("https://host/item.json", "data.tif"), "https://host/data.tif");
+    }
+
+    #[test]
+    fn resolve_href_handles_windows_mixed_and_verbatim_paths() {
+        assert_eq!(resolve_href(r"C:/runs/unit\out\c.vrt", "../library/a.tif"), "C:/runs/unit/library/a.tif");
+        assert_eq!(resolve_href(r"C:\runs\unit\out\c.vrt", r"..\library\a.tif"), "C:/runs/unit/library/a.tif");
+        assert_eq!(resolve_href(r"C:/runs/c.vrt", "../../outside.tif"), "C:/outside.tif");
+        assert_eq!(resolve_href(r"\\?\C:\runs\unit\out\c.vrt", "../library/a.tif"), r"\\?\C:\runs\unit\library\a.tif");
+        assert_eq!(resolve_href(r"\\server\share\unit\out\c.vrt", "../library/a.tif"), r"\\server\share\unit\library\a.tif");
+        assert_eq!(resolve_href(r"\\server\share\out\c.vrt", "../../outside.tif"), r"\\server\share\outside.tif");
+        assert_eq!(resolve_href(r"C:/runs/unit\c.vrt", r"D:\other\a.tif"), r"D:\other\a.tif");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn resolve_href_preserves_unix_backslashes_in_posix_paths() {
+        assert_eq!(resolve_href(r"/tmp/dir\name/sub/c.vrt", "../a.tif"), r"/tmp/dir\name/a.tif");
+        assert_eq!(resolve_href(r"/tmp/a\b.vrt", "x.tif"), "/tmp/x.tif");
     }
 }
