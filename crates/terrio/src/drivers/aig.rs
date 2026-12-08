@@ -4,12 +4,17 @@
 //
 // Adapted from wbraster 0.2.1 src/formats/esri_binary.rs.
 
-//! Esri Binary Grid (`AIG`) workspace reader and writer.
+//! Esri Binary Grid (`AIG`) single-tile float32 workspace reader and writer.
+//!
+//! Supports the common single-tile big-endian float32 layout (`hdr.adf`, `dblbnd.adf`,
+//! `w001001.adf`, `w001001x.adf`, `sta.adf`, `prj.adf`); multi-tile and integer AIG workspaces
+//! are not supported.
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use super::esri_ascii_legacy::{MAX_PRJ_BYTES, read_bounded_text};
 use crate::raster::{CrsInfo, DataType, Raster, RasterConfig, RasterError, RasterResult};
 
 const HDR_ADF_MAGIC: [u8; 8] = [0x00, 0x00, 0x27, 0x0A, 0xFF, 0xFF, 0xFB, 0xF8];
@@ -100,8 +105,15 @@ fn read_f64_be(buf: &[u8], offset: usize) -> RasterResult<f64> {
     Ok(f64::from_be_bytes(bytes))
 }
 
+fn read_prefix(path: &str, max_bytes: u64) -> RasterResult<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut buf = Vec::with_capacity(max_bytes as usize);
+    file.take(max_bytes).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 fn read_hdr_adf(path: &str) -> RasterResult<HdrAdf> {
-    let buf = fs::read(path)?;
+    let buf = read_prefix(path, 64)?;
     if buf.len() < 50 {
         return Err(RasterError::CorruptData(format!("hdr.adf too short ({} bytes)", buf.len())));
     }
@@ -117,7 +129,7 @@ fn read_hdr_adf(path: &str) -> RasterResult<HdrAdf> {
 
 fn read_dblbnd(dir: &str) -> RasterResult<(f64, f64, f64, f64)> {
     let path = format!("{dir}/dblbnd.adf");
-    let buf = fs::read(&path)?;
+    let buf = read_prefix(&path, 32)?;
     if buf.len() < 32 {
         return Err(RasterError::CorruptData(format!("dblbnd.adf too short ({} bytes)", buf.len())));
     }
@@ -126,9 +138,9 @@ fn read_dblbnd(dir: &str) -> RasterResult<(f64, f64, f64, f64)> {
 
 fn read_prj_adf(dir: &str) -> CrsInfo {
     let path = format!("{dir}/prj.adf");
-    match fs::read_to_string(&path) {
-        Ok(wkt) if !wkt.trim().is_empty() => CrsInfo::from_wkt(wkt.trim()),
-        _ => CrsInfo::default(),
+    match read_bounded_text(Path::new(&path), MAX_PRJ_BYTES) {
+        Some(wkt) => CrsInfo::from_wkt(wkt),
+        None => CrsInfo::default(),
     }
 }
 

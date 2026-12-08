@@ -8,10 +8,13 @@
 //! `TERRIO_WBRASTER_FALLBACK=YES` path) and shared text/path helpers for legacy raster drivers.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 
 use crate::raster::{CrsInfo, DataType, Raster, RasterConfig, RasterError, RasterResult};
+
+/// Maximum size of a `.prj` sidecar read by legacy raster drivers (1 MiB).
+pub(crate) const MAX_PRJ_BYTES: u64 = 1024 * 1024;
 
 // ─── Shared helpers ───────────────────────────────────────────────────────────
 
@@ -84,6 +87,8 @@ pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster>
     let mut xll_is_corner = true;
     let mut yll_is_corner = true;
     let mut cell_size: Option<f64> = None;
+    let mut dx: Option<f64> = None;
+    let mut dy: Option<f64> = None;
     let mut nodata: f64 = -9999.0;
     let mut data: Vec<f64> = Vec::new();
 
@@ -125,6 +130,8 @@ pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster>
                     yll_is_corner = false;
                 }
                 "cellsize" => cell_size = Some(parse_f64(&key, &val)?),
+                "dx" => dx = Some(parse_f64(&key, &val)?),
+                "dy" => dy = Some(parse_f64(&key, &val)?),
                 "nodata_value" | "nodata" => nodata = parse_f64(&key, &val)?,
                 _ => {}
             }
@@ -133,12 +140,18 @@ pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster>
 
     let cols = cols.ok_or_else(|| RasterError::MissingField("ncols".into()))?;
     let rows = rows.ok_or_else(|| RasterError::MissingField("nrows".into()))?;
-    let cs = cell_size.ok_or_else(|| RasterError::MissingField("cellsize".into()))?;
+    let (cs_x, cs_y) = match cell_size {
+        Some(cs) => (cs, cs),
+        None => (
+            dx.ok_or_else(|| RasterError::MissingField("cellsize".into()))?,
+            dy.ok_or_else(|| RasterError::MissingField("cellsize".into()))?,
+        ),
+    };
     let xll = xll.ok_or_else(|| RasterError::MissingField("xllcorner/xllcenter".into()))?;
     let yll = yll.ok_or_else(|| RasterError::MissingField("yllcorner/yllcenter".into()))?;
 
-    let x_min = if xll_is_corner { xll } else { xll - cs * 0.5 };
-    let y_min = if yll_is_corner { yll } else { yll - cs * 0.5 };
+    let x_min = if xll_is_corner { xll } else { xll - cs_x * 0.5 };
+    let y_min = if yll_is_corner { yll } else { yll - cs_y * 0.5 };
 
     if cols == 0 || rows == 0 {
         return Err(RasterError::InvalidDimensions { cols, rows });
@@ -173,8 +186,19 @@ pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster>
         CrsInfo::default()
     };
 
-    let cfg =
-        RasterConfig { cols, rows, x_min, y_min, cell_size: cs, nodata, data_type: DataType::F64, crs, metadata, ..Default::default() };
+    let cfg = RasterConfig {
+        cols,
+        rows,
+        x_min,
+        y_min,
+        cell_size: cs_x,
+        cell_size_y: Some(cs_y),
+        nodata,
+        data_type: DataType::F64,
+        crs,
+        metadata,
+        ..Default::default()
+    };
     Raster::from_data(cfg, data)
 }
 
@@ -187,7 +211,12 @@ pub(crate) fn write_to<W: Write>(w: &mut W, raster: &Raster) -> RasterResult<()>
     writeln!(w, "nrows         {}", raster.rows)?;
     writeln!(w, "xllcorner     {}", format_float(raster.x_min, 10))?;
     writeln!(w, "yllcorner     {}", format_float(raster.y_min, 10))?;
-    writeln!(w, "cellsize      {}", format_float(raster.cell_size_x, 10))?;
+    if (raster.cell_size_x - raster.cell_size_y).abs() <= 1e-10 * raster.cell_size_x.abs() {
+        writeln!(w, "cellsize      {}", format_float(raster.cell_size_x, 10))?;
+    } else {
+        writeln!(w, "dx            {}", format_float(raster.cell_size_x, 10))?;
+        writeln!(w, "dy            {}", format_float(raster.cell_size_y, 10))?;
+    }
     writeln!(w, "NODATA_value  {}", format_float(raster.nodata, 6))?;
 
     for row in 0..raster.rows {
@@ -205,7 +234,8 @@ pub(crate) fn write_to<W: Write>(w: &mut W, raster: &Raster) -> RasterResult<()>
     Ok(())
 }
 
-fn parse_usize(field: &str, val: &str) -> RasterResult<usize> {
+/// Parse a `usize` header field, attaching the field name on failure.
+pub(crate) fn parse_usize(field: &str, val: &str) -> RasterResult<usize> {
     val.trim().parse::<usize>().map_err(|_| RasterError::ParseError {
         field: field.into(),
         value: val.into(),
@@ -213,7 +243,8 @@ fn parse_usize(field: &str, val: &str) -> RasterResult<usize> {
     })
 }
 
-fn parse_f64(field: &str, val: &str) -> RasterResult<f64> {
+/// Parse an `f64` header field, attaching the field name on failure.
+pub(crate) fn parse_f64(field: &str, val: &str) -> RasterResult<f64> {
     val.trim().parse::<f64>().map_err(|_| RasterError::ParseError {
         field: field.into(),
         value: val.into(),
@@ -229,10 +260,68 @@ fn parse_data_line(line: &str, buf: &mut Vec<f64>) -> RasterResult<()> {
     Ok(())
 }
 
-fn read_prj_sidecar(source: &str) -> Option<String> {
+/// Read up to `limit` bytes from a UTF-8 text sidecar, returning `None` if missing, empty,
+/// non-UTF-8, or oversized.
+pub(crate) fn read_bounded_text(path: &Path, limit: u64) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+}
+
+/// Read a `.prj` sidecar next to `source` with a bounded read.
+pub(crate) fn read_prj_sidecar(source: &str) -> Option<String> {
     if source.trim().is_empty() {
         return None;
     }
     let prj_path = with_extension(source, "prj");
-    std::fs::read_to_string(prj_path).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    read_bounded_text(Path::new(&prj_path), MAX_PRJ_BYTES)
+}
+
+/// Write a `.prj` sidecar next to `path`, preferring `metadata_key` over `raster.crs.wkt`.
+pub(crate) fn write_prj_sidecar(raster: &Raster, path: &str, metadata_key: &str) -> RasterResult<()> {
+    let prj_text =
+        raster.metadata.iter().find(|(k, _)| k.eq_ignore_ascii_case(metadata_key)).map(|(_, v)| v.as_str()).or(raster.crs.wkt.as_deref());
+
+    if let Some(text) = prj_text {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            let prj_path = with_extension(path, "prj");
+            std::fs::write(prj_path, trimmed)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn non_square_cells_roundtrip_via_dx_dy() {
+        let cfg = RasterConfig {
+            cols: 2,
+            rows: 2,
+            x_min: 10.0,
+            y_min: 20.0,
+            cell_size: 2.0,
+            cell_size_y: Some(5.0),
+            nodata: -9999.0,
+            data_type: DataType::F64,
+            ..Default::default()
+        };
+        let r = Raster::from_data(cfg, vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+        let mut buf = Vec::new();
+        write_to(&mut buf, &r).unwrap();
+        let text = std::str::from_utf8(&buf).unwrap();
+        assert!(text.contains("dx") && text.contains("dy"), "{text}");
+        let r2 = parse(Cursor::new(buf), "").unwrap();
+        assert_eq!((r2.cell_size_x, r2.cell_size_y), (2.0, 5.0));
+    }
 }

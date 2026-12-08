@@ -114,14 +114,24 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
 
     let cols = raster.cols;
     let rows = raster.rows;
+    if cols == 0 || rows == 0 || cols > 9999 || rows > 9999 {
+        return Err(RasterError::InvalidDimensions { cols, rows });
+    }
     let cs = raster.cell_size_x;
     let lat_cs = raster.cell_size_y.abs();
 
     let lon_sw = raster.x_min + cs * 0.5;
     let lat_sw = raster.y_min + lat_cs * 0.5;
 
-    let lon_interval_tenths = (cs * 36000.0).round() as u32;
-    let lat_interval_tenths = (lat_cs * 36000.0).round() as u32;
+    let lon_interval_f = (cs * 36000.0).round();
+    let lat_interval_f = (lat_cs * 36000.0).round();
+    if !(1.0..=9999.0).contains(&lon_interval_f) || !(1.0..=9999.0).contains(&lat_interval_f) {
+        return Err(RasterError::CorruptData(format!(
+            "DTED arc intervals out of 4-digit range [1, 9999] tenths of arc-seconds: lon={lon_interval_f}, lat={lat_interval_f}"
+        )));
+    }
+    let lon_interval_tenths = lon_interval_f as u32;
+    let lat_interval_tenths = lat_interval_f as u32;
 
     let file = File::create(path)?;
     let mut w = BufWriter::with_capacity((HEADER_SIZE + cols * (12 + rows * 2)).max(65536), file);
@@ -176,6 +186,9 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
 fn parse_dted_coord(bytes: &[u8]) -> RasterResult<f64> {
     if bytes.len() < 8 {
         return Err(RasterError::CorruptData("DTED: coordinate field too short".into()));
+    }
+    if !bytes[..8].is_ascii() {
+        return Err(RasterError::CorruptData("DTED: coordinate field not valid ASCII".into()));
     }
     let s = std::str::from_utf8(&bytes[..8]).map_err(|_| RasterError::CorruptData("DTED: coordinate field not valid ASCII".into()))?;
     let deg: f64 = s[0..3].trim().parse().map_err(|_| RasterError::ParseError {
@@ -262,5 +275,26 @@ mod tests {
                 assert!((loaded.get(0, row, col) - raster.get(0, row, col)).abs() < 1.0);
             }
         }
+    }
+
+    #[test]
+    fn non_ascii_coord_returns_error_without_panicking() {
+        // Multi-byte UTF-8 puts byte index 3 inside 'é'.
+        assert!(matches!(parse_dted_coord("12é4567".as_bytes()), Err(RasterError::CorruptData(_))));
+    }
+
+    #[test]
+    fn write_rejects_oversized_dimensions_and_intervals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.dt1");
+        let cfg = RasterConfig { cols: 10_000, rows: 1, cell_size: 10.0 / 36000.0, data_type: DataType::I16, ..Default::default() };
+        let r = Raster::new(cfg);
+        assert!(matches!(write(&r, path.to_str().unwrap()), Err(RasterError::InvalidDimensions { cols: 10_000, rows: 1 })));
+        assert!(!path.exists());
+
+        let cfg = RasterConfig { cols: 2, rows: 2, cell_size: 1.0, data_type: DataType::I16, ..Default::default() };
+        let r = Raster::new(cfg);
+        assert!(matches!(write(&r, path.to_str().unwrap()), Err(RasterError::CorruptData(_))));
+        assert!(!path.exists());
     }
 }

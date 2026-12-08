@@ -9,7 +9,7 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 
-use super::esri_ascii_legacy::{format_float, with_extension, wkt_like};
+use super::esri_ascii_legacy::{format_float, parse_f64, parse_usize, read_prj_sidecar, wkt_like, write_prj_sidecar};
 use crate::raster::{CrsInfo, DataType, Raster, RasterConfig, RasterError, RasterResult};
 
 /// Read a GRASS ASCII raster from `path`.
@@ -137,10 +137,13 @@ fn parse_with_source<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster
 
 /// Write a GRASS ASCII raster to `path`.
 pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
+    if raster.bands != 1 {
+        return Err(RasterError::UnsupportedDataType("GRASS ASCII writer currently supports single-band rasters only".into()));
+    }
     let file = File::create(path)?;
     let mut writer = BufWriter::with_capacity(256 * 1024, file);
     write_to(&mut writer, raster)?;
-    write_prj_sidecar(raster, path)
+    write_prj_sidecar(raster, path, "grass_ascii_prj_text")
 }
 
 /// Write GRASS ASCII raster text to any writer.
@@ -184,48 +187,6 @@ fn write_to<W: Write>(w: &mut W, raster: &Raster) -> RasterResult<()> {
     Ok(())
 }
 
-fn parse_usize(field: &str, val: &str) -> RasterResult<usize> {
-    val.trim().parse::<usize>().map_err(|_| RasterError::ParseError {
-        field: field.into(),
-        value: val.into(),
-        expected: "positive integer".into(),
-    })
-}
-
-fn parse_f64(field: &str, val: &str) -> RasterResult<f64> {
-    val.trim().parse::<f64>().map_err(|_| RasterError::ParseError {
-        field: field.into(),
-        value: val.into(),
-        expected: "floating-point number".into(),
-    })
-}
-
-fn read_prj_sidecar(source: &str) -> Option<String> {
-    if source.trim().is_empty() {
-        return None;
-    }
-    let prj_path = with_extension(source, "prj");
-    std::fs::read_to_string(prj_path).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-}
-
-fn write_prj_sidecar(raster: &Raster, path: &str) -> RasterResult<()> {
-    let prj_text = raster
-        .metadata
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("grass_ascii_prj_text"))
-        .map(|(_, v)| v.as_str())
-        .or(raster.crs.wkt.as_deref());
-
-    if let Some(text) = prj_text {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            let prj_path = with_extension(path, "prj");
-            std::fs::write(prj_path, trimmed)?;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +222,14 @@ type: float
         assert_eq!((r2.cols, r2.rows), (r.cols, r.rows));
         assert_eq!(r2.get(0, 2, 3), 12.0);
         assert!(r2.is_nodata(r2.get(0, 1, 1)));
+    }
+
+    #[test]
+    fn multiband_write_fails_without_creating_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multi.txt");
+        let r = Raster::new(RasterConfig { cols: 2, rows: 2, bands: 2, data_type: DataType::F32, ..Default::default() });
+        assert!(matches!(write(&r, path.to_str().unwrap()), Err(RasterError::UnsupportedDataType(_))));
+        assert!(!path.exists());
     }
 }

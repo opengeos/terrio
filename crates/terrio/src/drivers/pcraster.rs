@@ -9,7 +9,7 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
-use super::esri_ascii_legacy::{with_extension, wkt_like};
+use super::esri_ascii_legacy::{read_prj_sidecar, wkt_like, write_prj_sidecar};
 use crate::raster::{CrsInfo, DataType, Raster, RasterConfig, RasterError, RasterResult};
 
 const CSF_SIG: &str = "RUU CROSS SYSTEM MAP FORMAT";
@@ -111,7 +111,7 @@ pub(crate) fn read(path: &str) -> RasterResult<Raster> {
     if rows == 0 || cols == 0 {
         return Err(RasterError::InvalidDimensions { cols, rows });
     }
-    if cell_size <= 0.0 {
+    if !(cell_size > 0.0 && cell_size.is_finite()) {
         return Err(RasterError::CorruptData(format!("invalid PCRaster cell size: {cell_size}")));
     }
 
@@ -212,6 +212,12 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
     if raster.bands != 1 {
         return Err(RasterError::UnsupportedDataType("PCRaster writer currently supports single-band rasters only".into()));
     }
+    if (raster.cell_size_x - raster.cell_size_y).abs() > 1e-10 * raster.cell_size_x.abs() {
+        return Err(RasterError::UnsupportedDataType(format!(
+            "PCRaster requires square cells, got {} x {}",
+            raster.cell_size_x, raster.cell_size_y
+        )));
+    }
 
     let profile = choose_write_profile(raster)?;
     validate_write_profile(profile)?;
@@ -274,30 +280,7 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
     }
 
     w.flush()?;
-    write_prj_sidecar(raster, path)
-}
-
-fn read_prj_sidecar(path: &str) -> Option<String> {
-    let prj_path = with_extension(path, "prj");
-    std::fs::read_to_string(prj_path).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-}
-
-fn write_prj_sidecar(raster: &Raster, path: &str) -> RasterResult<()> {
-    let prj_text = raster
-        .metadata
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("pcraster_prj_text"))
-        .map(|(_, v)| v.as_str())
-        .or(raster.crs.wkt.as_deref());
-
-    if let Some(text) = prj_text {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            let prj_path = with_extension(path, "prj");
-            std::fs::write(prj_path, trimmed)?;
-        }
-    }
-    Ok(())
+    write_prj_sidecar(raster, path, "pcraster_prj_text")
 }
 
 fn has_csf_signature(bytes: &[u8]) -> bool {
@@ -583,5 +566,27 @@ mod tests {
         assert_eq!(r2.data_type, DataType::U8);
         assert_eq!(r2.get(0, 0, 0), 1.0);
         assert!(r2.is_nodata(r2.get(0, 0, 2)));
+    }
+
+    #[test]
+    fn rejects_nan_cell_size_and_non_square_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RasterConfig { cols: 2, rows: 2, cell_size: 1.0, cell_size_y: Some(2.0), data_type: DataType::F32, ..Default::default() };
+        let r = Raster::new(cfg);
+        let non_square = dir.path().join("non_square.map");
+        assert!(matches!(write(&r, non_square.to_str().unwrap()), Err(RasterError::UnsupportedDataType(_))));
+        assert!(!non_square.exists());
+
+        // Write a valid file, then overwrite its cell_size header field with NaN.
+        let ok =
+            Raster::from_data(RasterConfig { cols: 1, rows: 1, cell_size: 1.0, data_type: DataType::F32, ..Default::default() }, vec![1.0])
+                .unwrap();
+        let nan_path = dir.path().join("nan_cellsize.map");
+        write(&ok, nan_path.to_str().unwrap()).unwrap();
+        let mut bytes = std::fs::read(&nan_path).unwrap();
+        // Second header starts at 64: value_scale(2) + cell_repr(2) + min(8) + max(8) + x_ul(8) + y_ul(8) + rows(4) + cols(4) = 44 -> offset 108.
+        bytes[108..116].copy_from_slice(&f64::NAN.to_le_bytes());
+        std::fs::write(&nan_path, &bytes).unwrap();
+        assert!(matches!(read(nan_path.to_str().unwrap()), Err(RasterError::CorruptData(_))));
     }
 }
