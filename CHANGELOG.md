@@ -22,17 +22,22 @@
 
 ### Features
 
-- Zarr writes accept GDAL's `ZLIB_LEVEL` and `GZIP_LEVEL` (1–9, default 6) and `ZSTD_LEVEL`
-  (1–22, default 1) creation options in v2 and v3, compressing with the chosen level (without the
-  `libzstd` feature, `ZSTD_LEVEL` above 4 compresses at level 4 while recording the requested
-  level) and recording it in array metadata as GDAL 3.13.3 writes it (#1578).
-- Python `terrio.convert` to a GeoTIFF or COG now streams inputs read by window (GeoTIFF,
-  JPEG 2000, PNG, JPEG, ERDAS Imagine, VRT, and raw layouts) a strip of rows at a time via
-  `terrio::open_raster_by_window`, matching `terrio convert`, keeping the input's mask and leaving
-  ungeoreferenced inputs without a geotransform. Under a cgroup or `RLIMIT_RSS` memory limit,
-  streamed operations shrink strips to a sixteenth of usable memory (at least 1 MiB, still whole
-  block rows) and streamed GeoTIFF writes flush and `fdatasync` regular files incrementally to
-  stay within the memory cap (#1565).
+- Zarr writes accept GDAL's `ZLIB_LEVEL` and `GZIP_LEVEL` (1–9, default 6; `COMPRESS=ZLIB` is
+  supported only in v2, not v3) and `ZSTD_LEVEL` (1–22, default 1) creation options across v2 and
+  v3, compressing with the chosen level (without the `libzstd` feature, or on WebAssembly even with
+  `libzstd` enabled, the pure-Rust encoder compresses `ZSTD_LEVEL` above 4 at level 4 while
+  recording the requested level) and recording it in array metadata as GDAL 3.13.3 writes it
+  (#1578).
+- Plain Python `terrio.convert` calls to a GeoTIFF or COG now stream inputs read by window
+  (GeoTIFF, JPEG 2000, PNG, JPEG, ERDAS Imagine, VRT, and raw layouts) a strip of rows at a time
+  via `terrio::open_raster_by_window`, matching `terrio convert`, keeping the input's mask and
+  leaving ungeoreferenced inputs without a geotransform (passing `srcwin` or `overview` skips the
+  strip path and reads the selected window into memory, so a full-extent `srcwin` can load the
+  entire raster). Under a cgroup or `RLIMIT_RSS` memory limit, streamed operations shrink strips to
+  a sixteenth of usable memory (at least 1 MiB, still whole block rows) and streamed GeoTIFF writes
+  flush and `fdatasync` regular files incrementally to reduce working memory and dirty page-cache
+  use (this reduces memory pressure rather than guaranteeing total memory stays under the cap)
+  (#1565).
 - Added the standalone `terrio-crs` WebAssembly/npm package (`js/crs`), exposing terrio's
   coordinate reference system engine (`transformPoints`, `describeCrs`, `listCrs`, `crsToProjjson`,
   `crsToProj4`, `crsToProj4Gdal`, `crsToWkt1Strict`, `registerGrid`, `takeWarnings`, `version`,
