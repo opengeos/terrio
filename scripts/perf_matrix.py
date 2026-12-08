@@ -3777,8 +3777,6 @@ class VectorOps(_Operation):
         # features) are self-crossing lines GDAL splits; a report with another count is a change.
         "clip": ("line_noindex", "clip", 0.5, 1e-9),
         "buffer": ("line_noindex", "buffer", 5.0, 5e-4),  # metres, 8 segments a quadrant
-        # One polygon wholly inside the box (id 374002) loses a collinear vertex in terrio's clip:
-        # its WKB differs from GDAL's, its area does not, so the case is within its tolerance.
         "clip_polygons": ("poly_valid_noindex", "clip", 0.5, 1e-9),
         "buffer_polygons": ("poly_valid_noindex", "buffer", 5.0, 5e-4),
     }
