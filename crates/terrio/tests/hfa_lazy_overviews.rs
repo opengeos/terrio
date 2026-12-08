@@ -7,8 +7,8 @@ use std::path::Path;
 use terrio::formats::RasterDriver;
 use terrio::ops::Resampling;
 use terrio::ops::overview::{OverviewOptions, add_overviews};
+use terrio::raster::RasterData;
 use terrio::{DataType, LazyRaster, RasterDataset, ResampledReadOptions, Window, WindowOptions};
-use wbraster::raster::RasterData;
 
 /// Minimal pure-Rust HFA file builder for deterministic unit/integration tests without GDAL.
 struct HfaBuilder {
@@ -480,8 +480,8 @@ fn internal_rrd_and_ovr_overviews_and_order_match_gdal() {
     }
     // Create a matching GeoTIFF .ovr with terrio's own GeoTIFF writer + overviews.
     let ovr_path = dir.path().join("with_ovr.img.ovr");
-    let cfg = wbraster::RasterConfig { cols: 8, rows: 8, bands: 1, data_type: DataType::F32, ..Default::default() };
-    let ovr_raster = wbraster::Raster::from_data_native(cfg, RasterData::F32(vec![99.5; 64])).unwrap();
+    let cfg = terrio::raster::RasterConfig { cols: 8, rows: 8, bands: 1, data_type: DataType::F32, ..Default::default() };
+    let ovr_raster = terrio::raster::Raster::from_data_native(cfg, RasterData::F32(vec![99.5; 64])).unwrap();
     terrio::write_raster(
         &ovr_raster,
         ovr_path.to_str().unwrap(),

@@ -26,9 +26,9 @@ use super::vrt::SourceRead;
 use super::warp::KernelVersion;
 use super::{Grid, Resampling, convert_value, type_range};
 use crate::crs::SpatialRef;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, LazyRaster, RasterDataset, ResampledReadOptions, Result};
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// An input opened by the translate policy, preserving lazy window reads where available.
 pub enum OpenedRaster {
@@ -1170,7 +1170,7 @@ fn fix_windows(s: &mut [f64; 4], d: &mut [f64; 4], w: f64, h: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbraster::{Raster, RasterConfig};
+    use crate::raster::{Raster, RasterConfig};
 
     /// GDAL 3.12.1 rounds Byte bilinear reads before retyping; nearest UInt32 stays exact.
     #[test]
@@ -1323,7 +1323,7 @@ mod tests {
             cell_size_y: Some(10.0),
             nodata: -1.0,
             data_type: DataType::F32,
-            crs: wbraster::CrsInfo::from_epsg(32610),
+            crs: crate::raster::CrsInfo::from_epsg(32610),
             metadata: vec![],
         };
         let n = cols * rows;
@@ -1927,7 +1927,7 @@ mod tests {
             cell_size_y: Some(10.0),
             nodata: f64::NEG_INFINITY,
             data_type: DataType::F32,
-            crs: wbraster::CrsInfo::default(),
+            crs: crate::raster::CrsInfo::default(),
             metadata: vec![],
         };
         let mut data: Vec<f64> = (0..cols * rows).map(|i| (((i * 7919) % 1000) as f64 / 7.3) as f32 as f64).collect();
@@ -2010,7 +2010,7 @@ mod tests {
             cell_size_y: Some(1.0),
             nodata: -9999.0,
             data_type,
-            crs: wbraster::CrsInfo::from_epsg(32610),
+            crs: crate::raster::CrsInfo::from_epsg(32610),
             metadata: vec![],
         };
         let data = (0..96).map(|i| value(i % 12, i / 12)).collect();

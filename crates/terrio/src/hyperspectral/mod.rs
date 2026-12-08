@@ -21,14 +21,14 @@ use crate::crs::{SpatialRef, Transformer};
 use crate::dataset::fallible;
 use crate::formats::RasterDriver;
 use crate::multidim::{self, ArrayInfo, Dimension, Group};
+use crate::raster::CrsInfo;
+use crate::raster::RasterData;
 use crate::{DataType, Error, LazyRaster, Raster, RasterDataset, RasterWriteOptions, Result, Window, WindowOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
-use wbraster::CrsInfo;
-use wbraster::raster::RasterData;
 
 pub use glt::{Glt, build_emit_quality_mask, unpack_emit_band_mask};
 

@@ -1922,9 +1922,19 @@ for the reproducible extraction procedure.
 wbraster 0.2.1 (https://github.com/jblindsay/whitebox_next_gen)
 -------------------------------------------------------------------------------
 
-crates/terrio/src/drivers/declared_header.rs adapts header layouts from
-src/formats/dted.rs, pcraster.rs, esri_binary.rs and grass_ascii.rs;
-ASCII format detection adapts src/formats/mod.rs.
+Terrio files adapted from wbraster 0.2.1:
+  crates/terrio/src/raster/mod.rs (from src/raster.rs)
+  crates/terrio/src/raster/crs_info.rs (from src/crs_info.rs)
+  crates/terrio/src/raster/error.rs (from src/error.rs)
+  crates/terrio/src/drivers/aig.rs (from src/formats/esri_binary.rs)
+  crates/terrio/src/drivers/dted.rs (from src/formats/dted.rs)
+  crates/terrio/src/drivers/grass_ascii.rs (from src/formats/grass_ascii.rs)
+  crates/terrio/src/drivers/pcraster.rs (from src/formats/pcraster.rs)
+  crates/terrio/src/drivers/esri_ascii_legacy.rs (from src/formats/esri_ascii.rs and src/io_utils.rs)
+  crates/terrio/src/drivers/declared_header.rs (header layouts from
+    src/formats/dted.rs, pcraster.rs, esri_binary.rs and grass_ascii.rs;
+    ASCII format detection from src/formats/mod.rs)
+
 Copyright (c) 2024 Whitebox Geospatial Inc.
 Licensed under the MIT License (see LICENSES/MIT.txt).
 

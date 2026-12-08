@@ -43,12 +43,12 @@
 use crate::dataset::{VectorDataset, VectorOpenOptions, finish_vector};
 use crate::drivers::common;
 use crate::formats::{RasterDriver, VectorDriver};
+use crate::raster::RasterData;
 use crate::vfs::Location;
 use crate::{Dataset, Error, RasterDataset, Result};
 use gdal::raster::GdalDataType;
 use gdal::vector::{FieldValue as GdalValue, LayerAccess, LayerCaps, OGRFieldType, OGRwkbGeometryType};
 use gdal::{Dataset as GdalDataset, DatasetOptions, DriverManager, GdalOpenFlags, Metadata};
-use wbraster::raster::RasterData;
 use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer};
 
 /// The prefix that sends a path to GDAL rather than terrio's own drivers: `GDAL:file.hdf`.
@@ -126,20 +126,20 @@ pub fn write_raster(ds: &RasterDataset, path: &str, driver: &str, creation_optio
 }
 
 /// GDAL's complex type of a part type: `CInt16` for `Int16` parts...
-fn complex_type(t: wbraster::DataType) -> Option<gdal_sys::GDALDataType::Type> {
+fn complex_type(t: crate::raster::DataType) -> Option<gdal_sys::GDALDataType::Type> {
     use gdal_sys::GDALDataType::*;
     Some(match t {
-        wbraster::DataType::I16 => GDT_CInt16,
-        wbraster::DataType::I32 => GDT_CInt32,
-        wbraster::DataType::F32 => GDT_CFloat32,
-        wbraster::DataType::F64 => GDT_CFloat64,
+        crate::raster::DataType::I16 => GDT_CInt16,
+        crate::raster::DataType::I32 => GDT_CInt32,
+        crate::raster::DataType::F32 => GDT_CFloat32,
+        crate::raster::DataType::F64 => GDT_CFloat64,
         _ => return None,
     })
 }
 
 /// A MEM dataset of complex bands (`CInt16`... `CFloat64`) holding a raster's pairs of real and
 /// imaginary bands.
-fn complex_mem_dataset(r: &wbraster::Raster) -> Result<GdalDataset> {
+fn complex_mem_dataset(r: &crate::raster::Raster) -> Result<GdalDataset> {
     let t = complex_type(r.data_type).ok_or_else(|| Error::Unsupported(format!("complex bands of {:?} parts", r.data_type)))?;
     let bands = r.bands / 2;
     let mem = DriverManager::get_driver_by_name("MEM").map_err(gdal_err)?;
@@ -205,17 +205,17 @@ fn complex_mem_dataset(r: &wbraster::Raster) -> Result<GdalDataset> {
 }
 
 /// The GDAL read type and stored component type, including Float16 promotion to Float32.
-fn complex_read_type(t: gdal_sys::GDALDataType::Type) -> (gdal_sys::GDALDataType::Type, wbraster::DataType) {
+fn complex_read_type(t: gdal_sys::GDALDataType::Type) -> (gdal_sys::GDALDataType::Type, crate::raster::DataType) {
     use gdal_sys::GDALDataType::*;
     if t == GDT_CInt16 {
-        (GDT_CInt16, wbraster::DataType::I16)
+        (GDT_CInt16, crate::raster::DataType::I16)
     } else if t == GDT_CInt32 {
-        (GDT_CInt32, wbraster::DataType::I32)
+        (GDT_CInt32, crate::raster::DataType::I32)
     } else if t == GDT_CFloat64 {
-        (GDT_CFloat64, wbraster::DataType::F64)
+        (GDT_CFloat64, crate::raster::DataType::F64)
     } else {
         // CFloat16 too, read as CFloat32.
-        (GDT_CFloat32, wbraster::DataType::F32)
+        (GDT_CFloat32, crate::raster::DataType::F32)
     }
 }
 
@@ -272,7 +272,7 @@ fn read_complex(ds: &GdalDataset, t: gdal_sys::GDALDataType::Type, cols: usize, 
 /// Writes a raster with a GDAL driver, declaring `nodata`; pairs of bands as complex bands when
 /// `complex`.
 pub(crate) fn write_raster_with(
-    r: &wbraster::Raster,
+    r: &crate::raster::Raster,
     nodata: Option<f64>,
     complex: bool,
     path: &str,
@@ -285,7 +285,7 @@ pub(crate) fn write_raster_with(
 /// [`write_raster_with`], with a rotated or south-up geotransform in place of the raster's when
 /// `affine` is given.
 pub(crate) fn write_raster_gt(
-    r: &wbraster::Raster,
+    r: &crate::raster::Raster,
     nodata: Option<f64>,
     complex: bool,
     affine: Option<[f64; 6]>,
@@ -316,16 +316,16 @@ pub(crate) fn write_raster_gt(
         }};
     }
     let mut mem = match r.data_type {
-        wbraster::DataType::U8 => create!(u8, U8),
-        wbraster::DataType::I8 => create!(i8, I8),
-        wbraster::DataType::U16 => create!(u16, U16),
-        wbraster::DataType::I16 => create!(i16, I16),
-        wbraster::DataType::U32 => create!(u32, U32),
-        wbraster::DataType::I32 => create!(i32, I32),
-        wbraster::DataType::U64 => create!(u64, U64),
-        wbraster::DataType::I64 => create!(i64, I64),
-        wbraster::DataType::F32 => create!(f32, F32),
-        wbraster::DataType::F64 => create!(f64, F64),
+        crate::raster::DataType::U8 => create!(u8, U8),
+        crate::raster::DataType::I8 => create!(i8, I8),
+        crate::raster::DataType::U16 => create!(u16, U16),
+        crate::raster::DataType::I16 => create!(i16, I16),
+        crate::raster::DataType::U32 => create!(u32, U32),
+        crate::raster::DataType::I32 => create!(i32, I32),
+        crate::raster::DataType::U64 => create!(u64, U64),
+        crate::raster::DataType::I64 => create!(i64, I64),
+        crate::raster::DataType::F32 => create!(f32, F32),
+        crate::raster::DataType::F64 => create!(f64, F64),
     };
     finish_copy(&mut mem, r, nodata, affine, path, &target, creation_options)
 }
@@ -334,7 +334,7 @@ pub(crate) fn write_raster_gt(
 /// copies it with `target`.
 fn finish_copy(
     mem: &mut GdalDataset,
-    r: &wbraster::Raster,
+    r: &crate::raster::Raster,
     nodata: Option<f64>,
     affine: Option<[f64; 6]>,
     path: &str,
@@ -355,8 +355,8 @@ fn finish_copy(
         for b in 1..=mem.raster_count() {
             let mut band = mem.rasterband(b).map_err(gdal_err)?;
             match r.data_type {
-                wbraster::DataType::U64 => band.set_no_data_value_u64(Some(nodata as u64)),
-                wbraster::DataType::I64 => band.set_no_data_value_i64(Some(nodata as i64)),
+                crate::raster::DataType::U64 => band.set_no_data_value_u64(Some(nodata as u64)),
+                crate::raster::DataType::I64 => band.set_no_data_value_i64(Some(nodata as i64)),
                 _ => band.set_no_data_value(Some(nodata)),
             }
             .map_err(gdal_err)?;
@@ -929,7 +929,7 @@ fn raster_from(ds: &GdalDataset, path: &str) -> Result<RasterDataset> {
 }
 
 /// The CRS of a GDAL dataset.
-fn dataset_crs(ds: &GdalDataset) -> wbraster::CrsInfo {
+fn dataset_crs(ds: &GdalDataset) -> crate::raster::CrsInfo {
     ds.spatial_ref().ok().and_then(|srs| srs_to_crs(&srs)).unwrap_or_default()
 }
 
@@ -954,7 +954,7 @@ fn complex_raster_from(
 fn finish_raster(
     ds: &GdalDataset,
     first: &gdal::raster::RasterBand,
-    mut raster: wbraster::Raster,
+    mut raster: crate::raster::Raster,
     has_nodata: bool,
     complex: bool,
 ) -> Result<RasterDataset> {
@@ -988,7 +988,7 @@ fn finish_raster(
 
 /// terrio's CRS for a GDAL spatial reference: the EPSG code GDAL identifies (as `gdalsrsinfo -e`
 /// does), with GDAL's WKT; terrio's own identification when GDAL finds no code.
-fn srs_to_crs(srs: &gdal::spatial_ref::SpatialRef) -> Option<wbraster::CrsInfo> {
+fn srs_to_crs(srs: &gdal::spatial_ref::SpatialRef) -> Option<crate::raster::CrsInfo> {
     let wkt = srs.to_wkt().ok().filter(|w| !w.is_empty())?;
     let code = match (srs.auth_name().as_deref(), srs.auth_code()) {
         (Some("EPSG"), Ok(code)) => u32::try_from(code).ok(),
@@ -1001,10 +1001,10 @@ fn srs_to_crs(srs: &gdal::spatial_ref::SpatialRef) -> Option<wbraster::CrsInfo> 
     };
     Some(match code {
         Some(code) => {
-            let stored = wbraster::CrsInfo { epsg: Some(code), wkt: Some(wkt), proj4: None };
-            wbraster::CrsInfo { wkt: crate::crs::raster_crs_wkt(&stored), ..stored }
+            let stored = crate::raster::CrsInfo { epsg: Some(code), wkt: Some(wkt), proj4: None };
+            crate::raster::CrsInfo { wkt: crate::crs::raster_crs_wkt(&stored), ..stored }
         }
-        None => common::crs_from_text(&wkt).unwrap_or_else(|| wbraster::CrsInfo { wkt: Some(wkt), ..Default::default() }),
+        None => common::crs_from_text(&wkt).unwrap_or_else(|| crate::raster::CrsInfo { wkt: Some(wkt), ..Default::default() }),
     })
 }
 

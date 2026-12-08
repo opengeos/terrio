@@ -7,9 +7,9 @@
 
 use super::common::{self, Interleave, Layout, RawRaster};
 use crate::formats::RasterDriver;
+use crate::raster::{DataType, Raster};
 use crate::{Error, RasterDataset, Result};
 use std::path::Path;
-use wbraster::{DataType, Raster};
 
 /// Opens a SAGA grid through its `.sdat` or `.sgrd` file, reading only the `.sgrd` header now: its
 /// pixels are read by window.

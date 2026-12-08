@@ -22,10 +22,10 @@
 use crate::crs::SpatialRef;
 use crate::ops::sql::{Expression, field_index};
 use crate::pixel::Pixel;
+use crate::raster::RasterData;
+use crate::raster::{DataType, RasterConfig};
 use crate::{Error, RasterDataset, Result};
 use std::collections::{HashSet, TryReserveError};
-use wbraster::raster::RasterData;
-use wbraster::{DataType, RasterConfig};
 use wbvector::{Feature, FieldValue, Geometry, GeometryType, Layer};
 
 /// How burned values combine with what is already in the raster.

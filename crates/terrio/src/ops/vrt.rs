@@ -36,11 +36,11 @@ pub(crate) use virtual_raster::{declared_band_metadata, declared_dataset_metadat
 use super::{Grid, Resampling, common_type, convert_value, data_type_name, parse_data_type};
 use crate::crs::SpatialRef;
 use crate::formats::RasterDriver;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, RasterDataset, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// GDAL sourced bands use an integer flag; raw bands use CPLTestBool.
 pub(crate) fn relative_reference_flag(value: Option<&str>, raw: bool) -> bool {

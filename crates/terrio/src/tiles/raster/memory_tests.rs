@@ -7,7 +7,7 @@ use crate::tiles::pyramid::memory_tests::{TOO_WIDE, cannot_allocate, out_of_memo
 
 #[test]
 fn aligned_rows_too_large_to_allocate_are_errors() {
-    let cfg = wbraster::RasterConfig {
+    let cfg = crate::raster::RasterConfig {
         cols: 2,
         rows: 2,
         bands: 3,
@@ -17,7 +17,7 @@ fn aligned_rows_too_large_to_allocate_are_errors() {
         ..Default::default()
     };
     let data = RasterData::from_f64_vec(DataType::U8, vec![9.0; 12]);
-    let mut src = crate::LazyRaster::from(RasterDataset::new(wbraster::Raster::from_data_native(cfg, data).unwrap(), false));
+    let mut src = crate::LazyRaster::from(RasterDataset::new(crate::raster::Raster::from_data_native(cfg, data).unwrap(), false));
     for src_alpha in [false, true] {
         let mut rows = AlignedRows { src: &mut src, w: TOO_WIDE, dx: 0, dy: 0, data_bands: 3, src_alpha, next: 0 };
         cannot_allocate(&out_of_memory(rows.next_rows(1)));

@@ -8,8 +8,8 @@
 use terrio::crs::SpatialRef;
 use terrio::formats::RasterDriver;
 use terrio::hyperspectral::{OpenOptions, Sensor, WavelengthMethod, build_emit_quality_mask, open, unpack_emit_band_mask};
+use terrio::raster::RasterData;
 use terrio::{DataType, RasterConfig, RasterDataset, RasterWriteOptions, raster_from_data};
-use wbraster::raster::RasterData;
 
 fn write_test_geotiff(path: &std::path::Path, bands: usize, rows: usize, cols: usize, epsg: u32) {
     let mut vals = Vec::with_capacity(bands * rows * cols);

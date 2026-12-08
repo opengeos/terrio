@@ -16,7 +16,7 @@ pub enum Error {
     Io(#[from] std::io::Error),
     /// An error from a raster format driver.
     #[error("{0}")]
-    Raster(#[from] wbraster::RasterError),
+    Raster(#[from] crate::raster::RasterError),
     /// An error from a vector format driver.
     #[error("{0}")]
     Vector(#[from] wbvector::GeoError),

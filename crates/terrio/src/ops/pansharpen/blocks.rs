@@ -13,14 +13,14 @@
 //! Bounded working buffers shared by materialized and virtual pansharpening.
 use super::{PansharpenExtent, PansharpenNodata, PansharpenOptions, Plan, SourceLayout, SpectralBand, bad, process_aligned};
 use crate::ops::{BandView, Grid, build_raster};
+use crate::raster::RasterData;
 use crate::{RasterDataset, Result, Window};
-use wbraster::raster::RasterData;
 
 pub(crate) const BLOCK: usize = 512;
 
 /// Fallible typed output allocation, including capacity-overflow checks.
-pub(super) fn allocate(dtype: wbraster::DataType, count: usize) -> Result<RasterData> {
-    use wbraster::DataType;
+pub(super) fn allocate(dtype: crate::raster::DataType, count: usize) -> Result<RasterData> {
+    use crate::raster::DataType;
     Ok(match dtype {
         DataType::U8 => RasterData::U8(super::filled(count, 0u8)?),
         DataType::I8 => RasterData::I8(super::filled(count, 0i8)?),

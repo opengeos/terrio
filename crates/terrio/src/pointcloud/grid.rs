@@ -30,8 +30,8 @@
 //! within `window_size` cells, weighted by the inverse of the distance in cells.
 
 use super::PointCloud;
+use crate::raster::{DataType, Raster, RasterConfig};
 use crate::{Error, RasterDataset, Result};
-use wbraster::{DataType, Raster, RasterConfig};
 
 /// A statistic computed per cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

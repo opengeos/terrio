@@ -40,11 +40,11 @@
 
 use crate::crs::SpatialRef;
 use crate::ops::sql::{Expression, field_index};
+use crate::raster::{DataType, RasterConfig};
 use crate::{Error, RasterDataset, Result};
 use rstar::primitives::GeomWithData;
 use rstar::{AABB, RTree};
 use std::cmp::Ordering;
-use wbraster::{DataType, RasterConfig};
 use wbvector::{Coord, Feature, FieldValue, Geometry, Layer};
 
 /// Above this many points, GDAL searches a quadtree rather than every point
@@ -1836,8 +1836,8 @@ pub fn vector_grid(layers: &[Layer], options: &VectorGridOptions) -> Result<Rast
 }
 
 /// The values as a buffer of the data type (already converted to its range).
-fn typed(v: Vec<f64>, dt: DataType) -> wbraster::raster::RasterData {
-    use wbraster::raster::RasterData as R;
+fn typed(v: Vec<f64>, dt: DataType) -> crate::raster::RasterData {
+    use crate::raster::RasterData as R;
     match dt {
         DataType::U8 => R::U8(v.into_iter().map(|x| x as u8).collect()),
         DataType::I8 => R::I8(v.into_iter().map(|x| x as i8).collect()),

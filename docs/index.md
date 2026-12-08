@@ -87,8 +87,9 @@ real files, and differences are treated as bugs. See [Testing Against GDAL](test
 and other Rust options, see [Why terrio?](why-terrio.md).
 
 The format codecs and projections build on the pure-Rust crates of
-[whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen) (`wbraster`, `wbvector`,
-`wbprojection`); terrio adds its own drivers where those are wrong or missing.
+[whitebox_next_gen](https://github.com/jblindsay/whitebox_next_gen) (`wbvector`, `wbprojection`,
+plus the raster model and legacy codecs adapted from `wbraster`); terrio adds its own drivers where
+those are wrong or missing.
 
 ## Status
 

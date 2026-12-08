@@ -27,7 +27,7 @@
 //! chunk's overview rows from that chunk only (see [`ex_chunk_rows`]).
 
 use crate::drivers::gtiff_write::AddOverviewsResampling as Method;
-use wbraster::DataType;
+use crate::raster::DataType;
 
 /// The type GDAL computes averages in (`GDALGetOvrWorkDataType`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

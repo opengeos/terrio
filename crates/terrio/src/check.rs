@@ -343,8 +343,8 @@ pub fn check_bytes(bytes: Vec<u8>, filename: &str, options: &CheckOptions) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raster::RasterData;
     use crate::{DataType, Raster, RasterConfig, RasterDataset};
-    use wbraster::raster::RasterData;
 
     fn raster(width: usize, height: usize, bands: usize) -> RasterDataset {
         let config = RasterConfig { cols: width, rows: height, bands, data_type: DataType::U8, ..Default::default() };

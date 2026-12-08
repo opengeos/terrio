@@ -39,11 +39,11 @@ use crate::crs::SpatialRef;
 use crate::formats::{RasterDriver, VectorDriver};
 use crate::info::{Info, InfoOptions, Subdataset};
 use crate::ops::vrt::SourceRead;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Dataset, Error, RasterDataset, Result, VectorDataset};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// The most items read by default, as in GDAL's STACIT driver.
 pub const DEFAULT_MAX_ITEMS: usize = 1000;
@@ -2254,7 +2254,7 @@ fn open_mosaic(
             metadata.push((format!("BAND_{}_NAME", i + 1), name.to_string()));
         }
     }
-    let raster = wbraster::Raster {
+    let raster = crate::raster::Raster {
         cols: w,
         rows: h,
         bands,
@@ -2737,7 +2737,7 @@ mod tests {
         let mut items = Vec::new();
         for (k, (base, hole)) in [(100, 7), (200, 2), (300, 5), (400, 1)].into_iter().enumerate() {
             let x0 = 500000.0 + 20.0 * k as f64;
-            let cfg = wbraster::RasterConfig {
+            let cfg = crate::raster::RasterConfig {
                 cols: 8,
                 rows: 4,
                 bands: 1,
@@ -2746,11 +2746,11 @@ mod tests {
                 cell_size: 10.0,
                 nodata: 0.0,
                 data_type: DataType::U16,
-                crs: wbraster::CrsInfo::from_epsg(32613),
+                crs: crate::raster::CrsInfo::from_epsg(32613),
                 ..Default::default()
             };
             let values = (0..32).map(|i| if i % 8 == hole { 0.0 } else { (base + i % 8) as f64 }).collect();
-            let raster = wbraster::Raster::from_data_native(cfg, RasterData::from_f64_vec(DataType::U16, values)).unwrap();
+            let raster = crate::raster::Raster::from_data_native(cfg, RasterData::from_f64_vec(DataType::U16, values)).unwrap();
             let path = dir.path().join(format!("{k}.tif")).to_string_lossy().into_owned();
             crate::write_raster_dataset(&RasterDataset::new(raster, true), &path, &Default::default()).unwrap();
             let item = json!({

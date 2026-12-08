@@ -19,11 +19,11 @@ use crate::dataset::fallible;
 use crate::ops::overview::OverviewSelection;
 use crate::ops::warp::{Nodata, WarpOptions};
 use crate::ops::{BandView, Grid, Resampling};
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, LazyRaster, ResampledReadOptions, Result, Window, WindowOptions, WindowSampling};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// How deep supplied VRT documents may nest in [`VirtualRaster::open_supplied`].
 pub const SUPPLIED_VRT_DEPTH: usize = 8;
@@ -6130,7 +6130,7 @@ mod inventory_tests {
         data.extend_from_slice(&[255u8; 16]);
         let grid = crate::ops::Grid { width: 4, height: 4, geo_transform: [500_000.0, 100.0, 0.0, 4_500_000.0, 0.0, -100.0] };
         let srs = crate::crs::SpatialRef::from_epsg(3857).unwrap();
-        let mut ds = crate::ops::build_raster_data(grid, wbraster::raster::RasterData::U8(data), 4, None, &srs).unwrap();
+        let mut ds = crate::ops::build_raster_data(grid, crate::raster::RasterData::U8(data), 4, None, &srs).unwrap();
         ds.band_metadata = ["Red", "Green", "Blue", "Alpha"]
             .into_iter()
             .map(|ci| crate::BandMetadata { color_interp: Some(ci.into()), ..Default::default() })

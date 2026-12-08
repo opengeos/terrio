@@ -6,9 +6,9 @@
 //! the eager reader and the lazy one, whole and by a window. The `tiff` crate inverts such samples
 //! (or refuses them): terrio decodes them itself, under every compression.
 use std::path::{Path, PathBuf};
+use terrio::raster::RasterData;
 use terrio::{DataType, RasterDataset, Window, WindowOptions};
 use tiff::tags::Tag;
-use wbraster::raster::RasterData;
 
 /// The fixtures' size.
 const W: usize = 18;

@@ -7,9 +7,9 @@
 
 use super::common::{self, Interleave, Layout, RawRaster};
 use crate::formats::RasterDriver;
+use crate::raster::{CrsInfo, DataType, Raster};
 use crate::{Error, RasterDataset, Result};
 use std::path::{Path, PathBuf};
-use wbraster::{CrsInfo, DataType, Raster};
 
 /// Parses an `.ers` header into dotted keys (`RasterInfo.CellInfo.Xdimension`), without the
 /// outer `DatasetHeader` block, and unquoted values.

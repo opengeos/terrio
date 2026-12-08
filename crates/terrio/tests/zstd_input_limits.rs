@@ -179,10 +179,10 @@ fn raster() -> RasterDataset {
         cell_size: 10.0,
         nodata: 0.0,
         data_type: DataType::U8,
-        crs: wbraster::CrsInfo::from_epsg(32633),
+        crs: terrio::raster::CrsInfo::from_epsg(32633),
         ..Default::default()
     };
-    let data = wbraster::raster::RasterData::from_f64_vec(DataType::U8, vec![3.0; 256 * 256]);
+    let data = terrio::raster::RasterData::from_f64_vec(DataType::U8, vec![3.0; 256 * 256]);
     RasterDataset::new(Raster::from_data_native(cfg, data).unwrap(), true)
 }
 

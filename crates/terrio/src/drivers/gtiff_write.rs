@@ -23,10 +23,10 @@ use super::area_matched::{self, AreaMatched, IntoRasterData};
 use super::common::{Rewrite, create_replacing};
 use super::gdal_overview::{self, Method};
 use crate::pixel::{Pixel, map_data, with_data};
+use crate::raster::RasterData;
+use crate::raster::{DataType, Raster};
 use crate::{Error, Result};
 use std::io::Write;
-use wbraster::raster::RasterData;
-use wbraster::{DataType, Raster};
 
 /// TIFF compressions the writer supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2607,7 +2607,7 @@ pub(crate) use super::common::{xml_escape, xml_unescape};
 /// let header: RasterDataset = header(); // size, bands, data type, georeferencing, no pixels
 /// let options = RasterWriteOptions { compression: Some("DEFLATE".into()), tile_size: Some(256), ..Default::default() };
 /// let mut w = GeoTiffWriter::create("big.tif", &header, &options)?;
-/// # let (rows, data) = (0, wbraster::raster::RasterData::U8(vec![]));
+/// # let (rows, data) = (0, terrio::raster::RasterData::U8(vec![]));
 /// w.write_rows(&data, rows, None)?; // band after band, `rows` full rows, from the top
 /// w.finish()?;
 /// # Ok::<(), terrio::Error>(())
@@ -4429,7 +4429,7 @@ mod tests {
         // Metadata preservation is distinct from GDAL's WKT normalization (reference: 3.12.1).
         let wkt = r#"local_cs ("site grid",UNIT["metre",1],AUTHORITY["EPSG","32615"])"#;
         let crs = crate::crs::SpatialRef::from_wkt(wkt).to_crs_info();
-        let r = Raster::from_data(wbraster::RasterConfig { cols: 2, rows: 2, crs, ..Default::default() }, vec![1.0; 4]).unwrap();
+        let r = Raster::from_data(crate::raster::RasterConfig { cols: 2, rows: 2, crs, ..Default::default() }, vec![1.0; 4]).unwrap();
         let tags = geo_tags(&r, &Default::default(), &[], |_, _| false).unwrap();
         let Some(Value::Shorts(keys)) = tags.iter().find(|(tag, _)| *tag == 34735).map(|(_, value)| value) else { panic!() };
         let Some(Value::Ascii(ascii)) = tags.iter().find(|(tag, _)| *tag == 34737).map(|(_, value)| value) else { panic!() };
@@ -4448,8 +4448,9 @@ mod tests {
     fn rewriting_a_larger_file_leaves_only_the_new_one() {
         let dir = tempfile::tempdir().unwrap();
         let raster = |n: usize| {
-            let cfg = wbraster::RasterConfig { cols: n, rows: n, bands: 1, data_type: wbraster::DataType::F32, ..Default::default() };
-            let data = wbraster::raster::RasterData::F32((0..n * n).map(|v| v as f32).collect());
+            let cfg =
+                crate::raster::RasterConfig { cols: n, rows: n, bands: 1, data_type: crate::raster::DataType::F32, ..Default::default() };
+            let data = crate::raster::RasterData::F32((0..n * n).map(|v| v as f32).collect());
             crate::RasterDataset::with_driver(Raster::from_data_native(cfg, data).unwrap(), crate::formats::RasterDriver::GTiff, false)
         };
         let small = dir.path().join("small.tif");
@@ -4502,7 +4503,7 @@ mod tests {
             };
             let maximum = (1u64 << bits) - 1;
             let values: Vec<f64> = (0..37 * 19 * 3).map(|i| (i as u64 * 2654435761 % (maximum + 1)) as f64).collect();
-            let cfg = wbraster::RasterConfig { cols: 37, rows: 19, bands: 3, data_type, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols: 37, rows: 19, bands: 3, data_type, ..Default::default() };
             let raster = Raster::from_data_native(cfg, RasterData::from_f64_vec(data_type, values.clone())).unwrap();
             for tile_size in [None, Some(16)] {
                 for planar in [false, true] {
@@ -4526,7 +4527,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for bits in [1, 4] {
             let _ = crate::warnings::take();
-            let cfg = wbraster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: DataType::U8, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: DataType::U8, ..Default::default() };
             let raster = Raster::from_data_native(cfg, RasterData::U8(vec![255; 32 * 32])).unwrap();
             let opts = TiffOptions { cog: true, nbits: Some(bits), tile_size: Some(32), ..Default::default() };
             let target = dir.path().join(format!("clipped-{bits}.tif"));
@@ -4547,7 +4548,7 @@ mod tests {
         let source = dir.path().join("base.tif");
         let ovr = dir.path().join("base.tif.ovr");
         for (path, size, bits, value) in [(&source, 4, 9, 10), (&ovr, 2, 12, 2000)] {
-            let cfg = wbraster::RasterConfig { cols: size, rows: size, bands: 1, data_type: DataType::U16, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols: size, rows: size, bands: 1, data_type: DataType::U16, ..Default::default() };
             let raster = Raster::from_data_native(cfg, RasterData::U16(vec![value; size * size])).unwrap();
             std::fs::write(path, encode(&raster, &TiffOptions { nbits: Some(bits), ..Default::default() }).unwrap()).unwrap();
             if path == &source {
@@ -4588,7 +4589,7 @@ mod tests {
     fn resampled_packed_base_without_overviews_keeps_its_width() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("base.tif");
-        let config = wbraster::RasterConfig { cols: 8, rows: 4, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let config = crate::raster::RasterConfig { cols: 8, rows: 4, bands: 1, data_type: DataType::U16, ..Default::default() };
         let raster = Raster::from_data_native(config, RasterData::U16(vec![300; 32])).unwrap();
         std::fs::write(&path, encode(&raster, &TiffOptions { nbits: Some(9), ..Default::default() }).unwrap()).unwrap();
         let mut native = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
@@ -4640,7 +4641,7 @@ mod tests {
     #[test]
     fn packed_tiff_translates_keep_the_source_width() {
         use crate::ops::translate::{TranslateOptions, translate, translate_lazy, translate_path_to_file};
-        let cfg = wbraster::RasterConfig { cols: 37, rows: 19, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 37, rows: 19, bands: 1, data_type: DataType::U8, ..Default::default() };
         let raster = Raster::from_data_native(cfg, RasterData::U8((0..37 * 19).map(|i| (i % 16) as u8).collect())).unwrap();
         let bytes = encode(&raster, &TiffOptions { nbits: Some(4), ..Default::default() }).unwrap();
         let mut source = crate::LazyRaster::from_tiff_bytes(bytes.clone()).unwrap().unwrap();
@@ -4671,14 +4672,14 @@ mod tests {
     #[test]
     fn pixel_is_point_roundtrip_preserves_corners() {
         let r = Raster::from_data(
-            wbraster::RasterConfig {
+            crate::raster::RasterConfig {
                 cols: 4,
                 rows: 3,
                 bands: 1,
                 x_min: 100.0,
                 y_min: 200.0,
                 cell_size: 10.0,
-                crs: wbraster::CrsInfo::from_epsg(32610),
+                crs: crate::raster::CrsInfo::from_epsg(32610),
                 metadata: vec![("AREA_OR_POINT".into(), "Point".into())],
                 ..Default::default()
             },
@@ -4793,7 +4794,7 @@ mod tests {
 
     #[test]
     fn writes_a_cog_that_reads_back() {
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: 70,
             rows: 50,
             bands: 2,
@@ -4802,7 +4803,7 @@ mod tests {
             cell_size: 10.0,
             nodata: -1.0,
             data_type: DataType::I16,
-            crs: wbraster::CrsInfo::from_epsg(32610),
+            crs: crate::raster::CrsInfo::from_epsg(32610),
             ..Default::default()
         };
         let data: Vec<i16> = (0..70 * 50 * 2).map(|i| (i % 1000) as i16 - 1).collect();
@@ -4941,7 +4942,7 @@ mod tests {
     fn a_block_row_being_computed_counts_the_rows_it_keeps_in_the_next_call() {
         let (cols, rows) = (50, 600);
         let data = RasterData::U16((0..cols * rows).map(|i| (i % 1000) as u16).collect());
-        let config = wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
         let raster = Raster::from_data_native(config, data.clone()).unwrap();
         let mask: Vec<u8> = (0..cols * rows).map(|i| if i % 7 == 0 { 0 } else { 255 }).collect();
         let opts = TiffOptions { cog: true, tile_size: Some(64), mask: Some(mask.clone()), ..Default::default() };
@@ -5001,7 +5002,7 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     fn a_tile_compression_that_fails_fails_the_writer() {
         let (cols, rows) = (32, 64);
-        let config = wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
+        let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
         let mut header =
             crate::RasterDataset::new(Raster::from_data_native(config, RasterData::F32(vec![0.5; cols * rows])).unwrap(), false);
         header.raster.data = RasterData::F32(Vec::new());
@@ -5072,7 +5073,7 @@ mod tests {
     #[test]
     fn a_masked_cog_call_is_checked_for_the_tiles_it_compresses() {
         let rows = 4096;
-        let config = wbraster::RasterConfig { cols: 1, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let config = crate::raster::RasterConfig { cols: 1, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
         let raster = Raster::from_data_native(config, RasterData::U8(vec![7; rows])).unwrap();
         let opts = TiffOptions { cog: true, tile_size: Some(4096), mask: Some(vec![255; rows]), ..Default::default() };
         let dir = tempfile::tempdir().unwrap();
@@ -5140,7 +5141,7 @@ mod tests {
             let (cols, rows, slab) = (8192, 2048, 512);
             let values: Vec<u8> = (0..cols * rows).map(|i| (i % 251) as u8).collect();
             let mask: Vec<u8> = (0..cols * rows).map(|i| if i % 7 == 0 { 0 } else { 255 }).collect();
-            let config = wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+            let config = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
             let raster = Raster::from_data_native(config, RasterData::U8(values.clone())).unwrap();
             let opts =
                 TiffOptions { cog: true, tile_size: Some(512), overview_count: Some(0), mask: Some(mask.clone()), ..Default::default() };
@@ -5366,7 +5367,7 @@ mod tests {
             #[cfg(feature = "lerc")]
             (73, 127, 2, DataType::F32, true, Some(Nearest), false, Compression::LercDeflate),
         ] {
-            let cfg = wbraster::RasterConfig {
+            let cfg = crate::raster::RasterConfig {
                 cols,
                 rows,
                 bands,
@@ -5375,7 +5376,7 @@ mod tests {
                 cell_size: 10.0,
                 nodata: -1.0,
                 data_type: t,
-                crs: wbraster::CrsInfo::from_epsg(32610),
+                crs: crate::raster::CrsInfo::from_epsg(32610),
                 ..Default::default()
             };
             let n = cols * rows * bands;
@@ -5439,7 +5440,7 @@ mod tests {
         let data = RasterData::U8((0..cols * rows * bands).map(|i| (i * 7 % 251) as u8).collect());
         let mask: Vec<u8> = (0..cols * rows).map(|i| if i % cols < 31 || i % 13 < 5 { 0 } else { 255 }).collect();
         let raster = Raster::from_data_native(
-            wbraster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() },
+            crate::raster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() },
             data.clone(),
         )
         .unwrap();
@@ -5487,7 +5488,7 @@ mod tests {
     }
 
     fn layouts_raster(bands: usize, t: DataType) -> Raster {
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: 70,
             rows: 50,
             bands,
@@ -5496,7 +5497,7 @@ mod tests {
             cell_size: 10.0,
             nodata: -1.0,
             data_type: t,
-            crs: wbraster::CrsInfo::from_epsg(32610),
+            crs: crate::raster::CrsInfo::from_epsg(32610),
             ..Default::default()
         };
         let n = 70 * 50 * bands;
@@ -5691,7 +5692,7 @@ mod tests {
     /// A raster of `cols` x `rows` Float32 pixels whose values mark the level they belong to, so
     /// that no resampling of another level gives them.
     fn level_raster(cols: usize, rows: usize, level: usize) -> std::sync::Arc<Raster> {
-        let cfg = wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
         let data = (0..cols * rows).map(|i| level as f32 * 1000.0 + (i % 97) as f32 * 0.5).collect();
         std::sync::Arc::new(Raster::from_data_native(cfg, RasterData::F32(data)).unwrap())
     }
@@ -5801,7 +5802,7 @@ mod tests {
         let good = || vec![level_raster(35, 25, 1)];
         assert!(write(Cog, &[], good(), |_| {}).is_ok());
         let i16 = {
-            let cfg = wbraster::RasterConfig { cols: 35, rows: 25, bands: 1, data_type: DataType::I16, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols: 35, rows: 25, bands: 1, data_type: DataType::I16, ..Default::default() };
             std::sync::Arc::new(Raster::from_data_native(cfg, RasterData::I16(vec![0; 35 * 25])).unwrap())
         };
         for (what, result) in [
@@ -5980,7 +5981,7 @@ mod tests {
     #[test]
     fn compression_levels_change_the_chunks_and_are_checked() {
         // A gradient with noise, 256 x 256.
-        let cfg = wbraster::RasterConfig { cols: 256, rows: 256, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 256, rows: 256, bands: 1, data_type: DataType::U8, ..Default::default() };
         let mut x = 7u64;
         let data = (0..256 * 256)
             .map(|i| {
@@ -5992,7 +5993,7 @@ mod tests {
         // LERC's blob of that gradient is about as large compressed as not, at any level: the
         // LERC checks take 64 x 64 Float32 values drawn from 16, whose blob the second stage
         // compresses.
-        let lerc_cfg = wbraster::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: DataType::F32, ..Default::default() };
+        let lerc_cfg = crate::raster::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: DataType::F32, ..Default::default() };
         let lerc_data = (0..64 * 64)
             .map(|_| {
                 x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -6072,7 +6073,7 @@ without limitation the rights to use, copy, modify, merge, publish, distribute, 
 copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
 following conditions:
 "#;
-        let cfg = wbraster::RasterConfig { cols: text.len(), rows: 1, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: text.len(), rows: 1, bands: 1, data_type: DataType::U8, ..Default::default() };
         let text_raster = Raster::from_data_native(cfg, RasterData::U8(text.to_vec())).unwrap();
         let encoded = |level: &str| encode_raster(&text_raster, "ZSTD", false, &[("ZSTD_LEVEL", level)]).unwrap();
         let (one, four) = (encoded("1"), encoded("4"));
@@ -6112,7 +6113,7 @@ following conditions:
         let text = b"Permission is hereby granted, free of charge, to any person obtaining a copy of this software \
             and associated documentation files, to deal in the Software without restriction, including without \
             limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies.";
-        let cfg = wbraster::RasterConfig { cols: text.len(), rows: 4, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: text.len(), rows: 4, bands: 1, data_type: DataType::U8, ..Default::default() };
         let r = Raster::from_data_native(cfg, RasterData::U8(text.repeat(4))).unwrap();
         let write = |compression: &str, cog: bool, co: &[(&str, &str)]| {
             let options = crate::RasterWriteOptions {
@@ -6147,7 +6148,7 @@ following conditions:
     /// in-memory codec of WebAssembly builds) and in strips (an operation's `StripWriter`).
     #[test]
     fn zlevel_reaches_the_encoder_through_each_write() {
-        let cfg = wbraster::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: DataType::U8, nodata: 0.0, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: DataType::U8, nodata: 0.0, ..Default::default() };
         let mut x = 7u64;
         let data = (0..64 * 64)
             .map(|i| {
@@ -6397,7 +6398,7 @@ following conditions:
     /// `cols` x 19 pixels of `bands` bands, every sample different from its neighbours', UInt16
     /// ones across the whole range.
     fn jxl_raster(bands: usize, data_type: DataType) -> Raster {
-        let cfg = wbraster::RasterConfig { cols: 35, rows: 19, bands, data_type, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 35, rows: 19, bands, data_type, ..Default::default() };
         let data = match data_type {
             DataType::U8 => RasterData::U8((0..35 * 19 * bands).map(|i| (i * 37 % 256) as u8).collect()),
             _ => RasterData::U16((0..35 * 19 * bands).map(|i| (i * 113 % 65536) as u16).collect()),
@@ -6474,7 +6475,7 @@ following conditions:
                 _ => ((i % cols) * 2 + (i / cols) * 2 + b * 20) as u8,
             };
             let data: Vec<u8> = (0..bands).flat_map(|b| (0..cols * rows).map(move |i| value(b, i))).collect();
-            let cfg = wbraster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
             let raster = Raster::from_data_native(cfg, RasterData::U8(data)).unwrap();
             for tile_size in [None, Some(16)] {
                 let options = TiffOptions { compression: Compression::Jpeg, tile_size, ..Default::default() };
@@ -6482,7 +6483,7 @@ following conditions:
                 assert_eq!(lazy.metadata_item("INTERLEAVE", "IMAGE_STRUCTURE").as_deref(), Some("PIXEL"));
                 let back = lazy.read().unwrap().raster.data.to_f64_vec();
                 for b in 0..bands {
-                    let cfg = wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+                    let cfg = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
                     let gray = Raster::from_data_native(cfg, RasterData::U8((0..cols * rows).map(|i| value(b, i)).collect())).unwrap();
                     let gray = crate::LazyRaster::from_tiff_bytes(encode(&gray, &options).unwrap()).unwrap().unwrap().read().unwrap();
                     let band = &back[b * cols * rows..(b + 1) * cols * rows];
@@ -6496,7 +6497,7 @@ following conditions:
                 }
             }
         }
-        let cfg = wbraster::RasterConfig { cols: 16, rows: 16, bands: 5, data_type: DataType::U8, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 16, rows: 16, bands: 5, data_type: DataType::U8, ..Default::default() };
         let five = Raster::from_data_native(cfg, RasterData::U8(vec![0; 16 * 16 * 5])).unwrap();
         let error = encode(&five, &TiffOptions { compression: Compression::Jpeg, ..Default::default() }).unwrap_err();
         assert!(error.to_string().contains("JPEG is written for 1 to 4 Byte bands"), "{error}");
@@ -6618,7 +6619,7 @@ following conditions:
                         DataType::U8 => RasterData::U8((0..n).map(|i| noise(i).map_or(7, |v| (v >> 8) as u8)).collect()),
                         _ => RasterData::U16((0..n).map(|i| noise(i).map_or(7, |v| v as u16)).collect()),
                     };
-                    let cfg = wbraster::RasterConfig { cols, rows, bands, data_type, ..Default::default() };
+                    let cfg = crate::raster::RasterConfig { cols, rows, bands, data_type, ..Default::default() };
                     let raster = Raster::from_data_native(cfg, data).unwrap();
                     let options = TiffOptions { compression: Compression::Jxl, tile_size: Some(512), ..Default::default() };
                     let bytes = encode(&raster, &options).unwrap();
@@ -6631,7 +6632,7 @@ following conditions:
 
     #[test]
     fn jpeg_xl_encoder_errors_read_as_one_line() {
-        let cfg = wbraster::RasterConfig { cols: 1, rows: 5, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 1, rows: 5, bands: 1, data_type: DataType::U8, ..Default::default() };
         let raster = Raster::from_data_native(cfg, RasterData::U8(vec![3; 5])).unwrap();
         let error = encode(&raster, &TiffOptions { compression: Compression::Jxl, ..Default::default() }).unwrap_err().to_string();
         assert!(error.ends_with("JPEG XL: The width is less than 2"), "{error:?}");
@@ -6687,7 +6688,7 @@ following conditions:
                         })
                     })
                     .collect();
-                let cfg = wbraster::RasterConfig { cols: size, rows: size, bands, data_type: DataType::U16, ..Default::default() };
+                let cfg = crate::raster::RasterConfig { cols: size, rows: size, bands, data_type: DataType::U16, ..Default::default() };
                 let raster = Raster::from_data_native(cfg, RasterData::U16(data)).unwrap();
                 let options = TiffOptions { compression: Compression::Jxl, tile_size: Some(size as u32), ..Default::default() };
                 let bytes = encode(&raster, &options).unwrap();
@@ -6881,8 +6882,8 @@ following conditions:
         let mut lazy = crate::LazyRaster::from_tiff_bytes(bytes).unwrap().unwrap();
         assert_eq!(lazy.overviews(), vec![(35, 25), (18, 13)]);
         let o = lazy.read_window(crate::Window::new(0, 0, 35, 25), &crate::WindowOptions { bands: vec![], overview: Some(0) }).unwrap();
-        let wbraster::raster::RasterData::U8(v) = &o.raster.data else { panic!() };
-        let wbraster::raster::RasterData::U8(src) = &r.data else { panic!() };
+        let crate::raster::RasterData::U8(v) = &o.raster.data else { panic!() };
+        let crate::raster::RasterData::U8(src) = &r.data else { panic!() };
         // The average of each 2x2 block, rounded half up.
         let avg = |r0: usize, c0: usize| {
             let s: u32 = [(0, 0), (0, 1), (1, 0), (1, 1)].iter().map(|(a, b)| src[(r0 + a) * 70 + c0 + b] as u32).sum();
@@ -6900,7 +6901,7 @@ following conditions:
     // against GDAL itself in python/tests/test_cog_overview_scenarios.py.
     // An odd-sized source large enough for factors 2, 4 and 8 with 16-pixel COG tiles.
     fn overview_fixture(bands: usize, data_type: DataType, data: RasterData) -> Raster {
-        Raster::from_data_native(wbraster::RasterConfig { cols: 65, rows: 35, bands, data_type, ..Default::default() }, data).unwrap()
+        Raster::from_data_native(crate::raster::RasterConfig { cols: 65, rows: 35, bands, data_type, ..Default::default() }, data).unwrap()
     }
 
     /// GDAL 3.13.3 own-mask association is per level, including an incomplete mask pyramid.
@@ -6910,7 +6911,7 @@ following conditions:
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("partial-masks.tif");
             let raster = Raster::from_data_native(
-                wbraster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: DataType::U8, ..Default::default() },
+                crate::raster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: DataType::U8, ..Default::default() },
                 RasterData::U8(vec![7; 32 * 32]),
             )
             .unwrap();
@@ -6971,7 +6972,7 @@ following conditions:
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("generated-masks.tif");
         let raster = Raster::from_data_native(
-            wbraster::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: DataType::U8, ..Default::default() },
+            crate::raster::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: DataType::U8, ..Default::default() },
             RasterData::U8(vec![7; 64 * 64]),
         )
         .unwrap();
@@ -7027,7 +7028,7 @@ following conditions:
             .collect();
         let normalized: Vec<u8> = mask.iter().map(|v| if *v != 0 { 255 } else { 0 }).collect();
         let raster = Raster::from_data_native(
-            wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() },
+            crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() },
             data.clone(),
         )
         .unwrap();
@@ -7084,7 +7085,7 @@ following conditions:
         let (w, h) = (130usize, 70usize);
         let data: Vec<u8> = (0..w * h).map(|i| ((i % w) * 3 + (i / w) * 5) as u8).collect();
         let mask: Vec<u8> = (0..w * h).map(|i| if (i * 7919 + i / w * 31) % 13 < 5 { 0 } else { 255 }).collect();
-        let cfg = wbraster::RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: w, rows: h, bands: 1, data_type: DataType::U8, ..Default::default() };
         let raster = Raster::from_data_native(cfg, RasterData::U8(data)).unwrap();
         let options = crate::RasterWriteOptions {
             tile_size: Some(16),
@@ -7570,7 +7571,7 @@ following conditions:
             source[y * cols + x] = value;
         }
         let raster = Raster::from_data_native(
-            wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U64, ..Default::default() },
+            crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U64, ..Default::default() },
             RasterData::U64(source.clone()),
         )
         .unwrap();
@@ -7688,7 +7689,7 @@ following conditions:
                 })
             })
             .collect();
-        let cfg = wbraster::RasterConfig { cols, rows, bands, nodata: -9999.0, data_type: DataType::F32, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols, rows, bands, nodata: -9999.0, data_type: DataType::F32, ..Default::default() };
         Raster::from_data_native(cfg, RasterData::F32(data)).unwrap()
     }
 
@@ -7776,7 +7777,7 @@ following conditions:
         let (cols, rows) = (130usize, 70usize);
         let data: Vec<u8> =
             (0..rows).flat_map(|y| (0..cols).map(move |x| if (x + 2 * y) % 23 < 6 { [3, 7, 11][(x / 9) % 3] } else { 0 })).collect();
-        let cfg = wbraster::RasterConfig { cols, rows, bands: 1, nodata: 0.0, data_type: DataType::U8, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols, rows, bands: 1, nodata: 0.0, data_type: DataType::U8, ..Default::default() };
         let raster = Raster::from_data_native(cfg, RasterData::U8(data)).unwrap();
         let options =
             crate::RasterWriteOptions { tile_size: Some(16), overview_resampling: Some("area_matched_mode".into()), ..Default::default() };
@@ -7794,7 +7795,7 @@ following conditions:
     #[test]
     fn geotiff_area_matched_mode_preserves_u64_classes() {
         let class = (1_u64 << 53) + 1;
-        let cfg = wbraster::RasterConfig { cols: 2, rows: 2, bands: 1, nodata: 0.0, data_type: DataType::U64, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, nodata: 0.0, data_type: DataType::U64, ..Default::default() };
         let raster = Raster::from_data_native(cfg, RasterData::U64(vec![class; 4])).unwrap();
         let options =
             crate::RasterWriteOptions { overviews: vec![2], overview_resampling: Some("area_matched_mode".into()), ..Default::default() };
@@ -7816,7 +7817,7 @@ following conditions:
                 DataType::U64 => RasterData::U64(values.iter().map(|&v| v as u64).collect()),
                 _ => unreachable!(),
             };
-            let cfg = wbraster::RasterConfig { cols: 64, rows: 32, bands: 1, nodata: 0.0, data_type, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols: 64, rows: 32, bands: 1, nodata: 0.0, data_type, ..Default::default() };
             let raster = Raster::from_data_native(cfg, data).unwrap();
             for cog in [false, true] {
                 for method in ["area_matched", "area_matched_mode"] {
@@ -8034,7 +8035,7 @@ following conditions:
                 ),
                 _ => RasterData::F32(values.iter().map(|v| *v as f32).collect()),
             };
-            let cfg = wbraster::RasterConfig { cols, rows, bands: 2, data_type: t, nodata: fill, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols, rows, bands: 2, data_type: t, nodata: fill, ..Default::default() };
             let raster = Raster::from_data_native(cfg, data).unwrap();
             let header = crate::RasterDataset::new(raster.clone(), nodata.is_some());
             let tiles = [("TILED", "YES"), ("BLOCKXSIZE", "16"), ("BLOCKYSIZE", "16")];
@@ -8090,8 +8091,14 @@ following conditions:
         // which a double does not hold, written over 2^53), or as a band's own, from the file's
         // `.aux.xml`, whole as by window.
         let nodata = 9_007_199_254_740_992u64;
-        let cfg =
-            wbraster::RasterConfig { cols: 32, rows: 32, bands: 2, data_type: DataType::U64, nodata: nodata as f64, ..Default::default() };
+        let cfg = crate::raster::RasterConfig {
+            cols: 32,
+            rows: 32,
+            bands: 2,
+            data_type: DataType::U64,
+            nodata: nodata as f64,
+            ..Default::default()
+        };
         let mut values = vec![nodata; 2 * 32 * 32];
         values[0] = 1;
         let raster = Raster::from_data_native(cfg, RasterData::U64(values)).unwrap();
@@ -8120,7 +8127,7 @@ following conditions:
         // and those of 2^53 left out read back as 2^53.
         let mut values = vec![nodata; 32 * 32];
         values[0] = nodata + 1;
-        let cfg = wbraster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: DataType::U64, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: DataType::U64, ..Default::default() };
         let raster = Raster::from_data_native(cfg, RasterData::U64(values.clone())).unwrap();
         let opts = TiffOptions::from_write_options(&options, false, Some(9_007_199_254_740_993u64 as f64)).unwrap().unwrap();
         let bytes = encode(&raster, &opts).unwrap();
@@ -8160,8 +8167,14 @@ following conditions:
             (RasterData::U16(vec![0; 2 * 32 * 32]), None, "<NoDataValue>9</NoDataValue>".to_string(), true, 4),
         ] {
             let data_type = if matches!(data, RasterData::F32(_)) { DataType::F32 } else { DataType::U16 };
-            let cfg =
-                wbraster::RasterConfig { cols: 32, rows: 32, bands: 2, data_type, nodata: nodata.unwrap_or(0.0), ..Default::default() };
+            let cfg = crate::raster::RasterConfig {
+                cols: 32,
+                rows: 32,
+                bands: 2,
+                data_type,
+                nodata: nodata.unwrap_or(0.0),
+                ..Default::default()
+            };
             let raster = Raster::from_data_native(cfg, data).unwrap();
             std::fs::write(dir.path().join("out.tif.aux.xml"), format!("<PAMDataset>{sidecar}</PAMDataset>")).unwrap();
             let _ = crate::warnings::take();
@@ -8207,7 +8220,7 @@ following conditions:
                 DataType::F64 => RasterData::F64(values),
                 _ => RasterData::F32(values.iter().map(|v| *v as f32).collect()),
             };
-            let cfg = wbraster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: t, nodata, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: t, nodata, ..Default::default() };
             let raster = Raster::from_data_native(cfg, data).unwrap();
             let header = crate::RasterDataset::new(raster.clone(), true);
             for writer in ["whole", "rows", "dataset"] {

@@ -50,8 +50,8 @@
 //! module follows each, function by function.
 
 use crate::pixel::Pixel;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 
 /// An overview resampling method, as `GDALRegenerateOverviewsMultiBand` names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

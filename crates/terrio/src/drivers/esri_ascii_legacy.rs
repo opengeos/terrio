@@ -1,0 +1,238 @@
+// SPDX-FileCopyrightText: Copyright (c) 2024 Whitebox Geospatial Inc.
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+//
+// Adapted from wbraster 0.2.1 src/formats/esri_ascii.rs and src/io_utils.rs.
+
+//! Legacy Esri ASCII grid codec (used for in-memory `.asc` buffers and the opt-in
+//! `TERRIO_WBRASTER_FALLBACK=YES` path) and shared text/path helpers for legacy raster drivers.
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+
+use crate::raster::{CrsInfo, DataType, Raster, RasterConfig, RasterError, RasterResult};
+
+// ─── Shared helpers ───────────────────────────────────────────────────────────
+
+/// Trim whitespace and strip an inline comment starting with `//` or `#`.
+pub(crate) fn strip_comment(line: &str) -> &str {
+    let line = line.trim();
+    let line = if let Some(pos) = line.find("//") { &line[..pos] } else { line };
+    let line = if let Some(pos) = line.find('#') {
+        if pos == 0 || line.as_bytes()[pos - 1] == b' ' || line.as_bytes()[pos - 1] == b'\t' { &line[..pos] } else { line }
+    } else {
+        line
+    };
+    line.trim()
+}
+
+/// Parse a key/value pair from a header line like `NCOLS 100` or `ncols = 100`.
+pub(crate) fn parse_key_value(line: &str) -> Option<(String, String)> {
+    let line = strip_comment(line);
+    if line.is_empty() {
+        return None;
+    }
+    let sep = line.find(|c: char| c == '=' || c.is_ascii_whitespace())?;
+    let key = line[..sep].trim().to_ascii_lowercase();
+    let rest = line[sep..].trim_start_matches(|c: char| c == '=' || c.is_ascii_whitespace());
+    Some((key, rest.trim().to_string()))
+}
+
+/// Replace or add a file extension, returning the new path as a `String`.
+pub(crate) fn with_extension(path: &str, ext: &str) -> String {
+    Path::new(path).with_extension(ext).to_string_lossy().into_owned()
+}
+
+/// Format an `f64` with up to `decimals` decimal places, trimming trailing zeros.
+pub(crate) fn format_float(v: f64, decimals: usize) -> String {
+    if v.is_nan() || v.is_infinite() {
+        return format!("{v}");
+    }
+    let s = format!("{v:.decimals$}");
+    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
+}
+
+/// Whether `s` looks like an OGC WKT CRS definition.
+pub(crate) fn wkt_like(s: &str) -> bool {
+    let t = s.trim();
+    let upper = t.to_ascii_uppercase();
+    !t.is_empty()
+        && (upper.starts_with("GEOGCS[")
+            || upper.starts_with("PROJCS[")
+            || upper.starts_with("COMPOUNDCRS[")
+            || upper.starts_with("GEODCRS[")
+            || upper.starts_with("PROJCRS[")
+            || upper.starts_with("VERTCRS["))
+}
+
+// ─── Legacy Esri ASCII codec ──────────────────────────────────────────────────
+
+/// Read an Esri ASCII grid from `path` with the legacy `f64` parser.
+pub(crate) fn read(path: &str) -> RasterResult<Raster> {
+    let file = File::open(path)?;
+    let reader = BufReader::with_capacity(128 * 1024, file);
+    parse(reader, path)
+}
+
+/// Parse an Esri ASCII grid from any `BufRead`.
+pub(crate) fn parse<R: BufRead>(reader: R, source: &str) -> RasterResult<Raster> {
+    let mut cols: Option<usize> = None;
+    let mut rows: Option<usize> = None;
+    let mut xll: Option<f64> = None;
+    let mut yll: Option<f64> = None;
+    let mut xll_is_corner = true;
+    let mut yll_is_corner = true;
+    let mut cell_size: Option<f64> = None;
+    let mut nodata: f64 = -9999.0;
+    let mut data: Vec<f64> = Vec::new();
+
+    let mut lines = reader.lines();
+
+    loop {
+        let raw = match lines.next() {
+            Some(Ok(l)) => l,
+            Some(Err(e)) => return Err(e.into()),
+            None => break,
+        };
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let first = line.chars().next().unwrap_or(' ');
+        if first.is_ascii_digit() || first == '-' || first == '+' {
+            parse_data_line(line, &mut data)?;
+            break;
+        }
+        if let Some((key, val)) = parse_key_value(line) {
+            match key.as_str() {
+                "ncols" => cols = Some(parse_usize(&key, &val)?),
+                "nrows" => rows = Some(parse_usize(&key, &val)?),
+                "xllcorner" => {
+                    xll = Some(parse_f64(&key, &val)?);
+                    xll_is_corner = true;
+                }
+                "xllcenter" => {
+                    xll = Some(parse_f64(&key, &val)?);
+                    xll_is_corner = false;
+                }
+                "yllcorner" => {
+                    yll = Some(parse_f64(&key, &val)?);
+                    yll_is_corner = true;
+                }
+                "yllcenter" => {
+                    yll = Some(parse_f64(&key, &val)?);
+                    yll_is_corner = false;
+                }
+                "cellsize" => cell_size = Some(parse_f64(&key, &val)?),
+                "nodata_value" | "nodata" => nodata = parse_f64(&key, &val)?,
+                _ => {}
+            }
+        }
+    }
+
+    let cols = cols.ok_or_else(|| RasterError::MissingField("ncols".into()))?;
+    let rows = rows.ok_or_else(|| RasterError::MissingField("nrows".into()))?;
+    let cs = cell_size.ok_or_else(|| RasterError::MissingField("cellsize".into()))?;
+    let xll = xll.ok_or_else(|| RasterError::MissingField("xllcorner/xllcenter".into()))?;
+    let yll = yll.ok_or_else(|| RasterError::MissingField("yllcorner/yllcenter".into()))?;
+
+    let x_min = if xll_is_corner { xll } else { xll - cs * 0.5 };
+    let y_min = if yll_is_corner { yll } else { yll - cs * 0.5 };
+
+    if cols == 0 || rows == 0 {
+        return Err(RasterError::InvalidDimensions { cols, rows });
+    }
+
+    let expected = cols.checked_mul(rows).ok_or_else(|| RasterError::CorruptData("rows*cols overflow".into()))?;
+    data.reserve(expected.saturating_sub(data.len()));
+
+    for line_result in lines {
+        let line = line_result?;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        parse_data_line(line, &mut data)?;
+        if data.len() >= expected {
+            break;
+        }
+    }
+
+    if data.len() < expected {
+        return Err(RasterError::CorruptData(format!("expected {expected} values, got {}", data.len())));
+    }
+    data.truncate(expected);
+
+    let prj_text = read_prj_sidecar(source);
+    let mut metadata = Vec::new();
+    let crs = if let Some(ref text) = prj_text {
+        metadata.push(("esri_ascii_prj_text".to_string(), text.clone()));
+        if wkt_like(text) { CrsInfo::from_wkt(text.clone()) } else { CrsInfo::default() }
+    } else {
+        CrsInfo::default()
+    };
+
+    let cfg =
+        RasterConfig { cols, rows, x_min, y_min, cell_size: cs, nodata, data_type: DataType::F64, crs, metadata, ..Default::default() };
+    Raster::from_data(cfg, data)
+}
+
+/// Write an Esri ASCII grid to any `Write`.
+pub(crate) fn write_to<W: Write>(w: &mut W, raster: &Raster) -> RasterResult<()> {
+    if raster.bands != 1 {
+        return Err(RasterError::UnsupportedDataType("Esri ASCII Grid writer currently supports single-band rasters only".into()));
+    }
+    writeln!(w, "ncols         {}", raster.cols)?;
+    writeln!(w, "nrows         {}", raster.rows)?;
+    writeln!(w, "xllcorner     {}", format_float(raster.x_min, 10))?;
+    writeln!(w, "yllcorner     {}", format_float(raster.y_min, 10))?;
+    writeln!(w, "cellsize      {}", format_float(raster.cell_size_x, 10))?;
+    writeln!(w, "NODATA_value  {}", format_float(raster.nodata, 6))?;
+
+    for row in 0..raster.rows {
+        let slice = raster.row_slice(0, row as isize);
+        let mut first = true;
+        for v in slice {
+            if !first {
+                write!(w, " ")?;
+            }
+            first = false;
+            write!(w, "{}", format_float(v, 6))?;
+        }
+        writeln!(w)?;
+    }
+    Ok(())
+}
+
+fn parse_usize(field: &str, val: &str) -> RasterResult<usize> {
+    val.trim().parse::<usize>().map_err(|_| RasterError::ParseError {
+        field: field.into(),
+        value: val.into(),
+        expected: "positive integer".into(),
+    })
+}
+
+fn parse_f64(field: &str, val: &str) -> RasterResult<f64> {
+    val.trim().parse::<f64>().map_err(|_| RasterError::ParseError {
+        field: field.into(),
+        value: val.into(),
+        expected: "floating-point number".into(),
+    })
+}
+
+fn parse_data_line(line: &str, buf: &mut Vec<f64>) -> RasterResult<()> {
+    for token in line.split_ascii_whitespace() {
+        let v: f64 = token.parse().map_err(|_| RasterError::CorruptData(format!("invalid data token: '{token}'")))?;
+        buf.push(v);
+    }
+    Ok(())
+}
+
+fn read_prj_sidecar(source: &str) -> Option<String> {
+    if source.trim().is_empty() {
+        return None;
+    }
+    let prj_path = with_extension(source, "prj");
+    std::fs::read_to_string(prj_path).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}

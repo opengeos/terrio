@@ -10,10 +10,10 @@
 use crate::formats::RasterDriver;
 #[cfg(feature = "pointcloud")]
 use crate::pointcloud::{Dimension, EptDataType, PointCloud, PointWriteOptions, Values};
+use crate::raster::RasterData;
 use crate::{DataType, RasterDataset, RasterWriteOptions, Result, VectorOpenOptions, VectorWriteOptions};
 use std::collections::HashMap;
 use std::path::Path;
-use wbraster::raster::RasterData;
 use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 
 /// `Ok(())`, or the error's message.
@@ -56,7 +56,7 @@ fn named(shown: &str, drivers: &str, allowed: &str) -> Outcome {
 fn raster() -> RasterDataset {
     let (cols, rows) = (5, 3);
     let data = RasterData::from_f64_vec(DataType::U8, (0..cols * rows).map(|v| v as f64).collect());
-    let cfg = wbraster::RasterConfig {
+    let cfg = crate::raster::RasterConfig {
         cols,
         rows,
         bands: 1,
@@ -246,7 +246,7 @@ fn tile_archives_open_only_with_their_driver_allowed() {
 #[cfg(feature = "tiles")]
 fn on_the_tile_grid() -> RasterDataset {
     let res = 2.0 * 6378137.0 * std::f64::consts::PI / 256.0 / 1024.0;
-    let cfg = wbraster::RasterConfig {
+    let cfg = crate::raster::RasterConfig {
         cols: 300,
         rows: 200,
         bands: 1,

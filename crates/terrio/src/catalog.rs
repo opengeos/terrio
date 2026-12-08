@@ -11,11 +11,11 @@ use crate::cog::{LazyRaster, Window, WindowOptions, WindowSource};
 use crate::crs::SpatialRef;
 use crate::ops::warp::{Nodata, WarpOptions};
 use crate::ops::{Resampling, apply_gt, invert_gt};
+use crate::raster::RasterData;
+use crate::raster::{DataType, Raster, RasterConfig};
 use crate::{Error, RasterDataset, Result, VectorOpenOptions};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use wbraster::raster::RasterData;
-use wbraster::{DataType, Raster, RasterConfig};
 use wbvector::{FieldValue, Layer};
 
 // At most 1 MiB retained after a read; larger coverage results belong only to the caller.
@@ -1274,7 +1274,7 @@ mod allow_list_tests {
             bands: 1,
             cell_size: 1.0,
             data_type: DataType::F64,
-            crs: wbraster::CrsInfo::from_epsg(3857),
+            crs: crate::raster::CrsInfo::from_epsg(3857),
             ..Default::default()
         };
         let tile = Raster::from_data_native(cfg, RasterData::F64(vec![7.0; 16])).unwrap();

@@ -9,10 +9,10 @@
 //! files, and building rasters.
 
 use crate::crs::SpatialRef;
+use crate::raster::RasterData;
+use crate::raster::{CrsInfo, DataType, Raster, RasterConfig};
 use crate::{Error, RasterDataset, Result};
 use std::path::{Path, PathBuf};
-use wbraster::raster::RasterData;
-use wbraster::{CrsInfo, DataType, Raster, RasterConfig};
 
 /// A complete finite JPEG quality in 1..=100, truncating fractional values for the encoder.
 /// Unlike GDAL 3.12.1's standalone JPEG parser, numeric prefixes are not accepted.
@@ -2246,7 +2246,7 @@ mod dataset_pam_fallback_tests {
         let mut ds = crate::ops::build_raster(
             crate::ops::Grid { width: 1, height: 1, geo_transform: [0., 1., 0., 1., 0., -1.] },
             vec![vec![1.], vec![2.]],
-            wbraster::DataType::F64,
+            crate::raster::DataType::F64,
             None,
             &Default::default(),
             crate::ops::convert_value,
@@ -2267,7 +2267,7 @@ mod dataset_pam_fallback_tests {
         let mut ds = crate::ops::build_raster(
             crate::ops::Grid { width: 1, height: 1, geo_transform: [0., 1., 0., 1., 0., -1.] },
             vec![vec![1.], vec![2.]],
-            wbraster::DataType::F64,
+            crate::raster::DataType::F64,
             None,
             &Default::default(),
             crate::ops::convert_value,

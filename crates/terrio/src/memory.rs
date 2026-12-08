@@ -866,7 +866,7 @@ pub(crate) mod codec {
         }
         if RasterDriver::for_extension(name) == Some(RasterDriver::AAIGrid) {
             crate::drivers::declared_header::check_ascii_bytes(&bytes)?;
-            let raster = wbraster::formats::esri_ascii::parse(Cursor::new(&bytes), name)?;
+            let raster = crate::drivers::esri_ascii_legacy::parse(Cursor::new(&bytes), name)?;
             return Ok(Dataset::Raster(RasterDataset::with_driver(raster, RasterDriver::AAIGrid, true)));
         }
         let driver = vector_driver(&bytes, name).ok_or_else(|| Error::Unsupported(format!("'{name}': format not recognized")))?;
@@ -1057,7 +1057,7 @@ pub(crate) mod codec {
             }
             RasterDriver::AAIGrid => {
                 let mut out = Vec::new();
-                wbraster::formats::esri_ascii::write_to(&mut out, &ds.raster)?;
+                crate::drivers::esri_ascii_legacy::write_to(&mut out, &ds.raster)?;
                 Ok(out)
             }
             #[cfg(feature = "sqlite")]
@@ -1193,8 +1193,8 @@ mod tests {
     }
 
     use super::*;
-    use wbraster::raster::RasterData;
-    use wbraster::{DataType, Raster};
+    use crate::raster::RasterData;
+    use crate::raster::{DataType, Raster};
 
     #[test]
     fn geometries_as_text_read_from_geojson_lists_bounds_and_wkt() {
@@ -1659,7 +1659,7 @@ mod tests {
     fn raster(bands: usize, dt: DataType) -> RasterDataset {
         let (cols, rows) = (5, 3);
         let data = RasterData::from_f64_vec(dt, (0..cols * rows * bands).map(|v| v as f64).collect());
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols,
             rows,
             bands,
@@ -2041,7 +2041,7 @@ mod tests {
         let (cols, rows) = (40, 33);
         let make = |bands: usize, dt: DataType| {
             let v: Vec<f64> = (0..cols * rows * bands).map(|i| ((i * 7) % 200) as f64).collect();
-            let cfg = wbraster::RasterConfig { cols, rows, bands, nodata: -1.0, data_type: dt, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols, rows, bands, nodata: -1.0, data_type: dt, ..Default::default() };
             RasterDataset::new(Raster::from_data_native(cfg, RasterData::from_f64_vec(dt, v)).unwrap(), false)
         };
         let cases = [
@@ -2070,7 +2070,7 @@ mod tests {
         assert!(back.raster.data.to_f64_vec().iter().zip(ds.raster.data.to_f64_vec()).all(|(a, b)| (a - b).abs() <= 0.5));
         for (bands, tile) in [(3, Some(32)), (1, None)] {
             let v: Vec<f64> = (0..cols * rows * bands).map(|i| ((i % cols) * 3 + (i / cols % rows) * 2) as f64).collect();
-            let cfg = wbraster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
+            let cfg = crate::raster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
             let ds = RasterDataset::new(Raster::from_data_native(cfg, RasterData::from_f64_vec(DataType::U8, v)).unwrap(), false);
             let options = RasterWriteOptions { compression: Some("JPEG".into()), tile_size: tile, ..Default::default() };
             let bytes = codec::write_raster(&ds, RasterDriver::GTiff, &options, "x").unwrap();

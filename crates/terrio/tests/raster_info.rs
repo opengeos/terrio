@@ -11,7 +11,7 @@ fn dataset(gt: [f64; 6]) -> RasterDataset {
         rows: 20,
         bands: 1,
         data_type: DataType::U8,
-        crs: wbraster::CrsInfo::from_epsg(32613),
+        crs: terrio::raster::CrsInfo::from_epsg(32613),
         ..Default::default()
     };
     let mut ds = RasterDataset::new(Raster::new(cfg), false);

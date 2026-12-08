@@ -1503,7 +1503,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let gpkg_path = dir.path().join("raster_only.gpkg");
         let gpkg_str = gpkg_path.to_str().unwrap();
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: 4,
             rows: 4,
             bands: 1,

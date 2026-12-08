@@ -16,8 +16,8 @@
 //! the passes when that type is a signed integer, as GDAL stores them in the output band.
 
 use super::{Grid, build_raster};
+use crate::raster::DataType;
 use crate::{Error, RasterDataset, Result};
-use wbraster::DataType;
 
 /// Options for [`proximity`], named after `gdal_proximity.py`'s.
 #[derive(Debug, Clone)]

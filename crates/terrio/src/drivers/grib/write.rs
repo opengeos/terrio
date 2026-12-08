@@ -34,9 +34,9 @@
 //! largest values wrap to the smallest). terrio adds the bit.
 
 use crate::dataset::geo_transform;
+use crate::raster::{DataType, Raster};
 use crate::{BandMetadata, Error, RasterWriteOptions, Result};
 use std::path::Path;
-use wbraster::{DataType, Raster};
 
 /// Writes `r` as a GRIB2 file, one message per band.
 pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, options: &RasterWriteOptions) -> Result<()> {

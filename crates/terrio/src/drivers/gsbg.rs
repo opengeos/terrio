@@ -8,9 +8,9 @@
 
 use super::common;
 use crate::formats::RasterDriver;
+use crate::raster::{DataType, Raster};
 use crate::{Error, RasterDataset, Result};
 use std::path::Path;
-use wbraster::{DataType, Raster};
 
 /// The value Surfer uses for blanked (nodata) cells.
 const BLANK: f32 = 1.701_41e38;

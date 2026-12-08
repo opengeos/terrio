@@ -10,8 +10,8 @@ use terrio::formats::RasterDriver;
 use terrio::ops::Resampling;
 use terrio::ops::overview::OverviewSelection;
 use terrio::ops::warp::RasterDataRef;
+use terrio::raster::RasterData;
 use terrio::{DataType, LazyRaster, RasterDataset, RasterWriteOptions, ResampledReadOptions, Window, WindowOptions};
-use wbraster::raster::RasterData;
 
 /// A metadata domain as Python gets it: the band (from 1, 0 for the dataset), the domain, its items.
 type BandDomain = (usize, String, Vec<(String, String)>);

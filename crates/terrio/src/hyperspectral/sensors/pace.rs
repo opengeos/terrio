@@ -9,9 +9,9 @@
 use super::{attr_f64, attr_str, read_array_f64};
 use crate::hyperspectral::{CubeSource, Georeferencing, OpenOptions, Sensor, SpectralCube};
 use crate::multidim;
+use crate::raster::CrsInfo;
 use crate::{Error, Result};
 use std::sync::Arc;
-use wbraster::CrsInfo;
 
 /// Opens a NASA PACE OCI L2 NetCDF-4 file lazily.
 pub(crate) fn open_multidim(md: multidim::Dataset, options: &OpenOptions) -> Result<SpectralCube> {

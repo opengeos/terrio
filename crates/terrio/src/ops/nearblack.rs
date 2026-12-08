@@ -28,9 +28,9 @@
 //! output is Byte.
 
 use super::Grid;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, RasterDataset, Result};
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// The collar-cleaning algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

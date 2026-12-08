@@ -5,8 +5,8 @@
 
 use crate::drivers::gtiff_write::{CogWriter, TiffOptions};
 use crate::formats::RasterDriver;
+use crate::raster::RasterData;
 use crate::{Error, GeoTiffWriter, RasterDataset, RasterWriteOptions, Result};
-use wbraster::raster::RasterData;
 
 /// About this many bytes of values per strip: a few strips are in flight at once (read ahead,
 /// computed, compressed).
@@ -532,7 +532,7 @@ mod tests {
     use super::*;
     use crate::crs::SpatialRef;
     use crate::ops::{Grid, raster_header};
-    use wbraster::DataType;
+    use crate::raster::DataType;
 
     /// The strip reader sees the caller's configuration scopes, as a read on the caller's thread
     /// would (a VRT opening its sources as it reads them takes its HTTP headers from them).
@@ -683,8 +683,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for dtype in [DataType::U8, DataType::U16] {
             for bands in [3, 4] {
-                let cfg = wbraster::RasterConfig { cols: 40, rows: 30, bands, data_type: dtype, ..Default::default() };
-                let raster = wbraster::Raster::from_data_native(cfg, RasterData::new_filled(dtype, 40 * 30 * bands, 17.0)).unwrap();
+                let cfg = crate::raster::RasterConfig { cols: 40, rows: 30, bands, data_type: dtype, ..Default::default() };
+                let raster = crate::raster::Raster::from_data_native(cfg, RasterData::new_filled(dtype, 40 * 30 * bands, 17.0)).unwrap();
                 let mut ds = RasterDataset::with_driver(raster, RasterDriver::GTiff, false);
                 ds.set_geo_transform([10., 2., 0., 70., 0., -2.]);
                 ds.band_metadata = ["Red", "Green", "Blue", "Alpha"][..bands]
@@ -745,8 +745,8 @@ mod tests {
                 _ => 20,
             })
             .collect();
-        let cfg = wbraster::RasterConfig { cols: width, rows: height, bands, data_type: DataType::U8, ..Default::default() };
-        let raster = wbraster::Raster::from_data_native(cfg, RasterData::U8(data)).unwrap();
+        let cfg = crate::raster::RasterConfig { cols: width, rows: height, bands, data_type: DataType::U8, ..Default::default() };
+        let raster = crate::raster::Raster::from_data_native(cfg, RasterData::U8(data)).unwrap();
         let mut ds = RasterDataset::with_driver(raster, RasterDriver::GTiff, false);
         ds.band_metadata = ["Red", "Green", "Blue", "Alpha"]
             .iter()
@@ -894,13 +894,13 @@ mod tests {
     fn utm_raster() -> RasterDataset {
         let (w, h) = (300, 200);
         let values: Vec<f32> = (0..w * h).map(|i| if i % 41 == 0 { -9999.0 } else { (i % 1013) as f32 * 0.5 }).collect();
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: w,
             rows: h,
             bands: 1,
             nodata: -9999.0,
             data_type: DataType::F32,
-            crs: wbraster::CrsInfo::from_epsg(32613),
+            crs: crate::raster::CrsInfo::from_epsg(32613),
             metadata: vec![("SOURCE".into(), "test".into())],
             ..Default::default()
         };

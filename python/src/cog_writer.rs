@@ -6,8 +6,8 @@ use numpy::{PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use terrio::crs::SpatialRef;
+use terrio::raster::RasterData;
 use terrio::{DataType, RasterDataset};
-use wbraster::raster::RasterData;
 
 /// A Cloud Optimized GeoTIFF written a few rows at a time, without the whole raster in memory:
 /// each level's rows of tiles are compressed as they are complete (into temporary files), its

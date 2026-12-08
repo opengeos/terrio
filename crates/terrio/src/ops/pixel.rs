@@ -24,8 +24,8 @@
 //! convert them.
 
 use super::convert_value;
+use crate::raster::DataType;
 use crate::{Error, RasterDataset, Result};
-use wbraster::DataType;
 
 /// Options for [`unscale`].
 #[derive(Debug, Clone, Default)]
@@ -65,7 +65,7 @@ pub fn unscale(ds: &RasterDataset, o: &UnscaleOptions) -> Result<RasterDataset> 
     let n = ds.raster.cols * ds.raster.rows;
     let nbands = ds.raster.bands;
     let wide = works_in_f64(src, dst);
-    let mut data = wbraster::raster::RasterData::new_filled(dst, n * nbands, 0.0);
+    let mut data = crate::raster::RasterData::new_filled(dst, n * nbands, 0.0);
     for b in 0..nbands {
         let (scale, offset) = band_scale_offset(ds, b + 1);
         let nodata = ds.band_nodata(b + 1);
@@ -107,7 +107,7 @@ pub fn unscale(ds: &RasterDataset, o: &UnscaleOptions) -> Result<RasterDataset> 
 }
 
 /// Converts each computed sample directly into its final typed band slot.
-fn fill_band(data: &mut wbraster::raster::RasterData, band: usize, n: usize, value: impl Fn(usize) -> f64 + Sync + Send) {
+fn fill_band(data: &mut crate::raster::RasterData, band: usize, n: usize, value: impl Fn(usize) -> f64 + Sync + Send) {
     if n == 0 {
         return;
     }
@@ -121,7 +121,7 @@ fn fill_band(data: &mut wbraster::raster::RasterData, band: usize, n: usize, val
             })
         };
     }
-    use wbraster::raster::RasterData as D;
+    use crate::raster::RasterData as D;
     match data {
         D::U8(v) => fill!(v, u8),
         D::I8(v) => fill!(v, i8),
@@ -206,7 +206,7 @@ pub fn nodata_to_alpha(ds: &RasterDataset, o: &NodataToAlphaOptions) -> Result<R
             return Err(Error::InvalidArgument(format!("{k} nodata values for {nbands} bands: give one value, or one per band")));
         }
     };
-    use wbraster::raster::RasterData as D;
+    use crate::raster::RasterData as D;
     // Int8 alpha saturates at 127, as GDAL converts its Byte mask.
     let on = convert_value(255.0, r.data_type);
     macro_rules! with_alpha {
@@ -607,7 +607,7 @@ pub fn reclassify(ds: &RasterDataset, o: &ReclassifyOptions) -> Result<RasterDat
     let first_nodata = ds.band_nodata(1);
     let mut mappings = std::collections::HashMap::new();
     mappings.insert(first_nodata.map(f64::to_bits), Reclassifier::parse(&o.mapping, first_nodata, Some(dst))?);
-    let mut data = wbraster::raster::RasterData::new_filled(dst, n * r.bands, 0.0);
+    let mut data = crate::raster::RasterData::new_filled(dst, n * r.bands, 0.0);
     for b in 0..r.bands {
         let nodata = ds.band_nodata(b + 1);
         let rc = match mappings.entry(nodata.map(f64::to_bits)) {

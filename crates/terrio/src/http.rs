@@ -7475,7 +7475,7 @@ pub(crate) mod tests {
         let _serial = cache_test_guard();
         let dir = tempfile::tempdir().unwrap();
         let raster = |bands: usize| {
-            let cfg = wbraster::RasterConfig {
+            let cfg = crate::raster::RasterConfig {
                 cols: 8,
                 rows: 6,
                 bands,
@@ -7483,12 +7483,12 @@ pub(crate) mod tests {
                 y_min: 47.0,
                 cell_size: 0.5,
                 nodata: -9999.0,
-                data_type: wbraster::DataType::U8,
-                crs: wbraster::CrsInfo::from_epsg(4326),
+                data_type: crate::raster::DataType::U8,
+                crs: crate::raster::CrsInfo::from_epsg(4326),
                 ..Default::default()
             };
             let data = (0..48 * bands).map(|i| (i * 5 % 251) as u8).collect();
-            wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::U8(data)).unwrap()
+            crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8(data)).unwrap()
         };
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         for (name, bands) in [("x.asc", 1), ("x.grd", 1), ("x.gpkg", 1), ("x.nc", 1), ("x.dt1", 1), ("x.webp", 3)] {
@@ -7692,7 +7692,7 @@ pub(crate) mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let grd = dir.path().join("x.grd");
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: 8,
             rows: 6,
             bands: 1,
@@ -7700,12 +7700,13 @@ pub(crate) mod tests {
             y_min: 47.0,
             cell_size: 0.5,
             nodata: -9999.0,
-            data_type: wbraster::DataType::U8,
-            crs: wbraster::CrsInfo::from_epsg(4326),
+            data_type: crate::raster::DataType::U8,
+            crs: crate::raster::CrsInfo::from_epsg(4326),
             ..Default::default()
         };
-        let data = wbraster::raster::RasterData::U8((0..48).map(|i| (i * 5 % 251) as u8).collect());
-        crate::write_raster(&wbraster::Raster::from_data_native(cfg, data).unwrap(), grd.to_str().unwrap(), &Default::default()).unwrap();
+        let data = crate::raster::RasterData::U8((0..48).map(|i| (i * 5 % 251) as u8).collect());
+        crate::write_raster(&crate::raster::Raster::from_data_native(cfg, data).unwrap(), grd.to_str().unwrap(), &Default::default())
+            .unwrap();
         let surfer = std::fs::read(&grd).unwrap();
         assert!(surfer.starts_with(b"DSBB"));
         let local = crate::open_raster(grd.to_str().unwrap()).unwrap().raster.data.to_f64_vec();
@@ -7778,8 +7779,8 @@ pub(crate) mod tests {
         assert!(requests == 1 && asked_bytes(&seen) <= FIRST_READ, "refused after its first request");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("g.tif");
-        let cfg = wbraster::RasterConfig { cols: 4, rows: 3, bands: 1, data_type: wbraster::DataType::U8, ..Default::default() };
-        let raster = wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::U8((0..12).collect())).unwrap();
+        let cfg = crate::raster::RasterConfig { cols: 4, rows: 3, bands: 1, data_type: crate::raster::DataType::U8, ..Default::default() };
+        let raster = crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8((0..12).collect())).unwrap();
         crate::write_raster(&raster, path.to_str().unwrap(), &Default::default()).unwrap();
         for (drivers, opened) in [("PNG", false), ("PNG,GTiff", true)] {
             let (base, seen) = serve_recording(std::fs::read(&path).unwrap(), None);

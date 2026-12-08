@@ -355,11 +355,11 @@ fn raster(cols: usize, rows: usize, bands: usize) -> RasterDataset {
         cell_size: 10.0,
         nodata: 0.0,
         data_type: DataType::U16,
-        crs: wbraster::CrsInfo::from_epsg(32633),
+        crs: terrio::raster::CrsInfo::from_epsg(32633),
         ..Default::default()
     };
     let values: Vec<f64> = (0..cols * rows * bands).map(|i| (1 + i % 60000) as f64).collect();
-    let data = wbraster::raster::RasterData::from_f64_vec(DataType::U16, values);
+    let data = terrio::raster::RasterData::from_f64_vec(DataType::U16, values);
     RasterDataset::new(Raster::from_data_native(cfg, data).unwrap(), true)
 }
 

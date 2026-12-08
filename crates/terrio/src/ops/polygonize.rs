@@ -12,8 +12,8 @@
 //! left out. Polygon vertices lie on pixel corners; exterior rings run counter-clockwise and holes
 //! clockwise, and only the corners where a boundary turns are kept.
 
+use crate::raster::DataType;
 use crate::{Error, RasterDataset, Result};
-use wbraster::DataType;
 use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 /// Options for [`polygonize`], named after `gdal_polygonize`'s.
@@ -328,7 +328,7 @@ fn signed_area(r: &[Coord]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbraster::{Raster, RasterConfig};
+    use crate::raster::{Raster, RasterConfig};
 
     fn raster(cols: usize, rows: usize, data: &[f64], nodata: Option<f64>) -> RasterDataset {
         let cfg = RasterConfig {

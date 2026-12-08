@@ -970,7 +970,7 @@ mod tests {
             sources.push(source);
         }
         let output = mosaic(&sources, &Default::default()).unwrap();
-        let wbraster::raster::RasterData::F64(coordinates) = output.array("y").unwrap().read().unwrap().data().unwrap() else {
+        let crate::raster::RasterData::F64(coordinates) = output.array("y").unwrap().read().unwrap().data().unwrap() else {
             panic!("expected Float64 coordinates")
         };
         let actual: Vec<u64> = coordinates.iter().map(|value| value.to_bits()).collect();

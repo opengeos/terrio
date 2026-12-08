@@ -348,64 +348,6 @@ impl RasterDriver {
             _ => Self::ALL.iter().copied().find(|d| *d != Self::Cog && d.info().extensions.contains(&ext.as_str())),
         }
     }
-
-    /// The driver's `wbraster` format, which reads the files the driver names when terrio's own
-    /// drivers do not (`None`: never `wbraster`).
-    pub(crate) fn to_wb(self) -> Option<wbraster::RasterFormat> {
-        use wbraster::RasterFormat as F;
-        Some(match self {
-            Self::GTiff | Self::Cog => F::GeoTiff,
-            Self::AAIGrid => F::EsriAscii,
-            Self::AIG => F::EsriBinary,
-            Self::EHdr => F::EsriFloat,
-            Self::GRASSASCIIGrid => F::GrassAscii,
-            Self::GSBG => F::SurferGrd,
-            Self::PCRaster => F::Pcraster,
-            Self::SAGA => F::Saga,
-            Self::RST => F::Idrisi,
-            Self::ERS => F::ErMapper,
-            Self::ENVI => F::Envi,
-            Self::HFA => F::HfaImg,
-            Self::GPKG => F::GeoPackage,
-            Self::JP2 => F::Jpeg2000,
-            Self::PNG => F::Png,
-            Self::JPEG => F::Jpeg,
-            Self::XYZ => F::Xyz,
-            Self::Zarr => F::Zarr,
-            Self::DTED => F::Dted,
-            // terrio reads and writes NetCDF, GRIB, WebP and SRTM tiles, and reads HDF5, itself; the
-            // GDAL backend reads and writes GRIB in builds with `gdal` and without `grib`.
-            Self::NetCDF | Self::HDF5 | Self::GRIB | Self::WEBP | Self::SRTMHGT => return None,
-            // Never used: terrio reads and writes VRTs and tile archives, and reads STAC mosaics
-            // itself; GDAL reads its formats.
-            Self::VRT | Self::GTI | Self::STACIT | Self::STACTA | Self::MBTiles | Self::PMTiles | Self::Gdal => F::GeoTiff,
-        })
-    }
-
-    pub(crate) fn from_wb(f: wbraster::RasterFormat) -> Self {
-        use wbraster::RasterFormat as F;
-        match f {
-            F::GeoTiff => Self::GTiff,
-            F::EsriAscii => Self::AAIGrid,
-            F::EsriBinary => Self::AIG,
-            F::EsriFloat => Self::EHdr,
-            F::GrassAscii => Self::GRASSASCIIGrid,
-            F::SurferGrd => Self::GSBG,
-            F::Pcraster => Self::PCRaster,
-            F::Saga => Self::SAGA,
-            F::Idrisi => Self::RST,
-            F::ErMapper => Self::ERS,
-            F::Envi => Self::ENVI,
-            F::HfaImg => Self::HFA,
-            F::GeoPackage => Self::GPKG,
-            F::Jpeg2000 => Self::JP2,
-            F::Png => Self::PNG,
-            F::Jpeg => Self::JPEG,
-            F::Xyz => Self::XYZ,
-            F::Zarr => Self::Zarr,
-            F::Dted => Self::DTED,
-        }
-    }
 }
 
 impl VectorDriver {
@@ -1860,19 +1802,6 @@ mod tests {
         }
         for name in ["ESRI Shapefile", "JP2X", "OpenJPEG", ""] {
             assert_eq!(RasterDriver::from_name(name), None, "{name}");
-        }
-    }
-
-    /// Only Zarr is read with `wbraster`'s Zarr reader, and GRIB, netCDF, HDF5, WebP and SRTM tiles
-    /// have no `wbraster` format: terrio reads them itself (the GDAL backend reads GRIB in builds
-    /// with `gdal` and without `grib`).
-    #[test]
-    fn only_zarr_maps_to_the_wbraster_zarr_reader() {
-        let zarr: Vec<RasterDriver> =
-            RasterDriver::ALL.iter().copied().filter(|d| d.to_wb() == Some(wbraster::RasterFormat::Zarr)).collect();
-        assert_eq!(zarr, vec![RasterDriver::Zarr]);
-        for driver in [RasterDriver::NetCDF, RasterDriver::HDF5, RasterDriver::GRIB, RasterDriver::WEBP, RasterDriver::SRTMHGT] {
-            assert_eq!(driver.to_wb(), None, "{driver:?}");
         }
     }
 

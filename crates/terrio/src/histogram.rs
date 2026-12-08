@@ -24,7 +24,7 @@
 //! it is, as GDAL uses it.
 
 use crate::RasterDataset;
-use wbraster::DataType;
+use crate::raster::DataType;
 
 /// A band's histogram.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -347,8 +347,8 @@ pub(crate) fn driver_block(ds: &RasterDataset) -> Option<(usize, usize)> {
 mod tests {
     use super::*;
     use crate::drivers::common;
-    use wbraster::CrsInfo;
-    use wbraster::raster::RasterData;
+    use crate::raster::CrsInfo;
+    use crate::raster::RasterData;
 
     fn raster(data: RasterData, cols: usize, rows: usize, nodata: Option<f64>) -> RasterDataset {
         let r = common::make_raster(cols, rows, 1, data, [0.0, 1.0, 0.0, 0.0, 0.0, -1.0], CrsInfo::default(), nodata).unwrap();

@@ -39,14 +39,14 @@ mod multidim;
 use crate::formats::RasterDriver;
 use crate::memfs;
 use crate::ops::window::avx2_rows;
+use crate::raster::RasterData;
+use crate::raster::{CrsInfo, DataType, Raster};
 use crate::{Error, RasterDataset, Result};
 pub(crate) use cube::write as write_cube;
 pub(crate) use multidim::{MdSource, md_open, md_write};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::Path;
-use wbraster::raster::RasterData;
-use wbraster::{CrsInfo, DataType, Raster};
 
 fn bad(msg: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("Zarr: {msg}"))
