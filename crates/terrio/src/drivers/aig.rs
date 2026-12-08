@@ -34,7 +34,11 @@ pub(crate) fn read(path: &str) -> RasterResult<Raster> {
 /// Write an Esri Binary Grid into a workspace directory.
 pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
     let dir = if path.ends_with(".adf") {
-        Path::new(path).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| ".".to_string())
+        Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".to_string())
     } else {
         path.trim_end_matches('/').to_string()
     };
@@ -50,7 +54,11 @@ fn resolve_grid_dir(path: &str) -> RasterResult<String> {
         return Ok(path.trim_end_matches('/').to_string());
     }
     if p.is_file() {
-        return Ok(p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_else(|| ".".to_string()));
+        return Ok(p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| d.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".to_string()));
     }
     if p.exists() {
         return Ok(path.to_string());
@@ -285,5 +293,15 @@ mod tests {
         assert_eq!(r2.rows, 2);
         assert!((r2.get(0, 0, 0) - 1.0).abs() < 1e-4);
         assert!((r2.get(0, 1, 2) - 6.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn bare_relative_adf_parent_resolves_to_dot_not_root() {
+        let dir = Path::new("hdr.adf")
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| d.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".to_string());
+        assert_eq!(dir, ".");
     }
 }

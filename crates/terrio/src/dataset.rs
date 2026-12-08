@@ -1702,6 +1702,7 @@ fn read_legacy_raster(path: &str, driver: RasterDriver, fallback_ascii: bool) ->
         RasterDriver::GRASSASCIIGrid => crate::drivers::grass_ascii::read(path).map_err(Into::into),
         RasterDriver::PCRaster => crate::drivers::pcraster::read(path).map_err(Into::into),
         RasterDriver::DTED => crate::drivers::dted::read(path).map_err(Into::into),
+        RasterDriver::GSBG => crate::drivers::surfer_legacy::read(path),
         RasterDriver::AAIGrid if fallback_ascii => crate::drivers::esri_ascii_legacy::read(path).map_err(Into::into),
         _ => Err(Error::Unsupported(format!("'{path}': no {} reader in this build", driver.name()))),
     }
@@ -1719,7 +1720,10 @@ fn read_raster_local(path: &str) -> Result<RasterDataset> {
     }
     let (raster, driver) = match RasterDriver::for_extension(path) {
         Some(driver)
-            if matches!(driver, RasterDriver::AIG | RasterDriver::GRASSASCIIGrid | RasterDriver::PCRaster | RasterDriver::DTED) =>
+            if matches!(
+                driver,
+                RasterDriver::AIG | RasterDriver::GRASSASCIIGrid | RasterDriver::PCRaster | RasterDriver::DTED | RasterDriver::GSBG
+            ) =>
         {
             crate::drivers::declared_header::check_fallback(Path::new(path), driver)?;
             (read_legacy_raster(path, driver, false)?, driver)

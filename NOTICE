@@ -1930,6 +1930,7 @@ Terrio files adapted from wbraster 0.2.1:
   crates/terrio/src/drivers/dted.rs (from src/formats/dted.rs)
   crates/terrio/src/drivers/grass_ascii.rs (from src/formats/grass_ascii.rs)
   crates/terrio/src/drivers/pcraster.rs (from src/formats/pcraster.rs)
+  crates/terrio/src/drivers/surfer_legacy.rs (from src/formats/surfer.rs)
   crates/terrio/src/drivers/esri_ascii_legacy.rs (from src/formats/esri_ascii.rs and src/io_utils.rs)
   crates/terrio/src/drivers/declared_header.rs (header layouts from
     src/formats/dted.rs, pcraster.rs, esri_binary.rs and grass_ascii.rs;

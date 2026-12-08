@@ -4,7 +4,7 @@
 // No code is translated from these sources.
 
 //! Golden Software Surfer 6 binary grids (`DSBB`), as GDAL's GSBG driver writes them. Surfer's
-//! ASCII and Surfer 7 grids are read by wbraster.
+//! ASCII (`DSAA`) and Surfer 7 (`DSRB`) grids are read by `drivers::surfer_legacy`.
 
 use super::common;
 use crate::formats::RasterDriver;
