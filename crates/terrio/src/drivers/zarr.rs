@@ -2790,16 +2790,32 @@ enum Version {
     V3,
 }
 
-/// Compressors terrio writes: the codec and its metadata.
-fn compressor(name: Option<&str>, version: Version) -> Result<(Option<Codec>, Value)> {
+/// A compressor terrio writes: the codec and its level, and its metadata.
+type Compressor = (Option<(Codec, u32)>, Value);
+
+/// The compressor `name` (GDAL's `COMPRESS`) at the level of the creation options `co`'s
+/// `ZLIB_LEVEL` (1 to 9, default 6), `GZIP_LEVEL` (1 to 9, default 6) or `ZSTD_LEVEL` (1 to 22,
+/// default 1). As GDAL 3.13.3 does, every level given is checked, and the levels of other codecs
+/// are ignored.
+fn compressor(name: Option<&str>, co: &[(String, String)], version: Version) -> Result<Compressor> {
+    let level = |key: &str, max: u32, default: u32| match co.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+        None => Ok(default),
+        Some((_, v)) => v
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|l| (1..=max).contains(l))
+            .ok_or_else(|| Error::InvalidArgument(format!("invalid {key} '{v}' (1 to {max})"))),
+    };
+    let (zlib, gzip, zstd) = (level("ZLIB_LEVEL", 9, 6)?, level("GZIP_LEVEL", 9, 6)?, level("ZSTD_LEVEL", 22, 1)?);
     let v3 = version == Version::V3;
     Ok(match name.map(str::to_ascii_uppercase).as_deref() {
         None | Some("NONE") => (None, Value::Null),
-        Some("ZLIB") | Some("DEFLATE") if !v3 => (Some(Codec::Zlib), json!({"id": "zlib", "level": 6})),
-        Some("GZIP") if v3 => (Some(Codec::Gzip), json!({"name": "gzip", "configuration": {"level": 6}})),
-        Some("GZIP") => (Some(Codec::Gzip), json!({"id": "gzip", "level": 6})),
-        Some("ZSTD") if v3 => (Some(Codec::Zstd), json!({"name": "zstd", "configuration": {"level": 1, "checksum": false}})),
-        Some("ZSTD") => (Some(Codec::Zstd), json!({"id": "zstd", "level": 1})),
+        Some("ZLIB") | Some("DEFLATE") if !v3 => (Some((Codec::Zlib, zlib)), json!({"id": "zlib", "level": zlib})),
+        Some("GZIP") if v3 => (Some((Codec::Gzip, gzip)), json!({"name": "gzip", "configuration": {"level": gzip}})),
+        Some("GZIP") => (Some((Codec::Gzip, gzip)), json!({"id": "gzip", "level": gzip})),
+        Some("ZSTD") if v3 => (Some((Codec::Zstd, zstd)), json!({"name": "zstd", "configuration": {"level": zstd, "checksum": false}})),
+        Some("ZSTD") => (Some((Codec::Zstd, zstd)), json!({"id": "zstd", "level": zstd})),
         Some(other) => {
             let names = if v3 { "NONE, GZIP, ZSTD" } else { "NONE, ZLIB, GZIP, ZSTD" };
             return Err(Error::InvalidArgument(format!("Zarr compression '{other}' is not supported ({names})")));
@@ -2807,20 +2823,22 @@ fn compressor(name: Option<&str>, version: Version) -> Result<(Option<Codec>, Va
     })
 }
 
-fn compress(codec: &Option<Codec>, data: Vec<u8>) -> Result<Vec<u8>> {
+/// `data` compressed by `codec` at its level (Zstandard above level 4 needs the `libzstd`
+/// feature; without it, `zrip` writes level 4).
+fn compress(codec: &Option<(Codec, u32)>, data: Vec<u8>) -> Result<Vec<u8>> {
     use std::io::Write;
-    Ok(match codec {
-        Some(Codec::Zlib) => {
-            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
+    Ok(match *codec {
+        Some((Codec::Zlib, level)) => {
+            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(level));
             e.write_all(&data)?;
             e.finish()?
         }
-        Some(Codec::Gzip) => {
-            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+        Some((Codec::Gzip, level)) => {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(level));
             e.write_all(&data)?;
             e.finish()?
         }
-        Some(Codec::Zstd) => zrip::compress(&data, 1).map_err(|e| bad(format!("zstd: {e}")))?,
+        Some((Codec::Zstd, level)) => crate::zstandard::compress(&data, level as i32).map_err(|e| bad(format!("zstd: {e}")))?,
         _ => data,
     })
 }
@@ -2904,9 +2922,9 @@ fn copy_rows(a: &NewArray, idx: &[usize], chunk: &mut [u8]) {
 }
 
 /// Writes one array (metadata and chunks), returning its metadata documents by file name.
-fn write_array(dir: &Path, a: &NewArray, compression: Option<&str>, version: Version) -> Result<Vec<(String, Value)>> {
+fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Version) -> Result<Vec<(String, Value)>> {
     memfs::create_dir_all(dir)?;
-    let (codec, compressor_meta) = compressor(compression, version)?;
+    let (codec, compressor_meta) = compressor;
     let (size, nd) = (a.data_type.size_bytes(), a.shape.len());
     let grid: Vec<usize> = a.shape.iter().zip(a.chunks).map(|(s, c)| s.div_ceil(*c)).collect();
     let chunk_len: usize = a.chunks.iter().product();
@@ -2953,7 +2971,7 @@ fn write_array(dir: &Path, a: &NewArray, compression: Option<&str>, version: Ver
                 p
             }
         };
-        memfs::write(&file, compress(&codec, chunk)?)?;
+        memfs::write(&file, compress(codec, chunk)?)?;
         Ok(())
     });
     results.into_iter().collect::<Result<Vec<()>>>()?;
@@ -2976,7 +2994,7 @@ fn write_array(dir: &Path, a: &NewArray, compression: Option<&str>, version: Ver
         Version::V3 => {
             let mut codecs = vec![json!({"name": "bytes", "configuration": {"endian": "little"}})];
             if !compressor_meta.is_null() {
-                codecs.push(compressor_meta);
+                codecs.push(compressor_meta.clone());
             }
             // Zarr v3 needs a fill value: GDAL uses NaN for floats and 0 for integers.
             let fill = match a.fill {
@@ -3077,7 +3095,7 @@ fn write_level(
     name: &str,
     r: &Raster,
     nodata: Option<f64>,
-    compression: Option<&str>,
+    compressor: &Compressor,
     band_metadata: &[crate::BandMetadata],
     version: Version,
     conv: Convention,
@@ -3136,7 +3154,7 @@ fn write_level(
     };
     let bytes = common::encode(r, &layout);
     let array = NewArray { shape: &shape, chunks: &chunks, data_type: r.data_type, bytes: &bytes, fill: nodata, dims, attrs };
-    for (file, doc) in write_array(&dir.join(name), &array, compression, version)? {
+    for (file, doc) in write_array(&dir.join(name), &array, compressor, version)? {
         meta.insert(format!("{prefix}{name}/{file}"), doc);
     }
 
@@ -3163,7 +3181,7 @@ fn write_level(
             json!({})
         };
         let coord = NewArray { shape: &[n], chunks: &[n], data_type: DataType::F64, bytes: &data, fill, dims: json!([dim]), attrs };
-        for (file, doc) in write_array(&dir.join(dim), &coord, None, version)? {
+        for (file, doc) in write_array(&dir.join(dim), &coord, &(None, Value::Null), version)? {
             meta.insert(format!("{prefix}{dim}/{file}"), doc);
         }
     }
@@ -3178,7 +3196,7 @@ fn write_level(
         gm["GeoTransform"] = json!(gt.iter().map(|v| super::super::ops::vrt::fmt_number(*v)).collect::<Vec<_>>().join(" "));
         let zero = 0i64.to_le_bytes();
         let var = NewArray { shape: &[], chunks: &[], data_type: DataType::I64, bytes: &zero, fill: Some(0.0), dims: json!([]), attrs: gm };
-        for (file, doc) in write_array(&dir.join("spatial_ref"), &var, None, version)? {
+        for (file, doc) in write_array(&dir.join("spatial_ref"), &var, &(None, Value::Null), version)? {
             meta.insert(format!("{prefix}spatial_ref/{file}"), doc);
         }
     }
@@ -3260,7 +3278,8 @@ pub(crate) fn write(r: &Raster, nodata: Option<f64>, path: &Path, compression: O
 
 /// Writes a raster as a Zarr group (see the module's documentation), with GDAL's creation options
 /// `FORMAT` (`ZARR_V2`, the default, or `ZARR_V3`), `COMPRESS` (`NONE`, `GZIP`, `ZSTD`, and `ZLIB`
-/// in v2; the `compression` argument takes precedence over it) and `GEOREFERENCING_CONVENTION`
+/// in v2; the `compression` argument takes precedence over it) at `ZLIB_LEVEL`, `GZIP_LEVEL` or
+/// `ZSTD_LEVEL` (see [`compressor`]), `GEOREFERENCING_CONVENTION`
 /// (`GDAL`, `SPATIAL_PROJ` or `CF`), and terrio's `OVERVIEW_LEVELS` and `OVERVIEW_RESAMPLING`.
 pub(crate) fn write_with(
     r: &Raster,
@@ -3294,8 +3313,8 @@ pub(crate) fn write_with(
     };
     // GDAL's `COMPRESS` creation option, unless the compression is given apart (as for GeoTIFF).
     let compression = compression.or(opt("COMPRESS"));
-    // Fail on an unknown compression before creating anything.
-    compressor(compression, version)?;
+    // Fail on an unknown compression or level before creating anything.
+    let compressor = compressor(compression, co, version)?;
     if memfs::exists(path) {
         return Err(Error::InvalidArgument(format!("{} already exists", path.display())));
     }
@@ -3364,12 +3383,12 @@ pub(crate) fn write_with(
         root["multiscales"] = json!({"layout": layout, "resampling_method": resampling.name()});
     }
     write_group(path, &root, version, &mut meta, "")?;
-    write_level(path, &name, r, nodata, compression, band_metadata, version, conv, &mut meta, "")?;
+    write_level(path, &name, r, nodata, &compressor, band_metadata, version, conv, &mut meta, "")?;
     for (f, l) in &levels {
         let group = format!("ovr_{f}x");
         let dir = path.join(&group);
         write_group(&dir, &json!({}), version, &mut meta, &format!("{group}/"))?;
-        write_level(&dir, &name, &l.raster, nodata, compression, band_metadata, version, conv, &mut meta, &format!("{group}/"))?;
+        write_level(&dir, &name, &l.raster, nodata, &compressor, band_metadata, version, conv, &mut meta, &format!("{group}/"))?;
     }
     if version == Version::V2 {
         let consolidated = json!({"metadata": meta, "zarr_consolidated_format": 1});
@@ -3726,6 +3745,51 @@ mod tests {
         let e = write_with(&r, None, &p, None, &co("ZARR_V3", "lzma"), &[]).unwrap_err();
         assert!(e.to_string().contains("'LZMA' is not supported"), "{e}");
         assert!(!p.exists());
+    }
+
+    /// `ZLIB_LEVEL`, `GZIP_LEVEL` and `ZSTD_LEVEL` set the level of their codec, written in its
+    /// metadata as GDAL 3.13.3 writes it; the levels of other codecs are ignored, and a level out
+    /// of range (or not a number) is refused before anything is written, whatever the codec.
+    #[test]
+    fn level_creation_options_set_the_codec_level() {
+        let values: Vec<u8> = (0..64 * 64).map(|i| (i % 7) as u8).collect();
+        let r = common::make_raster(64, 64, 1, RasterData::U8(values.clone()), common::NO_GEOTRANSFORM, CrsInfo::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, co: &[(&str, &str)]| {
+            let p = dir.path().join(format!("{name}.zarr"));
+            let co: Vec<(String, String)> = co.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            write_with(&r, None, &p, None, &co, &[]).map(|()| p)
+        };
+        let meta = |p: &Path, file: &str| -> Value {
+            let name = p.file_stem().unwrap().to_str().unwrap();
+            serde_json::from_slice(&std::fs::read(p.join(name).join(file)).unwrap()).unwrap()
+        };
+        for (codec, key, level) in [("ZLIB", "ZLIB_LEVEL", 2), ("gzip", "gzip_level", 3), ("ZSTD", "ZSTD_LEVEL", 5)] {
+            // Another codec's level is ignored.
+            let other = if codec == "ZSTD" { "ZLIB_LEVEL" } else { "ZSTD_LEVEL" };
+            let p = write(&format!("v2{key}"), &[("COMPRESS", codec), (key, &format!(" {level}")), (other, "1")]).unwrap();
+            assert_eq!(meta(&p, ".zarray")["compressor"], json!({"id": codec.to_ascii_lowercase(), "level": level}));
+            assert_eq!(read(&p).unwrap().raster.data_u8().unwrap(), &values[..]);
+        }
+        let p = write("v3", &[("FORMAT", "ZARR_V3"), ("COMPRESS", "ZSTD"), ("ZSTD_LEVEL", "19"), ("ZLIB_LEVEL", "1")]).unwrap();
+        assert_eq!(meta(&p, "zarr.json")["codecs"][1], json!({"name": "zstd", "configuration": {"level": 19, "checksum": false}}));
+        assert_eq!(read(&p).unwrap().raster.data_u8().unwrap(), &values[..]);
+        let p = write("v3gzip", &[("FORMAT", "ZARR_V3"), ("COMPRESS", "GZIP"), ("GZIP_LEVEL", "9")]).unwrap();
+        assert_eq!(meta(&p, "zarr.json")["codecs"][1], json!({"name": "gzip", "configuration": {"level": 9}}));
+        // A higher level compresses this raster no worse.
+        let size = |p: &Path| std::fs::read(p.join(p.file_stem().unwrap()).join("0.0")).unwrap().len();
+        let (fast, best) = (
+            write("z1", &[("COMPRESS", "ZLIB"), ("ZLIB_LEVEL", "1")]).unwrap(),
+            write("z9", &[("COMPRESS", "ZLIB"), ("ZLIB_LEVEL", "9")]).unwrap(),
+        );
+        assert!(size(&best) <= size(&fast));
+        for (key, value, range) in
+            [("ZSTD_LEVEL", "23", "1 to 22"), ("ZSTD_LEVEL", "0", "1 to 22"), ("GZIP_LEVEL", "10", "1 to 9"), ("ZLIB_LEVEL", "x", "1 to 9")]
+        {
+            let e = write("bad", &[("COMPRESS", "ZSTD"), (key, value)]).unwrap_err();
+            assert_eq!(e.to_string(), format!("invalid {key} '{value}' ({range})"));
+            assert!(!dir.path().join("bad.zarr").exists());
+        }
     }
 
     #[test]
