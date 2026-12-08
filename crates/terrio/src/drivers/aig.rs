@@ -194,6 +194,7 @@ fn read_tile_data(path: &str, cols: usize, rows: usize, nodata: f64) -> RasterRe
     for _ in 0..n {
         file.read_exact(&mut b)?;
         let v = f32::from_be_bytes(b) as f64;
+        // Preserve legacy wbraster 0.2.1 (`src/formats/esri_binary.rs`) f32 nodata sentinel mapping.
         let v = if (v - 1.175_494_e-38_f32 as f64).abs() < 1e-40 { nodata } else { v };
         data.push(v);
     }

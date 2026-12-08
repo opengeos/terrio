@@ -939,14 +939,20 @@ impl Raster {
         Ok(())
     }
 
-    /// Returns `true` if `v` matches this raster's nodata sentinel within `wbraster`'s legacy
-    /// `1e-10 * max(|nodata|, 1)` relative tolerance (or if both are `NaN`).
+    /// Returns `true` if `v` matches this raster's nodata sentinel.
     ///
-    /// Callers using large sentinels (such as Surfer's `1.70141e38`) or exact GDAL-parity
-    /// semantics should compare against `self.nodata` directly rather than using this helper.
+    /// Uses exact equality for `NaN` or large sentinels (`|nodata| >= 1e10`, such as Surfer's
+    /// `1.70141e38`) so a huge sentinel cannot blanket nearby finite samples, and preserves
+    /// `wbraster`'s `1e-10 * max(|nodata|, 1)` relative tolerance for smaller sentinels.
     #[inline]
     pub fn is_nodata(&self, v: f64) -> bool {
-        if self.nodata.is_nan() { v.is_nan() } else { (v - self.nodata).abs() < 1e-10 * self.nodata.abs().max(1.0) }
+        if self.nodata.is_nan() {
+            v.is_nan()
+        } else if self.nodata.abs() >= 1e10 {
+            v == self.nodata
+        } else {
+            (v - self.nodata).abs() < 1e-10 * self.nodata.abs().max(1.0)
+        }
     }
 
     // ─── Geometry helpers ──────────────────────────────────────────────────

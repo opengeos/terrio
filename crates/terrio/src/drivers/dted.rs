@@ -17,7 +17,6 @@ const ACC_SIZE: usize = 2700;
 const HEADER_SIZE: usize = UHL_SIZE + DSI_SIZE + ACC_SIZE;
 
 const DTED_VOID_MAG: u16 = 0xFFFF; // -32767 in MIL-PRF-89020B sign-magnitude
-const DTED_NEG_ZERO: u16 = 0x8000; // -0 sentinel in sign-magnitude
 const NODATA: f64 = -32768.0;
 
 /// Read a DTED elevation file (`.dt0`, `.dt1`, or `.dt2`).
@@ -80,9 +79,9 @@ pub(crate) fn read(path: &str) -> RasterResult<Raster> {
         for lat_idx in 0..num_rows {
             let off = 8 + lat_idx * 2;
             // MIL-PRF-89020B stores elevations as 16-bit big-endian sign-magnitude
-            // (bit 15 = sign, bits 14..0 = magnitude; 0xFFFF = void, matching GDAL 3.12.1).
+            // (bit 15 = sign, bits 14..0 = magnitude; 0xFFFF = void, 0x8000 = 0, matching GDAL 3.12.1).
             let raw_u16 = u16::from_be_bytes([rec[off], rec[off + 1]]);
-            let z = if raw_u16 == DTED_VOID_MAG || raw_u16 == DTED_NEG_ZERO {
+            let z = if raw_u16 == DTED_VOID_MAG {
                 NODATA
             } else if raw_u16 & 0x8000 != 0 {
                 -((raw_u16 & 0x7FFF) as i32) as f64
@@ -200,6 +199,7 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
         w.write_all(&checksum.to_be_bytes())?;
     }
 
+    w.flush()?;
     Ok(())
 }
 
@@ -247,11 +247,11 @@ fn parse_4digit_ascii(bytes: &[u8]) -> RasterResult<u32> {
 }
 
 fn encode_dted_coord(out: &mut [u8], decimal: f64, is_latitude: bool) {
-    let abs_val = decimal.abs();
-    let deg = abs_val.trunc() as u32;
-    let min_f = (abs_val - deg as f64) * 60.0;
-    let min = min_f.trunc() as u32;
-    let sec = ((min_f - min as f64) * 60.0).round() as u32;
+    // Round total arc-seconds once so values like 46.999999° carry cleanly to 0470000 rather than 0465960.
+    let total_sec = (decimal.abs() * 3600.0).round() as u64;
+    let deg = total_sec / 3600;
+    let min = (total_sec % 3600) / 60;
+    let sec = total_sec % 60;
     let hemi = if is_latitude {
         if decimal >= 0.0 { b'N' } else { b'S' }
     } else if decimal >= 0.0 {
@@ -325,6 +325,35 @@ mod tests {
         let uhl = b"UHL10100000E0470000N03000300";
         assert!((parse_dted_coord(&uhl[4..12]).unwrap() - 10.0).abs() < 1e-12);
         assert!((parse_dted_coord(&uhl[12..20]).unwrap() - 47.0).abs() < 1e-12);
+
+        // Rounding near a degree boundary carries into degrees instead of emitting 60 seconds.
+        let mut buf = [0u8; 8];
+        encode_dted_coord(&mut buf, 46.999_999, true);
+        assert_eq!(&buf, b"0470000N");
+    }
+
+    #[test]
+    fn decodes_sign_magnitude_neg_zero_as_zero_like_gdal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("negzero.dt1");
+        let cfg = RasterConfig {
+            cols: 1,
+            rows: 1,
+            x_min: 10.0 - 0.5 / 3600.0,
+            y_min: 47.0 - 0.5 / 3600.0,
+            cell_size: 1.0 / 3600.0,
+            nodata: NODATA,
+            data_type: DataType::I16,
+            ..Default::default()
+        };
+        let r = Raster::from_data(cfg, vec![0.0]).unwrap();
+        write(&r, path.to_str().unwrap()).unwrap();
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[HEADER_SIZE + 8] = 0x80;
+        raw[HEADER_SIZE + 9] = 0x00;
+        std::fs::write(&path, raw).unwrap();
+        let loaded = read(path.to_str().unwrap()).unwrap();
+        assert_eq!(loaded.get(0, 0, 0), 0.0);
     }
 
     #[test]

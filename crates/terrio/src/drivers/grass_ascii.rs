@@ -143,6 +143,7 @@ pub(crate) fn write(raster: &Raster, path: &str) -> RasterResult<()> {
     let file = File::create(path)?;
     let mut writer = BufWriter::with_capacity(256 * 1024, file);
     write_to(&mut writer, raster)?;
+    writer.flush()?;
     write_prj_sidecar(raster, path, "grass_ascii_prj_text")
 }
 
