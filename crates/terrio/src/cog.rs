@@ -707,19 +707,20 @@ pub fn open_raster_lazy(path: &str) -> Result<LazyRaster> {
     LazyRaster::open(path)
 }
 
-/// Opens `path` to be copied a strip of rows at a time (see [`LazyRaster::write`]), or `None` when
-/// it is read whole: files of the formats [`crate::formats::RasterDriver::reads_by_window`] names
-/// are read by window, others (such as Esri ASCII grids) are not. A `GDAL:` path, or a file the
-/// lazy reader cannot open (one only GDAL's fallback reads), is read whole, which reports any
-/// error; so is a file the lazy reader reads whole at open (an interlaced PNG), and a VRT it
-/// cannot read by window (its sources resampled, or read whole themselves).
+/// Opens `path` to be written through [`LazyRaster::write`] (a strip of rows at a time when its
+/// reader reads by window), or `None` when it is left to the whole read: files of the formats
+/// [`crate::formats::RasterDriver::reads_by_window`] names are opened, others (such as Esri ASCII
+/// grids) are not. A `GDAL:` path, or a file the lazy reader cannot open (one only GDAL's
+/// fallback reads), is left to the whole read, which reports any error; so is a VRT it cannot
+/// read by window (its sources resampled, or read whole themselves). A file its lazy reader
+/// reads whole at open (an interlaced PNG) is returned, read, and written whole.
 pub fn open_raster_by_window(path: &str) -> Option<LazyRaster> {
     use crate::formats::RasterDriver;
     let driver = RasterDriver::for_extension(path);
     if !driver.is_some_and(RasterDriver::reads_by_window) || path.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("GDAL:")) {
         return None;
     }
-    LazyRaster::open(path).ok().filter(|r| r.is_lazy() && (driver != Some(RasterDriver::VRT) || r.reads_by_window()))
+    LazyRaster::open(path).ok().filter(|r| driver != Some(RasterDriver::VRT) || r.reads_by_window())
 }
 
 /// A raster a public constructor opened (callers may hand them untrusted files), unless it

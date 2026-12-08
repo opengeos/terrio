@@ -1127,8 +1127,8 @@ mod tests {
         let mut lazy = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
         assert!(!lazy.is_lazy(), "interlaced PNG should stay eager");
         assert_eq!(lazy.read().unwrap().raster.data.to_f64_vec(), expected);
-        // Read whole, it is not copied by window (see `crate::open_raster_by_window`).
-        assert!(crate::open_raster_by_window(path.to_str().unwrap()).is_none());
+        // Read whole at open, it is returned read (see `crate::open_raster_by_window`).
+        assert!(crate::open_raster_by_window(path.to_str().unwrap()).is_some_and(|r| !r.is_lazy()));
 
         let mut lazy_mem = crate::memory::open_raster_lazy_bytes(png_bytes, "adam7.png").unwrap();
         assert!(!lazy_mem.is_lazy(), "in-memory interlaced PNG should stay eager");
