@@ -45,11 +45,11 @@ pub use expr::Expr;
 
 use super::mosaic::{MosaicOptions, MosaicSource, mosaic_allow_empty};
 use super::{Grid, build_raster_data};
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, RasterDataset, Result};
 use eval::{Arr, Data, Evaluator, Val};
 use std::borrow::Cow;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// An input of [`calc`]: a band of a raster, known by a name in the expressions.
 #[derive(Debug, Clone)]
@@ -203,7 +203,7 @@ fn dtype_of(dt: DataType) -> DType {
 }
 
 /// Reads pixels `start..end` of a band as an array.
-fn read_chunk(r: &wbraster::Raster, band: usize, start: usize, end: usize) -> Arr {
+fn read_chunk(r: &crate::raster::Raster, band: usize, start: usize, end: usize) -> Arr {
     let off = (band - 1) * r.rows * r.cols;
     let (s, e) = (off + start, off + end);
     macro_rules! ints {

@@ -9,11 +9,11 @@
 use super::common;
 use crate::dataset::fallible;
 use crate::formats::RasterDriver;
+use crate::raster::RasterData;
+use crate::raster::{DataType, Raster};
 use crate::{Error, RasterDataset, Result};
 use std::fmt::Write as _;
 use std::path::Path;
-use wbraster::raster::RasterData;
-use wbraster::{DataType, Raster};
 
 /// Reads an Esri ASCII grid.
 /// The keywords of an Esri ASCII grid's header lines (in any case).

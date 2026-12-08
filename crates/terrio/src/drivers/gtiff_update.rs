@@ -635,8 +635,9 @@ mod tests {
     use super::*;
 
     fn sample(big: bool) -> Vec<u8> {
-        let cfg = wbraster::RasterConfig { cols: 20, rows: 10, bands: 1, data_type: wbraster::DataType::U8, ..Default::default() };
-        let r = wbraster::Raster::from_data(cfg, (0..200).map(|v| v as f64).collect()).unwrap();
+        let cfg =
+            crate::raster::RasterConfig { cols: 20, rows: 10, bands: 1, data_type: crate::raster::DataType::U8, ..Default::default() };
+        let r = crate::raster::Raster::from_data(cfg, (0..200).map(|v| v as f64).collect()).unwrap();
         let opts = super::super::gtiff_write::TiffOptions { bigtiff: big, ..Default::default() };
         super::super::gtiff_write::encode(&r, &opts).unwrap()
     }

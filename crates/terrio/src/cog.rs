@@ -28,14 +28,14 @@
 use crate::crs::SpatialRef;
 use crate::formats::RasterDriver;
 use crate::geotiff::{ChunkTables, GeoTags, PatchedReader, try_read_geo_tags_from};
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::vfs::{self, Location};
 use crate::{Error, RasterDataset, Result};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
 use tiff::decoder::{Decoder, DecodingResult, Limits};
 use tiff::tags::Tag;
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// The most images (IFDs) looked at for overviews.
 const MAX_IMAGES: usize = 256;
@@ -1973,7 +1973,7 @@ impl LazyRaster {
     pub fn header(&self) -> RasterDataset {
         if let Inner::Memory(ds) | Inner::Source(ds, _) = &self.inner {
             let r = &ds.raster;
-            let raster = wbraster::Raster {
+            let raster = crate::raster::Raster {
                 cols: r.cols,
                 rows: r.rows,
                 bands: r.bands,
@@ -1985,7 +1985,7 @@ impl LazyRaster {
                 data_type: r.data_type,
                 crs: r.crs.clone(),
                 metadata: r.metadata.clone(),
-                data: wbraster::raster::RasterData::new_filled(r.data_type, 0, 0.0),
+                data: crate::raster::RasterData::new_filled(r.data_type, 0, 0.0),
             };
             // Spell out dataset fields too: additions to Raster or RasterDataset
             // must be handled here, and cannot silently disappear from headers.
@@ -2004,7 +2004,7 @@ impl LazyRaster {
                 color_table: ds.color_table.clone(),
             };
         }
-        let raster = wbraster::Raster {
+        let raster = crate::raster::Raster {
             cols: self.width(),
             rows: self.height(),
             bands: self.band_count(),
@@ -2016,7 +2016,7 @@ impl LazyRaster {
             data_type: self.data_type(),
             crs: self.crs().to_crs_info(),
             metadata: self.metadata(),
-            data: wbraster::raster::RasterData::new_filled(self.data_type(), 0, 0.0),
+            data: crate::raster::RasterData::new_filled(self.data_type(), 0, 0.0),
         };
         let mut ds = RasterDataset::with_driver(raster, self.driver(), self.nodata().is_some());
         ds.complex = self.is_complex();
@@ -2484,7 +2484,7 @@ impl LazyRaster {
             Inner::Tiff(t) => t.tags.crs_info(),
             Inner::Memory(ds) | Inner::Source(ds, _) => ds.raster.crs.clone(),
         };
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols,
             rows,
             bands: bands.len(),
@@ -2702,7 +2702,7 @@ impl LazyRaster {
         if raster.width().checked_mul(raster.height()) != Some(mask.len()) {
             return Err(Error::InvalidArgument("mask must contain one byte per pixel".into()));
         }
-        let dataset = crate::ops::derived(&raster.header(), wbraster::raster::RasterData::U8(mask), 1)?;
+        let dataset = crate::ops::derived(&raster.header(), crate::raster::RasterData::U8(mask), 1)?;
         raster.sidecar_mask = Some(Box::new(Self::from(dataset)));
         Ok(raster)
     }
@@ -3298,7 +3298,7 @@ fn is_local_vrt(path: &str) -> bool {
 }
 
 /// Cuts a window of some bands (numbered from 1) out of a raster in memory.
-pub(crate) fn cut(r: &wbraster::Raster, w: Window, bands: &[usize]) -> RasterData {
+pub(crate) fn cut(r: &crate::raster::Raster, w: Window, bands: &[usize]) -> RasterData {
     macro_rules! cut {
         ($($v:ident),*) => {
             match &r.data {
@@ -5062,8 +5062,8 @@ mod tests {
 
     #[test]
     fn memory_header_preserves_metadata_without_pixels() {
-        let cfg = wbraster::RasterConfig { cols: 4, rows: 3, bands: 2, data_type: DataType::I32, ..Default::default() };
-        let raster = wbraster::Raster::from_data_native(cfg, RasterData::I32((0..24).collect())).unwrap();
+        let cfg = crate::raster::RasterConfig { cols: 4, rows: 3, bands: 2, data_type: DataType::I32, ..Default::default() };
+        let raster = crate::raster::Raster::from_data_native(cfg, RasterData::I32((0..24).collect())).unwrap();
         let mut dataset = RasterDataset::new(raster, true);
         dataset.set_geo_transform([10., 2., 0.1, 20., 0.2, -3.]);
         dataset.complex = true;
@@ -5108,8 +5108,8 @@ mod tests {
                 Ok(RasterData::U16(vec![if level == 0 { 10 } else { 2000 }; window.width * window.height * bands.len()]))
             }
         }
-        let cfg = wbraster::RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::U16, ..Default::default() };
-        let mut header = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::U16(vec![10; 16])).unwrap(), false);
+        let cfg = crate::raster::RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let mut header = RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U16(vec![10; 16])).unwrap(), false);
         header.set_sample_bits(9);
         let mut source = LazyRaster::from_source(header, Box::new(UnknownWidth));
         assert_eq!(source.widest_sample_bits(), None);
@@ -5172,8 +5172,8 @@ mod tests {
                 Ok(RasterData::U8(vec![10 + level as u8; n]))
             }
         }
-        let cfg = wbraster::RasterConfig { cols: 1024, rows: 1024, bands: 2, data_type: DataType::U8, ..Default::default() };
-        let ds = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::U8(vec![7; 2 * 1024 * 1024])).unwrap(), false);
+        let cfg = crate::raster::RasterConfig { cols: 1024, rows: 1024, bands: 2, data_type: DataType::U8, ..Default::default() };
+        let ds = RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![7; 2 * 1024 * 1024])).unwrap(), false);
         let mut memory = LazyRaster::from(ds);
         let loaded = memory.shared();
         assert!(std::ptr::eq(memory.dataset().unwrap(), loaded.dataset().unwrap()));
@@ -5270,7 +5270,7 @@ mod tests {
             }
         }
         let res = 2.0 * 6378137.0 * std::f64::consts::PI / 256.0 / 1024.0;
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: 300,
             rows: 200,
             bands: 1,
@@ -5282,7 +5282,7 @@ mod tests {
             ..Default::default()
         };
         let data = RasterData::from_f64_vec(DataType::U8, (0..300 * 200).map(|i| (i % 251) as f64).collect());
-        let ds = RasterDataset::new(wbraster::Raster::from_data_native(cfg, data).unwrap(), false);
+        let ds = RasterDataset::new(crate::raster::Raster::from_data_native(cfg, data).unwrap(), false);
         let mut lazy = LazyRaster::from_source(LazyRaster::from(ds.clone()).header(), Box::new(Uninventoried(ds.clone())));
         assert!(lazy.input_paths().is_err());
         let dir = tempfile::tempdir().unwrap();
@@ -5324,9 +5324,9 @@ mod tests {
 
     #[test]
     fn cuts_windows_in_memory() {
-        let cfg = wbraster::RasterConfig { cols: 4, rows: 3, bands: 2, data_type: DataType::I32, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 4, rows: 3, bands: 2, data_type: DataType::I32, ..Default::default() };
         let data = RasterData::I32((0..24).collect());
-        let r = wbraster::Raster::from_data_native(cfg, data).unwrap();
+        let r = crate::raster::Raster::from_data_native(cfg, data).unwrap();
         let RasterData::I32(v) = cut(&r, Window::new(1, 1, 2, 2), &[2]) else { panic!() };
         assert_eq!(v, vec![17, 18, 21, 22]);
     }
@@ -5337,8 +5337,8 @@ mod tests {
     fn a_local_vrt_opens_whatever_its_name() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src.tif").to_str().unwrap().to_string();
-        let cfg = wbraster::RasterConfig { cols: 8, rows: 8, bands: 1, data_type: DataType::U8, ..Default::default() };
-        let r = wbraster::Raster::from_data_native(cfg, RasterData::U8((0..64).collect())).unwrap();
+        let cfg = crate::raster::RasterConfig { cols: 8, rows: 8, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let r = crate::raster::Raster::from_data_native(cfg, RasterData::U8((0..64).collect())).unwrap();
         let options = crate::RasterWriteOptions { driver: Some(RasterDriver::GTiff), ..Default::default() };
         crate::write_raster_dataset(&RasterDataset::with_driver(r, RasterDriver::GTiff, false), &src, &options).unwrap();
         let vrt = format!(
@@ -5411,7 +5411,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (name, georeferenced) in [("flipped.tif", true), ("plain.tif", false)] {
             let path = dir.path().join(name).to_str().unwrap().to_string();
-            let cfg = wbraster::RasterConfig {
+            let cfg = crate::raster::RasterConfig {
                 cols: 8,
                 rows: 6,
                 bands: 1,
@@ -5421,7 +5421,7 @@ mod tests {
                 cell_size: 1.0,
                 ..Default::default()
             };
-            let r = wbraster::Raster::from_data_native(cfg, RasterData::U8(vec![1; 48])).unwrap();
+            let r = crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![1; 48])).unwrap();
             let options = crate::RasterWriteOptions { driver: Some(RasterDriver::GTiff), ..Default::default() };
             let mut ds = RasterDataset::with_driver(r, RasterDriver::GTiff, false);
             let bytes = if georeferenced {
@@ -5462,8 +5462,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tif = dir.path().join("m.tif").to_str().unwrap().to_string();
         let write = |path: &str, data: RasterData| {
-            let cfg = wbraster::RasterConfig { cols: 8, rows: 8, bands: 1, data_type: DataType::U8, ..Default::default() };
-            let r = wbraster::Raster::from_data_native(cfg, data).unwrap();
+            let cfg = crate::raster::RasterConfig { cols: 8, rows: 8, bands: 1, data_type: DataType::U8, ..Default::default() };
+            let r = crate::raster::Raster::from_data_native(cfg, data).unwrap();
             let options = crate::RasterWriteOptions { driver: Some(RasterDriver::GTiff), ..Default::default() };
             crate::write_raster_dataset(&RasterDataset::with_driver(r, RasterDriver::GTiff, false), path, &options).unwrap();
         };
@@ -5495,8 +5495,8 @@ mod tests {
 
     /// Writes a tiled LZW GeoTIFF of 16-pixel tiles at `path`.
     fn write_tiled_tiff(path: &std::path::Path, (cols, rows, bands): (usize, usize, usize), data: RasterData, options: &[(&str, &str)]) {
-        let cfg = wbraster::RasterConfig { cols, rows, bands, data_type: data.data_type(), ..Default::default() };
-        let r = wbraster::Raster::from_data_native(cfg, data).unwrap();
+        let cfg = crate::raster::RasterConfig { cols, rows, bands, data_type: data.data_type(), ..Default::default() };
+        let r = crate::raster::Raster::from_data_native(cfg, data).unwrap();
         let options = crate::RasterWriteOptions {
             driver: Some(RasterDriver::GTiff),
             compression: Some("LZW".into()),
@@ -5619,8 +5619,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tiled.tif");
         let (cols, rows) = (160, 144);
-        let cfg = wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
-        let r = wbraster::Raster::from_data_native(cfg, sequence(DataType::U8, cols * rows, 3)).unwrap();
+        let cfg = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let r = crate::raster::Raster::from_data_native(cfg, sequence(DataType::U8, cols * rows, 3)).unwrap();
         let options = crate::RasterWriteOptions {
             driver: Some(RasterDriver::GTiff),
             compression: Some("LZW".into()),
@@ -5682,8 +5682,8 @@ mod tests {
         // Nodata everywhere except one pixel in block 2, one of the two of four blocks sampled.
         values.fill(-9999.0);
         values[32] = 12.5;
-        let cfg = wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
-        let r = wbraster::Raster::from_data_native(cfg, RasterData::F32(values)).unwrap();
+        let cfg = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
+        let r = crate::raster::Raster::from_data_native(cfg, RasterData::F32(values)).unwrap();
         let mut ds = RasterDataset::with_driver(r, RasterDriver::GTiff, false);
         ds.band_nodata = vec![Some(-9999.0)];
         let options = crate::RasterWriteOptions { driver: Some(RasterDriver::GTiff), tile_size: Some(16), ..Default::default() };
@@ -5722,8 +5722,8 @@ mod tests {
                 Ok(RasterData::U16(vec![100; window.width * window.height * bands.len()]))
             }
         }
-        let cfg = wbraster::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: DataType::U16, ..Default::default() };
-        let header = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::U16(vec![0; 64 * 64])).unwrap(), false);
+        let cfg = crate::raster::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let header = RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U16(vec![0; 64 * 64])).unwrap(), false);
         let mut r = LazyRaster::from_source(header, Box::new(FirstFile(tile.to_str().unwrap().to_string())));
         assert_eq!(r.file_list().unwrap(), vec![tile.to_str().unwrap().to_string()]);
         assert_eq!(r.approx_min_max(1).unwrap(), Some((100.0, 100.0)), "not the source tile's stored (-5, 42)");
@@ -5735,10 +5735,10 @@ mod tests {
     fn approx_min_max_ignores_stored_statistics_of_a_complex_raster() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("complex.tif");
-        let cfg = wbraster::RasterConfig { cols: 16, rows: 16, bands: 2, data_type: DataType::I16, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 16, rows: 16, bands: 2, data_type: DataType::I16, ..Default::default() };
         let values: Vec<i16> = (0..512).map(|i| if i < 256 { 3 } else { 9 }).collect();
         let mut ds = RasterDataset::with_driver(
-            wbraster::Raster::from_data_native(cfg, RasterData::I16(values)).unwrap(),
+            crate::raster::Raster::from_data_native(cfg, RasterData::I16(values)).unwrap(),
             RasterDriver::GTiff,
             false,
         );
@@ -5761,8 +5761,8 @@ mod tests {
     #[test]
     fn approx_min_max_of_an_in_memory_raster_is_exact() {
         let (cols, rows) = (40, 30);
-        let cfg = wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
-        let r = wbraster::Raster::from_data_native(cfg, sequence(DataType::F32, cols * rows, 9)).unwrap();
+        let cfg = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::F32, ..Default::default() };
+        let r = crate::raster::Raster::from_data_native(cfg, sequence(DataType::F32, cols * rows, 9)).unwrap();
         let mut lazy = LazyRaster::from(RasterDataset::new(r, false));
         let all = read_f64(&mut lazy, Window::full(cols, rows), &[1], None);
         let (lo, hi) = all.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
@@ -5906,8 +5906,9 @@ mod tests {
             }
         }
         let (cols, rows) = (4800, 2800);
-        let cfg = wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
-        let header = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::U16(vec![0; cols * rows])).unwrap(), false);
+        let cfg = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let header =
+            RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U16(vec![0; cols * rows])).unwrap(), false);
         let reads = Arc::new(Mutex::new(Vec::new()));
         let mut r = LazyRaster::from_source(header, Box::new(Pyramid(reads.clone())));
         assert_eq!(r.approx_min_max(1).unwrap(), Some((0.0, 1898.0)));
@@ -5926,8 +5927,8 @@ mod tests {
         let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stats.tif");
-        let cfg = wbraster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: DataType::U16, ..Default::default() };
-        let r = wbraster::Raster::from_data_native(cfg, sequence(DataType::U16, 32 * 32, 1)).unwrap();
+        let cfg = crate::raster::RasterConfig { cols: 32, rows: 32, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let r = crate::raster::Raster::from_data_native(cfg, sequence(DataType::U16, 32 * 32, 1)).unwrap();
         let mut ds = RasterDataset::with_driver(r, RasterDriver::GTiff, false);
         ds.band_metadata = vec![crate::BandMetadata {
             items: vec![("STATISTICS_MINIMUM".into(), "-7".into()), ("STATISTICS_MAXIMUM".into(), "99".into())],
@@ -5961,8 +5962,9 @@ mod tests {
             }
         }
         let (cols, rows) = (1024, 1024);
-        let cfg = wbraster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
-        let header = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::U16(vec![0; cols * rows])).unwrap(), false);
+        let cfg = crate::raster::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let header =
+            RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U16(vec![0; cols * rows])).unwrap(), false);
         let read = Arc::new(AtomicUsize::new(0));
         let widest = Arc::new(Mutex::new(0usize));
         let mut r = LazyRaster::from_source(header, Box::new(NoBlock(read.clone(), widest.clone())));
@@ -6008,8 +6010,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tiled.tif");
         let (cols, rows, bands) = (160, 144, 3);
-        let cfg = wbraster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
-        let r = wbraster::Raster::from_data_native(cfg, sequence(DataType::U8, cols * rows * bands, 3)).unwrap();
+        let cfg = crate::raster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
+        let r = crate::raster::Raster::from_data_native(cfg, sequence(DataType::U8, cols * rows * bands, 3)).unwrap();
         let options = crate::RasterWriteOptions {
             driver: Some(RasterDriver::GTiff),
             compression: Some("DEFLATE".into()),
@@ -6129,8 +6131,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tiled.tif");
         let (cols, rows, bands) = (480, 480, 3);
-        let cfg = wbraster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
-        let r = wbraster::Raster::from_data_native(cfg, sequence(DataType::U8, cols * rows * bands, 3)).unwrap();
+        let cfg = crate::raster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
+        let r = crate::raster::Raster::from_data_native(cfg, sequence(DataType::U8, cols * rows * bands, 3)).unwrap();
         let options = crate::RasterWriteOptions {
             driver: Some(RasterDriver::GTiff),
             compression: Some("DEFLATE".into()),
@@ -6465,8 +6467,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (cols, rows, bands) = (160, 160, 3);
         let data = sequence(DataType::U8, cols * rows * bands, 7);
-        let config = wbraster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
-        let ds = RasterDataset::with_driver(wbraster::Raster::from_data_native(config, data.clone()).unwrap(), RasterDriver::GTiff, false);
+        let config = crate::raster::RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
+        let ds =
+            RasterDataset::with_driver(crate::raster::Raster::from_data_native(config, data.clone()).unwrap(), RasterDriver::GTiff, false);
         let mut codecs = vec!["JPEG"];
         if cfg!(feature = "jxl") {
             codecs.push("JXL");
@@ -6824,9 +6827,9 @@ mod tests {
         let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("image.tif");
-        let cfg = wbraster::RasterConfig { cols: 16, rows: 16, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 16, rows: 16, bands: 1, data_type: DataType::U8, ..Default::default() };
         let dataset = RasterDataset::with_driver(
-            wbraster::Raster::from_data_native(cfg, RasterData::U8(vec![7; 256])).unwrap(),
+            crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![7; 256])).unwrap(),
             RasterDriver::GTiff,
             false,
         );
@@ -6923,7 +6926,7 @@ mod tests {
         write_tiled_tiff(&tif, (64, 48, 3), sequence(DataType::U8, 64 * 48 * 3, 6), &[("INTERLEAVE", "PIXEL")]);
         let ovr = dir.path().join("img.tif.ovr");
         let small = sequence(DataType::U8, 32 * 24 * 3, 8);
-        let cfg = wbraster::RasterConfig { cols: 32, rows: 24, bands: 3, data_type: DataType::U8, ..Default::default() };
+        let cfg = crate::raster::RasterConfig { cols: 32, rows: 24, bands: 3, data_type: DataType::U8, ..Default::default() };
         let options = crate::RasterWriteOptions {
             driver: Some(RasterDriver::GTiff),
             compression: Some("DEFLATE".into()),
@@ -6932,7 +6935,7 @@ mod tests {
             ..Default::default()
         };
         let dataset =
-            RasterDataset::with_driver(wbraster::Raster::from_data_native(cfg, small.clone()).unwrap(), RasterDriver::GTiff, false);
+            RasterDataset::with_driver(crate::raster::Raster::from_data_native(cfg, small.clone()).unwrap(), RasterDriver::GTiff, false);
         crate::write_raster_dataset(&dataset, ovr.to_str().unwrap(), &options).unwrap();
 
         // What each file's tags say, read independently of the reader under test.
@@ -7072,8 +7075,8 @@ mod tests {
     #[test]
     fn metadata_items_cover_default_image_structure_and_rpc_domains() {
         let ds = RasterDataset::new(
-            wbraster::Raster::from_data_native(
-                wbraster::RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::U16, ..Default::default() },
+            crate::raster::Raster::from_data_native(
+                crate::raster::RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::U16, ..Default::default() },
                 RasterData::from_f64_vec(DataType::U16, vec![7.0; 16]),
             )
             .unwrap(),
@@ -7165,8 +7168,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let write = |data_type: DataType| {
             let ds = RasterDataset::new(
-                wbraster::Raster::from_data_native(
-                    wbraster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type, ..Default::default() },
+                crate::raster::Raster::from_data_native(
+                    crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type, ..Default::default() },
                     RasterData::from_f64_vec(data_type, vec![0.0; 4]),
                 )
                 .unwrap(),
@@ -7194,8 +7197,8 @@ mod tests {
     #[test]
     fn in_memory_nbits_propagates_to_stored_width_callers_and_translate() {
         let mut ds = RasterDataset::new(
-            wbraster::Raster::from_data_native(
-                wbraster::RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::U16, ..Default::default() },
+            crate::raster::Raster::from_data_native(
+                crate::raster::RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::U16, ..Default::default() },
                 RasterData::from_f64_vec(DataType::U16, vec![7.0; 16]),
             )
             .unwrap(),
@@ -7223,8 +7226,9 @@ mod tests {
 
     #[test]
     fn memory_windows_preserve_each_selected_bands_nbits() {
-        let cfg = wbraster::RasterConfig { cols: 2, rows: 1, bands: 2, data_type: DataType::U16, ..Default::default() };
-        let mut ds = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::U16(vec![1, 2, 3000, 3001])).unwrap(), false);
+        let cfg = crate::raster::RasterConfig { cols: 2, rows: 1, bands: 2, data_type: DataType::U16, ..Default::default() };
+        let mut ds =
+            RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U16(vec![1, 2, 3000, 3001])).unwrap(), false);
         ds.metadata_domains = vec![
             (Some(0), "IMAGE_STRUCTURE".into(), vec![("NBITS".into(), "9".into())]),
             (Some(1), "IMAGE_STRUCTURE".into(), vec![("NBITS".into(), "12".into())]),
@@ -7241,8 +7245,8 @@ mod tests {
 
     #[test]
     fn complex_components_use_their_owning_band_metadata() {
-        let cfg = wbraster::RasterConfig { cols: 1, rows: 1, bands: 4, data_type: DataType::I16, ..Default::default() };
-        let mut ds = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::I16(vec![1, 2, 3, 4])).unwrap(), false);
+        let cfg = crate::raster::RasterConfig { cols: 1, rows: 1, bands: 4, data_type: DataType::I16, ..Default::default() };
+        let mut ds = RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::I16(vec![1, 2, 3, 4])).unwrap(), false);
         ds.complex = true;
         ds.band_metadata =
             ["first", "second"].map(|name| crate::BandMetadata { items: vec![("OWNER".into(), name.into())], ..Default::default() }).into();
@@ -7261,8 +7265,8 @@ mod tests {
 
     #[test]
     fn rpc_metadata_uses_a_local_sidecar_without_an_embedded_tag() {
-        let cfg = wbraster::RasterConfig { cols: 1, rows: 1, bands: 1, data_type: DataType::U8, ..Default::default() };
-        let ds = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::U8(vec![1])).unwrap(), false);
+        let cfg = crate::raster::RasterConfig { cols: 1, rows: 1, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let ds = RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![1])).unwrap(), false);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sidecar.tif");
         crate::write_raster_dataset(&ds, path.to_str().unwrap(), &Default::default()).unwrap();
@@ -7298,8 +7302,8 @@ mod tests {
 
     #[test]
     fn compression_metadata_distinguishes_ycbcr_jpeg() {
-        let cfg = wbraster::RasterConfig { cols: 16, rows: 16, bands: 3, data_type: DataType::U8, ..Default::default() };
-        let ds = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::U8(vec![100; 16 * 16 * 3])).unwrap(), false);
+        let cfg = crate::raster::RasterConfig { cols: 16, rows: 16, bands: 3, data_type: DataType::U8, ..Default::default() };
+        let ds = RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![100; 16 * 16 * 3])).unwrap(), false);
         let dir = tempfile::tempdir().unwrap();
         for (photometric, expected) in [("RGB", "JPEG"), ("YCBCR", "YCbCr JPEG")] {
             let path = dir.path().join(format!("{photometric}.tif"));
@@ -7324,8 +7328,8 @@ mod tests {
         assert!(crate::dataset::nbits_capable(DataType::U32));
         // In memory: set_sample_bits keeps the same rule, so no NBITS domain appears.
         let mut ds = RasterDataset::new(
-            wbraster::Raster::from_data_native(
-                wbraster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U64, ..Default::default() },
+            crate::raster::Raster::from_data_native(
+                crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U64, ..Default::default() },
                 RasterData::from_f64_vec(DataType::U64, vec![1.0; 4]),
             )
             .unwrap(),
@@ -7339,8 +7343,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("u64.tif");
         let ds = RasterDataset::new(
-            wbraster::Raster::from_data_native(
-                wbraster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U64, ..Default::default() },
+            crate::raster::Raster::from_data_native(
+                crate::raster::RasterConfig { cols: 2, rows: 2, bands: 1, data_type: DataType::U64, ..Default::default() },
                 RasterData::from_f64_vec(DataType::U64, vec![1.0; 4]),
             )
             .unwrap(),
@@ -7358,8 +7362,8 @@ mod tests {
     #[test]
     fn open_without_ovr_probes_at_most_once() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = wbraster::RasterConfig { cols: 8, rows: 6, bands: 1, data_type: DataType::U8, ..Default::default() };
-        let mut ds = RasterDataset::new(wbraster::Raster::from_data_native(cfg, RasterData::U8(vec![5; 48])).unwrap(), false);
+        let cfg = crate::raster::RasterConfig { cols: 8, rows: 6, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let mut ds = RasterDataset::new(crate::raster::Raster::from_data_native(cfg, RasterData::U8(vec![5; 48])).unwrap(), false);
         ds.set_geo_transform([0.0, 1.0, 0.0, 6.0, 0.0, -1.0]);
 
         let tif = dir.path().join("a.tif");

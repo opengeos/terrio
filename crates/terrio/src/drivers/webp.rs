@@ -37,10 +37,10 @@
 use super::common;
 use crate::dataset::fallible;
 use crate::formats::RasterDriver;
+use crate::raster::Raster;
+use crate::raster::RasterData;
 use crate::{BandMetadata, Error, RasterDataset, Result};
 use std::path::Path;
-use wbraster::Raster;
-use wbraster::raster::RasterData;
 
 mod vp8;
 
@@ -278,7 +278,7 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
     let (cols, rows) = (w as usize, h as usize);
     let bands = if decoder.has_alpha() { 4 } else { 3 };
     // What the header declares, before the image is decoded (see `crate::declared`).
-    crate::declared::check(cols, rows, bands, wbraster::DataType::U8, false)?;
+    crate::declared::check(cols, rows, bands, crate::raster::DataType::U8, false)?;
     let lossy = decoder.is_lossy();
     // The sizes come from the header: allocated fallibly.
     let size = decoder.output_buffer_size().ok_or_else(|| webp_err(path, "image too large"))?;

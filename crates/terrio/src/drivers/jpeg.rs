@@ -14,12 +14,12 @@ use super::common;
 use super::world_file::{read_world_file, remove_stale_world_file, write_world_file};
 use crate::dataset::fallible;
 use crate::formats::RasterDriver;
+use crate::raster::RasterData;
+use crate::raster::{DataType, Raster};
 use crate::{BandMetadata, Error, RasterDataset, Result};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use wbraster::raster::RasterData;
-use wbraster::{DataType, Raster};
 
 fn jpeg_err(path: Option<&Path>, e: crate::jpeg::DecodeError) -> Error {
     if let crate::jpeg::DecodeError::Io(io) = e {

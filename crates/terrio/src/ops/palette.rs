@@ -11,9 +11,9 @@
 
 //! RGB quantization and palette mapping following GDAL 3.13.3.
 //! Median-cut ordering and integer diffusion follow gdalmediancut.cpp/gdaldither.cpp (NOTICE).
+use crate::raster::RasterData;
 use crate::{BandMetadata, Error, RasterDataset, Result};
 use std::collections::HashMap;
-use wbraster::raster::RasterData;
 
 /// Options for converting RGB bands to a Byte palette index.
 #[derive(Debug, Clone)]
@@ -623,7 +623,7 @@ mod tests {
         let source = super::super::build_raster(
             super::super::Grid { width: 1, height: 1, geo_transform: [0., 1., 0., 1., 0., -1.] },
             vec![vec![0.], vec![0.], vec![0.]],
-            wbraster::DataType::U8,
+            crate::raster::DataType::U8,
             None,
             &crate::crs::SpatialRef::default(),
             super::super::convert_value,
@@ -643,7 +643,7 @@ mod tests {
         let source = super::super::build_raster(
             super::super::Grid { width: 2, height: 1, geo_transform: [0., 1., 0., 1., 0., -1.] },
             vec![vec![0., 1.]],
-            wbraster::DataType::U8,
+            crate::raster::DataType::U8,
             None,
             &crate::crs::SpatialRef::default(),
             super::super::convert_value,
@@ -668,7 +668,7 @@ mod tests {
         let source = super::super::build_raster(
             super::super::Grid { width: 2, height: 1, geo_transform: [0., 1., 0., 1., 0., -1.] },
             vec![vec![0., 0.]],
-            wbraster::DataType::U8,
+            crate::raster::DataType::U8,
             None,
             &crate::crs::SpatialRef::default(),
             super::super::convert_value,

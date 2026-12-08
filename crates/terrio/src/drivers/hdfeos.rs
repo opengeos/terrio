@@ -457,7 +457,7 @@ impl Grid {
 
     /// The CRS, as GDAL's `importFromUSGS` builds it from the GCTP projection, parameters, zone
     /// and sphere code: an EPSG code for WGS 84 CRSs it identifies, a PROJ definition otherwise.
-    pub fn crs(&self) -> Option<wbraster::CrsInfo> {
+    pub fn crs(&self) -> Option<crate::raster::CrsInfo> {
         gctp_crs(self.proj_code, self.zone, &self.proj_params, self.sphere)
     }
 }
@@ -496,7 +496,7 @@ fn gctp_ellipsoid(code: i64) -> Option<(f64, f64)> {
 }
 
 /// A GCTP CRS (GDAL's `importFromUSGS` with angles in packed DMS) as terrio's CRS.
-pub(crate) fn gctp_crs(proj: i32, zone: i64, params: &[f64], sphere: i64) -> Option<wbraster::CrsInfo> {
+pub(crate) fn gctp_crs(proj: i32, zone: i64, params: &[f64], sphere: i64) -> Option<crate::raster::CrsInfo> {
     let p = |i: usize| params.get(i).copied().unwrap_or(0.0);
     let a = |i: usize| packed_dms_to_degrees(p(i));
     let fe = format!("+x_0={} +y_0={}", p(6), p(7));

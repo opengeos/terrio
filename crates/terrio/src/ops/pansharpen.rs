@@ -24,8 +24,8 @@ pub mod vrt;
 
 use super::vrt::SourceRead;
 use super::{BandView, Grid, Resampling, build_raster, convert_value, type_range};
+use crate::raster::DataType;
 use crate::{Error, RasterDataset, Result};
-use wbraster::DataType;
 
 /// One spectral input; all inputs contribute to pseudo-panchromatic intensity.
 #[derive(Debug, Clone, Copy)]

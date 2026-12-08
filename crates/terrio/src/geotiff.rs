@@ -33,7 +33,7 @@ pub(crate) struct GeoTags {
     /// The full CRS from the GeoKeys (an EPSG code with the registry's WKT, a user-defined CRS by
     /// its WKT or PROJ string, a PE citation) or a sidecar. It can retain an EPSG identifier that
     /// does not resolve to the same full definition in the registry.
-    pub crs: Option<wbraster::CrsInfo>,
+    pub crs: Option<crate::raster::CrsInfo>,
     /// Dataset metadata items from the `GDAL_METADATA` tag.
     pub metadata: Vec<(String, String)>,
     /// Band metadata items from the `GDAL_METADATA` tag: `(band from 0, name, value)`.
@@ -720,7 +720,7 @@ pub(crate) fn color_interpretation(value: &str) -> &'static str {
 
 /// The CRS of a GeoKey directory and its double and ASCII parameters (as stored in GeoTIFF tags
 /// or LAS `LASF_Projection` records).
-pub(crate) fn crs_from_geokeys(keys: &[u16], doubles: Option<&[f64]>, ascii: Option<&[u8]>) -> wbraster::CrsInfo {
+pub(crate) fn crs_from_geokeys(keys: &[u16], doubles: Option<&[f64]>, ascii: Option<&[u8]>) -> crate::raster::CrsInfo {
     let mut out = GeoTags::default();
     apply_geokeys::<true>(&mut out, keys, doubles, ascii);
     out.warn_unreadable("GeoKeys");
@@ -742,7 +742,7 @@ fn apply_geokeys<const ENGINE: bool>(out: &mut GeoTags, keys: &[u16], doubles: O
     out.unreadable_method = read.unsupported_method;
     if let Some(crs) = read.crs {
         out.epsg = crs.epsg;
-        out.crs = Some(wbraster::CrsInfo { epsg: crs.epsg, wkt: crs.wkt, proj4: crs.proj4 });
+        out.crs = Some(crate::raster::CrsInfo { epsg: crs.epsg, wkt: crs.wkt, proj4: crs.proj4 });
     }
 }
 
@@ -814,7 +814,7 @@ impl GeoTags {
     }
 
     /// The CRS, from the EPSG code or the user-defined parameters.
-    pub(crate) fn crs_info(&self) -> wbraster::CrsInfo {
+    pub(crate) fn crs_info(&self) -> crate::raster::CrsInfo {
         // An identifier is a summary, not a replacement for a retained definition. This
         // matters for engineering IDs absent from the EPSG table and for custom WKT.
         if let Some(crs) = &self.crs {
@@ -1825,9 +1825,9 @@ pub(crate) fn read_geotiff(path: &std::path::Path) -> crate::Result<crate::Raste
 pub(crate) fn read_geotiff_with_limits(path: &std::path::Path, limits: crate::cog::TiffReadLimits) -> crate::Result<crate::RasterDataset> {
     use crate::Error;
     use crate::cog::{ChunkGeom, Window, place};
+    use crate::raster::RasterData;
     use tiff::decoder::DecodingResult;
     use tiff::tags::Tag;
-    use wbraster::raster::RasterData;
 
     let tiff_err = |e: tiff::TiffError| match e {
         tiff::TiffError::LimitsExceeded => limits.error()(e),
@@ -1962,12 +1962,12 @@ pub(crate) fn read_geotiff_with_limits(path: &std::path::Path, limits: crate::co
     // Its bands' colour interpretations are the tags' (`GeoTags::band_properties`), which apply
     // the same rule.
     let (data, samples) = match data {
-        RasterData::U8(v) if crate::cog::reads_cmyk_as_rgba(&mut dec, samples, wbraster::DataType::U8)? => {
+        RasterData::U8(v) if crate::cog::reads_cmyk_as_rgba(&mut dec, samples, crate::raster::DataType::U8)? => {
             (crate::cog::cmyk_to_rgba(&v[..4 * w * h], w * h, &[1, 2, 3, 4])?, 4)
         }
         data => (data, samples * parts),
     };
-    let cfg = wbraster::RasterConfig {
+    let cfg = crate::raster::RasterConfig {
         cols: w,
         rows: h,
         bands: samples,
@@ -2338,8 +2338,9 @@ mod tests {
     fn rgba_colour_interpretations_go_from_the_reader_to_the_writer() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("rgba.tif").to_str().unwrap().to_string();
-        let cfg = wbraster::RasterConfig { cols: 40, rows: 30, bands: 4, data_type: wbraster::DataType::U8, ..Default::default() };
-        let r = wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::U8((0..4800).map(|i| (i % 251) as u8).collect()))
+        let cfg =
+            crate::raster::RasterConfig { cols: 40, rows: 30, bands: 4, data_type: crate::raster::DataType::U8, ..Default::default() };
+        let r = crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8((0..4800).map(|i| (i % 251) as u8).collect()))
             .unwrap();
         let rgba = |o: &[(&str, &str)]| crate::RasterWriteOptions {
             driver: Some(crate::formats::RasterDriver::GTiff),
@@ -2370,8 +2371,8 @@ mod tests {
         // An alpha third Byte band: three Byte bands are RGB, so GDAL writes no alpha; nor is the
         // file refused for want of an extra sample.
         let gga = dir.path().join("gga.tif").to_str().unwrap().to_string();
-        let cfg = wbraster::RasterConfig { cols: 4, rows: 3, bands: 3, data_type: wbraster::DataType::U8, ..Default::default() };
-        let r = wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::U8(vec![1; 36])).unwrap();
+        let cfg = crate::raster::RasterConfig { cols: 4, rows: 3, bands: 3, data_type: crate::raster::DataType::U8, ..Default::default() };
+        let r = crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8(vec![1; 36])).unwrap();
         let ds = crate::RasterDataset::with_driver(r, crate::formats::RasterDriver::GTiff, false);
         crate::write_raster_dataset(&ds, &gga, &rgba(&[("PHOTOMETRIC", "MINISBLACK"), ("ALPHA", "YES")])).unwrap();
         let read = read_geotiff(std::path::Path::new(&gga)).unwrap();
@@ -2383,8 +2384,8 @@ mod tests {
         // interpretation its photometric implies (GDAL 3.12.1 copies a gray file without
         // GDAL_METADATA).
         let gray = dir.path().join("gray.tif").to_str().unwrap().to_string();
-        let cfg = wbraster::RasterConfig { cols: 4, rows: 3, bands: 1, data_type: wbraster::DataType::U8, ..Default::default() };
-        let r = wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::U8(vec![1; 12])).unwrap();
+        let cfg = crate::raster::RasterConfig { cols: 4, rows: 3, bands: 1, data_type: crate::raster::DataType::U8, ..Default::default() };
+        let r = crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8(vec![1; 12])).unwrap();
         crate::write_raster_dataset(&crate::RasterDataset::with_driver(r, crate::formats::RasterDriver::GTiff, false), &gray, &rgba(&[]))
             .unwrap();
         let read = read_geotiff(std::path::Path::new(&gray)).unwrap();
@@ -2401,8 +2402,8 @@ mod tests {
         // Three gray Byte bands are written as RGB (as GDAL writes them), so their colour
         // interpretations are kept in GDAL_METADATA, as GDAL keeps them.
         let gray3 = dir.path().join("gray3.tif").to_str().unwrap().to_string();
-        let cfg = wbraster::RasterConfig { cols: 4, rows: 3, bands: 3, data_type: wbraster::DataType::U8, ..Default::default() };
-        let r = wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::U8(vec![1; 36])).unwrap();
+        let cfg = crate::raster::RasterConfig { cols: 4, rows: 3, bands: 3, data_type: crate::raster::DataType::U8, ..Default::default() };
+        let r = crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8(vec![1; 36])).unwrap();
         let ds = crate::RasterDataset::with_driver(r, crate::formats::RasterDriver::GTiff, false);
         crate::write_raster_dataset(&ds, &gray3, &rgba(&[("PHOTOMETRIC", "MINISBLACK")])).unwrap();
         let read = read_geotiff(std::path::Path::new(&gray3)).unwrap();
@@ -2423,9 +2424,10 @@ mod tests {
     fn a_cog_of_three_jpeg_bands_is_ycbcr_by_default() {
         let dir = tempfile::tempdir().unwrap();
         let raster = |bands: usize| {
-            let cfg = wbraster::RasterConfig { cols: 64, rows: 64, bands, data_type: wbraster::DataType::U8, ..Default::default() };
+            let cfg =
+                crate::raster::RasterConfig { cols: 64, rows: 64, bands, data_type: crate::raster::DataType::U8, ..Default::default() };
             let data = (0..bands * 64 * 64).map(|i| ((i % 64) * 2 + (i / 64 % 64) + i / 4096 * 40) as u8).collect();
-            wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::U8(data)).unwrap()
+            crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8(data)).unwrap()
         };
         let write = |bands: usize, driver: crate::formats::RasterDriver, photometric: Option<&str>| {
             let r = raster(bands);
@@ -2465,10 +2467,11 @@ mod tests {
     #[test]
     fn a_cog_takes_the_last_compress_for_its_photometric() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = wbraster::RasterConfig { cols: 64, rows: 64, bands: 3, data_type: wbraster::DataType::U8, ..Default::default() };
+        let cfg =
+            crate::raster::RasterConfig { cols: 64, rows: 64, bands: 3, data_type: crate::raster::DataType::U8, ..Default::default() };
         let data = (0..3 * 64 * 64).map(|i| (i % 251) as u8).collect();
         let mut ds =
-            crate::RasterDataset::new(wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::U8(data)).unwrap(), false);
+            crate::RasterDataset::new(crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8(data)).unwrap(), false);
         ds.band_metadata =
             ["Red", "Green", "Blue"].map(|c| crate::BandMetadata { color_interp: Some(c.into()), ..Default::default() }).to_vec();
         let out = dir.path().join("lzw-then-jpeg.tif");
@@ -2487,11 +2490,11 @@ mod tests {
     fn rgb_photometric_overviews_average_a_source_alpha_third_band_as_blue() {
         let dir = tempfile::tempdir().unwrap();
         let overview = |third: &str| {
-            let cfg = wbraster::RasterConfig {
+            let cfg = crate::raster::RasterConfig {
                 cols: 64,
                 rows: 64,
                 bands: 3,
-                data_type: wbraster::DataType::U8,
+                data_type: crate::raster::DataType::U8,
                 nodata: 255.0,
                 ..Default::default()
             };
@@ -2508,7 +2511,7 @@ mod tests {
                 })
                 .collect();
             let mut ds =
-                crate::RasterDataset::new(wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::U8(data)).unwrap(), true);
+                crate::RasterDataset::new(crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8(data)).unwrap(), true);
             ds.band_metadata =
                 ["Red", "Green", third].map(|c| crate::BandMetadata { color_interp: Some(c.into()), ..Default::default() }).to_vec();
             let out = dir.path().join(format!("{third}.tif"));
@@ -2534,8 +2537,9 @@ mod tests {
     #[test]
     fn rgb_and_ycbcr_photometrics_override_undefined_colour_interpretations() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = wbraster::RasterConfig { cols: 40, rows: 30, bands: 3, data_type: wbraster::DataType::U8, ..Default::default() };
-        let r = wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::U8((0..3600).map(|i| (i % 251) as u8).collect()))
+        let cfg =
+            crate::raster::RasterConfig { cols: 40, rows: 30, bands: 3, data_type: crate::raster::DataType::U8, ..Default::default() };
+        let r = crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8((0..3600).map(|i| (i % 251) as u8).collect()))
             .unwrap();
         let mut ds = crate::RasterDataset::with_driver(r, crate::formats::RasterDriver::GTiff, false);
         ds.band_metadata = vec![crate::BandMetadata { color_interp: Some("Undefined".into()), ..Default::default() }; 3];
@@ -2561,8 +2565,9 @@ mod tests {
     #[test]
     fn ycbcr_keeps_colour_interpretations_other_than_undefined() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = wbraster::RasterConfig { cols: 40, rows: 30, bands: 3, data_type: wbraster::DataType::U8, ..Default::default() };
-        let r = wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::U8((0..3600).map(|i| (i % 251) as u8).collect()))
+        let cfg =
+            crate::raster::RasterConfig { cols: 40, rows: 30, bands: 3, data_type: crate::raster::DataType::U8, ..Default::default() };
+        let r = crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8((0..3600).map(|i| (i % 251) as u8).collect()))
             .unwrap();
         use crate::formats::RasterDriver::{Cog, GTiff};
         for (case, (source, driver, photometric, expected)) in [
@@ -3068,8 +3073,9 @@ mod tests {
         // 6 x 6 tiles of 16 pixels.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tiled.tif");
-        let cfg = wbraster::RasterConfig { cols: 96, rows: 96, bands: 1, data_type: wbraster::DataType::U8, ..Default::default() };
-        let raster = wbraster::Raster::from_data_native(cfg, wbraster::raster::RasterData::U8(vec![3; 96 * 96])).unwrap();
+        let cfg =
+            crate::raster::RasterConfig { cols: 96, rows: 96, bands: 1, data_type: crate::raster::DataType::U8, ..Default::default() };
+        let raster = crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8(vec![3; 96 * 96])).unwrap();
         let options =
             crate::RasterWriteOptions { driver: Some(crate::formats::RasterDriver::GTiff), tile_size: Some(16), ..Default::default() };
         let dataset = crate::RasterDataset::with_driver(raster, crate::formats::RasterDriver::GTiff, false);
@@ -3114,7 +3120,7 @@ mod tests {
         image.write_data(&expected).unwrap();
         let path = path.to_str().unwrap();
         let check = || {
-            use wbraster::raster::RasterData;
+            use crate::raster::RasterData;
             PEAK_WORKERS.store(0, Relaxed);
             assert_eq!(crate::par::threads(), threads);
             let raster = crate::open_raster(path).unwrap();
@@ -3154,8 +3160,8 @@ mod tests {
     #[test]
     fn scoped_thread_limit_bounds_geotiff_reads_without_capping_process_pool() {
         crate::par::alone(30, || {
+            use crate::raster::RasterData;
             use std::sync::atomic::Ordering::Relaxed;
-            use wbraster::raster::RasterData;
 
             let dir = tempfile::tempdir().unwrap();
             // A single-chunk read under a scoped limit above 1 must not start the process pool,

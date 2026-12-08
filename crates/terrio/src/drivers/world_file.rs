@@ -3,8 +3,8 @@
 
 use super::common;
 use crate::Result;
+use crate::raster::Raster;
 use std::path::Path;
-use wbraster::Raster;
 
 /// The geotransform of a world file next to `path` (`.wld`, or `.pgw`-style).
 pub(crate) fn read_world_file(path: &Path) -> Option<[f64; 6]> {

@@ -10,10 +10,10 @@
 use super::{attr_f64, attr_str, crs_from_text, read_array_f64};
 use crate::hyperspectral::tables::{ensure_fwhm_nm, ensure_nm, round2};
 use crate::hyperspectral::{CubeSource, Georeferencing, OpenOptions, RasterBacking, Sensor, SpectralCube};
+use crate::raster::CrsInfo;
 use crate::{Error, RasterDataset, Result, multidim};
 use std::path::Path;
 use std::sync::Arc;
-use wbraster::CrsInfo;
 
 /// Opens an AVIRIS scene from a local ENVI/GeoTIFF path or a local/remote NetCDF-4 path.
 pub(crate) fn open_path(path: &str, options: &OpenOptions) -> Result<SpectralCube> {

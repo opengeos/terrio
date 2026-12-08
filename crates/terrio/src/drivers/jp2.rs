@@ -31,11 +31,11 @@
 
 use super::common;
 use crate::formats::RasterDriver;
+use crate::raster::RasterData;
+use crate::raster::{CrsInfo, DataType, Raster};
 use crate::{Error, RasterDataset, Result};
 use codec::{Component, encode};
 use std::path::Path;
-use wbraster::raster::RasterData;
-use wbraster::{CrsInfo, DataType, Raster};
 
 /// The UUID of the GeoJP2 box.
 const GEOJP2_UUID: [u8; 16] = [0xb1, 0x4b, 0xf8, 0xbd, 0x08, 0x3d, 0x4b, 0x43, 0xa5, 0xae, 0x8c, 0xd7, 0xd5, 0xa6, 0xce, 0x03];
@@ -92,10 +92,10 @@ impl EncodingOptions {
 
 /// The codec: OpenJPEG's Rust port, driven through its C-style API over in-memory streams.
 mod codec {
+    use crate::raster::RasterData;
     use crate::{Error, Result};
     use core::ffi::c_void;
     use openjp2::openjpeg::*;
-    use wbraster::raster::RasterData;
 
     unsafe extern "C" {
         /// C's allocator, which OpenJPEG's port releases its parameters' strings with (terrio
@@ -408,7 +408,7 @@ mod codec {
 
     /// The data type `collect` gives components of these precisions, the alpha one promoted as
     /// `decode_area` promotes it.
-    pub(super) fn data_type(precisions: &[u32], signed: bool, alpha: Option<usize>) -> wbraster::DataType {
+    pub(super) fn data_type(precisions: &[u32], signed: bool, alpha: Option<usize>) -> crate::raster::DataType {
         let mut p = precisions.to_vec();
         if let Some(a) = alpha.filter(|&a| a < p.len()) {
             let colour = if a == 0 && p.len() > 1 { 1 } else { 0 };
@@ -417,12 +417,12 @@ mod codec {
             }
         }
         match (p.iter().copied().max().unwrap_or(8), signed) {
-            (0..=8, false) => wbraster::DataType::U8,
-            (0..=8, true) => wbraster::DataType::I8,
-            (9..=16, false) => wbraster::DataType::U16,
-            (9..=16, true) => wbraster::DataType::I16,
-            (_, false) => wbraster::DataType::U32,
-            (_, true) => wbraster::DataType::I32,
+            (0..=8, false) => crate::raster::DataType::U8,
+            (0..=8, true) => crate::raster::DataType::I8,
+            (9..=16, false) => crate::raster::DataType::U16,
+            (9..=16, true) => crate::raster::DataType::I16,
+            (_, false) => crate::raster::DataType::U32,
+            (_, true) => crate::raster::DataType::I32,
         }
     }
 
@@ -1841,7 +1841,7 @@ pub(crate) fn to_bytes(
     put(b"jp2h", &jp2h);
     // GeoJP2: a 1x1 GeoTIFF carrying the georeferencing of the full image.
     if common::writes_georeferencing(r, georeferenced) {
-        let tiny_cfg = wbraster::RasterConfig {
+        let tiny_cfg = crate::raster::RasterConfig {
             cols: 1,
             rows: 1,
             bands: 1,
@@ -2320,8 +2320,13 @@ mod tests {
             let (width, height) = (64, 48);
             let values: Vec<u8> =
                 (0..roles.len()).flat_map(|band| (0..width * height).map(move |i| (11 + band * 31 + i % 7) as u8)).collect();
-            let config =
-                wbraster::RasterConfig { cols: width, rows: height, bands: roles.len(), data_type: DataType::U8, ..Default::default() };
+            let config = crate::raster::RasterConfig {
+                cols: width,
+                rows: height,
+                bands: roles.len(),
+                data_type: DataType::U8,
+                ..Default::default()
+            };
             let raster = Raster::from_data_native(config, RasterData::U8(values.clone())).unwrap();
             let mut dataset = RasterDataset::new(raster, false);
             dataset.band_metadata =

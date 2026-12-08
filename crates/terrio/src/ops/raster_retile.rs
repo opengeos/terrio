@@ -10,6 +10,7 @@ use super::raster_tile::{FolderSink, RenderLimits, TileCell, TileReport, render_
 use super::warp::{Nodata, WarpOptions, WarpSource, WarpSourceInfo};
 use super::{Grid, Resampling};
 use crate::crs::SpatialRef;
+use crate::raster::RasterData;
 use crate::{Error, RasterDataset, RasterWriteOptions, Result, Window, WindowOptions};
 use rstar::{
     AABB, RTree,
@@ -17,7 +18,6 @@ use rstar::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use wbraster::raster::RasterData;
 
 /// The source name supplies the default filename prefix, never a persisted URL.
 pub struct RetileSource<'a> {

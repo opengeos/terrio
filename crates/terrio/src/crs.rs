@@ -427,7 +427,7 @@ impl SpatialRef {
     pub(crate) fn to_wbp(&self) -> Result<wbprojection::Crs> {
         self.as_core().to_wbp().map_err(Into::into)
     }
-    pub(crate) fn from_raster_crs(c: &wbraster::CrsInfo) -> Self {
+    pub(crate) fn from_raster_crs(c: &crate::raster::CrsInfo) -> Self {
         // A raster's WKT is a file's text, or terrio's (`to_crs_info`, without a NUL): it ends
         // at its first NUL, as GDAL reads it, and one the NUL cuts inside a name or a node is no
         // CRS (`file_wkt`).
@@ -462,9 +462,9 @@ impl SpatialRef {
     /// name with a NUL (from a PROJJSON name) is cut there, as PROJ 9.8.1 gives such a name, so
     /// that it reads back as this CRS. A cut name can change what the CRS is identified as by
     /// name, as in PROJ.
-    pub fn to_crs_info(&self) -> wbraster::CrsInfo {
+    pub fn to_crs_info(&self) -> crate::raster::CrsInfo {
         let wkt = self.to_file_wkt();
-        wbraster::CrsInfo { epsg: self.epsg, wkt, proj4: self.proj4.clone() }
+        crate::raster::CrsInfo { epsg: self.epsg, wkt, proj4: self.proj4.clone() }
     }
 
     /// The CRS a vector layer declares. Its WKT is read up to its first NUL, as GDAL reads a
@@ -531,19 +531,19 @@ pub fn escape_nul(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// A raster CRS known only by its EPSG code, as the raster model stores it: the code and the WKT
 /// of terrio's EPSG registry, which GDAL 3.13 writes for the code. Drivers use it in place of
-/// `wbraster::CrsInfo::from_epsg`, whose generated WKT describes some codes otherwise (MGA zones
+/// `crate::raster::CrsInfo::from_epsg`, whose generated WKT describes some codes otherwise (MGA zones
 /// without their false northing, US-foot State Plane CRSs in metres, Web Mercator on the
 /// ellipsoid) and drops the EPSG authority and datum names. A code the registry does not know
 /// has no WKT, as with wbraster's constructor. The enabled `wbprojection-fallback` retains codes known only to
 /// wbprojection. Like wbraster 0.2.1's constructor, `proj4` is absent for a code-only CRS.
-pub(crate) fn epsg_crs_info(code: u32) -> wbraster::CrsInfo {
-    wbraster::CrsInfo { epsg: Some(code), wkt: SpatialRef::from_epsg(code).ok().and_then(|s| s.wkt), proj4: None }
+pub(crate) fn epsg_crs_info(code: u32) -> crate::raster::CrsInfo {
+    crate::raster::CrsInfo { epsg: Some(code), wkt: SpatialRef::from_epsg(code).ok().and_then(|s| s.wkt), proj4: None }
 }
 
 /// The WKT of a raster CRS: the registry's (see [`epsg_crs_info`]) in place of the WKT
-/// `wbraster::CrsInfo::from_epsg` generates for its EPSG code, as wbraster's readers and callers
+/// `crate::raster::CrsInfo::from_epsg` generates for its EPSG code, as wbraster's readers and callers
 /// building rasters store it, otherwise the stored WKT (which a file holds) unchanged.
-pub(crate) fn raster_crs_wkt(c: &wbraster::CrsInfo) -> Option<String> {
+pub(crate) fn raster_crs_wkt(c: &crate::raster::CrsInfo) -> Option<String> {
     let (Some(code), Some(wkt)) = (c.epsg, c.wkt.as_deref()) else { return c.wkt.clone() };
     let Some(registry) = epsg_crs_info(code).wkt else { return c.wkt.clone() };
     // As a file's text, up to its first NUL (a tag padded with NULs is still the registry's WKT).
@@ -889,7 +889,7 @@ mod nul_tests {
     #[test]
     fn a_raster_wkt_padded_with_nuls_is_identified() {
         let wkt = "PROJCS[\"WGS_1984_UTM_Zone_31N\",GEOGCS[\"GCS_WGS_1984\",DATUM[\"D_WGS_1984\",SPHEROID[\"WGS_1984\",6378137.0,298.257223563]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]],PROJECTION[\"Transverse_Mercator\"],PARAMETER[\"False_Easting\",500000.0],PARAMETER[\"False_Northing\",0.0],PARAMETER[\"Central_Meridian\",3.0],PARAMETER[\"Scale_Factor\",0.9996],PARAMETER[\"Latitude_Of_Origin\",0.0],UNIT[\"Meter\",1.0]]\0\0";
-        let info = wbraster::CrsInfo { epsg: None, wkt: Some(wkt.to_string()), proj4: None };
+        let info = crate::raster::CrsInfo { epsg: None, wkt: Some(wkt.to_string()), proj4: None };
         assert_eq!(super::SpatialRef::from_raster_crs(&info).epsg, Some(32631));
     }
 

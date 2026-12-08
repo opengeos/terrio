@@ -24,9 +24,9 @@
 //! ```
 
 use crate::crs::SpatialRef;
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, LazyRaster, RasterDataset, RasterWriteOptions, Result};
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 /// What [`create_raster`] creates. Without a template, `size` is required; with one, the options
 /// given override what is taken from it.
@@ -228,8 +228,8 @@ mod tests {
     #[test]
     fn templates_without_a_geotransform_keep_their_gcps_or_absence() {
         use crate::drivers::gtiff_write as gw;
-        let cfg = wbraster::RasterConfig { cols: 4, rows: 3, bands: 1, data_type: DataType::U8, ..Default::default() };
-        let r = wbraster::Raster::from_data(cfg, vec![1.0; 12]).unwrap();
+        let cfg = crate::raster::RasterConfig { cols: 4, rows: 3, bands: 1, data_type: DataType::U8, ..Default::default() };
+        let r = crate::raster::Raster::from_data(cfg, vec![1.0; 12]).unwrap();
         let gcps: Vec<crate::Gcp> = [(0.0, 0.0), (4.0, 0.0), (0.0, 3.0)]
             .map(|(pixel, line)| crate::Gcp { pixel, line, x: 10.0 + pixel, y: 20.0 - line, ..Default::default() })
             .to_vec();

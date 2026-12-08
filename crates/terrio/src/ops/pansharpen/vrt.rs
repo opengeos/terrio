@@ -8,10 +8,10 @@ use super::{PansharpenExtent, PansharpenNodata, PansharpenOptions, Plan, Spectra
 use crate::cog::WindowSource;
 use crate::ops::vrt::xml;
 use crate::ops::{Resampling, data_type_name, parse_data_type};
+use crate::raster::RasterData;
 use crate::{Error, LazyRaster, RasterDataset, RasterWriteOptions, Result, Window, WindowOptions};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
-use wbraster::raster::RasterData;
 
 #[derive(Debug, Clone)]
 struct Source {
@@ -622,8 +622,8 @@ mod tests {
     use super::*;
     use crate::ops::vrt::VirtualRaster;
     use crate::ops::{Grid, raster_header};
+    use crate::raster::DataType;
     use std::sync::{Arc, Mutex};
-    use wbraster::DataType;
 
     struct Counted {
         requests: Arc<Mutex<Vec<Window>>>,

@@ -23,13 +23,13 @@ mod owned;
 pub use float::{BandLayout, FloatElement};
 pub use owned::ArrayError;
 
+use crate::raster::DataType;
+use crate::raster::RasterData;
 use crate::{Error, Raster, Result};
 use ndarray::{ArrayView2, ArrayView3, ArrayViewMut2, ArrayViewMut3, Axis};
-use wbraster::DataType;
-use wbraster::raster::RasterData;
 
 mod sealed {
-    use wbraster::raster::RasterData;
+    use crate::raster::RasterData;
 
     /// The variant of `RasterData` holding a type.
     pub trait Sealed: Sized {
@@ -43,7 +43,7 @@ mod sealed {
     /// The types `RasterArrayExt` is implemented for.
     pub trait Viewed {}
 
-    impl Viewed for wbraster::Raster {}
+    impl Viewed for crate::raster::Raster {}
 
     /// The types `FloatElement` is implemented for.
     pub trait Floating {}

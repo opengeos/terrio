@@ -8,9 +8,9 @@
 
 use super::common::{self, Interleave, Layout, RawRaster};
 use crate::formats::RasterDriver;
+use crate::raster::{CrsInfo, DataType, Raster};
 use crate::{Error, RasterDataset, Result};
 use std::path::{Path, PathBuf};
-use wbraster::{CrsInfo, DataType, Raster};
 
 /// Extensions of ENVI data files, tried when opening through the header.
 const DATA_EXTENSIONS: &[&str] = &["", "dat", "img", "bsq", "bil", "bip", "raw", "bin", "envi"];
@@ -329,7 +329,7 @@ mod tests {
             3,
             2,
             2,
-            wbraster::raster::RasterData::U16(data.clone()),
+            crate::raster::RasterData::U16(data.clone()),
             [500000.0, 30.0, 0.0, 4100000.0, 0.0, -30.0],
             CrsInfo::from_epsg(32611),
             None,
@@ -349,7 +349,7 @@ mod tests {
             3,
             2,
             2,
-            wbraster::raster::RasterData::U16(data.clone()),
+            crate::raster::RasterData::U16(data.clone()),
             [500000.0, 30.0, 0.0, 4100000.0, 0.0, -30.0],
             CrsInfo::from_epsg(32611),
             None,

@@ -7,9 +7,9 @@
 
 use super::common::{self, Interleave, Layout, RawRaster};
 use crate::formats::RasterDriver;
+use crate::raster::{CrsInfo, DataType, Raster};
 use crate::{Error, RasterDataset, Result};
 use std::path::Path;
-use wbraster::{CrsInfo, DataType, Raster};
 
 /// Opens an Idrisi raster through its `.rst` or `.rdc` file, reading only the `.rdc` header now:
 /// its pixels are read by window.
@@ -114,7 +114,7 @@ pub(crate) fn write(
     };
     let mut r = common::convert(r, to);
     if r.bands == 3
-        && let wbraster::raster::RasterData::U8(v) = &mut r.data
+        && let crate::raster::RasterData::U8(v) = &mut r.data
     {
         let n = r.cols * r.rows;
         let (red, rest) = v.split_at_mut(n);
@@ -165,7 +165,7 @@ pub(crate) fn write(
 
 #[cfg(test)]
 mod tests {
-    use wbraster::raster::RasterData;
+    use crate::raster::RasterData;
 
     /// A 4 x 3 RGB24 raster as GDAL's RST driver writes it: blue, green and red by pixel, with
     /// red `10 + i`, green `100 + i` and blue `200 + i` for pixel `i`.

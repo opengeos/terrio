@@ -254,7 +254,7 @@ mod tests {
         let wkt = r#"PROJCS["unknown",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",-75],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1],EXTENSION["PROJ4","+proj=tmerc +lon_0=10 +k=0.9996 +x_0=500000 +datum=WGS84 +units=m +no_defs"]]"#;
         let crs = SpatialRef::from_wkt(wkt);
         assert_eq!(gdal_wkt(&crs).as_deref(), Some(wkt));
-        let raster = SpatialRef::from_raster_crs(&wbraster::CrsInfo { epsg: None, wkt: Some(wkt.into()), proj4: None });
+        let raster = SpatialRef::from_raster_crs(&crate::raster::CrsInfo { epsg: None, wkt: Some(wkt.into()), proj4: None });
         assert_eq!((raster.epsg, raster.wkt.as_deref()), (None, Some(wkt)));
     }
 }

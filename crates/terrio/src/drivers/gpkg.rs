@@ -19,10 +19,10 @@ use super::vector::gpkg_read::Tables;
 use super::{common, nodata};
 use crate::dataset::fallible;
 use crate::formats::RasterDriver;
+use crate::raster::RasterData;
+use crate::raster::{CrsInfo, DataType};
 use crate::{Error, RasterDataset, Result};
 use std::path::Path;
-use wbraster::raster::RasterData;
-use wbraster::{CrsInfo, DataType};
 
 fn bad(path: &Path, msg: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("{}: {msg}", path.display()))
@@ -859,14 +859,20 @@ enum TileFormat {
 /// coverage for one-band Int16, UInt16 and Float32 rasters. `compression` picks the tiles of Byte
 /// rasters: `PNG` (the default) or `JPEG` (GDAL's `TILE_FORMAT` creation option says the same).
 /// `table` names the tile table (by default, the file name without its extension, as in GDAL).
-pub(crate) fn write(r: &wbraster::Raster, nodata: Option<f64>, path: &Path, compression: Option<&str>, table: Option<&str>) -> Result<()> {
+pub(crate) fn write(
+    r: &crate::raster::Raster,
+    nodata: Option<f64>,
+    path: &Path,
+    compression: Option<&str>,
+    table: Option<&str>,
+) -> Result<()> {
     let table = table.or_else(|| path.file_stem().and_then(|s| s.to_str())).filter(|s| !s.is_empty()).unwrap_or("raster");
     common::write_replacing(path, to_bytes(r, nodata, table, compression)?)?;
     Ok(())
 }
 
 /// Encodes a raster as a GeoPackage holding it in the tile table `table`.
-pub(crate) fn to_bytes(r: &wbraster::Raster, nodata: Option<f64>, table: &str, compression: Option<&str>) -> Result<Vec<u8>> {
+pub(crate) fn to_bytes(r: &crate::raster::Raster, nodata: Option<f64>, table: &str, compression: Option<&str>) -> Result<Vec<u8>> {
     let mut b = crate::drivers::vector::geopackage::Builder::new();
     add_raster(&mut b, r, nodata, table, compression)?;
     b.finish()
@@ -892,7 +898,7 @@ struct Level {
 
 /// The raster decimated by `f` (a power of two), picking each output pixel's nearest source
 /// pixel, as GDAL's nearest-neighbour overviews do.
-fn decimate(r: &wbraster::Raster, full: &[f64], f: usize) -> Level {
+fn decimate(r: &crate::raster::Raster, full: &[f64], f: usize) -> Level {
     let (cols, rows) = (r.cols.div_ceil(f), r.rows.div_ceil(f));
     let n = r.cols * r.rows;
     let mut values = Vec::with_capacity(cols * rows * r.bands);
@@ -959,7 +965,7 @@ fn tile_stats(values: &[f64], valid: impl Fn(f64) -> bool) -> [Option<f64>; 4] {
 /// Adds a raster to a GeoPackage being built, as the tile table `table`.
 pub(crate) fn add_raster(
     b: &mut crate::drivers::vector::geopackage::Builder,
-    r: &wbraster::Raster,
+    r: &crate::raster::Raster,
     nodata: Option<f64>,
     table: &str,
     compression: Option<&str>,
@@ -1467,8 +1473,8 @@ mod tests {
         for (data_type, name) in
             [(DataType::U8, "gpkg_metadata"), (DataType::U8, "gpkg_metadata_reference"), (DataType::U16, "gpkg_2d_gridded_tile_ancillary")]
         {
-            let cfg = wbraster::RasterConfig { cols: 1, rows: 1, bands: 1, data_type, ..Default::default() };
-            let raster = wbraster::Raster::from_data_native(cfg, RasterData::from_f64_vec(data_type, vec![7.0])).unwrap();
+            let cfg = crate::raster::RasterConfig { cols: 1, rows: 1, bands: 1, data_type, ..Default::default() };
+            let raster = crate::raster::Raster::from_data_native(cfg, RasterData::from_f64_vec(data_type, vec![7.0])).unwrap();
             let bytes = to_bytes(&raster, Some(0.0), "grid", None).unwrap();
             let db = Db::new(bytes.clone()).unwrap();
             let control = read_db(&db, Some("grid"), Path::new("raster.gpkg")).unwrap();
@@ -1542,9 +1548,10 @@ mod tests {
     fn layers_and_rasters_in_one_file() {
         let mut layer = wbvector::Layer::new("points").with_epsg(4326);
         layer.add_feature(Some(wbvector::Geometry::point(1.0, 2.0)), &[]).unwrap();
-        let cfg = wbraster::RasterConfig { cols: 300, rows: 2, bands: 1, data_type: DataType::U16, cell_size: 0.5, ..Default::default() };
+        let cfg =
+            crate::raster::RasterConfig { cols: 300, rows: 2, bands: 1, data_type: DataType::U16, cell_size: 0.5, ..Default::default() };
         let data = RasterData::from_f64_vec(DataType::U16, (0..600).map(f64::from).collect());
-        let raster = wbraster::Raster::from_data_native(cfg, data).unwrap();
+        let raster = crate::raster::Raster::from_data_native(cfg, data).unwrap();
         let mut b = crate::drivers::vector::geopackage::Builder::new();
         b.add_layer(&layer).unwrap();
         add_raster(&mut b, &raster, None, "grid", None).unwrap();

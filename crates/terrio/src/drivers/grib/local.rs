@@ -237,20 +237,20 @@ pub(in crate::drivers::grib) mod tests {
     /// A GRIB2 file of `bands` messages of `cols` x `rows` Float32 values (IEEE packing) on a
     /// latitude/longitude grid, written by terrio: its path and bytes.
     pub(in crate::drivers::grib) fn grib_file(dir: &std::path::Path, cols: usize, rows: usize, bands: usize) -> (String, Vec<u8>) {
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols,
             rows,
             bands,
             x_min: 0.0,
             y_min: 0.0,
             cell_size: 0.01,
-            data_type: wbraster::DataType::F32,
+            data_type: crate::raster::DataType::F32,
             crs: crate::crs::SpatialRef::from_epsg(4326).unwrap().to_crs_info(),
             ..Default::default()
         };
         let values = (0..cols * rows * bands).map(|i| (i % 997) as f64 * 0.25).collect();
-        let data = wbraster::raster::RasterData::from_f64_vec(wbraster::DataType::F32, values);
-        let raster = wbraster::Raster::from_data_native(cfg, data).unwrap();
+        let data = crate::raster::RasterData::from_f64_vec(crate::raster::DataType::F32, values);
+        let raster = crate::raster::Raster::from_data_native(cfg, data).unwrap();
         let path = dir.join("f.grib2");
         crate::write_raster(&raster, path.to_str().unwrap(), &Default::default()).unwrap();
         (path.to_str().unwrap().to_string(), std::fs::read(&path).unwrap())
@@ -699,18 +699,19 @@ pub(in crate::drivers::grib) mod tests {
     /// A GRIB2 message of one constant field of `nx` x `ny` points: one of 16 x 16 points that
     /// terrio writes (simple packing of 0 bits, no data), its grid's sizes and points set.
     fn constant_field(dir: &std::path::Path, nx: u32, ny: u32) -> Vec<u8> {
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols: 16,
             rows: 16,
             bands: 1,
             cell_size: 0.01,
-            data_type: wbraster::DataType::U8,
+            data_type: crate::raster::DataType::U8,
             crs: crate::crs::SpatialRef::from_epsg(4326).unwrap().to_crs_info(),
             ..Default::default()
         };
-        let data = wbraster::raster::RasterData::from_f64_vec(wbraster::DataType::U8, vec![7.0; 256]);
+        let data = crate::raster::RasterData::from_f64_vec(crate::raster::DataType::U8, vec![7.0; 256]);
         let path = dir.join("constant.grib2");
-        crate::write_raster(&wbraster::Raster::from_data_native(cfg, data).unwrap(), path.to_str().unwrap(), &Default::default()).unwrap();
+        crate::write_raster(&crate::raster::Raster::from_data_native(cfg, data).unwrap(), path.to_str().unwrap(), &Default::default())
+            .unwrap();
         let mut m = std::fs::read(&path).unwrap();
         // The number of points of sections 3 and 5, and the grid's Ni and Nj (template 3.0).
         let mut at = 16;

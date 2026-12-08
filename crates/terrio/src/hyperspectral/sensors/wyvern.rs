@@ -59,7 +59,7 @@ fn open_raster_meta(
     cols: usize,
     n_bands: usize,
     gt: [f64; 6],
-    crs: wbraster::CrsInfo,
+    crs: crate::raster::CrsInfo,
     nodata: Option<f64>,
     metadata: &[(String, String)],
     backing: RasterBacking,

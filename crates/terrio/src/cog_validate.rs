@@ -1051,26 +1051,26 @@ fn validate(tiff: Option<Tiff>, sidecar: Option<Tiff>, strict: bool, gdal: bool)
 mod tests {
     use super::*;
 
-    fn write(raster: &wbraster::Raster, options: &crate::RasterWriteOptions) -> (tempfile::TempDir, String) {
+    fn write(raster: &crate::raster::Raster, options: &crate::RasterWriteOptions) -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("t.tif").to_string_lossy().into_owned();
         crate::write_raster(raster, &p, options).unwrap();
         (dir, p)
     }
 
-    fn raster(cols: usize, rows: usize) -> wbraster::Raster {
-        let cfg = wbraster::RasterConfig {
+    fn raster(cols: usize, rows: usize) -> crate::raster::Raster {
+        let cfg = crate::raster::RasterConfig {
             cols,
             rows,
             bands: 1,
             cell_size: 1.0,
             nodata: -9999.0,
-            data_type: wbraster::DataType::F32,
-            crs: wbraster::CrsInfo::from_epsg(32610),
+            data_type: crate::raster::DataType::F32,
+            crs: crate::raster::CrsInfo::from_epsg(32610),
             ..Default::default()
         };
-        let data = wbraster::raster::RasterData::F32((0..cols * rows).map(|i| (i % 1000) as f32).collect());
-        wbraster::Raster::from_data_native(cfg, data).unwrap()
+        let data = crate::raster::RasterData::F32((0..cols * rows).map(|i| (i % 1000) as f32).collect());
+        crate::raster::Raster::from_data_native(cfg, data).unwrap()
     }
 
     fn driver(d: crate::formats::RasterDriver, co: &[(&str, &str)]) -> crate::RasterWriteOptions {

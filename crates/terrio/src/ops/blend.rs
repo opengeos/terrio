@@ -9,8 +9,8 @@
 
 //! Byte image composition compatible with GDAL's raster blend command.
 //! Integer formulas ported from GDAL 3.13.3 (see NOTICE).
+use crate::raster::{DataType, RasterData};
 use crate::{Error, RasterDataset, Result};
-use wbraster::{DataType, raster::RasterData};
 
 /// Image composition operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

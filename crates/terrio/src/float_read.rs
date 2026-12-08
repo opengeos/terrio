@@ -12,8 +12,8 @@
 use crate::dataset::fallible;
 use crate::drivers::gdal_overview::Sample;
 use crate::pixel::with_data;
+use crate::raster::RasterData;
 use crate::{Error, LazyRaster, RasterDataset, Result, Window, WindowOptions};
-use wbraster::raster::RasterData;
 
 /// What [`LazyRaster::read_window_f32`] and [`LazyRaster::read_window_f64`] read, and
 /// [`RasterDataset::read_window_f32`] and [`RasterDataset::read_window_f64`]: bands and an
@@ -462,7 +462,7 @@ mod tests {
     /// A dataset of `bands` bands of `cols` x `rows` pixels holding `data`, its nodata value
     /// `nodata`.
     fn dataset(data: RasterData, cols: usize, rows: usize, bands: usize, nodata: Option<f64>) -> RasterDataset {
-        let cfg = wbraster::RasterConfig {
+        let cfg = crate::raster::RasterConfig {
             cols,
             rows,
             bands,
@@ -713,7 +713,7 @@ mod tests {
         let sources = HashMap::from([("source.tif".to_string(), LazyRaster::from(source))]);
         let mut vrt = VirtualRaster::from_xml(&xml).unwrap().into_lazy(Path::new(""), sources).unwrap();
         let together = vrt.read_window(Window::full(2, 1), &WindowOptions::default()).unwrap();
-        assert_eq!(together.raster.data.data_type(), wbraster::DataType::F64);
+        assert_eq!(together.raster.data.data_type(), crate::raster::DataType::F64);
         let read = vrt.read_window_f64(Window::full(2, 1), &FloatReadOptions::default()).unwrap();
         assert!(same(&read, &[f64::NAN, 4_294_967_294.0, f64::NAN, 2.0]));
         let last: Vec<f32> = vrt.read_float(Window::full(2, 1), &FloatReadOptions::default(), true).unwrap();

@@ -10,10 +10,10 @@
 use super::{attr_f64, attr_f64_vec, attr_str, read_array_f64};
 use crate::hyperspectral::tables::{ensure_fwhm_nm, ensure_nm};
 use crate::hyperspectral::{CubeSource, Georeferencing, OpenOptions, Sensor, SpectralCube};
+use crate::raster::CrsInfo;
 use crate::{DataType, Error, Result, multidim};
 use serde_json::Value;
 use std::sync::Arc;
-use wbraster::CrsInfo;
 
 fn product_var_name(product: &str) -> Option<&'static str> {
     match product {

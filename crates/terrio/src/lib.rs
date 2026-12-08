@@ -317,8 +317,10 @@ mod zstandard;
 /// Raster types from `wbraster`, terrio's raster data model: pixel storage, CRS records and
 /// reprojection options.
 pub mod raster {
-    pub use wbraster::raster::{BandView, RasterData};
-    pub use wbraster::{CrsInfo, RasterError, ReprojectOptions, ResampleMethod};
+    pub use wbraster::raster::{BandView, RasterData, RasterRowMut, RasterRowRef};
+    pub use wbraster::{
+        CrsInfo, DataType, Extent, NoData, Raster, RasterConfig, RasterError, ReprojectOptions, ResampleMethod, Statistics,
+    };
 }
 pub mod catalog;
 pub mod check;

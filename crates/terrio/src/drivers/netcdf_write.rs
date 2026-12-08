@@ -26,9 +26,9 @@
 
 use super::common::{self, Interleave, Layout};
 use super::hdf5_write::{self, H5Type, Values};
+use crate::raster::{DataType, Raster};
 use crate::{Error, Result};
 use std::path::Path;
-use wbraster::{DataType, Raster};
 
 /// The `GDAL` global attribute: a GDAL version from 1.9 (`NCDFIsGDALVersionGTE`), naming the
 /// conventions followed rather than claiming GDAL wrote the file.
@@ -823,8 +823,8 @@ fn to_hdf5(dims: &[(String, usize)], globals: &[(String, Attr)], vars: &[Var], s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbraster::CrsInfo;
-    use wbraster::raster::RasterData;
+    use crate::raster::CrsInfo;
+    use crate::raster::RasterData;
 
     fn raster(t: DataType, bands: usize, crs: u32) -> Raster {
         let n = 7 * 5 * bands;

@@ -13,12 +13,12 @@ use super::common;
 use super::world_file::{read_world_file, remove_stale_world_file, write_world_file};
 use crate::dataset::fallible;
 use crate::formats::RasterDriver;
+use crate::raster::RasterData;
+use crate::raster::{DataType, Raster};
 use crate::{BandMetadata, Error, RasterDataset, Result};
 use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use wbraster::raster::RasterData;
-use wbraster::{DataType, Raster};
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 

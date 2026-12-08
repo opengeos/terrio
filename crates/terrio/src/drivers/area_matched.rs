@@ -36,7 +36,7 @@
 
 use crate::Result;
 use crate::pixel::Pixel;
-use wbraster::raster::RasterData;
+use crate::raster::RasterData;
 
 /// The two area-matched methods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

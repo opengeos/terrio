@@ -25,7 +25,7 @@ pub(super) enum Step {
     Clip { bbox: [f64; 4] },
     Reproject { crs: SpatialRef, resampling: Option<Resampling>, size: Option<(usize, usize)>, resolution: Option<(f64, f64)> },
     Resize { size: Option<(String, String)>, resolution: Option<(f64, f64)>, resampling: Resampling },
-    SetType(wbraster::DataType),
+    SetType(crate::raster::DataType),
     Buffer { distance: f64, quadrant_segments: usize },
     Simplify(f64),
     Segmentize(f64),
