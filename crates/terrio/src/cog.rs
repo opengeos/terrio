@@ -4989,6 +4989,7 @@ mod tests {
         let opened = super::open_raster_by_window(data.join("approx_min_max_mask_blocks.tif").to_str().unwrap());
         assert!(opened.is_some_and(|r| r.reads_by_window()));
         // A JPEG 2000 file is opened lazily too: its mask, if any, is copied with it.
+        #[cfg(feature = "jp2")]
         assert!(super::open_raster_by_window(data.join("jp2_gdal_metadata_box.jp2").to_str().unwrap()).is_some());
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str, text: &str| {
