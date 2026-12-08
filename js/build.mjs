@@ -121,15 +121,13 @@ for (const f of ["terrio_bg.wasm", "core/terrio_bg.wasm", "zarr/terrio_bg.wasm",
 
 /**
  * The crates that do not build for wasm64-unknown-unknown as published, and the edits that make
- * them: they treat wasm32 as WebAssembly. `tar` leaves out its path conversions
- * (https://github.com/alexcrichton/tar-rs, `cfg(target_arch = "wasm32")`), `arrow-buffer`
- * its alignment constant, and acadrust its mmap/thread target guards. Copies of the locked
- * versions are edited (replacing `target_arch = "wasm32"` with `target_family = "wasm"`) for this
- * build only, through cargo's `--config patch...`.
+ * them: they treat wasm32 as WebAssembly. `arrow-buffer` leaves out its alignment constant, and
+ * acadrust its mmap/thread target guards. Copies of the locked versions are edited (replacing
+ * `target_arch = "wasm32"` with `target_family = "wasm"`) for this build only, through cargo's
+ * `--config patch...`.
  */
 function wasm64Patches() {
   return {
-    tar: (dir) => readdirSync(join(dir, "src")).filter((f) => f.endsWith(".rs")).map((f) => [join("src", f), /target_arch = "wasm32"/g, 'target_family = "wasm"']),
     // acadrust uses wasm32-specific guards for mmap and thread spawning.
     acadrust: (dir) => ["Cargo.toml", ...readdirSync(join(dir, "src"), { recursive: true }).filter((f) => f.endsWith(".rs")).map((f) => join("src", f))]
       .filter((f) => /target_arch = "wasm32"/.test(readFileSync(join(dir, f), "utf8")))
@@ -173,9 +171,8 @@ function buildMemory64(outDir) {
       const path = join(dir, file);
       const source = readFileSync(path, "utf8");
       const patched = source.replace(from, to);
-      // `tar`'s edit runs over all its files, some without a wasm32 cfg; the others' must match.
-      if (patched === source && name !== "tar") throw new Error(`memory64 patch of ${name}: ${file} has no match for ${from}`);
-      changed += patched !== source;
+      if (patched === source) throw new Error(`memory64 patch of ${name}: ${file} has no match for ${from}`);
+      changed += 1;
       writeFileSync(path, patched);
     }
     if (changed === 0) throw new Error(`memory64 patch of ${name}: nothing to edit (has it gained wasm64 support?)`);
