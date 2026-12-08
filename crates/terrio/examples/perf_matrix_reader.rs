@@ -8,7 +8,9 @@
 //! `{"kind": "raster" | "table", "src", "warm", "threads", "items": [...]}`. A raster item reads
 //! `bands` (numbered from 1; all when absent) of `window` `[x, y, width, height]` (the whole
 //! raster when absent) with `LazyRaster::read_window`, or into `size` `[width, height]` by nearest
-//! neighbour with `LazyRaster::read_resampled` (through an overview, as GDAL's `RasterIO`). A
+//! neighbour with `LazyRaster::read_resampled` (through an overview, as GDAL's `RasterIO`); an item
+//! of `windows`, a list of windows of one size, reads each in turn, its values the windows' bands
+//! one after another. A
 //! table item reads a GeoParquet file's rows in `bbox` with `columns` (`arrow::open_geoparquet`),
 //! or runs `sql` on it (`ops::sql::query_path`, then `arrow::layer_to_arrow`).
 //!
@@ -40,8 +42,9 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 /// What an item read.
 enum Values {
-    /// Pixels, band-major, and their `(bands, rows, columns)`.
-    Raster(RasterData, [usize; 3]),
+    /// Pixels, band-major, and their `(bands, rows, columns)`: one window's, or several of the same
+    /// size and type, written as one array of their bands one after another.
+    Raster(Vec<(RasterData, [usize; 3])>),
     /// Rows.
     Table(SchemaRef, Vec<RecordBatch>),
 }
@@ -76,30 +79,13 @@ fn fixed<T: Copy, const N: usize>(key: &str, values: Option<Vec<T>>) -> Result<O
 
 fn read(handle: &mut Handle, item: &Value) -> Result<Values> {
     match handle {
-        Handle::Raster(r) => {
-            let bands = ints(item, "bands")?.unwrap_or_default();
-            let window: Option<[usize; 4]> = fixed("window", ints(item, "window")?)?;
-            let ds = match fixed::<usize, 2>("size", ints(item, "size")?)? {
-                Some(size) => {
-                    let window = window.map(|w| (w[0] as f64, w[1] as f64, w[2] as f64, w[3] as f64));
-                    let options = ResampledReadOptions {
-                        bands,
-                        window,
-                        size: (size[0], size[1]),
-                        resampling: Resampling::Nearest,
-                        overview: OverviewSelection::Auto,
-                    };
-                    r.read_resampled(&options)?
-                }
-                None => {
-                    let w = window.unwrap_or([0, 0, r.width(), r.height()]);
-                    let window = Window { x: w[0], y: w[1], width: w[2], height: w[3] };
-                    r.read_window(window, &WindowOptions { bands, overview: None })?
-                }
-            };
-            let raster = ds.raster;
-            Ok(Values::Raster(raster.data, [raster.bands, raster.rows, raster.cols]))
-        }
+        Handle::Raster(r) => match item.get("windows") {
+            Some(ws) => {
+                let ws = ws.as_array().ok_or_else(|| format!("windows: not an array: {ws}"))?;
+                Ok(Values::Raster(ws.iter().map(|w| read_raster(r, &json!({"window": w}))).collect::<Result<_>>()?))
+            }
+            None => Ok(Values::Raster(vec![read_raster(r, item)?])),
+        },
         Handle::Table(path) => {
             if let Some(sql) = item.get("sql").and_then(Value::as_str) {
                 let layer = terrio::ops::sql::query_path(path, sql, &Default::default())?;
@@ -131,6 +117,32 @@ fn read(handle: &mut Handle, item: &Value) -> Result<Values> {
     }
 }
 
+/// One raster item's pixels and their `(bands, rows, columns)` (see the module's documentation).
+fn read_raster(r: &mut LazyRaster, item: &Value) -> Result<(RasterData, [usize; 3])> {
+    let bands = ints(item, "bands")?.unwrap_or_default();
+    let window: Option<[usize; 4]> = fixed("window", ints(item, "window")?)?;
+    let ds = match fixed::<usize, 2>("size", ints(item, "size")?)? {
+        Some(size) => {
+            let window = window.map(|w| (w[0] as f64, w[1] as f64, w[2] as f64, w[3] as f64));
+            let options = ResampledReadOptions {
+                bands,
+                window,
+                size: (size[0], size[1]),
+                resampling: Resampling::Nearest,
+                overview: OverviewSelection::Auto,
+            };
+            r.read_resampled(&options)?
+        }
+        None => {
+            let w = window.unwrap_or([0, 0, r.width(), r.height()]);
+            let window = Window { x: w[0], y: w[1], width: w[2], height: w[3] };
+            r.read_window(window, &WindowOptions { bands, overview: None })?
+        }
+    };
+    let raster = ds.raster;
+    Ok((raster.data, [raster.bands, raster.rows, raster.cols]))
+}
+
 /// This process's `rchar` and `read_bytes`.
 fn io() -> Result<[u64; 2]> {
     let text = std::fs::read_to_string("/proc/self/io")?;
@@ -157,25 +169,59 @@ fn npy_header(descr: &str, shape: [usize; 3]) -> Vec<u8> {
     h
 }
 
+/// Runs `$body` on the values of `$data`, whatever their type, as `$v`.
+macro_rules! with_values {
+    ($data:expr, |$v:ident| $body:expr) => {
+        match $data {
+            RasterData::U8($v) => $body,
+            RasterData::I8($v) => $body,
+            RasterData::U16($v) => $body,
+            RasterData::I16($v) => $body,
+            RasterData::U32($v) => $body,
+            RasterData::I32($v) => $body,
+            RasterData::U64($v) => $body,
+            RasterData::I64($v) => $body,
+            RasterData::F32($v) => $body,
+            RasterData::F64($v) => $body,
+        }
+    };
+}
+
+/// The `.npy` type of `data`'s values.
+fn descr(data: &RasterData) -> &'static str {
+    match data {
+        RasterData::U8(_) => "|u1",
+        RasterData::I8(_) => "|i1",
+        RasterData::U16(_) => "<u2",
+        RasterData::I16(_) => "<i2",
+        RasterData::U32(_) => "<u4",
+        RasterData::I32(_) => "<i4",
+        RasterData::U64(_) => "<u8",
+        RasterData::I64(_) => "<i8",
+        RasterData::F32(_) => "<f4",
+        RasterData::F64(_) => "<f8",
+    }
+}
+
 /// Writes an item's values, as an 8-byte length and an `.npy` array or an Arrow IPC stream.
 fn write_values(out: &mut impl Write, values: &Values) -> Result<()> {
     match values {
-        Values::Raster(data, shape) => {
-            macro_rules! frame {
-                ($($v:ident => $descr:literal),*) => {
-                    match data {
-                        $(RasterData::$v(v) => {
-                            let header = npy_header($descr, *shape);
-                            out.write_all(&((header.len() + std::mem::size_of_val(&v[..])) as u64).to_le_bytes())?;
-                            out.write_all(&header)?;
-                            for chunk in v.chunks(1 << 16) {
-                                out.write_all(&chunk.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
-                            }
-                        })*
-                    }
-                };
+        Values::Raster(parts) => {
+            let Some((first, [_, rows, cols])) = parts.first() else { return Err("an item of no windows".into()) };
+            if parts.iter().any(|(d, [_, r, c])| (r, c) != (rows, cols) || descr(d) != descr(first)) {
+                return Err("windows of different sizes or types".into());
             }
-            frame!(U8 => "|u1", I8 => "|i1", U16 => "<u2", I16 => "<i2", U32 => "<u4", I32 => "<i4", U64 => "<u8", I64 => "<i8", F32 => "<f4", F64 => "<f8");
+            let header = npy_header(descr(first), [parts.iter().map(|p| p.1[0]).sum(), *rows, *cols]);
+            let bytes: usize = parts.iter().map(|(d, _)| with_values!(d, |v| std::mem::size_of_val(&v[..]))).sum();
+            out.write_all(&((header.len() + bytes) as u64).to_le_bytes())?;
+            out.write_all(&header)?;
+            for (data, _) in parts {
+                with_values!(data, |v| {
+                    for chunk in v.chunks(1 << 16) {
+                        out.write_all(&chunk.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+                    }
+                });
+            }
         }
         Values::Table(schema, batches) => {
             let mut buf = Vec::new();
