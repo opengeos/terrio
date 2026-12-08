@@ -2738,6 +2738,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "terrio-crs-js"
+version = "0.3.2"
+dependencies = [
+ "js-sys",
+ "serde",
+ "serde_json",
+ "terrio-crs",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "terrio-js"
 version = "0.13.0"
 dependencies = [

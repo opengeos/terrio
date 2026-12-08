@@ -99,6 +99,9 @@ opens in about 6 seconds in Node.js. Written with a nodata value, a JPEG 2000 co
 archive of the `.jp2` file and the `.aux.xml` sidecar that holds the value, as GDAL writes it;
 `open` reads that archive back.
 
+A page that only transforms coordinates or describes CRSs can load
+[`terrio-crs`](https://www.npmjs.com/package/terrio-crs) instead: the CRS functions of this
+package alone, in a module of about 5 MB (2 MB gzipped).
 
 ## A smaller download: `terrio-js/core`
 

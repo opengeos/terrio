@@ -226,6 +226,26 @@ snapshot:
 |---|---|---|---|
 | `terrio-js/geoparquet` | 3.27 MB | 1.17 MB | 0.91 MB |
 
+## Coordinate reference systems alone: `terrio-crs`
+
+[`terrio-crs`](crs.md#standalone-npm-package) is a package of its own, not a module of
+`terrio-js`: terrio's CRS engine and its EPSG, ESRI and IAU_2015 registries, with
+`transformPoints`, `describeCrs`, `listCrs`, the `crsTo...` writers, `registerGrid` and
+`takeWarnings` as this package has them, and nothing that reads or writes a dataset. It suits
+pages that transform coordinates or offer a CRS picker, and holds the catalog as plain JSON
+(`terrio-crs/crs.json`) for pages that need no WebAssembly at all.
+
+```js
+import init, { transformPoints } from "terrio-crs";
+
+await init();
+const [xs, ys] = transformPoints([-105.0], [40.0], "EPSG:4326", "EPSG:32613");
+```
+
+| Package | `.wasm` | gzip | Brotli |
+|---|---|---|---|
+| `terrio-crs` | 5.11 MB | 1.96 MB | 1.68 MB |
+
 ## Threads: `terrio-js/load` and `terrio-js/threads`
 
 A separate module, `terrio-js/threads`, has every format and a thread pool of Web Workers (or
@@ -856,6 +876,8 @@ TERRIO_JS_PKG=../pkg-node/core/terrio.js node --test js/tests/node.test.mjs
 node js/bench/bench.mjs ../terrio-data    # timings of decoding and writing real files
 # needs js/node_modules and js/pkg-node/cog: install and build them as docs/benchmarks.md says
 python scripts/perf_matrix.py run --format geotiff --js  # terrio-js/cog against geotiff.js and GDAL, in the matrix
+node js/crs/build.mjs                     # the npm package terrio-crs in js/pkg-crs (docs/crs.md)
+node --test js/tests/crs-package.test.mjs
 ```
 
 To build one module with only the scientific formats, see
