@@ -826,6 +826,11 @@ WebAssembly (the `terrio-js` npm package):
       existing projection coverage, and publish the crate with release wiring.
       Landed in #276; [`terrio-crs` 0.1.0](https://crates.io/crates/terrio-crs/0.1.0)
       is published with the release workflow's trusted publisher configured.
+- [ ] Publish the engine to npm as `terrio-crs`, for pages that need CRSs without the full
+      `terrio-js` module. The package (`js/crs`, 5.11 MB, 1.96 MB gzipped, with the catalog as
+      plain JSON for use without WebAssembly), its tests and the release workflow's `npm-crs`
+      job have landed; the first version is published by hand so that its trusted publisher
+      can be configured (docs/crs.md).
 - The portable table decoder also affects native Terrio, including CLI and Python:
   measured first CRS use increases from about 10.6 ms to 17.9–18.1 ms. Repeated
   calls remain about 3.4–3.7 µs. This initialization tradeoff removes the duplicate

@@ -292,6 +292,76 @@ package's own version. Cargo waits for index visibility between publications; a
 polling timeout requires checking registry state before attempting another upload.
 See [Cargo's publication behavior](https://doc.rust-lang.org/cargo/commands/cargo-publish.html).
 
+## Standalone npm package
+
+Pages and Node.js programs that only need coordinate systems can load `terrio-crs` rather
+than `terrio-js`, the full WebAssembly module:
+
+```sh
+npm install terrio-crs
+```
+
+```js
+import init, { transformPoints, describeCrs, listCrs } from "terrio-crs";
+
+await init(); // in Node.js: await init({ module_or_path: fs.readFileSync(wasmPath) })
+const [xs, ys] = transformPoints([-105.0], [40.0], "EPSG:4326", "EPSG:32613");
+```
+
+It is the crate above built with `wbprojection-fallback`, so it transforms what `terrio-js`
+does. Its functions are those of `terrio-js` with the same names, arguments, results and errors:
+`transformPoints`, `describeCrs`, `listCrs`, `crsToProjjson`, `crsToProj4`, `crsToProj4Gdal`,
+`crsToWkt1Strict`, `registerGrid` and `takeWarnings`, with `version` and `epsgVersion`. CI
+compares the two modules' results and errors. One message differs: an option that is not a
+finite number is refused by its name (`options: sCoordEpoch is not a finite number`).
+
+The package also holds `crs.json`, the catalog as plain JSON for use without the module (a CRS
+picker, a lookup of a code's name or area): the 12,744 CRSs that
+`listCrs(undefined, { includeDeprecated: true })` returns, written by the package's build from
+the module it built, which the package's test compares it with. It is 4.33 MB (0.47 MB gzipped,
+0.17 MB with Brotli), and holds no definition: WKT, PROJ strings and PROJJSON come from the
+module.
+
+```js
+import catalog from "terrio-crs/crs.json" with { type: "json" };
+const current = catalog.filter((crs) => !crs.deprecated);
+```
+
+The module fetches no grid: register the bytes of the grids a transformation needs with
+`registerGrid`, as in `terrio-js` ([Datum shift grids](#datum-shift-grids)).
+
+Measured from a local `wasm-release` build with the package at 0.3.2 (wasm-opt `-Oz`; gzip 9,
+Brotli 11), not a recorded CI snapshot. Without the fallback engine the module is 2.70 MB
+(1.62 MB gzipped): the registries, not the projection code, are most of the download.
+
+| Module | `.wasm` | gzip | Brotli |
+|---|---|---|---|
+| `terrio-crs` | 5.11 MB | 1.96 MB | 1.68 MB |
+
+```sh
+node js/crs/build.mjs                         # the npm package in js/pkg-crs
+node --test js/tests/crs-package.test.mjs
+wasm-pack build js/crs --release --target nodejs --out-dir ../pkg-crs-node --out-name terrio_crs
+node --test js/tests/crs.test.mjs             # compared with js/pkg-node (terrio-js) when it is built
+```
+
+### Publication of the npm package
+
+The package takes the version of the `terrio-crs` crate (`js/crs/Cargo.toml` repeats it, and the
+build and the tests refuse a difference), so a release that does not change the crate's version
+publishes no new package. npm configures a trusted publisher on a package that exists: the first
+version is published by hand, from a verified checkout of the release's tag:
+
+```sh
+node js/crs/build.mjs && node --test js/tests/crs-package.test.mjs
+cd js/pkg-crs && npm publish --access public
+```
+
+Then configure its trusted publisher on npmjs.com for repository `opengeos/terrio`, workflow
+`release.yml`, environment `npm`, as `terrio-js` has. Until the package is on npm the release
+workflow's `npm-crs` job publishes nothing and says so in a warning; afterwards it publishes
+each new version, and skips one already published.
+
 The [standalone benchmark validation](crs-benchmark-validation.md) records the
 direct native/fallback results against both pinned upstream suites.
 

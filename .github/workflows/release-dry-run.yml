@@ -3,7 +3,8 @@ name: Release dry run
 # Builds and checks everything a release publishes, without publishing: the wheels for every
 # platform, the source distribution, the Pyodide wheel and the command-line binaries
 # (release-build.yml, as the release builds them), the Docker image, the crates as `cargo publish`
-# packages and verifies them, the npm package, and that LICENSE-THIRD-PARTY.md is up to date.
+# packages and verifies them, the npm packages (terrio-js and terrio-crs), and that the
+# LICENSE-THIRD-PARTY.md files are up to date.
 # Run by hand before tagging a release (Actions > Release dry run > Run workflow).
 # Pull requests use the normal CI build, API, Python and WASM packaging checks.
 on:
@@ -58,6 +59,8 @@ jobs:
         run: |
           cargo about generate --locked --all-features --fail about.hbs -o LICENSE-THIRD-PARTY.md
           git diff --exit-code LICENSE-THIRD-PARTY.md
+          cargo about generate --locked --all-features --fail -c about.toml -m js/crs/Cargo.toml --target wasm32-unknown-unknown js/crs/about.hbs -o js/crs/LICENSE-THIRD-PARTY.md
+          git diff --exit-code js/crs/LICENSE-THIRD-PARTY.md
 
   npm:
     runs-on: ubuntu-latest
@@ -95,5 +98,21 @@ jobs:
           expected=$(cargo metadata --no-deps --format-version 1 --manifest-path ../../Cargo.toml | jq -r '.packages[] | select(.name == "terrio") | .version')
           echo "$name $version (terrio $expected)"
           test "$name" = terrio-js
+          test "$version" = "$expected"
+          npm pack --dry-run
+      # The npm package `terrio-crs` (js/crs): the CRS engine alone, at the terrio-crs crate's
+      # version.
+      - name: Build terrio-crs as the release does, and test it
+        run: |
+          node js/crs/build.mjs
+          node --test js/tests/crs-package.test.mjs
+      - name: Check its name and version, and pack it
+        working-directory: js/pkg-crs
+        run: |
+          name=$(node -p "require('./package.json').name")
+          version=$(node -p "require('./package.json').version")
+          expected=$(cargo metadata --no-deps --format-version 1 --manifest-path ../../Cargo.toml | jq -r '.packages[] | select(.name == "terrio-crs") | .version')
+          echo "$name $version (terrio-crs $expected)"
+          test "$name" = terrio-crs
           test "$version" = "$expected"
           npm pack --dry-run
