@@ -1,0 +1,29 @@
+[package]
+name = "terrio-crs-js"
+description = "Coordinate reference systems and transformations in WebAssembly, with EPSG/ESRI/IAU tables and datum grids"
+publish = false
+# The npm package `terrio-crs` takes this version, which is terrio-crs's (crates/terrio-crs):
+# js/crs/build.mjs and js/tests/crs.test.mjs refuse a difference.
+version = "0.3.2"
+edition.workspace = true
+# MIT for terrio-crs and for wbprojection, the fallback projection engine it links.
+license = "MIT"
+rust-version.workspace = true
+repository.workspace = true
+homepage = "https://terrio.dev/crs/"
+keywords = ["gis", "geospatial", "crs", "projection", "coordinates"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# With the fallback projection engine, so that the package transforms what terrio-js does.
+terrio-crs = { workspace = true, features = ["wbprojection-fallback"] }
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+
+# The npm package's build (js/crs/build.mjs, the `wasm-release` profile of the workspace).
+[package.metadata.wasm-pack.profile.custom]
+wasm-opt = ["-Oz"]

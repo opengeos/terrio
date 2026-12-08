@@ -1,8 +1,9 @@
 name: Release
 
 # On version tags, publishes Python wheels and a source distribution to PyPI, terrio-crs,
-# terrio and terrio-cli to crates.io, and WebAssembly to npm. Attaches the Pyodide wheel
-# and command-line binaries to the GitHub release. All three registries use trusted
+# terrio and terrio-cli to crates.io, and WebAssembly to npm (terrio-js, and terrio-crs when the
+# crate's version is new). Attaches the Pyodide wheel and command-line binaries to the GitHub
+# release. All three registries use trusted
 # publishing: no API tokens are stored, each registry trusts this workflow and its environment
 # (pypi, crates-io, npm). The artifacts are built by release-build.yml, which
 # release-dry-run.yml can run manually before a release, without publishing. Then linux-packages.yml
@@ -184,6 +185,58 @@ jobs:
           version=$(node -p "require('./package.json').version")
           if npm view "terrio-js@$version" version > /dev/null 2>&1; then
             echo "terrio-js $version is already on npm"
+          else
+            npm publish --access public
+          fi
+
+  # The npm package `terrio-crs`: the CRS engine alone (js/crs), at the terrio-crs crate's
+  # version, so a release that leaves the crate's version alone publishes nothing here. A job of
+  # its own: terrio-js is published whatever happens to it.
+  npm-crs:
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment: npm
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master; toolchain set by input
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+        with:
+          tool: wasm-pack@0.15.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # As the npm job: trusted publishing needs npm 11.5.1 or later, and the version is pinned.
+      - run: npm install -g npm@12.2.2
+      # A trusted publisher is configured on a package that exists: the first version is
+      # published by hand (docs/crs.md). Until then there is nothing this job can publish to.
+      - name: Check that terrio-crs has been bootstrapped on npm
+        id: bootstrap
+        run: |
+          if npm view terrio-crs name > /dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::terrio-crs is not on npm yet: publish its first version by hand and configure its trusted publisher (docs/crs.md). Nothing was published by this job."
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build the package (browsers, bundlers, and Node.js through init)
+        if: steps.bootstrap.outputs.published == 'true'
+        run: |
+          node js/crs/build.mjs
+          node --test js/tests/crs-package.test.mjs
+      - name: Publish unless this version is already on npm
+        if: steps.bootstrap.outputs.published == 'true'
+        working-directory: js/pkg-crs
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if npm view "terrio-crs@$version" version > /dev/null 2>&1; then
+            echo "terrio-crs $version is already on npm"
           else
             npm publish --access public
           fi

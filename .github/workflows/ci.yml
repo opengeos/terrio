@@ -244,6 +244,11 @@ jobs:
         run: |
           cargo about generate --locked --all-features --fail about.hbs -o LICENSE-THIRD-PARTY.md
           git diff --exit-code LICENSE-THIRD-PARTY.md
+      # The npm package `terrio-crs` ships its own list: the crates in its module.
+      - name: Check that js/crs/LICENSE-THIRD-PARTY.md is up to date
+        run: |
+          cargo about generate --locked --all-features --fail -c about.toml -m js/crs/Cargo.toml --target wasm32-unknown-unknown js/crs/about.hbs -o js/crs/LICENSE-THIRD-PARTY.md
+          git diff --exit-code js/crs/LICENSE-THIRD-PARTY.md
       - name: The copies of LICENSE and NOTICE in the packages match the originals
         run: |
           for f in python/LICENSE crates/terrio/LICENSE crates/terrio-cli/LICENSE crates/terrio-crs/LICENSE; do cmp LICENSE "$f"; done
@@ -332,6 +337,16 @@ jobs:
           test -d js/pkg-node/geoparquet/snippets || { echo "::error::terrio-js/geoparquet has no snippets/"; exit 1; }
           # Without the CRS engine, as terrio-js/cog (the full module holds the name, checked above).
           if grep -qaF Pulkovo js/pkg-node/geoparquet/terrio_bg.wasm; then echo "::error::terrio-js/geoparquet links the CRS engine"; exit 1; fi
+      # The npm package `terrio-crs`: the CRS engine alone (its own crate, js/crs), whose results
+      # are compared with those of the full module built above.
+      - name: Build and test terrio-crs (Node.js)
+        run: |
+          wasm-pack build js/crs --release --target nodejs --out-dir ../pkg-crs-node --out-name terrio_crs
+          node --test js/tests/crs.test.mjs
+      - name: Build the npm package terrio-crs as the release does, and test it
+        run: |
+          node js/crs/build.mjs
+          node --test js/tests/crs-package.test.mjs
 
   # The cargo features (see crates/terrio/Cargo.toml): each builds on its own, and so does the
   # core without them, natively and for WebAssembly.
