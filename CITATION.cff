@@ -18,8 +18,8 @@ authors:
     family-names: Karasiak
   - given-names: Mavrick
     family-names: Fitzgerald
-version: 0.12.0
-date-released: 2026-12-06
+version: 0.13.0
+date-released: 2026-12-08
 doi: "10.5281/zenodo.23642204"
 repository-code: "https://github.com/opengeos/terrio"
 url: "https://terrio.dev"

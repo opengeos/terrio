@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.13.0 (2026-12-08)
+
+### Breaking changes
+
+- **Breaking (Rust):** removed the `wbraster` dependency and its `terrio::wbraster` re-export.
+  Migrate `wbraster::*` imports to `terrio::raster::*` (or the crate-root re-exports
+  `terrio::Raster`, `terrio::RasterConfig`, `terrio::DataType`, `terrio::CrsInfo`,
+  `terrio::RasterError`). Minimal builds compiled without optional feature gates (`sqlite`, `zarr`,
+  `jp2`) now return `Error::Unsupported` for those drivers instead of falling back to `wbraster`
+  (#1567).
+- **Behavior:** the native GeoPackage writer no longer renames a field that has the name of the
+  primary key column (`fid`, ignoring case) when it cannot supply the keys (a non-integer field, or
+  integer values that are duplicated or null): the write now fails with `InvalidArgument`
+  (`ValueError` in Python) naming the field, matching GDAL 3.12. Pass `FID=<name>` to name the key
+  column otherwise and keep the field (#1560).
+- The `--json-usage` catalog's `schema_version` is `0.1.28`, up from `0.1.27` in 0.12.0 (#1560).
+
+### Features
+
+- Terrio now owns its in-memory raster data model (`terrio::raster::*`) and legacy AIG, DTED,
+  GRASS ASCII, PCRaster, Surfer (`DSAA`/`DSRB`), and fallback Esri ASCII codecs directly, removing
+  the `wbraster` dependency and clearing all nine previously ignored RustSec advisories (`zip 8.6.0`
+  and `ruzstd 0.8.3`) so `cargo audit` passes with zero ignores (#1567).
+- GeoPackage outputs accept GDAL's `FID` layer creation option (`terrio convert --lco FID=gpkg_fid`,
+  `options={"FID": "gpkg_fid"}` in Python, `VectorWriteOptions::fid_column` in Rust) to choose the
+  primary key column name. Fields renamed because of a geometry-column or case-only collision now
+  emit a warning (`UserWarning` in Python) (#1560).
+
+### Fixes
+
+- Polygon reads and writes preserve consecutive copies of the first ring vertex, including
+  degenerate mesh faces. GeoPackage and FlatGeobuf now retain `[A, B, A, A]` and `[A, A, A]`
+  exactly rather than dropping their final point (#1563).
+- DTED reading and writing now use MIL-PRF-89020B 16-bit big-endian sign-magnitude elevation
+  encoding and checksums, and Surfer ASCII/7 (`DSAA`/`DSRB`) readers apply cell-center
+  georeferencing matching GDAL (#1567).
+
+### Other changes
+
+- Added the `warped-vrt` case (single- and multi-threaded reads of a warped mosaic VRT) to the
+  performance matrix (#1564).
+- Updated the playground to `terrio-js` 0.12.0 (#1559) and switched CI fixture downloads for
+  `proj-datumgrid-1.8.zip` to OSGeo's GitHub release asset (#1569).
+
 ## 0.12.0 (2026-12-06)
 
 ### Breaking changes
