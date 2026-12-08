@@ -11,7 +11,7 @@ export GDAL_HTTP_MAX_RETRY="${GDAL_HTTP_MAX_RETRY:-3}"
 export GDAL_HTTP_RETRY_DELAY="${GDAL_HTTP_RETRY_DELAY:-2}"
 curl() {
   local status=0 arg
-  command curl --retry 3 --retry-delay 2 --retry-connrefused "$@" || status=$?
+  command curl --retry 5 --retry-delay 3 --retry-connrefused "$@" || status=$?
   if [ "$status" -ne 0 ]; then
     for arg in "$@"; do
       case "$arg" in
@@ -114,7 +114,10 @@ for page in \
     fi
   done
 done
-[ -e liechtenstein.osm.pbf ] || curl -sSfL -o liechtenstein.osm.pbf https://download.geofabrik.de/europe/liechtenstein-latest.osm.pbf
+if [ ! -e liechtenstein.osm.pbf ]; then
+  curl -sSfL -o liechtenstein.osm.pbf.part https://download.geofabrik.de/europe/liechtenstein-latest.osm.pbf
+  mv liechtenstein.osm.pbf.part liechtenstein.osm.pbf
+fi
 # Vector tiles in a PMTiles archive (ZIP code tabulation areas, by Protomaps, made with Tippecanoe).
 [ -e cb_2018_us_zcta510_500k.pmtiles ] || curl -sSfL -o cb_2018_us_zcta510_500k.pmtiles \
   https://r2-public.protomaps.com/protomaps-sample-datasets/cb_2018_us_zcta510_500k.pmtiles
@@ -483,7 +486,14 @@ grep -v '^#' "$here/proj_grids.txt" | while read -r g; do
   if [ -n "$g" ] && [ ! -e "grids/$g" ]; then curl -sSfL -o "grids/$g" "https://cdn.proj.org/$g"; fi
 done
 if [ ! -e grids_legacy/egm96_15.gtx ]; then
-  curl -sSfL -o grids_legacy/proj-datumgrid.zip https://download.osgeo.org/proj/proj-datumgrid-1.8.zip
+  # Prefer OSGeo's GitHub release asset; download.osgeo.org intermittently returns 500 or SSL EOF.
+  if ! curl -sSfL -o grids_legacy/proj-datumgrid.zip.part \
+    https://github.com/OSGeo/proj-datumgrid/releases/download/1.8/proj-datumgrid-1.8.zip; then
+    rm -f grids_legacy/proj-datumgrid.zip.part
+    curl -sSfL -o grids_legacy/proj-datumgrid.zip.part \
+      https://download.osgeo.org/proj/proj-datumgrid-1.8.zip
+  fi
+  mv grids_legacy/proj-datumgrid.zip.part grids_legacy/proj-datumgrid.zip
   unzip -q -o grids_legacy/proj-datumgrid.zip BETA2007.gsb ntf_r93.gsb nzgd2kgrid0005.gsb egm96_15.gtx -d grids_legacy
   rm grids_legacy/proj-datumgrid.zip
 fi
