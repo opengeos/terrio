@@ -493,6 +493,7 @@ pub(crate) fn write(
             let ds = RasterDataset::with_driver(r.clone(), driver, nodata.is_some());
             crate::tiles::write_raster(&ds, path, driver, options)
         }
+        // Legacy writers ported from wbraster read the nodata sentinel directly from `r.nodata`.
         RasterDriver::AIG => aig::write(r, path).map_err(Into::into),
         RasterDriver::DTED => dted::write(r, path).map_err(Into::into),
         // Formats without a CRS of their own: GDAL's sidecar holds it.

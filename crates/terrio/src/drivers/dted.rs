@@ -200,23 +200,23 @@ fn parse_dted_coord(bytes: &[u8]) -> RasterResult<f64> {
         return Err(RasterError::CorruptData("DTED: coordinate field not valid ASCII".into()));
     }
     let s = std::str::from_utf8(&bytes[..8]).map_err(|_| RasterError::CorruptData("DTED: coordinate field not valid ASCII".into()))?;
-    let deg: f64 = s[0..3].trim().parse().map_err(|_| RasterError::ParseError {
+    let deg: u32 = s[0..3].trim().parse().map_err(|_| RasterError::ParseError {
         field: "DTED coord degrees".into(),
         value: s[0..3].into(),
-        expected: "integer".into(),
+        expected: "unsigned integer".into(),
     })?;
-    let min: f64 = s[3..5].trim().parse().map_err(|_| RasterError::ParseError {
+    let min: u32 = s[3..5].trim().parse().map_err(|_| RasterError::ParseError {
         field: "DTED coord minutes".into(),
         value: s[3..5].into(),
-        expected: "integer".into(),
+        expected: "unsigned integer".into(),
     })?;
-    let sec: f64 = s[5..7].trim().parse().map_err(|_| RasterError::ParseError {
+    let sec: u32 = s[5..7].trim().parse().map_err(|_| RasterError::ParseError {
         field: "DTED coord seconds".into(),
         value: s[5..7].into(),
-        expected: "integer".into(),
+        expected: "unsigned integer".into(),
     })?;
     let hemi = bytes[7].to_ascii_uppercase();
-    let decimal = deg + min / 60.0 + sec / 3600.0;
+    let decimal = f64::from(deg) + f64::from(min) / 60.0 + f64::from(sec) / 3600.0;
     let signed = match hemi {
         b'W' | b'S' => -decimal,
         _ => decimal,
@@ -312,6 +312,10 @@ mod tests {
     fn non_ascii_coord_returns_error_without_panicking() {
         // Multi-byte UTF-8 puts byte index 3 inside 'é'.
         assert!(matches!(parse_dted_coord("12é4567".as_bytes()), Err(RasterError::CorruptData(_))));
+        // Non-finite or signed tokens must be rejected as unsigned integer parse errors.
+        assert!(matches!(parse_dted_coord(b"NaN0000N"), Err(RasterError::ParseError { .. })));
+        assert!(matches!(parse_dted_coord(b"inf0000N"), Err(RasterError::ParseError { .. })));
+        assert!(matches!(parse_dted_coord(b"-100000N"), Err(RasterError::ParseError { .. })));
     }
 
     #[test]
