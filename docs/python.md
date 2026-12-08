@@ -452,6 +452,7 @@ in memory; outputs are returned, and also written when a destination is given.
 terrio.info("dem.tif", stats=True)  # the same dict as `terrio info --json`
 terrio.convert("countries.shp", "europe.gpkg", where="CONTINENT = 'Europe'", select=["NAME"])
 terrio.convert("https://example.com/cog.tif", "window.tif", srcwin=(0, 0, 512, 512))
+terrio.convert("big.tif", "copy.tif", compress="DEFLATE")  # read and written by strips, as `terrio convert`
 terrio.translate("dem.tif", "small.tif", outsize=("25%", "25%"), resampling="average")
 terrio.translate("cog.tif", "full.tif", outsize=(512, 512), resampling="average", overview="NONE")
 terrio.warp("dem.tif", "dem_4326.tif", t_srs="EPSG:4326", resampling="bilinear")

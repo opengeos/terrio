@@ -684,22 +684,29 @@ fn convert(
                 return terrio::stream::convert(src, dst, &stream);
             }
         }
+        use terrio::formats::RasterDriver as D;
+        let plain_raster =
+            srcwin.is_none() && overview.is_none() && t_srs.is_none() && !vector_set && layers.is_none() && !terrio::tiles::is_archive(src);
+        let output = raster_options.as_ref().and_then(|o| o.driver.or_else(|| D::for_extension(dst)));
         // A raster written as a tile archive is read by window and tiled a tile row at a time.
-        if srcwin.is_none()
-            && overview.is_none()
-            && t_srs.is_none()
-            && !vector_set
-            && layers.is_none()
+        if plain_raster
             && terrio::tiles::is_archive(dst)
-            && !terrio::tiles::is_archive(src)
             && let Some(options) = &raster_options
-            && matches!(
-                options.driver.or_else(|| terrio::formats::RasterDriver::for_extension(dst)),
-                Some(terrio::formats::RasterDriver::PMTiles | terrio::formats::RasterDriver::MBTiles)
-            )
+            && matches!(output, Some(D::PMTiles | D::MBTiles))
             && let Ok(mut r) = terrio::open_raster_lazy(src)
         {
             return r.write(dst, options);
+        }
+        // A raster written as a GeoTIFF or COG is read and written a strip of rows at a time, as
+        // the CLI's convert does.
+        if plain_raster
+            && let Some(options) = &raster_options
+            && matches!(output, Some(D::GTiff | D::Cog))
+            && let Some(mut r) = terrio::open_raster_by_window(src)
+        {
+            let mut options = options.clone();
+            r.keep_unreferenced(&mut options, dst);
+            return r.write(dst, &options);
         }
         let ds = if srcwin.is_some() || overview.is_some() {
             let mut r = terrio::open_raster_lazy(src)?;
