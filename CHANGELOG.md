@@ -13,8 +13,8 @@
 - **Behavior:** the native GeoPackage writer no longer renames a field that has the name of the
   primary key column (`fid`, ignoring case) when it cannot supply the keys (a non-integer field, or
   integer values that are duplicated or null): the write now fails with `InvalidArgument`
-  (`ValueError` in Python) naming the field, matching GDAL 3.12. Pass `FID=<name>` to name the key
-  column otherwise and keep the field (#1560).
+  (`InvalidArgumentError`, a `ValueError` subclass, in Python) naming the field, matching GDAL 3.12.
+  Pass `FID=<name>` to name the key column otherwise and keep the field (#1560).
 - The `--json-usage` catalog's `schema_version` is `0.1.28`, up from `0.1.27` in 0.12.0 (#1560).
 
 ### Features
@@ -37,7 +37,8 @@
 - DTED reading and writing now use MIL-PRF-89020B 16-bit big-endian sign-magnitude elevation
   encoding, the DTED writer computes MIL-PRF-89020B record checksums (readers do not validate
   stored checksums), and Surfer ASCII/7 (`DSAA`/`DSRB`) readers apply cell-center georeferencing
-  matching GDAL (#1567).
+  matching GDAL 3.12 (except for single-cell DSAA axes without a PAM transform, where terrio
+  assigns unit spacing while GDAL leaves them unreferenced) (#1567).
 
 ### Other changes
 
