@@ -19,6 +19,12 @@
 
 ### Features
 
+- Added the standalone `terrio-crs` WebAssembly/npm package (`js/crs`), exposing terrio's
+  coordinate reference system engine (`transformPoints`, `describeCrs`, `listCrs`, `crsToProjjson`,
+  `crsToProj4`, `crsToProj4Gdal`, `crsToWkt1Strict`, `registerGrid`, `takeWarnings`, `version`,
+  `epsgVersion`) along with `crs.json`, the catalog of 12,744 EPSG, ESRI, and IAU_2015 CRSs as
+  plain JSON (`terrio-crs/crs.json`). Published at the `terrio-crs` crate version once bootstrapped
+  on npm (#1574).
 - Terrio now owns its in-memory raster data model (`terrio::raster::*`) and legacy AIG, DTED,
   GRASS ASCII, PCRaster, Surfer (`DSAA`/`DSRB`), and fallback Esri ASCII codecs directly, removing
   the `wbraster` dependency and clearing all nine previously ignored RustSec advisories (from the
