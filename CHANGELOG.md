@@ -19,6 +19,13 @@
 
 ### Features
 
+- Python `terrio.convert` to a GeoTIFF or COG now streams inputs read by window (GeoTIFF,
+  JPEG 2000, PNG, JPEG, ERDAS Imagine, VRT, and raw layouts) a strip of rows at a time via
+  `terrio::open_raster_by_window`, matching `terrio convert`, keeping the input's mask and leaving
+  ungeoreferenced inputs without a geotransform. Under a cgroup or `RLIMIT_RSS` memory limit,
+  streamed operations shrink strips to a sixteenth of usable memory (at least 1 MiB, still whole
+  block rows) and streamed GeoTIFF writes flush and `fdatasync` regular files incrementally to
+  stay within the memory cap (#1565).
 - Added the standalone `terrio-crs` WebAssembly/npm package (`js/crs`), exposing terrio's
   coordinate reference system engine (`transformPoints`, `describeCrs`, `listCrs`, `crsToProjjson`,
   `crsToProj4`, `crsToProj4Gdal`, `crsToWkt1Strict`, `registerGrid`, `takeWarnings`, `version`,
@@ -50,8 +57,9 @@
 
 - Added the `warped-vrt` case (single- and multi-threaded reads of a warped mosaic VRT) to the
   performance matrix (#1564).
-- Updated the playground to `terrio-js` 0.12.0 (#1559) and switched CI fixture downloads for
-  `proj-datumgrid-1.8.zip` to OSGeo's GitHub release asset (#1569).
+- Updated the playground to `terrio-js` 0.12.0 (#1559), switched CI fixture downloads for
+  `proj-datumgrid-1.8.zip` to OSGeo's GitHub release asset (#1569), and removed the stale `tar`
+  entry from `js/build.mjs`'s `memory64` patch list (#1576).
 
 ## 0.12.0 (2026-12-06)
 
