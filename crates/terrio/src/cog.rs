@@ -2504,6 +2504,12 @@ impl LazyRaster {
                     let holds = if dt == DataType::I64 { i64::try_from(exact).is_ok() } else { u64::try_from(exact).is_ok() };
                     return holds.then_some(declared);
                 }
+                // Float16 samples are read as Float32 ([`Self::sample_bits`]); their pixels hold
+                // the declaration rounded to Float16.
+                if dt == DataType::F32 && self.level_sample_bits(overview) == Some(16) {
+                    let held = half::f16::from_f64(declared);
+                    return (held.is_finite() || !declared.is_finite()).then_some(held.to_f64());
+                }
                 nodata_for_data_type(declared, dt)
             })
             .collect()
@@ -4644,9 +4650,10 @@ impl TiffRaster {
 /// or one row when a row is larger.
 const STRIP_ROWS_BYTES: usize = 8 << 20;
 
-/// A declared nodata value as a sample of `dt` holds it: for Float32, rounded to Float32, and
-/// `None` for a finite value beyond the Float32 range (which would round to an infinity, a real
-/// pixel value); for Float64, unchanged; for an integer type, only an integer the type holds.
+/// A declared nodata value as a sample of `dt` holds it: for Float32, rounded to Float32 as a cast
+/// rounds it (a nonzero value below the smallest subnormal becomes zero), and `None` for a finite
+/// value beyond the Float32 range (which would round to an infinity, a real pixel value); for
+/// Float64, unchanged; for an integer type, only an integer the type holds.
 fn nodata_for_data_type(value: f64, dt: DataType) -> Option<f64> {
     match dt {
         DataType::F32 => {
@@ -7583,6 +7590,54 @@ mod tests {
         assert_eq!(r.band_nodata_for_type(1, None), None, "not the infinity it would round to");
         assert_eq!(r.level_band_nodata_for_type(&[1], None), vec![None]);
         assert_eq!(r.band_nodata_f32(1, None), None);
+    }
+
+    /// A Float16 band, read as Float32, holds its nodata rounded to Float16: `-9999.9` is `-10000`.
+    #[test]
+    fn band_nodata_for_type_rounds_float16_to_the_value_its_pixels_hold() {
+        let held = half::f16::from_f64(-9999.9);
+        assert_eq!(held.to_f64(), -10000.);
+        let mut data: Vec<u8> = [held, half::f16::from_f32(1.)].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let nodata = b"-9999.9\0";
+        // (tag, type, count, value); 273 and 42113 point past the IFD.
+        let tags: [(u16, u16, u32, u32); 11] = [
+            (256, 3, 1, 2),
+            (257, 3, 1, 1),
+            (258, 3, 1, 16),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1),
+            (273, 4, 1, 0),
+            (277, 3, 1, 1),
+            (278, 3, 1, 1),
+            (279, 4, 1, 4),
+            (339, 3, 1, 3),
+            (42113, 2, nodata.len() as u32, 0),
+        ];
+        let data_offset = 8 + 2 + tags.len() as u32 * 12 + 4;
+        let mut b = b"II*\0".to_vec();
+        b.extend(8u32.to_le_bytes());
+        b.extend((tags.len() as u16).to_le_bytes());
+        for (tag, typ, count, value) in tags {
+            b.extend(tag.to_le_bytes());
+            b.extend(typ.to_le_bytes());
+            b.extend(count.to_le_bytes());
+            let value = match tag {
+                273 => data_offset,
+                42113 => data_offset + data.len() as u32,
+                _ => value,
+            };
+            b.extend(value.to_le_bytes());
+        }
+        b.extend(0u32.to_le_bytes());
+        data.extend(nodata);
+        b.extend(&data);
+        let mut r = LazyRaster::from_tiff_bytes(b).unwrap().unwrap();
+        assert_eq!((r.data_type(), r.sample_bits()), (DataType::F32, Some(16)));
+        assert_eq!(r.band_nodata(1), Some(-9999.9));
+        assert_eq!(r.band_nodata_for_type(1, None), Some(-10000.));
+        assert_eq!(r.band_nodata_f32(1, None), Some(-10000.));
+        let pixels = r.read_window(Window::full(2, 1), &WindowOptions::default()).unwrap().raster.data.to_f64_vec();
+        assert_eq!(pixels[0], -10000., "the pixel holds the Float16 value");
     }
 
     #[test]
