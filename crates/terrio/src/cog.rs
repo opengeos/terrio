@@ -2497,7 +2497,8 @@ impl LazyRaster {
     /// that rounds to 2^64 (UInt64) or 2^63 (Int64), such as the type's maximum, is `None`.
     ///
     /// A NaN nodata is returned as NaN, which no pixel equals: find those pixels with `f64::is_nan`
-    /// rather than `==`.
+    /// rather than `==`. A nonzero Float32 nodata below half the smallest subnormal rounds to zero,
+    /// as a cast rounds it, and so matches zero pixels.
     pub fn band_nodata_for_type(&self, band: usize, overview: Option<usize>) -> Option<f64> {
         self.level_band_nodata_for_type(&[band], overview).into_iter().next().flatten()
     }
