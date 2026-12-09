@@ -1254,6 +1254,10 @@ impl terrio_crs_js_bindings::CrsBackend for TerrioCrs {
     fn take_warnings() -> Vec<String> {
         terrio::warnings::take()
     }
+
+    fn map_error(e: Self::Error) -> JsError {
+        js_err(e)
+    }
 }
 
 /// Rasters gathered into one netCDF-4 file, each in its group: `add` them, then `toBytes`.

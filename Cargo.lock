@@ -2729,7 +2729,7 @@ dependencies = [
 
 [[package]]
 name = "terrio-crs-js-bindings"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "js-sys",
  "serde",

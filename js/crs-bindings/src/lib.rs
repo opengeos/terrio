@@ -35,6 +35,10 @@ pub trait CrsBackend {
     fn list_crs(query: &CrsQuery) -> Vec<CrsEntry>;
     /// Takes and clears recorded warnings, oldest first.
     fn take_warnings() -> Vec<String>;
+    /// Maps a backend error into a JavaScript `Error`.
+    fn map_error(e: Self::Error) -> JsError {
+        JsError::new(&e.to_string())
+    }
 }
 
 /// The standalone `terrio-crs` backend, with its own warning sink and default host hooks.
@@ -130,8 +134,8 @@ pub fn transform_points<B: CrsBackend>(
         return Err(JsError::new("xs, ys and zs differ in length"));
     }
     let o: TransformPointsOptions = parse_options(&options)?;
-    let src = B::parse_literal(src_crs).map_err(js_err)?;
-    let dst = B::parse_literal(dst_crs).map_err(js_err)?;
+    let src = B::parse_literal(src_crs).map_err(B::map_error)?;
+    let dst = B::parse_literal(dst_crs).map_err(B::map_error)?;
     let opts = TransformOptions {
         source_coordinate_epoch: o.s_coord_epoch,
         target_coordinate_epoch: o.t_coord_epoch,
@@ -139,19 +143,19 @@ pub fn transform_points<B: CrsBackend>(
         only_best: o.only_best,
         promote_to_3d: o.promote_to_3d,
     };
-    let t = B::transformer(&src, &dst, &opts).map_err(js_err)?;
+    let t = B::transformer(&src, &dst, &opts).map_err(B::map_error)?;
     let (mut ox, mut oy, mut oz) =
         (Vec::with_capacity(xs.len()), Vec::with_capacity(ys.len()), Vec::with_capacity(if zs.is_some() { xs.len() } else { 0 }));
     for (i, (x, y)) in xs.iter().zip(&ys).enumerate() {
         match &zs {
             Some(z) => {
-                let (a, b, c) = B::transform_3d(&t, *x, *y, z[i]).map_err(js_err)?;
+                let (a, b, c) = B::transform_3d(&t, *x, *y, z[i]).map_err(B::map_error)?;
                 ox.push(a);
                 oy.push(b);
                 oz.push(c);
             }
             None => {
-                let (a, b) = B::transform(&t, *x, *y).map_err(js_err)?;
+                let (a, b) = B::transform(&t, *x, *y).map_err(B::map_error)?;
                 ox.push(a);
                 oy.push(b);
             }
@@ -173,7 +177,7 @@ pub fn register_grid<B: CrsBackend>(name: &str, bytes: Vec<u8>) {
 
 /// Describes a CRS as `{ epsg, esri, authority, name, geographic, geocentric, wkt }`.
 pub fn describe_crs<B: CrsBackend>(crs: &str) -> Result<JsValue, JsError> {
-    let s = B::parse_literal(crs).map_err(js_err)?;
+    let s = B::parse_literal(crs).map_err(B::map_error)?;
     to_js(&serde_json::json!({
         "epsg": s.epsg,
         "esri": s.esri,
@@ -226,22 +230,22 @@ pub fn list_crs<B: CrsBackend>(text: Option<String>, options: JsValue) -> Result
 
 /// Exports a CRS to PROJJSON v0.7.
 pub fn crs_to_projjson<B: CrsBackend>(crs: &str) -> Result<String, JsError> {
-    B::parse_literal(crs).map_err(js_err)?.to_projjson().map_err(js_err)
+    B::parse_literal(crs).map_err(B::map_error)?.to_projjson().map_err(js_err)
 }
 
 /// Exports a CRS to a PROJ string as PROJ 9.9.0 writes it.
 pub fn crs_to_proj4<B: CrsBackend>(crs: &str) -> Result<Option<String>, JsError> {
-    B::parse_literal(crs).map(|s| s.to_proj4()).map_err(js_err)
+    B::parse_literal(crs).map(|s| s.to_proj4()).map_err(B::map_error)
 }
 
 /// Exports a CRS to a PROJ string as GDAL 3.13.3 writes it (`OSRExportToProj4`).
 pub fn crs_to_proj4_gdal<B: CrsBackend>(crs: &str) -> Result<Option<String>, JsError> {
-    B::parse_literal(crs).map(|s| s.to_proj4_gdal()).map_err(js_err)
+    B::parse_literal(crs).map(|s| s.to_proj4_gdal()).map_err(B::map_error)
 }
 
 /// Exports a CRS to WKT 1 without GDAL's `EXTENSION["PROJ4", ...]`.
 pub fn crs_to_wkt1_strict<B: CrsBackend>(crs: &str) -> Result<Option<String>, JsError> {
-    B::parse_literal(crs).map(|s| s.to_wkt1_strict()).map_err(js_err)
+    B::parse_literal(crs).map(|s| s.to_wkt1_strict()).map_err(B::map_error)
 }
 
 /// Takes the warnings recorded since the previous call, oldest first.
