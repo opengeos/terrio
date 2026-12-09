@@ -118,10 +118,21 @@ jobs:
       # Trusted publishing cannot create a crate before it has an owner/configuration.
       # Bootstrap terrio-crs manually and configure its trusted publisher before a tag
       # starts any uploads in this job. See docs/crs.md for the one-time setup.
+      # Query the CDN-backed sparse index rather than crates.io's REST API, which can
+      # return HTTP 429 to shared GitHub Actions runner IPs, and treat only HTTP 404
+      # as a missing crate.
       - name: Verify terrio-crs has been bootstrapped
         run: |
-          if ! curl --fail --silent --show-error -A "terrio release (https://github.com/opengeos/terrio)" https://crates.io/api/v1/crates/terrio-crs > /dev/null; then
+          set -euo pipefail
+          status=$(curl --silent --show-error --retry 5 --retry-delay 5 \
+            -A "terrio release (https://github.com/opengeos/terrio)" \
+            -o /dev/null -w '%{http_code}' \
+            https://index.crates.io/te/rr/terrio-crs)
+          if [ "$status" = "404" ]; then
             echo "::error::Publish terrio-crs manually and configure its trusted publisher before tagging a release; see docs/crs.md. No crates have been uploaded by this job."
+            exit 1
+          elif [ "$status" != "200" ]; then
+            echo "::error::crates.io sparse index returned HTTP $status while checking terrio-crs. No crates have been uploaded by this job."
             exit 1
           fi
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
@@ -132,15 +143,86 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
+          set -euo pipefail
+          sparse_index_url() {
+            local lower="${1,,}"
+            local len="${#lower}"
+            if [ "$len" -eq 1 ]; then
+              printf 'https://index.crates.io/1/%s' "$lower"
+            elif [ "$len" -eq 2 ]; then
+              printf 'https://index.crates.io/2/%s' "$lower"
+            elif [ "$len" -eq 3 ]; then
+              printf 'https://index.crates.io/3/%s/%s' "${lower:0:1}" "$lower"
+            else
+              printf 'https://index.crates.io/%s/%s/%s' "${lower:0:2}" "${lower:2:2}" "$lower"
+            fi
+          }
+          # Returns 0 if crate@version is in the sparse index, 1 if absent, 2 on HTTP/network error.
+          crate_version_in_index() {
+            local crate="$1"
+            local version="$2"
+            local url
+            url=$(sparse_index_url "$crate")
+            local tmp
+            tmp=$(mktemp)
+            local status
+            status=$(curl --silent --show-error --retry 5 --retry-delay 5 \
+              -A "terrio release (https://github.com/opengeos/terrio)" \
+              -o "$tmp" -w '%{http_code}' "$url") || {
+              rm -f "$tmp"
+              return 2
+            }
+            if [ "$status" = "404" ]; then
+              rm -f "$tmp"
+              return 1
+            elif [ "$status" != "200" ]; then
+              echo "::error::crates.io sparse index returned HTTP $status while checking $crate $version"
+              rm -f "$tmp"
+              return 2
+            fi
+            local jq_rc=0
+            jq -s -e --arg v "$version" 'any(.[]; .vers == $v)' "$tmp" > /dev/null || jq_rc=$?
+            rm -f "$tmp"
+            if [ "$jq_rc" -eq 0 ]; then
+              return 0
+            elif [ "$jq_rc" -eq 1 ]; then
+              return 1
+            fi
+            echo "::error::Failed to parse crates.io sparse index entry for $crate $version (jq exit $jq_rc)"
+            return 2
+          }
           metadata=$(cargo metadata --no-deps --format-version 1)
           for crate in terrio-crs terrio terrio-cli; do
             version=$(echo "$metadata" | jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version')
-            if curl -sf -A "terrio release (https://github.com/opengeos/terrio)" "https://crates.io/api/v1/crates/$crate/$version" > /dev/null; then
+            rc=0
+            crate_version_in_index "$crate" "$version" || rc=$?
+            if [ "$rc" -eq 0 ]; then
               echo "$crate $version is already on crates.io"
-            else
-              # Cargo waits for index visibility before the next dependent crate:
-              # https://doc.rust-lang.org/cargo/commands/cargo-publish.html
-              cargo publish -p "$crate" --locked
+              continue
+            elif [ "$rc" -ne 1 ]; then
+              exit 1
+            fi
+            cargo publish -p "$crate" --locked
+            # Cargo's own post-publish index wait times out after 60s with a warning and
+            # exit code 0, which lets the next dependent crate fail to resolve the version
+            # just uploaded. Poll the sparse index until the new version is actually visible.
+            if [ "$crate" != "terrio-cli" ]; then
+              for attempt in $(seq 1 30); do
+                rc=0
+                crate_version_in_index "$crate" "$version" || rc=$?
+                if [ "$rc" -eq 0 ]; then
+                  echo "$crate $version is visible in the crates.io sparse index"
+                  break
+                elif [ "$rc" -ne 1 ]; then
+                  exit 1
+                fi
+                if [ "$attempt" -eq 30 ]; then
+                  echo "::error::Timed out waiting for $crate $version to appear in the crates.io sparse index."
+                  exit 1
+                fi
+                echo "Waiting for $crate $version in crates.io sparse index (attempt $attempt/30)..."
+                sleep 10
+              done
             fi
           done
 
