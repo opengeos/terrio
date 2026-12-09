@@ -9262,7 +9262,7 @@ licenses of the Rust crates terrio is built with.
 
 Used by:
 
-- [rust-hdf5 0.7.16](https://github.com/physwkim/rust-hdf5)
+- [rust-hdf5 0.8.4](https://github.com/physwkim/rust-hdf5)
 
 ```text
 MIT License

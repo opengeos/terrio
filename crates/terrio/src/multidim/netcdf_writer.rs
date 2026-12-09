@@ -111,13 +111,14 @@ impl NetcdfWriter {
         }
         let mut handles = Vec::with_capacity(metadata.datasets.len());
         for definition in &metadata.datasets {
-            let shape: Vec<_> = definition.shape.as_deref().unwrap_or_default().iter().map(|&n| n as usize).collect();
+            let shape = definition.shape.as_deref().unwrap_or_default();
             let dtype = datatype(&definition.dtype)?;
-            let mut builder = file.new_dataset::<u8>().datatype(dtype).shape(&shape).fill_value_bytes(&definition.fill);
+            let mut builder = file.new_dataset::<u8>().datatype(dtype).shape(shape).fill_value_bytes(&definition.fill);
             let chunks = (!shape.is_empty()).then(|| {
-                definition.storage.chunks.as_ref().map(|c| c.iter().map(|&n| n as usize).collect::<Vec<_>>()).unwrap_or_else(|| {
+                definition.storage.chunks.clone().unwrap_or_else(|| {
                     let t = schema.array(&definition.name).map_or(DataType::I32, |a| a.info.data_type);
-                    write::default_chunks(&shape, t)
+                    let shape_usize: Vec<_> = shape.iter().map(|&n| n as usize).collect();
+                    write::default_chunks(&shape_usize, t).into_iter().map(|n| n as u64).collect()
                 })
             });
             if let Some(chunks) = chunks {
@@ -127,7 +128,7 @@ impl NetcdfWriter {
                 }
             }
             if let Some(max) = &definition.max_shape {
-                builder = builder.max_shape(&max.iter().map(|&n| (n != u64::MAX).then_some(n as usize)).collect::<Vec<_>>());
+                builder = builder.max_shape(&max.iter().map(|&n| (n != u64::MAX).then_some(n)).collect::<Vec<_>>());
             }
             let handle = builder.create(&definition.name).map_err(error)?;
             write_attributes(Target::Dataset(&handle), &definition.attrs)?;
@@ -332,10 +333,11 @@ impl NetcdfWriter {
         self.ensure_mutable()?;
         let result: Result<()> = (|| {
             for (path, shape, _, _) in &prepared {
-                self.arrays[path].1.as_ref().expect("opened array").extend(shape).map_err(error)?;
+                let shape_u64: Vec<_> = shape.iter().map(|&n| n as u64).collect();
+                self.arrays[path].1.as_ref().expect("opened array").extend(&shape_u64).map_err(error)?;
             }
             if !prepared.iter().any(|(p, _, _, _)| self.arrays[p].0.dimensions[0].indexing_variable.as_ref() == Some(p)) {
-                self.scales[&dimension].as_ref().expect("opened scale").extend(&[new_size]).map_err(error)?;
+                self.scales[&dimension].as_ref().expect("opened scale").extend(&[new_size as u64]).map_err(error)?;
             }
             for (path, _, start, data) in &prepared {
                 write_buffer(self.arrays[path].1.as_ref().expect("opened array"), start, data)?;
@@ -386,7 +388,7 @@ impl NetcdfWriter {
             let file = self.file.as_ref().expect("opened update file");
             for (path, (info, handle)) in &mut self.arrays {
                 let opened = file.dataset_writer(path).map_err(error)?;
-                if opened.shape() != info.dimensions.iter().map(|d| d.size).collect::<Vec<_>>() {
+                if opened.shape().map_err(error)? != info.dimensions.iter().map(|d| d.size as u64).collect::<Vec<_>>() {
                     return Err(bad("array extent changed while opening for update"));
                 }
                 *handle = Some(Arc::new(opened));
@@ -444,6 +446,8 @@ fn validate_buffer(dtype: DataType, data: &Buffer) -> Result<()> {
     Ok(())
 }
 fn write_buffer(handle: &H5Dataset, start: &[usize], data: &Buffer) -> Result<()> {
+    let start_u64: Vec<_> = start.iter().map(|&n| n as u64).collect();
+    let shape_u64: Vec<_> = data.shape.iter().map(|&n| n as u64).collect();
     macro_rules! typed {
         ($t:ty) => {{
             let values: Vec<$t> = data
@@ -454,7 +458,7 @@ fn write_buffer(handle: &H5Dataset, start: &[usize], data: &Buffer) -> Result<()
             if data.shape.is_empty() {
                 handle.write_raw(&values).map_err(error)
             } else {
-                handle.write_slice(start, &data.shape, &values).map_err(error)
+                handle.write_slice(&start_u64, &shape_u64, &values).map_err(error)
             }
         }};
     }
@@ -463,7 +467,7 @@ fn write_buffer(handle: &H5Dataset, start: &[usize], data: &Buffer) -> Result<()
             if data.shape.is_empty() {
                 handle.write_raw(&data.bytes).map_err(error)
             } else {
-                handle.write_slice(start, &data.shape, &data.bytes).map_err(error)
+                handle.write_slice(&start_u64, &shape_u64, &data.bytes).map_err(error)
             }
         }
         DataType::I8 => typed!(i8),
@@ -514,7 +518,7 @@ fn write_attributes(target: Target<'_>, attributes: &[Attr]) -> Result<()> {
                 attr.name
             )));
         };
-        let shape: Vec<_> = attr.shape.as_deref().unwrap_or_default().iter().map(|&n| n as usize).collect();
+        let shape = attr.shape.as_deref().unwrap_or_default();
         if shape.is_empty() {
             let dt = datatype(&attr.dtype)?;
             let bytes = if matches!(attr.dtype, MetadataType::Str { .. }) && bytes.is_empty() { vec![0] } else { bytes.clone() };
@@ -532,8 +536,8 @@ fn write_attributes(target: Target<'_>, attributes: &[Attr]) -> Result<()> {
                     .map(|b| <$t>::from_le_bytes(b.try_into().expect("attribute element width")))
                     .collect();
                 match &target {
-                    Target::Group(g) => g.set_attr_array_numeric_nd(&attr.name, &values, &shape),
-                    Target::Dataset(d) => d.new_attr::<$t>().shape(shape.as_slice()).create(&attr.name)?.write_array(&values),
+                    Target::Group(g) => g.set_attr_array_numeric_nd(&attr.name, &values, shape),
+                    Target::Dataset(d) => d.new_attr::<$t>().shape(shape).create(&attr.name)?.write_array(&values),
                 }
                 .map(|()| true)
             }};
@@ -558,8 +562,8 @@ fn write_attributes(target: Target<'_>, attributes: &[Attr]) -> Result<()> {
                     .collect();
                 let refs: Vec<_> = strings.iter().map(String::as_str).collect();
                 match &target {
-                    Target::Group(g) => g.set_attr_string_array_nd(&attr.name, &refs, &shape),
-                    Target::Dataset(d) => d.new_attr::<u8>().shape(shape.as_slice()).create(&attr.name)?.write_string_array(&refs),
+                    Target::Group(g) => g.set_attr_string_array_nd(&attr.name, &refs, shape),
+                    Target::Dataset(d) => d.new_attr::<u8>().shape(shape).create(&attr.name)?.write_string_array(&refs),
                 }
                 .map(|()| true)
             }
