@@ -102,7 +102,10 @@ fn unsupported_cpu(missing: &[&str]) -> String {
 /// graviola where the CPU has what it needs; elsewhere ring, when the build has it.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn detect_provider() -> Provider {
+    // rustls 0.23.48 deprecated `ring::default_provider` for lacking post-quantum key exchange;
+    // keep it for the opt-in `ring-fallback` path on CPUs that lack graviola's required ISA.
     #[cfg(feature = "ring-fallback")]
+    #[allow(deprecated)]
     let fallback = Some(rustls::crypto::ring::default_provider);
     #[cfg(not(feature = "ring-fallback"))]
     let fallback = None::<fn() -> CryptoProvider>;
@@ -113,6 +116,7 @@ fn detect_provider() -> Provider {
 
 /// ring, on the architectures graviola does not support.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[allow(deprecated)]
 fn detect_provider() -> Provider {
     Ok(Arc::new(rustls::crypto::ring::default_provider()))
 }
