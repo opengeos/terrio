@@ -106,6 +106,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tiff::decoder::DecodingResult;
 
+/// Sentinel for [`MAX_BYTES`] before the cache size has been initialized from the environment or
+/// [`set_max_bytes`]. A caller that explicitly configures `u64::MAX` falls back to reading under
+/// the lock.
+const MAX_UNSET: u64 = u64::MAX;
+
+/// Lock-free mirror of [`Cache::max`], updated under [`CACHE`] whenever `max` is initialized or
+/// changed. Avoids taking the global cache mutex on every `max_bytes()` check.
+static MAX_BYTES: AtomicU64 = AtomicU64::new(MAX_UNSET);
+
 /// The default size of the cache: 64 MiB.
 const DEFAULT_MAX_BYTES: u64 = 64 << 20;
 
@@ -175,23 +184,44 @@ fn default_max_bytes() -> u64 {
 /// [`set_max_bytes`]. The size lives in the cache, under its lock, which a fork holds; the
 /// environment is read outside the lock, and a size set meanwhile by [`set_max_bytes`] wins.
 pub fn max_bytes() -> u64 {
-    if let Some(max) = cache().max {
-        return max;
+    let cached = MAX_BYTES.load(Ordering::Acquire);
+    if cached != MAX_UNSET {
+        return cached;
+    }
+    {
+        let guard = cache();
+        if let Some(max) = guard.max {
+            MAX_BYTES.store(max, Ordering::Release);
+            return max;
+        }
     }
     let value = default_max_bytes();
-    *cache().max.get_or_insert(value)
+    let mut guard = cache();
+    let max = *guard.max.get_or_insert(value);
+    MAX_BYTES.store(max, Ordering::Release);
+    max
 }
 
 /// Sets the most bytes of decoded samples the cache holds (GDAL's `GDALSetCacheMax64`). A smaller
 /// size evicts the least recently used chunks down to it and gives back the memory of the readers'
 /// emptied tables; 0 drops them all and turns the cache off.
 pub fn set_max_bytes(bytes: u64) {
-    cache().set_max(bytes);
+    let mut evicted = Vec::new();
+    {
+        let mut guard = cache();
+        guard.set_max_evicting(bytes, &mut evicted);
+        MAX_BYTES.store(bytes, Ordering::Release);
+    }
+    drop(evicted);
 }
 
 /// Drops every cached chunk, giving their memory back. Readers decode the chunks they need again.
 pub fn clear() {
-    cache().clear();
+    let mut evicted = Vec::new();
+    {
+        cache().clear_evicting(&mut evicted);
+    }
+    drop(evicted);
 }
 
 /// A decoded chunk: its samples as decoded (a half-float chunk is converted when it is placed)
@@ -218,47 +248,75 @@ impl CachedChunk {
 
     /// The bytes the chunk takes in the cache.
     fn cost(&self) -> u64 {
-        use std::mem::size_of;
-        let samples = match &self.samples {
-            DecodingResult::U8(v) => v.capacity() * size_of::<u8>(),
-            DecodingResult::I8(v) => v.capacity() * size_of::<i8>(),
-            DecodingResult::U16(v) => v.capacity() * size_of::<u16>(),
-            DecodingResult::I16(v) => v.capacity() * size_of::<i16>(),
-            DecodingResult::F16(v) => v.capacity() * size_of::<half::f16>(),
-            DecodingResult::U32(v) => v.capacity() * size_of::<u32>(),
-            DecodingResult::I32(v) => v.capacity() * size_of::<i32>(),
-            DecodingResult::F32(v) => v.capacity() * size_of::<f32>(),
-            DecodingResult::U64(v) => v.capacity() * size_of::<u64>(),
-            DecodingResult::I64(v) => v.capacity() * size_of::<i64>(),
-            DecodingResult::F64(v) => v.capacity() * size_of::<f64>(),
-        };
-        samples as u64 + ENTRY_OVERHEAD
+        samples_bytes(&self.samples) as u64 + ENTRY_OVERHEAD
     }
 }
 
-/// One cached chunk: its samples, its cost and its place in the order of use.
-struct Entry {
-    chunk: Arc<CachedChunk>,
-    cost: u64,
-    tick: u64,
+/// Allocated byte size of a [`DecodingResult`] buffer.
+pub(crate) fn samples_bytes(samples: &DecodingResult) -> usize {
+    use std::mem::size_of;
+    match samples {
+        DecodingResult::U8(v) => v.capacity() * size_of::<u8>(),
+        DecodingResult::I8(v) => v.capacity() * size_of::<i8>(),
+        DecodingResult::U16(v) => v.capacity() * size_of::<u16>(),
+        DecodingResult::I16(v) => v.capacity() * size_of::<i16>(),
+        DecodingResult::F16(v) => v.capacity() * size_of::<half::f16>(),
+        DecodingResult::U32(v) => v.capacity() * size_of::<u32>(),
+        DecodingResult::I32(v) => v.capacity() * size_of::<i32>(),
+        DecodingResult::F32(v) => v.capacity() * size_of::<f32>(),
+        DecodingResult::U64(v) => v.capacity() * size_of::<u64>(),
+        DecodingResult::I64(v) => v.capacity() * size_of::<i64>(),
+        DecodingResult::F64(v) => v.capacity() * size_of::<f64>(),
+    }
 }
 
-/// The chunks of an open reader, by `(ifd, chunk)`, the bytes they count for and their order of
-/// use (by tick, the first the least recently used).
-#[derive(Default)]
+/// Sentinel index in the cache's intrusive doubly-linked LRU lists.
+const NONE: u32 = u32::MAX;
+
+/// One cached chunk node in [`Cache::nodes`], linked into both the global LRU list and its
+/// reader's per-handle LRU list so lookups, inserts, and evictions are all O(1) without heap
+/// allocations under the global lock.
+struct Node {
+    handle: u64,
+    ifd: usize,
+    chunk: u32,
+    entry: Arc<CachedChunk>,
+    cost: u64,
+    /// Global LRU links (`head` = MRU, `tail` = LRU).
+    prev: u32,
+    next: u32,
+    /// Per-handle LRU links (`head` = MRU, `tail` = LRU).
+    h_prev: u32,
+    h_next: u32,
+}
+
+/// The chunks of an open reader, by `(ifd, chunk)`, the bytes they count for and their intrusive
+/// LRU list (`head` = MRU, `tail` = LRU).
 struct HandleChunks {
-    chunks: HashMap<(usize, u32), Entry>,
+    chunks: HashMap<(usize, u32), u32>,
     bytes: u64,
-    order: BTreeMap<u64, (usize, u32)>,
+    head: u32,
+    tail: u32,
+}
+
+impl Default for HandleChunks {
+    fn default() -> Self {
+        Self { chunks: HashMap::new(), bytes: 0, head: NONE, tail: NONE }
+    }
 }
 
 /// The least recently used chunks, by `(handle, ifd, chunk)`.
 struct Cache {
     handles: BTreeMap<u64, HandleChunks>,
-    /// The entries by the tick of their last use: the first is the least recently used.
-    order: BTreeMap<u64, (u64, usize, u32)>,
+    /// Slab of active LRU nodes, indexed by `u32`.
+    nodes: Vec<Option<Node>>,
+    /// Free node indices in [`Self::nodes`].
+    free: Vec<u32>,
+    /// Most recently used node in the global LRU list, or [`NONE`].
+    head: u32,
+    /// Least recently used node in the global LRU list, or [`NONE`].
+    tail: u32,
     bytes: u64,
-    tick: u64,
     /// The most bytes held; `None` until it is read from the environment.
     max: Option<u64>,
     /// The handles the open readers of a file version share (see [`Handle::of_file`] and
@@ -279,9 +337,11 @@ impl Cache {
     const fn new() -> Self {
         Self {
             handles: BTreeMap::new(),
-            order: BTreeMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: NONE,
+            tail: NONE,
             bytes: 0,
-            tick: 0,
             max: None,
             #[cfg(feature = "grib")]
             shared: BTreeMap::new(),
@@ -292,105 +352,316 @@ impl Cache {
         }
     }
 
-    /// Sets the size, evicts down to it and gives back the spare memory of the tables that survive.
-    fn set_max(&mut self, bytes: u64) {
-        self.max = Some(bytes);
-        self.shrink(bytes);
-        for held in self.handles.values_mut() {
-            held.chunks.shrink_to_fit();
+    #[inline]
+    fn node(&self, id: u32) -> &Node {
+        self.nodes[id as usize].as_ref().expect("live cache node")
+    }
+
+    #[inline]
+    fn node_mut(&mut self, id: u32) -> &mut Node {
+        self.nodes[id as usize].as_mut().expect("live cache node")
+    }
+
+    fn alloc_node(&mut self, node: Node) -> u32 {
+        if let Some(id) = self.free.pop() {
+            self.nodes[id as usize] = Some(node);
+            id
+        } else {
+            let id = u32::try_from(self.nodes.len()).expect("block cache node count exceeds u32::MAX");
+            self.nodes.push(Some(node));
+            id
         }
     }
 
-    /// The next tick of the order of use.
-    fn next_tick(&mut self) -> u64 {
-        self.tick += 1;
-        self.tick
+    fn unlink_global(&mut self, id: u32) {
+        let (prev, next) = {
+            let n = self.node_mut(id);
+            let p = n.prev;
+            let nx = n.next;
+            n.prev = NONE;
+            n.next = NONE;
+            (p, nx)
+        };
+        if prev != NONE {
+            self.node_mut(prev).next = next;
+        } else {
+            self.head = next;
+        }
+        if next != NONE {
+            self.node_mut(next).prev = prev;
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    fn push_front_global(&mut self, id: u32) {
+        let old_head = self.head;
+        {
+            let n = self.node_mut(id);
+            n.prev = NONE;
+            n.next = old_head;
+        }
+        if old_head != NONE {
+            self.node_mut(old_head).prev = id;
+        } else {
+            self.tail = id;
+        }
+        self.head = id;
+    }
+
+    fn unlink_handle(nodes: &mut [Option<Node>], held: &mut HandleChunks, id: u32) {
+        let (prev, next) = {
+            let n = nodes[id as usize].as_mut().expect("live cache node");
+            let p = n.h_prev;
+            let nx = n.h_next;
+            n.h_prev = NONE;
+            n.h_next = NONE;
+            (p, nx)
+        };
+        if prev != NONE {
+            nodes[prev as usize].as_mut().expect("live cache node").h_next = next;
+        } else {
+            held.head = next;
+        }
+        if next != NONE {
+            nodes[next as usize].as_mut().expect("live cache node").h_prev = prev;
+        } else {
+            held.tail = prev;
+        }
+    }
+
+    fn push_front_handle(nodes: &mut [Option<Node>], held: &mut HandleChunks, id: u32) {
+        let old_head = held.head;
+        {
+            let n = nodes[id as usize].as_mut().expect("live cache node");
+            n.h_prev = NONE;
+            n.h_next = old_head;
+        }
+        if old_head != NONE {
+            nodes[old_head as usize].as_mut().expect("live cache node").h_prev = id;
+        } else {
+            held.tail = id;
+        }
+        held.head = id;
+    }
+
+    fn touch_node(&mut self, held_handle: u64, id: u32) {
+        if self.head != id {
+            self.unlink_global(id);
+            self.push_front_global(id);
+        }
+        if let Some(held) = self.handles.get_mut(&held_handle)
+            && held.head != id
+        {
+            Self::unlink_handle(&mut self.nodes, held, id);
+            Self::push_front_handle(&mut self.nodes, held, id);
+        }
+    }
+
+    /// Sets the size, evicts down to it and gives back the spare memory of the tables that survive.
+    #[cfg(test)]
+    fn set_max(&mut self, bytes: u64) {
+        let mut evicted = Vec::new();
+        self.set_max_evicting(bytes, &mut evicted);
+    }
+
+    fn set_max_evicting(&mut self, bytes: u64, evicted: &mut Vec<Arc<CachedChunk>>) {
+        self.max = Some(bytes);
+        self.shrink(bytes, evicted);
+        for held in self.handles.values_mut() {
+            held.chunks.shrink_to_fit();
+        }
+        if self.handles.is_empty() {
+            self.nodes.clear();
+            self.nodes.shrink_to_fit();
+            self.free.clear();
+            self.free.shrink_to_fit();
+        }
     }
 
     /// A chunk, marked as the most recently used.
     fn get(&mut self, handle: u64, ifd: usize, chunk: u32) -> Option<Arc<CachedChunk>> {
-        let tick = self.next_tick();
-        let held = self.handles.get_mut(&handle)?;
-        let entry = held.chunks.get_mut(&(ifd, chunk))?;
-        let old = std::mem::replace(&mut entry.tick, tick);
-        let found = entry.chunk.clone();
-        held.order.remove(&old);
-        held.order.insert(tick, (ifd, chunk));
-        self.order.remove(&old);
-        self.order.insert(tick, (handle, ifd, chunk));
+        let id = *self.handles.get(&handle)?.chunks.get(&(ifd, chunk))?;
+        let found = self.node(id).entry.clone();
+        self.touch_node(handle, id);
         Some(found)
     }
 
-    /// Drops a chunk, if it is cached, and its reader's table once it is empty.
-    fn remove(&mut self, handle: u64, ifd: usize, chunk: u32) {
-        let Some(held) = self.handles.get_mut(&handle) else { return };
-        if let Some(entry) = held.chunks.remove(&(ifd, chunk)) {
-            self.bytes -= entry.cost;
-            held.bytes -= entry.cost;
-            held.order.remove(&entry.tick);
-            self.order.remove(&entry.tick);
+    /// Look up a batch of chunks for one handle and IFD under a single lock, returning hits
+    /// `(index, chunk)` and filling `misses` with uncached chunk indices.
+    fn get_many(&mut self, handle: u64, ifd: usize, indices: &[u32], hits: &mut Vec<(u32, Arc<CachedChunk>)>, misses: &mut Vec<u32>) {
+        let Some(held) = self.handles.get_mut(&handle) else {
+            misses.extend_from_slice(indices);
+            return;
+        };
+        let mut touched_head = self.head;
+        let mut touched_tail = self.tail;
+        for &idx in indices {
+            if let Some(&id) = held.chunks.get(&(ifd, idx)) {
+                let found = self.nodes[id as usize].as_ref().expect("live cache node").entry.clone();
+                if held.head != id {
+                    Self::unlink_handle(&mut self.nodes, held, id);
+                    Self::push_front_handle(&mut self.nodes, held, id);
+                }
+                if touched_head != id {
+                    let (prev, next) = {
+                        let n = self.nodes[id as usize].as_mut().expect("live cache node");
+                        let p = n.prev;
+                        let nx = n.next;
+                        n.prev = NONE;
+                        n.next = NONE;
+                        (p, nx)
+                    };
+                    if prev != NONE {
+                        self.nodes[prev as usize].as_mut().expect("live cache node").next = next;
+                    } else {
+                        touched_head = next;
+                    }
+                    if next != NONE {
+                        self.nodes[next as usize].as_mut().expect("live cache node").prev = prev;
+                    } else {
+                        touched_tail = prev;
+                    }
+                    {
+                        let n = self.nodes[id as usize].as_mut().expect("live cache node");
+                        n.prev = NONE;
+                        n.next = touched_head;
+                    }
+                    if touched_head != NONE {
+                        self.nodes[touched_head as usize].as_mut().expect("live cache node").prev = id;
+                    } else {
+                        touched_tail = id;
+                    }
+                    touched_head = id;
+                }
+                hits.push((idx, found));
+            } else {
+                misses.push(idx);
+            }
         }
-        if held.chunks.is_empty() {
+        self.head = touched_head;
+        self.tail = touched_tail;
+    }
+
+    /// Drops a chunk, if it is cached, and its reader's table once it is empty.
+    fn remove(&mut self, handle: u64, ifd: usize, chunk: u32, evicted: &mut Vec<Arc<CachedChunk>>) {
+        let Some(held) = self.handles.get_mut(&handle) else { return };
+        let Some(id) = held.chunks.remove(&(ifd, chunk)) else { return };
+        Self::unlink_handle(&mut self.nodes, held, id);
+        let cost = self.nodes[id as usize].as_ref().expect("live cache node").cost;
+        held.bytes -= cost;
+        let empty = held.chunks.is_empty();
+        if empty {
             self.handles.remove(&handle);
         }
+        self.unlink_global(id);
+        self.bytes -= cost;
+        let node = self.nodes[id as usize].take().expect("live cache node");
+        self.free.push(id);
+        evicted.push(node.entry);
     }
 
     /// Drops the least recently used chunks until the cache holds at most `limit` bytes.
-    fn shrink(&mut self, limit: u64) {
+    fn shrink(&mut self, limit: u64, evicted: &mut Vec<Arc<CachedChunk>>) {
         while self.bytes > limit {
-            let Some((_, (handle, ifd, chunk))) = self.order.pop_first() else {
+            let id = self.tail;
+            if id == NONE {
                 self.bytes = 0;
                 break;
+            }
+            let (handle, ifd, chunk) = {
+                let n = self.node(id);
+                (n.handle, n.ifd, n.chunk)
             };
-            // Out of the order already; `remove` finds no tick to take out of it.
-            self.remove(handle, ifd, chunk);
+            self.remove(handle, ifd, chunk, evicted);
         }
     }
 
     /// Stores a chunk within the size held by the cache; nothing when the size is not set yet.
+    #[cfg(test)]
     fn insert(&mut self, handle: u64, ifd: usize, chunk: u32, value: CachedChunk) {
-        self.insert_within(handle, ifd, chunk, value, u64::MAX);
+        let mut evicted = Vec::new();
+        self.insert_within_evicting(handle, ifd, chunk, value, u64::MAX, &mut evicted);
     }
 
     /// [`Cache::insert`], the reader's chunks then taking at most `most` bytes: its least recently
     /// used ones are dropped first.
+    #[cfg(test)]
     fn insert_within(&mut self, handle: u64, ifd: usize, chunk: u32, value: CachedChunk, most: u64) {
+        let mut evicted = Vec::new();
+        self.insert_within_evicting(handle, ifd, chunk, value, most, &mut evicted);
+    }
+
+    fn insert_within_evicting(
+        &mut self,
+        handle: u64,
+        ifd: usize,
+        chunk: u32,
+        value: CachedChunk,
+        most: u64,
+        evicted: &mut Vec<Arc<CachedChunk>>,
+    ) {
         let Some(max) = self.max else { return };
         let cost = value.cost();
         if cost > max.min(most) {
             return;
         }
-        self.remove(handle, ifd, chunk);
+        self.remove(handle, ifd, chunk, evicted);
         // The reader's own least recently used chunks first, then, if still needed, the cache's.
-        while let Some(&(ifd, chunk)) =
-            self.handles.get(&handle).filter(|held| held.bytes + cost > most).and_then(|held| held.order.values().next())
+        while let Some(oldest_id) =
+            self.handles.get(&handle).filter(|held| held.bytes + cost > most && held.tail != NONE).map(|held| held.tail)
         {
-            self.remove(handle, ifd, chunk);
+            let (old_ifd, old_chunk) = {
+                let n = self.node(oldest_id);
+                (n.ifd, n.chunk)
+            };
+            self.remove(handle, old_ifd, old_chunk, evicted);
         }
-        self.shrink(max - cost);
-        let tick = self.next_tick();
+        self.shrink(max - cost, evicted);
+        let id =
+            self.alloc_node(Node { handle, ifd, chunk, entry: Arc::new(value), cost, prev: NONE, next: NONE, h_prev: NONE, h_next: NONE });
         self.bytes += cost;
-        self.order.insert(tick, (handle, ifd, chunk));
+        self.push_front_global(id);
         let held = self.handles.entry(handle).or_default();
         held.bytes += cost;
-        held.order.insert(tick, (ifd, chunk));
-        held.chunks.insert((ifd, chunk), Entry { chunk: Arc::new(value), cost, tick });
+        held.chunks.insert((ifd, chunk), id);
+        Self::push_front_handle(&mut self.nodes, held, id);
     }
 
     /// Drops every chunk of a reader.
+    #[cfg(test)]
     fn remove_handle(&mut self, handle: u64) {
+        let mut evicted = Vec::new();
+        self.remove_handle_evicting(handle, &mut evicted);
+    }
+
+    fn remove_handle_evicting(&mut self, handle: u64, evicted: &mut Vec<Arc<CachedChunk>>) {
         if let Some(held) = self.handles.remove(&handle) {
-            for entry in held.chunks.into_values() {
-                self.bytes -= entry.cost;
-                self.order.remove(&entry.tick);
+            for id in held.chunks.into_values() {
+                self.unlink_global(id);
+                let node = self.nodes[id as usize].take().expect("live cache node");
+                self.bytes -= node.cost;
+                self.free.push(id);
+                evicted.push(node.entry);
             }
         }
     }
 
     /// Drops every chunk.
+    #[cfg(test)]
     fn clear(&mut self) {
+        let mut evicted = Vec::new();
+        self.clear_evicting(&mut evicted);
+    }
+
+    fn clear_evicting(&mut self, evicted: &mut Vec<Arc<CachedChunk>>) {
         self.handles.clear();
-        self.order.clear();
+        for node in self.nodes.drain(..).flatten() {
+            evicted.push(node.entry);
+        }
+        self.free.clear();
+        self.head = NONE;
+        self.tail = NONE;
         self.bytes = 0;
     }
 
@@ -416,13 +687,13 @@ impl Cache {
 
     /// Gives back a reader's hold on a file version's handle: the last one drops its chunks.
     #[cfg(feature = "grib")]
-    fn unshare(&mut self, version: &SharedFile) {
+    fn unshare(&mut self, version: &SharedFile, evicted: &mut Vec<Arc<CachedChunk>>) {
         let Some((handle, readers)) = self.shared.get_mut(version) else { return };
         *readers -= 1;
         if *readers == 0 {
             let handle = *handle;
             self.shared.remove(version);
-            self.remove_handle(handle);
+            self.remove_handle_evicting(handle, evicted);
         }
     }
 }
@@ -458,6 +729,19 @@ pub(crate) fn get(handle: u64, ifd: usize, chunk: u32) -> Option<Arc<CachedChunk
     found
 }
 
+/// Look up every chunk in `indices` for image `ifd` of reader `handle` under a single lock,
+/// pushing `(chunk, cached)` to `hits` and uncached chunk indices to `misses`.
+pub(crate) fn get_many(handle: u64, ifd: usize, indices: &[u32], hits: &mut Vec<(u32, Arc<CachedChunk>)>, misses: &mut Vec<u32>) {
+    if indices.is_empty() {
+        return;
+    }
+    #[cfg(test)]
+    let (before_hits, before_misses) = (hits.len(), misses.len());
+    cache().get_many(handle, ifd, indices, hits, misses);
+    #[cfg(test)]
+    tests::count_lookups(hits.len() - before_hits, misses.len() - before_misses);
+}
+
 /// Whether a chunk is decoded already, without changing its recency or lookup statistics.
 pub(crate) fn contains(handle: u64, ifd: usize, chunk: u32) -> bool {
     cache().handles.get(&handle).is_some_and(|held| held.chunks.contains_key(&(ifd, chunk)))
@@ -471,7 +755,31 @@ pub(crate) fn insert(handle: u64, ifd: usize, chunk: u32, samples: DecodingResul
     if max_bytes() == 0 {
         return;
     }
-    cache().insert(handle, ifd, chunk, CachedChunk::new(samples, dims));
+    let mut evicted = Vec::new();
+    {
+        cache().insert_within_evicting(handle, ifd, chunk, CachedChunk::new(samples, dims), u64::MAX, &mut evicted);
+    }
+    drop(evicted);
+}
+
+/// Caches a batch of decoded chunks for one handle and IFD under a single lock, dropping any
+/// evicted chunks after releasing the lock.
+pub(crate) fn insert_many(handle: u64, ifd: usize, entries: &mut Vec<(u32, DecodingResult, (usize, usize))>) {
+    if entries.is_empty() {
+        return;
+    }
+    if max_bytes() == 0 {
+        entries.clear();
+        return;
+    }
+    let mut evicted = Vec::new();
+    {
+        let mut guard = cache();
+        for (idx, samples, dims) in entries.drain(..) {
+            guard.insert_within_evicting(handle, ifd, idx, CachedChunk::new(samples, dims), u64::MAX, &mut evicted);
+        }
+    }
+    drop(evicted);
 }
 
 /// [`insert`], the reader's chunks then taking at most `most` bytes of the cache: its least
@@ -480,7 +788,11 @@ pub(crate) fn insert_within(handle: u64, ifd: usize, chunk: u32, samples: Decodi
     if max_bytes() == 0 {
         return;
     }
-    cache().insert_within(handle, ifd, chunk, CachedChunk::new(samples, dims), most);
+    let mut evicted = Vec::new();
+    {
+        cache().insert_within_evicting(handle, ifd, chunk, CachedChunk::new(samples, dims), most, &mut evicted);
+    }
+    drop(evicted);
 }
 
 /// Caches the rows from `first_row` on of a decoded image of size `dims`, as [`insert`] caches a
@@ -490,12 +802,27 @@ pub(crate) fn insert_part(handle: u64, ifd: usize, chunk: u32, samples: Decoding
     if max_bytes() == 0 {
         return;
     }
-    cache().insert(handle, ifd, chunk, CachedChunk { first_row, ..CachedChunk::new(samples, dims) });
+    let mut evicted = Vec::new();
+    {
+        cache().insert_within_evicting(
+            handle,
+            ifd,
+            chunk,
+            CachedChunk { first_row, ..CachedChunk::new(samples, dims) },
+            u64::MAX,
+            &mut evicted,
+        );
+    }
+    drop(evicted);
 }
 
 /// Drops the chunks of a reader that is closed.
 pub(crate) fn remove_handle(handle: u64) {
-    cache().remove_handle(handle);
+    let mut evicted = Vec::new();
+    {
+        cache().remove_handle_evicting(handle, &mut evicted);
+    }
+    drop(evicted);
 }
 
 /// How long a reader waits at most for the chunks another reader is decoding ([`wait_decoded`])
@@ -543,7 +870,7 @@ impl Drop for Decoding {
 pub(crate) fn claim(handle: u64, ifd: usize, chunk: u32, covers: impl FnOnce(&CachedChunk) -> bool) -> Option<Decoding> {
     let key = (handle, ifd, chunk);
     let mut cache = cache();
-    if cache.handles.get(&handle).and_then(|held| held.chunks.get(&(ifd, chunk))).is_some_and(|entry| covers(&entry.chunk)) {
+    if cache.handles.get(&handle).and_then(|held| held.chunks.get(&(ifd, chunk))).is_some_and(|&id| covers(&cache.node(id).entry)) {
         return None;
     }
     match cache.live_claims().entry(key) {
@@ -723,11 +1050,15 @@ impl Handle {
 #[cfg(feature = "grib")]
 impl Drop for Handle {
     fn drop(&mut self) {
-        let mut cache = cache();
-        match &self.shared {
-            Some(version) => cache.unshare(version),
-            None => cache.remove_handle(self.id),
+        let mut evicted = Vec::new();
+        {
+            let mut cache = cache();
+            match &self.shared {
+                Some(version) => cache.unshare(version, &mut evicted),
+                None => cache.remove_handle_evicting(self.id, &mut evicted),
+            }
         }
+        drop(evicted);
     }
 }
 
@@ -744,6 +1075,13 @@ pub(crate) mod tests {
         LOOKUPS.with(|c| {
             let (hits, misses) = c.get();
             c.set(if hit { (hits + 1, misses) } else { (hits, misses + 1) });
+        });
+    }
+
+    pub(super) fn count_lookups(add_hits: usize, add_misses: usize) {
+        LOOKUPS.with(|c| {
+            let (hits, misses) = c.get();
+            c.set((hits + add_hits, misses + add_misses));
         });
     }
 
@@ -1078,5 +1416,65 @@ pub(crate) mod tests {
         assert_eq!(parse_gdal_cachemax("1G"), Some(1 << 30));
         assert_eq!(parse_gdal_cachemax("5%"), None);
         assert_eq!(parse_gdal_cachemax("x"), None);
+    }
+
+    #[test]
+    fn batched_lookups_and_inserts_preserve_lru_and_counts() {
+        let _serial = cache_test_guard(3 * cost(100));
+        let h = new_handle();
+        let mut batch = vec![(0u32, chunk(100, 10), (10, 10)), (1, chunk(100, 11), (10, 10)), (2, chunk(100, 12), (10, 10))];
+        insert_many(h, 0, &mut batch);
+        assert!(batch.is_empty());
+
+        // Touch chunk 0 via get_many alongside an uncached chunk 9.
+        let mut hits = Vec::new();
+        let mut misses = Vec::new();
+        get_many(h, 0, &[0, 9], &mut hits, &mut misses);
+        assert_eq!(take_lookups(), (1, 1));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 0);
+        assert_eq!(first_byte(&hits[0].1), 10);
+        assert_eq!(misses, vec![9]);
+
+        // Inserting chunk 3 evicts chunk 1 (the least recently used), keeping 0, 2, 3.
+        let mut more = vec![(3u32, chunk(100, 13), (10, 10))];
+        insert_many(h, 0, &mut more);
+        hits.clear();
+        misses.clear();
+        get_many(h, 0, &[0, 1, 2, 3], &mut hits, &mut misses);
+        assert_eq!(take_lookups(), (3, 1));
+        assert_eq!(misses, vec![1]);
+        assert_eq!(hits.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0, 2, 3]);
+        remove_handle(h);
+    }
+
+    #[test]
+    fn concurrent_batched_cache_access_preserves_values_and_bound() {
+        let limit = 32 * cost(256);
+        let _serial = cache_test_guard(limit);
+        std::thread::scope(|scope| {
+            for t in 0..4u8 {
+                scope.spawn(move || {
+                    let h = new_handle();
+                    for round in 0..4u32 {
+                        let indices: Vec<u32> = (0..16u32).map(|i| round * 16 + i).collect();
+                        let mut hits = Vec::new();
+                        let mut misses = Vec::new();
+                        get_many(h, 0, &indices, &mut hits, &mut misses);
+                        let mut to_insert: Vec<_> =
+                            misses.iter().map(|&idx| (idx, chunk(256, t.wrapping_add(idx as u8)), (16, 16))).collect();
+                        insert_many(h, 0, &mut to_insert);
+                        hits.clear();
+                        misses.clear();
+                        get_many(h, 0, &indices, &mut hits, &mut misses);
+                        for (idx, cached) in &hits {
+                            assert_eq!(first_byte(cached), t.wrapping_add(*idx as u8));
+                        }
+                    }
+                    remove_handle(h);
+                });
+            }
+        });
+        assert!(cache().bytes <= limit);
     }
 }
