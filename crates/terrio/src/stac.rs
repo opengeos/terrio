@@ -954,12 +954,14 @@ pub(crate) fn resolve_href(base: &str, href: &str) -> String {
         return format!(r"\\?\{}", parts.join(r"\"));
     }
     let base_clean = base.split(['?', '#']).next().unwrap_or(base);
-    if let Some(rest) = base_clean.strip_prefix(r"\\") {
+    // A UNC base, written with backslashes or, on Windows, with forward slashes (`//server/share`).
+    let unc_rest = base_clean.strip_prefix(r"\\").or_else(|| if cfg!(windows) { base_clean.strip_prefix("//") } else { None });
+    if let Some(rest) = unc_rest {
         let dir = match rest.rfind(['/', '\\']) {
             Some(i) => &rest[..i],
             None => "",
         };
-        let mut parts: Vec<&str> = if dir.is_empty() { Vec::new() } else { dir.split(['/', '\\']).collect() };
+        let mut parts: Vec<&str> = dir.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect();
         for seg in href.split(['/', '\\']) {
             match seg {
                 "." | "" => {}
@@ -973,6 +975,11 @@ pub(crate) fn resolve_href(base: &str, href: &str) -> String {
         return format!(r"\\{}", parts.join(r"\"));
     }
     let split_backslash = cfg!(windows) || is_windows_drive_path(base_clean);
+    // A rooted href without a drive (`\data\a.tif`) is relative to the root of the base's drive, as
+    // Windows resolves it.
+    if is_windows_drive_path(base_clean) && href.starts_with('\\') {
+        return format!("{}{href}", &base_clean[..2]);
+    }
     let dir = if split_backslash {
         match base_clean.rfind(['/', '\\']) {
             Some(i) => &base_clean[..i],
@@ -984,13 +991,15 @@ pub(crate) fn resolve_href(base: &str, href: &str) -> String {
             None => "",
         }
     };
-    let mut parts: Vec<&str> = if dir.is_empty() {
-        Vec::new()
-    } else if split_backslash {
-        dir.split(['/', '\\']).collect()
+    // Empty and `.` segments of a local base name no directory (`out//c.vrt` and `out/./c.vrt` are
+    // `out/c.vrt`), so `..` must not spend itself on them. A `/`-rooted base keeps its root as a
+    // leading empty segment, so `..` stops there and the result stays rooted.
+    let mut parts: Vec<&str> = if base_clean.starts_with('/') { vec![""] } else { Vec::new() };
+    if split_backslash {
+        parts.extend(dir.split(['/', '\\']).filter(|s| !s.is_empty() && *s != "."));
     } else {
-        dir.split('/').collect()
-    };
+        parts.extend(dir.split('/').filter(|s| !s.is_empty() && *s != "."));
+    }
     let has_root = is_windows_drive_path(base_clean) || base_clean.starts_with('/');
     fn apply<'a>(parts: &mut Vec<&'a str>, seg: &'a str, has_root: bool) {
         match seg {
@@ -4764,6 +4773,26 @@ mod tests {
         assert_eq!(resolve_href(r"\\server\share\unit\out\c.vrt", "../library/a.tif"), r"\\server\share\unit\library\a.tif");
         assert_eq!(resolve_href(r"\\server\share\out\c.vrt", "../../outside.tif"), r"\\server\share\outside.tif");
         assert_eq!(resolve_href(r"C:/runs/unit\c.vrt", r"D:\other\a.tif"), r"D:\other\a.tif");
+        // Empty and `.` segments of the base are not directories for `..` to leave.
+        assert_eq!(resolve_href(r"C:\runs\unit\out\\c.vrt", "../library/a.tif"), "C:/runs/unit/library/a.tif");
+        assert_eq!(resolve_href(r"C:\runs\.\out\c.vrt", "../../a.tif"), "C:/a.tif");
+        // A rooted href without a drive is relative to the root of the base's drive.
+        assert_eq!(resolve_href(r"C:/runs/unit\c.vrt", r"\data\a.tif"), r"C:\data\a.tif");
+    }
+
+    #[test]
+    fn resolve_href_stays_under_the_root_of_a_rooted_base() {
+        assert_eq!(resolve_href("/c.vrt", "../x.tif"), "/x.tif");
+        assert_eq!(resolve_href("/c.vrt", "../../x.tif"), "/x.tif");
+        assert_eq!(resolve_href("/tmp/c.vrt", "../../x.tif"), "/x.tif");
+        assert_eq!(resolve_href("/tmp//dir/./c.vrt", "../a.tif"), "/tmp/a.tif");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_href_clamps_forward_slash_unc_bases_at_the_share() {
+        assert_eq!(resolve_href("//server/share/out/c.vrt", "../../x.tif"), r"\\server\share\x.tif");
+        assert_eq!(resolve_href("//server/share/unit/out/c.vrt", "../library/a.tif"), r"\\server\share\unit\library\a.tif");
     }
 
     #[cfg(not(windows))]
