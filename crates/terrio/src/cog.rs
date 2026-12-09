@@ -2484,8 +2484,11 @@ impl LazyRaster {
     /// Compare 64-bit samples with such a nodata as integers. Only a native TIFF tag keeps the exact
     /// integer: a 64-bit nodata from other metadata (a PAM `NoDataValue`, a VRT) is its `f64`, so
     /// one that rounds to 2^64 (UInt64) or 2^63 (Int64), such as the type's maximum, is `None`.
-    /// A NaN nodata is returned as NaN,
-    /// which no pixel equals: find those pixels with `f64::is_nan` rather than `==`.
+    /// The Float32 `None` holds for a declaration in other metadata (a PAM `NoDataValue`, where
+    /// terrio's writer puts such a value); a native Float32 TIFF tag beyond the Float32 range is read
+    /// as an infinity when the file is opened (GDAL rounds it too), and is returned as that infinity.
+    /// A NaN nodata is returned as NaN, which no pixel equals: find those pixels with `f64::is_nan`
+    /// rather than `==`.
     pub fn band_nodata_for_type(&self, band: usize, overview: Option<usize>) -> Option<f64> {
         self.level_band_nodata_for_type(&[band], overview).into_iter().next().flatten()
     }
@@ -7585,8 +7588,10 @@ mod tests {
         assert!(pixels.iter().all(|&v| v == held), "the pixels hold the rounded value");
     }
 
+    /// terrio's writer keeps a Float32 nodata beyond the Float32 range in the `.aux.xml` (PAM), so
+    /// the declaration is kept.
     #[test]
-    fn band_nodata_for_type_is_none_for_a_float32_tiff_tag_beyond_float32() {
+    fn band_nodata_for_type_is_none_for_a_written_float32_nodata_beyond_float32() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("beyond.tif");
         let ds = typed_nodata_raster(2, 1, 1, DataType::F32, Some(1e39), 1.);
@@ -7598,24 +7603,21 @@ mod tests {
         assert_eq!(r.band_nodata_f32(1, None), None);
     }
 
-    /// A Float16 band, read as Float32, holds its nodata rounded to Float16: `-9999.9` is `-10000`.
-    #[test]
-    fn band_nodata_for_type_rounds_float16_to_the_value_its_pixels_hold() {
-        let held = half::f16::from_f64(-9999.9);
-        assert_eq!(held.to_f64(), -10000.);
-        let mut data: Vec<u8> = [held, half::f16::from_f32(1.)].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let nodata = b"-9999.9\0";
+    /// A one-row, two-pixel float TIFF of `bits`-bit samples `pixels` (little-endian bytes) with a
+    /// `GDAL_NODATA` tag `nodata` and no `.aux.xml`.
+    fn float_tiff_with_nodata_tag(bits: u32, pixels: &[u8], nodata: &str) -> LazyRaster {
+        let nodata = format!("{nodata}\0");
         // (tag, type, count, value); 273 and 42113 point past the IFD.
         let tags: [(u16, u16, u32, u32); 11] = [
             (256, 3, 1, 2),
             (257, 3, 1, 1),
-            (258, 3, 1, 16),
+            (258, 3, 1, bits),
             (259, 3, 1, 1),
             (262, 3, 1, 1),
             (273, 4, 1, 0),
             (277, 3, 1, 1),
             (278, 3, 1, 1),
-            (279, 4, 1, 4),
+            (279, 4, 1, pixels.len() as u32),
             (339, 3, 1, 3),
             (42113, 2, nodata.len() as u32, 0),
         ];
@@ -7629,15 +7631,24 @@ mod tests {
             b.extend(count.to_le_bytes());
             let value = match tag {
                 273 => data_offset,
-                42113 => data_offset + data.len() as u32,
+                42113 => data_offset + pixels.len() as u32,
                 _ => value,
             };
             b.extend(value.to_le_bytes());
         }
         b.extend(0u32.to_le_bytes());
-        data.extend(nodata);
-        b.extend(&data);
-        let mut r = LazyRaster::from_tiff_bytes(b).unwrap().unwrap();
+        b.extend(pixels);
+        b.extend(nodata.as_bytes());
+        LazyRaster::from_tiff_bytes(b).unwrap().unwrap()
+    }
+
+    /// A Float16 band, read as Float32, holds its nodata rounded to Float16: `-9999.9` is `-10000`.
+    #[test]
+    fn band_nodata_for_type_rounds_float16_to_the_value_its_pixels_hold() {
+        let held = half::f16::from_f64(-9999.9);
+        assert_eq!(held.to_f64(), -10000.);
+        let pixels: Vec<u8> = [held, half::f16::from_f32(1.)].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut r = float_tiff_with_nodata_tag(16, &pixels, "-9999.9");
         assert_eq!((r.data_type(), r.sample_bits()), (DataType::F32, Some(16)));
         assert_eq!(r.band_nodata(1), Some(-9999.9));
         assert_eq!(r.band_nodata_for_type(1, None), Some(-10000.));
@@ -7646,6 +7657,17 @@ mod tests {
         assert_eq!(pixels[0], -10000., "the pixel holds the Float16 value");
     }
 
+    /// A native Float32 `GDAL_NODATA` tag beyond the Float32 range, without a PAM override, is read
+    /// as the infinity it rounds to when the file is opened (as GDAL reads it), and stays that
+    /// infinity: the declaration is not kept.
+    #[test]
+    fn a_native_float32_tag_beyond_float32_is_read_as_an_infinity() {
+        let pixels: Vec<u8> = [f32::INFINITY, 1.].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let r = float_tiff_with_nodata_tag(32, &pixels, "1e39");
+        assert_eq!(r.band_nodata(1), Some(f64::INFINITY));
+        assert_eq!(r.band_nodata_for_type(1, None), Some(f64::INFINITY));
+        assert_eq!(r.band_nodata_f32(1, None), Some(f32::INFINITY));
+    }
     #[test]
     fn band_nodata_for_type_rounds_an_overviews_float32_nodata() {
         let dir = tempfile::tempdir().unwrap();
