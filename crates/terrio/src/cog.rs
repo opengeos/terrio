@@ -2473,7 +2473,7 @@ impl LazyRaster {
     /// A band's nodata value (numbered from 1) at full resolution or of an overview, as a sample of
     /// the band's data type holds it. For 8- to 32-bit integer and floating-point bands, this is
     /// the value to compare the band's pixels, widened to `f64`, with. **For Int64 and UInt64 bands
-    /// it is not exact beyond 2^53 in magnitude** (see below): compare those samples as integers.
+    /// it is not exact beyond 2^53 in magnitude** (see below).
     ///
     /// A Float32 band whose tag declares `-9999.9` holds `-9999.900390625` in its pixels: this
     /// returns that value, where [`Self::band_nodata`] returns `-9999.9`, which no pixel equals. A
@@ -2489,9 +2489,9 @@ impl LazyRaster {
     /// 64-bit integer types: a native TIFF tag's exact integer decides whether the type holds the
     /// value (`18446744073709551615` for UInt64 does), but the value returned is an `f64`, so a
     /// nodata beyond 2^53 in magnitude is the nearest `f64`, and comparing `f64` pixel values with it
-    /// also matches pixels one or more integers away. A 64-bit nodata from other metadata (a PAM
-    /// `NoDataValue`, a VRT) is only its `f64`, so one that rounds to 2^64 (UInt64) or 2^63 (Int64),
-    /// such as the type's maximum, is `None`.
+    /// also matches pixels one or more integers away; this API does not return the exact integer.
+    /// A 64-bit nodata from other metadata (a PAM `NoDataValue`, a VRT) is only its `f64`, so one
+    /// that rounds to 2^64 (UInt64) or 2^63 (Int64), such as the type's maximum, is `None`.
     ///
     /// A NaN nodata is returned as NaN, which no pixel equals: find those pixels with `f64::is_nan`
     /// rather than `==`.
@@ -2543,7 +2543,8 @@ impl LazyRaster {
     /// Explicit TIFF-sidecar band nodata wins; otherwise per-band base metadata wins over a
     /// shared TIFF tag, including an unset value for a band. A scalar base sentinel is used when
     /// the sidecar has no nodata. GDAL 3.12.1 exposes the TIFF's shared value for all overview
-    /// bands; this deliberately preserves the base's per-band metadata instead.
+    /// bands; this deliberately preserves the base's per-band metadata instead. A Float32 reader's
+    /// value is then rounded to Float32, and one beyond the Float32 range is `None`.
     pub(crate) fn level_band_nodata_inheriting(&self, bands: &[usize], overview: Option<usize>, base: &RasterDataset) -> Vec<Option<f64>> {
         let mut values = self.level_band_nodata(bands, overview);
         if let Inner::Tiff(t) = &self.inner {
@@ -4669,7 +4670,7 @@ impl TiffRaster {
 const STRIP_ROWS_BYTES: usize = 8 << 20;
 
 /// A declared nodata value as a sample of `dt` holds it: for Float32, rounded to Float32 as a cast
-/// rounds it (a nonzero value below the smallest subnormal becomes zero), and `None` for a finite
+/// rounds it (a nonzero value below half the smallest subnormal becomes zero), and `None` for a finite
 /// value beyond the Float32 range (which would round to an infinity, a real pixel value); for
 /// Float64, unchanged; for an integer type, only an integer the type holds.
 fn nodata_for_data_type(value: f64, dt: DataType) -> Option<f64> {
