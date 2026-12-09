@@ -112,6 +112,8 @@ pub enum VectorDriver {
     CityJSON,
     /// CityGML 2.0 and 3.0, as a flat XYZ vector view (read only).
     CityGML,
+    /// INTERLIS 2.3 transfer files (XTF), one layer per class and without the INTERLIS model (read only).
+    Interlis,
     /// The JSON of ArcGIS feature-service queries (`f=json`), as GDAL's ESRIJSON driver reads it
     /// (read only). Shares `.json` with GeoJSON: recognized by its content.
     ESRIJSON,
@@ -363,6 +365,7 @@ impl VectorDriver {
         Self::TopoJSON,
         Self::CityJSON,
         Self::CityGML,
+        Self::Interlis,
         // After GeoJSON, so that `.json` names GeoJSON by its extension: ESRIJSON is told by content.
         Self::ESRIJSON,
         Self::GPKG,
@@ -399,6 +402,7 @@ impl VectorDriver {
             Self::TopoJSON => ("TopoJSON", "TopoJSON", &["topojson"], true, true),
             Self::CityJSON => ("CityJSON", "CityJSON 3D city models", &["city.json", "cityjson"], true, true),
             Self::CityGML => ("CityGML", "CityGML 3D city models", &["citygml"], true, true),
+            Self::Interlis => ("INTERLIS", "INTERLIS 2 transfer files (XTF)", &["xtf"], true, false),
             Self::ESRIJSON => ("ESRIJSON", "ESRIJSON", &["json"], true, false),
             Self::ESRIPBF => ("ESRIPBF", "ArcGIS feature-service protocol buffers", &["pbf"], true, false),
             Self::GPKG => ("GPKG", "GeoPackage", &["gpkg"], true, true),
@@ -521,6 +525,7 @@ impl VectorDriver {
             | Self::Parquet
             | Self::CityJSON
             | Self::CityGML
+            | Self::Interlis
             | Self::ESRIJSON
             | Self::ESRIPBF
             | Self::WFS
@@ -1107,8 +1112,21 @@ const RASTER_CONTENT: &[&str] = &["GTIFF", "JP2", "PNG", "JPEG", "WEBP", "GRIB",
 
 /// The formats [`sniff`] names that terrio reads as vectors under names of theirs.
 #[cfg(remote)]
-const VECTOR_CONTENT: &[&str] =
-    &["GEOJSON", "TOPOJSON", "CITYJSON", "CITYGML", "ESRIJSON", "ESRIPBF", "PARQUET", "FLATGEOBUF", "ESRI SHAPEFILE", "KML", "GPX", "GML"];
+const VECTOR_CONTENT: &[&str] = &[
+    "GEOJSON",
+    "TOPOJSON",
+    "CITYJSON",
+    "CITYGML",
+    "INTERLIS",
+    "ESRIJSON",
+    "ESRIPBF",
+    "PARQUET",
+    "FLATGEOBUF",
+    "ESRI SHAPEFILE",
+    "KML",
+    "GPX",
+    "GML",
+];
 
 /// Whether terrio reads files of the format [`sniff`] names `format` under names of theirs: as
 /// rasters, or, `generic`, as rasters or vectors.
@@ -1187,6 +1205,9 @@ pub fn sniff(head: &[u8]) -> Option<&'static str> {
     }
     if crate::drivers::vector::citygml::looks_like(head) {
         return Some("CITYGML");
+    }
+    if crate::drivers::vector::interlis::looks_like(head) {
+        return Some("INTERLIS");
     }
     let text = String::from_utf8_lossy(head);
     let text = text.trim_start_matches('\u{feff}').trim_start();

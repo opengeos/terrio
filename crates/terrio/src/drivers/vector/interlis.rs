@@ -1,0 +1,326 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+
+//! INTERLIS 2.3 transfer files (XTF), read without the INTERLIS model (`.ili`).
+//!
+//! One layer per class, named `Topic.Class`, with one feature per object. Without the model the
+//! values cannot be typed, so every simple attribute is `Text`; what the file shows is kept:
+//!
+//! - `TID`, the object's identifier, is the first field.
+//! - A reference (`<cr_interesado REF="uuid"/>`) is the referenced `TID` as text.
+//! - A structure or a list is JSON text (`Json` field), losing nothing.
+//! - The first geometry attribute (`SURFACE`, `POLYLINE` or `COORD` inside `GM_*` types) is the
+//!   feature's geometry: surfaces as MultiPolygon, lines as MultiLineString, points as Point.
+//!   Further geometry attributes are kept as JSON text.
+//!
+//! The file does not declare its CRS, so the layers have none. `ARC` segments are refused, not
+//! flattened; the municipal exchange files of the IGAC have none.
+//!
+//! The whole dataset is held in memory: this reads files of about a gigabyte. A streaming
+//! reading (a feature at a time, as `gml_stream.rs`) is the next step for larger ones.
+
+use super::xml::{self, Element};
+use crate::vector::open_ring;
+use crate::{Error, Result};
+use quick_xml::Reader;
+use quick_xml::events::Event;
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::io::BufRead;
+use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
+
+fn invalid(message: impl std::fmt::Display) -> Error {
+    Error::InvalidData(format!("INTERLIS: {message}"))
+}
+
+/// Whether the start of a file is an INTERLIS 2 transfer.
+pub(crate) fn looks_like(head: &[u8]) -> bool {
+    let head = &head[..head.len().min(4096)];
+    String::from_utf8_lossy(head).contains("www.interlis.ch/INTERLIS2")
+}
+
+/// Reads the layers of an XTF file.
+pub(crate) fn read(path: &str) -> Result<Vec<Layer>> {
+    parse(std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?))
+}
+
+/// A layer being collected: its fields as they appear, and its rows.
+#[derive(Default)]
+struct Collected {
+    name: String,
+    /// The field names, and whether any value is a structure (JSON).
+    fields: Vec<(String, bool)>,
+    index: HashMap<String, usize>,
+    rows: Vec<(Option<Geometry>, Vec<(usize, String)>)>,
+}
+
+impl Collected {
+    fn field(&mut self, name: &str, json: bool) -> usize {
+        let i = *self.index.entry(name.to_string()).or_insert_with(|| {
+            self.fields.push((name.to_string(), false));
+            self.fields.len() - 1
+        });
+        self.fields[i].1 |= json;
+        i
+    }
+
+    fn into_layer(self) -> Layer {
+        let mut layer = Layer::new(&self.name);
+        for (name, json) in &self.fields {
+            layer.add_field(FieldDef::new(name, if *json { FieldType::Json } else { FieldType::Text }));
+        }
+        for (fid, (geometry, values)) in self.rows.into_iter().enumerate() {
+            let mut attributes = vec![FieldValue::Null; self.fields.len()];
+            for (i, v) in values {
+                attributes[i] = FieldValue::Text(v);
+            }
+            layer.push(Feature { fid: fid as u64, geometry, attributes });
+        }
+        layer
+    }
+}
+
+fn parse<R: BufRead>(input: R) -> Result<Vec<Layer>> {
+    let mut reader = Reader::from_reader(input);
+    let mut buf = Vec::new();
+    // TRANSFER (depth 0) > DATASECTION > basket > object: an object opens at depth 3.
+    let mut depth = 0usize;
+    // The header (`HEADERSECTION > MODELS > MODEL`) is also three deep, but holds no objects.
+    let mut in_data = false;
+    let mut open: Vec<Element> = Vec::new();
+    let mut layers: Vec<Collected> = Vec::new();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    loop {
+        let event = reader.read_event_into(&mut buf).map_err(|e| invalid(format!("XML at byte {}: {e}", reader.buffer_position())))?;
+        match &event {
+            Event::Start(e) => {
+                if depth == 1 {
+                    in_data = e.local_name().into_inner() == "DATASECTION";
+                }
+                if in_data && depth >= 3 {
+                    open.push(xml::element(e, true)?);
+                }
+                depth += 1;
+            }
+            Event::Empty(e) if in_data && depth >= 3 => {
+                let element = xml::element(e, true)?;
+                match open.last_mut() {
+                    Some(parent) => parent.children.push(element),
+                    None => add_object(&mut layers, &mut by_name, &element)?,
+                }
+            }
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                if in_data && depth >= 3 {
+                    let element = open.pop().ok_or_else(|| invalid("unbalanced elements"))?;
+                    match open.last_mut() {
+                        Some(parent) => parent.children.push(element),
+                        None => add_object(&mut layers, &mut by_name, &element)?,
+                    }
+                }
+            }
+            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => {
+                if let Some(top) = open.last_mut() {
+                    xml::append_text(&mut top.text, &event, true)?;
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    if layers.is_empty() {
+        return Err(invalid("no objects found"));
+    }
+    Ok(layers.into_iter().map(Collected::into_layer).collect())
+}
+
+/// Adds an object (`Model.Topic.Class`) to the layer of its class.
+fn add_object(layers: &mut Vec<Collected>, by_name: &mut HashMap<String, usize>, object: &Element) -> Result<()> {
+    let parts: Vec<&str> = object.name.split('.').collect();
+    let name = if parts.len() >= 2 { parts[parts.len() - 2..].join(".") } else { object.name.clone() };
+    let at = *by_name.entry(name.clone()).or_insert_with(|| {
+        layers.push(Collected { name, ..Default::default() });
+        layers.len() - 1
+    });
+    let layer = &mut layers[at];
+    let mut geometry = None;
+    let mut values = Vec::new();
+    if let Some(tid) = object.attr("TID") {
+        values.push((layer.field("TID", false), tid.to_string()));
+    }
+    for attribute in &object.children {
+        let mut found = Vec::new();
+        for child in &attribute.children {
+            collect(child, &mut found)?;
+        }
+        if !found.is_empty() && geometry.is_none() {
+            geometry = Some(combine(found));
+        } else if !attribute.children.is_empty() {
+            values.push((layer.field(&attribute.name, true), to_json(attribute).to_string()));
+        } else if let Some(reference) = attribute.attr("REF") {
+            values.push((layer.field(&attribute.name, false), reference.to_string()));
+        } else if !attribute.text.trim().is_empty() {
+            values.push((layer.field(&attribute.name, false), attribute.text.trim().to_string()));
+        }
+    }
+    layer.rows.push((geometry, values));
+    Ok(())
+}
+
+/// A geometry as the file gives it: a point, a line, or a surface as rings (outer first).
+enum Part {
+    Point(Coord),
+    Line(Vec<Coord>),
+    Surface(Vec<Vec<Coord>>),
+}
+
+/// Containers of geometry the INTERLIS geometry types wrap around `COORD`, `POLYLINE`, `SURFACE`.
+fn wraps_geometry(e: &Element) -> bool {
+    e.name.contains("GM_") || matches!(e.name.as_str(), "geometry" | "value" | "segments" | "sequence")
+}
+
+fn collect(e: &Element, out: &mut Vec<Part>) -> Result<()> {
+    match e.name.as_str() {
+        "COORD" => out.push(Part::Point(coord(e)?)),
+        "POLYLINE" => out.push(Part::Line(polyline(e)?)),
+        "SURFACE" => {
+            let mut rings = Vec::new();
+            for boundary in e.children.iter().filter(|c| c.name == "BOUNDARY") {
+                for line in boundary.children.iter().filter(|c| c.name == "POLYLINE") {
+                    rings.push(polyline(line)?);
+                }
+            }
+            if !rings.is_empty() {
+                out.push(Part::Surface(rings));
+            }
+        }
+        _ if wraps_geometry(e) => {
+            for child in &e.children {
+                collect(child, out)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn number(e: &Element, name: &str) -> Result<Option<f64>> {
+    match e.child_text(name).map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => t.parse().map(Some).map_err(|_| invalid(format!("{name} is not a number: {t}"))),
+        None => Ok(None),
+    }
+}
+
+fn coord(e: &Element) -> Result<Coord> {
+    let x = number(e, "C1")?.ok_or_else(|| invalid("COORD without C1"))?;
+    let y = number(e, "C2")?.ok_or_else(|| invalid("COORD without C2"))?;
+    Ok(match number(e, "C3")? {
+        Some(z) => Coord::xyz(x, y, z),
+        None => Coord::xy(x, y),
+    })
+}
+
+fn polyline(e: &Element) -> Result<Vec<Coord>> {
+    e.children
+        .iter()
+        .map(|c| match c.name.as_str() {
+            "COORD" => coord(c),
+            "ARC" => Err(invalid("ARC segments are not supported")),
+            other => Err(invalid(format!("unexpected {other} in POLYLINE"))),
+        })
+        .collect()
+}
+
+/// The geometry of the parts of one attribute: homogeneous parts as the multi-part type.
+fn combine(parts: Vec<Part>) -> Geometry {
+    let (mut points, mut lines, mut surfaces) = (Vec::new(), Vec::new(), Vec::new());
+    for part in parts {
+        match part {
+            Part::Point(c) => points.push(c),
+            Part::Line(l) => lines.push(l),
+            Part::Surface(mut rings) => {
+                let exterior = open_ring(rings.remove(0));
+                surfaces.push((exterior, rings.into_iter().map(open_ring).collect()));
+            }
+        }
+    }
+    let mut geometries = Vec::new();
+    match points.len() {
+        0 => {}
+        1 => geometries.push(Geometry::Point(points.remove(0))),
+        _ => geometries.push(Geometry::MultiPoint(points)),
+    }
+    if !lines.is_empty() {
+        geometries.push(Geometry::MultiLineString(lines));
+    }
+    if !surfaces.is_empty() {
+        geometries.push(Geometry::MultiPolygon(surfaces));
+    }
+    if geometries.len() == 1 { geometries.remove(0) } else { Geometry::GeometryCollection(geometries) }
+}
+
+/// An element as JSON: text, a reference as its `TID`, or an object whose repeated children
+/// become a list.
+fn to_json(e: &Element) -> Value {
+    if e.children.is_empty() {
+        return Value::String(e.attr("REF").map_or_else(|| e.text.trim().to_string(), str::to_string));
+    }
+    let mut map = Map::new();
+    for child in &e.children {
+        let value = to_json(child);
+        match map.get_mut(&child.name) {
+            None => {
+                map.insert(child.name.clone(), value);
+            }
+            Some(Value::Array(list)) => list.push(value),
+            Some(first) => *first = Value::Array(vec![first.take(), value]),
+        }
+    }
+    Value::Object(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const XTF: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION>
+<M.T><M.T.Persona TID="p1"><Nombre>Ana &amp; Co</Nombre></M.T.Persona>
+<M.T.Predio TID="a1">
+  <Numero>001</Numero>
+  <Propietario REF="p1"/>
+  <Direccion><M.Ext><Via>Calle 1</Via><Via>Calle 2</Via></M.Ext></Direccion>
+  <Geometria><ISO.GM_MultiSurface3D><geometry><ISO.GM_Surface3DListValue><value><SURFACE>
+    <BOUNDARY><POLYLINE><COORD><C1>0</C1><C2>0</C2><C3>5</C3></COORD><COORD><C1>10</C1><C2>0</C2><C3>5</C3></COORD>
+      <COORD><C1>10</C1><C2>10</C2><C3>5</C3></COORD><COORD><C1>0</C1><C2>0</C2><C3>5</C3></COORD></POLYLINE></BOUNDARY>
+    <BOUNDARY><POLYLINE><COORD><C1>1</C1><C2>1</C2><C3>5</C3></COORD><COORD><C1>2</C1><C2>1</C2><C3>5</C3></COORD>
+      <COORD><C1>2</C1><C2>2</C2><C3>5</C3></COORD><COORD><C1>1</C1><C2>1</C2><C3>5</C3></COORD></POLYLINE></BOUNDARY>
+  </SURFACE></value></ISO.GM_Surface3DListValue></geometry></ISO.GM_MultiSurface3D></Geometria>
+</M.T.Predio></M.T></DATASECTION></TRANSFER>"#;
+
+    #[test]
+    fn xtf_objects_become_one_layer_per_class_keeping_references_structures_and_surfaces() {
+        let layers = parse(XTF.as_bytes()).unwrap();
+        assert_eq!(layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["T.Persona", "T.Predio"]);
+        let persona = &layers[0].features[0];
+        assert_eq!(persona.attributes[1], FieldValue::Text("Ana & Co".into()));
+        let predio = &layers[1];
+        let names: Vec<&str> = predio.schema.fields().iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["TID", "Numero", "Propietario", "Direccion"]);
+        let row = &predio.features[0];
+        assert_eq!(row.attributes[2], FieldValue::Text("p1".into()));
+        assert_eq!(row.attributes[3], FieldValue::Text(r#"{"M.Ext":{"Via":["Calle 1","Calle 2"]}}"#.into()));
+        let Some(Geometry::MultiPolygon(polygons)) = &row.geometry else { panic!("expected a MultiPolygon") };
+        assert_eq!(polygons.len(), 1);
+        assert_eq!(polygons[0].0.0.len(), 3, "the closing vertex is dropped");
+        assert_eq!(polygons[0].1.len(), 1, "the second boundary is a hole");
+        assert_eq!(polygons[0].0.0[0].z, Some(5.0));
+    }
+
+    #[test]
+    fn xtf_arc_segments_are_refused() {
+        let xtf = r#"<TRANSFER><DATASECTION><M.T><M.T.A TID="1"><G><SURFACE><BOUNDARY><POLYLINE><ARC/></POLYLINE></BOUNDARY></SURFACE></G></M.T.A></M.T></DATASECTION></TRANSFER>"#;
+        assert!(parse(xtf.as_bytes()).is_err());
+    }
+}
