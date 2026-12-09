@@ -366,7 +366,9 @@ fn a_float32_nodata_beyond_its_range_is_none_on_sidecar_overviews() {
     .unwrap();
     let name = path.to_str().unwrap();
     add_overviews(name, &OverviewOptions { levels: vec![2], ..options() }).unwrap();
-    let source = LazyRaster::open(name).unwrap();
+    let mut source = LazyRaster::open(name).unwrap();
+    let read = source.read_window(Window::full(1, 1), &WindowOptions { bands: vec![1], overview: Some(0) }).unwrap();
+    assert_eq!(read.nodata(), None, "the overview read carries no nodata, not an infinity");
     assert_eq!(source.band_nodata(1), Some(1e39));
     assert_eq!(source.band_nodata_for_type(1, None), None);
     assert_eq!(source.band_nodata_for_type(1, Some(0)), None, "not the infinity 1e39 rounds to");
