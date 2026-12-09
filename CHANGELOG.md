@@ -1,5 +1,86 @@
 # Changelog
 
+## 0.13.0 (2026-12-08)
+
+### Breaking changes
+
+- **Breaking (Rust):** removed the `wbraster` dependency and its `terrio::wbraster` re-export.
+  Migrate `wbraster::*` imports to `terrio::raster::*` (including `terrio::raster::CrsInfo` and
+  `terrio::raster::RasterError`, or the crate-root re-exports `terrio::Raster`,
+  `terrio::RasterConfig`, and `terrio::DataType`). Minimal builds compiled without optional
+  feature gates (`sqlite`, `zarr`, `jp2`) now return `Error::Unsupported` for those drivers
+  instead of falling back to `wbraster` (#1567).
+- **Behavior:** the native GeoPackage writer no longer renames a field that has the name of the
+  primary key column (`fid`, ignoring case) when it cannot supply the keys (a non-integer field, or
+  integer values that are duplicated or null): the write now fails with `InvalidArgument`
+  (`InvalidArgumentError`, a `ValueError` subclass, in Python) naming the field, matching GDAL 3.12.
+  Pass `FID=<name>` to name the key column otherwise and keep the field (#1560).
+- **Behavior:** Zarr writes now validate `ZLIB_LEVEL`, `GZIP_LEVEL`, and `ZSTD_LEVEL` creation
+  options and refuse out-of-range or non-numeric values before creating anything, even when
+  `COMPRESS` is unset, matching GDAL 3.13.3; malformed levels were previously ignored (#1578).
+- The `--json-usage` catalog's `schema_version` is `0.1.28`, up from `0.1.27` in 0.12.0 (#1560).
+
+### Features
+
+- Zarr writes accept GDAL's `ZLIB_LEVEL` and `GZIP_LEVEL` (1–9, default 6; `COMPRESS=ZLIB` is
+  supported only in v2, not v3) and `ZSTD_LEVEL` (1–22, default 1) creation options across v2 and
+  v3, compressing with the chosen level (without the `libzstd` feature, or on WebAssembly even with
+  `libzstd` enabled, the pure-Rust encoder compresses `ZSTD_LEVEL` above 4 at level 4 while
+  recording the requested level) and recording it in array metadata as GDAL 3.13.3 writes it
+  (#1578).
+- Plain Python `terrio.convert` calls to a GeoTIFF or COG now stream inputs read by window
+  (GeoTIFF, JPEG 2000, PNG, JPEG, ERDAS Imagine, VRT, and raw layouts) a strip of rows at a time
+  via `terrio::open_raster_by_window`, matching `terrio convert`, keeping the input's mask and
+  leaving ungeoreferenced inputs without a geotransform (passing `srcwin` or `overview` skips the
+  strip path and reads the selected window into memory, so a full-extent `srcwin` can load the
+  entire raster). Under a cgroup or `RLIMIT_RSS` memory limit, streamed operations shrink strips to
+  a sixteenth of usable memory (at least 1 MiB, still whole block rows) and streamed GeoTIFF writes
+  flush and `fdatasync` regular files incrementally to reduce working memory and dirty page-cache
+  use (this reduces memory pressure rather than guaranteeing total memory stays under the cap)
+  (#1565).
+- Added the standalone `terrio-crs` WebAssembly/npm package (`js/crs`), exposing terrio's
+  coordinate reference system engine (`transformPoints`, `describeCrs`, `listCrs`, `crsToProjjson`,
+  `crsToProj4`, `crsToProj4Gdal`, `crsToWkt1Strict`, `registerGrid`, `takeWarnings`, `version`,
+  `epsgVersion`) along with `crs.json`, the catalog of 12,744 EPSG, ESRI, and IAU_2015 CRSs as
+  plain JSON (`terrio-crs/crs.json`). Published at the `terrio-crs` crate version once bootstrapped
+  on npm (#1574).
+- Terrio now owns its in-memory raster data model (`terrio::raster::*`) and legacy AIG, DTED,
+  GRASS ASCII, PCRaster, Surfer (`DSAA`/`DSRB`), and fallback Esri ASCII codecs directly, removing
+  the `wbraster` dependency and clearing all nine previously ignored RustSec advisories (from the
+  removed transitive `zip 8.6.0` and `ruzstd 0.8.3` crates) so `cargo audit` passes with zero
+  ignores (#1567).
+- GeoPackage outputs accept GDAL's `FID` layer creation option (`terrio convert --lco FID=gpkg_fid`,
+  `options={"FID": "gpkg_fid"}` in Python, `VectorWriteOptions::fid_column` in Rust) to choose the
+  primary key column name. Fields renamed because of a geometry-column or case-only collision now
+  emit a warning (`UserWarning` in Python) (#1560).
+
+### Fixes
+
+- `clip_vector` and `terrio vector-clip` return polygons lying wholly inside the clipping region
+  with all their vertices and preserve vertices sitting exactly on a clipped polygon's boundary
+  that are collinear with their neighbours, matching `gdal vector clip` (GDAL 3.13.3, GEOS)
+  (#1579).
+- Updated `geo` to `0.34.0` (sharing `rstar 0.14`) and bumped `heapless` (`0.9.4`), `rustix`
+  (`1.1.6`), and `pin-project-lite` (`0.2.19`), clearing 20 `cargo audit` warnings
+  (`RUSTSEC-2026-0574` through `RUSTSEC-2026-0582` in `heapless`, `RUSTSEC-2026-0486` in
+  `rustix`, and yanked `pin-project-lite 0.2.17`) (#1581).
+- Polygon reads and writes preserve consecutive copies of the first ring vertex, including
+  degenerate mesh faces. GeoPackage and FlatGeobuf now retain `[A, B, A, A]` and `[A, A, A]`
+  exactly rather than dropping their final point (#1563).
+- DTED reading and writing now use MIL-PRF-89020B 16-bit big-endian sign-magnitude elevation
+  encoding, the DTED writer computes MIL-PRF-89020B record checksums (readers do not validate
+  stored checksums), and Surfer ASCII/7 (`DSAA`/`DSRB`) readers apply cell-center georeferencing
+  matching GDAL 3.12 (except for single-cell DSAA axes without a PAM transform, where terrio
+  assigns unit spacing while GDAL leaves them unreferenced) (#1567).
+
+### Other changes
+
+- Added the `warped-vrt` case (single- and multi-threaded reads of a warped mosaic VRT) to the
+  performance matrix (#1564).
+- Updated the playground to `terrio-js` 0.12.0 (#1559), switched CI fixture downloads for
+  `proj-datumgrid-1.8.zip` to OSGeo's GitHub release asset (#1569), and removed the stale `tar`
+  entry from `js/build.mjs`'s `memory64` patch list (#1576).
+
 ## 0.12.0 (2026-12-06)
 
 ### Breaking changes
