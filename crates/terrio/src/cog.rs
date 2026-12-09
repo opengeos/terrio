@@ -2456,18 +2456,17 @@ impl LazyRaster {
         }
     }
 
-    /// A band's nodata value (numbered from 1) at full resolution or of an overview, as the band's
-    /// data type holds it, as GDAL reports it.
+    /// A band's nodata value (numbered from 1) at full resolution or of an overview, as a sample of
+    /// the band's data type holds it: the value to compare the band's pixels, widened to `f64`, with.
     ///
     /// A Float32 band whose tag declares `-9999.9` holds `-9999.900390625` in its pixels: this
-    /// returns that value, so comparing it with the band's pixels widened to `f64` finds them.
-    /// For an integer band, `None` when the declared value is not an integer the type holds.
+    /// returns that value, where [`Self::band_nodata`] returns `-9999.9`, which no pixel equals.
+    /// `None` when the band has no nodata, or when no sample of its type holds the declared
+    /// value: a fraction or an out-of-range value for an integer type, or a finite value beyond the
+    /// Float32 range for a Float32 band. For 64-bit integer types the value is the declared `f64`,
+    /// so a nodata beyond 2^53 in magnitude is only as exact as its `f64` declaration.
     pub fn band_nodata_for_type(&self, band: usize, overview: Option<usize>) -> Option<f64> {
-        if band == 0 || band > self.band_count() {
-            return None;
-        }
-        let declared = self.level_band_nodata(&[band], overview).into_iter().next().flatten()?;
-        nodata_for_data_type(declared, self.band_data_type(band))
+        self.level_band_nodata_for_type(&[band], overview).into_iter().next().flatten()
     }
 
     /// [`Self::level_band_nodata`], each value as its band's data type holds it (see
@@ -2485,9 +2484,13 @@ impl LazyRaster {
             .collect()
     }
 
-    /// A band's nodata value (numbered from 1) as `f32`, rounded to the band's data type first
-    /// (see [`Self::band_nodata_for_type`]): for Float32 bands, the value their pixels hold.
+    /// A Float32 band's nodata value (numbered from 1) as `f32`, the value its pixels hold (see
+    /// [`Self::band_nodata_for_type`]), for callers that hold Float32 planes. `None` for a band of
+    /// any other type, whose nodata an `f32` may not hold exactly.
     pub fn band_nodata_f32(&self, band: usize, overview: Option<usize>) -> Option<f32> {
+        if self.band_data_type(band) != DataType::F32 {
+            return None;
+        }
         self.band_nodata_for_type(band, overview).map(|v| v as f32)
     }
 
@@ -4616,11 +4619,12 @@ impl TiffRaster {
 /// or one row when a row is larger.
 const STRIP_ROWS_BYTES: usize = 8 << 20;
 
-/// A declared nodata value as a band of `dt` holds it, as GDAL reports it: rounded to Float32, as
-/// it is for Float64, and for integer types only an integer the type holds.
+/// A declared nodata value as a sample of `dt` holds it: for Float32, rounded to Float32, and
+/// `None` for a finite value beyond the Float32 range (which would round to an infinity, a real
+/// pixel value); for Float64, unchanged; for an integer type, only an integer the type holds.
 pub(crate) fn nodata_for_data_type(value: f64, dt: DataType) -> Option<f64> {
     match dt {
-        DataType::F32 => Some(f64::from(value as f32)),
+        DataType::F32 => Some(value as f32).filter(|held| held.is_finite() || !value.is_finite()).map(f64::from),
         DataType::F64 => Some(value),
         _ if !value.is_finite() || value.fract() != 0.0 => None,
         DataType::U8 => (0.0..=f64::from(u8::MAX)).contains(&value).then_some(value),
@@ -7526,13 +7530,45 @@ mod tests {
         let pixels = r.read_window(Window::full(4, 4), &WindowOptions::default()).unwrap().raster.data.to_f64_vec();
         assert!(pixels.iter().all(|&v| v == held), "the pixels hold the rounded value");
 
+        let path = dir.path().join("float32_overviews.tif");
+        let ds = crate::ops::build_raster(
+            grid(32, 32),
+            vec![vec![-9999.9; 1024]],
+            DataType::F32,
+            Some(-9999.9),
+            &srs,
+            crate::ops::convert_value,
+        )
+        .unwrap();
+        let options = crate::RasterWriteOptions { tile_size: Some(16), overviews: vec![2], ..Default::default() };
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
+        let mut r = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        let (w, h) = r.overviews()[0];
+        assert_eq!(r.band_nodata_for_type(1, Some(0)), Some(held), "an overview's nodata as its samples hold it");
+        assert_eq!(r.level_band_nodata_for_type(&[1], Some(0)), vec![Some(held)]);
+        assert_eq!(r.band_nodata_f32(1, Some(0)), Some(-9999.9_f32));
+        let pixels =
+            r.read_window(Window::full(w, h), &WindowOptions { bands: vec![], overview: Some(0) }).unwrap().raster.data.to_f64_vec();
+        assert!(pixels.iter().all(|&v| v == held), "the overview's pixels hold the rounded value");
+
         let mut ints =
             crate::ops::build_raster(grid(2, 1), vec![vec![1., 2.]; 3], DataType::I16, None, &srs, crate::ops::convert_value).unwrap();
         ints.band_nodata = vec![Some(-9999.), Some(1.5), Some(40000.)];
         let r = LazyRaster::from(ints);
         assert_eq!(r.level_band_nodata_for_type(&[1, 2, 3], None), vec![Some(-9999.), None, None]);
+        assert_eq!(r.band_nodata_f32(1, None), None, "an Int16 band's nodata is not given as f32");
+
+        let mut wide =
+            crate::ops::build_raster(grid(2, 1), vec![vec![1., 2.]], DataType::I32, None, &srs, crate::ops::convert_value).unwrap();
+        wide.band_nodata = vec![Some(16_777_217.)];
+        let r = LazyRaster::from(wide);
+        assert_eq!(r.band_nodata_for_type(1, None), Some(16_777_217.));
+        assert_eq!(r.band_nodata_f32(1, None), None, "an f32 would hold 16777216");
 
         assert_eq!(nodata_for_data_type(-3.402_823_5e38, DataType::F32), Some(f64::from(f32::MIN)));
+        assert_eq!(nodata_for_data_type(1e39, DataType::F32), None, "beyond Float32: no sample holds it");
+        assert_eq!(nodata_for_data_type(-1e39, DataType::F32), None);
+        assert_eq!(nodata_for_data_type(f64::INFINITY, DataType::F32), Some(f64::INFINITY));
         assert!(nodata_for_data_type(f64::NAN, DataType::F32).is_some_and(f64::is_nan));
         assert_eq!(nodata_for_data_type(-9999.9, DataType::F64), Some(-9999.9));
         assert_eq!(nodata_for_data_type(255., DataType::U8), Some(255.));
