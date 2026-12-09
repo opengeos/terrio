@@ -2239,11 +2239,12 @@ dependencies = [
 
 [[package]]
 name = "rust-hdf5"
-version = "0.7.16"
+version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf2c37ca635ade111281dabd624ae8f5cacebd9364e89eb9e7d70be612d3dbb1"
+checksum = "d99fbda3a08597b27aa91e5e78d6f71a7eb406263bcee3f9b5521b2a39f9f20f"
 dependencies = [
  "flate2",
+ "libc",
  "zlib-rs",
 ]
 
@@ -2724,6 +2725,16 @@ name = "terrio-crs-js"
 version = "0.3.2"
 dependencies = [
  "js-sys",
+ "terrio-crs",
+ "terrio-crs-js-bindings",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "terrio-crs-js-bindings"
+version = "0.13.0"
+dependencies = [
+ "js-sys",
  "serde",
  "serde_json",
  "terrio-crs",
@@ -2741,6 +2752,7 @@ dependencies = [
  "serde",
  "serde_json",
  "terrio",
+ "terrio-crs-js-bindings",
  "terrio-js-fetch",
  "wasm-bindgen",
  "wasm-bindgen-futures",

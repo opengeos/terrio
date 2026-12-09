@@ -11,7 +11,7 @@ LICENSE-THIRD-PARTY.md`, from `about.toml`.
 ## Overview
 
 - Apache License 2.0 (257)
-- MIT License (75)
+- MIT License (76)
 - ISC License (20)
 - BSD 3-Clause "New" or "Revised" License (15)
 - BSD 2-Clause "Simplified" License (9)
@@ -9474,7 +9474,7 @@ licenses of the Rust crates terrio is built with.
 
 Used by:
 
-- [rust-hdf5 0.7.16](https://github.com/physwkim/rust-hdf5)
+- [rust-hdf5 0.8.4](https://github.com/physwkim/rust-hdf5)
 
 ```text
 MIT License
@@ -9508,6 +9508,7 @@ Used by:
 - terrio-js (terrio's own crate)
 - terrio-js-cog (terrio's own crate)
 - terrio-crs-js (terrio's own crate)
+- terrio-crs-js-bindings (terrio's own crate)
 - terrio-js-fetch (terrio's own crate)
 - terrio-js-geoparquet (terrio's own crate)
 - terrio-js-zarr (terrio's own crate)

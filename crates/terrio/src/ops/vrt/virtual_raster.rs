@@ -2795,6 +2795,26 @@ mod tests {
         HashMap::from([("source.tif".into(), LazyRaster::from(raster()))])
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn relative_vrt_reads_back_through_mixed_separator_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("unit");
+        let library = unit.join("library");
+        let out = unit.join("out");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        crate::write_raster_dataset(&raster(), library.join("a.tif").to_str().unwrap(), &Default::default()).unwrap();
+        let source = "<SimpleSource><SourceFilename relativeToVRT=\"1\">../library/a.tif</SourceFilename><SourceBand>1</SourceBand>\
+            <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"5\" ySize=\"5\"/><DstRect xOff=\"0\" yOff=\"0\" xSize=\"5\" ySize=\"5\"/></SimpleSource>";
+        std::fs::write(out.join("c.vrt"), document(&format!("<VRTRasterBand dataType=\"Float64\">{source}</VRTRasterBand>"))).unwrap();
+        // A forward-slash root joined to a backslash tail, as callers build when they append a native
+        // relative path to a normalized directory.
+        let mixed = format!(r"{}\out\c.vrt", unit.to_string_lossy().replace('\\', "/"));
+        let mut lazy = LazyRaster::open(&mixed).unwrap();
+        assert_eq!(lazy.read().unwrap().raster.data.to_f64_vec(), raster().raster.data.to_f64_vec());
+    }
+
     #[cfg(remote)]
     #[test]
     fn remote_vrt_refuses_local_sources() {

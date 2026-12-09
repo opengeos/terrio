@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "python", "js", "js/fetch", "js/zarr", "js/cog", "js/geoparquet", "js/crs"]
+members = ["crates/*", "python", "js", "js/fetch", "js/zarr", "js/cog", "js/geoparquet", "js/crs-bindings", "js/crs"]
 
 [workspace.package]
 version = "0.13.0"
@@ -75,7 +75,7 @@ zrip = { version = "0.8.25", default-features = false, features = ["std", "simd"
 netcdf-reader = { version = "0.13.0", default-features = false, features = ["netcdf4"] }
 hdf5-reader = { version = "0.13.0", default-features = false }
 # Native incremental NetCDF-4 encoding, with pure-Rust DEFLATE only.
-rust-hdf5 = { version = "=0.7.16", default-features = false, features = ["deflate", "threadsafe"] }
+rust-hdf5 = { version = "=0.8.4", default-features = false, features = ["deflate", "threadsafe"] }
 # HEC-RAS geometry and plan HDF files (the `hecras` feature): the read-only engine behind
 # ras-commander. It owns every HEC-RAS rule; terrio's driver only translates its values.
 ras-commander-fast-hdf = { version = "0.5.0", default-features = false, features = ["hdf", "mesh", "results"] }
