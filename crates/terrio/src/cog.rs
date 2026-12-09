@@ -47,6 +47,40 @@ const MAX_IMAGES: usize = 256;
 /// sparse block (and at most 64 KiB); SparseBlockReader also clips refills at block boundaries,
 /// so read-ahead cannot announce a following block that the decoder never requests.
 const SPARSE_BUFFER_BYTES: usize = 64 * 1024;
+/// Batching thresholds for amortizing global block-cache lock acquisitions on multi-chunk reads.
+const CACHE_LOOKUP_BATCH_CHUNKS: usize = 256;
+const CACHE_INSERT_BATCH_CHUNKS: usize = 64;
+const CACHE_INSERT_BATCH_BYTES: usize = 2 << 20;
+
+/// Buffers decoded chunks for batched insertion into [`crate::block_cache`] so reads flush at
+/// most once per [`CACHE_INSERT_BATCH_CHUNKS`] chunks or [`CACHE_INSERT_BATCH_BYTES`] bytes.
+struct CacheInsertBatch {
+    handle: u64,
+    ifd: usize,
+    pending: Vec<(u32, tiff::decoder::DecodingResult, (usize, usize))>,
+    pending_bytes: usize,
+}
+
+impl CacheInsertBatch {
+    fn new(handle: u64, ifd: usize) -> Self {
+        Self { handle, ifd, pending: Vec::new(), pending_bytes: 0 }
+    }
+
+    fn push(&mut self, idx: u32, samples: tiff::decoder::DecodingResult, dims: (usize, usize)) {
+        self.pending_bytes += crate::block_cache::samples_bytes(&samples);
+        self.pending.push((idx, samples, dims));
+        if self.pending.len() >= CACHE_INSERT_BATCH_CHUNKS || self.pending_bytes >= CACHE_INSERT_BATCH_BYTES {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.pending.is_empty() {
+            crate::block_cache::insert_many(self.handle, self.ifd, &mut self.pending);
+            self.pending_bytes = 0;
+        }
+    }
+}
 
 /// The most chunks a single prefetch collects.
 ///
@@ -1159,7 +1193,10 @@ impl LazyRaster {
             let local = vfs::resolve(path)?;
             let file = local.path().to_path_buf();
             Ok::<_, Error>((
-                Source::File(crate::vfs::NearSeek::new(crate::geotiff::FileCursor::new(std::fs::File::open(&file)?))),
+                Source::File(crate::vfs::NearSeek::with_capacity(
+                    crate::geotiff::LOCAL_READ_BUFFER_BYTES,
+                    crate::geotiff::FileCursor::new(std::fs::File::open(&file)?),
+                )),
                 Some(local),
                 Some(file),
             ))
@@ -1171,9 +1208,14 @@ impl LazyRaster {
                 (Source::Http(crate::http::RangeReader::open(&remote)?), None, None)
             }
             Location::Local(p) if !p.is_file() => return Ok(None),
-            Location::Local(p) => {
-                (Source::File(crate::vfs::NearSeek::new(crate::geotiff::FileCursor::new(std::fs::File::open(p)?))), None, Some(p.clone()))
-            }
+            Location::Local(p) => (
+                Source::File(crate::vfs::NearSeek::with_capacity(
+                    crate::geotiff::LOCAL_READ_BUFFER_BYTES,
+                    crate::geotiff::FileCursor::new(std::fs::File::open(p)?),
+                )),
+                None,
+                Some(p.clone()),
+            ),
             // A member of a zip archive, stored or seek-optimized: read in place, without
             // extracting the archive (remote archives by range requests).
             #[cfg(not(target_family = "wasm"))]
@@ -1197,7 +1239,7 @@ impl LazyRaster {
         let mut t = TiffRaster::new::<true>(source, local, limits)?;
         t.files.push(path.to_string());
         if let Location::Local(p) = &loc
-            && t.tags.apply_sidecar_crs(p)
+            && Arc::make_mut(&mut t.tags).apply_sidecar_crs(p)
         {
             t.levels[0].has_color_table = !t.tags.color_table.is_empty();
             t.files.push(format!("{path}.aux.xml"));
@@ -3476,7 +3518,7 @@ struct Level {
     tables: Option<Arc<ChunkTables>>,
     /// How the image's chunks are decoded, settled by the level's first window read that gets to
     /// decoding: `Some(None)` when the `tiff` crate decodes them itself.
-    codec: Option<Option<crate::tiff_codecs::ChunkCodec>>,
+    codec: Option<Option<Arc<crate::tiff_codecs::ChunkCodec>>>,
     /// How the image's chunks are stored, read by the level's first window read.
     storage: Option<Storage>,
     /// Cached GDAL RESAMPLING metadata, including absence, for repeated selection.
@@ -3497,7 +3539,7 @@ struct Storage {
 
 struct TiffRaster {
     decoder: Decoder<PatchedReader<Source>>,
-    tags: GeoTags,
+    tags: Arc<GeoTags>,
     /// The bands reported: the samples per pixel, or 4 for CMYK read as RGBA.
     bands: usize,
     /// The samples per pixel of the file's images.
@@ -3550,7 +3592,7 @@ struct TiffRaster {
     cache_handle: u64,
     /// The decoders that decode chunks in parallel, kept between window reads (see
     /// [`crate::geotiff::DecoderPool`]).
-    workers: crate::geotiff::DecoderPool<PatchedReader<Source>>,
+    workers: Arc<crate::geotiff::DecoderPool<PatchedReader<Source>>>,
 }
 
 impl Drop for TiffRaster {
@@ -3626,7 +3668,8 @@ pub(crate) fn open_ovr(
         return Ok(None);
     }
     let Ok(file) = std::fs::File::open(path) else { return Ok(None) };
-    let source = Source::File(crate::vfs::NearSeek::new(crate::geotiff::FileCursor::new(file)));
+    let source =
+        Source::File(crate::vfs::NearSeek::with_capacity(crate::geotiff::LOCAL_READ_BUFFER_BYTES, crate::geotiff::FileCursor::new(file)));
     let mut ovr = match TiffRaster::new::<true>(source, None, limits()?) {
         Ok(ovr) => ovr,
         Err(error) if error.is_resource_refusal() => return Err(error),
@@ -3639,7 +3682,7 @@ pub(crate) fn open_ovr(
     crate::declared::check(first.width, first.height, ovr.bands, ovr.data_type, ovr.complex)?;
     ovr.file = Some(path.to_path_buf());
     ovr.files.push(path.to_string_lossy().into_owned());
-    if ovr.tags.apply_sidecar_crs(path) {
+    if Arc::make_mut(&mut ovr.tags).apply_sidecar_crs(path) {
         ovr.files.push(format!("{}.aux.xml", path.display()));
     }
     Ok(Some(LazyRaster {
@@ -3782,7 +3825,7 @@ impl TiffRaster {
         let planar = dec.find_tag_unsigned::<u16>(Tag::PlanarConfiguration).map_err(tiff_err)? == Some(2);
         Ok(Self {
             decoder: dec,
-            tags,
+            tags: Arc::new(tags),
             bands,
             samples,
             alpha,
@@ -3808,7 +3851,7 @@ impl TiffRaster {
             ovr_mask: None,
             ovr_mask_pending: false,
             cache_handle: crate::block_cache::new_handle(),
-            workers: Default::default(),
+            workers: Arc::new(Default::default()),
         })
     }
 
@@ -4227,14 +4270,22 @@ impl TiffRaster {
         // count and codec): the output holds them, and the cache would double the read's memory.
         let whole = whole_uncached && blocks_beyond_one && w == Window::full(lw, lh) && (planar || bands.iter().copied().eq(1..=spp));
         let keep = caching && !whole;
-        let mut misses: Vec<u32> = Vec::new();
-        crate::dataset::fallible::reserve(&mut misses, wanted.len(), what)?;
-        for &idx in &wanted {
-            match caching.then(|| crate::block_cache::get(handle, ifd, idx)).flatten() {
-                Some(cached) => place_decoded(&mut out, &cached.samples, cached.dims, &targets[&idx], w, spp)?,
-                None => misses.push(idx),
+        let mut misses: Vec<u32> = if caching {
+            let mut misses = Vec::new();
+            crate::dataset::fallible::reserve(&mut misses, wanted.len(), what)?;
+            let mut hits = Vec::new();
+            crate::dataset::fallible::reserve(&mut hits, wanted.len().min(CACHE_LOOKUP_BATCH_CHUNKS), what)?;
+            for slice in wanted.chunks(CACHE_LOOKUP_BATCH_CHUNKS) {
+                hits.clear();
+                crate::block_cache::get_many(handle, ifd, slice, &mut hits, &mut misses);
+                for (idx, cached) in hits.drain(..) {
+                    place_decoded(&mut out, &cached.samples, cached.dims, &targets[&idx], w, spp)?;
+                }
             }
-        }
+            misses
+        } else {
+            wanted
+        };
         if misses.is_empty() {
             return Ok(out);
         }
@@ -4316,7 +4367,7 @@ impl TiffRaster {
         dec.inner().get_ref().prefetch(&ranges)?;
         drop(ranges);
         // More decoders over the file: local, in memory, in a zip archive or remote.
-        let (tags, limits) = (&self.tags, self.limits);
+        let (tags, limits) = (self.tags.clone(), self.limits);
         let source = match dec.inner().get_ref() {
             Source::File(f) => Some(Reopened::File(f.get_ref().clone())),
             Source::Memory(m) => Some(Reopened::Memory(m.get_ref().clone())),
@@ -4333,15 +4384,17 @@ impl TiffRaster {
             #[cfg(remote)]
             Source::Http(_) => None,
         };
-        let reopen = source.map(|source| {
-            move || -> Result<Decoder<PatchedReader<Source>>> {
+        let extra_overhead = if matches!(source, Some(Reopened::File(_))) { crate::geotiff::LOCAL_READ_BUFFER_BYTES as u64 } else { 0 };
+        let reopen: Option<crate::geotiff::Reopen<PatchedReader<Source>>> = source.map(|source| {
+            let tags = tags.clone();
+            Arc::new(move || -> Result<Decoder<PatchedReader<Source>>> {
                 // The `tiff` crate's limits bounded by the file's size, as for the first decoder.
                 let (s, len) = match &source {
                     Reopened::File(file) => {
                         let mut file = file.clone();
                         file.seek(SeekFrom::Start(0))?;
                         let len = file.len()?;
-                        (Source::File(crate::vfs::NearSeek::new(file)), len)
+                        (Source::File(crate::vfs::NearSeek::with_capacity(crate::geotiff::LOCAL_READ_BUFFER_BYTES, file)), len)
                     }
                     Reopened::Memory(bytes) => (Source::Memory(std::io::Cursor::new(bytes.clone())), bytes.as_ref().len() as u64),
                     Reopened::Zip(member) => {
@@ -4362,31 +4415,44 @@ impl TiffRaster {
                         (s, r.len())
                     }
                 };
-                Ok(Decoder::new(PatchedReader::new(s, tags)).map_err(tiff_err)?.with_limits(limits.tiff_within(len)))
-            }
+                Ok(Decoder::new(PatchedReader::new(s, &tags)).map_err(tiff_err)?.with_limits(limits.tiff_within(len)))
+            }) as crate::geotiff::Reopen<PatchedReader<Source>>
         });
-        let reopen = reopen.as_ref().map(|f| f as crate::geotiff::Reopen<PatchedReader<Source>>);
         // The compressions the `tiff` crate does not decode (alone), with the same limit: the
         // level's codec is made once, with the level's tables, and kept, as is the lack of one.
         let codec = &mut self.levels[level].codec;
         if codec.is_none() {
-            *codec = Some(crate::tiff_codecs::ChunkCodec::new(dec, limits.chunk_bytes, Some(tables.clone())).map_err(tiff_err)?);
+            *codec =
+                Some(crate::tiff_codecs::ChunkCodec::new(dec, limits.chunk_bytes, Some(tables.clone())).map_err(tiff_err)?.map(Arc::new));
         }
         let codec = codec.as_ref().and_then(Option::as_ref);
         let pool = Some(&self.workers);
+        let err_arc: Arc<dyn Fn(tiff::TiffError) -> Error + Send + Sync> = Arc::new(tiff_err);
+        let can_reopen = reopen.is_some();
         let mut decode = |place: &mut PlaceChunk| {
-            crate::geotiff::decode_chunks(dec, reopen, pool, ifd, &misses, codec, limits.chunk_bytes, &tiff_err, place)
+            crate::geotiff::decode_chunks(
+                dec,
+                reopen.clone(),
+                pool,
+                extra_overhead,
+                ifd,
+                &misses,
+                codec,
+                limits.chunk_bytes,
+                err_arc.clone(),
+                place,
+            )
         };
         // Many pixel-interleaved bands: one thread cannot copy the chunks out as fast as several
         // decode them, so groups of bands are copied on threads of their own.
         // Not when this thread decodes them all (no decoders over the file).
-        let groups = if planar || reopen.is_none() { 1 } else { copy_groups(bands.len(), misses.len()) };
+        let groups = if planar || !can_reopen { 1 } else { copy_groups(bands.len(), misses.len()) };
         // A grouped path has already settled pool startup against set_max_threads. Check the
         // cap after that race: pool codecs can occupy the entire cap while decoding a chunk.
         #[cfg(not(target_family = "wasm"))]
         let groups = if groups > 1
             && (crate::par::explicit_thread_limit().is_some() || crate::par::scoped_thread_limit().is_some())
-            && codec.is_some_and(crate::tiff_codecs::ChunkCodec::uses_cpu_pool)
+            && codec.is_some_and(|c| c.uses_cpu_pool())
         {
             1
         } else {
@@ -4399,13 +4465,17 @@ impl TiffRaster {
                 return Ok(out);
             }
         }
+        let mut insert_batch = keep.then(|| CacheInsertBatch::new(handle, ifd));
         decode(&mut |(idx, chunk, dims)| {
             place_decoded(&mut out, &chunk, dims, &targets[&idx], w, spp)?;
-            if keep {
-                crate::block_cache::insert(handle, ifd, idx, chunk, dims);
+            if let Some(batch) = insert_batch.as_mut() {
+                batch.push(idx, chunk, dims);
             }
             Ok(())
         })?;
+        if let Some(mut batch) = insert_batch {
+            batch.flush();
+        }
         Ok(out)
     }
 
@@ -4787,15 +4857,19 @@ fn place_in_groups<T: ChunkSamples>(
             let copy = move || -> Result<()> {
                 #[cfg(test)]
                 let _live = crate::geotiff::LiveWorker::enter_copy();
+                let mut insert_batch = cached.map(|(handle, ifd)| CacheInsertBatch::new(handle, ifd));
                 for chunk in rx {
                     let (idx, samples, (dw, dh)) = &*chunk;
                     let vals = T::of(samples)?.ok_or_else(|| Error::InvalidData("TIFF chunks differ in sample type".into()))?;
                     for &(x0, y0, _) in &targets[idx] {
                         place(part, &vals, &ChunkGeom { x0, y0, dw: *dw, dh: *dh, spp }, w, &map);
                     }
-                    if let (Some((handle, ifd)), Some((idx, samples, dims))) = (cached, Arc::into_inner(chunk)) {
-                        crate::block_cache::insert(handle, ifd, idx, samples, dims);
+                    if let (Some(batch), Some((idx, samples, dims))) = (insert_batch.as_mut(), Arc::into_inner(chunk)) {
+                        batch.push(idx, samples, dims);
                     }
+                }
+                if let Some(mut batch) = insert_batch {
+                    batch.flush();
                 }
                 Ok(())
             };
@@ -6077,7 +6151,7 @@ mod tests {
         // A budget of its own: the readers of the tests running alongside close none of its decoders.
         match &mut reader.inner {
             Inner::Tiff(t) => {
-                t.workers = crate::geotiff::DecoderPool::sharing(Box::leak(Box::new(crate::geotiff::SpareDecoders::new(1 << 20))))
+                t.workers = Arc::new(crate::geotiff::DecoderPool::sharing(Box::leak(Box::new(crate::geotiff::SpareDecoders::new(1 << 20)))))
             }
             _ => panic!("a GeoTIFF reader"),
         }
@@ -6127,7 +6201,7 @@ mod tests {
             .map(|_| {
                 let mut r = LazyRaster::open(path).unwrap();
                 match &mut r.inner {
-                    Inner::Tiff(t) => t.workers = crate::geotiff::DecoderPool::sharing(spares),
+                    Inner::Tiff(t) => t.workers = Arc::new(crate::geotiff::DecoderPool::sharing(spares)),
                     _ => panic!("a GeoTIFF reader"),
                 }
                 r
@@ -6140,8 +6214,9 @@ mod tests {
             };
             readers.iter().map(of).collect()
         };
-        // What one spare decoder counts for: the fixed part and the tables of 6 x 6 tiles.
-        let each = crate::geotiff::SPARE_DECODER_OVERHEAD + 16 * 36;
+        // What one spare decoder counts for: the fixed part, its 64 KiB local NearSeek read
+        // buffer, and the tables of 6 x 6 tiles.
+        let each = crate::geotiff::SPARE_DECODER_OVERHEAD + crate::geotiff::LOCAL_READ_BUFFER_BYTES as u64 + 16 * 36;
         let w = Window::new(1, 2, 90, 90);
         let fresh = read_f64(&mut LazyRaster::open(path).unwrap(), w, &[1], None);
         for _ in 0..3 {
@@ -6251,7 +6326,7 @@ mod tests {
         // Force the next read to reopen workers rather than reuse cached decoders.
         static SPARES: crate::geotiff::SpareDecoders = crate::geotiff::SpareDecoders::new(0);
         if let Inner::Tiff(t) = &mut r.inner {
-            t.workers = crate::geotiff::DecoderPool::sharing(&SPARES);
+            t.workers = Arc::new(crate::geotiff::DecoderPool::sharing(&SPARES));
         }
         file.trim(0);
         let before = header_fetches.get();
@@ -6946,7 +7021,10 @@ mod tests {
         let path = dir.path().join("tiled.tif");
         write_tiled_tiff(&path, (64, 64, 1), sequence(DataType::U8, 64 * 64, 1), &[]);
         let file = std::fs::File::open(&path).unwrap();
-        let source = Source::File(crate::vfs::NearSeek::new(crate::geotiff::FileCursor::new(file)));
+        let source = Source::File(crate::vfs::NearSeek::with_capacity(
+            crate::geotiff::LOCAL_READ_BUFFER_BYTES,
+            crate::geotiff::FileCursor::new(file),
+        ));
         let mut r = TiffRaster::new::<true>(source, None, TiffReadLimits::default()).unwrap();
         // A window: a whole read would keep no chunk.
         r.read_samples(0, Window::new(0, 0, 16, 16), &[1], true).unwrap();
