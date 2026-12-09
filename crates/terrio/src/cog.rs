@@ -382,6 +382,10 @@ pub(crate) trait WindowSource: Send + Sync {
     fn overview_band_nodata(&self, _overview: usize, _bands: &[usize], _base: &RasterDataset) -> Option<Vec<Option<f64>>> {
         None
     }
+    /// The exact integer of a native 64-bit TIFF nodata tag (see [`LazyRaster::band_integer_nodata`]).
+    fn band_integer_nodata(&self, _band: usize, _overview: Option<usize>) -> Option<i128> {
+        None
+    }
     /// Native TIFF overview identity: whether external, and the original IFD index (GDAL 3.13.3).
     fn tiff_overview_ifd(&self, _overview: usize) -> Option<(bool, usize)> {
         None
@@ -598,6 +602,9 @@ impl WindowSource for SharedRaster {
     }
     fn overview_band_nodata(&self, overview: usize, bands: &[usize], _base: &RasterDataset) -> Option<Vec<Option<f64>>> {
         Some(self.lock().ok()?.level_band_nodata(bands, Some(overview)))
+    }
+    fn band_integer_nodata(&self, band: usize, overview: Option<usize>) -> Option<i128> {
+        self.lock().ok()?.band_integer_nodata(band, overview)
     }
     fn tiff_overview_ifd(&self, overview: usize) -> Option<(bool, usize)> {
         self.lock().ok()?.tiff_overview_ifd(overview)
@@ -1533,7 +1540,12 @@ impl LazyRaster {
         {
             return ovr.reader.lock().ok()?.band_integer_nodata(band, idx);
         }
-        let Inner::Tiff(tiff) = &self.inner else { return None };
+        let tiff = match &self.inner {
+            Inner::Tiff(tiff) => tiff,
+            // A shared handle asks the raster it shares.
+            Inner::Source(_, source) => return source.band_integer_nodata(band, overview),
+            Inner::Memory(_) => return None,
+        };
         let tags = tiff.tags_at_level(overview.map_or(0, |i| i + 1));
         if tags.band_nodata.iter().any(|(b, _)| *b == band) { None } else { tags.integer_nodata }
     }
@@ -7611,10 +7623,15 @@ mod tests {
             assert_eq!(at.len(), 1, "{dt:?}: one GDAL_NODATA tag");
             bytes[at[0]..at[0] + max.len()].copy_from_slice(max.as_bytes());
             std::fs::write(&path, bytes).unwrap();
-            let r = LazyRaster::open(path.to_str().unwrap()).unwrap();
+            let mut r = LazyRaster::open(path.to_str().unwrap()).unwrap();
             assert_eq!(r.band_integer_nodata(1, None), Some(max.parse::<i128>().unwrap()), "{dt:?}: the patched tag is read");
             assert_eq!(r.band_nodata_for_type(1, None), Some(max_f64), "{dt:?}: the type holds its maximum");
             assert_eq!(r.level_band_nodata_for_type(&[1], None), vec![Some(max_f64)]);
+            let alias = r.shared();
+            for handle in [&r, &alias] {
+                assert_eq!(handle.band_nodata_for_type(1, None), Some(max_f64), "{dt:?}: shared handles keep the exact tag");
+                assert_eq!(handle.level_band_nodata_for_type(&[1], None), vec![Some(max_f64)]);
+            }
         }
     }
 
