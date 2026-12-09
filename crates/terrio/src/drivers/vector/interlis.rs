@@ -44,6 +44,9 @@ pub(crate) fn read(path: &str) -> Result<Vec<Layer>> {
     parse(std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?))
 }
 
+/// A feature being collected: its geometry and its values by field index.
+type Row = (Option<Geometry>, Vec<(usize, String)>);
+
 /// A layer being collected: its fields as they appear, and its rows.
 #[derive(Default)]
 struct Collected {
@@ -51,7 +54,7 @@ struct Collected {
     /// The field names, and whether any value is a structure (JSON).
     fields: Vec<(String, bool)>,
     index: HashMap<String, usize>,
-    rows: Vec<(Option<Geometry>, Vec<(usize, String)>)>,
+    rows: Vec<Row>,
 }
 
 impl Collected {
