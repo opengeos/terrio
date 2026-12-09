@@ -2481,7 +2481,10 @@ impl LazyRaster {
     /// whether the type holds the value (`18446744073709551615` for UInt64 does), but the value
     /// returned is an `f64`, so a nodata beyond 2^53 in magnitude is the nearest `f64`: comparing
     /// `f64` pixel values with it also matches pixels one or more integers away from the nodata.
-    /// Compare 64-bit samples with such a nodata as integers. A NaN nodata is returned as NaN,
+    /// Compare 64-bit samples with such a nodata as integers. Only a native TIFF tag keeps the exact
+    /// integer: a 64-bit nodata from other metadata (a PAM `NoDataValue`, a VRT) is its `f64`, so
+    /// one that rounds to 2^64 (UInt64) or 2^63 (Int64), such as the type's maximum, is `None`.
+    /// A NaN nodata is returned as NaN,
     /// which no pixel equals: find those pixels with `f64::is_nan` rather than `==`.
     pub fn band_nodata_for_type(&self, band: usize, overview: Option<usize>) -> Option<f64> {
         self.level_band_nodata_for_type(&[band], overview).into_iter().next().flatten()
@@ -7687,7 +7690,12 @@ mod tests {
             (DataType::I64, 1_000_000_000_000_000_000_f64, "9223372036854775807", 9_223_372_036_854_775_808.0),
         ] {
             let path = dir.path().join(format!("{dt:?}.tif"));
-            let ds = typed_nodata_raster(2, 1, 1, dt, Some(written), 1.);
+            let mut ds = typed_nodata_raster(2, 1, 1, dt, Some(written), 1.);
+            // The type's maximum, then the next integer down, whose `f64` is the same as the maximum's.
+            ds.raster.data = match dt {
+                DataType::U64 => crate::raster::RasterData::U64(vec![u64::MAX, u64::MAX - 1]),
+                _ => crate::raster::RasterData::I64(vec![i64::MAX, i64::MAX - 1]),
+            };
             crate::write_raster_dataset(&ds, path.to_str().unwrap(), &Default::default()).unwrap();
             let (mut bytes, text) = (std::fs::read(&path).unwrap(), format!("{}\0", written as u64));
             assert_eq!(text.len(), max.len() + 1);
@@ -7699,10 +7707,15 @@ mod tests {
             assert_eq!(r.band_integer_nodata(1, None), Some(max.parse::<i128>().unwrap()), "{dt:?}: the patched tag is read");
             assert_eq!(r.band_nodata_for_type(1, None), Some(max_f64), "{dt:?}: the type holds its maximum");
             assert_eq!(r.level_band_nodata_for_type(&[1], None), vec![Some(max_f64)]);
-            let alias = r.shared();
+            let mut alias = r.shared();
             for handle in [&r, &alias] {
                 assert_eq!(handle.band_nodata_for_type(1, None), Some(max_f64), "{dt:?}: shared handles keep the exact tag");
                 assert_eq!(handle.level_band_nodata_for_type(&[1], None), vec![Some(max_f64)]);
+            }
+            // Masking by nodata through either handle: only the pixel at the maximum is invalid.
+            for handle in [&mut r, &mut alias] {
+                let values = handle.read_window_f32(Window::full(2, 1), &Default::default()).unwrap();
+                assert!(values[0].is_nan() && !values[1].is_nan(), "{dt:?}: {values:?}");
             }
         }
     }
