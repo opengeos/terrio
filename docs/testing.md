@@ -323,6 +323,15 @@ window across four uncompressed 512 KiB tiles with terrio-js/cog, from one
 handle and from four handles at once. Each read sends two requests, one per
 tile row, and returns the full module's values exactly.
 
+`node --test --test-name-pattern='runs the native reader sends' js/tests/zarr.test.mjs`
+reads a window of four 128 KiB inner chunks of one Zarr shard with terrio-js/zarr
+(the shard's index and one request for each row's pair of chunks), then the whole
+shard (two requests), and compares the values exactly; shard reads are not split
+further to fill the requests in flight. `cargo test -p terrio --test remote_zarr
+caller_fetched_shard_reads` checks the same runs on the shared path, and
+`cargo test -p terrio --lib sparse::object_tests` that a range inside a part
+already fetched is not requested again.
+
 A local comparison used the existing `usgs_dem.tif` fixture (3612 by 3612,
 Float32, 51,486,544 bytes), Node.js 26.13.1 and geotiff.js 3.0.5. Baseline and
 candidate used matching single-threaded core WASM release builds with

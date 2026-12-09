@@ -107,6 +107,55 @@ test("terrio-js/zarr opens an array and reads windows of bands", async () => {
   }
 });
 
+/// One shard of 768 x 768 uint16 in inner chunks of 256 x 256 (128 KiB), value `row * 7 + col`:
+/// the chunks, then the shard's index (16 bytes an inner chunk, without a checksum).
+function writeShard(dir) {
+  const store = join(dir, "sh.zarr");
+  mkdirSync(join(store, "c", "0"), { recursive: true });
+  writeFileSync(join(store, "zarr.json"), JSON.stringify({
+    zarr_format: 3, node_type: "array", shape: [768, 768], data_type: "uint16",
+    chunk_grid: { name: "regular", configuration: { chunk_shape: [768, 768] } },
+    chunk_key_encoding: { name: "default", configuration: { separator: "/" } },
+    fill_value: 0,
+    codecs: [{ name: "sharding_indexed", configuration: {
+      chunk_shape: [256, 256], codecs: [{ name: "bytes", configuration: { endian: "little" } }],
+      index_codecs: [{ name: "bytes", configuration: { endian: "little" } }], index_location: "end" } }],
+  }));
+  const chunks = [];
+  const index = new BigUint64Array(9 * 2);
+  for (let j = 0; j < 9; j++) {
+    const chunk = new Uint16Array(256 * 256);
+    for (let r = 0; r < 256; r++) for (let c = 0; c < 256; c++) chunk[r * 256 + c] = ((Math.floor(j / 3) * 256 + r) * 7 + (j % 3) * 256 + c) % 65536;
+    index.set([BigInt(j * chunk.byteLength), BigInt(chunk.byteLength)], 2 * j);
+    chunks.push(new Uint8Array(chunk.buffer));
+  }
+  writeFileSync(join(store, "c", "0", "0"), Buffer.concat([...chunks, new Uint8Array(index.buffer)]));
+}
+
+test("terrio-js/zarr reads the inner chunks of a shard in the runs the native reader sends", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "terrio-zarr-"));
+  writeShard(dir);
+  const server = await serve(dir);
+  try {
+    const a = await zarr.openZarr(server.url + "sh.zarr");
+    const opened = a.stats().requests;
+    // Four inner chunks, two rows of two: the shard's index, then a request for each row's pair
+    // (not one for each chunk, to fill the requests in flight).
+    const [w] = await a.read({ window: [100, 37, 300, 300] });
+    assert.ok(w.every((v, i) => v === ((37 + Math.floor(i / 300)) * 7 + 100 + (i % 300)) % 65536));
+    assert.equal(a.stats().requests - opened, 3);
+    // The whole array, less those four chunks, which the window kept: the third chunk, and the
+    // four after the fifth (next to each other), in two requests.
+    const before = a.stats();
+    const [all] = await a.read({});
+    assert.ok(all.every((v, i) => v === (Math.floor(i / 768) * 7 + (i % 768)) % 65536));
+    assert.equal(a.stats().requests - before.requests, 2);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
 test("terrio-js/zarr refuses unknown options and options of the wrong type", async () => {
   for (const options of ["x", 5, true]) {
     await assert.rejects(zarr.openZarr("http://127.0.0.1:9/s.zarr", options), /options must be an object/);

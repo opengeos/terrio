@@ -672,8 +672,6 @@ type Held = (HashMap<Part, Option<Vec<u8>>>, u64);
 pub struct SparseObjects {
     held: Mutex<Held>,
     missing: Mutex<(Vec<Part>, HashSet<Part>)>,
-    /// The requests the caller keeps in flight, when reads should fill them (0: not asked).
-    parallel: std::sync::atomic::AtomicUsize,
 }
 
 impl SparseObjects {
@@ -683,10 +681,30 @@ impl SparseObjects {
     }
 
     /// A part of an object: `None` when the object does not exist, an error recording the part
-    /// when it is not fetched yet.
+    /// when it is not fetched yet. A range inside one held is read from it: a read run again plans
+    /// its runs of a shard afresh, around the chunks it has kept since, and must not fetch bytes
+    /// it holds.
     pub fn get(&self, key: &str, range: ObjectRange) -> io::Result<Option<Vec<u8>>> {
-        if let Some(held) = lock(&self.held).0.get(&(key.to_string(), range)) {
-            return Ok(held.clone());
+        {
+            let held = lock(&self.held);
+            if let Some(part) = held.0.get(&(key.to_string(), range)) {
+                return Ok(part.clone());
+            }
+            if let ObjectRange::At(offset, length) = range
+                && let Some(end) = offset.checked_add(length)
+            {
+                for ((k, r), data) in &held.0 {
+                    let (ObjectRange::At(from, _), Some(data)) = (*r, data) else { continue };
+                    if k != key || offset < from {
+                        continue;
+                    }
+                    if let (Ok(a), Ok(b)) = (usize::try_from(offset - from), usize::try_from(end - from))
+                        && let Some(part) = data.get(a..b)
+                    {
+                        return Ok(Some(part.to_vec()));
+                    }
+                }
+            }
         }
         let mut missing = lock(&self.missing);
         let part = (key.to_string(), range);
@@ -694,20 +712,6 @@ impl SparseObjects {
             missing.0.push(part);
         }
         Err(io::Error::other(format!("{key} ({range:?}) is not fetched yet")))
-    }
-
-    /// Asks reads to split their parts into at least `n` requests where they can, as the caller
-    /// keeps `n` in flight at once: Zarr reads then split the inner chunks of a shard into that
-    /// many runs, rather than runs of up to 1 MiB. Worth it where requests at once are not queued:
-    /// in Node.js, not in browsers, which keep 6 connections to an HTTP/1.1 server such as S3.
-    /// Not asked (0), the default, parts are as reads choose them.
-    pub fn set_parallel_requests(&self, n: usize) {
-        self.parallel.store(n, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// The requests reads should fill ([`SparseObjects::set_parallel_requests`]), when asked.
-    pub fn parallel_requests(&self) -> Option<usize> {
-        Some(self.parallel.load(std::sync::atomic::Ordering::Relaxed)).filter(|&n| n > 0)
     }
 
     /// Whether a read missed parts not fetched since.
@@ -762,6 +766,27 @@ mod object_tests {
             assert_eq!(missing[0].0, "0");
             assert_eq!(missing[999].0, "999");
         }
+    }
+
+    #[test]
+    fn a_range_inside_a_part_held_is_read_from_it() {
+        let objects = SparseObjects::new();
+        objects.insert("c", ObjectRange::At(10, 6), Some(b"abcdef".to_vec()));
+        assert_eq!(objects.get("c", ObjectRange::At(12, 3)).unwrap(), Some(b"cde".to_vec()));
+        assert_eq!(objects.get("c", ObjectRange::At(10, 6)).unwrap(), Some(b"abcdef".to_vec()));
+        assert!(!objects.has_missing());
+        // Not inside it: before it, past its end, of another object, of the whole, in length overflow.
+        for (key, range) in [
+            ("c", ObjectRange::At(9, 2)),
+            ("c", ObjectRange::At(14, 3)),
+            ("d", ObjectRange::At(12, 3)),
+            ("c", ObjectRange::Whole),
+            ("c", ObjectRange::Suffix(3)),
+            ("c", ObjectRange::At(12, u64::MAX)),
+        ] {
+            assert!(objects.get(key, range).is_err(), "{key} {range:?}");
+        }
+        assert_eq!(objects.missing().len(), 6);
     }
 
     #[test]
