@@ -647,8 +647,8 @@ pub const PARALLEL_REQUESTS: usize = 12;
 /// A part of an object: its key and range.
 type Part = (String, ObjectRange);
 
-/// The parts fetched (`None`: no such object), and the bytes they hold.
-type Held = (HashMap<Part, Option<Vec<u8>>>, u64);
+/// The parts fetched, grouped by object key (`None`: no such object), and the bytes they hold.
+type Held = (HashMap<String, HashMap<ObjectRange, Option<Vec<u8>>>>, u64);
 
 /// The objects of a store (a Zarr store's metadata documents, chunks and shard parts) fetched by
 /// the caller, as a [`SparseFile`] holds the blocks of one file: a read of a part not fetched
@@ -687,21 +687,25 @@ impl SparseObjects {
     pub fn get(&self, key: &str, range: ObjectRange) -> io::Result<Option<Vec<u8>>> {
         {
             let held = lock(&self.held);
-            if let Some(part) = held.0.get(&(key.to_string(), range)) {
-                return Ok(part.clone());
-            }
-            if let ObjectRange::At(offset, length) = range
-                && let Some(end) = offset.checked_add(length)
-            {
-                for ((k, r), data) in &held.0 {
-                    let (ObjectRange::At(from, _), Some(data)) = (*r, data) else { continue };
-                    if k != key || offset < from {
-                        continue;
-                    }
-                    if let (Ok(a), Ok(b)) = (usize::try_from(offset - from), usize::try_from(end - from))
-                        && let Some(part) = data.get(a..b)
-                    {
-                        return Ok(Some(part.to_vec()));
+            if let Some(parts) = held.0.get(key) {
+                if let Some(part) = parts.get(&range) {
+                    return Ok(part.clone());
+                }
+                if let ObjectRange::At(offset, length) = range
+                    && let Some(end) = offset.checked_add(length)
+                {
+                    for (r, data) in parts {
+                        match (*r, data) {
+                            (ObjectRange::Whole | ObjectRange::At(..), None) => return Ok(None),
+                            (ObjectRange::At(from, _), Some(data)) if offset >= from => {
+                                if let (Ok(a), Ok(b)) = (usize::try_from(offset - from), usize::try_from(end - from))
+                                    && let Some(part) = data.get(a..b)
+                                {
+                                    return Ok(Some(part.to_vec()));
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -727,10 +731,18 @@ impl SparseObjects {
     /// Hands over a part fetched: its bytes, or `None` when the object does not exist.
     pub fn insert(&self, key: &str, range: ObjectRange, data: Option<Vec<u8>>) {
         let mut held = lock(&self.held);
-        let overhead = key.len() as u64 + std::mem::size_of::<(Part, Option<Vec<u8>>)>() as u64;
-        held.1 += overhead + data.as_ref().map_or(0, |d| d.len() as u64);
-        if let Some(old) = held.0.insert((key.to_string(), range), data) {
-            held.1 -= overhead + old.map_or(0, |d| d.len() as u64);
+        let (by_key, bytes) = &mut *held;
+        let entry_overhead = std::mem::size_of::<(ObjectRange, Option<Vec<u8>>)>() as u64;
+        let parts = match by_key.get_mut(key) {
+            Some(parts) => parts,
+            None => {
+                *bytes += key.len() as u64 + std::mem::size_of::<(String, HashMap<ObjectRange, Option<Vec<u8>>>)>() as u64;
+                by_key.entry(key.to_string()).or_default()
+            }
+        };
+        *bytes += entry_overhead + data.as_ref().map_or(0, |d| d.len() as u64);
+        if let Some(old) = parts.insert(range, data) {
+            *bytes -= entry_overhead + old.map_or(0, |d| d.len() as u64);
         }
     }
 
@@ -787,6 +799,10 @@ mod object_tests {
             assert!(objects.get(key, range).is_err(), "{key} {range:?}");
         }
         assert_eq!(objects.missing().len(), 6);
+        // A range on an object already known absent returns `Ok(None)` without another fetch.
+        objects.insert("absent", ObjectRange::Whole, None);
+        assert_eq!(objects.get("absent", ObjectRange::At(0, 4)).unwrap(), None);
+        assert!(!objects.has_missing());
     }
 
     #[test]
@@ -798,7 +814,10 @@ mod object_tests {
         objects.insert("missing", ObjectRange::Whole, None);
         objects.insert("missing", ObjectRange::Whole, None);
         let held = lock(&objects.held);
-        assert_eq!(held.1, 7 + std::mem::size_of::<(Part, Option<Vec<u8>>)>() as u64);
+        let expected = 7
+            + std::mem::size_of::<(String, HashMap<ObjectRange, Option<Vec<u8>>>)>() as u64
+            + std::mem::size_of::<(ObjectRange, Option<Vec<u8>>)>() as u64;
+        assert_eq!(held.1, expected);
     }
 
     #[test]

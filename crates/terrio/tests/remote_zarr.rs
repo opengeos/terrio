@@ -244,8 +244,8 @@ fn stores_fetched_by_the_caller_are_read_in_rounds() {
 }
 
 /// A read of inner chunks of one shard, from a store whose objects the caller fetches (terrio-js),
-/// is sent as the native reader sends it: the shard's index, then runs of inner chunks 4 KiB apart
-/// at most and 1 MiB at most, not more, smaller requests to fill those in flight.
+/// is sent as the native reader sends it: the shard's index, then runs of inner chunks at most
+/// 4 KiB apart, each run at most 1 MiB, and never split further to fill the requests in flight.
 #[test]
 fn caller_fetched_shard_reads_send_the_runs_of_a_native_read() {
     use terrio::sparse::{ObjectRange, SparseObjects};
