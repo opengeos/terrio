@@ -888,8 +888,9 @@ commands' own changes select `cli` and `cli-vector`. They read local files only.
 
 ### JavaScript (Node.js)
 
-`run --js` adds, to the `geotiff`, `zarr` and `geoparquet` runs, two readers in Node.js: terrio's
-lean WebAssembly module of the format and a reference JavaScript library. Each reads the same
+`run --js` adds, to the `geotiff`, `zarr` and `geoparquet` runs, three readers in Node.js: terrio's
+lean WebAssembly module of the format, the full `terrio-js` module and a reference JavaScript
+library; `--js-web` adds the full module's threaded and memory64 builds. Each reads the same
 fixtures in the same access patterns as terrio's Python module and GDAL, which stay in the row, and
 gets its own time ratio to GDAL and values check against GDAL's; a failure of either drops only its
 own ratio. `js/bench/matrix.mjs` runs one sample in a Node.js process of its own, started by the
@@ -904,18 +905,23 @@ The report ranks a reader against GDAL in every case whose values match GDAL's, 
 Python samples succeeded or not; its ratio to terrio's Python time covers only the cases whose
 Python samples all succeeded and match GDAL's, with its own case count. HTTP requests are counted by the server from the timed open, as for the
 other tools (`process.hrtime` and Python's `perf_counter` share Linux's `CLOCK_MONOTONIC`).
+The report lists each reader's ratios by source: `local`, `cold`, `http` and `s3`.
 
 | Format | terrio | Reference | What a reader cannot do (the case's error) |
 |---|---|---|---|
-| `geotiff` | `terrio_js`: `terrio-js/cog`, `openCog` then `read` | `geotiff_js`: geotiff.js 3.0.5, `fromFile` or `fromUrl`, `readRasters` (`readRGB` for a YCbCr JPEG) | `terrio_js`: LERC; `geotiff_js`: WebP (its decoder needs `createImageBitmap`, which Node.js lacks) |
-| `zarr` | `terrio_js`: `terrio-js/zarr`, `openZarr` then `read` | `zarrita`: zarrita 0.7.7, `FileSystemStore` or `FetchStore`, `zarr.get` | |
-| `geoparquet` | `terrio_js`: `terrio-js/geoparquet`, `openGeoParquet` then `read` (GeoJSON) | `hyparquet`: hyparquet 1.34.1 with hyparquet-compressors 1.1.3, `parquetReadObjects` | `terrio_js`: an attribute filter (`where`); `hyparquet`: a bbox (`bbox`, `bbox16`, threads) |
+| `geotiff` | `terrio_js`: `terrio-js/cog`, `openCog` then `read`; `terrio_js_full`: `terrio-js`, `openUrl`, `read`, then `readBand` per band | `geotiff_js`: geotiff.js 3.0.5, `fromFile` or `fromUrl`, `readRasters` (`readRGB` for a YCbCr JPEG) | `terrio_js`: LERC; `geotiff_js`: WebP (its decoder needs `createImageBitmap`, which Node.js lacks) |
+| `zarr` | `terrio_js`: `terrio-js/zarr`, `openZarr` then `read`; `terrio_js_full`: `openUrl` (`format: "Zarr"`), `read`, `readBand` | `zarrita`: zarrita 0.7.7, `FileSystemStore` or `FetchStore`, `zarr.get` | |
+| `geoparquet` | `terrio_js`: `terrio-js/geoparquet`, `openGeoParquet` then `read` (GeoJSON); `terrio_js_full`: `openUrl`, `read`, then `toGeoJSON` | `hyparquet`: hyparquet 1.34.1 with hyparquet-compressors 1.1.3, `parquetReadObjects` | `terrio_js` and `terrio_js_full`: an attribute filter (`where`); `hyparquet`: a bbox (`bbox`, `bbox16`, threads) |
 
 What they read, and how it differs from the Python tools:
 
-- terrio's lean modules read through `fetch`. A local source is read through a `fetch` that answers
-  their range requests from the file (`fileFetch` in the script): that is how these modules read a
-  local file in Node.js, not a separate local reader. The full `terrio-js` module is not measured.
+- terrio's modules read through `fetch`. A local source is read through a `fetch` that answers
+  their range requests from the file (`fileFetch` in the script): that is how the lean modules read
+  a local file in Node.js, not a separate local reader. The full module is read the same way,
+  through `openUrl`, so that the difference between it and the lean module is the module, not the
+  I/O path: `open(bytes)`, which holds the whole file, is not measured. `read` returns a dataset
+  (the window or bbox, in memory), of which the script takes each band as a typed array
+  (`readBand`) or the GeoJSON (`toGeoJSON`), and frees it.
 - A table's values are its `id` column (`value` when `id` is not read) and its row count, as the
   sum check of the Python tools: terrio-js returns GeoJSON and hyparquet row objects, so their
   geometry is read but not compared, and a GeoParquet case matches by sum and count at most
@@ -926,41 +932,104 @@ What they read, and how it differs from the Python tools:
 - `threadsN` opens N handles at once in the one Node.js thread, each reading every Nth window or
   bbox, concurrently through promises. The WebAssembly modules are single-threaded, and geotiff.js
   runs without its worker pool, while terrio's Python module decodes on `--threads` threads.
-- The `cold` and `s3` sources are not read (the case's error says so).
+- `cold`: as for the Python tools, the fixture leaves the page cache after the warm-up and before
+  the open. The script prints `ready` once warmed up, the worker evicts the fixture (`cache_pages`,
+  `resident_before` and `resident_after`, as `evict` counts them) and answers `go`; the sample is
+  rejected unless the fixture left the cache and the Node.js process read from a block device
+  (`disk_bytes`: `read_bytes` of `/proc/self/io` over the open and the read, so any file read then
+  counts, a module's included). The eviction is neither `init` nor the read, as for the Rust
+  program.
+- `s3`: the Node.js readers have no S3 client. They read the object's URL, `s3://perf-matrix/<file>`
+  as `http://127.0.0.1:PORT/perf-matrix/<file>`, the path-style form of a public bucket, from the
+  harness's server, unsigned and without a listing. The bytes and requests are those of `http` (the
+  rounds can differ with the timing); only the Python tools and GDAL, whose clients sign and list,
+  differ. This measures the
+  readers against the S3 emulation (#1480), not a signing client. `s3-public` is not read (the
+  case's error says so).
+- `terrio_js_threads` and `terrio_js_memory64` (`--js-web`) are the full module's `terrio-js/threads`
+  and `terrio-js/memory64` builds, loaded through `terrio-js/load` from the package `node js/build.mjs`
+  builds. `load` falls back to another build when one does not run, silently: the script refuses a
+  sample whose `features().build` and `threads` are not the ones asked for (a pool that did not
+  start included), so a threaded or memory64 sample is never a single-threaded module's. The thread
+  pool has `--threads` threads. memory64 needs
+  Node.js 24 or later.
 
-In the author's quick run (one sample per case, Node.js 22.23, a load average of 3 to 13 on 32
-CPUs, so the times are provisional; values, bytes and requests are not), of 14 of the 17 GeoTIFF
-fixtures (`u8_none`, `u8_rgb_webp` and `u8_rgb_deflate_band`, read in an earlier run, matched GDAL
-exactly in both readers but geotiff.js's WebP), every Zarr fixture, with the `threads4` thread count
-only, and every GeoParquet fixture:
+In the author's quick run (one sample per case, Node.js 24.24, terrio's Python module 0.12.0 and
+terrio-js 0.13.0, a load average of 6 to 17 on 32 CPUs, so the times are provisional; values, bytes
+and requests are not), over every fixture of each format in the accesses `window`, `windows16`,
+`full`, `overview` (GeoTIFF), `band` (Zarr), `bbox`, `bbox16`, `columns` and `where` (GeoParquet) and
+`threads4`, from the four sources: 332 GeoTIFF cases, 264 Zarr cases and 240 GeoParquet cases:
 
-| Format, reader (cases) | Values | Reader time / GDAL's, local and http | Reader time / terrio's Python |
+| Format, reader (cases) | Values | Reader time / GDAL's: local, cold, http, s3 | Reader time / terrio's Python |
 |---|---|---|---|
-| `geotiff`, `terrio_js` (126) | exact in every case but the LERC fixture's (fails) | x4.73, x1.24 | x3.77, x1.60 |
-| `geotiff`, `geotiff_js` (126) | exact but WebP (fails) and the YCbCr JPEG (differs: sums within 0.1%) | x10.49, x4.76 | x8.75, x6.09 |
-| `zarr`, `terrio_js` (132) | exact in every case | x2.46, x0.44 | x2.60, x1.91 |
-| `zarr`, `zarrita` (132) | exact in every case | x2.07, x0.47 | x2.19, x2.06 |
-| `geoparquet`, `terrio_js` (100) | sum and count in every case but `where` (fails) | x4.56, x1.39 | x11.37, x3.62 |
-| `geoparquet`, `hyparquet` (56) | sum and count in `full` and `columns`, and in `where` on the WKB fixtures (on GeoArrow, GDAL's `where` returns no rows); bbox reads fail | x10.68, x3.23 | x14.89, x4.88 |
+| `geotiff`, `terrio_js` (311) | exact; fails on LERC (20) and once timed out (below) | x3.26, x2.90, x0.99, x1.22 | x1.76 |
+| `geotiff`, `terrio_js_full` (332) | exact, LERC and WebP included | x4.61, x4.02, x1.15, x1.41 | x2.25 |
+| `geotiff`, `terrio_js_threads` (332) | exact | x4.17, x3.57, x1.07, x1.31 | x2.05 |
+| `geotiff`, `terrio_js_memory64` (332) | exact | x5.35, x4.71, x1.26, x1.55 | x2.55 |
+| `geotiff`, `geotiff_js` (292) | exact but WebP (fails, 20) and the YCbCr JPEG (differs, 20: sums within 0.1%) | x6.37, x5.10, x3.95, x4.82 | x4.91 |
+| `zarr`, `terrio_js` (262) | exact | x2.36, x3.24, x0.13, x0.40 | x2.24 |
+| `zarr`, `terrio_js_full` (262) | exact | x2.27, x3.05, x0.12, x0.40 | x2.16 |
+| `zarr`, `terrio_js_threads` (262) | exact | x2.07, x2.83, x0.12, x0.38 | x2.03 |
+| `zarr`, `terrio_js_memory64` (262) | exact | x2.52, x3.48, x0.13, x0.42 | x2.35 |
+| `zarr`, `zarrita` (262) | exact | x1.88, x2.27, x0.13, x0.43 | x1.98 |
+| `geoparquet`, `terrio_js` (200) | sum and count; `where` fails (40) | x1.62, x1.62, x0.96, x0.92 | x4.85 |
+| `geoparquet`, `terrio_js_full` (200) | sum and count; `where` fails (40) | x1.55, x1.56, x0.95, x0.90 | x4.71 |
+| `geoparquet`, `terrio_js_threads` (200) | sum and count; `where` fails (40) | x1.53, x1.51, x0.95, x0.91 | x4.67 |
+| `geoparquet`, `terrio_js_memory64` (200) | sum and count; `where` fails (40) | x1.82, x1.80, x1.08, x1.02 | x5.43 |
+| `geoparquet`, `hyparquet` (120) | sum and count in `full`, `columns` and `where`; the 120 bbox reads fail | x2.90, x2.62, x1.47, x1.40 | x6.79 |
 
-On the GeoArrow fixtures, GDAL's `where` returns no rows where terrio and hyparquet return the
-same 4,000, so those cases count as mismatches. terrio-js reads 16 windows of the 12-band Zarr cubes
-with the bytes they need (85 and 81 MiB), keeping chunks between reads, where terrio's Python
-module (0.11.0) transfers 277 and 190 MiB over HTTP and zarrita 341 and 190 MiB. terrio-js/cog sends more
-requests than terrio's Python module for the same bytes: 69 against 31 for 16 windows of
-`u16_zstd_p2` over HTTP.
+Two Zarr cases have no GDAL sample (GDAL timed out after 120 s: `v2_zlib_c512` `threads4` over
+S3, `v3_cube12_all_bands` `threads4` cold), and `terrio_js`'s cold `u8_rgb_webp` `threads4` read
+timed out once: a Node.js process that did not exit after printing its sample (a reproduction under
+`strace` showed it waiting on a thread at exit). It stopped when the script no longer forced the exit
+and stopped reading its standard input; which of the two mattered was not isolated. The script now
+ends the process itself only for the threaded module, whose pool keeps it alive, and the case reads
+in 0.50 s (exact) on a rerun.
+
+What the full module, its builds and the libraries cost, against the lean module (geometric means of
+the reader's time over the cases both read; the memory is `VmHWM` of the Node.js process, a median):
+
+- The full module is slower than the lean one on GeoTIFF, x1.27 over all cases (local x1.43, HTTP
+  x1.16) and x2.01 on the `overview` access, whose reads take a few milliseconds: opening a GeoTIFF
+  through `openUrl` takes 22 ms locally (median) where `openCog` takes 1.4 ms (45 against 24 ms over
+  HTTP). The same open costs nothing more for Zarr, and GeoParquet takes x0.97 of the lean module's time
+  through the full module. The full module's median peak memory is 246 MB for GeoTIFF where the lean
+  module's is 167 MB and geotiff.js's 139 MB, 255 MB for Zarr (lean 189, zarrita 149) and 572 MB
+  for GeoParquet (lean 505), and its first open and read (`init`) takes 112 ms against 56. The cause of the
+  slower open is not investigated here; the lean module links no CRS engine.
+- The threaded build, with a pool of `--threads` (4), reads x0.91 as long as the single-threaded full
+  module on GeoTIFF (`full` x0.74, `threads4` x0.83, a single small window x1.04), x0.94 on Zarr and
+  x0.99 on GeoParquet, where the work stays on the calling thread; it takes 317 MB (GeoTIFF),
+  338 MB (Zarr) and 698 MB (GeoParquet) at the median, and 176 ms of `init` (GeoTIFF), which starts the pool.
+- The memory64 build is x1.13 (GeoTIFF), x1.09 (Zarr) and x1.15 (GeoParquet) the full module's
+  time, as the README says (7 to 17% slower); it reads the same bytes. On Node.js 22 `load` falls back
+  to the 32-bit module, the script refuses that sample (`loaded terrio-js, not terrio-js/memory64`),
+  and the case reports the error.
+- Over HTTP the full module sends the requests and bytes terrio's Python module sends, with some
+  differences: of the 83 GeoTIFF cases over HTTP, it sends more requests in 30, fewer in 7, and
+  reads over 10% more bytes in 21; of the 50 GeoParquet cases, more requests in 20, fewer in 28,
+  more bytes in 16. The requests and bytes of every Node.js reader over `s3` are those over `http`,
+  in every case it read both ways (as the sources are built: the same server, no signing, no listing).
+- terrio-js reads 16 windows of the 12-band Zarr cubes over HTTP with the bytes they need (85 and
+  81 MiB, 194 and 63 requests), keeping chunks between reads, where terrio's Python module (0.12.0)
+  transfers 277 and 190 MiB (626 and 146 requests) and zarrita 341 and 190 MiB. For 16 windows of
+  `u16_zstd_p2` terrio-js/cog now sends the 31 requests of terrio's Python module (it sent 69 in
+  the earlier run), for the same 19.0 MiB; geotiff.js sends 164 requests and 23.7 MiB.
 
 The libraries are installed, pinned and unsaved, in the ignored `js/node_modules`, and terrio's
-modules built for Node.js in `js/pkg-node` (`--js DIR` names another directory); the results' first
-line records Node.js's version and the libraries'. `js/bench/bench.mjs` stays as it is: it times
+modules built for Node.js in `js/pkg-node` (`--js DIR` names another directory) and, for the
+threads and memory64 builds, the web package of `node js/build.mjs` in `js/pkg` (`--js-web DIR`); the
+results' first line records Node.js's version, the libraries' and terrio-js's. `js/bench/bench.mjs` stays as it is: it times
 the full module's decoding and writing of real files and its thread pool, which the matrix does not.
 
 ```sh
 npm install --prefix js --no-save --no-package-lock geotiff@3.0.5 zarrita@0.7.7 @zarrita/storage@0.2.1 hyparquet@1.34.1 hyparquet-compressors@1.1.3
+wasm-pack build js --profile wasm-release --target nodejs --out-dir pkg-node --out-name terrio
 for m in cog zarr geoparquet; do
   wasm-pack build js/$m --profile wasm-release --target nodejs --out-dir ../pkg-node/$m --out-name terrio --no-pack
 done
-python scripts/perf_matrix.py run --format zarr --js
+node js/build.mjs   # the threads and memory64 builds, needing the nightly Rust it names; js/pkg
+python scripts/perf_matrix.py run --format zarr --js --js-web   # --js-web: threads and memory64 (Node.js 24 or later)
 ```
 
 ### Rust API
