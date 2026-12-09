@@ -2444,7 +2444,9 @@ impl LazyRaster {
     }
 
     /// The nodata values of some bands (numbered from 1) at full resolution or of an overview,
-    /// whose own tags a GeoTIFF's overview may carry.
+    /// whose own tags a GeoTIFF's overview may carry. On the TIFF-sidecar overviews of a raw
+    /// (non-TIFF) raster, a Float32 band's nodata is rounded to Float32, and a finite value beyond
+    /// the Float32 range is `None` rather than the infinity it would round to.
     pub fn level_band_nodata(&self, bands: &[usize], overview: Option<usize>) -> Vec<Option<f64>> {
         if let (Some(ovr), Some(i)) = (&self.sidecar_ovr, overview)
             && let Some(&(_, idx)) = ovr.levels.get(i)
@@ -2479,7 +2481,8 @@ impl LazyRaster {
     /// whether the type holds the value (`18446744073709551615` for UInt64 does), but the value
     /// returned is an `f64`, so a nodata beyond 2^53 in magnitude is the nearest `f64`: comparing
     /// `f64` pixel values with it also matches pixels one or more integers away from the nodata.
-    /// Compare 64-bit samples with such a nodata as integers.
+    /// Compare 64-bit samples with such a nodata as integers. A NaN nodata is returned as NaN,
+    /// which no pixel equals: find those pixels with `f64::is_nan` rather than `==`.
     pub fn band_nodata_for_type(&self, band: usize, overview: Option<usize>) -> Option<f64> {
         self.level_band_nodata_for_type(&[band], overview).into_iter().next().flatten()
     }
@@ -7674,7 +7677,8 @@ mod tests {
 
     /// 64-bit tags at the type's maximum, whose `f64` rounds past the type's range. terrio's writer
     /// cannot write these values (it takes an `f64`), so it writes integers of the same length and
-    /// the test swaps the `GDAL_NODATA` text in place.
+    /// the test swaps the `GDAL_NODATA` text in place. This depends on the writer printing 64-bit
+    /// nodata as plain integers (`format_nodata_for`); the asserts below fail if it stops.
     #[test]
     fn band_nodata_for_type_holds_64_bit_tags_at_the_types_maximum() {
         let dir = tempfile::tempdir().unwrap();
