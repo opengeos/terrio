@@ -218,9 +218,8 @@ pub fn set_max_bytes(bytes: u64) {
 /// Drops every cached chunk, giving their memory back. Readers decode the chunks they need again.
 pub fn clear() {
     let mut evicted = Vec::new();
-    {
-        cache().clear_evicting(&mut evicted);
-    }
+    let released = { cache().clear_evicting(&mut evicted) };
+    drop(released);
     drop(evicted);
 }
 
@@ -357,11 +356,6 @@ impl Cache {
         self.nodes[id as usize].as_ref().expect("live cache node")
     }
 
-    #[inline]
-    fn node_mut(&mut self, id: u32) -> &mut Node {
-        self.nodes[id as usize].as_mut().expect("live cache node")
-    }
-
     fn alloc_node(&mut self, node: Node) -> u32 {
         if let Some(id) = self.free.pop() {
             self.nodes[id as usize] = Some(node);
@@ -373,9 +367,9 @@ impl Cache {
         }
     }
 
-    fn unlink_global(&mut self, id: u32) {
+    fn unlink_global(nodes: &mut [Option<Node>], head: &mut u32, tail: &mut u32, id: u32) {
         let (prev, next) = {
-            let n = self.node_mut(id);
+            let n = nodes[id as usize].as_mut().expect("live cache node");
             let p = n.prev;
             let nx = n.next;
             n.prev = NONE;
@@ -383,30 +377,30 @@ impl Cache {
             (p, nx)
         };
         if prev != NONE {
-            self.node_mut(prev).next = next;
+            nodes[prev as usize].as_mut().expect("live cache node").next = next;
         } else {
-            self.head = next;
+            *head = next;
         }
         if next != NONE {
-            self.node_mut(next).prev = prev;
+            nodes[next as usize].as_mut().expect("live cache node").prev = prev;
         } else {
-            self.tail = prev;
+            *tail = prev;
         }
     }
 
-    fn push_front_global(&mut self, id: u32) {
-        let old_head = self.head;
+    fn push_front_global(nodes: &mut [Option<Node>], head: &mut u32, tail: &mut u32, id: u32) {
+        let old_head = *head;
         {
-            let n = self.node_mut(id);
+            let n = nodes[id as usize].as_mut().expect("live cache node");
             n.prev = NONE;
             n.next = old_head;
         }
         if old_head != NONE {
-            self.node_mut(old_head).prev = id;
+            nodes[old_head as usize].as_mut().expect("live cache node").prev = id;
         } else {
-            self.tail = id;
+            *tail = id;
         }
-        self.head = id;
+        *head = id;
     }
 
     fn unlink_handle(nodes: &mut [Option<Node>], held: &mut HandleChunks, id: u32) {
@@ -447,8 +441,8 @@ impl Cache {
 
     fn touch_node(&mut self, held_handle: u64, id: u32) {
         if self.head != id {
-            self.unlink_global(id);
-            self.push_front_global(id);
+            Self::unlink_global(&mut self.nodes, &mut self.head, &mut self.tail, id);
+            Self::push_front_global(&mut self.nodes, &mut self.head, &mut self.tail, id);
         }
         if let Some(held) = self.handles.get_mut(&held_handle)
             && held.head != id
@@ -494,8 +488,6 @@ impl Cache {
             misses.extend_from_slice(indices);
             return;
         };
-        let mut touched_head = self.head;
-        let mut touched_tail = self.tail;
         for &idx in indices {
             if let Some(&id) = held.chunks.get(&(ifd, idx)) {
                 let found = self.nodes[id as usize].as_ref().expect("live cache node").entry.clone();
@@ -503,44 +495,15 @@ impl Cache {
                     Self::unlink_handle(&mut self.nodes, held, id);
                     Self::push_front_handle(&mut self.nodes, held, id);
                 }
-                if touched_head != id {
-                    let (prev, next) = {
-                        let n = self.nodes[id as usize].as_mut().expect("live cache node");
-                        let p = n.prev;
-                        let nx = n.next;
-                        n.prev = NONE;
-                        n.next = NONE;
-                        (p, nx)
-                    };
-                    if prev != NONE {
-                        self.nodes[prev as usize].as_mut().expect("live cache node").next = next;
-                    } else {
-                        touched_head = next;
-                    }
-                    if next != NONE {
-                        self.nodes[next as usize].as_mut().expect("live cache node").prev = prev;
-                    } else {
-                        touched_tail = prev;
-                    }
-                    {
-                        let n = self.nodes[id as usize].as_mut().expect("live cache node");
-                        n.prev = NONE;
-                        n.next = touched_head;
-                    }
-                    if touched_head != NONE {
-                        self.nodes[touched_head as usize].as_mut().expect("live cache node").prev = id;
-                    } else {
-                        touched_tail = id;
-                    }
-                    touched_head = id;
+                if self.head != id {
+                    Self::unlink_global(&mut self.nodes, &mut self.head, &mut self.tail, id);
+                    Self::push_front_global(&mut self.nodes, &mut self.head, &mut self.tail, id);
                 }
                 hits.push((idx, found));
             } else {
                 misses.push(idx);
             }
         }
-        self.head = touched_head;
-        self.tail = touched_tail;
     }
 
     /// Drops a chunk, if it is cached, and its reader's table once it is empty.
@@ -554,7 +517,7 @@ impl Cache {
         if empty {
             self.handles.remove(&handle);
         }
-        self.unlink_global(id);
+        Self::unlink_global(&mut self.nodes, &mut self.head, &mut self.tail, id);
         self.bytes -= cost;
         let node = self.nodes[id as usize].take().expect("live cache node");
         self.free.push(id);
@@ -621,7 +584,7 @@ impl Cache {
         let id =
             self.alloc_node(Node { handle, ifd, chunk, entry: Arc::new(value), cost, prev: NONE, next: NONE, h_prev: NONE, h_next: NONE });
         self.bytes += cost;
-        self.push_front_global(id);
+        Self::push_front_global(&mut self.nodes, &mut self.head, &mut self.tail, id);
         let held = self.handles.entry(handle).or_default();
         held.bytes += cost;
         held.chunks.insert((ifd, chunk), id);
@@ -638,7 +601,7 @@ impl Cache {
     fn remove_handle_evicting(&mut self, handle: u64, evicted: &mut Vec<Arc<CachedChunk>>) {
         if let Some(held) = self.handles.remove(&handle) {
             for id in held.chunks.into_values() {
-                self.unlink_global(id);
+                Self::unlink_global(&mut self.nodes, &mut self.head, &mut self.tail, id);
                 let node = self.nodes[id as usize].take().expect("live cache node");
                 self.bytes -= node.cost;
                 self.free.push(id);
@@ -651,18 +614,20 @@ impl Cache {
     #[cfg(test)]
     fn clear(&mut self) {
         let mut evicted = Vec::new();
-        self.clear_evicting(&mut evicted);
+        let _ = self.clear_evicting(&mut evicted);
     }
 
-    fn clear_evicting(&mut self, evicted: &mut Vec<Arc<CachedChunk>>) {
+    fn clear_evicting(&mut self, evicted: &mut Vec<Arc<CachedChunk>>) -> (Vec<Option<Node>>, Vec<u32>) {
         self.handles.clear();
-        for node in self.nodes.drain(..).flatten() {
+        let mut nodes = std::mem::take(&mut self.nodes);
+        for node in nodes.iter_mut().filter_map(Option::take) {
             evicted.push(node.entry);
         }
-        self.free.clear();
+        let free = std::mem::take(&mut self.free);
         self.head = NONE;
         self.tail = NONE;
         self.bytes = 0;
+        (nodes, free)
     }
 
     /// The handle of a file version's readers, which one more reader holds now.
@@ -1418,34 +1383,113 @@ pub(crate) mod tests {
         assert_eq!(parse_gdal_cachemax("x"), None);
     }
 
+    fn assert_lru_integrity(c: &Cache) {
+        // Walk the global list forward and backward and verify identical reverse order.
+        let mut fwd = Vec::new();
+        let mut cur = c.head;
+        let mut prev = NONE;
+        while cur != NONE {
+            let n = c.node(cur);
+            assert_eq!(n.prev, prev);
+            fwd.push(cur);
+            prev = cur;
+            cur = n.next;
+            assert!(fwd.len() <= c.nodes.len(), "cycle in global LRU list");
+        }
+        assert_eq!(prev, c.tail);
+        let mut bwd = Vec::new();
+        let mut cur = c.tail;
+        let mut next = NONE;
+        while cur != NONE {
+            let n = c.node(cur);
+            assert_eq!(n.next, next);
+            bwd.push(cur);
+            next = cur;
+            cur = n.prev;
+            assert!(bwd.len() <= c.nodes.len(), "cycle in global reverse LRU list");
+        }
+        assert_eq!(next, c.head);
+        bwd.reverse();
+        assert_eq!(fwd, bwd);
+
+        // Walk each handle's per-handle list forward and backward.
+        let mut handle_total = 0usize;
+        for (&handle, held) in &c.handles {
+            let mut h_fwd = Vec::new();
+            let mut cur = held.head;
+            let mut prev = NONE;
+            while cur != NONE {
+                let n = c.node(cur);
+                assert_eq!(n.handle, handle);
+                assert_eq!(n.h_prev, prev);
+                h_fwd.push(cur);
+                prev = cur;
+                cur = n.h_next;
+                assert!(h_fwd.len() <= held.chunks.len(), "cycle in handle LRU list");
+            }
+            assert_eq!(prev, held.tail);
+            assert_eq!(h_fwd.len(), held.chunks.len());
+            let mut h_bwd = Vec::new();
+            let mut cur = held.tail;
+            let mut next = NONE;
+            while cur != NONE {
+                let n = c.node(cur);
+                assert_eq!(n.h_next, next);
+                h_bwd.push(cur);
+                next = cur;
+                cur = n.h_prev;
+                assert!(h_bwd.len() <= held.chunks.len(), "cycle in handle reverse LRU list");
+            }
+            assert_eq!(next, held.head);
+            h_bwd.reverse();
+            assert_eq!(h_fwd, h_bwd);
+            handle_total += held.chunks.len();
+        }
+        assert_eq!(fwd.len(), handle_total);
+    }
+
     #[test]
     fn batched_lookups_and_inserts_preserve_lru_and_counts() {
-        let _serial = cache_test_guard(3 * cost(100));
-        let h = new_handle();
-        let mut batch = vec![(0u32, chunk(100, 10), (10, 10)), (1, chunk(100, 11), (10, 10)), (2, chunk(100, 12), (10, 10))];
-        insert_many(h, 0, &mut batch);
-        assert!(batch.is_empty());
+        // Use a private Cache so concurrent TIFF tests touching the global cache cannot evict
+        // entries between assertions.
+        let mut private = Cache::new();
+        private.set_max(3 * cost(100));
+        let h = 1u64;
+        let mut evicted = Vec::new();
+        for (idx, fill) in [(0u32, 10u8), (1, 11), (2, 12)] {
+            private.insert_within_evicting(h, 0, idx, CachedChunk::new(chunk(100, fill), (10, 10)), u64::MAX, &mut evicted);
+        }
+        assert!(evicted.is_empty());
+        assert_lru_integrity(&private);
 
         // Touch chunk 0 via get_many alongside an uncached chunk 9.
         let mut hits = Vec::new();
         let mut misses = Vec::new();
-        get_many(h, 0, &[0, 9], &mut hits, &mut misses);
-        assert_eq!(take_lookups(), (1, 1));
+        private.get_many(h, 0, &[0, 9], &mut hits, &mut misses);
+        assert_lru_integrity(&private);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0, 0);
         assert_eq!(first_byte(&hits[0].1), 10);
         assert_eq!(misses, vec![9]);
 
         // Inserting chunk 3 evicts chunk 1 (the least recently used), keeping 0, 2, 3.
-        let mut more = vec![(3u32, chunk(100, 13), (10, 10))];
-        insert_many(h, 0, &mut more);
+        private.insert_within_evicting(h, 0, 3, CachedChunk::new(chunk(100, 13), (10, 10)), u64::MAX, &mut evicted);
+        assert_eq!(evicted.len(), 1);
+        assert_lru_integrity(&private);
         hits.clear();
         misses.clear();
-        get_many(h, 0, &[0, 1, 2, 3], &mut hits, &mut misses);
-        assert_eq!(take_lookups(), (3, 1));
+        private.get_many(h, 0, &[0, 1, 2, 3], &mut hits, &mut misses);
+        assert_lru_integrity(&private);
         assert_eq!(misses, vec![1]);
         assert_eq!(hits.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0, 2, 3]);
-        remove_handle(h);
+
+        // Clearing releases the slab and free-list allocations rather than retaining capacity.
+        let (released_nodes, released_free) = private.clear_evicting(&mut evicted);
+        assert_eq!(private.nodes.capacity(), 0);
+        assert_eq!(private.free.capacity(), 0);
+        assert_eq!(private.bytes, 0);
+        assert_lru_integrity(&private);
+        drop((released_nodes, released_free));
     }
 
     #[test]

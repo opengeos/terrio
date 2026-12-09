@@ -1080,13 +1080,14 @@ pub(crate) const SPARE_DECODER_OVERHEAD: u64 = 16 << 10;
 /// `TERRIO_TIFF_SPARE_CACHEMAX` until first use, without a lazy-initialization lock across fork.
 static SPARE_DECODERS: SpareDecoders = SpareDecoders::new(u64::MAX);
 
-/// Holds the spare decoders' and decode worker pool's locks across a fork, for [`crate::par`]:
-/// the forking thread takes them before the process is copied and lets them go after, so that
-/// the child never starts with one held by a thread it does not have.
+/// Holds the decode worker pool's and spare decoders' locks across a fork, for [`crate::par`]:
+/// the forking thread first joins any idle decode worker threads that have already left the pool
+/// and are mid-teardown, then holds both locks across the fork so the child never inherits a
+/// locked mutex or a half-exited worker thread.
 #[cfg(all(unix, not(target_family = "wasm")))]
 pub(crate) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
+    held.push(Box::new(DECODE_POOL.hold_for_fork()));
     held.push(Box::new(SPARE_DECODERS.lock()));
-    held.push(Box::new(DECODE_POOL.lock()));
 }
 
 /// A spare decoder, whatever it reads from.
@@ -1275,15 +1276,24 @@ impl<D: Read + Seek + Send + 'static> DecoderPool<D> {
 
     /// Keeps a decoder positioned on image `ifd` for a later read, unless the pool is full; the
     /// decoders of other rasters that no longer fit the budget are closed.
+    #[cfg(test)]
+    fn give_back(&self, ifd: usize, dec: tiff::decoder::Decoder<D>) {
+        self.give_back_with_overhead(ifd, dec, 0);
+    }
+
+    /// Keeps a decoder positioned on image `ifd` for a later read, charging `extra_overhead`
+    /// bytes (for example a local `NearSeek` read buffer) on top of [`SPARE_DECODER_OVERHEAD`].
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
-    fn give_back(&self, ifd: usize, mut dec: tiff::decoder::Decoder<D>) {
+    fn give_back_with_overhead(&self, ifd: usize, mut dec: tiff::decoder::Decoder<D>, extra_overhead: u64) {
         let chunks = match dec.get_chunk_type() {
             tiff::decoder::ChunkType::Tile => dec.tile_count(),
             tiff::decoder::ChunkType::Strip => dec.strip_count(),
         };
         // Offset and byte count, 8 bytes each.
         let Ok(chunks) = chunks else { return };
-        let mut cost = SPARE_DECODER_OVERHEAD + 16 * u64::from(chunks);
+        let Some(mut cost) = SPARE_DECODER_OVERHEAD.checked_add(extra_overhead).and_then(|c| c.checked_add(16 * u64::from(chunks))) else {
+            return;
+        };
         // Image's JPEG tables are an owned byte vector. Read only the loaded directory entry,
         // not the tag's payload: accounting must not copy or reread a potentially large table.
         if let Some(entry) = dec.image_ifd().find_entry(tiff::tags::Tag::JPEGTables) {
@@ -1436,6 +1446,7 @@ pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
     dec: &mut tiff::decoder::Decoder<R>,
     reopen: Option<Reopen<D>>,
     pool: Option<&std::sync::Arc<DecoderPool<D>>>,
+    extra_overhead: u64,
     ifd: usize,
     chunks: &[u32],
     codec: Option<&std::sync::Arc<crate::tiff_codecs::ChunkCodec>>,
@@ -1446,7 +1457,7 @@ pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
     // Chunks `..first` were decoded by other threads.
     #[cfg(threads)]
     let first = match reopen {
-        Some(reopen) => match decode_in_threads(reopen, pool, ifd, chunks, codec, limit, err.clone(), &mut place) {
+        Some(reopen) => match decode_in_threads(reopen, pool, extra_overhead, ifd, chunks, codec, limit, err.clone(), &mut place) {
             // Quiet worker reads can discover bytes beyond the prefetched ranges. Replay
             // through the primary decoder so its nonquiet source records the missing blocks.
             // Placement overwrites output samples; resource refusals remain terminal.
@@ -1458,7 +1469,7 @@ pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
     };
     #[cfg(not(threads))]
     let first = {
-        let _ = (reopen, pool, ifd);
+        let _ = (reopen, pool, extra_overhead, ifd);
         0
     };
     let codec_ref = codec.map(std::sync::Arc::as_ref);
@@ -1529,13 +1540,32 @@ struct DecodeThreadPoolState {
     queue: std::collections::VecDeque<Box<dyn FnOnce() + Send>>,
     idle: usize,
     fork_gen: u64,
+    next_id: u64,
+    spawning: usize,
+    /// Live worker handles, keyed by worker id. Moved to `exiting` before a worker returns so
+    /// [`DecodeThreadPool::hold_for_fork`] (and subsequent submits) can join exiting workers
+    /// before a `fork()` copies the process.
+    handles: std::collections::BTreeMap<u64, std::thread::JoinHandle<()>>,
+    /// Worker threads that have left the pool and are finishing thread teardown.
+    exiting: Vec<std::thread::JoinHandle<()>>,
+    /// Workers that decided to exit before `submit` stored their `JoinHandle`.
+    exited_early: std::collections::BTreeSet<u64>,
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl DecodeThreadPool {
     const fn new() -> Self {
         Self {
-            state: std::sync::Mutex::new(DecodeThreadPoolState { queue: std::collections::VecDeque::new(), idle: 0, fork_gen: 0 }),
+            state: std::sync::Mutex::new(DecodeThreadPoolState {
+                queue: std::collections::VecDeque::new(),
+                idle: 0,
+                fork_gen: 0,
+                next_id: 1,
+                spawning: 0,
+                handles: std::collections::BTreeMap::new(),
+                exiting: Vec::new(),
+                exited_early: std::collections::BTreeSet::new(),
+            }),
             wake: std::sync::Condvar::new(),
         }
     }
@@ -1543,6 +1573,28 @@ impl DecodeThreadPool {
     fn lock(&self) -> std::sync::MutexGuard<'_, DecodeThreadPoolState> {
         crate::par::fork_safe();
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Joins every decode worker that has left the pool and is finishing thread teardown, then
+    /// returns the pool lock held across `fork()`. Any remaining parked idle worker is blocked on
+    /// `self.state` inside `wait_timeout_while`, so no worker can enter thread teardown while the
+    /// returned guard is held.
+    #[cfg(unix)]
+    fn hold_for_fork(&self) -> std::sync::MutexGuard<'_, DecodeThreadPoolState> {
+        loop {
+            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while state.spawning > 0 {
+                state = self.wake.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if state.exiting.is_empty() {
+                return state;
+            }
+            let to_join = std::mem::take(&mut state.exiting);
+            drop(state);
+            for handle in to_join {
+                let _ = handle.join();
+            }
+        }
     }
 
     /// Dispatches each job in `tasks` either to a parked idle worker or to a newly spawned worker
@@ -1553,13 +1605,20 @@ impl DecodeThreadPool {
             return;
         }
         let now_gen = crate::par::fork_generation();
-        let spawn_tasks = {
+        let (reap, spawn_jobs) = {
             let mut state = self.lock();
             if state.fork_gen != now_gen {
+                // In a forked child, parent JoinHandles refer to threads that do not exist here;
+                // never drop them (which would call pthread_detach on a stale thread id).
                 state.queue.clear();
                 state.idle = 0;
+                state.spawning = 0;
+                state.exited_early.clear();
+                std::mem::forget(std::mem::take(&mut state.handles));
+                std::mem::forget(std::mem::take(&mut state.exiting));
                 state.fork_gen = now_gen;
             }
+            let reap = std::mem::take(&mut state.exiting);
             let free_idle = state.idle.saturating_sub(state.queue.len());
             let reuse = free_idle.min(tasks.len());
             let remaining = tasks.split_off(reuse);
@@ -1573,15 +1632,85 @@ impl DecodeThreadPool {
                     }
                 }
             }
-            remaining
+            let mut jobs = Vec::with_capacity(remaining.len());
+            for job in remaining {
+                let id = state.next_id;
+                state.next_id = state.next_id.wrapping_add(1).max(1);
+                jobs.push((id, job));
+            }
+            state.spawning += jobs.len();
+            (reap, jobs)
         };
-        for job in spawn_tasks {
-            let _ = std::thread::Builder::new().spawn(move || Self::worker_loop(now_gen, job));
+        for handle in reap {
+            let _ = handle.join();
+        }
+        if spawn_jobs.is_empty() {
+            return;
+        }
+        let spawned_count = spawn_jobs.len();
+        let mut spawned = Vec::with_capacity(spawned_count);
+        for (id, job) in spawn_jobs {
+            if let Ok(handle) = std::thread::Builder::new().spawn(move || Self::worker_loop(id, now_gen, job)) {
+                spawned.push((id, handle));
+            }
+        }
+        let reap_now = {
+            let mut state = self.lock();
+            state.spawning = state.spawning.saturating_sub(spawned_count);
+            let mut reap_now = Vec::new();
+            if state.fork_gen == now_gen {
+                for (id, handle) in spawned {
+                    if state.exited_early.remove(&id) {
+                        reap_now.push(handle);
+                    } else {
+                        state.handles.insert(id, handle);
+                    }
+                }
+            } else {
+                std::mem::forget(spawned);
+            }
+            if state.spawning == 0 {
+                self.wake.notify_all();
+            }
+            reap_now
+        };
+        for handle in reap_now {
+            let _ = handle.join();
         }
     }
 
-    fn worker_loop(my_gen: u64, first_job: Box<dyn FnOnce() + Send>) {
+    fn worker_loop(worker_id: u64, my_gen: u64, first_job: Box<dyn FnOnce() + Send>) {
+        struct ExitGuard {
+            worker_id: u64,
+            my_gen: u64,
+            retired: bool,
+        }
+        impl ExitGuard {
+            fn retire_locked(&mut self, state: &mut DecodeThreadPoolState) {
+                if self.retired {
+                    return;
+                }
+                self.retired = true;
+                if state.fork_gen == self.my_gen {
+                    if let Some(handle) = state.handles.remove(&self.worker_id) {
+                        state.exiting.push(handle);
+                    } else {
+                        state.exited_early.insert(self.worker_id);
+                    }
+                }
+            }
+        }
+        impl Drop for ExitGuard {
+            fn drop(&mut self) {
+                if !self.retired {
+                    let mut state = DECODE_POOL.lock();
+                    self.retire_locked(&mut state);
+                }
+            }
+        }
+
         const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+        let mut exit = ExitGuard { worker_id, my_gen, retired: false };
         let mut job = Some(first_job);
         loop {
             if let Some(j) = job.take() {
@@ -1589,6 +1718,7 @@ impl DecodeThreadPool {
             }
             let mut state = DECODE_POOL.lock();
             if state.fork_gen != my_gen {
+                exit.retired = true;
                 return;
             }
             if let Some(next_job) = state.queue.pop_front() {
@@ -1603,6 +1733,7 @@ impl DecodeThreadPool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.idle = state.idle.saturating_sub(1);
             if state.fork_gen != my_gen {
+                exit.retired = true;
                 return;
             }
             if let Some(next_job) = state.queue.pop_front() {
@@ -1611,6 +1742,7 @@ impl DecodeThreadPool {
                 continue;
             }
             if wait_res.timed_out() {
+                exit.retire_locked(&mut state);
                 return;
             }
         }
@@ -1639,12 +1771,52 @@ impl TaskBarrier {
     }
 
     fn wait_all(&self) {
+        self.wait_all_ignoring_panic();
+        if self.panicked.load(std::sync::atomic::Ordering::Acquire) {
+            panic!("TIFF decode worker panicked");
+        }
+    }
+
+    fn wait_all_ignoring_panic(&self) {
         let mut guard = self.remaining.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         while *guard > 0 {
             guard = self.done.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        if self.panicked.load(std::sync::atomic::Ordering::Acquire) {
-            panic!("TIFF decode worker panicked");
+    }
+}
+
+/// Ensures pool decode tasks stop and finish before `_running` (fork gate) and `reserved`
+/// (`DECODE_WORKERS`) are released, even if `place` unwinds with a panic.
+#[cfg(not(target_family = "wasm"))]
+struct DecodeCleanup<T> {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: Option<std::sync::mpsc::Receiver<T>>,
+    barrier: std::sync::Arc<TaskBarrier>,
+    finished: bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<T> DecodeCleanup<T> {
+    fn finish(mut self) {
+        self.finished = true;
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.rx.take();
+        self.barrier.wait_all();
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<T> Drop for DecodeCleanup<T> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.rx.take();
+        if std::thread::panicking() {
+            self.barrier.wait_all_ignoring_panic();
+        } else {
+            self.barrier.wait_all();
         }
     }
 }
@@ -1677,6 +1849,7 @@ impl Drop for TaskBarrierGuard {
 fn decode_in_threads<D: Read + Seek + Send + 'static>(
     reopen: Reopen<D>,
     pool: Option<&std::sync::Arc<DecoderPool<D>>>,
+    extra_overhead: u64,
     ifd: usize,
     chunks: &[u32],
     codec: Option<&std::sync::Arc<crate::tiff_codecs::ChunkCodec>>,
@@ -1811,14 +1984,16 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
             }
             // A decoder that failed is not kept: its state is not known.
             if let (Some(p), false) = (pool.as_deref(), failed) {
-                p.give_back(ifd, d);
+                p.give_back_with_overhead(ifd, d, extra_overhead);
             }
         }));
     }
     drop(tx);
     DECODE_POOL.submit(tasks);
+    // Declared after `_running` and `reserved` so unwind drops workers first.
+    let cleanup = DecodeCleanup { stop, rx: Some(rx), barrier, finished: false };
     let mut result = Ok(());
-    'recv: for r in &rx {
+    'recv: for r in cleanup.rx.as_ref().expect("receiver live") {
         match r {
             Ok(decoded_batch) => {
                 for chunk in decoded_batch {
@@ -1836,9 +2011,7 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     }
     // Stop the workers early on an error, drop the receiver so any blocked sender unblocks,
     // and wait for every worker to exit before releasing `_running` and `reserved`.
-    stop.store(true, Ordering::Relaxed);
-    drop(rx);
-    barrier.wait_all();
+    cleanup.finish();
     result?;
     Ok(next.load(Ordering::Relaxed).min(chunks.len()))
 }
@@ -2146,6 +2319,7 @@ pub(crate) fn read_geotiff_with_limits(path: &std::path::Path, limits: crate::co
         &mut dec,
         Some(reopen),
         None,
+        0,
         0,
         &chunks,
         codec.as_ref(),
@@ -3475,7 +3649,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let decoded = crate::config::with_options(&[(key, "YES")], || {
-                decode_in_threads(reopen.clone(), None, 0, &[0, 1, 2, 3], None, usize::MAX, err.clone(), &mut |_| Ok(())).unwrap()
+                decode_in_threads(reopen.clone(), None, 0, 0, &[0, 1, 2, 3], None, usize::MAX, err.clone(), &mut |_| Ok(())).unwrap()
             });
             assert_eq!(decoded, 0, "no worker opened a decoder");
             if !seen.lock().unwrap().is_empty() || crate::par::threads() < 2 || std::time::Instant::now() > deadline {
@@ -3810,22 +3984,78 @@ mod tests {
                 let data = &data;
                 scope.spawn(move || {
                     let mut reader = crate::open_raster_lazy(path_str).unwrap();
-                    let y0 = t * 128;
-                    for col_tile in 0..4usize {
-                        let x0 = col_tile * 32;
-                        let w = Window::new(x0, y0, 32, 128);
+                    // Step across disjoint y ranges so every successive window touches uncached
+                    // 1-row strips and submits fresh decode work rather than hitting cached rows.
+                    for row_tile in 0..4usize {
+                        let y0 = (t * 4 + row_tile) * 32;
+                        let w = Window::new(0, y0, cols, 32);
                         let ds = reader.read_window(w, &WindowOptions { bands: vec![1, 2, 3], overview: None }).unwrap();
                         let got = ds.raster.data.as_u8_slice().unwrap();
                         for b in 0..bands {
-                            for dy in 0..128 {
-                                let src_off = b * rows * cols + (y0 + dy) * cols + x0;
-                                let dst_off = b * 128 * 32 + dy * 32;
-                                assert_eq!(&got[dst_off..dst_off + 32], &data[src_off..src_off + 32]);
+                            for dy in 0..32 {
+                                let src_off = b * rows * cols + (y0 + dy) * cols;
+                                let dst_off = b * 32 * cols + dy * cols;
+                                assert_eq!(&got[dst_off..dst_off + cols], &data[src_off..src_off + cols]);
                             }
                         }
                     }
                 });
             }
         });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn decode_pool_reuses_worker_threads_across_batches() {
+        use std::collections::HashSet;
+        use std::sync::{Arc, Mutex};
+
+        let run_batch = |n: usize| -> HashSet<std::thread::ThreadId> {
+            let ids = Arc::new(Mutex::new(HashSet::new()));
+            let barrier = TaskBarrier::new(n);
+            let mut tasks: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(n);
+            for _ in 0..n {
+                let ids = ids.clone();
+                let guard = TaskBarrierGuard(barrier.clone());
+                tasks.push(Box::new(move || {
+                    let _done = guard;
+                    ids.lock().unwrap().insert(std::thread::current().id());
+                }));
+            }
+            DECODE_POOL.submit(tasks);
+            barrier.wait_all();
+            let guard = ids.lock().unwrap();
+            guard.clone()
+        };
+
+        let first = run_batch(2);
+        assert!(!first.is_empty());
+        // Wait briefly for the finished workers to park in `wait_timeout_while` (well before
+        // their 100 ms idle timeout) so reuse is deterministic even under heavy CI load.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        while DECODE_POOL.lock().idle == 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let second = run_batch(2);
+        assert!(
+            second.iter().any(|id| first.contains(id)),
+            "expected a worker from the first batch ({first:?}) to handle a job in the second batch ({second:?})"
+        );
+    }
+
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    #[test]
+    fn decode_pool_hold_for_fork_joins_timed_out_workers() {
+        let barrier = TaskBarrier::new(1);
+        let guard = TaskBarrierGuard(barrier.clone());
+        DECODE_POOL.submit(vec![Box::new(move || {
+            let _done = guard;
+        })]);
+        barrier.wait_all();
+        // Wait past the 100 ms idle timeout so the worker moves itself into `exiting`.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let held = DECODE_POOL.hold_for_fork();
+        assert!(held.exiting.is_empty());
+        drop(held);
     }
 }
