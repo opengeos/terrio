@@ -41,7 +41,7 @@ pub(crate) const TOO_WIDE: usize = usize::MAX / 4;
 #[test]
 fn pyramids_the_process_cannot_hold_are_refused_before_any_row_is_read() {
     if crate::usable_memory().is_none() {
-        return; // Nothing to refuse against: `usable_memory` reads `/proc`.
+        return; // Nothing to refuse against: `usable_memory` is unknown here.
     }
     // A level of 2^40 x 4096 pixels: its rows alone take more than any machine holds.
     let w = 1usize << 40;

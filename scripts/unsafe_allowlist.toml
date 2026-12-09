@@ -27,6 +27,11 @@ count = 1
 origin = "added"
 reason = "GetLogicalDrives, a Windows call with no arguments, lists the drives for the file browser of terrio ui without touching each disk"
 
+[files."crates/terrio/src/dataset.rs"]
+count = 4
+origin = "added"
+reason = "Read-only OS queries for usable_memory: GlobalMemoryStatusEx and QueryInformationJobObject on Windows, sysctlbyname(hw.memsize) and getrlimit on macOS, into initialized buffers of the sizes they require"
+
 [files."crates/terrio/src/drivers/jp2.rs"]
 count = 37
 origin = "existing"
