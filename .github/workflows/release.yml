@@ -145,11 +145,11 @@ jobs:
         run: |
           set -euo pipefail
           curl_index() {
-            local max_time="${1:-60}"
-            local retry_max_time="${2:-$max_time}"
-            shift 2
-            curl --silent --show-error --retry 5 --retry-delay 5 \
-              --max-time "$max_time" --retry-max-time "$retry_max_time" \
+            local budget="${1:-60}"
+            shift
+            local max_time=$(( budget < 60 ? budget : 60 ))
+            timeout "$budget" curl --silent --show-error --retry 5 --retry-delay 5 \
+              --max-time "$max_time" --retry-max-time "$budget" \
               -A "terrio release (https://github.com/opengeos/terrio)" "$@"
           }
           sparse_index_url() {
@@ -165,19 +165,20 @@ jobs:
               printf 'https://index.crates.io/%s/%s/%s' "${lower:0:2}" "${lower:2:2}" "$lower"
             fi
           }
-          # Returns 0 if crate@version is in the sparse index, 1 if absent, 2 on HTTP/network error.
-          # Optional 3rd arg caps the total request/retry budget in seconds.
+          # Returns 0 if crate@version is in the sparse index, 1 if absent,
+          # 2 on transient HTTP/network/timeout error, 3 on sparse-index parse error.
+          # Optional 3rd arg caps total elapsed wall time (including curl retries) in seconds.
           crate_version_in_index() {
             local crate="$1"
             local version="$2"
             local budget="${3:-60}"
-            local max_time=$(( budget < 60 ? budget : 60 ))
             local url
             url=$(sparse_index_url "$crate")
             local tmp
             tmp=$(mktemp)
             local status
-            status=$(curl_index "$max_time" "$budget" -o "$tmp" -w '%{http_code}' "$url") || {
+            status=$(curl_index "$budget" -o "$tmp" -w '%{http_code}' "$url") || {
+              echo "crates.io sparse index request failed or timed out while checking $crate $version" >&2
               rm -f "$tmp"
               return 2
             }
@@ -185,7 +186,7 @@ jobs:
               rm -f "$tmp"
               return 1
             elif [ "$status" != "200" ]; then
-              echo "::error::crates.io sparse index returned HTTP $status while checking $crate $version"
+              echo "crates.io sparse index returned HTTP $status while checking $crate $version" >&2
               rm -f "$tmp"
               return 2
             fi
@@ -198,7 +199,7 @@ jobs:
               return 1
             fi
             echo "::error::Failed to parse crates.io sparse index entry for $crate $version (jq exit $jq_rc)"
-            return 2
+            return 3
           }
           metadata=$(cargo metadata --no-deps --format-version 1)
           for crate in terrio-crs terrio terrio-cli; do
@@ -209,6 +210,9 @@ jobs:
               echo "$crate $version is already on crates.io"
               continue
             elif [ "$rc" -ne 1 ]; then
+              if [ "$rc" -eq 2 ]; then
+                echo "::error::Could not query crates.io sparse index for $crate $version; rerunning this job is safe."
+              fi
               exit 1
             fi
             # If a rerun races an immediately prior upload before the sparse index updates,
@@ -229,27 +233,28 @@ jobs:
             fi
             # Cargo's own post-publish index wait times out after 60s with a warning and
             # exit code 0, which lets the next dependent crate fail to resolve the version
-            # just uploaded. Poll the sparse index under a shared 300s deadline until the
+            # just uploaded. Poll the sparse index under a strict 300s deadline until the
             # new version is actually visible (absorbing transient index errors within the
             # budget so a brief outage does not leave a release half-published).
             if [ "$crate" != "terrio-cli" ]; then
               deadline=$((SECONDS + 300))
               while true; do
                 remaining=$((deadline - SECONDS))
-                if [ "$remaining" -le 0 ]; then
-                  echo "::error::Timed out waiting for $crate $version to appear in the crates.io sparse index."
-                  exit 1
+                if [ "$remaining" -gt 0 ]; then
+                  rc=0
+                  crate_version_in_index "$crate" "$version" "$remaining" || rc=$?
+                  if [ "$rc" -eq 0 ]; then
+                    echo "$crate $version is visible in the crates.io sparse index"
+                    break
+                  elif [ "$rc" -eq 3 ]; then
+                    exit 1
+                  elif [ "$rc" -eq 2 ]; then
+                    echo "::warning::Transient crates.io sparse index error while waiting for $crate $version; retrying within deadline."
+                  fi
+                  remaining=$((deadline - SECONDS))
                 fi
-                rc=0
-                crate_version_in_index "$crate" "$version" "$remaining" || rc=$?
-                if [ "$rc" -eq 0 ]; then
-                  echo "$crate $version is visible in the crates.io sparse index"
-                  break
-                fi
-                # rc=1 (not yet visible) or rc=2 (transient index error): keep polling until deadline.
-                remaining=$((deadline - SECONDS))
                 if [ "$remaining" -le 0 ]; then
-                  echo "::error::Timed out waiting for $crate $version to appear in the crates.io sparse index."
+                  echo "::error::Timed out after 300s waiting for $crate $version to appear in the crates.io sparse index. Earlier crates in this job may already be uploaded; rerunning this job is safe."
                   exit 1
                 fi
                 sleep_for=$(( remaining < 10 ? remaining : 10 ))
