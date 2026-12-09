@@ -2475,8 +2475,10 @@ impl LazyRaster {
     /// the value to compare the band's pixels, widened to `f64`, with. **For Int64 and UInt64 bands
     /// it is not exact beyond 2^53 in magnitude** (see below).
     ///
-    /// A Float32 band whose tag declares `-9999.9` holds `-9999.900390625` in its pixels: this
-    /// returns that value, where [`Self::band_nodata`] returns `-9999.9`, which no pixel equals. A
+    /// A Float32 band whose nodata is declared as `-9999.9` holds `-9999.900390625` in its pixels:
+    /// this returns that value. [`Self::band_nodata`] returns `-9999.9` when the value comes from
+    /// metadata such as PAM (where terrio's writer puts it), which no pixel equals; a native Float32
+    /// `GDAL_NODATA` tag is already rounded when the file is opened. A
     /// Float16 band (read as Float32) holds the value rounded to Float16: `-10000`. `None` when the
     /// band has no nodata, or when no sample of its type holds the declared value:
     ///
