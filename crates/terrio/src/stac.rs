@@ -878,13 +878,12 @@ fn profile_section_has_credentials(path: &std::path::Path, section: Option<&str>
 
 /// An href resolved against the location of the document holding it.
 ///
-/// Windows path forms are recognised on every platform, so a document resolves its hrefs the
-/// same way wherever it is read: a drive-letter href (`C:/a.tif`, `C:\a.tif`) is absolute, and a
-/// base written as `\\server\share\...` or `\\?\...` is resolved as a UNC or verbatim path. A
-/// POSIX base (`/a\b/c.vrt`) otherwise keeps `\` as an ordinary name character off Windows. `..`
-/// never climbs above a base's root (`/`, a drive, a share or a verbatim volume). Against a drive,
-/// UNC or verbatim base, a drive-less rooted href (`\data\a.tif`) starts at that root, as Windows
-/// resolves it.
+/// Windows path rules (both separators, drive-letter and `\\server\share` hrefs as absolute paths,
+/// `\data\a.tif` as rooted) apply on Windows, and to a base written in a Windows form (`C:\...`,
+/// `\\server\share\...`, `\\?\...`) wherever it is read. Off Windows, a POSIX base keeps `\` as an
+/// ordinary name character and joins Windows-form hrefs under its own directory. Empty, `.` and
+/// `..` segments of the base collapse as on the filesystem, and `..` never climbs above the base's
+/// root: `/`, a drive, a share or a verbatim volume.
 pub(crate) fn resolve_href(base: &str, href: &str) -> String {
     if href.contains("://") || href.starts_with("/vsi") {
         return href.to_string();
@@ -938,106 +937,77 @@ pub(crate) fn resolve_href(base: &str, href: &str) -> String {
         } else {
             format!("{scheme}://{authority}/{}{href_tail}", parts.join("/"))
         };
-    } else if href.starts_with('/') || is_windows_drive_path(href) || href.starts_with(r"\\") || std::path::Path::new(href).is_absolute() {
+    }
+    // A query or fragment is dropped from the base; the `?` of a verbatim prefix (`\\?\`) is not one.
+    let base_clean = match base.strip_prefix(r"\\?\") {
+        Some(after) => &base[..4 + after.find(['?', '#']).unwrap_or(after.len())],
+        None => base.split(['?', '#']).next().unwrap_or(base),
+    };
+    // Windows path rules apply on Windows, and to a base written in a Windows form wherever it is
+    // read. A POSIX base read elsewhere keeps `\` as a name character and joins Windows-form hrefs
+    // under its own directory, as before.
+    let windows_base =
+        base_clean.starts_with(r"\\") || is_windows_drive_path(base_clean) || (cfg!(windows) && base_clean.starts_with("//"));
+    let windows_rules = cfg!(windows) || windows_base;
+    if href.starts_with('/')
+        || std::path::Path::new(href).is_absolute()
+        || (windows_rules && (is_windows_drive_path(href) || href.starts_with(r"\\")))
+    {
         return href.to_string();
     }
-    if let Some(after_prefix) = base.strip_prefix(r"\\?\") {
-        let rest = after_prefix.split(['?', '#']).next().unwrap_or(after_prefix);
-        let dir = match rest.rfind(['/', '\\']) {
-            Some(i) => &rest[..i],
-            None => "",
-        };
-        let mut parts: Vec<&str> = dir.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect();
-        let root_len = if parts.first().is_some_and(|p| p.eq_ignore_ascii_case("UNC")) { 3 } else { 1 };
-        if href.starts_with('\\') {
-            // A rooted href without a drive starts at the root of the base's volume or share.
-            parts.truncate(root_len);
-        }
-        for seg in href.split(['/', '\\']) {
-            match seg {
-                "." | "" => {}
-                ".." if parts.len() > root_len && parts.last() != Some(&"..") => {
-                    parts.pop();
-                }
-                ".." if parts.len() <= root_len => {}
-                s => parts.push(s),
-            }
-        }
-        return format!(r"\\?\{}", parts.join(r"\"));
-    }
-    let base_clean = base.split(['?', '#']).next().unwrap_or(base);
-    // A UNC base, written with backslashes or, on Windows, with forward slashes (`//server/share`).
-    let unc_rest = base_clean.strip_prefix(r"\\").or_else(|| if cfg!(windows) { base_clean.strip_prefix("//") } else { None });
-    if let Some(rest) = unc_rest {
-        let dir = match rest.rfind(['/', '\\']) {
-            Some(i) => &rest[..i],
-            None => "",
-        };
-        let mut parts: Vec<&str> = dir.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect();
-        if href.starts_with('\\') {
-            // A rooted href without a drive starts at the root of the share.
-            parts.truncate(2);
-        }
-        for seg in href.split(['/', '\\']) {
-            match seg {
-                "." | "" => {}
-                ".." if parts.len() > 2 && parts.last() != Some(&"..") => {
-                    parts.pop();
-                }
-                ".." if parts.len() <= 2 => {}
-                s => parts.push(s),
-            }
-        }
-        return format!(r"\\{}", parts.join(r"\"));
-    }
-    let split_backslash = cfg!(windows) || is_windows_drive_path(base_clean);
-    // A rooted href without a drive (`\data\a.tif`) is relative to the root of the base's drive, as
-    // Windows resolves it.
-    if is_windows_drive_path(base_clean) && href.starts_with('\\') {
-        return format!("{}{href}", &base_clean[..2]);
-    }
-    let dir = if split_backslash {
-        match base_clean.rfind(['/', '\\']) {
-            Some(i) => &base_clean[..i],
-            None => "",
-        }
-    } else {
-        match base_clean.rfind('/') {
-            Some(i) => &base_clean[..i],
-            None => "",
-        }
+    let separators: &[char] = if windows_rules { &['/', '\\'] } else { &['/'] };
+    let dir = match base_clean.rfind(separators) {
+        Some(i) => &base_clean[..i],
+        None => "",
     };
-    // Empty and `.` segments of a local base name no directory (`out//c.vrt` and `out/./c.vrt` are
-    // `out/c.vrt`), so `..` must not spend itself on them. A `/`-rooted base keeps its root as a
-    // leading empty segment, so `..` stops there and the result stays rooted.
-    let mut parts: Vec<&str> = if base_clean.starts_with('/') { vec![""] } else { Vec::new() };
-    if split_backslash {
-        parts.extend(dir.split(['/', '\\']).filter(|s| !s.is_empty() && *s != "."));
+    // The base's prefix, the rest of its directory, how many leading segments of that rest form
+    // its root (which `..` never leaves), and the separator the result is joined with.
+    let (prefix, rest, root_len, joiner) = if let Some(rest) = dir.strip_prefix(r"\\?\") {
+        // A verbatim path keeps its volume (`\\?\C:`) or its share (`\\?\UNC\server\share`).
+        let unc = rest.split(separators).next().is_some_and(|p| p.eq_ignore_ascii_case("UNC"));
+        (r"\\?\", rest, if unc { 3 } else { 1 }, r"\")
+    } else if let Some(rest) = dir.strip_prefix(r"\\").or_else(|| if windows_base { dir.strip_prefix("//") } else { None }) {
+        // A UNC path keeps its server and share.
+        (r"\\", rest, 2, r"\")
+    } else if is_windows_drive_path(base_clean) {
+        ("", dir, 1, "/")
+    } else if base_clean.starts_with('/') || (windows_rules && base_clean.starts_with('\\')) {
+        // A rooted path without a drive: its root is the leading separator itself.
+        ("/", dir.trim_start_matches(separators), 0, "/")
     } else {
-        parts.extend(dir.split('/').filter(|s| !s.is_empty() && *s != "."));
-    }
-    let has_root = is_windows_drive_path(base_clean) || base_clean.starts_with('/');
-    fn apply<'a>(parts: &mut Vec<&'a str>, seg: &'a str, has_root: bool) {
-        match seg {
-            "." | "" => {}
-            // A relative base can lose its last directory; a rooted base stops at its root below.
-            ".." if parts.len() > usize::from(has_root) && parts.last() != Some(&"..") => {
-                parts.pop();
-            }
-            ".." if has_root && parts.len() == 1 => {}
-            s => parts.push(s),
+        ("", dir, 0, "/")
+    };
+    let mut segments = rest.split(separators);
+    let mut parts: Vec<&str> = segments.by_ref().take(root_len).collect();
+    let root_len = parts.len();
+    // A rooted href without a drive (`\data\a.tif`) starts at the base's root, as Windows resolves it.
+    let href_rooted = windows_rules && href.starts_with('\\');
+    let prefix = if href_rooted && prefix.is_empty() && root_len == 0 { "/" } else { prefix };
+    let clamped = root_len > 0 || prefix == "/";
+    if !href_rooted {
+        // Empty, `.` and `..` segments of the base collapse as they would on the filesystem.
+        for seg in segments {
+            push_segment(&mut parts, seg, root_len, clamped);
         }
     }
-    if split_backslash {
-        for seg in href.split(['/', '\\']) {
-            apply(&mut parts, seg, has_root);
-        }
-    } else {
-        for seg in href.split('/') {
-            apply(&mut parts, seg, has_root);
-        }
+    for seg in href.split(separators) {
+        push_segment(&mut parts, seg, root_len, clamped);
     }
-    parts.join("/")
+    format!("{prefix}{}", parts.join(joiner))
+}
+
+/// Appends one segment of a relative path to `parts`. The first `root_len` segments are never
+/// removed. When the path is `clamped` (it has a root), `..` at the root is dropped; otherwise it
+/// is kept, as in `../a.tif`.
+fn push_segment<'a>(parts: &mut Vec<&'a str>, seg: &'a str, root_len: usize, clamped: bool) {
+    match seg {
+        "." | "" => {}
+        ".." if parts.len() > root_len && parts.last() != Some(&"..") => {
+            parts.pop();
+        }
+        ".." if clamped => {}
+        s => parts.push(s),
+    }
 }
 
 /// Whether `path` starts with a Windows drive prefix such as `C:/` or `C:\`.
@@ -4794,7 +4764,10 @@ mod tests {
         assert_eq!(resolve_href(r"C:\runs\unit\out\\c.vrt", "../library/a.tif"), "C:/runs/unit/library/a.tif");
         assert_eq!(resolve_href(r"C:\runs\.\out\c.vrt", "../../a.tif"), "C:/a.tif");
         // A rooted href without a drive is relative to the root of the base's drive.
-        assert_eq!(resolve_href(r"C:/runs/unit\c.vrt", r"\data\a.tif"), r"C:\data\a.tif");
+        assert_eq!(resolve_href(r"C:/runs/unit\c.vrt", r"\data\a.tif"), "C:/data/a.tif");
+        assert_eq!(resolve_href(r"C:/runs/c.vrt", r"\..\..\x.tif"), "C:/x.tif");
+        // `..` inside the base collapses before the href is applied.
+        assert_eq!(resolve_href(r"C:\runs\a\..\b\c.vrt", "../../x.tif"), "C:/x.tif");
     }
 
     #[test]
@@ -4823,6 +4796,22 @@ mod tests {
         assert_eq!(resolve_href("/c.vrt", "../../x.tif"), "/x.tif");
         assert_eq!(resolve_href("/tmp/c.vrt", "../../x.tif"), "/x.tif");
         assert_eq!(resolve_href("/tmp//dir/./c.vrt", "../a.tif"), "/tmp/a.tif");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_href_treats_drive_less_rooted_paths_as_rooted_on_windows() {
+        assert_eq!(resolve_href(r"\runs\c.vrt", "../x.tif"), "/x.tif");
+        assert_eq!(resolve_href(r"\runs\c.vrt", "../../x.tif"), "/x.tif");
+        assert_eq!(resolve_href("out/c.vrt", r"\data\a.tif"), "/data/a.tif");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn resolve_href_keeps_windows_form_hrefs_under_a_posix_base() {
+        assert_eq!(resolve_href("/tmp/doc/c.vrt", "C:/a.tif"), "/tmp/doc/C:/a.tif");
+        assert_eq!(resolve_href("/tmp/doc/c.vrt", r"\\server\share\a.tif"), r"/tmp/doc/\\server\share\a.tif");
+        assert_eq!(resolve_href("/tmp/doc/c.vrt", r"\data\a.tif"), r"/tmp/doc/\data\a.tif");
     }
 
     #[cfg(windows)]
