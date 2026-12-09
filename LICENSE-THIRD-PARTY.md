@@ -10,7 +10,7 @@ LICENSE-THIRD-PARTY.md`, from `about.toml`.
 
 ## Overview
 
-- Apache License 2.0 (257)
+- Apache License 2.0 (259)
 - MIT License (76)
 - ISC License (20)
 - BSD 3-Clause "New" or "Revised" License (15)
