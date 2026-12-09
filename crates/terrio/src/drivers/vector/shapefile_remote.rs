@@ -1,0 +1,376 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
+
+// Written to match the behavior of GDAL v3.13.3's ESRI Shapefile driver reading through
+// /vsicurl/, as the performance matrix measures it. None of its source files was consulted or
+// translated.
+
+//! A shapefile at a URL or in S3, read by range requests.
+//!
+//! GDAL reads one through `/vsicurl/`: the `.shx` gives the offset of each record, the `.qix`
+//! quadtree the records in a box, and only those records and their `.dbf` rows are requested.
+//! The `.prj` and `.cpg` are small and fetched whole. A shapefile without a usable `.shx` or
+//! `.qix`, and a box whose records and rows cost as much as half of the files to fetch, are not
+//! read here: [`read_filtered`] returns `None` and the caller downloads the files, as before.
+
+use super::shapefile::{self, ShapefileOptions, Sidecar};
+use crate::formats::VectorDriver;
+use crate::http::{HttpOptions, RangeReader, Remote};
+use crate::vfs::Location;
+use crate::{Error, Result};
+use std::io::Read;
+use wbvector::{Feature, Layer};
+
+/// The most bytes of a `.prj` or `.cpg` fetched: a larger one is not read.
+const SIDECAR_CAP: u64 = 16 << 20;
+
+/// The block size of the readers unless a size is set (GDAL's `/vsicurl/` reads 16 KiB). The
+/// records a box finds, their `.shx` entries and `.dbf` rows lie apart in files of many megabytes
+/// when the shapes are not in spatial order, and each fetches the block around it.
+const BLOCK_BYTES: u64 = 8 << 10;
+
+/// What a request is taken to cost, in bytes transferred, when a bbox read decides between the
+/// ranges of its records and the download of the files (GDAL's `/vsicurl/` reads 16 KiB).
+const REQUEST_BYTES: u64 = 16 << 10;
+
+/// The most candidate records, and the most bytes of them, a chunk of a bbox read fetches and
+/// decodes at a time.
+const CHUNK: usize = 1 << 16;
+const CHUNK_BYTES: u64 = 8 << 20;
+
+/// The files of a shapefile at a URL, opened.
+pub(crate) struct Files {
+    name: String,
+    shp: RangeReader,
+    shx: Option<RangeReader>,
+    dbf: Option<RangeReader>,
+    qix: RangeReader,
+    prj: Option<Vec<u8>>,
+    cpg: Option<String>,
+    head: [u8; 100],
+    block: u64,
+}
+
+fn http_options() -> HttpOptions {
+    let mut http = HttpOptions::from_env();
+    if crate::config::get_any(&["TERRIO_HTTP_BLOCK_SIZE", "CPL_VSIL_CURL_CHUNK_SIZE"])
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .is_none_or(|b| b < 1024)
+    {
+        http.block_size = BLOCK_BYTES;
+    }
+    http
+}
+
+/// Whether the error of a request for a `.prj` or `.cpg` says the file is not there: a 404, or the
+/// 403 S3 answers for a key that does not exist (over `https://` as well). A shapefile without
+/// them is read as the download reads it, without; any other failure is the download's to decide.
+fn is_missing(error: &Error) -> bool {
+    matches!(crate::http::error_status(error), Some(404 | 403))
+}
+
+/// `ext`, a shapefile sidecar's extension, in the case of the extension of the `.shp` named
+/// `shp_name`: upper case after `.SHP`. A sidecar that a server holds in another case is not
+/// found, and the files are downloaded as they are for any shapefile without a `.qix`.
+fn sidecar_extension(shp_name: &str, ext: &str) -> String {
+    let upper =
+        std::path::Path::new(shp_name).extension().and_then(|e| e.to_str()).is_some_and(|e| e.bytes().all(|b| b.is_ascii_uppercase()));
+    if upper { ext.to_ascii_uppercase() } else { ext.to_string() }
+}
+
+/// A small file fetched whole; `None` when it is more than [`SIDECAR_CAP`] long.
+fn fetch_whole(remote: &Remote, http: &HttpOptions) -> Result<Option<Vec<u8>>> {
+    let mut reader = RangeReader::open_with(remote, http.clone())?;
+    if reader.len() > SIDECAR_CAP {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(reader.len() as usize);
+    reader.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// What fetching `ranges` of a file `len` long costs, in bytes, in blocks of `block` bytes: those
+/// of the blocks they touch (blocks at most two apart are fetched together, with those between)
+/// and [`REQUEST_BYTES`] for each request. The ranges are costed in file order, whatever order
+/// they come in (a `.shx` need not list the records by offset).
+fn cost(block: u64, ranges: impl Iterator<Item = (u64, u64)>, len: u64) -> u64 {
+    let mut ranges: Vec<(u64, u64)> = ranges.filter(|&(_, length)| length > 0).collect();
+    ranges.sort_unstable();
+    let (mut blocks, mut requests, mut end) = (0u64, 0u64, None::<u64>);
+    for (offset, length) in ranges {
+        let (first, last) = (offset / block, (offset + length - 1) / block);
+        match end {
+            Some(held) if first <= held + 2 => {
+                blocks += (last + 1).saturating_sub(held);
+                end = Some(held.max(last + 1));
+            }
+            _ => {
+                requests += 1;
+                blocks += last + 1 - first;
+                end = Some(last + 1);
+            }
+        }
+    }
+    (blocks * block).min(len) + requests * REQUEST_BYTES
+}
+
+/// A shapefile's location, when `path` is a URL (or S3 object) whose file name is a `.shp` and
+/// the allowed drivers let it be read: the location, the remote file, its name as a download
+/// would give it, and its layer's name.
+fn target(path: &str) -> Result<Option<(Location, Remote, String, String)>> {
+    let location = Location::parse(path);
+    let Some(remote) = location.remote() else { return Ok(None) };
+    let file_name = crate::vfs::download_file_name(&location.file_name());
+    if VectorDriver::for_extension(&file_name) != Some(VectorDriver::Shapefile) {
+        return Ok(None);
+    }
+    crate::formats::check_driver_allowed(VectorDriver::Shapefile.name(), path, crate::formats::Kind::Vector)?;
+    let name = std::path::Path::new(&file_name).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
+    Ok(Some((location, remote, file_name, name)))
+}
+
+/// Whether `path` is the URL (or S3 object) of a shapefile, as [`read_filtered`] reads one.
+pub(crate) fn is_remote_shapefile(path: &str) -> bool {
+    let location = Location::parse(path);
+    location.remote().is_some()
+        && VectorDriver::for_extension(&crate::vfs::download_file_name(&location.file_name())) == Some(VectorDriver::Shapefile)
+}
+
+/// The first 100 bytes of an opened `.shp`, which a download of the file would have checked: by
+/// its name and by its content.
+fn head_of(location: &Location, file_name: &str, shp: &RangeReader) -> Result<[u8; 100]> {
+    let not_a_shapefile = || Error::InvalidData(format!("'{}' is not a shapefile", location.shown()));
+    let mut head = [0u8; 100];
+    shp.clone().read_exact(&mut head).map_err(|_| not_a_shapefile())?;
+    crate::formats::check_remote_head(file_name, &location.shown(), &head, shp.len())?;
+    shapefile::header_layer(&head, "").map_err(|_| not_a_shapefile())?;
+    Ok(head)
+}
+
+/// The name of the layer of the shapefile at `path`, when it is a URL of one: its first bytes
+/// are requested, not its files. `None` for another path.
+pub(crate) fn layer_name(path: &str) -> Result<Option<String>> {
+    let Some((location, remote, file_name, name)) = target(path)? else { return Ok(None) };
+    // Anything unexpected is the download's to report, as for any other read of the shapefile.
+    let named = RangeReader::open_with(&remote, http_options()).and_then(|shp| head_of(&location, &file_name, &shp));
+    Ok(named.ok().map(|_| name))
+}
+
+impl Files {
+    /// Opens the shapefile at `path` when it is a URL whose file name is a `.shp` and it has a
+    /// `.qix`, `.shx` and `.dbf` as well: the `.qix` first, then the `.shp`, `.shx` and `.dbf` and
+    /// the whole `.prj` and `.cpg` that exist, in one round of requests. `None` for another path
+    /// and for anything else, which the download of the files reads as it reads any shapefile: a
+    /// file missing or whose request failed, or a `.shp` that is not one.
+    pub(crate) fn open(path: &str) -> Result<Option<Self>> {
+        let Some((location, remote, file_name, name)) = target(path)? else { return Ok(None) };
+        Ok(Self::open_files(&location, &remote, &file_name, name).ok())
+    }
+
+    fn open_files(location: &Location, remote: &Remote, file_name: &str, name: String) -> Result<Self> {
+        let http = http_options();
+        // In the case of the `.shp`'s extension, as a server that tells cases apart has them.
+        let sidecar = |ext: &str| {
+            let located = location.with_extension(&sidecar_extension(file_name, ext)).and_then(|l| l.remote());
+            located.ok_or_else(|| Error::InvalidArgument("no sidecar name".into()))
+        };
+        // The `.qix` first: without one the files are downloaded, and no other file is opened for
+        // it (a request, where the download's own read of the `.shp` starts).
+        let qix = RangeReader::open_with(&sidecar("qix")?, http.clone())?;
+        let text = |ext: &str| match fetch_whole(&sidecar(ext)?, &http) {
+            Err(error) if is_missing(&error) => Ok(None),
+            found => found,
+        };
+        let mut pieces = crate::par::map_waiting(5, 5, |i| -> Result<(Option<RangeReader>, Option<Vec<u8>>)> {
+            let reader = |remote: Remote| RangeReader::open_with(&remote, http.clone()).map(|r| (Some(r), None));
+            match i {
+                0 => reader(remote.clone()),
+                1 => reader(sidecar("shx")?),
+                2 => reader(sidecar("dbf")?),
+                3 => text("prj").map(|bytes| (None, bytes)),
+                _ => text("cpg").map(|bytes| (None, bytes)),
+            }
+        })?
+        .into_iter();
+        let mut next = || pieces.next().ok_or_else(|| Error::InvalidData("a shapefile's files were not opened".into()));
+        let (Some(shp), Some(shx), Some(dbf)) = (next()?.0, next()?.0, next()?.0) else {
+            return Err(Error::InvalidData("a shapefile's files were not opened".into()));
+        };
+        let (prj, cpg) = (next()?.1, next()?.1);
+        let head = head_of(location, file_name, &shp)?;
+        let cpg = cpg.and_then(|bytes| String::from_utf8(bytes).ok());
+        Ok(Self { name, shp, shx: Some(shx), dbf: Some(dbf), qix, prj, cpg, head, block: http.block_size })
+    }
+
+    /// The record numbers and offsets in the `.shp` of the records `.qix` gives for `rect`, as
+    /// [`shapefile::open_qix_candidates`] gives them for a local shapefile; `None` when the
+    /// `.shx` or `.qix` is absent, malformed or stale, or `proceed`, given the record numbers the
+    /// `.qix` finds, says no. The `.shx` entries are fetched together.
+    fn candidates(&self, rect: (f64, f64, f64, f64), proceed: &dyn Fn(&[usize]) -> bool) -> Result<Option<Vec<(usize, u64)>>> {
+        let (Some(shx), qix) = (&self.shx, &self.qix) else { return Ok(None) };
+        let (qix_file, shx_file) = (qix.clone(), shx.clone());
+        let (fetch_qix, fetch_shx) = (
+            |ranges: &[(u64, u64)]| qix_file.prefetch(ranges).map_err(Error::from),
+            |ranges: &[(u64, u64)]| shx_file.prefetch(ranges).map_err(Error::from),
+        );
+        shapefile::qix_candidates_of(
+            Sidecar { reader: &mut shx.clone(), len: shx.len(), fetch: Some(&fetch_shx) },
+            Sidecar { reader: &mut qix.clone(), len: qix.len(), fetch: Some(&fetch_qix) },
+            rect,
+            self.shp.len(),
+            proceed,
+        )
+    }
+
+    /// Whether fetching the records and rows costs as much as half of the `.shp` and `.dbf`, which
+    /// their download fetches in fewer requests. `shp` and `dbf` are the ranges to fetch.
+    fn too_costly(&self, shp: impl Iterator<Item = (u64, u64)>, dbf: impl Iterator<Item = (u64, u64)>) -> bool {
+        let (shp_len, dbf_len) = (self.shp.len(), self.dbf.as_ref().map_or(0, RangeReader::len));
+        cost(self.block, shp, shp_len) + cost(self.block, dbf, dbf_len) >= (shp_len + dbf_len) / 2
+    }
+}
+
+/// Reads the live features of the shapefile at `path` whose bounding box intersects `bbox`, as
+/// [`shapefile::read_filtered`] reads them from a file, honoring `skip` and `max`: the `.qix`
+/// finds the records, whose `.shx` entries, `.shp` records and `.dbf` rows are fetched in as few
+/// requests as the file's layout allows. `None` for a path that is not a URL of a shapefile, and
+/// for one without a usable `.shx` and `.qix`, which the caller reads as it reads other remote
+/// files.
+pub(crate) fn read_filtered(
+    path: &str,
+    bbox: (f64, f64, f64, f64),
+    skip: usize,
+    max: Option<usize>,
+    options: &ShapefileOptions,
+) -> Result<Option<Layer>> {
+    let Some(files) = Files::open(path)? else { return Ok(None) };
+    // Nothing is returned before the read is done: whatever goes wrong on the way (a request that
+    // fails, a file that is not what it should be) is left to the download of the files, which
+    // reads or reports as it does for any shapefile.
+    Ok(read_with(&files, bbox, skip, max, options).ok().flatten())
+}
+
+fn read_with(
+    files: &Files,
+    bbox: (f64, f64, f64, f64),
+    skip: usize,
+    max: Option<usize>,
+    options: &ShapefileOptions,
+) -> Result<Option<Layer>> {
+    let rect = super::corners_extent(bbox);
+    let method = options.method();
+    let shp_len = files.shp.len();
+    let mut layer = shapefile::header_layer(&files.head, &files.name)?;
+    let mut dbf = files.dbf.as_ref().map(|r| shapefile::dbf_random(r.clone(), r.len(), files.cpg.as_deref())).transpose()?;
+    if let Some((_, l, _)) = &dbf {
+        for f in &l.fields {
+            layer.add_field(f.clone());
+        }
+    }
+    // Decoded (its warning given) once the read is going ahead, not when the files are
+    // downloaded instead, which gives it again.
+    let decode_prj = || files.prj.clone().and_then(|bytes| shapefile::decode_prj(bytes, &format!("{}.prj", files.name)));
+    let fields = layer.schema.len();
+    let prj: Option<String>;
+    if max != Some(0) && rect.0 <= rect.2 && rect.1 <= rect.3 {
+        let layout = dbf.as_ref().map(|(_, l, total)| (l.header_len, l.record_len, *total));
+        let rows = |fid: usize| {
+            let (header, record, total) = layout?;
+            (fid < total).then(|| ((header + fid * record) as u64, record as u64))
+        };
+        // Before the `.shx` entries are fetched (the whole `.shx`, when the records are spread
+        // out): the records taken to be as long and as far apart as the file's average.
+        let shapes = files.shx.as_ref().map_or(0, |shx| (shx.len().saturating_sub(100) / 8).max(1));
+        let average = (shp_len.saturating_sub(100) / shapes.max(1)).max(8);
+        let estimate = |ids: &[usize]| {
+            max.is_some()
+                || !files.too_costly(ids.iter().map(|&fid| (100 + fid as u64 * average, average)), ids.iter().filter_map(|&fid| rows(fid)))
+        };
+        let Some(candidates) = files.candidates(rect, &estimate)? else { return Ok(None) };
+        let (mut shp, shx) = (files.shp.clone(), files.shx.clone());
+        // Each record's bytes: its 8-byte header and the content length its `.shx` entry gives,
+        // which the fetch of the entries has cached.
+        let mut ranges = Vec::with_capacity(candidates.len());
+        for &(fid, offset) in &candidates {
+            let mut entry = [0u8; 8];
+            if let Some(shx) = &shx {
+                let mut shx = shx.clone();
+                std::io::Seek::seek(&mut shx, std::io::SeekFrom::Start(100 + 8 * fid as u64))?;
+                shx.read_exact(&mut entry)?;
+            }
+            let words = u32::from_be_bytes([entry[4], entry[5], entry[6], entry[7]]);
+            ranges.push((offset, (8 + 2 * u64::from(words)).min(shp_len - offset)));
+        }
+        // The same, with the records' own offsets and lengths.
+        if max.is_none() && files.too_costly(ranges.iter().copied(), candidates.iter().filter_map(|&(fid, _)| rows(fid))) {
+            return Ok(None);
+        }
+        prj = decode_prj();
+        if prj.is_some() {
+            crate::crs::prefetch();
+        }
+        let (mut content, mut record, mut skipped) = (Vec::new(), Vec::new(), 0usize);
+        // Few features wanted: few candidates fetched at a time.
+        let limit = max.map_or(CHUNK, |m| skip.saturating_add(m).clamp(256, CHUNK));
+        let mut start = 0;
+        while start < candidates.len() && max.is_none_or(|m| layer.features.len() < m) {
+            let (mut end, mut bytes) = (start, 0);
+            while end < candidates.len() && end - start < limit && bytes < CHUNK_BYTES {
+                bytes += ranges[end].1;
+                end += 1;
+            }
+            // The records and the rows of the same candidates, fetched at once: nearly every
+            // candidate is in the box, and the two files' requests wait for each other otherwise.
+            let wanted: Vec<(u64, u64)> = candidates[start..end].iter().filter_map(|&(fid, _)| rows(fid)).collect();
+            crate::par::map_waiting(2, 2, |i| {
+                match (i, &files.dbf) {
+                    (0, _) => files.shp.prefetch(&ranges[start..end]),
+                    (_, Some(source)) => source.prefetch(&wanted),
+                    _ => Ok(()),
+                }
+                .map_err(Error::from)
+            })?;
+            let mut found = Vec::new();
+            for &(fid, offset) in &candidates[start..end] {
+                if let Some(geometry) = shapefile::read_indexed_shape_if_intersects(&mut shp, shp_len, offset, rect, method, &mut content)?
+                {
+                    found.push((fid, geometry));
+                }
+            }
+            for (fid, geometry) in found {
+                if max.is_some_and(|m| layer.features.len() >= m) {
+                    break;
+                }
+                let Some(attributes) = shapefile::read_dbf_slot(dbf.as_mut(), fid, fields, &mut record)? else { continue };
+                if skipped < skip {
+                    skipped += 1;
+                    continue;
+                }
+                layer.push(Feature { fid: fid as u64, geometry: Some(geometry), attributes });
+            }
+            start = end;
+        }
+    } else {
+        prj = decode_prj();
+    }
+    shapefile::apply_prj(&mut layer, prj.as_deref());
+    Ok(Some(layer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cost_of_ranges_does_not_depend_on_their_order() {
+        let ranges = [(0u64, 100u64), (50_000, 300), (50_400, 300), (200_000, 100), (8_192, 10)];
+        let in_order = cost(8192, ranges.iter().copied(), 1 << 20);
+        let mut shuffled = ranges;
+        shuffled.reverse();
+        assert_eq!(cost(8192, shuffled.iter().copied(), 1 << 20), in_order);
+        shuffled.swap(0, 2);
+        assert_eq!(cost(8192, shuffled.iter().copied(), 1 << 20), in_order);
+        // Three requests (the first two blocks together, the two ranges of block 6, block 24).
+        assert_eq!(in_order, 3 * REQUEST_BYTES + 4 * 8192);
+    }
+}

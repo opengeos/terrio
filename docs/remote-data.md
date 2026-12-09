@@ -32,7 +32,7 @@ Zarr stores, JPEG 2000, GRIB, SRTM HGT, STAC tiled assets, COPC and EPT are read
 (below), and WFS (`WFS:`), OGC API Features (`OAPIF:`) and ArcGIS feature-service queries
 (`ESRIJSON`, `ESRIPBF`) are read page by page (see [Formats](formats.md#vectors)). Other formats are downloaded to a temporary
 directory first; a remote shapefile's `.shx`, `.dbf`, `.prj` and `.cpg`
-come with it.
+come with it, except in a bbox read (below).
 
 A reader that knows the ranges it will read (a COG window's tiles, a GeoParquet filter's columns,
 PMTiles tiles, FlatGeobuf features) prefetches them: when they fit in the block cache
@@ -77,6 +77,28 @@ for the table's pages. The overflow pages of rows longer than a page come with t
 them, a quarter of the cache at a time for longer rows; past a jump in a chain of them, a page,
 then runs twice as long each time it goes on in order. A `-wal` file beside a remote GeoPackage is
 not read. `terrio.open_vector`, `terrio.sql` and a GeoPackage's tiles download the file first.
+
+A shapefile at a URL or in S3 (a file name ending in `.shp`) read with a bbox (`terrio.open_vector`
+and `terrio.open_stream` with `bbox`, `terrio convert --spat`) is read in place when it has an
+`.shx` and a `.qix` quadtree, as GDAL reads it through `/vsicurl/`. Opening requests the first
+bytes of the `.qix` (a shapefile without one is downloaded as before, after that one request),
+then those of the `.shp`, `.shx` and `.dbf` and the whole `.prj` and `.cpg`, in one round. The
+`.qix` nodes the box intersects are then read (a subtree of at most 2 MiB that the search enters
+is fetched whole), the `.shx` entries of the records they list are fetched together, then those
+records of the `.shp` and their `.dbf` rows together, each in as few requests as the files'
+layout allows, in blocks of 8 KiB unless `TERRIO_HTTP_BLOCK_SIZE` (or `CPL_VSIL_CURL_CHUNK_SIZE`)
+sets them. Values, feature ids, `skip` and `max` are those of the local file. The files are
+downloaded as before when the shapefile has no usable `.shx` or `.qix` (missing, malformed, or for
+another number of shapes), when there is no bbox, and when the records and rows would cost as much
+as half of the `.shp` and `.dbf`, counting each request as 16 KiB and the blocks around each
+record (a box over a large share of an unsorted shapefile). `terrio.list_layers` of such a URL
+requests the first bytes of the `.shp` only. The read by range needs the `.shp`, `.shx`, `.dbf`
+and `.qix` (requested in the case of the `.shp`'s extension: `FOO.SHP` takes `FOO.QIX`), and takes
+the `.prj` and `.cpg` when they are there (a 404 or 403 for either reads as absent, as a download
+does). When any of the four is missing, any other request for a sidecar fails (a 403 or 410 as well
+as a 404 or a 503 for the four, any status but 404 and 403 for the `.prj` and `.cpg`) or any request
+of the read fails, the files are downloaded exactly as for any shapefile, whatever the read had
+fetched.
 
 A FlatGeobuf file at a URL whose file name ends in `.fgb`, converted by `terrio convert` or
 `terrio.convert` to an output written as a stream, is downloaded once without its spatial index
