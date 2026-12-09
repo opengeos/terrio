@@ -1539,6 +1539,9 @@ struct DecodeThreadPool {
     wake: std::sync::Condvar,
     /// Signals [`DecodeThreadPool::hold_for_fork`] when in-flight thread spawns finish.
     spawn_done: std::sync::Condvar,
+    /// Signals deterministic reuse tests when a worker parks in the idle loop.
+    #[cfg(test)]
+    parked: std::sync::Condvar,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1556,9 +1559,12 @@ struct DecodeThreadPoolState {
     exiting: Vec<std::thread::JoinHandle<()>>,
     /// Workers that decided to exit before `submit` stored their `JoinHandle`.
     exited_early: std::collections::BTreeSet<u64>,
-    /// Thread IDs currently parked in `wait_timeout_while` (for deterministic reuse tests).
+    /// Thread IDs currently parked in the idle wait (for deterministic reuse tests).
     #[cfg(test)]
     parked_ids: Vec<std::thread::ThreadId>,
+    /// When true in tests, idle workers stay parked until woken instead of expiring on timeout.
+    #[cfg(test)]
+    hold_idle: bool,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1576,9 +1582,13 @@ impl DecodeThreadPool {
                 exited_early: std::collections::BTreeSet::new(),
                 #[cfg(test)]
                 parked_ids: Vec::new(),
+                #[cfg(test)]
+                hold_idle: false,
             }),
             wake: std::sync::Condvar::new(),
             spawn_done: std::sync::Condvar::new(),
+            #[cfg(test)]
+            parked: std::sync::Condvar::new(),
         }
     }
 
@@ -1627,7 +1637,10 @@ impl DecodeThreadPool {
                 state.spawning = 0;
                 state.exited_early.clear();
                 #[cfg(test)]
-                state.parked_ids.clear();
+                {
+                    state.parked_ids.clear();
+                    state.hold_idle = false;
+                }
                 std::mem::forget(std::mem::take(&mut state.handles));
                 std::mem::forget(std::mem::take(&mut state.exiting));
                 state.fork_gen = now_gen;
@@ -1744,11 +1757,32 @@ impl DecodeThreadPool {
             #[cfg(test)]
             let tid = std::thread::current().id();
             #[cfg(test)]
-            state.parked_ids.push(tid);
-            let (mut state, wait_res) = DECODE_POOL
-                .wake
-                .wait_timeout_while(state, IDLE_TIMEOUT, |s| s.fork_gen == my_gen && s.queue.is_empty())
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            {
+                state.parked_ids.push(tid);
+                DECODE_POOL.parked.notify_all();
+            }
+            #[cfg(test)]
+            let (mut state, timed_out) = if state.hold_idle {
+                let s = DECODE_POOL
+                    .wake
+                    .wait_while(state, |s| s.fork_gen == my_gen && s.queue.is_empty() && s.hold_idle)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (s, false)
+            } else {
+                let (s, wait_res) = DECODE_POOL
+                    .wake
+                    .wait_timeout_while(state, IDLE_TIMEOUT, |s| s.fork_gen == my_gen && s.queue.is_empty())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (s, wait_res.timed_out())
+            };
+            #[cfg(not(test))]
+            let (mut state, timed_out) = {
+                let (s, wait_res) = DECODE_POOL
+                    .wake
+                    .wait_timeout_while(state, IDLE_TIMEOUT, |s| s.fork_gen == my_gen && s.queue.is_empty())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (s, wait_res.timed_out())
+            };
             #[cfg(test)]
             state.parked_ids.retain(|&id| id != tid);
             state.idle = state.idle.saturating_sub(1);
@@ -1761,7 +1795,7 @@ impl DecodeThreadPool {
                 job = Some(next_job);
                 continue;
             }
-            if wait_res.timed_out() {
+            if timed_out {
                 exit.retire_locked(&mut state);
                 return;
             }
@@ -4014,6 +4048,20 @@ mod tests {
 
             #[cfg(not(target_family = "wasm"))]
             {
+                struct HoldIdle;
+                impl HoldIdle {
+                    fn enter() -> Self {
+                        DECODE_POOL.lock().hold_idle = true;
+                        Self
+                    }
+                }
+                impl Drop for HoldIdle {
+                    fn drop(&mut self) {
+                        DECODE_POOL.lock().hold_idle = false;
+                        DECODE_POOL.wake.notify_all();
+                    }
+                }
+
                 let mut reader = crate::open_raster_lazy(&path_str).unwrap();
                 let read_and_record = |reader: &mut crate::LazyRaster, y0: usize| -> std::collections::HashSet<std::thread::ThreadId> {
                     *RECORDED_DECODE_WORKERS.lock().unwrap() = Some(Vec::new());
@@ -4029,31 +4077,31 @@ mod tests {
                     }
                     RECORDED_DECODE_WORKERS.lock().unwrap().take().unwrap().into_iter().collect()
                 };
-                let first = read_and_record(&mut reader, 0);
                 if crate::par::threads() > 1 {
-                    assert!(!first.is_empty(), "expected parallel strip decode workers on first window");
-                    // Wait until a worker that decoded strips in `first` is parked in
-                    // `DECODE_POOL` (bounded within the 100 ms idle timeout) so the second
-                    // disjoint window is dispatched to that parked worker rather than a worker
-                    // that found no strips.
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
-                    let mut parked_first = false;
-                    while std::time::Instant::now() < deadline {
-                        if DECODE_POOL.lock().parked_ids.iter().any(|id| first.contains(id)) {
-                            parked_first = true;
-                            break;
-                        }
-                        std::thread::yield_now();
-                    }
-                    let second = read_and_record(&mut reader, 64);
-                    assert!(!second.is_empty(), "expected parallel strip decode workers on second window");
-                    if parked_first {
-                        assert!(
-                            second.iter().any(|id| first.contains(id)),
-                            "expected a worker from the first window ({first:?}) to decode strips in the second window ({second:?})"
+                    // Controlled same-worker reuse check: hold idle workers in `DECODE_POOL` so
+                    // the 100 ms idle timeout cannot fire between windows, and run both disjoint
+                    // uncached windows with a 1-worker budget (`with_thread_limit(2)`).
+                    {
+                        let _hold = HoldIdle::enter();
+                        let first = crate::with_thread_limit(2, || read_and_record(&mut reader, 0));
+                        assert_eq!(first.len(), 1, "expected 1 decode worker under thread limit 2, got {first:?}");
+                        let state = DECODE_POOL.lock();
+                        let _state = DECODE_POOL
+                            .parked
+                            .wait_while(state, |s| !s.parked_ids.iter().any(|id| first.contains(id)))
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        drop(_state);
+                        let second = crate::with_thread_limit(2, || read_and_record(&mut reader, 64));
+                        assert_eq!(
+                            second, first,
+                            "expected parked decode worker ({first:?}) to be reused for second disjoint window ({second:?})"
                         );
                     }
+                    // Multi-worker coverage with normal idle-timeout behavior restored.
+                    let multi = read_and_record(&mut reader, 128);
+                    assert!(!multi.is_empty(), "expected parallel strip decode workers on multi-worker window");
                 }
+                crate::block_cache::clear();
             }
 
             std::thread::scope(|scope| {

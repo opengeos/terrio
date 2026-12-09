@@ -4270,9 +4270,9 @@ impl TiffRaster {
         // count and codec): the output holds them, and the cache would double the read's memory.
         let whole = whole_uncached && blocks_beyond_one && w == Window::full(lw, lh) && (planar || bands.iter().copied().eq(1..=spp));
         let keep = caching && !whole;
-        let mut misses: Vec<u32> = Vec::new();
-        crate::dataset::fallible::reserve(&mut misses, wanted.len(), what)?;
-        if caching {
+        let mut misses: Vec<u32> = if caching {
+            let mut misses = Vec::new();
+            crate::dataset::fallible::reserve(&mut misses, wanted.len(), what)?;
             let mut hits = Vec::new();
             crate::dataset::fallible::reserve(&mut hits, wanted.len().min(CACHE_LOOKUP_BATCH_CHUNKS), what)?;
             for slice in wanted.chunks(CACHE_LOOKUP_BATCH_CHUNKS) {
@@ -4282,9 +4282,10 @@ impl TiffRaster {
                     place_decoded(&mut out, &cached.samples, cached.dims, &targets[&idx], w, spp)?;
                 }
             }
+            misses
         } else {
-            misses = wanted;
-        }
+            wanted
+        };
         if misses.is_empty() {
             return Ok(out);
         }
