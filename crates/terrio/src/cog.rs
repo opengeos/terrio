@@ -2465,7 +2465,9 @@ impl LazyRaster {
     /// value: a fraction or an out-of-range value for an integer type, or a finite value beyond the
     /// Float32 range for a Float32 band. For 64-bit integer types a TIFF tag's exact integer decides
     /// whether the type holds the value (`18446744073709551615` for UInt64 does), but the value
-    /// returned is an `f64`, so a nodata beyond 2^53 in magnitude is the nearest `f64`.
+    /// returned is an `f64`, so a nodata beyond 2^53 in magnitude is the nearest `f64`: comparing
+    /// `f64` pixel values with it also matches pixels one or more integers away from the nodata.
+    /// Compare 64-bit samples with such a nodata as integers.
     pub fn band_nodata_for_type(&self, band: usize, overview: Option<usize>) -> Option<f64> {
         self.level_band_nodata_for_type(&[band], overview).into_iter().next().flatten()
     }
