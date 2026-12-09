@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.13.1 (2026-12-09)
+
+### Features
+
+- Rust callers can get a raster band's nodata as the band's pixels actually hold it, so masking
+  nodata by comparing pixel values works. A Float32 band whose nodata is declared as `-9999.9`
+  stores `-9999.900390625`; when the declaration comes from metadata such as PAM, `band_nodata`
+  returns `-9999.9` and finds no matching pixels, while the new
+  `LazyRaster::band_nodata_for_type`, `level_band_nodata_for_type` and `band_nodata_f32` return
+  the stored value. They return `None` when no pixel of the band's type can hold the declared
+  value (a fraction or out-of-range value for an integer band, or a finite value beyond the
+  Float32 range declared in metadata such as `.aux.xml`). On the TIFF-sidecar overviews of raw
+  rasters, `level_band_nodata` now returns `None` instead of an infinity for a Float32 nodata
+  beyond the Float32 range (#1597).
+
+### Fixes
+
+- Relative hrefs resolve against Windows base paths that mix `/` and `\` separators (for example
+  `C:/runs/unit\out\c.vrt`), so a VRT whose `relativeToVRT` sources climb out of its directory
+  (`../library/a.tif`) opens instead of failing with "file not found". Verbatim (`\\?\C:\...`)
+  and UNC (`\\server\share\...`) bases keep their prefix, and `..` stops at the drive, share or
+  filesystem root instead of climbing past it (#1580).
+- `ESRI:102404` (`NAD_1983_CORS96_UTM_Zone_4N`) now reports UTM zone 4N's area of use (Alaska
+  between 162°W and 156°W, as `EPSG:2134`) in every CRS listing and lookup across Rust, the CLI,
+  Python, JavaScript/WASM and the `terrio-crs` npm package; it reported another zone's before
+  (#1596).
+- The release workflow queries the crates.io sparse index with retries instead of the
+  rate-limited REST API, and waits for newly published crates to appear there before publishing
+  the crates that depend on them (#1589).
+
+### Performance
+
+- Concurrent windowed GeoTIFF reads of files with many small strips (such as one-row planar LZW
+  strips) batch block cache lookups and inserts, use O(1) LRU lists, claim contiguous chunk runs
+  per worker and reuse decode worker threads instead of spawning a thread per window (#1592).
+- Multi-band warping and `WarpedVRT` reads, bilinear downsampling especially, share tap ranges and
+  weights across unmasked bands, avoid out-of-line `floor`/`ceil`/`round` calls, and write
+  same-type `RegionWarp` outputs straight into their typed buffer without `f64` staging (#1602).
+- `terrio-js/geoparquet` reads a whole GeoParquet file with 14% fewer bytes and 29% less peak
+  memory: a read of every column no longer fetches the covering `bbox` column (55.1 MB to
+  47.2 MB on the performance matrix's polygon fixture), and GeoJSON is built a record batch at a
+  time (peak 1.09 GB to 0.78 GB). `terrio-js` `openUrl` GeoParquet reads share the saving; the
+  output is unchanged (#1594).
+- `terrio-js` and `terrio-js/zarr` read the inner chunks of a Zarr shard in runs of nearby chunks
+  of up to 1 MiB per request, as the Python module and Rust API do, instead of one request per
+  chunk: one 512 x 512 window of the matrix's sharded store over HTTP takes 8 requests (12
+  before) and 16 windows take 82 (132 before), with unchanged values (#1595).
+
+### Other changes
+
+- `terrio-js` and `terrio-crs` share one WebAssembly CRS binding implementation
+  (`js/crs-bindings`), so CRS options, validation, formatting and error messages, including
+  non-finite numeric options such as `sCoordEpoch: NaN`, stay identical across both npm packages
+  (#1583).
+- The performance matrix's `--js` run times the full `terrio-js` package beside the lean modules,
+  geotiff.js, zarrita, hyparquet, the Python module and GDAL, reads the `cold` and `s3` sources,
+  and `--js-web` adds `terrio-js/threads` and `terrio-js/memory64` (#1599).
+- `terrio-crs` 0.3.3 fixes the `ESRI:102404` area of use (#1596).
+
 ## 0.13.0 (2026-12-08)
 
 ### Breaking changes
