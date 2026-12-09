@@ -877,6 +877,14 @@ fn profile_section_has_credentials(path: &std::path::Path, section: Option<&str>
 }
 
 /// An href resolved against the location of the document holding it.
+///
+/// Windows path forms are recognised on every platform, so a document resolves its hrefs the
+/// same way wherever it is read: a drive-letter href (`C:/a.tif`, `C:\a.tif`) is absolute, and a
+/// base written as `\\server\share\...` or `\\?\...` is resolved as a UNC or verbatim path. A
+/// POSIX base (`/a\b/c.vrt`) otherwise keeps `\` as an ordinary name character off Windows. `..`
+/// never climbs above a base's root (`/`, a drive, a share or a verbatim volume). Against a drive,
+/// UNC or verbatim base, a drive-less rooted href (`\data\a.tif`) starts at that root, as Windows
+/// resolves it.
 pub(crate) fn resolve_href(base: &str, href: &str) -> String {
     if href.contains("://") || href.starts_with("/vsi") {
         return href.to_string();
@@ -939,8 +947,12 @@ pub(crate) fn resolve_href(base: &str, href: &str) -> String {
             Some(i) => &rest[..i],
             None => "",
         };
-        let mut parts: Vec<&str> = if dir.is_empty() { Vec::new() } else { dir.split(['/', '\\']).collect() };
+        let mut parts: Vec<&str> = dir.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect();
         let root_len = if parts.first().is_some_and(|p| p.eq_ignore_ascii_case("UNC")) { 3 } else { 1 };
+        if href.starts_with('\\') {
+            // A rooted href without a drive starts at the root of the base's volume or share.
+            parts.truncate(root_len);
+        }
         for seg in href.split(['/', '\\']) {
             match seg {
                 "." | "" => {}
@@ -962,6 +974,10 @@ pub(crate) fn resolve_href(base: &str, href: &str) -> String {
             None => "",
         };
         let mut parts: Vec<&str> = dir.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect();
+        if href.starts_with('\\') {
+            // A rooted href without a drive starts at the root of the share.
+            parts.truncate(2);
+        }
         for seg in href.split(['/', '\\']) {
             match seg {
                 "." | "" => {}
@@ -1004,7 +1020,8 @@ pub(crate) fn resolve_href(base: &str, href: &str) -> String {
     fn apply<'a>(parts: &mut Vec<&'a str>, seg: &'a str, has_root: bool) {
         match seg {
             "." | "" => {}
-            ".." if parts.len() > 1 && parts.last() != Some(&"..") => {
+            // A relative base can lose its last directory; a rooted base stops at its root below.
+            ".." if parts.len() > usize::from(has_root) && parts.last() != Some(&"..") => {
                 parts.pop();
             }
             ".." if has_root && parts.len() == 1 => {}
@@ -4778,6 +4795,26 @@ mod tests {
         assert_eq!(resolve_href(r"C:\runs\.\out\c.vrt", "../../a.tif"), "C:/a.tif");
         // A rooted href without a drive is relative to the root of the base's drive.
         assert_eq!(resolve_href(r"C:/runs/unit\c.vrt", r"\data\a.tif"), r"C:\data\a.tif");
+    }
+
+    #[test]
+    fn resolve_href_starts_rooted_hrefs_at_the_share_or_verbatim_volume() {
+        assert_eq!(resolve_href(r"\\server\share\unit\c.vrt", r"\data\a.tif"), r"\\server\share\data\a.tif");
+        assert_eq!(resolve_href(r"\\?\C:\runs\c.vrt", r"\data\a.tif"), r"\\?\C:\data\a.tif");
+        assert_eq!(resolve_href(r"\\?\UNC\server\share\unit\c.vrt", r"\data\a.tif"), r"\\?\UNC\server\share\data\a.tif");
+    }
+
+    #[test]
+    fn resolve_href_skips_dot_and_empty_segments_of_verbatim_bases() {
+        assert_eq!(resolve_href(r"\\?\C:\runs\.\out\c.vrt", "../../a.tif"), r"\\?\C:\a.tif");
+        assert_eq!(resolve_href(r"\\?\C:\runs\\out\c.vrt", "../../a.tif"), r"\\?\C:\a.tif");
+    }
+
+    #[test]
+    fn resolve_href_leaves_the_only_directory_of_a_relative_base() {
+        assert_eq!(resolve_href("out/c.vrt", "../x.tif"), "x.tif");
+        assert_eq!(resolve_href("out/c.vrt", "../../x.tif"), "../x.tif");
+        assert_eq!(resolve_href("../c.vrt", "../x.tif"), "../../x.tif");
     }
 
     #[test]
