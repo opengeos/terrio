@@ -2471,22 +2471,28 @@ impl LazyRaster {
     }
 
     /// A band's nodata value (numbered from 1) at full resolution or of an overview, as a sample of
-    /// the band's data type holds it: the value to compare the band's pixels, widened to `f64`, with.
+    /// the band's data type holds it. For 8- to 32-bit integer and floating-point bands, this is
+    /// the value to compare the band's pixels, widened to `f64`, with. **For Int64 and UInt64 bands
+    /// it is not exact beyond 2^53 in magnitude** (see below): compare those samples as integers.
     ///
     /// A Float32 band whose tag declares `-9999.9` holds `-9999.900390625` in its pixels: this
-    /// returns that value, where [`Self::band_nodata`] returns `-9999.9`, which no pixel equals.
-    /// `None` when the band has no nodata, or when no sample of its type holds the declared
-    /// value: a fraction or an out-of-range value for an integer type, or a finite value beyond the
-    /// Float32 range for a Float32 band. For 64-bit integer types a TIFF tag's exact integer decides
-    /// whether the type holds the value (`18446744073709551615` for UInt64 does), but the value
-    /// returned is an `f64`, so a nodata beyond 2^53 in magnitude is the nearest `f64`: comparing
-    /// `f64` pixel values with it also matches pixels one or more integers away from the nodata.
-    /// Compare 64-bit samples with such a nodata as integers. Only a native TIFF tag keeps the exact
-    /// integer: a 64-bit nodata from other metadata (a PAM `NoDataValue`, a VRT) is its `f64`, so
-    /// one that rounds to 2^64 (UInt64) or 2^63 (Int64), such as the type's maximum, is `None`.
-    /// The Float32 `None` holds for a declaration in other metadata (a PAM `NoDataValue`, where
-    /// terrio's writer puts such a value); a native Float32 TIFF tag beyond the Float32 range is read
-    /// as an infinity when the file is opened (GDAL rounds it too), and is returned as that infinity.
+    /// returns that value, where [`Self::band_nodata`] returns `-9999.9`, which no pixel equals. A
+    /// Float16 band (read as Float32) holds the value rounded to Float16: `-10000`. `None` when the
+    /// band has no nodata, or when no sample of its type holds the declared value:
+    ///
+    /// - an integer type: a fraction or an out-of-range value;
+    /// - Float32 or Float16: a finite value beyond the type's range (which would round to an
+    ///   infinity, a real pixel value), declared in metadata such as a PAM `NoDataValue` (where
+    ///   terrio's writer puts such a value). A native Float32 TIFF tag beyond the range is read as an
+    ///   infinity when the file is opened (GDAL rounds it too) and is returned as that infinity.
+    ///
+    /// 64-bit integer types: a native TIFF tag's exact integer decides whether the type holds the
+    /// value (`18446744073709551615` for UInt64 does), but the value returned is an `f64`, so a
+    /// nodata beyond 2^53 in magnitude is the nearest `f64`, and comparing `f64` pixel values with it
+    /// also matches pixels one or more integers away. A 64-bit nodata from other metadata (a PAM
+    /// `NoDataValue`, a VRT) is only its `f64`, so one that rounds to 2^64 (UInt64) or 2^63 (Int64),
+    /// such as the type's maximum, is `None`.
+    ///
     /// A NaN nodata is returned as NaN, which no pixel equals: find those pixels with `f64::is_nan`
     /// rather than `==`.
     pub fn band_nodata_for_type(&self, band: usize, overview: Option<usize>) -> Option<f64> {
@@ -2549,6 +2555,9 @@ impl LazyRaster {
                         *value = inherited;
                     }
                 }
+                // Float16 samples are read as Float32 too, so their value is rounded to Float32 here and
+                // to Float16 by the typed accessors; a value very close to a Float16 midpoint can round
+                // differently than a direct rounding to Float16 would.
                 if self.data_type() == DataType::F32 {
                     *value = value.and_then(|v| nodata_for_data_type(v, DataType::F32));
                 }
