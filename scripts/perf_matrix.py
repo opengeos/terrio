@@ -18,7 +18,7 @@ time ratios by axis, so a round of optimization starts from the slow areas, not 
     python scripts/perf_matrix.py report RESULTS.jsonl             # the summary of a run again
     python scripts/perf_matrix.py run --format zarr --base /tmp/terrio-main   # also time another build
     python scripts/perf_matrix.py counts --out /tmp/counts --base /tmp/terrio-main  # exact I/O counts
-    python scripts/perf_matrix.py run --format zarr --js           # also terrio-js/zarr and zarrita in Node.js
+    python scripts/perf_matrix.py run --format zarr --js           # also terrio-js and terrio-js/zarr, and zarrita, in Node.js
 
 `--base DIR` times a second terrio build (`pip install --target DIR` of its wheel) in the same
 run, interleaved with this one and GDAL: the report then gives this build's time against the base.
@@ -6379,10 +6379,14 @@ def threads(access: str) -> int:
 
 
 JS_SCRIPT = Path(__file__).resolve().parent.parent / "js" / "bench" / "matrix.mjs"
-# A format's Node.js readers: terrio's lean WebAssembly module (terrio-js/cog, /zarr, /geoparquet)
-# and the reference JavaScript library.
-JS_TOOLS = {"geotiff": ("terrio_js", "geotiff_js"), "zarr": ("terrio_js", "zarrita"), "geoparquet": ("terrio_js", "hyparquet")}
-JS_NAMES = ("terrio_js", "geotiff_js", "zarrita", "hyparquet")
+# A format's Node.js readers: terrio's lean WebAssembly module (`terrio_js`: terrio-js/cog, /zarr,
+# /geoparquet), its full module (`terrio_js_full`: terrio-js) and the reference JavaScript library.
+JS_TOOLS = {"geotiff": ("terrio_js", "terrio_js_full", "geotiff_js"), "zarr": ("terrio_js", "terrio_js_full", "zarrita"),
+            "geoparquet": ("terrio_js", "terrio_js_full", "hyparquet")}
+# The full module's other builds, from the package `node js/build.mjs` builds (`--js-web`).
+JS_WEB_TOOLS = ("terrio_js_threads", "terrio_js_memory64")
+JS_NAMES = ("terrio_js", "terrio_js_full", *JS_WEB_TOOLS, "geotiff_js", "zarrita", "hyparquet")
+JS_SOURCES = ("local", "cold", "http", "s3")  # what the Node.js readers read (not `s3-public`)
 
 
 def js_items(fmt: str, access: str, meta: dict) -> list[dict]:
@@ -6411,6 +6415,63 @@ def js_items(fmt: str, access: str, meta: dict) -> list[dict]:
     return [{"band": 6}] if access == "band" else [{}]
 
 
+def js_url(src: str) -> str:
+    """The URL or path a Node.js reader opens for a case's source.
+
+    The Node.js readers have no S3 client: they read an S3 source as the path-style URL of the
+    harness's server (`AWS_S3_ENDPOINT`, which an S3 sample's environment holds), unsigned.
+
+    Args:
+        src: A local path, an HTTP URL or an `s3://` URL.
+
+    Returns:
+        The path, or the HTTP URL.
+    """
+    if not src.startswith("s3://"):
+        return src
+    return f"http://{os.environ['AWS_S3_ENDPOINT']}/{src.removeprefix('s3://')}"
+
+
+def _run_node(cmd: list[str], prctl, cold_path: str | None) -> tuple[int, str, str, dict]:
+    """Runs Node.js to its end; for a cold read, drops the fixture from the page cache between the warm-up and the read.
+
+    Args:
+        cmd: The command: node, js/bench/matrix.mjs and its job.
+        prctl: libc's `prctl`, or None: with it Node.js dies with this process (`PR_SET_PDEATHSIG`).
+        cold_path: The fixture to evict once the script says `ready` (it then waits for `go`), or None.
+
+    Returns:
+        Its exit status, standard output and standard error, and the eviction's counts (`cache_pages`,
+        `resident_before`, `resident_after`) for a cold read.
+    """
+    hook = (lambda: prctl(1, 9)) if prctl else None  # PR_SET_PDEATHSIG, SIGKILL
+    if cold_path is None:
+        p = subprocess.run(cmd, capture_output=True, text=True, preexec_fn=hook)
+        return p.returncode, p.stdout, p.stderr, {}
+    cold = {}
+    with tempfile.TemporaryFile("w+") as err:  # a file, not a pipe that a chatty process could fill
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True, preexec_fn=hook)
+        try:
+            out = p.stdout.readline()
+            if out.strip() == "ready":
+                cold = evict(Path(cold_path))
+                p.stdin.write("go\n")
+                p.stdin.flush()
+                out = ""
+            out += p.stdout.read()
+        except BrokenPipeError:  # it died after `ready`: reported with its status
+            out = ""
+        except BaseException:
+            p.kill()
+            raise
+        finally:
+            with contextlib.suppress(BrokenPipeError):
+                p.stdin.close()
+            code = p.wait()
+        err.seek(0)
+        return code, out, err.read(), cold
+
+
 def js_worker(spec: dict) -> dict:
     """Reads one case in Node.js: one sample of a JavaScript reader, as `worker`'s.
 
@@ -6418,40 +6479,46 @@ def js_worker(spec: dict) -> dict:
     the read in its own process, and takes its bytes (`rchar`) and peak memory (`VmHWM`); this
     process then hashes and sums the values it wrote, as `worker` does a Python reader's. A
     table's values are its `id` (else `value`) column alone, so a table case has no digest and
-    matches by sum and count at most. Node.js dies with this worker (`PR_SET_PDEATHSIG`).
+    matches by sum and count at most. Node.js dies with this worker (`PR_SET_PDEATHSIG`). A cold
+    read is the Rust program's protocol: the script says `ready` after its warm-up, this process
+    evicts the fixture and answers `go`.
 
     Args:
-        spec: As `worker`'s; the environment's `TERRIO_JS_PKG` is the directory of terrio's modules.
+        spec: As `worker`'s; the environment's `TERRIO_JS_PKG` is the directory of terrio's Node.js
+            builds, `TERRIO_JS_WEB` that of the web package (the threads and memory64 builds), and
+            the S3 sample's `AWS_S3_ENDPOINT` the server an `s3://` source is read from.
 
     Returns:
         The sample, as `worker`'s.
 
     Raises:
-        RuntimeError: A source other than a local path or HTTP, or the reader's failure: what
-            js/bench/matrix.mjs reports, such as a read the library cannot do.
+        RuntimeError: A public S3 source, or the reader's failure: what js/bench/matrix.mjs
+            reports, such as a read the library cannot do.
     """
     import numpy as np
 
-    src, n = spec["src"], threads(spec["access"])
-    if spec.get("cold") or not src.startswith(("/", "http://")):
-        raise RuntimeError(f"{spec['tool']}: the Node.js readers read the local and http sources only")
-    prctl = _libc().prctl if sys.platform.startswith("linux") else None
+    n = threads(spec["access"])
+    if "local_copy" in spec:
+        raise RuntimeError(f"{spec['tool']}: the Node.js readers do not read public S3 objects")
+    src, cold = js_url(spec["src"]), bool(spec.get("cold"))
     # The runner's directory for the values, which it removes after this process ends, even killed
     # at its timeout; called alone, this process's own.
     given = spec.get("values_dir")
     with contextlib.nullcontext(given) if given else tempfile.TemporaryDirectory() as d:
+        js_dir = JS_SCRIPT.parents[1]
         job = {"tool": spec["tool"], "format": spec["format"], "src": src, "warm": src.rsplit("/", 1)[0] + "/_warmup" + FORMATS[spec["format"]].EXT,
-               "items": js_items(spec["format"], "threads4" if n else spec["access"], spec["meta"]), "threads": n,
-               "pkg": os.environ.get("TERRIO_JS_PKG", str(JS_SCRIPT.parents[1] / "pkg-node")), "out": f"{d}/values"}
-        p = subprocess.run(["node", str(JS_SCRIPT), json.dumps(job)], capture_output=True, text=True,
-                           preexec_fn=(lambda: prctl(1, 9)) if prctl else None)  # PR_SET_PDEATHSIG, SIGKILL
-        if p.returncode:
-            raise RuntimeError((p.stderr.strip().splitlines() or [f"node exit {p.returncode}"])[-1][:300])
-        r = json.loads(p.stdout.strip().splitlines()[-1])
+               "items": js_items(spec["format"], "threads4" if n else spec["access"], spec["meta"]), "threads": n, "cold": cold,
+               "pkg": os.environ.get("TERRIO_JS_PKG", str(js_dir / "pkg-node")), "web": os.environ.get("TERRIO_JS_WEB", str(js_dir / "pkg")),
+               "out": f"{d}/values"}
+        prctl = _libc().prctl if sys.platform.startswith("linux") else None
+        code, stdout, stderr, evicted = _run_node(["node", str(JS_SCRIPT), json.dumps(job)], prctl, spec["src"] if cold else None)
+        if code:
+            raise RuntimeError((stderr.strip().splitlines() or [f"node exit {code}"])[-1][:300])
+        r = json.loads(stdout.strip().splitlines()[-1])
         with open(job["out"], "rb") as f:
             out = [np.fromfile(f, it["dtype"], math.prod(it["shape"])).reshape(it["shape"]) for it in r.pop("items")]
     sums = [checksum(a) for a in out]
-    return {**r, "sum": sum(s[0] for s in sums), "n": sum(s[1] for s in sums),
+    return {**evicted, **r, "sum": sum(s[0] for s in sums), "n": sum(s[1] for s in sums),
             "digest": None if spec["format"] == "geoparquet" else digest(out)}
 
 
@@ -7006,16 +7073,21 @@ def run(args: argparse.Namespace) -> None:
             envs["gdal_allcpus"] = {k: v for k, v in env.items() if k != "GDAL_CACHEMAX"} | {"GDAL_NUM_THREADS": "ALL_CPUS"}
             tools.append("gdal_allcpus")
             head["machine"]["gdal_allcpus"] = True
-        if getattr(args, "js", None):  # the format's Node.js readers, terrio's modules from --js
-            for t in JS_TOOLS[args.format]:
+        if getattr(args, "js", None):  # the format's Node.js readers, terrio's modules from --js and --js-web
+            web = args.js_web.expanduser().resolve() if getattr(args, "js_web", None) else None
+            for t in (*JS_TOOLS[args.format], *(JS_WEB_TOOLS if web else ())):
                 tools.append(t)
-                envs[t] = {**env, "TERRIO_JS_PKG": str(args.js.expanduser().resolve())}
+                envs[t] = {**env, "TERRIO_JS_PKG": str(args.js.expanduser().resolve()), **({"TERRIO_JS_WEB": str(web)} if web else {})}
             if not shutil.which("node"):
                 sys.exit("--js needs Node.js (`node`) on PATH")
             head["machine"]["node"] = subprocess.run(["node", "--version"], capture_output=True, text=True, check=True).stdout.strip()
             modules = JS_SCRIPT.parents[1] / "node_modules"
             head["machine"]["versions"] |= {m: json.loads((modules / m / "package.json").read_text())["version"]
                                             for m in ("geotiff", "zarrita", "@zarrita/storage", "hyparquet", "hyparquet-compressors") if (modules / m).is_dir()}
+            # terrio's own builds: the Node.js package's version (and the web package's, for the threads and memory64 builds)
+            for label, d in (("terrio-js", args.js.expanduser()), ("terrio-js web", web)):
+                if d and (d / "package.json").is_file():
+                    head["machine"]["versions"][label] = json.loads((d / "package.json").read_text())["version"]
         if head["machine"]["on_ac"] is False and not args.allow_battery:
             sys.exit("on battery, timings are slower and vary: plug in, or pass --allow-battery")
         # Each worker in its own cgroup: past the cap its anonymous memory is not reclaimable (no
@@ -7545,7 +7617,7 @@ def _js_section(rows: list[dict]) -> list[str]:
             vs_py = f"x{gm(r[t]['total_s'] / r['terrio']['total_s'] for r in py):.2f}" if py else "-"
             return f"x{gm(r[f'{t}_ratio'] for r in rs):.2f} ({len(rs)}) / {vs_py} ({len(py)})"
 
-        by_source = "".join(f"  {src} {cell(rs)}" for src in ("local", "http") if (rs := [r for r in ok if r["source"] == src]))
+        by_source = "".join(f"  {src} {cell(rs)}" for src in JS_SOURCES if (rs := [r for r in ok if r["source"] == src]))
         lines.append(f"{t:10} {cell(ok)}{by_source}" if ok else f"{t:10} no case with values matching GDAL's")
         differ = [r for r in rows if f"{t}_values" in r and r[f"{t}_values"] not in MATCH]
         lines.append(f"{t} values differ from GDAL's: {len(differ)}" + "".join(
@@ -7850,8 +7922,12 @@ def main() -> None:
                    help="also time GDAL with its default GDAL_CACHEMAX (under --memory-max, the capped budget) and GDAL_NUM_THREADS=ALL_CPUS, "
                         "a second reference configuration")
     r.add_argument("--js", type=Path, nargs="?", const=JS_SCRIPT.parents[1] / "pkg-node", metavar="PKG",
-                   help=f"also time the format's Node.js readers ({', '.join(f'{f}: {a} and {b}' for f, (a, b) in JS_TOOLS.items())}), "
-                        "terrio's modules built for Node.js in PKG (default js/pkg-node), the libraries in js/node_modules; local and http sources")
+                   help=f"also time the format's Node.js readers ({', '.join(f'{f}: {a}, {b} and {c}' for f, (a, b, c) in JS_TOOLS.items())}), "
+                        "terrio's modules built for Node.js in PKG (default js/pkg-node: the full module's terrio.js, cog/, zarr/, geoparquet/), "
+                        "the libraries in js/node_modules; the local, cold, http and s3 sources (an S3 source as the server's unsigned path-style URL)")
+    r.add_argument("--js-web", type=Path, nargs="?", const=JS_SCRIPT.parents[1] / "pkg", metavar="PKG",
+                   help="with --js: also time the full module's threaded and memory64 builds (terrio_js_threads, terrio_js_memory64), "
+                        "loaded through `load` from the package `node js/build.mjs` builds in PKG (default js/pkg); memory64 needs Node.js 24 or later")
     r.add_argument("--rust", type=Path, help="also time terrio's Rust API, without Python: the program "
                    "`cargo build --release -p terrio --example perf_matrix_reader` builds (target/release/examples/perf_matrix_reader); "
                    + ", ".join(RUST_FORMATS) + " only")
@@ -7870,6 +7946,8 @@ def main() -> None:
             value = getattr(a, name)
             if value is not None and (not math.isfinite(value) or value <= 0):
                 p.error(f"--{name.replace('_', '-')} must be positive and finite")
+        if a.js_web and not a.js:
+            p.error("--js-web: also give --js")
         if a.js and a.format not in JS_TOOLS:
             p.error(f"--js: the Node.js readers read {', '.join(JS_TOOLS)}")
         if a.memory_max is not None and getattr(FORMATS[a.format], "COMPARES_OUTPUT", False):
