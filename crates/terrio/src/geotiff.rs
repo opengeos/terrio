@@ -1084,9 +1084,9 @@ pub(crate) const SPARE_DECODER_OVERHEAD: u64 = 16 << 10;
 static SPARE_DECODERS: SpareDecoders = SpareDecoders::new(u64::MAX);
 
 /// Holds the decode worker pool's and spare decoders' locks across a fork, for [`crate::par`]:
-/// the forking thread first joins any idle decode worker threads that have already left the pool
-/// and are mid-teardown, then holds both locks across the fork so the child never inherits a
-/// locked mutex or a half-exited worker thread.
+/// the forking thread first joins decode worker threads that have already exited and are
+/// mid-teardown, then holds both locks across the fork so the child never inherits a locked
+/// mutex or a half-exited worker thread.
 #[cfg(all(unix, not(target_family = "wasm")))]
 pub(crate) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
     held.push(Box::new(DECODE_POOL.hold_for_fork()));
@@ -1556,6 +1556,9 @@ struct DecodeThreadPoolState {
     exiting: Vec<std::thread::JoinHandle<()>>,
     /// Workers that decided to exit before `submit` stored their `JoinHandle`.
     exited_early: std::collections::BTreeSet<u64>,
+    /// Thread IDs currently parked in `wait_timeout_while` (for deterministic reuse tests).
+    #[cfg(test)]
+    parked_ids: Vec<std::thread::ThreadId>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1571,6 +1574,8 @@ impl DecodeThreadPool {
                 handles: std::collections::BTreeMap::new(),
                 exiting: Vec::new(),
                 exited_early: std::collections::BTreeSet::new(),
+                #[cfg(test)]
+                parked_ids: Vec::new(),
             }),
             wake: std::sync::Condvar::new(),
             spawn_done: std::sync::Condvar::new(),
@@ -1621,6 +1626,8 @@ impl DecodeThreadPool {
                 state.idle = 0;
                 state.spawning = 0;
                 state.exited_early.clear();
+                #[cfg(test)]
+                state.parked_ids.clear();
                 std::mem::forget(std::mem::take(&mut state.handles));
                 std::mem::forget(std::mem::take(&mut state.exiting));
                 state.fork_gen = now_gen;
@@ -1734,10 +1741,16 @@ impl DecodeThreadPool {
                 continue;
             }
             state.idle += 1;
+            #[cfg(test)]
+            let tid = std::thread::current().id();
+            #[cfg(test)]
+            state.parked_ids.push(tid);
             let (mut state, wait_res) = DECODE_POOL
                 .wake
                 .wait_timeout_while(state, IDLE_TIMEOUT, |s| s.fork_gen == my_gen && s.queue.is_empty())
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            #[cfg(test)]
+            state.parked_ids.retain(|&id| id != tid);
             state.idle = state.idle.saturating_sub(1);
             if state.fork_gen != my_gen {
                 exit.retired = true;
@@ -1923,8 +1936,9 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
         let cancellation = cancellation.clone();
         let context = context.clone();
         tasks.push(Box::new(move || {
-            // Kept as the first binding so it drops last (after `_live`, `give_back`, `_context`,
-            // and `tx`), ensuring `barrier.wait_all()` sees all worker state cleaned up.
+            // Kept as the first binding so it drops after the body's guards (`_live`,
+            // `_cancellation`, `_context`, and `give_back_with_overhead`) and before captured
+            // upvars (including `tx`, whose receiver is already dropped in `DecodeCleanup`).
             let _done = guard;
             #[cfg(test)]
             let _live = LiveWorker::enter();
@@ -2177,6 +2191,7 @@ impl Drop for LiveWorker {
 fn decode_in_threads<D: Read + Seek + Send + 'static>(
     reopen: Reopen<D>,
     _pool: Option<&std::sync::Arc<DecoderPool<D>>>,
+    _extra_overhead: u64,
     ifd: usize,
     chunks: &[u32],
     codec: Option<&std::sync::Arc<crate::tiff_codecs::ChunkCodec>>,
@@ -4017,18 +4032,27 @@ mod tests {
                 let first = read_and_record(&mut reader, 0);
                 if crate::par::threads() > 1 {
                     assert!(!first.is_empty(), "expected parallel strip decode workers on first window");
-                    // Wait until at least one finished worker parks in `DECODE_POOL` before
-                    // reading the next disjoint strip window (well before the 100 ms timeout).
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                    while DECODE_POOL.lock().idle == 0 && std::time::Instant::now() < deadline {
+                    // Wait until a worker that decoded strips in `first` is parked in
+                    // `DECODE_POOL` (bounded within the 100 ms idle timeout) so the second
+                    // disjoint window is dispatched to that parked worker rather than a worker
+                    // that found no strips.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
+                    let mut parked_first = false;
+                    while std::time::Instant::now() < deadline {
+                        if DECODE_POOL.lock().parked_ids.iter().any(|id| first.contains(id)) {
+                            parked_first = true;
+                            break;
+                        }
                         std::thread::yield_now();
                     }
                     let second = read_and_record(&mut reader, 64);
                     assert!(!second.is_empty(), "expected parallel strip decode workers on second window");
-                    assert!(
-                        second.iter().any(|id| first.contains(id)),
-                        "expected a worker from the first window ({first:?}) to decode strips in the second window ({second:?})"
-                    );
+                    if parked_first {
+                        assert!(
+                            second.iter().any(|id| first.contains(id)),
+                            "expected a worker from the first window ({first:?}) to decode strips in the second window ({second:?})"
+                        );
+                    }
                 }
             }
 

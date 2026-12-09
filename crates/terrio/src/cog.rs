@@ -48,8 +48,39 @@ const MAX_IMAGES: usize = 256;
 /// so read-ahead cannot announce a following block that the decoder never requests.
 const SPARSE_BUFFER_BYTES: usize = 64 * 1024;
 /// Batching thresholds for amortizing global block-cache lock acquisitions on multi-chunk reads.
+const CACHE_LOOKUP_BATCH_CHUNKS: usize = 256;
 const CACHE_INSERT_BATCH_CHUNKS: usize = 64;
 const CACHE_INSERT_BATCH_BYTES: usize = 2 << 20;
+
+/// Buffers decoded chunks for batched insertion into [`crate::block_cache`] so reads flush at
+/// most once per [`CACHE_INSERT_BATCH_CHUNKS`] chunks or [`CACHE_INSERT_BATCH_BYTES`] bytes.
+struct CacheInsertBatch {
+    handle: u64,
+    ifd: usize,
+    pending: Vec<(u32, tiff::decoder::DecodingResult, (usize, usize))>,
+    pending_bytes: usize,
+}
+
+impl CacheInsertBatch {
+    fn new(handle: u64, ifd: usize) -> Self {
+        Self { handle, ifd, pending: Vec::new(), pending_bytes: 0 }
+    }
+
+    fn push(&mut self, idx: u32, samples: tiff::decoder::DecodingResult, dims: (usize, usize)) {
+        self.pending_bytes += crate::block_cache::samples_bytes(&samples);
+        self.pending.push((idx, samples, dims));
+        if self.pending.len() >= CACHE_INSERT_BATCH_CHUNKS || self.pending_bytes >= CACHE_INSERT_BATCH_BYTES {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.pending.is_empty() {
+            crate::block_cache::insert_many(self.handle, self.ifd, &mut self.pending);
+            self.pending_bytes = 0;
+        }
+    }
+}
 
 /// The most chunks a single prefetch collects.
 ///
@@ -4243,9 +4274,13 @@ impl TiffRaster {
         crate::dataset::fallible::reserve(&mut misses, wanted.len(), what)?;
         if caching {
             let mut hits = Vec::new();
-            crate::block_cache::get_many(handle, ifd, &wanted, &mut hits, &mut misses);
-            for (idx, cached) in hits {
-                place_decoded(&mut out, &cached.samples, cached.dims, &targets[&idx], w, spp)?;
+            crate::dataset::fallible::reserve(&mut hits, wanted.len().min(CACHE_LOOKUP_BATCH_CHUNKS), what)?;
+            for slice in wanted.chunks(CACHE_LOOKUP_BATCH_CHUNKS) {
+                hits.clear();
+                crate::block_cache::get_many(handle, ifd, slice, &mut hits, &mut misses);
+                for (idx, cached) in hits.drain(..) {
+                    place_decoded(&mut out, &cached.samples, cached.dims, &targets[&idx], w, spp)?;
+                }
             }
         } else {
             misses = wanted;
@@ -4429,22 +4464,16 @@ impl TiffRaster {
                 return Ok(out);
             }
         }
-        let mut pending: Vec<(u32, tiff::decoder::DecodingResult, (usize, usize))> = Vec::new();
-        let mut pending_bytes = 0usize;
+        let mut insert_batch = keep.then(|| CacheInsertBatch::new(handle, ifd));
         decode(&mut |(idx, chunk, dims)| {
             place_decoded(&mut out, &chunk, dims, &targets[&idx], w, spp)?;
-            if keep {
-                pending_bytes += crate::block_cache::samples_bytes(&chunk);
-                pending.push((idx, chunk, dims));
-                if pending.len() >= CACHE_INSERT_BATCH_CHUNKS || pending_bytes >= CACHE_INSERT_BATCH_BYTES {
-                    crate::block_cache::insert_many(handle, ifd, &mut pending);
-                    pending_bytes = 0;
-                }
+            if let Some(batch) = insert_batch.as_mut() {
+                batch.push(idx, chunk, dims);
             }
             Ok(())
         })?;
-        if !pending.is_empty() {
-            crate::block_cache::insert_many(handle, ifd, &mut pending);
+        if let Some(mut batch) = insert_batch {
+            batch.flush();
         }
         Ok(out)
     }
@@ -4827,27 +4856,19 @@ fn place_in_groups<T: ChunkSamples>(
             let copy = move || -> Result<()> {
                 #[cfg(test)]
                 let _live = crate::geotiff::LiveWorker::enter_copy();
-                let mut pending: Vec<(u32, tiff::decoder::DecodingResult, (usize, usize))> = Vec::new();
-                let mut pending_bytes = 0usize;
+                let mut insert_batch = cached.map(|(handle, ifd)| CacheInsertBatch::new(handle, ifd));
                 for chunk in rx {
                     let (idx, samples, (dw, dh)) = &*chunk;
                     let vals = T::of(samples)?.ok_or_else(|| Error::InvalidData("TIFF chunks differ in sample type".into()))?;
                     for &(x0, y0, _) in &targets[idx] {
                         place(part, &vals, &ChunkGeom { x0, y0, dw: *dw, dh: *dh, spp }, w, &map);
                     }
-                    if let (Some((handle, ifd)), Some((idx, samples, dims))) = (cached, Arc::into_inner(chunk)) {
-                        pending_bytes += crate::block_cache::samples_bytes(&samples);
-                        pending.push((idx, samples, dims));
-                        if pending.len() >= CACHE_INSERT_BATCH_CHUNKS || pending_bytes >= CACHE_INSERT_BATCH_BYTES {
-                            crate::block_cache::insert_many(handle, ifd, &mut pending);
-                            pending_bytes = 0;
-                        }
+                    if let (Some(batch), Some((idx, samples, dims))) = (insert_batch.as_mut(), Arc::into_inner(chunk)) {
+                        batch.push(idx, samples, dims);
                     }
                 }
-                if let Some((handle, ifd)) = cached
-                    && !pending.is_empty()
-                {
-                    crate::block_cache::insert_many(handle, ifd, &mut pending);
+                if let Some(mut batch) = insert_batch {
+                    batch.flush();
                 }
                 Ok(())
             };

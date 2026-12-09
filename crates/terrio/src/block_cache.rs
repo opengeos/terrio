@@ -207,11 +207,13 @@ pub fn max_bytes() -> u64 {
 /// emptied tables; 0 drops them all and turns the cache off.
 pub fn set_max_bytes(bytes: u64) {
     let mut evicted = Vec::new();
-    {
+    let released = {
         let mut guard = cache();
-        guard.set_max_evicting(bytes, &mut evicted);
+        let released = guard.set_max_evicting(bytes, &mut evicted);
         MAX_BYTES.store(bytes, Ordering::Release);
-    }
+        released
+    };
+    drop(released);
     drop(evicted);
 }
 
@@ -456,21 +458,63 @@ impl Cache {
     #[cfg(test)]
     fn set_max(&mut self, bytes: u64) {
         let mut evicted = Vec::new();
-        self.set_max_evicting(bytes, &mut evicted);
+        let _ = self.set_max_evicting(bytes, &mut evicted);
     }
 
-    fn set_max_evicting(&mut self, bytes: u64, evicted: &mut Vec<Arc<CachedChunk>>) {
+    fn set_max_evicting(&mut self, bytes: u64, evicted: &mut Vec<Arc<CachedChunk>>) -> (Vec<Option<Node>>, Vec<u32>) {
         self.max = Some(bytes);
         self.shrink(bytes, evicted);
         for held in self.handles.values_mut() {
             held.chunks.shrink_to_fit();
         }
         if self.handles.is_empty() {
-            self.nodes.clear();
-            self.nodes.shrink_to_fit();
-            self.free.clear();
-            self.free.shrink_to_fit();
+            self.head = NONE;
+            self.tail = NONE;
+            return (std::mem::take(&mut self.nodes), std::mem::take(&mut self.free));
         }
+        // Compact the node slab when eviction leaves it mostly empty so lowering the limit
+        // releases unused LRU metadata while preserving exact global and per-handle order.
+        let live = self.nodes.len().saturating_sub(self.free.len());
+        if self.nodes.capacity() > 64 && live.saturating_mul(4) <= self.nodes.capacity() {
+            return self.compact_slab(live);
+        }
+        (Vec::new(), Vec::new())
+    }
+
+    fn compact_slab(&mut self, live: usize) -> (Vec<Option<Node>>, Vec<u32>) {
+        let mut old_nodes = std::mem::take(&mut self.nodes);
+        let old_free = std::mem::take(&mut self.free);
+        let old_tail = self.tail;
+        self.head = NONE;
+        self.tail = NONE;
+        self.nodes = Vec::with_capacity(live);
+        for held in self.handles.values_mut() {
+            held.head = NONE;
+            held.tail = NONE;
+            held.chunks.clear();
+        }
+        // Walk from tail (LRU) to head (MRU) and push each node to the front of both lists so
+        // the relative global and per-handle eviction orders are preserved identically.
+        let mut cur = old_tail;
+        while cur != NONE {
+            let mut node = old_nodes[cur as usize].take().expect("live cache node");
+            cur = node.prev;
+            node.prev = NONE;
+            node.next = NONE;
+            node.h_prev = NONE;
+            node.h_next = NONE;
+            let (handle, ifd, chunk) = (node.handle, node.ifd, node.chunk);
+            let new_id = u32::try_from(self.nodes.len()).expect("block cache node count exceeds u32::MAX");
+            self.nodes.push(Some(node));
+            Self::push_front_global(&mut self.nodes, &mut self.head, &mut self.tail, new_id);
+            let held = self.handles.get_mut(&handle).expect("live handle");
+            held.chunks.insert((ifd, chunk), new_id);
+            Self::push_front_handle(&mut self.nodes, held, new_id);
+        }
+        for held in self.handles.values_mut() {
+            held.chunks.shrink_to_fit();
+        }
+        (old_nodes, old_free)
     }
 
     /// A chunk, marked as the most recently used.
@@ -1490,6 +1534,24 @@ pub(crate) mod tests {
         assert_eq!(private.bytes, 0);
         assert_lru_integrity(&private);
         drop((released_nodes, released_free));
+
+        // Lowering the limit after caching many chunks compacts the slab and preserves order.
+        private.set_max(128 * cost(100));
+        for i in 0..100u32 {
+            private.insert_within_evicting(h, 0, i, CachedChunk::new(chunk(100, (i & 0xff) as u8), (10, 10)), u64::MAX, &mut evicted);
+        }
+        assert!(private.nodes.capacity() >= 100);
+        let (old_nodes, old_free) = private.set_max_evicting(2 * cost(100), &mut evicted);
+        assert!(private.nodes.capacity() <= 8, "expected compacted slab, got capacity {}", private.nodes.capacity());
+        assert_eq!(private.free.capacity(), 0);
+        assert_lru_integrity(&private);
+        hits.clear();
+        misses.clear();
+        private.get_many(h, 0, &[98, 99, 0], &mut hits, &mut misses);
+        assert_eq!(hits.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![98, 99]);
+        assert_eq!(misses, vec![0]);
+        assert_lru_integrity(&private);
+        drop((old_nodes, old_free));
     }
 
     #[test]
