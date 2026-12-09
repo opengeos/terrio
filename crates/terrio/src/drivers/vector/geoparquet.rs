@@ -291,8 +291,22 @@ pub(crate) fn read_sparse_epsg_only(
     bbox: Option<(f64, f64, f64, f64)>,
     columns: Option<&[String]>,
 ) -> Result<Layer> {
+    open_sparse_epsg_only(file, name, row_groups, bbox, 65536, columns)?.read_all()
+}
+
+/// As [`read_sparse_epsg_only`], without reading the rows: the stream gives them a record batch
+/// at a time (`ParquetStream::next_batch`), once the bytes of every column chunk it reads are
+/// fetched, which opening it announces. A batch has `batch_size` rows at most.
+pub(crate) fn open_sparse_epsg_only(
+    file: &crate::sparse::SparseFile,
+    name: &str,
+    row_groups: Option<&[usize]>,
+    bbox: Option<(f64, f64, f64, f64)>,
+    batch_size: usize,
+    columns: Option<&[String]>,
+) -> Result<ParquetStream> {
     let prefetch = |ranges: &[(u64, u64)]| -> Result<()> { Ok(file.prefetch(ranges)?) };
-    ParquetStream::open_with::<false, _>(|| Ok(file.clone()), name, row_groups, bbox, 65536, Some(&prefetch), columns)?.read_all()
+    ParquetStream::open_with::<false, _>(|| Ok(file.clone()), name, row_groups, bbox, batch_size, Some(&prefetch), columns)
 }
 
 /// Announces the byte ranges about to be read, to readers whose bytes the caller fetches.
@@ -544,6 +558,13 @@ impl ParquetStream {
         };
         if let Some(names) = columns {
             stream.select_columns(&crate::stream::field_indices(&stream.layer.schema, names)?)?;
+        } else {
+            // A column that is no output (the covering column, another geometry column) is
+            // neither announced nor decoded: only the fields' and the geometry's are.
+            let outputs: std::collections::BTreeSet<usize> = stream.columns.iter().map(|c| c.path[0]).chain(stream.geom_index).collect();
+            if outputs.len() < stream.file_schema.fields().len() {
+                stream.select_columns(&(0..stream.columns.len()).collect::<Vec<_>>())?;
+            }
         }
         if let Some(p) = prefetch {
             p(&stream.windows.ranges_left())?;
@@ -2117,6 +2138,97 @@ mod tests {
             };
             assert_eq!(features[7].attributes, expected);
         }
+    }
+
+    /// A stream opened without columns reads the fields and the geometry, not the covering bbox
+    /// column that is no output: its schema, values and ids are those of the file's rows, with and
+    /// without a bbox filter, and a later `skip_geometry` or `select_columns` still works.
+    #[test]
+    fn default_stream_skips_the_covering_column() {
+        let mut l = Layer::new("t").with_epsg(4326);
+        for name in ["a", "b"] {
+            l.add_field(FieldDef::new(name, FieldType::Integer));
+        }
+        for i in 0..20 {
+            let attributes = (0..2).map(|k| FieldValue::Integer(i * 10 + k)).collect();
+            l.push(Feature { fid: i as u64, geometry: Some(Geometry::point(i as f64, 0.0)), attributes });
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        write(&l, path).unwrap();
+        let meta = ParquetRecordBatchReaderBuilder::try_new(open_file(path).unwrap()).unwrap().metadata().clone();
+        let covering = "geometry_bbox";
+        assert!(meta.row_groups()[0].columns().iter().any(|c| c.column_descr().path().parts()[0] == covering));
+        let roots = |names: &[&str]| -> Vec<(u64, u64)> {
+            let mut r: Vec<_> = meta.row_groups()[0]
+                .columns()
+                .iter()
+                .filter(|c| names.contains(&c.column_descr().path().parts()[0].as_str()))
+                .map(|c| c.byte_range())
+                .collect();
+            r.sort_unstable();
+            r
+        };
+        // The ranges a stream announces while its first batch is read.
+        let announced = |s: ParquetStream| {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let record = seen.clone();
+            let record = move |r: &[(u64, u64)]| {
+                record.lock().unwrap().extend_from_slice(r);
+                Ok(())
+            };
+            let mut s = s.with_prefetcher((Box::new(record), u64::MAX));
+            let features = s.next_batch().unwrap().unwrap();
+            let mut ranges = std::mem::take(&mut *seen.lock().unwrap());
+            ranges.sort_unstable();
+            (features, ranges, s.layer.schema.fields().iter().map(|f| f.name.clone()).collect::<Vec<_>>())
+        };
+        for bbox in [None, Some((4.5, -1.0, 7.5, 1.0))] {
+            let ids: Vec<usize> = if bbox.is_some() { (5..8).collect() } else { (0..20).collect() };
+            let open = || ParquetStream::open(|| open_file(path), "t", None, bbox, 64, None, None).unwrap();
+            // The file's rows, ids included.
+            let (features, ranges, names) = announced(open());
+            assert_eq!(names, ["a", "b"], "bbox {bbox:?}");
+            assert_eq!(features.len(), ids.len());
+            for (f, &i) in features.iter().zip(&ids) {
+                assert_eq!(
+                    (f.fid, &f.geometry, &f.attributes),
+                    (i as u64, &l.features[i].geometry, &l.features[i].attributes),
+                    "bbox {bbox:?}"
+                );
+            }
+            assert_eq!(ranges, roots(&["a", "b", "geometry"]), "bbox {bbox:?}");
+            // No geometry: the fields' chunks alone count the rows, not the covering column.
+            let mut s = open();
+            assert!(s.skip_geometry().unwrap());
+            let (features, ranges, _) = announced(s);
+            assert_eq!(features.iter().map(|f| f.fid).collect::<Vec<_>>(), ids.iter().map(|&i| i as u64).collect::<Vec<_>>());
+            assert!(features.iter().all(|f| f.geometry.is_none()));
+            assert_eq!(ranges, roots(&["a", "b"]), "bbox {bbox:?}");
+            // A selection after the open.
+            let mut s = open();
+            assert!(s.select_columns(&[1]).unwrap());
+            let (features, ranges, names) = announced(s);
+            assert_eq!(names, ["b"]);
+            assert_eq!(ranges, roots(&["b", "geometry"]), "bbox {bbox:?}");
+            assert_eq!(features[0].attributes, [FieldValue::Integer(ids[0] as i64 * 10 + 1)]);
+        }
+        // A file without fields: the rows are counted by a chunk that is no geometry.
+        let mut bare = Layer::new("t").with_epsg(4326);
+        for i in 0..20 {
+            bare.push(Feature { fid: i, geometry: Some(Geometry::point(i as f64, 0.0)), attributes: vec![] });
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        write(&bare, path).unwrap();
+        let mut s = ParquetStream::open(|| open_file(path), "t", None, None, 64, None, None).unwrap();
+        assert_eq!(
+            s.next_batch().unwrap().unwrap().iter().map(|f| f.geometry.clone()).collect::<Vec<_>>(),
+            bare.features.iter().map(|f| f.geometry.clone()).collect::<Vec<_>>()
+        );
+        let mut s = ParquetStream::open(|| open_file(path), "t", None, None, 64, None, None).unwrap();
+        assert!(s.skip_geometry().unwrap());
+        assert_eq!(s.next_batch().unwrap().unwrap().len(), 20);
     }
 
     /// `-nlt NONE` on a remote GeoParquet file, in a conversion and in an SQL query, fetches no
