@@ -749,10 +749,29 @@ fn write_lazy(
     let block = if read.copy { src.row_alignment().filter(|h| start % *h as f64 == 0.0) } else { None };
     let block = super::strips::bounded_alignment(ow, read.read.bands.len(), 8, block);
     let rows = rows_per_strip.unwrap_or_else(|| super::strips::strip_rows(ow, read.read.bands.len(), 8, block)).clamp(1, oh);
+    // A COG that is the whole source as it is copies the source's overviews, as GDAL's COG driver does
+    // with the dataset `gdal_translate` gives it (without general options: no virtual dataset).
+    let as_is = read.whole
+        && read.copy
+        && !src.has_mask()
+        && read.read.bands.iter().copied().eq(1..=src.band_count())
+        && copies_as_is(o, true, true, overview);
+    let copy = if as_is { src.overviews_to_copy_in_rows(path, options)? } else { None };
+    let with_auto;
+    let options = match &copy {
+        Some(copy) => {
+            with_auto = copy.options(options);
+            &with_auto
+        }
+        None => options,
+    };
     let mut first = read.rows(src, 0, rows)?;
     let data = std::mem::replace(&mut first.raster.data, RasterData::new_filled(first.raster.data_type, 0, 0.0));
-    let header = read.header(src, first, oh);
-    let mut out = super::strips::StripWriter::create(&header, path, options)?;
+    let mut header = read.header(src, first, oh);
+    if copy.is_some() {
+        header = src.copy_header(header);
+    }
+    let mut out = super::strips::StripWriter::create_copying(&header, path, options, false, copy.as_ref())?;
     out.write(data, rows)?;
     let rest = (oh - rows).div_ceil(rows);
     super::strips::pipelined(
@@ -764,6 +783,9 @@ fn write_lazy(
         },
         |_, (data, h)| out.write(data, h),
     )?;
+    if let Some(copy) = &copy {
+        src.write_overviews(copy, &mut out, false)?;
+    }
     out.finish()
 }
 

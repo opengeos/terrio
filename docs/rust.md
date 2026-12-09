@@ -99,6 +99,14 @@ per-dataset masks weighting the samples as in GDAL, and the masks given overview
 Row-streamed COG output computes the same pixels, whatever the input row chunk size, without
 retaining the whole source image.
 
+A COG written by `LazyRaster::write` from a GeoTIFF with overviews copies them, as GDAL's COG
+driver does with its default `OVERVIEWS=AUTO`: the source's levels at its sizes and pixels (and
+their masks), read and written a strip of rows at a time, with none of the computed overviews'
+resampling. The `OVERVIEWS` creation option takes GDAL's values (`AUTO`, `IGNORE_EXISTING`,
+`FORCE_USE_EXISTING`, `NONE`) and `OVERVIEW_COUNT` keeps the first levels. `write_raster_dataset`
+has no source to take overviews from: it computes them, unless the caller supplies them
+(`RasterWriteOptions::overview_data`).
+
 `area_matched`, and `area_matched_mode` for classes, are terrio's own (GDAL 3.13 has no
 equivalent): overviews of a raster with nodata whose valid cells cover the valid area of the
 full-resolution image, where `average` grows it at every level (see

@@ -18,6 +18,8 @@ mod catalog;
 mod citygml;
 #[path = "../cityjson.rs"]
 mod cityjson;
+#[path = "../cog_copy_overviews.rs"]
+mod cog_copy_overviews;
 #[path = "../color_table_categories_rat.rs"]
 mod color_table_categories_rat;
 #[path = "../crs_compat.rs"]

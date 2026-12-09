@@ -129,6 +129,10 @@ impl PyRaster {
     /// and falling back to a whole read when the source inventory is unavailable.
     pub(crate) fn write_with_options(&mut self, py: Python<'_>, path: &str, mut options: RasterWriteOptions) -> PyResult<()> {
         with_warnings(py, || {
+            // A COG written from a GeoTIFF with overviews copies them in strips, as GDAL's COG driver does.
+            if self.inner.copies_overviews(path, &options)? {
+                return self.inner.write(path, &options);
+            }
             self.inner.prepare_output_mask(path, &mut options, Window::full(self.inner.width(), self.inner.height()), None)?;
             if self.inner.can_stream_tile_archive(path, &options) {
                 return self.inner.write(path, &options);
@@ -1157,6 +1161,11 @@ impl PyRaster {
     ///     bigtiff: Write a BigTIFF.
     ///     options: Format-specific creation options, as GDAL names them, such as
     ///         `{"TILED": "YES", "BLOCKXSIZE": "256", "INTERLEAVE": "BAND"}` for GeoTIFF,
+    ///         or `{"OVERVIEWS": "IGNORE_EXISTING"}` for a COG: a lazy raster (`open_raster(path,
+    ///         lazy=True)`) of a GeoTIFF with overviews writes them to a COG as they are, as
+    ///         GDAL's COG driver does with its default `OVERVIEWS=AUTO` (`FORCE_USE_EXISTING`
+    ///         too; `IGNORE_EXISTING` computes new ones, `NONE` writes none, `OVERVIEW_COUNT`
+    ///         keeps the first levels; a raster read whole has no overviews to copy),
     ///         `{"FORMAT": "ZARR_V3", "GEOREFERENCING_CONVENTION": "SPATIAL_PROJ"}` for Zarr, or
     ///         `{"FORMAT": "NC4", "COMPRESS": "DEFLATE", "ZLEVEL": "6"}` for netCDF-4.
     ///     band_metadata: Band metadata, one dictionary per band with any of the keys

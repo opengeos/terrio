@@ -837,7 +837,7 @@ the GDAL bindings.
 |---|---|---|---|
 | `cli` | `info` | `terrio info --json` | `gdalinfo -json` |
 | `cli` | `translate_window`: a 2048 x 2048 window to an uncompressed GeoTIFF | `terrio translate --srcwin` | `gdal_translate -srcwin` |
-| `cli` | `convert_cog`: the whole raster to a DEFLATE COG with average overviews | `terrio convert -f COG` | `gdal_translate -of COG` |
+| `cli` | `convert_cog`: the whole raster to a DEFLATE COG, copying its overviews | `terrio convert -f COG` | `gdal_translate -of COG` |
 | `cli-vector` | `convert_gpkg`: 400,000 polygons from FlatGeobuf to GeoPackage | `terrio convert` | `ogr2ogr -f GPKG` |
 
 The raster commands read `u16_deflate_p2`, the vector one `poly_index`, from a local path and over
@@ -854,9 +854,9 @@ least about 14 MB (`true` started the same way reports 13.5 MB). After each terr
 nodata, not its CRS or metadata, so an `info` case's "exact" covers those fields only; a raster's
 every pixel and overview level; a vector's features. GDAL's reference output is written once per
 case, untimed; a reference that takes over 900 s is the case's error. `gdal_translate -of COG`
-copies a source's overviews by default where `terrio convert -f COG` computes them with cubic
-resampling, so both are given
-`OVERVIEW_RESAMPLING=AVERAGE` and GDAL `OVERVIEWS=IGNORE_EXISTING`.
+and `terrio convert -f COG` both copy a source's overviews by default, so the `cli` COG case gives
+both their defaults (before terrio copied them, the case had terrio compute them with cubic
+resampling and GDAL average them: 5,418,546 of 22,282,240 overview values differed).
 
 A run on 3 December 2026 (32-CPU desktop, load 6.8 to 9.9, 20 ms latency) gave process starts
 (`init`, local) of 7 to 13 ms for the binary, 21 to 37 ms for `python -m terrio` and 18 to 34 ms

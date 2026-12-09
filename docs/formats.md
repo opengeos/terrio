@@ -345,7 +345,9 @@ resolution levels; mixed component precisions and palette-expanded pixels remain
 conservative when no single stored width describes them.
 Implicit inheritance is omitted when nodata cannot fit the stored domain. A COG copy
 carrying wider source overviews uses their widest stored width by default; an explicit
-narrower width is refused when copied descendant overview values would be clipped.
+narrower width is refused when copied descendant overview values would be clipped (a COG written
+by `convert`, `translate` or `LazyRaster::write` copies overviews a strip at a time and clips
+their values with the full-resolution image's warning instead).
 The selected level becomes ordinary output input and follows the same explicit-width
 clipping policy as the full-resolution image. Bilevel clipping
 is silent, as in GDAL 3.13.3; wider packed domains report a clipping warning, including

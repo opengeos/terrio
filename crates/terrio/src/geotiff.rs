@@ -2541,6 +2541,26 @@ mod tests {
         assert_eq!(eager.to_string(), lazy.to_string());
     }
 
+    /// A COG's `OVERVIEW_RESAMPLING` item is read when asked for (a copy of its overviews), not
+    /// parsed from the `GDAL_METADATA` tag by every open.
+    #[test]
+    fn a_cogs_overview_resampling_is_read_when_asked_for() {
+        let cfg = crate::RasterConfig { cols: 200, rows: 200, data_type: crate::DataType::U8, ..Default::default() };
+        let ds =
+            crate::RasterDataset::new(crate::Raster::from_data(cfg, (0..200 * 200).map(|i| (i % 251) as f64).collect()).unwrap(), false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cog.tif");
+        let options = crate::RasterWriteOptions {
+            driver: Some(crate::formats::RasterDriver::Cog),
+            creation_options: vec![("BLOCKSIZE".into(), "64".into())],
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
+        assert!(super::read_geo_tags(&path).unwrap().overview_resampling.is_none());
+        let mut lazy = crate::LazyRaster::open_tiff(path.to_str().unwrap()).unwrap().unwrap();
+        assert_eq!(lazy.copied_overview_resampling().as_deref(), Some("CUBIC"));
+    }
+
     #[test]
     fn metadata_follows_large_ifd_chains_after_the_decoded_prefix() {
         fn number(out: &mut Vec<u8>, value: u64, width: usize, little_endian: bool) {

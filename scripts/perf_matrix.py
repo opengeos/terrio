@@ -3929,15 +3929,14 @@ class Cli:
     REFERENCE_TIMEOUT = 900  # seconds: the reference runs once per case, untimed, outside `run --timeout`
     WARM = (["info", "{src}"], ["gdalinfo", "{src}"])  # terrio's arguments, GDAL's command
     # access: (input fixture, terrio's arguments, GDAL's command, output extension). A command
-    # without `{dst}` writes its output to standard output. Both COGs compute their overviews by
-    # averaging: by default GDAL copies the source's and terrio computes them with cubic.
+    # without `{dst}` writes its output to standard output. Both COGs copy the source's overviews
+    # (`OVERVIEWS=AUTO`, both tools' default).
     CASES = {
         "info": ("u16_deflate_p2", ["info", "--json", "{src}"], ["gdalinfo", "-json", "{src}"], ".json"),
         "translate_window": ("u16_deflate_p2", ["translate", "--srcwin", "1000", "1000", "2048", "2048", "{src}", "{dst}"],
                              ["gdal_translate", "-q", "-srcwin", "1000", "1000", "2048", "2048", "{src}", "{dst}"], ".tif"),
-        "convert_cog": ("u16_deflate_p2", ["convert", "-f", "COG", "--co", "COMPRESS=DEFLATE", "--co", "OVERVIEW_RESAMPLING=AVERAGE", "{src}", "{dst}"],
-                        ["gdal_translate", "-q", "-of", "COG", "-co", "COMPRESS=DEFLATE", "-co", "OVERVIEW_RESAMPLING=AVERAGE",
-                         "-co", "OVERVIEWS=IGNORE_EXISTING", "-co", "NUM_THREADS={threads}", "{src}", "{dst}"], ".tif"),
+        "convert_cog": ("u16_deflate_p2", ["convert", "-f", "COG", "--co", "COMPRESS=DEFLATE", "{src}", "{dst}"],
+                        ["gdal_translate", "-q", "-of", "COG", "-co", "COMPRESS=DEFLATE", "-co", "NUM_THREADS={threads}", "{src}", "{dst}"], ".tif"),
     }
     ACCESS = list(CASES)
 

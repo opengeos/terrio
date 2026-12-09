@@ -1059,7 +1059,8 @@ impl Dataset {
     /// `overviewData` (GeoTIFF/COG overviews written as they are, from the largest:
     /// `[{ width, height, data }]`, `data` a typed array of the raster's type with every band,
     /// each level smaller than the one before; as GDAL's COG driver writes a source's existing
-    /// overviews), and `metadata` (GeoTIFF/COG dataset items set over the raster's own). Zarr
+    /// overviews; a COG written from a GeoTIFF with overviews copies them as it does, unless
+    /// `creationOptions` has `OVERVIEWS=IGNORE_EXISTING` or `NONE`), and `metadata` (GeoTIFF/COG dataset items set over the raster's own). Zarr
     /// stores come back as a zip archive of their files. Shapefile output requires
     /// `roads.shp.zip` (MIME `application/zip`); `.shp` alone is refused. The ZIP holds
     /// `.shp`, `.shx`, `.dbf`, `.cpg` and, when a CRS is present, `.prj`.
@@ -1114,6 +1115,8 @@ impl Dataset {
                     }
                     (None, None) => Window::full(r.width(), r.height()),
                 };
+                // The whole raster as it is, which a COG gives the overviews the source has.
+                let whole = o.srcwin.is_none() && o.overview.is_none() && o.bands.is_none() && t_srs.is_none();
                 let opts = WindowOptions { bands: o.bands.unwrap_or_default(), overview: o.overview };
                 if t_srs.is_some() && r.has_mask() {
                     return Err(JsError::new("reprojected toBytes does not preserve dataset masks; use an explicit alpha band"));
@@ -1147,6 +1150,12 @@ impl Dataset {
                     overview_data: supplied,
                     metadata: o.metadata.unwrap_or_default().into_iter().collect(),
                     ..Default::default()
+                };
+                // A COG written from a GeoTIFF with overviews copies them, as GDAL's COG driver does.
+                let options = if whole && options.overviews.is_empty() && options.overview_data.is_empty() {
+                    r.with_copied_overviews(filename, &options).map_err(js_err)?
+                } else {
+                    options
                 };
                 terrio::memory::write_raster_bytes(&ds, filename, &options).map_err(js_err)
             }
