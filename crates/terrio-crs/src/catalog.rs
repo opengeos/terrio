@@ -962,6 +962,38 @@ mod tests {
         assert_eq!(mars.celestial_body.as_deref(), Some("Mars"));
     }
 
+    /// Upstream Esri ArcGIS Pro 3.6 / PROJ 9.9.0 copies zone 3N's extent (EPSG:2133) onto
+    /// `ESRI:102404` (`NAD_1983_CORS96_UTM_Zone_4N`). Terrio overrides it with zone 4N's extent
+    /// (EPSG:2134) in both the CRS catalog and the ESRI table.
+    #[test]
+    fn esri_cors96_utm_zone_4n_carries_zone_4n_area_of_use() {
+        let expected_bounds = [-162.0, 50.98, -155.99, 74.71];
+        let expected_area = "United States (USA) - between 162°W and 156°W - Alaska and offshore continental shelf (OCS).";
+
+        let zone4 = lookup_crs("ESRI", 102404).unwrap();
+        assert_eq!(zone4.name, "NAD_1983_CORS96_UTM_Zone_4N");
+        assert_eq!(zone4.bounds, Some(expected_bounds));
+        assert_eq!(zone4.area_name.as_deref(), Some(expected_area));
+
+        let listed = list_crs(&CrsQuery { authorities: vec!["ESRI".into()], text: Some("102404".into()), ..Default::default() });
+        assert_eq!(listed, vec![zone4.clone()]);
+
+        // Distinct from zone 3N (ESRI:102403) and identical to EPSG:6333 (NAD83(2011) / UTM zone 4N).
+        let zone3 = lookup_crs("ESRI", 102403).unwrap();
+        assert_ne!(zone4.bounds, zone3.bounds);
+        assert_ne!(zone4.area_name, zone3.area_name);
+        let epsg_zone4 = lookup_crs("EPSG", 6333).unwrap();
+        assert_eq!(zone4.bounds, epsg_zone4.bounds);
+        assert_eq!(zone4.area_name, epsg_zone4.area_name);
+
+        // Point (-159, 60) on zone 4N's central meridian falls inside the reported bounds.
+        let [west, south, east, north] = zone4.bounds.unwrap();
+        assert!((west..=east).contains(&-159.0) && (south..=north).contains(&60.0));
+
+        // The ESRI resolution table carries the same corrected bounds.
+        assert_eq!(crate::epsg::esri(102404).unwrap().area, Some(expected_bounds));
+    }
+
     /// Direct `lookup_crs` matches `list_crs` for every listed CRS across all authorities,
     /// including deprecated CRSs, and returns `None` for unknown or unresolvable codes.
     #[test]
