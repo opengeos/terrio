@@ -124,7 +124,7 @@ hmac = "0.13"
 sha2 = "0.11"
 clap = { version = "4", features = ["derive"] }
 # Win32 file APIs (file identity, reparse points, file locks), where Unix builds use `libc`.
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 # Adler-32 for the zlib streams of `deflate_compress`.
 zlib-rs = "0.6"
 # GRIB2's CCSDS packing (template 5.42).
