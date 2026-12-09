@@ -243,30 +243,30 @@ fn stores_fetched_by_the_caller_are_read_in_rounds() {
     assert!(requests > 0);
 }
 
-/// A read of many inner chunks of one shard, from a store whose objects the caller fetches, is
-/// split into the requests the caller keeps in flight when it asks (terrio-js in Node.js), rather
-/// than into runs of up to 1 MiB, which it is otherwise (in browsers, which queue requests).
+/// A read of inner chunks of one shard, from a store whose objects the caller fetches (terrio-js),
+/// is sent as the native reader sends it: the shard's index, then runs of inner chunks at most
+/// 4 KiB apart, each run at most 1 MiB, and never split further to fill the requests in flight.
 #[test]
-fn caller_fetched_shard_reads_fill_the_parallel_requests() {
-    use terrio::sparse::{ObjectRange, PARALLEL_REQUESTS, SparseObjects};
+fn caller_fetched_shard_reads_send_the_runs_of_a_native_read() {
+    use terrio::sparse::{ObjectRange, SparseObjects};
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("s.zarr");
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(store.join("zarr.json"), r#"{"zarr_format": 3, "node_type": "group", "attributes": {}}"#).unwrap();
-    // One shard of 48 x 48: 36 inner chunks of 8 x 8 (128 bytes each), next to each other.
+    // One shard of 768 x 768: 9 inner chunks of 256 x 256 (128 KiB each), next to each other.
     let meta = serde_json::json!({
-        "zarr_format": 3, "node_type": "array", "shape": [48, 48], "data_type": "uint16",
-        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [48, 48]}},
+        "zarr_format": 3, "node_type": "array", "shape": [768, 768], "data_type": "uint16",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [768, 768]}},
         "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
         "fill_value": 0,
         "codecs": [{"name": "sharding_indexed", "configuration": {
-            "chunk_shape": [8, 8], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "chunk_shape": [256, 256], "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
             "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}],
             "index_location": "end"}}]
     });
-    let value = |r: usize, c: usize| (r * 100 + c) as u16;
-    write_sharded(&store.join("a"), [48, 48], [48, 48], [8, 8], meta, |iy, ix| {
-        Some((iy * 8..iy * 8 + 8).flat_map(|r| (ix * 8..ix * 8 + 8).flat_map(move |c| value(r, c).to_le_bytes())).collect())
+    let value = |r: usize, c: usize| (r * 7 + c) as u16;
+    write_sharded(&store.join("a"), [768, 768], [768, 768], [256, 256], meta, |iy, ix| {
+        Some((iy * 256..iy * 256 + 256).flat_map(|r| (ix * 256..ix * 256 + 256).flat_map(move |c| value(r, c).to_le_bytes())).collect())
     });
     // Fetches the objects missed: the parts of them asked for.
     let fetch = |objects: &SparseObjects| -> Vec<ObjectRange> {
@@ -282,30 +282,33 @@ fn caller_fetched_shard_reads_fill_the_parallel_requests() {
         }
         missing.into_iter().map(|(_, r)| r).collect()
     };
-    // The whole array, the requests in flight asked or not: the shard's index (its last bytes),
-    // then its inner chunks, in runs.
-    for (parallel, expected) in [(None, 1), (Some(PARALLEL_REQUESTS), PARALLEL_REQUESTS)] {
-        let objects = Arc::new(SparseObjects::new());
-        if let Some(n) = parallel {
-            objects.set_parallel_requests(n);
+    let objects = Arc::new(SparseObjects::new());
+    let mut r = loop {
+        match terrio::LazyRaster::from_zarr_objects(objects.clone(), "s.zarr", "a") {
+            Ok(r) if !objects.has_missing() => break r,
+            _ => drop(fetch(&objects)),
         }
-        let mut r = loop {
-            match terrio::LazyRaster::from_zarr_objects(objects.clone(), "s.zarr", "a") {
-                Ok(r) if !objects.has_missing() => break r,
-                _ => drop(fetch(&objects)),
-            }
-        };
-        let mut runs = 0;
+    };
+    // A window of two inner chunks of two rows: a run of each row's two, 128 KiB apart. Then the
+    // whole array, less those four chunks, which the window kept: a run of the third chunk and one
+    // of the other four, as they are next to each other.
+    let k = 128 << 10;
+    for (window, runs) in [
+        (Window::new(100, 37, 300, 300), vec![ObjectRange::At(0, 2 * k), ObjectRange::At(3 * k, 2 * k)]),
+        (Window::new(0, 0, 768, 768), vec![ObjectRange::At(2 * k, k), ObjectRange::At(5 * k, 4 * k)]),
+    ] {
+        let mut sent = Vec::new();
         let w = loop {
-            match r.read_window(Window::new(0, 0, 48, 48), &WindowOptions::default()) {
+            match r.read_window(window, &WindowOptions::default()) {
                 Ok(w) if !objects.has_missing() => break w,
-                _ => runs = fetch(&objects).iter().filter(|r| matches!(r, ObjectRange::At(..))).count(),
+                _ => sent = fetch(&objects).into_iter().filter(|r| matches!(r, ObjectRange::At(..))).collect(),
             }
         };
-        assert_eq!(runs, expected, "{parallel:?}");
+        assert_eq!(sent, runs, "{window:?}");
+        let (x, y) = (window.x + window.width - 1, window.y + window.height - 1);
         assert_eq!(
-            (w.raster.get(0, 0, 0), w.raster.get(0, 47, 47), w.raster.get(0, 20, 9)),
-            (0.0, value(47, 47) as f64, value(20, 9) as f64)
+            (w.raster.get(0, 0, 0), w.raster.get(0, window.height as isize - 1, window.width as isize - 1)),
+            (value(window.y, window.x) as f64, value(y, x) as f64)
         );
     }
 }
