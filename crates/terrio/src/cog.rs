@@ -2484,7 +2484,8 @@ impl LazyRaster {
     /// - Float32 or Float16: a finite value beyond the type's range (which would round to an
     ///   infinity, a real pixel value), declared in metadata such as a PAM `NoDataValue` (where
     ///   terrio's writer puts such a value). A native Float32 TIFF tag beyond the range is read as an
-    ///   infinity when the file is opened (GDAL rounds it too) and is returned as that infinity.
+    ///   infinity when the file is opened (terrio's TIFF reader rounds a Float32 band's tag to Float32)
+    ///   and is returned as that infinity, which also matches real `+inf` pixels.
     ///
     /// 64-bit integer types: a native TIFF tag's exact integer decides whether the type holds the
     /// value (`18446744073709551615` for UInt64 does), but the value returned is an `f64`, so a
@@ -7668,7 +7669,7 @@ mod tests {
     }
 
     /// A native Float32 `GDAL_NODATA` tag beyond the Float32 range, without a PAM override, is read
-    /// as the infinity it rounds to when the file is opened (as GDAL reads it), and stays that
+    /// as the infinity it rounds to when the file is opened (`geotiff.rs` rounds the tag), and stays that
     /// infinity: the declaration is not kept.
     #[test]
     fn a_native_float32_tag_beyond_float32_is_read_as_an_infinity() {
@@ -7678,6 +7679,7 @@ mod tests {
         assert_eq!(r.band_nodata_for_type(1, None), Some(f64::INFINITY));
         assert_eq!(r.band_nodata_f32(1, None), Some(f32::INFINITY));
     }
+
     #[test]
     fn band_nodata_for_type_rounds_an_overviews_float32_nodata() {
         let dir = tempfile::tempdir().unwrap();
