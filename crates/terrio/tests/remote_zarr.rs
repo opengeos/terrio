@@ -301,9 +301,15 @@ fn caller_fetched_shard_reads_send_the_runs_of_a_native_read() {
         let w = loop {
             match r.read_window(window, &WindowOptions::default()) {
                 Ok(w) if !objects.has_missing() => break w,
-                _ => sent = fetch(&objects).into_iter().filter(|r| matches!(r, ObjectRange::At(..))).collect(),
+                _ => sent.extend(fetch(&objects).into_iter().filter(|r| matches!(r, ObjectRange::At(..)))),
             }
         };
+        // Inner-chunk runs are fetched concurrently across threads, so missing ranges can be
+        // recorded in any order.
+        sent.sort_unstable_by_key(|r| match *r {
+            ObjectRange::At(offset, length) => (offset, length),
+            _ => (u64::MAX, u64::MAX),
+        });
         assert_eq!(sent, runs, "{window:?}");
         let (x, y) = (window.x + window.width - 1, window.y + window.height - 1);
         assert_eq!(
