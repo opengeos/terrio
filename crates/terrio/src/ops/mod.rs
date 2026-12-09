@@ -367,18 +367,46 @@ pub(crate) fn convert_value(v: f64, dt: DataType) -> f64 {
     }
 }
 
-/// `x.floor()` via integer truncation, avoiding an out-of-line libm `floor` call on baseline
-/// x86-64 builds. Exact for every finite `x` (and preserves NaN/infinities).
+/// Above or at 2^52 every IEEE-754 `f64` is already an integer.
+pub(crate) const TWO_52: f64 = 4_503_599_627_370_496.0;
+
+/// `x.floor() as i64` for finite `x` within `i64` range, avoiding an out-of-line libm `floor`
+/// call on baseline x86-64 builds.
+#[inline]
+pub(crate) fn floor_to_i64(x: f64) -> i64 {
+    let t = x as i64;
+    if (t as f64) > x { t - 1 } else { t }
+}
+
+/// `x.floor()` via [`floor_to_i64`]. Exact for every finite `x` and preserves NaN/infinities.
 #[inline]
 fn fast_floor(x: f64) -> f64 {
-    // At or above 2^52 every IEEE-754 f64 is already an integer.
-    const TWO_52: f64 = 4_503_599_627_370_496.0;
     if x.is_nan() || x.abs() >= TWO_52 {
         return x;
     }
-    let t = x as i64;
-    let f = t as f64;
-    if f > x { (t - 1) as f64 } else { f }
+    floor_to_i64(x) as f64
+}
+
+/// Rounds `v` half-up and clamps to `[0, hi]` (with NaN → 0), returning the integer directly for
+/// `U8`, `U16`, and `U32` (`hi < 2^32`).
+#[inline]
+pub(crate) fn warp_round_unsigned(v: f64, hi: f64) -> i64 {
+    if v >= 0.0 { if v >= hi { hi as i64 } else { (v + 0.5) as i64 } } else { 0 }
+}
+
+/// Rounds `v` half-up and clamps to `[lo, hi]` (with NaN → 0), returning the integer directly for
+/// `I8`, `I16`, and `I32`.
+#[inline]
+pub(crate) fn warp_round_signed(v: f64, lo: f64, hi: f64) -> i64 {
+    if v.is_nan() {
+        0
+    } else if v <= lo {
+        lo as i64
+    } else if v >= hi {
+        hi as i64
+    } else {
+        floor_to_i64(v + 0.5)
+    }
 }
 
 /// Converts a value as GDAL's warp kernel does: integers are rounded half up (`floor(v + 0.5)`) and
@@ -394,23 +422,11 @@ pub(crate) fn warp_round(v: f64, dt: DataType) -> f64 {
                 DataType::U16 => 65535.0,
                 _ => 4294967295.0,
             };
-            if v >= 0.0 { if v >= hi { hi } else { ((v + 0.5) as i64) as f64 } } else { 0.0 }
+            warp_round_unsigned(v, hi) as f64
         }
         DataType::I8 | DataType::I16 | DataType::I32 => {
-            if v.is_nan() {
-                return 0.0;
-            }
             let (lo, hi) = type_range(dt);
-            if v <= lo {
-                lo
-            } else if v >= hi {
-                hi
-            } else {
-                let x = v + 0.5;
-                let t = x as i64;
-                let f = t as f64;
-                if f > x { (t - 1) as f64 } else { f }
-            }
+            warp_round_signed(v, lo, hi) as f64
         }
         DataType::U64 | DataType::I64 => {
             if v.is_nan() {

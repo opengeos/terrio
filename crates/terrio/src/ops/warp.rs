@@ -3595,7 +3595,9 @@ impl WarpOut for u8 {
     const DATA_TYPE: DataType = DataType::U8;
     #[inline(always)]
     fn warp_round_from(v: f64) -> Self {
-        if v >= 0.0 { if v >= 255.0 { 255 } else { (v + 0.5) as i32 as u8 } } else { 0 }
+        // Delegates to `ops::warp_round_unsigned` (same logic as `warp_round`) without the
+        // `i64 -> f64 -> u8` round-trip.
+        super::warp_round_unsigned(v, 255.0) as u8
     }
     #[inline(always)]
     fn from_sink(v: f64) -> Self {
@@ -3611,7 +3613,7 @@ impl WarpOut for u16 {
     const DATA_TYPE: DataType = DataType::U16;
     #[inline(always)]
     fn warp_round_from(v: f64) -> Self {
-        if v >= 0.0 { if v >= 65535.0 { 65535 } else { (v + 0.5) as i32 as u16 } } else { 0 }
+        super::warp_round_unsigned(v, 65535.0) as u16
     }
     #[inline(always)]
     fn from_sink(v: f64) -> Self {
@@ -3627,7 +3629,7 @@ impl WarpOut for u32 {
     const DATA_TYPE: DataType = DataType::U32;
     #[inline(always)]
     fn warp_round_from(v: f64) -> Self {
-        if v >= 0.0 { if v >= 4294967295.0 { u32::MAX } else { (v + 0.5) as i64 as u32 } } else { 0 }
+        super::warp_round_unsigned(v, 4294967295.0) as u32
     }
     #[inline(always)]
     fn from_sink(v: f64) -> Self {
@@ -3645,17 +3647,7 @@ macro_rules! signed_int_warp_out {
             const DATA_TYPE: DataType = DataType::$dt;
             #[inline(always)]
             fn warp_round_from(v: f64) -> Self {
-                if v.is_nan() {
-                    0
-                } else if v <= Self::MIN as f64 {
-                    Self::MIN
-                } else if v >= Self::MAX as f64 {
-                    Self::MAX
-                } else {
-                    let x = v + 0.5;
-                    let t = x as i64;
-                    (if (t as f64) > x { t - 1 } else { t }) as Self
-                }
+                super::warp_round_signed(v, Self::MIN as f64, Self::MAX as f64) as Self
             }
             #[inline(always)]
             fn from_sink(v: f64) -> Self {
@@ -4081,11 +4073,7 @@ impl WarpContext<'_> {
             // Keep both when they straddle an integer.
             return (x.floor(), y.floor(), (x + 1e-10).floor() + 1.0, (y + 1e-10).floor() + 1.0);
         };
-        let four = matches!(self.resampling, Resampling::Bilinear | Resampling::Cubic)
-            && match self.kernel_version {
-                KernelVersion::Gdal312 => sx >= 0.95 && sy >= 0.95,
-                KernelVersion::Gdal313 => sx > 0.5 && sy > 0.5,
-            };
+        let four = matches!(self.resampling, Resampling::Bilinear | Resampling::Cubic) && self.is_four_tap(sx, sy);
         let (x, y) = ((x - 0.5).floor(), (y - 0.5).floor());
         if four {
             let before = if self.resampling == Resampling::Cubic { 1.0 } else { 0.0 };
@@ -4094,8 +4082,18 @@ impl WarpContext<'_> {
             let radius = self.resampling.radius() as f64;
             let xr = (radius / sx.min(1.0)).ceil();
             let yr = (radius / sy.min(1.0)).ceil();
-            let first = if self.resampling == Resampling::Lanczos { 0.0 } else { 1.0 };
-            (x + first - xr, y + first - yr, x + xr + 1.0, y + yr + 1.0)
+            let ix = general_init_offset(self.resampling, xr as i64, sx) as f64;
+            let iy = general_init_offset(self.resampling, yr as i64, sy) as f64;
+            (x + ix, y + iy, x + xr + 1.0, y + yr + 1.0)
+        }
+    }
+
+    /// Whether bilinear and cubic use their fixed four-tap kernels at scales `(xscale, yscale)`.
+    #[inline(always)]
+    fn is_four_tap(&self, xscale: f64, yscale: f64) -> bool {
+        match self.kernel_version {
+            KernelVersion::Gdal312 => xscale >= 0.95 && yscale >= 0.95,
+            KernelVersion::Gdal313 => xscale > 0.5 && yscale > 0.5,
         }
     }
 
@@ -4976,7 +4974,7 @@ impl WarpContext<'_> {
             }
             if width > 1.0 {
                 // Positive `width`: truncation of `width + 0.5` matches `round()` without libm.
-                let nearest = if width < 4_503_599_627_370_496.0 { ((width + 0.5) as i64) as f64 } else { width };
+                let nearest = if width < super::TWO_52 { ((width + 0.5) as i64) as f64 } else { width };
                 if (width - nearest).abs() < 0.05 {
                     return 1.0 / nearest;
                 }
@@ -5108,10 +5106,7 @@ impl WarpContext<'_> {
                 });
             } else {
                 self.warp_row_with_density(c, k, sink, row, scales, out, false, |k, b, _, _, fx, fy| {
-                    let four = match self.kernel_version {
-                        KernelVersion::Gdal312 => k.xscale >= 0.95 && k.yscale >= 0.95,
-                        KernelVersion::Gdal313 => k.xscale > 0.5 && k.yscale > 0.5,
-                    };
+                    let four = self.is_four_tap(k.xscale, k.yscale);
                     if four && self.resampling == Resampling::Bilinear {
                         k.bilinear_with_density(b, fx, fy)
                     } else if four && self.resampling == Resampling::Cubic {
@@ -5142,13 +5137,9 @@ impl WarpContext<'_> {
             // the pixel's coordinates and scales: compute them once and loop over bands inside.
             // Dispatch on resampling outside the row loop so each hot loop only contains its own
             // kernel.
-            let is_four = |k: &Kernel<T>| match self.kernel_version {
-                KernelVersion::Gdal312 => k.xscale >= 0.95 && k.yscale >= 0.95,
-                KernelVersion::Gdal313 => k.xscale > 0.5 && k.yscale > 0.5,
-            };
             match self.resampling {
                 Resampling::Bilinear => {
-                    if scales.is_none() && is_four(k) {
+                    if scales.is_none() && self.is_four_tap(k.xscale, k.yscale) {
                         self.warp_row_with(c, k, sink, row, None, out, |k, _, _, fx, fy, bands, i| {
                             k.bilinear_unmasked(fx, fy, sink, bands, i)
                         });
@@ -5158,7 +5149,7 @@ impl WarpContext<'_> {
                         });
                     } else {
                         self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
-                            if is_four(k) {
+                            if self.is_four_tap(k.xscale, k.yscale) {
                                 k.bilinear_unmasked(fx, fy, sink, bands, i)
                             } else {
                                 k.general_unmasked_with(fx, fy, sink, bands, i, |x| Resampling::Bilinear.weight(x))
@@ -5168,7 +5159,7 @@ impl WarpContext<'_> {
                 }
                 Resampling::Cubic => {
                     self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
-                        if is_four(k) {
+                        if self.is_four_tap(k.xscale, k.yscale) {
                             k.cubic_unmasked(fx, fy, sink, bands, i)
                         } else {
                             k.general_unmasked_with(fx, fy, sink, bands, i, |x| Resampling::Cubic.weight(x))
@@ -5183,10 +5174,7 @@ impl WarpContext<'_> {
             }
         } else {
             self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
-                let four = match self.kernel_version {
-                    KernelVersion::Gdal312 => k.xscale >= 0.95 && k.yscale >= 0.95,
-                    KernelVersion::Gdal313 => k.xscale > 0.5 && k.yscale > 0.5,
-                };
+                let four = self.is_four_tap(k.xscale, k.yscale);
                 let mut found = false;
                 for (b, o) in bands.iter_mut().enumerate() {
                     let v = if four && self.resampling == Resampling::Bilinear {
@@ -6535,9 +6523,7 @@ fn overlap(lo: f64, hi: f64, p: usize) -> f64 {
 /// integer leaves the range of `i64`; callers clamp the result to a window far smaller.
 #[inline]
 fn floor_i(x: f64) -> i64 {
-    let x = x.clamp(-INTEGER_LIMIT, INTEGER_LIMIT);
-    let t = x as i64;
-    if (t as f64) > x { t - 1 } else { t }
+    super::floor_to_i64(x.clamp(-INTEGER_LIMIT, INTEGER_LIMIT))
 }
 
 /// `x.ceil()`, as [`floor_i`].
@@ -6895,6 +6881,19 @@ struct Kernel<'a, T> {
     has_alpha: bool,
 }
 
+/// First tap offset of [`Kernel::general`] along an axis of reach `reach` and scale `scale`.
+/// Starts at `1 - reach` for bilinear, cubic and cubic spline when `-reach` has zero weight at
+/// `dx = 0` (`reach * scale.min(1.0) >= radius`); retains `-reach` for Lanczos and for the rare
+/// IEEE-754 rounding case (e.g. `1/161`) where `ceil(radius / s) * s < radius`.
+#[inline]
+fn general_init_offset(method: Resampling, reach: i64, scale: f64) -> i64 {
+    if method == Resampling::Lanczos {
+        return -reach;
+    }
+    let radius = method.radius() as f64;
+    if (reach as f64) * scale.min(1.0) >= radius { 1 - reach } else { -reach }
+}
+
 impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
     /// The kernels of `method` on source window `win` of `src`, at output-to-source scales
     /// `xscale` and `yscale` (below 1 when the output is coarser), with [`Kernel::general`]'s
@@ -6903,11 +6902,8 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         let radius = method.radius();
         let xr = if xscale < 1.0 { ceil_i(radius as f64 / xscale) } else { radius as i64 };
         let yr = if yscale < 1.0 { ceil_i(radius as f64 / yscale) } else { radius as i64 };
-        // GDAL's `GWKResample()` starts bilinear, cubic and cubic spline at `1 - reach`, where
-        // `-reach` would lie at distance `(reach + dx) * scale >= radius` (weight 0); Lanczos
-        // keeps `-reach` so `dx == 0` retains the boundary tap before trimming to `[-3, 3]`.
-        let first = if method == Resampling::Lanczos { 0 } else { 1 };
-        Self { src, win, xscale, yscale, method, reach: (xr, yr), init: (first - xr, first - yr), periodic_x: false, has_alpha: false }
+        let init = (general_init_offset(method, xr, xscale), general_init_offset(method, yr, yscale));
+        Self { src, win, xscale, yscale, method, reach: (xr, yr), init, periodic_x: false, has_alpha: false }
     }
 
     #[inline]
@@ -7140,20 +7136,9 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
                 let (taps, ws) = (&data[start..start + nx], &wxs[..nx]);
                 match valid {
                     None => {
-                        let (mut a0, mut a1, mut w0, mut w1) = (0.0, 0.0, 0.0, 0.0);
-                        let (t_pairs, t_rem) = taps.as_chunks::<2>();
-                        let (w_pairs, w_rem) = ws.as_chunks::<2>();
-                        for (&[t0, t1], &[wx0, wx1]) in t_pairs.iter().zip(w_pairs) {
-                            a0 += crate::pixel::Pixel::to_f64(t0) * wx0;
-                            a1 += crate::pixel::Pixel::to_f64(t1) * wx1;
-                            w0 += wx0;
-                            w1 += wx1;
-                        }
-                        la = a0 + a1;
-                        lw = w0 + w1;
-                        if let (&[t], &[w]) = (t_rem, w_rem) {
-                            la += crate::pixel::Pixel::to_f64(t) * w;
-                            lw += w;
+                        for (v, wx) in taps.iter().zip(ws) {
+                            la += crate::pixel::Pixel::to_f64(*v) * wx;
+                            lw += wx;
                         }
                     }
                     Some(m) => {
@@ -7221,7 +7206,9 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
                 let band = self.src.bands[b];
                 let r0 = &band[i00..i00 + 2];
                 let r1 = &band[i01..i01 + 2];
-                let acc = (T::to_f64(r0[0]) * w00 + T::to_f64(r0[1]) * w10) + (T::to_f64(r1[0]) * w01 + T::to_f64(r1[1]) * w11);
+                // Keep the sequential addition order of `Kernel::bilinear` / GDAL so `f64` outputs
+                // and cancelling large terms stay bit-for-bit identical.
+                let acc = ((T::to_f64(r0[0]) * w00 + T::to_f64(r0[1]) * w10) + T::to_f64(r1[0]) * w01) + T::to_f64(r1[1]) * w11;
                 let v = if normalize { acc / div } else { acc };
                 o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
             }
@@ -7275,13 +7262,14 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         let cx = weights(sx - 0.5 - ix as f64);
         let cy = weights(sy - 0.5 - iy as f64);
         let direct = sink.direct_out::<O>();
+        let split = T::ALWAYS_FINITE && T::SIZE <= 4 && O::DATA_TYPE != DataType::F64;
         if !self.periodic_x {
             let stride = self.src.width;
             let base = self.index((ix - 1) as usize, (iy - 1) as usize);
             let span = 3 * stride + 4;
             for (b, o) in bands.iter_mut().enumerate() {
                 let win = &self.src.bands[b][base..base + span];
-                let v = convolve_2d(win, stride, &cx, &cy);
+                let v = if split { convolve_4x4(win, stride, cx, cy) } else { convolve_2d_seq(win, stride, &cx, &cy) };
                 o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
             }
             return true;
@@ -7293,10 +7281,20 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             let mut r = [0.0; 4];
             for j in 0..4 {
                 let line = rows[j];
-                r[j] = (T::to_f64(data[line + cols[0]]) * cx[0] + T::to_f64(data[line + cols[1]]) * cx[1])
-                    + (T::to_f64(data[line + cols[2]]) * cx[2] + T::to_f64(data[line + cols[3]]) * cx[3]);
+                r[j] = if split {
+                    (T::to_f64(data[line + cols[0]]) * cx[0] + T::to_f64(data[line + cols[1]]) * cx[1])
+                        + (T::to_f64(data[line + cols[2]]) * cx[2] + T::to_f64(data[line + cols[3]]) * cx[3])
+                } else {
+                    ((T::to_f64(data[line + cols[0]]) * cx[0] + T::to_f64(data[line + cols[1]]) * cx[1])
+                        + T::to_f64(data[line + cols[2]]) * cx[2])
+                        + T::to_f64(data[line + cols[3]]) * cx[3]
+                };
             }
-            let v = (cy[0] * r[0] + cy[1] * r[1]) + (cy[2] * r[2] + cy[3] * r[3]);
+            let v = if split {
+                (cy[0] * r[0] + cy[1] * r[1]) + (cy[2] * r[2] + cy[3] * r[3])
+            } else {
+                ((cy[0] * r[0] + cy[1] * r[1]) + cy[2] * r[2]) + cy[3] * r[3]
+            };
             o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
         }
         true
@@ -7443,6 +7441,20 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         let base = self.index(x0 as usize + x_off, y0 as usize + y_off);
         let span = (y_len - 1) * stride + x_len;
         let direct = sink.direct_out::<O>();
+        // Use split accumulators only for bounded <= 32-bit integer sources writing directly to
+        // non-f64 outputs (where >20 bits of spare f64 significand prevent overflow/cancellation);
+        // float, 64-bit integer, and f64-output paths keep exact sequential order matching
+        // `Kernel::general_with` and GDAL bit for bit.
+        let split = T::ALWAYS_FINITE && T::SIZE <= 4 && O::DATA_TYPE != DataType::F64;
+        if !split {
+            for (b, o) in bands.iter_mut().enumerate() {
+                let win = &self.src.bands[b][base..base + span];
+                let acc = convolve_2d_seq(win, stride, ws_x, ws_y);
+                let v = if normalize { acc / wsum } else { acc };
+                o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+            }
+            return true;
+        }
         // Match the common downsampling tap sizes once outside the band loop so weights stay in
         // registers across all bands with zero per-band or per-row length dispatch.
         macro_rules! fixed_bands {
@@ -7674,6 +7686,24 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         }
         if !(0.99999..=1.00001).contains(&wsum) { Some((acc / wsum, d_acc / wsum)) } else { Some((acc, d_acc)) }
     }
+}
+
+/// Sequential left-to-right separable 2D convolution matching `Kernel::general_with` and GDAL's
+/// exact floating-point addition order (for `f64` outputs, float sources, and 64-bit integers).
+#[inline(always)]
+fn convolve_2d_seq<T: crate::pixel::Pixel>(win: &[T], stride: usize, ws_x: &[f64], ws_y: &[f64]) -> f64 {
+    let nx = ws_x.len();
+    let mut acc = 0.0;
+    let mut row = 0;
+    for &wy in ws_y {
+        let mut la = 0.0;
+        for (t, &wx) in win[row..row + nx].iter().zip(ws_x) {
+            la += T::to_f64(*t) * wx;
+        }
+        acc += la * wy;
+        row += stride;
+    }
+    acc
 }
 
 #[inline(always)]
@@ -12878,6 +12908,13 @@ mod tests {
         }
         let k_lanczos = Kernel::new(&src, win, 0.5, 0.5, Resampling::Lanczos);
         assert_eq!(k_lanczos.init, (-k_lanczos.reach.0, -k_lanczos.reach.1));
+        // At 1/161, `ceil(1 / sx) * sx` rounds 1 ULP below 1.0, so `-reach` has nonzero weight
+        // `2^-53` at `dx = 0` and is retained in both `Kernel::new` and `tap_box`.
+        let sx = 1.0 / 161.0;
+        let k_161 = Kernel::new(&src, win, sx, 0.5, Resampling::Bilinear);
+        assert_eq!(k_161.reach.0, 161);
+        assert_eq!(k_161.init.0, -161);
+        assert_eq!(k_161.init.1, 1 - k_161.reach.1);
     }
 
     /// The unmasked multi-band kernels (bilinear, cubic, cubic spline, Lanczos, both upsampling
@@ -13036,18 +13073,141 @@ mod tests {
         let region = (0, 0, 8, 8);
         let win = rw.source_window(region).unwrap();
         let data = RasterData::U8(vec![42u8; 2 * win.2 * win.3]);
-        // Direct same-type path (U8 -> U8) vs staged differing-type path (U16 -> U8).
+        // Direct same-type path (U8 -> U8) vs staged differing-type path (U16 -> U8), both without
+        // a mask (per-band avoidance) and with an all-valid mask (unified `Sink::avoid_all`).
         let data_u16 = RasterData::U16(vec![42u16; 2 * win.2 * win.3]);
-        let (direct_out, direct_written) = rw.warp(region, win, &data, None, 42.0, false).unwrap();
-        let (staged_out, staged_written) = rw.warp(region, win, &data_u16, None, 42.0, false).unwrap();
-        assert_eq!(direct_written, staged_written);
-        assert!(direct_written.iter().any(|&w| w) && direct_written.iter().any(|&w| !w));
-        assert_eq!(direct_out.to_f64_vec(), staged_out.to_f64_vec());
-        // Written pixels moved off dst_nodata 42 -> 41; unwritten pixels kept init 42.
-        let vals = direct_out.to_f64_vec();
-        for (i, &w) in direct_written.iter().enumerate() {
-            assert_eq!(vals[i], if w { 41.0 } else { 42.0 }, "pixel {i}");
+        let all_valid = vec![true; win.2 * win.3];
+        for mask in [None, Some(all_valid.as_slice())] {
+            let (direct_out, direct_written) = rw.warp(region, win, &data, mask, 42.0, false).unwrap();
+            let (staged_out, staged_written) = rw.warp(region, win, &data_u16, mask, 42.0, false).unwrap();
+            assert_eq!(direct_written, staged_written);
+            assert!(direct_written.iter().any(|&w| w) && direct_written.iter().any(|&w| !w));
+            assert_eq!(direct_out.to_f64_vec(), staged_out.to_f64_vec());
+            // Written pixels moved off dst_nodata 42 -> 41 in both bands; unwritten pixels kept 42.
+            let vals = direct_out.to_f64_vec();
+            let n = region.2 * region.3;
+            for b in 0..2 {
+                for (i, &w) in direct_written.iter().enumerate() {
+                    assert_eq!(vals[b * n + i], if w { 41.0 } else { 42.0 }, "mask={} band {b} pixel {i}", mask.is_some());
+                }
+            }
         }
+        // Under unified avoidance (`Sink::avoid_all`), a written pixel with only band 0 at nodata
+        // (band 1 = 10) must keep 42 in band 0.
+        let mut mixed = vec![42u8; 2 * win.2 * win.3];
+        mixed[win.2 * win.3..].fill(10);
+        let (mixed_out, mixed_written) = rw.warp(region, win, &RasterData::U8(mixed), Some(&all_valid), 42.0, false).unwrap();
+        let mvals = mixed_out.to_f64_vec();
+        let n = region.2 * region.3;
+        for (i, &w) in mixed_written.iter().enumerate() {
+            assert_eq!(mvals[i], 42.0, "band 0 pixel {i}");
+            assert_eq!(mvals[n + i], if w { 10.0 } else { 42.0 }, "band 1 pixel {i}");
+        }
+    }
+
+    /// Periodic-longitude branches of `bilinear_unmasked`, `cubic_unmasked`, and `general_unmasked`
+    /// match their per-band masked counterparts across the ±180° meridian.
+    #[test]
+    fn periodic_unmasked_multiband_kernels_match_per_band_kernels() {
+        let (sw, sh, bands) = (36, 18, 3);
+        let src_gt = [-180.0, 10.0, 0.0, 90.0, 0.0, -10.0];
+        let srs = SpatialRef::from_epsg(4326).unwrap();
+        let mut pixels = Vec::with_capacity(bands * sw * sh);
+        for b in 0..bands {
+            for y in 0..sh {
+                for x in 0..sw {
+                    pixels.push(((x * 11 + y * 17 + b * 53) % 250 + 3) as u8);
+                }
+            }
+        }
+        let data = RasterData::U8(pixels);
+        let all_valid = vec![true; sw * sh];
+        // Destination straddling the 180° seam: 165° E to 195° E (wrapping into -180°..=-165°).
+        for (px, dw, dh) in [(6.0, 5, 10), (16.0, 4, 8)] {
+            let dst_gt = [165.0, px, 0.0, 45.0, 0.0, -px];
+            for method in [Resampling::Bilinear, Resampling::Cubic, Resampling::CubicSpline, Resampling::Lanczos] {
+                let rw =
+                    RegionWarp::new((sw, sh), src_gt, &srs, &srs, dst_gt, method, 0.125, DataType::U8, vec![None; bands], None).unwrap();
+                let region = (0, 0, dw, dh);
+                let win = rw.source_window(region).unwrap();
+                assert_eq!((win.0, win.2), (0, sw), "expected full-longitude periodic window");
+                let src_slice = {
+                    let RasterData::U8(ref v) = data else { unreachable!() };
+                    let mut out = Vec::with_capacity(bands * win.2 * win.3);
+                    for b in 0..bands {
+                        for r in win.1..win.1 + win.3 {
+                            out.extend_from_slice(&v[b * sw * sh + r * sw..b * sw * sh + (r + 1) * sw]);
+                        }
+                    }
+                    RasterData::U8(out)
+                };
+                let mask_slice = &all_valid[..win.2 * win.3];
+                let (u_out, u_w) = rw.warp(region, win, &src_slice, None, 0.0, false).unwrap();
+                let (m_out, m_w) = rw.warp(region, win, &src_slice, Some(mask_slice), 0.0, false).unwrap();
+                assert_eq!(u_w, m_w, "{method:?} px={px}");
+                assert_eq!(u_out.to_f64_vec(), m_out.to_f64_vec(), "{method:?} px={px}");
+            }
+        }
+    }
+
+    /// Unmasked bilinear and f64 general kernels keep sequential accumulation order: large
+    /// cancelling `I64` terms keep the four-tap result, and alternating `±1.6e308` `F64` taps match
+    /// the periodic sequential fallback without overflowing.
+    #[test]
+    fn unmasked_kernels_preserve_cancellation_and_avoid_f64_overflow() {
+        // 4-tap bilinear cancellation: `[2^60, 0; -2^60, 32]` at center (weights 0.25 each) -> 8.
+        let big = 1i64 << 60;
+        let i64_data = [big, 0, -big, 32];
+        let bands = [i64_data.as_slice()];
+        let masks = [None];
+        let src = SrcData { bands: &bands, valid: &masks, density: None, alpha_valid: None, shared_valid: None, width: 2, origin: (0, 0) };
+        let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 0, sy: 0, sw: 2, sh: 2, raw_w: 2.0, raw_h: 2.0 };
+        let k = Kernel::new(&src, win, 1.0, 1.0, Resampling::Bilinear);
+        let sink = Storage {
+            work_type: DataType::I64,
+            out_type: DataType::I64,
+            dst_nodata: vec![None],
+            resampling: Resampling::Bilinear,
+            bands: 1,
+            src_masked: false,
+            avoid_nodata: Some(false),
+            avoid_all_nodata: false,
+        }
+        .sink(false);
+        let mut out_band = [0i64; 1];
+        let mut out_slices: [&mut [i64]; 1] = [&mut out_band];
+        assert!(k.bilinear_unmasked(1.0, 1.0, &sink, &mut out_slices, 0));
+        assert_eq!(out_band[0], 8);
+        assert_eq!(k.bilinear(0, 1.0, 1.0), Some(8.0));
+
+        // 3x horizontal bilinear downsample on alternating ±1.6e308 F64 taps: sequential order
+        // matches `Kernel::general` (periodic fallback) and stays finite.
+        let a = 1.6e308f64;
+        let mut f64_data = vec![0.0f64; 12 * 4];
+        let row = [0.0, 0.0, a, -a, a, -a];
+        f64_data[3..9].copy_from_slice(&row);
+        let fbands = [f64_data.as_slice()];
+        let fsrc =
+            SrcData { bands: &fbands, valid: &masks, density: None, alpha_valid: None, shared_valid: None, width: 12, origin: (0, 0) };
+        let fwin = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 0, sy: 0, sw: 12, sh: 4, raw_w: 12.0, raw_h: 4.0 };
+        let fk = Kernel::new(&fsrc, fwin, 1.0 / 3.0, 1.0, Resampling::Bilinear);
+        let fsink = Storage {
+            work_type: DataType::F64,
+            out_type: DataType::F64,
+            dst_nodata: vec![None],
+            resampling: Resampling::Bilinear,
+            bands: 1,
+            src_masked: false,
+            avoid_nodata: Some(false),
+            avoid_all_nodata: false,
+        }
+        .sink(false);
+        let mut fout = [0.0f64; 1];
+        let mut fout_slices: [&mut [f64]; 1] = [&mut fout];
+        assert!(fk.general_unmasked_with(6.0, 1.0, &fsink, &mut fout_slices, 0, |x| Resampling::Bilinear.weight(x)));
+        let seq = fk.general(0, 6.0, 1.0).unwrap();
+        assert!(fout[0].is_finite(), "expected finite f64, got {}", fout[0]);
+        assert_eq!(fout[0].to_bits(), seq.to_bits());
     }
 
     /// `printf("%g")`, as GDAL formats the values of its nodata warning (expected values from C).
