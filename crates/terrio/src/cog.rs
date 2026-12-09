@@ -4635,7 +4635,10 @@ const STRIP_ROWS_BYTES: usize = 8 << 20;
 /// pixel value); for Float64, unchanged; for an integer type, only an integer the type holds.
 pub(crate) fn nodata_for_data_type(value: f64, dt: DataType) -> Option<f64> {
     match dt {
-        DataType::F32 => Some(value as f32).filter(|held| held.is_finite() || !value.is_finite()).map(f64::from),
+        DataType::F32 => {
+            let held = value as f32;
+            (held.is_finite() || !value.is_finite()).then_some(f64::from(held))
+        }
         DataType::F64 => Some(value),
         _ if !value.is_finite() || value.fract() != 0.0 => None,
         DataType::U8 => (0.0..=f64::from(u8::MAX)).contains(&value).then_some(value),
