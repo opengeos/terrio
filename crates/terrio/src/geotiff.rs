@@ -983,6 +983,9 @@ impl Seek for FileCursor {
 /// A TIFF decoder over a local file.
 pub(crate) type FileDecoder = tiff::decoder::Decoder<PatchedReader<crate::vfs::NearSeek<FileCursor>>>;
 
+/// Read buffer capacity for local GeoTIFF `NearSeek` file decoders (charged to spare-decoder budgets).
+pub(crate) const LOCAL_READ_BUFFER_BYTES: usize = 64 * 1024;
+
 fn file_decoder(
     mut file: FileCursor,
     tags: &GeoTags,
@@ -991,7 +994,7 @@ fn file_decoder(
 ) -> crate::Result<FileDecoder> {
     let len = file.len()?;
     file.seek(SeekFrom::Start(0))?;
-    let file = PatchedReader::new(crate::vfs::NearSeek::with_capacity(64 * 1024, file), tags);
+    let file = PatchedReader::new(crate::vfs::NearSeek::with_capacity(LOCAL_READ_BUFFER_BYTES, file), tags);
     let dec = tiff::decoder::Decoder::new(file).map_err(|e| match e {
         tiff::TiffError::LimitsExceeded => limits.error()(e),
         tiff::TiffError::IoError(e) if e.kind() == std::io::ErrorKind::OutOfMemory => crate::Error::Io(e),
@@ -1532,7 +1535,10 @@ fn resolve_decode_budget(
 #[cfg(not(target_family = "wasm"))]
 struct DecodeThreadPool {
     state: std::sync::Mutex<DecodeThreadPoolState>,
+    /// Signals parked idle workers when tasks are queued.
     wake: std::sync::Condvar,
+    /// Signals [`DecodeThreadPool::hold_for_fork`] when in-flight thread spawns finish.
+    spawn_done: std::sync::Condvar,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1567,6 +1573,7 @@ impl DecodeThreadPool {
                 exited_early: std::collections::BTreeSet::new(),
             }),
             wake: std::sync::Condvar::new(),
+            spawn_done: std::sync::Condvar::new(),
         }
     }
 
@@ -1584,7 +1591,7 @@ impl DecodeThreadPool {
         loop {
             let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             while state.spawning > 0 {
-                state = self.wake.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
+                state = self.spawn_done.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             if state.exiting.is_empty() {
                 return state;
@@ -1670,7 +1677,7 @@ impl DecodeThreadPool {
                 std::mem::forget(spawned);
             }
             if state.spawning == 0 {
-                self.wake.notify_all();
+                self.spawn_done.notify_all();
             }
             reap_now
         };
@@ -1838,6 +1845,9 @@ impl Drop for TaskBarrierGuard {
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
+static RECORDED_DECODE_WORKERS: std::sync::Mutex<Option<Vec<std::thread::ThreadId>>> = std::sync::Mutex::new(None);
+
 /// Decodes chunks on several threads, each with its own decoder over the file, handing them to
 /// `place` on the calling thread: as many threads as the chunks, up to [`crate::par::threads`],
 /// within those left free in the budget that all reads share ([`DECODE_WORKERS`]). An explicit
@@ -1957,6 +1967,10 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
                     }
                     match decode_chunk(&mut d, codec_ref, idx, limit, &*err) {
                         Ok(decoded) => {
+                            #[cfg(test)]
+                            if let Some(log) = RECORDED_DECODE_WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+                                log.push(std::thread::current().id());
+                            }
                             batch_bytes += crate::block_cache::samples_bytes(&decoded.1);
                             out_batch.push(decoded);
                             if out_batch.len() >= batch || batch_bytes >= CHANNEL_BATCH_BYTES {
@@ -3953,109 +3967,128 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn concurrent_single_row_strip_reads_reuse_decode_workers_cleanly() {
-        use crate::raster::{DataType, Raster, RasterConfig, RasterData};
-        use crate::{Window, WindowOptions};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("strip1_planar.tif");
-        let (cols, rows, bands) = (128usize, 512usize, 3usize);
-        let mut data = vec![0u8; cols * rows * bands];
-        for b in 0..bands {
-            for y in 0..rows {
-                for x in 0..cols {
-                    data[b * rows * cols + y * cols + x] = ((b * 53 + y * 7 + x) & 0xff) as u8;
+        let run = || {
+            use crate::raster::{DataType, Raster, RasterConfig, RasterData};
+            use crate::{Window, WindowOptions};
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("strip1_planar.tif");
+            let (cols, rows, bands) = (128usize, 512usize, 3usize);
+            let mut data = vec![0u8; cols * rows * bands];
+            for b in 0..bands {
+                for y in 0..rows {
+                    for x in 0..cols {
+                        data[b * rows * cols + y * cols + x] = ((b * 53 + y * 7 + x) & 0xff) as u8;
+                    }
                 }
             }
-        }
-        let cfg = RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
-        let raster = Raster::from_data_native(cfg, RasterData::U8(data.clone())).unwrap();
-        let dataset = crate::RasterDataset::with_driver(raster, crate::formats::RasterDriver::GTiff, false);
-        let write_opts = crate::RasterWriteOptions {
-            driver: Some(crate::formats::RasterDriver::GTiff),
-            compression: Some("LZW".into()),
-            creation_options: vec![("INTERLEAVE".into(), "BAND".into()), ("TILED".into(), "NO".into()), ("BLOCKYSIZE".into(), "1".into())],
-            ..Default::default()
-        };
-        crate::write_raster_dataset(&dataset, path.to_str().unwrap(), &write_opts).unwrap();
-        let path_str = path.to_str().unwrap().to_string();
+            let cfg = RasterConfig { cols, rows, bands, data_type: DataType::U8, ..Default::default() };
+            let raster = Raster::from_data_native(cfg, RasterData::U8(data.clone())).unwrap();
+            let dataset = crate::RasterDataset::with_driver(raster, crate::formats::RasterDriver::GTiff, false);
+            let write_opts = crate::RasterWriteOptions {
+                driver: Some(crate::formats::RasterDriver::GTiff),
+                compression: Some("LZW".into()),
+                creation_options: vec![
+                    ("INTERLEAVE".into(), "BAND".into()),
+                    ("TILED".into(), "NO".into()),
+                    ("BLOCKYSIZE".into(), "1".into()),
+                ],
+                ..Default::default()
+            };
+            crate::write_raster_dataset(&dataset, path.to_str().unwrap(), &write_opts).unwrap();
+            let path_str = path.to_str().unwrap().to_string();
 
-        std::thread::scope(|scope| {
-            for t in 0..4usize {
-                let path_str = &path_str;
-                let data = &data;
-                scope.spawn(move || {
-                    let mut reader = crate::open_raster_lazy(path_str).unwrap();
-                    // Step across disjoint y ranges so every successive window touches uncached
-                    // 1-row strips and submits fresh decode work rather than hitting cached rows.
-                    for row_tile in 0..4usize {
-                        let y0 = (t * 4 + row_tile) * 32;
-                        let w = Window::new(0, y0, cols, 32);
-                        let ds = reader.read_window(w, &WindowOptions { bands: vec![1, 2, 3], overview: None }).unwrap();
-                        let got = ds.raster.data.as_u8_slice().unwrap();
-                        for b in 0..bands {
-                            for dy in 0..32 {
-                                let src_off = b * rows * cols + (y0 + dy) * cols;
-                                let dst_off = b * 32 * cols + dy * cols;
-                                assert_eq!(&got[dst_off..dst_off + cols], &data[src_off..src_off + cols]);
-                            }
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let mut reader = crate::open_raster_lazy(&path_str).unwrap();
+                let read_and_record = |reader: &mut crate::LazyRaster, y0: usize| -> std::collections::HashSet<std::thread::ThreadId> {
+                    *RECORDED_DECODE_WORKERS.lock().unwrap() = Some(Vec::new());
+                    let w = Window::new(0, y0, cols, 64);
+                    let ds = reader.read_window(w, &WindowOptions { bands: vec![1, 2, 3], overview: None }).unwrap();
+                    let got = ds.raster.data.as_u8_slice().unwrap();
+                    for b in 0..bands {
+                        for dy in 0..64 {
+                            let src_off = b * rows * cols + (y0 + dy) * cols;
+                            let dst_off = b * 64 * cols + dy * cols;
+                            assert_eq!(&got[dst_off..dst_off + cols], &data[src_off..src_off + cols]);
                         }
                     }
-                });
+                    RECORDED_DECODE_WORKERS.lock().unwrap().take().unwrap().into_iter().collect()
+                };
+                let first = read_and_record(&mut reader, 0);
+                if crate::par::threads() > 1 {
+                    assert!(!first.is_empty(), "expected parallel strip decode workers on first window");
+                    // Wait until at least one finished worker parks in `DECODE_POOL` before
+                    // reading the next disjoint strip window (well before the 100 ms timeout).
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    while DECODE_POOL.lock().idle == 0 && std::time::Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                    let second = read_and_record(&mut reader, 64);
+                    assert!(!second.is_empty(), "expected parallel strip decode workers on second window");
+                    assert!(
+                        second.iter().any(|id| first.contains(id)),
+                        "expected a worker from the first window ({first:?}) to decode strips in the second window ({second:?})"
+                    );
+                }
             }
-        });
-    }
 
-    #[cfg(not(target_family = "wasm"))]
-    #[test]
-    fn decode_pool_reuses_worker_threads_across_batches() {
-        use std::collections::HashSet;
-        use std::sync::{Arc, Mutex};
-
-        let run_batch = |n: usize| -> HashSet<std::thread::ThreadId> {
-            let ids = Arc::new(Mutex::new(HashSet::new()));
-            let barrier = TaskBarrier::new(n);
-            let mut tasks: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(n);
-            for _ in 0..n {
-                let ids = ids.clone();
-                let guard = TaskBarrierGuard(barrier.clone());
-                tasks.push(Box::new(move || {
-                    let _done = guard;
-                    ids.lock().unwrap().insert(std::thread::current().id());
-                }));
-            }
-            DECODE_POOL.submit(tasks);
-            barrier.wait_all();
-            let guard = ids.lock().unwrap();
-            guard.clone()
+            std::thread::scope(|scope| {
+                for t in 0..4usize {
+                    let path_str = &path_str;
+                    let data = &data;
+                    scope.spawn(move || {
+                        let mut reader = crate::open_raster_lazy(path_str).unwrap();
+                        // Step across disjoint y ranges so every successive window touches uncached
+                        // 1-row strips and submits fresh decode work rather than hitting cached rows.
+                        for row_tile in 0..4usize {
+                            let y0 = (t * 4 + row_tile) * 32;
+                            let w = Window::new(0, y0, cols, 32);
+                            let ds = reader.read_window(w, &WindowOptions { bands: vec![1, 2, 3], overview: None }).unwrap();
+                            let got = ds.raster.data.as_u8_slice().unwrap();
+                            for b in 0..bands {
+                                for dy in 0..32 {
+                                    let src_off = b * rows * cols + (y0 + dy) * cols;
+                                    let dst_off = b * 32 * cols + dy * cols;
+                                    assert_eq!(&got[dst_off..dst_off + cols], &data[src_off..src_off + cols]);
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            true
         };
-
-        let first = run_batch(2);
-        assert!(!first.is_empty());
-        // Wait briefly for the finished workers to park in `wait_timeout_while` (well before
-        // their 100 ms idle timeout) so reuse is deterministic even under heavy CI load.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
-        while DECODE_POOL.lock().idle == 0 && std::time::Instant::now() < deadline {
-            std::thread::yield_now();
-        }
-        let second = run_batch(2);
-        assert!(
-            second.iter().any(|id| first.contains(id)),
-            "expected a worker from the first batch ({first:?}) to handle a job in the second batch ({second:?})"
-        );
+        // Run in an isolated process so unrelated parallel tests cannot exhaust `DECODE_WORKERS`
+        // (which would fall back to serial decoding) or steal our parked pool workers.
+        #[cfg(not(target_family = "wasm"))]
+        crate::par::alone(30, run);
+        #[cfg(target_family = "wasm")]
+        assert!(run());
     }
 
     #[cfg(all(unix, not(target_family = "wasm")))]
     #[test]
     fn decode_pool_hold_for_fork_joins_timed_out_workers() {
-        let barrier = TaskBarrier::new(1);
-        let guard = TaskBarrierGuard(barrier.clone());
-        DECODE_POOL.submit(vec![Box::new(move || {
-            let _done = guard;
-        })]);
-        barrier.wait_all();
-        // Wait past the 100 ms idle timeout so the worker moves itself into `exiting`.
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        let held = DECODE_POOL.hold_for_fork();
-        assert!(held.exiting.is_empty());
-        drop(held);
+        // Isolate in its own process so no concurrent test submits to `DECODE_POOL` and reaps
+        // `exiting` before we verify `hold_for_fork` joins the timed-out worker.
+        crate::par::alone(30, || {
+            let barrier = TaskBarrier::new(1);
+            let guard = TaskBarrierGuard(barrier.clone());
+            DECODE_POOL.submit(vec![Box::new(move || {
+                let _done = guard;
+            })]);
+            barrier.wait_all();
+            // Poll with a bounded deadline until the worker times out (100 ms) and queues its
+            // JoinHandle in `exiting`.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while DECODE_POOL.lock().exiting.is_empty() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(!DECODE_POOL.lock().exiting.is_empty(), "expected timed-out decode worker in exiting list before hold_for_fork");
+            let held = DECODE_POOL.hold_for_fork();
+            assert!(held.exiting.is_empty());
+            drop(held);
+            true
+        });
     }
 }
