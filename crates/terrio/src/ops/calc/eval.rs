@@ -1150,7 +1150,9 @@ impl Evaluator<'_> {
                         } else {
                             vec![0; a.ints().len()]
                         };
-                        Arr { dt: a.dt, data: Data::I(v) }
+                        // Booleans stay booleans (`wrap` gave each as 0 or 1).
+                        let data = if a.dt == DType::Bool { Data::B(v.iter().map(|x| *x != 0).collect()) } else { Data::I(v) };
+                        Arr { dt: a.dt, data }
                     }
                 }))
             }
@@ -1422,6 +1424,17 @@ mod tests {
         assert!(eval("C + 1", &u8a, &u8a).is_err());
         assert_eq!(eval("2 ** -1", &u8a, &u8a).unwrap(), Val::Float(0.5));
         assert_eq!(eval("7 // 2 + pi * 0", &u8a, &u8a).unwrap(), Val::Float(3.0));
+    }
+
+    /// `round` of booleans with negative decimals gives booleans held as booleans, which `where`
+    /// can select between (it panicked when they were held as integers).
+    #[test]
+    fn round_of_booleans_with_negative_decimals_stays_boolean() {
+        let a = arr(DType::U8, &[0.0, 7.0]);
+        let Val::Arr(r) = eval("round(A > 0, -1)", &a, &a).unwrap() else { panic!() };
+        assert_eq!(r, Arr { dt: DType::Bool, data: Data::B(vec![false, false]) });
+        let Val::Arr(r) = eval("where(A > 0, round(A > 0, -1), True)", &a, &a).unwrap() else { panic!() };
+        assert_eq!(r, Arr { dt: DType::Bool, data: Data::B(vec![true, false]) });
     }
 
     #[test]
