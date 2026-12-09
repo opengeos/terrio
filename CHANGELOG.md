@@ -11,9 +11,10 @@
   `LazyRaster::band_nodata_for_type`, `level_band_nodata_for_type` and `band_nodata_f32` return
   the stored value. They return `None` when no pixel of the band's type can hold the declared
   value (a fraction or out-of-range value for an integer band, or a finite value beyond the
-  Float32 range declared in metadata such as `.aux.xml`). On the TIFF-sidecar overviews of raw
-  rasters, `level_band_nodata` now returns `None` instead of an infinity for a Float32 nodata
-  beyond the Float32 range (#1597).
+  Float32 range declared in metadata such as `.aux.xml`) (#1597).
+- **Behavior:** on the TIFF-sidecar overviews of raw rasters, `level_band_nodata` now returns
+  `None` instead of an infinity for a Float32 nodata beyond the Float32 range; callers that tested
+  for an infinite nodata there see `None` (#1597).
 
 ### Fixes
 
