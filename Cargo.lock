@@ -2610,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "terrio"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "acadrust",
  "arrow-array",
@@ -2689,7 +2689,7 @@ dependencies = [
 
 [[package]]
 name = "terrio-cli"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "clap",
  "gag",
@@ -2707,7 +2707,7 @@ dependencies = [
 
 [[package]]
 name = "terrio-crs"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "geographiclib-rs",
  "libc",
@@ -2722,7 +2722,7 @@ dependencies = [
 
 [[package]]
 name = "terrio-crs-js"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "js-sys",
  "terrio-crs",
@@ -2732,7 +2732,7 @@ dependencies = [
 
 [[package]]
 name = "terrio-crs-js-bindings"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "js-sys",
  "serde",
@@ -2743,7 +2743,7 @@ dependencies = [
 
 [[package]]
 name = "terrio-js"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "console_error_panic_hook",
  "getrandom 0.4.3",
@@ -2761,7 +2761,7 @@ dependencies = [
 
 [[package]]
 name = "terrio-js-cog"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "js-sys",
  "terrio",
@@ -2772,7 +2772,7 @@ dependencies = [
 
 [[package]]
 name = "terrio-js-fetch"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "futures-util",
  "js-sys",
@@ -2783,7 +2783,7 @@ dependencies = [
 
 [[package]]
 name = "terrio-js-geoparquet"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "js-sys",
  "serde_json",
@@ -2796,7 +2796,7 @@ dependencies = [
 
 [[package]]
 name = "terrio-js-zarr"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "js-sys",
  "terrio",
@@ -2807,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "terrio-py"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "arrow-array",
  "numpy",
