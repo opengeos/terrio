@@ -2,6 +2,12 @@
 
 ## 0.13.1 (2026-12-09)
 
+### Breaking changes
+
+- **Behavior:** on the TIFF-sidecar overviews of raw rasters, `level_band_nodata` now returns
+  `None` instead of an infinity for a Float32 nodata beyond the Float32 range; callers that tested
+  for an infinite nodata there see `None` (#1597).
+
 ### Features
 
 - Rust callers can get a raster band's nodata as the band's pixels actually hold it, so masking
@@ -12,9 +18,6 @@
   the stored value. They return `None` when no pixel of the band's type can hold the declared
   value (a fraction or out-of-range value for an integer band, or a finite value beyond the
   Float32 range declared in metadata such as `.aux.xml`) (#1597).
-- **Behavior:** on the TIFF-sidecar overviews of raw rasters, `level_band_nodata` now returns
-  `None` instead of an infinity for a Float32 nodata beyond the Float32 range; callers that tested
-  for an infinite nodata there see `None` (#1597).
 
 ### Fixes
 
@@ -23,13 +26,16 @@
   (`../library/a.tif`) opens instead of failing with "file not found". Verbatim (`\\?\C:\...`)
   and UNC (`\\server\share\...`) bases keep their prefix, and `..` stops at the drive, share or
   filesystem root instead of climbing past it (#1580).
-- `ESRI:102404` (`NAD_1983_CORS96_UTM_Zone_4N`) now reports UTM zone 4N's area of use (Alaska
-  between 162°W and 156°W, as `EPSG:2134`) in every CRS listing and lookup across Rust, the CLI,
-  Python, JavaScript/WASM and the `terrio-crs` npm package; it reported another zone's before
-  (#1596).
 - The release workflow queries the crates.io sparse index with retries instead of the
   rate-limited REST API, and waits for newly published crates to appear there before publishing
   the crates that depend on them (#1589).
+
+### CRS engine (terrio-crs 0.3.3)
+
+- `terrio-crs` 0.3.3 gives `ESRI:102404` (`NAD_1983_CORS96_UTM_Zone_4N`) UTM zone 4N's area of
+  use (Alaska between 162°W and 156°W, as `EPSG:2134`) in every CRS listing and lookup across Rust,
+  the CLI, Python, JavaScript/WASM and the `terrio-crs` npm package; it reported another zone's
+  before (#1596).
 
 ### Performance
 
@@ -58,7 +64,6 @@
 - The performance matrix's `--js` run times the full `terrio-js` package beside the lean modules,
   geotiff.js, zarrita, hyparquet, the Python module and GDAL, reads the `cold` and `s3` sources,
   and `--js-web` adds `terrio-js/threads` and `terrio-js/memory64` (#1599).
-- `terrio-crs` 0.3.3 fixes the `ESRI:102404` area of use (#1596).
 
 ## 0.13.0 (2026-12-08)
 
