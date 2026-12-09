@@ -365,6 +365,51 @@ pub fn read_geoparquet_sparse_epsg_only(
     crate::drivers::vector::geoparquet::read_sparse_epsg_only(file, stem, row_groups, bbox, columns)
 }
 
+#[cfg(feature = "parquet")]
+#[cfg_attr(docsrs, doc(cfg(feature = "parquet")))]
+/// A remote GeoParquet file read a record batch of features at a time, so that a caller that
+/// converts them as they come holds one batch, not the layer: see
+/// [`open_geoparquet_sparse_epsg_only`].
+pub struct SparseGeoParquetBatches(crate::drivers::vector::geoparquet::ParquetStream);
+
+#[cfg(feature = "parquet")]
+impl SparseGeoParquetBatches {
+    /// The layer without its features: their fields and the CRS.
+    pub fn layer(&self) -> &Layer {
+        &self.0.layer
+    }
+
+    /// The features of the next record batch (8,192 rows at most), the file's rows in order, or
+    /// `None` at the end. A batch fails when a block it reads was not fetched, and so does every
+    /// batch after it: open the file again, once the blocks are fetched.
+    pub fn next_batch(&mut self) -> crate::Result<Option<Vec<wbvector::Feature>>> {
+        self.0.next_batch()
+    }
+}
+
+#[cfg(feature = "parquet")]
+#[cfg_attr(docsrs, doc(cfg(feature = "parquet")))]
+/// Opens a remote GeoParquet file whose bytes the caller fetches (see [`crate::sparse`]) to read
+/// what [`read_geoparquet_sparse_epsg_only`] reads, in batches. Opening announces the column
+/// chunks of every batch, and fails until they are fetched: the batches then read without a
+/// request.
+///
+/// # Errors
+///
+/// As [`read_geoparquet_sparse_epsg_only`].
+pub fn open_geoparquet_sparse_epsg_only(
+    file: &crate::sparse::SparseFile,
+    name: &str,
+    row_groups: Option<&[usize]>,
+    bbox: Option<(f64, f64, f64, f64)>,
+    columns: Option<&[String]>,
+) -> crate::Result<SparseGeoParquetBatches> {
+    crate::formats::check_driver_allowed("Parquet", name, crate::formats::Kind::Vector)?;
+    let stem = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
+    // Batches of 8,192 rows: the features a caller holds at once are a fraction of a row group's.
+    crate::drivers::vector::geoparquet::open_sparse_epsg_only(file, stem, row_groups, bbox, 8192, columns).map(SparseGeoParquetBatches)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

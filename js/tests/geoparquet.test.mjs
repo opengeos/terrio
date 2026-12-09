@@ -124,6 +124,53 @@ test("terrio-js/geoparquet reads features as terrio-js's openUrl does", async ()
   }
 });
 
+test("terrio-js/geoparquet fetches the columns it outputs, not the covering bbox column", async () => {
+  // Two row groups of 65,536 rows at most: squares in rows, each with its own covering bbox.
+  const fc = { type: "FeatureCollection", features: [] };
+  // mulberry32: 32-bit arithmetic, so that the values stay scattered and incompressible.
+  let seed = 1;
+  const random = () => {
+    let t = (seed = (seed + 0x6d2b79f5) | 0);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  for (let i = 0; i < 70000; i++) {
+    const [x, y] = [random() * 350 - 175, random() * 170 - 85];
+    const ring = [[x, y], [x + 0.37, y], [x + 0.37, y + 0.29], [x, y + 0.29], [x, y]];
+    fc.features.push({ type: "Feature", properties: { id: i }, geometry: { type: "Polygon", coordinates: [ring] } });
+  }
+  const dir = mkdtempSync(join(tmpdir(), "terrio-geoparquet-"));
+  const bytes = terrio.fromGeoJSON(fc, "squares").toBytes("squares.parquet");
+  writeFileSync(join(dir, "squares.parquet"), bytes);
+  const server = await serve(dir);
+  try {
+    const bytesOf = async (options) => {
+      const f = await gp.openGeoParquet(server.url + "squares.parquet");
+      assert.ok(f.rowGroups.length >= 2);
+      const out = await f.read(options);
+      return { out, bytes: f.stats().bytes };
+    };
+    const full = await bytesOf({});
+    const only = await bytesOf({ columns: ["id"] });
+    assert.equal(full.out.features.length, 70000);
+    assert.deepEqual(full.out, only.out);
+    assert.deepEqual(Object.keys(full.out.features[0].properties), ["id"]);
+    // The covering column is a good part of the file: the full read leaves it out, as `columns` does.
+    assert.equal(full.bytes, only.bytes);
+    assert.ok(full.bytes < bytes.length * 0.9, `${full.bytes} of ${bytes.length} bytes`);
+    // A bbox keeps the features that intersect it, whichever batch they are in.
+    const box = [-20, -30, 20, 30];
+    const inBox = (await bytesOf({ bbox: box })).out.features;
+    const expected = full.out.features.filter((f) => f.geometry.coordinates[0].some(([x, y]) => x >= box[0] && x <= box[2] && y >= box[1] && y <= box[3]));
+    assert.ok(inBox.length > 0 && inBox.length < 70000);
+    assert.equal(inBox.length, expected.length);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
 test("terrio-js/geoparquet reads a real file's row groups and bbox as terrio-js does", { skip: !DATA && "TERRIO_TEST_DATA is not set" }, async (t) => {
   if (!existsSync(join(DATA, "ne_places_rg.parquet"))) return t.skip("ne_places_rg.parquet is missing");
   const server = await serve(DATA);

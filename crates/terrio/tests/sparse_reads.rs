@@ -333,6 +333,59 @@ fn geoparquet_columns_fetch_only_their_chunks() {
     assert!(id_bytes < all_bytes * 3 / 4, "{id_bytes} of {all_bytes}");
 }
 
+/// A full read fetches the column chunks of the fields and the geometry, not those of the covering
+/// bbox column, which is no output: the bytes of a read that names every field. Read in batches,
+/// the file gives the same features.
+#[test]
+fn geoparquet_full_read_skips_the_covering_column() {
+    // Two row groups of squares at scattered places: their covering values do not compress away.
+    let mut layer = terrio::Layer::new("squares");
+    layer.add_field(terrio::FieldDef::new("id", terrio::FieldType::Integer));
+    layer.set_crs_epsg(Some(4326));
+    let scatter = |n: u64| (n.wrapping_mul(2_654_435_761) % 1_000_003) as f64 / 1_000_003.0;
+    for fid in 0..70_000u64 {
+        let (x, y) = (scatter(2 * fid) * 350.0 - 175.0, scatter(2 * fid + 1) * 170.0 - 85.0);
+        let ring = terrio::vector::Ring::new(vec![
+            terrio::vector::Coord::xy(x, y),
+            terrio::vector::Coord::xy(x + 0.3, y),
+            terrio::vector::Coord::xy(x + 0.3, y + 0.2),
+            terrio::vector::Coord::xy(x, y + 0.2),
+        ]);
+        let geometry = Some(terrio::Geometry::Polygon { exterior: ring, interiors: vec![] });
+        layer.push(terrio::Feature { fid, geometry, attributes: vec![terrio::FieldValue::Integer(fid as i64)] });
+    }
+    let layers = vec![layer];
+    let bytes = terrio::memory::write_vector_bytes(&layers, "s.parquet", &Default::default()).unwrap();
+    let names: Vec<String> = layers[0].schema.fields().iter().map(|f| f.name.clone()).collect();
+    let rows = |l: &terrio::Layer| l.features.iter().map(|f| (f.fid, f.geometry.clone(), f.attributes.clone())).collect::<Vec<_>>();
+    let read = |columns: Option<&[String]>| {
+        let file = SparseFile::with_block_size(bytes.len() as u64, 1024);
+        sparse(&bytes, &file, || terrio::vector::read_geoparquet_sparse_epsg_only(&file, "s.parquet", None, None, columns))
+    };
+    let ((all, all_bytes), (named, named_bytes)) = (read(None), read(Some(&names)));
+    assert_eq!(rows(&all), rows(&named));
+    assert_eq!(all_bytes, named_bytes);
+    assert!(all_bytes < bytes.len() as u64 * 9 / 10, "{all_bytes} of {} bytes", bytes.len());
+    // In batches: the same features and bytes.
+    let file = SparseFile::with_block_size(bytes.len() as u64, 1024);
+    let (batched, batched_bytes) = sparse(&bytes, &file, || {
+        let mut batches = terrio::vector::open_geoparquet_sparse_epsg_only(&file, "s.parquet", None, None, None)?;
+        let mut layer = batches.layer().clone();
+        while let Some(batch) = batches.next_batch()? {
+            layer.features.extend(batch);
+        }
+        Ok(layer)
+    });
+    assert_eq!((rows(&batched), batched.crs_epsg(), batched_bytes), (rows(&all), all.crs_epsg(), all_bytes));
+    // No row group: the layer's CRS, no batch.
+    let file = SparseFile::with_block_size(bytes.len() as u64, 1024);
+    let (empty, _) = sparse(&bytes, &file, || {
+        let mut batches = terrio::vector::open_geoparquet_sparse_epsg_only(&file, "s.parquet", Some(&[]), None, None)?;
+        Ok((batches.layer().crs_epsg(), batches.next_batch()?.is_none()))
+    });
+    assert_eq!(empty, (Some(4326), true));
+}
+
 #[test]
 fn pmtiles_vector_tiles_by_bbox() {
     let layers = countries();

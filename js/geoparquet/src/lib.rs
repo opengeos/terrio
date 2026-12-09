@@ -11,8 +11,10 @@
 //! const fc = await f.read({ bbox: [2.2, 48.8, 2.5, 48.9], columns: ["id"] }); // GeoJSON
 //! ```
 
-// The GeoJSON of terrio-js's `toGeoJSON`, shared with it.
+// The GeoJSON of terrio-js's `toGeoJSON`, shared with it. This module builds it by batch, so the
+// whole-layer `feature_collection` is unused here.
 #[path = "../../src/geojson.rs"]
+#[expect(dead_code, reason = "shared with terrio-js, which converts whole layers")]
 mod geojson;
 
 use std::rc::Rc;
@@ -178,28 +180,40 @@ impl GeoParquetFile {
                         .ok_or_else(|| JsError::new("read: `columns` must be an array of strings"))
                 })
                 .transpose()?;
-            let mut layer = inner
+            // The features of the row groups kept that intersect the rectangle, made into GeoJSON a
+            // record batch at a time: the batch is held, not the layer. Opening announces every
+            // column chunk, so that one round of requests fetches them all; a read that still
+            // misses bytes starts again.
+            let filter = bbox.map(terrio::ops::vector_filter::SpatialFilter::rect);
+            let features = inner
                 .remote
                 .run(
                     || false,
                     || {
-                        terrio::vector::read_geoparquet_sparse_epsg_only(
+                        let mut batches = terrio::vector::open_geoparquet_sparse_epsg_only(
                             &inner.remote.file,
                             &inner.name,
                             row_groups.as_deref(),
                             bbox,
                             columns.as_deref(),
-                        )
+                        )?;
+                        let mut collection = geojson::FeatureCollection::new(batches.layer());
+                        while let Some(mut batch) = batches.next_batch()? {
+                            if let Some(filter) = &filter {
+                                batch.retain(|f| f.geometry.as_ref().is_some_and(|g| filter.intersects(g)));
+                            }
+                            for f in &batch {
+                                if let Err(e) = collection.push(f) {
+                                    return Ok(Err(e));
+                                }
+                            }
+                        }
+                        Ok(Ok(collection))
                     },
                 )
                 .await?
-                .map_err(err)?;
-            // The features of the row groups kept that intersect the rectangle.
-            if let Some(rect) = bbox {
-                let filter = terrio::ops::vector_filter::SpatialFilter::rect(rect);
-                layer.features.retain(|f| f.geometry.as_ref().is_some_and(|g| filter.intersects(g)));
-            }
-            Ok(geojson::feature_collection(&layer)?)
+                .map_err(err)??;
+            Ok(features.finish()?)
         })
     }
 }

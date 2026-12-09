@@ -233,6 +233,12 @@ give; for a URL whose file name ends in `.parquet`, with the same requests (`ope
 names from their start). The open reads the file's GeoParquet metadata, which `openUrl` reads at
 its first read, so a file whose metadata terrio refuses fails to open.
 
+A read decodes its features a record batch (8,192 rows) at a time and appends each to the GeoJSON,
+so the layer's features are not all held beside the GeoJSON: on a 400,000-polygon file the peak
+was 0.76-0.79 GB, against 1.1 GB when the layer was built whole. The GeoJSON objects (about
+520 MB there), the decoded row groups and the blocks fetched (up to `cacheSize`) are still held.
+The file's covering `bbox` column is no output and is not fetched.
+
 Without the CRS engine, `epsg` is the EPSG code the file's `crs` names, read from its text: a
 PROJJSON identifier (or a bound CRS's source; 4326 for OGC:CRS84 or an unidentified WGS 84
 geographic CRS), or a reference such as `EPSG:32631`, its URN or URL forms or `OGC:CRS84`; 4326
