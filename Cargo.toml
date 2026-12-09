@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "python", "js", "js/fetch", "js/zarr", "js/cog", "js/geoparquet", "js/crs"]
+members = ["crates/*", "python", "js", "js/fetch", "js/zarr", "js/cog", "js/geoparquet", "js/crs-bindings", "js/crs"]
 
 [workspace.package]
 version = "0.13.0"

@@ -11,7 +11,7 @@ LICENSE-THIRD-PARTY.md`, from `about.toml`.
 ## Overview
 
 - Apache License 2.0 (255)
-- MIT License (75)
+- MIT License (76)
 - ISC License (20)
 - BSD 3-Clause "New" or "Revised" License (15)
 - BSD 2-Clause "Simplified" License (9)
@@ -9296,6 +9296,7 @@ Used by:
 - terrio-js (terrio's own crate)
 - terrio-js-cog (terrio's own crate)
 - terrio-crs-js (terrio's own crate)
+- terrio-crs-js-bindings (terrio's own crate)
 - terrio-js-fetch (terrio's own crate)
 - terrio-js-geoparquet (terrio's own crate)
 - terrio-js-zarr (terrio's own crate)

@@ -3276,6 +3276,13 @@ test("coordinate operation safeguards and warnings", () => {
   assert.throws(() => terrio.transformPoints([110], [35], "EPSG:4610", "EPSG:4326", undefined, { allowBallpark: false }), /ALLOW_BALLPARK/);
   assert.throws(() => terrio.transformPoints([600000], [200000], "EPSG:21781", "EPSG:2056", undefined, { onlyBest: true }), /ONLY_BEST/);
   assert.ok(Array.from(terrio.takeWarnings()).some((w) => w.includes("missing grid")));
+  // CRS and driver warnings land in the same queue, oldest first.
+  terrio.fromGeoJSON([170, 0, -170, 2]);
+  terrio.transformPoints([110], [35], "EPSG:4610", "EPSG:4326");
+  const combined = Array.from(terrio.takeWarnings());
+  const driverIndex = combined.findIndex((w) => w.includes("antimeridian"));
+  const crsIndex = combined.findIndex((w) => w.includes("ballpark"));
+  assert.ok(driverIndex >= 0 && crsIndex > driverIndex, JSON.stringify(combined));
   assert.deepEqual(Array.from(terrio.takeWarnings()), []);
 });
 
