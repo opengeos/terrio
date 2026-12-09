@@ -124,7 +124,7 @@ jobs:
       - name: Verify terrio-crs has been bootstrapped
         run: |
           set -euo pipefail
-          status=$(curl --silent --show-error --retry 5 --retry-delay 5 \
+          status=$(curl --silent --show-error --retry 5 --retry-delay 5 --max-time 60 \
             -A "terrio release (https://github.com/opengeos/terrio)" \
             -o /dev/null -w '%{http_code}' \
             https://index.crates.io/te/rr/terrio-crs)
@@ -144,6 +144,10 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           set -euo pipefail
+          curl_index() {
+            curl --silent --show-error --retry 5 --retry-delay 5 --max-time 60 \
+              -A "terrio release (https://github.com/opengeos/terrio)" "$@"
+          }
           sparse_index_url() {
             local lower="${1,,}"
             local len="${#lower}"
@@ -166,9 +170,7 @@ jobs:
             local tmp
             tmp=$(mktemp)
             local status
-            status=$(curl --silent --show-error --retry 5 --retry-delay 5 \
-              -A "terrio release (https://github.com/opengeos/terrio)" \
-              -o "$tmp" -w '%{http_code}' "$url") || {
+            status=$(curl_index -o "$tmp" -w '%{http_code}' "$url") || {
               rm -f "$tmp"
               return 2
             }
@@ -202,7 +204,19 @@ jobs:
             elif [ "$rc" -ne 1 ]; then
               exit 1
             fi
-            cargo publish -p "$crate" --locked
+            # If a rerun races an immediately prior upload before the sparse index updates,
+            # crates.io rejects the duplicate with "already uploaded"; continue to the index
+            # wait below so downstream crates still wait for visibility.
+            publish_log=$(mktemp)
+            if cargo publish -p "$crate" --locked 2>&1 | tee "$publish_log"; then
+              rm -f "$publish_log"
+            elif grep -q 'already uploaded' "$publish_log"; then
+              rm -f "$publish_log"
+              echo "$crate $version is already uploaded to crates.io; waiting for index visibility"
+            else
+              rm -f "$publish_log"
+              exit 1
+            fi
             # Cargo's own post-publish index wait times out after 60s with a warning and
             # exit code 0, which lets the next dependent crate fail to resolve the version
             # just uploaded. Poll the sparse index until the new version is actually visible.
