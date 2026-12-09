@@ -191,9 +191,10 @@ const READERS = {
 // The full module's readers: `openUrl` and `read`, which returns a dataset to take the samples (or
 // the GeoJSON) from: the lean modules' lazy reads, not `open(bytes)`, which holds the whole file.
 const OPEN_FORMAT = { geotiff: "GTiff", zarr: "Zarr", geoparquet: "Parquet" };
-const fullReader = (getModule) => async () => {
+const fullReader = (getModule, { hasPool = false } = {}) => async () => {
   const terrio = await getModule();
   return {
+    hasPool,
     open: (src) => terrio.openUrl(url(src), { ...terrioOptions, format: OPEN_FORMAT[job.format] }),
     async read(r, item) {
       if (job.format === "geoparquet") {
@@ -229,12 +230,12 @@ const fullReader = (getModule) => async () => {
 // The threaded module's pool is as large as the matrix's `--threads` (`RAYON_NUM_THREADS`).
 const poolThreads = Number(process.env.RAYON_NUM_THREADS) || 4;
 const FULL_MODULES = {
-  terrio_js_full: () => loadTerrio(""),
-  terrio_js_threads: () => loadWeb({ threads: poolThreads }, "terrio-js/threads", poolThreads),
-  terrio_js_memory64: () => loadWeb({ memory64: true, threads: false }, "terrio-js/memory64"),
+  terrio_js_full: { getModule: () => loadTerrio(""), hasPool: false },
+  terrio_js_threads: { getModule: () => loadWeb({ threads: poolThreads }, "terrio-js/threads", poolThreads), hasPool: poolThreads > 1 },
+  terrio_js_memory64: { getModule: () => loadWeb({ memory64: true, threads: false }, "terrio-js/memory64"), hasPool: false },
 };
-for (const [tool, getModule] of Object.entries(FULL_MODULES)) {
-  for (const format of Object.keys(OPEN_FORMAT)) READERS[`${tool}/${format}`] = fullReader(getModule);
+for (const [tool, { getModule, hasPool }] of Object.entries(FULL_MODULES)) {
+  for (const format of Object.keys(OPEN_FORMAT)) READERS[`${tool}/${format}`] = fullReader(getModule, { hasPool });
 }
 
 /**
@@ -253,7 +254,7 @@ async function main() {
   const reader = READERS[`${job.tool}/${job.format}`];
   if (!reader) unsupported(`does not read ${job.format}`);
   const ti = now();
-  const { open, read } = await reader();
+  const { open, read, hasPool = false } = await reader();
   await read(await open(job.warm), job.format === "geoparquet" ? {} : { window: [0, 0, 64, 64] }); // as the Python readers' warm-up
   const init = now() - ti; // before a cold read waits for the fixture's eviction
   if (job.cold) {
@@ -297,16 +298,19 @@ async function main() {
   closeSync(fd);
   // In a threaded case `r1` is `r0`, one interval: its probe's bytes are subtracted once.
   return {
-    init_s: init, open_s: t1 - t0, read_s: t2 - t1, open_bytes: job.threads ? 0 : rcharSince(r0, r1),
-    read_bytes: rcharSince(r1, r2), ...(job.cold && { disk_bytes: d2 - d0 }), t0, rss_mb: rss,
-    items: out.map(({ dtype, shape }) => ({ dtype, shape })),
+    hasPool,
+    sample: {
+      init_s: init, open_s: t1 - t0, read_s: t2 - t1, open_bytes: job.threads ? 0 : rcharSince(r0, r1),
+      read_bytes: rcharSince(r1, r2), ...(job.cold && { disk_bytes: d2 - d0 }), t0, rss_mb: rss,
+      items: out.map(({ dtype, shape }) => ({ dtype, shape })),
+    },
   };
 }
 
-// One line for the matrix's report: the reader and what failed. The process ends here: a thread
-// pool would keep it alive.
+// One line for the matrix's report: the reader and what failed. The process ends here when the
+// reader started a worker thread pool, which would otherwise keep Node.js alive.
 main().then(
-  (sample) => process.stdout.write(`${JSON.stringify(sample)}\n`, () => job.tool.endsWith("_threads") && process.exit(0)),
+  ({ sample, hasPool }) => process.stdout.write(`${JSON.stringify(sample)}\n`, () => hasPool && process.exit(0)),
   (e) => {
     console.error(`${job.tool}: ${String(e?.message ?? e).replace(/\s+/g, " ")}`);
     process.exit(1);

@@ -930,8 +930,10 @@ What they read, and how it differs from the Python tools:
   level GDAL's 8x decimated read takes. The `columns` access reads the geometry and the two columns
   in every reader (hyparquet is given the geometry column by name).
 - `threadsN` opens N handles at once in the one Node.js thread, each reading every Nth window or
-  bbox, concurrently through promises. The WebAssembly modules are single-threaded, and geotiff.js
-  runs without its worker pool, while terrio's Python module decodes on `--threads` threads.
+  bbox, concurrently through promises. The lean, full, and memory64 WebAssembly modules are
+  single-threaded (the `--js-web` threaded build decodes on its `--threads` worker pool), and
+  geotiff.js runs without its worker pool, while terrio's Python module decodes on `--threads`
+  threads.
 - `cold`: as for the Python tools, the fixture leaves the page cache after the warm-up and before
   the open. The script prints `ready` once warmed up, the worker evicts the fixture (`cache_pages`,
   `resident_before` and `resident_after`, as `evict` counts them) and answers `go`; the sample is
@@ -950,13 +952,15 @@ What they read, and how it differs from the Python tools:
   and `terrio-js/memory64` builds, loaded through `terrio-js/load` from the package `node js/build.mjs`
   builds. `load` falls back to another build when one does not run, silently: the script refuses a
   sample whose `features().build` and `threads` are not the ones asked for (a pool that did not
-  start included), so a threaded or memory64 sample is never a single-threaded module's. The thread
-  pool has `--threads` threads. memory64 needs
-  Node.js 24 or later.
+  start included, except with `--threads 1`, where `load` skips `initThreadPool`,
+  `features().threads` reports 1, and the sample is accepted and runs on the calling thread), so a
+  threaded or memory64 sample is never a single-threaded module's. The thread pool has `--threads`
+  threads. memory64 needs Node.js 24 or later.
 
-In the author's quick run (one sample per case, Node.js 24.24, terrio's Python module 0.12.0 and
-terrio-js 0.13.0, a load average of 6 to 17 on 32 CPUs, so the times are provisional; values, bytes
-and requests are not), over every fixture of each format in the accesses `window`, `windows16`,
+In the author's quick run (one sample per case, Node.js 24.24, terrio's Python module 0.12.0 from a
+locally installed wheel of unverified commit and terrio-js 0.13.0, a load average of 6 to 17 on 32
+CPUs, so the times are provisional; values, bytes and requests are not), over every fixture of each
+format in the accesses `window`, `windows16`,
 `full`, `overview` (GeoTIFF), `band` (Zarr), `bbox`, `bbox16`, `columns` and `where` (GeoParquet) and
 `threads4`, from the four sources: 332 GeoTIFF cases, 264 Zarr cases and 240 GeoParquet cases:
 

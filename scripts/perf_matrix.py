@@ -6505,10 +6505,10 @@ def js_worker(spec: dict) -> dict:
     # at its timeout; called alone, this process's own.
     given = spec.get("values_dir")
     with contextlib.nullcontext(given) if given else tempfile.TemporaryDirectory() as d:
-        root = JS_SCRIPT.parents[1]
+        js_dir = JS_SCRIPT.parents[1]
         job = {"tool": spec["tool"], "format": spec["format"], "src": src, "warm": src.rsplit("/", 1)[0] + "/_warmup" + FORMATS[spec["format"]].EXT,
                "items": js_items(spec["format"], "threads4" if n else spec["access"], spec["meta"]), "threads": n, "cold": cold,
-               "pkg": os.environ.get("TERRIO_JS_PKG", str(root / "pkg-node")), "web": os.environ.get("TERRIO_JS_WEB", str(root / "pkg")),
+               "pkg": os.environ.get("TERRIO_JS_PKG", str(js_dir / "pkg-node")), "web": os.environ.get("TERRIO_JS_WEB", str(js_dir / "pkg")),
                "out": f"{d}/values"}
         prctl = _libc().prctl if sys.platform.startswith("linux") else None
         code, stdout, stderr, evicted = _run_node(["node", str(JS_SCRIPT), json.dumps(job)], prctl, spec["src"] if cold else None)

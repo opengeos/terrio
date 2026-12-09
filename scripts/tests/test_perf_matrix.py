@@ -4174,7 +4174,7 @@ def test_a_cold_node_run_evicts_the_fixture_between_the_warm_up_and_the_read(tmp
     if not shutil.which("node"):
         pytest.skip("needs node")
     fixture = tmp_path / "x.bin"
-    fixture.write_bytes(b"x" * 8192)
+    fixture.write_bytes(b"x" * (2 * os.sysconf("SC_PAGE_SIZE")))
     # What matrix.mjs does around the read: say ready, wait for a line, print the sample. The
     # eviction leaves a marker, which the script looks for when the line arrives.
     marker, evict = tmp_path / "evicted", perf_matrix.evict
