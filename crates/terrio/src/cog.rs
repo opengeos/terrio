@@ -2463,8 +2463,9 @@ impl LazyRaster {
     /// returns that value, where [`Self::band_nodata`] returns `-9999.9`, which no pixel equals.
     /// `None` when the band has no nodata, or when no sample of its type holds the declared
     /// value: a fraction or an out-of-range value for an integer type, or a finite value beyond the
-    /// Float32 range for a Float32 band. For 64-bit integer types the value is the declared `f64`,
-    /// so a nodata beyond 2^53 in magnitude is only as exact as its `f64` declaration.
+    /// Float32 range for a Float32 band. For 64-bit integer types a TIFF tag's exact integer decides
+    /// whether the type holds the value (`18446744073709551615` for UInt64 does), but the value
+    /// returned is an `f64`, so a nodata beyond 2^53 in magnitude is the nearest `f64`.
     pub fn band_nodata_for_type(&self, band: usize, overview: Option<usize>) -> Option<f64> {
         self.level_band_nodata_for_type(&[band], overview).into_iter().next().flatten()
     }
@@ -2476,11 +2477,21 @@ impl LazyRaster {
         self.level_band_nodata(bands, overview)
             .into_iter()
             .zip(bands)
-            .map(
-                |(declared, &band)| {
-                    if band == 0 || band > count { None } else { nodata_for_data_type(declared?, self.band_data_type(band)) }
-                },
-            )
+            .map(|(declared, &band)| {
+                if band == 0 || band > count {
+                    return None;
+                }
+                let (declared, dt) = (declared?, self.band_data_type(band));
+                // A 64-bit TIFF tag's exact integer decides whether the type holds it: its `f64`
+                // (`18446744073709551615` rounds to 2^64) may fall outside the type's range.
+                if matches!(dt, DataType::I64 | DataType::U64)
+                    && let Some(exact) = self.band_integer_nodata(band, overview).filter(|&exact| exact as f64 == declared)
+                {
+                    let holds = if dt == DataType::I64 { i64::try_from(exact).is_ok() } else { u64::try_from(exact).is_ok() };
+                    return holds.then_some(declared);
+                }
+                nodata_for_data_type(declared, dt)
+            })
             .collect()
     }
 
@@ -7564,6 +7575,25 @@ mod tests {
         let r = LazyRaster::from(wide);
         assert_eq!(r.band_nodata_for_type(1, None), Some(16_777_217.));
         assert_eq!(r.band_nodata_f32(1, None), None, "an f32 would hold 16777216");
+
+        // 64-bit tags at the type's maximum, whose `f64` rounds past the type's range. The writer
+        // prints these values as integers of the same length, so the tag text is swapped in place.
+        for (dt, written, max, max_f64) in [
+            (DataType::U64, 10_000_000_000_000_000_000_f64, "18446744073709551615", 18_446_744_073_709_551_616.0),
+            (DataType::I64, 1_000_000_000_000_000_000_f64, "9223372036854775807", 9_223_372_036_854_775_808.0),
+        ] {
+            let path = dir.path().join(format!("{dt:?}.tif"));
+            let ds = crate::ops::build_raster(grid(2, 1), vec![vec![1., 2.]], dt, Some(written), &srs, crate::ops::convert_value).unwrap();
+            crate::write_raster_dataset(&ds, path.to_str().unwrap(), &Default::default()).unwrap();
+            let (mut bytes, text) = (std::fs::read(&path).unwrap(), format!("{}\0", written as u64));
+            let at: Vec<usize> = bytes.windows(text.len()).enumerate().filter(|(_, w)| *w == text.as_bytes()).map(|(i, _)| i).collect();
+            assert_eq!(at.len(), 1, "{dt:?}: one GDAL_NODATA tag");
+            bytes[at[0]..at[0] + max.len()].copy_from_slice(max.as_bytes());
+            std::fs::write(&path, bytes).unwrap();
+            let r = LazyRaster::open(path.to_str().unwrap()).unwrap();
+            assert_eq!(r.band_nodata_for_type(1, None), Some(max_f64), "{dt:?}: the type holds its maximum");
+            assert_eq!(r.level_band_nodata_for_type(&[1], None), vec![Some(max_f64)]);
+        }
 
         assert_eq!(nodata_for_data_type(-3.402_823_5e38, DataType::F32), Some(f64::from(f32::MIN)));
         assert_eq!(nodata_for_data_type(1e39, DataType::F32), None, "beyond Float32: no sample holds it");
