@@ -2914,13 +2914,13 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                     &c,
                     &sums,
                     &sink,
-                    chunk_rows(&mut staged, staged_density.as_deref_mut(), c.dw, &Chunk { dx: 0, dy: 0, ..c }),
+                    chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c }),
                 ),
                 ChunkRead::Window(window, mask) => {
                     let (mut window, mut mask) = (*window, mask);
                     loop {
                         ctx.missed.store(false, std::sync::atomic::Ordering::Relaxed);
-                        let part = chunk_rows(&mut staged, staged_density.as_deref_mut(), c.dw, &Chunk { dx: 0, dy: 0, ..c });
+                        let part = chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c });
                         let sn = c.sw * c.sh;
                         let (src_density, alpha_valid) = match alpha_layout.src_alpha {
                             Some(sa) => {
@@ -3463,7 +3463,7 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
             None => false,
         };
         let sink = storage.sink(holds_nodata);
-        warp(c, &sink, chunk_rows(&mut staged, staged_density.as_deref_mut(), c.dw, &Chunk { dx: 0, dy: 0, ..*c }));
+        warp(c, &sink, chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..*c }));
         sink.finish();
         for (d, part) in staged.iter().enumerate() {
             let db = t.data_dst[d];
@@ -3574,17 +3574,185 @@ struct Sink {
     moved_all: AtomicBool,
 }
 
-/// One output row of a chunk: the chunk's part of the row in each data band, plus optional
-/// destination alpha density.
-struct RowOut<'a> {
-    bands: Vec<&'a mut [f64]>,
-    dst_density: Option<&'a mut [f32]>,
+/// Output sample type written directly by a warp row kernel: either the output's own pixel type
+/// (avoiding `f64` staging and a second conversion pass) or `f64` when staging across differing
+/// source and output types.
+trait WarpOut: crate::pixel::Pixel {
+    const DATA_TYPE: DataType;
+
+    /// Rounds and clamps `v` as `warp_round(v, Self::DATA_TYPE) as Self` when `work_type` and
+    /// `out_type` are `Self::DATA_TYPE` and nodata avoidance is off.
+    fn warp_round_from(v: f64) -> Self;
+
+    /// Converts a value already rounded by [`Sink::value`] to `Self`.
+    fn from_sink(v: f64) -> Self;
+
+    /// Moves a stored value equal to the output nodata off it (see [`off_nodata`]).
+    fn off_nodata_val(self, out_type: DataType) -> Self;
 }
 
-/// Splits the part of the output a chunk covers into rows, each with its slice of every data band
-/// and optional destination alpha density.
-fn chunk_rows<'a>(out: &'a mut [Vec<f64>], dst_density: Option<&'a mut [f32]>, width: usize, c: &Chunk) -> Vec<RowOut<'a>> {
-    let mut rows: Vec<RowOut> = (0..c.dh).map(|_| RowOut { bands: Vec::with_capacity(out.len()), dst_density: None }).collect();
+impl WarpOut for u8 {
+    const DATA_TYPE: DataType = DataType::U8;
+    #[inline(always)]
+    fn warp_round_from(v: f64) -> Self {
+        if v >= 0.0 { if v >= 255.0 { 255 } else { (v + 0.5) as i32 as u8 } } else { 0 }
+    }
+    #[inline(always)]
+    fn from_sink(v: f64) -> Self {
+        v as u8
+    }
+    #[inline(always)]
+    fn off_nodata_val(self, _: DataType) -> Self {
+        if self == 0 { 1 } else { self - 1 }
+    }
+}
+
+impl WarpOut for u16 {
+    const DATA_TYPE: DataType = DataType::U16;
+    #[inline(always)]
+    fn warp_round_from(v: f64) -> Self {
+        if v >= 0.0 { if v >= 65535.0 { 65535 } else { (v + 0.5) as i32 as u16 } } else { 0 }
+    }
+    #[inline(always)]
+    fn from_sink(v: f64) -> Self {
+        v as u16
+    }
+    #[inline(always)]
+    fn off_nodata_val(self, _: DataType) -> Self {
+        if self == 0 { 1 } else { self - 1 }
+    }
+}
+
+impl WarpOut for u32 {
+    const DATA_TYPE: DataType = DataType::U32;
+    #[inline(always)]
+    fn warp_round_from(v: f64) -> Self {
+        if v >= 0.0 { if v >= 4294967295.0 { u32::MAX } else { (v + 0.5) as i64 as u32 } } else { 0 }
+    }
+    #[inline(always)]
+    fn from_sink(v: f64) -> Self {
+        v as u32
+    }
+    #[inline(always)]
+    fn off_nodata_val(self, _: DataType) -> Self {
+        if self == 0 { 1 } else { self - 1 }
+    }
+}
+
+macro_rules! signed_int_warp_out {
+    ($($t:ty => $dt:ident),*) => {$(
+        impl WarpOut for $t {
+            const DATA_TYPE: DataType = DataType::$dt;
+            #[inline(always)]
+            fn warp_round_from(v: f64) -> Self {
+                if v.is_nan() {
+                    0
+                } else if v <= Self::MIN as f64 {
+                    Self::MIN
+                } else if v >= Self::MAX as f64 {
+                    Self::MAX
+                } else {
+                    let x = v + 0.5;
+                    let t = x as i64;
+                    (if (t as f64) > x { t - 1 } else { t }) as Self
+                }
+            }
+            #[inline(always)]
+            fn from_sink(v: f64) -> Self {
+                v as Self
+            }
+            #[inline(always)]
+            fn off_nodata_val(self, _: DataType) -> Self {
+                if self == Self::MIN { Self::MIN + 1 } else { self - 1 }
+            }
+        }
+    )*};
+}
+signed_int_warp_out!(i8 => I8, i16 => I16, i32 => I32);
+
+impl WarpOut for u64 {
+    const DATA_TYPE: DataType = DataType::U64;
+    #[inline(always)]
+    fn warp_round_from(v: f64) -> Self {
+        warp_round(v, DataType::U64) as u64
+    }
+    #[inline(always)]
+    fn from_sink(v: f64) -> Self {
+        v as u64
+    }
+    #[inline(always)]
+    fn off_nodata_val(self, out_type: DataType) -> Self {
+        off_nodata(self as f64, out_type) as u64
+    }
+}
+
+impl WarpOut for i64 {
+    const DATA_TYPE: DataType = DataType::I64;
+    #[inline(always)]
+    fn warp_round_from(v: f64) -> Self {
+        warp_round(v, DataType::I64) as i64
+    }
+    #[inline(always)]
+    fn from_sink(v: f64) -> Self {
+        v as i64
+    }
+    #[inline(always)]
+    fn off_nodata_val(self, out_type: DataType) -> Self {
+        off_nodata(self as f64, out_type) as i64
+    }
+}
+
+impl WarpOut for f32 {
+    const DATA_TYPE: DataType = DataType::F32;
+    #[inline(always)]
+    fn warp_round_from(v: f64) -> Self {
+        v as f32
+    }
+    #[inline(always)]
+    fn from_sink(v: f64) -> Self {
+        v as f32
+    }
+    #[inline(always)]
+    fn off_nodata_val(self, out_type: DataType) -> Self {
+        off_nodata(self as f64, out_type) as f32
+    }
+}
+
+impl WarpOut for f64 {
+    const DATA_TYPE: DataType = DataType::F64;
+    #[inline(always)]
+    fn warp_round_from(v: f64) -> Self {
+        v
+    }
+    #[inline(always)]
+    fn from_sink(v: f64) -> Self {
+        v
+    }
+    #[inline(always)]
+    fn off_nodata_val(self, out_type: DataType) -> Self {
+        off_nodata(self, out_type)
+    }
+}
+
+/// One output row of a chunk: the chunk's part of the row in each data band, plus optional
+/// destination alpha density and written-pixel mask.
+struct RowOut<'a, O = f64> {
+    bands: Vec<&'a mut [O]>,
+    dst_density: Option<&'a mut [f32]>,
+    written: Option<&'a mut [bool]>,
+}
+
+/// Splits the part of the output a chunk covers into rows, each with its slice of every data band,
+/// optional destination alpha density, and optional written-pixel mask.
+fn chunk_rows<'a, O>(
+    out: &'a mut [Vec<O>],
+    dst_density: Option<&'a mut [f32]>,
+    written: Option<&'a mut [bool]>,
+    width: usize,
+    c: &Chunk,
+) -> Vec<RowOut<'a, O>> {
+    let mut rows: Vec<RowOut<'a, O>> =
+        (0..c.dh).map(|_| RowOut { bands: Vec::with_capacity(out.len()), dst_density: None, written: None }).collect();
     for band in out.iter_mut() {
         for (row, line) in rows.iter_mut().zip(band.chunks_mut(width).skip(c.dy)) {
             row.bands.push(&mut line[c.dx..c.dx + c.dw]);
@@ -3595,6 +3763,28 @@ fn chunk_rows<'a>(out: &'a mut [Vec<f64>], dst_density: Option<&'a mut [f32]>, w
             row.dst_density = Some(&mut line[c.dx..c.dx + c.dw]);
         }
     }
+    if let Some(w) = written {
+        for (row, line) in rows.iter_mut().zip(w.chunks_mut(width).skip(c.dy)) {
+            row.written = Some(&mut line[c.dx..c.dx + c.dw]);
+        }
+    }
+    rows
+}
+
+/// Splits a flat band-sequential buffer (`bands * width * height` values) and its written-pixel
+/// mask (`width * height` values) into rows for direct typed output without `f64` staging.
+fn flat_chunk_rows<'a, O>(out: &'a mut [O], written: &'a mut [bool], width: usize, height: usize, bands: usize) -> Vec<RowOut<'a, O>> {
+    let n = width * height;
+    let mut rows: Vec<RowOut<'a, O>> =
+        (0..height).map(|_| RowOut { bands: Vec::with_capacity(bands), dst_density: None, written: None }).collect();
+    for band in out.chunks_mut(n) {
+        for (row, line) in rows.iter_mut().zip(band.chunks_mut(width)) {
+            row.bands.push(line);
+        }
+    }
+    for (row, line) in rows.iter_mut().zip(written.chunks_mut(width)) {
+        row.written = Some(line);
+    }
     rows
 }
 
@@ -3602,6 +3792,20 @@ impl Sink {
     /// The output nodata value of band `band` (from 0), the last band's beyond them.
     fn nodata(&self, band: usize) -> Option<f64> {
         self.dst_nodata.get(band).or(self.dst_nodata.last()).copied().flatten()
+    }
+
+    /// Whether warped values can be rounded straight into `O` without nodata avoidance or type
+    /// conversion.
+    #[inline(always)]
+    fn direct_out<O: WarpOut>(&self) -> bool {
+        !self.avoid_nodata && self.work_type == O::DATA_TYPE && self.out_type == O::DATA_TYPE
+    }
+
+    /// Stores a warped value `v` of band `band` as `O`, skipping `f64` round-trips when writing
+    /// directly to the output type without nodata avoidance.
+    #[inline(always)]
+    fn store<O: WarpOut>(&self, v: f64, band: usize) -> O {
+        if self.direct_out::<O>() { O::warp_round_from(v) } else { O::from_sink(self.value(v, band)) }
     }
 
     /// The value to store for a warped value `v` of band `band` (from 0): as GDAL's kernel stores
@@ -3626,13 +3830,13 @@ impl Sink {
 
     /// With a unified output mask over several bands ([`Sink::avoid_all_nodata`]), moves the
     /// stored values of pixel `index` off their bands' nodata values when every band holds its own.
-    fn avoid_all(&self, out: &mut [&mut [f64]], index: usize) {
-        if self.avoid_all_nodata && out.iter().enumerate().all(|(b, v)| self.nodata(b).is_some_and(|nd| v[index] == nd)) {
+    fn avoid_all<O: WarpOut>(&self, out: &mut [&mut [O]], index: usize) {
+        if self.avoid_all_nodata && out.iter().enumerate().all(|(b, v)| self.nodata(b).is_some_and(|nd| v[index].to_f64() == nd)) {
             if !self.moved_all.load(Ordering::Relaxed) {
                 self.moved_all.store(true, Ordering::Relaxed);
             }
             for band in out {
-                band[index] = off_nodata(band[index], self.out_type);
+                band[index] = band[index].off_nodata_val(self.out_type);
             }
         }
     }
@@ -3890,7 +4094,7 @@ impl WarpContext<'_> {
             let radius = self.resampling.radius() as f64;
             let xr = (radius / sx.min(1.0)).ceil();
             let yr = (radius / sy.min(1.0)).ceil();
-            let first = ((self.resampling.radius() + 1) % 2) as f64;
+            let first = if self.resampling == Resampling::Lanczos { 0.0 } else { 1.0 };
             (x + first - xr, y + first - yr, x + xr + 1.0, y + yr + 1.0)
         }
     }
@@ -4770,8 +4974,14 @@ impl WarpContext<'_> {
             if !width.is_finite() || width <= 1e-10 {
                 return 1.0;
             }
-            let nearest = width.round().max(1.0);
-            1.0 / if width > 1.0 && (width - nearest).abs() < 0.05 { nearest } else { width }
+            if width > 1.0 {
+                // Positive `width`: truncation of `width + 0.5` matches `round()` without libm.
+                let nearest = if width < 4_503_599_627_370_496.0 { ((width + 0.5) as i64) as f64 } else { width };
+                if (width - nearest).abs() < 0.05 {
+                    return 1.0 / nearest;
+                }
+            }
+            1.0 / width
         };
         (range(0), range(1))
     }
@@ -4826,7 +5036,7 @@ impl WarpContext<'_> {
     }
 
     /// Warps a chunk, its output rows in parallel.
-    fn warp_chunk<T: crate::pixel::Pixel>(&self, c: &Chunk, src: &SrcData<T>, sink: &Sink, rows: Vec<RowOut>) {
+    fn warp_chunk<T: crate::pixel::Pixel, O: WarpOut>(&self, c: &Chunk, src: &SrcData<T>, sink: &Sink, rows: Vec<RowOut<O>>) {
         let (xscale, yscale) = self.scales(c);
         let mut k = Kernel::new(src, *c, xscale, yscale, self.resampling);
         k.periodic_x = self.global_longitude_turn().is_some() && c.sx == 0 && c.sw == self.src_w;
@@ -4837,7 +5047,7 @@ impl WarpContext<'_> {
             // group is transformed once, for both.
             let group = crate::par::chunk_len(c.dh, 1);
             let mut rows = rows.into_iter();
-            let groups: Vec<Vec<RowOut>> = (0..c.dh.div_ceil(group)).map(|_| rows.by_ref().take(group).collect()).collect();
+            let groups: Vec<Vec<RowOut<O>>> = (0..c.dh.div_ceil(group)).map(|_| rows.by_ref().take(group).collect()).collect();
             crate::par::for_each_owned(groups, |g, outs| {
                 let mut batch = CornerBatch::default();
                 let mut top = self.sum_corners(c, g * group, &mut batch);
@@ -4860,7 +5070,7 @@ impl WarpContext<'_> {
             // each thread, so a row of corners between two rows of a group is transformed once.
             let group = crate::par::chunk_len(c.dh, 1);
             let mut rows = rows.into_iter();
-            let groups: Vec<Vec<RowOut>> = (0..c.dh.div_ceil(group)).map(|_| rows.by_ref().take(group).collect()).collect();
+            let groups: Vec<Vec<RowOut<O>>> = (0..c.dh.div_ceil(group)).map(|_| rows.by_ref().take(group).collect()).collect();
             crate::par::for_each_owned(groups, |g, outs| {
                 let mut top = self.corner_row(c.dx, c.dy + g * group, c.dw);
                 for (j, mut out) in outs.into_iter().enumerate() {
@@ -4880,14 +5090,14 @@ impl WarpContext<'_> {
     }
 
     /// Warps one output row of a chunk.
-    fn warp_row<T: crate::pixel::Pixel>(
+    fn warp_row<T: crate::pixel::Pixel, O: WarpOut>(
         &self,
         c: &Chunk,
         k: &Kernel<T>,
         sink: &Sink,
         row: usize,
         scales: Option<Vec<(f64, f64)>>,
-        out: &mut RowOut<'_>,
+        out: &mut RowOut<'_, O>,
     ) {
         // Source dimensions, rather than a cropped window's dimensions, choose the degenerate case.
         let degenerate = if self.grid_invariant { self.src_w == 1 || self.src_h == 1 } else { c.sw == 1 || c.sh == 1 };
@@ -4914,50 +5124,108 @@ impl WarpContext<'_> {
             return;
         }
         if self.resampling == Resampling::Nearest || degenerate {
-            self.warp_row_with(c, k, sink, row, None, out, true, |k, b, ix, iy, _, _| k.valid(b, ix, iy).then(|| k.value(b, ix, iy)));
+            let keep = sink.keeps_source_values;
+            let nodata: Vec<Option<f64>> = (0..self.bands).map(|b| sink.avoid_nodata.then(|| sink.nodata(b)).flatten()).collect();
+            self.warp_row_with(c, k, sink, row, None, out, |k, ix, iy, _, _, bands, i| {
+                let mut found = false;
+                for (b, o) in bands.iter_mut().enumerate() {
+                    if k.valid(b, ix, iy) {
+                        let v = k.value(b, ix, iy);
+                        o[i] = if keep && nodata[b] != Some(v) { O::from_sink(v) } else { sink.store(v, b) };
+                        found = true;
+                    }
+                }
+                found
+            });
+        } else if k.src.valid.iter().all(Option::is_none) {
+            // Without per-band validity planes, tap ranges, weights and their sum depend only on
+            // the pixel's coordinates and scales: compute them once and loop over bands inside.
+            // Dispatch on resampling outside the row loop so each hot loop only contains its own
+            // kernel.
+            let is_four = |k: &Kernel<T>| match self.kernel_version {
+                KernelVersion::Gdal312 => k.xscale >= 0.95 && k.yscale >= 0.95,
+                KernelVersion::Gdal313 => k.xscale > 0.5 && k.yscale > 0.5,
+            };
+            match self.resampling {
+                Resampling::Bilinear => {
+                    if scales.is_none() && is_four(k) {
+                        self.warp_row_with(c, k, sink, row, None, out, |k, _, _, fx, fy, bands, i| {
+                            k.bilinear_unmasked(fx, fy, sink, bands, i)
+                        });
+                    } else if scales.is_none() {
+                        self.warp_row_with(c, k, sink, row, None, out, |k, _, _, fx, fy, bands, i| {
+                            k.general_unmasked_with(fx, fy, sink, bands, i, |x| Resampling::Bilinear.weight(x))
+                        });
+                    } else {
+                        self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
+                            if is_four(k) {
+                                k.bilinear_unmasked(fx, fy, sink, bands, i)
+                            } else {
+                                k.general_unmasked_with(fx, fy, sink, bands, i, |x| Resampling::Bilinear.weight(x))
+                            }
+                        });
+                    }
+                }
+                Resampling::Cubic => {
+                    self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
+                        if is_four(k) {
+                            k.cubic_unmasked(fx, fy, sink, bands, i)
+                        } else {
+                            k.general_unmasked_with(fx, fy, sink, bands, i, |x| Resampling::Cubic.weight(x))
+                        }
+                    });
+                }
+                method => {
+                    self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
+                        k.general_unmasked_with(fx, fy, sink, bands, i, move |x| method.weight(x))
+                    });
+                }
+            }
         } else {
-            self.warp_row_with(c, k, sink, row, scales, out, false, |k, b, _, _, fx, fy| {
+            self.warp_row_with(c, k, sink, row, scales, out, |k, _, _, fx, fy, bands, i| {
                 let four = match self.kernel_version {
                     KernelVersion::Gdal312 => k.xscale >= 0.95 && k.yscale >= 0.95,
                     KernelVersion::Gdal313 => k.xscale > 0.5 && k.yscale > 0.5,
                 };
-                if four && self.resampling == Resampling::Bilinear {
-                    k.bilinear(b, fx, fy)
-                } else if four && self.resampling == Resampling::Cubic {
-                    k.cubic(b, fx, fy)
-                } else {
-                    k.general(b, fx, fy)
+                let mut found = false;
+                for (b, o) in bands.iter_mut().enumerate() {
+                    let v = if four && self.resampling == Resampling::Bilinear {
+                        k.bilinear(b, fx, fy)
+                    } else if four && self.resampling == Resampling::Cubic {
+                        k.cubic(b, fx, fy)
+                    } else {
+                        k.general(b, fx, fy)
+                    };
+                    if let Some(v) = v {
+                        o[i] = sink.store(v, b);
+                        found = true;
+                    }
                 }
+                found
             });
         }
     }
 
-    /// [`Self::warp_row`] with `sample`, the value of band `b` at source pixel `(ix, iy)` and
-    /// point `(fx, fy)` of the window, a source value itself when `nearest` (nearest resampling, or
-    /// a source window one pixel wide or high, where every method takes the source pixel).
+    /// [`Self::warp_row`] with `sample_pixel`, which samples all bands at source pixel `(ix, iy)`
+    /// and window point `(fx, fy)`, writing column `i` of `out.bands` and returning whether any
+    /// band was written.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    fn warp_row_with<T: crate::pixel::Pixel>(
+    fn warp_row_with<T: crate::pixel::Pixel, O: WarpOut>(
         &self,
         c: &Chunk,
         k: &Kernel<T>,
         sink: &Sink,
         row: usize,
         scales: Option<Vec<(f64, f64)>>,
-        out: &mut RowOut<'_>,
-        nearest: bool,
-        sample: impl Fn(&Kernel<T>, usize, usize, usize, f64, f64) -> Option<f64>,
+        out: &mut RowOut<'_, O>,
+        sample_pixel: impl Fn(&Kernel<T>, usize, usize, f64, f64, &mut [&mut [O]], usize) -> bool,
     ) {
         // Include stored masks/cutlines as well as nodata, but skip the all-band
         // hot-loop check when this chunk has no validity planes.
         let global_validity = self.global_validity && k.src.valid.iter().any(Option::is_some);
-        // Values sampled as nearest are source values, which a working type equal to the output's
-        // holds exactly: `Sink::value` then only moves them off the output nodata (see
-        // `Sink::keeps_source_values`).
-        let keep = nearest && sink.keeps_source_values;
         // With one band, the unified check below already tests the band's own validity.
         let all_bands = global_validity && !(self.unified_center && self.bands == 1);
-        let nodata: Vec<Option<f64>> = (0..self.bands).map(|b| sink.avoid_nodata.then(|| sink.nodata(b)).flatten()).collect();
         let mut xs = vec![0.0; c.dw];
         let mut ys = vec![0.0; c.dw];
         let mut ok = vec![false; c.dw];
@@ -5015,15 +5283,11 @@ impl WarpContext<'_> {
                 } else {
                     k
                 };
-                let mut found = false;
-                for (b, o) in out.bands.iter_mut().enumerate() {
-                    let v = sample(k, b, ix, iy, fx, fy);
-                    if let Some(v) = v {
-                        o[i] = if keep && nodata[b] != Some(v) { v } else { sink.value(v, b) };
-                        found = true;
-                    }
-                }
+                let found = sample_pixel(k, ix, iy, fx, fy, &mut out.bands, i);
                 if found {
+                    if let Some(w) = &mut out.written {
+                        w[i] = true;
+                    }
                     if sink.avoid_all_nodata {
                         sink.avoid_all(&mut out.bands, i);
                     }
@@ -5041,14 +5305,14 @@ impl WarpContext<'_> {
     /// the centre source pixel's density.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    fn warp_row_with_density<T: crate::pixel::Pixel>(
+    fn warp_row_with_density<T: crate::pixel::Pixel, O: WarpOut>(
         &self,
         c: &Chunk,
         k: &Kernel<T>,
         sink: &Sink,
         row: usize,
         scales: Option<Vec<(f64, f64)>>,
-        out: &mut RowOut<'_>,
+        out: &mut RowOut<'_, O>,
         nearest: bool,
         sample: impl Fn(&Kernel<T>, usize, usize, usize, f64, f64) -> Option<(f64, f64)>,
     ) {
@@ -5127,15 +5391,24 @@ impl WarpContext<'_> {
                         } else {
                             let dst_w = (1.0 - df_density) * dst_d;
                             let sum_w = df_density + dst_w;
-                            (v * df_density + o[i] * dst_w) / sum_w
+                            (v * df_density + o[i].to_f64() * dst_w) / sum_w
                         };
-                        o[i] = if keep && df_density >= 0.9999 && nodata[b] != Some(blended) { blended } else { sink.value(blended, b) };
+                        o[i] = if keep && df_density >= 0.9999 && nodata[b] != Some(blended) {
+                            O::from_sink(blended)
+                        } else {
+                            sink.store(blended, b)
+                        };
                         wrote = true;
                     }
                 }
             }
-            if wrote && sink.avoid_all_nodata {
-                sink.avoid_all(&mut out.bands, i);
+            if wrote {
+                if let Some(w) = &mut out.written {
+                    w[i] = true;
+                }
+                if sink.avoid_all_nodata {
+                    sink.avoid_all(&mut out.bands, i);
+                }
             }
             if found
                 && center_density >= 0.0001
@@ -5316,7 +5589,14 @@ impl WarpContext<'_> {
     /// The area-based methods other than `sum` (average, mode, min, max, quantiles, RMS): each
     /// output pixel summarizes the source inside both its footprint and the chunk's source window,
     /// each source pixel weighed by its part inside them.
-    fn warp_area_row<T: crate::pixel::Pixel>(&self, c: &Chunk, k: &Kernel<T>, sink: &Sink, row: usize, out: &mut RowOut<'_>) {
+    fn warp_area_row<T: crate::pixel::Pixel, O: WarpOut>(
+        &self,
+        c: &Chunk,
+        k: &Kernel<T>,
+        sink: &Sink,
+        row: usize,
+        out: &mut RowOut<'_, O>,
+    ) {
         if self.longitude_turn().is_some() && self.t.ct.is_some() {
             return self.warp_angular_area_row(c, k, sink, row, out);
         }
@@ -5427,11 +5707,14 @@ impl WarpContext<'_> {
                 {
                     for (b, o) in out.bands.iter_mut().enumerate() {
                         if let Some(mean) = k.average(b, part.0..part.1, iy0..iy1, wy, |x, w| wx(part, x, w)) {
-                            o[i] = sink.value(mean, b);
+                            o[i] = sink.store(mean, b);
                             found = true;
                         }
                     }
                     if found {
+                        if let Some(w) = &mut out.written {
+                            w[i] = true;
+                        }
                         sink.avoid_all(&mut out.bands, i);
                         if let Some(dd) = &mut out.dst_density {
                             dd[i] = 1.0f32;
@@ -5456,11 +5739,14 @@ impl WarpContext<'_> {
                         &mut values,
                         matches!(sink.out_type, DataType::U8 | DataType::I8 | DataType::U16 | DataType::I16),
                     ) {
-                        o[i] = sink.value(v, b);
+                        o[i] = sink.store(v, b);
                         found = true;
                     }
                 }
                 if found {
+                    if let Some(w) = &mut out.written {
+                        w[i] = true;
+                    }
                     sink.avoid_all(&mut out.bands, i);
                     if let Some(dd) = &mut out.dst_density {
                         dd[i] = 1.0f32;
@@ -5473,7 +5759,14 @@ impl WarpContext<'_> {
     /// Angular source footprints use every corner and actual source-cell overlap. At a
     /// projected point pole, the incoming and outgoing edges have separate longitude limits.
     /// Reference: GDAL 3.12.1, whose pole sectors differ here by design (see docs/testing.md).
-    fn warp_angular_area_row<T: crate::pixel::Pixel>(&self, c: &Chunk, k: &Kernel<T>, sink: &Sink, row: usize, out: &mut RowOut<'_>) {
+    fn warp_angular_area_row<T: crate::pixel::Pixel, O: WarpOut>(
+        &self,
+        c: &Chunk,
+        k: &Kernel<T>,
+        sink: &Sink,
+        row: usize,
+        out: &mut RowOut<'_, O>,
+    ) {
         let mut scratch = CornerBatch::default();
         let top = self.sum_corners(c, row, &mut scratch);
         let bottom = self.sum_corners(c, row + 1, &mut scratch);
@@ -5501,11 +5794,14 @@ impl WarpContext<'_> {
                     )
                 };
                 if let Some(value) = value {
-                    o[i] = sink.value(value, b);
+                    o[i] = sink.store(value, b);
                     found = true;
                 }
             }
             if found {
+                if let Some(w) = &mut out.written {
+                    w[i] = true;
+                }
                 sink.avoid_all(&mut out.bands, i);
                 if let Some(dd) = &mut out.dst_density {
                     dd[i] = 1.0f32;
@@ -5645,14 +5941,14 @@ impl WarpContext<'_> {
     /// is the level the warp reads; a pixel of an overview counts for the full-resolution pixels
     /// it stands for (`sum_scale`), so that the total is an estimate of the full resolution's. A
     /// pixel that overlaps no valid source pixel is left as it is.
-    fn warp_sum_row<T: crate::pixel::Pixel>(
+    fn warp_sum_row<T: crate::pixel::Pixel, O: WarpOut>(
         &self,
         c: &Chunk,
         k: &Kernel<T>,
         sink: &Sink,
         (top, bottom): (&CornerRow, &CornerRow),
         row: usize,
-        out: &mut RowOut<'_>,
+        out: &mut RowOut<'_, O>,
     ) {
         let (mut areas, mut sums) = (Vec::new(), vec![SumAcc::default(); out.bands.len()]);
         for i in 0..c.dw {
@@ -5705,7 +6001,7 @@ impl WarpContext<'_> {
     /// whether a valid source pixel was added ([`SumFootprint::add`]): partially transparent sums
     /// are composited over existing destination values before updating destination alpha, while
     /// opaque sums replace destination directly and pixels with no valid contribution are left as is.
-    fn store_sums(&self, sink: &Sink, sums: &[SumAcc], density: f32, out: &mut RowOut<'_>, i: usize) {
+    fn store_sums<O: WarpOut>(&self, sink: &Sink, sums: &[SumAcc], density: f32, out: &mut RowOut<'_, O>, i: usize) {
         let dst_d = dst_pixel_density(sink, out, i);
         let mut found = false;
         let mut wrote = false;
@@ -5722,15 +6018,18 @@ impl WarpContext<'_> {
                         } else {
                             let dst_w = (1.0 - df_density) * dst_d;
                             let sum_w = df_density + dst_w;
-                            (v * df_density + o[i] * dst_w) / sum_w
+                            (v * df_density + o[i].to_f64() * dst_w) / sum_w
                         };
-                        o[i] = sink.value(blended, b);
+                        o[i] = sink.store(blended, b);
                         wrote = true;
                     }
                 }
             }
         }
         if wrote {
+            if let Some(w) = &mut out.written {
+                w[i] = true;
+            }
             sink.avoid_all(&mut out.bands, i);
         }
         if found
@@ -5867,12 +6166,12 @@ struct Strip {
 /// Destination density for partial-alpha compositing at column `i`: the explicit destination alpha
 /// density when present, otherwise `0.0` for an invalid destination nodata pixel and `1.0` for a
 /// valid destination pixel (GDAL 3.13.3 `GDALWarpOperation::CreateKernelMask`).
-fn dst_pixel_density(sink: &Sink, out: &RowOut<'_>, i: usize) -> f64 {
+fn dst_pixel_density<O: WarpOut>(sink: &Sink, out: &RowOut<'_, O>, i: usize) -> f64 {
     if let Some(dd) = &out.dst_density {
         return dd[i] as f64;
     }
     let is_dst_nodata =
-        !out.bands.is_empty() && out.bands.iter().enumerate().all(|(b, o)| sink.nodata(b).is_some_and(|nd| is_nodata(o[i], nd)));
+        !out.bands.is_empty() && out.bands.iter().enumerate().all(|(b, o)| sink.nodata(b).is_some_and(|nd| is_nodata(o[i].to_f64(), nd)));
     if is_dst_nodata { 0.0 } else { 1.0 }
 }
 
@@ -6242,6 +6541,7 @@ fn floor_i(x: f64) -> i64 {
 }
 
 /// `x.ceil()`, as [`floor_i`].
+#[inline]
 fn ceil_i(x: f64) -> i64 {
     let x = x.clamp(-INTEGER_LIMIT, INTEGER_LIMIT);
     let t = x as i64;
@@ -6601,9 +6901,12 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
     /// reach and first-tap offset computed once for the chunk.
     fn new(src: &'a SrcData<'a, T>, win: Chunk, xscale: f64, yscale: f64, method: Resampling) -> Self {
         let radius = method.radius();
-        let xr = if xscale < 1.0 { (radius as f64 / xscale).ceil() as i64 } else { radius as i64 };
-        let yr = if yscale < 1.0 { (radius as f64 / yscale).ceil() as i64 } else { radius as i64 };
-        let first = ((radius + 1) % 2) as i64;
+        let xr = if xscale < 1.0 { ceil_i(radius as f64 / xscale) } else { radius as i64 };
+        let yr = if yscale < 1.0 { ceil_i(radius as f64 / yscale) } else { radius as i64 };
+        // GDAL's `GWKResample()` starts bilinear, cubic and cubic spline at `1 - reach`, where
+        // `-reach` would lie at distance `(reach + dx) * scale >= radius` (weight 0); Lanczos
+        // keeps `-reach` so `dx == 0` retains the boundary tap before trimming to `[-3, 3]`.
+        let first = if method == Resampling::Lanczos { 0 } else { 1 };
         Self { src, win, xscale, yscale, method, reach: (xr, yr), init: (first - xr, first - yr), periodic_x: false, has_alpha: false }
     }
 
@@ -6837,9 +7140,20 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
                 let (taps, ws) = (&data[start..start + nx], &wxs[..nx]);
                 match valid {
                     None => {
-                        for (v, wx) in taps.iter().zip(ws) {
-                            la += crate::pixel::Pixel::to_f64(*v) * wx;
-                            lw += wx;
+                        let (mut a0, mut a1, mut w0, mut w1) = (0.0, 0.0, 0.0, 0.0);
+                        let (t_pairs, t_rem) = taps.as_chunks::<2>();
+                        let (w_pairs, w_rem) = ws.as_chunks::<2>();
+                        for (&[t0, t1], &[wx0, wx1]) in t_pairs.iter().zip(w_pairs) {
+                            a0 += crate::pixel::Pixel::to_f64(t0) * wx0;
+                            a1 += crate::pixel::Pixel::to_f64(t1) * wx1;
+                            w0 += wx0;
+                            w1 += wx1;
+                        }
+                        la = a0 + a1;
+                        lw = w0 + w1;
+                        if let (&[t], &[w]) = (t_rem, w_rem) {
+                            la += crate::pixel::Pixel::to_f64(t) * w;
+                            lw += w;
                         }
                     }
                     Some(m) => {
@@ -6869,6 +7183,303 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             return None;
         }
         if !(0.99999..=1.00001).contains(&wsum) { Some(acc / wsum) } else { Some(acc) }
+    }
+
+    /// Unmasked multi-band [`Self::bilinear`]: computes tap coordinates and weights once per
+    /// output pixel, then samples every band.
+    #[inline(always)]
+    fn bilinear_unmasked<O: WarpOut>(&self, sx: f64, sy: f64, sink: &Sink, bands: &mut [&mut [O]], out_i: usize) -> bool {
+        let (w, h) = (self.win.sw as i64, self.win.sh as i64);
+        let mut ix = floor_i(sx - 0.5);
+        let mut iy = floor_i(sy - 0.5);
+        let mut rx = 1.5 - (sx - ix as f64);
+        let mut ry = 1.5 - (sy - iy as f64);
+        let (mut last_x, mut last_y) = (1, 1);
+        if ix == -1 && !self.periodic_x {
+            ix = 0;
+            rx = 1.0;
+            last_x = 0;
+        }
+        if iy == -1 {
+            iy = 0;
+            ry = 1.0;
+            last_y = 0;
+        }
+        let width = self.src.width as i64;
+        let row0 = (self.win.sy as i64 + iy - self.src.origin.1 as i64) * width + self.win.sx as i64 - self.src.origin.0 as i64;
+        let direct = sink.direct_out::<O>();
+        if last_x == 1 && last_y == 1 && ix >= 0 && ix + 1 < w && iy >= 0 && iy + 1 < h {
+            let (w00, w10, w01, w11) = (rx * ry, (1.0 - rx) * ry, rx * (1.0 - ry), (1.0 - rx) * (1.0 - ry));
+            let div = ((w00 + w10) + w01) + w11;
+            if div < 0.00001 {
+                return false;
+            }
+            let normalize = div != 1.0;
+            let i00 = (row0 + ix) as usize;
+            let i01 = (row0 + width + ix) as usize;
+            for (b, o) in bands.iter_mut().enumerate() {
+                let band = self.src.bands[b];
+                let r0 = &band[i00..i00 + 2];
+                let r1 = &band[i01..i01 + 2];
+                let acc = (T::to_f64(r0[0]) * w00 + T::to_f64(r0[1]) * w10) + (T::to_f64(r1[0]) * w01 + T::to_f64(r1[1]) * w11);
+                let v = if normalize { acc / div } else { acc };
+                o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+            }
+            return true;
+        }
+        let mut taps = [(0usize, 0.0f64); 4];
+        let mut ntaps = 0usize;
+        let mut div = 0.0;
+        for (dx, dy, m) in [(0, 0, rx * ry), (1, 0, (1.0 - rx) * ry), (0, 1, rx * (1.0 - ry)), (1, 1, (1.0 - rx) * (1.0 - ry))] {
+            if dx > last_x || dy > last_y {
+                continue;
+            }
+            let (x, y) = (self.column(ix + dx), iy + dy);
+            if x >= 0 && x < w && y >= 0 && y < h {
+                taps[ntaps] = ((row0 + dy * width + x) as usize, m);
+                ntaps += 1;
+                div += m;
+            }
+        }
+        if div < 0.00001 {
+            return false;
+        }
+        let normalize = div != 1.0;
+        for (b, o) in bands.iter_mut().enumerate() {
+            let band = self.src.bands[b];
+            let mut acc = 0.0;
+            for &(idx, m) in &taps[..ntaps] {
+                acc += T::to_f64(band[idx]) * m;
+            }
+            let v = if normalize { acc / div } else { acc };
+            o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+        }
+        true
+    }
+
+    /// Unmasked multi-band [`Self::cubic`]: computes the 4×4 weights once per output pixel,
+    /// falling back to [`Self::bilinear_unmasked`] at the window edges.
+    #[inline(always)]
+    fn cubic_unmasked<O: WarpOut>(&self, sx: f64, sy: f64, sink: &Sink, bands: &mut [&mut [O]], out_i: usize) -> bool {
+        let ix = floor_i(sx - 0.5);
+        let iy = (sy - 0.5) as i64;
+        if (!self.periodic_x && (ix - 1 < 0 || ix + 2 >= self.win.sw as i64)) || iy - 1 < 0 || iy + 2 >= self.win.sh as i64 {
+            return self.bilinear_unmasked(sx, sy, sink, bands, out_i);
+        }
+        let weights = |x: f64| {
+            let half = 0.5 * x;
+            let three = 3.0 * x;
+            let half2 = half * x;
+            [half * (-1.0 + x * (2.0 - x)), 1.0 + half2 * (-5.0 + three), half * (1.0 + x * (4.0 - three)), half2 * (-1.0 + x)]
+        };
+        let cx = weights(sx - 0.5 - ix as f64);
+        let cy = weights(sy - 0.5 - iy as f64);
+        let direct = sink.direct_out::<O>();
+        if !self.periodic_x {
+            let stride = self.src.width;
+            let base = self.index((ix - 1) as usize, (iy - 1) as usize);
+            let span = 3 * stride + 4;
+            for (b, o) in bands.iter_mut().enumerate() {
+                let win = &self.src.bands[b][base..base + span];
+                let v = convolve_2d(win, stride, &cx, &cy);
+                o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+            }
+            return true;
+        }
+        let cols: [usize; 4] = std::array::from_fn(|i| self.column(ix - 1 + i as i64) as usize);
+        let rows: [usize; 4] = std::array::from_fn(|j| self.index(0, (iy - 1 + j as i64) as usize));
+        for (b, o) in bands.iter_mut().enumerate() {
+            let data = self.src.bands[b];
+            let mut r = [0.0; 4];
+            for j in 0..4 {
+                let line = rows[j];
+                r[j] = (T::to_f64(data[line + cols[0]]) * cx[0] + T::to_f64(data[line + cols[1]]) * cx[1])
+                    + (T::to_f64(data[line + cols[2]]) * cx[2] + T::to_f64(data[line + cols[3]]) * cx[3]);
+            }
+            let v = (cy[0] * r[0] + cy[1] * r[1]) + (cy[2] * r[2] + cy[3] * r[3]);
+            o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+        }
+        true
+    }
+
+    /// Unmasked multi-band [`Self::general`]: computes the tap bounds, separable weights and
+    /// weight sum once per output pixel, then accumulates every band from those weights.
+    #[inline]
+    fn general_unmasked_with<O: WarpOut>(
+        &self,
+        sx: f64,
+        sy: f64,
+        sink: &Sink,
+        bands: &mut [&mut [O]],
+        out_i: usize,
+        weight: impl Fn(f64) -> f64,
+    ) -> bool {
+        let ((xr, yr), (init_x, init_y)) = (self.reach, self.init);
+        let ix = floor_i(sx - 0.5);
+        let iy = floor_i(sy - 0.5);
+        let dx = sx - 0.5 - ix as f64;
+        let dy = sy - 0.5 - iy as f64;
+        let (w, h) = (self.win.sw as i64, self.win.sh as i64);
+        let (mut j0, mut j1) = (init_y, yr);
+        if iy + j0 < 0 {
+            j0 = -iy;
+        }
+        if iy + j1 >= h {
+            j1 = h - iy - 1;
+        }
+        let (mut i0, mut i1) = (init_x, xr);
+        if !self.periodic_x && ix + i0 < 0 {
+            i0 = -ix;
+        }
+        if !self.periodic_x && ix + i1 >= w {
+            i1 = w - ix - 1;
+        }
+        if self.method == Resampling::Lanczos {
+            let (fx, fy) = (self.xscale.min(1.0), self.yscale.min(1.0));
+            while (i0 as f64 - dx) * fx < -3.0 {
+                i0 += 1;
+            }
+            while (i1 as f64 - dx) * fx > 3.0 {
+                i1 -= 1;
+            }
+            while (j0 as f64 - dy) * fy < -3.0 {
+                j0 += 1;
+            }
+            while (j1 as f64 - dy) * fy > 3.0 {
+                j1 -= 1;
+            }
+        }
+        let nx = (i1 - i0 + 1).max(0) as usize;
+        let ny = (j1 - j0 + 1).max(0) as usize;
+        if nx == 0 || ny == 0 {
+            return false;
+        }
+        let wfn = |d: f64, s: f64| if s < 1.0 { weight(d * s) } else { weight(d) };
+        if !self.periodic_x && nx <= 8 && ny <= 8 {
+            // Keep the common small footprint in 64-byte arrays (no 1 KB stack zeroing per pixel).
+            let mut wxs = [0.0f64; 8];
+            let mut wys = [0.0f64; 8];
+            for (n, w) in wxs[..nx].iter_mut().enumerate() {
+                *w = wfn((i0 + n as i64) as f64 - dx, self.xscale);
+            }
+            for (n, w) in wys[..ny].iter_mut().enumerate() {
+                *w = wfn((j0 + n as i64) as f64 - dy, self.yscale);
+            }
+            return self.apply_unmasked_weights(ix + i0, iy + j0, &wxs[..nx], &wys[..ny], sink, bands, out_i);
+        }
+        if !self.periodic_x && nx <= 64 && ny <= 64 {
+            let mut wxs = [0.0f64; 64];
+            let mut wys = [0.0f64; 64];
+            for (n, w) in wxs[..nx].iter_mut().enumerate() {
+                *w = wfn((i0 + n as i64) as f64 - dx, self.xscale);
+            }
+            for (n, w) in wys[..ny].iter_mut().enumerate() {
+                *w = wfn((j0 + n as i64) as f64 - dy, self.yscale);
+            }
+            return self.apply_unmasked_weights(ix + i0, iy + j0, &wxs[..nx], &wys[..ny], sink, bands, out_i);
+        }
+        let mut found = false;
+        for (b, o) in bands.iter_mut().enumerate() {
+            if let Some(v) = self.general_with(b, sx, sy, &weight) {
+                o[out_i] = sink.store(v, b);
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// Convolves every band of an unmasked pixel from precomputed separable weights `wxs` and `wys`
+    /// starting at window offset `(x0, y0)`, storing into column `out_i` of `bands`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_unmasked_weights<O: WarpOut>(
+        &self,
+        x0: i64,
+        y0: i64,
+        wxs: &[f64],
+        wys: &[f64],
+        sink: &Sink,
+        bands: &mut [&mut [O]],
+        out_i: usize,
+    ) -> bool {
+        // For finite integer sources, leading/trailing zero-weight taps cannot affect the sum
+        // (`finite * 0.0 == 0.0`), while float sources retain GDAL's NaN propagation.
+        let (mut x_off, mut x_len) = (0usize, wxs.len());
+        let (mut y_off, mut y_len) = (0usize, wys.len());
+        if T::ALWAYS_FINITE {
+            while x_len > 0 && wxs[x_off] == 0.0 {
+                x_off += 1;
+                x_len -= 1;
+            }
+            while x_len > 0 && wxs[x_off + x_len - 1] == 0.0 {
+                x_len -= 1;
+            }
+            while y_len > 0 && wys[y_off] == 0.0 {
+                y_off += 1;
+                y_len -= 1;
+            }
+            while y_len > 0 && wys[y_off + y_len - 1] == 0.0 {
+                y_len -= 1;
+            }
+            if x_len == 0 || y_len == 0 {
+                return false;
+            }
+        }
+        let ws_x = &wxs[x_off..x_off + x_len];
+        let ws_y = &wys[y_off..y_off + y_len];
+        let mut wx_sum = 0.0;
+        for &wx in ws_x {
+            wx_sum += wx;
+        }
+        let mut wsum = 0.0;
+        for &wy in ws_y {
+            wsum += wx_sum * wy;
+        }
+        if wsum < 0.000001 {
+            return false;
+        }
+        let normalize = !(0.99999..=1.00001).contains(&wsum);
+        let stride = self.src.width;
+        let base = self.index(x0 as usize + x_off, y0 as usize + y_off);
+        let span = (y_len - 1) * stride + x_len;
+        let direct = sink.direct_out::<O>();
+        // Match the common downsampling tap sizes once outside the band loop so weights stay in
+        // registers across all bands with zero per-band or per-row length dispatch.
+        macro_rules! fixed_bands {
+            ($conv:ident, $wx:expr, $wy:expr) => {{
+                let wx = $wx;
+                let wy = $wy;
+                if direct {
+                    for (b, o) in bands.iter_mut().enumerate() {
+                        let acc = $conv(&self.src.bands[b][base..base + span], stride, wx, wy);
+                        let v = if normalize { acc / wsum } else { acc };
+                        o[out_i] = O::warp_round_from(v);
+                    }
+                } else {
+                    for (b, o) in bands.iter_mut().enumerate() {
+                        let acc = $conv(&self.src.bands[b][base..base + span], stride, wx, wy);
+                        let v = if normalize { acc / wsum } else { acc };
+                        o[out_i] = O::from_sink(sink.value(v, b));
+                    }
+                }
+                return true;
+            }};
+        }
+        match (ws_x, ws_y) {
+            (&[x0, x1, x2], &[y0, y1, y2]) => fixed_bands!(convolve_3x3, [x0, x1, x2], [y0, y1, y2]),
+            (&[x0, x1, x2, x3], &[y0, y1, y2]) => fixed_bands!(convolve_4x3, [x0, x1, x2, x3], [y0, y1, y2]),
+            (&[x0, x1, x2], &[y0, y1, y2, y3]) => fixed_bands!(convolve_3x4, [x0, x1, x2], [y0, y1, y2, y3]),
+            (&[x0, x1, x2, x3], &[y0, y1, y2, y3]) => fixed_bands!(convolve_4x4, [x0, x1, x2, x3], [y0, y1, y2, y3]),
+            _ => {
+                for (b, o) in bands.iter_mut().enumerate() {
+                    let win = &self.src.bands[b][base..base + span];
+                    let acc = convolve_2d(win, stride, ws_x, ws_y);
+                    let v = if normalize { acc / wsum } else { acc };
+                    o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+                }
+                true
+            }
+        }
     }
 
     /// [`Self::bilinear`] returning `(value, density)` when `src.density` is present
@@ -7062,6 +7673,109 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
             return None;
         }
         if !(0.99999..=1.00001).contains(&wsum) { Some((acc / wsum, d_acc / wsum)) } else { Some((acc, d_acc)) }
+    }
+}
+
+#[inline(always)]
+fn dot3<T: crate::pixel::Pixel>(s: &[T], wx: [f64; 3]) -> f64 {
+    (T::to_f64(s[0]) * wx[0] + T::to_f64(s[1]) * wx[1]) + T::to_f64(s[2]) * wx[2]
+}
+
+#[inline(always)]
+fn dot4<T: crate::pixel::Pixel>(s: &[T], wx: [f64; 4]) -> f64 {
+    (T::to_f64(s[0]) * wx[0] + T::to_f64(s[1]) * wx[1]) + (T::to_f64(s[2]) * wx[2] + T::to_f64(s[3]) * wx[3])
+}
+
+#[inline(always)]
+fn convolve_3x3<T: crate::pixel::Pixel>(win: &[T], stride: usize, wx: [f64; 3], wy: [f64; 3]) -> f64 {
+    (dot3(&win[..3], wx) * wy[0] + dot3(&win[stride..stride + 3], wx) * wy[1]) + dot3(&win[2 * stride..2 * stride + 3], wx) * wy[2]
+}
+
+#[inline(always)]
+fn convolve_4x3<T: crate::pixel::Pixel>(win: &[T], stride: usize, wx: [f64; 4], wy: [f64; 3]) -> f64 {
+    (dot4(&win[..4], wx) * wy[0] + dot4(&win[stride..stride + 4], wx) * wy[1]) + dot4(&win[2 * stride..2 * stride + 4], wx) * wy[2]
+}
+
+#[inline(always)]
+fn convolve_3x4<T: crate::pixel::Pixel>(win: &[T], stride: usize, wx: [f64; 3], wy: [f64; 4]) -> f64 {
+    (dot3(&win[..3], wx) * wy[0] + dot3(&win[stride..stride + 3], wx) * wy[1])
+        + (dot3(&win[2 * stride..2 * stride + 3], wx) * wy[2] + dot3(&win[3 * stride..3 * stride + 3], wx) * wy[3])
+}
+
+#[inline(always)]
+fn convolve_4x4<T: crate::pixel::Pixel>(win: &[T], stride: usize, wx: [f64; 4], wy: [f64; 4]) -> f64 {
+    (dot4(&win[..4], wx) * wy[0] + dot4(&win[stride..stride + 4], wx) * wy[1])
+        + (dot4(&win[2 * stride..2 * stride + 4], wx) * wy[2] + dot4(&win[3 * stride..3 * stride + 4], wx) * wy[3])
+}
+
+/// Weighted dot product of one source row slice with `ws` (same length), splitting the sum into
+/// two independent FP accumulator chains and unrolling the common downsampling tap counts.
+#[inline(always)]
+fn dot_taps<T: crate::pixel::Pixel>(taps: &[T], ws: &[f64]) -> f64 {
+    match (taps, ws) {
+        ([t0, t1, t2], [w0, w1, w2]) => (T::to_f64(*t0) * *w0 + T::to_f64(*t1) * *w1) + T::to_f64(*t2) * *w2,
+        ([t0, t1, t2, t3], [w0, w1, w2, w3]) => {
+            (T::to_f64(*t0) * *w0 + T::to_f64(*t1) * *w1) + (T::to_f64(*t2) * *w2 + T::to_f64(*t3) * *w3)
+        }
+        ([t0, t1], [w0, w1]) => T::to_f64(*t0) * *w0 + T::to_f64(*t1) * *w1,
+        ([t0], [w0]) => T::to_f64(*t0) * *w0,
+        _ => {
+            let (mut a0, mut a1) = (0.0, 0.0);
+            let (t_pairs, t_rem) = taps.as_chunks::<2>();
+            let (w_pairs, w_rem) = ws.as_chunks::<2>();
+            for (&[t0, t1], &[w0, w1]) in t_pairs.iter().zip(w_pairs) {
+                a0 += T::to_f64(t0) * w0;
+                a1 += T::to_f64(t1) * w1;
+            }
+            let mut sum = a0 + a1;
+            if let (&[t], &[w]) = (t_rem, w_rem) {
+                sum += T::to_f64(t) * w;
+            }
+            sum
+        }
+    }
+}
+
+/// Separable 2D convolution of `win` (starting at tap `(0, 0)`, row stride `stride`) with column
+/// weights `ws_x` and row weights `ws_y`, using split accumulator chains.
+#[inline(always)]
+fn convolve_2d<T: crate::pixel::Pixel>(win: &[T], stride: usize, ws_x: &[f64], ws_y: &[f64]) -> f64 {
+    let nx = ws_x.len();
+    match ws_y {
+        [wy0, wy1, wy2] => {
+            let r0 = dot_taps(&win[..nx], ws_x) * *wy0;
+            let r1 = dot_taps(&win[stride..stride + nx], ws_x) * *wy1;
+            let r2 = dot_taps(&win[2 * stride..2 * stride + nx], ws_x) * *wy2;
+            (r0 + r1) + r2
+        }
+        [wy0, wy1, wy2, wy3] => {
+            let r0 = dot_taps(&win[..nx], ws_x) * *wy0;
+            let r1 = dot_taps(&win[stride..stride + nx], ws_x) * *wy1;
+            let r2 = dot_taps(&win[2 * stride..2 * stride + nx], ws_x) * *wy2;
+            let r3 = dot_taps(&win[3 * stride..3 * stride + nx], ws_x) * *wy3;
+            (r0 + r1) + (r2 + r3)
+        }
+        [wy0, wy1] => {
+            let r0 = dot_taps(&win[..nx], ws_x) * *wy0;
+            let r1 = dot_taps(&win[stride..stride + nx], ws_x) * *wy1;
+            r0 + r1
+        }
+        [wy0] => dot_taps(&win[..nx], ws_x) * *wy0,
+        _ => {
+            let (mut acc0, mut acc1) = (0.0, 0.0);
+            let mut row = 0;
+            let (wy_pairs, wy_rem) = ws_y.as_chunks::<2>();
+            for &[wy0, wy1] in wy_pairs {
+                acc0 += dot_taps(&win[row..row + nx], ws_x) * wy0;
+                acc1 += dot_taps(&win[row + stride..row + stride + nx], ws_x) * wy1;
+                row += 2 * stride;
+            }
+            let mut acc = acc0 + acc1;
+            if let &[wy] = wy_rem {
+                acc += dot_taps(&win[row..row + nx], ws_x) * wy;
+            }
+            acc
+        }
     }
 }
 
@@ -7299,9 +8013,6 @@ fn avoids_nodata(t: DataType, r: Resampling, dst_nodata: Option<f64>, bands: usi
 }
 
 // ─── A grid warped region by region, as GDAL's warped VRT ───────────────────────────────────────
-
-/// Marks the output values no source pixel reached (a NaN no warped value carries).
-const UNWRITTEN: u64 = 0x7ff4_7465_7272_696f;
 
 /// Pixels borrowed from their owner, in one of the types of [`RasterData`]: the bands of a source
 /// window that [`RegionWarp::warp`] reads where they are, `width * height` values per band, band
@@ -7737,8 +8448,10 @@ impl RegionWarp {
         }
         let bands = self.src_nodata.len();
         let n = dw * dh;
+        let fill = warp_round(init, self.out_type);
+        let mut out = RasterData::new_filled(self.out_type, n * bands, fill);
+        let mut written = vec![false; n];
         let mut ctx = self.context();
-        let mut staged: Vec<Vec<f64>> = vec![vec![f64::from_bits(UNWRITTEN); n]; bands];
         if let Some((sx, sy, sw, sh, _, raw_w, raw_h)) = self.source_window_full(&ctx, region)
             && sw > 0
             && sh > 0
@@ -7771,23 +8484,58 @@ impl RegionWarp {
             // The working type here is the output type, not the source's: nearest values of
             // another type are still rounded and clamped by `Sink::value`.
             sink.keeps_source_values &= data.data_type() == self.out_type;
-            with_ref!(data, v => {
-                let typed: Vec<&[_]> = (0..bands).map(|b| &v[b * sn..(b + 1) * sn]).collect();
-                let src = SrcData { bands: &typed, valid: &valid, density: None, alpha_valid: None, shared_valid: None, width: sw, origin: (sx, sy) };
-                ctx.warp_chunk(&chunk, &src, &sink, chunk_rows(&mut staged, None, dw, &Chunk { dx: 0, dy: 0, ..chunk }));
-            });
+            if data.data_type() == self.out_type {
+                // Write directly into `out` in its own type, skipping an `f64` staging buffer and
+                // second conversion pass.
+                macro_rules! warp_same_type {
+                    ($($variant:ident),*) => {
+                        match (data, &mut out) {
+                            $(
+                                (RasterDataRef::$variant(v), RasterData::$variant(dst)) => {
+                                    let typed: Vec<&[_]> = (0..bands).map(|b| &v[b * sn..(b + 1) * sn]).collect();
+                                    let src = SrcData {
+                                        bands: &typed,
+                                        valid: &valid,
+                                        density: None,
+                                        alpha_valid: None,
+                                        shared_valid: None,
+                                        width: sw,
+                                        origin: (sx, sy),
+                                    };
+                                    let rows = flat_chunk_rows(dst, &mut written, dw, dh, bands);
+                                    ctx.warp_chunk(&chunk, &src, &sink, rows);
+                                }
+                            )*
+                            _ => unreachable!("source and output data types matched"),
+                        }
+                    };
+                }
+                warp_same_type!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64);
+            } else {
+                let mut staged: Vec<Vec<f64>> = vec![vec![fill; n]; bands];
+                with_ref!(data, v => {
+                    let typed: Vec<&[_]> = (0..bands).map(|b| &v[b * sn..(b + 1) * sn]).collect();
+                    let src = SrcData {
+                        bands: &typed,
+                        valid: &valid,
+                        density: None,
+                        alpha_valid: None,
+                        shared_valid: None,
+                        width: sw,
+                        origin: (sx, sy),
+                    };
+                    ctx.warp_chunk(&chunk, &src, &sink, chunk_rows(&mut staged, None, Some(&mut written), dw, &Chunk { dx: 0, dy: 0, ..chunk }));
+                });
+                crate::pixel::with_data!(&mut out, v => {
+                    for (b, band) in staged.iter().enumerate() {
+                        for (o, x) in v[b * n..(b + 1) * n].iter_mut().zip(band) {
+                            *o = *x as _;
+                        }
+                    }
+                });
+            }
             sink.finish();
         }
-        let fill = warp_round(init, self.out_type);
-        let written: Vec<bool> = (0..n).map(|i| staged.iter().any(|b| b[i].to_bits() != UNWRITTEN)).collect();
-        let mut out = RasterData::new_filled(self.out_type, n * bands, 0.0);
-        crate::pixel::with_data!(&mut out, v => {
-            for (b, band) in staged.iter().enumerate() {
-                for (o, x) in v[b * n..(b + 1) * n].iter_mut().zip(band) {
-                    *o = (if x.to_bits() == UNWRITTEN { fill } else { *x }) as _;
-                }
-            }
-        });
         Ok((out, written))
     }
 
@@ -12099,6 +12847,206 @@ mod tests {
             let k = Kernel::new(&src, win, xscale, yscale, Resampling::Bilinear);
             assert_eq!(2 * k.reach.0 + 1, columns);
             assert_eq!(k.general(0, sx, sy).map(f64::to_bits), Some(per_tap(xscale).to_bits()), "{columns} columns");
+        }
+    }
+
+    /// Bilinear downsampling starts at `1 - reach` (matching GDAL 3.12/3.13's `GWKResample()`),
+    /// so a non-finite pixel at the zero-weight `-reach` row or column does not poison the output.
+    #[test]
+    fn bilinear_downsampling_ignores_zero_weight_leading_row_and_column() {
+        let (width, height) = (12, 12);
+        let mut data = vec![100.0f32; width * height];
+        // For sx = sy = 5.5, ix = iy = 5, dx = dy = 0.0. At scale = 0.5 or 0.6, reach = 2,
+        // so `-reach` is row/col 3 (weight 0), while `1 - reach` starts at row/col 4.
+        for c in 0..width {
+            data[3 * width + c] = f32::NAN;
+        }
+        for r in 0..height {
+            data[r * width + 3] = f32::INFINITY;
+        }
+        let bands = [data.as_slice()];
+        let masks = [None];
+        let src = SrcData { bands: &bands, valid: &masks, density: None, alpha_valid: None, shared_valid: None, width, origin: (0, 0) };
+        let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 0, sy: 0, sw: width, sh: height, raw_w: width as f64, raw_h: height as f64 };
+        for scale in [0.5, 0.6, 0.64] {
+            let k = Kernel::new(&src, win, scale, scale, Resampling::Bilinear);
+            assert_eq!(k.init, (1 - k.reach.0, 1 - k.reach.1));
+            for (sx, sy) in [(5.5, 5.5), (5.8, 5.9), (6.2, 5.7)] {
+                let v = k.general(0, sx, sy).unwrap();
+                assert!(v.is_finite() && (v - 100.0).abs() < 1e-12, "scale={scale} ({sx},{sy}): {v}");
+            }
+        }
+        let k_lanczos = Kernel::new(&src, win, 0.5, 0.5, Resampling::Lanczos);
+        assert_eq!(k_lanczos.init, (-k_lanczos.reach.0, -k_lanczos.reach.1));
+    }
+
+    /// The unmasked multi-band kernels (bilinear, cubic, cubic spline, Lanczos, both upsampling
+    /// and downsampling across narrow and wide footprints) match the per-band masked path when
+    /// every source pixel is valid.
+    #[test]
+    fn unmasked_multiband_kernels_match_per_band_kernels() {
+        let srs = SpatialRef::from_epsg(32611).unwrap();
+        let (sw, sh, bands) = (48, 48, 4);
+        let src_gt = [380_000.0, 1.0, 0.0, 3_770_000.0, 0.0, -1.0];
+        let make_u8 = |w: usize, h: usize| -> RasterData {
+            let mut v = Vec::with_capacity(bands * w * h);
+            for b in 0..bands {
+                for y in 0..h {
+                    for x in 0..w {
+                        v.push(((x * 7 + y * 13 + b * 41 + (x ^ y) * 3) % 256) as u8);
+                    }
+                }
+            }
+            RasterData::U8(v)
+        };
+        let make_i16 = |w: usize, h: usize| -> RasterData {
+            let mut v = Vec::with_capacity(bands * w * h);
+            for b in 0..bands {
+                for y in 0..h {
+                    for x in 0..w {
+                        v.push((((x * 37 + y * 53 + b * 101) % 2000) as i16) - 1000);
+                    }
+                }
+            }
+            RasterData::I16(v)
+        };
+        let make_f32 = |w: usize, h: usize| -> RasterData {
+            let mut v = Vec::with_capacity(bands * w * h);
+            for b in 0..bands {
+                for y in 0..h {
+                    for x in 0..w {
+                        v.push((x as f32 * 0.37 + y as f32 * 0.71 - b as f32 * 11.25).sin() * 100.0);
+                    }
+                }
+            }
+            RasterData::F32(v)
+        };
+        let cases = [
+            // 1.56x downsampling (3x3 / 4x4 bilinear), 2x, 4x, >8-tap (10x), and upsampling.
+            (31, 31, 1.55),
+            (24, 24, 2.0),
+            (12, 12, 4.0),
+            (5, 5, 9.6),
+            (60, 60, 0.8),
+        ];
+        for method in [Resampling::Bilinear, Resampling::Cubic, Resampling::CubicSpline, Resampling::Lanczos] {
+            for (dw, dh, px) in cases {
+                let dst_gt = [380_000.3, px, 0.0, 3_770_000.0 - 0.2, 0.0, -px];
+                for dt in [DataType::U8, DataType::I16, DataType::F32] {
+                    let rw = RegionWarp::new((sw, sh), src_gt, &srs, &srs, dst_gt, method, 0.125, dt, vec![None; bands], None).unwrap();
+                    let region = (0, 0, dw, dh);
+                    let win = rw.source_window(region).unwrap();
+                    let data = match dt {
+                        DataType::U8 => make_u8(win.2, win.3),
+                        DataType::I16 => make_i16(win.2, win.3),
+                        DataType::F32 => make_f32(win.2, win.3),
+                        _ => unreachable!(),
+                    };
+                    let all_valid = vec![true; win.2 * win.3];
+                    let (unmasked, w_unmasked) = rw.warp(region, win, &data, None, 0.0, false).unwrap();
+                    let (masked, w_masked) = rw.warp(region, win, &data, Some(&all_valid), 0.0, false).unwrap();
+                    assert_eq!(w_unmasked, w_masked, "{method:?} {dt:?} scale={px}");
+                    let a = unmasked.to_f64_vec();
+                    let b = masked.to_f64_vec();
+                    assert_eq!(a.len(), b.len());
+                    // Compare continuous f64 values first when integer rounding sits on a `.5`
+                    // boundary where split-accumulator FP reassociation can flip by 1 ULP.
+                    let rw_f64 =
+                        RegionWarp::new((sw, sh), src_gt, &srs, &srs, dst_gt, method, 0.125, DataType::F64, vec![None; bands], None)
+                            .unwrap();
+                    let (ref_unmasked, _) = rw_f64.warp(region, win, &data, None, 0.0, false).unwrap();
+                    let (ref_masked, _) = rw_f64.warp(region, win, &data, Some(&all_valid), 0.0, false).unwrap();
+                    let ra = ref_unmasked.to_f64_vec();
+                    let rb = ref_masked.to_f64_vec();
+                    for (idx, ((&x, &y), (&fx, &fy))) in a.iter().zip(&b).zip(ra.iter().zip(&rb)).enumerate() {
+                        assert!(
+                            (fx - fy).abs() <= 1e-11 * fx.abs().max(1.0),
+                            "{method:?} {dt:?} scale={px} idx={idx}: f64 unmasked={fx}, masked={fy}"
+                        );
+                        if dt == DataType::F32 {
+                            assert!((x - y).abs() <= 1e-4, "{method:?} {dt:?} scale={px} idx={idx}: unmasked={x}, masked={y}");
+                        } else if x != y {
+                            let near_half = ((fy + 0.5) - (fy + 0.5).round()).abs() < 1e-11;
+                            assert!(
+                                near_half && (x - y).abs() == 1.0,
+                                "{method:?} {dt:?} scale={px} idx={idx}: unmasked={x}, masked={y}, f64=({fx}, {fy})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Direct typed `WarpOut::warp_round_from` matches `warp_round(v, dt) as T` across every
+    /// output type, and `RegionWarp::warp` tracks unwritten pixels and avoids nodata identically
+    /// when writing directly without `f64` staging.
+    #[test]
+    fn region_warp_direct_typed_output_matches_staged_and_tracks_written() {
+        let edge_values = [
+            f64::NAN,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            -1e12,
+            -32768.5,
+            -128.5,
+            -128.0,
+            -2.6,
+            -2.5,
+            -0.5,
+            -0.4,
+            -0.0,
+            0.0,
+            0.49999999999999994,
+            0.5,
+            127.0,
+            127.6,
+            254.5,
+            255.0,
+            255.6,
+            65535.0,
+            65536.0,
+            4294967295.0,
+            4294967296.0,
+            (1u64 << 52) as f64 + 1.0,
+        ];
+        macro_rules! check_warp_out {
+            ($($t:ty => $dt:ident),*) => {$(
+                for v in edge_values {
+                    let got = crate::pixel::Pixel::to_f64(<$t as WarpOut>::warp_round_from(v));
+                    let want = crate::pixel::Pixel::to_f64(warp_round(v, DataType::$dt) as $t);
+                    if want.is_nan() {
+                        assert!(got.is_nan(), "{} {v}: got {got}, want NaN", stringify!($t));
+                    } else {
+                        assert_eq!(got.to_bits(), want.to_bits(), "{} {v}: got {got}, want {want}", stringify!($t));
+                    }
+                }
+            )*};
+        }
+        check_warp_out!(u8 => U8, i8 => I8, u16 => U16, i16 => I16, u32 => U32, i32 => I32, u64 => U64, i64 => I64, f32 => F32, f64 => F64);
+
+        // Partial coverage: destination extends past the source on all sides so both written and
+        // unwritten pixels appear, with `init` preserved on unwritten pixels and `avoid_all_nodata`
+        // moving written all-nodata pixels off nodata.
+        let srs = SpatialRef::from_epsg(32611).unwrap();
+        let src_gt = [100.0, 1.0, 0.0, 200.0, 0.0, -1.0];
+        let dst_gt = [98.0, 1.5, 0.0, 202.0, 0.0, -1.5];
+        let rw = RegionWarp::new((8, 8), src_gt, &srs, &srs, dst_gt, Resampling::Bilinear, 0.125, DataType::U8, vec![None; 2], Some(42.0))
+            .unwrap();
+        let region = (0, 0, 8, 8);
+        let win = rw.source_window(region).unwrap();
+        let data = RasterData::U8(vec![42u8; 2 * win.2 * win.3]);
+        // Direct same-type path (U8 -> U8) vs staged differing-type path (U16 -> U8).
+        let data_u16 = RasterData::U16(vec![42u16; 2 * win.2 * win.3]);
+        let (direct_out, direct_written) = rw.warp(region, win, &data, None, 42.0, false).unwrap();
+        let (staged_out, staged_written) = rw.warp(region, win, &data_u16, None, 42.0, false).unwrap();
+        assert_eq!(direct_written, staged_written);
+        assert!(direct_written.iter().any(|&w| w) && direct_written.iter().any(|&w| !w));
+        assert_eq!(direct_out.to_f64_vec(), staged_out.to_f64_vec());
+        // Written pixels moved off dst_nodata 42 -> 41; unwritten pixels kept init 42.
+        let vals = direct_out.to_f64_vec();
+        for (i, &w) in direct_written.iter().enumerate() {
+            assert_eq!(vals[i], if w { 41.0 } else { 42.0 }, "pixel {i}");
         }
     }
 
