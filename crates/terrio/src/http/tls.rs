@@ -115,6 +115,8 @@ fn detect_provider() -> Provider {
 }
 
 /// ring, on the architectures graviola does not support.
+// rustls 0.23.48 deprecated `ring::default_provider` ("no support for post-quantum algorithms");
+// keep it here for non-x86_64/aarch64 targets where graviola is unavailable.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[allow(deprecated)]
 fn detect_provider() -> Provider {

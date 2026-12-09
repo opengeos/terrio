@@ -192,8 +192,9 @@ tempfile.workspace = true
 rustls-graviola = { workspace = true, optional = true }
 
 # Elsewhere (no release is built for these), HTTPS with `ring`, which needs a C compiler.
+# `ureq` already inherits `rustls-no-provider` and `rustls-webpki-roots` from the workspace;
+# do not enable ureq's `rustls` feature here, which pulls in `aws-lc-rs`/`aws-lc-sys` (CMake).
 [target.'cfg(all(not(target_family = "wasm"), not(any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
-ureq = { workspace = true, optional = true, features = ["rustls"] }
 rustls = { workspace = true, optional = true, features = ["ring"] }
 
 [target.'cfg(unix)'.dependencies]
