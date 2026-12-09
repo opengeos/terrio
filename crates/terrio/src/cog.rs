@@ -7573,6 +7573,19 @@ mod tests {
     }
 
     #[test]
+    fn band_nodata_for_type_is_none_for_a_float32_tiff_tag_beyond_float32() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("beyond.tif");
+        let ds = typed_nodata_raster(2, 1, 1, DataType::F32, Some(1e39), 1.);
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &Default::default()).unwrap();
+        let r = LazyRaster::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(r.band_nodata(1), Some(1e39), "the declaration is kept");
+        assert_eq!(r.band_nodata_for_type(1, None), None, "not the infinity it would round to");
+        assert_eq!(r.level_band_nodata_for_type(&[1], None), vec![None]);
+        assert_eq!(r.band_nodata_f32(1, None), None);
+    }
+
+    #[test]
     fn band_nodata_for_type_rounds_an_overviews_float32_nodata() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("float32_overviews.tif");
