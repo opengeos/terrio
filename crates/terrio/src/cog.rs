@@ -2521,7 +2521,7 @@ impl LazyRaster {
                     }
                 }
                 if self.data_type() == DataType::F32 {
-                    *value = value.map(|v| f64::from(v as f32));
+                    *value = value.and_then(|v| nodata_for_data_type(v, DataType::F32));
                 }
             }
         }
@@ -4633,7 +4633,7 @@ const STRIP_ROWS_BYTES: usize = 8 << 20;
 /// A declared nodata value as a sample of `dt` holds it: for Float32, rounded to Float32, and
 /// `None` for a finite value beyond the Float32 range (which would round to an infinity, a real
 /// pixel value); for Float64, unchanged; for an integer type, only an integer the type holds.
-pub(crate) fn nodata_for_data_type(value: f64, dt: DataType) -> Option<f64> {
+fn nodata_for_data_type(value: f64, dt: DataType) -> Option<f64> {
     match dt {
         DataType::F32 => {
             let held = value as f32;
@@ -7524,15 +7524,28 @@ mod tests {
         }
     }
 
-    #[test]
-    fn band_nodata_for_type_rounds_float32_and_checks_integers() {
-        let grid = |width, height| crate::ops::Grid { width, height, geo_transform: [0., 1., 0., 4., 0., -1.] };
+    fn typed_nodata_grid(width: usize, height: usize) -> crate::ops::Grid {
+        crate::ops::Grid { width, height, geo_transform: [0., 1., 0., 4., 0., -1.] }
+    }
+
+    fn typed_nodata_raster(width: usize, height: usize, bands: usize, dt: DataType, nodata: Option<f64>, fill: f64) -> RasterDataset {
         let srs = crate::crs::SpatialRef::default();
+        crate::ops::build_raster(
+            typed_nodata_grid(width, height),
+            vec![vec![fill; width * height]; bands],
+            dt,
+            nodata,
+            &srs,
+            crate::ops::convert_value,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn band_nodata_for_type_rounds_float32_to_the_value_its_pixels_hold() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("float32.tif");
-        let ds =
-            crate::ops::build_raster(grid(4, 4), vec![vec![-9999.9; 16]], DataType::F32, Some(-9999.9), &srs, crate::ops::convert_value)
-                .unwrap();
+        let ds = typed_nodata_raster(4, 4, 1, DataType::F32, Some(-9999.9), -9999.9);
         crate::write_raster_dataset(&ds, path.to_str().unwrap(), &Default::default()).unwrap();
         let mut r = LazyRaster::open(path.to_str().unwrap()).unwrap();
         let held = f64::from(-9999.9_f32);
@@ -7543,61 +7556,68 @@ mod tests {
         assert_eq!((r.band_nodata_for_type(0, None), r.band_nodata_for_type(2, None)), (None, None));
         let pixels = r.read_window(Window::full(4, 4), &WindowOptions::default()).unwrap().raster.data.to_f64_vec();
         assert!(pixels.iter().all(|&v| v == held), "the pixels hold the rounded value");
+    }
 
+    #[test]
+    fn band_nodata_for_type_rounds_an_overviews_float32_nodata() {
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("float32_overviews.tif");
-        let ds = crate::ops::build_raster(
-            grid(32, 32),
-            vec![vec![-9999.9; 1024]],
-            DataType::F32,
-            Some(-9999.9),
-            &srs,
-            crate::ops::convert_value,
-        )
-        .unwrap();
+        let ds = typed_nodata_raster(32, 32, 1, DataType::F32, Some(-9999.9), -9999.9);
         let options = crate::RasterWriteOptions { tile_size: Some(16), overviews: vec![2], ..Default::default() };
         crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
         let mut r = LazyRaster::open(path.to_str().unwrap()).unwrap();
-        let (w, h) = r.overviews()[0];
+        let (held, (w, h)) = (f64::from(-9999.9_f32), r.overviews()[0]);
         assert_eq!(r.band_nodata_for_type(1, Some(0)), Some(held), "an overview's nodata as its samples hold it");
         assert_eq!(r.level_band_nodata_for_type(&[1], Some(0)), vec![Some(held)]);
         assert_eq!(r.band_nodata_f32(1, Some(0)), Some(-9999.9_f32));
         let pixels =
             r.read_window(Window::full(w, h), &WindowOptions { bands: vec![], overview: Some(0) }).unwrap().raster.data.to_f64_vec();
         assert!(pixels.iter().all(|&v| v == held), "the overview's pixels hold the rounded value");
+    }
 
-        let mut ints =
-            crate::ops::build_raster(grid(2, 1), vec![vec![1., 2.]; 3], DataType::I16, None, &srs, crate::ops::convert_value).unwrap();
+    #[test]
+    fn band_nodata_for_type_keeps_only_integers_an_integer_band_holds() {
+        let mut ints = typed_nodata_raster(2, 1, 3, DataType::I16, None, 1.);
         ints.band_nodata = vec![Some(-9999.), Some(1.5), Some(40000.)];
         let r = LazyRaster::from(ints);
         assert_eq!(r.level_band_nodata_for_type(&[1, 2, 3], None), vec![Some(-9999.), None, None]);
         assert_eq!(r.band_nodata_f32(1, None), None, "an Int16 band's nodata is not given as f32");
 
-        let mut wide =
-            crate::ops::build_raster(grid(2, 1), vec![vec![1., 2.]], DataType::I32, None, &srs, crate::ops::convert_value).unwrap();
+        let mut wide = typed_nodata_raster(2, 1, 1, DataType::I32, None, 1.);
         wide.band_nodata = vec![Some(16_777_217.)];
         let r = LazyRaster::from(wide);
         assert_eq!(r.band_nodata_for_type(1, None), Some(16_777_217.));
         assert_eq!(r.band_nodata_f32(1, None), None, "an f32 would hold 16777216");
+    }
 
-        // 64-bit tags at the type's maximum, whose `f64` rounds past the type's range. The writer
-        // prints these values as integers of the same length, so the tag text is swapped in place.
+    /// 64-bit tags at the type's maximum, whose `f64` rounds past the type's range. terrio's writer
+    /// cannot write these values (it takes an `f64`), so it writes integers of the same length and
+    /// the test swaps the `GDAL_NODATA` text in place.
+    #[test]
+    fn band_nodata_for_type_holds_64_bit_tags_at_the_types_maximum() {
+        let dir = tempfile::tempdir().unwrap();
         for (dt, written, max, max_f64) in [
             (DataType::U64, 10_000_000_000_000_000_000_f64, "18446744073709551615", 18_446_744_073_709_551_616.0),
             (DataType::I64, 1_000_000_000_000_000_000_f64, "9223372036854775807", 9_223_372_036_854_775_808.0),
         ] {
             let path = dir.path().join(format!("{dt:?}.tif"));
-            let ds = crate::ops::build_raster(grid(2, 1), vec![vec![1., 2.]], dt, Some(written), &srs, crate::ops::convert_value).unwrap();
+            let ds = typed_nodata_raster(2, 1, 1, dt, Some(written), 1.);
             crate::write_raster_dataset(&ds, path.to_str().unwrap(), &Default::default()).unwrap();
             let (mut bytes, text) = (std::fs::read(&path).unwrap(), format!("{}\0", written as u64));
+            assert_eq!(text.len(), max.len() + 1);
             let at: Vec<usize> = bytes.windows(text.len()).enumerate().filter(|(_, w)| *w == text.as_bytes()).map(|(i, _)| i).collect();
             assert_eq!(at.len(), 1, "{dt:?}: one GDAL_NODATA tag");
             bytes[at[0]..at[0] + max.len()].copy_from_slice(max.as_bytes());
             std::fs::write(&path, bytes).unwrap();
             let r = LazyRaster::open(path.to_str().unwrap()).unwrap();
+            assert_eq!(r.band_integer_nodata(1, None), Some(max.parse::<i128>().unwrap()), "{dt:?}: the patched tag is read");
             assert_eq!(r.band_nodata_for_type(1, None), Some(max_f64), "{dt:?}: the type holds its maximum");
             assert_eq!(r.level_band_nodata_for_type(&[1], None), vec![Some(max_f64)]);
         }
+    }
 
+    #[test]
+    fn nodata_for_data_type_checks_each_types_range() {
         assert_eq!(nodata_for_data_type(-3.402_823_5e38, DataType::F32), Some(f64::from(f32::MIN)));
         assert_eq!(nodata_for_data_type(1e39, DataType::F32), None, "beyond Float32: no sample holds it");
         assert_eq!(nodata_for_data_type(-1e39, DataType::F32), None);

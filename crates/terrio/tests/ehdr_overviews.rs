@@ -351,6 +351,28 @@ fn averages_use_each_bands_float32_pam_nodata() {
     }
 }
 
+/// A Float32 nodata beyond the Float32 range is no value of the band, on the overviews of a raw
+/// raster's TIFF sidecar as at full resolution: not the infinity it would round to.
+#[test]
+fn a_float32_nodata_beyond_its_range_is_none_on_sidecar_overviews() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("beyond.flt");
+    std::fs::write(path.with_extension("hdr"), "NCOLS 2\nNROWS 2\nNBANDS 1\nNBITS 32\nPIXELTYPE FLOAT\nBYTEORDER I\nLAYOUT BIL\n").unwrap();
+    std::fs::write(&path, [1_f32, 2., 3., 4.].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    std::fs::write(
+        format!("{}.aux.xml", path.display()),
+        "<PAMDataset><PAMRasterBand band=\"1\"><NoDataValue>1e39</NoDataValue></PAMRasterBand></PAMDataset>",
+    )
+    .unwrap();
+    let name = path.to_str().unwrap();
+    add_overviews(name, &OverviewOptions { levels: vec![2], ..options() }).unwrap();
+    let source = LazyRaster::open(name).unwrap();
+    assert_eq!(source.band_nodata(1), Some(1e39));
+    assert_eq!(source.band_nodata_for_type(1, None), None);
+    assert_eq!(source.band_nodata_for_type(1, Some(0)), None, "not the infinity 1e39 rounds to");
+    assert_eq!(source.level_band_nodata(&[1], Some(0)), vec![None]);
+}
+
 /// A TIFF sidecar without a nodata tag inherits the raw header's Float32 sentinel.
 #[test]
 fn an_overview_without_nodata_inherits_the_base_header() {
