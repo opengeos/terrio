@@ -250,6 +250,7 @@ fn add_object(layers: &mut Vec<Collected>, by_name: &mut HashMap<String, usize>,
     if matches!(object.name.as_str(), "DELETE" | "SETORDERPOS") || object.attr("OPERATION").is_some_and(|o| o != "INSERT") {
         return Err(incremental());
     }
+    check_text(object)?;
     let parts: Vec<&str> = object.name.split('.').collect();
     let name = if parts.len() >= 2 { parts[parts.len() - 2..].join(".") } else { object.name.clone() };
     let at = *by_name.entry(name.clone()).or_insert_with(|| {
@@ -289,6 +290,24 @@ fn incremental() -> Error {
     invalid("incremental transfers (UPDATE, DELETE, SETORDERPOS) are not supported")
 }
 
+/// Only an attribute without children, `REF` or `OID` holds text. Text anywhere else has no place in
+/// the coding and would be lost, so it is refused; blank text is the file's indentation.
+fn check_text(e: &Element) -> Result<()> {
+    let holds_no_text = is_structure(e) || !e.children.is_empty() || e.attr("REF").is_some() || e.attr("OID").is_some();
+    if holds_no_text && !e.text.trim().is_empty() {
+        return Err(invalid(format!("unexpected text in {}", e.name)));
+    }
+    e.children.iter().try_for_each(check_text)
+}
+
+/// Refuses a child the coding doesn't put here, which would otherwise be dropped.
+fn only(e: &Element, names: &[&str]) -> Result<()> {
+    match e.children.iter().find(|c| !names.contains(&c.name.as_str())) {
+        Some(other) => Err(invalid(format!("unexpected {} in {}", other.name, e.name))),
+        None => Ok(()),
+    }
+}
+
 /// A geometry as the file gives it: a point, a line, or a surface as rings (outer first).
 enum Part {
     Point(Coord),
@@ -314,8 +333,12 @@ fn collect(attribute: &Element, out: &mut Vec<Part>) -> Result<bool> {
             "COORD" => out.push(Part::Point(coord(child)?)),
             "POLYLINE" => out.extend(polylines(child)?.into_iter().map(Part::Line)),
             "SURFACE" => {
+                only(child, &["BOUNDARY", "CLIPPED"])?;
                 // A clipped surface comes as several `CLIPPED` parts, each a polygon of its own.
                 for part in std::iter::once(child).chain(child.children.iter().filter(|c| c.name == "CLIPPED")) {
+                    if part.name == "CLIPPED" {
+                        only(part, &["BOUNDARY"])?;
+                    }
                     let rings: Vec<Vec<Coord>> = part.children.iter().filter(|c| c.name == "BOUNDARY").map(ring).collect::<Result<_>>()?;
                     if !rings.is_empty() {
                         out.push(Part::Surface(rings));
@@ -335,6 +358,7 @@ fn collect(attribute: &Element, out: &mut Vec<Part>) -> Result<bool> {
 
 /// The ring of a `BOUNDARY`, whose polylines are consecutive pieces of it.
 fn ring(boundary: &Element) -> Result<Vec<Coord>> {
+    only(boundary, &["POLYLINE"])?;
     let mut ring: Vec<Coord> = Vec::new();
     for line in boundary.children.iter().filter(|c| c.name == "POLYLINE") {
         for piece in polylines(line)? {
@@ -371,6 +395,10 @@ fn number(e: &Element, name: &str) -> Result<Option<f64>> {
 }
 
 fn coord(e: &Element) -> Result<Coord> {
+    only(e, &["C1", "C2", "C3"])?;
+    if (1..e.children.len()).any(|i| e.children[..i].iter().any(|c| c.name == e.children[i].name)) {
+        return Err(invalid("a COORD repeats a component"));
+    }
     let x = number(e, "C1")?.ok_or_else(|| invalid("COORD without C1"))?;
     let y = number(e, "C2")?.ok_or_else(|| invalid("COORD without C2"))?;
     Ok(match number(e, "C3")? {
@@ -452,6 +480,9 @@ fn value(e: &Element) -> Result<Value> {
         map.extend(bid.map(|v| ("BID".to_string(), string(v))));
         map.extend(position.map(|v| ("ORDER_POS".to_string(), string(v))));
         for link in &e.children {
+            if !is_structure(link) {
+                return Err(invalid(format!("{} is not an association of {}", link.name, e.name)));
+            }
             if map.insert(link.name.clone(), structure(link)?).is_some() {
                 return Err(invalid(format!("{} appears twice", link.name)));
             }
@@ -609,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn xtf_is_recognised_by_its_2_3_transfer_root() {
+    fn xtf_is_recognised_by_its_transfer_root_and_namespace() {
         assert!(looks_like(data("").as_bytes()));
         assert!(looks_like(b"\xef\xbb\xbf<?xml version=\"1.0\"?>\n<TRANSFER xmlns=\"http://www.interlis.ch/INTERLIS2.3\">"));
         let late = format!("<!--{}-->{}", " ".repeat(10_000), data(""));
@@ -685,6 +716,15 @@ mod tests {
             r#"<M.T.A TID="1"><B><XMLBLBOX><a/></XMLBLBOX></B></M.T.A>"#,
             r#"<M.T.A TID="1"><R REF="p"><M.T.As/><M.T.As/></R></M.T.A>"#,
             r#"<M.T.A TID="1"><L><M.T.B REF="p"/></L></M.T.A>"#,
+            r#"<M.T.A TID="1"><R REF="p"><N>x</N></R></M.T.A>"#,
+            r#"<M.T.A TID="1"><R REF="p">x</R></M.T.A>"#,
+            r#"<M.T.A TID="1"><S><M.S>x</M.S></S></M.T.A>"#,
+            r#"<M.T.A TID="1">x<N>1</N></M.T.A>"#,
+            r#"<M.T.A TID="1"><S>x<M.S/></S></M.T.A>"#,
+            r#"<M.T.A TID="1"><G><COORD><C1>0</C1><C2>0</C2><C2>1</C2></COORD></G></M.T.A>"#,
+            r#"<M.T.A TID="1"><G><COORD><C1>0</C1><C2>0</C2><H>1</H></COORD></G></M.T.A>"#,
+            r#"<M.T.A TID="1"><G><SURFACE><POLYLINE/></SURFACE></G></M.T.A>"#,
+            r#"<M.T.A TID="1"><G><SURFACE><BOUNDARY><COORD/></BOUNDARY></SURFACE></G></M.T.A>"#,
         ] {
             assert!(parse(data(body).as_bytes()).is_err(), "{body}");
         }
