@@ -1470,7 +1470,9 @@ fn errors_while_reading_a_remote_stream_name_the_url() {
 /// A `.geojson` URL streams the layer `open_vector` reads from it, or fails where that read fails
 /// (naming the URL): for integers past the 64-bit range, members of `features` that are no
 /// feature, missing or extra commas, text after the document and a repeated `features` member.
-#[cfg(remote)]
+/// Not with GDAL, whose whole read of a URL accepts some of these documents (a trailing comma, a
+/// trailing form feed).
+#[cfg(all(remote, not(feature = "gdal")))]
 #[test]
 fn remote_geojson_streams_what_the_whole_read_reads() {
     let feature = |props: &str| format!(r#"{{"type":"Feature","geometry":{{"type":"Point","coordinates":[1,2]}},"properties":{props}}}"#);
