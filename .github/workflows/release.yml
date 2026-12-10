@@ -311,10 +311,13 @@ jobs:
 
   # The npm package `terrio-crs`: the CRS engine alone (js/crs), at the terrio-crs crate's
   # version, so a release that leaves the crate's version alone publishes nothing here. A job of
-  # its own: terrio-js is published whatever happens to it.
+  # its own: terrio-js is published whatever happens to it. Ordered after `npm` (still running
+  # unless cancelled) so both jobs sharing the `npm` environment finish in creation order and the
+  # newest deployment stays active on GitHub's Deployments page.
   npm-crs:
+    needs: npm
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
     environment: npm
     permissions:
       id-token: write
