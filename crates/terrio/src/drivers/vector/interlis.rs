@@ -24,8 +24,8 @@
 //! file that ends inside an element or has a second root is refused, coordinates must be finite,
 //! boundary pieces must connect into a closed ring, and degenerate lines and rings are refused.
 //!
-//! The whole dataset is held in memory, with no size cap: this reads files of about a gigabyte. A
-//! streaming reading (a feature at a time, as `gml_stream.rs`) is the next step for larger ones.
+//! The whole dataset is held in memory: from a path this reads files of about a gigabyte, and input
+//! already in memory is limited to 256 MiB. A streaming reading (a feature at a time, as `gml_stream.rs`) is the next step for larger ones.
 
 use super::xml::{self, Element};
 use crate::vector::open_ring;
@@ -63,9 +63,18 @@ pub(crate) fn read(path: &str) -> Result<Vec<Layer>> {
     parse(std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?))
 }
 
-/// Reads the layers of an XTF held in memory.
+/// Reads the layers of an XTF held in memory, which may come from anywhere: it is refused over the
+/// size CityGML's reader accepts. A file read from its path is not limited.
 pub(crate) fn read_bytes(bytes: &[u8]) -> Result<Vec<Layer>> {
+    check_size(bytes.len())?;
     parse(bytes)
+}
+
+fn check_size(len: usize) -> Result<()> {
+    if len > super::citygml::MAX_INPUT_BYTES {
+        return Err(Error::ResourceLimit("INTERLIS: input in memory exceeds the 256 MiB XML limit".into()));
+    }
+    Ok(())
 }
 
 /// A feature being collected: its geometry and its values by field index, each flagged when it is
@@ -371,7 +380,7 @@ fn to_json(e: &Element) -> Value {
     }
     let names: HashSet<&str> = e.children.iter().map(|c| c.name.as_str()).collect();
     // Qualified names (`Model.Struct`) are the members of a list; plain ones are attributes.
-    if names.len() > 1 && (names.len() < e.children.len() || names.iter().all(|n| n.contains('.'))) {
+    if names.len() > 1 && names.iter().all(|n| n.contains('.')) {
         let member = |c: &Element| Value::Object(Map::from_iter([(c.name.clone(), to_json(c))]));
         return Value::Array(e.children.iter().map(member).collect());
     }
@@ -501,6 +510,8 @@ mod tests {
         assert_eq!(text(a, "R", 1), r#"{"REF":"p3","Note":"m"}"#);
         assert_eq!(text(a, "O", 0), "o1");
         assert_eq!(text(a, "N", 0), "  Ana  ");
+        let mixed = data(r#"<M.T.A TID="1"><S><Via>A</Via><Via>B</Via><Numero>3</Numero></S></M.T.A>"#);
+        assert_eq!(text(&parse(mixed.as_bytes()).unwrap()[0], "S", 0), r#"{"Via":["A","B"],"Numero":"3"}"#);
         assert_eq!(text(a, "S", 0), r#"{"M.S":{"TID":"s1","V":" x "}}"#);
         assert_eq!(text(a, "E", 0), r#"{"REF":"p2","Note":"n"}"#);
         assert_eq!(text(a, "L", 0), r#"[{"M.A":{"V":"1"}},{"M.B":{"V":"2"}},{"M.A":{"V":"3"}}]"#);
@@ -536,6 +547,8 @@ mod tests {
     #[test]
     fn xtf_reads_from_memory_as_from_a_path() {
         assert_eq!(read_bytes(XTF.as_bytes()).unwrap().len(), 2);
+        assert!(check_size(super::super::citygml::MAX_INPUT_BYTES).is_ok());
+        assert!(matches!(check_size(super::super::citygml::MAX_INPUT_BYTES + 1), Err(Error::ResourceLimit(_))));
     }
 
     #[test]
