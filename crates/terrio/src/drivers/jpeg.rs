@@ -36,6 +36,19 @@ fn jpeg_err(path: Option<&Path>, e: crate::jpeg::DecodeError) -> Error {
     if crate::jpeg::is_resource_refusal(&e) { Error::ResourceLimit(message) } else { Error::InvalidData(message) }
 }
 
+/// GDAL's colour interpretations for a decoded JPEG (`JPGRasterBand::GetColorInterpretation`,
+/// GDAL 3.13.3): Gray for 1 component, Red/Green/Blue for 3 components, and
+/// Cyan/Magenta/Yellow/Black for 4-component CMYK/YCCK streams (which terrio exposes as 4 bands).
+fn band_color_interp(bands: usize) -> Vec<BandMetadata> {
+    let interps: &[&str] = match bands {
+        1 => &["Gray"],
+        3 => &["Red", "Green", "Blue"],
+        4 => &["Cyan", "Magenta", "Yellow", "Black"],
+        _ => &[],
+    };
+    interps.iter().map(|c| BandMetadata { color_interp: Some((*c).to_string()), ..Default::default() }).collect()
+}
+
 /// Row-streaming [`crate::cog::WindowSource`] for baseline and progressive JPEG rasters, exposing
 /// GDAL's DCT-scaled 1/2, 1/4 and 1/8 levels as overviews.
 struct JpegWindow {
@@ -71,6 +84,7 @@ impl JpegWindow {
         )?;
         let mut ds = RasterDataset::with_driver(raster, RasterDriver::JPEG, false);
         ds.geotransform_present = Some(gt.is_some());
+        ds.band_metadata = band_color_interp(header.components);
         let overviews = crate::jpeg::gdal_overviews(header.width, header.height);
         let window = Self {
             file_path: path.map(Path::to_path_buf),
@@ -211,6 +225,7 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
         common::make_raster(cols, rows, bands, RasterData::U8(data), gt.unwrap_or(common::NO_GEOTRANSFORM), Default::default(), None)?;
     let mut ds = RasterDataset::with_driver(raster, RasterDriver::JPEG, false);
     ds.geotransform_present = Some(gt.is_some());
+    ds.band_metadata = band_color_interp(bands);
     Ok(ds)
 }
 
@@ -637,5 +652,112 @@ mod tests {
             LazyOpen::Eager(buf) => buf,
         };
         assert_eq!(returned_jpg.as_ptr(), jpg_ptr, "CMYK JPEG fallback must return the original Vec without copying");
+    }
+
+    /// Both lazy (`JpegWindow::open`) and eager (`read`) JPEG readers populate GDAL's colour
+    /// interpretations: Gray for 1-component, Red/Green/Blue for 3-component (baseline and
+    /// progressive, local and in-memory), and Cyan/Magenta/Yellow/Black for 4-component CMYK/YCCK.
+    #[test]
+    fn jpeg_color_interpretations_for_gray_rgb_and_cmyk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (16usize, 12usize);
+        let n = cols * rows;
+        let gray: Vec<u8> = (0..n).map(|i| (i * 5 % 256) as u8).collect();
+        let rgb_px: Vec<u8> = (0..3 * n).map(|i| (i * 7 % 256) as u8).collect();
+        let cmyk_px: Vec<u8> = (0..4 * n).map(|i| (i * 11 % 256) as u8).collect();
+
+        fn interps_of(bm: &[BandMetadata]) -> Vec<Option<&str>> {
+            bm.iter().map(|m| m.color_interp.as_deref()).collect()
+        }
+
+        for (name, pixels, color_type, progressive, expect_lazy, expected) in [
+            ("gray_base.jpg", &gray, jpeg_encoder::ColorType::Luma, false, true, &["Gray"][..]),
+            ("gray_prog.jpg", &gray, jpeg_encoder::ColorType::Luma, true, true, &["Gray"][..]),
+            ("rgb_base.jpg", &rgb_px, jpeg_encoder::ColorType::Rgb, false, true, &["Red", "Green", "Blue"][..]),
+            ("rgb_prog.jpg", &rgb_px, jpeg_encoder::ColorType::Rgb, true, true, &["Red", "Green", "Blue"][..]),
+            ("cmyk_base.jpg", &cmyk_px, jpeg_encoder::ColorType::Cmyk, false, false, &["Cyan", "Magenta", "Yellow", "Black"][..]),
+            ("ycck_prog.jpg", &cmyk_px, jpeg_encoder::ColorType::CmykAsYcck, true, false, &["Cyan", "Magenta", "Yellow", "Black"][..]),
+        ] {
+            let path = dir.path().join(name);
+            let mut enc = jpeg_encoder::Encoder::new_file(&path, 85).unwrap();
+            enc.set_progressive(progressive);
+            enc.encode(pixels, cols as u16, rows as u16, color_type).unwrap();
+            let want_opt: Vec<Option<&str>> = expected.iter().copied().map(Some).collect();
+
+            let eager = read(&path).unwrap();
+            assert_eq!(interps_of(&eager.band_metadata), want_opt, "{name} eager band_metadata");
+            assert_eq!((1..=expected.len()).map(|b| eager.band_color_interp(b)).collect::<Vec<_>>(), expected, "{name} eager");
+
+            let opened = crate::open_raster(path.to_str().unwrap()).unwrap();
+            assert_eq!(interps_of(&opened.band_metadata), want_opt, "{name} open_raster");
+
+            let mut lazy = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
+            assert_eq!(lazy.is_lazy(), expect_lazy, "{name} laziness");
+            assert_eq!(interps_of(lazy.band_metadata()), want_opt, "{name} lazy band_metadata");
+            let header = lazy.header();
+            assert_eq!((1..=expected.len()).map(|b| header.band_color_interp(b)).collect::<Vec<_>>(), expected, "{name} header");
+            let full = lazy.read().unwrap();
+            assert_eq!(interps_of(&full.band_metadata), want_opt, "{name} lazy full read");
+
+            if expected.len() == 3 {
+                let subset =
+                    lazy.read_window(crate::Window::new(0, 0, 8, 8), &crate::WindowOptions { bands: vec![3, 1], overview: None }).unwrap();
+                assert_eq!(interps_of(&subset.band_metadata), vec![Some("Blue"), Some("Red")], "{name} lazy band subset");
+            }
+
+            let bytes = std::fs::read(&path).unwrap();
+            let mut lazy_mem = crate::memory::open_raster_lazy_bytes(bytes, name).unwrap();
+            assert_eq!(lazy_mem.is_lazy(), expect_lazy, "{name} mem laziness");
+            assert_eq!(interps_of(lazy_mem.band_metadata()), want_opt, "{name} mem band_metadata");
+            assert_eq!(interps_of(&lazy_mem.read().unwrap().band_metadata), want_opt, "{name} mem read");
+        }
+    }
+
+    /// A three-band JPEG keeps Red/Green/Blue across `.aux.xml` sidecars (CRS, band descriptions)
+    /// and when written out as GeoTIFF, COG, or JPEG-compressed COG.
+    #[test]
+    fn jpeg_rgb_color_interpretation_survives_pam_and_geotiff_cog_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (32usize, 32usize);
+        let n = cols * rows;
+        let mut bands = vec![0u8; 3 * n];
+        for i in 0..n {
+            bands[i] = 200;
+            bands[n + i] = ((i % cols) * 4 + 40) as u8;
+            bands[2 * n + i] = ((i / cols) * 4 + 20) as u8;
+        }
+        let mut r = rgb(cols, rows, bands);
+        r.crs = crate::raster::CrsInfo::from_epsg(4326);
+        let jpg_path = dir.path().join("rgb.jpg");
+        let band_meta = vec![
+            BandMetadata { description: Some("r-band".into()), ..Default::default() },
+            BandMetadata::default(),
+            BandMetadata::default(),
+        ];
+        write(&r, &jpg_path, Some("85"), true, &band_meta).unwrap();
+        assert!(dir.path().join("rgb.jpg.aux.xml").exists());
+
+        let lazy = crate::LazyRaster::open(jpg_path.to_str().unwrap()).unwrap();
+        assert!(lazy.is_lazy());
+        let header = lazy.header();
+        assert_eq!((1..=3).map(|b| header.band_color_interp(b)).collect::<Vec<_>>(), ["Red", "Green", "Blue"]);
+        assert_eq!(header.band_metadata[0].description.as_deref(), Some("r-band"));
+
+        let eager = crate::open_raster(jpg_path.to_str().unwrap()).unwrap();
+        assert_eq!((1..=3).map(|b| eager.band_color_interp(b)).collect::<Vec<_>>(), ["Red", "Green", "Blue"]);
+        assert_eq!(eager.band_metadata[0].description.as_deref(), Some("r-band"));
+
+        for (name, driver, compression) in [
+            ("copy.tif", RasterDriver::GTiff, None),
+            ("copy_cog.tif", RasterDriver::Cog, None),
+            ("copy_cog_jpeg.tif", RasterDriver::Cog, Some("JPEG")),
+        ] {
+            let out = dir.path().join(name);
+            let options =
+                crate::RasterWriteOptions { driver: Some(driver), compression: compression.map(String::from), ..Default::default() };
+            crate::write_raster_dataset(&eager, out.to_str().unwrap(), &options).unwrap();
+            let back = crate::open_raster(out.to_str().unwrap()).unwrap();
+            assert_eq!((1..=3).map(|b| back.band_color_interp(b)).collect::<Vec<_>>(), ["Red", "Green", "Blue"], "{name}");
+        }
     }
 }
