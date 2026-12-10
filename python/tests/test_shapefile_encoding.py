@@ -1,10 +1,11 @@
 """Shapefile DBF encoding overrides: ENCODING open option, pyogrio encoding=, SHAPE_ENCODING,
-and .cpg edge cases (code page 65001, UTF-8 BOM). Regression tests for #1618."""
+and .cpg edge cases (code page 65001, UTF-8 BOM, non-UTF-8 .cpg). Regression tests for #1618."""
 
 from __future__ import annotations
 
 import io
 import struct
+import warnings
 import zipfile
 from pathlib import Path
 
@@ -54,6 +55,13 @@ def _zip_shapefile(directory: Path, stem: str, zip_name: str = "bundle.zip") -> 
     return archive
 
 
+def _pyogrio_raw_field(path_or_buffer, field_index: int = 0, **kwargs):
+    """Reads through `terrio.pyogrio._read.read` inside `_scope()` without requiring geopandas."""
+    with tpg._scope():
+        meta, _, _, fields = tpg._read(path_or_buffer, read_geometry=False, **kwargs)
+    return meta, fields[field_index][0]
+
+
 @pytest.fixture(autouse=True)
 def _clear_shape_encoding():
     """Ensure SHAPE_ENCODING never leaks across tests."""
@@ -65,6 +73,7 @@ def _clear_shape_encoding():
 def test_issue_1618_matrix_encoding_and_shape_encoding(tmp_path):
     """Covers every case from issue #1618: as-is decoding, explicit encoding=, SHAPE_ENCODING,
     open_vector/open_stream ENCODING open option, and read_info()['encoding']."""
+    pytest.importorskip("shapely")
     utf8 = "café".encode()
     cp1252 = "€uro".encode("cp1252")
 
@@ -85,13 +94,16 @@ def test_issue_1618_matrix_encoding_and_shape_encoding(tmp_path):
         path = _write_shapefile(tmp_path, stem, raw, cpg=cpg, ldid=ldid)
 
         # Default detection
-        assert tpg.read_dataframe(path, read_geometry=False)["name"][0] == as_is, stem
+        meta, val = _pyogrio_raw_field(path)
+        assert val == as_is, stem
+        assert meta["encoding"] == as_is_enc, stem
         assert tpg.read_info(path)["encoding"] == as_is_enc, stem
+        assert terrio.open_vector(path).layers[0].columns()["name"][0] == as_is, stem
 
-        # Explicit encoding= on read_dataframe and read_info
-        assert (
-            tpg.read_dataframe(path, read_geometry=False, encoding=override)["name"][0] == want
-        ), stem
+        # Explicit encoding= on pyogrio raw read and read_info
+        meta_ov, val_ov = _pyogrio_raw_field(path, encoding=override)
+        assert val_ov == want, stem
+        assert meta_ov["encoding"] == "UTF-8", stem
         assert tpg.read_info(path, encoding=override)["encoding"] == "UTF-8", stem
 
         # Explicit ENCODING open option on open_vector and open_stream
@@ -103,7 +115,9 @@ def test_issue_1618_matrix_encoding_and_shape_encoding(tmp_path):
 
         # SHAPE_ENCODING via pyogrio config options overrides .cpg and LDID
         tpg.set_gdal_config_options({"SHAPE_ENCODING": override})
-        assert tpg.read_dataframe(path, read_geometry=False)["name"][0] == want, stem
+        meta_cfg, val_cfg = _pyogrio_raw_field(path)
+        assert val_cfg == want, stem
+        assert meta_cfg["encoding"] == "UTF-8", stem
         assert tpg.read_info(path)["encoding"] == "UTF-8", stem
         tpg.set_gdal_config_options({"SHAPE_ENCODING": None})
 
@@ -115,12 +129,13 @@ def test_issue_1618_matrix_encoding_and_shape_encoding(tmp_path):
 
 def test_precedence_encoding_option_beats_shape_encoding_and_empty_disables_recoding(tmp_path):
     """Explicit ENCODING overrides SHAPE_ENCODING; empty SHAPE_ENCODING disables recoding."""
+    pytest.importorskip("shapely")
     utf8_path = _write_shapefile(tmp_path, "u", "café".encode(), cpg=b"1252", ldid=0x57)
     cp1252_path = _write_shapefile(tmp_path, "w", "€uro".encode("cp1252"), cpg=b"1252", ldid=0x03)
 
     tpg.set_gdal_config_options({"SHAPE_ENCODING": "CP1252"})
-    assert tpg.read_dataframe(utf8_path, read_geometry=False)["name"][0] == "cafÃ©"
-    assert tpg.read_dataframe(utf8_path, read_geometry=False, encoding="UTF-8")["name"][0] == "café"
+    assert _pyogrio_raw_field(utf8_path)[1] == "cafÃ©"
+    assert _pyogrio_raw_field(utf8_path, encoding="UTF-8")[1] == "café"
 
     with trio.Env(SHAPE_ENCODING="CP1252"):
         got = terrio.open_vector(utf8_path, options={"ENCODING": "UTF-8"})
@@ -130,17 +145,20 @@ def test_precedence_encoding_option_beats_shape_encoding_and_empty_disables_reco
 
     # SHAPE_ENCODING="" disables recoding (GDAL behavior): raw bytes decoded as ISO-8859-1.
     tpg.set_gdal_config_options({"SHAPE_ENCODING": ""})
-    assert tpg.read_dataframe(cp1252_path, read_geometry=False)["name"][0] == "\x80uro"
+    meta_raw, val_raw = _pyogrio_raw_field(cp1252_path)
+    assert val_raw == "\x80uro"
+    assert meta_raw["encoding"] == "ISO-8859-1"
     assert tpg.read_info(cp1252_path)["encoding"] == "ISO-8859-1"
     # Explicit encoding= still overrides SHAPE_ENCODING="".
-    assert (
-        tpg.read_dataframe(cp1252_path, read_geometry=False, encoding="CP1252")["name"][0] == "€uro"
-    )
+    meta_ov, val_ov = _pyogrio_raw_field(cp1252_path, encoding="CP1252")
+    assert val_ov == "€uro"
+    assert meta_ov["encoding"] == "UTF-8"
     assert tpg.read_info(cp1252_path, encoding="CP1252")["encoding"] == "UTF-8"
 
 
-def test_cpg_bom_codepage_65001_and_unknown_cpg(tmp_path):
-    """Covers .cpg with 65001, CP65001, BOM + UTF-8, BOM-only, and unknown code page names."""
+def test_cpg_bom_codepage_65001_non_utf8_and_unknown_cpg(tmp_path):
+    """Covers .cpg with 65001, CP65001, BOM + UTF-8, BOM-only, non-UTF-8 bytes, and unknown cp."""
+    pytest.importorskip("shapely")
     utf8 = "café".encode()
     cp1252 = "€uro".encode("cp1252")
 
@@ -150,25 +168,37 @@ def test_cpg_bom_codepage_65001_and_unknown_cpg(tmp_path):
         ("bom65001", b"\xef\xbb\xbf65001\n"),
     ]:
         path = _write_shapefile(tmp_path, stem, utf8, cpg=cpg)
-        assert tpg.read_dataframe(path, read_geometry=False)["name"][0] == "café"
+        assert terrio.open_vector(path).layers[0].columns()["name"][0] == "café"
+        assert _pyogrio_raw_field(path)[1] == "café"
         assert tpg.read_info(path)["encoding"] == "UTF-8"
 
     # BOM-only .cpg is empty and falls back to LDID 0x03 (Windows-1252).
     bom_only = _write_shapefile(tmp_path, "bom_only", cp1252, cpg=b"\xef\xbb\xbf", ldid=0x03)
-    assert tpg.read_dataframe(bom_only, read_geometry=False)["name"][0] == "€uro"
+    assert _pyogrio_raw_field(bom_only)[1] == "€uro"
     assert tpg.read_info(bom_only)["encoding"] == "UTF-8"
+
+    # Non-UTF-8 .cpg with valid LDID 0x03 matches GDAL: unrecognized bytes stay unrecoded
+    # (ISO-8859-1) rather than falling back to LDID, while a valid leading code page decodes.
+    bad_utf8 = _write_shapefile(tmp_path, "bad_utf8", cp1252, cpg=b"\xff\xfe", ldid=0x03)
+    assert _pyogrio_raw_field(bad_utf8)[1] == "\x80uro"
+    assert tpg.read_info(bad_utf8)["encoding"] == "ISO-8859-1"
+
+    prefix_bad = _write_shapefile(tmp_path, "prefix_bad", cp1252, cpg=b"1252\xff", ldid=0x57)
+    assert _pyogrio_raw_field(prefix_bad)[1] == "€uro"
+    assert tpg.read_info(prefix_bad)["encoding"] == "UTF-8"
 
     # Unrecognized .cpg leaves text unrecoded (ISO-8859-1) unless overridden.
     unknown = _write_shapefile(tmp_path, "unk", utf8, cpg=b"NO_SUCH_CP")
-    assert tpg.read_dataframe(unknown, read_geometry=False)["name"][0] == "cafÃ©"
+    assert _pyogrio_raw_field(unknown)[1] == "cafÃ©"
     assert tpg.read_info(unknown)["encoding"] == "ISO-8859-1"
-    assert tpg.read_dataframe(unknown, read_geometry=False, encoding="UTF-8")["name"][0] == "café"
+    assert _pyogrio_raw_field(unknown, encoding="UTF-8")[1] == "café"
     assert tpg.read_info(unknown, encoding="UTF-8")["encoding"] == "UTF-8"
 
 
 def test_encoding_override_across_zip_buffer_spatial_filter_and_field_names(tmp_path):
     """Encoding overrides work on ZIP archives, BytesIO buffers, spatial filters, paging,
-    use_arrow=True fallback, and non-ASCII DBF field names."""
+    and non-ASCII DBF field names without requiring geopandas."""
+    pytest.importorskip("shapely")
     cp1252_val = "€uro".encode("cp1252")
     cp1252_col = "pr€is".encode("cp1252")
     path = _write_shapefile(
@@ -181,23 +211,15 @@ def test_encoding_override_across_zip_buffer_spatial_filter_and_field_names(tmp_
     assert list(info["fields"]) == ["pr€is"]
     assert info["encoding"] == "UTF-8"
 
-    # read_dataframe with geometry, bbox, paging, and use_arrow=True
-    for kwargs in [
-        {"read_geometry": True},
-        {"bbox": (-1.0, -1.0, 1.0, 1.0)},
-        {"skip_features": 0, "max_features": 1},
-        {"use_arrow": True},
-    ]:
-        gdf = tpg.read_dataframe(path, encoding="windows-1252", **kwargs)
-        assert list(gdf.columns) == ["pr€is", "geometry"]
-        assert gdf["pr€is"].iloc[0] == "€uro"
+    # ZIP archive path and BytesIO buffer via pyogrio raw reader and open_vector
+    meta_zip, val_zip = _pyogrio_raw_field(str(archive), encoding="win1252")
+    assert list(meta_zip["fields"]) == ["pr€is"]
+    assert val_zip == "€uro"
 
-    # ZIP archive path and BytesIO buffer
-    assert tpg.read_dataframe(str(archive), encoding="win1252")["pr€is"].iloc[0] == "€uro"
-    assert (
-        tpg.read_dataframe(io.BytesIO(archive.read_bytes()), encoding="1252")["pr€is"].iloc[0]
-        == "€uro"
-    )
+    meta_buf, val_buf = _pyogrio_raw_field(io.BytesIO(archive.read_bytes()), encoding="1252")
+    assert list(meta_buf["fields"]) == ["pr€is"]
+    assert val_buf == "€uro"
+
     ds_zip = terrio.open_vector(f"/vsizip/{archive}/euro.shp", options={"ENCODING": "cp1252"})
     assert ds_zip.layers[0].columns()["pr€is"][0] == "€uro"
 
@@ -208,6 +230,27 @@ def test_encoding_override_across_zip_buffer_spatial_filter_and_field_names(tmp_
         path, bbox=(-1.0, -1.0, 1.0, 1.0), options={"ENCODING": "CP1252"}
     )
     assert stream_bbox.read_all().columns()["pr€is"][0] == "€uro"
+
+
+def test_multi_shapefile_zip_reports_selected_layer_encoding(tmp_path):
+    """A ZIP holding multiple shapefiles reports each selected layer's own encoding."""
+    pytest.importorskip("shapely")
+    _write_shapefile(tmp_path, "aa_raw", "café".encode(), cpg=None, ldid=0)
+    _write_shapefile(tmp_path, "bb_utf8", "café".encode(), cpg=b"UTF-8", ldid=0)
+    archive = tmp_path / "multi.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        for stem in ("aa_raw", "bb_utf8"):
+            for ext in ("shp", "shx", "dbf", "cpg"):
+                member = tmp_path / f"{stem}.{ext}"
+                if member.exists():
+                    zf.write(member, f"{stem}.{ext}")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert tpg.read_info(str(archive))["encoding"] == "ISO-8859-1"
+    assert tpg.read_info(str(archive), layer="aa_raw")["encoding"] == "ISO-8859-1"
+    assert tpg.read_info(str(archive), layer="bb_utf8")["encoding"] == "UTF-8"
+    assert tpg.read_info(str(archive), layer="aa_raw", encoding="UTF-8")["encoding"] == "UTF-8"
 
 
 @pytest.mark.parametrize(
@@ -223,29 +266,76 @@ def test_encoding_override_across_zip_buffer_spatial_filter_and_field_names(tmp_
         ("iso-8859-1", "Zürich".encode("latin-1"), "Zürich"),
         ("cp1251", "Привет".encode("cp1251"), "Привет"),
         ("koi8-r", "Привет".encode("koi8-r"), "Привет"),
-        ("shift_jis", "日本".encode("cp932"), "日本"),
+        ("cp932", "日本".encode("cp932"), "日本"),
+        ("windows-31j", "日本".encode("cp932"), "日本"),
         ("gbk", "中文".encode("gbk"), "中文"),
     ],
 )
 def test_encoding_aliases(tmp_path, alias, raw, expected):
     path = _write_shapefile(tmp_path, "alias", raw, cpg=None, ldid=0)
-    assert tpg.read_dataframe(path, read_geometry=False, encoding=alias)["name"][0] == expected
+    ds = terrio.open_vector(path, options={"ENCODING": alias})
+    assert ds.layers[0].columns()["name"][0] == expected
+    assert _pyogrio_raw_field(path, encoding=alias)[1] == expected
 
 
 def test_invalid_explicit_encoding_raises_error(tmp_path):
+    pytest.importorskip("shapely")
     path = _write_shapefile(tmp_path, "bad", b"hello", cpg=b"UTF-8")
 
-    for bad in ("NO_SUCH_ENCODING", "", "   ", "1252garbage", "UTF-8-BOGUS"):
+    for bad in ("NO_SUCH_ENCODING", "", "   ", "1252garbage", "UTF-8-BOGUS", "shift_jis"):
         with pytest.raises(terrio.InvalidArgumentError, match="unsupported shapefile encoding"):
             terrio.open_vector(path, options={"ENCODING": bad})
         with pytest.raises(terrio.InvalidArgumentError, match="unsupported shapefile encoding"):
             terrio.open_stream(path, options={"ENCODING": bad})
         with pytest.raises(ValueError, match="unsupported shapefile encoding"):
-            tpg.read_dataframe(path, read_geometry=False, encoding=bad)
+            _pyogrio_raw_field(path, encoding=bad)
         with pytest.raises(ValueError, match="unsupported shapefile encoding"):
             tpg.read_info(path, encoding=bad)
 
     with pytest.raises(ValueError, match="'encoding' parameter must be a str"):
-        tpg.read_dataframe(path, read_geometry=False, encoding=1252)
-    with pytest.raises(ValueError, match="'encoding' parameter must be a str"):
         tpg.read_info(path, encoding=1252)
+
+
+def test_read_dataframe_encoding_override_and_shape_encoding(tmp_path):
+    """End-to-end `terrio.pyogrio.read_dataframe` tests (requires geopandas)."""
+    pytest.importorskip("geopandas")
+    utf8 = "café".encode()
+    cp1252 = "€uro".encode("cp1252")
+    cp1252_col = "pr€is".encode("cp1252")
+
+    raw_path = _write_shapefile(tmp_path, "raw", utf8, cpg=None, ldid=0)
+    assert tpg.read_dataframe(raw_path, read_geometry=False)["name"][0] == "cafÃ©"
+    assert tpg.read_dataframe(raw_path, read_geometry=False, encoding="UTF-8")["name"][0] == "café"
+
+    tpg.set_gdal_config_options({"SHAPE_ENCODING": "UTF-8"})
+    assert tpg.read_dataframe(raw_path, read_geometry=False)["name"][0] == "café"
+    tpg.set_gdal_config_options({"SHAPE_ENCODING": ""})
+    assert tpg.read_dataframe(raw_path, read_geometry=False)["name"][0] == "cafÃ©"
+    assert tpg.read_dataframe(raw_path, read_geometry=False, encoding="UTF-8")["name"][0] == "café"
+    tpg.set_gdal_config_options({"SHAPE_ENCODING": None})
+
+    euro_path = _write_shapefile(
+        tmp_path, "euro", cp1252, cpg=b"UTF-8", ldid=0x57, field_name=cp1252_col
+    )
+    archive = _zip_shapefile(tmp_path, "euro")
+
+    for kwargs in [
+        {"read_geometry": True},
+        {"bbox": (-1.0, -1.0, 1.0, 1.0)},
+        {"skip_features": 0, "max_features": 1},
+        {"use_arrow": True},
+    ]:
+        gdf = tpg.read_dataframe(euro_path, encoding="windows-1252", **kwargs)
+        assert list(gdf.columns) == ["pr€is", "geometry"]
+        assert gdf["pr€is"].iloc[0] == "€uro"
+
+    assert tpg.read_dataframe(str(archive), encoding="win1252")["pr€is"].iloc[0] == "€uro"
+    assert (
+        tpg.read_dataframe(io.BytesIO(archive.read_bytes()), encoding="1252")["pr€is"].iloc[0]
+        == "€uro"
+    )
+
+    with pytest.raises(ValueError, match="unsupported shapefile encoding"):
+        tpg.read_dataframe(raw_path, read_geometry=False, encoding="NO_SUCH_ENCODING")
+    with pytest.raises(ValueError, match="'encoding' parameter must be a str"):
+        tpg.read_dataframe(raw_path, read_geometry=False, encoding=1252)

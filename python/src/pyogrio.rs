@@ -51,10 +51,6 @@ fn pyogrio_read<'py>(
         (VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq, [declared]) => Some(declared.clone()),
         _ => None,
     };
-    let resolved_encoding = match (ds.driver, encodings.as_slice()) {
-        (VectorDriver::Shapefile, [enc]) => *enc,
-        _ => "UTF-8",
-    };
     let driver = ds.driver.name().to_string();
     let names: Vec<String> = ds.layers.iter().map(|l| l.name.clone()).collect();
     // The layer named, found by its name among the layers read (a `STAC:` asset reads them all
@@ -66,6 +62,15 @@ fn pyogrio_read<'py>(
     let named = layer.map(|n| format!(" named {n}")).unwrap_or_default();
     let Some(layer) = index.and_then(|i| ds.layers.into_iter().nth(i)) else {
         return Err(crate::invalid(format!("'{}' has no layer{named}", terrio::vsi::redact_diagnostic_location(path))));
+    };
+    let resolved_encoding = if ds.driver == VectorDriver::Shapefile {
+        encodings
+            .iter()
+            .find_map(|(name, enc)| (name == &layer.name).then_some(*enc))
+            .or_else(|| (encodings.len() == 1).then_some(encodings[0].1))
+            .unwrap_or("UTF-8")
+    } else {
+        "UTF-8"
     };
     let total = layer.features.len();
 

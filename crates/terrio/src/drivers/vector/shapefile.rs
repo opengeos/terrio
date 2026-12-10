@@ -292,6 +292,7 @@ pub fn read_range(path: &str, skip: usize, max: Option<usize>, options: &Shapefi
             header.resize(header_len.max(32).min(len as usize), 0);
             f.read_exact(&mut header[32..]).map_err(|_| Error::InvalidData("truncated .dbf file".into()))?;
             let l = dbf_layout(&header, cpg.as_deref(), options.encoding.as_deref())?;
+            declare_encoding(name, l.encoding);
             let held = (len as usize).saturating_sub(l.header_len) / l.record_len.max(1);
             let total = if l.record_len == 0 { 0 } else { l.count.min(held) };
             // Dense short records benefit from batched reads. Wide records keep sparse flag
@@ -768,6 +769,7 @@ pub fn read_filtered(path: &str, bbox: (f64, f64, f64, f64), skip: usize, max: O
     let cpg = read_cpg(base);
     let mut dbf = open_dbf_random(base, cpg.as_deref(), options.encoding.as_deref())?;
     if let Some((_, l, _)) = &dbf {
+        declare_encoding(name, l.encoding);
         for f in &l.fields {
             layer.add_field(f.clone());
         }
@@ -843,7 +845,11 @@ pub fn parse(
     }
 
     let (fields, records) = match dbf {
-        Some(d) => parse_dbf(d, cpg, options.encoding.as_deref())?,
+        Some(d) => {
+            let (fields, records, encoding) = parse_dbf(d, cpg, options.encoding.as_deref())?;
+            declare_encoding(name, encoding);
+            (fields, records)
+        }
         None => (Vec::new(), Vec::new()),
     };
     for f in fields {
@@ -1219,17 +1225,18 @@ mod cjk;
 const ASCII: [char; 128] = [codepages::UNDEFINED; 128];
 
 thread_local! {
-    /// The pyogrio encoding names (`"UTF-8"` or `"ISO-8859-1"`) of Shapefile layers read on this
-    /// thread inside [`with_declared_encodings`]; `None` outside it.
-    static DECLARED_ENCODINGS: std::cell::RefCell<Option<Vec<&'static str>>> = const { std::cell::RefCell::new(None) };
+    /// The `(layer_name, pyogrio_encoding)` pairs (`"UTF-8"` or `"ISO-8859-1"`) of Shapefile
+    /// layers read on this thread inside [`with_declared_encodings`]; `None` outside it.
+    static DECLARED_ENCODINGS: std::cell::RefCell<Option<Vec<(String, &'static str)>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Runs `f`, an open of vector datasets, and returns with its result the encoding name pyogrio's
-/// `read_info` reports (`"UTF-8"` when native UTF-8 or recoded to UTF-8, `"ISO-8859-1"` when
-/// unrecoded bytes are left as Latin-1) for each Shapefile `.dbf` that `f` opened on this thread.
-pub fn with_declared_encodings<T>(f: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
+/// Runs `f`, an open of vector datasets, and returns with its result the `(layer_name, encoding)`
+/// pairs pyogrio's `read_info` reports (`"UTF-8"` when native UTF-8 or recoded to UTF-8,
+/// `"ISO-8859-1"` when unrecoded bytes are left as Latin-1) for each Shapefile `.dbf` that `f`
+/// opened on this thread.
+pub fn with_declared_encodings<T>(f: impl FnOnce() -> T) -> (T, Vec<(String, &'static str)>) {
     /// Restores the enclosing call's record, also when `f` panics.
-    struct Scope(Option<Vec<&'static str>>);
+    struct Scope(Option<Vec<(String, &'static str)>>);
     impl Drop for Scope {
         fn drop(&mut self) {
             let outer = self.0.take();
@@ -1243,11 +1250,11 @@ pub fn with_declared_encodings<T>(f: impl FnOnce() -> T) -> (T, Vec<&'static str
     (out, declared)
 }
 
-/// Records a resolved `.dbf` encoding for [`with_declared_encodings`].
-fn declare_encoding(encoding: DbfEncoding) {
+/// Records a resolved `.dbf` encoding for `layer_name` under [`with_declared_encodings`].
+fn declare_encoding(layer_name: &str, encoding: DbfEncoding) {
     DECLARED_ENCODINGS.with(|d| {
         if let Some(encodings) = d.borrow_mut().as_mut() {
-            encodings.push(encoding.pyogrio_name());
+            encodings.push((layer_name.to_string(), encoding.pyogrio_name()));
         }
     });
 }
@@ -1302,6 +1309,12 @@ impl DbfEncoding {
     /// Strict parser for explicit encoding names: exact code page numbers (`65001`, `1252`,
     /// `ANSI 1252`), `8859...`, or known encoding names/aliases. Rejects trailing garbage.
     fn from_code_page_strict(c: &str) -> Option<Self> {
+        Self::parse_strict_with_name(c).map(|(enc, _)| enc)
+    }
+
+    /// Like [`Self::from_code_page_strict`], returning both the [`DbfEncoding`] and the canonical
+    /// glibc/iconv encoding name (such as `"UTF-8"`, `"CP1252"`, `"ISO-8859-1"`, `"CP932"`).
+    fn parse_strict_with_name(c: &str) -> Option<(Self, String)> {
         let c = c.strip_prefix('\u{feff}').unwrap_or(c).trim();
         if c.is_empty() {
             return None;
@@ -1311,17 +1324,17 @@ impl DbfEncoding {
         if !number.is_empty() && number.len() <= 9 && number.bytes().all(|b| b.is_ascii_digit()) {
             let n: u32 = number.parse().ok()?;
             if n == 65001 {
-                return Some(Self::Utf8);
+                return Some((Self::Utf8, "UTF-8".into()));
             }
             if (437..=950).contains(&n) || (1250..=1258).contains(&n) {
-                return Self::from_iconv_name(&format!("CP{n}"));
+                return Self::from_iconv_name_with_canonical(&format!("CP{n}"));
             }
         }
         if let Some(rest) = upper.strip_prefix("8859") {
             let suffix = rest.strip_prefix('-').or_else(|| rest.strip_prefix('_')).unwrap_or(rest);
-            return Self::from_iconv_name(&format!("ISO-8859-{suffix}"));
+            return Self::from_iconv_name_with_canonical(&format!("ISO-8859-{suffix}"));
         }
-        Self::from_iconv_name(&upper)
+        Self::from_iconv_name_with_canonical(&upper)
     }
 
     /// GDAL's `OGRShapeLayer::ConvertCodePage` of a `.cpg` or `SHAPE_ENCODING` value, plus
@@ -1356,20 +1369,35 @@ impl DbfEncoding {
     /// The encoding known by `name` (upper case), for the encodings terrio decodes; `None` when
     /// unrecognized.
     fn from_iconv_name(name: &str) -> Option<Self> {
+        Self::from_iconv_name_with_canonical(name).map(|(enc, _)| enc)
+    }
+
+    /// Like [`Self::from_iconv_name`], also returning the canonical glibc/iconv name for GDAL.
+    fn from_iconv_name_with_canonical(name: &str) -> Option<(Self, String)> {
         let iso = |n: &str| format!("ISO-8859-{n}");
         let canonical = match name {
             "UTF-8" | "UTF8" | "UTF_8" | "CP65001" | "CP-65001" | "CP_65001" | "WINDOWS-65001" | "WINDOWS_65001" => {
-                return Some(Self::Utf8);
+                return Some((Self::Utf8, "UTF-8".into()));
             }
-            "ASCII" | "US-ASCII" | "US_ASCII" | "ANSI_X3.4-1968" | "ISO646-US" => return Some(Self::Table(&ASCII)),
+            "ASCII" | "US-ASCII" | "US_ASCII" | "ANSI_X3.4-1968" | "ISO646-US" => {
+                return Some((Self::Table(&ASCII), "ASCII".into()));
+            }
             // Multi-byte CJK code pages (tables match glibc's iconv as GDAL uses it).
-            "CP932" | "CP-932" | "CP_932" | "WINDOWS-31J" | "WINDOWS_31J" | "MS932" | "SHIFT_JIS" | "SHIFT-JIS" | "SHIFTJIS" => {
-                return Some(Self::Cjk(932));
+            // glibc's `SJIS`/`SHIFT_JIS` uses a different table from CP932 (for example `81 60`
+            // -> U+301C instead of U+FF5E, `81 61` -> U+2016 instead of U+2225, and `5C` ->
+            // U+00A5), so only the CP932 spellings (`CP932`, `WINDOWS-31J`, `MS932`, `932`) are
+            // accepted here.
+            "CP932" | "CP-932" | "CP_932" | "WINDOWS-31J" | "WINDOWS_31J" | "MS932" => {
+                return Some((Self::Cjk(932), "CP932".into()));
             }
-            "CP936" | "CP-936" | "CP_936" | "GBK" | "MS936" | "WINDOWS-936" | "WINDOWS_936" => return Some(Self::Cjk(936)),
-            "CP949" | "CP-949" | "CP_949" | "UHC" | "MS949" | "WINDOWS-949" | "WINDOWS_949" => return Some(Self::Cjk(949)),
+            "CP936" | "CP-936" | "CP_936" | "GBK" | "MS936" | "WINDOWS-936" | "WINDOWS_936" => {
+                return Some((Self::Cjk(936), "CP936".into()));
+            }
+            "CP949" | "CP-949" | "CP_949" | "UHC" | "MS949" | "WINDOWS-949" | "WINDOWS_949" => {
+                return Some((Self::Cjk(949), "CP949".into()));
+            }
             "CP950" | "CP-950" | "CP_950" | "BIG5" | "BIG-5" | "BIG_5" | "MS950" | "WINDOWS-950" | "WINDOWS_950" => {
-                return Some(Self::Cjk(950));
+                return Some((Self::Cjk(950), "CP950".into()));
             }
             "LATIN1" | "LATIN-1" | "LATIN_1" | "L1" | "ISO88591" | "ISO-IR-100" | "CP819" | "IBM819" => iso("1"),
             "LATIN2" | "LATIN-2" | "LATIN_2" | "L2" => iso("2"),
@@ -1425,7 +1453,7 @@ impl DbfEncoding {
                 }
             }
         };
-        codepages::table(&canonical).map(Self::Table)
+        codepages::table(&canonical).map(|t| (Self::Table(t), canonical))
     }
 
     /// GDAL's code page of a DBF language driver id (`LDID/<n>`).
@@ -1472,6 +1500,16 @@ impl DbfEncoding {
             Self::Cjk(cp) => decode_cjk(cp, bytes),
         }
     }
+}
+
+/// Validates an explicit Shapefile encoding override and returns its canonical glibc/iconv name
+/// (such as `"UTF-8"`, `"CP1252"`, `"ISO-8859-1"`, `"CP932"`) for forwarding to GDAL's `ENCODING`
+/// open option.
+#[cfg(any(feature = "gdal", test))]
+pub(crate) fn canonical_encoding_name(value: &str) -> Result<String> {
+    DbfEncoding::parse_strict_with_name(value)
+        .map(|(_, name)| name)
+        .ok_or_else(|| Error::InvalidArgument(format!("unsupported shapefile encoding '{value}'")))
 }
 
 /// Decodes a multi-byte code page as GDAL's recoding (glibc's iconv) does: `encoding_rs`'s
@@ -1569,7 +1607,6 @@ pub(crate) fn dbf_header_len(d: &[u8]) -> Result<usize> {
 pub(crate) fn dbf_layout(d: &[u8], cpg: Option<&str>, encoding_override: Option<&str>) -> Result<DbfLayout> {
     let header_len = dbf_header_len(d)?;
     let encoding = DbfEncoding::resolve(encoding_override, cpg, d[29])?;
-    declare_encoding(encoding);
     let count = u32::from_le_bytes([d[4], d[5], d[6], d[7]]) as usize;
     let record_len = u16::from_le_bytes([d[10], d[11]]) as usize;
     let mut fields = Vec::new();
@@ -1649,11 +1686,12 @@ impl DbfLayout {
 /// A physical DBF slot; None marks a deleted record.
 type DbfRecord = Option<Vec<FieldValue>>;
 
-/// Parses a `.dbf` file into field definitions and records.
-fn parse_dbf(d: &[u8], cpg: Option<&str>, encoding_override: Option<&str>) -> Result<(Vec<FieldDef>, Vec<DbfRecord>)> {
+/// Parses a `.dbf` file into field definitions, records and its resolved encoding.
+fn parse_dbf(d: &[u8], cpg: Option<&str>, encoding_override: Option<&str>) -> Result<(Vec<FieldDef>, Vec<DbfRecord>, DbfEncoding)> {
     let l = dbf_layout(d, cpg, encoding_override)?;
+    let encoding = l.encoding;
     let records = read_dbf_records(d, &l, |rec| l.record(rec))?;
-    Ok((l.fields, records))
+    Ok((l.fields, records, encoding))
 }
 
 /// Collect physical slots, invoking the record factory only for live records.
@@ -2798,7 +2836,7 @@ mod tests {
     }
 
     fn text_with(d: &[u8], cpg: Option<&str>, encoding_override: Option<&str>) -> String {
-        let (_, records) = parse_dbf(d, cpg, encoding_override).unwrap();
+        let (_, records, _) = parse_dbf(d, cpg, encoding_override).unwrap();
         match &records[0].as_ref().unwrap()[0] {
             FieldValue::Text(s) => s.clone(),
             v => panic!("{v:?}"),
@@ -2865,10 +2903,20 @@ mod tests {
             assert_eq!(text_with(&dbf(utf8, 1, 0x57), Some("1252"), Some("UTF-8")), "café");
         });
 
-        // Explicit ENCODING rejects empty or unsupported names instead of falling back to Raw.
-        for bad in ["", "   ", "NO_SUCH_ENCODING", "1252garbage", "UTF-8-BOGUS"] {
+        // Explicit ENCODING rejects empty, unsupported, or glibc-divergent names (such as
+        // SHIFT_JIS, whose glibc SJIS table differs from CP932) instead of falling back to Raw.
+        for bad in ["", "   ", "NO_SUCH_ENCODING", "1252garbage", "UTF-8-BOGUS", "SHIFT_JIS", "SHIFT-JIS", "SHIFTJIS"] {
             assert!(parse_dbf(&dbf(utf8, 1, 0), None, Some(bad)).is_err(), "expected error for {bad:?}");
         }
+
+        // Canonical glibc/iconv names used for GDAL open-option forwarding.
+        assert_eq!(canonical_encoding_name("65001").unwrap(), "UTF-8");
+        assert_eq!(canonical_encoding_name("win1252").unwrap(), "CP1252");
+        assert_eq!(canonical_encoding_name("1252").unwrap(), "CP1252");
+        assert_eq!(canonical_encoding_name("latin-1").unwrap(), "ISO-8859-1");
+        assert_eq!(canonical_encoding_name("windows-31j").unwrap(), "CP932");
+        assert_eq!(canonical_encoding_name("932").unwrap(), "CP932");
+        assert!(canonical_encoding_name("shift_jis").is_err());
 
         // SHAPE_ENCODING overrides .cpg and LDID (matching GDAL 3.13.3).
         crate::config::with_options(&[("SHAPE_ENCODING", "UTF-8")], || {
@@ -2882,21 +2930,64 @@ mod tests {
             assert_eq!(text(&dbf(cp1252, 1, 0), Some("UTF-8")), "€uro");
         });
         // Empty SHAPE_ENCODING disables recoding (Raw / ISO-8859-1), overriding .cpg and LDID.
+        let mut shp_layer = Layer::new("enc");
+        shp_layer.add_field(FieldDef::new("name", FieldType::Text));
+        shp_layer.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Text("abcd".into())] });
+        let (shp_bytes, _) = encode_shapes(&shp_layer).unwrap();
+        let no_opts = ShapefileOptions::default();
+
         crate::config::with_options(&[("SHAPE_ENCODING", "")], || {
-            let (val, encs) = with_declared_encodings(|| text(&dbf(cp1252, 1, 0), Some("1252")));
-            assert_eq!(val, "\u{80}uro");
-            assert_eq!(encs, vec!["ISO-8859-1"]);
+            let (parsed, encs) =
+                with_declared_encodings(|| parse(&shp_bytes, Some(&dbf(cp1252, 1, 0)), None, Some("1252"), "disabled", &no_opts).unwrap());
+            assert_eq!(parsed.features[0].attributes[0], FieldValue::Text("\u{80}uro".into()));
+            assert_eq!(encs, vec![("disabled".to_string(), "ISO-8859-1")]);
         });
 
-        // Declared pyogrio encoding names: ISO-8859-1 for Raw, UTF-8 when decoded/recoded.
-        let (_, encs) = with_declared_encodings(|| text(&dbf(utf8, 1, 0), None));
-        assert_eq!(encs, vec!["ISO-8859-1"]);
-        let (_, encs) = with_declared_encodings(|| text_with(&dbf(utf8, 1, 0), None, Some("UTF-8")));
-        assert_eq!(encs, vec!["UTF-8"]);
-        let (_, encs) = with_declared_encodings(|| text(&dbf(utf8, 1, 0), Some("65001")));
-        assert_eq!(encs, vec!["UTF-8"]);
-        let (_, encs) = with_declared_encodings(|| text(&dbf(cp1252, 1, 0), Some("1252")));
-        assert_eq!(encs, vec!["UTF-8"]);
+        // Declared pyogrio encoding names are recorded per layer name, so multi-shapefile opens
+        // keep each layer's own encoding.
+        let (_, encs) = with_declared_encodings(|| {
+            parse(&shp_bytes, Some(&dbf(utf8, 1, 0)), None, None, "raw_layer", &no_opts).unwrap();
+            let utf8_opts = ShapefileOptions { encoding: Some("UTF-8".into()), ..Default::default() };
+            parse(&shp_bytes, Some(&dbf(utf8, 1, 0)), None, None, "override_layer", &utf8_opts).unwrap();
+            parse(&shp_bytes, Some(&dbf(utf8, 1, 0)), None, Some("65001"), "cp65001_layer", &no_opts).unwrap();
+            parse(&shp_bytes, Some(&dbf(cp1252, 1, 0)), None, Some("1252"), "cp1252_layer", &no_opts).unwrap();
+        });
+        assert_eq!(
+            encs,
+            vec![
+                ("raw_layer".to_string(), "ISO-8859-1"),
+                ("override_layer".to_string(), "UTF-8"),
+                ("cp65001_layer".to_string(), "UTF-8"),
+                ("cp1252_layer".to_string(), "UTF-8"),
+            ]
+        );
+    }
+
+    #[test]
+    fn non_utf8_cpg_with_valid_ldid_matches_gdal() {
+        // Matches GDAL 3.12+: reading .cpg as raw bytes via lossy UTF-8 means an unrecognized
+        // non-UTF-8 .cpg stays unrecoded (Raw / ISO-8859-1) rather than falling back to LDID,
+        // while a valid leading code page followed by invalid UTF-8 bytes still decodes.
+        let dir = tempfile::tempdir().unwrap();
+        let mut layer = Layer::new("badcpg");
+        layer.add_field(FieldDef::new("name", FieldType::Text));
+        layer.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Text("abcd".into())] });
+
+        let invalid_path = dir.path().join("invalid_cpg.shp");
+        write(&layer, invalid_path.to_str().unwrap()).unwrap();
+        std::fs::write(dir.path().join("invalid_cpg.dbf"), dbf(b"\x80uro", 1, 0x03)).unwrap();
+        std::fs::write(dir.path().join("invalid_cpg.cpg"), b"\xff\xfe").unwrap();
+        let (got, encs) = with_declared_encodings(|| read(invalid_path.to_str().unwrap(), &ShapefileOptions::default()).unwrap());
+        assert_eq!(got.features[0].attributes[0], FieldValue::Text("\u{80}uro".into()));
+        assert_eq!(encs, vec![("invalid_cpg".to_string(), "ISO-8859-1")]);
+
+        let prefix_path = dir.path().join("prefix_cpg.shp");
+        write(&layer, prefix_path.to_str().unwrap()).unwrap();
+        std::fs::write(dir.path().join("prefix_cpg.dbf"), dbf(b"\x80uro", 1, 0x57)).unwrap();
+        std::fs::write(dir.path().join("prefix_cpg.cpg"), b"1252\xff").unwrap();
+        let (got, encs) = with_declared_encodings(|| read(prefix_path.to_str().unwrap(), &ShapefileOptions::default()).unwrap());
+        assert_eq!(got.features[0].attributes[0], FieldValue::Text("€uro".into()));
+        assert_eq!(encs, vec![("prefix_cpg".to_string(), "UTF-8")]);
     }
 
     #[test]
@@ -2973,7 +3064,7 @@ mod tests {
     fn the_record_count_of_the_header_is_not_trusted() {
         // 4,294,967,295 records declared, one held: one is read, and nothing is allocated for
         // the others.
-        let (_, records) = parse_dbf(&dbf(b"a", u32::MAX, 0), None, None).unwrap();
+        let (_, records, _) = parse_dbf(&dbf(b"a", u32::MAX, 0), None, None).unwrap();
         assert_eq!(records.len(), 1);
         assert!(records.capacity() < 1024, "{} records allocated", records.capacity());
     }
