@@ -128,14 +128,17 @@ pub(crate) fn open(path: &Path) -> Result<RawRaster> {
         }
         uly = if center { y + (rows as f64 - 1.0) * ydim } else { y + rows as f64 * ydim };
     }
-    let gt = if ulx != 0.5 || uly != 0.5 || xdim != 1.0 || ydim != 1.0 {
+    let has_gt = ulx != 0.5 || uly != 0.5 || xdim != 1.0 || ydim != 1.0;
+    let gt = if has_gt {
         if center { [ulx - xdim * 0.5, xdim, 0.0, uly + ydim * 0.5, 0.0, -ydim] } else { [ulx, xdim, 0.0, uly, 0.0, -ydim] }
     } else {
         common::NO_GEOTRANSFORM
     };
     let crs = common::read_prj(path).unwrap_or_default();
     let raster = common::raster_header(cols, rows, bands, data_type, gt, crs, nodata)?;
-    RawRaster::open(RasterDataset::with_driver(raster, RasterDriver::EHdr, nodata.is_some()), path, layout, &[&hdr])
+    let mut ds = RasterDataset::with_driver(raster, RasterDriver::EHdr, nodata.is_some());
+    ds.geotransform_present = Some(has_gt);
+    RawRaster::open(ds, path, layout, &[&hdr])
 }
 
 /// Writes an EHdr raster: the BIL data file at `path`, a `.hdr` and a `.prj`.

@@ -1696,9 +1696,8 @@ impl LazyRaster {
 
     /// Whether the file gives a geotransform, for a GeoTIFF: one without (no transformation
     /// matrix, or no tie point with a pixel scale) has [`LazyRaster::geo_transform`] `(0, 1, 0,
-    /// height, 0, -1)`, which a georeferenced file can also have. `None` for other formats, whose
-    /// fallback the caller tells apart (rio's `has_transform`), unlike
-    /// [`LazyRaster::has_geo_transform`].
+    /// height, 0, -1)`, which a georeferenced file can also have. `None` for other formats; use
+    /// [`LazyRaster::has_geo_transform`] to ask across every format.
     pub fn geotiff_has_geo_transform(&self) -> Option<bool> {
         match &self.inner {
             Inner::Tiff(t) => Some(t.tags.corner_geo_transform().is_some()),

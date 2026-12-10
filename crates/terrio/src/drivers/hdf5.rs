@@ -768,6 +768,7 @@ fn read_dataset(
             (gt, crs) = odim_georeferencing(w, cols, rows);
         }
     }
+    let has_gt = gt.is_some();
     let mut raster =
         common::make_raster(cols, rows, raster_bands, data, gt.unwrap_or(common::NO_GEOTRANSFORM), crs.unwrap_or_default(), nodata)?;
     raster.metadata = match metadata {
@@ -780,6 +781,7 @@ fn read_dataset(
         }
     };
     let mut out = RasterDataset::with_driver(raster, RasterDriver::HDF5, nodata.is_some());
+    out.geotransform_present = Some(has_gt);
     out.complex = t.complex.is_some();
     out.geolocation = swath_geolocation.map(|g| crate::Geolocation {
         srs: crate::drivers::common::WGS84_LAT_LONG_WKT.to_string(),

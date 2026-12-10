@@ -342,3 +342,178 @@ fn lazy_readers_report_geotransform_presence_per_file() {
         assert_eq!(lazy.has_geo_transform(), present, "{path}");
     }
 }
+
+#[test]
+fn raw_header_drivers_report_geotransform_presence() {
+    let dir = tempfile::tempdir().unwrap();
+    let pixels = vec![1u8; 16];
+
+    // EHdr: without location keys vs explicit (0, 1, 0, 4, 0, -1).
+    let ehdr_plain = dir.path().join("plain.bil");
+    std::fs::write(&ehdr_plain, &pixels).unwrap();
+    std::fs::write(dir.path().join("plain.hdr"), "NROWS 4\nNCOLS 4\nNBANDS 1\nNBITS 8\n").unwrap();
+    let ehdr_ref = dir.path().join("ref.bil");
+    std::fs::write(&ehdr_ref, &pixels).unwrap();
+    std::fs::write(dir.path().join("ref.hdr"), "NROWS 4\nNCOLS 4\nNBANDS 1\nNBITS 8\nXLLCORNER 0\nYLLCORNER 0\nCELLSIZE 1\n").unwrap();
+
+    // ENVI: without map info vs map info yielding (0, 1, 0, 4, 0, -1), plus PAM override.
+    let envi_plain = dir.path().join("plain.bsq");
+    std::fs::write(&envi_plain, &pixels).unwrap();
+    std::fs::write(dir.path().join("plain.bsq.hdr"), "ENVI\nsamples = 4\nlines = 4\nbands = 1\ndata type = 1\ninterleave = bsq\n").unwrap();
+    let envi_ref = dir.path().join("ref.bsq");
+    std::fs::write(&envi_ref, &pixels).unwrap();
+    std::fs::write(
+        dir.path().join("ref.bsq.hdr"),
+        "ENVI\nsamples = 4\nlines = 4\nbands = 1\ndata type = 1\ninterleave = bsq\nmap info = {Geographic Lat/Lon, 1, 1, 0, 4, 1, 1, WGS-84}\n",
+    )
+    .unwrap();
+    let envi_pam = dir.path().join("pam.bsq");
+    std::fs::write(&envi_pam, &pixels).unwrap();
+    std::fs::write(dir.path().join("pam.bsq.hdr"), "ENVI\nsamples = 4\nlines = 4\nbands = 1\ndata type = 1\ninterleave = bsq\n").unwrap();
+    std::fs::write(dir.path().join("pam.bsq.aux.xml"), "<PAMDataset><GeoTransform>0, 1, 0, 4, 0, -1</GeoTransform></PAMDataset>").unwrap();
+
+    // ERS: without RegistrationCoord vs explicit RegistrationCoord yielding (0, 1, 0, 4, 0, -1).
+    let ers_plain_data = dir.path().join("plain_ers");
+    let ers_plain = dir.path().join("plain_ers.ers");
+    std::fs::write(&ers_plain_data, &pixels).unwrap();
+    std::fs::write(
+        &ers_plain,
+        "DatasetHeader Begin\n  ByteOrder = LSBFirst\n  RasterInfo Begin\n    CellType = Unsigned8BitInteger\n    NrOfLines = 4\n    NrOfCellsPerLine = 4\n    NrOfBands = 1\n  RasterInfo End\nDatasetHeader End\n",
+    )
+    .unwrap();
+    let ers_ref_data = dir.path().join("ref_ers");
+    let ers_ref = dir.path().join("ref_ers.ers");
+    std::fs::write(&ers_ref_data, &pixels).unwrap();
+    std::fs::write(
+        &ers_ref,
+        "DatasetHeader Begin\n  ByteOrder = LSBFirst\n  RasterInfo Begin\n    CellType = Unsigned8BitInteger\n    NrOfLines = 4\n    NrOfCellsPerLine = 4\n    NrOfBands = 1\n    CellInfo Begin\n      Xdimension = 1\n      Ydimension = 1\n    CellInfo End\n    RegistrationCoord Begin\n      Eastings = 0\n      Northings = 4\n    RegistrationCoord End\n  RasterInfo End\nDatasetHeader End\n",
+    )
+    .unwrap();
+
+    for (path, expected) in [
+        (&ehdr_plain, false),
+        (&ehdr_ref, true),
+        (&envi_plain, false),
+        (&envi_ref, true),
+        (&envi_pam, true),
+        (&ers_plain, false),
+        (&ers_ref, true),
+    ] {
+        let p = path.to_str().unwrap();
+        let eager = terrio::open_raster(p).unwrap();
+        assert_eq!(eager.geotransform_present, Some(expected), "eager {p}");
+        let lazy = terrio::open_raster_lazy(p).unwrap();
+        assert_eq!(lazy.geotransform_present(), expected, "lazy geotransform_present {p}");
+        assert_eq!(lazy.has_geo_transform(), expected, "lazy has_geo_transform {p}");
+        if expected {
+            assert_eq!(lazy.geo_transform(), [0.0, 1.0, 0.0, 4.0, 0.0, -1.0], "gt {p}");
+        }
+    }
+}
+
+#[test]
+fn jp2_pam_geotransform_sets_geotransform_present_in_lazy_reads() {
+    let (_dir, path) = write(&raster(None), "jp2", &unreferenced());
+    let plain = terrio::open_raster_lazy(&path).unwrap();
+    assert!(!plain.geotransform_present());
+    assert!(!plain.has_geo_transform());
+
+    std::fs::write(format!("{path}.aux.xml"), "<PAMDataset><GeoTransform>0, 1, 0, 24, 0, -1</GeoTransform></PAMDataset>").unwrap();
+    let with_pam = terrio::open_raster_lazy(&path).unwrap();
+    assert!(with_pam.geotransform_present());
+    assert!(with_pam.has_geo_transform());
+    assert_eq!(with_pam.geo_transform(), [0.0, 1.0, 0.0, 24.0, 0.0, -1.0]);
+}
+
+#[cfg(feature = "zarr")]
+#[test]
+fn zarr_reports_geotransform_presence() {
+    let dir = tempfile::tempdir().unwrap();
+    // Plain Zarr v2 array with no coordinate variables or GeoZarr metadata.
+    let plain_store = dir.path().join("plain.zarr");
+    std::fs::create_dir_all(&plain_store).unwrap();
+    std::fs::write(
+        plain_store.join(".zarray"),
+        r#"{"zarr_format":2,"shape":[4,4],"chunks":[4,4],"dtype":"<u1","compressor":null,"fill_value":0,"order":"C","filters":null}"#,
+    )
+    .unwrap();
+    std::fs::write(plain_store.join("0.0"), vec![7u8; 16]).unwrap();
+    let p = plain_store.to_str().unwrap();
+    assert_eq!(terrio::open_raster(p).unwrap().geotransform_present, Some(false));
+    let lazy_plain = terrio::open_raster_lazy(p).unwrap();
+    assert!(!lazy_plain.geotransform_present());
+    assert!(!lazy_plain.has_geo_transform());
+
+    // Georeferenced Zarr with (0, 1, 0, 4, 0, -1).
+    let ref_store = dir.path().join("ref.zarr");
+    let cfg = RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::U8, ..Default::default() };
+    let mut ds = RasterDataset::new(Raster::from_data(cfg, vec![7.0; 16]).unwrap(), false);
+    ds.set_geo_transform([0.0, 1.0, 0.0, 4.0, 0.0, -1.0]);
+    ds.raster.crs.epsg = Some(4326);
+    terrio::write_raster_dataset(&ds, ref_store.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let rp = ref_store.to_str().unwrap();
+    assert_eq!(terrio::open_raster(rp).unwrap().geotransform_present, Some(true));
+    let lazy_ref = terrio::open_raster_lazy(rp).unwrap();
+    assert!(lazy_ref.geotransform_present());
+    assert!(lazy_ref.has_geo_transform());
+    assert_eq!(lazy_ref.geo_transform(), [0.0, 1.0, 0.0, 4.0, 0.0, -1.0]);
+}
+
+#[cfg(feature = "netcdf-hdf5")]
+#[test]
+fn netcdf_reports_geotransform_presence() {
+    let dir = tempfile::tempdir().unwrap();
+    // Georeferenced netCDF with (0, 1, 0, 4, 0, -1).
+    let ref_path = dir.path().join("ref.nc");
+    let cfg = RasterConfig { cols: 4, rows: 4, bands: 1, data_type: DataType::F32, ..Default::default() };
+    let mut ds = RasterDataset::new(Raster::from_data(cfg, vec![1.0; 16]).unwrap(), false);
+    ds.set_geo_transform([0.0, 1.0, 0.0, 4.0, 0.0, -1.0]);
+    ds.raster.crs.epsg = Some(4326);
+    terrio::write_raster_dataset(&ds, ref_path.to_str().unwrap(), &RasterWriteOptions::default()).unwrap();
+    let rp = ref_path.to_str().unwrap();
+    assert_eq!(terrio::open_raster(rp).unwrap().geotransform_present, Some(true));
+    let lazy_ref = terrio::open_raster_lazy(rp).unwrap();
+    assert!(lazy_ref.geotransform_present());
+    assert!(lazy_ref.has_geo_transform());
+    assert_eq!(lazy_ref.geo_transform(), [0.0, 1.0, 0.0, 4.0, 0.0, -1.0]);
+
+    // Plain classic NetCDF-3 file with a 2D variable and no coordinate variables or grid mapping.
+    let plain_path = dir.path().join("plain.nc");
+    let mut nc = Vec::new();
+    nc.extend_from_slice(b"CDF\x01"); // classic format
+    nc.extend_from_slice(&0u32.to_be_bytes()); // numrecs
+    // dim_list: NC_DIMENSION (10), 2 dims (y=4, x=4)
+    nc.extend_from_slice(&10u32.to_be_bytes());
+    nc.extend_from_slice(&2u32.to_be_bytes());
+    for (name, len) in [(b"y\0\0\0", 4u32), (b"x\0\0\0", 4u32)] {
+        nc.extend_from_slice(&1u32.to_be_bytes());
+        nc.extend_from_slice(name);
+        nc.extend_from_slice(&len.to_be_bytes());
+    }
+    // gatt_list: ABSENT
+    nc.extend_from_slice(&0u32.to_be_bytes());
+    nc.extend_from_slice(&0u32.to_be_bytes());
+    // var_list: NC_VARIABLE (11), 1 variable "band1" (f32, dims [0, 1])
+    nc.extend_from_slice(&11u32.to_be_bytes());
+    nc.extend_from_slice(&1u32.to_be_bytes());
+    nc.extend_from_slice(&5u32.to_be_bytes());
+    nc.extend_from_slice(b"band1\0\0\0");
+    nc.extend_from_slice(&2u32.to_be_bytes()); // ndims
+    nc.extend_from_slice(&0u32.to_be_bytes()); // dim y
+    nc.extend_from_slice(&1u32.to_be_bytes()); // dim x
+    nc.extend_from_slice(&0u32.to_be_bytes()); // vatt ABSENT
+    nc.extend_from_slice(&0u32.to_be_bytes());
+    nc.extend_from_slice(&5u32.to_be_bytes()); // NC_FLOAT
+    nc.extend_from_slice(&64u32.to_be_bytes()); // vsize = 16 * 4
+    let data_offset = (nc.len() + 4) as u32;
+    nc.extend_from_slice(&data_offset.to_be_bytes());
+    for i in 0..16 {
+        nc.extend_from_slice(&(i as f32).to_be_bytes());
+    }
+    std::fs::write(&plain_path, &nc).unwrap();
+    let pp = plain_path.to_str().unwrap();
+    assert_eq!(terrio::open_raster(pp).unwrap().geotransform_present, Some(false));
+    let lazy_plain = terrio::open_raster_lazy(pp).unwrap();
+    assert!(!lazy_plain.geotransform_present());
+    assert!(!lazy_plain.has_geo_transform());
+}
