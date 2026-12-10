@@ -3122,6 +3122,12 @@ impl Transformer {
     }
 
     fn transform_2d_unchecked(&self, x: f64, y: f64, z: f64, t: Option<f64>) -> Result<(f64, f64, f64)> {
+        self.transform_2d_inner(x, y, z, t, true)
+    }
+
+    /// Core 2D transformation shared between `transform_2d` (which records diagnostics) and
+    /// synthetic bounds probes (which silence diagnostics and operation tracking).
+    fn transform_2d_inner(&self, x: f64, y: f64, z: f64, t: Option<f64>, record_diagnostics: bool) -> Result<(f64, f64, f64)> {
         let fail = || Error::Crs(format!("cannot transform ({x}, {y})"));
         if self.web_mercator_to_wgs84 {
             let (lon, lat) = mercator_sphere_inverse(x, y).ok_or_else(fail)?;
@@ -3131,14 +3137,16 @@ impl Transformer {
         }
         let (lon, lat) = self.src.unproject(x, y).ok_or_else(fail)?;
         let p = datum::Point { lon, lat, h: z, t };
-        let selected = if self.policy.only_best {
-            self.check_point_policy(x, y, p)?
+        let selected = if record_diagnostics {
+            if self.policy.only_best {
+                self.check_point_policy(x, y, p)?
+            } else {
+                self.note_missing_grid(x, y, p);
+                None
+            }
         } else {
-            self.note_missing_grid(x, y, p);
             None
         };
-        let refused_ballpark = std::cell::Cell::new(false);
-
         let p = match &self.motion {
             Some(steps) => datum::run(steps, p, false, true).ok_or_else(|| {
                 let names = steps.iter().flat_map(|s| s.grid_names()).map(|(g, _)| g).collect::<Vec<_>>().join(", ");
@@ -3154,21 +3162,27 @@ impl Transformer {
             })?,
             None => p,
         };
-        let q = if self.policy.only_best {
-            self.best_route().apply_selected(&self.src, x, y, p, false, selected)
+        let q = if !record_diagnostics {
+            self.bounds_probe_forward(x, y, p).ok_or_else(fail)?
         } else {
-            self.route.apply_reporting(&self.src, x, y, p, false, &|op, outside| {
-                if self.policy.allow_ballpark == Some(false) && op.is_none_or(|op| op.has_ballpark()) {
-                    refused_ballpark.set(true);
-                } else {
-                    self.record_operation(op, outside);
-                }
-            })
-        }
-        .ok_or_else(fail)?;
-        if refused_ballpark.get() {
-            return Err(Error::NoOperation("ALLOW_BALLPARK=NO: no non-ballpark coordinate operation for this point".into()));
-        }
+            let refused_ballpark = std::cell::Cell::new(false);
+            let q = if self.policy.only_best {
+                self.best_route().apply_selected(&self.src, x, y, p, false, selected)
+            } else {
+                self.route.apply_reporting(&self.src, x, y, p, false, &|op, outside| {
+                    if self.policy.allow_ballpark == Some(false) && op.is_none_or(|op| op.has_ballpark()) {
+                        refused_ballpark.set(true);
+                    } else {
+                        self.record_operation(op, outside);
+                    }
+                })
+            }
+            .ok_or_else(fail)?;
+            if refused_ballpark.get() {
+                return Err(Error::NoOperation("ALLOW_BALLPARK=NO: no non-ballpark coordinate operation for this point".into()));
+            }
+            q
+        };
         let (tx, ty) = self.project_after_operation((x, y), (lon, lat), q).ok_or_else(fail)?;
         Ok((tx, ty, q.h))
     }
@@ -3667,9 +3681,10 @@ impl Transformer {
         if densify > 65_536 {
             return Err(Error::Crs("densify count must not exceed 65536 interior points per edge".into()));
         }
+        // Note: when the target CRS is geocentric, `self.dst` holds its geographic endpoint,
+        // so `self.cartesian_dst.is_none()` is required to restrict this to geographic targets.
         let half_turn = (!self.identity && self.cartesian_dst.is_none()).then(|| self.dst.wrapped_longitude_half_turn()).flatten();
-        let track_main = half_turn.is_some() && steps >= 4;
-        let mut tracker = half_turn.map(AntimeridianTracker::new);
+        let mut edge_tracker = half_turn.filter(|_| steps >= 4).map(AntimeridianTracker::new);
         let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         for i in 0..=steps {
             let t = i as f64 / steps as f64;
@@ -3684,10 +3699,10 @@ impl Transformer {
                     y0 = y0.min(ty);
                     x1 = x1.max(tx);
                     y1 = y1.max(ty);
-                    if track_main && let Some(tracker) = &mut tracker {
+                    if let Some(tracker) = &mut edge_tracker {
                         tracker.push(edge, Some(self.dst.longitude_coordinate(tx, ty)));
                     }
-                } else if track_main && let Some(tracker) = &mut tracker {
+                } else if let Some(tracker) = &mut edge_tracker {
                     tracker.push(edge, None);
                 }
             }
@@ -3695,14 +3710,13 @@ impl Transformer {
         if !x0.is_finite() {
             return Err(Error::Crs("no point of the bounds could be transformed".into()));
         }
-        if let Some(half) = half_turn
-            && let Some(mut tracker) = tracker
-        {
-            if !track_main {
+        if let Some(half) = half_turn {
+            let tracker = edge_tracker.unwrap_or_else(|| {
                 // With fewer than four steps per edge (densify <= 2), a wide non-crossing edge
                 // can jump more than 180° in one hop while a 360° edge's corners can coincide.
                 // Probe the edges without altering the sampled latitudes or recording diagnostics.
                 const PROBE_STEPS: usize = 23;
+                let mut tracker = AntimeridianTracker::new(half);
                 for i in 0..=PROBE_STEPS {
                     let t = i as f64 / PROBE_STEPS as f64;
                     let x = b.0 + (b.2 - b.0) * t;
@@ -3718,8 +3732,9 @@ impl Transformer {
                         break;
                     }
                 }
-            }
-            if tracker.crossed || (self.cartesian_src.is_none() && tracker.full_source_turn_covered(&self.src, b)) {
+                tracker
+            });
+            if tracker.spans_full_longitude(self.cartesian_src.is_none().then_some(&self.src), b) {
                 let mut bounds = (x0, y0, x1, y1);
                 self.dst.expand_longitude_bounds(&mut bounds, half);
                 (x0, y0, x1, y1) = bounds;
@@ -3773,31 +3788,13 @@ impl Transformer {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
-        if self.is_identity_2d() {
-            return Some((x, y));
-        }
         let (x, y, z) = match &self.cartesian_src {
             Some(src) => src.unproject_geocentric(x, y, 0.0)?,
             None => (x, y, 0.0),
         };
-        if self.web_mercator_to_wgs84 {
-            let (lon, lat) = mercator_sphere_inverse(x, y)?;
-            return self.dst.project(lon, lat);
-        }
-        let beyond = self.cartesian_src.is_none() && self.src.source_degrees(x, y).is_some_and(|(lon, _)| lon.to_radians().abs() > 10.0);
-        let (res, used) = route::recording(|| -> Option<(f64, f64)> {
-            let (lon, lat) = self.src.unproject(x, y)?;
-            let mut p = datum::Point { lon, lat, h: z, t: self.time };
-            if let Some(steps) = &self.motion {
-                p = datum::run(steps, p, false, true)?;
-            }
-            let q = self.bounds_probe_forward(x, y, p)?;
-            self.project_after_operation((x, y), (lon, lat), q)
-        });
-        if beyond && used.iter().any(|u| u.shifts) {
-            return None;
-        }
-        res
+        route::recording(|| self.within_ten_radians(x, y, || self.transform_2d_inner(x, y, z, self.time, false)).ok())
+            .0
+            .map(|(tx, ty, _)| (tx, ty))
     }
 
     /// Apply the forward policy to a synthetic bounds probe without recording diagnostics.
@@ -3828,42 +3825,85 @@ impl Transformer {
 struct AntimeridianTracker {
     half: f64,
     tol: f64,
+    first: [Option<f64>; 4],
     prev: [Option<f64>; 4],
+    started_on_cut: [bool; 4],
+    saw_cut: [bool; 4],
     all_ok: [bool; 4],
     crossed: bool,
 }
 
 impl AntimeridianTracker {
     fn new(half: f64) -> Self {
-        Self { half, tol: half * 1e-12, prev: [None; 4], all_ok: [true; 4], crossed: false }
+        Self {
+            half,
+            tol: half * 1e-12,
+            first: [None; 4],
+            prev: [None; 4],
+            started_on_cut: [false; 4],
+            saw_cut: [false; 4],
+            all_ok: [true; 4],
+            crossed: false,
+        }
     }
 
     fn push(&mut self, edge: usize, lon: Option<f64>) {
         let Some(lon) = lon else {
             self.prev[edge] = None;
+            self.saw_cut[edge] = false;
             self.all_ok[edge] = false;
             return;
         };
         if self.crossed {
             return;
         }
-        // Longitudes on the cut (±half) belong to both sides; skipping them avoids treating a
-        // box corner at ±180° as a crossing while still catching an edge passing from one side
-        // of ±180° to the other through a sampled point on the cut.
+        // Longitudes on the cut (±half) belong to both sides. Recording a seam contact only
+        // after an interior longitude keeps seam-only box corners (such as a polar boundary
+        // corner at -180°) from looking like a crossing, while catching an edge that crosses
+        // through ±180° from one side to the other even when the remaining interior jump is
+        // exactly 180° (e.g. [0, 90, 180, -90, 0]).
         if self.half - lon.abs() <= self.tol {
+            if self.prev[edge].is_some() {
+                self.saw_cut[edge] = true;
+            } else if self.all_ok[edge] && self.first[edge].is_none() {
+                self.started_on_cut[edge] = true;
+            }
             return;
         }
-        if let Some(prev) = self.prev[edge]
-            && (lon - prev).abs() > self.half + self.tol
-        {
-            self.crossed = true;
+        if self.first[edge].is_none() {
+            self.first[edge] = Some(lon);
         }
+        if let Some(prev) = self.prev[edge] {
+            let jumped_across = (lon - prev).abs() > self.half + self.tol;
+            let crossed_at_cut = self.saw_cut[edge] && prev != 0.0 && lon != 0.0 && prev.signum() != lon.signum();
+            if jumped_across || crossed_at_cut {
+                self.crossed = true;
+            }
+        }
+        self.saw_cut[edge] = false;
         self.prev[edge] = Some(lon);
     }
 
-    /// Whether a geographic source box spans at least one full revolution and every sample along
-    /// a longitude-varying edge transformed cleanly.
-    fn full_source_turn_covered(&self, src: &Def, b: (f64, f64, f64, f64)) -> bool {
+    /// Whether the tracked edges cross the antimeridian or cover a full longitude revolution.
+    fn spans_full_longitude(&self, geographic_src: Option<&Def>, b: (f64, f64, f64, f64)) -> bool {
+        if self.crossed {
+            return true;
+        }
+        // An edge that starts on the cut, visits opposite hemispheres, and returns to the cut
+        // covers a full turn (e.g. EPSG:3857 [H, 3H] sampling [+180, -90, 0, +90, +180]).
+        let seam_to_seam_turn = (0..4).any(|e| {
+            self.all_ok[e]
+                && self.started_on_cut[e]
+                && self.saw_cut[e]
+                && matches!(
+                    (self.first[e], self.prev[e]),
+                    (Some(first), Some(last)) if first != 0.0 && last != 0.0 && first.signum() != last.signum()
+                )
+        });
+        if seam_to_seam_turn {
+            return true;
+        }
+        let Some(src) = geographic_src else { return false };
         let Some(period) = src.longitude_period() else { return false };
         let Some(span) = src.longitude_span(b) else { return false };
         if span < period {
@@ -3996,11 +4036,13 @@ mod tests {
             ("sphere partial east", &sphere, (170.0, -10.0, 180.05, 10.0)),
             ("EPSG:4269 global", &nad83, (-180.05, -90.0, 179.95, 90.0)),
             ("EPSG:3857 global shifted", &merc, (-1.001 * h, -1e6, 0.999 * h, 1e6)),
+            ("EPSG:3857 aligned 0..2H", &merc, (0.0, 0.0, 2.0 * h, 1e6)),
+            ("EPSG:3857 aligned H..3H", &merc, (h, 0.0, 3.0 * h, 1e6)),
             ("EPSG:32660 across 180", &utm60, (600_000.0, 0.0, 900_000.0, 1_000_000.0)),
         ];
         for (label, src, box_in) in crossing_cases {
             let t = Transformer::new(src, &wgs84).unwrap();
-            for densify in [0, 1, 2, 21, 100] {
+            for densify in [0, 1, 2, 3, 4, 21, 100] {
                 let out = t.transform_bounds_densified(box_in, densify).unwrap();
                 assert_eq!((out.0, out.2), (-180.0, 180.0), "{label} densify={densify}: {out:?}");
                 assert!(out.1 <= out.3 && out.1.is_finite() && out.3.is_finite(), "{label} densify={densify}: {out:?}");
@@ -4090,6 +4132,12 @@ mod tests {
         let rb = regional.transform_bounds_densified((500_000.0, 4_000_000.0, 600_000.0, 4_100_000.0), 0).unwrap();
         assert!(rb.0 > -4.0 && rb.2 < -1.0, "{rb:?}");
         assert_eq!(regional.diagnostics.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // Geocentric targets (cartesian_dst = Some) must not be treated as wrapping geographic CRSs.
+        let ecef = SpatialRef::from_epsg(4978).unwrap();
+        let to_ecef = Transformer::new(&SpatialRef::from_epsg(3413).unwrap(), &ecef).unwrap();
+        let ecef_b = to_ecef.transform_bounds((-1e6, -1e6, 1e6, 1e6)).unwrap();
+        assert!(ecef_b.0 < -1e5 && ecef_b.2 > 1e5, "{ecef_b:?}");
     }
 
     /// GDAL 3.12.1 axis predicates: projected, geographic, 3D and non-NE controls.

@@ -26,13 +26,23 @@ CROSSING_CASES = [
         "EPSG:3857",
         (-1.001 * MERC_HALF_WORLD, -1e6, 0.999 * MERC_HALF_WORLD, 1e6),
     ),
+    (
+        "epsg3857_aligned_0_2h",
+        "EPSG:3857",
+        (0.0, 0.0, 2.0 * MERC_HALF_WORLD, 1e6),
+    ),
+    (
+        "epsg3857_aligned_h_3h",
+        "EPSG:3857",
+        (MERC_HALF_WORLD, 0.0, 3.0 * MERC_HALF_WORLD, 1e6),
+    ),
     ("epsg32660_across_180", "EPSG:32660", (600000.0, 0.0, 900000.0, 1000000.0)),
     ("epsg3413_vertical_edge", "EPSG:3413", (-2e6, 0.5e6, -1e6, 2.5e6)),
 ]
 
 
 @pytest.mark.parametrize("name,src,bounds", CROSSING_CASES, ids=[c[0] for c in CROSSING_CASES])
-@pytest.mark.parametrize("densify", [0, 1, 2, 21, 100])
+@pytest.mark.parametrize("densify", [0, 1, 2, 3, 4, 21, 100])
 def test_antimeridian_crossing_expands_to_full_longitude(name, src, bounds, densify):
     """Boxes crossing the antimeridian expand to scalar [-180, 180] longitude bounds."""
     with warnings.catch_warnings():
@@ -44,20 +54,31 @@ def test_antimeridian_crossing_expands_to_full_longitude(name, src, bounds, dens
 
 
 def test_transformed_edge_points_lie_within_bounds():
-    """Individual points on the bottom edge of the global sphere grid lie inside returned bounds."""
+    """Expanded bounds cover edge points missed by un-expanded sampled extremes."""
     box = (-180.05, -90.05, 179.95, 90.05)
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="ballpark")
-        xs, ys = transform(
+        probe_xs, probe_ys = transform(
             SPHERE, "EPSG:4326", [-180.05, -170.0, -163.6864, 0.0, 179.95], [-90.05] * 5
         )
         for densify in (0, 21, 100):
+            steps = densify + 1
+            sample_x = [box[0] + (box[2] - box[0]) * i / steps for i in range(steps + 1)]
+            tx, _ = transform(SPHERE, "EPSG:4326", sample_x, [box[1]] * len(sample_x))
+            raw_min_x, raw_max_x = min(tx), max(tx)
+            # Without antimeridian expansion, sampled extremes miss longitudes near -180°.
+            assert raw_min_x > -177.0
+            if densify in (0, 21):
+                assert probe_xs[1] < raw_min_x
+
             left, bottom, right, top = transform_bounds(
                 SPHERE, "EPSG:4326", *box, densify_pts=densify
             )
+            assert left < raw_min_x and right > raw_max_x
             assert (left, bottom, right, top) == (-180.0, -90.05, 180.0, 90.05)
             assert all(
-                left <= x <= right and bottom <= y <= top for x, y in zip(xs, ys, strict=True)
+                left <= x <= right and bottom <= y <= top
+                for x, y in zip(probe_xs, probe_ys, strict=True)
             )
 
 
