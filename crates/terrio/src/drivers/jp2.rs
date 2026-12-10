@@ -1025,6 +1025,14 @@ enum StreamSource {
 }
 
 impl StreamSource {
+    fn is_remote(&self) -> bool {
+        #[cfg(remote)]
+        if matches!(self, Self::Http(_)) {
+            return true;
+        }
+        false
+    }
+
     fn open(&self) -> Result<Box<dyn codec::ReadSeek>> {
         Ok(match self {
             // Small: a window read visits each tile part's header, a few bytes far from the last,
@@ -1640,10 +1648,12 @@ pub(crate) fn open_lazy_bytes(bytes: Vec<u8>) -> Result<crate::LazyRaster> {
 }
 
 fn open_lazy_source(source: StreamSource, path: Option<&str>) -> Result<crate::LazyRaster> {
-    // The error names the file without the userinfo, query or fragment of its URL.
+    let remote = source.is_remote();
+    // Name a remote file without the userinfo, query or fragment of its URL; keep local filenames literal.
     let (mut reader, mut ds) = Jp2Window::open(source).map_err(|e| match path {
         _ if e.is_resource_refusal() => e,
-        Some(p) => Error::InvalidData(format!("{}: {e}", crate::vsi::redact_diagnostic_location(p))),
+        Some(p) if remote => Error::InvalidData(format!("{}: {e}", crate::vsi::redact_diagnostic_location(p))),
+        Some(p) => Error::InvalidData(format!("{p}: {e}")),
         None => e,
     })?;
     if let Some(p) = path {
@@ -1884,6 +1894,21 @@ mod tests {
         let url = url.replace("/data", "/f.jp2?sig=FAKE-SIGNATURE");
         let e = crate::LazyRaster::open(&url).expect_err("a file without a codestream is refused").to_string();
         assert!(e.contains("/f.jp2?<redacted>: ") && !e.contains("sig=") && !e.contains("FAKE-SIGNATURE"), "{e}");
+    }
+
+    /// Catches redaction altering a literal local filename that contains a credential-like query
+    /// substring such as `?token=literal.jp2`.
+    #[cfg(unix)]
+    #[test]
+    fn the_error_of_a_local_file_preserves_its_literal_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut?token=literal.jp2");
+        let mut bytes = b"\0\0\0\x0cjP  \r\n\x87\n".to_vec();
+        bytes.resize(4096, 0);
+        std::fs::write(&path, bytes).unwrap();
+        let path_str = path.to_str().unwrap();
+        let e = crate::LazyRaster::open(path_str).expect_err("a file without a codestream is refused").to_string();
+        assert!(e.contains(path_str) && !e.contains("<redacted>"), "{e}");
     }
 
     /// A top-level box of `typ` holding `payload`.
