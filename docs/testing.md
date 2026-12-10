@@ -212,7 +212,10 @@ a file (`+init=FILE:KEY` in a `.prj` or a GeoParquet `crs`, or as a JSON object 
 parameters) is exported without a CRS through the Arrow stream, `to_geopandas` and
 `terrio.pyogrio`, and is never given to pyproj, whose PROJ would open the file: the test
 names a pipe that another process answers and counts its opens. `+init=epsg:<code>` keeps
-its CRS. Without pyproj, the Arrow stream does not pass such a definition on either.
+its CRS. Without pyproj, the Arrow stream does not pass such a definition on either. The
+xarray accessor's CRS from CF grid-mapping attributes, read through pyproj for CF names and
+for a `spatial_ref` or `crs_wkt` terrio refuses, gives no CRS for such a value either, without
+opening the file.
 
 `python/tests/test_input_container_safety.py` checks archive provenance, rooted
 and escaping Zarr keys, normalized key collisions, and closed VRT source maps.

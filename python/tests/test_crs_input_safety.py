@@ -306,3 +306,45 @@ def test_a_stored_init_file_is_not_passed_on_without_pyproj(tmp_path):
     )
     assert p.returncode == 0, p.stderr[-600:]
     assert any("CRS definition cannot be parsed" in w for w in json.loads(p.stdout)), p.stdout
+
+
+@pytest.mark.parametrize("key", ["geographic_crs_name", "spatial_ref", "crs_wkt"])
+def test_cf_attributes_naming_an_init_file_never_open_it(tmp_path, key):
+    """The xarray accessor reads the CRS of CF grid-mapping attributes through pyproj, when it is
+    installed, for CF names and for a `spatial_ref` or `crs_wkt` that terrio refuses. A value whose
+    `init` names a file gives no CRS and the file is never opened: the test names a pipe that
+    another process answers and counts its opens. A plain CF name still gives a CRS.
+
+    Args:
+        tmp_path: Temporary directory holding the pipe.
+        key: The attribute holding the definition.
+    """
+    pytest.importorskip("pyproj")
+    xarray = pytest.importorskip("xarray")
+    import terrio.xarray  # noqa: F401
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("no named pipes")
+    pipe, log = tmp_path / "init", tmp_path / "opens.log"
+    os.mkfifo(pipe)
+
+    def crs(attrs):
+        data = xarray.DataArray(
+            np.zeros((2, 2), "float32"), dims=("y", "x"), coords={"x": [0.5, 1.5], "y": [1.5, 0.5]}
+        )
+        data = data.assign_coords(spatial_ref=xarray.DataArray(0, attrs=attrs))
+        try:
+            return data.terrio.crs
+        except Exception:  # noqa: BLE001 - a value terrio refuses may raise
+            return None
+
+    lonlat = {"grid_mapping_name": "latitude_longitude"}
+    writer = subprocess.Popen([sys.executable, "-c", PIPE_WRITER, str(pipe), str(log), INIT_FILE])
+    try:
+        found = crs({**lonlat, key: f"+init={pipe}:demo"})
+    finally:
+        writer.kill()
+        writer.wait()
+    assert not log.exists(), log.read_text()
+    assert found is None
+    assert crs({**lonlat, "geographic_crs_name": "WGS 84"}) is not None

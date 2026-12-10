@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from terrio._crs import names_init_file
 from terrio.rio.crs import CRS, _child, _parse_wkt
 
 # Datum names as PROJ reads them from WKT1 (GDAL's names, with underscores).
@@ -230,7 +231,8 @@ def crs_from_cf(attrs: Any) -> CRS | None:
     mappings rendered here (latitude_longitude, Lambert conformal conic with one or two
     parallels, transverse Mercator, Albers, Lambert azimuthal equal area, polar
     stereographic A and B, Mercator 2SP) the CRS is that WKT1, text for text. Others are
-    read through pyproj when it is installed, else not at all.
+    read through pyproj when it is installed, else not at all, and never when a value's `init`
+    names a file (see `terrio._crs.names_init_file`), which PROJ would open.
 
     Args:
         attrs: The grid mapping coordinate's attributes.
@@ -263,6 +265,10 @@ def crs_from_cf(attrs: Any) -> CRS | None:
     try:
         import pyproj
     except ImportError:
+        return None
+    # pyproj parses the CF names and a refused `spatial_ref` or `crs_wkt` into definitions: one
+    # whose `init` names a file would make PROJ open it.
+    if any(isinstance(value, str) and names_init_file(value) for value in attrs.values()):
         return None
     try:
         return CRS.from_wkt(pyproj.CRS.from_cf(dict(attrs)).to_wkt("WKT1_GDAL"))
