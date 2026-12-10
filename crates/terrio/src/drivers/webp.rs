@@ -565,16 +565,23 @@ mod tests {
         assert_eq!(ds_trans.band_categories(4), ["alpha_cat"]);
     }
 
-    fn interleaved_rgb_spread(pixels: &[u8], channels: usize) -> u8 {
+    fn subrect_rgb_spread(pixels: &[u8], cols: usize, channels: usize, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>) -> u8 {
         let mut min_ch = [255u8; 3];
         let mut max_ch = [0u8; 3];
-        for px in pixels.chunks_exact(channels) {
-            for c in 0..3 {
-                min_ch[c] = min_ch[c].min(px[c]);
-                max_ch[c] = max_ch[c].max(px[c]);
+        for y in ys {
+            for x in xs.clone() {
+                let off = (y * cols + x) * channels;
+                for c in 0..3 {
+                    min_ch[c] = min_ch[c].min(pixels[off + c]);
+                    max_ch[c] = max_ch[c].max(pixels[off + c]);
+                }
             }
         }
         (0..3).map(|c| max_ch[c] - min_ch[c]).max().unwrap()
+    }
+
+    fn interleaved_rgb_spread(pixels: &[u8], cols: usize, rows: usize, channels: usize) -> u8 {
+        subrect_rgb_spread(pixels, cols, channels, 0..cols, 0..rows)
     }
 
     #[test]
@@ -595,7 +602,7 @@ mod tests {
             let bytes = encode(&reported, &co(&[("QUALITY", quality), ("LOSSLESS", "NO")])).unwrap();
             let (pixels, has_alpha) = decode(&bytes);
             assert!(!has_alpha);
-            assert_eq!(interleaved_rgb_spread(&pixels, 3), 0, "QUALITY={quality}");
+            assert_eq!(interleaved_rgb_spread(&pixels, cols, rows, 3), 0, "QUALITY={quality}");
             assert!(bytes.len() <= 220, "QUALITY={quality} produced {} bytes", bytes.len());
         }
 
@@ -620,7 +627,7 @@ mod tests {
             for quality in ["50", "55", "75", "90", "91", "92", "100"] {
                 let bytes = encode(&rast, &co(&[("QUALITY", quality), ("LOSSLESS", "NO")])).unwrap();
                 let (pixels, _) = decode(&bytes);
-                assert_eq!(interleaved_rgb_spread(&pixels, 3), 0, "colour=({r},{g},{b}) QUALITY={quality}");
+                assert_eq!(interleaved_rgb_spread(&pixels, 64, 64, 3), 0, "colour=({r},{g},{b}) QUALITY={quality}");
             }
         }
 
@@ -635,7 +642,7 @@ mod tests {
             let bytes = encode(&rast_rgba, &co(&[("QUALITY", quality), ("LOSSLESS", "NO")])).unwrap();
             let (pixels, has_alpha) = decode(&bytes);
             assert!(has_alpha);
-            assert_eq!(interleaved_rgb_spread(&pixels, 4), 0, "RGBA QUALITY={quality}");
+            assert_eq!(interleaved_rgb_spread(&pixels, 64, 64, 4), 0, "RGBA QUALITY={quality}");
             assert!(pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 128), "RGBA alpha QUALITY={quality}");
         }
     }
@@ -665,10 +672,32 @@ mod tests {
         for quality in ["50", "75", "90"] {
             let bytes = encode(&rast, &co(&[("QUALITY", quality), ("LOSSLESS", "NO")])).unwrap();
             let (pixels, _) = decode(&bytes);
+            let spread = subrect_rgb_spread(&pixels, cols, 3, 16..cols / 2 - 16, 16..rows - 16);
+            assert_eq!(spread, 0, "lake flat interior spread at QUALITY={quality}");
+        }
+
+        // Sparse low-amplitude impulses at low base quantizers (where Y2 DC quant < 64 and
+        // `has_ac` triggers half-up DC rounding) must not introduce macroblock alternation.
+        let mut sparse = Vec::with_capacity(3 * n);
+        sparse.extend(std::iter::repeat_n(90, n));
+        sparse.extend(std::iter::repeat_n(140, n));
+        sparse.extend(std::iter::repeat_n(200, n));
+        for y in (2..rows).step_by(16) {
+            for x in (2..cols).step_by(16) {
+                let i = y * cols + x;
+                sparse[i] = 96;
+                sparse[n + i] = 146;
+                sparse[2 * n + i] = 206;
+            }
+        }
+        let sparse_rast = raster(cols, rows, 3, sparse);
+        for quality in ["75", "80", "90"] {
+            let bytes = encode(&sparse_rast, &co(&[("QUALITY", quality), ("LOSSLESS", "NO")])).unwrap();
+            let (pixels, _) = decode(&bytes);
             let mut min_ch = [255u8; 3];
             let mut max_ch = [0u8; 3];
-            for y in 16..rows - 16 {
-                for x in 16..cols / 2 - 16 {
+            for y in (8..rows).step_by(16) {
+                for x in (8..cols).step_by(16) {
                     let off = (y * cols + x) * 3;
                     for c in 0..3 {
                         min_ch[c] = min_ch[c].min(pixels[off + c]);
@@ -677,7 +706,7 @@ mod tests {
                 }
             }
             let spread = (0..3).map(|c| max_ch[c] - min_ch[c]).max().unwrap();
-            assert_eq!(spread, 0, "lake flat interior spread at QUALITY={quality}");
+            assert_eq!(spread, 0, "sparse-impulse macroblock centres spread at QUALITY={quality}");
         }
     }
 

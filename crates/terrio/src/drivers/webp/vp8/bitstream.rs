@@ -709,8 +709,7 @@ pub(super) fn encode_macroblock(
 
         let y2_input = forward_wht(&y_dc);
         let prediction_block = copy_block16(&reconstructed.y, reconstructed.y_stride, y_x, y_y);
-        let has_luma_ac = y_levels.iter().any(|levels| block_has_non_zero(levels, 1));
-        let (mut levels, _) = quantize_y2_block(&y2_input, quant.y2[0], quant.y2[1], has_luma_ac);
+        let (mut levels, _) = quantize_y2_block(&y2_input, quant.y2[0], quant.y2[1], luma_has_ac(&y_levels));
         let y2_coeffs = maybe_refine_y2_levels(
             profile,
             &source.y,
