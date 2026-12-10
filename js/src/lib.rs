@@ -1139,11 +1139,11 @@ impl Dataset {
                 let mut creation_options: Vec<(String, String)> = creation_option_pairs(o.creation_options)?;
                 creation_options.extend(o.minzoom.map(|z| ("MINZOOM".to_string(), z.to_string())));
                 creation_options.extend(o.maxzoom.map(|z| ("MAXZOOM".to_string(), z.to_string())));
-                let options = RasterWriteOptions {
+                let mut options = RasterWriteOptions {
                     driver,
                     compression: o.compress,
                     tile_size: o.tile_size,
-                    mask,
+                    mask: None,
                     creation_options,
                     overviews: o.overviews,
                     overview_resampling: o.overview_resampling,
@@ -1152,11 +1152,12 @@ impl Dataset {
                     ..Default::default()
                 };
                 // A COG written from a GeoTIFF with overviews copies them, as GDAL's COG driver does.
-                let options = if whole && options.overviews.is_empty() && options.overview_data.is_empty() {
-                    r.with_copied_overviews(filename, &options).map_err(js_err)?
-                } else {
-                    options
-                };
+                // Check before attaching the source's own mask so `copy_decision` does not mistake
+                // it for a caller-supplied destination mask (which would decline even `OVERVIEW_COUNT=0`).
+                if whole && options.overviews.is_empty() && options.overview_data.is_empty() {
+                    options = r.with_copied_overviews(filename, &options).map_err(js_err)?;
+                }
+                options.mask = mask;
                 terrio::memory::write_raster_bytes(&ds, filename, &options).map_err(js_err)
             }
             Inner::Vector(layers, _) => {

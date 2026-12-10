@@ -3670,7 +3670,7 @@ impl CogWriter {
         #[cfg(not(target_family = "wasm"))]
         self.land_compressed()?;
         let bytes = data.len().checked_mul(self.data_type.size_bytes());
-        let bytes = bytes.and_then(|bytes| self.call_bytes(bytes, mask.as_ref().map_or(0, Vec::len), rows, false));
+        let bytes = bytes.and_then(|bytes| self.call_bytes_for(level, bytes, mask.as_ref().map_or(0, Vec::len), rows, false));
         crate::dataset::fallible::check_usable(bytes, || "rows of a copied overview are too large to allocate".into())
             .map_err(Error::ResourceLimit)?;
         let mask = mask.map(|m| m.into_iter().map(|v| if v != 0 { 255 } else { 0 }).collect());
@@ -4058,6 +4058,12 @@ impl CogWriter {
     /// thread computes them one at a time, and each build copies the rows later blocks read after
     /// each block row.
     fn call_bytes(&self, data: usize, mask: usize, rows: usize, borrowed: bool) -> Option<usize> {
+        self.call_bytes_for(0, data, mask, rows, borrowed)
+    }
+
+    /// [`Self::call_bytes`] for rows given to `level` (0 for full resolution, `>= 1` for a copied
+    /// overview).
+    fn call_bytes_for(&self, level: usize, data: usize, mask: usize, rows: usize, borrowed: bool) -> Option<usize> {
         // Saturating: a term at `usize::MAX` is more than the address space holds.
         let sum = |parts: &[usize]| parts.iter().fold(0usize, |total, n| total.saturating_add(*n));
         let size = self.data_type.size_bytes();
@@ -4068,13 +4074,14 @@ impl CogWriter {
         let (built, waiting): (Vec<_>, Vec<_>) = (self.builds.iter().map(held).collect(), self.levels.iter().map(pending).collect());
         // The rows given, the writer's copy of them when they are lent, and a copy for each overview
         // build that reads the full resolution (each appends them to the rows it holds).
-        let copies = 1 + usize::from(borrowed) + self.builds.iter().filter(|b| b.src == 0).count();
+        let copies = 1 + usize::from(borrowed) + if level == 0 { self.builds.iter().filter(|b| b.src == 0).count() } else { 0 };
         let mut terms = vec![new.saturating_mul(copies), sum(&built).saturating_mul(2), sum(&waiting).saturating_mul(2)];
-        let l0 = &self.levels[0];
-        let masked = l0.mask.is_some();
+        let l = &self.levels[level];
+        let masked = l.mask.is_some();
+        let any_masked = self.levels.iter().any(|l| l.mask.is_some());
         // Rows (with those pending) that are not whole rows of tiles are joined, then cut in two:
         // the rows pending are held a third time.
-        let cut = l0.pending_rows > 0 || (!rows.is_multiple_of(self.tile) && l0.received.saturating_add(rows) < l0.rows);
+        let cut = l.pending_rows > 0 || (!rows.is_multiple_of(self.tile) && l.received.saturating_add(rows) < l.rows);
         terms.extend([new.saturating_mul(2 * usize::from(cut)), sum(&waiting)]);
         // A block row of a level: its rows of every band, and of the mask when the COG has one.
         let output = |b: &CogBuild| b.plan.rows(0).0.saturating_mul(b.plan.dst.0).saturating_mul(self.bands * size + usize::from(masked));
@@ -4115,11 +4122,16 @@ impl CogWriter {
             let (image_chunks, mask_tiles) = self.chunks(i, r);
             Compressing { bytes: bytes.saturating_add(self.encoded_bytes(i, r)), image_chunks, mask_tiles }
         };
-        let compressed =
-            |i: usize, r: usize| tiles(i, r, r.saturating_mul(self.levels[i].cols).saturating_mul(self.bands * size + usize::from(masked)));
-        let given = l0.pending_rows.saturating_add(rows);
-        let ready = if l0.received.saturating_add(rows) >= l0.rows { given } else { given / self.tile * self.tile };
-        let mut entries = vec![tiles(0, ready, 0)];
+        let compressed = |i: usize, r: usize| {
+            tiles(
+                i,
+                r,
+                r.saturating_mul(self.levels[i].cols).saturating_mul(self.bands * size + usize::from(self.levels[i].mask.is_some())),
+            )
+        };
+        let given = l.pending_rows.saturating_add(rows);
+        let ready = if l.received.saturating_add(rows) >= l.rows { given } else { given / self.tile * self.tile };
+        let mut entries = vec![tiles(level, ready, 0)];
         #[cfg(not(target_family = "wasm"))]
         entries.extend(self.in_flight.iter().map(|(i, r, _)| compressed(*i, *r)));
         let overview = self.builds.iter().map(|b| {
@@ -4147,7 +4159,7 @@ impl CogWriter {
         let working = [
             image.saturating_mul(threads.min(most_at_once(|c| c.image_chunks))),
             mask.saturating_mul(threads.min(most_at_once(|c| c.mask_tiles))),
-            if masked || matches!(self.encoding.0, Compression::Deflate | Compression::LercDeflate) {
+            if any_masked || matches!(self.encoding.0, Compression::Deflate | Compression::LercDeflate) {
                 threads.saturating_mul(crate::deflate_compress::SCRATCH_BYTES)
             } else {
                 0
@@ -5970,6 +5982,31 @@ mod tests {
         let RasterData::F32(base) = &r.data else { unreachable!() };
         w.write_rows(RasterData::F32(base.clone()), 50).unwrap();
         assert!(w.finish().unwrap_err().to_string().contains("overview 1"));
+    }
+
+    /// `write_level_rows` checks memory against the overview level's own width and pending rows,
+    /// not level 0's (which would inflate narrow overview strips by the decimation factor).
+    #[test]
+    fn copied_overview_call_bytes_uses_overview_level_dimensions() {
+        let cfg = crate::raster::RasterConfig { cols: 16_384, rows: 16, bands: 1, data_type: DataType::F32, ..Default::default() };
+        let header = Raster::from_data_native(cfg, RasterData::F32(vec![0.0; 16_384 * 16])).unwrap();
+        let opts = TiffOptions { cog: true, tile_size: Some(16), copied_levels: vec![(64, 16)], ..Default::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = CogWriter::create(dir.path().join("wide.tif").to_str().unwrap(), &header, &opts).unwrap();
+        w.write_rows(RasterData::F32(vec![0.0; 16_384 * 16]), 16).unwrap();
+        let ov_bytes = 64 * 16 * std::mem::size_of::<f32>();
+        let lvl1 = w.call_bytes_for(1, ov_bytes, 0, 16, false).unwrap();
+        let lvl0 = w.call_bytes_for(0, ov_bytes, 0, 16, false).unwrap();
+        assert!(
+            lvl0.saturating_sub(lvl1) >= (16_384 - 64) * 16 * std::mem::size_of::<f32>(),
+            "overview call_bytes ({lvl1}) should reflect level 1's 64 cols, not level 0's 16384 cols ({lvl0})"
+        );
+        // Pending rows on level 1 also affect `cut` for level 1 even after level 0 is complete.
+        w.write_level_rows(1, RasterData::F32(vec![0.0; 64 * 8]), 8, None).unwrap();
+        let after_partial = w.call_bytes_for(1, 64 * 8 * std::mem::size_of::<f32>(), 0, 8, false).unwrap();
+        assert!(after_partial > 0);
+        w.write_level_rows(1, RasterData::F32(vec![0.0; 64 * 8]), 8, None).unwrap();
+        w.finish().unwrap();
     }
 
     /// Supplied overviews are refused where they cannot be written as given: another band count,

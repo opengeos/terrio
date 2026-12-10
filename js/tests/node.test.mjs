@@ -241,6 +241,11 @@ test("a COG written from a GeoTIFF with overviews copies them, as GDAL's COG dri
   const computed = source.toBytes("c.tif", { format: "COG", tileSize: 16, creationOptions: { OVERVIEWS: "IGNORE_EXISTING" } });
   assert.deepEqual(terrio.open(computed, "c.tif").overviews, [[35, 25], [17, 12], [8, 6]]);
   assert.throws(() => source.toBytes("c.tif", { format: "COG", creationOptions: { OVERVIEWS: "SOMETIMES" } }), /OVERVIEWS/);
+  // A masked source's own mask is not mistaken for a caller-supplied mask option, so
+  // FORCE_USE_EXISTING with OVERVIEW_COUNT=0 succeeds and writes no overviews.
+  const masked = terrio.open(readFileSync(new URL("../../crates/terrio/tests/data/cog_copy/mask_after_overviews.tif", import.meta.url)), "m.tif");
+  const zeroOvr = terrio.open(masked.toBytes("c.tif", { format: "COG", creationOptions: { OVERVIEWS: "FORCE_USE_EXISTING", OVERVIEW_COUNT: "0" } }), "c.tif");
+  assert.deepEqual(zeroOvr.overviews, []);
 });
 
 test("whole-raster toBytes keeps source items before explicit overrides and domain filtering", () => {

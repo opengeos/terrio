@@ -2193,7 +2193,8 @@ impl LazyRaster {
             let mut options = options.clone();
             options.creation_options.push(("@COPY_SRC_OVERVIEWS".into(), source));
             self.prepare_output_mask(path, &mut options, Window::full(width, height), None)?;
-            let mut whole = self.read()?;
+            let whole = self.read()?;
+            let mut whole = self.copy_header(whole);
             // The dataset's metadata items, which a window read leaves out (the rows written
             // below carry them in the header).
             if let Inner::Tiff(t) = &self.inner {
@@ -2469,13 +2470,14 @@ impl LazyRaster {
         // The width goes through the inheritance policy, which keeps native samples where the
         // options refuse packed ones (a predictor, JXL).
         let capacity = (self.data_type().size_bytes() * 8) as u16;
+        let nodatas: Vec<Option<f64>> = (1..=self.band_count()).map(|b| self.band_nodata(b)).collect();
         if let (Some(base), Some(widest)) = (self.level_sample_bits(None), self.copy_sample_bits(None))
             && widest > base
             && let Some(bits) = options.inherited_sample_bits(
                 RasterDriver::Cog,
                 self.data_type(),
                 &vec![Some(widest.min(capacity)); self.band_count()],
-                &vec![self.nodata(); self.band_count()],
+                &nodatas,
             )
         {
             options.creation_options.push(("NBITS".into(), bits.to_string()));
