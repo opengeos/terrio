@@ -564,4 +564,147 @@ mod tests {
         assert_eq!(ds_trans.band_categories(1), ["red_cat"]);
         assert_eq!(ds_trans.band_categories(4), ["alpha_cat"]);
     }
+
+    fn interleaved_rgb_spread(pixels: &[u8], channels: usize) -> u8 {
+        let mut min_ch = [255u8; 3];
+        let mut max_ch = [0u8; 3];
+        for px in pixels.chunks_exact(channels) {
+            for c in 0..3 {
+                min_ch[c] = min_ch[c].min(px[c]);
+                max_ch[c] = max_ch[c].max(px[c]);
+            }
+        }
+        (0..3).map(|c| max_ch[c] - min_ch[c]).max().unwrap()
+    }
+
+    #[test]
+    fn lossy_flat_colors_decode_uniformly_without_checkerboard() {
+        let (cols, rows) = (256, 256);
+        let n = cols * rows;
+        let flat_raster = |r: u8, g: u8, b: u8| {
+            let mut v = Vec::with_capacity(3 * n);
+            v.extend(std::iter::repeat_n(r, n));
+            v.extend(std::iter::repeat_n(g, n));
+            v.extend(std::iter::repeat_n(b, n));
+            raster(cols, rows, 3, v)
+        };
+
+        // Reported flat colour at QUALITY 50, 75, 90, 100: uniform output and compact size.
+        let reported = flat_raster(90, 140, 200);
+        for quality in ["50", "75", "90", "100"] {
+            let bytes = encode(&reported, &co(&[("QUALITY", quality), ("LOSSLESS", "NO")])).unwrap();
+            let (pixels, has_alpha) = decode(&bytes);
+            assert!(!has_alpha);
+            assert_eq!(interleaved_rgb_spread(&pixels, 3), 0, "QUALITY={quality}");
+            assert!(bytes.len() <= 220, "QUALITY={quality} produced {} bytes", bytes.len());
+        }
+
+        // Extremes and seeded pseudo-random colours across qualities where UV or Y2 oscillated.
+        let mut colours =
+            vec![(0, 0, 0), (255, 255, 255), (255, 0, 0), (0, 255, 0), (0, 0, 255), (128, 128, 128), (1, 1, 1), (254, 254, 254)];
+        let mut state = 1u64;
+        for _ in 0..20 {
+            let mut next = || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (state >> 56) as u8
+            };
+            colours.push((next(), next(), next()));
+        }
+        let small_n = 64 * 64;
+        for &(r, g, b) in &colours {
+            let mut v = Vec::with_capacity(3 * small_n);
+            v.extend(std::iter::repeat_n(r, small_n));
+            v.extend(std::iter::repeat_n(g, small_n));
+            v.extend(std::iter::repeat_n(b, small_n));
+            let rast = raster(64, 64, 3, v);
+            for quality in ["50", "55", "75", "90", "91", "92", "100"] {
+                let bytes = encode(&rast, &co(&[("QUALITY", quality), ("LOSSLESS", "NO")])).unwrap();
+                let (pixels, _) = decode(&bytes);
+                assert_eq!(interleaved_rgb_spread(&pixels, 3), 0, "colour=({r},{g},{b}) QUALITY={quality}");
+            }
+        }
+
+        // Semi-transparent flat RGBA: uniform RGB and exact alpha.
+        let mut rgba = Vec::with_capacity(4 * small_n);
+        rgba.extend(std::iter::repeat_n(90, small_n));
+        rgba.extend(std::iter::repeat_n(140, small_n));
+        rgba.extend(std::iter::repeat_n(200, small_n));
+        rgba.extend(std::iter::repeat_n(128, small_n));
+        let rast_rgba = raster(64, 64, 4, rgba);
+        for quality in ["50", "75", "90"] {
+            let bytes = encode(&rast_rgba, &co(&[("QUALITY", quality), ("LOSSLESS", "NO")])).unwrap();
+            let (pixels, has_alpha) = decode(&bytes);
+            assert!(has_alpha);
+            assert_eq!(interleaved_rgb_spread(&pixels, 4), 0, "RGBA QUALITY={quality}");
+            assert!(pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 128), "RGBA alpha QUALITY={quality}");
+        }
+    }
+
+    #[test]
+    fn lossy_flat_region_next_to_texture_has_no_checkerboard() {
+        let (cols, rows) = (256, 256);
+        let n = cols * rows;
+        let mut v = vec![0u8; 3 * n];
+        for y in 0..rows {
+            for x in 0..cols {
+                let i = y * cols + x;
+                if x < cols / 2 {
+                    v[i] = 40;
+                    v[n + i] = 90;
+                    v[2 * n + i] = 140;
+                } else {
+                    let fx = x as f64 / cols as f64;
+                    let fy = y as f64 / rows as f64;
+                    v[i] = (128.0 + 90.0 * (2.0 * std::f64::consts::PI * (3.0 * fx + 2.0 * fy)).sin()) as u8;
+                    v[n + i] = (128.0 + 80.0 * (2.0 * std::f64::consts::PI * (5.0 * fx - 4.0 * fy)).cos()) as u8;
+                    v[2 * n + i] = (128.0 + 70.0 * (2.0 * std::f64::consts::PI * (2.0 * fx + 7.0 * fy)).sin()) as u8;
+                }
+            }
+        }
+        let rast = raster(cols, rows, 3, v);
+        for quality in ["50", "75", "90"] {
+            let bytes = encode(&rast, &co(&[("QUALITY", quality), ("LOSSLESS", "NO")])).unwrap();
+            let (pixels, _) = decode(&bytes);
+            let mut min_ch = [255u8; 3];
+            let mut max_ch = [0u8; 3];
+            for y in 16..rows - 16 {
+                for x in 16..cols / 2 - 16 {
+                    let off = (y * cols + x) * 3;
+                    for c in 0..3 {
+                        min_ch[c] = min_ch[c].min(pixels[off + c]);
+                        max_ch[c] = max_ch[c].max(pixels[off + c]);
+                    }
+                }
+            }
+            let spread = (0..3).map(|c| max_ch[c] - min_ch[c]).max().unwrap();
+            assert_eq!(spread, 0, "lake flat interior spread at QUALITY={quality}");
+        }
+    }
+
+    #[test]
+    fn geotiff_webp_flat_color_has_no_checkerboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (512, 512);
+        let n = cols * rows;
+        let mut v = Vec::with_capacity(3 * n);
+        v.extend(std::iter::repeat_n(90, n));
+        v.extend(std::iter::repeat_n(140, n));
+        v.extend(std::iter::repeat_n(200, n));
+        let ds = RasterDataset::with_driver(raster(cols, rows, 3, v), RasterDriver::GTiff, false);
+        let options = crate::RasterWriteOptions {
+            driver: Some(RasterDriver::GTiff),
+            creation_options: co(&[("COMPRESS", "WEBP"), ("TILED", "YES"), ("BLOCKXSIZE", "256"), ("BLOCKYSIZE", "256")]),
+            ..Default::default()
+        };
+        let path = dir.path().join("flat_webp.tif");
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &options).unwrap();
+        let back = crate::open_raster(path.to_str().unwrap()).unwrap();
+        let RasterData::U8(got) = &back.raster.data else { panic!("expected U8 bands") };
+        for b in 0..3 {
+            let band = &got[b * n..(b + 1) * n];
+            let min = *band.iter().min().unwrap();
+            let max = *band.iter().max().unwrap();
+            assert_eq!(max - min, 0, "GeoTIFF WEBP band {b} spread");
+        }
+    }
 }
