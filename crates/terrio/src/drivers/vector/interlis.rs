@@ -101,8 +101,9 @@ pub(crate) fn read_bytes(bytes: &[u8]) -> Result<Vec<Layer>> {
     parse(bytes)
 }
 
-/// Reserves, and releases, the memory reading `len` bytes takes, about 3 bytes per byte (3.3 GB for
-/// a 1.26 GB file), so that a file too large for it fails here instead of aborting half-way.
+/// Refuses a file whose reading, about 3 bytes of memory per byte (3.3 GB for a 1.26 GB file), the
+/// system would not even grant in one block, as GeoJSON's reader does. The block is released at
+/// once: this is an early error for sizes far too large, not a guarantee that the read fits.
 fn reserve(len: u64) -> Result<()> {
     let need = usize::try_from(len).unwrap_or(usize::MAX).saturating_mul(3);
     let mut probe: Vec<u8> = Vec::new();
@@ -275,7 +276,6 @@ fn add_object(layers: &mut Vec<Collected>, by_name: &mut HashMap<String, usize>,
     }
     for (name, value) in attributes {
         match value {
-            Value::String(v) if v.is_empty() => {}
             Value::String(v) => values.push((layer.field(&name, false), v, false)),
             v => values.push((layer.field(&name, true), v.to_string(), true)),
         }
@@ -307,6 +307,8 @@ fn is_geometry(e: &Element) -> bool {
 
 /// Collects the geometry of an attribute, and tells whether it holds geometry and nothing else.
 fn collect(attribute: &Element, out: &mut Vec<Part>) -> Result<bool> {
+    // Every sibling is visited, so that all geometry is checked, also what ends up as JSON.
+    let mut only_geometry = !attribute.children.is_empty();
     for child in &attribute.children {
         match child.name.as_str() {
             "COORD" => out.push(Part::Point(coord(child)?)),
@@ -322,15 +324,13 @@ fn collect(attribute: &Element, out: &mut Vec<Part>) -> Result<bool> {
             }
             _ if is_structure(child) && !child.children.is_empty() => {
                 for inner in &child.children {
-                    if !collect(inner, out)? {
-                        return Ok(false);
-                    }
+                    only_geometry &= collect(inner, out)?;
                 }
             }
-            _ => return Ok(false),
+            _ => only_geometry = false,
         }
     }
-    Ok(!attribute.children.is_empty())
+    Ok(only_geometry)
 }
 
 /// The ring of a `BOUNDARY`, whose polylines are consecutive pieces of it.
@@ -384,6 +384,9 @@ fn polylines(e: &Element) -> Result<Vec<Vec<Coord>>> {
     let clipped: Vec<&Element> = e.children.iter().filter(|c| c.name == "CLIPPED").collect();
     if clipped.is_empty() {
         return Ok(vec![segments(e)?]);
+    }
+    if clipped.len() != e.children.iter().filter(|c| c.name != "LINEATTR").count() {
+        return Err(invalid("a POLYLINE mixes CLIPPED parts and segments"));
     }
     clipped.into_iter().map(segments).collect()
 }
@@ -659,9 +662,15 @@ mod tests {
         assert!(a.features[1].geometry.is_none(), "another attribute does not stand in for the geometry");
         assert_eq!(text(a, "Q", 1), r#"{"COORD":[{"C1":["2"],"C2":["0"]}]}"#);
         assert_eq!(text(a, "S", 0), r#"[{"M.S":{"G":{"COORD":[{"C1":["1"],"C2":["0"]}]},"V":"x"}}]"#);
+        let hidden = r#"<M.T.A TID="1"><S><M.S><V>x</V><G><COORD><C1>NaN</C1><C2>0</C2></COORD></G></M.S></S></M.T.A>"#;
+        assert!(parse(data(hidden).as_bytes()).is_err(), "geometry after other data is still checked");
+        let empty = parse(data(r#"<M.T.A TID="1"><N></N></M.T.A>"#).as_bytes()).unwrap();
+        assert_eq!(text(&empty[0], "N", 0), "", "an empty value keeps its column");
         let cut = "<CLIPPED><COORD><C1>0</C1><C2>0</C2></COORD><COORD><C1>1</C1><C2>0</C2></COORD></CLIPPED>";
         let layers = parse(data(&format!(r#"<M.T.A TID="1"><G><POLYLINE>{cut}{cut}</POLYLINE></G></M.T.A>"#)).as_bytes()).unwrap();
         assert!(matches!(&layers[0].features[0].geometry, Some(Geometry::MultiLineString(l)) if l.len() == 2));
+        let mixed = data(&format!(r#"<M.T.A TID="1"><G><POLYLINE>{one}{cut}</POLYLINE></G></M.T.A>"#));
+        assert!(parse(mixed.as_bytes()).is_err(), "points beside CLIPPED parts are not dropped");
     }
 
     #[test]
