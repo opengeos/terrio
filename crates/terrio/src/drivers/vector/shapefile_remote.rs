@@ -78,15 +78,16 @@ fn sidecar_extension(shp_name: &str, ext: &str) -> String {
     if upper { ext.to_ascii_uppercase() } else { ext.to_string() }
 }
 
-/// A small file fetched whole; `None` when it is more than [`SIDECAR_CAP`] long.
-fn fetch_whole(remote: &Remote, http: &HttpOptions) -> Result<Option<Vec<u8>>> {
+/// A small file fetched whole; an error when it is more than [`SIDECAR_CAP`] long, so that the
+/// files are downloaded and the download reads it.
+fn fetch_whole(remote: &Remote, http: &HttpOptions) -> Result<Vec<u8>> {
     let mut reader = RangeReader::open_with(remote, http.clone())?;
     if reader.len() > SIDECAR_CAP {
-        return Ok(None);
+        return Err(Error::InvalidData(format!("a sidecar of more than {SIDECAR_CAP} bytes is not read by range")));
     }
     let mut bytes = Vec::with_capacity(reader.len() as usize);
     reader.read_to_end(&mut bytes)?;
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 /// What fetching `ranges` of a file `len` long costs, in bytes, in blocks of `block` bytes: those
@@ -179,7 +180,7 @@ impl Files {
         let qix = RangeReader::open_with(&sidecar("qix")?, http.clone())?;
         let text = |ext: &str| match fetch_whole(&sidecar(ext)?, &http) {
             Err(error) if is_missing(&error) => Ok(None),
-            found => found,
+            found => found.map(Some),
         };
         let mut pieces = crate::par::map_waiting(5, 5, |i| -> Result<(Option<RangeReader>, Option<Vec<u8>>)> {
             let reader = |remote: Remote| RangeReader::open_with(&remote, http.clone()).map(|r| (Some(r), None));

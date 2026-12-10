@@ -448,3 +448,21 @@ fn a_remote_shapefile_that_is_not_one_is_refused() {
     let error = terrio::open_vector(&format!("{base}/fake.shp"), &options).unwrap_err().to_string();
     assert!(error.contains("not recognized") || error.contains("not a shapefile"), "{error}");
 }
+
+#[test]
+fn a_prj_too_large_to_fetch_whole_gives_the_download_s_result() {
+    let directory = fixture(true);
+    // A `.prj` of more than the 16 MiB a read by range fetches whole: the WKT, then blanks.
+    let mut prj = WGS84_PRJ.as_bytes().to_vec();
+    prj.resize(prj.len() + (17 << 20), b' ');
+    std::fs::write(directory.path().join("points.prj"), &prj).unwrap();
+    let options = VectorOpenOptions { spatial_filter: Some(BOXES[0]), ..Default::default() };
+    let local = terrio::open_vector(directory.path().join("points.shp").to_str().unwrap(), &options).unwrap().layers.remove(0);
+    assert!(local.crs_epsg().is_some(), "the local read has a CRS");
+    let (base, counter) = serve(directory.path().to_path_buf());
+    let remote = terrio::open_vector(&format!("{base}/points.shp"), &options).unwrap().layers.remove(0);
+    assert_eq!(keys(&remote), keys(&local));
+    assert_eq!(remote.crs_epsg(), local.crs_epsg());
+    let (_, bytes, _) = counter.take();
+    assert!(bytes > prj.len() as u64, "{bytes} bytes: the files are downloaded");
+}
