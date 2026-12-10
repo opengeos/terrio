@@ -463,11 +463,11 @@ class _VRT:
             numpy.ndarray: `(height, width)`.
         """
         ds = self.ds
-        dtype_str = np.dtype(dtype).str
-        key = (band, iw, fw, buf, resampling, dtype_str)
-        hit = self.cache.get(key)
+        tail = (iw, fw, buf, resampling, np.dtype(dtype).str)
+        key = (band, *tail)
+        hit: np.ndarray | None = self.cache.get(key)
         if hit is not None:
-            return np.asarray(hit)
+            return hit
         if band is None:
             raster = ds._raster
 
@@ -492,10 +492,11 @@ class _VRT:
             )
             self.cache[key] = got[0]
             return got[0]
-        nodata = ds.nodatavals[band - 1]
+        nodatavals = ds.nodatavals
+        nodata = nodatavals[band - 1]
         if band in self.bands:
             bands = list(
-                dict.fromkeys(b for b in self.bands if _same_nodata(ds.nodatavals[b - 1], nodata))
+                dict.fromkeys(b for b in self.bands if _same_nodata(nodatavals[b - 1], nodata))
             )
         else:
             bands = [band]
@@ -517,7 +518,7 @@ class _VRT:
             )
         )
         for i, b in enumerate(bands):
-            self.cache[(b, iw, fw, buf, resampling, dtype_str)] = got[i]
+            self.cache[(b, *tail)] = got[i]
         return got[bands.index(band)]
 
     def _background(self, buf: tuple[int, int], dtype: Any, mask_band: bool = False) -> np.ndarray:

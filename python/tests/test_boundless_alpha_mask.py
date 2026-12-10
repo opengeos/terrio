@@ -116,7 +116,7 @@ def test_boundless_masked_gray_band_of_gray_alpha(tmp_path, dtype):
 
 @pytest.mark.parametrize("resampling", [Resampling.bilinear, Resampling.cubic])
 @pytest.mark.parametrize("masked", [False, True])
-def test_boundless_resampled_colour_bands_without_alpha(tmp_path, resampling, masked):
+def test_boundless_resampled_colour_bands_match_alpha_masked_read(tmp_path, resampling, masked):
     """Resampled boundless reads of colour bands use the alpha mask without cache key collision."""
     path, _ = _write_rgba(tmp_path, "rgba_rs.tif")
     with rio.open(path) as src:
@@ -144,8 +144,8 @@ def test_boundless_resampled_colour_bands_without_alpha(tmp_path, resampling, ma
             assert np.array_equal(rgb, all_four[:3])
 
 
-def test_boundless_source_cache_reuses_bands_and_alpha_read(tmp_path, monkeypatch):
-    """`_source_read` caches requested bands and unrequested alpha reads separately."""
+def test_boundless_source_reads_are_batched_and_alpha_read_once_per_call(tmp_path, monkeypatch):
+    """`_source_read` batches requested bands and reads an unrequested alpha band once per call."""
     path, _ = _write_rgba(tmp_path, "rgba_cache.tif")
     calls: list[list[int]] = []
     orig_raster_io = _boundless.raster_io
