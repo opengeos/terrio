@@ -24,8 +24,9 @@
 //! file that ends inside an element or has a second root is refused, coordinates must be finite,
 //! boundary pieces must connect into a closed ring, and degenerate lines and rings are refused.
 //!
-//! The whole dataset is held in memory: from a path this reads files of about a gigabyte, and input
-//! already in memory is limited to 256 MiB. A streaming reading (a feature at a time, as `gml_stream.rs`) is the next step for larger ones.
+//! The whole dataset is held in memory. Input already in memory is limited to 256 MiB. A file read
+//! from its path is not, and that includes the local copy of a remote one: municipal files are over
+//! a gigabyte. A streaming reading (a feature at a time, as `gml_stream.rs`) is the next step.
 
 use super::xml::{self, Element};
 use crate::vector::open_ring;
@@ -278,10 +279,11 @@ fn ring(boundary: &Element) -> Result<Vec<Coord>> {
         return Err(invalid("a BOUNDARY does not close into a ring"));
     }
     let first = &ring[0];
-    let spans_area = ring
-        .iter()
-        .find(|p| p.x != first.x || p.y != first.y)
-        .is_some_and(|second| ring.iter().any(|p| (second.x - first.x) * (p.y - first.y) != (second.y - first.y) * (p.x - first.x)));
+    // In 3D: a vertical wall encloses an area although its points are in a line seen from above.
+    let from_first = |p: &Coord| [p.x - first.x, p.y - first.y, p.z.unwrap_or(0.0) - first.z.unwrap_or(0.0)];
+    let spans_area = ring.iter().map(from_first).find(|a| a.iter().any(|v| *v != 0.0)).is_some_and(|a| {
+        ring.iter().map(from_first).any(|b| a[1] * b[2] != a[2] * b[1] || a[2] * b[0] != a[0] * b[2] || a[0] * b[1] != a[1] * b[0])
+    });
     if !spans_area {
         return Err(invalid("a BOUNDARY encloses no area"));
     }
@@ -384,14 +386,19 @@ fn to_json(e: &Element) -> Value {
         let member = |c: &Element| Value::Object(Map::from_iter([(c.name.clone(), to_json(c))]));
         return Value::Array(e.children.iter().map(member).collect());
     }
+    // A child's value may itself be a list, so what has become a list here is remembered.
+    let mut lists = HashSet::new();
     for child in &e.children {
         let value = to_json(child);
         match map.get_mut(&child.name) {
             None => {
                 map.insert(child.name.clone(), value);
             }
-            Some(Value::Array(list)) => list.push(value),
-            Some(first) => *first = Value::Array(vec![first.take(), value]),
+            Some(Value::Array(list)) if lists.contains(child.name.as_str()) => list.push(value),
+            Some(first) => {
+                *first = Value::Array(vec![first.take(), value]);
+                lists.insert(child.name.as_str());
+            }
         }
     }
     Value::Object(map)
@@ -512,6 +519,10 @@ mod tests {
         assert_eq!(text(a, "N", 0), "  Ana  ");
         let mixed = data(r#"<M.T.A TID="1"><S><Via>A</Via><Via>B</Via><Numero>3</Numero></S></M.T.A>"#);
         assert_eq!(text(&parse(mixed.as_bytes()).unwrap()[0], "S", 0), r#"{"Via":["A","B"],"Numero":"3"}"#);
+        let lists = "<L><M.A><V>1</V></M.A><M.B><V>2</V></M.B></L>";
+        let twice = data(&format!(r#"<M.T.A TID="1"><S>{lists}{lists}</S></M.T.A>"#));
+        let one = r#"[{"M.A":{"V":"1"}},{"M.B":{"V":"2"}}]"#;
+        assert_eq!(text(&parse(twice.as_bytes()).unwrap()[0], "S", 0), format!(r#"{{"L":[{one},{one}]}}"#));
         assert_eq!(text(a, "S", 0), r#"{"M.S":{"TID":"s1","V":" x "}}"#);
         assert_eq!(text(a, "E", 0), r#"{"REF":"p2","Note":"n"}"#);
         assert_eq!(text(a, "L", 0), r#"[{"M.A":{"V":"1"}},{"M.B":{"V":"2"}},{"M.A":{"V":"3"}}]"#);
@@ -530,6 +541,11 @@ mod tests {
         refused(line(&square([(0., 0.), (1., 0.), (1., 1.), (0., 1.)])));
         refused(line(&square([(0., 0.), (1., 0.), (2., 0.), (0., 0.)])));
         refused(line(&square([(0., 0.), (0., 0.), (0., 0.), (0., 0.)])));
+        let wall: String = [(0, 0), (10, 0), (10, 5), (0, 5), (0, 0)]
+            .iter()
+            .map(|(x, z)| format!("<COORD><C1>{x}</C1><C2>0</C2><C3>{z}</C3></COORD>"))
+            .collect();
+        assert!(parse(surface(&format!("<BOUNDARY>{}</BOUNDARY>", line(&wall))).as_bytes()).is_ok(), "a vertical wall");
         let apart = "<COORD><C1>5</C1><C2>5</C2></COORD><COORD><C1>0</C1><C2>0</C2></COORD>";
         refused(line("<COORD><C1>0</C1><C2>0</C2></COORD><COORD><C1>1</C1><C2>0</C2></COORD>") + &line(apart));
     }
