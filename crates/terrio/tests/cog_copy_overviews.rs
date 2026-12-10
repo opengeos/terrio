@@ -394,3 +394,78 @@ fn a_raster_written_whole_records_the_resampling_of_the_overviews_it_copies() {
     std::fs::write(&out, bytes).unwrap();
     assert_eq!(gdal_metadata(out.to_str().unwrap()), gdal_metadata(&streamed));
 }
+
+/// A 9-bit GeoTIFF with an external overview of 12-bit values, which an overview wider than its
+/// image is (GDAL builds them as wide as the image; other writers need not).
+fn nine_bit_source_with_a_wider_overview(dir: &std::path::Path) -> String {
+    let nbits = |bits: &str| RasterWriteOptions {
+        compression: Some("DEFLATE".into()),
+        creation_options: vec![("NBITS".into(), bits.into())],
+        ..Default::default()
+    };
+    let path = dir.join("wide.tif").to_string_lossy().into_owned();
+    let values = |cols: usize, rows: usize, top: usize| -> Vec<f64> { (0..cols * rows).map(|i| ((i * 37) % top) as f64).collect() };
+    let cfg = |cols, rows| terrio::RasterConfig { cols, rows, bands: 1, data_type: DataType::U16, ..Default::default() };
+    let base = RasterDataset::new(terrio::Raster::from_data(cfg(128, 96), values(128, 96, 500)).unwrap(), false);
+    terrio::write_raster_dataset(&base, &path, &nbits("9")).unwrap();
+    let overview = RasterDataset::new(terrio::Raster::from_data(cfg(64, 48), values(64, 48, 2000)).unwrap(), false);
+    let sidecar = dir.join("overview.tif").to_string_lossy().into_owned();
+    terrio::write_raster_dataset(&overview, &sidecar, &nbits("12")).unwrap();
+    std::fs::rename(&sidecar, format!("{path}.ovr")).unwrap();
+    path
+}
+
+#[test]
+fn a_cog_written_in_place_keeps_overviews_wider_than_its_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = nine_bit_source_with_a_wider_overview(dir.path());
+    let (sizes, source_levels) = levels(&path);
+    assert_eq!(sizes, vec![(64, 48)]);
+    terrio::open_raster_lazy(&path).unwrap().write(&path, &cog(&[])).unwrap();
+    assert_eq!(levels(&path), (sizes, source_levels));
+}
+
+#[test]
+fn a_raster_written_whole_keeps_overviews_wider_than_its_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = nine_bit_source_with_a_wider_overview(dir.path());
+    let (sizes, source_levels) = levels(&path);
+    let mut lazy = terrio::open_raster_lazy(&path).unwrap();
+    let options = lazy.with_copied_overviews("out.tif", &cog(&[])).unwrap();
+    let bytes = terrio::memory::write_raster_bytes(&lazy.read().unwrap(), "out.tif", &options).unwrap();
+    let out = dir.path().join("out.tif");
+    std::fs::write(&out, bytes).unwrap();
+    assert_eq!(levels(out.to_str().unwrap()), (sizes, source_levels));
+}
+
+#[test]
+fn translate_over_its_source_copies_the_overviews_when_it_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    // A raster that fits one COG tile has no overviews of its own to compute: those it has are copied.
+    let src = source(dir.path(), &sample(300, 200), &[3, 5]);
+    let (src_sizes, src_levels) = levels(&src);
+    assert_eq!(src_sizes.len(), 2);
+    for co in [&[][..], &[("OVERVIEWS", "FORCE_USE_EXISTING")][..]] {
+        let copy = dir.path().join("copy.tif").to_string_lossy().into_owned();
+        std::fs::copy(&src, &copy).unwrap();
+        let mut lazy = terrio::open_raster_lazy(&copy).unwrap();
+        translate_lazy_to_file(&mut lazy, &TranslateOptions::default(), OverviewSelection::Auto, &copy, &cog(co)).unwrap();
+        let (sizes, values) = levels(&copy);
+        assert_eq!(sizes, src_sizes, "{co:?}");
+        assert!(values == src_levels, "{co:?}: the levels' values differ");
+    }
+}
+
+#[test]
+fn translate_of_a_masked_source_cannot_force_the_overviews_it_does_not_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.tif").to_string_lossy().into_owned();
+    let translate = |co: &[(&str, &str)]| {
+        let mut lazy = terrio::open_raster_lazy(&rgb_mask()).unwrap();
+        translate_lazy_to_file(&mut lazy, &TranslateOptions::default(), OverviewSelection::Auto, &out, &cog(co))
+    };
+    let error = translate(&[("OVERVIEWS", "FORCE_USE_EXISTING")]).unwrap_err();
+    assert!(error.to_string().contains("FORCE_USE_EXISTING"), "{error}");
+    // AUTO computes them.
+    translate(&[]).unwrap();
+}

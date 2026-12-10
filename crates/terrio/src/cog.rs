@@ -2464,6 +2464,17 @@ impl LazyRaster {
                 Ok(Arc::new(level.raster))
             })
             .collect::<Result<_>>()?;
+        // As `copy_header` for the copy in rows: an overview wider than the image keeps its values,
+        // so the output is as wide as the widest level (an explicit `NBITS` is the caller's).
+        let given = options.creation_options.iter().any(|(k, _)| k.eq_ignore_ascii_case("NBITS"));
+        let capacity = self.data_type().size_bytes() * 8;
+        if !given
+            && matches!(self.data_type(), DataType::U8 | DataType::U16 | DataType::U32)
+            && let (Some(base), Some(widest)) = (self.level_sample_bits(None), self.copy_sample_bits(None))
+            && widest > base
+        {
+            options.creation_options.push(("NBITS".into(), widest.min(capacity as u16).to_string()));
+        }
         // GDAL ignores the overview resampling for the overviews it copies; supplied ones refuse it.
         options.overview_resampling = None;
         options.creation_options.retain(|(k, _)| !k.eq_ignore_ascii_case("OVERVIEW_RESAMPLING") && !k.eq_ignore_ascii_case("RESAMPLING"));

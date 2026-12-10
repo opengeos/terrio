@@ -101,8 +101,11 @@ retaining the whole source image.
 
 A COG written by `LazyRaster::write` from a GeoTIFF with overviews copies them, as GDAL's COG
 driver does with its default `OVERVIEWS=AUTO`: the source's levels at its sizes and pixels (and
-their masks), read and written a strip of rows at a time, with none of the computed overviews'
-resampling. The `OVERVIEWS` creation option takes GDAL's values (`AUTO`, `IGNORE_EXISTING`,
+their masks), with none of the computed overviews' resampling. They are read and written a strip
+of rows at a time to another file; a write over the source file holds the raster and the copied
+levels whole (and computes the overviews of a masked source, with a warning), and a masked local
+source whose overviews have no masks of their own is read whole when it fits in memory, else its
+overviews are computed (`FORCE_USE_EXISTING` refuses). The `OVERVIEWS` creation option takes GDAL's values (`AUTO`, `IGNORE_EXISTING`,
 `FORCE_USE_EXISTING`, `NONE`) and `OVERVIEW_COUNT` keeps the first levels. `write_raster_dataset`
 has no source to take overviews from: it computes them, unless the caller supplies them
 (`RasterWriteOptions::overview_data`).

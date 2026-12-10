@@ -473,9 +473,11 @@ COG computes, a per-dataset mask with masks of its own at every level or written
 overviews, an external `.ovr`, none at all) and converts it to a COG with GDAL's COG driver and with terrio's `convert` and
 `Raster.write`, with `OVERVIEWS` left at `AUTO` or set to `FORCE_USE_EXISTING`,
 `IGNORE_EXISTING` or `NONE`, and `OVERVIEW_COUNT`. The number and sizes of the levels, every
-sample of every band at every level, every level's mask, nodata, geotransform, CRS, dataset
-metadata, the COG's `IMAGE_STRUCTURE` and the `RESAMPLING` of its overview bands are exactly
-GDAL's. The `INTERLEAVE` of a band-interleaved source is not compared (terrio writes pixel
+sample of every band at every level, every level's mask, nodata, geotransform, CRS, the COG's
+`IMAGE_STRUCTURE` and the `RESAMPLING` of the first overview of band 1 are exactly GDAL's, and so
+is the dataset metadata of `convert`'s output and of `Raster.write`'s when it copies overviews
+(a lazy `Raster.write` of a source with none leaves the dataset's metadata items out, which the
+comparison does not check). The `INTERLEAVE` of a band-interleaved source is not compared (terrio writes pixel
 interleaved COGs; GDAL keeps the source's when the call gives no `COMPRESS`).
 
 On the matrix fixtures (`~/.cache/terrio-bench/matrix/geotiff`) the 16 GeoTIFFs with overviews,

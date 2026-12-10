@@ -738,7 +738,32 @@ fn write_lazy(
     let streams = matches!(driver, Some(crate::formats::RasterDriver::GTiff | crate::formats::RasterDriver::Cog))
         && !src.is_complex()
         && src.input_paths().is_ok_and(|inputs| !super::strips::overwrites(path, &inputs));
+    // A COG that is the whole source as it is copies the source's overviews, as GDAL's COG driver does
+    // with the dataset `gdal_translate` gives it (without general options: no virtual dataset).
+    let whole_copy =
+        read.whole && read.copy && read.read.bands.iter().copied().eq(1..=src.band_count()) && copies_as_is(o, true, true, overview);
+    let as_is = whole_copy && !src.has_mask();
+    // Translate writes no masks for the overviews of a masked source, which `OVERVIEWS=FORCE_USE_EXISTING`
+    // cannot do without (`AUTO` computes them).
+    if whole_copy
+        && src.has_mask()
+        && driver == Some(crate::formats::RasterDriver::Cog)
+        && crate::drivers::gtiff_write::OverviewsMode::from_options(options)?
+            == crate::drivers::gtiff_write::OverviewsMode::ForceUseExisting
+        && !src.overviews().is_empty()
+    {
+        return Err(Error::Unsupported(
+            "OVERVIEWS=FORCE_USE_EXISTING cannot write the source's overviews: the masks of its overviews are not copied by this write"
+                .into(),
+        ));
+    }
     if !streams || !read.by_strips {
+        // Written whole, the overviews are read whole too and written with the raster (an output
+        // that replaces the source reads it before it is written).
+        if as_is && !src.is_complex() {
+            let options = src.with_copied_overviews(path, options)?;
+            return crate::write_raster_dataset(&read.rows(src, 0, oh)?, path, &options);
+        }
         return crate::write_raster_dataset(&read.rows(src, 0, oh)?, path, options);
     }
     // About 64 MB of values per strip, counted as the 8-byte values sources such as VRTs read in;
@@ -749,13 +774,6 @@ fn write_lazy(
     let block = if read.copy { src.row_alignment().filter(|h| start % *h as f64 == 0.0) } else { None };
     let block = super::strips::bounded_alignment(ow, read.read.bands.len(), 8, block);
     let rows = rows_per_strip.unwrap_or_else(|| super::strips::strip_rows(ow, read.read.bands.len(), 8, block)).clamp(1, oh);
-    // A COG that is the whole source as it is copies the source's overviews, as GDAL's COG driver does
-    // with the dataset `gdal_translate` gives it (without general options: no virtual dataset).
-    let as_is = read.whole
-        && read.copy
-        && !src.has_mask()
-        && read.read.bands.iter().copied().eq(1..=src.band_count())
-        && copies_as_is(o, true, true, overview);
     let copy = if as_is { src.overviews_to_copy_in_rows(path, options)? } else { None };
     let with_auto;
     let options = match &copy {
