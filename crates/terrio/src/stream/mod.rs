@@ -702,7 +702,10 @@ fn observe_batch(scan: &mut geojson::SchemaScan, raw: &mut Vec<Vec<u8>>, sequenc
 /// Scans a GeoJSON FeatureCollection, in one pass over its features, for the layer they make (its
 /// fields, geometry type and CRS) and the scan that found them, with the reader of its features.
 /// `open` gives the document from its start, as often as needed. `None` when the document is not a
-/// FeatureCollection that has a `features` array.
+/// FeatureCollection that has a `features` array, or is one that [`geojson::parse`] reads
+/// otherwise than feature by feature: one with a member of `features` that is not a feature, an
+/// integer past the 64-bit range (which it refuses), a second `features` member (it keeps the
+/// last) or text after the document (which it refuses).
 fn scan_geojson<R: Read>(
     open: impl Fn() -> Result<R>,
     stem: &str,
@@ -713,13 +716,22 @@ fn scan_geojson<R: Read>(
     let mut raw = Vec::new();
     let mut buf = Vec::new();
     while c.next_feature(&mut buf)? {
+        if buf.first() != Some(&b'{') || wide_integer(&buf) {
+            return Ok(None);
+        }
         raw.push(std::mem::take(&mut buf));
         if raw.len() >= 16384 {
             observe_batch(&mut scan, &mut raw, false)?;
         }
     }
     observe_batch(&mut scan, &mut raw, false)?;
-    if !c.has_features || c.members.get("type").and_then(|t| t.as_str()) != Some("FeatureCollection") {
+    if !c.has_features
+        || c.repeated
+        || scan.non_feature
+        || c.members.get("type").and_then(|t| t.as_str()) != Some("FeatureCollection")
+        || c.members.values().any(|v| geojson::check_integers(v).is_err())
+        || !c.at_end()?
+    {
         return Ok(None);
     }
     let name = c.members.get("name").and_then(|n| n.as_str()).unwrap_or(stem).to_string();
@@ -730,9 +742,17 @@ fn scan_geojson<R: Read>(
     Ok(Some((layer, scan, GeoJsonSource { collection, decoder, n: 0, batch })))
 }
 
+/// Whether a feature's text holds an integer past the 64-bit signed range, which
+/// [`geojson::parse`] refuses: only a run of 19 digits can be one, so only text with one is decoded.
+fn wide_integer(raw: &[u8]) -> bool {
+    raw.split(|b| !b.is_ascii_digit()).any(|run| run.len() >= 19)
+        && serde_json::from_slice::<serde_json::Value>(raw).is_ok_and(|v| geojson::check_integers(&v).is_err())
+}
+
 fn open_geojson(path: &str, stem: &str, batch: usize) -> Result<(Layer, Box<dyn FeatureSource>)> {
     let Some((layer, scan, source)) = scan_geojson(|| Ok(File::open(path)?), stem, batch)? else {
-        // A single feature or geometry: small enough to read whole.
+        // A single feature or geometry, small enough to read whole, or a document the whole read
+        // answers otherwise.
         let mut l = geojson::read(path)?;
         let features = std::mem::take(&mut l.features);
         return Ok((l, Box::new(MemorySource { features: features.into_iter(), batch })));
@@ -744,17 +764,11 @@ fn open_geojson(path: &str, stem: &str, batch: usize) -> Result<(Layer, Box<dyn 
 /// The layer of a GeoJSON FeatureCollection, read feature by feature as [`open_geojson`] streams
 /// it, so that memory holds the layer and a batch of features, not the document's parsed tree
 /// (many times its size). `open` gives the document from its start, as often as needed. `None`
-/// when the document is not a FeatureCollection with a `features` array, or holds something that
-/// [`geojson::parse`] answers differently (a number past the 64-bit range, a feature that is a
-/// bare geometry, text after the document): the caller then parses the document whole.
+/// when [`scan_geojson`] gives none: the caller then parses the document whole.
 pub(crate) fn read_geojson_collection<R: Read + Send>(open: impl Fn() -> Result<R>, stem: &str) -> Result<Option<Layer>> {
     let Some((mut layer, scan, mut source)) = scan_geojson(open, stem, 16384)? else { return Ok(None) };
-    source.decoder.set_strict();
     while let Some(batch) = source.next_batch()? {
         layer.features.extend(batch);
-    }
-    if source.collection.members.values().try_for_each(geojson::check_integers).is_err() || !source.collection.at_end()? {
-        return Ok(None);
     }
     geojson::declare_read(&layer, &scan);
     Ok(Some(layer))
@@ -1232,10 +1246,11 @@ fn remote_text_driver(path: &str) -> Option<VectorDriver> {
 /// A local copy of a remote file [`remote_text_driver`] names, downloaded as [`crate::vfs::resolve`]
 /// downloads it (by range, to a file, so memory holds none of it) and refused as `open_vector`
 /// refuses it. `None` for any other path, and for a `.geojson` document that may be STAC (one that
-/// names `stac_version` or `asset_templates`), which `open_vector` reads from the document as a
-/// whole, as footprints. Such a document is found in its first bytes, which the download reads
-/// anyway, before it is downloaded, so that the whole read after this one is its only download;
-/// one that names them only further on is found after its download, and downloaded again.
+/// names `stac_version` or `asset_templates`, or may name them with an escape), which
+/// `open_vector` reads from the document as a whole, as footprints. Such a document is found in
+/// its first bytes, which the download reads anyway, before it is downloaded, so that the whole
+/// read after this one is its only download; one that names them only further on is found after
+/// its download, and downloaded again.
 fn remote_text_copy(path: &str) -> Result<Option<crate::vfs::LocalPath>> {
     let Some(driver) = remote_text_driver(path) else { return Ok(None) };
     crate::formats::check_allowed(path, Some(crate::formats::Kind::Vector))?;
@@ -1254,10 +1269,14 @@ fn remote_text_copy(path: &str) -> Result<Option<crate::vfs::LocalPath>> {
     Ok(Some(copy))
 }
 
-/// Whether text holds `"stac_version"` or `"asset_templates"`.
+/// Whether text holds `"stac_version"` or `"asset_templates"`, or an escaped lowercase letter or
+/// underscore (`\u005f`, `\u0060` to `\u007a`), which may spell either of them.
 fn names_stac_member(text: &[u8]) -> bool {
-    use memchr::memmem::find;
-    find(text, b"\"stac_version\"").is_some() || find(text, b"\"asset_templates\"").is_some()
+    use memchr::memmem::{find, find_iter};
+    find(text, b"\"stac_version\"").is_some()
+        || find(text, b"\"asset_templates\"").is_some()
+        || find_iter(text, b"\\u00")
+            .any(|i| matches!(text.get(i + 4..i + 6), Some([b'5', b'f' | b'F'] | [b'6', _] | [b'7', b'0'..=b'9' | b'a' | b'A'])))
 }
 
 /// Whether a file holds `"stac_version"` or `"asset_templates"`.

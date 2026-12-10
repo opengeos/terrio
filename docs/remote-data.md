@@ -91,9 +91,13 @@ A GeoJSON, GeoJSON text sequence or CSV file at a URL (or in S3) whose file name
 downloaded once to a temporary file, as any remote file is, and read from it as a stream:
 `terrio.open_stream` and `terrio convert` (to any output written as a stream; those that profile
 the layer first read the copy again, not the URL) hold a batch of features at a time, not the
-document. A `.geojson` document that names `stac_version` or `asset_templates` is a STAC document
-and is read whole, as before, from its own download (one that names them only after its first
-16 KiB is downloaded twice). `terrio.open_vector` of a URL downloads and reads the file whole.
+document. A `.geojson` document that names `stac_version` or `asset_templates` (or may name them
+with an escape, such as `\u005f`) may be a STAC document and is read whole, as before, from its own
+download (one that names them only after its first 16 KiB is downloaded twice). A document that
+`terrio.open_vector` reads otherwise than feature by feature (one with an integer past the 64-bit
+range, a member of `features` that is not a feature, a repeated `features` member or text after
+the document) is read whole from the copy, as `terrio.open_vector` reads it. `terrio.open_vector`
+of a URL downloads and reads the file whole.
 
 ```sh
 # A 30 GB archive of terrain tiles: the header and one tile for info, a few tiles for a window.

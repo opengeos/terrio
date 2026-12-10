@@ -165,15 +165,16 @@ pub fn read(path: &str) -> Result<Layer> {
 
 /// Parses GeoJSON. `default_name` names a layer whose collection has no `name`.
 pub fn parse(bytes: &[u8], default_name: &str) -> Result<Layer> {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    reserve_parse_memory(bytes.len(), "GeoJSON")?;
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    reserve_parse_memory(text.len(), "GeoJSON")?;
     // A FeatureCollection is read feature by feature, so that memory holds the layer and a batch of
     // features rather than the document's tree; anything else, and any document the scan cannot take
-    // as the whole parse would, is parsed whole, errors included.
+    // as the whole parse would, is parsed whole, errors included. The scan skips a byte order mark
+    // itself.
     if let Ok(Some(layer)) = crate::stream::read_geojson_collection(|| Ok(bytes), default_name) {
         return Ok(layer);
     }
-    parse_tree(bytes, default_name)
+    parse_tree(text, default_name)
 }
 
 /// [`parse`] of a document read whole into a tree of values.
@@ -260,6 +261,9 @@ pub(crate) struct SchemaScan {
     /// Integers at the ends of the 64-bit range are integers, as GDAL's TopoJSON reader reads
     /// them, rather than the clamped reals of its GeoJSON reader.
     exact_int64_ends: bool,
+    /// Some record is not of type `Feature`: its root is typed as a geometry, which [`parse`]
+    /// does not do for a member of a collection's `features`.
+    pub(crate) non_feature: bool,
 }
 
 /// What the schema scan needs of a feature, without building its geometry: its id, properties,
@@ -822,6 +826,7 @@ impl SchemaScan {
 
     /// Infers a root geometry by the same declared-type rules at every record position.
     fn observe_root_geometry(&mut self, raw: &[u8]) -> Result<()> {
+        self.non_feature = true;
         let root: GeomField = serde_json::from_slice(raw).map_err(|error| Error::InvalidData(format!("GeoJSON: {error}")))?;
         if let Some(geometry) = root.0 {
             self.geom = self.geom.add(geometry.geom_type(false));
@@ -836,12 +841,20 @@ impl SchemaScan {
 
     /// An empty scan that decodes features as this one does (STAC items or not).
     pub(crate) fn empty_like(&self) -> Self {
-        Self { string_ids: false, stac: self.stac, kinds: Vec::new(), geom: LayerGeom::Empty, exact_int64_ends: self.exact_int64_ends }
+        Self {
+            string_ids: false,
+            stac: self.stac,
+            kinds: Vec::new(),
+            geom: LayerGeom::Empty,
+            exact_int64_ends: self.exact_int64_ends,
+            non_feature: false,
+        }
     }
 
     /// Adds the scan of the features that follow those of this scan.
     pub(crate) fn merge(&mut self, other: SchemaScan) {
         self.string_ids |= other.string_ids;
+        self.non_feature |= other.non_feature;
         self.geom = self.geom.merge(other.geom);
         if self.stac.is_none() {
             self.stac = other.stac;
@@ -953,8 +966,6 @@ pub(crate) struct FeatureDecoder {
     lists: Vec<Option<State>>,
     string_ids: bool,
     stac: bool,
-    /// Refuses what [`parse`] answers otherwise (see [`Self::set_strict`]).
-    strict: bool,
 }
 
 impl FeatureDecoder {
@@ -971,14 +982,7 @@ impl FeatureDecoder {
                 .collect(),
             string_ids: scan.string_ids,
             stac: scan.stac.unwrap_or(false),
-            strict: false,
         }
-    }
-
-    /// Makes [`Self::features_raw`] fail on a feature that [`parse`] would not decode as this does:
-    /// one that is not of type `Feature`, or holds an integer beyond the 64-bit range.
-    pub(crate) fn set_strict(&mut self) {
-        self.strict = true;
     }
 
     /// The `n`-th feature (numbered from 0) of the collection.
@@ -1008,12 +1012,6 @@ impl FeatureDecoder {
     pub(crate) fn features_raw(&self, first: u64, raw: &[Vec<u8>]) -> Result<Vec<Feature>> {
         crate::par::map_range(raw.len(), |i| {
             let v: Value = serde_json::from_slice(&raw[i]).map_err(|e| Error::InvalidData(format!("GeoJSON: {e}")))?;
-            if self.strict {
-                check_integers(&v)?;
-                if v["type"] != "Feature" {
-                    return Err(Error::InvalidData("GeoJSON: a member of features is not a Feature".into()));
-                }
-            }
             Ok(self.feature(first + i as u64, &v))
         })
         .into_iter()
@@ -1578,6 +1576,19 @@ mod tests {
             r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"a":1}}, {"type":"Feature","properties":{"a":2.5},"geometry":null}]}"#.to_string(),
             String::new(),
             "[]".to_string(),
+            r#"{"type":"FeatureCollection" "features":[]}"#.to_string(),
+            format!(r#"{{"type":"FeatureCollection","features":[{} {}]}}"#, mixed[0], mixed[1]),
+            format!(r#"{{"type":"FeatureCollection","features":[{},]}}"#, mixed[0]),
+            format!(r#"{{"type":"FeatureCollection","features":[{}],}}"#, mixed[0]),
+            format!(r#"{{"type":"FeatureCollection","features":[,{}]}}"#, mixed[0]),
+            format!(r#"{{,"type":"FeatureCollection","features":[{}]}}"#, mixed[0]),
+            format!("{}\u{c}", wrap(&mixed, "")),
+            format!("{}\u{feff}", wrap(&mixed, "")),
+            format!("{{\"type\":\"FeatureCollection\",\"features\":[{},\u{feff}{}]}}", mixed[0], mixed[1]),
+            format!(r#"{{"type":"FeatureCollection","features":[{}],"features":[{}]}}"#, mixed[0], mixed[1]),
+            format!(r#"{{"type":"FeatureCollection","features":[{}],"features":null}}"#, mixed[0]),
+            format!(r#"{{"type":"FeatureCollection","features":null,"features":[{}]}}"#, mixed[1]),
+            format!("\u{feff}\u{feff}{}", wrap(&mixed, "")),
         ];
         // Several batches of features, fields first met late and a type that widens.
         let many: Vec<String> = (0..40_000)
@@ -1613,8 +1624,9 @@ mod tests {
         }
         // The collections that stream as they parse are read as streams; a document of another
         // shape, a number past the 64-bit range, a member that is no feature, an invalid or
-        // truncated document and text after the document are read whole.
-        let expected = "TTTTTTTFFFFFFFFTFTFTFFFFTFFT";
+        // truncated document, a missing or extra comma, text after the document (a form feed or a
+        // byte order mark included) and a repeated `features` member are read whole.
+        let expected = "TTTTTTTFFFFFFFFTFTFTFFFFTFFFFFFFFFFFFFFFT";
         assert_eq!(streamed.iter().map(|&s| if s { 'T' } else { 'F' }).collect::<String>(), expected);
     }
 
