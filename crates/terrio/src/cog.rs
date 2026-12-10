@@ -2436,19 +2436,25 @@ impl LazyRaster {
     /// whole as [`crate::RasterWriteOptions::overview_data`], which a COG writes as they are: held
     /// with the image, as the overviews supplied to a write are. Without a mask, which the supplied
     /// overviews would give a pyramid generated from the image's rather than the source's own.
+    /// Each level is read whole: the writes that need this (over the source file, or of a raster
+    /// held in memory) hold the whole raster already, and these levels with it.
     fn options_with_overview_data(
         &mut self,
         copy: &crate::ops::strips::OverviewCopy,
         options: &crate::RasterWriteOptions,
     ) -> Result<crate::RasterWriteOptions> {
+        // The COG records the resampling of the overviews it copies, as when it copies them in rows.
+        let mut options = copy.options(options);
+        if let Some(resampling) = &copy.resampling {
+            options.creation_options.push(("@COPY_OVERVIEW_RESAMPLING".into(), resampling.clone()));
+        }
         if copy.sizes.is_empty() {
-            return Ok(copy.options(options));
+            return Ok(options);
         }
         // `copy_decision` copies the overviews of a masked source only where they are written in rows.
         if self.has_mask() {
             return Err(Error::Unsupported("the overviews of a masked source are copied in rows, not with the raster read whole".into()));
         }
-        let mut options = copy.options(options);
         options.overview_data = copy
             .sizes
             .iter()
@@ -2465,9 +2471,12 @@ impl LazyRaster {
     }
 
     /// `options` for writing the raster, read whole, to a COG at `path`: with the source's
-    /// overviews copied as GDAL's COG driver copies them (see [`LazyRaster::overviews_to_copy`]),
+    /// overviews copied as GDAL's COG driver copies them (see `overviews_to_copy`),
     /// supplied to the writer as [`crate::RasterWriteOptions::overview_data`], for callers that
-    /// write the raster read whole (the WebAssembly bindings). The options as they are otherwise.
+    /// write the raster read whole (the WebAssembly bindings): every level is held in memory
+    /// besides the raster, so a copy this way takes about a third more than the raster for
+    /// halved levels, where `write` of a file to another file copies them a strip at a time.
+    /// The options as they are otherwise.
     pub fn with_copied_overviews(&mut self, path: &str, options: &crate::RasterWriteOptions) -> Result<crate::RasterWriteOptions> {
         match self.overviews_to_copy(path, options)? {
             // The masks of the overviews of a masked source are copied in rows, which a writer of the raster
@@ -2509,7 +2518,7 @@ impl LazyRaster {
     }
 
     /// Whether [`LazyRaster::write`] copies the raster's overviews to a COG at `path` (see
-    /// [`LazyRaster::overviews_to_copy`]).
+    /// `overviews_to_copy`).
     pub fn copies_overviews(&mut self, path: &str, options: &crate::RasterWriteOptions) -> Result<bool> {
         Ok(self.copy_decision(path, options, true, false)?.is_some())
     }

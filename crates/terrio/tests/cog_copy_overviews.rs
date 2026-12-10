@@ -347,3 +347,50 @@ fn a_mask_given_with_the_options_says_the_overviews_are_computed() {
     let forced = RasterWriteOptions { mask: Some(vec![255; 64 * 48]), ..cog(&[("OVERVIEWS", "FORCE_USE_EXISTING")]) };
     assert!(lazy.with_copied_overviews("out.tif", &forced).unwrap_err().to_string().contains("FORCE_USE_EXISTING"));
 }
+
+/// The `GDAL_METADATA` tag of a GeoTIFF.
+fn gdal_metadata(path: &str) -> String {
+    let mut decoder = tiff::decoder::Decoder::new(std::fs::File::open(path).unwrap()).unwrap();
+    decoder.get_tag_ascii_string(tiff::tags::Tag::Unknown(42112)).unwrap_or_default()
+}
+
+#[test]
+fn a_cog_written_in_place_records_the_resampling_of_the_overviews_it_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = source(dir.path(), &sample(601, 431), &[3, 9]);
+    let streamed = dir.path().join("streamed.tif").to_string_lossy().into_owned();
+    terrio::open_raster_lazy(&src).unwrap().write(&streamed, &cog(&[("BLOCKSIZE", "128")])).unwrap();
+    let streamed_xml = gdal_metadata(&streamed);
+    assert!(streamed_xml.contains("OVERVIEW_RESAMPLING") && streamed_xml.contains("AVERAGE"), "{streamed_xml}");
+    // The source is replaced, so its overviews are read whole and written as supplied ones.
+    let (src_sizes, src_levels) = levels(&src);
+    terrio::open_raster_lazy(&src).unwrap().write(&src, &cog(&[("BLOCKSIZE", "128")])).unwrap();
+    assert_eq!(levels(&src), (src_sizes, src_levels));
+    assert_eq!(gdal_metadata(&src), streamed_xml);
+}
+
+#[test]
+fn a_cog_written_in_place_with_no_overview_records_the_resampling_as_a_copy_in_rows_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = source(dir.path(), &sample(601, 431), &[3, 9]);
+    let streamed = dir.path().join("streamed.tif").to_string_lossy().into_owned();
+    terrio::open_raster_lazy(&src).unwrap().write(&streamed, &cog(&[("OVERVIEW_COUNT", "0")])).unwrap();
+    terrio::open_raster_lazy(&src).unwrap().write(&src, &cog(&[("OVERVIEW_COUNT", "0")])).unwrap();
+    assert!(terrio::open_raster_lazy(&src).unwrap().overviews().is_empty());
+    assert_eq!(gdal_metadata(&src), gdal_metadata(&streamed));
+}
+
+#[test]
+fn a_raster_written_whole_records_the_resampling_of_the_overviews_it_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = source(dir.path(), &sample(601, 431), &[3, 9]);
+    let streamed = dir.path().join("streamed.tif").to_string_lossy().into_owned();
+    terrio::open_raster_lazy(&src).unwrap().write(&streamed, &cog(&[("BLOCKSIZE", "128")])).unwrap();
+    let mut lazy = terrio::open_raster_lazy(&src).unwrap();
+    // The overview resampling asked for is ignored, as the overviews are copied.
+    let options = lazy.with_copied_overviews("out.tif", &cog(&[("BLOCKSIZE", "128"), ("OVERVIEW_RESAMPLING", "NEAREST")])).unwrap();
+    let bytes = terrio::memory::write_raster_bytes(&lazy.read().unwrap(), "out.tif", &options).unwrap();
+    let out = dir.path().join("out.tif");
+    std::fs::write(&out, bytes).unwrap();
+    assert_eq!(gdal_metadata(out.to_str().unwrap()), gdal_metadata(&streamed));
+}

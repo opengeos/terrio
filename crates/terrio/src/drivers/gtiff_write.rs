@@ -970,6 +970,8 @@ impl TiffOptions {
                 o.cog_resampling_name = Some(r.to_ascii_uppercase());
             }
             o.source_overviews = co("@COPY_SRC_OVERVIEWS").map(str::to_string);
+            // The resampling of overviews copied as supplied ones, which a COG records as its own.
+            o.copied_resampling = co("@COPY_OVERVIEW_RESAMPLING").map(str::to_string);
             o.source_overview_level = co("@COPY_SRC_OVERVIEW_LEVEL")
                 .map(|value| value.parse().map_err(|_| Error::InvalidArgument(format!("invalid source overview level '{value}'"))))
                 .transpose()?;
@@ -1436,9 +1438,10 @@ fn plan(raster: &Raster, opts: &TiffOptions) -> Result<Plan> {
     };
     // GDAL's COG driver records the resampling of the overviews it makes (`@OVERVIEW_RESAMPLING`,
     // an IMAGE_STRUCTURE item): the option as given, else `GetResampling`'s; for overviews it
-    // copies, the source's `RESAMPLING` item; none for overviews supplied as they are.
+    // copies (in rows, or supplied with the source's), the source's `RESAMPLING` item; none for
+    // overviews supplied as they are.
     let image_structure: Vec<(String, String)> = match (tile, &opts.source_overviews) {
-        _ if !opts.supplied_overviews.is_empty() => Vec::new(),
+        _ if !opts.supplied_overviews.is_empty() && opts.copied_resampling.is_none() => Vec::new(),
         _ if !opts.copied_levels.is_empty() || opts.copied_resampling.is_some() => {
             opts.copied_resampling.iter().map(|r| ("OVERVIEW_RESAMPLING".to_string(), r.clone())).collect()
         }
