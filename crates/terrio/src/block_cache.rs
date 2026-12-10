@@ -115,6 +115,15 @@ const MAX_UNSET: u64 = u64::MAX;
 /// changed. Avoids taking the global cache mutex on every `max_bytes()` check.
 static MAX_BYTES: AtomicU64 = AtomicU64::new(MAX_UNSET);
 
+/// Monotonic generation incremented by [`clear`] so per-reader caches can drop entries without
+/// acquiring the global cache lock.
+static CLEAR_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the current [`clear`] generation.
+pub(crate) fn clear_epoch() -> u64 {
+    CLEAR_EPOCH.load(Ordering::Acquire)
+}
+
 /// The default size of the cache: 64 MiB.
 const DEFAULT_MAX_BYTES: u64 = 64 << 20;
 
@@ -219,6 +228,7 @@ pub fn set_max_bytes(bytes: u64) {
 
 /// Drops every cached chunk, giving their memory back. Readers decode the chunks they need again.
 pub fn clear() {
+    CLEAR_EPOCH.fetch_add(1, Ordering::AcqRel);
     let mut evicted = Vec::new();
     let released = { cache().clear_evicting(&mut evicted) };
     drop(released);

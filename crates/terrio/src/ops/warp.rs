@@ -2513,32 +2513,76 @@ fn warp_reader_selected(
                 storage.src_masked = true;
             }
             let sn = c.sw * c.sh;
-            // The chunks partition the output: each finds it at its initial value, so a chunk
-            // warped again overwrites what it wrote.
-            let target = Target {
-                out: &mut out,
-                width: grid.width,
-                n,
-                fill: &fill_data,
-                data_dst: &alpha_layout.data_dst,
-                dst_alpha: alpha_layout.dst_alpha,
-                dst_alpha_bits,
-                out_type,
-                first: true,
-            };
-            crate::pixel::with_data!(&window.raster.data, v => {
-                let typed: Vec<&[_]> = alpha_layout.data_src.iter().map(|&sb| &v[sb * sn..(sb + 1) * sn]).collect();
-                let data = SrcData {
-                    bands: &typed,
-                    valid: &valid,
-                    density: src_density.as_deref(),
-                    alpha_valid: alpha_valid.as_deref(),
-                    shared_valid: shared_valid.as_deref(),
-                    width: c.sw,
-                    origin: (c.sx, c.sy),
+            let direct_same_type = alpha_layout.dst_alpha.is_none()
+                && storage.work_type == out_type
+                && window.raster.data.data_type() == out_type
+                && alpha_layout.data_dst.iter().copied().eq(0..bands);
+            if direct_same_type {
+                let holds_nodata = storage.first_nodata().is_some_and(|nd| is_nodata(warp_round(nd, storage.work_type), nd));
+                let sink = storage.sink(holds_nodata);
+                macro_rules! warp_reader_same_type {
+                    ($($variant:ident),*) => {
+                        match (&window.raster.data, &mut out) {
+                            $(
+                                (RasterData::$variant(v), RasterData::$variant(dst)) => {
+                                    let typed: Vec<&[_]> = alpha_layout.data_src.iter().map(|&sb| &v[sb * sn..(sb + 1) * sn]).collect();
+                                    let data = SrcData {
+                                        bands: &typed,
+                                        valid: &valid,
+                                        density: src_density.as_deref(),
+                                        alpha_valid: alpha_valid.as_deref(),
+                                        shared_valid: shared_valid.as_deref(),
+                                        width: c.sw,
+                                        origin: (c.sx, c.sy),
+                                    };
+                                    let rows = target_chunk_rows(dst, grid.width, n, bands, &c);
+                                    ctx.warp_chunk(&c, &data, &sink, rows);
+                                    if ctx.missed.load(std::sync::atomic::Ordering::Relaxed) {
+                                        sink.nudged.store(false, std::sync::atomic::Ordering::Relaxed);
+                                        sink.moved_all.store(false, std::sync::atomic::Ordering::Relaxed);
+                                        for (d, band_dst) in dst.chunks_mut(n).take(bands).enumerate() {
+                                            let fill = fill_out[d] as _;
+                                            for r in c.dy..c.dy + c.dh {
+                                                band_dst[r * grid.width + c.dx..r * grid.width + c.dx + c.dw].fill(fill);
+                                            }
+                                        }
+                                    }
+                                }
+                            )*
+                            _ => unreachable!("source and output data types matched"),
+                        }
+                    };
+                }
+                warp_reader_same_type!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64);
+                sink.finish();
+            } else {
+                // The chunks partition the output: each finds it at its initial value, so a chunk
+                // warped again overwrites what it wrote.
+                let target = Target {
+                    out: &mut out,
+                    width: grid.width,
+                    n,
+                    fill: &fill_data,
+                    data_dst: &alpha_layout.data_dst,
+                    dst_alpha: alpha_layout.dst_alpha,
+                    dst_alpha_bits,
+                    out_type,
+                    first: true,
                 };
-                warp_source(&ctx, std::slice::from_ref(&c), &data, &storage, target);
-            });
+                crate::pixel::with_data!(&window.raster.data, v => {
+                    let typed: Vec<&[_]> = alpha_layout.data_src.iter().map(|&sb| &v[sb * sn..(sb + 1) * sn]).collect();
+                    let data = SrcData {
+                        bands: &typed,
+                        valid: &valid,
+                        density: src_density.as_deref(),
+                        alpha_valid: alpha_valid.as_deref(),
+                        shared_valid: shared_valid.as_deref(),
+                        width: c.sw,
+                        origin: (c.sx, c.sy),
+                    };
+                    warp_source(&ctx, std::slice::from_ref(&c), &data, &storage, target);
+                });
+            }
             match ctx.exact_chunk(&c) {
                 Some(exact) => c = exact,
                 None => break,
@@ -3419,8 +3463,13 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
     let mut staged_density: Option<Vec<f32>> = t.dst_alpha.map(|_| Vec::new());
     let mut initial_density: Option<Vec<f32>> = (t.dst_alpha.is_some() && !t.first).then(Vec::new);
     let inv_alpha_max = (1.0f64 / alpha_max(t.out_type, t.dst_alpha_bits)) as f32;
+    /// Minimum chunk pixel count before `warp_chunks` dispatches staging/unstage copies to the
+    /// parallel pool: smaller chunks (such as 512x128 warped VRT blocks) finish in tens of
+    /// microseconds serially, where waking worker threads only adds contention.
+    const PAR_COPY_MIN_PIXELS: usize = 262_144;
     for c in chunks {
         let rows = c.dy..c.dy + c.dh;
+        let par_copy = c.dw.saturating_mul(c.dh) >= PAR_COPY_MIN_PIXELS;
         for (d, part) in staged.iter_mut().enumerate() {
             let db = t.data_dst[d];
             part.clear();
@@ -3428,11 +3477,19 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
             if !t.first {
                 crate::pixel::with_data!(&*t.out, v => {
                     let src = &v[db * n + rows.start * w..db * n + rows.end * w];
-                    crate::par::chunks_mut(part, c.dw, |r, o| {
-                        for (o, x) in o.iter_mut().zip(&src[r * w + c.dx..r * w + c.dx + c.dw]) {
-                            *o = crate::pixel::Pixel::to_f64(*x);
+                    if par_copy {
+                        crate::par::chunks_mut(part, c.dw, |r, o| {
+                            for (o, x) in o.iter_mut().zip(&src[r * w + c.dx..r * w + c.dx + c.dw]) {
+                                *o = crate::pixel::Pixel::to_f64(*x);
+                            }
+                        });
+                    } else {
+                        for (r, o) in part.chunks_mut(c.dw).enumerate() {
+                            for (o, x) in o.iter_mut().zip(&src[r * w + c.dx..r * w + c.dx + c.dw]) {
+                                *o = crate::pixel::Pixel::to_f64(*x);
+                            }
                         }
-                    });
+                    }
                 });
             }
         }
@@ -3442,12 +3499,21 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
             if !t.first {
                 crate::pixel::with_data!(&*t.out, v => {
                     let src = &v[da * n + rows.start * w..da * n + rows.end * w];
-                    crate::par::chunks_mut(dd, c.dw, |r, o| {
-                        for (o, x) in o.iter_mut().zip(&src[r * w + c.dx..r * w + c.dx + c.dw]) {
-                            let val = crate::pixel::Pixel::to_f64(*x);
-                            *o = if val.is_nan() { 0.0 } else { ((val as f32) * inv_alpha_max).clamp(0.0, 1.0) };
+                    if par_copy {
+                        crate::par::chunks_mut(dd, c.dw, |r, o| {
+                            for (o, x) in o.iter_mut().zip(&src[r * w + c.dx..r * w + c.dx + c.dw]) {
+                                let val = crate::pixel::Pixel::to_f64(*x);
+                                *o = if val.is_nan() { 0.0 } else { ((val as f32) * inv_alpha_max).clamp(0.0, 1.0) };
+                            }
+                        });
+                    } else {
+                        for (r, o) in dd.chunks_mut(c.dw).enumerate() {
+                            for (o, x) in o.iter_mut().zip(&src[r * w + c.dx..r * w + c.dx + c.dw]) {
+                                let val = crate::pixel::Pixel::to_f64(*x);
+                                *o = if val.is_nan() { 0.0 } else { ((val as f32) * inv_alpha_max).clamp(0.0, 1.0) };
+                            }
                         }
-                    });
+                    }
                 });
             }
             if let Some(init) = &mut initial_density {
@@ -3469,33 +3535,60 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
             let db = t.data_dst[d];
             crate::pixel::with_data!(&mut *t.out, v => {
                 let dst = &mut v[db * n + rows.start * w..db * n + rows.end * w];
-                crate::par::chunks_mut(dst, w, |r, o| {
-                    for (o, x) in o[c.dx..c.dx + c.dw].iter_mut().zip(&part[r * c.dw..(r + 1) * c.dw]) {
-                        *o = warp_round(*x, t.out_type) as _;
+                if par_copy {
+                    crate::par::chunks_mut(dst, w, |r, o| {
+                        for (o, x) in o[c.dx..c.dx + c.dw].iter_mut().zip(&part[r * c.dw..(r + 1) * c.dw]) {
+                            *o = warp_round(*x, t.out_type) as _;
+                        }
+                    });
+                } else {
+                    for (r, o) in dst.chunks_mut(w).enumerate() {
+                        for (o, x) in o[c.dx..c.dx + c.dw].iter_mut().zip(&part[r * c.dw..(r + 1) * c.dw]) {
+                            *o = warp_round(*x, t.out_type) as _;
+                        }
                     }
-                });
+                }
             });
         }
         if let (Some(da), Some(dd)) = (t.dst_alpha, &staged_density) {
             crate::pixel::with_data!(&mut *t.out, v => {
                 let dst = &mut v[da * n + rows.start * w..da * n + rows.end * w];
                 if let Some(init) = &initial_density {
-                    crate::par::chunks_mut(dst, w, |r, o| {
-                        let base = r * c.dw;
-                        for ((o, &d), &init_d) in
-                            o[c.dx..c.dx + c.dw].iter_mut().zip(&dd[base..base + c.dw]).zip(&init[base..base + c.dw])
-                        {
-                            if d != init_d {
-                                *o = dst_density_to_alpha(d, t.out_type, t.dst_alpha_bits) as _;
+                    if par_copy {
+                        crate::par::chunks_mut(dst, w, |r, o| {
+                            let base = r * c.dw;
+                            for ((o, &d), &init_d) in
+                                o[c.dx..c.dx + c.dw].iter_mut().zip(&dd[base..base + c.dw]).zip(&init[base..base + c.dw])
+                            {
+                                if d != init_d {
+                                    *o = dst_density_to_alpha(d, t.out_type, t.dst_alpha_bits) as _;
+                                }
+                            }
+                        });
+                    } else {
+                        for (r, o) in dst.chunks_mut(w).enumerate() {
+                            let base = r * c.dw;
+                            for ((o, &d), &init_d) in
+                                o[c.dx..c.dx + c.dw].iter_mut().zip(&dd[base..base + c.dw]).zip(&init[base..base + c.dw])
+                            {
+                                if d != init_d {
+                                    *o = dst_density_to_alpha(d, t.out_type, t.dst_alpha_bits) as _;
+                                }
                             }
                         }
-                    });
-                } else {
+                    }
+                } else if par_copy {
                     crate::par::chunks_mut(dst, w, |r, o| {
                         for (o, &d) in o[c.dx..c.dx + c.dw].iter_mut().zip(&dd[r * c.dw..(r + 1) * c.dw]) {
                             *o = dst_density_to_alpha(d, t.out_type, t.dst_alpha_bits) as _;
                         }
                     });
+                } else {
+                    for (r, o) in dst.chunks_mut(w).enumerate() {
+                        for (o, &d) in o[c.dx..c.dx + c.dw].iter_mut().zip(&dd[r * c.dw..(r + 1) * c.dw]) {
+                            *o = dst_density_to_alpha(d, t.out_type, t.dst_alpha_bits) as _;
+                        }
+                    }
                 }
             });
         }
@@ -3776,6 +3869,19 @@ fn flat_chunk_rows<'a, O>(out: &'a mut [O], written: &'a mut [bool], width: usiz
     }
     for (row, line) in rows.iter_mut().zip(written.chunks_mut(width)) {
         row.written = Some(line);
+    }
+    rows
+}
+
+/// Splits the chunk rectangle `(c.dx..c.dx + c.dw, c.dy..c.dy + c.dh)` of a flat band-sequential
+/// target buffer (`bands * n` values, stride `width`) into rows for direct typed output.
+fn target_chunk_rows<'a, O>(out: &'a mut [O], width: usize, n: usize, bands: usize, c: &Chunk) -> Vec<RowOut<'a, O>> {
+    let mut rows: Vec<RowOut<'a, O>> =
+        (0..c.dh).map(|_| RowOut { bands: Vec::with_capacity(bands), dst_density: None, written: None }).collect();
+    for band in out.chunks_mut(n).take(bands) {
+        for (row, line) in rows.iter_mut().zip(band.chunks_mut(width).skip(c.dy)) {
+            row.bands.push(&mut line[c.dx..c.dx + c.dw]);
+        }
     }
     rows
 }

@@ -485,6 +485,8 @@ impl VirtualRaster {
                 sources,
                 eager_budget,
                 held: HashMap::new(),
+                warped_blocks: WarpedBlockCache::default(),
+                parsed_warp: None,
             }),
         ))
     }
@@ -794,6 +796,150 @@ fn union_value(dtype: DataType, value: f64) -> DataType {
     super::common_type([dtype, native])
 }
 
+/// Per-reader bounded LRU cache of warped VRT blocks (`BlockXSize x BlockYSize`).
+///
+/// Keeping warped blocks in a small per-reader LRU (capped at 8 MiB and bounded by
+/// `block_cache::max_bytes()`) avoids global block-cache lock contention and prevents large
+/// underlying strip reads from evicting compact warped blocks before adjacent tiles reuse them.
+const WARPED_BLOCK_CACHE_MAX_BYTES: usize = 8 << 20;
+
+#[derive(Default)]
+struct WarpedBlockCache {
+    entries: HashMap<(usize, u32), (RasterData, usize, u64)>,
+    bytes: usize,
+    tick: u64,
+    epoch: u64,
+}
+
+impl WarpedBlockCache {
+    fn limit() -> usize {
+        let global = usize::try_from(crate::block_cache::max_bytes()).unwrap_or(usize::MAX);
+        WARPED_BLOCK_CACHE_MAX_BYTES.min(global)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    fn evict_to(&mut self, limit: usize) {
+        while self.bytes > limit {
+            let Some((&oldest_key, _)) = self.entries.iter().min_by_key(|(_, (_, _, t))| *t) else {
+                self.bytes = 0;
+                break;
+            };
+            if let Some((_, old_cost, _)) = self.entries.remove(&oldest_key) {
+                self.bytes = self.bytes.saturating_sub(old_cost);
+            }
+        }
+    }
+
+    fn sync_global(&mut self) -> usize {
+        let epoch = crate::block_cache::clear_epoch();
+        if self.epoch != epoch {
+            self.clear();
+            self.epoch = epoch;
+        }
+        let limit = Self::limit();
+        if limit == 0 {
+            if !self.entries.is_empty() {
+                self.clear();
+            }
+        } else if self.bytes > limit {
+            self.evict_to(limit);
+        }
+        limit
+    }
+
+    fn get(&mut self, key: (usize, u32)) -> Option<&RasterData> {
+        if self.sync_global() == 0 {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(&key)?;
+        entry.2 = tick;
+        Some(&entry.0)
+    }
+
+    fn insert(&mut self, key: (usize, u32), data: RasterData) {
+        let limit = self.sync_global();
+        if limit == 0 {
+            return;
+        }
+        let cost = data.len().saturating_mul(data.data_type().size_bytes());
+        if cost == 0 || cost > limit {
+            return;
+        }
+        if let Some((_, old_cost, _)) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old_cost);
+        }
+        self.evict_to(limit - cost);
+        self.tick = self.tick.wrapping_add(1);
+        self.bytes += cost;
+        self.entries.insert(key, (data, cost, self.tick));
+    }
+}
+
+fn copy_typed_band_slices<T: Copy>(src: &[T], area: Window, window: Window, bands: &[usize], dst: &mut [T]) {
+    let (left, top, right, bottom) = (
+        area.x.max(window.x),
+        area.y.max(window.y),
+        (area.x + area.width).min(window.x + window.width),
+        (area.y + area.height).min(window.y + window.height),
+    );
+    let len = right - left;
+    let src_plane = area.width * area.height;
+    let dst_plane = window.width * window.height;
+    for (dst_b, &band_num) in bands.iter().enumerate() {
+        let src_b = band_num - 1;
+        for row in top..bottom {
+            let s = src_b * src_plane + (row - area.y) * area.width + (left - area.x);
+            let d = dst_b * dst_plane + (row - window.y) * window.width + (left - window.x);
+            dst[d..d + len].copy_from_slice(&src[s..s + len]);
+        }
+    }
+}
+
+fn copy_f64_band_slices<T: crate::pixel::Pixel>(src: &[T], area: Window, window: Window, bands: &[usize], dst: &mut [f64]) {
+    let (left, top, right, bottom) = (
+        area.x.max(window.x),
+        area.y.max(window.y),
+        (area.x + area.width).min(window.x + window.width),
+        (area.y + area.height).min(window.y + window.height),
+    );
+    let len = right - left;
+    let src_plane = area.width * area.height;
+    let dst_plane = window.width * window.height;
+    for (dst_b, &band_num) in bands.iter().enumerate() {
+        let src_b = band_num - 1;
+        for row in top..bottom {
+            let s = src_b * src_plane + (row - area.y) * area.width + (left - area.x);
+            let d = dst_b * dst_plane + (row - window.y) * window.width + (left - window.x);
+            for (out, &val) in dst[d..d + len].iter_mut().zip(&src[s..s + len]) {
+                *out = val.to_f64();
+            }
+        }
+    }
+}
+
+fn copy_warped_raster_typed(src: &RasterData, area: Window, window: Window, bands: &[usize], dst: &mut RasterData) {
+    macro_rules! copy_same {
+        ($($v:ident),*) => {
+            match (src, dst) {
+                $((RasterData::$v(s), RasterData::$v(d)) => copy_typed_band_slices(s, area, window, bands, d),)*
+                _ => unreachable!("typed warped block copy requires matching RasterData variants"),
+            }
+        };
+    }
+    copy_same!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64);
+}
+
+fn copy_warped_raster_f64(src: &RasterData, area: Window, window: Window, bands: &[usize], dst: &mut [f64]) {
+    crate::pixel::with_data!(src, s => copy_f64_band_slices(s, area, window, bands, dst));
+}
+
+#[derive(Clone)]
 struct ParsedWarp {
     source: String,
     source_overview: Option<usize>,
@@ -821,6 +967,11 @@ struct Reader {
     eager_budget: Option<crate::declared::EagerBudget>,
     /// What each eager source in `cached` holds of `eager_budget`, released with the source.
     held: HashMap<String, crate::declared::EagerHold>,
+    /// Bounded per-reader LRU cache of warped VRT blocks (`BlockXSize x BlockYSize`).
+    warped_blocks: WarpedBlockCache,
+    /// Cached parsed `<GDALWarpOptions>` so repeated warped window reads avoid re-parsing XML and
+    /// WKT CRS definitions; dynamic `grid_invariant` and `kernel_version` config are refreshed per read.
+    parsed_warp: Option<ParsedWarp>,
 }
 
 #[derive(Clone, Copy)]
@@ -1180,7 +1331,17 @@ impl Reader {
         if samples.is_none_or(|n| n > 8 * 1024 * 1024) {
             return Err(unsupported("warped VRT blocks larger than 8 million samples"));
         }
-        let parsed = self.parse_warp()?;
+        let mut parsed = match &self.parsed_warp {
+            Some(cached) => cached.clone(),
+            None => {
+                let p = self.parse_warp()?;
+                self.parsed_warp = Some(p.clone());
+                p
+            }
+        };
+        parsed.options.grid_invariant = crate::ops::warp::grid_invariant_configured();
+        parsed.options.kernel_version = crate::ops::warp::KernelVersion::configured();
+        let warp_mode_key = usize::from(parsed.options.grid_invariant) | ((parsed.options.kernel_version as usize) << 1);
         let gt = self.description.layout.geo_transform.ok_or_else(|| invalid("missing warped geotransform"))?;
         let data_type = super::common_type(bands.iter().map(|&b| self.description.layout.bands[b - 1].data_type));
         // GDAL kernel CPLTestBool treats PARTIAL as true for output collision
@@ -1208,8 +1369,11 @@ impl Reader {
         let declared = options.output_type;
         let mut inferred = super::common_type(self.description.layout.bands.iter().map(|b| b.data_type));
         let count = self.description.layout.bands.len();
-        let source = self.source(&parsed.source, parsed.relative)?;
-        inferred = super::common_type([inferred, source.header().raster.data_type]);
+        let blocks_across = width.div_ceil(bw);
+        {
+            let source = self.source(&parsed.source, parsed.relative)?;
+            inferred = super::common_type([inferred, source.header().raster.data_type]);
+        }
         for value in parsed.source_nodata.iter().chain(&parsed.destination_nodata).flatten() {
             inferred = union_value(inferred, *value);
         }
@@ -1218,8 +1382,9 @@ impl Reader {
         let mut selection = vec![0; count];
         let mut nodata = vec![None; count];
         let mut destination_nodata = vec![None; count];
+        let source_bands = self.source(&parsed.source, parsed.relative)?.band_count();
         for (index, (src, dst)) in parsed.pairs.iter().copied().enumerate() {
-            if src == 0 || src > source.band_count() {
+            if src == 0 || src > source_bands {
                 return Err(invalid("invalid warped source band"));
             }
             selection[dst - 1] = src;
@@ -1233,10 +1398,23 @@ impl Reader {
         // GDAL compares a working result with the raw double destination sentinel.
         // Only the fill value is converted to the working type by the warp plan.
         options.dst_nodata = Nodata::PerBand(destination_nodata);
-        let mut output = vec![0.; window.width * window.height * bands.len()];
+        let direct_typed = data_type == working;
+        let mut typed_output = direct_typed.then(|| RasterData::new_filled(data_type, window.width * window.height * bands.len(), 0.0));
+        let mut f64_output = (!direct_typed).then(|| vec![0.; window.width * window.height * bands.len()]);
         for y in (window.y / bh * bh..window.y + window.height).step_by(bh) {
             for x in (window.x / bw * bw..window.x + window.width).step_by(bw) {
                 let area = Window::new(x, y, bw.min(width - x), bh.min(height - y));
+                let block_id = (y / bh).checked_mul(blocks_across).and_then(|v| v.checked_add(x / bw)).and_then(|v| u32::try_from(v).ok());
+                if let Some(id) = block_id
+                    && let Some(cached) = self.warped_blocks.get((warp_mode_key, id))
+                {
+                    if let Some(out) = typed_output.as_mut() {
+                        copy_warped_raster_typed(cached, area, window, bands, out);
+                    } else if let Some(out) = f64_output.as_mut() {
+                        copy_warped_raster_f64(cached, area, window, bands, out);
+                    }
+                    continue;
+                }
                 options.dst_transform = Some([
                     gt[0] + x as f64 * gt[1] + y as f64 * gt[2],
                     gt[1],
@@ -1246,6 +1424,7 @@ impl Reader {
                     gt[5],
                 ]);
                 options.size = Some((area.width, area.height));
+                let source = self.source(&parsed.source, parsed.relative)?;
                 let result = crate::ops::warp::warp_lazy_bands_working(
                     source,
                     &selection,
@@ -1255,23 +1434,22 @@ impl Reader {
                     parsed.source_overview,
                     supplied_rpc.clone(),
                 )?;
-                let values = crate::cog::cut(&result.raster, Window::full(area.width, area.height), bands).to_f64_vec();
-                let (left, top, right, bottom) = (
-                    x.max(window.x),
-                    y.max(window.y),
-                    (x + area.width).min(window.x + window.width),
-                    (y + area.height).min(window.y + window.height),
-                );
-                for b in 0..bands.len() {
-                    for row in top..bottom {
-                        let src = b * area.width * area.height + (row - y) * area.width + left - x;
-                        let dst = b * window.width * window.height + (row - window.y) * window.width + left - window.x;
-                        output[dst..dst + right - left].copy_from_slice(&values[src..src + right - left]);
-                    }
+                if let Some(out) = typed_output.as_mut() {
+                    copy_warped_raster_typed(&result.raster.data, area, window, bands, out);
+                } else if let Some(out) = f64_output.as_mut() {
+                    copy_warped_raster_f64(&result.raster.data, area, window, bands, out);
+                }
+                if let Some(id) = block_id {
+                    self.warped_blocks.insert((warp_mode_key, id), result.raster.data);
                 }
             }
         }
-        Ok(RasterData::from_f64_vec(data_type, output.into_iter().map(|v| crate::ops::warp_round(v, data_type)).collect()))
+        if let Some(out) = typed_output {
+            Ok(out)
+        } else {
+            let output = f64_output.expect("f64 output allocated when data_type != working");
+            Ok(RasterData::from_f64_vec(data_type, output.into_iter().map(|v| crate::ops::warp_round(v, data_type)).collect()))
+        }
     }
 
     fn parse_warp(&self) -> Result<ParsedWarp> {
@@ -1447,10 +1625,11 @@ impl Reader {
 
 impl WindowSource for Reader {
     fn retained_bytes(&self) -> usize {
-        self.sources_retained()
+        self.sources_retained().saturating_add(self.warped_blocks.bytes)
     }
 
     fn release_retained(&mut self) {
+        self.warped_blocks.clear();
         self.release_sources_retained();
     }
 
@@ -2351,6 +2530,118 @@ impl Reader {
         }
     }
 
+    /// Zero-copy fast path for full-resolution reads where every requested band is a plain
+    /// `VRTRasterBand` covered wholly by a single unmodified 1:1 `SimpleSource` from the same
+    /// underlying source file and matching data type.
+    fn try_direct_simple_read(
+        &mut self,
+        description: &VirtualRaster,
+        window: Window,
+        bands: &[usize],
+        level: (usize, usize),
+        elements: &[&xml::Element],
+        data_type: DataType,
+    ) -> Result<Option<RasterData>> {
+        if bands.is_empty() || window.width == 0 || window.height == 0 {
+            return Ok(None);
+        }
+        let full = (description.layout.width, description.layout.height);
+        if level != full {
+            return Ok(None);
+        }
+        let mut shared_source: Option<(String, bool, (bool, String))> = None;
+        let mut band_sources: Vec<&VrtSource> = Vec::with_capacity(bands.len());
+        for &b in bands {
+            let layout = &description.layout.bands[b - 1];
+            let element = elements[b - 1];
+            if element.attr("subClass").is_some() || layout.data_type != data_type {
+                return Ok(None);
+            }
+            let mut covering: Option<&VrtSource> = None;
+            for (src, xml) in layout.sources.iter().zip(element.children.iter().filter(|e| is_source_element(e))) {
+                if !valid_source_rect(src.dst_rect) {
+                    return Ok(None);
+                }
+                if !dst_overlaps_window(src.dst_rect, window) {
+                    continue;
+                }
+                if covering.is_some() {
+                    return Ok(None);
+                }
+                if xml.name != "SimpleSource"
+                    || src.complex
+                    || src.scale.is_some()
+                    || src.lut.is_some()
+                    || src.nodata.is_some()
+                    || xml.child("Kernel").is_some()
+                    || reads_source_mask(xml)
+                    || uses_source_mask(xml)
+                {
+                    return Ok(None);
+                }
+                if src.dst_rect[0] > window.x as f64
+                    || src.dst_rect[1] > window.y as f64
+                    || src.dst_rect[0] + src.dst_rect[2] < (window.x + window.width) as f64
+                    || src.dst_rect[1] + src.dst_rect[3] < (window.y + window.height) as f64
+                {
+                    return Ok(None);
+                }
+                let key = self.source_key(&src.filename, src.relative_to_vrt);
+                match &shared_source {
+                    Some((_, _, existing_key)) if *existing_key != key => return Ok(None),
+                    None => shared_source = Some((src.filename.clone(), src.relative_to_vrt, key)),
+                    Some(_) => {}
+                }
+                covering = Some(src);
+            }
+            let Some(src) = covering else {
+                return Ok(None);
+            };
+            band_sources.push(src);
+        }
+        let Some((filename, relative, _)) = shared_source else {
+            return Ok(None);
+        };
+        let source = self.source(&filename, relative)?;
+        let (orig_w, orig_h) = (source.width(), source.height());
+        let mut shared_area: Option<Window> = None;
+        let mut src_bands: Vec<usize> = Vec::with_capacity(bands.len());
+        for src in &band_sources {
+            let rect = if src.src_rect[0].is_nan() { [0., 0., orig_w as f64, orig_h as f64] } else { src.src_rect };
+            if !valid_source_rect(rect) || rect[2] != src.dst_rect[2] || rect[3] != src.dst_rect[3] {
+                return Ok(None);
+            }
+            let sx = rect[0] + (window.x as f64 - src.dst_rect[0]);
+            let sy = rect[1] + (window.y as f64 - src.dst_rect[1]);
+            if sx < 0.0 || sy < 0.0 || sx.fract() != 0.0 || sy.fract() != 0.0 {
+                return Ok(None);
+            }
+            let (ax, ay) = (sx as usize, sy as usize);
+            if ax.checked_add(window.width).is_none_or(|x1| x1 > orig_w) || ay.checked_add(window.height).is_none_or(|y1| y1 > orig_h) {
+                return Ok(None);
+            }
+            let area = Window::new(ax, ay, window.width, window.height);
+            if shared_area.is_some_and(|a| a != area) {
+                return Ok(None);
+            }
+            shared_area = Some(area);
+            if src.band == 0 || src.band > source.band_count() || source.band_data_type(src.band) != data_type {
+                return Ok(None);
+            }
+            src_bands.push(src.band);
+        }
+        let area = shared_area.expect("non-empty bands produce an area");
+        let n = fallible::len(&[window.width, window.height], "a VRT window")?;
+        let len = fallible::len(&[n, bands.len()], "a VRT window")?;
+        let out_bytes = len.checked_mul(data_type.size_bytes()).filter(|&b| b <= isize::MAX as usize);
+        let retained = self.sources_retained();
+        check_working_set(out_bytes.and_then(|b| b.checked_add(retained)))?;
+        let source = self.source(&filename, relative)?;
+        let ds = source.read_window(area, &WindowOptions { bands: src_bands, overview: None })?;
+        debug_assert_eq!(ds.raster.data.data_type(), data_type);
+        Ok(Some(ds.raster.data))
+    }
+
     fn read_description_once(
         &mut self,
         description: &VirtualRaster,
@@ -2362,6 +2653,10 @@ impl Reader {
         let n = fallible::len(&[window.width, window.height], "a VRT window")?;
         let len = fallible::len(&[n, bands.len()], "a VRT window")?;
         let data_type = super::common_type(bands.iter().map(|&b| description.layout.bands[b - 1].data_type));
+        let elements = description.root.children.iter().filter(|e| e.name == "VRTRasterBand").collect::<Vec<_>>();
+        if let Some(direct) = self.try_direct_simple_read(description, window, bands, level, &elements, data_type)? {
+            return Ok(direct);
+        }
         // The accumulated Float64 capacity coexists with a band's Float64 working array.
         // At the end it coexists with the converted output, except when Float64 is moved.
         let floats = len.checked_mul(std::mem::size_of::<f64>()).filter(|&n| n <= isize::MAX as usize);
@@ -2373,7 +2668,6 @@ impl Reader {
         check_working_set(peak.and_then(|b| b.checked_add(self.sources_retained())))?;
         let mut values = Vec::new();
         fallible::reserve(&mut values, len, "a VRT window")?;
-        let elements = description.root.children.iter().filter(|e| e.name == "VRTRasterBand").collect::<Vec<_>>();
         let mut batch = BatchState::new(self, description, bands, &elements, window, level);
         for b in bands {
             let layout = description.layout.bands[*b - 1].clone();
@@ -3544,8 +3838,8 @@ mod tests {
         assert_eq!(strip.raster.data.to_f64_vec(), expected_band(2, 0..128));
         assert_eq!(opened(), 2);
 
-        // Without room for the read itself, the read is refused as before.
-        let _limit = TestWorkingSetLimit::set(64);
+        // Without room for the read itself (64 bytes for 64 u8 samples), the read is refused.
+        let _limit = TestWorkingSetLimit::set(32);
         assert!(matches!(vrt.read_window(Window::new(0, 0, cols, 1), &band(2)), Err(Error::ResourceLimit(_))));
     }
 
@@ -3915,6 +4209,8 @@ mod tests {
             levels: Default::default(),
             eager_budget: None,
             held: HashMap::new(),
+            warped_blocks: WarpedBlockCache::default(),
+            parsed_warp: None,
         };
         let mut batch = BatchState::new(&reader, &doc, &[1, 2], &elements, Window::full(cols, rows), (cols, rows));
         let source_key = reader.source_key("src.tif", false);
@@ -3961,14 +4257,17 @@ mod tests {
         use std::sync::atomic::Ordering;
         let (inner_w, inner_h) = (64usize, 64usize);
         let (outer_w, outer_h) = (32usize, 32usize);
+        // Use `ComplexSource` on the inner VRT so it goes through the f64 compositing working set
+        // (224 KiB for 2 bands > 176 KiB limit, while a single band fits) rather than the zero-copy
+        // 1:1 SimpleSource pass-through.
         let inner_xml = format!(
             "<VRTDataset rasterXSize=\"{inner_w}\" rasterYSize=\"{inner_h}\">{}</VRTDataset>",
             (1..=2)
                 .map(|b| format!(
                     "<VRTRasterBand dataType=\"Float64\" band=\"{b}\">\
-                     <SimpleSource><SourceFilename>leaf.tif</SourceFilename><SourceBand>{b}</SourceBand>\
+                     <ComplexSource><SourceFilename>leaf.tif</SourceFilename><SourceBand>{b}</SourceBand>\
                      <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{inner_w}\" ySize=\"{inner_h}\"/>\
-                     <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{inner_w}\" ySize=\"{inner_h}\"/></SimpleSource></VRTRasterBand>"
+                     <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{inner_w}\" ySize=\"{inner_h}\"/></ComplexSource></VRTRasterBand>"
                 ))
                 .collect::<String>()
         );
@@ -4150,6 +4449,8 @@ mod tests {
             levels: Default::default(),
             eager_budget: None,
             held: HashMap::new(),
+            warped_blocks: WarpedBlockCache::default(),
+            parsed_warp: None,
         };
         for index in 0..33 {
             std::fs::write(dir.path().join(format!("{index}.asc")), "ncols 1\nnrows 1\nxllcorner 0\nyllcorner 0\ncellsize 1\n7\n").unwrap();
@@ -5355,6 +5656,8 @@ mod tests {
                 levels: Default::default(),
                 eager_budget: None,
                 held: HashMap::new(),
+                warped_blocks: WarpedBlockCache::default(),
+                parsed_warp: None,
             };
             let parsed = reader.parse_warp().unwrap();
             assert_eq!(parsed.source_overview, expected_level);
@@ -5389,6 +5692,8 @@ mod tests {
                         levels: Default::default(),
                         eager_budget: None,
                         held: HashMap::new(),
+                        warped_blocks: WarpedBlockCache::default(),
+                        parsed_warp: None,
                     };
                     assert!(reader.parse_warp().is_err());
                 }
@@ -5422,6 +5727,8 @@ mod tests {
                 levels: Default::default(),
                 eager_budget: None,
                 held: HashMap::new(),
+                warped_blocks: WarpedBlockCache::default(),
+                parsed_warp: None,
             };
             let parsed = reader.parse_warp().unwrap();
             assert_eq!(parsed.source_overview, Some(1));
@@ -5476,6 +5783,8 @@ mod tests {
             levels: Default::default(),
             eager_budget: None,
             held: HashMap::new(),
+            warped_blocks: WarpedBlockCache::default(),
+            parsed_warp: None,
         };
         let scaled = reader.parse_warp().unwrap().options.rpc.unwrap();
         assert_eq!(scaled.line_off, rpc.line_off / 4.);
@@ -5508,6 +5817,8 @@ mod tests {
             levels: Default::default(),
             eager_budget: None,
             held: HashMap::new(),
+            warped_blocks: WarpedBlockCache::default(),
+            parsed_warp: None,
         };
         let parsed = reader.parse_warp().unwrap();
         assert_eq!(parsed.options.error_threshold, 0.);
@@ -5851,6 +6162,118 @@ mod tests {
         };
         assert_eq!(read(&chain(64)).unwrap().raster.data.to_f64_vec(), raster().raster.data.to_f64_vec());
         assert!(read(&chain(65)).unwrap_err().to_string().contains("cyclic or excessively nested"));
+    }
+
+    #[test]
+    fn direct_simple_source_passthrough_matches_general_path() {
+        use std::sync::atomic::Ordering;
+        let (cols, rows, bands) = (32usize, 24usize, 3usize);
+        let dir = tempfile::tempdir().unwrap();
+        let make_xml = |tag: &str| {
+            format!(
+                "<VRTDataset rasterXSize=\"{cols}\" rasterYSize=\"{rows}\">{}</VRTDataset>",
+                (1..=bands)
+                    .map(|b| format!(
+                        "<VRTRasterBand dataType=\"Float64\" band=\"{b}\">\
+                         <{tag}><SourceFilename>src.tif</SourceFilename><SourceBand>{b}</SourceBand>\
+                         <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>\
+                         <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/></{tag}></VRTRasterBand>"
+                    ))
+                    .collect::<String>()
+            )
+        };
+        let (src_fast, reads_fast, bands_fast) = counting_f64_source(cols, rows, bands);
+        let (src_ref, _, _) = counting_f64_source(cols, rows, bands);
+        let mut vrt_fast = VirtualRaster::from_xml(&make_xml("SimpleSource"))
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("src.tif".to_string(), src_fast)]))
+            .unwrap();
+        let mut vrt_ref = VirtualRaster::from_xml(&make_xml("ComplexSource"))
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("src.tif".to_string(), src_ref)]))
+            .unwrap();
+
+        for (win, req_bands) in
+            [(Window::new(5, 3, 17, 11), vec![1, 2, 3]), (Window::new(0, 0, 12, 10), vec![3, 1, 2]), (Window::new(8, 6, 9, 7), vec![2, 2])]
+        {
+            let opts = WindowOptions { bands: req_bands.clone(), overview: None };
+            let before = reads_fast.load(Ordering::Relaxed);
+            let got = vrt_fast.read_window(win, &opts).unwrap();
+            let expected = vrt_ref.read_window(win, &opts).unwrap();
+            assert_eq!(reads_fast.load(Ordering::Relaxed) - before, 1, "expected single pass-through read");
+            assert_eq!(got.raster.data.data_type(), expected.raster.data.data_type());
+            assert_eq!(got.raster.data.to_f64_vec(), expected.raster.data.to_f64_vec());
+        }
+        assert_eq!(*bands_fast.lock().unwrap(), vec![vec![1, 2, 3], vec![3, 1, 2], vec![2, 2]]);
+    }
+
+    #[test]
+    fn warped_block_cache_reuses_blocks_and_honors_limits_and_clear() {
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("src.tif");
+        let vrt_path = dir.path().join("warped.vrt");
+
+        let (w, h) = (64usize, 64usize);
+        let mut pixels = Vec::with_capacity(3 * w * h);
+        for b in 0..3usize {
+            for y in 0..h {
+                for x in 0..w {
+                    pixels.push(((x * 3 + y * 5 + b * 41) % 256) as u8);
+                }
+            }
+        }
+        let grid = Grid { width: w, height: h, geo_transform: [10.0, 0.01, 0.0, 45.0, 0.0, -0.01] };
+        let srs = crate::crs::SpatialRef::from_epsg(4326).unwrap();
+        let ds = crate::ops::build_raster_data(grid, RasterData::U8(pixels), 3, None, &srs).unwrap();
+        crate::write_raster_dataset(&ds, src_path.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
+
+        let opts = WarpOptions {
+            dst_srs: Some(crate::crs::SpatialRef::from_epsg(3857).unwrap()),
+            resampling: Resampling::Bilinear,
+            output_type: Some(DataType::U8),
+            src_nodata: Nodata::None,
+            dst_nodata: Nodata::None,
+            error_threshold: 0.0,
+            ..Default::default()
+        };
+        let warped = VirtualRaster::warped(src_path.to_str().unwrap(), &opts).unwrap();
+        std::fs::write(&vrt_path, warped.to_xml()).unwrap();
+
+        let mut cached = crate::open_raster_lazy(vrt_path.to_str().unwrap()).unwrap();
+        let win_a = Window::new(0, 0, cached.width().min(32), cached.height().min(32));
+        let win_b = Window::new(8, 4, cached.width().saturating_sub(8).min(32), cached.height().saturating_sub(4).min(32));
+        let read_opts = WindowOptions { bands: vec![1, 2, 3], overview: None };
+
+        // First read populates the warped-block cache; overlapping read reuses cached blocks.
+        let a1 = cached.read_window(win_a, &read_opts).unwrap();
+        assert!(cached.retained_bytes() > 0, "warped blocks should be cached");
+        let retained_after_a = cached.retained_bytes();
+        let b1 = cached.read_window(win_b, &read_opts).unwrap();
+        assert_eq!(cached.retained_bytes(), retained_after_a, "overlapping window should hit the same warped block");
+
+        // Compare bit-for-bit against uncached reads (`TERRIO_CACHEMAX=0`).
+        crate::block_cache::set_max_bytes(0);
+        let a_uncached = cached.read_window(win_a, &read_opts).unwrap();
+        assert_eq!(cached.retained_bytes(), 0, "zero cache limit must clear warped block cache");
+        let b_uncached = cached.read_window(win_b, &read_opts).unwrap();
+        assert_eq!(a1.raster.data.as_u8_slice().unwrap(), a_uncached.raster.data.as_u8_slice().unwrap());
+        assert_eq!(b1.raster.data.as_u8_slice().unwrap(), b_uncached.raster.data.as_u8_slice().unwrap());
+
+        // `block_cache::clear()` invalidates cached warped blocks on the next access, and toggling
+        // `TERRIO_WARP_GRID` on the same open reader uses distinct cache slots.
+        crate::block_cache::set_max_bytes(64 << 20);
+        let _ = cached.read_window(win_a, &read_opts).unwrap();
+        let retained_stable = cached.retained_bytes();
+        assert!(retained_stable > 0);
+        crate::config::push_scope(HashMap::from([("TERRIO_WARP_GRID".into(), Some("GDAL".into()))]));
+        let a_gdal = cached.read_window(win_a, &read_opts).unwrap();
+        crate::config::pop_scope();
+        assert!(cached.retained_bytes() > retained_stable, "GDAL mode should use a distinct warped block cache slot");
+        crate::block_cache::clear();
+        let a2 = cached.read_window(win_a, &read_opts).unwrap();
+        assert_eq!(a2.raster.data.as_u8_slice().unwrap(), a_uncached.raster.data.as_u8_slice().unwrap());
+        let _ = a_gdal;
     }
 }
 

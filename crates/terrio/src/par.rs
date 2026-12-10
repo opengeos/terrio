@@ -419,6 +419,7 @@ mod native {
         GATE.store(0, Ordering::SeqCst);
         // Other threads' guards are gone; surviving caller guards belong to the old generation.
         super::OUTSIDE_ON_POOL.store(false, Ordering::SeqCst);
+        super::OUTSIDE_CALLERS.store(0, Ordering::SeqCst);
         crate::geotiff::reset_decode_workers_after_fork();
         FORKS.fetch_add(1, Ordering::AcqRel);
     }
@@ -664,6 +665,35 @@ struct Pool(&'static rayon::ThreadPool);
 #[cfg(all(threads, not(target_family = "wasm")))]
 static OUTSIDE_ON_POOL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Outside caller threads currently executing inside [`Pool::run`] (either on the pool or on the
+/// serial fallback). Used together with active GeoTIFF decode workers so concurrent outside callers
+/// do not oversubscribe the machine by waking the full Rayon pool on top of already-busy cores.
+#[cfg(all(threads, not(target_family = "wasm")))]
+static OUTSIDE_CALLERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(threads, not(target_family = "wasm")))]
+struct OutsideCallerGuard {
+    forks: u64,
+}
+
+#[cfg(all(threads, not(target_family = "wasm")))]
+impl OutsideCallerGuard {
+    fn enter() -> Self {
+        let forks = native::fork_generation();
+        OUTSIDE_CALLERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self { forks }
+    }
+}
+
+#[cfg(all(threads, not(target_family = "wasm")))]
+impl Drop for OutsideCallerGuard {
+    fn drop(&mut self) {
+        if self.forks == native::fork_generation() {
+            OUTSIDE_CALLERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
 /// How a [`Pool`] call runs: on the pool, or serially on the calling thread (see [`Pool::enter`]).
 /// In WebAssembly `enter` only returns `Pool`, so the serial variant is never built there.
 #[cfg(threads)]
@@ -701,6 +731,8 @@ impl Pool {
 
     /// Applies placement; a call on the pool keeps its outside guard until it returns or unwinds.
     fn run<R: Send>(&self, f: impl FnOnce(bool) -> R + Send) -> R {
+        #[cfg(not(target_family = "wasm"))]
+        let _caller = self.0.current_thread_index().is_none().then(OutsideCallerGuard::enter);
         match self.enter() {
             Enter::Serial => f(false),
             Enter::Pool(_outside) => self.install(|| f(true)),
@@ -722,6 +754,14 @@ impl Pool {
         {
             if self.0.current_thread_index().is_none() {
                 use std::sync::atomic::Ordering::Relaxed;
+                // When other outside callers and active GeoTIFF decode workers already occupy
+                // every slot of the pool, keep this call on the calling thread instead of waking
+                // Rayon workers into an oversubscribed machine.
+                let other_outside = OUTSIDE_CALLERS.load(Relaxed).saturating_sub(1);
+                let busy = other_outside.saturating_add(crate::geotiff::active_decode_workers());
+                if busy >= self.0.current_num_threads() {
+                    return Enter::Serial;
+                }
                 return match OUTSIDE_ON_POOL.compare_exchange(false, true, Relaxed, Relaxed) {
                     Ok(_) => Enter::Pool(Some(OutsideGuard { forks: native::fork_generation() })),
                     Err(_) => Enter::Serial,
@@ -763,11 +803,25 @@ fn pool_for(coarse: bool, pieces: usize, split: usize) -> Option<(Pool, Option<u
     #[cfg(not(target_family = "wasm"))]
     {
         let _ = coarse;
-        if pieces < split {
+        if pieces < split || explicit_thread_limit() == Some(1) {
             return None;
         }
         let pool = native::pool();
-        let cap = scoped.filter(|&limit| limit < pool.current_num_threads());
+        let pool_n = pool.current_num_threads();
+        if pool_n <= 1 {
+            return None;
+        }
+        let mut cap = scoped.filter(|&limit| limit < pool_n);
+        if pool.current_thread_index().is_none() {
+            let busy = OUTSIDE_CALLERS.load(std::sync::atomic::Ordering::Relaxed).saturating_add(crate::geotiff::active_decode_workers());
+            if busy > 0 {
+                let avail = pool_n.saturating_sub(busy);
+                if avail <= 1 {
+                    return None;
+                }
+                cap = Some(cap.map_or(avail, |c| c.min(avail)));
+            }
+        }
         Some((Pool(pool), cap))
     }
     #[cfg(target_family = "wasm")]

@@ -1457,6 +1457,8 @@ pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
     err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync>,
     mut place: impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<()> {
+    #[cfg(all(threads, not(target_family = "wasm")))]
+    let _active_reader = (chunks.len() >= 2 && reopen.is_some()).then(ActiveDecodeReader::enter);
     // Chunks `..first` were decoded by other threads.
     #[cfg(threads)]
     let first = match reopen {
@@ -1736,7 +1738,10 @@ impl DecodeThreadPool {
             }
         }
 
+        #[cfg(test)]
         const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+        #[cfg(not(test))]
+        const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
         let mut exit = ExitGuard { worker_id, my_gen, retired: false };
         let mut job = Some(first_job);
         loop {
@@ -1925,6 +1930,10 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     ) else {
         return Ok(0);
     };
+    let active_readers = ACTIVE_DECODE_READERS.load(Ordering::Relaxed).max(1);
+    let Some(want) = fair_decode_want(want, worker_limit, minimum, active_readers, crate::par::explicit_thread_limit().is_some()) else {
+        return Ok(0);
+    };
     // Skip fork-gate traffic when the shared budget is already full (for example, concurrent
     // multi-threaded reads): no workers are spawned on this fast fallback path.
     if DECODE_WORKERS.load(Ordering::Relaxed) + minimum > worker_limit {
@@ -2084,12 +2093,70 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
 #[cfg(not(target_family = "wasm"))]
 static DECODE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Clears [`DECODE_WORKERS`] in a child after `fork()` (async-signal-safe atomic store).
-/// Surviving [`DecodeWorkers`] guards from the parent carry the previous fork generation and
-/// skip their decrement when dropped in the child.
+/// Concurrent multi-chunk readers currently inside [`decode_chunks`], used to divide the shared
+/// decode worker budget fairly instead of letting one reader claim all workers and oversubscribe
+/// the machine while other caller threads are actively reading.
+#[cfg(not(target_family = "wasm"))]
+static ACTIVE_DECODE_READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Tracks one active multi-chunk reader in [`ACTIVE_DECODE_READERS`] until dropped in the same
+/// process generation.
+#[cfg(all(threads, not(target_family = "wasm")))]
+struct ActiveDecodeReader {
+    forks: u64,
+}
+
+#[cfg(all(threads, not(target_family = "wasm")))]
+impl ActiveDecodeReader {
+    fn enter() -> Self {
+        let forks = crate::par::fork_generation();
+        ACTIVE_DECODE_READERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self { forks }
+    }
+}
+
+#[cfg(all(threads, not(target_family = "wasm")))]
+impl Drop for ActiveDecodeReader {
+    fn drop(&mut self) {
+        if self.forks == crate::par::fork_generation() {
+            ACTIVE_DECODE_READERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+/// Fair per-reader decode worker target for `active_readers` concurrent multi-chunk readers.
+///
+/// A lone reader keeps its full `want`. When several callers decode concurrently, reserve one
+/// logical CPU per active caller thread and split the remaining budget evenly so no single reader
+/// starves its peers or oversubscribes the machine (and on Windows, fewer workers contend on each
+/// reader's shared file handle). Returns `None` when the fair share falls below `minimum`, letting
+/// the caller threads decode directly on their own threads.
+#[cfg(not(target_family = "wasm"))]
+fn fair_decode_want(want: usize, worker_limit: usize, minimum: usize, active_readers: usize, has_explicit_cap: bool) -> Option<usize> {
+    let per_reader = if active_readers <= 1 {
+        want
+    } else {
+        // Explicit caps already subtracted one slot for a single caller (`worker_limit = cap - 1`);
+        // account for the remaining `active_readers - 1` callers. Default limits equal core count.
+        let caller_slots = if has_explicit_cap { active_readers - 1 } else { active_readers };
+        want.min(worker_limit.saturating_sub(caller_slots) / active_readers)
+    };
+    (per_reader >= minimum).then_some(per_reader)
+}
+
+/// Number of GeoTIFF decode workers currently reserved across all reads.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn active_decode_workers() -> usize {
+    DECODE_WORKERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Clears [`DECODE_WORKERS`] and [`ACTIVE_DECODE_READERS`] in a child after `fork()`
+/// (async-signal-safe atomic stores). Surviving guards from the parent carry the previous fork
+/// generation and skip their decrement when dropped in the child.
 #[cfg(all(unix, not(target_family = "wasm")))]
 pub(crate) fn reset_decode_workers_after_fork() {
     DECODE_WORKERS.store(0, std::sync::atomic::Ordering::SeqCst);
+    ACTIVE_DECODE_READERS.store(0, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Worker threads reserved for one read, given back when dropped in the same process generation.
@@ -4162,5 +4229,24 @@ mod tests {
             drop(held);
             true
         });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn fair_decode_want_splits_budget_across_concurrent_readers() {
+        // Default 12-core budget (`worker_limit = 12`, `minimum = 2`):
+        // a lone reader keeps full parallelism; concurrent readers divide remaining cores evenly
+        // so `active_readers * (1 + per_reader) <= worker_limit`, falling back to serial once
+        // the fair share drops below `minimum`.
+        assert_eq!(fair_decode_want(12, 12, 2, 1, false), Some(12));
+        assert_eq!(fair_decode_want(12, 12, 2, 2, false), Some(5));
+        assert_eq!(fair_decode_want(12, 12, 2, 3, false), Some(3));
+        assert_eq!(fair_decode_want(12, 12, 2, 4, false), Some(2));
+        assert_eq!(fair_decode_want(12, 12, 2, 5, false), None);
+        assert_eq!(fair_decode_want(12, 12, 2, 8, false), None);
+        // Explicit cap (`set_max_threads(4)` => `worker_limit = 3`, `want = 3`, `minimum = 1`).
+        assert_eq!(fair_decode_want(3, 3, 1, 1, true), Some(3));
+        assert_eq!(fair_decode_want(3, 3, 1, 2, true), Some(1));
+        assert_eq!(fair_decode_want(3, 3, 1, 3, true), None);
     }
 }
