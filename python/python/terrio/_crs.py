@@ -26,8 +26,7 @@ from terrio import _terrio
 from terrio import errors as _terrio_errors
 from terrio._warnings import warn_user
 
-# A PROJ string's `init` parameter, after removing whitespace/pluses around `=`.
-_INIT_PARAMETER = re.compile(r"(?:^|[\s+])init=([^\s+]*)", re.IGNORECASE)
+# An `init` value that refers to PROJ's built-in EPSG registry rather than a file.
 _EPSG_INIT = re.compile(r"epsg:[0-9]+", re.IGNORECASE)
 _WKT_HEAD = re.compile(
     r"^\s*(?:GEOGCS|PROJCS|COMPD_CS|LOCAL_CS|GEOCCS|VERT_CS|FITTED_CS|"
@@ -41,9 +40,49 @@ _WKT_HEAD = re.compile(
 
 
 def _names_init_file_text(text: str) -> bool:
-    """Whether PROJ parameter text holds an `init` that is not an EPSG code."""
-    normalized = re.sub(r"[\s+]*=[\s+]*", "=", text)
-    return any(not _EPSG_INIT.fullmatch(m.group(1)) for m in _INIT_PARAMETER.finditer(normalized))
+    """Whether PROJ parameter text holds an `init` that is not an EPSG code.
+
+    Tokenizes PROJ parameters in a single linear pass so long whitespace runs cannot cause
+    quadratic backtracking, and skips double-quoted values of non-`init` parameters while still
+    checking quoted `init` values.
+    """
+    n = len(text)
+    i = 0
+    while i < n:
+        while i < n and (text[i].isspace() or text[i] == "+"):
+            i += 1
+        if i >= n:
+            break
+        key_start = i
+        while i < n and not text[i].isspace() and text[i] not in '+="':
+            i += 1
+        key = text[key_start:i]
+        while i < n and text[i].isspace():
+            i += 1
+        if i < n and text[i] == "=":
+            i += 1
+            while i < n and text[i].isspace():
+                i += 1
+            if i < n and text[i] == '"':
+                val_start = i + 1
+                end_quote = text.find('"', val_start)
+                if end_quote == -1:
+                    val = text[val_start:]
+                    i = n
+                else:
+                    val = text[val_start:end_quote]
+                    i = end_quote + 1
+            else:
+                val_start = i
+                while i < n and not text[i].isspace() and text[i] != "+":
+                    i += 1
+                val = text[val_start:i]
+            if key.lower() == "init" and not _EPSG_INIT.fullmatch(val):
+                return True
+        elif i < n and text[i] == '"':
+            end_quote = text.find('"', i + 1)
+            i = n if end_quote == -1 else end_quote + 1
+    return False
 
 
 def _is_wkt(definition: str) -> bool:
@@ -102,10 +141,10 @@ def dataframe_crs(
     An `EPSG:<code>` that terrio knows is given as it is, without pyproj. A definition pyproj
     cannot parse, an `EPSG:<code>` neither knows included, is `None`, with a warning that quotes
     it, since a GeoDataFrame refuses it; without pyproj, or with one that fails to import, the
-    definition is given as it is. A definition whose `init` names a file (`+init=FILE:KEY`, see
-    `names_init_file`) is never given to pyproj nor returned: it counts as one that cannot be
-    parsed. With ``normalize=False``, only validate it and
-    return its original representation. A stored fallback is tried before warning
+    first safe definition (`crs`, or `fallback` if `crs` was rejected) is given as it is. A
+    definition whose `init` names a file (`+init=FILE:KEY`, see `names_init_file`) is never given
+    to pyproj nor returned: it counts as one that cannot be parsed. With ``normalize=False``, only
+    validate it and return its original representation. A stored fallback is tried before warning
     when the preferred authority code or definition cannot be parsed.
     """
     if crs is None:

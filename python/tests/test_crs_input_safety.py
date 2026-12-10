@@ -312,14 +312,47 @@ def test_wkt_proj4_extension_is_preserved():
     assert "6371000" in normalized
 
 
+def test_quoted_proj_value_and_long_whitespace_are_handled():
+    """Quoted non-`init` parameter values containing `+init=...` stay valid, quoted `init`
+    values naming a file are still rejected, and long whitespace runs scan in linear time.
+    """
+    import time
+
+    from terrio._crs import dataframe_crs, names_init_file
+
+    quoted_title = '+proj=longlat +a=6371000 +rf=298.257 +title="Example +init=custom:demo"'
+    assert not names_init_file(quoted_title)
+    assert names_init_file('+proj=longlat +init="/tmp/custom:demo"')
+    assert names_init_file('+proj=longlat +init  =  "/tmp/custom:demo"')
+
+    t0 = time.monotonic()
+    assert not names_init_file("unknown" + " " * 40000 + "x")
+    assert time.monotonic() - t0 < 1.0
+
+    pytest.importorskip("pyproj")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        normalized = dataframe_crs(quoted_title)
+    assert normalized is not None
+    assert "6371000" in normalized
+
+
 WITHOUT_PYPROJ = """
 import json, sys, warnings
 sys.modules["pyproj"] = None
 import terrio
 with warnings.catch_warnings(record=True) as caught:
     warnings.simplefilter("always")
-    terrio.open_stream(sys.argv[1]).__arrow_c_stream__()
-print(json.dumps([str(w.message) for w in caught]))
+    stream = terrio.open_stream(sys.argv[1])
+    try:
+        import pyarrow as pa
+    except ImportError:
+        stream.__arrow_c_stream__()
+        crs = None
+    else:
+        meta = pa.RecordBatchReader.from_stream(stream).schema.field("geometry").metadata or {}
+        crs = json.loads(meta.get(b"ARROW:extension:metadata") or b"{}").get("crs")
+print(json.dumps({"warnings": [str(w.message) for w in caught], "crs": crs}))
 """
 
 
@@ -341,7 +374,9 @@ def test_a_stored_init_file_is_not_passed_on_without_pyproj(tmp_path):
         timeout=120,
     )
     assert p.returncode == 0, p.stderr[-600:]
-    assert any("CRS definition cannot be parsed" in w for w in json.loads(p.stdout)), p.stdout
+    result = json.loads(p.stdout)
+    assert any("CRS definition cannot be parsed" in w for w in result["warnings"]), result
+    assert result["crs"] is None
 
 
 @pytest.mark.parametrize("key", ["geographic_crs_name", "spatial_ref", "crs_wkt"])

@@ -269,9 +269,8 @@ def crs_from_cf(attrs: Any) -> CRS | None:
     # pyproj parses only these CF attributes as full CRS definitions: one whose `init` names a
     # file would make PROJ open it, while unrelated metadata such as `comment` is ignored.
     if any(
-        isinstance(value, str) and names_init_file(value)
+        isinstance(attrs.get(key), str) and names_init_file(attrs[key])
         for key in ("crs_wkt", "spatial_ref", "geographic_crs_name")
-        if (value := attrs.get(key)) is not None
     ):
         return None
     try:
