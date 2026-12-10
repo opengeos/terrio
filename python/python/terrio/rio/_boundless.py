@@ -65,6 +65,21 @@ from terrio.rio.enums import ColorInterp, MaskFlags
 _DEFAULT_BLOCK_SIZE = 128
 
 
+def _same_nodata(a: float | None, b: float | None) -> bool:
+    """Whether two band nodata values match (treating NaN as matching NaN).
+
+    Args:
+        a: First nodata value.
+        b: Second nodata value.
+
+    Returns:
+        bool: True when both values represent the same nodata setting.
+    """
+    if a is None or b is None:
+        return a is b
+    return a == b or (math.isnan(a) and math.isnan(b))
+
+
 def _round_if_close(v: float) -> float:
     """`RoundIfCloseToInt()`: a value within 1e-3 of an integer becomes it.
 
@@ -448,10 +463,11 @@ class _VRT:
             numpy.ndarray: `(height, width)`.
         """
         ds = self.ds
-        key = (band is None, iw, fw, buf, resampling, np.dtype(dtype).str)
+        dtype_str = np.dtype(dtype).str
+        key = (band, iw, fw, buf, resampling, dtype_str)
         hit = self.cache.get(key)
         if hit is not None:
-            return hit[0] if band is None else hit[self.bands.index(band)]
+            return np.asarray(hit)
         if band is None:
             raster = ds._raster
 
@@ -474,10 +490,15 @@ class _VRT:
                     iwin=iw,
                 )
             )
-            self.cache[key] = got
+            self.cache[key] = got[0]
             return got[0]
-        bands = self.bands if band in self.bands else [band]
         nodata = ds.nodatavals[band - 1]
+        if band in self.bands:
+            bands = list(
+                dict.fromkeys(b for b in self.bands if _same_nodata(ds.nodatavals[b - 1], nodata))
+            )
+        else:
+            bands = [band]
         wide = np.dtype(dtype).name == "complex128" and ds._exact_complex_read()
         read_level = partial(ds._read_level, out_dtype="complex128") if wide else ds._read_level
         got = np.asarray(
@@ -495,8 +516,8 @@ class _VRT:
                 block_width=ds.block_shapes[0][1],
             )
         )
-        if bands is self.bands:
-            self.cache[key] = got
+        for i, b in enumerate(bands):
+            self.cache[(b, iw, fw, buf, resampling, dtype_str)] = got[i]
         return got[bands.index(band)]
 
     def _background(self, buf: tuple[int, int], dtype: Any, mask_band: bool = False) -> np.ndarray:
@@ -890,6 +911,7 @@ def boundless_read(
         return data, ~mvals.astype(bool)
     masks = []
     dataset_mask = None
+    alpha_mask = None
     for b, f in zip(idx, flags, strict=True):
         if f & MaskFlags.per_dataset.value and vrt.mask_source is not None:
             if dataset_mask is None:
@@ -899,7 +921,9 @@ def boundless_read(
             vals = vrt.band_io(b, iw, fw, buf, 0, dtype, f)
             m = np.where(is_nodata(vals, float(vrt.nodata)), 0, 255)  # type: ignore[arg-type]
         elif f & MaskFlags.alpha.value:
-            m = vrt.alpha_mask_io(iw, fw, buf, dtype)
+            if alpha_mask is None:
+                alpha_mask = vrt.alpha_mask_io(iw, fw, buf, dtype)
+            m = alpha_mask
         else:
             m = np.full(buf, 255)
         masks.append(np.asarray(m) == 0)
