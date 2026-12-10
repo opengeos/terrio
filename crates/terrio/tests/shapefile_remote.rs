@@ -419,6 +419,8 @@ fn a_remote_bbox_read_decodes_text_as_the_cpg_or_the_language_driver_says() {
     for (label, cpg, ldid) in [("cpg", Some("LATIN1"), 0u8), ("language driver", None, 3u8), ("none", None, 0)] {
         let directory = fixture(true);
         latin1_name(directory.path());
+        // The writer always writes a `.cpg` (UTF-8): a case without one must not have it.
+        std::fs::remove_file(directory.path().join("points.cpg")).ok();
         if let Some(cpg) = cpg {
             std::fs::write(directory.path().join("points.cpg"), cpg).unwrap();
         }
@@ -433,7 +435,7 @@ fn a_remote_bbox_read_decodes_text_as_the_cpg_or_the_language_driver_says() {
         let remote = terrio::open_vector(&url, &options).unwrap().layers.remove(0);
         assert_eq!(keys(&remote), keys(&local), "{label}");
         let FieldValue::Text(name) = &remote.features[0].attributes[1] else { panic!("{label}: no name") };
-        assert!(name.starts_with('\u{e9}') || cpg.is_none(), "{label}: {name:?}");
+        assert!(name.starts_with('\u{e9}'), "{label}: {name:?}");
     }
 }
 
