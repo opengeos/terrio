@@ -6,7 +6,7 @@ use crate::Detach;
 use crate::vector::PyLayer;
 use crate::{PyResultExt, invalid};
 use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
-use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow_array::{Array, RecordBatch, RecordBatchIterator, StructArray};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods, PyTuple};
@@ -130,7 +130,7 @@ fn read_capsules(obj: &Bound<'_, PyAny>) -> PyResult<Option<(Arc<Schema>, Vec<Re
         let ptr = capsule.pointer_checked(Some(STREAM))?;
         // SAFETY: the capsule holds an `ArrowArrayStream` (its name says so); `from_raw` moves the
         // stream out and leaves a released one behind, which the capsule's destructor ignores.
-        let reader = unsafe { ArrowArrayStreamReader::from_raw(ptr.as_ptr().cast::<FFI_ArrowArrayStream>()) }.map_err(arrow_err)?;
+        let reader = unsafe { RecordBatchStreamReader::from_raw(ptr.as_ptr().cast::<FFI_ArrowArrayStream>()) }.map_err(arrow_err)?;
         let schema = arrow_array::RecordBatchReader::schema(&reader);
         let batches = reader.collect::<Result<Vec<_>, _>>().map_err(arrow_err)?;
         return Ok(Some((schema, batches)));
@@ -216,7 +216,7 @@ pub(crate) fn validated_schema(py: Python<'_>, layer: &terrio::Layer, schema: &A
         .map(|field| {
             let mut metadata = field.metadata().clone();
             if metadata.get("ARROW:extension:name").is_some_and(|name| name.starts_with("geoarrow.")) {
-                metadata.insert("ARROW:extension:metadata".into(), replacement.clone());
+                metadata.insert("ARROW:extension:metadata", replacement.clone());
             }
             Arc::new(field.as_ref().clone().with_metadata(metadata))
         })
@@ -253,16 +253,16 @@ pub(crate) fn validated_geoparquet_schema(py: Python<'_>, schema: &Arc<Schema>) 
         if let Some(replacement) = replacement {
             changed = true;
             let mut metadata = metadata.clone();
-            metadata.insert("ARROW:extension:metadata".into(), replacement.clone());
+            metadata.insert("ARROW:extension:metadata", replacement.clone());
             // Registered Arrow types can consume the standard extension keys without
             // exposing serialized metadata. Retain the validated CRS decision too.
-            metadata.insert("terrio:geoarrow:metadata".into(), replacement);
+            metadata.insert("terrio:geoarrow:metadata", replacement);
             fields.push(Arc::new(field.as_ref().clone().with_metadata(metadata)));
         } else if metadata.get("ARROW:extension:name").is_some_and(|name| name.starts_with("geoarrow.")) {
             changed = true;
             let mut metadata = metadata.clone();
             let encoded = metadata.get("ARROW:extension:metadata").cloned().unwrap_or_else(|| "{}".into());
-            metadata.insert("terrio:geoarrow:metadata".into(), encoded);
+            metadata.insert("terrio:geoarrow:metadata", encoded);
             fields.push(Arc::new(field.as_ref().clone().with_metadata(metadata)));
         } else {
             fields.push(field.clone());
