@@ -17,6 +17,7 @@
 //!   that hold nothing else. The first one a class shows is the layer's geometry (Point,
 //!   MultiLineString or MultiPolygon); the others are JSON.
 //!
+//! The file is UTF-8, as the coding requires; another declared encoding is refused.
 //! `CLIPPED` parts are separate lines or polygons, `LINEATTR` is skipped. Refused: `ARC` and other
 //! line forms, one-dimensional coordinates, `XMLBLBOX`, and incremental transfers (`UPDATE` baskets,
 //! `DELETE`, `SETORDERPOS`), which describe changes rather than a state. The `BID` and `CONSISTENCY`
@@ -50,7 +51,8 @@ const NAMESPACE: &str = "http://www.interlis.ch/INTERLIS2.3";
 
 /// Whether `e` is the root of an INTERLIS 2.3 transfer.
 fn is_transfer(e: &BytesStart) -> bool {
-    e.local_name().into_inner() == "TRANSFER" && e.attributes().flatten().any(|a| a.value == NAMESPACE)
+    e.local_name().into_inner() == "TRANSFER"
+        && e.attributes().flatten().any(|a| a.key.as_ref().starts_with("xmlns") && a.value == NAMESPACE)
 }
 
 /// Whether the start of a file is an INTERLIS 2.3 transfer, by its root element. The window grows
@@ -166,6 +168,10 @@ fn parse<R: BufRead>(input: R) -> Result<Vec<Layer>> {
             rooted = true;
         }
         match &event {
+            // The coding is UTF-8 (manual 3.3.3).
+            Event::Decl(d) if d.encoding().is_some_and(|e| !e.is_ok_and(|e| e.eq_ignore_ascii_case("UTF-8"))) => {
+                return Err(invalid("only UTF-8 files are supported"));
+            }
             Event::Start(e) => {
                 if depth >= xml::MAX_DEPTH {
                     return Err(invalid(format!("elements nest deeper than {} levels", xml::MAX_DEPTH)));
@@ -231,7 +237,7 @@ fn add_object(layers: &mut Vec<Collected>, by_name: &mut HashMap<String, usize>,
         layers.len() - 1
     });
     let layer = &mut layers[at];
-    let mut parts = Vec::new();
+    let mut geometry_parts = Vec::new();
     let mut attributes = Map::new();
     for attribute in &object.children {
         let mut found = Vec::new();
@@ -239,7 +245,7 @@ fn add_object(layers: &mut Vec<Collected>, by_name: &mut HashMap<String, usize>,
             && !found.is_empty()
             && *layer.geometry.get_or_insert_with(|| attribute.name.clone()) == attribute.name
         {
-            parts.append(&mut found);
+            geometry_parts.append(&mut found);
         } else {
             insert(&mut attributes, attribute)?;
         }
@@ -255,7 +261,7 @@ fn add_object(layers: &mut Vec<Collected>, by_name: &mut HashMap<String, usize>,
             v => values.push((layer.field(&name, true), v.to_string(), true)),
         }
     }
-    let geometry = (!parts.is_empty()).then(|| combine(parts));
+    let geometry = (!geometry_parts.is_empty()).then(|| combine(geometry_parts));
     layer.rows.push((geometry, values));
     Ok(())
 }
@@ -424,7 +430,9 @@ fn value(e: &Element) -> Result<Value> {
         map.extend(bid.map(|v| ("BID".to_string(), string(v))));
         map.extend(position.map(|v| ("ORDER_POS".to_string(), string(v))));
         for link in &e.children {
-            map.insert(link.name.clone(), structure(link)?);
+            if map.insert(link.name.clone(), structure(link)?).is_some() {
+                return Err(invalid(format!("{} appears twice", link.name)));
+            }
         }
         return Ok(Value::Object(map));
     }
@@ -571,6 +579,7 @@ mod tests {
         assert!(looks_like(late.as_bytes()), "the root may come after a long comment");
         assert!(!looks_like(b"<TRANSFER xmlns=\"http://www.interlis.ch/xtf/2.4/INTERLIS\">"));
         assert!(!looks_like(b"<TRANSFER xmlns=\"http://www.interlis.ch/INTERLIS2.2\">"));
+        assert!(!looks_like(b"<TRANSFER foo=\"http://www.interlis.ch/INTERLIS2.3\">"));
         assert!(!looks_like(b"<?xml version=\"1.0\"?><!-- http://www.interlis.ch/INTERLIS2.3 --><gml:FeatureCollection/>"));
         assert!(!looks_like(b"{\"type\": \"FeatureCollection\"}"));
     }
@@ -631,11 +640,18 @@ mod tests {
             r#"<M.T.A TID="1"><S><M.S><V>x</V><V>y</V></M.S></S></M.T.A>"#,
             r#"<M.T.A TID="1"><S><V>x</V></S></M.T.A>"#,
             r#"<M.T.A TID="1"><B><XMLBLBOX><a/></XMLBLBOX></B></M.T.A>"#,
+            r#"<M.T.A TID="1"><R REF="p"><M.T.As/><M.T.As/></R></M.T.A>"#,
         ] {
             assert!(parse(data(body).as_bytes()).is_err(), "{body}");
         }
         let update = data(r#"<M.T.A TID="1"/>"#).replace("<M.T>", r#"<M.T KIND="UPDATE">"#);
         assert!(parse(update.as_bytes()).is_err());
+        let latin1 = format!(r#"<?xml version="1.0" encoding="ISO-8859-1"?>{}"#, data(r#"<M.T.A TID="1"/>"#));
+        assert!(parse(latin1.as_bytes()).is_err());
+        let mut bytes = data(r#"<M.T.A TID="1"><N>x</N></M.T.A>"#).into_bytes();
+        let at = bytes.windows(3).position(|w| w == b">x<").unwrap();
+        bytes[at + 1] = 0xf1;
+        assert!(parse(bytes.as_slice()).is_err(), "bytes that are not UTF-8 are not guessed");
     }
 
     #[test]
