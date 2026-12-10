@@ -2032,9 +2032,9 @@ class GeoJson:
 
     Text formats have no index and no columnar layout: every read parses the whole file, so the
     reads are of every feature, through terrio's streamed reader (`open_stream`) and its eager one
-    (`open_vector`), and of two columns. GDAL reads all three with pyogrio's `read_arrow`. terrio
-    streams a local file only: over HTTP, `open_stream` downloads the file and reads it eagerly,
-    so `full` and `eager` time the same path there. Reference: GDAL 3.13.3.
+    (`open_vector`), and of two columns. GDAL reads all three with pyogrio's `read_arrow`. Over
+    HTTP, terrio's `open_stream` downloads the file once to a temporary file and streams it from
+    there, where `open_vector` reads the document whole. Reference: GDAL 3.13.3.
     """
 
     DRIVER, EXT = "GeoJSON", ".geojson"

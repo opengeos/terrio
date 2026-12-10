@@ -421,10 +421,13 @@ the regression uses a deterministic native-call count instead of a timing limit.
 
 ## Transformed polar bounds
 
-`cargo test -p terrio-crs --lib transform_bounds` checks pole inclusion, explicit
-edge densification and diagnostics. `python/tests/test_transform_bounds_poles.py`
-checks Python and xarray, including the northern and southern NSIDC 25 km grid
-extents from #903. `terrio info` and operations use the same CRS implementation.
+`cargo test -p terrio-crs --lib transform_bounds` checks pole inclusion,
+antimeridian-crossing expansion, explicit edge densification and diagnostics.
+`python/tests/test_transform_bounds_poles.py` checks Python and xarray, including
+the northern and southern NSIDC 25 km grid extents from #903, and
+`python/tests/test_transform_bounds_antimeridian.py` checks antimeridian-crossing
+boxes from #1613 across geographic, Web Mercator, UTM and polar CRSs.
+`terrio info` and operations use the same CRS implementation.
 
 `python scripts/conformance.py ../terrio-data --only transform-bounds --strict`
 compares 48 polar and regional boxes with live GDAL via rasterio: four polar
@@ -432,8 +435,10 @@ stereographic CRSs, EPSG:4326/OGC:CRS84 targets, and 2, 21 or 40 interior points
 per edge. Pole latitudes and full longitude endpoints must be exact; other
 bounds allow absolute error of 1e-8 target units. Regional UTM checks also
 require no warnings from synthetic pole probes. The reference for development
-is GDAL 3.12.1 via rasterio 1.5.0. Antimeridian crossings without an interior pole retain scalar
-longitude minima/maxima; wrapped bounds are outside this comparison's scope.
+is GDAL 3.12.1 via rasterio 1.5.0. Non-identity antimeridian crossings into a
+wrapping geographic target expand to the scalar `[-180°, 180°]` longitude range
+(in the target's angular units) rather than returning wrapped `min_x > max_x`
+bounds, which are outside this comparison's scope.
 Poles on an edge retain GDAL's edge-sampling behavior; only an interior pole
 forces the full longitude range. Sampling counts above 65,536 per edge are
 refused. The conformance runner clears inherited pytest options and requires

@@ -454,8 +454,8 @@ sources; GDAL writes GeoJSON text sequences in WGS 84, and CSV geometry as WKT i
 Text has no index or columnar layout, so every read needs the whole file and parses it whole.
 terrio reads every column through `terrio.open_stream` (`full`) and `terrio.open_vector`
 (`eager`), and two columns through `open_stream`; GDAL reads all three with `pyogrio.read_arrow`,
-a CSV with `AUTODETECT_TYPE=YES`, terrio's default. terrio streams a local file only: over HTTP,
-`open_stream` downloads the file and reads it eagerly, so `full` and `eager` time the same path.
+a CSV with `AUTODETECT_TYPE=YES`, terrio's default. Over HTTP, `open_stream` downloads the file
+once to a temporary file and streams it from there, while `open_vector` reads the document whole.
 For CSV, both keep the `WKT` column as text. GDAL detects the column types from the first megabyte
 (`AUTODETECT_SIZE_LIMIT`), terrio from the whole file in a pass of its own, which its time includes.
 
@@ -1068,9 +1068,10 @@ Rust API's failures, which drop only its ratio.
 
 The difference is what Python adds to a read, and what its process does besides: the module's
 per-call work, NumPy and PyArrow (and what they load on first use), and the extension module's
-allocator, which advises transparent huge pages for buffers of 4 MiB and more, where the program
-uses the system allocator. Peak memory compares a Python process (interpreter, NumPy, PyArrow) with
-a small native one. Not covered: the other formats, `geotiff-real` and `geoparquet-real`'s own
+allocator, which advises transparent huge pages for buffers of 4 MiB and more (the program declares
+the same `terrio::HugePageAllocator` on Linux, as the `terrio` command does; before 10 December 2026
+it used the system allocator). Peak memory compares a Python process (interpreter, NumPy, PyArrow)
+with a small native one. Not covered: the other formats, `geotiff-real` and `geoparquet-real`'s own
 reads, and `--memory-max`, under which the worker's copy of the values would count against the
 program's cap. Linux only (`/proc`).
 
@@ -1093,6 +1094,17 @@ arrays took 0.49 to 0.77 times the Rust time in Python: for `v2_blosc_lz4_shuffl
 51 ms), with transparent huge pages disabled for the Python process it took the Rust time (49 to
 51 ms), so there a Rust caller of `LazyRaster` gets slower page faults under the `madvise`
 setting; whole GeoTIFF reads showed no such gain (x0.91 to x1.12).
+
+The program's own allocator choice was then measured (10 December 2026, load 8 to 17, local reads,
+`OMP_NUM_THREADS=1`, medians over runs of 3 samples each: 4 runs of whole Zarr reads, 2 of Zarr
+windows, 3 of GeoTIFF; times provisional). With the system allocator, whole Zarr reads took x1.56 GDAL's time (geometric mean of 16 fixtures, x1.12 to x2.33)
+and with `HugePageAllocator` x1.13 (x0.92 to x1.49), the program's time x0.72 of the system
+allocator's (x0.56 to x0.84); the minor page faults of a whole read of a 50 to 65 MB array fell from
+about 61,000 to 30,000 (108,000 to 46,000 for `v3_zstd_f64`), against about 1,000 to 2,000 for
+GDAL's, whose NumPy buffer is advised too. Window and band reads of Zarr, and the GeoTIFF reads
+(geometric mean x0.97 of the system allocator's time over 20 cases of 5 fixtures; faults of a whole
+read 30,000 to 55,000 down to 19,000 to 40,000 for floats and 16-bit, 9,800 to 6,200 for `u8_none`),
+showed no consistent difference.
 
 ### Real data
 

@@ -334,9 +334,11 @@ terrio.write_vector(pyarrow_table, "out.gpkg", layer_name="countries")
 
 The attributes become typed columns (integers as `int64`, reals as `double`, `bool`, `string`,
 `binary`, dates as `date32`, date-times as millisecond timestamps, UTC when they have time zones)
-and the geometries a [GeoArrow](https://geoarrow.org) column: WKB (`geoarrow.wkb`) by default,
-which holds any geometry, or the native encodings for layers of one geometry type (a type and its
-multi-part form are written as the multi-part form). The CRS is in the column's metadata, as
+and the geometries a [GeoArrow](https://geoarrow.org) column: ISO WKB (`geoarrow.wkb`) by default,
+which holds any geometry (including Z and M dimensions; absent Z or M ordinates within a
+mixed-dimension geometry are written as `0.0`), or the native encodings for layers of one geometry
+type (a type and its multi-part form are written as the multi-part form). The CRS is in the
+column's metadata, as
 PROJJSON. On import, the geometry column is found by its GeoArrow metadata (WKB, WKT or native),
 GDAL's `ogc.wkb`, GeoParquet `geo` metadata (as `pyarrow.parquet` keeps it), or a binary column
 named `geometry` or `wkb_geometry`; struct columns are flattened and lists become JSON, as in GDAL.

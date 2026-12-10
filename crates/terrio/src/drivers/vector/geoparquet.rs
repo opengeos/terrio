@@ -538,8 +538,11 @@ impl ParquetStream {
             Some(crs) => layer.set_crs_epsg(epsg_only_crs(crs)),
         }
         if let Some(types) = col["geometry_types"].as_array() {
-            let types: Vec<&str> =
-                types.iter().filter_map(Value::as_str).map(|t| t.trim_end_matches(" Z").trim_end_matches(" M")).collect();
+            let types: Vec<&str> = types
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|t| t.strip_suffix(" ZM").or_else(|| t.strip_suffix(" Z")).or_else(|| t.strip_suffix(" M")).unwrap_or(t))
+                .collect();
             layer.geom_type = declared_type(&types);
         }
         let mut stream = Self {

@@ -2284,6 +2284,69 @@ test("resampled reads from overviews, local and remote", async () => {
   }
 });
 
+test("a remote GeoTIFF opens in one request of its first block", async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(join(tmpdir(), "terrio-open-"));
+  const data = Uint16Array.from({ length: 1024 * 768 }, (_, i) => i % 4093);
+  const dem = terrio.rasterFromArray(data, 1024, 768, [500000, 10, 0, 4100000, 0, -10], "EPSG:32610");
+  writeFileSync(join(dir, "dem.tif"), dem.toBytes("dem.tif", { format: "COG", compress: "DEFLATE", tileSize: 128 }));
+  const server = await serve(dir);
+  try {
+    const dataset = await terrio.openUrl(server.url + "dem.tif", { blockSize: 16384 });
+    // Its headers are in the first block: the open is that one range request, and the size and
+    // overviews come with it.
+    assert.deepEqual(dataset.stats(), { requests: 1, bytes: 16384 });
+    assert.deepEqual([dataset.width, dataset.height, dataset.count, dataset.dtype], [1024, 768, 1, "uint16"]);
+    assert.ok(dataset.overviews.length > 0);
+    // The CRS, from the remote dataset and from a read's dataset.
+    const window = [100, 200, 64, 32];
+    const read = await dataset.read({ window });
+    assert.equal(dataset.crs, "EPSG:32610");
+    assert.equal(read.crs, "EPSG:32610");
+    assert.deepEqual([...await dataset.readBand(1, window)], [...read.readBand(1)]);
+    assert.deepEqual([...read.readBand(1)], [...dem.readBand(1, window)]);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
+// Opening a GeoTIFF reads its CRS from the EPSG table. The table is in chunks that compress on their
+// own, and the open decompresses a few of them, not the table (7.7 MB, indexed): the process's peak
+// resident size rises by about 1 MB over the open, by 14 to 21 MB when the whole table is read.
+test("opening a remote GeoTIFF reads its CRS from a few chunks of the EPSG table", { skip: process.env.TERRIO_JS_LOAD && "runs the module itself" }, async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { execFile } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const dir = mkdtempSync(join(tmpdir(), "terrio-chunks-"));
+  const raster = terrio.rasterFromArray(Uint8Array.from({ length: 256 * 256 }, (_, i) => i % 251), 256, 256, [500000, 10, 0, 4100000, 0, -10], "EPSG:32633");
+  writeFileSync(join(dir, "c.tif"), raster.toBytes("c.tif", { format: "COG", compress: "DEFLATE" }));
+  const server = await serve(dir);
+  const script = `
+    import { createRequire } from "node:module";
+    const [pkg, url] = process.argv.slice(1);
+    const terrio = createRequire(import.meta.url)(pkg);
+    const before = process.resourceUsage().maxRSS;
+    const remote = await terrio.openUrl(url);
+    const after = process.resourceUsage().maxRSS;
+    console.log(JSON.stringify({ crs: remote.crs, growth: (after - before) / 1024 }));
+  `;
+  try {
+    const pkg = fileURLToPath(new URL(process.env.TERRIO_JS_PKG ?? "../pkg-node/terrio.js", import.meta.url));
+    const { stdout } = await new Promise((resolve, reject) =>
+      execFile(process.execPath, ["--input-type=module", "-e", script, pkg, server.url + "c.tif"], (e, stdout, stderr) =>
+        e ? reject(new Error(`${e.message}\n${stderr}`)) : resolve({ stdout })));
+    const { crs, growth } = JSON.parse(stdout);
+    assert.equal(crs, "EPSG:32633");
+    assert.ok(growth < 8, `opening grew the process by ${growth.toFixed(1)} MB`);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
 test("remote real files read with range requests, as GDAL reads them", { skip: needs("parquet", "pointcloud") || SKIP_DATA }, async (t) => {
   if (!existsSync(join(DATA, "ne_places_rg.parquet"))) return t.skip("ne_places_rg.parquet is missing");
   const server = await serve(DATA);
