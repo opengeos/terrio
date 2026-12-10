@@ -1,6 +1,8 @@
 // Written to match the behavior of:
 //   GDAL v3.13.3:
 //     frmts/png/pngdataset.cpp
+//   libpng v1.6.43:
+//     default adaptive row filter selection (None, Sub, Up, Average, Paeth) and None for palette PNGs
 // No code is translated from these sources.
 
 //! PNG rasters, read and written as GDAL does: 8- or 16-bit, 1 to 4 bands (gray, gray and
@@ -949,20 +951,20 @@ fn png_bpp(color_type: png::ColorType, bit_depth: png::BitDepth) -> Result<usize
     Ok(channels * bytes_per_sample)
 }
 
-fn validate_png_encode_opts(opts: &PngEncodeOptions<'_>, err: &impl Fn(png::EncodingError) -> Error) -> Result<(u32, u32, usize)> {
+fn validate_png_encode_opts(opts: &PngEncodeOptions<'_>) -> Result<(u32, u32, usize)> {
     let bpp = png_bpp(opts.color_type, opts.bit_depth)?;
     let width = u32::try_from(opts.width).map_err(|_| Error::InvalidArgument(format!("PNG width too large: {}", opts.width)))?;
     let height = u32::try_from(opts.height).map_err(|_| Error::InvalidArgument(format!("PNG height too large: {}", opts.height)))?;
-    if width == 0 || height == 0 || (opts.color_type == png::ColorType::Indexed && opts.bit_depth == png::BitDepth::Sixteen) {
-        let mut sink = Vec::new();
-        let mut enc = png::Encoder::new(&mut sink, width, height);
-        enc.set_color(opts.color_type);
-        enc.set_depth(opts.bit_depth);
-        enc.write_header().map_err(err)?;
-        unreachable!("png::Encoder::write_header rejects zero dimensions or 16-bit indexed images");
+    if width == 0 || height == 0 {
+        return Err(Error::InvalidData(format!("PNG dimensions must be non-zero, got {}x{}", opts.width, opts.height)));
     }
-    if opts.color_type == png::ColorType::Indexed && opts.palette.is_none() {
-        return Err(Error::InvalidData("PNG: indexed image requires a palette".into()));
+    if opts.color_type == png::ColorType::Indexed {
+        if opts.bit_depth == png::BitDepth::Sixteen {
+            return Err(Error::Unsupported("16-bit indexed PNG is not supported".into()));
+        }
+        if opts.palette.is_none() {
+            return Err(Error::InvalidData("PNG: indexed image requires a palette".into()));
+        }
     }
     Ok((width, height, bpp))
 }
@@ -1004,7 +1006,7 @@ pub(crate) fn write_png_rows<W: std::io::Write>(
     mut fill_row: impl FnMut(usize, &mut [u8]),
     err: impl Fn(png::EncodingError) -> Error,
 ) -> Result<()> {
-    let (width, height, bpp) = validate_png_encode_opts(opts, &err)?;
+    let (width, height, bpp) = validate_png_encode_opts(opts)?;
     let row_bytes = fallible::len(&[opts.width, bpp], "the PNG image")?;
     let stride = row_bytes.checked_add(1).ok_or_else(|| Error::ResourceLimit("PNG scanline length overflow".into()))?;
     let filtered_len = fallible::len(&[opts.height, stride], "the PNG image")?;
@@ -1052,7 +1054,7 @@ pub(crate) fn encode_png_bytes(
         palette: None,
         trns: None,
     };
-    let (w_u32, h_u32, bpp) = validate_png_encode_opts(&opts, &err)?;
+    let (w_u32, h_u32, bpp) = validate_png_encode_opts(&opts)?;
     let row_bytes = fallible::len(&[width, bpp], "the PNG image")?;
     let expected = fallible::len(&[height, row_bytes], "the PNG image")?;
     if data.len() != expected {
@@ -2287,5 +2289,23 @@ mod tests {
                 assert_eq!(&out[..info.buffer_size()], pixels.as_slice(), "roundtrip {color:?} {depth:?}");
             }
         }
+
+        // Invalid dimensions and 16-bit indexed color/depth combinations return errors rather than panicking.
+        assert!(encode_png_bytes(0, 4, png::ColorType::Rgba, png::BitDepth::Eight, &[], |e| Error::InvalidData(e.to_string())).is_err());
+        assert!(encode_png_bytes(4, 0, png::ColorType::Rgba, png::BitDepth::Eight, &[], |e| Error::InvalidData(e.to_string())).is_err());
+        let bad_indexed = PngEncodeOptions {
+            width: 2,
+            height: 2,
+            color_type: png::ColorType::Indexed,
+            bit_depth: png::BitDepth::Sixteen,
+            level: crate::deflate_compress::Level::DEFAULT,
+            palette: Some(&[0, 0, 0]),
+            trns: None,
+        };
+        let mut sink = Vec::new();
+        assert!(matches!(
+            write_png_rows(&mut sink, &bad_indexed, |_, _| {}, |e| Error::InvalidData(e.to_string())),
+            Err(Error::Unsupported(_))
+        ));
     }
 }
