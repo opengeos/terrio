@@ -21,6 +21,100 @@ pub(crate) fn from_wkb(b: &[u8]) -> Option<Geometry> {
     .geometry()
 }
 
+/// Encodes a geometry as little-endian ISO WKB (OGC 06-103r4), preserving Z and M dimensions.
+pub(crate) fn to_wkb(geometry: &Geometry) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_iso_wkb(&mut out, geometry);
+    out
+}
+
+/// Appends a geometry as little-endian ISO WKB (OGC 06-103r4): type codes 1..=7 for 2D,
+/// 1001..=1007 for Z, 2001..=2007 for M, and 3001..=3007 for ZM.
+///
+/// Dimensions follow all coordinates in the geometry (missing Z or M ordinates in mixed
+/// coordinate sequences are encoded as `0.0`). Polygon rings are closed when their first and last
+/// vertices differ in spatial position (X, Y, Z), and empty polygons are written with zero rings.
+pub(crate) fn write_iso_wkb(out: &mut Vec<u8>, geometry: &Geometry) {
+    fn count(out: &mut Vec<u8>, n: usize) {
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+    }
+    fn header(out: &mut Vec<u8>, kind: u32, z: bool, m: bool) {
+        out.push(1);
+        out.extend_from_slice(&(kind + 1000 * u32::from(z) + 2000 * u32::from(m)).to_le_bytes());
+    }
+    fn coord(out: &mut Vec<u8>, c: &Coord, z: bool, m: bool) {
+        out.extend_from_slice(&c.x.to_le_bytes());
+        out.extend_from_slice(&c.y.to_le_bytes());
+        if z {
+            out.extend_from_slice(&c.z.unwrap_or(0.0).to_le_bytes());
+        }
+        if m {
+            out.extend_from_slice(&c.m.unwrap_or(0.0).to_le_bytes());
+        }
+    }
+    fn line(out: &mut Vec<u8>, cs: &[Coord], z: bool, m: bool) {
+        count(out, cs.len());
+        for c in cs {
+            coord(out, c, z, m);
+        }
+    }
+    fn ring(out: &mut Vec<u8>, r: &Ring, z: bool, m: bool) {
+        let close = crate::vector::ring_needs_closing(&r.0);
+        count(out, r.0.len() + usize::from(close));
+        for c in &r.0 {
+            coord(out, c, z, m);
+        }
+        if close {
+            coord(out, &r.0[0], z, m);
+        }
+    }
+    fn polygon(out: &mut Vec<u8>, shell: &Ring, holes: &[Ring], z: bool, m: bool) {
+        if shell.0.is_empty() && holes.iter().all(|r| r.0.is_empty()) {
+            count(out, 0);
+            return;
+        }
+        count(out, 1 + holes.len());
+        ring(out, shell, z, m);
+        for hole in holes {
+            ring(out, hole, z, m);
+        }
+    }
+    let (z, m) = crate::vector::geometry_dims(geometry);
+    header(out, geometry.geom_type().wkb_type(), z, m);
+    match geometry {
+        Geometry::Point(c) => coord(out, c, z, m),
+        Geometry::LineString(cs) => line(out, cs, z, m),
+        Geometry::Polygon { exterior, interiors } => polygon(out, exterior, interiors, z, m),
+        Geometry::MultiPoint(cs) => {
+            count(out, cs.len());
+            for c in cs {
+                header(out, 1, z, m);
+                coord(out, c, z, m);
+            }
+        }
+        Geometry::MultiLineString(lines) => {
+            count(out, lines.len());
+            for cs in lines {
+                header(out, 2, z, m);
+                line(out, cs, z, m);
+            }
+        }
+        Geometry::MultiPolygon(parts) => {
+            count(out, parts.len());
+            for (shell, holes) in parts {
+                header(out, 3, z, m);
+                polygon(out, shell, holes, z, m);
+            }
+        }
+        Geometry::GeometryCollection(children) => {
+            count(out, children.len());
+            for child in children {
+                write_iso_wkb(out, child);
+            }
+        }
+    }
+}
+
 /// Decodes ISO WKB, preserving all ring vertices and the dimensions of empty geometries.
 /// Collection members with different declared dimensions cannot be represented without losing
 /// per-member dimension declarations, so they are refused.
@@ -332,5 +426,74 @@ mod tests {
             ls.extend(v.to_le_bytes());
         }
         assert_eq!(from_wkb(&ls), Some(Geometry::LineString(vec![Coord::xy(0.0, 1.0), Coord::xy(2.0, 3.0)])));
+    }
+
+    #[test]
+    fn encodes_iso_wkb_dimensions_for_all_geometry_types() {
+        let mk =
+            |x: f64, y: f64, z: bool, m: bool, offset: f64| Coord { x, y, z: z.then_some(10.0 + offset), m: m.then_some(100.0 + offset) };
+        let ring =
+            |z: bool, m: bool| vec![mk(0.0, 0.0, z, m, 1.0), mk(1.0, 0.0, z, m, 2.0), mk(0.0, 1.0, z, m, 3.0), mk(0.0, 0.0, z, m, 1.0)];
+        for (z, m, dim_offset) in [(false, false, 0u32), (true, false, 1000), (false, true, 2000), (true, true, 3000)] {
+            let line = vec![mk(0.0, 0.0, z, m, 1.0), mk(1.0, 2.0, z, m, 2.0)];
+            let poly_ring = crate::vector::open_ring(ring(z, m));
+            let poly = Geometry::Polygon { exterior: poly_ring.clone(), interiors: vec![] };
+            let cases = [
+                (1u32, Geometry::Point(mk(1.0, 2.0, z, m, 7.0))),
+                (2, Geometry::LineString(line.clone())),
+                (3, poly.clone()),
+                (4, Geometry::MultiPoint(line.clone())),
+                (5, Geometry::MultiLineString(vec![line.clone()])),
+                (6, Geometry::MultiPolygon(vec![(poly_ring, vec![])])),
+                (7, Geometry::GeometryCollection(vec![Geometry::Point(mk(1.0, 2.0, z, m, 7.0)), poly])),
+            ];
+            for (base, geom) in cases {
+                let bytes = to_wkb(&geom);
+                assert_eq!(bytes[0], 1, "little-endian");
+                let code = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
+                assert_eq!(code, base + dim_offset, "z={z}, m={m}, base={base}");
+                assert_eq!(from_wkb(&bytes), Some(geom), "round-trip z={z}, m={m}, base={base}");
+            }
+        }
+    }
+
+    #[test]
+    fn encodes_empty_and_mixed_dimension_geometries() {
+        // Empty geometries write 2D type codes with zero elements.
+        for (base, geom) in [
+            (2u32, Geometry::LineString(vec![])),
+            (3, Geometry::Polygon { exterior: Ring::default(), interiors: vec![] }),
+            (4, Geometry::MultiPoint(vec![])),
+            (5, Geometry::MultiLineString(vec![])),
+            (6, Geometry::MultiPolygon(vec![])),
+            (7, Geometry::GeometryCollection(vec![])),
+        ] {
+            let bytes = to_wkb(&geom);
+            assert_eq!(u32::from_le_bytes(bytes[1..5].try_into().unwrap()), base);
+            assert_eq!(u32::from_le_bytes(bytes[5..9].try_into().unwrap()), 0);
+            assert_eq!(from_wkb(&bytes), Some(geom));
+        }
+
+        // Mixed-dimension MultiPoint promotes all members to the combined dimensions (0.0 where absent).
+        let mp =
+            Geometry::MultiPoint(vec![Coord { x: 1.0, y: 2.0, z: Some(3.0), m: None }, Coord { x: 4.0, y: 5.0, z: None, m: Some(6.0) }]);
+        let mp_wkb = to_wkb(&mp);
+        assert_eq!(u32::from_le_bytes(mp_wkb[1..5].try_into().unwrap()), 3004);
+        assert_eq!(
+            from_wkb(&mp_wkb),
+            Some(Geometry::MultiPoint(vec![
+                Coord { x: 1.0, y: 2.0, z: Some(3.0), m: Some(0.0) },
+                Coord { x: 4.0, y: 5.0, z: Some(0.0), m: Some(6.0) },
+            ]))
+        );
+
+        // Mixed-dimension GeometryCollection preserves each child's own dimensions.
+        let gc = Geometry::GeometryCollection(vec![
+            Geometry::Point(Coord { x: 1.0, y: 2.0, z: None, m: Some(5.0) }),
+            Geometry::Point(Coord { x: 3.0, y: 4.0, z: Some(10.0), m: None }),
+        ]);
+        let gc_wkb = to_wkb(&gc);
+        assert_eq!(u32::from_le_bytes(gc_wkb[1..5].try_into().unwrap()), 3007);
+        assert_eq!(from_wkb(&gc_wkb), Some(gc));
     }
 }

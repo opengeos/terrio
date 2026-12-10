@@ -647,8 +647,8 @@ fn stored_extent(db: &Db, table: &str) -> Result<Option<(f64, f64, f64, f64)>> {
     Ok(extent())
 }
 
-/// What a layer summary needs of a geometry: its type, whether it has Z coordinates, its bounds.
-type GeometrySummary = (GeometryType, bool, Option<(f64, f64, f64, f64)>);
+/// What a layer summary needs of a geometry: its type, whether it has Z or M coordinates, its bounds.
+type GeometrySummary = (GeometryType, bool, bool, Option<(f64, f64, f64, f64)>);
 
 fn summarize_layer(db: &Db, c: &Content, path: &str, json_columns: &JsonColumns) -> Result<LayerSummary> {
     let sql = db.table_sql(&c.name).ok_or_else(|| bad(format!("no table '{}'", c.name)))?;
@@ -656,8 +656,9 @@ fn summarize_layer(db: &Db, c: &Content, path: &str, json_columns: &JsonColumns)
 
     // The geometry column, its type and SRS, and the fields, as `read_layer` reads them.
     let mut geom_col = None;
-    // The `z` flag of the geometry column: 0 prohibited, 1 mandatory, 2 optional.
+    // The `z` and `m` flags of the geometry column: 0 prohibited, 1 mandatory, 2 optional.
     let mut z_flag = None;
+    let mut m_flag = None;
     let mut layer = Layer::new(c.name.clone());
     if let Some(g) = db.optional_table("gpkg_geometry_columns")?
         && let Some(r) =
@@ -667,6 +668,7 @@ fn summarize_layer(db: &Db, c: &Content, path: &str, json_columns: &JsonColumns)
         geom_col = columns.iter().position(|(n, _)| n.eq_ignore_ascii_case(col));
         layer.geom_type = g.get(r, "geometry_type_name").and_then(Value::as_str).and_then(geometry_type);
         z_flag = g.get(r, "z").and_then(Value::as_i64);
+        m_flag = g.get(r, "m").and_then(Value::as_i64);
         if let Some(srs_id) = g.get(r, "srs_id").and_then(Value::as_i64) {
             set_crs(db, &mut layer, srs_id)?;
         }
@@ -688,16 +690,16 @@ fn summarize_layer(db: &Db, c: &Content, path: &str, json_columns: &JsonColumns)
     // back to the features when the file doesn't have it.
     let stored_count = stored_feature_count(db, &c.name)?;
     let stored_extent = stored_extent(db, &c.name)?;
-    let declared = layer.geom_type.filter(|_| matches!(z_flag, Some(0 | 1)));
+    let declared = layer.geom_type.filter(|_| matches!(z_flag, Some(0 | 1)) && matches!(m_flag, Some(0 | 1)));
     if let (Some(feature_count), Some(t)) = (stored_count, declared)
         && (stored_extent.is_some() || feature_count == 0)
     {
-        let geometry_type = crate::vector::geometry_type_name_of(Some(t), std::iter::empty(), z_flag == Some(1));
+        let geometry_type = crate::vector::geometry_type_name_of(Some(t), std::iter::empty(), z_flag == Some(1), m_flag == Some(1));
         return Ok(LayerSummary { layer, feature_count, geometry_type, extent: stored_extent });
     }
     let rows = db.raw_rows(&c.name)?;
 
-    // Each geometry's type, Z flag and bounds.
+    // Each geometry's type, Z/M flags and bounds.
     // A record whose header is incomplete or whose values run past its end is an error: every
     // record's layout is checked, with or without a geometry column. Bytes after the last value
     // are not checked here, though reading the layer reports them.
@@ -706,13 +708,16 @@ fn summarize_layer(db: &Db, c: &Content, path: &str, json_columns: &JsonColumns)
         let Value::Blob(b) = Db::record_column(&rows[i].1, geom_col)? else { return Ok(None) };
         Ok(decode_geometry(&b).map(|g| {
             let bbox = g.bbox().map(|b| (b.min_x, b.min_y, b.max_x, b.max_y));
-            (g.geom_type(), crate::vector::geometry_has_z(&g), bbox)
+            let (has_z, has_m) = crate::vector::geometry_dims(&g);
+            (g.geom_type(), has_z, has_m, bbox)
         }))
     });
     let geometries = geometries.into_iter().collect::<Result<Vec<_>>>()?;
     let present = || geometries.iter().flatten();
-    let geometry_type = crate::vector::geometry_type_name_of(layer.geom_type, present().map(|g| g.0), present().take(100).any(|g| g.1));
-    let extent = crate::vector::extent_of(present().filter_map(|g| g.2));
+    let has_z = present().take(100).any(|g| g.1);
+    let has_m = present().take(100).any(|g| g.2);
+    let geometry_type = crate::vector::geometry_type_name_of(layer.geom_type, present().map(|g| g.0), has_z, has_m);
+    let extent = crate::vector::extent_of(present().filter_map(|g| g.3));
     Ok(LayerSummary { layer, feature_count: rows.len(), geometry_type, extent })
 }
 
@@ -1273,6 +1278,26 @@ mod tests {
             assert_eq!(s.layer.crs_epsg(), l.crs_epsg());
             assert_eq!(s.layer.crs_wkt(), l.crs_wkt());
             assert_eq!(format!("{:?}", s.layer.schema.fields()), format!("{:?}", l.schema.fields()));
+        }
+
+        // Measured layers (mandatory M, mandatory ZM, and optional M) match `geometry_type_name`.
+        let mut pts_m = Layer::new("pts_m").with_epsg(4326);
+        pts_m.add_feature(Some(Geometry::Point(Coord { x: 1.0, y: 2.0, z: None, m: Some(7.0) })), &[]).unwrap();
+        let mut pts_zm = Layer::new("pts_zm").with_epsg(4326);
+        pts_zm.add_feature(Some(Geometry::Point(Coord { x: 1.0, y: 2.0, z: Some(3.0), m: Some(7.0) })), &[]).unwrap();
+        let mut pts_opt_m = Layer::new("pts_opt_m").with_epsg(4326);
+        pts_opt_m.add_feature(Some(Geometry::Point(Coord { x: 1.0, y: 2.0, z: None, m: Some(7.0) })), &[]).unwrap();
+        pts_opt_m.add_feature(Some(Geometry::point(3.0, 4.0)), &[]).unwrap();
+        let m_path = dir.path().join("measured.gpkg");
+        std::fs::write(&m_path, super::super::geopackage::to_bytes(&[pts_m, pts_zm, pts_opt_m]).unwrap()).unwrap();
+        let m_path = m_path.to_str().unwrap();
+        let m_read =
+            crate::dataset::finish_vector(super::read(m_path, &Default::default()).unwrap(), m_path, crate::formats::VectorDriver::GPKG);
+        let (m_summaries, _) = summarize(m_path).unwrap().unwrap();
+        let got: Vec<&str> = m_summaries.iter().map(|s| s.geometry_type.as_str()).collect();
+        assert_eq!(got, ["Point M", "Point ZM", "Point M"]);
+        for (s, l) in m_summaries.iter().zip(&m_read.layers) {
+            assert_eq!(s.geometry_type, crate::vector::geometry_type_name(l));
         }
     }
 

@@ -589,8 +589,8 @@ fn write_layer(ds: &mut GdalDataset, layer: &Layer, lco: &[&str]) -> Result<()> 
         let mut feature = gdal::vector::Feature::new(defn).map_err(gdal_err)?;
         if let Some(g) = &f.geometry {
             let wkb = match promote(g, layer_type) {
-                Some(multi) => multi.to_wkb(),
-                None => g.to_wkb(),
+                Some(multi) => crate::vector::to_wkb(&multi),
+                None => crate::vector::to_wkb(g),
             };
             let geometry = gdal::vector::Geometry::from_wkb(&wkb).map_err(gdal_err)?;
             feature.set_geometry(geometry).map_err(gdal_err)?;

@@ -3079,8 +3079,8 @@ Replaces the geometries of the first layer (or `-l`) with points read from numer
 fields (text must hold a number, surrounding spaces allowed; null numbers are 0, as in GDAL),
 keeping every field. `--z` and `--m` add Z and M. `--dst-crs` assigns a CRS without
 reprojecting; without it the points have none, as in GDAL. Unlike GDAL, Integer64 fields are
-accepted. terrio's GeoPackage writer writes XY and XYZ geometries, so M values are kept in
-memory (Rust, Python and JavaScript) but not in GeoPackages.
+accepted. GeoPackage writers, WKB exports and GeoArrow exports preserve M values; writers for
+formats without measure support drop them (and Shapefile ZIP writing refuses M coordinates).
 
 Text coordinates accept NaN and infinity as GDAL 3.13.3 does; use finite coordinates for
 valid extents and spatial indexes. GDAL can report an extent-update error for infinite
@@ -3454,8 +3454,9 @@ and `--dim XY|XYZ|XYM|XYZM` (added Z and M values are 0). Conversions that canno
 the geometry type as it is (OGR may still apply the target's dimensions); `--skip` drops those
 features. `--layer-only` changes only the declared layer type, `--feature-only` only the
 geometries. terrio has no curve geometries: `--curve` and curve or surface types are refused,
-and `--linear` changes nothing. terrio's writers store no M values (they remain in Python and
-JavaScript layers), and the declared Z/M of a layer follows its geometries.
+and `--linear` changes nothing. GeoPackage writers, WKB exports and GeoArrow exports store M
+values (writers for formats without measure support drop them, and Shapefile ZIP writing refuses
+M coordinates), and the declared Z/M of a layer follows its geometries.
 
 `combine` collects each group's geometries into one feature: without `--group-by` the whole
 layer (an empty layer produces no features, as in GDAL), otherwise one feature per combination of the fields' values (repeat or comma-separate).
