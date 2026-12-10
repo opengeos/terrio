@@ -4,6 +4,7 @@
 pub mod schema;
 
 pub use crate::drivers::vector::geojson::with_declared_geometry_types;
+pub use crate::drivers::vector::shapefile::with_declared_encodings;
 pub use wbvector::{BBox, Coord, Crs, GeoError, Ring, Schema};
 
 #[cfg(any(feature = "flatgeobuf", feature = "sqlite"))]

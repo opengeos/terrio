@@ -213,10 +213,11 @@ fn open_raster<'py>(py: Python<'py>, path: &str, lazy: bool) -> PyResult<Bound<'
 ///         other features; unindexed FlatGeobuf files and other formats are read whole, then
 ///         filtered.
 ///     options: Driver open options by their GDAL names, as `terrio convert --oo` takes them:
-///         the CSV options (`X_POSSIBLE_NAMES`, ...), the tile archive options (`ZOOM_LEVEL`,
-///         ...), the GML options (`SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`,
-///         `GML_FIELDTYPES`, `XSD`) and the HECRAS options of HEC-RAS geometry and plan files
-///         (`CELL_SUMMARIES`, `TIME_STEP`, ...; see the HEC-RAS page of the documentation).
+///         the CSV options (`X_POSSIBLE_NAMES`, ...), the Shapefile options (`ENCODING`,
+///         `ORGANIZE_POLYGONS`), the tile archive options (`ZOOM_LEVEL`, ...), the GML options
+///         (`SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`, `GML_FIELDTYPES`, `XSD`) and
+///         the HECRAS options of HEC-RAS geometry and plan files (`CELL_SUMMARIES`, `TIME_STEP`,
+///         ...; see the HEC-RAS page of the documentation).
 ///
 /// Returns:
 ///     VectorDataset: The dataset.
@@ -252,7 +253,7 @@ fn open_vector(
 }
 
 /// Sets driver open options by their GDAL names (`KEY` to `VALUE`).
-fn set_open_options(o: &mut VectorOpenOptions, options: Option<std::collections::BTreeMap<String, String>>) -> PyResult<()> {
+pub(crate) fn set_open_options(o: &mut VectorOpenOptions, options: Option<std::collections::BTreeMap<String, String>>) -> PyResult<()> {
     for (key, value) in options.unwrap_or_default() {
         if !o.set(&key, &value).py()? {
             return Err(invalid(format!("unknown open option '{key}'")));

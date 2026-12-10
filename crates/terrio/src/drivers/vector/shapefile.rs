@@ -65,6 +65,11 @@ pub(crate) fn sidecar(path: &Path, ext: &str) -> Option<PathBuf> {
     component_variants(path, ext).find(|p| p.exists())
 }
 
+/// Reads a `.cpg` sidecar next to the `.shp`, if present.
+pub(crate) fn read_cpg(base: &Path) -> Option<String> {
+    sidecar(base, "cpg").and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
 /// Removes superseded spellings after creating all replacement files. `path` is the SHP path.
 /// Any existing `.qix` spatial index is also removed because terrio does not write one.
 pub(crate) fn remove_stale_components(path: &Path, has_prj: bool) -> Result<()> {
@@ -166,31 +171,45 @@ impl OrganizePolygons {
 }
 
 /// Options for reading shapefiles.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ShapefileOptions {
     /// How the rings of a polygon record make polygons. By default, the method the
     /// `TERRIO_ORGANIZE_POLYGONS` or `OGR_ORGANIZE_POLYGONS` environment variable names, and
     /// otherwise `ONLY_CCW`, as in GDAL.
     pub organize_polygons: Option<OrganizePolygons>,
+    /// Character encoding override for `.dbf` text (`ENCODING` open option). When set, overrides
+    /// `SHAPE_ENCODING`, the `.cpg` sidecar and the `.dbf` language driver id.
+    pub encoding: Option<String>,
 }
 
 impl ShapefileOptions {
-    /// Sets an option by name: `ORGANIZE_POLYGONS`, one of the methods of GDAL's
-    /// `OGR_ORGANIZE_POLYGONS` (`ONLY_CCW`, `DEFAULT`, `CCW_INNER_JUST_AFTER_CW_OUTER`, `SKIP`).
-    /// Returns `false` for other names.
+    /// Sets an option by name: `ORGANIZE_POLYGONS` (one of the methods of GDAL's
+    /// `OGR_ORGANIZE_POLYGONS`: `ONLY_CCW`, `DEFAULT`, `CCW_INNER_JUST_AFTER_CW_OUTER`, `SKIP`)
+    /// or `ENCODING` (a Shapefile DBF character encoding name or code page such as `UTF-8`,
+    /// `CP1252`, `1252`, `ISO-8859-1`, `LATIN1`, `65001`). Returns `false` for other names.
     pub fn set(&mut self, key: &str, value: &str) -> Result<bool> {
-        if !key.eq_ignore_ascii_case("ORGANIZE_POLYGONS") {
-            return Ok(false);
+        if key.eq_ignore_ascii_case("ORGANIZE_POLYGONS") {
+            let method = OrganizePolygons::from_name(value)
+                .ok_or_else(|| Error::InvalidArgument(format!("unknown ORGANIZE_POLYGONS method '{value}'")))?;
+            self.organize_polygons = Some(method);
+            return Ok(true);
         }
-        let method = OrganizePolygons::from_name(value)
-            .ok_or_else(|| Error::InvalidArgument(format!("unknown ORGANIZE_POLYGONS method '{value}'")))?;
-        self.organize_polygons = Some(method);
-        Ok(true)
+        if key.eq_ignore_ascii_case("ENCODING") {
+            DbfEncoding::parse_explicit(value)?;
+            self.encoding = Some(value.to_string());
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// The method in effect: the option, else the environment's, else `ONLY_CCW`.
     pub(crate) fn method(&self) -> OrganizePolygons {
         self.organize_polygons.or_else(|| method_from_env(|name| std::env::var(name).ok())).unwrap_or_default()
+    }
+
+    /// Validates and returns any explicit encoding override set on these options.
+    pub(crate) fn encoding(&self) -> Result<Option<DbfEncoding>> {
+        self.encoding.as_deref().map(DbfEncoding::parse_explicit).transpose()
     }
 }
 
@@ -209,7 +228,7 @@ pub fn read(path: &str, options: &ShapefileOptions) -> Result<Layer> {
     if prj.is_some() {
         crate::crs::prefetch();
     }
-    let cpg = sidecar(base, "cpg").and_then(|p| std::fs::read_to_string(p).ok());
+    let cpg = read_cpg(base);
     let name = base.file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
     parse(&shp, dbf.as_deref(), prj.as_deref(), cpg.as_deref(), name, options).map_err(|e| match e {
         Error::InvalidData(m) if m == "not a shapefile" => Error::InvalidData(format!("'{path}' is not a shapefile")),
@@ -228,6 +247,7 @@ pub fn read(path: &str, options: &ShapefileOptions) -> Result<Layer> {
 pub fn read_range(path: &str, skip: usize, max: Option<usize>, options: &ShapefileOptions) -> Result<Layer> {
     use std::io::{Read, Seek, SeekFrom};
     let method = options.method();
+    options.encoding()?;
     let not_a_shapefile = || Error::InvalidData(format!("'{path}' is not a shapefile"));
     let base = Path::new(path);
     let name = base.file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
@@ -240,7 +260,7 @@ pub fn read_range(path: &str, skip: usize, max: Option<usize>, options: &Shapefi
     if prj.is_some() {
         crate::crs::prefetch();
     }
-    let cpg = sidecar(base, "cpg").and_then(|p| std::fs::read_to_string(p).ok());
+    let cpg = read_cpg(base);
 
     // Where each record of the .shp starts: from the .shx when it indexes the file, else a scan
     // of the record headers.
@@ -271,7 +291,7 @@ pub fn read_range(path: &str, skip: usize, max: Option<usize>, options: &Shapefi
             let mut header = first.to_vec();
             header.resize(header_len.max(32).min(len as usize), 0);
             f.read_exact(&mut header[32..]).map_err(|_| Error::InvalidData("truncated .dbf file".into()))?;
-            let l = dbf_layout(&header, cpg.as_deref())?;
+            let l = dbf_layout(&header, cpg.as_deref(), options.encoding.as_deref())?;
             let held = (len as usize).saturating_sub(l.header_len) / l.record_len.max(1);
             let total = if l.record_len == 0 { 0 } else { l.count.min(held) };
             // Dense short records benefit from batched reads. Wide records keep sparse flag
@@ -699,7 +719,11 @@ pub(crate) fn read_dbf_slot(
 
 /// Opens a shapefile's `.dbf` sidecar for random-access slot reads, returning its layout and
 /// record count (bounded by actual file size).
-pub(crate) fn open_dbf_random(base: &Path, cpg: Option<&str>) -> Result<Option<(std::fs::File, DbfLayout, usize)>> {
+pub(crate) fn open_dbf_random(
+    base: &Path,
+    cpg: Option<&str>,
+    encoding_override: Option<&str>,
+) -> Result<Option<(std::fs::File, DbfLayout, usize)>> {
     use std::io::Read;
     let Some(p) = sidecar(base, "dbf") else {
         return Ok(None);
@@ -712,7 +736,7 @@ pub(crate) fn open_dbf_random(base: &Path, cpg: Option<&str>) -> Result<Option<(
     let mut header = first.to_vec();
     header.resize(header_len.max(32).min(len as usize), 0);
     f.read_exact(&mut header[32..]).map_err(|_| Error::InvalidData("truncated .dbf file".into()))?;
-    let layout = dbf_layout(&header, cpg)?;
+    let layout = dbf_layout(&header, cpg, encoding_override)?;
     let held = (len as usize).saturating_sub(layout.header_len) / layout.record_len.max(1);
     let total = if layout.record_len == 0 { 0 } else { layout.count.min(held) };
     Ok(Some((f, layout, total)))
@@ -726,6 +750,7 @@ pub fn read_filtered(path: &str, bbox: (f64, f64, f64, f64), skip: usize, max: O
     use std::io::Read;
     let rect = super::corners_extent(bbox);
     let method = options.method();
+    options.encoding()?;
     let not_a_shapefile = || Error::InvalidData(format!("'{path}' is not a shapefile"));
     let base = Path::new(path);
     let name = base.file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
@@ -740,8 +765,8 @@ pub fn read_filtered(path: &str, bbox: (f64, f64, f64, f64), skip: usize, max: O
     if prj.is_some() {
         crate::crs::prefetch();
     }
-    let cpg = sidecar(base, "cpg").and_then(|p| std::fs::read_to_string(p).ok());
-    let mut dbf = open_dbf_random(base, cpg.as_deref())?;
+    let cpg = read_cpg(base);
+    let mut dbf = open_dbf_random(base, cpg.as_deref(), options.encoding.as_deref())?;
     if let Some((_, l, _)) = &dbf {
         for f in &l.fields {
             layer.add_field(f.clone());
@@ -806,6 +831,7 @@ pub fn parse(
 ) -> Result<Layer> {
     let mut layer = header_layer(shp, name)?;
     let method = options.method();
+    options.encoding()?;
 
     let mut geometries = Vec::new();
     let mut pos = 100;
@@ -817,7 +843,7 @@ pub fn parse(
     }
 
     let (fields, records) = match dbf {
-        Some(d) => parse_dbf(d, cpg)?,
+        Some(d) => parse_dbf(d, cpg, options.encoding.as_deref())?,
         None => (Vec::new(), Vec::new()),
     };
     for f in fields {
@@ -1189,71 +1215,178 @@ mod codepages;
 #[path = "shapefile_cjk.rs"]
 mod cjk;
 
+/// Upper half for US-ASCII: bytes 0x80..=0xFF are undefined and skipped on decode.
+const ASCII: [char; 128] = [codepages::UNDEFINED; 128];
+
+thread_local! {
+    /// The pyogrio encoding names (`"UTF-8"` or `"ISO-8859-1"`) of Shapefile layers read on this
+    /// thread inside [`with_declared_encodings`]; `None` outside it.
+    static DECLARED_ENCODINGS: std::cell::RefCell<Option<Vec<&'static str>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f`, an open of vector datasets, and returns with its result the encoding name pyogrio's
+/// `read_info` reports (`"UTF-8"` when native UTF-8 or recoded to UTF-8, `"ISO-8859-1"` when
+/// unrecoded bytes are left as Latin-1) for each Shapefile `.dbf` that `f` opened on this thread.
+pub fn with_declared_encodings<T>(f: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
+    /// Restores the enclosing call's record, also when `f` panics.
+    struct Scope(Option<Vec<&'static str>>);
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            let outer = self.0.take();
+            DECLARED_ENCODINGS.with(|d| *d.borrow_mut() = outer);
+        }
+    }
+    let scope = Scope(DECLARED_ENCODINGS.with(|d| d.replace(Some(Vec::new()))));
+    let out = f();
+    let declared = DECLARED_ENCODINGS.with(|d| d.borrow_mut().take()).unwrap_or_default();
+    drop(scope);
+    (out, declared)
+}
+
+/// Records a resolved `.dbf` encoding for [`with_declared_encodings`].
+fn declare_encoding(encoding: DbfEncoding) {
+    DECLARED_ENCODINGS.with(|d| {
+        if let Some(encodings) = d.borrow_mut().as_mut() {
+            encodings.push(encoding.pyogrio_name());
+        }
+    });
+}
+
 impl DbfEncoding {
-    /// The encoding of a `.dbf` whose `.cpg` holds `cpg` (its first line counts) and whose header
-    /// has the language driver id `ldid` (byte 29), as GDAL decides it: the `.cpg`, else the id,
-    /// else the `SHAPE_ENCODING` option.
-    pub(crate) fn detect(cpg: Option<&str>, ldid: u8) -> Self {
-        let cpg = cpg.map(|c| c.split(['\n', '\r']).next().unwrap_or_default()).filter(|c| !c.is_empty());
-        let named = match cpg {
-            Some(c) => Some(Self::from_code_page(c)),
-            None if ldid != 0 => Some(Self::from_ldid(ldid)),
-            None => None,
-        };
-        match named {
-            Some(e) => e,
-            None => crate::config::get("SHAPE_ENCODING").map_or(Self::Raw, |e| Self::from_code_page(&e)),
+    /// The encoding of a `.dbf` given an explicit open-option override (`ENCODING`), its `.cpg`
+    /// text (its first line counts, with any leading UTF-8 BOM skipped) and its header's language
+    /// driver id `ldid` (byte 29).
+    ///
+    /// Precedence matches GDAL 3.13.3 (`ogrshapelayer.cpp`): explicit `ENCODING` open option,
+    /// then `SHAPE_ENCODING` configuration option (an empty string disables recoding), then `.cpg`,
+    /// then `ldid`, else unrecoded (`Raw`).
+    pub(crate) fn resolve(override_encoding: Option<&str>, cpg: Option<&str>, ldid: u8) -> Result<Self> {
+        if let Some(enc) = override_encoding {
+            return Self::parse_explicit(enc);
+        }
+        if let Some(env) = crate::config::get_including_empty("SHAPE_ENCODING") {
+            let trimmed = env.strip_prefix('\u{feff}').unwrap_or(&env).trim();
+            if trimmed.is_empty() {
+                return Ok(Self::Raw);
+            }
+            return Ok(Self::from_code_page(trimmed).unwrap_or(Self::Raw));
+        }
+        let cpg_line = cpg
+            .map(|c| c.strip_prefix('\u{feff}').unwrap_or(c).split(['\n', '\r', '\0']).next().unwrap_or_default().trim())
+            .filter(|c| !c.is_empty());
+        if let Some(c) = cpg_line {
+            return Ok(Self::from_code_page(c).unwrap_or(Self::Raw));
+        }
+        if ldid != 0 {
+            return Ok(Self::from_ldid(ldid));
+        }
+        Ok(Self::Raw)
+    }
+
+    /// Parses an explicit encoding override (`ENCODING` open option or `encoding=` argument).
+    /// Rejects empty or unrecognized names instead of silently falling back to unrecoded bytes.
+    pub(crate) fn parse_explicit(value: &str) -> Result<Self> {
+        Self::from_code_page_strict(value).ok_or_else(|| Error::InvalidArgument(format!("unsupported shapefile encoding '{value}'")))
+    }
+
+    /// The encoding name pyogrio's `read_info` reports for a Shapefile decoded with this
+    /// encoding: `"ISO-8859-1"` when bytes are not recoded (`Raw`, matching GDAL's
+    /// `OLCStringsAsUTF8 == false`), and `"UTF-8"` otherwise (native UTF-8 or recoded to UTF-8).
+    pub(crate) fn pyogrio_name(self) -> &'static str {
+        match self {
+            Self::Raw => "ISO-8859-1",
+            Self::Utf8 | Self::Table(_) | Self::Cjk(_) => "UTF-8",
         }
     }
 
-    /// GDAL's `OGRShapeLayer::ConvertCodePage` of a `.cpg` value: code page numbers (as `atoi`
-    /// reads them) of 437 to 950 and 1250 to 1258 are `CP<n>`, `8859...` is `ISO-8859-...`,
-    /// `UTF-8...` is UTF-8, and other values go to iconv as they are.
-    fn from_code_page(c: &str) -> Self {
+    /// Strict parser for explicit encoding names: exact code page numbers (`65001`, `1252`,
+    /// `ANSI 1252`), `8859...`, or known encoding names/aliases. Rejects trailing garbage.
+    fn from_code_page_strict(c: &str) -> Option<Self> {
+        let c = c.strip_prefix('\u{feff}').unwrap_or(c).trim();
+        if c.is_empty() {
+            return None;
+        }
+        let upper = c.to_ascii_uppercase();
+        let number = upper.strip_prefix("ANSI ").unwrap_or(&upper).trim();
+        if !number.is_empty() && number.len() <= 9 && number.bytes().all(|b| b.is_ascii_digit()) {
+            let n: u32 = number.parse().ok()?;
+            if n == 65001 {
+                return Some(Self::Utf8);
+            }
+            if (437..=950).contains(&n) || (1250..=1258).contains(&n) {
+                return Self::from_iconv_name(&format!("CP{n}"));
+            }
+        }
+        if let Some(rest) = upper.strip_prefix("8859") {
+            let suffix = rest.strip_prefix('-').or_else(|| rest.strip_prefix('_')).unwrap_or(rest);
+            return Self::from_iconv_name(&format!("ISO-8859-{suffix}"));
+        }
+        Self::from_iconv_name(&upper)
+    }
+
+    /// GDAL's `OGRShapeLayer::ConvertCodePage` of a `.cpg` or `SHAPE_ENCODING` value, plus
+    /// `65001` (the Windows UTF-8 code page) and leading UTF-8 BOM handling: exact names via
+    /// [`Self::from_code_page_strict`], else leading code page numbers (as `atoi` reads them) of
+    /// 437 to 950, 1250 to 1258, or 65001, or a `UTF-8...` prefix.
+    fn from_code_page(c: &str) -> Option<Self> {
+        let c = c.strip_prefix('\u{feff}').unwrap_or(c).trim();
+        if c.is_empty() {
+            return None;
+        }
+        if let Some(enc) = Self::from_code_page_strict(c) {
+            return Some(enc);
+        }
+        let upper = c.to_ascii_uppercase();
         // ESRI writes `ANSI 1252`, which GDAL reads as the code page number.
-        let number = c.strip_prefix("ANSI ").unwrap_or(c);
+        let number = upper.strip_prefix("ANSI ").unwrap_or(&upper);
         let digits: String = number.trim_start().chars().take_while(char::is_ascii_digit).take(9).collect();
         let n: u32 = digits.parse().unwrap_or(0);
-        let upper = c.to_ascii_uppercase();
+        if n == 65001 {
+            return Some(Self::Utf8);
+        }
         if (437..=950).contains(&n) || (1250..=1258).contains(&n) {
             return Self::from_iconv_name(&format!("CP{n}"));
         }
-        if let Some(rest) = upper.strip_prefix("8859") {
-            return Self::from_iconv_name(&format!("ISO-8859-{}", rest.strip_prefix('-').unwrap_or(rest)));
-        }
         if upper.starts_with("UTF-8") {
-            return Self::Utf8;
+            return Some(Self::Utf8);
         }
-        Self::from_iconv_name(upper.trim())
+        None
     }
 
-    /// The encoding iconv knows by `name` (upper case), for the encodings terrio decodes;
-    /// [`DbfEncoding::Raw`] for the others, which GDAL then leaves unrecoded too when iconv does
-    /// not know them.
-    fn from_iconv_name(name: &str) -> Self {
+    /// The encoding known by `name` (upper case), for the encodings terrio decodes; `None` when
+    /// unrecognized.
+    fn from_iconv_name(name: &str) -> Option<Self> {
         let iso = |n: &str| format!("ISO-8859-{n}");
         let canonical = match name {
-            "UTF-8" | "UTF8" => return Self::Utf8,
-            // The names glibc's iconv gives these code pages' tables (measured: its SJIS, EUC-KR
-            // and GB18030 are other tables; WINDOWS-932, -949 and -950 are unknown to it).
-            "CP932" | "WINDOWS-31J" | "MS932" => return Self::Cjk(932),
-            "CP936" | "GBK" | "MS936" | "WINDOWS-936" => return Self::Cjk(936),
-            "CP949" | "UHC" => return Self::Cjk(949),
-            "CP950" | "BIG5" => return Self::Cjk(950),
-            "LATIN1" | "L1" | "ISO88591" | "ISO-IR-100" | "CP819" | "IBM819" => iso("1"),
-            "LATIN2" | "L2" => iso("2"),
-            "LATIN3" | "L3" => iso("3"),
-            "LATIN4" | "L4" => iso("4"),
+            "UTF-8" | "UTF8" | "UTF_8" | "CP65001" | "CP-65001" | "CP_65001" | "WINDOWS-65001" | "WINDOWS_65001" => {
+                return Some(Self::Utf8);
+            }
+            "ASCII" | "US-ASCII" | "US_ASCII" | "ANSI_X3.4-1968" | "ISO646-US" => return Some(Self::Table(&ASCII)),
+            // Multi-byte CJK code pages (tables match glibc's iconv as GDAL uses it).
+            "CP932" | "CP-932" | "CP_932" | "WINDOWS-31J" | "WINDOWS_31J" | "MS932" | "SHIFT_JIS" | "SHIFT-JIS" | "SHIFTJIS" => {
+                return Some(Self::Cjk(932));
+            }
+            "CP936" | "CP-936" | "CP_936" | "GBK" | "MS936" | "WINDOWS-936" | "WINDOWS_936" => return Some(Self::Cjk(936)),
+            "CP949" | "CP-949" | "CP_949" | "UHC" | "MS949" | "WINDOWS-949" | "WINDOWS_949" => return Some(Self::Cjk(949)),
+            "CP950" | "CP-950" | "CP_950" | "BIG5" | "BIG-5" | "BIG_5" | "MS950" | "WINDOWS-950" | "WINDOWS_950" => {
+                return Some(Self::Cjk(950));
+            }
+            "LATIN1" | "LATIN-1" | "LATIN_1" | "L1" | "ISO88591" | "ISO-IR-100" | "CP819" | "IBM819" => iso("1"),
+            "LATIN2" | "LATIN-2" | "LATIN_2" | "L2" => iso("2"),
+            "LATIN3" | "LATIN-3" | "LATIN_3" | "L3" => iso("3"),
+            "LATIN4" | "LATIN-4" | "LATIN_4" | "L4" => iso("4"),
             "CYRILLIC" => iso("5"),
             "ARABIC" => iso("6"),
             "GREEK" => iso("7"),
             "HEBREW" => iso("8"),
-            "LATIN5" | "L5" => iso("9"),
-            "LATIN6" | "L6" => iso("10"),
-            "LATIN7" | "L7" => iso("13"),
-            "LATIN8" | "L8" => iso("14"),
-            "LATIN9" | "L9" => iso("15"),
-            "LATIN10" | "L10" => iso("16"),
+            "LATIN5" | "LATIN-5" | "LATIN_5" | "L5" => iso("9"),
+            "LATIN6" | "LATIN-6" | "LATIN_6" | "L6" => iso("10"),
+            "LATIN7" | "LATIN-7" | "LATIN_7" | "L7" => iso("13"),
+            "LATIN8" | "LATIN-8" | "LATIN_8" | "L8" => iso("14"),
+            "LATIN9" | "LATIN-9" | "LATIN_9" | "L9" => iso("15"),
+            "LATIN10" | "LATIN-10" | "LATIN_10" | "L10" => iso("16"),
+            "KOI8-R" | "KOI8_R" | "KOI8R" => "KOI8-R".into(),
+            "KOI8-U" | "KOI8_U" | "KOI8U" => "KOI8-U".into(),
             "MS-ANSI" => "CP1252".into(),
             "MS-EE" => "CP1250".into(),
             "MS-CYRL" => "CP1251".into(),
@@ -1263,22 +1396,42 @@ impl DbfEncoding {
             "MS-ARAB" => "CP1256".into(),
             "WINBALTRIM" => "CP1257".into(),
             n => {
-                if let Some(cp) = n.strip_prefix("WINDOWS-").or_else(|| n.strip_prefix("IBM")) {
+                if let Some(cp) = n
+                    .strip_prefix("WINDOWS-")
+                    .or_else(|| n.strip_prefix("WINDOWS_"))
+                    .or_else(|| n.strip_prefix("WINDOWS"))
+                    .or_else(|| n.strip_prefix("WIN-"))
+                    .or_else(|| n.strip_prefix("WIN_"))
+                    .or_else(|| n.strip_prefix("WIN"))
+                    .or_else(|| n.strip_prefix("IBM-"))
+                    .or_else(|| n.strip_prefix("IBM_"))
+                    .or_else(|| n.strip_prefix("IBM"))
+                    .or_else(|| n.strip_prefix("CP-"))
+                    .or_else(|| n.strip_prefix("CP_"))
+                {
                     format!("CP{cp}")
-                } else if let Some(rest) = n.strip_prefix("ISO8859-").or_else(|| n.strip_prefix("ISO_8859-")) {
+                } else if let Some(rest) = n
+                    .strip_prefix("ISO-8859-")
+                    .or_else(|| n.strip_prefix("ISO-8859_"))
+                    .or_else(|| n.strip_prefix("ISO_8859-"))
+                    .or_else(|| n.strip_prefix("ISO_8859_"))
+                    .or_else(|| n.strip_prefix("ISO8859-"))
+                    .or_else(|| n.strip_prefix("ISO8859_"))
+                    .or_else(|| n.strip_prefix("ISO8859"))
+                {
                     iso(rest)
                 } else {
                     n.to_string()
                 }
             }
         };
-        codepages::table(&canonical).map_or(Self::Raw, Self::Table)
+        codepages::table(&canonical).map(Self::Table)
     }
 
     /// GDAL's code page of a DBF language driver id (`LDID/<n>`).
     fn from_ldid(ldid: u8) -> Self {
         let cp = match ldid {
-            87 => return Self::from_iconv_name("ISO-8859-1"),
+            87 => return Self::from_iconv_name("ISO-8859-1").unwrap_or(Self::Raw),
             1 | 11 | 13 | 15 | 18 | 21 | 24 | 25 | 27 => 437,
             2 | 10 | 14 | 16 | 20 | 22 | 26 | 29 | 37 | 55 => 850,
             3 | 88 | 89 => 1252,
@@ -1302,7 +1455,7 @@ impl DbfEncoding {
             204 => 1257,
             _ => return Self::Raw,
         };
-        Self::from_iconv_name(&format!("CP{cp}"))
+        Self::from_iconv_name(&format!("CP{cp}")).unwrap_or(Self::Raw)
     }
 
     /// Decodes text in this encoding. Invalid UTF-8 is replaced; bytes a code page leaves
@@ -1413,9 +1566,10 @@ pub(crate) fn dbf_header_len(d: &[u8]) -> Result<usize> {
 }
 
 /// Reads a `.dbf` header (`d` holds at least the header).
-pub(crate) fn dbf_layout(d: &[u8], cpg: Option<&str>) -> Result<DbfLayout> {
+pub(crate) fn dbf_layout(d: &[u8], cpg: Option<&str>, encoding_override: Option<&str>) -> Result<DbfLayout> {
     let header_len = dbf_header_len(d)?;
-    let encoding = DbfEncoding::detect(cpg, d[29]);
+    let encoding = DbfEncoding::resolve(encoding_override, cpg, d[29])?;
+    declare_encoding(encoding);
     let count = u32::from_le_bytes([d[4], d[5], d[6], d[7]]) as usize;
     let record_len = u16::from_le_bytes([d[10], d[11]]) as usize;
     let mut fields = Vec::new();
@@ -1496,8 +1650,8 @@ impl DbfLayout {
 type DbfRecord = Option<Vec<FieldValue>>;
 
 /// Parses a `.dbf` file into field definitions and records.
-fn parse_dbf(d: &[u8], cpg: Option<&str>) -> Result<(Vec<FieldDef>, Vec<DbfRecord>)> {
-    let l = dbf_layout(d, cpg)?;
+fn parse_dbf(d: &[u8], cpg: Option<&str>, encoding_override: Option<&str>) -> Result<(Vec<FieldDef>, Vec<DbfRecord>)> {
+    let l = dbf_layout(d, cpg, encoding_override)?;
     let records = read_dbf_records(d, &l, |rec| l.record(rec))?;
     Ok((l.fields, records))
 }
@@ -2073,7 +2227,7 @@ mod tests {
             });
         }
         let mut bytes = encode_dbf(&layer).unwrap();
-        let layout = dbf_layout(&bytes, Some("UTF-8")).unwrap();
+        let layout = dbf_layout(&bytes, Some("UTF-8"), None).unwrap();
         bytes[layout.header_len + 5 * layout.record_len] = b'*';
         let caller = std::thread::current().id();
         let worker_allocated = AtomicBool::new(false);
@@ -2249,7 +2403,10 @@ mod tests {
             assert_eq!(options.method(), method);
         }
         assert!(ShapefileOptions::default().set("ORGANIZE_POLYGONS", "SOMETIMES").is_err());
-        assert!(!ShapefileOptions::default().set("ENCODING", "UTF-8").unwrap());
+        assert!(ShapefileOptions::default().set("ENCODING", "UTF-8").unwrap());
+        assert!(ShapefileOptions::default().set("ENCODING", "NO_SUCH_ENCODING").is_err());
+        assert!(ShapefileOptions::default().set("ENCODING", "").is_err());
+        assert!(!ShapefileOptions::default().set("NO_SUCH_OPTION", "1").unwrap());
     }
 
     #[test]
@@ -2637,7 +2794,11 @@ mod tests {
 
     /// Decodes the generated single text cell for the encoding regressions.
     fn text(d: &[u8], cpg: Option<&str>) -> String {
-        let (_, records) = parse_dbf(d, cpg).unwrap();
+        text_with(d, cpg, None)
+    }
+
+    fn text_with(d: &[u8], cpg: Option<&str>, encoding_override: Option<&str>) -> String {
+        let (_, records) = parse_dbf(d, cpg, encoding_override).unwrap();
         match &records[0].as_ref().unwrap()[0] {
             FieldValue::Text(s) => s.clone(),
             v => panic!("{v:?}"),
@@ -2676,7 +2837,120 @@ mod tests {
         assert_eq!(text(&dbf(b"\xcf", 1, 0), Some("ANSI 1251")), "П");
         // Undefined bytes are skipped; a name iconv does not know leaves the text unrecoded.
         assert_eq!(text(&dbf(b"a\x81b", 1, 0), Some("1252")), "ab");
-        assert_eq!(text(&dbf(b"\xcf", 1, 0), Some("65001")), "\u{cf}");
+        assert_eq!(text(&dbf(b"\xcf", 1, 0), Some("NO_SUCH_ENCODING")), "\u{cf}");
+        // Windows UTF-8 code page 65001 and UTF-8 BOM in .cpg decode as UTF-8.
+        let cafe = "café".as_bytes();
+        assert_eq!(text(&dbf(cafe, 1, 0), Some("65001")), "café");
+        assert_eq!(text(&dbf(cafe, 1, 0), Some("CP65001")), "café");
+        assert_eq!(text(&dbf(cafe, 1, 0), Some("ANSI 65001")), "café");
+        assert_eq!(text(&dbf(cafe, 1, 0), Some("\u{feff}UTF-8")), "café");
+        assert_eq!(text(&dbf(cafe, 1, 0), Some("\u{feff}65001\r\n")), "café");
+        // A BOM-only .cpg is empty and falls through to LDID.
+        assert_eq!(text(&dbf(b"\x80uro", 1, 0x03), Some("\u{feff}")), "€uro");
+    }
+
+    #[test]
+    fn explicit_encoding_and_shape_encoding_override_cpg_and_ldid() {
+        let utf8 = "café".as_bytes();
+        let cp1252 = b"\x80uro";
+
+        // Explicit ENCODING overrides .cpg, LDID, and SHAPE_ENCODING.
+        assert_eq!(text_with(&dbf(utf8, 1, 0), None, Some("UTF-8")), "café");
+        assert_eq!(text_with(&dbf(utf8, 1, 0x57), None, Some("UTF-8")), "café");
+        assert_eq!(text_with(&dbf(cp1252, 1, 0x57), None, Some("CP1252")), "€uro");
+        assert_eq!(text_with(&dbf(utf8, 1, 0), Some("1252"), Some("utf-8")), "café");
+        assert_eq!(text_with(&dbf(cp1252, 1, 0), Some("UTF-8"), Some("win1252")), "€uro");
+        assert_eq!(text_with(&dbf(cp1252, 1, 0), Some("1252"), Some("latin-1")), "\u{80}uro");
+        crate::config::with_options(&[("SHAPE_ENCODING", "CP1252")], || {
+            assert_eq!(text_with(&dbf(utf8, 1, 0x57), Some("1252"), Some("UTF-8")), "café");
+        });
+
+        // Explicit ENCODING rejects empty or unsupported names instead of falling back to Raw.
+        for bad in ["", "   ", "NO_SUCH_ENCODING", "1252garbage", "UTF-8-BOGUS"] {
+            assert!(parse_dbf(&dbf(utf8, 1, 0), None, Some(bad)).is_err(), "expected error for {bad:?}");
+        }
+
+        // SHAPE_ENCODING overrides .cpg and LDID (matching GDAL 3.13.3).
+        crate::config::with_options(&[("SHAPE_ENCODING", "UTF-8")], || {
+            assert_eq!(text(&dbf(utf8, 1, 0), None), "café");
+            assert_eq!(text(&dbf(utf8, 1, 0x57), None), "café");
+            assert_eq!(text(&dbf(utf8, 1, 0), Some("1252")), "café");
+            assert_eq!(text(&dbf(utf8, 1, 0), Some("NO_SUCH_CP")), "café");
+        });
+        crate::config::with_options(&[("SHAPE_ENCODING", "CP1252")], || {
+            assert_eq!(text(&dbf(cp1252, 1, 0x57), None), "€uro");
+            assert_eq!(text(&dbf(cp1252, 1, 0), Some("UTF-8")), "€uro");
+        });
+        // Empty SHAPE_ENCODING disables recoding (Raw / ISO-8859-1), overriding .cpg and LDID.
+        crate::config::with_options(&[("SHAPE_ENCODING", "")], || {
+            let (val, encs) = with_declared_encodings(|| text(&dbf(cp1252, 1, 0), Some("1252")));
+            assert_eq!(val, "\u{80}uro");
+            assert_eq!(encs, vec!["ISO-8859-1"]);
+        });
+
+        // Declared pyogrio encoding names: ISO-8859-1 for Raw, UTF-8 when decoded/recoded.
+        let (_, encs) = with_declared_encodings(|| text(&dbf(utf8, 1, 0), None));
+        assert_eq!(encs, vec!["ISO-8859-1"]);
+        let (_, encs) = with_declared_encodings(|| text_with(&dbf(utf8, 1, 0), None, Some("UTF-8")));
+        assert_eq!(encs, vec!["UTF-8"]);
+        let (_, encs) = with_declared_encodings(|| text(&dbf(utf8, 1, 0), Some("65001")));
+        assert_eq!(encs, vec!["UTF-8"]);
+        let (_, encs) = with_declared_encodings(|| text(&dbf(cp1252, 1, 0), Some("1252")));
+        assert_eq!(encs, vec!["UTF-8"]);
+    }
+
+    #[test]
+    fn encoding_override_applies_across_all_shapefile_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enc.shp");
+        let path_str = path.to_str().unwrap();
+        let mut layer = Layer::new("enc");
+        layer.add_field(FieldDef::new("name", FieldType::Text));
+        layer.push(Feature { fid: 0, geometry: Some(Geometry::point(1.0, 2.0)), attributes: vec![FieldValue::Text("abcd".into())] });
+        write(&layer, path_str).unwrap();
+
+        // Replace the .dbf with CP1252 bytes under LDID 0x57 and a conflicting UTF-8 .cpg.
+        let dbf_bytes = dbf(b"\x80uro", 1, 0x57);
+        std::fs::write(dir.path().join("enc.dbf"), &dbf_bytes).unwrap();
+        std::fs::write(dir.path().join("enc.cpg"), "UTF-8").unwrap();
+
+        let mut opts = crate::VectorOpenOptions::default();
+        assert!(opts.set("ENCODING", "CP1252").unwrap());
+
+        // Whole read, ranged read, spatially filtered read, and streaming read all decode CP1252.
+        let eager = read(path_str, &opts.shapefile).unwrap();
+        assert_eq!(eager.features[0].attributes[0], FieldValue::Text("€uro".into()));
+
+        let ranged = read_range(path_str, 0, Some(1), &opts.shapefile).unwrap();
+        assert_eq!(ranged.features[0].attributes[0], FieldValue::Text("€uro".into()));
+
+        let filtered = read_filtered(path_str, (0.0, 0.0, 5.0, 5.0), 0, Some(1), &opts.shapefile).unwrap();
+        assert_eq!(filtered.features[0].attributes[0], FieldValue::Text("€uro".into()));
+
+        let stream_reader = crate::stream::open_layers(path_str, &opts, 10).unwrap().remove(0);
+        let streamed = stream_reader.read_all().unwrap();
+        assert_eq!(streamed.features[0].attributes[0], FieldValue::Text("€uro".into()));
+
+        let mut filtered_opts = opts.clone();
+        filtered_opts.spatial_filter = Some((0.0, 0.0, 5.0, 5.0));
+        let filtered_stream = crate::stream::open_layers(path_str, &filtered_opts, 10).unwrap().remove(0);
+        let streamed_filtered = filtered_stream.read_all().unwrap();
+        assert_eq!(streamed_filtered.features[0].attributes[0], FieldValue::Text("€uro".into()));
+
+        // ZIP archive in memory honors ENCODING override as well.
+        use std::io::Write;
+        let mut zip_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut zip_buf);
+            let file_opts = zip::write::SimpleFileOptions::default();
+            for ext in ["shp", "shx", "dbf", "cpg"] {
+                zip.start_file(format!("enc.{ext}"), file_opts).unwrap();
+                zip.write_all(&std::fs::read(dir.path().join(format!("enc.{ext}"))).unwrap()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let from_zip = crate::memory::open_vector_bytes(zip_buf.into_inner(), "enc.zip", &opts).unwrap();
+        assert_eq!(from_zip.layers[0].features[0].attributes[0], FieldValue::Text("€uro".into()));
     }
 
     #[test]
@@ -2699,7 +2973,7 @@ mod tests {
     fn the_record_count_of_the_header_is_not_trusted() {
         // 4,294,967,295 records declared, one held: one is read, and nothing is allocated for
         // the others.
-        let (_, records) = parse_dbf(&dbf(b"a", u32::MAX, 0), None).unwrap();
+        let (_, records) = parse_dbf(&dbf(b"a", u32::MAX, 0), None, None).unwrap();
         assert_eq!(records.len(), 1);
         assert!(records.capacity() < 1024, "{} records allocated", records.capacity());
     }

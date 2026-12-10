@@ -16,15 +16,16 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// `skip_features + max_features`: the layer named `layer` (as `terrio.list_layers` names it), or
 /// the first.
 ///
-/// Returns a dict: `crs` (`"EPSG:xxxx"`, WKT or None), `crs_wkt`, `driver`, `layer`, `layers`
-/// (the names of the layers read: every layer of the dataset when `layer` is None),
+/// Returns a dict: `crs` (`"EPSG:xxxx"`, WKT or None), `crs_wkt`, `driver`, `encoding`
+/// (`"UTF-8"` or `"ISO-8859-1"` for unrecoded Shapefiles, as pyogrio reports it), `layer`,
+/// `layers` (the names of the layers read: every layer of the dataset when `layer` is None),
 /// `feature_count` (of the range), `fields` (`(name, type, width, precision)` per field),
 /// `columns` (a list of values per field: int, float, bool, str or None), `wkb` (ISO WKB per
 /// feature, without M values, None for no geometry; None when `read_geometry` is false), `fids`,
 /// and `geometry_type`: the layer geometry type GDAL's GeoJSON drivers declare for a GeoJSON or
 /// GeoJSONSeq layer (as pyogrio names it), None for other drivers.
 #[pyfunction]
-#[pyo3(signature = (path, skip_features=0, max_features=None, read_geometry=true, layer=None))]
+#[pyo3(signature = (path, skip_features=0, max_features=None, read_geometry=true, layer=None, encoding=None))]
 fn pyogrio_read<'py>(
     py: Python<'py>,
     path: &str,
@@ -32,17 +33,27 @@ fn pyogrio_read<'py>(
     max_features: Option<usize>,
     read_geometry: bool,
     layer: Option<String>,
+    encoding: Option<String>,
 ) -> PyResult<Bound<'py, PyDict>> {
     // The range is read by the driver: the Shapefile driver decodes only those records. A named
     // layer is the only one read, and the range is that layer's.
-    let options = VectorOpenOptions { skip_features, max_features, layers: layer.iter().cloned().collect(), ..Default::default() };
-    let (ds, declared) = terrio::vector::with_declared_geometry_types(|| crate::with_warnings(py, || terrio::open_vector(path, &options)));
+    let mut options = VectorOpenOptions { skip_features, max_features, layers: layer.iter().cloned().collect(), ..Default::default() };
+    if let Some(enc) = encoding {
+        options.set("ENCODING", &enc).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    }
+    let ((ds, declared), encodings) = terrio::vector::with_declared_encodings(|| {
+        terrio::vector::with_declared_geometry_types(|| crate::with_warnings(py, || terrio::open_vector(path, &options)))
+    });
     let mut ds = ds?;
     ds.resolve_styles();
     // One layer read by a GeoJSON driver: the type it declares; else the reader infers one.
     let geometry_type = match (ds.driver, declared.as_slice()) {
         (VectorDriver::GeoJSON | VectorDriver::GeoJSONSeq, [declared]) => Some(declared.clone()),
         _ => None,
+    };
+    let resolved_encoding = match (ds.driver, encodings.as_slice()) {
+        (VectorDriver::Shapefile, [enc]) => *enc,
+        _ => "UTF-8",
     };
     let driver = ds.driver.name().to_string();
     let names: Vec<String> = ds.layers.iter().map(|l| l.name.clone()).collect();
@@ -63,6 +74,7 @@ fn pyogrio_read<'py>(
     out.set_item("crs", crate::crs_string(&srs))?;
     out.set_item("crs_wkt", layer.crs_wkt())?;
     out.set_item("driver", driver)?;
+    out.set_item("encoding", resolved_encoding)?;
     out.set_item("layer", &layer.name)?;
     out.set_item("layers", names)?;
     out.set_item("feature_count", total)?;

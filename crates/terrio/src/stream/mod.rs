@@ -1014,6 +1014,7 @@ impl FeatureSource for ShpFilteredSource {
 }
 
 fn open_shapefile(path: &str, options: &crate::VectorOpenOptions, batch: usize) -> Result<(Layer, Box<dyn FeatureSource>)> {
+    options.shapefile.encoding()?;
     let base = std::path::Path::new(path);
     let sidecar = |ext: &str| shapefile::sidecar(base, ext);
     let name = base.file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
@@ -1022,7 +1023,7 @@ fn open_shapefile(path: &str, options: &crate::VectorOpenOptions, batch: usize) 
     let mut head = [0u8; 100];
     let n = read_full(&mut shp_file, &mut head)?;
     let mut layer = shapefile::header_layer(&head[..n], name).map_err(|_| Error::InvalidData(format!("'{path}' is not a shapefile")))?;
-    let cpg = sidecar("cpg").and_then(|p| std::fs::read_to_string(p).ok());
+    let cpg = shapefile::read_cpg(base);
     let prj = sidecar("prj").as_deref().and_then(shapefile::read_prj);
     if prj.is_some() {
         crate::crs::prefetch();
@@ -1031,7 +1032,7 @@ fn open_shapefile(path: &str, options: &crate::VectorOpenOptions, batch: usize) 
 
     if let Some(bbox) = options.spatial_filter {
         let rect = crate::drivers::vector::corners_extent(bbox);
-        let dbf = shapefile::open_dbf_random(base, cpg.as_deref())?;
+        let dbf = shapefile::open_dbf_random(base, cpg.as_deref(), options.shapefile.encoding.as_deref())?;
         if let Some((_, l, _)) = &dbf {
             for f in &l.fields {
                 layer.add_field(f.clone());
@@ -1072,7 +1073,7 @@ fn open_shapefile(path: &str, options: &crate::VectorOpenOptions, batch: usize) 
             header.resize(len.max(n), 0);
             let k = read_full(&mut r, &mut header[n..])?;
             header.truncate(n + k);
-            let layout = shapefile::dbf_layout(&header, cpg.as_deref())?;
+            let layout = shapefile::dbf_layout(&header, cpg.as_deref(), options.shapefile.encoding.as_deref())?;
             // Records start at the header length (past any padding).
             r.seek(SeekFrom::Start(layout.header_len as u64))?;
             for f in &layout.fields {
