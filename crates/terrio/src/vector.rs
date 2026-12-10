@@ -100,10 +100,12 @@ pub fn geometry_has_z(g: &Geometry) -> bool {
 /// Unlike [`wbvector::Geometry::to_wkb`], which writes only 2D and Z geometries, this writes
 /// ISO measured (`2001..=2007`) and ZM (`3001..=3007`) types as well, closes polygon rings on
 /// spatial mismatch (X, Y, Z), and encodes empty polygons with zero rings. Absent Z or M
-/// ordinates within a mixed-dimension geometry are written as `0.0`, matching GeoPackage and
-/// FlatGeobuf encoding.
+/// ordinates within a mixed-dimension geometry (including GeometryCollection members) are written
+/// as `0.0`, matching GeoPackage and FlatGeobuf encoding.
 pub fn to_wkb(g: &Geometry) -> Vec<u8> {
-    crate::drivers::vector::wkb::to_wkb(g)
+    let mut out = Vec::new();
+    crate::drivers::vector::wkb::write_iso_wkb(&mut out, g);
+    out
 }
 
 fn ordinate_eq(a: f64, b: f64) -> bool {

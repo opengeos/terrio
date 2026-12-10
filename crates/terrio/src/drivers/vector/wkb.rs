@@ -21,20 +21,19 @@ pub(crate) fn from_wkb(b: &[u8]) -> Option<Geometry> {
     .geometry()
 }
 
-/// Encodes a geometry as little-endian ISO WKB (OGC 06-103r4), preserving Z and M dimensions.
-pub(crate) fn to_wkb(geometry: &Geometry) -> Vec<u8> {
-    let mut out = Vec::new();
-    write_iso_wkb(&mut out, geometry);
-    out
-}
-
 /// Appends a geometry as little-endian ISO WKB (OGC 06-103r4): type codes 1..=7 for 2D,
 /// 1001..=1007 for Z, 2001..=2007 for M, and 3001..=3007 for ZM.
 ///
 /// Dimensions follow all coordinates in the geometry (missing Z or M ordinates in mixed
-/// coordinate sequences are encoded as `0.0`). Polygon rings are closed when their first and last
-/// vertices differ in spatial position (X, Y, Z), and empty polygons are written with zero rings.
+/// coordinate sequences, including GeometryCollection members, are encoded as `0.0`). Polygon
+/// rings are closed when their first and last vertices differ in spatial position (X, Y, Z), and
+/// empty polygons are written with zero rings.
 pub(crate) fn write_iso_wkb(out: &mut Vec<u8>, geometry: &Geometry) {
+    let (z, m) = crate::vector::geometry_dims(geometry);
+    write_iso_wkb_dims(out, geometry, z, m);
+}
+
+fn write_iso_wkb_dims(out: &mut Vec<u8>, geometry: &Geometry, z: bool, m: bool) {
     fn count(out: &mut Vec<u8>, n: usize) {
         out.extend_from_slice(&(n as u32).to_le_bytes());
     }
@@ -79,7 +78,6 @@ pub(crate) fn write_iso_wkb(out: &mut Vec<u8>, geometry: &Geometry) {
             ring(out, hole, z, m);
         }
     }
-    let (z, m) = crate::vector::geometry_dims(geometry);
     header(out, geometry.geom_type().wkb_type(), z, m);
     match geometry {
         Geometry::Point(c) => coord(out, c, z, m),
@@ -109,7 +107,7 @@ pub(crate) fn write_iso_wkb(out: &mut Vec<u8>, geometry: &Geometry) {
         Geometry::GeometryCollection(children) => {
             count(out, children.len());
             for child in children {
-                write_iso_wkb(out, child);
+                write_iso_wkb_dims(out, child, z, m);
             }
         }
     }
@@ -448,7 +446,7 @@ mod tests {
                 (7, Geometry::GeometryCollection(vec![Geometry::Point(mk(1.0, 2.0, z, m, 7.0)), poly])),
             ];
             for (base, geom) in cases {
-                let bytes = to_wkb(&geom);
+                let bytes = crate::vector::to_wkb(&geom);
                 assert_eq!(bytes[0], 1, "little-endian");
                 let code = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
                 assert_eq!(code, base + dim_offset, "z={z}, m={m}, base={base}");
@@ -468,7 +466,7 @@ mod tests {
             (6, Geometry::MultiPolygon(vec![])),
             (7, Geometry::GeometryCollection(vec![])),
         ] {
-            let bytes = to_wkb(&geom);
+            let bytes = crate::vector::to_wkb(&geom);
             assert_eq!(u32::from_le_bytes(bytes[1..5].try_into().unwrap()), base);
             assert_eq!(u32::from_le_bytes(bytes[5..9].try_into().unwrap()), 0);
             assert_eq!(from_wkb(&bytes), Some(geom));
@@ -477,7 +475,7 @@ mod tests {
         // Mixed-dimension MultiPoint promotes all members to the combined dimensions (0.0 where absent).
         let mp =
             Geometry::MultiPoint(vec![Coord { x: 1.0, y: 2.0, z: Some(3.0), m: None }, Coord { x: 4.0, y: 5.0, z: None, m: Some(6.0) }]);
-        let mp_wkb = to_wkb(&mp);
+        let mp_wkb = crate::vector::to_wkb(&mp);
         assert_eq!(u32::from_le_bytes(mp_wkb[1..5].try_into().unwrap()), 3004);
         assert_eq!(
             from_wkb(&mp_wkb),
@@ -487,13 +485,24 @@ mod tests {
             ]))
         );
 
-        // Mixed-dimension GeometryCollection preserves each child's own dimensions.
+        // Mixed-dimension GeometryCollection promotes members to the collection's dimensions so
+        // strict readers (GDAL, GeoPackage exact WKB cursor) accept the encoded bytes.
         let gc = Geometry::GeometryCollection(vec![
             Geometry::Point(Coord { x: 1.0, y: 2.0, z: None, m: Some(5.0) }),
             Geometry::Point(Coord { x: 3.0, y: 4.0, z: Some(10.0), m: None }),
         ]);
-        let gc_wkb = to_wkb(&gc);
+        let expected_gc = Geometry::GeometryCollection(vec![
+            Geometry::Point(Coord { x: 1.0, y: 2.0, z: Some(0.0), m: Some(5.0) }),
+            Geometry::Point(Coord { x: 3.0, y: 4.0, z: Some(10.0), m: Some(0.0) }),
+        ]);
+        let gc_wkb = crate::vector::to_wkb(&gc);
         assert_eq!(u32::from_le_bytes(gc_wkb[1..5].try_into().unwrap()), 3007);
-        assert_eq!(from_wkb(&gc_wkb), Some(gc));
+        assert_eq!(from_wkb(&gc_wkb), Some(expected_gc.clone()));
+        #[cfg(feature = "sqlite")]
+        {
+            let limits = crate::vector::cursor::CursorLimits::default();
+            let mut budget = limits.decode_budget(gc_wkb.len()).unwrap();
+            assert_eq!(from_wkb_exact(&gc_wkb, &mut budget).unwrap(), Some((expected_gc, (true, true))));
+        }
     }
 }

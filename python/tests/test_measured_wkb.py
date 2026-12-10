@@ -305,7 +305,7 @@ def test_unmeasured_z_shapefiles_stay_z_not_zm(tmp_path):
         assert _wkb_to_wkt(layer.to_wkb()[0])[0] == expected_wkt, label
 
 
-def test_empty_and_mixed_collection_wkb_round_trip():
+def test_empty_and_mixed_collection_wkb_round_trip(tmp_path):
     pa = pytest.importorskip("pyarrow")
 
     # Build ISO WKB for empty geometries, measured multi-part geometries, and mixed collections.
@@ -334,21 +334,32 @@ def test_empty_and_mixed_collection_wkb_round_trip():
     )
     mpoly_m = struct.pack("<BII", 1, 2006, 1) + poly_m
     gc_mixed = struct.pack("<BII", 1, 3007, 2) + p_m + p_z
+    gc_promoted = (
+        struct.pack("<BII", 1, 3007, 2)
+        + struct.pack("<BI4d", 1, 3001, 1.0, 2.0, 0.0, 7.0)
+        + struct.pack("<BI4d", 1, 3001, 3.0, 4.0, 10.0, 0.0)
+    )
     empty_line = struct.pack("<BII", 1, 2, 0)
     empty_poly = struct.pack("<BII", 1, 3, 0)
     empty_gc = struct.pack("<BII", 1, 7, 0)
 
     inputs = [mls_m, mpoly_m, gc_mixed, empty_line, empty_poly, empty_gc, None]
+    expected_wkb = [mls_m, mpoly_m, gc_promoted, empty_line, empty_poly, empty_gc, None]
     tbl = pa.table({"geometry": pa.array(inputs, type=pa.binary())})
     layer = terrio.from_arrow(tbl, name="mixed")
     out = layer.to_wkb()
-    assert out == inputs
-    assert out[-1] is None
+    assert out == expected_wkb
+
+    # Round-trip the mixed collection through GeoPackage (both whole read and stream).
+    gpkg = tmp_path / "mixed_gc.gpkg"
+    layer.write(str(gpkg))
+    assert terrio.open_vector(str(gpkg)).layers[0].to_wkb() == expected_wkb
+    assert terrio.open_stream(str(gpkg)).read_all().to_wkb() == expected_wkb
 
     expected_wkts = [
         "MULTILINESTRING M ((0 0 1, 1 2 2))",
         "MULTIPOLYGON M (((0 0 1, 1 0 2, 0 1 3, 0 0 9)))",
-        "GEOMETRYCOLLECTION ZM (POINT M (1 2 7), POINT Z (3 4 10))",
+        "GEOMETRYCOLLECTION ZM (POINT ZM (1 2 0 7), POINT ZM (3 4 10 0))",
         "LINESTRING EMPTY",
         "POLYGON EMPTY",
         "GEOMETRYCOLLECTION EMPTY",

@@ -688,7 +688,9 @@ fn summarize_layer(db: &Db, c: &Content, path: &str, json_columns: &JsonColumns)
     // As `ogrinfo -so` does: the feature count GDAL keeps in `gpkg_ogr_contents`, the extent of
     // `gpkg_contents` and the declared geometry type, without reading the whole table. Optional Z
     // or M flags (`2` or absent) sample at most the first 100 present geometries via
-    // `visit_table_rows`, keeping the stored count and extent.
+    // `visit_table_rows`, keeping the stored count and extent. Like the stored-metadata fast path,
+    // this avoids scanning or validating records beyond the sampled window; full validation runs
+    // on the fallback scan below or when reading features.
     let stored_count = stored_feature_count(db, &c.name)?;
     let stored_extent = stored_extent(db, &c.name)?;
     if let (Some(feature_count), Some(t)) = (stored_count, layer.geom_type)
