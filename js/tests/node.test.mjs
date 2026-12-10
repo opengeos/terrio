@@ -2319,6 +2319,7 @@ test("opening a remote GeoTIFF reads its CRS from a few chunks of the EPSG table
   const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { execFile } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
   const dir = mkdtempSync(join(tmpdir(), "terrio-chunks-"));
   const raster = terrio.rasterFromArray(Uint8Array.from({ length: 256 * 256 }, (_, i) => i % 251), 256, 256, [500000, 10, 0, 4100000, 0, -10], "EPSG:32633");
   writeFileSync(join(dir, "c.tif"), raster.toBytes("c.tif", { format: "COG", compress: "DEFLATE" }));
@@ -2333,7 +2334,7 @@ test("opening a remote GeoTIFF reads its CRS from a few chunks of the EPSG table
     console.log(JSON.stringify({ crs: remote.crs, growth: (after - before) / 1024 }));
   `;
   try {
-    const pkg = new URL(process.env.TERRIO_JS_PKG ?? "../pkg-node/terrio.js", import.meta.url).pathname;
+    const pkg = fileURLToPath(new URL(process.env.TERRIO_JS_PKG ?? "../pkg-node/terrio.js", import.meta.url));
     const { stdout } = await new Promise((resolve, reject) =>
       execFile(process.execPath, ["--input-type=module", "-e", script, pkg, server.url + "c.tif"], (e, stdout, stderr) =>
         e ? reject(new Error(`${e.message}\n${stderr}`)) : resolve({ stdout })));
