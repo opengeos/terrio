@@ -42,8 +42,8 @@ const CHUNK_BYTES: u64 = 8 << 20;
 pub(crate) struct Files {
     name: String,
     shp: RangeReader,
-    shx: Option<RangeReader>,
-    dbf: Option<RangeReader>,
+    shx: RangeReader,
+    dbf: RangeReader,
     qix: RangeReader,
     prj: Option<Vec<u8>>,
     cpg: Option<String>,
@@ -95,24 +95,27 @@ fn fetch_whole(remote: &Remote, http: &HttpOptions) -> Result<Vec<u8>> {
 /// and [`REQUEST_BYTES`] for each request. The ranges are costed in file order, whatever order
 /// they come in (a `.shx` need not list the records by offset).
 fn cost(block: u64, ranges: impl Iterator<Item = (u64, u64)>, len: u64) -> u64 {
+    let block = block.max(1);
     let mut ranges: Vec<(u64, u64)> = ranges.filter(|&(_, length)| length > 0).collect();
     ranges.sort_unstable();
     let (mut blocks, mut requests, mut end) = (0u64, 0u64, None::<u64>);
     for (offset, length) in ranges {
-        let (first, last) = (offset / block, (offset + length - 1) / block);
+        let first = offset / block;
+        let last = offset.saturating_add(length - 1) / block;
+        let next = last.saturating_add(1);
         match end {
-            Some(held) if first <= held + 2 => {
-                blocks += (last + 1).saturating_sub(held);
-                end = Some(held.max(last + 1));
+            Some(held) if first <= held.saturating_add(2) => {
+                blocks = blocks.saturating_add(next.saturating_sub(held));
+                end = Some(held.max(next));
             }
             _ => {
-                requests += 1;
-                blocks += last + 1 - first;
-                end = Some(last + 1);
+                requests = requests.saturating_add(1);
+                blocks = blocks.saturating_add(next.saturating_sub(first));
+                end = Some(next);
             }
         }
     }
-    (blocks * block).min(len) + requests * REQUEST_BYTES
+    blocks.saturating_mul(block).min(len).saturating_add(requests.saturating_mul(REQUEST_BYTES))
 }
 
 /// A shapefile's location, when `path` is a URL (or S3 object) whose file name is a `.shp` and
@@ -200,23 +203,22 @@ impl Files {
         let (prj, cpg) = (next()?.1, next()?.1);
         let head = head_of(location, file_name, &shp)?;
         let cpg = cpg.and_then(|bytes| String::from_utf8(bytes).ok());
-        Ok(Self { name, shp, shx: Some(shx), dbf: Some(dbf), qix, prj, cpg, head, block: http.block_size })
+        Ok(Self { name, shp, shx, dbf, qix, prj, cpg, head, block: http.block_size })
     }
 
-    /// The record numbers and offsets in the `.shp` of the records `.qix` gives for `rect`, as
-    /// [`shapefile::open_qix_candidates`] gives them for a local shapefile; `None` when the
-    /// `.shx` or `.qix` is absent, malformed or stale, or `proceed`, given the record numbers the
-    /// `.qix` finds, says no. The `.shx` entries are fetched together.
-    fn candidates(&self, rect: (f64, f64, f64, f64), proceed: &dyn Fn(&[usize]) -> bool) -> Result<Option<Vec<(usize, u64)>>> {
-        let (Some(shx), qix) = (&self.shx, &self.qix) else { return Ok(None) };
-        let (qix_file, shx_file) = (qix.clone(), shx.clone());
+    /// The record numbers, offsets in `.shp`, and content lengths (16-bit words) of the records
+    /// `.qix` gives for `rect`, as [`shapefile::open_qix_candidates`] gives them for a local
+    /// shapefile; `None` when the `.shx` or `.qix` is absent, malformed or stale, or `proceed`,
+    /// given the record numbers the `.qix` finds, says no. The `.shx` entries are fetched together.
+    fn candidates(&self, rect: (f64, f64, f64, f64), proceed: &dyn Fn(&[usize]) -> bool) -> Result<Option<Vec<(usize, u64, u32)>>> {
+        let (qix_file, shx_file) = (self.qix.clone(), self.shx.clone());
         let (fetch_qix, fetch_shx) = (
             |ranges: &[(u64, u64)]| qix_file.prefetch(ranges).map_err(Error::from),
             |ranges: &[(u64, u64)]| shx_file.prefetch(ranges).map_err(Error::from),
         );
         shapefile::qix_candidates_of(
-            Sidecar { reader: &mut shx.clone(), len: shx.len(), fetch: Some(&fetch_shx) },
-            Sidecar { reader: &mut qix.clone(), len: qix.len(), fetch: Some(&fetch_qix) },
+            Sidecar { reader: &mut self.shx.clone(), len: self.shx.len(), fetch: Some(&fetch_shx) },
+            Sidecar { reader: &mut self.qix.clone(), len: self.qix.len(), fetch: Some(&fetch_qix) },
             rect,
             self.shp.len(),
             proceed,
@@ -226,8 +228,10 @@ impl Files {
     /// Whether fetching the records and rows costs as much as half of the `.shp` and `.dbf`, which
     /// their download fetches in fewer requests. `shp` and `dbf` are the ranges to fetch.
     fn too_costly(&self, shp: impl Iterator<Item = (u64, u64)>, dbf: impl Iterator<Item = (u64, u64)>) -> bool {
-        let (shp_len, dbf_len) = (self.shp.len(), self.dbf.as_ref().map_or(0, RangeReader::len));
-        cost(self.block, shp, shp_len) + cost(self.block, dbf, dbf_len) >= (shp_len + dbf_len) / 2
+        let (shp_len, dbf_len) = (self.shp.len(), self.dbf.len());
+        let total = cost(self.block, shp, shp_len).saturating_add(cost(self.block, dbf, dbf_len));
+        let half = (shp_len / 2).saturating_add(dbf_len / 2).saturating_add((shp_len & 1) & (dbf_len & 1));
+        total >= half
     }
 }
 
@@ -262,7 +266,7 @@ fn read_with(
     let method = options.method();
     let shp_len = files.shp.len();
     let mut layer = shapefile::header_layer(&files.head, &files.name)?;
-    let mut dbf = files.dbf.as_ref().map(|r| shapefile::dbf_random(r.clone(), r.len(), files.cpg.as_deref())).transpose()?;
+    let mut dbf = Some(shapefile::dbf_random(files.dbf.clone(), files.dbf.len(), files.cpg.as_deref())?);
     if let Some((_, l, _)) = &dbf {
         for f in &l.fields {
             layer.add_field(f.clone());
@@ -277,33 +281,26 @@ fn read_with(
         let layout = dbf.as_ref().map(|(_, l, total)| (l.header_len, l.record_len, *total));
         let rows = |fid: usize| {
             let (header, record, total) = layout?;
-            (fid < total).then(|| ((header + fid * record) as u64, record as u64))
+            (fid < total).then(|| ((header as u64).saturating_add((fid as u64).saturating_mul(record as u64)), record as u64))
         };
         // Before the `.shx` entries are fetched (the whole `.shx`, when the records are spread
         // out): the records taken to be as long and as far apart as the file's average.
-        let shapes = files.shx.as_ref().map_or(0, |shx| (shx.len().saturating_sub(100) / 8).max(1));
-        let average = (shp_len.saturating_sub(100) / shapes.max(1)).max(8);
+        let shapes = (files.shx.len().saturating_sub(100) / 8).max(1);
+        let average = (shp_len.saturating_sub(100) / shapes).max(8);
         let estimate = |ids: &[usize]| {
             max.is_some()
-                || !files.too_costly(ids.iter().map(|&fid| (100 + fid as u64 * average, average)), ids.iter().filter_map(|&fid| rows(fid)))
+                || !files.too_costly(
+                    ids.iter().map(|&fid| (100u64.saturating_add((fid as u64).saturating_mul(average)), average)),
+                    ids.iter().filter_map(|&fid| rows(fid)),
+                )
         };
         let Some(candidates) = files.candidates(rect, &estimate)? else { return Ok(None) };
-        let (mut shp, shx) = (files.shp.clone(), files.shx.clone());
-        // Each record's bytes: its 8-byte header and the content length its `.shx` entry gives,
-        // which the fetch of the entries has cached.
-        let mut ranges = Vec::with_capacity(candidates.len());
-        for &(fid, offset) in &candidates {
-            let mut entry = [0u8; 8];
-            if let Some(shx) = &shx {
-                let mut shx = shx.clone();
-                std::io::Seek::seek(&mut shx, std::io::SeekFrom::Start(100 + 8 * fid as u64))?;
-                shx.read_exact(&mut entry)?;
-            }
-            let words = u32::from_be_bytes([entry[4], entry[5], entry[6], entry[7]]);
-            ranges.push((offset, (8 + 2 * u64::from(words)).min(shp_len - offset)));
-        }
+        let mut shp = files.shp.clone();
+        // Each record's bytes: its 8-byte header and the content length its `.shx` entry gave.
+        let ranges: Vec<(u64, u64)> =
+            candidates.iter().map(|&(_, offset, words)| (offset, (8 + 2 * u64::from(words)).min(shp_len - offset))).collect();
         // The same, with the records' own offsets and lengths.
-        if max.is_none() && files.too_costly(ranges.iter().copied(), candidates.iter().filter_map(|&(fid, _)| rows(fid))) {
+        if max.is_none() && files.too_costly(ranges.iter().copied(), candidates.iter().filter_map(|&(fid, _, _)| rows(fid))) {
             return Ok(None);
         }
         prj = decode_prj();
@@ -315,24 +312,23 @@ fn read_with(
         let limit = max.map_or(CHUNK, |m| skip.saturating_add(m).clamp(256, CHUNK));
         let mut start = 0;
         while start < candidates.len() && max.is_none_or(|m| layer.features.len() < m) {
-            let (mut end, mut bytes) = (start, 0);
+            let (mut end, mut bytes) = (start, 0u64);
             while end < candidates.len() && end - start < limit && bytes < CHUNK_BYTES {
-                bytes += ranges[end].1;
+                bytes = bytes.saturating_add(ranges[end].1);
                 end += 1;
             }
             // The records and the rows of the same candidates, fetched at once: nearly every
             // candidate is in the box, and the two files' requests wait for each other otherwise.
-            let wanted: Vec<(u64, u64)> = candidates[start..end].iter().filter_map(|&(fid, _)| rows(fid)).collect();
+            let wanted: Vec<(u64, u64)> = candidates[start..end].iter().filter_map(|&(fid, _, _)| rows(fid)).collect();
             crate::par::map_waiting(2, 2, |i| {
-                match (i, &files.dbf) {
-                    (0, _) => files.shp.prefetch(&ranges[start..end]),
-                    (_, Some(source)) => source.prefetch(&wanted),
-                    _ => Ok(()),
+                match i {
+                    0 => files.shp.prefetch(&ranges[start..end]),
+                    _ => files.dbf.prefetch(&wanted),
                 }
                 .map_err(Error::from)
             })?;
             let mut found = Vec::new();
-            for &(fid, offset) in &candidates[start..end] {
+            for &(fid, offset, _) in &candidates[start..end] {
                 if let Some(geometry) = shapefile::read_indexed_shape_if_intersects(&mut shp, shp_len, offset, rect, method, &mut content)?
                 {
                     found.push((fid, geometry));
@@ -373,5 +369,12 @@ mod tests {
         assert_eq!(cost(8192, shuffled.iter().copied(), 1 << 20), in_order);
         // Three requests (the first two blocks together, the two ranges of block 6, block 24).
         assert_eq!(in_order, 3 * REQUEST_BYTES + 4 * 8192);
+    }
+
+    #[test]
+    fn cost_does_not_overflow_on_extreme_ranges_and_lengths() {
+        assert_eq!(cost(8192, [(u64::MAX - 10, 100)].into_iter(), u64::MAX), 8192 + REQUEST_BYTES);
+        assert_eq!(cost(u64::MAX, [(0, u64::MAX)].into_iter(), u64::MAX), u64::MAX);
+        assert_eq!(cost(1, [(0, u64::MAX), (u64::MAX, 1)].into_iter(), u64::MAX), u64::MAX);
     }
 }

@@ -232,7 +232,6 @@ fn a_remote_bbox_read_fetches_the_records_it_finds_and_not_the_files() {
 
 #[test]
 fn a_remote_bbox_read_without_a_usable_qix_or_shx_is_the_local_read() {
-    let with = fixture(true);
     let without = fixture(false);
     let no_shx = fixture(true);
     std::fs::remove_file(no_shx.path().join("points.shx")).unwrap();
@@ -240,7 +239,6 @@ fn a_remote_bbox_read_without_a_usable_qix_or_shx_is_the_local_read() {
     // A `.qix` for another number of shapes is not used.
     std::fs::write(stale.path().join("points.qix"), qix(&(0..POINTS - 1).map(|i| (i as f64 / 100.0, (i % 50) as f64)).collect::<Vec<_>>()))
         .unwrap();
-    drop(with);
     for (label, directory) in [("no qix", &without), ("no shx", &no_shx), ("stale qix", &stale)] {
         let (base, _) = serve(directory.path().to_path_buf());
         assert_same_as_local(directory.path(), &format!("{base}/points.shp"), label);
@@ -470,12 +468,18 @@ fn a_prj_too_large_to_fetch_whole_gives_the_download_s_result() {
 #[test]
 fn a_remote_bbox_read_names_the_layer_without_the_url_query() {
     let directory = fixture(true);
+    // Also copy the shapefile as `layer.shp` to cover `fix_layer`'s fallback when `layer.name == "layer"`.
+    for ext in ["shp", "shx", "dbf", "prj", "qix"] {
+        std::fs::copy(directory.path().join(format!("points.{ext}")), directory.path().join(format!("layer.{ext}"))).unwrap();
+    }
     let (base, counter) = serve(directory.path().to_path_buf());
-    let url = format!("{base}/points.shp?token=a.b");
     let options = VectorOpenOptions { spatial_filter: Some(BOXES[0]), ..Default::default() };
-    let layer = terrio::open_vector(&url, &options).unwrap().layers.remove(0);
-    let (_, bytes, _) = counter.take();
-    assert!(bytes < 400_000, "{bytes} bytes: read by range");
-    assert_eq!(layer.name, "points");
-    assert_eq!(terrio::list_layers(&url).unwrap(), vec!["points".to_string()]);
+    for stem in ["points", "layer"] {
+        let url = format!("{base}/{stem}.shp?token=a.b");
+        let layer = terrio::open_vector(&url, &options).unwrap().layers.remove(0);
+        let (_, bytes, _) = counter.take();
+        assert!(bytes < 400_000, "{stem}: {bytes} bytes: read by range");
+        assert_eq!(layer.name, stem);
+        assert_eq!(terrio::list_layers(&url).unwrap(), vec![stem.to_string()]);
+    }
 }

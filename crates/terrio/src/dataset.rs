@@ -1193,8 +1193,9 @@ pub(crate) fn open_vector_native(path: &str, options: &VectorOpenOptions) -> Res
             &options.shapefile,
         )?
     {
-        let layers = select_layers(vec![layer], path, options)?;
-        return Ok(finish_vector(layers, path, VectorDriver::Shapefile));
+        let shown = path.trim().split(['?', '#']).next().unwrap_or(path);
+        let layers = select_layers(vec![layer], shown, options)?;
+        return Ok(finish_vector(layers, shown, VectorDriver::Shapefile));
     }
     let local = vfs::resolve(path)?;
     match open_local(local.as_str(), options).map_err(|e| naming_resolved_dataset(e, path, &local))? {

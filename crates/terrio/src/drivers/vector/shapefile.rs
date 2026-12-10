@@ -525,24 +525,41 @@ pub(crate) fn qix_candidates(
             fetch(&[(pos, subtree_end - pos)])?;
             fetched_until = subtree_end;
         }
+        const ID_CHUNK_BYTES: usize = 64 << 10;
         let count = num_shapes as usize;
         if ids.len().checked_add(count).is_none_or(|n| n > max_ids) {
             return Ok(None);
         }
-        let read_len = ids_bytes as usize + 4;
-        raw_ids.resize(read_len, 0);
-        if !read_exact_opt(qix, &mut raw_ids)? {
-            return Ok(None);
-        }
-        cur_pos += read_len as u64;
-        for chunk in raw_ids[..ids_bytes as usize].as_chunks::<4>().0 {
-            let id = read_i32(chunk);
-            if id < 0 || (id as usize) >= shx_count {
+        // Read shape IDs in bounded chunks so a spoofed `Content-Range` length with a huge
+        // `num_shapes` in a short `.qix` cannot trigger an unbounded upfront allocation.
+        let mut remaining = ids_bytes;
+        while remaining > 0 {
+            let take = remaining.min(ID_CHUNK_BYTES as u64) as usize;
+            if raw_ids.len() < take {
+                raw_ids.resize(take, 0);
+            }
+            if !read_exact_opt(qix, &mut raw_ids[..take])? {
                 return Ok(None);
             }
-            ids.push(id as usize);
+            cur_pos += take as u64;
+            remaining -= take as u64;
+            if ids.try_reserve(take / 4).is_err() {
+                return Ok(None);
+            }
+            for chunk in raw_ids[..take].as_chunks::<4>().0 {
+                let id = read_i32(chunk);
+                if id < 0 || (id as usize) >= shx_count {
+                    return Ok(None);
+                }
+                ids.push(id as usize);
+            }
         }
-        let num_subnodes = read_i32(&raw_ids[ids_bytes as usize..]);
+        let mut sub_bytes = [0u8; 4];
+        if !read_exact_opt(qix, &mut sub_bytes)? {
+            return Ok(None);
+        }
+        cur_pos += 4;
+        let num_subnodes = read_i32(&sub_bytes);
         if !(0..=MAX_SUBNODES).contains(&num_subnodes) {
             return Ok(None);
         }
@@ -574,13 +591,14 @@ pub(crate) fn open_qix_candidates(base: &Path, rect: (f64, f64, f64, f64), shp_l
     let shx_len = shx.metadata()?.len();
     let mut qix = std::fs::File::open(qix_path)?;
     let qix_len = qix.metadata()?.len();
-    qix_candidates_of(
+    Ok(qix_candidates_of(
         Sidecar { reader: &mut shx, len: shx_len, fetch: None },
         Sidecar { reader: &mut qix, len: qix_len, fetch: None },
         rect,
         shp_len,
         &|_| true,
-    )
+    )?
+    .map(|v| v.into_iter().map(|(fid, off, _)| (fid, off)).collect()))
 }
 
 /// A sidecar's bytes, `len` long, and what announces the ranges about to be read from it (see
@@ -591,16 +609,16 @@ pub(crate) struct Sidecar<'a, R> {
     pub(crate) fetch: Option<crate::sparse::Prefetch<'a>>,
 }
 
-/// [`open_qix_candidates`] over the bytes of the two sidecars. `proceed` is given the record
-/// numbers the `.qix` found, and the `.shx` entries of those records are announced before they are
-/// read.
+/// [`open_qix_candidates`] over the bytes of the two sidecars, returning `(fid, shp_offset, content_words)`
+/// from each `.shx` entry. `proceed` is given the record numbers the `.qix` found, and the `.shx`
+/// entries of those records are announced before they are read.
 pub(crate) fn qix_candidates_of(
     shx: Sidecar<impl std::io::Read + std::io::Seek>,
     qix: Sidecar<impl std::io::Read + std::io::Seek>,
     rect: (f64, f64, f64, f64),
     shp_len: u64,
     proceed: &dyn Fn(&[usize]) -> bool,
-) -> Result<Option<Vec<(usize, u64)>>> {
+) -> Result<Option<Vec<(usize, u64, u32)>>> {
     use std::io::SeekFrom;
     let (shx_len, shx, fetch) = (shx.len, shx.reader, shx.fetch);
     if shx_len < 100 || !(shx_len - 100).is_multiple_of(8) {
@@ -633,10 +651,11 @@ pub(crate) fn qix_candidates_of(
         shx.seek(SeekFrom::Start(100 + 8 * fid as u64))?;
         shx.read_exact(&mut entry)?;
         let shp_off = 2 * u64::from(u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]));
+        let content_words = u32::from_be_bytes([entry[4], entry[5], entry[6], entry[7]]);
         if shp_off < 100 || shp_off + 8 > shp_len {
             return Ok(None);
         }
-        candidates.push((fid, shp_off));
+        candidates.push((fid, shp_off, content_words));
     }
     Ok(Some(candidates))
 }
@@ -3264,5 +3283,27 @@ mod tests {
         let key = |f: &Feature| (f.fid, f.geometry.clone(), f.attributes.clone());
         assert_eq!(archived.layers[0].features.iter().map(key).collect::<Vec<_>>(), local.features.iter().map(key).collect::<Vec<_>>());
         assert_eq!(local.features.iter().map(|f| f.fid).collect::<Vec<_>>(), vec![4, 5]);
+    }
+
+    #[test]
+    fn qix_candidates_rejects_oversized_node_without_unbounded_allocation() {
+        // 56-byte truncated `.qix` claiming 1 billion shapes under a spoofed 4 GB file length.
+        let count = 1_000_000_000u32;
+        let mut qix = Vec::with_capacity(56);
+        qix.extend_from_slice(b"SQT");
+        qix.push(1); // little-endian
+        qix.extend_from_slice(&[1, 0, 0, 0]); // version 1
+        qix.extend_from_slice(&count.to_le_bytes());
+        qix.extend_from_slice(&1u32.to_le_bytes()); // depth
+        qix.extend_from_slice(&0i32.to_le_bytes()); // offset
+        for v in [0.0f64, 0.0, 10.0, 10.0] {
+            qix.extend_from_slice(&v.to_le_bytes());
+        }
+        qix.extend_from_slice(&(count as i32).to_le_bytes()); // num_shapes
+        let mut cursor = std::io::Cursor::new(qix);
+        let no_fetch = |_: &[(u64, u64)]| Ok(());
+        let spoofed_len = 16 + 44 + u64::from(count) * 4;
+        let res = qix_candidates(&mut cursor, spoofed_len, (1.0, 1.0, 2.0, 2.0), count as usize, &no_fetch).unwrap();
+        assert_eq!(res, None);
     }
 }
