@@ -7,17 +7,22 @@
 //! values cannot be typed, so every simple attribute is `Text`; what the file shows is kept:
 //!
 //! - `TID`, the object's identifier, is the first field.
-//! - A reference (`<cr_interesado REF="uuid"/>`) is the referenced `TID` as text.
-//! - A structure or a list is JSON text (`Json` field), losing nothing.
+//! - A reference (`<cr_interesado REF="uuid"/>`) or an OID attribute is the identifier as text.
+//!   Text is kept as written, spaces included.
+//! - A structure or a list is JSON text (`Json` field): an object keyed by element name, or, when
+//!   structures of different types are listed together, an array that keeps their order. The
+//!   `TID`, `BID`, `OID`, `REF` and `ORDER_POS` of a nested element with content are keys of its
+//!   object. The `BID` and `ORDER_POS` of a reference without content are not kept.
 //! - The first geometry attribute (`SURFACE`, `POLYLINE` or `COORD` inside `GM_*` types) is the
 //!   feature's geometry: surfaces as MultiPolygon, lines as MultiLineString, points as Point.
 //!   Further geometry attributes are kept as JSON text.
 //!
 //! The file does not declare its CRS, so the layers have none. `ARC` segments are refused, not
-//! flattened; the municipal exchange files of the IGAC have none.
+//! flattened; the municipal exchange files of the IGAC have none. `LINEATTR` is skipped.
 //!
 //! Hostile or broken input is an error, never a crash: nesting is bounded as in the XML reader, a
-//! file that ends inside an element is refused, and coordinates must be finite.
+//! file that ends inside an element or has a second root is refused, coordinates must be finite,
+//! boundary pieces must connect into a closed ring, and degenerate lines and rings are refused.
 //!
 //! The whole dataset is held in memory, with no size cap: this reads files of about a gigabyte. A
 //! streaming reading (a feature at a time, as `gml_stream.rs`) is the next step for larger ones.
@@ -28,7 +33,7 @@ use crate::{Error, Result};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 
@@ -36,12 +41,21 @@ fn invalid(message: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("INTERLIS: {message}"))
 }
 
-/// Whether the start of a file is an INTERLIS 2 transfer: a `TRANSFER` root element that declares
-/// the INTERLIS 2 namespace (not just a file that mentions its address).
+/// Whether the start of a file is an INTERLIS 2 transfer: its root element is `TRANSFER` and
+/// declares the INTERLIS 2 namespace. A mention in a comment or a deeper element does not count.
 pub(crate) fn looks_like(head: &[u8]) -> bool {
-    let head = &head[..head.len().min(4096)];
-    let text = String::from_utf8_lossy(head);
-    text.find("<TRANSFER").is_some_and(|at| text[at..].contains("www.interlis.ch/INTERLIS2"))
+    let text = String::from_utf8_lossy(&head[..head.len().min(4096)]);
+    let mut reader = Reader::from_str(&text);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) => {
+                return e.local_name().into_inner() == "TRANSFER"
+                    && e.attributes().flatten().any(|a| a.value.contains("www.interlis.ch/INTERLIS2"));
+            }
+            Ok(Event::Eof) | Err(_) => return false,
+            Ok(_) => {}
+        }
+    }
 }
 
 /// Reads the layers of an XTF file.
@@ -54,8 +68,9 @@ pub(crate) fn read_bytes(bytes: &[u8]) -> Result<Vec<Layer>> {
     parse(bytes)
 }
 
-/// A feature being collected: its geometry and its values by field index.
-type Row = (Option<Geometry>, Vec<(usize, String)>);
+/// A feature being collected: its geometry and its values by field index, each flagged when it is
+/// already JSON.
+type Row = (Option<Geometry>, Vec<(usize, String, bool)>);
 
 /// A layer being collected: its fields as they appear, and its rows.
 #[derive(Default)]
@@ -84,7 +99,9 @@ impl Collected {
         }
         for (fid, (geometry, values)) in self.rows.into_iter().enumerate() {
             let mut attributes = vec![FieldValue::Null; self.fields.len()];
-            for (i, v) in values {
+            for (i, v, json) in values {
+                // A plain value in a `Json` column has to be a JSON string.
+                let v = if self.fields[i].1 && !json { Value::String(v).to_string() } else { v };
                 attributes[i] = FieldValue::Text(v);
             }
             layer.push(Feature { fid: fid as u64, geometry, attributes });
@@ -100,16 +117,25 @@ fn parse<R: BufRead>(input: R) -> Result<Vec<Layer>> {
     let mut depth = 0usize;
     // The header (`HEADERSECTION > MODELS > MODEL`) is also three deep, but holds no objects.
     let mut in_data = false;
+    let mut rooted = false;
     let mut open: Vec<Element> = Vec::new();
     let mut layers: Vec<Collected> = Vec::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
     loop {
         let event = reader.read_event_into(&mut buf).map_err(|e| invalid(format!("XML at byte {}: {e}", reader.buffer_position())))?;
+        if depth == 0
+            && let Event::Start(e) | Event::Empty(e) = &event
+        {
+            if rooted {
+                return Err(invalid("there is more than one root element"));
+            }
+            if e.local_name().into_inner() != "TRANSFER" {
+                return Err(invalid("the root element is not TRANSFER"));
+            }
+            rooted = true;
+        }
         match &event {
             Event::Start(e) => {
-                if depth == 0 && e.local_name().into_inner() != "TRANSFER" {
-                    return Err(invalid("the root element is not TRANSFER"));
-                }
                 if depth >= xml::MAX_DEPTH {
                     return Err(invalid(format!("elements nest deeper than {} levels", xml::MAX_DEPTH)));
                 }
@@ -171,7 +197,7 @@ fn add_object(layers: &mut Vec<Collected>, by_name: &mut HashMap<String, usize>,
     let mut geometry = None;
     let mut values = Vec::new();
     if let Some(tid) = object.attr("TID") {
-        values.push((layer.field("TID", false), tid.to_string()));
+        values.push((layer.field("TID", false), tid.to_string(), false));
     }
     for attribute in &object.children {
         let mut found = Vec::new();
@@ -181,11 +207,12 @@ fn add_object(layers: &mut Vec<Collected>, by_name: &mut HashMap<String, usize>,
         if !found.is_empty() && geometry.is_none() {
             geometry = Some(combine(found));
         } else if !attribute.children.is_empty() {
-            values.push((layer.field(&attribute.name, true), to_json(attribute).to_string()));
-        } else if let Some(reference) = attribute.attr("REF") {
-            values.push((layer.field(&attribute.name, false), reference.to_string()));
-        } else if !attribute.text.trim().is_empty() {
-            values.push((layer.field(&attribute.name, false), attribute.text.trim().to_string()));
+            values.push((layer.field(&attribute.name, true), to_json(attribute).to_string(), true));
+        } else {
+            let value = scalar(attribute);
+            if !value.is_empty() {
+                values.push((layer.field(&attribute.name, false), value.to_string(), false));
+            }
         }
     }
     layer.rows.push((geometry, values));
@@ -209,22 +236,12 @@ fn collect(e: &Element, out: &mut Vec<Part>) -> Result<()> {
         "COORD" => out.push(Part::Point(coord(e)?)),
         "POLYLINE" => out.push(Part::Line(polyline(e)?)),
         "SURFACE" => {
-            let mut rings = Vec::new();
-            for boundary in e.children.iter().filter(|c| c.name == "BOUNDARY") {
-                // The polylines of one boundary are consecutive pieces of a single ring.
-                let mut ring: Vec<Coord> = Vec::new();
-                for line in boundary.children.iter().filter(|c| c.name == "POLYLINE") {
-                    let piece = polyline(line)?;
-                    let joined = ring.last().zip(piece.first()).is_some_and(|(a, b)| a.x == b.x && a.y == b.y);
-                    ring.extend(piece.into_iter().skip(usize::from(joined)));
+            // A clipped surface comes as several `CLIPPED` parts, each a polygon of its own.
+            for part in std::iter::once(e).chain(e.children.iter().filter(|c| c.name == "CLIPPED")) {
+                let rings: Vec<Vec<Coord>> = part.children.iter().filter(|c| c.name == "BOUNDARY").map(ring).collect::<Result<_>>()?;
+                if !rings.is_empty() {
+                    out.push(Part::Surface(rings));
                 }
-                if ring.len() < 4 {
-                    return Err(invalid(format!("a BOUNDARY needs at least 4 points to close a ring, found {}", ring.len())));
-                }
-                rings.push(ring);
-            }
-            if !rings.is_empty() {
-                out.push(Part::Surface(rings));
             }
         }
         _ if wraps_geometry(e) => {
@@ -235,6 +252,35 @@ fn collect(e: &Element, out: &mut Vec<Part>) -> Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+/// The ring of a `BOUNDARY`, whose polylines are consecutive pieces of it.
+fn ring(boundary: &Element) -> Result<Vec<Coord>> {
+    let mut ring: Vec<Coord> = Vec::new();
+    for line in boundary.children.iter().filter(|c| c.name == "POLYLINE") {
+        let piece = polyline(line)?;
+        if ring.last().is_some_and(|end| !same(end, &piece[0])) {
+            return Err(invalid("the polylines of a BOUNDARY do not connect"));
+        }
+        let skip = usize::from(!ring.is_empty());
+        ring.extend(piece.into_iter().skip(skip));
+    }
+    if ring.len() < 4 || !same(&ring[0], &ring[ring.len() - 1]) {
+        return Err(invalid("a BOUNDARY does not close into a ring"));
+    }
+    let first = &ring[0];
+    let spans_area = ring
+        .iter()
+        .find(|p| p.x != first.x || p.y != first.y)
+        .is_some_and(|second| ring.iter().any(|p| (second.x - first.x) * (p.y - first.y) != (second.y - first.y) * (p.x - first.x)));
+    if !spans_area {
+        return Err(invalid("a BOUNDARY encloses no area"));
+    }
+    Ok(ring)
+}
+
+fn same(a: &Coord, b: &Coord) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
 }
 
 fn number(e: &Element, name: &str) -> Result<Option<f64>> {
@@ -260,14 +306,15 @@ fn polyline(e: &Element) -> Result<Vec<Coord>> {
     let points: Vec<Coord> = e
         .children
         .iter()
+        .filter(|c| c.name != "LINEATTR")
         .map(|c| match c.name.as_str() {
             "COORD" => coord(c),
             "ARC" => Err(invalid("ARC segments are not supported")),
             other => Err(invalid(format!("unexpected {other} in POLYLINE"))),
         })
         .collect::<Result<_>>()?;
-    if points.len() < 2 {
-        return Err(invalid(format!("a POLYLINE needs at least 2 points, found {}", points.len())));
+    if points.iter().all(|p| same(p, &points[0])) {
+        return Err(invalid("a POLYLINE needs at least 2 different points"));
     }
     Ok(points)
 }
@@ -300,13 +347,34 @@ fn combine(parts: Vec<Part>) -> Geometry {
     if geometries.len() == 1 { geometries.remove(0) } else { Geometry::GeometryCollection(geometries) }
 }
 
-/// An element as JSON: text, a reference as its `TID`, or an object whose repeated children
-/// become a list.
+/// The value of an element without children: the identifier it refers to, or its text.
+fn scalar(e: &Element) -> &str {
+    e.attr("REF").or_else(|| e.attr("OID")).unwrap_or(&e.text)
+}
+
+/// An element as JSON. Without children it is its [`scalar`] value, or an object holding its `TID`
+/// when that is all it has. With children it is an object, repeated children becoming a list;
+/// structures of different types listed together become an array of one-key objects, which keeps
+/// their order.
 fn to_json(e: &Element) -> Value {
     if e.children.is_empty() {
-        return Value::String(e.attr("REF").map_or_else(|| e.text.trim().to_string(), str::to_string));
+        return match e.attr("TID") {
+            Some(tid) if scalar(e).is_empty() => Value::Object(Map::from_iter([("TID".to_string(), Value::String(tid.to_string()))])),
+            _ => Value::String(scalar(e).to_string()),
+        };
     }
     let mut map = Map::new();
+    for key in ["TID", "BID", "OID", "REF", "ORDER_POS"] {
+        if let Some(value) = e.attr(key) {
+            map.insert(key.to_string(), Value::String(value.to_string()));
+        }
+    }
+    let names: HashSet<&str> = e.children.iter().map(|c| c.name.as_str()).collect();
+    // Qualified names (`Model.Struct`) are the members of a list; plain ones are attributes.
+    if names.len() > 1 && (names.len() < e.children.len() || names.iter().all(|n| n.contains('.'))) {
+        let member = |c: &Element| Value::Object(Map::from_iter([(c.name.clone(), to_json(c))]));
+        return Value::Array(e.children.iter().map(member).collect());
+    }
     for child in &e.children {
         let value = to_json(child);
         match map.get_mut(&child.name) {
@@ -412,6 +480,57 @@ mod tests {
         assert!(looks_like(b"<?xml version=\"1.0\"?>\n<TRANSFER xmlns=\"http://www.interlis.ch/INTERLIS2.3\">"));
         assert!(!looks_like(b"<?xml version=\"1.0\"?><!-- http://www.interlis.ch/INTERLIS2.3 --><gml:FeatureCollection/>"));
         assert!(!looks_like(b"<gpx version=\"1.1\"/>"));
+    }
+
+    fn text(layer: &Layer, field: &str, row: usize) -> String {
+        let at = layer.schema.fields().iter().position(|f| f.name == field).unwrap();
+        let FieldValue::Text(value) = &layer.features[row].attributes[at] else { panic!("{field} is not text") };
+        value.clone()
+    }
+
+    #[test]
+    fn xtf_identifiers_spaces_and_list_order_survive() {
+        let xtf = data(concat!(
+            r#"<M.T.A TID="1"><R REF="p1"/><O OID="o1"/><N>  Ana  </N><S><M.S TID="s1"><V> x </V></M.S></S>"#,
+            r#"<E REF="p2"><Note>n</Note></E><L><M.A><V>1</V></M.A><M.B><V>2</V></M.B><M.A><V>3</V></M.A></L></M.T.A>"#,
+            r#"<M.T.A TID="2"><R REF="p3"><Note>m</Note></R></M.T.A>"#
+        ));
+        let layers = parse(xtf.as_bytes()).unwrap();
+        let a = &layers[0];
+        assert_eq!(text(a, "R", 0), r#""p1""#, "a plain value in a Json column is a JSON string");
+        assert_eq!(text(a, "R", 1), r#"{"REF":"p3","Note":"m"}"#);
+        assert_eq!(text(a, "O", 0), "o1");
+        assert_eq!(text(a, "N", 0), "  Ana  ");
+        assert_eq!(text(a, "S", 0), r#"{"M.S":{"TID":"s1","V":" x "}}"#);
+        assert_eq!(text(a, "E", 0), r#"{"REF":"p2","Note":"n"}"#);
+        assert_eq!(text(a, "L", 0), r#"[{"M.A":{"V":"1"}},{"M.B":{"V":"2"}},{"M.A":{"V":"3"}}]"#);
+    }
+
+    #[test]
+    fn xtf_surfaces_keep_clipped_parts_skip_line_attributes_and_refuse_broken_rings() {
+        let line = |points: &str| format!("<POLYLINE>{points}</POLYLINE>");
+        let surface = |inner: &str| data(&format!(r#"<M.T.A TID="1"><G><SURFACE>{inner}</SURFACE></G></M.T.A>"#));
+        let closed = square([(0., 0.), (1., 0.), (1., 1.), (0., 0.)]);
+        let clipped = format!("<CLIPPED><BOUNDARY>{}</BOUNDARY></CLIPPED>", line(&format!("<LINEATTR/>{closed}")));
+        let layers = parse(surface(&clipped.repeat(2)).as_bytes()).unwrap();
+        let Some(Geometry::MultiPolygon(polygons)) = &layers[0].features[0].geometry else { panic!("expected a MultiPolygon") };
+        assert_eq!(polygons.len(), 2);
+        let refused = |lines: String| assert!(parse(surface(&format!("<BOUNDARY>{lines}</BOUNDARY>")).as_bytes()).is_err(), "{lines}");
+        refused(line(&square([(0., 0.), (1., 0.), (1., 1.), (0., 1.)])));
+        refused(line(&square([(0., 0.), (1., 0.), (2., 0.), (0., 0.)])));
+        refused(line(&square([(0., 0.), (0., 0.), (0., 0.), (0., 0.)])));
+        let apart = "<COORD><C1>5</C1><C2>5</C2></COORD><COORD><C1>0</C1><C2>0</C2></COORD>";
+        refused(line("<COORD><C1>0</C1><C2>0</C2></COORD><COORD><C1>1</C1><C2>0</C2></COORD>") + &line(apart));
+    }
+
+    #[test]
+    fn xtf_has_one_root_and_only_a_real_root_is_recognised() {
+        let whole = data(r#"<M.T.A TID="1"><N>x</N></M.T.A>"#);
+        for extra in ["<x/>", "<TRANSFER></TRANSFER>"] {
+            assert!(parse(format!("{whole}{extra}").as_bytes()).is_err(), "{extra}");
+        }
+        assert!(!looks_like(b"<gpx><!-- <TRANSFER xmlns=\"http://www.interlis.ch/INTERLIS2.3\"> --></gpx>"));
+        assert!(!looks_like(b"<a><TRANSFER xmlns=\"http://www.interlis.ch/INTERLIS2.3\"/></a>"));
     }
 
     #[test]
