@@ -1,28 +1,32 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
 // SPDX-License-Identifier: MIT
 
-//! INTERLIS 2.3 transfer files (XTF), read without the INTERLIS model (`.ili`).
+//! INTERLIS 2.3 transfer files (XTF), read without the INTERLIS model (`.ili`), following the
+//! XML coding of the reference manual (edition 2006-04-13, chapter 3.3).
 //!
-//! One layer per class, named `Topic.Class`, with one feature per object. Without the model the
-//! values cannot be typed, so every simple attribute is `Text`; what the file shows is kept:
+//! One layer per class or association, named `Topic.Class`, with one feature per object. `TID` is
+//! the first field. Without the model the values cannot be typed: a simple value is `Text`, as
+//! written, and the rest is JSON text (`Json` field) of a fixed shape:
 //!
-//! - `TID`, the object's identifier, is the first field.
-//! - A reference (`<cr_interesado REF="uuid"/>`) or an OID attribute is the identifier as text.
-//!   Text is kept as written, spaces included.
-//! - A structure or a list is JSON text (`Json` field): an object keyed by element name, or, when
-//!   structures of different types are listed together, an array that keeps their order. The
-//!   `TID`, `BID`, `OID`, `REF` and `ORDER_POS` of a nested element with content are keys of its
-//!   object. The `BID` and `ORDER_POS` of a reference without content are not kept.
-//! - The first geometry attribute (`SURFACE`, `POLYLINE` or `COORD` inside `GM_*` types) is the
-//!   feature's geometry: surfaces as MultiPolygon, lines as MultiLineString, points as Point.
-//!   Further geometry attributes are kept as JSON text.
+//! - A reference (`REF`) or an OID attribute is the identifier. With a `BID`, an `ORDER_POS` or
+//!   attributes of the association it is an object: `{"REF": ..., "BID": ..., "Model.Topic.Assoc": {...}}`.
+//! - A structure, `BAG` or `LIST` is always an array in file order, also with one element:
+//!   `[{"Model.Struct": {attribute: value}}]`. An element repeated, one structure each, as files in
+//!   use write them, joins into one array.
+//! - A geometry attribute holds a `COORD`, `POLYLINE` or `SURFACE`, directly or wrapped in structures
+//!   that hold nothing else. The first one a class shows is the layer's geometry (Point,
+//!   MultiLineString or MultiPolygon); the others are JSON.
 //!
-//! The file does not declare its CRS, so the layers have none. `ARC` segments are refused, not
-//! flattened; the municipal exchange files of the IGAC have none. `LINEATTR` is skipped.
+//! `CLIPPED` parts are separate lines or polygons, `LINEATTR` is skipped. Refused: `ARC` and other
+//! line forms, one-dimensional coordinates, `XMLBLBOX`, and incremental transfers (`UPDATE` baskets,
+//! `DELETE`, `SETORDERPOS`), which describe changes rather than a state. The `BID` and `CONSISTENCY`
+//! of baskets and objects are not kept, and the alias table is not applied. The file does not
+//! declare its CRS, so the layers have none.
 //!
-//! Hostile or broken input is an error, never a crash: nesting is bounded as in the XML reader, a
-//! file that ends inside an element or has a second root is refused, coordinates must be finite,
-//! boundary pieces must connect into a closed ring, and degenerate lines and rings are refused.
+//! Validation against the model (areas, intersections, types, cardinalities, dangling references)
+//! is not the reader's job. Hostile or broken input is an error, never a crash: nesting is bounded
+//! as in the XML reader, a file that ends inside an element or has a second root is refused,
+//! coordinates must be finite and a ring must close.
 //!
 //! The whole dataset is held in memory. Input already in memory is limited to 256 MiB. A file read
 //! from its path is not, and that includes the local copy of a remote one: municipal files are over
@@ -32,9 +36,9 @@ use super::xml::{self, Element};
 use crate::vector::open_ring;
 use crate::{Error, Result};
 use quick_xml::Reader;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::BufRead;
 use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 
@@ -42,20 +46,35 @@ fn invalid(message: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("INTERLIS: {message}"))
 }
 
-/// Whether the start of a file is an INTERLIS 2 transfer: its root element is `TRANSFER` and
-/// declares the INTERLIS 2 namespace. A mention in a comment or a deeper element does not count.
+const NAMESPACE: &str = "http://www.interlis.ch/INTERLIS2.3";
+
+/// Whether `e` is the root of an INTERLIS 2.3 transfer.
+fn is_transfer(e: &BytesStart) -> bool {
+    e.local_name().into_inner() == "TRANSFER" && e.attributes().flatten().any(|a| a.value == NAMESPACE)
+}
+
+/// Whether the start of a file is an INTERLIS 2.3 transfer, by its root element. The window grows
+/// until the root is found, as comments may come first.
 pub(crate) fn looks_like(head: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(&head[..head.len().min(4096)]);
-    let mut reader = Reader::from_str(&text);
+    let start = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
+    if start.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'<') {
+        return false;
+    }
+    let mut end = head.len().min(4096);
     loop {
-        match reader.read_event() {
-            Ok(Event::Start(e) | Event::Empty(e)) => {
-                return e.local_name().into_inner() == "TRANSFER"
-                    && e.attributes().flatten().any(|a| a.value.contains("www.interlis.ch/INTERLIS2"));
+        let text = String::from_utf8_lossy(&head[..end]);
+        let mut reader = Reader::from_str(&text);
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(e) | Event::Empty(e)) => return is_transfer(&e),
+                Ok(Event::Eof) | Err(_) => break,
+                Ok(_) => {}
             }
-            Ok(Event::Eof) | Err(_) => return false,
-            Ok(_) => {}
         }
+        if end == head.len() {
+            return false;
+        }
+        end = (end * 2).min(head.len());
     }
 }
 
@@ -88,6 +107,8 @@ struct Collected {
     name: String,
     /// The field names, and whether any value is a structure (JSON).
     fields: Vec<(String, bool)>,
+    /// The attribute that holds the layer's geometry.
+    geometry: Option<String>,
     index: HashMap<String, usize>,
     rows: Vec<Row>,
 }
@@ -139,8 +160,8 @@ fn parse<R: BufRead>(input: R) -> Result<Vec<Layer>> {
             if rooted {
                 return Err(invalid("there is more than one root element"));
             }
-            if e.local_name().into_inner() != "TRANSFER" {
-                return Err(invalid("the root element is not TRANSFER"));
+            if !is_transfer(e) {
+                return Err(invalid("the root element is not the TRANSFER of INTERLIS 2.3"));
             }
             rooted = true;
         }
@@ -151,6 +172,9 @@ fn parse<R: BufRead>(input: R) -> Result<Vec<Layer>> {
                 }
                 if depth == 1 {
                     in_data = e.local_name().into_inner() == "DATASECTION";
+                }
+                if in_data && depth == 2 && xml::element(e, true)?.attr("KIND") == Some("UPDATE") {
+                    return Err(incremental());
                 }
                 if in_data && depth >= 3 {
                     open.push(xml::element(e, true)?);
@@ -197,6 +221,9 @@ fn parse<R: BufRead>(input: R) -> Result<Vec<Layer>> {
 
 /// Adds an object (`Model.Topic.Class`) to the layer of its class.
 fn add_object(layers: &mut Vec<Collected>, by_name: &mut HashMap<String, usize>, object: &Element) -> Result<()> {
+    if matches!(object.name.as_str(), "DELETE" | "SETORDERPOS") || object.attr("OPERATION").is_some_and(|o| o != "INSERT") {
+        return Err(incremental());
+    }
     let parts: Vec<&str> = object.name.split('.').collect();
     let name = if parts.len() >= 2 { parts[parts.len() - 2..].join(".") } else { object.name.clone() };
     let at = *by_name.entry(name.clone()).or_insert_with(|| {
@@ -204,29 +231,37 @@ fn add_object(layers: &mut Vec<Collected>, by_name: &mut HashMap<String, usize>,
         layers.len() - 1
     });
     let layer = &mut layers[at];
-    let mut geometry = None;
+    let mut parts = Vec::new();
+    let mut attributes = Map::new();
+    for attribute in &object.children {
+        let mut found = Vec::new();
+        if collect(attribute, &mut found)?
+            && !found.is_empty()
+            && *layer.geometry.get_or_insert_with(|| attribute.name.clone()) == attribute.name
+        {
+            parts.append(&mut found);
+        } else {
+            insert(&mut attributes, attribute)?;
+        }
+    }
     let mut values = Vec::new();
     if let Some(tid) = object.attr("TID") {
         values.push((layer.field("TID", false), tid.to_string(), false));
     }
-    for attribute in &object.children {
-        let mut found = Vec::new();
-        for child in &attribute.children {
-            collect(child, &mut found)?;
-        }
-        if !found.is_empty() && geometry.is_none() {
-            geometry = Some(combine(found));
-        } else if !attribute.children.is_empty() {
-            values.push((layer.field(&attribute.name, true), to_json(attribute).to_string(), true));
-        } else {
-            let value = scalar(attribute);
-            if !value.is_empty() {
-                values.push((layer.field(&attribute.name, false), value.to_string(), false));
-            }
+    for (name, value) in attributes {
+        match value {
+            Value::String(v) if v.is_empty() => {}
+            Value::String(v) => values.push((layer.field(&name, false), v, false)),
+            v => values.push((layer.field(&name, true), v.to_string(), true)),
         }
     }
+    let geometry = (!parts.is_empty()).then(|| combine(parts));
     layer.rows.push((geometry, values));
     Ok(())
+}
+
+fn incremental() -> Error {
+    invalid("incremental transfers (UPDATE, DELETE, SETORDERPOS) are not supported")
 }
 
 /// A geometry as the file gives it: a point, a line, or a surface as rings (outer first).
@@ -236,56 +271,62 @@ enum Part {
     Surface(Vec<Vec<Coord>>),
 }
 
-/// Containers of geometry the INTERLIS geometry types wrap around `COORD`, `POLYLINE`, `SURFACE`.
-fn wraps_geometry(e: &Element) -> bool {
-    e.name.contains("GM_") || matches!(e.name.as_str(), "geometry" | "value" | "segments" | "sequence")
+/// A structure element is named `Model[.Topic].Structure`; attributes and roles have plain names.
+fn is_structure(e: &Element) -> bool {
+    e.name.contains('.')
 }
 
-fn collect(e: &Element, out: &mut Vec<Part>) -> Result<()> {
-    match e.name.as_str() {
-        "COORD" => out.push(Part::Point(coord(e)?)),
-        "POLYLINE" => out.push(Part::Line(polyline(e)?)),
-        "SURFACE" => {
-            // A clipped surface comes as several `CLIPPED` parts, each a polygon of its own.
-            for part in std::iter::once(e).chain(e.children.iter().filter(|c| c.name == "CLIPPED")) {
-                let rings: Vec<Vec<Coord>> = part.children.iter().filter(|c| c.name == "BOUNDARY").map(ring).collect::<Result<_>>()?;
-                if !rings.is_empty() {
-                    out.push(Part::Surface(rings));
+fn is_geometry(e: &Element) -> bool {
+    matches!(e.name.as_str(), "COORD" | "POLYLINE" | "SURFACE")
+}
+
+/// Collects the geometry of an attribute, and tells whether it holds geometry and nothing else.
+fn collect(attribute: &Element, out: &mut Vec<Part>) -> Result<bool> {
+    for child in &attribute.children {
+        match child.name.as_str() {
+            "COORD" => out.push(Part::Point(coord(child)?)),
+            "POLYLINE" => out.extend(polylines(child)?.into_iter().map(Part::Line)),
+            "SURFACE" => {
+                // A clipped surface comes as several `CLIPPED` parts, each a polygon of its own.
+                for part in std::iter::once(child).chain(child.children.iter().filter(|c| c.name == "CLIPPED")) {
+                    let rings: Vec<Vec<Coord>> = part.children.iter().filter(|c| c.name == "BOUNDARY").map(ring).collect::<Result<_>>()?;
+                    if !rings.is_empty() {
+                        out.push(Part::Surface(rings));
+                    }
                 }
             }
-        }
-        _ if wraps_geometry(e) => {
-            for child in &e.children {
-                collect(child, out)?;
+            _ if is_structure(child) && !child.children.is_empty() => {
+                for inner in &child.children {
+                    if !collect(inner, out)? {
+                        return Ok(false);
+                    }
+                }
             }
+            _ => return Ok(false),
         }
-        _ => {}
     }
-    Ok(())
+    Ok(!attribute.children.is_empty())
 }
 
 /// The ring of a `BOUNDARY`, whose polylines are consecutive pieces of it.
 fn ring(boundary: &Element) -> Result<Vec<Coord>> {
     let mut ring: Vec<Coord> = Vec::new();
     for line in boundary.children.iter().filter(|c| c.name == "POLYLINE") {
-        let piece = polyline(line)?;
-        if ring.last().is_some_and(|end| !same(end, &piece[0])) {
-            return Err(invalid("the polylines of a BOUNDARY do not connect"));
+        for piece in polylines(line)? {
+            if ring.last().is_some_and(|end| !same(end, &piece[0])) {
+                return Err(invalid("the polylines of a BOUNDARY do not connect"));
+            }
+            let skip = usize::from(!ring.is_empty());
+            ring.extend(piece.into_iter().skip(skip));
         }
-        let skip = usize::from(!ring.is_empty());
-        ring.extend(piece.into_iter().skip(skip));
     }
     if ring.len() < 4 || !same(&ring[0], &ring[ring.len() - 1]) {
         return Err(invalid("a BOUNDARY does not close into a ring"));
     }
     let first = &ring[0];
-    // In 3D: a vertical wall encloses an area although its points are in a line seen from above.
-    let from_first = |p: &Coord| [p.x - first.x, p.y - first.y, p.z.unwrap_or(0.0) - first.z.unwrap_or(0.0)];
-    let spans_area = ring.iter().map(from_first).find(|a| a.iter().any(|v| *v != 0.0)).is_some_and(|a| {
-        ring.iter().map(from_first).any(|b| a[1] * b[2] != a[2] * b[1] || a[2] * b[0] != a[0] * b[2] || a[0] * b[1] != a[1] * b[0])
-    });
-    if !spans_area {
-        return Err(invalid("a BOUNDARY encloses no area"));
+    let second = ring.iter().find(|p| !same(p, first));
+    if second.is_none_or(|second| ring.iter().all(|p| same(p, first) || same(p, second))) {
+        return Err(invalid("a BOUNDARY needs at least 3 different positions"));
     }
     Ok(ring)
 }
@@ -313,7 +354,17 @@ fn coord(e: &Element) -> Result<Coord> {
     })
 }
 
-fn polyline(e: &Element) -> Result<Vec<Coord>> {
+/// The lines of a `POLYLINE`: one, or one for each of its `CLIPPED` parts.
+fn polylines(e: &Element) -> Result<Vec<Vec<Coord>>> {
+    let clipped: Vec<&Element> = e.children.iter().filter(|c| c.name == "CLIPPED").collect();
+    if clipped.is_empty() {
+        return Ok(vec![segments(e)?]);
+    }
+    clipped.into_iter().map(segments).collect()
+}
+
+/// The vertices of a segment sequence.
+fn segments(e: &Element) -> Result<Vec<Coord>> {
     let points: Vec<Coord> = e
         .children
         .iter()
@@ -321,11 +372,11 @@ fn polyline(e: &Element) -> Result<Vec<Coord>> {
         .map(|c| match c.name.as_str() {
             "COORD" => coord(c),
             "ARC" => Err(invalid("ARC segments are not supported")),
-            other => Err(invalid(format!("unexpected {other} in POLYLINE"))),
+            other => Err(invalid(format!("unsupported line segment: {other}"))),
         })
         .collect::<Result<_>>()?;
-    if points.iter().all(|p| same(p, &points[0])) {
-        return Err(invalid("a POLYLINE needs at least 2 different points"));
+    if points.len() < 2 {
+        return Err(invalid("a POLYLINE needs at least 2 points"));
     }
     Ok(points)
 }
@@ -358,47 +409,69 @@ fn combine(parts: Vec<Part>) -> Geometry {
     if geometries.len() == 1 { geometries.remove(0) } else { Geometry::GeometryCollection(geometries) }
 }
 
-/// The value of an element without children: the identifier it refers to, or its text.
-fn scalar(e: &Element) -> &str {
-    e.attr("REF").or_else(|| e.attr("OID")).unwrap_or(&e.text)
+fn string(s: &str) -> Value {
+    Value::String(s.to_string())
 }
 
-/// An element as JSON. Without children it is its [`scalar`] value, or an object holding its `TID`
-/// when that is all it has. With children it is an object, repeated children becoming a list;
-/// structures of different types listed together become an array of one-key objects, which keeps
-/// their order.
-fn to_json(e: &Element) -> Value {
+/// The value of an attribute or of an embedded role (manual 3.3.9 and 3.3.11).
+fn value(e: &Element) -> Result<Value> {
+    if let Some(reference) = e.attr("REF") {
+        let (bid, position) = (e.attr("BID"), e.attr("ORDER_POS"));
+        if bid.is_none() && position.is_none() && e.children.is_empty() {
+            return Ok(string(reference));
+        }
+        let mut map = Map::from_iter([("REF".to_string(), string(reference))]);
+        map.extend(bid.map(|v| ("BID".to_string(), string(v))));
+        map.extend(position.map(|v| ("ORDER_POS".to_string(), string(v))));
+        for link in &e.children {
+            map.insert(link.name.clone(), structure(link)?);
+        }
+        return Ok(Value::Object(map));
+    }
+    match e.children.as_slice() {
+        [] => Ok(string(e.attr("OID").unwrap_or(&e.text))),
+        [blackbox] if blackbox.name == "BINBLBOX" => Ok(string(&blackbox.text)),
+        all if all.iter().all(is_structure) => {
+            let member = |s: &Element| Ok(Value::Object(Map::from_iter([(s.name.clone(), structure(s)?)])));
+            Ok(Value::Array(all.iter().map(member).collect::<Result<_>>()?))
+        }
+        all if all.iter().all(is_geometry) => Ok(raw(e)),
+        _ => Err(invalid(format!("the content of {} is not an XTF attribute value", e.name))),
+    }
+}
+
+/// A structure value as an object of its attributes.
+fn structure(e: &Element) -> Result<Value> {
+    let mut map = Map::new();
+    for attribute in &e.children {
+        insert(&mut map, attribute)?;
+    }
+    Ok(Value::Object(map))
+}
+
+/// Adds an attribute to those of its object or structure. A `BAG` or `LIST` is one element holding
+/// its structures (manual 3.3.11.10), but files in use also repeat the element: their members join.
+fn insert(map: &mut Map<String, Value>, attribute: &Element) -> Result<()> {
+    let value = value(attribute)?;
+    match (map.get_mut(&attribute.name), value) {
+        (None, value) => {
+            map.insert(attribute.name.clone(), value);
+        }
+        (Some(Value::Array(list)), Value::Array(more)) => list.extend(more),
+        _ => return Err(invalid(format!("{} appears twice", attribute.name))),
+    }
+    Ok(())
+}
+
+/// A geometry that is not the layer's, element by element: each child name holds an array.
+fn raw(e: &Element) -> Value {
     if e.children.is_empty() {
-        return match e.attr("TID") {
-            Some(tid) if scalar(e).is_empty() => Value::Object(Map::from_iter([("TID".to_string(), Value::String(tid.to_string()))])),
-            _ => Value::String(scalar(e).to_string()),
-        };
+        return string(&e.text);
     }
     let mut map = Map::new();
-    for key in ["TID", "BID", "OID", "REF", "ORDER_POS"] {
-        if let Some(value) = e.attr(key) {
-            map.insert(key.to_string(), Value::String(value.to_string()));
-        }
-    }
-    let names: HashSet<&str> = e.children.iter().map(|c| c.name.as_str()).collect();
-    // Qualified names (`Model.Struct`) are the members of a list; plain ones are attributes.
-    if names.len() > 1 && names.iter().all(|n| n.contains('.')) {
-        let member = |c: &Element| Value::Object(Map::from_iter([(c.name.clone(), to_json(c))]));
-        return Value::Array(e.children.iter().map(member).collect());
-    }
-    // A child's value may itself be a list, so what has become a list here is remembered.
-    let mut lists = HashSet::new();
     for child in &e.children {
-        let value = to_json(child);
-        match map.get_mut(&child.name) {
-            None => {
-                map.insert(child.name.clone(), value);
-            }
-            Some(Value::Array(list)) if lists.contains(child.name.as_str()) => list.push(value),
-            Some(first) => {
-                *first = Value::Array(vec![first.take(), value]);
-                lists.insert(child.name.as_str());
-            }
+        if let Value::Array(list) = map.entry(child.name.clone()).or_insert_with(|| Value::Array(Vec::new())) {
+            list.push(raw(child));
         }
     }
     Value::Object(map)
@@ -414,7 +487,7 @@ mod tests {
 <M.T.Predio TID="a1">
   <Numero>001</Numero>
   <Propietario REF="p1"/>
-  <Direccion><M.Ext><Via>Calle 1</Via><Via>Calle 2</Via></M.Ext></Direccion>
+  <Direccion><M.Ext><Via>Calle 1</Via></M.Ext><M.Ext><Via>Calle 2</Via></M.Ext></Direccion>
   <Geometria><ISO.GM_MultiSurface3D><geometry><ISO.GM_Surface3DListValue><value><SURFACE>
     <BOUNDARY><POLYLINE><COORD><C1>0</C1><C2>0</C2><C3>5</C3></COORD><COORD><C1>10</C1><C2>0</C2><C3>5</C3></COORD>
       <COORD><C1>10</C1><C2>10</C2><C3>5</C3></COORD><COORD><C1>0</C1><C2>0</C2><C3>5</C3></COORD></POLYLINE></BOUNDARY>
@@ -434,7 +507,7 @@ mod tests {
         assert_eq!(names, ["TID", "Numero", "Propietario", "Direccion"]);
         let row = &predio.features[0];
         assert_eq!(row.attributes[2], FieldValue::Text("p1".into()));
-        assert_eq!(row.attributes[3], FieldValue::Text(r#"{"M.Ext":{"Via":["Calle 1","Calle 2"]}}"#.into()));
+        assert_eq!(row.attributes[3], FieldValue::Text(r#"[{"M.Ext":{"Via":"Calle 1"}},{"M.Ext":{"Via":"Calle 2"}}]"#.into()));
         let Some(Geometry::MultiPolygon(polygons)) = &row.geometry else { panic!("expected a MultiPolygon") };
         assert_eq!(polygons.len(), 1);
         assert_eq!(polygons[0].0.0.len(), 3, "the closing vertex is dropped");
@@ -491,11 +564,15 @@ mod tests {
     }
 
     #[test]
-    fn xtf_is_recognised_by_its_transfer_root_not_by_a_mention_of_the_namespace() {
+    fn xtf_is_recognised_by_its_2_3_transfer_root() {
         assert!(looks_like(data("").as_bytes()));
-        assert!(looks_like(b"<?xml version=\"1.0\"?>\n<TRANSFER xmlns=\"http://www.interlis.ch/INTERLIS2.3\">"));
+        assert!(looks_like(b"\xef\xbb\xbf<?xml version=\"1.0\"?>\n<TRANSFER xmlns=\"http://www.interlis.ch/INTERLIS2.3\">"));
+        let late = format!("<!--{}-->{}", " ".repeat(10_000), data(""));
+        assert!(looks_like(late.as_bytes()), "the root may come after a long comment");
+        assert!(!looks_like(b"<TRANSFER xmlns=\"http://www.interlis.ch/xtf/2.4/INTERLIS\">"));
+        assert!(!looks_like(b"<TRANSFER xmlns=\"http://www.interlis.ch/INTERLIS2.2\">"));
         assert!(!looks_like(b"<?xml version=\"1.0\"?><!-- http://www.interlis.ch/INTERLIS2.3 --><gml:FeatureCollection/>"));
-        assert!(!looks_like(b"<gpx version=\"1.1\"/>"));
+        assert!(!looks_like(b"{\"type\": \"FeatureCollection\"}"));
     }
 
     fn text(layer: &Layer, field: &str, row: usize) -> String {
@@ -505,27 +582,60 @@ mod tests {
     }
 
     #[test]
-    fn xtf_identifiers_spaces_and_list_order_survive() {
+    fn xtf_values_have_one_json_shape() {
         let xtf = data(concat!(
-            r#"<M.T.A TID="1"><R REF="p1"/><O OID="o1"/><N>  Ana  </N><S><M.S TID="s1"><V> x </V></M.S></S>"#,
-            r#"<E REF="p2"><Note>n</Note></E><L><M.A><V>1</V></M.A><M.B><V>2</V></M.B><M.A><V>3</V></M.A></L></M.T.A>"#,
-            r#"<M.T.A TID="2"><R REF="p3"><Note>m</Note></R></M.T.A>"#
+            r#"<M.T.A TID="1"><R REF="p1"/><O OID="o1"/><N>  Ana  </N><S><M.S><V> x </V></M.S></S>"#,
+            r#"<E REF="p2"><M.T.As><Note>n</Note></M.T.As></E><B><BINBLBOX>QUJD</BINBLBOX></B>"#,
+            r#"<L><M.A><V>1</V></M.A><M.B><Q REF="q" BID="b2" ORDER_POS="1"/></M.B></L></M.T.A>"#,
+            r#"<M.T.A TID="2"><R REF="p3" BID="b2"/></M.T.A>"#
         ));
         let layers = parse(xtf.as_bytes()).unwrap();
         let a = &layers[0];
         assert_eq!(text(a, "R", 0), r#""p1""#, "a plain value in a Json column is a JSON string");
-        assert_eq!(text(a, "R", 1), r#"{"REF":"p3","Note":"m"}"#);
+        assert_eq!(text(a, "R", 1), r#"{"REF":"p3","BID":"b2"}"#);
         assert_eq!(text(a, "O", 0), "o1");
         assert_eq!(text(a, "N", 0), "  Ana  ");
-        let mixed = data(r#"<M.T.A TID="1"><S><Via>A</Via><Via>B</Via><Numero>3</Numero></S></M.T.A>"#);
-        assert_eq!(text(&parse(mixed.as_bytes()).unwrap()[0], "S", 0), r#"{"Via":["A","B"],"Numero":"3"}"#);
-        let lists = "<L><M.A><V>1</V></M.A><M.B><V>2</V></M.B></L>";
-        let twice = data(&format!(r#"<M.T.A TID="1"><S>{lists}{lists}</S></M.T.A>"#));
-        let one = r#"[{"M.A":{"V":"1"}},{"M.B":{"V":"2"}}]"#;
-        assert_eq!(text(&parse(twice.as_bytes()).unwrap()[0], "S", 0), format!(r#"{{"L":[{one},{one}]}}"#));
-        assert_eq!(text(a, "S", 0), r#"{"M.S":{"TID":"s1","V":" x "}}"#);
-        assert_eq!(text(a, "E", 0), r#"{"REF":"p2","Note":"n"}"#);
-        assert_eq!(text(a, "L", 0), r#"[{"M.A":{"V":"1"}},{"M.B":{"V":"2"}},{"M.A":{"V":"3"}}]"#);
+        assert_eq!(text(a, "B", 0), "QUJD");
+        assert_eq!(text(a, "S", 0), r#"[{"M.S":{"V":" x "}}]"#);
+        let repeated = data(r#"<M.T.A TID="1"><L><M.A><V>1</V></M.A></L><L><M.A><V>2</V></M.A></L></M.T.A>"#);
+        assert_eq!(text(&parse(repeated.as_bytes()).unwrap()[0], "L", 0), r#"[{"M.A":{"V":"1"}},{"M.A":{"V":"2"}}]"#);
+        assert_eq!(text(a, "E", 0), r#"{"REF":"p2","M.T.As":{"Note":"n"}}"#);
+        assert_eq!(text(a, "L", 0), r#"[{"M.A":{"V":"1"}},{"M.B":{"Q":{"REF":"q","BID":"b2","ORDER_POS":"1"}}}]"#);
+    }
+
+    #[test]
+    fn xtf_geometry_is_one_attribute_and_a_structure_with_data_is_not_geometry() {
+        let point = |x: u8| format!("<COORD><C1>{x}</C1><C2>0</C2></COORD>");
+        let (one, two) = (point(1), point(2));
+        let xtf = data(&format!(
+            r#"<M.T.A TID="1"><P>{one}</P><Q>{two}</Q><S><M.S><G>{one}</G><V>x</V></M.S></S></M.T.A><M.T.A TID="2"><Q>{two}</Q></M.T.A>"#
+        ));
+        let layers = parse(xtf.as_bytes()).unwrap();
+        let a = &layers[0];
+        assert!(matches!(&a.features[0].geometry, Some(Geometry::Point(c)) if c.x == 1.0));
+        assert!(a.features[1].geometry.is_none(), "another attribute does not stand in for the geometry");
+        assert_eq!(text(a, "Q", 1), r#"{"COORD":[{"C1":["2"],"C2":["0"]}]}"#);
+        assert_eq!(text(a, "S", 0), r#"[{"M.S":{"G":{"COORD":[{"C1":["1"],"C2":["0"]}]},"V":"x"}}]"#);
+        let cut = "<CLIPPED><COORD><C1>0</C1><C2>0</C2></COORD><COORD><C1>1</C1><C2>0</C2></COORD></CLIPPED>";
+        let layers = parse(data(&format!(r#"<M.T.A TID="1"><G><POLYLINE>{cut}{cut}</POLYLINE></G></M.T.A>"#)).as_bytes()).unwrap();
+        assert!(matches!(&layers[0].features[0].geometry, Some(Geometry::MultiLineString(l)) if l.len() == 2));
+    }
+
+    #[test]
+    fn xtf_changes_and_content_outside_the_coding_are_refused() {
+        for body in [
+            r#"<DELETE TID="1"/>"#,
+            r#"<SETORDERPOS TID="1"/>"#,
+            r#"<M.T.A TID="1" OPERATION="DELETE"/>"#,
+            r#"<M.T.A TID="1"><N>x</N><N>y</N></M.T.A>"#,
+            r#"<M.T.A TID="1"><S><M.S><V>x</V><V>y</V></M.S></S></M.T.A>"#,
+            r#"<M.T.A TID="1"><S><V>x</V></S></M.T.A>"#,
+            r#"<M.T.A TID="1"><B><XMLBLBOX><a/></XMLBLBOX></B></M.T.A>"#,
+        ] {
+            assert!(parse(data(body).as_bytes()).is_err(), "{body}");
+        }
+        let update = data(r#"<M.T.A TID="1"/>"#).replace("<M.T>", r#"<M.T KIND="UPDATE">"#);
+        assert!(parse(update.as_bytes()).is_err());
     }
 
     #[test]
@@ -539,7 +649,7 @@ mod tests {
         assert_eq!(polygons.len(), 2);
         let refused = |lines: String| assert!(parse(surface(&format!("<BOUNDARY>{lines}</BOUNDARY>")).as_bytes()).is_err(), "{lines}");
         refused(line(&square([(0., 0.), (1., 0.), (1., 1.), (0., 1.)])));
-        refused(line(&square([(0., 0.), (1., 0.), (2., 0.), (0., 0.)])));
+        refused(line(&square([(0., 0.), (1., 0.), (0., 0.), (0., 0.)])));
         refused(line(&square([(0., 0.), (0., 0.), (0., 0.), (0., 0.)])));
         let wall: String = [(0, 0), (10, 0), (10, 5), (0, 5), (0, 0)]
             .iter()
@@ -562,6 +672,11 @@ mod tests {
 
     #[test]
     fn xtf_reads_from_memory_as_from_a_path() {
+        let file = std::env::temp_dir().join(format!("terrio-interlis-{}.xtf", std::process::id()));
+        std::fs::write(&file, XTF).unwrap();
+        let from_path = read(file.to_str().unwrap());
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(from_path.unwrap().len(), 2);
         assert_eq!(read_bytes(XTF.as_bytes()).unwrap().len(), 2);
         assert!(check_size(super::super::citygml::MAX_INPUT_BYTES).is_ok());
         assert!(matches!(check_size(super::super::citygml::MAX_INPUT_BYTES + 1), Err(Error::ResourceLimit(_))));
@@ -569,7 +684,7 @@ mod tests {
 
     #[test]
     fn xtf_arc_segments_are_refused() {
-        let xtf = r#"<TRANSFER><DATASECTION><M.T><M.T.A TID="1"><G><SURFACE><BOUNDARY><POLYLINE><ARC/></POLYLINE></BOUNDARY></SURFACE></G></M.T.A></M.T></DATASECTION></TRANSFER>"#;
+        let xtf = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T><M.T.A TID="1"><G><SURFACE><BOUNDARY><POLYLINE><ARC/></POLYLINE></BOUNDARY></SURFACE></G></M.T.A></M.T></DATASECTION></TRANSFER>"#;
         assert!(parse(xtf.as_bytes()).is_err());
     }
 }
