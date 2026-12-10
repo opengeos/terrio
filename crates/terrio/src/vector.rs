@@ -95,16 +95,13 @@ pub fn geometry_has_z(g: &Geometry) -> bool {
     }
 }
 
-/// Whether a geometry has measures.
-pub fn geometry_has_m(g: &Geometry) -> bool {
-    geometry_dims(g).1
-}
-
 /// Encodes a geometry as little-endian ISO WKB (OGC 06-103r4), preserving Z and M dimensions.
 ///
 /// Unlike [`wbvector::Geometry::to_wkb`], which writes only 2D and Z geometries, this writes
 /// ISO measured (`2001..=2007`) and ZM (`3001..=3007`) types as well, closes polygon rings on
-/// spatial mismatch (X, Y, Z), and encodes empty polygons with zero rings.
+/// spatial mismatch (X, Y, Z), and encodes empty polygons with zero rings. Absent Z or M
+/// ordinates within a mixed-dimension geometry are written as `0.0`, matching GeoPackage and
+/// FlatGeobuf encoding.
 pub fn to_wkb(g: &Geometry) -> Vec<u8> {
     crate::drivers::vector::wkb::to_wkb(g)
 }
@@ -551,7 +548,27 @@ mod tests {
             let mut layer = Layer::new("pts");
             layer.add_feature(Some(Geometry::Point(Coord { x: 1.0, y: 2.0, z: z.then_some(3.0), m: m.then_some(7.0) })), &[]).unwrap();
             assert_eq!(geometry_type_name(&layer), format!("Point{suffix}"));
-            assert_eq!(geometry_has_m(layer.features[0].geometry.as_ref().unwrap()), m);
+            assert_eq!(geometry_dims(layer.features[0].geometry.as_ref().unwrap()), (z, m));
         }
+
+        // Mixed-dimension vertices where the first coordinate lacks Z or M still report Z/M,
+        // matching the ISO WKB and GeoPackage encoders.
+        let mut mixed_z = Layer::new("poly_z");
+        mixed_z
+            .add_feature(
+                Some(Geometry::Polygon {
+                    exterior: open_ring(vec![Coord::xy(0.0, 0.0), Coord::xyz(1.0, 0.0, 5.0), Coord::xy(0.0, 1.0), Coord::xy(0.0, 0.0)]),
+                    interiors: vec![],
+                }),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(geometry_type_name(&mixed_z), "Polygon Z");
+
+        let mut mixed_m = Layer::new("line_m");
+        mixed_m
+            .add_feature(Some(Geometry::LineString(vec![Coord::xy(0.0, 0.0), Coord { x: 1.0, y: 1.0, z: None, m: Some(4.0) }])), &[])
+            .unwrap();
+        assert_eq!(geometry_type_name(&mixed_m), "LineString M");
     }
 }

@@ -686,15 +686,42 @@ fn summarize_layer(db: &Db, c: &Content, path: &str, json_columns: &JsonColumns)
     let layer = crate::dataset::fix_layer(layer, path, crate::formats::VectorDriver::GPKG);
 
     // As `ogrinfo -so` does: the feature count GDAL keeps in `gpkg_ogr_contents`, the extent of
-    // `gpkg_contents` and the declared geometry type, without reading the features. Each falls
-    // back to the features when the file doesn't have it.
+    // `gpkg_contents` and the declared geometry type, without reading the whole table. Optional Z
+    // or M flags (`2` or absent) sample at most the first 100 present geometries via
+    // `visit_table_rows`, keeping the stored count and extent.
     let stored_count = stored_feature_count(db, &c.name)?;
     let stored_extent = stored_extent(db, &c.name)?;
-    let declared = layer.geom_type.filter(|_| matches!(z_flag, Some(0 | 1)) && matches!(m_flag, Some(0 | 1)));
-    if let (Some(feature_count), Some(t)) = (stored_count, declared)
+    if let (Some(feature_count), Some(t)) = (stored_count, layer.geom_type)
         && (stored_extent.is_some() || feature_count == 0)
     {
-        let geometry_type = crate::vector::geometry_type_name_of(Some(t), std::iter::empty(), z_flag == Some(1), m_flag == Some(1));
+        let (mut has_z, mut has_m) = (z_flag == Some(1), m_flag == Some(1));
+        let need_z = !matches!(z_flag, Some(0 | 1));
+        let need_m = !matches!(m_flag, Some(0 | 1));
+        if (need_z || need_m)
+            && feature_count > 0
+            && let Some(geom_col) = geom_col
+        {
+            let mut sampled = 0usize;
+            db.visit_table_rows(&c.name, None, 0, None, &mut |_, row| {
+                if let Some(b) = row.blob(geom_col)?
+                    && let Some(g) = decode_geometry(b)
+                {
+                    let (z, m) = crate::vector::geometry_dims(&g);
+                    if need_z {
+                        has_z |= z;
+                    }
+                    if need_m {
+                        has_m |= m;
+                    }
+                    sampled += 1;
+                    if sampled >= 100 || ((!need_z || has_z) && (!need_m || has_m)) {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })?;
+        }
+        let geometry_type = crate::vector::geometry_type_name_of(Some(t), std::iter::empty(), has_z, has_m);
         return Ok(LayerSummary { layer, feature_count, geometry_type, extent: stored_extent });
     }
     let rows = db.raw_rows(&c.name)?;
@@ -1286,17 +1313,28 @@ mod tests {
         let mut pts_zm = Layer::new("pts_zm").with_epsg(4326);
         pts_zm.add_feature(Some(Geometry::Point(Coord { x: 1.0, y: 2.0, z: Some(3.0), m: Some(7.0) })), &[]).unwrap();
         let mut pts_opt_m = Layer::new("pts_opt_m").with_epsg(4326);
+        // Leading null geometries do not count toward the 100-geometry dimension sample.
+        for _ in 0..105 {
+            pts_opt_m.add_feature(None, &[]).unwrap();
+        }
         pts_opt_m.add_feature(Some(Geometry::Point(Coord { x: 1.0, y: 2.0, z: None, m: Some(7.0) })), &[]).unwrap();
         pts_opt_m.add_feature(Some(Geometry::point(3.0, 4.0)), &[]).unwrap();
+        let mut pts_late_m = Layer::new("pts_late_m").with_epsg(4326);
+        for i in 0..105 {
+            pts_late_m.add_feature(Some(Geometry::point(i as f64, 0.0)), &[]).unwrap();
+        }
+        pts_late_m.add_feature(Some(Geometry::Point(Coord { x: 105.0, y: 0.0, z: None, m: Some(9.0) })), &[]).unwrap();
         let m_path = dir.path().join("measured.gpkg");
-        std::fs::write(&m_path, super::super::geopackage::to_bytes(&[pts_m, pts_zm, pts_opt_m]).unwrap()).unwrap();
+        std::fs::write(&m_path, super::super::geopackage::to_bytes(&[pts_m, pts_zm, pts_opt_m, pts_late_m]).unwrap()).unwrap();
         let m_path = m_path.to_str().unwrap();
         let m_read =
             crate::dataset::finish_vector(super::read(m_path, &Default::default()).unwrap(), m_path, crate::formats::VectorDriver::GPKG);
         let (m_summaries, _) = summarize(m_path).unwrap().unwrap();
         let got: Vec<&str> = m_summaries.iter().map(|s| s.geometry_type.as_str()).collect();
-        assert_eq!(got, ["Point M", "Point ZM", "Point M"]);
+        assert_eq!(got, ["Point M", "Point ZM", "Point M", "Point"]);
         for (s, l) in m_summaries.iter().zip(&m_read.layers) {
+            assert_eq!(s.feature_count, l.len());
+            assert_eq!(s.extent, crate::vector::layer_extent(l));
             assert_eq!(s.geometry_type, crate::vector::geometry_type_name(l));
         }
     }

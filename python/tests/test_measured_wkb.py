@@ -173,16 +173,24 @@ MEASURED_SHAPEFILE_CASES = [
 
 def _arrow_wkb_list(pa, arrow_source):
     """Reads the WKB binary column from an Arrow table/stream source without extension wrapping."""
-    for name in ("wkb", "point", "linestring", "polygon", "multipoint"):
-        try:
-            pa.unregister_extension_type(f"geoarrow.{name}")
-        except (KeyError, pa.ArrowKeyError):
-            pass
+    try:
+        pa.unregister_extension_type("geoarrow.wkb")
+    except KeyError:
+        pass
     if isinstance(arrow_source, terrio.FeatureStream):
         table = pa.RecordBatchReader.from_stream(arrow_source).read_all()
     else:
         table = pa.table(arrow_source)
     return table.column("geometry").to_pylist()
+
+
+def _shapely_supports_measured_wkb(shapely) -> bool:
+    """Measured WKB/WKT and `has_m` require Shapely 2.1+ with GEOS 3.12+."""
+    parts = []
+    for token in shapely.__version__.split(".")[:2]:
+        digits = "".join(ch for ch in token if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts) >= (2, 1) and shapely.geos_version >= (3, 12, 0)
 
 
 @pytest.mark.parametrize(
@@ -222,11 +230,11 @@ def test_measured_shapefile_arrow_and_geopandas(
     tmp_path, label, shape_type, content, expected_type, expected_wkt
 ):
     pa = pytest.importorskip("pyarrow")
-    gpd = pytest.importorskip("geopandas")
 
     shp = _write_shapefile(tmp_path, label, shape_type, content)
     layer = terrio.open_vector(str(shp)).layers[0]
     expected_wkb = layer.to_wkb()[0]
+    assert _wkb_to_wkt(expected_wkb)[0] == expected_wkt
 
     # Default WKB Arrow export and open_stream Arrow PyCapsule export.
     arrow_wkb = _arrow_wkb_list(pa, layer.to_arrow())
@@ -239,12 +247,18 @@ def test_measured_shapefile_arrow_and_geopandas(
     assert back.geometry_type == expected_type
     assert back.to_wkb() == [expected_wkb]
 
-    # GeoDataFrame via to_geopandas() and via GeoDataFrame.from_arrow().
+    # GeoDataFrame via to_geopandas() and via GeoDataFrame.from_arrow() when Shapely/GEOS
+    # supports measured WKB.
+    gpd = pytest.importorskip("geopandas")
+    shapely = pytest.importorskip("shapely")
+    if not _shapely_supports_measured_wkb(shapely):
+        pytest.skip("measured WKB consumer checks require Shapely >= 2.1 and GEOS >= 3.12")
+
     gdf = layer.to_geopandas()
-    assert _wkb_to_wkt(expected_wkb)[0] == expected_wkt
-    assert gdf.geometry.iloc[0].has_m
-    assert gdf.geometry.iloc[0].has_z == ("Z" in expected_type)
-    assert gdf.geometry.iloc[0].wkt == expected_wkt
+    geom = gdf.geometry.iloc[0]
+    assert geom.has_m
+    assert geom.has_z == ("Z" in expected_type)
+    assert geom.wkt == expected_wkt
 
     gdf_arrow = gpd.GeoDataFrame.from_arrow(layer.to_arrow())
     assert gdf_arrow.geometry.iloc[0].wkt == expected_wkt
@@ -293,7 +307,6 @@ def test_unmeasured_z_shapefiles_stay_z_not_zm(tmp_path):
 
 def test_empty_and_mixed_collection_wkb_round_trip():
     pa = pytest.importorskip("pyarrow")
-    shapely = pytest.importorskip("shapely")
 
     # Build ISO WKB for empty geometries, measured multi-part geometries, and mixed collections.
     p_m = struct.pack("<BI3d", 1, 2001, 1.0, 2.0, 7.0)
@@ -330,8 +343,8 @@ def test_empty_and_mixed_collection_wkb_round_trip():
     layer = terrio.from_arrow(tbl, name="mixed")
     out = layer.to_wkb()
     assert out == inputs
+    assert out[-1] is None
 
-    # Verify Shapely reads every non-null output back with exact WKT.
     expected_wkts = [
         "MULTILINESTRING M ((0 0 1, 1 2 2))",
         "MULTIPOLYGON M (((0 0 1, 1 0 2, 0 1 3, 0 0 9)))",
@@ -341,5 +354,10 @@ def test_empty_and_mixed_collection_wkb_round_trip():
         "GEOMETRYCOLLECTION EMPTY",
     ]
     for wkb, expected in zip(out[:-1], expected_wkts, strict=True):
+        assert _wkb_to_wkt(wkb)[0] == expected
+
+    shapely = pytest.importorskip("shapely")
+    if not _shapely_supports_measured_wkb(shapely):
+        pytest.skip("measured WKB consumer checks require Shapely >= 2.1 and GEOS >= 3.12")
+    for wkb, expected in zip(out[:-1], expected_wkts, strict=True):
         assert shapely.from_wkb(wkb).wkt == expected
-    assert out[-1] is None
