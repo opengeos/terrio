@@ -64,15 +64,18 @@ pub(crate) struct Image {
     pub data: Vec<u8>,
 }
 
-/// How the components of a three-component image are delivered.
+/// How the components of a multi-component image are delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Color {
     /// As coded (libjpeg's `JCS_UNKNOWN` output, as libtiff asks for RGB TIFFs).
     Raw,
     /// Converted from YCbCr to RGB.
     Rgb,
-    /// RGB, from YCbCr when the stream's markers and component identifiers say so, as libjpeg
-    /// decides (`jdapimin.c`: a JFIF marker, an Adobe marker's transform, identifiers 1, 2, 3).
+    /// Converted from Adobe YCCK to CMYK.
+    Cmyk,
+    /// RGB (from YCbCr) for 3-component streams or CMYK (from YCCK) for 4-component streams when
+    /// the stream's markers and component identifiers say so, as libjpeg decides (`jdapimin.c`:
+    /// a JFIF marker, an Adobe marker's transform, identifiers 1, 2, 3).
     Auto,
 }
 

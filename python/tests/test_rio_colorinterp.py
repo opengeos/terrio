@@ -267,7 +267,6 @@ def _case(driver, extension, count, dtype="uint8", **options):
         _case("JP2", "jp2", 5),
         _case("JP2", "jp2", 4, alpha="yes"),
         _case("JPEG", "jpg", 1),
-        _case("JPEG", "jpg", 3),
         _case("JPEG", "jpg", 3, photometric="minisblack"),
         _case("PNG", "png", 2),
         _case("PNG", "png", 3, photometric="minisblack"),

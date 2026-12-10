@@ -70,3 +70,41 @@ def test_rgb_jpeg_shutil_copy_matches_gdal(tmp_path, options):
                 "blue",
             ]
         )
+
+
+def test_cmyk_jpeg_read_and_shutil_copy_keep_cmyk_roles(tmp_path):
+    """A 4-band CMYK JPEG (exposed as 4 bands by terrio, matching GDAL with GDAL_JPEG_TO_RGB=NO)
+    keeps cyan, magenta, yellow, black through `terrio.rio.open` and `shutil.copy` to GTiff/COG."""
+    height, width = 32, 32
+    y, x = np.mgrid[0:height, 0:width]
+    cmyk = np.stack(
+        [
+            (x * 7) % 256,
+            (y * 7) % 256,
+            ((x + y) * 5) % 256,
+            np.full((height, width), 40),
+        ]
+    ).astype("uint8")
+    src = tmp_path / "cmyk.jpg"
+    with rasterio.open(
+        src,
+        "w",
+        driver="JPEG",
+        width=width,
+        height=height,
+        count=4,
+        dtype="uint8",
+        transform=from_origin(0, height, 1, 1),
+    ) as dst:
+        dst.write(cmyk)
+
+    want = ["cyan", "magenta", "yellow", "black"]
+    with rasterio.Env(GDAL_JPEG_TO_RGB="NO"):
+        with rasterio.open(src) as g, terrio.rio.open(src) as t:
+            assert [c.name for c in t.colorinterp] == [c.name for c in g.colorinterp] == want
+
+    for name, options in (("cmyk.tif", {"driver": "GTiff"}), ("cmyk-cog.tif", {"driver": "COG"})):
+        out = tmp_path / name
+        terrio.rio.shutil.copy(src, out, **options)
+        with terrio.rio.open(out) as t:
+            assert [c.name for c in t.colorinterp] == want, name
