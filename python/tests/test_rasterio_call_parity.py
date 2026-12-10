@@ -5,6 +5,8 @@ cover the Python glue no Rust test sees, and compare with rasterio where it is i
 """
 
 import http.server
+import shutil
+import struct
 import threading
 import warnings
 from pathlib import Path
@@ -126,6 +128,136 @@ def test_driver_list_refuses_other_formats_without_opening_them(tmp_path):
             rio.io.DatasetReader(str(tmp_path / name), driver=["GTiff"])
     with rio.io.DatasetReader(str(tmp_path / "real.tif"), driver=["GTiff"]) as src:
         assert src.driver == "GTiff"
+
+
+def _imagine(cols=4, rows=4):
+    """An ERDAS Imagine file of one Byte layer in one uncompressed block (terrio writes none)."""
+    b = bytearray(2048)
+
+    def put(at, value):
+        b[at : at + len(value)] = value
+
+    put(0, b"EHFA_HEADER_TAG")
+    put(16, struct.pack("<I", 32))
+    put(40, struct.pack("<I", 100))
+    # Nodes: child and data pointers at +12, type at +88.
+    for at, child, data, kind in [
+        (100, 300, 0, b"root"),
+        (300, 500, 900, b"Eimg_Layer"),
+        (500, 0, 1000, b"Edms_State"),
+    ]:
+        put(at + 12, struct.pack("<2I", child, data))
+        put(at + 88, kind)
+    # The layer: width, height, layer type, pixel type 3 (Byte), block width and height.
+    put(900, struct.pack("<2IHH2I", cols, rows, 0, 3, cols, rows))
+    # One block entry: offset, size, valid, not compressed.
+    put(1000, struct.pack("<I", 1))
+    put(1014, struct.pack("<I", 1))
+    put(1024, struct.pack("<2I2H", 1500, cols * rows, 1, 0))
+    put(1500, bytes(range(cols * rows)))
+    return bytes(b)
+
+
+def _named(source, ext, folder):
+    """Copy a dataset terrio wrote in a folder of its own (a file with the files beside it, or a
+    directory) into `folder` under the name `data.<ext>`; `None` when a file beside it has that
+    name."""
+    folder.mkdir(parents=True)
+    target = folder / f"data.{ext}"
+    if source.is_dir():
+        shutil.copytree(source, target)
+        return target
+    for f in source.parent.iterdir():
+        if f == source:
+            continue
+        # `data.png.aux.xml` follows the dataset's name; `data.hdr` and `data.wld` its stem.
+        name = f.name
+        if name.startswith(source.name):
+            name = target.name + name[len(source.name) :]
+        if name == target.name:
+            return None
+        shutil.copyfile(f, folder / name)
+    shutil.copyfile(source, target)
+    return target
+
+
+def test_a_driver_list_takes_a_dataset_only_for_the_driver_it_opens_with(tmp_path):
+    """`check_drivers(path, [driver])` lets a dataset through only if terrio's readers open it with
+    that driver. Each raster format terrio writes (a file with the files beside it, or a
+    directory) and an Imagine file are given the name of every raster driver, as local files and
+    as zip archive members, and opened with `DatasetReader(path, driver=[driver])` and
+    `terrio.open_raster`: the derived matrix covers the readers that take a dataset by its content,
+    by a header beside it or by its layout whatever its name, such as an Imagine file, an ENVI
+    data file with its header or a Zarr store named `.tif`."""
+    canonical = terrio._terrio.canonical_driver_name
+    family = {"COG": "GTIFF"}
+    raster = [d for d in terrio.drivers() if d["kind"] == "raster"]
+    names = {}
+    for d in raster:
+        for ext in d["extensions"] if d["read"] else []:
+            names.setdefault(ext, d["name"])
+    sources = {"HFA": tmp_path / "sources" / "HFA" / "data.img"}
+    sources["HFA"].parent.mkdir(parents=True)
+    sources["HFA"].write_bytes(_imagine())
+    data = (np.arange(256) % 200).astype("uint8").reshape(16, 16)
+    for d in raster:
+        if not (d["write"] and d["extensions"]):
+            continue
+        path = tmp_path / "sources" / d["name"] / f"data.{d['extensions'][0]}"
+        path.parent.mkdir()
+        try:
+            with rio.open(
+                path,
+                "w",
+                driver=d["name"],
+                width=16,
+                height=16,
+                count=1,
+                dtype="uint8",
+                crs="EPSG:4326",
+                transform=rio.transform.from_bounds(0, 0, 1, 1, 16, 16),
+            ) as dst:
+                dst.write(data, 1)
+        except RasterioIOError:
+            continue  # A format that cannot hold this raster (WebP's bands, an SRTM tile's size).
+        # A file, a store's directory, or the files of a workspace (an Arc/Info grid's folder).
+        sources[d["name"]] = path if path.exists() else path.parent
+    assert sources["Zarr"].is_dir(), "a store's directory is among the datasets"
+    header = sources["ENVI"].parent / "data.hdr"
+    assert header.is_file(), "a header beside its data file is among the files copied"
+
+    def opened(path, driver):
+        drivers = []
+        try:
+            with rio.io.DatasetReader(path, driver=[driver]) as src:
+                drivers.append(src.driver)
+        except RasterioIOError:
+            pass
+        try:
+            drivers.append(terrio.open_raster(path).driver)
+        except terrio.TerrioError:
+            pass
+        return [canonical(d) for d in drivers]
+
+    taken = []
+    for source_name, source in sources.items():
+        for ext, driver in names.items():
+            folder = tmp_path / "named" / f"{source_name}-{ext}"
+            target = _named(source, ext, folder)
+            if target is None:
+                continue
+            archive = folder.with_suffix(".zip")
+            shutil.make_archive(str(folder), "zip", folder)
+            for path in [str(target), f"/vsizip/{archive}/{target.name}"]:
+                try:
+                    terrio.check_drivers(path, [driver])
+                except terrio.UnsupportedError:
+                    continue
+                for d in opened(path, driver):
+                    if family.get(d, d) != family.get(canonical(driver), canonical(driver)):
+                        where = path.replace(str(tmp_path), "")
+                        taken.append(f"{source_name} as {where} with {driver}: opened as {d}")
+    assert not taken, taken
 
 
 def test_empty_dir_ignores_sidecars(tmp_path):

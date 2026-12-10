@@ -758,14 +758,16 @@ fn allowed_by_every_kind(lists: &AllowLists) -> Option<Vec<String>> {
     Some(names)
 }
 
-/// What a dataset's name and its first bytes say its format is, as upper-case driver names.
+/// What a dataset's name and its content say its format is, as upper-case driver names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Identified {
     /// The drivers its name points to: a GDAL-style prefix (`STAC:`, `ZARR:`, `NETCDF:`...), a
     /// `.zarr` component, or its extension (several drivers may share one).
     pub by_name: Vec<String>,
-    /// The format its first bytes show, when they show one. Read from local files, and from remote
-    /// ones only when the name points to no driver.
+    /// The format its content shows, as terrio's readers find it whatever the name: the ENVI or
+    /// EHdr header beside a data file, its first bytes, an SRTM tile's name and size, or the Zarr
+    /// store a directory holds. Read from local files and archive members (as their extracted copy
+    /// is read), and from remote files only when the name points to no driver.
     pub by_content: Option<String>,
 }
 
@@ -776,33 +778,51 @@ pub fn identify(path: &str) -> Identified {
         Named::Prefix(driver) => return Identified { by_name: vec![driver.to_string()], by_content: None },
         Named::Name(location, by_name) => (location, by_name),
     };
-    let mut remote_len = None;
+    // The size of a remote file (as its first request gave it) or of an archive's member.
+    let mut len = None;
+    // The tests that look beyond a file's first bytes read an archive's member as its readers
+    // do, in the copy they extract: on a private copy of what those tests read.
+    let mut member_copy = None;
+    let mut name = location.file_name();
     let head = if location.is_local() {
         read_head_local(Path::new(trimmed))
     } else if matches!(location, crate::vfs::Location::Zip { .. }) {
-        // A member of an archive, local or remote: its first bytes, read from the archive.
-        crate::vfs::member_head(&location, 1024)
+        // A member of an archive, local or remote: read from the archive.
+        crate::vfs::member_probe(&location, 1024).and_then(|probe| {
+            member_copy = probe.copy;
+            probe.file.map(|file| {
+                (name, len) = (file.name, Some(file.len));
+                file.head
+            })
+        })
     } else if by_name.is_empty() {
         read_head_query(trimmed, &location).or_else(|| {
-            read_head_remote(&location).map(|(head, len)| {
-                remote_len = Some(len);
+            read_head_remote(&location).map(|(head, size)| {
+                len = Some(size);
                 head
             })
         })
     } else {
         None
     };
+    let local = if location.is_local() { Some(trimmed) } else { member_copy.as_ref().map(crate::vfs::LocalPath::as_str) };
+    // A data file with an ENVI or EHdr header beside it, which terrio's raw readers take by that
+    // header before anything its first bytes show.
+    let labelled = local.and_then(crate::drivers::labelled_raw_driver).map(|driver| canonical_driver_name(driver.name()));
     // An SRTM tile has no signature: its name and size are its content, as GDAL's SRTMHGT driver
-    // identifies it, and terrio reads it whatever driver its extension names (`.img`, HFA's). A
-    // remote file's size is the one its first request gave.
+    // identifies it, and terrio reads it whatever driver its extension names (`.img`, HFA's).
     let by_content = head.as_deref().and_then(|h| sniff_named(h, &by_name)).or_else(|| {
-        let tile = match remote_len {
-            Some(len) => crate::drivers::hgt::is_tile(&location.file_name(), len, head.as_deref().unwrap_or_default()),
+        let tile = match len {
+            Some(len) => crate::drivers::hgt::is_tile(&name, len, head.as_deref().unwrap_or_default()),
             None => location.is_local() && crate::drivers::hgt::is_hgt(Path::new(trimmed)),
         };
         tile.then_some("SRTMHGT")
     });
-    Identified { by_name, by_content: by_content.map(str::to_string) }
+    // A directory holding a Zarr store or array: terrio's Zarr reader takes it by this layout
+    // whatever its name.
+    #[cfg(feature = "zarr")]
+    let by_content = by_content.or_else(|| local.is_some_and(|p| crate::drivers::zarr::is_zarr(Path::new(p))).then_some("ZARR"));
+    Identified { by_name, by_content: labelled.or_else(|| by_content.map(str::to_string)) }
 }
 
 /// Identifies a dataset given as bytes by its name and its first bytes, as [`identify`] does a
@@ -962,7 +982,7 @@ fn read_head_remote(location: &crate::vfs::Location) -> Option<(Vec<u8>, u64)> {
 pub(crate) fn remote_may_be_vrt(path: &str) -> bool {
     let location = crate::vfs::Location::parse(path);
     let head = if matches!(location, crate::vfs::Location::Zip { .. }) {
-        crate::vfs::member_head(&location, 1024)
+        crate::vfs::member_probe(&location, 1024).and_then(|probe| probe.file).map(|file| file.head)
     } else {
         read_head_remote(&location).map(|(head, _)| head)
     };
@@ -1147,6 +1167,11 @@ pub fn sniff(head: &[u8]) -> Option<&'static str> {
     if starts(b"SQLite format 3\0") {
         return Some("GPKG");
     }
+    // An ERDAS Imagine file: terrio's Imagine reader takes a local file by this header whatever
+    // its name.
+    if starts(b"EHFA_HEADER_TAG") {
+        return Some("HFA");
+    }
     // OpenStreetMap PBF: a big-endian header length, then a header blob of type `OSMHeader`. Named
     // here so that `.pbf`, which also names ESRIPBF, is judged by what it holds.
     if let Some(length) = head.get(..4).and_then(|h| h.try_into().ok()).map(u32::from_be_bytes)
@@ -1222,6 +1247,9 @@ pub fn sniff(head: &[u8]) -> Option<&'static str> {
 
 /// Refuses `path` unless every driver its name points to — at least one of them, when several
 /// share its extension — and the format its content shows are in `allowed` (terrio or GDAL names).
+/// The content is what [`identify`] finds as terrio's readers find a format whatever the name: the
+/// ENVI or EHdr header beside a data file, its first bytes, an SRTM tile's name and size, or the
+/// Zarr store a directory holds, in a local file or an archive's member.
 /// A dataset whose format neither its name nor its content shows is refused: an allow-list fails
 /// closed. Nothing is opened with any driver.
 ///
@@ -1482,6 +1510,105 @@ mod allow_list_tests {
         assert!(check_drivers(&p, &["JP2OpenJPEG".to_string()]).is_err());
         let (_d, p) = temp("a.jp2", tiff);
         assert!(check_identified(&p, &identify(&p), &gtiff).is_err(), "the process-wide list keeps the name rule");
+    }
+
+    /// Catches a dataset that one of terrio's readers takes by its content or layout whatever its
+    /// name passing a list that leaves that reader's driver out: an Imagine file (by its header),
+    /// from a path and as bytes, a directory holding a Zarr array, and a data file with an ENVI or
+    /// EHdr header beside it, named for allowed drivers.
+    #[test]
+    fn a_format_a_reader_takes_whatever_its_name_is_identified_by_its_content() {
+        let mut imagine = b"EHFA_HEADER_TAG".to_vec();
+        imagine.resize(64, 0);
+        for (name, driver) in [("a.tif", "GTiff"), ("a.png", "PNG"), ("a.jpg", "JPEG"), ("a.img", "HFA")] {
+            let (_d, p) = temp(name, &imagine);
+            assert_eq!(identify(&p).by_content.as_deref(), Some("HFA"), "{name}");
+            assert_eq!(identify_bytes(name, &imagine).by_content.as_deref(), Some("HFA"), "{name} as bytes");
+            let refused = check_drivers(&p, &[driver.to_string()]);
+            if driver == "HFA" {
+                assert!(refused.is_ok(), "{name}: {refused:?}");
+            } else {
+                assert!(refused.unwrap_err().to_string().contains("holds HFA data"), "{name}");
+                assert!(check_drivers(&p, &[driver.to_string(), "HFA".to_string()]).is_ok(), "{name} with HFA allowed");
+            }
+        }
+        #[cfg(feature = "zarr")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            for (store, meta) in [("v2.tif", ".zarray"), ("group.tif", ".zgroup"), ("v3.png", "zarr.json")] {
+                let path = dir.path().join(store);
+                std::fs::create_dir(&path).unwrap();
+                std::fs::write(path.join(meta), "{}").unwrap();
+                let p = path.to_str().unwrap();
+                assert_eq!(identify(p).by_content.as_deref(), Some("ZARR"), "{store}");
+                let err = check_drivers(p, &["GTiff".to_string(), "PNG".to_string()]).unwrap_err().to_string();
+                assert!(err.contains("holds ZARR data"), "{store}: {err}");
+                assert!(check_drivers(p, &["GTiff".to_string(), "PNG".to_string(), "Zarr".to_string()]).is_ok(), "{store}");
+            }
+            // A directory that holds no store is not a format by its layout.
+            std::fs::create_dir(dir.path().join("plain.tif")).unwrap();
+            assert_eq!(identify(dir.path().join("plain.tif").to_str().unwrap()).by_content, None);
+        }
+        // A data file with an ENVI or EHdr header beside it, named for Imagine or for either
+        // labelled driver, is identified by that header.
+        let dir = tempfile::tempdir().unwrap();
+        for (header, labelled) in [(LABELLED_ENVI, "ENVI"), (LABELLED_EHDR, "EHDR")] {
+            for (name, driver) in [("a.img", "HFA"), ("a.dat", "ENVI"), ("a.bil", "EHdr")] {
+                let folder = dir.path().join(format!("{labelled}-{name}"));
+                std::fs::create_dir(&folder).unwrap();
+                std::fs::write(folder.join(name), [0u8; 4]).unwrap();
+                std::fs::write(folder.join("a.hdr"), header).unwrap();
+                let p = folder.join(name);
+                let p = p.to_str().unwrap();
+                assert_eq!(identify(p).by_content.as_deref(), Some(labelled), "{labelled} {name}");
+                let checked = check_drivers(p, &[driver.to_string()]);
+                assert_eq!(checked.is_ok(), canonical_driver_name(driver) == labelled, "{labelled} {name}: {checked:?}");
+            }
+        }
+    }
+
+    const LABELLED_ENVI: &[u8] = b"ENVI\nsamples = 2\nlines = 2\nbands = 1\ndata type = 1\n";
+    const LABELLED_EHDR: &[u8] = b"ncols 2\nnrows 2\nnbits 8\n";
+
+    /// Catches an archive's member that its readers take, once extracted, by a header beside it or
+    /// by its size or layout, whatever its name, passing a list that leaves their driver out: a
+    /// data file with an ENVI or EHdr header, an SRTM tile, and a directory holding a Zarr array.
+    /// The member is identified as its extracted copy is.
+    #[test]
+    fn an_archive_member_is_identified_as_its_extracted_copy_is() {
+        let tile = vec![0u8; 1201 * 1201 * 2];
+        let members: [(&str, &[u8]); 7] = [
+            ("d/a.img", &[0; 4]),
+            ("d/a.hdr", LABELLED_ENVI),
+            ("d/b.img", &[0; 4]),
+            ("d/b.hdr", LABELLED_EHDR),
+            ("N37W120.img", &tile),
+            ("s.tif/.zarray", b"{}"),
+            ("plain.img", &[0; 4]),
+        ];
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut buf);
+        for (name, bytes) in members {
+            zip.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+            std::io::Write::write_all(&mut zip, bytes).unwrap();
+        }
+        zip.finish().unwrap();
+        let (_d, archive) = temp("a.zip", &buf.into_inner());
+        for (member, content, driver) in [
+            ("d/a.img", Some("ENVI"), "HFA"),
+            ("d/b.img", Some("EHDR"), "HFA"),
+            ("N37W120.img", Some("SRTMHGT"), "HFA"),
+            ("s.tif", cfg!(feature = "zarr").then_some("ZARR"), "GTiff"),
+            ("plain.img", None, "HFA"),
+        ] {
+            let p = format!("/vsizip/{archive}/{member}");
+            assert_eq!(identify(&p).by_content.as_deref(), content, "{member}");
+            let checked = check_drivers(&p, &[driver.to_string()]);
+            match content {
+                Some(content) => assert!(checked.unwrap_err().to_string().contains(&format!("holds {content} data")), "{member}"),
+                None => assert!(checked.is_ok(), "{member}: {checked:?}"),
+            }
+        }
     }
 
     /// Finding 17: a member of a zip archive is identified by its content too, as a file is.

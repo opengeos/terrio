@@ -56,9 +56,12 @@ fn limited(message: impl std::fmt::Display) -> Error {
     Error::ResourceLimit(format!("Zarr: {message}"))
 }
 
+/// The metadata files at the root of a Zarr store (or array), one of which [`is_zarr`] requires.
+pub(crate) const ROOT_FILES: [&str; 3] = [".zgroup", ".zarray", "zarr.json"];
+
 /// Whether a directory is a Zarr store (or array).
 pub(crate) fn is_zarr(path: &Path) -> bool {
-    memfs::is_dir(path) && [".zgroup", ".zarray", "zarr.json"].iter().any(|f| memfs::is_file(&path.join(f)))
+    memfs::is_dir(path) && ROOT_FILES.iter().any(|f| memfs::is_file(&path.join(f)))
 }
 
 /// A decompression step.

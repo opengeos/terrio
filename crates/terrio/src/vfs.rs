@@ -1084,19 +1084,52 @@ pub(crate) fn azure_token_endpoint(get: &dyn Fn(&str) -> Option<String>) -> Opti
     Some(azure_endpoint_with(&account, get))
 }
 
-/// The first `n` bytes of the member a zip location names (its main dataset when it names
-/// none), read without extracting anything, for identifying the member's format before it is
-/// opened. `None` when the location is not in an archive or the member cannot be read.
-pub(crate) fn member_head(loc: &Location, n: u64) -> Option<Vec<u8>> {
+/// An archive's entries and the member `inner` names (its main dataset when it names none),
+/// within the [`ZipLimits`].
+#[cfg(not(target_arch = "wasm32"))]
+fn archive_member<R: Read + Seek>(mut reader: R, inner: Option<&str>) -> Result<(zip::ZipArchive<R>, Vec<String>, String)> {
+    let directory = check_directory(&mut reader, &ZipLimits::from_config())?;
+    let zip = open_archive(reader, &directory)?;
+    let names = entry_names(&zip);
+    let member = match inner {
+        Some(inner) => inner.trim_matches('/').to_string(),
+        None => main_member(&names).ok_or_else(|| zip_error("no dataset in the archive"))?,
+    };
+    Ok((zip, names, member))
+}
+
+/// What the readers of an archive's member find in the copy they extract ([`select_entries`]),
+/// read without extracting the member, for identifying its format before it is opened.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) struct MemberProbe {
+    /// The member, when it is a file.
+    pub(crate) file: Option<MemberFile>,
+    /// A private copy of what the format tests beyond a file's first bytes read, under the names
+    /// extraction gives: a file's first bytes with the `.hdr` files beside it (a labelled raw
+    /// raster's header), or a directory's Zarr metadata files. `None` when there are none.
+    pub(crate) copy: Option<LocalPath>,
+}
+
+/// An archive's member that is a file: its name, its first bytes and its size.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) struct MemberFile {
+    pub(crate) name: String,
+    pub(crate) head: Vec<u8>,
+    pub(crate) len: u64,
+}
+
+/// [`MemberProbe`] of the member a zip location names (its main dataset when it names none), with
+/// its first `n` bytes. `None` when the location is not in an archive or the archive cannot be read.
+pub(crate) fn member_probe(loc: &Location, n: u64) -> Option<MemberProbe> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let Location::Zip { archive, inner } = loc else { return None };
         #[cfg(remote)]
         if let Some(remote) = archive.remote() {
-            return head_from(crate::http::RangeReader::open(&remote).ok()?, inner.as_deref(), n).ok();
+            return probe_from(crate::http::RangeReader::open(&remote).ok()?, inner.as_deref(), n).ok();
         }
         let Location::Local(p) = archive.as_ref() else { return None };
-        head_from(std::io::BufReader::new(std::fs::File::open(p).ok()?), inner.as_deref(), n).ok()
+        probe_from(std::io::BufReader::new(std::fs::File::open(p).ok()?), inner.as_deref(), n).ok()
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -1105,20 +1138,56 @@ pub(crate) fn member_head(loc: &Location, n: u64) -> Option<Vec<u8>> {
     }
 }
 
-/// [`member_head`] from an archive's bytes, within the [`ZipLimits`].
+/// [`member_probe`] from an archive's bytes, within the [`ZipLimits`].
 #[cfg(not(target_arch = "wasm32"))]
-fn head_from<R: Read + Seek>(mut reader: R, inner: Option<&str>, n: u64) -> Result<Vec<u8>> {
-    let directory = check_directory(&mut reader, &ZipLimits::from_config())?;
-    let mut zip = open_archive(reader, &directory)?;
-    let names = entry_names(&zip);
-    let member = match inner {
-        Some(inner) => inner.trim_matches('/').to_string(),
-        None => main_member(&names).ok_or_else(|| zip_error("no dataset in the archive"))?,
-    };
-    let i = names.iter().position(|name| *name == member).ok_or_else(|| zip_error(format!("'{member}' is not a file in the archive")))?;
-    let mut head = Vec::new();
-    zip.by_index(i)?.take(n).read_to_end(&mut head)?;
-    Ok(head)
+fn probe_from<R: Read + Seek>(reader: R, inner: Option<&str>, n: u64) -> Result<MemberProbe> {
+    let (mut zip, names, member) = archive_member(reader, inner)?;
+    let limits = ZipLimits::from_config();
+    let base = member.rsplit('/').next().unwrap_or(&member).to_string();
+    let single = |name: &str| Path::new(name).file_name().is_some_and(|f| f == name);
+    let mut copied: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut file = None;
+    let position = names.iter().position(|name| *name == member);
+    if let Some(i) = position {
+        let entry = zip.by_index(i)?;
+        let len = entry.size();
+        let mut head = Vec::new();
+        entry.take(n).read_to_end(&mut head)?;
+        for j in select_entries(&names, &member).unwrap_or_default() {
+            let name = names[j].rsplit('/').next().unwrap_or_default();
+            if j == i || !name.to_ascii_lowercase().ends_with(".hdr") || !single(name) {
+                continue;
+            }
+            let entry = zip.by_index(j)?;
+            limits.check_ratio("zip", &names[j], entry.size(), entry.compressed_size())?;
+            limits.check_size("zip", &member, entry.size())?;
+            let mut header = Vec::new();
+            entry.take(limits.max_size).read_to_end(&mut header)?;
+            copied.push((name.to_string(), header));
+        }
+        if !copied.is_empty() {
+            copied.push((base.clone(), head.clone()));
+        }
+        file = Some(MemberFile { name: base.clone(), head, len });
+    }
+    // A directory, extracted with the files under it: the metadata files at a Zarr store's root.
+    #[cfg(feature = "zarr")]
+    if position.is_none() {
+        let root = crate::drivers::zarr::ROOT_FILES.iter().filter(|f| names.contains(&format!("{member}/{f}")));
+        copied.extend(root.map(|f| (format!("{base}/{f}"), Vec::new())));
+    }
+    if copied.is_empty() || !single(&base) {
+        return Ok(MemberProbe { file, copy: None });
+    }
+    let temp = tempfile::Builder::new().prefix("terrio-").tempdir()?;
+    for (name, bytes) in &copied {
+        let path = temp.path().join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, bytes)?;
+    }
+    Ok(MemberProbe { file, copy: Some(LocalPath { path: temp.path().join(&base), _temp: Some(temp) }) })
 }
 
 /// A remote archive read by range: the end of central directory and the directory fetched ahead
@@ -1477,6 +1546,19 @@ mod tests {
         assert_eq!(local.path().file_name().unwrap(), "b.shp");
         assert_eq!(files_under(local.path().parent().unwrap()), ["b.dbf", "b.prj", "b.shp"]);
         assert_eq!(Location::parse(&zip).dataset_name(), "b.shp");
+    }
+
+    /// Catches the private copy `member_probe` makes of a directory member's Zarr metadata, for
+    /// identifying it, being written outside its directory when the member's name ends in `..`:
+    /// no copy is made then, as one is for a store.
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn a_member_probe_copies_nothing_outside_its_own_directory() {
+        let (_d, zip) = archive(&[("x/../.zarray", b"{}", false), ("store/.zarray", b"{}", false)]);
+        let probe = member_probe(&Location::parse(&format!("/vsizip/{zip}/x/..")), 16).unwrap();
+        assert!(probe.file.is_none() && probe.copy.is_none());
+        let probe = member_probe(&Location::parse(&format!("/vsizip/{zip}/store")), 16).unwrap();
+        assert!(probe.copy.is_some_and(|copy| crate::drivers::zarr::is_zarr(copy.path())));
     }
 
     /// A member whose compression ratio is above the limit is refused before it is
