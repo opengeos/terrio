@@ -652,6 +652,429 @@ pub(crate) fn read(path: &Path) -> Result<RasterDataset> {
     Ok(ds)
 }
 
+/// Maximum payload length of a single PNG `IDAT` chunk (RFC 2083 caps chunk lengths at 2^31 - 1).
+const MAX_IDAT_CHUNK_LEN: usize = i32::MAX as usize;
+
+/// Chunk width for filter loops and cost summation, chosen to encourage auto-vectorization.
+const FILTER_CHUNK: usize = 32;
+
+/// Options for encoding a PNG image via [`write_png_rows`] or [`encode_png_bytes`].
+pub(crate) struct PngEncodeOptions<'a> {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) color_type: png::ColorType,
+    pub(crate) bit_depth: png::BitDepth,
+    pub(crate) level: crate::deflate_compress::Level,
+    pub(crate) palette: Option<&'a [u8]>,
+    pub(crate) trns: Option<&'a [u8]>,
+}
+
+/// Sum of absolute signed byte values (`|b as i8|`) over `buf` (libpng 1.6's adaptive filter cost).
+#[inline]
+fn sum_abs_signed(buf: &[u8]) -> u64 {
+    let mut sum = 0u64;
+    let (chunks, rem) = buf.as_chunks::<FILTER_CHUNK>();
+    for chunk in chunks {
+        let mut acc = 0u32;
+        for &b in chunk {
+            acc += u32::from((b as i8).unsigned_abs());
+        }
+        sum += u64::from(acc);
+    }
+    for &b in rem {
+        sum += u64::from((b as i8).unsigned_abs());
+    }
+    sum
+}
+
+/// RFC 2083 Paeth predictor.
+#[inline(always)]
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let a16 = i16::from(a);
+    let b16 = i16::from(b);
+    let c16 = i16::from(c);
+    let pa = (b16 - c16).abs();
+    let pb = (a16 - c16).abs();
+    let pc = (a16 + b16 - 2 * c16).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// PNG Sub filter (1), returning `Some(cost)` when strictly less than `limit`.
+fn filter_sub_cost(bpp: usize, row: &[u8], out: &mut [u8], limit: u64) -> Option<u64> {
+    let len = row.len();
+    let mut sum = 0u64;
+    for i in 0..bpp {
+        let d = row[i];
+        out[i] = d;
+        sum += u64::from((d as i8).unsigned_abs());
+    }
+    if sum >= limit {
+        return None;
+    }
+    let (out_chunks, out_rem) = out[bpp..].as_chunks_mut::<FILTER_CHUNK>();
+    let (cur_chunks, cur_rem) = row[bpp..].as_chunks::<FILTER_CHUNK>();
+    let (left_chunks, left_rem) = row[..len - bpp].as_chunks::<FILTER_CHUNK>();
+    for ((dst, cur), left) in out_chunks.iter_mut().zip(cur_chunks).zip(left_chunks) {
+        let mut acc = 0u32;
+        for i in 0..FILTER_CHUNK {
+            let d = cur[i].wrapping_sub(left[i]);
+            dst[i] = d;
+            acc += u32::from((d as i8).unsigned_abs());
+        }
+        sum += u64::from(acc);
+        if sum >= limit {
+            return None;
+        }
+    }
+    for ((dst, &cur), &left) in out_rem.iter_mut().zip(cur_rem).zip(left_rem) {
+        let d = cur.wrapping_sub(left);
+        *dst = d;
+        sum += u64::from((d as i8).unsigned_abs());
+    }
+    (sum < limit).then_some(sum)
+}
+
+/// PNG Up filter (2), returning `Some(cost)` when strictly less than `limit`.
+fn filter_up_cost(row: &[u8], prev: &[u8], out: &mut [u8], limit: u64) -> Option<u64> {
+    let mut sum = 0u64;
+    let (out_chunks, out_rem) = out.as_chunks_mut::<FILTER_CHUNK>();
+    let (cur_chunks, cur_rem) = row.as_chunks::<FILTER_CHUNK>();
+    let (prev_chunks, prev_rem) = prev.as_chunks::<FILTER_CHUNK>();
+    for ((dst, cur), up) in out_chunks.iter_mut().zip(cur_chunks).zip(prev_chunks) {
+        let mut acc = 0u32;
+        for i in 0..FILTER_CHUNK {
+            let d = cur[i].wrapping_sub(up[i]);
+            dst[i] = d;
+            acc += u32::from((d as i8).unsigned_abs());
+        }
+        sum += u64::from(acc);
+        if sum >= limit {
+            return None;
+        }
+    }
+    for ((dst, &cur), &up) in out_rem.iter_mut().zip(cur_rem).zip(prev_rem) {
+        let d = cur.wrapping_sub(up);
+        *dst = d;
+        sum += u64::from((d as i8).unsigned_abs());
+    }
+    (sum < limit).then_some(sum)
+}
+
+/// PNG Average filter (3), returning `Some(cost)` when strictly less than `limit`.
+fn filter_avg_cost(bpp: usize, row: &[u8], prev: Option<&[u8]>, out: &mut [u8], limit: u64) -> Option<u64> {
+    let len = row.len();
+    let mut sum = 0u64;
+    if let Some(prev) = prev {
+        for i in 0..bpp {
+            let d = row[i].wrapping_sub(prev[i] >> 1);
+            out[i] = d;
+            sum += u64::from((d as i8).unsigned_abs());
+        }
+        if sum >= limit {
+            return None;
+        }
+        let (out_chunks, out_rem) = out[bpp..].as_chunks_mut::<FILTER_CHUNK>();
+        let (cur_chunks, cur_rem) = row[bpp..].as_chunks::<FILTER_CHUNK>();
+        let (left_chunks, left_rem) = row[..len - bpp].as_chunks::<FILTER_CHUNK>();
+        let (up_chunks, up_rem) = prev[bpp..].as_chunks::<FILTER_CHUNK>();
+        for (((dst, cur), left), up) in out_chunks.iter_mut().zip(cur_chunks).zip(left_chunks).zip(up_chunks) {
+            let mut acc = 0u32;
+            for i in 0..FILTER_CHUNK {
+                let avg = (left[i] & up[i]) + ((left[i] ^ up[i]) >> 1);
+                let d = cur[i].wrapping_sub(avg);
+                dst[i] = d;
+                acc += u32::from((d as i8).unsigned_abs());
+            }
+            sum += u64::from(acc);
+            if sum >= limit {
+                return None;
+            }
+        }
+        for (((dst, &cur), &left), &up) in out_rem.iter_mut().zip(cur_rem).zip(left_rem).zip(up_rem) {
+            let avg = (left & up) + ((left ^ up) >> 1);
+            let d = cur.wrapping_sub(avg);
+            *dst = d;
+            sum += u64::from((d as i8).unsigned_abs());
+        }
+    } else {
+        for i in 0..bpp {
+            let d = row[i];
+            out[i] = d;
+            sum += u64::from((d as i8).unsigned_abs());
+        }
+        if sum >= limit {
+            return None;
+        }
+        let (out_chunks, out_rem) = out[bpp..].as_chunks_mut::<FILTER_CHUNK>();
+        let (cur_chunks, cur_rem) = row[bpp..].as_chunks::<FILTER_CHUNK>();
+        let (left_chunks, left_rem) = row[..len - bpp].as_chunks::<FILTER_CHUNK>();
+        for ((dst, cur), left) in out_chunks.iter_mut().zip(cur_chunks).zip(left_chunks) {
+            let mut acc = 0u32;
+            for i in 0..FILTER_CHUNK {
+                let d = cur[i].wrapping_sub(left[i] >> 1);
+                dst[i] = d;
+                acc += u32::from((d as i8).unsigned_abs());
+            }
+            sum += u64::from(acc);
+            if sum >= limit {
+                return None;
+            }
+        }
+        for ((dst, &cur), &left) in out_rem.iter_mut().zip(cur_rem).zip(left_rem) {
+            let d = cur.wrapping_sub(left >> 1);
+            *dst = d;
+            sum += u64::from((d as i8).unsigned_abs());
+        }
+    }
+    (sum < limit).then_some(sum)
+}
+
+/// PNG Paeth filter (4), returning `Some(cost)` when strictly less than `limit`.
+/// Only called when a previous row exists (on row 0, `Paeth(a, 0, 0) == a`, identical to Sub).
+fn filter_paeth_cost(bpp: usize, row: &[u8], prev: &[u8], out: &mut [u8], limit: u64) -> Option<u64> {
+    let len = row.len();
+    let mut sum = 0u64;
+    // For the first pixel, a = 0 and c = 0, so Paeth(0, b, 0) == b.
+    for i in 0..bpp {
+        let d = row[i].wrapping_sub(prev[i]);
+        out[i] = d;
+        sum += u64::from((d as i8).unsigned_abs());
+    }
+    if sum >= limit {
+        return None;
+    }
+    let (out_chunks, out_rem) = out[bpp..].as_chunks_mut::<FILTER_CHUNK>();
+    let (cur_chunks, cur_rem) = row[bpp..].as_chunks::<FILTER_CHUNK>();
+    let (a_chunks, a_rem) = row[..len - bpp].as_chunks::<FILTER_CHUNK>();
+    let (b_chunks, b_rem) = prev[bpp..].as_chunks::<FILTER_CHUNK>();
+    let (c_chunks, c_rem) = prev[..len - bpp].as_chunks::<FILTER_CHUNK>();
+    for ((((dst, cur), a), b), c) in out_chunks.iter_mut().zip(cur_chunks).zip(a_chunks).zip(b_chunks).zip(c_chunks) {
+        let mut acc = 0u32;
+        for i in 0..FILTER_CHUNK {
+            let d = cur[i].wrapping_sub(paeth_predictor(a[i], b[i], c[i]));
+            dst[i] = d;
+            acc += u32::from((d as i8).unsigned_abs());
+        }
+        sum += u64::from(acc);
+        if sum >= limit {
+            return None;
+        }
+    }
+    for ((((dst, &cur), &a), &b), &c) in out_rem.iter_mut().zip(cur_rem).zip(a_rem).zip(b_rem).zip(c_rem) {
+        let d = cur.wrapping_sub(paeth_predictor(a, b, c));
+        *dst = d;
+        sum += u64::from((d as i8).unsigned_abs());
+    }
+    (sum < limit).then_some(sum)
+}
+
+/// Filters one PNG scanline as libpng 1.6 does by default: tries None (0), Sub (1), Up (2),
+/// Average (3) and Paeth (4) in order, keeping a later filter only when strictly cheaper and
+/// exiting immediately on cost 0 (so all-zero rows always take None).
+fn filter_row_adaptive(bpp: usize, row: &[u8], prev: Option<&[u8]>, best_buf: &mut Vec<u8>, cand_buf: &mut Vec<u8>, dst: &mut [u8]) {
+    debug_assert_eq!(dst.len(), row.len() + 1);
+    let mut best_cost = sum_abs_signed(row);
+    if best_cost == 0 {
+        dst[0] = 0;
+        dst[1..].fill(0);
+        return;
+    }
+    let mut best_filter = 0u8;
+
+    if let Some(cost) = filter_sub_cost(bpp, row, cand_buf, best_cost) {
+        best_cost = cost;
+        best_filter = 1;
+        std::mem::swap(best_buf, cand_buf);
+        if best_cost == 0 {
+            dst[0] = 1;
+            dst[1..].copy_from_slice(best_buf);
+            return;
+        }
+    }
+    if let Some(prev_row) = prev
+        && let Some(cost) = filter_up_cost(row, prev_row, cand_buf, best_cost)
+    {
+        best_cost = cost;
+        best_filter = 2;
+        std::mem::swap(best_buf, cand_buf);
+        if best_cost == 0 {
+            dst[0] = 2;
+            dst[1..].copy_from_slice(best_buf);
+            return;
+        }
+    }
+    if let Some(cost) = filter_avg_cost(bpp, row, prev, cand_buf, best_cost) {
+        best_cost = cost;
+        best_filter = 3;
+        std::mem::swap(best_buf, cand_buf);
+        if best_cost == 0 {
+            dst[0] = 3;
+            dst[1..].copy_from_slice(best_buf);
+            return;
+        }
+    }
+    if let Some(prev_row) = prev
+        && filter_paeth_cost(bpp, row, prev_row, cand_buf, best_cost).is_some()
+    {
+        best_filter = 4;
+        std::mem::swap(best_buf, cand_buf);
+    }
+
+    dst[0] = best_filter;
+    if best_filter == 0 {
+        dst[1..].copy_from_slice(row);
+    } else {
+        dst[1..].copy_from_slice(best_buf);
+    }
+}
+
+fn png_bpp(color_type: png::ColorType, bit_depth: png::BitDepth) -> Result<usize> {
+    let channels: usize = match color_type {
+        png::ColorType::Grayscale | png::ColorType::Indexed => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+    };
+    let bytes_per_sample: usize = match bit_depth {
+        png::BitDepth::Eight => 1,
+        png::BitDepth::Sixteen => 2,
+        _ => return Err(Error::Unsupported(format!("unsupported PNG write bit depth: {bit_depth:?}"))),
+    };
+    Ok(channels * bytes_per_sample)
+}
+
+fn validate_png_encode_opts(opts: &PngEncodeOptions<'_>, err: &impl Fn(png::EncodingError) -> Error) -> Result<(u32, u32, usize)> {
+    let bpp = png_bpp(opts.color_type, opts.bit_depth)?;
+    let width = u32::try_from(opts.width).map_err(|_| Error::InvalidArgument(format!("PNG width too large: {}", opts.width)))?;
+    let height = u32::try_from(opts.height).map_err(|_| Error::InvalidArgument(format!("PNG height too large: {}", opts.height)))?;
+    if width == 0 || height == 0 || (opts.color_type == png::ColorType::Indexed && opts.bit_depth == png::BitDepth::Sixteen) {
+        let mut sink = Vec::new();
+        let mut enc = png::Encoder::new(&mut sink, width, height);
+        enc.set_color(opts.color_type);
+        enc.set_depth(opts.bit_depth);
+        enc.write_header().map_err(err)?;
+        unreachable!("png::Encoder::write_header rejects zero dimensions or 16-bit indexed images");
+    }
+    if opts.color_type == png::ColorType::Indexed && opts.palette.is_none() {
+        return Err(Error::InvalidData("PNG: indexed image requires a palette".into()));
+    }
+    Ok((width, height, bpp))
+}
+
+fn write_png_filtered<W: std::io::Write>(
+    writer: W,
+    width: u32,
+    height: u32,
+    opts: &PngEncodeOptions<'_>,
+    filtered: Vec<u8>,
+    stride: usize,
+    err: impl Fn(png::EncodingError) -> Error,
+) -> Result<()> {
+    let mut enc = png::Encoder::new(writer, width, height);
+    enc.set_color(opts.color_type);
+    enc.set_depth(opts.bit_depth);
+    if let Some(plte) = opts.palette {
+        enc.set_palette(plte);
+    }
+    if let Some(trns) = opts.trns {
+        enc.set_trns(trns);
+    }
+    let compressed = crate::deflate_compress::zlib_compress_rows(&filtered, stride, opts.level);
+    drop(filtered);
+    let mut w = enc.write_header().map_err(&err)?;
+    for chunk in compressed.chunks(MAX_IDAT_CHUNK_LEN) {
+        w.write_chunk(png::chunk::IDAT, chunk).map_err(&err)?;
+    }
+    w.finish().map_err(&err)?;
+    Ok(())
+}
+
+/// Writes a PNG whose scanlines are produced row by row by `fill_row`.
+/// Uses libpng 1.6's adaptive row filtering (None for palette images) and terrio's
+/// `deflate_compress::zlib_compress_rows` for IDAT compression.
+pub(crate) fn write_png_rows<W: std::io::Write>(
+    writer: W,
+    opts: &PngEncodeOptions<'_>,
+    mut fill_row: impl FnMut(usize, &mut [u8]),
+    err: impl Fn(png::EncodingError) -> Error,
+) -> Result<()> {
+    let (width, height, bpp) = validate_png_encode_opts(opts, &err)?;
+    let row_bytes = fallible::len(&[opts.width, bpp], "the PNG image")?;
+    let stride = row_bytes.checked_add(1).ok_or_else(|| Error::ResourceLimit("PNG scanline length overflow".into()))?;
+    let filtered_len = fallible::len(&[opts.height, stride], "the PNG image")?;
+    let mut filtered = fallible::filled(filtered_len, 0u8, "the PNG image")?;
+
+    if opts.color_type == png::ColorType::Indexed {
+        // Palette indices have no spatial continuity; match libpng 1.6's default None filter.
+        for y in 0..opts.height {
+            let dst = &mut filtered[y * stride..(y + 1) * stride];
+            dst[0] = 0;
+            fill_row(y, &mut dst[1..]);
+        }
+    } else {
+        let mut cur_row = fallible::filled(row_bytes, 0u8, "a PNG scanline")?;
+        let mut prev_row = fallible::filled(row_bytes, 0u8, "a PNG scanline")?;
+        let mut best_buf = fallible::filled(row_bytes, 0u8, "a PNG scanline")?;
+        let mut cand_buf = fallible::filled(row_bytes, 0u8, "a PNG scanline")?;
+        for y in 0..opts.height {
+            fill_row(y, &mut cur_row);
+            let prev = (y > 0).then_some(prev_row.as_slice());
+            filter_row_adaptive(bpp, &cur_row, prev, &mut best_buf, &mut cand_buf, &mut filtered[y * stride..(y + 1) * stride]);
+            std::mem::swap(&mut prev_row, &mut cur_row);
+        }
+    }
+
+    write_png_filtered(writer, width, height, opts, filtered, stride, err)
+}
+
+/// Encodes interleaved pixel bytes into a PNG byte buffer using libpng 1.6's adaptive row
+/// filtering and terrio's `deflate_compress::zlib_compress_rows` at the default level (6).
+pub(crate) fn encode_png_bytes(
+    width: usize,
+    height: usize,
+    color_type: png::ColorType,
+    bit_depth: png::BitDepth,
+    data: &[u8],
+    err: impl Fn(png::EncodingError) -> Error,
+) -> Result<Vec<u8>> {
+    let opts = PngEncodeOptions {
+        width,
+        height,
+        color_type,
+        bit_depth,
+        level: crate::deflate_compress::Level::DEFAULT,
+        palette: None,
+        trns: None,
+    };
+    let (w_u32, h_u32, bpp) = validate_png_encode_opts(&opts, &err)?;
+    let row_bytes = fallible::len(&[width, bpp], "the PNG image")?;
+    let expected = fallible::len(&[height, row_bytes], "the PNG image")?;
+    if data.len() != expected {
+        return Err(Error::InvalidData(format!("PNG image buffer size mismatch: expected {expected} bytes, got {}", data.len())));
+    }
+    let stride = row_bytes.checked_add(1).ok_or_else(|| Error::ResourceLimit("PNG scanline length overflow".into()))?;
+    let filtered_len = fallible::len(&[height, stride], "the PNG image")?;
+    let mut filtered = fallible::filled(filtered_len, 0u8, "the PNG image")?;
+
+    let mut best_buf = fallible::filled(row_bytes, 0u8, "a PNG scanline")?;
+    let mut cand_buf = fallible::filled(row_bytes, 0u8, "a PNG scanline")?;
+    for y in 0..height {
+        let row = &data[y * row_bytes..(y + 1) * row_bytes];
+        let prev = (y > 0).then(|| &data[(y - 1) * row_bytes..y * row_bytes]);
+        filter_row_adaptive(bpp, row, prev, &mut best_buf, &mut cand_buf, &mut filtered[y * stride..(y + 1) * stride]);
+    }
+
+    let mut out = Vec::new();
+    write_png_filtered(&mut out, w_u32, h_u32, &opts, filtered, stride, err)?;
+    Ok(out)
+}
+
 /// Writes a PNG (Byte or UInt16, 1 to 4 bands), its world file and its CRS sidecar. Int8 bands are
 /// written as Byte and other types as UInt16, rounded and saturated, with a warning (see
 /// [`crate::warnings`]). `zlevel` is the `ZLEVEL` creation option: the Deflate level of the image
@@ -667,12 +1090,12 @@ pub(crate) fn write(
     color_table: &[[u8; 4]],
 ) -> Result<()> {
     let level = match zlevel {
-        None => 6,
+        None => crate::deflate_compress::Level::DEFAULT,
         Some(z) => z
             .trim()
-            .parse::<u8>()
+            .parse::<u32>()
             .ok()
-            .filter(|z| (1..=9).contains(z))
+            .and_then(crate::deflate_compress::Level::new)
             .ok_or_else(|| Error::InvalidArgument(format!("invalid ZLEVEL '{z}' (1 to 9)")))?,
     };
     let target = if matches!(r.data_type, DataType::U8 | DataType::I8) { DataType::U8 } else { DataType::U16 };
@@ -700,23 +1123,9 @@ pub(crate) fn write(
         4 => png::ColorType::Rgba,
         n => return Err(Error::Unsupported(format!("PNG holds 1 to 4 bands, not {n}"))),
     };
-    let n = r.cols * r.rows;
-    let mut bytes = Vec::with_capacity(n * r.bands * if sixteen { 2 } else { 1 });
-    for p in 0..n {
-        for b in 0..r.bands {
-            match &r.data {
-                RasterData::U8(v) => bytes.push(v[b * n + p]),
-                RasterData::U16(v) => bytes.extend(v[b * n + p].to_be_bytes()),
-                _ => unreachable!("converted above"),
-            }
-        }
-    }
-    let mut file = std::io::BufWriter::new(common::create_replacing(path)?);
-    let mut enc = png::Encoder::new(&mut file, r.cols as u32, r.rows as u32);
-    enc.set_color(color);
-    enc.set_depth(if sixteen { png::BitDepth::Sixteen } else { png::BitDepth::Eight });
-    enc.set_deflate_compression(png::DeflateCompression::Level(level));
     let mut pam_nodata = None;
+    let mut palette_bytes = None;
+    let mut trns_bytes = None;
     if indexed {
         let mut plte = Vec::with_capacity(color_table.len() * 3);
         let mut trns = Vec::with_capacity(color_table.len());
@@ -736,23 +1145,86 @@ pub(crate) fn write(
         if !trns_encodes_nodata {
             pam_nodata = nodata;
         }
-        enc.set_palette(plte);
+        palette_bytes = Some(plte);
         while trns.last() == Some(&255) {
             trns.pop();
         }
         if !trns.is_empty() {
-            enc.set_trns(trns);
+            trns_bytes = Some(trns);
         }
     } else if let (Some(nd), png::ColorType::Grayscale) = (nodata, color)
         && nd >= 0.0
         && nd <= if sixteen { 65535.0 } else { 255.0 }
         && nd.fract() == 0.0
     {
-        enc.set_trns((nd as u16).to_be_bytes().to_vec());
+        trns_bytes = Some((nd as u16).to_be_bytes().to_vec());
     }
-    let mut w = enc.write_header().map_err(|e| png_err(Some(path), e))?;
-    w.write_image_data(&bytes).map_err(|e| png_err(Some(path), e))?;
-    w.finish().map_err(|e| png_err(Some(path), e))?;
+    let n = r.cols * r.rows;
+    let cols = r.cols;
+    let bands = r.bands;
+    let mut file = std::io::BufWriter::new(common::create_replacing(path)?);
+    let opts = PngEncodeOptions {
+        width: r.cols,
+        height: r.rows,
+        color_type: color,
+        bit_depth: if sixteen { png::BitDepth::Sixteen } else { png::BitDepth::Eight },
+        level,
+        palette: palette_bytes.as_deref(),
+        trns: trns_bytes.as_deref(),
+    };
+    write_png_rows(
+        &mut file,
+        &opts,
+        |y, row| {
+            let row_off = y * cols;
+            match &r.data {
+                RasterData::U8(v) => match bands {
+                    1 => row.copy_from_slice(&v[row_off..row_off + cols]),
+                    2 => {
+                        let (b0, b1) = (&v[row_off..row_off + cols], &v[n + row_off..n + row_off + cols]);
+                        for (c, px) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                            px[0] = b0[c];
+                            px[1] = b1[c];
+                        }
+                    }
+                    3 => {
+                        let (b0, b1, b2) =
+                            (&v[row_off..row_off + cols], &v[n + row_off..n + row_off + cols], &v[2 * n + row_off..2 * n + row_off + cols]);
+                        for (c, px) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                            px[0] = b0[c];
+                            px[1] = b1[c];
+                            px[2] = b2[c];
+                        }
+                    }
+                    4 => {
+                        let (b0, b1, b2, b3) = (
+                            &v[row_off..row_off + cols],
+                            &v[n + row_off..n + row_off + cols],
+                            &v[2 * n + row_off..2 * n + row_off + cols],
+                            &v[3 * n + row_off..3 * n + row_off + cols],
+                        );
+                        for (c, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                            px[0] = b0[c];
+                            px[1] = b1[c];
+                            px[2] = b2[c];
+                            px[3] = b3[c];
+                        }
+                    }
+                    _ => unreachable!("checked above"),
+                },
+                RasterData::U16(v) => {
+                    for c in 0..cols {
+                        for b in 0..bands {
+                            let off = (c * bands + b) * 2;
+                            row[off..off + 2].copy_from_slice(&v[b * n + row_off + c].to_be_bytes());
+                        }
+                    }
+                }
+                _ => unreachable!("converted above"),
+            }
+        },
+        |e| png_err(Some(path), e),
+    )?;
     file.into_inner().map_err(std::io::IntoInnerError::into_error)?.finish()?;
     remove_stale_world_file(r, path, georeferenced)?;
     write_world_file(r, path, georeferenced)?;
@@ -1555,5 +2027,265 @@ mod tests {
         }
         assert_eq!(win.decoder_opens.load(std::sync::atomic::Ordering::Relaxed), 1, "PNG decoder must open only once");
         assert_eq!(win.rows_decoded.load(std::sync::atomic::Ordering::Relaxed), rows, "every PNG row must decode only once");
+    }
+
+    /// Extracts concatenated `IDAT` chunk payloads and decompresses them to raw filtered scanlines.
+    fn extract_idat_and_filtered_rows(png_bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        assert!(png_bytes.starts_with(PNG_MAGIC));
+        let mut pos = 8usize;
+        let mut idat = Vec::new();
+        while pos + 8 <= png_bytes.len() {
+            let len = u32::from_be_bytes(png_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            let kind = &png_bytes[pos + 4..pos + 8];
+            if kind == b"IDAT" {
+                idat.extend_from_slice(&png_bytes[pos + 8..pos + 8 + len]);
+            }
+            pos += 12 + len;
+        }
+        let mut decoded = Vec::new();
+        flate2::read::ZlibDecoder::new(idat.as_slice()).read_to_end(&mut decoded).unwrap();
+        (idat, decoded)
+    }
+
+    #[test]
+    fn paeth_predictor_matches_rfc_2083() {
+        let samples: Vec<u8> =
+            [0u8, 1, 2, 17, 63, 64, 127, 128, 129, 191, 192, 238, 253, 254, 255].into_iter().chain((0u8..=255).step_by(11)).collect();
+        for &a in &samples {
+            for &b in &samples {
+                for &c in &samples {
+                    let p = i32::from(a) + i32::from(b) - i32::from(c);
+                    let pa = (p - i32::from(a)).abs();
+                    let pb = (p - i32::from(b)).abs();
+                    let pc = (p - i32::from(c)).abs();
+                    let expected = if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    };
+                    assert_eq!(paeth_predictor(a, b, c), expected, "a={a} b={b} c={c}");
+                }
+            }
+        }
+    }
+
+    /// All-zero rows pick filter None (0), ramps and empty tiles match compact IDAT sizes, and
+    /// tie-breaking strictly prefers earlier filters in None, Sub, Up, Average, Paeth order
+    /// (matching libpng 1.6).
+    #[test]
+    fn adaptive_filter_picks_none_for_zero_rows_and_compacts_idat() {
+        let dir = tempfile::tempdir().unwrap();
+        let side = 256usize;
+        let stride = side * 4 + 1;
+
+        // 1. Empty 256x256 RGBA tile: every row uses None (0), IDAT <= 300 B at ZLEVEL 1, 6, 9.
+        let empty = common::make_raster(
+            side,
+            side,
+            4,
+            RasterData::U8(vec![0u8; 4 * side * side]),
+            common::NO_GEOTRANSFORM,
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        for zlevel in ["1", "6", "9"] {
+            let p = dir.path().join(format!("empty_z{zlevel}.png"));
+            write(&empty, None, &p, Some(zlevel), false, &[], &[]).unwrap();
+            let raw = std::fs::read(&p).unwrap();
+            let (idat, filtered) = extract_idat_and_filtered_rows(&raw);
+            assert_eq!(filtered.len(), side * stride);
+            assert!(filtered.chunks_exact(stride).all(|row| row[0] == 0), "ZLEVEL {zlevel}: all-zero rows must use None filter");
+            assert!(idat.len() <= 300, "ZLEVEL {zlevel}: empty RGBA IDAT was {} B", idat.len());
+            assert_eq!(read(&p).unwrap().raster.data.to_f64_vec(), empty.data.to_f64_vec());
+        }
+
+        // 2. Sparse 256x256 RGBA tile with data only in an 80x80 corner: bottom 176 all-zero rows
+        //    all get filter None (0), including row 80 immediately after non-zero row 79.
+        let n = side * side;
+        let mut sparse = vec![0u8; 4 * n];
+        for y in 0..80 {
+            for x in 0..80 {
+                let i = y * side + x;
+                sparse[i] = ((x * 3 + y) % 256) as u8;
+                sparse[n + i] = ((x + y * 5) % 256) as u8;
+                sparse[2 * n + i] = ((x ^ y) % 256) as u8;
+                sparse[3 * n + i] = 255;
+            }
+        }
+        let sparse_r =
+            common::make_raster(side, side, 4, RasterData::U8(sparse), common::NO_GEOTRANSFORM, Default::default(), None).unwrap();
+        let sparse_p = dir.path().join("sparse.png");
+        write(&sparse_r, None, &sparse_p, Some("6"), false, &[], &[]).unwrap();
+        let (_, sparse_filtered) = extract_idat_and_filtered_rows(&std::fs::read(&sparse_p).unwrap());
+        for y in 80..side {
+            assert_eq!(sparse_filtered[y * stride], 0, "all-zero row {y} must use None filter");
+        }
+        assert_eq!(read(&sparse_p).unwrap().raster.data.to_f64_vec(), sparse_r.data.to_f64_vec());
+
+        // 3. Ramps RGBA (R = row, G = col, B = (row + col) / 4, A = 255): row 0 gets Sub (1),
+        //    rows 1..256 get Paeth (4), ZLEVEL 6 IDAT <= 1,150 B (previously 2,123 B).
+        let mut ramps = vec![0u8; 4 * n];
+        for y in 0..side {
+            for x in 0..side {
+                let i = y * side + x;
+                ramps[i] = y as u8;
+                ramps[n + i] = x as u8;
+                ramps[2 * n + i] = ((x + y) / 4) as u8;
+                ramps[3 * n + i] = 255;
+            }
+        }
+        let ramps_r = common::make_raster(side, side, 4, RasterData::U8(ramps), common::NO_GEOTRANSFORM, Default::default(), None).unwrap();
+        let ramps_p6 = dir.path().join("ramps_z6.png");
+        let ramps_p1 = dir.path().join("ramps_z1.png");
+        write(&ramps_r, None, &ramps_p6, Some("6"), false, &[], &[]).unwrap();
+        write(&ramps_r, None, &ramps_p1, Some("1"), false, &[], &[]).unwrap();
+        let (idat6, ramps_filtered) = extract_idat_and_filtered_rows(&std::fs::read(&ramps_p6).unwrap());
+        let (idat1, _) = extract_idat_and_filtered_rows(&std::fs::read(&ramps_p1).unwrap());
+        assert_eq!(ramps_filtered[0], 1, "row 0 of ramps must use Sub (1)");
+        assert!(ramps_filtered.chunks_exact(stride).skip(1).all(|row| row[0] == 4), "rows 1..256 of ramps must use Paeth (4)");
+        assert!(idat6.len() <= 1_150, "ramps ZLEVEL 6 IDAT was {} B", idat6.len());
+        assert!(idat1.len() <= 2_500, "ramps ZLEVEL 1 IDAT was {} B", idat1.len());
+        assert_eq!(read(&ramps_p6).unwrap().raster.data.to_f64_vec(), ramps_r.data.to_f64_vec());
+        assert_eq!(read(&ramps_p1).unwrap().raster.data.to_f64_vec(), ramps_r.data.to_f64_vec());
+
+        // 4. Tie-breaking: strictly smaller wins, so earlier filter wins equal costs.
+        let mut best_buf = vec![0u8; 4];
+        let mut cand_buf = vec![0u8; 4];
+        let mut dst = vec![0u8; 5];
+        // Row [1, 0, 0, 0] with bpp=1 on row 0: None cost = 1, Sub = [1, 255, 0, 0] cost = 2 -> None (0).
+        filter_row_adaptive(1, &[1, 0, 0, 0], None, &mut best_buf, &mut cand_buf, &mut dst);
+        assert_eq!(dst[0], 0);
+        // Row [5, 5, 5, 5] identical to prev [5, 5, 5, 5] with bpp=1: None cost = 20, Sub = [5,0,0,0] cost = 5,
+        // Up = [0,0,0,0] cost = 0 -> Up (2) beats Sub (1).
+        filter_row_adaptive(1, &[5, 5, 5, 5], Some(&[5, 5, 5, 5]), &mut best_buf, &mut cand_buf, &mut dst);
+        assert_eq!(dst[0], 2);
+        // Row [0, 1, 1, 1] with prev [0, 1, 2, 1] and bpp=1: Sub = [0, 1, 0, 0] cost = 1,
+        // Up = [0, 0, 255, 0] cost = 1 -> tie keeps Sub (1).
+        filter_row_adaptive(1, &[0, 1, 1, 1], Some(&[0, 1, 2, 1]), &mut best_buf, &mut cand_buf, &mut dst);
+        assert_eq!(dst[0], 1);
+    }
+
+    /// Indexed (palette) PNGs use filter None (0) on every row (matching libpng 1.6) and
+    /// round-trip palette, tRNS and pixel indices cleanly across ZLEVEL 1, 6 and 9.
+    #[test]
+    fn indexed_png_uses_none_filter_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (64usize, 64usize);
+        let palette: Vec<[u8; 4]> =
+            (0..16).map(|i| [(i * 15) as u8, (255 - i * 15) as u8, ((i * 37) % 256) as u8, if i == 3 { 0 } else { 255 }]).collect();
+        let indices: Vec<u8> = (0..rows).flat_map(|y| (0..cols).map(move |x| ((x / 8 + y / 8) % 16) as u8)).collect();
+        let r = common::make_raster(cols, rows, 1, RasterData::U8(indices.clone()), common::NO_GEOTRANSFORM, Default::default(), Some(3.0))
+            .unwrap();
+        for zlevel in ["1", "6", "9"] {
+            let p = dir.path().join(format!("idx_z{zlevel}.png"));
+            write(&r, Some(3.0), &p, Some(zlevel), false, &[], &palette).unwrap();
+            let raw = std::fs::read(&p).unwrap();
+            let (_, filtered) = extract_idat_and_filtered_rows(&raw);
+            let stride = cols + 1;
+            assert!(filtered.chunks_exact(stride).all(|row| row[0] == 0), "indexed PNG must use None filter");
+            let back = read(&p).unwrap();
+            assert_eq!(back.color_table, palette);
+            assert_eq!(back.nodata(), Some(3.0));
+            let RasterData::U8(got) = back.raster.data else { panic!("expected U8") };
+            assert_eq!(got, indices);
+        }
+    }
+
+    /// Pixel-exact round-trip across 1..=4 bands, 8-bit and 16-bit, edge widths/heights (1x1,
+    /// odd, non-multiples of 32), grayscale tRNS nodata, and all ZLEVELs 1..=9.
+    #[test]
+    fn png_writer_roundtrips_all_formats_dimensions_and_zlevels() {
+        let dir = tempfile::tempdir().unwrap();
+        for &(cols, rows) in &[(1usize, 1usize), (1, 5), (5, 1), (3, 7), (33, 17), (64, 32)] {
+            let n = cols * rows;
+            for bands in 1..=4 {
+                // 8-bit
+                let u8_vals: Vec<u8> = (0..bands * n).map(|i| ((i * 73 + (i / cols) * 19) % 256) as u8).collect();
+                let nd = if bands == 1 { Some(7.0) } else { None };
+                let r8 = common::make_raster(
+                    cols,
+                    rows,
+                    bands,
+                    RasterData::U8(u8_vals.clone()),
+                    common::NO_GEOTRANSFORM,
+                    Default::default(),
+                    nd,
+                )
+                .unwrap();
+                let p8 = dir.path().join(format!("u8_{cols}x{rows}_b{bands}.png"));
+                write(&r8, nd, &p8, Some("6"), false, &[], &[]).unwrap();
+                let back8 = read(&p8).unwrap();
+                assert_eq!(back8.nodata(), nd);
+                let RasterData::U8(got8) = back8.raster.data else { panic!("expected U8") };
+                assert_eq!(got8, u8_vals, "u8 {cols}x{rows} b={bands}");
+
+                // 16-bit
+                let u16_vals: Vec<u16> = (0..bands * n).map(|i| ((i * 1009 + (i / cols) * 257) % 65536) as u16).collect();
+                let nd16 = if bands == 1 { Some(1234.0) } else { None };
+                let r16 = common::make_raster(
+                    cols,
+                    rows,
+                    bands,
+                    RasterData::U16(u16_vals.clone()),
+                    common::NO_GEOTRANSFORM,
+                    Default::default(),
+                    nd16,
+                )
+                .unwrap();
+                let p16 = dir.path().join(format!("u16_{cols}x{rows}_b{bands}.png"));
+                write(&r16, nd16, &p16, Some("6"), false, &[], &[]).unwrap();
+                let back16 = read(&p16).unwrap();
+                assert_eq!(back16.nodata(), nd16);
+                let RasterData::U16(got16) = back16.raster.data else { panic!("expected U16") };
+                assert_eq!(got16, u16_vals, "u16 {cols}x{rows} b={bands}");
+            }
+        }
+
+        // All ZLEVELs 1..=9 for 16-bit RGB.
+        let (cols, rows) = (35usize, 29usize);
+        let u16_rgb: Vec<u16> = (0..3 * cols * rows).map(|i| ((i * 521 + 17) % 65536) as u16).collect();
+        let r16 = common::make_raster(cols, rows, 3, RasterData::U16(u16_rgb.clone()), common::NO_GEOTRANSFORM, Default::default(), None)
+            .unwrap();
+        for z in 1..=9 {
+            let p = dir.path().join(format!("u16_rgb_z{z}.png"));
+            write(&r16, None, &p, Some(&z.to_string()), false, &[], &[]).unwrap();
+            let RasterData::U16(got) = read(&p).unwrap().raster.data else { panic!("expected U16") };
+            assert_eq!(got, u16_rgb, "u16 RGB ZLEVEL {z}");
+        }
+    }
+
+    /// `encode_png_bytes` and `ops::render::Image::to_png` share the adaptive filter + deflate
+    /// encoder, using None (0) for all-zero rows and round-tripping pixels exactly.
+    #[test]
+    fn shared_png_encoders_use_none_for_zero_rows_and_roundtrip() {
+        let empty = crate::ops::render::Image { width: 256, height: 256, rgba: vec![0u8; 256 * 256 * 4] };
+        let png = empty.to_png().unwrap();
+        let (idat, filtered) = extract_idat_and_filtered_rows(&png);
+        let stride = 256 * 4 + 1;
+        assert!(filtered.chunks_exact(stride).all(|row| row[0] == 0));
+        assert!(idat.len() <= 300, "render empty RGBA IDAT was {} B", idat.len());
+
+        // Round-trip `encode_png_bytes` across 1..=4 channels and 8/16-bit depth.
+        for &(color, channels) in
+            &[(png::ColorType::Grayscale, 1usize), (png::ColorType::GrayscaleAlpha, 2), (png::ColorType::Rgb, 3), (png::ColorType::Rgba, 4)]
+        {
+            for &(depth, bps) in &[(png::BitDepth::Eight, 1usize), (png::BitDepth::Sixteen, 2)] {
+                let (w, h) = (37usize, 13usize);
+                let mut pixels: Vec<u8> = (0..w * h * channels * bps).map(|i| ((i * 29 + 3) % 256) as u8).collect();
+                // Zero out row 5 completely to check None filter selection mid-image.
+                let row_bytes = w * channels * bps;
+                pixels[5 * row_bytes..6 * row_bytes].fill(0);
+                let encoded = encode_png_bytes(w, h, color, depth, &pixels, |e| Error::InvalidData(e.to_string())).unwrap();
+                let (_, filtered) = extract_idat_and_filtered_rows(&encoded);
+                assert_eq!(filtered[5 * (row_bytes + 1)], 0, "zero row must use None filter for {color:?} {depth:?}");
+                let mut dec = png::Decoder::new(Cursor::new(&encoded)).read_info().unwrap();
+                let mut out = vec![0u8; dec.output_buffer_size().unwrap()];
+                let info = dec.next_frame(&mut out).unwrap();
+                assert_eq!(&out[..info.buffer_size()], pixels.as_slice(), "roundtrip {color:?} {depth:?}");
+            }
+        }
     }
 }
