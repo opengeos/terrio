@@ -8562,7 +8562,9 @@ impl RegionWarp {
     ///
     /// Destination mask decisions (`runs_without_masks`) still use the full band count configured
     /// at construction (`self.src_nodata.len()`) so subset warps match full-band warps when bands
-    /// are independent.
+    /// are independent. Subset warps (`src_nodata.len() != self.src_nodata.len()`) reject unified
+    /// masking combined with `dst_nodata`, where full-band warps apply `avoid_all_nodata` across
+    /// every band and cannot be reproduced from a subset alone.
     #[allow(clippy::too_many_arguments)]
     pub fn warp_bands<'a>(
         &self,
@@ -8607,6 +8609,11 @@ impl RegionWarp {
                 return Err(Error::InvalidArgument("the source window's pixels do not match its size".into()));
             }
             let (valid, unified) = self.validity_for(data, sn, mask, src_nodata);
+            if bands != self.src_nodata.len() && unified && self.dst_nodata.is_some() {
+                return Err(Error::InvalidArgument(
+                    "subset band warps cannot combine a unified source mask with destination nodata".into(),
+                ));
+            }
             ctx.unified_center = unified;
             let (raw_w, raw_h) = if padded_scale { (sw as f64, sh as f64) } else { (raw_w, raw_h) };
             let chunk = Chunk { dx, dy, dw, dh, sx, sy, sw, sh, raw_w, raw_h };
@@ -15242,5 +15249,15 @@ mod overview_tests {
             .unwrap();
         let win = rw.source_window(region).unwrap();
         assert!(rw.warp_bands(region, win, &RasterData::U8(Vec::new()), None, &[], 0.0, false).is_err());
+
+        // Subset warp with a unified mask and destination nodata must be rejected rather than
+        // diverging from full-band `avoid_all_nodata` semantics.
+        let rw_nd =
+            RegionWarp::new((sw, sh), src_gt, &srs, &srs, dst_gt, Resampling::Nearest, 0.125, DataType::U8, vec![None; total], Some(255.0))
+                .unwrap();
+        let win_nd = rw_nd.source_window(region).unwrap();
+        let sn = win_nd.2 * win_nd.3;
+        let mask = vec![true; sn];
+        assert!(rw_nd.warp_bands(region, win_nd, &RasterData::U8(vec![1u8; sn]), Some(&mask), &[None], 255.0, false).is_err());
     }
 }

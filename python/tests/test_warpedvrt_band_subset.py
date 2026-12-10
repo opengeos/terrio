@@ -359,14 +359,26 @@ def test_block_cache_never_exceeds_limit_even_for_oversized_block(
         assert vrt._block_bytes == 8192
 
 
-def test_warp_mem_limit_batches_multiband_reads_and_matches_full(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "resampling",
+    [Resampling.nearest, Resampling.bilinear, Resampling.cubic, Resampling.average],
+)
+def test_warp_mem_limit_batches_multiband_reads_and_matches_full(
+    tmp_path: Path, resampling: Resampling
+) -> None:
     """`warp_mem_limit=1` batches a many-band read and produces bit-for-bit identical pixels."""
     bands = 64
     data = _pattern(bands, height=128, width=128, dtype="uint8")
     world_128 = Affine(360 / 128, 0, -180, 0, -180 / 128, 90)
     tile_128 = Affine(2 * HALF / 128, 0, -HALF, 0, -2 * HALF / 128, HALF)
     path = _write_multiband(tmp_path / "b64.tif", data, transform=world_128)
-    grid = {"crs": "EPSG:3857", "transform": tile_128, "width": 128, "height": 128}
+    grid = {
+        "crs": "EPSG:3857",
+        "transform": tile_128,
+        "width": 128,
+        "height": 128,
+        "resampling": resampling,
+    }
 
     with trio.open(path) as src, WarpedVRT(src, warp_mem_limit=0, **grid) as vrt:
         hooks_default: list[tuple] = []
@@ -394,27 +406,154 @@ def test_warp_mem_limit_batches_multiband_reads_and_matches_full(tmp_path: Path)
     np.testing.assert_array_equal(sub_limited, full_default[:49])
 
 
-def test_warp_mem_limit_splits_large_single_band_non_sum_read(tmp_path: Path) -> None:
-    """When even 1 band exceeds `warp_mem_limit`, non-sum resamplings split spatially."""
-    data = _pattern(1, height=512, width=512, dtype="float32")
-    world = Affine(360 / 512, 0, -180, 0, -180 / 512, 90)
+@pytest.mark.parametrize(
+    "resampling",
+    [Resampling.nearest, Resampling.bilinear, Resampling.cubic, Resampling.average],
+)
+def test_warp_mem_limit_splits_large_single_band_non_sum_read(
+    tmp_path: Path, resampling: Resampling
+) -> None:
+    """When even 1 band exceeds `warp_mem_limit`, non-sum resamplings split spatially and match."""
+    # 1024 x 1024 float32 downsampled to 512 x 512 tests both direct and cached block splits.
+    yy, xx = np.mgrid[0:1024, 0:1024]
+    data = (np.sin(xx / 7.0) * 100 + np.cos(yy / 11.0) * 100 + 200).astype("float32")[None]
+    world = Affine(360 / 1024, 0, -180, 0, -180 / 1024, 90)
     tile = Affine(2 * HALF / 512, 0, -HALF, 0, -2 * HALF / 512, HALF)
-    path = _write_multiband(tmp_path / "f32_512.tif", data, transform=world)
-    grid = {"crs": "EPSG:3857", "transform": tile, "width": 512, "height": 512}
+    path = _write_multiband(tmp_path / "f32_1024.tif", data, transform=world, compress=None)
+    grid = {
+        "crs": "EPSG:3857",
+        "transform": tile,
+        "width": 512,
+        "height": 512,
+        "resampling": resampling,
+    }
 
     with trio.open(path) as src, WarpedVRT(src, warp_mem_limit=0, **grid) as vrt:
         hooks_whole: list[tuple] = []
         vrt._window_hook = lambda level, win, rust: hooks_whole.append(win)
-        ref = vrt.read(1)
+        ref_direct = vrt.read(1)
+        ref_block = vrt.read(1, window=Window(0, 128, 400, 100))
 
     with trio.open(path) as src, WarpedVRT(src, warp_mem_limit=1, **grid) as vrt:
-        hooks_parts: list[tuple] = []
-        vrt._window_hook = lambda level, win, rust: hooks_parts.append(win)
-        got = vrt.read(1)
+        hooks_direct: list[tuple] = []
+        vrt._window_hook = lambda level, win, rust: hooks_direct.append(win)
+        got_direct = vrt.read(1)
+        hooks_block: list[tuple] = []
+        vrt._window_hook = lambda level, win, rust: hooks_block.append(win)
+        got_block = vrt.read(1, window=Window(0, 128, 400, 100))
 
-    assert len(hooks_whole) == 1
-    assert len(hooks_parts) > 1
-    np.testing.assert_array_equal(_bits(got), _bits(ref))
+    assert len(hooks_whole) >= 1
+    assert len(hooks_direct) > 1
+    assert len(hooks_block) > 1
+    np.testing.assert_array_equal(_bits(got_direct), _bits(ref_direct), err_msg=str(resampling))
+    np.testing.assert_array_equal(_bits(got_block), _bits(ref_block), err_msg=str(resampling))
+
+
+def test_coupled_nodata_block_stays_unsplit_for_consistent_nodata_avoidance(
+    tmp_path: Path,
+) -> None:
+    """Multi-band src_nodata + dst_nodata blocks are not split across child windows."""
+    # Band 1 holds 7 everywhere except one src_nodata=255 pixel in the right half; other bands
+    # hold 9. Keeping the block whole keeps unified validity active so left-side 7s stay 7.
+    data = np.full((32, 128, 256), 9, dtype="uint8")
+    data[0] = 7
+    data[0, 64, 200] = 255
+    gt = Affine(1.0, 0, 0.0, 0, -1.0, 128.0)
+    path = _write_multiband(
+        tmp_path / "coupled.tif", data, transform=gt, crs="EPSG:3857", compress=None
+    )
+    grid = {
+        "crs": "EPSG:3857",
+        "transform": gt,
+        "width": 256,
+        "height": 128,
+        "src_nodata": 255,
+        "nodata": 7,
+    }
+    with trio.open(path) as src, WarpedVRT(src, warp_mem_limit=0, **grid) as v0:
+        ref = v0.read(1)
+    with trio.open(path) as src, WarpedVRT(src, warp_mem_limit=1, **grid) as v1:
+        hooks: list[tuple] = []
+        v1._window_hook = lambda level, win, rust: hooks.append(win)
+        got = v1.read(1)
+    assert len(hooks) == 1
+    np.testing.assert_array_equal(got, ref)
+    assert int(got[64, 10]) == 7
+
+
+def test_working_memory_counts_source_and_converted_buffers(tmp_path: Path) -> None:
+    """Float64 -> uint8 conversion counts source and converted buffers in warp_mem_limit."""
+    data = _pattern(1, height=512, width=512, dtype="float64")
+    gt = Affine(1.0, 0, 0.0, 0, -1.0, 512.0)
+    path = _write_multiband(
+        tmp_path / "f64_512.tif", data, transform=gt, crs="EPSG:3857", compress=None
+    )
+    grid = {"crs": "EPSG:3857", "transform": gt, "width": 512, "height": 512, "dtype": "uint8"}
+    with trio.open(path) as src, WarpedVRT(src, warp_mem_limit=0, **grid) as v0:
+        ref = v0.read(1)
+    with trio.open(path) as src, WarpedVRT(src, warp_mem_limit=1, **grid) as v1:
+        # 512x512 Float64 source (2 MiB) + uint8 converted (0.25 MiB) + dst (0.25 MiB) > 1 MiB.
+        assert v1._working_memory(512, 512, 512, 512, 1) > 1 << 20
+        hooks: list[tuple] = []
+        v1._window_hook = lambda level, win, rust: hooks.append(win)
+        got = v1.read(1)
+    assert len(hooks) > 1
+    np.testing.assert_array_equal(got, ref)
+
+
+def test_band_batch_size_fast_path_accounts_for_appended_alpha(tmp_path: Path) -> None:
+    """Fast-path batch check reserves room for the appended `src_alpha` band."""
+    # 7 data bands + 1 alpha band on 256 x 256 uint8:
+    # 7 bands alone fit 1 MiB (7 * 128 KiB = 896 KiB + alpha mask), but 7 + 1 appended alpha band
+    # exceeds 1 MiB, so `_band_batch_size` for 7 bands must reduce the batch below 7.
+    data = _pattern(8, height=256, width=256, dtype="uint8")
+    data[7] = 255
+    ci = [ColorInterp.undefined] * 7 + [ColorInterp.alpha]
+    gt = Affine(1.0, 0, 0.0, 0, -1.0, 256.0)
+    path = _write_multiband(
+        tmp_path / "alpha8_256.tif",
+        data,
+        transform=gt,
+        crs="EPSG:3857",
+        colorinterp=ci,
+        compress=None,
+    )
+    with trio.open(path) as src, WarpedVRT(src, warp_mem_limit=1) as vrt:
+        batch = vrt._band_batch_size(256, 256, 256, 256, 7)
+        assert batch < 7, batch
+        assert vrt._working_memory(256, 256, 256, 256, batch + 1) <= vrt._warp_memory
+
+
+def test_warp_from_rejects_empty_src_nodata_before_reading_source(tmp_path: Path) -> None:
+    """`RegionWarp._warp_from(..., bands=[], src_nodata=[])` raises before reading the raster."""
+    from terrio import _terrio
+
+    data = _pattern(4, height=32, width=32, dtype="uint8")
+    gt = Affine(1.0, 0, 0.0, 0, -1.0, 32.0)
+    path = _write_multiband(
+        tmp_path / "empty_nd.tif", data, transform=gt, crs="EPSG:3857", compress=None
+    )
+    rw = _terrio.RegionWarp(
+        (32, 32),
+        gt.to_gdal(),
+        "EPSG:3857",
+        "EPSG:3857",
+        gt.to_gdal(),
+        "nearest",
+        0.125,
+        "Byte",
+        [None] * 4,
+    )
+    with trio.open(path) as src:
+        with pytest.raises(ValueError, match="no bands to warp"):
+            rw._warp_from(
+                src._raster,
+                None,
+                (0, 0, 32, 32),
+                (0, 0, 32, 32),
+                [],
+                src_nodata=[],
+            )
 
 
 def test_band_subset_parity_against_rasterio(tmp_path: Path, gdal_warp_grid) -> None:

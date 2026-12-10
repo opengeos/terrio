@@ -2332,10 +2332,13 @@ impl PyRegionWarp {
         src_nodata: Option<Vec<Option<f64>>>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
         let work = dtype.map(terrio::ops::parse_data_type).transpose().py()?;
-        if let Some(ref nd) = src_nodata
-            && nd.len() != bands.len()
-        {
-            return Err(invalid(format!("src_nodata length {} does not match {} bands", nd.len(), bands.len())));
+        if let Some(ref nd) = src_nodata {
+            if nd.is_empty() {
+                return Err(invalid("no bands to warp"));
+            }
+            if nd.len() != bands.len() {
+                return Err(invalid(format!("src_nodata length {} does not match {} bands", nd.len(), bands.len())));
+            }
         }
         if alpha.is_some_and(|a| a == 0 || a > bands.len()) {
             return Err(invalid(format!("alpha must be one of the {} bands read", bands.len())));
