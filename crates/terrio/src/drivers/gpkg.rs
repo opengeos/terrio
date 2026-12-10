@@ -915,22 +915,14 @@ fn decimate(r: &crate::raster::Raster, full: &[f64], f: usize) -> Level {
 }
 
 fn encode_png(w: usize, h: usize, bands: usize, sixteen: bool, data: &[u8]) -> Result<Vec<u8>> {
-    let err = |e: png::EncodingError| Error::InvalidData(format!("GeoPackage tile: {e}"));
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
-        enc.set_color(match bands {
-            1 => png::ColorType::Grayscale,
-            2 => png::ColorType::GrayscaleAlpha,
-            3 => png::ColorType::Rgb,
-            _ => png::ColorType::Rgba,
-        });
-        enc.set_depth(if sixteen { png::BitDepth::Sixteen } else { png::BitDepth::Eight });
-        let mut wr = enc.write_header().map_err(err)?;
-        wr.write_image_data(data).map_err(err)?;
-        wr.finish().map_err(err)?;
-    }
-    Ok(out)
+    let color = match bands {
+        1 => png::ColorType::Grayscale,
+        2 => png::ColorType::GrayscaleAlpha,
+        3 => png::ColorType::Rgb,
+        _ => png::ColorType::Rgba,
+    };
+    let depth = if sixteen { png::BitDepth::Sixteen } else { png::BitDepth::Eight };
+    crate::drivers::png::encode_png_bytes(w, h, color, depth, data, |e| Error::InvalidData(format!("GeoPackage tile: {e}")))
 }
 
 fn encode_jpeg(w: usize, h: usize, bands: usize, data: &[u8]) -> Result<Vec<u8>> {
