@@ -2831,9 +2831,6 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     let t = p.transformer(0)?;
     let src_bytes = header.raster.data_type.size_bytes() * header.raster.bands;
     let (mut ctx, chunks, mut storage) = p.context(0, &t, o, Some(src_bytes));
-    // Preserve exact sequential tap accumulation when writing directly to typed outputs without
-    // f64 staging so integer pixels match the previous f64-staged `warp_chunks` path bit-for-bit.
-    ctx.seq_accum = true;
     check_sum_chunks(&ctx, &chunks, src_bytes)?;
     if src.has_mask() {
         ctx.global_validity = true;
@@ -5351,6 +5348,7 @@ impl WarpContext<'_> {
                     local = Kernel::new(k.src, *c, scales[i].0, scales[i].1, self.resampling);
                     local.periodic_x = k.periodic_x;
                     local.has_alpha = k.has_alpha;
+                    local.seq_accum = k.seq_accum;
                     &local
                 } else {
                     k
@@ -5444,6 +5442,7 @@ impl WarpContext<'_> {
                 local = Kernel::new(k.src, *c, scales[i].0, scales[i].1, self.resampling);
                 local.periodic_x = k.periodic_x;
                 local.has_alpha = k.has_alpha;
+                local.seq_accum = k.seq_accum;
                 &local
             } else {
                 k
@@ -15138,9 +15137,11 @@ mod overview_tests {
         crate::write_raster_dataset(&src, path.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
         let mut lazy = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
         let direct = warp_lazy_bands_working(&mut lazy, &[1], &opts, None, false, None, None).unwrap();
+        let eager = warp(&[&src], &opts).unwrap();
         let RasterData::U8(values) = &direct.raster.data else {
             panic!("expected U8 output, got {:?}", direct.raster.data.data_type());
         };
         assert_eq!(values.as_slice(), &[0]);
+        assert_eq!(direct.raster.data.to_f64_vec(), eager.raster.data.to_f64_vec());
     }
 }

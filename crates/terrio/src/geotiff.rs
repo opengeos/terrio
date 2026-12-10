@@ -1738,6 +1738,9 @@ impl DecodeThreadPool {
             }
         }
 
+        // Keep idle decode workers alive across short inter-request gaps in tiled reads so
+        // repeated strips do not churn OS threads, while retiring them promptly once idle; tests
+        // use a shorter timeout so pool-retirement checks finish quickly.
         #[cfg(test)]
         const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
         #[cfg(not(test))]

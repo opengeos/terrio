@@ -798,10 +798,11 @@ fn union_value(dtype: DataType, value: f64) -> DataType {
 
 /// Per-reader bounded LRU cache of warped VRT blocks (`BlockXSize x BlockYSize`).
 ///
-/// Keeping warped blocks in a small per-reader LRU (capped at 8 MiB and bounded by
+/// Keeping warped blocks in a small per-reader LRU (capped at 8 MiB per reader and clamped to
 /// `block_cache::max_bytes()`, with per-entry overhead and an entry-count ceiling) avoids global
 /// block-cache lock contention and prevents large underlying strip reads from evicting compact
-/// warped blocks before adjacent tiles reuse them.
+/// warped blocks before adjacent tiles reuse them. Retained bytes are reported through
+/// `Reader::retained_bytes()` and flushed by `block_cache::clear()`.
 const WARPED_BLOCK_CACHE_MAX_BYTES: usize = 8 << 20;
 const WARPED_BLOCK_ENTRY_OVERHEAD: usize = 128;
 const WARPED_BLOCK_CACHE_MAX_ENTRIES: usize = 1024;
@@ -997,7 +998,7 @@ struct Reader {
     warped_blocks: WarpedBlockCache,
     /// Cached parsed `<GDALWarpOptions>` so repeated warped window reads avoid re-parsing XML and
     /// WKT CRS definitions; dynamic `grid_invariant` and `kernel_version` config are refreshed per read.
-    parsed_warp: Option<ParsedWarp>,
+    parsed_warp: Option<std::sync::Arc<ParsedWarp>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1357,17 +1358,17 @@ impl Reader {
         if samples.is_none_or(|n| n > 8 * 1024 * 1024) {
             return Err(unsupported("warped VRT blocks larger than 8 million samples"));
         }
-        let mut parsed = match &self.parsed_warp {
-            Some(cached) => cached.clone(),
+        let parsed = match &self.parsed_warp {
+            Some(cached) => std::sync::Arc::clone(cached),
             None => {
-                let p = self.parse_warp()?;
-                self.parsed_warp = Some(p.clone());
+                let p = std::sync::Arc::new(self.parse_warp()?);
+                self.parsed_warp = Some(std::sync::Arc::clone(&p));
                 p
             }
         };
-        parsed.options.grid_invariant = crate::ops::warp::grid_invariant_configured();
-        parsed.options.kernel_version = crate::ops::warp::KernelVersion::configured();
-        let warp_mode_key = usize::from(parsed.options.grid_invariant) | ((parsed.options.kernel_version as usize) << 1);
+        let grid_invariant = crate::ops::warp::grid_invariant_configured();
+        let kernel_version = crate::ops::warp::KernelVersion::configured();
+        let warp_mode_key = usize::from(grid_invariant) | ((kernel_version as usize) << 1);
         let gt = self.description.layout.geo_transform.ok_or_else(|| invalid("missing warped geotransform"))?;
         let data_type = super::common_type(bands.iter().map(|&b| self.description.layout.bands[b - 1].data_type));
         // GDAL kernel CPLTestBool treats PARTIAL as true for output collision
@@ -1378,21 +1379,20 @@ impl Reader {
             .child("GDALWarpOptions")
             .and_then(|w| w.children.iter().find(|o| o.name == "Option" && o.attr("name") == Some("UNIFIED_SRC_NODATA")))
             .is_some_and(|o| matches!(o.text.trim().to_ascii_uppercase().as_str(), "YES" | "PARTIAL"));
-        let mut options = parsed.options;
         // RPC transformers otherwise open their DEM independently of the VRT source reader.
         // Pass only the caller-supplied DEM to a prepared transformer, without file I/O.
         let supplied_rpc = if !self.allow_unmapped {
-            if let Some(name) = options.rpc_options.dem.clone() {
+            if let Some(name) = parsed.options.rpc_options.dem.clone() {
                 let dem = self.source(&name, false)?.read()?;
-                let rpc = options.rpc.as_ref().ok_or_else(|| invalid("DEM requires an RPC transformer"))?;
-                Some(std::sync::Arc::new(crate::ops::rpc::RpcTransformer::with_dem_dataset(rpc, &options.rpc_options, &dem)?))
+                let rpc = parsed.options.rpc.as_ref().ok_or_else(|| invalid("DEM requires an RPC transformer"))?;
+                Some(std::sync::Arc::new(crate::ops::rpc::RpcTransformer::with_dem_dataset(rpc, &parsed.options.rpc_options, &dem)?))
             } else {
                 None
             }
         } else {
             None
         };
-        let declared = options.output_type;
+        let declared = parsed.options.output_type;
         let mut inferred = super::common_type(self.description.layout.bands.iter().map(|b| b.data_type));
         let count = self.description.layout.bands.len();
         let blocks_across = width.div_ceil(bw);
@@ -1404,7 +1404,6 @@ impl Reader {
             inferred = union_value(inferred, *value);
         }
         let working = declared.unwrap_or(inferred);
-        options.output_type = Some(working);
         let mut selection = vec![0; count];
         let mut nodata = vec![None; count];
         let mut destination_nodata = vec![None; count];
@@ -1420,10 +1419,7 @@ impl Reader {
         if selection.contains(&0) {
             return Err(invalid("unmapped warped band"));
         }
-        options.src_nodata = Nodata::PerBand(nodata.into_iter().map(|v| v.map(|v| crate::ops::convert_value(v, working))).collect());
-        // GDAL compares a working result with the raw double destination sentinel.
-        // Only the fill value is converted to the working type by the warp plan.
-        options.dst_nodata = Nodata::PerBand(destination_nodata);
+        let mut miss_options: Option<WarpOptions> = None;
         let direct_typed = data_type == working;
         let mut typed_output = direct_typed.then(|| RasterData::new_filled(data_type, window.width * window.height * bands.len(), 0.0));
         let mut f64_output = (!direct_typed).then(|| vec![0.; window.width * window.height * bands.len()]);
@@ -1441,6 +1437,17 @@ impl Reader {
                     }
                     continue;
                 }
+                let options = miss_options.get_or_insert_with(|| {
+                    let mut opts = parsed.options.clone();
+                    opts.grid_invariant = grid_invariant;
+                    opts.kernel_version = kernel_version;
+                    opts.output_type = Some(working);
+                    opts.src_nodata = Nodata::PerBand(nodata.iter().map(|v| v.map(|v| crate::ops::convert_value(v, working))).collect());
+                    // GDAL compares a working result with the raw double destination sentinel.
+                    // Only the fill value is converted to the working type by the warp plan.
+                    opts.dst_nodata = Nodata::PerBand(destination_nodata.clone());
+                    opts
+                });
                 options.dst_transform = Some([
                     gt[0] + x as f64 * gt[1] + y as f64 * gt[2],
                     gt[1],
@@ -1454,7 +1461,7 @@ impl Reader {
                 let result = crate::ops::warp::warp_lazy_bands_working(
                     source,
                     &selection,
-                    &options,
+                    options,
                     Some(working),
                     unified_sink,
                     parsed.source_overview,
