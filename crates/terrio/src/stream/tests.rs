@@ -1264,6 +1264,258 @@ fn remote_flatgeobuf_streams_long_headers_and_small_files() {
     }
 }
 
+/// A GeoJSON, GeoJSON text sequence or CSV file at a URL is downloaded once, to a local copy that
+/// its stream then reads, one pass for its fields and one for its features, whatever the output
+/// (those that profile the layer read the copy a third time): the streams and the conversions
+/// equal the local file's, and the file is downloaded once, in two requests at most (its first
+/// bytes, then the rest; the first may come from the cache of an earlier read).
+#[cfg(remote)]
+#[test]
+fn remote_text_files_stream_from_one_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut layer = sample(4000);
+    layer.features.retain(|f| f.geometry.is_some());
+    let outputs = ["geojsonl", "csv", "fgb", "gpkg"].into_iter().filter(|&e| e != "gpkg" || cfg!(feature = "sqlite"));
+    for (k, name) in ["pts.geojson", "pts.geojsonl", "pts.csv"].into_iter().enumerate() {
+        let local = dir.path().join(name).to_string_lossy().into_owned();
+        crate::write_vector(std::slice::from_ref(&layer), &local, &Default::default()).unwrap();
+        let bytes = std::fs::read(&local).unwrap();
+        let (base, seen) = crate::http::test_server(bytes.clone());
+        // Requests and bytes since the last call.
+        let fetched = || {
+            let ranges = std::mem::take(&mut *seen.lock().unwrap());
+            let total: usize = ranges
+                .iter()
+                .map(|r| {
+                    let (a, b) = r.as_deref().expect("a range request").strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                    b.parse::<usize>().unwrap().min(bytes.len() - 1) + 1 - a.parse::<usize>().unwrap()
+                })
+                .sum();
+            (ranges.len(), total)
+        };
+        let want = open_layers(&local, &Default::default(), 700).unwrap().remove(0).read_all().unwrap();
+        for (j, url) in [format!("{base}/{k}/{name}"), format!("{base}/{k}/signed/{name}?token=a%2Fb")].into_iter().enumerate() {
+            let mut reader = open_layers(&url, &Default::default(), 700).unwrap().remove(0);
+            assert_eq!(reader.layer().name, want.name);
+            let mut got = schema_of(reader.layer());
+            while let Some(chunk) = reader.read_chunk(300).unwrap() {
+                assert!(chunk.features.len() <= 300);
+                got.features.extend(chunk.features);
+            }
+            drop(reader);
+            same_features(&want, &got);
+            let (requests, total) = fetched();
+            assert!(requests <= 2 && total <= bytes.len(), "{name}: {requests} requests for {total} of {} bytes", bytes.len());
+            for ext in outputs.clone() {
+                let (a, b) = (dir.path().join(format!("{name}.{j}.local.{ext}")), dir.path().join(format!("{name}.{j}.url.{ext}")));
+                assert!(can_convert_stream(&url, b.to_str().unwrap(), &Default::default()), "{name} to {ext}");
+                convert(&local, a.to_str().unwrap(), &Default::default()).unwrap();
+                convert(&url, b.to_str().unwrap(), &Default::default()).unwrap();
+                let read = |path: &std::path::Path| {
+                    let mut data = std::fs::read(path).unwrap();
+                    if ext == "gpkg" {
+                        blank_timestamps(&mut data);
+                    }
+                    data
+                };
+                assert_eq!(read(&a), read(&b), "{name} to {ext}");
+                let (requests, total) = fetched();
+                assert!(requests <= 2 && total <= bytes.len(), "{name} to {ext}: {requests} requests for {total} of {} bytes", bytes.len());
+            }
+        }
+    }
+}
+
+/// A `.geojson` URL whose document is a STAC item is read as before, as the footprints of its
+/// items, not streamed as plain GeoJSON; so is one mentioning `stac_version` in a property.
+#[cfg(remote)]
+#[test]
+fn remote_stac_documents_are_not_streamed_as_plain_geojson() {
+    let item = |id: &str| {
+        format!(
+            r#"{{"type":"Feature","stac_version":"1.0.0","id":"{id}","geometry":{{"type":"Point","coordinates":[1,2]}},"bbox":[1,2,1,2],"properties":{{"datetime":"2024-01-01T00:00:00Z"}},"links":[],"assets":{{}}}}"#
+        )
+    };
+    let collection = format!(r#"{{"type":"FeatureCollection","features":[{},{}]}}"#, item("a"), item("b"));
+    let (base, _) = crate::http::test_server(collection.into_bytes());
+    let url = format!("{base}/stac/items.geojson");
+    let want = crate::open_vector(&url, &Default::default()).unwrap().into_resolved_layers().remove(0);
+    let got = open_layers(&url, &Default::default(), 10).unwrap().remove(0).read_all().unwrap();
+    assert_eq!(want.features.len(), 2);
+    same_features(&want, &got);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.geojsonl").to_string_lossy().into_owned();
+    convert(&url, &out, &Default::default()).unwrap();
+    let converted = crate::open_vector(&out, &Default::default()).unwrap().into_resolved_layers().remove(0);
+    let names = |l: &Layer| l.schema.fields().iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    assert_eq!((converted.features.len(), names(&converted)), (2, names(&want)));
+
+    // A collection has no features: its footprints are an empty layer, where plain GeoJSON reads
+    // the document as one feature.
+    let collection = r#"{"type":"Collection","stac_version":"1.0.0","id":"c","description":"d","license":"MIT","extent":{},"links":[]}"#;
+    let (base, _) = crate::http::test_server(collection.as_bytes().to_vec());
+    let url = format!("{base}/stac/collection.geojson");
+    let want = crate::open_vector(&url, &Default::default()).unwrap().into_resolved_layers().remove(0);
+    let got = open_layers(&url, &Default::default(), 10).unwrap().remove(0).read_all().unwrap();
+    assert_eq!(want.features.len(), 0);
+    same_features(&want, &got);
+
+    // A root `stac_version` past the first request's bytes is found after the download.
+    let plain = |i: usize| {
+        format!(
+            r#"{{"type":"Feature","geometry":{{"type":"Point","coordinates":[{i},2]}},"properties":{{"i":{i},"note":"{}"}}}}"#,
+            "x".repeat(200)
+        )
+    };
+    let late: Vec<String> = (0..200).map(plain).collect();
+    let late = format!(r#"{{"type":"FeatureCollection","features":[{}],"stac_version":"1.0.0"}}"#, late.join(","));
+    assert!(late.find("stac_version").unwrap() > 2 * crate::http::FIRST_READ as usize);
+    let (base, _) = crate::http::test_server(late.into_bytes());
+    let url = format!("{base}/late/items.geojson");
+    let want = crate::open_vector(&url, &Default::default()).unwrap().into_resolved_layers().remove(0);
+    let got = open_layers(&url, &Default::default(), 10).unwrap().remove(0).read_all().unwrap();
+    assert_eq!(want.features.len(), 200);
+    same_features(&want, &got);
+
+    // So is one that names a STAC member with an escape.
+    let escaped = r#"{"type":"Collection","stac\u005fversion":"1.0.0","id":"c","description":"d","license":"MIT","extent":{},"links":[]}"#;
+    let (base, _) = crate::http::test_server(escaped.as_bytes().to_vec());
+    let url = format!("{base}/escaped/collection.geojson");
+    let want = crate::open_vector(&url, &Default::default()).unwrap().into_resolved_layers().remove(0);
+    let got = open_layers(&url, &Default::default(), 10).unwrap().remove(0).read_all().unwrap();
+    assert_eq!(want.features.len(), 0);
+    same_features(&want, &got);
+
+    // A document that names `stac_version` only in a value is read whole too, with the features a
+    // stream gives.
+    let plain = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{"note":"stac_version"}}]}"#;
+    let (base, _) = crate::http::test_server(plain.as_bytes().to_vec());
+    let url = format!("{base}/plain/note.geojson");
+    let want = crate::open_vector(&url, &Default::default()).unwrap().into_resolved_layers().remove(0);
+    let got = open_layers(&url, &Default::default(), 10).unwrap().remove(0).read_all().unwrap();
+    same_features(&want, &got);
+}
+
+/// A STAC `.geojson` URL costs one download, as it does for `open_vector`, whether it is read as a
+/// stream or converted: the document is not fetched whole for a stream and again for its fallback.
+#[cfg(remote)]
+#[test]
+fn remote_stac_documents_are_downloaded_once() {
+    let item = |i: usize| {
+        format!(
+            r#"{{"type":"Feature","stac_version":"1.0.0","id":"item-{i}","geometry":{{"type":"Point","coordinates":[{i},2]}},"bbox":[{i},2,{i},2],"properties":{{"datetime":"2024-01-01T00:00:00Z","note":"{}"}},"links":[],"assets":{{}}}}"#,
+            "x".repeat(200)
+        )
+    };
+    let items: Vec<String> = (0..300).map(item).collect();
+    let doc = format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, items.join(",")).into_bytes();
+    assert!(doc.len() > 4 * crate::http::FIRST_READ as usize);
+    let (base, seen) = crate::http::test_server(doc.clone());
+    let fetched = || {
+        let ranges = std::mem::take(&mut *seen.lock().unwrap());
+        let total: usize = ranges
+            .iter()
+            .map(|r| {
+                let (a, b) = r.as_deref().expect("a range request").strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                b.parse::<usize>().unwrap().min(doc.len() - 1) + 1 - a.parse::<usize>().unwrap()
+            })
+            .sum();
+        (ranges.len(), total)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // As `open_vector` reads it.
+    let url = format!("{base}/open/items.geojson");
+    let want = crate::open_vector(&url, &Default::default()).unwrap().into_resolved_layers().remove(0);
+    let (requests, bytes) = fetched();
+    assert_eq!(want.features.len(), 300);
+    assert!(bytes <= doc.len(), "open_vector: {requests} requests, {bytes} of {} bytes", doc.len());
+    let url = format!("{base}/stream/items.geojson");
+    let got = open_layers(&url, &Default::default(), 100).unwrap().remove(0).read_all().unwrap();
+    same_features(&want, &got);
+    let (requests, bytes) = fetched();
+    assert!(bytes <= doc.len(), "open_layers: {requests} requests, {bytes} of {} bytes", doc.len());
+    let url = format!("{base}/convert/items.geojson");
+    let out = dir.path().join("out.geojsonl").to_string_lossy().into_owned();
+    convert(&url, &out, &Default::default()).unwrap();
+    let (requests, bytes) = fetched();
+    assert!(bytes <= doc.len(), "convert: {requests} requests, {bytes} of {} bytes", doc.len());
+    assert_eq!(std::fs::read_to_string(&out).unwrap().lines().count(), 300);
+}
+
+/// An error that a streamed file gives after it is opened names the URL, not the temporary copy.
+#[cfg(remote)]
+#[test]
+fn errors_while_reading_a_remote_stream_name_the_url() {
+    // A coordinate out of range passes the scan of the fields, which skips coordinates, and fails
+    // when the feature is decoded, in the second batch.
+    let point = |i: usize| format!(r#"{{"type":"Feature","geometry":{{"type":"Point","coordinates":[{i},2]}},"properties":{{"i":{i}}}}}"#);
+    let bad = r#"{"type":"Feature","geometry":{"type":"LineString","coordinates":[[0,0],[1e999,1]]},"properties":{"i":250}}"#;
+    let mut features: Vec<String> = (0..300).map(point).collect();
+    features[250] = bad.to_string();
+    let doc = format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, features.join(","));
+    let (base, _) = crate::http::test_server(doc.into_bytes());
+    let url = format!("{base}/bad.geojson?token=secret");
+    let mut reader = open_layers(&url, &Default::default(), 100).unwrap().remove(0);
+    let error = loop {
+        match reader.read_chunk(100) {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the bad feature was read"),
+            Err(e) => break e.to_string(),
+        }
+    };
+    assert!(error.contains(&format!("{base}/bad.geojson")), "{error}");
+    assert!(!error.contains("terrio-") && !error.contains("secret"), "{error}");
+}
+
+/// A `.geojson` URL streams the layer `open_vector` reads from it, or fails where that read fails
+/// (naming the URL): for integers past the 64-bit range, members of `features` that are no
+/// feature, missing or extra commas, text after the document and a repeated `features` member.
+/// Not with GDAL, whose whole read of a URL accepts some of these documents (a trailing comma, a
+/// trailing form feed).
+#[cfg(all(remote, not(feature = "gdal")))]
+#[test]
+fn remote_geojson_streams_what_the_whole_read_reads() {
+    let feature = |props: &str| format!(r#"{{"type":"Feature","geometry":{{"type":"Point","coordinates":[1,2]}},"properties":{props}}}"#);
+    let (a, b) = (feature(r#"{"a":1}"#), feature(r#"{"a":2}"#));
+    let docs = [
+        format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, feature(r#"{"a":9223372036854775808}"#)),
+        format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, feature(r#"{"a":-9223372036854775808,"b":9223372036854775807}"#)),
+        format!(r#"{{"type":"FeatureCollection","big":18446744073709551616,"features":[{a}]}}"#),
+        format!(r#"{{"type":"FeatureCollection","features":[{a},{{"type":"Point","coordinates":[3,4]}}]}}"#),
+        format!(r#"{{"type":"FeatureCollection","features":[{a},{{"type":"LineString","coordinates":[[3,4],[5,6]]}}]}}"#),
+        format!(r#"{{"type":"FeatureCollection","features":[{a},null]}}"#),
+        format!(r#"{{"type":"FeatureCollection" "features":[{a}]}}"#),
+        format!(r#"{{"type":"FeatureCollection","features":[{a} {b}]}}"#),
+        format!(r#"{{"type":"FeatureCollection","features":[{a},]}}"#),
+        format!(r#"{{"type":"FeatureCollection","features":[{a}],}}"#),
+        format!(r#"{{"type":"FeatureCollection","features":[,{a}]}}"#),
+        format!("{{\"type\":\"FeatureCollection\",\"features\":[{a}]}}\u{c}"),
+        format!("{{\"type\":\"FeatureCollection\",\"features\":[{a}]}}\u{feff}"),
+        format!("{{\"type\":\"FeatureCollection\",\"features\":[{a},\u{feff}{b}]}}"),
+        format!(r#"{{"type":"FeatureCollection","features":[{a}],"features":[{b}]}}"#),
+        format!(r#"{{"type":"FeatureCollection","features":[{a}],"features":null}}"#),
+        format!(r#"{{"type":"FeatureCollection","features":null,"features":[{b}]}}"#),
+    ];
+    let outcome = |layer: Result<Layer>| {
+        layer.map(|l| format!("{:?} {:?} {:?}", l.geom_type, l.schema.fields(), l.features)).map_err(|e| e.to_string())
+    };
+    let mut differ = Vec::new();
+    for (k, doc) in docs.iter().enumerate() {
+        let (base, _) = crate::http::test_server(doc.clone().into_bytes());
+        let url = format!("{base}/{k}/doc.geojson");
+        let want = outcome(crate::open_vector(&url, &Default::default()).map(|d| d.into_resolved_layers().remove(0)));
+        let got = outcome(open_layers(&url, &Default::default(), 10).and_then(|mut r| r.remove(0).read_all()));
+        let same = match (&want, &got) {
+            (Err(_), Err(e)) => e.contains(&url),
+            _ => got == want,
+        };
+        if !same {
+            differ.push(format!("document {k}: {doc}\n  whole read: {want:?}\n  stream: {got:?}"));
+        }
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
 /// A query on a GeoPackage on disk filters the rows of the streamed table, reading no other
 /// table, and gives what the same query gives on the layer read whole, also when the reader
 /// cannot evaluate the clause, at a URL (read whole) and with a write-ahead log (read whole).
