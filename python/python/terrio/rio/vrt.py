@@ -721,13 +721,19 @@ class WarpedVRT(DatasetReader):
         return rw
 
     def _source_window(
-        self, level: int | None, window: tuple[int, int, int, int]
+        self,
+        level: int | None,
+        window: tuple[int, int, int, int],
+        bands: list[int] | None = None,
+        alpha_pos: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray | None]:
         """Reads a window of a source level and the validity GDAL's warper gives it.
 
         Args:
             level: The source level (None or an overview index).
             window: `(x, y, w, h)`.
+            bands: Source bands to read, from 1 (defaults to all source bands).
+            alpha_pos: 1-based position of the source alpha band within `bands`, or None.
 
         Returns:
             tuple: The source bands `(count, h, w)` in the working data type (in their own for a
@@ -735,17 +741,19 @@ class WarpedVRT(DatasetReader):
             alpha) the warper uses without nodata values, or None.
         """
         ds = self.src_dataset
-        bands = list(range(1, self._src_count + 1))
+        if bands is None:
+            bands = list(range(1, self._src_count + 1))
+            if all(v is None for v in self._warp_src_nodata) and self._src_alpha:
+                alpha_pos = self._src_alpha
         data = np.asarray(ds._read_level(bands, window, level))
         mask = None
         if all(v is None for v in self._warp_src_nodata):
-            if self._src_alpha:
+            if alpha_pos is not None:
                 # GDALWarpSrcAlphaMasker(): pixels of zero density are left out.
-                mask = data[self._src_alpha - 1] != 0
-            else:
-                if self._uses_dataset_mask():
-                    # GDALWarpSrcMaskMasker(): the source's per-dataset mask.
-                    mask = self._source_mask(level, window)
+                mask = data[alpha_pos - 1] != 0
+            elif self._uses_dataset_mask():
+                # GDALWarpSrcMaskMasker(): the source's per-dataset mask.
+                mask = self._source_mask(level, window)
         if self._converts_window(data.dtype):
             # The source is read in the working data type, unless a `sum` takes it as it is.
             data = gdal_cast(data, self._dtype)
@@ -804,7 +812,29 @@ class WarpedVRT(DatasetReader):
         flags = ds._mask_flags()[0] if ds.count else MaskFlags.all_valid.value
         return bool(flags & MaskFlags.per_dataset.value and not flags & MaskFlags.alpha.value)
 
-    def _raster_window(self) -> dict[str, Any] | None:
+    def _bands_coupled(self) -> bool:
+        """Whether warping a source band depends on other source bands' pixels.
+
+        With several source bands, GDAL 3.12 couples bands through `UNIFIED_SRC_NODATA=YES`
+        when any band has a source nodata value, and through `avoid_all_nodata` when an output
+        nodata value is combined with a source alpha band or per-dataset mask.
+
+        Returns:
+            bool: True when every source band must be warped together.
+        """
+        if self._src_count <= 1:
+            return False
+        if any(v is not None for v in self._warp_src_nodata):
+            return True
+        return self._warp_dst_nodata is not None and (
+            bool(self._src_alpha) or self._uses_dataset_mask()
+        )
+
+    def _raster_window(
+        self,
+        bands: list[int] | None = None,
+        alpha_pos: int | None = None,
+    ) -> dict[str, Any] | None:
         """How `RegionWarp._warp_from` reads and warps a region's window from the source's Raster.
 
         A window read so stays in Rust: no Python object refers to it, so the warp runs without
@@ -814,6 +844,10 @@ class WarpedVRT(DatasetReader):
         whose window `_source_window` would take through steps `_warp_from` takes too: the
         bands, an alpha band or the raster's own mask, and a `gdal_cast` conversion but floats
         into an integer type whose limits the float type does not hold exactly.
+
+        Args:
+            bands: Source bands to read, from 1 (defaults to all source bands).
+            alpha_pos: 1-based position of the source alpha band within `bands`, or None.
 
         Returns:
             dict | None: The keyword arguments of `_warp_from` besides the window's, or None to
@@ -832,10 +866,14 @@ class WarpedVRT(DatasetReader):
         convert = self._converts_window(src)
         if convert and not _terrio._window_converts(src.name, work.name):
             return None
+        if bands is None:
+            bands = list(range(1, self._src_count + 1))
+            if all(v is None for v in self._warp_src_nodata) and self._src_alpha:
+                alpha_pos = self._src_alpha
         alpha, dataset_mask = None, False
         if all(v is None for v in self._warp_src_nodata):
-            if self._src_alpha:
-                alpha = self._src_alpha
+            if alpha_pos is not None:
+                alpha = alpha_pos
             elif self._uses_dataset_mask():
                 # The flag the dataset took from the Raster at open: the Raster itself may be
                 # held by a read on another thread.
@@ -844,7 +882,7 @@ class WarpedVRT(DatasetReader):
                     return None
                 dataset_mask = True
         return {
-            "bands": list(range(1, self._src_count + 1)),
+            "bands": list(bands),
             "dtype": work.name if convert else None,
             "alpha": alpha,
             "dataset_mask": dataset_mask,
@@ -898,10 +936,13 @@ class WarpedVRT(DatasetReader):
         region: tuple[int, int, int, int],
         win: tuple[int, int, int, int] | None = None,
         direct: bool = False,
+        bands: list[int] | None = None,
     ) -> np.ndarray:
-        """Warps a region of a grid (`GDALWarpOperation::WarpRegionToBuffer()`), all bands.
+        """Warps a region of a grid (`GDALWarpOperation::WarpRegionToBuffer()`).
 
-        A `sum` region is warped a part at a time, each part from its own window (`_sum_parts`).
+        When bands are independent (`not self._bands_coupled()`), only the requested source bands
+        are read and warped, batched to fit `warp_mem_limit` before falling back to spatial
+        subdivision (`_sum_parts` for `sum`, `_warp_parts` otherwise).
 
         Args:
             grid: The grid.
@@ -910,33 +951,73 @@ class WarpedVRT(DatasetReader):
             direct: Whether the read is warped straight into its buffer
                 (`VRTWarpedDataset::IRasterIO()`), whose warp gets no extra source size: its
                 kernel scale is the padded window's.
+            bands: Requested VRT bands, from 1 (defaults to all VRT bands).
 
         Returns:
-            numpy.ndarray: `(count, h, w)` in the working data type.
+            numpy.ndarray: `(len(bands), h, w)` in the working data type.
         """
         x, y, w, h = region
+        req = list(range(1, self._count + 1)) if bands is None else list(bands)
+        dtype = np.dtype(self._dtype)
+        out = np.empty((len(req), h, w), dtype)
+        if not req or w == 0 or h == 0:
+            return out
+        positions: dict[int, list[int]] = {}
+        for out_i, b in enumerate(req):
+            out[out_i] = self._init[b - 1] if b <= self._src_count else 0
+            positions.setdefault(b, []).append(out_i)
+        need_dst_alpha = self._dst_alpha != 0 and self._dst_alpha in positions
+        coupled = self._bands_coupled()
+        if coupled:
+            src_bands = list(range(1, self._src_count + 1))
+        else:
+            src_bands = sorted(
+                b for b in positions if b <= self._src_count and b != self._dst_alpha
+            )
+            if not src_bands and need_dst_alpha and self._src_count > 0:
+                src_bands = [self._src_alpha if self._src_alpha else 1]
         rw = self._warper(grid)
         if win is None:
             win = rw.source_window(region)
-        dtype = np.dtype(self._dtype)
-        out = np.empty((self._count, h, w), dtype)
-        for b in range(self._count):
-            out[b] = self._init[b] if b < self._src_count else 0
-        written = np.zeros((h, w), bool)
-        if win is not None and win[2] > 0 and win[3] > 0:
-            parts = [(region, win)]
+        if win is None or win[2] <= 0 or win[3] <= 0 or not src_bands:
+            if need_dst_alpha:
+                for slot in positions[self._dst_alpha]:
+                    out[slot] = 0
+            return out
+        if coupled:
+            batches = [src_bands]
+        else:
+            batch_size = self._band_batch_size(win[2], win[3], w, h, len(src_bands))
+            batches = [src_bands[i : i + batch_size] for i in range(0, len(src_bands), batch_size)]
+        written = np.zeros((h, w), bool) if need_dst_alpha else None
+        use_alpha = bool(self._src_alpha) and all(v is None for v in self._warp_src_nodata)
+        for batch_i, batch in enumerate(batches):
+            read_bands = list(batch)
+            alpha_pos: int | None = None
+            if use_alpha:
+                if self._src_alpha in read_bands:
+                    alpha_pos = read_bands.index(self._src_alpha) + 1
+                else:
+                    read_bands.append(self._src_alpha)
+                    alpha_pos = len(read_bands)
+            full_all = len(read_bands) == self._src_count and read_bands == list(
+                range(1, self._src_count + 1)
+            )
+            src_nd = None if full_all else [self._warp_src_nodata[b - 1] for b in read_bands]
             if self.resampling == Resampling.sum:
-                parts = self._sum_parts(rw, region, win)
+                parts = self._sum_parts(rw, region, win, len(read_bands))
                 # Refused before this region reads any window when one exceeds the budget. Converted
                 # to the working type (see `_sum_holds`), a window is held in both types at once.
-                src, work = np.dtype(self.src_dataset.dtypes[0]), np.dtype(self._dtype)
-                itemsize = src.itemsize + (0 if self._sum_holds(src) else work.itemsize)
+                src_dt = np.dtype(self.src_dataset.dtypes[0])
+                itemsize = src_dt.itemsize + (0 if self._sum_holds(src_dt) else dtype.itemsize)
                 largest = max((part_win[2] * part_win[3] for _, part_win in parts), default=0)
-                _terrio._check_sum_window(largest, itemsize * self._src_count)
+                _terrio._check_sum_window(largest, itemsize * len(read_bands))
+            else:
+                parts = self._warp_parts(rw, region, win, len(read_bands))
             for part, part_win in parts:
                 # Decided as each part starts: a `_read_level` replaced during the read (by another
                 # thread, or by the hook) sends the parts after down the Python path.
-                raster_kwargs = self._raster_window()
+                raster_kwargs = self._raster_window(read_bands, alpha_pos)
                 if self._window_hook is not None:
                     self._window_hook(grid.level, part_win, raster_kwargs is not None)
                 if raster_kwargs is not None:
@@ -947,25 +1028,85 @@ class WarpedVRT(DatasetReader):
                         part_win,
                         init=self._init_value,
                         padded_scale=direct,
+                        src_nodata=src_nd,
                         **raster_kwargs,
                     )
                 else:
-                    data, mask = self._source_window(grid.level, part_win)
-                    warped, done = rw.warp(part, part_win, data, mask, self._init_value, direct)
+                    data, mask = self._source_window(grid.level, part_win, read_bands, alpha_pos)
+                    warped, done = rw.warp(
+                        part, part_win, data, mask, self._init_value, direct, src_nd
+                    )
                 warped, done = np.asarray(warped), np.asarray(done)
                 px, py, pw, ph = part
                 rows, cols = slice(py - y, py - y + ph), slice(px - x, px - x + pw)
-                written[rows, cols] = done
-                for b in range(self._src_count):
-                    out[b, rows, cols] = np.where(done, warped[b], out[b, rows, cols])
-        if self._dst_alpha:
+                if written is not None and batch_i == 0:
+                    written[rows, cols] = done
+                all_done = bool(done.all())
+                for local_i, b in enumerate(batch):
+                    slots = positions.get(b)
+                    if not slots:
+                        continue
+                    if all_done:
+                        for slot in slots:
+                            out[slot, rows, cols] = warped[local_i]
+                    else:
+                        for slot in slots:
+                            out[slot, rows, cols] = np.where(
+                                done, warped[local_i], out[slot, rows, cols]
+                            )
+        if written is not None:
             # GDALWarpDstAlphaMasker(): the density of warped pixels, scaled to DST_ALPHA_MAX.
             amax = {"int16": 32767, "uint16": 65535}.get(dtype.name, 255)
-            out[self._dst_alpha - 1] = np.where(written, amax, 0).astype(dtype)
+            alpha_arr = np.where(written, amax, 0).astype(dtype)
+            for slot in positions[self._dst_alpha]:
+                out[slot] = alpha_arr
         return out
 
+    def _warp_parts(
+        self,
+        rw: Any,
+        region: tuple[int, int, int, int],
+        win: tuple[int, int, int, int],
+        bands: int,
+    ) -> list[tuple[tuple[int, int, int, int], tuple[int, int, int, int]]]:
+        """Splits a non-`sum` region whose working memory exceeds `warp_mem_limit`.
+
+        Halves along the longer side until each part fits, down to single pixels.
+
+        Args:
+            rw: The region's warper.
+            region: `(x, y, w, h)` in the grid.
+            win: The region's source window, not empty.
+            bands: Number of source bands warped in this pass.
+
+        Returns:
+            list: `(part, window)` pairs covering the region, skipping empty source windows.
+        """
+        x, y, w, h = region
+        if self._working_memory(win[2], win[3], w, h, bands) <= self._warp_memory or w * h <= 1:
+            return [(region, win)]
+        if w >= h:
+            half = w // 2
+            halves = [(x, y, half, h), (x + half, y, w - half, h)]
+        else:
+            half = h // 2
+            halves = [(x, y, w, half), (x, y + half, w, h - half)]
+        wins = [rw.source_window(p) for p in halves]
+        if any(v is None for v in wins):
+            return [(region, win)]
+        return [
+            part
+            for p, v in zip(halves, wins, strict=True)
+            if v[2] > 0 and v[3] > 0
+            for part in self._warp_parts(rw, p, v, bands)
+        ]
+
     def _sum_parts(
-        self, rw: Any, region: tuple[int, int, int, int], win: tuple[int, int, int, int]
+        self,
+        rw: Any,
+        region: tuple[int, int, int, int],
+        win: tuple[int, int, int, int],
+        bands: int | None = None,
     ) -> list[tuple[tuple[int, int, int, int], tuple[int, int, int, int]]]:
         """The parts of a `sum` region to warp one at a time, each with its source window.
 
@@ -986,19 +1127,21 @@ class WarpedVRT(DatasetReader):
             rw: The region's warper.
             region: `(x, y, w, h)` in the grid.
             win: The region's source window, not empty.
+            bands: Number of source bands warped in this pass (defaults to all source bands).
 
         Returns:
             list: `(part, window)` pairs covering the region, except for parts whose window is
             empty (no source pixel reaches them).
         """
         x, y, w, h = region
+        n = self._src_count if bands is None else bands
         # Splitting follows GDAL 3.13.3's working-type estimate, even when _sum_holds preserves a
         # narrower source type. The refusal budget below instead counts actual stored types.
         if (
-            self._working_memory(win[2], win[3], w, h) <= self._warp_memory
+            self._working_memory(win[2], win[3], w, h, n) <= self._warp_memory
             or w * h == 1
             or (
-                self._src_count > 1
+                n > 1
                 and self._warp_dst_nodata is not None
                 and any(v is not None for v in self._warp_src_nodata)
             )
@@ -1017,10 +1160,12 @@ class WarpedVRT(DatasetReader):
             part
             for p, v in zip(halves, wins, strict=True)
             if v[2] > 0 and v[3] > 0
-            for part in self._sum_parts(rw, p, v)
+            for part in self._sum_parts(rw, p, v, n)
         ]
 
-    def _working_memory(self, sw: int, sh: int, dw: int, dh: int) -> float:
+    def _working_memory(
+        self, sw: int, sh: int, dw: int, dh: int, bands: int | None = None
+    ) -> float:
         """`GDALWarpOperation::GetWorkingMemoryForWindow()`.
 
         Args:
@@ -1028,11 +1173,13 @@ class WarpedVRT(DatasetReader):
             sh: Its height.
             dw: The destination window's width.
             dh: Its height.
+            bands: Number of source bands in the warp (defaults to all source bands).
 
         Returns:
             float: Bytes.
         """
-        bits = np.dtype(self._dtype).itemsize * 8 * self._src_count
+        n = self._src_count if bands is None else bands
+        bits = np.dtype(self._dtype).itemsize * 8 * n
         src_bits = bits
         ds = self.src_dataset
         if self._src_alpha:
@@ -1040,46 +1187,67 @@ class WarpedVRT(DatasetReader):
         elif ds.count and ds._mask_flags()[0] & MaskFlags.per_dataset.value:
             src_bits += 1
         if any(v is not None for v in self._warp_src_nodata):
-            src_bits += self._src_count
+            src_bits += n
         dst_bits = bits
         if self._warp_dst_nodata is not None:
-            dst_bits += self._src_count
+            dst_bits += n
         if self._dst_alpha:
             dst_bits += 32
         return (float(src_bits) * sw * sh + float(dst_bits) * dw * dh) / 8.0
 
-    # Blocks.
-
-    def _block(self, grid: _Grid, bx: int, by: int) -> np.ndarray:
-        """A warped block (`VRTWarpedDataset::ProcessBlock()`), from the cache when it is there.
+    def _band_batch_size(self, sw: int, sh: int, dw: int, dh: int, count: int) -> int:
+        """Maximum independent source bands fitting `self._warp_memory` for a region.
 
         Args:
-            grid: The grid.
-            bx: The block column.
-            by: The block row.
+            sw: The source window's width.
+            sh: Its height.
+            dw: The destination window's width.
+            dh: Its height.
+            count: Total source bands to warp.
 
         Returns:
-            numpy.ndarray: `(count, h, w)` of the block (partial at the grid's edges).
+            int: Batch size in `[1, count]`.
         """
-        key = (*grid.key(), bx, by)
-        blk = self._blocks.get(key)
-        if blk is not None:
-            self._blocks.move_to_end(key)
-            return blk
-        x, y = bx * grid.bx, by * grid.by
-        region = (x, y, min(grid.bx, grid.width - x), min(grid.by, grid.height - y))
-        blk = self._warp_region(grid, region)
-        self._blocks[key] = blk
-        self._block_bytes += blk.nbytes
-        while self._block_bytes > _BLOCK_CACHE_BYTES and len(self._blocks) > 1:
-            _, old = self._blocks.popitem(last=False)
+        if count <= 1 or self._working_memory(sw, sh, dw, dh, count) <= self._warp_memory:
+            return count
+        fixed = self._working_memory(sw, sh, dw, dh, 0)
+        per_band = self._working_memory(sw, sh, dw, dh, 1) - fixed
+        if per_band <= 0.0:
+            return count
+        budget = self._warp_memory - fixed
+        extra = 1 if self._src_alpha and all(v is None for v in self._warp_src_nodata) else 0
+        fit = int(budget // per_band) - extra
+        return max(1, min(count, fit))
+
+    # Blocks.
+
+    def _cache_put(self, key: tuple[Any, ...], band_arr: np.ndarray) -> None:
+        """Stores one band of a warped block in the bounded LRU cache when it fits.
+
+        Args:
+            key: `(*grid.key(), bx, by, band)`.
+            band_arr: 2D array `(bh, bw)` owning its own buffer.
+        """
+        nbytes = band_arr.nbytes
+        if nbytes > _BLOCK_CACHE_BYTES:
+            return
+        old = self._blocks.pop(key, None)
+        if old is not None:
             self._block_bytes -= old.nbytes
-        return blk
+        while self._block_bytes + nbytes > _BLOCK_CACHE_BYTES and self._blocks:
+            _, evicted = self._blocks.popitem(last=False)
+            self._block_bytes -= evicted.nbytes
+        self._blocks[key] = band_arr
+        self._block_bytes += nbytes
 
     def _grid_window(
         self, grid: _Grid, bands: Any, window: tuple[int, int, int, int]
     ) -> np.ndarray:
         """An integer window of a grid, assembled from its warped blocks.
+
+        Blocks are cached per band (`(*grid.key(), bx, by, band)`), keeping total cached bytes
+        at or below `_BLOCK_CACHE_BYTES`. When bands are independent, only missing requested
+        bands are warped, batched by `warp_mem_limit`.
 
         Args:
             grid: The grid.
@@ -1090,18 +1258,103 @@ class WarpedVRT(DatasetReader):
             numpy.ndarray: `(bands, h, w)`.
         """
         x, y, w, h = window
-        idx = [b - 1 for b in bands]
-        out = np.empty((len(idx), h, w), np.dtype(self._dtype))
+        req = list(bands)
+        dtype = np.dtype(self._dtype)
+        out = np.empty((len(req), h, w), dtype)
+        if not req or w == 0 or h == 0:
+            return out
+        positions: dict[int, list[int]] = {}
+        for out_i, b in enumerate(req):
+            positions.setdefault(b, []).append(out_i)
+        unique = list(positions)
+        gkey = grid.key()
+        coupled = self._bands_coupled()
         for by in range(y // grid.by, (y + h - 1) // grid.by + 1):
             for bx in range(x // grid.bx, (x + w - 1) // grid.bx + 1):
-                blk = self._block(grid, bx, by)
                 x0, y0 = bx * grid.bx, by * grid.by
+                bw = min(grid.bx, grid.width - x0)
+                bh = min(grid.by, grid.height - y0)
                 cx0, cy0 = max(x, x0), max(y, y0)
-                cx1 = min(x + w, x0 + blk.shape[2])
-                cy1 = min(y + h, y0 + blk.shape[1])
-                out[:, cy0 - y : cy1 - y, cx0 - x : cx1 - x] = blk[
-                    idx, cy0 - y0 : cy1 - y0, cx0 - x0 : cx1 - x0
-                ]
+                cx1 = min(x + w, x0 + bw)
+                cy1 = min(y + h, y0 + bh)
+                dst_rows, dst_cols = slice(cy0 - y, cy1 - y), slice(cx0 - x, cx1 - x)
+                blk_rows, blk_cols = slice(cy0 - y0, cy1 - y0), slice(cx0 - x0, cx1 - x0)
+                missing: list[int] = []
+                for b in unique:
+                    key = (*gkey, bx, by, b)
+                    cached = self._blocks.get(key)
+                    if cached is not None:
+                        self._blocks.move_to_end(key)
+                        piece = cached[blk_rows, blk_cols]
+                        for slot in positions[b]:
+                            out[slot, dst_rows, dst_cols] = piece
+                    else:
+                        missing.append(b)
+                if not missing:
+                    continue
+                region = (x0, y0, bw, bh)
+                band_bytes = bh * bw * dtype.itemsize
+                if coupled:
+                    cache_all = self._count * band_bytes <= _BLOCK_CACHE_BYTES
+                    req_coupled = list(range(1, self._count + 1)) if cache_all else missing
+                    blk = self._warp_region(grid, region, bands=req_coupled)
+                    single = blk.shape[0] == 1
+                    for local_i, b in enumerate(req_coupled):
+                        slots = positions.get(b)
+                        if slots:
+                            piece = blk[local_i, blk_rows, blk_cols]
+                            for slot in slots:
+                                out[slot, dst_rows, dst_cols] = piece
+                        if band_bytes <= _BLOCK_CACHE_BYTES:
+                            arr = blk[local_i] if single else blk[local_i].copy()
+                            self._cache_put((*gkey, bx, by, b), arr)
+                else:
+                    rw = self._warper(grid)
+                    win = rw.source_window(region)
+                    if win is None or win[2] <= 0 or win[3] <= 0:
+                        for b in missing:
+                            val = (
+                                0
+                                if (b > self._src_count or b == self._dst_alpha)
+                                else self._init[b - 1]
+                            )
+                            for slot in positions[b]:
+                                out[slot, dst_rows, dst_cols] = val
+                            if band_bytes <= _BLOCK_CACHE_BYTES:
+                                self._cache_put((*gkey, bx, by, b), np.full((bh, bw), val, dtype))
+                        continue
+                    has_dst_alpha = self._dst_alpha != 0 and self._dst_alpha in missing
+                    ordered = sorted(b for b in missing if b != self._dst_alpha)
+                    batch_size = self._band_batch_size(win[2], win[3], bw, bh, max(1, len(ordered)))
+                    batches: list[list[int]] = []
+                    if ordered:
+                        for i in range(0, len(ordered), batch_size):
+                            batches.append(ordered[i : i + batch_size])
+                        if has_dst_alpha:
+                            batches[0].append(self._dst_alpha)
+                    elif has_dst_alpha:
+                        batches.append([self._dst_alpha])
+                    cache_dst_alpha = (
+                        self._dst_alpha != 0
+                        and not has_dst_alpha
+                        and (*gkey, bx, by, self._dst_alpha) not in self._blocks
+                        and band_bytes <= _BLOCK_CACHE_BYTES
+                    )
+                    for batch_i, batch in enumerate(batches):
+                        req_batch = (
+                            [*batch, self._dst_alpha] if batch_i == 0 and cache_dst_alpha else batch
+                        )
+                        blk = self._warp_region(grid, region, win=win, bands=req_batch)
+                        single = blk.shape[0] == 1
+                        for local_i, b in enumerate(req_batch):
+                            slots = positions.get(b)
+                            if slots:
+                                piece = blk[local_i, blk_rows, blk_cols]
+                                for slot in slots:
+                                    out[slot, dst_rows, dst_cols] = piece
+                            if band_bytes <= _BLOCK_CACHE_BYTES:
+                                arr = blk[local_i] if single else blk[local_i].copy()
+                                self._cache_put((*gkey, bx, by, b), arr)
         return out
 
     def _read_level(
@@ -1195,7 +1448,7 @@ class WarpedVRT(DatasetReader):
         Raises:
             RasterioIOError: If the window's corners cannot be transformed.
         """
-        nx, ny, nxs, nys = iw
+        _, _, nxs, nys = iw
         bh, bw = buf
         whole = iw == (0, 0, grid.width, grid.height)
         if self.resampling == Resampling.sum and whole and grid.full and (bw < nxs or bh < nys):
@@ -1239,26 +1492,7 @@ class WarpedVRT(DatasetReader):
             from terrio.rio.errors import RasterioIOError
 
             raise RasterioIOError("Too many points failed to transform")
-        if (
-            self._working_memory(win[2], win[3], nxs, nys) > self._warp_memory
-            and nxs >= 2
-            and nys >= 2
-        ):
-            # More working memory than the warp allows: halves, along the longest side.
-            if nxs >= nys:
-                half = nxs // 2
-                parts = [(nx, ny, half, nys), (nx + half, ny, nxs - half, nys)]
-                axis = 2
-            else:
-                half = nys // 2
-                parts = [(nx, ny, nxs, half), (nx, ny + half, nxs, nys - half)]
-                axis = 1
-            return np.concatenate(
-                [self._dataset_io(grid, idx, p, p, (p[3], p[2]), rs, routed) for p in parts],
-                axis=axis,
-            )
-        out = self._warp_region(grid, iw, win, direct=True)
-        return out[[b - 1 for b in idx]]
+        return self._warp_region(grid, iw, win=win, direct=True, bands=idx)
 
     def _fallback_io(
         self,

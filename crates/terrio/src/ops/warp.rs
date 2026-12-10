@@ -8448,6 +8448,10 @@ impl RegionWarp {
     }
 
     fn context(&self) -> WarpContext<'_> {
+        self.context_for(&self.src_nodata)
+    }
+
+    fn context_for(&self, src_nodata: &[Option<f64>]) -> WarpContext<'_> {
         WarpContext {
             t: &self.t,
             approx: Approx { base: &self.t, max_error: self.error_threshold, check_aliasing: self.grid_invariant },
@@ -8459,10 +8463,10 @@ impl RegionWarp {
             resident: false,
             guessed: false,
             missed: std::sync::atomic::AtomicBool::new(false),
-            bands: self.src_nodata.len(),
+            bands: src_nodata.len(),
             out_bits: self.out_type.size_bytes() * 8,
-            source_bits: self.out_type.size_bytes() * self.src_nodata.len() * 8,
-            src_has_nodata: self.src_nodata.iter().any(Option::is_some),
+            source_bits: self.out_type.size_bytes() * src_nodata.len() * 8,
+            src_has_nodata: src_nodata.iter().any(Option::is_some),
             src_has_alpha: false,
             dst_has_alpha: false,
             // A warped VRT's validity is unified (rasterio's UNIFIED_SRC_NODATA=YES, see
@@ -8550,7 +8554,30 @@ impl RegionWarp {
         init: f64,
         padded_scale: bool,
     ) -> Result<(RasterData, Vec<bool>)> {
+        self.warp_bands(region, window, data, mask, &self.src_nodata, init, padded_scale)
+    }
+
+    /// As [`RegionWarp::warp`], warping a subset of bands whose per-band source nodata values are
+    /// given by `src_nodata` while reusing this warper's transformer and cached source window.
+    ///
+    /// Destination mask decisions (`runs_without_masks`) still use the full band count configured
+    /// at construction (`self.src_nodata.len()`) so subset warps match full-band warps when bands
+    /// are independent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn warp_bands<'a>(
+        &self,
+        region: (usize, usize, usize, usize),
+        window: (usize, usize, usize, usize),
+        data: impl Into<RasterDataRef<'a>>,
+        mask: Option<&[bool]>,
+        src_nodata: &[Option<f64>],
+        init: f64,
+        padded_scale: bool,
+    ) -> Result<(RasterData, Vec<bool>)> {
         let data = data.into();
+        if src_nodata.is_empty() {
+            return Err(Error::InvalidArgument("no bands to warp".into()));
+        }
         if !(self.sum_scale.is_finite() && self.sum_scale > 0.0) {
             return Err(Error::InvalidArgument(format!("the sum scale must be a positive number, not {}", self.sum_scale)));
         }
@@ -8562,12 +8589,12 @@ impl RegionWarp {
         if dw == 0 || dh == 0 {
             return Ok((RasterData::new_filled(self.out_type, 0, 0.0), Vec::new()));
         }
-        let bands = self.src_nodata.len();
+        let bands = src_nodata.len();
         let n = dw * dh;
         let fill = warp_round(init, self.out_type);
         let mut out = RasterData::new_filled(self.out_type, n * bands, fill);
         let mut written = vec![false; n];
-        let mut ctx = self.context();
+        let mut ctx = self.context_for(src_nodata);
         if let Some((sx, sy, sw, sh, _, raw_w, raw_h)) = self.source_window_full(&ctx, region)
             && sw > 0
             && sh > 0
@@ -8579,11 +8606,24 @@ impl RegionWarp {
             if data.len() != sn * bands || mask.is_some_and(|m| m.len() != sn) {
                 return Err(Error::InvalidArgument("the source window's pixels do not match its size".into()));
             }
-            let (valid, unified) = self.validity(data, sn, mask);
+            let (valid, unified) = self.validity_for(data, sn, mask, src_nodata);
             ctx.unified_center = unified;
             let (raw_w, raw_h) = if padded_scale { (sw as f64, sh as f64) } else { (raw_w, raw_h) };
             let chunk = Chunk { dx, dy, dw, dh, sx, sy, sw, sh, raw_w, raw_h };
             let src_masked = valid.iter().any(Option::is_some);
+            let holds_nodata = self.dst_nodata.is_some_and(|nd| is_nodata(warp_round(init, self.out_type), nd));
+            // As `Warp::context`: GDAL 3.12.2 moves only a pixel whose every band is at nodata.
+            // For a band subset without unified masking, keep the full band count's
+            // `runs_without_masks` decision so subset warps match full-band warps.
+            let avoid_nodata = if bands > 1 && unified {
+                Some(false)
+            } else if bands != self.src_nodata.len() && self.dst_nodata.is_some() {
+                let no_masks =
+                    runs_without_masks(self.out_type, self.resampling, self.dst_nodata, self.src_nodata.len(), holds_nodata, src_masked);
+                Some(!no_masks)
+            } else {
+                None
+            };
             // A warped VRT's bands are of its working type (rasterio sets it to the VRT's type).
             let storage = Storage {
                 work_type: self.out_type,
@@ -8592,11 +8632,10 @@ impl RegionWarp {
                 resampling: self.resampling,
                 bands,
                 src_masked,
-                // As `Warp::context`: GDAL 3.12.2 moves only a pixel whose every band is at nodata.
-                avoid_nodata: (bands > 1 && unified).then_some(false),
+                avoid_nodata,
                 avoid_all_nodata: bands > 1 && unified,
             };
-            let mut sink = storage.sink(self.dst_nodata.is_some_and(|nd| is_nodata(warp_round(init, self.out_type), nd)));
+            let mut sink = storage.sink(holds_nodata);
             // The working type here is the output type, not the source's: nearest values of
             // another type are still rounded and clamped by `Sink::value`.
             sink.keeps_source_values &= data.data_type() == self.out_type;
@@ -8662,15 +8701,21 @@ impl RegionWarp {
     /// with several bands, as rasterio sets `UNIFIED_SRC_NODATA=YES`, only the unified mask,
     /// valid where any band is (so a band valid everywhere makes every pixel valid, and a band's
     /// own nodata values are warped where another band is valid). Without nodata values, `mask`.
-    fn validity(&self, data: RasterDataRef<'_>, sn: usize, mask: Option<&[bool]>) -> (Vec<Option<Vec<bool>>>, bool) {
-        let bands = self.src_nodata.len();
-        if self.src_nodata.iter().all(Option::is_none) {
+    fn validity_for(
+        &self,
+        data: RasterDataRef<'_>,
+        sn: usize,
+        mask: Option<&[bool]>,
+        src_nodata: &[Option<f64>],
+    ) -> (Vec<Option<Vec<bool>>>, bool) {
+        let bands = src_nodata.len();
+        if src_nodata.iter().all(Option::is_none) {
             return (vec![mask.map(<[bool]>::to_vec); bands], mask.is_some());
         }
         let per_band: Vec<Option<Vec<bool>>> = with_ref!(data, v => {
             (0..bands)
                 .map(|b| {
-                    let nd = self.src_nodata[b]?;
+                    let nd = src_nodata[b]?;
                     let m: Vec<bool> = v[b * sn..(b + 1) * sn].iter().map(|x| !is_nodata(crate::pixel::Pixel::to_f64(*x), nd)).collect();
                     // GDALWarpNoDataMasker(): a band without nodata pixels needs no mask.
                     if m.iter().all(|x| *x) { None } else { Some(m) }
@@ -15143,5 +15188,59 @@ mod overview_tests {
         };
         assert_eq!(values.as_slice(), &[0]);
         assert_eq!(direct.raster.data.to_f64_vec(), eager.raster.data.to_f64_vec());
+    }
+
+    #[test]
+    fn region_warp_subset_bands_match_full_warp() {
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let (sw, sh) = (24, 20);
+        let src_gt = [0.0, 10.0, 0.0, 200.0, 0.0, -10.0];
+        let dst_gt = [5.0, 13.0, 0.0, 195.0, 0.0, -13.0];
+        let region = (0, 0, 16, 14);
+        let total = 4usize;
+
+        for resampling in [Resampling::Nearest, Resampling::Bilinear, Resampling::Cubic, Resampling::Average, Resampling::Sum] {
+            for (dst_nodata, init) in [(None, 0.0), (Some(255.0), 255.0), (Some(255.0), 0.0)] {
+                let rw =
+                    RegionWarp::new((sw, sh), src_gt, &srs, &srs, dst_gt, resampling, 0.125, DataType::U8, vec![None; total], dst_nodata)
+                        .unwrap();
+                let win = rw.source_window(region).unwrap();
+                let sn = win.2 * win.3;
+                let mut full_data = Vec::with_capacity(total * sn);
+                for b in 0..total {
+                    for i in 0..sn {
+                        full_data.push(((i * 17 + b * 53) % 256) as u8);
+                    }
+                }
+                let (full_out, full_written) = rw.warp(region, win, &RasterData::U8(full_data.clone()), None, init, false).unwrap();
+                let RasterData::U8(full_vals) = full_out else {
+                    panic!("expected U8 output");
+                };
+                let n = region.2 * region.3;
+                for subset in [vec![0], vec![2], vec![1, 3]] {
+                    let mut sub_data = Vec::with_capacity(subset.len() * sn);
+                    for &b in &subset {
+                        sub_data.extend_from_slice(&full_data[b * sn..(b + 1) * sn]);
+                    }
+                    let (sub_out, sub_written) =
+                        rw.warp_bands(region, win, &RasterData::U8(sub_data), None, &vec![None; subset.len()], init, false).unwrap();
+                    let RasterData::U8(sub_vals) = sub_out else {
+                        panic!("expected U8 output");
+                    };
+                    assert_eq!(sub_written, full_written, "{resampling:?} dst_nodata={dst_nodata:?} init={init}");
+                    for (local, &b) in subset.iter().enumerate() {
+                        assert_eq!(
+                            &sub_vals[local * n..(local + 1) * n],
+                            &full_vals[b * n..(b + 1) * n],
+                            "{resampling:?} dst_nodata={dst_nodata:?} init={init} band={b}"
+                        );
+                    }
+                }
+            }
+        }
+        let rw = RegionWarp::new((sw, sh), src_gt, &srs, &srs, dst_gt, Resampling::Nearest, 0.125, DataType::U8, vec![None; total], None)
+            .unwrap();
+        let win = rw.source_window(region).unwrap();
+        assert!(rw.warp_bands(region, win, &RasterData::U8(Vec::new()), None, &[], 0.0, false).is_err());
     }
 }

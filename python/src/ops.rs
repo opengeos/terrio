@@ -2237,11 +2237,12 @@ impl PyRegionWarp {
     ///     init: The value of pixels no valid source pixel reaches.
     ///     padded_scale: Compute the kernel's scale from the padded source window, as GDAL's
     ///         warped VRT does when it warps a read straight into the buffer.
+    ///     src_nodata: Optional per-band source nodata values when warping a subset of bands.
     ///
     /// Returns:
     ///     tuple: The region's pixels `(bands, height, width)` and a bool array `(height, width)`
     ///     of the pixels warped.
-    #[pyo3(signature = (region, window, data, mask=None, init=0.0, padded_scale=false))]
+    #[pyo3(signature = (region, window, data, mask=None, init=0.0, padded_scale=false, src_nodata=None))]
     #[allow(clippy::too_many_arguments)]
     fn warp<'py>(
         &self,
@@ -2252,6 +2253,7 @@ impl PyRegionWarp {
         mask: Option<&Bound<'py, PyUntypedArray>>,
         init: f64,
         padded_scale: bool,
+        src_nodata: Option<Vec<Option<f64>>>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
         let mask: Option<Vec<bool>> = match mask {
             None => None,
@@ -2260,9 +2262,13 @@ impl PyRegionWarp {
                 other => other.to_f64_vec().into_iter().map(|x| x != 0.0).collect(),
             }),
         };
+        let out_bands = src_nodata.as_ref().map_or(self.bands, Vec::len);
         let inner = &self.inner;
         let result = crate::raster::with_numpy(data, |data, borrowed| {
-            let warp = || inner.warp(region, window, data, mask.as_deref(), init, padded_scale);
+            let warp = || match src_nodata.as_deref() {
+                Some(nd) => inner.warp_bands(region, window, data, mask.as_deref(), nd, init, padded_scale),
+                None => inner.warp(region, window, data, mask.as_deref(), init, padded_scale),
+            };
             if borrowed {
                 // Preserve detach_result's panic conversion without releasing the GIL or
                 // invoking Python callbacks while the NumPy slice is borrowed.
@@ -2276,7 +2282,7 @@ impl PyRegionWarp {
         crate::pass_on_http_retries(py);
         crate::pass_on_nodata_warnings(py);
         let (out, written) = result?.py()?;
-        region_arrays(py, region, self.bands, out, written)
+        region_arrays(py, region, out_bands, out, written)
     }
 
     /// Reads a region's source window from a `Raster` and warps the region from it, the GIL
@@ -2300,13 +2306,15 @@ impl PyRegionWarp {
     ///         left out, or None.
     ///     dataset_mask: Whether the raster's own mask of the window marks the valid pixels
     ///         (non-zero), used without `alpha`.
+    ///     src_nodata: Optional per-band source nodata values when warping a subset of bands;
+    ///         length must match `bands`.
     ///
     /// Returns:
     ///     tuple: As for `warp`.
     ///
     /// Raises:
     ///     RasterioIOError: If the window cannot be read, as `DatasetReader._read_level` raises it.
-    #[pyo3(name = "_warp_from", signature = (raster, level, region, window, bands, init=0.0, padded_scale=false, dtype=None, alpha=None, dataset_mask=false))]
+    #[pyo3(name = "_warp_from", signature = (raster, level, region, window, bands, init=0.0, padded_scale=false, dtype=None, alpha=None, dataset_mask=false, src_nodata=None))]
     #[allow(clippy::too_many_arguments)]
     fn warp_from<'py>(
         &self,
@@ -2321,15 +2329,27 @@ impl PyRegionWarp {
         dtype: Option<&str>,
         alpha: Option<usize>,
         dataset_mask: bool,
+        src_nodata: Option<Vec<Option<f64>>>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
         let work = dtype.map(terrio::ops::parse_data_type).transpose().py()?;
+        if let Some(ref nd) = src_nodata
+            && nd.len() != bands.len()
+        {
+            return Err(invalid(format!("src_nodata length {} does not match {} bands", nd.len(), bands.len())));
+        }
         if alpha.is_some_and(|a| a == 0 || a > bands.len()) {
             return Err(invalid(format!("alpha must be one of the {} bands read", bands.len())));
         }
+        let out_bands = src_nodata.as_ref().map_or(self.bands, Vec::len);
         if region.2 == 0 || region.3 == 0 {
             let empty = RasterData::U8(Vec::new());
-            let (out, written) = py.detach_result(|| self.inner.warp(region, window, &empty, None, init, padded_scale)).py()?;
-            return region_arrays(py, region, self.bands, out, written);
+            let (out, written) = py
+                .detach_result(|| match src_nodata.as_deref() {
+                    Some(nd) => self.inner.warp_bands(region, window, &empty, None, nd, init, padded_scale),
+                    None => self.inner.warp(region, window, &empty, None, init, padded_scale),
+                })
+                .py()?;
+            return region_arrays(py, region, out_bands, out, written);
         }
         let (x, y, w, h) = window;
         let win = Window::new(x, y, w, h);
@@ -2364,10 +2384,13 @@ impl PyRegionWarp {
                 {
                     data = warp_window::convert(&data, t)?;
                 }
-                inner.warp(region, window, &data, mask.as_deref(), init, padded_scale)
+                match src_nodata.as_deref() {
+                    Some(nd) => inner.warp_bands(region, window, &data, mask.as_deref(), nd, init, padded_scale),
+                    None => inner.warp(region, window, &data, mask.as_deref(), init, padded_scale),
+                }
             })
             .py()?;
-        region_arrays(py, region, self.bands, out, written)
+        region_arrays(py, region, out_bands, out, written)
     }
 }
 
