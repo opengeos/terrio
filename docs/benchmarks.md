@@ -454,8 +454,8 @@ sources; GDAL writes GeoJSON text sequences in WGS 84, and CSV geometry as WKT i
 Text has no index or columnar layout, so every read needs the whole file and parses it whole.
 terrio reads every column through `terrio.open_stream` (`full`) and `terrio.open_vector`
 (`eager`), and two columns through `open_stream`; GDAL reads all three with `pyogrio.read_arrow`,
-a CSV with `AUTODETECT_TYPE=YES`, terrio's default. terrio streams a local file only: over HTTP,
-`open_stream` downloads the file and reads it eagerly, so `full` and `eager` time the same path.
+a CSV with `AUTODETECT_TYPE=YES`, terrio's default. Over HTTP, `open_stream` downloads the file
+once to a temporary file and streams it from there, while `open_vector` reads the document whole.
 For CSV, both keep the `WKT` column as text. GDAL detects the column types from the first megabyte
 (`AUTODETECT_SIZE_LIMIT`), terrio from the whole file in a pass of its own, which its time includes.
 

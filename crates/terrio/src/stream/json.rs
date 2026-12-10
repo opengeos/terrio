@@ -117,7 +117,8 @@ enum State {
 }
 
 /// The features of a GeoJSON document, read one at a time; the document's other members
-/// (`type`, `name`, `crs`...) are collected as they are met.
+/// (`type`, `name`, `crs`...) are collected as they are met, until a `type` that is not
+/// `FeatureCollection`, where the document ends.
 pub(crate) struct Collection<R: Read> {
     s: Scanner<R>,
     state: State,
@@ -136,6 +137,11 @@ impl<R: Read> Collection<R> {
             _ => return Err(bad("the document is not a JSON object")),
         }
         Ok(Self { s, state: State::Members, members: Map::new(), has_features: false })
+    }
+
+    /// Whether nothing but white space follows the document, once its features are read.
+    pub(crate) fn at_end(&mut self) -> Result<bool> {
+        Ok(self.state == State::Done && self.s.skip_ws()?.is_none())
     }
 
     /// Reads the next feature's text into `out` (cleared first). `false` at the end of the
@@ -168,6 +174,10 @@ impl<R: Read> Collection<R> {
                         raw.clear();
                         self.s.value(&mut raw)?;
                         let v: Value = serde_json::from_slice(&raw).map_err(bad)?;
+                        // Another type is no collection: its other members are left unread.
+                        if key == "type" && v.as_str() != Some("FeatureCollection") {
+                            self.state = State::Done;
+                        }
                         self.members.insert(key, v);
                     }
                 },
