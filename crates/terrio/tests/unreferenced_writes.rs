@@ -397,6 +397,22 @@ fn raw_header_drivers_report_geotransform_presence() {
     )
     .unwrap();
 
+    // Idrisi RST: without bounds, with partial bounds, and with all four bounds yielding (0, 1, 0, 4, 0, -1).
+    let rst_header_base = "file format : IDRISI Raster A.1\nfile title  :\ndata type   : byte\nfile type   : binary\ncolumns     : 4\nrows        : 4\nref. system : plane\nref. units  : m\nunit dist.  : 1.0000000\n";
+    let rst_plain = dir.path().join("plain.rst");
+    std::fs::write(&rst_plain, &pixels).unwrap();
+    std::fs::write(dir.path().join("plain.rdc"), rst_header_base).unwrap();
+    let rst_partial = dir.path().join("partial.rst");
+    std::fs::write(&rst_partial, &pixels).unwrap();
+    std::fs::write(dir.path().join("partial.rdc"), format!("{rst_header_base}min. x      : 0.0\nmax. x      : 4.0\n")).unwrap();
+    let rst_ref = dir.path().join("ref.rst");
+    std::fs::write(&rst_ref, &pixels).unwrap();
+    std::fs::write(
+        dir.path().join("ref.rdc"),
+        format!("{rst_header_base}min. x      : 0.0\nmax. x      : 4.0\nmin. y      : 0.0\nmax. y      : 4.0\n"),
+    )
+    .unwrap();
+
     use terrio::ops::overview::OverviewSelection;
     use terrio::ops::translate::{TranslateOptions, translate_path_to_file};
 
@@ -410,6 +426,9 @@ fn raw_header_drivers_report_geotransform_presence() {
         (&envi_pam, true, Some([0.0, 1.0, 0.0, 4.0, 0.0, -1.0])),
         (&ers_plain, false, None),
         (&ers_ref, true, Some([0.0, 1.0, 0.0, 4.0, 0.0, -1.0])),
+        (&rst_plain, false, None),
+        (&rst_partial, false, None),
+        (&rst_ref, true, Some([0.0, 1.0, 0.0, 4.0, 0.0, -1.0])),
     ]
     .into_iter()
     .enumerate()

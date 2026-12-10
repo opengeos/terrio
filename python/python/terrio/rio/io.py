@@ -1546,7 +1546,7 @@ class DatasetReader(DatasetBase):
         # terrio's geotransform for rasters without georeferencing is (0, 1, 0, height, 0, -1),
         # which GDAL reports as the identity. `has_transform` reports whether the raster has a
         # geotransform of its own, so a real (1, 0, 0, 0, -1, height) is kept as GDAL keeps it.
-        if not getattr(raster, "has_transform", True):
+        if not raster.has_transform:
             self._transform = Affine.identity()
             self._georeferenced = False
 

@@ -172,6 +172,24 @@ def _write_header_and_container_fixtures(tmp_path: Path) -> tuple[list[Path], li
         "    RegistrationCoord End\n  RasterInfo End\nDatasetHeader End\n"
     )
 
+    # Idrisi RST
+    rst_base = (
+        "file format : IDRISI Raster A.1\nfile title  :\ndata type   : byte\n"
+        "file type   : binary\ncolumns     : 4\nrows        : 4\n"
+        "ref. system : plane\nref. units  : m\nunit dist.  : 1.0000000\n"
+    )
+    rst_plain = tmp_path / "plain.rst"
+    rst_plain.write_bytes(pixels)
+    (tmp_path / "plain.rdc").write_text(rst_base)
+    rst_partial = tmp_path / "partial.rst"
+    rst_partial.write_bytes(pixels)
+    (tmp_path / "partial.rdc").write_text(rst_base + "min. x      : 0.0\nmax. x      : 4.0\n")
+    rst_ref = tmp_path / "ref.rst"
+    rst_ref.write_bytes(pixels)
+    (tmp_path / "ref.rdc").write_text(
+        rst_base + "min. x      : 0.0\nmax. x      : 4.0\nmin. y      : 0.0\nmax. y      : 4.0\n"
+    )
+
     # VRT
     vrt_plain = tmp_path / "plain.vrt"
     vrt_plain.write_text(
@@ -204,8 +222,17 @@ def _write_header_and_container_fixtures(tmp_path: Path) -> tuple[list[Path], li
         "<PAMDataset><GeoTransform>0, 1, 0, 4, 0, -1</GeoTransform></PAMDataset>"
     )
 
-    unreferenced = [ehdr_plain, envi_plain, ers_plain, vrt_plain, nc_plain, zarr_plain]
-    referenced = [ehdr_ref, envi_ref, ers_ref, vrt_ref, jp2_pam]
+    unreferenced = [
+        ehdr_plain,
+        envi_plain,
+        ers_plain,
+        rst_plain,
+        rst_partial,
+        vrt_plain,
+        nc_plain,
+        zarr_plain,
+    ]
+    referenced = [ehdr_ref, envi_ref, ers_ref, rst_ref, vrt_ref, jp2_pam]
     return unreferenced, referenced
 
 
