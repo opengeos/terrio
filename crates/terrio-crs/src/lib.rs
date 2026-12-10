@@ -3657,20 +3657,25 @@ impl Transformer {
 
     /// Transforms bounds with `densify` interior points per edge. Projected boxes containing
     /// a pole include that pole and the full longitude range in a geographic target CRS.
-    /// Geographic antimeridian crossings retain scalar longitude minima and maxima; wrapped
-    /// bounds with `min_x > max_x` are not produced.
+    /// When a non-identity transformation into a wrapping geographic CRS has an edge crossing
+    /// the antimeridian (or covering a full longitude revolution), the longitude bounds expand
+    /// to the full `[-180°, 180°]` range in the target's angular units; wrapped bounds with
+    /// `min_x > max_x` are not produced.
     /// Counts above 65,536 interior points per edge are refused to bound computation time.
     pub fn transform_bounds_densified(&self, b: (f64, f64, f64, f64), densify: usize) -> Result<(f64, f64, f64, f64)> {
         let steps = densify.checked_add(1).ok_or_else(|| Error::Crs("densify count is too large".into()))?;
         if densify > 65_536 {
             return Err(Error::Crs("densify count must not exceed 65536 interior points per edge".into()));
         }
+        let half_turn = (!self.identity && self.cartesian_dst.is_none()).then(|| self.dst.wrapped_longitude_half_turn()).flatten();
+        let track_main = half_turn.is_some() && steps >= 4;
+        let mut tracker = half_turn.map(AntimeridianTracker::new);
         let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         for i in 0..=steps {
             let t = i as f64 / steps as f64;
             let x = b.0 + (b.2 - b.0) * t;
             let y = b.1 + (b.3 - b.1) * t;
-            for (px, py) in [(x, b.1), (x, b.3), (b.0, y), (b.2, y)] {
+            for (edge, (px, py)) in [(x, b.1), (x, b.3), (b.0, y), (b.2, y)].into_iter().enumerate() {
                 if let Ok((tx, ty)) = self.transform(px, py)
                     && tx.is_finite()
                     && ty.is_finite()
@@ -3679,13 +3684,48 @@ impl Transformer {
                     y0 = y0.min(ty);
                     x1 = x1.max(tx);
                     y1 = y1.max(ty);
+                    if track_main && let Some(tracker) = &mut tracker {
+                        tracker.push(edge, Some(self.dst.longitude_coordinate(tx, ty)));
+                    }
+                } else if track_main && let Some(tracker) = &mut tracker {
+                    tracker.push(edge, None);
                 }
             }
         }
         if !x0.is_finite() {
             return Err(Error::Crs("no point of the bounds could be transformed".into()));
         }
-        if self.src.is_projected() && self.dst.is_geographic() {
+        if let Some(half) = half_turn
+            && let Some(mut tracker) = tracker
+        {
+            if !track_main {
+                // With fewer than four steps per edge (densify <= 2), a wide non-crossing edge
+                // can jump more than 180° in one hop while a 360° edge's corners can coincide.
+                // Probe the edges without altering the sampled latitudes or recording diagnostics.
+                const PROBE_STEPS: usize = 23;
+                for i in 0..=PROBE_STEPS {
+                    let t = i as f64 / PROBE_STEPS as f64;
+                    let x = b.0 + (b.2 - b.0) * t;
+                    let y = b.1 + (b.3 - b.1) * t;
+                    for (edge, (px, py)) in [(x, b.1), (x, b.3), (b.0, y), (b.2, y)].into_iter().enumerate() {
+                        let lon = self
+                            .bounds_probe_point(px, py)
+                            .filter(|(tx, ty)| tx.is_finite() && ty.is_finite())
+                            .map(|(tx, ty)| self.dst.longitude_coordinate(tx, ty));
+                        tracker.push(edge, lon);
+                    }
+                    if tracker.crossed {
+                        break;
+                    }
+                }
+            }
+            if tracker.crossed || (self.cartesian_src.is_none() && tracker.full_source_turn_covered(&self.src, b)) {
+                let mut bounds = (x0, y0, x1, y1);
+                self.dst.expand_longitude_bounds(&mut bounds, half);
+                (x0, y0, x1, y1) = bounds;
+            }
+        }
+        if self.src.is_projected() && self.dst.is_geographic() && self.cartesian_dst.is_none() {
             // Synthetic probes must not record diagnostics or change operation reporting for
             // actual edge coordinates. In particular, UTM's projected pole is usually outside
             // the box and outside the datum operation's area of use.
@@ -3728,6 +3768,38 @@ impl Transformer {
         Ok((x0, y0, x1, y1))
     }
 
+    /// Transform a synthetic bounds-probe point without recording diagnostics.
+    fn bounds_probe_point(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        if self.is_identity_2d() {
+            return Some((x, y));
+        }
+        let (x, y, z) = match &self.cartesian_src {
+            Some(src) => src.unproject_geocentric(x, y, 0.0)?,
+            None => (x, y, 0.0),
+        };
+        if self.web_mercator_to_wgs84 {
+            let (lon, lat) = mercator_sphere_inverse(x, y)?;
+            return self.dst.project(lon, lat);
+        }
+        let beyond = self.cartesian_src.is_none() && self.src.source_degrees(x, y).is_some_and(|(lon, _)| lon.to_radians().abs() > 10.0);
+        let (res, used) = route::recording(|| -> Option<(f64, f64)> {
+            let (lon, lat) = self.src.unproject(x, y)?;
+            let mut p = datum::Point { lon, lat, h: z, t: self.time };
+            if let Some(steps) = &self.motion {
+                p = datum::run(steps, p, false, true)?;
+            }
+            let q = self.bounds_probe_forward(x, y, p)?;
+            self.project_after_operation((x, y), (lon, lat), q)
+        });
+        if beyond && used.iter().any(|u| u.shifts) {
+            return None;
+        }
+        res
+    }
+
     /// Apply the forward policy to a synthetic bounds probe without recording diagnostics.
     fn bounds_probe_forward(&self, x: f64, y: f64, p: datum::Point) -> Option<datum::Point> {
         if self.policy.only_best && !self.route.same_datum() {
@@ -3748,6 +3820,56 @@ impl Transformer {
             })?;
             (!refused_ballpark.get()).then_some(q)
         }
+    }
+}
+
+/// Tracks consecutive transformed longitudes along the four edges of a bounding box to detect
+/// antimeridian crossings in a wrapping geographic target CRS.
+struct AntimeridianTracker {
+    half: f64,
+    tol: f64,
+    prev: [Option<f64>; 4],
+    all_ok: [bool; 4],
+    crossed: bool,
+}
+
+impl AntimeridianTracker {
+    fn new(half: f64) -> Self {
+        Self { half, tol: half * 1e-12, prev: [None; 4], all_ok: [true; 4], crossed: false }
+    }
+
+    fn push(&mut self, edge: usize, lon: Option<f64>) {
+        let Some(lon) = lon else {
+            self.prev[edge] = None;
+            self.all_ok[edge] = false;
+            return;
+        };
+        if self.crossed {
+            return;
+        }
+        // Longitudes on the cut (±half) belong to both sides; skipping them avoids treating a
+        // box corner at ±180° as a crossing while still catching an edge passing from one side
+        // of ±180° to the other through a sampled point on the cut.
+        if self.half - lon.abs() <= self.tol {
+            return;
+        }
+        if let Some(prev) = self.prev[edge]
+            && (lon - prev).abs() > self.half + self.tol
+        {
+            self.crossed = true;
+        }
+        self.prev[edge] = Some(lon);
+    }
+
+    /// Whether a geographic source box spans at least one full revolution and every sample along
+    /// a longitude-varying edge transformed cleanly.
+    fn full_source_turn_covered(&self, src: &Def, b: (f64, f64, f64, f64)) -> bool {
+        let Some(period) = src.longitude_period() else { return false };
+        let Some(span) = src.longitude_span(b) else { return false };
+        if span < period {
+            return false;
+        }
+        if src.longitude_is_first_axis() { self.all_ok[0] || self.all_ok[1] } else { self.all_ok[2] || self.all_ok[3] }
     }
 }
 
@@ -3851,6 +3973,123 @@ mod tests {
         let identity = Transformer::new(&SpatialRef::from_epsg(4326).unwrap(), &SpatialRef::from_epsg(4326).unwrap()).unwrap();
         assert_eq!(identity.transform_bounds_densified(b, 65_536).unwrap(), b);
         assert!(t.transform_bounds((f64::NAN, f64::NAN, f64::NAN, f64::NAN)).is_err());
+    }
+
+    #[test]
+    fn transform_bounds_expands_antimeridian_crossings_to_full_longitude() {
+        let wgs84 = SpatialRef::from_epsg(4326).unwrap();
+        let sphere = SpatialRef::from_proj4("+proj=longlat +R=6371229 +no_defs").unwrap();
+        let nad83 = SpatialRef::from_epsg(4269).unwrap();
+        let merc = SpatialRef::from_epsg(3857).unwrap();
+        let utm60 = SpatialRef::from_epsg(32660).unwrap();
+        let h = 20_037_508.342_789_244;
+
+        // Every box from #1613 crossing ±180° must cover [-180, 180] for every densify count.
+        let crossing_cases = [
+            ("sphere 0.1 deg grid", &sphere, (-180.05, -90.05, 179.95, 90.05)),
+            ("sphere 0.25 deg grid", &sphere, (-180.125, -90.125, 179.875, 90.125)),
+            ("sphere 0..360 grid", &sphere, (-0.125, -90.125, 359.875, 90.125)),
+            ("sphere exact 0..360", &sphere, (0.0, -90.0, 360.0, 90.0)),
+            ("sphere 180..540", &sphere, (180.0, 0.0, 540.0, 10.0)),
+            ("sphere multi-turn 0..720", &sphere, (0.0, 0.0, 720.0, 10.0)),
+            ("sphere partial west", &sphere, (-180.05, -10.0, -170.0, 10.0)),
+            ("sphere partial east", &sphere, (170.0, -10.0, 180.05, 10.0)),
+            ("EPSG:4269 global", &nad83, (-180.05, -90.0, 179.95, 90.0)),
+            ("EPSG:3857 global shifted", &merc, (-1.001 * h, -1e6, 0.999 * h, 1e6)),
+            ("EPSG:32660 across 180", &utm60, (600_000.0, 0.0, 900_000.0, 1_000_000.0)),
+        ];
+        for (label, src, box_in) in crossing_cases {
+            let t = Transformer::new(src, &wgs84).unwrap();
+            for densify in [0, 1, 2, 21, 100] {
+                let out = t.transform_bounds_densified(box_in, densify).unwrap();
+                assert_eq!((out.0, out.2), (-180.0, 180.0), "{label} densify={densify}: {out:?}");
+                assert!(out.1 <= out.3 && out.1.is_finite() && out.3.is_finite(), "{label} densify={densify}: {out:?}");
+            }
+        }
+
+        // Identical CRSs keep original coordinates verbatim, even past ±180°.
+        let id = Transformer::new(&wgs84, &wgs84).unwrap();
+        let past = (-180.05, -90.0, 179.95, 90.0);
+        for densify in [0, 1, 2, 21, 100] {
+            assert_eq!(id.transform_bounds_densified(past, densify).unwrap(), past);
+        }
+
+        // Exact [-180, 180] stays [-180, 180].
+        let sphere_t = Transformer::new(&sphere, &wgs84).unwrap();
+        for densify in [0, 1, 2, 21, 100] {
+            assert_eq!(sphere_t.transform_bounds_densified((-180.0, -90.0, 180.0, 90.0), densify).unwrap(), (-180.0, -90.0, 180.0, 90.0));
+        }
+
+        // Wide boxes that do NOT cross ±180° must retain their true longitude bounds even at densify=0.
+        let non_crossing = [
+            ("sphere -120..120", &sphere, (-120.0, -10.0, 120.0, 10.0), (-120.0, 120.0)),
+            ("sphere -179..179", &sphere, (-179.0, -10.0, 179.0, 10.0), (-179.0, 179.0)),
+            ("sphere wholly past 180", &sphere, (190.0, 0.0, 210.0, 10.0), (-170.0, -150.0)),
+            ("EPSG:3857 -162..162", &merc, (-0.9 * h, -1e6, 0.9 * h, 1e6), (-162.0, 162.0)),
+        ];
+        for (label, src, box_in, (exp_min, exp_max)) in non_crossing {
+            let t = Transformer::new(src, &wgs84).unwrap();
+            for densify in [0, 1, 2, 21] {
+                let out = t.transform_bounds_densified(box_in, densify).unwrap();
+                assert!(
+                    (out.0 - exp_min).abs() < 1e-9 && (out.2 - exp_max).abs() < 1e-9,
+                    "{label} densify={densify}: got ({}, {}), expected ({exp_min}, {exp_max})",
+                    out.0,
+                    out.2
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn transform_bounds_antimeridian_edges_units_axes_and_probes() {
+        let wgs84 = SpatialRef::from_epsg(4326).unwrap();
+
+        // Vertical edge crossing ±180° in Polar Stereographic (EPSG:3413, lon_0 = -45).
+        let polar = Transformer::new(&SpatialRef::from_epsg(3413).unwrap(), &wgs84).unwrap();
+        for densify in [0, 21] {
+            let out = polar.transform_bounds_densified((-2e6, 0.5e6, -1e6, 2.5e6), densify).unwrap();
+            assert_eq!((out.0, out.2), (-180.0, 180.0), "vertical edge densify={densify}: {out:?}");
+        }
+        // Boundary pole corner lying directly on ±180° must not falsely expand to +180°.
+        let boundary = polar.transform_bounds((-1e6, 0.0, 2e6, 1e6)).unwrap();
+        assert_eq!(boundary.0, -180.0);
+        assert!(boundary.2 < 176.0, "{boundary:?}");
+
+        // Alternate angular units and prime meridian: EPSG:4807 (NTF Paris, grads, half-turn = 200).
+        let paris = SpatialRef::from_epsg(4807).unwrap();
+        let to_paris = Transformer::new(&wgs84, &paris).unwrap();
+        for densify in [0, 21] {
+            let crossing = to_paris.transform_bounds_densified((-179.0, 40.0, -176.0, 45.0), densify).unwrap();
+            assert_eq!((crossing.0, crossing.2), (-200.0, 200.0), "paris crossing densify={densify}: {crossing:?}");
+            let local = to_paris.transform_bounds_densified((0.0, 40.0, 10.0, 45.0), densify).unwrap();
+            assert!(local.0 > -10.0 && local.2 < 20.0, "paris local densify={densify}: {local:?}");
+        }
+
+        // Swapped axis order (+axis=neu): longitude is the second coordinate.
+        let neu = SpatialRef::from_proj4("+proj=longlat +datum=WGS84 +axis=neu +no_defs").unwrap();
+        let sphere = SpatialRef::from_proj4("+proj=longlat +R=6371229 +no_defs").unwrap();
+        let to_neu = Transformer::new(&sphere, &neu).unwrap();
+        for densify in [0, 21] {
+            let out = to_neu.transform_bounds_densified((-180.05, -10.0, 179.95, 10.0), densify).unwrap();
+            assert_eq!((out.1, out.3), (-180.0, 180.0), "neu densify={densify}: {out:?}");
+            assert!((out.0 - -10.0).abs() < 1e-9 && (out.2 - 10.0).abs() < 1e-9, "neu densify={densify}: {out:?}");
+        }
+
+        // Target with +over does not wrap longitudes, so bounds stay unwrapped.
+        let src_over = SpatialRef::from_proj4("+proj=longlat +R=6371229 +over +no_defs").unwrap();
+        let dst_over = SpatialRef::from_proj4("+proj=longlat +datum=WGS84 +over +no_defs").unwrap();
+        let over_t = Transformer::new(&src_over, &dst_over).unwrap();
+        for densify in [0, 21] {
+            let out = over_t.transform_bounds_densified((-180.05, -10.0, 179.95, 10.0), densify).unwrap();
+            assert!((out.0 - -180.05).abs() < 1e-9 && (out.2 - 179.95).abs() < 1e-9, "over densify={densify}: {out:?}");
+        }
+
+        // Low-densify synthetic probes must not record diagnostics on a regional box.
+        let regional = Transformer::new(&SpatialRef::from_epsg(25830).unwrap(), &wgs84).unwrap();
+        let rb = regional.transform_bounds_densified((500_000.0, 4_000_000.0, 600_000.0, 4_100_000.0), 0).unwrap();
+        assert!(rb.0 > -4.0 && rb.2 < -1.0, "{rb:?}");
+        assert_eq!(regional.diagnostics.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     /// GDAL 3.12.1 axis predicates: projected, geographic, 3D and non-NE controls.
