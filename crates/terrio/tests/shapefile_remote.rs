@@ -466,3 +466,16 @@ fn a_prj_too_large_to_fetch_whole_gives_the_download_s_result() {
     let (_, bytes, _) = counter.take();
     assert!(bytes > prj.len() as u64, "{bytes} bytes: the files are downloaded");
 }
+
+#[test]
+fn a_remote_bbox_read_names_the_layer_without_the_url_query() {
+    let directory = fixture(true);
+    let (base, counter) = serve(directory.path().to_path_buf());
+    let url = format!("{base}/points.shp?token=a.b");
+    let options = VectorOpenOptions { spatial_filter: Some(BOXES[0]), ..Default::default() };
+    let layer = terrio::open_vector(&url, &options).unwrap().layers.remove(0);
+    let (_, bytes, _) = counter.take();
+    assert!(bytes < 400_000, "{bytes} bytes: read by range");
+    assert_eq!(layer.name, "points");
+    assert_eq!(terrio::list_layers(&url).unwrap(), vec!["points".to_string()]);
+}

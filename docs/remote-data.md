@@ -89,8 +89,8 @@ records of the `.shp` and their `.dbf` rows together, each in as few requests as
 layout allows, in blocks of 8 KiB unless `TERRIO_HTTP_BLOCK_SIZE` (or `CPL_VSIL_CURL_CHUNK_SIZE`)
 sets them. Values, feature ids, `skip` and `max` are those of the local file. The files are
 downloaded as before when the shapefile has no usable `.shx` or `.qix` (missing, malformed, or for
-another number of shapes), when there is no bbox, and when the records and rows would cost as much
-as half of the `.shp` and `.dbf`, counting each request as 16 KiB and the blocks around each
+another number of shapes), when there is no bbox, and, without `max`, when the records and rows
+would cost as much as half of the `.shp` and `.dbf`, counting each request as 16 KiB and the blocks around each
 record (a box over a large share of an unsorted shapefile). `terrio.list_layers` of such a URL
 requests the first bytes of the `.shp` only. The read by range needs the `.shp`, `.shx`, `.dbf`
 and `.qix` (requested in the case of the `.shp`'s extension: `FOO.SHP` takes `FOO.QIX`), and takes
