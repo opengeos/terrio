@@ -1640,9 +1640,10 @@ pub(crate) fn open_lazy_bytes(bytes: Vec<u8>) -> Result<crate::LazyRaster> {
 }
 
 fn open_lazy_source(source: StreamSource, path: Option<&str>) -> Result<crate::LazyRaster> {
+    // The error names the file without the userinfo, query or fragment of its URL.
     let (reader, mut ds) = Jp2Window::open(source).map_err(|e| match path {
         _ if e.is_resource_refusal() => e,
-        Some(p) => Error::InvalidData(format!("{p}: {e}")),
+        Some(p) => Error::InvalidData(format!("{}: {e}", crate::vsi::redact_diagnostic_location(p))),
         None => e,
     })?;
     if let Some(p) = path {
@@ -1869,6 +1870,20 @@ pub(crate) fn to_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Catches the error of a remote JPEG 2000 file whose codestream cannot be read repeating its
+    /// URL with the query, where a signed URL carries its credentials: the file is named without it.
+    #[cfg(remote)]
+    #[test]
+    fn the_error_of_a_remote_file_names_it_without_its_query() {
+        let _http = crate::http::cache_test_guard();
+        let mut bytes = b"\0\0\0\x0cjP  \r\n\x87\n".to_vec();
+        bytes.resize(4096, 0);
+        let (url, _) = crate::http::tests::serve(bytes, crate::http::tests::Mode::Ranges);
+        let url = url.replace("/data", "/f.jp2?sig=FAKE-SIGNATURE");
+        let e = crate::LazyRaster::open(&url).expect_err("a file without a codestream is refused").to_string();
+        assert!(e.contains("/f.jp2?<redacted>: ") && !e.contains("sig=") && !e.contains("FAKE-SIGNATURE"), "{e}");
+    }
 
     /// A top-level box of `typ` holding `payload`.
     fn jp2_box(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {

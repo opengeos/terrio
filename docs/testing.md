@@ -234,6 +234,10 @@ such as "unexpected token" remain intact when no credential parameter is present
 The same policy applies to schemeless `#` fragments. Bare schemeless suffixes
 without a `name=value` credential parameter remain literal filenames or keys;
 queries and fragments of locations with a URL scheme are always redacted.
+A JPEG 2000 file and a GRIB2 file cut short, read lazily through `terrio.rio.open`,
+`terrio.open_raster(..., lazy=True)` and `terrio.info`, fail in their decoders, whose
+errors name the file without its query; the whole exception chain is checked. The native
+regressions are `cargo test -p terrio --lib the_error_of_a_remote_file_names_it_without_its_query`.
 
 ## Configuration alias precedence
 
