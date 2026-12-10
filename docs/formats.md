@@ -1158,7 +1158,9 @@ Each class or association is a layer named `Topic.Class`, with `TID` first.
 Simple values are text; a reference is the identifier, or an object when it has a
 `BID`, an `ORDER_POS` or association attributes; structures, `BAG` and `LIST`
 are always a JSON array of `{"Model.Struct": {...}}`. The first geometry
-attribute of a class is the layer's geometry, and the layers have no CRS. `ARC`
+attribute of a class is the layer's geometry (Point, MultiLineString or
+MultiPolygon; MultiPoint or GeometryCollection when the attribute holds several
+points or different kinds), and the layers have no CRS. `ARC`
 segments, `XMLBLBOX`, one-dimensional coordinates and incremental transfers are
 errors. Model validation is not done.
 

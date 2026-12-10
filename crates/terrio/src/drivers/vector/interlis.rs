@@ -15,7 +15,9 @@
 //!   use write them, joins into one array.
 //! - A geometry attribute holds a `COORD`, `POLYLINE` or `SURFACE`, directly or wrapped in structures
 //!   that hold nothing else. The first one a class shows is the layer's geometry (Point,
-//!   MultiLineString or MultiPolygon); the others are JSON.
+//!   MultiLineString or MultiPolygon); the others are JSON, where each
+//!   child element name holds an array. Several of one kind in an attribute make a multi-geometry
+//!   (several points a MultiPoint), and different kinds a GeometryCollection.
 //!
 //! The file is UTF-8, as the coding requires; another declared encoding is refused.
 //! `CLIPPED` parts are separate lines or polygons, `LINEATTR` is skipped. Refused: `ARC` and other
@@ -26,7 +28,7 @@
 //!
 //! Validation against the model (areas, intersections, types, cardinalities, dangling references)
 //! is not the reader's job. Hostile or broken input is an error, never a crash: nesting is bounded
-//! as in the XML reader, a file that ends inside an element or has a second root is refused,
+//! at 256 levels, a file that ends inside an element or has a second root is refused,
 //! coordinates must be finite and a ring must close.
 //!
 //! The whole dataset is held in memory. Input already in memory is limited to 256 MiB. A file read
@@ -48,6 +50,10 @@ fn invalid(message: impl std::fmt::Display) -> Error {
 }
 
 const NAMESPACE: &str = "http://www.interlis.ch/INTERLIS2.3";
+
+/// The deepest nesting read. Real files nest about ten levels, and values are converted
+/// recursively, so this stays well within a small stack.
+const MAX_DEPTH: usize = 256;
 
 /// Whether `e` is the root of an INTERLIS 2.3 transfer.
 fn is_transfer(e: &BytesStart) -> bool {
@@ -82,14 +88,27 @@ pub(crate) fn looks_like(head: &[u8]) -> bool {
 
 /// Reads the layers of an XTF file.
 pub(crate) fn read(path: &str) -> Result<Vec<Layer>> {
-    parse(std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?))
+    let file = std::fs::File::open(path)?;
+    reserve(file.metadata()?.len())?;
+    parse(std::io::BufReader::with_capacity(1 << 20, file))
 }
 
 /// Reads the layers of an XTF held in memory, which may come from anywhere: it is refused over the
 /// size CityGML's reader accepts. A file read from its path is not limited.
 pub(crate) fn read_bytes(bytes: &[u8]) -> Result<Vec<Layer>> {
     check_size(bytes.len())?;
+    reserve(bytes.len() as u64)?;
     parse(bytes)
+}
+
+/// Reserves, and releases, the memory reading `len` bytes takes, about 3 bytes per byte (3.3 GB for
+/// a 1.26 GB file), so that a file too large for it fails here instead of aborting half-way.
+fn reserve(len: u64) -> Result<()> {
+    let need = usize::try_from(len).unwrap_or(usize::MAX).saturating_mul(3);
+    let mut probe: Vec<u8> = Vec::new();
+    probe.try_reserve_exact(need).map_err(|_| {
+        Error::ResourceLimit(format!("INTERLIS: reading {len} bytes needs about {need} bytes of memory, more than is available"))
+    })
 }
 
 fn check_size(len: usize) -> Result<()> {
@@ -173,8 +192,8 @@ fn parse<R: BufRead>(input: R) -> Result<Vec<Layer>> {
                 return Err(invalid("only UTF-8 files are supported"));
             }
             Event::Start(e) => {
-                if depth >= xml::MAX_DEPTH {
-                    return Err(invalid(format!("elements nest deeper than {} levels", xml::MAX_DEPTH)));
+                if depth >= MAX_DEPTH {
+                    return Err(invalid(format!("elements nest deeper than {} levels", MAX_DEPTH)));
                 }
                 if depth == 1 {
                     in_data = e.local_name().into_inner() == "DATASECTION";
@@ -450,6 +469,10 @@ fn value(e: &Element) -> Result<Value> {
 
 /// A structure value as an object of its attributes.
 fn structure(e: &Element) -> Result<Value> {
+    // A reference is an attribute of a structure, not the structure itself (manual 3.3.11.14).
+    if e.attr("REF").is_some() {
+        return Err(invalid(format!("the structure {} has a REF", e.name)));
+    }
     let mut map = Map::new();
     for attribute in &e.children {
         insert(&mut map, attribute)?;
@@ -572,6 +595,17 @@ mod tests {
     }
 
     #[test]
+    fn xtf_nesting_up_to_the_limit_fits_a_small_stack() {
+        let nested =
+            |levels: usize| data(&format!(r#"<M.T.A TID="1">{}{}</M.T.A>"#, "<a><M.S>".repeat(levels), "</M.S></a>".repeat(levels)));
+        let (deepest, deeper) = (nested((MAX_DEPTH - 4) / 2), nested(MAX_DEPTH / 2));
+        let thread = std::thread::Builder::new().stack_size(1 << 20);
+        let read = thread.spawn(move || (parse(deepest.as_bytes()).is_ok(), parse(deeper.as_bytes()).is_err())).unwrap();
+        assert_eq!(read.join().unwrap(), (true, true));
+        assert!(matches!(reserve(u64::MAX), Err(Error::ResourceLimit(_))));
+    }
+
+    #[test]
     fn xtf_is_recognised_by_its_2_3_transfer_root() {
         assert!(looks_like(data("").as_bytes()));
         assert!(looks_like(b"\xef\xbb\xbf<?xml version=\"1.0\"?>\n<TRANSFER xmlns=\"http://www.interlis.ch/INTERLIS2.3\">"));
@@ -641,6 +675,7 @@ mod tests {
             r#"<M.T.A TID="1"><S><V>x</V></S></M.T.A>"#,
             r#"<M.T.A TID="1"><B><XMLBLBOX><a/></XMLBLBOX></B></M.T.A>"#,
             r#"<M.T.A TID="1"><R REF="p"><M.T.As/><M.T.As/></R></M.T.A>"#,
+            r#"<M.T.A TID="1"><L><M.T.B REF="p"/></L></M.T.A>"#,
         ] {
             assert!(parse(data(body).as_bytes()).is_err(), "{body}");
         }
