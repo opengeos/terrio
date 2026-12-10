@@ -190,6 +190,9 @@ UNREAD = object()
         "read_dataframe",
         "geoparquet-stream",
         "geoparquet-json",
+        "geoparquet-json-embedded",
+        "proj-spaced-init",
+        "proj-with-brace",
     ],
 )
 def test_a_stored_init_file_is_never_opened(tmp_path, surface):
@@ -224,6 +227,8 @@ def test_a_stored_init_file_is_never_opened(tmp_path, surface):
             crs = {"proj": "longlat", "init": init}
             if surface == "geoparquet-stream":
                 crs = f"+proj=longlat +init={init}"
+            elif surface == "geoparquet-json-embedded":
+                crs = {"proj": f"longlat +init={init}"}
             geo = {
                 "version": "1.0.0",
                 "primary_column": "geometry",
@@ -239,7 +244,13 @@ def test_a_stored_init_file_is_never_opened(tmp_path, surface):
             return path
         path = tmp_path / f"{name}.shp"
         terrio.Layer.from_geojson(POINT, name=name, crs="EPSG:4326").write(str(path))
-        path.with_suffix(".prj").write_text(f"+proj=longlat +init={init}")
+        if surface == "proj-spaced-init":
+            prj = f"+proj=longlat +init  ={init}"
+        elif surface == "proj-with-brace":
+            prj = f"+proj=longlat +init={init} +t={{"
+        else:
+            prj = f"+proj=longlat +init={init}"
+        path.with_suffix(".prj").write_text(prj)
         return path
 
     def exported_crs(path):
@@ -271,9 +282,34 @@ def test_a_stored_init_file_is_never_opened(tmp_path, surface):
         writer.wait()
     assert not log.exists(), log.read_text()
     assert crs is None or crs is UNREAD
+    if surface not in ("proj-with-brace", "proj-spaced-init"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            assert exported_crs(dataset("registry", "epsg:4326")) is not None
+    elif surface == "proj-spaced-init":
+        from terrio._crs import names_init_file
+
+        assert not names_init_file("+proj=longlat +init  =epsg:4326")
+
+
+def test_wkt_proj4_extension_is_preserved():
+    """A WKT definition containing an `EXTENSION["PROJ4", ...]` with an `init` parameter is
+    parsed as WKT, not as a PROJ string, so it keeps its CRS without warning.
+    """
+    pytest.importorskip("pyproj")
+    from terrio._crs import dataframe_crs, names_init_file
+
+    wkt = (
+        'GEOGCS["Custom",DATUM["D_Custom",SPHEROID["Custom",6371000,298.257]],'
+        'PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],'
+        'EXTENSION["PROJ4","+proj=longlat +init=custom:demo"]]'
+    )
+    assert not names_init_file(wkt)
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
-        assert exported_crs(dataset("registry", "epsg:4326")) is not None
+        normalized = dataframe_crs(wkt)
+    assert normalized is not None
+    assert "6371000" in normalized
 
 
 WITHOUT_PYPROJ = """
@@ -328,23 +364,37 @@ def test_cf_attributes_naming_an_init_file_never_open_it(tmp_path, key):
     pipe, log = tmp_path / "init", tmp_path / "opens.log"
     os.mkfifo(pipe)
 
-    def crs(attrs):
+    from terrio.rio.errors import CRSError as RioCRSError
+
+    def crs(attrs, *, allow_crs_error=False):
         data = xarray.DataArray(
             np.zeros((2, 2), "float32"), dims=("y", "x"), coords={"x": [0.5, 1.5], "y": [1.5, 0.5]}
         )
         data = data.assign_coords(spatial_ref=xarray.DataArray(0, attrs=attrs))
-        try:
-            return data.terrio.crs
-        except Exception:  # noqa: BLE001 - a value terrio refuses may raise
-            return None
+        if allow_crs_error:
+            try:
+                return data.terrio.crs
+            except (terrio.CRSError, RioCRSError):
+                return None
+        return data.terrio.crs
 
     lonlat = {"grid_mapping_name": "latitude_longitude"}
     writer = subprocess.Popen([sys.executable, "-c", PIPE_WRITER, str(pipe), str(log), INIT_FILE])
     try:
-        found = crs({**lonlat, key: f"+init={pipe}:demo"})
+        found = crs({**lonlat, key: f"+init={pipe}:demo"}, allow_crs_error=True)
     finally:
         writer.kill()
         writer.wait()
     assert not log.exists(), log.read_text()
     assert found is None
     assert crs({**lonlat, "geographic_crs_name": "WGS 84"}) is not None
+    assert (
+        crs(
+            {
+                **lonlat,
+                "geographic_crs_name": "WGS 84",
+                "comment": "Example +init=custom:demo",
+            }
+        )
+        is not None
+    )

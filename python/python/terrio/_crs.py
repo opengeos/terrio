@@ -26,9 +26,30 @@ from terrio import _terrio
 from terrio import errors as _terrio_errors
 from terrio._warnings import warn_user
 
-# A PROJ string's `init` parameter, after pyproj's normalization of the spaces around `=`.
+# A PROJ string's `init` parameter, after removing whitespace/pluses around `=`.
 _INIT_PARAMETER = re.compile(r"(?:^|[\s+])init=([^\s+]*)", re.IGNORECASE)
 _EPSG_INIT = re.compile(r"epsg:[0-9]+", re.IGNORECASE)
+_WKT_HEAD = re.compile(
+    r"^\s*(?:GEOGCS|PROJCS|COMPD_CS|LOCAL_CS|GEOCCS|VERT_CS|FITTED_CS|"
+    r"GEOGCRS|GEOGRAPHICCRS|PROJCRS|PROJECTEDCRS|COMPOUNDCRS|BOUNDCRS|"
+    r"ENGCRS|ENGINEERINGCRS|VERTCRS|VERTICALCRS|GEODCRS|GEODETICCRS|"
+    r"PARAMETRICCRS|TIMECRS|"
+    r"DERIVED(?:PROJ|PROJECTED|GEOG|GEOGRAPHIC|GEOD|GEODETIC|"
+    r"VERT|VERTICAL|ENG|ENGINEERING|PARAMETRIC|TIME)CRS)\s*\[",
+    re.IGNORECASE,
+)
+
+
+def _names_init_file_text(text: str) -> bool:
+    """Whether PROJ parameter text holds an `init` that is not an EPSG code."""
+    normalized = re.sub(r"[\s+]*=[\s+]*", "=", text)
+    return any(not _EPSG_INIT.fullmatch(m.group(1)) for m in _INIT_PARAMETER.finditer(normalized))
+
+
+def _is_wkt(definition: str) -> bool:
+    """Whether `definition` is WKT1 or WKT2, which pyproj does not parse as PROJ parameters."""
+    stripped = definition.strip()
+    return stripped.endswith("]") and _WKT_HEAD.match(stripped) is not None
 
 
 def names_init_file(definition: str) -> bool:
@@ -36,8 +57,10 @@ def names_init_file(definition: str) -> bool:
 
     PROJ opens FILE to expand `+init=FILE:KEY`, whatever it is: a local file, a device, or a
     FIFO or pipe, on which the read blocks. `+init=epsg:<code>` is looked up in PROJ's database.
-    pyproj hands PROJ a definition in PROJ parameters when it holds `=` (a PROJ string, its spaces
-    around `=` dropped) or is a JSON object with a `proj` or `init` key.
+    pyproj hands PROJ a definition in PROJ parameters when it holds `=` (a PROJ string, spaces
+    around `=` tolerated by PROJ) or is a JSON object with a `proj` or `init` key (whose values
+    pyproj joins into PROJ parameters). WKT definitions (including `EXTENSION["PROJ4", ...]`)
+    and PROJJSON objects are not parsed as PROJ strings.
 
     Args:
         definition: A stored CRS definition.
@@ -45,15 +68,26 @@ def names_init_file(definition: str) -> bool:
     Returns:
         bool: True when the definition has an `init` parameter that is not an EPSG code.
     """
+    if _is_wkt(definition):
+        return False
     if "{" in definition:
         try:
             params = json.loads(definition, strict=False)
         except ValueError:
-            return False
-        init = params.get("init") if isinstance(params, dict) else None
-        return init is not None and not _EPSG_INIT.fullmatch(str(init).strip())
-    text = re.sub(r"[\s+]?=[\s+]?", "=", definition)
-    return any(not _EPSG_INIT.fullmatch(m.group(1)) for m in _INIT_PARAMETER.finditer(text))
+            params = None
+        if isinstance(params, dict):
+            if "proj" not in params and "init" not in params:
+                return False
+            parts = []
+            for key, value in params.items():
+                if isinstance(value, (list, tuple)):
+                    value = ",".join(str(item) for item in value)
+                if value is None or str(value) == "True":
+                    parts.append(f"+{key}")
+                elif str(value) != "False":
+                    parts.append(f"+{key}={value}")
+            return _names_init_file_text(" ".join(parts))
+    return _names_init_file_text(definition)
 
 
 def dataframe_crs(

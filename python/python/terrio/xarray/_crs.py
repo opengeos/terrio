@@ -266,9 +266,13 @@ def crs_from_cf(attrs: Any) -> CRS | None:
         import pyproj
     except ImportError:
         return None
-    # pyproj parses the CF names and a refused `spatial_ref` or `crs_wkt` into definitions: one
-    # whose `init` names a file would make PROJ open it.
-    if any(isinstance(value, str) and names_init_file(value) for value in attrs.values()):
+    # pyproj parses only these CF attributes as full CRS definitions: one whose `init` names a
+    # file would make PROJ open it, while unrelated metadata such as `comment` is ignored.
+    if any(
+        isinstance(value, str) and names_init_file(value)
+        for key in ("crs_wkt", "spatial_ref", "geographic_crs_name")
+        if (value := attrs.get(key)) is not None
+    ):
         return None
     try:
         return CRS.from_wkt(pyproj.CRS.from_cf(dict(attrs)).to_wkt("WKT1_GDAL"))
