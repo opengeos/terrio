@@ -192,10 +192,12 @@ def test_a_driver_list_takes_a_dataset_only_for_the_driver_it_opens_with(tmp_pat
     canonical = terrio._terrio.canonical_driver_name
     family = {"COG": "GTIFF"}
     raster = [d for d in terrio.drivers() if d["kind"] == "raster"]
-    names = {}
+    names: dict[str, list[str]] = {}
     for d in raster:
         for ext in d["extensions"] if d["read"] else []:
-            names.setdefault(ext, d["name"])
+            ext_drivers = names.setdefault(ext, [])
+            if d["name"] not in ext_drivers:
+                ext_drivers.append(d["name"])
     sources = {"HFA": tmp_path / "sources" / "HFA" / "data.img"}
     sources["HFA"].parent.mkdir(parents=True)
     sources["HFA"].write_bytes(_imagine())
@@ -241,7 +243,7 @@ def test_a_driver_list_takes_a_dataset_only_for_the_driver_it_opens_with(tmp_pat
 
     taken = []
     for source_name, source in sources.items():
-        for ext, driver in names.items():
+        for ext, drivers_for_ext in names.items():
             folder = tmp_path / "named" / f"{source_name}-{ext}"
             target = _named(source, ext, folder)
             if target is None:
@@ -249,14 +251,15 @@ def test_a_driver_list_takes_a_dataset_only_for_the_driver_it_opens_with(tmp_pat
             archive = folder.with_suffix(".zip")
             shutil.make_archive(str(folder), "zip", folder)
             for path in [str(target), f"/vsizip/{archive}/{target.name}"]:
-                try:
-                    terrio.check_drivers(path, [driver])
-                except terrio.UnsupportedError:
-                    continue
-                for d in opened(path, driver):
-                    if family.get(d, d) != family.get(canonical(driver), canonical(driver)):
-                        where = path.replace(str(tmp_path), "")
-                        taken.append(f"{source_name} as {where} with {driver}: opened as {d}")
+                for driver in drivers_for_ext:
+                    try:
+                        terrio.check_drivers(path, [driver])
+                    except terrio.UnsupportedError:
+                        continue
+                    for d in opened(path, driver):
+                        if family.get(d, d) != family.get(canonical(driver), canonical(driver)):
+                            where = path.replace(str(tmp_path), "")
+                            taken.append(f"{source_name} as {where} with {driver}: opened as {d}")
     assert not taken, taken
 
 

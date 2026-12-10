@@ -982,7 +982,7 @@ fn read_head_remote(location: &crate::vfs::Location) -> Option<(Vec<u8>, u64)> {
 pub(crate) fn remote_may_be_vrt(path: &str) -> bool {
     let location = crate::vfs::Location::parse(path);
     let head = if matches!(location, crate::vfs::Location::Zip { .. }) {
-        crate::vfs::member_probe(&location, 1024).and_then(|probe| probe.file).map(|file| file.head)
+        crate::vfs::member_head(&location, 1024)
     } else {
         read_head_remote(&location).map(|(head, _)| head)
     };

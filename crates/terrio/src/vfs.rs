@@ -1104,9 +1104,11 @@ fn archive_member<R: Read + Seek>(mut reader: R, inner: Option<&str>) -> Result<
 pub(crate) struct MemberProbe {
     /// The member, when it is a file.
     pub(crate) file: Option<MemberFile>,
-    /// A private copy of what the format tests beyond a file's first bytes read, under the names
-    /// extraction gives: a file's first bytes with the `.hdr` files beside it (a labelled raw
-    /// raster's header), or a directory's Zarr metadata files. `None` when there are none.
+    /// A private copy under the names extraction gives, scoped to what current format checks
+    /// inspect: for a file member with `.hdr` sidecars beside it, the full `.hdr` bytes (within
+    /// [`ZipLimits`]) alongside only the member's first `n` bytes; for a directory member, empty
+    /// placeholder files for Zarr root metadata names (existence checks only — callers must not
+    /// rely on placeholder contents or member bytes beyond `n`). `None` when there are none.
     pub(crate) copy: Option<LocalPath>,
 }
 
@@ -1118,29 +1120,40 @@ pub(crate) struct MemberFile {
     pub(crate) len: u64,
 }
 
+/// First `n` bytes of the member a zip location names (its main dataset when it names none),
+/// without reading sidecars or creating any temporary directory on disk.
+#[cfg_attr(not(feature = "gdal"), allow(dead_code))]
+pub(crate) fn member_head(loc: &Location, n: u64) -> Option<Vec<u8>> {
+    probe_location(loc, n, false).and_then(|probe| probe.file).map(|file| file.head)
+}
+
 /// [`MemberProbe`] of the member a zip location names (its main dataset when it names none), with
 /// its first `n` bytes. `None` when the location is not in an archive or the archive cannot be read.
 pub(crate) fn member_probe(loc: &Location, n: u64) -> Option<MemberProbe> {
+    probe_location(loc, n, true)
+}
+
+fn probe_location(loc: &Location, n: u64, with_copy: bool) -> Option<MemberProbe> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let Location::Zip { archive, inner } = loc else { return None };
         #[cfg(remote)]
         if let Some(remote) = archive.remote() {
-            return probe_from(crate::http::RangeReader::open(&remote).ok()?, inner.as_deref(), n).ok();
+            return probe_from(crate::http::RangeReader::open(&remote).ok()?, inner.as_deref(), n, with_copy).ok();
         }
         let Location::Local(p) = archive.as_ref() else { return None };
-        probe_from(std::io::BufReader::new(std::fs::File::open(p).ok()?), inner.as_deref(), n).ok()
+        probe_from(std::io::BufReader::new(std::fs::File::open(p).ok()?), inner.as_deref(), n, with_copy).ok()
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (loc, n);
+        let _ = (loc, n, with_copy);
         None
     }
 }
 
 /// [`member_probe`] from an archive's bytes, within the [`ZipLimits`].
 #[cfg(not(target_arch = "wasm32"))]
-fn probe_from<R: Read + Seek>(reader: R, inner: Option<&str>, n: u64) -> Result<MemberProbe> {
+fn probe_from<R: Read + Seek>(reader: R, inner: Option<&str>, n: u64, with_copy: bool) -> Result<MemberProbe> {
     let (mut zip, names, member) = archive_member(reader, inner)?;
     let limits = ZipLimits::from_config();
     let base = member.rsplit('/').next().unwrap_or(&member).to_string();
@@ -1153,24 +1166,30 @@ fn probe_from<R: Read + Seek>(reader: R, inner: Option<&str>, n: u64) -> Result<
         let len = entry.size();
         let mut head = Vec::new();
         entry.take(n).read_to_end(&mut head)?;
-        for j in select_entries(&names, &member).unwrap_or_default() {
-            let name = names[j].rsplit('/').next().unwrap_or_default();
-            if j == i || !name.to_ascii_lowercase().ends_with(".hdr") || !single(name) {
-                continue;
+        if with_copy {
+            for j in select_entries(&names, &member).unwrap_or_default() {
+                let name = names[j].rsplit('/').next().unwrap_or_default();
+                if j == i || !name.to_ascii_lowercase().ends_with(".hdr") || !single(name) {
+                    continue;
+                }
+                let entry = zip.by_index(j)?;
+                limits.check_ratio("zip", &names[j], entry.size(), entry.compressed_size())?;
+                limits.check_size("zip", &member, entry.size())?;
+                let mut header = Vec::new();
+                entry.take(limits.max_size).read_to_end(&mut header)?;
+                copied.push((name.to_string(), header));
             }
-            let entry = zip.by_index(j)?;
-            limits.check_ratio("zip", &names[j], entry.size(), entry.compressed_size())?;
-            limits.check_size("zip", &member, entry.size())?;
-            let mut header = Vec::new();
-            entry.take(limits.max_size).read_to_end(&mut header)?;
-            copied.push((name.to_string(), header));
-        }
-        if !copied.is_empty() {
-            copied.push((base.clone(), head.clone()));
+            if !copied.is_empty() {
+                copied.push((base.clone(), head.clone()));
+            }
         }
         file = Some(MemberFile { name: base.clone(), head, len });
     }
-    // A directory, extracted with the files under it: the metadata files at a Zarr store's root.
+    if !with_copy {
+        return Ok(MemberProbe { file, copy: None });
+    }
+    // A directory, extracted with the files under it: empty placeholders for Zarr root metadata
+    // names, since `drivers::zarr::is_zarr` checks file existence only.
     #[cfg(feature = "zarr")]
     if position.is_none() {
         let root = crate::drivers::zarr::ROOT_FILES.iter().filter(|f| names.contains(&format!("{member}/{f}")));
@@ -1559,6 +1578,23 @@ mod tests {
         assert!(probe.file.is_none() && probe.copy.is_none());
         let probe = member_probe(&Location::parse(&format!("/vsizip/{zip}/store")), 16).unwrap();
         assert!(probe.copy.is_some_and(|copy| crate::drivers::zarr::is_zarr(copy.path())));
+    }
+
+    /// Catches `member_head` creating a private copy on disk for sidecars or Zarr directories
+    /// when only a member's prefix bytes are needed (for example, in `remote_may_be_vrt`).
+    #[test]
+    fn member_head_reads_prefix_without_copying_sidecars() {
+        let (_d, zip) = archive(&[("data.img", b"<VRTDataset>", false), ("data.hdr", b"ENVI\n", false), ("store/.zarray", b"{}", false)]);
+        let file_loc = Location::parse(&format!("/vsizip/{zip}/data.img"));
+        let head_probe = probe_location(&file_loc, 4, false).unwrap();
+        assert_eq!(head_probe.file.as_ref().map(|f| f.head.as_slice()), Some(b"<VRT".as_slice()));
+        assert!(head_probe.copy.is_none());
+        assert_eq!(member_head(&file_loc, 4).as_deref(), Some(b"<VRT".as_slice()));
+
+        let dir_loc = Location::parse(&format!("/vsizip/{zip}/store"));
+        let dir_probe = probe_location(&dir_loc, 4, false).unwrap();
+        assert!(dir_probe.file.is_none() && dir_probe.copy.is_none());
+        assert!(member_head(&dir_loc, 4).is_none());
     }
 
     /// A member whose compression ratio is above the limit is refused before it is
