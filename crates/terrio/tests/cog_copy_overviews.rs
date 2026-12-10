@@ -469,3 +469,48 @@ fn translate_of_a_masked_source_cannot_force_the_overviews_it_does_not_copy() {
     // AUTO computes them.
     translate(&[]).unwrap();
 }
+
+#[test]
+fn a_raster_written_whole_does_not_drop_the_masks_of_the_overviews_it_cannot_supply() {
+    let dir = tempfile::tempdir().unwrap();
+    // No mask on the image, one on the first overview: `LazyRaster::write` copies them from the file
+    // read whole; a writer of the raster read whole supplies no overview mask, so it computes them.
+    let src = fixture(dir.path(), "overview_mask_only.tif");
+    let mut lazy = terrio::open_raster_lazy(&src).unwrap();
+    let _ = terrio::warnings::take();
+    let options = lazy.with_copied_overviews("out.tif", &cog(&[("BLOCKSIZE", "64")])).unwrap();
+    assert!(options.overview_data.is_empty());
+    assert!(computed_warning());
+    let forced = lazy.with_copied_overviews("out.tif", &cog(&[("BLOCKSIZE", "64"), ("OVERVIEWS", "FORCE_USE_EXISTING")]));
+    assert!(forced.unwrap_err().to_string().contains("FORCE_USE_EXISTING"));
+}
+
+#[test]
+fn overviews_wider_than_the_image_keep_a_predictor_the_packed_width_refuses() {
+    // A predictor does not apply to packed samples: the COG is written in native UInt16, as the same
+    // write without overviews is, with the overviews' values whole.
+    let dir = tempfile::tempdir().unwrap();
+    let path = nine_bit_source_with_a_wider_overview(dir.path());
+    let (sizes, source_levels) = levels(&path);
+    let options = RasterWriteOptions { creation_options: vec![("PREDICTOR".into(), "2".into())], ..cog(&[]) };
+    let mut lazy = terrio::open_raster_lazy(&path).unwrap();
+    let whole = lazy.with_copied_overviews("out.tif", &options).unwrap();
+    let bytes = terrio::memory::write_raster_bytes(&lazy.read().unwrap(), "out.tif", &whole).unwrap();
+    let out = dir.path().join("out.tif");
+    std::fs::write(&out, bytes).unwrap();
+    assert_eq!(levels(out.to_str().unwrap()), (sizes.clone(), source_levels.clone()));
+    terrio::open_raster_lazy(&path).unwrap().write(&path, &options).unwrap();
+    assert_eq!(levels(&path), (sizes, source_levels));
+}
+
+#[test]
+fn translate_of_a_masked_source_forcing_no_overview_writes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.tif").to_string_lossy().into_owned();
+    let mut lazy = terrio::open_raster_lazy(&rgb_mask()).unwrap();
+    let co = cog(&[("OVERVIEWS", "FORCE_USE_EXISTING"), ("OVERVIEW_COUNT", "0")]);
+    let _ = terrio::warnings::take();
+    translate_lazy_to_file(&mut lazy, &TranslateOptions::default(), OverviewSelection::Auto, &out, &co).unwrap();
+    assert!(terrio::open_raster_lazy(&out).unwrap().overviews().is_empty());
+    assert_eq!(terrio::warnings::take(), Vec::<String>::new());
+}

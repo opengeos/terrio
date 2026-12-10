@@ -2466,14 +2466,19 @@ impl LazyRaster {
             .collect::<Result<_>>()?;
         // As `copy_header` for the copy in rows: an overview wider than the image keeps its values,
         // so the output is as wide as the widest level (an explicit `NBITS` is the caller's).
-        let given = options.creation_options.iter().any(|(k, _)| k.eq_ignore_ascii_case("NBITS"));
-        let capacity = self.data_type().size_bytes() * 8;
-        if !given
-            && matches!(self.data_type(), DataType::U8 | DataType::U16 | DataType::U32)
-            && let (Some(base), Some(widest)) = (self.level_sample_bits(None), self.copy_sample_bits(None))
+        // The width goes through the inheritance policy, which keeps native samples where the
+        // options refuse packed ones (a predictor, JXL).
+        let capacity = (self.data_type().size_bytes() * 8) as u16;
+        if let (Some(base), Some(widest)) = (self.level_sample_bits(None), self.copy_sample_bits(None))
             && widest > base
+            && let Some(bits) = options.inherited_sample_bits(
+                RasterDriver::Cog,
+                self.data_type(),
+                &vec![Some(widest.min(capacity)); self.band_count()],
+                &vec![self.nodata(); self.band_count()],
+            )
         {
-            options.creation_options.push(("NBITS".into(), widest.min(capacity as u16).to_string()));
+            options.creation_options.push(("NBITS".into(), bits.to_string()));
         }
         // GDAL ignores the overview resampling for the overviews it copies; supplied ones refuse it.
         options.overview_resampling = None;
@@ -2487,13 +2492,16 @@ impl LazyRaster {
     /// write the raster read whole (the WebAssembly bindings): every level is held in memory
     /// besides the raster, so a copy this way takes about a third more than the raster for
     /// halved levels, where `write` of a file to another file copies them a strip at a time.
-    /// The options as they are otherwise.
+    /// The options as they are otherwise. The overviews of a masked source, or of one whose
+    /// overviews alone have masks, are not copied this way, as their masks would be lost: they are
+    /// computed, with a warning (an error with `OVERVIEWS=FORCE_USE_EXISTING`).
     pub fn with_copied_overviews(&mut self, path: &str, options: &crate::RasterWriteOptions) -> Result<crate::RasterWriteOptions> {
         match self.overviews_to_copy(path, options)? {
-            // The masks of the overviews of a masked source are copied in rows, which a writer of the raster
-            // read whole does not do.
-            Some(copy) if self.has_mask() && !copy.sizes.is_empty() => {
-                let reason = "the masks of its overviews are copied in rows, not with the raster read whole";
+            // The masks of the overviews of a masked source are copied in rows, and those of a source
+            // whose overviews alone have masks from the file (`whole_source`): a writer of the raster
+            // read whole supplies neither.
+            Some(copy) if (self.has_mask() || copy.whole_source.is_some()) && !copy.sizes.is_empty() => {
+                let reason = "the masks of its overviews are not written by a write of the raster read whole";
                 if crate::drivers::gtiff_write::OverviewsMode::from_options(options)?
                     == crate::drivers::gtiff_write::OverviewsMode::ForceUseExisting
                 {

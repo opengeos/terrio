@@ -745,18 +745,31 @@ fn write_lazy(
     let as_is = whole_copy && !src.has_mask();
     // Translate writes no masks for the overviews of a masked source, which `OVERVIEWS=FORCE_USE_EXISTING`
     // cannot do without (`AUTO` computes them).
-    if whole_copy
+    let with_none;
+    let options = if whole_copy
         && src.has_mask()
         && driver == Some(crate::formats::RasterDriver::Cog)
         && crate::drivers::gtiff_write::OverviewsMode::from_options(options)?
             == crate::drivers::gtiff_write::OverviewsMode::ForceUseExisting
         && !src.overviews().is_empty()
     {
-        return Err(Error::Unsupported(
-            "OVERVIEWS=FORCE_USE_EXISTING cannot write the source's overviews: the masks of its overviews are not copied by this write"
-                .into(),
-        ));
-    }
+        // `OVERVIEW_COUNT=0` (read as the COG writer reads it) asks for no overview, and so no
+        // overview mask: written as `AUTO`, without the warning that the source has none to copy.
+        let count = options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("OVERVIEW_COUNT"));
+        if count.map(|(_, v)| v.trim().parse::<i64>()) != Some(Ok(0)) {
+            return Err(Error::Unsupported(
+                "OVERVIEWS=FORCE_USE_EXISTING cannot write the source's overviews: the masks of its overviews are not copied by this write"
+                    .into(),
+            ));
+        }
+        with_none = crate::RasterWriteOptions {
+            creation_options: [options.creation_options.clone(), vec![("OVERVIEWS".into(), "AUTO".into())]].concat(),
+            ..options.clone()
+        };
+        &with_none
+    } else {
+        options
+    };
     if !streams || !read.by_strips {
         // Written whole, the overviews are read whole too and written with the raster (an output
         // that replaces the source reads it before it is written).
