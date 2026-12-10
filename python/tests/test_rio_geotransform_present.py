@@ -1,4 +1,4 @@
-"""Non-GeoTIFF geotransform presence in `terrio.rio` (issue #1614).
+"""Non-GeoTIFF geotransform presence in `terrio.rio`.
 
 A raster whose real geotransform is `Affine(1, 0, 0, 0, -1, height)` (pixels one unit wide with
 lower-left corner at `(0, 0)`) must keep its transform across every format, not only GeoTIFF.
@@ -124,167 +124,9 @@ def _write_plain_netcdf3(path: Path, width: int = 4, height: int = 4) -> None:
     path.write_bytes(bytes(nc))
 
 
-ISSUE_1614_CASES = [
-    ("GRIB2", 0, 0, 1, 10, 0x40),
-    ("GRIB2", 0, 0, 1, 20, 0x40),
-    ("GRIB2", 0, 0, 1, 90, 0x40),
-    ("GRIB2", 0, 0, 1, 10, 0x00),
-    ("GRIB2", 0, 0, 0.5, 10, 0x40),
-    ("GRIB2", 10, 10, 1, 10, 0x40),
-    ("GRIB2", 0, -10, 1, 10, 0x40),
-    ("ASCII", 0, 0, 1, 10, None),
-    ("ASCII", 0, 0, 1, 4, None),
-    ("ASCII", 1, 0, 1, 10, None),
-]
-
-
-@pytest.mark.parametrize(
-    "kind,west,south,step,n,scan",
-    ISSUE_1614_CASES,
-    ids=[f"{k}-{n}x{n}-{step}deg-({w},{s})-scan{sc}" for k, w, s, step, n, sc in ISSUE_1614_CASES],
-)
-def test_grib2_and_ascii_flipped_identity_transform_preserved(
-    tmp_path: Path, kind: str, west: float, south: float, step: float, n: int, scan: int | None
-) -> None:
-    """GRIB2 and Esri ASCII grids with `(1, 0, 0, 0, -1, height)` keep their transform."""
-    if kind == "GRIB2":
-        path = tmp_path / "grid.grib2"
-        assert scan is not None
-        _write_grib2(path, west, south, step, n, scan)
-    else:
-        path = tmp_path / "grid.asc"
-        _write_ascii_grid(path, west, south, step, n)
-
-    expected_gt = (float(west), float(step), 0.0, float(south + n * step), 0.0, float(-step))
-    expected_affine = Affine.from_gdal(*expected_gt)
-    expected_bounds = (
-        float(west),
-        float(south),
-        float(west + n * step),
-        float(south + n * step),
-    )
-
-    native = terrio.open(str(path))
-    assert native.has_transform is True
-    assert native.transform == expected_gt
-
-    with rio.open(path) as ds:
-        assert ds._georeferenced is True
-        assert ds.transform == expected_affine
-        assert tuple(ds.bounds) == expected_bounds
-        assert ds.crs is not None
-        row, col = ds.index(west + step / 2, south + n * step - step / 2)
-        assert (row, col) == (0, 0)
-        assert ds.read(1)[row, col] == 0
-
-    try:
-        import rasterio
-    except ImportError:
-        return
-    try:
-        with rasterio.open(path) as ref:
-            assert ref.transform == expected_affine
-            assert tuple(ref.bounds) == expected_bounds
-            assert ref.index(west + step / 2, south + n * step - step / 2) == (0, 0)
-    except rasterio.errors.RasterioIOError as exc:
-        if "plugin" not in str(exc):
-            raise
-
-
-def test_shutil_copy_ascii_flipped_identity_to_geotiff(tmp_path: Path) -> None:
-    """`rio.shutil.copy` of a 10x10 Esri ASCII grid from (0, 0) preserves its geotransform."""
-    src = tmp_path / "grid.asc"
-    dst = tmp_path / "copy.tif"
-    _write_ascii_grid(src, 0, 0, 1, 10)
-    rio.shutil.copy(src, dst)
-
-    expected = Affine(1.0, 0.0, 0.0, 0.0, -1.0, 10.0)
-    with rio.open(dst) as ds:
-        assert ds._georeferenced is True
-        assert ds.transform == expected
-        assert ds.crs is not None and ds.crs.to_epsg() == 4326
-        assert tuple(ds.bounds) == (0.0, 0.0, 10.0, 10.0)
-        assert ds.index(0.5, 9.5) == (0, 0)
-        assert ds.read(1)[0, 0] == 0
-
-    try:
-        import rasterio
-    except ImportError:
-        return
-    with rasterio.open(dst) as ref:
-        assert ref.transform == expected
-        assert tuple(ref.bounds) == (0.0, 0.0, 10.0, 10.0)
-
-
-@pytest.mark.parametrize(
-    "driver,ext",
-    [
-        ("PNG", ".png"),
-        ("JPEG", ".jpg"),
-        ("WEBP", ".webp"),
-        ("JP2", ".jp2"),
-        ("GTiff", ".tif"),
-        ("netCDF", ".nc"),
-        ("Zarr", ".zarr"),
-    ],
-)
-def test_georeferenced_flipped_identity_kept_across_formats(
-    tmp_path: Path, driver: str, ext: str
-) -> None:
-    """Worldfile-backed images, GeoJP2, GeoTIFF, NetCDF, and Zarr keep `(1, 0, 0, 0, -1, H)`."""
-    width, height = 8, 6
-    transform = Affine(1.0, 0.0, 0.0, 0.0, -1.0, float(height))
-    path = tmp_path / f"ref{ext}"
-    pixels = (np.arange(3 * width * height) % 251).astype(np.uint8).reshape(3, height, width)
-    with rio.open(
-        path,
-        "w",
-        driver=driver,
-        width=width,
-        height=height,
-        count=3,
-        dtype="uint8",
-        transform=transform,
-        crs="EPSG:4326",
-    ) as dst:
-        dst.write(pixels)
-
-    assert terrio.open(str(path)).has_transform is True
-    with rio.open(path) as ds:
-        assert ds._georeferenced is True
-        assert ds.transform == transform
-        assert tuple(ds.bounds) == (0.0, 0.0, float(width), float(height))
-
-
-@pytest.mark.parametrize(
-    "driver,ext",
-    [
-        ("PNG", ".png"),
-        ("JPEG", ".jpg"),
-        ("WEBP", ".webp"),
-        ("JP2", ".jp2"),
-        ("GTiff", ".tif"),
-    ],
-)
-def test_unreferenced_images_and_tiff_keep_identity_transform(
-    tmp_path: Path, driver: str, ext: str
-) -> None:
-    """Control: unreferenced PNG, JPEG, WebP, JP2, and GeoTIFF open with `Affine.identity()`."""
-    path = tmp_path / f"plain{ext}"
-    pixels = np.full((3, 6, 8), 7, dtype=np.uint8)
-    with rio.open(path, "w", driver=driver, width=8, height=6, count=3, dtype="uint8") as dst:
-        dst.write(pixels)
-
-    assert terrio.open(str(path)).has_transform is False
-    with rio.open(path) as ds:
-        assert ds._georeferenced is False
-        assert ds.transform == Affine.identity()
-
-
-def test_unreferenced_and_referenced_header_and_container_formats(tmp_path: Path) -> None:
-    """EHdr, ENVI, ERS, VRT, NetCDF, and Zarr tell absent transforms from `(1, 0, 0, 0, -1, H)`."""
+def _write_header_and_container_fixtures(tmp_path: Path) -> tuple[list[Path], list[Path]]:
+    """Builds unreferenced and `(1, 0, 0, 0, -1, 4)` georeferenced fixtures across formats."""
     pixels = bytes([7] * 16)
-    expected = Affine(1.0, 0.0, 0.0, 0.0, -1.0, 4.0)
 
     # EHdr
     ehdr_plain = tmp_path / "plain.bil"
@@ -362,28 +204,230 @@ def test_unreferenced_and_referenced_header_and_container_formats(tmp_path: Path
         "<PAMDataset><GeoTransform>0, 1, 0, 4, 0, -1</GeoTransform></PAMDataset>"
     )
 
-    for path in (ehdr_plain, envi_plain, ers_plain, vrt_plain, nc_plain, zarr_plain):
+    unreferenced = [ehdr_plain, envi_plain, ers_plain, vrt_plain, nc_plain, zarr_plain]
+    referenced = [ehdr_ref, envi_ref, ers_ref, vrt_ref, jp2_pam]
+    return unreferenced, referenced
+
+
+FLIPPED_IDENTITY_GRID_CASES = [
+    ("GRIB2", 0, 0, 1, 10, 0x40),
+    ("GRIB2", 0, 0, 1, 20, 0x40),
+    ("GRIB2", 0, 0, 1, 90, 0x40),
+    ("GRIB2", 0, 0, 1, 10, 0x00),
+    ("GRIB2", 0, 0, 0.5, 10, 0x40),
+    ("GRIB2", 10, 10, 1, 10, 0x40),
+    ("GRIB2", 0, -10, 1, 10, 0x40),
+    ("ASCII", 0, 0, 1, 10, None),
+    ("ASCII", 0, 0, 1, 4, None),
+    ("ASCII", 1, 0, 1, 10, None),
+]
+
+GRID_CASE_IDS = [
+    f"{k}-{n}x{n}-{step}deg-({w},{s})-scan{sc}"
+    for k, w, s, step, n, sc in FLIPPED_IDENTITY_GRID_CASES
+]
+
+
+@pytest.mark.parametrize(
+    "kind,west,south,step,n,scan", FLIPPED_IDENTITY_GRID_CASES, ids=GRID_CASE_IDS
+)
+def test_grib2_and_ascii_flipped_identity_transform_preserved(
+    tmp_path: Path, kind: str, west: float, south: float, step: float, n: int, scan: int | None
+) -> None:
+    """GRIB2 and Esri ASCII grids with `(1, 0, 0, 0, -1, height)` keep their transform."""
+    if kind == "GRIB2":
+        path = tmp_path / "grid.grib2"
+        assert scan is not None
+        _write_grib2(path, west, south, step, n, scan)
+    else:
+        path = tmp_path / "grid.asc"
+        _write_ascii_grid(path, west, south, step, n)
+
+    expected_gt = (float(west), float(step), 0.0, float(south + n * step), 0.0, float(-step))
+    expected_affine = Affine.from_gdal(*expected_gt)
+    expected_bounds = (
+        float(west),
+        float(south),
+        float(west + n * step),
+        float(south + n * step),
+    )
+
+    native = terrio.open(str(path))
+    assert native.has_transform is True
+    assert native.transform == expected_gt
+
+    with rio.open(path) as ds:
+        assert ds._georeferenced is True
+        assert ds.transform == expected_affine
+        assert tuple(ds.bounds) == expected_bounds
+        assert ds.crs is not None
+        row, col = ds.index(west + step / 2, south + n * step - step / 2)
+        assert (row, col) == (0, 0)
+        assert ds.read(1)[row, col] == 0
+
+
+@pytest.mark.parametrize(
+    "kind,west,south,step,n,scan", FLIPPED_IDENTITY_GRID_CASES, ids=GRID_CASE_IDS
+)
+def test_grib2_and_ascii_flipped_identity_matches_rasterio(
+    tmp_path: Path, kind: str, west: float, south: float, step: float, n: int, scan: int | None
+) -> None:
+    """GDAL/rasterio parity for GRIB2 and Esri ASCII grids with `(1, 0, 0, 0, -1, height)`."""
+    rasterio = pytest.importorskip("rasterio")
+    if kind == "GRIB2":
+        path = tmp_path / "grid.grib2"
+        assert scan is not None
+        _write_grib2(path, west, south, step, n, scan)
+    else:
+        path = tmp_path / "grid.asc"
+        _write_ascii_grid(path, west, south, step, n)
+
+    try:
+        ref = rasterio.open(path)
+    except rasterio.errors.RasterioIOError as exc:
+        if "plugin" in str(exc):
+            pytest.skip(f"GDAL driver plugin unavailable in rasterio: {exc}")
+        raise
+
+    with ref, rio.open(path) as ds:
+        assert ds.transform == ref.transform
+        assert tuple(ds.bounds) == tuple(ref.bounds)
+        x, y = west + step / 2, south + n * step - step / 2
+        assert ds.index(x, y) == ref.index(x, y) == (0, 0)
+
+
+def test_shutil_copy_ascii_flipped_identity_to_geotiff(tmp_path: Path) -> None:
+    """`rio.shutil.copy` of a 10x10 Esri ASCII grid from (0, 0) preserves its geotransform."""
+    src = tmp_path / "grid.asc"
+    dst = tmp_path / "copy.tif"
+    _write_ascii_grid(src, 0, 0, 1, 10)
+    rio.shutil.copy(src, dst)
+
+    expected = Affine(1.0, 0.0, 0.0, 0.0, -1.0, 10.0)
+    with rio.open(dst) as ds:
+        assert ds._georeferenced is True
+        assert ds.transform == expected
+        assert ds.crs is not None and ds.crs.to_epsg() == 4326
+        assert tuple(ds.bounds) == (0.0, 0.0, 10.0, 10.0)
+        assert ds.index(0.5, 9.5) == (0, 0)
+        assert ds.read(1)[0, 0] == 0
+
+
+def test_shutil_copy_ascii_flipped_identity_matches_rasterio(tmp_path: Path) -> None:
+    """GDAL/rasterio parity for a GeoTIFF copied from a 10x10 Esri ASCII grid at (0, 0)."""
+    rasterio = pytest.importorskip("rasterio")
+    src = tmp_path / "grid.asc"
+    dst = tmp_path / "copy.tif"
+    _write_ascii_grid(src, 0, 0, 1, 10)
+    rio.shutil.copy(src, dst)
+
+    with rasterio.open(dst) as ref, rio.open(dst) as ds:
+        assert ds.transform == ref.transform == Affine(1.0, 0.0, 0.0, 0.0, -1.0, 10.0)
+        assert tuple(ds.bounds) == tuple(ref.bounds) == (0.0, 0.0, 10.0, 10.0)
+
+
+@pytest.mark.parametrize(
+    "driver,ext",
+    [
+        ("PNG", ".png"),
+        ("JPEG", ".jpg"),
+        ("WEBP", ".webp"),
+        ("JP2", ".jp2"),
+        ("GTiff", ".tif"),
+        ("netCDF", ".nc"),
+        ("Zarr", ".zarr"),
+    ],
+)
+def test_georeferenced_flipped_identity_kept_across_formats(
+    tmp_path: Path, driver: str, ext: str
+) -> None:
+    """Worldfile-backed images, GeoJP2, GeoTIFF, NetCDF, and Zarr keep `(1, 0, 0, 0, -1, H)`."""
+    width, height = 8, 6
+    transform = Affine(1.0, 0.0, 0.0, 0.0, -1.0, float(height))
+    path = tmp_path / f"ref{ext}"
+    pixels = (np.arange(3 * width * height) % 251).astype(np.uint8).reshape(3, height, width)
+    with rio.open(
+        path,
+        "w",
+        driver=driver,
+        width=width,
+        height=height,
+        count=3,
+        dtype="uint8",
+        transform=transform,
+        crs="EPSG:4326",
+    ) as dst:
+        dst.write(pixels)
+
+    assert terrio.open(str(path)).has_transform is True
+    with rio.open(path) as ds:
+        assert ds._georeferenced is True
+        assert ds.transform == transform
+        assert tuple(ds.bounds) == (0.0, 0.0, float(width), float(height))
+
+
+@pytest.mark.parametrize(
+    "driver,ext",
+    [
+        ("PNG", ".png"),
+        ("JPEG", ".jpg"),
+        ("WEBP", ".webp"),
+        ("JP2", ".jp2"),
+        ("GTiff", ".tif"),
+    ],
+)
+def test_unreferenced_images_and_tiff_keep_identity_transform(
+    tmp_path: Path, driver: str, ext: str
+) -> None:
+    """Control: unreferenced PNG, JPEG, WebP, JP2, and GeoTIFF open with `Affine.identity()`."""
+    path = tmp_path / f"plain{ext}"
+    pixels = np.full((3, 6, 8), 7, dtype=np.uint8)
+    with rio.open(path, "w", driver=driver, width=8, height=6, count=3, dtype="uint8") as dst:
+        dst.write(pixels)
+
+    assert terrio.open(str(path)).has_transform is False
+    with rio.open(path) as ds:
+        assert ds._georeferenced is False
+        assert ds.transform == Affine.identity()
+
+
+def test_unreferenced_and_referenced_header_and_container_formats(tmp_path: Path) -> None:
+    """EHdr, ENVI, ERS, VRT, NetCDF, and Zarr tell absent transforms from `(1, 0, 0, 0, -1, H)`."""
+    expected = Affine(1.0, 0.0, 0.0, 0.0, -1.0, 4.0)
+    unreferenced, referenced = _write_header_and_container_fixtures(tmp_path)
+
+    for index, path in enumerate(unreferenced):
         assert terrio.open(str(path)).has_transform is False, str(path)
         with rio.open(path) as ds:
             assert ds._georeferenced is False, str(path)
             assert ds.transform == Affine.identity(), str(path)
+        # Copying an unreferenced source to GeoTIFF keeps it unreferenced.
+        copy = tmp_path / f"unreferenced-copy-{index}.tif"
+        rio.shutil.copy(path, copy)
+        assert terrio.open(str(copy)).has_transform is False, str(path)
+        with rio.open(copy) as copied:
+            assert copied._georeferenced is False, str(path)
+            assert copied.transform == Affine.identity(), str(path)
 
-    for path in (ehdr_ref, envi_ref, ers_ref, vrt_ref, jp2_pam):
+    for path in referenced:
         assert terrio.open(str(path)).has_transform is True, str(path)
         with rio.open(path) as ds:
             assert ds._georeferenced is True, str(path)
             assert ds.transform == expected, str(path)
             assert tuple(ds.bounds) == (0.0, 0.0, 4.0, 4.0), str(path)
 
-    try:
-        import rasterio
-    except ImportError:
-        return
+
+def test_header_and_container_formats_match_rasterio(tmp_path: Path) -> None:
+    """GDAL/rasterio parity for unreferenced vs `(1, 0, 0, 0, -1, 4)` across formats."""
+    rasterio = pytest.importorskip("rasterio")
+    expected = Affine(1.0, 0.0, 0.0, 0.0, -1.0, 4.0)
+    unreferenced, referenced = _write_header_and_container_fixtures(tmp_path)
+
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        for path in (ehdr_plain, envi_plain, ers_plain, vrt_plain, nc_plain, zarr_plain):
-            with rasterio.open(path) as ref:
-                assert ref.transform == Affine.identity(), f"rasterio {path}"
-        for path in (ehdr_ref, envi_ref, ers_ref, vrt_ref, jp2_pam):
-            with rasterio.open(path) as ref:
-                assert ref.transform == expected, f"rasterio {path}"
+        for path in unreferenced:
+            with rasterio.open(path) as ref, rio.open(path) as ds:
+                assert ds.transform == ref.transform == Affine.identity(), str(path)
+        for path in referenced:
+            with rasterio.open(path) as ref, rio.open(path) as ds:
+                assert ds.transform == ref.transform == expected, str(path)

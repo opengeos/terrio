@@ -1647,8 +1647,8 @@ fn open_lazy_source(source: StreamSource, path: Option<&str>) -> Result<crate::L
     })?;
     if let Some(p) = path {
         super::nodata::apply_pam(p, &mut ds);
-        reader.referenced = ds.geotransform_present.unwrap_or(false);
     }
+    reader.referenced = ds.geotransform_present.unwrap_or(false);
     Ok(crate::LazyRaster::from_source(ds, Box::new(reader)))
 }
 

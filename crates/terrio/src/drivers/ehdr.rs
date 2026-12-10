@@ -128,6 +128,8 @@ pub(crate) fn open(path: &Path) -> Result<RawRaster> {
         }
         uly = if center { y + (rows as f64 - 1.0) * ydim } else { y + rows as f64 * ydim };
     }
+    // Match GDAL 3.13.3 `EHdrDataset::Open`: treat the default origin/spacing sentinel as
+    // unreferenced, and any other origin or cell size (including CELLSIZE alone) as a real grid.
     let has_gt = ulx != 0.5 || uly != 0.5 || xdim != 1.0 || ydim != 1.0;
     let gt = if has_gt {
         if center { [ulx - xdim * 0.5, xdim, 0.0, uly + ydim * 0.5, 0.0, -ydim] } else { [ulx, xdim, 0.0, uly, 0.0, -ydim] }

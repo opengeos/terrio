@@ -348,10 +348,17 @@ fn raw_header_drivers_report_geotransform_presence() {
     let dir = tempfile::tempdir().unwrap();
     let pixels = vec![1u8; 16];
 
-    // EHdr: without location keys vs explicit (0, 1, 0, 4, 0, -1).
+    // EHdr: without location keys, GDAL's (0.5, 0.5, 1, 1) sentinel, CELLSIZE-only, and explicit (0, 1, 0, 4, 0, -1).
     let ehdr_plain = dir.path().join("plain.bil");
     std::fs::write(&ehdr_plain, &pixels).unwrap();
     std::fs::write(dir.path().join("plain.hdr"), "NROWS 4\nNCOLS 4\nNBANDS 1\nNBITS 8\n").unwrap();
+    let ehdr_sentinel = dir.path().join("sentinel.bil");
+    std::fs::write(&ehdr_sentinel, &pixels).unwrap();
+    std::fs::write(dir.path().join("sentinel.hdr"), "NROWS 4\nNCOLS 4\nNBANDS 1\nNBITS 8\nULXMAP 0.5\nULYMAP 0.5\nXDIM 1\nYDIM 1\n")
+        .unwrap();
+    let ehdr_cellsize = dir.path().join("cellsize.bil");
+    std::fs::write(&ehdr_cellsize, &pixels).unwrap();
+    std::fs::write(dir.path().join("cellsize.hdr"), "NROWS 4\nNCOLS 4\nNBANDS 1\nNBITS 8\nCELLSIZE 30\n").unwrap();
     let ehdr_ref = dir.path().join("ref.bil");
     std::fs::write(&ehdr_ref, &pixels).unwrap();
     std::fs::write(dir.path().join("ref.hdr"), "NROWS 4\nNCOLS 4\nNBANDS 1\nNBITS 8\nXLLCORNER 0\nYLLCORNER 0\nCELLSIZE 1\n").unwrap();
@@ -390,23 +397,41 @@ fn raw_header_drivers_report_geotransform_presence() {
     )
     .unwrap();
 
-    for (path, expected) in [
-        (&ehdr_plain, false),
-        (&ehdr_ref, true),
-        (&envi_plain, false),
-        (&envi_ref, true),
-        (&envi_pam, true),
-        (&ers_plain, false),
-        (&ers_ref, true),
-    ] {
+    use terrio::ops::overview::OverviewSelection;
+    use terrio::ops::translate::{TranslateOptions, translate_path_to_file};
+
+    for (index, (path, expected, expected_gt)) in [
+        (&ehdr_plain, false, None),
+        (&ehdr_sentinel, false, None),
+        (&ehdr_cellsize, true, Some([-14.5, 30.0, 0.0, 15.5, 0.0, -30.0])),
+        (&ehdr_ref, true, Some([0.0, 1.0, 0.0, 4.0, 0.0, -1.0])),
+        (&envi_plain, false, None),
+        (&envi_ref, true, Some([0.0, 1.0, 0.0, 4.0, 0.0, -1.0])),
+        (&envi_pam, true, Some([0.0, 1.0, 0.0, 4.0, 0.0, -1.0])),
+        (&ers_plain, false, None),
+        (&ers_ref, true, Some([0.0, 1.0, 0.0, 4.0, 0.0, -1.0])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let p = path.to_str().unwrap();
         let eager = terrio::open_raster(p).unwrap();
         assert_eq!(eager.geotransform_present, Some(expected), "eager {p}");
         let lazy = terrio::open_raster_lazy(p).unwrap();
         assert_eq!(lazy.geotransform_present(), expected, "lazy geotransform_present {p}");
         assert_eq!(lazy.has_geo_transform(), expected, "lazy has_geo_transform {p}");
-        if expected {
-            assert_eq!(lazy.geo_transform(), [0.0, 1.0, 0.0, 4.0, 0.0, -1.0], "gt {p}");
+        if let Some(gt) = expected_gt {
+            assert_eq!(lazy.geo_transform(), gt, "gt {p}");
+        }
+        // Translating to GeoTIFF preserves georeferencing presence (unreferenced stays unreferenced).
+        let tif = dir.path().join(format!("translated-{index}.tif"));
+        translate_path_to_file(p, &TranslateOptions::default(), OverviewSelection::Auto, tif.to_str().unwrap(), &Default::default())
+            .unwrap();
+        let out = terrio::open_raster_lazy(tif.to_str().unwrap()).unwrap();
+        assert_eq!(out.geotransform_present(), expected, "translated tif geotransform_present {p}");
+        assert_eq!(out.has_geo_transform(), expected, "translated tif has_geo_transform {p}");
+        if let Some(gt) = expected_gt {
+            assert_eq!(out.geo_transform(), gt, "translated tif gt {p}");
         }
     }
 }
@@ -443,6 +468,16 @@ fn zarr_reports_geotransform_presence() {
     let lazy_plain = terrio::open_raster_lazy(p).unwrap();
     assert!(!lazy_plain.geotransform_present());
     assert!(!lazy_plain.has_geo_transform());
+    let plain_tif = dir.path().join("zarr-plain.tif");
+    terrio::ops::translate::translate_path_to_file(
+        p,
+        &terrio::ops::translate::TranslateOptions::default(),
+        terrio::ops::overview::OverviewSelection::Auto,
+        plain_tif.to_str().unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(!terrio::open_raster_lazy(plain_tif.to_str().unwrap()).unwrap().geotransform_present());
 
     // Georeferenced Zarr with (0, 1, 0, 4, 0, -1).
     let ref_store = dir.path().join("ref.zarr");
@@ -516,4 +551,14 @@ fn netcdf_reports_geotransform_presence() {
     let lazy_plain = terrio::open_raster_lazy(pp).unwrap();
     assert!(!lazy_plain.geotransform_present());
     assert!(!lazy_plain.has_geo_transform());
+    let plain_tif = dir.path().join("nc-plain.tif");
+    terrio::ops::translate::translate_path_to_file(
+        pp,
+        &terrio::ops::translate::TranslateOptions::default(),
+        terrio::ops::overview::OverviewSelection::Auto,
+        plain_tif.to_str().unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(!terrio::open_raster_lazy(plain_tif.to_str().unwrap()).unwrap().geotransform_present());
 }
