@@ -602,7 +602,7 @@ ones, and other sources, get computed overviews with a warning (`FORCE_USE_EXIST
 masked source converted over its own file (its overview masks are copied in rows, which an output replacing the
 source cannot do); an unmasked one converted over its own file copies them. `translate` copies
 none of the masks of overviews: a masked source, or one whose overviews have masks, gets computed
-overviews too (`FORCE_USE_EXISTING` refuses).
+overviews, without a warning, as before this copy existed (`FORCE_USE_EXISTING` refuses).
 A source that is not a GeoTIFF or COG gets computed overviews, silently (`FORCE_USE_EXISTING` then
 writes none, with a warning).
 
