@@ -274,6 +274,7 @@ pub(crate) fn read_bytes(bytes: Vec<u8>, name: &str, driver: VectorDriver, optio
         VectorDriver::GeoJSON => vec![geojson::parse(&bytes, stem)?],
         VectorDriver::CityJSON => cityjson::parse(&bytes)?,
         VectorDriver::CityGML => citygml::parse(&bytes)?,
+        VectorDriver::Interlis => interlis::read_bytes(&bytes)?,
         VectorDriver::ESRIJSON => vec![esrijson::parse(&bytes, stem)?],
         VectorDriver::ESRIPBF => vec![esripbf::page(&bytes, stem, name)?.layer],
         VectorDriver::WFS => {

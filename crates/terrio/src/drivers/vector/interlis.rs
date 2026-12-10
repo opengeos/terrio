@@ -16,8 +16,11 @@
 //! The file does not declare its CRS, so the layers have none. `ARC` segments are refused, not
 //! flattened; the municipal exchange files of the IGAC have none.
 //!
-//! The whole dataset is held in memory: this reads files of about a gigabyte. A streaming
-//! reading (a feature at a time, as `gml_stream.rs`) is the next step for larger ones.
+//! Hostile or broken input is an error, never a crash: nesting is bounded as in the XML reader, a
+//! file that ends inside an element is refused, and coordinates must be finite.
+//!
+//! The whole dataset is held in memory, with no size cap: this reads files of about a gigabyte. A
+//! streaming reading (a feature at a time, as `gml_stream.rs`) is the next step for larger ones.
 
 use super::xml::{self, Element};
 use crate::vector::open_ring;
@@ -33,15 +36,22 @@ fn invalid(message: impl std::fmt::Display) -> Error {
     Error::InvalidData(format!("INTERLIS: {message}"))
 }
 
-/// Whether the start of a file is an INTERLIS 2 transfer.
+/// Whether the start of a file is an INTERLIS 2 transfer: a `TRANSFER` root element that declares
+/// the INTERLIS 2 namespace (not just a file that mentions its address).
 pub(crate) fn looks_like(head: &[u8]) -> bool {
     let head = &head[..head.len().min(4096)];
-    String::from_utf8_lossy(head).contains("www.interlis.ch/INTERLIS2")
+    let text = String::from_utf8_lossy(head);
+    text.find("<TRANSFER").is_some_and(|at| text[at..].contains("www.interlis.ch/INTERLIS2"))
 }
 
 /// Reads the layers of an XTF file.
 pub(crate) fn read(path: &str) -> Result<Vec<Layer>> {
     parse(std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?))
+}
+
+/// Reads the layers of an XTF held in memory.
+pub(crate) fn read_bytes(bytes: &[u8]) -> Result<Vec<Layer>> {
+    parse(bytes)
 }
 
 /// A feature being collected: its geometry and its values by field index.
@@ -97,6 +107,12 @@ fn parse<R: BufRead>(input: R) -> Result<Vec<Layer>> {
         let event = reader.read_event_into(&mut buf).map_err(|e| invalid(format!("XML at byte {}: {e}", reader.buffer_position())))?;
         match &event {
             Event::Start(e) => {
+                if depth == 0 && e.local_name().into_inner() != "TRANSFER" {
+                    return Err(invalid("the root element is not TRANSFER"));
+                }
+                if depth >= xml::MAX_DEPTH {
+                    return Err(invalid(format!("elements nest deeper than {} levels", xml::MAX_DEPTH)));
+                }
                 if depth == 1 {
                     in_data = e.local_name().into_inner() == "DATASECTION";
                 }
@@ -127,7 +143,12 @@ fn parse<R: BufRead>(input: R) -> Result<Vec<Layer>> {
                     xml::append_text(&mut top.text, &event, true)?;
                 }
             }
-            Event::Eof => break,
+            Event::Eof => {
+                if depth != 0 {
+                    return Err(invalid("the file ends inside an element (truncated?)"));
+                }
+                break;
+            }
             _ => {}
         }
         buf.clear();
@@ -190,9 +211,17 @@ fn collect(e: &Element, out: &mut Vec<Part>) -> Result<()> {
         "SURFACE" => {
             let mut rings = Vec::new();
             for boundary in e.children.iter().filter(|c| c.name == "BOUNDARY") {
+                // The polylines of one boundary are consecutive pieces of a single ring.
+                let mut ring: Vec<Coord> = Vec::new();
                 for line in boundary.children.iter().filter(|c| c.name == "POLYLINE") {
-                    rings.push(polyline(line)?);
+                    let piece = polyline(line)?;
+                    let joined = ring.last().zip(piece.first()).is_some_and(|(a, b)| a.x == b.x && a.y == b.y);
+                    ring.extend(piece.into_iter().skip(usize::from(joined)));
                 }
+                if ring.len() < 4 {
+                    return Err(invalid(format!("a BOUNDARY needs at least 4 points to close a ring, found {}", ring.len())));
+                }
+                rings.push(ring);
             }
             if !rings.is_empty() {
                 out.push(Part::Surface(rings));
@@ -210,7 +239,10 @@ fn collect(e: &Element, out: &mut Vec<Part>) -> Result<()> {
 
 fn number(e: &Element, name: &str) -> Result<Option<f64>> {
     match e.child_text(name).map(str::trim).filter(|t| !t.is_empty()) {
-        Some(t) => t.parse().map(Some).map_err(|_| invalid(format!("{name} is not a number: {t}"))),
+        Some(t) => match t.parse::<f64>() {
+            Ok(v) if v.is_finite() => Ok(Some(v)),
+            _ => Err(invalid(format!("{name} is not a finite number: {t}"))),
+        },
         None => Ok(None),
     }
 }
@@ -225,14 +257,19 @@ fn coord(e: &Element) -> Result<Coord> {
 }
 
 fn polyline(e: &Element) -> Result<Vec<Coord>> {
-    e.children
+    let points: Vec<Coord> = e
+        .children
         .iter()
         .map(|c| match c.name.as_str() {
             "COORD" => coord(c),
             "ARC" => Err(invalid("ARC segments are not supported")),
             other => Err(invalid(format!("unexpected {other} in POLYLINE"))),
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    if points.len() < 2 {
+        return Err(invalid(format!("a POLYLINE needs at least 2 points, found {}", points.len())));
+    }
+    Ok(points)
 }
 
 /// The geometry of the parts of one attribute: homogeneous parts as the multi-part type.
@@ -319,6 +356,67 @@ mod tests {
         assert_eq!(polygons[0].0.0.len(), 3, "the closing vertex is dropped");
         assert_eq!(polygons[0].1.len(), 1, "the second boundary is a hole");
         assert_eq!(polygons[0].0.0[0].z, Some(5.0));
+    }
+
+    fn data(body: &str) -> String {
+        format!(r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T>{body}</M.T></DATASECTION></TRANSFER>"#)
+    }
+
+    fn square(c: [(f64, f64); 4]) -> String {
+        let point = |(x, y): (f64, f64)| format!("<COORD><C1>{x}</C1><C2>{y}</C2></COORD>");
+        c.iter().map(|p| point(*p)).collect()
+    }
+
+    #[test]
+    fn xtf_boundary_polylines_join_into_one_ring() {
+        let a = "<POLYLINE>".to_string() + &square([(0., 0.), (4., 0.), (4., 4.), (0., 4.)]) + "</POLYLINE>";
+        let b = "<POLYLINE><COORD><C1>0</C1><C2>4</C2></COORD><COORD><C1>0</C1><C2>0</C2></COORD></POLYLINE>";
+        let xtf = data(&format!(r#"<M.T.A TID="1"><G><SURFACE><BOUNDARY>{a}{b}</BOUNDARY></SURFACE></G></M.T.A>"#));
+        let layers = parse(xtf.as_bytes()).unwrap();
+        let Some(Geometry::MultiPolygon(polygons)) = &layers[0].features[0].geometry else { panic!("expected a MultiPolygon") };
+        assert!(polygons[0].1.is_empty(), "two pieces of one boundary are not a hole");
+        assert_eq!(polygons[0].0.0.len(), 4, "the shared vertex is not repeated and the closing one is dropped");
+    }
+
+    #[test]
+    fn xtf_degenerate_or_non_finite_geometry_is_an_error() {
+        let ring = |inner: &str| {
+            data(&format!(r#"<M.T.A TID="1"><G><SURFACE><BOUNDARY><POLYLINE>{inner}</POLYLINE></BOUNDARY></SURFACE></G></M.T.A>"#))
+        };
+        assert!(parse(ring(&square([(0., 0.), (1., 0.), (1., 1.), (0., 0.)])).as_bytes()).is_ok());
+        assert!(parse(ring("<COORD><C1>0</C1><C2>0</C2></COORD>").as_bytes()).is_err(), "one point is no line");
+        assert!(
+            parse(ring("<COORD><C1>0</C1><C2>0</C2></COORD><COORD><C1>1</C1><C2>1</C2></COORD>").as_bytes()).is_err(),
+            "two points are no ring"
+        );
+        let nan = data(r#"<M.T.A TID="1"><G><COORD><C1>NaN</C1><C2>0</C2></COORD></G></M.T.A>"#);
+        assert!(parse(nan.as_bytes()).is_err());
+        let inf = data(r#"<M.T.A TID="1"><G><COORD><C1>1e999</C1><C2>0</C2></COORD></G></M.T.A>"#);
+        assert!(parse(inf.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn xtf_truncated_hostile_or_foreign_input_is_an_error_not_a_crash() {
+        let whole = data(r#"<M.T.A TID="1"><N>x</N></M.T.A>"#);
+        assert!(parse(whole.as_bytes()).is_ok());
+        assert!(parse(&whole.as_bytes()[..whole.len() - 30]).is_err(), "a cut file is not accepted as complete");
+        assert!(parse(b"".as_slice()).is_err(), "an empty file has no objects");
+        assert!(parse(b"<other><DATASECTION><a><b TID=\"1\"/></a></DATASECTION></other>".as_slice()).is_err(), "the root must be TRANSFER");
+        let deep = format!("{}{}", "<a>".repeat(5000), "</a>".repeat(5000));
+        assert!(parse(data(&format!(r#"<M.T.A TID="1">{deep}</M.T.A>"#)).as_bytes()).is_err(), "nesting is bounded");
+    }
+
+    #[test]
+    fn xtf_is_recognised_by_its_transfer_root_not_by_a_mention_of_the_namespace() {
+        assert!(looks_like(data("").as_bytes()));
+        assert!(looks_like(b"<?xml version=\"1.0\"?>\n<TRANSFER xmlns=\"http://www.interlis.ch/INTERLIS2.3\">"));
+        assert!(!looks_like(b"<?xml version=\"1.0\"?><!-- http://www.interlis.ch/INTERLIS2.3 --><gml:FeatureCollection/>"));
+        assert!(!looks_like(b"<gpx version=\"1.1\"/>"));
+    }
+
+    #[test]
+    fn xtf_reads_from_memory_as_from_a_path() {
+        assert_eq!(read_bytes(XTF.as_bytes()).unwrap().len(), 2);
     }
 
     #[test]
