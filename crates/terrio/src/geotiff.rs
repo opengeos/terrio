@@ -2109,6 +2109,7 @@ struct ActiveDecodeReader {
 #[cfg(all(threads, not(target_family = "wasm")))]
 impl ActiveDecodeReader {
     fn enter() -> Self {
+        crate::par::fork_safe();
         let forks = crate::par::fork_generation();
         ACTIVE_DECODE_READERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Self { forks }

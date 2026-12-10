@@ -799,9 +799,12 @@ fn union_value(dtype: DataType, value: f64) -> DataType {
 /// Per-reader bounded LRU cache of warped VRT blocks (`BlockXSize x BlockYSize`).
 ///
 /// Keeping warped blocks in a small per-reader LRU (capped at 8 MiB and bounded by
-/// `block_cache::max_bytes()`) avoids global block-cache lock contention and prevents large
-/// underlying strip reads from evicting compact warped blocks before adjacent tiles reuse them.
+/// `block_cache::max_bytes()`, with per-entry overhead and an entry-count ceiling) avoids global
+/// block-cache lock contention and prevents large underlying strip reads from evicting compact
+/// warped blocks before adjacent tiles reuse them.
 const WARPED_BLOCK_CACHE_MAX_BYTES: usize = 8 << 20;
+const WARPED_BLOCK_ENTRY_OVERHEAD: usize = 128;
+const WARPED_BLOCK_CACHE_MAX_ENTRIES: usize = 1024;
 
 #[derive(Default)]
 struct WarpedBlockCache {
@@ -822,14 +825,21 @@ impl WarpedBlockCache {
         self.bytes = 0;
     }
 
+    fn evict_oldest(&mut self) -> bool {
+        let Some((&oldest_key, _)) = self.entries.iter().min_by_key(|(_, (_, _, t))| *t) else {
+            self.bytes = 0;
+            return false;
+        };
+        if let Some((_, old_cost, _)) = self.entries.remove(&oldest_key) {
+            self.bytes = self.bytes.saturating_sub(old_cost);
+        }
+        true
+    }
+
     fn evict_to(&mut self, limit: usize) {
         while self.bytes > limit {
-            let Some((&oldest_key, _)) = self.entries.iter().min_by_key(|(_, (_, _, t))| *t) else {
-                self.bytes = 0;
+            if !self.evict_oldest() {
                 break;
-            };
-            if let Some((_, old_cost, _)) = self.entries.remove(&oldest_key) {
-                self.bytes = self.bytes.saturating_sub(old_cost);
             }
         }
     }
@@ -864,17 +874,30 @@ impl WarpedBlockCache {
 
     fn insert(&mut self, key: (usize, u32), data: RasterData) {
         let limit = self.sync_global();
+        self.insert_with_limit(key, data, limit);
+    }
+
+    fn insert_with_limit(&mut self, key: (usize, u32), data: RasterData, limit: usize) {
         if limit == 0 {
             return;
         }
-        let cost = data.len().saturating_mul(data.data_type().size_bytes());
-        if cost == 0 || cost > limit {
+        let payload = data.len().saturating_mul(data.data_type().size_bytes());
+        if payload == 0 {
+            return;
+        }
+        let cost = payload.saturating_add(WARPED_BLOCK_ENTRY_OVERHEAD);
+        if cost > limit {
             return;
         }
         if let Some((_, old_cost, _)) = self.entries.remove(&key) {
             self.bytes = self.bytes.saturating_sub(old_cost);
         }
         self.evict_to(limit - cost);
+        while self.entries.len() >= WARPED_BLOCK_CACHE_MAX_ENTRIES {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
         self.tick = self.tick.wrapping_add(1);
         self.bytes += cost;
         self.entries.insert(key, (data, cost, self.tick));
@@ -923,16 +946,19 @@ fn copy_f64_band_slices<T: crate::pixel::Pixel>(src: &[T], area: Window, window:
     }
 }
 
-fn copy_warped_raster_typed(src: &RasterData, area: Window, window: Window, bands: &[usize], dst: &mut RasterData) {
+fn copy_warped_raster_typed(src: &RasterData, area: Window, window: Window, bands: &[usize], dst: &mut RasterData) -> Result<()> {
     macro_rules! copy_same {
         ($($v:ident),*) => {
             match (src, dst) {
-                $((RasterData::$v(s), RasterData::$v(d)) => copy_typed_band_slices(s, area, window, bands, d),)*
-                _ => unreachable!("typed warped block copy requires matching RasterData variants"),
+                $((RasterData::$v(s), RasterData::$v(d)) => {
+                    copy_typed_band_slices(s, area, window, bands, d);
+                    Ok(())
+                })*
+                _ => Err(invalid("warped block data type mismatch")),
             }
         };
     }
-    copy_same!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64);
+    copy_same!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
 }
 
 fn copy_warped_raster_f64(src: &RasterData, area: Window, window: Window, bands: &[usize], dst: &mut [f64]) {
@@ -1409,7 +1435,7 @@ impl Reader {
                     && let Some(cached) = self.warped_blocks.get((warp_mode_key, id))
                 {
                     if let Some(out) = typed_output.as_mut() {
-                        copy_warped_raster_typed(cached, area, window, bands, out);
+                        copy_warped_raster_typed(cached, area, window, bands, out)?;
                     } else if let Some(out) = f64_output.as_mut() {
                         copy_warped_raster_f64(cached, area, window, bands, out);
                     }
@@ -1435,7 +1461,7 @@ impl Reader {
                     supplied_rpc.clone(),
                 )?;
                 if let Some(out) = typed_output.as_mut() {
-                    copy_warped_raster_typed(&result.raster.data, area, window, bands, out);
+                    copy_warped_raster_typed(&result.raster.data, area, window, bands, out)?;
                 } else if let Some(out) = f64_output.as_mut() {
                     copy_warped_raster_f64(&result.raster.data, area, window, bands, out);
                 }
@@ -2637,8 +2663,16 @@ impl Reader {
         let retained = self.sources_retained();
         check_working_set(out_bytes.and_then(|b| b.checked_add(retained)))?;
         let source = self.source(&filename, relative)?;
-        let ds = source.read_window(area, &WindowOptions { bands: src_bands, overview: None })?;
-        debug_assert_eq!(ds.raster.data.data_type(), data_type);
+        let ds = match source.read_window(area, &WindowOptions { bands: src_bands, overview: None }) {
+            Ok(ds) => ds,
+            // An inner VRT may refuse a multi-band read while accepting single-band reads; fall
+            // back to the general path so its single-band retry can satisfy the request.
+            Err(err) if bands.len() > 1 && err.is_resource_refusal() => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if ds.raster.data.data_type() != data_type {
+            return Err(invalid("direct VRT source returned unexpected data type"));
+        }
         Ok(Some(ds.raster.data))
     }
 
@@ -3838,8 +3872,14 @@ mod tests {
         assert_eq!(strip.raster.data.to_f64_vec(), expected_band(2, 0..128));
         assert_eq!(opened(), 2);
 
-        // Without room for the read itself (64 bytes for 64 u8 samples), the read is refused.
-        let _limit = TestWorkingSetLimit::set(32);
+        // Direct 1:1 SimpleSource pass-through needs only the 64-byte u8 output buffer (fitting at
+        // limit 64), and is refused as soon as the limit drops below the read's own 64 bytes.
+        {
+            let _limit = TestWorkingSetLimit::set(64);
+            let row = vrt.read_window(Window::new(0, 0, cols, 1), &band(2)).unwrap();
+            assert_eq!(row.raster.data.to_f64_vec(), expected_band(2, 0..1));
+        }
+        let _limit = TestWorkingSetLimit::set(63);
         assert!(matches!(vrt.read_window(Window::new(0, 0, cols, 1), &band(2)), Err(Error::ResourceLimit(_))));
     }
 
@@ -3953,6 +3993,77 @@ mod tests {
         assert_eq!(reads_tight.load(Ordering::Relaxed), 2);
         assert_eq!(*bands_tight.lock().unwrap(), vec![vec![1, 2], vec![2]]);
         assert_eq!(got.raster.data.to_f64_vec(), baseline.raster.data.to_f64_vec());
+    }
+
+    #[test]
+    fn warped_block_cache_charges_entry_overhead_and_bounds_entry_count() {
+        let mut cache = WarpedBlockCache::default();
+        let total = WARPED_BLOCK_CACHE_MAX_ENTRIES + 64;
+        for i in 0..total {
+            cache.insert_with_limit((i, 0), RasterData::U8(vec![(i % 251) as u8]), WARPED_BLOCK_CACHE_MAX_BYTES);
+        }
+        assert_eq!(cache.entries.len(), WARPED_BLOCK_CACHE_MAX_ENTRIES);
+        assert_eq!(cache.bytes, WARPED_BLOCK_CACHE_MAX_ENTRIES * (1 + WARPED_BLOCK_ENTRY_OVERHEAD));
+        assert!(!cache.entries.contains_key(&(0, 0)), "oldest entries should be evicted");
+        assert!(cache.entries.contains_key(&(total - 1, 0)), "newest entry should remain cached");
+    }
+
+    #[test]
+    fn direct_simple_source_falls_back_to_single_band_on_nested_resource_refusal() {
+        struct MultiBandRefusingSource {
+            dataset: crate::RasterDataset,
+            read_bands: ReadBandsLog,
+        }
+        impl WindowSource for MultiBandRefusingSource {
+            fn overviews(&self) -> Vec<(usize, usize)> {
+                Vec::new()
+            }
+            fn reads_by_window(&self) -> bool {
+                true
+            }
+            fn read(&mut self, _level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
+                self.read_bands.lock().unwrap().push(bands.to_vec());
+                if bands.len() > 1 {
+                    return Err(Error::ResourceLimit("multi-band read exceeds limit".into()));
+                }
+                Ok(crate::cog::cut(&self.dataset.raster, window, bands))
+            }
+        }
+
+        let (cols, rows) = (16usize, 16usize);
+        let dir = tempfile::tempdir().unwrap();
+        let xml = format!(
+            "<VRTDataset rasterXSize=\"{cols}\" rasterYSize=\"{rows}\">\
+             <VRTRasterBand dataType=\"Float64\" band=\"1\">\
+               <SimpleSource><SourceFilename>src.tif</SourceFilename><SourceBand>1</SourceBand>\
+                 <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>\
+                 <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>\
+               </SimpleSource>\
+             </VRTRasterBand>\
+             <VRTRasterBand dataType=\"Float64\" band=\"2\">\
+               <SimpleSource><SourceFilename>src.tif</SourceFilename><SourceBand>2</SourceBand>\
+                 <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>\
+                 <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{cols}\" ySize=\"{rows}\"/>\
+               </SimpleSource>\
+             </VRTRasterBand>\
+             </VRTDataset>"
+        );
+        let data: Vec<f64> = (0..cols * rows * 2).map(|i| i as f64 * 0.5).collect();
+        let grid = Grid { width: cols, height: rows, geo_transform: [0., 1., 0., rows as f64, 0., -1.] };
+        let dataset = crate::ops::build_raster_data(grid, RasterData::F64(data.clone()), 2, None, &Default::default()).unwrap();
+        let header = crate::ops::raster_header(grid, DataType::F64, 2, None, &Default::default()).unwrap();
+        let read_bands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let lazy = LazyRaster::from_source(header, Box::new(MultiBandRefusingSource { dataset, read_bands: read_bands.clone() }));
+        let mut vrt = VirtualRaster::from_xml(&xml)
+            .unwrap()
+            .into_lazy_with_files(dir.path(), HashMap::from([("src.tif".to_string(), lazy)]))
+            .unwrap();
+
+        let got = vrt.read().unwrap();
+        assert_eq!(got.raster.data.to_f64_vec(), data);
+        let log = read_bands.lock().unwrap();
+        assert!(log.first() == Some(&vec![1, 2]), "expected direct 2-band attempt first, got {log:?}");
+        assert!(log.contains(&vec![1]) && log.contains(&vec![2]), "expected single-band fallback reads, got {log:?}");
     }
 
     #[test]

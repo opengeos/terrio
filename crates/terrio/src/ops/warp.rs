@@ -1966,6 +1966,7 @@ impl<'a> Plan<'a> {
             src_grid: std::sync::OnceLock::new(),
             poles: std::sync::OnceLock::new(),
             sum_scale: s.sum_scale,
+            seq_accum: false,
         };
         ctx.guessed = !ctx.resident
             && ctx.grid_invariant
@@ -2418,6 +2419,9 @@ fn warp_reader_selected(
     let n = grid.width * grid.height;
     let t = p.transformer(0)?;
     let (mut ctx, chunks, mut storage) = p.context(0, &t, o, Some(src_bytes));
+    // Preserve exact sequential tap accumulation when writing directly to typed outputs without
+    // f64 staging so integer pixels match the previous f64-staged `warp_chunks` path bit-for-bit.
+    ctx.seq_accum = true;
     check_sum_chunks(&ctx, &chunks, src_bytes)?;
     let nodata = p.src_nodata(0, o);
     if working.is_some() && nodata.iter().any(Option::is_some) {
@@ -2827,6 +2831,9 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     let t = p.transformer(0)?;
     let src_bytes = header.raster.data_type.size_bytes() * header.raster.bands;
     let (mut ctx, chunks, mut storage) = p.context(0, &t, o, Some(src_bytes));
+    // Preserve exact sequential tap accumulation when writing directly to typed outputs without
+    // f64 staging so integer pixels match the previous f64-staged `warp_chunks` path bit-for-bit.
+    ctx.seq_accum = true;
     check_sum_chunks(&ctx, &chunks, src_bytes)?;
     if src.has_mask() {
         ctx.global_validity = true;
@@ -3403,6 +3410,8 @@ struct WarpContext<'a> {
     /// The full-resolution pixels each source pixel stands for, which a `sum` counts it for: more
     /// than 1 when the source is an overview.
     sum_scale: f64,
+    /// Keep sequential tap accumulation even when writing directly to non-`f64` output types.
+    seq_accum: bool,
 }
 
 /// A source's pixels, or a window of them: `width` columns from the source's pixel `origin`.
@@ -3455,6 +3464,18 @@ fn warp_source<T: crate::pixel::Pixel>(ctx: &WarpContext, chunks: &[Chunk], data
     });
 }
 
+/// Iterates over `stride`-sized row slices of `data`, dispatching to `par::chunks_mut` only when
+/// `parallel` is true so small chunks avoid waking worker threads for microsecond copy loops.
+fn for_each_chunk_row<T: Send>(data: &mut [T], stride: usize, parallel: bool, f: impl Fn(usize, &mut [T]) + Sync + Send) {
+    if parallel {
+        crate::par::chunks_mut(data, stride, f);
+    } else {
+        for (r, row) in data.chunks_mut(stride).enumerate() {
+            f(r, row);
+        }
+    }
+}
+
 /// [`warp_source`], each chunk's part of the output (its rows, `bands` data bands and optional
 /// destination alpha density) warped by `warp`.
 fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, warp: impl Fn(&Chunk, &Sink, Vec<RowOut>)) {
@@ -3477,19 +3498,11 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
             if !t.first {
                 crate::pixel::with_data!(&*t.out, v => {
                     let src = &v[db * n + rows.start * w..db * n + rows.end * w];
-                    if par_copy {
-                        crate::par::chunks_mut(part, c.dw, |r, o| {
-                            for (o, x) in o.iter_mut().zip(&src[r * w + c.dx..r * w + c.dx + c.dw]) {
-                                *o = crate::pixel::Pixel::to_f64(*x);
-                            }
-                        });
-                    } else {
-                        for (r, o) in part.chunks_mut(c.dw).enumerate() {
-                            for (o, x) in o.iter_mut().zip(&src[r * w + c.dx..r * w + c.dx + c.dw]) {
-                                *o = crate::pixel::Pixel::to_f64(*x);
-                            }
+                    for_each_chunk_row(part, c.dw, par_copy, |r, o| {
+                        for (o, x) in o.iter_mut().zip(&src[r * w + c.dx..r * w + c.dx + c.dw]) {
+                            *o = crate::pixel::Pixel::to_f64(*x);
                         }
-                    }
+                    });
                 });
             }
         }
@@ -3499,21 +3512,12 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
             if !t.first {
                 crate::pixel::with_data!(&*t.out, v => {
                     let src = &v[da * n + rows.start * w..da * n + rows.end * w];
-                    if par_copy {
-                        crate::par::chunks_mut(dd, c.dw, |r, o| {
-                            for (o, x) in o.iter_mut().zip(&src[r * w + c.dx..r * w + c.dx + c.dw]) {
-                                let val = crate::pixel::Pixel::to_f64(*x);
-                                *o = if val.is_nan() { 0.0 } else { ((val as f32) * inv_alpha_max).clamp(0.0, 1.0) };
-                            }
-                        });
-                    } else {
-                        for (r, o) in dd.chunks_mut(c.dw).enumerate() {
-                            for (o, x) in o.iter_mut().zip(&src[r * w + c.dx..r * w + c.dx + c.dw]) {
-                                let val = crate::pixel::Pixel::to_f64(*x);
-                                *o = if val.is_nan() { 0.0 } else { ((val as f32) * inv_alpha_max).clamp(0.0, 1.0) };
-                            }
+                    for_each_chunk_row(dd, c.dw, par_copy, |r, o| {
+                        for (o, x) in o.iter_mut().zip(&src[r * w + c.dx..r * w + c.dx + c.dw]) {
+                            let val = crate::pixel::Pixel::to_f64(*x);
+                            *o = if val.is_nan() { 0.0 } else { ((val as f32) * inv_alpha_max).clamp(0.0, 1.0) };
                         }
-                    }
+                    });
                 });
             }
             if let Some(init) = &mut initial_density {
@@ -3535,60 +3539,33 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
             let db = t.data_dst[d];
             crate::pixel::with_data!(&mut *t.out, v => {
                 let dst = &mut v[db * n + rows.start * w..db * n + rows.end * w];
-                if par_copy {
-                    crate::par::chunks_mut(dst, w, |r, o| {
-                        for (o, x) in o[c.dx..c.dx + c.dw].iter_mut().zip(&part[r * c.dw..(r + 1) * c.dw]) {
-                            *o = warp_round(*x, t.out_type) as _;
-                        }
-                    });
-                } else {
-                    for (r, o) in dst.chunks_mut(w).enumerate() {
-                        for (o, x) in o[c.dx..c.dx + c.dw].iter_mut().zip(&part[r * c.dw..(r + 1) * c.dw]) {
-                            *o = warp_round(*x, t.out_type) as _;
-                        }
+                for_each_chunk_row(dst, w, par_copy, |r, o| {
+                    for (o, x) in o[c.dx..c.dx + c.dw].iter_mut().zip(&part[r * c.dw..(r + 1) * c.dw]) {
+                        *o = warp_round(*x, t.out_type) as _;
                     }
-                }
+                });
             });
         }
         if let (Some(da), Some(dd)) = (t.dst_alpha, &staged_density) {
             crate::pixel::with_data!(&mut *t.out, v => {
                 let dst = &mut v[da * n + rows.start * w..da * n + rows.end * w];
                 if let Some(init) = &initial_density {
-                    if par_copy {
-                        crate::par::chunks_mut(dst, w, |r, o| {
-                            let base = r * c.dw;
-                            for ((o, &d), &init_d) in
-                                o[c.dx..c.dx + c.dw].iter_mut().zip(&dd[base..base + c.dw]).zip(&init[base..base + c.dw])
-                            {
-                                if d != init_d {
-                                    *o = dst_density_to_alpha(d, t.out_type, t.dst_alpha_bits) as _;
-                                }
-                            }
-                        });
-                    } else {
-                        for (r, o) in dst.chunks_mut(w).enumerate() {
-                            let base = r * c.dw;
-                            for ((o, &d), &init_d) in
-                                o[c.dx..c.dx + c.dw].iter_mut().zip(&dd[base..base + c.dw]).zip(&init[base..base + c.dw])
-                            {
-                                if d != init_d {
-                                    *o = dst_density_to_alpha(d, t.out_type, t.dst_alpha_bits) as _;
-                                }
+                    for_each_chunk_row(dst, w, par_copy, |r, o| {
+                        let base = r * c.dw;
+                        for ((o, &d), &init_d) in
+                            o[c.dx..c.dx + c.dw].iter_mut().zip(&dd[base..base + c.dw]).zip(&init[base..base + c.dw])
+                        {
+                            if d != init_d {
+                                *o = dst_density_to_alpha(d, t.out_type, t.dst_alpha_bits) as _;
                             }
                         }
-                    }
-                } else if par_copy {
-                    crate::par::chunks_mut(dst, w, |r, o| {
+                    });
+                } else {
+                    for_each_chunk_row(dst, w, par_copy, |r, o| {
                         for (o, &d) in o[c.dx..c.dx + c.dw].iter_mut().zip(&dd[r * c.dw..(r + 1) * c.dw]) {
                             *o = dst_density_to_alpha(d, t.out_type, t.dst_alpha_bits) as _;
                         }
                     });
-                } else {
-                    for (r, o) in dst.chunks_mut(w).enumerate() {
-                        for (o, &d) in o[c.dx..c.dx + c.dw].iter_mut().zip(&dd[r * c.dw..(r + 1) * c.dw]) {
-                            *o = dst_density_to_alpha(d, t.out_type, t.dst_alpha_bits) as _;
-                        }
-                    }
                 }
             });
         }
@@ -5146,6 +5123,7 @@ impl WarpContext<'_> {
         k.periodic_x = self.global_longitude_turn().is_some() && c.sx == 0 && c.sw == self.src_w;
         // GDAL 3.13.3 omits the Lanczos half-valid rejection when alpha is active; GDAL 3.12 keeps it.
         k.has_alpha = (self.src_has_alpha || self.dst_has_alpha) && self.kernel_version == KernelVersion::Gdal313;
+        k.seq_accum = self.seq_accum;
         if self.resampling == Resampling::Sum {
             // The rows in groups, a few for each thread: a row of corners between two rows of a
             // group is transformed once, for both.
@@ -6985,6 +6963,8 @@ struct Kernel<'a, T> {
     /// Whether source or destination alpha is active (in GDAL 3.13.3, Lanczos then runs
     /// `GWKResample` instead of `GWKResampleOptimizedLanczos`).
     has_alpha: bool,
+    /// Preserve sequential tap accumulation even for non-`f64` outputs.
+    seq_accum: bool,
 }
 
 /// First tap offset of [`Kernel::general`] along an axis of reach `reach` and scale `scale`.
@@ -7009,7 +6989,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         let xr = if xscale < 1.0 { ceil_i(radius as f64 / xscale) } else { radius as i64 };
         let yr = if yscale < 1.0 { ceil_i(radius as f64 / yscale) } else { radius as i64 };
         let init = (general_init_offset(method, xr, xscale), general_init_offset(method, yr, yscale));
-        Self { src, win, xscale, yscale, method, reach: (xr, yr), init, periodic_x: false, has_alpha: false }
+        Self { src, win, xscale, yscale, method, reach: (xr, yr), init, periodic_x: false, has_alpha: false, seq_accum: false }
     }
 
     #[inline]
@@ -7368,7 +7348,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         let cx = weights(sx - 0.5 - ix as f64);
         let cy = weights(sy - 0.5 - iy as f64);
         let direct = sink.direct_out::<O>();
-        let split = T::ALWAYS_FINITE && T::SIZE <= 4 && O::DATA_TYPE != DataType::F64;
+        let split = !self.seq_accum && T::ALWAYS_FINITE && T::SIZE <= 4 && O::DATA_TYPE != DataType::F64;
         if !self.periodic_x {
             let stride = self.src.width;
             let base = self.index((ix - 1) as usize, (iy - 1) as usize);
@@ -7551,7 +7531,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         // non-f64 outputs (where >20 bits of spare f64 significand prevent overflow/cancellation);
         // float, 64-bit integer, and f64-output paths keep exact sequential order matching
         // `Kernel::general_with` and GDAL bit for bit.
-        let split = T::ALWAYS_FINITE && T::SIZE <= 4 && O::DATA_TYPE != DataType::F64;
+        let split = !self.seq_accum && T::ALWAYS_FINITE && T::SIZE <= 4 && O::DATA_TYPE != DataType::F64;
         if !split {
             for (b, o) in bands.iter_mut().enumerate() {
                 let win = &self.src.bands[b][base..base + span];
@@ -8501,6 +8481,7 @@ impl RegionWarp {
             src_grid: std::sync::OnceLock::new(),
             poles: std::sync::OnceLock::new(),
             sum_scale: self.sum_scale,
+            seq_accum: false,
         }
     }
 
@@ -15127,5 +15108,39 @@ mod overview_tests {
                 "{resampling:?}: expected interpolated density drop when col 2 contributes, got onto={above_onto:?} vs warp={above:?}"
             );
         }
+    }
+
+    #[test]
+    fn direct_cubic_u8_path_preserves_sequential_tap_accumulation() {
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let data = vec![1u8, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1];
+        let src = output_dataset(
+            Grid { width: 4, height: 4, geo_transform: [0.0, 1.0, 0.0, 4.0, 0.0, -1.0] },
+            RasterData::U8(data),
+            1,
+            None,
+            &srs,
+        )
+        .unwrap();
+        // Destination pixel center maps to source (1.5 + 1/31, 2.0), where the 16 cubic taps
+        // cancel to ~0.5: sequential tap accumulation evaluates slightly below 0.5 (rounding to 0),
+        // whereas 2D factored row-then-col accumulation evaluates slightly above 0.5 (rounding to 1).
+        let dx = 1.0 / 31.0;
+        let opts = WarpOptions {
+            resampling: Resampling::Cubic,
+            extent: Some((1.0 + dx, 1.5, 2.0 + dx, 2.5)),
+            size: Some((1, 1)),
+            dst_nodata: Nodata::None,
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("src.tif");
+        crate::write_raster_dataset(&src, path.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
+        let mut lazy = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
+        let direct = warp_lazy_bands_working(&mut lazy, &[1], &opts, None, false, None, None).unwrap();
+        let RasterData::U8(values) = &direct.raster.data else {
+            panic!("expected U8 output, got {:?}", direct.raster.data.data_type());
+        };
+        assert_eq!(values.as_slice(), &[0]);
     }
 }
