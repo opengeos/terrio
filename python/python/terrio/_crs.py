@@ -19,11 +19,41 @@
 # Malformed-definition fallback and dynamic datum retention are Terrio policy,
 # validated with GDAL 3.13.3 and pyproj, rather than translations of GDAL code.
 
+import json
 import re
 
 from terrio import _terrio
 from terrio import errors as _terrio_errors
 from terrio._warnings import warn_user
+
+# A PROJ string's `init` parameter, after pyproj's normalization of the spaces around `=`.
+_INIT_PARAMETER = re.compile(r"(?:^|[\s+])init=([^\s+]*)", re.IGNORECASE)
+_EPSG_INIT = re.compile(r"epsg:[0-9]+", re.IGNORECASE)
+
+
+def names_init_file(definition: str) -> bool:
+    """Whether pyproj would give PROJ a definition whose `init` names a file.
+
+    PROJ opens FILE to expand `+init=FILE:KEY`, whatever it is: a local file, a device, or a
+    FIFO or pipe, on which the read blocks. `+init=epsg:<code>` is looked up in PROJ's database.
+    pyproj hands PROJ a definition in PROJ parameters when it holds `=` (a PROJ string, its spaces
+    around `=` dropped) or is a JSON object with a `proj` or `init` key.
+
+    Args:
+        definition: A stored CRS definition.
+
+    Returns:
+        bool: True when the definition has an `init` parameter that is not an EPSG code.
+    """
+    if "{" in definition:
+        try:
+            params = json.loads(definition, strict=False)
+        except ValueError:
+            return False
+        init = params.get("init") if isinstance(params, dict) else None
+        return init is not None and not _EPSG_INIT.fullmatch(str(init).strip())
+    text = re.sub(r"[\s+]?=[\s+]?", "=", definition)
+    return any(not _EPSG_INIT.fullmatch(m.group(1)) for m in _INIT_PARAMETER.finditer(text))
 
 
 def dataframe_crs(
@@ -38,7 +68,9 @@ def dataframe_crs(
     An `EPSG:<code>` that terrio knows is given as it is, without pyproj. A definition pyproj
     cannot parse, an `EPSG:<code>` neither knows included, is `None`, with a warning that quotes
     it, since a GeoDataFrame refuses it; without pyproj, or with one that fails to import, the
-    definition is given as it is. With ``normalize=False``, only validate it and
+    definition is given as it is. A definition whose `init` names a file (`+init=FILE:KEY`, see
+    `names_init_file`) is never given to pyproj nor returned: it counts as one that cannot be
+    parsed. With ``normalize=False``, only validate it and
     return its original representation. A stored fallback is tried before warning
     when the preferred authority code or definition cannot be parsed.
     """
@@ -53,19 +85,23 @@ def dataframe_crs(
             pass
         else:
             return crs
-    try:
-        from pyproj import CRS
-    except Exception:  # noqa: BLE001
-        return crs
-    candidates = (crs, fallback) if fallback and fallback != crs else (crs,)
-    for candidate in candidates:
+    stored = (crs, fallback) if fallback and fallback != crs else (crs,)
+    # A stored definition must not make PROJ open the file it names.
+    candidates = [c for c in stored if not names_init_file(c)]
+    parsed = None
+    if candidates:
         try:
-            parsed = CRS.from_user_input(candidate)
+            from pyproj import CRS
         except Exception:  # noqa: BLE001
-            continue
-        crs = candidate
-        break
-    else:
+            return candidates[0]
+        for candidate in candidates:
+            try:
+                parsed = CRS.from_user_input(candidate)
+            except Exception:  # noqa: BLE001
+                continue
+            crs = candidate
+            break
+    if parsed is None:
         # Report one failure only after every available definition was rejected.
         quoted = "".join(c if c.isprintable() else " " for c in crs.strip()[:80])
         warn_user(
