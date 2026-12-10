@@ -357,7 +357,7 @@ class Raster:
     @property
     def transform(self) -> tuple[float, float, float, float, float, float]: ...
     @property
-    def has_transform(self) -> bool | None: ...
+    def has_transform(self) -> bool: ...
     @property
     def res(self) -> tuple[float, float]: ...
     @property
@@ -1902,6 +1902,7 @@ class RegionWarp:
         mask: NDArray[Any] | None = None,
         init: float = 0.0,
         padded_scale: bool = False,
+        src_nodata: Sequence[float | None] | None = None,
     ) -> tuple[NDArray[Any], NDArray[np.bool_]]: ...
     def _warp_from(
         self,
@@ -1915,6 +1916,7 @@ class RegionWarp:
         dtype: str | None = None,
         alpha: int | None = None,
         dataset_mask: bool = False,
+        src_nodata: Sequence[float | None] | None = None,
     ) -> tuple[NDArray[Any], NDArray[np.bool_]]: ...
 
 @final

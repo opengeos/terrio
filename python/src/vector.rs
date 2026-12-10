@@ -300,7 +300,8 @@ impl PyLayer {
         SpatialRef::from_layer(&self.inner).to_wkt()
     }
 
-    /// The geometry type, such as `"Polygon"`, `"MultiLineString Z"`, `"Unknown"` or `"None"`.
+    /// The geometry type, such as `"Polygon"`, `"MultiLineString Z"`, `"Point M"`, `"Point ZM"`,
+    /// `"Unknown"` or `"None"`.
     #[getter]
     fn geometry_type(&self) -> String {
         terrio::vector::geometry_type_name(&self.inner)
@@ -364,7 +365,7 @@ impl PyLayer {
             .features
             .iter()
             .map(|f| match &f.geometry {
-                Some(g) => PyBytes::new(py, &g.to_wkb()).into_any(),
+                Some(g) => PyBytes::new(py, &terrio::vector::to_wkb(g)).into_any(),
                 None => py.None().into_bound(py),
             })
             .collect();

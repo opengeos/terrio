@@ -409,6 +409,36 @@ def test_a_remote_shapefile_without_a_qix_is_converted_with_spat_and_limit_as_a_
     assert server.bytes_sent() >= size
 
 
+@pytest.mark.parametrize("name", ["points.geojson", "points.geojsonl", "points.csv"])
+def test_a_remote_text_file_streams_from_one_download(tmp_path, serve, name):
+    """`open_stream` and `convert` read a GeoJSON, GeoJSON text sequence or CSV URL from one
+    download, the features those of the local file."""
+    features = [
+        {
+            "type": "Feature",
+            "properties": {"i": i, "name": f"row {i}"},
+            "geometry": {"type": "Point", "coordinates": [i / 100, 1]},
+        }
+        for i in range(5000)
+    ]
+    path = tmp_path / name
+    terrio.Layer.from_geojson(
+        {"type": "FeatureCollection", "features": features}, name="points", crs="EPSG:4326"
+    ).write(str(path))
+    size = path.stat().st_size
+    server = serve()
+    url = f"{server.url}/{name}"
+    want = terrio.open_stream(str(path)).read_all().__geo_interface__["features"]
+    got = terrio.open_stream(url).read_all().__geo_interface__["features"]
+    assert len(got) == 5000
+    assert got == want
+    assert server.bytes_sent() <= size, (server.bytes_sent(), size)
+    server.log.clear()
+    terrio.convert(url, str(tmp_path / "out.gpkg"))
+    assert server.bytes_sent() <= size, (server.bytes_sent(), size)
+    assert len(terrio.open_vector(str(tmp_path / "out.gpkg")).layers[0]) == 5000
+
+
 def test_a_reopened_file_is_read_from_the_process_wide_cache(tmp_path, serve):
     """GDAL's requests for a 4 x 4 GeoTIFF opened four times after a transient error are
     ``[503, 200]``, not ``[503, 200, 200, 200, 200]``. The server ignores ``Range``,

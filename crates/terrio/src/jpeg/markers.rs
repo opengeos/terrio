@@ -164,11 +164,19 @@ impl ColorMarkers {
     }
 
     /// `color` with [`Color::Auto`] resolved as libjpeg decides (`jdapimin.c`
-    /// `default_decompress_parms`): YCbCr, so converted to RGB, under a `JFIF` marker, an `Adobe`
-    /// marker's nonzero transform, or (with neither marker) component identifiers other than
-    /// `R`, `G`, `B`.
+    /// `default_decompress_parms`): for 4 components, YCCK (converted to CMYK) under an `Adobe`
+    /// marker's nonzero transform and raw CMYK otherwise; for 3 components, YCbCr (converted to
+    /// RGB) under a `JFIF` marker, an `Adobe` marker's nonzero transform, or (with neither marker)
+    /// component identifiers other than `R`, `G`, `B`.
     pub(super) fn resolve(self, color: Color, comps: &[CompMeta]) -> Color {
         match color {
+            Color::Auto if comps.len() == 4 => {
+                if self.adobe.is_some_and(|t| t != 0) {
+                    Color::Cmyk
+                } else {
+                    Color::Raw
+                }
+            }
             Color::Auto => {
                 let ids: Vec<u8> = comps.iter().map(|c| c.id).collect();
                 let ycc = self.jfif || self.adobe.map_or(ids != b"RGB", |t| t != 0);

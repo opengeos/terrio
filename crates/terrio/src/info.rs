@@ -799,7 +799,7 @@ fn osm_vector_info(path: &str) -> crate::Result<Option<VectorInfo>> {
         .zip(acc)
         .map(|(l, a)| {
             let types = l.geom_type.into_iter().take(usize::from(a.geometries > 0));
-            layer_info(l, a.count, crate::vector::geometry_type_name_of(l.geom_type, types, a.has_z), a.extent)
+            layer_info(l, a.count, crate::vector::geometry_type_name_of(l.geom_type, types, a.has_z, false), a.extent)
         })
         .collect();
     Ok(Some(VectorInfo { driver: crate::formats::VectorDriver::OSM.name().to_string(), layers, subdatasets: Vec::new() }))
