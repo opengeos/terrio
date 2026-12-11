@@ -421,7 +421,10 @@ The overview pixels differ from those of every GDAL method by design; the full-r
 written as with any other method.
 
 JPEG 2000 is decoded and encoded with the Rust port of OpenJPEG, the codec of GDAL's JP2OpenJPEG
-driver, so pixels are GDAL's (Sentinel-2 L1C and L2A bands included). Georeferencing comes from
+driver, so pixels are GDAL's (Sentinel-2 L1C and L2A bands included). A window of a tiled file on
+disk keeps the bytes of a tile it covers in part in the block cache (`TERRIO_CACHEMAX`) for the
+reader's next windows, when they take at most a quarter of the cache and at most 16 MiB, so a
+later window of the reader that shares such a tile does not read it again. Georeferencing comes from
 the GeoJP2 box or the GMLJP2 box (Sentinel-2's), a 1-bit alpha channel is promoted to 0 and 255 as
 GDAL does. Files default to lossless output with a GeoJP2 box, and nodata in a `.aux.xml`
 sidecar. The dataset metadata GDAL keeps in a JP2's GDAL metadata box (an `xml ` box written
