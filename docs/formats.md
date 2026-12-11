@@ -1169,11 +1169,19 @@ when kinds mix); without the model, layers have no declared geometry type
 segments, `XMLBLBOX`, one-dimensional coordinates and incremental transfers are
 errors. Model validation is not done.
 
-A file is held in memory whole. Input already in memory is limited to 256 MiB; a
-file read from its path, including the local copy of a remote one, is not capped
-by size, but is refused up front when the system cannot grant about three times
-its size, because municipal exchange files exceed 1 GB (about 3.3 GB of memory
-for 1.26 GB). Don't open files from untrusted sources without a memory limit.
+`terrio convert` and `open_layers` read a local file as a stream: one pass spools
+the objects of each class to a temporary file, from which each layer is read in
+batches, so memory does not grow with the file. The layers, values and errors are
+those of the whole read, and an object larger than 256 MiB is refused. The
+temporary files take space of the order of the data in the system's temporary
+directory; where that is a memory file system, set `TMPDIR` to a disk.
+
+`open_vector` holds the file in memory whole. Input already in memory is limited
+to 256 MiB; a file read from its path, including the local copy of a remote one,
+is not capped by size, but is refused up front when the system cannot grant about
+three times its size, because municipal exchange files exceed 1 GB (about 3.3 GB
+of memory for 1.26 GB). Don't open files from untrusted sources without a memory
+limit.
 
 ### CityGML
 
@@ -1646,7 +1654,7 @@ geometry-column options to distinguish it from coordinate-like attributes.
   `GEOMETRYCOLLECTION` column also admits its multipart subtypes. Scans with `GeometryRead::Omit`
   still read each record but do not decode its geometry, so a geometry that a decoding read
   refuses is reported only when that feature's geometry is decoded.
-- **Streaming**: GeoPackage, FlatGeobuf, GeoParquet, Shapefile, GeoJSON, GeoJSONSeq, CSV and GML
+- **Streaming**: GeoPackage, FlatGeobuf, GeoParquet, Shapefile, GeoJSON, GeoJSONSeq, CSV, INTERLIS and GML
   layers are read a chunk of features at a time (GeoPackages a leaf page of the table at a time,
   through the R-tree with `--spat`; GeoParquet a record batch at a time; GML a feature at a time,
   see [GML streaming](#gml-streaming)), and FlatGeobuf,

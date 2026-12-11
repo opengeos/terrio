@@ -507,6 +507,68 @@ fn converts_several_layers_to_a_geopackage_like_whole_conversions() {
     }
 }
 
+/// XTF layers declare no geometry type or CRS: which of them are spatial tables is known only at the
+/// end of the stream, and the GeoPackage is the one a whole conversion writes.
+#[test]
+fn converts_xtf_to_a_geopackage_like_whole_conversions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let point = "<G><COORD><C1>1</C1><C2>2</C2></COORD></G>";
+    let objects = [
+        // One class with geometry in some objects, one with none.
+        format!(r#"<M.T.A TID="1"><N>a</N>{point}</M.T.A><M.T.A TID="2"><N>b</N></M.T.A><M.T.B TID="3"><R REF="1"/></M.T.B>"#),
+        // No class with geometry.
+        r#"<M.T.B TID="3"><R REF="1"/></M.T.B><M.T.C TID="4"/>"#.to_string(),
+    ];
+    for (i, body) in objects.iter().enumerate() {
+        let src = path(&format!("{i}.xtf"));
+        std::fs::write(
+            &src,
+            format!(r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T>{body}</M.T></DATASECTION></TRANSFER>"#),
+        )
+        .unwrap();
+        use crate::ops::vector_filter::VectorTranslateOptions as Translate;
+        let assign_srs = Some(crate::crs::SpatialRef::from_epsg(9377).unwrap());
+        // The filters leave a class with only some of its features, or with no geometry.
+        let variants = [
+            (Translate::default(), None),
+            (Translate { assign_srs, ..Default::default() }, None),
+            (Translate { where_clause: Some("TID = '2'".into()), ..Default::default() }, None),
+            (Translate { spatial_filter: Some((0.0, 0.0, 3.0, 3.0)), ..Default::default() }, None),
+            (Translate::default(), Some(1)),
+        ];
+        for (j, (translate, max_features)) in variants.into_iter().enumerate() {
+            let open = crate::VectorOpenOptions { max_features, ..Default::default() };
+            let options = ConvertOptions { translate, open, chunk_size: 1, ..Default::default() };
+            let (streamed, whole) = (path(&format!("s{i}{j}.gpkg")), path(&format!("w{i}{j}.gpkg")));
+            assert!(can_convert_stream(&src, &streamed, &options));
+            convert(&src, &streamed, &options).unwrap();
+            super::convert_whole(&src, &whole, &options).unwrap();
+            let tables = |p: &str| {
+                let layers = crate::open_vector(p, &Default::default()).unwrap().layers;
+                layers
+                    .into_iter()
+                    .map(|l| {
+                        let fields: Vec<_> = l.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect();
+                        let features: Vec<_> = l.features.iter().map(|f| (f.fid, f.geometry.clone(), f.attributes.clone())).collect();
+                        (l.name.clone(), l.geom_type, l.crs_epsg(), fields, features)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(tables(&streamed), tables(&whole));
+        }
+    }
+}
+
+#[test]
+fn a_file_named_xtf_that_is_no_transfer_is_not_converted_as_a_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("sonar.xtf").to_string_lossy().into_owned();
+    std::fs::write(&src, [0x7b, 0, 0, 0]).unwrap();
+    let dst = dir.path().join("out.gpkg").to_string_lossy().into_owned();
+    assert!(!can_convert_stream(&src, &dst, &Default::default()));
+}
+
 /// OpenStreetMap PBF files convert as streams like whole conversions (with `TERRIO_TEST_DATA`).
 #[test]
 fn converts_osm_like_whole_conversions() {

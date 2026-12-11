@@ -4,7 +4,8 @@
 //! chunk at a time: GeoPackage (a leaf page of the table at a time, through the R-tree with a
 //! spatial filter), FlatGeobuf, GeoParquet (a record batch at a time, skipping row groups outside
 //! a spatial filter), Shapefile, GeoJSON and GeoJSON text sequences, CSV, and GML (a feature at
-//! a time, one layer per feature type). GeoJSON, CSV and GML files are read twice: once to infer
+//! a time, one layer per feature type), and INTERLIS XTF (in one pass that spools each class to a
+//! temporary file). GeoJSON, CSV and GML files are read twice: once to infer
 //! the fields, as GDAL does, then for the features (each GML layer reads the document again).
 //! Other formats are read whole and handed out in chunks.
 //!
@@ -50,7 +51,7 @@ use crate::drivers::vector::flatgeobuf as fgb;
 use crate::drivers::vector::geoparquet;
 #[cfg(feature = "sqlite")]
 use crate::drivers::vector::gpkg_read;
-use crate::drivers::vector::{csv, geojson, gml, shapefile};
+use crate::drivers::vector::{csv, geojson, gml, interlis, shapefile};
 use crate::formats::VectorDriver;
 use crate::ops::vector_filter::{Translator, VectorTranslateOptions};
 use crate::ops::vector_schema::OgrType;
@@ -509,6 +510,7 @@ pub fn can_read_stream(driver: VectorDriver) -> bool {
                 | VectorDriver::GeoJSONSeq
                 | VectorDriver::CSV
                 | VectorDriver::GML
+                | VectorDriver::Interlis
         )
 }
 
@@ -578,6 +580,9 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
     if driver == VectorDriver::GML {
         return open_gml(path, options, batch);
     }
+    if driver == VectorDriver::Interlis {
+        return open_interlis(path, options, batch);
+    }
     let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
     let (layer, source): (Layer, Box<dyn FeatureSource>) = match driver {
         VectorDriver::GeoJSON => open_geojson(path, stem, batch)?,
@@ -639,6 +644,59 @@ fn open_gml(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec
             let mut reader = FeatureReader::new(layer, Box::new(source)).with_range(options);
             reader.int64_fields = stream.wide_fields.into_iter().collect();
             reader
+        })
+        .collect())
+}
+
+// INTERLIS
+
+/// The features of a layer of an XTF file, read back from the temporary file of its class.
+struct InterlisSource {
+    features: interlis::Features,
+    batch: usize,
+    bytes: usize,
+}
+
+impl FeatureSource for InterlisSource {
+    fn next_batch(&mut self) -> Result<Option<Vec<Feature>>> {
+        let features = self.features.next_features(self.batch, self.bytes)?;
+        Ok((!features.is_empty()).then_some(features))
+    }
+
+    fn set_batch_bytes(&mut self, bytes: usize) {
+        self.bytes = bytes;
+    }
+
+    fn reopen(&self) -> Option<Result<Box<dyn FeatureSource>>> {
+        let (features, batch, bytes) = (self.features.reopen(), self.batch, self.bytes);
+        Some(Ok(Box::new(InterlisSource { features, batch, bytes })))
+    }
+}
+
+/// Whether the file starts as an XTF. One that does not (a sonar raster named `.xtf`) is left to the
+/// whole reading, with its GDAL fallback.
+fn starts_as_transfer(path: &str) -> bool {
+    let mut head = Vec::new();
+    File::open(path).is_ok_and(|f| f.take(1 << 16).read_to_end(&mut head).is_ok()) && interlis::looks_like(&head)
+}
+
+/// Opens the layers of a local XTF file as streams: the file is read once, and each class is served
+/// from a temporary file.
+fn open_interlis(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec<FeatureReader>> {
+    if !starts_as_transfer(path) {
+        return open_layers_whole(path, options, batch);
+    }
+    let streams = interlis::open_stream(path)?;
+    let names: Vec<&str> = streams.iter().map(|s| s.layer.name.as_str()).collect();
+    let selected = crate::dataset::layer_selection(&options.layers, &names, Some(path), false)?;
+    Ok(streams
+        .into_iter()
+        .zip(selected)
+        .filter(|(_, keep)| *keep)
+        .map(|(stream, _)| {
+            let layer = crate::dataset::fix_layer(stream.layer, path, VectorDriver::Interlis);
+            let source = InterlisSource { features: stream.features, batch, bytes: source_bytes(CHUNK_BYTES) };
+            FeatureReader::new(layer, Box::new(source)).with_range(options)
         })
         .collect())
 }
@@ -2522,6 +2580,7 @@ pub fn can_convert_stream(src: &str, dst: &str, options: &ConvertOptions) -> boo
         })
         && !same_dataset(src, dst, output_driver(dst, options))
         && !raster_only_gpkg()
+        && (input != Some(VectorDriver::Interlis) || starts_as_transfer(src))
 }
 
 /// Whether `src` is a GeoPackage, local or a URL (read by range requests), containing only raster
