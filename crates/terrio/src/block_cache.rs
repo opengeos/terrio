@@ -27,7 +27,8 @@
 //! and nor does a GeoTIFF or COG written from a GeoTIFF read in place ([`crate::LazyRaster::write`],
 //! `convert`) when it reads its strips as whole rows of the source's blocks, which reads each chunk
 //! once. A copy whose row of blocks is too large to bound a strip (a very wide image), or of a
-//! source read through another driver (a VRT), keeps its chunks.
+//! source read through another driver (a VRT), keeps its chunks, as does a copied mask, whose
+//! blocks need not line up with the strips.
 //! An 8-bit CMYK image, which GDAL reads through its RGBA bands, keeps its chunks.
 //!
 //! An open Zarr array (each

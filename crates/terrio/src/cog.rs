@@ -2415,11 +2415,10 @@ impl LazyRaster {
         for y in (0..height).step_by(rows) {
             let h = rows.min(height - y);
             let window = Window::new(0, y, width, h);
-            let mut strip = || -> Result<_> {
-                let mask = if source_mask { self.read_mask(window, None)? } else { None };
-                Ok((self.read_window(window, &read)?.raster.data, mask))
-            };
-            let (data, mask) = if once { crate::block_cache::read_once(strip) } else { strip() }?;
+            // A mask's blocks need not line up with the strips: its chunks stay cacheable.
+            let mask = if source_mask { self.read_mask(window, None)? } else { None };
+            let mut pixels = || self.read_window(window, &read);
+            let data = if once { crate::block_cache::read_once(pixels) } else { pixels() }?.raster.data;
             out.write_masked(data, h, mask)?;
         }
         if let Some(copy) = &copy {
@@ -2731,17 +2730,15 @@ impl LazyRaster {
             // As the full resolution's strips (see `LazyRaster::write`).
             for y in (0..height).step_by(rows) {
                 let window = Window::new(0, y, width, rows.min(height - y));
-                let mut strip = || -> Result<_> {
-                    let mask = if source_mask {
-                        Some(self.read_level_mask(window, Some(i))?.ok_or_else(|| {
-                            Error::InvalidData(format!("overview {i} has no mask of its own, though the source's mask is copied with it"))
-                        })?)
-                    } else {
-                        None
-                    };
-                    Ok((self.read_window(window, &read)?.raster.data, mask))
+                let mask = if source_mask {
+                    Some(self.read_level_mask(window, Some(i))?.ok_or_else(|| {
+                        Error::InvalidData(format!("overview {i} has no mask of its own, though the source's mask is copied with it"))
+                    })?)
+                } else {
+                    None
                 };
-                let (data, mask) = if aligned.is_some() { crate::block_cache::read_once(strip) } else { strip() }?;
+                let mut pixels = || self.read_window(window, &read);
+                let data = if aligned.is_some() { crate::block_cache::read_once(pixels) } else { pixels() }?.raster.data;
                 out.write_level(i + 1, data, window.height, mask)?;
             }
         }
