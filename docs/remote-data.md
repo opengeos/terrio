@@ -489,6 +489,23 @@ handle reads its options when it is created: an option changed while a file is o
 next open, not to the open file's later reads. `terrio.clear_http_cache()` empties the cache (GDAL's
 `VSICurlClearCache`).
 
+A remote Zarr store's metadata documents (`zarr.json`, `.zmetadata`, `.zarray`, `.zattrs`,
+`.zgroup`) are kept in the same cache, and so are the documents a store answers as missing (up to
+1024 of them, the oldest dropped first): a store opened again requests its chunks, and no metadata,
+until `clear_http_cache()` runs or the cache's size drops the document. As with GDAL, a store whose
+metadata changed on its server (a consolidated `.zmetadata` rewritten, an array resized) is opened
+as it was until the cache is cleared; a document found missing stays missing the same way, except
+that a store with neither root document (`.zmetadata`, `zarr.json`), as one not written yet, is
+looked for again at the next open. An object written or deleted through terrio is dropped from the
+cache, as GDAL does. An S3 store whose bucket region terrio learns from a redirect (`AWS_REGION` not
+set to it) requests its first document again at each open. A 403 is kept as missing only for a
+request that sends no credentials; a failed request, and a document whose body is not JSON, are not
+kept. Documents are not kept under a STAC asset read policy, nor when a response came from another
+origin than the store's URL. Unlike a GeoTIFF's cached header, which a later range request to the
+same URL checks against its validator, a store's metadata is never requested again to compare: its
+chunks are read as they are on the server, whatever the cached metadata says, until
+`clear_http_cache()` runs.
+
 Bodies fetched whole are capped: a JSON document at `CPL_JSON_MAX_SIZE` (GDAL's 100 MB), a page of
 an object store's listing (remote Zarr groups) at 64 MiB, a STAC signing token response at 64 KiB.
 

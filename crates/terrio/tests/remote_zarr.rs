@@ -501,14 +501,21 @@ fn metadata_read_failures_are_errors() {
     assert_eq!(terrio::open_raster_lazy(&remote).unwrap().width(), 30);
     counter.fail_paths.lock().unwrap().clear();
     // An array document that is not JSON (as a truncated or error body sent with 200) is
-    // reported as such, not taken for a missing array.
-    let store = dir.path().join("v2.zarr");
+    // reported as such, not taken for a missing array, and the next open asks for it again.
+    write_zarr(dir.path(), "broken.zarr", &raster(30, 20, 1), &[]);
+    let store = dir.path().join("broken.zarr");
     let _ = std::fs::remove_file(store.join(".zmetadata"));
     // The data variable is named after the store.
-    std::fs::write(store.join("v2/.zarray"), b"{\"zarr_format\": 2, \"shape\"").unwrap();
-    let Err(err) = terrio::open_raster_lazy(&format!("{remote}/v2")) else { panic!("a broken .zarray") };
-    let err = err.to_string();
-    assert!(err.contains("not valid JSON"), "{err}");
+    let good = std::fs::read(store.join("broken/.zarray")).unwrap();
+    std::fs::write(store.join("broken/.zarray"), b"{\"zarr_format\": 2, \"shape\"").unwrap();
+    let broken = format!("{url}/broken.zarr/broken");
+    for _ in 0..2 {
+        let Err(err) = terrio::open_raster_lazy(&broken) else { panic!("a broken .zarray") };
+        let err = err.to_string();
+        assert!(err.contains("not valid JSON"), "{err}");
+    }
+    std::fs::write(store.join("broken/.zarray"), good).unwrap();
+    assert_eq!(terrio::open_raster_lazy(&broken).unwrap().width(), 30);
 }
 
 /// Little-endian bytes of the CRC32C checksum (Castagnoli) of `data`.
@@ -969,4 +976,58 @@ fn caller_fetched_node_names_keep_url_delimiters() {
         }
     };
     assert_eq!((w.raster.get(0, 0, 0), w.raster.get(0, 1, 1)), (1.0, 4.0));
+}
+
+/// A store opened again in one process asks for its chunks only: the metadata documents it
+/// found, and those it found missing, come from the process-wide cache that GeoTIFF and other
+/// remote files use (GDAL's `/vsicurl/` file cache), until `terrio::http::clear_cache` drops them.
+#[test]
+fn reopened_stores_request_no_metadata_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = raster(700, 500, 3);
+    write_zarr(dir.path(), "v2.zarr", &ds, &[]);
+    write_zarr(dir.path(), "v3.zarr", &ds, &[("FORMAT", "ZARR_V3")]);
+    let (url, counter) = serve(dir.path().to_path_buf());
+    let window = Window::new(110, 20, 50, 40);
+    let read = |name: &str| {
+        counter.take_paths();
+        let mut r = terrio::open_raster_lazy(&format!("{url}/{name}")).unwrap();
+        let w = r.read_window(window, &WindowOptions { bands: vec![2], overview: None }).unwrap();
+        (w.raster.data.to_f64_vec(), counter.take_paths())
+    };
+    for name in ["v2.zarr", "v3.zarr"] {
+        let (first, first_paths) = read(name);
+        assert!(first_paths.iter().any(|p| p.ends_with("zarr.json") || p.ends_with(".zarray")), "{name}: {first_paths:?}");
+        let (again, paths) = read(name);
+        assert_eq!(again, first, "{name}");
+        // The coordinate arrays and the chunk are data, requested again; the metadata is not.
+        let metadata: Vec<_> = paths.iter().filter(|p| p.ends_with("zarr.json") || p.contains("/.z")).collect();
+        assert!(metadata.is_empty(), "{name}: metadata requested again: {paths:?}");
+        // Dropped by `clear_cache`, as GDAL's `VSICurlClearCache` drops its file properties.
+        terrio::http::clear_cache();
+        let (_, mut after_clear) = read(name);
+        let mut first_paths = first_paths;
+        after_clear.sort();
+        first_paths.sort();
+        assert_eq!(after_clear, first_paths, "{name}");
+    }
+}
+
+/// A store opened before it exists (a reader polling for a producer's store) is found once it is
+/// written: the documents an open found missing are not kept when it found neither root document.
+#[test]
+fn a_store_missing_at_first_open_is_found_once_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _counter) = serve(dir.path().to_path_buf());
+    for (name, options, consolidated) in
+        [("later2.zarr", &[][..], true), ("plain2.zarr", &[][..], false), ("later3.zarr", &[("FORMAT", "ZARR_V3")][..], true)]
+    {
+        let remote = format!("{url}/{name}");
+        assert!(terrio::open_raster_lazy(&remote).is_err(), "{name}");
+        let store = write_zarr(dir.path(), name, &raster(30, 20, 1), options);
+        if !consolidated {
+            std::fs::remove_file(store.join(".zmetadata")).unwrap();
+        }
+        assert_eq!(terrio::open_raster_lazy(&remote).unwrap().width(), 30, "{name}");
+    }
 }

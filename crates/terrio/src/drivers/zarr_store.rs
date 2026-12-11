@@ -55,6 +55,8 @@ pub(crate) struct Store {
     /// The root of a remote store is a Zarr v3 node: v2 documents (`.zarray`, `.zattrs`,
     /// `.zgroup`) are missing without being requested, as a v3 hierarchy holds v3 nodes.
     v3: bool,
+    /// Documents found missing are kept for later opens (see `load_consolidated`).
+    keep_misses: bool,
     /// The child names listed so far of remote keys.
     #[cfg(remote)]
     listings: Mutex<HashMap<String, Vec<String>>>,
@@ -117,6 +119,21 @@ fn safe_key(key: &str, local: bool, remote_url: bool) -> bool {
     true
 }
 
+/// The object of a remote store at `key`.
+#[cfg(remote)]
+fn remote_object(base: &RemoteBase, key: &str) -> crate::http::Remote {
+    use crate::http::Remote;
+    match base {
+        RemoteBase::Url { prefix, query } => {
+            Remote::Url(if key.is_empty() { format!("{prefix}{query}") } else { format!("{prefix}/{key}{query}") })
+        }
+        RemoteBase::S3 { bucket, prefix } => Remote::S3(crate::s3::S3Object {
+            bucket: bucket.clone(),
+            key: if prefix.is_empty() { key.to_string() } else { format!("{prefix}/{key}") },
+        }),
+    }
+}
+
 impl Store {
     fn new(backend: Backend, name: String) -> Self {
         Self {
@@ -125,6 +142,7 @@ impl Store {
             consolidated: None,
             cache: Mutex::new(HashMap::new()),
             v3: false,
+            keep_misses: true,
             #[cfg(remote)]
             listings: Mutex::new(HashMap::new()),
         }
@@ -132,6 +150,13 @@ impl Store {
 
     /// Reads a key: `None` when there is no such object.
     pub(crate) fn get(&self, key: &str, range: Range) -> Result<Option<Vec<u8>>> {
+        self.read(key, range, false)
+    }
+
+    /// [`Store::get`], `document` for a metadata document: on a remote store, one kept from an
+    /// earlier open of the store is not requested again (see `ObjectFetcher::get_document`).
+    #[cfg_attr(not(remote), allow(unused_variables))]
+    fn read(&self, key: &str, range: Range, document: bool) -> Result<Option<Vec<u8>>> {
         let local = matches!(self.backend, Backend::Local(_));
         #[cfg(remote)]
         let remote_url = matches!(self.backend, Backend::Remote { base: RemoteBase::Url { .. }, .. });
@@ -182,22 +207,14 @@ impl Store {
             Backend::Sparse(objects) => Ok(objects.get(key, range)?),
             #[cfg(remote)]
             Backend::Remote { base, fetcher } => {
-                use crate::http::{ByteRange, Remote};
-                let remote = match base {
-                    RemoteBase::Url { prefix, query } => {
-                        Remote::Url(if key.is_empty() { format!("{prefix}{query}") } else { format!("{prefix}/{key}{query}") })
-                    }
-                    RemoteBase::S3 { bucket, prefix } => Remote::S3(crate::s3::S3Object {
-                        bucket: bucket.clone(),
-                        key: if prefix.is_empty() { key.to_string() } else { format!("{prefix}/{key}") },
-                    }),
-                };
+                use crate::http::ByteRange;
+                let remote = remote_object(base, key);
                 let range = match range {
                     Range::Whole => ByteRange::Whole,
                     Range::At(o, l) => ByteRange::At(o, l),
                     Range::Suffix(n) => ByteRange::Suffix(n),
                 };
-                fetcher.get(&remote, range)
+                if document { fetcher.get_document(&remote) } else { fetcher.get(&remote, range) }
             }
         }
     }
@@ -274,17 +291,33 @@ impl Store {
         if self.v3 && matches!(key.rsplit('/').next(), Some(".zarray" | ".zattrs" | ".zgroup")) {
             return Ok(None);
         }
-        let v = match self.get(key, Range::Whole)? {
-            Some(b) => Some(
-                serde_json::from_slice::<Value>(&b)
-                    .map_err(|e| crate::Error::InvalidData(format!("Zarr: {key} of {} is not valid JSON: {e}", self.name)))?,
-            ),
-            None => None,
+        let v = match self.read(key, Range::Whole, true)? {
+            Some(b) => Some(serde_json::from_slice::<Value>(&b).map_err(|e| {
+                // Not kept for the next open either: the server may answer well once it recovers.
+                self.forget(key);
+                crate::Error::InvalidData(format!("Zarr: {key} of {} is not valid JSON: {e}", self.name))
+            })?),
+            None => {
+                if !self.keep_misses {
+                    self.forget(key);
+                }
+                None
+            }
         };
         if let Ok(mut c) = self.cache.lock() {
             c.insert(key.to_string(), v.clone());
         }
         Ok(v)
+    }
+
+    /// Drops what the process-wide cache keeps of a remote store's document, found or missing.
+    fn forget(&self, key: &str) {
+        #[cfg(remote)]
+        if let Backend::Remote { base, fetcher } = &self.backend {
+            fetcher.forget_document(&remote_object(base, key));
+        }
+        #[cfg(not(remote))]
+        let _ = key;
     }
 
     /// A metadata document looked for (that may not be there): one that is not JSON counts as
@@ -322,6 +355,15 @@ impl Store {
         // `zarr.json` (a transient error, a 403) does not fail it.
         let root = found.next().unwrap_or(Ok(None));
         let root = if v2.as_ref().is_some_and(|m| m["metadata"].is_object()) { root.unwrap_or(None) } else { root? };
+        // Neither root document (a store not written yet, or a v2 store without consolidated
+        // metadata): no miss of this open is kept, so that an open waiting for a store finds it
+        // once it is written.
+        if v2.is_none() && root.is_none() {
+            self.keep_misses = false;
+            for key in [".zmetadata".to_string(), "zarr.json".to_string(), join_key(node, "zarr.json")] {
+                self.forget(&key);
+            }
+        }
         // Requests saved on a remote store only: a local one looks for every document, as it
         // costs nothing.
         self.v3 = !self.is_local() && root.as_ref().is_some_and(|r| r["zarr_format"] == 3);

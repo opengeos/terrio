@@ -1737,6 +1737,31 @@ impl ObjectFetcher {
     /// Fetches an object, or part of it. `None` when the object does not exist (status 404, or
     /// 403 as S3 answers anonymous requests for missing keys; a signed request's 403 is an error).
     pub(crate) fn get(&self, remote: &Remote, range: ByteRange) -> Result<Option<Vec<u8>>> {
+        self.get_as(remote, range, false)
+    }
+
+    /// [`ObjectFetcher::get`] of a small metadata document (a Zarr store's `zarr.json` or
+    /// `.zmetadata`), whole, through the process-wide cache of remote files ([`FILE_CACHE`]): a
+    /// document an earlier open of the store fetched, or found missing, is returned without a
+    /// request, as GDAL's `/vsicurl/` returns the properties it kept of a file, until
+    /// [`clear_cache`] or the cache's budget drops it. It is cached under the key of any other
+    /// read of the URL ([`Client::cache_key`]: with the credentials, headers and TLS settings its
+    /// request carries), and not at all under a STAC asset read policy, or when a response came
+    /// from another origin than the URL's. A 403 counts as missing only for a request that sends
+    /// no credentials, as an anonymous request to an object store is refused for a missing key.
+    pub(crate) fn get_document(&self, remote: &Remote) -> Result<Option<Vec<u8>>> {
+        self.get_as(remote, ByteRange::Whole, true)
+    }
+
+    /// Forgets what [`ObjectFetcher::get_document`] kept of a document (one whose body turned out
+    /// not to be what it is read as, a truncated JSON document or an error page sent with 200):
+    /// the next read requests it again.
+    pub(crate) fn forget_document(&self, remote: &Remote) {
+        self.scoped(|| file_cache().forget(&self.client(remote).cache_key()));
+    }
+
+    /// Runs `read` with the creating thread's options (and the STAC consent of this thread).
+    fn scoped<T>(&self, read: impl FnOnce() -> T) -> T {
         // A blocking leaf: resolve endpoint and header options from the fetcher's creator,
         // never from an unrelated task suspended on this pool worker.
         let mut options = self.config.clone();
@@ -1746,10 +1771,15 @@ impl ObjectFetcher {
             let key = "TERRIO_STAC_ALLOW_CREDENTIALED_ASSETS";
             options.insert(key.into(), crate::config::get(key));
         }
-        crate::config::with_thread_options(options, || self.get_with_options(remote, range))
+        crate::config::with_thread_options(options, read)
     }
 
-    fn get_with_options(&self, remote: &Remote, range: ByteRange) -> Result<Option<Vec<u8>>> {
+    fn get_as(&self, remote: &Remote, range: ByteRange, document: bool) -> Result<Option<Vec<u8>>> {
+        self.scoped(|| self.get_with_options(remote, range, document))
+    }
+
+    /// The client of a request for `remote`, as the fetcher's settings make it.
+    fn client(&self, remote: &Remote) -> Client {
         // A region already learned is the client's from the start (its URL is the regional one).
         let known = self.region.lock().ok().and_then(|r| r.clone());
         let auth = (self.auth.0.clone(), known.clone().or_else(|| self.auth.1.clone()));
@@ -1759,6 +1789,11 @@ impl ObjectFetcher {
         if let (Remote::S3(_), Some(auth), Some(_)) = (remote, client.s3.as_mut(), known) {
             auth.discovered = true;
         }
+        client
+    }
+
+    fn get_with_options(&self, remote: &Remote, range: ByteRange, document: bool) -> Result<Option<Vec<u8>>> {
+        let mut client = self.client(remote);
         let header = match range {
             ByteRange::Whole => None,
             ByteRange::At(_, 0) | ByteRange::Suffix(0) => return Ok(Some(Vec::new())),
@@ -1772,6 +1807,14 @@ impl ObjectFetcher {
             self.other_key.store(true, Ordering::Relaxed);
         }
         client.expected_validator = self.expected_validator.get().cloned();
+        // A cache of size 0 keeps no document, found or missing.
+        let shared =
+            (document && self.options.cache_size > 0 && crate::stac::AssetReadPolicy::current().is_none()).then(|| client.cache_key());
+        if let Some(key) = &shared
+            && let Some(hit) = file_cache().document(key, &client.url)
+        {
+            return Ok(hit.map(|bytes| bytes.to_vec()));
+        }
         let fetched = client.fetch_range(header);
         if client.crossed_origin.load(Ordering::Relaxed) {
             self.crossed_origin.store(true, Ordering::Relaxed);
@@ -1780,6 +1823,22 @@ impl ObjectFetcher {
             return Err(self.record_change(&client.url));
         }
         let fetched = fetched?;
+        if let Some(key) = &shared
+            && !client.crossed_origin.load(Ordering::Relaxed)
+        {
+            // Decided before the lock is taken, from the settings the key was made of.
+            let anonymous = client.headers.is_empty() && !client.s3.as_ref().is_some_and(|auth| auth.creds.is_some());
+            let mut cache = file_cache();
+            match fetched.status {
+                200 => {
+                    let source = (key.as_str(), client.response_url.as_str(), false, fetched.validator.as_deref());
+                    cache.store(source, fetched.data.len() as u64, Slot::Whole, fetched.data.as_slice().into(), self.options.cache_size);
+                }
+                404 => cache.store_missing(key),
+                403 if anonymous => cache.store_missing(key),
+                _ => {}
+            }
+        }
         if let Some(S3Auth { region: Some(r), discovered: true, .. }) = &client.s3
             && let Ok(mut known) = self.region.lock()
         {
@@ -2649,14 +2708,46 @@ fn path_options_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<String, B
 pub fn clear_cache() {
     let mut cache = file_cache();
     cache.files.clear();
+    cache.missing.clear();
     cache.order.clear();
     cache.bytes = 0;
     CACHE_GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Drops what the process-wide cache holds of an object terrio writes or deletes, under every key
+/// it was read with (any query string, credentials or bucket region), as GDAL forgets its cached
+/// properties of a file it writes: a Zarr store's metadata documents are requested again. An
+/// object of another bucket whose name contains this one's, at the same key, is dropped too.
+pub(crate) fn forget_object(remote: &Remote) {
+    let s3_tail = match remote {
+        Remote::S3(o) => format!("/{}", crate::s3::uri_encode(&o.key, false)),
+        Remote::Url(_) => String::new(),
+    };
+    let written = |key: &str| {
+        let url = key.rsplit_once(' ').map_or(key, |(url, _)| url);
+        let url = url.split('?').next().unwrap_or(url);
+        match remote {
+            Remote::Url(u) => {
+                let u = u.strip_prefix(azure_bearer_prefix()).unwrap_or(u);
+                url == u.split('?').next().unwrap_or(u)
+            }
+            Remote::S3(o) => url.ends_with(&s3_tail) && url.contains(o.bucket.as_str()),
+        }
+    };
+    let mut cache = file_cache();
+    let keys: Vec<String> = cache.files.keys().filter(|key| written(key)).cloned().collect();
+    for key in keys {
+        cache.forget(&key);
+    }
+    cache.missing.retain(|key| !written(key));
+}
+
 /// How many times [`clear_cache`] ran: part of the key under which the readers of a remote file
 /// share what they decode, so that a file opened after it never shares with one opened before.
 static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The most documents the process-wide cache remembers as missing.
+const MISSING_MAX: usize = 1024;
 
 /// What the process-wide cache holds of one file.
 #[derive(Default)]
@@ -2690,6 +2781,9 @@ enum Slot {
 
 struct FileCache {
     files: BTreeMap<String, CachedFile>,
+    /// The keys of documents a server answered as missing ([`ObjectFetcher::get_document`]),
+    /// oldest first, at most [`MISSING_MAX`]: GDAL keeps a file's non-existence as well.
+    missing: VecDeque<String>,
     /// The parts stored, oldest first, for eviction.
     order: VecDeque<(String, Slot)>,
     bytes: u64,
@@ -2697,10 +2791,33 @@ struct FileCache {
 
 impl FileCache {
     const fn new() -> Self {
-        Self { files: BTreeMap::new(), order: VecDeque::new(), bytes: 0 }
+        Self { files: BTreeMap::new(), missing: VecDeque::new(), order: VecDeque::new(), bytes: 0 }
+    }
+
+    /// What the cache holds of a metadata document at `url`, for [`ObjectFetcher::get_document`]:
+    /// `Some(None)` for one found missing, `Some(Some(bytes))` for one fetched whole, from the
+    /// URL's own origin.
+    fn document(&self, key: &str, url: &str) -> Option<Option<Arc<[u8]>>> {
+        if self.missing.iter().any(|k| k == key) {
+            return Some(None);
+        }
+        let file = self.files.get(key)?;
+        let whole = file.whole.as_ref()?;
+        (!file.crossed_origin && same_response_origin(&file.response_url, url)).then(|| Some(whole.clone()))
+    }
+
+    /// Records that the file answered as missing: whatever the cache held of it is of a version
+    /// that no longer exists.
+    fn store_missing(&mut self, key: &str) {
+        self.forget(key);
+        self.missing.push_back(key.to_string());
+        if self.missing.len() > MISSING_MAX {
+            self.missing.pop_front();
+        }
     }
 
     fn forget(&mut self, key: &str) {
+        self.missing.retain(|k| k != key);
         if let Some(old) = self.files.remove(key) {
             let bytes = old.whole.iter().chain(old.prefix.iter()).map(|data| data.len() as u64).sum::<u64>()
                 + old.blocks.values().map(|data| data.len() as u64).sum::<u64>();
@@ -2728,6 +2845,7 @@ impl FileCache {
         {
             self.forget(key);
         }
+        self.missing.retain(|k| k != key);
         let file = self.files.entry(key.to_string()).or_default();
         file.len = len;
         file.response_url = response_url.to_string();
@@ -4239,6 +4357,128 @@ pub(crate) mod tests {
             fetcher.get(&Remote::S3(S3Object { bucket: "scope-test".into(), key: "key".into() }), ByteRange::Whole).unwrap();
         });
         assert!(seen.lock().unwrap().iter().any(|(request, _)| request.starts_with("GET /expected/scope-test/key ")));
+    }
+
+    #[test]
+    fn object_fetcher_documents_are_kept_per_url_query_and_credentials() {
+        let _serial = cache_test_guard();
+        let doc = |path: &str, status: u16, body: &[u8]| (path.to_string(), status, Vec::new(), body.to_vec());
+        let (base, seen) = test_routes(vec![
+            doc("/s/zarr.json", 200, b"{}"),
+            doc("/s/denied", 403, b""),
+            doc("/s/refused", 401, b""),
+            doc("/s/empty.json", 200, b""),
+        ]);
+        let requests = || seen.lock().unwrap().len();
+        let get = |path: &str| ObjectFetcher::new().get_document(&Remote::Url(format!("{base}{path}")));
+        let with_header =
+            |path: &str| crate::config::with_options(&[("GDAL_HTTP_HEADERS", "Authorization: synthetic-scope")], || get(path));
+        // Found, missing and empty documents are requested once.
+        for _ in 0..2 {
+            assert_eq!(get("/s/zarr.json").unwrap().as_deref(), Some(&b"{}"[..]));
+            assert_eq!(get("/s/.zmetadata").unwrap(), None);
+            assert_eq!(get("/s/empty.json").unwrap().as_deref(), Some(&b""[..]));
+        }
+        assert_eq!(requests(), 3);
+        // Another query string, and the same URL with other credentials, are other files.
+        assert!(get("/s/zarr.json?token=1").unwrap().is_some());
+        assert!(with_header("/s/zarr.json").unwrap().is_some());
+        assert_eq!(with_header("/s/.zmetadata").unwrap(), None);
+        assert_eq!(requests(), 6);
+        assert!(with_header("/s/zarr.json").unwrap().is_some());
+        assert_eq!(requests(), 6);
+        // A 403 is missing for a request without credentials only; a failure is not remembered.
+        assert_eq!(get("/s/denied").unwrap(), None);
+        assert_eq!(get("/s/denied").unwrap(), None);
+        assert_eq!(requests(), 7);
+        assert_eq!(with_header("/s/denied").unwrap(), None);
+        assert_eq!(with_header("/s/denied").unwrap(), None);
+        assert_eq!(requests(), 9);
+        assert!(get("/s/refused").is_err() && get("/s/refused").is_err());
+        assert_eq!(requests(), 11);
+        // Other reads of the URL (chunks, ranges) are not served from the documents.
+        let fetcher = ObjectFetcher::new();
+        let url = Remote::Url(format!("{base}/s/zarr.json"));
+        assert_eq!(fetcher.get(&url, ByteRange::Whole).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert_eq!(requests(), 12);
+        clear_cache();
+        assert!(get("/s/zarr.json").unwrap().is_some() && get("/s/.zmetadata").unwrap().is_none());
+        assert_eq!(requests(), 14);
+    }
+
+    #[test]
+    fn object_fetcher_documents_are_not_kept_across_origins_or_under_an_asset_policy() {
+        let _serial = cache_test_guard();
+        let (far, far_seen) = test_routes(vec![("/d.json".into(), 200, Vec::new(), b"{}".to_vec())]);
+        let target = format!("{far}/d.json");
+        let (base, seen) = test_routes(vec![
+            ("/redirect.json".into(), 302, vec![("Location".into(), target)], Vec::new()),
+            ("/plain.json".into(), 200, Vec::new(), b"{}".to_vec()),
+        ]);
+        let get = |path: &str| ObjectFetcher::new().get_document(&Remote::Url(format!("{base}{path}"))).unwrap();
+        // The response came from another origin than the URL's: asked for again each time.
+        for _ in 0..2 {
+            assert_eq!(get("/redirect.json").as_deref(), Some(&b"{}"[..]));
+        }
+        assert_eq!((seen.lock().unwrap().len(), far_seen.lock().unwrap().len()), (2, 2));
+        // Under a STAC asset read policy, also on the threads a waiting read fans out to.
+        let policy = crate::stac::AssetReadPolicy::for_tests(&base, false);
+        let _scope = policy.enter().unwrap();
+        for _ in 0..2 {
+            assert_eq!(get("/plain.json").as_deref(), Some(&b"{}"[..]));
+            crate::par::map_waiting(2, 2, |_| Ok(get("/plain.json").is_some())).unwrap().iter().for_each(|found| assert!(found));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 2 + 6);
+    }
+
+    #[test]
+    fn object_fetcher_forgets_a_document_on_request() {
+        let _serial = cache_test_guard();
+        let (base, seen) = test_routes(vec![("/zarr.json".into(), 200, Vec::new(), b"{".to_vec())]);
+        let remote = Remote::Url(format!("{base}/zarr.json"));
+        let fetcher = ObjectFetcher::new();
+        fetcher.get_document(&remote).unwrap();
+        fetcher.get_document(&remote).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        fetcher.forget_document(&remote);
+        fetcher.get_document(&remote).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_written_s3_object_is_forgotten_in_every_region_and_style() {
+        let _serial = cache_test_guard();
+        let keys = [
+            "https://bucket.s3.amazonaws.com/a/zarr.json k1",
+            "https://bucket.s3.us-west-2.amazonaws.com/a/zarr.json?x=1 k2",
+            "http://127.0.0.1:9000/bucket/a/zarr.json k3",
+            "https://bucket.s3.amazonaws.com/a/zarr.json.bak k4",
+            "https://other.s3.amazonaws.com/a/zarr.json k5",
+        ];
+        for key in keys {
+            file_cache().store_missing(key);
+        }
+        forget_object(&Remote::S3(crate::s3::S3Object { bucket: "bucket".into(), key: "a/zarr.json".into() }));
+        let kept: Vec<String> = file_cache().missing.iter().filter(|k| keys.contains(&k.as_str())).cloned().collect();
+        assert_eq!(kept, keys[3..]);
+        clear_cache();
+    }
+
+    #[test]
+    fn documents_found_missing_are_remembered_up_to_a_bound() {
+        let mut cache = FileCache::new();
+        for i in 0..MISSING_MAX + 10 {
+            cache.store_missing(&format!("key {i}"));
+        }
+        assert_eq!(cache.missing.len(), MISSING_MAX);
+        assert_eq!(cache.document("key 0", "http://a/x"), None);
+        assert_eq!(cache.document(&format!("key {}", MISSING_MAX + 9), "http://a/x"), Some(None));
+        // A document that exists again replaces the memory of its absence.
+        let key = format!("key {}", MISSING_MAX + 9);
+        cache.store((&key, "http://a/x", false, None), 2, Slot::Whole, Arc::from(&b"{}"[..]), 1024);
+        assert_eq!(cache.document(&key, "http://a/x").flatten().as_deref(), Some(&b"{}"[..]));
+        // From another origin than the one that answered, it is fetched again.
+        assert_eq!(cache.document(&key, "http://b/x"), None);
     }
 
     #[test]

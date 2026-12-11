@@ -414,8 +414,23 @@ fn write_request(
     write_request_with(method, remote, query, headers, payload, accept, auth)
 }
 
-/// [`write_request`] with the S3 credentials and region given.
+/// [`write_request`] with the S3 credentials and region given. Whatever its outcome, what the
+/// process-wide cache held of the object is dropped ([`super::forget_object`]).
 fn write_request_with(
+    method: &str,
+    remote: &Remote,
+    query: &str,
+    headers: &[(String, String)],
+    payload: Payload,
+    accept: Accept,
+    auth: (Option<Credentials>, Option<String>),
+) -> Result<Reply> {
+    let sent = send_write_request(method, remote, query, headers, payload, accept, auth);
+    super::forget_object(remote);
+    sent
+}
+
+fn send_write_request(
     method: &str,
     remote: &Remote,
     query: &str,
@@ -754,7 +769,11 @@ fn delete_batch(bucket: &str, keys: &[(&str, String)]) -> Result<bool> {
     md5.update(&body);
     let headers = [("content-md5".to_string(), base64(&md5.finish())), ("content-type".to_string(), "application/xml".to_string())];
     let bucket_url = Remote::S3(S3Object { bucket: bucket.to_string(), key: String::new() });
-    let reply = write_request("POST", &bucket_url, "?delete", &headers, Payload::Bytes(body), Accept::Unimplemented)?;
+    let reply = write_request("POST", &bucket_url, "?delete", &headers, Payload::Bytes(body), Accept::Unimplemented);
+    for (key, _) in keys {
+        super::forget_object(&Remote::S3(S3Object { bucket: bucket.to_string(), key: key.to_string() }));
+    }
+    let reply = reply?;
     let text = String::from_utf8_lossy(&reply.body);
     let code = crate::vsi::listing::xml_elements(&text, "Code").first().map(|c| c.trim().to_string()).unwrap_or_default();
     let unimplemented = match reply.status {
@@ -1346,6 +1365,29 @@ mod tests {
         let name = format!("/vsis3/{bucket}/{key}");
         let by_file = crate::http::fetch_stats_by_file().into_iter().find(|(n, _)| *n == name).map(|(_, s)| s);
         assert_eq!(by_file, expected, "per file");
+    }
+
+    #[test]
+    fn writes_drop_what_the_cache_holds_of_the_object() {
+        let _serial = crate::http::cache_test_guard();
+        let (base, seen) = crate::http::test_routes(vec![("/w/zarr.json".into(), 200, Vec::new(), b"{}".to_vec())]);
+        let document = Remote::Url(format!("{base}/w/zarr.json"));
+        let missing = Remote::Url(format!("{base}/w/.zmetadata"));
+        let read = || {
+            let fetcher = crate::http::ObjectFetcher::new();
+            (fetcher.get_document(&document).unwrap(), fetcher.get_document(&missing).unwrap())
+        };
+        read();
+        read();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        // Written with another query string (a signed URL), and written where nothing was: both
+        // documents are requested again, as GDAL forgets what it kept of a file it writes.
+        let signed = Remote::Url(format!("{base}/w/zarr.json?sig=1"));
+        write_request("PUT", &signed, "", &[], Payload::Bytes(b"{}".to_vec()), Accept::Success).unwrap();
+        let _ = write_request("PUT", &missing, "", &[], Payload::Bytes(b"{}".to_vec()), Accept::Success);
+        assert_eq!(seen.lock().unwrap().len(), 4);
+        assert_eq!(read(), (Some(b"{}".to_vec()), None));
+        assert_eq!(seen.lock().unwrap().len(), 6);
     }
 
     #[test]
