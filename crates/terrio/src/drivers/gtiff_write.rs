@@ -342,16 +342,15 @@ fn jxl_encode(mut data: Vec<u8>, c: &ChunkInfo, p: &CodecParams) -> Result<Vec<u
 }
 
 /// The JPEG Annex K luminance quantization table scaled by `quality` as libjpeg scales it
-/// (`jpeg_quality_scaling`, baseline values), in the natural order jpeg-encoder takes.
+/// (`jpeg_quality_scaling`, baseline values), in natural order.
+#[cfg(test)]
 fn libjpeg_luma_table(quality: u8) -> [u16; 64] {
     const ANNEX_K_LUMA: [u16; 64] = [
         16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18,
         22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103,
         99,
     ];
-    let q = quality.clamp(1, 100) as u32;
-    let scale = if q < 50 { 5000 / q } else { 200 - 2 * q };
-    ANNEX_K_LUMA.map(|v| ((v as u32 * scale + 50) / 100).clamp(1, 255) as u16)
+    crate::jpeg::encode::scale_quant_table(&ANNEX_K_LUMA, quality)
 }
 
 /// Encodes a chunk of Byte samples as a baseline JPEG: gray; RGB components as they are, all
@@ -359,129 +358,73 @@ fn libjpeg_luma_table(quality: u8) -> [u16; 64] {
 /// `PHOTOMETRIC=RGB`; or YCbCr with 4:2:0 subsampling (`PHOTOMETRIC=YCBCR`). Two or four
 /// components are written as libjpeg writes `JCS_UNKNOWN` (see [`jpeg_encode_components`]).
 fn jpeg_encode(data: &[u8], c: &ChunkInfo, quality: u8, ycbcr: bool) -> Result<Vec<u8>> {
+    use crate::jpeg::encode::{EncodeInput, EncodeOptions, QuantTables, Subsampling};
     if c.t == DataType::U8 && matches!(c.spp, 2 | 4) {
         return jpeg_encode_components(data, c, quality);
     }
-    let color = match (c.t, c.spp) {
-        (DataType::U8, 1) => jpeg_encoder::ColorType::Luma,
-        // RGB input, converted to YCbCr by the encoder.
-        (DataType::U8, 3) if ycbcr => jpeg_encoder::ColorType::Rgb,
-        // Components written as given: no color transform.
-        (DataType::U8, 3) => jpeg_encoder::ColorType::Ycbcr,
+    let (Ok(w), Ok(h)) = (u16::try_from(c.w), u16::try_from(c.h)) else {
+        return Err(Error::Unsupported("JPEG chunks are at most 65535 pixels wide and high".into()));
+    };
+    let q = quality.clamp(1, 100);
+    let (input, options) = match (c.t, c.spp) {
+        (DataType::U8, 1) => (
+            EncodeInput::Gray(data),
+            EncodeOptions {
+                quality: q,
+                subsampling: Subsampling::S444,
+                quant_tables: QuantTables::Standard,
+                optimize_huffman: false,
+                write_jfif: true,
+            },
+        ),
+        // RGB input, converted to YCbCr by the encoder with 4:2:0 averaged chroma.
+        (DataType::U8, 3) if ycbcr => (
+            EncodeInput::RgbInterleaved(data),
+            EncodeOptions {
+                quality: q,
+                subsampling: Subsampling::S420,
+                quant_tables: QuantTables::Standard,
+                optimize_huffman: false,
+                write_jfif: true,
+            },
+        ),
+        // Components written as given: no color transform, luminance quantization table.
+        (DataType::U8, 3) => (
+            EncodeInput::RawInterleaved { data, components: 3 },
+            EncodeOptions {
+                quality: q,
+                subsampling: Subsampling::S444,
+                quant_tables: QuantTables::LumaOnly,
+                optimize_huffman: false,
+                write_jfif: false,
+            },
+        ),
         (t, n) => return Err(Error::Unsupported(format!("JPEG is written for 1 to 4 Byte bands, not {n} {t:?} bands"))),
     };
-    let (w, h) = (u16::try_from(c.w), u16::try_from(c.h));
-    let (Ok(w), Ok(h)) = (w, h) else { return Err(Error::Unsupported("JPEG chunks are at most 65535 pixels wide and high".into())) };
-    let mut out = Vec::new();
-    let mut enc = jpeg_encoder::Encoder::new(&mut out, quality.clamp(1, 100));
-    if c.spp == 3 && ycbcr {
-        enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
-    } else if c.spp == 3 {
-        enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
-        let table = libjpeg_luma_table(quality);
-        enc.set_quantization_tables(
-            jpeg_encoder::QuantizationTableType::Custom(Box::new(table)),
-            jpeg_encoder::QuantizationTableType::Custom(Box::new(table)),
-        );
-    }
-    enc.encode(data, w, h, color).map_err(|e| Error::InvalidData(format!("JPEG: {e}")))?;
-    Ok(out)
+    crate::jpeg::encode::encode(input, w, h, options).map_err(|e| e.into_error("JPEG"))
 }
 
 /// Encodes a chunk of 2 or 4 pixel-interleaved Byte samples as a baseline JPEG of as many
 /// components, unsampled, each with the luminance quantization and Huffman tables, as libjpeg
 /// encodes `JCS_UNKNOWN` for libtiff (GDAL 3.13.3: `PHOTOMETRIC=MINISBLACK` or `RGB` and extra
-/// samples). Each component is its own scan (libjpeg writes one scan of them all): the scan of a
-/// component is the entropy-coded data of a gray JPEG of its samples, the same tables in force.
-///
-/// The stream is spliced from jpeg-encoder's gray streams, which relies on, and checks, what
-/// jpeg-encoder writes for a gray image: DQT and DHT segments before one SOF0 and one SOS naming
-/// one component with DC and AC table 0, then the entropy-coded data up to EOI; and the same
-/// tables for every band (the quantization table is set to [`libjpeg_luma_table`] and the
-/// Huffman tables are its fixed standard ones). Band 0's tables are written once and the SOF is
-/// rewritten for all components; a stream that breaks one of these is refused with
-/// `InvalidData`, never spliced.
+/// samples).
 fn jpeg_encode_components(data: &[u8], c: &ChunkInfo, quality: u8) -> Result<Vec<u8>> {
+    use crate::jpeg::encode::{EncodeInput, EncodeOptions, QuantTables, Subsampling};
     let n = c.spp;
     if data.len() != c.w * c.h * n {
         return Err(Error::InvalidData(format!("JPEG: {} samples for a {}x{} chunk of {n} bands", data.len(), c.w, c.h)));
     }
-    let (w, h) = (u16::try_from(c.w), u16::try_from(c.h));
-    let (Ok(w), Ok(h)) = (w, h) else { return Err(Error::Unsupported("JPEG chunks are at most 65535 pixels wide and high".into())) };
-    let mut out = vec![0xff, 0xd8];
-    // Band 0's table segments, which every scan refers to.
-    let mut first_tables = Vec::new();
-    for band in 0..n {
-        let samples: Vec<u8> = data.iter().skip(band).step_by(n).copied().collect();
-        let mut gray = Vec::new();
-        // libjpeg's scaled luminance table, set explicitly, and jpeg-encoder's fixed standard
-        // Huffman tables: every band's stream has the same tables by construction (checked below).
-        let table = libjpeg_luma_table(quality);
-        let mut enc = jpeg_encoder::Encoder::new(&mut gray, quality.clamp(1, 100));
-        enc.set_quantization_tables(
-            jpeg_encoder::QuantizationTableType::Custom(Box::new(table)),
-            jpeg_encoder::QuantizationTableType::Custom(Box::new(table)),
-        );
-        enc.encode(&samples, w, h, jpeg_encoder::ColorType::Luma).map_err(|e| Error::InvalidData(format!("JPEG: {e}")))?;
-        // The gray stream's segments: its tables, then the scan's header and entropy-coded data.
-        let mut tables = Vec::new();
-        let mut pos = 2;
-        loop {
-            let (Some(&0xff), Some(&marker), Some(len)) =
-                (gray.get(pos), gray.get(pos + 1), gray.get(pos + 2..pos + 4).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize))
-            else {
-                return Err(Error::InvalidData("JPEG: a gray stream without a scan".into()));
-            };
-            let segment = gray.get(pos..pos + 2 + len).ok_or_else(|| Error::InvalidData("JPEG: a truncated gray stream".into()))?;
-            match marker {
-                // The tables, written once and checked to be the same in each band's stream, and
-                // the frame for all bands.
-                0xdb | 0xc4 => {
-                    tables.extend_from_slice(segment);
-                    if band == 0 {
-                        out.extend_from_slice(segment);
-                    }
-                }
-                0xc0 if band == 0 => {
-                    out.extend_from_slice(&[0xff, 0xc0]);
-                    out.extend_from_slice(&(8 + 3 * n as u16).to_be_bytes());
-                    out.push(8);
-                    out.extend_from_slice(&h.to_be_bytes());
-                    out.extend_from_slice(&w.to_be_bytes());
-                    out.push(n as u8);
-                    // Identifiers 0 to n - 1, as libjpeg numbers `JCS_UNKNOWN` components.
-                    for id in 0..n as u8 {
-                        out.extend_from_slice(&[id, 0x11, 0]);
-                    }
-                }
-                0xda => {
-                    // The gray scan: one component (Ns) with DC and AC table 0 (Td/Ta), as the scan
-                    // written below names them.
-                    if segment.get(4) != Some(&1) || segment.get(6) != Some(&0) {
-                        return Err(Error::InvalidData("JPEG: a gray scan with other components or Huffman tables".into()));
-                    }
-                    if band == 0 {
-                        first_tables = std::mem::take(&mut tables);
-                    } else if tables != first_tables {
-                        return Err(Error::InvalidData(format!("JPEG: band {band}'s gray stream has other tables than band 0's")));
-                    }
-                    // One component, DC and AC tables 0, the whole spectrum.
-                    out.extend_from_slice(&[0xff, 0xda, 0, 8, 1, band as u8, 0, 0, 63, 0]);
-                    // The entropy-coded data, up to the end of image.
-                    let entropy = gray
-                        .strip_suffix(&[0xff, 0xd9])
-                        .and_then(|stream| stream.get(pos + 2 + len..))
-                        .ok_or_else(|| Error::InvalidData("JPEG: a gray stream without its scan data or end of image".into()))?;
-                    out.extend_from_slice(entropy);
-                    break;
-                }
-                _ => {}
-            }
-            pos += 2 + len;
-        }
-    }
-    out.extend_from_slice(&[0xff, 0xd9]);
-    Ok(out)
+    let (Ok(w), Ok(h)) = (u16::try_from(c.w), u16::try_from(c.h)) else {
+        return Err(Error::Unsupported("JPEG chunks are at most 65535 pixels wide and high".into()));
+    };
+    let options = EncodeOptions {
+        quality: quality.clamp(1, 100),
+        subsampling: Subsampling::S444,
+        quant_tables: QuantTables::LumaOnly,
+        optimize_huffman: false,
+        write_jfif: false,
+    };
+    crate::jpeg::encode::encode(EncodeInput::RawInterleaved { data, components: n as u8 }, w, h, options).map_err(|e| e.into_error("JPEG"))
 }
 
 /// A Zstandard chunk at `level` (with the `libzstd` feature; without it, `zrip`, at most level 4).
@@ -7450,7 +7393,7 @@ following conditions:
             let tables: Vec<Vec<u8>> = found.iter().flat_map(|seg| seg.chunks(65).map(<[u8]>::to_vec)).collect();
             assert!(!tables.is_empty(), "{bands} bands q{quality}");
             for table in &tables {
-                // 8-bit precision; jpeg-encoder also writes the same values as table 1, unused.
+                // 8-bit precision; LumaOnly writes only table 0.
                 assert_eq!(table[0] >> 4, 0, "{bands} bands q{quality}: 8-bit table");
                 assert_eq!(&table[1..], &expected[..], "{bands} bands q{quality}");
             }

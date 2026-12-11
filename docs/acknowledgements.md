@@ -200,7 +200,7 @@ terrio reads and writes its formats with these crates, among others:
 | Crate | For |
 |---|---|
 | [`tiff`](https://crates.io/crates/tiff), [`png`](https://crates.io/crates/png), [`image-webp`](https://crates.io/crates/image-webp), [`weezl`](https://crates.io/crates/weezl) ([image-rs](https://github.com/image-rs)) | TIFF, PNG and WebP, LZW |
-| [`jpeg-decoder`](https://crates.io/crates/jpeg-decoder), [`jpeg-encoder`](https://crates.io/crates/jpeg-encoder) | JPEG |
+| [`jpeg-decoder`](https://crates.io/crates/jpeg-decoder) | JPEG (fallback for lossless, arithmetic and 12-bit streams) |
 | [`openjp2`](https://crates.io/crates/openjp2) | JPEG 2000, a port of [OpenJPEG](https://www.openjpeg.org) |
 | [`rusty_av1d`](https://crates.io/crates/rusty_av1d) | AVIF, a port of [dav1d](https://code.videolan.org/videolan/dav1d) |
 | [`jxl-oxide`](https://crates.io/crates/jxl-oxide), [`zune-jpegxl`](https://crates.io/crates/zune-jpegxl) | JPEG XL |
@@ -228,13 +228,11 @@ transport adapter from [ureq 3.5.1](https://github.com/algesten/ureq) by
 Martin Algesten. Its custom verifier retains Mozilla-applied trust-anchor
 constraints while adding private roots; see `NOTICE` for the source files.
 
-JPEG writing (through `jpeg-encoder`) is based in part on the work of the Independent JPEG
-Group.
-
-JPEG decoding ports the Huffman decoding, restart marker resynchronization, IDCTs, upsampling,
-colour conversion and progressive block smoothing of
-[libjpeg-turbo 3.2.1](https://libjpeg-turbo.org) under the IJG License; see `NOTICE` for the
-source files.
+JPEG encoding and decoding port the colour conversion, chroma downsampling and upsampling,
+integer FDCT and IDCT, reciprocal quantization, Huffman coding, restart marker resynchronization
+and progressive block smoothing of [libjpeg-turbo 3.2.1](https://libjpeg-turbo.org) under the
+IJG License (this software is based in part on the work of the Independent JPEG Group); see
+`NOTICE` for the source files.
 
 Polygon coverage simplification ports JTS's shared-edge topology construction,
 TPVW corner removal and ring rebuilding from commit

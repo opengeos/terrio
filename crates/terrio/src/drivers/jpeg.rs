@@ -248,15 +248,12 @@ pub(crate) fn write(r: &Raster, path: &Path, quality: Option<&str>, georeference
 /// does not.
 pub(crate) fn encode(r: &Raster, quality: Option<&str>) -> Result<Vec<u8>> {
     let quality = quality.map(common::jpeg_quality).transpose()?.unwrap_or(75);
-    let color = match r.bands {
-        1 => jpeg_encoder::ColorType::Luma,
-        3 => jpeg_encoder::ColorType::Rgb,
-        n => {
-            return Err(Error::Unsupported(format!(
-                "JPEG driver doesn't support {n} bands: terrio writes 1 (grey) or 3 (RGB) bands (GDAL also writes 4, as CMYK)"
-            )));
-        }
-    };
+    if !matches!(r.bands, 1 | 3) {
+        return Err(Error::Unsupported(format!(
+            "JPEG driver doesn't support {} bands: terrio writes 1 (grey) or 3 (RGB) bands (GDAL also writes 4, as CMYK)",
+            r.bands
+        )));
+    }
     let (Ok(w), Ok(h)) = (u16::try_from(r.cols), u16::try_from(r.rows)) else {
         return Err(Error::Unsupported("JPEG files are at most 65535 pixels wide and high".into()));
     };
@@ -269,39 +266,19 @@ pub(crate) fn encode(r: &Raster, quality: Option<&str>) -> Result<Vec<u8>> {
     };
     let RasterData::U8(v) = &r.data else { unreachable!("converted above") };
     let n = r.cols * r.rows;
-    let mut samples = fallible::filled(fallible::len(&[n, r.bands], "the JPEG image")?, 0u8, "the JPEG image")?;
-    for (i, px) in samples.chunks_exact_mut(r.bands).enumerate() {
-        for (b, s) in px.iter_mut().enumerate() {
-            *s = v[b * n + i];
-        }
-    }
-    let mut out = Vec::new();
-    let mut enc = jpeg_encoder::Encoder::new(&mut out, quality);
-    if r.bands == 3 {
-        enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_2_0);
-        enc.set_chroma_subsampling_method(jpeg_encoder::ChromaSubsamplingMethod::Average);
-    }
-    enc.set_optimized_huffman_tables(true);
-    enc.encode(&samples, w, h, color).map_err(|e| Error::InvalidData(format!("JPEG: {e}")))?;
-    if r.bands == 1 {
-        drop_chroma_table(&mut out);
-    }
-    Ok(out)
-}
-
-/// Removes the chroma quantization table that jpeg-encoder writes for a grayscale image too, in a
-/// DQT segment of its own that no component uses: 69 bytes that GDAL's files do not have.
-fn drop_chroma_table(jpeg: &mut Vec<u8>) {
-    let mut i = 2;
-    while i + 4 < jpeg.len() && jpeg[i] == 0xFF && jpeg[i + 1] != 0xDA {
-        let len = u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]) as usize;
-        // One 8-bit table (precision 0, id 1): the marker's length, then 1 + 64 bytes.
-        if jpeg[i + 1] == 0xDB && len == 67 && jpeg[i + 4] == 0x01 && i + 2 + len <= jpeg.len() {
-            jpeg.drain(i..i + 2 + len);
-            return;
-        }
-        i += 2 + len;
-    }
+    let input = if r.bands == 1 {
+        crate::jpeg::encode::EncodeInput::Gray(&v[..n])
+    } else {
+        crate::jpeg::encode::EncodeInput::RgbPlanar { r: &v[..n], g: &v[n..2 * n], b: &v[2 * n..3 * n] }
+    };
+    let options = crate::jpeg::encode::EncodeOptions {
+        quality,
+        subsampling: crate::jpeg::encode::Subsampling::S420,
+        quant_tables: crate::jpeg::encode::QuantTables::Standard,
+        optimize_huffman: true,
+        write_jfif: true,
+    };
+    crate::jpeg::encode::encode(input, w, h, options).map_err(|e| e.into_error("JPEG"))
 }
 
 #[cfg(test)]
