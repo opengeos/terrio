@@ -1058,6 +1058,31 @@ def suite_shapefile_rings(ctx):
     return suite
 
 
+def suite_shapefile_multipatch(ctx):
+    """Compare Shapefile MultiPatch (shape type 31) decoding against live GDAL/OGR (#1619)."""
+    suite = Suite(
+        "shapefile-multipatch",
+        "Shapefile MultiPatch records",
+        "GDAL/OGR",
+        "OGR-authored MultiPatch shapefiles (3D PolyhedralSurface with vertical wall hole and TIN "
+        "TriangleStrip) plus generated records covering all 6 ESRI part types and unknown part skipping: "
+        "exact 3D MultiPolygon rings and XYZ coordinates against GDAL/OGR ForceToMultiPolygon "
+        "(unordered polygon set for mixed ring + triangle records, where GDAL places TINs before rings).",
+    )
+    missing = missing_modules("terrio", "pytest", "osgeo")
+    if missing:
+        suite.skipped = "needs the Python modules " + ", ".join(missing)
+        return suite
+    code, version, _ = run([sys.executable, "-c", "from osgeo import gdal; print(gdal.VersionInfo('RELEASE_NAME'))"])
+    if code == 0 and version.strip():
+        suite.reference = f"GDAL {version.strip()} (ESRI Shapefile driver)"
+    complete, detail = _pytest_module_conformance(
+        ctx, "test_shapefile_multipatch.py", selection="gdal", expected_count=2
+    )
+    suite.cases.append(Case("Shapefile MultiPatch", "OGR-authored and part-type parity", IDENTICAL if complete else DIFFERS, detail))
+    return suite
+
+
 def suite_citygml(ctx):
     """CityGML is checked against schemas and source coordinates, not GDAL's subset."""
     suite = Suite("citygml", "CityGML reader", "OGC CityGML 2.0/3.0 encoding schemas and source XML",
@@ -5216,6 +5241,7 @@ SUITES = OrderedDict(
         ("vsi", suite_vsi),
         ("vector-byte-packaging", suite_vector_byte_packaging),
         ("shapefile-rings", suite_shapefile_rings),
+        ("shapefile-multipatch", suite_shapefile_multipatch),
         ("shapefile-deleted", suite_shapefile_deleted),
         ("raster-roundtrip", suite_raster_roundtrip),
         ("complex-writes", suite_complex_writes),

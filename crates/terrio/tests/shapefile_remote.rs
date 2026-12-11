@@ -564,3 +564,108 @@ fn a_remote_bbox_read_names_the_layer_without_the_url_query() {
         assert_eq!(terrio::list_layers(&url).unwrap(), vec![stem.to_string()]);
     }
 }
+
+#[test]
+fn a_remote_bbox_read_of_a_multipatch_shapefile_reads_by_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let count = 2_000usize;
+    let mut shp_records = Vec::new();
+    let mut shx_entries = Vec::new();
+    let mut bounds = Vec::with_capacity(count);
+    let mut offset_words = 50u32;
+
+    for i in 0..count {
+        let x0 = (i * 10) as f64;
+        let y0 = 0.0;
+        let x1 = x0 + 2.0;
+        let y1 = 2.0;
+        bounds.push([x0, y0, x1, y1]);
+
+        let pts = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)];
+        let zs: [f64; 4] = [1.0, 2.0, 3.0, 4.0];
+        let mut rec = Vec::with_capacity(156);
+        rec.extend_from_slice(&31i32.to_le_bytes());
+        for v in [x0, y0, x1, y1] {
+            rec.extend_from_slice(&v.to_le_bytes());
+        }
+        rec.extend_from_slice(&1i32.to_le_bytes()); // num_parts
+        rec.extend_from_slice(&4i32.to_le_bytes()); // num_points
+        rec.extend_from_slice(&0i32.to_le_bytes()); // parts[0]
+        rec.extend_from_slice(&0i32.to_le_bytes()); // part_types[0] = TriangleStrip
+        for (x, y) in pts {
+            rec.extend_from_slice(&x.to_le_bytes());
+            rec.extend_from_slice(&y.to_le_bytes());
+        }
+        rec.extend_from_slice(&1.0f64.to_le_bytes());
+        rec.extend_from_slice(&4.0f64.to_le_bytes());
+        for z in zs {
+            rec.extend_from_slice(&z.to_le_bytes());
+        }
+
+        let words = (rec.len() / 2) as u32;
+        shp_records.extend_from_slice(&((i + 1) as u32).to_be_bytes());
+        shp_records.extend_from_slice(&words.to_be_bytes());
+        shp_records.extend_from_slice(&rec);
+        shx_entries.extend_from_slice(&offset_words.to_be_bytes());
+        shx_entries.extend_from_slice(&words.to_be_bytes());
+        offset_words += 4 + words;
+    }
+
+    let shp_header = |words: u32| {
+        let mut h = Vec::with_capacity(100);
+        h.extend_from_slice(&9994u32.to_be_bytes());
+        h.extend_from_slice(&[0u8; 20]);
+        h.extend_from_slice(&words.to_be_bytes());
+        h.extend_from_slice(&1000u32.to_le_bytes());
+        h.extend_from_slice(&31i32.to_le_bytes());
+        for v in [0.0f64, 0.0, ((count - 1) * 10 + 2) as f64, 2.0, 1.0, 4.0, 0.0, 0.0] {
+            h.extend_from_slice(&v.to_le_bytes());
+        }
+        h
+    };
+    let shp_bytes = [shp_header(50 + (shp_records.len() / 2) as u32), shp_records].concat();
+    let shp_len = shp_bytes.len() as u64;
+    std::fs::write(dir.path().join("patches.shp"), &shp_bytes).unwrap();
+    std::fs::write(dir.path().join("patches.shx"), [shp_header(50 + (shx_entries.len() / 2) as u32), shx_entries].concat()).unwrap();
+
+    // Minimal DBF with integer field `id`.
+    let mut dbf = Vec::new();
+    dbf.extend_from_slice(&[3, 126, 1, 1]);
+    dbf.extend_from_slice(&(count as u32).to_le_bytes());
+    dbf.extend_from_slice(&65u16.to_le_bytes());
+    dbf.extend_from_slice(&6u16.to_le_bytes());
+    dbf.extend_from_slice(&[0u8; 20]);
+    let mut field = [0u8; 11];
+    field[..2].copy_from_slice(b"id");
+    dbf.extend_from_slice(&field);
+    dbf.push(b'N');
+    dbf.extend_from_slice(&[0u8; 4]);
+    dbf.extend_from_slice(&[5, 0]);
+    dbf.extend_from_slice(&[0u8; 14]);
+    dbf.push(0x0d);
+    for i in 1..=count {
+        dbf.push(b' ');
+        dbf.extend_from_slice(format!("{i:>5}").as_bytes());
+    }
+    dbf.push(0x1a);
+    std::fs::write(dir.path().join("patches.dbf"), &dbf).unwrap();
+
+    let mut qix = Vec::new();
+    qix.extend_from_slice(b"SQT\x01\x01\x00\x00\x00");
+    qix.extend_from_slice(&(count as u32).to_le_bytes());
+    qix.extend_from_slice(&12u32.to_le_bytes());
+    qix.extend_from_slice(&qix_node(&bounds, 0, count));
+    std::fs::write(dir.path().join("patches.qix"), &qix).unwrap();
+
+    let options = VectorOpenOptions { spatial_filter: Some((5000.0, 0.0, 5022.0, 2.0)), ..Default::default() };
+    let local = terrio::open_vector(dir.path().join("patches.shp").to_str().unwrap(), &options).unwrap().layers.remove(0);
+    assert_eq!(local.features.len(), 3);
+    assert_eq!(terrio::vector::geometry_type_name(&local), "MultiPolygon Z");
+
+    let (base, counter) = serve(dir.path().to_path_buf());
+    let remote = terrio::open_vector(&format!("{base}/patches.shp"), &options).unwrap().layers.remove(0);
+    let (_, bytes, _) = counter.take();
+    assert!(bytes < shp_len / 2, "remote MultiPatch bbox read transferred {bytes} bytes of {shp_len}");
+    assert_eq!(keys(&remote), keys(&local));
+    assert_eq!(terrio::vector::geometry_type_name(&remote), "MultiPolygon Z");
+}
