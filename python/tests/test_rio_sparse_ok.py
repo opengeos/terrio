@@ -423,11 +423,9 @@ def test_large_sparse_geotiff_closes_without_materializing_unwritten_blocks(
             wpad = src.read(window=Window(side - 150, side - 150, 50, 50))
             assert np.all(wpad == nodata)
 
-    try:
-        import rasterio
-        from rasterio.windows import Window as RWindow
-    except ImportError:
-        return
+    rasterio = pytest.importorskip("rasterio")
+    from rasterio.windows import Window as RWindow
+
     with rasterio.open(path) as gdal_src:
         assert (gdal_src.width, gdal_src.height, gdal_src.count) == (side, side, count)
         np.testing.assert_array_equal(
@@ -525,10 +523,10 @@ def test_spill_fast_path_layouts_masks_and_partial_bands(
                         assert src.get_tag_item(f"BLOCK_SIZE_{bx}_{by}", "TIFF", bidx=bidx) != "0"
 
 
-def test_sparse_below_limit_readback_overviews_sidecar_and_nodata_mutation(tmp_path):
+def test_sparse_below_limit_readback_overviews_sidecar_and_nodata_mutation(tmp_path, monkeypatch):
     """Datasets between 1 MiB and `TERRIO_RIO_IN_MEMORY_LIMIT` with `sparse_ok=True` support `w+`
-    read-back, `build_overviews`, late `.aux.xml` creation, `MemoryFile`, and `dst.nodata`
-    mutation after open."""
+    read-back, `build_overviews`, late `.aux.xml` creation, raw Float32 PAM overrides,
+    symlink/hardlink in-place overwrites, `MemoryFile`, and `dst.nodata` mutation after open."""
     # 2048 x 2048 uint8 = 4 MiB (> 1 MiB sparse spill threshold, < 512 MiB default limit).
     side = 2048
     path = tmp_path / "wplus.tif"
@@ -554,6 +552,125 @@ def test_sparse_below_limit_readback_overviews_sidecar_and_nodata_mutation(tmp_p
             dst.read(window=Window(256, 256, 64, 64)), np.full((1, 64, 64), 5, "uint8")
         )
     assert _tile_counts(path) == (64, 1)
+
+    # Late `.aux.xml` creation after sparse spill allocation falls back to whole writer and
+    # rewrites the sidecar so blocks are still left out without warning.
+    late_path = tmp_path / "late_sidecar.tif"
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        with rio.open(
+            late_path,
+            "w",
+            driver="GTiff",
+            width=side,
+            height=side,
+            count=1,
+            dtype="uint8",
+            nodata=7,
+            tiled=True,
+            blockxsize=256,
+            blockysize=256,
+            sparse_ok=True,
+        ) as dst:
+            assert dst._sparse_only_spill
+            dst.write(np.full((1, 256, 256), 1, "uint8"), window=Window(0, 0, 256, 256))
+            _band_nodata_sidecar(late_path, [9])
+    assert not [w for w in record if "SPARSE_OK is ignored" in str(w.message)]
+    assert _tile_counts(late_path) == (64, 1)
+    assert "<NoDataValue>7</NoDataValue>" in (tmp_path / "late_sidecar.tif.aux.xml").read_text()
+
+    # Raising TERRIO_RIO_IN_MEMORY_LIMIT after open on a size-driven spill keeps streaming and
+    # preserves an existing `.aux.xml` sidecar.
+    size_path = tmp_path / "size_spill.tif"
+    _band_nodata_sidecar(size_path, [9])
+    with monkeypatch.context() as mp:
+        mp.setenv("TERRIO_RIO_IN_MEMORY_LIMIT", "1000")
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            with rio.open(
+                size_path,
+                "w",
+                driver="GTiff",
+                width=side,
+                height=side,
+                count=1,
+                dtype="uint8",
+                nodata=7,
+                tiled=True,
+                blockxsize=256,
+                blockysize=256,
+                sparse_ok=True,
+            ) as dst:
+                assert not dst._sparse_only_spill
+                mp.setenv("TERRIO_RIO_IN_MEMORY_LIMIT", "1000000000")
+    assert any("SPARSE_OK is ignored" in str(w.message) for w in record)
+    assert "<NoDataValue>9</NoDataValue>" in (tmp_path / "size_spill.tif.aux.xml").read_text()
+
+    # Raw Float32 nodata (0.1 cannot be represented exactly in float32) keeps the PAM override
+    # whether passed at open or mutated before close.
+    f32_path = tmp_path / "f32_pam.tif"
+    with rio.open(
+        f32_path,
+        "w",
+        driver="GTiff",
+        width=1024,
+        height=1024,
+        count=1,
+        dtype="float32",
+        nodata=0.1,
+        tiled=True,
+        blockxsize=256,
+        blockysize=256,
+        sparse_ok=True,
+    ) as dst:
+        dst.write(np.ones((1, 256, 256), "float32"), window=Window(0, 0, 256, 256))
+    assert (tmp_path / "f32_pam.tif.aux.xml").exists()
+    with rio.open(f32_path) as src:
+        assert src.nodata == pytest.approx(0.1, rel=0, abs=1e-12)
+
+    f32_mut_path = tmp_path / "f32_pam_mut.tif"
+    with rio.open(
+        f32_mut_path,
+        "w",
+        driver="GTiff",
+        width=1024,
+        height=1024,
+        count=1,
+        dtype="float32",
+        tiled=True,
+        blockxsize=256,
+        blockysize=256,
+        sparse_ok=True,
+    ) as dst:
+        assert dst._sparse_only_spill
+        dst.nodata = 0.1
+    assert (tmp_path / "f32_pam_mut.tif.aux.xml").exists()
+    with rio.open(f32_mut_path) as src:
+        assert src.nodata == pytest.approx(0.1, rel=0, abs=1e-12)
+
+    # Existing symlink / hardlink destinations stay on the in-place write path below the limit.
+    target = tmp_path / "target.tif"
+    target.write_bytes(b"old")
+    link = tmp_path / "link.tif"
+    link.symlink_to(target)
+    with rio.open(
+        link,
+        "w",
+        driver="GTiff",
+        width=side,
+        height=side,
+        count=1,
+        dtype="uint8",
+        tiled=True,
+        blockxsize=256,
+        blockysize=256,
+        sparse_ok=True,
+    ) as dst:
+        assert not dst._sparse_only_spill
+        dst.write(np.full((1, 256, 256), 4, "uint8"), window=Window(0, 0, 256, 256))
+    assert link.is_symlink()
+    with rio.open(target) as src:
+        assert np.all(src.read(window=Window(0, 0, 256, 256)) == 4)
 
     # build_overviews still works when sparse spill was allocated on open.
     ovr_path = tmp_path / "ovr.tif"
@@ -633,6 +750,8 @@ def test_geotiff_writer_write_fill_and_write_block_row(tmp_path):
     assert w.block_shape == (16, 32)
     assert w.planes == 1
     tile0 = np.full((2, 16, 32), 42, "uint16")
+    with pytest.raises(terrio.InvalidArgumentError, match="duplicate block"):
+        w.write_block_row([(0, 0, tile0), (0, 0, tile0)])
     w.write_block_row([(0, 0, tile0)])
     assert w.rows_written == 16
     # Unaligned fill across block boundaries up to the final partial block row.

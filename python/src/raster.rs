@@ -1731,13 +1731,17 @@ impl PyGeoTiffWriter {
         let (block_rows, block_cols) = w.block_shape();
         let across = self.width.div_ceil(block_cols);
         let expected_rows = block_rows.min(self.height - w.rows_written());
-        let mut parsed = Vec::with_capacity(blocks.len());
-        for (plane, col, array) in blocks {
+        // Validate all block coordinates, uniqueness, and shapes before copying any pixel arrays.
+        let mut seen = std::collections::HashSet::with_capacity(blocks.len());
+        for &(plane, col, ref array) in &blocks {
             if plane >= planes {
                 return Err(invalid(format!("plane {plane} out of range (expected < {planes})")));
             }
             if col >= across {
                 return Err(invalid(format!("block column {col} out of range (expected < {across})")));
+            }
+            if !seen.insert((plane, col)) {
+                return Err(invalid(format!("duplicate block (plane {plane}, col {col})")));
             }
             let shape = array.shape().to_vec();
             let (bands, rows, cols) = match shape[..] {
@@ -1754,6 +1758,9 @@ impl PyGeoTiffWriter {
                     "block (plane {plane}, col {col}) has shape ({rows}, {cols}), expected ({expected_rows}, {expected_cols})"
                 )));
             }
+        }
+        let mut parsed = Vec::with_capacity(blocks.len());
+        for (plane, col, array) in blocks {
             let (data, complex) = raster_array_data(&array, self.complex.then_some(self.data_type))?;
             if complex != self.complex || data.data_type() != self.data_type {
                 return Err(invalid("a block array's dtype is not the writer's"));

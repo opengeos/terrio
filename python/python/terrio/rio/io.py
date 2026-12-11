@@ -2692,6 +2692,7 @@ class DatasetWriter(DatasetReader):
         self._mask: np.ndarray | None = None
         self._mask_in_sidecar = False
         self._spill: list[_Spill] = []
+        self._sparse_only_spill = False
         kwargs = {k.lower(): v for k, v in kwargs.items()}
         kwargs.pop("sharing", None)
         kwargs.pop("thread_safe", None)
@@ -2791,13 +2792,23 @@ class DatasetWriter(DatasetReader):
         size = int(np.prod(shape)) * np.dtype(dtype).itemsize
         return self.driver in ("GTiff", "COG") and size > _in_memory_limit()
 
+    def _needs_nodata_pam(self) -> bool:
+        """Whether the whole GeoTIFF writer writes a PAM `.aux.xml` for raw Float32 nodata."""
+        return (
+            self._dtype == "float32"
+            and self._nodata is not None
+            and math.isfinite(self._nodata)
+            and float(np.float32(self._nodata)) != self._nodata
+        )
+
     def _sparse_spill(self, shape: tuple[int, ...], dtype: Any) -> bool:
         """Whether a sparse GeoTIFF uses `_Spill` even below the in-memory limit.
 
         Avoids allocating and scanning hundreds of megabytes of unwritten blocks for
         `sparse_ok=True` datasets up to `TERRIO_RIO_IN_MEMORY_LIMIT`, while keeping small
-        datasets (<= 1 MiB) and paths with an existing `.aux.xml` sidecar on the whole-writer
-        path.
+        datasets (<= 1 MiB), symlinks/hardlinks (which in-memory writes update in place),
+        raw Float32 nodata needing a PAM override, and paths with an existing `.aux.xml` sidecar
+        on the whole-writer path.
         """
         if len(shape) != 3 or self.mode not in ("w", "w+") or self.driver != "GTiff":
             return False
@@ -2806,10 +2817,17 @@ class DatasetWriter(DatasetReader):
         size = int(np.prod(shape)) * np.dtype(dtype).itemsize
         if size <= (1 << 20):
             return False
-        return (
-            self._streams_on_flush(True)
-            and os.path.isdir(os.path.dirname(self._path) or ".")
-            and not os.path.exists(self._path + ".aux.xml")
+        if self._needs_nodata_pam() or not self._streams_on_flush(True):
+            return False
+        if os.path.islink(self._path):
+            return False
+        try:
+            if os.lstat(self._path).st_nlink > 1:
+                return False
+        except OSError:
+            pass
+        return os.path.isdir(os.path.dirname(self._path) or ".") and not os.path.exists(
+            self._path + ".aux.xml"
         )
 
     def _allocate(
@@ -2829,10 +2847,19 @@ class DatasetWriter(DatasetReader):
         Returns:
             tuple: The array, and the `_Spill` it is mapped from (None in memory).
         """
-        if not (self._streams(shape, dtype) or self._sparse_spill(shape, dtype)):
+        size_streams = self._streams(shape, dtype)
+        sparse_only = not size_streams and self._sparse_spill(shape, dtype)
+        if not (size_streams or sparse_only):
             return np.full(shape, fill, dtype=dtype), None
         bands, rows, cols = (1, *shape) if len(shape) == 2 else shape
-        spill = _Spill(self._path, (bands, rows, cols), dtype, fill, self.structure.block_shape)
+        try:
+            spill = _Spill(self._path, (bands, rows, cols), dtype, fill, self.structure.block_shape)
+        except OSError:
+            if not sparse_only:
+                raise
+            return np.full(shape, fill, dtype=dtype), None
+        if sparse_only:
+            self._sparse_only_spill = True
         self._spill.append(spill)
         return (spill.array if len(shape) == 3 else spill.array[0]), spill
 
@@ -2887,6 +2914,7 @@ class DatasetWriter(DatasetReader):
         self._data = np.empty((0, 0, 0), self._dtype)
         self._mask = None
         self._data_spill = None
+        self._sparse_only_spill = False
         for spill in self._spill:
             spill.close()
         self._spill = []
@@ -3537,14 +3565,14 @@ class DatasetWriter(DatasetReader):
         """
         if file_backed is None:
             file_backed = isinstance(self._data, np.memmap) or self._copy_of is not None
-            # A dataset below the in-memory limit that used sparse spill falls back to the
-            # whole writer if an `.aux.xml` sidecar appeared before close, so the sidecar is
-            # rewritten as in-memory writes do.
+            # A dataset that only spilled because of the below-limit sparse rule falls back to
+            # the whole writer if an `.aux.xml` sidecar appeared before close or its nodata now
+            # needs a PAM override (such as raw Float32 nodata), preserving whole-writer semantics.
             if (
                 file_backed
                 and self._copy_of is None
-                and not self._streams(self._data.shape, self._buffer_dtype)
-                and os.path.exists(self._path + ".aux.xml")
+                and self._sparse_only_spill
+                and (os.path.exists(self._path + ".aux.xml") or self._needs_nodata_pam())
             ):
                 file_backed = False
         cog = self._out_driver == "COG"

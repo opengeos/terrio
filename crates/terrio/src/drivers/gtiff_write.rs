@@ -2800,7 +2800,10 @@ impl GeoTiffWriter {
     ///
     /// # Errors
     /// When a prior block row failed to be written, rows go past the raster's height, the mask
-    /// presence or length does not match, or the file cannot be written.
+    /// presence or length does not match, the working set exceeds [`crate::usable_memory`], or
+    /// the file cannot be written. On a GeoTIFF, a [`Error::ResourceLimit`] refusal commits no
+    /// rows; on a COG, tile-row slabs are written incrementally and [`Self::rows_written`]
+    /// reports any rows already committed if a later slab fails.
     pub fn write_fill_rows(&mut self, rows: usize, mask: Option<&[u8]>) -> Result<()> {
         match &mut self.inner {
             RowWriter::Tiff(t) => t.write_fill_rows(rows, mask),
@@ -3128,21 +3131,34 @@ impl TiffRows {
             )));
         }
         let mask = self.validate_mask(rows, mask)?;
+        // Plan prefix (`head`), aligned complete block rows (`flush`), and trailing remainder
+        // (`tail`) up front, and preflight their working sets before committing any rows so a
+        // retryable `ResourceLimit` refusal never leaves partial progress.
+        let head = if self.pending_rows > 0 { (self.block_rows - self.pending_rows).min(rows) } else { 0 };
+        let rem = rows - head;
+        let rows_done_after_head = self.rows_done
+            + if head > 0 && (self.pending_rows + head == self.block_rows || self.rows_written() + head == self.rows) {
+                self.pending_rows + head
+            } else {
+                0
+            };
+        let flush = if rem == 0 {
+            0
+        } else if rows_done_after_head + rem == self.rows {
+            rem
+        } else {
+            rem / self.block_rows * self.block_rows
+        };
+        let tail = rem - flush;
+        self.check_fill_rows_working_set(head, flush, tail, mask)?;
+
         let mut offset = 0usize;
-        if self.pending_rows > 0 {
-            let head = (self.block_rows - self.pending_rows).min(rows);
+        if head > 0 {
             let fill = filled_raster_data(self.data_type, head * self.cols * self.bands, self.fill);
             let head_mask = mask.map(|m| &m[..head * self.cols]);
-            self.check_row_working_set(&fill, head, head_mask)?;
             self.append_block_rows(&fill, head, head_mask)?;
             offset = head;
         }
-        let rem = rows - offset;
-        if rem == 0 {
-            return Ok(());
-        }
-        // Now `self.pending_rows == 0`: flush whole block rows (or up to the bottom of the raster).
-        let flush = if self.rows_done + rem == self.rows { rem } else { rem / self.block_rows * self.block_rows };
         if flush > 0 {
             let flush_mask = mask.map(|m| &m[offset * self.cols..(offset + flush) * self.cols]);
             if let Err(e) = self.flush_fill_block_rows(flush, flush_mask) {
@@ -3151,12 +3167,77 @@ impl TiffRows {
             }
             offset += flush;
         }
-        let tail = rows - offset;
         if tail > 0 {
             let fill = filled_raster_data(self.data_type, tail * self.cols * self.bands, self.fill);
             let tail_mask = mask.map(|m| &m[offset * self.cols..rows * self.cols]);
-            self.check_row_working_set(&fill, tail, tail_mask)?;
             self.append_block_rows(&fill, tail, tail_mask)?;
+        }
+        Ok(())
+    }
+
+    /// Preflights the peak working set for `write_fill_rows` across its optional unaligned head,
+    /// complete fill run, and trailing unaligned tail before any rows are committed.
+    fn check_fill_rows_working_set(&self, head: usize, flush: usize, tail: usize, mask: Option<&[u8]>) -> Result<()> {
+        let row_samples = self.cols.checked_mul(self.bands);
+        if head > 0 {
+            let data_len = row_samples
+                .and_then(|n| n.checked_mul(head))
+                .ok_or_else(|| Error::ResourceLimit("a GeoTIFF input slab and block-row working set are too large to allocate".into()))?;
+            let mask_len = mask.map_or(0, |_| head * self.cols);
+            self.check_row_working_set_parts(data_len, head, self.pending.len(), self.pending_rows, mask_len)?;
+        }
+        if flush > 0 && (!self.can_omit_fill() || mask.is_some()) {
+            let size = self.data_type.size_bytes();
+            let chunk_bands = if self.layout.planar { self.layout.parts } else { self.bands };
+            let chunk_h = if self.layout.tile.is_some() { self.block_rows } else { self.block_rows.min(flush) };
+            let tile_bytes = self.chunk_w.checked_mul(chunk_h).and_then(|n| n.checked_mul(chunk_bands)).and_then(|n| n.checked_mul(size));
+            let has_right_edge = self.cols - (self.across - 1) * self.chunk_w != self.chunk_w;
+            // Full and final partial caches never coexist: at most `1 + has_right_edge` encoded
+            // fill chunks plus one active raw encoding buffer are held simultaneously.
+            let fill_work = if self.can_omit_fill() {
+                Some(0)
+            } else {
+                let slots = 2usize + usize::from(has_right_edge);
+                tile_bytes.and_then(|b| b.checked_mul(slots))
+            };
+            let image_indices =
+                self.offsets.capacity().checked_add(self.counts.capacity()).and_then(|n| n.checked_mul(std::mem::size_of::<u64>()));
+            let mask_work = if let Some((offsets, counts)) = &self.mask {
+                let step = self.block_rows.min(flush);
+                let padded = self.chunk_w.checked_mul(self.across).and_then(|n| n.checked_mul(step));
+                let new_chunks = flush.div_ceil(self.block_rows).checked_mul(self.across);
+                let indices = offsets
+                    .capacity()
+                    .checked_add(counts.capacity())
+                    .and_then(|n| n.checked_mul(3))
+                    .and_then(|n| new_chunks.and_then(|m| m.checked_mul(2)).and_then(|m| n.checked_add(m)))
+                    .and_then(|n| n.checked_mul(std::mem::size_of::<u64>()));
+                padded
+                    .and_then(|n| n.checked_mul(3))
+                    .and_then(|n| n.checked_add(mask.map_or(0, <[u8]>::len)))
+                    .and_then(|n| indices.and_then(|m| n.checked_add(m)))
+            } else {
+                Some(0)
+            };
+            let lzw_scratch = if !self.can_omit_fill() && self.compression == Compression::Lzw {
+                Some(super::tiff_lzw::Encoder::SCRATCH_BYTES)
+            } else {
+                Some(0)
+            };
+            let bytes = [fill_work, image_indices, mask_work, lzw_scratch, Some(1 << 20)]
+                .into_iter()
+                .try_fold(0usize, |total, b| total.checked_add(b?));
+            crate::dataset::fallible::check_usable(bytes, || "a GeoTIFF fill-row working set is too large to allocate".into())
+                .map(|_| ())
+                .map_err(Error::ResourceLimit)?;
+        }
+        if tail > 0 {
+            let data_len = row_samples
+                .and_then(|n| n.checked_mul(tail))
+                .ok_or_else(|| Error::ResourceLimit("a GeoTIFF input slab and block-row working set are too large to allocate".into()))?;
+            let mask_len = mask.map_or(0, |_| tail * self.cols);
+            // After `head` and `flush`, `pending` is empty before `tail` is appended.
+            self.check_row_working_set_parts(data_len, tail, 0, 0, mask_len)?;
         }
         Ok(())
     }
@@ -3181,34 +3262,26 @@ impl TiffRows {
         let tiled = self.layout.tile.is_some();
         let planes = self.planes();
         let per_plane = self.across * self.rows.div_ceil(self.block_rows);
-        let right_w = self.cols - (self.across - 1) * self.chunk_w;
-        let has_right_edge = right_w != self.chunk_w;
         let mut clipped = false;
-        let mut full_inner: Option<Vec<u8>> = None;
-        let mut full_right: Option<Vec<u8>> = None;
+        let mut full_cache = FillChunkCache::default();
         let mut y = 0;
         while y < h {
             let row_h = self.block_rows.min(h - y);
             let chunk_h = if tiled { self.block_rows } else { row_h };
             let block_row = (self.rows_done + y) / self.block_rows;
-            let mut tail_inner: Option<Vec<u8>> = None;
-            let mut tail_right: Option<Vec<u8>> = None;
-            let (inner_slot, right_slot) =
-                if row_h == self.block_rows { (&mut full_inner, &mut full_right) } else { (&mut tail_inner, &mut tail_right) };
+            let mut tail_cache = FillChunkCache::default();
+            let cache = if row_h == self.block_rows {
+                &mut full_cache
+            } else {
+                // Release full-row cached chunks before encoding the final partial row so full
+                // and partial fill buffers never coexist.
+                full_cache = FillChunkCache::default();
+                &mut tail_cache
+            };
             for plane in 0..planes {
                 let base = plane * per_plane + block_row * self.across;
                 for col in 0..self.across {
-                    let bytes: &[u8] = if has_right_edge && col + 1 == self.across {
-                        if right_slot.is_none() {
-                            *right_slot = Some(self.encode_fill_chunk(right_w, row_h, chunk_h, &mut clipped)?);
-                        }
-                        right_slot.as_deref().unwrap()
-                    } else {
-                        if inner_slot.is_none() {
-                            *inner_slot = Some(self.encode_fill_chunk(self.chunk_w, row_h, chunk_h, &mut clipped)?);
-                        }
-                        inner_slot.as_deref().unwrap()
-                    };
+                    let bytes = cache.get(self, col, row_h, chunk_h, &mut clipped)?;
                     self.write_chunk(base + col, bytes)?;
                 }
             }
@@ -3267,15 +3340,14 @@ impl TiffRows {
                 )));
             }
         }
+        self.check_block_row_working_set(blocks, h, mask)?;
         if blocks.is_empty() {
-            self.check_block_row_working_set(blocks, h, mask)?;
             if let Err(e) = self.flush_fill_block_rows(h, mask) {
                 self.failed = true;
                 return Err(e);
             }
             return Ok(());
         }
-        self.check_block_row_working_set(blocks, h, mask)?;
         let tiled = self.layout.tile.is_some();
         let chunk_h = if tiled { self.block_rows } else { h };
         let size = self.data_type.size_bytes();
@@ -3314,60 +3386,7 @@ impl TiffRows {
         );
         let encoded = encoded.into_iter().collect::<Result<Vec<_>>>()?;
         let mut fill_clipped = false;
-        let block_row = self.rows_done / self.block_rows;
-        let per_plane = self.across * self.rows.div_ceil(self.block_rows);
-        let write_result: Result<()> = (|| {
-            if self.can_omit_fill() {
-                let mut order: Vec<usize> = (0..blocks.len()).collect();
-                order.sort_unstable_by_key(|&i| (blocks[i].0, blocks[i].1));
-                for i in order {
-                    let chunk = &encoded[i];
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    let (plane, col, _) = &blocks[i];
-                    let idx = plane * per_plane + block_row * self.across + col;
-                    self.write_chunk(idx, chunk)?;
-                }
-            } else {
-                let by_pos: std::collections::HashMap<(usize, usize), usize> =
-                    blocks.iter().enumerate().map(|(i, (p, c, _))| ((*p, *c), i)).collect();
-                let right_w = self.cols - (self.across - 1) * self.chunk_w;
-                let has_right_edge = right_w != self.chunk_w;
-                let mut fill_inner: Option<Vec<u8>> = None;
-                let mut fill_right: Option<Vec<u8>> = None;
-                for plane in 0..planes {
-                    let base = plane * per_plane + block_row * self.across;
-                    for col in 0..self.across {
-                        if let Some(&i) = by_pos.get(&(plane, col)) {
-                            let chunk = &encoded[i];
-                            if !chunk.is_empty() {
-                                self.write_chunk(base + col, chunk)?;
-                            }
-                        } else {
-                            let bytes: &[u8] = if has_right_edge && col + 1 == self.across {
-                                if fill_right.is_none() {
-                                    fill_right = Some(self.encode_fill_chunk(right_w, h, chunk_h, &mut fill_clipped)?);
-                                }
-                                fill_right.as_deref().unwrap()
-                            } else {
-                                if fill_inner.is_none() {
-                                    fill_inner = Some(self.encode_fill_chunk(self.chunk_w, h, chunk_h, &mut fill_clipped)?);
-                                }
-                                fill_inner.as_deref().unwrap()
-                            };
-                            self.write_chunk(base + col, bytes)?;
-                        }
-                    }
-                }
-            }
-            if let Some(m) = mask {
-                self.write_mask_rows(m, h)?;
-            }
-            self.maybe_write_back()?;
-            Ok(())
-        })();
-        if let Err(e) = write_result {
+        if let Err(e) = self.write_populated_block_row(blocks, &encoded, h, chunk_h, mask, &mut fill_clipped) {
             self.failed = true;
             return Err(e);
         }
@@ -3380,17 +3399,64 @@ impl TiffRows {
         Ok(())
     }
 
+    /// Streams the encoded chunks (and any dense fill chunks / mask chunks) for one block row.
+    fn write_populated_block_row(
+        &mut self,
+        blocks: &[(usize, usize, RasterData)],
+        encoded: &[Vec<u8>],
+        h: usize,
+        chunk_h: usize,
+        mask: Option<&[u8]>,
+        fill_clipped: &mut bool,
+    ) -> Result<()> {
+        let block_row = self.rows_done / self.block_rows;
+        let per_plane = self.across * self.rows.div_ceil(self.block_rows);
+        if self.can_omit_fill() {
+            let mut order: Vec<usize> = (0..blocks.len()).collect();
+            order.sort_unstable_by_key(|&i| (blocks[i].0, blocks[i].1));
+            for i in order {
+                let chunk = &encoded[i];
+                if chunk.is_empty() {
+                    continue;
+                }
+                let (plane, col, _) = &blocks[i];
+                let idx = plane * per_plane + block_row * self.across + col;
+                self.write_chunk(idx, chunk)?;
+            }
+        } else {
+            let planes = self.planes();
+            let by_pos: std::collections::HashMap<(usize, usize), usize> =
+                blocks.iter().enumerate().map(|(i, (p, c, _))| ((*p, *c), i)).collect();
+            let mut cache = FillChunkCache::default();
+            for plane in 0..planes {
+                let base = plane * per_plane + block_row * self.across;
+                for col in 0..self.across {
+                    if let Some(&i) = by_pos.get(&(plane, col)) {
+                        let chunk = &encoded[i];
+                        if !chunk.is_empty() {
+                            self.write_chunk(base + col, chunk)?;
+                        }
+                    } else {
+                        let bytes = cache.get(self, col, h, chunk_h, fill_clipped)?;
+                        self.write_chunk(base + col, bytes)?;
+                    }
+                }
+            }
+        }
+        if let Some(m) = mask {
+            self.write_mask_rows(m, h)?;
+        }
+        self.maybe_write_back()
+    }
+
     /// Admits the populated blocks, per-block encoding scratch, concurrent LZW encoders, mask
     /// working set and index arrays for a [`Self::write_block_row`] call under `usable_memory`.
     fn check_block_row_working_set(&self, blocks: &[(usize, usize, RasterData)], h: usize, mask: Option<&[u8]>) -> Result<()> {
         let size = self.data_type.size_bytes();
         let chunk_bands = if self.layout.planar { self.layout.parts } else { self.bands };
         let input_bytes = blocks.iter().try_fold(0usize, |acc, (_, _, d)| acc.checked_add(d.len().checked_mul(size)?));
-        let tile_bytes = self
-            .chunk_w
-            .checked_mul(self.block_rows.min(self.rows))
-            .and_then(|n| n.checked_mul(chunk_bands))
-            .and_then(|n| n.checked_mul(size));
+        let chunk_h = if self.layout.tile.is_some() { self.block_rows } else { h };
+        let tile_bytes = self.chunk_w.checked_mul(chunk_h).and_then(|n| n.checked_mul(chunk_bands)).and_then(|n| n.checked_mul(size));
         let fill_tiles = if self.can_omit_fill() { 0usize } else { 2usize };
         let work_tiles = blocks.len().checked_add(fill_tiles);
         let tile_work = tile_bytes.and_then(|b| work_tiles?.checked_mul(b)).and_then(|n| n.checked_mul(2));
@@ -3528,6 +3594,17 @@ impl TiffRows {
 
     /// Admit the retained input, one block row's scratch, concurrent LZW encoders and the index arrays (GDAL 3.13.3).
     fn check_row_working_set(&self, data: &RasterData, rows: usize, mask: Option<&[u8]>) -> Result<()> {
+        self.check_row_working_set_parts(data.len(), rows, self.pending.len(), self.pending_rows, mask.map_or(0, <[u8]>::len))
+    }
+
+    fn check_row_working_set_parts(
+        &self,
+        data_len: usize,
+        rows: usize,
+        pending_len: usize,
+        pending_rows: usize,
+        mask_len: usize,
+    ) -> Result<()> {
         let size = self.data_type.size_bytes();
         let pixels = self.cols.checked_mul(self.block_rows.min(self.rows));
         let row = pixels.and_then(|n| n.checked_mul(self.bands)).and_then(|n| n.checked_mul(size));
@@ -3536,8 +3613,7 @@ impl TiffRows {
         let image_indices =
             self.offsets.capacity().checked_add(self.counts.capacity()).and_then(|n| n.checked_mul(std::mem::size_of::<u64>()));
         let mask_work = if let Some((offsets, counts)) = &self.mask {
-            let new_chunks =
-                rows.checked_add(self.pending_rows).map(|n| n.div_ceil(self.block_rows)).and_then(|n| n.checked_mul(self.across));
+            let new_chunks = rows.checked_add(pending_rows).map(|n| n.div_ceil(self.block_rows)).and_then(|n| n.checked_mul(self.across));
             let indices = offsets
                 .capacity()
                 .checked_add(counts.capacity())
@@ -3547,7 +3623,7 @@ impl TiffRows {
             padded
                 .and_then(|n| n.checked_mul(3))
                 .and_then(|n| n.checked_add(self.pending_mask.capacity()))
-                .and_then(|n| n.checked_add(mask.map_or(0, <[u8]>::len)))
+                .and_then(|n| n.checked_add(mask_len))
                 .and_then(|n| indices.and_then(|m| n.checked_add(m)))
         } else {
             Some(0)
@@ -3561,8 +3637,8 @@ impl TiffRows {
             Some(0)
         };
         let bytes = [
-            data.len().checked_mul(size),
-            self.pending.len().checked_mul(size),
+            data_len.checked_mul(size),
+            pending_len.checked_mul(size),
             row.and_then(|n| n.checked_mul(2)),
             image.and_then(|n| n.checked_mul(2)),
             image_indices,
@@ -3742,6 +3818,25 @@ impl TiffRows {
         file.seek(SeekFrom::Start(end))?;
         file.finish()?;
         Ok(())
+    }
+}
+
+/// Lazily encodes at most one interior and one right-edge fill chunk for a block row's height.
+#[derive(Default)]
+struct FillChunkCache {
+    inner: Option<Vec<u8>>,
+    right: Option<Vec<u8>>,
+}
+
+impl FillChunkCache {
+    fn get(&mut self, writer: &TiffRows, col: usize, row_h: usize, chunk_h: usize, clipped: &mut bool) -> Result<&[u8]> {
+        let right_w = writer.cols - (writer.across - 1) * writer.chunk_w;
+        let is_right = right_w != writer.chunk_w && col + 1 == writer.across;
+        let (slot, valid_w) = if is_right { (&mut self.right, right_w) } else { (&mut self.inner, writer.chunk_w) };
+        if slot.is_none() {
+            *slot = Some(writer.encode_fill_chunk(valid_w, row_h, chunk_h, clipped)?);
+        }
+        Ok(slot.as_deref().unwrap())
     }
 }
 
@@ -4141,7 +4236,19 @@ impl CogWriter {
             let step = self.tile.min(rows - y);
             let data = filled_raster_data(self.data_type, step * cols * self.bands, fill);
             let m = mask.map(|m| m[y * cols..(y + step) * cols].to_vec());
-            self.write_rows_masked(data, step, m)?;
+            match self.admit(&data, step, m.as_deref(), false) {
+                Ok(()) => {}
+                #[cfg(not(target_family = "wasm"))]
+                Err(Error::ResourceLimit(_)) if y > 0 && !self.in_flight.is_empty() => {
+                    // Drain earlier slabs' queued compression jobs before retrying admission.
+                    while !self.in_flight.is_empty() {
+                        self.land()?;
+                    }
+                    self.admit(&data, step, m.as_deref(), false)?;
+                }
+                Err(e) => return Err(e),
+            }
+            self.take_admitted(data, step, m)?;
             y += step;
         }
         Ok(())
