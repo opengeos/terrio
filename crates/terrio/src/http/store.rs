@@ -414,23 +414,26 @@ fn write_request(
     write_request_with(method, remote, query, headers, payload, accept, auth)
 }
 
-/// [`write_request`] with the S3 credentials and region given. Whatever its outcome, what the
-/// process-wide cache held of the object is dropped ([`super::forget_object`]).
-fn write_request_with(
-    method: &str,
-    remote: &Remote,
-    query: &str,
-    headers: &[(String, String)],
-    payload: Payload,
-    accept: Accept,
-    auth: (Option<Credentials>, Option<String>),
-) -> Result<Reply> {
-    let sent = send_write_request(method, remote, query, headers, payload, accept, auth);
-    super::forget_object(remote);
-    sent
+/// Drops cached entries for the original remote and any followed write-redirect destinations when
+/// a write request exits, regardless of outcome.
+struct ForgetOnDrop<'a> {
+    remote: &'a Remote,
+    destinations: Vec<String>,
 }
 
-fn send_write_request(
+impl Drop for ForgetOnDrop<'_> {
+    fn drop(&mut self) {
+        super::forget_object(self.remote);
+        for url in self.destinations.drain(..) {
+            super::forget_object(&Remote::Url(url));
+        }
+    }
+}
+
+/// [`write_request`] with the S3 credentials and region given. Whatever its outcome, what the
+/// process-wide cache held of the object and any followed redirect destinations is dropped
+/// ([`super::forget_object`]).
+fn write_request_with(
     method: &str,
     remote: &Remote,
     query: &str,
@@ -439,6 +442,7 @@ fn send_write_request(
     accept: Accept,
     (creds, mut region): (Option<Credentials>, Option<String>),
 ) -> Result<Reply> {
+    let mut forget = ForgetOnDrop { remote, destinations: Vec::new() };
     let options = HttpOptions::from_env();
     let agent = agent(&options);
     let (raw_url, azure_bearer) = match remote {
@@ -602,6 +606,7 @@ fn send_write_request(
             if origin.is_none() || origin != crate::vfs::url_origin(&next) {
                 return Err(Error::Http(format!("{}: refusing a cross-origin write redirect", redact(&url))));
             }
+            forget.destinations.push(next.clone());
             url = next;
             continue;
         }
@@ -1388,6 +1393,55 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 4);
         assert_eq!(read(), (Some(b"{}".to_vec()), None));
         assert_eq!(seen.lock().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn writes_drop_followed_redirect_destinations_even_on_failure() {
+        let _serial = crate::http::cache_test_guard();
+        let (base, seen) = crate::http::test_routes(vec![
+            ("/container/zarr.json".into(), 200, Vec::new(), b"{}".to_vec()),
+            ("/container/alias".into(), 307, vec![("Location".into(), "/container/zarr.json".into())], Vec::new()),
+            ("/container/fail.json".into(), 200, Vec::new(), b"{}".to_vec()),
+            ("/container/fail-alias".into(), 307, vec![("Location".into(), "/container/fail.json".into())], Vec::new()),
+        ]);
+        let target = Remote::Url(format!("{base}/container/zarr.json"));
+        let alias = Remote::Url(format!("{base}/container/alias"));
+        let fetcher = crate::http::ObjectFetcher::new();
+        // Warm cache for the redirect target.
+        assert_eq!(fetcher.get_document(&target).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert_eq!(fetcher.get_document(&target).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // PUT to the alias redirects 307 -> /container/zarr.json (200); target must be forgotten.
+        write_request("PUT", &alias, "", &[], Payload::Bytes(b"{}".to_vec()), Accept::Success).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        assert_eq!(fetcher.get_document(&target).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert_eq!(seen.lock().unwrap().len(), 4);
+
+        // Now verify a write that fails after following a 307 redirect still invalidates the target.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fail_base = format!("http://{}", listener.local_addr().unwrap());
+        let fail_target = Remote::Url(format!("{fail_base}/container/fail.json"));
+        let fail_alias = Remote::Url(format!("{fail_base}/container/fail-alias"));
+        let server = std::thread::spawn(move || {
+            // 1. Initial GET /container/fail.json -> 200 (cached)
+            let mut s1 = listener.accept().unwrap().0;
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut s1, &mut buf);
+            std::io::Write::write_all(&mut s1, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+            // 2. PUT /container/fail-alias -> 307 /container/fail.json
+            let _ = reply(listener.accept().unwrap().0, 307, "/container/fail.json");
+            // 3. PUT /container/fail.json -> 409 Conflict (fails after following redirect)
+            let _ = reply(listener.accept().unwrap().0, 409, "");
+            // 4. Subsequent GET /container/fail.json must hit the server again (not served from cache)
+            let mut s4 = listener.accept().unwrap().0;
+            let _ = std::io::Read::read(&mut s4, &mut buf);
+            std::io::Write::write_all(&mut s4, b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{\"v\":2}").unwrap();
+        });
+        assert_eq!(fetcher.get_document(&fail_target).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert_eq!(fetcher.get_document(&fail_target).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert!(write_request("PUT", &fail_alias, "", &[], Payload::Bytes(b"{}".to_vec()), Accept::Success).is_err());
+        assert_eq!(fetcher.get_document(&fail_target).unwrap().as_deref(), Some(&b"{\"v\":2}"[..]));
+        server.join().unwrap();
     }
 
     #[test]

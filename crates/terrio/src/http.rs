@@ -1710,12 +1710,15 @@ impl ObjectFetcher {
     /// entry in the process-wide cache. Returns the error a read of the change fails with.
     pub(crate) fn record_change(&self, url: &str) -> Error {
         self.changed.store(true, Ordering::Relaxed);
+        let mut cache = file_cache();
         if let Some(key) = self.expected_key.get() {
-            file_cache().forget(key);
+            cache.forget(key);
         }
         if let Some(key) = self.evict_key.get() {
-            file_cache().forget(key);
+            cache.forget(key);
         }
+        cache.document_epoch = cache.document_epoch.wrapping_add(1);
+        drop(cache);
         file_changed(url)
     }
 
@@ -1737,27 +1740,32 @@ impl ObjectFetcher {
     /// Fetches an object, or part of it. `None` when the object does not exist (status 404, or
     /// 403 as S3 answers anonymous requests for missing keys; a signed request's 403 is an error).
     pub(crate) fn get(&self, remote: &Remote, range: ByteRange) -> Result<Option<Vec<u8>>> {
-        self.get_as(remote, range, false)
+        self.get_as(remote, range, FetchKind::Object)
     }
 
     /// [`ObjectFetcher::get`] of a small metadata document (a Zarr store's `zarr.json` or
     /// `.zmetadata`), whole, through the process-wide cache of remote files ([`FILE_CACHE`]): a
     /// document an earlier open of the store fetched, or found missing, is returned without a
-    /// request, as GDAL's `/vsicurl/` returns the properties it kept of a file, until
+    /// request, as GDAL 3.13.3's `/vsicurl/` returns the properties it kept of a file, until
     /// [`clear_cache`] or the cache's budget drops it. It is cached under the key of any other
     /// read of the URL ([`Client::cache_key`]: with the credentials, headers and TLS settings its
     /// request carries), and not at all under a STAC asset read policy, or when a response came
     /// from another origin than the URL's. A 403 counts as missing only for a request that sends
     /// no credentials, as an anonymous request to an object store is refused for a missing key.
     pub(crate) fn get_document(&self, remote: &Remote) -> Result<Option<Vec<u8>>> {
-        self.get_as(remote, ByteRange::Whole, true)
+        self.get_as(remote, ByteRange::Whole, FetchKind::Document)
     }
 
     /// Forgets what [`ObjectFetcher::get_document`] kept of a document (one whose body turned out
     /// not to be what it is read as, a truncated JSON document or an error page sent with 200):
     /// the next read requests it again.
     pub(crate) fn forget_document(&self, remote: &Remote) {
-        self.scoped(|| file_cache().forget(&self.client(remote).cache_key()));
+        self.scoped(|| {
+            let key = self.client(remote).cache_key();
+            let mut cache = file_cache();
+            cache.forget(&key);
+            cache.document_epoch = cache.document_epoch.wrapping_add(1);
+        });
     }
 
     /// Runs `read` with the creating thread's options (and the STAC consent of this thread).
@@ -1774,8 +1782,8 @@ impl ObjectFetcher {
         crate::config::with_thread_options(options, read)
     }
 
-    fn get_as(&self, remote: &Remote, range: ByteRange, document: bool) -> Result<Option<Vec<u8>>> {
-        self.scoped(|| self.get_with_options(remote, range, document))
+    fn get_as(&self, remote: &Remote, range: ByteRange, kind: FetchKind) -> Result<Option<Vec<u8>>> {
+        self.scoped(|| self.get_with_options(remote, range, kind))
     }
 
     /// The client of a request for `remote`, as the fetcher's settings make it.
@@ -1792,7 +1800,7 @@ impl ObjectFetcher {
         client
     }
 
-    fn get_with_options(&self, remote: &Remote, range: ByteRange, document: bool) -> Result<Option<Vec<u8>>> {
+    fn get_with_options(&self, remote: &Remote, range: ByteRange, kind: FetchKind) -> Result<Option<Vec<u8>>> {
         let mut client = self.client(remote);
         let header = match range {
             ByteRange::Whole => None,
@@ -1807,14 +1815,19 @@ impl ObjectFetcher {
             self.other_key.store(true, Ordering::Relaxed);
         }
         client.expected_validator = self.expected_validator.get().cloned();
-        // A cache of size 0 keeps no document, found or missing.
-        let shared =
-            (document && self.options.cache_size > 0 && crate::stac::AssetReadPolicy::current().is_none()).then(|| client.cache_key());
-        if let Some(key) = &shared
-            && let Some(hit) = file_cache().document(key, &client.url)
-        {
-            return Ok(hit.map(|bytes| bytes.to_vec()));
-        }
+        // A cache of size 0 keeps no document, found or missing. Capture the invalidation epoch
+        // under the cache lock before fetching so an overlapping write, delete or `clear_cache`
+        // cannot be undone when this response lands.
+        let shared = if kind == FetchKind::Document && self.options.cache_size > 0 && crate::stac::AssetReadPolicy::current().is_none() {
+            let key = client.cache_key();
+            let cache = file_cache();
+            if let Some(hit) = cache.document(&key, &client.url) {
+                return Ok(hit.map(|bytes| bytes.to_vec()));
+            }
+            Some((key, cache.document_epoch))
+        } else {
+            None
+        };
         let fetched = client.fetch_range(header);
         if client.crossed_origin.load(Ordering::Relaxed) {
             self.crossed_origin.store(true, Ordering::Relaxed);
@@ -1823,20 +1836,28 @@ impl ObjectFetcher {
             return Err(self.record_change(&client.url));
         }
         let fetched = fetched?;
-        if let Some(key) = &shared
+        if let Some((key, epoch)) = &shared
             && !client.crossed_origin.load(Ordering::Relaxed)
         {
             // Decided before the lock is taken, from the settings the key was made of.
             let anonymous = client.headers.is_empty() && !client.s3.as_ref().is_some_and(|auth| auth.creds.is_some());
             let mut cache = file_cache();
-            match fetched.status {
-                200 => {
-                    let source = (key.as_str(), client.response_url.as_str(), false, fetched.validator.as_deref());
-                    cache.store(source, fetched.data.len() as u64, Slot::Whole, fetched.data.as_slice().into(), self.options.cache_size);
+            if cache.document_epoch == *epoch {
+                match fetched.status {
+                    200 => {
+                        let source = (key.as_str(), client.response_url.as_str(), false, fetched.validator.as_deref());
+                        cache.store(
+                            source,
+                            fetched.data.len() as u64,
+                            Slot::Whole,
+                            fetched.data.as_slice().into(),
+                            self.options.cache_size,
+                        );
+                    }
+                    404 => cache.store_missing(key),
+                    403 if anonymous => cache.store_missing(key),
+                    _ => {}
                 }
-                404 => cache.store_missing(key),
-                403 if anonymous => cache.store_missing(key),
-                _ => {}
             }
         }
         if let Some(S3Auth { region: Some(r), discovered: true, .. }) = &client.s3
@@ -1862,6 +1883,13 @@ impl ObjectFetcher {
             (status, _) => Err(Error::Http(format!("{}: unexpected status {status}", redact(&client.url)))),
         }
     }
+}
+
+/// Whether [`ObjectFetcher::get_as`] reads raw object data or a cacheable metadata document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FetchKind {
+    Object,
+    Document,
 }
 
 /// Whether retry warnings are recorded (see [`record_retry_warnings`]).
@@ -2711,17 +2739,28 @@ pub fn clear_cache() {
     cache.missing.clear();
     cache.order.clear();
     cache.bytes = 0;
+    cache.document_epoch = cache.document_epoch.wrapping_add(1);
     CACHE_GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Drops what the process-wide cache holds of an object terrio writes or deletes, under every key
-/// it was read with (any query string, credentials or bucket region), as GDAL forgets its cached
-/// properties of a file it writes: a Zarr store's metadata documents are requested again. An
-/// object of another bucket whose name contains this one's, at the same key, is dropped too.
+/// it was read with (any query string, credentials or bucket region), as GDAL 3.13.3 forgets its
+/// cached properties of a file it writes: a Zarr store's metadata documents are requested again.
+/// For S3 objects, matches the bucket as either the virtual-host prefix (`{bucket}.`) or the path
+/// segment (`/{bucket}/{key}`) so custom endpoints and regions are covered without over-evicting
+/// unrelated hosts.
 pub(crate) fn forget_object(remote: &Remote) {
-    let s3_tail = match remote {
-        Remote::S3(o) => format!("/{}", crate::s3::uri_encode(&o.key, false)),
-        Remote::Url(_) => String::new(),
+    let (s3_tail, s3_path_tail) = match remote {
+        Remote::S3(o) => {
+            let encoded_key = crate::s3::uri_encode(&o.key, false);
+            let encoded_bucket = if crate::s3::valid_bucket(&o.bucket) {
+                std::borrow::Cow::Borrowed(o.bucket.as_str())
+            } else {
+                std::borrow::Cow::Owned(crate::s3::uri_encode(&o.bucket, true))
+            };
+            (format!("/{encoded_key}"), format!("/{encoded_bucket}/{encoded_key}"))
+        }
+        Remote::Url(_) => (String::new(), String::new()),
     };
     let written = |key: &str| {
         let url = key.rsplit_once(' ').map_or(key, |(url, _)| url);
@@ -2731,7 +2770,16 @@ pub(crate) fn forget_object(remote: &Remote) {
                 let u = u.strip_prefix(azure_bearer_prefix()).unwrap_or(u);
                 url == u.split('?').next().unwrap_or(u)
             }
-            Remote::S3(o) => url.ends_with(&s3_tail) && url.contains(o.bucket.as_str()),
+            Remote::S3(o) => {
+                let Some((_, rest)) = url.split_once("://") else { return false };
+                let Some(slash) = rest.find('/') else { return false };
+                let (authority, path) = (&rest[..slash], &rest[slash..]);
+                let virtual_hosted = authority.len() > o.bucket.len()
+                    && authority[..o.bucket.len()].eq_ignore_ascii_case(&o.bucket)
+                    && authority.as_bytes()[o.bucket.len()] == b'.'
+                    && path.ends_with(&s3_tail);
+                virtual_hosted || path.ends_with(&s3_path_tail)
+            }
         }
     };
     let mut cache = file_cache();
@@ -2740,6 +2788,7 @@ pub(crate) fn forget_object(remote: &Remote) {
         cache.forget(&key);
     }
     cache.missing.retain(|key| !written(key));
+    cache.document_epoch = cache.document_epoch.wrapping_add(1);
 }
 
 /// How many times [`clear_cache`] ran: part of the key under which the readers of a remote file
@@ -2782,16 +2831,21 @@ enum Slot {
 struct FileCache {
     files: BTreeMap<String, CachedFile>,
     /// The keys of documents a server answered as missing ([`ObjectFetcher::get_document`]),
-    /// oldest first, at most [`MISSING_MAX`]: GDAL keeps a file's non-existence as well.
+    /// oldest first, at most [`MISSING_MAX`]: GDAL 3.13.3 keeps a file's non-existence as well.
     missing: VecDeque<String>,
     /// The parts stored, oldest first, for eviction.
     order: VecDeque<(String, Slot)>,
     bytes: u64,
+    /// Bumped on every explicit invalidation ([`clear_cache`], [`forget_object`],
+    /// [`ObjectFetcher::forget_document`], [`ObjectFetcher::record_change`]) under the cache lock
+    /// so an in-flight document read that started before an invalidation never populates the cache
+    /// with stale bytes or misses after it.
+    document_epoch: u64,
 }
 
 impl FileCache {
     const fn new() -> Self {
-        Self { files: BTreeMap::new(), missing: VecDeque::new(), order: VecDeque::new(), bytes: 0 }
+        Self { files: BTreeMap::new(), missing: VecDeque::new(), order: VecDeque::new(), bytes: 0, document_epoch: 0 }
     }
 
     /// What the cache holds of a metadata document at `url`, for [`ObjectFetcher::get_document`]:
@@ -4452,15 +4506,79 @@ pub(crate) mod tests {
             "https://bucket.s3.amazonaws.com/a/zarr.json k1",
             "https://bucket.s3.us-west-2.amazonaws.com/a/zarr.json?x=1 k2",
             "http://127.0.0.1:9000/bucket/a/zarr.json k3",
-            "https://bucket.s3.amazonaws.com/a/zarr.json.bak k4",
-            "https://other.s3.amazonaws.com/a/zarr.json k5",
+            "http://127.0.0.1:9000/prefix/bucket/a/zarr.json k4",
+            "https://bucket.s3.amazonaws.com/a/zarr.json.bak k5",
+            "https://other.s3.amazonaws.com/a/zarr.json k6",
+            "https://mybucket.s3.amazonaws.com/a/zarr.json k7",
+            "https://mybucket.example.com/x/a/zarr.json k8",
+            "https://other.example.com/mybucket/a/zarr.json k9",
         ];
         for key in keys {
             file_cache().store_missing(key);
         }
         forget_object(&Remote::S3(crate::s3::S3Object { bucket: "bucket".into(), key: "a/zarr.json".into() }));
         let kept: Vec<String> = file_cache().missing.iter().filter(|k| keys.contains(&k.as_str())).cloned().collect();
-        assert_eq!(kept, keys[3..]);
+        assert_eq!(kept, keys[4..]);
+        clear_cache();
+    }
+
+    #[test]
+    fn in_flight_document_reads_do_not_publish_after_invalidation() {
+        let _serial = cache_test_guard();
+        // Each scenario holds the first GET on the server until an invalidation runs, then lets
+        // the old response finish and checks that the next open re-fetches instead of reusing it.
+        for (name, first_status, first_body, invalidate_all) in [
+            ("write-vs-read", 200u16, b"{\"v\":1}".as_slice(), false),
+            ("create-vs-404", 404u16, b"".as_slice(), false),
+            ("clear-vs-read", 200u16, b"{\"v\":1}".as_slice(), true),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits_srv = hits.clone();
+            let first_body_srv = first_body.to_vec();
+            let server = std::thread::spawn(move || {
+                for n in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        arrived_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        let status_line = if first_status == 200 { "200 OK" } else { "404 Not Found" };
+                        let head =
+                            format!("HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", first_body_srv.len());
+                        stream.write_all(head.as_bytes()).unwrap();
+                        stream.write_all(&first_body_srv).unwrap();
+                    } else {
+                        let body = b"{\"v\":2}";
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        stream.write_all(head.as_bytes()).unwrap();
+                        stream.write_all(body).unwrap();
+                    }
+                }
+            });
+            let remote = Remote::Url(format!("{base}/zarr.json"));
+            let remote_bg = remote.clone();
+            let reader = std::thread::spawn(move || ObjectFetcher::new().get_document(&remote_bg).unwrap());
+            arrived_rx.recv().unwrap();
+            if invalidate_all {
+                clear_cache();
+            } else {
+                forget_object(&remote);
+            }
+            release_tx.send(()).unwrap();
+            let first = reader.join().unwrap();
+            let expected_first = (first_status == 200).then(|| first_body.to_vec());
+            assert_eq!(first, expected_first, "{name}: first response");
+            let second = ObjectFetcher::new().get_document(&remote).unwrap();
+            assert_eq!(second.as_deref(), Some(&b"{\"v\":2}"[..]), "{name}: must re-fetch after invalidation");
+            assert_eq!(hits.load(Ordering::SeqCst), 2, "{name}: expected 2 server requests");
+            server.join().unwrap();
+        }
         clear_cache();
     }
 

@@ -1031,3 +1031,38 @@ fn a_store_missing_at_first_open_is_found_once_written() {
         assert_eq!(terrio::open_raster_lazy(&remote).unwrap().width(), 30, "{name}");
     }
 }
+
+/// A failed root discovery (one root probe returning 404 while the other returns 401) must not
+/// retain provisional root misses: once the failure clears and a store is written, the very next
+/// open finds it immediately (even when the v2 array name differs from the store basename).
+#[test]
+fn failed_root_discovery_does_not_retain_provisional_misses() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, counter) = serve(dir.path().to_path_buf());
+
+    // Case 1: `.zmetadata` returns 404 and `zarr.json` returns 401 -> discovery fails.
+    counter.fail_paths.lock().unwrap().push("demo.zarr/zarr.json".into());
+    let remote_v2 = format!("{url}/demo.zarr");
+    assert!(terrio::open_raster_lazy(&remote_v2).is_err());
+    counter.fail_paths.lock().unwrap().clear();
+    let store_v2 = write_zarr(dir.path(), "demo.zarr", &raster(30, 20, 1), &[]);
+    // Rename the data array so plain-HTTP basename fallback cannot discover it without `.zmetadata`.
+    std::fs::rename(store_v2.join("demo"), store_v2.join("temperature")).unwrap();
+    let meta = std::fs::read_to_string(store_v2.join(".zmetadata")).unwrap().replace("\"demo/", "\"temperature/");
+    std::fs::write(store_v2.join(".zmetadata"), meta).unwrap();
+    counter.take_paths();
+    assert_eq!(terrio::open_raster_lazy(&remote_v2).unwrap().width(), 30);
+    let paths_v2 = counter.take_paths();
+    assert!(paths_v2.iter().any(|p| p == "demo.zarr/.zmetadata"), "must re-request .zmetadata: {paths_v2:?}");
+
+    // Case 2: `.zmetadata` returns 401 and `zarr.json` returns 404 -> discovery fails.
+    counter.fail_paths.lock().unwrap().push("demo3.zarr/.zmetadata".into());
+    let remote_v3 = format!("{url}/demo3.zarr");
+    assert!(terrio::open_raster_lazy(&remote_v3).is_err());
+    counter.fail_paths.lock().unwrap().clear();
+    write_zarr(dir.path(), "demo3.zarr", &raster(30, 20, 1), &[("FORMAT", "ZARR_V3")]);
+    counter.take_paths();
+    assert_eq!(terrio::open_raster_lazy(&remote_v3).unwrap().width(), 30);
+    let paths_v3 = counter.take_paths();
+    assert!(paths_v3.iter().any(|p| p == "demo3.zarr/zarr.json"), "must re-request zarr.json: {paths_v3:?}");
+}

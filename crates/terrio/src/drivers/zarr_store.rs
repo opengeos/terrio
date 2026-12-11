@@ -134,6 +134,13 @@ fn remote_object(base: &RemoteBase, key: &str) -> crate::http::Remote {
     }
 }
 
+/// Whether [`Store::read`] fetches raw object data or a cacheable metadata document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadKind {
+    Data,
+    Document,
+}
+
 impl Store {
     fn new(backend: Backend, name: String) -> Self {
         Self {
@@ -150,13 +157,14 @@ impl Store {
 
     /// Reads a key: `None` when there is no such object.
     pub(crate) fn get(&self, key: &str, range: Range) -> Result<Option<Vec<u8>>> {
-        self.read(key, range, false)
+        self.read(key, range, ReadKind::Data)
     }
 
-    /// [`Store::get`], `document` for a metadata document: on a remote store, one kept from an
-    /// earlier open of the store is not requested again (see `ObjectFetcher::get_document`).
+    /// Reads a key as raw data or as a metadata document. On a remote store, a metadata document
+    /// kept from an earlier open is returned from the process-wide cache without a request (see
+    /// `ObjectFetcher::get_document`).
     #[cfg_attr(not(remote), allow(unused_variables))]
-    fn read(&self, key: &str, range: Range, document: bool) -> Result<Option<Vec<u8>>> {
+    fn read(&self, key: &str, range: Range, kind: ReadKind) -> Result<Option<Vec<u8>>> {
         let local = matches!(self.backend, Backend::Local(_));
         #[cfg(remote)]
         let remote_url = matches!(self.backend, Backend::Remote { base: RemoteBase::Url { .. }, .. });
@@ -214,7 +222,10 @@ impl Store {
                     Range::At(o, l) => ByteRange::At(o, l),
                     Range::Suffix(n) => ByteRange::Suffix(n),
                 };
-                if document { fetcher.get_document(&remote) } else { fetcher.get(&remote, range) }
+                match kind {
+                    ReadKind::Document => fetcher.get_document(&remote),
+                    ReadKind::Data => fetcher.get(&remote, range),
+                }
             }
         }
     }
@@ -291,7 +302,7 @@ impl Store {
         if self.v3 && matches!(key.rsplit('/').next(), Some(".zarray" | ".zattrs" | ".zgroup")) {
             return Ok(None);
         }
-        let v = match self.read(key, Range::Whole, true)? {
+        let v = match self.read(key, Range::Whole, ReadKind::Document)? {
             Some(b) => Some(serde_json::from_slice::<Value>(&b).map_err(|e| {
                 // Not kept for the next open either: the server may answer well once it recovers.
                 self.forget(key);
@@ -338,31 +349,56 @@ impl Store {
     /// stores nearly always have consolidated metadata.
     fn load_consolidated(&mut self, node: &str) -> Result<()> {
         let mut map = HashMap::new();
-        // Both looked for at once: on a remote store, each is a round trip.
+        // Both looked for at once: on a remote store, each is a round trip. Carry both the
+        // caller's thread options and any STAC asset read policy into pool workers so STAC cache
+        // exclusion and consent checks behave identically to the serial path.
         let this = &*self;
-        let options = crate::config::ThreadOptions::capture();
+        let context = crate::stac::AssetReadContext::capture(crate::stac::AssetReadPolicy::current());
         let found = crate::par::map_range(2, |i| {
-            crate::config::with_thread_options(options.clone(), || this.probe([".zmetadata", "zarr.json"][i]))
+            let _scope = context.enter()?;
+            this.probe([".zmetadata", "zarr.json"][i])
         });
         // The first round (the root's documents not fetched yet): the node's `zarr.json` is
         // requested with them. Its result is not used here; the lookups that need it read it later.
         if self.is_sparse() && !node.is_empty() && found.iter().any(Result::is_err) {
             let _ = self.probe(&join_key(node, "zarr.json"));
         }
+        let forget_provisional = |store: &mut Self| {
+            store.keep_misses = false;
+            store.forget(".zmetadata");
+            store.forget("zarr.json");
+            if !node.is_empty() {
+                store.forget(&join_key(node, "zarr.json"));
+            }
+        };
         let mut found = found.into_iter();
-        let v2 = found.next().unwrap_or(Ok(None))?;
+        let v2_res = found.next().unwrap_or(Ok(None));
+        let root_res = found.next().unwrap_or(Ok(None));
+        let v2 = match v2_res {
+            Ok(v) => v,
+            Err(err) => {
+                forget_provisional(self);
+                return Err(err);
+            }
+        };
         // A v2 store's consolidated metadata stands alone: a failed read of the root's
         // `zarr.json` (a transient error, a 403) does not fail it.
-        let root = found.next().unwrap_or(Ok(None));
-        let root = if v2.as_ref().is_some_and(|m| m["metadata"].is_object()) { root.unwrap_or(None) } else { root? };
+        let root = if v2.as_ref().is_some_and(|m| m["metadata"].is_object()) {
+            root_res.unwrap_or(None)
+        } else {
+            match root_res {
+                Ok(v) => v,
+                Err(err) => {
+                    forget_provisional(self);
+                    return Err(err);
+                }
+            }
+        };
         // Neither root document (a store not written yet, or a v2 store without consolidated
         // metadata): no miss of this open is kept, so that an open waiting for a store finds it
         // once it is written.
         if v2.is_none() && root.is_none() {
-            self.keep_misses = false;
-            for key in [".zmetadata".to_string(), "zarr.json".to_string(), join_key(node, "zarr.json")] {
-                self.forget(&key);
-            }
+            forget_provisional(self);
         }
         // Requests saved on a remote store only: a local one looks for every document, as it
         // costs nothing.
@@ -607,5 +643,35 @@ mod tests {
         assert_eq!(node.get("c/0/0", Range::Suffix(3)).unwrap(), Some(vec![7u8; 3]));
         assert_eq!(crate::memfs::COPIED.with(|c| c.get()), 0);
         assert!(crate::memfs::remove_file(&root.join("c/0/0")));
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn parallel_root_probes_honor_stac_asset_read_policy() {
+        let _serial = crate::http::cache_test_guard();
+        let (base, seen) = crate::http::test_routes(vec![(
+            "/stac.zarr/zarr.json".into(),
+            200,
+            Vec::new(),
+            br#"{"zarr_format":3,"node_type":"group"}"#.to_vec(),
+        )]);
+        let loc = crate::vfs::Location::Url(format!("{base}/stac.zarr"));
+        let policy = crate::stac::AssetReadPolicy::for_tests(&base, false);
+        {
+            let _scope = policy.enter().unwrap();
+            // Both root probes (`.zmetadata` 404 and `zarr.json` 200) run through `par::map_range`:
+            // neither may populate or read from the process-wide document cache under STAC.
+            for expected in [2usize, 4] {
+                Node::remote_named(&loc, "").unwrap();
+                assert_eq!(seen.lock().unwrap().len(), expected, "STAC open must re-request both root documents");
+            }
+        }
+        // Outside the STAC scope, the store was never cached during the STAC opens, so the first
+        // plain open fetches both root documents and the second reuses them from cache.
+        Node::remote_named(&loc, "").unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 6);
+        Node::remote_named(&loc, "").unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 6);
+        crate::http::clear_cache();
     }
 }
