@@ -570,6 +570,12 @@ fn write_request_with(
                 Err(e) => eprintln!("terrio: {method} {} -> {e}", redact(&url)),
             }
         }
+        // A request that failed once it may have been sent is counted, as the reads count theirs.
+        if let Err(e) = &result
+            && super::may_have_been_sent(e)
+        {
+            super::record_request(&counted, &name, 0, length);
+        }
         let response = match result {
             Ok(r) => r,
             Err(e) if attempt < options.max_retry && transient(&e) => {
@@ -1370,6 +1376,23 @@ mod tests {
         let name = format!("/vsis3/{bucket}/{key}");
         let by_file = crate::http::fetch_stats_by_file().into_iter().find(|(n, _)| *n == name).map(|(_, s)| s);
         assert_eq!(by_file, expected, "per file");
+    }
+
+    #[test]
+    fn an_upload_whose_connection_closes_unanswered_is_counted() {
+        // The server reads the PUT and its body, then closes: the request counts, with its body
+        // sent and nothing received.
+        let _serial = crate::http::stats_test_guard();
+        let (base, served) = crate::http::tests::serve_raw(b"");
+        let url = format!("{base}/w/a.bin");
+        crate::config::with_options(&[("GDAL_HTTP_MAX_RETRY", "0")], || {
+            assert!(write_request("PUT", &Remote::Url(url.clone()), "", &[], Payload::Bytes(vec![7; 32]), Accept::Success).is_err());
+        });
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        let name = format!("/vsicurl/{url}");
+        let stats =
+            crate::http::fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes, s.sent_bytes));
+        assert_eq!(stats, Some((1, 0, 32)));
     }
 
     #[test]
