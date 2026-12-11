@@ -2203,14 +2203,18 @@ impl Level {
             start[d] = lo;
             shape[d] = hi - lo + 1;
         }
+        // The region's elements: refused before any product of its shape is taken when the
+        // process cannot hold it (two bands far apart span a large region), as the reads below
+        // would refuse it.
+        let n = region_len(a, &shape, allow_big, cancel)?;
         let size = a.data_type.size_bytes();
         let strides: Vec<usize> = (0..nd).map(|d| shape[d + 1..].iter().product()).collect();
         let (xs, ys) = (strides[self.xd], strides[self.yd]);
         // The offset of each band's values in the region read.
         let band_offsets: Vec<usize> =
             indices.iter().map(|i| self.bds.iter().enumerate().map(|(k, &d)| (i[k] - start[d]) * strides[d]).sum()).collect();
-        // Checked by `Level::read`.
-        let len = bands.len() * w.width * w.height;
+        // At most `n` elements a band (the window is in the region), checked by `Level::read`.
+        let len = bands.len().checked_mul(w.width * w.height).ok_or_else(|| bad("a window too large"))?;
         // A region whose elements are the window's values in their order (north up, along rows,
         // the bands one after another as asked, nothing else) is decoded into the values in place
         // rather than into bytes copied into them: one buffer of the window's size, not two.
@@ -2220,13 +2224,14 @@ impl Level {
             && xs == 1
             && ys == w.width
             && band_offsets.iter().enumerate().all(|(k, &o)| o == k * w.width * w.height)
-            && shape.iter().product::<usize>() == len
+            && n == len
         {
-            let n = region_len(a, &shape, allow_big, cancel)?;
             let fill = a.fill_bytes();
             macro_rules! in_place {
                 ($t:ty, $variant:ident) => {{
-                    let value = <$t>::from_le_bytes(fill[..].try_into().unwrap_or_default());
+                    let value = <$t>::from_le_bytes(
+                        fill[..].try_into().map_err(|_| bad(format!("a fill value of {} bytes for elements of {size}", fill.len())))?,
+                    );
                     let mut out: Vec<$t> = crate::dataset::fallible::filled(n, value, "a Zarr window")?;
                     // SAFETY: the `n` elements of `out`, viewed as their bytes: every byte pattern
                     // is an element of a number type, and the target stores them little-endian,
@@ -2249,7 +2254,11 @@ impl Level {
                 DataType::F64 => in_place!(f64, F64),
             });
         }
-        let bytes = read_region_with(a, &start, &shape, requests, allow_big, cancel)?;
+        let mut bytes = Vec::new();
+        if n > 0 {
+            bytes = repeated(&a.fill_bytes(), n, "a Zarr region")?;
+            fill_region(a, &start, &shape, requests, allow_big, cancel, &mut bytes)?;
+        }
         // Rearranged band-major, north-up, from the region's little-endian elements.
         let index = |offset: usize, r: usize, c: usize| {
             let rr = if self.south_up { w.height - 1 - r } else { r };
@@ -3909,6 +3918,23 @@ mod tests {
         assert!(e.contains("zstd: a chunk decompressing to more than 1000 bytes"), "{e}");
         let e = blosc_decompress(&one(999), 1000).unwrap_err().to_string();
         assert!(e.contains("a block decompressing to 999 bytes, 1000 expected"), "{e}");
+        // After frames that failed partway (cut short, or a byte of the block corrupted), the
+        // thread's decoder decodes the next frames to their values.
+        let whole = chunk(&blocks);
+        let first = 20 + 4 * 2 + 4;
+        let corrupted = {
+            let mut src = whole.clone();
+            for b in &mut src[first + 8..] {
+                *b ^= 0x5a;
+            }
+            src
+        };
+        for bad in [&whole[..whole.len() - 7], &corrupted[..]] {
+            assert!(blosc_decompress(bad, 3000).is_err());
+            assert_eq!(blosc_decompress(&whole, 3000).unwrap(), blocks.concat());
+            assert!(zstd_decode(&bad[first..], 3000).is_err());
+            assert_eq!(zstd_decode(&zrip::compress(&blocks[2], 3).unwrap(), 1000).unwrap(), blocks[2]);
+        }
     }
 
     /// Windows whose region is already in the window's order (north up, the bands asked one after
@@ -3946,6 +3972,43 @@ mod tests {
                 assert_eq!(got.raster.data_i16().unwrap(), &expected[..], "window {w:?}, bands {bands:?}");
             }
         }
+        // A NaN fill: the missing band holds NaN read in place ([1, 2]) and rearranged ([2, 1]).
+        let path = dir.path().join("nan.zarr");
+        std::fs::create_dir_all(&path).unwrap();
+        let zarray = r#"{"zarr_format": 2, "shape": [2, 3, 4], "chunks": [1, 3, 4], "dtype": "<f4",
+            "compressor": null, "fill_value": "NaN", "order": "C", "filters": null}"#;
+        std::fs::write(path.join(".zarray"), zarray).unwrap();
+        std::fs::write(path.join("0.0.0"), (0..12).flat_map(|i| (i as f32 * 0.5).to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        let mut r = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
+        for bands in [vec![1, 2], vec![2, 1]] {
+            let got =
+                r.read_window(crate::Window::new(0, 0, 4, 3), &crate::WindowOptions { bands: bands.clone(), overview: None }).unwrap();
+            let v = got.raster.data_f32().unwrap();
+            let (first, second) = v.split_at(12);
+            let (stored, missing) = if bands[0] == 1 { (first, second) } else { (second, first) };
+            assert!(stored.iter().enumerate().all(|(i, x)| *x == i as f32 * 0.5), "{bands:?}: {v:?}");
+            assert!(missing.iter().all(|x| x.is_nan()), "{bands:?}: {v:?}");
+        }
+    }
+
+    /// A window whose region holds more elements than the address space is refused as too large
+    /// before any product of its shape is taken (in 32-bit WebAssembly, two bands far apart of a
+    /// window `Level::read` accepts span such a region).
+    #[test]
+    fn a_window_region_past_the_address_space_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.zarr");
+        std::fs::create_dir_all(&path).unwrap();
+        let side = 1usize << (usize::BITS / 2 + 1);
+        let zarray = format!(
+            r#"{{"zarr_format": 2, "shape": [2, {side}, {side}], "chunks": [1, 1024, 1024], "dtype": "|u1",
+            "compressor": null, "fill_value": 0, "order": "C", "filters": null}}"#
+        );
+        std::fs::write(path.join(".zarray"), zarray).unwrap();
+        let (_, source) = open_node(&Node::local(&path), false).unwrap();
+        let w = crate::Window::new(0, 0, side, side);
+        let e = source.levels[0].read_group(w, &[1, 2], 1, false, None).unwrap_err().to_string();
+        assert!(e.contains("is too large"), "{e}");
     }
 
     /// Blosc's byte shuffle undone in [`blosc_decompress`]: byte `k` of element `e` is byte
