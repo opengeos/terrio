@@ -61,7 +61,10 @@ impl View {
             axis(self.crop.y, self.crop.height, window.y, window.height, vh, self.full_size.1, sh),
         ))
     }
-    fn read_data(&self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
+    fn read_data(&self, level: usize, window: Window, bands: &[usize], cancel: Option<&crate::cancel::Cancellation>) -> Result<RasterData> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let selected = self.map_bands(bands)?;
         let mut source = self.lock()?;
         if window.width == 0 || window.height == 0 {
@@ -74,15 +77,18 @@ impl View {
                 window.width,
                 window.height,
             );
-            return Ok(source.read_window(window, &WindowOptions { bands: selected, overview: level.checked_sub(1) })?.raster.data);
+            return Ok(source
+                .read_window_with_cancel(window, &WindowOptions { bands: selected, overview: level.checked_sub(1) }, cancel)?
+                .raster
+                .data);
         }
         let (cols, rows) = self.overview_coordinates(&source, level, window)?;
         let options = WindowOptions { bands: selected.clone(), overview: Some(level - 1) };
-        if let Some(data) = source.read_sampled(&cols, &rows, &options)? {
+        if let Some(data) = source.read_sampled_with_cancel(&cols, &rows, &options, cancel)? {
             return Ok(data);
         }
         let bounds = sample_bounds(&cols, &rows);
-        let data = source.read_window(bounds, &options)?.raster.data;
+        let data = source.read_window_with_cancel(bounds, &options, cancel)?.raster.data;
         macro_rules! gather { ($($kind:ident),*) => { match data { $(RasterData::$kind(values) => RasterData::$kind(gather_values(&values, bounds, &cols, &rows, selected.len())),)* } }; }
         Ok(gather!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64))
     }
@@ -140,7 +146,25 @@ impl WindowSource for View {
         self.lock().is_ok_and(|source| source.reads_by_window())
     }
     fn read(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
-        self.read_data(level, window, bands)
+        self.read_data(level, window, bands, None)
+    }
+    fn read_with_cancel(
+        &mut self,
+        level: usize,
+        window: Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        self.read_data(level, window, bands, cancel)
+    }
+    fn read_for_resampling_with_cancel(
+        &mut self,
+        level: usize,
+        window: Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        self.read_data(level, window, bands, cancel)
     }
     fn read_mask(&mut self, level: usize, window: Window) -> Result<Option<Vec<u8>>> {
         if !self.mask {
@@ -164,12 +188,30 @@ impl WindowSource for View {
         Ok(source.read_mask(bounds, Some(level - 1))?.map(|values| gather_values(&values, bounds, &cols, &rows, 1)))
     }
     fn read_sampled(&mut self, level: usize, cols: &[usize], rows: &[usize], bands: &[usize]) -> Result<Option<RasterData>> {
+        self.read_sampled_with_cancel(level, cols, rows, bands, None)
+    }
+    fn read_sampled_with_cancel(
+        &mut self,
+        level: usize,
+        cols: &[usize],
+        rows: &[usize],
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<Option<RasterData>> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         if level > 0 && self.crop != Window::full(self.full_size.0, self.full_size.1) {
             return Ok(None);
         }
         let cols: Vec<_> = cols.iter().map(|x| x + if level == 0 { self.crop.x } else { 0 }).collect();
         let rows: Vec<_> = rows.iter().map(|y| y + if level == 0 { self.crop.y } else { 0 }).collect();
-        self.lock()?.read_sampled(&cols, &rows, &WindowOptions { bands: self.map_bands(bands)?, overview: level.checked_sub(1) })
+        self.lock()?.read_sampled_with_cancel(
+            &cols,
+            &rows,
+            &WindowOptions { bands: self.map_bands(bands)?, overview: level.checked_sub(1) },
+            cancel,
+        )
     }
 }
 impl StreamedSource for View {
@@ -180,7 +222,7 @@ impl StreamedSource for View {
         self.lock()?.input_paths()
     }
     fn read_rows(&self, window: Window, bands: &[usize]) -> Result<RasterData> {
-        self.read_data(0, window, bands)
+        self.read_data(0, window, bands, None)
     }
 }
 

@@ -662,3 +662,35 @@ fn recursive_uploads_share_connections() {
     // connections, the rest share one (before: a connection per request).
     assert!(s.connections <= 3, "{} connections for {} requests: {:?}", s.connections, s.log.len(), s.log);
 }
+
+#[test]
+fn cli_info_reads_embedded_geotiff_via_vsisubfile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tif_path = tmp.path().join("inner.tif");
+    let cfg = terrio::raster::RasterConfig {
+        cols: 8,
+        rows: 6,
+        bands: 1,
+        x_min: 0.0,
+        y_min: 0.0,
+        cell_size: 1.0,
+        data_type: terrio::raster::DataType::U8,
+        crs: terrio::crs::SpatialRef::from_epsg(4326).unwrap().to_crs_info(),
+        ..Default::default()
+    };
+    let raster = terrio::raster::Raster::from_data_native(cfg, terrio::raster::RasterData::U8(vec![7u8; 48])).unwrap();
+    terrio::write_raster(&raster, tif_path.to_str().unwrap(), &Default::default()).unwrap();
+    let tif_bytes = std::fs::read(&tif_path).unwrap();
+    let mut blob = vec![b'P'; 512];
+    blob.extend_from_slice(&tif_bytes);
+    blob.extend_from_slice(&[b'S'; 256]);
+    let container = tmp.path().join("container.bin");
+    std::fs::write(&container, &blob).unwrap();
+
+    let subfile = format!("/vsisubfile/512_{},{}", tif_bytes.len(), container.display());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_terrio")).args(["info", "--json", &subfile]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(info["size"], serde_json::json!([8, 6]));
+    assert_eq!(info["bands"].as_array().map(Vec::len), Some(1));
+}

@@ -50,6 +50,9 @@ pub(crate) struct FileDb {
     /// The pages read, in order.
     #[cfg(test)]
     reads: Mutex<Vec<u32>>,
+    /// The pages read that a remote file's cache did not hold: each a request of its own.
+    #[cfg(test)]
+    misses: Mutex<Vec<u32>>,
 }
 
 impl FileDb {
@@ -104,6 +107,8 @@ impl FileDb {
             lookup_path: Mutex::default(),
             #[cfg(test)]
             reads: Mutex::default(),
+            #[cfg(test)]
+            misses: Mutex::default(),
         };
         fn entry(r: &[Value]) -> SchemaEntry {
             let text = |i: usize| r.get(i).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -327,6 +332,10 @@ impl FileDb {
         }
         #[cfg(test)]
         self.reads.lock().map_err(|_| bad("page log lock"))?.push(n);
+        #[cfg(test)]
+        if !self.is_cached(n) {
+            self.misses.lock().map_err(|_| bad("page log lock"))?.push(n);
+        }
         let mut buf = vec![0u8; self.page_size];
         let mut f = self.file.lock().map_err(|_| bad("file lock"))?;
         f.read_exact_at((n as u64 - 1) * self.page_size as u64, &mut buf)?;
@@ -560,6 +569,15 @@ impl Cursor {
                         let at = level.next - 1;
                         fetched = children.len().min(budget);
                         if at >= level.children_fetched {
+                            // The next pages of the level that the loop below reads, fetched
+                            // together: earlier windows may have evicted them, and read one by one
+                            // each would cost a round trip. The loop reads none when this page's
+                            // children fill the budget, otherwise about as many as the budget left
+                            // holds at this page's fanout, and the one it stops at. A page that
+                            // cannot be fetched is left for the scan to report.
+                            let reads = if fetched < budget { 1 + (budget - fetched) / fetched.max(1) } else { 0 };
+                            let sibling_end = level.fetched.min(at + 1 + reads);
+                            let _ = db.prefetch(level.pages.get(at + 1..sibling_end).unwrap_or_default().iter().copied());
                             let mut ahead = children[..fetched].to_vec();
                             let mut end = at + 1;
                             while end < level.fetched && ahead.len() < budget {
@@ -976,6 +994,88 @@ mod tests {
         }
     }
 
+    /// A remote scan of a table with two levels of interior pages fetches together the interior
+    /// pages each window's lookahead reads: those the root's prefetch fetched first have left the
+    /// cache by the later windows (as in a file several times the cache), and read one by one,
+    /// each was a round trip. Here 96 interior pages of 8 leaves each, all fetched with the root,
+    /// under a cache of four windows of 96 leaves: the later windows' lookaheads read 49 evicted
+    /// pages one by one; now 2 pages are read on their own (a window's first interior page).
+    #[cfg(remote)]
+    #[test]
+    fn remote_scans_fetch_the_interior_pages_of_a_window_together() {
+        use crate::drivers::vector::sqlite::varint;
+        const PAGE: usize = 4096;
+        let (parents, leaves_each) = (96usize, 8usize);
+        let pages = 2 + parents * (leaves_each + 1);
+        let mut b = vec![0u8; PAGE * pages];
+        b[..16].copy_from_slice(b"SQLite format 3\0");
+        b[16..18].copy_from_slice(&(PAGE as u16).to_be_bytes());
+        (b[18], b[19], b[21], b[22], b[23]) = (1, 1, 64, 32, 32);
+        b[28..32].copy_from_slice(&(pages as u32).to_be_bytes());
+        b[44..48].copy_from_slice(&4u32.to_be_bytes());
+        b[56..60].copy_from_slice(&1u32.to_be_bytes());
+        b[100] = 0x0d; // page 1: an empty schema
+        // Page `n` of `kind` with `cells` (bytes, written from the middle of the page).
+        let write = |b: &mut [u8], n: usize, kind: u8, cells: &[Vec<u8>]| {
+            let page = (n - 1) * PAGE;
+            b[page] = kind;
+            b[page + 3..page + 5].copy_from_slice(&(cells.len() as u16).to_be_bytes());
+            let first = if kind == 0x05 { 12 } else { 8 };
+            let mut off = PAGE / 2;
+            for (i, cell) in cells.iter().enumerate() {
+                b[page + first + 2 * i..page + first + 2 + 2 * i].copy_from_slice(&(off as u16).to_be_bytes());
+                b[page + off..page + off + cell.len()].copy_from_slice(cell);
+                off += cell.len();
+            }
+        };
+        // An interior page over `children` (page, largest rowid), the last one right-most.
+        let interior = |b: &mut [u8], n: usize, children: &[(u32, i64)]| {
+            let (last, cells) = children.split_last().unwrap();
+            let cells: Vec<Vec<u8>> = cells
+                .iter()
+                .map(|&(child, key)| {
+                    let mut cell = child.to_be_bytes().to_vec();
+                    varint(&mut cell, key as u64);
+                    cell
+                })
+                .collect();
+            write(b, n, 0x05, &cells);
+            b[(n - 1) * PAGE + 8..(n - 1) * PAGE + 12].copy_from_slice(&last.0.to_be_bytes());
+        };
+        // Page 2 is the root; each interior page follows its leaves, as SQLite writes a table.
+        let (mut root, mut rowid) = (Vec::new(), 0i64);
+        for p in 0..parents {
+            let first = 3 + p * (leaves_each + 1);
+            let mut children = Vec::new();
+            for n in first..first + leaves_each {
+                rowid += 1;
+                // A row of a 10-byte payload.
+                let mut cell = Vec::new();
+                varint(&mut cell, 10);
+                varint(&mut cell, rowid as u64);
+                cell.extend([0; 10]);
+                write(&mut b, n, 0x0d, &[cell]);
+                children.push((n as u32, rowid));
+            }
+            interior(&mut b, first + leaves_each, &children);
+            root.push(((first + leaves_each) as u32, rowid));
+        }
+        interior(&mut b, 2, &root);
+        let (base, _) = crate::http::test_server(b);
+        // A prefetch budget of 96 pages, a quarter of the 384 the cache holds.
+        let http = crate::http::HttpOptions { block_size: PAGE as u64, cache_size: 384 * PAGE as u64, ..Default::default() };
+        let remote = crate::http::Remote::Url(format!("{base}/tree.gpkg"));
+        let db = FileDb::open_remote(crate::http::RangeReader::open_with(&remote, http.clone()).unwrap(), &http).unwrap();
+        let mut cursor = db.cursor(2);
+        let mut rowids = Vec::new();
+        while let Some(rows) = cursor.next_leaf(&db).unwrap() {
+            rowids.extend(rows.into_iter().map(|(id, _)| id));
+        }
+        assert_eq!(rowids, (1..=rowid).collect::<Vec<_>>());
+        let misses = db.misses.lock().unwrap().clone();
+        assert!(misses.len() <= 2, "{} pages read alone: {misses:?}", misses.len());
+    }
+
     /// Opens a synthetic 512-byte-page `FileDb` without decoding `sqlite_master` records, so tests
     /// can exercise `Cursor::next_leaf` on raw payloads directly.
     fn open_raw_without_schema(path: &std::path::Path) -> FileDb {
@@ -990,6 +1090,7 @@ mod tests {
             schema: Vec::new(),
             lookup_path: Mutex::default(),
             reads: Mutex::default(),
+            misses: Mutex::default(),
         }
     }
 

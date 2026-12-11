@@ -37,18 +37,24 @@ pub(crate) const BLOCK: usize = 16 * 1024;
 /// message's header (most files repeat their headers), at least this many.
 const HEAD_MIN: usize = 512;
 
-/// The requests of a remote GRIB file: by range, or from the reader that opened it when the
-/// server ignored the range (it then holds the whole file).
+/// The requests of a remote GRIB file (or `/vsisubfile/` byte range): by range, or from the
+/// reader that opened it when the server ignored the range (it then holds the whole slice).
 struct Fetch {
     remote: Remote,
+    base_offset: u64,
+    subfile_len: usize,
     fetcher: std::sync::Arc<ObjectFetcher>,
     reader: std::sync::Mutex<RangeReader>,
 }
 
 impl Fetch {
-    /// `n` bytes at `at`.
+    /// `n` bytes at `at` (relative to `base_offset`).
     fn get(&self, at: usize, n: usize) -> Result<Vec<u8>> {
-        match get(&self.fetcher, &self.remote, at, n) {
+        if at.checked_add(n).is_none_or(|end| end > self.subfile_len) {
+            return Err(Error::InvalidData(format!("bytes {at}+{n}: past end of GRIB file ({} bytes)", self.subfile_len)));
+        }
+        let abs = self.base_offset.checked_add(at as u64).ok_or_else(|| Error::InvalidData("GRIB byte offset overflows u64".into()))?;
+        match get(&self.fetcher, &self.remote, abs, n) {
             Ok(data) => Ok(data),
             // Not read from the open's reader either: the file is another version than its bytes.
             Err(e) if self.fetcher.changed() => Err(e),
@@ -83,9 +89,10 @@ pub(crate) struct Messages {
     fetch: Fetch,
     file_len: usize,
     messages: Vec<Message>,
-    /// Each band: its message, its index among the message's bands, and the points of its grid
-    /// (0 when the grid cannot be read).
-    bands: Vec<(usize, usize, usize)>,
+    /// Each band: its message, its index among the message's bands, the points of its grid (0
+    /// when the grid cannot be read), and whether its values are expected to be Float32
+    /// ([`super::Band::float32`]).
+    bands: Vec<(usize, usize, usize, bool)>,
 }
 
 impl Messages {
@@ -95,7 +102,7 @@ impl Messages {
 
     /// The message of band `i` (from 0) and the band's index in it.
     pub(crate) fn band(&self, i: usize) -> Option<(usize, usize)> {
-        self.bands.get(i).map(|&(m, k, _)| (m, k))
+        self.bands.get(i).map(|&(m, k, _, _)| (m, k))
     }
 
     /// Whether the reader may share its bands with the other readers of the file (see
@@ -115,7 +122,12 @@ impl Messages {
 
     /// The points of the grid of band `i` (from 0): 0 when it cannot be read.
     pub(crate) fn points(&self, i: usize) -> Option<usize> {
-        self.bands.get(i).map(|&(_, _, points)| points)
+        self.bands.get(i).map(|&(_, _, points, _)| points)
+    }
+
+    /// Whether the values of band `i` (from 0) are expected to be Float32.
+    pub(crate) fn float32(&self, i: usize) -> bool {
+        self.bands.get(i).is_some_and(|&(_, _, _, float32)| float32)
     }
 
     /// Message `m`, whole: the start read at open, and the rest.
@@ -131,9 +143,8 @@ impl Messages {
 }
 
 /// `n` bytes at `at`.
-fn get(fetcher: &ObjectFetcher, remote: &Remote, at: usize, n: usize) -> Result<Vec<u8>> {
-    let data =
-        fetcher.get(remote, ByteRange::At(at as u64, n as u64))?.ok_or_else(|| Error::Http(format!("bytes {at}+{n}: the file is gone")))?;
+fn get(fetcher: &ObjectFetcher, remote: &Remote, at: u64, n: usize) -> Result<Vec<u8>> {
+    let data = fetcher.get(remote, ByteRange::At(at, n as u64))?.ok_or_else(|| Error::Http(format!("bytes {at}+{n}: the file is gone")))?;
     if data.len() != n {
         return Err(Error::Http(format!("bytes {at}+{n}: {} bytes received", data.len())));
     }
@@ -145,27 +156,44 @@ fn get(fetcher: &ObjectFetcher, remote: &Remote, at: usize, n: usize) -> Result<
 /// the first bytes of an older version, or the file was replaced during the open) is made again
 /// once, from the new version.
 pub(crate) fn open(remote: &Remote) -> Result<crate::LazyRaster> {
+    open_subfile(remote, 0, None)
+}
+
+/// Opens a `/vsisubfile/` byte range of a remote GRIB file to be read band by band, never
+/// requesting bytes outside `[offset, offset + length)`.
+pub(crate) fn open_subfile(remote: &Remote, offset: u64, length: Option<u64>) -> Result<crate::LazyRaster> {
     let fetcher = std::sync::Arc::new(ObjectFetcher::new());
-    match open_once(remote, fetcher.clone()) {
-        Err(_) if fetcher.changed() => open_once(remote, std::sync::Arc::new(ObjectFetcher::new())),
+    match open_once(remote, offset, length, fetcher.clone()) {
+        Err(_) if fetcher.changed() => open_once(remote, offset, length, std::sync::Arc::new(ObjectFetcher::new())),
         opened => opened,
     }
 }
 
-/// [`open`], once, its requests after the first block sent by `fetcher`, which tells whether the
-/// open failed for a change of the file ([`ObjectFetcher::changed`]).
-fn open_once(remote: &Remote, fetcher: std::sync::Arc<ObjectFetcher>) -> Result<crate::LazyRaster> {
+/// [`open_subfile`], once, its requests after the first block sent by `fetcher`, which tells
+/// whether the open failed for a change of the file ([`ObjectFetcher::changed`]).
+fn open_once(remote: &Remote, offset: u64, length: Option<u64>, fetcher: std::sync::Arc<ObjectFetcher>) -> Result<crate::LazyRaster> {
     let normalize = normalize_units();
     let options = HttpOptions { block_size: BLOCK as u64, ..HttpOptions::from_env() };
-    let mut reader = RangeReader::open_with(remote, options)?;
+    let single = length.filter(|&len| len > 0 && len <= crate::http::SUBFILE_SINGLE_READ);
+    let mut reader =
+        RangeReader::open_subfile_with_first_read(remote, offset, length, options, crate::http::Redirects::for_reads(), None, single)?;
+    // Register keys immediately so `record_change` evicts the exact slice cache entry too.
+    if let Some(key) = reader.cache_key() {
+        fetcher.expect_key(key);
+    }
+    if let Some(key) = reader.slice_cache_key() {
+        fetcher.expect_evict_key(key);
+    }
     // First bytes of two versions (cached blocks of the older one, then fetched blocks of the
     // newer): the open is made again, from the newer version.
     if reader.changed() {
         return Err(fetcher.record_change(&reader.url()));
     }
     let file_len = usize::try_from(reader.len()).map_err(|_| Error::ResourceLimit("remote GRIB file exceeds addressable size".into()))?;
-    // The first block, which opening the reader fetched.
-    let mut first = vec![0u8; BLOCK.min(file_len)];
+    // The first block (or the whole bounded subfile when it fits in one request), which opening
+    // the reader fetched.
+    let first_len = if single.is_some() && file_len <= crate::http::SUBFILE_SINGLE_READ as usize { file_len } else { BLOCK.min(file_len) };
+    let mut first = vec![0u8; first_len];
     reader.read_exact(&mut first)?;
     // Reading it may have fetched blocks the cache did not hold, of a newer version.
     if reader.changed() {
@@ -175,13 +203,11 @@ fn open_once(remote: &Remote, fetcher: std::sync::Arc<ObjectFetcher>) -> Result<
     // band fetched with other settings than the reader's is not shared. They carry the file's
     // validator as the open saw it, and fail when the file changed since: a band of another
     // version is neither read under this header nor shared.
-    if let Some(key) = reader.cache_key() {
-        fetcher.expect_key(key);
-    }
     if let Some(validator) = reader.validator() {
         fetcher.expect_validator(validator);
     }
-    let fetch = Fetch { remote: remote.clone(), fetcher, reader: std::sync::Mutex::new(reader) };
+    let fetch =
+        Fetch { remote: remote.clone(), base_offset: offset, subfile_len: file_len, fetcher, reader: std::sync::Mutex::new(reader) };
     let find = |b: &[u8]| b.windows(8).position(|w| &w[..4] == b"GRIB" && (w[7] == 1 || w[7] == 2));
     // Each message's offset, length and header, held until the dataset's header is built.
     let mut heads: Vec<(usize, usize, Head)> = Vec::new();
@@ -263,7 +289,7 @@ fn open_once(remote: &Remote, fetcher: std::sync::Arc<ObjectFetcher>) -> Result<
             first_grid = found.first().map(Band::grid);
         }
         for (k, band) in found.iter().enumerate() {
-            bands.push((m, k, band.points()));
+            bands.push((m, k, band.points(), band.float32()));
             band_nodata.push(whole.take().unwrap_or_else(|| band.nodata()));
             band_metadata.push(band.metadata());
         }
@@ -301,6 +327,19 @@ mod tests {
 
     fn band_2(r: &mut crate::LazyRaster, w: Window) -> crate::Result<Vec<f64>> {
         Ok(r.read_window(w, &WindowOptions { bands: vec![2], overview: None })?.raster.data.to_f64_vec())
+    }
+
+    /// Catches the error of a remote GRIB file that cannot be read repeating its URL with the
+    /// query, where a signed URL carries its credentials: the file, cut short, is named without it.
+    #[test]
+    fn the_error_of_a_remote_file_names_it_without_its_query() {
+        let _http = crate::http::cache_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let (_, bytes) = super::super::local::tests::grib_file(dir.path(), 8, 8, 1);
+        let (url, _) = crate::http::tests::serve(bytes[..bytes.len() / 2].to_vec(), crate::http::tests::Mode::Ranges);
+        let url = url.replace("/data", "/f.grib2?sig=FAKE-SIGNATURE");
+        let e = crate::LazyRaster::open(&url).expect_err("a cut GRIB file is refused").to_string();
+        assert!(e.contains("/f.grib2?<redacted>: ") && !e.contains("sig=") && !e.contains("FAKE-SIGNATURE"), "{e}");
     }
 
     /// Catches the open readers of a remote file each fetching and decoding a band another of them
@@ -509,5 +548,45 @@ mod tests {
         let before = requests.load(Ordering::SeqCst);
         assert_eq!(band_2(&mut second, w).unwrap(), expected);
         assert_eq!(requests.load(Ordering::SeqCst) - before, 1, "band 2 fetched with the reader's own header");
+    }
+
+    /// `/vsisubfile/OFFSET_LENGTH,/vsicurl/URL` fetches only the selected GRIB message in a single
+    /// bounded range request, and two subfiles of the same length at different offsets do not
+    /// collide in the band block cache.
+    #[test]
+    fn subfile_reads_only_one_message_and_isolates_cache_between_subfiles() {
+        let _http = crate::http::cache_test_guard();
+        let _serial = crate::block_cache::tests::cache_test_guard(64 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (128, 64);
+        let (_, bytes) = super::super::local::tests::grib_file(dir.path(), cols, rows, 3);
+        let spans = super::super::message_spans(&bytes).unwrap();
+        assert_eq!(spans.len(), 3);
+        let whole = super::super::read_bytes(&bytes).unwrap();
+        let w = Window::new(3, 5, 16, 12);
+        let data = &whole.raster.data;
+        let expected_band = |b0: usize| -> Vec<f64> {
+            (w.y..w.y + w.height).flat_map(|r| (w.x..w.x + w.width).map(move |c| data.get_f64(b0 * cols * rows + r * cols + c))).collect()
+        };
+        let (url, requests) = crate::http::tests::serve(bytes, crate::http::tests::Mode::Ranges);
+        let url = url.replace("/data", "/forecast.grib2");
+        let (off1, len1) = spans[0];
+        let (off2, len2) = spans[1];
+        let before = requests.load(Ordering::SeqCst);
+        let mut r2 = crate::LazyRaster::open(&format!("/vsisubfile/{off2}_{len2},/vsicurl/{url}")).unwrap();
+        assert_eq!(r2.band_count(), 1);
+        let vals2 = r2.read_window(w, &WindowOptions { bands: vec![1], overview: None }).unwrap().raster.data.to_f64_vec();
+        assert_eq!(requests.load(Ordering::SeqCst) - before, 1, "bounded subfile opens and reads band 1 in 1 request");
+        assert_eq!(vals2, expected_band(1));
+        // Opening message 1 (same length, different offset) must not return message 2's cached band.
+        let mut r1 = crate::LazyRaster::open(&format!("/vsisubfile/{off1}_{len1},/vsicurl/{url}")).unwrap();
+        assert_eq!(r1.band_count(), 1);
+        let vals1 = r1.read_window(w, &WindowOptions { bands: vec![1], overview: None }).unwrap().raster.data.to_f64_vec();
+        assert_eq!(vals1, expected_band(0));
+        // Omitting `_LENGTH` reads from `off2` to EOF (messages 2 and 3).
+        let mut tail = crate::LazyRaster::open(&format!("/vsisubfile/{off2},/vsicurl/{url}")).unwrap();
+        assert_eq!(tail.band_count(), 2);
+        let tail_b2 = tail.read_window(w, &WindowOptions { bands: vec![2], overview: None }).unwrap().raster.data.to_f64_vec();
+        assert_eq!(tail_b2, expected_band(2));
     }
 }

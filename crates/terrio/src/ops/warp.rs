@@ -45,6 +45,7 @@
 use super::Ct as Transformer;
 use super::overview::OverviewSelection;
 use super::{Grid, Resampling, apply_gt, invert_gt, is_nodata, warp_round};
+use crate::cancel::Cancellation;
 use crate::crs::{SpatialRef, TransformOptions};
 use crate::raster::DataType;
 use crate::raster::RasterData;
@@ -381,9 +382,12 @@ pub struct WarpOptions {
     #[doc(hidden)]
     pub sum_scale: f64,
     /// Reports the warp's progress and can cancel it; `None` (the default) reports nothing.
-    /// On the in-memory path (sources read whole) cancellation takes effect only between sources;
-    /// the windowed and streamed paths cancel between output chunks.
+    /// Cancellation takes effect between sources, between output chunks, and periodically within
+    /// a chunk's output rows.
     pub progress: Option<ProgressCallback>,
+    /// Cooperative cancellation handle (cancel tokens and/or monotonic deadline); `None` by
+    /// default. Checked between sources, between chunks, and across output rows inside each chunk.
+    pub cancel: Option<Cancellation>,
 }
 
 /// A warp progress callback, for [`WarpOptions::progress`]: called with the fraction of the
@@ -409,23 +413,74 @@ impl<F: Fn(f64) -> bool + Send + Sync + 'static> From<F> for ProgressCallback {
     }
 }
 
+/// Minimum wall-clock interval between intra-chunk progress reports, keeping slow chunks
+/// responsive without adding callback overhead to fast ones.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const INTRA_CHUNK_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// A [`ProgressCallback`] with the fraction last reported, so reports never decrease.
 struct Progress {
     callback: ProgressCallback,
     last: std::sync::Mutex<f64>,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    last_report: std::sync::Mutex<std::time::Instant>,
 }
 
 impl Progress {
     fn new(callback: ProgressCallback) -> Self {
-        Self { callback, last: std::sync::Mutex::new(0.0) }
+        Self {
+            callback,
+            last: std::sync::Mutex::new(0.0),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            last_report: std::sync::Mutex::new(std::time::Instant::now()),
+        }
     }
 
     /// Reports `fraction`, clamped to [0, 1] and never below what was reported before;
     /// `false` from the callback cancels with [`Error::Cancelled`].
     fn report(&self, fraction: f64) -> Result<()> {
-        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        *last = last.max(fraction.clamp(0.0, 1.0));
-        if (self.callback.0)(*last) { Ok(()) } else { Err(Error::Cancelled) }
+        let reported = {
+            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+            *last = last.max(fraction.clamp(0.0, 1.0));
+            *last
+        };
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            *self.last_report.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
+        }
+        if (self.callback.0)(reported) { Ok(()) } else { Err(Error::Cancelled) }
+    }
+
+    /// Reports an intermediate intra-chunk fraction once [`INTRA_CHUNK_PROGRESS_INTERVAL`] has
+    /// elapsed since the previous report on native targets (on bare `wasm32-unknown-unknown`
+    /// targets without monotonic timers, reports each batch directly).
+    fn report_intermediate(&self, fraction: f64) -> Result<()> {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let elapsed = self.last_report.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+            if elapsed < INTRA_CHUNK_PROGRESS_INTERVAL {
+                return Ok(());
+            }
+        }
+        self.report(fraction)
+    }
+}
+
+/// Maps a chunk's row completion `(0, 1)` into an outer [`Progress`] range `[base, base + span]`.
+#[derive(Clone, Copy)]
+struct ChunkProgress<'a> {
+    progress: &'a Progress,
+    base: f64,
+    span: f64,
+}
+
+impl ChunkProgress<'_> {
+    fn report_rows(&self, done_rows: usize, total_rows: usize) -> Result<()> {
+        if total_rows == 0 || done_rows >= total_rows {
+            return Ok(());
+        }
+        let fraction = self.base + self.span * (done_rows as f64 / total_rows as f64);
+        self.progress.report_intermediate(fraction)
     }
 }
 
@@ -470,6 +525,7 @@ impl Default for WarpOptions {
             rpc_output_window: false,
             sum_scale: 1.0,
             progress: None,
+            cancel: None,
         }
     }
 }
@@ -1966,6 +2022,7 @@ impl<'a> Plan<'a> {
             src_grid: std::sync::OnceLock::new(),
             poles: std::sync::OnceLock::new(),
             sum_scale: s.sum_scale,
+            seq_accum: false,
         };
         ctx.guessed = !ctx.resident
             && ctx.grid_invariant
@@ -2147,11 +2204,19 @@ fn warp_data_masked(
         None => {}
     }
 
+    let cancel = o.cancel.as_ref().filter(|c| !c.is_empty());
+    if let Some(c) = cancel {
+        c.check()?;
+    }
     let progress = o.progress.as_ref().map(|c| Progress::new(c.clone()));
     if let Some(prog) = &progress {
         prog.report(0.0)?;
     }
+    let n_srcs = p.srcs.len().max(1) as f64;
     for (k, s) in p.srcs.iter().enumerate() {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let t = p.transformer(k)?;
         let (mut ctx, chunks, mut storage) = p.context(k, &t, o, None);
         t.check_policy()?;
@@ -2192,6 +2257,7 @@ fn warp_data_masked(
             out_type,
             first: k == 0 && initial.is_none(),
         };
+        let src_progress = progress.as_ref().map(|prog| ChunkProgress { progress: prog, base: k as f64 / n_srcs, span: 1.0 / n_srcs });
         crate::pixel::with_data!(&sources[k].raster.data, v => {
             let typed: Vec<&[_]> = p.alpha.data_src.iter().map(|&sb| &v[sb * sn..(sb + 1) * sn]).collect();
             let data = SrcData {
@@ -2203,16 +2269,22 @@ fn warp_data_masked(
                 width: s.grid.width,
                 origin: (0, 0),
             };
-            warp_source(&ctx, &chunks, &data, &storage, target);
-        });
+            warp_source(&ctx, &chunks, &data, &storage, target, cancel, src_progress)
+        })?;
         t.check_policy()?;
         // A source warped whole reports the fraction of the sources warped.
         if let Some(prog) = &progress {
             prog.report((k + 1) as f64 / p.srcs.len() as f64)?;
         }
     }
+    if let Some(c) = cancel {
+        c.check()?;
+    }
     if let Some(prog) = &progress {
         prog.report(1.0)?;
+    }
+    if let Some(c) = cancel {
+        c.check()?;
     }
     let mut ds = output_dataset(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
     ds.raster.metadata = p.srcs[0].ds.raster.metadata.iter().filter(|(k, _)| k == "AREA_OR_POINT").cloned().collect();
@@ -2303,6 +2375,18 @@ pub trait WarpSource {
     }
     /// Reads valid raster data for this window and overview, with the requested bands.
     fn read_window(&mut self, window: crate::Window, options: &crate::WindowOptions) -> Result<RasterDataset>;
+    /// Reads valid raster data with cooperative cancellation checked between blocks/chunks.
+    fn read_window_with_cancel(
+        &mut self,
+        window: crate::Window,
+        options: &crate::WindowOptions,
+        cancel: Option<&Cancellation>,
+    ) -> Result<RasterDataset> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        self.read_window(window, options)
+    }
 }
 
 impl WarpSource for crate::LazyRaster {
@@ -2327,6 +2411,14 @@ impl WarpSource for crate::LazyRaster {
     }
     fn read_window(&mut self, window: crate::Window, options: &crate::WindowOptions) -> Result<RasterDataset> {
         crate::LazyRaster::read_window(self, window, options)
+    }
+    fn read_window_with_cancel(
+        &mut self,
+        window: crate::Window,
+        options: &crate::WindowOptions,
+        cancel: Option<&Cancellation>,
+    ) -> Result<RasterDataset> {
+        crate::LazyRaster::read_window_with_cancel(self, window, options, cancel)
     }
 }
 
@@ -2418,6 +2510,9 @@ fn warp_reader_selected(
     let n = grid.width * grid.height;
     let t = p.transformer(0)?;
     let (mut ctx, chunks, mut storage) = p.context(0, &t, o, Some(src_bytes));
+    // Preserve exact sequential tap accumulation when writing directly to typed outputs without
+    // f64 staging so integer pixels match the previous f64-staged `warp_chunks` path bit-for-bit.
+    ctx.seq_accum = true;
     check_sum_chunks(&ctx, &chunks, src_bytes)?;
     let nodata = p.src_nodata(0, o);
     if working.is_some() && nodata.iter().any(Option::is_some) {
@@ -2436,10 +2531,11 @@ fn warp_reader_selected(
     // `read_window` explicitly clears NBITS when that level is full-width.
     let src_header_bits =
         read_options.overview.is_none().then(|| alpha_layout.src_alpha.and_then(|sa| p.srcs[0].ds.band_sample_bits(sa))).flatten();
+    let cancel = o.cancel.as_ref().filter(|c| !c.is_empty());
     // A window of the source in the working type, the validity of its pixels, optional alpha
     // density/validity, shared (cutline/mask/alpha) validity, and whether the source has a dataset mask.
     let mut read = |window: crate::Window| {
-        let mut data = src.read_window(window, &read_options)?;
+        let mut data = src.read_window_with_cancel(window, &read_options, cancel)?;
         let src_type = data.raster.data_type;
         let src_bits = alpha_layout.src_alpha.and_then(|sa| data.band_sample_bits(sa)).or(src_header_bits);
         if let Some(dtype) = working
@@ -2464,6 +2560,9 @@ fn warp_reader_selected(
         let valid = validity(&src_bands, &nodata, unified, combined.as_deref());
         Ok::<_, Error>((data, valid, src_density, alpha_valid, combined, masked))
     };
+    if let Some(c) = cancel {
+        c.check()?;
+    }
     let progress = o.progress.as_ref().map(|c| Progress::new(c.clone()));
     if let Some(p) = &progress {
         p.report(0.0)?;
@@ -2472,12 +2571,20 @@ fn warp_reader_selected(
     let total_pixels = grid.width.max(1) as f64 * grid.height.max(1) as f64;
     let mut done_pixels = 0usize;
     for c in &chunks {
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
+        let chunk_progress = progress.as_ref().map(|p| ChunkProgress {
+            progress: p,
+            base: done_pixels as f64 / total_pixels,
+            span: (c.dw * c.dh) as f64 / total_pixels,
+        });
         let strip = ctx.sum_strip_rows(c);
         if strip < c.sh {
             // A `sum` chunk whose source window's working memory exceeds the limit: the window is
             // read and summed a strip of rows at a time.
             let mut masked = false;
-            let sums = ctx.sum_in_strips(c, strip, &alpha_layout.data_src, |window| {
+            let sums = ctx.sum_in_strips(c, strip, &alpha_layout.data_src, cancel, chunk_progress, |window| {
                 let (data, valid, src_density, alpha_valid, shared_valid, strip_masked) = read(window)?;
                 masked |= strip_masked;
                 Ok(Strip { data, valid, density: src_density, alpha_valid, shared_valid })
@@ -2497,7 +2604,10 @@ fn warp_reader_selected(
                 out_type,
                 first: true,
             };
-            warp_chunks(std::slice::from_ref(c), bands, &storage, target, |c, sink, rows| ctx.store_sum_strips(c, &sums, sink, rows));
+            warp_chunks(std::slice::from_ref(c), bands, &storage, target, cancel, |c, sink, rows| {
+                ctx.store_sum_strips(c, &sums, sink, rows);
+                Ok(())
+            })?;
             done_pixels += c.dw * c.dh;
             if let Some(p) = &progress {
                 p.report(done_pixels as f64 / total_pixels)?;
@@ -2506,6 +2616,9 @@ fn warp_reader_selected(
         }
         let mut c = *c;
         loop {
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
             ctx.missed.store(false, std::sync::atomic::Ordering::Relaxed);
             let (window, valid, src_density, alpha_valid, shared_valid, masked) = read(crate::Window::new(c.sx, c.sy, c.sw, c.sh))?;
             if masked {
@@ -2513,32 +2626,76 @@ fn warp_reader_selected(
                 storage.src_masked = true;
             }
             let sn = c.sw * c.sh;
-            // The chunks partition the output: each finds it at its initial value, so a chunk
-            // warped again overwrites what it wrote.
-            let target = Target {
-                out: &mut out,
-                width: grid.width,
-                n,
-                fill: &fill_data,
-                data_dst: &alpha_layout.data_dst,
-                dst_alpha: alpha_layout.dst_alpha,
-                dst_alpha_bits,
-                out_type,
-                first: true,
-            };
-            crate::pixel::with_data!(&window.raster.data, v => {
-                let typed: Vec<&[_]> = alpha_layout.data_src.iter().map(|&sb| &v[sb * sn..(sb + 1) * sn]).collect();
-                let data = SrcData {
-                    bands: &typed,
-                    valid: &valid,
-                    density: src_density.as_deref(),
-                    alpha_valid: alpha_valid.as_deref(),
-                    shared_valid: shared_valid.as_deref(),
-                    width: c.sw,
-                    origin: (c.sx, c.sy),
+            let direct_same_type = alpha_layout.dst_alpha.is_none()
+                && storage.work_type == out_type
+                && window.raster.data.data_type() == out_type
+                && alpha_layout.data_dst.iter().copied().eq(0..bands);
+            if direct_same_type {
+                let holds_nodata = storage.first_nodata().is_some_and(|nd| is_nodata(warp_round(nd, storage.work_type), nd));
+                let sink = storage.sink(holds_nodata);
+                macro_rules! warp_reader_same_type {
+                    ($($variant:ident),*) => {
+                        match (&window.raster.data, &mut out) {
+                            $(
+                                (RasterData::$variant(v), RasterData::$variant(dst)) => {
+                                    let typed: Vec<&[_]> = alpha_layout.data_src.iter().map(|&sb| &v[sb * sn..(sb + 1) * sn]).collect();
+                                    let data = SrcData {
+                                        bands: &typed,
+                                        valid: &valid,
+                                        density: src_density.as_deref(),
+                                        alpha_valid: alpha_valid.as_deref(),
+                                        shared_valid: shared_valid.as_deref(),
+                                        width: c.sw,
+                                        origin: (c.sx, c.sy),
+                                    };
+                                    let rows = target_chunk_rows(dst, grid.width, n, bands, &c);
+                                    ctx.warp_chunk(&c, &data, &sink, rows, cancel, chunk_progress)?;
+                                    if ctx.missed.load(std::sync::atomic::Ordering::Relaxed) {
+                                        sink.nudged.store(false, std::sync::atomic::Ordering::Relaxed);
+                                        sink.moved_all.store(false, std::sync::atomic::Ordering::Relaxed);
+                                        for (d, band_dst) in dst.chunks_mut(n).take(bands).enumerate() {
+                                            let fill = fill_out[d] as _;
+                                            for r in c.dy..c.dy + c.dh {
+                                                band_dst[r * grid.width + c.dx..r * grid.width + c.dx + c.dw].fill(fill);
+                                            }
+                                        }
+                                    }
+                                }
+                            )*
+                            _ => unreachable!("source and output data types matched"),
+                        }
+                    };
+                }
+                warp_reader_same_type!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64);
+                sink.finish();
+            } else {
+                // The chunks partition the output: each finds it at its initial value, so a chunk
+                // warped again overwrites what it wrote.
+                let target = Target {
+                    out: &mut out,
+                    width: grid.width,
+                    n,
+                    fill: &fill_data,
+                    data_dst: &alpha_layout.data_dst,
+                    dst_alpha: alpha_layout.dst_alpha,
+                    dst_alpha_bits,
+                    out_type,
+                    first: true,
                 };
-                warp_source(&ctx, std::slice::from_ref(&c), &data, &storage, target);
-            });
+                crate::pixel::with_data!(&window.raster.data, v => {
+                    let typed: Vec<&[_]> = alpha_layout.data_src.iter().map(|&sb| &v[sb * sn..(sb + 1) * sn]).collect();
+                    let data = SrcData {
+                        bands: &typed,
+                        valid: &valid,
+                        density: src_density.as_deref(),
+                        alpha_valid: alpha_valid.as_deref(),
+                        shared_valid: shared_valid.as_deref(),
+                        width: c.sw,
+                        origin: (c.sx, c.sy),
+                    };
+                    warp_source(&ctx, std::slice::from_ref(&c), &data, &storage, target, cancel, chunk_progress)
+                })?;
+            }
             match ctx.exact_chunk(&c) {
                 Some(exact) => c = exact,
                 None => break,
@@ -2549,8 +2706,14 @@ fn warp_reader_selected(
             p.report(done_pixels as f64 / total_pixels)?;
         }
     }
+    if let Some(c) = cancel {
+        c.check()?;
+    }
     if let Some(p) = &progress {
         p.report(1.0)?;
+    }
+    if let Some(c) = cancel {
+        c.check()?;
     }
     t.check_policy()?;
     let mut ds = output_dataset(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
@@ -2647,9 +2810,15 @@ fn warp_sources_with_alpha_bits(
         });
         check_sum_budget(need)?;
     }
+    if let Some(c) = &o.cancel {
+        c.check()?;
+    }
     let mut data = Vec::with_capacity(sources.len());
     let mut masks = Vec::with_capacity(sources.len());
     for (k, source) in sources.iter_mut().enumerate() {
+        if let Some(c) = &o.cancel {
+            c.check()?;
+        }
         let (overview, grid) = (overviews[k], p.srcs[k].grid);
         data.push(source.read_window(crate::Window::full(grid.width, grid.height), &crate::WindowOptions { overview, bands: Vec::new() })?);
         masks.push(source_mask(*source, crate::Window::full(grid.width, grid.height), overview)?);
@@ -2751,15 +2920,27 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
         if super::strips::overwrites(path, paths) {
             return Err(Error::InvalidArgument("a VRT cannot replace its source".into()));
         }
+        if let Some(c) = &o.cancel {
+            c.check()?;
+        }
         let progress = o.progress.as_ref().map(|c| Progress::new(c.clone()));
         if let Some(p) = &progress {
             p.report(0.0)?;
         }
         let document = super::vrt::VirtualRaster::warped(&paths[0], o)?;
+        if let Some(c) = &o.cancel {
+            c.check()?;
+        }
         if let Some(p) = &progress {
             p.report(1.0)?;
         }
+        if let Some(c) = &o.cancel {
+            c.check()?;
+        }
         return Ok(crate::memfs::write(std::path::Path::new(path), document.to_xml())?);
+    }
+    if let Some(c) = &o.cancel {
+        c.check()?;
     }
     if paths.is_empty() {
         return Err(Error::InvalidArgument("no source rasters".into()));
@@ -2803,6 +2984,10 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     }
     // Reported before the output file is created, so a callback that cancels at 0 leaves any
     // file already at `path` alone.
+    let cancel = o.cancel.as_ref().filter(|c| !c.is_empty());
+    if let Some(c) = cancel {
+        c.check()?;
+    }
     let progress = o.progress.as_ref().map(|c| Progress::new(c.clone()));
     if let Some(p) = &progress {
         p.report(0.0)?;
@@ -2855,6 +3040,9 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     enum ChunkRead {
         Window(Box<RasterDataset>, Option<Vec<bool>>),
         Summed(SumStrips),
+        /// Deferred to the calling thread when `progress` is set so strip reports obey the
+        /// callback's calling-thread contract.
+        SumByStrips(usize),
     }
     // Shared by the reading thread and, to read a chunk again from its exact window (see
     // `WarpContext::guessed`), the warping one.
@@ -2863,47 +3051,67 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
         let options = crate::WindowOptions { overview, bands: Vec::new() };
         let window = crate::Window::new(c.sx, c.sy, c.sw, c.sh);
         let mut src = src.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok((src.read_window(window, &options)?, source_mask(&mut *src, window, overview)?))
+        Ok((src.read_window_with_cancel(window, &options, cancel)?, source_mask(&mut *src, window, overview)?))
     };
     let alpha_layout = &p.alpha;
     // Only fall back to the base header's NBITS on full-resolution reads; an overview's
     // `read_window` explicitly clears NBITS when that level is full-width.
     let src_header_bits = overview.is_none().then(|| alpha_layout.src_alpha.and_then(|sa| p.srcs[0].ds.band_sample_bits(sa))).flatten();
+    let read_strip = |window: crate::Window| -> Result<Strip> {
+        let options = crate::WindowOptions { overview, bands: Vec::new() };
+        let (data, mask) = {
+            let mut src = src.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let data = src.read_window_with_cancel(window, &options, cancel)?;
+            let mask = source_mask(&mut *src, window, overview)?;
+            (data, mask)
+        };
+        let sn = window.width * window.height;
+        let (src_density, alpha_valid) = match alpha_layout.src_alpha {
+            Some(sa) => {
+                let bits = data.band_sample_bits(sa).or(src_header_bits);
+                let (d, av) = build_src_density_data(&data.raster.data, sa, sn, data.raster.data_type, bits);
+                (d, Some(av))
+            }
+            None => (None, None),
+        };
+        let src_bands: Vec<super::BandView> = alpha_layout.data_src.iter().map(|&sb| super::BandView::of(&data.raster, sb)).collect();
+        let shared_valid = combine_masks(mask, alpha_valid.clone());
+        let valid = validity(&src_bands, &nodata, unified, shared_valid.as_deref());
+        Ok(Strip { data, valid, density: src_density, alpha_valid, shared_valid })
+    };
     // The output rows warped so far, across the pipelined chunks.
     let done_pixels = std::sync::atomic::AtomicU64::new(0);
     let total_pixels = grid.width.max(1) as f64 * grid.height.max(1) as f64;
+    let has_progress = progress.is_some();
     super::strips::pipelined(
         chunks.len(),
         |i| {
+            if let Some(c) = cancel {
+                c.check()?;
+            }
             let c = &chunks[i];
             let strip = ctx.sum_strip_rows(c);
             if strip < c.sh {
-                let options = crate::WindowOptions { overview, bands: Vec::new() };
-                let mut src = src.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let sums = ctx.sum_in_strips(c, strip, &alpha_layout.data_src, |window| {
-                    let data = src.read_window(window, &options)?;
-                    let sn = window.width * window.height;
-                    let (src_density, alpha_valid) = match alpha_layout.src_alpha {
-                        Some(sa) => {
-                            let bits = data.band_sample_bits(sa).or(src_header_bits);
-                            let (d, av) = build_src_density_data(&data.raster.data, sa, sn, data.raster.data_type, bits);
-                            (d, Some(av))
-                        }
-                        None => (None, None),
-                    };
-                    let src_bands: Vec<super::BandView> =
-                        alpha_layout.data_src.iter().map(|&sb| super::BandView::of(&data.raster, sb)).collect();
-                    let shared_valid = combine_masks(source_mask(&mut *src, window, overview)?, alpha_valid.clone());
-                    let valid = validity(&src_bands, &nodata, unified, shared_valid.as_deref());
-                    Ok(Strip { data, valid, density: src_density, alpha_valid, shared_valid })
-                })?;
+                if has_progress {
+                    return Ok(ChunkRead::SumByStrips(strip));
+                }
+                let sums = ctx.sum_in_strips(c, strip, &alpha_layout.data_src, cancel, None, &read_strip)?;
                 return Ok(ChunkRead::Summed(sums));
             }
             let (window, mask) = read_window(c)?;
             Ok(ChunkRead::Window(Box::new(window), mask))
         },
         |i, read| {
+            if let Some(c) = cancel {
+                c.check()?;
+            }
             let mut c = chunks[i];
+            let done_before = done_pixels.load(std::sync::atomic::Ordering::Relaxed);
+            let chunk_progress = progress.as_ref().map(|p| ChunkProgress {
+                progress: p,
+                base: done_before as f64 / total_pixels,
+                span: (c.dw * c.dh) as f64 / total_pixels,
+            });
             // The chunk's part of the output, as `f64`: the output's initial value (the chunks of
             // a source don't overlap), warped.
             let mut staged: Vec<Vec<f64>> = fill_data.iter().map(|fill| vec![*fill; c.dw * c.dh]).collect();
@@ -2916,9 +3124,21 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                     &sink,
                     chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c }),
                 ),
+                ChunkRead::SumByStrips(strip) => {
+                    let sums = ctx.sum_in_strips(&c, strip, &alpha_layout.data_src, cancel, chunk_progress, &read_strip)?;
+                    ctx.store_sum_strips(
+                        &c,
+                        &sums,
+                        &sink,
+                        chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c }),
+                    );
+                }
                 ChunkRead::Window(window, mask) => {
                     let (mut window, mut mask) = (*window, mask);
                     loop {
+                        if let Some(c) = cancel {
+                            c.check()?;
+                        }
                         ctx.missed.store(false, std::sync::atomic::Ordering::Relaxed);
                         let part = chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c });
                         let sn = c.sw * c.sh;
@@ -2945,8 +3165,8 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                                 width: c.sw,
                                 origin: (c.sx, c.sy),
                             };
-                            ctx.warp_chunk(&c, &data, &sink, part);
-                        });
+                            ctx.warp_chunk(&c, &data, &sink, part, cancel, chunk_progress)
+                        })?;
                         let Some(exact) = ctx.exact_chunk(&c) else { break };
                         // Warped again from the initial value, without the first attempt's warnings.
                         c = exact;
@@ -2991,8 +3211,14 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
             write_done(&mut rows, &mut base, upto)
         },
     )?;
+    if let Some(c) = cancel {
+        c.check()?;
+    }
     if let Some(p) = &progress {
         p.report(1.0)?;
+    }
+    if let Some(c) = cancel {
+        c.check()?;
     }
     write_done(&mut rows, &mut base, grid.height)?;
     drop(write_done);
@@ -3359,6 +3585,8 @@ struct WarpContext<'a> {
     /// The full-resolution pixels each source pixel stands for, which a `sum` counts it for: more
     /// than 1 when the source is an overview.
     sum_scale: f64,
+    /// Keep sequential tap accumulation even when writing directly to non-`f64` output types.
+    seq_accum: bool,
 }
 
 /// A source's pixels, or a window of them: `width` columns from the source's pixel `origin`.
@@ -3399,28 +3627,73 @@ struct Target<'a> {
 /// source's chunks don't overlap: the output there is still its initial value), warped, then
 /// stored back. The chunks of a source partition the output (`collect_chunks`), and the values
 /// stored are already rounded to the output type (`Sink::value`), so storing them back is exact.
-fn warp_source<T: crate::pixel::Pixel>(ctx: &WarpContext, chunks: &[Chunk], data: &SrcData<T>, storage: &Storage, t: Target) {
-    warp_chunks(chunks, data.bands.len(), storage, t, |c, sink, rows| {
-        ctx.warp_chunk(c, data, sink, rows);
+fn warp_source<T: crate::pixel::Pixel>(
+    ctx: &WarpContext,
+    chunks: &[Chunk],
+    data: &SrcData<T>,
+    storage: &Storage,
+    t: Target,
+    cancel: Option<&Cancellation>,
+    progress: Option<ChunkProgress<'_>>,
+) -> Result<()> {
+    let total_pixels: f64 = chunks.iter().map(|c| (c.dw * c.dh) as f64).sum::<f64>().max(1.0);
+    let done_pixels = std::cell::Cell::new(0usize);
+    warp_chunks(chunks, data.bands.len(), storage, t, cancel, |c, sink, rows| {
+        let done = done_pixels.get();
+        let cp = progress.map(|p| ChunkProgress {
+            progress: p.progress,
+            base: p.base + p.span * (done as f64 / total_pixels),
+            span: p.span * ((c.dw * c.dh) as f64 / total_pixels),
+        });
+        ctx.warp_chunk(c, data, sink, rows, cancel, cp)?;
+        done_pixels.set(done + c.dw * c.dh);
         if ctx.missed.load(Ordering::Relaxed) {
             // The chunk is warped again from its exact window (see `exact_chunk`): this attempt's
             // nodata warnings are not published.
             sink.nudged.store(false, Ordering::Relaxed);
             sink.moved_all.store(false, Ordering::Relaxed);
         }
-    });
+        Ok(())
+    })
+}
+
+/// Iterates over `stride`-sized row slices of `data`, dispatching to `par::chunks_mut` only when
+/// `parallel` is true so small chunks avoid waking worker threads for microsecond copy loops.
+fn for_each_chunk_row<T: Send>(data: &mut [T], stride: usize, parallel: bool, f: impl Fn(usize, &mut [T]) + Sync + Send) {
+    if parallel {
+        crate::par::chunks_mut(data, stride, f);
+    } else {
+        for (r, row) in data.chunks_mut(stride).enumerate() {
+            f(r, row);
+        }
+    }
 }
 
 /// [`warp_source`], each chunk's part of the output (its rows, `bands` data bands and optional
 /// destination alpha density) warped by `warp`.
-fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, warp: impl Fn(&Chunk, &Sink, Vec<RowOut>)) {
+fn warp_chunks(
+    chunks: &[Chunk],
+    bands: usize,
+    storage: &Storage,
+    t: Target,
+    cancel: Option<&Cancellation>,
+    warp: impl Fn(&Chunk, &Sink, Vec<RowOut>) -> Result<()>,
+) -> Result<()> {
     let (w, n) = (t.width, t.n);
     let mut staged: Vec<Vec<f64>> = vec![Vec::new(); bands];
     let mut staged_density: Option<Vec<f32>> = t.dst_alpha.map(|_| Vec::new());
     let mut initial_density: Option<Vec<f32>> = (t.dst_alpha.is_some() && !t.first).then(Vec::new);
     let inv_alpha_max = (1.0f64 / alpha_max(t.out_type, t.dst_alpha_bits)) as f32;
+    /// Minimum chunk pixel count before `warp_chunks` dispatches staging/unstage copies to the
+    /// parallel pool: smaller chunks (such as 512x128 warped VRT blocks) finish in tens of
+    /// microseconds serially, where waking worker threads only adds contention.
+    const PAR_COPY_MIN_PIXELS: usize = 262_144;
     for c in chunks {
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
         let rows = c.dy..c.dy + c.dh;
+        let par_copy = c.dw.saturating_mul(c.dh) >= PAR_COPY_MIN_PIXELS;
         for (d, part) in staged.iter_mut().enumerate() {
             let db = t.data_dst[d];
             part.clear();
@@ -3428,7 +3701,7 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
             if !t.first {
                 crate::pixel::with_data!(&*t.out, v => {
                     let src = &v[db * n + rows.start * w..db * n + rows.end * w];
-                    crate::par::chunks_mut(part, c.dw, |r, o| {
+                    for_each_chunk_row(part, c.dw, par_copy, |r, o| {
                         for (o, x) in o.iter_mut().zip(&src[r * w + c.dx..r * w + c.dx + c.dw]) {
                             *o = crate::pixel::Pixel::to_f64(*x);
                         }
@@ -3442,7 +3715,7 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
             if !t.first {
                 crate::pixel::with_data!(&*t.out, v => {
                     let src = &v[da * n + rows.start * w..da * n + rows.end * w];
-                    crate::par::chunks_mut(dd, c.dw, |r, o| {
+                    for_each_chunk_row(dd, c.dw, par_copy, |r, o| {
                         for (o, x) in o.iter_mut().zip(&src[r * w + c.dx..r * w + c.dx + c.dw]) {
                             let val = crate::pixel::Pixel::to_f64(*x);
                             *o = if val.is_nan() { 0.0 } else { ((val as f32) * inv_alpha_max).clamp(0.0, 1.0) };
@@ -3463,13 +3736,13 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
             None => false,
         };
         let sink = storage.sink(holds_nodata);
-        warp(c, &sink, chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..*c }));
+        warp(c, &sink, chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..*c }))?;
         sink.finish();
         for (d, part) in staged.iter().enumerate() {
             let db = t.data_dst[d];
             crate::pixel::with_data!(&mut *t.out, v => {
                 let dst = &mut v[db * n + rows.start * w..db * n + rows.end * w];
-                crate::par::chunks_mut(dst, w, |r, o| {
+                for_each_chunk_row(dst, w, par_copy, |r, o| {
                     for (o, x) in o[c.dx..c.dx + c.dw].iter_mut().zip(&part[r * c.dw..(r + 1) * c.dw]) {
                         *o = warp_round(*x, t.out_type) as _;
                     }
@@ -3480,7 +3753,7 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
             crate::pixel::with_data!(&mut *t.out, v => {
                 let dst = &mut v[da * n + rows.start * w..da * n + rows.end * w];
                 if let Some(init) = &initial_density {
-                    crate::par::chunks_mut(dst, w, |r, o| {
+                    for_each_chunk_row(dst, w, par_copy, |r, o| {
                         let base = r * c.dw;
                         for ((o, &d), &init_d) in
                             o[c.dx..c.dx + c.dw].iter_mut().zip(&dd[base..base + c.dw]).zip(&init[base..base + c.dw])
@@ -3491,7 +3764,7 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
                         }
                     });
                 } else {
-                    crate::par::chunks_mut(dst, w, |r, o| {
+                    for_each_chunk_row(dst, w, par_copy, |r, o| {
                         for (o, &d) in o[c.dx..c.dx + c.dw].iter_mut().zip(&dd[r * c.dw..(r + 1) * c.dw]) {
                             *o = dst_density_to_alpha(d, t.out_type, t.dst_alpha_bits) as _;
                         }
@@ -3500,6 +3773,7 @@ fn warp_chunks(chunks: &[Chunk], bands: usize, storage: &Storage, t: Target, war
             });
         }
     }
+    Ok(())
 }
 
 /// What decides how a source's warped values are stored, chunk by chunk (see [`Storage::sink`]).
@@ -3776,6 +4050,19 @@ fn flat_chunk_rows<'a, O>(out: &'a mut [O], written: &'a mut [bool], width: usiz
     }
     for (row, line) in rows.iter_mut().zip(written.chunks_mut(width)) {
         row.written = Some(line);
+    }
+    rows
+}
+
+/// Splits the chunk rectangle `(c.dx..c.dx + c.dw, c.dy..c.dy + c.dh)` of a flat band-sequential
+/// target buffer (`bands * n` values, stride `width`) into rows for direct typed output.
+fn target_chunk_rows<'a, O>(out: &'a mut [O], width: usize, n: usize, bands: usize, c: &Chunk) -> Vec<RowOut<'a, O>> {
+    let mut rows: Vec<RowOut<'a, O>> =
+        (0..c.dh).map(|_| RowOut { bands: Vec::with_capacity(bands), dst_density: None, written: None }).collect();
+    for band in out.chunks_mut(n).take(bands) {
+        for (row, line) in rows.iter_mut().zip(band.chunks_mut(width).skip(c.dy)) {
+            row.bands.push(&mut line[c.dx..c.dx + c.dw]);
+        }
     }
     rows
 }
@@ -4527,7 +4814,8 @@ impl WarpContext<'_> {
             (x0, y0, x1, y1, failed, xs.len(), cut, columns)
         };
         let mut r = run(false);
-        let grid = r.4 > 0;
+        let edge_failed = r.4 > 0;
+        let grid = edge_failed || r.5 < 5;
         if grid {
             // GDAL keeps the bounds of the edge points (its ComputeSourceWindowTransformPoints()
             // only grows them), and counts the grid's failures.
@@ -4540,7 +4828,7 @@ impl WarpContext<'_> {
             return None;
         }
         let (sw, sh) = (self.src_w as f64, self.src_h as f64);
-        if grid {
+        if edge_failed || failed > 0 {
             // GDAL's ComputeSourceWindowStartingFromSource(): the points of a grid over the
             // source that land in the window extend it (where the reverse transformation fails).
             let (gx, gy, gok) = self.src_grid.get_or_init(|| {
@@ -5033,32 +5321,95 @@ impl WarpContext<'_> {
             .collect()
     }
 
-    /// Warps a chunk, its output rows in parallel.
-    fn warp_chunk<T: crate::pixel::Pixel, O: WarpOut>(&self, c: &Chunk, src: &SrcData<T>, sink: &Sink, rows: Vec<RowOut<O>>) {
+    /// Warps a chunk, its output rows in parallel, checking `cancel` across rows and reporting
+    /// intermediate progress on the calling thread when `progress` is given.
+    fn warp_chunk<T: crate::pixel::Pixel, O: WarpOut>(
+        &self,
+        c: &Chunk,
+        src: &SrcData<T>,
+        sink: &Sink,
+        rows: Vec<RowOut<O>>,
+        cancel: Option<&Cancellation>,
+        progress: Option<ChunkProgress<'_>>,
+    ) -> Result<()> {
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
+        let Some(cp) = progress else {
+            self.warp_chunk_rows(c, src, sink, 0, rows, cancel);
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
+            return Ok(());
+        };
+        let total_rows = rows.len();
+        let step = (crate::par::threads() * 4).clamp(4, 32);
+        let mut iter = rows.into_iter();
+        let mut done = 0usize;
+        while done < total_rows {
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
+            let batch: Vec<RowOut<O>> = iter.by_ref().take(step).collect();
+            let count = batch.len();
+            self.warp_chunk_rows(c, src, sink, done, batch, cancel);
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
+            done += count;
+            cp.report_rows(done, total_rows)?;
+        }
+        Ok(())
+    }
+
+    /// Warps a contiguous slice of chunk output rows starting at `row_offset` in parallel.
+    fn warp_chunk_rows<T: crate::pixel::Pixel, O: WarpOut>(
+        &self,
+        c: &Chunk,
+        src: &SrcData<T>,
+        sink: &Sink,
+        row_offset: usize,
+        rows: Vec<RowOut<O>>,
+        cancel: Option<&Cancellation>,
+    ) {
         let (xscale, yscale) = self.scales(c);
         let mut k = Kernel::new(src, *c, xscale, yscale, self.resampling);
         k.periodic_x = self.global_longitude_turn().is_some() && c.sx == 0 && c.sw == self.src_w;
         // GDAL 3.13.3 omits the Lanczos half-valid rejection when alpha is active; GDAL 3.12 keeps it.
         k.has_alpha = (self.src_has_alpha || self.dst_has_alpha) && self.kernel_version == KernelVersion::Gdal313;
+        k.seq_accum = self.seq_accum;
+        let nrows = rows.len();
         if self.resampling == Resampling::Sum {
             // The rows in groups, a few for each thread: a row of corners between two rows of a
             // group is transformed once, for both.
-            let group = crate::par::chunk_len(c.dh, 1);
+            let group = crate::par::chunk_len(nrows, 1);
             let mut rows = rows.into_iter();
-            let groups: Vec<Vec<RowOut<O>>> = (0..c.dh.div_ceil(group)).map(|_| rows.by_ref().take(group).collect()).collect();
+            let groups: Vec<Vec<RowOut<O>>> = (0..nrows.div_ceil(group)).map(|_| rows.by_ref().take(group).collect()).collect();
             crate::par::for_each_owned(groups, |g, outs| {
+                if cancel.is_some_and(Cancellation::is_cancelled) {
+                    return;
+                }
+                let base = row_offset + g * group;
                 let mut batch = CornerBatch::default();
-                let mut top = self.sum_corners(c, g * group, &mut batch);
+                let mut top = self.sum_corners(c, base, &mut batch);
                 for (j, mut out) in outs.into_iter().enumerate() {
-                    let bottom = self.sum_corners(c, g * group + j + 1, &mut batch);
-                    self.warp_sum_row(c, &k, sink, (&top, &bottom), g * group + j, &mut out);
+                    if cancel.is_some_and(Cancellation::is_cancelled) {
+                        break;
+                    }
+                    let bottom = self.sum_corners(c, base + j + 1, &mut batch);
+                    self.warp_sum_row(c, &k, sink, (&top, &bottom), base + j, &mut out);
                     top = bottom;
                 }
             });
             return;
         }
         if self.resampling.is_area_based() {
-            crate::par::for_each_owned(rows, |row, mut out| self.warp_area_row(c, &k, sink, row, &mut out));
+            crate::par::for_each_owned(rows, |local_row, mut out| {
+                if cancel.is_some_and(Cancellation::is_cancelled) {
+                    return;
+                }
+                self.warp_area_row(c, &k, sink, row_offset + local_row, &mut out);
+            });
             return;
         }
         let degenerate = if self.grid_invariant { self.src_w == 1 || self.src_h == 1 } else { c.sw == 1 || c.sh == 1 };
@@ -5066,13 +5417,20 @@ impl WarpContext<'_> {
         if per_pixel_scales && self.scales_from_corners() {
             // Stable kernels take each pixel's scales from its corners: rows in groups, a few for
             // each thread, so a row of corners between two rows of a group is transformed once.
-            let group = crate::par::chunk_len(c.dh, 1);
+            let group = crate::par::chunk_len(nrows, 1);
             let mut rows = rows.into_iter();
-            let groups: Vec<Vec<RowOut<O>>> = (0..c.dh.div_ceil(group)).map(|_| rows.by_ref().take(group).collect()).collect();
+            let groups: Vec<Vec<RowOut<O>>> = (0..nrows.div_ceil(group)).map(|_| rows.by_ref().take(group).collect()).collect();
             crate::par::for_each_owned(groups, |g, outs| {
-                let mut top = self.corner_row(c.dx, c.dy + g * group, c.dw);
+                if cancel.is_some_and(Cancellation::is_cancelled) {
+                    return;
+                }
+                let base = row_offset + g * group;
+                let mut top = self.corner_row(c.dx, c.dy + base, c.dw);
                 for (j, mut out) in outs.into_iter().enumerate() {
-                    let row = g * group + j;
+                    if cancel.is_some_and(Cancellation::is_cancelled) {
+                        break;
+                    }
+                    let row = base + j;
                     let bottom = self.corner_row(c.dx, c.dy + row + 1, c.dw);
                     let scales = self.scales_between(c.dx, c.dy + row, c.dw, &top, &bottom);
                     self.warp_row(c, &k, sink, row, Some(scales), &mut out);
@@ -5081,7 +5439,11 @@ impl WarpContext<'_> {
             });
             return;
         }
-        crate::par::for_each_owned(rows, |row, mut out| {
+        crate::par::for_each_owned(rows, |local_row, mut out| {
+            if cancel.is_some_and(Cancellation::is_cancelled) {
+                return;
+            }
+            let row = row_offset + local_row;
             let scales = per_pixel_scales.then(|| self.pixel_scales_row(c.dx, c.dy + row, c.dw));
             self.warp_row(c, &k, sink, row, scales, &mut out)
         });
@@ -5267,6 +5629,7 @@ impl WarpContext<'_> {
                     local = Kernel::new(k.src, *c, scales[i].0, scales[i].1, self.resampling);
                     local.periodic_x = k.periodic_x;
                     local.has_alpha = k.has_alpha;
+                    local.seq_accum = k.seq_accum;
                     &local
                 } else {
                     k
@@ -5360,6 +5723,7 @@ impl WarpContext<'_> {
                 local = Kernel::new(k.src, *c, scales[i].0, scales[i].1, self.resampling);
                 local.periodic_x = k.periodic_x;
                 local.has_alpha = k.has_alpha;
+                local.seq_accum = k.seq_accum;
                 &local
             } else {
                 k
@@ -6066,24 +6430,60 @@ impl WarpContext<'_> {
         c: &Chunk,
         strip: usize,
         data_src: &[usize],
+        cancel: Option<&Cancellation>,
+        progress: Option<ChunkProgress<'_>>,
         mut read: impl FnMut(crate::Window) -> Result<Strip>,
     ) -> Result<SumStrips> {
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
         let mut sums = self.sum_strips(c);
         let window = |r0: usize| crate::Window::new(c.sx, c.sy + r0, c.sw, strip.min(c.sh - r0));
         let (mut r0, mut current) = (0, read(window(0))?);
         loop {
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
             let rows = (r0, r0 + strip.min(c.sh - r0));
             if rows.1 == c.sh {
-                self.add_strip(c, &current, data_src, rows, &mut sums);
+                self.add_strip(c, &current, data_src, rows, &mut sums, cancel);
+                if let Some(cancel) = cancel {
+                    cancel.check()?;
+                }
                 return Ok(sums);
             }
-            let next = alongside(|| self.add_strip(c, &current, data_src, rows, &mut sums), || read(window(rows.1)))?;
+            let next = alongside(
+                || self.add_strip(c, &current, data_src, rows, &mut sums, cancel),
+                || {
+                    if let Some(cancel) = cancel {
+                        cancel.check()?;
+                    }
+                    read(window(rows.1))
+                },
+            )?;
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
+            if let Some(cp) = progress {
+                cp.report_rows(rows.1, c.sh)?;
+            }
             (r0, current) = (rows.1, next);
         }
     }
 
     /// Adds a strip of a `sum` chunk's source window, its rows `rows`, to the chunk's sums.
-    fn add_strip(&self, c: &Chunk, strip: &Strip, data_src: &[usize], rows: (usize, usize), sums: &mut SumStrips) {
+    fn add_strip(
+        &self,
+        c: &Chunk,
+        strip: &Strip,
+        data_src: &[usize],
+        rows: (usize, usize),
+        sums: &mut SumStrips,
+        cancel: Option<&Cancellation>,
+    ) {
+        if cancel.is_some_and(Cancellation::is_cancelled) {
+            return;
+        }
         let sn = c.sw * (rows.1 - rows.0);
         crate::pixel::with_data!(&strip.data.raster.data, v => {
             let typed: Vec<&[_]> = data_src.iter().map(|&sb| &v[sb * sn..(sb + 1) * sn]).collect();
@@ -6096,18 +6496,28 @@ impl WarpContext<'_> {
                 width: c.sw,
                 origin: (c.sx, c.sy + rows.0),
             };
-            self.add_sum_strip(c, &part, rows, sums);
+            self.add_sum_strip(c, &part, rows, sums, cancel);
         });
     }
 
     /// Adds the rows `rows` of a `sum` chunk's source window, whose pixels `src` holds, to the
     /// sums of the chunk's pixels: each pixel's sums get the rows of its footprint in the same
     /// order as from the whole window, so that summed a strip at a time, they are the same.
-    fn add_sum_strip<T: crate::pixel::Pixel>(&self, c: &Chunk, src: &SrcData<T>, rows: (usize, usize), strips: &mut SumStrips) {
+    fn add_sum_strip<T: crate::pixel::Pixel>(
+        &self,
+        c: &Chunk,
+        src: &SrcData<T>,
+        rows: (usize, usize),
+        strips: &mut SumStrips,
+        cancel: Option<&Cancellation>,
+    ) {
         let k = Kernel::new(src, *c, 1.0, 1.0, self.resampling);
         if let Some(dens) = &mut strips.density {
             let pixels: Vec<_> = strips.footprints.iter().zip(strips.sums.chunks_mut(self.bands)).zip(dens.iter_mut()).collect();
             crate::par::for_each_owned(pixels, |_, ((footprint, sums), dacc)| {
+                if cancel.is_some_and(Cancellation::is_cancelled) {
+                    return;
+                }
                 if let Some(f) = footprint {
                     let rows = (f.rows.0.max(rows.0), f.rows.1.min(rows.1));
                     if rows.0 < rows.1 {
@@ -6121,6 +6531,9 @@ impl WarpContext<'_> {
         }
         let pixels: Vec<_> = strips.footprints.iter().zip(strips.sums.chunks_mut(self.bands)).collect();
         crate::par::for_each_owned(pixels, |_, (footprint, sums)| {
+            if cancel.is_some_and(Cancellation::is_cancelled) {
+                return;
+            }
             if let Some(f) = footprint {
                 let rows = (f.rows.0.max(rows.0), f.rows.1.min(rows.1));
                 if rows.0 < rows.1 {
@@ -6879,6 +7292,8 @@ struct Kernel<'a, T> {
     /// Whether source or destination alpha is active (in GDAL 3.13.3, Lanczos then runs
     /// `GWKResample` instead of `GWKResampleOptimizedLanczos`).
     has_alpha: bool,
+    /// Preserve sequential tap accumulation even for non-`f64` outputs.
+    seq_accum: bool,
 }
 
 /// First tap offset of [`Kernel::general`] along an axis of reach `reach` and scale `scale`.
@@ -6903,7 +7318,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         let xr = if xscale < 1.0 { ceil_i(radius as f64 / xscale) } else { radius as i64 };
         let yr = if yscale < 1.0 { ceil_i(radius as f64 / yscale) } else { radius as i64 };
         let init = (general_init_offset(method, xr, xscale), general_init_offset(method, yr, yscale));
-        Self { src, win, xscale, yscale, method, reach: (xr, yr), init, periodic_x: false, has_alpha: false }
+        Self { src, win, xscale, yscale, method, reach: (xr, yr), init, periodic_x: false, has_alpha: false, seq_accum: false }
     }
 
     #[inline]
@@ -7262,7 +7677,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         let cx = weights(sx - 0.5 - ix as f64);
         let cy = weights(sy - 0.5 - iy as f64);
         let direct = sink.direct_out::<O>();
-        let split = T::ALWAYS_FINITE && T::SIZE <= 4 && O::DATA_TYPE != DataType::F64;
+        let split = !self.seq_accum && T::ALWAYS_FINITE && T::SIZE <= 4 && O::DATA_TYPE != DataType::F64;
         if !self.periodic_x {
             let stride = self.src.width;
             let base = self.index((ix - 1) as usize, (iy - 1) as usize);
@@ -7445,7 +7860,7 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         // non-f64 outputs (where >20 bits of spare f64 significand prevent overflow/cancellation);
         // float, 64-bit integer, and f64-output paths keep exact sequential order matching
         // `Kernel::general_with` and GDAL bit for bit.
-        let split = T::ALWAYS_FINITE && T::SIZE <= 4 && O::DATA_TYPE != DataType::F64;
+        let split = !self.seq_accum && T::ALWAYS_FINITE && T::SIZE <= 4 && O::DATA_TYPE != DataType::F64;
         if !split {
             for (b, o) in bands.iter_mut().enumerate() {
                 let win = &self.src.bands[b][base..base + span];
@@ -8158,6 +8573,9 @@ pub struct RegionWarp {
     grid_invariant: bool,
     periodic_longitude: bool,
     sum_scale: f64,
+    source_extra: Option<usize>,
+    sample_all: bool,
+    resolve_working_type: bool,
     /// The last source window [`RegionWarp::source_window`] computed, with the region and
     /// destination grid it was computed for, so that [`RegionWarp::warp`] reuses it instead of
     /// transforming the region's pixels again: one region at a time, the last one asked for.
@@ -8211,6 +8629,28 @@ impl RegionWarp {
     pub fn with_sum_scale(mut self, scale: f64) -> Self {
         self.clear_window_cache();
         self.sum_scale = scale;
+        self
+    }
+
+    /// Adds extra source pixels around each region's source window (`SOURCE_EXTRA`).
+    pub fn with_source_extra(mut self, extra: Option<usize>) -> Self {
+        self.clear_window_cache();
+        self.source_extra = extra;
+        self
+    }
+
+    /// Samples every point along each region's edges when computing its source window
+    /// (`SAMPLE_STEPS=ALL`).
+    pub fn with_sample_steps_all(mut self, enabled: bool) -> Self {
+        self.clear_window_cache();
+        self.sample_all = enabled;
+        self
+    }
+
+    /// Resolves GDAL's working data type from the source and output types and nodata values,
+    /// and keeps multi-band nodata avoidance chunk-independent, matching [`warp`].
+    pub fn with_resolved_working_type(mut self, enabled: bool) -> Self {
+        self.resolve_working_type = enabled;
         self
     }
 
@@ -8275,6 +8715,9 @@ impl RegionWarp {
             grid_invariant: grid_invariant_configured(),
             periodic_longitude: true,
             sum_scale: 1.0,
+            source_extra: None,
+            sample_all: false,
+            resolve_working_type: false,
             window_cache: std::sync::Mutex::new(None),
         })
     }
@@ -8313,6 +8756,9 @@ impl RegionWarp {
             grid_invariant: grid_invariant_configured(),
             periodic_longitude: true,
             sum_scale: 1.0,
+            source_extra: None,
+            sample_all: false,
+            resolve_working_type: false,
             window_cache: std::sync::Mutex::new(None),
         })
     }
@@ -8358,11 +8804,18 @@ impl RegionWarp {
             grid_invariant: grid_invariant_configured(),
             periodic_longitude: true,
             sum_scale: 1.0,
+            source_extra: None,
+            sample_all: false,
+            resolve_working_type: false,
             window_cache: std::sync::Mutex::new(None),
         })
     }
 
     fn context(&self) -> WarpContext<'_> {
+        self.context_for(&self.src_nodata)
+    }
+
+    fn context_for(&self, src_nodata: &[Option<f64>]) -> WarpContext<'_> {
         WarpContext {
             t: &self.t,
             approx: Approx { base: &self.t, max_error: self.error_threshold, check_aliasing: self.grid_invariant },
@@ -8374,10 +8827,10 @@ impl RegionWarp {
             resident: false,
             guessed: false,
             missed: std::sync::atomic::AtomicBool::new(false),
-            bands: self.src_nodata.len(),
+            bands: src_nodata.len(),
             out_bits: self.out_type.size_bytes() * 8,
-            source_bits: self.out_type.size_bytes() * self.src_nodata.len() * 8,
-            src_has_nodata: self.src_nodata.iter().any(Option::is_some),
+            source_bits: self.out_type.size_bytes() * src_nodata.len() * 8,
+            src_has_nodata: src_nodata.iter().any(Option::is_some),
             src_has_alpha: false,
             dst_has_alpha: false,
             // A warped VRT's validity is unified (rasterio's UNIFIED_SRC_NODATA=YES, see
@@ -8389,12 +8842,12 @@ impl RegionWarp {
             kernel_version: self.kernel_version,
             grid_invariant: self.grid_invariant,
             periodic_longitude: self.periodic_longitude,
-            // GDAL's defaults: no SOURCE_EXTRA, SAMPLE_STEPS not ALL.
-            source_extra: None,
-            sample_all: false,
+            source_extra: self.source_extra,
+            sample_all: self.sample_all,
             src_grid: std::sync::OnceLock::new(),
             poles: std::sync::OnceLock::new(),
             sum_scale: self.sum_scale,
+            seq_accum: self.resolve_working_type,
         }
     }
 
@@ -8464,7 +8917,75 @@ impl RegionWarp {
         init: f64,
         padded_scale: bool,
     ) -> Result<(RasterData, Vec<bool>)> {
+        self.warp_bands_with_progress(region, window, data, mask, &self.src_nodata, init, padded_scale, None, None)
+    }
+
+    /// As [`RegionWarp::warp`], with cooperative cancellation and optional intermediate row
+    /// progress reporting in `(0.0, 1.0)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn warp_with_progress<'a>(
+        &self,
+        region: (usize, usize, usize, usize),
+        window: (usize, usize, usize, usize),
+        data: impl Into<RasterDataRef<'a>>,
+        mask: Option<&[bool]>,
+        init: f64,
+        padded_scale: bool,
+        cancel: Option<&Cancellation>,
+        progress: Option<&ProgressCallback>,
+    ) -> Result<(RasterData, Vec<bool>)> {
+        self.warp_bands_with_progress(region, window, data, mask, &self.src_nodata, init, padded_scale, cancel, progress)
+    }
+
+    /// As [`RegionWarp::warp`], warping a subset of bands whose per-band source nodata values are
+    /// given by `src_nodata` while reusing this warper's transformer and cached source window.
+    ///
+    /// Destination mask decisions (`runs_without_masks`) still use the full band count configured
+    /// at construction (`self.src_nodata.len()`) so subset warps match full-band warps when bands
+    /// are independent. Subset warps (`src_nodata.len() != self.src_nodata.len()`) reject unified
+    /// masking or resolved-working-type mode combined with `dst_nodata`, where full-band warps
+    /// apply `avoid_all_nodata` across every band and cannot be reproduced from a subset alone.
+    #[allow(clippy::too_many_arguments)]
+    pub fn warp_bands<'a>(
+        &self,
+        region: (usize, usize, usize, usize),
+        window: (usize, usize, usize, usize),
+        data: impl Into<RasterDataRef<'a>>,
+        mask: Option<&[bool]>,
+        src_nodata: &[Option<f64>],
+        init: f64,
+        padded_scale: bool,
+    ) -> Result<(RasterData, Vec<bool>)> {
+        self.warp_bands_with_progress(region, window, data, mask, src_nodata, init, padded_scale, None, None)
+    }
+
+    /// As [`RegionWarp::warp_bands`], with cooperative cancellation and optional intermediate row
+    /// progress reporting.
+    ///
+    /// `cancel`, when given, is checked before allocating output buffers and across output rows;
+    /// `progress`, when given, receives intermediate fractions in `(0.0, 1.0)` on the calling
+    /// thread as row batches finish, and returning `false` cancels with [`Error::Cancelled`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn warp_bands_with_progress<'a>(
+        &self,
+        region: (usize, usize, usize, usize),
+        window: (usize, usize, usize, usize),
+        data: impl Into<RasterDataRef<'a>>,
+        mask: Option<&[bool]>,
+        src_nodata: &[Option<f64>],
+        init: f64,
+        padded_scale: bool,
+        cancel: Option<&Cancellation>,
+        progress: Option<&ProgressCallback>,
+    ) -> Result<(RasterData, Vec<bool>)> {
+        let cancel = cancel.filter(|c| !c.is_empty());
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let data = data.into();
+        if src_nodata.is_empty() {
+            return Err(Error::InvalidArgument("no bands to warp".into()));
+        }
         if !(self.sum_scale.is_finite() && self.sum_scale > 0.0) {
             return Err(Error::InvalidArgument(format!("the sum scale must be a positive number, not {}", self.sum_scale)));
         }
@@ -8476,12 +8997,21 @@ impl RegionWarp {
         if dw == 0 || dh == 0 {
             return Ok((RasterData::new_filled(self.out_type, 0, 0.0), Vec::new()));
         }
-        let bands = self.src_nodata.len();
+        let bands = src_nodata.len();
         let n = dw * dh;
         let fill = warp_round(init, self.out_type);
         let mut out = RasterData::new_filled(self.out_type, n * bands, fill);
         let mut written = vec![false; n];
-        let mut ctx = self.context();
+        let effective_nodata;
+        let src_nodata = if self.resolve_working_type {
+            effective_nodata = usable_src_nodata(src_nodata.to_vec(), data.data_type());
+            effective_nodata.as_slice()
+        } else {
+            src_nodata
+        };
+        let mut ctx = self.context_for(src_nodata);
+        let prog = progress.map(|cb| Progress::new(cb.clone()));
+        let chunk_progress = prog.as_ref().map(|p| ChunkProgress { progress: p, base: 0.0, span: 1.0 });
         if let Some((sx, sy, sw, sh, _, raw_w, raw_h)) = self.source_window_full(&ctx, region)
             && sw > 0
             && sh > 0
@@ -8493,28 +9023,60 @@ impl RegionWarp {
             if data.len() != sn * bands || mask.is_some_and(|m| m.len() != sn) {
                 return Err(Error::InvalidArgument("the source window's pixels do not match its size".into()));
             }
-            let (valid, unified) = self.validity(data, sn, mask);
+            let (valid, unified) = self.validity_for(data, sn, mask, src_nodata);
+            if bands != self.src_nodata.len() && self.dst_nodata.is_some() && (unified || self.resolve_working_type) {
+                return Err(Error::InvalidArgument(
+                    "subset band warps cannot combine coupled multi-band nodata avoidance with destination nodata".into(),
+                ));
+            }
             ctx.unified_center = unified;
             let (raw_w, raw_h) = if padded_scale { (sw as f64, sh as f64) } else { (raw_w, raw_h) };
             let chunk = Chunk { dx, dy, dw, dh, sx, sy, sw, sh, raw_w, raw_h };
-            let src_masked = valid.iter().any(Option::is_some);
-            // A warped VRT's bands are of its working type (rasterio sets it to the VRT's type).
+            let (work_type, src_masked, holds_nodata, avoid_nodata, avoid_all_nodata) = if self.resolve_working_type {
+                let work_type = working_type(self.kernel_version, self.out_type, data.data_type(), src_nodata, &[self.dst_nodata]);
+                let src_masked = valid.iter().any(Option::is_some) || src_nodata.iter().any(Option::is_some);
+                let holds_nodata = self.dst_nodata.is_some_and(|nd| is_nodata(warp_round(init, work_type), nd));
+                let unified_multiband = bands > 1;
+                (work_type, src_masked, holds_nodata, unified_multiband.then_some(false), unified_multiband)
+            } else {
+                let src_masked = valid.iter().any(Option::is_some);
+                let holds_nodata = self.dst_nodata.is_some_and(|nd| is_nodata(warp_round(init, self.out_type), nd));
+                // As `Warp::context`: GDAL 3.12.2 moves only a pixel whose every band is at nodata.
+                // For a band subset without unified masking, keep the full band count's
+                // `runs_without_masks` decision so subset warps match full-band warps.
+                let avoid_nodata = if bands > 1 && unified {
+                    Some(false)
+                } else if bands != self.src_nodata.len() && self.dst_nodata.is_some() {
+                    let no_masks = runs_without_masks(
+                        self.out_type,
+                        self.resampling,
+                        self.dst_nodata,
+                        self.src_nodata.len(),
+                        holds_nodata,
+                        src_masked,
+                    );
+                    Some(!no_masks)
+                } else {
+                    None
+                };
+                (self.out_type, src_masked, holds_nodata, avoid_nodata, bands > 1 && unified)
+            };
+            // A warped VRT's bands are of its working type (rasterio sets it to the VRT's type);
+            // `reproject` resolves the working type from source, output, and nodata values.
             let storage = Storage {
-                work_type: self.out_type,
+                work_type,
                 out_type: self.out_type,
                 dst_nodata: vec![self.dst_nodata],
                 resampling: self.resampling,
                 bands,
                 src_masked,
-                // As `Warp::context`: GDAL 3.12.2 moves only a pixel whose every band is at nodata.
-                avoid_nodata: (bands > 1 && unified).then_some(false),
-                avoid_all_nodata: bands > 1 && unified,
+                avoid_nodata,
+                avoid_all_nodata,
             };
-            let mut sink = storage.sink(self.dst_nodata.is_some_and(|nd| is_nodata(warp_round(init, self.out_type), nd)));
-            // The working type here is the output type, not the source's: nearest values of
-            // another type are still rounded and clamped by `Sink::value`.
-            sink.keeps_source_values &= data.data_type() == self.out_type;
-            if data.data_type() == self.out_type {
+            let mut sink = storage.sink(holds_nodata);
+            // Nearest values of another type or working type are still rounded and clamped by `Sink::value`.
+            sink.keeps_source_values &= data.data_type() == self.out_type && work_type == self.out_type;
+            if data.data_type() == self.out_type && work_type == self.out_type {
                 // Write directly into `out` in its own type, skipping an `f64` staging buffer and
                 // second conversion pass.
                 macro_rules! warp_same_type {
@@ -8533,7 +9095,7 @@ impl RegionWarp {
                                         origin: (sx, sy),
                                     };
                                     let rows = flat_chunk_rows(dst, &mut written, dw, dh, bands);
-                                    ctx.warp_chunk(&chunk, &src, &sink, rows);
+                                    ctx.warp_chunk(&chunk, &src, &sink, rows, cancel, chunk_progress)?;
                                 }
                             )*
                             _ => unreachable!("source and output data types matched"),
@@ -8554,8 +9116,15 @@ impl RegionWarp {
                         width: sw,
                         origin: (sx, sy),
                     };
-                    ctx.warp_chunk(&chunk, &src, &sink, chunk_rows(&mut staged, None, Some(&mut written), dw, &Chunk { dx: 0, dy: 0, ..chunk }));
-                });
+                    ctx.warp_chunk(
+                        &chunk,
+                        &src,
+                        &sink,
+                        chunk_rows(&mut staged, None, Some(&mut written), dw, &Chunk { dx: 0, dy: 0, ..chunk }),
+                        cancel,
+                        chunk_progress,
+                    )
+                })?;
                 crate::pixel::with_data!(&mut out, v => {
                     for (b, band) in staged.iter().enumerate() {
                         for (o, x) in v[b * n..(b + 1) * n].iter_mut().zip(band) {
@@ -8576,27 +9145,46 @@ impl RegionWarp {
     /// with several bands, as rasterio sets `UNIFIED_SRC_NODATA=YES`, only the unified mask,
     /// valid where any band is (so a band valid everywhere makes every pixel valid, and a band's
     /// own nodata values are warped where another band is valid). Without nodata values, `mask`.
-    fn validity(&self, data: RasterDataRef<'_>, sn: usize, mask: Option<&[bool]>) -> (Vec<Option<Vec<bool>>>, bool) {
-        let bands = self.src_nodata.len();
-        if self.src_nodata.iter().all(Option::is_none) {
+    fn validity_for(
+        &self,
+        data: RasterDataRef<'_>,
+        sn: usize,
+        mask: Option<&[bool]>,
+        src_nodata: &[Option<f64>],
+    ) -> (Vec<Option<Vec<bool>>>, bool) {
+        let bands = src_nodata.len();
+        if src_nodata.iter().all(Option::is_none) {
             return (vec![mask.map(<[bool]>::to_vec); bands], mask.is_some());
         }
         let per_band: Vec<Option<Vec<bool>>> = with_ref!(data, v => {
             (0..bands)
                 .map(|b| {
-                    let nd = self.src_nodata[b]?;
+                    let nd = src_nodata[b]?;
                     let m: Vec<bool> = v[b * sn..(b + 1) * sn].iter().map(|x| !is_nodata(crate::pixel::Pixel::to_f64(*x), nd)).collect();
                     // GDALWarpNoDataMasker(): a band without nodata pixels needs no mask.
                     if m.iter().all(|x| *x) { None } else { Some(m) }
                 })
                 .collect()
         });
+        let ext = self.resolve_working_type.then_some(mask).flatten();
         if per_band.iter().all(Option::is_none) {
-            // Every band valid everywhere: no mask.
+            // Every band valid everywhere with respect to nodata.
+            if let Some(ext) = ext
+                && ext.iter().any(|v| !*v)
+            {
+                return (vec![Some(ext.to_vec()); bands], true);
+            }
             return (per_band, false);
         }
         if bands == 1 {
             // A single band's mask is the unified mask.
+            if let Some(ext) = ext {
+                let mut combined = per_band[0].clone().unwrap_or_else(|| vec![true; sn]);
+                for (u, &v) in combined.iter_mut().zip(ext) {
+                    *u &= v;
+                }
+                return (vec![Some(combined)], true);
+            }
             return (per_band, true);
         }
         // UNIFIED_SRC_NODATA: a pixel is valid when any band is (GDAL 3.12 allocates every band's
@@ -8606,6 +9194,14 @@ impl RegionWarp {
             match m {
                 Some(m) => unified.iter_mut().zip(m).for_each(|(u, v)| *u |= *v),
                 None => unified.fill(true),
+            }
+        }
+        if let Some(ext) = ext {
+            for (u, &v) in unified.iter_mut().zip(ext) {
+                *u &= v;
+            }
+            if unified.iter().all(|x| *x) {
+                return (vec![None; bands], false);
             }
         }
         (vec![Some(unified); bands], true)
@@ -15021,5 +15617,489 @@ mod overview_tests {
                 "{resampling:?}: expected interpolated density drop when col 2 contributes, got onto={above_onto:?} vs warp={above:?}"
             );
         }
+    }
+
+    #[test]
+    fn direct_cubic_u8_path_preserves_sequential_tap_accumulation() {
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let data = vec![1u8, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1];
+        let src = output_dataset(
+            Grid { width: 4, height: 4, geo_transform: [0.0, 1.0, 0.0, 4.0, 0.0, -1.0] },
+            RasterData::U8(data),
+            1,
+            None,
+            &srs,
+        )
+        .unwrap();
+        // Destination pixel center maps to source (1.5 + 1/31, 2.0), where the 16 cubic taps
+        // cancel to ~0.5: sequential tap accumulation evaluates slightly below 0.5 (rounding to 0),
+        // whereas 2D factored row-then-col accumulation evaluates slightly above 0.5 (rounding to 1).
+        let dx = 1.0 / 31.0;
+        let opts = WarpOptions {
+            resampling: Resampling::Cubic,
+            extent: Some((1.0 + dx, 1.5, 2.0 + dx, 2.5)),
+            size: Some((1, 1)),
+            dst_nodata: Nodata::None,
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("src.tif");
+        crate::write_raster_dataset(&src, path.to_str().unwrap(), &crate::RasterWriteOptions::default()).unwrap();
+        let mut lazy = crate::LazyRaster::open(path.to_str().unwrap()).unwrap();
+        let direct = warp_lazy_bands_working(&mut lazy, &[1], &opts, None, false, None, None).unwrap();
+        let eager = warp(&[&src], &opts).unwrap();
+        let RasterData::U8(values) = &direct.raster.data else {
+            panic!("expected U8 output, got {:?}", direct.raster.data.data_type());
+        };
+        assert_eq!(values.as_slice(), &[0]);
+        assert_eq!(direct.raster.data.to_f64_vec(), eager.raster.data.to_f64_vec());
+    }
+
+    #[test]
+    fn region_warp_subset_bands_match_full_warp() {
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let (sw, sh) = (24, 20);
+        let src_gt = [0.0, 10.0, 0.0, 200.0, 0.0, -10.0];
+        let dst_gt = [5.0, 13.0, 0.0, 195.0, 0.0, -13.0];
+        let region = (0, 0, 16, 14);
+        let total = 4usize;
+
+        for resampling in [Resampling::Nearest, Resampling::Bilinear, Resampling::Cubic, Resampling::Average, Resampling::Sum] {
+            for (dst_nodata, init) in [(None, 0.0), (Some(255.0), 255.0), (Some(255.0), 0.0)] {
+                let rw =
+                    RegionWarp::new((sw, sh), src_gt, &srs, &srs, dst_gt, resampling, 0.125, DataType::U8, vec![None; total], dst_nodata)
+                        .unwrap();
+                let win = rw.source_window(region).unwrap();
+                let sn = win.2 * win.3;
+                let mut full_data = Vec::with_capacity(total * sn);
+                for b in 0..total {
+                    for i in 0..sn {
+                        full_data.push(((i * 17 + b * 53) % 256) as u8);
+                    }
+                }
+                let (full_out, full_written) = rw.warp(region, win, &RasterData::U8(full_data.clone()), None, init, false).unwrap();
+                let RasterData::U8(full_vals) = full_out else {
+                    panic!("expected U8 output");
+                };
+                let n = region.2 * region.3;
+                for subset in [vec![0], vec![2], vec![1, 3]] {
+                    let mut sub_data = Vec::with_capacity(subset.len() * sn);
+                    for &b in &subset {
+                        sub_data.extend_from_slice(&full_data[b * sn..(b + 1) * sn]);
+                    }
+                    let (sub_out, sub_written) =
+                        rw.warp_bands(region, win, &RasterData::U8(sub_data), None, &vec![None; subset.len()], init, false).unwrap();
+                    let RasterData::U8(sub_vals) = sub_out else {
+                        panic!("expected U8 output");
+                    };
+                    assert_eq!(sub_written, full_written, "{resampling:?} dst_nodata={dst_nodata:?} init={init}");
+                    for (local, &b) in subset.iter().enumerate() {
+                        assert_eq!(
+                            &sub_vals[local * n..(local + 1) * n],
+                            &full_vals[b * n..(b + 1) * n],
+                            "{resampling:?} dst_nodata={dst_nodata:?} init={init} band={b}"
+                        );
+                    }
+                }
+            }
+        }
+        let rw = RegionWarp::new((sw, sh), src_gt, &srs, &srs, dst_gt, Resampling::Nearest, 0.125, DataType::U8, vec![None; total], None)
+            .unwrap();
+        let win = rw.source_window(region).unwrap();
+        assert!(rw.warp_bands(region, win, &RasterData::U8(Vec::new()), None, &[], 0.0, false).is_err());
+
+        // Subset warp with a unified mask and destination nodata must be rejected rather than
+        // diverging from full-band `avoid_all_nodata` semantics.
+        let rw_nd =
+            RegionWarp::new((sw, sh), src_gt, &srs, &srs, dst_gt, Resampling::Nearest, 0.125, DataType::U8, vec![None; total], Some(255.0))
+                .unwrap();
+        let win_nd = rw_nd.source_window(region).unwrap();
+        let sn = win_nd.2 * win_nd.3;
+        let mask = vec![true; sn];
+        assert!(rw_nd.warp_bands(region, win_nd, &RasterData::U8(vec![1u8; sn]), Some(&mask), &[None], 255.0, false).is_err());
+    }
+
+    #[test]
+    fn region_warp_resolved_working_type_matches_warp_across_chunks_with_multiband_nodata() {
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let (w, h, bands) = (32, 16, 3);
+        let gt = [0.0, 1.0, 0.0, h as f64, 0.0, -1.0];
+        let mut pixels = vec![9u8; bands * w * h];
+        // Band 0 holds 7 everywhere (equal to dst_nodata); one unified nodata pixel sits in the
+        // right half only so the left half has zero source nodata pixels.
+        pixels[..w * h].fill(7);
+        for b in 0..bands {
+            pixels[b * w * h + 8 * w + 24] = 255;
+        }
+        let src = crate::ops::build_raster_data(
+            Grid { width: w, height: h, geo_transform: gt },
+            RasterData::U8(pixels.clone()),
+            bands,
+            Some(255.0),
+            &srs,
+        )
+        .unwrap();
+        let opts = WarpOptions {
+            dst_srs: Some(srs.clone()),
+            dst_transform: Some(gt),
+            size: Some((w, h)),
+            resampling: Resampling::Nearest,
+            src_nodata: Nodata::Values(vec![255.0]),
+            dst_nodata: Nodata::Values(vec![7.0]),
+            ..Default::default()
+        };
+        let expected = warp(&[&src], &opts).unwrap();
+        let RasterData::U8(expected_vals) = &expected.raster.data else {
+            panic!("expected U8 output");
+        };
+
+        let rw = RegionWarp::new((w, h), gt, &srs, &srs, gt, Resampling::Nearest, 0.125, DataType::U8, vec![Some(255.0); bands], Some(7.0))
+            .unwrap()
+            .with_resolved_working_type(true);
+        let mut assembled = vec![7u8; bands * w * h];
+        for half in [(0, 0, w / 2, h), (w / 2, 0, w - w / 2, h)] {
+            let win = rw.source_window(half).unwrap();
+            let (sx, sy, sw, sh) = win;
+            let mut win_data = Vec::with_capacity(bands * sw * sh);
+            for b in 0..bands {
+                for r in sy..sy + sh {
+                    let row_start = b * w * h + r * w + sx;
+                    win_data.extend_from_slice(&pixels[row_start..row_start + sw]);
+                }
+            }
+            let (part_out, _) = rw.warp(half, win, &RasterData::U8(win_data), None, 7.0, false).unwrap();
+            let RasterData::U8(part_vals) = part_out else {
+                panic!("expected U8 output");
+            };
+            let (dx, dy, dw, dh) = half;
+            for b in 0..bands {
+                for r in 0..dh {
+                    let dst_off = b * w * h + (dy + r) * w + dx;
+                    let src_off = b * dw * dh + r * dw;
+                    assembled[dst_off..dst_off + dw].copy_from_slice(&part_vals[src_off..src_off + dw]);
+                }
+            }
+        }
+        assert_eq!(assembled, *expected_vals);
+        // Band 0 stays 7 in the left half because bands 1..2 are 9 (multi-band nodata avoidance).
+        assert_eq!(assembled[8 * w + 4], 7);
+    }
+
+    #[test]
+    fn region_warp_resolved_working_type_matches_warp_for_narrowing_cast() {
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let (w, h) = (16, 16);
+        let gt = [0.0, 1.0, 0.0, h as f64, 0.0, -1.0];
+        let pixels: Vec<f32> = (0..w * h).map(|i| (i % 5) as f32).collect();
+        let src =
+            crate::ops::build_raster_data(Grid { width: w, height: h, geo_transform: gt }, RasterData::F32(pixels.clone()), 1, None, &srs)
+                .unwrap();
+        let opts = WarpOptions {
+            dst_srs: Some(srs.clone()),
+            dst_transform: Some(gt),
+            size: Some((w, h)),
+            resampling: Resampling::Nearest,
+            src_nodata: Nodata::None,
+            dst_nodata: Nodata::Values(vec![0.0]),
+            output_type: Some(DataType::U8),
+            ..Default::default()
+        };
+        let expected = warp(&[&src], &opts).unwrap();
+        let RasterData::U8(expected_vals) = &expected.raster.data else {
+            panic!("expected U8 output");
+        };
+
+        let rw = RegionWarp::new((w, h), gt, &srs, &srs, gt, Resampling::Nearest, 0.125, DataType::U8, vec![None], Some(0.0))
+            .unwrap()
+            .with_resolved_working_type(true);
+        let region = (0, 0, w, h);
+        let win = rw.source_window(region).unwrap();
+        let (out, _) = rw.warp(region, win, &RasterData::F32(pixels), None, 0.0, false).unwrap();
+        let RasterData::U8(got) = out else {
+            panic!("expected U8 output");
+        };
+        assert_eq!(got, *expected_vals);
+    }
+
+    #[test]
+    fn region_warp_source_extra_widens_source_window() {
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let (w, h) = (64, 64);
+        let gt = [0.0, 1.0, 0.0, h as f64, 0.0, -1.0];
+        let base = RegionWarp::new((w, h), gt, &srs, &srs, gt, Resampling::Nearest, 0.125, DataType::U8, vec![None], None)
+            .unwrap()
+            .with_grid_invariance(false);
+        let widened = RegionWarp::new((w, h), gt, &srs, &srs, gt, Resampling::Nearest, 0.125, DataType::U8, vec![None], None)
+            .unwrap()
+            .with_grid_invariance(false)
+            .with_source_extra(Some(4))
+            .with_sample_steps_all(true);
+        let region = (20, 20, 10, 10);
+        let (bx, by, bw, bh) = base.source_window(region).unwrap();
+        let (wx, wy, ww, wh) = widened.source_window(region).unwrap();
+        assert_eq!((wx, wy, ww, wh), (bx - 4, by - 4, bw + 8, bh + 8));
+    }
+
+    #[test]
+    fn region_warp_sample_steps_all_accepts_single_pixel_window_and_rejects_invalid_transform() {
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let (w, h) = (16, 16);
+        let gt = [0.0, 1.0, 0.0, h as f64, 0.0, -1.0];
+        let base = RegionWarp::new((w, h), gt, &srs, &srs, gt, Resampling::Nearest, 0.125, DataType::U8, vec![None], None)
+            .unwrap()
+            .with_grid_invariance(false);
+        let all = RegionWarp::new((w, h), gt, &srs, &srs, gt, Resampling::Nearest, 0.125, DataType::U8, vec![None], None)
+            .unwrap()
+            .with_grid_invariance(false)
+            .with_sample_steps_all(true);
+        let region = (5, 7, 1, 1);
+        let win = all.source_window(region).expect("1x1 window with SAMPLE_STEPS=ALL must succeed");
+        assert_eq!(win, base.source_window(region).unwrap());
+        let data = vec![42u8; win.2 * win.3];
+        let (out, written) = all.warp(region, win, &RasterData::U8(data), None, 0.0, false).unwrap();
+        assert_eq!(written, vec![true]);
+        let RasterData::U8(vals) = out else { panic!("expected U8 output") };
+        assert_eq!(vals, vec![42]);
+
+        // A transform whose reverse fails everywhere must still be rejected even after grid retry.
+        let geo = SpatialRef::from_epsg(4326).unwrap();
+        let out_of_domain = RegionWarp::new(
+            (w, h),
+            [0.0, 1000.0, 0.0, 16000.0, 0.0, -1000.0],
+            &srs,
+            &geo,
+            [0.0, 1.0, 0.0, 95.0, 0.0, -1.0],
+            Resampling::Nearest,
+            0.125,
+            DataType::U8,
+            vec![None],
+            None,
+        )
+        .unwrap()
+        .with_grid_invariance(false)
+        .with_sample_steps_all(true);
+        assert_eq!(out_of_domain.source_window((0, 0, 1, 1)), None);
+    }
+
+    #[test]
+    fn region_warp_resolved_mode_rejects_partial_subset_with_dst_nodata() {
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let (w, h) = (8, 8);
+        let gt = [0.0, 1.0, 0.0, h as f64, 0.0, -1.0];
+        let region = (0, 0, w, h);
+
+        let rw = RegionWarp::new((w, h), gt, &srs, &srs, gt, Resampling::Nearest, 0.125, DataType::U8, vec![None, None], Some(7.0))
+            .unwrap()
+            .with_resolved_working_type(true);
+        let win = rw.source_window(region).unwrap();
+        let sn = win.2 * win.3;
+
+        // Full 2-band selection succeeds and keeps [7, 9] intact (avoid_all_nodata across both bands).
+        let mut full = Vec::with_capacity(2 * sn);
+        full.extend(std::iter::repeat_n(7u8, sn));
+        full.extend(std::iter::repeat_n(9u8, sn));
+        let (out, _) = rw.warp_bands(region, win, &RasterData::U8(full), None, &[None, None], 7.0, false).unwrap();
+        let RasterData::U8(vals) = out else { panic!("expected U8 output") };
+        assert_eq!(&vals[..sn], &vec![7u8; sn]);
+        assert_eq!(&vals[sn..], &vec![9u8; sn]);
+
+        // Partial 1-band selection with dst_nodata is rejected (would nudge 7 to 6).
+        assert!(rw.warp_bands(region, win, &RasterData::U8(vec![7u8; sn]), None, &[None], 7.0, false).is_err());
+
+        // Partial 1-band selection without dst_nodata still succeeds.
+        let rw_no_nd = RegionWarp::new((w, h), gt, &srs, &srs, gt, Resampling::Nearest, 0.125, DataType::U8, vec![None, None], None)
+            .unwrap()
+            .with_resolved_working_type(true);
+        let (sub_out, _) = rw_no_nd.warp_bands(region, win, &RasterData::U8(vec![7u8; sn]), None, &[None], 0.0, false).unwrap();
+        let RasterData::U8(sub_vals) = sub_out else { panic!("expected U8 output") };
+        assert_eq!(sub_vals, vec![7u8; sn]);
+    }
+
+    #[test]
+    fn region_warp_resolved_working_type_drops_unusable_src_nodata() {
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let (w, h) = (8, 8);
+        let gt = [0.0, 1.0, 0.0, h as f64, 0.0, -1.0];
+        let region = (0, 0, w, h);
+
+        // Unusable src_nodata (-9999 on U8) must be dropped before working-type resolution so
+        // dst_nodata=0 avoidance nudges valid 0s to 1 in U8 instead of -1 in I16 clamped to 0.
+        let zeros = vec![0u8; w * h];
+        let src =
+            crate::ops::build_raster_data(Grid { width: w, height: h, geo_transform: gt }, RasterData::U8(zeros.clone()), 1, None, &srs)
+                .unwrap();
+        let opts = WarpOptions {
+            dst_srs: Some(srs.clone()),
+            dst_transform: Some(gt),
+            size: Some((w, h)),
+            resampling: Resampling::Nearest,
+            src_nodata: Nodata::Values(vec![-9999.0]),
+            dst_nodata: Nodata::Values(vec![0.0]),
+            output_type: Some(DataType::U8),
+            ..Default::default()
+        };
+        let expected = warp(&[&src], &opts).unwrap();
+        let RasterData::U8(expected_vals) = &expected.raster.data else { panic!("expected U8 output") };
+        assert_eq!(*expected_vals, vec![1u8; w * h]);
+
+        let rw = RegionWarp::new((w, h), gt, &srs, &srs, gt, Resampling::Nearest, 0.125, DataType::U8, vec![Some(-9999.0)], Some(0.0))
+            .unwrap()
+            .with_resolved_working_type(true);
+        let win = rw.source_window(region).unwrap();
+        let (out, written) = rw.warp(region, win, &RasterData::U8(zeros.clone()), None, 0.0, false).unwrap();
+        let RasterData::U8(got) = out else { panic!("expected U8 output") };
+        assert_eq!(got, *expected_vals);
+        assert!(written.iter().all(|w| *w));
+
+        // Explicit validity mask is still honored when unusable src_nodata is dropped.
+        let mut mask = vec![true; w * h];
+        mask[0] = false;
+        let mut mixed = zeros;
+        mixed[0] = 10;
+        let (masked_out, masked_written) = rw.warp(region, win, &RasterData::U8(mixed), Some(&mask), 0.0, false).unwrap();
+        let RasterData::U8(masked_vals) = masked_out else { panic!("expected U8 output") };
+        assert_eq!(masked_vals[0], 0);
+        assert!(!masked_written[0]);
+        assert!(masked_vals[1..].iter().all(|&v| v == 1));
+        assert!(masked_written[1..].iter().all(|w| *w));
+
+        // Representable src_nodata stays active and combines with an explicit validity mask.
+        let mut rep_data = vec![20u8; w * h];
+        rep_data[0] = 10;
+        rep_data[1] = 5;
+        let rw_rep = RegionWarp::new((w, h), gt, &srs, &srs, gt, Resampling::Nearest, 0.125, DataType::U8, vec![Some(5.0)], Some(0.0))
+            .unwrap()
+            .with_resolved_working_type(true);
+        let win_rep = rw_rep.source_window(region).unwrap();
+        let (rep_out, rep_written) = rw_rep.warp(region, win_rep, &RasterData::U8(rep_data), Some(&mask), 0.0, false).unwrap();
+        let RasterData::U8(rep_vals) = rep_out else { panic!("expected U8 output") };
+        assert_eq!(rep_vals[0], 0);
+        assert!(!rep_written[0]);
+        assert_eq!(rep_vals[1], 0);
+        assert!(!rep_written[1]);
+        assert!(rep_vals[2..].iter().all(|&v| v == 20));
+        assert!(rep_written[2..].iter().all(|w| *w));
+    }
+
+    #[test]
+    fn region_warp_and_warp_options_cancel_by_token_and_deadline() {
+        use crate::cancel::{CancelToken, Cancellation};
+        let (w, h) = (64usize, 64usize);
+        let gt = [10.0, 0.01, 0.0, 50.0, 0.0, -0.01];
+        let src_srs = SpatialRef::parse("EPSG:4326").unwrap();
+        let dst_srs = SpatialRef::parse("EPSG:3857").unwrap();
+        let src_data: Vec<u8> = (0..w * h).map(|i| (i % 251) as u8).collect();
+        let src_ds = {
+            let mut ds = super::super::build_raster_data(
+                Grid { width: w, height: h, geo_transform: gt },
+                RasterData::U8(src_data.clone()),
+                1,
+                None,
+                &src_srs,
+            )
+            .unwrap();
+            ds.set_geo_transform(gt);
+            ds
+        };
+
+        // Pre-cancelled token and zero timeout stop RegionWarp across every resampling family.
+        for resampling in [Resampling::Nearest, Resampling::Bilinear, Resampling::Cubic, Resampling::Average, Resampling::Sum] {
+            let rw = RegionWarp::new((w, h), gt, &src_srs, &src_srs, gt, resampling, 0.125, DataType::U8, vec![None], None).unwrap();
+            let region = (0, 0, w, h);
+            let win = rw.source_window(region).unwrap();
+            let token = CancelToken::new();
+            token.cancel();
+            let cancel = Cancellation::from_token(token);
+            let err = rw.warp_with_progress(region, win, &RasterData::U8(src_data.clone()), None, 0.0, false, Some(&cancel), None);
+            assert!(matches!(err, Err(Error::Cancelled)), "{resampling:?}: {err:?}");
+
+            let expired = Cancellation::from_timeout(std::time::Duration::ZERO);
+            let err = rw.warp_with_progress(region, win, &RasterData::U8(src_data.clone()), None, 0.0, false, Some(&expired), None);
+            assert!(matches!(err, Err(Error::Cancelled)), "{resampling:?}: {err:?}");
+
+            // Active token + uncancelled progress succeeds and matches uncancelled output.
+            let active = Cancellation::from_token(CancelToken::new());
+            let (got, written) =
+                rw.warp_with_progress(region, win, &RasterData::U8(src_data.clone()), None, 0.0, false, Some(&active), None).unwrap();
+            let (expected, expected_written) = rw.warp(region, win, &RasterData::U8(src_data.clone()), None, 0.0, false).unwrap();
+            assert_eq!(got.to_f64_vec(), expected.to_f64_vec(), "{resampling:?}");
+            assert_eq!(written, expected_written, "{resampling:?}");
+        }
+
+        // WarpOptions::cancel cancels in-memory, windowed, and streamed warps and cleans partial output.
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.tif");
+        crate::write_raster_dataset(&src_ds, input.to_str().unwrap(), &Default::default()).unwrap();
+        let output = dir.path().join("cancelled.tif");
+        let token = CancelToken::new();
+        token.cancel();
+        let opts = WarpOptions {
+            dst_srs: Some(dst_srs),
+            size: Some((48, 48)),
+            cancel: Some(Cancellation::from_token(token)),
+            ..Default::default()
+        };
+        assert!(matches!(warp(&[&src_ds], &opts), Err(Error::Cancelled)));
+        assert!(matches!(warp_paths(&[input.to_str().unwrap().to_string()], &opts), Err(Error::Cancelled)));
+        assert!(matches!(
+            warp_to_path(&[input.to_str().unwrap().to_string()], &opts, output.to_str().unwrap(), &Default::default()),
+            Err(Error::Cancelled)
+        ));
+        assert!(!output.exists(), "cancelled warp_to_path must not leave an output file");
+    }
+
+    #[test]
+    fn streamed_sum_in_strips_reports_progress_on_calling_thread_and_cancels() {
+        use std::sync::{Arc, Mutex};
+        let (w, h) = (64usize, 64usize);
+        let gt = [10.0, 0.01, 0.0, 50.0, 0.0, -0.01];
+        let src_srs = SpatialRef::parse("EPSG:4326").unwrap();
+        let src_data: Vec<u8> = (0..w * h).map(|i| ((i % 200) + 1) as u8).collect();
+        let src_ds = {
+            let mut ds = super::super::build_raster_data(
+                Grid { width: w, height: h, geo_transform: gt },
+                RasterData::U8(src_data),
+                1,
+                None,
+                &src_srs,
+            )
+            .unwrap();
+            ds.set_geo_transform(gt);
+            ds
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("sum_in.tif");
+        let output = dir.path().join("sum_out.tif");
+        crate::write_raster_dataset(&src_ds, input.to_str().unwrap(), &Default::default()).unwrap();
+
+        let caller_tid = std::thread::current().id();
+        let seen = Arc::new(Mutex::new(Vec::<(f64, std::thread::ThreadId)>::new()));
+        let seen_cb = seen.clone();
+        let opts = WarpOptions {
+            size: Some((1, 1)),
+            resampling: Resampling::Sum,
+            // Force `sum_strip_rows` to split the 64-row source window into multiple strips.
+            memory_limit: 1024.0,
+            progress: Some(ProgressCallback::from(move |frac| {
+                let mut g = seen_cb.lock().unwrap();
+                g.push((frac, std::thread::current().id()));
+                if g.len() == 1 {
+                    // Exceed INTRA_CHUNK_PROGRESS_INTERVAL so the very first strip triggers a report.
+                    std::thread::sleep(INTRA_CHUNK_PROGRESS_INTERVAL + std::time::Duration::from_millis(10));
+                    true
+                } else {
+                    false
+                }
+            })),
+            ..Default::default()
+        };
+        let err = warp_to_path(&[input.to_str().unwrap().to_string()], &opts, output.to_str().unwrap(), &Default::default());
+        assert!(matches!(err, Err(Error::Cancelled)), "expected Cancelled from streamed sum_in_strips, got: {err:?}");
+        assert!(!output.exists(), "cancelled streamed sum_in_strips must not leave output file");
+        let reports = seen.lock().unwrap();
+        assert!(reports.len() >= 2, "expected at least 0.0 and one intermediate strip report, got: {reports:?}");
+        assert_eq!(reports[0].0, 0.0);
+        assert!(reports[1].0 > 0.0 && reports[1].0 < 1.0, "expected intermediate fraction in (0, 1), got: {:?}", reports[1]);
+        assert!(reports.iter().all(|(_, tid)| *tid == caller_tid), "progress callback must run on calling thread");
     }
 }

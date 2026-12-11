@@ -91,6 +91,31 @@ fn is_same_file(_: &std::path::Path, _: &str) -> bool {
     false
 }
 
+/// The overviews of a source that a COG written by [`StripWriter`] copies, as GDAL's COG driver
+/// copies a source's (`OVERVIEWS=AUTO`), instead of computing its own: their sizes, from the
+/// largest, and the `RESAMPLING` they carry, which the COG records. Their rows are given to
+/// [`StripWriter::write_level`].
+#[derive(Debug, Clone)]
+pub(crate) struct OverviewCopy {
+    pub sizes: Vec<(usize, usize)>,
+    pub resampling: Option<String>,
+    /// The file the overviews and their masks are copied from by a write of the raster read whole
+    /// (`@COPY_SRC_OVERVIEWS`), when their masks cannot be copied in rows: the source has a mask
+    /// but its overviews do not all have one, so GDAL generates the mask pyramid from the whole
+    /// mask. [`StripWriter`] does not write these.
+    pub whole_source: Option<String>,
+}
+
+impl OverviewCopy {
+    /// `options` for the COG that copies these overviews: `OVERVIEWS=AUTO`, whichever of it and
+    /// `FORCE_USE_EXISTING` was asked, since the overviews are there to copy.
+    pub fn options(&self, options: &RasterWriteOptions) -> RasterWriteOptions {
+        let mut options = options.clone();
+        options.creation_options.push(("OVERVIEWS".into(), "AUTO".into()));
+        options
+    }
+}
+
 /// An output raster written a strip of rows at a time, from the top. A GeoTIFF dropped before
 /// [`StripWriter::finish`] (an operation failing midway) is removed.
 pub(crate) struct StripWriter {
@@ -109,12 +134,17 @@ pub(crate) struct StripWriter {
 enum Inner {
     /// Strips compressed and written on another thread, while the next are computed.
     #[cfg(not(target_family = "wasm"))]
-    Thread { tx: std::sync::mpsc::SyncSender<(RasterData, usize, Option<Vec<u8>>)>, handle: Option<std::thread::JoinHandle<ThreadOutput>> },
+    Thread { tx: std::sync::mpsc::SyncSender<Strip>, handle: Option<std::thread::JoinHandle<ThreadOutput>> },
     #[cfg(target_family = "wasm")]
     Tiff(Tiff),
     /// The output gathered whole, written at the end.
     Whole { ds: Box<RasterDataset>, options: Box<RasterWriteOptions>, done: usize },
 }
+
+/// Rows given to the writer thread: of the full resolution (level 0) or of a copied overview, their
+/// number and their mask.
+#[cfg(not(target_family = "wasm"))]
+type Strip = (usize, RasterData, usize, Option<Vec<u8>>);
 
 #[cfg(not(target_family = "wasm"))]
 struct ThreadOutput {
@@ -142,6 +172,19 @@ impl StripWriter {
 
     /// A source mask is supplied with each strip instead of held in `options.mask`.
     pub fn create_masked(header: &RasterDataset, path: &str, options: &RasterWriteOptions, source_mask: bool) -> Result<Self> {
+        Self::create_copying(header, path, options, source_mask, None)
+    }
+
+    /// [`StripWriter::create_masked`], for a COG that copies the overviews `copy` describes
+    /// (their rows are given to [`StripWriter::write_level`]). Refused when the output is not a COG
+    /// terrio's writer streams.
+    pub fn create_copying(
+        header: &RasterDataset,
+        path: &str,
+        options: &RasterWriteOptions,
+        source_mask: bool,
+        copy: Option<&OverviewCopy>,
+    ) -> Result<Self> {
         let derived = crate::dataset::color_options(header, path, options);
         let options = derived.as_ref().unwrap_or(options);
         let mut inherited = options.inherited_from(header, options.driver.or_else(|| RasterDriver::for_extension(path)));
@@ -160,16 +203,20 @@ impl StripWriter {
         let has_categories = options.band_metadata.iter().any(|b| !b.categories.is_empty());
         let band1_color_table_pam = crate::dataset::tiff_pam_band1_color_table(header, options).map(<[[u8; 4]]>::to_vec);
         let band_metadata_pam = (pam || has_categories || band1_color_table_pam.is_some()).then(|| options.band_metadata.clone());
-        if let Some(tiff) = Tiff::create(header, path, options, source_mask, nodata_pam.as_deref())? {
+        let tiff = Tiff::create(header, path, options, source_mask, nodata_pam.as_deref(), copy)?;
+        if tiff.is_none() && copy.is_some() {
+            return Err(Error::Unsupported("copied overviews are written by the COG writer terrio streams".into()));
+        }
+        if let Some(tiff) = tiff {
             let inner = {
                 #[cfg(not(target_family = "wasm"))]
                 {
                     let mut w = tiff;
-                    let (tx, rx) = std::sync::mpsc::sync_channel::<(RasterData, usize, Option<Vec<u8>>)>(1);
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<Strip>(1);
                     let handle = std::thread::spawn(move || {
                         let result = (|| {
-                            for (data, n, mask) in rx {
-                                w.write_rows(data, n, mask)?;
+                            for (level, data, n, mask) in rx {
+                                w.write_rows(level, data, n, mask)?;
                             }
                             w.finish()
                         })();
@@ -218,18 +265,36 @@ impl StripWriter {
         if self.source_mask != mask.is_some() || mask.as_ref().is_some_and(|m| m.len() != self.width * rows) {
             return Err(Error::InvalidArgument("give one source mask value per pixel of the strip".into()));
         }
+        self.send(0, data, rows, mask)
+    }
+
+    /// Writes the next `rows` rows of every band of the copied overview `level` (1 for the first,
+    /// see [`OverviewCopy`]), with their mask when the source has one. The levels are written in
+    /// any order, after or between the full resolution's rows, each from its top; the file is
+    /// finished once every level is complete.
+    pub fn write_level(&mut self, level: usize, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
+        if level == 0 || self.source_mask != mask.is_some() {
+            return Err(Error::InvalidArgument("give the rows of a copied overview and, with a source mask, their mask".into()));
+        }
+        self.send(level, data, rows, mask)
+    }
+
+    fn send(&mut self, level: usize, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
         let Some(inner) = &mut self.inner else { return Err(Error::InvalidArgument("the raster is written".into())) };
         match inner {
             #[cfg(not(target_family = "wasm"))]
             Inner::Thread { tx, handle } => {
-                if tx.send((data, rows, mask)).is_ok() {
+                if tx.send((level, data, rows, mask)).is_ok() {
                     return Ok(());
                 }
                 // The writer stopped on an error.
                 join_writer(handle.take()).and_then(|()| Err(Error::InvalidData("the GeoTIFF writer stopped".into())))
             }
             #[cfg(target_family = "wasm")]
-            Inner::Tiff(w) => w.write_rows(data, rows, mask),
+            Inner::Tiff(w) => w.write_rows(level, data, rows, mask),
+            Inner::Whole { .. } if level > 0 => {
+                Err(Error::Unsupported("copied overviews are written by the COG writer terrio streams".into()))
+            }
             Inner::Whole { ds, done, options } => {
                 let (w, n) = (self.width, self.width * self.rows);
                 if *done + rows > self.rows || data.len() != w * rows * self.bands {
@@ -338,6 +403,7 @@ impl Tiff {
         options: &RasterWriteOptions,
         source_mask: bool,
         sidecar: Option<&[Option<f64>]>,
+        copy: Option<&OverviewCopy>,
     ) -> Result<Option<Self>> {
         let driver = options.driver.or_else(|| RasterDriver::for_extension(path));
         let cog = driver == Some(RasterDriver::Cog);
@@ -364,12 +430,19 @@ impl Tiff {
             opts.geo_transform = header.affine;
         }
         opts.complex = header.complex;
+        if let Some(copy) = copy {
+            opts.copied_levels = copy.sizes.clone();
+            opts.copied_resampling = copy.resampling.clone();
+        }
         Ok(Some(Self::Cog(Box::new(CogWriter::create(path, &header.raster, &opts)?))))
     }
 
-    fn write_rows(&mut self, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
+    /// Rows of the full resolution (`level` 0) or of a copied overview.
+    fn write_rows(&mut self, level: usize, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
         match self {
-            Self::GeoTiff(w) => w.write_rows(&data, rows, mask.as_deref()),
+            Self::GeoTiff(w) if level == 0 => w.write_rows(&data, rows, mask.as_deref()),
+            Self::GeoTiff(_) => Err(Error::Unsupported("a GeoTIFF has no copied overviews".into())),
+            Self::Cog(w) if level > 0 => w.write_level_rows(level, data, rows, mask),
             Self::Cog(w) => match mask {
                 Some(mask) => w.write_rows_masked(data, rows, Some(mask)),
                 None => w.write_rows(data, rows),
@@ -882,8 +955,8 @@ mod tests {
             creation_options: vec![("@COPY_SRC_OVERVIEWS".into(), "source.tif".into())],
             ..Default::default()
         };
-        assert!(Tiff::create(&header(DataType::U8), "out.tif", &options, false, None).unwrap().is_none());
-        assert!(Tiff::create(&header(DataType::U8), "out.tif", &options, true, None).unwrap().is_none());
+        assert!(Tiff::create(&header(DataType::U8), "out.tif", &options, false, None, None).unwrap().is_none());
+        assert!(Tiff::create(&header(DataType::U8), "out.tif", &options, true, None, None).unwrap().is_none());
     }
 
     /// A COG with area-matched overviews is gathered and written whole, the file that
@@ -900,7 +973,7 @@ mod tests {
             creation_options: vec![("OVERVIEW_RESAMPLING".into(), "AREA_MATCHED".into())],
             ..Default::default()
         };
-        assert!(Tiff::create(&ds, &path("x.tif"), &cog, false, None).unwrap().is_none());
+        assert!(Tiff::create(&ds, &path("x.tif"), &cog, false, None, None).unwrap().is_none());
         assert!(crate::GeoTiffWriter::create(&path("x.tif"), &ds, &cog).is_err());
         crate::write_raster_dataset(&ds, &path("whole.tif"), &cog).unwrap();
         let mut header = ds.clone();

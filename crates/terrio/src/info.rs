@@ -558,7 +558,9 @@ pub fn info_path(path: &str, options: &InfoOptions) -> crate::Result<Info> {
     // Tile archives (local or remote) are read in place: rasters by their headers only.
     let loc = crate::vfs::Location::parse(path);
     #[cfg(feature = "tiles")]
-    if !matches!(loc, crate::vfs::Location::Zip { .. }) && crate::tiles::archive_kind(&loc.file_name()).is_some() {
+    if !matches!(loc, crate::vfs::Location::Zip { .. } | crate::vfs::Location::Subfile { .. })
+        && crate::tiles::archive_kind(&loc.file_name()).is_some()
+    {
         let archive = crate::tiles::TileArchive::open(path)?;
         if archive.is_vector() {
             return Ok(info(&crate::tiles::archive_dataset(archive, &loc.file_name(), &Default::default())?, options));
@@ -799,7 +801,7 @@ fn osm_vector_info(path: &str) -> crate::Result<Option<VectorInfo>> {
         .zip(acc)
         .map(|(l, a)| {
             let types = l.geom_type.into_iter().take(usize::from(a.geometries > 0));
-            layer_info(l, a.count, crate::vector::geometry_type_name_of(l.geom_type, types, a.has_z), a.extent)
+            layer_info(l, a.count, crate::vector::geometry_type_name_of(l.geom_type, types, a.has_z, false), a.extent)
         })
         .collect();
     Ok(Some(VectorInfo { driver: crate::formats::VectorDriver::OSM.name().to_string(), layers, subdatasets: Vec::new() }))

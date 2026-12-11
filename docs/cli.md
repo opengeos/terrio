@@ -112,12 +112,13 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`vertices`](#geometry-operations) | Extract vertices as points |
 | [`view`](#view) | Pan and zoom a raster or vector dataset in your browser |
 | [`viewshed`](#viewshed) | Single or cumulative viewsheds and minimum visible height |
+| [`vpc`](#vpc) | Build virtual point clouds (.vpc) from point cloud tiles |
 | [`vsi`](#vsi) | Manage local, in-memory, cloud and archive files |
 | [`warp`](#warp) | Reproject and resample rasters (like gdalwarp) |
 | [`xyz`](#xyz) | Write raster pixels as XYZ text (like gdal2xyz.py) |
 | [`zonal-stats`](#zonal-stats) | Compute per-polygon statistics of raster bands |
 
-`filter`, `lineref` and `vsi` have subcommands: run `terrio filter --help` to list them.
+`filter`, `lineref`, `vpc` and `vsi` have subcommands: run `terrio filter --help` to list them.
 
 The rest of this page groups the commands by what they work on: inspecting data, moving
 datasets, rasters, vectors, multidimensional arrays and point clouds, then automation.
@@ -584,6 +585,29 @@ terrio convert INPUT OUTPUT [-f FORMAT] [options]
 
 COG conversion that streams strips uses [temporary tile spools](#mosaic) beside the output;
 `TERRIO_TMPDIR` or `CPL_TMPDIR` selects another directory.
+
+A COG converted from a GeoTIFF or COG that has overviews copies them, as `gdal_translate -of COG`
+does (`OVERVIEWS=AUTO`, the default): the overviews keep the source's sizes and pixels, and the
+`OVERVIEW_RESAMPLING` it was made with, instead of being computed again with the COG's cubic
+resampling; their masks are copied too. They are copied a strip of rows at a time, like the
+image, for a local source written to another file; a conversion over the source file itself or
+from a remote source holds an unmasked raster whole as it always has and the copied overviews
+with it (about a third more for halved levels) when they fit in memory, and otherwise computes
+overviews with a warning (`FORCE_USE_EXISTING` refuses). The `OVERVIEWS` creation option takes GDAL's values: `AUTO` (copy the source's overviews
+if it has some, else compute them), `IGNORE_EXISTING` (always compute them), `FORCE_USE_EXISTING`
+(copy them, and write none for a source without) and `NONE` (write none). `OVERVIEW_COUNT=N`
+keeps the first `N` levels of the source's. The overview resampling options do not apply to
+copied overviews, as in GDAL; `OVERVIEW_RESAMPLING=AREA_MATCHED` computes its own. With
+`--srcwin`, `--overview` or `-t_srs` the source has no overviews to give, as in GDAL. A source
+whose mask has no mask of its own on its overviews (GDAL then generates the mask pyramid from the
+whole mask) is read whole to copy them, when it is a local file small enough to be held; larger
+ones, and other sources, get computed overviews with a warning (`FORCE_USE_EXISTING` refuses), as does a
+masked source converted over its own file or from a remote source (its overview masks are copied in rows, which a whole-raster write cannot do); an unmasked one converted over its own file or from a remote source copies them when they fit in memory. `translate` copies
+none of the masks of overviews: a masked source gets computed overviews without a warning, as
+before this copy existed, and an unmasked one whose overviews have masks gets computed ones with a warning
+(`FORCE_USE_EXISTING` refuses both, unless `OVERVIEW_COUNT=0` asks for none).
+A source that is not a GeoTIFF or COG gets computed overviews, silently (`FORCE_USE_EXISTING` then
+writes none, with a warning).
 
 | Option | Applies to | Meaning |
 |---|---|---|
@@ -1077,6 +1101,10 @@ to `AUTO`. Rescaling (`--scale`,
 `--exponent`), `--ot` with resampling other than nearest neighbour (which GDAL resamples in the
 output type) and windows past the raster's edges read the window from the whole raster at full
 resolution (or the level read alone).
+
+A COG output of a translation that changes nothing (no window, band selection, type, scaling, size,
+nodata, CRS or bounds) copies the overviews of a GeoTIFF source with no mask, as
+[`convert`](#convert) does and `gdal_translate -of COG` does with the source it is given as it is.
 
 A GeoTIFF or COG output of such a raster is read, converted and written a strip of rows at a time,
 as `gdal_translate` copies its output in chunks, so that neither the output nor the input is held
@@ -2629,6 +2657,20 @@ for an outside observer, occasionally leaving an out-of-range boundary pixel vis
 conformance suite checks Terrio's mask independently and compares in-radius GDAL pixels for
 that case; all other viewshed cases compare every pixel.
 
+## vpc
+
+`vpc build` indexes point cloud tiles in a [virtual point cloud](https://github.com/PDAL/wrench/blob/main/vpc-spec.md)
+(`.vpc`), as `pdal_wrench build_vpc` does: a STAC ItemCollection with each tile's footprint, point
+count, dimensions, CRS and link. PDAL (`readers.stac`) and QGIS read it. Inputs are LAS, LAZ or COPC
+files, EPT datasets, folders of LAS and LAZ files (not their subfolders) or `@FILE` lists. Only headers
+are read, but a remote LAS or LAZ file that is not COPC is downloaded whole. Every tile must have the
+same CRS. Statistics and overviews are not written, and terrio does not yet read points from a VPC.
+
+```sh
+terrio vpc build tiles/ -o tiles.vpc
+terrio vpc build a.copc.laz https://host/b.copc.laz -o two.vpc
+```
+
 ## contour
 
 ```sh
@@ -3079,8 +3121,8 @@ Replaces the geometries of the first layer (or `-l`) with points read from numer
 fields (text must hold a number, surrounding spaces allowed; null numbers are 0, as in GDAL),
 keeping every field. `--z` and `--m` add Z and M. `--dst-crs` assigns a CRS without
 reprojecting; without it the points have none, as in GDAL. Unlike GDAL, Integer64 fields are
-accepted. terrio's GeoPackage writer writes XY and XYZ geometries, so M values are kept in
-memory (Rust, Python and JavaScript) but not in GeoPackages.
+accepted. GeoPackage writers, WKB exports and GeoArrow exports preserve M values; writers for
+formats without measure support drop them (and Shapefile ZIP writing refuses M coordinates).
 
 Text coordinates accept NaN and infinity as GDAL 3.13.3 does; use finite coordinates for
 valid extents and spatial indexes. GDAL can report an extent-update error for infinite
@@ -3454,8 +3496,9 @@ and `--dim XY|XYZ|XYM|XYZM` (added Z and M values are 0). Conversions that canno
 the geometry type as it is (OGR may still apply the target's dimensions); `--skip` drops those
 features. `--layer-only` changes only the declared layer type, `--feature-only` only the
 geometries. terrio has no curve geometries: `--curve` and curve or surface types are refused,
-and `--linear` changes nothing. terrio's writers store no M values (they remain in Python and
-JavaScript layers), and the declared Z/M of a layer follows its geometries.
+and `--linear` changes nothing. GeoPackage writers, WKB exports and GeoArrow exports store M
+values (writers for formats without measure support drop them, and Shapefile ZIP writing refuses
+M coordinates), and the declared Z/M of a layer follows its geometries.
 
 `combine` collects each group's geometries into one feature: without `--group-by` the whole
 layer (an empty layer produces no features, as in GDAL), otherwise one feature per combination of the fields' values (repeat or comma-separate).

@@ -123,6 +123,12 @@ not a guarantee for other Rust/wasm-opt versions:
 | `terrio-js` | 22.10 MB | 7.71 MB | 5.67 MB |
 | `terrio-js/core` | 9.67 MB | 3.36 MB | 2.56 MB |
 
+The modules that carry the CRS engine (`terrio-js`, `terrio-js/core`, the `terrio-crs` package) hold the EPSG table in
+chunks of 128 KiB that compress on their own, with an index of the CRSs, so that reading one CRS (opening a GeoTIFF, `describeCrs`)
+decompresses a few of them, not the whole table: the first lookup of a process takes about 7 ms and 6 MB instead of 22 ms and 40 MB.
+The chunks are 0.45 MB larger than the table compressed whole (a local `wasm-release` build: `terrio-js` 34.33 to 34.78 MB, gzip
+12.13 to 12.51 MB), which the table above, from CI at that commit, does not include.
+
 ```js
 import init, { open, features } from "terrio-js/core";
 

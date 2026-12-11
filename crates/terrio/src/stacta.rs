@@ -205,7 +205,8 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<LazyRaster>> {
     }
     let base = path.split(['?', '#']).next().unwrap_or(path).to_ascii_lowercase();
     let loc = crate::vfs::Location::parse(path);
-    if !base.ends_with(".json") || loc.is_local() || matches!(loc, crate::vfs::Location::Zip { .. }) {
+    if !base.ends_with(".json") || loc.is_local() || matches!(loc, crate::vfs::Location::Zip { .. } | crate::vfs::Location::Subfile { .. })
+    {
         return None;
     }
     #[cfg(remote)]

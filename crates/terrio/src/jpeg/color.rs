@@ -49,6 +49,13 @@ pub(super) fn output(width: usize, height: usize, comps: &[Component], color: Co
                     *px = ycc(y, cb, cr);
                 }
             }
+            [y_row, cb_row, cr_row, k_row] if color == Color::Cmyk => {
+                for (px, (((&y, &cb), &cr), &k)) in
+                    out.as_chunks_mut::<4>().0.iter_mut().zip(y_row.iter().zip(cb_row).zip(cr_row).zip(k_row))
+                {
+                    *px = ycck_cmyk(y, cb, cr, k);
+                }
+            }
             _ => {
                 for (k, row) in rows.iter().enumerate() {
                     for (o, v) in out[k..].iter_mut().step_by(n).zip(row.iter()) {
@@ -156,6 +163,14 @@ pub(super) fn ycc(y: u8, cb: u8, cr: u8) -> [u8; 3] {
     let g = y + ((YCC.cb_g[cb] + YCC.cr_g[cr]) >> 16);
     let b = y + YCC.cb_b[cb];
     [r.clamp(0, 255) as u8, g.clamp(0, 255) as u8, b.clamp(0, 255) as u8]
+}
+
+/// A YCCK sample converted to CMYK, with libjpeg's fixed-point tables (`jdcolor.c`
+/// `ycck_cmyk_convert`): inverted RGB for C, M and Y, and K unchanged.
+#[inline]
+pub(super) fn ycck_cmyk(y: u8, cb: u8, cr: u8, k: u8) -> [u8; 4] {
+    let [r, g, b] = ycc(y, cb, cr);
+    [255 - r, 255 - g, 255 - b, k]
 }
 
 /// `jdcolor.c`'s tables, by Cb or Cr sample: the red and blue offsets, and the green one's two

@@ -334,9 +334,11 @@ terrio.write_vector(pyarrow_table, "out.gpkg", layer_name="countries")
 
 The attributes become typed columns (integers as `int64`, reals as `double`, `bool`, `string`,
 `binary`, dates as `date32`, date-times as millisecond timestamps, UTC when they have time zones)
-and the geometries a [GeoArrow](https://geoarrow.org) column: WKB (`geoarrow.wkb`) by default,
-which holds any geometry, or the native encodings for layers of one geometry type (a type and its
-multi-part form are written as the multi-part form). The CRS is in the column's metadata, as
+and the geometries a [GeoArrow](https://geoarrow.org) column: ISO WKB (`geoarrow.wkb`) by default,
+which holds any geometry (including Z and M dimensions; absent Z or M ordinates within a
+mixed-dimension geometry are written as `0.0`), or the native encodings for layers of one geometry
+type (a type and its multi-part form are written as the multi-part form). The CRS is in the
+column's metadata, as
 PROJJSON. On import, the geometry column is found by its GeoArrow metadata (WKB, WKT or native),
 GDAL's `ogc.wkb`, GeoParquet `geo` metadata (as `pyarrow.parquet` keeps it), or a binary column
 named `geometry` or `wkb_geometry`; struct columns are flattened and lists become JSON, as in GDAL.
@@ -543,15 +545,15 @@ options, GDAL's arithmetic and the known differences.
 
 ### Warp progress and cancellation
 
-Pass `progress` to `terrio.warp` to receive a nondecreasing fraction from 0 to 1.
-Reports arrive at the start, after output chunks for windowed warps or after
-sources for whole-raster warps, and reach 1 before publication. Writing a
-warped VRT reports 0 and 1 around planning. The callback runs synchronously
-during the call. Returning `None` or a truthy value continues, and any other
-falsy value raises `terrio.errors.CancelledError`. Exceptions from the
-callback propagate to the caller. Cancellation, including at 1, leaves the
-destination untouched because Python writes it after the warp or VRT plan
-completes.
+Pass `progress` to `terrio.warp`, `terrio.rio.warp.reproject`, `WarpedVRT`, or
+`WarpedVRT.read` to receive a nondecreasing fraction from 0 to 1. Reports arrive
+at the start, between chunks or regions, periodically across output rows on slow
+chunks, and reach 1 before publication or returning. Writing a warped VRT
+reports 0 and 1 around planning. The callback runs synchronously during the
+call. Returning `None` or a truthy value continues, and any other falsy value
+raises `terrio.errors.CancelledError`. Exceptions from the callback propagate to
+the caller. Cancellation, including at 1, leaves the destination untouched (and
+does not cache half-computed blocks in `WarpedVRT`).
 JavaScript uses a stricter cancellation rule: only the boolean `false` cancels.
 
 ```python
@@ -561,6 +563,41 @@ def report(fraction):
 
 terrio.warp("dem.tif", "dem_4326.tif", t_srs="EPSG:4326", progress=report)
 ```
+
+To cancel `terrio.rio` reads and warps without changing rasterio-compatible
+callers, use `terrio.CancelToken` and `terrio.cancel_scope` (also re-exported
+from `terrio.rio`). `cancel_scope` is stored in a `contextvars.ContextVar`, so
+it propagates into worker threads launched with `asyncio.to_thread` or
+`contextvars.copy_context().run` and composes cleanly when nested:
+
+```python
+import asyncio
+import terrio
+import terrio.rio as rio
+from terrio.rio.vrt import WarpedVRT
+
+def read_tile(path):
+    with rio.open(path) as src, WarpedVRT(src, crs="EPSG:4326") as vrt:
+        return vrt.read(1)
+
+# Bound a read by wall-clock timeout (checked natively without holding the GIL):
+async def bounded(path):
+    with terrio.cancel_scope(timeout=1.0):
+        return await asyncio.to_thread(read_tile, path)
+
+# Or cancel from another thread with a shared token:
+token = terrio.CancelToken()
+# Worker: with terrio.cancel_scope(token): read_tile(path)
+# Caller: token.cancel()
+```
+
+`cancel_scope` accepts `token` (a `CancelToken`), `timeout` (seconds from scope
+entry on the monotonic clock), or `deadline` (an absolute `time.monotonic()`
+timestamp). `WarpedVRT` reads, `terrio.rio.warp.reproject`, resampled
+`DatasetReader.read`, and `terrio.warp` check the active scope across chunks and
+output rows and raise `terrio.errors.CancelledError` when cancelled. Subsequent
+reads on an open `DatasetReader` or `WarpedVRT` after a cancelled read continue
+to work cleanly.
 
 ### Warp source overviews
 

@@ -65,7 +65,6 @@ jpeg-decoder.workspace = true
 laz = { workspace = true, optional = true }
 e57 = { workspace = true, optional = true }
 delaunator = { workspace = true, optional = true }
-jpeg-encoder.workspace = true
 image-webp.workspace = true
 webp-rust.workspace = true
 # JPEG 2000, in WebAssembly builds too (see `drivers::jp2` for the allocator it links against).
@@ -214,6 +213,7 @@ windows-sys = { workspace = true, features = [
 same-file.workspace = true
 
 [dev-dependencies]
+jpeg-encoder.workspace = true
 tempfile.workspace = true
 webpki-root-certs.workspace = true
 
@@ -417,6 +417,10 @@ path = "tests/remote_vector_response.rs"
 [[test]]
 name = "remote_zarr"
 path = "tests/remote_zarr.rs"
+
+[[test]]
+name = "shapefile_remote"
+path = "tests/shapefile_remote.rs"
 
 [[test]]
 name = "shapefile_archive"

@@ -251,11 +251,18 @@ def test_rio_writer_preserves_policy_errors_and_cleans_temporary_files(
 
 @pytest.mark.skipif(sys.platform != "linux", reason="uses the Linux usable-memory policy")
 def test_vrt_working_memory_refusal_reaches_python(tmp_path):
-    """A small Byte window fits while full-size Float64 VRT work does not."""
+    """A small Byte window fits while full-size Float64 VRT work does not.
+
+    The ComplexSource, off the raster and never opened, keeps the band composited through
+    Float64 arrays: a band of plain sources alone is copied in its own type.
+    """
     path = tmp_path / "working.vrt"
     path.write_text(
         '<VRTDataset rasterXSize="3000" rasterYSize="3000">'
         '<VRTRasterBand dataType="Byte" band="1"><NoDataValue>7</NoDataValue>'
+        "<ComplexSource><SourceFilename>missing.tif</SourceFilename><SourceBand>1</SourceBand>"
+        '<SrcRect xOff="0" yOff="0" xSize="1" ySize="1"/>'
+        '<DstRect xOff="4000" yOff="0" xSize="1" ySize="1"/></ComplexSource>'
         "</VRTRasterBand></VRTDataset>"
     )
     script = """

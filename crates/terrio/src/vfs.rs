@@ -15,7 +15,8 @@
 //! - `az://container/blob` (public containers, or with a SAS token in `AZURE_STORAGE_SAS_TOKEN`),
 //!   in the storage account named by `AZURE_STORAGE_ACCOUNT`; without it, `az://account/container/blob`;
 //! - zip archives, either the archive alone (its main dataset is opened) or `archive.zip!inner/path`;
-//! - GDAL's virtual file system prefixes `/vsicurl/`, `/vsis3/`, `/vsigs/`, `/vsiaz/` and `/vsizip/`.
+//! - GDAL's virtual file system prefixes `/vsicurl/`, `/vsis3/`, `/vsigs/`, `/vsiaz/`, `/vsizip/`
+//!   and `/vsisubfile/OFFSET_LENGTH,PATH` (or `/vsisubfile/OFFSET,PATH`).
 //!
 //! [`resolve`] copies remote files and archive members to a temporary directory that lives as long
 //! as the returned [`LocalPath`]. GeoTIFFs can instead be read in place, fetching only the parts
@@ -110,6 +111,141 @@ fn invalid_azure_location(name: &str) -> Option<String> {
     name.starts_with("azure+").then(|| format!("'{}...' is not a dataset name: `azure+` marks terrio's own URLs", &name[..6]))
 }
 
+/// Maximum nesting depth for `/vsisubfile/` layers, preventing stack overflow on adversarial
+/// deeply nested paths.
+pub(crate) const MAX_SUBFILE_DEPTH: usize = 16;
+
+/// Why a name that looks like a `/vsisubfile/` location is not one, for names [`Location::parse`]
+/// leaves local so callers report an invalid argument instead of a missing file.
+fn invalid_subfile_location(name: &str) -> Option<String> {
+    let mut cur = name;
+    let mut depth = 0usize;
+    loop {
+        if let Some(rest) = cur.strip_prefix("/vsisubfile/") {
+            depth += 1;
+            if depth > MAX_SUBFILE_DEPTH {
+                let shown = crate::vsi::redact_diagnostic_location(name);
+                return Some(format!(
+                    "'{shown}' is not a valid /vsisubfile/ location: nesting depth exceeds maximum ({MAX_SUBFILE_DEPTH})"
+                ));
+            }
+            match parse_subfile_spec(rest) {
+                Ok((_, _, target)) => cur = target,
+                Err(reason) => {
+                    let shown = crate::vsi::redact_diagnostic_location(name);
+                    return Some(format!("'{shown}' is not a valid /vsisubfile/ location: {reason}"));
+                }
+            }
+        } else if depth > 0
+            && let Some(rest) = cur.strip_prefix("/vsicurl/")
+        {
+            cur = rest;
+        } else {
+            return None;
+        }
+    }
+}
+
+/// Checks that a local path is not a malformed `/vsiaz/`, `az://`, `azure+`, or `/vsisubfile/`
+/// virtual path left as `Location::Local` by [`Location::parse`].
+pub(crate) fn check_local_not_invalid_vsi(path: &Path) -> Result<()> {
+    let name = path.to_string_lossy();
+    if let Some(reason) = invalid_azure_location(&name).or_else(|| invalid_subfile_location(&name)) {
+        return Err(Error::InvalidArgument(reason));
+    }
+    Ok(())
+}
+
+/// Parses the remainder of `/vsisubfile/<offset>[_<length>],<target>` after `/vsisubfile/`.
+/// Matches GDAL 3.13.3 (`port/cpl_vsil_subfile.cpp`) while strictly validating decimal digits and
+/// rejecting overflow or empty targets. A length of `0` extends to EOF, as in GDAL.
+pub(crate) fn parse_subfile_spec(rest: &str) -> std::result::Result<(u64, Option<u64>, &str), String> {
+    let Some((range_spec, target)) = rest.split_once(',') else {
+        return Err("expected '/vsisubfile/OFFSET[_LENGTH],PATH'".into());
+    };
+    if target.is_empty() {
+        return Err("missing target path after ','".into());
+    }
+    let parse_u64 = |s: &str, label: &str| -> std::result::Result<u64, String> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("{label} must contain only decimal digits"));
+        }
+        s.parse::<u64>().map_err(|_| format!("{label} overflows u64"))
+    };
+    if let Some((off_s, len_s)) = range_spec.split_once('_') {
+        let offset = parse_u64(off_s, "offset")?;
+        let len = parse_u64(len_s, "length")?;
+        if offset.checked_add(len).is_none() {
+            return Err(format!("offset {offset} + length {len} overflows u64"));
+        }
+        Ok((offset, (len > 0).then_some(len), target))
+    } else {
+        let offset = parse_u64(range_spec, "offset")?;
+        Ok((offset, None, target))
+    }
+}
+
+/// Parses one or more nested `/vsisubfile/<spec>,<target>` layers iteratively, enforcing
+/// [`MAX_SUBFILE_DEPTH`]. Explicit `/vsizip/` targets are parsed as archives, while everything
+/// else stays unarchived so a byte slice of a `.zip` file addresses the raw bytes of the archive
+/// rather than extracting its main dataset.
+fn parse_subfile_layers(input: &str, depth: usize) -> Location {
+    let mut layers = Vec::new();
+    let mut cur = input;
+    while let Some(rest) = cur.strip_prefix("/vsisubfile/") {
+        if depth + layers.len() >= MAX_SUBFILE_DEPTH {
+            return Location::Local(PathBuf::from(input));
+        }
+        let Ok((offset, length, target)) = parse_subfile_spec(rest) else {
+            return Location::Local(PathBuf::from(input));
+        };
+        layers.push((offset, length));
+        cur = target;
+    }
+    let next_depth = depth + layers.len();
+    let mut loc = if cur.starts_with("/vsizip/") {
+        Location::parse_with_depth(cur, next_depth)
+    } else {
+        Location::parse_unarchived_with_depth(cur, next_depth)
+    };
+    for (offset, length) in layers.into_iter().rev() {
+        loc = Location::Subfile { source: Box::new(loc), offset, length };
+    }
+    loc
+}
+
+/// Composes nested `(offset, length)` subfile layers from outermost to innermost into a single
+/// `(offset, length)` pair, validating bounds against outer explicit lengths and rejecting `u64`
+/// overflow. Preserves `Some(0)` as an empty range rather than "to EOF". Shared by
+/// [`Location::flatten_subfile`] and [`crate::vsi`].
+pub(crate) fn compose_subfile_ranges(layers: &[(u64, Option<u64>)]) -> Result<(u64, Option<u64>)> {
+    let mut acc_offset = 0u64;
+    let mut acc_len: Option<u64> = None;
+    for &(offset, length) in layers.iter().rev() {
+        if let Some(outer_len) = acc_len {
+            if offset > outer_len {
+                return Err(Error::InvalidArgument(format!(
+                    "subfile offset {offset} is past the end of the outer subfile ({outer_len} bytes)"
+                )));
+            }
+            let avail = outer_len - offset;
+            acc_len = Some(match length {
+                Some(len) => len.min(avail),
+                None => avail,
+            });
+        } else {
+            acc_len = length;
+        }
+        acc_offset = acc_offset.checked_add(offset).ok_or_else(|| Error::InvalidArgument("nested subfile offset overflows u64".into()))?;
+        if let Some(len) = acc_len
+            && acc_offset.checked_add(len).is_none()
+        {
+            return Err(Error::InvalidArgument("nested subfile range overflows u64".into()));
+        }
+    }
+    Ok((acc_offset, acc_len))
+}
+
 /// A dataset location resolved to the local file system.
 #[derive(Debug)]
 pub struct LocalPath {
@@ -167,17 +303,34 @@ pub enum Location {
         /// The member's path within the archive.
         inner: Option<String>,
     },
+    /// A byte range `[offset, offset + length)` (or `[offset, EOF)` when `length` is `None`) of
+    /// another location, as GDAL's `/vsisubfile/OFFSET[_LENGTH],PATH` names it.
+    Subfile {
+        /// The underlying file, URL, object or archive member.
+        source: Box<Location>,
+        /// Starting byte offset in `source`.
+        offset: u64,
+        /// Byte length, or `None` to extend to the end of `source`.
+        length: Option<u64>,
+    },
 }
 
 impl Location {
     /// Parses a dataset location.
     pub fn parse(input: &str) -> Self {
+        Self::parse_with_depth(input, 0)
+    }
+
+    fn parse_with_depth(input: &str, depth: usize) -> Self {
+        if input.starts_with("/vsisubfile/") {
+            return parse_subfile_layers(input, depth);
+        }
         if let Some(rest) = input.strip_prefix("/vsizip/") {
             // GDAL's `/vsizip/{archive}/member`: the braces delimit the archive, whatever its name.
             if let Some((archive, inner)) = rest.strip_prefix('{').and_then(|r| r.split_once('}')) {
                 let inner = inner.trim_start_matches('/');
                 return Location::Zip {
-                    archive: Box::new(Location::parse_unarchived(archive)),
+                    archive: Box::new(Location::parse_unarchived_with_depth(archive, depth)),
                     inner: (!inner.is_empty()).then(|| inner.to_string()),
                 };
             }
@@ -186,32 +339,32 @@ impl Location {
                 Some(end) => {
                     let inner = rest[end..].trim_start_matches('/');
                     Location::Zip {
-                        archive: Box::new(Location::parse_unarchived(&rest[..end])),
+                        archive: Box::new(Location::parse_unarchived_with_depth(&rest[..end], depth)),
                         inner: (!inner.is_empty()).then(|| inner.to_string()),
                     }
                 }
-                None => Location::Zip { archive: Box::new(Location::parse_unarchived(&rest)), inner: None },
+                None => Location::Zip { archive: Box::new(Location::parse_unarchived_with_depth(&rest, depth)), inner: None },
             };
         }
         if let Some(rest) = input.strip_prefix("/vsicurl/") {
-            return Location::parse(rest);
+            return Location::parse_with_depth(rest, depth);
         }
         if let Some(rest) = input.strip_prefix("/vsis3/") {
-            return Location::parse(&format!("s3://{rest}"));
+            return Location::parse_with_depth(&format!("s3://{rest}"), depth);
         }
         if let Some(rest) = input.strip_prefix("/vsigs/") {
-            return Location::parse(&format!("gs://{rest}"));
+            return Location::parse_with_depth(&format!("gs://{rest}"), depth);
         }
         if let Some(rest) = input.strip_prefix("/vsiaz/") {
-            return Location::parse(&format!("az://{rest}"));
+            return Location::parse_with_depth(&format!("az://{rest}"), depth);
         }
         if let Some((archive, inner)) = input.split_once(".zip!") {
             return Location::Zip {
-                archive: Box::new(Location::parse_unarchived(&format!("{archive}.zip"))),
+                archive: Box::new(Location::parse_unarchived_with_depth(&format!("{archive}.zip"), depth)),
                 inner: Some(inner.trim_start_matches('/').to_string()),
             };
         }
-        let base = Location::parse_unarchived(input);
+        let base = Location::parse_unarchived_with_depth(input, depth);
         if extension_of(&base.file_name()).as_deref() == Some("zip") {
             return Location::Zip { archive: Box::new(base), inner: None };
         }
@@ -220,17 +373,24 @@ impl Location {
 
     /// Parses a location that is not looked into even when it is an archive.
     pub(crate) fn parse_unarchived(input: &str) -> Self {
+        Self::parse_unarchived_with_depth(input, 0)
+    }
+
+    fn parse_unarchived_with_depth(input: &str, depth: usize) -> Self {
+        if input.starts_with("/vsisubfile/") {
+            return parse_subfile_layers(input, depth);
+        }
         if let Some(rest) = input.strip_prefix("/vsicurl/") {
-            return Location::parse_unarchived(rest);
+            return Location::parse_unarchived_with_depth(rest, depth);
         }
         if let Some(rest) = input.strip_prefix("/vsis3/") {
-            return Location::parse_unarchived(&format!("s3://{rest}"));
+            return Location::parse_unarchived_with_depth(&format!("s3://{rest}"), depth);
         }
         if let Some(rest) = input.strip_prefix("/vsigs/") {
-            return Location::parse_unarchived(&format!("gs://{rest}"));
+            return Location::parse_unarchived_with_depth(&format!("gs://{rest}"), depth);
         }
         if let Some(rest) = input.strip_prefix("/vsiaz/") {
-            return Location::parse_unarchived(&format!("az://{rest}"));
+            return Location::parse_unarchived_with_depth(&format!("az://{rest}"), depth);
         }
         if let Some(rest) = input.strip_prefix("s3://") {
             let (bucket, key) = rest.split_once('/').unwrap_or((rest, ""));
@@ -284,9 +444,88 @@ impl Location {
         }
     }
 
-    /// Whether the dataset is on the local file system (not remote, not in an archive).
+    /// Whether the dataset is on the local file system (not remote, not in an archive or subfile).
     pub fn is_local(&self) -> bool {
         matches!(self, Location::Local(_))
+    }
+
+    /// Whether the location is backed by a local file, directly or through `/vsizip/` or `/vsisubfile/`.
+    pub(crate) fn is_local_backed(&self) -> bool {
+        match self {
+            Location::Local(_) => true,
+            Location::Zip { archive, .. } => archive.is_local_backed(),
+            Location::Subfile { source, .. } => source.is_local_backed(),
+            Location::Url(_) | Location::S3 { .. } => false,
+        }
+    }
+
+    /// The underlying non-container location (unwrapping `/vsizip/` and `/vsisubfile/`).
+    pub(crate) fn backing(&self) -> &Location {
+        match self {
+            Location::Zip { archive, .. } => archive.backing(),
+            Location::Subfile { source, .. } => source.backing(),
+            other => other,
+        }
+    }
+
+    /// Unwraps one or more nested [`Location::Subfile`] layers into `(base, offset, length)`,
+    /// checking bounds against outer explicit lengths and rejecting `u64` overflow.
+    #[doc(hidden)]
+    pub fn flatten_subfile(&self) -> Result<(&Location, u64, Option<u64>)> {
+        let mut layers = Vec::new();
+        let mut cur = self;
+        while let Location::Subfile { source, offset, length } = cur {
+            layers.push((*offset, *length));
+            cur = source;
+        }
+        let (offset, length) = compose_subfile_ranges(&layers)?;
+        Ok((cur, offset, length))
+    }
+
+    /// Opens a `Read + Seek` handle over a `/vsisubfile/` location in place when backed by a local
+    /// file, remote object or seekable ZIP member, falling back to [`resolve`] otherwise. Returns
+    /// `Ok(None)` when backed by a local path that is not an existing regular file.
+    #[doc(hidden)]
+    #[cfg(not(target_family = "wasm"))]
+    pub fn open_subfile_reader(&self, path: &str) -> Result<Option<SubfileReader>> {
+        let (base, offset, length) = self.flatten_subfile()?;
+        match base {
+            #[cfg(remote)]
+            Location::Url(_) | Location::S3 { .. } => {
+                let remote = base.remote().ok_or_else(|| Error::InvalidArgument(format!("'{path}' is not remote")))?;
+                let reader = crate::http::RangeReader::open_subfile(&remote, offset, length, crate::http::HttpOptions::from_env())?;
+                Ok(Some(SubfileReader { inner: SubfileReaderInner::Remote(reader), _temp: None }))
+            }
+            #[cfg(not(remote))]
+            Location::Url(_) | Location::S3 { .. } => Err(Error::disabled("remote")),
+            Location::Local(p) => {
+                check_local_not_invalid_vsi(p)?;
+                if !p.is_file() {
+                    return Ok(None);
+                }
+                let cursor = crate::geotiff::FileCursor::new_subfile(std::fs::File::open(p)?, offset, length)?;
+                Ok(Some(SubfileReader { inner: SubfileReaderInner::Local(NearSeek::new(cursor)), _temp: None }))
+            }
+            Location::Zip { archive, inner: Some(inner) } => {
+                if let Some(mut member) = crate::vsi::sozip::open_member(archive, inner.trim_start_matches('/'))? {
+                    let total = member.seek(SeekFrom::End(0))?;
+                    let len = bounded_subfile_len(total, offset, length)?;
+                    member.seek(SeekFrom::Start(offset))?;
+                    return Ok(Some(SubfileReader {
+                        inner: SubfileReaderInner::Zip { reader: Box::new(member), base: offset, len, pos: 0 },
+                        _temp: None,
+                    }));
+                }
+                let local = resolve(path)?;
+                let cursor = crate::geotiff::FileCursor::new(std::fs::File::open(local.path())?);
+                Ok(Some(SubfileReader { inner: SubfileReaderInner::Local(NearSeek::new(cursor)), _temp: Some(local) }))
+            }
+            _ => {
+                let local = resolve(path)?;
+                let cursor = crate::geotiff::FileCursor::new(std::fs::File::open(local.path())?);
+                Ok(Some(SubfileReader { inner: SubfileReaderInner::Local(NearSeek::new(cursor)), _temp: Some(local) }))
+            }
+        }
     }
 
     /// The location's file name.
@@ -300,6 +539,7 @@ impl Location {
                 inner.rsplit('/').next().unwrap_or(inner).to_string()
             }
             Location::Zip { archive, inner: None } => archive.file_name(),
+            Location::Subfile { source, .. } => source.file_name(),
         }
     }
 
@@ -347,7 +587,7 @@ fn archive_main_member(path: &Path) -> Option<String> {
 
 /// The main dataset among an archive's entry names: the first (by name) with the
 /// highest-priority extension. A Zarr store is its directory, whose files are not candidates.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn main_member(names: &[String]) -> Option<String> {
     let mut candidates: Vec<String> = names
         .iter()
@@ -434,18 +674,20 @@ pub fn resolve(input: &str) -> Result<LocalPath> {
 
 fn resolve_location(loc: &Location) -> Result<LocalPath> {
     match loc {
-        Location::Local(p) => match invalid_azure_location(&p.to_string_lossy()) {
-            Some(reason) => Err(Error::InvalidArgument(reason)),
-            None => Ok(LocalPath::local(p.clone())),
-        },
+        Location::Local(p) => {
+            check_local_not_invalid_vsi(p)?;
+            Ok(LocalPath::local(p.clone()))
+        }
         #[cfg(remote)]
         Location::Url(_) | Location::S3 { .. } => download(loc),
         #[cfg(all(not(remote), not(target_family = "wasm")))]
         Location::Url(_) | Location::S3 { .. } => Err(Error::disabled("remote")),
         #[cfg(not(target_family = "wasm"))]
         Location::Zip { archive, inner } => extract(archive, inner.as_deref()),
+        #[cfg(not(target_family = "wasm"))]
+        Location::Subfile { .. } => extract_subfile(loc),
         #[cfg(target_family = "wasm")]
-        _ => Err(Error::Unsupported("remote files and archives are not supported in WebAssembly builds".into())),
+        _ => Err(Error::Unsupported("remote files, archives and subfiles are not supported in WebAssembly builds".into())),
     }
 }
 
@@ -456,10 +698,14 @@ impl Location {
     pub(crate) fn shown(&self) -> String {
         match self {
             Location::Url(u) => {
-                let u = u.strip_prefix(crate::http::azure_bearer_prefix()).unwrap_or(u);
-                u.split(['?', '#']).next().unwrap_or(u).to_string()
+                let u = crate::vsi::listing::redact_url(u);
+                u.split(['?', '#']).next().unwrap_or(&u).to_string()
             }
             Location::S3 { bucket, key } => format!("s3://{bucket}/{key}"),
+            Location::Subfile { source, offset, length } => match length {
+                Some(len) => format!("/vsisubfile/{offset}_{len},{}", source.shown()),
+                None => format!("/vsisubfile/{offset},{}", source.shown()),
+            },
             other => other.file_name(),
         }
     }
@@ -477,7 +723,7 @@ impl Location {
 
     /// The same location with another extension (for sidecar files).
     #[cfg(remote)]
-    fn with_extension(&self, ext: &str) -> Option<Location> {
+    pub(crate) fn with_extension(&self, ext: &str) -> Option<Location> {
         let swap = |s: &str| {
             let (path, query) = s.split_once('?').map_or((s, None), |(p, q)| (p, Some(q)));
             let dot = path.rfind('.').filter(|&i| !path[i..].contains('/'))?;
@@ -491,8 +737,8 @@ impl Location {
     }
 }
 
-#[cfg(remote)]
-fn download_file_name(name: &str) -> String {
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn download_file_name(name: &str) -> String {
     // URI paths and object keys use '/', but their last component may still contain
     // Windows roots, drive-relative paths, separators, devices, or alternate streams.
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
@@ -887,7 +1133,7 @@ fn is_past_declared(e: &std::io::Error) -> bool {
 }
 
 /// The names of an archive's entries, with `/` separators.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn entry_names<R: Read + Seek>(zip: &zip::ZipArchive<R>) -> Vec<String> {
     (0..zip.len()).map(|i| zip.name_for_index(i).and_then(|n| n.ok()).map(|n| n.replace('\\', "/")).unwrap_or_default()).collect()
 }
@@ -896,7 +1142,7 @@ fn entry_names<R: Read + Seek>(zip: &zip::ZipArchive<R>) -> Vec<String> {
 /// its stem (a shapefile's `.shx`, `.dbf`, `.prj` and `.cpg`, a raster's world file or
 /// `.aux.xml`), which drivers open next to a dataset as GDAL's do inside archives; or, when
 /// `inner` names a directory (a Zarr store), the files under it. `None` when it is in neither.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn select_entries(names: &[String], inner: &str) -> Option<Vec<usize>> {
     let split = |name: &str| -> (String, String) {
         match name.rsplit_once('/') {
@@ -942,6 +1188,45 @@ fn extract(archive: &Location, inner: Option<&str>) -> Result<LocalPath> {
 #[cfg(not(target_family = "wasm"))]
 type Prefetch<'a> = &'a dyn Fn(&[(u64, u64)]) -> Result<()>;
 
+/// Validates a selected archive entry's extracted path against symlinks, traversal, and destination
+/// collisions, returning its relative path and, when under `member/`, its normalized relative tail
+/// while checking that every entry under `member/` shares one extracted store root.
+#[cfg(not(target_family = "wasm"))]
+fn validated_entry_path(
+    is_symlink: bool,
+    enclosed: Option<PathBuf>,
+    name: &str,
+    member: &str,
+    destinations: &mut std::collections::HashSet<PathBuf>,
+    main_path: &mut Option<PathBuf>,
+) -> Result<(PathBuf, Option<String>)> {
+    if is_symlink {
+        return Err(Error::Unsupported(format!("zip: '{name}' is a symbolic link")));
+    }
+    let relative = enclosed.ok_or_else(|| zip_error(format!("'{name}' is not a relative path within the archive")))?;
+    if relative.is_absolute() || !destinations.insert(relative.clone()) {
+        return Err(zip_error("multiple members resolve to the same extracted path, or an extracted path is not relative"));
+    }
+    let mut normalized_tail = None;
+    if name == member {
+        *main_path = Some(relative.clone());
+    } else if let Some(tail) = name.strip_prefix(&format!("{member}/")) {
+        let tail = crate::memfs::relative_name(tail)?;
+        let mut root = relative.clone();
+        for _ in Path::new(&tail).components() {
+            if !root.pop() {
+                return Err(zip_error("member is outside the selected store root"));
+            }
+        }
+        if main_path.as_ref().is_some_and(|old| *old != root) {
+            return Err(zip_error("members do not share one extracted store root"));
+        }
+        *main_path = Some(root);
+        normalized_tail = Some(tail);
+    }
+    Ok((relative, normalized_tail))
+}
+
 /// [`extract`] from an archive's bytes: `prefetch` fetches byte ranges ahead of reading them,
 /// `plan` is told the byte ranges `(start, end)` of the members to be read.
 #[cfg(not(target_family = "wasm"))]
@@ -977,28 +1262,7 @@ fn extract_from<R: Read + Seek>(
     for &i in &selected {
         let e = zip.by_index_data(i)?;
         let name = &names[i];
-        if e.is_symlink() {
-            return Err(Error::Unsupported(format!("zip: '{name}' is a symbolic link")));
-        }
-        let relative = e.enclosed_name().ok_or_else(|| zip_error(format!("'{name}' is not a relative path within the archive")))?;
-        if relative.is_absolute() || !destinations.insert(relative.clone()) {
-            return Err(zip_error("multiple members resolve to the same extracted path, or an extracted path is not relative"));
-        }
-        if name == &member {
-            main_path = Some(relative.clone());
-        } else if let Some(tail) = name.strip_prefix(&format!("{member}/")) {
-            let tail = crate::memfs::relative_name(tail)?;
-            let mut root = relative.clone();
-            for _ in Path::new(&tail).components() {
-                if !root.pop() {
-                    return Err(zip_error("member is outside the selected store root"));
-                }
-            }
-            if main_path.as_ref().is_some_and(|old| *old != root) {
-                return Err(zip_error("members do not share one extracted store root"));
-            }
-            main_path = Some(root);
-        }
+        let (relative, _) = validated_entry_path(e.is_symlink(), e.enclosed_name(), name, &member, &mut destinations, &mut main_path)?;
         paths.insert(i, relative);
         let (size, packed) = (e.size(), e.compressed_size());
         limits.check_ratio("zip", name, size, packed)?;
@@ -1084,41 +1348,494 @@ pub(crate) fn azure_token_endpoint(get: &dyn Fn(&str) -> Option<String>) -> Opti
     Some(azure_endpoint_with(&account, get))
 }
 
-/// The first `n` bytes of the member a zip location names (its main dataset when it names
-/// none), read without extracting anything, for identifying the member's format before it is
-/// opened. `None` when the location is not in an archive or the member cannot be read.
-pub(crate) fn member_head(loc: &Location, n: u64) -> Option<Vec<u8>> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let Location::Zip { archive, inner } = loc else { return None };
-        #[cfg(remote)]
-        if let Some(remote) = archive.remote() {
-            return head_from(crate::http::RangeReader::open(&remote).ok()?, inner.as_deref(), n).ok();
-        }
-        let Location::Local(p) = archive.as_ref() else { return None };
-        head_from(std::io::BufReader::new(std::fs::File::open(p).ok()?), inner.as_deref(), n).ok()
+/// Computes the effective length of `[offset, offset + length)` inside a source of `total` bytes,
+/// refusing `offset > total` and clamping `length` at EOF (matching GDAL 3.13.3).
+pub(crate) fn bounded_subfile_len(total: u64, offset: u64, length: Option<u64>) -> Result<u64> {
+    if offset > total {
+        return Err(Error::InvalidArgument(format!("subfile offset {offset} is past the end of the file ({total} bytes)")));
     }
-    #[cfg(target_arch = "wasm32")]
+    let avail = total - offset;
+    Ok(match length {
+        Some(len) => len.min(avail),
+        None => avail,
+    })
+}
+
+/// A `Read + Seek` reader over a `/vsisubfile/` byte range: remote objects by range, local files
+/// by positioned cursor, seekable ZIP members in place, or a bounded extracted slice for compressed
+/// archive members.
+#[doc(hidden)]
+#[cfg(not(target_family = "wasm"))]
+pub struct SubfileReader {
+    inner: SubfileReaderInner,
+    _temp: Option<LocalPath>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+enum SubfileReaderInner {
+    #[cfg(remote)]
+    Remote(crate::http::RangeReader),
+    Local(NearSeek<crate::geotiff::FileCursor>),
+    Zip {
+        reader: Box<crate::vsi::sozip::MemberReader>,
+        base: u64,
+        len: u64,
+        pos: u64,
+    },
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl SubfileReader {
+    /// Effective length of the subfile in bytes.
+    pub fn len(&self) -> std::io::Result<u64> {
+        match &self.inner {
+            #[cfg(remote)]
+            SubfileReaderInner::Remote(r) => Ok(r.len()),
+            SubfileReaderInner::Local(f) => f.get_ref().len(),
+            SubfileReaderInner::Zip { len, .. } => Ok(*len),
+        }
+    }
+
+    /// Whether the subfile has zero bytes.
+    pub fn is_empty(&self) -> std::io::Result<bool> {
+        Ok(self.len()? == 0)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Read for SubfileReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match &mut self.inner {
+            #[cfg(remote)]
+            SubfileReaderInner::Remote(r) => r.read(buf),
+            SubfileReaderInner::Local(f) => f.read(buf),
+            SubfileReaderInner::Zip { reader, base, len, pos } => {
+                if *pos >= *len || buf.is_empty() {
+                    return Ok(0);
+                }
+                let max = (*len - *pos).min(buf.len() as u64) as usize;
+                reader.seek(SeekFrom::Start(*base + *pos))?;
+                let n = reader.read(&mut buf[..max])?;
+                *pos += n as u64;
+                Ok(n)
+            }
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Seek for SubfileReader {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        match &mut self.inner {
+            #[cfg(remote)]
+            SubfileReaderInner::Remote(r) => r.seek(from),
+            SubfileReaderInner::Local(f) => f.seek(from),
+            SubfileReaderInner::Zip { len, pos, .. } => {
+                *pos = crate::sparse::seek_position(*pos, *len, from)?;
+                Ok(*pos)
+            }
+        }
+    }
+}
+
+/// Copies only the `[offset, offset + length)` byte range of a `/vsisubfile/` location to a
+/// temporary file. For compressed (non-SOZip) `/vsizip/` members, the decompressor streams from
+/// the start of the member up to `offset + length` and stops there without writing bytes outside
+/// the slice to disk.
+#[cfg(not(target_family = "wasm"))]
+fn extract_subfile(loc: &Location) -> Result<LocalPath> {
+    let (base, offset, length) = loc.flatten_subfile()?;
+    let temp = tempfile::Builder::new().prefix("terrio-").tempdir()?;
+    let name = download_file_name(&base.file_name());
+    let path = temp.path().join(&name);
+    match base {
+        #[cfg(remote)]
+        Location::Url(_) | Location::S3 { .. } => {
+            let remote = base.remote().ok_or_else(|| Error::InvalidArgument("not a remote location".into()))?;
+            let single = length.filter(|&len| len > 0 && len <= crate::http::SUBFILE_SINGLE_READ);
+            let reader = crate::http::RangeReader::open_subfile_with_first_read(
+                &remote,
+                offset,
+                length,
+                crate::http::HttpOptions::from_env(),
+                crate::http::Redirects::for_reads(),
+                None,
+                single,
+            )?;
+            let mut out = std::fs::File::create(&path)?;
+            reader.copy_to(&mut out)?;
+        }
+        #[cfg(not(remote))]
+        Location::Url(_) | Location::S3 { .. } => return Err(Error::disabled("remote")),
+        Location::Local(p) => {
+            check_local_not_invalid_vsi(p)?;
+            if !std::fs::metadata(p)?.is_file() {
+                return Err(Error::InvalidArgument(format!("'{}' is not a regular file", p.display())));
+            }
+            let mut cursor = crate::geotiff::FileCursor::new_subfile(std::fs::File::open(p)?, offset, length)?;
+            let mut out = std::fs::File::create(&path)?;
+            std::io::copy(&mut cursor, &mut out)?;
+        }
+        Location::Zip { archive, inner } => {
+            let mut out = std::fs::File::create(&path)?;
+            if let Some(member_name) = inner.as_deref()
+                && let Some(mut member) = crate::vsi::sozip::open_member(archive, member_name.trim_start_matches('/'))?
+            {
+                let total = member.seek(SeekFrom::End(0))?;
+                let len = bounded_subfile_len(total, offset, length)?;
+                member.seek(SeekFrom::Start(offset))?;
+                std::io::copy(&mut (&mut member).take(len), &mut out)?;
+            } else {
+                extract_zip_subfile(archive, inner.as_deref(), offset, length, &mut out)?;
+            }
+        }
+        Location::Subfile { .. } => unreachable!("flatten_subfile unwraps nested subfiles"),
+    }
+    Ok(LocalPath { path, _temp: Some(temp) })
+}
+
+/// Streams only `[offset, offset + length)` of a ZIP archive member into `out`, within
+/// [`ZipLimits`], stopping decompression as soon as the slice ends.
+#[cfg(not(target_family = "wasm"))]
+fn extract_zip_subfile(
+    archive: &Location,
+    inner: Option<&str>,
+    offset: u64,
+    length: Option<u64>,
+    out: &mut dyn std::io::Write,
+) -> Result<()> {
+    let limits = ZipLimits::from_config();
+    #[cfg(remote)]
+    if let Some(remote) = archive.remote() {
+        let reader = crate::http::RangeReader::open(&remote)?;
+        return copy_zip_member_slice(reader, archive, inner, offset, length, &limits, out);
+    }
+    let local = resolve_location(archive)?;
+    let file = std::io::BufReader::new(std::fs::File::open(local.path())?);
+    copy_zip_member_slice(file, archive, inner, offset, length, &limits, out)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn copy_zip_member_slice<R: Read + Seek>(
+    mut reader: R,
+    archive: &Location,
+    inner: Option<&str>,
+    offset: u64,
+    length: Option<u64>,
+    limits: &ZipLimits,
+    out: &mut dyn std::io::Write,
+) -> Result<()> {
+    let directory = check_directory(&mut reader, limits)?;
+    let mut zip = open_archive(reader, &directory)?;
+    if zip.len() as u64 > limits.max_entries {
+        return Err(Error::ResourceLimit(format!("zip: the archive lists more than the {} entries allowed", limits.max_entries)));
+    }
+    let names = entry_names(&zip);
+    let member = match inner {
+        Some(inner) => inner.trim_matches('/').to_string(),
+        None => main_member(&names).ok_or_else(|| Error::Unsupported(format!("no dataset found in '{}'", archive.file_name())))?,
+    };
+    let i = names
+        .iter()
+        .position(|name| *name == member)
+        .ok_or_else(|| Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, format!("'{member}' is not in the archive"))))?;
+    let mut entry = zip.by_index(i)?;
+    if entry.is_symlink() {
+        return Err(Error::Unsupported(format!("zip: '{member}' is a symbolic link")));
+    }
+    let (declared, packed) = (entry.size(), entry.compressed_size());
+    limits.check_ratio("zip", &member, declared, packed)?;
+    let len = bounded_subfile_len(declared, offset, length)?;
+    let end = offset.checked_add(len).ok_or_else(|| Error::InvalidArgument("subfile byte range overflows u64".into()))?;
+    limits.check_size("zip", &member, end)?;
+    let past_declared = || Error::ResourceLimit(format!("zip: '{member}' holds more than the {declared} bytes it declares"));
+    let skipped = std::io::copy(&mut (&mut entry).take(offset), &mut std::io::sink())
+        .map_err(|e| if is_past_declared(&e) { past_declared() } else { e.into() })?;
+    if skipped < offset {
+        return Err(Error::InvalidArgument(format!("subfile offset {offset} is past the end of '{member}' ({skipped} bytes)")));
+    }
+    std::io::copy(&mut (&mut entry).take(len), out).map_err(|e| if is_past_declared(&e) { past_declared() } else { e.into() })?;
+    if length.is_none() {
+        // Confirm an open-ended slice did not inflate past its declared size.
+        let mut extra = [0u8; 1];
+        match entry.read(&mut extra) {
+            Ok(0) => {}
+            Ok(_) => return Err(past_declared()),
+            Err(e) if is_past_declared(&e) => return Err(past_declared()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// The first `n` bytes of a `/vsisubfile/` location and its effective length, read without
+/// extracting anything, for format identification before opening.
+pub(crate) fn subfile_head_and_len(loc: &Location, n: u64) -> Option<(Vec<u8>, u64)> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        if !matches!(loc, Location::Subfile { .. }) {
+            return None;
+        }
+        let (base, offset, length) = loc.flatten_subfile().ok()?;
+        #[cfg(remote)]
+        if let Some(remote) = base.remote() {
+            return crate::http::subfile_head_and_len(&remote, offset, length, n).ok();
+        }
+        match base {
+            Location::Local(p) => {
+                if !std::fs::metadata(p).ok()?.is_file() {
+                    return None;
+                }
+                let file = std::fs::File::open(p).ok()?;
+                let mut cursor = crate::geotiff::FileCursor::new_subfile(file, offset, length).ok()?;
+                let subfile_len = cursor.len().ok()?;
+                let mut head = Vec::new();
+                cursor.by_ref().take(n).read_to_end(&mut head).ok()?;
+                Some((head, subfile_len))
+            }
+            Location::Zip { archive, inner } => {
+                if let Some(member_name) = inner.as_deref()
+                    && let Ok(Some(mut member)) = crate::vsi::sozip::open_member(archive, member_name.trim_start_matches('/'))
+                {
+                    let total = member.seek(SeekFrom::End(0)).ok()?;
+                    let subfile_len = bounded_subfile_len(total, offset, length).ok()?;
+                    member.seek(SeekFrom::Start(offset)).ok()?;
+                    let mut head = Vec::new();
+                    member.take(n.min(subfile_len)).read_to_end(&mut head).ok()?;
+                    return Some((head, subfile_len));
+                }
+                zip_subfile_head_and_len(archive, inner.as_deref(), offset, length, n).ok()
+            }
+            _ => None,
+        }
+    }
+    #[cfg(target_family = "wasm")]
     {
         let _ = (loc, n);
         None
     }
 }
 
-/// [`member_head`] from an archive's bytes, within the [`ZipLimits`].
-#[cfg(not(target_arch = "wasm32"))]
-fn head_from<R: Read + Seek>(mut reader: R, inner: Option<&str>, n: u64) -> Result<Vec<u8>> {
-    let directory = check_directory(&mut reader, &ZipLimits::from_config())?;
+#[cfg(not(target_family = "wasm"))]
+fn zip_subfile_head_and_len(archive: &Location, inner: Option<&str>, offset: u64, length: Option<u64>, n: u64) -> Result<(Vec<u8>, u64)> {
+    let limits = ZipLimits::from_config();
+    #[cfg(remote)]
+    if let Some(remote) = archive.remote() {
+        return zip_subfile_head_from(crate::http::RangeReader::open(&remote)?, archive, inner, offset, length, n, &limits);
+    }
+    let Location::Local(p) = archive else {
+        return Err(Error::Unsupported("nested archive subfile head is not supported".into()));
+    };
+    zip_subfile_head_from(std::io::BufReader::new(std::fs::File::open(p)?), archive, inner, offset, length, n, &limits)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn zip_subfile_head_from<R: Read + Seek>(
+    mut reader: R,
+    archive: &Location,
+    inner: Option<&str>,
+    offset: u64,
+    length: Option<u64>,
+    n: u64,
+    limits: &ZipLimits,
+) -> Result<(Vec<u8>, u64)> {
+    let directory = check_directory(&mut reader, limits)?;
     let mut zip = open_archive(reader, &directory)?;
     let names = entry_names(&zip);
     let member = match inner {
         Some(inner) => inner.trim_matches('/').to_string(),
-        None => main_member(&names).ok_or_else(|| zip_error("no dataset in the archive"))?,
+        None => main_member(&names).ok_or_else(|| zip_error(format!("no dataset in '{}'", archive.file_name())))?,
     };
     let i = names.iter().position(|name| *name == member).ok_or_else(|| zip_error(format!("'{member}' is not a file in the archive")))?;
+    let mut entry = zip.by_index(i)?;
+    let (declared, packed) = (entry.size(), entry.compressed_size());
+    limits.check_ratio("zip", &member, declared, packed)?;
+    let subfile_len = bounded_subfile_len(declared, offset, length)?;
+    let want = n.min(subfile_len);
+    let read_end = offset.checked_add(want).ok_or_else(|| Error::InvalidArgument("subfile byte range overflows u64".into()))?;
+    limits.check_size("zip", &member, read_end)?;
+    let skipped = std::io::copy(&mut (&mut entry).take(offset), &mut std::io::sink())?;
+    if skipped < offset {
+        return Err(Error::InvalidArgument(format!("subfile offset {offset} is past the end of '{member}'")));
+    }
     let mut head = Vec::new();
-    zip.by_index(i)?.take(n).read_to_end(&mut head)?;
-    Ok(head)
+    entry.take(want).read_to_end(&mut head)?;
+    Ok((head, subfile_len))
+}
+
+/// An archive's entries and the member `inner` names (its main dataset when it names none),
+/// within the [`ZipLimits`].
+#[cfg(not(target_family = "wasm"))]
+fn archive_member<R: Read + Seek>(mut reader: R, inner: Option<&str>) -> Result<(zip::ZipArchive<R>, Vec<String>, String, ZipLimits)> {
+    let limits = ZipLimits::from_config();
+    let directory = check_directory(&mut reader, &limits)?;
+    let zip = open_archive(reader, &directory)?;
+    limits.check_entries("zip", zip.len() as u64)?;
+    let names = entry_names(&zip);
+    let member = match inner {
+        Some(inner) => inner.trim_end_matches('/').to_string(),
+        None => main_member(&names).ok_or_else(|| zip_error("no dataset in the archive"))?,
+    };
+    Ok((zip, names, member, limits))
+}
+
+/// What the readers of an archive's member find in the copy they extract ([`select_entries`]),
+/// read without extracting the member, for identifying its format before it is opened.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) struct MemberProbe {
+    /// The member, when it is a file.
+    pub(crate) file: Option<MemberFile>,
+    /// A private copy under the names extraction gives, scoped to what current format checks
+    /// inspect: for a file member with `.hdr` sidecars beside it, the full `.hdr` bytes (within
+    /// [`ZipLimits`]) alongside only the member's first `n` bytes; for a directory member, empty
+    /// placeholder files for Zarr root metadata names (existence checks only — callers must not
+    /// rely on placeholder contents or member bytes beyond `n`). `None` when there are none.
+    pub(crate) copy: Option<LocalPath>,
+}
+
+/// An archive's member that is a file: its name, its first bytes and its size.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) struct MemberFile {
+    pub(crate) name: String,
+    pub(crate) head: Vec<u8>,
+    pub(crate) len: u64,
+}
+
+/// First `n` bytes of the member a zip location names (its main dataset when it names none),
+/// without reading sidecars or creating any temporary directory on disk.
+#[cfg_attr(not(feature = "gdal"), allow(dead_code))]
+pub(crate) fn member_head(loc: &Location, n: u64) -> Option<Vec<u8>> {
+    probe_location(loc, n, false).and_then(|probe| probe.file).map(|file| file.head)
+}
+
+/// [`MemberProbe`] of the member a zip location names (its main dataset when it names none), with
+/// its first `n` bytes. `None` when the location is not in an archive or the archive cannot be read.
+pub(crate) fn member_probe(loc: &Location, n: u64) -> Option<MemberProbe> {
+    probe_location(loc, n, true)
+}
+
+fn probe_location(loc: &Location, n: u64, with_copy: bool) -> Option<MemberProbe> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let Location::Zip { archive, inner } = loc else { return None };
+        #[cfg(remote)]
+        if let Some(remote) = archive.remote() {
+            return probe_from(crate::http::RangeReader::open(&remote).ok()?, inner.as_deref(), n, with_copy).ok();
+        }
+        let Location::Local(p) = archive.as_ref() else { return None };
+        probe_from(std::io::BufReader::new(std::fs::File::open(p).ok()?), inner.as_deref(), n, with_copy).ok()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (loc, n, with_copy);
+        None
+    }
+}
+
+/// [`member_probe`] from an archive's bytes, within the [`ZipLimits`].
+#[cfg(not(target_family = "wasm"))]
+fn probe_from<R: Read + Seek>(reader: R, inner: Option<&str>, n: u64, with_copy: bool) -> Result<MemberProbe> {
+    let (mut zip, names, member, limits) = archive_member(reader, inner)?;
+    let base = member.rsplit('/').next().unwrap_or(&member).to_string();
+    let single = |name: &str| Path::new(name).file_name().is_some_and(|f| f == name);
+    let mut copied: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut file = None;
+    let position = names.iter().position(|name| *name == member);
+    if let Some(i) = position {
+        let entry = zip.by_index(i)?;
+        let len = entry.size();
+        let mut head = Vec::new();
+        entry.take(n).read_to_end(&mut head)?;
+        if with_copy && single(&base) {
+            // Track the cumulative byte budget starting from the main member's declared size,
+            // matching `extract_from`. If a sidecar fails ratio/size limits or cannot be read
+            // cleanly, stop copying sidecars while still returning the member's prefix so content
+            // sniffing (such as a VRT named `data.tif`) is preserved.
+            let mut total = len;
+            let mut sidecars = Vec::new();
+            let mut sidecars_ok = true;
+            for j in select_entries(&names, &member).unwrap_or_default() {
+                let name = names[j].rsplit('/').next().unwrap_or_default();
+                if j == i || !name.to_ascii_lowercase().ends_with(".hdr") || !single(name) {
+                    continue;
+                }
+                let Ok(entry) = zip.by_index(j) else {
+                    sidecars_ok = false;
+                    break;
+                };
+                if entry.is_symlink() {
+                    sidecars_ok = false;
+                    break;
+                }
+                let (declared, packed) = (entry.size(), entry.compressed_size());
+                let next_total = total.saturating_add(declared);
+                if limits.check_ratio("zip", &names[j], declared, packed).is_err() || limits.check_size("zip", &member, next_total).is_err()
+                {
+                    sidecars_ok = false;
+                    break;
+                }
+                let mut header = Vec::new();
+                if entry.take(declared.saturating_add(1)).read_to_end(&mut header).is_err() || header.len() as u64 > declared {
+                    sidecars_ok = false;
+                    break;
+                }
+                total = next_total;
+                sidecars.push((name.to_string(), header));
+            }
+            if sidecars_ok && !sidecars.is_empty() {
+                copied = sidecars;
+                copied.push((base.clone(), head.clone()));
+            }
+        }
+        file = Some(MemberFile { name: base.clone(), head, len });
+    }
+    if !with_copy {
+        return Ok(MemberProbe { file, copy: None });
+    }
+    // A directory, extracted with the files under it: empty placeholders for Zarr root metadata
+    // names, since `drivers::zarr::is_zarr` checks file existence only. Match names after the same
+    // safe path normalization and collision/traversal checks that `extract_from` applies.
+    #[cfg(feature = "zarr")]
+    if position.is_none()
+        && single(&base)
+        && let Some(selected) = select_entries(&names, &member)
+    {
+        let mut destinations = std::collections::HashSet::new();
+        let mut main_path = None;
+        let mut root_files = Vec::new();
+        let mut valid = true;
+        for i in selected {
+            let Ok(e) = zip.by_index_data(i) else {
+                valid = false;
+                break;
+            };
+            match validated_entry_path(e.is_symlink(), e.enclosed_name(), &names[i], &member, &mut destinations, &mut main_path) {
+                Ok((_, Some(tail))) if crate::drivers::zarr::ROOT_FILES.contains(&tail.as_str()) => {
+                    root_files.push(tail);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if valid {
+            copied.extend(root_files.into_iter().map(|f| (format!("{base}/{f}"), Vec::new())));
+        }
+    }
+    if copied.is_empty() || !single(&base) {
+        return Ok(MemberProbe { file, copy: None });
+    }
+    let temp = tempfile::Builder::new().prefix("terrio-").tempdir()?;
+    for (name, bytes) in &copied {
+        let path = temp.path().join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, bytes)?;
+    }
+    Ok(MemberProbe { file, copy: Some(LocalPath { path: temp.path().join(&base), _temp: Some(temp) }) })
 }
 
 /// A remote archive read by range: the end of central directory and the directory fetched ahead
@@ -1479,6 +2196,134 @@ mod tests {
         assert_eq!(Location::parse(&zip).dataset_name(), "b.shp");
     }
 
+    /// Catches the private copy `member_probe` makes of a directory member's Zarr metadata, for
+    /// identifying it, being written outside its directory when the member's name ends in `..`:
+    /// no copy is made then, as one is for a store.
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn a_member_probe_copies_nothing_outside_its_own_directory() {
+        let (_d, zip) = archive(&[("x/../.zarray", b"{}", false), ("store/.zarray", b"{}", false)]);
+        let probe = member_probe(&Location::parse(&format!("/vsizip/{zip}/x/..")), 16).unwrap();
+        assert!(probe.file.is_none() && probe.copy.is_none());
+        let probe = member_probe(&Location::parse(&format!("/vsizip/{zip}/store")), 16).unwrap();
+        assert!(probe.copy.is_some_and(|copy| crate::drivers::zarr::is_zarr(copy.path())));
+    }
+
+    /// Catches `member_head` creating a private copy on disk for sidecars or Zarr directories
+    /// when only a member's prefix bytes are needed (for example, in `remote_may_be_vrt`).
+    #[test]
+    fn member_head_reads_prefix_without_copying_sidecars() {
+        let (_d, zip) = archive(&[("data.img", b"<VRTDataset>", false), ("data.hdr", b"ENVI\n", false), ("store/.zarray", b"{}", false)]);
+        let file_loc = Location::parse(&format!("/vsizip/{zip}/data.img"));
+        let head_probe = probe_location(&file_loc, 4, false).unwrap();
+        assert_eq!(head_probe.file.as_ref().map(|f| f.head.as_slice()), Some(b"<VRT".as_slice()));
+        assert!(head_probe.copy.is_none());
+        assert_eq!(member_head(&file_loc, 4).as_deref(), Some(b"<VRT".as_slice()));
+
+        let dir_loc = Location::parse(&format!("/vsizip/{zip}/store"));
+        let dir_probe = probe_location(&dir_loc, 4, false).unwrap();
+        assert!(dir_probe.file.is_none() && dir_probe.copy.is_none());
+        assert!(member_head(&dir_loc, 4).is_none());
+    }
+
+    /// Catches a sidecar failing size, ratio, or cumulative-budget limits discarding the main
+    /// member's prefix (letting a VRT named `data.tif` pass `check_drivers(path, ["GTiff"])`),
+    /// and verifies the sidecar copy enforces one cumulative `TERRIO_ZIP_MAX_SIZE` budget across
+    /// the main member and all copied `.hdr` sidecars.
+    #[test]
+    fn member_probe_keeps_prefix_when_sidecar_fails_limits_and_enforces_cumulative_budget() {
+        let vrt = b"<VRTDataset rasterXSize=\"1\" rasterYSize=\"1\"></VRTDataset>";
+        let gtiff = vec!["GTiff".to_string()];
+
+        // 1. Oversized single `.hdr` sidecar exceeds `TERRIO_ZIP_MAX_SIZE`.
+        let big_hdr = vec![b' '; 2048];
+        let (_d1, zip1) = archive(&[("data.tif", vrt, false), ("data.hdr", &big_hdr, false)]);
+        let path1 = format!("/vsizip/{zip1}/data.tif");
+        with_options(&[("TERRIO_ZIP_MAX_SIZE", "1000")], || {
+            let probe = member_probe(&Location::parse(&path1), 1024).unwrap();
+            assert_eq!(probe.file.as_ref().map(|f| f.head.as_slice()), Some(vrt.as_slice()));
+            assert!(probe.copy.is_none(), "oversized sidecar is not copied");
+            assert_eq!(crate::formats::identify(&path1).by_content.as_deref(), Some("VRT"));
+            let err = crate::formats::check_drivers(&path1, &gtiff).unwrap_err().to_string();
+            assert!(err.contains("holds VRT data"), "{err}");
+        });
+
+        // 2. High-ratio compressed `.hdr` sidecar exceeds `TERRIO_ZIP_MAX_RATIO`.
+        let bomb_hdr = vec![0u8; 64 * 1024];
+        let (_d2, zip2) = archive(&[("data.tif", vrt, false), ("data.hdr", &bomb_hdr, true)]);
+        let path2 = format!("/vsizip/{zip2}/data.tif");
+        with_options(&[("TERRIO_ZIP_MAX_RATIO", "10")], || {
+            let probe = member_probe(&Location::parse(&path2), 1024).unwrap();
+            assert_eq!(probe.file.as_ref().map(|f| f.head.as_slice()), Some(vrt.as_slice()));
+            assert!(probe.copy.is_none(), "high-ratio sidecar is not copied");
+            let err = crate::formats::check_drivers(&path2, &gtiff).unwrap_err().to_string();
+            assert!(err.contains("holds VRT data"), "{err}");
+        });
+
+        // 3. Multiple `.hdr` sidecars each under `TERRIO_ZIP_MAX_SIZE`, but cumulatively over it
+        //    (including the main member's declared size).
+        let hdr1 = vec![b'a'; 400];
+        let hdr2 = vec![b'b'; 400];
+        let (_d3, zip3) = archive(&[("data.tif", vrt, false), ("data.1.hdr", &hdr1, false), ("data.2.hdr", &hdr2, false)]);
+        let path3 = format!("/vsizip/{zip3}/data.tif");
+        let total = vrt.len() + hdr1.len() + hdr2.len();
+        let just_under = (total - 1).to_string();
+        let exact = total.to_string();
+        with_options(&[("TERRIO_ZIP_MAX_SIZE", &just_under)], || {
+            let probe = member_probe(&Location::parse(&path3), 1024).unwrap();
+            assert_eq!(probe.file.as_ref().map(|f| f.head.as_slice()), Some(vrt.as_slice()));
+            assert!(probe.copy.is_none(), "cumulative budget stops sidecar copy");
+            let err = crate::formats::check_drivers(&path3, &gtiff).unwrap_err().to_string();
+            assert!(err.contains("holds VRT data"), "{err}");
+        });
+        with_options(&[("TERRIO_ZIP_MAX_SIZE", &exact)], || {
+            let probe = member_probe(&Location::parse(&path3), 1024).unwrap();
+            assert_eq!(probe.file.as_ref().map(|f| f.head.as_slice()), Some(vrt.as_slice()));
+            assert!(probe.copy.is_some(), "sidecars copy when cumulative total fits the budget");
+        });
+    }
+
+    /// Catches Zarr root metadata under normalized paths (`store.tif/./.zarray`) being missed by
+    /// `member_probe` and `identify` while `extract_from` normalizes them into a Zarr store, and
+    /// verifies traversal and collision refusals match extraction.
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn member_probe_normalizes_zarr_paths_and_preserves_traversal_and_collision_refusals() {
+        let (_d, zip) = archive(&[
+            ("store.tif/./.zarray", b"{}", false),
+            ("dup.tif/.zarray", b"{}", false),
+            ("dup.tif/./.zarray", b"{}", false),
+            ("esc.tif/sub/../.zarray", b"{}", false),
+        ]);
+        let store_path = format!("/vsizip/{zip}/store.tif");
+        let probe = member_probe(&Location::parse(&store_path), 16).unwrap();
+        assert!(probe.copy.is_some_and(|copy| crate::drivers::zarr::is_zarr(copy.path())));
+        assert_eq!(crate::formats::identify(&store_path).by_content.as_deref(), Some("ZARR"));
+        let err = crate::formats::check_drivers(&store_path, &["GTiff".to_string()]).unwrap_err().to_string();
+        assert!(err.contains("holds ZARR data"), "{err}");
+
+        // Destination collision and parent-traversal entries remain refused as in extraction.
+        for bad in ["dup.tif", "esc.tif"] {
+            let bad_path = format!("/vsizip/{zip}/{bad}");
+            assert!(resolve(&bad_path).is_err(), "{bad} must be refused by extraction");
+            let probe = member_probe(&Location::parse(&bad_path), 16).unwrap();
+            assert!(probe.copy.is_none(), "{bad} must not produce a Zarr probe copy");
+        }
+    }
+
+    /// Verifies `probe_from` normalizes inner names with `trim_end_matches('/')`, matching
+    /// `extract_from` rather than trimming leading slashes.
+    #[test]
+    fn member_probe_normalizes_inner_name_as_extraction_does() {
+        let (_d, zip) = archive(&[("data.img", b"<VRTDataset>", false)]);
+        let read_probe = |inner: &str| {
+            let file = std::io::BufReader::new(std::fs::File::open(&zip).unwrap());
+            probe_from(file, Some(inner), 16, true).unwrap()
+        };
+        assert!(read_probe("data.img/").file.is_some(), "trailing slash is trimmed");
+        assert!(read_probe("/data.img").file.is_none(), "leading slash is not trimmed, matching extract_from");
+    }
+
     /// A member whose compression ratio is above the limit is refused before it is
     /// read; a member declaring more than deflate can reach is refused by default, as by GDAL.
     #[test]
@@ -1653,5 +2498,159 @@ mod tests {
         at(&mut r, SeekFrom::End(-16), 99_984);
         assert_eq!(r.get_ref().1, 3);
         assert_eq!(r.stream_position().unwrap(), 99_992);
+    }
+
+    #[test]
+    fn parses_subfile_locations_and_flattens_nesting() {
+        let loc = Location::parse("/vsisubfile/19444351_130499,/vsicurl/https://x.org/forecast.grib2");
+        assert_eq!(
+            loc,
+            Location::Subfile {
+                source: Box::new(Location::Url("https://x.org/forecast.grib2".into())),
+                offset: 19_444_351,
+                length: Some(130_499),
+            }
+        );
+        assert!(!loc.is_local());
+        assert!(!loc.is_local_backed());
+        assert_eq!(loc.file_name(), "forecast.grib2");
+        assert!(loc.remote().is_none());
+
+        // Omitted length and length 0 both extend to EOF (GDAL 3.13.3).
+        assert_eq!(
+            Location::parse("/vsisubfile/100,/vsis3/bucket/dir/a.grib2"),
+            Location::Subfile {
+                source: Box::new(Location::S3 { bucket: "bucket".into(), key: "dir/a.grib2".into() }),
+                offset: 100,
+                length: None,
+            }
+        );
+        assert_eq!(
+            Location::parse("/vsisubfile/100_0,local.grib2"),
+            Location::Subfile { source: Box::new(Location::Local("local.grib2".into())), offset: 100, length: None }
+        );
+        // Splits at the first comma so filenames with commas are kept intact.
+        let comma = Location::parse("/vsisubfile/5_4,dir/a,b.bin");
+        assert_eq!(comma, Location::Subfile { source: Box::new(Location::Local("dir/a,b.bin".into())), offset: 5, length: Some(4) });
+        assert!(comma.is_local_backed());
+        // Raw byte slice of a `.zip` file stays unarchived unless `/vsizip/` is explicit.
+        assert_eq!(
+            Location::parse("/vsisubfile/10_20,archive.zip"),
+            Location::Subfile { source: Box::new(Location::Local("archive.zip".into())), offset: 10, length: Some(20) }
+        );
+        assert_eq!(
+            Location::parse("/vsisubfile/10_20,/vsizip/archive.zip/member.bin"),
+            Location::Subfile {
+                source: Box::new(Location::Zip {
+                    archive: Box::new(Location::Local("archive.zip".into())),
+                    inner: Some("member.bin".into()),
+                }),
+                offset: 10,
+                length: Some(20),
+            }
+        );
+        // Nested `/vsisubfile/` composition matches GDAL 3.13.3.
+        let nested = Location::parse("/vsisubfile/2_8,/vsisubfile/5_12,a.bin");
+        let (base, off, len) = nested.flatten_subfile().unwrap();
+        assert_eq!((base, off, len), (&Location::Local("a.bin".into()), 7, Some(8)));
+        let clamped = Location::parse("/vsisubfile/2_8,/vsisubfile/5_6,a.bin");
+        assert_eq!(clamped.flatten_subfile().unwrap(), (&Location::Local("a.bin".into()), 7, Some(4)));
+        // Exact boundary nesting produces an empty range `Some(0)`, never "to EOF" (`None`).
+        let empty = Location::parse("/vsisubfile/4_2,/vsisubfile/2_4,a.bin");
+        assert_eq!(empty.flatten_subfile().unwrap(), (&Location::Local("a.bin".into()), 6, Some(0)));
+        let oob = Location::parse("/vsisubfile/10_4,/vsisubfile/5_6,a.bin");
+        assert!(matches!(oob.flatten_subfile(), Err(Error::InvalidArgument(_))));
+        // Excessive nesting depth is rejected iteratively without stack overflow.
+        let deep = format!("{}a.bin", "/vsisubfile/0,".repeat(100));
+        let deep_loc = Location::parse(&deep);
+        assert!(matches!(deep_loc, Location::Local(_)));
+        let err = resolve(&deep).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+        assert!(err.to_string().contains("nesting depth"), "{err}");
+    }
+
+    #[test]
+    fn rejects_malformed_subfile_locations_and_redacts_urls() {
+        for bad in [
+            "/vsisubfile/abc,a.bin",
+            "/vsisubfile/-1_5,a.bin",
+            "/vsisubfile/5_-1,a.bin",
+            "/vsisubfile/5_,a.bin",
+            "/vsisubfile/,a.bin",
+            "/vsisubfile/5_4",
+            "/vsisubfile/5_4,",
+            "/vsisubfile/18446744073709551615_1,a.bin",
+            "/vsisubfile/99999999999999999999999_1,a.bin",
+            "/vsisubfile/bad,/vsicurl/https://user:SECRET_PASS@example.test/f.grib2?token=SECRET_TOK",
+            "/vsisubfile/https://user:SECRET_PASS@example.test/a?sig=SECRET_TOK,foo.tif",
+        ] {
+            let err = resolve(bad).unwrap_err();
+            assert!(matches!(err, Error::InvalidArgument(_)), "{bad}: {err:?}");
+            let msg = err.to_string();
+            assert!(!msg.contains("SECRET_PASS") && !msg.contains("SECRET_TOK"), "leaked secret in: {msg}");
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn subfile_over_duplicate_zip_members_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let zip_path = temp.path().join("duplicate_members.zip");
+        std::fs::write(&zip_path, include_bytes!("../tests/data/zip/duplicate_members.zip")).unwrap();
+        let path = format!("/vsisubfile/0_4,/vsizip/{}/data.tif", zip_path.display());
+        let loc = Location::parse(&path);
+        let err = loc.open_subfile_reader(&path).err().expect("duplicate ZIP names must fail");
+        assert!(err.to_string().contains(AMBIGUOUS_ZIP), "{err}");
+        let err = resolve(&path).unwrap_err();
+        assert!(err.to_string().contains(AMBIGUOUS_ZIP), "{err}");
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn subfile_shown_redacts_url_userinfo_and_query() {
+        let loc = Location::parse("/vsisubfile/0_10,/vsicurl/https://user:SECRET_PASS@example.test/a.tif?token=SECRET_TOK");
+        let shown = loc.shown();
+        assert_eq!(shown, "/vsisubfile/0_10,https://example.test/a.tif");
+        assert!(!shown.contains("SECRET_PASS") && !shown.contains("SECRET_TOK"), "{shown}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subfile_resolve_and_validate_cog_refuse_fifo() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success());
+        let path = format!("/vsisubfile/0_4,{}", fifo.display());
+        assert!(matches!(resolve(&path), Err(Error::InvalidArgument(_))));
+        assert!(crate::validate_cog(&path, false).is_err());
+        assert!(subfile_head_and_len(&Location::parse(&path), 16).is_none());
+    }
+
+    #[test]
+    fn resolves_local_subfile_and_checks_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a,b.bin");
+        std::fs::write(&path, b"0123456789abcdefghij").unwrap();
+        let p = path.to_str().unwrap();
+        assert_eq!(std::fs::read(resolve(&format!("/vsisubfile/5_4,{p}")).unwrap().path()).unwrap(), b"5678");
+        assert_eq!(std::fs::read(resolve(&format!("/vsisubfile/5,{p}")).unwrap().path()).unwrap(), b"56789abcdefghij");
+        assert_eq!(std::fs::read(resolve(&format!("/vsisubfile/5_0,{p}")).unwrap().path()).unwrap(), b"56789abcdefghij");
+        assert_eq!(std::fs::read(resolve(&format!("/vsisubfile/5_100,{p}")).unwrap().path()).unwrap(), b"56789abcdefghij");
+        assert_eq!(std::fs::read(resolve(&format!("/vsisubfile/20_5,{p}")).unwrap().path()).unwrap(), b"");
+        assert_eq!(std::fs::read(resolve(&format!("/vsisubfile/2_8,/vsisubfile/5_12,{p}")).unwrap().path()).unwrap(), b"789abcde");
+        assert!(matches!(resolve(&format!("/vsisubfile/25_5,{p}")), Err(Error::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn subfile_over_vsizip_member_sniffs_head_and_extracts_slice() {
+        let payload = b"0123456789GRIBabcdefghij";
+        for deflated in [false, true] {
+            let (_dir, zip_path) = archive(&[("data.bin", payload, deflated)]);
+            let spec = format!("/vsisubfile/10_8,/vsizip/{zip_path}/data.bin");
+            let loc = Location::parse(&spec);
+            assert_eq!(subfile_head_and_len(&loc, 4), Some((b"GRIB".to_vec(), 8)));
+            assert_eq!(std::fs::read(resolve(&spec).unwrap().path()).unwrap(), b"GRIBabcd");
+        }
     }
 }

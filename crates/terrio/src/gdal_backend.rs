@@ -78,7 +78,9 @@ pub fn open(path: &str) -> Result<Dataset> {
 /// [`open`], with options for vector datasets.
 pub(crate) fn open_with(path: &str, options: &VectorOpenOptions) -> Result<Dataset> {
     let _quiet = Quiet::new();
-    let ds = gdal_open(path, GdalOpenFlags::GDAL_OF_RASTER | GdalOpenFlags::GDAL_OF_VECTOR)?;
+    let open_opts = vector_open_options(options)?;
+    let open_opt_refs: Vec<&str> = open_opts.iter().map(String::as_str).collect();
+    let ds = gdal_open_with(path, GdalOpenFlags::GDAL_OF_RASTER | GdalOpenFlags::GDAL_OF_VECTOR, &open_opt_refs)?;
     if ds.raster_count() > 0 || !subdatasets_of(&ds).is_empty() {
         return raster_from(&ds, path).map(Dataset::Raster);
     }
@@ -98,7 +100,9 @@ pub fn open_raster(path: &str) -> Result<RasterDataset> {
 /// `options.spatial_filter` is applied as GDAL's spatial filter.
 pub fn open_vector(path: &str, options: &VectorOpenOptions) -> Result<VectorDataset> {
     let _quiet = Quiet::new();
-    let ds = gdal_open(path, GdalOpenFlags::GDAL_OF_VECTOR)?;
+    let open_opts = vector_open_options(options)?;
+    let open_opt_refs: Vec<&str> = open_opts.iter().map(String::as_str).collect();
+    let ds = gdal_open_with(path, GdalOpenFlags::GDAL_OF_VECTOR, &open_opt_refs)?;
     vector_from(ds, path, options)
 }
 
@@ -802,6 +806,10 @@ fn gdal_name(path: &str) -> String {
             Location::Zip { archive, inner } => {
                 format!("/vsizip/{}{}", name(archive)?, inner.as_deref().map(|i| format!("/{i}")).unwrap_or_default())
             }
+            Location::Subfile { source, offset, length } => match length {
+                Some(len) => format!("/vsisubfile/{offset}_{len},{}", name(source)?),
+                None => format!("/vsisubfile/{offset},{}", name(source)?),
+            },
         })
     }
     // GDAL's own virtual file names and dataset names (`HDF5:"f.h5"://x`) go through untouched.
@@ -823,7 +831,20 @@ pub(crate) fn check_redirect_policy() -> Result<()> {
     Ok(())
 }
 
+fn vector_open_options(options: &VectorOpenOptions) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    if let Some(enc) = options.shapefile.encoding.as_deref() {
+        let canonical = crate::drivers::vector::shapefile::canonical_encoding_name(enc)?;
+        out.push(format!("ENCODING={canonical}"));
+    }
+    Ok(out)
+}
+
 fn gdal_open(path: &str, flags: GdalOpenFlags) -> Result<GdalDataset> {
+    gdal_open_with(path, flags, &[])
+}
+
+fn gdal_open_with(path: &str, flags: GdalOpenFlags, open_options: &[&str]) -> Result<GdalDataset> {
     check_redirect_policy()?;
     crate::stac::check_gdal_asset_read()?;
     // Every dataset GDAL opens (a `GDAL:` name, the fallback for what terrio's drivers cannot read,
@@ -836,7 +857,8 @@ fn gdal_open(path: &str, flags: GdalOpenFlags) -> Result<GdalDataset> {
         }
     }
     let name = gdal_name(path);
-    let options = DatasetOptions { open_flags: flags, ..Default::default() };
+    let options =
+        DatasetOptions { open_flags: flags, open_options: (!open_options.is_empty()).then_some(open_options), ..Default::default() };
     GdalDataset::open_ex(&name, options).map_err(|e| match e {
         gdal::errors::GdalError::NullPointer { .. } => Error::Unsupported(format!(
             "'{path}': GDAL cannot open it ({})",
@@ -1497,5 +1519,45 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn open_vector_forwards_shapefile_encoding_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enc.shp");
+        let path_str = path.to_str().unwrap();
+        let mut layer = crate::Layer::new("enc");
+        layer.add_field(crate::FieldDef::new("name", crate::FieldType::Text));
+        layer.push(crate::Feature {
+            fid: 0,
+            geometry: Some(crate::Geometry::point(1.0, 2.0)),
+            attributes: vec![crate::FieldValue::Text("abcd".into())],
+        });
+        crate::drivers::vector::shapefile::write(&layer, path_str).unwrap();
+
+        // Replace the .dbf with CP1252 bytes (`€uro`) and a conflicting UTF-8 .cpg.
+        let text = b"\x80uro";
+        let mut dbf = vec![0u8; 65];
+        dbf[0] = 3;
+        dbf[4..8].copy_from_slice(&1u32.to_le_bytes());
+        dbf[8..10].copy_from_slice(&65u16.to_le_bytes());
+        dbf[10..12].copy_from_slice(&(1 + text.len() as u16).to_le_bytes());
+        dbf[29] = 0x57;
+        dbf[32..36].copy_from_slice(b"name");
+        dbf[43] = b'C';
+        dbf[48] = text.len() as u8;
+        dbf[64] = 0x0D;
+        dbf.push(b' ');
+        dbf.extend_from_slice(text);
+        dbf.push(0x1A);
+        std::fs::write(dir.path().join("enc.dbf"), &dbf).unwrap();
+        std::fs::write(dir.path().join("enc.cpg"), "UTF-8").unwrap();
+
+        for enc in ["CP1252", "1252", "win1252"] {
+            let mut opts = crate::VectorOpenOptions::default();
+            assert!(opts.set("ENCODING", enc).unwrap());
+            let ds = crate::open_vector(&format!("GDAL:{path_str}"), &opts).unwrap();
+            assert_eq!(ds.layers[0].features[0].attributes[0], crate::FieldValue::Text("€uro".into()), "encoding={enc}");
+        }
     }
 }

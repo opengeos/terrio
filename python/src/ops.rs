@@ -210,13 +210,15 @@ fn open_raster<'py>(py: Python<'py>, path: &str, lazy: bool) -> PyResult<Bound<'
 ///         max_x, max_y)`, in the layer's CRS. GeoPackages find them through their R-tree
 ///         index, FlatGeobuf files with a spatial index through it (by range requests when
 ///         remote) and GeoParquet files through their bounding-box columns, without reading the
-///         other features; unindexed FlatGeobuf files and other formats are read whole, then
-///         filtered.
+///         other features; a shapefile at a URL with a `.shx` and a `.qix` is read by range
+///         requests, the `.qix` nodes, then the records found and their `.dbf` rows; unindexed
+///         FlatGeobuf files and other formats are read whole, then filtered.
 ///     options: Driver open options by their GDAL names, as `terrio convert --oo` takes them:
-///         the CSV options (`X_POSSIBLE_NAMES`, ...), the tile archive options (`ZOOM_LEVEL`,
-///         ...), the GML options (`SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`,
-///         `GML_FIELDTYPES`, `XSD`) and the HECRAS options of HEC-RAS geometry and plan files
-///         (`CELL_SUMMARIES`, `TIME_STEP`, ...; see the HEC-RAS page of the documentation).
+///         the CSV options (`X_POSSIBLE_NAMES`, ...), the Shapefile options (`ENCODING`,
+///         `ORGANIZE_POLYGONS`), the tile archive options (`ZOOM_LEVEL`, ...), the GML options
+///         (`SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`, `GML_FIELDTYPES`, `XSD`) and
+///         the HECRAS options of HEC-RAS geometry and plan files (`CELL_SUMMARIES`, `TIME_STEP`,
+///         ...; see the HEC-RAS page of the documentation).
 ///
 /// Returns:
 ///     VectorDataset: The dataset.
@@ -252,7 +254,7 @@ fn open_vector(
 }
 
 /// Sets driver open options by their GDAL names (`KEY` to `VALUE`).
-fn set_open_options(o: &mut VectorOpenOptions, options: Option<std::collections::BTreeMap<String, String>>) -> PyResult<()> {
+pub(crate) fn set_open_options(o: &mut VectorOpenOptions, options: Option<std::collections::BTreeMap<String, String>>) -> PyResult<()> {
     for (key, value) in options.unwrap_or_default() {
         if !o.set(&key, &value).py()? {
             return Err(invalid(format!("unknown open option '{key}'")));
@@ -516,10 +518,15 @@ fn write_vector(
 ///         raster, raster creation options (`terrio convert --co`), such as COG
 ///         `OVERVIEW_RESAMPLING`, `RESAMPLING` and `OVERVIEW_COUNT`; for a vector dataset, layer
 ///         creation options (`terrio convert --lco`), such as CSV `GEOMETRY` and `SEPARATOR`.
+///         A COG written from a GeoTIFF with overviews copies them as GDAL's COG driver does
+///         (`OVERVIEWS` `AUTO`, the default, or `FORCE_USE_EXISTING`), at their sizes and with
+///         their pixels and masks; `IGNORE_EXISTING` computes new ones and `NONE` writes none,
+///         and `OVERVIEW_COUNT` keeps the first levels of the source's. Copied overviews take
+///         no resampling.
 ///     cityjson_version: CityJSON output: "1.1" or "2.0" (the default).
 ///     citygml_version: CityGML output: "2.0" or "3.0" (the default).
 ///     citygml_lod0_surface: CityGML 2.0 LoD 0 fallback: "footprint" or "roof-edge".
-///     overview_resampling: The resampling of COG overviews (`"cubic"`, the default, as GDAL's
+///     overview_resampling: The resampling of the COG overviews it computes (`"cubic"`, the default, as GDAL's
 ///         COG driver; `"nearest"`, `"average"`, `"rms"`, `"bilinear"`, `"cubicspline"`,
 ///         `"lanczos"`, `"mode"`; terrio's `"area_matched"` and `"area_matched_mode"`, which keep
 ///         the valid area of a raster with nodata).
@@ -1728,9 +1735,14 @@ fn warp(
     // Default options warn about an unknown TERRIO_WARP_GRID or TERRIO_GDAL_COMPAT. Drop warnings
     // left by earlier calls, then issue those now: the `with_warnings` calls below would drop them.
     let _ = terrio::warnings::take();
+    let cancel = crate::cancel::current_cancellation(py)?;
+    if let Some(c) = &cancel {
+        c.check().py()?;
+    }
     let callback_error = WarpCallbackError::default();
     let mut o = WarpOptions {
         progress: progress.map(|callback| callback_error.callback(callback)),
+        cancel,
         src_srs: srs(s_srs)?,
         dst_srs: srs(t_srs)?,
         resolution: tr,
@@ -2111,7 +2123,7 @@ pub struct PyRegionWarp {
 #[pymethods]
 impl PyRegionWarp {
     #[new]
-    #[pyo3(signature = (src_size, src_transform, src_crs, dst_crs, dst_transform, resampling, error_threshold, dtype, src_nodata, dst_nodata=None, gcps=None, gcp_order=0, gcp_method="auto", rpc=None, rpc_options=None, kernel_version=None, sum_scale=1.0, grid_invariant=None, periodic_longitude=None))]
+    #[pyo3(signature = (src_size, src_transform, src_crs, dst_crs, dst_transform, resampling, error_threshold, dtype, src_nodata, dst_nodata=None, gcps=None, gcp_order=0, gcp_method="auto", rpc=None, rpc_options=None, kernel_version=None, sum_scale=1.0, grid_invariant=None, periodic_longitude=None, source_extra=None, sample_steps_all=false, resolve_working_type=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -2134,6 +2146,9 @@ impl PyRegionWarp {
         sum_scale: f64,
         grid_invariant: Option<bool>,
         periodic_longitude: Option<bool>,
+        source_extra: Option<usize>,
+        sample_steps_all: bool,
+        resolve_working_type: bool,
     ) -> PyResult<Self> {
         if !(sum_scale.is_finite() && sum_scale > 0.0) {
             return Err(invalid(format!("sum_scale must be a positive number, not {sum_scale}")));
@@ -2168,7 +2183,10 @@ impl PyRegionWarp {
                     .with_kernel_version(kernel_version)
                     .with_grid_invariance(grid_invariant)
                     .with_periodic_longitude(periodic_longitude)
-                    .with_sum_scale(sum_scale),
+                    .with_sum_scale(sum_scale)
+                    .with_source_extra(source_extra)
+                    .with_sample_steps_all(sample_steps_all)
+                    .with_resolved_working_type(resolve_working_type),
             });
         }
         let inner = match gcps {
@@ -2210,7 +2228,10 @@ impl PyRegionWarp {
                 .with_kernel_version(kernel_version)
                 .with_grid_invariance(grid_invariant)
                 .with_periodic_longitude(periodic_longitude)
-                .with_sum_scale(sum_scale),
+                .with_sum_scale(sum_scale)
+                .with_source_extra(source_extra)
+                .with_sample_steps_all(sample_steps_all)
+                .with_resolved_working_type(resolve_working_type),
         })
     }
 
@@ -2220,8 +2241,16 @@ impl PyRegionWarp {
     /// Computed without the GIL: transforming a large region's pixels can take a sizable share
     /// of a `WarpedVRT` read, during which other Python threads keep running.
     fn source_window(&self, py: Python<'_>, region: (usize, usize, usize, usize)) -> PyResult<Option<(usize, usize, usize, usize)>> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         let inner = &self.inner;
-        py.detach_value(|| inner.source_window(region))
+        let out = py.detach_value(|| inner.source_window(region))?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
+        Ok(out)
     }
 
     /// Warps a region of the grid from its source window.
@@ -2237,11 +2266,13 @@ impl PyRegionWarp {
     ///     init: The value of pixels no valid source pixel reaches.
     ///     padded_scale: Compute the kernel's scale from the padded source window, as GDAL's
     ///         warped VRT does when it warps a read straight into the buffer.
+    ///     src_nodata: Optional per-band source nodata values when warping a subset of bands.
+    ///     progress: Optional callback invoked synchronously with intermediate fractions in `(0, 1)`.
     ///
     /// Returns:
     ///     tuple: The region's pixels `(bands, height, width)` and a bool array `(height, width)`
     ///     of the pixels warped.
-    #[pyo3(signature = (region, window, data, mask=None, init=0.0, padded_scale=false))]
+    #[pyo3(signature = (region, window, data, mask=None, init=0.0, padded_scale=false, src_nodata=None, *, progress=None))]
     #[allow(clippy::too_many_arguments)]
     fn warp<'py>(
         &self,
@@ -2252,7 +2283,15 @@ impl PyRegionWarp {
         mask: Option<&Bound<'py, PyUntypedArray>>,
         init: f64,
         padded_scale: bool,
+        src_nodata: Option<Vec<Option<f64>>>,
+        progress: Option<Py<PyAny>>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
+        let callback_error = WarpCallbackError::default();
+        let progress_cb = progress.map(|cb| callback_error.callback(cb));
         let mask: Option<Vec<bool>> = match mask {
             None => None,
             Some(m) => Some(match crate::raster::from_numpy(m)? {
@@ -2260,23 +2299,56 @@ impl PyRegionWarp {
                 other => other.to_f64_vec().into_iter().map(|x| x != 0.0).collect(),
             }),
         };
+        let out_bands = src_nodata.as_ref().map_or(self.bands, Vec::len);
         let inner = &self.inner;
-        let result = crate::raster::with_numpy(data, |data, borrowed| {
-            let warp = || inner.warp(region, window, data, mask.as_deref(), init, padded_scale);
-            if borrowed {
-                // Preserve detach_result's panic conversion without releasing the GIL or
-                // invoking Python callbacks while the NumPy slice is borrowed.
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(warp)).unwrap_or_else(|p| Err(crate::panicked(p)))
-            } else {
-                py.detach_result(warp)
-            }
-        });
+        let result = if cancel.is_some() || progress_cb.is_some() {
+            // Release the GIL when cooperative cancellation or progress callbacks are active so
+            // other threads can set tokens and callbacks cannot observe a borrowed NumPy slice.
+            let owned = crate::raster::from_numpy(data)?;
+            Ok(py.detach_result(|| match src_nodata.as_deref() {
+                Some(nd) => inner.warp_bands_with_progress(
+                    region,
+                    window,
+                    &owned,
+                    mask.as_deref(),
+                    nd,
+                    init,
+                    padded_scale,
+                    cancel.as_ref(),
+                    progress_cb.as_ref(),
+                ),
+                None => inner.warp_with_progress(
+                    region,
+                    window,
+                    &owned,
+                    mask.as_deref(),
+                    init,
+                    padded_scale,
+                    cancel.as_ref(),
+                    progress_cb.as_ref(),
+                ),
+            }))
+        } else {
+            crate::raster::with_numpy(data, |data, borrowed| {
+                let warp = || match src_nodata.as_deref() {
+                    Some(nd) => inner.warp_bands(region, window, data, mask.as_deref(), nd, init, padded_scale),
+                    None => inner.warp(region, window, data, mask.as_deref(), init, padded_scale),
+                };
+                if borrowed {
+                    // Preserve detach_result's panic conversion without releasing the GIL or
+                    // invoking Python callbacks while the NumPy slice is borrowed.
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(warp)).unwrap_or_else(|p| Err(crate::panicked(p)))
+                } else {
+                    py.detach_result(warp)
+                }
+            })
+        };
         // The NumPy borrow has ended. Forward warnings on success and failure before converting
         // errors or arrays, since Python loggers may reenter terrio or mutate aliases.
         crate::pass_on_http_retries(py);
         crate::pass_on_nodata_warnings(py);
-        let (out, written) = result?.py()?;
-        region_arrays(py, region, self.bands, out, written)
+        let (out, written) = callback_error.restore(result?.py())?;
+        region_arrays(py, region, out_bands, out, written)
     }
 
     /// Reads a region's source window from a `Raster` and warps the region from it, the GIL
@@ -2300,13 +2372,16 @@ impl PyRegionWarp {
     ///         left out, or None.
     ///     dataset_mask: Whether the raster's own mask of the window marks the valid pixels
     ///         (non-zero), used without `alpha`.
+    ///     src_nodata: Optional per-band source nodata values when warping a subset of bands;
+    ///         length must match `bands`.
     ///
     /// Returns:
     ///     tuple: As for `warp`.
     ///
     /// Raises:
+    ///     ResourceLimitError: If reading the window exceeds a resource limit or available memory.
     ///     RasterioIOError: If the window cannot be read, as `DatasetReader._read_level` raises it.
-    #[pyo3(name = "_warp_from", signature = (raster, level, region, window, bands, init=0.0, padded_scale=false, dtype=None, alpha=None, dataset_mask=false))]
+    #[pyo3(name = "_warp_from", signature = (raster, level, region, window, bands, init=0.0, padded_scale=false, dtype=None, alpha=None, dataset_mask=false, src_nodata=None, *, progress=None))]
     #[allow(clippy::too_many_arguments)]
     fn warp_from<'py>(
         &self,
@@ -2321,15 +2396,57 @@ impl PyRegionWarp {
         dtype: Option<&str>,
         alpha: Option<usize>,
         dataset_mask: bool,
+        src_nodata: Option<Vec<Option<f64>>>,
+        progress: Option<Py<PyAny>>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
+        let callback_error = WarpCallbackError::default();
+        let progress_cb = progress.map(|cb| callback_error.callback(cb));
         let work = dtype.map(terrio::ops::parse_data_type).transpose().py()?;
+        if let Some(ref nd) = src_nodata {
+            if nd.is_empty() {
+                return Err(invalid("no bands to warp"));
+            }
+            if nd.len() != bands.len() {
+                return Err(invalid(format!("src_nodata length {} does not match {} bands", nd.len(), bands.len())));
+            }
+        }
         if alpha.is_some_and(|a| a == 0 || a > bands.len()) {
             return Err(invalid(format!("alpha must be one of the {} bands read", bands.len())));
         }
+        let out_bands = src_nodata.as_ref().map_or(self.bands, Vec::len);
         if region.2 == 0 || region.3 == 0 {
             let empty = RasterData::U8(Vec::new());
-            let (out, written) = py.detach_result(|| self.inner.warp(region, window, &empty, None, init, padded_scale)).py()?;
-            return region_arrays(py, region, self.bands, out, written);
+            let (out, written) = callback_error.restore(
+                py.detach_result(|| match src_nodata.as_deref() {
+                    Some(nd) => self.inner.warp_bands_with_progress(
+                        region,
+                        window,
+                        &empty,
+                        None,
+                        nd,
+                        init,
+                        padded_scale,
+                        cancel.as_ref(),
+                        progress_cb.as_ref(),
+                    ),
+                    None => self.inner.warp_with_progress(
+                        region,
+                        window,
+                        &empty,
+                        None,
+                        init,
+                        padded_scale,
+                        cancel.as_ref(),
+                        progress_cb.as_ref(),
+                    ),
+                })
+                .py(),
+            )?;
+            return region_arrays(py, region, out_bands, out, written);
         }
         let (x, y, w, h) = window;
         let win = Window::new(x, y, w, h);
@@ -2338,9 +2455,16 @@ impl PyRegionWarp {
             // Borrowed by a read on another thread: the error a read raises then.
             let mut raster = raster.try_borrow_mut().map_err(|e| read_failed(py, e.into()))?;
             let source = &mut raster.inner;
+            let cancel_ref = cancel.as_ref();
             py.detach_value(|| -> Result<(RasterData, Option<Vec<u8>>), WindowWarpError> {
+                if let Some(c) = cancel_ref {
+                    c.check().map_err(WindowWarpError::Other)?;
+                }
                 let options = WindowOptions { bands, overview: level };
-                let data = source.read_window(win, &options).map_err(WindowWarpError::Read)?.raster.data;
+                let data = source.read_window_with_cancel(win, &options, cancel_ref).map_err(WindowWarpError::Read)?.raster.data;
+                if let Some(c) = cancel_ref {
+                    c.check().map_err(WindowWarpError::Other)?;
+                }
                 let mask =
                     if dataset_mask && alpha.is_none() { source.read_mask(win, level).map_err(WindowWarpError::Other)? } else { None };
                 Ok((data, mask))
@@ -2348,13 +2472,19 @@ impl PyRegionWarp {
         };
         let (mut data, mask) = match read {
             Ok(read) => read,
+            Err(WindowWarpError::Read(e)) if e.is_resource_refusal() || matches!(e, terrio::Error::Cancelled) => {
+                return Err(crate::to_py(e));
+            }
             Err(WindowWarpError::Read(e)) => return Err(read_failed(py, crate::to_py(e))),
             Err(WindowWarpError::Other(e)) => return Err(crate::to_py(e)),
         };
         // The validity, the conversion and the warp, with the `Raster` free for other reads.
         let inner = &self.inner;
-        let (out, written) = py
-            .detach_result(|| {
+        let (out, written) = callback_error.restore(
+            py.detach_result(|| {
+                if let Some(c) = &cancel {
+                    c.check()?;
+                }
                 let mask: Option<Vec<bool>> = match alpha {
                     Some(a) => Some(warp_window::alpha_validity(&data, a - 1, w * h)?),
                     None => mask.map(|m| m.into_iter().map(|v| v != 0).collect()),
@@ -2364,10 +2494,33 @@ impl PyRegionWarp {
                 {
                     data = warp_window::convert(&data, t)?;
                 }
-                inner.warp(region, window, &data, mask.as_deref(), init, padded_scale)
+                match src_nodata.as_deref() {
+                    Some(nd) => inner.warp_bands_with_progress(
+                        region,
+                        window,
+                        &data,
+                        mask.as_deref(),
+                        nd,
+                        init,
+                        padded_scale,
+                        cancel.as_ref(),
+                        progress_cb.as_ref(),
+                    ),
+                    None => inner.warp_with_progress(
+                        region,
+                        window,
+                        &data,
+                        mask.as_deref(),
+                        init,
+                        padded_scale,
+                        cancel.as_ref(),
+                        progress_cb.as_ref(),
+                    ),
+                }
             })
-            .py()?;
-        region_arrays(py, region, self.bands, out, written)
+            .py(),
+        )?;
+        region_arrays(py, region, out_bands, out, written)
     }
 }
 
@@ -2394,9 +2547,17 @@ enum WindowWarpError {
 }
 
 /// The `RasterioIOError("Read failed: ...")` that `DatasetReader._read_level` raises when a window
-/// cannot be read, `cause` (the read's own error) as its cause; `cause` itself if that error
-/// cannot be built (`terrio.rio.errors` unavailable).
+/// cannot be read, `cause` (the read's own error) as its cause; preserves `ResourceLimitError`
+/// unchanged and returns `cause` itself if `RasterioIOError` cannot be built (`terrio.rio.errors`
+/// unavailable).
 fn read_failed(py: Python<'_>, cause: PyErr) -> PyErr {
+    if let Ok(errors) = py.import("terrio.errors") {
+        for name in ["ResourceLimitError", "CancelledError"] {
+            if errors.getattr(name).is_ok_and(|class| cause.value(py).is_instance(&class).unwrap_or(false)) {
+                return cause;
+            }
+        }
+    }
     let message = format!("Read failed: {}", cause.value(py));
     match py.import("terrio.rio.errors").and_then(|m| m.getattr("RasterioIOError")).and_then(|class| class.call1((message,))) {
         Ok(raised) => {

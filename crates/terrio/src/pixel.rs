@@ -14,6 +14,9 @@ pub(crate) trait Pixel: Copy + Default + Send + Sync + PartialEq + 'static {
     fn from_f64(v: f64) -> Self;
     /// Writes the sample's little-endian bytes into `out` (`SIZE` bytes).
     fn put_le(self, out: &mut [u8]);
+    /// Whether two samples have identical bit patterns (distinguishing `+0.0` from `-0.0`, and
+    /// matching equal NaN payloads).
+    fn same_bits(self, other: Self) -> bool;
 }
 
 macro_rules! int_pixel {
@@ -32,6 +35,10 @@ macro_rules! int_pixel {
             #[inline]
             fn put_le(self, out: &mut [u8]) {
                 out.copy_from_slice(&self.to_le_bytes());
+            }
+            #[inline]
+            fn same_bits(self, other: Self) -> bool {
+                self == other
             }
         }
     )*};
@@ -53,6 +60,10 @@ impl Pixel for f32 {
     fn put_le(self, out: &mut [u8]) {
         out.copy_from_slice(&self.to_le_bytes());
     }
+    #[inline]
+    fn same_bits(self, other: Self) -> bool {
+        self.to_bits() == other.to_bits()
+    }
 }
 
 impl Pixel for f64 {
@@ -69,6 +80,10 @@ impl Pixel for f64 {
     #[inline]
     fn put_le(self, out: &mut [u8]) {
         out.copy_from_slice(&self.to_le_bytes());
+    }
+    #[inline]
+    fn same_bits(self, other: Self) -> bool {
+        self.to_bits() == other.to_bits()
     }
 }
 

@@ -4,6 +4,7 @@
 pub mod schema;
 
 pub use crate::drivers::vector::geojson::with_declared_geometry_types;
+pub use crate::drivers::vector::shapefile::with_declared_encodings;
 pub use wbvector::{BBox, Coord, Crs, GeoError, Ring, Schema};
 
 #[cfg(any(feature = "flatgeobuf", feature = "sqlite"))]
@@ -12,16 +13,31 @@ pub mod cursor;
 use wbvector::{Geometry, GeometryType, Layer};
 
 /// The layer's geometry type: the declared one, or the one its features share. Mixes of a type and
-/// its multi-part form count as the multi-part form; other mixes are `Unknown`. A ` Z` suffix
-/// marks layers with heights.
+/// its multi-part form count as the multi-part form; other mixes are `Unknown`. Suffixes ` Z`,
+/// ` M` and ` ZM` mark layers with heights and measures.
 pub fn geometry_type_name(layer: &Layer) -> String {
     let geometries = || layer.features.iter().filter_map(|f| f.geometry.as_ref());
-    geometry_type_name_of(layer.geom_type, geometries().map(|g| g.geom_type()), geometries().take(100).any(geometry_has_z))
+    let (mut has_z, mut has_m) = (false, false);
+    for g in geometries().take(100) {
+        let (z, m) = geometry_dims(g);
+        has_z |= z;
+        has_m |= m;
+        if has_z && has_m {
+            break;
+        }
+    }
+    geometry_type_name_of(layer.geom_type, geometries().map(|g| g.geom_type()), has_z, has_m)
 }
 
 /// The geometry type name of a layer declaring the type `declared`, whose (non-null) geometries
-/// have the types `types`, and whose first 100 geometries have Z coordinates (`has_z`).
-pub(crate) fn geometry_type_name_of(declared: Option<GeometryType>, types: impl Iterator<Item = GeometryType>, has_z: bool) -> String {
+/// have the types `types`, and whose first 100 geometries have Z or M coordinates (`has_z`,
+/// `has_m`).
+pub(crate) fn geometry_type_name_of(
+    declared: Option<GeometryType>,
+    types: impl Iterator<Item = GeometryType>,
+    has_z: bool,
+    has_m: bool,
+) -> String {
     let mut types = types.peekable();
     let any = types.peek().is_some();
     let base = match declared {
@@ -48,7 +64,13 @@ pub(crate) fn geometry_type_name_of(declared: Option<GeometryType>, types: impl 
     let Some(t) = base else {
         return if any { "Unknown".into() } else { "None".into() };
     };
-    format!("{}{}", t.as_str(), if has_z { " Z" } else { "" })
+    let suffix = match (has_z, has_m) {
+        (false, false) => "",
+        (true, false) => " Z",
+        (false, true) => " M",
+        (true, true) => " ZM",
+    };
+    format!("{}{suffix}", t.as_str())
 }
 
 /// The multi-part type covering two types, when one is the multi-part form of the other.
@@ -72,6 +94,19 @@ pub fn geometry_has_z(g: &Geometry) -> bool {
         Geometry::MultiPolygon(ps) => ps.first().and_then(|p| p.0.0.first()).is_some_and(|c| c.z.is_some()),
         Geometry::GeometryCollection(gs) => gs.iter().any(geometry_has_z),
     }
+}
+
+/// Encodes a geometry as little-endian ISO WKB (OGC 06-103r4), preserving Z and M dimensions.
+///
+/// Unlike [`wbvector::Geometry::to_wkb`], which writes only 2D and Z geometries, this writes
+/// ISO measured (`2001..=2007`) and ZM (`3001..=3007`) types as well, closes polygon rings on
+/// spatial mismatch (X, Y, Z), and encodes empty polygons with zero rings. Absent Z or M
+/// ordinates within a mixed-dimension geometry (including GeometryCollection members) are written
+/// as `0.0`, matching GeoPackage and FlatGeobuf encoding.
+pub fn to_wkb(g: &Geometry) -> Vec<u8> {
+    let mut out = Vec::new();
+    crate::drivers::vector::wkb::write_iso_wkb(&mut out, g);
+    out
 }
 
 fn ordinate_eq(a: f64, b: f64) -> bool {
@@ -124,23 +159,41 @@ pub fn open_ring(mut coords: Vec<Coord>) -> Ring {
 
 /// Whether some coordinate of a geometry has a Z value, and whether some has an M value.
 pub(crate) fn geometry_dims(g: &Geometry) -> (bool, bool) {
-    let (mut z, mut m) = (false, false);
-    visit_coords(g, &mut |c| {
-        z |= c.z.is_some();
-        m |= c.m.is_some();
-    });
-    (z, m)
-}
-
-fn visit_coords(g: &Geometry, f: &mut dyn FnMut(&Coord)) {
-    match g {
-        Geometry::Point(c) => f(c),
-        Geometry::LineString(cs) | Geometry::MultiPoint(cs) => cs.iter().for_each(f),
-        Geometry::Polygon { exterior, interiors } => exterior.0.iter().chain(interiors.iter().flat_map(|r| r.0.iter())).for_each(f),
-        Geometry::MultiLineString(ls) => ls.iter().flatten().for_each(f),
-        Geometry::MultiPolygon(ps) => ps.iter().flat_map(|(e, h)| e.0.iter().chain(h.iter().flat_map(|r| r.0.iter()))).for_each(f),
-        Geometry::GeometryCollection(gs) => gs.iter().for_each(|g| visit_coords(g, f)),
+    fn scan(g: &Geometry, z: &mut bool, m: &mut bool) {
+        let mut check = |c: &Coord| -> bool {
+            *z |= c.z.is_some();
+            *m |= c.m.is_some();
+            *z && *m
+        };
+        match g {
+            Geometry::Point(c) => {
+                check(c);
+            }
+            Geometry::LineString(cs) | Geometry::MultiPoint(cs) => {
+                let _ = cs.iter().any(&mut check);
+            }
+            Geometry::Polygon { exterior, interiors } => {
+                let _ = exterior.0.iter().chain(interiors.iter().flat_map(|r| r.0.iter())).any(&mut check);
+            }
+            Geometry::MultiLineString(ls) => {
+                let _ = ls.iter().flatten().any(&mut check);
+            }
+            Geometry::MultiPolygon(ps) => {
+                let _ = ps.iter().flat_map(|(e, h)| e.0.iter().chain(h.iter().flat_map(|r| r.0.iter()))).any(&mut check);
+            }
+            Geometry::GeometryCollection(gs) => {
+                for child in gs {
+                    scan(child, z, m);
+                    if *z && *m {
+                        break;
+                    }
+                }
+            }
+        }
     }
+    let (mut z, mut m) = (false, false);
+    scan(g, &mut z, &mut m);
+    (z, m)
 }
 
 /// The number of coordinates of a geometry.
@@ -490,5 +543,35 @@ mod tests {
         assert!(ring_needs_closing(&[nan_a, b, c]));
         assert!(!ring_needs_closing(&[a]));
         assert!(!ring_needs_closing(&[]));
+    }
+
+    #[test]
+    fn geometry_type_name_includes_z_and_m_suffixes() {
+        for (z, m, suffix) in [(false, false, ""), (true, false, " Z"), (false, true, " M"), (true, true, " ZM")] {
+            let mut layer = Layer::new("pts");
+            layer.add_feature(Some(Geometry::Point(Coord { x: 1.0, y: 2.0, z: z.then_some(3.0), m: m.then_some(7.0) })), &[]).unwrap();
+            assert_eq!(geometry_type_name(&layer), format!("Point{suffix}"));
+            assert_eq!(geometry_dims(layer.features[0].geometry.as_ref().unwrap()), (z, m));
+        }
+
+        // Mixed-dimension vertices where the first coordinate lacks Z or M still report Z/M,
+        // matching the ISO WKB and GeoPackage encoders.
+        let mut mixed_z = Layer::new("poly_z");
+        mixed_z
+            .add_feature(
+                Some(Geometry::Polygon {
+                    exterior: open_ring(vec![Coord::xy(0.0, 0.0), Coord::xyz(1.0, 0.0, 5.0), Coord::xy(0.0, 1.0), Coord::xy(0.0, 0.0)]),
+                    interiors: vec![],
+                }),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(geometry_type_name(&mixed_z), "Polygon Z");
+
+        let mut mixed_m = Layer::new("line_m");
+        mixed_m
+            .add_feature(Some(Geometry::LineString(vec![Coord::xy(0.0, 0.0), Coord { x: 1.0, y: 1.0, z: None, m: Some(4.0) }])), &[])
+            .unwrap();
+        assert_eq!(geometry_type_name(&mixed_m), "LineString M");
     }
 }

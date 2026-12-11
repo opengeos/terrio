@@ -38,6 +38,7 @@ from affine import Affine
 
 from terrio import __version__ as _terrio_version
 from terrio import _terrio
+from terrio._cancel import CancelToken, cancel_scope
 from terrio.rio import (
     coords,
     crs,
@@ -264,10 +265,12 @@ __all__ = [
     "CRS",
     "Affine",
     "Band",
+    "CancelToken",
     "Env",
     "MemoryFile",
     "band",
     "bool_",
+    "cancel_scope",
     "check_dtype",
     "complex128",
     "complex64",

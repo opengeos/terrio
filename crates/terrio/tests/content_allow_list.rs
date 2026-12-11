@@ -61,7 +61,8 @@ fn formats_found_by_content_or_a_header_are_refused_without_their_driver() {
     }
 
     set_allowed_drivers(Some(&["GTiff", "COG", "JPEG", "JP2OpenJPEG", "PNG", "HFA"]), Some(Kind::Raster)).unwrap();
-    for (path, driver) in [(&tif, "GSBG"), (&png, "GSBG"), (&grd, "GSBG"), (&envi, "ENVI"), (&ehdr, "EHdr")] {
+    // Refused when the list's identification finds them, which names a driver in upper case.
+    for (path, driver) in [(&tif, "GSBG"), (&png, "GSBG"), (&grd, "GSBG"), (&envi, "ENVI"), (&ehdr, "EHDR")] {
         for message in [refused(terrio::LazyRaster::open(path)), refused(terrio::open_raster(path))] {
             assert!(
                 message.contains(&format!("the {driver} driver is not allowed (allowed: GTIFF, COG, JPEG, JP2, PNG, HFA)")),
