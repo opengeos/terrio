@@ -316,9 +316,12 @@ fn stats(map: &Mutex<BTreeMap<String, FetchStats>>) -> std::sync::MutexGuard<'_,
 
 /// The requests made over HTTP by this process so far, and the bytes received and sent. A request
 /// that failed after it may have reached the server (abandoned by a stopped read, timed out or
-/// reset, or its body cut short) is counted with the bytes it received; one that could not
-/// resolve its host, connect (refused or unreachable) or set up TLS is not. A whole-request
-/// timeout is counted wherever it fired, connecting included.
+/// reset, or its body cut short) is counted with the bytes it received, and no bytes sent unless
+/// it was answered; one whose host did not resolve, or that could not connect (refused,
+/// unreachable or not permitted) is not. Counted as possibly sent: a whole-request timeout
+/// wherever it fired, connecting included; a protocol error, which may come before sending; a
+/// pooled connection the server had already closed. A TLS failure is not counted, though one
+/// after the handshake follows a request sent.
 pub fn fetch_stats() -> FetchStats {
     FetchStats {
         requests: REQUESTS.load(Ordering::Relaxed),
@@ -377,17 +380,21 @@ fn may_have_been_sent(e: &ureq::Error) -> bool {
         _ if is_tls_error(e) => false,
         // a whole-request timeout counts wherever it fired: ureq does not say in which phase
         ureq::Error::Timeout(t) => !matches!(t, ureq::Timeout::Resolve | ureq::Timeout::Connect),
-        // the kinds ureq gives a connect that every address of the host refused or could not route,
-        // and a connect the system did not permit (a connect that timed out is `Timeout::Connect`)
-        ureq::Error::Io(io) => !matches!(
-            io.kind(),
-            io::ErrorKind::PermissionDenied
-                | io::ErrorKind::ConnectionRefused
-                | io::ErrorKind::HostUnreachable
-                | io::ErrorKind::NetworkUnreachable
-                | io::ErrorKind::NetworkDown
-                | io::ErrorKind::AddrNotAvailable
-        ),
+        // a lookup that failed, the kinds ureq gives a connect that every address of the host
+        // refused or could not route, and a connect the system did not permit (a connect that
+        // timed out is `Timeout::Connect`)
+        ureq::Error::Io(err) => {
+            !is_lookup_failure(err)
+                && !matches!(
+                    err.kind(),
+                    io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::HostUnreachable
+                        | io::ErrorKind::NetworkUnreachable
+                        | io::ErrorKind::NetworkDown
+                        | io::ErrorKind::AddrNotAvailable
+                )
+        }
         ureq::Error::Protocol(_)
         | ureq::Error::LargeResponseHeader(..)
         | ureq::Error::BodyExceedsLimit(_)
@@ -395,6 +402,14 @@ fn may_have_been_sent(e: &ureq::Error) -> bool {
         | ureq::Error::BodyStalled => true,
         _ => false,
     }
+}
+
+/// Whether `err` is a failed host lookup: ureq passes on the system resolver's error as is, std's
+/// "failed to lookup address information" (`getaddrinfo`), or Windows' `WSAHOST_NOT_FOUND`,
+/// `WSATRY_AGAIN` and `WSANO_DATA`.
+fn is_lookup_failure(err: &io::Error) -> bool {
+    err.to_string().starts_with("failed to lookup address information")
+        || (cfg!(windows) && matches!(err.raw_os_error(), Some(11001 | 11002 | 11004)))
 }
 
 /// Counts a response that returned `bytes` of body for a request to `url`, for the file `name`
@@ -2583,11 +2598,12 @@ pub(crate) fn request_response(
                 Err(e) => eprintln!("terrio: {method} {} -> {e}", redact(&url)),
             }
         }
-        // As [`Client::send_range`] counts it: a request that failed once it may have been sent.
+        // As [`Client::send_range`] counts it: a request that failed once it may have been sent,
+        // with no bytes sent, as how much of its body left is not known.
         if let Err(e) = &result
             && may_have_been_sent(e)
         {
-            record_request(asked, &name, 0, sent);
+            record_request(asked, &name, 0, 0);
         }
         let response = match result {
             Ok(r) => r,
@@ -5811,6 +5827,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_host_that_does_not_resolve_is_not_counted() {
+        // `.invalid` never resolves (RFC 6761): no request reached a server, none is counted, for
+        // the range reads and the JSON requests.
+        let _serial = stats_test_guard();
+        let url = "http://nonexistent.invalid/a.tif".to_string();
+        let mut client = Client::new(&Remote::Url(url.clone()), HttpOptions { max_retry: 2, ..options() });
+        assert!(client.fetch_range_limited(Some("bytes=0-99".to_string()), None).is_err());
+        assert_eq!(counted_for(&url), None);
+        let url = "http://nonexistent.invalid/search".to_string();
+        crate::config::with_options(&[("GDAL_HTTP_MAX_RETRY", "2"), ("GDAL_HTTP_RETRY_DELAY", "0.001")], || {
+            assert!(get_json_response(&url, "application/json", 1 << 20).is_err());
+        });
+        assert_eq!(counted_for(&url), None);
+    }
+
+    #[test]
     fn json_requests_unanswered_or_cut_short_are_counted() {
         // A request whose connection closes before an answer, and one whose answer stops at 10 of
         // its 100 bytes: each is counted, with the bytes it received.
@@ -5823,6 +5855,15 @@ pub(crate) mod tests {
             });
             assert_eq!(served.load(Ordering::SeqCst), 1);
             assert_eq!(counted_for(&url), Some((1, bytes)), "{bytes} bytes received");
+            // A POST unanswered counts no bytes sent (how much of its body left is not known); one
+            // cut short was answered, so its whole body was sent.
+            let url = format!("{base}/post");
+            crate::config::with_options(&[("GDAL_HTTP_MAX_RETRY", "0")], || {
+                assert!(request_response("POST", &url, Some(&[7; 32]), &[], 1 << 20, Redirects::SameOrigin).is_err());
+            });
+            let name = format!("/vsicurl/{url}");
+            let sent = fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes, s.sent_bytes));
+            assert_eq!(sent, Some((1, bytes, if bytes == 0 { 0 } else { 32 })), "{bytes} bytes received");
         }
     }
 

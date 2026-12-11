@@ -570,11 +570,12 @@ fn write_request_with(
                 Err(e) => eprintln!("terrio: {method} {} -> {e}", redact(&url)),
             }
         }
-        // A request that failed once it may have been sent is counted, as the reads count theirs.
+        // A request that failed once it may have been sent is counted, as the reads count theirs,
+        // with no bytes sent: how much of its body left is not known.
         if let Err(e) = &result
             && super::may_have_been_sent(e)
         {
-            super::record_request(&counted, &name, 0, length);
+            super::record_request(&counted, &name, 0, 0);
         }
         let response = match result {
             Ok(r) => r,
@@ -1380,8 +1381,8 @@ mod tests {
 
     #[test]
     fn an_upload_whose_connection_closes_unanswered_is_counted() {
-        // The server reads the PUT and its body, then closes: the request counts, with its body
-        // sent and nothing received.
+        // The server reads the PUT and its body, then closes: the request counts, with nothing
+        // sent or received, as how much of a failed request's body left is not known.
         let _serial = crate::http::stats_test_guard();
         let (base, served) = crate::http::tests::serve_raw(b"");
         let url = format!("{base}/w/a.bin");
@@ -1392,7 +1393,7 @@ mod tests {
         let name = format!("/vsicurl/{url}");
         let stats =
             crate::http::fetch_stats_by_file().into_iter().find(|(n, _)| n == &name).map(|(_, s)| (s.requests, s.bytes, s.sent_bytes));
-        assert_eq!(stats, Some((1, 0, 32)));
+        assert_eq!(stats, Some((1, 0, 0)));
     }
 
     #[test]
