@@ -567,6 +567,8 @@ pub(crate) fn read_ahead_by<R: Send>(
                 self.1.notify_all();
             }
         }
+        // As in [`pipelined`]: the caller's scoped thread limit is thread-local.
+        let limit = crate::par::scoped_thread_limit();
         std::thread::scope(|s| {
             let (tx, rx) = std::sync::mpsc::channel();
             for _ in 0..ahead.min(n) {
@@ -587,7 +589,10 @@ pub(crate) fn read_ahead_by<R: Send>(
                             st.next += 1;
                             st.next - 1
                         };
-                        let r = read(i);
+                        let r = match limit {
+                            Some(limit) => crate::par::with_thread_limit(limit, || read(i)),
+                            None => read(i),
+                        };
                         let failed = r.is_err();
                         // The receiver is gone when work failed.
                         if tx.send((i, r)).is_err() || failed {
@@ -1086,6 +1091,23 @@ mod tests {
         let work = |i, _| if i == 5 { Err(Error::InvalidData("work".into())) } else { Ok(()) };
         assert!(read_ahead(1000, Ok, work).is_err());
         assert!(read_ahead(0, Ok, |_, _: usize| Ok(())).is_ok());
+    }
+
+    /// The threads that read ahead take the caller's scoped thread limit; without one they have none.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn strips_are_read_ahead_within_the_callers_thread_limit() {
+        let limits = || {
+            let mut seen = Vec::new();
+            let push = |_, limit| {
+                seen.push(limit);
+                Ok(())
+            };
+            read_ahead(8, |_| Ok(crate::par::scoped_thread_limit()), push).unwrap();
+            seen
+        };
+        assert_eq!(crate::par::with_thread_limit(1, limits), vec![Some(1); 8]);
+        assert_eq!(limits(), vec![None; 8]);
     }
 
     /// A panic in a read or in the work is propagated rather than leaving the readers waiting.

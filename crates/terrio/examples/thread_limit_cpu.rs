@@ -8,7 +8,8 @@
 //!
 //! ```text
 //! thread_limit_cpu read GEOTIFF THREADS      # LazyRaster::read_window_with_threads, whole raster
-//! thread_limit_cpu cog GEOTIFF THREADS OUT   # 512-row slabs read and given to a COG GeoTiffWriter
+//! thread_limit_cpu cog GEOTIFF THREADS OUT   # 512-row slabs read and given to a COG GeoTiffWriter;
+//!                                           # OUT must not exist
 //! ```
 //!
 //! The COG is DEFLATE-compressed, and `cog` runs inside `terrio::with_thread_limit(THREADS, ..)`;
@@ -32,6 +33,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             reader.read_window_with_threads(Window::full(cols, rows), &options, threads)?;
         }
         ("cog", Some(out)) => {
+            // The writer would truncate an input given as its output, by any name.
+            if std::path::Path::new(out).exists() {
+                return Err(format!("{out} exists: name a new file").into());
+            }
             let mut copy = || -> terrio::Result<()> {
                 let write = RasterWriteOptions {
                     driver: Some(terrio::formats::RasterDriver::Cog),
