@@ -29,7 +29,7 @@
 //!
 //! Validation against the model (areas, intersections, types, cardinalities, dangling references)
 //! is not the reader's job. Hostile or broken input is an error, never a crash: nesting is bounded
-//! at 256 levels, a file that ends inside an element or has a second root is refused,
+//! at 128 levels, a file that ends inside an element or has a second root is refused,
 //! coordinates must be finite and a ring must close.
 //!
 //! [`read`] and [`read_bytes`] hold the whole dataset in memory. Input already in memory is limited
@@ -59,8 +59,9 @@ fn invalid(message: impl std::fmt::Display) -> Error {
 const NAMESPACE: &str = "http://www.interlis.ch/INTERLIS2.3";
 
 /// The deepest nesting read. Real files nest about ten levels, and values are converted
-/// recursively, so this stays well within a small stack.
-const MAX_DEPTH: usize = 256;
+/// recursively, so this stays well within a small stack (including Windows debug builds' 1 MiB
+/// default stack).
+const MAX_DEPTH: usize = 128;
 
 /// Whether `e` is the root of an INTERLIS 2.3 transfer.
 fn is_transfer(e: &BytesStart) -> bool {
