@@ -698,6 +698,8 @@ def _reproject_working_memory(
 ) -> float:
     """`GDALWarpOperation::GetWorkingMemoryForWindow()` for a band-sourced `reproject` part.
 
+    Follows GDAL 3.13.3's working-memory estimate.
+
     Args:
         sw: Source window width.
         sh: Source window height.
@@ -744,7 +746,8 @@ def _reproject_parts(
     """Splits a destination region whose working memory exceeds `mem_limit`.
 
     Halves along the longer side until each part's source window fits `mem_limit`, down to
-    single pixels, skipping halves whose source window is empty or cannot be transformed.
+    single pixels, skipping halves whose source window is empty or cannot be transformed so an
+    untransformable half never forces reading an oversized parent region.
 
     Args:
         rw: The region warper.
@@ -835,6 +838,9 @@ def _warp_band_part(
     bidx_list: list[int],
     src_alpha: int,
     part_init: float,
+    *,
+    allow_masked_16bit: bool = False,
+    init_dest_nodata: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Reads and warps one destination part, releasing the source buffer before returning."""
     if native is not None:
@@ -852,6 +858,18 @@ def _warp_band_part(
         raw = ds.read(bidx_list, window=Window(*part_win))
         invalid: np.ndarray | None = None
         if isinstance(raw, np.ma.MaskedArray):
+            if not init_dest_nodata:
+                raise ValueError(
+                    "terrio.rio does not support alpha bands or masked arrays with "
+                    "init_dest_nodata=False"
+                )
+            if not src_alpha and _alpha_max(raw.dtype) != 255.0 and not allow_masked_16bit:
+                # The mask becomes a 16-bit alpha band of 255s, a 1/257 or 1/128 density, which
+                # GDAL blends into an unmasked destination's initial values.
+                raise ValueError(
+                    "terrio.rio does not reproject a masked 16-bit array into an unmasked "
+                    "destination"
+                )
             m = np.ma.getmaskarray(raw)
             invalid = np.logical_or.reduce(m[np.newaxis] if m.ndim == 2 else m, axis=0)
             raw = np.ma.getdata(raw)
@@ -1131,25 +1149,24 @@ def _reproject_band(
     fill_scalar = _warp_fill_scalar(fill_val, out_dtype)
     # Stage into `out_buf` so caller-supplied arrays (and Band destinations) are left unchanged
     # if any source read or alpha check raises partway through.
-    if init_dest_nodata:
+    if init_dest_nodata or created_dest:
         out_buf = np.full((src_count, dst_h, dst_w), fill_scalar, out_dtype)
     elif dest_band is not None:
         base = np.asarray(dest_band.ds.read(dest_band.bidx))
         base3 = base[np.newaxis] if base.ndim == 2 else base[:src_count]
         out_buf = np.array(base3, dtype=out_dtype, copy=True)
-    elif data is not None:
+    else:
+        assert data is not None
         base3 = (
             np.broadcast_to(data[np.newaxis], (src_count, dst_h, dst_w))
             if data.ndim == 2
             else data[:src_count]
         )
         out_buf = np.array(base3, dtype=out_dtype, copy=True)
-    else:
-        out_buf = np.empty((src_count, dst_h, dst_w), dtype=out_dtype)
 
     # Keep the output-validity (nodata avoidance) decision tied to the logical destination rather
     # than individual memory-subdivided parts.
-    if init_dest_nodata:
+    if init_dest_nodata or created_dest:
         part_init = fill_val
     elif dst_nodata is not None:
         nd_f = float(dst_nodata)
@@ -1161,15 +1178,25 @@ def _reproject_band(
 
     written = np.zeros((dst_h, dst_w), bool) if (dst_alpha or dst_masked) else None
     native = _native_band_source(ds, src_dtype, src_alpha)
+    allow_masked_16bit = bool(dst_masked or dst_alpha)
     for part, part_win in parts:
         px, py, pw, ph = part
         rows, cols = slice(py, py + ph), slice(px, px + pw)
         warped, done = _warp_band_part(
-            rw, ds, native, part, part_win, bidx_list, src_alpha, part_init
+            rw,
+            ds,
+            native,
+            part,
+            part_win,
+            bidx_list,
+            src_alpha,
+            part_init,
+            allow_masked_16bit=allow_masked_16bit,
+            init_dest_nodata=init_dest_nodata,
         )
         if written is not None:
             written[rows, cols] = done
-        if init_dest_nodata or bool(done.all()):
+        if init_dest_nodata or created_dest or bool(done.all()):
             out_buf[:, rows, cols] = warped
         else:
             out_buf[:, rows, cols] = np.where(done, warped, out_buf[:, rows, cols])

@@ -1326,3 +1326,132 @@ def test_reproject_band_preserves_masked_array_from_read_override(tmp_path: Path
         assert np.all(out_rgba[:, 4:8, :4] == 0)
         assert np.all(out_rgba[:3, 8:, :] == 20)
         assert np.all(out_rgba[3, 8:, :] == 255)
+
+
+def test_reproject_band_masked_16bit_read_override_rejection(tmp_path: Path) -> None:
+    """Masked 16-bit read overrides reject unmasked destinations and allow mask/alpha."""
+    gt = from_origin(0.0, 16.0, 1.0, 1.0)
+    for dtype in ("uint16", "int16"):
+        data = np.full((1, 16, 16), 300, dtype=dtype)
+        data[0, :4, :4] = 100
+        path = _write_raster(tmp_path / f"masked_{dtype}.tif", data, transform=gt, crs="EPSG:3857")
+
+        with trio.open(path) as src:
+            orig_read = src.read
+
+            def read_masked(*args, own=orig_read, **kwargs):
+                arr = own(*args, **kwargs)
+                return np.ma.masked_array(arr, mask=(arr == 100))
+
+            src.read = read_masked  # type: ignore[method-assign]
+
+            # Ordinary ndarray destination without dst_alpha is rejected and left unchanged.
+            out = np.full((16, 16), 77, dtype=dtype)
+            with pytest.raises(ValueError, match="masked 16-bit"):
+                reproject(
+                    trio.band(src, 1),
+                    out,
+                    dst_transform=gt,
+                    dst_crs="EPSG:3857",
+                    dst_nodata=0,
+                    resampling=Resampling.nearest,
+                )
+            assert np.all(out == 77)
+
+            # Implicit unmasked destination (destination=None, masked=False) is also rejected.
+            with pytest.raises(ValueError, match="masked 16-bit"):
+                reproject(
+                    trio.band(src, 1),
+                    dst_crs="EPSG:3857",
+                    dst_nodata=0,
+                    resampling=Resampling.nearest,
+                )
+
+            # Masked destination (destination=None, masked=True) is allowed.
+            got_m, _ = reproject(
+                trio.band(src, 1),
+                dst_crs="EPSG:3857",
+                dst_nodata=0,
+                masked=True,
+                resampling=Resampling.nearest,
+            )
+            assert isinstance(got_m, np.ma.MaskedArray)
+            assert np.all(np.ma.getmaskarray(got_m)[0, :4, :4])
+            assert not np.any(np.ma.getmaskarray(got_m)[0, 4:, :])
+            assert np.all(np.ma.getdata(got_m)[0, 4:, :] == 300)
+
+            # Caller-supplied MaskedArray destination is allowed.
+            dst_m = np.ma.masked_array(np.zeros((16, 16), dtype=dtype))
+            got_dst_m, _ = reproject(
+                trio.band(src, 1),
+                dst_m,
+                dst_transform=gt,
+                dst_crs="EPSG:3857",
+                dst_nodata=0,
+                resampling=Resampling.nearest,
+            )
+            assert isinstance(got_dst_m, np.ma.MaskedArray)
+            assert np.all(np.ma.getmaskarray(got_dst_m)[:4, :4])
+            assert np.all(np.ma.getdata(got_dst_m)[4:, :] == 300)
+
+            # Destination with dst_alpha is allowed.
+            alpha_max = 65535 if dtype == "uint16" else 32767
+            out_a = np.zeros((2, 16, 16), dtype=dtype)
+            reproject(
+                trio.band(src, 1),
+                out_a,
+                dst_transform=gt,
+                dst_crs="EPSG:3857",
+                dst_nodata=0,
+                dst_alpha=2,
+                resampling=Resampling.nearest,
+            )
+            assert np.all(out_a[1, :4, :4] == 0)
+            assert np.all(out_a[1, 4:, :] == alpha_max)
+            assert np.all(out_a[0, 4:, :] == 300)
+
+
+@pytest.mark.parametrize("dst_nodata", [None, 0, 99])
+def test_reproject_band_destination_none_init_dest_nodata_false(
+    tmp_path: Path, dst_nodata: int | None
+) -> None:
+    """`destination=None, init_dest_nodata=False` initializes unwritten pixels deterministically."""
+    data = _pattern(1, 64, 64, "uint8")
+    # A rotated source grid leaves large unwritten corner triangles in the default destination grid.
+    gt = Affine.translation(0.0, 64000.0) * Affine.rotation(30.0) * Affine.scale(1000.0, -1000.0)
+    path = _write_raster(tmp_path / "rot.tif", data, transform=gt, crs="EPSG:3857")
+    expected_fill = 0 if dst_nodata is None else dst_nodata
+
+    with trio.open(path) as src:
+        ref, ref_t = reproject(
+            trio.band(src, 1),
+            dst_crs="EPSG:3857",
+            dst_nodata=dst_nodata,
+            init_dest_nodata=True,
+            resampling=Resampling.nearest,
+        )
+        # Verify the rotated output actually contains unwritten corner pixels.
+        ref_masked, _ = reproject(
+            trio.band(src, 1),
+            dst_crs="EPSG:3857",
+            dst_nodata=dst_nodata,
+            masked=True,
+            resampling=Resampling.nearest,
+        )
+        unwritten = np.ma.getmaskarray(ref_masked)
+        assert bool(unwritten.any())
+
+        # Allocate and free a non-zero buffer of the same shape to catch uninitialized `np.empty`.
+        poison = np.full(ref.shape, 237, dtype=ref.dtype)
+        del poison
+
+        got, got_t = reproject(
+            trio.band(src, 1),
+            dst_crs="EPSG:3857",
+            dst_nodata=dst_nodata,
+            init_dest_nodata=False,
+            resampling=Resampling.nearest,
+        )
+    assert got_t == ref_t
+    assert np.all(got[unwritten] == expected_fill)
+    np.testing.assert_array_equal(got, ref)
