@@ -886,9 +886,9 @@ pub(crate) fn summarize<S: std::io::Read + std::io::Seek, X: std::io::Read + std
         return Ok(None);
     }
     let Ok(feature_count) = usize::try_from((shx_len - 100) / 8) else { return Ok(None) };
-    let bound = |i: usize| f64::from_le_bytes(head[36 + 8 * i..44 + 8 * i].try_into().unwrap_or([0; 8]));
+    let bound = |i: usize| f64::from_le_bytes(head[36 + 8 * i..44 + 8 * i].try_into().expect("8 bytes of a 100-byte header"));
     let extent = (feature_count > 0).then(|| (bound(0), bound(1), bound(2), bound(3)));
-    if extent.is_some_and(|(a, b, c, d)| ![a, b, c, d].iter().all(|v| v.is_finite())) {
+    if extent.is_some_and(|(a, b, c, d)| [a, b, c, d].iter().any(|v| !v.is_finite())) {
         return Ok(None);
     }
     if let Some((_, l, _)) = &dbf {
@@ -910,12 +910,23 @@ pub(crate) fn summarize<S: std::io::Read + std::io::Seek, X: std::io::Read + std
         while geometries < 100 && fid < feature_count {
             shx.seek(std::io::SeekFrom::Start(100 + 8 * fid as u64))?;
             shx.read_exact(&mut entry)?;
-            // The entry, the record's 8-byte header and its content (a length in 16-bit words).
-            read += 16 + 2 * u64::from(u32::from_be_bytes([entry[4], entry[5], entry[6], entry[7]]));
+            // The entry, the record's 8-byte header and its content, of the length (in 16-bit
+            // words) the `.shx` gives or, when larger, the one the record's header gives, which
+            // its read takes.
+            let words = |b: &[u8]| 2 * u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+            let offset = words(&entry[..4]);
+            read += 16 + words(&entry[4..]);
             if read > SAMPLED_BYTES {
                 return Ok(None);
             }
-            let offset = 2 * u64::from(u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]));
+            let mut record_head = [0u8; 8];
+            if offset + 8 <= shp_len {
+                shp.seek(std::io::SeekFrom::Start(offset))?;
+                shp.read_exact(&mut record_head)?;
+                if read + words(&record_head[4..]).saturating_sub(words(&entry[4..])) > SAMPLED_BYTES {
+                    return Ok(None);
+                }
+            }
             if let Some(geometry) = read_indexed_shape_if_intersects(&mut shp, shp_len, offset, everywhere, method, &mut content)?
                 && read_dbf_slot(dbf.as_mut(), fid, fields, &mut record)?.is_some()
             {

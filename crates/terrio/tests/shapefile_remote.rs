@@ -717,8 +717,8 @@ fn info_of_a_shapefile_reads_the_headers_of_its_files_as_ogrinfo_so_does() {
     // Without an `.shx`, the features are read, here and at a URL: the deleted record left out.
     std::fs::remove_file(directory.path().join("points.shx")).unwrap();
     assert_eq!(vector_info(local.to_str().unwrap()).layers[0].feature_count, POINTS - 1);
-    // A server of its own: the process's HTTP cache still holds the `.shx` fetched above from the
-    // first server's URL.
+    // A new server, so a new URL: the process's HTTP cache still holds the `.shx` fetched above
+    // from the first server's URL, which would hide that the file is gone.
     let (base, _) = serve(directory.path().to_path_buf());
     assert_eq!(vector_info(&format!("{base}/points.shp")).layers[0].feature_count, POINTS - 1);
 }
@@ -776,4 +776,36 @@ fn info_of_a_shapefile_with_large_z_records_samples_a_bounded_number_of_bytes() 
     let read = terrio::info::vector_info(&terrio::open_vector(path.to_str().unwrap(), &Default::default()).unwrap());
     assert_eq!(remote.layers[0].geometry_type, read.layers[0].geometry_type);
     assert_eq!(remote.layers[0].geometry_type, "LineString Z");
+}
+
+#[test]
+fn info_of_a_shapefile_whose_shp_record_is_larger_than_its_shx_says_is_read_whole() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("points.shp");
+    let mut layer = Layer::new("points");
+    layer.add_field(FieldDef::new("id", FieldType::Integer));
+    for i in 0..100_000 {
+        layer.push(Feature {
+            fid: i as u64,
+            geometry: Some(Geometry::point_z(i as f64, 1.0, 2.0)),
+            attributes: vec![FieldValue::Integer(i)],
+        });
+    }
+    terrio::write_vector(&[layer], path.to_str().unwrap(), &Default::default()).unwrap();
+    // The first record's own header claims 2 MiB where the `.shx` says 36 bytes: past the sample's
+    // budget, so the summary gives way to the read of the features (which leaves out the deleted
+    // row) rather than fetch it.
+    let mut shp = std::fs::read(&path).unwrap();
+    shp[104..108].copy_from_slice(&(1u32 << 20).to_be_bytes());
+    std::fs::write(&path, shp).unwrap();
+    let dbf = directory.path().join("points.dbf");
+    let mut bytes = std::fs::read(&dbf).unwrap();
+    let (header, record) = (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, u16::from_le_bytes([bytes[10], bytes[11]]) as usize);
+    bytes[header + 5 * record] = b'*';
+    std::fs::write(dbf, bytes).unwrap();
+    let local = vector_info(path.to_str().unwrap());
+    let (base, _) = serve(directory.path().to_path_buf());
+    let remote = vector_info(&format!("{base}/points.shp"));
+    assert_ne!(local.layers[0].feature_count, 100_000);
+    assert_ne!(remote.layers[0].feature_count, 100_000);
 }
