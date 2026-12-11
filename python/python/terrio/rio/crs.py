@@ -432,9 +432,9 @@ class CRS(Mapping[str, Any]):
         Returns:
             bool: True for projected CRSs.
         """
-        root = self._root
-        if root is not None:
-            return str(root[0]).upper() in ("PROJCS", "PROJCRS", "PROJECTEDCRS")
+        node = _horizontal_root(self._root)
+        if node is not None:
+            return str(node[0]).upper() in ("PROJCS", "PROJCRS", "PROJECTEDCRS")
         return self.is_valid and not self.is_geographic
 
     @property
@@ -452,15 +452,9 @@ class CRS(Mapping[str, Any]):
         Returns:
             tuple | None: `(name, factor)`.
         """
-        root = self._root
-        if root is None:
+        node = _horizontal_root(self._root)
+        if node is None:
             return None
-        node = root
-        if str(root[0]).upper() in ("COMPD_CS", "COMPOUNDCRS"):
-            first = next((c for c in root[1:] if isinstance(c, list)), None)
-            if first is None:
-                return None
-            node = first
         unit = _child(node, "UNIT", "LENGTHUNIT", "ANGLEUNIT")
         if unit is None:
             cs = _child(node, "CS")
@@ -769,7 +763,7 @@ class CRS(Mapping[str, Any]):
             params = _proj_dict(cached[2])
             if not any(key in params for key in ("datum", "towgs84", "nadgrids")):
                 datum_name = _wkt_datum_name(self._root)
-                if datum_name and _norm(datum_name) not in {"unknown", "unnamed", "undefined"}:
+                if datum_name and not _is_unnamed_or_ellipsoid_datum(datum_name):
                     warn_user(
                         f"PROJ parameters retain the ellipsoid but omit datum '{datum_name}' "
                         "and its coordinate operations; use to_wkt() or an authority code "
@@ -811,11 +805,16 @@ class CRS(Mapping[str, Any]):
 
     # Comparison.
 
-    def __eq__(self, other: object) -> bool:
-        """Whether two CRSs are the same.
+    def equals(self, other: object, ignore_axis_order: bool = False) -> bool:
+        """Whether two CRSs describe the same coordinate reference system.
+
+        Matches GDAL 3.12.1 (``OSRIsSameEx`` with ``IGNORE_DATA_AXIS_TO_SRS_AXIS_MAPPING=NO``
+        by default, or ``=YES`` when ``ignore_axis_order`` is True).
 
         Args:
             other: A `CRS` or anything `from_user_input` accepts.
+            ignore_axis_order: Treat CRSs that differ only in axis order (such as
+                ``EPSG:4326`` and ``OGC:CRS84``) as equal.
 
         Returns:
             bool: True when they describe the same system.
@@ -826,32 +825,35 @@ class CRS(Mapping[str, Any]):
             return False
         if not self.is_valid or not o.is_valid:
             return self.is_valid == o.is_valid
-        a, b = self.to_epsg(), o.to_epsg()
-        if a is not None and b is not None:
-            return a == b
-        a, b = self._info.get("esri"), o._info.get("esri")
-        if a is not None and b is not None:
-            return a == b
-        if self.wkt and self.wkt == o.wkt:
-            return True
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message="PROJ parameter",
-                category=UserWarning,
+        try:
+            return bool(
+                _terrio.crs_equals(
+                    self._construction_definition(),
+                    o._construction_definition(),
+                    ignore_axis_order,
+                )
             )
-            da, db = self.to_dict(), o.to_dict()
-        if da == db and not any(key in da for key in ("datum", "towgs84", "nadgrids")):
-            identities = []
-            for crs in (self, o):
-                datum_name = _wkt_datum_name(crs._root)
-                identities.append(_norm(datum_name) if datum_name else None)
-            if identities[0] != identities[1]:
-                return False
-        return bool(da) and da == db
+        except _NativeCRSError:
+            return bool(self.wkt and self.wkt == o.wkt)
+
+    def __eq__(self, other: object) -> bool:
+        """Whether two CRSs are the same, including axis order.
+
+        Args:
+            other: A `CRS` or anything `from_user_input` accepts.
+
+        Returns:
+            bool: True when they describe the same system.
+        """
+        return self.equals(other, ignore_axis_order=False)
 
     def __hash__(self) -> int:
-        """The hash of the WKT.
+        """The hash of the WKT representation.
+
+        Note:
+            Because ``__eq__`` compares CRSs semantically across equivalent WKT
+            spellings, two equal CRSs with distinct WKT strings may produce
+            different hashes.
 
         Returns:
             int: The hash.
@@ -979,20 +981,38 @@ def _proj_tokens(proj4: str) -> list[str]:
     return tokens
 
 
+def _horizontal_root(root: list[Any] | None) -> list[Any] | None:
+    """The horizontal CRS node, unwrapping compound and bound CRSs."""
+    node = root
+    while node is not None:
+        kind = str(node[0]).upper()
+        if kind in {"COMPD_CS", "COMPOUNDCRS"}:
+            node = next((c for c in node[1:] if isinstance(c, list)), None)
+        elif kind == "BOUNDCRS":
+            source = _child(node, "SOURCECRS")
+            node = next((c for c in source[1:] if isinstance(c, list)), None) if source else None
+        else:
+            return node
+    return None
+
+
+def _is_unnamed_or_ellipsoid_datum(name: str) -> bool:
+    """Whether a WKT datum name represents an unspecified or ellipsoid-only datum."""
+    if _norm(name) in {"unknown", "unnamed", "undefined"}:
+        return True
+    return name.strip().lower().startswith("unknown based on ")
+
+
 def _wkt_datum_name(root: list[Any] | None) -> str | None:
     """The horizontal datum or ensemble name of a parsed WKT1 or WKT2 node."""
-    if root is None:
+    node = _horizontal_root(root)
+    if node is None:
         return None
-    kind = str(root[0]).upper()
-    if kind in {"COMPD_CS", "COMPOUNDCRS"}:
-        root = next((c for c in root[1:] if isinstance(c, list)), None)
-        if root is None:
-            return None
-        kind = str(root[0]).upper()
+    kind = str(node[0]).upper()
     geog: list[Any] | None = (
-        root
+        node
         if kind in {"GEOGCS", "GEOGCRS", "GEOGRAPHICCRS", "GEODCRS", "GEODETICCRS"}
-        else _child(root, "GEOGCS", "BASEGEOGCRS", "BASEGEODCRS", "GEOGCRS", "GEOGRAPHICCRS")
+        else _child(node, "GEOGCS", "BASEGEOGCRS", "BASEGEODCRS", "GEOGCRS", "GEOGRAPHICCRS")
     )
     if geog is None:
         return None

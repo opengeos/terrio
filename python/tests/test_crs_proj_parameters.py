@@ -770,3 +770,110 @@ def test_crs_info_reads_a_proj4_extension_in_either_wkt_delimiter():
     for wkt in (bracketed, parenthesized):
         assert _terrio.crs_info(wkt)["proj4"] == extension
     assert _terrio.crs_info("EPSG:3857")["proj4"] is None
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 +ellps=GRS80 +units=m +no_defs",
+        "+proj=sinu +lon_0=0 +x_0=0 +y_0=0 +R=6371007.181 +units=m +no_defs",
+        (
+            "+proj=lcc +lat_0=39 +lon_0=-96 +lat_1=33 +lat_2=45 +x_0=0 +y_0=0 "
+            "+datum=WGS84 +units=m +no_defs"
+        ),
+        "+proj=longlat +ellps=GRS80 +no_defs",
+    ],
+)
+def test_custom_wkt2_crs_exports_proj_parameters_and_matches_other_encodings(spec):
+    """Custom WKT2 CRSs without an EPSG code export PROJ parameters and match WKT1/PROJ/pyproj."""
+    pyproj = pytest.importorskip("pyproj")
+    p = pyproj.CRS(spec)
+    wkt2, wkt1 = p.to_wkt(), p.to_wkt("WKT1_GDAL")
+
+    from_wkt2 = CRS.from_wkt(wkt2)
+    from_wkt1 = CRS.from_wkt(wkt1)
+    from_proj = CRS.from_proj4(spec)
+    from_pyproj = CRS.from_user_input(p)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        exported = from_wkt2.to_proj4()
+        params = from_wkt2.to_dict()
+
+    assert exported == spec
+    assert params == from_proj.to_dict()
+    assert from_wkt2 == from_wkt1
+    assert from_wkt2 == from_proj
+    assert from_pyproj == from_proj
+
+    try:
+        import rasterio.crs as rasterio_crs
+    except ImportError:
+        rasterio_crs = None
+    if rasterio_crs is not None:
+        r_proj4 = rasterio_crs.CRS.from_wkt(wkt2).to_proj4().replace("=True", "")
+        assert exported == r_proj4
+
+
+def test_wkt2_with_epsg_id_preserves_code_and_parameters():
+    """WKT2 definitions carrying an EPSG ID retain their authority code and PROJ export."""
+    pyproj = pytest.importorskip("pyproj")
+    for code in (32633, 2263, 4326):
+        wkt2 = pyproj.CRS.from_epsg(code).to_wkt()
+        from_wkt2 = CRS.from_wkt(wkt2)
+        from_epsg = CRS.from_epsg(code)
+        assert from_wkt2.to_epsg() == code
+        assert from_wkt2.to_proj4() == from_epsg.to_proj4()
+        assert from_wkt2.to_dict() == from_epsg.to_dict()
+        assert from_wkt2 == from_epsg
+
+
+def test_wkt2_boundcrs_with_towgs84_exports_parameters_and_units():
+    """A custom WKT2 BOUNDCRS with a Helmert shift exports +towgs84, units and projected status."""
+    pyproj = pytest.importorskip("pyproj")
+    spec = (
+        "+proj=tmerc +lat_0=0 +lon_0=11 +k=1 +x_0=3500000 +y_0=0 "
+        "+ellps=bessel +towgs84=598.1,73.7,418.2,0.202,0.045,-2.455,6.7 +units=m +no_defs"
+    )
+    p = pyproj.CRS(spec)
+    wkt2, wkt1 = p.to_wkt(), p.to_wkt("WKT1_GDAL")
+    assert wkt2.startswith("BOUNDCRS[")
+
+    crs = CRS.from_wkt(wkt2)
+    assert crs.is_projected
+    assert crs.linear_units_factor == ("metre", 1.0)
+    assert crs.to_proj4() == spec
+    assert crs.to_dict()["towgs84"] == "598.1,73.7,418.2,0.202,0.045,-2.455,6.7"
+    assert crs == CRS.from_wkt(wkt1)
+    assert crs == CRS.from_proj4(spec)
+    assert CRS.from_user_input(p) == CRS.from_proj4(spec)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        (
+            "+proj=lcc +lat_0=37.6666666666667 +lon_0=-122 +lat_1=38.4333333333333 "
+            "+lat_2=37.0666666666667 +x_0=2000000.0001016 +y_0=500000.0001016 "
+            "+ellps=GRS80 +units=us-ft +no_defs"
+        ),
+        (
+            "+proj=tmerc +lat_0=40 +lon_0=-74.5 +k=0.9999 +x_0=150000 +y_0=0 "
+            "+datum=NAD83 +units=us-ft +no_defs"
+        ),
+    ],
+)
+def test_wkt2_us_survey_feet_exports_units_and_matches_encodings(spec):
+    """Custom WKT2 projected CRSs in US survey feet export +units=us-ft and match WKT1/PROJ."""
+    pyproj = pytest.importorskip("pyproj")
+    p = pyproj.CRS(spec)
+    wkt2, wkt1 = p.to_wkt(), p.to_wkt("WKT1_GDAL")
+
+    crs = CRS.from_wkt(wkt2)
+    assert crs.is_projected
+    assert crs.linear_units_factor == ("US survey foot", 0.30480060960121924)
+    assert crs.to_dict()["units"] == "us-ft"
+    assert crs.to_proj4() == spec
+    assert crs == CRS.from_wkt(wkt1)
+    assert crs == CRS.from_proj4(spec)
+    assert CRS.from_user_input(p) == CRS.from_proj4(spec)

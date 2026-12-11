@@ -24,6 +24,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(crs_to_proj4, m)?)?;
     m.add_function(wrap_pyfunction!(crs_to_proj4_gdal, m)?)?;
     m.add_function(wrap_pyfunction!(crs_to_wkt1_strict, m)?)?;
+    m.add_function(wrap_pyfunction!(crs_equals, m)?)?;
     m.add_function(wrap_pyfunction!(suggested_grid, m)?)?;
     m.add_function(wrap_pyfunction!(warped_vrt_type, m)?)?;
     m.add_function(wrap_pyfunction!(gcp_transform, m)?)?;
@@ -425,6 +426,25 @@ fn crs_to_proj4_gdal(crs: &str) -> PyResult<Option<String>> {
 #[pyfunction]
 fn crs_to_wkt1_strict(crs: &str) -> PyResult<Option<String>> {
     SpatialRef::parse_literal(crs).map(|s| s.to_wkt1_strict()).py()
+}
+
+/// Whether two literal CRS definitions are semantically equivalent, matching GDAL 3.12.1
+/// (`OSRIsSameEx`), optionally ignoring axis order.
+///
+/// Args:
+///     a: First CRS definition (authority code, WKT, PROJ or PROJJSON string).
+///     b: Second CRS definition.
+///     ignore_axis_order: Ignore axis-order differences such as `EPSG:4326` vs `OGC:CRS84`.
+///
+/// Returns:
+///     bool: True when both describe the same CRS.
+///
+/// Raises:
+///     CRSError: If either CRS cannot be parsed.
+#[pyfunction]
+#[pyo3(signature = (a, b, ignore_axis_order=false))]
+fn crs_equals(a: &str, b: &str, ignore_axis_order: bool) -> PyResult<bool> {
+    SpatialRef::is_same_definitions(a, b, ignore_axis_order).py()
 }
 
 /// The output grid GDAL suggests for a raster reprojected to another CRS
