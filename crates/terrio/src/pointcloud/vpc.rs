@@ -354,6 +354,9 @@ fn same_name(a: &Component, b: &Component) -> bool {
 
 /// The tile's file name without its last extension, numbered when another tile has it already.
 fn unique_id(tile: &str, taken: &mut HashSet<String>) -> String {
+    // Strip Windows verbatim path prefix (`\\?\`) before splitting URL query/fragment delimiters,
+    // otherwise the `?` in `\\?\C:\...` truncates the path to `\\` and yields an empty id.
+    let tile = tile.strip_prefix(r"\\?\").unwrap_or(tile);
     let name = tile.split(['?', '#']).next().unwrap_or(tile);
     let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
@@ -364,4 +367,17 @@ fn unique_id(tile: &str, taken: &mut HashSet<String>) -> String {
         id = format!("{stem}-{n}");
     }
     id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_id_strips_windows_verbatim_prefix() {
+        let mut taken = HashSet::new();
+        assert_eq!(unique_id(r"\\?\C:\Users\runner\tiles\a.laz", &mut taken), "a");
+        assert_eq!(unique_id(r"\\?\UNC\server\share\tiles\a.las", &mut taken), "a-2");
+        assert_eq!(unique_id("https://example.com/tiles/b.copc.laz?sig=secret#frag", &mut taken), "b.copc");
+    }
 }
