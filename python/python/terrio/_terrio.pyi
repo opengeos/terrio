@@ -29,6 +29,7 @@ __all__ = [
     "__version__",
     "gpkg_repack",
     "gpkg_repack_bytes",
+    "import_interlis_gpkg",
     "Raster",
     "GeoTiffWriter",
     "Layer",
@@ -2457,6 +2458,11 @@ def blend(
 
 def gpkg_repack(path: str | os.PathLike[str]) -> dict[str, Any]: ...
 def gpkg_repack_bytes(data: bytes) -> bytes: ...
+def import_interlis_gpkg(
+    src: str | os.PathLike[str], dst: str | os.PathLike[str], *, epsg: int | None = None
+) -> dict[str, Any]:
+    """Import an INTERLIS 2.3 (XTF) file as a GeoPackage with Related Tables relations."""
+
 def mosaic_multidim(
     sources: Sequence[MultidimDataset | str | os.PathLike[str] | bytes | dict[str, bytes]],
     dst: str | os.PathLike[str] | None = None,

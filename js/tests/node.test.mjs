@@ -6618,3 +6618,14 @@ test("3D rings with a vertical closing edge stay closed across GeoJSON, FlatGeob
     source.free();
   }
 });
+
+test("importInterlisGpkg keeps relations", { skip: needs("sqlite") }, () => {
+  const xtf = new TextEncoder().encode(
+    '<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T BID="b">' +
+      '<M.T.Person TID="p"/><M.T.Parcel TID="a"><Owner REF="p"/></M.T.Parcel>' +
+      "</M.T></DATASECTION></TRANSFER>",
+  );
+  const { data, report } = terrio.importInterlisGpkg(xtf);
+  assert.equal(report.relations, 1);
+  assert.ok(terrio.validateGpkg(data).valid);
+});

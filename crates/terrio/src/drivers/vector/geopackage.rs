@@ -73,6 +73,8 @@ const UNDEFINED_WKT: &str =
 pub(super) const OGR_CONTENTS_SQL: &str =
     "CREATE TABLE gpkg_ogr_contents(table_name TEXT NOT NULL PRIMARY KEY,feature_count INTEGER DEFAULT NULL)";
 pub(super) const EXTENSIONS_SQL: &str = "CREATE TABLE gpkg_extensions (table_name TEXT,column_name TEXT,extension_name TEXT NOT NULL,definition TEXT NOT NULL,scope TEXT NOT NULL,CONSTRAINT ge_tce UNIQUE (table_name, column_name, extension_name))";
+/// OGC 18-000 (Related Tables), annex D.
+const RELATIONS_SQL: &str = "CREATE TABLE gpkgext_relations (id INTEGER PRIMARY KEY AUTOINCREMENT,base_table_name TEXT NOT NULL,base_primary_column TEXT NOT NULL DEFAULT 'id',related_table_name TEXT NOT NULL,related_primary_column TEXT NOT NULL DEFAULT 'id',relation_name TEXT NOT NULL,mapping_table_name TEXT NOT NULL UNIQUE)";
 const TILE_MATRIX_SET_SQL: &str = "CREATE TABLE gpkg_tile_matrix_set (table_name TEXT NOT NULL PRIMARY KEY,srs_id INTEGER NOT NULL,min_x DOUBLE NOT NULL,min_y DOUBLE NOT NULL,max_x DOUBLE NOT NULL,max_y DOUBLE NOT NULL,CONSTRAINT fk_gtms_table_name FOREIGN KEY (table_name) REFERENCES gpkg_contents(table_name),CONSTRAINT fk_gtms_srs FOREIGN KEY (srs_id) REFERENCES gpkg_spatial_ref_sys (srs_id))";
 const TILE_MATRIX_SQL: &str = "CREATE TABLE gpkg_tile_matrix (table_name TEXT NOT NULL,zoom_level INTEGER NOT NULL,matrix_width INTEGER NOT NULL,matrix_height INTEGER NOT NULL,tile_width INTEGER NOT NULL,tile_height INTEGER NOT NULL,pixel_x_size DOUBLE NOT NULL,pixel_y_size DOUBLE NOT NULL,CONSTRAINT pk_ttm PRIMARY KEY (table_name, zoom_level),CONSTRAINT fk_tmm_table_name FOREIGN KEY (table_name) REFERENCES gpkg_contents(table_name))";
 pub(super) const METADATA_SQL: &str = "CREATE TABLE gpkg_metadata (id INTEGER CONSTRAINT m_pk PRIMARY KEY ASC NOT NULL,md_scope TEXT NOT NULL DEFAULT 'dataset',md_standard_uri TEXT NOT NULL,mime_type TEXT NOT NULL DEFAULT 'text/xml',metadata TEXT NOT NULL DEFAULT '')";
@@ -524,6 +526,7 @@ pub(crate) struct Builder {
     data_columns: Vec<Vec<Value>>,
     coverage: Vec<Vec<Value>>,
     tile_ancillary: Vec<Vec<Value>>,
+    relations: Vec<Vec<Value>>,
     tables: Vec<Table>,
     /// Tables already written, each listed before the table of `tables` at its index.
     built: Vec<(usize, BuiltTable)>,
@@ -584,6 +587,7 @@ impl Builder {
             data_columns: Vec::new(),
             coverage: Vec::new(),
             tile_ancillary: Vec::new(),
+            relations: Vec::new(),
             tables: Vec::new(),
             built: Vec::new(),
             objects: tile_matrix_triggers(),
@@ -667,6 +671,47 @@ impl Builder {
         if !self.extensions.contains(&row) {
             self.extensions.push(row);
         }
+    }
+
+    /// Adds a many-to-many relation of Related Tables between the `fid`s of two tables, whose
+    /// pairs go to the mapping table `name`. `kind` is `features` or `attributes`, after the
+    /// related table.
+    pub(crate) fn add_relation(&mut self, name: &str, base: &str, related: &str, kind: &str, pairs: &[(u32, u32)]) -> Result<()> {
+        const EXTENSION: &str = "gpkg_related_tables";
+        self.claim(name)?;
+        if self.relations.is_empty() {
+            self.claim("gpkgext_relations")?;
+            // The abstract test A.1.3 asks for `TBD` as the definition.
+            self.extension(Some("gpkgext_relations"), None, EXTENSION, "TBD", "read-write");
+        }
+        self.extension(Some(name), None, EXTENSION, "TBD", "read-write");
+        let text = |s: &str| Value::Text(s.into());
+        self.relations.push(vec![
+            Value::Null,
+            text(base),
+            text(&self.fid_column),
+            text(related),
+            text(&self.fid_column),
+            text(kind),
+            text(name),
+        ]);
+        let mut contents = vec![text(name), text("attributes"), text(name), text(""), Value::Text(now())];
+        contents.extend([Value::Null, Value::Null, Value::Null, Value::Null, Value::Int(0)]);
+        self.contents.push(contents);
+        self.ogr_contents.push(vec![text(name), Value::Int(pairs.len() as i64)]);
+        self.objects.extend(feature_count_triggers(name));
+        self.sequence.push((name.into(), pairs.len() as i64));
+        let rows = pairs
+            .iter()
+            .enumerate()
+            .map(|(i, (a, b))| (i as i64 + 1, vec![Value::Null, Value::Int(i64::from(*a)), Value::Int(i64::from(*b))]))
+            .collect();
+        let sql = format!(
+            "CREATE TABLE {} ( id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, base_id INTEGER NOT NULL, related_id INTEGER NOT NULL)",
+            quote(name)
+        );
+        self.tables.push(Table { name: name.into(), sql, rows, autoindexes: vec![] });
+        Ok(())
     }
 
     /// Adds a vector layer, with its R-tree index.
@@ -1143,6 +1188,10 @@ impl Builder {
             sequence.push(("gpkg_2d_gridded_tile_ancillary".into(), self.tile_ancillary.len() as i64));
             tables.push(table("gpkg_2d_gridded_coverage_ancillary", COVERAGE_SQL, numbered(self.coverage), vec![vec![1]]));
             tables.push(table("gpkg_2d_gridded_tile_ancillary", TILE_ANCILLARY_SQL, numbered(self.tile_ancillary), vec![vec![1, 2]]));
+        }
+        if !self.relations.is_empty() {
+            sequence.push(("gpkgext_relations".into(), self.relations.len() as i64));
+            tables.push(table("gpkgext_relations", RELATIONS_SQL, numbered(self.relations), vec![vec![6]]));
         }
         let offset = tables.len();
         tables.extend(self.tables);

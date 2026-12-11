@@ -59,7 +59,7 @@ use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use wbvector::{Feature, FieldValue, Layer};
+use wbvector::{Feature, FieldDef, FieldValue, Layer};
 
 /// The default number of features in a chunk.
 pub const DEFAULT_CHUNK: usize = 65536;
@@ -2007,16 +2007,26 @@ impl GpkgLayersSink {
     /// with neither a geometry type nor a CRS is a spatial table only if some feature has a
     /// geometry, which [`Self::finish`] decides. `fid` names the key column.
     pub(crate) fn create(path: &str, schemas: &[Layer], preserve: bool, fid: &str) -> Result<Option<Self>> {
+        Self::create_with(path, schemas, preserve, fid, &[])
+    }
+
+    /// [`Self::create`], when some layers are known to have no geometry: those flagged in
+    /// `aspatial` may have a field named `geom`.
+    pub(crate) fn create_with(path: &str, schemas: &[Layer], preserve: bool, fid: &str, aspatial: &[bool]) -> Result<Option<Self>> {
         use wbvector::FieldType;
         let mut builder = crate::drivers::vector::geopackage::Builder::new();
         builder.set_fid_column(fid);
         let mut layers = Vec::with_capacity(schemas.len());
-        for schema in schemas {
+        for (i, schema) in schemas.iter().enumerate() {
             let key = schema.schema.fields().iter().any(|f| f.name.eq_ignore_ascii_case(fid) && f.field_type == FieldType::Integer);
             // Nor can one with a column named geom be encoded before it is known to be spatial.
             let undecided = schema.geom_type.is_none() && crate::crs::SpatialRef::from_layer(schema).is_unknown();
             let geom = |name: &str| name.eq_ignore_ascii_case("geom");
-            if key || (undecided && (geom(fid) || schema.schema.fields().iter().any(|f| geom(&f.name)))) {
+            if key
+                || (undecided
+                    && !aspatial.get(i).is_some_and(|a| *a)
+                    && (geom(fid) || schema.schema.fields().iter().any(|f| geom(&f.name))))
+            {
                 return Ok(None);
             }
             builder.claim(&schema.name)?;
@@ -2025,7 +2035,16 @@ impl GpkgLayersSink {
             let cols = if undecided {
                 let mut scratch = crate::drivers::vector::geopackage::Builder::new();
                 scratch.set_fid_column(fid);
-                scratch.layer_columns(schema, false, None, false, None, |_| true)?
+                // Rows are encoded by position: one known to have no geometry is given other
+                // names here, so that a field named `geom` is not reported as renamed.
+                let mut columns = schema.clone();
+                if aspatial.get(i).is_some_and(|a| *a) {
+                    columns = Layer::new(&schema.name);
+                    for (k, field) in schema.schema.fields().iter().enumerate() {
+                        columns.add_field(FieldDef { name: format!("f{k}"), ..field.clone() });
+                    }
+                }
+                scratch.layer_columns(&columns, false, None, false, None, |_| true)?
             } else {
                 builder.layer_columns(schema, false, None, false, None, |_| true)?
             };
@@ -2074,6 +2093,11 @@ impl GpkgLayersSink {
 
     /// Writes the tables, one after another, then the rest of the database.
     pub(crate) fn finish(self) -> Result<()> {
+        self.finish_with(|_| Ok(()))
+    }
+
+    /// [`Self::finish`], with `more` adding what goes after the layers' tables.
+    pub(crate) fn finish_with(self, more: impl FnOnce(&mut crate::drivers::vector::geopackage::Builder) -> Result<()>) -> Result<()> {
         use crate::drivers::vector::geopackage::LayerTable;
         use crate::drivers::vector::sqlite::{BuiltTable, StreamTable};
         let Self { mut out, mut builder, layers, preserve } = self;
@@ -2130,6 +2154,7 @@ impl GpkgLayersSink {
             let built = BuiltTable { name: l.schema.name.clone(), sql: cols.sql.clone(), root };
             builder.finish_layer(&l.schema.name, &cols, l.count, l.count as i64, extent, LayerTable::Built(built), Some(&mut write))?;
         }
+        more(&mut builder)?;
         let (page1, rest) = builder.finish_parts(next)?;
         out.seek(SeekFrom::Start(u64::from(next - 1) * page1.len() as u64))?;
         out.write_all(&rest)?;
@@ -2648,7 +2673,7 @@ fn osm_sorted(src: &str) -> bool {
 
 /// Whether writing `dst` would overwrite `src` (the same file, or the same shapefile through
 /// another of its files): such conversions read the input whole before writing.
-fn same_dataset(src: &str, dst: &str, output: VectorDriver) -> bool {
+pub(crate) fn same_dataset(src: &str, dst: &str, output: VectorDriver) -> bool {
     let path = if output == VectorDriver::Shapefile { shapefile::output_path(dst) } else { dst.into() };
     let dst = path.to_string_lossy();
     let key = |p: &str| {

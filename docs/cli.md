@@ -52,6 +52,7 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`hsinfo`](hyperspectral.md#command-line) | Inspect a hyperspectral scene and its wavelengths |
 | [`identify`](#identify) | Identify many datasets from their headers |
 | [`info`](#info) | Summarize a raster, vector dataset or point cloud |
+| [`interlis-import`](#interlis-import) | Import an INTERLIS 2.3 file as a GeoPackage |
 | [`is-valid`](#vector-topology) | Report the validity of each feature's geometry |
 | [`layer-algebra`](#vector-topology) | Polygon, line and point layer algebra (seven operations) |
 | [`lineref`](#lineref) | Linear referencing (like ogrlineref) |
@@ -3967,6 +3968,34 @@ projection value. Use normally generated parts for meaningful reference position
 
 Grouped route failures are reported as per-route warnings; as with ogrlineref,
 creation can succeed with an empty output if every selected route fails.
+
+## INTERLIS import
+
+```sh
+terrio interlis-import transfer.xtf cadastre.gpkg --epsg 9377 --json
+```
+
+Writes an INTERLIS 2.3 transfer file (XTF) as a GeoPackage, read without the `.ili` model. The
+tables of the classes are those of `terrio convert` (see [INTERLIS](formats.md#interlis)); the
+references are also recorded as relations of the
+[Related Tables extension](https://docs.ogc.org/is/18-000/18-000.html), in
+`gpkgext_relations`, joining `fid`s:
+
+- A reference attribute or embedded role of a class gets the mapping table `Topic.Class__name`.
+- A class whose objects have no `TID` and two reference fields is an association, with the
+  mapping table `Topic.Association__link`.
+- A relation joins two tables, so references to several classes are split, one mapping table
+  each, named after the classes too.
+
+Not related, and counted in the report: references to objects the file does not hold (including
+a `BID` naming another basket than the object's), references inside structures, and classes
+without `TID` with one or more than two reference fields. Two objects with the same `TID` are an
+error. `--epsg` sets the CRS of the geometries, without reprojecting. The output is replaced only
+when the import succeeds; memory grows with the number of objects.
+
+GDAL names a relationship after its two tables, so of several relations between the same two
+tables it lists one; all of them are in `gpkgext_relations`. The input is a local file: `/vsizip/`
+and other virtual paths, which `convert` reads, are not.
 
 ## GeoPackage repacking
 

@@ -80,3 +80,39 @@ pub fn validate(args: ValidateArgs) -> terrio::Result<()> {
     });
     Ok(())
 }
+
+/// Import an INTERLIS 2.3 transfer file as a GeoPackage with its relations.
+#[derive(clap::Args)]
+pub struct InterlisImportArgs {
+    /// The XTF file.
+    input: String,
+    /// The GeoPackage to write; an existing file is replaced.
+    output: String,
+    /// The EPSG code of the geometries, which the file does not declare (not reprojected).
+    #[arg(long)]
+    epsg: Option<u32>,
+    /// Print what was written as JSON.
+    #[arg(long)]
+    json: bool,
+}
+pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
+    let report = super::quiet(|| terrio::import_interlis_gpkg(&args.input, &args.output, args.epsg))?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| terrio::Error::InvalidData(e.to_string()))?);
+        return Ok(());
+    }
+    println!("{}: {} tables, {} relations", args.output, report.tables, report.relations);
+    if report.split > 0 {
+        println!("{} reference fields or associations point to several classes: one relation for each", report.split);
+    }
+    if report.dangling > 0 {
+        println!("{} references point to objects the file does not hold", report.dangling);
+    }
+    if report.nested > 0 {
+        println!("{} references inside structures are not related", report.nested);
+    }
+    if !report.unrelated.is_empty() {
+        println!("Not related, as the file does not say what they join: {}", report.unrelated.join(", "));
+    }
+    Ok(())
+}

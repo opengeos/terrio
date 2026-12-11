@@ -47,6 +47,10 @@ enum Command {
     ///
     /// Checks core and extension requirements.
     GpkgValidate(cmd::gpkg::ValidateArgs),
+    /// Import an INTERLIS 2.3 file as a GeoPackage.
+    ///
+    /// One table per class; references become Related Tables relations.
+    InterlisImport(cmd::gpkg::InterlisImportArgs),
     /// Identify many datasets from their headers.
     ///
     /// Reads bounded headers, without decoding payloads.
@@ -565,6 +569,7 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
         Command::RpftocCreate(a) => cmd::rpftoc::run(&a),
         Command::GpkgRepack(a) => cmd::gpkg::repack(a),
         Command::GpkgValidate(a) => cmd::gpkg::validate(a),
+        Command::InterlisImport(a) => cmd::gpkg::interlis_import(a),
         Command::Identify(a) => cmd::inspection::identify(a),
         Command::DatasetCopy(a) => cmd::dataset_files::transfer(a, false),
         Command::DatasetRename(a) => cmd::dataset_files::transfer(a, true),
