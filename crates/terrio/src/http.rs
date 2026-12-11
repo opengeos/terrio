@@ -1636,6 +1636,8 @@ pub(crate) struct ObjectFetcher {
     pid: u32,
     options: HttpOptions,
     region: Mutex<Option<String>>,
+    /// Whether [`S3_REGIONS`] was looked up for a region an earlier open learned (once a fetcher).
+    learned_looked_up: AtomicBool,
     /// S3 credentials and region from the environment, read once rather than for every object.
     auth: (Option<Credentials>, Option<String>),
     /// The creating thread's options (see [`crate::config`]): objects are fetched from any thread.
@@ -1665,6 +1667,7 @@ impl ObjectFetcher {
             pid: std::process::id(),
             options,
             region: Mutex::new(None),
+            learned_looked_up: AtomicBool::new(false),
             crossed_origin: AtomicBool::new(false),
             expected_key: std::sync::OnceLock::new(),
             evict_key: std::sync::OnceLock::new(),
@@ -1794,8 +1797,27 @@ impl ObjectFetcher {
         let agent = agent_in(self.pid, &self.agent, || own_agent(&self.options));
         let mut client = Client::with_auth(remote, self.options.clone(), agent, Some(auth), self.config.clone());
         client.missing_ok = true;
-        if let (Remote::S3(_), Some(auth), Some(_)) = (remote, client.s3.as_mut(), known) {
+        if let (Remote::S3(_), Some(auth), Some(_)) = (remote, client.s3.as_mut(), &known) {
             auth.discovered = true;
+        }
+        // A region an earlier open learned for the bucket, where this client's redirects may go:
+        // looked up by the fetcher's first client, and kept as the fetcher's own.
+        if let (None, Remote::S3(object)) = (known, remote)
+            && !self.learned_looked_up.swap(true, Ordering::Relaxed)
+            && let Some(region) = learned_region(object)
+        {
+            let next = object.url(Some(&region));
+            if client.redirects.allow(&client.url, &next)
+                && let Some(auth) = client.s3.as_mut()
+            {
+                if let Ok(mut known) = self.region.lock() {
+                    *known = Some(region.clone());
+                }
+                auth.region = Some(region);
+                auth.discovered = true;
+                client.response_url.clone_from(&next);
+                client.url = next;
+            }
         }
         client
     }
@@ -1824,10 +1846,11 @@ impl ObjectFetcher {
             if let Some(hit) = cache.document(&key, &client.url) {
                 return Ok(hit.map(|bytes| bytes.to_vec()));
             }
-            Some((key, cache.document_epoch))
+            Some((key, cache.document_epoch, client.url.clone()))
         } else {
             None
         };
+        let known_region = client.s3.as_ref().is_some_and(|auth| auth.discovered);
         let fetched = client.fetch_range(header);
         if client.crossed_origin.load(Ordering::Relaxed) {
             self.crossed_origin.store(true, Ordering::Relaxed);
@@ -1836,11 +1859,15 @@ impl ObjectFetcher {
             return Err(self.record_change(&client.url));
         }
         let fetched = fetched?;
-        if let Some((key, epoch)) = &shared
+        if let Some((key, epoch, asked)) = &shared
             && !client.crossed_origin.load(Ordering::Relaxed)
         {
             // Decided before the lock is taken, from the settings the key was made of.
             let anonymous = client.headers.is_empty() && !client.s3.as_ref().is_some_and(|auth| auth.creds.is_some());
+            // Stored under the key of the URL fetched: the regional one when the bucket's region
+            // was learned on the way, as the next open's requests go there from the first.
+            let learned = (client.url != *asked).then(|| client.cache_key());
+            let key = learned.as_ref().unwrap_or(key);
             let mut cache = file_cache();
             if cache.document_epoch == *epoch {
                 match fetched.status {
@@ -1860,10 +1887,15 @@ impl ObjectFetcher {
                 }
             }
         }
-        if let Some(S3Auth { region: Some(r), discovered: true, .. }) = &client.s3
+        // A region this request learned (not one the client started with).
+        if !known_region
+            && let Some(S3Auth { region: Some(r), discovered: true, .. }) = &client.s3
             && let Ok(mut known) = self.region.lock()
         {
             *known = Some(r.clone());
+            if let Remote::S3(object) = remote {
+                learn_region(object, r);
+            }
         }
         match (fetched.status, range) {
             (403 | 404, _) => Ok(None),
@@ -2716,6 +2748,7 @@ pub(crate) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
     held.push(Box::new(path_options_write()));
     held.push(Box::new(retry_warnings()));
     held.push(Box::new(PROCESS_AGENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)));
+    held.push(Box::new(s3_regions()));
 }
 
 /// [`PATH_OPTIONS`] to change, also after a panic elsewhere poisoned its lock.
@@ -2734,6 +2767,7 @@ fn path_options_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<String, B
 /// it are requested again, and a GRIB file's readers opened after it share none of the bands its
 /// readers opened before it decoded.
 pub fn clear_cache() {
+    s3_regions().clear();
     let mut cache = file_cache();
     cache.files.clear();
     cache.missing.clear();
@@ -2789,6 +2823,37 @@ pub(crate) fn forget_object(remote: &Remote) {
     }
     cache.missing.retain(|key| !written(key));
     cache.document_epoch = cache.document_epoch.wrapping_add(1);
+}
+
+/// The regions of S3 buckets learned from their endpoints' redirects (`x-amz-bucket-region`) by
+/// [`ObjectFetcher`]s (remote Zarr stores, STAC objects), by the bucket's URL at the default
+/// endpoint ([`s3_bucket_key`]): a later [`ObjectFetcher`] of the bucket sends its requests to the
+/// regional endpoint from the first, as GDAL 3.13.3 keeps the regions it learned
+/// (`VSIS3UpdateParams`) until `VSICurlClearCache` ([`clear_cache`]). Readers of single files
+/// ([`RangeReader`], [`Client::new`]) neither use nor record them: they learn a bucket's region at
+/// each open.
+static S3_REGIONS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// The key of a bucket in [`S3_REGIONS`]: its URL at the endpoint and in the style the options set.
+fn s3_bucket_key(object: &S3Object) -> String {
+    S3Object { bucket: object.bucket.clone(), key: String::new() }.url(None)
+}
+
+/// [`S3_REGIONS`], also after a panic elsewhere poisoned its lock; held across a fork as the other
+/// locks of this module are (see [`hold_for_fork`]).
+fn s3_regions() -> std::sync::MutexGuard<'static, BTreeMap<String, String>> {
+    crate::par::fork_safe();
+    S3_REGIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn learned_region(object: &S3Object) -> Option<String> {
+    let key = s3_bucket_key(object);
+    s3_regions().get(&key).cloned()
+}
+
+fn learn_region(object: &S3Object, region: &str) {
+    let key = s3_bucket_key(object);
+    s3_regions().insert(key, region.to_string());
 }
 
 /// How many times [`clear_cache`] ran: part of the key under which the readers of a remote file
@@ -5962,6 +6027,11 @@ pub(crate) mod tests {
                     hold: || Box::new(PROCESS_AGENT.lock().unwrap()),
                     available: || PROCESS_AGENT.try_lock().is_ok(),
                 },
+                Case {
+                    name: "learned S3 regions",
+                    hold: || Box::new(S3_REGIONS.lock().unwrap()),
+                    available: || S3_REGIONS.try_lock().is_ok(),
+                },
             ];
             // Check each guard independently of thread scheduling. A fork that is delayed until
             // after the holder's sleep below must not hide an omitted lock in `hold_for_fork`.
@@ -7161,6 +7231,54 @@ pub(crate) mod tests {
         assert_eq!(got.unwrap(), b"data");
         let expected = ["bucket.s3.amazonaws.com:80", "bucket.s3.us-west-2.amazonaws.com:80"];
         assert_eq!(*targets.lock().unwrap(), expected.map(String::from).to_vec());
+    }
+
+    /// A bucket's region learned from a redirect is kept for the process, as GDAL 3.13.3 keeps it
+    /// (`VSIS3UpdateParams`) until `VSICurlClearCache`: a store opened again sends its requests to
+    /// the regional endpoint from the first, and finds the documents its first open read cached.
+    #[test]
+    fn a_reopened_s3_store_uses_the_region_its_first_open_learned() {
+        let _serial = cache_test_guard();
+        clear_cache();
+        let (agent, targets) = serve_proxy(|target| match target {
+            "bucket.s3.amazonaws.com:80" => {
+                "HTTP/1.1 301 Moved Permanently\r\nx-amz-bucket-region: us-west-2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            }
+            _ => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+        });
+        let object = |key: &str| Remote::S3(S3Object { bucket: "bucket".to_string(), key: key.to_string() });
+        crate::config::push_scope(amazon_scope());
+        let open = || {
+            let mut fetcher = ObjectFetcher::new();
+            fetcher.agent = agent.clone();
+            fetcher.auth = (None, None);
+            let doc = fetcher.get_document(&object("s.zarr/zarr.json")).unwrap();
+            let chunk = fetcher.get(&object("s.zarr/c/0"), ByteRange::Whole).unwrap();
+            (doc, chunk, std::mem::take(&mut *targets.lock().unwrap()))
+        };
+        let (global, regional) = ("bucket.s3.amazonaws.com:80".to_string(), "bucket.s3.us-west-2.amazonaws.com:80".to_string());
+        let first = open();
+        let again = open();
+        // A fetcher whose reads stay on their origin is not sent to the learned region.
+        let mut scope = amazon_scope();
+        scope.insert(FOLLOW_CROSS_ORIGIN.to_string(), Some("NO".to_string()));
+        crate::config::push_scope(scope);
+        let mut same_origin = ObjectFetcher::new();
+        same_origin.agent = agent.clone();
+        same_origin.auth = (None, None);
+        assert!(same_origin.get(&object("s.zarr/c/1"), ByteRange::Whole).is_err());
+        crate::config::pop_scope();
+        assert_eq!(std::mem::take(&mut *targets.lock().unwrap()), std::slice::from_ref(&global));
+        clear_cache();
+        let cleared = open();
+        crate::config::pop_scope();
+        assert_eq!(first.2, [global.clone(), regional.clone(), regional.clone()]);
+        assert_eq!((again.0.as_deref(), again.1.as_deref()), (Some(&b"{}"[..]), Some(&b"{}"[..])));
+        assert_eq!(again.2, [regional]);
+        assert_eq!(cleared.2, first.2);
+        // The region learned is not left to other tests' fetchers of `bucket`.
+        clear_cache();
     }
 
     #[test]
