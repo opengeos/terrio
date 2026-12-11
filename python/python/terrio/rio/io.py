@@ -2461,6 +2461,80 @@ def _rectangles(grid: np.ndarray) -> list[tuple[int, int, int, int]]:
     return rects
 
 
+# Win32 constants for NTFS sparse spill files (`_size_sparse_file_windows`).
+# CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 49, METHOD_BUFFERED, FILE_ANY_ACCESS)
+_FSCTL_SET_SPARSE = 0x000900C4
+_FILE_BEGIN = 0
+
+
+def _size_sparse_file_windows(fd: int, size: int) -> bool:
+    """Marks a Windows file handle sparse and sets its logical size without zero-filling.
+
+    Returns True when the file was marked sparse and sized via `SetFilePointerEx` +
+    `SetEndOfFile`, or False when `FSCTL_SET_SPARSE` is rejected by the volume so the
+    caller can fall back to `os.ftruncate`.
+    """
+    if sys.platform != "win32":
+        return False
+    import msvcrt
+    from ctypes import wintypes
+
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    device_io_control = kernel32.DeviceIoControl
+    device_io_control.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    ]
+    device_io_control.restype = wintypes.BOOL
+
+    returned = wintypes.DWORD(0)
+    if not device_io_control(
+        handle,
+        _FSCTL_SET_SPARSE,
+        None,
+        0,
+        None,
+        0,
+        ctypes.byref(returned),
+        None,
+    ):
+        err = ctypes.get_last_error()
+        logging.getLogger(__name__).debug(
+            "cannot mark spill file sparse (Win32 error %d); falling back to os.ftruncate",
+            err,
+        )
+        return False
+
+    set_file_pointer_ex = kernel32.SetFilePointerEx
+    set_file_pointer_ex.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_int64),
+        wintypes.DWORD,
+    ]
+    set_file_pointer_ex.restype = wintypes.BOOL
+
+    set_end_of_file = kernel32.SetEndOfFile
+    set_end_of_file.argtypes = [wintypes.HANDLE]
+    set_end_of_file.restype = wintypes.BOOL
+
+    if not set_file_pointer_ex(handle, size, None, _FILE_BEGIN):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not set_end_of_file(handle):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not set_file_pointer_ex(handle, 0, None, _FILE_BEGIN):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return True
+
+
 def _size_sparse_file(fd: int, size: int) -> None:
     """Sizes a newly created spill file without allocating disk blocks for holes.
 
@@ -2470,58 +2544,8 @@ def _size_sparse_file(fd: int, size: int) -> None:
     marking the handle sparse with `FSCTL_SET_SPARSE` and sizing it via
     `SetFilePointerEx` + `SetEndOfFile` creates a metadata-only sparse file.
     """
-    if sys.platform == "win32":
-        import msvcrt
-        from ctypes import wintypes
-
-        handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        device_io_control = kernel32.DeviceIoControl
-        device_io_control.argtypes = [
-            wintypes.HANDLE,
-            wintypes.DWORD,
-            wintypes.LPVOID,
-            wintypes.DWORD,
-            wintypes.LPVOID,
-            wintypes.DWORD,
-            ctypes.POINTER(wintypes.DWORD),
-            wintypes.LPVOID,
-        ]
-        device_io_control.restype = wintypes.BOOL
-
-        fsctl_set_sparse = 0x000900C4
-        returned = wintypes.DWORD(0)
-        if device_io_control(
-            handle,
-            fsctl_set_sparse,
-            None,
-            0,
-            None,
-            0,
-            ctypes.byref(returned),
-            None,
-        ):
-            set_file_pointer_ex = kernel32.SetFilePointerEx
-            set_file_pointer_ex.argtypes = [
-                wintypes.HANDLE,
-                ctypes.c_int64,
-                ctypes.POINTER(ctypes.c_int64),
-                wintypes.DWORD,
-            ]
-            set_file_pointer_ex.restype = wintypes.BOOL
-
-            set_end_of_file = kernel32.SetEndOfFile
-            set_end_of_file.argtypes = [wintypes.HANDLE]
-            set_end_of_file.restype = wintypes.BOOL
-
-            file_begin = 0
-            if not set_file_pointer_ex(handle, size, None, file_begin):
-                raise ctypes.WinError(ctypes.get_last_error())
-            if not set_end_of_file(handle):
-                raise ctypes.WinError(ctypes.get_last_error())
-            if not set_file_pointer_ex(handle, 0, None, file_begin):
-                raise ctypes.WinError(ctypes.get_last_error())
-            return
+    if sys.platform == "win32" and _size_sparse_file_windows(fd, size):
+        return
     os.ftruncate(fd, size)
 
 
