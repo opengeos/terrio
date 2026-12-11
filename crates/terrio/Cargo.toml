@@ -220,7 +220,7 @@ webpki-root-certs.workspace = true
 
 # Windows tests create a job object for memory limits and mark large test files sparse on NTFS.
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_Ioctl"] }
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_Ioctl", "Win32_System_SystemServices"] }
 
 # The bounded-memory test of compressed XLSX workbooks maps its input.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
