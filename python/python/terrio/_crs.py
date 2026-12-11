@@ -21,6 +21,7 @@
 
 import json
 import re
+from typing import Any
 
 from terrio import _terrio
 from terrio import errors as _terrio_errors
@@ -90,6 +91,47 @@ def _is_wkt(definition: str) -> bool:
     return stripped.endswith("]") and _WKT_HEAD.match(stripped) is not None
 
 
+# Where WKT or PROJJSON holds a PROJ string: a WKT1 PROJ4 extension, a `PROJ CRS string:` remark
+# (a PROJ4 extension as WKT2 and PROJJSON keep it), and a PROJ-based method's name.
+_EMBEDDED_PROJ = re.compile(
+    r"EXTENSION\s*[\[(][^,\[\]()]*PROJ4|PROJ CRS string:|PROJ-based operation method",
+    re.IGNORECASE,
+)
+
+
+def _embedded_names_init_file(text: str) -> bool:
+    """Whether a PROJ string held in WKT or PROJJSON text has an `init` that is not an EPSG code.
+
+    PROJ parses a projected CRS's PROJ4 extension when it reads the WKT, and uses a PROJ4 extension
+    or a PROJ-based method when it builds an operation from the CRS. The text is tokenized once,
+    from its first such PROJ string on.
+    """
+    match = _EMBEDDED_PROJ.search(text)
+    return match is not None and _names_init_file_text(text[match.start() :])
+
+
+def _json_strings(value: Any) -> list[str]:
+    """Every string value in decoded JSON.
+
+    Args:
+        value: The decoded JSON.
+
+    Returns:
+        list: The strings, nested ones included.
+    """
+    strings: list[str] = []
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            strings.append(item)
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return strings
+
+
 def names_init_file(definition: str) -> bool:
     """Whether pyproj would give PROJ a definition whose `init` names a file.
 
@@ -97,8 +139,9 @@ def names_init_file(definition: str) -> bool:
     FIFO or pipe, on which the read blocks. `+init=epsg:<code>` is looked up in PROJ's database.
     pyproj hands PROJ a definition in PROJ parameters when it holds `=` (a PROJ string, spaces
     around `=` tolerated by PROJ) or is a JSON object with a `proj` or `init` key (whose values
-    pyproj joins into PROJ parameters). WKT definitions (including `EXTENSION["PROJ4", ...]`)
-    and PROJJSON objects are not parsed as PROJ strings.
+    pyproj joins into PROJ parameters). WKT definitions and PROJJSON objects are not PROJ strings,
+    but the PROJ strings they hold are checked: a PROJ4 extension, or the `PROJ CRS string:` remark
+    that keeps one, and a PROJ-based method's name.
 
     Args:
         definition: A stored CRS definition.
@@ -107,7 +150,7 @@ def names_init_file(definition: str) -> bool:
         bool: True when the definition has an `init` parameter that is not an EPSG code.
     """
     if _is_wkt(definition):
-        return False
+        return _embedded_names_init_file(definition)
     if "{" in definition:
         try:
             params = json.loads(definition, strict=False)
@@ -115,7 +158,7 @@ def names_init_file(definition: str) -> bool:
             params = None
         if isinstance(params, dict):
             if "proj" not in params and "init" not in params:
-                return False
+                return any(_embedded_names_init_file(text) for text in _json_strings(params))
             parts = []
             for key, value in params.items():
                 if isinstance(value, (list, tuple)):
