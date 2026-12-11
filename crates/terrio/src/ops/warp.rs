@@ -4884,7 +4884,7 @@ impl WarpContext<'_> {
         // sampled span, even when no second placement is needed. Area methods must
         // include that placement too, rather than clipping away its final column.
         let wide_area = self.resampling.is_area_based() && self.longitude_turn().is_some_and(|turn| sw > turn && x1 - x0 > turn / 2.0);
-        if (self.resampling == Resampling::Sum || wide_area) && !self.translation {
+        if (self.resampling == Resampling::Sum || wide_area) && !self.copies_pixels() {
             // Sampled edges do not bound a strongly curved or folded transformation. Include
             // every exact footprint corner, in the same batches as the kernel (RPCs depend on
             // their batch). Planning precedes memory-limit splitting, so retain only a fixed
@@ -5029,7 +5029,7 @@ impl WarpContext<'_> {
             return Some((0, 0, 0, 0, 0.0, 0.0, 0.0));
         }
         (x0, y0, x1, y1) = (round_close(x0), round_close(y0), round_close(x1), round_close(y1));
-        let res_win = if self.translation { 0 } else { self.resampling.radius() };
+        let res_win = if self.copies_pixels() { 0 } else { self.resampling.radius() };
         let xscale = (dwf / if self.global_longitude_turn().is_some() { raw_span } else { x1 - x0 }).max(1e-3);
         let yscale = (dhf / (y1 - y0)).max(1e-3);
         let mut xr = if xscale < 0.95 { (res_win as f64 / xscale).ceil() as i64 } else { res_win as i64 };
@@ -6411,7 +6411,7 @@ impl WarpContext<'_> {
     fn sum_strip_rows(&self, c: &Chunk) -> usize {
         let source_row = self.working_memory(c.sw, 1, 0, 0);
         let output = self.working_memory(0, 0, c.dw, c.dh);
-        if self.resampling != Resampling::Sum || source_row * c.sh as f64 + output <= self.memory_limit {
+        if self.resampling != Resampling::Sum || self.copies_pixels() || source_row * c.sh as f64 + output <= self.memory_limit {
             return c.sh;
         }
         // Chunk collection uses the same source/conversion footprint, so only the minimum
@@ -16471,6 +16471,98 @@ mod overview_tests {
                     let exp = expected_2x_centre[r * 4 + c];
                     assert!((got - exp).abs() < 1e-11, "2x({r},{c}) gi={grid_invariant}: got {got}, exp {exp}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn sum_near_integer_translation_respects_copy_eligibility() {
+        let srs = SpatialRef::from_epsg(32632).unwrap();
+
+        // 1. Sum with sum_scale=1.0 and 5e-7 px shift copies exact source pixels under both
+        //    default memory and memory_limit=1.0 (not taking polygon sum_in_strips).
+        let src2 = [10.0_f64, 20.0, 30.0, 40.0];
+        let gt2 = [0.0, 1.0, 0.0, 2.0, 0.0, -1.0];
+        let dst_gt2 = [5e-7, 1.0, 0.0, 2.0, 0.0, -1.0];
+        let mut ds2 = super::super::build_raster_data(
+            Grid { width: 2, height: 2, geo_transform: gt2 },
+            RasterData::F64(src2.to_vec()),
+            1,
+            None,
+            &srs,
+        )
+        .unwrap();
+        ds2.set_geo_transform(gt2);
+        for mem in [64.0 * 1024.0 * 1024.0, 1.0] {
+            let out = warp(
+                &[&ds2],
+                &WarpOptions {
+                    dst_srs: Some(srs.clone()),
+                    dst_transform: Some(dst_gt2),
+                    size: Some((2, 2)),
+                    resampling: Resampling::Sum,
+                    error_threshold: 0.0,
+                    memory_limit: mem,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .raster
+            .data
+            .to_f64_vec();
+            assert_eq!(out, src2, "sum_scale=1.0 copy drifted under memory_limit={mem}");
+        }
+
+        // 2. Sum with sum_scale=4.0 and 5e-7 px shift is NOT eligible for direct copy, so
+        //    RegionWarp planning must retain polygon padding and match full-grid warp.
+        let mut src16 = vec![0.0_f64; 16 * 16];
+        for r in 0..16 {
+            src16[r * 16 + 6] = 1e6;
+        }
+        let gt16 = [0.0, 1.0, 0.0, 16.0, 0.0, -1.0];
+        let dst_gt16 = [5e-7, 1.0, 0.0, 16.0, 0.0, -1.0];
+        let mut ds16 = super::super::build_raster_data(
+            Grid { width: 16, height: 16, geo_transform: gt16 },
+            RasterData::F64(src16.clone()),
+            1,
+            None,
+            &srs,
+        )
+        .unwrap();
+        ds16.set_geo_transform(gt16);
+        let full = warp(
+            &[&ds16],
+            &WarpOptions {
+                dst_srs: Some(srs.clone()),
+                dst_transform: Some(dst_gt16),
+                size: Some((16, 16)),
+                resampling: Resampling::Sum,
+                sum_scale: 4.0,
+                error_threshold: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .raster
+        .data
+        .to_f64_vec();
+
+        let rw = RegionWarp::new((16, 16), gt16, &srs, &srs, dst_gt16, Resampling::Sum, 0.0, DataType::F64, vec![None], None)
+            .unwrap()
+            .with_sum_scale(4.0);
+        let (sx, sy, sw, sh) = rw.source_window((4, 4, 2, 2)).unwrap();
+        assert!(sx + sw > 6, "scaled sum region window ({sx},{sy},{sw},{sh}) must retain column 6 padding");
+        let mut win_data = Vec::with_capacity(sw * sh);
+        for r in sy..sy + sh {
+            win_data.extend_from_slice(&src16[r * 16 + sx..r * 16 + sx + sw]);
+        }
+        let (reg_data, _) = rw.warp((4, 4, 2, 2), (sx, sy, sw, sh), &RasterData::F64(win_data), None, 0.0, false).unwrap();
+        let reg = reg_data.to_f64_vec();
+        for r in 0..2 {
+            for c in 0..2 {
+                let got = reg[r * 2 + c];
+                let exp = full[(4 + r) * 16 + (4 + c)];
+                assert!((got - exp).abs() <= 1e-9, "scaled sum region({r},{c}): got {got}, exp {exp}");
             }
         }
     }
