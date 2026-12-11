@@ -665,18 +665,6 @@ pub(crate) fn parse_rpc_options(options: Option<std::collections::HashMap<String
     terrio::ops::rpc::RpcOptions::from_options(&items).py()
 }
 
-/// GDAL's RPC transformer (`GDALCreateRPCTransformerV2`): pixel/line to WGS 84 longitude and
-/// latitude by GDAL's iterative solution, and back by evaluating the polynomials, at the heights
-/// given plus `RPC_HEIGHT` or a DEM's (`RPC_DEM`).
-///
-/// Args:
-///     rpc: GDAL's `RPC` metadata items (`{"LINE_OFF": "...", ...}`).
-///     options: GDAL's RPC transformer options (`RPC_HEIGHT`, `RPC_HEIGHT_SCALE`, `RPC_DEM`,
-///         `RPC_DEMINTERPOLATION`, `RPC_DEM_MISSING_VALUE`, `RPC_DEM_SRS`,
-///         `RPC_DEM_APPLY_VDATUM_SHIFT`, `RPC_PIXEL_ERROR_THRESHOLD`, `RPC_MAX_ITERATIONS`).
-///
-/// Raises:
-///     InvalidArgumentError: If the RPCs or the options are invalid.
 /// Serializes and writes a single-source GDAL-compatible VRT referencing an existing dataset.
 #[pyfunction]
 fn write_copy_vrt(py: Python<'_>, dst_path: String, spec: &Bound<'_, PyDict>) -> PyResult<()> {
@@ -704,6 +692,7 @@ fn write_copy_vrt(py: Python<'_>, dst_path: String, spec: &Bound<'_, PyDict>) ->
     }
 
     let source: String = get_req(spec, "source")?.extract()?;
+    let source_base_dir: Option<String> = get_opt(spec, "source_base_dir")?.map(|v| v.extract()).transpose()?.flatten();
     let width: usize = get_req(spec, "width")?.extract()?;
     let height: usize = get_req(spec, "height")?.extract()?;
     let srs: Option<String> = get_opt(spec, "srs")?.map(|v| v.extract()).transpose()?.flatten();
@@ -752,6 +741,7 @@ fn write_copy_vrt(py: Python<'_>, dst_path: String, spec: &Bound<'_, PyDict>) ->
 
     let vrt_spec = VrtCopySpec {
         source,
+        source_base_dir: source_base_dir.map(std::path::PathBuf::from),
         width,
         height,
         srs,
@@ -767,6 +757,18 @@ fn write_copy_vrt(py: Python<'_>, dst_path: String, spec: &Bound<'_, PyDict>) ->
     py.detach_result(move || vrt_spec.write(&dst_path)).py()
 }
 
+/// GDAL's RPC transformer (`GDALCreateRPCTransformerV2`): pixel/line to WGS 84 longitude and
+/// latitude by GDAL's iterative solution, and back by evaluating the polynomials, at the heights
+/// given plus `RPC_HEIGHT` or a DEM's (`RPC_DEM`).
+///
+/// Args:
+///     rpc: GDAL's `RPC` metadata items (`{"LINE_OFF": "...", ...}`).
+///     options: GDAL's RPC transformer options (`RPC_HEIGHT`, `RPC_HEIGHT_SCALE`, `RPC_DEM`,
+///         `RPC_DEMINTERPOLATION`, `RPC_DEM_MISSING_VALUE`, `RPC_DEM_SRS`,
+///         `RPC_DEM_APPLY_VDATUM_SHIFT`, `RPC_PIXEL_ERROR_THRESHOLD`, `RPC_MAX_ITERATIONS`).
+///
+/// Raises:
+///     InvalidArgumentError: If the RPCs or the options are invalid.
 #[pyclass(module = "terrio", name = "RpcTransformer", frozen)]
 pub(crate) struct PyRpcTransformer {
     inner: terrio::ops::rpc::RpcTransformer,

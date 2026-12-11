@@ -370,9 +370,28 @@ def test_shutil_copy_vrt_rejects_xml_control_chars(tmp_path):
     out = tmp_path / "bad.vrt"
     with rio.open(src_path) as src:
         src.structure.tags["bad"] = "val\x01ctrl"
-        with pytest.raises(RasterioIOError, match="control character"):
+        with pytest.raises(RasterioIOError, match="XML 1.0"):
             rio_shutil.copy(src, out)
     assert not out.exists()
+
+
+def test_shutil_copy_vrt_resolves_open_relative_source_after_chdir(tmp_path, monkeypatch):
+    """An open reader created from a relative path still resolves after `os.chdir`."""
+    src_dir = tmp_path / "src_dir"
+    src_dir.mkdir()
+    other_dir = tmp_path / "other_dir"
+    other_dir.mkdir()
+    src_path = src_dir / "rel.tif"
+    pixels, _ = _write_rich_source(src_path, with_mask=False)
+
+    monkeypatch.chdir(src_dir)
+    with rio.open("rel.tif") as src:
+        monkeypatch.chdir(other_dir)
+        out_vrt = other_dir / "copy.vrt"
+        rio_shutil.copy(src, out_vrt)
+
+    with rio.open(other_dir / "copy.vrt") as vrt:
+        np.testing.assert_array_equal(vrt.read(), pixels)
 
 
 def test_shutil_copy_vrt_resolves_relative_subdataset_paths(tmp_path, monkeypatch):

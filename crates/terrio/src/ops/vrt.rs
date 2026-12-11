@@ -444,19 +444,37 @@ fn is_non_local_reference(path: &str) -> bool {
     (path.contains("://") && !path.starts_with("file://")) || path.starts_with("/vsi")
 }
 
-/// Rejects control characters illegal in XML 1.0 (anything below 0x20 except tab, LF and CR).
+/// Rejects characters illegal in XML 1.0 (control characters below 0x20 except tab, LF and CR,
+/// as well as U+FFFE and U+FFFF).
 fn check_xml_text(s: &str, field: &str) -> Result<()> {
-    if s.chars().any(|c| c < '\x20' && !matches!(c, '\t' | '\n' | '\r')) {
-        return Err(Error::InvalidArgument(format!("VRT {field} contains an illegal XML 1.0 control character")));
+    if s.chars().any(|c| (c < '\x20' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{FFFE}' | '\u{FFFF}')) {
+        return Err(Error::InvalidArgument(format!("VRT {field} contains an illegal XML 1.0 character")));
     }
     Ok(())
 }
 
+/// Escapes an XML double-quoted attribute value, preserving tab, LF and CR against XML attribute
+/// value normalization.
+fn escape_attr(s: &str) -> String {
+    xml::escape(s).replace('\t', "&#9;").replace('\n', "&#10;").replace('\r', "&#13;")
+}
+
+/// Resolves a local path against `source_base_dir` when it is relative, then relative to `vrt_dir`
+/// when inside it.
+fn resolve_local_copy_path(local_path: &str, source_base_dir: Option<&Path>, vrt_dir: Option<&Path>) -> (String, bool) {
+    let joined = match source_base_dir {
+        Some(base) if Path::new(local_path).is_relative() => base.join(local_path).to_string_lossy().into_owned(),
+        _ => local_path.to_string(),
+    };
+    super::mosaic::source_path(&joined, vrt_dir)
+}
+
 /// Resolves `(SourceFilename, relativeToVRT)` for a single-source copy VRT.
 /// Local paths (including inside GDAL subdataset selectors such as `NETCDF:"data/x.nc":var`) are
-/// made relative to `vrt_dir` when inside it and absolute otherwise, so moving the VRT or changing
-/// the working directory does not break relative subdataset references.
-pub(crate) fn copy_source_reference(source: &str, vrt_dir: Option<&Path>) -> Result<(String, bool)> {
+/// resolved against `source_base_dir` when relative, then made relative to `vrt_dir` when inside
+/// it and absolute otherwise, so moving the VRT or changing the working directory does not break
+/// relative references.
+pub(crate) fn copy_source_reference(source: &str, source_base_dir: Option<&Path>, vrt_dir: Option<&Path>) -> Result<(String, bool)> {
     check_xml_text(source, "source filename")?;
     if source.is_empty() {
         return Err(Error::InvalidArgument("VRT source filename is empty".into()));
@@ -467,7 +485,7 @@ pub(crate) fn copy_source_reference(source: &str, vrt_dir: Option<&Path>) -> Res
                 return Ok((source.to_string(), false));
             }
             let local_file = file.strip_prefix("file://").unwrap_or(file);
-            let (resolved, relative) = super::mosaic::source_path(local_file, vrt_dir);
+            let (resolved, relative) = resolve_local_copy_path(local_file, source_base_dir, vrt_dir);
             return Ok((format!("{prefix}\"{resolved}\"{suffix}"), relative));
         }
         Ok(None) => {}
@@ -478,7 +496,7 @@ pub(crate) fn copy_source_reference(source: &str, vrt_dir: Option<&Path>) -> Res
         return Ok((source.to_string(), false));
     }
     let local_src = source.strip_prefix("file://").unwrap_or(source);
-    Ok(super::mosaic::source_path(local_src, vrt_dir))
+    Ok(resolve_local_copy_path(local_src, source_base_dir, vrt_dir))
 }
 
 /// A ground control point serialized into a copy VRT's `<GCPList>`.
@@ -533,6 +551,9 @@ pub struct VrtCopyBand {
 pub struct VrtCopySpec {
     /// Source path, URL, VSI path or subdataset selector.
     pub source: String,
+    /// Optional working directory recorded when `source` was opened, used to resolve relative
+    /// local paths even if the process working directory changed before writing the VRT.
+    pub source_base_dir: Option<PathBuf>,
     /// Raster width in pixels.
     pub width: usize,
     /// Raster height in pixels.
@@ -563,14 +584,14 @@ fn append_vrt_metadata(out: &mut String, indent: &str, domain: Option<&str>, ite
     }
     if let Some(d) = domain {
         check_xml_text(d, "metadata domain")?;
-        out.push_str(&format!("{indent}<Metadata domain=\"{}\">\n", xml::escape(d)));
+        out.push_str(&format!("{indent}<Metadata domain=\"{}\">\n", escape_attr(d)));
     } else {
         out.push_str(&format!("{indent}<Metadata>\n"));
     }
     for (k, v) in items {
         check_xml_text(k, "metadata key")?;
         check_xml_text(v, "metadata value")?;
-        out.push_str(&format!("{indent}  <MDI key=\"{}\">{}</MDI>\n", xml::escape(k), xml::escape(v)));
+        out.push_str(&format!("{indent}  <MDI key=\"{}\">{}</MDI>\n", escape_attr(k), xml::escape(v)));
     }
     out.push_str(&format!("{indent}</Metadata>\n"));
     Ok(())
@@ -585,7 +606,7 @@ impl VrtCopySpec {
         if self.bands.is_empty() {
             return Err(Error::InvalidArgument("VRT must have at least one band".into()));
         }
-        let (reference, relative) = copy_source_reference(&self.source, vrt_dir)?;
+        let (reference, relative) = copy_source_reference(&self.source, self.source_base_dir.as_deref(), vrt_dir)?;
         let rel_flag = u8::from(relative);
         let escaped_ref = xml::escape_filename(&reference);
 
@@ -605,7 +626,7 @@ impl VrtCopySpec {
         if !self.gcps.is_empty() && self.geo_transform.is_none() {
             if let Some(proj) = self.gcp_srs.as_deref().filter(|s| !s.is_empty()) {
                 check_xml_text(proj, "GCP projection")?;
-                out.push_str(&format!("  <GCPList Projection=\"{}\">\n", xml::escape(proj)));
+                out.push_str(&format!("  <GCPList Projection=\"{}\">\n", escape_attr(proj)));
             } else {
                 out.push_str("  <GCPList>\n");
             }
@@ -614,7 +635,7 @@ impl VrtCopySpec {
                 check_xml_text(&id, "GCP Id")?;
                 out.push_str(&format!(
                     "    <GCP Id=\"{}\" Pixel=\"{}\" Line=\"{}\" X=\"{}\" Y=\"{}\"",
-                    xml::escape(&id),
+                    escape_attr(&id),
                     fmt_number(gcp.pixel),
                     fmt_number(gcp.line),
                     fmt_number(gcp.x),
@@ -625,7 +646,7 @@ impl VrtCopySpec {
                 }
                 if let Some(info) = gcp.info.as_deref().filter(|s| !s.is_empty()) {
                     check_xml_text(info, "GCP Info")?;
-                    out.push_str(&format!(" Info=\"{}\"", xml::escape(info)));
+                    out.push_str(&format!(" Info=\"{}\"", escape_attr(info)));
                 }
                 out.push_str(" />\n");
             }
@@ -634,7 +655,7 @@ impl VrtCopySpec {
         for (idx, band) in self.bands.iter().enumerate() {
             let b = idx + 1;
             check_xml_text(&band.data_type, "band dataType")?;
-            out.push_str(&format!("  <VRTRasterBand dataType=\"{}\" band=\"{b}\">\n", xml::escape(&band.data_type)));
+            out.push_str(&format!("  <VRTRasterBand dataType=\"{}\" band=\"{b}\">\n", escape_attr(&band.data_type)));
             append_vrt_metadata(&mut out, "    ", None, &band.metadata)?;
             for (domain, items) in &band.metadata_domains {
                 append_vrt_metadata(&mut out, "    ", Some(domain), items)?;
@@ -675,7 +696,7 @@ impl VrtCopySpec {
                 "      <SourceProperties RasterXSize=\"{}\" RasterYSize=\"{}\" DataType=\"{}\" BlockXSize=\"{bw}\" BlockYSize=\"{bh}\" />\n",
                 self.width,
                 self.height,
-                xml::escape(&band.data_type),
+                escape_attr(&band.data_type),
             ));
             out.push_str(&format!("      <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{}\" ySize=\"{}\" />\n", self.width, self.height));
             out.push_str(&format!("      <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{}\" ySize=\"{}\" />\n", self.width, self.height));

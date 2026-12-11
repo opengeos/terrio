@@ -484,7 +484,7 @@ fn mosaic_build_vrt_preserves_band_descriptions() {
 
 #[test]
 fn vrt_copy_spec_handles_subdataset_paths_leading_ws_and_control_chars() {
-    use terrio::ops::vrt::{VrtCopyBand, VrtCopySpec};
+    use terrio::ops::vrt::{VrtCopyBand, VrtCopyGcp, VrtCopySpec};
 
     let dir = tempfile::tempdir().unwrap();
     let sub = dir.path().join("sub");
@@ -509,13 +509,22 @@ fn vrt_copy_spec_handles_subdataset_paths_leading_ws_and_control_chars() {
     };
     let spec = VrtCopySpec {
         source: format!("NETCDF:\"{}\":temp", nc.display()),
+        source_base_dir: None,
         width: 4,
         height: 4,
         srs: None,
         geo_transform: None,
         metadata: Vec::new(),
         metadata_domains: Vec::new(),
-        gcps: Vec::new(),
+        gcps: vec![VrtCopyGcp {
+            id: "1".into(),
+            pixel: 0.0,
+            line: 0.0,
+            x: 10.0,
+            y: 20.0,
+            z: None,
+            info: Some("line1\nline2\tindented".into()),
+        }],
         gcp_srs: None,
         bands: vec![base_band()],
         has_mask: false,
@@ -526,14 +535,17 @@ fn vrt_copy_spec_handles_subdataset_paths_leading_ws_and_control_chars() {
     let xml_rel = spec.to_xml(Some(dir.path())).unwrap();
     assert!(xml_rel.contains(r#"<SourceFilename relativeToVRT="1">NETCDF:&quot;sub/data.nc&quot;:temp</SourceFilename>"#), "{xml_rel}");
     assert!(xml_rel.contains("<Description>temperature &lt;K&gt;</Description>"), "{xml_rel}");
+    assert!(xml_rel.contains(r#"Info="line1&#10;line2&#9;indented""#), "{xml_rel}");
 
     // Outside VRT directory -> relativeToVRT="0" with absolute path.
     let xml_abs = spec.to_xml(Some(&other)).unwrap();
     assert!(xml_abs.contains(r#"relativeToVRT="0""#), "{xml_abs}");
     assert!(xml_abs.contains(&nc.display().to_string()), "{xml_abs}");
 
-    // Illegal XML 1.0 control character is rejected.
-    let mut bad = spec;
-    bad.metadata.push(("bad".into(), "ctrl\x01char".into()));
-    assert!(bad.to_xml(Some(dir.path())).is_err());
+    // Illegal XML 1.0 characters (control chars and U+FFFE / U+FFFF) are rejected.
+    for illegal in ["ctrl\x01char", "nonchar\u{FFFE}", "nonchar\u{FFFF}"] {
+        let mut bad = spec.clone();
+        bad.metadata.push(("bad".into(), illegal.into()));
+        assert!(bad.to_xml(Some(dir.path())).is_err(), "expected error for {illegal:?}");
+    }
 }

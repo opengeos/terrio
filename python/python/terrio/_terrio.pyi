@@ -145,6 +145,7 @@ __all__ = [
     "suggested_grid",
     "warped_vrt_type",
     "gcp_transform",
+    "write_copy_vrt",
     "RpcTransformer",
     "FeatureStream",
     "open_stream",

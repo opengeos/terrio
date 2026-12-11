@@ -358,6 +358,7 @@ def _copy_to_vrt(src: Any, dst_path: str) -> None:
     mask_bh, mask_bw = block_shapes[0] if block_shapes else (height, width)
     spec = {
         "source": source,
+        "source_base_dir": getattr(src, "_open_cwd", None),
         "width": int(width),
         "height": int(height),
         "srs": (src.crs.to_wkt() or src.crs.to_string()) if src.crs is not None else None,

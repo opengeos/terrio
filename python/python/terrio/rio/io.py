@@ -1425,6 +1425,7 @@ class DatasetReader(DatasetBase):
     """A dataset opened for reading."""
 
     _from_memory_file: bool = False
+    _open_cwd: str | None = None
 
     def __init__(self, path: Any, driver: Any = None, **kwargs: Any) -> None:
         """Opens a dataset for reading.
@@ -1442,6 +1443,8 @@ class DatasetReader(DatasetBase):
         """
         super().__init__()
         self.name = os.fspath(path) if not isinstance(path, str) else path
+        with contextlib.suppress(OSError):
+            self._open_cwd = os.getcwd()
         self.mode = "r"
         self._path = _terrio_path(self.name)
         _check_driver(self._path, self.name, driver)
