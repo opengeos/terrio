@@ -170,8 +170,8 @@ A GeoTIFF read whole (`terrio::open_raster`, a lazy raster's `read`) or by windo
 with a resource error (Python's `ResourceLimitError`) before its buffer is allocated when the
 buffer is more than the memory the process can use (`terrio::usable_memory`: the physical memory,
 or less under the memory limit of the process's cgroup or its address-space or resident-set
-limit on Linux; under the process and job memory limits of its job object, and its virtual
-address space, on Windows; under its address-space limit on macOS); the message gives both
+limit on Linux; under the process and job memory limits of its innermost job object, and its
+virtual address space, on Windows; under its address-space limit on macOS); the message gives both
 sizes. On other systems, and in WebAssembly, the usable memory is unknown and there is no
 physical-memory refusal; allocation arithmetic, address-space checks and explicitly
 configured limits still apply. A window that fits is read. The GeoTIFF and COG writers that

@@ -3009,11 +3009,13 @@ impl LazyRaster {
         }
     }
 
-    /// [`LazyRaster::read_window`] with at most `max_threads` threads: the read runs under
-    /// [`crate::with_thread_limit`], so it bounds this call's chunk decoding and band copying
-    /// without changing the process-wide pool or other threads. With `max_threads == 1` the read
-    /// decodes on the calling thread and starts no decode workers. The pixels are those of
-    /// [`LazyRaster::read_window`] for any `max_threads`.
+    /// [`LazyRaster::read_window`] with a thread limit: the read runs under
+    /// [`crate::with_thread_limit`], so its chunk decoding and band copying use at most `max_threads`
+    /// threads (fewer inside a smaller limit), without changing the process-wide pool or other
+    /// threads. With `max_threads == 1` it starts no decode workers. Codecs that parallelize on the
+    /// shared pool, network requests and external backends follow their own policies, as
+    /// [`crate::with_thread_limit`] describes. The pixels are those of [`LazyRaster::read_window`]
+    /// for any `max_threads`.
     ///
     /// # Errors
     ///
@@ -3024,8 +3026,8 @@ impl LazyRaster {
         crate::with_thread_limit(max_threads, || self.read_window(window, options))
     }
 
-    /// [`LazyRaster::read_geotiff_samples`] with at most `max_threads` threads, as
-    /// [`LazyRaster::read_window_with_threads`] bounds them.
+    /// [`LazyRaster::read_geotiff_samples`] with a thread limit, as
+    /// [`LazyRaster::read_window_with_threads`] applies it.
     ///
     /// # Errors
     ///

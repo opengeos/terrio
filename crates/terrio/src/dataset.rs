@@ -2797,8 +2797,9 @@ pub(crate) mod fallible {
     /// of the process's cgroup or of one above it (`memory.max`, or `memory.limit_in_bytes` in
     /// cgroup version 1), and less under its address-space or resident-set limit (`RLIMIT_AS`,
     /// `RLIMIT_RSS`). On Windows, the physical memory (`GlobalMemoryStatusEx`), less under the
-    /// process's virtual address space and the process and job memory limits of the job object
-    /// the process is in. On macOS, the physical memory (`hw.memsize`), less under the
+    /// process's virtual address space and the process and job memory limits of the innermost job
+    /// object the process is in (Windows does not report those of the jobs around it, and the
+    /// job's other processes share its job limit). On macOS, the physical memory (`hw.memsize`), less under the
     /// address-space limit (`RLIMIT_AS`, which `RLIMIT_RSS` names there too). `None` where none
     /// of them can be read (other systems without `/proc`).
     ///
