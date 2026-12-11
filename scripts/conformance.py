@@ -2860,11 +2860,12 @@ def suite_transform_batches(ctx):
         Suite: Batch policy regressions and real point comparisons within 1e-7 metres.
     """
     suite = Suite("transform-batches", "Mixed-validity coordinate batches", "GDAL via rasterio",
-                  "22 Python checks: one native call for mixed-validity coordinate/geometry batches, "
-                  "strict native defaults, optional infinite failed ordinates and empty/setup controls. "
-                  "Two sets of 1,000 Natural Earth populated places retain successful Mercator "
-                  "coordinates within 1e-7 metres of GDAL after inserting one NaN. "
-                  "Failed points follow Terrio's existing infinity policy; rasterio raises on these batches. "
+                  "22 Python checks: one native call raising TransformError for mixed-validity rio "
+                  "coordinate/geometry batches (matching rasterio), strict native defaults, "
+                  "optional infinite failed ordinates (errcheck=False) and empty/setup controls. "
+                  "Two sets of 1,000 Natural Earth populated places match GDAL within 1e-7 metres, "
+                  "raise in both terrio.rio and rasterio when a NaN is inserted, and preserve the "
+                  "valid points under native errcheck=False. "
                   "Timing is measured separately, not asserted in conformance.")
     missing = missing_modules("terrio", "pytest", "numpy", "rasterio", "osgeo")
     if missing:
