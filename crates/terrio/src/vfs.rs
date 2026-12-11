@@ -1571,7 +1571,7 @@ fn copy_zip_member_slice<R: Read + Seek>(
 /// The first `n` bytes of a `/vsisubfile/` location and its effective length, read without
 /// extracting anything, for format identification before opening.
 pub(crate) fn subfile_head_and_len(loc: &Location, n: u64) -> Option<(Vec<u8>, u64)> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     {
         if !matches!(loc, Location::Subfile { .. }) {
             return None;
@@ -1609,14 +1609,14 @@ pub(crate) fn subfile_head_and_len(loc: &Location, n: u64) -> Option<(Vec<u8>, u
             _ => None,
         }
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     {
         let _ = (loc, n);
         None
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn zip_subfile_head_and_len(archive: &Location, inner: Option<&str>, offset: u64, length: Option<u64>, n: u64) -> Result<(Vec<u8>, u64)> {
     let limits = ZipLimits::from_config();
     #[cfg(remote)]
@@ -1629,7 +1629,7 @@ fn zip_subfile_head_and_len(archive: &Location, inner: Option<&str>, offset: u64
     zip_subfile_head_from(std::io::BufReader::new(std::fs::File::open(p)?), archive, inner, offset, length, n, &limits)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn zip_subfile_head_from<R: Read + Seek>(
     mut reader: R,
     archive: &Location,
