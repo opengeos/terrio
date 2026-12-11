@@ -415,14 +415,14 @@ impl<F: Fn(f64) -> bool + Send + Sync + 'static> From<F> for ProgressCallback {
 
 /// Minimum wall-clock interval between intra-chunk progress reports, keeping slow chunks
 /// responsive without adding callback overhead to fast ones.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 const INTRA_CHUNK_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// A [`ProgressCallback`] with the fraction last reported, so reports never decrease.
 struct Progress {
     callback: ProgressCallback,
     last: std::sync::Mutex<f64>,
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     last_report: std::sync::Mutex<std::time::Instant>,
 }
 
@@ -431,7 +431,7 @@ impl Progress {
         Self {
             callback,
             last: std::sync::Mutex::new(0.0),
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
             last_report: std::sync::Mutex::new(std::time::Instant::now()),
         }
     }
@@ -444,7 +444,7 @@ impl Progress {
             *last = last.max(fraction.clamp(0.0, 1.0));
             *last
         };
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         {
             *self.last_report.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
         }
@@ -452,10 +452,10 @@ impl Progress {
     }
 
     /// Reports an intermediate intra-chunk fraction once [`INTRA_CHUNK_PROGRESS_INTERVAL`] has
-    /// elapsed since the previous report on native targets (on bare `wasm32-unknown-unknown`
+    /// elapsed since the previous report on native targets (on bare `wasm*-unknown-unknown`
     /// targets without monotonic timers, reports each batch directly).
     fn report_intermediate(&self, fraction: f64) -> Result<()> {
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         {
             let elapsed = self.last_report.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
             if elapsed < INTRA_CHUNK_PROGRESS_INTERVAL {
