@@ -1707,6 +1707,13 @@ geometry-column options to distinguish it from coordinate-like attributes.
   counter-clockwise ring a hole of the clockwise ring before it, and `SKIP` makes every ring a
   polygon. With every method, a ring of a multi-part record that touches itself at a vertex to
   enclose a hole is first split into its exterior and holes, as GDAL 3.13 does.
+- **Shapefile MultiPatch** records (shape type 31) are read as 3D `MultiPolygon` geometries with Z
+  (and M when present and above `-1e38`) across eager, ranged, streamed, spatially filtered,
+  remote and archive reads; the layer geometry type is `MultiPolygon`. Outer and first rings start
+  polygons, inner and plain rings attach as holes to the open ring polygon (or start a polygon when
+  none is open), and triangle strips and triangle fans expand into individual triangle polygons.
+  MultiPatch writing is not supported; writing a read MultiPatch layer to Shapefile writes
+  `PolygonZ` records instead.
 - **Shapefile `.prj`** files give the layer the EPSG CRS they are identified as (see
   [Identification](crs.md#identification)), otherwise the definition they hold, as it is: one that
   has the form of a definition, which is WKT whose first keyword is a CRS's (WKT 1 or 2, such as

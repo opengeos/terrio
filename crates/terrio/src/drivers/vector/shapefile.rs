@@ -30,6 +30,14 @@ use std::path::{Path, PathBuf};
 use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, GeometryType, Layer, Ring};
 
 const NULL_SHAPE: i32 = 0;
+const MULTIPATCH: i32 = 31;
+
+const PART_TRIANGLE_STRIP: i32 = 0;
+const PART_TRIANGLE_FAN: i32 = 1;
+const PART_OUTER_RING: i32 = 2;
+const PART_INNER_RING: i32 = 3;
+const PART_FIRST_RING: i32 = 4;
+const PART_RING: i32 = 5;
 
 /// The geometry output path: replace a recognized vector or companion extension with `.shp`,
 /// or append `.shp` to other names. An existing `.shp` retains its case.
@@ -379,17 +387,17 @@ pub(crate) fn shape_head_may_intersect(head: &[u8], (x0, y0, x1, y1): (f64, f64,
         return false;
     };
     let st = i32::from_le_bytes([st_bytes[0], st_bytes[1], st_bytes[2], st_bytes[3]]);
-    if st == NULL_SHAPE || st == 31 {
+    if st == NULL_SHAPE {
         return false;
     }
     let f64_at = |o: usize| head.get(o..o + 8).map(|b| f64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
-    if st % 10 == 1 {
+    if matches!(st, 1 | 11 | 21) {
         let (Some(x), Some(y)) = (f64_at(4), f64_at(12)) else {
             return false;
         };
         return x >= x0 && x <= x1 && y >= y0 && y <= y1;
     }
-    if !matches!(st % 10, 3 | 5 | 8) {
+    if !matches!(st, 3 | 13 | 23 | 5 | 15 | 25 | 8 | 18 | 28 | MULTIPATCH) {
         return false;
     }
     let (Some(rmin_x), Some(rmin_y), Some(rmax_x), Some(rmax_y)) = (f64_at(4), f64_at(12), f64_at(20), f64_at(28)) else {
@@ -963,11 +971,12 @@ pub(crate) fn header_layer(shp: &[u8], name: &str) -> Result<Layer> {
     }
     let shape_type = i32::from_le_bytes([shp[32], shp[33], shp[34], shp[35]]);
     let mut layer = Layer::new(name);
-    layer.geom_type = match if shape_type == 31 { 0 } else { shape_type % 10 } {
-        1 => Some(GeometryType::Point),
-        3 => Some(GeometryType::LineString),
-        5 => Some(GeometryType::Polygon),
-        8 => Some(GeometryType::MultiPoint),
+    layer.geom_type = match shape_type {
+        1 | 11 | 21 => Some(GeometryType::Point),
+        3 | 13 | 23 => Some(GeometryType::LineString),
+        5 | 15 | 25 => Some(GeometryType::Polygon),
+        8 | 18 | 28 => Some(GeometryType::MultiPoint),
+        MULTIPATCH => Some(GeometryType::MultiPolygon),
         _ => None,
     };
     Ok(layer)
@@ -1003,8 +1012,8 @@ fn parse_shape(rec: &[u8], method: OrganizePolygons) -> Option<Geometry> {
     let i32_at = |o: usize| rec.get(o..o + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let f64_at = |o: usize| rec.get(o..o + 8).map(|b| f64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
     let st = i32_at(0)?;
-    if st == 31 {
-        return None; // MultiPatch
+    if st == MULTIPATCH {
+        return parse_multipatch(rec);
     }
     let (has_z, has_m) = (st / 10 == 1, st / 10 == 1 || st / 10 == 2);
     // M values below -1e38 mean "no data".
@@ -1064,6 +1073,108 @@ fn parse_shape(rec: &[u8], method: OrganizePolygons) -> Option<Geometry> {
         3 => Geometry::MultiLineString(parts),
         _ => organize(parts, method)?,
     })
+}
+
+/// Decodes an Esri Shapefile MultiPatch record (shape type 31) into a 3D `MultiPolygon`.
+///
+/// Follows the Esri Shapefile Technical Description (July 1998) and GDAL 3.13.3
+/// (`ogr/ogrsf_frmts/shape/shape2ogr.cpp`):
+/// - `TriangleStrip` (0) emits a triangle for every three consecutive vertices `[i, i+1, i+2]`.
+/// - `TriangleFan` (1) emits a triangle `[0, i, i+1]` anchored at the part's first vertex.
+/// - `OuterRing` (2) and `FirstRing` (4) start a new polygon exterior ring.
+/// - `InnerRing` (3) and `Ring` (5) append an interior ring to the open ring polygon, or start a
+///   new polygon when no ring polygon is open (such as at record start or after a triangle strip
+///   or fan).
+/// - Optional M values (when present after the Z array and above `-1e38`) are preserved.
+fn parse_multipatch(rec: &[u8]) -> Option<Geometry> {
+    let i32_at = |o: usize| rec.get(o..o + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let f64_at = |o: usize| rec.get(o..o + 8).map(|b| f64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
+    let m_value = |v: Option<f64>| v.filter(|m| *m > -1e38);
+
+    let num_parts = i32_at(36).and_then(|v| usize::try_from(v).ok())?;
+    let num_points = i32_at(40).and_then(|v| usize::try_from(v).ok())?;
+    if num_parts == 0 || num_points == 0 {
+        return None;
+    }
+
+    let parts_at = 44usize;
+    let part_types_at = parts_at.checked_add(num_parts.checked_mul(4)?)?;
+    let points_at = part_types_at.checked_add(num_parts.checked_mul(4)?)?;
+    let z_range_at = points_at.checked_add(num_points.checked_mul(16)?)?;
+    let z_at = z_range_at.checked_add(16)?;
+    let z_end = z_at.checked_add(num_points.checked_mul(8)?)?;
+    if z_end > rec.len() {
+        return None;
+    }
+
+    let m_at = z_end.checked_add(16);
+    let has_m = m_at.and_then(|o| o.checked_add(num_points.checked_mul(8)?)).is_some_and(|m_end| m_end <= rec.len());
+
+    let mut starts: Vec<usize> =
+        (0..num_parts).map(|i| i32_at(parts_at + 4 * i).and_then(|v| usize::try_from(v).ok())).collect::<Option<_>>()?;
+    starts.push(num_points);
+    if !starts.windows(2).all(|w| w[0] <= w[1]) {
+        return None;
+    }
+    let part_types: Vec<i32> = (0..num_parts).map(|i| i32_at(part_types_at + 4 * i)).collect::<Option<_>>()?;
+
+    let coords: Vec<Coord> = (0..num_points)
+        .map(|i| {
+            Some(Coord {
+                x: f64_at(points_at + 16 * i)?,
+                y: f64_at(points_at + 16 * i + 8)?,
+                z: Some(f64_at(z_at + 8 * i)?),
+                m: if has_m { m_value(f64_at(m_at? + 8 * i)) } else { None },
+            })
+        })
+        .collect::<Option<_>>()?;
+
+    let mut polygons: Vec<(Ring, Vec<Ring>)> = Vec::new();
+    let mut open_ring_polygon = false;
+
+    for (part_type, span) in part_types.into_iter().zip(starts.windows(2)) {
+        let slice = &coords[span[0]..span[1]];
+        match part_type {
+            PART_TRIANGLE_STRIP => {
+                open_ring_polygon = false;
+                for tri in slice.windows(3) {
+                    polygons.push((open_ring(tri.to_vec()), Vec::new()));
+                }
+            }
+            PART_TRIANGLE_FAN => {
+                open_ring_polygon = false;
+                if slice.len() >= 3 {
+                    let origin = &slice[0];
+                    for pair in slice[1..].windows(2) {
+                        polygons.push((open_ring(vec![origin.clone(), pair[0].clone(), pair[1].clone()]), Vec::new()));
+                    }
+                }
+            }
+            PART_OUTER_RING | PART_FIRST_RING => {
+                if slice.is_empty() {
+                    open_ring_polygon = false;
+                } else {
+                    polygons.push((open_ring(slice.to_vec()), Vec::new()));
+                    open_ring_polygon = true;
+                }
+            }
+            PART_INNER_RING | PART_RING => {
+                if !slice.is_empty() {
+                    if open_ring_polygon && let Some((_, interiors)) = polygons.last_mut() {
+                        interiors.push(open_ring(slice.to_vec()));
+                    } else {
+                        polygons.push((open_ring(slice.to_vec()), Vec::new()));
+                        open_ring_polygon = true;
+                    }
+                }
+            }
+            _ => {
+                open_ring_polygon = false;
+            }
+        }
+    }
+
+    if polygons.is_empty() { None } else { Some(Geometry::MultiPolygon(polygons)) }
 }
 
 /// Groups a polygon record's rings into polygons by `method`. Since 3.13, GDAL first splits the
@@ -3675,5 +3786,334 @@ mod tests {
         let spoofed_len = 16 + 44 + u64::from(count) * 4;
         let res = qix_candidates(&mut cursor, spoofed_len, (1.0, 1.0, 2.0, 2.0), count as usize, &no_fetch).unwrap();
         assert_eq!(res, None);
+    }
+
+    type MultiPatchPart<'a> = (i32, &'a [(f64, f64, f64)]);
+
+    fn encode_multipatch_record(parts: &[MultiPatchPart<'_>], m_values: Option<&[f64]>) -> Vec<u8> {
+        let mut starts = Vec::with_capacity(parts.len());
+        let mut part_types = Vec::with_capacity(parts.len());
+        let mut pts = Vec::new();
+        let mut zs = Vec::new();
+        for &(part_type, coords) in parts {
+            starts.push(pts.len() as i32);
+            part_types.push(part_type);
+            for &(x, y, z) in coords {
+                pts.push((x, y));
+                zs.push(z);
+            }
+        }
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for &(x, y) in &pts {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        if pts.is_empty() {
+            (min_x, min_y, max_x, max_y) = (0.0, 0.0, 0.0, 0.0);
+        }
+        let (min_z, max_z) = zs.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &z| (lo.min(z), hi.max(z)));
+        let (min_z, max_z) = if zs.is_empty() { (0.0, 0.0) } else { (min_z, max_z) };
+
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&MULTIPATCH.to_le_bytes());
+        for v in [min_x, min_y, max_x, max_y] {
+            rec.extend_from_slice(&v.to_le_bytes());
+        }
+        rec.extend_from_slice(&(parts.len() as i32).to_le_bytes());
+        rec.extend_from_slice(&(pts.len() as i32).to_le_bytes());
+        for s in starts {
+            rec.extend_from_slice(&s.to_le_bytes());
+        }
+        for t in part_types {
+            rec.extend_from_slice(&t.to_le_bytes());
+        }
+        for (x, y) in pts {
+            rec.extend_from_slice(&x.to_le_bytes());
+            rec.extend_from_slice(&y.to_le_bytes());
+        }
+        rec.extend_from_slice(&min_z.to_le_bytes());
+        rec.extend_from_slice(&max_z.to_le_bytes());
+        for z in zs {
+            rec.extend_from_slice(&z.to_le_bytes());
+        }
+        if let Some(ms) = m_values {
+            let (min_m, max_m) =
+                ms.iter().copied().filter(|m| *m > -1e38).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), m| (lo.min(m), hi.max(m)));
+            let (min_m, max_m) = if min_m.is_finite() { (min_m, max_m) } else { (0.0, 0.0) };
+            rec.extend_from_slice(&min_m.to_le_bytes());
+            rec.extend_from_slice(&max_m.to_le_bytes());
+            for &m in ms {
+                rec.extend_from_slice(&m.to_le_bytes());
+            }
+        }
+        rec
+    }
+
+    fn write_multipatch_shapefile(dir: &Path, name: &str, records: &[Vec<u8>]) -> PathBuf {
+        let mut shp_records = Vec::new();
+        let mut shx_entries = Vec::new();
+        let mut offset_words = 50u32;
+        for (idx, content) in records.iter().enumerate() {
+            let content_words = (content.len() / 2) as u32;
+            shp_records.extend_from_slice(&((idx + 1) as u32).to_be_bytes());
+            shp_records.extend_from_slice(&content_words.to_be_bytes());
+            shp_records.extend_from_slice(content);
+            shx_entries.extend_from_slice(&offset_words.to_be_bytes());
+            shx_entries.extend_from_slice(&content_words.to_be_bytes());
+            offset_words += 4 + content_words;
+        }
+        let header = |words: u32| {
+            let mut h = Vec::with_capacity(100);
+            h.extend_from_slice(&9994u32.to_be_bytes());
+            h.extend_from_slice(&[0u8; 20]);
+            h.extend_from_slice(&words.to_be_bytes());
+            h.extend_from_slice(&1000u32.to_le_bytes());
+            h.extend_from_slice(&MULTIPATCH.to_le_bytes());
+            for v in [0.0f64, 0.0, 20.0, 20.0, 0.0, 10.0, 0.0, 0.0] {
+                h.extend_from_slice(&v.to_le_bytes());
+            }
+            h
+        };
+        let shp_path = dir.join(format!("{name}.shp"));
+        std::fs::write(&shp_path, [header(50 + (shp_records.len() / 2) as u32), shp_records].concat()).unwrap();
+        std::fs::write(dir.join(format!("{name}.shx")), [header(50 + (shx_entries.len() / 2) as u32), shx_entries].concat()).unwrap();
+
+        // Minimal DBF with a single 4-digit integer field `id`.
+        let mut dbf = Vec::new();
+        dbf.extend_from_slice(&[3, 126, 1, 1]);
+        dbf.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        dbf.extend_from_slice(&65u16.to_le_bytes());
+        dbf.extend_from_slice(&5u16.to_le_bytes());
+        dbf.extend_from_slice(&[0u8; 20]);
+        let mut field_name = [0u8; 11];
+        field_name[..2].copy_from_slice(b"id");
+        dbf.extend_from_slice(&field_name);
+        dbf.push(b'N');
+        dbf.extend_from_slice(&[0u8; 4]);
+        dbf.extend_from_slice(&[4, 0]);
+        dbf.extend_from_slice(&[0u8; 14]);
+        dbf.push(0x0d);
+        for i in 1..=records.len() {
+            dbf.push(b' ');
+            dbf.extend_from_slice(format!("{i:>4}").as_bytes());
+        }
+        dbf.push(0x1a);
+        std::fs::write(dir.join(format!("{name}.dbf")), dbf).unwrap();
+        shp_path
+    }
+
+    #[test]
+    fn multipatch_decodes_all_part_types_and_measures() {
+        let outer = [(0.0, 0.0, 1.0), (0.0, 4.0, 1.0), (4.0, 4.0, 1.0), (4.0, 0.0, 1.0), (0.0, 0.0, 1.0)];
+        let hole = [(1.0, 1.0, 1.0), (3.0, 1.0, 1.0), (3.0, 3.0, 1.0), (1.0, 3.0, 1.0), (1.0, 1.0, 1.0)];
+        let outer2 = [(6.0, 0.0, 2.0), (6.0, 4.0, 2.0), (10.0, 4.0, 2.0), (10.0, 0.0, 2.0), (6.0, 0.0, 2.0)];
+        let strip = [(0.0, 0.0, 1.0), (1.0, 0.0, 2.0), (0.0, 1.0, 3.0), (1.0, 1.0, 4.0), (2.0, 0.0, 5.0)];
+        let fan = [(0.0, 0.0, 1.0), (1.0, 0.0, 2.0), (1.0, 1.0, 3.0), (0.0, 1.0, 4.0)];
+        let wall = [(0.0, 0.0, 0.0), (4.0, 0.0, 0.0), (4.0, 0.0, 4.0), (0.0, 0.0, 4.0), (0.0, 0.0, 0.0)];
+        let window = [(1.0, 0.0, 1.0), (3.0, 0.0, 1.0), (3.0, 0.0, 3.0), (1.0, 0.0, 3.0), (1.0, 0.0, 1.0)];
+
+        let xyz = |pts: &[(f64, f64, f64)]| Ring::new(pts.iter().map(|&(x, y, z)| Coord::xyz(x, y, z)).collect());
+
+        // OuterRing + InnerRing (including 3D vertical wall with window)
+        let rec = encode_multipatch_record(&[(PART_OUTER_RING, &outer), (PART_INNER_RING, &hole)], None);
+        assert_eq!(
+            parse_shape(&rec, OrganizePolygons::default()),
+            Some(Geometry::MultiPolygon(vec![(xyz(&outer[..4]), vec![xyz(&hole[..4])])]))
+        );
+
+        let rec = encode_multipatch_record(&[(PART_OUTER_RING, &wall), (PART_INNER_RING, &window)], None);
+        assert_eq!(
+            parse_shape(&rec, OrganizePolygons::default()),
+            Some(Geometry::MultiPolygon(vec![(xyz(&wall[..4]), vec![xyz(&window[..4])])]))
+        );
+
+        // Standalone InnerRing starts a polygon
+        let rec = encode_multipatch_record(&[(PART_INNER_RING, &hole)], None);
+        assert_eq!(parse_shape(&rec, OrganizePolygons::default()), Some(Geometry::MultiPolygon(vec![(xyz(&hole[..4]), vec![])])));
+
+        // TriangleStrip (5 points -> 3 triangles: [0,1,2], [1,2,3], [2,3,4])
+        let rec = encode_multipatch_record(&[(PART_TRIANGLE_STRIP, &strip)], None);
+        assert_eq!(
+            parse_shape(&rec, OrganizePolygons::default()),
+            Some(Geometry::MultiPolygon(vec![
+                (xyz(&[strip[0], strip[1], strip[2]]), vec![]),
+                (xyz(&[strip[1], strip[2], strip[3]]), vec![]),
+                (xyz(&[strip[2], strip[3], strip[4]]), vec![]),
+            ]))
+        );
+
+        // TriangleFan (4 points -> 2 triangles: [0,1,2], [0,2,3])
+        let rec = encode_multipatch_record(&[(PART_TRIANGLE_FAN, &fan)], None);
+        assert_eq!(
+            parse_shape(&rec, OrganizePolygons::default()),
+            Some(Geometry::MultiPolygon(vec![(xyz(&[fan[0], fan[1], fan[2]]), vec![]), (xyz(&[fan[0], fan[2], fan[3]]), vec![]),]))
+        );
+
+        // FirstRing + Ring (two separate polygon groups)
+        let rec = encode_multipatch_record(&[(PART_FIRST_RING, &outer), (PART_RING, &hole), (PART_FIRST_RING, &outer2)], None);
+        assert_eq!(
+            parse_shape(&rec, OrganizePolygons::default()),
+            Some(Geometry::MultiPolygon(vec![(xyz(&outer[..4]), vec![xyz(&hole[..4])]), (xyz(&outer2[..4]), vec![])]))
+        );
+
+        // Standalone Ring followed by Ring
+        let rec = encode_multipatch_record(&[(PART_RING, &outer), (PART_RING, &hole)], None);
+        assert_eq!(
+            parse_shape(&rec, OrganizePolygons::default()),
+            Some(Geometry::MultiPolygon(vec![(xyz(&outer[..4]), vec![xyz(&hole[..4])])]))
+        );
+
+        // Mixed parts: OuterRing + InnerRing + TriangleStrip + InnerRing (strip closes previous ring polygon)
+        let rec = encode_multipatch_record(
+            &[(PART_OUTER_RING, &outer), (PART_INNER_RING, &hole), (PART_TRIANGLE_STRIP, &strip[..4]), (PART_INNER_RING, &outer2)],
+            None,
+        );
+        assert_eq!(
+            parse_shape(&rec, OrganizePolygons::default()),
+            Some(Geometry::MultiPolygon(vec![
+                (xyz(&outer[..4]), vec![xyz(&hole[..4])]),
+                (xyz(&[strip[0], strip[1], strip[2]]), vec![]),
+                (xyz(&[strip[1], strip[2], strip[3]]), vec![]),
+                (xyz(&outer2[..4]), vec![]),
+            ]))
+        );
+
+        // Optional M values: valid M preserved, nodata M (<= -1e38) stripped to None
+        let rec_m = encode_multipatch_record(&[(PART_OUTER_RING, &outer)], Some(&[10.0, 20.0, 30.0, 40.0, 10.0]));
+        let want_m = Ring::new(vec![
+            Coord { x: 0.0, y: 0.0, z: Some(1.0), m: Some(10.0) },
+            Coord { x: 0.0, y: 4.0, z: Some(1.0), m: Some(20.0) },
+            Coord { x: 4.0, y: 4.0, z: Some(1.0), m: Some(30.0) },
+            Coord { x: 4.0, y: 0.0, z: Some(1.0), m: Some(40.0) },
+        ]);
+        assert_eq!(parse_shape(&rec_m, OrganizePolygons::default()), Some(Geometry::MultiPolygon(vec![(want_m, vec![])])));
+
+        let rec_nodata_m = encode_multipatch_record(&[(PART_OUTER_RING, &outer)], Some(&[-1e39; 5]));
+        assert_eq!(parse_shape(&rec_nodata_m, OrganizePolygons::default()), Some(Geometry::MultiPolygon(vec![(xyz(&outer[..4]), vec![])])));
+    }
+
+    #[test]
+    fn multipatch_readers_spatial_filter_and_archive_agree() {
+        let dir = tempfile::tempdir().unwrap();
+        let near_ring = [(0.0, 0.0, 1.0), (0.0, 1.0, 1.0), (1.0, 1.0, 1.0), (1.0, 0.0, 1.0), (0.0, 0.0, 1.0)];
+        let mid_strip = [(5.0, 5.0, 2.0), (6.0, 5.0, 3.0), (5.0, 6.0, 4.0), (6.0, 6.0, 5.0)];
+        let far_fan = [(15.0, 15.0, 1.0), (16.0, 15.0, 2.0), (16.0, 16.0, 3.0), (15.0, 16.0, 4.0)];
+        let records = vec![
+            encode_multipatch_record(&[(PART_OUTER_RING, &near_ring)], None),
+            encode_multipatch_record(&[(PART_TRIANGLE_STRIP, &mid_strip)], None),
+            encode_multipatch_record(&[(PART_TRIANGLE_FAN, &far_fan)], None),
+        ];
+        let shp_path = write_multipatch_shapefile(dir.path(), "patches", &records);
+        let path_str = shp_path.to_str().unwrap();
+
+        // Check fast head bbox check on MultiPatch records directly.
+        assert!(shape_head_may_intersect(&records[0], (-1.0, -1.0, 0.5, 0.5)));
+        assert!(!shape_head_may_intersect(&records[0], (4.0, 4.0, 7.0, 7.0)));
+        assert!(shape_head_may_intersect(&records[1], (4.0, 4.0, 7.0, 7.0)));
+        assert!(!shape_head_may_intersect(&records[2], (4.0, 4.0, 7.0, 7.0)));
+        assert!(!shape_head_may_intersect(&records[0][..20], (0.0, 0.0, 1.0, 1.0)));
+
+        // Whole read: geometry type, bounds, features
+        let mut whole = read(path_str, &ShapefileOptions::default()).unwrap();
+        assert_eq!(whole.geom_type, Some(GeometryType::MultiPolygon));
+        assert_eq!(crate::vector::geometry_type_name(&whole), "MultiPolygon Z");
+        assert_eq!(whole.features.len(), 3);
+        let bbox = whole.bbox().expect("bounds present");
+        assert_eq!((bbox.min_x, bbox.min_y, bbox.max_x, bbox.max_y), (0.0, 0.0, 16.0, 16.0));
+
+        // Ranged read matches whole read slice
+        let ranged = read_range(path_str, 1, Some(1), &ShapefileOptions::default()).unwrap();
+        assert_eq!(ranged.geom_type, Some(GeometryType::MultiPolygon));
+        assert_eq!(ranged.features.len(), 1);
+        assert_eq!(ranged.features[0].geometry, whole.features[1].geometry);
+
+        // Filtered read (unindexed scan) and streamed read agree
+        let filter_opts = crate::VectorOpenOptions { spatial_filter: Some((4.5, 4.5, 6.5, 6.5)), ..Default::default() };
+        let filtered = crate::open_vector(path_str, &filter_opts).unwrap().layers.remove(0);
+        let streamed = crate::stream::open_layers(path_str, &filter_opts, 2).unwrap().remove(0).read_all().unwrap();
+        assert_eq!(filtered.features.len(), 1);
+        assert_eq!(filtered.features[0].fid, 1);
+        assert_eq!(filtered.features[0].geometry, whole.features[1].geometry);
+        assert_eq!(streamed.features.len(), 1);
+        assert_eq!(streamed.features[0].geometry, whole.features[1].geometry);
+
+        // Filtered read with .qix spatial index agrees
+        let root = QixNode {
+            bounds: [0.0, 0.0, 16.0, 16.0],
+            ids: vec![],
+            children: vec![
+                QixNode { bounds: [0.0, 0.0, 1.0, 1.0], ids: vec![0], children: vec![] },
+                QixNode { bounds: [5.0, 5.0, 6.0, 6.0], ids: vec![1], children: vec![] },
+                QixNode { bounds: [15.0, 15.0, 16.0, 16.0], ids: vec![2], children: vec![] },
+            ],
+        };
+        std::fs::write(dir.path().join("patches.qix"), encode_qix(&root, 3, 2, true)).unwrap();
+        let indexed = crate::open_vector(path_str, &filter_opts).unwrap().layers.remove(0);
+        assert_eq!(indexed.features.len(), 1);
+        assert_eq!(indexed.features[0].fid, 1);
+        assert_eq!(indexed.features[0].geometry, whole.features[1].geometry);
+
+        // Empty MultiPatch shapefile still declares MultiPolygon rather than None.
+        let empty_path = write_multipatch_shapefile(dir.path(), "empty_patches", &[]);
+        let empty_layer = read(empty_path.to_str().unwrap(), &ShapefileOptions::default()).unwrap();
+        assert_eq!(empty_layer.geom_type, Some(GeometryType::MultiPolygon));
+        assert_eq!(crate::vector::geometry_type_name(&empty_layer), "MultiPolygon");
+    }
+
+    #[test]
+    fn multipatch_malformed_records_return_none_without_panicking() {
+        // Negative num_parts / num_points
+        let mut rec = MULTIPATCH.to_le_bytes().to_vec();
+        rec.extend_from_slice(&[0u8; 32]);
+        rec.extend_from_slice(&(-1i32).to_le_bytes());
+        rec.extend_from_slice(&4i32.to_le_bytes());
+        assert_eq!(parse_shape(&rec, OrganizePolygons::default()), None);
+
+        // Integer overflow / huge counts in tiny record
+        let mut rec = MULTIPATCH.to_le_bytes().to_vec();
+        rec.extend_from_slice(&[0u8; 32]);
+        rec.extend_from_slice(&i32::MAX.to_le_bytes());
+        rec.extend_from_slice(&i32::MAX.to_le_bytes());
+        assert_eq!(parse_shape(&rec, OrganizePolygons::default()), None);
+
+        // Zero parts / zero points
+        let rec = encode_multipatch_record(&[], None);
+        assert_eq!(parse_shape(&rec, OrganizePolygons::default()), None);
+
+        // Truncated Z array (missing Z section and partial Z section)
+        let valid =
+            encode_multipatch_record(&[(PART_OUTER_RING, &[(0.0, 0.0, 1.0), (0.0, 1.0, 1.0), (1.0, 1.0, 1.0), (0.0, 0.0, 1.0)])], None);
+        assert_eq!(parse_shape(&valid[..valid.len() - 48], OrganizePolygons::default()), None);
+        assert_eq!(parse_shape(&valid[..valid.len() - 8], OrganizePolygons::default()), None);
+
+        // Out-of-bounds part offset (part 0 starts past num_points)
+        let mut bad_offset = valid.clone();
+        bad_offset[44..48].copy_from_slice(&99i32.to_le_bytes());
+        assert_eq!(parse_shape(&bad_offset, OrganizePolygons::default()), None);
+
+        // Decreasing part offsets
+        let two = encode_multipatch_record(
+            &[
+                (PART_OUTER_RING, &[(0.0, 0.0, 1.0), (1.0, 0.0, 1.0), (0.0, 1.0, 1.0)]),
+                (PART_OUTER_RING, &[(2.0, 0.0, 1.0), (3.0, 0.0, 1.0), (2.0, 1.0, 1.0)]),
+            ],
+            None,
+        );
+        let mut dec = two.clone();
+        dec[44..48].copy_from_slice(&3i32.to_le_bytes());
+        dec[48..52].copy_from_slice(&1i32.to_le_bytes());
+        assert_eq!(parse_shape(&dec, OrganizePolygons::default()), None);
+
+        // Degenerate strip/fan (< 3 points) and unknown part types
+        let short_strip = encode_multipatch_record(&[(PART_TRIANGLE_STRIP, &[(0.0, 0.0, 1.0), (1.0, 0.0, 2.0)])], None);
+        assert_eq!(parse_shape(&short_strip, OrganizePolygons::default()), None);
+
+        let short_fan = encode_multipatch_record(&[(PART_TRIANGLE_FAN, &[(0.0, 0.0, 1.0), (1.0, 0.0, 2.0)])], None);
+        assert_eq!(parse_shape(&short_fan, OrganizePolygons::default()), None);
+
+        let unknown = encode_multipatch_record(&[(99, &[(0.0, 0.0, 1.0), (1.0, 0.0, 1.0), (0.0, 1.0, 1.0)])], None);
+        assert_eq!(parse_shape(&unknown, OrganizePolygons::default()), None);
     }
 }
