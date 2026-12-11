@@ -680,10 +680,11 @@ fn lz4_into(block: &[u8], size: usize, what: &str) -> Result<Vec<u8>> {
 }
 
 /// Inflates a zlib stream, or (`gzip`) the Deflate data of a gzip member, into `out`: the bytes
-/// it decoded, decoding to more than `out.len()` bytes being an error. A zlib stream's Adler-32 is
+/// it decoded and the bytes of `stream` it read (up to 3 more than the stream's own, read ahead),
+/// decoding to more than `out.len()` bytes being an error. A zlib stream's Adler-32 is
 /// checked; a gzip member's CRC-32 is its caller's to check. fdeflate, pure Rust, as for GeoTIFF:
 /// 1.45x zlib-rs's speed on 512 x 512 float32 chunks.
-fn inflate_into(stream: &[u8], out: &mut [u8], gzip: bool, what: &str) -> Result<usize> {
+fn inflate_into(stream: &[u8], out: &mut [u8], gzip: bool, what: &str) -> Result<(usize, usize)> {
     use fdeflate::DecompressionError as E;
     let mut z = fdeflate::Decompressor::new();
     let error = |e: E| {
@@ -721,16 +722,16 @@ fn inflate_into(stream: &[u8], out: &mut [u8], gzip: bool, what: &str) -> Result
             });
         }
     }
-    Ok(written)
+    Ok((written, used))
 }
 
 /// A zlib stream (or a gzip member) inflated into a buffer of at most `most` bytes, allocated
-/// fallibly: [`inflate_into`].
-fn inflated(stream: &[u8], most: usize, gzip: bool, what: &str) -> Result<Vec<u8>> {
+/// fallibly, and the bytes of `stream` read: [`inflate_into`].
+fn inflated(stream: &[u8], most: usize, gzip: bool, what: &str) -> Result<(Vec<u8>, usize)> {
     let mut out = crate::dataset::fallible::filled(most, 0u8, "a Zarr chunk's decoded bytes")?;
-    let n = inflate_into(stream, &mut out, gzip, what)?;
+    let (n, used) = inflate_into(stream, &mut out, gzip, what)?;
     out.truncate(n);
-    Ok(out)
+    Ok((out, used))
 }
 
 /// The first gzip member (RFC 1952) of a chunk decoded to at most `most` bytes, its CRC-32 and
@@ -774,9 +775,13 @@ fn gunzip(b: &[u8], most: usize) -> Result<Vec<u8>> {
     }
     let tail = b.len().checked_sub(8).filter(|&t| t >= at).ok_or_else(truncated)?;
     // With the trailer, which the decoder reads in place of an Adler-32.
-    let out = inflated(&b[at..], most, true, "gzip: a chunk")?;
+    let (out, used) = inflated(&b[at..], most, true, "gzip: a chunk")?;
     let crc = zlib_rs::crc32::crc32(0, &out) as usize;
-    if le_u32_at(b, tail) == Some(crc) && le_u32_at(b, tail + 4) == Some(out.len() as u32 as usize) {
+    // The last 8 bytes are the member's own trailer only if the decoder read up to them: a member
+    // ending 4 or more bytes before them, its trailer then not checked, reads at most 3 bytes past
+    // its CRC-32.
+    let own = at + used >= tail + 4;
+    if own && le_u32_at(b, tail) == Some(crc) && le_u32_at(b, tail + 4) == Some(out.len() as u32 as usize) {
         return Ok(out);
     }
     drop(out);
@@ -788,7 +793,7 @@ fn gunzip(b: &[u8], most: usize) -> Result<Vec<u8>> {
 /// before it is allocated.
 fn decompress(codec: &Codec, b: Vec<u8>, most: usize) -> Result<Vec<u8>> {
     Ok(match codec {
-        Codec::Zlib => inflated(&b, most, false, "zlib: a chunk")?,
+        Codec::Zlib => inflated(&b, most, false, "zlib: a chunk")?.0,
         Codec::Gzip => gunzip(&b, most)?,
         Codec::Zstd => zstd_decode(&b, most)?,
         Codec::Lz4 => {
@@ -985,7 +990,7 @@ fn blosc_block(src: &[u8], mut pos: usize, nsplits: usize, compressor: u8, dst: 
             }
             0 => put(part, blosclz_decompress(stream, neblock)?)?,
             1 => lz4_flex::block::decompress_into(stream, part).map_err(|e| bad(format!("Blosc LZ4: {e}")))?,
-            3 => inflate_into(stream, part, false, "Blosc zlib: a block")?,
+            3 => inflate_into(stream, part, false, "Blosc zlib: a block")?.0,
             4 => zstd_into(stream, part)?,
             c => return Err(Error::Unsupported(format!("Blosc compressor {c} is not supported"))),
         };
@@ -4363,7 +4368,10 @@ mod tests {
             let mut bad = one.clone();
             let crc = bad.len() - 8;
             bad[crc] ^= 1;
-            assert!(decompress(&Codec::Gzip, [bad, vec![0xaa; 8]].concat(), data.len()).is_err(), "{n} bytes");
+            assert!(decompress(&Codec::Gzip, [bad.clone(), vec![0xaa; 8]].concat(), data.len()).is_err(), "{n} bytes");
+            // Nor when the bytes after it are a valid trailer for the member's data.
+            let good = one[one.len() - 8..].to_vec();
+            assert!(decompress(&Codec::Gzip, [bad, good].concat(), data.len()).is_err(), "{n} bytes, valid trailer after");
         }
         // A zlib stream cut short of its data: a truncated stream, the output not full.
         let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
