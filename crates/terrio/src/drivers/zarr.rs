@@ -1599,6 +1599,10 @@ fn decode_chunk(
         crate::dataset::fallible::check_usable(usize::try_from(span).ok(), || format!("cannot fetch Zarr shard range of {span} bytes"))
             .map_err(limited)?;
     }
+    // When runs are read on the whole pool, a run's inner chunks are decoded on it too: a window
+    // inside one shard is one chunk of the grid, and its runs (a row of inner chunks each) would
+    // otherwise decode one inner chunk after another, fewer at once than the pool runs.
+    let on_pool = !waiting && inner_at_once >= crate::par::threads();
     let fetch = |r: usize| -> Result<()> {
         if let Some(c) = cancel {
             c.check()?;
@@ -1606,7 +1610,7 @@ fn decode_chunk(
         let (s, e, to) = runs[r];
         let from = chosen[s].0;
         let Some(bytes) = a.node.get(&key, Range::At(from, to - from))? else { return Ok(()) };
-        for (o, end, iorigin, j) in &chosen[s..e] {
+        let one = |(o, end, iorigin, j): &(u64, u64, Vec<usize>, usize)| -> Result<()> {
             if let Some(c) = cancel {
                 c.check()?;
             }
@@ -1622,8 +1626,13 @@ fn decode_chunk(
             let buf = chunk_buffer(&shard.inner, part, &shard.chunks, a.data_type, &fill, allow_big)?;
             put(&buf.bytes, &buf.strides, iorigin, &shard.chunks);
             keep(*j, iorigin, &shard.chunks, buf);
+            Ok(())
+        };
+        let run = &chosen[s..e];
+        if on_pool && run.len() > 1 {
+            return crate::par::map_range(run.len(), |k| one(&run[k])).into_iter().collect();
         }
-        Ok(())
+        run.iter().try_for_each(one)
     };
     if waiting {
         crate::par::map_waiting(runs.len(), inner_at_once, fetch).map(drop).map_err(err)
@@ -4545,6 +4554,63 @@ mod tests {
         for (t, name) in names {
             assert_eq!(t.as_str(), name);
         }
+    }
+
+    /// The inner chunks of one run of a local shard, fetched in one read, are decoded several at
+    /// once on the pool: a window inside one shard (one chunk of the grid) is decoded as many inner
+    /// chunks at once as the pool runs, as unsharded chunks are.
+    #[test]
+    fn a_runs_inner_chunks_are_decoded_on_the_pool() {
+        if crate::par::threads() < 2 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("run.zarr");
+        std::fs::create_dir_all(store.join("c/0")).unwrap();
+        std::fs::write(
+            store.join("zarr.json"),
+            r#"{"zarr_format": 3, "node_type": "array", "shape": [8, 8], "data_type": "uint8",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}}, "fill_value": 0,
+            "codecs": [{"name": "sharding_indexed", "configuration": {"chunk_shape": [1, 8],
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "index_location": "end"}}]}"#,
+        )
+        .unwrap();
+        // Eight rows of eight bytes, back to back: one run; then the index.
+        let mut shard: Vec<u8> = (0..64).collect();
+        for row in 0..8u64 {
+            shard.extend_from_slice(&(row * 8).to_le_bytes());
+            shard.extend_from_slice(&8u64.to_le_bytes());
+        }
+        std::fs::write(store.join("c/0/0"), &shard).unwrap();
+        let a = read_array(&Node::local(&store)).unwrap();
+        // (rows handed, chunks being handed now, most at once, whether the wait timed out): the
+        // first chunk handed waits up to 10 s for a second one to be handed at the same time
+        // (tests sharing the pool delay it; one keeping every pool thread busy for 10 s would fail
+        // this test).
+        let state = std::sync::Mutex::new((Vec::new(), 0usize, 0usize, false));
+        let overlap = std::sync::Condvar::new();
+        let put = |bytes: &[u8], _: &[usize], origin: &[usize], _: &[usize]| {
+            let mut s = state.lock().unwrap();
+            s.0.push((origin[0], bytes.to_vec()));
+            s.1 += 1;
+            s.2 = s.2.max(s.1);
+            overlap.notify_all();
+            if !s.3 {
+                let (mut g, wait) = overlap.wait_timeout_while(s, std::time::Duration::from_secs(10), |s| s.2 < 2).unwrap();
+                g.3 |= wait.timed_out();
+                s = g;
+            }
+            s.1 -= 1;
+        };
+        // On the pool, as a read's chunks are: a call from outside it runs serially while
+        // another test's call holds the pool.
+        crate::par::install(|| decode_chunk(&a, &[0, 0], false, (crate::par::threads(), false), None, None, &|_, _| true, &put)).unwrap();
+        let (mut rows, _, most, _) = state.into_inner().unwrap();
+        rows.sort();
+        assert_eq!(rows, (0..8).map(|r| (r, (r * 8..r * 8 + 8).map(|v| v as u8).collect::<Vec<_>>())).collect::<Vec<_>>());
+        assert!(most > 1, "the run's eight inner chunks were decoded one at a time");
     }
 
     #[test]
