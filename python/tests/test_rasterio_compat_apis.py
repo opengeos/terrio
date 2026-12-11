@@ -562,11 +562,18 @@ def test_rio_io_base_classes_cover_readers_writers_and_memory_files(tmp_path):
         assert isinstance(updater, rio.io.DatasetWriterBase)
         assert not isinstance(updater, rio.io.BufferedDatasetWriterBase)
 
-    with rio.io.BufferedDatasetWriter(tmp_path / "buffered.tif", "w", **profile) as buffered:
+    with rio.open(tmp_path / "written.png", "w", **{**profile, "driver": "PNG"}) as buffered:
         assert isinstance(buffered, rio.io.DatasetReaderBase)
         assert isinstance(buffered, rio.io.DatasetWriterBase)
         assert isinstance(buffered, rio.io.BufferedDatasetWriterBase)
         buffered.write(np.zeros((1, 4, 4), "uint8"))
+
+    with rio.io.MemoryFile(ext=".png") as mem_png:
+        with mem_png.open(**{**profile, "driver": "PNG"}) as ds:
+            assert isinstance(ds, rio.io.DatasetReaderBase)
+            assert isinstance(ds, rio.io.DatasetWriterBase)
+            assert isinstance(ds, rio.io.BufferedDatasetWriterBase)
+            ds.write(np.zeros((1, 4, 4), "uint8"))
 
     arr = np.arange(12, dtype="uint8").reshape(1, 3, 4)
     ptr = arr.__array_interface__["data"][0]
@@ -667,6 +674,9 @@ def test_rio_io_exported_classes_match_rasterio_io(tmp_path):
         with lib.open(tmp_path / f"w_{suffix}.tif", "w", **profile) as ds:
             results["open_w"] = flags(lib_io, ds)
             ds.write(np.zeros((1, 4, 4), "uint8"))
+        with lib.open(tmp_path / f"w_{suffix}.png", "w", **{**profile, "driver": "PNG"}) as ds:
+            results["open_w_png"] = flags(lib_io, ds)
+            ds.write(np.zeros((1, 4, 4), "uint8"))
         with lib.open(tif_path, "r+") as ds:
             results["open_rplus"] = flags(lib_io, ds)
         with lib_io.MemoryFile(tif_bytes) as mf:
@@ -676,6 +686,10 @@ def test_rio_io_exported_classes_match_rasterio_io(tmp_path):
         with lib_io.MemoryFile() as mf:
             with mf.open(**profile) as ds:
                 results["memfile_open_w"] = flags(lib_io, ds)
+                ds.write(np.zeros((1, 4, 4), "uint8"))
+        with lib_io.MemoryFile(ext=".png") as mf:
+            with mf.open(**{**profile, "driver": "PNG"}) as ds:
+                results["memfile_open_w_png"] = flags(lib_io, ds)
                 ds.write(np.zeros((1, 4, 4), "uint8"))
         with lib_io.ZipMemoryFile(zip_bytes) as zmf:
             results["zip_memfile"] = flags(lib_io, zmf)

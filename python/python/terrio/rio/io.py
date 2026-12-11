@@ -4391,6 +4391,11 @@ def _canonical_writer_driver(driver: str) -> str:
     raise DriverCapabilityError(f"Writer does not exist for driver: {driver}")
 
 
+_BUFFERED_WRITER_DRIVERS = frozenset(
+    {"COG", "PNG", "JPEG", "JP2", "AAIGRID", "WEBP", "JXL", "JPEGXL"}
+)
+
+
 def get_writer_for_driver(driver: str) -> type[DatasetWriter]:
     """The writer class for a driver.
 
@@ -4403,12 +4408,15 @@ def get_writer_for_driver(driver: str) -> type[DatasetWriter]:
         driver: The driver's short name.
 
     Returns:
-        type: The writer class.
+        type: `BufferedDatasetWriter` for GDAL create-copy-only buffered formats (such as PNG,
+            JPEG, COG, JP2, AAIGrid, WebP, JXL), or `DatasetWriter` otherwise.
 
     Raises:
         DriverCapabilityError: If terrio cannot write the format.
     """
-    _canonical_writer_driver(driver)
+    canonical = _canonical_writer_driver(driver)
+    if canonical.upper() in _BUFFERED_WRITER_DRIVERS:
+        return BufferedDatasetWriter
     return DatasetWriter
 
 
@@ -4422,7 +4430,10 @@ def get_writer_for_path(path: Any, driver: str | None = None) -> type[DatasetWri
     Returns:
         type: The writer class.
     """
-    return DatasetWriter
+    resolved = driver or driver_from_extension(
+        os.fspath(path) if not isinstance(path, str) else path
+    )
+    return get_writer_for_driver(resolved)
 
 
 def _remove_memory_file_dir(path: str, pid: int) -> None:
@@ -4675,11 +4686,13 @@ class MemoryFile:
             raise OSError("I/O operation on closed file.")
         if self.exists() and len(self) > 0:
             return self._held_by(DatasetReader(self.name, driver=driver))
+        resolved_driver = driver or driver_from_extension(self.name)
+        writer_cls = get_writer_for_driver(resolved_driver)
         return self._held_by(
-            DatasetWriter(
+            writer_cls(
                 self.name,
                 "w+",
-                driver=driver or driver_from_extension(self.name),
+                driver=resolved_driver,
                 width=width,
                 height=height,
                 count=count,

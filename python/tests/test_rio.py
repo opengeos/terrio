@@ -32,7 +32,13 @@ from terrio.rio.errors import (
     UnsupportedOperation,
     WindowError,
 )
-from terrio.rio.io import _EXTENSIONS, DatasetWriter, ZipMemoryFile, get_writer_for_driver
+from terrio.rio.io import (
+    _EXTENSIONS,
+    BufferedDatasetWriter,
+    DatasetWriter,
+    ZipMemoryFile,
+    get_writer_for_driver,
+)
 from terrio.rio.windows import Window
 
 T = rio.transform.from_origin(500000, 4100000, 30, 30)
@@ -278,7 +284,7 @@ def test_each_driver_of_the_extension_table_writes_when_terrio_writes_the_extens
         claiming = [d for d in rasters if ext[1:] in d["extensions"]]
         assert claiming, ext
         if any(d["write"] for d in claiming) and driver != "VRT":
-            assert get_writer_for_driver(driver) is DatasetWriter, (ext, driver)
+            assert issubclass(get_writer_for_driver(driver), DatasetWriter), (ext, driver)
         else:
             with pytest.raises(DriverCapabilityError):
                 get_writer_for_driver(driver)
@@ -305,7 +311,8 @@ def test_a_name_no_raster_driver_writes_is_refused_before_writing(tmp_path, driv
 )
 def test_padded_driver_names_are_resolved_before_writing(tmp_path, driver, canonical):
     """All writer entry points apply the same native driver-name normalization."""
-    assert get_writer_for_driver(driver) is DatasetWriter
+    expected_cls = BufferedDatasetWriter if canonical in {"JP2", "COG"} else DatasetWriter
+    assert get_writer_for_driver(driver) is expected_cls
     source = str(tmp_path / "src.tif")
     for writer in (rio.open, DatasetWriter):
         with writer(source, "w", driver=driver, **JP2_PROFILE) as dst:
