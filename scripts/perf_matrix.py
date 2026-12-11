@@ -1759,9 +1759,10 @@ class Shapefile:
     A shapefile is several files (`.shp`, `.shx`, `.dbf`, `.prj`, `.cpg` and `.qix`): each fixture
     is a directory holding one, so a case's HTTP requests are those under the fixture's name.
     terrio reads a bbox with `terrio.open_vector`, and every feature or two columns with
-    `terrio.open_stream`. It searches a local file's `.qix`; for a URL it downloads the `.shp`, `.shx`,
-    `.dbf`, `.prj` and `.cpg` whole, without the `.qix`, before reading them. GDAL reads those files
-    and the `.qix` by range requests instead.
+    `terrio.open_stream`. A bbox read searches the `.qix` of a local file, and of a URL by range
+    requests, fetching the `.shx` entries, `.shp` records and `.dbf` rows of the shapes it finds, as
+    GDAL does; a URL without a `.qix` (or `.shx`), and a read of every feature or two columns,
+    download the `.shp`, `.shx`, `.dbf`, `.prj` and `.cpg` whole before reading them.
     """
 
     # name: (geometry, rows, .qix, encoding); the features of GeoParquet's sources. The encoding is
@@ -7804,7 +7805,8 @@ COUNT_CASES = [
     ("geoparquet", "poly_wkb_rg64k_zstd_bbox_sorted", ["bbox", "full"]),
     ("flatgeobuf", "poly_index", ["bbox", "bbox16", "full"]),
     ("geopackage", "poly_rtree_sorted", ["bbox", "full"]),
-    ("shapefile", "poly_qix", ["bbox"]),  # a URL's shapefile is downloaded whole: full reads the same
+    ("shapefile", "poly_qix", ["bbox", "bbox16", "full"]),  # full downloads the files whole
+    ("shapefile", "poly_noindex", ["bbox"]),  # without a .qix, the files are downloaded whole
 ]
 
 

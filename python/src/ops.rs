@@ -210,8 +210,9 @@ fn open_raster<'py>(py: Python<'py>, path: &str, lazy: bool) -> PyResult<Bound<'
 ///         max_x, max_y)`, in the layer's CRS. GeoPackages find them through their R-tree
 ///         index, FlatGeobuf files with a spatial index through it (by range requests when
 ///         remote) and GeoParquet files through their bounding-box columns, without reading the
-///         other features; unindexed FlatGeobuf files and other formats are read whole, then
-///         filtered.
+///         other features; a shapefile at a URL with a `.shx` and a `.qix` is read by range
+///         requests, the `.qix` nodes, then the records found and their `.dbf` rows; unindexed
+///         FlatGeobuf files and other formats are read whole, then filtered.
 ///     options: Driver open options by their GDAL names, as `terrio convert --oo` takes them:
 ///         the CSV options (`X_POSSIBLE_NAMES`, ...), the tile archive options (`ZOOM_LEVEL`,
 ///         ...), the GML options (`SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`,
