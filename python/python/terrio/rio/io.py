@@ -28,6 +28,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
 import uuid
 import warnings
@@ -2470,6 +2471,94 @@ def _rectangles(grid: np.ndarray) -> list[tuple[int, int, int, int]]:
     return rects
 
 
+# Win32 constants for NTFS sparse spill files (`_size_sparse_file_windows`).
+# CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 49, METHOD_BUFFERED, FILE_ANY_ACCESS)
+_FSCTL_SET_SPARSE = 0x000900C4
+_FILE_BEGIN = 0
+
+
+def _size_sparse_file_windows(fd: int, size: int) -> bool:
+    """Marks a Windows file handle sparse and sets its logical size without zero-filling.
+
+    Returns True when the file was marked sparse and sized via `SetFilePointerEx` +
+    `SetEndOfFile`, or False when `FSCTL_SET_SPARSE` is rejected by the volume so the
+    caller can fall back to `os.ftruncate`.
+    """
+    if sys.platform != "win32":
+        return False
+    import msvcrt
+    from ctypes import wintypes
+
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    device_io_control = kernel32.DeviceIoControl
+    device_io_control.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    ]
+    device_io_control.restype = wintypes.BOOL
+
+    returned = wintypes.DWORD(0)
+    if not device_io_control(
+        handle,
+        _FSCTL_SET_SPARSE,
+        None,
+        0,
+        None,
+        0,
+        ctypes.byref(returned),
+        None,
+    ):
+        err = ctypes.get_last_error()
+        logging.getLogger(__name__).debug(
+            "cannot mark spill file sparse (Win32 error %d); falling back to os.ftruncate",
+            err,
+        )
+        return False
+
+    set_file_pointer_ex = kernel32.SetFilePointerEx
+    set_file_pointer_ex.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_int64),
+        wintypes.DWORD,
+    ]
+    set_file_pointer_ex.restype = wintypes.BOOL
+
+    set_end_of_file = kernel32.SetEndOfFile
+    set_end_of_file.argtypes = [wintypes.HANDLE]
+    set_end_of_file.restype = wintypes.BOOL
+
+    if not set_file_pointer_ex(handle, size, None, _FILE_BEGIN):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not set_end_of_file(handle):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not set_file_pointer_ex(handle, 0, None, _FILE_BEGIN):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return True
+
+
+def _size_sparse_file(fd: int, size: int) -> None:
+    """Sizes a newly created spill file without allocating disk blocks for holes.
+
+    On POSIX, `os.ftruncate` extends the file sparsely. On Windows, `os.ftruncate`
+    calls the CRT `_chsize_s`, which physically writes zero bytes across the whole
+    range (taking minutes or exhausting disk on multi-gigabyte sparse rasters);
+    marking the handle sparse with `FSCTL_SET_SPARSE` and sizing it via
+    `SetFilePointerEx` + `SetEndOfFile` creates a metadata-only sparse file.
+    """
+    if sys.platform == "win32" and _size_sparse_file_windows(fd, size):
+        return
+    os.ftruncate(fd, size)
+
+
 class _Spill:
     """An array of a writer in a temporary file mapped in memory, and the blocks written to it.
 
@@ -2504,7 +2593,7 @@ class _Spill:
             suffix=".tmp",
         )
         try:
-            os.ftruncate(self._file.fileno(), int(np.prod(shape)) * np.dtype(dtype).itemsize)
+            _size_sparse_file(self._file.fileno(), int(np.prod(shape)) * np.dtype(dtype).itemsize)
             self.array: np.ndarray = np.memmap(self._file, dtype=dtype, mode="r+", shape=shape)
         except BaseException:
             self._file.close()
