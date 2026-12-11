@@ -33,7 +33,7 @@
 //! | `TERRIO_HTTP_USERAGENT` | `GDAL_HTTP_USERAGENT` | `terrio/VERSION` |
 //! | `TERRIO_HTTP_CAINFO` (PEM bundle added to Mozilla roots) | `GDAL_HTTP_CAINFO` | none |
 //! | `TERRIO_HTTP_UNSAFESSL=YES`: do not verify TLS certificates or hostnames (curl's `CURLOPT_SSL_VERIFYPEER=0` and `CURLOPT_SSL_VERIFYHOST=0`, which GDAL sets for it); takes precedence over a CA bundle, and its connections and cached bytes never share a pool or cache entry with verified ones | `GDAL_HTTP_UNSAFESSL` | off |
-//! | `TERRIO_HTTP_MULTIRANGE`: `PARALLEL` requests the byte runs of one read up to 8 at once; `SERIAL` one after another; `SINGLE_GET` (one multipart request in GDAL, not supported) as `SERIAL`; any other value is `PARALLEL` | `GDAL_HTTP_MULTIRANGE` | `PARALLEL`; unset, a remote GeoParquet file's runs are not split into pieces (each is one request) while the file's fastest response took 150 ms or more |
+//! | `TERRIO_HTTP_MULTIRANGE`: `PARALLEL` requests the byte runs of one read up to 8 at once; `SERIAL` one after another; `SINGLE_GET` (one multipart request in GDAL, not supported) as `SERIAL`; any other value is `PARALLEL` | `GDAL_HTTP_MULTIRANGE` | `PARALLEL`; unset (or another value), a remote GeoParquet file's runs are not split into pieces (each is one request) while the file's fastest response took 150 ms or more |
 //! | `TERRIO_HTTP_LOG=YES`: print each request, and each new process-wide connection pool, to standard error | `CPL_CURL_VERBOSE` | off |
 //! | `TERRIO_JSON_MAX_SIZE` (bytes, `K`, `M` or `G` suffixes): the largest JSON document fetched whole | `CPL_JSON_MAX_SIZE` | 100 MB |
 //!
@@ -272,8 +272,19 @@ impl HttpOptions {
             // SERIAL is one request at a time, any value but SINGLE_GET parallel. GDAL's SINGLE_GET
             // asks for every range in one multipart request, which terrio does not parse: it is
             // taken as SERIAL.
-            parallel_ranges: var("TERRIO_HTTP_MULTIRANGE", "GDAL_HTTP_MULTIRANGE")
-                .is_none_or(|v| !matches!(v.to_ascii_uppercase().as_str(), "SERIAL" | "SINGLE_GET")),
+            parallel_ranges: Self::multirange().unwrap_or(true),
+        }
+    }
+
+    /// The `TERRIO_HTTP_MULTIRANGE` (or `GDAL_HTTP_MULTIRANGE`) choice, [`Self::parallel_ranges`]:
+    /// `Some(true)` for `PARALLEL`, `Some(false)` for `SERIAL` or `SINGLE_GET`, any case. `None`
+    /// unset or any other value, which [`Self::from_env`] takes as `PARALLEL`.
+    pub(crate) fn multirange() -> Option<bool> {
+        let value = crate::config::get_any(&["TERRIO_HTTP_MULTIRANGE", "GDAL_HTTP_MULTIRANGE"])?;
+        match value.trim().to_ascii_uppercase().as_str() {
+            "PARALLEL" => Some(true),
+            "SERIAL" | "SINGLE_GET" => Some(false),
+            _ => None,
         }
     }
 }
@@ -662,19 +673,22 @@ struct Client {
     expected_validator: Option<String>,
     /// Set when a response showed another validator than [`Client::expected_validator`].
     changed: bool,
-    /// The shortest time, in microseconds, any request for the client's URL waited for a
-    /// response's headers ([`fastest_response`]): about one round trip once a connection is open
-    /// (see [`RangeReader::unsplit_from`]). `u64::MAX` until a response came.
+    /// The shortest time to a response's headers, in microseconds, of any request for the
+    /// client's URL ([`fastest_response`]): a round trip and the server's time, plus connection
+    /// setup on a new connection (see [`RangeReader::unsplit_from`]). `u64::MAX` until a response
+    /// came.
     fastest: Arc<AtomicU64>,
 }
 
-/// The shortest wait for a response's headers for `url` ([`Client::fastest`]), shared by the
-/// process's clients of that URL: a file opened again starts with the round trip its earlier
-/// opens measured. The last [`FASTEST_URLS`] URLs are kept.
+/// The shortest time to a response's headers for `url` ([`Client::fastest`]), shared by the
+/// process's clients of that URL, its query string and fragment left out: a file opened again,
+/// signed again or not, starts with what its earlier opens measured, and no signature is kept.
+/// The last [`FASTEST_URLS`] URLs are kept.
 fn fastest_response(url: &str) -> Arc<AtomicU64> {
-    // The round trips by URL, and the URLs oldest first.
+    // The times by URL, and the URLs oldest first.
     type ByUrl = (BTreeMap<String, Arc<AtomicU64>>, VecDeque<String>);
     static BY_URL: Mutex<ByUrl> = Mutex::new((BTreeMap::new(), VecDeque::new()));
+    let url = url.split(['?', '#']).next().unwrap_or(url);
     crate::par::fork_safe();
     let mut guard = BY_URL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (by_url, order) = &mut *guard;
@@ -3619,9 +3633,9 @@ impl RangeReader {
     }
 
     /// Fetches each of the file's runs whole, in one request, rather than split into pieces
-    /// fetched together ([`HttpOptions::parallel_ranges`]), while the shortest wait for a
-    /// response's headers for the file's URL, about one round trip on an open connection, is
-    /// `round_trip` or more; separate runs are still requested together. It is checked before
+    /// fetched together ([`HttpOptions::parallel_ranges`]), while the shortest time to a
+    /// response's headers for the file's URL (a round trip and the server's time on an open
+    /// connection) is `round_trip` or more; separate runs are still requested together. It is checked before
     /// each fetch; before a response came, and over a faster link, runs are split as the options
     /// say.
     pub(crate) fn unsplit_from(&self, round_trip: Duration) {
@@ -5729,6 +5743,28 @@ pub(crate) mod tests {
             assert_eq!(read_range(&mut r, 60 * 4096, 5000), data[60 * 4096..60 * 4096 + 5000]);
             assert_eq!(read_range(&mut r, 10 * 4096, 100), data[10 * 4096..10 * 4096 + 100]);
         }
+    }
+
+    #[test]
+    fn a_url_signed_again_shares_its_fastest_response() {
+        let first = fastest_response("https://fastest.example/f.parquet?X-Amz-Signature=1");
+        let again = fastest_response("https://fastest.example/f.parquet?X-Amz-Signature=2#part");
+        assert!(Arc::ptr_eq(&first, &again), "the query string and fragment are left out");
+        assert!(!Arc::ptr_eq(&first, &fastest_response("https://fastest.example/g.parquet")));
+    }
+
+    #[test]
+    fn multirange_counts_only_the_values_it_knows() {
+        for (value, expected) in
+            [("PARALLEL", Some(true)), ("serial", Some(false)), (" Single_Get ", Some(false)), ("yes", None), ("", None)]
+        {
+            let got = crate::config::with_options(&[("TERRIO_HTTP_MULTIRANGE", value)], HttpOptions::multirange);
+            assert_eq!(got, expected, "{value:?}");
+            let parallel = crate::config::with_options(&[("TERRIO_HTTP_MULTIRANGE", value)], || HttpOptions::from_env().parallel_ranges);
+            assert_eq!(parallel, expected.unwrap_or(true), "{value:?}");
+        }
+        let gdal = crate::config::with_options(&[("GDAL_HTTP_MULTIRANGE", "SERIAL")], HttpOptions::multirange);
+        assert_eq!(gdal, Some(false));
     }
 
     #[test]

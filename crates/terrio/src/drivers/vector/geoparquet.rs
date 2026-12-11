@@ -335,10 +335,11 @@ fn parse_source<R: parquet::file::reader::ChunkReader + 'static>(
 pub(crate) fn open_remote_file(remote: &crate::http::Remote) -> Result<(crate::http::RangeReader, Prefetcher)> {
     let options = crate::http::HttpOptions::from_env();
     let budget = (options.cache_size / 2).max(1);
-    // `TERRIO_HTTP_MULTIRANGE` (or GDAL's option) set: its choice, whatever the link.
-    let chosen = crate::config::get_any(&["TERRIO_HTTP_MULTIRANGE", "GDAL_HTTP_MULTIRANGE"]).is_some();
+    // `TERRIO_HTTP_MULTIRANGE` (or GDAL's option) set to a value it knows: its choice, whatever
+    // the link.
+    let multirange_set = crate::http::HttpOptions::multirange().is_some();
     let file = crate::http::RangeReader::open_with(remote, options)?;
-    if !chosen {
+    if !multirange_set {
         file.unsplit_from(UNSPLIT_ROUNDS_FROM);
     }
     let prefetcher = file.clone();
@@ -353,7 +354,7 @@ pub(crate) fn open_remote_file(remote: &crate::http::Remote) -> Result<(crate::h
 /// 191 ms), a whole read of a 98 MB file took 17% less time unsplit. On a link whose bandwidth
 /// bounds the read, the bytes between the column chunks a request a run fetches cost more than
 /// the round trips the split pieces save: unsplit, a simulated 120 ms, 50 Mbit/s link read the
-/// file 4% slower, the matrix's 20 ms link 4%. The round trip is the shortest wait for a
+/// file 4% slower, the matrix's 20 ms link 4%. The round trip is taken as the shortest time to a
 /// response's headers for the file ([`crate::http::RangeReader::unsplit_from`]).
 #[cfg(remote)]
 const UNSPLIT_ROUNDS_FROM: std::time::Duration = std::time::Duration::from_millis(150);
@@ -2261,10 +2262,14 @@ mod tests {
     /// Over a link whose round trip is `UNSPLIT_ROUNDS_FROM` or more, a remote file's read-ahead
     /// rounds are fetched a request a run, in as many requests as `TERRIO_HTTP_MULTIRANGE=SERIAL`
     /// sends; over a faster link they are split into pieces fetched in parallel; a
-    /// `TERRIO_HTTP_MULTIRANGE` that is set decides on either link.
+    /// `TERRIO_HTTP_MULTIRANGE` set to a value it knows decides on either link, another value is
+    /// as unset.
     #[cfg(remote)]
     #[test]
     fn read_ahead_rounds_go_unsplit_over_a_slow_link() {
+        // The reopen takes the first bytes and footer from the process-wide cache: other tests'
+        // stores must not evict them.
+        let _serial = crate::http::cache_test_guard();
         let mut l = Layer::new("t").with_epsg(4326);
         l.add_field(FieldDef::new("payload", FieldType::Text));
         // Hex digits of a pseudo-random sequence: ~8 MB that compression cannot shrink much, a
@@ -2308,6 +2313,63 @@ mod tests {
         assert!(split > serial, "split rounds send more requests: {split} against {serial}");
         assert_eq!(requests(slow, None), serial, "a slow link fetches rounds whole");
         assert_eq!(requests(slow, Some("PARALLEL")), split, "a set TERRIO_HTTP_MULTIRANGE decides");
+        assert_eq!(requests(slow, Some("yes")), serial, "a value it does not know is as unset");
+    }
+
+    /// Over a slow link with a small cache, a read of some columns fetches its batches unsplit,
+    /// the small chunks between the column chunks with them, and the cache holds each batch: no
+    /// byte is requested again that the split read does not request again.
+    #[cfg(remote)]
+    #[test]
+    fn unsplit_rounds_fit_a_small_cache() {
+        // The reopen takes the first bytes and footer from the process-wide cache: other tests'
+        // stores must not evict them.
+        let _serial = crate::http::cache_test_guard();
+        let mut l = Layer::new("t").with_epsg(4326);
+        l.add_field(FieldDef::new("a", FieldType::Text));
+        l.add_field(FieldDef::new("tiny", FieldType::Integer));
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for i in 0..150_000u64 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            l.push(Feature {
+                fid: i,
+                geometry: Some(Geometry::point(0.0, 0.0)),
+                attributes: vec![
+                    FieldValue::Text((0..8).map(|k| format!("{:016x}", x.rotate_left(8 * k))).collect()),
+                    FieldValue::Integer((i % 3) as i64),
+                ],
+            });
+        }
+        let bytes = to_bytes(&l).unwrap();
+        // The ranges a read of column `a` requests over a link of round trip `delay`, through an
+        // 8 MiB cache, smaller than the ~9.5 MB file: batches of up to half the cache, split in
+        // pieces over a fast link.
+        let ranges = |delay: std::time::Duration| -> Vec<(u64, u64)> {
+            let (base, seen) = crate::http::test_server_delayed(bytes.clone(), delay);
+            let url = format!("{base}/unsplit-in-a-small-cache-{}.parquet", delay.as_millis());
+            crate::config::with_options(&[("TERRIO_HTTP_CACHE_SIZE", "8388608")], || {
+                let options = crate::arrow::GeoParquetReadOptions { columns: Some(vec!["a".into()]), ..Default::default() };
+                let rows: usize = crate::arrow::open_geoparquet(&url, &options).unwrap().map(|b| b.unwrap().num_rows()).sum();
+                assert_eq!(rows, 150_000);
+            });
+            let seen = seen.lock().unwrap();
+            let ranges = seen.iter().flatten().map(|r| r.trim_start_matches("bytes=").split_once('-').unwrap());
+            ranges.map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())).collect()
+        };
+        // The bytes requested more than once.
+        let again = |ranges: &[(u64, u64)]| -> u64 {
+            let mut bytes: Vec<u64> = ranges.iter().flat_map(|&(a, b)| a..=b).collect();
+            let n = bytes.len();
+            bytes.sort_unstable();
+            bytes.dedup();
+            (n - bytes.len()) as u64
+        };
+        let split = ranges(std::time::Duration::ZERO);
+        let unsplit = ranges(UNSPLIT_ROUNDS_FROM + std::time::Duration::from_millis(20));
+        assert!(unsplit.len() < split.len(), "fewer requests unsplit: {unsplit:?} against {split:?}");
+        assert_eq!(again(&unsplit), again(&split), "no byte fetched again for the unsplit batches: {unsplit:?} against {split:?}");
     }
 
     /// `-nlt NONE` on a remote GeoParquet file, in a conversion and in an SQL query, fetches no
