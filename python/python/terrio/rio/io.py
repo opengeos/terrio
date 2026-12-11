@@ -1544,13 +1544,9 @@ class DatasetReader(DatasetBase):
         self._structure = structure
         self._load_gcps_rpcs(structure)
         # terrio's geotransform for rasters without georeferencing is (0, 1, 0, height, 0, -1),
-        # which GDAL reports as the identity. A GeoTIFF says whether it has one: its own
-        # (1, 0, 0, 0, -1, height) is kept, as GDAL keeps it.
-        has_transform = getattr(raster, "has_transform", None)
-        if has_transform is False or (
-            has_transform is None
-            and self._transform == Affine(1.0, 0.0, 0.0, 0.0, -1.0, float(self.height))
-        ):
+        # which GDAL reports as the identity. `has_transform` reports whether the raster has a
+        # geotransform of its own, so a real (1, 0, 0, 0, -1, height) is kept as GDAL keeps it.
+        if not raster.has_transform:
             self._transform = Affine.identity()
             self._georeferenced = False
 

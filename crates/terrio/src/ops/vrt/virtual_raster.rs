@@ -450,6 +450,7 @@ impl VirtualRaster {
             &self.layout.srs.clone().unwrap_or_default(),
         )?;
         header.driver = crate::formats::RasterDriver::VRT;
+        header.geotransform_present = Some(self.layout.geo_transform.is_some());
         header.band_nodata = self.layout.bands.iter().map(|b| b.nodata).collect();
         // The band's own elements, not its sources': GDAL reports what the VRT declares.
         let band_elements = self.root.children.iter().filter(|e| e.name == "VRTRasterBand");

@@ -574,11 +574,11 @@ impl PyRaster {
         (g[0], g[1], g[2], g[3], g[4], g[5])
     }
 
-    /// Whether a GeoTIFF gives a geotransform (`None` for other formats): without one,
-    /// `transform` is `(0, 1, 0, height, 0, -1)`, which a georeferenced file can also have.
+    /// Whether the raster has a geotransform of its own: `False` for an unreferenced image or a
+    /// GCP-only dataset, whose `transform` is the unit-pixel fallback `(0, 1, 0, height, 0, -1)`.
     #[getter]
-    fn has_transform(&self) -> Option<bool> {
-        self.inner.geotiff_has_geo_transform()
+    fn has_transform(&self) -> bool {
+        self.inner.has_geo_transform()
     }
 
     /// The pixel size `(x_resolution, y_resolution)`, both positive.

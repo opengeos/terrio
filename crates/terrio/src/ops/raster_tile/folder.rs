@@ -869,25 +869,41 @@ fn finish_color(ds: &RasterDataset, dtype: DataType, alpha: bool, nodata: Option
 fn encode_png(ds: &RasterDataset) -> Result<Vec<u8>> {
     let r = &ds.raster;
     let colors = [png::ColorType::Grayscale, png::ColorType::GrayscaleAlpha, png::ColorType::Rgb, png::ColorType::Rgba];
-    let mut bytes = Vec::new();
-    let err = |e: png::EncodingError| Error::InvalidData(format!("PNG tile: {e}"));
+    let trns = if r.bands == 1
+        && let Some(nd) = ds.nodata()
+        && (0.0..=255.0).contains(&nd)
+        && nd.fract() == 0.0
     {
-        let mut encoder = png::Encoder::new(&mut bytes, r.cols as u32, r.rows as u32);
-        encoder.set_color(colors[r.bands - 1]);
-        encoder.set_depth(png::BitDepth::Eight);
-        if r.bands == 1
-            && let Some(nd) = ds.nodata()
-            && (0.0..=255.0).contains(&nd)
-            && nd.fract() == 0.0
-        {
-            encoder.set_trns((nd as u16).to_be_bytes().to_vec());
-        }
-        let n = r.cols * r.rows;
-        let pixels: Vec<u8> = (0..n).flat_map(|i| (0..r.bands).map(move |b| r.data.get_f64(b * n + i) as u8)).collect();
-        let mut writer = encoder.write_header().map_err(err)?;
-        writer.write_image_data(&pixels).map_err(err)?;
-        writer.finish().map_err(err)?;
-    }
+        Some((nd as u16).to_be_bytes())
+    } else {
+        None
+    };
+    let mut bytes = Vec::new();
+    let opts = crate::drivers::png::PngEncodeOptions {
+        width: r.cols,
+        height: r.rows,
+        color_type: colors[r.bands - 1],
+        bit_depth: png::BitDepth::Eight,
+        level: crate::deflate_compress::Level::DEFAULT,
+        palette: None,
+        trns: trns.as_ref().map(|b| b.as_slice()),
+    };
+    let n = r.cols * r.rows;
+    let cols = r.cols;
+    let bands = r.bands;
+    crate::drivers::png::write_png_rows(
+        &mut bytes,
+        &opts,
+        |y, row| {
+            let row_off = y * cols;
+            for c in 0..cols {
+                for b in 0..bands {
+                    row[c * bands + b] = r.data.get_f64(b * n + row_off + c) as u8;
+                }
+            }
+        },
+        |e| Error::InvalidData(format!("PNG tile: {e}")),
+    )?;
     Ok(bytes)
 }
 

@@ -361,7 +361,7 @@ impl GeoParquetBatches {
                 });
             }
             if !geo.is_null() {
-                schema_meta.insert("geo".into(), geo.to_string());
+                schema_meta.insert("geo", geo.to_string());
             }
         }
         let schema = Arc::new(Schema::new_with_metadata(fields, schema_meta));
@@ -607,8 +607,8 @@ fn geoarrow_field(f: &Field, col: &Value) -> Field {
         ext.insert("edges".into(), edges.clone());
     }
     let mut metadata = f.metadata().clone();
-    metadata.insert(crate::arrow::EXTENSION_NAME.into(), format!("geoarrow.{encoding}"));
-    metadata.insert(crate::arrow::EXTENSION_METADATA.into(), Value::Object(ext).to_string());
+    metadata.insert(crate::arrow::EXTENSION_NAME, format!("geoarrow.{encoding}"));
+    metadata.insert(crate::arrow::EXTENSION_METADATA, Value::Object(ext).to_string());
     f.clone().with_metadata(metadata)
 }
 

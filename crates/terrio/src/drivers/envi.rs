@@ -168,7 +168,9 @@ pub(crate) fn open(path: &Path) -> Result<RawRaster> {
         bottom_up: false,
     };
     let nodata = get("data ignore value").and_then(common::parse_f64);
-    let (gt, map_crs) = get("map info").and_then(parse_map_info).unwrap_or((common::NO_GEOTRANSFORM, None));
+    let map_info = get("map info").and_then(parse_map_info);
+    let has_gt = map_info.is_some();
+    let (gt, map_crs) = map_info.unwrap_or((common::NO_GEOTRANSFORM, None));
     let crs = get("coordinate system string").and_then(common::crs_from_text).or(map_crs).unwrap_or_default();
     let mut raster = common::raster_header(layout.cols, layout.rows, layout.bands, data_type, gt, crs, nodata)?;
     if let Some(names) = get("band names") {
@@ -188,7 +190,9 @@ pub(crate) fn open(path: &Path) -> Result<RawRaster> {
             raster.metadata.push((meta_key.to_string(), normalized));
         }
     }
-    RawRaster::open(RasterDataset::with_driver(raster, RasterDriver::ENVI, nodata.is_some()), &data, layout, &[&header])
+    let mut ds = RasterDataset::with_driver(raster, RasterDriver::ENVI, nodata.is_some());
+    ds.geotransform_present = Some(has_gt);
+    RawRaster::open(ds, &data, layout, &[&header])
 }
 
 /// The geotransform and (for UTM and geographic grids) CRS of a `map info` value.
