@@ -481,3 +481,59 @@ fn mosaic_build_vrt_preserves_band_descriptions() {
     let descs: Vec<_> = opened.band_metadata().iter().map(|b| b.description.clone()).collect();
     assert_eq!(descs, [Some("source1".to_string()), Some("source2".to_string())]);
 }
+
+#[test]
+fn vrt_copy_spec_handles_subdataset_paths_leading_ws_and_control_chars() {
+    use terrio::ops::vrt::{VrtCopyBand, VrtCopySpec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let nc = sub.join("data.nc");
+    std::fs::write(&nc, b"").unwrap();
+
+    let base_band = || VrtCopyBand {
+        data_type: "Float32".into(),
+        block_size: (4, 4),
+        description: Some("temperature <K>".into()),
+        nodata: None,
+        unit: Some("K".into()),
+        offset: Some(2.0),
+        scale: Some(0.5),
+        color_interp: Some("Gray".into()),
+        color_table: Vec::new(),
+        metadata: Vec::new(),
+        metadata_domains: Vec::new(),
+    };
+    let spec = VrtCopySpec {
+        source: format!("NETCDF:\"{}\":temp", nc.display()),
+        width: 4,
+        height: 4,
+        srs: None,
+        geo_transform: None,
+        metadata: Vec::new(),
+        metadata_domains: Vec::new(),
+        gcps: Vec::new(),
+        gcp_srs: None,
+        bands: vec![base_band()],
+        has_mask: false,
+        mask_block_size: (4, 4),
+    };
+
+    // Inside VRT directory -> relativeToVRT="1" with sub/data.nc.
+    let xml_rel = spec.to_xml(Some(dir.path())).unwrap();
+    assert!(xml_rel.contains(r#"<SourceFilename relativeToVRT="1">NETCDF:&quot;sub/data.nc&quot;:temp</SourceFilename>"#), "{xml_rel}");
+    assert!(xml_rel.contains("<Description>temperature &lt;K&gt;</Description>"), "{xml_rel}");
+
+    // Outside VRT directory -> relativeToVRT="0" with absolute path.
+    let xml_abs = spec.to_xml(Some(&other)).unwrap();
+    assert!(xml_abs.contains(r#"relativeToVRT="0""#), "{xml_abs}");
+    assert!(xml_abs.contains(&nc.display().to_string()), "{xml_abs}");
+
+    // Illegal XML 1.0 control character is rejected.
+    let mut bad = spec;
+    bad.metadata.push(("bad".into(), "ctrl\x01char".into()));
+    assert!(bad.to_xml(Some(dir.path())).is_err());
+}

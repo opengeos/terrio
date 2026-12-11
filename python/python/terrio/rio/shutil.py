@@ -15,7 +15,6 @@ A dataset's files are its main file and the sidecars GDAL keeps beside it (`.aux
 from __future__ import annotations
 
 import contextlib
-import math
 import os
 import shutil as _shutil
 from collections.abc import Iterator
@@ -220,42 +219,8 @@ def _inherited_nbits(src: Any, requested: dict[str, Any], driver: str) -> int | 
     )
 
 
-def _escape_xml(text: str) -> str:
-    """Escapes text for XML element bodies and double-quoted attributes."""
-    return (
-        text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
-    )
-
-
-def _escape_xml_filename(path: str) -> str:
-    """Escapes a VRT source filename, preserving leading whitespace for GDAL's MiniXML parser."""
-    trimmed = path.lstrip(" \t\r\n")
-    prefix = path[: len(path) - len(trimmed)]
-    lead = "".join(f"&#{ord(ch)};" for ch in prefix)
-    return lead + _escape_xml(trimmed)
-
-
-def _fmt_vrt_number(value: float) -> str:
-    """Formats a numeric VRT value as GDAL does."""
-    if math.isnan(value):
-        return "nan"
-    if math.isinf(value):
-        return "inf" if value > 0 else "-inf"
-    if value == math.trunc(value) and abs(value) < 1e15:
-        return str(int(value))
-    return f"{value:.17g}"
-
-
-def _is_subdataset_name(name: str) -> bool:
-    """Whether `name` uses GDAL's `DRIVER:path:var` subdataset selector syntax."""
-    if "://" in name or ":" not in name:
-        return False
-    prefix = name.split(":", 1)[0]
-    return len(prefix) > 1 and all(c.isupper() or c.isdigit() or c == "_" for c in prefix)
-
-
-def _vrt_source_reference(src: Any, dst_path: str) -> tuple[str, bool]:
-    """Resolves `(SourceFilename, relativeToVRT)` for a VRT referencing `src`.
+def _vrt_source_path(src: Any) -> str:
+    """Validates that `src` is backed by a persistent file, URL, or subdataset selector.
 
     Raises:
         RasterioIOError: If `src` is not backed by a persistent file or URL.
@@ -289,22 +254,7 @@ def _vrt_source_reference(src: Any, dst_path: str) -> tuple[str, bool]:
     raw = src.name
     if not raw:
         raise RasterioIOError("Cannot write a VRT referencing a dataset without a path.")
-    if (
-        ("://" in raw and not raw.startswith("file://"))
-        or raw.startswith("/vsi")
-        or _is_subdataset_name(raw)
-    ):
-        return raw, False
-    local_src = raw[len("file://") :] if raw.startswith("file://") else raw
-    src_abs = os.path.abspath(local_src)
-    dst_dir = os.path.dirname(os.path.abspath(dst_path))
-    try:
-        if dst_dir and os.path.commonpath([dst_dir, src_abs]) == dst_dir:
-            rel = os.path.relpath(src_abs, dst_dir).replace("\\", "/")
-            return rel, True
-    except ValueError:
-        pass
-    return src_abs, False
+    return str(raw)
 
 
 def _vrt_data_type(src: Any, band_index: int) -> str:
@@ -319,82 +269,49 @@ def _vrt_data_type(src: Any, band_index: int) -> str:
         raise RasterioIOError(f"Unsupported VRT data type: {dtype}") from err
 
 
-def _append_metadata_xml(
-    lines: list[str], indent: str, items: dict[str, str], domain: str | None = None
-) -> None:
-    """Appends a GDAL `<Metadata>` element when `items` is non-empty."""
-    if not items:
-        return
-    if domain:
-        lines.append(f'{indent}<Metadata domain="{_escape_xml(domain)}">')
-    else:
-        lines.append(f"{indent}<Metadata>")
-    for key, value in items.items():
-        escaped_key = _escape_xml(str(key))
-        escaped_val = _escape_xml(str(value))
-        lines.append(f'{indent}  <MDI key="{escaped_key}">{escaped_val}</MDI>')
-    lines.append(f"{indent}</Metadata>")
-
-
 def _copy_to_vrt(src: Any, dst_path: str) -> None:
     """Writes a GDAL-compatible VRT XML file referencing `src` without copying its pixels."""
     from terrio.rio._tiff import COLOR_INTERP_NAMES
     from terrio.rio.enums import ColorInterp
 
     src._check_open()
-    ref, relative = _vrt_source_reference(src, dst_path)
-    rel_flag = 1 if relative else 0
-    escaped_ref = _escape_xml_filename(ref)
+    source = _vrt_source_path(src)
     width, height = src.width, src.height
 
-    lines = [f'<VRTDataset rasterXSize="{width}" rasterYSize="{height}">']
-    if src.crs is not None:
-        srs_text = src.crs.to_wkt() or src.crs.to_string()
-        if srs_text:
-            lines.append(f"  <SRS>{_escape_xml(srs_text)}</SRS>")
-    if getattr(src, "_georeferenced", True):
-        gt = src.transform.to_gdal()
-        lines.append(f"  <GeoTransform>{', '.join(f'{v:.16e}' for v in gt)}</GeoTransform>")
-
-    _append_metadata_xml(lines, "  ", src.tags())
+    metadata_domains: list[tuple[str, list[tuple[str, str]]]] = []
     img_struct = src.tags(ns="IMAGE_STRUCTURE")
     if "INTERLEAVE" in img_struct:
-        _append_metadata_xml(
-            lines, "  ", {"INTERLEAVE": img_struct["INTERLEAVE"]}, domain="IMAGE_STRUCTURE"
-        )
+        metadata_domains.append(("IMAGE_STRUCTURE", [("INTERLEAVE", img_struct["INTERLEAVE"])]))
     emitted_rpc = False
     for domain in src.tag_namespaces():
         if domain in _VRT_SKIP_DATASET_DOMAINS:
             continue
         domain_items = src.tags(ns=domain)
         if domain_items:
-            _append_metadata_xml(lines, "  ", domain_items, domain=domain)
+            metadata_domains.append((domain, [(str(k), str(v)) for k, v in domain_items.items()]))
             if domain == "RPC":
                 emitted_rpc = True
     if not emitted_rpc and getattr(src, "rpcs", None) is not None:
-        _append_metadata_xml(lines, "  ", src.rpcs.to_gdal(), domain="RPC")
+        rpc_items = src.rpcs.to_gdal()
+        if rpc_items:
+            metadata_domains.append(("RPC", [(str(k), str(v)) for k, v in rpc_items.items()]))
 
+    georeferenced = bool(getattr(src, "_georeferenced", True))
     gcps, gcp_crs = src.gcps
-    if gcps and not getattr(src, "_georeferenced", True):
-        proj = (gcp_crs.to_wkt() or gcp_crs.to_string()) if gcp_crs is not None else ""
-        if proj:
-            lines.append(f'  <GCPList Projection="{_escape_xml(proj)}">')
-        else:
-            lines.append("  <GCPList>")
+    gcp_dicts: list[dict[str, Any]] = []
+    if gcps and not georeferenced:
         for i, gcp in enumerate(gcps, start=1):
-            gcp_id = _escape_xml(str(gcp.id or i))
-            attrs = (
-                f'Id="{gcp_id}" Pixel="{_fmt_vrt_number(float(gcp.col))}" '
-                f'Line="{_fmt_vrt_number(float(gcp.row))}" '
-                f'X="{_fmt_vrt_number(float(gcp.x))}" '
-                f'Y="{_fmt_vrt_number(float(gcp.y))}"'
+            gcp_dicts.append(
+                {
+                    "id": str(gcp.id or i),
+                    "pixel": float(gcp.col),
+                    "line": float(gcp.row),
+                    "x": float(gcp.x),
+                    "y": float(gcp.y),
+                    "z": float(gcp.z) if gcp.z else None,
+                    "info": str(gcp.info) if getattr(gcp, "info", None) else None,
+                }
             )
-            if gcp.z:
-                attrs += f' Z="{_fmt_vrt_number(float(gcp.z))}"'
-            if getattr(gcp, "info", None):
-                attrs += f' Info="{_escape_xml(str(gcp.info))}"'
-            lines.append(f"    <GCP {attrs} />")
-        lines.append("  </GCPList>")
 
     nodatavals = src.nodatavals
     descriptions = src.descriptions
@@ -405,83 +322,57 @@ def _copy_to_vrt(src: Any, dst_path: str) -> None:
     block_shapes = src.block_shapes
     band_namespaces = getattr(src.structure, "band_namespaces", [])
 
+    bands: list[dict[str, Any]] = []
     for idx, b in enumerate(src.indexes):
-        dt = _vrt_data_type(src, idx)
         bh, bw = block_shapes[idx] if idx < len(block_shapes) else (height, width)
-        lines.append(f'  <VRTRasterBand dataType="{dt}" band="{b}">')
-        _append_metadata_xml(lines, "    ", src.tags(b))
+        b_domains: list[tuple[str, list[tuple[str, str]]]] = []
         if idx < len(band_namespaces):
             for domain, items in band_namespaces[idx].items():
                 if domain != "IMAGE_STRUCTURE" and items:
-                    _append_metadata_xml(lines, "    ", items, domain=domain)
-        if descriptions[idx]:
-            lines.append(f"    <Description>{_escape_xml(descriptions[idx])}</Description>")
-        if nodatavals[idx] is not None:
-            nd = _fmt_vrt_number(float(nodatavals[idx]))
-            lines.append(f"    <NoDataValue>{nd}</NoDataValue>")
-        if units[idx]:
-            lines.append(f"    <UnitType>{_escape_xml(units[idx])}</UnitType>")
-        if offsets[idx] != 0.0:
-            lines.append(f"    <Offset>{_fmt_vrt_number(float(offsets[idx]))}</Offset>")
-        if scales[idx] != 1.0:
-            lines.append(f"    <Scale>{_fmt_vrt_number(float(scales[idx]))}</Scale>")
-        ci = colorinterp[idx]
-        if ci != ColorInterp.undefined:
-            ci_name = COLOR_INTERP_NAMES.get(ci, "Undefined")
-            lines.append(f"    <ColorInterp>{ci_name}</ColorInterp>")
+                    b_domains.append((domain, [(str(k), str(v)) for k, v in items.items()]))
         try:
             cmap = src.colormap(b)
         except ValueError:
             cmap = None
-        if cmap:
-            lines.append("    <ColorTable>")
-            for i in range(max(cmap) + 1):
-                r, g, bl, a = cmap.get(i, (0, 0, 0, 255))
-                lines.append(f'      <Entry c1="{r}" c2="{g}" c3="{bl}" c4="{a}" />')
-            lines.append("    </ColorTable>")
-        lines.append("    <SimpleSource>")
-        lines.append(
-            f'      <SourceFilename relativeToVRT="{rel_flag}">{escaped_ref}</SourceFilename>'
+        color_table = [cmap.get(i, (0, 0, 0, 255)) for i in range(max(cmap) + 1)] if cmap else []
+        ci = colorinterp[idx]
+        bands.append(
+            {
+                "data_type": _vrt_data_type(src, idx),
+                "block_size": (int(bw), int(bh)),
+                "description": descriptions[idx],
+                "nodata": None if nodatavals[idx] is None else float(nodatavals[idx]),
+                "unit": units[idx],
+                "offset": float(offsets[idx]),
+                "scale": float(scales[idx]),
+                "color_interp": (
+                    COLOR_INTERP_NAMES.get(ci, "Undefined") if ci != ColorInterp.undefined else None
+                ),
+                "color_table": color_table,
+                "metadata": [(str(k), str(v)) for k, v in src.tags(b).items()],
+                "metadata_domains": b_domains,
+            }
         )
-        lines.append(f"      <SourceBand>{b}</SourceBand>")
-        lines.append(
-            f'      <SourceProperties RasterXSize="{width}" RasterYSize="{height}" '
-            f'DataType="{dt}" BlockXSize="{bw}" BlockYSize="{bh}" />'
-        )
-        lines.append(f'      <SrcRect xOff="0" yOff="0" xSize="{width}" ySize="{height}" />')
-        lines.append(f'      <DstRect xOff="0" yOff="0" xSize="{width}" ySize="{height}" />')
-        lines.append("    </SimpleSource>")
-        lines.append("  </VRTRasterBand>")
 
-    per_dataset_mask = bool(src.structure.has_mask) and all(
-        "per_dataset" in [f.name for f in flags] and "alpha" not in [f.name for f in flags]
-        for flags in src.mask_flag_enums
-    )
-    if per_dataset_mask:
-        bh, bw = block_shapes[0] if block_shapes else (height, width)
-        lines.append("  <MaskBand>")
-        lines.append('    <VRTRasterBand dataType="Byte">')
-        lines.append("      <SimpleSource>")
-        lines.append(
-            f'        <SourceFilename relativeToVRT="{rel_flag}">{escaped_ref}</SourceFilename>'
-        )
-        lines.append("        <SourceBand>mask,1</SourceBand>")
-        lines.append(
-            f'        <SourceProperties RasterXSize="{width}" RasterYSize="{height}" '
-            f'DataType="Byte" BlockXSize="{bw}" BlockYSize="{bh}" />'
-        )
-        lines.append(f'        <SrcRect xOff="0" yOff="0" xSize="{width}" ySize="{height}" />')
-        lines.append(f'        <DstRect xOff="0" yOff="0" xSize="{width}" ySize="{height}" />')
-        lines.append("      </SimpleSource>")
-        lines.append("    </VRTRasterBand>")
-        lines.append("  </MaskBand>")
-
-    lines.append("</VRTDataset>")
-    xml = "\n".join(lines) + "\n"
+    per_dataset_mask = bool(src.structure.has_mask)
+    mask_bh, mask_bw = block_shapes[0] if block_shapes else (height, width)
+    spec = {
+        "source": source,
+        "width": int(width),
+        "height": int(height),
+        "srs": (src.crs.to_wkt() or src.crs.to_string()) if src.crs is not None else None,
+        "geo_transform": list(src.transform.to_gdal()) if georeferenced else None,
+        "metadata": [(str(k), str(v)) for k, v in src.tags().items()],
+        "metadata_domains": metadata_domains,
+        "gcps": gcp_dicts,
+        "gcp_srs": (gcp_crs.to_wkt() or gcp_crs.to_string()) if gcp_crs is not None else None,
+        "bands": bands,
+        "has_mask": per_dataset_mask,
+        "mask_block_size": (int(mask_bw), int(mask_bh)),
+    }
     try:
-        with open(dst_path, "w", encoding="utf-8") as fh:
-            fh.write(xml)
-    except OSError as err:
+        _terrio.write_copy_vrt(dst_path, spec)
+    except Exception as err:
         raise RasterioIOError(f"Write failed: {err}") from err
 
 

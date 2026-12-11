@@ -361,3 +361,78 @@ def test_terrio_mosaic_vrt_preserves_band_descriptions(tmp_path):
         assert a.transform == b.transform
         assert b.nodata == a.nodata
         assert b.descriptions == a.descriptions == ("elevation <class> & 'zone'", None)
+
+
+def test_shutil_copy_vrt_rejects_xml_control_chars(tmp_path):
+    """Illegal XML 1.0 control characters in metadata fail cleanly without writing a file."""
+    src_path = tmp_path / "src.tif"
+    _write_rich_source(src_path, with_mask=False)
+    out = tmp_path / "bad.vrt"
+    with rio.open(src_path) as src:
+        src.structure.tags["bad"] = "val\x01ctrl"
+        with pytest.raises(RasterioIOError, match="control character"):
+            rio_shutil.copy(src, out)
+    assert not out.exists()
+
+
+def test_shutil_copy_vrt_resolves_relative_subdataset_paths(tmp_path, monkeypatch):
+    """Relative subdataset paths become relative to the VRT directory, independent of CWD."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    nc_path = data_dir / "temp.nc"
+    pixels = np.arange(16, dtype="float32").reshape(1, 4, 4)
+    terrio.Raster.from_array(pixels, (0.0, 1.0, 0.0, 4.0, 0.0, -1.0), crs="EPSG:4326").write(
+        str(nc_path), driver="netCDF"
+    )
+    monkeypatch.chdir(tmp_path)
+    rel_subdataset = 'NETCDF:"data/temp.nc":Band1'
+    out_vrt = tmp_path / "sub.vrt"
+    rio_shutil.copy(rel_subdataset, out_vrt)
+    xml = out_vrt.read_text(encoding="utf-8")
+    assert 'relativeToVRT="1"' in xml
+    assert "data/temp.nc" in xml
+
+    # Reading from another working directory must still resolve the subdataset via the VRT dir.
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    with rio.open(out_vrt) as vrt:
+        np.testing.assert_array_equal(vrt.read(), pixels)
+
+
+def test_open_update_refuses_other_read_only_drivers_at_open(tmp_path, monkeypatch):
+    """`open(..., 'r+')` refuses any read-only driver before reading pixels into memory."""
+    src_path = tmp_path / "src.tif"
+    _write_rich_source(src_path, with_mask=False)
+    original_load = rio.io.DatasetReader._load
+
+    def mark_readonly(self, raster):
+        original_load(self, raster)
+        self.driver = "HDF5"
+
+    monkeypatch.setattr(rio.io.DatasetReader, "_load", mark_readonly)
+    with pytest.raises(DriverCapabilityError, match="Writer does not exist for driver: HDF5"):
+        rio.open(src_path, "r+")
+
+
+def test_non_tiff_pam_scale_offset_unit_exposed_via_default_structure(tmp_path):
+    """Non-TIFF datasets carrying PAM scale/offset/unit report them through `terrio.rio`."""
+    png_path = tmp_path / "img.png"
+    with rio.open(png_path, "w", driver="PNG", width=4, height=4, count=1, dtype="uint8") as dst:
+        dst.write(np.arange(16, dtype="uint8").reshape(1, 4, 4))
+    (tmp_path / "img.png.aux.xml").write_text(
+        "<PAMDataset>\n"
+        '  <PAMRasterBand band="1">\n'
+        "    <Description>refl</Description>\n"
+        "    <UnitType>reflectance</UnitType>\n"
+        "    <Offset>-0.1</Offset>\n"
+        "    <Scale>0.001</Scale>\n"
+        "  </PAMRasterBand>\n"
+        "</PAMDataset>\n",
+        encoding="utf-8",
+    )
+    with rio.open(png_path) as ds:
+        assert ds.descriptions == ("refl",)
+        assert ds.units == ("reflectance",)
+        assert ds.scales == (0.001,)
+        assert ds.offsets == (-0.1,)

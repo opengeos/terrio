@@ -1849,6 +1849,7 @@ def gcp_transform(
     method: str = "polynomial",
     order: int = 0,
 ) -> tuple[list[float], list[float]]: ...
+def write_copy_vrt(dst_path: str, spec: Mapping[str, Any]) -> None: ...
 def suggested_grid(
     width: int,
     height: int,
