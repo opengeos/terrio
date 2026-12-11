@@ -1603,6 +1603,7 @@ pub(crate) fn parse_band_metadata(d: &Bound<'_, PyDict>) -> PyResult<terrio::Ban
 pub struct PyGeoTiffWriter {
     inner: Option<terrio::GeoTiffWriter>,
     width: usize,
+    height: usize,
     count: usize,
     data_type: DataType,
     complex: bool,
@@ -1673,13 +1674,123 @@ impl PyGeoTiffWriter {
             o.mask = Some(Vec::new());
         }
         let inner = crate::with_warnings(py, || terrio::GeoTiffWriter::create(path, &header, &o))?;
-        Ok(Self { inner: Some(inner), width, count, data_type, complex })
+        Ok(Self { inner: Some(inner), width, height, count, data_type, complex })
     }
 
     /// The number of rows written so far.
     #[getter]
     fn rows_written(&self) -> usize {
         self.inner.as_ref().map_or(0, |w| w.rows_written())
+    }
+
+    /// The block dimensions `(block_rows, block_cols)` of the output file.
+    #[getter]
+    fn block_shape(&self) -> PyResult<(usize, usize)> {
+        let w = self.inner.as_ref().ok_or_else(|| invalid("the writer is closed"))?;
+        Ok(w.block_shape())
+    }
+
+    /// The number of TIFF planes (`1` for pixel-interleaved or single-band; `count` for planar).
+    #[getter]
+    fn planes(&self) -> PyResult<usize> {
+        let w = self.inner.as_ref().ok_or_else(|| invalid("the writer is closed"))?;
+        Ok(w.planes())
+    }
+
+    /// Appends `rows` full rows filled with the writer's nodata value (or 0), without
+    /// materializing samples for complete block rows. For complex outputs, both real and
+    /// imaginary components receive the fill value, matching how left-out (`SPARSE_OK`) complex
+    /// blocks read back.
+    ///
+    /// Args:
+    ///     rows: Number of fill rows to append.
+    ///     mask: Optional `(rows, width)` uint8 mask when the writer has an internal mask.
+    #[pyo3(signature = (rows, mask=None))]
+    fn write_fill(&mut self, py: Python<'_>, rows: usize, mask: Option<numpy::PyReadonlyArray2<'_, u8>>) -> PyResult<()> {
+        let w = self.inner.as_mut().ok_or_else(|| invalid("the writer is closed"))?;
+        let mask: Option<Vec<u8>> = match mask {
+            Some(m) if m.shape() != [rows, self.width].as_slice() => {
+                return Err(invalid(format!("expected a mask of {rows} rows of {} columns, got one of shape {:?}", self.width, m.shape())));
+            }
+            Some(m) => Some(m.as_array().iter().copied().collect()),
+            None => None,
+        };
+        with_warnings(py, || w.write_fill_rows(rows, mask.as_deref()))
+    }
+
+    /// Writes one complete block row from only its populated blocks `(plane, block_col, array)`,
+    /// treating every other block in the row as fill (nodata, or 0; for complex outputs, both
+    /// real and imaginary components receive the fill value, matching `SPARSE_OK` read-back).
+    ///
+    /// Args:
+    ///     blocks: Sequence of `(plane, block_col, array)` tuples for populated blocks in the
+    ///         current block row.
+    ///     mask: Optional `(rows, width)` uint8 mask for this block row (fewer rows than
+    ///         `block_rows` for the last, partial row) when the writer has an internal mask.
+    #[pyo3(signature = (blocks, mask=None))]
+    fn write_block_row(
+        &mut self,
+        py: Python<'_>,
+        blocks: Vec<(usize, usize, Bound<'_, PyUntypedArray>)>,
+        mask: Option<numpy::PyReadonlyArray2<'_, u8>>,
+    ) -> PyResult<()> {
+        let w = self.inner.as_mut().ok_or_else(|| invalid("the writer is closed"))?;
+        if w.rows_written() >= self.height {
+            return Err(invalid(format!("{} rows past the raster's {}", w.rows_written() + 1, self.height)));
+        }
+        let planes = w.planes();
+        let expected_bands = if planes > 1 { 1 } else { self.count };
+        let (block_rows, block_cols) = w.block_shape();
+        let across = self.width.div_ceil(block_cols);
+        let expected_rows = block_rows.min(self.height - w.rows_written());
+        // Validate all block coordinates, uniqueness, and shapes before copying any pixel arrays.
+        let mut seen = std::collections::HashSet::with_capacity(blocks.len());
+        for &(plane, col, ref array) in &blocks {
+            if plane >= planes {
+                return Err(invalid(format!("plane {plane} out of range (expected < {planes})")));
+            }
+            if col >= across {
+                return Err(invalid(format!("block column {col} out of range (expected < {across})")));
+            }
+            if !seen.insert((plane, col)) {
+                return Err(invalid(format!("duplicate block (plane {plane}, col {col})")));
+            }
+            let shape = array.shape().to_vec();
+            let (bands, rows, cols) = match shape[..] {
+                [r, c] => (1, r, c),
+                [b, r, c] => (b, r, c),
+                _ => return Err(invalid("expected a 2-D or 3-D array for each block")),
+            };
+            if bands != expected_bands {
+                return Err(invalid(format!("expected {expected_bands} band(s) per block, got {bands}")));
+            }
+            let expected_cols = block_cols.min(self.width - col * block_cols);
+            if rows != expected_rows || cols != expected_cols {
+                return Err(invalid(format!(
+                    "block (plane {plane}, col {col}) has shape ({rows}, {cols}), expected ({expected_rows}, {expected_cols})"
+                )));
+            }
+        }
+        let mut parsed = Vec::with_capacity(blocks.len());
+        for (plane, col, array) in blocks {
+            let (data, complex) = raster_array_data(&array, self.complex.then_some(self.data_type))?;
+            if complex != self.complex || data.data_type() != self.data_type {
+                return Err(invalid("a block array's dtype is not the writer's"));
+            }
+            parsed.push((plane, col, data));
+        }
+        let mask: Option<Vec<u8>> = match mask {
+            Some(m) if m.shape() != [expected_rows, self.width].as_slice() => {
+                return Err(invalid(format!(
+                    "expected a mask of {expected_rows} rows of {} columns, got one of shape {:?}",
+                    self.width,
+                    m.shape()
+                )));
+            }
+            Some(m) => Some(m.as_array().iter().copied().collect()),
+            None => None,
+        };
+        with_warnings(py, || w.write_block_row(&parsed, mask.as_deref()))
     }
 
     /// Appends rows: a `(count, rows, width)` array (or `(rows, width)` for one band) of the

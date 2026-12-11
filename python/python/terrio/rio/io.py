@@ -2693,6 +2693,7 @@ class DatasetWriter(DatasetReader):
         self._mask: np.ndarray | None = None
         self._mask_in_sidecar = False
         self._spill: list[_Spill] = []
+        self._sparse_only_spill = False
         kwargs = {k.lower(): v for k, v in kwargs.items()}
         kwargs.pop("sharing", None)
         kwargs.pop("thread_safe", None)
@@ -2792,13 +2793,52 @@ class DatasetWriter(DatasetReader):
         size = int(np.prod(shape)) * np.dtype(dtype).itemsize
         return self.driver in ("GTiff", "COG") and size > _in_memory_limit()
 
+    def _needs_nodata_pam(self) -> bool:
+        """Whether the whole GeoTIFF writer writes a PAM `.aux.xml` for raw Float32 nodata."""
+        return (
+            self._dtype == "float32"
+            and self._nodata is not None
+            and math.isfinite(self._nodata)
+            and float(np.float32(self._nodata)) != self._nodata
+        )
+
+    def _sparse_spill(self, shape: tuple[int, ...], dtype: Any) -> bool:
+        """Whether a sparse GeoTIFF uses `_Spill` even below the in-memory limit.
+
+        Avoids allocating and scanning hundreds of megabytes of unwritten blocks for
+        `sparse_ok=True` datasets up to `TERRIO_RIO_IN_MEMORY_LIMIT`, while keeping small
+        datasets (<= 1 MiB), symlinks/hardlinks (which in-memory writes update in place),
+        raw Float32 nodata needing a PAM override, and paths with an existing `.aux.xml` sidecar
+        on the whole-writer path.
+        """
+        if len(shape) != 3 or self.mode not in ("w", "w+") or self.driver != "GTiff":
+            return False
+        if self._options.get("SPARSE_OK", "").upper() not in ("YES", "TRUE", "ON", "1"):
+            return False
+        size = int(np.prod(shape)) * np.dtype(dtype).itemsize
+        if size <= (1 << 20):
+            return False
+        if self._needs_nodata_pam() or not self._streams_on_flush(True):
+            return False
+        if os.path.islink(self._path):
+            return False
+        try:
+            if os.lstat(self._path).st_nlink > 1:
+                return False
+        except OSError:
+            pass
+        return os.path.isdir(os.path.dirname(self._path) or ".") and not os.path.exists(
+            self._path + ".aux.xml"
+        )
+
     def _allocate(
         self, shape: tuple[int, ...], dtype: Any, fill: Any
     ) -> tuple[np.ndarray, _Spill | None]:
         """An array for pixels, in memory or mapped from a temporary file.
 
         The file, beside the output, is used when the array is larger than the in-memory limit
-        (see `_Spill`): it is not filled, its blocks never written being read as `fill`.
+        (see `_Spill`), or for larger `sparse_ok=True` GeoTIFFs: it is not filled, its blocks
+        never written being read as `fill`.
 
         Args:
             shape: The shape: `(bands, rows, columns)`, or `(rows, columns)`.
@@ -2808,10 +2848,19 @@ class DatasetWriter(DatasetReader):
         Returns:
             tuple: The array, and the `_Spill` it is mapped from (None in memory).
         """
-        if not self._streams(shape, dtype):
+        size_streams = self._streams(shape, dtype)
+        sparse_only = not size_streams and self._sparse_spill(shape, dtype)
+        if not (size_streams or sparse_only):
             return np.full(shape, fill, dtype=dtype), None
         bands, rows, cols = (1, *shape) if len(shape) == 2 else shape
-        spill = _Spill(self._path, (bands, rows, cols), dtype, fill, self.structure.block_shape)
+        try:
+            spill = _Spill(self._path, (bands, rows, cols), dtype, fill, self.structure.block_shape)
+        except OSError:
+            if not sparse_only:
+                raise
+            return np.full(shape, fill, dtype=dtype), None
+        if sparse_only:
+            self._sparse_only_spill = True
         self._spill.append(spill)
         return (spill.array if len(shape) == 3 else spill.array[0]), spill
 
@@ -2866,6 +2915,7 @@ class DatasetWriter(DatasetReader):
         self._data = np.empty((0, 0, 0), self._dtype)
         self._mask = None
         self._data_spill = None
+        self._sparse_only_spill = False
         for spill in self._spill:
             spill.close()
         self._spill = []
@@ -3516,6 +3566,16 @@ class DatasetWriter(DatasetReader):
         """
         if file_backed is None:
             file_backed = isinstance(self._data, np.memmap) or self._copy_of is not None
+            # A dataset that only spilled because of the below-limit sparse rule falls back to
+            # the whole writer if an `.aux.xml` sidecar appeared before close or its nodata now
+            # needs a PAM override (such as raw Float32 nodata), preserving whole-writer semantics.
+            if (
+                file_backed
+                and self._copy_of is None
+                and self._sparse_only_spill
+                and (os.path.exists(self._path + ".aux.xml") or self._needs_nodata_pam())
+            ):
+                file_backed = False
         cog = self._out_driver == "COG"
         overview_method = str(
             self._options.get("OVERVIEW_RESAMPLING", self._options.get("RESAMPLING", ""))
@@ -3872,55 +3932,63 @@ class DatasetWriter(DatasetReader):
         )
         try:
             source = self._copy_of
-            # Read taller source blocks together within a 16 MiB slab budget (or one output
-            # tile row), then feed the COG writer a tile row at a time. A whole-image strip
-            # taller than a tile row is split in half or smaller. Small images can fit in one slab.
-            # A JPEG 2000, which keeps none of the tiles it decodes, is read in whole rows of its
-            # tiles instead: one row at least, when that row fits in the block cache
-            # (`_tile_rows_decoded_once`).
-            write_step = self.structure.block_shape[0] if cog and source is not None else 0
-            step = write_step
-            if step and source is not None:
-                block_rows = max(shape[0] for shape in source.block_shapes)
-                if block_rows > step:
-                    row_bytes = self.width * self.count * np.dtype(self._buffer_dtype).itemsize
-                    budget_rows = max(step, ((16 * 1024 * 1024 // row_bytes) // step) * step)
-                    wanted = math.lcm(step, *(shape[0] for shape in source.block_shapes))
-                    if block_rows >= self.height:
-                        wanted = max(step, (self.height // 2 // step) * step)
-                    step = min(wanted, budget_rows)
-                itemsize = np.dtype(self._buffer_dtype).itemsize
-                step = _tile_rows_decoded_once(source, step, itemsize)
-            slabs = (
-                ((y, min(step, self.height - y)) for y in range(0, self.height, step))
-                if step
-                else self._slabs(source)
-            )
-            for y, n in slabs:
-                if source is None:
-                    rows = np.ascontiguousarray(self._rows(y, n))
-                else:
-                    part = source._read_for_copy(window=Window(0, y, self.width, n))
-                    rows = np.ascontiguousarray(np.require(part, dtype=self._buffer_dtype))
-                m = (
-                    None
-                    if self._mask is None or sidecar_mask
-                    else np.ascontiguousarray(self._mask[y : y + n])
+            if (
+                source is None
+                and not cog
+                and self._data_spill is not None
+                and self._can_use_fill_fast_path(w)
+            ):
+                self._write_streaming_spill(w, sidecar_mask)
+            else:
+                # Read taller source blocks together within a 16 MiB slab budget (or one output
+                # tile row), then feed the COG writer a tile row at a time. A whole-image strip
+                # taller than a tile row is split in half or smaller; small images can fit in one
+                # slab. A JPEG 2000, which keeps none of the tiles it decodes, is read in whole
+                # rows of its tiles instead: one row at least, when that row fits in the block
+                # cache (`_tile_rows_decoded_once`).
+                write_step = self.structure.block_shape[0] if cog and source is not None else 0
+                step = write_step
+                if step and source is not None:
+                    block_rows = max(shape[0] for shape in source.block_shapes)
+                    if block_rows > step:
+                        row_bytes = self.width * self.count * np.dtype(self._buffer_dtype).itemsize
+                        budget_rows = max(step, ((16 * 1024 * 1024 // row_bytes) // step) * step)
+                        wanted = math.lcm(step, *(shape[0] for shape in source.block_shapes))
+                        if block_rows >= self.height:
+                            wanted = max(step, (self.height // 2 // step) * step)
+                        step = min(wanted, budget_rows)
+                    itemsize = np.dtype(self._buffer_dtype).itemsize
+                    step = _tile_rows_decoded_once(source, step, itemsize)
+                slabs = (
+                    ((y, min(step, self.height - y)) for y in range(0, self.height, step))
+                    if step
+                    else self._slabs(source)
                 )
-                if m is None and copy_mask:
-                    m = _copy_dataset_mask(source, Window(0, y, self.width, n))
-                if write_step:
-                    # A COG copy, a row of tiles at a time, with its mask's rows. Each tile row
-                    # as a view of the slab: the writer copies it (a band-strided view through a
-                    # contiguous copy it frees before writing the rows).
-                    for start in range(0, n, write_step):
-                        stop = start + write_step
-                        w.write(rows[:, start:stop, :], None if m is None else m[start:stop])
-                else:
-                    w.write(rows, m)
-                del rows
-                if source is not None:
-                    del part
+                for y, n in slabs:
+                    if source is None:
+                        rows = np.ascontiguousarray(self._rows(y, n))
+                    else:
+                        part = source._read_for_copy(window=Window(0, y, self.width, n))
+                        rows = np.ascontiguousarray(np.require(part, dtype=self._buffer_dtype))
+                    m = (
+                        None
+                        if self._mask is None or sidecar_mask
+                        else np.ascontiguousarray(self._mask[y : y + n])
+                    )
+                    if m is None and copy_mask:
+                        m = _copy_dataset_mask(source, Window(0, y, self.width, n))
+                    if write_step:
+                        # A COG copy, a row of tiles at a time, with its mask's rows. Each tile row
+                        # as a view of the slab: the writer copies it (a band-strided view through a
+                        # contiguous copy it frees before writing the rows).
+                        for start in range(0, n, write_step):
+                            stop = start + write_step
+                            w.write(rows[:, start:stop, :], None if m is None else m[start:stop])
+                    else:
+                        w.write(rows, m)
+                    del rows
+                    if source is not None:
+                        del part
         except BaseException:
             # Closing an incomplete writer fails too ("N rows written of M"): keep the first
             # error, which says what went wrong.
@@ -3928,6 +3996,107 @@ class DatasetWriter(DatasetReader):
                 w.close()
             raise
         w.close()
+
+    def _can_use_fill_fast_path(self, writer: Any) -> bool:
+        """Whether unwritten `_data_spill` blocks match the row writer's fill value bit for bit."""
+        spill = self._data_spill
+        if spill is None or writer.block_shape != spill.block:
+            return False
+        fill = self._nodata if self._nodata is not None else 0.0
+        dt = np.dtype(self._buffer_dtype)
+        if dt.kind == "c":
+            if math.isnan(fill) or fill != 0.0 or math.copysign(1.0, fill) < 0:
+                return False
+            return spill.fill.tobytes() == np.full((), 0, dt).tobytes()
+        if dt.kind in ("i", "u"):
+            info = np.iinfo(dt)
+            if (
+                not math.isfinite(fill)
+                or fill != int(fill)
+                or not (info.min <= int(fill) <= info.max)
+            ):
+                return False
+            expected = np.full((), int(fill), dt)
+        else:
+            expected = np.full((), fill, dt)
+        return spill.fill.tobytes() == expected.tobytes()
+
+    def _write_streaming_spill(self, w: Any, sidecar_mask: bool) -> None:
+        """Streams a `_Spill`-backed GeoTIFF without materializing unwritten blocks."""
+        spill = self._data_spill
+        assert spill is not None
+        bh, bw = spill.block
+        written = spill.written
+        n_br = written.shape[1]
+        planes = w.planes
+        has_mask = self._mask is not None and not sidecar_mask
+        itemsize = np.dtype(self._buffer_dtype).itemsize
+        slab_brs = max(1, (16 << 20) // max(1, self.width * max(self._count, 1) * itemsize * bh))
+        row_any = written.any(axis=(0, 2))
+        # For pixel-interleaved outputs (`planes == 1`), a block row only needs at least one
+        # written band in every block column to take the whole-row `write` path; any unwritten
+        # bands in those columns still read as fill from `_Spill`.
+        row_covered = written.any(axis=0).all(axis=1) if planes == 1 else written.all(axis=(0, 2))
+        br = 0
+        while br < n_br:
+            if not row_any[br]:
+                end = br + 1
+                while end < n_br and not row_any[end]:
+                    end += 1
+                y0 = br * bh
+                y1 = min(end * bh, self.height)
+                if has_mask:
+                    assert self._mask is not None
+                    mask_step = max(bh, ((16 << 20) // max(1, self.width) // bh) * bh)
+                    for yy in range(y0, y1, mask_step):
+                        nn = min(mask_step, y1 - yy)
+                        w.write_fill(nn, np.ascontiguousarray(self._mask[yy : yy + nn]))
+                else:
+                    w.write_fill(y1 - y0)
+                br = end
+                continue
+            if row_covered[br]:
+                end = br + 1
+                while end < n_br and end - br < slab_brs and row_covered[end]:
+                    end += 1
+                y0 = br * bh
+                n = min(end * bh, self.height) - y0
+                rows = np.ascontiguousarray(self._rows(y0, n))
+                m = (
+                    np.ascontiguousarray(self._mask[y0 : y0 + n])
+                    if has_mask and self._mask is not None
+                    else None
+                )
+                w.write(rows, m)
+                del rows
+                br = end
+                continue
+            y0 = br * bh
+            vh = min(bh, self.height - y0)
+            m = (
+                np.ascontiguousarray(self._mask[y0 : y0 + vh])
+                if has_mask and self._mask is not None
+                else None
+            )
+            blocks: list[tuple[int, int, np.ndarray]] = []
+            if planes == 1:
+                for bc in np.flatnonzero(written[:, br, :].any(axis=0)):
+                    col = int(bc)
+                    x0 = col * bw
+                    vw = min(bw, self.width - x0)
+                    tile = np.ascontiguousarray(spill.window(slice(None), y0, x0, vh, vw))
+                    blocks.append((0, col, tile))
+            else:
+                ps, bcs = np.nonzero(written[:, br, :])
+                for p, bc in zip(ps, bcs, strict=True):
+                    plane, col = int(p), int(bc)
+                    x0 = col * bw
+                    vw = min(bw, self.width - x0)
+                    tile = np.ascontiguousarray(spill.window([plane], y0, x0, vh, vw))
+                    blocks.append((plane, col, tile))
+            w.write_block_row(blocks, m)
+            del blocks
+            br += 1
 
     def _new_structure_defaults(self) -> list[ColorInterp]:
         """The color interpretations the writer gives the bands when it is not told otherwise.
