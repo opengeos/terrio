@@ -608,3 +608,42 @@ def test_projjson_of_a_crs_attribute_never_opens_an_init_file(tmp_path):
         writer.wait()
     assert not log.exists(), log.read_text()
     assert projjson
+
+
+def test_wkt_embedded_terminal_epsg_init_is_accepted_without_warning():
+    """A WKT PROJ4 extension, remark, or PROJ-based method ending with `+init=epsg:<code>`
+    must be tokenized without its closing WKT delimiters (`"]]`), so both terminal and
+    `+no_defs`-terminated EPSG forms pass without warning while file-backed `init` values
+    (including after escaped WKT quotes or a safe earlier extension) are still rejected.
+    """
+    pytest.importorskip("pyproj")
+    from terrio._crs import dataframe_crs, names_init_file
+
+    wkt_terminal = f'{GEOGCS},EXTENSION["PROJ4","+init=epsg:4326"]]'
+    wkt_no_defs = f'{GEOGCS},EXTENSION["PROJ4","+init=epsg:4326 +no_defs"]]'
+    wkt_remark_terminal = f'{GEOGCS},REMARK["PROJ CRS string: +proj=longlat +init=epsg:4326"]]'
+    wkt_method_terminal = (
+        'PROJCRS["x",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",'
+        '6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],'
+        'CONVERSION["x",METHOD["PROJ-based operation method: +proj=tmerc\tinit=epsg:4326"]],'
+        'CS[Cartesian,2],AXIS["e",east],AXIS["n",north],UNIT["metre",1]]'
+    )
+
+    for safe in (wkt_terminal, wkt_no_defs, wkt_remark_terminal, wkt_method_terminal):
+        assert not names_init_file(safe), safe
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert dataframe_crs(wkt_terminal) is not None
+        assert dataframe_crs(wkt_no_defs) is not None
+    assert not caught
+
+    wkt_escaped_quotes = (
+        f'{GEOGCS},EXTENSION["PROJ4","+proj=longlat +title=""a"" +init=custom:demo"]]'
+    )
+    wkt_second_ext = (
+        f'{GEOGCS},EXTENSION["PROJ4","+init=epsg:4326"],EXTENSION["PROJ4","+init=custom:demo"]]'
+    )
+    wkt_remark_file = f'{GEOGCS},REMARK["PROJ CRS string: +proj=longlat +init=custom:demo"]]'
+    for unsafe in (wkt_escaped_quotes, wkt_second_ext, wkt_remark_file):
+        assert names_init_file(unsafe), unsafe

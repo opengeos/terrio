@@ -97,12 +97,69 @@ _EMBEDDED_PROJ = re.compile(
     r"EXTENSION\s*[\[(][^,\[\]()]*PROJ4|PROJ CRS string:|PROJ-based operation method",
     re.IGNORECASE,
 )
+_EMBEDDED_PROJ_TEXT = re.compile(
+    r"PROJ CRS string:|PROJ-based operation method",
+    re.IGNORECASE,
+)
+_WKT_PROJ4_EXT = re.compile(
+    r"EXTENSION\s*[\[(][^,\[\]()]*PROJ4[^,\[\]()]*,\s*",
+    re.IGNORECASE,
+)
+
+
+def _read_wkt_quoted(text: str, start: int) -> tuple[str, int]:
+    """Reads a WKT double-quoted string beginning at `start`, unescaping `""` to `"`."""
+    out: list[str] = []
+    n = len(text)
+    i = start + 1
+    while i < n:
+        quote = text.find('"', i)
+        if quote == -1:
+            out.append(text[i:])
+            return "".join(out), n
+        out.append(text[i:quote])
+        if quote + 1 < n and text[quote + 1] == '"':
+            out.append('"')
+            i = quote + 2
+        else:
+            return "".join(out), quote + 1
+    return "".join(out), n
+
+
+def _wkt_embedded_names_init_file(wkt: str) -> bool:
+    """Whether an embedded PROJ string inside WKT has an `init` that is not an EPSG code.
+
+    Extracts and decodes each embedded WKT string literal before tokenizing so closing WKT
+    delimiters (such as `"]]`) are not attached to a terminal `+init=epsg:<code>` value.
+    """
+    n = len(wkt)
+    for ext in _WKT_PROJ4_EXT.finditer(wkt):
+        pos = ext.end()
+        if pos < n and wkt[pos] == '"':
+            val, _ = _read_wkt_quoted(wkt, pos)
+        else:
+            end = pos
+            while end < n and wkt[end] not in ",])":
+                end += 1
+            val = wkt[pos:end]
+        if _names_init_file_text(val):
+            return True
+    i = 0
+    while i < n:
+        quote = wkt.find('"', i)
+        if quote == -1:
+            break
+        val, i = _read_wkt_quoted(wkt, quote)
+        match = _EMBEDDED_PROJ_TEXT.search(val)
+        if match is not None and _names_init_file_text(val[match.start() :]):
+            return True
+    return False
 
 
 def _embedded_names_init_file(text: str) -> bool:
-    """Whether a PROJ string held in WKT or PROJJSON text has an `init` that is not an EPSG code.
+    """Whether a PROJ string held in decoded PROJJSON text has an `init` that is not an EPSG code.
 
-    PROJ parses a projected CRS's PROJ4 extension when it reads the WKT, and uses a PROJ4 extension
+    PROJ parses a projected CRS's PROJ4 extension when it reads WKT, and uses a PROJ4 extension
     or a PROJ-based method when it builds an operation from the CRS. The text is tokenized once,
     from its first such PROJ string on.
     """
@@ -150,7 +207,7 @@ def names_init_file(definition: str) -> bool:
         bool: True when the definition has an `init` parameter that is not an EPSG code.
     """
     if _is_wkt(definition):
-        return _embedded_names_init_file(definition)
+        return _wkt_embedded_names_init_file(definition)
     if "{" in definition:
         try:
             params = json.loads(definition, strict=False)
