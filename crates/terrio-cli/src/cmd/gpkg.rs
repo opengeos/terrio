@@ -102,17 +102,15 @@ pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
         return Ok(());
     }
     println!("{}: {} tables, {} relations", args.output, report.tables, report.relations);
-    if report.split > 0 {
-        println!("{} reference fields or associations point to several classes: one relation for each", report.split);
-    }
-    if report.dangling > 0 {
-        println!("{} references resolve to no object (missing TID, or not in the basket named)", report.dangling);
-    }
-    if report.unpaired > 0 {
-        println!("{} association objects lack one of their two references", report.unpaired);
-    }
-    if report.nested > 0 {
-        println!("{} references inside structures are not related", report.nested);
+    for (count, what) in [
+        (report.split, "Reference fields or associations that point to several classes, one relation for each"),
+        (report.dangling, "References that resolve to no object (missing TID, or not in the basket named)"),
+        (report.unpaired, "Association objects that lack one or both references"),
+        (report.nested, "References inside structures, not related"),
+    ] {
+        if count > 0 {
+            println!("{what}: {count}");
+        }
     }
     if !report.unrelated.is_empty() {
         println!("Not related, as the file does not say what they join: {}", report.unrelated.join(", "));

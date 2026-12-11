@@ -3988,8 +3988,8 @@ references are also recorded as relations of the
   each, named after the classes too.
 
 Not related, and counted in the report: references to objects the file does not hold (including
-a `BID` naming another basket than the object's), association objects with one of the two
-references missing, references inside structures, and classes without `TID` with one or more than
+a `BID` naming another basket than the object's), association objects lacking one or both of
+their references, references inside structures, and classes without `TID` with one or more than
 two reference fields in the file. Two objects with the same `TID` are an
 error. `--epsg` sets the CRS of the geometries, without reprojecting. The output is replaced only
 when the import succeeds, and a pending write-ahead log or hot journal beside it is refused;

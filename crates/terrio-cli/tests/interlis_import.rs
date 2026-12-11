@@ -14,7 +14,11 @@ fn interlis_import_reports_what_it_wrote_and_fails_without_an_output() {
     let output = run(&[&xtf, &gpkg]);
     assert!(output.status.success());
     let summary = String::from_utf8(output.stdout).unwrap();
-    assert!(summary.contains("1 tables, 0 relations") && summary.contains("1 references resolve to no object"), "{summary}");
+    assert!(
+        summary.contains("1 tables, 0 relations")
+            && summary.contains("References that resolve to no object (missing TID, or not in the basket named): 1"),
+        "{summary}"
+    );
 
     let output = run(&[&xtf, &gpkg, "--json"]);
     assert!(output.status.success());

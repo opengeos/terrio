@@ -28,7 +28,7 @@ pub struct InterlisImport {
     /// References that resolve to no object: the file does not hold the `TID`, or not in the
     /// basket the `BID` names.
     pub dangling: usize,
-    /// Objects of an association with one of its two references missing, which join nothing.
+    /// Objects of an association that lack one or both of its references, which join nothing.
     pub unpaired: usize,
     /// References inside structures, which stay in their JSON values only.
     pub nested: usize,
@@ -85,15 +85,13 @@ fn plan(schemas: &[Layer], index: &Index, report: &mut InterlisImport) -> Vec<Ma
                     ends.entry(fid).or_default()[side] = Some(target);
                 }
             }
+            // The objects with a reference at each end; one with a dangling end is counted above.
+            let both = ends.values().filter(|e| e.iter().all(Option::is_some)).count();
+            report.unpaired += index.objects_in(li as u32) - both;
             let mut groups: BTreeMap<(usize, usize), Vec<(u32, u32)>> = BTreeMap::new();
             for [a, b] in ends.into_values() {
-                match (a, b) {
-                    (Some(Some(a)), Some(Some(b))) => {
-                        groups.entry((a.layer as usize, b.layer as usize)).or_default().push((a.fid + 1, b.fid + 1));
-                    }
-                    // A dangling end is counted above.
-                    (Some(_), Some(_)) => {}
-                    _ => report.unpaired += 1,
+                if let (Some(Some(a)), Some(Some(b))) = (a, b) {
+                    groups.entry((a.layer as usize, b.layer as usize)).or_default().push((a.fid + 1, b.fid + 1));
                 }
             }
             let name = format!("{}__link", schemas[li].name);
@@ -272,6 +270,7 @@ mod tests {
             <M.T.UnitParcel><unit REF="u1"/><parcel REF="a1"/></M.T.UnitParcel>
             <M.T.UnitParcel><unit REF="u1"/><parcel REF="gone"/></M.T.UnitParcel>
             <M.T.UnitParcel><unit REF="u1"/></M.T.UnitParcel>
+            <M.T.UnitParcel/>
             <M.T.One><a REF="p1"/></M.T.One>
             <M.T.Three><a REF="p1"/><b REF="a1"/><c REF="u1"/></M.T.Three>
             </M.T>"#,
@@ -296,7 +295,7 @@ mod tests {
 
     fn check(db: &Db, report: &InterlisImport) {
         let unrelated = vec!["T.One".into(), "T.Three".into()];
-        assert_eq!(*report, InterlisImport { tables: 7, relations: 3, dangling: 3, unpaired: 1, nested: 1, split: 1, unrelated });
+        assert_eq!(*report, InterlisImport { tables: 7, relations: 3, dangling: 3, unpaired: 2, nested: 1, split: 1, unrelated });
         assert_eq!(
             texts(db, "gpkgext_relations", &[1, 3, 5, 6]),
             [
@@ -375,6 +374,19 @@ mod tests {
         assert_eq!((report.relations, report.split), (4, 2));
         let db = Db::new(bytes).unwrap();
         assert_eq!(texts(&db, "gpkgext_relations", &[6]), [["T.L__link__A__A"], ["T.L__link__A__B"], ["U.R__to__T.A"], ["U.R__to__U.A"]]);
+    }
+
+    /// TIDs are unique along the whole transfer (reference manual 3.3.7), whatever the basket.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn xtf_import_refuses_a_tid_repeated_in_two_baskets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let body = r#"<M.T BID="b1"><M.T.A TID="1"/></M.T><M.T BID="b2"><M.T.A TID="1"/></M.T>"#;
+        std::fs::write(path("a.xtf"), transfer(body)).unwrap();
+        let error = import_interlis_gpkg(&path("a.xtf"), &path("a.gpkg"), None).unwrap_err();
+        assert!(error.to_string().contains("identifies two objects"), "{error}");
+        assert!(!dir.path().join("a.gpkg").exists());
     }
 
     #[cfg(not(target_family = "wasm"))]

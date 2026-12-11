@@ -273,6 +273,8 @@ pub(crate) struct Index {
     pub references: Vec<Reference>,
     /// The layers with an object that has a `TID`.
     pub identified: HashSet<u32>,
+    /// The number of objects of each layer.
+    sizes: HashMap<u32, usize>,
     /// The `REF`s inside structures, which stay in their JSON values.
     pub nested: usize,
 }
@@ -290,7 +292,13 @@ impl Index {
         self.objects.get(&r.tid).copied().filter(|t| r.basket.is_none_or(|b| b == t.basket))
     }
 
+    /// The objects of a layer.
+    pub(crate) fn objects_in(&self, layer: u32) -> usize {
+        self.sizes.get(&layer).copied().unwrap_or(0)
+    }
+
     fn add(&mut self, layer: u32, fid: u32, object: &Element, fields: &HashMap<String, usize>) -> Result<()> {
+        *self.sizes.entry(layer).or_default() += 1;
         if let Some(tid) = object.attr("TID") {
             // `BID` on an object is its original basket, when it is not in it.
             let basket = object.attr("BID").map_or(self.basket, |b| self.basket(b));
