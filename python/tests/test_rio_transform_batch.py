@@ -142,9 +142,13 @@ def test_real_places_batch_keeps_gdal_coordinates(data_dir, target):
     rio_valid = warp.transform("EPSG:4326", target, xs, ys)
     for before, after in zip(reference, rio_valid, strict=True):
         np.testing.assert_allclose(after, before, rtol=0, atol=1e-7)
-    xs[500] = np.nan
+    ys_out_of_domain = ys.copy()
+    ys_out_of_domain[500] = 95.0
     with pytest.raises((rasterio_err.CPLE_BaseError, reference_errors.RasterioError)):
-        reference_warp.transform("EPSG:4326", target, xs, ys)
+        reference_warp.transform("EPSG:4326", target, xs, ys_out_of_domain)
+    with pytest.raises(TransformError, match="Point outside of projection domain"):
+        warp.transform("EPSG:4326", target, xs, ys_out_of_domain)
+    xs[500] = np.nan
     with patch.object(
         warp._terrio, "transform_points", wraps=warp._terrio.transform_points
     ) as calls:
