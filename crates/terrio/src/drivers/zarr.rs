@@ -2909,17 +2909,23 @@ fn compressor(name: Option<&str>, co: &[(String, String)], version: Version) -> 
 /// `data` compressed by `codec` at its level (Zstandard above level 4 needs the `libzstd`
 /// feature; without it, `zrip` writes level 4).
 fn compress(codec: &Option<(Codec, u32)>, data: Vec<u8>) -> Result<Vec<u8>> {
-    use std::io::Write;
+    use crate::deflate_compress::{Level, zlib_compress};
+    // ZLIB and GZIP levels are checked to be 1 to 9 ([`compressor`]).
+    let deflate = |level: u32| Level::new(level).map(|l| zlib_compress(&data, l)).ok_or_else(|| bad(format!("Deflate level {level}")));
     Ok(match *codec {
-        Some((Codec::Zlib, level)) => {
-            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(level));
-            e.write_all(&data)?;
-            e.finish()?
-        }
+        Some((Codec::Zlib, level)) => deflate(level)?,
         Some((Codec::Gzip, level)) => {
-            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(level));
-            e.write_all(&data)?;
-            e.finish()?
+            // The zlib stream's Deflate data, in a gzip member (RFC 1952): a header without a
+            // name or time, then the CRC-32 and the size of the data.
+            let z = deflate(level)?;
+            let mut crc = flate2::Crc::new();
+            crc.update(&data);
+            let mut out = Vec::with_capacity(z.len() + 12);
+            out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]);
+            out.extend_from_slice(&z[2..z.len() - 4]);
+            out.extend_from_slice(&crc.sum().to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out
         }
         Some((Codec::Zstd, level)) => crate::zstandard::compress(&data, level as i32).map_err(|e| bad(format!("zstd: {e}")))?,
         _ => data,
@@ -2959,8 +2965,8 @@ struct NewArray<'a> {
     shape: &'a [usize],
     chunks: &'a [usize],
     data_type: DataType,
-    /// The samples, little-endian, row-major.
-    bytes: &'a [u8],
+    /// The samples, row-major.
+    data: Samples<'a>,
     fill: Option<f64>,
     dims: Value,
     attrs: Value,
@@ -2991,8 +2997,7 @@ fn copy_rows(a: &NewArray, idx: &[usize], chunk: &mut [u8]) {
             flat = flat * a.shape[d] + g;
         }
         if inside {
-            let src = (flat * a.shape[last] + x0) * size;
-            chunk[row * row_len * size..][..n * size].copy_from_slice(&a.bytes[src..src + n * size]);
+            put_le(a.data, size, flat * a.shape[last] + x0, &mut chunk[row * row_len * size..][..n * size]);
         }
         for d in (0..last).rev() {
             cidx[d] += 1;
@@ -3002,6 +3007,34 @@ fn copy_rows(a: &NewArray, idx: &[usize], chunk: &mut [u8]) {
             cidx[d] = 0;
         }
     }
+}
+
+/// The samples of an array to write.
+#[derive(Clone, Copy)]
+enum Samples<'a> {
+    /// Little-endian bytes.
+    Le(&'a [u8]),
+    /// A raster's samples, written without an encoded copy of the whole raster.
+    Typed(&'a RasterData),
+}
+
+/// Writes the samples of `data` from sample `start` into `dst`, little-endian, `size` bytes each:
+/// as many as `dst` holds.
+fn put_le(data: Samples, size: usize, start: usize, dst: &mut [u8]) {
+    let data = match data {
+        Samples::Le(b) => return dst.copy_from_slice(&b[start * size..][..dst.len()]),
+        Samples::Typed(t) => t,
+    };
+    macro_rules! put {
+        ($($v:ident),*) => {
+            match data {
+                $(RasterData::$v(v) => {
+                    dst.chunks_exact_mut(size).zip(&v[start..]).for_each(|(d, x)| d.copy_from_slice(&x.to_le_bytes()));
+                })*
+            }
+        };
+    }
+    put!(U8, I8, U16, I16, U32, I32, U64, I64, F32, F64)
 }
 
 /// Writes one array (metadata and chunks), returning its metadata documents by file name.
@@ -3027,14 +3060,16 @@ fn write_array(dir: &Path, a: &NewArray, compressor: &Compressor, version: Versi
             rest /= grid[d];
         }
         let mut chunk = vec![0u8; chunk_len * size];
-        if a.fill.is_some() {
+        // Only a chunk past the array's edge keeps samples of its fill value.
+        let partial = (0..nd).any(|d| (idx[d] + 1) * a.chunks[d] > a.shape[d]);
+        if a.fill.is_some() && partial {
             for c in chunk.chunks_mut(size) {
                 c.copy_from_slice(&fill);
             }
         }
         if nd == 0 {
             // A scalar (0-dimensional) array: its one value.
-            chunk.copy_from_slice(&a.bytes[..size]);
+            put_le(a.data, size, 0, &mut chunk);
         } else {
             copy_rows(a, &idx, &mut chunk);
         }
@@ -3225,18 +3260,9 @@ fn write_level(
         spatial_attrs(r, [yname, xname], &mut attrs);
         attrs["zarr_conventions"] = json!(conventions);
     }
-    let layout = common::Layout {
-        cols: r.cols,
-        rows: r.rows,
-        bands: r.bands,
-        data_type: r.data_type,
-        little_endian: true,
-        interleave: common::Interleave::Bsq,
-        offset: 0,
-        bottom_up: false,
-    };
-    let bytes = common::encode(r, &layout);
-    let array = NewArray { shape: &shape, chunks: &chunks, data_type: r.data_type, bytes: &bytes, fill: nodata, dims, attrs };
+    // Band-major, each band row-major: the array's C order.
+    let array =
+        NewArray { shape: &shape, chunks: &chunks, data_type: r.data_type, data: Samples::Typed(&r.data), fill: nodata, dims, attrs };
     for (file, doc) in write_array(&dir.join(name), &array, compressor, version)? {
         meta.insert(format!("{prefix}{name}/{file}"), doc);
     }
@@ -3263,7 +3289,8 @@ fn write_level(
         } else {
             json!({})
         };
-        let coord = NewArray { shape: &[n], chunks: &[n], data_type: DataType::F64, bytes: &data, fill, dims: json!([dim]), attrs };
+        let coord =
+            NewArray { shape: &[n], chunks: &[n], data_type: DataType::F64, data: Samples::Le(&data), fill, dims: json!([dim]), attrs };
         for (file, doc) in write_array(&dir.join(dim), &coord, &(None, Value::Null), version)? {
             meta.insert(format!("{prefix}{dim}/{file}"), doc);
         }
@@ -3278,7 +3305,15 @@ fn write_level(
         let gt = crate::geo_transform(r);
         gm["GeoTransform"] = json!(gt.iter().map(|v| super::super::ops::vrt::fmt_number(*v)).collect::<Vec<_>>().join(" "));
         let zero = 0i64.to_le_bytes();
-        let var = NewArray { shape: &[], chunks: &[], data_type: DataType::I64, bytes: &zero, fill: Some(0.0), dims: json!([]), attrs: gm };
+        let var = NewArray {
+            shape: &[],
+            chunks: &[],
+            data_type: DataType::I64,
+            data: Samples::Le(&zero),
+            fill: Some(0.0),
+            dims: json!([]),
+            attrs: gm,
+        };
         for (file, doc) in write_array(&dir.join("spatial_ref"), &var, &(None, Value::Null), version)? {
             meta.insert(format!("{prefix}spatial_ref/{file}"), doc);
         }
@@ -3872,6 +3907,45 @@ mod tests {
             let e = write("bad", &[("COMPRESS", "ZSTD"), (key, value)]).unwrap_err();
             assert_eq!(e.to_string(), format!("invalid {key} '{value}' ({range})"));
             assert!(!dir.path().join("bad.zarr").exists());
+        }
+    }
+
+    /// ZLIB and GZIP chunks are standard zlib streams and gzip members (read here by flate2, not
+    /// by terrio's reader); a chunk past the array's edge holds the fill value beyond the edge,
+    /// and the chunks inside hold the samples in C order.
+    #[test]
+    fn deflate_chunks_decode_with_a_standard_decoder_and_edges_hold_the_fill() {
+        use std::io::Read;
+        let (cols, rows) = (300, 260);
+        let values: Vec<u16> = (0..cols * rows).map(|i| (i % 1009) as u16).collect();
+        let r =
+            common::make_raster(cols, rows, 1, RasterData::U16(values.clone()), common::NO_GEOTRANSFORM, CrsInfo::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for codec in ["ZLIB", "GZIP"] {
+            let p = dir.path().join(format!("{codec}.zarr"));
+            write_with(&r, Some(7.0), &p, Some(codec), &[], &[]).unwrap();
+            let chunk = |name: &str| {
+                let raw = std::fs::read(p.join(codec).join(name)).unwrap();
+                let mut out = Vec::new();
+                if codec == "ZLIB" {
+                    flate2::read::ZlibDecoder::new(&raw[..]).read_to_end(&mut out).unwrap();
+                } else {
+                    flate2::read::GzDecoder::new(&raw[..]).read_to_end(&mut out).unwrap();
+                }
+                out.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect::<Vec<u16>>()
+            };
+            let inside = chunk("0.0");
+            assert_eq!(inside.len(), 256 * 256);
+            assert!((0..256).all(|y| inside[y * 256..][..256] == values[y * cols..][..256]), "{codec}");
+            // The corner chunk: rows 256..260 and columns 256..300 are the array's, the rest fill.
+            let edge = chunk("1.1");
+            for y in 0..256 {
+                for x in 0..256 {
+                    let want = if y < rows - 256 && x < cols - 256 { values[(256 + y) * cols + 256 + x] } else { 7 };
+                    assert_eq!(edge[y * 256 + x], want, "{codec} ({y}, {x})");
+                }
+            }
+            assert_eq!(read(&p).unwrap().raster.data_u16().unwrap(), &values[..]);
         }
     }
 
