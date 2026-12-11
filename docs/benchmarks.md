@@ -1351,8 +1351,9 @@ cap GDAL fails eight of the twelve reads of the store of plain chunks (`windows1
 12.8 MiB block cache. Its `translate` copies the array to `geotiff-large`'s tiled DEFLATE GeoTIFF.
 Uncapped, terrio's `convert` took 7.1–7.5 s at 3,840 MB (it reads the whole array), GDAL 6.4 s at
 188 MB from the chunks and 7.1 s at 3,206 MB from the shards, with identical pixels (1,073,741,824
-values); terrio's copy has a geotransform, (0, 1, 0, 65536, 0, -1), where the store and GDAL's copy
-have none. Under a 512 MiB cap terrio refuses both copies (`ResourceLimitError`: a window of the
+values). A known difference, tracked in #1278: terrio gives its copy of the ungeoreferenced store a
+geotransform, (0, 1, 0, 65536, 0, -1) (its origin at twice the height), where GDAL writes none, so
+the comparison reports a geotransform mismatch. Under a 512 MiB cap terrio refuses both copies (`ResourceLimitError`: a window of the
 whole 2 GiB array), and GDAL copies the chunks in 11.8 s at 130 MB and is killed on the shards;
 under 256 MiB GDAL is killed on both.
 
