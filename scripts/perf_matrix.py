@@ -6235,6 +6235,9 @@ def _transmit(n: int, rate: float, continued: bool) -> None:
 
 class _Handler(SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # TCP_NODELAY: the headers and the body go out in separate writes, so with Nagle's algorithm
+    # a small body waits for the client's delayed ACK of the headers (~40 ms on Linux).
+    disable_nagle_algorithm = True
     latency = 0.02
     rate = 0.0  # bytes per second of the shared link; 0 is unlimited
 
