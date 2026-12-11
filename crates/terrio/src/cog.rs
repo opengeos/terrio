@@ -2380,27 +2380,37 @@ impl LazyRaster {
         }
         // With no overview left to copy (`OVERVIEW_COUNT=0`), the COG still records the resampling.
         let count = parsed.overview_count.map_or(all.len(), |n| n.min(all.len()));
-        let own_masks = (0..count).filter(|&i| self.level_has_own_mask(i)).count();
+        let own_mask_flags: Vec<bool> = (0..count).map(|i| self.level_has_own_mask(i)).collect();
+        let own_masks = own_mask_flags.iter().filter(|&&m| m).count();
         let resampling = self.copied_overview_resampling();
         let sizes = all[..count].to_vec();
         // An output replacing the source is read again while it is written, or the source is read
         // whole first: the masks of the overviews cannot be copied with them then.
         let in_place = self.input_paths().is_ok_and(|inputs| crate::ops::strips::overwrites(path, &inputs));
         let by_rows = !in_place && matches!(&self.inner, Inner::Tiff(t) if t.file.is_some() || t.zip.is_some());
-        if own_masks != if self.has_mask() { count } else { 0 } {
+        let expected_own_masks = if self.has_mask() { count } else { 0 };
+        if own_masks != expected_own_masks {
             // GDAL generates the mask pyramid from the whole mask: a local file small enough to be
-            // held is read whole and written with the overviews copied from the file.
+            // held (with its copied overview levels and masks) is read whole and written with the
+            // overviews copied from the file.
             let file = match &self.inner {
                 Inner::Tiff(t) if !in_place && self.sidecar_ovr.is_none() && !self.has_sidecar_mask() => t.file.as_ref(),
                 _ => None,
             };
-            let fits = crate::dataset::fallible::check_raster_buffer(
-                "the raster read whole",
-                self.width(),
-                self.height(),
+            let tile = parsed.tile_size.unwrap_or(512) as usize;
+            let has_base_mask = self.has_mask();
+            let preserve_level_masks = own_masks > 0 || (has_base_mask && self.width() <= tile && self.height() <= tile);
+            let bytes = whole_copy_bytes(
+                (self.width(), self.height()),
                 self.band_count(),
-                self.data_type(),
-            )
+                self.data_type().size_bytes(),
+                has_base_mask,
+                &sizes,
+                |i| if preserve_level_masks { own_mask_flags[i] } else { has_base_mask },
+            );
+            let fits = crate::dataset::fallible::check_usable(bytes, || {
+                "the raster and its copied overviews are too large to hold in memory".into()
+            })
             .is_ok();
             return match file {
                 Some(file) if fits => {
@@ -3617,6 +3627,30 @@ fn read_sidecar_own_mask(m: &mut LazyRaster, window: Window, (lw, lh): (usize, u
         }
     };
     read_sidecar_mask(m, window, m.level_size(level)?).map(Some)
+}
+
+/// Total bytes held in memory when a source and its copied overviews are written whole: the base
+/// raster, its mask when present, and each copied overview level together with its mask when
+/// copied or generated. Returns `None` on overflow.
+fn whole_copy_bytes(
+    base: (usize, usize),
+    bands: usize,
+    sample_size: usize,
+    base_mask: bool,
+    levels: &[(usize, usize)],
+    level_has_mask: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let pixel_bytes = bands.checked_mul(sample_size)?;
+    let level_bytes = |(w, h): (usize, usize), with_mask: bool| -> Option<usize> {
+        let pixels = w.checked_mul(h)?;
+        let per_pixel = pixel_bytes.checked_add(usize::from(with_mask))?;
+        pixels.checked_mul(per_pixel)
+    };
+    let mut total = level_bytes(base, base_mask)?;
+    for (i, &size) in levels.iter().enumerate() {
+        total = total.checked_add(level_bytes(size, level_has_mask(i))?)?;
+    }
+    Some(total)
 }
 
 /// Maps windows exactly as the nearest fallback in read_tiff_mask/read_sidecar_mask does.
@@ -7891,5 +7925,25 @@ mod tests {
             assert!(r.overviews().is_empty());
             assert_eq!(probes, 0, "{key}={val} should not probe .ovr");
         }
+    }
+
+    #[test]
+    fn whole_copy_bytes_counts_base_overviews_and_masks() {
+        // 1024x1024 1-band U16 with base mask and two halved levels whose masks are generated:
+        // base = 1024*1024*(2+1) = 3_145_728
+        // lvl0 =  512*512*(2+1)  =   786_432
+        // lvl1 =  256*256*(2+1)  =   196_608
+        let total = super::whole_copy_bytes((1024, 1024), 1, 2, true, &[(512, 512), (256, 256)], |_| true).unwrap();
+        assert_eq!(total, 1024 * 1024 * 3 + 512 * 512 * 3 + 256 * 256 * 3);
+        let base_only = 1024 * 1024 * 2;
+        assert!(total > base_only);
+
+        // No base mask, only level 0 has an own mask (preserved mask pyramid):
+        let partial = super::whole_copy_bytes((1024, 1024), 3, 1, false, &[(512, 512), (256, 256)], |i| i == 0).unwrap();
+        assert_eq!(partial, 1024 * 1024 * 3 + 512 * 512 * 4 + 256 * 256 * 3);
+
+        // Overflow in either base or overview levels returns None (refused by check_usable).
+        assert_eq!(super::whole_copy_bytes((usize::MAX, 2), 1, 1, false, &[], |_| false), None);
+        assert_eq!(super::whole_copy_bytes((16, 16), 1, 1, true, &[(usize::MAX, 2)], |_| true), None);
     }
 }
