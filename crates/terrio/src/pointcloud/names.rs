@@ -109,13 +109,25 @@ pub fn from_pdal(name: &str) -> String {
     snake_case(name)
 }
 
+/// PDAL's name of a recognized standard terrio dimension (`return_number` is `ReturnNumber`,
+/// `normal_x` is `NormalX`), or `None` for custom dimensions.
+pub(crate) fn standard_to_pdal(name: &str) -> Option<&'static str> {
+    if let Some((p, _)) = LAS_NAMES.iter().find(|(_, t)| *t == name) {
+        return Some(p);
+    }
+    PDAL_NAMES.iter().copied().find(|p| snake_case(p) == name)
+}
+
+/// PDAL's canonical name if `name` matches one of PDAL's non-LAS standard dimensions
+/// case-insensitively (as PDAL's `Dimension::id` matches extra-bytes dimension names).
+pub(crate) fn pdal_standard_ignore_case(name: &str) -> Option<&'static str> {
+    PDAL_NAMES.iter().copied().find(|p| p.eq_ignore_ascii_case(name))
+}
+
 /// PDAL's name of a terrio dimension: `return_number` is `ReturnNumber`, `normal_x` is `NormalX`.
 pub fn to_pdal(name: &str) -> String {
-    if let Some((p, _)) = LAS_NAMES.iter().find(|(_, t)| *t == name) {
-        return (*p).to_string();
-    }
-    if let Some(p) = PDAL_NAMES.iter().find(|p| snake_case(p) == name) {
-        return (*p).to_string();
+    if let Some(p) = standard_to_pdal(name) {
+        return p.to_string();
     }
     name.split('_').map(|w| w.chars().take(1).flat_map(char::to_uppercase).chain(w.chars().skip(1)).collect::<String>()).collect()
 }

@@ -18,6 +18,8 @@ mod catalog;
 mod citygml;
 #[path = "../cityjson.rs"]
 mod cityjson;
+#[path = "../cog_copy_overviews.rs"]
+mod cog_copy_overviews;
 #[path = "../color_table_categories_rat.rs"]
 mod color_table_categories_rat;
 #[path = "../crs_compat.rs"]
@@ -113,6 +115,8 @@ mod pointcloud;
 mod pointcloud_features;
 #[path = "../pointcloud_more.rs"]
 mod pointcloud_more;
+#[path = "../pointcloud_vpc.rs"]
+mod pointcloud_vpc;
 #[path = "../pointcloud_write_filters.rs"]
 mod pointcloud_write_filters;
 #[path = "../processing.rs"]

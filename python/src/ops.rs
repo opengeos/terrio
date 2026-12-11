@@ -210,8 +210,9 @@ fn open_raster<'py>(py: Python<'py>, path: &str, lazy: bool) -> PyResult<Bound<'
 ///         max_x, max_y)`, in the layer's CRS. GeoPackages find them through their R-tree
 ///         index, FlatGeobuf files with a spatial index through it (by range requests when
 ///         remote) and GeoParquet files through their bounding-box columns, without reading the
-///         other features; unindexed FlatGeobuf files and other formats are read whole, then
-///         filtered.
+///         other features; a shapefile at a URL with a `.shx` and a `.qix` is read by range
+///         requests, the `.qix` nodes, then the records found and their `.dbf` rows; unindexed
+///         FlatGeobuf files and other formats are read whole, then filtered.
 ///     options: Driver open options by their GDAL names, as `terrio convert --oo` takes them:
 ///         the CSV options (`X_POSSIBLE_NAMES`, ...), the tile archive options (`ZOOM_LEVEL`,
 ///         ...), the GML options (`SWAP_COORDINATES`, `INVERT_AXIS_ORDER_IF_LAT_LONG`,
@@ -516,10 +517,15 @@ fn write_vector(
 ///         raster, raster creation options (`terrio convert --co`), such as COG
 ///         `OVERVIEW_RESAMPLING`, `RESAMPLING` and `OVERVIEW_COUNT`; for a vector dataset, layer
 ///         creation options (`terrio convert --lco`), such as CSV `GEOMETRY` and `SEPARATOR`.
+///         A COG written from a GeoTIFF with overviews copies them as GDAL's COG driver does
+///         (`OVERVIEWS` `AUTO`, the default, or `FORCE_USE_EXISTING`), at their sizes and with
+///         their pixels and masks; `IGNORE_EXISTING` computes new ones and `NONE` writes none,
+///         and `OVERVIEW_COUNT` keeps the first levels of the source's. Copied overviews take
+///         no resampling.
 ///     cityjson_version: CityJSON output: "1.1" or "2.0" (the default).
 ///     citygml_version: CityGML output: "2.0" or "3.0" (the default).
 ///     citygml_lod0_surface: CityGML 2.0 LoD 0 fallback: "footprint" or "roof-edge".
-///     overview_resampling: The resampling of COG overviews (`"cubic"`, the default, as GDAL's
+///     overview_resampling: The resampling of the COG overviews it computes (`"cubic"`, the default, as GDAL's
 ///         COG driver; `"nearest"`, `"average"`, `"rms"`, `"bilinear"`, `"cubicspline"`,
 ///         `"lanczos"`, `"mode"`; terrio's `"area_matched"` and `"area_matched_mode"`, which keep
 ///         the valid area of a raster with nodata).

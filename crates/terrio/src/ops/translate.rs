@@ -738,7 +738,45 @@ fn write_lazy(
     let streams = matches!(driver, Some(crate::formats::RasterDriver::GTiff | crate::formats::RasterDriver::Cog))
         && !src.is_complex()
         && src.input_paths().is_ok_and(|inputs| !super::strips::overwrites(path, &inputs));
+    // A COG that is the whole source as it is copies the source's overviews, as GDAL's COG driver does
+    // with the dataset `gdal_translate` gives it (without general options: no virtual dataset).
+    let whole_copy =
+        read.whole && read.copy && read.read.bands.iter().copied().eq(1..=src.band_count()) && copies_as_is(o, true, true, overview);
+    let as_is = whole_copy && !src.has_mask();
+    // Translate writes no masks for the overviews of a masked source, which `OVERVIEWS=FORCE_USE_EXISTING`
+    // cannot do without (`AUTO` computes them).
+    let with_none;
+    let options = if whole_copy
+        && src.has_mask()
+        && driver == Some(crate::formats::RasterDriver::Cog)
+        && crate::drivers::gtiff_write::OverviewsMode::from_options(options)?
+            == crate::drivers::gtiff_write::OverviewsMode::ForceUseExisting
+        && !src.overviews().is_empty()
+    {
+        // `OVERVIEW_COUNT=0` (read as the COG writer reads it) asks for no overview, and so no
+        // overview mask: written as `AUTO`, without the warning that the source has none to copy.
+        let count = options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("OVERVIEW_COUNT"));
+        if count.map(|(_, v)| v.trim().parse::<i64>()) != Some(Ok(0)) {
+            return Err(Error::Unsupported(
+                "OVERVIEWS=FORCE_USE_EXISTING cannot write the source's overviews: the masks of its overviews are not copied by this write"
+                    .into(),
+            ));
+        }
+        with_none = crate::RasterWriteOptions {
+            creation_options: [options.creation_options.clone(), vec![("OVERVIEWS".into(), "AUTO".into())]].concat(),
+            ..options.clone()
+        };
+        &with_none
+    } else {
+        options
+    };
     if !streams || !read.by_strips {
+        // Written whole, the overviews are read whole too and written with the raster (an output
+        // that replaces the source reads it before it is written).
+        if as_is && !src.is_complex() {
+            let options = src.with_copied_overviews(path, options)?;
+            return crate::write_raster_dataset(&read.rows(src, 0, oh)?, path, &options);
+        }
         return crate::write_raster_dataset(&read.rows(src, 0, oh)?, path, options);
     }
     // About 64 MB of values per strip, counted as the 8-byte values sources such as VRTs read in;
@@ -749,10 +787,22 @@ fn write_lazy(
     let block = if read.copy { src.row_alignment().filter(|h| start % *h as f64 == 0.0) } else { None };
     let block = super::strips::bounded_alignment(ow, read.read.bands.len(), 8, block);
     let rows = rows_per_strip.unwrap_or_else(|| super::strips::strip_rows(ow, read.read.bands.len(), 8, block)).clamp(1, oh);
+    let copy = if as_is { src.overviews_to_copy_in_rows(path, options)? } else { None };
+    let with_auto;
+    let options = match &copy {
+        Some(copy) => {
+            with_auto = copy.options(options);
+            &with_auto
+        }
+        None => options,
+    };
     let mut first = read.rows(src, 0, rows)?;
     let data = std::mem::replace(&mut first.raster.data, RasterData::new_filled(first.raster.data_type, 0, 0.0));
-    let header = read.header(src, first, oh);
-    let mut out = super::strips::StripWriter::create(&header, path, options)?;
+    let mut header = read.header(src, first, oh);
+    if copy.is_some() {
+        header = src.copy_header(header);
+    }
+    let mut out = super::strips::StripWriter::create_copying(&header, path, options, false, copy.as_ref())?;
     out.write(data, rows)?;
     let rest = (oh - rows).div_ceil(rows);
     super::strips::pipelined(
@@ -764,6 +814,9 @@ fn write_lazy(
         },
         |_, (data, h)| out.write(data, h),
     )?;
+    if let Some(copy) = &copy {
+        src.write_overviews(copy, &mut out, false)?;
+    }
     out.finish()
 }
 

@@ -113,22 +113,13 @@ fn pixel(img: &Image, i: usize, bands: usize, out: &mut [u8]) {
 }
 
 fn encode_png(w: usize, h: usize, channels: usize, data: &[u8]) -> Result<Vec<u8>> {
-    let err = |e: png::EncodingError| Error::InvalidData(format!("PNG tile: {e}"));
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
-        enc.set_color(match channels {
-            1 => png::ColorType::Grayscale,
-            2 => png::ColorType::GrayscaleAlpha,
-            3 => png::ColorType::Rgb,
-            _ => png::ColorType::Rgba,
-        });
-        enc.set_depth(png::BitDepth::Eight);
-        let mut wr = enc.write_header().map_err(err)?;
-        wr.write_image_data(data).map_err(err)?;
-        wr.finish().map_err(err)?;
-    }
-    Ok(out)
+    let color = match channels {
+        1 => png::ColorType::Grayscale,
+        2 => png::ColorType::GrayscaleAlpha,
+        3 => png::ColorType::Rgb,
+        _ => png::ColorType::Rgba,
+    };
+    crate::drivers::png::encode_png_bytes(w, h, color, png::BitDepth::Eight, data, |e| Error::InvalidData(format!("PNG tile: {e}")))
 }
 
 fn encode_jpeg(w: usize, h: usize, channels: usize, data: &[u8], quality: u8) -> Result<Vec<u8>> {

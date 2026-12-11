@@ -32,6 +32,8 @@ And:
   rasters and polygons made from the points) on autzen_trim.las; `hexbin` (the dense hexagons
   and their counts, the boundary's polygons, holes, area and symmetric difference with PDAL's,
   smoothed and not, needs shapely) on autzen_trim.las and a crop of it;
+- VPC: `terrio vpc build` of each file with a CRS compared with `pdal_wrench build_vpc`
+  (footprints, extents, point count, date and dimensions; skipped without `pdal_wrench`);
 - interpolated grids: `linear` and `nearest` compared with `gdal_grid -a linear` and
   `-a nearest`.
 
@@ -62,6 +64,7 @@ from pdal_reference import ept_codec_available, run_pipeline
 
 PDAL = shutil.which("pdal")
 GDAL_GRID = shutil.which("gdal_grid")
+PDAL_WRENCH = shutil.which("pdal_wrench")
 # Files that laspy and PDAL cannot read, and another file of the same points.
 SAME_POINTS = {"simple-laszip-compressor-version-1.2r0.laz": "simple.laz"}
 STANDARD = {
@@ -1175,6 +1178,63 @@ def compare_interpolation(path: Path, tmp: Path) -> None:
             print(f"ok   {name} [within tolerance: {n} of {diff.size} cells differ ({pct:.3f}% identical)]")
 
 
+def numbers(value) -> list[float]:
+    """The numbers of a nested list, in order.
+
+    Args:
+        value: A number or a list of values.
+
+    Returns:
+        list[float]: The numbers.
+    """
+    return [n for v in value for n in numbers(v)] if isinstance(value, list) else [value]
+
+
+def compare_vpc(path: Path, tmp: Path) -> None:
+    """Compares the VPC terrio builds of a file with pdal_wrench's.
+
+    Native coordinates are compared to 1e-3 and WGS 84 ones to 1e-6: wrench writes fewer digits.
+    The links and the CRS text are
+    not compared; terrio's link must start with `./`, as QGIS needs.
+
+    Args:
+        path: The file.
+        tmp: The directory to write in.
+    """
+    if not PDAL_WRENCH or not terrio.info(str(path)).get("crs"):
+        return
+    # Beside each other and on the file's drive, so that both write relative links.
+    tile = tmp / path.name
+    shutil.copy(path, tile)
+    theirs, ours = tmp / "wrench.vpc", tmp / "terrio.vpc"
+    wrench = subprocess.run([PDAL_WRENCH, "build_vpc", f"--output={theirs}", str(tile)], capture_output=True, text=True)
+    mine = subprocess.run([sys.executable, "-m", "terrio", "vpc", "build", str(tile), "-o", str(ours)], capture_output=True, text=True)
+    if wrench.returncode != 0 or not theirs.exists() or mine.returncode != 0:
+        report(f"vpc {path.name}", False, (wrench.stderr + mine.stderr).strip())
+        return
+    a, b = (json.loads(p.read_text())["features"][0] for p in (theirs, ours))
+    bad = []
+    for key in ("bbox", "geometry", "proj:bbox", "proj:geometry"):
+        x, y = (f["properties"][key] if key.startswith("proj:") else f[key] for f in (a, b))
+        x, y = (v["coordinates"] if isinstance(v, dict) else v for v in (x, y))
+        x, y = numbers(x), numbers(y)
+        if len(x) != len(y) or not np.allclose(x, y, rtol=0, atol=1e-3 if key.startswith("proj:") else 1e-6):
+            bad.append(key)
+    p, q = a["properties"], b["properties"]
+    # A header without a year has no date: wrench writes year 0, terrio 1970.
+    if p["datetime"] != q["datetime"] and not p["datetime"].startswith("0000"):
+        bad.append("datetime")
+    if p["pc:count"] != q["pc:count"]:
+        bad.append("pc:count")
+    if p["pc:schemas"] != q["pc:schemas"]:
+        bad.append("pc:schemas")
+    if not b["assets"]["data"]["href"].startswith("./"):
+        bad.append("href")
+    report(f"vpc {path.name}", not bad, ", ".join(bad) + " differ")
+    for p in (tile, theirs, ours):
+        p.unlink()
+
+
 def main() -> None:
     """Runs the comparisons on the files under the directory given on the command line."""
     ap = argparse.ArgumentParser(description="Compares terrio's point clouds with laspy's, PDAL's and GDAL's.")
@@ -1194,6 +1254,11 @@ def main() -> None:
         for path in files:
             if path.name.endswith(".copc.laz"):
                 compare_copc(path)
+        vpc = tmp / "vpc"
+        vpc.mkdir()
+        for path in files:
+            if path.stat().st_size < 20_000_000:
+                compare_vpc(path, vpc)
         compare_grid(root / "autzen_trim.laz", tmp, 2.0)
         compare_grid(root / "simple.laz", tmp, 7.5)
         # NAD83 sources go to NAD83 targets: whether PROJ shifts NAD83 to WGS 84 depends on the

@@ -43,6 +43,7 @@ mod ply;
 mod read;
 mod values;
 pub mod vector;
+mod vpc;
 pub mod waveform;
 mod write;
 
@@ -53,6 +54,7 @@ pub use ept_append::{EptAppender, append_points};
 pub use las::{ExtraBytes, LasHeader, Vlr, standard_value_type};
 pub use read::{DEFAULT_CHUNK_POINTS, PointChunks, PointCloudReader, open_points, open_points_bytes, open_points_sparse};
 pub use values::{Dimension, ValueType, Values};
+pub use vpc::build_vpc;
 pub use waveform::{WavePacketDescriptor, Waveform};
 pub use write::{PlyEncoding, PointFormat, PointWriteOptions, PointWriter, from_dimensions, write_points, write_points_bytes};
 

@@ -345,7 +345,11 @@ resolution levels; mixed component precisions and palette-expanded pixels remain
 conservative when no single stored width describes them.
 Implicit inheritance is omitted when nodata cannot fit the stored domain. A COG copy
 carrying wider source overviews uses their widest stored width by default; an explicit
-narrower width is refused when copied descendant overview values would be clipped.
+narrower width is refused when copied descendant overview values would be clipped, in a COG
+written with the raster read whole (`LazyRaster::write` over the source file or from a remote or
+in-memory source, or the options of `LazyRaster::with_copied_overviews`). A COG written by `convert`, `translate` or `LazyRaster::write` to
+another file copies overviews a strip at a time and clips their values with the full-resolution
+image's warning instead.
 The selected level becomes ordinary output input and follows the same explicit-width
 clipping policy as the full-resolution image. Bilevel clipping
 is silent, as in GDAL 3.13.3; wider packed domains report a clipping warning, including
@@ -832,6 +836,7 @@ terrio convert 'STACTA:"https://example.com/pyramid/stacta.json":bands' preview.
 | GeoJSON | GeoJSON | ✓ | ✓ | geojson, json |
 | CityJSON | CityJSON 1.1 and 2.0 (flat XYZ view) | ✓ | ✓ | city.json, cityjson, json (by content) |
 | CityGML | CityGML 2.0 and 3.0 (flat XYZ view) | ✓ | ✓ | citygml, gml/xml (by content) |
+| INTERLIS | INTERLIS 2.3 transfer files (XTF), one layer per class, read without the `.ili` model | ✓ | — | xtf (by content) |
 | WFS | Read-only WFS 1.0, 1.1 and 2.0 services | ✓ | — | WFS: endpoint or GetCapabilities URL |
 | OAPIF | Read-only OGC API Features services | ✓ | — | OAPIF: service, collections or items URL |
 | ESRIJSON | JSON of ArcGIS feature-service queries, from files and URLs | ✓ | — | json (by content), query URLs |
@@ -1148,6 +1153,27 @@ that GDAL rejects: their declared type is retained, so referenced `xs:string`
 values `1, 2` remain a string list where GDAL instead infers an integer list after
 discarding that schema. Declared scalar strings retain their whitespace according
 to the schema's whitespace facet, as before; GDAL removes leading whitespace.
+
+### INTERLIS
+
+The `INTERLIS` reader takes INTERLIS 2.3 transfer files (XTF) in UTF-8, by
+`.xtf` or by a `TRANSFER` root in the 2.3 namespace, without their `.ili` model.
+Each class or association is a layer named `Topic.Class`, with `TID` first.
+Simple values are text; a reference is the identifier, or an object when it has a
+`BID`, an `ORDER_POS` or association attributes; structures, `BAG` and `LIST`
+are always a JSON array of `{"Model.Struct": {...}}`. The first geometry
+attribute of a class supplies the layer's geometry (Point for one `COORD`,
+MultiPoint for several, MultiLineString, MultiPolygon, or GeometryCollection
+when kinds mix); without the model, layers have no declared geometry type
+(features in one layer may mix types) and no CRS. `ARC`
+segments, `XMLBLBOX`, one-dimensional coordinates and incremental transfers are
+errors. Model validation is not done.
+
+A file is held in memory whole. Input already in memory is limited to 256 MiB; a
+file read from its path, including the local copy of a remote one, is not capped
+by size, but is refused up front when the system cannot grant about three times
+its size, because municipal exchange files exceed 1 GB (about 3.3 GB of memory
+for 1.26 GB). Don't open files from untrusted sources without a memory limit.
 
 ### CityGML
 

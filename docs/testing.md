@@ -207,7 +207,15 @@ its parsing reason and caller-visible name. The native regression is
 `python/tests/test_crs_input_safety.py` checks that Python CRS strings and dataset
 metadata cannot implicitly read a host file. Literal EPSG/WKT/PROJ definitions
 remain supported; trusted Rust and CLI file parsing has separate coverage in
-`crates/terrio-crs/tests/definition_files.rs`.
+`crates/terrio-crs/tests/definition_files.rs`. A stored definition whose `init` names
+a file (`+init=FILE:KEY` in a `.prj` or a GeoParquet `crs`, or as a JSON object of PROJ
+parameters) is exported without a CRS through the Arrow stream, `to_geopandas` and
+`terrio.pyogrio`, and is never given to pyproj, whose PROJ would open the file: the test
+names a pipe that another process answers and counts its opens. `+init=epsg:<code>` keeps
+its CRS. Without pyproj, the Arrow stream does not pass such a definition on either. The
+xarray accessor's CRS from CF grid-mapping attributes, read through pyproj for CF names and
+for a `spatial_ref` or `crs_wkt` terrio refuses, gives no CRS for such a value either, without
+opening the file.
 
 `python/tests/test_input_container_safety.py` checks archive provenance, rooted
 and escaping Zarr keys, normalized key collisions, and closed VRT source maps.
@@ -223,6 +231,17 @@ check formatted Python exception chains and native sidecar/directory failures
 for private extraction paths. Named malformed CRS and MIF-header refusals remain
 terminal under the optional GDAL fallback.
 
+The Python tests of `driver=` lists include a derived one,
+`test_a_driver_list_takes_a_dataset_only_for_the_driver_it_opens_with`: it gives each raster
+dataset terrio writes (a file with the files beside it, or a directory) and an ERDAS Imagine file
+the name of every raster driver, as local files and as zip archive members, and checks that
+`terrio.check_drivers(path, [driver])` lets a dataset through only when
+`DatasetReader(path, driver=[driver])` and `terrio.open_raster` open it with that driver. The
+check knows the formats the readers find whatever the name: an Imagine file by its header, an
+ENVI or EHdr data file by the header beside it, an SRTM tile by its name and size and a Zarr
+store by its metadata files, in an archive's member as in the copy the readers extract. The
+native regressions are `cargo test -p terrio --lib -- a_format_a_reader_takes_whatever_its_name_is_identified_by_its_content an_archive_member_is_identified_as_its_extracted_copy_is`.
+
 `python/tests/test_diagnostic_url_safety.py` uses a loopback range server and fake
 credentials to check exceptions, multilayer warnings, notebook display logs, and
 CLI stderr. It checks custom authentication parameter names as well as signed URL
@@ -234,6 +253,10 @@ such as "unexpected token" remain intact when no credential parameter is present
 The same policy applies to schemeless `#` fragments. Bare schemeless suffixes
 without a `name=value` credential parameter remain literal filenames or keys;
 queries and fragments of locations with a URL scheme are always redacted.
+A JPEG 2000 file and a GRIB2 file cut short, read lazily through `terrio.rio.open`,
+`terrio.open_raster(..., lazy=True)` and `terrio.info`, fail in their decoders, whose
+errors name the file without its query; the whole exception chain is checked. The native
+regressions are `cargo test -p terrio --lib the_error_of_a_remote_file_names_it_without_its_query`.
 
 ## Configuration alias precedence
 
@@ -468,6 +491,29 @@ sizes, nodata and a metadata item must be GDAL's. Samples must be exact for DEFL
 LZW. LERC levels must lie within `MAX_Z_ERROR` plus one Float32 spacing of the supplied
 values (the decoded sample's rounding; GDAL's own levels need the same allowance), with nodata
 pixels exact; the two LERC encoders' bytes are not compared.
+
+## COG copies of source overviews
+
+`python scripts/conformance.py DATA --only cog-copy-overviews --strict` runs
+`scripts/compare_cog_copy_overviews_with_gdal.py` (osgeo, GDAL 3.13.3). Each of its 15 cases
+builds a GeoTIFF with GDAL (overviews at `gdaladdo`'s sizes, factors 3 and 9, more levels than a
+COG computes, a per-dataset mask with masks of its own at every level or written after the
+overviews, an external `.ovr`, none at all) and converts it to a COG with GDAL's COG driver and with terrio's `convert` and
+`Raster.write`, with `OVERVIEWS` left at `AUTO` or set to `FORCE_USE_EXISTING`,
+`IGNORE_EXISTING` or `NONE`, and `OVERVIEW_COUNT`. The number and sizes of the levels, every
+sample of every band at every level, every level's mask, nodata, geotransform, CRS, the COG's
+`IMAGE_STRUCTURE` and the `RESAMPLING` of the first overview of band 1 are exactly GDAL's, and so
+is the dataset metadata of `convert`'s output and of `Raster.write`'s when it copies overviews
+(a lazy `Raster.write` of a source with none leaves the dataset's metadata items out, which the
+comparison does not check). The `INTERLEAVE` of a band-interleaved source is not compared (terrio writes pixel
+interleaved COGs; GDAL keeps the source's when the call gives no `COMPRESS`).
+
+On the matrix fixtures (`~/.cache/terrio-bench/matrix/geotiff`) the 16 GeoTIFFs with overviews,
+converted with default options, have every overview level (and the full-resolution image) equal
+to `gdal_translate -of COG`'s, where terrio used to compute cubic overviews (5,418,546 of
+22,282,240 overview values of `u16_deflate_p2` differed, by up to 156). Nodata, georeferencing,
+metadata and `IMAGE_STRUCTURE` match too, but for the `INTERLEAVE` of the two band-interleaved
+fixtures (see above).
 
 ## TIFF block metadata
 

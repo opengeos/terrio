@@ -432,6 +432,8 @@ enum Command {
     /// expressions, assignments, tiles, normals, clusters, sampling, covariance features, outlier
     /// factors, raster values and polygon attributes.
     Filter(cmd::filter::Args),
+    /// Build virtual point clouds (.vpc) from point cloud tiles.
+    Vpc(cmd::vpc::Args),
     /// Manage local, in-memory, cloud and archive files.
     ///
     /// Works on local, in-memory (/vsimem/), cloud (S3, GCS, Azure), HTTP and archive (zip, tar)
@@ -663,6 +665,7 @@ fn run_on_this_thread(args: Vec<OsString>, terrio: Option<Vec<OsString>>, on_thr
         Command::VectorGrid(a) => cmd::vector_grid::run(a),
         Command::Lineref(a) => cmd::lineref::run(a),
         Command::Filter(a) => cmd::filter::run(a),
+        Command::Vpc(a) => cmd::vpc::run(a),
         Command::Vsi(a) => cmd::vsi::run(a),
         Command::Mcp => serve_mcp(terrio, threads),
         Command::Ui(a) => serve_ui(a, terrio, threads),
