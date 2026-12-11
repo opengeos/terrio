@@ -47,7 +47,7 @@ use crate::{Error, Result};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufWriter, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
 use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
@@ -119,7 +119,7 @@ fn open(path: &str) -> Result<(std::io::BufReader<std::fs::File>, u64)> {
 }
 
 fn whole<R: BufRead>(input: R) -> Result<Vec<Layer>> {
-    Ok(scan(input, None)?.into_iter().map(Collected::into_layer).collect())
+    Ok(scan(input, None, None)?.into_iter().map(Collected::into_layer).collect())
 }
 
 /// Reads the layers of an XTF held in memory, which may come from anywhere: it is refused over the
@@ -185,6 +185,13 @@ impl Collected {
         i
     }
 
+    fn len(&self) -> u64 {
+        match &self.rows {
+            Rows::Memory(rows) => rows.len() as u64,
+            Rows::Spool { count, .. } => *count,
+        }
+    }
+
     fn push(&mut self, row: Row) -> Result<()> {
         match &mut self.rows {
             Rows::Memory(rows) => rows.push(row),
@@ -227,10 +234,96 @@ fn feature(fid: u64, (parts, values): Row, fields: &[(String, bool)]) -> Feature
 }
 
 /// A layer of a file read as a stream.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(crate) struct LayerStream {
     /// The layer, without features.
     pub layer: Layer,
     pub features: Features,
+    /// Whether a feature has a geometry.
+    pub spatial: bool,
+}
+
+/// Where an object is: its layer, its feature id and its basket.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+#[derive(Clone, Copy)]
+pub(crate) struct Target {
+    pub layer: u32,
+    pub fid: u32,
+    basket: u32,
+}
+
+/// A `REF` that a child element of an object holds.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+pub(crate) struct Reference {
+    pub layer: u32,
+    pub field: u32,
+    pub fid: u32,
+    tid: Box<str>,
+    basket: Option<u32>,
+}
+
+/// The objects and references of a transfer, gathered while it is read. Its memory grows with the
+/// number of objects and references.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+#[derive(Default)]
+pub(crate) struct Index {
+    /// The number of each basket identifier, and that of the basket being read.
+    baskets: HashMap<String, u32>,
+    basket: u32,
+    objects: HashMap<Box<str>, Target>,
+    pub references: Vec<Reference>,
+    /// The layers with an object that has a `TID`.
+    pub identified: HashSet<u32>,
+    /// The number of objects of each layer.
+    sizes: HashMap<u32, usize>,
+    /// The `REF`s inside structures, which stay in their JSON values.
+    pub nested: usize,
+}
+
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+impl Index {
+    fn basket_id(&mut self, bid: &str) -> u32 {
+        let next = self.baskets.len() as u32;
+        *self.baskets.entry(bid.to_string()).or_insert(next)
+    }
+
+    /// The object a reference points to; `None` when the file does not hold it. A `BID` names the
+    /// basket of that object (manual 3.3.9), which may be outside the transfer.
+    pub(crate) fn target(&self, r: &Reference) -> Option<Target> {
+        self.objects.get(&r.tid).copied().filter(|t| r.basket.is_none_or(|b| b == t.basket))
+    }
+
+    /// The objects of a layer.
+    pub(crate) fn objects_in(&self, layer: u32) -> usize {
+        self.sizes.get(&layer).copied().unwrap_or(0)
+    }
+
+    fn add(&mut self, layer: u32, fid: u32, object: &Element, fields: &HashMap<String, usize>) -> Result<()> {
+        *self.sizes.entry(layer).or_default() += 1;
+        if let Some(tid) = object.attr("TID") {
+            // `BID` on an object is its original basket, when it is not in it.
+            let basket = object.attr("BID").map_or(self.basket, |b| self.basket_id(b));
+            // Unique along the whole transfer, baskets included (reference manual 3.3.7).
+            if self.objects.insert(tid.into(), Target { layer, fid, basket }).is_some() {
+                return Err(invalid(format!("the TID {tid} identifies two objects")));
+            }
+            self.identified.insert(layer);
+        }
+        for child in &object.children {
+            if let Some(tid) = child.attr("REF")
+                && let Some(&field) = fields.get(&child.name)
+            {
+                let basket = child.attr("BID").map(|b| self.basket_id(b));
+                self.references.push(Reference { layer, field: field as u32, fid, tid: tid.into(), basket });
+            }
+            self.nested += child.children.iter().map(count_references).sum::<usize>();
+        }
+        Ok(())
+    }
+}
+
+fn count_references(e: &Element) -> usize {
+    usize::from(e.attr("REF").is_some()) + e.children.iter().map(count_references).sum::<usize>()
 }
 
 /// The temporary file of a layer, which every reader of it shares.
@@ -301,7 +394,26 @@ const MAX_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
 /// Reads an XTF file once and returns its layers as streams.
 pub(crate) fn open_stream(path: &str) -> Result<Vec<LayerStream>> {
     let (reader, _) = open(path)?;
-    streams(scan(reader, Some(MAX_OBJECT_BYTES))?)
+    streams(scan(reader, Some(MAX_OBJECT_BYTES), None)?)
+}
+
+/// [`open_stream`], with the objects and references of the file.
+#[cfg_attr(not(all(feature = "sqlite", not(all(target_arch = "wasm32", target_os = "unknown")))), allow(dead_code))]
+pub(crate) fn open_indexed(path: &str) -> Result<(Vec<LayerStream>, Index)> {
+    let (reader, _) = open(path)?;
+    let mut index = Index::default();
+    let layers = streams(scan(reader, Some(MAX_OBJECT_BYTES), Some(&mut index))?)?;
+    Ok((layers, index))
+}
+
+/// [`read_bytes`], with the objects and references of the file.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+pub(crate) fn read_indexed(bytes: &[u8]) -> Result<(Vec<Layer>, Index)> {
+    check_size(bytes.len())?;
+    reserve(bytes.len() as u64)?;
+    let mut index = Index::default();
+    let layers = scan(bytes, None, Some(&mut index))?.into_iter().map(Collected::into_layer).collect();
+    Ok((layers, index))
 }
 
 fn streams(collected: Vec<Collected>) -> Result<Vec<LayerStream>> {
@@ -309,11 +421,12 @@ fn streams(collected: Vec<Collected>) -> Result<Vec<LayerStream>> {
         .into_iter()
         .map(|c| {
             let layer = c.schema();
+            let spatial = c.geometry.is_some();
             let Rows::Spool { out, count } = c.rows else {
                 return Err(invalid("the layer was not spooled"));
             };
             let file = out.into_inner().map_err(|e| e.into_error())?;
-            Ok(LayerStream { layer, features: Features::new(Arc::new(Mutex::new(file)), c.fields.into(), count) })
+            Ok(LayerStream { layer, features: Features::new(Arc::new(Mutex::new(file)), c.fields.into(), count), spatial })
         })
         .collect()
 }
@@ -417,7 +530,7 @@ fn read_row(r: &mut impl Read) -> Result<Row> {
 
 /// Collects the layers of a transfer. With `spool`, the rows go to temporary files, and an object
 /// may not be larger than that many bytes.
-fn scan<R: BufRead>(mut input: R, spool: Option<u64>) -> Result<Vec<Collected>> {
+fn scan<R: BufRead>(mut input: R, spool: Option<u64>, mut index: Option<&mut Index>) -> Result<Vec<Collected>> {
     if input.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
         input.consume(3);
     }
@@ -488,6 +601,9 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>) -> Result<Vec<Collected>> 
                     if basket.attr("KIND") == Some("UPDATE") {
                         return Err(incremental());
                     }
+                    if let Some(index) = &mut index {
+                        index.basket = index.basket_id(basket.attr("BID").unwrap_or_default());
+                    }
                 }
                 if in_data && depth >= 3 {
                     if open.is_empty() {
@@ -516,7 +632,7 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>) -> Result<Vec<Collected>> 
                 let element = xml::element(e, true)?;
                 match open.last_mut() {
                     Some(parent) => parent.children.push(element),
-                    None => add_object(&mut layers, &mut by_name, &element, spool.is_some())?,
+                    None => add_object(&mut layers, &mut by_name, &element, spool.is_some(), index.as_deref_mut())?,
                 }
             }
             Event::End(_) => {
@@ -529,7 +645,7 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>) -> Result<Vec<Collected>> 
                     let element = open.pop().ok_or_else(|| invalid("unbalanced elements"))?;
                     match open.last_mut() {
                         Some(parent) => parent.children.push(element),
-                        None => add_object(&mut layers, &mut by_name, &element, spool.is_some())?,
+                        None => add_object(&mut layers, &mut by_name, &element, spool.is_some(), index.as_deref_mut())?,
                     }
                 }
             }
@@ -559,7 +675,13 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>) -> Result<Vec<Collected>> 
 }
 
 /// Adds an object (`Model.Topic.Class`) to the layer of its class.
-fn add_object(layers: &mut Vec<Collected>, by_name: &mut HashMap<String, usize>, object: &Element, spool: bool) -> Result<()> {
+fn add_object(
+    layers: &mut Vec<Collected>,
+    by_name: &mut HashMap<String, usize>,
+    object: &Element,
+    spool: bool,
+    index: Option<&mut Index>,
+) -> Result<()> {
     if matches!(object.name.as_str(), "DELETE" | "SETORDERPOS") || object.attr("OPERATION").is_some_and(|o| o != "INSERT") {
         return Err(incremental());
     }
@@ -598,6 +720,14 @@ fn add_object(layers: &mut Vec<Collected>, by_name: &mut HashMap<String, usize>,
             Value::String(v) => values.push((layer.field(&name, false), v, false)),
             v => values.push((layer.field(&name, true), v.to_string(), true)),
         }
+    }
+    if let Some(index) = index {
+        // Below the maximum, as the `fid` written is one more.
+        let fid = u32::try_from(layer.len())
+            .ok()
+            .filter(|&n| n < u32::MAX)
+            .ok_or_else(|| Error::ResourceLimit("INTERLIS: a class has over 4 billion objects".into()))?;
+        index.add(at as u32, fid, object, &layer.index)?;
     }
     layer.push((geometry_parts, values))
 }
@@ -876,7 +1006,7 @@ mod tests {
     /// Reads whole and as a stream, which must give the same layers or the same error.
     fn parse(bytes: &[u8]) -> Result<Vec<Layer>> {
         let whole_read = whole(bytes);
-        let spooled = scan(bytes, Some(u64::MAX)).and_then(streams);
+        let spooled = scan(bytes, Some(u64::MAX), None).and_then(streams);
         match (&whole_read, spooled) {
             (Ok(layers), Ok(spooled)) => {
                 assert_eq!(layers.len(), spooled.len());
@@ -912,18 +1042,18 @@ mod tests {
     fn xtf_stream_refuses_an_object_over_the_limit() {
         let obj = r#"<M.T.A TID="1"><N>0123456789</N></M.T.A>"#;
         let xtf = data(obj);
-        assert!(scan(xtf.as_bytes(), Some(obj.len() as u64)).is_ok());
-        assert!(matches!(scan(xtf.as_bytes(), Some(obj.len() as u64 - 1)), Err(Error::ResourceLimit(_))));
+        assert!(scan(xtf.as_bytes(), Some(obj.len() as u64), None).is_ok());
+        assert!(matches!(scan(xtf.as_bytes(), Some(obj.len() as u64 - 1), None), Err(Error::ResourceLimit(_))));
 
         // Opening tags and self-closing objects count toward the limit too.
         let wide_open = format!(r#"<M.T.A TID="{}"><N>x</N></M.T.A>"#, "a".repeat(64));
         let open_only = format!(r#"<M.T.A TID="{}">"#, "a".repeat(64));
-        assert!(scan(data(&wide_open).as_bytes(), Some(wide_open.len() as u64)).is_ok());
-        assert!(matches!(scan(data(&wide_open).as_bytes(), Some(open_only.len() as u64 - 1)), Err(Error::ResourceLimit(_))));
+        assert!(scan(data(&wide_open).as_bytes(), Some(wide_open.len() as u64), None).is_ok());
+        assert!(matches!(scan(data(&wide_open).as_bytes(), Some(open_only.len() as u64 - 1), None), Err(Error::ResourceLimit(_))));
 
         let empty = format!(r#"<M.T.A TID="{}"/>"#, "a".repeat(64));
-        assert!(scan(data(&empty).as_bytes(), Some(empty.len() as u64)).is_ok());
-        assert!(matches!(scan(data(&empty).as_bytes(), Some(empty.len() as u64 - 1)), Err(Error::ResourceLimit(_))));
+        assert!(scan(data(&empty).as_bytes(), Some(empty.len() as u64), None).is_ok());
+        assert!(matches!(scan(data(&empty).as_bytes(), Some(empty.len() as u64 - 1), None), Err(Error::ResourceLimit(_))));
     }
 
     #[test]
@@ -937,7 +1067,7 @@ mod tests {
             wide.push_str(&format!(r#"<M.T.A TID="{j}"/>"#));
         }
         let xtf = data(&wide);
-        let mut layer = streams(scan(xtf.as_bytes(), Some(MAX_OBJECT_BYTES)).unwrap()).unwrap().remove(0);
+        let mut layer = streams(scan(xtf.as_bytes(), Some(MAX_OBJECT_BYTES), None).unwrap()).unwrap().remove(0);
         let field_count = layer.layer.schema.fields().len();
         assert_eq!(field_count, 201);
         let per_feature = std::mem::size_of::<Feature>() + field_count * std::mem::size_of::<FieldValue>();

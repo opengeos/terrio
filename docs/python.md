@@ -1105,6 +1105,10 @@ must agree; data pages are not validated. See [CLI supported scope](cli.md#parqu
 leaving the input unchanged. Both preserve encoded table/index records and schema SQL.
 See [supported scope and storage safety](cli.md#geopackage-repacking).
 
+`import_interlis_gpkg(src, dst, *, epsg=None)` imports an INTERLIS 2.3 (XTF) file as a GeoPackage
+with its relations and returns the counts of what was written and left unrelated. See
+[INTERLIS import](cli.md#interlis-import).
+
 ## COG validation
 
 ```python

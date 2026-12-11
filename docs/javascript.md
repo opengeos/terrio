@@ -854,6 +854,10 @@ See [CLI supported scope](cli.md#parquet-metadata-files); no data pages are vali
 Read the in-memory result with `vsiRead(path)`. Encoded records, indexes, rowids and schema SQL
 are retained. See [supported scope](cli.md#geopackage-repacking).
 
+`importInterlisGpkg(bytes, epsg)` imports INTERLIS 2.3 (XTF) bytes, up to 256 MiB, and returns
+`{ data, report }`: the bytes of a GeoPackage with its relations, and the counts of what was
+written and left unrelated. See [INTERLIS import](cli.md#interlis-import).
+
 ## GeoPackage validation
 
 ```javascript

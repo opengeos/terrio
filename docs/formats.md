@@ -1171,7 +1171,8 @@ MultiPoint for several, MultiLineString, MultiPolygon, or GeometryCollection
 when kinds mix); without the model, layers have no declared geometry type
 (features in one layer may mix types) and no CRS. `ARC`
 segments, `XMLBLBOX`, one-dimensional coordinates and incremental transfers are
-errors. Model validation is not done.
+errors. Model validation is not done. To keep the references as GeoPackage
+relations, use [`terrio interlis-import`](cli.md#interlis-import).
 
 `terrio convert` and `open_layers` read a local file as a stream: one pass spools
 the objects of each class to a temporary file, from which each layer is read in
