@@ -2441,7 +2441,9 @@ terrio proximity INPUT OUTPUT [--values 1,2] [--distunits PIXEL|GEO] [--maxdist 
 
 `--srcband`, `--nodata` (the value of pixels beyond `--maxdist`, 65535 by default),
 `--use-input-nodata`, `--fixed-buf-val`, `--ot` (Float32 by default). Targets are the non-zero
-pixels unless `--values` lists them.
+pixels unless `--values` lists them. `--distunits GEO` computes georeferenced Euclidean distances
+across both axes (including non-square and rotated pixels), rather than scaling by pixel width
+alone as GDAL does.
 
 ## clean-collar and nearblack
 
