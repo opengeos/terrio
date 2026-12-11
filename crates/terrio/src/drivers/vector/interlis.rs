@@ -281,7 +281,7 @@ pub(crate) struct Index {
 
 #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 impl Index {
-    fn basket(&mut self, bid: &str) -> u32 {
+    fn basket_id(&mut self, bid: &str) -> u32 {
         let next = self.baskets.len() as u32;
         *self.baskets.entry(bid.to_string()).or_insert(next)
     }
@@ -301,7 +301,7 @@ impl Index {
         *self.sizes.entry(layer).or_default() += 1;
         if let Some(tid) = object.attr("TID") {
             // `BID` on an object is its original basket, when it is not in it.
-            let basket = object.attr("BID").map_or(self.basket, |b| self.basket(b));
+            let basket = object.attr("BID").map_or(self.basket, |b| self.basket_id(b));
             // Unique along the whole transfer, baskets included (reference manual 3.3.7).
             if self.objects.insert(tid.into(), Target { layer, fid, basket }).is_some() {
                 return Err(invalid(format!("the TID {tid} identifies two objects")));
@@ -312,7 +312,7 @@ impl Index {
             if let Some(tid) = child.attr("REF")
                 && let Some(&field) = fields.get(&child.name)
             {
-                let basket = child.attr("BID").map(|b| self.basket(b));
+                let basket = child.attr("BID").map(|b| self.basket_id(b));
                 self.references.push(Reference { layer, field: field as u32, fid, tid: tid.into(), basket });
             }
             self.nested += child.children.iter().map(count_references).sum::<usize>();
@@ -601,7 +601,7 @@ fn scan<R: BufRead>(mut input: R, spool: Option<u64>, mut index: Option<&mut Ind
                         return Err(incremental());
                     }
                     if let Some(index) = &mut index {
-                        index.basket = index.basket(basket.attr("BID").unwrap_or_default());
+                        index.basket = index.basket_id(basket.attr("BID").unwrap_or_default());
                     }
                 }
                 if in_data && depth >= 3 {

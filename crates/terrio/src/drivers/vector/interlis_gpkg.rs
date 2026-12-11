@@ -389,6 +389,20 @@ mod tests {
         assert!(!dir.path().join("a.gpkg").exists());
     }
 
+    /// An object cannot hold two references in the same field: the reader refuses it, so that no
+    /// reference is replaced by another.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn xtf_import_refuses_two_references_in_one_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let body = r#"<M.T BID="b"><M.T.P TID="p1"/><M.T.P TID="p2"/><M.T.Q TID="q1"/><M.T.L><x REF="p1"/><x REF="p2"/><y REF="q1"/></M.T.L></M.T>"#;
+        std::fs::write(path("a.xtf"), transfer(body)).unwrap();
+        let error = import_interlis_gpkg(&path("a.xtf"), &path("a.gpkg"), None).unwrap_err();
+        assert!(error.to_string().contains("x appears twice"), "{error}");
+        assert!(!dir.path().join("a.gpkg").exists());
+    }
+
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn xtf_import_failure_leaves_the_output_as_it_was() {
