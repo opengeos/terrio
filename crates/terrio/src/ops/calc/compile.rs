@@ -686,7 +686,17 @@ impl Builder<'_> {
                 let a = self.strong(&vals[0])?;
                 let dt = a.dt()?.float_of();
                 let (_, r) = Self::reg_of(&self.to(&a, dt, false)?)?;
-                let un = if canonical == "sqrt" { Un::Sqrt } else { Un::Func(FUNCTIONS.iter().find(|f| **f == canonical)?) };
+                // A name the interpreter's functions lack (were the lists to drift) is declined here
+                // rather than failing when the program runs.
+                let known = |name: &str| {
+                    <f32 as Fl>::map_unary(name, &[0f32], |x| x, |r| r, &mut Vec::new()).is_some()
+                        && <f64 as Fl>::map_unary(name, &[0f64], |x| x, |r| r, &mut Vec::new()).is_some()
+                };
+                let un = match FUNCTIONS.iter().find(|f| **f == canonical)? {
+                    &"sqrt" => Un::Sqrt,
+                    f if known(f) => Un::Func(f),
+                    _ => return None,
+                };
                 Some(self.emit(Instr::Un(un, r), dt))
             }
             "floor" | "ceil" | "trunc" | "fix" => {
@@ -1157,24 +1167,24 @@ fn wrong_register_type() -> ! {
 
 /// Integer operations of the interpreter, for one type.
 trait IntExt: Copy {
-    fn neg(self) -> bool;
-    fn wabs(self) -> Self;
-    fn sgn(self) -> Self;
+    fn is_negative(self) -> bool;
+    fn wrapping_abs(self) -> Self;
+    fn signum(self) -> Self;
 }
 
 macro_rules! int_ext {
     (signed $($t:ty)*) => {$(
         impl IntExt for $t {
             #[inline(always)]
-            fn neg(self) -> bool {
+            fn is_negative(self) -> bool {
                 self < 0
             }
             #[inline(always)]
-            fn wabs(self) -> Self {
+            fn wrapping_abs(self) -> Self {
                 self.wrapping_abs()
             }
             #[inline(always)]
-            fn sgn(self) -> Self {
+            fn signum(self) -> Self {
                 self.signum()
             }
         }
@@ -1182,15 +1192,15 @@ macro_rules! int_ext {
     (unsigned $($t:ty)*) => {$(
         impl IntExt for $t {
             #[inline(always)]
-            fn neg(self) -> bool {
+            fn is_negative(self) -> bool {
                 false
             }
             #[inline(always)]
-            fn wabs(self) -> Self {
+            fn wrapping_abs(self) -> Self {
                 self
             }
             #[inline(always)]
-            fn sgn(self) -> Self {
+            fn signum(self) -> Self {
                 self.min(1)
             }
         }
@@ -1255,7 +1265,7 @@ macro_rules! int_native {
                             0
                         } else {
                             let q = x.wrapping_div(y);
-                            if x.wrapping_rem(y) != 0 && (x.neg() != y.neg()) { q.wrapping_sub(1) } else { q }
+                            if x.wrapping_rem(y) != 0 && (x.is_negative() != y.is_negative()) { q.wrapping_sub(1) } else { q }
                         }
                     }),
                     Op::Mod => zip2(a, b, out, |x: $t, y: $t| {
@@ -1263,7 +1273,7 @@ macro_rules! int_native {
                             0
                         } else {
                             let r = x.wrapping_rem(y);
-                            if r != 0 && (r.neg() != y.neg()) { r.wrapping_add(y) } else { r }
+                            if r != 0 && (r.is_negative() != y.is_negative()) { r.wrapping_add(y) } else { r }
                         }
                     }),
                     Op::Fmod => zip2(a, b, out, |x: $t, y: $t| if y == 0 { 0 } else { x.wrapping_rem(y) }),
@@ -1291,8 +1301,8 @@ macro_rules! int_native {
                 let f: fn($t) -> $t = match op {
                     Un::Neg => |x| x.wrapping_neg(),
                     Un::Invert => |x| !x,
-                    Un::Abs => |x| x.wabs(),
-                    Un::Sign => |x| x.sgn(),
+                    Un::Abs => |x| x.wrapping_abs(),
+                    Un::Sign => |x| x.signum(),
                     _ => unreachable!("not an integer operation"),
                 };
                 for (o, x) in out.iter_mut().zip(a) {
@@ -1301,7 +1311,7 @@ macro_rules! int_native {
             }
             fn test(t: Test, x: Self) -> bool {
                 match t {
-                    Test::SignBit => x.neg(),
+                    Test::SignBit => x.is_negative(),
                     Test::IsFinite => true,
                     Test::IsNan | Test::IsInf => false,
                 }
