@@ -5627,6 +5627,8 @@ impl WarpContext<'_> {
                         && py >= syo
                         && px + 1e-10 <= sxo + sw
                         && py + 1e-10 <= syo + sh
+                        // `source_point` shifts x >= src_w regionally; `1e-10` vanishes past 2^20.
+                        && px < self.src_w as f64
                     {
                         let ix = ((px + 1e-10) as usize - c.sx).min(c.sw - 1);
                         let iy = ((py + 1e-10) as usize - c.sy).min(c.sh - 1);
@@ -13693,6 +13695,31 @@ mod tests {
             }
         }
         assert!(LEAN_PIXELS.load(Ordering::Relaxed) > lean_before, "the lean loop sampled pixels");
+    }
+
+    /// A point at the stored east edge of a one-turn regional source wide enough that `1e-10` is
+    /// below half an ulp (2^20 columns) still takes the general loop's longitude shift to column 0,
+    /// rather than the lean loop's clamp to the last column.
+    #[test]
+    fn lean_rows_keep_the_regional_longitude_shift_at_the_east_edge() {
+        let w = 1 << 20;
+        let p = 360.0 / w as f64;
+        let source = raster(w, 2, [-180.0, p, 0.0, 1.0, 0.0, -1.0], 4326, |c, _| c as f64);
+        let options = WarpOptions {
+            dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+            dst_transform: Some([180.0 - p / 2.0, p, 0.0, 1.0, 0.0, -1.0]),
+            size: Some((2, 2)),
+            output_type: Some(DataType::F64),
+            resampling: Resampling::Nearest,
+            grid_invariant: false,
+            periodic_longitude: false,
+            ..Default::default()
+        };
+        GENERAL_ROWS.store(true, Ordering::Relaxed);
+        let general = warp(&[&source], &options).unwrap().raster.data.to_f64_vec();
+        GENERAL_ROWS.store(false, Ordering::Relaxed);
+        let lean = warp(&[&source], &options).unwrap().raster.data.to_f64_vec();
+        assert_eq!(lean, general);
     }
 
     /// Direct typed `WarpOut::warp_round_from` matches `warp_round(v, dt) as T` across every
