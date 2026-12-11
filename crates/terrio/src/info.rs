@@ -621,7 +621,7 @@ pub fn band_statistics(ds: &RasterDataset, band: usize) -> Option<Statistics> {
 
 /// Statistics accumulated over pixels given in order (Welford's method): adding a band's pixels
 /// whole, or row by row in order, gives the same values.
-struct StatsAcc {
+pub(crate) struct StatsAcc {
     nodata: Option<f64>,
     n: u64,
     min: f64,
@@ -631,25 +631,30 @@ struct StatsAcc {
 }
 
 impl StatsAcc {
-    fn new(nodata: Option<f64>) -> Self {
+    pub(crate) fn new(nodata: Option<f64>) -> Self {
         Self { nodata, n: 0, min: f64::INFINITY, max: f64::NEG_INFINITY, mean: 0.0, m2: 0.0 }
     }
 
-    fn add(&mut self, values: &[f64]) {
+    #[inline]
+    pub(crate) fn push(&mut self, v: f64) {
+        if v.is_nan() || self.nodata.is_some_and(|nd| v == nd) {
+            return;
+        }
+        self.n += 1;
+        self.min = self.min.min(v);
+        self.max = self.max.max(v);
+        let d = v - self.mean;
+        self.mean += d / self.n as f64;
+        self.m2 += d * (v - self.mean);
+    }
+
+    pub(crate) fn add(&mut self, values: &[f64]) {
         for &v in values {
-            if v.is_nan() || self.nodata.is_some_and(|nd| v == nd) {
-                continue;
-            }
-            self.n += 1;
-            self.min = self.min.min(v);
-            self.max = self.max.max(v);
-            let d = v - self.mean;
-            self.mean += d / self.n as f64;
-            self.m2 += d * (v - self.mean);
+            self.push(v);
         }
     }
 
-    fn finish(&self) -> Option<Statistics> {
+    pub(crate) fn finish(&self) -> Option<Statistics> {
         (self.n > 0).then(|| Statistics {
             min: self.min,
             max: self.max,

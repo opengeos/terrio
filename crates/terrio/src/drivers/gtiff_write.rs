@@ -511,6 +511,8 @@ pub(crate) struct TiffOptions {
     pub cog: bool,
     /// The nodata value to declare.
     pub nodata: Option<f64>,
+    /// Per-band nodata values when bands do not share [`Self::nodata`] (used for band statistics).
+    pub band_nodata: Vec<Option<f64>>,
     /// The resampling of a COG's overviews (`OVERVIEW_RESAMPLING`, `RESAMPLING`); by default
     /// GDAL's: cubic, or nearest neighbour for paletted and complex rasters.
     pub cog_resampling: Option<Method>,
@@ -596,6 +598,77 @@ pub(crate) struct TiffOptions {
     /// Leave out the dataset's and the bands' default-domain items, as GDAL's `CreateCopy` does
     /// for some `COPY_SRC_MDD` and `SRC_MDD` options.
     pub drop_default_items: (bool, bool),
+    /// Whether a COG computes, keeps or omits `STATISTICS_*` band metadata (`STATISTICS`).
+    pub statistics: CogStatistics,
+}
+
+/// Whether a COG writes band statistics (`STATISTICS_*` items in `GDAL_METADATA`), matching
+/// GDAL 3.12.1's COG driver `STATISTICS` creation option (`AUTO`, `YES`, `NO`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CogStatistics {
+    /// Keep any `STATISTICS_*` items the source band metadata carries; compute none (the default).
+    #[default]
+    Auto,
+    /// Compute exact statistics over each band's valid pixels and write the five `STATISTICS_*`
+    /// items (or only `STATISTICS_VALID_PERCENT=0` when every pixel is invalid), replacing any
+    /// pre-existing `STATISTICS_*` items.
+    Yes,
+    /// Compute no statistics and omit any pre-existing `STATISTICS_*` band metadata items.
+    No,
+}
+
+impl CogStatistics {
+    fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "AUTO" => Ok(Self::Auto),
+            "YES" => Ok(Self::Yes),
+            "NO" => Ok(Self::No),
+            _ => Err(Error::InvalidArgument(format!("invalid STATISTICS '{value}' (AUTO, YES or NO)"))),
+        }
+    }
+}
+
+/// Whether `key` is a creation option recognized by terrio's GeoTIFF or COG writer.
+fn is_known_creation_option(key: &str, cog: bool) -> bool {
+    const COMMON: &[&str] = &[
+        "COMPRESS",
+        "BIGTIFF",
+        "NBITS",
+        "INTERLEAVE",
+        "PHOTOMETRIC",
+        "ALPHA",
+        "GEOREFERENCED",
+        "COPY_SRC_MDD",
+        "SRC_MDD",
+        "PREDICTOR",
+        "ZLEVEL",
+        "ZSTD_LEVEL",
+        "MAX_Z_ERROR",
+        "JPEG_QUALITY",
+        "QUALITY",
+        "WEBP_LOSSLESS",
+        "WEBP_LEVEL",
+        "JXL_LOSSLESS",
+        "SPARSE_OK",
+        "@METADATA_DOMAINS",
+        "@FINAL_PATH",
+    ];
+    const COG_ONLY: &[&str] = &[
+        "BLOCKSIZE",
+        "OVERVIEW_RESAMPLING",
+        "RESAMPLING",
+        "OVERVIEW_COUNT",
+        "OVERVIEWS",
+        "LEVEL",
+        "STATISTICS",
+        "@COPY_SRC_OVERVIEWS",
+        "@COPY_OVERVIEW_RESAMPLING",
+        "@COPY_SRC_OVERVIEW_LEVEL",
+        "@MASK_WITHOUT_DATASET",
+    ];
+    const GTIFF_ONLY: &[&str] = &["TILED", "BLOCKXSIZE", "BLOCKYSIZE"];
+    let matches = |list: &[&str]| list.iter().any(|k| key.eq_ignore_ascii_case(k));
+    matches(COMMON) || if cog { matches(COG_ONLY) } else { matches(GTIFF_ONLY) }
 }
 
 /// A metadata domain of the dataset (`band` 0) or of a band (from 1), its items in order.
@@ -668,6 +741,7 @@ impl Default for TiffOptions {
             bigtiff: false,
             cog: false,
             nodata: None,
+            band_nodata: Vec::new(),
             cog_resampling: None,
             cog_resampling_name: None,
             cog_area_matched: None,
@@ -701,6 +775,7 @@ impl Default for TiffOptions {
             sparse: false,
             domains: Vec::new(),
             drop_default_items: (false, false),
+            statistics: CogStatistics::Auto,
         }
     }
 }
@@ -952,6 +1027,9 @@ impl TiffOptions {
                 _ => {}
             }
             o.source_block = options.source_block_size;
+            if let Some(s) = co("STATISTICS") {
+                o.statistics = CogStatistics::parse(s)?;
+            }
             if co("SPARSE_OK").is_some_and(yes) {
                 crate::warnings::warn(SPARSE_COG_WARNING.into());
             }
@@ -1095,7 +1173,18 @@ impl TiffOptions {
             crate::warnings::warn("SPARSE_OK is ignored with a lossy compression: every block is written".into());
             o.sparse = false;
         }
+        let driver_name = if cog { "COG" } else { "GTiff" };
+        for (key, _) in &options.creation_options {
+            if !is_known_creation_option(key, cog) {
+                crate::warnings::warn(format!("driver {driver_name} does not support creation option {key}"));
+            }
+        }
         Ok(Some(o))
+    }
+
+    /// The nodata value for 0-based band `band`, preferring per-band nodata when present.
+    pub(crate) fn band_nodata_for(&self, band: usize) -> Option<f64> {
+        if !self.band_nodata.is_empty() { self.band_nodata.get(band).copied().flatten() } else { self.nodata }
     }
 
     /// The nodata tag written for samples of type `t` as readers parse it, which the blocks left
@@ -1228,6 +1317,169 @@ impl Prepared {
     }
 }
 
+/// Inputs to [`gdal_metadata_xml`], retained so [`prepare`] and [`CogWriter::finish`] can merge
+/// computed band metadata items (such as `STATISTICS_*` or area-matched overview reports) into tag
+/// `42112` without recomputing the other GeoTIFF tags.
+#[derive(Clone)]
+struct GdalMetadataSpec {
+    dataset_items: Vec<(String, String)>,
+    bands: Vec<crate::BandMetadata>,
+    domains: Vec<MetadataDomain>,
+    drop_default_band_items: bool,
+    image_structure: Vec<(String, String)>,
+}
+
+impl GdalMetadataSpec {
+    fn xml(&self) -> Option<String> {
+        gdal_metadata_xml(&self.dataset_items, &self.bands, &self.domains, (false, self.drop_default_band_items), &self.image_structure)
+    }
+
+    fn apply_statistics(&mut self, band_stats: &[Vec<(String, String)>]) {
+        if band_stats.is_empty() {
+            return;
+        }
+        self.bands.resize(band_stats.len().max(self.bands.len()), crate::BandMetadata::default());
+        for (band, items) in self.bands.iter_mut().zip(band_stats) {
+            band.items.retain(|(k, _)| !k.starts_with("STATISTICS_"));
+            band.items.extend(items.iter().cloned());
+        }
+    }
+}
+
+/// Replaces or inserts the `GDAL_METADATA` tag (`42112`) in `geo`.
+fn set_gdal_metadata_tag(geo: &mut Vec<(u16, Value)>, xml: Option<String>) {
+    geo.retain(|(tag, _)| *tag != 42112);
+    if let Some(xml) = xml {
+        geo.push((42112, Value::Ascii(xml)));
+    }
+}
+
+/// Formats `v` as C `printf("%.*g", sig, v)`, matching GDAL 3.12.1
+/// (`GDALRasterBand::ComputeStatistics` / `SetStatistics`: `%.14g` for minimum, maximum, mean and
+/// standard deviation, and `%.4g` for valid percent).
+fn format_gdal_g(v: f64, sig: usize) -> String {
+    if v.is_nan() {
+        return if v.is_sign_negative() { "-nan".into() } else { "nan".into() };
+    }
+    if v.is_infinite() {
+        return if v.is_sign_negative() { "-inf".into() } else { "inf".into() };
+    }
+    let sig = sig.max(1);
+    let sci = format!("{v:.*e}", sig - 1);
+    let (mantissa, exp_str) = sci.split_once('e').expect("scientific notation has 'e'");
+    let exp: i32 = exp_str.parse().expect("valid exponent");
+    let (sign, digits_with_dot) = match mantissa.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", mantissa),
+    };
+    if exp < -4 || exp >= sig as i32 {
+        let trimmed = match digits_with_dot.split_once('.') {
+            Some((int, frac)) => {
+                let frac = frac.trim_end_matches('0');
+                if frac.is_empty() { int.to_string() } else { format!("{int}.{frac}") }
+            }
+            None => digits_with_dot.to_string(),
+        };
+        let exp_sign = if exp < 0 { '-' } else { '+' };
+        format!("{sign}{trimmed}e{exp_sign}{:02}", exp.unsigned_abs())
+    } else {
+        let digits: String = digits_with_dot.chars().filter(|&c| c != '.').collect();
+        let fixed = if exp < 0 {
+            let zeros = (-exp - 1) as usize;
+            let frac = format!("{}{digits}", "0".repeat(zeros));
+            let frac = frac.trim_end_matches('0');
+            if frac.is_empty() { "0".to_string() } else { format!("0.{frac}") }
+        } else {
+            let split = (exp + 1) as usize;
+            let (int, frac) = digits.split_at(split);
+            let frac = frac.trim_end_matches('0');
+            if frac.is_empty() { int.to_string() } else { format!("{int}.{frac}") }
+        };
+        format!("{sign}{fixed}")
+    }
+}
+
+/// Formats a band's computed statistics as GDAL 3.12.1 writes them to `GDAL_METADATA`:
+/// `STATISTICS_MAXIMUM`, `STATISTICS_MEAN`, `STATISTICS_MINIMUM`, `STATISTICS_STDDEV` (`%.14g`)
+/// and `STATISTICS_VALID_PERCENT` (`%.4g`), or only `STATISTICS_VALID_PERCENT=0` when every pixel
+/// is invalid.
+fn format_band_statistics(stats: Option<crate::info::Statistics>, total: u64) -> Vec<(String, String)> {
+    match stats {
+        Some(s) if total > 0 => {
+            let valid_percent = (s.valid_count as f64 / total as f64) * 100.0;
+            vec![
+                ("STATISTICS_MAXIMUM".into(), format_gdal_g(s.max, 14)),
+                ("STATISTICS_MEAN".into(), format_gdal_g(s.mean, 14)),
+                ("STATISTICS_MINIMUM".into(), format_gdal_g(s.min, 14)),
+                ("STATISTICS_STDDEV".into(), format_gdal_g(s.std_dev, 14)),
+                ("STATISTICS_VALID_PERCENT".into(), format_gdal_g(valid_percent, 4)),
+            ]
+        }
+        _ => vec![("STATISTICS_VALID_PERCENT".into(), "0".into())],
+    }
+}
+
+/// Feeds one band's pixels from a band-major slab into `acc`, skipping masked pixels (`mask == 0`)
+/// and alpha-transparent pixels (`alpha == 0`).
+fn accumulate_band(
+    acc: &mut crate::info::StatsAcc,
+    data: &RasterData,
+    band: usize,
+    plane: usize,
+    mask: Option<&[u8]>,
+    alpha: Option<usize>,
+) {
+    let start = band * plane;
+    let end = start + plane;
+    let alpha_start = alpha.map(|a| a * plane);
+    macro_rules! feed {
+        ($slice:expr) => {{
+            let vals = &$slice[start..end];
+            let alpha_vals = alpha_start.map(|s| &$slice[s..s + plane]);
+            match (mask, alpha_vals) {
+                (None, None) => {
+                    for &v in vals {
+                        acc.push(v as f64);
+                    }
+                }
+                (Some(m), None) => {
+                    for (&v, &mv) in vals.iter().zip(m) {
+                        if mv != 0 {
+                            acc.push(v as f64);
+                        }
+                    }
+                }
+                (None, Some(a)) => {
+                    for (&v, &av) in vals.iter().zip(a) {
+                        if av as f64 != 0.0 {
+                            acc.push(v as f64);
+                        }
+                    }
+                }
+                (Some(m), Some(a)) => {
+                    for ((&v, &mv), &av) in vals.iter().zip(m).zip(a) {
+                        if mv != 0 && av as f64 != 0.0 {
+                            acc.push(v as f64);
+                        }
+                    }
+                }
+            }
+        }};
+    }
+    match data {
+        RasterData::U8(v) => feed!(v),
+        RasterData::I8(v) => feed!(v),
+        RasterData::U16(v) => feed!(v),
+        RasterData::I16(v) => feed!(v),
+        RasterData::U32(v) => feed!(v),
+        RasterData::I32(v) => feed!(v),
+        RasterData::U64(v) => feed!(v),
+        RasterData::I64(v) => feed!(v),
+        RasterData::F32(v) => feed!(v),
+        RasterData::F64(v) => feed!(v),
+    }
+}
+
 /// Splits a raster (and its overviews) into compressed chunks with their tags.
 /// What every image of a file shares: the tiling, the layout of the samples, and the tags of the
 /// full-resolution image (georeferencing, metadata, color map).
@@ -1236,6 +1488,7 @@ struct Plan {
     layout: Layout,
     geo: Vec<(u16, Value)>,
     color_map: Option<Value>,
+    meta: GdalMetadataSpec,
 }
 
 /// Checks the options against the raster (only its header is read) and plans the file.
@@ -1402,7 +1655,7 @@ fn plan(raster: &Raster, opts: &TiffOptions) -> Result<Plan> {
         }
         _ => Vec::new(),
     };
-    let mut geo = geo_tags(raster, opts, &image_structure, ignored)?;
+    let (mut geo, meta) = geo_tags(raster, opts, &image_structure, ignored)?;
     if !opts.georeferenced || !opts.gcps.is_empty() || opts.geo_transform.is_some_and(|gt| !crate::is_north_up(&gt)) {
         geo.retain(|(tag, _)| !matches!(tag, 33550 | 33922));
     }
@@ -1453,7 +1706,7 @@ fn plan(raster: &Raster, opts: &TiffOptions) -> Result<Plan> {
         geo.push((50844, Value::Doubles(opts.rpc.clone())));
     }
     let color_map = (photometric == 3).then(|| color_map_tag(&opts.color_table, opts.nbits.unwrap_or(native_bits)));
-    Ok(Plan { tile, layout, geo, color_map })
+    Ok(Plan { tile, layout, geo, color_map, meta })
 }
 
 /// The georeferencing, nodata and metadata tags [`write`] gives the full-resolution image of
@@ -1463,11 +1716,27 @@ pub(crate) fn georeferencing_tags(raster: &Raster, opts: &TiffOptions) -> Result
 }
 
 fn prepare(raster: &Raster, opts: &TiffOptions) -> Result<Prepared> {
-    let Plan { tile, layout, mut geo, color_map } = plan(raster, opts)?;
+    let Plan { tile, layout, mut geo, color_map, mut meta } = plan(raster, opts)?;
     if let Some(m) = &opts.mask
         && m.len() != raster.cols * raster.rows
     {
         return Err(Error::InvalidArgument(format!("the mask has {} values for {} pixels", m.len(), raster.cols * raster.rows)));
+    }
+    if opts.cog && opts.statistics == CogStatistics::Yes {
+        let samples = raster.bands / layout.parts;
+        let (alpha_band, alpha_masks) = alpha_weights(opts, raster.bands, raster.data_type);
+        let plane = raster.cols * raster.rows;
+        let band_stats: Vec<Vec<(String, String)>> = (0..samples)
+            .map(|b| {
+                let src_band = b * layout.parts;
+                let mut acc = crate::info::StatsAcc::new(opts.band_nodata_for(b));
+                let alpha = (alpha_masks && alpha_band != Some(src_band)).then_some(alpha_band).flatten();
+                accumulate_band(&mut acc, &raster.data, src_band, plane, opts.mask.as_deref(), alpha);
+                format_band_statistics(acc.finish(), plane as u64)
+            })
+            .collect();
+        meta.apply_statistics(&band_stats);
+        set_gdal_metadata_tag(&mut geo, meta.xml());
     }
 
     // The full-resolution image, then overviews: a COG's until one fits in a tile, or the
@@ -1528,21 +1797,20 @@ fn prepare(raster: &Raster, opts: &TiffOptions) -> Result<Prepared> {
         copy_source_overviews(path, raster, opts, &mut levels, &mut masks)?;
     }
     if !reports.is_empty() {
-        // The full-resolution tags again, with each band's report in its metadata (replacing
-        // the items of an earlier report the source carried).
-        let mut with_reports = opts.clone();
-        if with_reports.drop_default_items.1 {
+        // Update GDAL_METADATA with each band's area-matched report (replacing an earlier report
+        // the source carried), preserving any computed statistics already added above.
+        if meta.drop_default_band_items {
             // Filter inherited items before adding reports produced by this write.
-            with_reports.band_metadata.iter_mut().for_each(|b| b.items.clear());
-            with_reports.drop_default_items.1 = false;
+            meta.bands.iter_mut().for_each(|b| b.items.clear());
+            meta.drop_default_band_items = false;
         }
-        with_reports.band_metadata.resize(raster.bands.max(with_reports.band_metadata.len()), crate::BandMetadata::default());
-        for (b, report) in with_reports.band_metadata.iter_mut().zip(&reports) {
+        meta.bands.resize(raster.bands.max(meta.bands.len()), crate::BandMetadata::default());
+        for (b, report) in meta.bands.iter_mut().zip(&reports) {
             let items = report.items();
             b.items.retain(|(k, _)| !items.iter().any(|(name, _)| k == name));
             b.items.extend(items);
         }
-        geo = plan(raster, &with_reports)?.geo;
+        set_gdal_metadata_tag(&mut geo, meta.xml());
     }
     if let Some(method) = method {
         let block = gdal_overview::ovr_block(opts.source_block);
@@ -2412,7 +2680,7 @@ fn geo_tags(
     opts: &TiffOptions,
     image_structure: &[(String, String)],
     ignored: impl Fn(usize, &str) -> bool,
-) -> Result<Vec<(u16, Value)>> {
+) -> Result<(Vec<(u16, Value)>, GdalMetadataSpec)> {
     let mut tags = vec![
         (33550, Value::Doubles(vec![r.cell_size_x, r.cell_size_y, 0.0])),
         (33922, Value::Doubles(vec![0.0, 0.0, 0.0, r.x_min, r.y_max(), 0.0])),
@@ -2453,6 +2721,9 @@ fn geo_tags(
             if b.color_interp.as_deref().is_some_and(|c| ignored(i, c)) {
                 b.color_interp = None;
             }
+            if opts.cog && opts.statistics == CogStatistics::No {
+                b.items.retain(|(k, _)| !k.starts_with("STATISTICS_"));
+            }
             b
         })
         .collect();
@@ -2467,17 +2738,24 @@ fn geo_tags(
                 items.push((key.clone(), value.clone()));
             }
         }
-        std::borrow::Cow::Owned(items)
+        items
     } else {
-        dataset_items(r, opts)
+        dataset_items(r, opts).into_owned()
     };
-    if let Some(xml) = gdal_metadata_xml(&items, &bands, &opts.domains, (false, opts.drop_default_items.1), image_structure) {
+    let meta = GdalMetadataSpec {
+        dataset_items: items,
+        bands,
+        domains: opts.domains.clone(),
+        drop_default_band_items: opts.drop_default_items.1,
+        image_structure: image_structure.to_vec(),
+    };
+    if let Some(xml) = meta.xml() {
         tags.push((42112, Value::Ascii(xml)));
     }
     if let Some(nd) = opts.nodata {
         tags.push((42113, Value::Ascii(format_nodata_for(nd, r.data_type))));
     }
-    Ok(tags)
+    Ok((tags, meta))
 }
 
 /// The `GDAL_METADATA` document as GDAL writes it (`GTiffDataset::WriteMetadata`): the dataset's
@@ -2902,6 +3180,7 @@ fn cog_rows(path: &str, header: &crate::RasterDataset, options: &crate::RasterWr
         opts.geo_transform = header.affine;
     }
     opts.complex = header.complex;
+    opts.band_nodata = header.band_nodata.clone();
     CogWriter::create(path, &header.raster, &opts)
 }
 
@@ -4047,6 +4326,14 @@ impl CogBuild {
 /// [`write`] computes them from the whole raster). Once the last row is in, the file is laid out as
 /// [`write`] lays it out: the IFDs, then the levels' tiles from the smallest overview, copied from
 /// the temporary files. The file is byte for byte the same.
+/// Streaming per-band statistics accumulated during [`CogWriter::push`] for `STATISTICS=YES`,
+/// serialized into tag `42112` (`GDAL_METADATA`) in [`CogWriter::finish`].
+struct CogStatsState {
+    acc: Vec<crate::info::StatsAcc>,
+    total: u64,
+    meta: GdalMetadataSpec,
+}
+
 pub(crate) struct CogWriter {
     file: std::io::BufWriter<Rewrite>,
     bands: usize,
@@ -4063,6 +4350,8 @@ pub(crate) struct CogWriter {
     geo: Vec<(u16, Value)>,
     color_map: Option<Value>,
     levels: Vec<CogLevel>,
+    /// Per-band statistics accumulator when `STATISTICS=YES` is requested.
+    stats: Option<CogStatsState>,
     /// Rows of tiles being compressed, in the order they were given: their level, number of
     /// rows, and the compressed image to come.
     #[cfg(not(target_family = "wasm"))]
@@ -4113,7 +4402,13 @@ impl CogWriter {
         if opts.cog_area_matched.is_some() {
             return Err(Error::Unsupported("COGs with area-matched overviews need the whole raster".into()));
         }
-        let Plan { tile, layout, geo, color_map } = plan(raster, opts)?;
+        let Plan { tile, layout, geo, color_map, meta } = plan(raster, opts)?;
+        let stats = (opts.statistics == CogStatistics::Yes).then(|| {
+            let samples = raster.bands / layout.parts;
+            let acc = (0..samples).map(|b| crate::info::StatsAcc::new(opts.band_nodata_for(b))).collect();
+            let total = (raster.cols as u64).saturating_mul(raster.rows as u64);
+            CogStatsState { acc, total, meta }
+        });
         let tile = tile.map_or(512, |(t, _)| t as usize);
         check_rows_held(raster, tile)?;
         let chunk_spp = if layout.planar { layout.parts } else { raster.bands };
@@ -4187,6 +4482,7 @@ impl CogWriter {
             geo,
             color_map,
             levels,
+            stats,
             #[cfg(not(target_family = "wasm"))]
             in_flight: Default::default(),
             failed: false,
@@ -4396,6 +4692,18 @@ impl CogWriter {
             (l.cols, l.received == l.rows)
         };
         let received = self.levels[i].received;
+        if i == 0
+            && let Some(stats) = &mut self.stats
+        {
+            let parts = self.encoding.2.parts;
+            let plane = rows * cols;
+            let (alpha_band, alpha_masks) = self.alpha;
+            for (b, acc) in stats.acc.iter_mut().enumerate() {
+                let src_band = b * parts;
+                let alpha = (alpha_masks && alpha_band != Some(src_band)).then_some(alpha_band).flatten();
+                accumulate_band(acc, &data, src_band, plane, mask.as_deref(), alpha);
+            }
+        }
         for b in 0..self.builds.len() {
             if self.builds[b].src != i {
                 continue;
@@ -4857,6 +5165,12 @@ impl CogWriter {
         if let Some((i, l)) = self.levels.iter().enumerate().find(|(_, l)| l.received != l.rows) {
             return Err(Error::InvalidArgument(format!("{} rows written of the {} of overview {i}", l.received, l.rows)));
         }
+        if let Some(mut stats) = self.stats.take() {
+            let band_stats: Vec<Vec<(String, String)>> =
+                stats.acc.iter().map(|acc| format_band_statistics(acc.finish(), stats.total)).collect();
+            stats.meta.apply_statistics(&band_stats);
+            set_gdal_metadata_tag(&mut self.geo, stats.meta.xml());
+        }
         let mut dirs = Vec::with_capacity(self.levels.len());
         for (i, l) in self.levels.iter_mut().enumerate() {
             let mut tags = std::mem::take(&mut l.tags);
@@ -5196,7 +5510,7 @@ mod tests {
         let wkt = r#"local_cs ("site grid",UNIT["metre",1],AUTHORITY["EPSG","32615"])"#;
         let crs = crate::crs::SpatialRef::from_wkt(wkt).to_crs_info();
         let r = Raster::from_data(crate::raster::RasterConfig { cols: 2, rows: 2, crs, ..Default::default() }, vec![1.0; 4]).unwrap();
-        let tags = geo_tags(&r, &Default::default(), &[], |_, _| false).unwrap();
+        let (tags, _) = geo_tags(&r, &Default::default(), &[], |_, _| false).unwrap();
         let Some(Value::Shorts(keys)) = tags.iter().find(|(tag, _)| *tag == 34735).map(|(_, value)| value) else { panic!() };
         let Some(Value::Ascii(ascii)) = tags.iter().find(|(tag, _)| *tag == 34737).map(|(_, value)| value) else { panic!() };
         let (entries, remainder) = keys[4..].as_chunks::<4>();
@@ -9491,5 +9805,24 @@ following conditions:
                 assert_eq!((v[20 * 32 + 20], v[32 * 32 + 20 * 32 + 20]), (5.0, 5.0));
             }
         }
+    }
+
+    #[test]
+    fn gdal_g_formatting_matches_printf_significant_digits() {
+        assert_eq!(format_gdal_g(0.0, 14), "0");
+        assert_eq!(format_gdal_g(4095.0, 14), "4095");
+        assert_eq!(format_gdal_g(2047.5, 14), "2047.5");
+        assert_eq!(format_gdal_g(1182.4133160617242, 14), "1182.4133160617");
+        assert_eq!(format_gdal_g(1e12, 14), "1000000000000");
+        assert_eq!(format_gdal_g(1e14, 14), "1e+14");
+        assert_eq!(format_gdal_g(1e-4, 4), "0.0001");
+        assert_eq!(format_gdal_g(1e-5, 4), "1e-05");
+        assert_eq!(format_gdal_g(100.0, 4), "100");
+        assert_eq!(format_gdal_g(200.0 / 3.0, 4), "66.67");
+        assert_eq!(format_gdal_g(2.0 / 4096.0 * 100.0, 4), "0.04883");
+        assert_eq!(format_gdal_g(9999.9, 4), "1e+04");
+        assert_eq!(format_gdal_g(f64::INFINITY, 14), "inf");
+        assert_eq!(format_gdal_g(f64::NEG_INFINITY, 14), "-inf");
+        assert_eq!(format_gdal_g(f64::NAN, 14), "nan");
     }
 }
