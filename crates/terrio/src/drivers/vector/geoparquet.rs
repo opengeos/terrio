@@ -324,10 +324,12 @@ fn parse_source<R: parquet::file::reader::ChunkReader + 'static>(
     ParquetStream::open(open, name, row_groups, bbox, 65536, prefetch, None)?.read_all()
 }
 
-/// The bytes at the end of a remote file its open fetches in one request once it knows the file's
-/// length: 512 KiB, DataFusion's default `metadata_size_hint`, or 8 blocks when blocks are smaller
-/// than 64 KiB. They hold the footer's last 8 bytes, its metadata and, before them, the page
-/// index, which would otherwise take a request each, one after another.
+/// The most bytes at the end of a remote file its open fetches in one request once it knows the
+/// file's length: 512 KiB, DataFusion's default `metadata_size_hint`, or 8 blocks when blocks are
+/// smaller than 64 KiB, and at most half the cache. They hold the footer's last 8 bytes, its
+/// metadata and, before them, the page index, which would otherwise take a request each, one
+/// after another. The read is rounded in to whole blocks, its last block always read: up to
+/// 512 KiB of the default 64 KiB blocks, the last block alone with blocks of 512 KiB or more.
 #[cfg(remote)]
 const REMOTE_FOOTER_BYTES: u64 = 512 << 10;
 
@@ -339,10 +341,15 @@ const REMOTE_FOOTER_BYTES: u64 = 512 << 10;
 pub(crate) fn open_remote_file(remote: &crate::http::Remote) -> Result<(crate::http::RangeReader, Prefetcher)> {
     let options = crate::http::HttpOptions::from_env();
     let budget = (options.cache_size / 2).max(1);
-    let footer = REMOTE_FOOTER_BYTES.min(options.block_size.saturating_mul(8));
+    let block = options.block_size.max(1);
+    let footer = REMOTE_FOOTER_BYTES.min(block.saturating_mul(8)).min(budget);
     let file = crate::http::RangeReader::open_with(remote, options)?;
-    let tail = file.len().min(footer);
-    file.prefetch(&[(file.len() - tail, tail)])?;
+    let len = file.len();
+    if len > 0 {
+        let start = len.saturating_sub(footer).div_ceil(block).saturating_mul(block).min((len - 1) / block * block);
+        // The footer's own reads fetch what a failed read would have, and report any error.
+        let _ = file.prefetch(&[(start, len - start)]);
+    }
     let prefetcher = file.clone();
     let prefetch: Prefetcher = (Box::new(move |ranges: &[(u64, u64)]| Ok(prefetcher.prefetch(ranges)?)), budget);
     Ok((file, prefetch))
@@ -2289,8 +2296,9 @@ mod tests {
         let (base, seen) = crate::http::test_server(bytes);
         // The `TERRIO_HTTP_BLOCK_SIZE` the reads below set.
         let block = 4096;
-        // The open fetches the file's last 8 blocks with its footer, whatever they hold.
-        let footer_read = (size - 8 * block) / block * block;
+        // The open fetches the whole blocks of the file's last 8 with its footer, whatever they
+        // hold.
+        let footer_read = size.saturating_sub(8 * block).div_ceil(block) * block;
         // The bytes requests since `before` read, and those of them in geometry column chunks
         // before the open's footer read.
         let fetched = |before: usize| -> (u64, u64) {

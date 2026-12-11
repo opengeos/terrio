@@ -1203,9 +1203,9 @@ mod tests {
         assert!(requests <= 20, "{requests} requests");
     }
 
-    /// A remote file's open takes two requests, its first bytes and then its last 512 KiB, when
-    /// its footer and page index fit in them: not one more request for the footer's metadata and
-    /// another for the page index, each waiting for the one before.
+    /// A remote file's open takes two requests, its first bytes and then the whole blocks of its
+    /// last 512 KiB, when its footer and page index fit in them: not one more request for the
+    /// footer's metadata and another for the page index, each waiting for the one before.
     #[cfg(remote)]
     #[test]
     fn a_remote_open_fetches_the_footer_and_page_index_in_one_request() {
@@ -1253,17 +1253,80 @@ mod tests {
             .min()
             .unwrap() as usize;
         let len = data.len();
-        assert!(footer > 65536 && len - index > footer + 65536 && len - index < 512 << 10, "footer {footer}, index at {index} of {len}");
+        // The open's footer read: the whole 64 KiB blocks of the last 512 KiB.
+        let start = (len - (512 << 10)).div_ceil(65536) * 65536;
+        assert!(footer > 65536 && len - index > footer + 65536 && index >= start, "footer {footer}, index at {index} of {len}");
 
-        let (base, seen) = crate::http::test_server(data);
+        let (base, seen) = crate::http::test_server(data.clone());
         let options = [("TERRIO_HTTP_BLOCK_SIZE", "65536"), ("TERRIO_HTTP_CACHE_SIZE", "67108864")];
         let batches = crate::config::with_options(&options, || {
             open_geoparquet(&format!("{base}/many_groups.parquet"), &GeoParquetReadOptions::default())
         })
         .unwrap();
         assert_eq!(batches.schema.fields().len(), 3);
-        let tail = len - (512 << 10);
-        assert_eq!(*seen.lock().unwrap(), [Some("bytes=0-16383".to_string()), Some(format!("bytes={}-{}", tail / 65536 * 65536, len - 1))]);
+        assert_eq!(*seen.lock().unwrap(), [Some("bytes=0-16383".to_string()), Some(format!("bytes={start}-{}", len - 1))]);
+
+        // With blocks larger than the footer read, the last block alone, even when the file's last
+        // 512 KiB reach into the block before it.
+        let block = 1_500_000;
+        assert!(len % block < 512 << 10 && len > 2 * block, "{len}");
+        let (base, seen) = crate::http::test_server(data);
+        let options = [("TERRIO_HTTP_BLOCK_SIZE", "1500000"), ("TERRIO_HTTP_CACHE_SIZE", "67108864")];
+        crate::config::with_options(&options, || {
+            open_geoparquet(&format!("{base}/many_groups.parquet"), &GeoParquetReadOptions::default())
+        })
+        .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[..2], [Some("bytes=0-16383".to_string()), Some(format!("bytes={}-{}", len / block * block, len - 1))]);
+    }
+
+    /// A failed footer read at the open is not the open's failure: the footer's own reads fetch
+    /// what it would have, and report any error.
+    #[cfg(remote)]
+    #[test]
+    fn a_failed_footer_read_does_not_fail_the_open() {
+        use crate::arrow::{GeoParquetReadOptions, open_geoparquet};
+        use arrow_array::{BinaryArray, Int64Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+        use std::sync::Arc;
+        let n = 4096;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("geometry", DataType::Binary, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..n)),
+                Arc::new(BinaryArray::from_iter_values((0..n).map(|i| Geometry::point(i as f64, 0.0).to_wkb()))),
+            ],
+        )
+        .unwrap();
+        let geo = serde_json::json!({"version": "1.1.0", "primary_column": "geometry", "columns": {"geometry": {"encoding": "WKB"}}});
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(64))
+            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]))
+            .build();
+        let mut data = Vec::new();
+        let mut w = parquet::arrow::ArrowWriter::try_new(&mut data, schema, Some(props)).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let len = data.len();
+        // The first request reaching the file's end over more than one 4 KiB block fails once.
+        let mut failed = false;
+        let (base, seen) = crate::http::test_server_failing(data, move |a, b| {
+            let fail = !failed && b >= len - 1 && b - a >= 4096;
+            failed |= fail;
+            fail
+        });
+        let options = [("TERRIO_HTTP_BLOCK_SIZE", "4096"), ("TERRIO_HTTP_MAX_RETRY", "0")];
+        let got: Vec<RecordBatch> = crate::config::with_options(&options, || {
+            open_geoparquet(&format!("{base}/failed_footer.parquet"), &GeoParquetReadOptions::default())
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap();
+        let ids: Vec<i64> = got.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
+        assert_eq!(ids, (0..n).collect::<Vec<_>>());
+        let seen = seen.lock().unwrap();
+        assert!(seen.len() > 2, "the footer read failed and was read again: {seen:?}");
     }
 
     /// Column chunk lengths and decoded sizes from a footer that overflow when summed saturate,
