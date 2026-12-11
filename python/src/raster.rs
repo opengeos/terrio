@@ -1710,7 +1710,8 @@ impl PyGeoTiffWriter {
     /// Args:
     ///     blocks: Sequence of `(plane, block_col, array)` tuples for populated blocks in the
     ///         current block row.
-    ///     mask: Optional `(block_rows, width)` uint8 mask when the writer has an internal mask.
+    ///     mask: Optional `(rows, width)` uint8 mask for this block row (fewer rows than
+    ///         `block_rows` for the last, partial row) when the writer has an internal mask.
     #[pyo3(signature = (blocks, mask=None))]
     fn write_block_row(
         &mut self,

@@ -3265,12 +3265,14 @@ impl TiffRows {
             }
         }
         if blocks.is_empty() {
+            self.check_block_row_working_set(blocks, h, mask)?;
             if let Err(e) = self.flush_fill_block_rows(h, mask) {
                 self.failed = true;
                 return Err(e);
             }
             return Ok(());
         }
+        self.check_block_row_working_set(blocks, h, mask)?;
         let tiled = self.layout.tile.is_some();
         let chunk_h = if tiled { self.block_rows } else { h };
         let size = self.data_type.size_bytes();
@@ -3373,6 +3375,54 @@ impl TiffRows {
         }
         self.rows_done += h;
         Ok(())
+    }
+
+    /// Admits the populated blocks, per-block encoding scratch, concurrent LZW encoders, mask
+    /// working set and index arrays for a [`Self::write_block_row`] call under `usable_memory`.
+    fn check_block_row_working_set(&self, blocks: &[(usize, usize, RasterData)], h: usize, mask: Option<&[u8]>) -> Result<()> {
+        let size = self.data_type.size_bytes();
+        let chunk_bands = if self.layout.planar { self.layout.parts } else { self.bands };
+        let input_bytes = blocks.iter().try_fold(0usize, |acc, (_, _, d)| acc.checked_add(d.len().checked_mul(size)?));
+        let tile_bytes = self
+            .chunk_w
+            .checked_mul(self.block_rows.min(self.rows))
+            .and_then(|n| n.checked_mul(chunk_bands))
+            .and_then(|n| n.checked_mul(size));
+        let fill_tiles = if self.can_omit_fill() { 0usize } else { 2usize };
+        let work_tiles = blocks.len().checked_add(fill_tiles);
+        let tile_work = tile_bytes.and_then(|b| work_tiles?.checked_mul(b)).and_then(|n| n.checked_mul(2));
+        let image_indices =
+            self.offsets.capacity().checked_add(self.counts.capacity()).and_then(|n| n.checked_mul(std::mem::size_of::<u64>()));
+        let mask_work = if let Some((offsets, counts)) = &self.mask {
+            let padded = self.chunk_w.checked_mul(self.across).and_then(|n| n.checked_mul(h));
+            let indices = offsets
+                .capacity()
+                .checked_add(counts.capacity())
+                .and_then(|n| n.checked_mul(3))
+                .and_then(|n| self.across.checked_mul(2).and_then(|m| n.checked_add(m)))
+                .and_then(|n| n.checked_mul(std::mem::size_of::<u64>()));
+            padded
+                .and_then(|n| n.checked_mul(3))
+                .and_then(|n| n.checked_add(mask.map_or(0, <[u8]>::len)))
+                .and_then(|n| indices.and_then(|m| n.checked_add(m)))
+        } else {
+            Some(0)
+        };
+        let lzw_scratch = if self.compression == Compression::Lzw {
+            blocks
+                .len()
+                .max(usize::from(!self.can_omit_fill()))
+                .min(crate::par::threads())
+                .checked_mul(super::tiff_lzw::Encoder::SCRATCH_BYTES)
+        } else {
+            Some(0)
+        };
+        let bytes = [input_bytes, tile_work, image_indices, mask_work, lzw_scratch, Some(1 << 20)]
+            .into_iter()
+            .try_fold(0usize, |total, b| total.checked_add(b?));
+        crate::dataset::fallible::check_usable(bytes, || "a GeoTIFF block-row working set is too large to allocate".into())
+            .map(|_| ())
+            .map_err(Error::ResourceLimit)
     }
 
     fn packed_bits(&self) -> Option<u16> {
@@ -8866,21 +8916,7 @@ following conditions:
                         let mask: Vec<u8> = (0..rows * cols).map(|i| if i % 7 == 0 { 0 } else { 255 }).collect();
                         let mask_ref = with_mask.then_some(mask.as_slice());
 
-                        let mut header_raster = Raster::from_data_native(cfg, filled_raster_data(t, 0, 0.0)).unwrap_or_else(|_| {
-                            Raster::new(crate::raster::RasterConfig {
-                                cols: 1,
-                                rows: 1,
-                                bands: 1,
-                                data_type: t,
-                                nodata: fill,
-                                ..Default::default()
-                            })
-                        });
-                        header_raster.cols = cols;
-                        header_raster.rows = rows;
-                        header_raster.bands = 2;
-                        header_raster.data = RasterData::new_filled(t, 0, 0.0);
-                        let header = crate::RasterDataset::new(header_raster, nodata.is_some());
+                        let header = crate::RasterDataset::new(Raster::new(cfg), nodata.is_some());
 
                         let ref_path = dir.path().join("ref.tif");
                         let fast_path = dir.path().join("fast.tif");
@@ -8998,6 +9034,8 @@ following conditions:
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("huge_sparse.tif");
         let (cols, rows, bands, tile) = (100_000usize, 100_000usize, 4usize, 256usize);
+        // Header-only RasterDataset: start from a 1x1x1 Raster so `Raster::new` does not allocate
+        // 80 GB of pixel storage that `GeoTiffWriter::create` never reads.
         let cfg = crate::raster::RasterConfig { cols: 1, rows: 1, bands: 1, data_type: DataType::U16, nodata: 9.0, ..Default::default() };
         let mut r = Raster::new(cfg);
         r.cols = cols;

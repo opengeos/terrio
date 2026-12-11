@@ -654,3 +654,39 @@ def test_geotiff_writer_write_fill_and_write_block_row(tmp_path):
         expected[:, :16, :32] = 42
         expected[:, 48:50, 64:80] = 99
         np.testing.assert_array_equal(data, expected)
+
+
+@pytest.mark.parametrize("dtype", ["complex64", "complex128", "complex_int16"])
+@pytest.mark.parametrize("nodata", [None, 0.0, 5.0], ids=["none", "zero", "nonzero"])
+def test_complex_spill_fast_path_and_fallback(tmp_path, monkeypatch, dtype, nodata):
+    """Covers complex dtypes through the spill fast path (`nodata` None or `+0.0`, where both
+    components equal `+0.0`) and fallback (`nodata=5.0`, where unwritten pixels hold `5 + 0j`)."""
+    monkeypatch.setenv("TERRIO_RIO_IN_MEMORY_LIMIT", "1000")
+    path = tmp_path / "complex_sparse.tif"
+    buf_dtype = "complex64" if dtype in ("complex64", "complex_int16") else "complex128"
+    fill = complex(0 if nodata is None else nodata, 0)
+    expected = np.full((1, 128, 128), fill, buf_dtype)
+    expected[0, 5:20, 10:30] = 3 + 4j
+    with rio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=128,
+        height=128,
+        count=1,
+        dtype=dtype,
+        nodata=nodata,
+        tiled=True,
+        blockxsize=64,
+        blockysize=64,
+        compress="deflate",
+        sparse_ok=True,
+    ) as dst:
+        dst.write(expected[:, 5:20, 10:30], window=Window(10, 5, 20, 15))
+    total, stored = _tile_counts(path)
+    assert total == 4
+    # With nodata None or 0.0, both real and imag parts of unwritten tiles are +0.0, so 3 tiles
+    # are omitted. With nodata 5.0, unwritten tiles hold 5 + 0j (imag != 5), so all 4 are stored.
+    assert stored == (1 if nodata in (None, 0.0) else 4)
+    with rio.open(path) as src:
+        np.testing.assert_array_equal(src.read(), expected)

@@ -4063,6 +4063,7 @@ class DatasetWriter(DatasetReader):
                     tile = np.ascontiguousarray(spill.window([plane], y0, x0, vh, vw))
                     blocks.append((plane, col, tile))
             w.write_block_row(blocks, m)
+            del blocks
             br += 1
 
     def _new_structure_defaults(self) -> list[ColorInterp]:
