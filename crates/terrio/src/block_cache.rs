@@ -27,12 +27,13 @@
 //! An 8-bit CMYK image, which GDAL reads through its RGBA bands, keeps its chunks.
 //!
 //! An open Zarr array (each
-//! level of a multiscale store is one) keeps at most 16 MiB of decoded chunks, whatever the cache's
-//! size, its least recently used dropped first: the chunks (or inner chunks of a shard) a window
-//! read covers only in part (along its edges, which an adjacent tile of a grid shares, or along a
-//! band dimension), and none of those it covers whole, even when a later window overlapping it
-//! reads them again. A read whose decoded values take more than a quarter of those 16 MiB (or of
-//! the cache, when smaller) keeps none (a decimated read: the values of the window it samples).
+//! level of a multiscale store is one) keeps at most 16 MiB of decoded chunks, or a quarter of the
+//! cache when that is more (above 64 MiB), its least recently used dropped first: the chunks (or
+//! inner chunks of a shard) a window read covers only in part (along its edges, which an adjacent
+//! tile of a grid shares, or along a band dimension), and none of those it covers whole, even when a
+//! later window overlapping it reads them again. A read whose decoded values take more than a
+//! quarter of that share (or of the cache, when smaller) keeps none (a decimated read: the values of
+//! the window it samples).
 //!
 //! The cache holds at most [`max_bytes`] bytes of decoded samples (and a small fixed overhead per
 //! chunk), dropping the least recently used chunks first. A chunk larger than the cache is not

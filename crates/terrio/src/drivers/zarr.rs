@@ -1481,19 +1481,29 @@ fn partly_covered(a: &Array, (start, shape): (&[usize], &[usize]), origin: &[usi
     (0..origin.len()).any(|d| origin[d] < start[d] || (origin[d] + cshape[d]).min(a.shape[d]) > start[d] + shape[d])
 }
 
-/// The most bytes of decoded chunks an open array keeps in [`crate::block_cache`], whatever the
-/// cache's size: its least recently used are dropped first. Enough for the chunks a row of windows
-/// of 512 x 512 off the chunk grid keeps over an array 4096 elements wide in chunks of 256 x 256
-/// Float32 (at most three rows of 16, about 12 MiB).
+/// The most bytes of decoded chunks an open array keeps in [`crate::block_cache`] under the default
+/// 64 MiB cache, or any smaller one: its least recently used are dropped first. Enough for the
+/// chunks a row of windows of 512 x 512 off the chunk grid keeps over an array 4096 elements wide
+/// in chunks of 256 x 256 Float32 (at most three rows of 16, about 12 MiB).
 const KEPT_PER_ARRAY: u64 = 16 << 20;
+
+/// The most bytes of decoded chunks an open array keeps: [`KEPT_PER_ARRAY`], or a quarter of the
+/// cache ([`crate::block_cache::max_bytes`]) when larger, so that a cache raised with
+/// `TERRIO_CACHEMAX` or `GDAL_CACHEMAX` keeps the chunks of larger reads: with a 512 MiB cache, an
+/// array keeps up to 128 MiB, enough for all 96 MiB of decoded chunks of a 12-band 2048 x 2048
+/// UInt16 cube that 16 windows of 512 x 512 cover in part. Each open array has its own share; the
+/// cache's size still bounds them all.
+fn kept_per_array() -> u64 {
+    (crate::block_cache::max_bytes() / 4).max(KEPT_PER_ARRAY)
+}
 
 /// The region of shape `shape` at `start` of an array, when a read of it keeps the chunks it
 /// covers in part ([`decode_chunk`]): when the region's elements take at most a quarter of what the
-/// array may keep ([`KEPT_PER_ARRAY`], or the cache's size, [`crate::block_cache::max_bytes`], when
+/// array may keep ([`kept_per_array`], or the cache's size, [`crate::block_cache::max_bytes`], when
 /// smaller). A larger read keeps none, so that it adds nothing to the cache.
 fn kept_region<'a>(a: &Array, start: &'a [usize], shape: &'a [usize]) -> Option<(&'a [usize], &'a [usize])> {
     let bytes = shape.iter().try_fold(a.data_type.size_bytes() as u64, |n, &d| n.checked_mul(d as u64))?;
-    (bytes <= crate::block_cache::max_bytes().min(KEPT_PER_ARRAY) / 4).then_some((start, shape))
+    (bytes <= crate::block_cache::max_bytes().min(kept_per_array()) / 4).then_some((start, shape))
 }
 
 /// Decodes the chunk at grid position `idx` of an array and hands it to `put`; for a shard read by
@@ -1508,7 +1518,7 @@ fn kept_region<'a>(a: &Array, start: &'a [usize], shape: &'a [usize]) -> Option<
 /// block cache serves its Zarr blocks. GDAL keeps every block it decodes; a read here keeps none of
 /// the chunks it covers whole, and a read larger than a quarter of what the array may keep none at
 /// all, so the reads that take the most memory add nothing to the cache. An array keeps at most
-/// [`KEPT_PER_ARRAY`] bytes, its least recently used chunks dropped first.
+/// [`kept_per_array`] bytes, its least recently used chunks dropped first.
 #[allow(clippy::too_many_arguments)]
 fn decode_chunk(
     a: &Array,
@@ -1547,7 +1557,7 @@ fn decode_chunk(
             // A placeholder image size: the cache counts a chunk's bytes, and Zarr reads never
             // use the size.
             let len = buf.bytes.len();
-            crate::block_cache::insert_within(a.cache.0, s, i, tiff::decoder::DecodingResult::U8(buf.bytes), (len, 1), KEPT_PER_ARRAY);
+            crate::block_cache::insert_within(a.cache.0, s, i, tiff::decoder::DecodingResult::U8(buf.bytes), (len, 1), kept_per_array());
         }
     };
     let Some(shard) = p.shard.as_ref().filter(|_| p.codecs.is_empty()) else {
@@ -4197,12 +4207,12 @@ mod tests {
         assert!((0..64).all(|i| !kept(&a, i / 8, i % 8)));
     }
 
-    /// However large the cache, an open array keeps at most [`KEPT_PER_ARRAY`] bytes of chunks,
-    /// its least recently used dropped first: 16 windows, each covering four chunks of 512 KiB in
-    /// part, read 36 such chunks (18 MiB); the first window's are dropped, the last one's kept.
+    /// Under the default 64 MiB cache, an open array keeps at most [`KEPT_PER_ARRAY`] bytes of
+    /// chunks, its least recently used dropped first: 16 windows, each covering four chunks of
+    /// 512 KiB in part, read 36 such chunks (18 MiB); the first window's are dropped, the last
+    /// one's kept. Under a cache of 512 MiB, a quarter of it: all 36 are kept.
     #[test]
     fn an_array_keeps_at_most_its_share_of_the_cache() {
-        let _guard = crate::block_cache::tests::cache_test_guard(512 << 20);
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("share.zarr");
         std::fs::create_dir_all(&p).unwrap();
@@ -4223,17 +4233,31 @@ mod tests {
                 std::fs::write(p.join(format!("c/{y}/{x}")), &zeros).unwrap();
             }
         }
+        // Along chunk rows 0 and 1, then one window over rows 2 and 3: the chunks kept.
+        let read = || {
+            let a = read_array(&Node::local(&p)).unwrap();
+            for x in 0..15 {
+                read_region(&a, &[256, x * 512 + 256], &[512, 512]).unwrap();
+            }
+            read_region(&a, &[1280, 256], &[512, 512]).unwrap();
+            (0..4)
+                .flat_map(|y| (0..16).map(move |x| (y, x)))
+                .filter(|&(y, x)| crate::block_cache::contains(a.cache.0, y * 16 + x, 0))
+                .collect::<Vec<_>>()
+        };
+        let kept = {
+            let _guard = crate::block_cache::tests::cache_test_guard(64 << 20);
+            read()
+        };
+        assert!(kept.len() * (512 * 512 * 2 + 64) <= KEPT_PER_ARRAY as usize, "{} chunks kept", kept.len());
+        assert!([(0, 0), (0, 1), (1, 0), (1, 1)].iter().all(|c| !kept.contains(c)), "the first window's are dropped");
+        assert!([(2, 0), (2, 1), (3, 0), (3, 1)].iter().all(|c| kept.contains(c)), "the last window's are kept");
+        let _guard = crate::block_cache::tests::cache_test_guard(512 << 20);
+        assert_eq!(read().len(), 36, "a quarter of 512 MiB keeps every chunk covered in part");
+        // A read of 12 MiB, over the 4 MiB a 64 MiB cache allows and under 32 MiB, keeps its edges.
         let a = read_array(&Node::local(&p)).unwrap();
-        // Along chunk rows 0 and 1, then one window over rows 2 and 3.
-        for x in 0..15 {
-            read_region(&a, &[256, x * 512 + 256], &[512, 512]).unwrap();
-        }
-        read_region(&a, &[1280, 256], &[512, 512]).unwrap();
-        let kept = |y: usize, x: usize| crate::block_cache::contains(a.cache.0, y * 16 + x, 0);
-        let count = (0..4).flat_map(|y| (0..16).map(move |x| (y, x))).filter(|&(y, x)| kept(y, x)).count();
-        assert!(count * (512 * 512 * 2 + 64) <= KEPT_PER_ARRAY as usize, "{count} chunks kept");
-        assert!([(0, 0), (0, 1), (1, 0), (1, 1)].iter().all(|&(y, x)| !kept(y, x)), "the first window's are dropped");
-        assert!([(2, 0), (2, 1), (3, 0), (3, 1)].iter().all(|&(y, x)| kept(y, x)), "the last window's are kept");
+        read_region(&a, &[256, 256], &[1536, 4096]).unwrap();
+        assert!(crate::block_cache::contains(a.cache.0, 0, 0) && !crate::block_cache::contains(a.cache.0, 16 + 1, 0));
     }
 
     /// Chunks stored in Fortran order (v2, little- and big-endian) and transposed (v3: by the
