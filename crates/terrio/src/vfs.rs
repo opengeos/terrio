@@ -587,7 +587,7 @@ fn archive_main_member(path: &Path) -> Option<String> {
 
 /// The main dataset among an archive's entry names: the first (by name) with the
 /// highest-priority extension. A Zarr store is its directory, whose files are not candidates.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn main_member(names: &[String]) -> Option<String> {
     let mut candidates: Vec<String> = names
         .iter()
@@ -1133,7 +1133,7 @@ fn is_past_declared(e: &std::io::Error) -> bool {
 }
 
 /// The names of an archive's entries, with `/` separators.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn entry_names<R: Read + Seek>(zip: &zip::ZipArchive<R>) -> Vec<String> {
     (0..zip.len()).map(|i| zip.name_for_index(i).and_then(|n| n.ok()).map(|n| n.replace('\\', "/")).unwrap_or_default()).collect()
 }
@@ -1142,7 +1142,7 @@ fn entry_names<R: Read + Seek>(zip: &zip::ZipArchive<R>) -> Vec<String> {
 /// its stem (a shapefile's `.shx`, `.dbf`, `.prj` and `.cpg`, a raster's world file or
 /// `.aux.xml`), which drivers open next to a dataset as GDAL's do inside archives; or, when
 /// `inner` names a directory (a Zarr store), the files under it. `None` when it is in neither.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn select_entries(names: &[String], inner: &str) -> Option<Vec<usize>> {
     let split = |name: &str| -> (String, String) {
         match name.rsplit_once('/') {
@@ -1191,8 +1191,7 @@ type Prefetch<'a> = &'a dyn Fn(&[(u64, u64)]) -> Result<()>;
 /// Validates a selected archive entry's extracted path against symlinks, traversal, and destination
 /// collisions, returning its relative path and, when under `member/`, its normalized relative tail
 /// while checking that every entry under `member/` shares one extracted store root.
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(target_family = "wasm", allow(dead_code))]
+#[cfg(not(target_family = "wasm"))]
 fn validated_entry_path(
     is_symlink: bool,
     enclosed: Option<PathBuf>,
@@ -1666,7 +1665,7 @@ fn zip_subfile_head_from<R: Read + Seek>(
 
 /// An archive's entries and the member `inner` names (its main dataset when it names none),
 /// within the [`ZipLimits`].
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn archive_member<R: Read + Seek>(mut reader: R, inner: Option<&str>) -> Result<(zip::ZipArchive<R>, Vec<String>, String, ZipLimits)> {
     let limits = ZipLimits::from_config();
     let directory = check_directory(&mut reader, &limits)?;
@@ -1716,7 +1715,7 @@ pub(crate) fn member_probe(loc: &Location, n: u64) -> Option<MemberProbe> {
 }
 
 fn probe_location(loc: &Location, n: u64, with_copy: bool) -> Option<MemberProbe> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     {
         let Location::Zip { archive, inner } = loc else { return None };
         #[cfg(remote)]
@@ -1726,7 +1725,7 @@ fn probe_location(loc: &Location, n: u64, with_copy: bool) -> Option<MemberProbe
         let Location::Local(p) = archive.as_ref() else { return None };
         probe_from(std::io::BufReader::new(std::fs::File::open(p).ok()?), inner.as_deref(), n, with_copy).ok()
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     {
         let _ = (loc, n, with_copy);
         None
@@ -1734,7 +1733,7 @@ fn probe_location(loc: &Location, n: u64, with_copy: bool) -> Option<MemberProbe
 }
 
 /// [`member_probe`] from an archive's bytes, within the [`ZipLimits`].
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 fn probe_from<R: Read + Seek>(reader: R, inner: Option<&str>, n: u64, with_copy: bool) -> Result<MemberProbe> {
     let (mut zip, names, member, limits) = archive_member(reader, inner)?;
     let base = member.rsplit('/').next().unwrap_or(&member).to_string();
