@@ -2233,10 +2233,8 @@ impl Level {
                         fill[..].try_into().map_err(|_| bad(format!("a fill value of {} bytes for elements of {size}", fill.len())))?,
                     );
                     let mut out: Vec<$t> = crate::dataset::fallible::filled(n, value, "a Zarr window")?;
-                    // SAFETY: the `n` elements of `out`, viewed as their bytes: every byte pattern
-                    // is an element of a number type, and the target stores them little-endian,
-                    // as the region's are.
-                    let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n * size_of::<$t>()) };
+                    // The elements' bytes, little-endian on this target as the region's are.
+                    let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut out[..]);
                     fill_region(a, &start, &shape, requests, allow_big, cancel, bytes)?;
                     RasterData::$variant(out)
                 }};

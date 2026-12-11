@@ -60,6 +60,8 @@ encoding_rs = "0.8.35"
 # terrio-crs built on its own: terrio decodes GeoTIFF Zstandard itself (zstd 0.14 or `zrip`).
 tiff = { version = "0.11", features = ["webp"] }
 half = "2"
+# Typed buffers viewed as their bytes (Zarr windows decoded in place); already a dependency of `wide`.
+bytemuck = { version = "1", default-features = false }
 flate2 = "1"
 fdeflate = "0.3"
 weezl = "0.2"
