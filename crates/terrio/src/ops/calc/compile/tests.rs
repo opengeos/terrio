@@ -675,8 +675,11 @@ fn inputs_named_as_constants_functions_and_types_match_the_interpreter() {
     }
 }
 
-/// The compiler runs on the caller's stack: an expression nested as deeply as the parser allows
-/// (parentheses around chains of 64 operators) is evaluated from a thread with a small one.
+/// The compiler runs on the caller's stack, to a depth bounded by [`MAX_NODES`](super::MAX_NODES):
+/// from a thread with a 1 MiB stack, the deepest expression it accepts (a left spine of 127
+/// additions, 255 nodes, in chains short enough for the parser) compiles, one more addition is
+/// declined, and the parser's deepest expression (2016 additions) is declined before any
+/// recursion.
 #[test]
 #[cfg(not(target_family = "wasm"))]
 fn large_expressions_are_left_to_the_interpreter() {
@@ -693,10 +696,30 @@ fn large_expressions_are_left_to_the_interpreter() {
         let a = raster(&mut rng, DataType::U8, 67, 70, false);
         let o = CalcOptions { calc: vec![nested(16)], ..Default::default() };
         assert!(check(&[input("A", &a)], &o));
+        // 127 additions down one left spine (255 nodes, the most that compile) compile; 128 do not.
+        let spine = |additions: usize| format!("{}{}", nested(16), "+A".repeat(additions - 120));
+        let o = CalcOptions { calc: vec![spine(127)], ..Default::default() };
+        assert!(check(&[input("A", &a)], &o));
+        let o = CalcOptions { calc: vec![spine(128)], ..Default::default() };
+        assert!(!check(&[input("A", &a)], &o));
         let deep = Expr::parse(&nested(64)).unwrap();
         assert!(super::compile(&deep, &[super::Input { name: "A".into(), dt: super::DType::U8, nodata: None }], None).is_none());
     };
     std::thread::Builder::new().stack_size(1 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+/// The interpreter's typing functions read only the types of the stand-ins they are given: an
+/// empty array types as an array of values.
+#[test]
+fn proxies_carry_only_types() {
+    use super::super::eval::{self, Arr, DType, Data, Val};
+    let empty = |dt| Val::Arr(Arr { dt, data: Data::B(Vec::new()) });
+    let full = |dt: DType| Val::Arr(Arr { dt, data: Data::F(vec![1.0; 3]) });
+    for (a, b) in [(DType::U8, DType::I16), (DType::F32, DType::I64), (DType::Bool, DType::F16), (DType::U64, DType::I8)] {
+        assert_eq!(eval::result_type(&[&empty(a), &empty(b)]).ok(), eval::result_type(&[&full(a), &full(b)]).ok(), "{a:?} {b:?}");
+        assert_eq!(eval::function_type(&empty(a), &empty(b)).ok(), eval::function_type(&full(a), &full(b)).ok(), "{a:?} {b:?}");
+        assert_eq!(eval::result_type(&[&empty(a), &Val::Float(2.5)]).ok(), eval::result_type(&[&full(a), &Val::Float(2.5)]).ok(), "{a:?}");
+    }
 }
 
 /// Each function the compiler accepts is one the interpreter's loops know: a name missing there

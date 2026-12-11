@@ -550,8 +550,10 @@ fn calc_with(inputs: &[CalcInput], o: &CalcOptions, compiled: bool) -> Result<Ra
     let chunk = (32_768 / width.max(1)).max(1) * width;
     // Each chunk is written to the output as it is computed.
     let mut data = RasterData::new_filled(out_type, n * band_count, 0.0);
-    // The interpreter takes an array of one pixel for a scalar in places (a power by an array of
-    // one pixel is a power by a number): a raster whose last chunk has one pixel is left to it.
+    // A workaround: the interpreter takes an array of one pixel for a scalar in places (a power by
+    // an array of one pixel is a power by a number), so a band whose last chunk has one pixel is
+    // left to it. Chunks are whole rows, so this is a single-column raster whose height is one more
+    // than a multiple of the chunk's rows (32,768), or a raster of one pixel.
     let one_pixel_chunk = n > 0 && (n - 1) % chunk == 0;
     // A raster whose declared type is not the type of its values (its fields are public) is left
     // to the interpreter, which reads the values it holds.

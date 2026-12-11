@@ -30,8 +30,8 @@
 //! Python integer out of range, a boolean `-`...), an integer power with a signed array exponent
 //! (negative exponents are an error), `round` with negative decimals of integers (which can
 //! overflow), a Python integer outside `int64` converted to `int64` (which the interpreter keeps
-//! out of range), and the unary operators on a constant (never needed, as constants are folded).
-//! It also declines expressions of more than [`MAX_NODES`] nodes, and programs of more than
+//! out of range). It does not compile the unary operators on a constant, which never reach it
+//! (constants are folded). It also declines expressions of more than [`MAX_NODES`] nodes, and programs of more than
 //! [`MAX_INSTRUCTIONS`] instructions (masks of many inputs with nodata included).
 
 use super::eval::{self, Arr, DType, Data, Evaluator, Fbin, Fl, Val};
@@ -309,8 +309,10 @@ enum V {
 }
 
 impl V {
-    /// A stand-in for the interpreter's value, for its typing functions (which only read the type
-    /// of an array).
+    /// A stand-in for the interpreter's value, for its typing functions (`result_type`,
+    /// `function_type`), so that the compiler types each operation with the interpreter's own
+    /// rules. A register's stand-in is an empty array of its type: those functions read the type
+    /// of an array and never its values or length (`proxies_carry_only_types` checks it).
     fn proxy(&self) -> Val {
         match self {
             V::W(v) => v.clone(),
@@ -336,9 +338,6 @@ impl V {
     }
 }
 
-/// `None`: the expression is not compiled.
-type C<T> = Option<T>;
-
 struct Builder<'a> {
     nodes: Vec<Node>,
     cse: HashMap<(Instr, DType), Reg>,
@@ -355,7 +354,7 @@ impl Builder<'_> {
     }
 
     /// The value converted to `dt` ([`Val::to`]).
-    fn to(&mut self, v: &V, dt: DType, strict: bool) -> C<V> {
+    fn to(&mut self, v: &V, dt: DType, strict: bool) -> Option<V> {
         Some(match v {
             V::W(w) => V::S(Scalar::of_arr(&*w.to(dt, strict).ok()?)?),
             V::S(s) if s.dt() == dt => v.clone(),
@@ -366,7 +365,7 @@ impl Builder<'_> {
     }
 
     /// The value as a NumPy value ([`Val::strong`]).
-    fn strong(&self, v: &V) -> C<V> {
+    fn strong(&self, v: &V) -> Option<V> {
         Some(match v {
             V::W(w) => V::S(Scalar::of_arr(&*w.strong().ok()?)?),
             v => v.clone(),
@@ -374,7 +373,7 @@ impl Builder<'_> {
     }
 
     /// The truth of each element.
-    fn truth(&mut self, v: &V) -> C<V> {
+    fn truth(&mut self, v: &V) -> Option<V> {
         let s = self.strong(v)?;
         self.to(&s, DType::Bool, false)
     }
@@ -397,7 +396,7 @@ impl Builder<'_> {
         }
     }
 
-    fn eval(&mut self, e: &Expr) -> C<V> {
+    fn eval(&mut self, e: &Expr) -> Option<V> {
         // Parts reading no input are evaluated by the interpreter.
         if !self.reads_input(e) {
             let lookup = |_: &str| None;
@@ -434,7 +433,7 @@ impl Builder<'_> {
                 acc
             }
             Expr::And(items) | Expr::Or(items) => {
-                let vals = items.iter().map(|x| self.eval(x)).collect::<C<Vec<_>>>()?;
+                let vals = items.iter().map(|x| self.eval(x)).collect::<Option<Vec<_>>>()?;
                 self.logical(&vals, if matches!(e, Expr::And(_)) { Op::And } else { Op::Or })
             }
             Expr::Not(x) => {
@@ -446,7 +445,7 @@ impl Builder<'_> {
         }
     }
 
-    fn unary_op(&mut self, op: UnaryOp, v: &V) -> C<V> {
+    fn unary_op(&mut self, op: UnaryOp, v: &V) -> Option<V> {
         match (op, v) {
             (UnaryOp::Pos, v) => Some(v.clone()),
             (_, V::W(_) | V::S(_)) => None,
@@ -458,7 +457,7 @@ impl Builder<'_> {
     }
 
     /// `logical_not`.
-    fn not(&mut self, v: &V) -> C<V> {
+    fn not(&mut self, v: &V) -> Option<V> {
         match self.truth(v)? {
             V::R(_, r) => Some(self.emit(Instr::Un(Un::Invert, r), DType::Bool)),
             _ => None,
@@ -466,8 +465,8 @@ impl Builder<'_> {
     }
 
     /// `and`, `or` and the `logical_` functions of two or more values.
-    fn logical(&mut self, vals: &[V], op: Op) -> C<V> {
-        let truths = vals.iter().map(|v| self.truth(v)).collect::<C<Vec<_>>>()?;
+    fn logical(&mut self, vals: &[V], op: Op) -> Option<V> {
+        let truths = vals.iter().map(|v| self.truth(v)).collect::<Option<Vec<_>>>()?;
         let mut acc = truths[0].clone();
         for t in &truths[1..] {
             acc = self.emit(Instr::Bin(op, acc.opd()?, t.opd()?), DType::Bool);
@@ -475,7 +474,7 @@ impl Builder<'_> {
         if matches!(acc, V::R(..)) { Some(acc) } else { None }
     }
 
-    fn binary(&mut self, op: BinOp, a: &V, b: &V) -> C<V> {
+    fn binary(&mut self, op: BinOp, a: &V, b: &V) -> Option<V> {
         if matches!(a, V::W(_)) && matches!(b, V::W(_)) {
             return None;
         }
@@ -498,7 +497,7 @@ impl Builder<'_> {
     }
 
     /// The interpreter's `arith`.
-    fn arith(&mut self, op: Op, x: &V, y: &V, dt: DType) -> C<V> {
+    fn arith(&mut self, op: Op, x: &V, y: &V, dt: DType) -> Option<V> {
         if dt == DType::Bool {
             return match op {
                 Op::Sub => None,
@@ -520,12 +519,12 @@ impl Builder<'_> {
     }
 
     /// An operation on two values converted to `dt`.
-    fn bin(&mut self, op: Op, x: &V, y: &V, dt: DType) -> C<V> {
+    fn bin(&mut self, op: Op, x: &V, y: &V, dt: DType) -> Option<V> {
         let (x, y) = (self.to(x, dt, false)?, self.to(y, dt, false)?);
         Some(self.emit(Instr::Bin(op, x.opd()?, y.opd()?), dt))
     }
 
-    fn int_binary(&mut self, op: Op, x: &V, y: &V, dt: DType) -> C<V> {
+    fn int_binary(&mut self, op: Op, x: &V, y: &V, dt: DType) -> Option<V> {
         if op == Op::Pow {
             // Negative exponents are an error: only exponents known not to be negative compile.
             match self.to(y, dt, false)? {
@@ -555,7 +554,7 @@ impl Builder<'_> {
     }
 
     /// The interpreter's `float_binary`, with its powers by 2, 0.5, -1 and 1.
-    fn float_binary(&mut self, op: Op, x: &V, y: &V, dt: DType) -> C<V> {
+    fn float_binary(&mut self, op: Op, x: &V, y: &V, dt: DType) -> Option<V> {
         let (x, y) = (self.to(x, dt, false)?, self.to(y, dt, false)?);
         if op == Op::Pow
             && let V::S(s) = &y
@@ -581,7 +580,7 @@ impl Builder<'_> {
         self.bin(op, &x, &y, dt)
     }
 
-    fn compare(&mut self, op: CmpOp, a: &V, b: &V) -> C<V> {
+    fn compare(&mut self, op: CmpOp, a: &V, b: &V) -> Option<V> {
         if matches!(a, V::W(_)) && matches!(b, V::W(_)) {
             return None;
         }
@@ -592,7 +591,7 @@ impl Builder<'_> {
         }
         // Integers compare exactly, Python integers outside the type's range included.
         let (lo, hi) = dt.range();
-        let side = |s: &mut Self, v: &V| -> C<Result<V, i128>> {
+        let side = |s: &mut Self, v: &V| -> Option<Result<V, i128>> {
             Some(match v {
                 V::W(Val::Int(i)) if *i < lo || *i > hi => Err(*i),
                 v => Ok(s.to(v, dt, false)?),
@@ -632,14 +631,14 @@ impl Builder<'_> {
         }
     }
 
-    fn reg_of(v: &V) -> C<(DType, Reg)> {
+    fn reg_of(v: &V) -> Option<(DType, Reg)> {
         match v {
             V::R(dt, r) => Some((*dt, *r)),
             _ => None,
         }
     }
 
-    fn call(&mut self, name: &str, args: &[Expr], kwargs: &[(String, Expr)]) -> C<V> {
+    fn call(&mut self, name: &str, args: &[Expr], kwargs: &[(String, Expr)]) -> Option<V> {
         let nargs = |n: std::ops::RangeInclusive<usize>| if n.contains(&args.len()) { Some(()) } else { None };
         let kw = |key: &str| kwargs.iter().find(|(k, _)| k == key).map(|(_, e)| e);
         if kwargs.iter().any(|(k, _)| !matches!((name, k.as_str()), ("round" | "around", "decimals") | ("astype", "dtype"))) {
@@ -658,7 +657,7 @@ impl Builder<'_> {
             let v = self.strong(&v)?;
             return self.to(&v, ty, false);
         }
-        let vals = args.iter().map(|a| self.eval(a)).collect::<C<Vec<_>>>()?;
+        let vals = args.iter().map(|a| self.eval(a)).collect::<Option<Vec<_>>>()?;
         let canonical = match name {
             "asin" => "arcsin",
             "acos" => "arccos",
@@ -1116,9 +1115,9 @@ fn zip2<T: Copy, U: Copy, R>(a: Src<T>, b: Src<U>, out: &mut [R], f: impl Fn(T, 
 }
 
 /// Values written over a slice's, from its first.
-struct Fill<'a, T>(&'a mut [T]);
+struct Overwrite<'a, T>(&'a mut [T]);
 
-impl<T> Extend<T> for Fill<'_, T> {
+impl<T> Extend<T> for Overwrite<'_, T> {
     #[inline(always)]
     fn extend<I: IntoIterator<Item = T>>(&mut self, values: I) {
         self.0.iter_mut().zip(values).for_each(|(o, v)| *o = v);
@@ -1152,7 +1151,7 @@ trait Native: Copy + Default + PartialOrd + Send + Sync + 'static {
     fn test(t: Test, x: Self) -> bool;
 }
 
-fn get_err() -> ! {
+fn wrong_register_type() -> ! {
     unreachable!("a register of another type")
 }
 
@@ -1207,19 +1206,19 @@ macro_rules! int_native {
             fn get(b: &Buf) -> &[Self] {
                 match b {
                     Buf::$v(v) => v,
-                    _ => get_err(),
+                    _ => wrong_register_type(),
                 }
             }
             fn get_mut(b: &mut Buf) -> &mut Vec<Self> {
                 match b {
                     Buf::$v(v) => v,
-                    _ => get_err(),
+                    _ => wrong_register_type(),
                 }
             }
             fn of(s: Scalar) -> Self {
                 match s {
                     Scalar::$v(v) => v,
-                    _ => get_err(),
+                    _ => wrong_register_type(),
                 }
             }
             #[inline(always)]
@@ -1324,19 +1323,19 @@ impl Native for bool {
     fn get(b: &Buf) -> &[Self] {
         match b {
             Buf::B(v) => v,
-            _ => get_err(),
+            _ => wrong_register_type(),
         }
     }
     fn get_mut(b: &mut Buf) -> &mut Vec<Self> {
         match b {
             Buf::B(v) => v,
-            _ => get_err(),
+            _ => wrong_register_type(),
         }
     }
     fn of(s: Scalar) -> Self {
         match s {
             Scalar::B(v) => v,
-            _ => get_err(),
+            _ => wrong_register_type(),
         }
     }
     fn f64(self) -> f64 {
@@ -1387,19 +1386,19 @@ macro_rules! float_native {
             fn get(b: &Buf) -> &[Self] {
                 match b {
                     $(Buf::$v(v))|+ => v,
-                    _ => get_err(),
+                    _ => wrong_register_type(),
                 }
             }
             fn get_mut(b: &mut Buf) -> &mut Vec<Self> {
                 match b {
                     $(Buf::$v(v))|+ => v,
-                    _ => get_err(),
+                    _ => wrong_register_type(),
                 }
             }
             fn of(s: Scalar) -> Self {
                 match s {
                     $(Scalar::$v(v))|+ => v,
-                    _ => get_err(),
+                    _ => wrong_register_type(),
                 }
             }
             #[inline(always)]
@@ -1480,7 +1479,7 @@ macro_rules! float_native {
                     Un::Trunc => each!(|x: $t| x.trunc()),
                     Un::Sqrt => each!(|x: $t| x.sqrt()),
                     Un::Func(name) => {
-                        let mut out = Fill(out);
+                        let mut out = Overwrite(out);
                         if half {
                             <$t as Fl>::map_unary(name, a, |x| x, |r| r16(r as f32) as $t, &mut out)
                         } else {
@@ -1724,7 +1723,7 @@ impl Program {
                                 b.extend_from_slice(&s[start..start + n]);
                             })*
                             (Slice::F32(_), Buf::F32(_)) => {}
-                            _ => get_err(),
+                            _ => wrong_register_type(),
                         }
                     };
                 }
