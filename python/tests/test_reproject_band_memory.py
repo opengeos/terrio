@@ -170,6 +170,12 @@ def test_large_reduced_read_bounded_rss_and_identical_pixels_at_65536(tmp_path: 
 
         path, how = sys.argv[1], sys.argv[2]
         with rio.open(path) as src:
+            # Reset VmHWM when permitted so the delta reflects the read rather than import peaks.
+            try:
+                with open("/proc/self/clear_refs", "w") as f:
+                    f.write("5\\n")
+            except OSError:
+                pass
             before = mem()
             if how == "WarpedVRT":
                 with WarpedVRT(
@@ -748,3 +754,38 @@ def test_reproject_band_gdal_grid_policy_and_periodic_longitude(tmp_path: Path) 
                     periodic_longitude=periodic,
                 )
             np.testing.assert_array_equal(_bits(got), _bits(expected))
+
+
+def test_reproject_multiband_init_dest_nodata_false_matches_array(tmp_path: Path) -> None:
+    """Multi-band `init_dest_nodata=False` with `dst_nodata=0` matches the array path."""
+    data = np.full((3, 64, 64), 42, dtype="uint8")
+    data[:, :16, :16] = 0
+    gt = from_origin(0.0, 64.0, 1.0, 1.0)
+    path = _write_raster(tmp_path / "rgb.tif", data, transform=gt, crs="EPSG:3857")
+    dst_gt = from_origin(-10.0, 74.0, 1.0, 1.0)
+
+    for prefill in (7, 0):
+        expected = np.full((3, 84, 84), prefill, dtype="uint8")
+        reproject(
+            data,
+            expected,
+            src_transform=gt,
+            src_crs="EPSG:3857",
+            dst_transform=dst_gt,
+            dst_crs="EPSG:3857",
+            dst_nodata=0,
+            init_dest_nodata=False,
+            resampling=Resampling.bilinear,
+        )
+        with trio.open(path) as src:
+            got = np.full((3, 84, 84), prefill, dtype="uint8")
+            reproject(
+                trio.band(src, [1, 2, 3]),
+                got,
+                dst_transform=dst_gt,
+                dst_crs="EPSG:3857",
+                dst_nodata=0,
+                init_dest_nodata=False,
+                resampling=Resampling.bilinear,
+            )
+        np.testing.assert_array_equal(got, expected)

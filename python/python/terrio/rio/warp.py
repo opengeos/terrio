@@ -870,6 +870,9 @@ def _reproject_band(
 ) -> tuple[Any, Affine] | None:
     """Reprojects a `Band` source in bounded memory, one output part at a time.
 
+    Mirrors the grid/CRS/alpha/nodata setup in `reproject`'s array/fallback path below — keep both
+    paths in sync when changing destination-grid or warp-option handling.
+
     Returns None only when the source or destination dtype is outside `_WINDOW_TYPES` (for
     example complex bands), letting the caller fall back to the array path.
     """
@@ -1079,12 +1082,12 @@ def _reproject_band(
         rows, cols = slice(py, py + ph), slice(px, px + pw)
         if init_dest_nodata:
             part_init = fill_val
-        elif dst_nodata is not None and src_count == 1:
+        elif dst_nodata is not None:
             if out_buf is not None:
-                existing = out_buf[0, rows, cols]
+                existing = out_buf[:, rows, cols]
             else:
                 assert data is not None
-                existing = data[rows, cols] if data.ndim == 2 else data[0, rows, cols]
+                existing = data[rows, cols] if data.ndim == 2 else data[:src_count, rows, cols]
             nd_f = float(dst_nodata)
             has_nd = (
                 bool(np.isnan(existing).any()) if np.isnan(nd_f) else bool((existing == nd_f).any())
@@ -1232,7 +1235,9 @@ def reproject(
         warp_mem_limit: The warp's working-memory limit in MB for band and dataset sources
             (0: GDAL's default, 64 MB). Destination regions whose source window exceeds this
             budget are subdivided and warped a part at a time, reading only each part's source
-            window.
+            window; pixels are identical to a single-pass warp under grid-invariant sampling
+            (the default), whereas `grid_invariant=False` uses chunk-dependent sampling whose
+            chunk boundaries shift when subdivided.
         src_geoloc_array: Unsupported.
         grid_invariant: Keep values independent of tiles (default); False selects GDAL's
             chunk-dependent sampling. None follows TERRIO_WARP_GRID.
@@ -1307,6 +1312,7 @@ def reproject(
         )
         if result is not None:
             return result
+    # Array and fallback path (mirrors `_reproject_band` above — keep setup rules in sync).
     # A dataset with a geotransform, which stands in for a missing CRS below.
     georeferenced = isinstance(source, Band) and not source.ds.transform.almost_equals(
         Affine.identity()
