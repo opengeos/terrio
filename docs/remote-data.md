@@ -20,7 +20,10 @@ end of the underlying file, matching GDAL).
 `/vsisubfile/` reads only within `[OFFSET, OFFSET + LENGTH)`: local files are read by position,
 remote objects (`http(s)://`, `s3://`, `gs://`, `az://`, `/vsicurl/`, `/vsis3/`, `/vsigs/`,
 `/vsiaz/`) are read by bounded range requests using the same credentials, retries and block cache as
-ordinary URLs, and sidecar files (`.aux.xml`, `.ovr`, `.msk`) are not probed. GeoTIFF and GRIB
+ordinary URLs, and sidecar files (`.aux.xml`, `.ovr`, `.msk`) are not probed. For `/vsisubfile/`
+over `/vsizip/`, stored and SOZip members seek directly to `OFFSET`, while non-SOZip deflated
+members decompress from the start of the member up to `OFFSET + LENGTH` and stop there without
+retaining bytes outside the requested slice. GeoTIFF and GRIB
 subfiles are opened in place (a single GRIB2 message up to 1 MiB is fetched in one range request;
 larger GeoTIFF and GRIB subfiles read headers and tiles/messages on demand within the byte range).
 Offsets past the end of the underlying file and malformed specifications are refused; a length

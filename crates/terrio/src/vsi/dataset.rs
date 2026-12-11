@@ -51,7 +51,11 @@ pub(crate) fn child(path: &str, name: &str) -> Result<String> {
     if unsafe_relative(name) || name.split(['/', '\\']).any(|s| s == "..") {
         return Err(Error::InvalidArgument("dataset component escapes its directory".into()));
     }
-    Ok(raw(&Node::parse(path)?.join(name)))
+    let node = Node::parse(path)?;
+    if matches!(node, Node::Subfile { .. }) {
+        return Err(Error::Unsupported("subfiles are not directories".into()));
+    }
+    Ok(raw(&node.join(name)))
 }
 pub(crate) fn siblings(path: &str) -> Result<Vec<String>> {
     let parent = |key: &str| key.rsplit_once('/').map_or("", |(parent, _)| parent).to_owned();

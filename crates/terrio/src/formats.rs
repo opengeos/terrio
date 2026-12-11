@@ -776,7 +776,7 @@ pub fn identify(path: &str) -> Identified {
         Named::Prefix(driver) => return Identified { by_name: vec![driver.to_string()], by_content: None },
         Named::Name(location, by_name) => (location, by_name),
     };
-    let mut remote_len = None;
+    let mut known_len = None;
     let head = if location.is_local() {
         read_head_local(Path::new(trimmed))
     } else if matches!(location, crate::vfs::Location::Zip { .. }) {
@@ -787,7 +787,7 @@ pub fn identify(path: &str) -> Identified {
         // points to no driver (so named remote subfiles cost no extra request before open).
         if location.is_local_backed() || by_name.is_empty() {
             crate::vfs::subfile_head_and_len(&location, 1024).map(|(head, len)| {
-                remote_len = Some(len);
+                known_len = Some(len);
                 head
             })
         } else {
@@ -796,7 +796,7 @@ pub fn identify(path: &str) -> Identified {
     } else if by_name.is_empty() {
         read_head_query(trimmed, &location).or_else(|| {
             read_head_remote(&location).map(|(head, len)| {
-                remote_len = Some(len);
+                known_len = Some(len);
                 head
             })
         })
@@ -805,9 +805,9 @@ pub fn identify(path: &str) -> Identified {
     };
     // An SRTM tile has no signature: its name and size are its content, as GDAL's SRTMHGT driver
     // identifies it, and terrio reads it whatever driver its extension names (`.img`, HFA's). A
-    // remote file's size is the one its first request gave.
+    // remote or subfile length comes from its bounded header read.
     let by_content = head.as_deref().and_then(|h| sniff_named(h, &by_name)).or_else(|| {
-        let tile = match remote_len {
+        let tile = match known_len {
             Some(len) => crate::drivers::hgt::is_tile(&location.file_name(), len, head.as_deref().unwrap_or_default()),
             None => location.is_local() && crate::drivers::hgt::is_hgt(Path::new(trimmed)),
         };

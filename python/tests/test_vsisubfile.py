@@ -9,6 +9,7 @@ import os
 import re
 import struct
 import threading
+import zipfile
 
 import numpy as np
 import pytest
@@ -132,7 +133,7 @@ def _start_range_server(payload: bytes):
     return server, thread, f"http://127.0.0.1:{server.server_port}", requests
 
 
-def test_vsisubfile_grib2_issue_1615_reproducer(tmp_path):
+def test_vsisubfile_grib2_reads_one_message_in_one_bounded_request(tmp_path):
     """Open one GRIB2 message by byte range in a single bounded HTTP request and locally.
 
     Args:
@@ -243,13 +244,68 @@ def test_vsisubfile_embedded_cog_lazy_reads_and_no_sidecars(tmp_path):
     container = tmp_path / "container.bin"
     container.write_bytes(blob)
 
+    # Plant conflicting sidecars beside the container; `/vsisubfile/` must ignore all of them.
+    (tmp_path / "container.bin.aux.xml").write_text(
+        "<PAMDataset><SRS>EPSG:3857</SRS>"
+        '<PAMRasterBand band="1"><NoDataValue>999</NoDataValue></PAMRasterBand>'
+        "</PAMDataset>"
+    )
+    with rio.open(
+        str(tmp_path / "container.bin.msk"),
+        "w",
+        driver="GTiff",
+        width=512,
+        height=512,
+        count=1,
+        dtype="uint8",
+    ) as msk:
+        msk.write(np.zeros((512, 512), dtype="uint8"), 1)
+    with rio.open(
+        str(tmp_path / "container.bin.ovr"),
+        "w",
+        driver="GTiff",
+        width=256,
+        height=256,
+        count=1,
+        dtype="float32",
+    ) as ovr:
+        ovr.write(np.full((256, 256), -42.0, dtype="float32"), 1)
+
     win = Window(384, 384, 128, 128)
     expected = arr[384:512, 384:512]
 
-    # Local subfile: lazy read, whole read, info, and validate_cog.
+    # Local subfile: lazy read, whole read, info, validate_cog, and sidecars ignored.
     local_sub = f"/vsisubfile/{offset}_{length},{container}"
     with rio.open(local_sub) as ds:
         np.testing.assert_array_equal(ds.read(1, window=win), expected)
+        assert ds.crs.to_epsg() == 4326
+        assert ds.nodata is None
+        # Internal COG overviews are used, never the planted -42.0 external `.ovr` sidecar.
+        ovr_preview = ds.read(1, out_shape=(256, 256))
+        assert float(ovr_preview.min()) >= 0.0
+        np.testing.assert_array_equal(
+            ds.read_masks(1, window=win), np.full((128, 128), 255, dtype="uint8")
+        )
+    # Also confirm an un-overviewed GTiff subfile does not attach the planted `.ovr` sidecar.
+    plain_tif = tmp_path / "plain.tif"
+    with rio.open(
+        str(plain_tif),
+        "w",
+        driver="GTiff",
+        width=64,
+        height=64,
+        count=1,
+        dtype="float32",
+        crs="EPSG:4326",
+        transform=rio.Affine(1, 0, 0, 0, -1, 64),
+    ) as dst:
+        dst.write(np.ones((64, 64), dtype="float32"), 1)
+    plain_bytes = plain_tif.read_bytes()
+    plain_container = tmp_path / "plain.bin"
+    plain_container.write_bytes(b"A" * 512 + plain_bytes)
+    (tmp_path / "plain.bin.ovr").write_bytes((tmp_path / "container.bin.ovr").read_bytes())
+    with rio.open(f"/vsisubfile/512_{len(plain_bytes)},{plain_container}") as ds:
+        assert ds.overviews(1) == []
     whole = terrio.open_raster(local_sub, lazy=False)
     np.testing.assert_array_equal(whole.read(1), arr)
     info = terrio.info(local_sub)
@@ -317,6 +373,28 @@ def test_vsisubfile_vector_and_vsi_helpers(tmp_path):
     if isinstance(gj, str):
         gj = json.loads(gj)
     assert gj["features"][0]["properties"]["name"] == "subfile-point"
+
+
+@pytest.mark.parametrize("compression", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED])
+def test_vsisubfile_over_vsizip_member_sniffs_and_reads_slice(tmp_path, compression):
+    """Open an embedded GRIB2 slice inside an extensionless `/vsizip/` member.
+
+    Args:
+        tmp_path: Temporary directory for the ZIP archive.
+        compression: ZIP compression mode (stored or deflated).
+    """
+    msg = _grib2_message(91, nx=16, ny=8)
+    member_bytes = b"Z" * 1024 + msg + b"T" * 1024
+    archive_path = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(archive_path, "w", compression=compression) as zf:
+        zf.writestr("payload.bin", member_bytes)
+
+    sub = f"/vsisubfile/1024_{len(msg)},/vsizip/{archive_path}/payload.bin"
+    assert terrio.vsi_read(sub) == msg
+    with rio.open(sub, driver="GRIB") as ds:
+        assert ds.driver == "GRIB"
+        assert ds.count == 1
+        assert ds.read(1)[0, 0] == 91.0
 
 
 @pytest.mark.parametrize(

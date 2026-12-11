@@ -362,8 +362,10 @@ impl Node {
                 Node::Url { base: format!("{base}/{name}"), query: query.clone() }
             }
             Node::Archive { archive, kind, inner } => Node::Archive { archive: archive.clone(), kind: *kind, inner: join_key(inner, name) },
-            Node::Subfile { source, offset, length } => {
-                Node::Subfile { source: Box::new(source.join(name)), offset: *offset, length: *length }
+            // Subfiles are never directories; callers guard against joining onto one.
+            Node::Subfile { .. } => {
+                debug_assert!(false, "Node::join called on a Node::Subfile");
+                self.clone()
             }
         }
     }
@@ -442,32 +444,8 @@ impl Node {
             layers.push((*offset, *length));
             cur = source;
         }
-        let mut acc_offset = 0u64;
-        let mut acc_len: Option<u64> = None;
-        for (offset, length) in layers.into_iter().rev() {
-            if let Some(outer_len) = acc_len {
-                if offset > outer_len {
-                    return Err(Error::InvalidArgument(format!(
-                        "subfile offset {offset} is past the end of the outer subfile ({outer_len} bytes)"
-                    )));
-                }
-                let avail = outer_len - offset;
-                acc_len = Some(match length {
-                    Some(len) if len > 0 => len.min(avail),
-                    _ => avail,
-                });
-            } else {
-                acc_len = length.filter(|&len| len > 0);
-            }
-            acc_offset =
-                acc_offset.checked_add(offset).ok_or_else(|| Error::InvalidArgument("nested subfile offset overflows u64".into()))?;
-            if let Some(len) = acc_len
-                && acc_offset.checked_add(len).is_none()
-            {
-                return Err(Error::InvalidArgument("nested subfile range overflows u64".into()));
-            }
-        }
-        Ok((cur, acc_offset, acc_len))
+        let (offset, length) = crate::vfs::compose_subfile_ranges(&layers)?;
+        Ok((cur, offset, length))
     }
 }
 
@@ -1467,21 +1445,83 @@ fn read_subfile(node: &Node, out: &mut dyn Sink) -> Result<u64> {
         #[cfg(not(remote))]
         Node::S3 { .. } | Node::Url { .. } => Err(Error::Unsupported(remote_disabled_message())),
         Node::Archive { archive, kind, inner } => {
-            let mut mem = Memory::default();
-            read_member(archive, *kind, inner, &mut mem)?;
-            let total = mem.0.len() as u64;
-            if offset > total {
-                return Err(Error::InvalidArgument(format!("subfile offset {offset} is past the end of '{inner}' ({total} bytes)")));
+            /// Streams an archive member through `out`, discarding the first `offset` bytes and
+            /// stopping as soon as `length` bytes have been written so the full member is never
+            /// buffered in memory.
+            struct SliceSink<'a> {
+                out: &'a mut dyn Sink,
+                offset: u64,
+                length: Option<u64>,
+                seen: u64,
+                written: u64,
+                stopped: bool,
             }
-            let avail = total - offset;
-            let len = match length {
-                Some(l) if l > 0 => l.min(avail),
-                _ => avail,
-            };
-            let slice = &mem.0[offset as usize..(offset + len) as usize];
-            out.expect(len)?;
-            out.write_all(slice)?;
-            Ok(len)
+            impl Write for SliceSink<'_> {
+                fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                    if self.stopped {
+                        return Err(std::io::Error::other("subfile slice complete"));
+                    }
+                    let chunk_len = data.len() as u64;
+                    let start = self.seen;
+                    let end = start.saturating_add(chunk_len);
+                    self.seen = end;
+                    if end <= self.offset {
+                        return Ok(data.len());
+                    }
+                    let slice_start = self.offset.saturating_sub(start) as usize;
+                    let mut slice = &data[slice_start..];
+                    if let Some(limit) = self.length {
+                        let remaining = limit.saturating_sub(self.written);
+                        if remaining == 0 {
+                            self.stopped = true;
+                            return Err(std::io::Error::other("subfile slice complete"));
+                        }
+                        if slice.len() as u64 > remaining {
+                            slice = &slice[..remaining as usize];
+                        }
+                    }
+                    if !slice.is_empty() {
+                        self.out.write_all(slice)?;
+                        self.written += slice.len() as u64;
+                    }
+                    if self.length.is_some_and(|limit| self.written >= limit) {
+                        self.stopped = true;
+                        return Err(std::io::Error::other("subfile slice complete"));
+                    }
+                    Ok(data.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    self.out.flush()
+                }
+            }
+            impl Sink for SliceSink<'_> {
+                fn expect(&mut self, total: u64) -> Result<()> {
+                    if self.offset > total {
+                        return Err(Error::InvalidArgument(format!(
+                            "subfile offset {} is past the end of the archive member ({total} bytes)",
+                            self.offset
+                        )));
+                    }
+                    let avail = total - self.offset;
+                    let want = match self.length {
+                        Some(l) if l > 0 => l.min(avail),
+                        _ => avail,
+                    };
+                    self.out.expect(want)
+                }
+            }
+            let mut slice_sink = SliceSink { out, offset, length: length.filter(|&l| l > 0), seen: 0, written: 0, stopped: false };
+            let result = read_member(archive, *kind, inner, &mut slice_sink);
+            if !slice_sink.stopped {
+                result?;
+                if slice_sink.seen < offset {
+                    return Err(Error::InvalidArgument(format!(
+                        "subfile offset {offset} is past the end of '{inner}' ({} bytes)",
+                        slice_sink.seen
+                    )));
+                }
+            }
+            Ok(slice_sink.written)
         }
         Node::Subfile { .. } => unreachable!("flatten_subfile unwraps nested subfiles"),
     }
@@ -2068,6 +2108,9 @@ fn archive_target(root: &Node, name: &str) -> Result<Node> {
 }
 
 fn checked_child_target(root: &Node, name: &str, portable: bool) -> Result<Node> {
+    if matches!(root, Node::Subfile { .. }) {
+        return Err(Error::Unsupported("subfiles are not directories".into()));
+    }
     if unsafe_destination_name(root, name, portable) {
         return Err(Error::InvalidArgument("refusing unsafe path traversal in copy source".into()));
     }
