@@ -177,12 +177,16 @@ impl Collected {
     }
 }
 
-fn parse<R: BufRead>(input: R) -> Result<Vec<Layer>> {
+fn parse<R: BufRead>(mut input: R) -> Result<Vec<Layer>> {
+    if input.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
+        input.consume(3);
+    }
     let mut reader = Reader::from_reader(input);
     let mut buf = Vec::new();
     // TRANSFER (depth 0) > DATASECTION > basket > object: an object opens at depth 3.
     let mut depth = 0usize;
     // The header (`HEADERSECTION > MODELS > MODEL`) is also three deep, but holds no objects.
+    let mut in_header = false;
     let mut in_data = false;
     let mut rooted = false;
     let mut open: Vec<Element> = Vec::new();
@@ -211,7 +215,9 @@ fn parse<R: BufRead>(input: R) -> Result<Vec<Layer>> {
                     return Err(invalid(format!("elements nest deeper than {} levels", MAX_DEPTH)));
                 }
                 if depth == 1 {
-                    in_data = e.local_name().into_inner() == "DATASECTION";
+                    let local = e.local_name().into_inner();
+                    in_header = local == "HEADERSECTION";
+                    in_data = local == "DATASECTION";
                 }
                 if in_data && depth == 2 && xml::element(e, true)?.attr("KIND") == Some("UPDATE") {
                     return Err(incremental());
@@ -231,6 +237,7 @@ fn parse<R: BufRead>(input: R) -> Result<Vec<Layer>> {
             Event::End(_) => {
                 depth = depth.saturating_sub(1);
                 if depth == 1 {
+                    in_header = false;
                     in_data = false;
                 }
                 if in_data && depth >= 3 {
@@ -243,8 +250,9 @@ fn parse<R: BufRead>(input: R) -> Result<Vec<Layer>> {
             }
             Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => match open.last_mut() {
                 Some(top) => xml::append_text(&mut top.text, &event, true)?,
-                // Text between objects is outside the coding: refused, as it is inside one.
-                None if in_data && !matches!(&event, Event::Text(t) if t.as_bytes().iter().all(u8::is_ascii_whitespace)) => {
+                // Text outside an object (except in HEADERSECTION) is outside the coding: refused,
+                // as it is inside one.
+                None if !in_header && !matches!(&event, Event::Text(t) if t.as_bytes().iter().all(u8::is_ascii_whitespace)) => {
                     return Err(invalid("text outside an object"));
                 }
                 None => {}
@@ -416,8 +424,16 @@ fn number(e: &Element, name: &str) -> Result<Option<f64>> {
 
 fn coord(e: &Element) -> Result<Coord> {
     only(e, &["C1", "C2", "C3"])?;
-    if (1..e.children.len()).any(|i| e.children[..i].iter().any(|c| c.name == e.children[i].name)) {
-        return Err(invalid("a COORD repeats a component"));
+    let mut seen = [false; 3];
+    for c in &e.children {
+        let slot = match c.name.as_str() {
+            "C1" => 0,
+            "C2" => 1,
+            _ => 2,
+        };
+        if std::mem::replace(&mut seen[slot], true) {
+            return Err(invalid("a COORD repeats a component"));
+        }
     }
     let x = number(e, "C1")?.ok_or_else(|| invalid("COORD without C1"))?;
     let y = number(e, "C2")?.ok_or_else(|| invalid("COORD without C2"))?;
@@ -509,6 +525,9 @@ fn value(e: &Element) -> Result<Value> {
         }
         return Ok(Value::Object(map));
     }
+    if e.attr("BID").is_some() || e.attr("ORDER_POS").is_some() {
+        return Err(invalid(format!("{} has BID or ORDER_POS without REF", e.name)));
+    }
     match e.children.as_slice() {
         [] => Ok(string(e.attr("OID").unwrap_or(&e.text))),
         [blackbox] if blackbox.name == "BINBLBOX" => Ok(string(&blackbox.text)),
@@ -524,8 +543,8 @@ fn value(e: &Element) -> Result<Value> {
 /// A structure value as an object of its attributes.
 fn structure(e: &Element) -> Result<Value> {
     // A reference is an attribute of a structure, not the structure itself (manual 3.3.11.14).
-    if e.attr("REF").is_some() {
-        return Err(invalid(format!("the structure {} has a REF", e.name)));
+    if e.attr("REF").is_some() || e.attr("BID").is_some() || e.attr("ORDER_POS").is_some() {
+        return Err(invalid(format!("the structure {} has a reference attribute", e.name)));
     }
     let mut map = Map::new();
     for attribute in &e.children {
@@ -698,6 +717,15 @@ mod tests {
         assert_eq!(text(&parse(repeated.as_bytes()).unwrap()[0], "L", 0), r#"[{"M.A":{"V":"1"}},{"M.A":{"V":"2"}}]"#);
         assert_eq!(text(a, "E", 0), r#"{"REF":"p2","M.T.As":{"Note":"n"}}"#);
         assert_eq!(text(a, "L", 0), r#"[{"M.A":{"V":"1"}},{"M.B":{"Q":{"REF":"q","BID":"b2","ORDER_POS":"1"}}}]"#);
+        for bad in [
+            r#"<M.T.A TID="1"><R BID="b2"/></M.T.A>"#,
+            r#"<M.T.A TID="1"><R ORDER_POS="1"/></M.T.A>"#,
+            r#"<M.T.A TID="1"><L><M.S BID="b2"/></L></M.T.A>"#,
+        ] {
+            assert!(parse(data(bad).as_bytes()).is_err(), "BID/ORDER_POS without REF must be refused: {bad}");
+        }
+        let basket_bid = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T BID="b1"><M.T.A TID="1" BID="b1"><N>x</N></M.T.A></M.T></DATASECTION></TRANSFER>"#;
+        assert!(parse(basket_bid.as_bytes()).is_ok(), "basket and object BID remain accepted");
     }
 
     #[test]
@@ -751,8 +779,18 @@ mod tests {
         ] {
             assert!(parse(data(body).as_bytes()).is_err(), "{body}");
         }
+        let many_c1 = format!("<M.T.A TID=\"1\"><G><COORD>{}</COORD></G></M.T.A>", "<C1>0</C1>".repeat(5_000));
+        assert!(parse(data(&many_c1).as_bytes()).is_err(), "repeated COORD components are refused in linear time");
         let in_datasection = data(r#"<M.T.A TID="1"/>"#).replace("<DATASECTION>", "<DATASECTION>junk");
         assert!(parse(in_datasection.as_bytes()).is_err(), "text directly inside DATASECTION");
+        let in_transfer = data(r#"<M.T.A TID="1"/>"#).replace("<DATASECTION>", "junk<DATASECTION>");
+        assert!(parse(in_transfer.as_bytes()).is_err(), "text directly inside TRANSFER before DATASECTION");
+        let trailing = format!("{}garbage", data(r#"<M.T.A TID="1"/>"#));
+        assert!(parse(trailing.as_bytes()).is_err(), "trailing text after TRANSFER");
+        let leading = format!("garbage{}", data(r#"<M.T.A TID="1"/>"#));
+        assert!(parse(leading.as_bytes()).is_err(), "leading text before TRANSFER");
+        let with_header_and_bom = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<TRANSFER xmlns=\"http://www.interlis.ch/INTERLIS2.3\">\n  <HEADERSECTION VERSION=\"2.3\"><COMMENT>free text in header</COMMENT></HEADERSECTION>\n  <DATASECTION>\n    <M.T>\n      <M.T.A TID=\"1\"/>\n    </M.T>\n  </DATASECTION>\n</TRANSFER>\n";
+        assert!(parse(with_header_and_bom.as_bytes()).is_ok(), "BOM, XML decl, header text, and indentation pass");
         let indented = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION>  <M.T>  <M.T.A TID="1"/>  </M.T>  </DATASECTION></TRANSFER>"#;
         assert!(parse(indented.as_bytes()).is_ok(), "whitespace indentation in DATASECTION and basket passes");
         let update = data(r#"<M.T.A TID="1"/>"#).replace("<M.T>", r#"<M.T KIND="UPDATE">"#);
