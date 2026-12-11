@@ -414,6 +414,12 @@ def test_http_ranges_larger_than_a_piece_are_served_whole_and_counted(tmp_path, 
         server.server_close()
 
 
+def test_range_server_sends_without_nagle_delays():
+    """The headers and the body are written separately: without TCP_NODELAY a small body waits
+    for the client's delayed ACK (~40 ms), inflating every remote time."""
+    assert perf_matrix._Handler.disable_nagle_algorithm
+
+
 def test_s3_source_reads_the_served_files_as_a_bucket_through_gdal(tmp_path, monkeypatch):
     """GDAL's `/vsis3/` reads `s3://BUCKET/<file>` from the HTTP source, path-style and signed.
 
