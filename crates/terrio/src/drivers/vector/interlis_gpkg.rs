@@ -187,14 +187,14 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>) -> Result<I
         .collect();
     let aspatial: Vec<bool> = spatial.iter().map(|s| !s).collect();
 
-    // A journal or write-ahead log of the replaced database would be applied to the new one.
+    // A journal or write-ahead log beside the output, left by the database replaced or by one
+    // since deleted, would be applied to the new one.
     let target = Path::new(dst);
-    if let Ok(existing) = std::fs::canonicalize(target) {
-        if crate::drivers::sqlite_edit::has_hot_journal(&existing)? {
-            return Err(Error::Unsupported(format!("'{dst}' has a hot rollback journal; open it with SQLite to recover it first")));
-        }
-        crate::drivers::sqlite_edit::ensure_no_wal(&existing)?;
+    let existing = std::fs::canonicalize(target).unwrap_or_else(|_| target.into());
+    if crate::drivers::sqlite_edit::has_hot_journal(&existing)? {
+        return Err(Error::Unsupported(format!("'{dst}' has a hot rollback journal; open it with SQLite to recover it first")));
     }
+    crate::drivers::sqlite_edit::ensure_no_wal(&existing)?;
 
     // Written beside the output and renamed over it, so that a failure leaves what was there.
     crate::drivers::gtiff_update::replace_file(target, |file| {
@@ -404,6 +404,10 @@ mod tests {
         std::fs::write(path("real.gpkg-wal"), [0u8; 64]).unwrap();
         assert!(import_interlis_gpkg(&path("a.xtf"), &path("real.gpkg"), None).is_err());
         std::fs::remove_file(path("real.gpkg-wal")).unwrap();
+        // Also left beside an output that does not exist.
+        std::fs::write(path("new.gpkg-wal"), [0u8; 64]).unwrap();
+        assert!(import_interlis_gpkg(&path("a.xtf"), &path("new.gpkg"), None).is_err());
+        assert!(!dir.path().join("new.gpkg").exists());
 
         // A class named as the mapping table of another one.
         let xtf = transfer(r#"<M.T BID="b"><M.T.A TID="a"><r REF="a"/></M.T.A><M.T.A__r TID="b"/></M.T>"#);
