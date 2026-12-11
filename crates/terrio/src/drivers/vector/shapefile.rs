@@ -848,8 +848,10 @@ pub(crate) struct Summary {
     pub extent: Option<(f64, f64, f64, f64)>,
 }
 
-/// The most records [`summarize`] decodes to find whether the geometries have Z or M values.
-const SAMPLED_RECORDS: usize = 800;
+/// The most bytes of `.shx` entries and `.shp` records [`summarize`] reads to find whether the
+/// geometries have Z or M values: past it the files are read whole instead, as they would be
+/// anyway, rather than record by record.
+const SAMPLED_BYTES: u64 = 1 << 20;
 
 /// The [`Summary`] of the shapefile whose `.shp` starts with `head` and is `shp_len` long, its
 /// `.shx` `shx_len` long, its `.dbf` opened by [`dbf_random`] and its `.prj` text (`prj` is
@@ -858,7 +860,8 @@ const SAMPLED_RECORDS: usize = 800;
 /// read for their headers, and a type with Z or M values for its first 100 live geometries, as
 /// [`crate::vector::geometry_type_name`] looks at a layer read whole. `None` for a shapefile to
 /// read whole instead: an unknown or null shape type, a `.shx` that is not one, bounds that are
-/// not finite, or more than [`SAMPLED_RECORDS`] records to decode for those geometries.
+/// not finite, or more than [`SAMPLED_BYTES`] to read for those geometries (judged first from
+/// the records' mean size, so that large records are not fetched at all).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn summarize<S: std::io::Read + std::io::Seek, X: std::io::Read + std::io::Seek, D: std::io::Read + std::io::Seek>(
     head: &[u8; 100],
@@ -894,29 +897,36 @@ pub(crate) fn summarize<S: std::io::Read + std::io::Seek, X: std::io::Read + std
         }
     }
     // A 2D type's geometries have neither Z nor M.
+    let (mut has_z, mut has_m) = (false, false);
     if !matches!(shape_type, 1 | 3 | 5 | 8) {
+        // 100 records of the mean size (in the `.shp` after its header) would not fit.
+        if (shp_len.saturating_sub(100) / feature_count.max(1) as u64 + 8).saturating_mul(100) > SAMPLED_BYTES {
+            return Ok(None);
+        }
         let (fields, method, everywhere) =
             (layer.schema.len(), ShapefileOptions::default().method(), (f64::MIN, f64::MIN, f64::MAX, f64::MAX));
         let (mut content, mut record, mut entry) = (Vec::new(), Vec::new(), [0u8; 8]);
-        let mut fid = 0;
-        while layer.features.len() < 100 && fid < feature_count {
-            if fid == SAMPLED_RECORDS {
+        let (mut fid, mut geometries, mut read) = (0, 0, 0u64);
+        while geometries < 100 && fid < feature_count {
+            shx.seek(std::io::SeekFrom::Start(100 + 8 * fid as u64))?;
+            shx.read_exact(&mut entry)?;
+            // The entry, the record's 8-byte header and its content (a length in 16-bit words).
+            read += 16 + 2 * u64::from(u32::from_be_bytes([entry[4], entry[5], entry[6], entry[7]]));
+            if read > SAMPLED_BYTES {
                 return Ok(None);
             }
-            use std::io::SeekFrom;
-            shx.seek(SeekFrom::Start(100 + 8 * fid as u64))?;
-            shx.read_exact(&mut entry)?;
             let offset = 2 * u64::from(u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]));
             if let Some(geometry) = read_indexed_shape_if_intersects(&mut shp, shp_len, offset, everywhere, method, &mut content)?
                 && read_dbf_slot(dbf.as_mut(), fid, fields, &mut record)?.is_some()
             {
-                layer.push(Feature { fid: fid as u64, geometry: Some(geometry), attributes: Vec::new() });
+                let (z, m) = crate::vector::geometry_dims(&geometry);
+                (has_z, has_m, geometries) = (has_z | z, has_m | m, geometries + 1);
             }
             fid += 1;
         }
     }
-    let geometry_type = crate::vector::geometry_type_name(&layer);
-    layer.features.clear();
+    // The type is declared: the geometries' own types do not change its name.
+    let geometry_type = crate::vector::geometry_type_name_of(layer.geom_type, std::iter::empty(), has_z, has_m);
     if let Some((_, l, _)) = &dbf {
         declare_encoding(name, l.encoding);
     }

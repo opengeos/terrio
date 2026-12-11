@@ -277,7 +277,8 @@ HDF5 and GeoPackage files are listed as `gdalinfo` lists them (`SUBDATASET_N_NAM
 A shapefile, local or at a URL, is summarized from the headers of its files, as `ogrinfo -so`
 summarizes it: the feature count is the number of records in the `.shx`, records marked deleted
 in the `.dbf` included, and the extent the bounds in the `.shp` header; a type with Z or M values
-reads its first 100 geometries for them. With `-l` or `--oo`, and for a shapefile without an
+reads its first 100 geometries for them (or is read whole when they would take more than
+1 MiB). With `-l` or `--oo`, and for a shapefile without an
 `.shx` or `.dbf`, the features are read: deleted records are left out of the count and the extent.
 
 A rotated raster's extent is the box around its four corners, and its text summary prints the

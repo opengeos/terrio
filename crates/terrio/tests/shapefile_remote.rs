@@ -755,3 +755,25 @@ fn info_of_a_shapefile_with_z_values_names_the_type_as_a_read_does() {
         assert_eq!((b.feature_count, a.feature_count), (300, 299));
     }
 }
+
+#[test]
+fn info_of_a_shapefile_with_large_z_records_samples_a_bounded_number_of_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("lines.shp");
+    let mut layer = Layer::new("lines");
+    layer.add_field(FieldDef::new("id", FieldType::Integer));
+    for i in 0..200 {
+        let line = (0..4000).map(|j| terrio::vector::Coord::xyz(j as f64, i as f64, 1.0)).collect();
+        layer.push(Feature { fid: i as u64, geometry: Some(Geometry::LineString(line)), attributes: vec![FieldValue::Integer(i as i64)] });
+    }
+    terrio::write_vector(&[layer], path.to_str().unwrap(), &Default::default()).unwrap();
+    let (base, counter) = serve(directory.path().to_path_buf());
+    let remote = vector_info(&format!("{base}/lines.shp"));
+    let (requests, bytes, _) = counter.take();
+    // Records of 96 KB: the files are downloaded, with no record fetched before.
+    let files: u64 = ["shp", "shx", "dbf"].iter().map(|e| std::fs::metadata(path.with_extension(e)).unwrap().len()).sum();
+    assert!(requests <= 16 && bytes <= files + 64 * 1024, "{requests} requests, {bytes} bytes for {files}");
+    let read = terrio::info::vector_info(&terrio::open_vector(path.to_str().unwrap(), &Default::default()).unwrap());
+    assert_eq!(remote.layers[0].geometry_type, read.layers[0].geometry_type);
+    assert_eq!(remote.layers[0].geometry_type, "LineString Z");
+}
