@@ -497,7 +497,7 @@ fn vrt_copy_spec_handles_subdataset_paths_leading_ws_and_control_chars() {
     let base_band = || VrtCopyBand {
         data_type: "Float32".into(),
         block_size: (4, 4),
-        description: Some("temperature <K>".into()),
+        description: Some("  temperature <K>".into()),
         nodata: None,
         unit: Some("K".into()),
         offset: Some(2.0),
@@ -525,7 +525,7 @@ fn vrt_copy_spec_handles_subdataset_paths_leading_ws_and_control_chars() {
             z: None,
             info: Some("line1\nline2\tindented".into()),
         }],
-        gcp_srs: None,
+        gcp_srs: Some("EPSG:4326".into()),
         bands: vec![base_band()],
         has_mask: false,
         mask_block_size: (4, 4),
@@ -534,8 +534,30 @@ fn vrt_copy_spec_handles_subdataset_paths_leading_ws_and_control_chars() {
     // Inside VRT directory -> relativeToVRT="1" with sub/data.nc.
     let xml_rel = spec.to_xml(Some(dir.path())).unwrap();
     assert!(xml_rel.contains(r#"<SourceFilename relativeToVRT="1">NETCDF:&quot;sub/data.nc&quot;:temp</SourceFilename>"#), "{xml_rel}");
-    assert!(xml_rel.contains("<Description>temperature &lt;K&gt;</Description>"), "{xml_rel}");
+    assert!(xml_rel.contains("<Description>&#32;&#32;temperature &lt;K&gt;</Description>"), "{xml_rel}");
     assert!(xml_rel.contains(r#"Info="line1&#10;line2&#9;indented""#), "{xml_rel}");
+
+    // Leading-whitespace description and GCPs survive round-trip through VirtualRaster.
+    let vrt_path = dir.path().join("roundtrip.vrt");
+    std::fs::write(&vrt_path, &xml_rel).unwrap();
+    let opened = terrio::open_raster_lazy(vrt_path.to_str().unwrap()).unwrap();
+    assert_eq!(opened.band_metadata()[0].description.as_deref(), Some("  temperature <K>"));
+    assert_eq!(opened.gcps().len(), 1);
+    assert_eq!((opened.gcps()[0].pixel, opened.gcps()[0].line, opened.gcps()[0].x, opened.gcps()[0].y), (0.0, 0.0, 10.0, 20.0));
+    assert_eq!(opened.crs().epsg, Some(4326));
+    assert!(!opened.has_geo_transform());
+
+    // Local /vsizip/ archive path resolves against source_base_dir to an absolute archive path.
+    let mut zip_spec = spec.clone();
+    zip_spec.source = "/vsizip/sub/archive.zip/tile.tif".into();
+    zip_spec.source_base_dir = Some(dir.path().to_path_buf());
+    let xml_zip = zip_spec.to_xml(Some(&other)).unwrap();
+    let expected_archive = sub.join("archive.zip");
+    assert!(
+        xml_zip
+            .contains(&format!("<SourceFilename relativeToVRT=\"0\">/vsizip/{{{}}}/tile.tif</SourceFilename>", expected_archive.display())),
+        "{xml_zip}"
+    );
 
     // Outside VRT directory -> relativeToVRT="0" with absolute path.
     let xml_abs = spec.to_xml(Some(&other)).unwrap();

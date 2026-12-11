@@ -35,8 +35,6 @@ _VRT_DATA_TYPES = {
     "int64": "Int64",
     "float32": "Float32",
     "float64": "Float64",
-    "complex64": "CFloat32",
-    "complex128": "CFloat64",
 }
 
 _VRT_SKIP_DATASET_DOMAINS = frozenset(
@@ -260,9 +258,12 @@ def _vrt_source_path(src: Any) -> str:
 def _vrt_data_type(src: Any, band_index: int) -> str:
     """GDAL VRT dataType name for a band of `src`."""
     sample = getattr(src, "_complex_sample", None)
-    if sample:
-        return str(sample)
     dtype = src.dtypes[band_index]
+    if sample or dtype in ("complex64", "complex128", "complex_int16"):
+        raise RasterioIOError(
+            "Cannot write a VRT for complex bands: terrio's VRT reader does not yet support "
+            "complex data types."
+        )
     try:
         return _VRT_DATA_TYPES[dtype]
     except KeyError as err:
@@ -375,6 +376,10 @@ def _copy_to_vrt(src: Any, dst_path: str) -> None:
         _terrio.write_copy_vrt(dst_path, spec)
     except Exception as err:
         raise RasterioIOError(f"Write failed: {err}") from err
+    # Retire any stale PAM sidecar from a previous dataset at `dst_path` so old metadata
+    # cannot override the newly written VRT on reopen.
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(dst_path + ".aux.xml")
 
 
 def _copy_dataset(

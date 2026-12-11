@@ -455,3 +455,131 @@ def test_non_tiff_pam_scale_offset_unit_exposed_via_default_structure(tmp_path):
         assert ds.units == ("reflectance",)
         assert ds.scales == (0.001,)
         assert ds.offsets == (-0.1,)
+
+
+def test_shutil_copy_vrt_preserves_leading_whitespace_description_from_pam(tmp_path):
+    """Leading spaces and whitespace-only descriptions round-trip through copy VRTs."""
+    png_path = tmp_path / "ws.png"
+    with rio.open(png_path, "w", driver="PNG", width=4, height=4, count=2, dtype="uint8") as dst:
+        dst.write(np.zeros((2, 4, 4), dtype="uint8"))
+    (tmp_path / "ws.png.aux.xml").write_text(
+        "<PAMDataset>\n"
+        '  <PAMRasterBand band="1"><Description>  indented</Description></PAMRasterBand>\n'
+        '  <PAMRasterBand band="2"><Description>   </Description></PAMRasterBand>\n'
+        "</PAMDataset>\n",
+        encoding="utf-8",
+    )
+    dst_vrt = tmp_path / "ws.vrt"
+    rio_shutil.copy(png_path, dst_vrt)
+    with rio.open(dst_vrt) as vrt:
+        assert vrt.descriptions == ("  indented", "   ")
+
+
+def test_shutil_copy_vrt_roundtrips_gcps_without_inventing_transform(tmp_path):
+    """A GCP-only GeoTIFF copied to VRT restores GCPs and GCP CRS and survives a second copy."""
+    from terrio.rio.control import GroundControlPoint
+
+    gcp_tif = tmp_path / "gcp.tif"
+    gcps = [
+        GroundControlPoint(row=0.0, col=0.0, x=10.0, y=50.0, z=0.0),
+        GroundControlPoint(row=0.0, col=8.0, x=11.0, y=50.0, z=0.0),
+        GroundControlPoint(row=8.0, col=0.0, x=10.0, y=49.0, z=0.0),
+    ]
+    with rio.open(
+        gcp_tif,
+        "w",
+        driver="GTiff",
+        width=8,
+        height=8,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:4326",
+        gcps=gcps,
+    ) as dst:
+        dst.write(np.arange(64, dtype="uint8").reshape(1, 8, 8))
+
+    vrt1 = tmp_path / "gcp1.vrt"
+    vrt2 = tmp_path / "gcp2.vrt"
+    rio_shutil.copy(gcp_tif, vrt1)
+    rio_shutil.copy(vrt1, vrt2)
+    for path in (vrt1, vrt2):
+        with rio.open(path) as ds:
+            assert not ds._georeferenced
+            assert ds.crs is None
+            assert ds.transform == Affine.identity()
+            got_gcps, got_crs = ds.gcps
+            assert len(got_gcps) == 3
+            assert got_crs == rio.CRS.from_epsg(4326)
+            assert [(g.col, g.row, g.x, g.y) for g in got_gcps] == [
+                (0.0, 0.0, 10.0, 50.0),
+                (8.0, 0.0, 11.0, 50.0),
+                (0.0, 8.0, 10.0, 49.0),
+            ]
+
+
+def test_shutil_copy_vrt_resolves_local_vsizip_after_chdir(tmp_path, monkeypatch):
+    """A local `/vsizip/relative.zip/tile.tif` source stays readable after `os.chdir`."""
+    import zipfile
+
+    zip_dir = tmp_path / "zips"
+    zip_dir.mkdir()
+    other_dir = tmp_path / "elsewhere"
+    other_dir.mkdir()
+    tile_path = tmp_path / "tile.tif"
+    pixels, _ = _write_rich_source(tile_path, with_mask=False)
+    archive = zip_dir / "bundle.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.write(tile_path, arcname="tile.tif")
+
+    monkeypatch.chdir(zip_dir)
+    out_vrt = other_dir / "from_zip.vrt"
+    rio_shutil.copy("/vsizip/bundle.zip/tile.tif", out_vrt)
+
+    monkeypatch.chdir(other_dir)
+    with rio.open(out_vrt) as vrt:
+        np.testing.assert_array_equal(vrt.read(), pixels)
+
+
+def test_shutil_copy_vrt_refuses_complex_bands(tmp_path):
+    """Complex sources fail cleanly instead of writing a VRT terrio cannot reopen."""
+    cplx_tif = tmp_path / "cplx.tif"
+    data = (np.arange(16, dtype="float32") + 1j * np.arange(16, dtype="float32")).reshape(1, 4, 4)
+    with rio.open(
+        cplx_tif, "w", driver="GTiff", width=4, height=4, count=1, dtype="complex64"
+    ) as dst:
+        dst.write(data)
+    out_vrt = tmp_path / "cplx.vrt"
+    with pytest.raises(RasterioIOError, match="complex"):
+        rio_shutil.copy(cplx_tif, out_vrt)
+    assert not out_vrt.exists()
+
+
+def test_shutil_copy_vrt_retires_stale_destination_pam_sidecar(tmp_path):
+    """Overwriting a VRT retires stale `.aux.xml` metadata; failed copies leave it intact."""
+    src_path = tmp_path / "src.tif"
+    _write_rich_source(src_path, with_mask=False)
+    dst_vrt = tmp_path / "copy.vrt"
+    sidecar = tmp_path / "copy.vrt.aux.xml"
+    dst_vrt.write_text("old vrt", encoding="utf-8")
+    sidecar.write_text(
+        "<PAMDataset>\n"
+        '  <PAMRasterBand band="1"><Description>stale description</Description></PAMRasterBand>\n'
+        "</PAMDataset>\n",
+        encoding="utf-8",
+    )
+
+    # A failed copy must keep both the old VRT and its sidecar untouched.
+    with MemoryFile() as mf:
+        with mf.open(driver="GTiff", width=4, height=4, count=1, dtype="uint8") as dst:
+            dst.write(np.zeros((1, 4, 4), dtype="uint8"))
+        with mf.open() as mem_src:
+            with pytest.raises(RasterioIOError):
+                rio_shutil.copy(mem_src, dst_vrt)
+    assert dst_vrt.read_text(encoding="utf-8") == "old vrt"
+    assert sidecar.exists()
+
+    # A successful overwrite retires the stale `.aux.xml` so copied metadata is read back.
+    rio_shutil.copy(src_path, dst_vrt)
+    assert not sidecar.exists()
+    with rio.open(dst_vrt) as vrt:
+        assert vrt.descriptions == ("elevation <class> & 'zone'", None)

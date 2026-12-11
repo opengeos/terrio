@@ -224,11 +224,7 @@ impl VrtDataset {
                     properties,
                 });
             }
-            let description = b
-                .child("Description")
-                .map(|d| d.text.trim_start_matches([' ', '\t', '\r', '\n']))
-                .filter(|t| !t.is_empty())
-                .map(str::to_string);
+            let description = b.child("Description").map(|d| d.text.as_str()).filter(|t| !t.is_empty()).map(str::to_string);
             let color_interp = b.child("ColorInterp").map(|c| c.text.trim().to_string());
             bands.push(VrtBand { data_type, nodata, description, color_interp, sources });
         }
@@ -253,7 +249,7 @@ impl VrtDataset {
         for (i, b) in self.bands.iter().enumerate() {
             s += &format!("  <VRTRasterBand dataType=\"{}\" band=\"{}\">\n", data_type_name(b.data_type), i + 1);
             if let Some(desc) = b.description.as_deref().filter(|d| !d.is_empty()) {
-                s += &format!("    <Description>{}</Description>\n", xml::escape(desc));
+                s += &format!("    <Description>{}</Description>\n", xml::escape_filename(desc));
             }
             if let Some(nd) = b.nodata {
                 s += &format!("    <NoDataValue>{}</NoDataValue>\n", fmt_number(nd));
@@ -492,6 +488,19 @@ pub(crate) fn copy_source_reference(source: &str, source_base_dir: Option<&Path>
         Err(Error::Unsupported(_)) => return Ok((source.to_string(), false)),
         Err(err) => return Err(err),
     }
+    if source.starts_with("/vsizip/") {
+        if let crate::vfs::Location::Zip { archive, inner } = crate::vfs::Location::parse(source)
+            && let crate::vfs::Location::Local(archive_path) = *archive
+        {
+            let (abs_archive, _) = resolve_local_copy_path(&archive_path.to_string_lossy(), source_base_dir, None);
+            let resolved = match inner {
+                Some(member) => format!("/vsizip/{{{abs_archive}}}/{member}"),
+                None => format!("/vsizip/{{{abs_archive}}}"),
+            };
+            return Ok((resolved, false));
+        }
+        return Ok((source.to_string(), false));
+    }
     if is_non_local_reference(source) {
         return Ok((source.to_string(), false));
     }
@@ -662,7 +671,7 @@ impl VrtCopySpec {
             }
             if let Some(desc) = band.description.as_deref().filter(|s| !s.is_empty()) {
                 check_xml_text(desc, "band description")?;
-                out.push_str(&format!("    <Description>{}</Description>\n", xml::escape(desc)));
+                out.push_str(&format!("    <Description>{}</Description>\n", xml::escape_filename(desc)));
             }
             if let Some(nd) = band.nodata {
                 out.push_str(&format!("    <NoDataValue>{}</NoDataValue>\n", fmt_number(nd)));
@@ -1979,6 +1988,8 @@ pub(crate) mod xml {
                         } else if top.text.is_empty() {
                             value = value.trim_start_matches([' ', '\t', '\r', '\n']);
                         }
+                    } else if top.name == "Description" && top.text.is_empty() {
+                        value = value.trim_start_matches([' ', '\t', '\r', '\n']);
                     }
                     top.text.push_str(&unescape(value));
                 }

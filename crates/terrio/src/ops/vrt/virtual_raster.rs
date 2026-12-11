@@ -442,16 +442,45 @@ impl VirtualRaster {
             geo_transform: self.layout.geo_transform.unwrap_or([0., 1., 0., 0., 0., -1.]),
         };
         let first = &self.layout.bands[0];
+        let effective_srs = self
+            .layout
+            .srs
+            .clone()
+            .or_else(|| {
+                self.root
+                    .child("GCPList")
+                    .and_then(|gl| gl.attr("Projection"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|p| crate::crs::SpatialRef::parse_literal(p).ok())
+            })
+            .unwrap_or_default();
         let mut header = crate::ops::raster_header(
             grid,
             super::common_type(self.layout.bands.iter().map(|b| b.data_type)),
             self.layout.bands.len(),
             first.nodata,
-            &self.layout.srs.clone().unwrap_or_default(),
+            &effective_srs,
         )?;
         header.driver = crate::formats::RasterDriver::VRT;
         header.geotransform_present = Some(self.layout.geo_transform.is_some());
         header.band_nodata = self.layout.bands.iter().map(|b| b.nodata).collect();
+        if let Some(gcp_list) = self.root.child("GCPList") {
+            let mut gcps = Vec::new();
+            for g in gcp_list.children.iter().filter(|e| e.name == "GCP") {
+                let number = |name: &str| g.attr(name).ok_or_else(|| invalid("missing GCP coordinate")).and_then(super::parse_number);
+                gcps.push(crate::Gcp {
+                    id: g.attr("Id").unwrap_or("").to_string(),
+                    info: g.attr("Info").unwrap_or("").to_string(),
+                    pixel: number("Pixel")?,
+                    line: number("Line")?,
+                    x: number("X")?,
+                    y: number("Y")?,
+                    z: g.attr("Z").map(super::parse_number).transpose()?.unwrap_or(0.),
+                });
+            }
+            header.gcps = gcps;
+        }
         // The band's own elements, not its sources': GDAL reports what the VRT declares.
         let band_elements = self.root.children.iter().filter(|e| e.name == "VRTRasterBand");
         header.band_metadata = Vec::with_capacity(self.layout.bands.len());
@@ -550,8 +579,9 @@ pub(crate) fn declared_band_metadata(
     domains: &mut Vec<crate::dataset::MetadataDomain>,
 ) -> crate::BandMetadata {
     let text = |name: &str| element.child(name).map(xml_text).filter(|t| !t.is_empty());
+    let description = element.child("Description").map(|e| e.text.as_str()).filter(|t| !t.is_empty()).map(str::to_string);
     let mut band = crate::BandMetadata {
-        description: text("Description").map(str::to_string),
+        description,
         scale: text("Scale").map(crate::ops::dem::atof),
         offset: text("Offset").map(crate::ops::dem::atof),
         unit: text("UnitType").map(str::to_string),
