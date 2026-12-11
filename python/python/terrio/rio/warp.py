@@ -15,10 +15,11 @@ Rasters are warped by terrio's `warp`, which follows GDAL's warper (the default 
 
 from __future__ import annotations
 
+import numbers
 import re
 import warnings
 from collections.abc import Mapping
-from math import ceil, floor
+from math import ceil, floor, isnan
 from typing import Any
 
 import numpy as np
@@ -30,7 +31,7 @@ from terrio.rio.crs import CRS
 from terrio.rio.dtypes import _gdal_typename
 from terrio.rio.enums import Resampling
 from terrio.rio.errors import CRSError, RasterioDeprecationWarning, RPCError, TransformError
-from terrio.rio.transform import array_bounds, compose, from_bounds
+from terrio.rio.transform import array_bounds, from_bounds
 from terrio.rio.windows import Window
 
 SUPPORTED_RESAMPLING = [
@@ -673,71 +674,563 @@ def _sentinel(src3: np.ndarray, valid: np.ndarray) -> Any:
     raise ValueError("no value is free to mark transparent source pixels")
 
 
-def _band_source_window(
-    band: Any,
-    destination: Any,
-    src_crs: Any,
-    dst_crs: Any,
-    dst_transform: Any,
-    rs: Resampling,
-    tolerance: float,
-    src_nodata: Any,
-    gcps: Any,
-    rpcs: Any,
-    kwargs: Mapping[str, Any],
-    grid_invariant: bool | None,
-    periodic_longitude: bool | None,
-) -> tuple[int, int, int, int] | None:
-    """The window of a band that a warp into a known grid reads, or None to read the whole band.
+# `GDALWarpOptions::dfWarpMemoryLimit` when `warp_mem_limit` is 0: GDAL's default, 64 MB.
+_WARP_MEMORY = 64.0 * 1024 * 1024
 
-    Only for an affine source with a CRS warped into a given destination grid, without `sum`
-    and the warp options that widen the source (`SOURCE_EXTRA`, `SAMPLE_STEPS`).
+# The data types `RegionWarp` warps directly.
+_WINDOW_TYPES = frozenset(
+    ("uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64", "float32", "float64")
+)
+
+
+def _reproject_working_memory(
+    sw: int,
+    sh: int,
+    dw: int,
+    dh: int,
+    bands: int,
+    src_dtype: np.dtype,
+    out_dtype: np.dtype,
+    has_src_nodata: bool,
+    has_dst_nodata: bool,
+    has_src_alpha: bool,
+    has_dst_alpha: bool,
+) -> float:
+    """`GDALWarpOperation::GetWorkingMemoryForWindow()` for a band-sourced `reproject` part.
+
+    Follows GDAL 3.13.3's working-memory estimate.
+
+    Args:
+        sw: Source window width.
+        sh: Source window height.
+        dw: Destination region width.
+        dh: Destination region height.
+        bands: Number of bands being warped.
+        src_dtype: Source sample dtype.
+        out_dtype: Destination sample dtype.
+        has_src_nodata: Whether source nodata is active.
+        has_dst_nodata: Whether destination nodata is active.
+        has_src_alpha: Whether source alpha is active.
+        has_dst_alpha: Whether destination alpha or mask is active.
 
     Returns:
-        tuple: `(col_off, row_off, width, height)`, at least 1x1, or None.
+        float: Estimated working memory in bytes.
     """
-    from terrio.rio import Band
+    sample_bytes = max(src_dtype.itemsize, out_dtype.itemsize)
+    src_bits = sample_bytes * 8 * bands
+    if has_src_alpha:
+        src_bits += 32
+    if has_src_nodata:
+        src_bits += bands
+    dst_bits = out_dtype.itemsize * 8 * bands
+    if has_dst_nodata:
+        dst_bits += bands
+    if has_dst_alpha:
+        dst_bits += 32
+    return (float(src_bits) * sw * sh + float(dst_bits) * dw * dh) / 8.0
 
-    ds = band.ds
-    if dst_crs is None and isinstance(destination, Band):
-        # The warp's destination CRS: the destination dataset's.
-        dst_crs = destination.ds.crs
+
+def _reproject_parts(
+    rw: Any,
+    region: tuple[int, int, int, int],
+    win: tuple[int, int, int, int],
+    bands: int,
+    src_dtype: np.dtype,
+    out_dtype: np.dtype,
+    has_src_nodata: bool,
+    has_dst_nodata: bool,
+    has_src_alpha: bool,
+    has_dst_alpha: bool,
+    mem_limit: float,
+) -> list[tuple[tuple[int, int, int, int], tuple[int, int, int, int]]]:
+    """Splits a destination region whose working memory exceeds `mem_limit`.
+
+    Halves along the longer side until each part's source window fits `mem_limit`, down to
+    single pixels, skipping halves whose source window is empty or cannot be transformed so an
+    untransformable half never forces reading an oversized parent region.
+
+    Args:
+        rw: The region warper.
+        region: `(x, y, w, h)` in destination pixels.
+        win: Non-empty source window `(sx, sy, sw, sh)` for `region`.
+        bands: Number of warped bands.
+        src_dtype: Source sample dtype.
+        out_dtype: Destination sample dtype.
+        has_src_nodata: Whether source nodata is active.
+        has_dst_nodata: Whether destination nodata is active.
+        has_src_alpha: Whether source alpha is active.
+        has_dst_alpha: Whether destination alpha or mask is active.
+        mem_limit: Memory budget in bytes.
+
+    Returns:
+        list: `(part, part_window)` pairs covering `region`.
+    """
+    x, y, w, h = region
     if (
-        not src_crs
-        or dst_transform is None
-        or destination is None
-        or rs == Resampling.sum
-        or gcps is not None
-        or rpcs
-        or kwargs
-        or not ds._georeferenced
-        or ds.gcps[0]
+        _reproject_working_memory(
+            win[2],
+            win[3],
+            w,
+            h,
+            bands,
+            src_dtype,
+            out_dtype,
+            has_src_nodata,
+            has_dst_nodata,
+            has_src_alpha,
+            has_dst_alpha,
+        )
+        <= mem_limit
+        or w * h <= 1
+    ):
+        return [(region, win)]
+    if w >= h:
+        half = w // 2
+        halves = [(x, y, half, h), (x + half, y, w - half, h)]
+    else:
+        half = h // 2
+        halves = [(x, y, w, half), (x, y + half, w, h - half)]
+    wins = [rw.source_window(p) for p in halves]
+    return [
+        part
+        for p, v in zip(halves, wins, strict=True)
+        if v is not None and v[2] > 0 and v[3] > 0
+        for part in _reproject_parts(
+            rw,
+            p,
+            v,
+            bands,
+            src_dtype,
+            out_dtype,
+            has_src_nodata,
+            has_dst_nodata,
+            has_src_alpha,
+            has_dst_alpha,
+            mem_limit,
+        )
+    ]
+
+
+def _warp_fill_scalar(val: float, dt: np.dtype) -> Any:
+    """Converts a fill/nodata scalar to `dt` using warp's half-up rounding and saturation.
+
+    Matches Rust's `ops::warp_round` so skipped regions receive the same fill value as unwritten
+    pixels initialized inside `RegionWarp`.
+    """
+    if dt.kind == "f":
+        return dt.type(val)
+    if isnan(val):
+        return dt.type(0)
+    info = np.iinfo(dt)
+    if val <= info.min:
+        return dt.type(info.min)
+    if val >= info.max:
+        return dt.type(info.max)
+    return dt.type(max(info.min, min(info.max, floor(val + 0.5))))
+
+
+def _warp_band_part(
+    rw: Any,
+    ds: Any,
+    native: tuple[Any, int | None] | None,
+    part: tuple[int, int, int, int],
+    part_win: tuple[int, int, int, int],
+    bidx_list: list[int],
+    src_alpha: int,
+    part_init: float,
+    *,
+    allow_masked_16bit: bool = False,
+    init_dest_nodata: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reads and warps one destination part, releasing the source buffer before returning."""
+    if native is not None:
+        raster, level = native
+        warped, done = rw._warp_from(
+            raster,
+            level,
+            part,
+            part_win,
+            bidx_list,
+            init=part_init,
+            padded_scale=False,
+        )
+    else:
+        raw = ds.read(bidx_list, window=Window(*part_win))
+        invalid: np.ndarray | None = None
+        if isinstance(raw, np.ma.MaskedArray):
+            if not init_dest_nodata:
+                raise ValueError(
+                    "terrio.rio does not support alpha bands or masked arrays with "
+                    "init_dest_nodata=False"
+                )
+            if not src_alpha and _alpha_max(raw.dtype) != 255.0 and not allow_masked_16bit:
+                # The mask becomes a 16-bit alpha band of 255s, a 1/257 or 1/128 density, which
+                # GDAL blends into an unmasked destination's initial values.
+                raise ValueError(
+                    "terrio.rio does not reproject a masked 16-bit array into an unmasked "
+                    "destination"
+                )
+            m = np.ma.getmaskarray(raw)
+            invalid = np.logical_or.reduce(m[np.newaxis] if m.ndim == 2 else m, axis=0)
+            raw = np.ma.getdata(raw)
+        part_arr = np.asarray(raw)
+        if part_arr.ndim == 2:
+            part_arr = part_arr[np.newaxis]
+        if src_alpha:
+            transparent = _transparent(part_arr[src_alpha - 1])
+            invalid = transparent if invalid is None else (invalid | transparent)
+        part_mask = ~invalid if invalid is not None and bool(invalid.any()) else None
+        part_arr = np.ascontiguousarray(part_arr).view()
+        part_arr.flags.writeable = False
+        warped, done = rw.warp(part, part_win, part_arr, part_mask, part_init, False)
+    return np.asarray(warped), np.asarray(done)
+
+
+def _native_band_source(
+    ds: Any, src_dtype: np.dtype, src_alpha: int
+) -> tuple[Any, int | None] | None:
+    """Returns `(raster, level)` when `RegionWarp._warp_from` can read `ds` directly in Rust.
+
+    Returns None when `src_alpha` needs Python binary-alpha validation, when `ds.read` or
+    `ds._read_level` has been overridden or monkeypatched (including `WarpedVRT` and
+    `DatasetWriter`), or when the source dtype is outside `_WINDOW_TYPES`.
+    """
+    from terrio.rio.io import _READER_READ, _READER_READ_LEVEL, DatasetReader, _OverviewRaster
+
+    if (
+        src_alpha
+        or not isinstance(ds, DatasetReader)
+        or not ds.count
+        or src_dtype.name not in _WINDOW_TYPES
     ):
         return None
-    dst_h, dst_w = destination.shape if isinstance(destination, Band) else destination.shape[-2:]
-    count = len(band.bidx) if isinstance(band.bidx, (list, tuple)) else 1
-    nodata = ds.nodata if src_nodata is None else src_nodata
+    read_level = ds._read_level
+    read = ds.read
+    if (
+        getattr(read_level, "__func__", None) is not _READER_READ_LEVEL
+        or getattr(read_level, "__self__", None) is not ds
+        or getattr(read, "__func__", None) is not _READER_READ
+        or getattr(read, "__self__", None) is not ds
+    ):
+        return None
+    raster = getattr(ds, "_raster", None)
+    if isinstance(raster, _terrio.Raster):
+        return raster, None
+    if isinstance(raster, _OverviewRaster) and isinstance(raster._base, _terrio.Raster):
+        return raster._base, raster._level
+    return None
+
+
+def _reproject_band(
+    source: Any,
+    destination: Any,
+    gcps: Any,
+    rpcs: Any,
+    src_crs: Any,
+    src_nodata: Any,
+    dst_transform: Affine | None,
+    dst_crs: Any,
+    dst_nodata: Any,
+    dst_resolution: Any,
+    src_alpha: int,
+    dst_alpha: int,
+    masked: bool,
+    rs: Resampling,
+    name: str,
+    init_dest_nodata: bool,
+    tolerance: float,
+    warp_mem_limit: int,
+    grid_invariant: bool | None,
+    periodic_longitude: bool | None,
+    kwargs: dict[str, Any],
+) -> tuple[Any, Affine] | None:
+    """Reprojects a `Band` source in bounded memory, one output part at a time.
+
+    Mirrors the grid/CRS/alpha/nodata setup in `reproject`'s array/fallback path below — keep both
+    paths in sync when changing destination-grid or warp-option handling.
+
+    Returns None only when the source or destination dtype is outside `_WINDOW_TYPES` (for
+    example complex bands), letting the caller fall back to the array path.
+    """
+    from terrio.rio import Band
+    from terrio.rio.io import _sum_scale
+
+    ds, bidx = source.ds, source.bidx
+    ds._check_open()
+    bidx_list = (
+        [int(bidx)]
+        if isinstance(bidx, (int, np.integer, numbers.Integral))
+        else [int(b) for b in bidx]
+    )
+    src_count = len(bidx_list)
+    for b in bidx_list:
+        if b not in ds.indexes:
+            raise IndexError(f"band index {b} out of range (not in {ds.indexes})")
+    src_w, src_h = int(ds.width), int(ds.height)
+    src_dtype = np.dtype("complex64" if source.dtype == "complex_int16" else source.dtype)
+    georeferenced = not ds.transform.almost_equals(Affine.identity())
+    src_transform: Affine = ds.transform
+    src_crs = src_crs or ds.crs
+    if rpcs:
+        # The dataset's own RPCs, as GDAL warps a dataset with SRC_METHOD=RPC.
+        rpcs = ds.rpcs or rpcs
+        # As rasterio, which checks the CRS where it computes the destination grid.
+        computes_grid = dst_transform is None and not isinstance(destination, Band)
+        if computes_grid and src_crs is not None and CRS.from_user_input(src_crs).to_epsg() != 4326:
+            raise RPCError(
+                "Reprojecting with rational polynomial coefficients using source CRS other "
+                "than EPSG:4326"
+            )
+    else:
+        rpcs = None
+        ds_gcps, ds_gcp_crs = ds.gcps
+        if ds_gcps and not ds._georeferenced:
+            gcps = ds_gcps
+            src_crs = src_crs or ds_gcp_crs
+    if src_nodata is None:
+        src_nodata = ds.nodata
+    if src_crs is None and rpcs is not None:
+        src_crs = "EPSG:4326"
+    if src_crs is None and georeferenced:
+        # A dataset with no CRS is not reprojected: its geotransform is in the destination CRS
+        # (the destination dataset's when none is given).
+        src_crs = dst_crs
+        if src_crs is None and isinstance(destination, Band):
+            src_crs = destination.ds.crs
+    if src_crs is None:
+        raise CRSError("A source CRS is required")
+    if dst_crs is None and isinstance(destination, Band):
+        # As rasterio: a dataset's band is warped into that dataset's CRS.
+        dst_crs = destination.ds.crs or None
+    if dst_crs is None:
+        dst_crs = src_crs
+
+    dest_band = None
+    if isinstance(destination, Band):
+        dest_band = destination
+        dst_h, dst_w = destination.shape
+        if dst_transform is None:
+            dst_transform = destination.ds.transform
+        dst_crs = dst_crs if dst_crs is not None else destination.ds.crs
+        if dst_nodata is None:
+            dst_nodata = destination.ds.nodata
+        dest_arr = None
+    elif destination is not None:
+        dest_arr = destination
+        d3 = destination.shape
+        dst_h, dst_w = d3[-2], d3[-1]
+    else:
+        dest_arr = None
+
+    gcp_kw = _gcp_args(gcps, kwargs) if gcps is not None else {}
+    rpc_kw = _rpc_args(rpcs, kwargs) if rpcs is not None else {}
+    if gcps is not None or rpcs is not None:
+        src_transform = Affine.identity()
+    if dst_transform is None:
+        kw: dict[str, Any] = {"resolution": dst_resolution}
+        if dest_arr is not None:
+            kw = {"dst_width": dst_w, "dst_height": dst_h}
+        if rpcs is not None:
+            # As rasterio: without the transformer options.
+            dst_transform, dst_w, dst_h = calculate_default_transform(
+                src_crs, dst_crs, src_w, src_h, rpcs=rpcs, **kw
+            )
+        elif gcps is not None:
+            dst_transform, dst_w, dst_h = calculate_default_transform(
+                src_crs, dst_crs, src_w, src_h, gcps=gcps, **kw, **kwargs
+            )
+        else:
+            left, bottom, right, top = array_bounds(src_h, src_w, src_transform)
+            dst_transform, dst_w, dst_h = calculate_default_transform(
+                src_crs, dst_crs, src_w, src_h, left, bottom, right, top, **kw
+            )
+    created_dest = dest_arr is None and dest_band is None
+    if dst_nodata is None and src_nodata is not None:
+        dst_nodata = src_nodata
+    dst_masked = masked if created_dest else isinstance(dest_arr, np.ma.MaskedArray)
+    if (src_alpha or dst_alpha or dst_masked) and not init_dest_nodata:
+        raise ValueError(
+            "terrio.rio does not support alpha bands or masked arrays with init_dest_nodata=False"
+        )
+    out_dtype = (
+        src_dtype
+        if created_dest
+        else (dest_arr.dtype if dest_arr is not None else np.dtype(dest_band.dtype))  # type: ignore[union-attr]
+    )
+    if src_alpha and not 1 <= src_alpha <= src_count:
+        raise ValueError(f"src_alpha {src_alpha} is not a source band (1-{src_count})")
+    if src_count == 0 or src_dtype.name not in _WINDOW_TYPES or out_dtype.name not in _WINDOW_TYPES:
+        return None
+    if dest_arr is not None:
+        data = np.ma.getdata(dest_arr) if dst_masked else dest_arr
+        if dst_alpha and (data.ndim != 3 or not 1 <= dst_alpha <= data.shape[0]):
+            raise ValueError(f"dst_alpha {dst_alpha} is not a destination band")
+        if data.ndim == 3 and data.shape[0] < src_count:
+            raise ValueError(
+                f"could not broadcast input array from shape ({src_count},{dst_h},{dst_w}) "
+                f"into shape {data.shape}"
+            )
+    else:
+        if created_dest and dst_alpha and not 1 <= dst_alpha <= src_count:
+            raise ValueError(f"dst_alpha {dst_alpha} is not a destination band")
+        data = None
+
+    wo = _warp_extras(kwargs)
+    source_extra: int | None = None
+    if "SOURCE_EXTRA" in wo:
+        try:
+            source_extra = int(wo["SOURCE_EXTRA"].strip())
+        except ValueError:
+            raise ValueError("SOURCE_EXTRA must be an integer") from None
+        if source_extra < 0:
+            raise ValueError("SOURCE_EXTRA must be a non-negative integer")
+    sample_steps_all = wo.get("SAMPLE_STEPS", "").upper() == "ALL"
+
+    sum_scale = _sum_scale(ds, src_w, src_h) if rs == Resampling.sum else 1.0
+    et = 0.0 if "to" in rpc_kw and "RPC_DEM" in rpc_kw["to"] else float(tolerance)
+    src_nd_list = [None if src_nodata is None else float(src_nodata)] * src_count
+    dst_nd_val = None if dst_nodata is None else float(dst_nodata)
+    dst_aff = Affine(*dst_transform[:6])
+    rw_extra: dict[str, Any] = {}
+    if gcp_kw:
+        rw_extra.update(
+            gcps=gcp_kw["gcps"], gcp_order=gcp_kw["order"], gcp_method=gcp_kw["gcp_method"]
+        )
+    if rpc_kw:
+        rw_extra.update(rpc=rpc_kw["rpc"], rpc_options=rpc_kw["to"])
     rw = _terrio.RegionWarp(
-        (ds.width, ds.height),
-        ds.transform.to_gdal(),
+        (src_w, src_h),
+        src_transform.to_gdal(),
         _crs_text(src_crs),
-        _crs_text(dst_crs if dst_crs is not None else src_crs),
-        Affine(*dst_transform[:6]).to_gdal(),
-        _WARP_NAMES[rs],
-        float(np.float32(tolerance)),
-        _gdal_typename(np.dtype(band.dtype).name),
-        [None if nodata is None else float(nodata)] * count,
+        _crs_text(dst_crs),
+        dst_aff.to_gdal(),
+        name,
+        et,
+        _gdal_typename(out_dtype.name),
+        src_nd_list,
+        dst_nd_val,
+        sum_scale=sum_scale,
         grid_invariant=grid_invariant,
         periodic_longitude=periodic_longitude,
+        source_extra=source_extra,
+        sample_steps_all=sample_steps_all,
+        resolve_working_type=True,
+        **rw_extra,
     )
-    win = rw.source_window((0, 0, int(dst_w), int(dst_h)))
-    if win is None:
-        return None
-    x, y, w, h = win
-    if w <= 0 or h <= 0:
-        # Outside the source: one pixel, which the warp leaves unused.
-        return (0, 0, 1, 1)
-    return (x, y, w, h)
+
+    mem_limit = float(warp_mem_limit) * 1024 * 1024 if warp_mem_limit > 0 else _WARP_MEMORY
+    full_region = (0, 0, int(dst_w), int(dst_h))
+    if dst_w == 0 or dst_h == 0:
+        parts: list[tuple[tuple[int, int, int, int], tuple[int, int, int, int]]] = []
+    else:
+        win = rw.source_window(full_region)
+        if win is None or win[2] <= 0 or win[3] <= 0:
+            parts = []
+        else:
+            parts = _reproject_parts(
+                rw,
+                full_region,
+                win,
+                src_count,
+                src_dtype,
+                out_dtype,
+                src_nodata is not None,
+                dst_nodata is not None,
+                bool(src_alpha),
+                bool(dst_alpha or dst_masked),
+                mem_limit,
+            )
+    if rs == Resampling.sum:
+        # Refused before any window is read when the largest part exceeds the sum budget.
+        largest = max((pw[2] * pw[3] for _, pw in parts), default=0)
+        _terrio._check_sum_window(largest, src_dtype.itemsize * src_count)
+
+    fill_val = 0.0 if dst_nodata is None else float(dst_nodata)
+    fill_scalar = _warp_fill_scalar(fill_val, out_dtype)
+    # Stage into `out_buf` so caller-supplied arrays (and Band destinations) are left unchanged
+    # if any source read or alpha check raises partway through.
+    if init_dest_nodata or created_dest:
+        out_buf = np.full((src_count, dst_h, dst_w), fill_scalar, out_dtype)
+    elif dest_band is not None:
+        base = np.asarray(dest_band.ds.read(dest_band.bidx))
+        base3 = base[np.newaxis] if base.ndim == 2 else base[:src_count]
+        out_buf = np.array(base3, dtype=out_dtype, copy=True)
+    else:
+        assert data is not None
+        base3 = (
+            np.broadcast_to(data[np.newaxis], (src_count, dst_h, dst_w))
+            if data.ndim == 2
+            else data[:src_count]
+        )
+        out_buf = np.array(base3, dtype=out_dtype, copy=True)
+
+    # Keep the output-validity (nodata avoidance) decision tied to the logical destination rather
+    # than individual memory-subdivided parts.
+    if init_dest_nodata or created_dest:
+        part_init = fill_val
+    elif dst_nodata is not None:
+        nd_f = float(dst_nodata)
+        existing = out_buf[0]
+        has_nd = bool(np.isnan(existing).any()) if isnan(nd_f) else bool((existing == nd_f).any())
+        part_init = nd_f if has_nd else (0.0 if nd_f != 0.0 else 1.0)
+    else:
+        part_init = 0.0
+
+    written = np.zeros((dst_h, dst_w), bool) if (dst_alpha or dst_masked) else None
+    native = _native_band_source(ds, src_dtype, src_alpha)
+    allow_masked_16bit = bool(dst_masked or dst_alpha)
+    for part, part_win in parts:
+        px, py, pw, ph = part
+        rows, cols = slice(py, py + ph), slice(px, px + pw)
+        warped, done = _warp_band_part(
+            rw,
+            ds,
+            native,
+            part,
+            part_win,
+            bidx_list,
+            src_alpha,
+            part_init,
+            allow_masked_16bit=allow_masked_16bit,
+            init_dest_nodata=init_dest_nodata,
+        )
+        if written is not None:
+            written[rows, cols] = done
+        if init_dest_nodata or created_dest or bool(done.all()):
+            out_buf[:, rows, cols] = warped
+        else:
+            out_buf[:, rows, cols] = np.where(done, warped, out_buf[:, rows, cols])
+
+    alpha_out = None
+    if dst_alpha:
+        assert written is not None
+        alpha_out = (written * _alpha_max(out_dtype)).astype(out_dtype)
+    if dest_band is not None:
+        # GDAL writes the destination alpha before the warped bands.
+        if alpha_out is not None:
+            dest_band.ds.write(alpha_out, dst_alpha)
+        dest_is_scalar = isinstance(dest_band.bidx, (int, np.integer, numbers.Integral))
+        dest_band.ds.write(out_buf[0] if dest_is_scalar else out_buf, dest_band.bidx)
+        return dest_band, dst_transform
+    if created_dest:
+        if dst_masked:
+            assert written is not None
+            mask = np.repeat(~written[np.newaxis], src_count, 0)
+            return np.ma.masked_array(out_buf, mask=mask), dst_transform
+        return out_buf, dst_transform
+    assert dest_arr is not None and data is not None
+    # GDAL writes destination alpha before warped bands; only bands past `src_count` survive.
+    if alpha_out is not None and dst_alpha > src_count:
+        data[dst_alpha - 1] = alpha_out
+    if data.ndim == 2:
+        data[...] = out_buf[0]
+    else:
+        data[:src_count] = out_buf
+    if dst_masked:
+        assert written is not None
+        mask = ~written if data.ndim == 2 else np.repeat(~written[np.newaxis], data.shape[0], 0)
+        return np.ma.masked_array(data, mask=mask), dst_transform
+    return dest_arr, dst_transform
 
 
 def reproject(
@@ -799,7 +1292,12 @@ def reproject(
         init_dest_nodata: Fill the destination with nodata first (else keep its values where
             nothing is warped).
         tolerance: The approximate transformer's maximum error, in pixels.
-        warp_mem_limit: Unused.
+        warp_mem_limit: The warp's working-memory limit in MB for band and dataset sources
+            (0: GDAL's default, 64 MB). Destination regions whose source window exceeds this
+            budget are subdivided and warped a part at a time, reading only each part's source
+            window; pixels are identical to a single-pass warp under grid-invariant sampling
+            (the default), whereas `grid_invariant=False` uses chunk-dependent sampling whose
+            chunk boundaries shift when subdivided.
         src_geoloc_array: Unsupported.
         grid_invariant: Keep values independent of tiles (default); False selects GDAL's
             chunk-dependent sampling. None follows TERRIO_WARP_GRID.
@@ -818,7 +1316,8 @@ def reproject(
     Raises:
         ValueError: If the arguments conflict or are not supported.
         ResourceLimitError: If a `sum` of a band or dataset would hold more than
-            `TERRIO_WARP_SUM_MAX_BYTES` (4 GiB by default); it is raised before the bands are read.
+            `TERRIO_WARP_SUM_MAX_BYTES` (4 GiB by default) in its largest warped part; it is
+            raised before any pixels are read.
     """
     from terrio.rio import Band
     from terrio.rio.io import DatasetBase, _sum_scale
@@ -847,6 +1346,33 @@ def reproject(
     sum_scale = 1.0
     if isinstance(source, DatasetBase):
         source = Band(source, list(source.indexes), source.dtypes[0], source.shape)
+    if isinstance(source, Band):
+        result = _reproject_band(
+            source,
+            destination,
+            gcps,
+            rpcs,
+            src_crs,
+            src_nodata,
+            dst_transform,
+            dst_crs,
+            dst_nodata,
+            dst_resolution,
+            src_alpha,
+            dst_alpha,
+            masked,
+            rs,
+            name,
+            init_dest_nodata,
+            tolerance,
+            warp_mem_limit,
+            grid_invariant,
+            periodic_longitude,
+            kwargs,
+        )
+        if result is not None:
+            return result
+    # Array and fallback path (mirrors `_reproject_band` above — keep setup rules in sync).
     # A dataset with a geotransform, which stands in for a missing CRS below.
     georeferenced = isinstance(source, Band) and not source.ds.transform.almost_equals(
         Affine.identity()
@@ -860,27 +1386,7 @@ def reproject(
             sum_scale = _sum_scale(ds, ds.width, ds.height)
         src_transform = ds.transform
         src_crs = src_crs or ds.crs
-        win = _band_source_window(
-            source,
-            destination,
-            src_crs,
-            dst_crs,
-            dst_transform,
-            rs,
-            tolerance,
-            src_nodata,
-            gcps,
-            rpcs,
-            kwargs,
-            grid_invariant,
-            periodic_longitude,
-        )
-        if win is None:
-            arr = ds.read(bidx)
-        else:
-            # Only the pixels the destination needs, as GDAL's warper reads its source window.
-            arr = ds.read(bidx, window=Window(*win))
-            src_transform = compose(src_transform, Affine.translation(win[0], win[1]))
+        arr = ds.read(bidx)
         if rpcs:
             # The dataset's own RPCs, as GDAL warps a dataset with SRC_METHOD=RPC.
             rpcs = ds.rpcs or rpcs
@@ -1099,7 +1605,8 @@ def reproject(
         # GDAL writes the destination alpha before the warped bands.
         if alpha_out is not None:
             dest_band.ds.write(alpha_out, dst_alpha)
-        dest_band.ds.write(res if not isinstance(dest_band.bidx, int) else res[0], dest_band.bidx)
+        dest_is_scalar = isinstance(dest_band.bidx, (int, np.integer, numbers.Integral))
+        dest_band.ds.write(res[0] if dest_is_scalar else res, dest_band.bidx)
         return dest_band, dst_transform
     assert dest_arr is not None
     data = np.ma.getdata(dest_arr) if dst_masked else dest_arr

@@ -1892,6 +1892,9 @@ class RegionWarp:
         sum_scale: float = 1.0,
         grid_invariant: bool | None = None,
         periodic_longitude: bool | None = None,
+        source_extra: int | None = None,
+        sample_steps_all: bool = False,
+        resolve_working_type: bool = False,
     ) -> RegionWarp: ...
     def source_window(self, region: _Window) -> _Window | None: ...
     def warp(

@@ -2117,7 +2117,7 @@ pub struct PyRegionWarp {
 #[pymethods]
 impl PyRegionWarp {
     #[new]
-    #[pyo3(signature = (src_size, src_transform, src_crs, dst_crs, dst_transform, resampling, error_threshold, dtype, src_nodata, dst_nodata=None, gcps=None, gcp_order=0, gcp_method="auto", rpc=None, rpc_options=None, kernel_version=None, sum_scale=1.0, grid_invariant=None, periodic_longitude=None))]
+    #[pyo3(signature = (src_size, src_transform, src_crs, dst_crs, dst_transform, resampling, error_threshold, dtype, src_nodata, dst_nodata=None, gcps=None, gcp_order=0, gcp_method="auto", rpc=None, rpc_options=None, kernel_version=None, sum_scale=1.0, grid_invariant=None, periodic_longitude=None, source_extra=None, sample_steps_all=false, resolve_working_type=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -2140,6 +2140,9 @@ impl PyRegionWarp {
         sum_scale: f64,
         grid_invariant: Option<bool>,
         periodic_longitude: Option<bool>,
+        source_extra: Option<usize>,
+        sample_steps_all: bool,
+        resolve_working_type: bool,
     ) -> PyResult<Self> {
         if !(sum_scale.is_finite() && sum_scale > 0.0) {
             return Err(invalid(format!("sum_scale must be a positive number, not {sum_scale}")));
@@ -2174,7 +2177,10 @@ impl PyRegionWarp {
                     .with_kernel_version(kernel_version)
                     .with_grid_invariance(grid_invariant)
                     .with_periodic_longitude(periodic_longitude)
-                    .with_sum_scale(sum_scale),
+                    .with_sum_scale(sum_scale)
+                    .with_source_extra(source_extra)
+                    .with_sample_steps_all(sample_steps_all)
+                    .with_resolved_working_type(resolve_working_type),
             });
         }
         let inner = match gcps {
@@ -2216,7 +2222,10 @@ impl PyRegionWarp {
                 .with_kernel_version(kernel_version)
                 .with_grid_invariance(grid_invariant)
                 .with_periodic_longitude(periodic_longitude)
-                .with_sum_scale(sum_scale),
+                .with_sum_scale(sum_scale)
+                .with_source_extra(source_extra)
+                .with_sample_steps_all(sample_steps_all)
+                .with_resolved_working_type(resolve_working_type),
         })
     }
 
@@ -2319,6 +2328,7 @@ impl PyRegionWarp {
     ///     tuple: As for `warp`.
     ///
     /// Raises:
+    ///     ResourceLimitError: If reading the window exceeds a resource limit or available memory.
     ///     RasterioIOError: If the window cannot be read, as `DatasetReader._read_level` raises it.
     #[pyo3(name = "_warp_from", signature = (raster, level, region, window, bands, init=0.0, padded_scale=false, dtype=None, alpha=None, dataset_mask=false, src_nodata=None))]
     #[allow(clippy::too_many_arguments)]
@@ -2377,6 +2387,7 @@ impl PyRegionWarp {
         };
         let (mut data, mask) = match read {
             Ok(read) => read,
+            Err(WindowWarpError::Read(e)) if e.is_resource_refusal() => return Err(crate::to_py(e)),
             Err(WindowWarpError::Read(e)) => return Err(read_failed(py, crate::to_py(e))),
             Err(WindowWarpError::Other(e)) => return Err(crate::to_py(e)),
         };
@@ -2426,9 +2437,17 @@ enum WindowWarpError {
 }
 
 /// The `RasterioIOError("Read failed: ...")` that `DatasetReader._read_level` raises when a window
-/// cannot be read, `cause` (the read's own error) as its cause; `cause` itself if that error
-/// cannot be built (`terrio.rio.errors` unavailable).
+/// cannot be read, `cause` (the read's own error) as its cause; preserves `ResourceLimitError`
+/// unchanged and returns `cause` itself if `RasterioIOError` cannot be built (`terrio.rio.errors`
+/// unavailable).
 fn read_failed(py: Python<'_>, cause: PyErr) -> PyErr {
+    if py
+        .import("terrio.errors")
+        .and_then(|m| m.getattr("ResourceLimitError"))
+        .is_ok_and(|class| cause.value(py).is_instance(&class).unwrap_or(false))
+    {
+        return cause;
+    }
     let message = format!("Read failed: {}", cause.value(py));
     match py.import("terrio.rio.errors").and_then(|m| m.getattr("RasterioIOError")).and_then(|class| class.call1((message,))) {
         Ok(raised) => {
