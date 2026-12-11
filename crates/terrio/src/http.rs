@@ -3635,9 +3635,9 @@ impl RangeReader {
     /// Fetches each of the file's runs whole, in one request, rather than split into pieces
     /// fetched together ([`HttpOptions::parallel_ranges`]), while the shortest time to a
     /// response's headers for the file's URL (a round trip and the server's time on an open
-    /// connection) is `round_trip` or more; separate runs are still requested together. It is checked before
-    /// each fetch; before a response came, and over a faster link, runs are split as the options
-    /// say.
+    /// connection) is `round_trip` or more; separate runs are still requested together. It is
+    /// checked before each fetch; before a response came, and over a faster link, runs are split
+    /// as the options say.
     pub(crate) fn unsplit_from(&self, round_trip: Duration) {
         if let Ok(mut s) = self.lock() {
             s.unsplit_from = Some(round_trip);

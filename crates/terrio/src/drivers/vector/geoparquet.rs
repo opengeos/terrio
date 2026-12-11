@@ -354,8 +354,9 @@ pub(crate) fn open_remote_file(remote: &crate::http::Remote) -> Result<(crate::h
 /// 191 ms), a whole read of a 98 MB file took 17% less time unsplit. On a link whose bandwidth
 /// bounds the read, the bytes between the column chunks a request a run fetches cost more than
 /// the round trips the split pieces save: unsplit, a simulated 120 ms, 50 Mbit/s link read the
-/// file 4% slower, the matrix's 20 ms link 4%. The round trip is taken as the shortest time to a
-/// response's headers for the file ([`crate::http::RangeReader::unsplit_from`]).
+/// file 4% slower, and the matrix's 20 ms link 4% slower read as `SERIAL`. The round trip is taken
+/// as the shortest time to a response's headers for the file
+/// ([`crate::http::RangeReader::unsplit_from`]).
 #[cfg(remote)]
 const UNSPLIT_ROUNDS_FROM: std::time::Duration = std::time::Duration::from_millis(150);
 
