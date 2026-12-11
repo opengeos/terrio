@@ -197,3 +197,29 @@ def test_overviews_not_copied_are_reported_by_write(tmp_path):
     raster = terrio.open_raster(src, lazy=True)
     with pytest.warns(UserWarning, match="computed"):
         raster.write(str(tmp_path / "out.tif"), driver="COG", mask=mask)
+
+
+def test_declined_masked_write_emits_one_warning_without_caller_mask_warning(tmp_path):
+    """A declined masked copy warns once with the real reason, not a caller-mask warning."""
+    import warnings
+
+    src = str(tmp_path / "masked.tif")
+    rng = np.random.default_rng(7)
+    data = rng.integers(1, 250, (3, 256, 256)).astype("uint8")
+    mask = (rng.random((256, 256)) > 0.3).astype("uint8") * 255
+    with rasterio.open(
+        src, "w", driver="GTiff", width=256, height=256, count=3, dtype="uint8",
+        crs="EPSG:32631", transform=from_origin(500000, 4500000, 10, 10),
+        tiled=True, blockxsize=64, blockysize=64, compress="deflate",
+    ) as dst:  # fmt: skip
+        dst.write(data)
+        dst.write_mask(mask)
+        dst.build_overviews([2, 4], RR.average)
+    raster = terrio.open_raster(src, lazy=True)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        raster.write(src, driver="COG")
+    messages = [str(w.message) for w in caught]
+    assert len(messages) == 1, messages
+    assert "computed" in messages[0]
+    assert "mask given with the options" not in messages[0]

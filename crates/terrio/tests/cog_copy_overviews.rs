@@ -514,3 +514,36 @@ fn translate_of_a_masked_source_forcing_no_overview_writes_none() {
     assert!(terrio::open_raster_lazy(&out).unwrap().overviews().is_empty());
     assert_eq!(terrio::warnings::take(), Vec::<String>::new());
 }
+
+#[test]
+fn a_non_local_tiff_copies_unmasked_overviews_and_declines_masked_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    // Unmasked TIFF opened from bytes (`t.file` and `t.zip` both `None`) fits in memory: copies.
+    let src = source(dir.path(), &sample(300, 200), &[3, 5]);
+    let (src_sizes, src_levels) = levels(&src);
+    let out = dir.path().join("out.tif").to_string_lossy().into_owned();
+    let mut mem = terrio::LazyRaster::from_tiff_bytes(std::fs::read(&src).unwrap()).unwrap().unwrap();
+    mem.write(&out, &cog(&[("BLOCKSIZE", "64")])).unwrap();
+    assert_eq!(levels(&out), (src_sizes, src_levels));
+
+    // Masked non-local TIFF: declines copying overview masks with a message covering remote sources.
+    let mut masked = terrio::LazyRaster::from_tiff_bytes(std::fs::read(rgb_mask()).unwrap()).unwrap().unwrap();
+    let masked_out = dir.path().join("masked_out.tif").to_string_lossy().into_owned();
+    let err = masked.write(&masked_out, &cog(&[("OVERVIEWS", "FORCE_USE_EXISTING")])).unwrap_err();
+    assert!(err.to_string().contains("remote source"), "{err}");
+    let _ = terrio::warnings::take();
+    masked.write(&masked_out, &cog(&[])).unwrap();
+    let warns = terrio::warnings::take();
+    assert!(warns.iter().any(|w| w.contains("computed") && w.contains("remote source")), "{warns:?}");
+}
+
+#[test]
+fn with_copied_overviews_declined_does_not_warn_about_overview_resampling() {
+    let mut lazy = terrio::open_raster_lazy(&rgb_mask()).unwrap();
+    let _ = terrio::warnings::take();
+    let options = lazy.with_copied_overviews("out.tif", &cog(&[("OVERVIEW_RESAMPLING", "NEAREST")])).unwrap();
+    assert!(options.overview_data.is_empty());
+    let warns = terrio::warnings::take();
+    assert_eq!(warns.len(), 1, "expected only the declined warning, got: {warns:?}");
+    assert!(warns[0].contains("computed"), "{warns:?}");
+}

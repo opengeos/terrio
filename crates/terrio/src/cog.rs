@@ -2317,7 +2317,10 @@ impl LazyRaster {
     /// - the raster has a mask, and the overviews do not all have a mask of their own: GDAL then
     ///   generates the mask pyramid from the whole mask, so [`crate::ops::strips::OverviewCopy::whole_source`]
     ///   names the file to copy the overviews from when it is written with the raster read whole
-    ///   (a local file that fits in memory); else they cannot be copied.
+    ///   (a local file that fits in memory); else they cannot be copied;
+    /// - the write cannot stream in rows (over the source file, from memory, from a remote source,
+    ///   or via [`LazyRaster::with_copied_overviews`]) and either the overviews have masks of their
+    ///   own or the raster and its copied overviews do not fit in [`crate::usable_memory`].
     ///
     /// A raster whose overviews cannot be copied gets computed ones, with a warning, or an error
     /// with `FORCE_USE_EXISTING`, which never computes them.
@@ -2326,18 +2329,21 @@ impl LazyRaster {
         path: &str,
         options: &crate::RasterWriteOptions,
     ) -> Result<Option<crate::ops::strips::OverviewCopy>> {
-        self.copy_decision(path, options, true, true)
+        self.copy_decision(path, options, true, true, true)
     }
 
     /// [`LazyRaster::overviews_to_copy`], reporting the overviews it declines to copy when
     /// `warn_declined` and the overview resampling that does not apply to those it copies when
-    /// `warn_resampling`.
+    /// `warn_resampling`. When `allow_streaming` is `false` (for callers that always write the
+    /// raster read whole, such as [`LazyRaster::with_copied_overviews`]), copying is restricted
+    /// to unmasked levels that fit in [`crate::usable_memory`].
     fn copy_decision(
         &mut self,
         path: &str,
         options: &crate::RasterWriteOptions,
         warn_declined: bool,
         warn_resampling: bool,
+        allow_streaming: bool,
     ) -> Result<Option<crate::ops::strips::OverviewCopy>> {
         use crate::drivers::gtiff_write::{OverviewsMode, TiffOptions};
         if options.driver.or_else(|| RasterDriver::for_extension(path)) != Some(RasterDriver::Cog) {
@@ -2396,16 +2402,17 @@ impl LazyRaster {
         let resampling = self.copied_overview_resampling();
         let sizes = all[..count].to_vec();
         // An output replacing the source is read again while it is written, or the source is read
-        // whole first: the masks of the overviews cannot be copied with them then.
+        // whole first (remote, in-memory, or `with_copied_overviews`): the masks of the overviews
+        // cannot be copied with them then, and unmasked levels are held whole with the image.
         let in_place = self.input_paths().is_ok_and(|inputs| crate::ops::strips::overwrites(path, &inputs));
-        let by_rows = !in_place && matches!(&self.inner, Inner::Tiff(t) if t.file.is_some() || t.zip.is_some());
+        let by_rows = allow_streaming && !in_place && matches!(&self.inner, Inner::Tiff(t) if t.file.is_some() || t.zip.is_some());
         let expected_own_masks = if self.has_mask() { count } else { 0 };
         if own_masks != expected_own_masks {
             // GDAL generates the mask pyramid from the whole mask: a local file small enough to be
             // held (with its copied overview levels and masks) is read whole and written with the
             // overviews copied from the file.
             let file = match &self.inner {
-                Inner::Tiff(t) if !in_place && self.sidecar_ovr.is_none() && !self.has_sidecar_mask() => t.file.as_ref(),
+                Inner::Tiff(t) if allow_streaming && !in_place && self.sidecar_ovr.is_none() && !self.has_sidecar_mask() => t.file.as_ref(),
                 _ => None,
             };
             let tile = parsed.tile_size.unwrap_or(512) as usize;
@@ -2442,7 +2449,20 @@ impl LazyRaster {
             };
         }
         if own_masks > 0 && !by_rows {
-            return declined("the masks of the overviews are copied in rows, which a write over the source or from memory cannot do");
+            return declined(
+                "the masks of the overviews are copied in rows, which a write over the source, from memory or from a remote source cannot do",
+            );
+        }
+        if !by_rows && !sizes.is_empty() {
+            let bytes =
+                whole_copy_bytes((self.width(), self.height()), self.band_count(), self.data_type().size_bytes(), false, &sizes, |_| false);
+            let fits = crate::dataset::fallible::check_usable(bytes, || {
+                "the raster and its copied overviews are too large to hold in memory".into()
+            })
+            .is_ok();
+            if !fits {
+                return declined("the raster and its copied overviews are too large to hold in memory");
+            }
         }
         if warn_resampling && parsed.cog_resampling_name.is_some() {
             crate::warnings::warn(
@@ -2458,8 +2478,10 @@ impl LazyRaster {
     /// whole as [`crate::RasterWriteOptions::overview_data`], which a COG writes as they are: held
     /// with the image, as the overviews supplied to a write are. Without a mask, which the supplied
     /// overviews would give a pyramid generated from the image's rather than the source's own.
-    /// Each level is read whole: the writes that need this (over the source file, or of a raster
-    /// held in memory) hold the whole raster already, and these levels with it.
+    /// Each level is read whole: the writes that need this (over the source file, from a remote or
+    /// in-memory source, or via [`LazyRaster::with_copied_overviews`]) hold the whole raster
+    /// already, and are gated against [`crate::usable_memory`] in `copy_decision` before reading
+    /// any level.
     fn options_with_overview_data(
         &mut self,
         copy: &crate::ops::strips::OverviewCopy,
@@ -2519,20 +2541,7 @@ impl LazyRaster {
     /// overviews alone have masks, are not copied this way, as their masks would be lost: they are
     /// computed, with a warning (an error with `OVERVIEWS=FORCE_USE_EXISTING`).
     pub fn with_copied_overviews(&mut self, path: &str, options: &crate::RasterWriteOptions) -> Result<crate::RasterWriteOptions> {
-        match self.overviews_to_copy(path, options)? {
-            // The masks of the overviews of a masked source are copied in rows, and those of a source
-            // whose overviews alone have masks from the file (`whole_source`): a writer of the raster
-            // read whole supplies neither.
-            Some(copy) if (self.has_mask() || copy.whole_source.is_some()) && !copy.sizes.is_empty() => {
-                let reason = "the masks of its overviews are not written by a write of the raster read whole";
-                if crate::drivers::gtiff_write::OverviewsMode::from_options(options)?
-                    == crate::drivers::gtiff_write::OverviewsMode::ForceUseExisting
-                {
-                    return Err(Error::Unsupported(format!("OVERVIEWS=FORCE_USE_EXISTING cannot write the source's overviews: {reason}")));
-                }
-                crate::warnings::warn(format!("the source's overviews are not copied but computed, as {reason}"));
-                Ok(options.clone())
-            }
+        match self.copy_decision(path, options, true, true, false)? {
             Some(copy) => self.options_with_overview_data(&copy, options),
             None => Ok(options.clone()),
         }
@@ -2562,7 +2571,7 @@ impl LazyRaster {
     /// Whether [`LazyRaster::write`] copies the raster's overviews to a COG at `path` (see
     /// `overviews_to_copy`).
     pub fn copies_overviews(&mut self, path: &str, options: &crate::RasterWriteOptions) -> Result<bool> {
-        Ok(self.copy_decision(path, options, true, false)?.is_some())
+        Ok(self.copy_decision(path, options, true, false, true)?.is_some())
     }
 
     /// The header a COG copying the overviews is written from: its sample width (`NBITS`) the
@@ -8059,6 +8068,74 @@ mod tests {
         // Overflow in either base or overview levels returns None (refused by check_usable).
         assert_eq!(super::whole_copy_bytes((usize::MAX, 2), 1, 1, false, &[], |_| false), None);
         assert_eq!(super::whole_copy_bytes((16, 16), 1, 1, true, &[(usize::MAX, 2)], |_| true), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_local_and_whole_read_overview_copies_are_bounded_by_usable_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big_zero.tif");
+        // 7168 x 4096 U16 = 56 MiB base; 1/2 overview = 14 MiB; combined = 70 MiB > 64 MiB.
+        let cfg = crate::RasterConfig { cols: 7168, rows: 4096, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let base = crate::Raster::from_data_native(cfg, crate::raster::RasterData::U16(vec![0; 7168 * 4096])).unwrap();
+        let ds = RasterDataset::new(base, false);
+        let write_opts = crate::RasterWriteOptions {
+            driver: Some(RasterDriver::Cog),
+            compression: Some("DEFLATE".into()),
+            creation_options: vec![("OVERVIEW_COUNT".into(), "1".into())],
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &write_opts).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        drop(ds);
+
+        let src_str = path.to_str().unwrap().to_string();
+        let other_str = dir.path().join("other.tif").to_str().unwrap().to_string();
+        crate::par::alone(120, move || {
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: `limit` is a valid rlimit, written by the first call and read by the second.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_RSS, &mut limit) }, 0);
+            limit.rlim_cur = 64 << 20;
+            // SAFETY: as above.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_RSS, &limit) }, 0);
+            assert_eq!(crate::dataset::fallible::usable_memory(), Some(64 << 20));
+
+            let cog_auto = crate::RasterWriteOptions { driver: Some(RasterDriver::Cog), ..Default::default() };
+            let cog_force = crate::RasterWriteOptions {
+                driver: Some(RasterDriver::Cog),
+                creation_options: vec![("OVERVIEWS".into(), "FORCE_USE_EXISTING".into())],
+                ..Default::default()
+            };
+
+            // Non-local (in-memory/remote, `t.file` and `t.zip` both `None`): declined cleanly
+            // without reading any overview level when base + overviews exceed usable memory.
+            let mut non_local = LazyRaster::from_tiff_bytes(bytes).unwrap().expect("TIFF");
+            let _ = crate::warnings::take();
+            assert!(non_local.overviews_to_copy(&other_str, &cog_auto).unwrap().is_none());
+            let warns = crate::warnings::take();
+            assert!(warns.iter().any(|w| w.contains("too large to hold in memory")), "{warns:?}");
+            let err = non_local.overviews_to_copy(&other_str, &cog_force).unwrap_err();
+            assert!(err.to_string().contains("too large to hold in memory"), "{err}");
+
+            // Local file written in-place (`!by_rows`): also declined cleanly.
+            let mut local = LazyRaster::open(&src_str).unwrap();
+            let _ = crate::warnings::take();
+            assert!(local.overviews_to_copy(&src_str, &cog_auto).unwrap().is_none());
+            let warns = crate::warnings::take();
+            assert!(warns.iter().any(|w| w.contains("too large to hold in memory")), "{warns:?}");
+            assert!(local.overviews_to_copy(&src_str, &cog_force).is_err());
+
+            // Local file via `with_copied_overviews` (always whole-read): also declined cleanly.
+            let _ = crate::warnings::take();
+            assert!(local.with_copied_overviews(&other_str, &cog_auto).unwrap().overview_data.is_empty());
+            let warns = crate::warnings::take();
+            assert!(warns.iter().any(|w| w.contains("too large to hold in memory")), "{warns:?}");
+            assert!(local.with_copied_overviews(&other_str, &cog_force).is_err());
+
+            // Local file streamed to another path (`by_rows`): still accepted for streaming copy.
+            assert!(local.overviews_to_copy(&other_str, &cog_auto).unwrap().is_some());
+            true
+        });
     }
 
     fn typed_nodata_grid(width: usize, height: usize) -> crate::ops::Grid {

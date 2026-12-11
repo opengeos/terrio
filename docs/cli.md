@@ -589,8 +589,10 @@ A COG converted from a GeoTIFF or COG that has overviews copies them, as `gdal_t
 does (`OVERVIEWS=AUTO`, the default): the overviews keep the source's sizes and pixels, and the
 `OVERVIEW_RESAMPLING` it was made with, instead of being computed again with the COG's cubic
 resampling; their masks are copied too. They are copied a strip of rows at a time, like the
-image, except in a conversion over the source file itself, which holds the raster whole as it
-always has and the copied overviews with it (about a third more for halved levels). The `OVERVIEWS` creation option takes GDAL's values: `AUTO` (copy the source's overviews
+image, for a local source written to another file; a conversion over the source file itself or
+from a remote source holds an unmasked raster whole as it always has and the copied overviews
+with it (about a third more for halved levels) when they fit in memory, and otherwise computes
+overviews with a warning (`FORCE_USE_EXISTING` refuses). The `OVERVIEWS` creation option takes GDAL's values: `AUTO` (copy the source's overviews
 if it has some, else compute them), `IGNORE_EXISTING` (always compute them), `FORCE_USE_EXISTING`
 (copy them, and write none for a source without) and `NONE` (write none). `OVERVIEW_COUNT=N`
 keeps the first `N` levels of the source's. The overview resampling options do not apply to
@@ -599,8 +601,7 @@ copied overviews, as in GDAL; `OVERVIEW_RESAMPLING=AREA_MATCHED` computes its ow
 whose mask has no mask of its own on its overviews (GDAL then generates the mask pyramid from the
 whole mask) is read whole to copy them, when it is a local file small enough to be held; larger
 ones, and other sources, get computed overviews with a warning (`FORCE_USE_EXISTING` refuses), as does a
-masked source converted over its own file (its overview masks are copied in rows, which an output replacing the
-source cannot do); an unmasked one converted over its own file copies them. `translate` copies
+masked source converted over its own file or from a remote source (its overview masks are copied in rows, which a whole-raster write cannot do); an unmasked one converted over its own file or from a remote source copies them when they fit in memory. `translate` copies
 none of the masks of overviews: a masked source gets computed overviews without a warning, as
 before this copy existed, and an unmasked one whose overviews have masks gets computed ones with a warning
 (`FORCE_USE_EXISTING` refuses both, unless `OVERVIEW_COUNT=0` asks for none).

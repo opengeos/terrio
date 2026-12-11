@@ -346,8 +346,8 @@ conservative when no single stored width describes them.
 Implicit inheritance is omitted when nodata cannot fit the stored domain. A COG copy
 carrying wider source overviews uses their widest stored width by default; an explicit
 narrower width is refused when copied descendant overview values would be clipped, in a COG
-written with the raster read whole (`LazyRaster::write` over the source file, or the options of
-`LazyRaster::with_copied_overviews`). A COG written by `convert`, `translate` or `LazyRaster::write` to
+written with the raster read whole (`LazyRaster::write` over the source file or from a remote or
+in-memory source, or the options of `LazyRaster::with_copied_overviews`). A COG written by `convert`, `translate` or `LazyRaster::write` to
 another file copies overviews a strip at a time and clips their values with the full-resolution
 image's warning instead.
 The selected level becomes ordinary output input and follows the same explicit-width
