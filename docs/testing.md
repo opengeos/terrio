@@ -265,6 +265,13 @@ A JPEG 2000 file and a GRIB2 file cut short, read lazily through `terrio.rio.ope
 `terrio.open_raster(..., lazy=True)` and `terrio.info`, fail in their decoders, whose
 errors name the file without its query; the whole exception chain is checked. The native
 regressions are `cargo test -p terrio --lib the_error_of_a_remote_file_names_it_without_its_query`.
+`cargo test -p terrio --lib locations_without` opens missing names that terrio reads as local
+paths but that are written as locations (URLs of schemes terrio does not read, such as `ftp://`
+and `gcs://`, and `/vsi` prefixes it does not read, such as `/vsis3_streaming/`), and an `az://`
+location whose account name is not valid, through `open`, `open_raster` (eager and lazy),
+`open_vector` and `info::info_path` (on Unix, without the `gdal` feature). It checks that each
+error names the location without its userinfo, query and fragment, and that a local file name,
+`?` and `#` included, is shown as given.
 
 ## Configuration alias precedence
 

@@ -1533,7 +1533,8 @@ fn open_local(path: &str, options: &VectorOpenOptions) -> Result<Dataset> {
         });
     }
     if !Path::new(path).exists() {
-        return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, format!("'{path}' does not exist"))));
+        let shown = vfs::shown_local_path(path);
+        return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, format!("'{shown}' does not exist"))));
     }
     let ext = extension(path).unwrap_or_default();
     // GeoPackages hold vector layers, raster tiles or both: prefer the vector layers.
@@ -1752,7 +1753,10 @@ fn read_raster_local(path: &str) -> Result<RasterDataset> {
             crate::drivers::declared_header::check_fallback(Path::new(path), driver)?;
             (read_legacy_raster(path, driver, false)?, driver)
         }
-        Some(driver) => return Err(Error::Unsupported(format!("'{path}': no {} reader in this build", driver.name()))),
+        Some(driver) => {
+            let shown = vfs::shown_local_path(path);
+            return Err(Error::Unsupported(format!("'{shown}': no {} reader in this build", driver.name())));
+        }
         None if wbraster_fallback_allowed() => {
             let driver = crate::drivers::declared_header::detect_legacy(path)?.ok_or_else(|| {
                 crate::raster::RasterError::UnknownFormat(format!(".{}", crate::formats::extension(path).unwrap_or_default()))
@@ -1763,7 +1767,8 @@ fn read_raster_local(path: &str) -> Result<RasterDataset> {
             (read_legacy_raster(path, driver, true)?, driver)
         }
         None => {
-            return Err(Error::Unsupported(format!("'{path}': format not recognized by terrio's drivers")));
+            let shown = vfs::shown_local_path(path);
+            return Err(Error::Unsupported(format!("'{shown}': format not recognized by terrio's drivers")));
         }
     };
     let mut ds = crate::drivers::nodata::finish(path, driver, raster);
@@ -3441,6 +3446,34 @@ mod tests {
         std::fs::write(&vrt, format!(r#"<VRTDataset rasterXSize="4" rasterYSize="4">{band}</VRTDataset>"#)).unwrap();
         let error = crate::open_raster(vrt.to_str().unwrap()).err().unwrap().to_string();
         assert!(error.contains("absent.tif") && !error.contains("source.vrt"), "{error}");
+    }
+
+    /// Catches the opens of a name written as a location that terrio reads as a local path (a URL
+    /// whose scheme it does not read, a `/vsi` name, an `az://` location it refuses) repeating the
+    /// credentials of its query or userinfo when they do not find it: each error names it without
+    /// them. (Windows file names cannot hold `?` or `:`, so its opens name some of these otherwise;
+    /// with the `gdal` feature, its fallback would try such names itself.)
+    #[cfg(all(unix, not(feature = "gdal")))]
+    #[test]
+    fn open_errors_name_unread_locations_without_their_credentials() {
+        for (name, shown) in [
+            ("gcs://bucket/dem.tif?X-Goog-Signature=FAKE-TOKEN", "gcs://bucket/dem.tif?<redacted>"),
+            ("/vsis3_streaming/bucket/dem.tif?X-Amz-Signature=FAKE-TOKEN", "/vsis3_streaming/bucket/dem.tif?<redacted>"),
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.tif", "ftp://127.0.0.1/dem.tif"),
+            ("ftp://user:FAKE-TOKEN@127.0.0.1/dem.bil", "ftp://127.0.0.1/dem.bil"),
+            ("az://UPPERCASE/container/dem.tif?sv=2024&sig=FAKE-TOKEN", "az://UPPERCASE/container/dem.tif?<redacted>"),
+        ] {
+            let errors = [
+                ("open", crate::open(name).err()),
+                ("open_raster", crate::open_raster(name).err()),
+                ("open_raster_lazy", crate::open_raster_lazy(name).err()),
+                ("open_vector", crate::open_vector(name, &crate::VectorOpenOptions::default()).err()),
+            ];
+            for (entry, error) in errors {
+                let error = error.unwrap_or_else(|| panic!("{entry}('{name}') succeeded")).to_string();
+                assert!(error.contains(&format!("'{shown}'")) && !error.contains("FAKE-TOKEN"), "{entry}: {error}");
+            }
+        }
     }
 }
 

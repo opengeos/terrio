@@ -90,10 +90,10 @@ impl Error {
     /// which the operating system's messages ("No such file or directory (os error 2)", "Is a
     /// directory (os error 21)") do not name. Other errors are returned as they are: those of
     /// another file a dataset refers to (a VRT's source), those whose message names `path` already,
-    /// and those of archive members and remote datasets, whose URL may hold a signature. The
-    /// variant and the I/O error's kind, which picks the Python exception, are kept; the OS error
-    /// code is not (`raw_os_error` gives `None` for an error named here), as an I/O error with a
-    /// message of its own has none.
+    /// and those of archive members and remote datasets, whose URL may hold a signature. `path` is
+    /// named as [`crate::vfs::shown_local_path`] shows it. The variant and the I/O error's kind,
+    /// which picks the Python exception, are kept; the OS error code is not (`raw_os_error` gives
+    /// `None` for an error named here), as an I/O error with a message of its own has none.
     pub(crate) fn naming_local_file(self, path: &str) -> Error {
         let Error::Io(e) = self else { return self };
         let caused_by_path = match crate::vfs::Location::parse(path) {
@@ -101,11 +101,12 @@ impl Error {
             crate::vfs::Location::Local(file) => file.is_dir(),
             _ => false,
         };
+        let shown = crate::vfs::shown_local_path(path);
         // Named already: in quotes, as here and in other messages of terrio.
-        if !caused_by_path || e.to_string().contains(&format!("'{path}'")) {
+        if !caused_by_path || e.to_string().contains(&format!("'{shown}'")) {
             return Error::Io(e);
         }
-        Error::Io(std::io::Error::new(e.kind(), format!("'{path}': {e}")))
+        Error::Io(std::io::Error::new(e.kind(), format!("'{shown}': {e}")))
     }
 }
 
