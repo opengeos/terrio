@@ -1372,6 +1372,54 @@ fn remote_flatgeobuf_converts_as_a_stream_without_its_index() {
     assert!(seen.lock().unwrap().is_empty(), "the refused file was requested");
 }
 
+/// A remote FlatGeobuf opened as a stream without a spatial filter is read from one local copy of
+/// its header and features, never its spatial index, and gives the local file's features, layer
+/// name and skip/max. With a spatial filter it keeps the route that reads the index nodes and the
+/// features found. A file the allowed drivers refuse is not requested.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+#[test]
+fn remote_flatgeobuf_opens_as_a_stream_without_its_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("cut.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(4000);
+    layer.features.retain(|f| f.geometry.is_some());
+    crate::write_vector(&[layer], &local, &Default::default()).unwrap();
+    let bytes = std::fs::read(&local).unwrap();
+    let (_, header) = fgb::parse_header(&bytes).unwrap();
+    let data_start = fgb::header_len(&bytes).unwrap() as u64 + header.index_size;
+    assert!(header.index_size > 0 && data_start > 16_384, "an index past the first request: {data_start}");
+    let (base, seen) = crate::http::test_server(bytes.clone());
+    let read = |path: &str, options: &VectorOpenOptions| {
+        let readers = open_layers(path, options, 100).unwrap();
+        assert_eq!(readers.len(), 1);
+        readers.into_iter().next().unwrap().read_all().unwrap()
+    };
+    let ranged = VectorOpenOptions { skip_features: 10, max_features: Some(500), ..Default::default() };
+    for (k, options) in [VectorOpenOptions::default(), ranged].iter().enumerate() {
+        let want = read(&local, options);
+        let got = read(&format!("{base}/{k}/cut.fgb?token=a%2Fb"), options);
+        assert_eq!((got.name.as_str(), got.features.len()), (want.name.as_str(), want.features.len()), "{k}");
+        same_content(&got, &want);
+        let ranges = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(ranges, [Some("bytes=0-16383".to_string()), Some(format!("bytes={data_start}-{}", bytes.len() - 1))], "{k}");
+    }
+    // A spatial filter reads the index by range: no request for the whole data section.
+    let filtered = VectorOpenOptions { spatial_filter: Some((-100.0, -20.0, -90.0, 50.0)), ..Default::default() };
+    let want = read(&local, &filtered);
+    let got = read(&format!("{base}/f/cut.fgb"), &filtered);
+    same_content(&got, &want);
+    assert!(!want.features.is_empty() && want.features.len() < 4000, "the filter kept {}", want.features.len());
+    let ranges = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(!ranges.contains(&Some(format!("bytes={data_start}-{}", bytes.len() - 1))), "{ranges:?}");
+    // A file the allowed drivers refuse is not downloaded.
+    crate::config::push_scope(std::collections::HashMap::from([("TERRIO_ALLOWED_DRIVERS".to_string(), Some("GTiff".to_string()))]));
+    let refused = open_layers(&format!("{base}/refused/cut.fgb"), &Default::default(), 100).map(|_| ());
+    crate::config::pop_scope();
+    let err = refused.unwrap_err().to_string();
+    assert!(err.to_lowercase().contains("flatgeobuf driver is not allowed"), "{err}");
+    assert!(seen.lock().unwrap().is_empty(), "the refused file was requested");
+}
+
 /// A remote FlatGeobuf whose header is longer than the first request, without an index, and one
 /// that the first request holds whole, convert as streams, each byte fetched once.
 #[cfg(all(remote, feature = "flatgeobuf"))]

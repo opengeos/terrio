@@ -533,8 +533,16 @@ pub fn open_layers(path: &str, options: &VectorOpenOptions, batch: usize) -> Res
 fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) -> Result<Vec<FeatureReader>> {
     options.oapif.validate_source(path)?;
     let batch = batch.max(1);
-    // A GeoJSON, GeoJSON text sequence or CSV file at a URL is read as a stream from a local copy.
-    if let Some(copy) = remote_text_copy(path)? {
+    // A GeoJSON, GeoJSON text sequence or CSV file at a URL is read as a stream from a local copy,
+    // and so is a remote FlatGeobuf read without a spatial filter, copied without its index.
+    #[cfg(all(remote, feature = "flatgeobuf"))]
+    let copy = match remote_flatgeobuf(path, options) {
+        true => Some(flatgeobuf_copy(path)?),
+        false => remote_text_copy(path)?,
+    };
+    #[cfg(not(all(remote, feature = "flatgeobuf")))]
+    let copy = remote_text_copy(path)?;
+    if let Some(copy) = copy {
         let (copy, url) = (std::sync::Arc::new(copy), std::sync::Arc::<str>::from(path));
         return open_untyped_layers(copy.as_str(), options, batch)
             .map(|readers| readers.into_iter().map(|r| r.keeping(&copy, &url)).collect())
@@ -1254,14 +1262,15 @@ fn read_fgb_header(r: &mut impl Read, file_len: u64) -> Result<(u64, Layer, fgb:
     Ok((len as u64, layer, header))
 }
 
-/// Whether [`convert`] reads `src` from a local copy of a remote FlatGeobuf file (named so by its
-/// URL's file name, a query string aside): not with a spatial filter, which the whole read answers
-/// from the file's index, fetching only its nodes on the way and the features found.
-fn remote_flatgeobuf(src: &str, options: &ConvertOptions) -> bool {
+/// Whether [`convert`] and [`open_layers`] read `src` from a local copy of a remote FlatGeobuf file
+/// (named so by its URL's file name, a query string aside): not with a spatial filter, which the
+/// whole read answers from the file's index, fetching only its nodes on the way and the features
+/// found.
+fn remote_flatgeobuf(src: &str, options: &VectorOpenOptions) -> bool {
     #[cfg(all(remote, feature = "flatgeobuf"))]
     {
         let location = crate::vfs::Location::parse(src);
-        options.open.spatial_filter.is_none()
+        options.spatial_filter.is_none()
             && location.remote().is_some()
             && VectorDriver::for_extension(&location.file_name()) == Some(VectorDriver::FlatGeobuf)
     }
@@ -1276,8 +1285,11 @@ fn remote_flatgeobuf(src: &str, options: &ConvertOptions) -> bool {
 /// [`crate::vfs::resolve`] downloads it (its first bytes, then the rest in one request), but
 /// without its spatial index, which is left as a hole of zeros in the copy. Its header still
 /// declares the index, so only the scanning reader ([`open_fgb`], which skips it) may read the copy.
+/// Checked as the download it replaces is: by name here, then by its first bytes in the download.
 #[cfg(all(remote, feature = "flatgeobuf"))]
 fn flatgeobuf_copy(src: &str) -> Result<crate::vfs::LocalPath> {
+    crate::formats::check_allowed(src, Some(crate::formats::Kind::Vector))?;
+    let _scope = crate::stac::AssetReadPolicy::enter_nested(src)?;
     crate::vfs::download_without(&crate::vfs::Location::parse(src), |r| {
         let (len, _, header) = read_fgb_header(r, r.len())?;
         Ok(len..len + header.index_size)
@@ -2559,7 +2571,7 @@ pub fn can_convert_stream(src: &str, dst: &str, options: &ConvertOptions) -> boo
     let remote_gpkg = || location.remote().is_some() && VectorDriver::for_extension(&location.file_name()) == Some(VectorDriver::GPKG);
     #[cfg(not(remote))]
     let remote_gpkg = || false;
-    let remote_fgb = remote_flatgeobuf(src, options);
+    let remote_fgb = remote_flatgeobuf(src, &options.open);
     let remote_text = remote_text_driver(src);
     let input = VectorDriver::for_extension(src)
         .or_else(|| remote_gpkg().then_some(VectorDriver::GPKG))
@@ -2694,7 +2706,7 @@ pub fn convert(src: &str, dst: &str, options: &ConvertOptions) -> Result<()> {
     // A remote FlatGeobuf is downloaded once without its index, then read from the copy (twice for
     // outputs that need a profile).
     #[cfg(all(remote, feature = "flatgeobuf"))]
-    if remote_flatgeobuf(src, options) {
+    if remote_flatgeobuf(src, &options.open) {
         let copy = flatgeobuf_copy(src)?;
         return convert(copy.as_str(), dst, options).map_err(|e| crate::dataset::naming_resolved_dataset(e, src, &copy));
     }
