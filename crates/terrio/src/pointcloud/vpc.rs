@@ -354,7 +354,9 @@ fn same_name(a: &Component, b: &Component) -> bool {
 
 /// The tile's file name without its last extension, numbered when another tile has it already.
 fn unique_id(tile: &str, taken: &mut HashSet<String>) -> String {
-    let name = tile.split(['?', '#']).next().unwrap_or(tile);
+    // A canonical Windows path starts with `\\?\`, whose `?` is not the start of a URL query.
+    let name = tile.strip_prefix(r"\\?\").unwrap_or(tile);
+    let name = name.split(['?', '#']).next().unwrap_or(name);
     let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     let mut id = stem.to_string();
