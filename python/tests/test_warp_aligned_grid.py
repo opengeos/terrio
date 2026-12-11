@@ -142,18 +142,23 @@ def test_cubic_spline_translation_thresholds_match_gdal(pix, sign):
     assert g_copy[2, 2] == 600.0
     np.testing.assert_array_equal(t_copy, g_copy)
 
+    # On macOS ARM64, rasterio's Apple-Clang-built GDAL contracts `inv_gt[3] + y * inv_gt[5]`
+    # with hardware FMA when `1 / pix` is non-dyadic (`pix = 10.0`), shifting GDAL's sampled
+    # coordinates by ~2.2e-11 px and its float64 cubic-spline output by ~4.4e-9 (vs ~1e-13 without
+    # FMA). `atol=1e-7` absorbs that FMA contraction while remaining >1e9x tighter than a fast-path
+    # copy regression.
     dt_resample = Affine(pix, 0.0, 500000.0 + sign * 1.1e-6 * pix, 0.0, -pix, 4000000.0)
     g_res = _warp("gdal", src, st, dt_resample, (5, 5), "cubic_spline")
     t_res = _warp("terrio", src, st, dt_resample, (5, 5), "cubic_spline")
     assert g_res[2, 2] < 300.0
-    np.testing.assert_allclose(t_res, g_res, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(t_res, g_res, rtol=0, atol=1e-7)
 
     px_ulp = math.nextafter(pix, pix + sign)
     dt_ulp = Affine(px_ulp, 0.0, 500000.0, 0.0, -pix, 4000000.0)
     g_ulp = _warp("gdal", src, st, dt_ulp, (5, 5), "cubic_spline")
     t_ulp = _warp("terrio", src, st, dt_ulp, (5, 5), "cubic_spline")
     assert g_ulp[2, 2] < 300.0
-    np.testing.assert_allclose(t_ulp, g_ulp, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(t_ulp, g_ulp, rtol=0, atol=1e-7)
 
 
 @pytest.mark.parametrize("grid_invariant", [True, False])
@@ -180,7 +185,26 @@ def test_cubic_spline_controls_still_resample_like_gdal(dst_t, shape, dtype, gri
     actual = _warp(
         "terrio", src, SRC_T, dst_t, shape, "cubic_spline", grid_invariant=grid_invariant
     )
-    np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-9)
+    if np.issubdtype(src.dtype, np.floating):
+        # Absorb GDAL's ~1.3e-8 ARM64 FMA coordinate contraction on non-dyadic `1 / 10.0`.
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-7)
+    else:
+        # Integer pixels match bit-for-bit except where GDAL's ARM64 FMA contraction nudges an
+        # exact `.5` half-integer tie across the rounding boundary by 1 LSB.
+        diff = np.abs(actual.astype(np.int64) - expected.astype(np.int64))
+        mismatched = diff > 0
+        if np.any(mismatched):
+            assert int(diff.max()) <= 1
+            exact = _warp(
+                "terrio",
+                src.astype(np.float64),
+                SRC_T,
+                dst_t,
+                shape,
+                "cubic_spline",
+                grid_invariant=grid_invariant,
+            )
+            np.testing.assert_array_less(np.abs((exact[mismatched] % 1.0) - 0.5), 1e-7)
 
 
 def test_native_warp_and_warpedvrt_copy_whole_pixel_aligned_grids(tmp_path):
