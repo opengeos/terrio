@@ -200,7 +200,15 @@ rustls = { workspace = true, optional = true, features = ["ring"] }
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    # The memory the process can use (`usable_memory`): physical memory and job object limits.
+    "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 # Windows file identity (including hard links) for dataset destination guards.
 same-file.workspace = true
 
@@ -208,6 +216,10 @@ same-file.workspace = true
 jpeg-encoder.workspace = true
 tempfile.workspace = true
 webpki-root-certs.workspace = true
+
+# The test of job object memory limits creates a job and puts its own process in it.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security"] }
 
 # The bounded-memory test of compressed XLSX workbooks maps its input.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
