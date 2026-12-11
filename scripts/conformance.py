@@ -2860,9 +2860,11 @@ def suite_transform_batches(ctx):
         Suite: Batch policy regressions and real point comparisons within 1e-7 metres.
     """
     suite = Suite("transform-batches", "Mixed-validity coordinate batches", "GDAL via rasterio",
-                  "22 Python checks: one native call raising TransformError for mixed-validity rio "
-                  "coordinate/geometry batches (matching rasterio), strict native defaults, "
-                  "optional infinite failed ordinates (errcheck=False) and empty/setup controls. "
+                  "61 Python checks across test_rio_transform_batch.py (22) and "
+                  "test_rio_warp_domain_errors.py (39): one native call raising TransformError for "
+                  "mixed-validity, out-of-domain, and non-finite rio coordinate/geometry batches "
+                  "(matching rasterio on non-identity CRSs), strict native defaults, optional "
+                  "infinite failed ordinates (errcheck=False), and empty/setup controls. "
                   "Two sets of 1,000 Natural Earth populated places match GDAL within 1e-7 metres, "
                   "raise in both terrio.rio and rasterio when a NaN is inserted, and preserve the "
                   "valid points under native errcheck=False. "
@@ -2878,6 +2880,8 @@ def suite_transform_batches(ctx):
     suite.reference = f"GDAL {rasterio.__gdal_version__} / PROJ {rasterio.__proj_version__} via rasterio {rasterio.__version__}"
     complete, detail = _pytest_module_conformance(ctx, "test_rio_transform_batch.py", expected_count=22)
     suite.cases.append(Case("Coordinate batches", "failure policy and real places", TOLERANCE if complete else DIFFERS, detail))
+    domain_ok, domain_detail = _pytest_module_conformance(ctx, "test_rio_warp_domain_errors.py", expected_count=39)
+    suite.cases.append(Case("Domain errors", "transform and transform_geom raising", TOLERANCE if domain_ok else DIFFERS, domain_detail))
     return suite
 
 

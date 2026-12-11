@@ -19,7 +19,7 @@ import numbers
 import re
 import warnings
 from collections.abc import Callable, Mapping
-from math import ceil, floor, isnan
+from math import ceil, floor, isfinite, isnan
 from typing import Any
 
 import numpy as np
@@ -98,6 +98,9 @@ def _crs_text(crs: Any) -> str:
     return f"EPSG:{code}" if code is not None and not explicit else c.to_wkt()
 
 
+_DOMAIN_ERROR_MSG = "Point outside of projection domain"
+
+
 def _transform_arrays(
     src: str, dst: str, xs: np.ndarray, ys: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -118,9 +121,12 @@ def _transform_arrays(
     try:
         ox, oy = _terrio.transform_points(xs, ys, src, dst, errcheck=True)
     except TerrioCRSError as exc:
-        raise TransformError("Point outside of projection domain") from exc
+        message = str(exc)
+        if "cannot transform (" in message:
+            raise TransformError(_DOMAIN_ERROR_MSG) from exc
+        raise TransformError(message) from exc
     if not (np.isfinite(ox).all() and np.isfinite(oy).all()):
-        raise TransformError("Point outside of projection domain")
+        raise TransformError(_DOMAIN_ERROR_MSG)
     return ox, oy
 
 
@@ -150,10 +156,10 @@ def transform(src_crs: Any, dst_crs: Any, xs: Any, ys: Any, zs: Any = None) -> A
         _crs_text(src_crs), _crs_text(dst_crs), np.asarray(xs, float), np.asarray(ys, float)
     )
     if zs is not None:
-        oz = np.asarray(zs, float)
-        if not np.isfinite(oz).all():
-            raise TransformError("Point outside of projection domain")
-        return ox.tolist(), oy.tolist(), oz.tolist()
+        oz = [float(z) for z in zs]
+        if not all(isfinite(z) for z in oz):
+            raise TransformError(_DOMAIN_ERROR_MSG)
+        return ox.tolist(), oy.tolist(), oz
     return ox.tolist(), oy.tolist()
 
 
@@ -324,7 +330,7 @@ def _transform_one_geom(src: str, dst: str, geom: Any, precision: int) -> dict[s
         if has_z:
             oz = np.array([0.0 if p[2] is None else float(p[2]) for p in pts], float)
             if not np.isfinite(oz).all():
-                raise TransformError("Point outside of projection domain")
+                raise TransformError(_DOMAIN_ERROR_MSG)
             for p, x, y, z in zip(pts, ox.tolist(), oy.tolist(), oz.tolist(), strict=True):
                 p[0], p[1], p[2] = x, y, z
         else:

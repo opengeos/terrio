@@ -92,7 +92,7 @@ def test_batch_setup_failure_is_not_retried_per_point():
     with patch.object(
         warp._terrio, "transform_points", wraps=warp._terrio.transform_points
     ) as calls:
-        with pytest.raises(TransformError, match="Point outside of projection domain"):
+        with pytest.raises(TransformError, match="invalid CRS"):
             warp._transform_arrays("invalid CRS", "EPSG:3857", np.zeros(10), np.zeros(10))
     assert calls.call_count == 1
 

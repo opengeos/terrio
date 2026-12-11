@@ -70,8 +70,6 @@ def test_transform_out_of_domain_raises_matching_rasterio(xs, ys):
         (SRC, DST_UTM46, [90.0, math.inf], [0.0, 0.0], None),
         (SRC, "EPSG:3857", [0.0], [95.0], None),
         (SRC, "EPSG:3857", [0.0, 0.0], [0.0, -95.0], None),
-        (SRC, SRC, [math.nan], [0.0], None),
-        (SRC, SRC, [math.inf], [0.0], None),
         (SRC, DST_UTM46, [180.0], [0.0], [100.0]),
         (SRC, DST_UTM46, [90.0], [0.0], [math.nan]),
         (SRC, DST_UTM46, [90.0], [0.0], [math.inf]),
@@ -90,6 +88,34 @@ def test_transform_nonfinite_and_invalid_domain_inputs_raise(src, dst, xs, ys, z
     """
     with pytest.raises(TransformError, match="Point outside of projection domain"):
         warp.transform(src, dst, xs, ys, zs)
+
+
+@pytest.mark.parametrize(
+    "xs,ys",
+    [
+        ([math.nan], [0.0]),
+        ([math.inf], [0.0]),
+    ],
+    ids=["nan-identity", "inf-identity"],
+)
+def test_transform_identical_crs_nonfinite_inputs_raise(xs, ys):
+    """Identical-CRS non-finite inputs raise `TransformError` under terrio's finite-output guard.
+
+    Unlike non-identical transforms, GDAL's `OCTTransform` short-circuits identical CRSs and
+    passes NaN/inf through unchanged; terrio.rio intentionally rejects non-finite outputs here.
+
+    Args:
+        xs: Input x coordinates.
+        ys: Input y coordinates.
+    """
+    with pytest.raises(TransformError, match="Point outside of projection domain"):
+        warp.transform(SRC, SRC, xs, ys)
+
+
+def test_transform_none_height_raises_type_error():
+    """`None` in `zs` keeps raising `TypeError` rather than being coerced to NaN."""
+    with pytest.raises(TypeError):
+        warp.transform(SRC, DST_UTM46, [90.0], [0.0], [None])
 
 
 @pytest.mark.parametrize(
