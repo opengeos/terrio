@@ -903,6 +903,24 @@ impl Client {
         })
     }
 
+    /// Sends this S3 object's requests to the region an earlier request learned for its bucket
+    /// ([`S3_REGIONS`]), where its redirects may go. The region is taken as a configured one is:
+    /// a bucket that has moved since names its new region, which is followed once and kept.
+    /// Returns the region taken.
+    fn use_learned_region(&mut self) -> Option<String> {
+        let Remote::S3(object) = &self.remote else { return None };
+        let region = learned_region(object)?;
+        let next = object.url(Some(&region));
+        if !self.redirects.allow(&self.url, &next) {
+            return None;
+        }
+        let auth = self.s3.as_mut()?;
+        auth.region = Some(region.clone());
+        self.response_url.clone_from(&next);
+        self.url = next;
+        Some(region)
+    }
+
     /// The file's key in the process-wide cache ([`FILE_CACHE`]): its URL, and a digest of the
     /// headers and credentials its requests carry (resolved when the client was created, as every
     /// request sends them), of where its redirects may lead and of its TLS settings, so that bytes
@@ -1027,6 +1045,7 @@ impl Client {
                 if !self.redirects.allow(&self.url, &next) {
                     return Err(redirect_refused(self.redirects, &self.url, &next));
                 }
+                learn_region(object, &region);
                 auth.discovered = true;
                 auth.region = Some(region);
                 self.url = next;
@@ -1851,22 +1870,13 @@ impl ObjectFetcher {
         }
         // A region an earlier open learned for the bucket, where this client's redirects may go:
         // looked up by the fetcher's first client, and kept as the fetcher's own.
-        if let (None, Remote::S3(object)) = (known, remote)
+        if known.is_none()
+            && matches!(remote, Remote::S3(_))
             && !self.learned_looked_up.swap(true, Ordering::Relaxed)
-            && let Some(region) = learned_region(object)
+            && let Some(region) = client.use_learned_region()
+            && let Ok(mut learned) = self.region.lock()
         {
-            let next = object.url(Some(&region));
-            if client.redirects.allow(&client.url, &next)
-                && let Some(auth) = client.s3.as_mut()
-            {
-                if let Ok(mut known) = self.region.lock() {
-                    *known = Some(region.clone());
-                }
-                auth.region = Some(region);
-                auth.discovered = true;
-                client.response_url.clone_from(&next);
-                client.url = next;
-            }
+            *learned = Some(region);
         }
         client
     }
@@ -1942,9 +1952,6 @@ impl ObjectFetcher {
             && let Ok(mut known) = self.region.lock()
         {
             *known = Some(r.clone());
-            if let Remote::S3(object) = remote {
-                learn_region(object, r);
-            }
         }
         match (fetched.status, range) {
             (403 | 404, _) => Ok(None),
@@ -2321,6 +2328,7 @@ pub(crate) fn with_reader_status<T>(
 ) -> Result<T> {
     let mut client = Client::new(remote, HttpOptions::from_env());
     client.service_errors = service_errors;
+    client.use_learned_region();
     let response = client.send_range(None)?;
     let status = response.status().as_u16();
     let mut reader = MeasuredReader { inner: response.into_body().into_reader(), bytes: 0 };
@@ -2364,6 +2372,7 @@ pub(crate) fn get_capped_response(remote: &Remote, cap: u64, redirects: Redirect
     let mut client = Client::new(remote, HttpOptions::from_env());
     client.body_cap = Some(cap);
     client.redirects = redirects;
+    client.use_learned_region();
     let body = client.fetch(None)?.data;
     Ok(JsonResponse { body, url: client.response_url })
 }
@@ -2875,12 +2884,11 @@ pub(crate) fn forget_object(remote: &Remote) {
 }
 
 /// The regions of S3 buckets learned from their endpoints' redirects (`x-amz-bucket-region`) by
-/// [`ObjectFetcher`]s (remote Zarr stores, STAC objects), by the bucket's URL at the default
-/// endpoint ([`s3_bucket_key`]): a later [`ObjectFetcher`] of the bucket sends its requests to the
-/// regional endpoint from the first, as GDAL 3.13.3 keeps the regions it learned
-/// (`VSIS3UpdateParams`) until `VSICurlClearCache` ([`clear_cache`]). Readers of single files
-/// ([`RangeReader`], [`Client::new`]) neither use nor record them: they learn a bucket's region at
-/// each open.
+/// any request, by the bucket's URL at the default endpoint ([`s3_bucket_key`]): a later
+/// [`ObjectFetcher`] (remote Zarr stores, STAC objects) or [`RangeReader`] (single files) of the
+/// bucket sends its requests to the regional endpoint from the first
+/// ([`Client::use_learned_region`]), as GDAL 3.13.3 keeps the regions it learned
+/// (`VSIS3UpdateParams`) until `VSICurlClearCache` ([`clear_cache`]).
 static S3_REGIONS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
 /// The key of a bucket in [`S3_REGIONS`]: its URL at the endpoint and in the style the options set.
@@ -3286,14 +3294,18 @@ impl RangeReader {
         let mut client = Client::new(remote, options);
         client.redirects = redirects;
         client.body_cap = cap;
+        // Keyed by the URL at the bucket's default endpoint, as the open that learned its region
+        // stored what it read, then sent to that region from the first request.
+        let file_key = client.cache_key();
+        client.use_learned_region();
         client.check_asset_request(&client.url.clone())?;
         let key = if is_subfile {
             match limit {
-                Some(len) => format!("{}\nsubfile:{offset}:{len}", client.cache_key()),
-                None => format!("{}\nsubfile:{offset}:eof", client.cache_key()),
+                Some(len) => format!("{file_key}\nsubfile:{offset}:{len}"),
+                None => format!("{file_key}\nsubfile:{offset}:eof"),
             }
         } else {
-            client.cache_key()
+            file_key
         };
         let mut shared = Shared {
             client,
@@ -7331,6 +7343,8 @@ pub(crate) mod tests {
     /// followed to its regional endpoint.
     #[test]
     fn a_bucket_region_that_is_not_a_region_name_reaches_no_other_host() {
+        // The region learned at the end is kept for the process: not left to other tests.
+        let _serial = cache_test_guard();
         let refused = [
             "evil.example",
             "evil.example/x?",
@@ -7368,6 +7382,7 @@ pub(crate) mod tests {
         let mut client = amazon_client(agent);
         let got = client.fetch(Some((0, 99))).map(|f| f.data);
         crate::config::pop_scope();
+        clear_cache();
         assert_eq!(got.unwrap(), b"data");
         let expected = ["bucket.s3.amazonaws.com:80", "bucket.s3.us-west-2.amazonaws.com:80"];
         assert_eq!(*targets.lock().unwrap(), expected.map(String::from).to_vec());
@@ -7419,6 +7434,77 @@ pub(crate) mod tests {
         assert_eq!(cleared.2, first.2);
         // The region learned is not left to other tests' fetchers of `bucket`.
         clear_cache();
+    }
+
+    /// A single file opened in a bucket whose region an earlier open learned sends its requests
+    /// there from the first, as a reopened store's do: a server answering with the bucket's
+    /// region (`x-amz-bucket-region`) until a request is signed for it sees one request per open,
+    /// not two.
+    #[test]
+    fn a_file_opened_in_a_bucket_whose_region_was_learned_requests_it_directly() {
+        let _serial = cache_test_guard();
+        clear_cache();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let signed_for: Arc<Mutex<Vec<String>>> = Arc::default();
+        let record = signed_for.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let head = read_head(&mut BufReader::new(stream.try_clone().unwrap()));
+                let auth = head.iter().find(|l| l.to_ascii_lowercase().starts_with("authorization:")).cloned().unwrap_or_default();
+                // `Credential=<key>/<date>/<region>/s3/aws4_request`.
+                let region = auth.split('/').nth(2).unwrap_or_default().to_string();
+                let answer = if region == "eu-west-1" {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata"
+                } else {
+                    "HTTP/1.1 301 Moved Permanently\r\nx-amz-bucket-region: eu-west-1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                record.lock().unwrap().push(region);
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        let scope = |k: &str, v: &str| (k.to_string(), Some(v.to_string()));
+        crate::config::push_scope(HashMap::from([
+            scope("AWS_S3_ENDPOINT", &host),
+            scope("AWS_HTTPS", "NO"),
+            scope("AWS_VIRTUAL_HOSTING", "FALSE"),
+            scope("AWS_ACCESS_KEY_ID", "AKID"),
+            scope("AWS_SECRET_ACCESS_KEY", "secret"),
+            scope("AWS_REGION", "us-east-1"),
+        ]));
+        let object = |key: &str| Remote::S3(S3Object { bucket: "bucket".to_string(), key: key.to_string() });
+        let open = |key: &str| {
+            let mut r = RangeReader::open_with(&object(key), options()).unwrap();
+            let data = read_range(&mut r, 0, 4);
+            (data, std::mem::take(&mut *signed_for.lock().unwrap()))
+        };
+        let first = open("a.tif");
+        let second = open("b.tif");
+        // A region learned before the bucket moved: followed to the bucket's new one, kept instead.
+        learn_region(&S3Object { bucket: "bucket".to_string(), key: String::new() }, "us-west-2");
+        let moved = open("c.tif");
+        let after = open("d.tif");
+        crate::config::pop_scope();
+        clear_cache();
+        assert_eq!(first, (b"data".to_vec(), vec!["us-east-1".to_string(), "eu-west-1".to_string()]));
+        assert_eq!(second, (b"data".to_vec(), vec!["eu-west-1".to_string()]));
+        assert_eq!(moved, (b"data".to_vec(), vec!["us-west-2".to_string(), "eu-west-1".to_string()]));
+        assert_eq!(after, (b"data".to_vec(), vec!["eu-west-1".to_string()]));
+        // On Amazon's endpoints the learned region is another host: taken only where the client's
+        // redirects may go.
+        crate::config::push_scope(amazon_scope());
+        learn_region(&S3Object { bucket: "bucket".to_string(), key: String::new() }, "us-west-2");
+        let mut same_origin = amazon_client(agent(&options()));
+        same_origin.redirects = Redirects::SameOriginRead;
+        let refused = (same_origin.use_learned_region(), same_origin.url.clone());
+        let mut any = amazon_client(agent(&options()));
+        any.redirects = Redirects::Any;
+        let taken = (any.use_learned_region(), any.url.clone());
+        crate::config::pop_scope();
+        clear_cache();
+        assert_eq!(refused, (None, "http://bucket.s3.amazonaws.com/key.tif".to_string()));
+        assert_eq!(taken, (Some("us-west-2".to_string()), "http://bucket.s3.us-west-2.amazonaws.com/key.tif".to_string()));
     }
 
     #[test]
