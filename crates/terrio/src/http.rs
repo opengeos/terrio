@@ -686,12 +686,8 @@ struct Client {
 /// Up to [`FASTEST_URLS`] URLs are kept: past that, the URL first opened longest ago is dropped,
 /// however often it was opened since.
 fn fastest_response(url: &str) -> Arc<AtomicU64> {
-    // The times by URL, and the URLs in the order first opened.
-    type ByUrl = (BTreeMap<String, Arc<AtomicU64>>, VecDeque<String>);
-    static BY_URL: Mutex<ByUrl> = Mutex::new((BTreeMap::new(), VecDeque::new()));
     let url = url.split(['?', '#']).next().unwrap_or(url);
-    crate::par::fork_safe();
-    let mut guard = BY_URL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = fastest_by_url();
     let (by_url, order) = &mut *guard;
     if let Some(fastest) = by_url.get(url) {
         return fastest.clone();
@@ -703,6 +699,17 @@ fn fastest_response(url: &str) -> Arc<AtomicU64> {
     }
     order.push_back(url.to_string());
     by_url.entry(url.to_string()).or_insert_with(|| Arc::new(AtomicU64::new(u64::MAX))).clone()
+}
+
+/// The times of [`fastest_response`] by URL, and the URLs in the order first opened.
+type FastestByUrl = (BTreeMap<String, Arc<AtomicU64>>, VecDeque<String>);
+static FASTEST_BY_URL: Mutex<FastestByUrl> = Mutex::new((BTreeMap::new(), VecDeque::new()));
+
+/// [`FASTEST_BY_URL`], also after a panic elsewhere poisoned its lock; held across a fork as the
+/// other locks of this module are (see [`hold_for_fork`]).
+fn fastest_by_url() -> std::sync::MutexGuard<'static, FastestByUrl> {
+    crate::par::fork_safe();
+    FASTEST_BY_URL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// How many URLs [`fastest_response`] keeps a round trip for.
@@ -2834,8 +2841,8 @@ impl Drop for CacheTestGuard {
 }
 
 /// Holds this module's process-wide locks (the cache of remote files, the requests in flight,
-/// the request statistics, the path-specific options, the retry warnings and the process's
-/// agent) across a fork, for [`crate::par`]: the forking thread takes them before the process is
+/// the request statistics, the path-specific options, the retry warnings, the process's agent,
+/// the S3 regions and the round trips by URL) across a fork, for [`crate::par`]: the forking thread takes them before the process is
 /// copied and lets them go after, so that the child never starts with one held by a thread it
 /// does not have.
 #[cfg(unix)]
@@ -2848,6 +2855,7 @@ pub(crate) fn hold_for_fork(held: &mut Vec<Box<dyn std::any::Any>>) {
     held.push(Box::new(retry_warnings()));
     held.push(Box::new(PROCESS_AGENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)));
     held.push(Box::new(s3_regions()));
+    held.push(Box::new(fastest_by_url()));
 }
 
 /// [`PATH_OPTIONS`] to change, also after a panic elsewhere poisoned its lock.
@@ -5744,6 +5752,33 @@ pub(crate) mod tests {
             assert_eq!(read_range(&mut r, 60 * 4096, 5000), data[60 * 4096..60 * 4096 + 5000]);
             assert_eq!(read_range(&mut r, 10 * 4096, 100), data[10 * 4096..10 * 4096 + 100]);
         }
+    }
+
+    /// A thread holds the round trips by URL when another forks: the fork waits for it, and the
+    /// child's first remote client, which takes them, does not hang.
+    #[test]
+    #[cfg(unix)]
+    fn a_child_never_starts_with_the_round_trips_by_url_held() {
+        crate::par::alone(60, || {
+            let holding = Arc::new(AtomicBool::new(false));
+            let h = holding.clone();
+            let holder = std::thread::spawn(move || {
+                let held = fastest_by_url();
+                h.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(300));
+                drop(held);
+            });
+            while !holding.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let exit = crate::par::in_child(30, || {
+                drop(fastest_response("https://fork.example/f.parquet"));
+                true
+            });
+            assert_eq!(exit, Some(0), "the child hung on the lock (None) or failed (1)");
+            holder.join().unwrap();
+            true
+        });
     }
 
     #[test]
