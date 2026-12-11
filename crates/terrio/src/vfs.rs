@@ -103,12 +103,31 @@ pub(crate) fn valid_azure_account(account: &str) -> bool {
 /// local because they would otherwise reach a host other than an Azure Blob Storage endpoint.
 fn invalid_azure_location(name: &str) -> Option<String> {
     if name.starts_with("az://") || name.starts_with("/vsiaz/") {
+        let name = crate::vsi::redact_diagnostic_location(name);
         return Some(format!(
             "'{name}' is not a valid Azure location: the storage account (AZURE_STORAGE_ACCOUNT, else the first part of \
              the path) must be 3 to 24 lowercase letters and digits, and the blob must be on its endpoint"
         ));
     }
     name.starts_with("azure+").then(|| format!("'{}...' is not a dataset name: `azure+` marks terrio's own URLs", &name[..6]))
+}
+
+/// How an error names `path`, which [`Location::parse`] reads as a local path: as given, unless it
+/// is written as a location, a URL (`ftp://...`, whose scheme has two characters or more, unlike a
+/// drive letter) or a `/vsi<name>/` virtual file system prefix (`/vsis3_streaming/...`). Such a
+/// name is shown as [`crate::vsi::redact_diagnostic_location`] shows locations, without the
+/// userinfo, query or fragment that may hold its credentials.
+pub(crate) fn shown_local_path(path: &str) -> std::borrow::Cow<'_, str> {
+    let url = path.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.len() > 1
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    });
+    let vsi = path
+        .strip_prefix("/vsi")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    if url || vsi { crate::vsi::redact_diagnostic_location(path) } else { path.into() }
 }
 
 /// Maximum nesting depth for `/vsisubfile/` layers, preventing stack overflow on adversarial
@@ -2058,6 +2077,37 @@ mod tests {
             ("AZURE_STORAGE_CONNECTION_STRING", "DefaultEndpointsProtocol=http;AccountName=a;BlobEndpoint=http://127.0.0.1:9/a;"),
         ];
         assert_eq!(azure_url(&cs, "/vsiaz/c/b.tif"), "http://127.0.0.1:9/a/c/b.tif", "BlobEndpoint wins");
+    }
+
+    /// Catches a name written as a location that terrio reads as a local path (a URL whose scheme
+    /// it does not read, a `/vsi` name, an `az://` location it refuses) shown with its credentials,
+    /// and a local file name shown other than as given, `?` and `#` included.
+    #[test]
+    fn local_paths_are_shown_as_given_and_locations_without_credentials() {
+        for (path, shown) in [
+            ("gcs://bucket/a.tif?X-Goog-Signature=FAKE", "gcs://bucket/a.tif?<redacted>"),
+            ("ftp://user:FAKE@127.0.0.1/a.tif", "ftp://127.0.0.1/a.tif"),
+            ("/vsis3_streaming/bucket/a.tif?X-Amz-Signature=FAKE", "/vsis3_streaming/bucket/a.tif?<redacted>"),
+            ("/vsicurl_streaming/https://example.com/a.tif?x=FAKE", "/vsicurl_streaming/https://example.com/a.tif?<redacted>"),
+            ("/vsicurl/https://user:FAKE@example.com/a.tif", "/vsicurl/https://example.com/a.tif"),
+            ("/vsizip/archive.zip?sig=FAKE/a.tif", "/vsizip/archive.zip?<redacted>"),
+            (
+                "/vsisubfile/0_10,/vsicurl/https://example.com/a.tif?sig=FAKE",
+                "/vsisubfile/0_10,/vsicurl/https://example.com/a.tif?<redacted>",
+            ),
+            ("/vsi?token=literal.tif", "/vsi?token=literal.tif"),
+            ("/vsi/cut?token=literal.tif", "/vsi/cut?token=literal.tif"),
+            ("/vsi-data/cut?token=literal.tif", "/vsi-data/cut?token=literal.tif"),
+            ("data/cut?token=literal.tif", "data/cut?token=literal.tif"),
+            ("/data/cut#sig=literal.tif", "/data/cut#sig=literal.tif"),
+            ("C://data/cut#sig=literal.tif", "C://data/cut#sig=literal.tif"),
+            (".a://b?sig=literal.tif", ".a://b?sig=literal.tif"),
+            ("data/a://b?sig=literal.tif", "data/a://b?sig=literal.tif"),
+        ] {
+            assert_eq!(shown_local_path(path), shown, "{path}");
+        }
+        let refused = check_local_not_invalid_vsi(Path::new("az://UPPERCASE/c/a.tif?sv=2024&sig=FAKE")).unwrap_err().to_string();
+        assert!(refused.starts_with("'az://UPPERCASE/c/a.tif?<redacted>' is not a valid "), "{refused}");
     }
 
     #[test]
