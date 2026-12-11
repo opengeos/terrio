@@ -197,6 +197,8 @@ def test_all_non_deprecated_epsg_crss_match_native_gdal_export_and_proj_accuracy
                 sample_accuracy_codes.append(code)
 
     assert checked == len(infos)
+    # Guard that the projection/prime-meridian accuracy filter covers at least 150 diverse EPSG CRSs
+    # (currently ~1,400+ in EPSG) and that only the ~21 GDAL-unrepresentable methods are empty.
     assert len(sample_accuracy_codes) > 150
     assert set(UNSUPPORTED_EPSG_CODES).issubset(empty_codes)
     assert len(empty_codes) <= 25

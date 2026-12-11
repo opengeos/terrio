@@ -148,8 +148,15 @@ fn projected_methods_grads_and_unsupported_epsg_crss_match_gdal() {
         let crs = SpatialRef::from_epsg(variant_c).unwrap();
         assert_eq!(crs.to_proj4_gdal(), None, "EPSG:{variant_c}");
     }
-    // Unsupported methods carried only under `wbprojection-fallback` also export no PROJ string.
+    // Unsupported methods carried only under `wbprojection-fallback` also export no PROJ string;
+    // in the default build they are refused at load time.
+    #[cfg(feature = "wbprojection-fallback")]
     for unsupported in [2218, 2963, 22300, 22700] {
-        assert_eq!(SpatialRef::from_epsg(unsupported).ok().and_then(|c| c.to_proj4_gdal()), None, "EPSG:{unsupported}");
+        let crs = SpatialRef::from_epsg(unsupported).unwrap();
+        assert_eq!(crs.to_proj4_gdal(), None, "EPSG:{unsupported}");
+    }
+    #[cfg(not(feature = "wbprojection-fallback"))]
+    for unsupported in [2218, 2963, 22300, 22700] {
+        assert!(SpatialRef::from_epsg(unsupported).is_err(), "EPSG:{unsupported}");
     }
 }

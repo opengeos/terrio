@@ -585,6 +585,39 @@ def test_distinct_unrepresentable_datums_are_not_equal():
     assert first != second
 
 
+def test_distinct_wkt2_projected_and_ensemble_datums_are_not_equal():
+    """WKT2 PROJCRS and ENSEMBLE datum names distinguish otherwise identical CRSs."""
+    projcrs = (
+        'PROJCRS["Custom",BASEGEOGCRS["Base",DATUM["First_custom_datum",'
+        'ELLIPSOID["GRS 1980",6378137,298.257222101,LENGTHUNIT["metre",1]]],'
+        'PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],'
+        'CONVERSION["TM",METHOD["Transverse Mercator"],'
+        'PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433]],'
+        'PARAMETER["Longitude of natural origin",9,ANGLEUNIT["degree",0.0174532925199433]],'
+        'PARAMETER["Scale factor at natural origin",0.9996,SCALEUNIT["unity",1]],'
+        'PARAMETER["False easting",500000,LENGTHUNIT["metre",1]],'
+        'PARAMETER["False northing",0,LENGTHUNIT["metre",1]]],'
+        'CS[Cartesian,2],AXIS["easting",east,LENGTHUNIT["metre",1]],'
+        'AXIS["northing",north,LENGTHUNIT["metre",1]]]'
+    )
+    assert CRS.from_wkt(projcrs) != CRS.from_wkt(
+        projcrs.replace("First_custom_datum", "Second_custom_datum")
+    )
+
+    ensemble = (
+        'GEOGCRS["Custom",ENSEMBLE["First_custom_ensemble",'
+        'MEMBER["Member A"],'
+        'ELLIPSOID["GRS 1980",6378137,298.257222101,LENGTHUNIT["metre",1]],'
+        "ENSEMBLEACCURACY[2]],"
+        'PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],'
+        'CS[ellipsoidal,2],AXIS["lat",north,ANGLEUNIT["degree",0.0174532925199433]],'
+        'AXIS["lon",east,ANGLEUNIT["degree",0.0174532925199433]]]'
+    )
+    assert CRS.from_wkt(ensemble) != CRS.from_wkt(
+        ensemble.replace("First_custom_ensemble", "Second_custom_ensemble")
+    )
+
+
 def test_authority_transform_does_not_export_wkt(monkeypatch):
     """A copied authority CRS uses its code without exporting WKT.
 
