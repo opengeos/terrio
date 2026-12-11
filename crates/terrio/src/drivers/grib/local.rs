@@ -352,7 +352,8 @@ pub(in crate::drivers::grib) mod tests {
     /// Catches the readers of a file that miss a band at the same time each reading and decoding
     /// it: four readers of a file unchanged for 2 seconds, on four threads, read band 2 at once;
     /// one of them reads its message and decodes it, the others wait for it and take it from the
-    /// block cache. The values are those of the file read whole.
+    /// block cache. So too in a 12 MiB cache, which holds the band (8 MiB as Float32, 16 MiB as
+    /// Float64) only as Float32. The values are those of the file read whole.
     #[cfg(unix)]
     #[test]
     fn readers_that_miss_a_band_at_once_decode_it_once() {
@@ -363,35 +364,37 @@ pub(in crate::drivers::grib) mod tests {
             let (cols, rows) = (2048, 1024);
             let (path, bytes) = grib_file(dir.path(), cols, rows, 3);
             std::thread::sleep(std::time::Duration::from_millis(2100));
-            let _serial = cache_test_guard(64 << 20);
             let spans = super::super::message_spans(&bytes).unwrap();
             let whole = super::super::read_bytes(&bytes).unwrap();
             let w = Window::new(7, 100, 1000, 180);
             let at = |r: usize, c: usize| whole.raster.data.get_f64((rows + r) * cols + c);
             let expected: Vec<f64> = (w.y..w.y + w.height).flat_map(|r| (w.x..w.x + w.width).map(move |c| at(r, c))).collect();
-            let readers: Vec<_> = (0..4).map(|_| crate::LazyRaster::open(&path).unwrap()).collect();
-            let start = &std::sync::Barrier::new(readers.len());
-            let read: u64 = std::thread::scope(|s| {
-                let jobs: Vec<_> = readers
-                    .into_iter()
-                    .map(|mut r| {
-                        s.spawn(move || {
-                            start.wait();
-                            let before = bytes_read();
-                            let values = window(&mut r, 2, w);
-                            (bytes_read() - before, values)
+            for cache in [64 << 20, 12 << 20] {
+                let _serial = cache_test_guard(cache);
+                let readers: Vec<_> = (0..4).map(|_| crate::LazyRaster::open(&path).unwrap()).collect();
+                let start = &std::sync::Barrier::new(readers.len());
+                let read: u64 = std::thread::scope(|s| {
+                    let jobs: Vec<_> = readers
+                        .into_iter()
+                        .map(|mut r| {
+                            s.spawn(move || {
+                                start.wait();
+                                let before = bytes_read();
+                                let values = window(&mut r, 2, w);
+                                (bytes_read() - before, values)
+                            })
                         })
-                    })
-                    .collect();
-                jobs.into_iter()
-                    .map(|job| {
-                        let (read, values) = job.join().unwrap();
-                        assert_eq!(values, expected);
-                        read
-                    })
-                    .sum()
-            });
-            assert_eq!(read, spans[1].1 as u64, "band 2's message read once");
+                        .collect();
+                    jobs.into_iter()
+                        .map(|job| {
+                            let (read, values) = job.join().unwrap();
+                            assert_eq!(values, expected);
+                            read
+                        })
+                        .sum()
+                });
+                assert_eq!(read, spans[1].1 as u64, "band 2's message read once in a cache of {cache} bytes");
+            }
             true
         });
     }
@@ -632,12 +635,12 @@ pub(in crate::drivers::grib) mod tests {
 
     /// Catches the bands a read decodes at once pushing one another out of the block cache, or a
     /// band kept in part read from other rows than those kept: each band is kept in an equal share
-    /// of the cache, its first 287 rows of 300 here, where the cache would hold one band whole but
-    /// not the four. The next window of those rows reads nothing; a window of the last rows decodes
-    /// the bands again. The values are those of the file read whole.
+    /// of the cache, its first 287 rows of 300 here (as Float32), where the cache would hold one
+    /// band whole but not the four. The next window of those rows reads nothing; a window of the
+    /// last rows decodes the bands again. The values are those of the file read whole.
     #[test]
     fn the_bands_read_at_once_share_the_block_cache() {
-        let _serial = cache_test_guard(9 << 20);
+        let _serial = cache_test_guard(9 << 19);
         let dir = tempfile::tempdir().unwrap();
         let (path, bytes) = grib_file(dir.path(), 1024, 300, 4);
         let spans = super::super::message_spans(&bytes).unwrap();
@@ -657,6 +660,83 @@ pub(in crate::drivers::grib) mod tests {
         assert_eq!(read(Window::new(0, 0, 100, 100)), messages);
         assert_eq!(read(Window::new(500, 0, 100, 100)), 0, "the four bands from the block cache");
         assert_eq!(read(Window::new(500, 290, 100, 10)), messages, "rows the cache does not hold");
+    }
+
+    /// Catches a band of Float32 values kept as Float64: the three bands of 1,024 x 300 values
+    /// each take 2.4 MB as Float64, more than their 1.5 MiB share of a 4.5 MiB cache, and 1.2 MB as
+    /// Float32, which it holds. Read at once, they are kept whole: a window of other rows decodes
+    /// none of them again. The values are those of the file read whole.
+    #[test]
+    fn bands_of_float32_values_are_kept_whole_in_half_the_memory() {
+        let _serial = cache_test_guard(9 << 19);
+        let dir = tempfile::tempdir().unwrap();
+        let (path, bytes) = grib_file(dir.path(), 1024, 300, 3);
+        let whole = super::super::read_bytes(&bytes).unwrap();
+        let expected = |w: Window| -> Vec<f64> {
+            let at = |b: usize, r: usize, c: usize| whole.raster.data.get_f64((b * 300 + r) * 1024 + c);
+            (0..3).flat_map(|b| (w.y..w.y + w.height).flat_map(move |r| (w.x..w.x + w.width).map(move |c| at(b, r, c)))).collect()
+        };
+        let mut r = crate::LazyRaster::open(&path).unwrap();
+        let mut read = |w: Window| {
+            let before = bytes_read();
+            let values = r.read_window(w, &WindowOptions { bands: vec![1, 2, 3], overview: None }).unwrap().raster.data.to_f64_vec();
+            assert_eq!(values, expected(w), "{w:?}");
+            bytes_read() - before
+        };
+        let messages: u64 = super::super::message_spans(&bytes).unwrap().iter().map(|&(_, len)| len as u64).sum();
+        assert_eq!(read(Window::new(0, 0, 100, 100)), messages);
+        assert_eq!(read(Window::new(500, 290, 100, 10)), 0, "the three bands whole from the block cache");
+    }
+
+    /// `bytes`, GRIB2 messages, with each field's parameter made a temperature in Kelvin
+    /// (discipline 0, category 0, number 0), which a read converts to Celsius.
+    fn as_temperatures(mut bytes: Vec<u8>) -> Vec<u8> {
+        for (start, len) in super::super::message_spans(&bytes).unwrap() {
+            bytes[start + 6] = 0;
+            let mut at = start + 16;
+            while at + 5 <= start + len - 4 {
+                let section_len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+                assert!(section_len >= 5, "section at {at}");
+                if bytes[at + 4] == 4 {
+                    bytes[at + 9] = 0;
+                    bytes[at + 10] = 0;
+                }
+                at += section_len;
+            }
+        }
+        bytes
+    }
+
+    /// Catches a band whose values are not Float32 kept as Float32, or kept in part from other
+    /// rows than those it needed: temperatures converted to Celsius are kept as Float64, 287 rows
+    /// of 300 in a 2.25 MiB cache (all 300 would fit as Float32). A window of those rows reads
+    /// nothing; a window of the last rows decodes the band again. The values are those of the file
+    /// read whole.
+    #[test]
+    fn a_band_of_float64_values_is_kept_in_part_as_float64() {
+        let _serial = cache_test_guard(9 << 18);
+        let dir = tempfile::tempdir().unwrap();
+        let (path, bytes) = grib_file(dir.path(), 1024, 300, 1);
+        let bytes = as_temperatures(bytes);
+        std::fs::write(&path, &bytes).unwrap();
+        let whole = super::super::read_bytes(&bytes).unwrap();
+        assert!(whole.band_metadata[0].items.iter().any(|(_, v)| v.contains("[C]")), "{:?}", whole.band_metadata[0].items);
+        let expected = |w: Window| -> Vec<f64> {
+            (w.y..w.y + w.height)
+                .flat_map(|r| (w.x..w.x + w.width).map(move |c| (r, c)))
+                .map(|(r, c)| whole.raster.data.get_f64(r * 1024 + c))
+                .collect()
+        };
+        let mut r = crate::LazyRaster::open(&path).unwrap();
+        let mut read = |w: Window| {
+            let before = bytes_read();
+            assert_eq!(window(&mut r, 1, w), expected(w), "{w:?}");
+            bytes_read() - before
+        };
+        let message = bytes.len() as u64;
+        assert_eq!(read(Window::new(0, 0, 100, 100)), message);
+        assert_eq!(read(Window::new(500, 200, 100, 87)), 0, "rows 0..287 from the block cache");
+        assert_eq!(read(Window::new(500, 290, 100, 10)), message, "rows the cache does not hold");
     }
 
     /// Catches a message read once for each of its fields that a read decodes: the two fields of
@@ -703,10 +783,12 @@ pub(in crate::drivers::grib) mod tests {
 
     /// Catches an open storing a band's points otherwise than its own grid's, from a path or from
     /// bytes, or a read's batch charging its bands otherwise: a batch charges each band the Float64
-    /// values of its grid, and a local file's messages too. A file of a 16 x 16 field then three
-    /// constant fields of 4096 x 4096 points (128 MiB each as Float64, a few bytes each in the file),
-    /// opened both ways: a batch of the four takes the first two; one of the last two takes both
-    /// from the bytes (256 MiB exactly), and one from the path, which reads their messages too.
+    /// values of its grid, the Float32 copy of the rows its share of the cache may keep, and a
+    /// local file's messages too. A file of a 16 x 16 field then three constant fields of 4096 x
+    /// 4096 points (128 MiB each as Float64, a few bytes each in the file), opened both ways: with
+    /// no share, a batch of the four takes the first two; one of the last two takes both from the
+    /// bytes (256 MiB exactly), and one from the path, which reads their messages too; with a
+    /// share of 1 MiB, one from the bytes too.
     #[test]
     fn both_opens_charge_each_band_at_its_own_grid() {
         let dir = tempfile::tempdir().unwrap();
@@ -717,8 +799,10 @@ pub(in crate::drivers::grib) mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let (_, local) = source(crate::vfs::resolve(path.to_str().unwrap()).unwrap()).unwrap();
         let (_, memory) = super::super::bytes_source(bytes).unwrap();
-        assert_eq!((local.at_once(&[1, 2, 3, 4]), memory.at_once(&[1, 2, 3, 4])), (2, 2));
-        assert_eq!((local.at_once(&[3, 4]), memory.at_once(&[3, 4])), (1, 2));
+        assert_eq!((local.at_once(&[1, 2, 3, 4], 0), memory.at_once(&[1, 2, 3, 4], 0)), (2, 2));
+        assert_eq!((local.at_once(&[3, 4], 0), memory.at_once(&[3, 4], 0)), (1, 2));
+        // With a share of the cache, the Float32 copy of the rows each band may keep counts too.
+        assert_eq!(memory.at_once(&[3, 4], 1 << 20), 1);
     }
 
     /// A GRIB2 message of one constant field of `nx` x `ny` points: one of 16 x 16 points that

@@ -538,17 +538,20 @@ array opened after the change.
 Lazy GRIB reads keep the bands they decode in the same cache, alongside the decoded chunks of other
 formats and files: they all make room for one another, the least recently used first. A read shares
 the cache equally among the bands it asks for. Of each band it decodes, a read keeps the rows it
-needs and as many of those after them (then before them) as its share holds, as decoded and in one
-piece: the whole band when its Float64 values (8 bytes a point), with the small overhead the cache
-counts for each chunk, fit. A read that needs none of a band's rows, as a window below a grid
-shorter than the dataset does, keeps none. A later read of rows the cache still holds decodes
-nothing; a read of rows it no longer holds decodes the band again. That happens to any band once
-later reads have taken its place in the cache, and, read window by window, to a band whose Float64
-values, or those of the bands one read asks for together, exceed `TERRIO_CACHEMAX`. With the default
-64 MiB, a 7200 x 3601 field (198 MiB as Float64) read as 512 x 512 windows is decoded 4 times in
-rows of windows and 60 times in columns, and the four 3600 x 1801 fields (50 MiB each) of a file
-read together, 16 and 128 times; read one after the other, with nothing else read meanwhile, each is
-decoded once. A `TERRIO_CACHEMAX` larger than those values keeps them whole.
+needs and as many of those after them (then before them) as its share holds, decoded and in one
+piece: as Float32 (4 bytes a point) when each value of the rows it would keep is one, as the values
+of most GRIB2 fields are (a unit conversion, `GRIB_NORMALIZE_UNITS`, for one, makes others), else as
+Float64 (8 bytes); the whole band when its values, with the small overhead the cache counts for each
+chunk, fit. A read that needs none of a band's rows, as a window below a grid shorter than the dataset
+does, keeps none. A later read of rows the cache still holds decodes nothing; a read of rows it no
+longer holds decodes the band again. That happens to any band once later reads have taken its place
+in the cache, and, read window by window, to a band whose values, or those of the bands one read
+asks for together, exceed `TERRIO_CACHEMAX`. With the default 64 MiB, three 2048 x 2048 fields of
+Float32 values (16 MiB each) read together as 512 x 512 windows by one reader are each decoded once;
+a 7200 x 3601 field of Float64 values (198 MiB) read as 512 x 512 windows is decoded 4 times in rows
+of windows and 60 times in columns, and the four 3600 x 1801 fields of Float64 values (50 MiB each)
+of a file read together, 16 and 128 times; read one after the other, with nothing else read
+meanwhile, each is decoded once. A `TERRIO_CACHEMAX` larger than those values keeps them whole.
 
 | Variable | GDAL equivalent | Default |
 |---|---|---|
@@ -566,9 +569,12 @@ the file has gone unchanged for 2 seconds. A reader opened sooner after a change
 itself, since a second change within the same tick of the file's timestamps would leave its version
 as it was. A reader that misses a band another reader of the file is decoding to keep whole waits
 for it (30 seconds at most in all for one read) and reads it from the cache, rather than decode it
-too; a reader on a thread of a rayon pool decodes it itself. A band a read keeps only in part
-(larger than its share of the cache) is neither waited for nor shared that way: each reader that
-needs rows the cache does not hold decodes it. The open readers of a remote GRIB file share its
+too; a reader on a thread of a rayon pool decodes it itself. A band counts as kept whole when its
+share holds it as Float32 if its values are expected to be (a GRIB2 field whose units are not
+converted), else as Float64; a reader that waited for a band then kept in part (values expected to
+be Float32 that were not) decodes it itself when it needs other rows. A band a read keeps only in
+part (larger than its share of the cache) is neither waited for nor shared that way: each reader
+that needs rows the cache does not hold decodes it. The open readers of a remote GRIB file share its
 bands in the same way when their requests carry the same credentials, headers and TLS settings (as
 the HTTP cache above keys a file), the file has the same length and the same validator (its `ETag`,
 else its `Last-Modified` date, as each open saw it), and `terrio::http::clear_cache` did not run

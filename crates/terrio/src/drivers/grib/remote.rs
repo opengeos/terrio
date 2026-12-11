@@ -89,9 +89,10 @@ pub(crate) struct Messages {
     fetch: Fetch,
     file_len: usize,
     messages: Vec<Message>,
-    /// Each band: its message, its index among the message's bands, and the points of its grid
-    /// (0 when the grid cannot be read).
-    bands: Vec<(usize, usize, usize)>,
+    /// Each band: its message, its index among the message's bands, the points of its grid (0
+    /// when the grid cannot be read), and whether its values are expected to be Float32
+    /// ([`super::Band::float32`]).
+    bands: Vec<(usize, usize, usize, bool)>,
 }
 
 impl Messages {
@@ -101,7 +102,7 @@ impl Messages {
 
     /// The message of band `i` (from 0) and the band's index in it.
     pub(crate) fn band(&self, i: usize) -> Option<(usize, usize)> {
-        self.bands.get(i).map(|&(m, k, _)| (m, k))
+        self.bands.get(i).map(|&(m, k, _, _)| (m, k))
     }
 
     /// Whether the reader may share its bands with the other readers of the file (see
@@ -121,7 +122,12 @@ impl Messages {
 
     /// The points of the grid of band `i` (from 0): 0 when it cannot be read.
     pub(crate) fn points(&self, i: usize) -> Option<usize> {
-        self.bands.get(i).map(|&(_, _, points)| points)
+        self.bands.get(i).map(|&(_, _, points, _)| points)
+    }
+
+    /// Whether the values of band `i` (from 0) are expected to be Float32.
+    pub(crate) fn float32(&self, i: usize) -> bool {
+        self.bands.get(i).is_some_and(|&(_, _, _, float32)| float32)
     }
 
     /// Message `m`, whole: the start read at open, and the rest.
@@ -283,7 +289,7 @@ fn open_once(remote: &Remote, offset: u64, length: Option<u64>, fetcher: std::sy
             first_grid = found.first().map(Band::grid);
         }
         for (k, band) in found.iter().enumerate() {
-            bands.push((m, k, band.points()));
+            bands.push((m, k, band.points(), band.float32()));
             band_nodata.push(whole.take().unwrap_or_else(|| band.nodata()));
             band_metadata.push(band.metadata());
         }
