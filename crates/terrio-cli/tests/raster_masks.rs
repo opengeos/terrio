@@ -147,3 +147,99 @@ fn warp_uses_masks_in_streamed_memory_and_multiple_source_paths() {
         assert_eq!(output.raster.data.to_f64_vec(), mask.iter().map(|v| if *v == 0 { 0. } else { 100. }).collect::<Vec<_>>());
     }
 }
+
+/// GDAL 3.12+ `gdal_translate` preserves internal and `.msk` sidecar masks to GeoTIFF and COG,
+/// including cropped windows (with out-of-bounds pixels masked invalid), resized outputs
+/// (mask resampled by nearest neighbour regardless of pixel resampling), scaled/retyped outputs,
+/// and in-place overwrites, while refusing output formats that cannot carry dataset masks.
+#[test]
+fn translate_retains_internal_and_sidecar_masks_windows_and_resizing() {
+    for external in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let mask = source(d, external);
+        let mut input = terrio::open_raster_lazy(d.join("source.tif").to_str().unwrap()).unwrap();
+        for format in ["GTiff", "COG"] {
+            // Plain copy and cropped window.
+            for (extra, window) in [(vec![], Window::full(65, 35)), (vec!["--srcwin", "27", "3", "17", "19"], Window::new(27, 3, 17, 19))] {
+                let mut args = vec!["translate", "source.tif", "out.tif", "--of", format, "--tile-size", "16"];
+                args.extend(extra);
+                run(d, &args);
+                let expected_mask = input.read_mask(window, None).unwrap();
+                let mut out = terrio::open_raster_lazy(d.join("out.tif").to_str().unwrap()).unwrap();
+                assert!(out.has_mask(), "external={external} {format} {window:?}");
+                assert_eq!(out.read_mask(Window::full(window.width, window.height), None).unwrap(), expected_mask);
+                for (i, (w, h)) in out.overviews().into_iter().enumerate() {
+                    assert!(out.has_overview_mask(i));
+                    assert!(out.read_mask(Window::full(w, h), Some(i)).unwrap().is_some());
+                }
+            }
+
+            // Resized output: nearest, bilinear and average all resample the dataset mask by nearest.
+            let mut nearest_mask = None;
+            for resampling in ["near", "bilinear", "average"] {
+                run(
+                    d,
+                    &[
+                        "translate",
+                        "source.tif",
+                        "resized.tif",
+                        "--of",
+                        format,
+                        "--tile-size",
+                        "16",
+                        "--outsize",
+                        "32",
+                        "18",
+                        "-r",
+                        resampling,
+                    ],
+                );
+                let mut out = terrio::open_raster_lazy(d.join("resized.tif").to_str().unwrap()).unwrap();
+                assert!(out.has_mask(), "external={external} {format} {resampling}");
+                let got = out.read_mask(Window::full(32, 18), None).unwrap().unwrap();
+                assert!(got.contains(&0) && got.contains(&255));
+                if let Some(ref want) = nearest_mask {
+                    assert_eq!(&got, want, "external={external} {format} {resampling} mask must match nearest");
+                } else {
+                    nearest_mask = Some(got);
+                }
+            }
+        }
+
+        // Partially out-of-bounds srcwin marks pixels outside the source extent invalid (0).
+        run(d, &["translate", "source.tif", "oob.tif", "--srcwin", "-5", "-3", "40", "15"]);
+        let mut oob = terrio::open_raster_lazy(d.join("oob.tif").to_str().unwrap()).unwrap();
+        assert!(oob.has_mask());
+        let oob_mask = oob.read_mask(Window::full(40, 15), None).unwrap().unwrap();
+        for y in 0..15 {
+            for x in 0..40 {
+                let expected = if x < 5 || y < 3 { 0 } else { mask[(y - 3) * 65 + (x - 5)] };
+                assert_eq!(oob_mask[y * 40 + x], expected, "external={external} oob ({x}, {y})");
+            }
+        }
+
+        // Scaling + retyping uses the whole-image fallback and still retains the mask.
+        run(d, &["translate", "source.tif", "scaled.tif", "--scale", "0", "255", "0", "100", "--ot", "Float32"]);
+        let mut scaled = terrio::open_raster_lazy(d.join("scaled.tif").to_str().unwrap()).unwrap();
+        assert!(scaled.has_mask());
+        assert_eq!(scaled.read_mask(Window::full(65, 35), None).unwrap(), Some(mask.clone()));
+
+        // Translating a masked source to a format that cannot preserve dataset masks is refused.
+        let refused =
+            Command::new(env!("CARGO_BIN_EXE_terrio")).current_dir(d).args(["translate", "source.tif", "masked.png"]).output().unwrap();
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("does not preserve dataset masks"));
+        assert!(!d.join("masked.png").exists());
+
+        // Overwriting the source in place retains the mask without relying on a stale sidecar.
+        run(d, &["translate", "source.tif", "source.tif", "--of", "COG", "--tile-size", "16"]);
+        drop(input);
+        if external {
+            std::fs::remove_file(d.join("source.tif.msk")).unwrap();
+        }
+        let mut out = terrio::open_raster_lazy(d.join("source.tif").to_str().unwrap()).unwrap();
+        assert!(out.has_mask());
+        assert_eq!(out.read_mask(Window::full(65, 35), None).unwrap(), Some(mask));
+    }
+}
