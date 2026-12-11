@@ -218,9 +218,9 @@ jpeg-encoder.workspace = true
 tempfile.workspace = true
 webpki-root-certs.workspace = true
 
-# The test of job object memory limits creates a job and puts its own process in it.
+# Windows tests create a job object for memory limits and mark large test files sparse on NTFS.
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { workspace = true, features = ["Win32_Security"] }
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_Ioctl"] }
 
 # The bounded-memory test of compressed XLSX workbooks maps its input.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
