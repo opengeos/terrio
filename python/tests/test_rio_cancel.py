@@ -823,3 +823,42 @@ def test_zarr_nearest_resampled_read_respects_cancel_scope(tmp_path: Path) -> No
         # Uncancelled read succeeds cleanly.
         got = src.read(1, out_shape=(64, 64), resampling=Resampling.nearest)
         assert got.shape == (64, 64)
+
+
+def test_read_sampled_respects_cancel_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PyRaster.read_sampled and DatasetReader._sample_level fallback honour cancel_scope."""
+    zarr_path = tmp_path / "sampled.zarr"
+    rng = np.random.default_rng(0)
+    data = rng.integers(0, 255, size=(1, 4096, 4096), dtype=np.uint8)
+    transform = from_bounds(-10, -10, 10, 10, 4096, 4096)
+    terrio.Raster.from_array(data, transform.to_gdal(), "EPSG:4326").write(
+        str(zarr_path), options={"FORMAT": "ZARR_V3", "COMPRESS": "GZIP", "GZIP_LEVEL": "1"}
+    )
+
+    with rio.open(zarr_path) as src:
+        # Pre-cancelled scope cancels PyRaster.read_sampled directly without decoding chunks.
+        token = terrio.CancelToken()
+        token.cancel()
+        with terrio.cancel_scope(token):
+            with pytest.raises(CancelledError):
+                src._raster.read_sampled([1], [0, 256], [0, 256])
+
+        # Mid-read timeout cancels inside PyRaster.read_sampled across chunks.
+        cols = list(range(0, 4096, 256))
+        rows = list(range(0, 4096, 256))
+        with terrio.thread_limit(1), terrio.cancel_scope(timeout=0.001):
+            with pytest.raises(CancelledError):
+                src._raster.read_sampled([1], cols, rows)
+
+        # Nearest-resampled DatasetReader.read through the raster_io/_sample_level fallback
+        # also cancels mid-read and leaves the dataset usable afterwards.
+        monkeypatch.setattr(src, "_core_resampled", lambda *_a, **_kw: None)
+        with terrio.thread_limit(1), terrio.cancel_scope(timeout=0.001):
+            with pytest.raises(CancelledError):
+                src.read(1, out_shape=(16, 16), resampling=Resampling.nearest)
+
+        # Subsequent read succeeds cleanly once outside the cancelled scope.
+        out = src.read(1, out_shape=(16, 16), resampling=Resampling.nearest)
+        assert out.shape == (16, 16)

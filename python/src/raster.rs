@@ -775,12 +775,16 @@ impl PyRaster {
         rows: Vec<usize>,
         overview: Option<usize>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         if self.is_complex() {
             return Ok(None);
         }
         let options = WindowOptions { bands, overview };
         let inner = &mut self.inner;
-        let data = py.detach_result(|| inner.read_sampled(&cols, &rows, &options)).py()?;
+        let data = py.detach_result(|| inner.read_sampled_with_cancel(&cols, &rows, &options, cancel.as_ref())).py()?;
         let count = if options.bands.is_empty() { self.inner.band_count() } else { options.bands.len() };
         data.map(|d| to_numpy(py, d, &[count, rows.len(), cols.len()])).transpose()
     }

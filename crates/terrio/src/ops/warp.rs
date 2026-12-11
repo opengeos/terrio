@@ -452,7 +452,8 @@ impl Progress {
     }
 
     /// Reports an intermediate intra-chunk fraction once [`INTRA_CHUNK_PROGRESS_INTERVAL`] has
-    /// elapsed since the previous report.
+    /// elapsed since the previous report on native targets (on bare `wasm32-unknown-unknown`
+    /// targets without monotonic timers, reports each batch directly).
     fn report_intermediate(&self, fraction: f64) -> Result<()> {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {

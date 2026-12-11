@@ -223,6 +223,8 @@ __all__ = [
     "resampled_region",
     "resampled_read",
     "crs_projjson",
+    "CancelToken",
+    "_CancelScope",
 ]
 
 __version__: str
