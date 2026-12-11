@@ -224,6 +224,8 @@ __all__ = [
     "resampled_region",
     "resampled_read",
     "crs_projjson",
+    "CancelToken",
+    "_CancelScope",
 ]
 
 __version__: str
@@ -1886,6 +1888,24 @@ def warped_vrt_type(
 def _check_sum_window(pixels: int, pixel_bytes: int) -> None: ...
 def _window_converts(src: str, work: str) -> bool: ...
 @final
+class CancelToken:
+    def __new__(cls) -> CancelToken: ...
+    def cancel(self) -> None: ...
+    @property
+    def cancelled(self) -> bool: ...
+
+@final
+class _CancelScope:
+    def __new__(
+        cls,
+        token: CancelToken,
+        timeout_secs: float | None = None,
+        deadline: float | None = None,
+        parent: _CancelScope | None = None,
+    ) -> _CancelScope: ...
+    def is_cancelled(self) -> bool: ...
+
+@final
 class RegionWarp:
     def __new__(
         cls,
@@ -1922,6 +1942,8 @@ class RegionWarp:
         init: float = 0.0,
         padded_scale: bool = False,
         src_nodata: Sequence[float | None] | None = None,
+        *,
+        progress: Callable[[float], object] | None = None,
     ) -> tuple[NDArray[Any], NDArray[np.bool_]]: ...
     def _warp_from(
         self,
@@ -1936,6 +1958,8 @@ class RegionWarp:
         alpha: int | None = None,
         dataset_mask: bool = False,
         src_nodata: Sequence[float | None] | None = None,
+        *,
+        progress: Callable[[float], object] | None = None,
     ) -> tuple[NDArray[Any], NDArray[np.bool_]]: ...
 
 @final

@@ -3,6 +3,7 @@
 
 mod analysis;
 mod arrow;
+mod cancel;
 #[cfg(not(target_os = "emscripten"))]
 mod cli;
 mod cog_writer;
@@ -274,6 +275,7 @@ fn _terrio(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_set_http_retry_logger, m)?)?;
     m.add_function(wrap_pyfunction!(_set_warp_nodata_logger, m)?)?;
     ops::register(m)?;
+    cancel::register(m)?;
     analysis::register(m)?;
     config::register(m)?;
     manage::register(m)?;

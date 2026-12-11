@@ -656,8 +656,12 @@ fn resampled_read<'py>(
         }
         None => Vec::new(),
     };
+    let cancel = crate::cancel::current_cancellation(py)?;
+    if let Some(c) = &cancel {
+        c.check().py()?;
+    }
     let w = resampled_window(resampling, raster_size, window, fwindow, buf, block_width, dataset);
-    let out = py.detach_result(|| w.resample(&src, region, bands, masks, nodata)).py()?;
+    let out = py.detach_result(|| w.resample_with_cancel(&src, region, bands, masks, nodata, cancel.as_ref())).py()?;
     crate::raster::to_numpy(py, out, &[bands, buf.1, buf.0])
 }
 

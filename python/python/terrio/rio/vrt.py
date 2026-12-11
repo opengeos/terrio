@@ -47,12 +47,15 @@ The source is never read whole; warped blocks are kept in a bounded cache.
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any
 
 import numpy as np
 from affine import Affine
 
 from terrio import _terrio
+from terrio._cancel import _check_cancelled, _ProgressTracker, _validate_progress
 from terrio.rio._resample import best_overview, gdal_cast, raster_io
 from terrio.rio._tiff import Structure
 from terrio.rio.crs import CRS
@@ -71,6 +74,11 @@ from terrio.rio.warp import (
 
 # rasterio's `DEFAULT_NODATA_FLAG`: "the source dataset's nodata value".
 _DEFAULT: Any = object()
+
+# Active progress tracker for the current `WarpedVRT.read()` call.
+_VRT_PROGRESS: ContextVar[_ProgressTracker | None] = ContextVar(
+    "_terrio_vrt_progress", default=None
+)
 
 # Warped blocks kept per VRT, in bytes (GDAL keeps them in its block cache).
 _BLOCK_CACHE_BYTES = 64 * 1024 * 1024
@@ -200,6 +208,7 @@ class WarpedVRT(DatasetReader):
         dtype: Any = None,
         grid_invariant: bool | None = None,
         periodic_longitude: bool | None = None,
+        progress: Callable[[float], Any] | None = None,
         **warp_extras: Any,
     ) -> None:
         """Creates the view.
@@ -227,6 +236,10 @@ class WarpedVRT(DatasetReader):
             periodic_longitude: Wrap interpolation across the stored edge of a geographic source
                 covering one turn of longitude (default); False keeps it inside the stored
                 columns, for fields that are not continuous across that edge.
+            progress: Optional default progress callback for `read()` calls on this VRT, called
+                synchronously with a nondecreasing fraction in `[0, 1]`. Returning `None` or a
+                truthy value continues; returning a falsy value other than `None` cancels the
+                read with `terrio.errors.CancelledError`.
             **warp_extras: GDAL warp options; `init_dest` is honoured, others are ignored.
                 GDAL's transformer options too: a source with neither a geotransform nor GCPs
                 is warped by its RPCs (`SRC_METHOD="RPC"` forces them), with the `RPC_*`
@@ -258,6 +271,7 @@ class WarpedVRT(DatasetReader):
         self.grid_invariant = grid_invariant
         # Read-only (see the property): the warpers cached by grid are built with it.
         self._periodic_longitude = periodic_longitude
+        self._progress = _validate_progress(progress)
         self.src_crs = CRS.from_user_input(src_crs) if src_crs is not None else src_dataset.crs
         self.src_transform = src_transform or src_dataset.transform
         # A source georeferenced by GCPs alone: rasterio takes their CRS when none is given.
@@ -971,6 +985,7 @@ class WarpedVRT(DatasetReader):
         *,
         uses_dataset_mask: bool | None = None,
         per_dataset_mask: bool | None = None,
+        progress_span: tuple[float, float] = (0.0, 1.0),
     ) -> np.ndarray:
         """Warps a region of a grid (`GDALWarpOperation::WarpRegionToBuffer()`).
 
@@ -988,11 +1003,13 @@ class WarpedVRT(DatasetReader):
             bands: Requested VRT bands, from 1 (defaults to all VRT bands).
             uses_dataset_mask: Precomputed `_uses_dataset_mask()` value, when available.
             per_dataset_mask: Precomputed `_has_per_dataset_mask()` value, when available.
+            progress_span: Outer `(start, end)` progress range for this region.
 
         Returns:
             numpy.ndarray: `(len(bands), h, w)` in the working data type.
         """
         x, y, w, h = region
+        _check_cancelled()
         req = list(range(1, self._count + 1)) if bands is None else list(bands)
         dtype = np.dtype(self._dtype)
         out = np.empty((len(req), h, w), dtype)
@@ -1033,7 +1050,12 @@ class WarpedVRT(DatasetReader):
             batches = [src_bands[i : i + batch_size] for i in range(0, len(src_bands), batch_size)]
         written = np.zeros((h, w), bool) if need_dst_alpha else None
         use_alpha = bool(self._src_alpha) and not self._has_src_nodata
+        tracker = _VRT_PROGRESS.get()
+        span_start, span_end = progress_span
+        span_len = max(0.0, span_end - span_start)
+        n_batches = max(1, len(batches))
         for batch_i, batch in enumerate(batches):
+            _check_cancelled()
             read_bands = list(batch)
             alpha_pos: int | None = None
             if use_alpha:
@@ -1060,7 +1082,18 @@ class WarpedVRT(DatasetReader):
                 parts = self._warp_parts(
                     rw, region, win, len(read_bands), per_dataset_mask=per_dataset_mask
                 )
+            batch_start = span_start + span_len * (batch_i / n_batches)
+            batch_len = span_len / n_batches
+            total_area = sum(p[2] * p[3] for p, _ in parts) or 1
+            done_area = 0
             for part, part_win in parts:
+                _check_cancelled()
+                part_area = part[2] * part[3]
+                part_start = batch_start + batch_len * (done_area / total_area)
+                part_end = batch_start + batch_len * ((done_area + part_area) / total_area)
+                part_progress = (
+                    tracker.sub_callback(part_start, part_end) if tracker is not None else None
+                )
                 # Decided as each part starts: a `_read_level` replaced during the read (by another
                 # thread, or by the hook) sends the parts after down the Python path.
                 raster_kwargs = self._raster_window(
@@ -1077,6 +1110,7 @@ class WarpedVRT(DatasetReader):
                         init=self._init_value,
                         padded_scale=direct,
                         src_nodata=src_nd,
+                        progress=part_progress,
                         **raster_kwargs,
                     )
                 else:
@@ -1088,7 +1122,14 @@ class WarpedVRT(DatasetReader):
                         uses_dataset_mask=uses_dataset_mask,
                     )
                     warped, done = rw.warp(
-                        part, part_win, data, mask, self._init_value, direct, src_nd
+                        part,
+                        part_win,
+                        data,
+                        mask,
+                        self._init_value,
+                        direct,
+                        src_nd,
+                        progress=part_progress,
                     )
                 warped, done = np.asarray(warped), np.asarray(done)
                 px, py, pw, ph = part
@@ -1108,6 +1149,9 @@ class WarpedVRT(DatasetReader):
                             out[slot, rows, cols] = np.where(
                                 done, warped[local_i], out[slot, rows, cols]
                             )
+                done_area += part_area
+                if tracker is not None and (done_area < total_area or batch_i + 1 < n_batches):
+                    tracker.report_intermediate(part_end)
         if written is not None:
             # GDALWarpDstAlphaMasker(): the density of warped pixels, scaled to DST_ALPHA_MAX.
             amax = {"int16": 32767, "uint16": 65535}.get(dtype.name, 255)
@@ -1370,8 +1414,16 @@ class WarpedVRT(DatasetReader):
         uses_dataset_mask = self._uses_dataset_mask()
         per_dataset_mask = self._has_per_dataset_mask()
         coupled = self._bands_coupled(uses_dataset_mask=uses_dataset_mask)
-        for by in range(y // grid.by, (y + h - 1) // grid.by + 1):
-            for bx in range(x // grid.bx, (x + w - 1) // grid.bx + 1):
+        tracker = _VRT_PROGRESS.get()
+        by0, by1 = y // grid.by, (y + h - 1) // grid.by + 1
+        bx0, bx1 = x // grid.bx, (x + w - 1) // grid.bx + 1
+        total_blocks = max(1, (by1 - by0) * (bx1 - bx0))
+        block_i = 0
+        for by in range(by0, by1):
+            for bx in range(bx0, bx1):
+                _check_cancelled()
+                b_start = block_i / total_blocks
+                b_end = (block_i + 1) / total_blocks
                 x0, y0 = bx * grid.bx, by * grid.by
                 bw = min(grid.bx, grid.width - x0)
                 bh = min(grid.by, grid.height - y0)
@@ -1392,6 +1444,9 @@ class WarpedVRT(DatasetReader):
                     else:
                         missing.append(b)
                 if not missing:
+                    block_i += 1
+                    if tracker is not None and block_i < total_blocks:
+                        tracker.report_intermediate(b_end)
                     continue
                 region = (x0, y0, bw, bh)
                 band_bytes = bh * bw * dtype.itemsize
@@ -1404,6 +1459,7 @@ class WarpedVRT(DatasetReader):
                         bands=req_coupled,
                         uses_dataset_mask=uses_dataset_mask,
                         per_dataset_mask=per_dataset_mask,
+                        progress_span=(b_start, b_end),
                     )
                     single = blk.shape[0] == 1
                     for local_i, b in enumerate(req_coupled):
@@ -1429,6 +1485,9 @@ class WarpedVRT(DatasetReader):
                                 out[slot, dst_rows, dst_cols] = val
                             if band_bytes <= _BLOCK_CACHE_BYTES:
                                 self._cache_put((*gkey, bx, by, b), np.full((bh, bw), val, dtype))
+                        block_i += 1
+                        if tracker is not None and block_i < total_blocks:
+                            tracker.report_intermediate(b_end)
                         continue
                     has_dst_alpha = self._dst_alpha != 0 and self._dst_alpha in missing
                     ordered = sorted(b for b in missing if b != self._dst_alpha)
@@ -1454,10 +1513,14 @@ class WarpedVRT(DatasetReader):
                         and (*gkey, bx, by, self._dst_alpha) not in self._blocks
                         and band_bytes <= _BLOCK_CACHE_BYTES
                     )
+                    n_batches = max(1, len(batches))
+                    b_len = b_end - b_start
                     for batch_i, batch in enumerate(batches):
                         req_batch = (
                             [*batch, self._dst_alpha] if batch_i == 0 and cache_dst_alpha else batch
                         )
+                        sub_start = b_start + b_len * (batch_i / n_batches)
+                        sub_end = b_start + b_len * ((batch_i + 1) / n_batches)
                         blk = self._warp_region(
                             grid,
                             region,
@@ -1465,6 +1528,7 @@ class WarpedVRT(DatasetReader):
                             bands=req_batch,
                             uses_dataset_mask=uses_dataset_mask,
                             per_dataset_mask=per_dataset_mask,
+                            progress_span=(sub_start, sub_end),
                         )
                         single = blk.shape[0] == 1
                         for local_i, b in enumerate(req_batch):
@@ -1476,6 +1540,9 @@ class WarpedVRT(DatasetReader):
                             if band_bytes <= _BLOCK_CACHE_BYTES:
                                 arr = blk[local_i] if single else blk[local_i].copy()
                                 self._cache_put((*gkey, bx, by, b), arr)
+                block_i += 1
+                if tracker is not None and block_i < total_blocks:
+                    tracker.report_intermediate(b_end)
         return out
 
     def _read_level(
@@ -1759,7 +1826,13 @@ class WarpedVRT(DatasetReader):
 
     # Reading API.
 
-    def read(self, indexes: Any = None, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+    def read(  # type: ignore[override]
+        self,
+        indexes: Any = None,
+        *args: Any,
+        progress: Any = _DEFAULT,
+        **kwargs: Any,
+    ) -> Any:
         """Reads bands into an array, as `DatasetReader.read`.
 
         Boundless reads are refused, as rasterio refuses them.
@@ -1767,6 +1840,10 @@ class WarpedVRT(DatasetReader):
         Args:
             indexes: The bands.
             *args: `DatasetReader.read`'s arguments.
+            progress: Optional progress callback overriding the VRT's default (pass `None` to
+                disable it for this read). Called synchronously with a nondecreasing fraction in
+                `[0, 1]`; returning a falsy value other than `None` cancels with
+                `terrio.errors.CancelledError`.
             **kwargs: `DatasetReader.read`'s keyword arguments.
 
         Returns:
@@ -1774,10 +1851,32 @@ class WarpedVRT(DatasetReader):
 
         Raises:
             ValueError: For a boundless read.
+            CancelledError: If cancelled by `progress` or an active `cancel_scope`.
         """
         if kwargs.get("boundless", False):
             raise ValueError("WarpedVRT does not permit boundless reads")
-        return super().read(indexes, *args, **kwargs)
+        callback = self._progress if progress is _DEFAULT else _validate_progress(progress)
+        _check_cancelled()
+        if callback is None:
+            reset = _VRT_PROGRESS.set(None)
+            try:
+                return super().read(indexes, *args, **kwargs)
+            finally:
+                _VRT_PROGRESS.reset(reset)
+        tracker = _ProgressTracker(callback)
+        tracker.report(0.0)
+        reset = _VRT_PROGRESS.set(tracker)
+        try:
+            return super().read(indexes, *args, **kwargs)
+        finally:
+            _VRT_PROGRESS.reset(reset)
+
+    def _before_publish_read(self) -> None:
+        """Reports completion at 1.0 and checks cancellation before writing `out` or returning."""
+        _check_cancelled()
+        tracker = _VRT_PROGRESS.get()
+        if tracker is not None:
+            tracker.report(1.0)
 
     def read_masks(self, indexes: Any = None, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
         """Reads band masks, as `DatasetReader.read_masks`; boundless reads are refused.
@@ -1795,7 +1894,12 @@ class WarpedVRT(DatasetReader):
         """
         if kwargs.get("boundless", False):
             raise ValueError("WarpedVRT does not permit boundless reads")
-        return super().read_masks(indexes, *args, **kwargs)
+        _check_cancelled()
+        reset = _VRT_PROGRESS.set(None)
+        try:
+            return super().read_masks(indexes, *args, **kwargs)
+        finally:
+            _VRT_PROGRESS.reset(reset)
 
     # Read-only: DatasetBase's crs has a setter, the warped VRT's output CRS has none.
     @property  # type: ignore[misc]

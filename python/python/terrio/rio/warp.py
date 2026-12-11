@@ -18,7 +18,7 @@ from __future__ import annotations
 import numbers
 import re
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from math import ceil, floor, isnan
 from typing import Any
 
@@ -26,6 +26,7 @@ import numpy as np
 from affine import Affine
 
 from terrio import _terrio
+from terrio._cancel import _check_cancelled, _ProgressTracker, _validate_progress
 from terrio.errors import CRSError as TerrioCRSError
 from terrio.rio.crs import CRS
 from terrio.rio.dtypes import _gdal_typename
@@ -841,8 +842,10 @@ def _warp_band_part(
     *,
     allow_masked_16bit: bool = False,
     init_dest_nodata: bool = True,
+    progress: Callable[[float], Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Reads and warps one destination part, releasing the source buffer before returning."""
+    _check_cancelled()
     if native is not None:
         raster, level = native
         warped, done = rw._warp_from(
@@ -853,6 +856,7 @@ def _warp_band_part(
             bidx_list,
             init=part_init,
             padded_scale=False,
+            progress=progress,
         )
     else:
         raw = ds.read(bidx_list, window=Window(*part_win))
@@ -882,7 +886,9 @@ def _warp_band_part(
         part_mask = ~invalid if invalid is not None and bool(invalid.any()) else None
         part_arr = np.ascontiguousarray(part_arr).view()
         part_arr.flags.writeable = False
-        warped, done = rw.warp(part, part_win, part_arr, part_mask, part_init, False)
+        warped, done = rw.warp(
+            part, part_win, part_arr, part_mask, part_init, False, progress=progress
+        )
     return np.asarray(warped), np.asarray(done)
 
 
@@ -942,6 +948,7 @@ def _reproject_band(
     warp_mem_limit: int,
     grid_invariant: bool | None,
     periodic_longitude: bool | None,
+    progress: Callable[[float], Any] | None,
     kwargs: dict[str, Any],
 ) -> tuple[Any, Affine] | None:
     """Reprojects a `Band` source in bounded memory, one output part at a time.
@@ -1179,8 +1186,18 @@ def _reproject_band(
     written = np.zeros((dst_h, dst_w), bool) if (dst_alpha or dst_masked) else None
     native = _native_band_source(ds, src_dtype, src_alpha)
     allow_masked_16bit = bool(dst_masked or dst_alpha)
+    tracker = _ProgressTracker(progress) if progress is not None else None
+    if tracker is not None:
+        tracker.report(0.0)
+    total_area = sum(p[2] * p[3] for p, _ in parts) or 1
+    done_area = 0
     for part, part_win in parts:
+        _check_cancelled()
         px, py, pw, ph = part
+        part_area = pw * ph
+        part_start = done_area / total_area
+        part_end = (done_area + part_area) / total_area
+        part_progress = tracker.sub_callback(part_start, part_end) if tracker is not None else None
         rows, cols = slice(py, py + ph), slice(px, px + pw)
         warped, done = _warp_band_part(
             rw,
@@ -1193,6 +1210,7 @@ def _reproject_band(
             part_init,
             allow_masked_16bit=allow_masked_16bit,
             init_dest_nodata=init_dest_nodata,
+            progress=part_progress,
         )
         if written is not None:
             written[rows, cols] = done
@@ -1200,7 +1218,14 @@ def _reproject_band(
             out_buf[:, rows, cols] = warped
         else:
             out_buf[:, rows, cols] = np.where(done, warped, out_buf[:, rows, cols])
+        done_area += part_area
+        if tracker is not None and done_area < total_area:
+            tracker.report_intermediate(part_end)
 
+    if tracker is not None:
+        tracker.report(1.0)
+    else:
+        _check_cancelled()
     alpha_out = None
     if dst_alpha:
         assert written is not None
@@ -1256,6 +1281,7 @@ def reproject(
     src_geoloc_array: Any = None,
     grid_invariant: bool | None = None,
     periodic_longitude: bool | None = None,
+    progress: Callable[[float], Any] | None = None,
     **kwargs: Any,
 ) -> tuple[Any, Affine]:
     """Reprojects a raster array (or band) into another grid.
@@ -1304,6 +1330,9 @@ def reproject(
         periodic_longitude: Wrap interpolation across the stored edge of a geographic source
             covering one turn of longitude (default); False keeps it inside the stored columns,
             for fields that are not continuous across that edge.
+        progress: Called synchronously with a nondecreasing fraction in `[0, 1]`. Returning `None`
+            or a truthy value continues; returning a falsy value other than `None` cancels the
+            reprojection with `terrio.errors.CancelledError` without modifying `destination`.
         **kwargs: GDAL transformer options: `MAX_GCP_ORDER` and `SRC_METHOD` (`GCP_POLYNOMIAL`,
             `GCP_TPS` or `GCP_HOMOGRAPHY`) with GCPs; `RPC_HEIGHT`, `RPC_HEIGHT_SCALE`, `RPC_DEM`
             (warped with exact transformations, as rasterio), `RPC_DEMINTERPOLATION`,
@@ -1322,6 +1351,8 @@ def reproject(
     from terrio.rio import Band
     from terrio.rio.io import DatasetBase, _sum_scale
 
+    progress = _validate_progress(progress)
+    _check_cancelled()
     if sum(p is not None for p in (src_transform, gcps, rpcs, src_geoloc_array)) > 1:
         raise ValueError(
             "src_transform, gcps, rpcs, and src_geoloc_array are mutually exclusive parameters "
@@ -1368,6 +1399,7 @@ def reproject(
             warp_mem_limit,
             grid_invariant,
             periodic_longitude,
+            progress,
             kwargs,
         )
         if result is not None:
@@ -1557,6 +1589,12 @@ def reproject(
         **gcp_kw,
         **rpc_kw,
     )
+    tracker = (
+        _ProgressTracker(progress) if (progress is not None and (dst_alpha or dst_masked)) else None
+    )
+    if tracker is not None:
+        tracker.report(0.0)
+    data_progress = tracker.sub_callback(0.0, 0.8) if tracker is not None else progress
     out = _terrio.warp(
         src_raster,
         # An explicit source nodata is unified across bands, as rasterio's warps
@@ -1566,11 +1604,13 @@ def reproject(
         ot=ot,
         init=initial,
         _sum_scale=sum_scale,
+        progress=data_progress,
         **common,
     )
     res = np.asarray(out.read())
     written = None
     if dst_alpha or dst_masked:
+        _check_cancelled()
         # The pixels the warp wrote, from a one-band warp with the same validity: GDAL sets
         # the destination alpha to its maximum there and to 0 elsewhere.
         if invalid is None and src_nodata is not None:
@@ -1581,6 +1621,7 @@ def reproject(
         if invalid is not None:
             ones[0][invalid] = 0
         has_invalid = invalid is not None and bool(invalid.any())
+        mask_progress = tracker.sub_callback(0.8, 1.0) if tracker is not None else None
         written = ~np.isnan(
             np.asarray(
                 _terrio.warp(
@@ -1593,10 +1634,15 @@ def reproject(
                     srcnodata=0.0 if has_invalid else "none",
                     dstnodata="nan",
                     ot="Float32",
+                    progress=mask_progress,
                     **common,
                 ).read()
             )[0]
         )
+    if tracker is not None:
+        tracker.report(1.0)
+    else:
+        _check_cancelled()
     alpha_out = None
     if dst_alpha:
         assert written is not None

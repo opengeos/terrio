@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 
 from terrio import _terrio
+from terrio._cancel import _check_cancelled
 
 # Resampling method names terrio's operations take, by `Resampling` value.
 RESAMPLING_NAMES = {
@@ -225,6 +226,7 @@ def raster_io(
         numpy.ndarray: The pixels, `(bands, buf_h, buf_w)`, in the raster's data type.
     """
     width, height = size
+    _check_cancelled()
     fx, fy, fxs, fys = window
     bh, bw = buf
     if iwin is None:
@@ -279,7 +281,9 @@ def raster_io(
         )
         region = _terrio.resampled_region(*geometry, dataset=whole)
         x0, y0, w, h = region
+        _check_cancelled()
         block = np.ascontiguousarray(read(bands, (x0, y0, w, h), level))
+        _check_cancelled()
         mask = masks(bands, (x0, y0, w, h), level) if masks is not None else None
         if mask is not None:
             mask = np.ascontiguousarray(mask, dtype=np.uint8)
@@ -375,10 +379,13 @@ def _resampled(
     y0 = max(0, int(math.floor(fy)) - margin_y)
     x1 = min(lw, int(math.ceil(fx + fxs)) + margin_x)
     y1 = min(lh, int(math.ceil(fy + fys)) + margin_y)
+    _check_cancelled()
     block = read(bands, (x0, y0, x1 - x0, y1 - y0), level)
+    _check_cancelled()
     name = RESAMPLING_NAMES.get(resampling, "nearest")
     srcwin = (fx - x0, fy - y0, fxs, fys)
     src = _terrio.Raster.from_array(block, (0.0, 1.0, 0.0, 0.0, 0.0, -1.0), None, nodata)
     out = _terrio.translate(src, srcwin=srcwin, outsize=(bw, bh), resampling=name)
+    _check_cancelled()
     res: np.ndarray = np.asarray(out.read()).astype(block.dtype, copy=False)
     return res

@@ -548,9 +548,35 @@ pub(crate) trait WindowSource: Send + Sync {
     /// Reads a window of some bands (numbered from 1) of a level (0 for full resolution, `i + 1`
     /// for overview `i`), band after band.
     fn read(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData>;
+    /// Reads a window of some bands with cooperative cancellation checked between blocks/chunks.
+    fn read_with_cancel(
+        &mut self,
+        level: usize,
+        window: Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        self.read(level, window, bands)
+    }
     /// Reads a window to be resampled by a non-nearest kernel.
     fn read_for_resampling(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
         self.read(level, window, bands)
+    }
+    /// Reads a window to be resampled by a non-nearest kernel, checking `cancel` between blocks.
+    fn read_for_resampling_with_cancel(
+        &mut self,
+        level: usize,
+        window: Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        self.read_for_resampling(level, window, bands)
     }
     /// Reads a window of some bands resampled to another size (from overviews `RasterIO`
     /// chooses), as GDAL reads a virtual dataset of several sources: each source read for its
@@ -569,6 +595,20 @@ pub(crate) trait WindowSource: Send + Sync {
     /// alone; `None` for a source that would read the window spanning them.
     fn read_sampled(&mut self, _level: usize, _cols: &[usize], _rows: &[usize], _bands: &[usize]) -> Result<Option<RasterData>> {
         Ok(None)
+    }
+    /// Reads sampled pixels with cooperative cancellation checked between blocks/chunks.
+    fn read_sampled_with_cancel(
+        &mut self,
+        level: usize,
+        cols: &[usize],
+        rows: &[usize],
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<Option<RasterData>> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        self.read_sampled(level, cols, rows, bands)
     }
 }
 
@@ -724,11 +764,47 @@ impl WindowSource for SharedRaster {
     fn read(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
         Ok(self.lock()?.read_window(window, &WindowOptions { bands: bands.into(), overview: level.checked_sub(1) })?.raster.data)
     }
+    fn read_with_cancel(
+        &mut self,
+        level: usize,
+        window: Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        Ok(self
+            .lock()?
+            .read_window_with_cancel(window, &WindowOptions { bands: bands.into(), overview: level.checked_sub(1) }, cancel)?
+            .raster
+            .data)
+    }
     fn read_for_resampling(&mut self, level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
         self.lock()?.read_window_for_resampling(window, &WindowOptions { bands: bands.to_vec(), overview: level.checked_sub(1) })
     }
+    fn read_for_resampling_with_cancel(
+        &mut self,
+        level: usize,
+        window: Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        self.lock()?.read_window_for_resampling_with_cancel(
+            window,
+            &WindowOptions { bands: bands.to_vec(), overview: level.checked_sub(1) },
+            cancel,
+        )
+    }
     fn read_sampled(&mut self, level: usize, cols: &[usize], rows: &[usize], bands: &[usize]) -> Result<Option<RasterData>> {
         self.lock()?.read_sampled(cols, rows, &WindowOptions { bands: bands.into(), overview: level.checked_sub(1) })
+    }
+    fn read_sampled_with_cancel(
+        &mut self,
+        level: usize,
+        cols: &[usize],
+        rows: &[usize],
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<Option<RasterData>> {
+        self.lock()?.read_sampled_with_cancel(cols, rows, &WindowOptions { bands: bands.into(), overview: level.checked_sub(1) }, cancel)
     }
 }
 impl StreamedSource for SharedRaster {
@@ -2791,14 +2867,42 @@ impl LazyRaster {
     /// cannot hold (more than [`crate::usable_memory`]) is refused with [`Error::ResourceLimit`]
     /// before it is allocated.
     pub fn read_window(&mut self, window: Window, options: &WindowOptions) -> Result<RasterDataset> {
-        self.read_window_impl(window, options, false)
+        self.read_window_impl(window, options, false, None)
+    }
+
+    /// Reads a window of pixels with cooperative cancellation checked between blocks/chunks.
+    pub fn read_window_with_cancel(
+        &mut self,
+        window: Window,
+        options: &WindowOptions,
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterDataset> {
+        self.read_window_impl(window, options, false, cancel)
     }
 
     pub(crate) fn read_window_for_resampling(&mut self, window: Window, options: &WindowOptions) -> Result<RasterData> {
-        Ok(self.read_window_impl(window, options, true)?.raster.data)
+        Ok(self.read_window_impl(window, options, true, None)?.raster.data)
     }
 
-    fn read_window_impl(&mut self, window: Window, options: &WindowOptions, resampling: bool) -> Result<RasterDataset> {
+    pub(crate) fn read_window_for_resampling_with_cancel(
+        &mut self,
+        window: Window,
+        options: &WindowOptions,
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        Ok(self.read_window_impl(window, options, true, cancel)?.raster.data)
+    }
+
+    fn read_window_impl(
+        &mut self,
+        window: Window,
+        options: &WindowOptions,
+        resampling: bool,
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterDataset> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let _scope = self.asset_policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()?;
         let (lw, lh) = self.level_size(options.overview)?;
         window.check(lw, lh)?;
@@ -2810,10 +2914,10 @@ impl LazyRaster {
         let gt = self.level_geo_transform(options.overview)?;
         let data = if let (Some(ovr), Some(i)) = (&self.sidecar_ovr, options.overview) {
             let idx = ovr.levels[i].1;
-            ovr.lock()?.read_geotiff_samples(window, &WindowOptions { bands: bands.clone(), overview: idx })?
+            ovr.lock()?.read_geotiff_samples_with_cancel(window, &WindowOptions { bands: bands.clone(), overview: idx }, cancel)?
         } else {
             match &mut self.inner {
-                Inner::Tiff(t) => t.read(options.overview.map_or(0, |i| i + 1), window, &bands)?,
+                Inner::Tiff(t) => t.read_with_cancel(options.overview.map_or(0, |i| i + 1), window, &bands, cancel)?,
                 Inner::Memory(ds) => {
                     let r = &ds.raster;
                     if r.cols.checked_mul(r.rows).and_then(|n| n.checked_mul(r.bands)) != Some(r.data.len()) {
@@ -2829,7 +2933,11 @@ impl LazyRaster {
                 }
                 Inner::Source(_, s) => {
                     let level = options.overview.map_or(0, |i| i + 1);
-                    if resampling { s.read_for_resampling(level, window, &bands)? } else { s.read(level, window, &bands)? }
+                    if resampling {
+                        s.read_for_resampling_with_cancel(level, window, &bands, cancel)?
+                    } else {
+                        s.read_with_cancel(level, window, &bands, cancel)?
+                    }
                 }
             }
         };
@@ -2878,13 +2986,25 @@ impl LazyRaster {
     /// [`Error::InvalidArgument`] for a raster that is not a GeoTIFF, a window outside the image or
     /// overview, or a band that does not exist; the read's own errors otherwise.
     pub fn read_geotiff_samples(&mut self, window: Window, options: &WindowOptions) -> Result<RasterData> {
+        self.read_geotiff_samples_with_cancel(window, options, None)
+    }
+
+    pub(crate) fn read_geotiff_samples_with_cancel(
+        &mut self,
+        window: Window,
+        options: &WindowOptions,
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let _scope = self.enter_asset_read()?;
         let (lw, lh) = self.level_size(options.overview)?;
         window.check(lw, lh)?;
         let bands = read_bands(&options.bands, self.band_count())?;
         crate::dataset::fallible::check_raster_buffer("a window", window.width, window.height, bands.len(), self.data_type())?;
         match &mut self.inner {
-            Inner::Tiff(t) => t.read(options.overview.map_or(0, |i| i + 1), window, &bands),
+            Inner::Tiff(t) => t.read_with_cancel(options.overview.map_or(0, |i| i + 1), window, &bands, cancel),
             Inner::Memory(_) | Inner::Source(..) => Err(Error::InvalidArgument("not a GeoTIFF".into())),
         }
     }
@@ -3213,6 +3333,20 @@ impl LazyRaster {
     /// once and in order); `None` for the others, whose callers read the window spanning the
     /// pixels.
     pub fn read_sampled(&mut self, cols: &[usize], rows: &[usize], options: &WindowOptions) -> Result<Option<RasterData>> {
+        self.read_sampled_with_cancel(cols, rows, options, None)
+    }
+
+    /// Reads sampled pixels with cooperative cancellation checked between chunks/strips.
+    pub fn read_sampled_with_cancel(
+        &mut self,
+        cols: &[usize],
+        rows: &[usize],
+        options: &WindowOptions,
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<Option<RasterData>> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let _scope = self.asset_policy.as_ref().map(crate::stac::AssetReadPolicy::enter).transpose()?;
         let (lw, lh) = self.level_size(options.overview)?;
         if let Some(c) = cols.iter().find(|c| **c >= lw) {
@@ -3224,11 +3358,11 @@ impl LazyRaster {
         let bands = read_bands(&options.bands, self.band_count())?;
         if let (Some(ovr), Some(i)) = (&self.sidecar_ovr, options.overview) {
             let idx = ovr.levels[i].1;
-            return ovr.lock()?.read_sampled(cols, rows, &WindowOptions { bands, overview: idx });
+            return ovr.lock()?.read_sampled_with_cancel(cols, rows, &WindowOptions { bands, overview: idx }, cancel);
         }
         match &mut self.inner {
-            Inner::Source(_, s) => s.read_sampled(options.overview.map_or(0, |i| i + 1), cols, rows, &bands),
-            Inner::Tiff(t) => t.read_sampled(options.overview.map_or(0, |i| i + 1), cols, rows, &bands),
+            Inner::Source(_, s) => s.read_sampled_with_cancel(options.overview.map_or(0, |i| i + 1), cols, rows, &bands, cancel),
+            Inner::Tiff(t) => t.read_sampled_with_cancel(options.overview.map_or(0, |i| i + 1), cols, rows, &bands, cancel),
             Inner::Memory(_) => Ok(None),
         }
     }
@@ -4599,19 +4733,28 @@ impl TiffRaster {
 
     /// Reads a window of some bands (numbered from 1) of a level, band-major: CMYK read as GDAL
     /// reads it, as RGBA.
-    fn read(&mut self, level: usize, w: Window, bands: &[usize]) -> Result<RasterData> {
+    fn read_with_cancel(
+        &mut self,
+        level: usize,
+        w: Window,
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         // A level of an external `.ovr` is read from it.
         if let Some(i) = self.levels[level].external
             && let Some(ovr) = self.ovr.as_mut()
         {
-            return ovr.read(i, w, bands);
+            return ovr.read_with_cancel(i, w, bands, cancel);
         }
         if !self.cmyk {
-            return self.read_samples(level, w, bands, true);
+            return self.read_samples(level, w, bands, true, cancel);
         }
         // GDAL reads 8-bit CMYK through its RGBA bands, never by its multi-threaded read: it keeps
         // the chunks of any read.
-        let RasterData::U8(cmyk) = self.read_samples(level, w, &[1, 2, 3, 4], false)? else {
+        let RasterData::U8(cmyk) = self.read_samples(level, w, &[1, 2, 3, 4], false, cancel)? else {
             return Err(Error::InvalidData("CMYK samples that are not bytes".into()));
         };
         cmyk_to_rgba(&cmyk, w.width * w.height, bands)
@@ -4736,7 +4879,17 @@ impl TiffRaster {
     /// Reads a window of some samples (numbered from 1) of a level, band-major, as stored.
     /// `whole_uncached`: whether a whole read keeps its chunks out of the cache, as GDAL's
     /// multi-threaded read does (not for CMYK, which GDAL never reads that way).
-    fn read_samples(&mut self, level: usize, w: Window, bands: &[usize], whole_uncached: bool) -> Result<RasterData> {
+    fn read_samples(
+        &mut self,
+        level: usize,
+        w: Window,
+        bands: &[usize],
+        whole_uncached: bool,
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<RasterData> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         // A window too large for any allocation is refused before its chunks are listed or fetched,
         // and so is one the process cannot hold: allocated beyond the usable memory, it would kill
         // the process as its pages are written.
@@ -4825,6 +4978,9 @@ impl TiffRaster {
             let mut hits = Vec::new();
             crate::dataset::fallible::reserve(&mut hits, wanted.len().min(CACHE_LOOKUP_BATCH_CHUNKS), what)?;
             for slice in wanted.chunks(CACHE_LOOKUP_BATCH_CHUNKS) {
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
                 hits.clear();
                 crate::block_cache::get_many(handle, ifd, slice, &mut hits, &mut misses);
                 for (idx, cached) in hits.drain(..) {
@@ -4882,6 +5038,9 @@ impl TiffRaster {
                 crate::dataset::fallible::reserve(&mut whole, misses.len(), what)?;
                 let mut read_at = |at: u64, buf: &mut [u8]| read_stored(dec, at, buf);
                 for &idx in &misses {
+                    if let Some(c) = cancel {
+                        c.check()?;
+                    }
                     let Some(((first, rows, height, _), stored)) = by_rows(idx).filter(|_| within) else {
                         whole.push(idx);
                         continue;
@@ -4896,6 +5055,9 @@ impl TiffRaster {
                     let mut strip_rows = how.strip(stored, cw, spp, height);
                     let mut row = first;
                     while row < first + rows {
+                        if let Some(c) = cancel {
+                            c.check()?;
+                        }
                         let n = batch.min(first + rows - row);
                         crate::tiff_strip_rows::truncate(&mut samples, n * cw * spp);
                         strip_rows.read(&mut read_at, row, &mut samples)?;
@@ -4909,6 +5071,9 @@ impl TiffRaster {
                     return Ok(out);
                 }
             }
+        }
+        if let Some(c) = cancel {
+            c.check()?;
         }
         let mut ranges: Vec<(u64, u64)> = Vec::new();
         crate::dataset::fallible::reserve(&mut ranges, misses.len(), what)?;
@@ -4989,6 +5154,7 @@ impl TiffRaster {
                 codec,
                 limits.chunk_bytes,
                 err_arc.clone(),
+                cancel,
                 place,
             )
         };
@@ -5071,11 +5237,21 @@ impl TiffRaster {
     /// rows is not read by rows, or none read is over the limit: the window spanning the pixels is
     /// read instead. Refused, as such a window is, when what the read would decode, summed over its
     /// strips and planes, is over what a read by rows may decode.
-    fn read_sampled(&mut self, level: usize, cols: &[usize], rows: &[usize], bands: &[usize]) -> Result<Option<RasterData>> {
+    fn read_sampled_with_cancel(
+        &mut self,
+        level: usize,
+        cols: &[usize],
+        rows: &[usize],
+        bands: &[usize],
+        cancel: Option<&crate::cancel::Cancellation>,
+    ) -> Result<Option<RasterData>> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         if let Some(i) = self.levels[level].external
             && let Some(ovr) = self.ovr.as_mut()
         {
-            return ovr.read_sampled(i, cols, rows, bands);
+            return ovr.read_sampled_with_cancel(i, cols, rows, bands, cancel);
         }
         // No chunk of the level is over the limit, whatever its samples: the window is read.
         let limit = self.limits.chunk_bytes as u64;
@@ -5164,9 +5340,15 @@ impl TiffRaster {
         let mut samples = crate::tiff_strip_rows::sample_buffer(self.data_type, cw * spp)?;
         let mut read_at = |at: u64, buf: &mut [u8]| read_stored(dec, at, buf);
         for (plane, map) in &planes {
+            if let Some(c) = cancel {
+                c.check()?;
+            }
             let mut strip: Option<(usize, crate::tiff_strip_rows::StripRows)> = None;
             let mut held = None;
             for &o in &order {
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
                 let r = rows[o];
                 let s = r / ch;
                 let stored = tables.get(plane * per_plane + s).ok_or_else(|| Error::InvalidData(format!("TIFF: no strip {s}")))?;
@@ -7599,7 +7781,7 @@ mod tests {
         ));
         let mut r = TiffRaster::new::<true>(source, None, TiffReadLimits::default()).unwrap();
         // A window: a whole read would keep no chunk.
-        r.read_samples(0, Window::new(0, 0, 16, 16), &[1], true).unwrap();
+        r.read_samples(0, Window::new(0, 0, 16, 16), &[1], true, None).unwrap();
         let handle = r.cache_handle;
         assert!(crate::block_cache::get(handle, 0, 0).is_some());
         drop(r);

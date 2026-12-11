@@ -660,6 +660,10 @@ impl PyRaster {
         out_dtype: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = slf.py();
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         let out_dtype = out_dtype.map(|d| py.import("numpy")?.call_method1("dtype", (d,))).transpose()?;
         let dtype_name = out_dtype.as_ref().map(|d| d.getattr("name")?.extract::<String>()).transpose()?;
         let double = matches!(dtype_name.as_deref(), Some("complex128" | "float64" | "int32" | "uint32" | "int64" | "uint64"));
@@ -693,7 +697,7 @@ impl PyRaster {
                 }
             };
             let options = WindowOptions { bands, overview };
-            let ds = py.detach_result(|| inner.read_window(window, &options)).py()?;
+            let ds = py.detach_result(|| inner.read_window_with_cancel(window, &options, cancel.as_ref())).py()?;
             let r = ds.raster;
             let count = if complex { r.bands / 2 } else { r.bands };
             let shape = if single { vec![r.rows, r.cols] } else { vec![count, r.rows, r.cols] };
@@ -777,12 +781,16 @@ impl PyRaster {
         rows: Vec<usize>,
         overview: Option<usize>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         if self.is_complex() {
             return Ok(None);
         }
         let options = WindowOptions { bands, overview };
         let inner = &mut self.inner;
-        let data = py.detach_result(|| inner.read_sampled(&cols, &rows, &options)).py()?;
+        let data = py.detach_result(|| inner.read_sampled_with_cancel(&cols, &rows, &options, cancel.as_ref())).py()?;
         let count = if options.bands.is_empty() { self.inner.band_count() } else { options.bands.len() };
         data.map(|d| to_numpy(py, d, &[count, rows.len(), cols.len()])).transpose()
     }
@@ -826,10 +834,14 @@ impl PyRaster {
         resampling: &str,
         overview: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         let (options, single) = self.resampled_options(size, band, window, resampling, overview)?;
         let complex = self.is_complex();
         let inner = &mut self.inner;
-        let r = py.detach_result(|| inner.read_resampled(&options)).py()?.raster;
+        let r = py.detach_result(|| inner.read_resampled_with_cancel(&options, cancel.as_ref())).py()?.raster;
         let bands = if complex { r.bands / 2 } else { r.bands };
         let shape = if single { vec![r.rows, r.cols] } else { vec![bands, r.rows, r.cols] };
         if complex {
@@ -870,10 +882,14 @@ impl PyRaster {
         resampling: &str,
         overview: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         let (options, single) = self.resampled_options(size, band, window, resampling, overview)?;
         let complex = self.is_complex();
         let inner = &mut self.inner;
-        let mut masks = py.detach_result(|| inner.read_resampled_masks(&options)).py()?;
+        let mut masks = py.detach_result(|| inner.read_resampled_masks_with_cancel(&options, cancel.as_ref())).py()?;
         let (w, h) = size;
         let plane = w * h;
         if complex {
@@ -911,10 +927,14 @@ impl PyRaster {
         resampling: &str,
         overview: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         let (options, single) = self.resampled_options(size, band, window, resampling, overview)?;
         let complex = self.is_complex();
         let inner = &mut self.inner;
-        let (ds, mut masks) = py.detach_result(|| inner.read_resampled_with_masks(&options)).py()?;
+        let (ds, mut masks) = py.detach_result(|| inner.read_resampled_with_masks_and_cancel(&options, cancel.as_ref())).py()?;
         let r = ds.raster;
         let plane = r.rows * r.cols;
         let bands = if complex { r.bands / 2 } else { r.bands };
@@ -987,6 +1007,9 @@ impl PyRaster {
         overview: Option<usize>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let py = slf.py();
+        if let Some(cancel) = crate::cancel::current_cancellation(py)? {
+            cancel.check().py()?;
+        }
         Self::with_reader(slf, |inner| {
             let window = match window {
                 Some((x, y, w, h)) => Window::new(x, y, w, h),
