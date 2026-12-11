@@ -2460,7 +2460,7 @@ impl PyRegionWarp {
                     c.check().map_err(WindowWarpError::Other)?;
                 }
                 let options = WindowOptions { bands, overview: level };
-                let data = source.read_window(win, &options).map_err(WindowWarpError::Read)?.raster.data;
+                let data = source.read_window_with_cancel(win, &options, cancel_ref).map_err(WindowWarpError::Read)?.raster.data;
                 if let Some(c) = cancel_ref {
                     c.check().map_err(WindowWarpError::Other)?;
                 }

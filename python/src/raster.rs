@@ -654,8 +654,9 @@ impl PyRaster {
         out_dtype: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = slf.py();
-        if let Some(cancel) = crate::cancel::current_cancellation(py)? {
-            cancel.check().py()?;
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
         }
         let out_dtype = out_dtype.map(|d| py.import("numpy")?.call_method1("dtype", (d,))).transpose()?;
         let dtype_name = out_dtype.as_ref().map(|d| d.getattr("name")?.extract::<String>()).transpose()?;
@@ -690,7 +691,7 @@ impl PyRaster {
                 }
             };
             let options = WindowOptions { bands, overview };
-            let ds = py.detach_result(|| inner.read_window(window, &options)).py()?;
+            let ds = py.detach_result(|| inner.read_window_with_cancel(window, &options, cancel.as_ref())).py()?;
             let r = ds.raster;
             let count = if complex { r.bands / 2 } else { r.bands };
             let shape = if single { vec![r.rows, r.cols] } else { vec![count, r.rows, r.cols] };

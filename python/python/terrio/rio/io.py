@@ -2192,12 +2192,17 @@ class DatasetReader(DatasetBase):
                 elif len(set(nodatavals)) == 1 and nodatavals[0] is not None:
                     kwds["fill_value"] = nodatavals[0]
                 result = np.ma.array(arr, **kwds)
+        self._before_publish_read()
         if out is not None and not isinstance(result, np.ma.MaskedArray):
             out[...] = result
             result = out
         if return2d:
             result = result[0]
         return result
+
+    def _before_publish_read(self) -> None:
+        """Checks cancellation right before copying into `out` or returning from `read`."""
+        _check_cancelled()
 
     def _boundless(
         self,

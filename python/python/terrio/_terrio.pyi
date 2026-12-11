@@ -1870,7 +1870,6 @@ def warped_vrt_type(
 def _check_sum_window(pixels: int, pixel_bytes: int) -> None: ...
 def _window_converts(src: str, work: str) -> bool: ...
 @final
-@final
 class CancelToken:
     def __new__(cls) -> CancelToken: ...
     def cancel(self) -> None: ...
@@ -1882,11 +1881,13 @@ class _CancelScope:
     def __new__(
         cls,
         token: CancelToken,
-        remaining_secs: float | None = None,
+        timeout_secs: float | None = None,
+        deadline: float | None = None,
         parent: _CancelScope | None = None,
     ) -> _CancelScope: ...
     def is_cancelled(self) -> bool: ...
 
+@final
 class RegionWarp:
     def __new__(
         cls,

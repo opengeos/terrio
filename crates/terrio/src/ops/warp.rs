@@ -2282,6 +2282,9 @@ fn warp_data_masked(
     if let Some(prog) = &progress {
         prog.report(1.0)?;
     }
+    if let Some(c) = cancel {
+        c.check()?;
+    }
     let mut ds = output_dataset(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
     ds.raster.metadata = p.srcs[0].ds.raster.metadata.iter().filter(|(k, _)| k == "AREA_OR_POINT").cloned().collect();
     ds.band_nodata = p.dst_nodata_all.clone();
@@ -2371,6 +2374,18 @@ pub trait WarpSource {
     }
     /// Reads valid raster data for this window and overview, with the requested bands.
     fn read_window(&mut self, window: crate::Window, options: &crate::WindowOptions) -> Result<RasterDataset>;
+    /// Reads valid raster data with cooperative cancellation checked between blocks/chunks.
+    fn read_window_with_cancel(
+        &mut self,
+        window: crate::Window,
+        options: &crate::WindowOptions,
+        cancel: Option<&Cancellation>,
+    ) -> Result<RasterDataset> {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
+        self.read_window(window, options)
+    }
 }
 
 impl WarpSource for crate::LazyRaster {
@@ -2395,6 +2410,14 @@ impl WarpSource for crate::LazyRaster {
     }
     fn read_window(&mut self, window: crate::Window, options: &crate::WindowOptions) -> Result<RasterDataset> {
         crate::LazyRaster::read_window(self, window, options)
+    }
+    fn read_window_with_cancel(
+        &mut self,
+        window: crate::Window,
+        options: &crate::WindowOptions,
+        cancel: Option<&Cancellation>,
+    ) -> Result<RasterDataset> {
+        crate::LazyRaster::read_window_with_cancel(self, window, options, cancel)
     }
 }
 
@@ -2507,10 +2530,11 @@ fn warp_reader_selected(
     // `read_window` explicitly clears NBITS when that level is full-width.
     let src_header_bits =
         read_options.overview.is_none().then(|| alpha_layout.src_alpha.and_then(|sa| p.srcs[0].ds.band_sample_bits(sa))).flatten();
+    let cancel = o.cancel.as_ref().filter(|c| !c.is_empty());
     // A window of the source in the working type, the validity of its pixels, optional alpha
     // density/validity, shared (cutline/mask/alpha) validity, and whether the source has a dataset mask.
     let mut read = |window: crate::Window| {
-        let mut data = src.read_window(window, &read_options)?;
+        let mut data = src.read_window_with_cancel(window, &read_options, cancel)?;
         let src_type = data.raster.data_type;
         let src_bits = alpha_layout.src_alpha.and_then(|sa| data.band_sample_bits(sa)).or(src_header_bits);
         if let Some(dtype) = working
@@ -2535,7 +2559,6 @@ fn warp_reader_selected(
         let valid = validity(&src_bands, &nodata, unified, combined.as_deref());
         Ok::<_, Error>((data, valid, src_density, alpha_valid, combined, masked))
     };
-    let cancel = o.cancel.as_ref().filter(|c| !c.is_empty());
     if let Some(c) = cancel {
         c.check()?;
     }
@@ -2687,6 +2710,9 @@ fn warp_reader_selected(
     }
     if let Some(p) = &progress {
         p.report(1.0)?;
+    }
+    if let Some(c) = cancel {
+        c.check()?;
     }
     t.check_policy()?;
     let mut ds = output_dataset(grid, out, out_bands, p.dst_nodata, &p.dst_srs)?;
@@ -2907,6 +2933,9 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
         if let Some(p) = &progress {
             p.report(1.0)?;
         }
+        if let Some(c) = &o.cancel {
+            c.check()?;
+        }
         return Ok(crate::memfs::write(std::path::Path::new(path), document.to_xml())?);
     }
     if let Some(c) = &o.cancel {
@@ -3010,6 +3039,9 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     enum ChunkRead {
         Window(Box<RasterDataset>, Option<Vec<bool>>),
         Summed(SumStrips),
+        /// Deferred to the calling thread when `progress` is set so strip reports obey the
+        /// callback's calling-thread contract.
+        SumByStrips(usize),
     }
     // Shared by the reading thread and, to read a chunk again from its exact window (see
     // `WarpContext::guessed`), the warping one.
@@ -3018,15 +3050,38 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
         let options = crate::WindowOptions { overview, bands: Vec::new() };
         let window = crate::Window::new(c.sx, c.sy, c.sw, c.sh);
         let mut src = src.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok((src.read_window(window, &options)?, source_mask(&mut *src, window, overview)?))
+        Ok((src.read_window_with_cancel(window, &options, cancel)?, source_mask(&mut *src, window, overview)?))
     };
     let alpha_layout = &p.alpha;
     // Only fall back to the base header's NBITS on full-resolution reads; an overview's
     // `read_window` explicitly clears NBITS when that level is full-width.
     let src_header_bits = overview.is_none().then(|| alpha_layout.src_alpha.and_then(|sa| p.srcs[0].ds.band_sample_bits(sa))).flatten();
+    let read_strip = |window: crate::Window| -> Result<Strip> {
+        let options = crate::WindowOptions { overview, bands: Vec::new() };
+        let (data, mask) = {
+            let mut src = src.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let data = src.read_window_with_cancel(window, &options, cancel)?;
+            let mask = source_mask(&mut *src, window, overview)?;
+            (data, mask)
+        };
+        let sn = window.width * window.height;
+        let (src_density, alpha_valid) = match alpha_layout.src_alpha {
+            Some(sa) => {
+                let bits = data.band_sample_bits(sa).or(src_header_bits);
+                let (d, av) = build_src_density_data(&data.raster.data, sa, sn, data.raster.data_type, bits);
+                (d, Some(av))
+            }
+            None => (None, None),
+        };
+        let src_bands: Vec<super::BandView> = alpha_layout.data_src.iter().map(|&sb| super::BandView::of(&data.raster, sb)).collect();
+        let shared_valid = combine_masks(mask, alpha_valid.clone());
+        let valid = validity(&src_bands, &nodata, unified, shared_valid.as_deref());
+        Ok(Strip { data, valid, density: src_density, alpha_valid, shared_valid })
+    };
     // The output rows warped so far, across the pipelined chunks.
     let done_pixels = std::sync::atomic::AtomicU64::new(0);
     let total_pixels = grid.width.max(1) as f64 * grid.height.max(1) as f64;
+    let has_progress = progress.is_some();
     super::strips::pipelined(
         chunks.len(),
         |i| {
@@ -3036,25 +3091,10 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
             let c = &chunks[i];
             let strip = ctx.sum_strip_rows(c);
             if strip < c.sh {
-                let options = crate::WindowOptions { overview, bands: Vec::new() };
-                let mut src = src.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let sums = ctx.sum_in_strips(c, strip, &alpha_layout.data_src, cancel, None, |window| {
-                    let data = src.read_window(window, &options)?;
-                    let sn = window.width * window.height;
-                    let (src_density, alpha_valid) = match alpha_layout.src_alpha {
-                        Some(sa) => {
-                            let bits = data.band_sample_bits(sa).or(src_header_bits);
-                            let (d, av) = build_src_density_data(&data.raster.data, sa, sn, data.raster.data_type, bits);
-                            (d, Some(av))
-                        }
-                        None => (None, None),
-                    };
-                    let src_bands: Vec<super::BandView> =
-                        alpha_layout.data_src.iter().map(|&sb| super::BandView::of(&data.raster, sb)).collect();
-                    let shared_valid = combine_masks(source_mask(&mut *src, window, overview)?, alpha_valid.clone());
-                    let valid = validity(&src_bands, &nodata, unified, shared_valid.as_deref());
-                    Ok(Strip { data, valid, density: src_density, alpha_valid, shared_valid })
-                })?;
+                if has_progress {
+                    return Ok(ChunkRead::SumByStrips(strip));
+                }
+                let sums = ctx.sum_in_strips(c, strip, &alpha_layout.data_src, cancel, None, &read_strip)?;
                 return Ok(ChunkRead::Summed(sums));
             }
             let (window, mask) = read_window(c)?;
@@ -3083,6 +3123,15 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
                     &sink,
                     chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c }),
                 ),
+                ChunkRead::SumByStrips(strip) => {
+                    let sums = ctx.sum_in_strips(&c, strip, &alpha_layout.data_src, cancel, chunk_progress, &read_strip)?;
+                    ctx.store_sum_strips(
+                        &c,
+                        &sums,
+                        &sink,
+                        chunk_rows(&mut staged, staged_density.as_deref_mut(), None, c.dw, &Chunk { dx: 0, dy: 0, ..c }),
+                    );
+                }
                 ChunkRead::Window(window, mask) => {
                     let (mut window, mut mask) = (*window, mask);
                     loop {
@@ -3166,6 +3215,9 @@ pub fn warp_to_path(paths: &[String], o: &WarpOptions, path: &str, options: &cra
     }
     if let Some(p) = &progress {
         p.report(1.0)?;
+    }
+    if let Some(c) = cancel {
+        c.check()?;
     }
     write_done(&mut rows, &mut base, grid.height)?;
     drop(write_done);
@@ -15993,5 +16045,60 @@ mod overview_tests {
             Err(Error::Cancelled)
         ));
         assert!(!output.exists(), "cancelled warp_to_path must not leave an output file");
+    }
+
+    #[test]
+    fn streamed_sum_in_strips_reports_progress_on_calling_thread_and_cancels() {
+        use std::sync::{Arc, Mutex};
+        let (w, h) = (64usize, 64usize);
+        let gt = [10.0, 0.01, 0.0, 50.0, 0.0, -0.01];
+        let src_srs = SpatialRef::parse("EPSG:4326").unwrap();
+        let src_data: Vec<u8> = (0..w * h).map(|i| ((i % 200) + 1) as u8).collect();
+        let src_ds = {
+            let mut ds = super::super::build_raster_data(
+                Grid { width: w, height: h, geo_transform: gt },
+                RasterData::U8(src_data),
+                1,
+                None,
+                &src_srs,
+            )
+            .unwrap();
+            ds.set_geo_transform(gt);
+            ds
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("sum_in.tif");
+        let output = dir.path().join("sum_out.tif");
+        crate::write_raster_dataset(&src_ds, input.to_str().unwrap(), &Default::default()).unwrap();
+
+        let caller_tid = std::thread::current().id();
+        let seen = Arc::new(Mutex::new(Vec::<(f64, std::thread::ThreadId)>::new()));
+        let seen_cb = seen.clone();
+        let opts = WarpOptions {
+            size: Some((1, 1)),
+            resampling: Resampling::Sum,
+            // Force `sum_strip_rows` to split the 64-row source window into multiple strips.
+            memory_limit: 1024.0,
+            progress: Some(ProgressCallback::from(move |frac| {
+                let mut g = seen_cb.lock().unwrap();
+                g.push((frac, std::thread::current().id()));
+                if g.len() == 1 {
+                    // Exceed INTRA_CHUNK_PROGRESS_INTERVAL so the very first strip triggers a report.
+                    std::thread::sleep(INTRA_CHUNK_PROGRESS_INTERVAL + std::time::Duration::from_millis(10));
+                    true
+                } else {
+                    false
+                }
+            })),
+            ..Default::default()
+        };
+        let err = warp_to_path(&[input.to_str().unwrap().to_string()], &opts, output.to_str().unwrap(), &Default::default());
+        assert!(matches!(err, Err(Error::Cancelled)), "expected Cancelled from streamed sum_in_strips, got: {err:?}");
+        assert!(!output.exists(), "cancelled streamed sum_in_strips must not leave output file");
+        let reports = seen.lock().unwrap();
+        assert!(reports.len() >= 2, "expected at least 0.0 and one intermediate strip report, got: {reports:?}");
+        assert_eq!(reports[0].0, 0.0);
+        assert!(reports[1].0 > 0.0 && reports[1].0 < 1.0, "expected intermediate fraction in (0, 1), got: {:?}", reports[1]);
+        assert!(reports.iter().all(|(_, tid)| *tid == caller_tid), "progress callback must run on calling thread");
     }
 }

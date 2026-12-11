@@ -1455,14 +1455,18 @@ pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
     codec: Option<&std::sync::Arc<crate::tiff_codecs::ChunkCodec>>,
     limit: usize,
     err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync>,
+    cancel: Option<&crate::cancel::Cancellation>,
     mut place: impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<()> {
+    if let Some(c) = cancel {
+        c.check()?;
+    }
     #[cfg(all(threads, not(target_family = "wasm")))]
     let _active_reader = (chunks.len() >= 2 && reopen.is_some()).then(ActiveDecodeReader::enter);
     // Chunks `..first` were decoded by other threads.
     #[cfg(threads)]
     let first = match reopen {
-        Some(reopen) => match decode_in_threads(reopen, pool, extra_overhead, ifd, chunks, codec, limit, err.clone(), &mut place) {
+        Some(reopen) => match decode_in_threads(reopen, pool, extra_overhead, ifd, chunks, codec, limit, err.clone(), cancel, &mut place) {
             // Quiet worker reads can discover bytes beyond the prefetched ranges. Replay
             // through the primary decoder so its nonquiet source records the missing blocks.
             // Placement overwrites output samples; resource refusals remain terminal.
@@ -1479,6 +1483,9 @@ pub(crate) fn decode_chunks<R: Read + Seek, D: Read + Seek + Send + 'static>(
     };
     let codec_ref = codec.map(std::sync::Arc::as_ref);
     for &idx in &chunks[first..] {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         place(decode_chunk(dec, codec_ref, idx, limit, &*err)?)?;
     }
     Ok(())
@@ -1920,6 +1927,7 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     codec: Option<&std::sync::Arc<crate::tiff_codecs::ChunkCodec>>,
     limit: usize,
     err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync>,
+    cancel: Option<&crate::cancel::Cancellation>,
     place: &mut impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<usize> {
     use std::sync::Arc;
@@ -1978,6 +1986,7 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
         let chunks = chunks_arc.clone();
         let codec = codec.cloned();
         let err = err.clone();
+        let cancel_worker = cancel.cloned();
         #[cfg(remote)]
         let cancellation = cancellation.clone();
         let context = context.clone();
@@ -2015,14 +2024,14 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
             let mut failed = false;
             let mut out_batch: Vec<DecodedChunk> = Vec::with_capacity(batch);
             let mut batch_bytes = 0usize;
-            'outer: while !stop.load(Ordering::Relaxed) {
+            'outer: while !stop.load(Ordering::Relaxed) && !cancel_worker.as_ref().is_some_and(crate::cancel::Cancellation::is_cancelled) {
                 let start = next.fetch_add(batch, Ordering::Relaxed);
                 if start >= chunks.len() {
                     break;
                 }
                 let end = (start + batch).min(chunks.len());
                 for &idx in &chunks[start..end] {
-                    if stop.load(Ordering::Relaxed) {
+                    if stop.load(Ordering::Relaxed) || cancel_worker.as_ref().is_some_and(crate::cancel::Cancellation::is_cancelled) {
                         break 'outer;
                     }
                     match decode_chunk(&mut d, codec_ref, idx, limit, &*err) {
@@ -2068,9 +2077,21 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     let cleanup = DecodeCleanup { stop, rx: Some(rx), barrier, finished: false };
     let mut result = Ok(());
     'recv: for r in cleanup.rx.as_ref().expect("receiver live") {
+        if let Some(c) = cancel
+            && let Err(e) = c.check()
+        {
+            result = Err(e);
+            break 'recv;
+        }
         match r {
             Ok(decoded_batch) => {
                 for chunk in decoded_batch {
+                    if let Some(c) = cancel
+                        && let Err(e) = c.check()
+                    {
+                        result = Err(e);
+                        break 'recv;
+                    }
                     if let Err(e) = place(chunk) {
                         result = Err(e);
                         break 'recv;
@@ -2087,6 +2108,9 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     // and wait for every worker to exit before releasing `_running` and `reserved`.
     cleanup.finish();
     result?;
+    if let Some(c) = cancel {
+        c.check()?;
+    }
     Ok(next.load(Ordering::Relaxed).min(chunks.len()))
 }
 
@@ -2302,6 +2326,7 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     codec: Option<&std::sync::Arc<crate::tiff_codecs::ChunkCodec>>,
     limit: usize,
     err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync>,
+    cancel: Option<&crate::cancel::Cancellation>,
     place: &mut impl FnMut(DecodedChunk) -> crate::Result<()>,
 ) -> crate::Result<usize> {
     let workers = crate::par::threads().min(chunks.len());
@@ -2318,7 +2343,13 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
     let codec_ref = codec.map(std::sync::Arc::as_ref);
     // A batch at a time: decoding never runs far ahead of placing.
     for batch in chunks.chunks(workers * 4) {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let decoded = crate::par::map_init(batch, open, |d, &idx| -> crate::Result<DecodedChunk> {
+            if let Some(c) = cancel {
+                c.check()?;
+            }
             let d = d.as_mut().map_err(|e| match e {
                 crate::Error::DecodedLimitExceeded { resource, limit } => crate::Error::DecodedLimitExceeded { resource, limit: *limit },
                 crate::Error::Io(io) if io.kind() == std::io::ErrorKind::OutOfMemory => {
@@ -2334,6 +2365,9 @@ fn decode_in_threads<D: Read + Seek + Send + 'static>(
             decode_chunk(d, codec_ref, idx, limit, &*err)
         });
         for c in decoded {
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
             place(c?)?;
         }
     }
@@ -2459,6 +2493,7 @@ pub(crate) fn read_geotiff_with_limits(path: &std::path::Path, limits: crate::co
         codec.as_ref(),
         limits.chunk_bytes,
         err_arc.clone(),
+        None,
         |(idx, chunk, (dw, dh))| {
             let idx = idx as usize;
             let (plane, rest) = (idx / per_plane, idx % per_plane);
@@ -3803,7 +3838,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let decoded = crate::config::with_options(&[(key, "YES")], || {
-                decode_in_threads(reopen.clone(), None, 0, 0, &[0, 1, 2, 3], None, usize::MAX, err.clone(), &mut |_| Ok(())).unwrap()
+                decode_in_threads(reopen.clone(), None, 0, 0, &[0, 1, 2, 3], None, usize::MAX, err.clone(), None, &mut |_| Ok(())).unwrap()
             });
             assert_eq!(decoded, 0, "no worker opened a decoder");
             if !seen.lock().unwrap().is_empty() || crate::par::threads() < 2 || std::time::Instant::now() > deadline {
@@ -3816,6 +3851,62 @@ mod tests {
             assert!(!seen.is_empty(), "no read got decode workers");
         }
         assert!(seen.iter().all(|v| v.as_deref() == Some("YES")), "a worker lost the caller's options: {seen:?}");
+    }
+
+    #[test]
+    fn decode_chunks_stops_between_tiles_when_cancelled() {
+        use crate::cancel::{CancelToken, Cancellation};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiled.tif");
+        let cfg =
+            crate::raster::RasterConfig { cols: 64, rows: 64, bands: 1, data_type: crate::raster::DataType::U8, ..Default::default() };
+        let ds = crate::RasterDataset::new(
+            crate::raster::Raster::from_data_native(cfg, crate::raster::RasterData::U8(vec![7u8; 64 * 64])).unwrap(),
+            false,
+        );
+        let mut opts = crate::RasterWriteOptions::default();
+        opts.creation_options.push(("TILED".into(), "YES".into()));
+        opts.creation_options.push(("BLOCKXSIZE".into(), "16".into()));
+        opts.creation_options.push(("BLOCKYSIZE".into(), "16".into()));
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &opts).unwrap();
+
+        let chunks: Vec<u32> = (0..16).collect();
+        let err: std::sync::Arc<dyn Fn(tiff::TiffError) -> crate::Error + Send + Sync> =
+            std::sync::Arc::new(|e: tiff::TiffError| crate::Error::InvalidData(e.to_string()));
+
+        // Serial path: cancelling after the first tile stops immediately without decoding the rest.
+        let file = std::fs::File::open(&path).unwrap();
+        let mut dec = tiff::decoder::Decoder::new(file).unwrap();
+        let token = CancelToken::new();
+        let cancel = Cancellation::from_token(token.clone());
+        let mut placed = 0usize;
+        let res =
+            decode_chunks::<_, std::fs::File>(&mut dec, None, None, 0, 0, &chunks, None, usize::MAX, err.clone(), Some(&cancel), |_| {
+                placed += 1;
+                token.cancel();
+                Ok(())
+            });
+        assert!(matches!(res, Err(crate::Error::Cancelled)), "expected Cancelled, got: {res:?}");
+        assert_eq!(placed, 1, "serial decode_chunks must stop after the cancelled tile");
+
+        // Threaded path: cancelling on placement stops remaining tiles and returns Cancelled.
+        let file = std::fs::File::open(&path).unwrap();
+        let mut dec = tiff::decoder::Decoder::new(file).unwrap();
+        let path_reopen = path.clone();
+        let reopen: Reopen<std::fs::File> = std::sync::Arc::new(move || {
+            let f = std::fs::File::open(&path_reopen)?;
+            tiff::decoder::Decoder::new(f).map_err(|e| crate::Error::InvalidData(e.to_string()))
+        });
+        let token = CancelToken::new();
+        let cancel = Cancellation::from_token(token.clone());
+        let mut placed = 0usize;
+        let res = decode_chunks(&mut dec, Some(reopen), None, 0, 0, &chunks, None, usize::MAX, err, Some(&cancel), |_| {
+            placed += 1;
+            token.cancel();
+            Ok(())
+        });
+        assert!(matches!(res, Err(crate::Error::Cancelled)), "expected Cancelled, got: {res:?}");
+        assert!(placed < chunks.len(), "threaded decode_chunks must stop early (placed {placed} of {})", chunks.len());
     }
 
     /// A decoder whose strip count overflows must not retain unaccounted chunk tables.

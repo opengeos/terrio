@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -54,25 +53,24 @@ def cancel_scope(
         raise TypeError(f"token must be a CancelToken, not {type(token).__name__}")
     if timeout is not None and deadline is not None:
         raise InvalidArgumentError("timeout and deadline cannot both be set")
-    remaining: float | None = None
+    timeout_f: float | None = None
+    deadline_f: float | None = None
     if timeout is not None:
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
             raise TypeError(f"timeout must be a real number, not {type(timeout).__name__}")
         timeout_f = float(timeout)
         if not math.isfinite(timeout_f) or timeout_f < 0.0:
             raise InvalidArgumentError("timeout must be a finite non-negative number")
-        remaining = timeout_f
     elif deadline is not None:
         if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
             raise TypeError(f"deadline must be a real number, not {type(deadline).__name__}")
         deadline_f = float(deadline)
         if not math.isfinite(deadline_f):
             raise InvalidArgumentError("deadline must be a finite number")
-        remaining = deadline_f - time.monotonic()
 
     own_token = CancelToken() if token is None else token
     parent = _CANCEL_STATE.get()
-    scope = _CancelScope(own_token, remaining, parent)
+    scope = _CancelScope(own_token, timeout_f, deadline_f, parent)
     reset = _CANCEL_STATE.set(scope)
     try:
         yield own_token
@@ -120,6 +118,7 @@ class _ProgressTracker:
         _check_cancelled()
         if not self._invoke(fraction):
             raise CancelledError("the operation was cancelled")
+        _check_cancelled()
 
     def report_intermediate(self, fraction: float) -> None:
         """Reports an intermediate fraction strictly below `1.0`."""
@@ -135,7 +134,10 @@ class _ProgressTracker:
             frac = start + span * max(0.0, min(1.0, float(local)))
             if frac >= 1.0:
                 frac = math.nextafter(1.0, 0.0)
-            return self._invoke(frac)
+            if not self._invoke(frac):
+                return False
+            scope = _CANCEL_STATE.get()
+            return scope is None or not scope.is_cancelled()
 
         return _cb
 

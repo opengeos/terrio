@@ -1006,7 +1006,7 @@ impl LazyRaster {
             }
             How::Copy => {
                 let (x, y, w, h) = request.window;
-                Ok(self.read_window(Window::new(x, y, w, h), &options)?.raster.data)
+                Ok(self.read_window_with_cancel(Window::new(x, y, w, h), &options, read.cancel.as_ref())?.raster.data)
             }
             How::Nearest => {
                 let output_bytes = read
@@ -1016,14 +1016,19 @@ impl LazyRaster {
                     .and_then(|n| n.checked_mul(bands.len()))
                     .and_then(|n| n.checked_mul(self.data_type().size_bytes()));
                 let (cols, rows) = nearest_pixels(request.fwindow, read.buf, request.size, output_bytes)?;
-                if let Some(data) = self.read_sampled(&cols, &rows, &options)? {
+                if let Some(data) = self.read_sampled_with_cancel(&cols, &rows, &options, read.cancel.as_ref())? {
                     return Ok(data);
                 }
                 let block = self.level_block_size(request.level).unwrap_or((request.size.0, SAMPLE_ROWS));
                 if let Some(windows) = nearest_prefetch_windows(&cols, &rows, block) {
+                    if let Some(c) = read.cancel.as_ref() {
+                        c.check()?;
+                    }
                     self.prefetch_windows(&windows, &options)?;
                 }
-                sample_by_blocks(&cols, &rows, block, read.cancel.as_ref(), &mut |w| Ok(self.read_window(w, &options)?.raster.data))
+                sample_by_blocks(&cols, &rows, block, read.cancel.as_ref(), &mut |w| {
+                    Ok(self.read_window_with_cancel(w, &options, read.cancel.as_ref())?.raster.data)
+                })
             }
             How::Kernel { dataset } => {
                 // Each paletted band averages its colors, as GDAL 3.13.3 does band by band.
@@ -1068,7 +1073,7 @@ impl LazyRaster {
                 let source_bytes = self.band_data_type(bands[0]).size_bytes();
                 let sample_bytes = working_type.map_or(source_bytes, |dtype| source_bytes + dtype.size_bytes());
                 resample(&resampled, &nodata, maxima.as_deref(), &palettes, sample_bytes, read.cancel.as_ref(), &mut |w| {
-                    let mut data = self.read_window_for_resampling(w, &options)?;
+                    let mut data = self.read_window_for_resampling_with_cancel(w, &options, read.cancel.as_ref())?;
                     let masks = self.weights(w, request.level, &bands, kinds, &nodata, &data)?;
                     if let Some(dtype) = working_type.filter(|&dtype| dtype != data.data_type()) {
                         let what = "a VRT source kernel working buffer";

@@ -79,18 +79,48 @@ impl PyCancelScope {
 #[pymethods]
 impl PyCancelScope {
     #[new]
-    #[pyo3(signature = (token, remaining_secs=None, parent=None))]
-    fn new(token: PyRef<'_, PyCancelToken>, remaining_secs: Option<f64>, parent: Option<PyRef<'_, PyCancelScope>>) -> Self {
+    #[pyo3(signature = (token, timeout_secs=None, deadline=None, parent=None))]
+    fn new(
+        py: Python<'_>,
+        token: PyRef<'_, PyCancelToken>,
+        timeout_secs: Option<f64>,
+        deadline: Option<f64>,
+        parent: Option<PyRef<'_, PyCancelScope>>,
+    ) -> PyResult<Self> {
         let mut tokens = parent.as_ref().map_or_else(Vec::new, |p| p.tokens.clone());
         tokens.push(token.inner.clone());
         let parent_expired = parent.as_ref().is_some_and(|p| p.expired);
-        let own_expired = remaining_secs.is_some_and(|s| s <= 0.0);
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let (own_expired, own_deadline) = if let Some(abs_deadline) = deadline {
+            // Capture Rust's monotonic clock before sampling Python's `time.monotonic()` so any
+            // pause between the two reads can never extend the deadline past `abs_deadline`.
+            let rust_now = Instant::now();
+            let py_now: f64 = py.import("time")?.getattr("monotonic")?.call0()?.extract()?;
+            let remaining = abs_deadline - py_now;
+            if remaining <= 0.0 || remaining.is_nan() {
+                (true, None)
+            } else {
+                (false, Duration::try_from_secs_f64(remaining).ok().and_then(|d| rust_now.checked_add(d)))
+            }
+        } else if let Some(timeout) = timeout_secs {
+            if timeout <= 0.0 || timeout.is_nan() {
+                (true, None)
+            } else {
+                (false, Duration::try_from_secs_f64(timeout).ok().and_then(|d| Instant::now().checked_add(d)))
+            }
+        } else {
+            (false, None)
+        };
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let own_expired = if let Some(abs_deadline) = deadline {
+            let py_now: f64 = py.import("time")?.getattr("monotonic")?.call0()?.extract()?;
+            let remaining = abs_deadline - py_now;
+            remaining <= 0.0 || remaining.is_nan()
+        } else {
+            timeout_secs.is_some_and(|s| s <= 0.0 || s.is_nan())
+        };
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let deadline = {
-            let own_deadline = remaining_secs
-                .filter(|s| *s > 0.0)
-                .and_then(|s| Duration::try_from_secs_f64(s).ok())
-                .and_then(|d| Instant::now().checked_add(d));
             let parent_deadline = parent.as_ref().and_then(|p| p.deadline);
             match (parent_deadline, own_deadline) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -100,12 +130,12 @@ impl PyCancelScope {
             }
         };
         LIVE_SCOPES.fetch_add(1, Ordering::Relaxed);
-        Self {
+        Ok(Self {
             tokens,
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             deadline,
             expired: parent_expired || own_expired,
-        }
+        })
     }
 
     /// Returns whether this scope is currently cancelled or past its deadline.

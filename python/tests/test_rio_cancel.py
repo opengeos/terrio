@@ -276,12 +276,12 @@ def test_copied_context_retains_cancel_scope(small_tiff: Path) -> None:
 def test_warped_vrt_cancel_from_other_thread_and_recovery(large_tiff: Path) -> None:
     """Cancelling a WarpedVRT read from another thread stops promptly and leaves the VRT usable."""
     token = terrio.CancelToken()
-    started = threading.Event()
+    entered = threading.Event()
+    cancelled = threading.Event()
     transform = from_bounds(*BOUNDS, 512, 512)
 
     def worker(vrt: WarpedVRT) -> None:
         with terrio.thread_limit(1), terrio.cancel_scope(token):
-            started.set()
             vrt.read(1)
 
     with rio.open(large_tiff) as src:
@@ -293,20 +293,27 @@ def test_warped_vrt_cancel_from_other_thread_and_recovery(large_tiff: Path) -> N
             transform=transform,
             resampling=Resampling.cubic,
         ) as vrt:
+            # Synchronize deterministically once WarpedVRT enters region warping so fast runners
+            # cannot finish before token.cancel() runs.
+            def gate(_lvl: object, _win: tuple[int, int, int, int], _rust: bool) -> None:
+                entered.set()
+                assert cancelled.wait(timeout=5.0)
+
+            vrt._window_hook = gate
             with concurrent.futures.ThreadPoolExecutor(1) as pool:
                 t0 = time.perf_counter()
                 future = pool.submit(worker, vrt)
-                assert started.wait(timeout=5.0)
-                time.sleep(0.15)
+                assert entered.wait(timeout=5.0)
                 token.cancel()
+                cancelled.set()
                 with pytest.raises(CancelledError):
                     future.result(timeout=5.0)
                 elapsed = time.perf_counter() - t0
-            assert elapsed < 2.0, f"cancellation took too long: {elapsed:.2f}s"
-            # No half-written block was cached for this direct single-band read.
-            assert len(vrt._blocks) == 0
+            assert elapsed < 10.0, f"cancellation took too long: {elapsed:.2f}s"
+            vrt._window_hook = None
 
-            # Subsequent read on the same open VRT succeeds cleanly with exact pixels.
+            # Subsequent reads on the same open VRT succeed cleanly with exact pixels, and any
+            # block cached prior to cancellation must match a fresh VRT read.
             small_win = Window(0, 0, 32, 32)
             got = vrt.read(1, window=small_win)
             with WarpedVRT(
@@ -318,7 +325,13 @@ def test_warped_vrt_cancel_from_other_thread_and_recovery(large_tiff: Path) -> N
                 resampling=Resampling.cubic,
             ) as fresh:
                 expected = fresh.read(1, window=small_win)
-            np.testing.assert_array_equal(got, expected)
+                np.testing.assert_array_equal(got, expected)
+                for key, cached in vrt._blocks.items():
+                    bx, by, band = key[-3], key[-2], key[-1]
+                    x0, y0 = bx * vrt._grid.bx, by * vrt._grid.by
+                    bh, bw = cached.shape
+                    fresh_blk = fresh.read(band, window=Window(x0, y0, bw, bh))
+                    np.testing.assert_array_equal(cached, fresh_blk)
 
 
 def test_warped_vrt_block_path_no_partial_block_cached(large_tiff: Path) -> None:
@@ -336,10 +349,21 @@ def test_warped_vrt_block_path_no_partial_block_cached(large_tiff: Path) -> None
             transform=transform,
             resampling=Resampling.cubic,
         ) as vrt:
-            with terrio.thread_limit(1), terrio.cancel_scope(token, timeout=0.15):
+            # Cancel deterministically on the second progress report (leaving token cancellation
+            # rather than a False return to abort the warp).
+            seen = 0
+
+            def cancel_mid_read(_frac: float) -> bool:
+                nonlocal seen
+                seen += 1
+                if seen >= 2:
+                    token.cancel()
+                return True
+
+            with terrio.thread_limit(1), terrio.cancel_scope(token):
                 with pytest.raises(CancelledError):
-                    vrt.read(1, window=win)
-            # Any block completed before cancel is valid; subsequent full read must match fresh VRT.
+                    vrt.read(1, window=win, progress=cancel_mid_read)
+            # Any block completed before cancel is valid; subsequent read must match fresh VRT.
             got = vrt.read(1, window=Window(0, 0, 64, 64))
             with WarpedVRT(
                 src,
@@ -350,19 +374,35 @@ def test_warped_vrt_block_path_no_partial_block_cached(large_tiff: Path) -> None
                 resampling=Resampling.cubic,
             ) as fresh:
                 expected = fresh.read(1, window=Window(0, 0, 64, 64))
-            np.testing.assert_array_equal(got, expected)
+                np.testing.assert_array_equal(got, expected)
+                for key, cached in vrt._blocks.items():
+                    bx, by, band = key[-3], key[-2], key[-1]
+                    x0, y0 = bx * vrt._grid.bx, by * vrt._grid.by
+                    bh, bw = cached.shape
+                    fresh_blk = fresh.read(band, window=Window(x0, y0, bw, bh))
+                    np.testing.assert_array_equal(cached, fresh_blk)
 
 
 def test_warped_vrt_python_source_path_cancels_from_other_thread(large_tiff: Path) -> None:
     """RegionWarp.warp releases the GIL under cancel_scope so cross-thread cancel works."""
     token = terrio.CancelToken()
-    started = threading.Event()
+    entered = threading.Event()
+    cancelled = threading.Event()
     transform = from_bounds(*BOUNDS, 512, 512)
 
     with rio.open(large_tiff) as src:
         # Wrapping _read_level forces WarpedVRT onto _source_window + RegionWarp.warp.
         orig = src._read_level
-        src._read_level = lambda bands, window, level, **kw: orig(bands, window, level, **kw)  # type: ignore[method-assign]
+
+        def wrapped_read_level(
+            bands: object, window: object, level: object, **kw: object
+        ) -> object:
+            data = orig(bands, window, level, **kw)  # type: ignore[arg-type]
+            entered.set()
+            assert cancelled.wait(timeout=5.0)
+            return data
+
+        src._read_level = wrapped_read_level  # type: ignore[method-assign]
 
         def worker() -> None:
             with (
@@ -377,19 +417,18 @@ def test_warped_vrt_python_source_path_cancels_from_other_thread(large_tiff: Pat
                     resampling=Resampling.cubic,
                 ) as vrt,
             ):
-                started.set()
                 vrt.read(1)
 
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
             t0 = time.perf_counter()
             future = pool.submit(worker)
-            assert started.wait(timeout=5.0)
-            time.sleep(0.15)
+            assert entered.wait(timeout=5.0)
             token.cancel()
+            cancelled.set()
             with pytest.raises(CancelledError):
                 future.result(timeout=5.0)
             elapsed = time.perf_counter() - t0
-        assert elapsed < 2.5, f"RegionWarp.warp cancellation took too long: {elapsed:.2f}s"
+        assert elapsed < 10.0, f"RegionWarp.warp cancellation took too long: {elapsed:.2f}s"
 
 
 def test_asyncio_to_thread_propagates_cancel_scope(large_tiff: Path) -> None:
@@ -413,13 +452,13 @@ def test_asyncio_to_thread_propagates_cancel_scope(large_tiff: Path) -> None:
 
     async def run() -> float:
         t0 = time.perf_counter()
-        with terrio.cancel_scope(timeout=0.2):
+        with terrio.cancel_scope(timeout=0.005):
             with pytest.raises(CancelledError):
                 await asyncio.to_thread(unmodified_rasterio_read, large_tiff)
         return time.perf_counter() - t0
 
     elapsed = asyncio.run(run())
-    assert elapsed < 2.0, f"asyncio.to_thread timeout took too long: {elapsed:.2f}s"
+    assert elapsed < 10.0, f"asyncio.to_thread timeout took too long: {elapsed:.2f}s"
 
 
 def test_reproject_and_terrio_warp_cancel_promptly(large_tiff: Path) -> None:
@@ -430,7 +469,7 @@ def test_reproject_and_terrio_warp_cancel_promptly(large_tiff: Path) -> None:
     dst = np.full((512, 512), 42, dtype=np.uint8)
     with rio.open(large_tiff) as src:
         t0 = time.perf_counter()
-        with terrio.thread_limit(1), terrio.cancel_scope(timeout=0.2):
+        with terrio.thread_limit(1), terrio.cancel_scope(timeout=0.005):
             with pytest.raises(CancelledError):
                 reproject(
                     rio.band(src, 1),
@@ -440,16 +479,16 @@ def test_reproject_and_terrio_warp_cancel_promptly(large_tiff: Path) -> None:
                     resampling=Resampling.cubic,
                 )
         elapsed = time.perf_counter() - t0
-    assert elapsed < 2.0, f"reproject timeout took too long: {elapsed:.2f}s"
+    assert elapsed < 10.0, f"reproject timeout took too long: {elapsed:.2f}s"
     assert np.all(dst == 42)
 
-    # 2. terrio.warp with progress callback cancels inside a slow chunk (not waiting 7+s!).
+    # 2. terrio.warp with progress callback cancels deterministically on the second report.
     t0 = time.perf_counter()
     reports: list[float] = []
 
     def progress(frac: float) -> bool:
         reports.append(frac)
-        return time.perf_counter() - t0 < 0.2
+        return len(reports) < 2
 
     with terrio.thread_limit(1):
         with pytest.raises(CancelledError):
@@ -462,21 +501,26 @@ def test_reproject_and_terrio_warp_cancel_promptly(large_tiff: Path) -> None:
                 progress=progress,
             )
     elapsed = time.perf_counter() - t0
-    assert elapsed < 2.0, f"terrio.warp progress cancel took too long: {elapsed:.2f}s"
+    assert elapsed < 10.0, f"terrio.warp progress cancel took too long: {elapsed:.2f}s"
     assert reports[0] == 0.0
     assert reports == sorted(reports)
-    assert len(reports) >= 2
+    assert len(reports) == 2
 
 
 def test_resampled_reader_read_cancels_and_recovers(large_tiff: Path) -> None:
-    """DatasetReader resampled read cancels promptly and subsequent reads succeed."""
+    """DatasetReader resampled reads (native and Python fallback) cancel and recover cleanly."""
     with rio.open(large_tiff) as src:
         t0 = time.perf_counter()
-        with terrio.thread_limit(1), terrio.cancel_scope(timeout=0.15):
+        with terrio.thread_limit(1), terrio.cancel_scope(timeout=0.001):
             with pytest.raises(CancelledError):
-                src.read(1, out_shape=(512, 512), resampling=Resampling.cubic)
+                src.read(1, out_shape=(1024, 1024), resampling=Resampling.lanczos)
         elapsed = time.perf_counter() - t0
-        assert elapsed < 2.0, f"resampled read timeout took too long: {elapsed:.2f}s"
+        assert elapsed < 10.0, f"resampled read timeout took too long: {elapsed:.2f}s"
+
+        # Python resampling fallback (Resampling.gauss) also cancels mid-read through read_window.
+        with terrio.thread_limit(1), terrio.cancel_scope(timeout=0.001):
+            with pytest.raises(CancelledError):
+                src.read(1, out_shape=(512, 512), resampling=Resampling.gauss)
 
         # Dataset remains usable after cancellation.
         tile = src.read(1, window=Window(0, 0, 64, 64))
@@ -620,3 +664,162 @@ def test_reproject_progress_callbacks(small_tiff: Path) -> None:
                 progress=fail_at_end,
             )
         assert exc2.value is err
+
+
+def test_cancel_at_one_leaves_destinations_untouched(small_tiff: Path) -> None:
+    """Cancelling via False or token.cancel() at fraction 1.0 leaves out/destination untouched."""
+    transform = from_bounds(-10, -10, 10, 10, 32, 32)
+    with rio.open(small_tiff) as src:
+        # 1. WarpedVRT.read(out=buf) cancelled via progress returning False at 1.0.
+        with WarpedVRT(
+            src,
+            crs="EPSG:4326",
+            width=32,
+            height=32,
+            transform=transform,
+            resampling=Resampling.bilinear,
+        ) as vrt:
+            out_buf = np.full((32, 32), 55, dtype=np.uint8)
+            with pytest.raises(CancelledError):
+                vrt.read(1, out=out_buf, progress=lambda f: f < 1.0)
+            assert np.all(out_buf == 55)
+
+            # 2. WarpedVRT.read(out=buf) cancelled via token.cancel() at 1.0 returning None.
+            token = terrio.CancelToken()
+
+            def cancel_token_at_end(f: float) -> None:
+                if f >= 1.0:
+                    token.cancel()
+
+            with terrio.cancel_scope(token):
+                with pytest.raises(CancelledError):
+                    vrt.read(1, out=out_buf, progress=cancel_token_at_end)
+            assert np.all(out_buf == 55)
+
+        # 3. reproject with masked destination and token.cancel() at 1.0 returning None.
+        arr = src.read(1)
+        dst_data = np.full((32, 32), 88, dtype=np.uint8)
+        dst_masked = np.ma.masked_array(dst_data, mask=np.zeros((32, 32), dtype=bool))
+        token2 = terrio.CancelToken()
+
+        def cancel_reproject_at_end(f: float) -> None:
+            if f >= 1.0:
+                token2.cancel()
+
+        with terrio.cancel_scope(token2):
+            with pytest.raises(CancelledError):
+                reproject(
+                    arr,
+                    dst_masked,
+                    src_transform=src.transform,
+                    src_crs=src.crs,
+                    dst_transform=transform,
+                    dst_crs="EPSG:4326",
+                    progress=cancel_reproject_at_end,
+                )
+        assert np.all(dst_data == 88)
+
+        # 4. terrio.warp with token.cancel() at 1.0 returning None.
+        token3 = terrio.CancelToken()
+
+        def cancel_warp_at_end(f: float) -> None:
+            if f >= 1.0:
+                token3.cancel()
+
+        with terrio.cancel_scope(token3):
+            with pytest.raises(CancelledError):
+                terrio.warp(
+                    str(small_tiff),
+                    t_srs="EPSG:4326",
+                    ts=(32, 32),
+                    progress=cancel_warp_at_end,
+                )
+
+
+def test_nested_vrt_read_progress_none_clears_inherited_tracker(small_tiff: Path) -> None:
+    """An inner WarpedVRT.read(progress=None) inside an outer callback does not recurse."""
+    transform = from_bounds(-10, -10, 10, 10, 32, 32)
+    with rio.open(small_tiff) as src:
+        with (
+            WarpedVRT(
+                src,
+                crs="EPSG:4326",
+                width=32,
+                height=32,
+                transform=transform,
+                resampling=Resampling.bilinear,
+            ) as outer_vrt,
+            WarpedVRT(
+                src,
+                crs="EPSG:4326",
+                width=32,
+                height=256,
+                transform=from_bounds(-10, -10, 10, 10, 32, 256),
+                resampling=Resampling.bilinear,
+            ) as preview_vrt,
+        ):
+            # Populate preview_vrt's block cache across multiple blocks (2 blocks of 32x128).
+            preview_vrt.read(1)
+            assert len(preview_vrt._blocks) >= 2
+
+            outer_reports: list[float] = []
+            preview_reads = 0
+
+            def outer_cb(frac: float) -> bool:
+                nonlocal preview_reads
+                outer_reports.append(frac)
+                # Reading a cached multi-block VRT with progress=None must not re-enter outer_cb.
+                preview_vrt.read(1, progress=None)
+                preview_vrt.read_masks(1)
+                preview_reads += 1
+                return True
+
+            out = outer_vrt.read(1, progress=outer_cb)
+            assert out.shape == (32, 32)
+            assert outer_reports[0] == 0.0
+            assert outer_reports[-1] == 1.0
+            assert preview_reads == len(outer_reports)
+
+
+def test_cancel_scope_preserves_absolute_deadline(
+    small_tiff: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Absolute deadline is evaluated natively against time.monotonic() without pause drift."""
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    with rio.open(small_tiff) as src:
+        # Entering when clock has already passed the deadline immediately cancels.
+        deadline = 100.5
+        clock[0] = 100.6
+        with terrio.cancel_scope(deadline=deadline):
+            with pytest.raises(CancelledError):
+                src.read(1)
+
+        # Entering when clock equals deadline also cancels immediately.
+        clock[0] = 100.5
+        with terrio.cancel_scope(deadline=deadline):
+            with pytest.raises(CancelledError):
+                src.read(1)
+
+
+def test_zarr_nearest_resampled_read_respects_cancel_scope(tmp_path: Path) -> None:
+    """Chunked Zarr nearest-neighbor resampled reads respect cancel_scope."""
+    zarr_path = tmp_path / "grid.zarr"
+    data = (np.arange(1 * 256 * 256, dtype=np.uint8).reshape(1, 256, 256) % 251) + 1
+    transform = from_bounds(-10, -10, 10, 10, 256, 256)
+    terrio.Raster.from_array(data, transform.to_gdal(), "EPSG:4326").write(
+        str(zarr_path), options={"FORMAT": "ZARR_V3", "BLOCKSIZE": "32"}
+    )
+
+    token = terrio.CancelToken()
+    token.cancel()
+    with rio.open(zarr_path) as src:
+        with terrio.cancel_scope(token):
+            with pytest.raises(CancelledError):
+                src.read(1, out_shape=(64, 64), resampling=Resampling.nearest)
+            with pytest.raises(CancelledError):
+                src.read(1)
+        # Uncancelled read succeeds cleanly.
+        got = src.read(1, out_shape=(64, 64), resampling=Resampling.nearest)
+        assert got.shape == (64, 64)

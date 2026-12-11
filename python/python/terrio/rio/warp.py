@@ -1222,9 +1222,10 @@ def _reproject_band(
         if tracker is not None and done_area < total_area:
             tracker.report_intermediate(part_end)
 
-    _check_cancelled()
     if tracker is not None:
         tracker.report(1.0)
+    else:
+        _check_cancelled()
     alpha_out = None
     if dst_alpha:
         assert written is not None
@@ -1640,6 +1641,8 @@ def reproject(
         )
     if tracker is not None:
         tracker.report(1.0)
+    else:
+        _check_cancelled()
     alpha_out = None
     if dst_alpha:
         assert written is not None

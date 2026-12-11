@@ -1858,16 +1858,25 @@ class WarpedVRT(DatasetReader):
         callback = self._progress if progress is _DEFAULT else _validate_progress(progress)
         _check_cancelled()
         if callback is None:
-            return super().read(indexes, *args, **kwargs)
+            reset = _VRT_PROGRESS.set(None)
+            try:
+                return super().read(indexes, *args, **kwargs)
+            finally:
+                _VRT_PROGRESS.reset(reset)
         tracker = _ProgressTracker(callback)
         tracker.report(0.0)
         reset = _VRT_PROGRESS.set(tracker)
         try:
-            result = super().read(indexes, *args, **kwargs)
-            tracker.report(1.0)
-            return result
+            return super().read(indexes, *args, **kwargs)
         finally:
             _VRT_PROGRESS.reset(reset)
+
+    def _before_publish_read(self) -> None:
+        """Reports completion at 1.0 and checks cancellation before writing `out` or returning."""
+        _check_cancelled()
+        tracker = _VRT_PROGRESS.get()
+        if tracker is not None:
+            tracker.report(1.0)
 
     def read_masks(self, indexes: Any = None, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
         """Reads band masks, as `DatasetReader.read_masks`; boundless reads are refused.
@@ -1886,7 +1895,11 @@ class WarpedVRT(DatasetReader):
         if kwargs.get("boundless", False):
             raise ValueError("WarpedVRT does not permit boundless reads")
         _check_cancelled()
-        return super().read_masks(indexes, *args, **kwargs)
+        reset = _VRT_PROGRESS.set(None)
+        try:
+            return super().read_masks(indexes, *args, **kwargs)
+        finally:
+            _VRT_PROGRESS.reset(reset)
 
     # Read-only: DatasetBase's crs has a setter, the warped VRT's output CRS has none.
     @property  # type: ignore[misc]
