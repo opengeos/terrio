@@ -34,7 +34,8 @@ pub struct ProximityOptions {
     /// Distances in georeferenced units (using the full geotransform across both axes) rather than
     /// pixels (`-distunits GEO`).
     pub geo_units: bool,
-    /// The largest distance computed; pixels farther get `nodata` (`-maxdist`).
+    /// The largest distance computed; pixels farther get `nodata` (`-maxdist`). Negative values
+    /// fill all non-target pixels.
     pub max_distance: Option<f64>,
     /// The value of pixels beyond `max_distance` or without target (`-nodata`); 65535 by
     /// default. It is not declared as the output's nodata value, as in GDAL.
@@ -160,6 +161,7 @@ fn process_line(
         }
         if near_x[p] != -1
             && src_nodata.is_none_or(|nd| src[p] as f64 != nd)
+            && max_dist >= 0.0
             && near <= max_dist * max_dist
             && (prox[p] < 0.0 || near < (prox[p] as f64) * (prox[p] as f64))
         {
@@ -349,6 +351,8 @@ fn proximity_orthogonal_geo(w: usize, h: usize, src: &[i32], sx: f64, sy: f64, o
                         z[count] = s;
                         z[count + 1] = f64::INFINITY;
                         count += 1;
+                    } else {
+                        z[count] = f64::INFINITY;
                     }
                     break;
                 }
@@ -552,8 +556,10 @@ fn proximity_affine_geo(w: usize, h: usize, src: &[i32], gt: [f64; 6], o: &Proxi
 /// Computes the distance of every pixel to the nearest target pixel, as `gdal_proximity.py`
 /// does. The output has the source's size and georeferencing, and no nodata value.
 ///
-/// In `geo_units` mode on non-square, rotated, or sheared grids, distances are computed in true
-/// georeferenced units across both axes rather than scaling pixel distances by `|gt[1]|` alone.
+/// In `geo_units` mode on non-square or rotated orthogonal grids (including rotated square grids),
+/// an exact separable Euclidean distance transform computes true georeferenced distances across
+/// both axes rather than scaling pixel distances by `|gt[1]|` alone; sheared grids use the
+/// two-pass three-neighbour heuristic with the full affine metric.
 pub fn proximity(ds: &RasterDataset, o: &ProximityOptions) -> Result<RasterDataset> {
     if o.band == 0 || o.band > ds.raster.bands {
         return Err(Error::InvalidArgument(format!("the raster has no band {}", o.band)));
@@ -800,7 +806,9 @@ mod tests {
             proximity(&src, &ProximityOptions { values: vec![99], geo_units: true, nodata: Some(-1.0), ..Default::default() }).unwrap();
         assert_eq!(empty.raster.get(0, 2, 2), -1.0);
 
-        // Zero and negative max_distance keep target at 0 and fill all non-targets.
+        // Zero and negative max_distance keep target at 0 and fill all non-targets uniformly on
+        // both square and non-square grids.
+        let src_sq = ds_with_gt(vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], 3, 3, [0.0, 10.0, 0.0, 30.0, 0.0, -10.0], None);
         for md in [0.0, -10.0] {
             let zero_md = proximity(
                 &src,
@@ -809,6 +817,13 @@ mod tests {
             .unwrap();
             assert_eq!(zero_md.raster.get(0, 2, 2), 0.0);
             assert_eq!(zero_md.raster.get(0, 2, 1), -2.0);
+            let sq_md = proximity(
+                &src_sq,
+                &ProximityOptions { values: vec![1], geo_units: true, max_distance: Some(md), nodata: Some(-2.0), ..Default::default() },
+            )
+            .unwrap();
+            assert_eq!(sq_md.raster.get(0, 1, 1), 0.0);
+            assert_eq!(sq_md.raster.get(0, 1, 0), -2.0);
         }
     }
 
@@ -882,5 +897,18 @@ mod tests {
                 }
             }
         }
+
+        // Extreme aspect ratios where (sy / sx)^2 overflows f64 do not leave stale envelope bounds.
+        let mut multi = vec![0.0; 25];
+        multi[0] = 1.0;
+        multi[2 * 5 + 1] = 1.0;
+        multi[4 * 5 + 4] = 1.0;
+        let src_extreme = ds_with_gt(multi, 5, 5, [0.0, 1e-100, 0.0, 5e100, 0.0, -1e100], None);
+        let out_extreme =
+            proximity(&src_extreme, &ProximityOptions { geo_units: true, output_type: DataType::F64, ..Default::default() }).unwrap();
+        assert_eq!(out_extreme.raster.get(0, 0, 0), 0.0);
+        assert_eq!(out_extreme.raster.get(0, 2, 1), 0.0);
+        assert_eq!(out_extreme.raster.get(0, 0, 1), 1e-100);
+        assert_eq!(out_extreme.raster.get(0, 1, 0), 1e100);
     }
 }
