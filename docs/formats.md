@@ -534,7 +534,8 @@ one message's header at a time, and nothing it read is kept once the
 file is open. Non-regular paths, such as FIFOs, and paths reporting zero size fall back to reading
 the whole input into memory. The dataset keeps the file open until it is closed, as a lazy GeoTIFF reader does. A
 read of several bands holds the messages of the bands it decodes at once: as many bands as hold in
-256 MiB, counting their decoded Float64 values and those messages (at least one). The bands read are
+256 MiB, counting their decoded Float64 values, the Float32 copies of the rows they keep in the
+cache and those messages (at least one). The bands read are
 kept in the process-wide [decoded block cache](remote-data.md#decoded-block-cache)
 (`TERRIO_CACHEMAX`), with the decoded chunks of other files: a band is decoded anew when a read
 needs rows of it that the cache no longer holds, because the bands one read asks for are larger than
