@@ -364,9 +364,9 @@ impl Rect {
 
 /// Evaluates expressions over input bands, as `gdal_calc.py` does.
 ///
-/// Each expression is compiled to a typed program over blocks of pixels, run in parallel over
-/// rows (see `compile`), whose results are those of the interpreter of [`eval`], bit for bit;
-/// the few expressions it does not compile are evaluated by the interpreter.
+/// Each expression is compiled to a typed program over blocks of pixels, run in parallel (see
+/// `compile`), whose results are those of the interpreter of [`eval`], bit for bit but for the sign
+/// and payload of NaNs; the few expressions it does not compile are evaluated by the interpreter.
 pub fn calc(inputs: &[CalcInput], o: &CalcOptions) -> Result<RasterDataset> {
     calc_with(inputs, o, true)
 }
@@ -507,6 +507,16 @@ fn calc_with(inputs: &[CalcInput], o: &CalcOptions, compiled: bool) -> Result<Ra
         }
         gt_check = sources[0].geo_transform();
         (width, height) = (sources[0].raster.cols, sources[0].raster.rows);
+    }
+
+    // Pixel sizes may differ within the tolerance above, and the aligned rasters then have different
+    // numbers of pixels.
+    if let Some(i) = sources.iter().position(|s| (s.raster.cols, s.raster.rows) != (width, height)) {
+        let (s, name) = (&sources[i].raster, &inputs[i].name);
+        return Err(Error::InvalidArgument(format!(
+            "input '{name}' is {} x {} pixels over the requested extent, not {width} x {height} as the first input: their pixel sizes differ",
+            s.cols, s.rows
+        )));
     }
 
     // The output type and nodata value.
@@ -762,6 +772,22 @@ mod tests {
     }
 
     /// An off-window input is aligned to fill pixels, as in GDAL 3.13.3 gdal_calc.
+    /// Pixel sizes that differ within the tolerance give aligned rasters of different widths: an
+    /// error (it panicked, or read the pixels of another row or band).
+    #[test]
+    fn aligned_inputs_of_different_sizes_are_an_error() {
+        let ds = |size: f64, x0: f64| {
+            let grid = Grid { width: 2000, height: 1, geo_transform: [x0, size, 0.0, 0.0, 0.0, -size] };
+            build_raster_data(grid, RasterData::U8(vec![1; 2000]), 1, None, &crate::crs::SpatialRef::default()).unwrap()
+        };
+        let (a, b) = (ds(1.0e-5, 0.0), ds(1.05e-5, 0.01));
+        let o = CalcOptions { calc: vec!["A + B".into()], extent: CalcExtent::Union, ..Default::default() };
+        for f in [calc, calc_interpreted] {
+            let e = f(&[input("A", &a), input("B", &b)], &o).unwrap_err().to_string();
+            assert!(e.contains("their pixel sizes differ"), "{e}");
+        }
+    }
+
     #[test]
     fn projwin_keeps_fill_for_nonintersecting_inputs() {
         for nodata in [None, Some(-99.0)] {

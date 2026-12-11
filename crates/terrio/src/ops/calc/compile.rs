@@ -6,7 +6,8 @@
 // No code is translated from these sources.
 
 //! A compiler of [`Expr`]essions to typed programs over blocks of pixels, with the results of
-//! the [`eval`](super::eval) interpreter, bit for bit.
+//! the [`eval`](super::eval) interpreter: the same bits, except that which sign and payload a NaN
+//! has after arithmetic on NaNs is not specified by Rust, in either engine.
 //!
 //! The interpreter evaluates an expression node by node over whole chunks of `i128` or `f64`
 //! values. A compiled [`Program`] instead holds one instruction per distinct node (common
@@ -30,6 +31,7 @@
 //! (negative exponents are an error), `round` with negative decimals of integers (which can
 //! overflow), a Python integer outside `int64` converted to `int64` (which the interpreter keeps
 //! out of range), and the unary operators on a constant (never needed, as constants are folded).
+//! It also declines expressions of more than [`MAX_NODES`] nodes.
 
 use super::eval::{self, Arr, DType, Data, Evaluator, Fbin, Fl, Val};
 use super::expr::{BinOp, CmpOp, Expr, UnaryOp};
@@ -38,6 +40,11 @@ use std::collections::HashMap;
 
 /// Values in a block: each instruction makes one block of this many values (or fewer, at the end).
 pub(crate) const BLOCK: usize = 4096;
+
+/// The most nodes of an expression that is compiled. It bounds the recursion of the compiler, which
+/// runs on the caller's stack, and the registers of a program (a block of values per instruction and
+/// thread).
+const MAX_NODES: usize = 256;
 
 /// A register: the index of the instruction that writes it.
 type Reg = usize;
@@ -863,6 +870,9 @@ const FUNCTIONS: &[&str] = &[
 /// blending with the output nodata value `out_nodata`, or returns `None` when the interpreter must
 /// evaluate it (see the module's documentation).
 pub(crate) fn compile(expr: &Expr, inputs: &[Input], out_nodata: Option<&Val>) -> Option<Program> {
+    if expr.has_more_nodes_than(MAX_NODES) {
+        return None;
+    }
     let mut b = Builder { nodes: Vec::new(), cse: HashMap::new(), inputs };
     // An output pixel is nodata when any input pixel is its band's nodata value.
     let mut mask: Option<V> = None;
@@ -1690,8 +1700,9 @@ impl Program {
 pub(super) mod tests {
     //! Compiled expressions against the interpreter: random expressions over random inputs of
     //! every data type (with nodata values, NaN, infinities and the ends of each type's range),
-    //! then each typing rule on its own. Every comparison is of the bits of every output pixel,
-    //! the output type and the nodata value; an error must be the same error.
+    //! then each typing rule on its own. Every comparison is of the bits of every output pixel
+    //! (any NaN equal to any other), the output type and the nodata value; an error must be the
+    //! same error.
 
     use super::super::{CalcInput, CalcNodata, CalcOptions, calc_with};
     use crate::ops::{Grid, build_raster_data};
@@ -1822,7 +1833,8 @@ pub(super) mod tests {
         build_raster_data(grid, data, 1, nodata, &crate::crs::SpatialRef::default()).unwrap()
     }
 
-    /// The bits of every pixel.
+    /// The bits of every pixel, the same for every NaN: Rust does not specify the sign and payload
+    /// of the NaN that arithmetic on NaNs gives.
     fn bits(d: &RasterData) -> Vec<u64> {
         match d {
             RasterData::U8(v) => v.iter().map(|x| *x as u64).collect(),
@@ -1833,8 +1845,8 @@ pub(super) mod tests {
             RasterData::I32(v) => v.iter().map(|x| *x as u64).collect(),
             RasterData::U64(v) => v.clone(),
             RasterData::I64(v) => v.iter().map(|x| *x as u64).collect(),
-            RasterData::F32(v) => v.iter().map(|x| x.to_bits() as u64).collect(),
-            RasterData::F64(v) => v.iter().map(|x| x.to_bits()).collect(),
+            RasterData::F32(v) => v.iter().map(|x| if x.is_nan() { f32::NAN } else { *x }.to_bits() as u64).collect(),
+            RasterData::F64(v) => v.iter().map(|x| if x.is_nan() { f64::NAN } else { *x }.to_bits()).collect(),
         }
     }
 
@@ -1987,8 +1999,15 @@ pub(super) mod tests {
             7 => format!("({a} {} {b})", rng.pick(&["and", "or"])),
             8 => format!("where({a}, {b}, {c})"),
             9 => format!("clip({a}, {b}, {c})"),
-            10 => format!("{}({a})", rng.pick(&UN)),
-            11 => format!("{}({a}, {b})", rng.pick(&BIN_FN)),
+            // `signbit` and `copysign` read the sign of a NaN, which is not specified: not of NaNs.
+            10 => match *rng.pick(&UN) {
+                "signbit" => format!("signbit(where(isnan({a}), 0, {a}))"),
+                f => format!("{f}({a})"),
+            },
+            11 => match *rng.pick(&BIN_FN) {
+                "copysign" => format!("copysign({a}, where(isnan({b}), 0, {b}))"),
+                f => format!("{f}({a}, {b})"),
+            },
             12 => match rng.below(4) {
                 0 => format!("{a}.astype({})", rng.pick(&TYPE_NAMES)),
                 1 => format!("{}({a})", rng.pick(&TYPE_NAMES[1..])),
@@ -2162,8 +2181,77 @@ pub(super) mod tests {
         let e = Expr::parse("where(where((A - B) > 0.5, A - B, 0) > 2.0, 3, where(where((A - B) > 0.5, A - B, 0) > 1.0, 2, 1))").unwrap();
         let inputs = ["A", "B"].map(|n| super::Input { name: n.into(), dt: super::DType::F32, nodata: None });
         let p = super::compile(&e, &inputs, None).unwrap();
-        // A, B, A - B, > 0.5, where, > 2.0, > 1.0, the inner and outer wheres, and the cast
-        // to the output... no node twice.
+        // A, B, A - B, > 0.5, where, > 2.0, > 1.0, and the inner and outer wheres: no node twice.
         assert!(p.nodes.len() <= 10, "{:?}", p.nodes);
+    }
+
+    /// Rasters of several parallel parts, and one whose last chunk has one pixel (evaluated by the
+    /// interpreter, where an array of one pixel is a number).
+    #[test]
+    fn large_rasters_match_the_interpreter() {
+        let mut rng = Rng(7);
+        let o = |calc: &str| CalcOptions { calc: vec![calc.into()], ..Default::default() };
+        let (a, b) = (raster(&mut rng, DataType::F32, 1021, 771, true), raster(&mut rng, DataType::I16, 1021, 771, true));
+        let inputs = [input("A", &a), input("B", &b)];
+        assert!(check(&inputs, &o("where(A > B, A - B, B / 7)")));
+        let mut values: Vec<f32> = (0..262_145).map(|i| (i % 97) as f32).collect();
+        let grid = Grid { width: 1, height: values.len(), geo_transform: [0.0, 1.0, 0.0, 0.0, 0.0, -1.0] };
+        let a = build_raster_data(grid, RasterData::F32(values.clone()), 1, None, &Default::default()).unwrap();
+        *values.last_mut().unwrap() = 0.5;
+        let b = build_raster_data(grid, RasterData::F32(values), 1, None, &Default::default()).unwrap();
+        assert!(!check(&[input("A", &a), input("B", &b)], &o("A ** B")));
+    }
+
+    /// Every band of one input, each with its own nodata value, with a band of another.
+    #[test]
+    fn all_bands_match_the_interpreter() {
+        let mut rng = Rng(11);
+        let (w, h) = (67, 70);
+        for dt in [DataType::U8, DataType::I16, DataType::F32] {
+            let grid = Grid { width: w, height: h, geo_transform: [0.0, 1.0, 0.0, h as f64, 0.0, -1.0] };
+            let mut a = build_raster_data(grid, pixels(&mut rng, dt, 3 * w * h), 3, None, &Default::default()).unwrap();
+            a.band_nodata = vec![Some(0.0), Some(7.0), None];
+            let b = raster(&mut rng, DataType::U16, w, h, true);
+            for calc in ["A + B", "where(A > 2, A, B)"] {
+                let o = CalcOptions { calc: vec![calc.into()], all_bands: Some("A".into()), ..Default::default() };
+                assert!(check(&[input("A", &a), input("B", &b)], &o));
+            }
+        }
+    }
+
+    /// Inputs named as constants, functions and data types.
+    #[test]
+    fn inputs_named_as_constants_functions_and_types_match_the_interpreter() {
+        let mut rng = Rng(13);
+        let (a, b) = (raster(&mut rng, DataType::I16, 67, 70, false), raster(&mut rng, DataType::F32, 67, 70, true));
+        for (name, calc) in
+            [("e", "e + pi"), ("pi", "pi * e"), ("int8", "B.astype(int8) + int8"), ("sqrt", "sqrt(sqrt) + B"), ("nan", "nan > 0")]
+        {
+            check(&[input(name, &a), input("B", &b)], &CalcOptions { calc: vec![calc.into()], ..Default::default() });
+        }
+    }
+
+    /// The compiler runs on the caller's stack: an expression nested as deeply as the parser allows
+    /// (parentheses around chains of 64 operators) is evaluated from a thread with a small one.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn large_expressions_are_left_to_the_interpreter() {
+        use super::super::expr::Expr;
+        let compiled = |terms: usize| {
+            let e = Expr::parse(&vec!["A"; terms].join(" or ")).unwrap();
+            super::compile(&e, &[super::Input { name: "A".into(), dt: super::DType::U8, nodata: None }], None).is_some()
+        };
+        assert!(compiled(super::MAX_NODES - 1) && !compiled(super::MAX_NODES));
+        // 120 nested additions (241 nodes) compile; the 2016 of the deepest expression do not.
+        let nested = |outer: usize| (64 - outer..64).rev().fold("A".to_string(), |s, d| format!("({s}{})", "+A".repeat(63 - d)));
+        let run = move || {
+            let mut rng = Rng(17);
+            let a = raster(&mut rng, DataType::U8, 67, 70, false);
+            let o = CalcOptions { calc: vec![nested(16)], ..Default::default() };
+            assert!(check(&[input("A", &a)], &o));
+            let deep = Expr::parse(&nested(64)).unwrap();
+            assert!(super::compile(&deep, &[super::Input { name: "A".into(), dt: super::DType::U8, nodata: None }], None).is_none());
+        };
+        std::thread::Builder::new().stack_size(1 << 20).spawn(run).unwrap().join().unwrap();
     }
 }

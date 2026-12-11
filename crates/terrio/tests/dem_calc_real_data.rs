@@ -131,7 +131,7 @@ fn calc_like_gdal_calc() {
     check(&out, 3878637218142617600, DataType::I16, Some(-32768.0), &[-807.0]);
 }
 
-/// The bits of every pixel.
+/// The bits of every pixel, the same for every NaN.
 fn pixel_bits(ds: &RasterDataset) -> Vec<u64> {
     use terrio::raster::RasterData;
     match &ds.raster.data {
@@ -143,12 +143,12 @@ fn pixel_bits(ds: &RasterDataset) -> Vec<u64> {
         RasterData::I32(v) => v.iter().map(|x| *x as u64).collect(),
         RasterData::U64(v) => v.clone(),
         RasterData::I64(v) => v.iter().map(|x| *x as u64).collect(),
-        RasterData::F32(v) => v.iter().map(|x| x.to_bits() as u64).collect(),
-        RasterData::F64(v) => v.iter().map(|x| x.to_bits()).collect(),
+        RasterData::F32(v) => v.iter().map(|x| if x.is_nan() { f32::NAN } else { *x }.to_bits() as u64).collect(),
+        RasterData::F64(v) => v.iter().map(|x| if x.is_nan() { f64::NAN } else { *x }.to_bits()).collect(),
     }
 }
 
-/// Compiled expressions give the interpreter's outputs, bit for bit, on real imagery and DEMs:
+/// Compiled expressions give the interpreter's outputs, bit for bit (any NaN equal to any other), on real imagery and DEMs:
 /// band arithmetic of a Landsat scene (Byte bands) and thresholds of DEMs (Int16 with nodata,
 /// Float32), each with the default and explicit output types.
 #[test]
@@ -171,7 +171,7 @@ fn compiled_calc_matches_the_interpreter() {
         for (expr, ty) in [
             ("where(A > 2000, A / 7, -A)", None),
             ("where(A > 500, A - 500, 0)", None),
-            ("(A > 250) + (A > 500) + (A > 1000)", Some(DataType::U8)),
+            ("(A > 250) * 1 + (A > 500) * 1 + (A > 1000) * 1", Some(DataType::U8)),
             ("round(A * 3.28084, 1)", Some(DataType::F32)),
             ("clip((A - 100) / 10, 0, 254)", Some(DataType::U8)),
             ("A ** 2 % 1000 - log1p(abs(A))", None),

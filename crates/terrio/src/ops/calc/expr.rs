@@ -482,6 +482,32 @@ impl Expr {
         out
     }
 
+    /// Whether the expression has more than `most` nodes, counted without recursion.
+    pub(super) fn has_more_nodes_than(&self, most: usize) -> bool {
+        let (mut stack, mut nodes) = (vec![self], 0);
+        while let Some(e) = stack.pop() {
+            nodes += 1;
+            if nodes > most {
+                return true;
+            }
+            match e {
+                Expr::Unary(_, e) | Expr::Not(e) => stack.push(e),
+                Expr::Binary(_, a, b) => stack.extend([&**a, &**b]),
+                Expr::Compare(a, rest) => {
+                    stack.push(a);
+                    stack.extend(rest.iter().map(|(_, e)| e));
+                }
+                Expr::And(v) | Expr::Or(v) => stack.extend(v),
+                Expr::Call(_, args, kwargs) => {
+                    stack.extend(args);
+                    stack.extend(kwargs.iter().map(|(_, e)| e));
+                }
+                Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Name(_) => {}
+            }
+        }
+        false
+    }
+
     fn collect_names(&self, out: &mut Vec<String>) {
         match self {
             Expr::Name(n) => {

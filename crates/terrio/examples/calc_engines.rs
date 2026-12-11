@@ -3,7 +3,7 @@
 
 //! Times `ops::calc::calc` (compiled expressions) against `ops::calc::calc_interpreted` (the
 //! reference interpreter) on the same inputs, and checks that their outputs are identical: the
-//! output type, the nodata value and the bits of every pixel.
+//! output type, the nodata value and the bits of every pixel (any NaN equal to any other).
 //!
 //! Run `cargo run -p terrio --release --example calc_engines -- [OPTIONS]`:
 //!
@@ -30,7 +30,7 @@ fn synthetic(size: usize, dt: DataType, nodata: f64, f: impl Fn(usize, usize) ->
     RasterDataset::new(Raster::from_data(cfg, values).expect("synthetic raster"), true)
 }
 
-/// The bits of every pixel.
+/// The bits of every pixel, the same for every NaN.
 fn bits(d: &RasterData) -> Vec<u64> {
     match d {
         RasterData::U8(v) => v.iter().map(|x| *x as u64).collect(),
@@ -41,8 +41,8 @@ fn bits(d: &RasterData) -> Vec<u64> {
         RasterData::I32(v) => v.iter().map(|x| *x as u64).collect(),
         RasterData::U64(v) => v.clone(),
         RasterData::I64(v) => v.iter().map(|x| *x as u64).collect(),
-        RasterData::F32(v) => v.iter().map(|x| x.to_bits() as u64).collect(),
-        RasterData::F64(v) => v.iter().map(|x| x.to_bits()).collect(),
+        RasterData::F32(v) => v.iter().map(|x| if x.is_nan() { f32::NAN } else { *x }.to_bits() as u64).collect(),
+        RasterData::F64(v) => v.iter().map(|x| if x.is_nan() { f64::NAN } else { *x }.to_bits()).collect(),
     }
 }
 
@@ -88,7 +88,7 @@ fn main() {
         let mut value = || args.next().unwrap_or_else(|| panic!("{a} needs a value"));
         match a.as_str() {
             "--size" => size = value().parse().expect("--size N"),
-            "--runs" => runs = value().parse().expect("--runs R"),
+            "--runs" => runs = value().parse::<usize>().expect("--runs R").max(1),
             "--threads" => terrio::set_max_threads(value().parse().expect("--threads T")).expect("thread limit"),
             "--multiband" => multiband = Some(value()),
             "--dem" => dem = Some(value()),
@@ -124,7 +124,7 @@ fn main() {
     );
     case("synthetic u16 NDVI", &rn, "(B.astype(float32) - A) / (B.astype(float32) + A)", Some(DataType::F32), runs);
     case("synthetic f32 DEM threshold", a, "where(A > 1500, A - 1500, 0)", None, runs);
-    case("synthetic f32 DEM classes", a, "(A > 1000) + (A > 1500) + (A > 2000)", Some(DataType::U8), runs);
+    case("synthetic f32 DEM classes", a, "(A > 1000) * 1 + (A > 1500) * 1 + (A > 2000) * 1", Some(DataType::U8), runs);
 
     let bands = |rn: &[CalcInput]| {
         case("multiband NDVI (float32)", rn, "(N.astype(float32) - R) / (N.astype(float32) + R)", Some(DataType::F32), runs);
@@ -164,7 +164,7 @@ fn main() {
         describe(&p, &ds);
         let a = [CalcInput { name: "A".into(), ds: &ds, band: 1 }];
         case("DEM threshold", &a, "where(A > 500, A - 500, 0)", None, runs);
-        case("DEM classes", &a, "(A > 250) + (A > 500) + (A > 1000)", Some(DataType::U8), runs);
+        case("DEM classes", &a, "(A > 250) * 1 + (A > 500) * 1 + (A > 1000) * 1", Some(DataType::U8), runs);
         case("DEM feet, rounded", &a, "round(A * 3.28084, 1)", Some(DataType::F32), runs);
         case("DEM scaled to bytes", &a, "clip((A - 100) / 10, 0, 254)", Some(DataType::U8), runs);
     }

@@ -148,7 +148,7 @@ impl DType {
 }
 
 /// NumPy's promotion of two types.
-pub(super) fn promote(a: DType, b: DType) -> DType {
+fn promote(a: DType, b: DType) -> DType {
     use DType::*;
     if a == b {
         return a;
@@ -266,7 +266,7 @@ impl Arr {
 }
 
 /// Wraps an integer around to an integer type's range.
-pub(super) fn wrap(v: i128, dt: DType) -> i128 {
+fn wrap(v: i128, dt: DType) -> i128 {
     match dt {
         DType::Bool => (v != 0) as i128,
         DType::U8 => v as u8 as i128,
@@ -925,7 +925,7 @@ fn logical(vals: &[Val], f: impl Fn(&[bool]) -> bool) -> Result<Val> {
 }
 
 /// The value of a named constant.
-pub(super) fn constant(name: &str) -> Option<Val> {
+fn constant(name: &str) -> Option<Val> {
     Some(match name {
         "pi" => Val::Float(std::f64::consts::PI),
         "e" => Val::Float(std::f64::consts::E),
