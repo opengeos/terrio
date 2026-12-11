@@ -147,9 +147,9 @@ fn canonical_driver_name(name: &str) -> String {
     terrio::formats::canonical_driver_name(name)
 }
 
-/// What a dataset's name and first bytes say its format is, as the allow-list judges it:
+/// What a dataset's name and content say its format is, as the allow-list judges it:
 /// `(by_name, by_content)`. Not `terrio.identify`, which is format identification
-/// (`inspection.rs`). The first bytes are read without the GIL.
+/// (`inspection.rs`). The content is read without the GIL.
 #[pyfunction]
 fn identify_drivers(py: Python<'_>, path: &str) -> PyResult<(Vec<String>, Option<String>)> {
     let id = py.detach_result(|| Ok(terrio::formats::identify(path))).py()?;

@@ -231,6 +231,17 @@ check formatted Python exception chains and native sidecar/directory failures
 for private extraction paths. Named malformed CRS and MIF-header refusals remain
 terminal under the optional GDAL fallback.
 
+The Python tests of `driver=` lists include a derived one,
+`test_a_driver_list_takes_a_dataset_only_for_the_driver_it_opens_with`: it gives each raster
+dataset terrio writes (a file with the files beside it, or a directory) and an ERDAS Imagine file
+the name of every raster driver, as local files and as zip archive members, and checks that
+`terrio.check_drivers(path, [driver])` lets a dataset through only when
+`DatasetReader(path, driver=[driver])` and `terrio.open_raster` open it with that driver. The
+check knows the formats the readers find whatever the name: an Imagine file by its header, an
+ENVI or EHdr data file by the header beside it, an SRTM tile by its name and size and a Zarr
+store by its metadata files, in an archive's member as in the copy the readers extract. The
+native regressions are `cargo test -p terrio --lib -- a_format_a_reader_takes_whatever_its_name_is_identified_by_its_content an_archive_member_is_identified_as_its_extracted_copy_is`.
+
 `python/tests/test_diagnostic_url_safety.py` uses a loopback range server and fake
 credentials to check exceptions, multilayer warnings, notebook display logs, and
 CLI stderr. It checks custom authentication parameter names as well as signed URL
