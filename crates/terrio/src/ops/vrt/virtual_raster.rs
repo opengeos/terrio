@@ -2662,15 +2662,20 @@ impl Reader {
         let area = |(_, key, _, c): &(usize, (bool, String), &VrtSource, super::PlainCopy)| -> Area {
             (key.clone(), c.src, c.cols, c.dst_rows.len())
         };
-        // (the window, its source, the bands read)
+        // (the window, its source, the bands read), and each copy's read
         let mut reads: Vec<(Area, &VrtSource, Vec<usize>)> = Vec::new();
+        let mut read_of = HashMap::new();
+        let mut copy_reads = Vec::with_capacity(copies.len());
         for c in &copies {
             let a = area(c);
-            match reads.iter_mut().find(|(r, ..)| *r == a) {
-                Some((.., b)) if b.contains(&c.2.band) => {}
-                Some((.., b)) => b.push(c.2.band),
-                None => reads.push((a, c.2, vec![c.2.band])),
+            let r = *read_of.entry(a.clone()).or_insert_with(|| {
+                reads.push((a, c.2, Vec::new()));
+                reads.len() - 1
+            });
+            if !reads[r].2.contains(&c.2.band) {
+                reads[r].2.push(c.2.band);
             }
+            copy_reads.push(r);
         }
         let read_bytes = reads.iter().try_fold(0usize, |t, ((_, _, cols, rows), _, b)| {
             cols.checked_mul(*rows)?.checked_mul(b.len())?.checked_mul(size)?.checked_add(t)
@@ -2704,10 +2709,13 @@ impl Reader {
                 Err(e) if e.is_resource_refusal() => return Ok(None),
                 Err(e) => return Err(e),
             }
+            // A read may leave caches behind (a PNG's strips): the general path counts them
+            // before each source.
+            if check_working_set(peak.and_then(|b| b.checked_add(self.sources_retained()))).is_err() {
+                return Ok(None);
+            }
         }
-        for c in &copies {
-            let a = area(c);
-            let r = reads.iter().position(|(r, ..)| *r == a).expect("each copy's window is read");
+        for (c, &r) in copies.iter().zip(&copy_reads) {
             let plane = reads[r].2.iter().position(|&b| b == c.2.band).expect("each copy's band is read");
             let super::PlainCopy { dst_x, cols, ref dst_rows, .. } = c.3;
             let (o, rows) = (c.0 * n, dst_rows.len());
@@ -4447,6 +4455,50 @@ mod tests {
         let (plain, composited) = plain_and_composited(&mut reader, &doc, Window::full(4, 3), &[1, 2]);
         assert!(plain.is_none());
         assert_eq!(composited.to_f64_vec(), values);
+    }
+
+    /// Sources whose reads leave caches behind (a PNG's strips) grow what the reader retains while
+    /// the plain copy holds its reads: past the working set it leaves the read to the composited
+    /// path, which checks before each source.
+    #[test]
+    fn plain_copies_count_what_their_reads_retain() {
+        struct Retaining(crate::RasterDataset, usize);
+        impl WindowSource for Retaining {
+            fn overviews(&self) -> Vec<(usize, usize)> {
+                Vec::new()
+            }
+            fn reads_by_window(&self) -> bool {
+                true
+            }
+            fn retained_bytes(&self) -> usize {
+                self.1
+            }
+            fn release_retained(&mut self) {
+                self.1 = 0;
+            }
+            fn read(&mut self, _level: usize, window: Window, bands: &[usize]) -> Result<RasterData> {
+                self.1 += 200;
+                Ok(crate::cog::cut(&self.0.raster, window, bands))
+            }
+        }
+        let tile = || {
+            let grid = Grid { width: 4, height: 3, geo_transform: [0., 1., 0., 3., 0., -1.] };
+            let dataset =
+                crate::ops::build_raster_data(grid, RasterData::F64((0..12).map(f64::from).collect()), 1, None, &Default::default())
+                    .unwrap();
+            let header = crate::ops::raster_header(grid, DataType::F64, 1, None, &Default::default()).unwrap();
+            LazyRaster::from_source(header, Box::new(Retaining(dataset, 0)))
+        };
+        let band = format!(
+            "<VRTRasterBand dataType=\"Float64\" band=\"1\">{}{}</VRTRasterBand>",
+            rect_source("SimpleSource", "a.tif", 1, [0, 0, 4, 3], [0, 0, 4, 3]),
+            rect_source("SimpleSource", "b.tif", 1, [0, 0, 4, 3], [4, 0, 4, 3])
+        );
+        let (doc, mut reader) = supplied_reader(&vrt(8, 3, &[band]), vec![("a.tif", tile()), ("b.tif", tile())]);
+        // The output and the two reads take 192 + 192 bytes; the reads then retain 400 more.
+        let _limit = TestWorkingSetLimit::set(500);
+        let read = reader.read_plain_copies(&doc, Window::full(8, 3), &[1], (8, 3), DataType::F64).unwrap();
+        assert!(read.is_none());
     }
 
     #[test]
