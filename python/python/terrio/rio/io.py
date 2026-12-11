@@ -41,8 +41,9 @@ import numpy as np
 from affine import Affine
 
 from terrio import _terrio
+from terrio._cancel import _check_cancelled
 from terrio._terrio import _redact_diagnostic_location as _redact
-from terrio.errors import ResourceLimitError, TerrioError, TerrioIOError
+from terrio.errors import CancelledError, ResourceLimitError, TerrioError, TerrioIOError
 from terrio.rio import _tiff
 from terrio.rio._resample import gdal_cast, is_nodata, raster_io
 from terrio.rio.coords import BoundingBox
@@ -1446,7 +1447,7 @@ class DatasetReader(DatasetBase):
         raster: _terrio.Raster | _OverviewRaster
         try:
             raster = _terrio.open_raster(self._path, lazy=True)
-        except ResourceLimitError:
+        except (ResourceLimitError, CancelledError):
             raise
         except Exception as err:
             raise _to_error(err, self.name) from err
@@ -1612,12 +1613,13 @@ class DatasetReader(DatasetBase):
             RasterioIOError: If the read fails.
         """
         self._check_open()
+        _check_cancelled()
         try:
             options = {"out_dtype": out_dtype} if out_dtype is not None else {}
             return np.asarray(
                 self._raster.read(list(bands), window=window, overview=level, **options)
             )
-        except ResourceLimitError:
+        except (ResourceLimitError, CancelledError):
             raise
         except Exception as err:
             raise RasterioIOError(f"Read failed: {err}") from err
@@ -1651,7 +1653,7 @@ class DatasetReader(DatasetBase):
             _check_buffer(self.count, height, width, 16)
             try:
                 return np.asarray(self._raster.read(None, window=region, out_dtype="complex128"))
-            except ResourceLimitError:
+            except (ResourceLimitError, CancelledError):
                 raise
             except Exception as err:
                 raise RasterioIOError(f"Read failed: {err}") from err
@@ -1678,11 +1680,12 @@ class DatasetReader(DatasetBase):
             RasterioIOError: If the read fails.
         """
         self._check_open()
+        _check_cancelled()
         try:
             got = self._raster.read_sampled(
                 list(bands), cols.tolist(), rows.tolist(), overview=level
             )
-        except ResourceLimitError:
+        except (ResourceLimitError, CancelledError):
             raise
         except Exception as err:
             raise RasterioIOError(f"Read failed: {err}") from err
@@ -1748,7 +1751,7 @@ class DatasetReader(DatasetBase):
         if core is not None:
             try:
                 return np.asarray(self._raster.read_resampled(band=list(indexes), **core))
-            except ResourceLimitError:
+            except (ResourceLimitError, CancelledError):
                 raise
             except Exception as err:
                 raise RasterioIOError(f"Read failed: {err}") from err
@@ -1950,7 +1953,7 @@ class DatasetReader(DatasetBase):
             # A mask that fails to read raises as pixels that fail to read do (`_read_level`).
             try:
                 m = raster.read_mask(window=w, overview=level)
-            except ResourceLimitError:
+            except (ResourceLimitError, CancelledError):
                 raise
             except Exception as err:
                 raise RasterioIOError(f"Read failed: {err}") from err
@@ -1968,7 +1971,7 @@ class DatasetReader(DatasetBase):
             # The per-dataset mask is every band's mask band: band 1's, from its own overviews.
             try:
                 return np.asarray(raster.read_resampled_masks(band=1, **core))
-            except ResourceLimitError:
+            except (ResourceLimitError, CancelledError):
                 raise
             except Exception as err:
                 raise RasterioIOError(f"Read failed: {err}") from err
@@ -2071,6 +2074,7 @@ class DatasetReader(DatasetBase):
             RasterioIOError: If the read otherwise fails.
         """
         self._readable()
+        _check_cancelled()
         idx, return2d, win, win_shape = self._prepare(indexes, window, boundless)
         if return2d and out is not None and out.ndim == 2:
             out = out[np.newaxis]
@@ -2272,6 +2276,7 @@ class DatasetReader(DatasetBase):
             RasterioIOError: If a mask, or the pixels it is computed from, cannot be read.
         """
         self._readable()
+        _check_cancelled()
         idx, return2d, win, win_shape = self._prepare(indexes, window, boundless)
         if return2d and out is not None and out.ndim == 2:
             out = out[np.newaxis]
@@ -3036,7 +3041,7 @@ class DatasetWriter(DatasetReader):
                     )
             else:
                 self._data = np.asarray(raster.read(**read_options))
-        except ResourceLimitError:
+        except (ResourceLimitError, CancelledError):
             self._release_spill()
             raise
         except Exception as err:
@@ -3607,7 +3612,7 @@ class DatasetWriter(DatasetReader):
                     tags,
                     complex_dtype=getattr(self, "_complex_sample", None),
                 )
-            except ResourceLimitError:
+            except (ResourceLimitError, CancelledError):
                 raise
             except Exception as err:
                 raise RasterioIOError(f"Write failed: {err}") from err
@@ -3704,7 +3709,9 @@ class DatasetWriter(DatasetReader):
                 for leftover in (tmp, msk_tmp):
                     if leftover and os.path.exists(leftover):
                         os.remove(leftover)
-                if not isinstance(err, Exception) or isinstance(err, ResourceLimitError):
+                if not isinstance(err, Exception) or isinstance(
+                    err, (ResourceLimitError, CancelledError)
+                ):
                     raise
                 raise RasterioIOError(f"Write failed: {err}") from err
             self._dirty = False
@@ -3727,7 +3734,7 @@ class DatasetWriter(DatasetReader):
             for leftover in (tmp, msk_tmp):
                 if leftover and os.path.exists(leftover):
                     os.remove(leftover)
-            if isinstance(err, ResourceLimitError):
+            if isinstance(err, (ResourceLimitError, CancelledError)):
                 raise
             raise RasterioIOError(f"Write failed: {err}") from err
         self._dirty = False

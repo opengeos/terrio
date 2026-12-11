@@ -1870,6 +1870,23 @@ def warped_vrt_type(
 def _check_sum_window(pixels: int, pixel_bytes: int) -> None: ...
 def _window_converts(src: str, work: str) -> bool: ...
 @final
+@final
+class CancelToken:
+    def __new__(cls) -> CancelToken: ...
+    def cancel(self) -> None: ...
+    @property
+    def cancelled(self) -> bool: ...
+
+@final
+class _CancelScope:
+    def __new__(
+        cls,
+        token: CancelToken,
+        remaining_secs: float | None = None,
+        parent: _CancelScope | None = None,
+    ) -> _CancelScope: ...
+    def is_cancelled(self) -> bool: ...
+
 class RegionWarp:
     def __new__(
         cls,
@@ -1906,6 +1923,8 @@ class RegionWarp:
         init: float = 0.0,
         padded_scale: bool = False,
         src_nodata: Sequence[float | None] | None = None,
+        *,
+        progress: Callable[[float], object] | None = None,
     ) -> tuple[NDArray[Any], NDArray[np.bool_]]: ...
     def _warp_from(
         self,
@@ -1920,6 +1939,8 @@ class RegionWarp:
         alpha: int | None = None,
         dataset_mask: bool = False,
         src_nodata: Sequence[float | None] | None = None,
+        *,
+        progress: Callable[[float], object] | None = None,
     ) -> tuple[NDArray[Any], NDArray[np.bool_]]: ...
 
 @final

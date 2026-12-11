@@ -314,6 +314,7 @@ pub mod tiles;
 pub mod vector;
 mod zstandard;
 
+pub mod cancel;
 pub mod catalog;
 pub mod check;
 /// In-memory raster data model: pixel storage, georeferencing, CRS records and raster errors.
@@ -333,6 +334,7 @@ pub mod xlsx {
     };
 }
 
+pub use cancel::{CancelToken, Cancellation};
 pub use cog::{LazyRaster, TiffReadLimits, Window, WindowOptions, open_raster_by_window, open_raster_lazy};
 pub use cog_validate::{
     CogValidation, CogValidationOptions, CogValidationProfile, gdal_infers_cog_layout, validate_cog, validate_cog_bytes,

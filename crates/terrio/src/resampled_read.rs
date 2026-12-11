@@ -26,6 +26,7 @@
 //! or with the kernels of `RasterIOResampled` ([`ResampledRead`]), invalid pixels weighted as
 //! GDAL's mask bands weight them.
 
+use crate::cancel::Cancellation;
 use crate::cog::{MAX_PREFETCH_CHUNKS, read_bands};
 use crate::dataset::fallible;
 use crate::drivers::gdal_overview::{BandResampling, Method, ResampledRead, Sample, nbits_max};
@@ -197,6 +198,7 @@ struct Read {
     fixed: Option<Option<usize>>,
     window_sampling: WindowSampling,
     working_type: Option<DataType>,
+    cancel: Option<Cancellation>,
 }
 
 impl Read {
@@ -262,6 +264,15 @@ impl LazyRaster {
         self.read_resampled_with_sampling(options, WindowSampling::Fractional)
     }
 
+    /// Reads as [`LazyRaster::read_resampled`], stopping when `cancel` fires.
+    ///
+    /// # Errors
+    ///
+    /// As [`LazyRaster::read_resampled`], or [`Error::Cancelled`] when cancelled.
+    pub fn read_resampled_with_cancel(&mut self, options: &ResampledReadOptions, cancel: Option<&Cancellation>) -> Result<RasterDataset> {
+        self.read_resampled_with_sampling_and_cancel(options, WindowSampling::Fractional, cancel)
+    }
+
     /// Reads as [`LazyRaster::read_resampled`] with the given [`WindowSampling`].
     ///
     /// # Errors
@@ -273,8 +284,22 @@ impl LazyRaster {
         options: &ResampledReadOptions,
         window_sampling: WindowSampling,
     ) -> Result<RasterDataset> {
+        self.read_resampled_with_sampling_and_cancel(options, window_sampling, None)
+    }
+
+    fn read_resampled_with_sampling_and_cancel(
+        &mut self,
+        options: &ResampledReadOptions,
+        window_sampling: WindowSampling,
+        cancel: Option<&Cancellation>,
+    ) -> Result<RasterDataset> {
+        let cancel = cancel.filter(|c| !c.is_empty());
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let _scope = self.enter_asset_read()?;
-        let read = self.check_resampled(options, window_sampling, true)?;
+        let mut read = self.check_resampled(options, window_sampling, true)?;
+        read.cancel = cancel.cloned();
         let kinds = self.mask_kinds(&read.bands);
         let data = self.resample_bands(&read, &kinds)?;
         self.resampled_dataset(&read, data)
@@ -304,6 +329,15 @@ impl LazyRaster {
         self.read_resampled_masks_with_sampling(options, WindowSampling::Fractional)
     }
 
+    /// Reads as [`LazyRaster::read_resampled_masks`], stopping when `cancel` fires.
+    ///
+    /// # Errors
+    ///
+    /// As [`LazyRaster::read_resampled_masks`], or [`Error::Cancelled`] when cancelled.
+    pub fn read_resampled_masks_with_cancel(&mut self, options: &ResampledReadOptions, cancel: Option<&Cancellation>) -> Result<Vec<u8>> {
+        self.read_resampled_masks_in_with_cancel(options, WindowSampling::Fractional, None, cancel)
+    }
+
     /// Reads as [`LazyRaster::read_resampled_masks`] with the given [`WindowSampling`].
     ///
     /// # Errors
@@ -323,8 +357,23 @@ impl LazyRaster {
         window_sampling: WindowSampling,
         window: Option<(usize, usize, usize, usize)>,
     ) -> Result<Vec<u8>> {
+        self.read_resampled_masks_in_with_cancel(options, window_sampling, window, None)
+    }
+
+    fn read_resampled_masks_in_with_cancel(
+        &mut self,
+        options: &ResampledReadOptions,
+        window_sampling: WindowSampling,
+        window: Option<(usize, usize, usize, usize)>,
+        cancel: Option<&Cancellation>,
+    ) -> Result<Vec<u8>> {
+        let cancel = cancel.filter(|c| !c.is_empty());
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let _scope = self.enter_asset_read()?;
         let mut read = self.check_resampled(options, window_sampling, false)?;
+        read.cancel = cancel.cloned();
         if let Some(window) = window {
             read.full.window = window;
         }
@@ -333,6 +382,9 @@ impl LazyRaster {
         // A nodata mask band reads its band band by band, as a read of that band alone does.
         let mut nodata = Vec::with_capacity(read.bands.len());
         for (k, &b) in read.bands.iter().enumerate() {
+            if let Some(c) = &read.cancel {
+                c.check()?;
+            }
             nodata.push(match kinds[k] {
                 MaskKind::Nodata => Some(self.resample_bands(&Read { bands: vec![b], ..read.clone() }, &kinds[k..k + 1])?),
                 _ => None,
@@ -358,6 +410,19 @@ impl LazyRaster {
         self.read_resampled_with_masks_and_sampling(options, WindowSampling::Fractional)
     }
 
+    /// Reads as [`LazyRaster::read_resampled_with_masks`], stopping when `cancel` fires.
+    ///
+    /// # Errors
+    ///
+    /// As [`LazyRaster::read_resampled_with_masks`], or [`Error::Cancelled`] when cancelled.
+    pub fn read_resampled_with_masks_and_cancel(
+        &mut self,
+        options: &ResampledReadOptions,
+        cancel: Option<&Cancellation>,
+    ) -> Result<(RasterDataset, Vec<u8>)> {
+        self.read_resampled_with_masks_and_sampling_and_cancel(options, WindowSampling::Fractional, cancel)
+    }
+
     /// Reads as [`LazyRaster::read_resampled_with_masks`] with the given [`WindowSampling`].
     ///
     /// # Errors
@@ -368,8 +433,22 @@ impl LazyRaster {
         options: &ResampledReadOptions,
         window_sampling: WindowSampling,
     ) -> Result<(RasterDataset, Vec<u8>)> {
+        self.read_resampled_with_masks_and_sampling_and_cancel(options, window_sampling, None)
+    }
+
+    fn read_resampled_with_masks_and_sampling_and_cancel(
+        &mut self,
+        options: &ResampledReadOptions,
+        window_sampling: WindowSampling,
+        cancel: Option<&Cancellation>,
+    ) -> Result<(RasterDataset, Vec<u8>)> {
+        let cancel = cancel.filter(|c| !c.is_empty());
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let _scope = self.enter_asset_read()?;
-        let read = self.check_resampled(options, window_sampling, false)?;
+        let mut read = self.check_resampled(options, window_sampling, false)?;
+        read.cancel = cancel.cloned();
         let kinds = self.read_mask_kinds(&read);
         self.check_resampled_mask_buffers(&read, &kinds, true)?;
         let data = self.resample_bands(&read, &kinds)?;
@@ -502,7 +581,7 @@ impl LazyRaster {
             OverviewSelection::None => Some(None),
             selection => fixed_level(selection, &self.overviews(), bw),
         };
-        Ok(Read { bands, full, buf: o.size, resampling: o.resampling, fixed, window_sampling, working_type: None })
+        Ok(Read { bands, full, buf: o.size, resampling: o.resampling, fixed, window_sampling, working_type: None, cancel: None })
     }
 
     /// The output masks and the buffers retained while producing them. All-valid masks
@@ -664,6 +743,9 @@ impl LazyRaster {
         let n = read.buf.0 * read.buf.1;
         let mut out: Option<RasterData> = None;
         for part in &parts {
+            if let Some(c) = &read.cancel {
+                c.check()?;
+            }
             let mut data = self.read_part(read, kinds, part)?;
             // A part of every band is the read: kept rather than copied.
             if out.is_none() && data.len() == read.bands.len() * n {
@@ -941,7 +1023,7 @@ impl LazyRaster {
                 if let Some(windows) = nearest_prefetch_windows(&cols, &rows, block) {
                     self.prefetch_windows(&windows, &options)?;
                 }
-                sample_by_blocks(&cols, &rows, block, &mut |w| Ok(self.read_window(w, &options)?.raster.data))
+                sample_by_blocks(&cols, &rows, block, read.cancel.as_ref(), &mut |w| Ok(self.read_window(w, &options)?.raster.data))
             }
             How::Kernel { dataset } => {
                 // Each paletted band averages its colors, as GDAL 3.13.3 does band by band.
@@ -985,7 +1067,7 @@ impl LazyRaster {
                 let working_type = read.working_type;
                 let source_bytes = self.band_data_type(bands[0]).size_bytes();
                 let sample_bytes = working_type.map_or(source_bytes, |dtype| source_bytes + dtype.size_bytes());
-                resample(&resampled, &nodata, maxima.as_deref(), &palettes, sample_bytes, &mut |w| {
+                resample(&resampled, &nodata, maxima.as_deref(), &palettes, sample_bytes, read.cancel.as_ref(), &mut |w| {
                     let mut data = self.read_window_for_resampling(w, &options)?;
                     let masks = self.weights(w, request.level, &bands, kinds, &nodata, &data)?;
                     if let Some(dtype) = working_type.filter(|&dtype| dtype != data.data_type()) {
@@ -1228,7 +1310,7 @@ impl LazyRaster {
             if let Some(windows) = nearest_prefetch_windows(&cols, &rows, block) {
                 prefetch(self, &windows)?;
             }
-            sample_by_blocks(&cols, &rows, block, &mut |w| Ok(RasterData::U8(read_mask(self, w)?)))?
+            sample_by_blocks(&cols, &rows, block, read.cancel.as_ref(), &mut |w| Ok(RasterData::U8(read_mask(self, w)?)))?
         } else {
             // check_resampled restricts Integer sampling to Nearest, the only mode that
             // can select own_level rather than a mask-overview index.
@@ -1236,7 +1318,7 @@ impl LazyRaster {
             self.prefetch_mask_band_window(Window::new(x, y, w, h), request.level)?;
             let max = self.mask_band_bits().and_then(|bits| nbits_max(u32::from(bits), DataType::U8));
             let resampled = resampled_read(read, request, false, block.0, max);
-            resample(&resampled, &[None], None, &[], 1, &mut |w| {
+            resample(&resampled, &[None], None, &[], 1, read.cancel.as_ref(), &mut |w| {
                 Ok((RasterData::U8(self.read_mask_band(w, request.level, sampling)?), vec![None]))
             })?
         };
@@ -1280,12 +1362,12 @@ impl LazyRaster {
             if let Some(windows) = nearest_prefetch_windows(&cols, &rows, block) {
                 self.prefetch_windows(&windows, &options)?;
             }
-            sample_by_blocks(&cols, &rows, block, &mut |w| rescaled(self, w))?
+            sample_by_blocks(&cols, &rows, block, read.cancel.as_ref(), &mut |w| rescaled(self, w))?
         } else {
             self.prefetch_window(Window::new(x, y, w, h), &options)?;
             let block_width = self.level_block_size(request.level).map_or(request.size.0, |b| b.0);
             let resampled = resampled_read(read, request, false, block_width, None);
-            resample(&resampled, &[None], None, &[], 1, &mut |w| Ok((rescaled(self, w)?, vec![None])))?
+            resample(&resampled, &[None], None, &[], 1, read.cancel.as_ref(), &mut |w| Ok((rescaled(self, w)?, vec![None])))?
         };
         Ok(alpha_mask(&data))
     }
@@ -1593,11 +1675,15 @@ fn sample_by_blocks(
     cols: &[usize],
     rows: &[usize],
     block: (usize, usize),
+    cancel: Option<&Cancellation>,
     read: &mut dyn FnMut(Window) -> Result<RasterData>,
 ) -> Result<RasterData> {
     let (bw, bh) = (cols.len(), rows.len());
     let mut out: Option<RasterData> = None;
     for (window, col_span, row_span) in sampled_windows(cols, rows, block) {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let part = read(window)?;
         let n = window.width * window.height;
         let bands = part.len() / n.max(1);
@@ -1608,7 +1694,7 @@ fn sample_by_blocks(
 }
 
 /// The pixels of some bands over a window, band after band, and each band's weights there (see
-/// [`ResampledRead::read`]).
+/// [`ResampledRead::read_rows_cancellable`]).
 type Weighted = (RasterData, Vec<Option<Vec<u8>>>);
 
 /// Resamples with `resampled`, reading the source through `read` a strip of rows of blocks at a
@@ -1621,6 +1707,7 @@ fn resample(
     maxima: Option<&[Option<f64>]>,
     palettes: &[Arc<[[u8; 4]]>],
     sample_bytes: usize,
+    cancel: Option<&Cancellation>,
     read: &mut dyn FnMut(Window) -> Result<Weighted>,
 ) -> Result<RasterData> {
     let bands = nodata.len();
@@ -1630,6 +1717,9 @@ fn resample(
     let mut out: Option<RasterData> = None;
     let mut i = 0;
     while i < blocks.len() {
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         // Rows of blocks reading a strip of the source of at most STRIP_BYTES, at least one.
         let (y, mut end) = (blocks[i].1.0, blocks[i].1.0 + blocks[i].1.1);
         let mut j = i + 1;
@@ -1645,21 +1735,26 @@ fn resample(
         let window = Window::new(x, y, w, end - y);
         let region = (x, y, w, end - y);
         let (src, masks) = read(window)?;
+        if let Some(c) = cancel {
+            c.check()?;
+        }
         let part = if resampled.dataset {
-            resampled.read_rows(&src, region, bands, &masks, BandResampling::default(), rows.clone())
+            resampled.read_rows_cancellable(&src, region, bands, &masks, BandResampling::default(), rows.clone(), cancel)?
         } else {
             let n = w * (end - y);
-            let parts: Vec<RasterData> = (0..bands)
-                .map(|b| {
-                    let mut request = resampled.clone();
-                    if let Some(maxima) = maxima {
-                        request.max = maxima[b];
-                    }
-                    let palette = palettes.get(b).map_or(&[][..], |colors| &colors[..]);
-                    let band = BandResampling { nodata: nodata[b], palette };
-                    request.read_rows(&band_of(&src, b, n), region, 1, &masks[b..b + 1], band, rows.clone())
-                })
-                .collect();
+            let mut parts: Vec<RasterData> = Vec::with_capacity(bands);
+            for b in 0..bands {
+                if let Some(c) = cancel {
+                    c.check()?;
+                }
+                let mut request = resampled.clone();
+                if let Some(maxima) = maxima {
+                    request.max = maxima[b];
+                }
+                let palette = palettes.get(b).map_or(&[][..], |colors| &colors[..]);
+                let band = BandResampling { nodata: nodata[b], palette };
+                parts.push(request.read_rows_cancellable(&band_of(&src, b, n), region, 1, &masks[b..b + 1], band, rows.clone(), cancel)?);
+            }
             concat(parts)
         };
         let out = out.get_or_insert_with(|| RasterData::new_filled(part.data_type(), bands * bw * bh, 0.0));
@@ -2344,5 +2439,34 @@ mod tests {
         assert_eq!(read_values_u8(&out.raster.data), [0]);
         assert_eq!(out.nodata(), None);
         assert_eq!(mask, [255]);
+    }
+
+    #[test]
+    fn resampled_reads_respect_cancellation() {
+        use crate::cancel::{CancelToken, Cancellation};
+        let ds = crate::ops::build_raster_data(
+            crate::ops::Grid { width: 32, height: 32, geo_transform: [0.0, 1.0, 0.0, 32.0, 0.0, -1.0] },
+            RasterData::U8((0..1024).map(|i| (i % 251) as u8).collect()),
+            1,
+            None,
+            &crate::crs::SpatialRef::parse("EPSG:3857").unwrap(),
+        )
+        .unwrap();
+        let mut lazy = LazyRaster::from(ds);
+        let token = CancelToken::new();
+        token.cancel();
+        let cancelled = Cancellation::from_token(token);
+
+        for resampling in [Resampling::Nearest, Resampling::Bilinear, Resampling::Cubic, Resampling::Average] {
+            let options = ResampledReadOptions { size: (8, 8), resampling, ..Default::default() };
+            assert!(matches!(lazy.read_resampled_with_cancel(&options, Some(&cancelled)), Err(Error::Cancelled)));
+            assert!(matches!(lazy.read_resampled_masks_with_cancel(&options, Some(&cancelled)), Err(Error::Cancelled)));
+            assert!(matches!(lazy.read_resampled_with_masks_and_cancel(&options, Some(&cancelled)), Err(Error::Cancelled)));
+
+            let active = Cancellation::from_token(CancelToken::new());
+            let (out, masks) = lazy.read_resampled_with_masks_and_cancel(&options, Some(&active)).unwrap();
+            assert_eq!((out.raster.cols, out.raster.rows), (8, 8));
+            assert_eq!(masks.len(), 64);
+        }
     }
 }

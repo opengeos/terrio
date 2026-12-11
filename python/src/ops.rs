@@ -1734,9 +1734,14 @@ fn warp(
     // Default options warn about an unknown TERRIO_WARP_GRID or TERRIO_GDAL_COMPAT. Drop warnings
     // left by earlier calls, then issue those now: the `with_warnings` calls below would drop them.
     let _ = terrio::warnings::take();
+    let cancel = crate::cancel::current_cancellation(py)?;
+    if let Some(c) = &cancel {
+        c.check().py()?;
+    }
     let callback_error = WarpCallbackError::default();
     let mut o = WarpOptions {
         progress: progress.map(|callback| callback_error.callback(callback)),
+        cancel,
         src_srs: srs(s_srs)?,
         dst_srs: srs(t_srs)?,
         resolution: tr,
@@ -2235,8 +2240,16 @@ impl PyRegionWarp {
     /// Computed without the GIL: transforming a large region's pixels can take a sizable share
     /// of a `WarpedVRT` read, during which other Python threads keep running.
     fn source_window(&self, py: Python<'_>, region: (usize, usize, usize, usize)) -> PyResult<Option<(usize, usize, usize, usize)>> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
         let inner = &self.inner;
-        py.detach_value(|| inner.source_window(region))
+        let out = py.detach_value(|| inner.source_window(region))?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
+        Ok(out)
     }
 
     /// Warps a region of the grid from its source window.
@@ -2253,11 +2266,12 @@ impl PyRegionWarp {
     ///     padded_scale: Compute the kernel's scale from the padded source window, as GDAL's
     ///         warped VRT does when it warps a read straight into the buffer.
     ///     src_nodata: Optional per-band source nodata values when warping a subset of bands.
+    ///     progress: Optional callback invoked synchronously with intermediate fractions in `(0, 1)`.
     ///
     /// Returns:
     ///     tuple: The region's pixels `(bands, height, width)` and a bool array `(height, width)`
     ///     of the pixels warped.
-    #[pyo3(signature = (region, window, data, mask=None, init=0.0, padded_scale=false, src_nodata=None))]
+    #[pyo3(signature = (region, window, data, mask=None, init=0.0, padded_scale=false, src_nodata=None, *, progress=None))]
     #[allow(clippy::too_many_arguments)]
     fn warp<'py>(
         &self,
@@ -2269,7 +2283,14 @@ impl PyRegionWarp {
         init: f64,
         padded_scale: bool,
         src_nodata: Option<Vec<Option<f64>>>,
+        progress: Option<Py<PyAny>>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
+        let callback_error = WarpCallbackError::default();
+        let progress_cb = progress.map(|cb| callback_error.callback(cb));
         let mask: Option<Vec<bool>> = match mask {
             None => None,
             Some(m) => Some(match crate::raster::from_numpy(m)? {
@@ -2279,24 +2300,53 @@ impl PyRegionWarp {
         };
         let out_bands = src_nodata.as_ref().map_or(self.bands, Vec::len);
         let inner = &self.inner;
-        let result = crate::raster::with_numpy(data, |data, borrowed| {
-            let warp = || match src_nodata.as_deref() {
-                Some(nd) => inner.warp_bands(region, window, data, mask.as_deref(), nd, init, padded_scale),
-                None => inner.warp(region, window, data, mask.as_deref(), init, padded_scale),
-            };
-            if borrowed {
-                // Preserve detach_result's panic conversion without releasing the GIL or
-                // invoking Python callbacks while the NumPy slice is borrowed.
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(warp)).unwrap_or_else(|p| Err(crate::panicked(p)))
-            } else {
-                py.detach_result(warp)
-            }
-        });
+        let result = if cancel.is_some() || progress_cb.is_some() {
+            // Release the GIL when cooperative cancellation or progress callbacks are active so
+            // other threads can set tokens and callbacks cannot observe a borrowed NumPy slice.
+            let owned = crate::raster::from_numpy(data)?;
+            Ok(py.detach_result(|| match src_nodata.as_deref() {
+                Some(nd) => inner.warp_bands_with_progress(
+                    region,
+                    window,
+                    &owned,
+                    mask.as_deref(),
+                    nd,
+                    init,
+                    padded_scale,
+                    cancel.as_ref(),
+                    progress_cb.as_ref(),
+                ),
+                None => inner.warp_with_progress(
+                    region,
+                    window,
+                    &owned,
+                    mask.as_deref(),
+                    init,
+                    padded_scale,
+                    cancel.as_ref(),
+                    progress_cb.as_ref(),
+                ),
+            }))
+        } else {
+            crate::raster::with_numpy(data, |data, borrowed| {
+                let warp = || match src_nodata.as_deref() {
+                    Some(nd) => inner.warp_bands(region, window, data, mask.as_deref(), nd, init, padded_scale),
+                    None => inner.warp(region, window, data, mask.as_deref(), init, padded_scale),
+                };
+                if borrowed {
+                    // Preserve detach_result's panic conversion without releasing the GIL or
+                    // invoking Python callbacks while the NumPy slice is borrowed.
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(warp)).unwrap_or_else(|p| Err(crate::panicked(p)))
+                } else {
+                    py.detach_result(warp)
+                }
+            })
+        };
         // The NumPy borrow has ended. Forward warnings on success and failure before converting
         // errors or arrays, since Python loggers may reenter terrio or mutate aliases.
         crate::pass_on_http_retries(py);
         crate::pass_on_nodata_warnings(py);
-        let (out, written) = result?.py()?;
+        let (out, written) = callback_error.restore(result?.py())?;
         region_arrays(py, region, out_bands, out, written)
     }
 
@@ -2330,7 +2380,7 @@ impl PyRegionWarp {
     /// Raises:
     ///     ResourceLimitError: If reading the window exceeds a resource limit or available memory.
     ///     RasterioIOError: If the window cannot be read, as `DatasetReader._read_level` raises it.
-    #[pyo3(name = "_warp_from", signature = (raster, level, region, window, bands, init=0.0, padded_scale=false, dtype=None, alpha=None, dataset_mask=false, src_nodata=None))]
+    #[pyo3(name = "_warp_from", signature = (raster, level, region, window, bands, init=0.0, padded_scale=false, dtype=None, alpha=None, dataset_mask=false, src_nodata=None, *, progress=None))]
     #[allow(clippy::too_many_arguments)]
     fn warp_from<'py>(
         &self,
@@ -2346,7 +2396,14 @@ impl PyRegionWarp {
         alpha: Option<usize>,
         dataset_mask: bool,
         src_nodata: Option<Vec<Option<f64>>>,
+        progress: Option<Py<PyAny>>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let cancel = crate::cancel::current_cancellation(py)?;
+        if let Some(c) = &cancel {
+            c.check().py()?;
+        }
+        let callback_error = WarpCallbackError::default();
+        let progress_cb = progress.map(|cb| callback_error.callback(cb));
         let work = dtype.map(terrio::ops::parse_data_type).transpose().py()?;
         if let Some(ref nd) = src_nodata {
             if nd.is_empty() {
@@ -2362,12 +2419,32 @@ impl PyRegionWarp {
         let out_bands = src_nodata.as_ref().map_or(self.bands, Vec::len);
         if region.2 == 0 || region.3 == 0 {
             let empty = RasterData::U8(Vec::new());
-            let (out, written) = py
-                .detach_result(|| match src_nodata.as_deref() {
-                    Some(nd) => self.inner.warp_bands(region, window, &empty, None, nd, init, padded_scale),
-                    None => self.inner.warp(region, window, &empty, None, init, padded_scale),
+            let (out, written) = callback_error.restore(
+                py.detach_result(|| match src_nodata.as_deref() {
+                    Some(nd) => self.inner.warp_bands_with_progress(
+                        region,
+                        window,
+                        &empty,
+                        None,
+                        nd,
+                        init,
+                        padded_scale,
+                        cancel.as_ref(),
+                        progress_cb.as_ref(),
+                    ),
+                    None => self.inner.warp_with_progress(
+                        region,
+                        window,
+                        &empty,
+                        None,
+                        init,
+                        padded_scale,
+                        cancel.as_ref(),
+                        progress_cb.as_ref(),
+                    ),
                 })
-                .py()?;
+                .py(),
+            )?;
             return region_arrays(py, region, out_bands, out, written);
         }
         let (x, y, w, h) = window;
@@ -2377,9 +2454,16 @@ impl PyRegionWarp {
             // Borrowed by a read on another thread: the error a read raises then.
             let mut raster = raster.try_borrow_mut().map_err(|e| read_failed(py, e.into()))?;
             let source = &mut raster.inner;
+            let cancel_ref = cancel.as_ref();
             py.detach_value(|| -> Result<(RasterData, Option<Vec<u8>>), WindowWarpError> {
+                if let Some(c) = cancel_ref {
+                    c.check().map_err(WindowWarpError::Other)?;
+                }
                 let options = WindowOptions { bands, overview: level };
                 let data = source.read_window(win, &options).map_err(WindowWarpError::Read)?.raster.data;
+                if let Some(c) = cancel_ref {
+                    c.check().map_err(WindowWarpError::Other)?;
+                }
                 let mask =
                     if dataset_mask && alpha.is_none() { source.read_mask(win, level).map_err(WindowWarpError::Other)? } else { None };
                 Ok((data, mask))
@@ -2387,14 +2471,19 @@ impl PyRegionWarp {
         };
         let (mut data, mask) = match read {
             Ok(read) => read,
-            Err(WindowWarpError::Read(e)) if e.is_resource_refusal() => return Err(crate::to_py(e)),
+            Err(WindowWarpError::Read(e)) if e.is_resource_refusal() || matches!(e, terrio::Error::Cancelled) => {
+                return Err(crate::to_py(e));
+            }
             Err(WindowWarpError::Read(e)) => return Err(read_failed(py, crate::to_py(e))),
             Err(WindowWarpError::Other(e)) => return Err(crate::to_py(e)),
         };
         // The validity, the conversion and the warp, with the `Raster` free for other reads.
         let inner = &self.inner;
-        let (out, written) = py
-            .detach_result(|| {
+        let (out, written) = callback_error.restore(
+            py.detach_result(|| {
+                if let Some(c) = &cancel {
+                    c.check()?;
+                }
                 let mask: Option<Vec<bool>> = match alpha {
                     Some(a) => Some(warp_window::alpha_validity(&data, a - 1, w * h)?),
                     None => mask.map(|m| m.into_iter().map(|v| v != 0).collect()),
@@ -2405,11 +2494,31 @@ impl PyRegionWarp {
                     data = warp_window::convert(&data, t)?;
                 }
                 match src_nodata.as_deref() {
-                    Some(nd) => inner.warp_bands(region, window, &data, mask.as_deref(), nd, init, padded_scale),
-                    None => inner.warp(region, window, &data, mask.as_deref(), init, padded_scale),
+                    Some(nd) => inner.warp_bands_with_progress(
+                        region,
+                        window,
+                        &data,
+                        mask.as_deref(),
+                        nd,
+                        init,
+                        padded_scale,
+                        cancel.as_ref(),
+                        progress_cb.as_ref(),
+                    ),
+                    None => inner.warp_with_progress(
+                        region,
+                        window,
+                        &data,
+                        mask.as_deref(),
+                        init,
+                        padded_scale,
+                        cancel.as_ref(),
+                        progress_cb.as_ref(),
+                    ),
                 }
             })
-            .py()?;
+            .py(),
+        )?;
         region_arrays(py, region, out_bands, out, written)
     }
 }
@@ -2441,12 +2550,12 @@ enum WindowWarpError {
 /// unchanged and returns `cause` itself if `RasterioIOError` cannot be built (`terrio.rio.errors`
 /// unavailable).
 fn read_failed(py: Python<'_>, cause: PyErr) -> PyErr {
-    if py
-        .import("terrio.errors")
-        .and_then(|m| m.getattr("ResourceLimitError"))
-        .is_ok_and(|class| cause.value(py).is_instance(&class).unwrap_or(false))
-    {
-        return cause;
+    if let Ok(errors) = py.import("terrio.errors") {
+        for name in ["ResourceLimitError", "CancelledError"] {
+            if errors.getattr(name).is_ok_and(|class| cause.value(py).is_instance(&class).unwrap_or(false)) {
+                return cause;
+            }
+        }
     }
     let message = format!("Read failed: {}", cause.value(py));
     match py.import("terrio.rio.errors").and_then(|m| m.getattr("RasterioIOError")).and_then(|class| class.call1((message,))) {
