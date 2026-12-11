@@ -554,12 +554,43 @@ fn type_names_are_not_reads_of_inputs_of_that_name() {
     for calc in ["astype(8388609, float32) + float32(0)", "astype(8388609, dtype=float32) + 0", "astype(16777217, float64) * 1"] {
         for output_type in [Some(DataType::I32), None] {
             let o = CalcOptions { calc: vec![calc.into()], output_type, ..Default::default() };
-            check(&[input("float32", &a)], &o);
+            assert!(check(&[input("float32", &a)], &o), "{calc} ({output_type:?}) did not compile");
         }
     }
     // A real read of the input named `float32` still compiles.
     let o = CalcOptions { calc: vec!["astype(float32, float64) + float32".into()], ..Default::default() };
     assert!(check(&[input("float32", &a)], &o));
+}
+
+/// `signbit` and `copysign` read the sign of a NaN, which Rust does not specify for a NaN that
+/// arithmetic makes (`A / A` of a zero): over such values they are left to the interpreter, so
+/// both engines give the same finite result. Over inputs as stored they compile.
+#[test]
+fn signs_of_made_nans_are_left_to_the_interpreter() {
+    let grid = Grid { width: 4, height: 1, geo_transform: [0.0, 1.0, 0.0, 1.0, 0.0, -1.0] };
+    let nan = f32::from_bits(0xffc0_0001);
+    let a = build_raster_data(grid, RasterData::F32(vec![0.0, 2.0, nan, -1.0]), 1, None, &Default::default()).unwrap();
+    for calc in ["signbit(A / A)", "copysign(1, A / A)", "copysign(A, sqrt(A))", "signbit(A - A) * 1"] {
+        let o = CalcOptions { calc: vec![calc.into()], ..Default::default() };
+        assert!(!check(&[input("A", &a)], &o), "{calc} was compiled");
+    }
+    for calc in ["signbit(A)", "copysign(2, A)", "copysign(A * 3, A)"] {
+        let o = CalcOptions { calc: vec![calc.into()], ..Default::default() };
+        assert!(check(&[input("A", &a)], &o), "{calc} did not compile");
+    }
+}
+
+/// Without an output nodata value, the inputs' nodata masks are not built: `A` over 512 inputs
+/// with nodata compiles.
+#[test]
+fn no_masks_without_an_output_nodata() {
+    let grid = Grid { width: 2, height: 1, geo_transform: [0.0, 1.0, 0.0, 1.0, 0.0, -1.0] };
+    let a = build_raster_data(grid, RasterData::F64(vec![1.0, -5.0]), 1, Some(-5.0), &Default::default()).unwrap();
+    let names: Vec<String> = (0..512).map(|i| format!("I{i}")).collect();
+    let mut inputs: Vec<CalcInput> = names.iter().map(|n| input(n, &a)).collect();
+    inputs[0].name = "A".into();
+    let o = CalcOptions { calc: vec!["A".into()], nodata: CalcNodata::None, ..Default::default() };
+    assert!(check(&inputs, &o));
 }
 
 /// The compiled engine copies a stored NaN's bits (sign and payload) where it does no

@@ -621,6 +621,17 @@ impl Builder<'_> {
         Some(self.emit(Instr::Cmp(op, dt, x.opd()?, y.opd()?), DType::Bool))
     }
 
+    /// Whether the sign of a NaN in `v` is the stored one: `v` is an input as loaded, a constant,
+    /// or not floating-point (no NaN). Rust does not specify the sign of a NaN that arithmetic makes, and the engines
+    /// may make it in different precisions: `signbit` and `copysign`, which turn that sign into a
+    /// finite value, are left to the interpreter over other values.
+    fn nan_sign_is_stored(&self, v: &V) -> bool {
+        match v {
+            V::R(dt, r) => !dt.is_float() || matches!(self.nodes[*r].instr, Instr::Load(_)),
+            V::W(_) | V::S(_) => true,
+        }
+    }
+
     fn reg_of(v: &V) -> C<(DType, Reg)> {
         match v {
             V::R(dt, r) => Some((*dt, *r)),
@@ -749,6 +760,9 @@ impl Builder<'_> {
             }
             "isnan" | "isinf" | "isfinite" | "signbit" => {
                 nargs(1..=1)?;
+                if canonical == "signbit" && !self.nan_sign_is_stored(&vals[0]) {
+                    return None;
+                }
                 let (_, r) = Self::reg_of(&self.strong(&vals[0])?)?;
                 let t = match canonical {
                     "isnan" => Test::IsNan,
@@ -848,6 +862,9 @@ impl Builder<'_> {
             }
             "arctan2" | "hypot" | "copysign" => {
                 nargs(2..=2)?;
+                if canonical == "copysign" && !self.nan_sign_is_stored(&vals[1]) {
+                    return None;
+                }
                 let dt = eval::function_type(&vals[0].proxy(), &vals[1].proxy()).ok()?.float_of();
                 let (x, y) = (self.to(&vals[0], dt, false)?, self.to(&vals[1], dt, false)?);
                 let op = match canonical {
@@ -900,9 +917,10 @@ pub(crate) fn compile(expr: &Expr, inputs: &[Input], out_nodata: Option<&Val>) -
         return None;
     }
     let mut b = Builder { nodes: Vec::new(), cse: HashMap::new(), inputs };
-    // An output pixel is nodata when any input pixel is its band's nodata value.
+    // An output pixel is nodata when any input pixel is its band's nodata value. Without an output
+    // nodata value the mask is not used.
     let mut mask: Option<V> = None;
-    for (i, input) in inputs.iter().enumerate() {
+    for (i, input) in inputs.iter().enumerate().filter(|_| out_nodata.is_some()) {
         if let Some(nd) = input.nodata {
             if b.nodes.len() > MAX_INSTRUCTIONS {
                 return None;

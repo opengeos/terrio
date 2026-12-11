@@ -570,28 +570,8 @@ fn calc_with(inputs: &[CalcInput], o: &CalcOptions, compiled: bool) -> Result<Ra
                     nodata: if o.hide_nodata { None } else { s.band_nodata(band_of(i)) },
                 })
                 .collect();
-            if let Some(program) = compile::compile(expr, &compile_inputs, out_nodata.as_ref()) {
-                let slices: Vec<compile::Slice> = sources.iter().enumerate().map(|(i, s)| band_slice(&s.raster, band_of(i))).collect();
-                let conv = OutputConversion::new(out_type);
-                macro_rules! run {
-                    ($v:expr) => {
-                        run_compiled(&program, &slices, &mut $v[b * n..(b + 1) * n], &conv)
-                    };
-                }
-                match &mut data {
-                    RasterData::U8(v) => run!(v),
-                    RasterData::I8(v) => run!(v),
-                    RasterData::U16(v) => run!(v),
-                    RasterData::I16(v) => run!(v),
-                    RasterData::U32(v) => run!(v),
-                    RasterData::I32(v) => run!(v),
-                    RasterData::U64(v) => run!(v),
-                    RasterData::I64(v) => run!(v),
-                    RasterData::F32(v) => run!(v),
-                    RasterData::F64(v) => run!(v),
-                }
-                #[cfg(test)]
-                compile::tests::COMPILED.with(|c| c.set(c.get() + 1));
+            let slices = || sources.iter().enumerate().map(|(i, s)| band_slice(&s.raster, band_of(i))).collect();
+            if try_run_compiled(expr, &compile_inputs, slices, out_nodata.as_ref(), &mut data, b * n..(b + 1) * n) {
                 continue;
             }
         }
@@ -685,6 +665,42 @@ fn band_slice(r: &crate::raster::Raster, band: usize) -> compile::Slice<'_> {
         RasterData::F32(v) => compile::Slice::F32(&v[s..e]),
         RasterData::F64(v) => compile::Slice::F64(&v[s..e]),
     }
+}
+
+/// Evaluates `expr` into `range` of `data` with a compiled program, or returns `false` (and
+/// writes nothing) when the expression is left to the interpreter. `slices` gives the inputs'
+/// values for the band.
+fn try_run_compiled<'a>(
+    expr: &Expr,
+    inputs: &[compile::Input],
+    slices: impl FnOnce() -> Vec<compile::Slice<'a>>,
+    out_nodata: Option<&Val>,
+    data: &mut RasterData,
+    range: std::ops::Range<usize>,
+) -> bool {
+    let Some(program) = compile::compile(expr, inputs, out_nodata) else { return false };
+    let slices = slices();
+    let conv = OutputConversion::new(data.data_type());
+    macro_rules! run {
+        ($v:expr) => {
+            run_compiled(&program, &slices, &mut $v[range], &conv)
+        };
+    }
+    match data {
+        RasterData::U8(v) => run!(v),
+        RasterData::I8(v) => run!(v),
+        RasterData::U16(v) => run!(v),
+        RasterData::I16(v) => run!(v),
+        RasterData::U32(v) => run!(v),
+        RasterData::I32(v) => run!(v),
+        RasterData::U64(v) => run!(v),
+        RasterData::I64(v) => run!(v),
+        RasterData::F32(v) => run!(v),
+        RasterData::F64(v) => run!(v),
+    }
+    #[cfg(test)]
+    compile::tests::COMPILED.with(|c| c.set(c.get() + 1));
+    true
 }
 
 /// Runs a compiled program over a band, in parallel over chunks of blocks of pixels.

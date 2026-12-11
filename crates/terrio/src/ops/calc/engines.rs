@@ -12,10 +12,11 @@
 //! `cargo test -p terrio --release --lib ops::calc::engines::timings -- --ignored --nocapture`,
 //! configured with these environment variables:
 //!
-//! - `TERRIO_CALC_SIZE`: synthetic rasters of N x N pixels (default 4096);
+//! - `TERRIO_CALC_SIZE`: synthetic rasters of N x N pixels, N at least 2 (default 4096);
 //! - `TERRIO_CALC_RUNS`: timed runs of each engine, after one warm-up run each (default 5); the
 //!   median is reported;
-//! - `TERRIO_CALC_THREADS`: terrio's thread limit (default: all logical CPUs);
+//! - `TERRIO_CALC_THREADS`: terrio's thread limit (default: none, so the thread pool's size, which
+//!   `RAYON_NUM_THREADS` sets; the interpreter uses at most 16 workers, the compiled engine all);
 //! - `TERRIO_CALC_MULTIBAND=PATH` with `TERRIO_CALC_RED=B` and `TERRIO_CALC_NIR=B` (default 3
 //!   and 4): band arithmetic of a multiband image (NDVI and more);
 //! - `TERRIO_CALC_RED_FILE=PATH` and `TERRIO_CALC_NIR_FILE=PATH`: the same over two single-band
@@ -24,7 +25,8 @@
 //!
 //! The synthetic inputs are a smooth Float32 DEM with a nodata block, the same DEM with noise,
 //! and two UInt16 bands with nodata 0. Each line prints the case, the medians of both engines,
-//! the speedup and `identical` (the harness stops on any difference). Every case is checked to
+//! the speedup and `matches`: the same type, nodata value and pixels, the bits of every pixel
+//! equal except that any NaN equals any other (the harness stops on any difference). Every case is checked to
 //! run the compiled engine, so `compiled` is the compiled engine's time.
 
 use super::compile::tests::check;
@@ -123,14 +125,14 @@ fn time(runs: usize, f: impl Fn() -> RasterDataset) -> f64 {
 #[cfg(not(target_family = "wasm"))]
 fn case(name: &str, inputs: &[CalcInput], expr: &str, output_type: Option<DataType>, runs: usize) {
     let o = CalcOptions { calc: vec![expr.into()], output_type, ..Default::default() };
-    // The outputs are identical, and the compiled engine ran.
+    // The outputs match (any NaN equal to any other), and the compiled engine ran.
     assert!(check(inputs, &o), "{name}: {expr} was not compiled");
     let ti = time(runs, || calc_with(inputs, &o, false).expect("interpreter"));
     let before = COMPILED.with(Cell::get);
     let tc = time(runs, || calc_with(inputs, &o, true).expect("compiled"));
     assert_eq!(COMPILED.with(Cell::get) - before, runs + 1, "{name}: not every run was compiled");
     let px = inputs[0].ds.raster.cols * inputs[0].ds.raster.rows;
-    println!("{name:<34} {px:>10} px  interpreted {ti:>8.3} s  compiled {tc:>7.3} s  {:>6.1}x  identical  {expr}", ti / tc);
+    println!("{name:<34} {px:>10} px  interpreted {ti:>8.3} s  compiled {tc:>7.3} s  {:>6.1}x  matches  {expr}", ti / tc);
 }
 
 // The thread limit is not available on wasm.
@@ -141,10 +143,17 @@ fn timings() {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let num = |k: &str, default: usize| env(k).map_or(default, |v| v.parse().unwrap_or_else(|_| panic!("{k}: a number")));
     let (size, runs) = (num("TERRIO_CALC_SIZE", 4096), num("TERRIO_CALC_RUNS", 5).max(1));
+    // `calc` leaves a raster whose last chunk has one pixel to the interpreter.
+    assert!(size >= 2, "TERRIO_CALC_SIZE: at least 2");
     if let Some(t) = env("TERRIO_CALC_THREADS") {
         crate::set_max_threads(t.parse().expect("TERRIO_CALC_THREADS: a number")).expect("thread limit");
     }
-    println!("threads: {}", crate::max_threads().map_or("all".into(), |t| t.to_string()));
+    let threads = crate::par::threads();
+    println!(
+        "thread limit: {}; workers: interpreter {} (at most 16), compiled {threads}",
+        crate::max_threads().map_or("none (the thread pool's size)".into(), |t| t.to_string()),
+        threads.min(16)
+    );
 
     let dem_f32 = synthetic(size, DataType::F32, -9999.0, |r, c| {
         if (r * 7 / size, c * 9 / size) == (3, 4) { -9999.0 } else { (c as f64 / 23.0).sin() * (r as f64 / 17.0).cos() * 1000.0 + 1500.0 }
