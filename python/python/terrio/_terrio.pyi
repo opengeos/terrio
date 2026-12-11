@@ -3016,7 +3016,12 @@ def unpack_emit_band_mask(packed: NDArray[np.uint8], out_bands: int = 285) -> ND
 def build_emit_quality_mask(
     mask: NDArray[np.float32], quality_bands: Sequence[int]
 ) -> NDArray[np.bool_]:
-    """Build a boolean quality mask from an EMIT L2A mask cube."""
+    """Build a boolean quality mask from an EMIT L2A mask cube.
+
+    Flags a pixel (``True``) when any selected band equals ``1.0``; fill values
+    (such as ``-9999.0`` or ``NaN``) neither set nor clear other selected flags,
+    and pixels whose selected bands are all ``0.0`` or fill return ``False``.
+    """
     ...
 @final
 class NetcdfWriter:
