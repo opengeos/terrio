@@ -744,7 +744,7 @@ def _reproject_parts(
     """Splits a destination region whose working memory exceeds `mem_limit`.
 
     Halves along the longer side until each part's source window fits `mem_limit`, down to
-    single pixels, skipping halves whose source window is empty.
+    single pixels, skipping halves whose source window is empty or cannot be transformed.
 
     Args:
         rw: The region warper.
@@ -788,12 +788,10 @@ def _reproject_parts(
         half = h // 2
         halves = [(x, y, w, half), (x, y + half, w, h - half)]
     wins = [rw.source_window(p) for p in halves]
-    if any(v is None for v in wins):
-        return [(region, win)]
     return [
         part
         for p, v in zip(halves, wins, strict=True)
-        if v[2] > 0 and v[3] > 0
+        if v is not None and v[2] > 0 and v[3] > 0
         for part in _reproject_parts(
             rw,
             p,
@@ -836,7 +834,6 @@ def _warp_band_part(
     part_win: tuple[int, int, int, int],
     bidx_list: list[int],
     src_alpha: int,
-    src_nodata: Any,
     part_init: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Reads and warps one destination part, releasing the source buffer before returning."""
@@ -852,18 +849,19 @@ def _warp_band_part(
             padded_scale=False,
         )
     else:
-        part_arr = np.asarray(ds.read(bidx_list, window=Window(*part_win)))
+        raw = ds.read(bidx_list, window=Window(*part_win))
+        invalid: np.ndarray | None = None
+        if isinstance(raw, np.ma.MaskedArray):
+            m = np.ma.getmaskarray(raw)
+            invalid = np.logical_or.reduce(m[np.newaxis] if m.ndim == 2 else m, axis=0)
+            raw = np.ma.getdata(raw)
+        part_arr = np.asarray(raw)
         if part_arr.ndim == 2:
             part_arr = part_arr[np.newaxis]
-        part_mask = None
         if src_alpha:
             transparent = _transparent(part_arr[src_alpha - 1])
-            if transparent.any():
-                if src_nodata is not None:
-                    part_arr = part_arr.copy()
-                    part_arr[:, transparent] = src_nodata
-                else:
-                    part_mask = ~transparent
+            invalid = transparent if invalid is None else (invalid | transparent)
+        part_mask = ~invalid if invalid is not None and bool(invalid.any()) else None
         part_arr = np.ascontiguousarray(part_arr).view()
         part_arr.flags.writeable = False
         warped, done = rw.warp(part, part_win, part_arr, part_mask, part_init, False)
@@ -1167,7 +1165,7 @@ def _reproject_band(
         px, py, pw, ph = part
         rows, cols = slice(py, py + ph), slice(px, px + pw)
         warped, done = _warp_band_part(
-            rw, ds, native, part, part_win, bidx_list, src_alpha, src_nodata, part_init
+            rw, ds, native, part, part_win, bidx_list, src_alpha, part_init
         )
         if written is not None:
             written[rows, cols] = done

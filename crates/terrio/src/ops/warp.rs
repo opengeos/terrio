@@ -8630,6 +8630,13 @@ impl RegionWarp {
         let fill = warp_round(init, self.out_type);
         let mut out = RasterData::new_filled(self.out_type, n * bands, fill);
         let mut written = vec![false; n];
+        let effective_nodata;
+        let src_nodata = if self.resolve_working_type {
+            effective_nodata = usable_src_nodata(src_nodata.to_vec(), data.data_type());
+            effective_nodata.as_slice()
+        } else {
+            src_nodata
+        };
         let mut ctx = self.context_for(src_nodata);
         if let Some((sx, sy, sw, sh, _, raw_w, raw_h)) = self.source_window_full(&ctx, region)
             && sw > 0
@@ -8778,12 +8785,25 @@ impl RegionWarp {
                 })
                 .collect()
         });
+        let ext = self.resolve_working_type.then_some(mask).flatten();
         if per_band.iter().all(Option::is_none) {
-            // Every band valid everywhere: no mask.
+            // Every band valid everywhere with respect to nodata.
+            if let Some(ext) = ext
+                && ext.iter().any(|v| !*v)
+            {
+                return (vec![Some(ext.to_vec()); bands], true);
+            }
             return (per_band, false);
         }
         if bands == 1 {
             // A single band's mask is the unified mask.
+            if let Some(ext) = ext {
+                let mut combined = per_band[0].clone().unwrap_or_else(|| vec![true; sn]);
+                for (u, &v) in combined.iter_mut().zip(ext) {
+                    *u &= v;
+                }
+                return (vec![Some(combined)], true);
+            }
             return (per_band, true);
         }
         // UNIFIED_SRC_NODATA: a pixel is valid when any band is (GDAL 3.12 allocates every band's
@@ -8793,6 +8813,14 @@ impl RegionWarp {
             match m {
                 Some(m) => unified.iter_mut().zip(m).for_each(|(u, v)| *u |= *v),
                 None => unified.fill(true),
+            }
+        }
+        if let Some(ext) = ext {
+            for (u, &v) in unified.iter_mut().zip(ext) {
+                *u &= v;
+            }
+            if unified.iter().all(|x| *x) {
+                return (vec![None; bands], false);
             }
         }
         (vec![Some(unified); bands], true)
@@ -15504,5 +15532,71 @@ mod overview_tests {
         let (sub_out, _) = rw_no_nd.warp_bands(region, win, &RasterData::U8(vec![7u8; sn]), None, &[None], 0.0, false).unwrap();
         let RasterData::U8(sub_vals) = sub_out else { panic!("expected U8 output") };
         assert_eq!(sub_vals, vec![7u8; sn]);
+    }
+
+    #[test]
+    fn region_warp_resolved_working_type_drops_unusable_src_nodata() {
+        let srs = SpatialRef::from_epsg(3857).unwrap();
+        let (w, h) = (8, 8);
+        let gt = [0.0, 1.0, 0.0, h as f64, 0.0, -1.0];
+        let region = (0, 0, w, h);
+
+        // Unusable src_nodata (-9999 on U8) must be dropped before working-type resolution so
+        // dst_nodata=0 avoidance nudges valid 0s to 1 in U8 instead of -1 in I16 clamped to 0.
+        let zeros = vec![0u8; w * h];
+        let src =
+            crate::ops::build_raster_data(Grid { width: w, height: h, geo_transform: gt }, RasterData::U8(zeros.clone()), 1, None, &srs)
+                .unwrap();
+        let opts = WarpOptions {
+            dst_srs: Some(srs.clone()),
+            dst_transform: Some(gt),
+            size: Some((w, h)),
+            resampling: Resampling::Nearest,
+            src_nodata: Nodata::Values(vec![-9999.0]),
+            dst_nodata: Nodata::Values(vec![0.0]),
+            output_type: Some(DataType::U8),
+            ..Default::default()
+        };
+        let expected = warp(&[&src], &opts).unwrap();
+        let RasterData::U8(expected_vals) = &expected.raster.data else { panic!("expected U8 output") };
+        assert_eq!(*expected_vals, vec![1u8; w * h]);
+
+        let rw = RegionWarp::new((w, h), gt, &srs, &srs, gt, Resampling::Nearest, 0.125, DataType::U8, vec![Some(-9999.0)], Some(0.0))
+            .unwrap()
+            .with_resolved_working_type(true);
+        let win = rw.source_window(region).unwrap();
+        let (out, written) = rw.warp(region, win, &RasterData::U8(zeros.clone()), None, 0.0, false).unwrap();
+        let RasterData::U8(got) = out else { panic!("expected U8 output") };
+        assert_eq!(got, *expected_vals);
+        assert!(written.iter().all(|w| *w));
+
+        // Explicit validity mask is still honored when unusable src_nodata is dropped.
+        let mut mask = vec![true; w * h];
+        mask[0] = false;
+        let mut mixed = zeros;
+        mixed[0] = 10;
+        let (masked_out, masked_written) = rw.warp(region, win, &RasterData::U8(mixed), Some(&mask), 0.0, false).unwrap();
+        let RasterData::U8(masked_vals) = masked_out else { panic!("expected U8 output") };
+        assert_eq!(masked_vals[0], 0);
+        assert!(!masked_written[0]);
+        assert!(masked_vals[1..].iter().all(|&v| v == 1));
+        assert!(masked_written[1..].iter().all(|w| *w));
+
+        // Representable src_nodata stays active and combines with an explicit validity mask.
+        let mut rep_data = vec![20u8; w * h];
+        rep_data[0] = 10;
+        rep_data[1] = 5;
+        let rw_rep = RegionWarp::new((w, h), gt, &srs, &srs, gt, Resampling::Nearest, 0.125, DataType::U8, vec![Some(5.0)], Some(0.0))
+            .unwrap()
+            .with_resolved_working_type(true);
+        let win_rep = rw_rep.source_window(region).unwrap();
+        let (rep_out, rep_written) = rw_rep.warp(region, win_rep, &RasterData::U8(rep_data), Some(&mask), 0.0, false).unwrap();
+        let RasterData::U8(rep_vals) = rep_out else { panic!("expected U8 output") };
+        assert_eq!(rep_vals[0], 0);
+        assert!(!rep_written[0]);
+        assert_eq!(rep_vals[1], 0);
+        assert!(!rep_written[1]);
+        assert!(rep_vals[2..].iter().all(|&v| v == 20));
+        assert!(rep_written[2..].iter().all(|w| *w));
     }
 }

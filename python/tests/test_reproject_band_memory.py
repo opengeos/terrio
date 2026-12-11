@@ -1069,3 +1069,260 @@ def test_reproject_band_sample_steps_all_single_pixel(tmp_path: Path) -> None:
             SAMPLE_STEPS="ALL",
         )
     assert int(out[0, 0]) == 42
+
+
+def test_reproject_band_drops_unusable_src_nodata(tmp_path: Path) -> None:
+    """Unusable `src_nodata=-9999` on UInt8 is dropped before working-type resolution."""
+    zeros = np.zeros((1, 16, 16), dtype="uint8")
+    gt = from_origin(0.0, 16.0, 1.0, 1.0)
+    path = _write_raster(tmp_path / "u8_zeros.tif", zeros, transform=gt, crs="EPSG:3857")
+
+    expected = np.zeros((16, 16), dtype="uint8")
+    reproject(
+        zeros[0],
+        expected,
+        src_transform=gt,
+        src_crs="EPSG:3857",
+        src_nodata=-9999,
+        dst_transform=gt,
+        dst_crs="EPSG:3857",
+        dst_nodata=0,
+        resampling=Resampling.nearest,
+    )
+    assert np.all(expected == 1)
+
+    with trio.open(path) as src:
+        got = np.zeros((16, 16), dtype="uint8")
+        reproject(
+            trio.band(src, 1),
+            got,
+            src_nodata=-9999,
+            dst_transform=gt,
+            dst_crs="EPSG:3857",
+            dst_nodata=0,
+            resampling=Resampling.nearest,
+        )
+    np.testing.assert_array_equal(got, expected)
+
+    # Representable src_nodata=0 stays active (zeros remain masked as dst_nodata=9).
+    expected_rep = np.zeros((16, 16), dtype="uint8")
+    reproject(
+        zeros[0],
+        expected_rep,
+        src_transform=gt,
+        src_crs="EPSG:3857",
+        src_nodata=0,
+        dst_transform=gt,
+        dst_crs="EPSG:3857",
+        dst_nodata=9,
+        resampling=Resampling.nearest,
+    )
+    with trio.open(path) as src:
+        got_rep = np.zeros((16, 16), dtype="uint8")
+        reproject(
+            trio.band(src, 1),
+            got_rep,
+            src_nodata=0,
+            dst_transform=gt,
+            dst_crs="EPSG:3857",
+            dst_nodata=9,
+            resampling=Resampling.nearest,
+        )
+    np.testing.assert_array_equal(got_rep, expected_rep)
+    assert np.all(got_rep == 9)
+
+
+def test_reproject_band_subdivides_when_one_half_untransformable(tmp_path: Path) -> None:
+    """An untransformable half does not abort subdivision of the transformable half."""
+    # Destination covers (-170, 80, 170, 100) in EPSG:4326 (128x256): top half (90..100 N) cannot
+    # transform into EPSG:3857, while the lower half overlaps the world source.
+    dst_gt = from_bounds(-170.0, 80.0, 170.0, 100.0, 128, 256)
+
+    # 1) 65,536^2 world source with default warp_mem_limit: reads stay bounded well below parent.
+    big_path = tmp_path / "world_65536.tif"
+    _write_sparse_alias_tiff(big_path, 65536)
+    with trio.open(big_path) as src:
+        orig_read = src.read
+        windows: list[tuple[int, int]] = []
+
+        def spy_read(*args, **kwargs):
+            w = kwargs.get("window")
+            if w is not None:
+                windows.append((int(w.width), int(w.height)))
+            return orig_read(*args, **kwargs)
+
+        src.read = spy_read  # type: ignore[method-assign]
+        out_big = np.full((256, 128), 255, dtype="uint8")
+        reproject(
+            trio.band(src, 1),
+            out_big,
+            dst_transform=dst_gt,
+            dst_crs="EPSG:4326",
+            dst_nodata=255,
+            resampling=Resampling.nearest,
+            grid_invariant=True,
+        )
+    assert len(windows) > 1
+    assert max(w * h for w, h in windows) <= 64 * 1024 * 1024
+    # Upper half (lat > 90) stays dst_nodata; lower half has valid source pixels.
+    assert np.all(out_big[:128] == 255)
+    assert np.any(out_big[128:] != 255)
+
+    # 2) Pixel parity with the array path on a smaller world raster under tight warp_mem_limit=1.
+    small = _pattern(1, 1024, 1024, "uint8")
+    small[small == 255] = 254
+    small_gt = from_bounds(-HALF, -HALF, HALF, HALF, 1024, 1024)
+    small_path = _write_raster(
+        tmp_path / "world_1024.tif", small, transform=small_gt, crs="EPSG:3857"
+    )
+    expected = np.full((256, 128), 255, dtype="uint8")
+    reproject(
+        small[0],
+        expected,
+        src_transform=small_gt,
+        src_crs="EPSG:3857",
+        dst_transform=dst_gt,
+        dst_crs="EPSG:4326",
+        dst_nodata=255,
+        resampling=Resampling.nearest,
+        grid_invariant=True,
+    )
+    with trio.open(small_path) as src:
+        got = np.full((256, 128), 255, dtype="uint8")
+        reproject(
+            trio.band(src, 1),
+            got,
+            dst_transform=dst_gt,
+            dst_crs="EPSG:4326",
+            dst_nodata=255,
+            resampling=Resampling.nearest,
+            grid_invariant=True,
+            warp_mem_limit=1,
+        )
+    np.testing.assert_array_equal(got, expected)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses the Linux usable-memory policy")
+def test_reproject_band_native_preserves_resource_limit_error(tmp_path: Path) -> None:
+    """Native `_warp_from` preserves `ResourceLimitError` instead of `RasterioIOError`."""
+    path = tmp_path / "world_16384.tif"
+    _write_sparse_alias_tiff(path, 16384)
+    script = textwrap.dedent(
+        """
+        import resource
+        import sys
+        import numpy as np
+        import terrio
+        import terrio.rio as trio
+        from terrio.rio.enums import Resampling
+        from terrio.rio.transform import from_bounds
+        from terrio.rio.warp import reproject
+
+        HALF = 20037508.342789244
+        resource.setrlimit(resource.RLIMIT_RSS, (32 << 20, 32 << 20))
+        with trio.open(sys.argv[1]) as src:
+            dst = np.zeros((1, 1), dtype="uint8")
+            try:
+                reproject(
+                    trio.band(src, 1),
+                    dst,
+                    dst_transform=from_bounds(-HALF, -HALF, HALF, HALF, 1, 1),
+                    dst_crs="EPSG:3857",
+                    resampling=Resampling.average,
+                )
+            except terrio.ResourceLimitError as err:
+                print("RESOURCE_LIMIT", err)
+            else:
+                raise AssertionError("expected ResourceLimitError")
+        """
+    )
+    env = dict(os.environ, OPENBLAS_NUM_THREADS="1", RAYON_NUM_THREADS="2")
+    for option in ("TERRIO_MAX_DECLARED_BYTES", "TERRIO_MAX_BANDS"):
+        env.pop(option, None)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "RESOURCE_LIMIT" in result.stdout
+
+
+def test_reproject_band_preserves_masked_array_from_read_override(tmp_path: Path) -> None:
+    """Overridden `ds.read` returning a `MaskedArray` preserves its mask and combines with alpha."""
+    data = np.full((1, 16, 16), 20, dtype="uint8")
+    data[0, :4, :4] = 10
+    data[0, 4:8, :4] = 5
+    gt = from_origin(0.0, 16.0, 1.0, 1.0)
+    path = _write_raster(tmp_path / "masked_src.tif", data, transform=gt, crs="EPSG:3857")
+
+    # 1) MaskedArray override without src_nodata: masked 10s stay dst_nodata (0).
+    with trio.open(path) as src:
+        orig_read = src.read
+
+        def read_masked(*args, **kwargs):
+            arr = orig_read(*args, **kwargs)
+            return np.ma.masked_array(arr, mask=(arr == 10))
+
+        src.read = read_masked  # type: ignore[method-assign]
+        out = np.full((16, 16), 99, dtype="uint8")
+        reproject(
+            trio.band(src, 1),
+            out,
+            dst_transform=gt,
+            dst_crs="EPSG:3857",
+            dst_nodata=0,
+            resampling=Resampling.nearest,
+        )
+        assert np.all(out[:4, :4] == 0)
+        assert np.all(out[4:8, :4] == 5)
+        assert np.all(out[8:, :] == 20)
+
+        # 2) MaskedArray override with representable src_nodata=5: both 5 and masked 10 stay 0.
+        out_nd = np.full((16, 16), 99, dtype="uint8")
+        reproject(
+            trio.band(src, 1),
+            out_nd,
+            src_nodata=5,
+            dst_transform=gt,
+            dst_crs="EPSG:3857",
+            dst_nodata=0,
+            resampling=Resampling.nearest,
+        )
+        assert np.all(out_nd[:4, :4] == 0)
+        assert np.all(out_nd[4:8, :4] == 0)
+        assert np.all(out_nd[8:, :] == 20)
+
+    # 3) MaskedArray override combined with src_alpha: both masked and alpha=0 pixels stay 0.
+    rgba = np.full((4, 16, 16), 20, dtype="uint8")
+    rgba[3] = 255
+    rgba[0, :4, :4] = 10  # will be masked via MaskedArray (alpha remains 255)
+    rgba[3, 4:8, :4] = 0  # transparent via alpha (unmasked in MaskedArray)
+    rgba_path = _write_raster(tmp_path / "masked_rgba.tif", rgba, transform=gt, crs="EPSG:3857")
+    with trio.open(rgba_path) as src:
+        orig_rgba_read = src.read
+
+        def read_masked_rgba(*args, **kwargs):
+            arr = orig_rgba_read(*args, **kwargs)
+            m = np.zeros_like(arr, dtype=bool)
+            m[0] = arr[0] == 10
+            return np.ma.masked_array(arr, mask=m)
+
+        src.read = read_masked_rgba  # type: ignore[method-assign]
+        out_rgba = np.full((4, 16, 16), 99, dtype="uint8")
+        reproject(
+            trio.band(src, [1, 2, 3, 4]),
+            out_rgba,
+            dst_transform=gt,
+            dst_crs="EPSG:3857",
+            dst_nodata=0,
+            src_alpha=4,
+            dst_alpha=4,
+            resampling=Resampling.nearest,
+        )
+        assert np.all(out_rgba[:, :4, :4] == 0)
+        assert np.all(out_rgba[:, 4:8, :4] == 0)
+        assert np.all(out_rgba[:3, 8:, :] == 20)
+        assert np.all(out_rgba[3, 8:, :] == 255)

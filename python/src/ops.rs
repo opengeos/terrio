@@ -2322,6 +2322,7 @@ impl PyRegionWarp {
     ///     tuple: As for `warp`.
     ///
     /// Raises:
+    ///     ResourceLimitError: If reading the window exceeds a resource limit or available memory.
     ///     RasterioIOError: If the window cannot be read, as `DatasetReader._read_level` raises it.
     #[pyo3(name = "_warp_from", signature = (raster, level, region, window, bands, init=0.0, padded_scale=false, dtype=None, alpha=None, dataset_mask=false, src_nodata=None))]
     #[allow(clippy::too_many_arguments)]
@@ -2380,6 +2381,7 @@ impl PyRegionWarp {
         };
         let (mut data, mask) = match read {
             Ok(read) => read,
+            Err(WindowWarpError::Read(e)) if e.is_resource_refusal() => return Err(crate::to_py(e)),
             Err(WindowWarpError::Read(e)) => return Err(read_failed(py, crate::to_py(e))),
             Err(WindowWarpError::Other(e)) => return Err(crate::to_py(e)),
         };
@@ -2429,9 +2431,17 @@ enum WindowWarpError {
 }
 
 /// The `RasterioIOError("Read failed: ...")` that `DatasetReader._read_level` raises when a window
-/// cannot be read, `cause` (the read's own error) as its cause; `cause` itself if that error
-/// cannot be built (`terrio.rio.errors` unavailable).
+/// cannot be read, `cause` (the read's own error) as its cause; preserves `ResourceLimitError`
+/// unchanged and returns `cause` itself if `RasterioIOError` cannot be built (`terrio.rio.errors`
+/// unavailable).
 fn read_failed(py: Python<'_>, cause: PyErr) -> PyErr {
+    if py
+        .import("terrio.errors")
+        .and_then(|m| m.getattr("ResourceLimitError"))
+        .is_ok_and(|class| cause.value(py).is_instance(&class).unwrap_or(false))
+    {
+        return cause;
+    }
     let message = format!("Read failed: {}", cause.value(py));
     match py.import("terrio.rio.errors").and_then(|m| m.getattr("RasterioIOError")).and_then(|class| class.call1((message,))) {
         Ok(raised) => {
