@@ -1561,6 +1561,7 @@ fn open_local(path: &str, options: &VectorOpenOptions) -> Result<Dataset> {
             "ESRIPBF" => Some(VectorDriver::ESRIPBF),
             _ if pbf => None,
             "CityGML" => Some(VectorDriver::CityGML),
+            "INTERLIS" => Some(VectorDriver::Interlis),
             "CityJSON" => Some(VectorDriver::CityJSON),
             // Its first bytes show ESRI JSON, but a root `type` further on can say GeoJSON: the JSON
             // reader decides on the whole document.

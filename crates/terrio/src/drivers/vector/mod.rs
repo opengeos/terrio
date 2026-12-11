@@ -74,6 +74,7 @@ pub(crate) mod gpkg_read;
 pub(crate) mod gpkg_update;
 pub mod gpx;
 pub mod hecras_options;
+pub(crate) mod interlis;
 pub mod kml;
 pub mod kml_style;
 pub mod mapinfo;
@@ -185,6 +186,7 @@ pub(crate) fn read(path: &str, driver: VectorDriver, options: &VectorOpenOptions
         VectorDriver::GeoJSON => vec![geojson::read(path)?],
         VectorDriver::CityJSON => cityjson::parse(&std::fs::read(path)?)?,
         VectorDriver::CityGML => citygml::parse(&citygml::read_path_bytes(path, false)?)?,
+        VectorDriver::Interlis => interlis::read(path)?,
         VectorDriver::ESRIJSON => vec![esrijson::read(path)?],
         VectorDriver::ESRIPBF => vec![esripbf::read(path)?],
         VectorDriver::OAPIF => {
@@ -274,6 +276,7 @@ pub(crate) fn read_bytes(bytes: Vec<u8>, name: &str, driver: VectorDriver, optio
         VectorDriver::GeoJSON => vec![geojson::parse(&bytes, stem)?],
         VectorDriver::CityJSON => cityjson::parse(&bytes)?,
         VectorDriver::CityGML => citygml::parse(&bytes)?,
+        VectorDriver::Interlis => interlis::read_bytes(&bytes)?,
         VectorDriver::ESRIJSON => vec![esrijson::parse(&bytes, stem)?],
         VectorDriver::ESRIPBF => vec![esripbf::page(&bytes, stem, name)?.layer],
         VectorDriver::WFS => {

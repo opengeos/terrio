@@ -227,6 +227,9 @@ fn identify_header(bytes: &[u8], name: &str, length: Option<u64>) -> Option<Iden
     if crate::drivers::vector::citygml::looks_like(bytes) {
         return vector(VectorDriver::CityGML);
     }
+    if crate::drivers::vector::interlis::looks_like(bytes) {
+        return vector(VectorDriver::Interlis);
+    }
     if bytes.contains(&0) {
         return None;
     }
