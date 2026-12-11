@@ -67,7 +67,10 @@ fn pyogrio_read<'py>(
         encodings
             .iter()
             .find_map(|(name, enc)| (name == &layer.name).then_some(*enc))
-            .or_else(|| (encodings.len() == 1).then_some(encodings[0].1))
+            .or(match encodings.as_slice() {
+                [(_, enc)] => Some(*enc),
+                _ => None,
+            })
             .unwrap_or("UTF-8")
     } else {
         "UTF-8"

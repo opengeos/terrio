@@ -339,3 +339,12 @@ def test_read_dataframe_encoding_override_and_shape_encoding(tmp_path):
         tpg.read_dataframe(raw_path, read_geometry=False, encoding="NO_SUCH_ENCODING")
     with pytest.raises(ValueError, match="'encoding' parameter must be a str"):
         tpg.read_dataframe(raw_path, read_geometry=False, encoding=1252)
+
+
+def test_shapefile_without_dbf_falls_back_to_utf8_encoding(tmp_path):
+    """A `.shp` without a `.dbf` has no declared DBF encoding and must not panic."""
+    shp = _write_shapefile(tmp_path, "nodbf", b"hello", cpg=None, ldid=0)
+    shp.with_suffix(".dbf").unlink()
+    info = tpg.read_info(shp)
+    assert info["encoding"] == "UTF-8"
+    assert info["feature_count"] == 1
