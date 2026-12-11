@@ -582,6 +582,11 @@ pub(crate) struct TiffOptions {
     pub source_overviews: Option<String>,
     /// Source overview opened as the copy's base image; only its later levels are copied.
     pub source_overview_level: Option<usize>,
+    /// The sizes of a source's overviews a COG writer given rows copies instead of computing its
+    /// own ([`CogWriter::write_level_rows`] takes their rows); empty to compute them.
+    pub copied_levels: Vec<(usize, usize)>,
+    /// The `RESAMPLING` the copied overviews carry, which the COG records as its own.
+    pub copied_resampling: Option<String>,
     /// The number of a COG's overviews (`OVERVIEW_COUNT`); by default, until one fits in a tile.
     pub overview_count: Option<usize>,
     /// The block size of the raster written, which sets the blocks GDAL computes overviews in.
@@ -725,6 +730,8 @@ impl Default for TiffOptions {
             cog_area_matched: None,
             source_overviews: None,
             source_overview_level: None,
+            copied_levels: Vec::new(),
+            copied_resampling: None,
             overview_count: None,
             source_block: None,
             block: None,
@@ -882,6 +889,44 @@ pub(crate) fn parse_alpha(options: &crate::RasterWriteOptions) -> bool {
     })
 }
 
+/// What a COG does with the overviews its source has: GDAL's COG driver `OVERVIEWS` option
+/// (3.13.3, `GDALCOGCreator::Create`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverviewsMode {
+    /// The source's overviews when it has some, else computed ones (the default).
+    Auto,
+    /// Computed overviews, whatever the source has.
+    IgnoreExisting,
+    /// The source's overviews only: none when it has none.
+    ForceUseExisting,
+    /// No overviews.
+    None,
+}
+
+impl OverviewsMode {
+    /// The `OVERVIEWS` creation option (the last of a repeated one), `AUTO` when absent.
+    pub(crate) fn from_options(options: &crate::RasterWriteOptions) -> Result<Self> {
+        let value = options.creation_options.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("OVERVIEWS")).map(|(_, v)| v.trim());
+        Ok(match value.map(str::to_ascii_uppercase).as_deref() {
+            None | Some("AUTO") => Self::Auto,
+            Some("IGNORE_EXISTING") => Self::IgnoreExisting,
+            Some("FORCE_USE_EXISTING") => Self::ForceUseExisting,
+            Some("NONE") => Self::None,
+            Some(_) => {
+                return Err(Error::InvalidArgument(format!(
+                    "invalid OVERVIEWS '{}' (AUTO, IGNORE_EXISTING, FORCE_USE_EXISTING or NONE)",
+                    value.unwrap_or_default()
+                )));
+            }
+        })
+    }
+
+    /// Whether the source's overviews are written (when it has some).
+    pub(crate) fn uses_existing(self) -> bool {
+        matches!(self, Self::Auto | Self::ForceUseExisting)
+    }
+}
+
 impl TiffOptions {
     /// The options for writing a GeoTIFF (or a COG) with `options`, its creation options read as
     /// GDAL's. `None` when the compression is one this writer does not handle (a lossy one).
@@ -925,6 +970,8 @@ impl TiffOptions {
                 o.cog_resampling_name = Some(r.to_ascii_uppercase());
             }
             o.source_overviews = co("@COPY_SRC_OVERVIEWS").map(str::to_string);
+            // The resampling of overviews copied as supplied ones, which a COG records as its own.
+            o.copied_resampling = co("@COPY_OVERVIEW_RESAMPLING").map(str::to_string);
             o.source_overview_level = co("@COPY_SRC_OVERVIEW_LEVEL")
                 .map(|value| value.parse().map_err(|_| Error::InvalidArgument(format!("invalid source overview level '{value}'"))))
                 .transpose()?;
@@ -943,14 +990,15 @@ impl TiffOptions {
             // IGNORE_EXISTING always does. Supplied overviews are the existing ones, so the two
             // that would discard them are contradictions.
             let supplied = !options.overview_data.is_empty();
-            match co("OVERVIEWS").map(|v| v.trim().to_ascii_uppercase()).as_deref() {
-                Some(v @ ("NONE" | "IGNORE_EXISTING")) if supplied => {
+            match OverviewsMode::from_options(options)? {
+                mode @ (OverviewsMode::None | OverviewsMode::IgnoreExisting) if supplied => {
+                    let name = if mode == OverviewsMode::None { "NONE" } else { "IGNORE_EXISTING" };
                     return Err(Error::InvalidArgument(format!(
-                        "OVERVIEWS={v} contradicts the overviews supplied, which are written as they are"
+                        "OVERVIEWS={name} contradicts the overviews supplied, which are written as they are"
                     )));
                 }
-                Some("NONE") => o.overview_count = Some(0),
-                Some("FORCE_USE_EXISTING") if !supplied && o.source_overviews.is_none() => {
+                OverviewsMode::None => o.overview_count = Some(0),
+                OverviewsMode::ForceUseExisting if !supplied && o.source_overviews.is_none() => {
                     crate::warnings::warn(
                         "OVERVIEWS=FORCE_USE_EXISTING with no existing overviews (none supplied, none copied from a source): the COG has \
                          none, as GDAL's COG driver writes none"
@@ -1390,13 +1438,17 @@ fn plan(raster: &Raster, opts: &TiffOptions) -> Result<Plan> {
     };
     // GDAL's COG driver records the resampling of the overviews it makes (`@OVERVIEW_RESAMPLING`,
     // an IMAGE_STRUCTURE item): the option as given, else `GetResampling`'s; for overviews it
-    // copies, the source's `RESAMPLING` item; none for overviews supplied as they are.
+    // copies (in rows, or supplied with the source's), the source's `RESAMPLING` item; none for
+    // overviews supplied as they are.
     let image_structure: Vec<(String, String)> = match (tile, &opts.source_overviews) {
-        _ if !opts.supplied_overviews.is_empty() => Vec::new(),
+        _ if !opts.supplied_overviews.is_empty() && opts.copied_resampling.is_none() => Vec::new(),
+        _ if !opts.copied_levels.is_empty() || opts.copied_resampling.is_some() => {
+            opts.copied_resampling.iter().map(|r| ("OVERVIEW_RESAMPLING".to_string(), r.clone())).collect()
+        }
         (Some(_), Some(path)) if opts.cog => crate::LazyRaster::open_tiff(path)
             .ok()
             .flatten()
-            .and_then(|mut s| s.overview_resampling())
+            .and_then(|mut s| s.copied_overview_resampling())
             .map(|r| vec![("OVERVIEW_RESAMPLING".to_string(), r)])
             .unwrap_or_default(),
         (Some((t, _)), None)
@@ -1714,11 +1766,13 @@ fn copy_source_overviews(path: &str, raster: &Raster, opts: &TiffOptions, levels
         return Err(Error::InvalidArgument(format!("{path}: not the raster written")));
     }
     let first = opts.source_overview_level.map_or(0, |i| i + 1);
+    // OVERVIEW_COUNT keeps the first levels of the source's, as GDAL's COG driver does.
+    let last = opts.overview_count.map_or(sizes.len(), |n| first.saturating_add(n).min(sizes.len()));
     let has_base_mask = opts.source_overview_level.map_or_else(|| src.has_mask(), |i| src.level_has_own_mask(i));
     let tile = opts.tile_size.unwrap_or(512) as usize;
     // GDAL 3.13.3 generates a missing mask pyramid only beyond the output tile.
     // Smaller sources retain all-valid missing masks even when image overviews exist.
-    let has_overview_mask = (first..sizes.len()).any(|i| src.level_has_own_mask(i));
+    let has_overview_mask = (first..last).any(|i| src.level_has_own_mask(i));
     let destination_only_mask = opts.mask.is_some() && !has_base_mask;
     let preserve_level_masks = !destination_only_mask && (has_overview_mask || (has_base_mask && width <= tile && height <= tile));
     if masks.is_empty() && has_overview_mask {
@@ -1727,7 +1781,7 @@ fn copy_source_overviews(path: &str, raster: &Raster, opts: &TiffOptions, levels
         masks.push(Vec::new());
     }
     let block = gdal_overview::ovr_block(opts.source_block);
-    for (i, (w, h)) in sizes.into_iter().enumerate().skip(first) {
+    for (i, (w, h)) in sizes.into_iter().enumerate().take(last).skip(first) {
         let level = src.read_window(crate::Window::full(w, h), &crate::WindowOptions { bands: Vec::new(), overview: Some(i) })?;
         if let Some(bits) = opts.nbits {
             let max = (1u64 << bits) - 1;
@@ -3484,9 +3538,15 @@ impl CogWriter {
         crate::dataset::fallible::check_raster_buffer("a GeoTIFF tile", tile, tile, chunk_spp, raster.data_type)?;
         let planes = if layout.planar { raster.bands / layout.parts } else { 1 };
         let mut sizes = vec![(raster.cols, raster.rows)];
-        sizes.extend(gdal_overview::cog_sizes(raster.cols, raster.rows, tile, opts.overview_count));
+        // A source's overviews are given as rows of their own, not computed from the image's.
+        let copied = !opts.copied_levels.is_empty();
+        if copied {
+            sizes.extend(opts.copied_levels.iter().copied());
+        } else {
+            sizes.extend(gdal_overview::cog_sizes(raster.cols, raster.rows, tile, opts.overview_count));
+        }
         let (method, block) = (cog_method(opts), gdal_overview::ovr_block(opts.source_block));
-        let builds = (1..sizes.len())
+        let builds = (1..if copied { 1 } else { sizes.len() })
             .map(|level| {
                 // As GDAL does, each overview is computed from the previous one when it is larger.
                 let src = if sizes[level - 1].0 > sizes[level].0 { level - 1 } else { 0 };
@@ -3575,6 +3635,47 @@ impl CogWriter {
     pub(crate) fn write_rows_masked(&mut self, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
         self.admit(&data, rows, mask.as_deref(), false)?;
         self.take_admitted(data, rows, mask)
+    }
+
+    /// Appends the next `rows` rows of every band of a source overview the COG copies
+    /// ([`TiffOptions::copied_levels`]): `level` is 1 for the first, and `mask` holds the rows of
+    /// the level's own mask when the COG has masks. The levels are given in any order, each from
+    /// its top. As [`Self::write_rows_masked`], the rows are checked before any is taken.
+    ///
+    /// # Errors
+    /// For a level the COG does not copy, rows of another data type or shape or past the level's
+    /// height, a mask given or missing, a call too large for the memory the process can use, and
+    /// after rows failed to be written ([`Self::refuse_failed`]).
+    pub(crate) fn write_level_rows(&mut self, level: usize, data: RasterData, rows: usize, mask: Option<Vec<u8>>) -> Result<()> {
+        self.refuse_failed()?;
+        if level == 0 || level >= self.levels.len() || !self.builds.is_empty() {
+            return Err(Error::InvalidArgument(format!("the COG copies no overview {level}")));
+        }
+        let l = &self.levels[level];
+        if data.data_type() != self.data_type {
+            return Err(Error::InvalidArgument("the rows are not of the raster's data type".into()));
+        }
+        if l.mask.is_some() != mask.is_some() || mask.as_ref().is_some_and(|m| l.cols.checked_mul(rows) != Some(m.len())) {
+            return Err(Error::InvalidArgument(format!("give {rows} rows of the overview's mask exactly when the COG has masks")));
+        }
+        if rows > l.rows - l.received || l.cols.checked_mul(rows).and_then(|n| n.checked_mul(self.bands)) != Some(data.len()) {
+            return Err(Error::InvalidArgument(format!(
+                "{} values for {rows} rows of {} bands of {} columns of overview {level}, which has {} rows left",
+                data.len(),
+                self.bands,
+                l.cols,
+                l.rows - l.received
+            )));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        self.land_compressed()?;
+        let bytes = data.len().checked_mul(self.data_type.size_bytes());
+        let bytes = bytes.and_then(|bytes| self.call_bytes_for(level, bytes, mask.as_ref().map_or(0, Vec::len), rows, false));
+        crate::dataset::fallible::check_usable(bytes, || "rows of a copied overview are too large to allocate".into())
+            .map_err(Error::ResourceLimit)?;
+        let mask = mask.map(|m| m.into_iter().map(|v| if v != 0 { 255 } else { 0 }).collect());
+        let pushed = if rows > 0 { self.push(level, data, rows, mask) } else { Ok(()) };
+        self.fail_on(pushed)
     }
 
     /// Checks a call giving `rows` rows (`data`, and `mask` when the COG has a mask) before it
@@ -3957,6 +4058,12 @@ impl CogWriter {
     /// thread computes them one at a time, and each build copies the rows later blocks read after
     /// each block row.
     fn call_bytes(&self, data: usize, mask: usize, rows: usize, borrowed: bool) -> Option<usize> {
+        self.call_bytes_for(0, data, mask, rows, borrowed)
+    }
+
+    /// [`Self::call_bytes`] for rows given to `level` (0 for full resolution, `>= 1` for a copied
+    /// overview).
+    fn call_bytes_for(&self, level: usize, data: usize, mask: usize, rows: usize, borrowed: bool) -> Option<usize> {
         // Saturating: a term at `usize::MAX` is more than the address space holds.
         let sum = |parts: &[usize]| parts.iter().fold(0usize, |total, n| total.saturating_add(*n));
         let size = self.data_type.size_bytes();
@@ -3967,13 +4074,14 @@ impl CogWriter {
         let (built, waiting): (Vec<_>, Vec<_>) = (self.builds.iter().map(held).collect(), self.levels.iter().map(pending).collect());
         // The rows given, the writer's copy of them when they are lent, and a copy for each overview
         // build that reads the full resolution (each appends them to the rows it holds).
-        let copies = 1 + usize::from(borrowed) + self.builds.iter().filter(|b| b.src == 0).count();
+        let copies = 1 + usize::from(borrowed) + if level == 0 { self.builds.iter().filter(|b| b.src == 0).count() } else { 0 };
         let mut terms = vec![new.saturating_mul(copies), sum(&built).saturating_mul(2), sum(&waiting).saturating_mul(2)];
-        let l0 = &self.levels[0];
-        let masked = l0.mask.is_some();
+        let l = &self.levels[level];
+        let masked = l.mask.is_some();
+        let any_masked = self.levels.iter().any(|l| l.mask.is_some());
         // Rows (with those pending) that are not whole rows of tiles are joined, then cut in two:
         // the rows pending are held a third time.
-        let cut = l0.pending_rows > 0 || (!rows.is_multiple_of(self.tile) && l0.received.saturating_add(rows) < l0.rows);
+        let cut = l.pending_rows > 0 || (!rows.is_multiple_of(self.tile) && l.received.saturating_add(rows) < l.rows);
         terms.extend([new.saturating_mul(2 * usize::from(cut)), sum(&waiting)]);
         // A block row of a level: its rows of every band, and of the mask when the COG has one.
         let output = |b: &CogBuild| b.plan.rows(0).0.saturating_mul(b.plan.dst.0).saturating_mul(self.bands * size + usize::from(masked));
@@ -4014,11 +4122,16 @@ impl CogWriter {
             let (image_chunks, mask_tiles) = self.chunks(i, r);
             Compressing { bytes: bytes.saturating_add(self.encoded_bytes(i, r)), image_chunks, mask_tiles }
         };
-        let compressed =
-            |i: usize, r: usize| tiles(i, r, r.saturating_mul(self.levels[i].cols).saturating_mul(self.bands * size + usize::from(masked)));
-        let given = l0.pending_rows.saturating_add(rows);
-        let ready = if l0.received.saturating_add(rows) >= l0.rows { given } else { given / self.tile * self.tile };
-        let mut entries = vec![tiles(0, ready, 0)];
+        let compressed = |i: usize, r: usize| {
+            tiles(
+                i,
+                r,
+                r.saturating_mul(self.levels[i].cols).saturating_mul(self.bands * size + usize::from(self.levels[i].mask.is_some())),
+            )
+        };
+        let given = l.pending_rows.saturating_add(rows);
+        let ready = if l.received.saturating_add(rows) >= l.rows { given } else { given / self.tile * self.tile };
+        let mut entries = vec![tiles(level, ready, 0)];
         #[cfg(not(target_family = "wasm"))]
         entries.extend(self.in_flight.iter().map(|(i, r, _)| compressed(*i, *r)));
         let overview = self.builds.iter().map(|b| {
@@ -4046,7 +4159,7 @@ impl CogWriter {
         let working = [
             image.saturating_mul(threads.min(most_at_once(|c| c.image_chunks))),
             mask.saturating_mul(threads.min(most_at_once(|c| c.mask_tiles))),
-            if masked || matches!(self.encoding.0, Compression::Deflate | Compression::LercDeflate) {
+            if any_masked || matches!(self.encoding.0, Compression::Deflate | Compression::LercDeflate) {
                 threads.saturating_mul(crate::deflate_compress::SCRATCH_BYTES)
             } else {
                 0
@@ -4110,6 +4223,10 @@ impl CogWriter {
         #[cfg(not(target_family = "wasm"))]
         while !self.in_flight.is_empty() {
             self.land()?;
+        }
+        // The levels computed are complete once their last block rows are in; those copied, once given.
+        if let Some((i, l)) = self.levels.iter().enumerate().find(|(_, l)| l.received != l.rows) {
+            return Err(Error::InvalidArgument(format!("{} rows written of the {} of overview {i}", l.received, l.rows)));
         }
         let mut dirs = Vec::with_capacity(self.levels.len());
         for (i, l) in self.levels.iter_mut().enumerate() {
@@ -5795,6 +5912,101 @@ mod tests {
         }
         let gtiff = crate::write_raster(&r, dir.path().join("g.tif").to_str().unwrap(), &options(crate::formats::RasterDriver::GTiff));
         assert!(gtiff.is_err());
+    }
+
+    /// A COG written in rows with the overviews of a source copied (rows of each overview given
+    /// in odd amounts, the levels out of order, with a mask of their own) is the file the whole
+    /// writer makes of the same overviews supplied, byte for byte.
+    #[test]
+    fn copied_overview_rows_make_the_file_supplied_overviews_do() {
+        let r = layouts_raster(1, DataType::F32);
+        let sizes = [(35, 25), (18, 13), (9, 7), (5, 4)];
+        let supplied: Vec<_> = sizes.iter().enumerate().map(|(i, (w, h))| level_raster(*w, *h, i + 1)).collect();
+        let mask = |w: usize, h: usize, k: usize| -> Vec<u8> { (0..w * h).map(|i| u8::from(!(i + k).is_multiple_of(5)) * 7).collect() };
+        for masked in [false, true] {
+            let mut creation_options: Vec<(String, String)> = vec![("BLOCKSIZE".into(), "16".into())];
+            creation_options.push(("COMPRESS".into(), "DEFLATE".into()));
+            let whole = crate::RasterWriteOptions {
+                driver: Some(crate::formats::RasterDriver::Cog),
+                creation_options: creation_options.clone(),
+                overview_data: supplied.clone(),
+                mask: masked.then(|| mask(70, 50, 0)),
+                ..Default::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let expected = dir.path().join("whole.tif");
+            crate::write_raster(&r, expected.to_str().unwrap(), &whole).unwrap();
+            let rows = crate::RasterWriteOptions { overview_data: Vec::new(), ..whole.clone() };
+            let mut opts = TiffOptions::from_write_options(&rows, true, Some(-1.0)).unwrap().unwrap();
+            opts.copied_levels = sizes.to_vec();
+            let streamed = dir.path().join("rows.tif");
+            let mut w = CogWriter::create(streamed.to_str().unwrap(), &r, &opts).unwrap();
+            // The levels' rows come in 3, 5 and 4 at a time, the smallest first and the full resolution last.
+            for (i, ov) in supplied.iter().enumerate().rev() {
+                let step = [3, 5, 4, 2][i];
+                let mut y = 0;
+                while y < ov.rows {
+                    let n = step.min(ov.rows - y);
+                    let RasterData::F32(v) = &ov.data else { unreachable!() };
+                    let part = RasterData::F32(v[y * ov.cols..(y + n) * ov.cols].to_vec());
+                    let m = masked.then(|| mask(ov.cols, ov.rows, 0)[y * ov.cols..(y + n) * ov.cols].to_vec());
+                    w.write_level_rows(i + 1, part, n, m).unwrap();
+                    y += n;
+                }
+            }
+            // A level given too many rows, or a missing mask, is refused without taking any.
+            assert!(w.write_level_rows(1, level_raster(35, 1, 1).data.clone(), 1, masked.then(|| vec![1; 35])).is_err());
+            assert!(w.write_level_rows(9, RasterData::F32(vec![0.0; 5]), 1, None).is_err());
+            let RasterData::F32(base) = &r.data else { unreachable!() };
+            for y in (0..50).step_by(10) {
+                let m = masked.then(|| mask(70, 50, 0)[y * 70..(y + 10) * 70].to_vec());
+                w.write_rows_masked(RasterData::F32(base[y * 70..(y + 10) * 70].to_vec()), 10, m).unwrap();
+            }
+            w.finish().unwrap();
+            if !masked {
+                assert_eq!(std::fs::read(&streamed).unwrap(), std::fs::read(&expected).unwrap());
+                continue;
+            }
+            // The whole writer makes the masks of supplied overviews from the full resolution's; the
+            // rows of the masks given are the masks of the copied levels, as given.
+            let mut read = crate::LazyRaster::open_tiff(streamed.to_str().unwrap()).unwrap().unwrap();
+            for (i, ov) in supplied.iter().enumerate() {
+                let given: Vec<u8> = mask(ov.cols, ov.rows, 0).into_iter().map(|v| if v != 0 { 255 } else { 0 }).collect();
+                assert_eq!(read.read_level_mask(crate::Window::full(ov.cols, ov.rows), Some(i)).unwrap(), Some(given), "level {i}");
+            }
+        }
+        // A level left incomplete is refused when the file is finished.
+        let opts = TiffOptions { cog: true, tile_size: Some(16), copied_levels: vec![(35, 25)], ..Default::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = CogWriter::create(dir.path().join("x.tif").to_str().unwrap(), &r, &opts).unwrap();
+        let RasterData::F32(base) = &r.data else { unreachable!() };
+        w.write_rows(RasterData::F32(base.clone()), 50).unwrap();
+        assert!(w.finish().unwrap_err().to_string().contains("overview 1"));
+    }
+
+    /// `write_level_rows` checks memory against the overview level's own width and pending rows,
+    /// not level 0's (which would inflate narrow overview strips by the decimation factor).
+    #[test]
+    fn copied_overview_call_bytes_uses_overview_level_dimensions() {
+        let cfg = crate::raster::RasterConfig { cols: 16_384, rows: 16, bands: 1, data_type: DataType::F32, ..Default::default() };
+        let header = Raster::from_data_native(cfg, RasterData::F32(vec![0.0; 16_384 * 16])).unwrap();
+        let opts = TiffOptions { cog: true, tile_size: Some(16), copied_levels: vec![(64, 16)], ..Default::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = CogWriter::create(dir.path().join("wide.tif").to_str().unwrap(), &header, &opts).unwrap();
+        w.write_rows(RasterData::F32(vec![0.0; 16_384 * 16]), 16).unwrap();
+        let ov_bytes = 64 * 16 * std::mem::size_of::<f32>();
+        let lvl1 = w.call_bytes_for(1, ov_bytes, 0, 16, false).unwrap();
+        let lvl0 = w.call_bytes_for(0, ov_bytes, 0, 16, false).unwrap();
+        assert!(
+            lvl0.saturating_sub(lvl1) >= (16_384 - 64) * 16 * std::mem::size_of::<f32>(),
+            "overview call_bytes ({lvl1}) should reflect level 1's 64 cols, not level 0's 16384 cols ({lvl0})"
+        );
+        // Pending rows on level 1 also affect `cut` for level 1 even after level 0 is complete.
+        w.write_level_rows(1, RasterData::F32(vec![0.0; 64 * 8]), 8, None).unwrap();
+        let after_partial = w.call_bytes_for(1, 64 * 8 * std::mem::size_of::<f32>(), 0, 8, false).unwrap();
+        assert!(after_partial > 0);
+        w.write_level_rows(1, RasterData::F32(vec![0.0; 64 * 8]), 8, None).unwrap();
+        w.finish().unwrap();
     }
 
     /// Supplied overviews are refused where they cannot be written as given: another band count,

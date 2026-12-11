@@ -215,6 +215,22 @@ pub(crate) fn check_recognised(driver: RasterDriver, path: &str) -> Result<()> {
 /// Opens a raster of a raw layout (the samples at fixed offsets in a data file) for its header.
 type RawOpener = fn(&Path) -> Result<common::RawRaster>;
 
+/// The labelled raw driver, ENVI or EHdr, that reads a local data file by the header beside it,
+/// whatever driver its name points to: [`raw_opener`] opens the file with it, and the allow-list
+/// identifies the file by it (`formats::identify`).
+pub(crate) fn labelled_raw_driver(path: &str) -> Option<RasterDriver> {
+    let p = Path::new(path);
+    // Labelled raw rasters (a data file with a `.hdr`) use many extensions; the formats with
+    // extensions of their own are never sniffed as such.
+    if !matches!(RasterDriver::for_extension(path), None | Some(RasterDriver::ENVI | RasterDriver::EHdr | RasterDriver::HFA)) {
+        return None;
+    }
+    if envi::is_envi(p) {
+        return Some(RasterDriver::ENVI);
+    }
+    ehdr::is_ehdr(p).then_some(RasterDriver::EHdr)
+}
+
 /// The raw-layout driver (EHdr, ENVI, ERS, GSBG, RST, SAGA, SRTMHGT) that reads a local file,
 /// found as `read_own` finds a file's driver: `None` when another driver reads it, so that a
 /// raster read whole and read by window are read by the same driver. The drivers found by a file's
@@ -223,14 +239,10 @@ type RawOpener = fn(&Path) -> Result<common::RawRaster>;
 fn raw_opener(path: &str) -> Option<RawOpener> {
     let p = Path::new(path);
     let by_extension = RasterDriver::for_extension(path);
-    // Labelled raw rasters (a data file with a `.hdr`) use many extensions; the formats with
-    // extensions of their own are never sniffed as such.
-    let raw_candidate = matches!(by_extension, None | Some(RasterDriver::ENVI | RasterDriver::EHdr | RasterDriver::HFA));
-    if raw_candidate && envi::is_envi(p) {
-        return Some(envi::open_recognised);
-    }
-    if raw_candidate && ehdr::is_ehdr(p) {
-        return Some(ehdr::open_recognised);
+    match labelled_raw_driver(path) {
+        Some(RasterDriver::ENVI) => return Some(envi::open_recognised),
+        Some(RasterDriver::EHdr) => return Some(ehdr::open_recognised),
+        _ => {}
     }
     #[cfg(feature = "zarr")]
     if zarr::is_zarr(p) {
@@ -597,8 +609,10 @@ mod content_allow_list_tests {
 
     fn assert_refused(outcomes: &[std::result::Result<&'static str, String>], driver: &str, what: &str) {
         for (i, o) in outcomes.iter().enumerate() {
-            // By its content ("holds GSBG data, and the GSBG driver..."), or by its name (`x.grd`).
-            let refused = o.as_ref().is_err_and(|e| e.contains(&format!("the {driver} driver is not allowed (allowed: ")));
+            // By its content ("holds GSBG data, and the GSBG driver...", the driver's upper-case name
+            // when the allow-list's identification finds it), or by its name (`x.grd`).
+            let names = [driver.to_string(), crate::formats::canonical_driver_name(driver)];
+            let refused = o.as_ref().is_err_and(|e| names.iter().any(|d| e.contains(&format!("the {d} driver is not allowed (allowed: "))));
             assert!(refused, "{what}, open #{i}: {o:?}");
         }
     }

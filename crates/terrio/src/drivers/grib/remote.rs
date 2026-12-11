@@ -319,6 +319,19 @@ mod tests {
         Ok(r.read_window(w, &WindowOptions { bands: vec![2], overview: None })?.raster.data.to_f64_vec())
     }
 
+    /// Catches the error of a remote GRIB file that cannot be read repeating its URL with the
+    /// query, where a signed URL carries its credentials: the file, cut short, is named without it.
+    #[test]
+    fn the_error_of_a_remote_file_names_it_without_its_query() {
+        let _http = crate::http::cache_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let (_, bytes) = super::super::local::tests::grib_file(dir.path(), 8, 8, 1);
+        let (url, _) = crate::http::tests::serve(bytes[..bytes.len() / 2].to_vec(), crate::http::tests::Mode::Ranges);
+        let url = url.replace("/data", "/f.grib2?sig=FAKE-SIGNATURE");
+        let e = crate::LazyRaster::open(&url).expect_err("a cut GRIB file is refused").to_string();
+        assert!(e.contains("/f.grib2?<redacted>: ") && !e.contains("sig=") && !e.contains("FAKE-SIGNATURE"), "{e}");
+    }
+
     /// Catches the open readers of a remote file each fetching and decoding a band another of them
     /// decoded: of two readers open at once, the second reads band 2 from the block cache as the
     /// first decoded it, without a request, while a reader opened after the process-wide cache of

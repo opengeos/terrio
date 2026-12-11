@@ -2219,7 +2219,32 @@ impl LazyRaster {
         } else {
             options
         };
+        // A COG written from a GeoTIFF with overviews copies them, as GDAL's COG driver does.
+        let copy = self.overviews_to_copy(path, options)?;
+        let with_auto;
+        let options = match &copy {
+            Some(copy) => {
+                with_auto = copy.options(options);
+                &with_auto
+            }
+            None => options,
+        };
         let (width, height, bands) = (self.width(), self.height(), self.band_count());
+        // Overviews copied by a write of the raster read whole, from the file (which the output does
+        // not replace: see `copy_decision`).
+        if let Some(source) = copy.as_ref().and_then(|c| c.whole_source.clone()) {
+            let mut options = options.clone();
+            options.creation_options.push(("@COPY_SRC_OVERVIEWS".into(), source));
+            self.prepare_output_mask(path, &mut options, Window::full(width, height), None)?;
+            let whole = self.read()?;
+            let mut whole = self.copy_header(whole);
+            // The dataset's metadata items, which a window read leaves out (the rows written
+            // below carry them in the header).
+            if let Inner::Tiff(t) = &self.inner {
+                whole.raster.metadata = t.tags.metadata.clone();
+            }
+            return crate::write_raster_dataset(&whole, path, &options);
+        }
         let value_size = self.data_type().size_bytes();
         let block = crate::ops::strips::bounded_alignment(width, bands, value_size, self.row_alignment());
         if let Inner::Source(ds, s) = &self.inner
@@ -2259,12 +2284,19 @@ impl LazyRaster {
                 _ => false,
             };
         if !can_stream {
-            let mut options = options.clone();
+            let mut options = match &copy {
+                Some(copy) => self.options_with_overview_data(copy, options)?,
+                None => options.clone(),
+            };
             self.prepare_output_mask(path, &mut options, Window::full(width, height), None)?;
-            return crate::write_raster_dataset(&self.read()?, path, &options);
+            let header = self.read()?;
+            return crate::write_raster_dataset(&header, path, &options);
         }
         // The header the whole raster is read with.
         let mut header = self.header();
+        if copy.is_some() {
+            header = self.copy_header(header);
+        }
         if let Inner::Tiff(t) = &self.inner {
             header.raster.crs = t.tags.crs_info();
             header.raster.metadata = t.tags.metadata.clone();
@@ -2282,7 +2314,7 @@ impl LazyRaster {
             header.raster.metadata.retain(|(k, _)| k == "AREA_OR_POINT");
         }
         let rows = crate::ops::strips::strip_rows(width, bands, value_size, block);
-        let mut out = crate::ops::strips::StripWriter::create_masked(&header, path, options, source_mask)?;
+        let mut out = crate::ops::strips::StripWriter::create_copying(&header, path, options, source_mask, copy.as_ref())?;
         let read = WindowOptions::default();
         crate::ops::strips::pipelined(
             height.div_ceil(rows),
@@ -2295,7 +2327,331 @@ impl LazyRaster {
             },
             |_, (data, h, mask)| out.write_masked(data, h, mask),
         )?;
+        if let Some(copy) = &copy {
+            self.write_overviews(copy, &mut out, source_mask)?;
+        }
         out.finish()
+    }
+
+    /// The source overviews a COG written to `path` with `options` copies instead of computing its
+    /// own, as GDAL 3.13.3's COG driver does with `OVERVIEWS=AUTO` (the default) or
+    /// `FORCE_USE_EXISTING`: every overview the raster has, or the first `OVERVIEW_COUNT` of them,
+    /// at the sizes it stores them (not the sizes the COG would compute). The overview resampling
+    /// options do not apply to them, as in GDAL. `None` when the output is not a COG, `OVERVIEWS`
+    /// is `IGNORE_EXISTING` or `NONE`, the raster has no overviews, or when they cannot be copied
+    /// in rows:
+    ///
+    /// - the raster is not a GeoTIFF or COG;
+    /// - the COG's overviews are terrio's `area_matched` ones, which are computed (an error with
+    ///   `FORCE_USE_EXISTING`);
+    /// - the COG is compressed in a way this writer does not encode, or has a mask given with the
+    ///   options, or overviews given as arrays or factors;
+    /// - the raster has a mask, and the overviews do not all have a mask of their own: GDAL then
+    ///   generates the mask pyramid from the whole mask, so [`crate::ops::strips::OverviewCopy::whole_source`]
+    ///   names the file to copy the overviews from when it is written with the raster read whole
+    ///   (a local file that fits in memory); else they cannot be copied;
+    /// - the write cannot stream in rows (over the source file, from memory, from a remote source,
+    ///   or via [`LazyRaster::with_copied_overviews`]) and either the overviews have masks of their
+    ///   own or the raster and its copied overviews do not fit in [`crate::usable_memory`].
+    ///
+    /// A raster whose overviews cannot be copied gets computed ones, with a warning, or an error
+    /// with `FORCE_USE_EXISTING`, which never computes them.
+    pub(crate) fn overviews_to_copy(
+        &mut self,
+        path: &str,
+        options: &crate::RasterWriteOptions,
+    ) -> Result<Option<crate::ops::strips::OverviewCopy>> {
+        self.copy_decision(path, options, true, true, true)
+    }
+
+    /// [`LazyRaster::overviews_to_copy`], reporting the overviews it declines to copy when
+    /// `warn_declined` and the overview resampling that does not apply to those it copies when
+    /// `warn_resampling`. When `allow_streaming` is `false` (for callers that always write the
+    /// raster read whole, such as [`LazyRaster::with_copied_overviews`]), copying is restricted
+    /// to unmasked levels that fit in [`crate::usable_memory`].
+    fn copy_decision(
+        &mut self,
+        path: &str,
+        options: &crate::RasterWriteOptions,
+        warn_declined: bool,
+        warn_resampling: bool,
+        allow_streaming: bool,
+    ) -> Result<Option<crate::ops::strips::OverviewCopy>> {
+        use crate::drivers::gtiff_write::{OverviewsMode, TiffOptions};
+        if options.driver.or_else(|| RasterDriver::for_extension(path)) != Some(RasterDriver::Cog) {
+            return Ok(None);
+        }
+        let mode = OverviewsMode::from_options(options)?;
+        if !mode.uses_existing()
+            || !matches!(self.inner, Inner::Tiff(_))
+            || !options.overview_data.is_empty()
+            || !options.overviews.is_empty()
+            || options.creation_options.iter().any(|(k, _)| k.eq_ignore_ascii_case("@COPY_SRC_OVERVIEWS"))
+        {
+            return Ok(None);
+        }
+        let all = self.overviews();
+        if all.is_empty() {
+            return Ok(None);
+        }
+        // The options as the COG writer reads them, without `FORCE_USE_EXISTING`'s warning that
+        // there is nothing to copy.
+        let mut probe = options.clone();
+        probe.creation_options.push(("OVERVIEWS".into(), "AUTO".into()));
+        let declined = |reason: &str| -> Result<Option<crate::ops::strips::OverviewCopy>> {
+            if mode == OverviewsMode::ForceUseExisting {
+                return Err(Error::Unsupported(format!("OVERVIEWS=FORCE_USE_EXISTING cannot write the source's overviews: {reason}")));
+            }
+            if warn_declined {
+                crate::warnings::warn(format!("the source's overviews are not copied but computed, as {reason}"));
+            }
+            Ok(None)
+        };
+        if options.mask.is_some() {
+            // GDAL generates the mask pyramid of a mask given to the destination from its values.
+            return declined("a mask given with the options gets a mask pyramid generated from it");
+        }
+        let Some(parsed) = TiffOptions::from_write_options(&probe, true, None)? else {
+            // A compression this writer does not encode: the usual write reports what it makes of it.
+            return if mode == OverviewsMode::ForceUseExisting {
+                declined("the compression is not one the COG writer encodes")
+            } else {
+                Ok(None)
+            };
+        };
+        if parsed.cog_area_matched.is_some() {
+            // Asked for, so no warning that they are computed.
+            return if mode == OverviewsMode::ForceUseExisting {
+                declined("area-matched overviews are computed from the full resolution")
+            } else {
+                Ok(None)
+            };
+        }
+        // With no overview left to copy (`OVERVIEW_COUNT=0`), the COG still records the resampling.
+        let count = parsed.overview_count.map_or(all.len(), |n| n.min(all.len()));
+        let own_mask_flags: Vec<bool> = (0..count).map(|i| self.level_has_own_mask(i)).collect();
+        let own_masks = own_mask_flags.iter().filter(|&&m| m).count();
+        let resampling = self.copied_overview_resampling();
+        let sizes = all[..count].to_vec();
+        // An output replacing the source is read again while it is written, or the source is read
+        // whole first (remote, in-memory, or `with_copied_overviews`): the masks of the overviews
+        // cannot be copied with them then, and unmasked levels are held whole with the image.
+        let in_place = self.input_paths().is_ok_and(|inputs| crate::ops::strips::overwrites(path, &inputs));
+        let by_rows = allow_streaming && !in_place && matches!(&self.inner, Inner::Tiff(t) if t.file.is_some() || t.zip.is_some());
+        let expected_own_masks = if self.has_mask() { count } else { 0 };
+        if own_masks != expected_own_masks {
+            // GDAL generates the mask pyramid from the whole mask: a local file small enough to be
+            // held (with its copied overview levels and masks) is read whole and written with the
+            // overviews copied from the file.
+            let file = match &self.inner {
+                Inner::Tiff(t) if allow_streaming && !in_place && self.sidecar_ovr.is_none() && !self.has_sidecar_mask() => t.file.as_ref(),
+                _ => None,
+            };
+            let tile = parsed.tile_size.unwrap_or(512) as usize;
+            let has_base_mask = self.has_mask();
+            let preserve_level_masks = own_masks > 0 || (has_base_mask && self.width() <= tile && self.height() <= tile);
+            let bytes = whole_copy_bytes(
+                (self.width(), self.height()),
+                self.band_count(),
+                self.data_type().size_bytes(),
+                has_base_mask,
+                &sizes,
+                |i| if preserve_level_masks { own_mask_flags[i] } else { has_base_mask },
+            );
+            let fits = crate::dataset::fallible::check_usable(bytes, || {
+                "the raster and its copied overviews are too large to hold in memory".into()
+            })
+            .is_ok();
+            return match file {
+                Some(file) if fits => {
+                    if warn_resampling && parsed.cog_resampling_name.is_some() {
+                        crate::warnings::warn(
+                            "OVERVIEW_RESAMPLING does not apply: the source's overviews are copied, as GDAL's COG driver copies them; \
+                             OVERVIEWS=IGNORE_EXISTING computes new ones"
+                                .into(),
+                        );
+                    }
+                    Ok(Some(crate::ops::strips::OverviewCopy {
+                        sizes,
+                        resampling,
+                        whole_source: Some(file.to_string_lossy().into_owned()),
+                    }))
+                }
+                _ => declined("a mask pyramid that does not come from the source's overviews is written whole"),
+            };
+        }
+        if own_masks > 0 && !by_rows {
+            return declined(
+                "the masks of the overviews are copied in rows, which a write over the source, from memory or from a remote source cannot do",
+            );
+        }
+        if !by_rows && !sizes.is_empty() {
+            let bytes =
+                whole_copy_bytes((self.width(), self.height()), self.band_count(), self.data_type().size_bytes(), false, &sizes, |_| false);
+            let fits = crate::dataset::fallible::check_usable(bytes, || {
+                "the raster and its copied overviews are too large to hold in memory".into()
+            })
+            .is_ok();
+            if !fits {
+                return declined("the raster and its copied overviews are too large to hold in memory");
+            }
+        }
+        if warn_resampling && parsed.cog_resampling_name.is_some() {
+            crate::warnings::warn(
+                "OVERVIEW_RESAMPLING does not apply: the source's overviews are copied, as GDAL's COG driver copies them; \
+                 OVERVIEWS=IGNORE_EXISTING computes new ones"
+                    .into(),
+            );
+        }
+        Ok(Some(crate::ops::strips::OverviewCopy { sizes, resampling, whole_source: None }))
+    }
+
+    /// `options` for a writer of the raster read whole, with the overviews `copy` describes read
+    /// whole as [`crate::RasterWriteOptions::overview_data`], which a COG writes as they are: held
+    /// with the image, as the overviews supplied to a write are. Without a mask, which the supplied
+    /// overviews would give a pyramid generated from the image's rather than the source's own.
+    /// Each level is read whole: the writes that need this (over the source file, from a remote or
+    /// in-memory source, or via [`LazyRaster::with_copied_overviews`]) hold the whole raster
+    /// already, and are gated against [`crate::usable_memory`] in `copy_decision` before reading
+    /// any level.
+    fn options_with_overview_data(
+        &mut self,
+        copy: &crate::ops::strips::OverviewCopy,
+        options: &crate::RasterWriteOptions,
+    ) -> Result<crate::RasterWriteOptions> {
+        // The COG records the resampling of the overviews it copies, as when it copies them in rows.
+        let mut options = copy.options(options);
+        if let Some(resampling) = &copy.resampling {
+            options.creation_options.push(("@COPY_OVERVIEW_RESAMPLING".into(), resampling.clone()));
+        }
+        if copy.sizes.is_empty() {
+            return Ok(options);
+        }
+        // `copy_decision` copies the overviews of a masked source only where they are written in rows.
+        if self.has_mask() {
+            return Err(Error::Unsupported("the overviews of a masked source are copied in rows, not with the raster read whole".into()));
+        }
+        options.overview_data = copy
+            .sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &(w, h))| {
+                let level = self.read_window(Window::full(w, h), &WindowOptions { bands: Vec::new(), overview: Some(i) })?;
+                Ok(Arc::new(level.raster))
+            })
+            .collect::<Result<_>>()?;
+        // As `copy_header` for the copy in rows: an overview wider than the image keeps its values,
+        // so the output is as wide as the widest level (an explicit `NBITS` is the caller's).
+        // The width goes through the inheritance policy, which keeps native samples where the
+        // options refuse packed ones (a predictor, JXL).
+        let capacity = (self.data_type().size_bytes() * 8) as u16;
+        let nodatas: Vec<Option<f64>> = (1..=self.band_count()).map(|b| self.band_nodata(b)).collect();
+        if let (Some(base), Some(widest)) = (self.level_sample_bits(None), self.copy_sample_bits(None))
+            && widest > base
+            && let Some(bits) = options.inherited_sample_bits(
+                RasterDriver::Cog,
+                self.data_type(),
+                &vec![Some(widest.min(capacity)); self.band_count()],
+                &nodatas,
+            )
+        {
+            options.creation_options.push(("NBITS".into(), bits.to_string()));
+        }
+        // GDAL ignores the overview resampling for the overviews it copies; supplied ones refuse it.
+        options.overview_resampling = None;
+        options.creation_options.retain(|(k, _)| !k.eq_ignore_ascii_case("OVERVIEW_RESAMPLING") && !k.eq_ignore_ascii_case("RESAMPLING"));
+        Ok(options)
+    }
+
+    /// `options` for writing the raster, read whole, to a COG at `path`: with the source's
+    /// overviews copied as GDAL's COG driver copies them (see `overviews_to_copy`),
+    /// supplied to the writer as [`crate::RasterWriteOptions::overview_data`], for callers that
+    /// write the raster read whole (the WebAssembly bindings): every level is held in memory
+    /// besides the raster, so a copy this way takes about a third more than the raster for
+    /// halved levels, where `write` of a file to another file copies them a strip at a time.
+    /// The options as they are otherwise. The overviews of a masked source, or of one whose
+    /// overviews alone have masks, are not copied this way, as their masks would be lost: they are
+    /// computed, with a warning (an error with `OVERVIEWS=FORCE_USE_EXISTING`).
+    pub fn with_copied_overviews(&mut self, path: &str, options: &crate::RasterWriteOptions) -> Result<crate::RasterWriteOptions> {
+        match self.copy_decision(path, options, true, true, false)? {
+            Some(copy) => self.options_with_overview_data(&copy, options),
+            None => Ok(options.clone()),
+        }
+    }
+
+    /// [`LazyRaster::overviews_to_copy`], for a writer that gives the COG rows only (`translate`):
+    /// overviews that need the raster read whole are declined as other uncopyable ones are.
+    pub(crate) fn overviews_to_copy_in_rows(
+        &mut self,
+        path: &str,
+        options: &crate::RasterWriteOptions,
+    ) -> Result<Option<crate::ops::strips::OverviewCopy>> {
+        let Some(copy) = self.overviews_to_copy(path, options)? else { return Ok(None) };
+        if copy.whole_source.is_none() {
+            return Ok(Some(copy));
+        }
+        let reason = "the masks of its overviews are copied with the raster read whole, which this write does not do";
+        if crate::drivers::gtiff_write::OverviewsMode::from_options(options)?
+            == crate::drivers::gtiff_write::OverviewsMode::ForceUseExisting
+        {
+            return Err(Error::Unsupported(format!("OVERVIEWS=FORCE_USE_EXISTING cannot write the source's overviews: {reason}")));
+        }
+        crate::warnings::warn(format!("the source's overviews are not copied but computed, as {reason}"));
+        Ok(None)
+    }
+
+    /// Whether [`LazyRaster::write`] copies the raster's overviews to a COG at `path` (see
+    /// `overviews_to_copy`).
+    pub fn copies_overviews(&mut self, path: &str, options: &crate::RasterWriteOptions) -> Result<bool> {
+        Ok(self.copy_decision(path, options, true, false, true)?.is_some())
+    }
+
+    /// The header a COG copying the overviews is written from: its sample width (`NBITS`) the
+    /// widest of the levels', so that a source whose overviews are wider than its image keeps them
+    /// whole (unknown widths leave it out, as for any copy).
+    pub(crate) fn copy_header(&self, mut header: RasterDataset) -> RasterDataset {
+        header.set_sample_bits(self.copy_sample_bits(None).unwrap_or(0));
+        header
+    }
+
+    /// The rows of the overviews `copy` describes, written to `out` a strip at a time, each strip
+    /// of the rows of the overview's blocks that fit about 64 MB.
+    pub(crate) fn write_overviews(
+        &mut self,
+        copy: &crate::ops::strips::OverviewCopy,
+        out: &mut crate::ops::strips::StripWriter,
+        source_mask: bool,
+    ) -> Result<()> {
+        let (bands, value_size) = (self.band_count(), self.data_type().size_bytes());
+        for (i, &(width, height)) in copy.sizes.iter().enumerate() {
+            let block = match &self.inner {
+                Inner::Tiff(t) => t.levels.get(i + 1).map(|l| l.block.1),
+                _ => None,
+            };
+            let rows = crate::ops::strips::strip_rows(
+                width,
+                bands,
+                value_size,
+                crate::ops::strips::bounded_alignment(width, bands, value_size, block),
+            );
+            let read = WindowOptions { bands: Vec::new(), overview: Some(i) };
+            crate::ops::strips::pipelined(
+                height.div_ceil(rows),
+                |n| {
+                    let window = Window::new(0, n * rows, width, rows.min(height - n * rows));
+                    let mask = if source_mask {
+                        Some(self.read_level_mask(window, Some(i))?.ok_or_else(|| {
+                            Error::InvalidData(format!("overview {i} has no mask of its own, though the source's mask is copied with it"))
+                        })?)
+                    } else {
+                        None
+                    };
+                    Ok((self.read_window(window, &read)?.raster.data, window.height, mask))
+                },
+                |_, (data, h, mask)| out.write_level(i + 1, data, h, mask),
+            )?;
+        }
+        Ok(())
     }
 
     /// Fetches the byte ranges of the chunks a window read needs, for sources whose bytes the
@@ -3179,6 +3535,31 @@ impl LazyRaster {
         self.level_resampling(0)
     }
 
+    /// The resampling a COG records for the overviews it copies from this raster: the first
+    /// overview's `RESAMPLING` item, else the `OVERVIEW_RESAMPLING` item of the full-resolution
+    /// image's `IMAGE_STRUCTURE`, which a COG's overviews carry none of their own for (GDAL reports
+    /// it as their `RESAMPLING`). Read from the file when asked for.
+    pub(crate) fn copied_overview_resampling(&mut self) -> Option<String> {
+        self.level_resampling(0).or_else(|| if self.sidecar_ovr.is_none() { self.tiff_base_overview_resampling() } else { None })
+    }
+
+    /// The `OVERVIEW_RESAMPLING` item of the `IMAGE_STRUCTURE` domain in the first image's
+    /// `GDAL_METADATA` tag (COGs), if the raster is a GeoTIFF with overviews.
+    fn tiff_base_overview_resampling(&mut self) -> Option<String> {
+        let _scope = self.enter_asset_read().ok()?;
+        let Inner::Tiff(t) = &mut self.inner else { return None };
+        if t.levels.len() < 2 {
+            return None;
+        }
+        t.decoder.seek_to_image(0).ok()?;
+        t.current_ifd = 0;
+        let xml = t.decoder.find_tag(Tag::Unknown(42112)).ok()??.into_string().ok()?;
+        crate::drivers::gtiff_write::gdal_metadata_items(&xml)
+            .into_iter()
+            .find(|i| i.attr("domain") == Some("IMAGE_STRUCTURE") && i.attr("name") == Some("OVERVIEW_RESAMPLING"))
+            .map(|i| i.text.trim().to_string())
+    }
+
     /// A candidate overview's `RESAMPLING`, used by GDAL 3.13.3's best-overview selection.
     pub(crate) fn level_resampling(&mut self, overview: usize) -> Option<String> {
         let _scope = self.enter_asset_read().ok()?;
@@ -3378,6 +3759,30 @@ fn read_sidecar_own_mask(m: &mut LazyRaster, window: Window, (lw, lh): (usize, u
         }
     };
     read_sidecar_mask(m, window, m.level_size(level)?).map(Some)
+}
+
+/// Total bytes held in memory when a source and its copied overviews are written whole: the base
+/// raster, its mask when present, and each copied overview level together with its mask when
+/// copied or generated. Returns `None` on overflow.
+fn whole_copy_bytes(
+    base: (usize, usize),
+    bands: usize,
+    sample_size: usize,
+    base_mask: bool,
+    levels: &[(usize, usize)],
+    level_has_mask: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let pixel_bytes = bands.checked_mul(sample_size)?;
+    let level_bytes = |(w, h): (usize, usize), with_mask: bool| -> Option<usize> {
+        let pixels = w.checked_mul(h)?;
+        let per_pixel = pixel_bytes.checked_add(usize::from(with_mask))?;
+        pixels.checked_mul(per_pixel)
+    };
+    let mut total = level_bytes(base, base_mask)?;
+    for (i, &size) in levels.iter().enumerate() {
+        total = total.checked_add(level_bytes(size, level_has_mask(i))?)?;
+    }
+    Some(total)
 }
 
 /// Maps windows exactly as the nearest fallback in read_tiff_mask/read_sidecar_mask does.
@@ -7675,6 +8080,94 @@ mod tests {
             assert!(r.overviews().is_empty());
             assert_eq!(probes, 0, "{key}={val} should not probe .ovr");
         }
+    }
+
+    #[test]
+    fn whole_copy_bytes_counts_base_overviews_and_masks() {
+        // 1024x1024 1-band U16 with base mask and two halved levels whose masks are generated:
+        // base = 1024*1024*(2+1) = 3_145_728
+        // lvl0 =  512*512*(2+1)  =   786_432
+        // lvl1 =  256*256*(2+1)  =   196_608
+        let total = super::whole_copy_bytes((1024, 1024), 1, 2, true, &[(512, 512), (256, 256)], |_| true).unwrap();
+        assert_eq!(total, 1024 * 1024 * 3 + 512 * 512 * 3 + 256 * 256 * 3);
+        let base_only = 1024 * 1024 * 2;
+        assert!(total > base_only);
+
+        // No base mask, only level 0 has an own mask (preserved mask pyramid):
+        let partial = super::whole_copy_bytes((1024, 1024), 3, 1, false, &[(512, 512), (256, 256)], |i| i == 0).unwrap();
+        assert_eq!(partial, 1024 * 1024 * 3 + 512 * 512 * 4 + 256 * 256 * 3);
+
+        // Overflow in either base or overview levels returns None (refused by check_usable).
+        assert_eq!(super::whole_copy_bytes((usize::MAX, 2), 1, 1, false, &[], |_| false), None);
+        assert_eq!(super::whole_copy_bytes((16, 16), 1, 1, true, &[(usize::MAX, 2)], |_| true), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_local_and_whole_read_overview_copies_are_bounded_by_usable_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big_zero.tif");
+        // 7168 x 4096 U16 = 56 MiB base; 1/2 overview = 14 MiB; combined = 70 MiB > 64 MiB.
+        let cfg = crate::RasterConfig { cols: 7168, rows: 4096, bands: 1, data_type: DataType::U16, ..Default::default() };
+        let base = crate::Raster::from_data_native(cfg, crate::raster::RasterData::U16(vec![0; 7168 * 4096])).unwrap();
+        let ds = RasterDataset::new(base, false);
+        let write_opts = crate::RasterWriteOptions {
+            driver: Some(RasterDriver::Cog),
+            compression: Some("DEFLATE".into()),
+            creation_options: vec![("OVERVIEW_COUNT".into(), "1".into())],
+            ..Default::default()
+        };
+        crate::write_raster_dataset(&ds, path.to_str().unwrap(), &write_opts).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        drop(ds);
+
+        let src_str = path.to_str().unwrap().to_string();
+        let other_str = dir.path().join("other.tif").to_str().unwrap().to_string();
+        crate::par::alone(120, move || {
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: `limit` is a valid rlimit, written by the first call and read by the second.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_RSS, &mut limit) }, 0);
+            limit.rlim_cur = 64 << 20;
+            // SAFETY: as above.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_RSS, &limit) }, 0);
+            assert_eq!(crate::dataset::fallible::usable_memory(), Some(64 << 20));
+
+            let cog_auto = crate::RasterWriteOptions { driver: Some(RasterDriver::Cog), ..Default::default() };
+            let cog_force = crate::RasterWriteOptions {
+                driver: Some(RasterDriver::Cog),
+                creation_options: vec![("OVERVIEWS".into(), "FORCE_USE_EXISTING".into())],
+                ..Default::default()
+            };
+
+            // Non-local (in-memory/remote, `t.file` and `t.zip` both `None`): declined cleanly
+            // without reading any overview level when base + overviews exceed usable memory.
+            let mut non_local = LazyRaster::from_tiff_bytes(bytes).unwrap().expect("TIFF");
+            let _ = crate::warnings::take();
+            assert!(non_local.overviews_to_copy(&other_str, &cog_auto).unwrap().is_none());
+            let warns = crate::warnings::take();
+            assert!(warns.iter().any(|w| w.contains("too large to hold in memory")), "{warns:?}");
+            let err = non_local.overviews_to_copy(&other_str, &cog_force).unwrap_err();
+            assert!(err.to_string().contains("too large to hold in memory"), "{err}");
+
+            // Local file written in-place (`!by_rows`): also declined cleanly.
+            let mut local = LazyRaster::open(&src_str).unwrap();
+            let _ = crate::warnings::take();
+            assert!(local.overviews_to_copy(&src_str, &cog_auto).unwrap().is_none());
+            let warns = crate::warnings::take();
+            assert!(warns.iter().any(|w| w.contains("too large to hold in memory")), "{warns:?}");
+            assert!(local.overviews_to_copy(&src_str, &cog_force).is_err());
+
+            // Local file via `with_copied_overviews` (always whole-read): also declined cleanly.
+            let _ = crate::warnings::take();
+            assert!(local.with_copied_overviews(&other_str, &cog_auto).unwrap().overview_data.is_empty());
+            let warns = crate::warnings::take();
+            assert!(warns.iter().any(|w| w.contains("too large to hold in memory")), "{warns:?}");
+            assert!(local.with_copied_overviews(&other_str, &cog_force).is_err());
+
+            // Local file streamed to another path (`by_rows`): still accepted for streaming copy.
+            assert!(local.overviews_to_copy(&other_str, &cog_auto).unwrap().is_some());
+            true
+        });
     }
 
     fn typed_nodata_grid(width: usize, height: usize) -> crate::ops::Grid {

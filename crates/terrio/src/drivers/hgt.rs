@@ -337,11 +337,11 @@ mod tests {
         crate::formats::check_drivers(path, &["HFA".to_string(), "SRTMHGT".to_string()]).unwrap();
         let id = crate::formats::identify_bytes("N37W120.img", &tile_bytes());
         assert_eq!(id.by_content.as_deref(), Some("SRTMHGT"));
-        // Not a tile: another size, or an Imagine header.
+        // Not a tile: another size, or an Imagine header (identified as Imagine).
         assert_eq!(crate::formats::identify_bytes("N37W120.img", &tile_bytes()[1..]).by_content, None);
         let mut imagine = tile_bytes();
         imagine[..15].copy_from_slice(b"EHFA_HEADER_TAG");
-        assert_eq!(crate::formats::identify_bytes("N37W120.img", &imagine).by_content, None);
+        assert_eq!(crate::formats::identify_bytes("N37W120.img", &imagine).by_content.as_deref(), Some("HFA"));
     }
 
     #[test]

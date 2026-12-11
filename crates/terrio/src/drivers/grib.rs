@@ -346,6 +346,7 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     }
     #[cfg(remote)]
     if let Some(remote) = location.remote().filter(|_| matches!(location, Location::Url(_) | Location::S3 { .. })) {
+        // The error names the file without the userinfo, query or fragment of its URL.
         return Some(remote::open(&remote).map_err(|e| match e {
             Error::InvalidData(m) => Error::InvalidData(format!("{}: {m}", crate::vsi::redact_diagnostic_location(path))),
             e => e,
