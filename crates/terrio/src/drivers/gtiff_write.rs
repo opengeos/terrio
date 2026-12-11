@@ -2122,15 +2122,21 @@ fn apply_predictor(buf: &mut [u8], predictor: u16, row_samples: usize, stride: u
     if predictor < 2 || row_len == 0 {
         return;
     }
+    // Each row is first copied (predictor 2) or split into byte planes (3) into `src`, then
+    // differenced forward from it: reading and writing separate buffers lets the loops vectorize.
+    let mut src = vec![0u8; row_len];
     for row in buf.chunks_exact_mut(row_len) {
         if predictor == 2 {
+            src.copy_from_slice(row);
             macro_rules! diff {
                 ($t:ty) => {{
                     const N: usize = std::mem::size_of::<$t>();
-                    for i in (stride..row_samples).rev() {
-                        let cur = <$t>::from_le_bytes(row[i * N..(i + 1) * N].try_into().unwrap_or_default());
-                        let prev = <$t>::from_le_bytes(row[(i - stride) * N..(i - stride + 1) * N].try_into().unwrap_or_default());
-                        row[i * N..(i + 1) * N].copy_from_slice(&cur.wrapping_sub(prev).to_le_bytes());
+                    let at = stride.min(row_samples) * N;
+                    let cur = src[at..].chunks_exact(N);
+                    for (d, (c, p)) in row[at..].chunks_exact_mut(N).zip(cur.zip(src.chunks_exact(N))) {
+                        let c = <$t>::from_le_bytes(c.try_into().unwrap_or_default());
+                        let p = <$t>::from_le_bytes(p.try_into().unwrap_or_default());
+                        d.copy_from_slice(&c.wrapping_sub(p).to_le_bytes());
                     }
                 }};
             }
@@ -2141,15 +2147,18 @@ fn apply_predictor(buf: &mut [u8], predictor: u16, row_samples: usize, stride: u
                 _ => diff!(u64),
             }
         } else {
-            let tmp = row.to_vec();
-            for i in 0..row_samples {
-                for b in 0..size {
-                    // Little-endian bytes: byte `b` is the (size - 1 - b)th most significant.
-                    row[(size - b - 1) * row_samples + i] = tmp[size * i + b];
+            // Little-endian bytes: byte `b` goes to plane `size - 1 - b`, most significant first.
+            for b in 0..size {
+                let plane = &mut src[(size - b - 1) * row_samples..][..row_samples];
+                for (d, s) in plane.iter_mut().zip(row[b..].iter().step_by(size)) {
+                    *d = *s;
                 }
             }
-            for i in (stride..row_len).rev() {
-                row[i] = row[i].wrapping_sub(row[i - stride]);
+            // `src[at + k]` is paired with `src[k]`: `at` is `stride` whenever the loop runs.
+            let at = stride.min(row_len);
+            row[..at].copy_from_slice(&src[..at]);
+            for (d, (c, p)) in row[at..].iter_mut().zip(src[at..].iter().zip(&src)) {
+                *d = c.wrapping_sub(*p);
             }
         }
     }
@@ -8838,6 +8847,58 @@ following conditions:
         let mut f: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
         apply_predictor(&mut f, 3, 2, 1, 4);
         assert_eq!(f, vec![0x3f, 0x01, 0x40, 0x80, 0x00, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn predictors_match_their_per_sample_definition() {
+        // The definition, a sample (2) or a byte (3) at a time, from the last back to the first.
+        fn reference(buf: &mut [u8], predictor: u16, row_samples: usize, stride: usize, size: usize) {
+            let row_len = row_samples * size;
+            for row in buf.chunks_exact_mut(row_len) {
+                if predictor == 2 {
+                    for i in (stride..row_samples).rev() {
+                        let (mut cur, mut prev) = (0u64, 0u64);
+                        for b in (0..size).rev() {
+                            cur = cur << 8 | u64::from(row[i * size + b]);
+                            prev = prev << 8 | u64::from(row[(i - stride) * size + b]);
+                        }
+                        row[i * size..(i + 1) * size].copy_from_slice(&cur.wrapping_sub(prev).to_le_bytes()[..size]);
+                    }
+                } else {
+                    let tmp = row.to_vec();
+                    for i in 0..row_samples {
+                        for b in 0..size {
+                            row[(size - b - 1) * row_samples + i] = tmp[size * i + b];
+                        }
+                    }
+                    for i in (stride..row_len).rev() {
+                        row[i] = row[i].wrapping_sub(row[i - stride]);
+                    }
+                }
+            }
+        }
+        let mut state = 0x2545_f491_u32;
+        let data: Vec<u8> = (0..3 * 7 * 8 * 4)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        for predictor in [2, 3] {
+            for size in [1, 2, 4, 8] {
+                for row_samples in [1, 3, 7, 28] {
+                    for stride in 1..=5 {
+                        let n = 3 * row_samples * size;
+                        let (mut got, mut want) = (data[..n].to_vec(), data[..n].to_vec());
+                        apply_predictor(&mut got, predictor, row_samples, stride, size);
+                        reference(&mut want, predictor, row_samples, stride, size);
+                        assert_eq!(got, want, "predictor {predictor}, size {size}, {row_samples} samples, stride {stride}");
+                    }
+                }
+            }
+        }
     }
 
     /// `SPARSE_OK` leaves out of a GeoTIFF, written whole or in rows, tiled or striped, by pixel
