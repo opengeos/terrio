@@ -4,7 +4,7 @@
 //     doc/source/programs/gdal_driver_gpkg_repack.rst
 // No code is translated from these sources.
 
-//! GeoPackage storage maintenance, shared with the MCP command surface.
+//! GeoPackage commands (maintenance, validation, INTERLIS import), shared with the MCP surface.
 #[derive(clap::Args)]
 pub struct RepackArgs {
     /// Native GeoPackage or an in-memory /vsimem/ file to compact in place.
@@ -106,7 +106,10 @@ pub fn interlis_import(args: InterlisImportArgs) -> terrio::Result<()> {
         println!("{} reference fields or associations point to several classes: one relation for each", report.split);
     }
     if report.dangling > 0 {
-        println!("{} references point to objects the file does not hold", report.dangling);
+        println!("{} references resolve to no object (missing TID, or not in the basket named)", report.dangling);
+    }
+    if report.unpaired > 0 {
+        println!("{} association objects lack one of their two references", report.unpaired);
     }
     if report.nested > 0 {
         println!("{} references inside structures are not related", report.nested);

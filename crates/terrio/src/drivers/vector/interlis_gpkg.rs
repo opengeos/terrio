@@ -25,14 +25,17 @@ pub struct InterlisImport {
     pub tables: usize,
     /// The relations registered in `gpkgext_relations`.
     pub relations: usize,
-    /// References to objects the file does not hold.
+    /// References that resolve to no object: the file does not hold the `TID`, or not in the
+    /// basket the `BID` names.
     pub dangling: usize,
+    /// Objects of an association with one of its two references missing, which join nothing.
+    pub unpaired: usize,
     /// References inside structures, which stay in their JSON values only.
     pub nested: usize,
     /// Reference fields and associations that point to several classes, split into one relation
     /// for each.
     pub split: usize,
-    /// Classes without `TID` and without two reference fields, which are not related.
+    /// Classes without `TID` whose references are not in exactly two fields, which are not related.
     pub unrelated: Vec<String>,
 }
 
@@ -75,16 +78,22 @@ fn plan(schemas: &[Layer], index: &Index, report: &mut InterlisImport) -> Vec<Ma
                 });
             }
         } else if fields.len() == 2 {
-            let mut ends: BTreeMap<u32, [Option<interlis::Target>; 2]> = BTreeMap::new();
+            // Per object, each end it has a reference in, resolved or not.
+            let mut ends: BTreeMap<u32, [Option<Option<interlis::Target>>; 2]> = BTreeMap::new();
             for (side, references) in fields.values().enumerate() {
                 for &(fid, target) in references {
-                    ends.entry(fid).or_default()[side] = target;
+                    ends.entry(fid).or_default()[side] = Some(target);
                 }
             }
             let mut groups: BTreeMap<(usize, usize), Vec<(u32, u32)>> = BTreeMap::new();
             for [a, b] in ends.into_values() {
-                if let (Some(a), Some(b)) = (a, b) {
-                    groups.entry((a.layer as usize, b.layer as usize)).or_default().push((a.fid + 1, b.fid + 1));
+                match (a, b) {
+                    (Some(Some(a)), Some(Some(b))) => {
+                        groups.entry((a.layer as usize, b.layer as usize)).or_default().push((a.fid + 1, b.fid + 1));
+                    }
+                    // A dangling end is counted above.
+                    (Some(_), Some(_)) => {}
+                    _ => report.unpaired += 1,
                 }
             }
             let name = format!("{}__link", schemas[li].name);
@@ -100,18 +109,18 @@ fn plan(schemas: &[Layer], index: &Index, report: &mut InterlisImport) -> Vec<Ma
 }
 
 /// The mapping tables of one field or association: `name`, followed by the classes joined when
-/// there are several. `suffix` gives them short and in full, the latter for classes that share
-/// their short name.
+/// there are several. `class_names` gives the classes of a group as `(short, full)` names, the
+/// latter for classes that share their short name.
 fn split(
     out: &mut Vec<Mapping>,
     report: &mut InterlisImport,
     name: &str,
     groups: Vec<((usize, usize), Pairs)>,
-    suffix: impl Fn((usize, usize)) -> (String, String),
+    class_names: impl Fn((usize, usize)) -> (String, String),
 ) {
     let several = groups.len() > 1;
     report.split += usize::from(several);
-    let suffixes: Vec<_> = groups.iter().map(|(classes, _)| suffix(*classes)).collect();
+    let suffixes: Vec<_> = groups.iter().map(|(classes, _)| class_names(*classes)).collect();
     let distinct = suffixes.iter().map(|(short, _)| short.to_ascii_lowercase()).collect::<BTreeSet<_>>().len() == suffixes.len();
     for (((base, related), pairs), (short, full)) in groups.into_iter().zip(suffixes) {
         let name = if several { format!("{name}__{}", if distinct { short } else { full }) } else { name.to_string() };
@@ -146,7 +155,7 @@ fn check_names(schemas: &[Layer]) -> Result<()> {
 /// Imports the XTF file at `src` as the GeoPackage `dst`, which is replaced only on success.
 /// `epsg` is the CRS of the geometries, which the file does not declare. Memory grows with the
 /// number of objects, not with the size of the file.
-#[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>) -> Result<InterlisImport> {
     use crate::formats::VectorDriver;
     use crate::stream::GpkgLayersSink;
@@ -262,6 +271,7 @@ mod tests {
             <M.T.Unit TID="u1"><Shape><COORD><C1>1</C1><C2>2</C2></COORD></Shape></M.T.Unit>
             <M.T.UnitParcel><unit REF="u1"/><parcel REF="a1"/></M.T.UnitParcel>
             <M.T.UnitParcel><unit REF="u1"/><parcel REF="gone"/></M.T.UnitParcel>
+            <M.T.UnitParcel><unit REF="u1"/></M.T.UnitParcel>
             <M.T.One><a REF="p1"/></M.T.One>
             <M.T.Three><a REF="p1"/><b REF="a1"/><c REF="u1"/></M.T.Three>
             </M.T>"#,
@@ -286,7 +296,7 @@ mod tests {
 
     fn check(db: &Db, report: &InterlisImport) {
         let unrelated = vec!["T.One".into(), "T.Three".into()];
-        assert_eq!(*report, InterlisImport { tables: 7, relations: 3, dangling: 3, nested: 1, split: 1, unrelated });
+        assert_eq!(*report, InterlisImport { tables: 7, relations: 3, dangling: 3, unpaired: 1, nested: 1, split: 1, unrelated });
         assert_eq!(
             texts(db, "gpkgext_relations", &[1, 3, 5, 6]),
             [

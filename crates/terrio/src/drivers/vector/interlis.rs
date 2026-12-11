@@ -232,8 +232,8 @@ fn feature(fid: u64, (parts, values): Row, fields: &[(String, bool)]) -> Feature
     Feature { fid, geometry: (!parts.is_empty()).then(|| combine(parts)), attributes }
 }
 
-#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 /// A layer of a file read as a stream.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(crate) struct LayerStream {
     /// The layer, without features.
     pub layer: Layer,
@@ -242,8 +242,8 @@ pub(crate) struct LayerStream {
     pub spatial: bool,
 }
 
-#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 /// Where an object is: its layer, its feature id and its basket.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub(crate) struct Target {
     pub layer: u32,
@@ -251,8 +251,8 @@ pub(crate) struct Target {
     basket: u32,
 }
 
-#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 /// A `REF` that a child element of an object holds.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(crate) struct Reference {
     pub layer: u32,
     pub field: u32,
@@ -261,9 +261,9 @@ pub(crate) struct Reference {
     basket: Option<u32>,
 }
 
-#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 /// The objects and references of a transfer, gathered while it is read. Its memory grows with the
 /// number of objects and references.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 #[derive(Default)]
 pub(crate) struct Index {
     /// The number of each basket identifier, and that of the basket being read.
@@ -294,6 +294,7 @@ impl Index {
         if let Some(tid) = object.attr("TID") {
             // `BID` on an object is its original basket, when it is not in it.
             let basket = object.attr("BID").map_or(self.basket, |b| self.basket(b));
+            // Unique along the whole transfer, baskets included (reference manual 3.3.7).
             if self.objects.insert(tid.into(), Target { layer, fid, basket }).is_some() {
                 return Err(invalid(format!("the TID {tid} identifies two objects")));
             }
@@ -387,8 +388,8 @@ pub(crate) fn open_stream(path: &str) -> Result<Vec<LayerStream>> {
     streams(scan(reader, Some(MAX_OBJECT_BYTES), None)?)
 }
 
-#[cfg_attr(not(all(feature = "sqlite", any(not(target_family = "wasm"), target_os = "wasi"))), allow(dead_code))]
 /// [`open_stream`], with the objects and references of the file.
+#[cfg_attr(not(all(feature = "sqlite", not(all(target_arch = "wasm32", target_os = "unknown")))), allow(dead_code))]
 pub(crate) fn open_indexed(path: &str) -> Result<(Vec<LayerStream>, Index)> {
     let (reader, _) = open(path)?;
     let mut index = Index::default();
@@ -396,8 +397,8 @@ pub(crate) fn open_indexed(path: &str) -> Result<(Vec<LayerStream>, Index)> {
     Ok((layers, index))
 }
 
-#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 /// [`read_bytes`], with the objects and references of the file.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(crate) fn read_indexed(bytes: &[u8]) -> Result<(Vec<Layer>, Index)> {
     check_size(bytes.len())?;
     reserve(bytes.len() as u64)?;
@@ -712,7 +713,11 @@ fn add_object(
         }
     }
     if let Some(index) = index {
-        let fid = u32::try_from(layer.len()).map_err(|_| Error::ResourceLimit("INTERLIS: a class has over 4 billion objects".into()))?;
+        // Below the maximum, as the `fid` written is one more.
+        let fid = u32::try_from(layer.len())
+            .ok()
+            .filter(|&n| n < u32::MAX)
+            .ok_or_else(|| Error::ResourceLimit("INTERLIS: a class has over 4 billion objects".into()))?;
         index.add(at as u32, fid, object, &layer.index)?;
     }
     layer.push((geometry_parts, values))
