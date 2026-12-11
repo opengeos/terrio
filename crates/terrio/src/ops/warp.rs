@@ -3519,6 +3519,15 @@ fn short_arc(columns: &[f64], turn: f64) -> Option<(f64, f64)> {
     (high - low < turn / 2.0 - 1e-7).then_some((low, high))
 }
 
+/// In tests, sends every pixel through `warp_row_with`'s general loop, to compare it with the
+/// lean one.
+#[cfg(test)]
+static GENERAL_ROWS: AtomicBool = AtomicBool::new(false);
+
+/// In tests, the pixels `warp_row_with`'s lean loop sampled.
+#[cfg(test)]
+static LEAN_PIXELS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[cfg(test)]
 thread_local! {
     /// Source pixels taken off every side of a guessed window, in tests.
@@ -5601,7 +5610,46 @@ impl WarpContext<'_> {
             }
             ys.iter_mut().for_each(|v| *v = y);
             self.transform_row(&mut xs, &mut ys, &mut ok);
+            // Without masks, a guessed window, per-pixel scales or per-pixel outputs besides the
+            // bands, a point inside the window on the first try needs none of the general loop's
+            // checks: `source_point` would return it unchanged (no retry, no longitude shift) and
+            // no validity test applies, so it is sampled here as the general loop samples it.
+            let lean = !self.guessed
+                && scales.is_none()
+                && !all_bands
+                && !self.unified_center
+                && k.src.shared_valid.is_none()
+                && k.src.alpha_valid.is_none()
+                && out.written.is_none()
+                && !sink.avoid_all_nodata
+                && out.dst_density.is_none()
+                && !wrap.global;
+            #[cfg(test)]
+            let lean = lean && !GENERAL_ROWS.load(Ordering::Relaxed);
+            let (bx, by, bw, bh) = (bounds.0 as f64, bounds.1 as f64, bounds.2 as f64, bounds.3 as f64);
             for i in 0..c.dw {
+                if lean {
+                    let (px, py) = (xs[i], ys[i]);
+                    if ok[i]
+                        && px >= bx
+                        && py >= by
+                        && px + 1e-10 <= bx + bw
+                        && py + 1e-10 <= by + bh
+                        && px >= sxo
+                        && py >= syo
+                        && px + 1e-10 <= sxo + sw
+                        && py + 1e-10 <= syo + sh
+                        // `source_point` shifts x >= src_w regionally; `1e-10` vanishes past 2^20.
+                        && px < self.src_w as f64
+                    {
+                        let ix = ((px + 1e-10) as usize - c.sx).min(c.sw - 1);
+                        let iy = ((py + 1e-10) as usize - c.sy).min(c.sh - 1);
+                        sample_pixel(k, ix, iy, px - sxo, py - syo, &mut out.bands, i);
+                        #[cfg(test)]
+                        LEAN_PIXELS.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
                 let point = ok[i].then_some((xs[i], ys[i]));
                 let Some((px, py)) = self.source_point(wrap, point, i as f64 + 0.5 + c.dx as f64, y, bounds) else {
                     continue;
@@ -7602,8 +7650,34 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
     #[inline(always)]
     fn bilinear_unmasked<O: WarpOut>(&self, sx: f64, sy: f64, sink: &Sink, bands: &mut [&mut [O]], out_i: usize) -> bool {
         let (w, h) = (self.win.sw as i64, self.win.sh as i64);
-        let mut ix = floor_i(sx - 0.5);
-        let mut iy = floor_i(sy - 0.5);
+        let (xa, ya) = (sx - 0.5, sy - 0.5);
+        if xa >= 0.0 && ya >= 0.0 && xa < (w - 1) as f64 && ya < (h - 1) as f64 {
+            // All four taps inside the window: truncation is the floor of these non-negative
+            // values.
+            let (ix, iy) = (xa as i64, ya as i64);
+            let (rx, ry) = (1.5 - (sx - ix as f64), 1.5 - (sy - iy as f64));
+            let (w00, w10, w01, w11) = (rx * ry, (1.0 - rx) * ry, rx * (1.0 - ry), (1.0 - rx) * (1.0 - ry));
+            let div = ((w00 + w10) + w01) + w11;
+            if div < 0.00001 {
+                return false;
+            }
+            let width = self.src.width;
+            let i00 = (self.win.sy + iy as usize - self.src.origin.1) * width + self.win.sx + ix as usize - self.src.origin.0;
+            let i01 = i00 + width;
+            let direct = sink.direct_out::<O>();
+            for (b, o) in bands.iter_mut().enumerate() {
+                let band = self.src.bands[b];
+                let (r0, r1) = (&band[i00..i00 + 2], &band[i01..i01 + 2]);
+                // Keep the sequential addition order of `Kernel::bilinear` / GDAL so `f64` outputs
+                // and cancelling large terms stay bit-for-bit identical.
+                let acc = ((T::to_f64(r0[0]) * w00 + T::to_f64(r0[1]) * w10) + T::to_f64(r1[0]) * w01) + T::to_f64(r1[1]) * w11;
+                let v = if div != 1.0 { acc / div } else { acc };
+                o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
+            }
+            return true;
+        }
+        let mut ix = floor_i(xa);
+        let mut iy = floor_i(ya);
         let mut rx = 1.5 - (sx - ix as f64);
         let mut ry = 1.5 - (sy - iy as f64);
         let (mut last_x, mut last_y) = (1, 1);
@@ -7620,27 +7694,6 @@ impl<'a, T: crate::pixel::Pixel> Kernel<'a, T> {
         let width = self.src.width as i64;
         let row0 = (self.win.sy as i64 + iy - self.src.origin.1 as i64) * width + self.win.sx as i64 - self.src.origin.0 as i64;
         let direct = sink.direct_out::<O>();
-        if last_x == 1 && last_y == 1 && ix >= 0 && ix + 1 < w && iy >= 0 && iy + 1 < h {
-            let (w00, w10, w01, w11) = (rx * ry, (1.0 - rx) * ry, rx * (1.0 - ry), (1.0 - rx) * (1.0 - ry));
-            let div = ((w00 + w10) + w01) + w11;
-            if div < 0.00001 {
-                return false;
-            }
-            let normalize = div != 1.0;
-            let i00 = (row0 + ix) as usize;
-            let i01 = (row0 + width + ix) as usize;
-            for (b, o) in bands.iter_mut().enumerate() {
-                let band = self.src.bands[b];
-                let r0 = &band[i00..i00 + 2];
-                let r1 = &band[i01..i01 + 2];
-                // Keep the sequential addition order of `Kernel::bilinear` / GDAL so `f64` outputs
-                // and cancelling large terms stay bit-for-bit identical.
-                let acc = ((T::to_f64(r0[0]) * w00 + T::to_f64(r0[1]) * w10) + T::to_f64(r1[0]) * w01) + T::to_f64(r1[1]) * w11;
-                let v = if normalize { acc / div } else { acc };
-                o[out_i] = if direct { O::warp_round_from(v) } else { O::from_sink(sink.value(v, b)) };
-            }
-            return true;
-        }
         let mut taps = [(0usize, 0.0f64); 4];
         let mut ntaps = 0usize;
         let mut div = 0.0;
@@ -13623,6 +13676,64 @@ mod tests {
         }
     }
 
+    /// `warp_row_with`'s lean loop, which samples a point inside its chunk's window on the first
+    /// try without the general loop's checks, gives the general loop's values bit for bit: a UTM
+    /// source warped to longitudes and latitudes in GDAL's chunk-dependent sampling, in chunks
+    /// small enough that many points fall within a pixel of a window's edge (where the general
+    /// loop transforms them again exactly), for every point kernel and two output types.
+    #[test]
+    fn lean_rows_sample_as_the_general_loop() {
+        let source = raster(97, 83, [500_000.0, 30.0, 0.0, 4_650_000.0, 0.0, -30.0], 32631, |c, r| {
+            ((c * 37 + r * 91) % 251) as f64 * 1.25 - 40.0 + (c as f64 * 0.13).sin()
+        });
+        let lean_before = LEAN_PIXELS.load(Ordering::Relaxed);
+        for resampling in [Resampling::Nearest, Resampling::Bilinear, Resampling::Cubic, Resampling::CubicSpline, Resampling::Lanczos] {
+            for output_type in [DataType::F32, DataType::U8] {
+                let options = WarpOptions {
+                    dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+                    resampling,
+                    output_type: Some(output_type),
+                    grid_invariant: false,
+                    kernel_version: KernelVersion::Gdal313,
+                    memory_limit: 4096.0,
+                    ..Default::default()
+                };
+                let bits = |v: Vec<f64>| v.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+                GENERAL_ROWS.store(true, Ordering::Relaxed);
+                let general = warp(&[&source], &options).unwrap().raster.data.to_f64_vec();
+                GENERAL_ROWS.store(false, Ordering::Relaxed);
+                let lean = warp(&[&source], &options).unwrap().raster.data.to_f64_vec();
+                assert_eq!(bits(lean), bits(general), "{resampling:?} {output_type:?}");
+            }
+        }
+        assert!(LEAN_PIXELS.load(Ordering::Relaxed) > lean_before, "the lean loop sampled pixels");
+    }
+
+    /// A point at the stored east edge of a one-turn regional source wide enough that `1e-10` is
+    /// below half an ulp (2^20 columns) still takes the general loop's longitude shift to column 0,
+    /// rather than the lean loop's clamp to the last column.
+    #[test]
+    fn lean_rows_keep_the_regional_longitude_shift_at_the_east_edge() {
+        let w = 1 << 20;
+        let p = 360.0 / w as f64;
+        let source = raster(w, 2, [-180.0, p, 0.0, 1.0, 0.0, -1.0], 4326, |c, _| c as f64);
+        let options = WarpOptions {
+            dst_srs: Some(SpatialRef::from_epsg(4326).unwrap()),
+            dst_transform: Some([180.0 - p / 2.0, p, 0.0, 1.0, 0.0, -1.0]),
+            size: Some((2, 2)),
+            output_type: Some(DataType::F64),
+            resampling: Resampling::Nearest,
+            grid_invariant: false,
+            periodic_longitude: false,
+            ..Default::default()
+        };
+        GENERAL_ROWS.store(true, Ordering::Relaxed);
+        let general = warp(&[&source], &options).unwrap().raster.data.to_f64_vec();
+        GENERAL_ROWS.store(false, Ordering::Relaxed);
+        let lean = warp(&[&source], &options).unwrap().raster.data.to_f64_vec();
+        assert_eq!(lean, general);
+    }
+
     /// Direct typed `WarpOut::warp_round_from` matches `warp_round(v, dt) as T` across every
     /// output type, and `RegionWarp::warp` tracks unwritten pixels and avoids nodata identically
     /// when writing directly without `f64` staging.
@@ -13754,6 +13865,44 @@ mod tests {
                 let (m_out, m_w) = rw.warp(region, win, &src_slice, Some(mask_slice), 0.0, false).unwrap();
                 assert_eq!(u_w, m_w, "{method:?} px={px}");
                 assert_eq!(u_out.to_f64_vec(), m_out.to_f64_vec(), "{method:?} px={px}");
+            }
+        }
+    }
+
+    /// The unmasked bilinear kernel gives the per-band kernel's values bit for bit at every point
+    /// of a window, in its interior (all four taps inside) and along its edges: a window offset in
+    /// its source data, sampled every 0.1 pixel.
+    #[test]
+    fn unmasked_bilinear_matches_the_per_band_kernel_everywhere() {
+        let (width, height) = (9usize, 7usize);
+        let data: Vec<f64> = (0..width * height).map(|i| 1.0 + ((i * 37) % 23) as f64 * 0.731 + (i as f64 * 0.17).sin()).collect();
+        let bands = [data.as_slice()];
+        let masks = [None];
+        let src = SrcData { bands: &bands, valid: &masks, density: None, alpha_valid: None, shared_valid: None, width, origin: (3, 2) };
+        let win = Chunk { dx: 0, dy: 0, dw: 1, dh: 1, sx: 4, sy: 3, sw: 6, sh: 5, raw_w: 6.0, raw_h: 5.0 };
+        let k = Kernel::new(&src, win, 1.0, 1.0, Resampling::Bilinear);
+        let sink = Storage {
+            work_type: DataType::F64,
+            out_type: DataType::F64,
+            dst_nodata: vec![None],
+            resampling: Resampling::Bilinear,
+            bands: 1,
+            src_masked: false,
+            avoid_nodata: Some(false),
+            avoid_all_nodata: false,
+        }
+        .sink(false);
+        for j in 0..=50 {
+            for i in 0..=60 {
+                let (sx, sy) = (i as f64 * 0.1, j as f64 * 0.1);
+                let mut out_band = [f64::NAN; 1];
+                let mut out_slices: [&mut [f64]; 1] = [&mut out_band];
+                let found = k.bilinear_unmasked(sx, sy, &sink, &mut out_slices, 0);
+                let want = k.bilinear(0, sx, sy);
+                assert_eq!(found, want.is_some(), "({sx}, {sy})");
+                if let Some(want) = want {
+                    assert_eq!(out_band[0].to_bits(), want.to_bits(), "({sx}, {sy}): {} against {want}", out_band[0]);
+                }
             }
         }
     }
