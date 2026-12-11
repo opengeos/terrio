@@ -115,6 +115,8 @@ mod pointcloud;
 mod pointcloud_features;
 #[path = "../pointcloud_more.rs"]
 mod pointcloud_more;
+#[path = "../pointcloud_vpc.rs"]
+mod pointcloud_vpc;
 #[path = "../pointcloud_write_filters.rs"]
 mod pointcloud_write_filters;
 #[path = "../processing.rs"]

@@ -112,12 +112,13 @@ Every command, in alphabetical order. `terrio --help` prints this list, and
 | [`vertices`](#geometry-operations) | Extract vertices as points |
 | [`view`](#view) | Pan and zoom a raster or vector dataset in your browser |
 | [`viewshed`](#viewshed) | Single or cumulative viewsheds and minimum visible height |
+| [`vpc`](#vpc) | Build virtual point clouds (.vpc) from point cloud tiles |
 | [`vsi`](#vsi) | Manage local, in-memory, cloud and archive files |
 | [`warp`](#warp) | Reproject and resample rasters (like gdalwarp) |
 | [`xyz`](#xyz) | Write raster pixels as XYZ text (like gdal2xyz.py) |
 | [`zonal-stats`](#zonal-stats) | Compute per-polygon statistics of raster bands |
 
-`filter`, `lineref` and `vsi` have subcommands: run `terrio filter --help` to list them.
+`filter`, `lineref`, `vpc` and `vsi` have subcommands: run `terrio filter --help` to list them.
 
 The rest of this page groups the commands by what they work on: inspecting data, moving
 datasets, rasters, vectors, multidimensional arrays and point clouds, then automation.
@@ -2655,6 +2656,20 @@ Terrio applies the radius mask deterministically. GDAL 3.12 can race its left/ri
 for an outside observer, occasionally leaving an out-of-range boundary pixel visible. The
 conformance suite checks Terrio's mask independently and compares in-radius GDAL pixels for
 that case; all other viewshed cases compare every pixel.
+
+## vpc
+
+`vpc build` indexes point cloud tiles in a [virtual point cloud](https://github.com/PDAL/wrench/blob/main/vpc-spec.md)
+(`.vpc`), as `pdal_wrench build_vpc` does: a STAC ItemCollection with each tile's footprint, point
+count, dimensions, CRS and link. PDAL (`readers.stac`) and QGIS read it. Inputs are LAS, LAZ or COPC
+files, EPT datasets, folders of LAS and LAZ files (not their subfolders) or `@FILE` lists. Only headers
+are read, but a remote LAS or LAZ file that is not COPC is downloaded whole. Every tile must have the
+same CRS. Statistics and overviews are not written, and terrio does not yet read points from a VPC.
+
+```sh
+terrio vpc build tiles/ -o tiles.vpc
+terrio vpc build a.copc.laz https://host/b.copc.laz -o two.vpc
+```
 
 ## contour
 
