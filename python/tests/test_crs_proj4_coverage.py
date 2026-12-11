@@ -152,6 +152,12 @@ def test_proj4_export_preserves_quoted_whitespace_and_dms_prime_meridian():
     )
     assert _proj_dict(leading_quote) == {"proj": "longlat", "title": '"Foo', "ellps": "GRS80"}
 
+    embedded_eq_quote = " ".join(
+        _format_proj_token(k, v)
+        for k, v in [("proj", "longlat"), ("title", 'a="b'), ("ellps", "GRS80")]
+    )
+    assert _proj_dict(embedded_eq_quote) == {"proj": "longlat", "title": 'a="b', "ellps": "GRS80"}
+
 
 def test_all_non_deprecated_epsg_crss_match_native_gdal_export_and_proj_accuracy():
     """Every non-deprecated EPSG projected and geographic 2D CRS exports as GDAL does."""
