@@ -1372,6 +1372,25 @@ fn remote_flatgeobuf_converts_as_a_stream_without_its_index() {
     assert!(seen.lock().unwrap().is_empty(), "the refused file was requested");
 }
 
+/// A feature service's URL whose path ends in `.fgb` (OGC API - Features, WFS, an ArcGIS query) is
+/// left to its service driver, not copied as a FlatGeobuf file.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+#[test]
+fn feature_service_urls_named_fgb_are_not_copied() {
+    let open = VectorOpenOptions::default();
+    assert!(remote_flatgeobuf("https://example.invalid/data/cut.fgb", &open));
+    for url in [
+        "OAPIF:https://example.invalid/collections/cut.fgb",
+        "WFS:https://example.invalid/wfs/cut.fgb",
+        "https://example.invalid/wfs/cut.fgb?service=WFS&request=GetCapabilities",
+        "https://example.invalid/wfs/cut.fgb?request=GetFeature&typeName=cut",
+        "https://example.invalid/FeatureServer/0/cut.fgb?f=json",
+        "https://example.invalid/FeatureServer/0/cut.fgb?resultRecordCount=10",
+    ] {
+        assert!(!remote_flatgeobuf(url, &open), "{url}");
+    }
+}
+
 /// A remote FlatGeobuf opened as a stream without a spatial filter is read from one local copy of
 /// its header and features, never its spatial index, and gives the local file's features, layer
 /// name and skip/max. With a spatial filter it keeps the route that reads the index nodes and the
