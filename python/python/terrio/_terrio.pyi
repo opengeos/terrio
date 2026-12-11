@@ -145,6 +145,7 @@ __all__ = [
     "suggested_grid",
     "warped_vrt_type",
     "gcp_transform",
+    "write_copy_vrt",
     "RpcTransformer",
     "FeatureStream",
     "open_stream",
@@ -368,6 +369,8 @@ class Raster:
     def transform(self) -> tuple[float, float, float, float, float, float]: ...
     @property
     def has_transform(self) -> bool: ...
+    @property
+    def gcps(self) -> list[tuple[float, float, float, float, float]]: ...
     @property
     def res(self) -> tuple[float, float]: ...
     @property
@@ -1861,6 +1864,7 @@ def gcp_transform(
     method: str = "polynomial",
     order: int = 0,
 ) -> tuple[list[float], list[float]]: ...
+def write_copy_vrt(dst_path: str, spec: Mapping[str, Any]) -> None: ...
 def suggested_grid(
     width: int,
     height: int,
