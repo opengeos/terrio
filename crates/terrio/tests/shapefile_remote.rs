@@ -36,6 +36,22 @@ impl Counter {
     }
 }
 
+/// Reads `rel_path` beneath `root` only if every path component matches the on-disk filename
+/// case-sensitively, so the test HTTP server behaves like a case-sensitive remote host on macOS
+/// APFS and Windows NTFS as well as Linux.
+fn read_exact_case(root: &Path, rel_path: &str) -> std::io::Result<Vec<u8>> {
+    let mut current = root.to_path_buf();
+    for part in rel_path.split('/').filter(|s| !s.is_empty()) {
+        let target = std::ffi::OsStr::new(part);
+        let found = std::fs::read_dir(&current)?
+            .filter_map(std::result::Result::ok)
+            .find(|entry| entry.file_name() == target)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        current = found.path();
+    }
+    std::fs::read(current)
+}
+
 /// Serves the files of `root` with range requests, answering 404 for files that are not there.
 fn serve(root: PathBuf) -> (String, Counter) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -77,7 +93,7 @@ fn serve(root: PathBuf) -> (String, Counter) {
                         stream.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
                     return;
                 }
-                let Ok(data) = std::fs::read(root.join(&path)) else {
+                let Ok(data) = read_exact_case(&root, &path) else {
                     let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     return;
                 };
