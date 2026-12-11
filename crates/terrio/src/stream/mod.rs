@@ -609,8 +609,10 @@ fn open_untyped_layers(path: &str, options: &VectorOpenOptions, batch: usize) ->
         }
         d => return Err(Error::Unsupported(format!("the {} driver is not read as a stream", d.name()))),
     };
-    let layer = crate::dataset::fix_layer(layer, path, driver);
+    // Selected by the name the file gives, before a placeholder takes the file's stem, as
+    // `open_vector` selects it (the stem selects a single layer either way).
     crate::dataset::layer_selection(&options.layers, &[layer.name.as_str()], Some(path), false)?;
+    let layer = crate::dataset::fix_layer(layer, path, driver);
     Ok(vec![FeatureReader::new(layer, source).with_range(options)])
 }
 

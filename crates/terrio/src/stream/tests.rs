@@ -1372,6 +1372,28 @@ fn remote_flatgeobuf_converts_as_a_stream_without_its_index() {
     assert!(seen.lock().unwrap().is_empty(), "the refused file was requested");
 }
 
+/// A FlatGeobuf whose header names its layer `layer` (the placeholder its file's stem replaces) is
+/// selected by that name or by the stem, read as a stream from a URL as from a local file, as
+/// `open_vector` selects it.
+#[cfg(all(remote, feature = "flatgeobuf"))]
+#[test]
+fn a_placeholder_layer_name_selects_a_streamed_flatgeobuf() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("cut.fgb").to_string_lossy().into_owned();
+    let mut layer = sample(10);
+    layer.name = "layer".into();
+    crate::write_vector(&[layer], &local, &Default::default()).unwrap();
+    let (base, _) = crate::http::test_server(std::fs::read(&local).unwrap());
+    for path in [local.clone(), format!("{base}/cut.fgb")] {
+        for name in ["layer", "cut"] {
+            let options = VectorOpenOptions { layers: vec![name.into()], ..Default::default() };
+            let eager = crate::open_vector(&path, &options).unwrap();
+            let streamed = open_layers(&path, &options, 100).unwrap_or_else(|e| panic!("{path} {name}: {e}"));
+            assert_eq!(streamed[0].layer().name, eager.layers[0].name, "{path} {name}");
+        }
+    }
+}
+
 /// A feature service's URL whose path ends in `.fgb` (OGC API - Features, WFS, an ArcGIS query) is
 /// left to its service driver, not copied as a FlatGeobuf file.
 #[cfg(all(remote, feature = "flatgeobuf"))]
