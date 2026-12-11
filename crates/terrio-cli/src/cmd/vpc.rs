@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+// SPDX-License-Identifier: MIT
 //! `terrio vpc`: virtual point clouds, as `pdal_wrench build_vpc` writes them.
 
 use terrio::{Result, pointcloud};

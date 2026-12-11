@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 use terrio::crs::SpatialRef;
-use terrio::pointcloud::{self, PointCloud};
+use terrio::pointcloud::{self, Dimension, PointCloud, Values};
 
 #[path = "common/pointcloud.rs"]
 mod common;
@@ -38,6 +38,8 @@ fn vpc_links_each_tile_with_its_header_footprint_and_crs() {
     assert_eq!(a["assets"]["data"]["href"], "./tiles/a.laz");
     assert_eq!(a["properties"]["pc:count"], 100);
     assert!(a["properties"]["proj:wkt2"].as_str().unwrap().contains("UTM zone 17N"));
+    assert_eq!(a["properties"]["proj:projjson"]["type"], "ProjectedCRS");
+    assert_eq!(a["properties"]["proj:projjson"]["id"]["code"], 32617);
     // The native extent is the header's, the footprint its WGS 84 equivalent.
     let h = pointcloud::open_points(dir.path().join("tiles/a.laz").to_str().unwrap()).unwrap().header().clone();
     assert_eq!(a["properties"]["proj:bbox"], json!([h.min[0], h.min[1], h.min[2], h.max[0], h.max[1], h.max[2]]));
@@ -85,4 +87,97 @@ fn vpc_links_start_with_a_dot_when_the_tiles_are_outside_its_folder() {
 
     // QGIS resolves only the relative links that start with `./`.
     assert_eq!(read(output)["features"][0]["assets"]["data"]["href"], "./../tiles/a.laz");
+}
+
+#[test]
+fn vpc_redacts_signed_url_credentials_in_error_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("index.vpc");
+    let output = output.to_str().unwrap();
+
+    let signed = "http://user:secretpass@127.0.0.1:1/tile.copc.laz?sig=topsecret&token=xyz".to_string();
+    let err = pointcloud::build_vpc(&[signed], output).unwrap_err().to_string();
+    assert!(!err.contains("secretpass") && !err.contains("topsecret") && !err.contains("xyz"), "{err}");
+    assert!(err.contains("?<redacted>"), "{err}");
+
+    let signed_zip = "/vsizip//vsicurl/https://user:secretpass@example.com/a.zip?sig=topsecret/tile.las".to_string();
+    let err = pointcloud::build_vpc(&[signed_zip], output).unwrap_err().to_string();
+    assert!(!err.contains("secretpass") && !err.contains("topsecret"), "{err}");
+    assert!(err.contains("?<redacted>"), "{err}");
+
+    let signed_out = "https://user:secretpass@example.com/out.vpc?token=topsecret";
+    let err = pointcloud::build_vpc(&[], signed_out).unwrap_err().to_string();
+    assert!(!err.contains("secretpass") && !err.contains("topsecret"), "{err}");
+    assert!(err.contains("?<redacted>"), "{err}");
+}
+
+#[test]
+fn vpc_preserves_compound_crs_in_projjson() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = common::cloud(10, 3);
+    c.assign_crs(SpatialRef::parse("EPSG:6588+6360").unwrap());
+    let tile = write(&c, &dir.path().join("compound.las"));
+    let output = dir.path().join("index.vpc");
+    let output = output.to_str().unwrap();
+
+    assert_eq!(pointcloud::build_vpc(&[tile], output).unwrap(), 1);
+    let props = &read(output)["features"][0]["properties"];
+    assert_eq!(props["proj:projjson"]["type"], "CompoundCRS");
+    assert_eq!(props["proj:projjson"]["components"][0]["id"]["code"], 6588);
+    assert_eq!(props["proj:projjson"]["components"][1]["id"]["code"], 6360);
+    assert!(props["proj:wkt2"].as_str().unwrap().contains("COMPD_CS"));
+}
+
+#[test]
+fn vpc_preserves_custom_extra_dimension_names_and_scales() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = common::cloud(10, 4);
+    c.dimensions.push(Dimension::new("temperature", Values::U16(vec![200; 10])));
+    let mut scaled = Dimension::new("scaled_temp", Values::U16(vec![200; 10]));
+    scaled.scale = Some(0.01);
+    c.dimensions.push(scaled);
+    let mut offset_only = Dimension::new("offset_only", Values::I16(vec![5; 10]));
+    offset_only.offset = Some(10.0);
+    c.dimensions.push(offset_only);
+    let mut unit = Dimension::new("unit_scaled", Values::U16(vec![1; 10]));
+    unit.scale = Some(1.0);
+    unit.offset = Some(0.0);
+    c.dimensions.push(unit);
+
+    let tile = write(&c, &dir.path().join("extra.las"));
+    let output = dir.path().join("index.vpc");
+    let output = output.to_str().unwrap();
+
+    assert_eq!(pointcloud::build_vpc(&[tile], output).unwrap(), 1);
+    let schemas = read(output)["features"][0]["properties"]["pc:schemas"].as_array().unwrap().clone();
+    let find = |name: &str| schemas.iter().find(|d| d["name"] == name).cloned();
+    assert!(find("Temperature").is_none(), "custom name should not be PascalCased: {schemas:?}");
+    assert_eq!(find("temperature"), Some(json!({ "name": "temperature", "type": "unsigned", "size": 2 })));
+    assert_eq!(find("scaled_temp"), Some(json!({ "name": "scaled_temp", "type": "floating", "size": 8 })));
+    assert_eq!(find("offset_only"), Some(json!({ "name": "offset_only", "type": "floating", "size": 8 })));
+    assert_eq!(find("unit_scaled"), Some(json!({ "name": "unit_scaled", "type": "unsigned", "size": 2 })));
+}
+
+#[cfg(unix)]
+#[test]
+fn vpc_resolves_symlinks_before_parent_components() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("other/sub")).unwrap();
+    write(&common::cloud(10, 5), &dir.path().join("other/tile.las"));
+    // Decoy at the lexical `link/..` path with a different point count.
+    write(&common::cloud(50, 6), &dir.path().join("tile.las"));
+    std::os::unix::fs::symlink(dir.path().join("other/sub"), dir.path().join("link")).unwrap();
+
+    let tile = dir.path().join("link/../tile.las").to_str().unwrap().to_string();
+    let output = dir.path().join("link/../out.vpc");
+    let output_str = output.to_str().unwrap();
+
+    assert_eq!(pointcloud::build_vpc(&[tile], output_str).unwrap(), 1);
+
+    let real_out = dir.path().join("other/out.vpc");
+    assert!(real_out.exists(), "output should be written to symlink-resolved parent");
+    assert!(!dir.path().join("out.vpc").exists(), "output should not be written to lexical parent");
+    let vpc = read(real_out.to_str().unwrap());
+    assert_eq!(vpc["features"][0]["properties"]["pc:count"], 10);
+    assert_eq!(vpc["features"][0]["assets"]["data"]["href"], "./tile.las");
 }
