@@ -557,7 +557,7 @@ def test_warp_from_rejects_empty_src_nodata_before_reading_source(tmp_path: Path
 
 
 def test_band_subset_parity_against_rasterio(tmp_path: Path, gdal_warp_grid) -> None:
-    """Band subsets match rasterio.vrt.WarpedVRT bit-for-bit across resamplings and options."""
+    """Band subsets match full WarpedVRT reads bit-for-bit and agree with rasterio.vrt.WarpedVRT."""
     rasterio = pytest.importorskip("rasterio")
     from rasterio.enums import Resampling as RR
     from rasterio.vrt import WarpedVRT as RasterioVRT
@@ -585,18 +585,36 @@ def test_band_subset_parity_against_rasterio(tmp_path: Path, gdal_warp_grid) -> 
                 trio.open(path) as tsrc,
                 WarpedVRT(tsrc, resampling=Resampling[name], **exact_grid) as tvrt,
             ):
+                full_terrio = tvrt.read(None)
                 for indexes in ([1], [5, 2], [3, 1, 3], None):
                     want = rvrt.read(indexes)
                     got = tvrt.read(indexes)
-                    np.testing.assert_array_equal(
-                        _bits(got), _bits(want), err_msg=f"{name} {indexes}"
-                    )
+                    if indexes is not None:
+                        expected_subset = full_terrio[[i - 1 for i in indexes]]
+                        np.testing.assert_array_equal(
+                            _bits(got), _bits(expected_subset), err_msg=f"{name} {indexes} vs full"
+                        )
+                    if name == "nearest":
+                        np.testing.assert_array_equal(
+                            _bits(got), _bits(want), err_msg=f"{name} {indexes}"
+                        )
+                    else:
+                        # Platform libm / FMA differences in PROJ/GDAL on macOS arm64 can shift
+                        # float64 bilinear/cubic/average outputs by ~1e-14 relative.
+                        np.testing.assert_allclose(
+                            got, want, rtol=1e-12, atol=1e-10, err_msg=f"{name} {indexes}"
+                        )
                 # Reduced out_shape band subset parity.
                 want_sub = rvrt.read([5, 2], out_shape=(2, 16, 16))
                 got_sub = tvrt.read([5, 2], out_shape=(2, 16, 16))
-                np.testing.assert_array_equal(
-                    _bits(got_sub), _bits(want_sub), err_msg=f"{name} out_shape"
-                )
+                if name == "nearest":
+                    np.testing.assert_array_equal(
+                        _bits(got_sub), _bits(want_sub), err_msg=f"{name} out_shape"
+                    )
+                else:
+                    np.testing.assert_allclose(
+                        got_sub, want_sub, rtol=1e-12, atol=1e-10, err_msg=f"{name} out_shape"
+                    )
 
 
 @needs_proc
