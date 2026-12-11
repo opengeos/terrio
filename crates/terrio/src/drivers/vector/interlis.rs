@@ -54,8 +54,9 @@ fn invalid(message: impl std::fmt::Display) -> Error {
 const NAMESPACE: &str = "http://www.interlis.ch/INTERLIS2.3";
 
 /// The deepest nesting read. Real files nest about ten levels, and values are converted
-/// recursively, so this stays well within a small stack.
-const MAX_DEPTH: usize = 256;
+/// recursively, so this stays well within a small stack (including Windows debug builds' 1 MiB
+/// default stack).
+const MAX_DEPTH: usize = 128;
 
 /// Whether `e` is the root of an INTERLIS 2.3 transfer.
 fn is_transfer(e: &BytesStart) -> bool {
