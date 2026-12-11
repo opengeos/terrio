@@ -640,8 +640,10 @@ class CRS(Mapping[str, Any]):
         PROJJSON or an authority code to preserve datum identity and operation selection.
         Returns an empty string where GDAL writes none (such as engineering CRSs,
         Lambert Conic Conformal (West Orientated), Polar Stereographic (variant C), or
-        Tunisia Mining Grid). ``terrio._terrio.crs_to_proj4`` writes the string PROJ
-        9.9.0 writes (``pyproj.CRS.to_proj4()``), ``None`` when PROJ has none.
+        Tunisia Mining Grid). For custom definitions that the native GDAL exporter cannot
+        parse, falls back to the WKT1 parameter parser. ``terrio._terrio.crs_to_proj4``
+        writes the string PROJ 9.9.0 writes (``pyproj.CRS.to_proj4()``), ``None`` when
+        PROJ has none.
 
         Returns:
             str: The PROJ string.
@@ -709,10 +711,12 @@ class CRS(Mapping[str, Any]):
 
         Returns:
             dict: The parameters, or the PROJJSON document. Returns an empty parameter
-                dictionary where GDAL writes no PROJ string. Named PROJ datums, GDAL's
-                single-area ``towgs84`` shifts and explicit WKT ``TOWGS84`` operations
-                are kept; other datums retain only their ellipsoid. Use WKT, PROJJSON or
-                an authority code to retain their identity and operation selection.
+                dictionary where GDAL writes no PROJ string. Falls back to the WKT1
+                parameter parser only for custom definitions that the native GDAL exporter
+                cannot parse. Named PROJ datums, GDAL's single-area ``towgs84`` shifts and
+                explicit WKT ``TOWGS84`` operations are kept; other datums retain only
+                their ellipsoid. Use WKT, PROJJSON or an authority code to retain their
+                identity and operation selection.
 
         Warns:
             UserWarning: PROJ parameter export omits a named datum's identity and operations.

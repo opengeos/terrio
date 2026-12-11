@@ -459,7 +459,7 @@ def test_mapping_datum_warning_points_at_public_caller(access):
     assert all(warning.filename == __file__ for warning in caught)
 
 
-def test_registry_parameter_exports_reuse_native_lookup(monkeypatch):
+def test_repeated_parameter_exports_reuse_native_gdal_export(monkeypatch):
     """Repeated parameter exports reuse their cached native GDAL PROJ string.
 
     Args:
@@ -659,7 +659,7 @@ def test_gdal_serialized_synthetic_shift_keeps_the_explicit_operation(code, poin
     np.testing.assert_allclose(coordinates(crs, point), expected, rtol=0, atol=1e-3)
 
 
-def test_validated_extension_is_cached_without_changing_identity(monkeypatch):
+def test_repeated_exports_resolve_web_mercator_once(monkeypatch):
     """Repeated exports resolve Web Mercator once and keep identity metadata intact.
 
     Args:
