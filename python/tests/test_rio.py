@@ -270,14 +270,13 @@ def test_shutil_copy_writes_jpeg_2000_by_extension_and_by_driver_name(tmp_path, 
 def test_each_driver_of_the_extension_table_writes_when_terrio_writes_the_extension():
     """`driver_from_extension` names the driver that `open(..., "w")` and `shutil.copy` write with
     when none is given: each name in its table is accepted by `get_writer_for_driver` when a raster
-    driver of this build writes pixel files with that extension, and refused when none does (`.img`
-    without the `gdal` feature, and `.vrt` which references existing files rather than taking pixel
-    writes). `.jp2`'s `JP2OpenJPEG` was refused."""
+    driver of this build writes files with that extension, and refused when none does (`.img`
+    without the `gdal` feature). `.jp2`'s `JP2OpenJPEG` was refused."""
     rasters = [d for d in terrio.drivers() if d["kind"] == "raster"]
     for ext, driver in _EXTENSIONS.items():
         claiming = [d for d in rasters if ext[1:] in d["extensions"]]
         assert claiming, ext
-        if any(d["write"] for d in claiming) and driver != "VRT":
+        if any(d["write"] for d in claiming):
             assert get_writer_for_driver(driver) is DatasetWriter, (ext, driver)
         else:
             with pytest.raises(DriverCapabilityError):

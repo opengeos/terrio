@@ -309,23 +309,10 @@ def default_structure(raster: Any, *, include_band_metadata: bool = True) -> Str
         s.band_tags[b] = dict(md.get("items") or {})
         if md.get("color_interp"):
             s.colorinterp[b] = color_interp_from_name(md["color_interp"])
-        if md.get("scale") is not None:
-            s.scales[b] = float(md["scale"])
-        if md.get("offset") is not None:
-            s.offsets[b] = float(md["offset"])
-        if md.get("unit"):
-            s.units[b] = md["unit"]
     # The color table of band 1 (a paletted PNG's), as GDAL reports it.
     table = getattr(raster, "color_table", None)
     if table:
         s.colormap = {i: (r, g, b, a) for i, (r, g, b, a) in enumerate(table)}
-    if getattr(raster, "driver", None) != "GTiff":
-        gcps = getattr(raster, "gcps", None) or []
-        if gcps:
-            s.gcps = [
-                (float(pixel), float(line), float(x), float(y), float(z))
-                for pixel, line, x, y, z in gcps
-            ]
     for b, value in enumerate((getattr(raster, "band_nodata", None) or [])[:n]):
         s.band_nodata[b] = value
     # Metadata domains other than the default one, of the dataset (band 0) and of bands, for the

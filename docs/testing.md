@@ -132,21 +132,23 @@ types, inexact string statistics and expressions remain candidates and use the
 ordinary SQL evaluator. These are Terrio I/O and predicate-semantics checks,
 rather than numerical GDAL conformance claims.
 
-The predicate pass evaluates all candidate groups before returning a batch and
-holds their selected file row IDs. On unselective data, it reads all predicate
-columns even with a conversion limit of one. Only payload decoding and prefetch
-use the bounded row group windows. Predicate arrays are evaluated one record
-batch at a time. Selected file row IDs require eight bytes
-per matching row, in addition to the row selections. An unselective LIKE regression records this
-behavior with HTTP ranges and a one-row conversion limit. Remote conversion
+The predicate chooses the rows of the candidate groups as the row group windows
+reach them: a window's groups first, then, remote, as many as the prefetcher's
+budget takes of the predicate columns, or, once every group of a choice kept
+rows, of all the columns read, announced together in one round trip. On
+unselective data, a conversion with a limit of one still reads every predicate
+column. Predicate arrays are evaluated one record batch at a time. Selected file
+row IDs require eight bytes per matching row, in addition to the row selections.
+An unselective LIKE regression records this behavior with HTTP ranges and a
+one-row conversion limit. Remote conversion
 regressions also check credentialed STAC policy refusal before any request and
 removal of a partial output after a corrupt Parquet page fails decoding.
 
 A bbox read of a GeoParquet file with a covering column through the Arrow stream
 (`open_geoparquet`, `terrio.pyogrio`, `open_stream(bbox=...)`) reads the covering
 column of the candidate row groups when it opens, then the other columns of the
-row groups with rows in the rectangle only. Like the predicate pass, it reads the
-covering column of every candidate before the first batch.
+row groups with rows in the rectangle only. It reads the covering column of every
+candidate before the first batch.
 `cargo test -p terrio --lib a_remote_bbox_read_fetches_only_the_covering_column`
 checks over HTTP that row groups whose statistics overlap the rectangle but hold
 none of its rows fetch no more of their other columns than the block or two a

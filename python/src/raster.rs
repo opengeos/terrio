@@ -588,12 +588,6 @@ impl PyRaster {
         self.inner.has_geo_transform()
     }
 
-    /// Ground control points of the raster, as `(pixel, line, x, y, z)` tuples.
-    #[getter]
-    fn gcps(&self) -> Vec<(f64, f64, f64, f64, f64)> {
-        self.inner.gcps().iter().map(|g| (g.pixel, g.line, g.x, g.y, g.z)).collect()
-    }
-
     /// The pixel size `(x_resolution, y_resolution)`, both positive.
     #[getter]
     fn res(&self) -> (f64, f64) {

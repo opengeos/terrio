@@ -1494,14 +1494,6 @@ impl LazyRaster {
         }
     }
 
-    /// Ground control points of the dataset (see [`RasterDataset::gcps`]).
-    pub fn gcps(&self) -> &[crate::Gcp] {
-        match &self.inner {
-            Inner::Memory(ds) | Inner::Source(ds, _) => &ds.gcps,
-            Inner::Tiff(t) => &t.tags.gcps,
-        }
-    }
-
     /// The color table of a one-based band, `(red, green, blue, alpha)` entries from index 0
     /// (see [`RasterDataset::band_color_table`]).
     pub fn band_color_table(&self, band: usize) -> &[[u8; 4]] {

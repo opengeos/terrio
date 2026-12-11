@@ -195,20 +195,11 @@ fn build_vrt_impl(sources: &[MosaicSource], o: &MosaicOptions, vrt_dir: Option<&
     let mut bands: Vec<VrtBand> = Vec::new();
     if !o.separate {
         for b in 0..nbands {
-            let src_band = band_list(first.ds)[b];
-            let nd = src_nodata(first, b, src_band);
-            let description = first
-                .ds
-                .band_metadata
-                .get(src_band - 1)
-                .and_then(|m| m.description.as_deref())
-                .filter(|d| !d.is_empty())
-                .map(str::to_string);
+            let nd = band_list(first.ds).get(b).and_then(|&band| src_nodata(first, b, band));
             bands.push(VrtBand {
                 data_type: first.ds.raster.data_type,
                 nodata: vrt_nodata(b, nd),
-                description,
-                color_interp: Some(first.ds.band_color_interp(src_band).into()),
+                color_interp: Some(first.ds.band_color_interp(band_list(first.ds)[b]).into()),
                 sources: Vec::new(),
             });
         }
@@ -236,12 +227,9 @@ fn build_vrt_impl(sources: &[MosaicSource], o: &MosaicOptions, vrt_dir: Option<&
                 properties: Some((s.ds.raster.cols, s.ds.raster.rows, s.ds.raster.data_type)),
             };
             if o.separate {
-                let description =
-                    s.ds.band_metadata.get(b - 1).and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_string);
                 bands.push(VrtBand {
                     data_type: s.ds.raster.data_type,
                     nodata: vrt_nodata(target, nd),
-                    description,
                     color_interp: Some(s.ds.band_color_interp(b).into()),
                     sources: vec![src],
                 });

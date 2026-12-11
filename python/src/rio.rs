@@ -27,7 +27,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(suggested_grid, m)?)?;
     m.add_function(wrap_pyfunction!(warped_vrt_type, m)?)?;
     m.add_function(wrap_pyfunction!(gcp_transform, m)?)?;
-    m.add_function(wrap_pyfunction!(write_copy_vrt, m)?)?;
     m.add_class::<PyRpcTransformer>()?;
     Ok(())
 }
@@ -671,98 +670,6 @@ pub(crate) fn parse_rpc(items: std::collections::HashMap<String, String>) -> PyR
 pub(crate) fn parse_rpc_options(options: Option<std::collections::HashMap<String, String>>) -> PyResult<terrio::ops::rpc::RpcOptions> {
     let items: Vec<(String, String)> = options.unwrap_or_default().into_iter().collect();
     terrio::ops::rpc::RpcOptions::from_options(&items).py()
-}
-
-/// Serializes and writes a single-source GDAL-compatible VRT referencing an existing dataset.
-#[pyfunction]
-fn write_copy_vrt(py: Python<'_>, dst_path: String, spec: &Bound<'_, PyDict>) -> PyResult<()> {
-    use terrio::ops::vrt::{VrtCopyBand, VrtCopyGcp, VrtCopySpec};
-
-    fn get_opt<'py>(d: &Bound<'py, PyDict>, key: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
-        d.get_item(key)
-    }
-    fn get_req<'py>(d: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
-        d.get_item(key)?.ok_or_else(|| invalid(format!("missing required VRT copy key '{key}'")))
-    }
-    fn extract_pairs(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<(String, String)>> {
-        match get_opt(d, key)? {
-            Some(v) if !v.is_none() => v.extract(),
-            _ => Ok(Vec::new()),
-        }
-    }
-    type MetadataDomain = (String, Vec<(String, String)>);
-
-    fn extract_domains(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<MetadataDomain>> {
-        match get_opt(d, key)? {
-            Some(v) if !v.is_none() => v.extract(),
-            _ => Ok(Vec::new()),
-        }
-    }
-
-    let source: String = get_req(spec, "source")?.extract()?;
-    let source_base_dir: Option<String> = get_opt(spec, "source_base_dir")?.map(|v| v.extract()).transpose()?.flatten();
-    let width: usize = get_req(spec, "width")?.extract()?;
-    let height: usize = get_req(spec, "height")?.extract()?;
-    let srs: Option<String> = get_opt(spec, "srs")?.map(|v| v.extract()).transpose()?.flatten();
-    let geo_transform: Option<[f64; 6]> = get_opt(spec, "geo_transform")?.map(|v| v.extract()).transpose()?.flatten();
-    let metadata = extract_pairs(spec, "metadata")?;
-    let metadata_domains = extract_domains(spec, "metadata_domains")?;
-    let gcp_srs: Option<String> = get_opt(spec, "gcp_srs")?.map(|v| v.extract()).transpose()?.flatten();
-    let has_mask: bool = get_opt(spec, "has_mask")?.map(|v| v.extract()).transpose()?.unwrap_or(false);
-    let mask_block_size: (usize, usize) = get_opt(spec, "mask_block_size")?.map(|v| v.extract()).transpose()?.unwrap_or((width, height));
-
-    let mut gcps = Vec::new();
-    if let Some(raw_gcps) = get_opt(spec, "gcps")?
-        && !raw_gcps.is_none()
-    {
-        for item in raw_gcps.cast::<PyList>()? {
-            let gd = item.cast::<PyDict>()?;
-            gcps.push(VrtCopyGcp {
-                id: get_opt(gd, "id")?.map(|v| v.extract()).transpose()?.flatten().unwrap_or_default(),
-                pixel: get_req(gd, "pixel")?.extract()?,
-                line: get_req(gd, "line")?.extract()?,
-                x: get_req(gd, "x")?.extract()?,
-                y: get_req(gd, "y")?.extract()?,
-                z: get_opt(gd, "z")?.map(|v| v.extract()).transpose()?.flatten(),
-                info: get_opt(gd, "info")?.map(|v| v.extract()).transpose()?.flatten(),
-            });
-        }
-    }
-
-    let mut bands = Vec::new();
-    for item in get_req(spec, "bands")?.cast::<PyList>()? {
-        let bd = item.cast::<PyDict>()?;
-        bands.push(VrtCopyBand {
-            data_type: get_req(bd, "data_type")?.extract()?,
-            block_size: get_req(bd, "block_size")?.extract()?,
-            description: get_opt(bd, "description")?.map(|v| v.extract()).transpose()?.flatten(),
-            nodata: get_opt(bd, "nodata")?.map(|v| v.extract()).transpose()?.flatten(),
-            unit: get_opt(bd, "unit")?.map(|v| v.extract()).transpose()?.flatten(),
-            offset: get_opt(bd, "offset")?.map(|v| v.extract()).transpose()?.flatten(),
-            scale: get_opt(bd, "scale")?.map(|v| v.extract()).transpose()?.flatten(),
-            color_interp: get_opt(bd, "color_interp")?.map(|v| v.extract()).transpose()?.flatten(),
-            color_table: get_opt(bd, "color_table")?.map(|v| v.extract()).transpose()?.unwrap_or_default(),
-            metadata: extract_pairs(bd, "metadata")?,
-            metadata_domains: extract_domains(bd, "metadata_domains")?,
-        });
-    }
-
-    let vrt_spec = VrtCopySpec {
-        source,
-        source_base_dir: source_base_dir.map(std::path::PathBuf::from),
-        width,
-        height,
-        srs,
-        geo_transform,
-        metadata,
-        metadata_domains,
-        gcps,
-        gcp_srs,
-        bands,
-        has_mask,
-        mask_block_size,
-    };
-    py.detach_result(move || vrt_spec.write(&dst_path)).py()
 }
 
 /// GDAL's RPC transformer (`GDALCreateRPCTransformerV2`): pixel/line to WGS 84 longitude and

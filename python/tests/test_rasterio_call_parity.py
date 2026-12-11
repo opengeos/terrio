@@ -220,8 +220,8 @@ def test_a_driver_list_takes_a_dataset_only_for_the_driver_it_opens_with(tmp_pat
                 transform=rio.transform.from_bounds(0, 0, 1, 1, 16, 16),
             ) as dst:
                 dst.write(data, 1)
-        except (RasterioIOError, rio.errors.DriverCapabilityError):
-            continue  # A format that cannot hold this raster (WebP's bands, SRTM size, or VRT).
+        except RasterioIOError:
+            continue  # A format that cannot hold this raster (WebP's bands, an SRTM tile's size).
         # A file, a store's directory, or the files of a workspace (an Arc/Info grid's folder).
         sources[d["name"]] = path if path.exists() else path.parent
     assert sources["Zarr"].is_dir(), "a store's directory is among the datasets"

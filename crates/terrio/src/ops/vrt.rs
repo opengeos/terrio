@@ -77,8 +77,6 @@ pub struct VrtBand {
     pub data_type: DataType,
     /// The nodata value.
     pub nodata: Option<f64>,
-    /// The band description, when declared.
-    pub description: Option<String>,
     /// The color interpretation (`Red`, `Green`, `Blue`, `Alpha`...), when declared.
     pub color_interp: Option<String>,
     /// The sources, drawn in order (later ones on top).
@@ -224,9 +222,8 @@ impl VrtDataset {
                     properties,
                 });
             }
-            let description = b.child("Description").map(|d| d.text.as_str()).filter(|t| !t.is_empty()).map(str::to_string);
             let color_interp = b.child("ColorInterp").map(|c| c.text.trim().to_string());
-            bands.push(VrtBand { data_type, nodata, description, color_interp, sources });
+            bands.push(VrtBand { data_type, nodata, color_interp, sources });
         }
         if bands.is_empty() {
             return Err(Error::InvalidData("VRT: no bands".into()));
@@ -248,9 +245,6 @@ impl VrtDataset {
         }
         for (i, b) in self.bands.iter().enumerate() {
             s += &format!("  <VRTRasterBand dataType=\"{}\" band=\"{}\">\n", data_type_name(b.data_type), i + 1);
-            if let Some(desc) = b.description.as_deref().filter(|d| !d.is_empty()) {
-                s += &format!("    <Description>{}</Description>\n", xml::escape_filename(desc));
-            }
             if let Some(nd) = b.nodata {
                 s += &format!("    <NoDataValue>{}</NoDataValue>\n", fmt_number(nd));
             }
@@ -432,313 +426,6 @@ impl VrtDataset {
         ds.driver = RasterDriver::VRT;
         ds.geotransform_present = Some(self.geo_transform.is_some());
         Ok(ds)
-    }
-}
-
-/// Whether a source reference is remote or uses a GDAL VSI prefix rather than a plain local path.
-fn is_non_local_reference(path: &str) -> bool {
-    (path.contains("://") && !path.starts_with("file://")) || path.starts_with("/vsi")
-}
-
-/// Rejects characters illegal in XML 1.0 (control characters below 0x20 except tab, LF and CR,
-/// as well as U+FFFE and U+FFFF).
-fn check_xml_text(s: &str, field: &str) -> Result<()> {
-    if s.chars().any(|c| (c < '\x20' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{FFFE}' | '\u{FFFF}')) {
-        return Err(Error::InvalidArgument(format!("VRT {field} contains an illegal XML 1.0 character")));
-    }
-    Ok(())
-}
-
-/// Escapes an XML double-quoted attribute value, preserving tab, LF and CR against XML attribute
-/// value normalization.
-fn escape_attr(s: &str) -> String {
-    xml::escape(s).replace('\t', "&#9;").replace('\n', "&#10;").replace('\r', "&#13;")
-}
-
-/// Resolves a local path against `source_base_dir` when it is relative, then relative to `vrt_dir`
-/// when inside it.
-fn resolve_local_copy_path(local_path: &str, source_base_dir: Option<&Path>, vrt_dir: Option<&Path>) -> (String, bool) {
-    let joined = match source_base_dir {
-        Some(base) if Path::new(local_path).is_relative() => base.join(local_path).to_string_lossy().into_owned(),
-        _ => local_path.to_string(),
-    };
-    super::mosaic::source_path(&joined, vrt_dir)
-}
-
-/// Resolves `(SourceFilename, relativeToVRT)` for a single-source copy VRT.
-/// Local paths (including inside GDAL subdataset selectors such as `NETCDF:"data/x.nc":var`) are
-/// resolved against `source_base_dir` when relative, then made relative to `vrt_dir` when inside
-/// it and absolute otherwise, so moving the VRT or changing the working directory does not break
-/// relative references.
-pub(crate) fn copy_source_reference(source: &str, source_base_dir: Option<&Path>, vrt_dir: Option<&Path>) -> Result<(String, bool)> {
-    check_xml_text(source, "source filename")?;
-    if source.is_empty() {
-        return Err(Error::InvalidArgument("VRT source filename is empty".into()));
-    }
-    match subdataset_parts(source) {
-        Ok(Some((prefix, file, suffix))) => {
-            if is_non_local_reference(file) {
-                return Ok((source.to_string(), false));
-            }
-            let local_file = file.strip_prefix("file://").unwrap_or(file);
-            let (resolved, relative) = resolve_local_copy_path(local_file, source_base_dir, vrt_dir);
-            return Ok((format!("{prefix}\"{resolved}\"{suffix}"), relative));
-        }
-        Ok(None) => {}
-        Err(Error::Unsupported(_)) => return Ok((source.to_string(), false)),
-        Err(err) => return Err(err),
-    }
-    if source.starts_with("/vsizip/") {
-        if let crate::vfs::Location::Zip { archive, inner } = crate::vfs::Location::parse(source)
-            && let crate::vfs::Location::Local(archive_path) = *archive
-        {
-            let (abs_archive, _) = resolve_local_copy_path(&archive_path.to_string_lossy(), source_base_dir, None);
-            let resolved = match inner {
-                Some(member) => format!("/vsizip/{{{abs_archive}}}/{member}"),
-                None => format!("/vsizip/{{{abs_archive}}}"),
-            };
-            return Ok((resolved, false));
-        }
-        return Ok((source.to_string(), false));
-    }
-    if is_non_local_reference(source) {
-        return Ok((source.to_string(), false));
-    }
-    let local_src = source.strip_prefix("file://").unwrap_or(source);
-    Ok(resolve_local_copy_path(local_src, source_base_dir, vrt_dir))
-}
-
-/// A ground control point serialized into a copy VRT's `<GCPList>`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct VrtCopyGcp {
-    /// GCP identifier.
-    pub id: String,
-    /// Column in source pixels.
-    pub pixel: f64,
-    /// Row in source pixels.
-    pub line: f64,
-    /// Georeferenced X coordinate.
-    pub x: f64,
-    /// Georeferenced Y coordinate.
-    pub y: f64,
-    /// Optional elevation.
-    pub z: Option<f64>,
-    /// Optional descriptive info string.
-    pub info: Option<String>,
-}
-
-/// Per-band specification for [`VrtCopySpec`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct VrtCopyBand {
-    /// GDAL data type name (`Byte`, `Float32`, `CInt16`, ...).
-    pub data_type: String,
-    /// Source block dimensions `(block_x, block_y)`.
-    pub block_size: (usize, usize),
-    /// Optional band description.
-    pub description: Option<String>,
-    /// Optional nodata value.
-    pub nodata: Option<f64>,
-    /// Optional unit type.
-    pub unit: Option<String>,
-    /// Optional value offset (omitted when `None` or `0.0`).
-    pub offset: Option<f64>,
-    /// Optional value scale (omitted when `None` or `1.0`).
-    pub scale: Option<f64>,
-    /// Optional GDAL color interpretation name (omitted when `None` or `"Undefined"`).
-    pub color_interp: Option<String>,
-    /// Optional RGBA palette entries indexed from 0.
-    pub color_table: Vec<[u8; 4]>,
-    /// Default-domain metadata items.
-    pub metadata: Vec<(String, String)>,
-    /// Named metadata domains `(domain, items)`.
-    pub metadata_domains: Vec<(String, Vec<(String, String)>)>,
-}
-
-/// Specification for writing a GDAL-compatible VRT that references a single source dataset
-/// without copying its pixels (as `GDALDriver::CreateCopy` to VRT does).
-#[derive(Debug, Clone, PartialEq)]
-pub struct VrtCopySpec {
-    /// Source path, URL, VSI path or subdataset selector.
-    pub source: String,
-    /// Optional working directory recorded when `source` was opened, used to resolve relative
-    /// local paths even if the process working directory changed before writing the VRT.
-    pub source_base_dir: Option<PathBuf>,
-    /// Raster width in pixels.
-    pub width: usize,
-    /// Raster height in pixels.
-    pub height: usize,
-    /// Optional CRS definition (WKT or authority code).
-    pub srs: Option<String>,
-    /// Optional 6-element GDAL geotransform (omitted for unreferenced rasters).
-    pub geo_transform: Option<[f64; 6]>,
-    /// Default-domain dataset metadata items.
-    pub metadata: Vec<(String, String)>,
-    /// Named dataset metadata domains `(domain, items)`.
-    pub metadata_domains: Vec<(String, Vec<(String, String)>)>,
-    /// Ground control points (written when non-empty and `geo_transform` is `None`).
-    pub gcps: Vec<VrtCopyGcp>,
-    /// Optional CRS definition for `gcps`.
-    pub gcp_srs: Option<String>,
-    /// Band specifications, in 1-based band order.
-    pub bands: Vec<VrtCopyBand>,
-    /// Whether to emit a dataset-level `<MaskBand>` referencing `mask,1`.
-    pub has_mask: bool,
-    /// Block size `(block_x, block_y)` written into the mask band's `SourceProperties`.
-    pub mask_block_size: (usize, usize),
-}
-
-fn append_vrt_metadata(out: &mut String, indent: &str, domain: Option<&str>, items: &[(String, String)]) -> Result<()> {
-    if items.is_empty() {
-        return Ok(());
-    }
-    if let Some(d) = domain {
-        check_xml_text(d, "metadata domain")?;
-        out.push_str(&format!("{indent}<Metadata domain=\"{}\">\n", escape_attr(d)));
-    } else {
-        out.push_str(&format!("{indent}<Metadata>\n"));
-    }
-    for (k, v) in items {
-        check_xml_text(k, "metadata key")?;
-        check_xml_text(v, "metadata value")?;
-        out.push_str(&format!("{indent}  <MDI key=\"{}\">{}</MDI>\n", escape_attr(k), xml::escape(v)));
-    }
-    out.push_str(&format!("{indent}</Metadata>\n"));
-    Ok(())
-}
-
-impl VrtCopySpec {
-    /// Serializes this copy specification to GDAL-compatible VRT XML.
-    pub fn to_xml(&self, vrt_dir: Option<&Path>) -> Result<String> {
-        if self.width == 0 || self.height == 0 {
-            return Err(Error::InvalidArgument("VRT dimensions must be non-zero".into()));
-        }
-        if self.bands.is_empty() {
-            return Err(Error::InvalidArgument("VRT must have at least one band".into()));
-        }
-        let (reference, relative) = copy_source_reference(&self.source, self.source_base_dir.as_deref(), vrt_dir)?;
-        let rel_flag = u8::from(relative);
-        let escaped_ref = xml::escape_filename(&reference);
-
-        let mut out = format!("<VRTDataset rasterXSize=\"{}\" rasterYSize=\"{}\">\n", self.width, self.height);
-        if let Some(srs) = self.srs.as_deref().filter(|s| !s.is_empty()) {
-            check_xml_text(srs, "SRS")?;
-            out.push_str(&format!("  <SRS>{}</SRS>\n", xml::escape(srs)));
-        }
-        if let Some(gt) = self.geo_transform {
-            let vals: Vec<String> = gt.iter().map(|x| format!("{x:.16e}")).collect();
-            out.push_str(&format!("  <GeoTransform>{}</GeoTransform>\n", vals.join(", ")));
-        }
-        append_vrt_metadata(&mut out, "  ", None, &self.metadata)?;
-        for (domain, items) in &self.metadata_domains {
-            append_vrt_metadata(&mut out, "  ", Some(domain), items)?;
-        }
-        if !self.gcps.is_empty() && self.geo_transform.is_none() {
-            if let Some(proj) = self.gcp_srs.as_deref().filter(|s| !s.is_empty()) {
-                check_xml_text(proj, "GCP projection")?;
-                out.push_str(&format!("  <GCPList Projection=\"{}\">\n", escape_attr(proj)));
-            } else {
-                out.push_str("  <GCPList>\n");
-            }
-            for (idx, gcp) in self.gcps.iter().enumerate() {
-                let id = if gcp.id.is_empty() { (idx + 1).to_string() } else { gcp.id.clone() };
-                check_xml_text(&id, "GCP Id")?;
-                out.push_str(&format!(
-                    "    <GCP Id=\"{}\" Pixel=\"{}\" Line=\"{}\" X=\"{}\" Y=\"{}\"",
-                    escape_attr(&id),
-                    fmt_number(gcp.pixel),
-                    fmt_number(gcp.line),
-                    fmt_number(gcp.x),
-                    fmt_number(gcp.y),
-                ));
-                if let Some(z) = gcp.z.filter(|&v| v != 0.0) {
-                    out.push_str(&format!(" Z=\"{}\"", fmt_number(z)));
-                }
-                if let Some(info) = gcp.info.as_deref().filter(|s| !s.is_empty()) {
-                    check_xml_text(info, "GCP Info")?;
-                    out.push_str(&format!(" Info=\"{}\"", escape_attr(info)));
-                }
-                out.push_str(" />\n");
-            }
-            out.push_str("  </GCPList>\n");
-        }
-        for (idx, band) in self.bands.iter().enumerate() {
-            let b = idx + 1;
-            check_xml_text(&band.data_type, "band dataType")?;
-            out.push_str(&format!("  <VRTRasterBand dataType=\"{}\" band=\"{b}\">\n", escape_attr(&band.data_type)));
-            append_vrt_metadata(&mut out, "    ", None, &band.metadata)?;
-            for (domain, items) in &band.metadata_domains {
-                append_vrt_metadata(&mut out, "    ", Some(domain), items)?;
-            }
-            if let Some(desc) = band.description.as_deref().filter(|s| !s.is_empty()) {
-                check_xml_text(desc, "band description")?;
-                out.push_str(&format!("    <Description>{}</Description>\n", xml::escape_filename(desc)));
-            }
-            if let Some(nd) = band.nodata {
-                out.push_str(&format!("    <NoDataValue>{}</NoDataValue>\n", fmt_number(nd)));
-            }
-            if let Some(unit) = band.unit.as_deref().filter(|s| !s.is_empty()) {
-                check_xml_text(unit, "band unit")?;
-                out.push_str(&format!("    <UnitType>{}</UnitType>\n", xml::escape(unit)));
-            }
-            if let Some(offset) = band.offset.filter(|&v| v != 0.0) {
-                out.push_str(&format!("    <Offset>{}</Offset>\n", fmt_number(offset)));
-            }
-            if let Some(scale) = band.scale.filter(|&v| v != 1.0) {
-                out.push_str(&format!("    <Scale>{}</Scale>\n", fmt_number(scale)));
-            }
-            if let Some(ci) = band.color_interp.as_deref().filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Undefined")) {
-                check_xml_text(ci, "band color interpretation")?;
-                out.push_str(&format!("    <ColorInterp>{}</ColorInterp>\n", xml::escape(ci)));
-            }
-            if !band.color_table.is_empty() {
-                out.push_str("    <ColorTable>\n");
-                for [r, g, bl, a] in &band.color_table {
-                    out.push_str(&format!("      <Entry c1=\"{r}\" c2=\"{g}\" c3=\"{bl}\" c4=\"{a}\" />\n"));
-                }
-                out.push_str("    </ColorTable>\n");
-            }
-            let (bw, bh) = band.block_size;
-            out.push_str("    <SimpleSource>\n");
-            out.push_str(&format!("      <SourceFilename relativeToVRT=\"{rel_flag}\">{escaped_ref}</SourceFilename>\n"));
-            out.push_str(&format!("      <SourceBand>{b}</SourceBand>\n"));
-            out.push_str(&format!(
-                "      <SourceProperties RasterXSize=\"{}\" RasterYSize=\"{}\" DataType=\"{}\" BlockXSize=\"{bw}\" BlockYSize=\"{bh}\" />\n",
-                self.width,
-                self.height,
-                escape_attr(&band.data_type),
-            ));
-            out.push_str(&format!("      <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{}\" ySize=\"{}\" />\n", self.width, self.height));
-            out.push_str(&format!("      <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{}\" ySize=\"{}\" />\n", self.width, self.height));
-            out.push_str("    </SimpleSource>\n");
-            out.push_str("  </VRTRasterBand>\n");
-        }
-        if self.has_mask {
-            let (bw, bh) = self.mask_block_size;
-            out.push_str("  <MaskBand>\n");
-            out.push_str("    <VRTRasterBand dataType=\"Byte\">\n");
-            out.push_str("      <SimpleSource>\n");
-            out.push_str(&format!("        <SourceFilename relativeToVRT=\"{rel_flag}\">{escaped_ref}</SourceFilename>\n"));
-            out.push_str("        <SourceBand>mask,1</SourceBand>\n");
-            out.push_str(&format!(
-                "        <SourceProperties RasterXSize=\"{}\" RasterYSize=\"{}\" DataType=\"Byte\" BlockXSize=\"{bw}\" BlockYSize=\"{bh}\" />\n",
-                self.width, self.height
-            ));
-            out.push_str(&format!("        <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{}\" ySize=\"{}\" />\n", self.width, self.height));
-            out.push_str(&format!("        <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{}\" ySize=\"{}\" />\n", self.width, self.height));
-            out.push_str("      </SimpleSource>\n");
-            out.push_str("    </VRTRasterBand>\n");
-            out.push_str("  </MaskBand>\n");
-        }
-        out.push_str("</VRTDataset>\n");
-        Ok(out)
-    }
-
-    /// Writes the serialized VRT XML to `dst_path`, resolving relative paths against its parent directory.
-    #[cfg(fs)]
-    pub fn write(&self, dst_path: &str) -> Result<()> {
-        let vrt_dir = Path::new(dst_path).parent().filter(|p| !p.as_os_str().is_empty()).or(Some(Path::new(".")));
-        let xml = self.to_xml(vrt_dir)?;
-        Ok(std::fs::write(dst_path, xml)?)
     }
 }
 
@@ -1988,8 +1675,6 @@ pub(crate) mod xml {
                         } else if top.text.is_empty() {
                             value = value.trim_start_matches([' ', '\t', '\r', '\n']);
                         }
-                    } else if top.name == "Description" && top.text.is_empty() {
-                        value = value.trim_start_matches([' ', '\t', '\r', '\n']);
                     }
                     top.text.push_str(&unescape(value));
                 }

@@ -20,26 +20,8 @@ import shutil as _shutil
 from collections.abc import Iterator
 from typing import Any
 
-from terrio import _terrio
 from terrio._terrio import _redact_diagnostic_location as _redact
 from terrio.rio.errors import DriverRegistrationError, RasterioIOError
-
-_VRT_DATA_TYPES = {
-    "uint8": "Byte",
-    "int8": "Int8",
-    "uint16": "UInt16",
-    "int16": "Int16",
-    "uint32": "UInt32",
-    "int32": "Int32",
-    "uint64": "UInt64",
-    "int64": "Int64",
-    "float32": "Float32",
-    "float64": "Float64",
-}
-
-_VRT_SKIP_DATASET_DOMAINS = frozenset(
-    {"IMAGE_STRUCTURE", "DERIVED_SUBDATASETS", "SUBDATASETS", "GEOLOCATION"}
-)
 
 
 def _fspath(path: Any) -> str:
@@ -107,9 +89,7 @@ def copy(
     until it is written, and so is a dataset mask written to a `.msk` sidecar
     (`GDAL_TIFF_INTERNAL_MASK=NO`). A GeoTIFF larger than the in-memory limit
     (`TERRIO_RIO_IN_MEMORY_LIMIT`) is also copied directly from its source, in rows of blocks; a
-    smaller one is held and written whole. When the output driver is `VRT` (or the destination ends
-    in `.vrt`), a GDAL-compatible VRT XML referencing the source file is written without copying its
-    pixels; the source must be backed by a file or URL. A copy whose source fails to read leaves its
+    smaller one is held and written whole. A copy whose source fails to read leaves its
     destination as it was: an existing file keeps its content, and no file is left where there
     was none.
 
@@ -133,22 +113,16 @@ def copy(
             driver = driver_from_extension(dst_path)
         except ValueError:
             driver = "GTiff"
-    if _terrio.canonical_driver_name(driver) == "VRT":
-        driver = "VRT"
-    else:
-        try:
-            driver = _canonical_writer_driver(driver)
-        except Exception as err:
-            raise DriverRegistrationError(f"Unrecognized driver: {driver}") from err
+    try:
+        driver = _canonical_writer_driver(driver)
+    except Exception as err:
+        raise DriverRegistrationError(f"Unrecognized driver: {driver}") from err
     if isinstance(src, DatasetReader):
         if _same(src.name, dst_path):
             raise RasterioIOError(
                 f"{_redact(src.name)} and {_redact(dst_path)} identify the same dataset."
             )
-        if driver == "VRT":
-            _copy_to_vrt(src, dst_path)
-        else:
-            _copy_dataset(src, dst_path, driver, creation_options)
+        _copy_dataset(src, dst_path, driver, creation_options)
         return
     src_path = _fspath(src)
     if _same(src_path, dst_path):
@@ -156,10 +130,7 @@ def copy(
             f"{_redact(src_path)} and {_redact(dst_path)} identify the same dataset."
         )
     with rio_open(src_path) as ds:
-        if driver == "VRT":
-            _copy_to_vrt(ds, dst_path)
-        else:
-            _copy_dataset(ds, dst_path, driver, creation_options)
+        _copy_dataset(ds, dst_path, driver, creation_options)
 
 
 @contextlib.contextmanager
@@ -215,171 +186,6 @@ def _inherited_nbits(src: Any, requested: dict[str, Any], driver: str) -> int | 
         predictor,
         driver,
     )
-
-
-def _vrt_source_path(src: Any) -> str:
-    """Validates that `src` is backed by a persistent file, URL, or subdataset selector.
-
-    Raises:
-        RasterioIOError: If `src` is not backed by a persistent file or URL.
-    """
-    from terrio.rio.io import DatasetWriter, MemPointerDataset, _OverviewRaster, is_mem_pointer_name
-    from terrio.rio.vrt import WarpedVRT
-
-    if getattr(src, "_from_memory_file", False):
-        raise RasterioIOError(
-            "Cannot write a VRT referencing a MemoryFile; write the source to a file first."
-        )
-    if isinstance(src, MemPointerDataset) or is_mem_pointer_name(src.name):
-        raise RasterioIOError(
-            "Cannot write a VRT referencing an in-memory MEM dataset; "
-            "write the source to a file first."
-        )
-    if isinstance(src, WarpedVRT):
-        raise RasterioIOError(
-            "Cannot write a VRT from a WarpedVRT with shutil.copy(); "
-            "write to a raster format or use terrio.warp() to build a warped VRT."
-        )
-    if isinstance(src, DatasetWriter):
-        raise RasterioIOError(
-            "Cannot write a VRT referencing an open DatasetWriter; "
-            "close it and pass its path or reopen it for reading."
-        )
-    if isinstance(getattr(src, "_raster", None), _OverviewRaster):
-        raise RasterioIOError(
-            "Cannot write a VRT referencing a dataset opened at an overview_level."
-        )
-    raw = src.name
-    if not raw:
-        raise RasterioIOError("Cannot write a VRT referencing a dataset without a path.")
-    return str(raw)
-
-
-def _vrt_data_type(src: Any, band_index: int) -> str:
-    """GDAL VRT dataType name for a band of `src`."""
-    sample = getattr(src, "_complex_sample", None)
-    dtype = src.dtypes[band_index]
-    if sample or dtype in ("complex64", "complex128", "complex_int16"):
-        raise RasterioIOError(
-            "Cannot write a VRT for complex bands: terrio's VRT reader does not yet support "
-            "complex data types."
-        )
-    try:
-        return _VRT_DATA_TYPES[dtype]
-    except KeyError as err:
-        raise RasterioIOError(f"Unsupported VRT data type: {dtype}") from err
-
-
-def _copy_to_vrt(src: Any, dst_path: str) -> None:
-    """Writes a GDAL-compatible VRT XML file referencing `src` without copying its pixels."""
-    from terrio.rio._tiff import COLOR_INTERP_NAMES
-    from terrio.rio.enums import ColorInterp
-
-    src._check_open()
-    source = _vrt_source_path(src)
-    width, height = src.width, src.height
-
-    metadata_domains: list[tuple[str, list[tuple[str, str]]]] = []
-    img_struct = src.tags(ns="IMAGE_STRUCTURE")
-    if "INTERLEAVE" in img_struct:
-        metadata_domains.append(("IMAGE_STRUCTURE", [("INTERLEAVE", img_struct["INTERLEAVE"])]))
-    emitted_rpc = False
-    for domain in src.tag_namespaces():
-        if domain in _VRT_SKIP_DATASET_DOMAINS:
-            continue
-        domain_items = src.tags(ns=domain)
-        if domain_items:
-            metadata_domains.append((domain, [(str(k), str(v)) for k, v in domain_items.items()]))
-            if domain == "RPC":
-                emitted_rpc = True
-    if not emitted_rpc and getattr(src, "rpcs", None) is not None:
-        rpc_items = src.rpcs.to_gdal()
-        if rpc_items:
-            metadata_domains.append(("RPC", [(str(k), str(v)) for k, v in rpc_items.items()]))
-
-    georeferenced = bool(getattr(src, "_georeferenced", True))
-    gcps, gcp_crs = src.gcps
-    gcp_dicts: list[dict[str, Any]] = []
-    if gcps and not georeferenced:
-        for i, gcp in enumerate(gcps, start=1):
-            gcp_dicts.append(
-                {
-                    "id": str(gcp.id or i),
-                    "pixel": float(gcp.col),
-                    "line": float(gcp.row),
-                    "x": float(gcp.x),
-                    "y": float(gcp.y),
-                    "z": float(gcp.z) if gcp.z else None,
-                    "info": str(gcp.info) if getattr(gcp, "info", None) else None,
-                }
-            )
-
-    nodatavals = src.nodatavals
-    descriptions = src.descriptions
-    units = src.units
-    scales = src.scales
-    offsets = src.offsets
-    colorinterp = src.colorinterp
-    block_shapes = src.block_shapes
-    band_namespaces = getattr(src.structure, "band_namespaces", [])
-
-    bands: list[dict[str, Any]] = []
-    for idx, b in enumerate(src.indexes):
-        bh, bw = block_shapes[idx] if idx < len(block_shapes) else (height, width)
-        b_domains: list[tuple[str, list[tuple[str, str]]]] = []
-        if idx < len(band_namespaces):
-            for domain, items in band_namespaces[idx].items():
-                if domain != "IMAGE_STRUCTURE" and items:
-                    b_domains.append((domain, [(str(k), str(v)) for k, v in items.items()]))
-        try:
-            cmap = src.colormap(b)
-        except ValueError:
-            cmap = None
-        color_table = [cmap.get(i, (0, 0, 0, 255)) for i in range(max(cmap) + 1)] if cmap else []
-        ci = colorinterp[idx]
-        bands.append(
-            {
-                "data_type": _vrt_data_type(src, idx),
-                "block_size": (int(bw), int(bh)),
-                "description": descriptions[idx],
-                "nodata": None if nodatavals[idx] is None else float(nodatavals[idx]),
-                "unit": units[idx],
-                "offset": float(offsets[idx]),
-                "scale": float(scales[idx]),
-                "color_interp": (
-                    COLOR_INTERP_NAMES.get(ci, "Undefined") if ci != ColorInterp.undefined else None
-                ),
-                "color_table": color_table,
-                "metadata": [(str(k), str(v)) for k, v in src.tags(b).items()],
-                "metadata_domains": b_domains,
-            }
-        )
-
-    per_dataset_mask = bool(src.structure.has_mask)
-    mask_bh, mask_bw = block_shapes[0] if block_shapes else (height, width)
-    spec = {
-        "source": source,
-        "source_base_dir": getattr(src, "_open_cwd", None),
-        "width": int(width),
-        "height": int(height),
-        "srs": (src.crs.to_wkt() or src.crs.to_string()) if src.crs is not None else None,
-        "geo_transform": list(src.transform.to_gdal()) if georeferenced else None,
-        "metadata": [(str(k), str(v)) for k, v in src.tags().items()],
-        "metadata_domains": metadata_domains,
-        "gcps": gcp_dicts,
-        "gcp_srs": (gcp_crs.to_wkt() or gcp_crs.to_string()) if gcp_crs is not None else None,
-        "bands": bands,
-        "has_mask": per_dataset_mask,
-        "mask_block_size": (int(mask_bw), int(mask_bh)),
-    }
-    try:
-        _terrio.write_copy_vrt(dst_path, spec)
-    except Exception as err:
-        raise RasterioIOError(f"Write failed: {err}") from err
-    # Retire any stale PAM sidecar from a previous dataset at `dst_path` so old metadata
-    # cannot override the newly written VRT on reopen.
-    with contextlib.suppress(FileNotFoundError):
-        os.remove(dst_path + ".aux.xml")
 
 
 def _copy_dataset(
