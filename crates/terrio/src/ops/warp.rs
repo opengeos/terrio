@@ -3281,18 +3281,20 @@ pub fn with_file_gcps<'a>(o: &'a WarpOptions, path: &str, ds: &RasterDataset) ->
     Ok(std::borrow::Cow::Owned(WarpOptions { gcps, ..o.clone() }))
 }
 
-/// Whether the destination grid is the source grid shifted by whole pixels. As GDAL 3.12's
-/// `GDALTransformIsTranslationOnPixelBoundaries()`, a grid rotated from the source is not.
+/// Whether the destination grid is the source grid shifted by whole pixels, as GDAL 3.12's
+/// `GDALTransformIsTranslationOnPixelBoundaries()`: identical pixel sizes and rotation/shear
+/// terms, with the destination origin within `1e-6` source pixels of an integer pixel corner.
 fn is_pixel_translation(src: &[f64; 6], dst: &[f64; 6]) -> bool {
-    let near_int = |v: f64| (v - v.round()).abs() < 1e-8;
-    src[2] == 0.0
-        && src[4] == 0.0
-        && dst[2] == 0.0
-        && dst[4] == 0.0
-        && (src[1] - dst[1]).abs() < 1e-12 * src[1].abs()
-        && (src[5] - dst[5]).abs() < 1e-12 * src[5].abs()
-        && near_int((dst[0] - src[0]) / src[1])
-        && near_int((dst[3] - src[3]) / src[5])
+    if src[1] != dst[1] || src[2] != dst[2] || src[4] != dst[4] || src[5] != dst[5] {
+        return false;
+    }
+    let Some(inv) = invert_gt(src) else {
+        return false;
+    };
+    let dx = inv[1] * (dst[0] - src[0]) + inv[2] * (dst[3] - src[3]);
+    let dy = inv[4] * (dst[0] - src[0]) + inv[5] * (dst[3] - src[3]);
+    let near_int = |v: f64| v.is_finite() && (v - v.round()).abs() <= 1e-6;
+    near_int(dx) && near_int(dy)
 }
 
 /// Per-band validity masks (`None`: all valid), from nodata values and a cutline mask. With a
@@ -4251,6 +4253,15 @@ fn next_up_f64(f: f64) -> f64 {
 }
 
 impl WarpContext<'_> {
+    /// Whether this warp copies whole source pixels as nearest neighbour, as GDAL 3.12's
+    /// `GDALWarpOperation::WarpRegionToBuffer()` does when
+    /// `GDALTransformIsTranslationOnPixelBoundaries()` is true. A `sum` warp whose source is an
+    /// overview (`sum_scale != 1.0`) keeps its polygon path so each pixel is scaled by `sum_scale`.
+    #[inline(always)]
+    fn copies_pixels(&self) -> bool {
+        self.translation && !(self.resampling == Resampling::Sum && self.sum_scale != 1.0)
+    }
+
     fn working_memory(&self, sw: usize, sh: usize, dw: usize, dh: usize) -> f64 {
         let mut src_bits = self.out_bits * self.bands;
         if self.resampling == Resampling::Sum {
@@ -4509,8 +4520,8 @@ impl WarpContext<'_> {
         }
         let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         let mut transformed = false;
-        let area = self.resampling.is_area_based();
-        let nearest = self.resampling == Resampling::Nearest || self.src_w == 1 || self.src_h == 1;
+        let area = self.resampling.is_area_based() && !self.copies_pixels();
+        let nearest = self.resampling == Resampling::Nearest || self.copies_pixels() || self.src_w == 1 || self.src_h == 1;
         let wrap = self.source_wrap();
         let corners =
             (!area && !wrap.global && wrap.regional_turn.is_none()).then(|| self.affine_corner_taps(dx, dy, dw, dh, nearest)).flatten();
@@ -5379,7 +5390,7 @@ impl WarpContext<'_> {
         k.has_alpha = (self.src_has_alpha || self.dst_has_alpha) && self.kernel_version == KernelVersion::Gdal313;
         k.seq_accum = self.seq_accum;
         let nrows = rows.len();
-        if self.resampling == Resampling::Sum {
+        if self.resampling == Resampling::Sum && !self.copies_pixels() {
             // The rows in groups, a few for each thread: a row of corners between two rows of a
             // group is transformed once, for both.
             let group = crate::par::chunk_len(nrows, 1);
@@ -5403,7 +5414,7 @@ impl WarpContext<'_> {
             });
             return;
         }
-        if self.resampling.is_area_based() {
+        if self.resampling.is_area_based() && !self.copies_pixels() {
             crate::par::for_each_owned(rows, |local_row, mut out| {
                 if cancel.is_some_and(Cancellation::is_cancelled) {
                     return;
@@ -5413,7 +5424,7 @@ impl WarpContext<'_> {
             return;
         }
         let degenerate = if self.grid_invariant { self.src_w == 1 || self.src_h == 1 } else { c.sw == 1 || c.sh == 1 };
-        let per_pixel_scales = self.grid_invariant && !(self.resampling == Resampling::Nearest || degenerate);
+        let per_pixel_scales = self.grid_invariant && !(self.resampling == Resampling::Nearest || self.copies_pixels() || degenerate);
         if per_pixel_scales && self.scales_from_corners() {
             // Stable kernels take each pixel's scales from its corners: rows in groups, a few for
             // each thread, so a row of corners between two rows of a group is transformed once.
@@ -5461,8 +5472,9 @@ impl WarpContext<'_> {
     ) {
         // Source dimensions, rather than a cropped window's dimensions, choose the degenerate case.
         let degenerate = if self.grid_invariant { self.src_w == 1 || self.src_h == 1 } else { c.sw == 1 || c.sh == 1 };
+        let nearest = self.resampling == Resampling::Nearest || self.copies_pixels() || degenerate;
         if k.src.density.is_some() {
-            if self.resampling == Resampling::Nearest || degenerate {
+            if nearest {
                 self.warp_row_with_density(c, k, sink, row, None, out, true, |k, b, ix, iy, _, _| {
                     k.valid(b, ix, iy).then(|| (k.value(b, ix, iy), k.density(ix, iy) as f64))
                 });
@@ -5480,7 +5492,7 @@ impl WarpContext<'_> {
             }
             return;
         }
-        if self.resampling == Resampling::Nearest || degenerate {
+        if nearest {
             let keep = sink.keeps_source_values;
             let nodata: Vec<Option<f64>> = (0..self.bands).map(|b| sink.avoid_nodata.then(|| sink.nodata(b)).flatten()).collect();
             self.warp_row_with(c, k, sink, row, None, out, |k, ix, iy, _, _, bands, i| {
@@ -16101,5 +16113,365 @@ mod overview_tests {
         assert_eq!(reports[0].0, 0.0);
         assert!(reports[1].0 > 0.0 && reports[1].0 < 1.0, "expected intermediate fraction in (0, 1), got: {:?}", reports[1]);
         assert!(reports.iter().all(|(_, tid)| *tid == caller_tid), "progress callback must run on calling thread");
+    }
+
+    /// Warping onto the source grid itself or onto a whole-pixel translation in the same CRS
+    /// copies source pixels unchanged, matching GDAL 3.12's
+    /// `GDALTransformIsTranslationOnPixelBoundaries()` fast path for `cubic_spline`, `lanczos`,
+    /// `rms`, and the other resampling methods in both grid-invariant and chunk-dependent modes.
+    #[test]
+    fn cubic_spline_whole_pixel_aligned_grid_copies_source() {
+        let srs = SpatialRef::from_epsg(32630).unwrap();
+        let src_gt = [500_000.0, 10.0, 0.0, 4_000_000.0, 0.0, -10.0];
+        let (w, h) = (16usize, 16usize);
+        let mk_ds = |data: RasterData, nodata: Option<f64>| {
+            let mut ds =
+                super::super::build_raster_data(Grid { width: w, height: h, geo_transform: src_gt }, data, 1, nodata, &srs).unwrap();
+            ds.set_geo_transform(src_gt);
+            ds
+        };
+
+        // 1. Identity grid: float64, float32, uint8, uint16, int16 copy bit-for-bit in both modes.
+        let f64_vals: Vec<f64> = (0..w * h).map(|i| ((i * 73 + 19) % 1000) as f64 + 0.125 * (i % 7) as f64 - 200.0).collect();
+        let f32_vals: Vec<f32> = f64_vals.iter().map(|&v| v as f32).collect();
+        let u8_vals: Vec<u8> = (0..w * h).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+        let u16_vals: Vec<u16> = (0..w * h).map(|i| ((i * 251 + 7) % 4000) as u16).collect();
+        let i16_vals: Vec<i16> = (0..w * h).map(|i| ((i * 193) % 4000) as i16 - 2000).collect();
+
+        for grid_invariant in [true, false] {
+            for (dtype, data) in [
+                (DataType::F64, RasterData::F64(f64_vals.clone())),
+                (DataType::F32, RasterData::F32(f32_vals.clone())),
+                (DataType::U8, RasterData::U8(u8_vals.clone())),
+                (DataType::U16, RasterData::U16(u16_vals.clone())),
+                (DataType::I16, RasterData::I16(i16_vals.clone())),
+            ] {
+                let ds = mk_ds(data.clone(), None);
+                for resampling in [Resampling::CubicSpline, Resampling::Lanczos, Resampling::Rms] {
+                    let opts = WarpOptions {
+                        dst_srs: Some(srs.clone()),
+                        dst_transform: Some(src_gt),
+                        size: Some((w, h)),
+                        resampling,
+                        output_type: Some(dtype),
+                        error_threshold: 0.0,
+                        grid_invariant,
+                        ..Default::default()
+                    };
+                    let out = warp(&[&ds], &opts).unwrap();
+                    match (&data, &out.raster.data) {
+                        (RasterData::F64(a), RasterData::F64(b)) => {
+                            let ab: Vec<u64> = a.iter().map(|v| v.to_bits()).collect();
+                            let bb: Vec<u64> = b.iter().map(|v| v.to_bits()).collect();
+                            assert_eq!(bb, ab, "{resampling:?} F64 gi={grid_invariant}");
+                        }
+                        (RasterData::F32(a), RasterData::F32(b)) => {
+                            let ab: Vec<u32> = a.iter().map(|v| v.to_bits()).collect();
+                            let bb: Vec<u32> = b.iter().map(|v| v.to_bits()).collect();
+                            assert_eq!(bb, ab, "{resampling:?} F32 gi={grid_invariant}");
+                        }
+                        (RasterData::U8(a), RasterData::U8(b)) => assert_eq!(b, a, "{resampling:?} U8 gi={grid_invariant}"),
+                        (RasterData::U16(a), RasterData::U16(b)) => assert_eq!(b, a, "{resampling:?} U16 gi={grid_invariant}"),
+                        (RasterData::I16(a), RasterData::I16(b)) => assert_eq!(b, a, "{resampling:?} I16 gi={grid_invariant}"),
+                        _ => panic!("unexpected output type"),
+                    }
+                }
+            }
+        }
+
+        // 2. Single bright impulse pixel (600 at centre of 5x5) stays 600 with 0 neighbours.
+        let mut impulse = vec![0.0f64; 25];
+        impulse[12] = 600.0;
+        let mut imp_ds = super::super::build_raster_data(
+            Grid { width: 5, height: 5, geo_transform: src_gt },
+            RasterData::F64(impulse.clone()),
+            1,
+            None,
+            &srs,
+        )
+        .unwrap();
+        imp_ds.set_geo_transform(src_gt);
+        for grid_invariant in [true, false] {
+            let out = warp(
+                &[&imp_ds],
+                &WarpOptions {
+                    dst_srs: Some(srs.clone()),
+                    dst_transform: Some(src_gt),
+                    size: Some((5, 5)),
+                    resampling: Resampling::CubicSpline,
+                    error_threshold: 0.0,
+                    grid_invariant,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(out.raster.data.to_f64_vec(), impulse, "impulse gi={grid_invariant}");
+        }
+
+        // 3. Whole-pixel shift (+3, -2) running past the source edge: inside copies, outside stays nodata.
+        let shifted_gt = [500_030.0, 10.0, 0.0, 4_000_020.0, 0.0, -10.0];
+        let ds = mk_ds(RasterData::F64(f64_vals.clone()), None);
+        for grid_invariant in [true, false] {
+            let out = warp(
+                &[&ds],
+                &WarpOptions {
+                    dst_srs: Some(srs.clone()),
+                    dst_transform: Some(shifted_gt),
+                    size: Some((w, h)),
+                    resampling: Resampling::CubicSpline,
+                    dst_nodata: Nodata::Values(vec![-9999.0]),
+                    error_threshold: 0.0,
+                    grid_invariant,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let got = out.raster.data.to_f64_vec();
+            for r in 0..h {
+                for c in 0..w {
+                    let sr = r as isize - 2;
+                    let sc = c as isize + 3;
+                    let expected = if (0..h as isize).contains(&sr) && (0..w as isize).contains(&sc) {
+                        f64_vals[sr as usize * w + sc as usize]
+                    } else {
+                        -9999.0
+                    };
+                    assert_eq!(got[r * w + c].to_bits(), expected.to_bits(), "shift (+3,-2) ({r},{c}) gi={grid_invariant}");
+                }
+            }
+            // RegionWarp / WarpedVRT path matches as well.
+            let rw = RegionWarp::new(
+                (w, h),
+                src_gt,
+                &srs,
+                &srs,
+                shifted_gt,
+                Resampling::CubicSpline,
+                0.0,
+                DataType::F64,
+                vec![None],
+                Some(-9999.0),
+            )
+            .unwrap()
+            .with_grid_invariance(grid_invariant);
+            let win = rw.source_window((0, 0, w, h)).unwrap();
+            assert_eq!(win, (3, 0, w - 3, h - 2), "minimal unpadded source window gi={grid_invariant}");
+            let mut win_vals = Vec::with_capacity(win.2 * win.3);
+            for r in win.1..win.1 + win.3 {
+                win_vals.extend_from_slice(&f64_vals[r * w + win.0..r * w + win.0 + win.2]);
+            }
+            let (rw_out, _) = rw.warp((0, 0, w, h), win, &RasterData::F64(win_vals), None, -9999.0, false).unwrap();
+            assert_eq!(rw_out.to_f64_vec(), got, "RegionWarp shift (+3,-2) gi={grid_invariant}");
+        }
+
+        // 4. Source nodata hole stays nodata and its neighbours keep their exact source values.
+        let mut with_hole = f64_vals.clone();
+        with_hole[8 * w + 8] = -9999.0;
+        let hole_ds = mk_ds(RasterData::F64(with_hole.clone()), Some(-9999.0));
+        for grid_invariant in [true, false] {
+            let out = warp(
+                &[&hole_ds],
+                &WarpOptions {
+                    dst_srs: Some(srs.clone()),
+                    dst_transform: Some(src_gt),
+                    size: Some((w, h)),
+                    resampling: Resampling::CubicSpline,
+                    src_nodata: Nodata::Values(vec![-9999.0]),
+                    dst_nodata: Nodata::Values(vec![-9999.0]),
+                    error_threshold: 0.0,
+                    grid_invariant,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(out.raster.data.to_f64_vec(), with_hole, "nodata hole gi={grid_invariant}");
+        }
+
+        // 5. Identically rotated grid shifted by whole source pixels copies bit-for-bit.
+        let rot_src = [500_000.0, 10.0, 2.0, 4_000_000.0, 2.0, -10.0];
+        let (rx0, ry0) = apply_gt(&rot_src, 1.0, 2.0);
+        let rot_dst = [rx0, 10.0, 2.0, ry0, 2.0, -10.0];
+        let mut rot_ds =
+            super::super::build_raster_data(Grid { width: 5, height: 5, geo_transform: src_gt }, RasterData::F64(impulse), 1, None, &srs)
+                .unwrap();
+        rot_ds.set_geo_transform(rot_src);
+        let rot_out = warp(
+            &[&rot_ds],
+            &WarpOptions {
+                dst_srs: Some(srs),
+                dst_transform: Some(rot_dst),
+                size: Some((5, 5)),
+                resampling: Resampling::CubicSpline,
+                error_threshold: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rot_vals = rot_out.raster.data.to_f64_vec();
+        assert_eq!(rot_vals[1], 600.0);
+        assert_eq!(rot_vals.iter().filter(|&&v| v != 0.0).count(), 1);
+    }
+
+    /// `is_pixel_translation` and `cubic_spline` follow GDAL 3.12's thresholds: identical pixel
+    /// sizes (a 1 ULP change resamples), origin within `1e-6` source pixels of a whole pixel
+    /// (`9.54e-7` px copies on both sides for 8 m, 10 m and 16 m pixels; `1.1e-6` px resamples),
+    /// and matching rotation/shear terms.
+    #[test]
+    fn pixel_translation_thresholds_match_gdal() {
+        let srs = SpatialRef::from_epsg(32630).unwrap();
+        let mut impulse = vec![0.0f64; 25];
+        impulse[12] = 600.0;
+        let run = |src_gt: [f64; 6], dst_gt: [f64; 6]| -> Vec<f64> {
+            let mut ds = super::super::build_raster_data(
+                Grid { width: 5, height: 5, geo_transform: src_gt },
+                RasterData::F64(impulse.clone()),
+                1,
+                None,
+                &srs,
+            )
+            .unwrap();
+            ds.set_geo_transform(src_gt);
+            warp(
+                &[&ds],
+                &WarpOptions {
+                    dst_srs: Some(srs.clone()),
+                    dst_transform: Some(dst_gt),
+                    size: Some((5, 5)),
+                    resampling: Resampling::CubicSpline,
+                    error_threshold: 0.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .raster
+            .data
+            .to_f64_vec()
+        };
+
+        for pix in [8.0, 10.0, 16.0] {
+            let src_gt = [500_000.0, pix, 0.0, 4_000_000.0, 0.0, -pix];
+            for sign in [-1.0, 1.0] {
+                let inside = [500_000.0 + sign * 9.54e-7 * pix, pix, 0.0, 4_000_000.0, 0.0, -pix];
+                assert!(is_pixel_translation(&src_gt, &inside), "pix={pix} sign={sign} 9.54e-7");
+                let out_in = run(src_gt, inside);
+                assert_eq!(out_in[12], 600.0, "pix={pix} sign={sign} 9.54e-7 should copy");
+
+                let outside = [500_000.0 + sign * 1.1e-6 * pix, pix, 0.0, 4_000_000.0, 0.0, -pix];
+                assert!(!is_pixel_translation(&src_gt, &outside), "pix={pix} sign={sign} 1.1e-6");
+                let out_out = run(src_gt, outside);
+                // GDAL 3.12.1 reference at +1.1e-6 px on 10 m pixels: 266.6666666661828.
+                assert!((out_out[12] - 266.6666666661828).abs() < 1e-6, "pix={pix} sign={sign} 1.1e-6 got {}", out_out[12]);
+            }
+        }
+
+        // Pixel size one ULP larger or smaller resamples.
+        let src_gt = [500_000.0, 10.0, 0.0, 4_000_000.0, 0.0, -10.0];
+        let one_ulp_up = f64::from_bits(10.0_f64.to_bits() + 1);
+        let one_ulp_down = f64::from_bits(10.0_f64.to_bits() - 1);
+        for px in [one_ulp_up, one_ulp_down] {
+            let dst_gt = [500_000.0, px, 0.0, 4_000_000.0, 0.0, -10.0];
+            assert!(!is_pixel_translation(&src_gt, &dst_gt));
+            let out = run(src_gt, dst_gt);
+            assert!((out[12] - 600.0 * 4.0 / 9.0).abs() < 1e-6, "1 ulp pixel size should resample, got {}", out[12]);
+        }
+    }
+
+    /// Controls: a half-pixel shift and a 2x upsample are not pixel translations and keep matching
+    /// GDAL 3.12.1's `cubic_spline` kernel in both `grid_invariant` modes.
+    #[test]
+    fn cubic_spline_subpixel_shift_and_upsample_match_gdal() {
+        let srs = SpatialRef::from_epsg(32630).unwrap();
+        let src_gt = [500_000.0, 10.0, 0.0, 4_000_000.0, 0.0, -10.0];
+        let mut impulse = vec![0.0f64; 25];
+        impulse[12] = 600.0;
+        let mut ds =
+            super::super::build_raster_data(Grid { width: 5, height: 5, geo_transform: src_gt }, RasterData::F64(impulse), 1, None, &srs)
+                .unwrap();
+        ds.set_geo_transform(src_gt);
+
+        // GDAL 3.12.1 reference for 0.5 px shift onto (500005, 10, 0, 3999995, 0, -10), 4x4.
+        let expected_half = [
+            0.27161611589,
+            6.117021276596,
+            6.117021276596,
+            0.27161611589,
+            6.117021276596,
+            137.760416666667,
+            137.760416666667,
+            6.117021276596,
+            6.117021276596,
+            137.760416666667,
+            137.760416666667,
+            6.117021276596,
+            0.27161611589,
+            6.117021276596,
+            6.117021276596,
+            0.27161611589,
+        ];
+        // GDAL 3.12.1 reference for 2x upsample centre 4x4 (rows 3..7, cols 3..7 of 10x10).
+        let expected_2x_centre = [
+            59.574381510417,
+            115.702311197917,
+            115.702311197917,
+            59.574381510417,
+            115.702311197917,
+            224.711100260417,
+            224.711100260417,
+            115.702311197917,
+            115.702311197917,
+            224.711100260417,
+            224.711100260417,
+            115.702311197917,
+            59.574381510417,
+            115.702311197917,
+            115.702311197917,
+            59.574381510417,
+        ];
+
+        for grid_invariant in [true, false] {
+            let half = warp(
+                &[&ds],
+                &WarpOptions {
+                    dst_srs: Some(srs.clone()),
+                    dst_transform: Some([500_005.0, 10.0, 0.0, 3_999_995.0, 0.0, -10.0]),
+                    size: Some((4, 4)),
+                    resampling: Resampling::CubicSpline,
+                    error_threshold: 0.0,
+                    grid_invariant,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .raster
+            .data
+            .to_f64_vec();
+            for (i, (&got, &exp)) in half.iter().zip(&expected_half).enumerate() {
+                assert!((got - exp).abs() < 1e-11, "half-px[{i}] gi={grid_invariant}: got {got}, exp {exp}");
+            }
+
+            let up = warp(
+                &[&ds],
+                &WarpOptions {
+                    dst_srs: Some(srs.clone()),
+                    dst_transform: Some([500_000.0, 5.0, 0.0, 4_000_000.0, 0.0, -5.0]),
+                    size: Some((10, 10)),
+                    resampling: Resampling::CubicSpline,
+                    error_threshold: 0.0,
+                    grid_invariant,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .raster
+            .data
+            .to_f64_vec();
+            for r in 0..4 {
+                for c in 0..4 {
+                    let got = up[(r + 3) * 10 + (c + 3)];
+                    let exp = expected_2x_centre[r * 4 + c];
+                    assert!((got - exp).abs() < 1e-11, "2x({r},{c}) gi={grid_invariant}: got {got}, exp {exp}");
+                }
+            }
+        }
     }
 }
