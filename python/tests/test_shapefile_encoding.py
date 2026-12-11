@@ -347,4 +347,4 @@ def test_shapefile_without_dbf_falls_back_to_utf8_encoding(tmp_path):
     Path(shp).with_suffix(".dbf").unlink()
     info = tpg.read_info(shp)
     assert info["encoding"] == "UTF-8"
-    assert info["feature_count"] == 1
+    assert info["features"] == 1
