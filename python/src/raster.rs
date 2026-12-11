@@ -1686,7 +1686,9 @@ impl PyGeoTiffWriter {
     }
 
     /// Appends `rows` full rows filled with the writer's nodata value (or 0), without
-    /// materializing samples for complete block rows.
+    /// materializing samples for complete block rows. For complex outputs, both real and
+    /// imaginary components receive the fill value, matching how left-out (`SPARSE_OK`) complex
+    /// blocks read back.
     ///
     /// Args:
     ///     rows: Number of fill rows to append.
@@ -1705,7 +1707,8 @@ impl PyGeoTiffWriter {
     }
 
     /// Writes one complete block row from only its populated blocks `(plane, block_col, array)`,
-    /// treating every other block in the row as fill (nodata, or 0).
+    /// treating every other block in the row as fill (nodata, or 0; for complex outputs, both
+    /// real and imaginary components receive the fill value, matching `SPARSE_OK` read-back).
     ///
     /// Args:
     ///     blocks: Sequence of `(plane, block_col, array)` tuples for populated blocks in the

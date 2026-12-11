@@ -2790,7 +2790,9 @@ impl GeoTiffWriter {
 
     /// Appends `rows` full rows filled with the raster's nodata value (or 0 when none is set),
     /// and `mask` (0 for invalid pixels) when the file has an internal mask, without requiring
-    /// the caller to materialize pixel buffers.
+    /// the caller to materialize pixel buffers. For complex rasters, both real and imaginary
+    /// components receive the fill value, matching how left-out (`SPARSE_OK`) complex blocks read
+    /// back.
     ///
     /// For GeoTIFFs under `SPARSE_OK`, complete fill block rows are omitted directly (offset and
     /// byte count 0) without allocating or scanning pixels. Without `SPARSE_OK` (or when sparse
@@ -2811,7 +2813,8 @@ impl GeoTiffWriter {
 
     /// Writes a single complete block row (at the current block-row boundary, with no pending
     /// rows) from only its populated blocks `(plane, block_col, data)`, treating every other block
-    /// in the row as fill (nodata, or 0).
+    /// in the row as fill (nodata, or 0; for complex rasters, both real and imaginary components
+    /// receive the fill value, matching how left-out `SPARSE_OK` complex blocks read back).
     ///
     /// Each `data` buffer is band-major with shape `(chunk_bands, valid_h, valid_w)` where
     /// `chunk_bands` is `bands` for pixel-interleaved outputs or `parts` (1 for real, 2 for
@@ -9128,5 +9131,42 @@ following conditions:
         cw.finish().unwrap();
         let read = crate::geotiff::read_geotiff(&cog_path).unwrap();
         assert!(matches!(read.raster.data, RasterData::U8(ref v) if v.len() == 2 * 32 * 32 && v.iter().all(|&x| x == 0)));
+
+        // Complex writer with nonzero nodata: both dense (`SPARSE_OK=NO`) and sparse
+        // (`SPARSE_OK=YES`) fill every component (real and imaginary) with nodata so both agree.
+        let ccfg =
+            crate::raster::RasterConfig { cols: 32, rows: 32, bands: 2, data_type: DataType::F32, nodata: 5.0, ..Default::default() };
+        let mut cheader = crate::RasterDataset::new(Raster::new(ccfg), true);
+        cheader.complex = true;
+        for sparse_ok in ["NO", "YES"] {
+            let cpath = dir.path().join(format!("complex_{sparse_ok}.tif"));
+            let copts = crate::RasterWriteOptions {
+                creation_options: vec![
+                    ("TILED".into(), "YES".into()),
+                    ("BLOCKXSIZE".into(), "16".into()),
+                    ("BLOCKYSIZE".into(), "16".into()),
+                    ("SPARSE_OK".into(), sparse_ok.into()),
+                ],
+                ..Default::default()
+            };
+            let mut cw = GeoTiffWriter::create(cpath.to_str().unwrap(), &cheader, &copts).unwrap();
+            let mut tile0 = vec![5.0f32; 2 * 16 * 16];
+            tile0[0] = 1.0; // real part of pixel (0, 0)
+            tile0[16 * 16] = 2.0; // imaginary part of pixel (0, 0)
+            cw.write_block_row(&[(0, 0, RasterData::F32(tile0))], None).unwrap();
+            cw.write_fill_rows(16, None).unwrap();
+            cw.finish().unwrap();
+            let mut dec = tiff::decoder::Decoder::new(std::fs::File::open(&cpath).unwrap()).unwrap();
+            let tables = crate::geotiff::ChunkTables::read(&mut dec).unwrap();
+            assert_eq!(tables.counts.iter().filter(|&&c| c > 0).count(), if sparse_ok == "YES" { 1 } else { 4 });
+            let eager = crate::geotiff::read_geotiff(&cpath).unwrap();
+            let lazy = crate::LazyRaster::open(cpath.to_str().unwrap()).unwrap().read().unwrap();
+            for data in [&eager.raster.data, &lazy.raster.data] {
+                let RasterData::F32(v) = data else { panic!("expected F32") };
+                // Pixel (0, 0) holds 1 + 2j; unwritten pixels hold 5 + 5j in both dense and sparse.
+                assert_eq!((v[0], v[32 * 32]), (1.0, 2.0));
+                assert_eq!((v[20 * 32 + 20], v[32 * 32 + 20 * 32 + 20]), (5.0, 5.0));
+            }
+        }
     }
 }

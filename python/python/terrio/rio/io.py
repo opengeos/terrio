@@ -4004,7 +4004,10 @@ class DatasetWriter(DatasetReader):
         itemsize = np.dtype(self._buffer_dtype).itemsize
         slab_brs = max(1, (16 << 20) // max(1, self.width * max(self._count, 1) * itemsize * bh))
         row_any = written.any(axis=(0, 2))
-        row_all = written.any(axis=0).all(axis=1) if planes == 1 else written.all(axis=(0, 2))
+        # For pixel-interleaved outputs (`planes == 1`), a block row only needs at least one
+        # written band in every block column to take the whole-row `write` path; any unwritten
+        # bands in those columns still read as fill from `_Spill`.
+        row_covered = written.any(axis=0).all(axis=1) if planes == 1 else written.all(axis=(0, 2))
         br = 0
         while br < n_br:
             if not row_any[br]:
@@ -4023,9 +4026,9 @@ class DatasetWriter(DatasetReader):
                     w.write_fill(y1 - y0)
                 br = end
                 continue
-            if row_all[br]:
+            if row_covered[br]:
                 end = br + 1
-                while end < n_br and end - br < slab_brs and row_all[end]:
+                while end < n_br and end - br < slab_brs and row_covered[end]:
                     end += 1
                 y0 = br * bh
                 n = min(end * bh, self.height) - y0
