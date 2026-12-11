@@ -942,6 +942,46 @@ fn extract(archive: &Location, inner: Option<&str>) -> Result<LocalPath> {
 #[cfg(not(target_family = "wasm"))]
 type Prefetch<'a> = &'a dyn Fn(&[(u64, u64)]) -> Result<()>;
 
+/// Validates a selected archive entry's extracted path against symlinks, traversal, and destination
+/// collisions, returning its relative path and, when under `member/`, its normalized relative tail
+/// while checking that every entry under `member/` shares one extracted store root.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+fn validated_entry_path(
+    is_symlink: bool,
+    enclosed: Option<PathBuf>,
+    name: &str,
+    member: &str,
+    destinations: &mut std::collections::HashSet<PathBuf>,
+    main_path: &mut Option<PathBuf>,
+) -> Result<(PathBuf, Option<String>)> {
+    if is_symlink {
+        return Err(Error::Unsupported(format!("zip: '{name}' is a symbolic link")));
+    }
+    let relative = enclosed.ok_or_else(|| zip_error(format!("'{name}' is not a relative path within the archive")))?;
+    if relative.is_absolute() || !destinations.insert(relative.clone()) {
+        return Err(zip_error("multiple members resolve to the same extracted path, or an extracted path is not relative"));
+    }
+    let mut normalized_tail = None;
+    if name == member {
+        *main_path = Some(relative.clone());
+    } else if let Some(tail) = name.strip_prefix(&format!("{member}/")) {
+        let tail = crate::memfs::relative_name(tail)?;
+        let mut root = relative.clone();
+        for _ in Path::new(&tail).components() {
+            if !root.pop() {
+                return Err(zip_error("member is outside the selected store root"));
+            }
+        }
+        if main_path.as_ref().is_some_and(|old| *old != root) {
+            return Err(zip_error("members do not share one extracted store root"));
+        }
+        *main_path = Some(root);
+        normalized_tail = Some(tail);
+    }
+    Ok((relative, normalized_tail))
+}
+
 /// [`extract`] from an archive's bytes: `prefetch` fetches byte ranges ahead of reading them,
 /// `plan` is told the byte ranges `(start, end)` of the members to be read.
 #[cfg(not(target_family = "wasm"))]
@@ -977,28 +1017,7 @@ fn extract_from<R: Read + Seek>(
     for &i in &selected {
         let e = zip.by_index_data(i)?;
         let name = &names[i];
-        if e.is_symlink() {
-            return Err(Error::Unsupported(format!("zip: '{name}' is a symbolic link")));
-        }
-        let relative = e.enclosed_name().ok_or_else(|| zip_error(format!("'{name}' is not a relative path within the archive")))?;
-        if relative.is_absolute() || !destinations.insert(relative.clone()) {
-            return Err(zip_error("multiple members resolve to the same extracted path, or an extracted path is not relative"));
-        }
-        if name == &member {
-            main_path = Some(relative.clone());
-        } else if let Some(tail) = name.strip_prefix(&format!("{member}/")) {
-            let tail = crate::memfs::relative_name(tail)?;
-            let mut root = relative.clone();
-            for _ in Path::new(&tail).components() {
-                if !root.pop() {
-                    return Err(zip_error("member is outside the selected store root"));
-                }
-            }
-            if main_path.as_ref().is_some_and(|old| *old != root) {
-                return Err(zip_error("members do not share one extracted store root"));
-            }
-            main_path = Some(root);
-        }
+        let (relative, _) = validated_entry_path(e.is_symlink(), e.enclosed_name(), name, &member, &mut destinations, &mut main_path)?;
         paths.insert(i, relative);
         let (size, packed) = (e.size(), e.compressed_size());
         limits.check_ratio("zip", name, size, packed)?;
@@ -1087,15 +1106,17 @@ pub(crate) fn azure_token_endpoint(get: &dyn Fn(&str) -> Option<String>) -> Opti
 /// An archive's entries and the member `inner` names (its main dataset when it names none),
 /// within the [`ZipLimits`].
 #[cfg(not(target_arch = "wasm32"))]
-fn archive_member<R: Read + Seek>(mut reader: R, inner: Option<&str>) -> Result<(zip::ZipArchive<R>, Vec<String>, String)> {
-    let directory = check_directory(&mut reader, &ZipLimits::from_config())?;
+fn archive_member<R: Read + Seek>(mut reader: R, inner: Option<&str>) -> Result<(zip::ZipArchive<R>, Vec<String>, String, ZipLimits)> {
+    let limits = ZipLimits::from_config();
+    let directory = check_directory(&mut reader, &limits)?;
     let zip = open_archive(reader, &directory)?;
+    limits.check_entries("zip", zip.len() as u64)?;
     let names = entry_names(&zip);
     let member = match inner {
-        Some(inner) => inner.trim_matches('/').to_string(),
+        Some(inner) => inner.trim_end_matches('/').to_string(),
         None => main_member(&names).ok_or_else(|| zip_error("no dataset in the archive"))?,
     };
-    Ok((zip, names, member))
+    Ok((zip, names, member, limits))
 }
 
 /// What the readers of an archive's member find in the copy they extract ([`select_entries`]),
@@ -1154,8 +1175,7 @@ fn probe_location(loc: &Location, n: u64, with_copy: bool) -> Option<MemberProbe
 /// [`member_probe`] from an archive's bytes, within the [`ZipLimits`].
 #[cfg(not(target_arch = "wasm32"))]
 fn probe_from<R: Read + Seek>(reader: R, inner: Option<&str>, n: u64, with_copy: bool) -> Result<MemberProbe> {
-    let (mut zip, names, member) = archive_member(reader, inner)?;
-    let limits = ZipLimits::from_config();
+    let (mut zip, names, member, limits) = archive_member(reader, inner)?;
     let base = member.rsplit('/').next().unwrap_or(&member).to_string();
     let single = |name: &str| Path::new(name).file_name().is_some_and(|f| f == name);
     let mut copied: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1166,20 +1186,44 @@ fn probe_from<R: Read + Seek>(reader: R, inner: Option<&str>, n: u64, with_copy:
         let len = entry.size();
         let mut head = Vec::new();
         entry.take(n).read_to_end(&mut head)?;
-        if with_copy {
+        if with_copy && single(&base) {
+            // Track the cumulative byte budget starting from the main member's declared size,
+            // matching `extract_from`. If a sidecar fails ratio/size limits or cannot be read
+            // cleanly, stop copying sidecars while still returning the member's prefix so content
+            // sniffing (such as a VRT named `data.tif`) is preserved.
+            let mut total = len;
+            let mut sidecars = Vec::new();
+            let mut sidecars_ok = true;
             for j in select_entries(&names, &member).unwrap_or_default() {
                 let name = names[j].rsplit('/').next().unwrap_or_default();
                 if j == i || !name.to_ascii_lowercase().ends_with(".hdr") || !single(name) {
                     continue;
                 }
-                let entry = zip.by_index(j)?;
-                limits.check_ratio("zip", &names[j], entry.size(), entry.compressed_size())?;
-                limits.check_size("zip", &member, entry.size())?;
+                let Ok(entry) = zip.by_index(j) else {
+                    sidecars_ok = false;
+                    break;
+                };
+                if entry.is_symlink() {
+                    sidecars_ok = false;
+                    break;
+                }
+                let (declared, packed) = (entry.size(), entry.compressed_size());
+                let next_total = total.saturating_add(declared);
+                if limits.check_ratio("zip", &names[j], declared, packed).is_err() || limits.check_size("zip", &member, next_total).is_err()
+                {
+                    sidecars_ok = false;
+                    break;
+                }
                 let mut header = Vec::new();
-                entry.take(limits.max_size).read_to_end(&mut header)?;
-                copied.push((name.to_string(), header));
+                if entry.take(declared.saturating_add(1)).read_to_end(&mut header).is_err() || header.len() as u64 > declared {
+                    sidecars_ok = false;
+                    break;
+                }
+                total = next_total;
+                sidecars.push((name.to_string(), header));
             }
-            if !copied.is_empty() {
+            if sidecars_ok && !sidecars.is_empty() {
+                copied = sidecars;
                 copied.push((base.clone(), head.clone()));
             }
         }
@@ -1189,11 +1233,36 @@ fn probe_from<R: Read + Seek>(reader: R, inner: Option<&str>, n: u64, with_copy:
         return Ok(MemberProbe { file, copy: None });
     }
     // A directory, extracted with the files under it: empty placeholders for Zarr root metadata
-    // names, since `drivers::zarr::is_zarr` checks file existence only.
+    // names, since `drivers::zarr::is_zarr` checks file existence only. Match names after the same
+    // safe path normalization and collision/traversal checks that `extract_from` applies.
     #[cfg(feature = "zarr")]
-    if position.is_none() {
-        let root = crate::drivers::zarr::ROOT_FILES.iter().filter(|f| names.contains(&format!("{member}/{f}")));
-        copied.extend(root.map(|f| (format!("{base}/{f}"), Vec::new())));
+    if position.is_none()
+        && single(&base)
+        && let Some(selected) = select_entries(&names, &member)
+    {
+        let mut destinations = std::collections::HashSet::new();
+        let mut main_path = None;
+        let mut root_files = Vec::new();
+        let mut valid = true;
+        for i in selected {
+            let Ok(e) = zip.by_index_data(i) else {
+                valid = false;
+                break;
+            };
+            match validated_entry_path(e.is_symlink(), e.enclosed_name(), &names[i], &member, &mut destinations, &mut main_path) {
+                Ok((_, Some(tail))) if crate::drivers::zarr::ROOT_FILES.contains(&tail.as_str()) => {
+                    root_files.push(tail);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if valid {
+            copied.extend(root_files.into_iter().map(|f| (format!("{base}/{f}"), Vec::new())));
+        }
     }
     if copied.is_empty() || !single(&base) {
         return Ok(MemberProbe { file, copy: None });
@@ -1595,6 +1664,104 @@ mod tests {
         let dir_probe = probe_location(&dir_loc, 4, false).unwrap();
         assert!(dir_probe.file.is_none() && dir_probe.copy.is_none());
         assert!(member_head(&dir_loc, 4).is_none());
+    }
+
+    /// Catches a sidecar failing size, ratio, or cumulative-budget limits discarding the main
+    /// member's prefix (letting a VRT named `data.tif` pass `check_drivers(path, ["GTiff"])`),
+    /// and verifies the sidecar copy enforces one cumulative `TERRIO_ZIP_MAX_SIZE` budget across
+    /// the main member and all copied `.hdr` sidecars.
+    #[test]
+    fn member_probe_keeps_prefix_when_sidecar_fails_limits_and_enforces_cumulative_budget() {
+        let vrt = b"<VRTDataset rasterXSize=\"1\" rasterYSize=\"1\"></VRTDataset>";
+        let gtiff = vec!["GTiff".to_string()];
+
+        // 1. Oversized single `.hdr` sidecar exceeds `TERRIO_ZIP_MAX_SIZE`.
+        let big_hdr = vec![b' '; 2048];
+        let (_d1, zip1) = archive(&[("data.tif", vrt, false), ("data.hdr", &big_hdr, false)]);
+        let path1 = format!("/vsizip/{zip1}/data.tif");
+        with_options(&[("TERRIO_ZIP_MAX_SIZE", "1000")], || {
+            let probe = member_probe(&Location::parse(&path1), 1024).unwrap();
+            assert_eq!(probe.file.as_ref().map(|f| f.head.as_slice()), Some(vrt.as_slice()));
+            assert!(probe.copy.is_none(), "oversized sidecar is not copied");
+            assert_eq!(crate::formats::identify(&path1).by_content.as_deref(), Some("VRT"));
+            let err = crate::formats::check_drivers(&path1, &gtiff).unwrap_err().to_string();
+            assert!(err.contains("holds VRT data"), "{err}");
+        });
+
+        // 2. High-ratio compressed `.hdr` sidecar exceeds `TERRIO_ZIP_MAX_RATIO`.
+        let bomb_hdr = vec![0u8; 64 * 1024];
+        let (_d2, zip2) = archive(&[("data.tif", vrt, false), ("data.hdr", &bomb_hdr, true)]);
+        let path2 = format!("/vsizip/{zip2}/data.tif");
+        with_options(&[("TERRIO_ZIP_MAX_RATIO", "10")], || {
+            let probe = member_probe(&Location::parse(&path2), 1024).unwrap();
+            assert_eq!(probe.file.as_ref().map(|f| f.head.as_slice()), Some(vrt.as_slice()));
+            assert!(probe.copy.is_none(), "high-ratio sidecar is not copied");
+            let err = crate::formats::check_drivers(&path2, &gtiff).unwrap_err().to_string();
+            assert!(err.contains("holds VRT data"), "{err}");
+        });
+
+        // 3. Multiple `.hdr` sidecars each under `TERRIO_ZIP_MAX_SIZE`, but cumulatively over it
+        //    (including the main member's declared size).
+        let hdr1 = vec![b'a'; 400];
+        let hdr2 = vec![b'b'; 400];
+        let (_d3, zip3) = archive(&[("data.tif", vrt, false), ("data.1.hdr", &hdr1, false), ("data.2.hdr", &hdr2, false)]);
+        let path3 = format!("/vsizip/{zip3}/data.tif");
+        let total = vrt.len() + hdr1.len() + hdr2.len();
+        let just_under = (total - 1).to_string();
+        let exact = total.to_string();
+        with_options(&[("TERRIO_ZIP_MAX_SIZE", &just_under)], || {
+            let probe = member_probe(&Location::parse(&path3), 1024).unwrap();
+            assert_eq!(probe.file.as_ref().map(|f| f.head.as_slice()), Some(vrt.as_slice()));
+            assert!(probe.copy.is_none(), "cumulative budget stops sidecar copy");
+            let err = crate::formats::check_drivers(&path3, &gtiff).unwrap_err().to_string();
+            assert!(err.contains("holds VRT data"), "{err}");
+        });
+        with_options(&[("TERRIO_ZIP_MAX_SIZE", &exact)], || {
+            let probe = member_probe(&Location::parse(&path3), 1024).unwrap();
+            assert_eq!(probe.file.as_ref().map(|f| f.head.as_slice()), Some(vrt.as_slice()));
+            assert!(probe.copy.is_some(), "sidecars copy when cumulative total fits the budget");
+        });
+    }
+
+    /// Catches Zarr root metadata under normalized paths (`store.tif/./.zarray`) being missed by
+    /// `member_probe` and `identify` while `extract_from` normalizes them into a Zarr store, and
+    /// verifies traversal and collision refusals match extraction.
+    #[cfg(feature = "zarr")]
+    #[test]
+    fn member_probe_normalizes_zarr_paths_and_preserves_traversal_and_collision_refusals() {
+        let (_d, zip) = archive(&[
+            ("store.tif/./.zarray", b"{}", false),
+            ("dup.tif/.zarray", b"{}", false),
+            ("dup.tif/./.zarray", b"{}", false),
+            ("esc.tif/sub/../.zarray", b"{}", false),
+        ]);
+        let store_path = format!("/vsizip/{zip}/store.tif");
+        let probe = member_probe(&Location::parse(&store_path), 16).unwrap();
+        assert!(probe.copy.is_some_and(|copy| crate::drivers::zarr::is_zarr(copy.path())));
+        assert_eq!(crate::formats::identify(&store_path).by_content.as_deref(), Some("ZARR"));
+        let err = crate::formats::check_drivers(&store_path, &["GTiff".to_string()]).unwrap_err().to_string();
+        assert!(err.contains("holds ZARR data"), "{err}");
+
+        // Destination collision and parent-traversal entries remain refused as in extraction.
+        for bad in ["dup.tif", "esc.tif"] {
+            let bad_path = format!("/vsizip/{zip}/{bad}");
+            assert!(resolve(&bad_path).is_err(), "{bad} must be refused by extraction");
+            let probe = member_probe(&Location::parse(&bad_path), 16).unwrap();
+            assert!(probe.copy.is_none(), "{bad} must not produce a Zarr probe copy");
+        }
+    }
+
+    /// Verifies `probe_from` normalizes inner names with `trim_end_matches('/')`, matching
+    /// `extract_from` rather than trimming leading slashes.
+    #[test]
+    fn member_probe_normalizes_inner_name_as_extraction_does() {
+        let (_d, zip) = archive(&[("data.img", b"<VRTDataset>", false)]);
+        let read_probe = |inner: &str| {
+            let file = std::io::BufReader::new(std::fs::File::open(&zip).unwrap());
+            probe_from(file, Some(inner), 16, true).unwrap()
+        };
+        assert!(read_probe("data.img/").file.is_some(), "trailing slash is trimmed");
+        assert!(read_probe("/data.img").file.is_none(), "leading slash is not trimmed, matching extract_from");
     }
 
     /// A member whose compression ratio is above the limit is refused before it is

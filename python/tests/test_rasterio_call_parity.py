@@ -203,10 +203,10 @@ def test_a_driver_list_takes_a_dataset_only_for_the_driver_it_opens_with(tmp_pat
     sources["HFA"].write_bytes(_imagine())
     data = (np.arange(256) % 200).astype("uint8").reshape(16, 16)
     for d in raster:
-        if not (d["write"] and d["extensions"]):
+        if d["name"] in sources or not (d["write"] and d["extensions"]):
             continue
         path = tmp_path / "sources" / d["name"] / f"data.{d['extensions'][0]}"
-        path.parent.mkdir()
+        path.parent.mkdir(exist_ok=True)
         try:
             with rio.open(
                 path,
