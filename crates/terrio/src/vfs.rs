@@ -114,16 +114,20 @@ fn invalid_azure_location(name: &str) -> Option<String> {
 
 /// How an error names `path`, which [`Location::parse`] reads as a local path: as given, unless it
 /// is written as a location, a URL (`ftp://...`, whose scheme has two characters or more, unlike a
-/// drive letter) or a `/vsi` virtual file system name (`/vsis3_streaming/...`). Such a name is shown
-/// as [`crate::vsi::redact_diagnostic_location`] shows locations, without the userinfo, query or
-/// fragment that may hold its credentials.
+/// drive letter) or a `/vsi<name>/` virtual file system prefix (`/vsis3_streaming/...`). Such a
+/// name is shown as [`crate::vsi::redact_diagnostic_location`] shows locations, without the
+/// userinfo, query or fragment that may hold its credentials.
 pub(crate) fn shown_local_path(path: &str) -> std::borrow::Cow<'_, str> {
     let url = path.split_once("://").is_some_and(|(scheme, _)| {
         scheme.len() > 1
             && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
             && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
     });
-    if url || path.starts_with("/vsi") { crate::vsi::redact_diagnostic_location(path) } else { path.into() }
+    let vsi = path
+        .strip_prefix("/vsi")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    if url || vsi { crate::vsi::redact_diagnostic_location(path) } else { path.into() }
 }
 
 /// Maximum nesting depth for `/vsisubfile/` layers, preventing stack overflow on adversarial
@@ -2078,6 +2082,15 @@ mod tests {
             ("ftp://user:FAKE@127.0.0.1/a.tif", "ftp://127.0.0.1/a.tif"),
             ("/vsis3_streaming/bucket/a.tif?X-Amz-Signature=FAKE", "/vsis3_streaming/bucket/a.tif?<redacted>"),
             ("/vsicurl_streaming/https://example.com/a.tif?x=FAKE", "/vsicurl_streaming/https://example.com/a.tif?<redacted>"),
+            ("/vsicurl/https://user:FAKE@example.com/a.tif", "/vsicurl/https://example.com/a.tif"),
+            ("/vsizip/archive.zip?sig=FAKE/a.tif", "/vsizip/archive.zip?<redacted>"),
+            (
+                "/vsisubfile/0_10,/vsicurl/https://example.com/a.tif?sig=FAKE",
+                "/vsisubfile/0_10,/vsicurl/https://example.com/a.tif?<redacted>",
+            ),
+            ("/vsi?token=literal.tif", "/vsi?token=literal.tif"),
+            ("/vsi/cut?token=literal.tif", "/vsi/cut?token=literal.tif"),
+            ("/vsi-data/cut?token=literal.tif", "/vsi-data/cut?token=literal.tif"),
             ("data/cut?token=literal.tif", "data/cut?token=literal.tif"),
             ("/data/cut#sig=literal.tif", "/data/cut#sig=literal.tif"),
             ("C://data/cut#sig=literal.tif", "C://data/cut#sig=literal.tif"),

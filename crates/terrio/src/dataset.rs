@@ -1617,13 +1617,7 @@ fn open_local(path: &str, options: &VectorOpenOptions) -> Result<Dataset> {
     }
     match raster {
         Ok(r) => Ok(Dataset::Raster(r)),
-        // The raster reader's message names the path already when no format matched: append the hint only.
-        Err(raster_err) if !wbvector_fallback_allowed() && raster_err.to_string().contains(&format!("'{path}': format not recognized")) => {
-            Err(Error::Unsupported(format!("{raster_err}; TERRIO_WBVECTOR_FALLBACK=YES lets wbvector detect it")))
-        }
-        Err(raster_err) if !wbvector_fallback_allowed() => Err(Error::Unsupported(format!(
-            "'{path}': format not recognized ({raster_err}; TERRIO_WBVECTOR_FALLBACK=YES lets wbvector detect it)"
-        ))),
+        Err(raster_err) if !wbvector_fallback_allowed() => Err(unrecognized_local_format_error(path, &raster_err, true)),
         // GeoParquet by its magic number, with terrio's own driver: wbvector is built without it.
         #[cfg(feature = "parquet")]
         Err(_) if has_parquet_magic(path) => {
@@ -1651,17 +1645,23 @@ fn open_local(path: &str, options: &VectorOpenOptions) -> Result<Dataset> {
                     Err(e) => Err(reader_error.unwrap_or_else(|| e.into())),
                 }
             }
-            Err(_) => Err(reader_error.unwrap_or_else(|| {
-                // As above: a raster message that already names the path is kept as it is.
-                let message = raster_err.to_string();
-                Error::Unsupported(if message.contains(&format!("'{path}': format not recognized")) {
-                    message
-                } else {
-                    format!("'{path}': format not recognized ({message})")
-                })
-            })),
+            Err(_) => Err(reader_error.unwrap_or_else(|| unrecognized_local_format_error(path, &raster_err, false))),
         },
     }
+}
+
+/// Formats the unrecognized-format error for a local path, keeping `raster_err`'s message as it is
+/// when it already names `shown` rather than duplicating the path or exposing location credentials.
+fn unrecognized_local_format_error(path: &str, raster_err: &Error, with_fallback_hint: bool) -> Error {
+    let shown = vfs::shown_local_path(path);
+    let message = raster_err.to_string();
+    let already_named = message.contains(&format!("'{shown}': format not recognized"));
+    Error::Unsupported(match (with_fallback_hint, already_named) {
+        (true, true) => format!("{message}; TERRIO_WBVECTOR_FALLBACK=YES lets wbvector detect it"),
+        (true, false) => format!("'{shown}': format not recognized ({message}; TERRIO_WBVECTOR_FALLBACK=YES lets wbvector detect it)"),
+        (false, true) => message,
+        (false, false) => format!("'{shown}': format not recognized ({message})"),
+    })
 }
 
 /// The dataset of a layer read by the `wbvector` fallback: the range of features `options` asks
@@ -1729,7 +1729,10 @@ fn read_legacy_raster(path: &str, driver: RasterDriver, fallback_ascii: bool) ->
         RasterDriver::DTED => crate::drivers::dted::read(path).map_err(Into::into),
         RasterDriver::GSBG => crate::drivers::surfer_legacy::read(path),
         RasterDriver::AAIGrid if fallback_ascii => crate::drivers::esri_ascii_legacy::read(path).map_err(Into::into),
-        _ => Err(Error::Unsupported(format!("'{path}': no {} reader in this build", driver.name()))),
+        _ => {
+            let shown = vfs::shown_local_path(path);
+            Err(Error::Unsupported(format!("'{shown}': no {} reader in this build", driver.name())))
+        }
     }
 }
 
@@ -3446,6 +3449,45 @@ mod tests {
         std::fs::write(&vrt, format!(r#"<VRTDataset rasterXSize="4" rasterYSize="4">{band}</VRTDataset>"#)).unwrap();
         let error = crate::open_raster(vrt.to_str().unwrap()).err().unwrap().to_string();
         assert!(error.contains("absent.tif") && !error.contains("source.vrt"), "{error}");
+    }
+
+    /// Catches an unrecognized local file whose name matches a location spelling with userinfo
+    /// exposing credentials or duplicating the path in `open_local`'s fallback branches, while
+    /// preserving ordinary local file names as given (both with and without
+    /// `TERRIO_WBVECTOR_FALLBACK=YES`).
+    #[test]
+    fn unrecognized_local_locations_without_credentials_are_named_once() {
+        let location = "ftp://user:FAKE-TOKEN@127.0.0.1/notes.txt";
+        let shown = "ftp://127.0.0.1/notes.txt";
+        let already_named = crate::Error::Unsupported(format!("'{shown}': format not recognized by terrio's drivers"));
+        let unnamed = crate::Error::Raster(crate::raster::RasterError::UnknownFormat(".txt".into()));
+        for with_fallback_hint in [true, false] {
+            for raster_err in [&already_named, &unnamed] {
+                let msg = super::unrecognized_local_format_error(location, raster_err, with_fallback_hint).to_string();
+                assert!(!msg.contains("FAKE-TOKEN"), "{msg}");
+                assert_eq!(msg.matches(shown).count(), 1, "{msg}");
+                assert_eq!(msg.matches("format not recognized").count(), 1, "{msg}");
+                assert_eq!(msg.contains("TERRIO_WBVECTOR_FALLBACK=YES"), with_fallback_hint, "{msg}");
+            }
+        }
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("notes?token=literal.txt");
+            std::fs::write(&path, "not geospatial\n").unwrap();
+            for (fallback, expect_hint) in [(None, true), (Some("YES".to_string()), false)] {
+                crate::config::push_scope([("TERRIO_WBVECTOR_FALLBACK".to_string(), fallback)].into());
+                let opened = super::open_local(path.to_str().unwrap(), &crate::VectorOpenOptions::default());
+                crate::config::pop_scope();
+                let Err(error) = opened else {
+                    panic!("a text file opened as a dataset");
+                };
+                let msg = error.to_string();
+                assert_eq!(msg.matches("notes?token=literal.txt").count(), 1, "{msg}");
+                assert_eq!(msg.matches("format not recognized").count(), 1, "{msg}");
+                assert_eq!(msg.contains("TERRIO_WBVECTOR_FALLBACK=YES"), expect_hint, "{msg}");
+            }
+        }
     }
 
     /// Catches the opens of a name written as a location that terrio reads as a local path (a URL
