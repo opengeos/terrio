@@ -4371,7 +4371,17 @@ mod tests {
             assert!(decompress(&Codec::Gzip, [bad.clone(), vec![0xaa; 8]].concat(), data.len()).is_err(), "{n} bytes");
             // Nor when the bytes after it are a valid trailer for the member's data.
             let good = one[one.len() - 8..].to_vec();
-            assert!(decompress(&Codec::Gzip, [bad, good].concat(), data.len()).is_err(), "{n} bytes, valid trailer after");
+            assert!(decompress(&Codec::Gzip, [bad, good.clone()].concat(), data.len()).is_err(), "{n} bytes, valid trailer after");
+            // Nor when a valid trailer ends k = 4..8 bytes after the member's own: the decoder reads
+            // at most 3 bytes past the member's CRC-32.
+            for k in 4..=8 {
+                let mut own = good.clone();
+                own[..k].iter_mut().for_each(|b| *b ^= 1);
+                own[k..].copy_from_slice(&good[..8 - k]);
+                let chunk = [&one[..one.len() - 8], &own, &good[8 - k..]].concat();
+                assert_eq!(chunk[chunk.len() - 8..], good[..], "{n} bytes, k = {k}");
+                assert!(decompress(&Codec::Gzip, chunk, data.len()).is_err(), "{n} bytes, trailer {k} bytes later");
+            }
         }
         // A zlib stream cut short of its data: a truncated stream, the output not full.
         let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
