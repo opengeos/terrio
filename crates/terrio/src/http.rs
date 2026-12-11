@@ -2775,7 +2775,7 @@ pub(crate) fn forget_object(remote: &Remote) {
                 let Some(slash) = rest.find('/') else { return false };
                 let (authority, path) = (&rest[..slash], &rest[slash..]);
                 let virtual_hosted = authority.len() > o.bucket.len()
-                    && authority[..o.bucket.len()].eq_ignore_ascii_case(&o.bucket)
+                    && authority.get(..o.bucket.len()).is_some_and(|b| b.eq_ignore_ascii_case(&o.bucket))
                     && authority.as_bytes()[o.bucket.len()] == b'.'
                     && path.ends_with(&s3_tail);
                 virtual_hosted || path.ends_with(&s3_path_tail)
@@ -4512,6 +4512,8 @@ pub(crate) mod tests {
             "https://mybucket.s3.amazonaws.com/a/zarr.json k7",
             "https://mybucket.example.com/x/a/zarr.json k8",
             "https://other.example.com/mybucket/a/zarr.json k9",
+            // A host whose byte at the bucket name's length falls inside a character.
+            "https://abcde\u{e9}x.example/a/zarr.json k10",
         ];
         for key in keys {
             file_cache().store_missing(key);
