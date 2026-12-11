@@ -385,6 +385,12 @@ impl Store {
                 }
             }
         };
+        // Neither root document: a v2 store without consolidated metadata, or one being written
+        // (its `.zgroup` there before its `.zmetadata`). `.zmetadata` is looked for again at the
+        // next open, so that a store written since is opened with its consolidated metadata.
+        if v2.is_none() && root.is_none() {
+            self.forget(".zmetadata");
+        }
         // Requests saved on a remote store only: a local one looks for every document, as it
         // costs nothing.
         self.v3 = !self.is_local() && root.as_ref().is_some_and(|r| r["zarr_format"] == 3);
@@ -471,17 +477,10 @@ impl Node {
         let mut store = Store::new(Backend::Remote { base, fetcher: Box::new(crate::http::ObjectFetcher::new()) }, name);
         store.load_consolidated("")?;
         let node = Node { store: Arc::new(store), key };
-        let mut found = node.store.consolidated.is_some();
-        for f in METADATA_FILES {
-            if found {
-                break;
-            }
-            found = node.store.probe(&join_key(&node.key, f))?.is_some();
-        }
-        if !found {
-            // A store not written yet: no miss of this open is kept, so that an open waiting for
-            // the store finds it once it is written. A store found keeps its misses, those of a v2
-            // store without consolidated metadata (`.zmetadata`, `zarr.json`) included.
+        let found = node.has_metadata();
+        if !matches!(found, Ok(true)) {
+            // A store not written yet, or a probe that failed (a server error): no miss of this
+            // open is kept, so that an open waiting for the store finds it once it is written.
             let misses: Vec<String> = node
                 .store
                 .cache
@@ -491,9 +490,22 @@ impl Node {
             for k in &misses {
                 node.store.forget(k);
             }
+            found?;
             return Err(crate::Error::InvalidData(format!("Zarr: no Zarr metadata at {}", node.display())));
         }
         Ok(node)
+    }
+
+    /// Whether the store has consolidated metadata or the node a metadata document.
+    fn has_metadata(&self) -> Result<bool> {
+        let mut found = self.store.consolidated.is_some();
+        for f in METADATA_FILES {
+            if found {
+                break;
+            }
+            found = self.store.probe(&join_key(&self.key, f))?.is_some();
+        }
+        Ok(found)
     }
 
     /// Opens a store whose objects the caller fetches (see [`crate::sparse::SparseObjects`]),
@@ -504,14 +516,7 @@ impl Node {
         let mut store = Store::new(Backend::Sparse(objects), name.to_string());
         store.load_consolidated(key)?;
         let node = Node { store: Arc::new(store), key: key.to_string() };
-        let mut found = node.store.consolidated.is_some();
-        for f in METADATA_FILES {
-            if found {
-                break;
-            }
-            found = node.store.probe(&join_key(&node.key, f))?.is_some();
-        }
-        if !found {
+        if !node.has_metadata()? {
             return Err(crate::Error::InvalidData(format!("Zarr: no Zarr metadata at {}", node.display())));
         }
         Ok(node)

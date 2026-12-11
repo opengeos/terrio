@@ -1636,6 +1636,8 @@ pub(crate) struct ObjectFetcher {
     pid: u32,
     options: HttpOptions,
     region: Mutex<Option<String>>,
+    /// Whether [`S3_REGIONS`] was looked up for a region an earlier open learned (once a fetcher).
+    learned_looked_up: AtomicBool,
     /// S3 credentials and region from the environment, read once rather than for every object.
     auth: (Option<Credentials>, Option<String>),
     /// The creating thread's options (see [`crate::config`]): objects are fetched from any thread.
@@ -1665,6 +1667,7 @@ impl ObjectFetcher {
             pid: std::process::id(),
             options,
             region: Mutex::new(None),
+            learned_looked_up: AtomicBool::new(false),
             crossed_origin: AtomicBool::new(false),
             expected_key: std::sync::OnceLock::new(),
             evict_key: std::sync::OnceLock::new(),
@@ -1797,14 +1800,19 @@ impl ObjectFetcher {
         if let (Remote::S3(_), Some(auth), Some(_)) = (remote, client.s3.as_mut(), &known) {
             auth.discovered = true;
         }
-        // A region an earlier open learned for the bucket, where this client's redirects may go.
+        // A region an earlier open learned for the bucket, where this client's redirects may go:
+        // looked up by the fetcher's first client, and kept as the fetcher's own.
         if let (None, Remote::S3(object)) = (known, remote)
+            && !self.learned_looked_up.swap(true, Ordering::Relaxed)
             && let Some(region) = learned_region(object)
         {
             let next = object.url(Some(&region));
             if client.redirects.allow(&client.url, &next)
                 && let Some(auth) = client.s3.as_mut()
             {
+                if let Ok(mut known) = self.region.lock() {
+                    *known = Some(region.clone());
+                }
                 auth.region = Some(region);
                 auth.discovered = true;
                 client.response_url.clone_from(&next);
@@ -1842,6 +1850,7 @@ impl ObjectFetcher {
         } else {
             None
         };
+        let known_region = client.s3.as_ref().is_some_and(|auth| auth.discovered);
         let fetched = client.fetch_range(header);
         if client.crossed_origin.load(Ordering::Relaxed) {
             self.crossed_origin.store(true, Ordering::Relaxed);
@@ -1878,7 +1887,9 @@ impl ObjectFetcher {
                 }
             }
         }
-        if let Some(S3Auth { region: Some(r), discovered: true, .. }) = &client.s3
+        // A region this request learned (not one the client started with).
+        if !known_region
+            && let Some(S3Auth { region: Some(r), discovered: true, .. }) = &client.s3
             && let Ok(mut known) = self.region.lock()
         {
             *known = Some(r.clone());
@@ -2813,10 +2824,13 @@ pub(crate) fn forget_object(remote: &Remote) {
     cache.document_epoch = cache.document_epoch.wrapping_add(1);
 }
 
-/// The regions of S3 buckets learned from their endpoints' redirects (`x-amz-bucket-region`), by
-/// the bucket's URL at the default endpoint ([`s3_bucket_key`]): [`ObjectFetcher`]s send their
-/// requests to the regional endpoint from the first, as GDAL 3.13.3 keeps the regions it learned
-/// (`VSIS3UpdateParams`) until `VSICurlClearCache` ([`clear_cache`]).
+/// The regions of S3 buckets learned from their endpoints' redirects (`x-amz-bucket-region`) by
+/// [`ObjectFetcher`]s (remote Zarr stores, STAC objects), by the bucket's URL at the default
+/// endpoint ([`s3_bucket_key`]): a later [`ObjectFetcher`] of the bucket sends its requests to the
+/// regional endpoint from the first, as GDAL 3.13.3 keeps the regions it learned
+/// (`VSIS3UpdateParams`) until `VSICurlClearCache` ([`clear_cache`]). Readers of single files
+/// ([`RangeReader`], [`Client::new`]) neither use nor record them: they learn a bucket's region at
+/// each open.
 static S3_REGIONS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
 /// The key of a bucket in [`S3_REGIONS`]: its URL at the endpoint and in the style the options set.
