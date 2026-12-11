@@ -1183,9 +1183,11 @@ impl TiffOptions {
         Ok(Some(o))
     }
 
-    /// The nodata value for 0-based band `band`, preferring per-band nodata when present.
+    /// The nodata value for 0-based band `band`, preferring per-band nodata when present and
+    /// falling back to the shared dataset nodata when `band` has no per-band entry (matching
+    /// `RasterDataset::band_nodata`).
     pub(crate) fn band_nodata_for(&self, band: usize) -> Option<f64> {
-        if !self.band_nodata.is_empty() { self.band_nodata.get(band).copied().flatten() } else { self.nodata }
+        self.band_nodata.get(band).copied().unwrap_or(self.nodata)
     }
 
     /// The nodata tag written for samples of type `t` as readers parse it, which the blocks left
@@ -3162,7 +3164,7 @@ fn cog_rows(path: &str, header: &crate::RasterDataset, options: &crate::RasterWr
     if !options.overview_data.is_empty() {
         return Err(Error::Unsupported("COGs with supplied overviews are written whole, not in rows".into()));
     }
-    let mut opts = TiffOptions::from_write_options(options, true, header.nodata())?.ok_or_else(|| {
+    let mut opts = TiffOptions::from_write_options(options, true, crate::dataset::tiff_nodata(header))?.ok_or_else(|| {
         let name = options.compression.as_deref().unwrap_or_default();
         Error::Unsupported(format!("{name} compression needs the whole raster"))
     })?;
@@ -3173,7 +3175,7 @@ fn cog_rows(path: &str, header: &crate::RasterDataset, options: &crate::RasterWr
         opts.geo_transform = header.affine;
     }
     opts.complex = header.complex;
-    opts.band_nodata = header.band_nodata.clone();
+    opts.band_nodata = header.resolved_band_nodata();
     CogWriter::create(path, &header.raster, &opts)
 }
 

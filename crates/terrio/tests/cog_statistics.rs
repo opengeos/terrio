@@ -159,6 +159,40 @@ fn cog_statistics_yes_handles_nodata_nan_all_nodata_and_multiband() {
     assert_eq!(bn["STATISTICS_MEAN"], "4.5");
     assert_eq!(bn["STATISTICS_STDDEV"], "2.5");
     assert_eq!(bn["STATISTICS_VALID_PERCENT"], "75");
+
+    // Per-band nodata: band 1 uses its own nodata (-1), band 2 explicitly has no nodata (None),
+    // and band 3 has no per-band entry so it falls back to ds.nodata() (-1, matching
+    // RasterDataset::band_nodata).
+    let pb_cfg = RasterConfig { cols: 2, rows: 2, bands: 3, data_type: DataType::F32, nodata: -9999.0, ..Default::default() };
+    let pb_vals = vec![
+        -1.0, 10.0, 20.0, 30.0, // band 1: -1 excluded -> min 10, max 30, 75% valid
+        -9999.0, 1.0, 2.0, 3.0, // band 2: explicit None -> -9999 kept -> min -9999, 100% valid
+        -1.0, -1.0, 5.0, 15.0, // band 3: absent entry -> fallback ds.nodata() (-1) excluded -> min 5, max 15, 50% valid
+    ];
+    let mut pb_ds = RasterDataset::new(terrio::raster_from_data(pb_cfg, RasterData::F32(pb_vals)).unwrap(), true);
+    pb_ds.band_nodata = vec![Some(-1.0), None];
+    pb_ds.raster.crs.epsg = Some(32629);
+    pb_ds.set_geo_transform([0.0, 10.0, 0.0, 0.0, 0.0, -10.0]);
+    let pb_whole = dir.path().join("per_band_whole.tif").to_string_lossy().into_owned();
+    let pb_stream = dir.path().join("per_band_stream.tif").to_string_lossy().into_owned();
+    terrio::write_raster_dataset(&pb_ds, &pb_whole, &multi_opts).unwrap();
+    let mut pb_writer = GeoTiffWriter::create(&pb_stream, &pb_ds, &multi_opts).unwrap();
+    pb_writer.write_rows(&pb_ds.raster.data, 2, None).unwrap();
+    pb_writer.finish().unwrap();
+    assert_eq!(std::fs::read(&pb_whole).unwrap(), std::fs::read(&pb_stream).unwrap());
+
+    let pb1 = band_stats_map(&pb_whole, 1);
+    assert_eq!(pb1["STATISTICS_MINIMUM"], "10");
+    assert_eq!(pb1["STATISTICS_MAXIMUM"], "30");
+    assert_eq!(pb1["STATISTICS_VALID_PERCENT"], "75");
+    let pb2 = band_stats_map(&pb_whole, 2);
+    assert_eq!(pb2["STATISTICS_MINIMUM"], "-9999");
+    assert_eq!(pb2["STATISTICS_MAXIMUM"], "3");
+    assert_eq!(pb2["STATISTICS_VALID_PERCENT"], "100");
+    let pb3 = band_stats_map(&pb_whole, 3);
+    assert_eq!(pb3["STATISTICS_MINIMUM"], "5");
+    assert_eq!(pb3["STATISTICS_MAXIMUM"], "15");
+    assert_eq!(pb3["STATISTICS_VALID_PERCENT"], "50");
 }
 
 #[test]
