@@ -2007,12 +2007,18 @@ impl GpkgLayersSink {
     /// with neither a geometry type nor a CRS is a spatial table only if some feature has a
     /// geometry, which [`Self::finish`] decides. `fid` names the key column.
     pub(crate) fn create(path: &str, schemas: &[Layer], preserve: bool, fid: &str) -> Result<Option<Self>> {
-        Self::create_with(path, schemas, preserve, fid, &[])
+        Self::create_with(|| File::create(path), schemas, preserve, fid, &[])
     }
 
-    /// [`Self::create`], when some layers are known to have no geometry: those flagged in
-    /// `aspatial` may have a field named `geom`.
-    pub(crate) fn create_with(path: &str, schemas: &[Layer], preserve: bool, fid: &str, aspatial: &[bool]) -> Result<Option<Self>> {
+    /// [`Self::create`] on an empty file that `open` gives, when some layers are known to have no
+    /// geometry: those flagged in `aspatial` may have a field named `geom`.
+    pub(crate) fn create_with(
+        open: impl FnOnce() -> std::io::Result<File>,
+        schemas: &[Layer],
+        preserve: bool,
+        fid: &str,
+        aspatial: &[bool],
+    ) -> Result<Option<Self>> {
         use wbvector::FieldType;
         let mut builder = crate::drivers::vector::geopackage::Builder::new();
         builder.set_fid_column(fid);
@@ -2052,7 +2058,7 @@ impl GpkgLayersSink {
             layers.push(SpilledLayer { schema: schema_of(schema), cols, profile: LayerProfile::new(schema), rows, count: 0 });
         }
         // The file is created anew: pages left over from a larger file would remain at its end.
-        let out = BufWriter::with_capacity(1 << 20, File::create(path)?);
+        let out = BufWriter::with_capacity(1 << 20, open()?);
         Ok(Some(Self { out, builder, layers, preserve }))
     }
 

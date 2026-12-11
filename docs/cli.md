@@ -3991,7 +3991,8 @@ Not related, and counted in the report: references to objects the file does not 
 a `BID` naming another basket than the object's), references inside structures, and classes
 without `TID` with one or more than two reference fields. Two objects with the same `TID` are an
 error. `--epsg` sets the CRS of the geometries, without reprojecting. The output is replaced only
-when the import succeeds; memory grows with the number of objects.
+when the import succeeds, and one with a pending write-ahead log or hot journal is refused;
+memory grows with the number of objects.
 
 GDAL names a relationship after its two tables, so of several relations between the same two
 tables it lists one; all of them are in `gpkgext_relations`. The input is a local file: `/vsizip/`

@@ -187,42 +187,33 @@ pub fn import_interlis_gpkg(src: &str, dst: &str, epsg: Option<u32>) -> Result<I
         .collect();
     let aspatial: Vec<bool> = spatial.iter().map(|s| !s).collect();
 
-    // Written beside the output and renamed over it, so that a failure leaves what was there.
-    let target = std::fs::canonicalize(dst).unwrap_or_else(|_| dst.into());
-    let directory = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut staged = tempfile::Builder::new();
-    staged.prefix(".terrio-gpkg-").suffix(".gpkg");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Never expose the staged data more widely than the file it replaces.
-        match std::fs::metadata(&target) {
-            Ok(metadata) => staged.permissions(metadata.permissions()),
-            Err(_) => staged.permissions(std::fs::Permissions::from_mode(0o666)),
-        };
-    }
-    let staged = staged.tempfile_in(directory)?.into_temp_path();
-    let path = staged.to_str().ok_or_else(|| Error::InvalidArgument("the output path is not valid UTF-8".into()))?;
-    let mut sink = GpkgLayersSink::create_with(path, &declared, false, "fid", &aspatial)?
-        .ok_or_else(|| Error::Unsupported("a class has a field the GeoPackage cannot hold as an attribute".into()))?;
-    for (i, mut rows) in features.into_iter().enumerate() {
-        loop {
-            let batch = rows.next_features(65_536, 8 << 20)?;
-            if batch.is_empty() {
-                break;
-            }
-            let mut chunk = Layer::new(&schemas[i].name);
-            chunk.schema = schemas[i].schema.clone();
-            chunk.features = batch;
-            sink.write(i, &chunk)?;
+    // A journal or write-ahead log of the replaced database would be applied to the new one.
+    let target = Path::new(dst);
+    if let Ok(existing) = std::fs::canonicalize(target) {
+        if crate::drivers::sqlite_edit::has_hot_journal(&existing)? {
+            return Err(Error::Unsupported(format!("'{dst}' has a hot rollback journal; open it with SQLite to recover it first")));
         }
+        crate::drivers::sqlite_edit::ensure_no_wal(&existing)?;
     }
-    sink.finish_with(|builder| relate(builder, &schemas, &spatial, mappings))?;
-    // The mode asked of the temporary file is cut by the umask.
-    if let Ok(metadata) = std::fs::metadata(&target) {
-        std::fs::set_permissions(&staged, metadata.permissions())?;
-    }
-    staged.persist(&target).map_err(|e| e.error)?;
+
+    // Written beside the output and renamed over it, so that a failure leaves what was there.
+    crate::drivers::gtiff_update::replace_file(target, |file| {
+        let mut sink = GpkgLayersSink::create_with(|| file.try_clone(), &declared, false, "fid", &aspatial)?
+            .ok_or_else(|| Error::Unsupported("a class has a field the GeoPackage cannot hold as an attribute".into()))?;
+        for (i, mut rows) in features.into_iter().enumerate() {
+            loop {
+                let batch = rows.next_features(65_536, 8 << 20)?;
+                if batch.is_empty() {
+                    break;
+                }
+                let mut chunk = Layer::new(&schemas[i].name);
+                chunk.schema = schemas[i].schema.clone();
+                chunk.features = batch;
+                sink.write(i, &chunk)?;
+            }
+        }
+        sink.finish_with(|builder| relate(builder, &schemas, &spatial, mappings))
+    })?;
     Ok(report)
 }
 
@@ -343,6 +334,20 @@ mod tests {
     }
 
     #[test]
+    fn xtf_import_gives_the_epsg_to_the_tables_with_geometries_only() {
+        let (bytes, _) = import_interlis_gpkg_bytes(cadastre().as_bytes(), Some(9377)).unwrap();
+        let db = Db::new(bytes).unwrap();
+        let text = |v: &Value| match v {
+            Value::Text(s) => s.clone(),
+            Value::Int(i) => i.to_string(),
+            _ => String::new(),
+        };
+        let columns = db.table("gpkg_geometry_columns").unwrap().rows;
+        assert_eq!(columns.iter().map(|r| (text(&r[0]), text(&r[3]))).collect::<Vec<_>>(), [("T.Unit".into(), "9377".into())]);
+        assert!(import_interlis_gpkg_bytes(cadastre().as_bytes(), Some(999_999)).is_err());
+    }
+
+    #[test]
     fn xtf_import_without_references_declares_no_related_tables() {
         let xtf = transfer(r#"<M.T BID="b1"><M.T.A TID="1"/></M.T>"#);
         let (bytes, report) = import_interlis_gpkg_bytes(xtf.as_bytes(), None).unwrap();
@@ -383,6 +388,31 @@ mod tests {
         assert!(error.to_string().contains("same file"), "{error}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn xtf_import_writes_through_a_link_and_refuses_a_pending_log_or_a_name_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        std::fs::write(path("a.xtf"), cadastre()).unwrap();
+        std::fs::write(path("real.gpkg"), b"before").unwrap();
+        std::os::unix::fs::symlink(path("real.gpkg"), path("link.gpkg")).unwrap();
+        import_interlis_gpkg(&path("a.xtf"), &path("link.gpkg"), None).unwrap();
+        assert!(std::fs::symlink_metadata(path("link.gpkg")).unwrap().is_symlink());
+        let written = std::fs::read(path("real.gpkg")).unwrap();
+        assert!(written.starts_with(b"SQLite format 3"));
+
+        std::fs::write(path("real.gpkg-wal"), [0u8; 64]).unwrap();
+        assert!(import_interlis_gpkg(&path("a.xtf"), &path("real.gpkg"), None).is_err());
+        std::fs::remove_file(path("real.gpkg-wal")).unwrap();
+
+        // A class named as the mapping table of another one.
+        let xtf = transfer(r#"<M.T BID="b"><M.T.A TID="a"><r REF="a"/></M.T.A><M.T.A__r TID="b"/></M.T>"#);
+        std::fs::write(path("a.xtf"), xtf).unwrap();
+        let error = import_interlis_gpkg(&path("a.xtf"), &path("real.gpkg"), None).unwrap_err();
+        assert!(error.to_string().contains("two tables are named"), "{error}");
+        assert_eq!(std::fs::read(path("real.gpkg")).unwrap(), written);
+    }
+
     /// The tables of the classes come first, and a file that is replaced keeps its mode.
     #[cfg(unix)]
     #[test]
@@ -392,9 +422,12 @@ mod tests {
         let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
         std::fs::write(path("a.xtf"), cadastre()).unwrap();
         std::fs::write(path("a.gpkg"), b"before").unwrap();
-        std::fs::set_permissions(path("a.gpkg"), std::fs::Permissions::from_mode(0o666)).unwrap();
-        import_interlis_gpkg(&path("a.xtf"), &path("a.gpkg"), None).unwrap();
-        assert_eq!(std::fs::metadata(path("a.gpkg")).unwrap().permissions().mode() & 0o777, 0o666);
+        // A mode the umask would cut, and a read-only one.
+        for mode in [0o666, 0o444] {
+            std::fs::set_permissions(path("a.gpkg"), std::fs::Permissions::from_mode(mode)).unwrap();
+            import_interlis_gpkg(&path("a.xtf"), &path("a.gpkg"), None).unwrap();
+            assert_eq!(std::fs::metadata(path("a.gpkg")).unwrap().permissions().mode() & 0o777, mode);
+        }
         let db = Db::open(&dir.path().join("a.gpkg")).unwrap();
         assert_eq!(texts(&db, "gpkg_contents", &[0])[0], ["T.Person"]);
     }
