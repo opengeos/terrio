@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+# SPDX-License-Identifier: MIT
 """COG `STATISTICS` creation option (`AUTO`, `YES`, `NO`) and unknown creation-option warnings.
 
 Reference: GDAL 3.12.1 COG and GTiff drivers (`STATISTICS=YES/NO/AUTO` writes, strips or keeps

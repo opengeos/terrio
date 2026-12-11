@@ -109,7 +109,24 @@ fn cog_statistics_yes_handles_nodata_nan_all_nodata_and_multiband() {
     ds.set_geo_transform([0.0, 10.0, 0.0, 0.0, 0.0, -10.0]);
 
     let out = dir.path().join("multi.tif").to_string_lossy().into_owned();
-    terrio::write_raster_dataset(&ds, &out, &cog_options(&[("STATISTICS", "YES")])).unwrap();
+    let multi_opts = cog_options(&[("STATISTICS", "YES")]);
+    terrio::write_raster_dataset(&ds, &out, &multi_opts).unwrap();
+
+    // Multi-band streaming write in two slabs must match whole-raster output byte for byte.
+    let stream_out = dir.path().join("multi_stream.tif").to_string_lossy().into_owned();
+    let mut writer = GeoTiffWriter::create(&stream_out, &ds, &multi_opts).unwrap();
+    let RasterData::F32(all) = &ds.raster.data else { unreachable!() };
+    let slab = |r0: usize, rows: usize| {
+        let mut buf = Vec::with_capacity(3 * rows * 10);
+        for b in 0..3 {
+            buf.extend_from_slice(&all[b * 100 + r0 * 10..b * 100 + (r0 + rows) * 10]);
+        }
+        RasterData::F32(buf)
+    };
+    writer.write_rows(&slab(0, 4), 4, None).unwrap();
+    writer.write_rows(&slab(4, 6), 6, None).unwrap();
+    writer.finish().unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&stream_out).unwrap());
 
     let b1 = band_stats_map(&out, 1);
     assert_eq!(b1["STATISTICS_MINIMUM"], "30");

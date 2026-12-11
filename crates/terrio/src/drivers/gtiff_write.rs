@@ -628,7 +628,8 @@ impl CogStatistics {
     }
 }
 
-/// Whether `key` is a creation option recognized by terrio's GeoTIFF or COG writer.
+/// Whether `key` is a creation option recognized by terrio's GeoTIFF or COG writer (reference:
+/// GDAL 3.12.1 GTiff and COG creation options).
 fn is_known_creation_option(key: &str, cog: bool) -> bool {
     const COMMON: &[&str] = &[
         "COMPRESS",
@@ -1728,7 +1729,7 @@ fn prepare(raster: &Raster, opts: &TiffOptions) -> Result<Prepared> {
         let band_stats: Vec<Vec<(String, String)>> = (0..samples)
             .map(|b| {
                 let src_band = b * layout.parts;
-                let mut acc = crate::info::StatsAcc::new(opts.band_nodata_for(b));
+                let mut acc = crate::info::StatsAcc::new(opts.band_nodata_for(src_band));
                 let alpha = (alpha_masks && alpha_band != Some(src_band)).then_some(alpha_band).flatten();
                 accumulate_band(&mut acc, &raster.data, src_band, plane, opts.mask.as_deref(), alpha);
                 format_band_statistics(acc.finish(), plane as u64)
@@ -4397,7 +4398,7 @@ impl CogWriter {
         let Plan { tile, layout, geo, color_map, meta } = plan(raster, opts)?;
         let stats = (opts.statistics == CogStatistics::Yes).then(|| {
             let samples = raster.bands / layout.parts;
-            let acc = (0..samples).map(|b| crate::info::StatsAcc::new(opts.band_nodata_for(b))).collect();
+            let acc = (0..samples).map(|b| crate::info::StatsAcc::new(opts.band_nodata_for(b * layout.parts))).collect();
             let total = (raster.cols as u64).saturating_mul(raster.rows as u64);
             CogStatsState { acc, total, meta }
         });
