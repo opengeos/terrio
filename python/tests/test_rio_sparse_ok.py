@@ -331,3 +331,326 @@ def test_a_block_is_left_out_only_if_it_reads_the_same_with_the_sidecar(
         terrio.clear_http_cache()
     for read in dense_reads:
         np.testing.assert_array_equal(sparse_reads[read], dense_reads[read], err_msg=read)
+
+
+def _tile_counts(path):
+    """Returns `(total_tiles, stored_tiles)` from a little-endian TIFF/BigTIFF's TileByteCounts."""
+    data = path.read_bytes()
+    big = data[2:4] == b"\x2b\x00"
+    ifd = struct.unpack("<Q" if big else "<I", data[8:16] if big else data[4:8])[0]
+    count = struct.unpack("<Q" if big else "<H", data[ifd : ifd + (8 if big else 2)])[0]
+    entry, start = (20, ifd + 8) if big else (12, ifd + 2)
+    for i in range(count):
+        e = data[start + i * entry : start + (i + 1) * entry]
+        tag, kind = struct.unpack("<HH", e[:4])
+        if tag == 325:
+            n, value = struct.unpack("<QQ", e[4:]) if big else struct.unpack("<II", e[4:])
+            size = {3: 2, 4: 4, 16: 8}[kind]
+            code = {2: "H", 4: "I", 8: "Q"}[size]
+            raw = e[12:] if big else e[8:]
+            if n * size > len(raw):
+                raw = data[value : value + n * size]
+            counts = struct.unpack(f"<{n}{code}", raw[: n * size])
+            return n, sum(1 for v in counts if v)
+    raise ValueError("no TileByteCounts")
+
+
+@pytest.mark.parametrize(
+    ("side", "count", "dtype", "tile", "compress", "writes"),
+    [
+        (16384, 1, "uint8", 512, None, 0),
+        (24576, 1, "uint8", 512, None, 0),
+        (32768, 1, "uint8", 512, None, 1),
+        (32768, 4, "uint16", 512, None, 0),
+        (100000, 4, "uint16", 256, "deflate", 0),
+        (100000, 4, "uint16", 256, "deflate", 2),
+    ],
+    ids=[
+        "16k-below-limit-empty",
+        "24k-empty",
+        "32k-one-tile",
+        "32k-4band-u16-empty",
+        "100k-4band-u16-empty",
+        "100k-4band-u16-two-tiles",
+    ],
+)
+def test_large_sparse_geotiff_closes_without_materializing_unwritten_blocks(
+    tmp_path, side, count, dtype, tile, compress, writes
+):
+    """Regression for #1626: sparse GeoTIFF close skips unwritten blocks both above and below
+    `TERRIO_RIO_IN_MEMORY_LIMIT`, including 100,000 x 100,000 x 4 uint16 BigTIFFs."""
+    path = tmp_path / "sparse.tif"
+    kw = {"compress": compress} if compress else {}
+    nodata = 9 if dtype == "uint16" else 0
+    with rio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=side,
+        height=side,
+        count=count,
+        dtype=dtype,
+        nodata=nodata if dtype == "uint16" else None,
+        tiled=True,
+        blockxsize=tile,
+        blockysize=tile,
+        sparse_ok=True,
+        **kw,
+    ) as dst:
+        if writes >= 1:
+            dst.write(np.full((count, tile, tile), 7, dtype), window=Window(0, 0, tile, tile))
+        if writes >= 2:
+            # Bottom-right partial edge tile on a non-multiple-of-tile-size raster.
+            dst.write(
+                np.full((count, 100, 100), 42, dtype),
+                window=Window(side - 100, side - 100, 100, 100),
+            )
+    expected_tiles = (-(-side // tile)) ** 2
+    total, stored = _tile_counts(path)
+    assert total == expected_tiles
+    assert stored == writes
+
+    with rio.open(path) as src:
+        assert (src.width, src.height, src.count, src.dtypes[0]) == (side, side, count, dtype)
+        w0 = src.read(window=Window(0, 0, tile, tile))
+        assert np.all(w0 == (7 if writes >= 1 else nodata))
+        w1 = src.read(window=Window(tile, 0, tile, tile))
+        assert np.all(w1 == nodata)
+        if writes >= 2:
+            wc = src.read(window=Window(side - 100, side - 100, 100, 100))
+            assert np.all(wc == 42)
+            # Adjacent pixels inside the same corner tile that were never written hold nodata.
+            wpad = src.read(window=Window(side - 150, side - 150, 50, 50))
+            assert np.all(wpad == nodata)
+
+    try:
+        import rasterio
+        from rasterio.windows import Window as RWindow
+    except ImportError:
+        return
+    with rasterio.open(path) as gdal_src:
+        assert (gdal_src.width, gdal_src.height, gdal_src.count) == (side, side, count)
+        np.testing.assert_array_equal(
+            gdal_src.read(window=RWindow(0, 0, tile, tile)),
+            np.full((count, tile, tile), 7 if writes >= 1 else nodata, dtype),
+        )
+        np.testing.assert_array_equal(
+            gdal_src.read(window=RWindow(tile, 0, tile, tile)),
+            np.full((count, tile, tile), nodata, dtype),
+        )
+        if writes >= 2:
+            np.testing.assert_array_equal(
+                gdal_src.read(window=RWindow(side - 100, side - 100, 100, 100)),
+                np.full((count, 100, 100), 42, dtype),
+            )
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        dict(tiled=True, blockxsize=64, blockysize=32, interleave="pixel"),
+        dict(tiled=True, blockxsize=64, blockysize=32, interleave="band"),
+        dict(blockysize=8, interleave="pixel"),
+        dict(blockysize=8, interleave="band"),
+    ],
+    ids=["tiles-pixel", "tiles-band", "strips-pixel", "strips-band"],
+)
+@pytest.mark.parametrize(
+    ("dtype", "nodata"),
+    [("uint16", None), ("uint16", 7), ("float32", float("nan"))],
+    ids=["u16-none", "u16-7", "f32-nan"],
+)
+@pytest.mark.parametrize("sparse_ok", [True, False], ids=["sparse", "dense"])
+@pytest.mark.parametrize("with_mask", [False, True], ids=["unmasked", "masked"])
+def test_spill_fast_path_layouts_masks_and_partial_bands(
+    tmp_path, monkeypatch, layout, dtype, nodata, sparse_ok, with_mask
+):
+    """Covers tiled/striped, pixel/band interleave, nodata variants (0, non-zero, NaN),
+    internal masks, sparse_ok on/off, partial edge blocks, single-band writes in planar layouts,
+    and explicitly writing all-nodata blocks."""
+    monkeypatch.setenv("TERRIO_RIO_IN_MEMORY_LIMIT", "1000")
+    width, height = 150, 75
+    fill = 0 if nodata is None else nodata
+    expected = np.full((2, height, width), fill, dtype)
+    # Write only band 1 in the first block row, and only band 2 in the final partial block row.
+    expected[0, 2:20, 5:50] = 11
+    expected[1, 66:75, 130:150] = 23
+    mask = np.full((height, width), 255, "uint8")
+    mask[10:25, 20:90] = 0
+    path = tmp_path / "out.tif"
+    with rio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=width,
+        height=height,
+        count=2,
+        dtype=dtype,
+        nodata=nodata,
+        compress="deflate",
+        sparse_ok=sparse_ok,
+        **layout,
+    ) as dst:
+        dst.write(expected[0, 2:20, 5:50], 1, window=Window(5, 2, 45, 18))
+        dst.write(expected[1, 66:75, 130:150], 2, window=Window(130, 66, 20, 9))
+        # Explicitly write an all-nodata window in a middle block: sparse_ok must still omit it.
+        dst.write(np.full((2, 10, 10), fill, dtype), window=Window(70, 35, 10, 10))
+        if with_mask:
+            dst.write_mask(mask)
+        bh, bw = dst.block_shapes[0]
+
+    with rio.open(path) as src:
+        actual = src.read()
+        if np.isnan(fill):
+            np.testing.assert_array_equal(np.isnan(actual), np.isnan(expected))
+            np.testing.assert_array_equal(
+                actual[~np.isnan(expected)], expected[~np.isnan(expected)]
+            )
+        else:
+            np.testing.assert_array_equal(actual, expected)
+        if with_mask:
+            np.testing.assert_array_equal(src.dataset_mask(), mask)
+        n_by, n_bx = -(-height // bh), -(-width // bw)
+        if sparse_ok and layout.get("interleave") == "band":
+            # Band 1 only has non-nodata in block row 0; its last block row must be omitted.
+            assert src.get_tag_item(f"BLOCK_SIZE_{n_bx - 1}_{n_by - 1}", "TIFF", bidx=1) == "0"
+            assert src.get_tag_item(f"BLOCK_SIZE_{n_bx - 1}_{n_by - 1}", "TIFF", bidx=2) != "0"
+            # Band 2 has no non-nodata in block (0, 0), so its block (0, 0) must be omitted.
+            assert src.get_tag_item("BLOCK_SIZE_0_0", "TIFF", bidx=2) == "0"
+            assert src.get_tag_item("BLOCK_SIZE_0_0", "TIFF", bidx=1) != "0"
+        elif not sparse_ok:
+            for bidx in (1, 2):
+                for by in range(n_by):
+                    for bx in range(n_bx):
+                        assert src.get_tag_item(f"BLOCK_SIZE_{bx}_{by}", "TIFF", bidx=bidx) != "0"
+
+
+def test_sparse_below_limit_readback_overviews_sidecar_and_nodata_mutation(tmp_path):
+    """Datasets between 1 MiB and `TERRIO_RIO_IN_MEMORY_LIMIT` with `sparse_ok=True` support `w+`
+    read-back, `build_overviews`, late `.aux.xml` creation, `MemoryFile`, and `dst.nodata`
+    mutation after open."""
+    # 2048 x 2048 uint8 = 4 MiB (> 1 MiB sparse spill threshold, < 512 MiB default limit).
+    side = 2048
+    path = tmp_path / "wplus.tif"
+    with rio.open(
+        path,
+        "w+",
+        driver="GTiff",
+        width=side,
+        height=side,
+        count=1,
+        dtype="uint8",
+        nodata=5,
+        tiled=True,
+        blockxsize=256,
+        blockysize=256,
+        sparse_ok=True,
+    ) as dst:
+        dst.write(np.full((1, 256, 256), 9, "uint8"), window=Window(0, 0, 256, 256))
+        np.testing.assert_array_equal(
+            dst.read(window=Window(0, 0, 256, 256)), np.full((1, 256, 256), 9, "uint8")
+        )
+        np.testing.assert_array_equal(
+            dst.read(window=Window(256, 256, 64, 64)), np.full((1, 64, 64), 5, "uint8")
+        )
+    assert _tile_counts(path) == (64, 1)
+
+    # build_overviews still works when sparse spill was allocated on open.
+    ovr_path = tmp_path / "ovr.tif"
+    with rio.open(
+        ovr_path,
+        "w",
+        driver="GTiff",
+        width=side,
+        height=side,
+        count=1,
+        dtype="uint8",
+        nodata=0,
+        tiled=True,
+        blockxsize=256,
+        blockysize=256,
+        sparse_ok=True,
+    ) as dst:
+        dst.write(np.full((1, 256, 256), 8, "uint8"), window=Window(0, 0, 256, 256))
+        dst.build_overviews([2])
+    with rio.open(ovr_path) as src:
+        assert src.overviews(1) == [2]
+        assert np.all(src.read(window=Window(0, 0, 256, 256)) == 8)
+
+    # Mutating dst.nodata after open falls back cleanly so unwritten pixels keep open's fill (0).
+    mut_path = tmp_path / "mut.tif"
+    with rio.open(
+        mut_path,
+        "w",
+        driver="GTiff",
+        width=side,
+        height=side,
+        count=1,
+        dtype="uint8",
+        tiled=True,
+        blockxsize=256,
+        blockysize=256,
+        sparse_ok=True,
+    ) as dst:
+        dst.nodata = 9
+    with rio.open(mut_path) as src:
+        assert src.nodata == 9.0
+        assert np.all(src.read(window=Window(0, 0, 256, 256)) == 0)
+
+    # MemoryFile with sparse_ok=True.
+    with rio.MemoryFile() as mem:
+        with mem.open(
+            driver="GTiff",
+            width=side,
+            height=side,
+            count=1,
+            dtype="uint8",
+            tiled=True,
+            blockxsize=256,
+            blockysize=256,
+            sparse_ok=True,
+        ) as dst:
+            dst.write(np.full((1, 256, 256), 3, "uint8"), window=Window(0, 0, 256, 256))
+        with mem.open() as src:
+            assert np.all(src.read(window=Window(0, 0, 256, 256)) == 3)
+            assert np.all(src.read(window=Window(256, 0, 256, 256)) == 0)
+
+
+def test_geotiff_writer_write_fill_and_write_block_row(tmp_path):
+    """Direct tests of `terrio.GeoTiffWriter.write_fill` and `write_block_row`."""
+    path = tmp_path / "direct.tif"
+    w = terrio.GeoTiffWriter(
+        str(path),
+        80,
+        50,
+        2,
+        "uint16",
+        (0.0, 1.0, 0.0, 0.0, 0.0, -1.0),
+        nodata=7,
+        compress="deflate",
+        options={"TILED": "YES", "BLOCKXSIZE": "32", "BLOCKYSIZE": "16", "SPARSE_OK": "YES"},
+    )
+    assert w.block_shape == (16, 32)
+    assert w.planes == 1
+    tile0 = np.full((2, 16, 32), 42, "uint16")
+    w.write_block_row([(0, 0, tile0)])
+    assert w.rows_written == 16
+    # Unaligned fill across block boundaries up to the final partial block row.
+    w.write_fill(10)
+    with pytest.raises(terrio.InvalidArgumentError):
+        w.write_block_row([])
+    w.write_fill(22)
+    assert w.rows_written == 48
+    # Final partial block row (2 rows) with right-edge tile (16 cols).
+    edge = np.full((2, 2, 16), 99, "uint16")
+    w.write_block_row([(0, 2, edge)])
+    assert w.rows_written == 50
+    w.close()
+
+    assert _tile_counts(path) == (12, 2)
+    with rio.open(path) as src:
+        data = src.read()
+        expected = np.full((2, 50, 80), 7, "uint16")
+        expected[:, :16, :32] = 42
+        expected[:, 48:50, 64:80] = 99
+        np.testing.assert_array_equal(data, expected)
