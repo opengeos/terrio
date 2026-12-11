@@ -229,6 +229,25 @@ test("supplied COG overviews are written as they are, with metadata items", () =
   assert.deepEqual(again.overviews, sizes);
 });
 
+test("a COG written from a GeoTIFF with overviews copies them, as GDAL's COG driver does", () => {
+  const base = terrio.rasterFromArray(Float32Array.from({ length: 70 * 50 }, (_, i) => (i * 7) % 97), 70, 50,
+    [500000, 10, 0, 4100000, 0, -10], "EPSG:32610");
+  // Factors 3 and 9 are not the halvings a COG computes.
+  const source = terrio.open(base.toBytes("g.tif", { overviews: [3, 9], overviewResampling: "average", tileSize: 16 }), "g.tif");
+  assert.deepEqual(source.overviews, [[24, 17], [8, 6]]);
+  const copied = terrio.open(source.toBytes("c.tif", { format: "COG", compress: "DEFLATE", tileSize: 16 }), "c.tif");
+  assert.deepEqual(copied.overviews, source.overviews);
+  for (const i of [0, 1]) assert.deepEqual([...copied.readBand(1, undefined, i)], [...source.readBand(1, undefined, i)]);
+  const computed = source.toBytes("c.tif", { format: "COG", tileSize: 16, creationOptions: { OVERVIEWS: "IGNORE_EXISTING" } });
+  assert.deepEqual(terrio.open(computed, "c.tif").overviews, [[35, 25], [17, 12], [8, 6]]);
+  assert.throws(() => source.toBytes("c.tif", { format: "COG", creationOptions: { OVERVIEWS: "SOMETIMES" } }), /OVERVIEWS/);
+  // A masked source's own mask is not mistaken for a caller-supplied mask option, so
+  // FORCE_USE_EXISTING with OVERVIEW_COUNT=0 succeeds and writes no overviews.
+  const masked = terrio.open(readFileSync(new URL("../../crates/terrio/tests/data/cog_copy/mask_after_overviews.tif", import.meta.url)), "m.tif");
+  const zeroOvr = terrio.open(masked.toBytes("c.tif", { format: "COG", creationOptions: { OVERVIEWS: "FORCE_USE_EXISTING", OVERVIEW_COUNT: "0" } }), "c.tif");
+  assert.deepEqual(zeroOvr.overviews, []);
+});
+
 test("whole-raster toBytes keeps source items before explicit overrides and domain filtering", () => {
   const base = terrio.rasterFromArray(new Float32Array(70 * 50), 70, 50, [0, 1, 0, 50, 0, -1], "EPSG:4326");
   const source = terrio.open(base.toBytes("seed.tif", { metadata: { A: "1", B: "old" } }), "seed.tif");

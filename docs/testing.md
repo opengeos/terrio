@@ -492,6 +492,29 @@ LZW. LERC levels must lie within `MAX_Z_ERROR` plus one Float32 spacing of the s
 values (the decoded sample's rounding; GDAL's own levels need the same allowance), with nodata
 pixels exact; the two LERC encoders' bytes are not compared.
 
+## COG copies of source overviews
+
+`python scripts/conformance.py DATA --only cog-copy-overviews --strict` runs
+`scripts/compare_cog_copy_overviews_with_gdal.py` (osgeo, GDAL 3.13.3). Each of its 15 cases
+builds a GeoTIFF with GDAL (overviews at `gdaladdo`'s sizes, factors 3 and 9, more levels than a
+COG computes, a per-dataset mask with masks of its own at every level or written after the
+overviews, an external `.ovr`, none at all) and converts it to a COG with GDAL's COG driver and with terrio's `convert` and
+`Raster.write`, with `OVERVIEWS` left at `AUTO` or set to `FORCE_USE_EXISTING`,
+`IGNORE_EXISTING` or `NONE`, and `OVERVIEW_COUNT`. The number and sizes of the levels, every
+sample of every band at every level, every level's mask, nodata, geotransform, CRS, the COG's
+`IMAGE_STRUCTURE` and the `RESAMPLING` of the first overview of band 1 are exactly GDAL's, and so
+is the dataset metadata of `convert`'s output and of `Raster.write`'s when it copies overviews
+(a lazy `Raster.write` of a source with none leaves the dataset's metadata items out, which the
+comparison does not check). The `INTERLEAVE` of a band-interleaved source is not compared (terrio writes pixel
+interleaved COGs; GDAL keeps the source's when the call gives no `COMPRESS`).
+
+On the matrix fixtures (`~/.cache/terrio-bench/matrix/geotiff`) the 16 GeoTIFFs with overviews,
+converted with default options, have every overview level (and the full-resolution image) equal
+to `gdal_translate -of COG`'s, where terrio used to compute cubic overviews (5,418,546 of
+22,282,240 overview values of `u16_deflate_p2` differed, by up to 156). Nodata, georeferencing,
+metadata and `IMAGE_STRUCTURE` match too, but for the `INTERLEAVE` of the two band-interleaved
+fixtures (see above).
+
 ## TIFF block metadata
 
 `python scripts/conformance.py DATA --only tiff-block-tags --strict` requires

@@ -585,6 +585,29 @@ terrio convert INPUT OUTPUT [-f FORMAT] [options]
 COG conversion that streams strips uses [temporary tile spools](#mosaic) beside the output;
 `TERRIO_TMPDIR` or `CPL_TMPDIR` selects another directory.
 
+A COG converted from a GeoTIFF or COG that has overviews copies them, as `gdal_translate -of COG`
+does (`OVERVIEWS=AUTO`, the default): the overviews keep the source's sizes and pixels, and the
+`OVERVIEW_RESAMPLING` it was made with, instead of being computed again with the COG's cubic
+resampling; their masks are copied too. They are copied a strip of rows at a time, like the
+image, for a local source written to another file; a conversion over the source file itself or
+from a remote source holds an unmasked raster whole as it always has and the copied overviews
+with it (about a third more for halved levels) when they fit in memory, and otherwise computes
+overviews with a warning (`FORCE_USE_EXISTING` refuses). The `OVERVIEWS` creation option takes GDAL's values: `AUTO` (copy the source's overviews
+if it has some, else compute them), `IGNORE_EXISTING` (always compute them), `FORCE_USE_EXISTING`
+(copy them, and write none for a source without) and `NONE` (write none). `OVERVIEW_COUNT=N`
+keeps the first `N` levels of the source's. The overview resampling options do not apply to
+copied overviews, as in GDAL; `OVERVIEW_RESAMPLING=AREA_MATCHED` computes its own. With
+`--srcwin`, `--overview` or `-t_srs` the source has no overviews to give, as in GDAL. A source
+whose mask has no mask of its own on its overviews (GDAL then generates the mask pyramid from the
+whole mask) is read whole to copy them, when it is a local file small enough to be held; larger
+ones, and other sources, get computed overviews with a warning (`FORCE_USE_EXISTING` refuses), as does a
+masked source converted over its own file or from a remote source (its overview masks are copied in rows, which a whole-raster write cannot do); an unmasked one converted over its own file or from a remote source copies them when they fit in memory. `translate` copies
+none of the masks of overviews: a masked source gets computed overviews without a warning, as
+before this copy existed, and an unmasked one whose overviews have masks gets computed ones with a warning
+(`FORCE_USE_EXISTING` refuses both, unless `OVERVIEW_COUNT=0` asks for none).
+A source that is not a GeoTIFF or COG gets computed overviews, silently (`FORCE_USE_EXISTING` then
+writes none, with a warning).
+
 | Option | Applies to | Meaning |
 |---|---|---|
 | `-f`, `--format`, `--of` | both | Output driver short name (`GTiff`, `COG`, `GPKG`, `ESRI Shapefile`...) |
@@ -1077,6 +1100,10 @@ to `AUTO`. Rescaling (`--scale`,
 `--exponent`), `--ot` with resampling other than nearest neighbour (which GDAL resamples in the
 output type) and windows past the raster's edges read the window from the whole raster at full
 resolution (or the level read alone).
+
+A COG output of a translation that changes nothing (no window, band selection, type, scaling, size,
+nodata, CRS or bounds) copies the overviews of a GeoTIFF source with no mask, as
+[`convert`](#convert) does and `gdal_translate -of COG` does with the source it is given as it is.
 
 A GeoTIFF or COG output of such a raster is read, converted and written a strip of rows at a time,
 as `gdal_translate` copies its output in chunks, so that neither the output nor the input is held
