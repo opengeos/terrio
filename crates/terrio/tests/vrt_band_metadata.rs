@@ -434,3 +434,140 @@ fn many_metadata_items_merge_quickly() {
     assert_eq!((metadata[0].0.as_str(), metadata[0].1.as_str()), ("k0", "b"));
     assert!(start.elapsed() < std::time::Duration::from_secs(30), "took {:?}", start.elapsed());
 }
+
+#[test]
+fn vrt_color_table_is_parsed_lazily_and_eagerly() {
+    let dir = tempfile::tempdir().unwrap();
+    let xml = r#"<VRTDataset rasterXSize="32" rasterYSize="32">
+  <VRTRasterBand dataType="Byte" band="1">
+    <ColorInterp>Palette</ColorInterp>
+    <ColorTable>
+      <Entry c1="255" c2="0" c3="0" c4="255" />
+      <Entry c1="0" c2="128" c3="64" c4="200" />
+      <Entry c1="10" c2="20" c3="30" />
+    </ColorTable>
+    <SimpleSource>
+      <SourceFilename relativeToVRT="1">meta.tif</SourceFilename>
+      <SourceBand>1</SourceBand>
+    </SimpleSource>
+  </VRTRasterBand>
+</VRTDataset>
+"#;
+    let path = vrt(dir.path(), "palette.vrt", xml);
+    let expected = [[255, 0, 0, 255], [0, 128, 64, 200], [10, 20, 30, 255]];
+    let mut lazy = terrio::open_raster_lazy(&path).unwrap();
+    let eager = terrio::open_raster(&path).unwrap();
+    let read = lazy.read().unwrap();
+    assert_eq!(lazy.color_table(), expected);
+    assert_eq!(lazy.band_color_table(1), expected);
+    assert_eq!(eager.color_table, expected);
+    assert_eq!(read.color_table, expected);
+    assert_eq!(lazy.band_metadata()[0].color_interp.as_deref(), Some("Palette"));
+}
+
+#[test]
+fn mosaic_build_vrt_preserves_band_descriptions() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_path = dir.path().join("meta.tif");
+    source(&src_path);
+    let ds = terrio::open_raster(src_path.to_str().unwrap()).unwrap();
+    let src = terrio::ops::mosaic::MosaicSource { path: src_path.to_string_lossy().into_owned(), ds: &ds };
+    let built = terrio::ops::mosaic::build_vrt(&[src], &Default::default(), Some(dir.path())).unwrap();
+    assert_eq!(built.bands[0].description.as_deref(), Some("source1"));
+    assert_eq!(built.bands[1].description.as_deref(), Some("source2"));
+    let vrt_path = dir.path().join("mosaic.vrt");
+    built.write(vrt_path.to_str().unwrap()).unwrap();
+    let opened = terrio::open_raster_lazy(vrt_path.to_str().unwrap()).unwrap();
+    let descs: Vec<_> = opened.band_metadata().iter().map(|b| b.description.clone()).collect();
+    assert_eq!(descs, [Some("source1".to_string()), Some("source2".to_string())]);
+}
+
+#[test]
+fn vrt_copy_spec_handles_subdataset_paths_leading_ws_and_control_chars() {
+    use terrio::ops::vrt::{VrtCopyBand, VrtCopyGcp, VrtCopySpec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let nc = sub.join("data.nc");
+    std::fs::write(&nc, b"").unwrap();
+
+    let base_band = || VrtCopyBand {
+        data_type: "Float32".into(),
+        block_size: (4, 4),
+        description: Some("  temperature <K>".into()),
+        nodata: None,
+        unit: Some("K".into()),
+        offset: Some(2.0),
+        scale: Some(0.5),
+        color_interp: Some("Gray".into()),
+        color_table: Vec::new(),
+        metadata: Vec::new(),
+        metadata_domains: Vec::new(),
+    };
+    let spec = VrtCopySpec {
+        source: format!("NETCDF:\"{}\":temp", nc.display()),
+        source_base_dir: None,
+        width: 4,
+        height: 4,
+        srs: None,
+        geo_transform: None,
+        metadata: Vec::new(),
+        metadata_domains: Vec::new(),
+        gcps: vec![VrtCopyGcp {
+            id: "1".into(),
+            pixel: 0.0,
+            line: 0.0,
+            x: 10.0,
+            y: 20.0,
+            z: None,
+            info: Some("line1\nline2\tindented".into()),
+        }],
+        gcp_srs: Some("EPSG:4326".into()),
+        bands: vec![base_band()],
+        has_mask: false,
+        mask_block_size: (4, 4),
+    };
+
+    // Inside VRT directory -> relativeToVRT="1" with sub/data.nc.
+    let xml_rel = spec.to_xml(Some(dir.path())).unwrap();
+    assert!(xml_rel.contains(r#"<SourceFilename relativeToVRT="1">NETCDF:&quot;sub/data.nc&quot;:temp</SourceFilename>"#), "{xml_rel}");
+    assert!(xml_rel.contains("<Description>&#32;&#32;temperature &lt;K&gt;</Description>"), "{xml_rel}");
+    assert!(xml_rel.contains(r#"Info="line1&#10;line2&#9;indented""#), "{xml_rel}");
+
+    // Leading-whitespace description and GCPs survive round-trip through VirtualRaster.
+    let vrt_path = dir.path().join("roundtrip.vrt");
+    std::fs::write(&vrt_path, &xml_rel).unwrap();
+    let opened = terrio::open_raster_lazy(vrt_path.to_str().unwrap()).unwrap();
+    assert_eq!(opened.band_metadata()[0].description.as_deref(), Some("  temperature <K>"));
+    assert_eq!(opened.gcps().len(), 1);
+    assert_eq!((opened.gcps()[0].pixel, opened.gcps()[0].line, opened.gcps()[0].x, opened.gcps()[0].y), (0.0, 0.0, 10.0, 20.0));
+    assert_eq!(opened.crs().epsg, Some(4326));
+    assert!(!opened.has_geo_transform());
+
+    // Local /vsizip/ archive path resolves against source_base_dir to an absolute archive path.
+    let mut zip_spec = spec.clone();
+    zip_spec.source = "/vsizip/sub/archive.zip/tile.tif".into();
+    zip_spec.source_base_dir = Some(dir.path().to_path_buf());
+    let xml_zip = zip_spec.to_xml(Some(&other)).unwrap();
+    let expected_archive = sub.join("archive.zip");
+    assert!(
+        xml_zip
+            .contains(&format!("<SourceFilename relativeToVRT=\"0\">/vsizip/{{{}}}/tile.tif</SourceFilename>", expected_archive.display())),
+        "{xml_zip}"
+    );
+
+    // Outside VRT directory -> relativeToVRT="0" with absolute path.
+    let xml_abs = spec.to_xml(Some(&other)).unwrap();
+    assert!(xml_abs.contains(r#"relativeToVRT="0""#), "{xml_abs}");
+    assert!(xml_abs.contains(&nc.display().to_string()), "{xml_abs}");
+
+    // Illegal XML 1.0 characters (control chars and U+FFFE / U+FFFF) are rejected.
+    for illegal in ["ctrl\x01char", "nonchar\u{FFFE}", "nonchar\u{FFFF}"] {
+        let mut bad = spec.clone();
+        bad.metadata.push(("bad".into(), illegal.into()));
+        assert!(bad.to_xml(Some(dir.path())).is_err(), "expected error for {illegal:?}");
+    }
+}
