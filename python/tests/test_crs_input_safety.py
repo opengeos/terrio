@@ -180,6 +180,87 @@ while True:
 # An export that keeps a CRS it gives no reader of here (the Arrow stream without pyarrow).
 UNREAD = object()
 
+# GeoParquet `crs` PROJ strings whose `init` PROJ finds past a separator: `;` between parameters,
+# `+` or `;` before `=`, or a quote that opens no string (PROJ opens one only after `=`).
+SEPARATED = {
+    "geoparquet-semicolon": "+proj=longlat;init={init}",
+    "geoparquet-plus-before-equals": "+proj=longlat +init+={init}",
+    "geoparquet-semicolon-before-equals": "+proj=longlat +init;={init}",
+    "geoparquet-quote-before-init": '+proj=longlat +x "abc +init={init}"',
+}
+GEOGCS = (
+    'GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,'
+    'AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0],'
+    'UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AXIS["Latitude",NORTH],'
+    'AXIS["Longitude",EAST]'
+)
+
+
+def projjson_method(init):
+    """PROJJSON of a projected CRS whose PROJ-based method names an init after a tab.
+
+    Args:
+        init: The `init` value.
+
+    Returns:
+        dict: The PROJJSON.
+    """
+    import pyproj
+
+    return pyproj.CRS(
+        'PROJCRS["x",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",'
+        '6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],'
+        f'CONVERSION["x",METHOD["PROJ-based operation method: +proj=tmerc\tinit={init}"]],'
+        'CS[Cartesian,2],AXIS["e",east],AXIS["n",north],UNIT["metre",1]]'
+    ).to_json_dict()
+
+
+def projjson_remarks(init):
+    """PROJJSON of a custom geographic CRS whose PROJ4 extension, kept as a remark, names an init.
+
+    Args:
+        init: The `init` value.
+
+    Returns:
+        dict: The PROJJSON.
+    """
+    import pyproj
+
+    wkt = (
+        'GEOGCS["Custom",DATUM["D_Custom",SPHEROID["Custom",6371000,298.257]],'
+        'PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],'
+        f'EXTENSION["PROJ4","+proj=longlat +init={init} +no_defs"]]'
+    )
+    return pyproj.CRS(wkt).to_json_dict()
+
+
+# GeoParquet `crs` WKT and PROJJSON whose PROJ string names an init: PROJ parses a projected CRS's
+# PROJ4 extension when it reads the WKT, and uses an extension or a PROJ-based method when it
+# builds an operation from the CRS.
+EMBEDDED = {
+    "geoparquet-wkt-projected-extension": lambda init: (
+        f'PROJCS["x",{GEOGCS}],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],'
+        'PARAMETER["central_meridian",9.5],PARAMETER["scale_factor",0.9996],'
+        'PARAMETER["false_easting",500000],PARAMETER["false_northing",0],'
+        'UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Easting",EAST],AXIS["Northing",NORTH],'
+        'EXTENSION["PROJ4","+proj=tmerc +lat_0=0 +lon_0=9.5 +k=0.9996 +x_0=500000 +y_0=0 '
+        f'+init={init} +no_defs"]]'
+    ),
+    "geoparquet-wkt-geographic-extension": lambda init: (
+        f'{GEOGCS},EXTENSION["PROJ4","+proj=longlat +init={init} +no_defs"]]'
+    ),
+    "geoparquet-projjson-method": projjson_method,
+    "geoparquet-projjson-remarks": projjson_remarks,
+    # terrio identifies this one as EPSG:3857, and passes the stored text on as it is.
+    "geoparquet-wkt-identified-extension": lambda init: (
+        f'PROJCS["x",{GEOGCS}],PROJECTION["Mercator_1SP"],PARAMETER["central_meridian",0],'
+        'PARAMETER["scale_factor",1],PARAMETER["false_easting",0],PARAMETER["false_northing",0],'
+        'UNIT["metre",1],AXIS["Easting",EAST],AXIS["Northing",NORTH],'
+        'EXTENSION["PROJ4","+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 '
+        f'+units=m +init={init} +wktext +no_defs"]]'
+    ),
+}
+
 
 @pytest.mark.parametrize(
     "surface",
@@ -193,6 +274,8 @@ UNREAD = object()
         "geoparquet-json-embedded",
         "proj-spaced-init",
         "proj-with-brace",
+        *SEPARATED,
+        *EMBEDDED,
     ],
 )
 def test_a_stored_init_file_is_never_opened(tmp_path, surface):
@@ -229,6 +312,10 @@ def test_a_stored_init_file_is_never_opened(tmp_path, surface):
                 crs = f"+proj=longlat +init={init}"
             elif surface == "geoparquet-json-embedded":
                 crs = {"proj": f"longlat +init={init}"}
+            elif surface in SEPARATED:
+                crs = SEPARATED[surface].format(init=init)
+            elif surface in EMBEDDED:
+                crs = EMBEDDED[surface](init)
             geo = {
                 "version": "1.0.0",
                 "primary_column": "geometry",
@@ -282,7 +369,14 @@ def test_a_stored_init_file_is_never_opened(tmp_path, surface):
         writer.wait()
     assert not log.exists(), log.read_text()
     assert crs is None or crs is UNREAD
-    if surface not in ("proj-with-brace", "proj-spaced-init"):
+    # No control where `epsg:4326` cannot be read either: pyproj refuses invalid JSON, PROJ resolves
+    # an EPSG `init` only when `init=` is written as such, and the quote would end the value.
+    no_control = (
+        "proj-with-brace",
+        "geoparquet-semicolon-before-equals",
+        "geoparquet-quote-before-init",
+    )
+    if surface not in (*no_control, "proj-spaced-init"):
         with warnings.catch_warnings():
             warnings.simplefilter("error", UserWarning)
             assert exported_crs(dataset("registry", "epsg:4326")) is not None
@@ -293,24 +387,28 @@ def test_a_stored_init_file_is_never_opened(tmp_path, surface):
 
 
 def test_wkt_proj4_extension_is_preserved(tmp_path):
-    """A WKT definition containing an `EXTENSION["PROJ4", ...]` with an `init` parameter is
-    parsed as WKT, not as a PROJ string, so it keeps its CRS without warning; a malformed WKT
-    prefix carrying trailing PROJ parameters is rejected by PROJ without opening a named pipe.
+    """A WKT definition whose `EXTENSION["PROJ4", ...]` has no `init` parameter, such as the
+    extension written for Web Mercator, keeps its CRS without warning; a malformed WKT prefix
+    carrying trailing PROJ parameters is rejected by PROJ without opening a named pipe.
     """
     pytest.importorskip("pyproj")
     from terrio._crs import dataframe_crs, names_init_file
 
     wkt = (
-        'GEOGCS["Custom",DATUM["D_Custom",SPHEROID["Custom",6371000,298.257]],'
-        'PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],'
-        'EXTENSION["PROJ4","+proj=longlat +init=custom:demo"]]'
+        'PROJCS["WGS 84 / Pseudo-Mercator",GEOGCS["WGS 84",DATUM["WGS_1984",'
+        'SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],'
+        'UNIT["degree",0.0174532925199433]],PROJECTION["Mercator_1SP"],'
+        'PARAMETER["central_meridian",0],PARAMETER["scale_factor",1],PARAMETER["false_easting",0],'
+        'PARAMETER["false_northing",0],UNIT["metre",1],AXIS["Easting",EAST],AXIS["Northing",NORTH],'
+        'EXTENSION["PROJ4","+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 '
+        '+units=m +nadgrids=@null +wktext +no_defs"]]'
     )
     assert not names_init_file(wkt)
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         normalized = dataframe_crs(wkt)
     assert normalized is not None
-    assert "6371000" in normalized
+    assert "6378137" in normalized
 
     if hasattr(os, "mkfifo"):
         pipe, log = tmp_path / "wkt_init", tmp_path / "wkt_opens.log"
@@ -396,16 +494,41 @@ def test_a_stored_init_file_is_not_passed_on_without_pyproj(tmp_path):
     assert result["crs"] is None
 
 
-@pytest.mark.parametrize("key", ["geographic_crs_name", "spatial_ref", "crs_wkt"])
-def test_cf_attributes_naming_an_init_file_never_open_it(tmp_path, key):
+# A projected grid mapping that pyproj builds, as its `projected_crs_name` keeps terrio from
+# rendering it.
+TRANSVERSE_MERCATOR = {
+    "grid_mapping_name": "transverse_mercator",
+    "projected_crs_name": "x",
+    "scale_factor_at_central_meridian": 0.9996,
+    "longitude_of_central_meridian": 9.5,
+    "latitude_of_projection_origin": 0.0,
+    "false_easting": 500000.0,
+    "false_northing": 0.0,
+}
+
+
+@pytest.mark.parametrize(
+    ("key", "shape"),
+    [
+        ("geographic_crs_name", "text"),
+        ("spatial_ref", "text"),
+        ("crs_wkt", "text"),
+        ("crs_wkt", "mapping"),
+        ("geographic_crs_name", "pair"),
+        ("geopotential_datum_name", "text"),
+    ],
+)
+def test_cf_attributes_naming_an_init_file_never_open_it(tmp_path, key, shape):
     """The xarray accessor reads the CRS of CF grid-mapping attributes through pyproj, when it is
     installed, for CF names and for a `spatial_ref` or `crs_wkt` that terrio refuses. A value whose
-    `init` names a file gives no CRS and the file is never opened: the test names a pipe that
-    another process answers and counts its opens. A plain CF name still gives a CRS.
+    `init` names a file, as text, PROJ parameters or an `auth:code` pair, gives no CRS and the file
+    is never opened: the test names a pipe that another process answers and counts its opens. A
+    plain CF name still gives a CRS.
 
     Args:
         tmp_path: Temporary directory holding the pipe.
         key: The attribute holding the definition.
+        shape: How the attribute holds it.
     """
     pytest.importorskip("pyproj")
     xarray = pytest.importorskip("xarray")
@@ -431,9 +554,15 @@ def test_cf_attributes_naming_an_init_file_never_open_it(tmp_path, key):
         return data.terrio.crs
 
     lonlat = {"grid_mapping_name": "latitude_longitude"}
+    value = {
+        "text": f"+init={pipe}:demo",
+        "mapping": {"proj": "longlat", "init": f"{pipe}:demo"},
+        "pair": [f"+proj=longlat\tinit={pipe}", "demo"],
+    }[shape]
+    base = TRANSVERSE_MERCATOR if key == "geopotential_datum_name" else lonlat
     writer = subprocess.Popen([sys.executable, "-c", PIPE_WRITER, str(pipe), str(log), INIT_FILE])
     try:
-        found = crs({**lonlat, key: f"+init={pipe}:demo"}, allow_crs_error=True)
+        found = crs({**base, key: value}, allow_crs_error=True)
     finally:
         writer.kill()
         writer.wait()
@@ -450,3 +579,71 @@ def test_cf_attributes_naming_an_init_file_never_open_it(tmp_path, key):
         )
         is not None
     )
+
+
+def test_projjson_of_a_crs_attribute_never_opens_an_init_file(tmp_path):
+    """A `crs` attribute whose PROJ string has `+init=epsg:<code>` and another `init` naming a file
+    gives a CRS whose PROJJSON is written from terrio's reading of it: pyproj is never given the
+    stored text, whose last `init` PROJ would open. The test names a pipe that another process
+    answers and counts its opens.
+
+    Args:
+        tmp_path: Temporary directory holding the pipe.
+    """
+    pytest.importorskip("pyproj")
+    xarray = pytest.importorskip("xarray")
+    import terrio.xarray  # noqa: F401
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("no named pipes")
+    pipe, log = tmp_path / "init", tmp_path / "opens.log"
+    os.mkfifo(pipe)
+    attrs = {"crs": f"+init=epsg:4326 +init={pipe}:demo"}
+    dataset = xarray.Dataset({"v": (("y", "x"), np.ones((2, 2)))}, attrs=attrs)
+    writer = subprocess.Popen([sys.executable, "-c", PIPE_WRITER, str(pipe), str(log), INIT_FILE])
+    try:
+        projjson = dataset.terrio.crs.to_dict(projjson=True)
+    finally:
+        writer.kill()
+        writer.wait()
+    assert not log.exists(), log.read_text()
+    assert projjson
+
+
+def test_wkt_embedded_terminal_epsg_init_is_accepted_without_warning():
+    """A WKT PROJ4 extension, remark, or PROJ-based method ending with `+init=epsg:<code>`
+    must be tokenized without its closing WKT delimiters (`"]]`), so both terminal and
+    `+no_defs`-terminated EPSG forms pass without warning while file-backed `init` values
+    (including after escaped WKT quotes or a safe earlier extension) are still rejected.
+    """
+    pytest.importorskip("pyproj")
+    from terrio._crs import dataframe_crs, names_init_file
+
+    wkt_terminal = f'{GEOGCS},EXTENSION["PROJ4","+init=epsg:4326"]]'
+    wkt_no_defs = f'{GEOGCS},EXTENSION["PROJ4","+init=epsg:4326 +no_defs"]]'
+    wkt_remark_terminal = f'{GEOGCS},REMARK["PROJ CRS string: +proj=longlat +init=epsg:4326"]]'
+    wkt_method_terminal = (
+        'PROJCRS["x",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",'
+        '6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],'
+        'CONVERSION["x",METHOD["PROJ-based operation method: +proj=tmerc\tinit=epsg:4326"]],'
+        'CS[Cartesian,2],AXIS["e",east],AXIS["n",north],UNIT["metre",1]]'
+    )
+
+    for safe in (wkt_terminal, wkt_no_defs, wkt_remark_terminal, wkt_method_terminal):
+        assert not names_init_file(safe), safe
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert dataframe_crs(wkt_terminal) is not None
+        assert dataframe_crs(wkt_no_defs) is not None
+    assert not caught
+
+    wkt_escaped_quotes = (
+        f'{GEOGCS},EXTENSION["PROJ4","+proj=longlat +title=""a"" +init=custom:demo"]]'
+    )
+    wkt_second_ext = (
+        f'{GEOGCS},EXTENSION["PROJ4","+init=epsg:4326"],EXTENSION["PROJ4","+init=custom:demo"]]'
+    )
+    wkt_remark_file = f'{GEOGCS},REMARK["PROJ CRS string: +proj=longlat +init=custom:demo"]]'
+    for unsafe in (wkt_escaped_quotes, wkt_second_ext, wkt_remark_file):
+        assert names_init_file(unsafe), unsafe

@@ -46,6 +46,11 @@ pub(crate) fn dataframe_crs(py: Python<'_>, crs: Option<&str>, fallback: Option<
     py.import("terrio._crs")?.call_method1("dataframe_crs", (crs, normalize, fallback))?.extract()
 }
 
+/// Whether a stored CRS definition has an `init` that names a file, which PROJ would open.
+pub(crate) fn names_init_file(py: Python<'_>, definition: &str) -> PyResult<bool> {
+    py.import("terrio._crs")?.call_method1("names_init_file", (definition,))?.extract()
+}
+
 impl PyLayer {
     /// The layer with each `@id` style reference replaced by its definition: borrowed when the
     /// dataset it came from has no style table.

@@ -24,6 +24,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from terrio import _terrio
+from terrio._crs import names_init_file
 from terrio._warnings import warn_user
 from terrio.errors import CRSError as _NativeCRSError
 from terrio.rio.enums import WktVersion
@@ -278,8 +279,9 @@ class CRS(Mapping[str, Any]):
             CRSError: The definition is invalid, including a non-boolean value on a flag.
         """
         m = re.search(r"\+init=epsg:(\d+)", proj, re.IGNORECASE)
-        if m:
-            # GDAL hands `+init=` to PROJ, whose PROJJSON differs from the EPSG code's.
+        if m and not names_init_file(proj):
+            # GDAL hands `+init=` to PROJ, whose PROJJSON differs from the EPSG code's. Not when
+            # another `init` names a file, which PROJ would open.
             crs = cls._from(proj)
             crs._database = proj.strip()
             return crs
