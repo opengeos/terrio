@@ -19,11 +19,18 @@ fn raw(node: &Node) -> String {
             let prefix = if *kind == ArchiveKind::Zip { "/vsizip/" } else { "/vsitar/" };
             format!("{prefix}{{{}}}/{inner}", raw(archive))
         }
+        Node::Subfile { source, offset, length } => match length {
+            Some(len) => format!("/vsisubfile/{offset}_{len},{}", raw(source)),
+            None => format!("/vsisubfile/{offset},{}", raw(source)),
+        },
         _ => display_node(node),
     }
 }
 pub(crate) fn name(path: &str) -> Result<String> {
     Ok(Node::parse(path)?.file_name())
+}
+pub(crate) fn is_subfile(path: &str) -> Result<bool> {
+    Ok(matches!(Node::parse(path)?, Node::Subfile { .. }))
 }
 pub(crate) fn sibling(path: &str, name: &str) -> Result<String> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
@@ -32,13 +39,14 @@ pub(crate) fn sibling(path: &str, name: &str) -> Result<String> {
     let parent = |s: &str| s.rsplit_once('/').map_or("", |(p, _)| p).to_string();
     let node = match Node::parse(path)? {
         Node::Local(p) => Node::Local(p.with_file_name(name)),
-        Node::Mem(k) => Node::Mem(parent(&k)).join(name),
-        Node::S3 { bucket, key } => Node::S3 { bucket, key: parent(&key) }.join(name),
+        Node::Mem(k) => Node::Mem(parent(&k)).join(name)?,
+        Node::S3 { bucket, key } => Node::S3 { bucket, key: parent(&key) }.join(name)?,
         Node::Url { base, query } => {
             // `name` comes from the URL spelling, so do not encode it a second time.
             Node::Url { base: format!("{}/{name}", parent(&base)), query }
         }
         Node::Archive { archive, kind, inner } => Node::Archive { archive, kind, inner: join_key(&parent(&inner), name) },
+        Node::Subfile { .. } => return Err(Error::Unsupported("subfiles have no sibling files".into())),
     };
     Ok(raw(&node))
 }
@@ -46,7 +54,8 @@ pub(crate) fn child(path: &str, name: &str) -> Result<String> {
     if unsafe_relative(name) || name.split(['/', '\\']).any(|s| s == "..") {
         return Err(Error::InvalidArgument("dataset component escapes its directory".into()));
     }
-    Ok(raw(&Node::parse(path)?.join(name)))
+    let node = Node::parse(path)?;
+    Ok(raw(&node.join(name)?))
 }
 pub(crate) fn siblings(path: &str) -> Result<Vec<String>> {
     let parent = |key: &str| key.rsplit_once('/').map_or("", |(parent, _)| parent).to_owned();
@@ -56,6 +65,7 @@ pub(crate) fn siblings(path: &str) -> Result<Vec<String>> {
         Node::S3 { bucket, key } => Node::S3 { bucket, key: parent(&key) },
         Node::Url { base, query } => Node::Url { base: parent(&base), query },
         Node::Archive { archive, kind, inner } => Node::Archive { archive, kind, inner: parent(&inner) },
+        Node::Subfile { .. } => return Ok(Vec::new()),
     };
     let directory = raw(&node);
     super::list(&directory, &Default::default())?
@@ -370,17 +380,20 @@ pub(crate) fn check_write(path: &str) -> Result<()> {
     }
     Ok(())
 }
+fn check_regular_tree(node: &Node) -> Result<()> {
+    check_regular_source(node)?;
+    match node {
+        Node::Archive { archive, .. } => check_regular_tree(archive)?,
+        Node::Subfile { source, .. } => check_regular_tree(source)?,
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Read only the identifying prefix, preserving range requests for cloud sources.
 pub(crate) fn prefix(path: &str, size: usize) -> Result<Vec<u8>> {
     let node = Node::parse(path)?;
-    fn regular(node: &Node) -> Result<()> {
-        check_regular_source(node)?;
-        if let Node::Archive { archive, .. } = node {
-            regular(archive)?;
-        }
-        Ok(())
-    }
-    regular(&node)?;
+    check_regular_tree(&node)?;
     match node {
         Node::Local(p) => {
             let mut bytes = Vec::new();
@@ -393,7 +406,23 @@ pub(crate) fn prefix(path: &str, size: usize) -> Result<Vec<u8>> {
         }
         #[cfg(remote)]
         Node::S3 { .. } | Node::Url { .. } => Ok(crate::http::read_prefix(&node.remote().unwrap(), size)?.0),
-        Node::Archive { .. } => {
+        Node::Archive { .. } | Node::Subfile { .. } => {
+            if let Node::Subfile { .. } = &node {
+                let (base, offset, length) = node.flatten_subfile()?;
+                match base {
+                    Node::Local(p) => {
+                        let mut cursor = crate::geotiff::FileCursor::new_subfile(std::fs::File::open(p)?, offset, length)?;
+                        let mut bytes = Vec::new();
+                        cursor.by_ref().take(size as u64).read_to_end(&mut bytes)?;
+                        return Ok(bytes);
+                    }
+                    #[cfg(remote)]
+                    Node::S3 { .. } | Node::Url { .. } => {
+                        return Ok(crate::http::subfile_head_and_len(&base.remote().unwrap(), offset, length, size as u64)?.0);
+                    }
+                    _ => {}
+                }
+            }
             struct Prefix {
                 bytes: Vec<u8>,
                 size: usize,
@@ -529,16 +558,76 @@ impl std::io::Seek for MemberReader {
     }
 }
 
+/// A bounded `Read + Seek` window `[base, base + len)` over another `Read + Seek` reader, used
+/// for `/vsisubfile/` slices over archive members without buffering the slice in memory.
+struct SubfileSlice<R> {
+    inner: R,
+    base: u64,
+    len: u64,
+    pos: u64,
+}
+impl<R: Read + std::io::Seek> Read for SubfileSlice<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() || self.pos >= self.len {
+            return Ok(0);
+        }
+        let max = (self.len - self.pos).min(out.len() as u64) as usize;
+        self.inner.seek(std::io::SeekFrom::Start(self.base + self.pos))?;
+        let n = self.inner.read(&mut out[..max])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+impl<R> std::io::Seek for SubfileSlice<R> {
+    fn seek(&mut self, from: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.pos = crate::sparse::seek_position(self.pos, self.len, from)?;
+        Ok(self.pos)
+    }
+}
+
 /// Read a file through its native, memory, HTTP/object-store or archive reader.
 /// Consumers choose the metadata ranges they need rather than materializing it.
 pub(crate) fn with_seekable<T>(path: &str, operation: impl FnOnce(&mut dyn ReadSeek) -> Result<T>) -> Result<T> {
     let node = Node::parse(path)?;
+    check_regular_tree(&node)?;
     match node {
         Node::Local(p) => operation(&mut std::io::BufReader::new(std::fs::File::open(p)?)),
         Node::Mem(k) => operation(&mut std::io::Cursor::new(crate::memfs::read_shared(Path::new(&k))?)),
         #[cfg(remote)]
         Node::Url { .. } | Node::S3 { .. } => operation(&mut crate::http::RangeReader::open(&node.remote().unwrap())?),
         Node::Archive { .. } => operation(&mut MemberReader::open(node)?),
+        Node::Subfile { .. } => {
+            let (base, offset, length) = node.flatten_subfile()?;
+            match base {
+                Node::Local(p) => operation(&mut crate::geotiff::FileCursor::new_subfile(std::fs::File::open(p)?, offset, length)?),
+                Node::Mem(k) => {
+                    let bytes = crate::memfs::read_shared(Path::new(k))?;
+                    let total = bytes.as_ref().len() as u64;
+                    let len = crate::vfs::bounded_subfile_len(total, offset, length)?;
+                    let slice = bytes.as_ref()[offset as usize..(offset + len) as usize].to_vec();
+                    operation(&mut std::io::Cursor::new(slice))
+                }
+                #[cfg(remote)]
+                Node::Url { .. } | Node::S3 { .. } => {
+                    let mut reader = crate::http::RangeReader::open_subfile(
+                        &base.remote().unwrap(),
+                        offset,
+                        length,
+                        crate::http::HttpOptions::from_env(),
+                    )?;
+                    operation(&mut reader)
+                }
+                #[cfg(not(remote))]
+                Node::Url { .. } | Node::S3 { .. } => Err(Error::Unsupported(remote_disabled_message())),
+                Node::Archive { .. } => {
+                    let member = MemberReader::open(base.clone())?;
+                    let len = crate::vfs::bounded_subfile_len(member.len, offset, length)?;
+                    let mut slice = SubfileSlice { inner: member, base: offset, len, pos: 0 };
+                    operation(&mut slice)
+                }
+                Node::Subfile { .. } => unreachable!("flatten_subfile unwraps nested subfiles"),
+            }
+        }
         #[cfg(not(remote))]
         _ => Err(Error::Unsupported(remote_disabled_message())),
     }
@@ -669,6 +758,7 @@ pub(crate) fn resolve_file(input: &str, reference: &str) -> Result<String> {
             Node::Url { base: format!("{scheme}://{host}/{}", listing::uri_encode(&logical, false)), query }
         }
         Node::Archive { archive, kind, inner } => Node::Archive { archive, kind, inner: joined(&inner, reference)? },
+        Node::Subfile { .. } => return Err(Error::Unsupported("subfiles do not support relative references".into())),
     };
     Ok(raw(&node))
 }

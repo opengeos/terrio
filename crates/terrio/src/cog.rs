@@ -863,6 +863,9 @@ impl LazyRaster {
         let mut paths = match &self.inner {
             Inner::Tiff(t) => {
                 let mut paths = t.file.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>();
+                if let Some(path) = &t.backing_file {
+                    paths.push(path.to_string_lossy().into_owned());
+                }
                 if let Some(path) = t.zip.as_ref().and_then(|zip| zip.native_archive()) {
                     paths.push(path.to_string_lossy().into_owned());
                 }
@@ -1208,6 +1211,8 @@ impl LazyRaster {
                 Some(file),
             ))
         };
+        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
+        let mut backing_file = None;
         let (mut source, local, file) = match &loc {
             #[cfg(remote)]
             Location::Url(_) | Location::S3 { .. } => {
@@ -1233,6 +1238,39 @@ impl LazyRaster {
                     resolve_file()?
                 }
             }
+            // A `/vsisubfile/` byte range: read in place within `[offset, offset + length)`
+            // without reading outside the slice or probing sidecars.
+            #[cfg(not(target_family = "wasm"))]
+            Location::Subfile { .. } => {
+                let (base, offset, length) = loc.flatten_subfile()?;
+                match base {
+                    #[cfg(remote)]
+                    Location::Url(_) | Location::S3 { .. } => {
+                        let remote = base.remote().ok_or_else(|| Error::InvalidArgument(format!("'{path}' is not remote")))?;
+                        (
+                            Source::Http(crate::http::RangeReader::open_subfile(
+                                &remote,
+                                offset,
+                                length,
+                                crate::http::HttpOptions::from_env(),
+                            )?),
+                            None,
+                            None,
+                        )
+                    }
+                    #[cfg(not(target_family = "wasm"))]
+                    Location::Local(p) => {
+                        crate::vfs::check_local_not_invalid_vsi(p)?;
+                        if !p.is_file() {
+                            return Ok(None);
+                        }
+                        backing_file = Some(p.clone());
+                        let cursor = crate::geotiff::FileCursor::new_subfile(std::fs::File::open(p)?, offset, length)?;
+                        (Source::File(crate::vfs::NearSeek::with_capacity(crate::geotiff::LOCAL_READ_BUFFER_BYTES, cursor)), None, None)
+                    }
+                    _ => resolve_file()?,
+                }
+            }
             _ => resolve_file()?,
         };
         if !is_tiff(&mut source) {
@@ -1253,6 +1291,7 @@ impl LazyRaster {
         }
         t.tags.warn_unreadable(path);
         t.file = file;
+        t.backing_file = backing_file;
         // `TERRIO_DISABLE_READDIR_ON_OPEN=EMPTY_DIR` asks that nothing next to the file be read:
         // no `.ovr` either (see `LazyRaster::attach_managed_ovr`).
         if let Location::Local(p) = &loc
@@ -2247,7 +2286,7 @@ impl LazyRaster {
         };
         let can_stream = can_stream
             && match &self.inner {
-                Inner::Tiff(t) => t.file.is_some() || t.zip.is_some(),
+                Inner::Tiff(t) => t.file.is_some() || t.backing_file.is_some() || t.zip.is_some(),
                 Inner::Source(_, s) => source_mask || s.reads_by_window(),
                 _ => false,
             };
@@ -2405,7 +2444,9 @@ impl LazyRaster {
         // whole first (remote, in-memory, or `with_copied_overviews`): the masks of the overviews
         // cannot be copied with them then, and unmasked levels are held whole with the image.
         let in_place = self.input_paths().is_ok_and(|inputs| crate::ops::strips::overwrites(path, &inputs));
-        let by_rows = allow_streaming && !in_place && matches!(&self.inner, Inner::Tiff(t) if t.file.is_some() || t.zip.is_some());
+        let by_rows = allow_streaming
+            && !in_place
+            && matches!(&self.inner, Inner::Tiff(t) if t.file.is_some() || t.backing_file.is_some() || t.zip.is_some());
         let expected_own_masks = if self.has_mask() { count } else { 0 };
         if own_masks != expected_own_masks {
             // GDAL generates the mask pyramid from the whole mask: a local file small enough to be
@@ -4066,6 +4107,9 @@ struct TiffRaster {
     _local: Option<vfs::LocalPath>,
     /// The local file path, used for output alias checks and sidecar discovery.
     file: Option<std::path::PathBuf>,
+    /// The local backing container of an in-place `/vsisubfile/`, used for overwrite alias checks
+    /// without enabling sidecar discovery on the container file.
+    backing_file: Option<std::path::PathBuf>,
     /// The opening scope's sidecar permission, retained when the reader moves to a worker.
     sidecars_allowed: bool,
     /// Reopening and native archive alias information for an in-place ZIP member.
@@ -4338,6 +4382,7 @@ impl TiffRaster {
             current_ifd: 0,
             _local: local,
             file: None,
+            backing_file: None,
             sidecars_allowed: !crate::config::sidecars_disabled(),
             zip,
             limits,

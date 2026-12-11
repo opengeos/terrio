@@ -783,7 +783,7 @@ pub fn identify(path: &str) -> Identified {
         Named::Prefix(driver) => return Identified { by_name: vec![driver.to_string()], by_content: None },
         Named::Name(location, by_name) => (location, by_name),
     };
-    // The size of a remote file (as its first request gave it) or of an archive's member.
+    // The size of a remote file (as its first request gave it), a subfile, or an archive's member.
     let mut len = None;
     // The tests that look beyond a file's first bytes read an archive's member as its readers
     // do, in the copy they extract: on a private copy of what those tests read.
@@ -800,6 +800,17 @@ pub fn identify(path: &str) -> Identified {
                 file.head
             })
         })
+    } else if matches!(location, crate::vfs::Location::Subfile { .. }) {
+        // A byte range of a file or URL: read from `offset` only when local or when the name
+        // points to no driver (so named remote subfiles cost no extra request before open).
+        if location.is_local_backed() || by_name.is_empty() {
+            crate::vfs::subfile_head_and_len(&location, 1024).map(|(head, size)| {
+                len = Some(size);
+                head
+            })
+        } else {
+            None
+        }
     } else if by_name.is_empty() {
         read_head_query(trimmed, &location).or_else(|| {
             read_head_remote(&location).map(|(head, size)| {
@@ -988,6 +999,8 @@ pub(crate) fn remote_may_be_vrt(path: &str) -> bool {
     let location = crate::vfs::Location::parse(path);
     let head = if matches!(location, crate::vfs::Location::Zip { .. }) {
         crate::vfs::member_head(&location, 1024)
+    } else if matches!(location, crate::vfs::Location::Subfile { .. }) {
+        crate::vfs::subfile_head_and_len(&location, 1024).map(|(head, _)| head)
     } else {
         read_head_remote(&location).map(|(head, _)| head)
     };
@@ -1115,6 +1128,11 @@ pub(crate) fn check_remote_head(name: &str, shown: &str, head: &[u8], len: u64) 
 /// as named ones are rather than downloaded whole.
 pub(crate) fn remote_is_grib(location: &crate::vfs::Location) -> bool {
     read_head_remote(location).is_some_and(|(head, _)| sniff(&head) == Some("GRIB"))
+}
+
+/// Whether a `/vsisubfile/` byte range's first bytes show a GRIB file.
+pub(crate) fn subfile_is_grib(location: &crate::vfs::Location) -> bool {
+    crate::vfs::subfile_head_and_len(location, 1024).is_some_and(|(head, _)| sniff(&head) == Some("GRIB"))
 }
 
 /// Whether every whole read of a file named `name` reaches terrio's raster drivers, whatever kind of

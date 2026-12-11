@@ -46,6 +46,14 @@ SECRET = "PRIVATE-DIAGNOSTIC-TEST-SECRET"
         ("/data/file#notes.txt", "/data/file#notes.txt"),
         ("/vsiaz/c/b.tif?BARE_VALUE", "/vsiaz/c/b.tif?BARE_VALUE"),
         (f"/vsimem/a.zip?sig={SECRET}", "/vsimem/a.zip?<redacted>"),
+        (
+            f"/vsisubfile/0_100,/vsicurl/https://user:{SECRET}@example.test/f.grib2?token={SECRET}",
+            "/vsisubfile/0_100,/vsicurl/https://example.test/f.grib2?<redacted>",
+        ),
+        (
+            f"/vsisubfile/0_100,/vsiaz/c/b.grib2?sig={SECRET}",
+            "/vsisubfile/0_100,/vsiaz/c/b.grib2?<redacted>",
+        ),
         (f"/data/a?next=https://host/x&sig={SECRET}", "/data/a?<redacted>"),
     ],
 )
@@ -322,3 +330,20 @@ def test_redaction_does_not_change_network_urls(diagnostic_server):
     with rio.open(f"{base}/a.tif?sig={SECRET}") as dataset:
         np.testing.assert_array_equal(dataset.read(1), np.ones((2, 2), dtype="uint8"))
     assert any(f"sig={SECRET}" in path for path in requests)
+
+
+def test_vsisubfile_diagnostics_redact_credentials(diagnostic_server):
+    """Keep credentials out of errors raised by remote or malformed `/vsisubfile/` paths.
+
+    Args:
+        diagnostic_server: Loopback fixtures.
+    """
+    base, _, _, _ = diagnostic_server
+    authed = base.replace("http://", f"http://user:{SECRET}@")
+    for target in (
+        f"/vsisubfile/0_100,/vsicurl/{authed}/denied.tif?token={SECRET}",
+        f"/vsisubfile/bad,/vsicurl/{authed}/a.tif?token={SECRET}",
+    ):
+        with pytest.raises(Exception) as exc:
+            terrio.open_raster(target)
+        assert SECRET not in str(exc.value)

@@ -10,9 +10,25 @@
 | Google Cloud Storage | `gs://bucket/key.tif` (public buckets) |
 | Azure Blob Storage | `az://container/blob.tif` (public, or with a SAS token) |
 | Zip archive | `roads.zip` (its main dataset), `roads.zip!dir/roads.shp` |
-| GDAL prefixes | `/vsicurl/URL`, `/vsis3/bucket/key`, `/vsigs/...`, `/vsiaz/...`, `/vsizip/archive.zip/member` |
+| GDAL prefixes | `/vsicurl/URL`, `/vsis3/bucket/key`, `/vsigs/...`, `/vsiaz/...`, `/vsizip/archive.zip/member`, `/vsisubfile/OFFSET_LENGTH,PATH` |
 
-Prefixes nest as in GDAL: `/vsizip//vsicurl/https://example.com/data.zip/roads.shp`.
+Prefixes nest as in GDAL: `/vsizip//vsicurl/https://example.com/data.zip/roads.shp`,
+`/vsisubfile/19444351_130499,/vsicurl/https://example.com/forecast.grib2`, and
+`/vsisubfile/19444351,forecast.grib2` (omitting `_LENGTH`, or setting length to `0`, extends to the
+end of the underlying file, matching GDAL).
+
+`/vsisubfile/` reads only within `[OFFSET, OFFSET + LENGTH)`: local files are read by position,
+remote objects (`http(s)://`, `s3://`, `gs://`, `az://`, `/vsicurl/`, `/vsis3/`, `/vsigs/`,
+`/vsiaz/`) are read by bounded range requests using the same credentials, retries and block cache as
+ordinary URLs, and sidecar files (`.aux.xml`, `.ovr`, `.msk`) are not probed. For `/vsisubfile/`
+over `/vsizip/`, stored and SOZip members seek directly to `OFFSET`, while non-SOZip deflated
+members decompress from the start of the member up to `OFFSET + LENGTH` and stop there without
+retaining bytes outside the requested slice. GeoTIFF and GRIB
+subfiles are opened in place (a single GRIB2 message up to 1 MiB is fetched in one range request;
+larger GeoTIFF and GRIB subfiles read headers and tiles/messages on demand within the byte range).
+Offsets past the end of the underlying file and malformed specifications are refused; a length
+extending past EOF is clamped to the remaining bytes. Remote VRT and STAC isolation rules apply to
+`/vsisubfile/` targets, so a remote document cannot reference `/vsisubfile/0_100,/local/file`.
 
 An archive named without a member opens its main dataset: the first file, by name, of the first
 kind found among vector layers, rasters and point clouds (LAS, LAZ, COPC, PLY, E57), so

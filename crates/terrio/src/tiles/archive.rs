@@ -306,7 +306,7 @@ impl TileArchive {
 /// Whether a path (or URL) names a PMTiles or MBTiles archive.
 pub fn is_archive(path: &str) -> bool {
     let loc = crate::vfs::Location::parse(path);
-    !matches!(loc, crate::vfs::Location::Zip { .. }) && archive_kind(&loc.file_name()).is_some()
+    !matches!(loc, crate::vfs::Location::Zip { .. } | crate::vfs::Location::Subfile { .. }) && archive_kind(&loc.file_name()).is_some()
 }
 
 /// Opens a tile archive as a dataset: a raster for image tiles (at the zoom level of

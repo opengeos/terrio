@@ -558,7 +558,9 @@ pub fn info_path(path: &str, options: &InfoOptions) -> crate::Result<Info> {
     // Tile archives (local or remote) are read in place: rasters by their headers only.
     let loc = crate::vfs::Location::parse(path);
     #[cfg(feature = "tiles")]
-    if !matches!(loc, crate::vfs::Location::Zip { .. }) && crate::tiles::archive_kind(&loc.file_name()).is_some() {
+    if !matches!(loc, crate::vfs::Location::Zip { .. } | crate::vfs::Location::Subfile { .. })
+        && crate::tiles::archive_kind(&loc.file_name()).is_some()
+    {
         let archive = crate::tiles::TileArchive::open(path)?;
         if archive.is_vector() {
             return Ok(info(&crate::tiles::archive_dataset(archive, &loc.file_name(), &Default::default())?, options));

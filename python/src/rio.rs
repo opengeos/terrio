@@ -228,6 +228,14 @@ fn tags_of(path: &str) -> terrio::Result<Option<Ifds>> {
         Location::Local(_) => None,
         #[cfg(target_arch = "wasm32")]
         Location::Url(_) | Location::S3 { .. } => None,
+        #[cfg(not(target_family = "wasm"))]
+        Location::Subfile { .. } => match loc.open_subfile_reader(path)? {
+            Some(mut r) => {
+                check_tiff(&mut r, path)?;
+                read_ifds(&mut r)?
+            }
+            None => None,
+        },
         _ => {
             let local = terrio::vfs::resolve(path)?;
             let mut f = terrio::vfs::NearSeek::new(std::fs::File::open(local.path())?);

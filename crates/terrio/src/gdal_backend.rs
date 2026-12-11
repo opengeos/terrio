@@ -806,6 +806,10 @@ fn gdal_name(path: &str) -> String {
             Location::Zip { archive, inner } => {
                 format!("/vsizip/{}{}", name(archive)?, inner.as_deref().map(|i| format!("/{i}")).unwrap_or_default())
             }
+            Location::Subfile { source, offset, length } => match length {
+                Some(len) => format!("/vsisubfile/{offset}_{len},{}", name(source)?),
+                None => format!("/vsisubfile/{offset},{}", name(source)?),
+            },
         })
     }
     // GDAL's own virtual file names and dataset names (`HDF5:"f.h5"://x`) go through untouched.

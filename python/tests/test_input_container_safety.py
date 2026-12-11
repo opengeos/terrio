@@ -456,3 +456,49 @@ def test_vrt_missing_remote_references_issue_no_requests():
         finally:
             server.shutdown()
             thread.join()
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_remote_vrt_cannot_escape_to_local_file_via_vsisubfile(tmp_path, lazy):
+    """A remote VRT must refuse `/vsisubfile/` sources backed by local host files.
+
+    Args:
+        tmp_path: Temporary directory containing the controlled local raster.
+        lazy: Whether to open the remote VRT lazily.
+    """
+    host = tmp_path / "host.tif"
+    values = np.full((2, 2), 9, dtype="uint8")
+    terrio.Raster.from_array(values, (0, 1, 0, 2, 0, -1)).write(str(host))
+    size = host.stat().st_size
+    vrt_body = (
+        '<VRTDataset rasterXSize="2" rasterYSize="2">'
+        '<VRTRasterBand dataType="Byte"><SimpleSource>'
+        f'<SourceFilename relativeToVRT="0">/vsisubfile/0_{size},{host}</SourceFilename>'
+        "<SourceBand>1</SourceBand></SimpleSource></VRTRasterBand></VRTDataset>"
+    ).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(vrt_body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(vrt_body)
+
+        do_HEAD = do_GET
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/escape.vrt"
+            with pytest.raises(Exception, match="local files"):
+                terrio.open_raster(url, lazy=lazy).read(1)
+            with pytest.raises(Exception, match="local files"):
+                terrio.open(url)
+        finally:
+            server.shutdown()
+            thread.join()
