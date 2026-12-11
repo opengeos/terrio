@@ -2155,7 +2155,20 @@ fn vrt_and_source_resampling_check_their_working_arrays() {
     }
     let dir = tempfile::tempdir().unwrap();
     let vrt = dir.path().join("empty.vrt");
-    std::fs::write(&vrt, "<VRTDataset rasterXSize=\"3000\" rasterYSize=\"3000\"><VRTRasterBand dataType=\"Byte\" band=\"1\"><NoDataValue>7</NoDataValue></VRTRasterBand></VRTDataset>").unwrap();
+    let band = |source: &str| {
+        format!(
+            "<VRTDataset rasterXSize=\"3000\" rasterYSize=\"3000\"><VRTRasterBand dataType=\"Byte\" band=\"1\"><NoDataValue>7</NoDataValue>{source}</VRTRasterBand></VRTDataset>"
+        )
+    };
+    // Without sources, the band is copied plainly: its Byte output is all it holds.
+    std::fs::write(&vrt, band("")).unwrap();
+    let (result, largest) = largest_during(|| terrio::open_raster_lazy(vrt.to_str().unwrap()).unwrap().read());
+    assert!(matches!(result.unwrap().raster.data, RasterData::U8(v) if v.len() == 9_000_000 && v.iter().all(|&v| v == 7)));
+    if COUNTED {
+        assert!(largest <= 9_000_000, "a plain copy requested {largest} bytes");
+    }
+    // A ComplexSource, off the raster and never opened, composites it through Float64 arrays.
+    std::fs::write(&vrt, band("<ComplexSource><SourceFilename>missing.tif</SourceFilename><SourceBand>1</SourceBand><SrcRect xOff=\"0\" yOff=\"0\" xSize=\"1\" ySize=\"1\"/><DstRect xOff=\"4000\" yOff=\"0\" xSize=\"1\" ySize=\"1\"/></ComplexSource>")).unwrap();
     let mut source = terrio::open_raster_lazy(vrt.to_str().unwrap()).unwrap();
     let small = source.read_window(terrio::Window::full(16, 16), &Default::default()).unwrap();
     assert_eq!(small.raster.data.to_f64_vec(), vec![7.; 256]);
