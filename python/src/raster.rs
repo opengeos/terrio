@@ -4,7 +4,7 @@ use crate::Detach;
 use crate::{PyResultExt, crs_string, invalid, with_warnings};
 use numpy::{PyArray1, PyArrayDescrMethods, PyArrayDyn, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PyTuple};
 use terrio::crs::SpatialRef;
 use terrio::formats::RasterDriver;
 use terrio::ops::Resampling;
@@ -327,6 +327,112 @@ pub(crate) fn with_numpy<R>(array: &Bound<'_, PyUntypedArray>, f: impl FnOnce(Ra
     }
     let data = from_numpy(array)?;
     Ok(f(RasterDataRef::from(&data), false))
+}
+
+/// A 4-element integer pixel window `(col_off, row_off, width, height)` parsed from Python.
+///
+/// Negative values and integers larger than `usize::MAX` are kept as formatted strings so
+/// callers can raise the same out-of-bounds `InvalidArgumentError` as [`Window::check`] (or
+/// `xyz`'s `srcwin` check) instead of PyO3's `OverflowError`.
+pub(crate) enum WindowArg {
+    /// All four components fit in `usize`.
+    Valid(Window),
+    /// At least one component was an integer outside `0..=usize::MAX`.
+    OutOfRange { x: String, y: String, width: String, height: String },
+}
+
+impl WindowArg {
+    /// Resolves this window against an image (or overview) of `width` x `height` pixels,
+    /// returning a [`terrio::Error::InvalidArgument`] matching [`Window::check`] when any
+    /// component is negative or exceeds `usize::MAX`.
+    pub(crate) fn resolve_window(&self, width: usize, height: usize) -> terrio::Result<Window> {
+        match self {
+            Self::Valid(w) => Ok(*w),
+            Self::OutOfRange { x, y, width: w, height: h } => {
+                Err(terrio::Error::InvalidArgument(format!("window {w}x{h} at ({x}, {y}) is outside the {width}x{height} image")))
+            }
+        }
+    }
+
+    /// Resolves this window for `xyz`'s `srcwin` against a raster of `width` x `height` pixels,
+    /// returning a [`terrio::Error::InvalidArgument`] matching `check_xyz` when any component is
+    /// negative or exceeds `usize::MAX`.
+    pub(crate) fn resolve_xyz_srcwin(&self, width: usize, height: usize) -> terrio::Result<[usize; 4]> {
+        match self {
+            Self::Valid(w) => Ok([w.x, w.y, w.width, w.height]),
+            Self::OutOfRange { x, y, width: w, height: h } => {
+                Err(terrio::Error::InvalidArgument(format!("srcwin {x} {y} {w} {h} is outside the {width}x{height} raster")))
+            }
+        }
+    }
+}
+
+/// Parses one integer component of a pixel window from Python.
+fn parse_window_int(value: &Bound<'_, PyAny>, name: &str) -> PyResult<Result<usize, String>> {
+    let bad = || invalid(format!("{name} must be a 4-tuple of integers (col_off, row_off, width, height)"));
+    if value.is_instance_of::<PyBool>() {
+        return Err(bad());
+    }
+    let int_obj = if value.is_instance_of::<PyInt>() {
+        value.clone()
+    } else {
+        let py = value.py();
+        py.import(pyo3::intern!(py, "operator"))?.call_method1(pyo3::intern!(py, "index"), (value,)).map_err(|_| bad())?
+    };
+    match int_obj.extract::<usize>() {
+        Ok(n) => Ok(Ok(n)),
+        Err(_) => {
+            let text = int_obj
+                .str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|_| if int_obj.lt(0).unwrap_or(false) { "<negative overflow>".into() } else { "<overflow>".into() });
+            Ok(Err(text))
+        }
+    }
+}
+
+/// Parses a `(col_off, row_off, width, height)` pixel window from Python without raising
+/// `OverflowError` on negative or overflowing integer components.
+pub(crate) fn parse_window(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<WindowArg> {
+    let bad = || invalid(format!("{name} must be a 4-tuple of integers (col_off, row_off, width, height)"));
+    let items: [Bound<'_, PyAny>; 4] = if let Ok(tuple) = obj.cast::<PyTuple>() {
+        if tuple.len() != 4 {
+            return Err(bad());
+        }
+        [tuple.get_item(0)?, tuple.get_item(1)?, tuple.get_item(2)?, tuple.get_item(3)?]
+    } else if let Ok(list) = obj.cast::<PyList>() {
+        if list.len() != 4 {
+            return Err(bad());
+        }
+        [list.get_item(0)?, list.get_item(1)?, list.get_item(2)?, list.get_item(3)?]
+    } else {
+        return Err(bad());
+    };
+    let parsed = [
+        parse_window_int(&items[0], name)?,
+        parse_window_int(&items[1], name)?,
+        parse_window_int(&items[2], name)?,
+        parse_window_int(&items[3], name)?,
+    ];
+    match parsed {
+        [Ok(x), Ok(y), Ok(w), Ok(h)] => Ok(WindowArg::Valid(Window::new(x, y, w, h))),
+        [x, y, w, h] => {
+            let fmt = |v: Result<usize, String>| v.map_or_else(|s| s, |n| n.to_string());
+            Ok(WindowArg::OutOfRange { x: fmt(x), y: fmt(y), width: fmt(w), height: fmt(h) })
+        }
+    }
+}
+
+/// The pixel dimensions `(width, height)` of the raster or its selected overview.
+fn level_size(inner: &LazyRaster, overview: Option<usize>) -> PyResult<(usize, usize)> {
+    match overview {
+        None => Ok((inner.width(), inner.height())),
+        Some(i) => inner
+            .overviews()
+            .get(i)
+            .copied()
+            .ok_or_else(|| invalid(format!("no overview {i}: the raster has {} overview(s)", inner.overviews().len()))),
+    }
 }
 
 /// Parses a `band` argument: `None` (all bands), an int, or a sequence of ints. Returns the bands
@@ -655,7 +761,7 @@ impl PyRaster {
     fn read<'py>(
         slf: &Bound<'py, Self>,
         band: Option<&Bound<'py, PyAny>>,
-        window: Option<(usize, usize, usize, usize)>,
+        window: Option<&Bound<'py, PyAny>>,
         overview: Option<usize>,
         out_dtype: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -668,6 +774,7 @@ impl PyRaster {
         let dtype_name = out_dtype.as_ref().map(|d| d.getattr("name")?.extract::<String>()).transpose()?;
         let double = matches!(dtype_name.as_deref(), Some("complex128" | "float64" | "int32" | "uint32" | "int64" | "uint64"));
         let (mut bands, single) = parse_bands(band)?;
+        let window = window.map(|w| parse_window(w, "window")).transpose()?;
         Self::with_reader(slf, |inner| {
             let complex = inner.is_complex();
             if complex {
@@ -683,18 +790,10 @@ impl PyRaster {
                     bands = bands.iter().flat_map(|b| [2 * b - 1, 2 * b]).collect();
                 }
             }
+            let (lw, lh) = level_size(inner, overview)?;
             let window = match window {
-                Some((x, y, w, h)) => Window::new(x, y, w, h),
-                None => {
-                    let (w, h) =
-                        match overview {
-                            None => (inner.width(), inner.height()),
-                            Some(i) => inner.overviews().get(i).copied().ok_or_else(|| {
-                                invalid(format!("no overview {i}: the raster has {} overview(s)", inner.overviews().len()))
-                            })?,
-                        };
-                    Window::full(w, h)
-                }
+                Some(ref w) => w.resolve_window(lw, lh).py()?,
+                None => Window::full(lw, lh),
             };
             let options = WindowOptions { bands, overview };
             let ds = py.detach_result(|| inner.read_window_with_cancel(window, &options, cancel.as_ref())).py()?;
@@ -1003,23 +1102,19 @@ impl PyRaster {
     #[pyo3(signature = (window=None, overview=None))]
     fn read_mask<'py>(
         slf: &Bound<'py, Self>,
-        window: Option<(usize, usize, usize, usize)>,
+        window: Option<&Bound<'py, PyAny>>,
         overview: Option<usize>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let py = slf.py();
         if let Some(cancel) = crate::cancel::current_cancellation(py)? {
             cancel.check().py()?;
         }
+        let window = window.map(|w| parse_window(w, "window")).transpose()?;
         Self::with_reader(slf, |inner| {
+            let (lw, lh) = level_size(inner, overview)?;
             let window = match window {
-                Some((x, y, w, h)) => Window::new(x, y, w, h),
-                None => {
-                    let (w, h) = match overview {
-                        None => (inner.width(), inner.height()),
-                        Some(i) => inner.overviews().get(i).copied().ok_or_else(|| invalid(format!("no overview {i}")))?,
-                    };
-                    Window::full(w, h)
-                }
+                Some(ref w) => w.resolve_window(lw, lh).py()?,
+                None => Window::full(lw, lh),
             };
             let mask = py.detach_result(|| inner.read_mask(window, overview)).py()?;
             mask.map(|m| to_numpy(py, RasterData::U8(m), &[window.height, window.width])).transpose()
@@ -1103,15 +1198,16 @@ impl PyRaster {
     #[pyo3(signature = (window, overview=None))]
     fn _read_level_mask<'py>(
         slf: &Bound<'py, Self>,
-        window: (usize, usize, usize, usize),
+        window: &Bound<'py, PyAny>,
         overview: Option<usize>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let py = slf.py();
-        let (x, y, width, height) = window;
-        let window = Window::new(x, y, width, height);
+        let window = parse_window(window, "window")?;
         Self::with_reader(slf, |inner| {
+            let (lw, lh) = level_size(inner, overview)?;
+            let window = window.resolve_window(lw, lh).py()?;
             let mask = py.detach_result(|| inner.read_level_mask(window, overview)).py()?;
-            mask.map(|m| to_numpy(py, RasterData::U8(m), &[height, width])).transpose()
+            mask.map(|m| to_numpy(py, RasterData::U8(m), &[window.height, window.width])).transpose()
         })
     }
 
