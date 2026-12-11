@@ -432,8 +432,16 @@ trait Fl:
     fn powf(self, o: Self) -> Self;
     fn atan2(self, o: Self) -> Self;
     fn hypot(self, o: Self) -> Self;
-    /// The function named `f`.
-    fn unary(f: &str) -> Option<fn(Self) -> Self>;
+    /// The function named `f` applied to each value of `a` in this precision, each result converted
+    /// back by `out`; `None` for an unknown name. Each function has a loop of its own, without a call
+    /// through a pointer per element.
+    fn map_unary(f: &str, a: &[f64], out: impl Fn(Self) -> f64) -> Option<Vec<f64>>;
+}
+
+/// `g` on each value of `a`, converted with `to` and back with `out`.
+#[inline(always)]
+fn each_unary<T>(a: &[f64], to: impl Fn(f64) -> T, g: impl Fn(T) -> T, out: impl Fn(T) -> f64) -> Vec<f64> {
+    a.iter().map(|v| out(g(to(*v)))).collect()
 }
 
 macro_rules! impl_fl {
@@ -463,35 +471,36 @@ macro_rules! impl_fl {
             fn hypot(self, o: Self) -> Self {
                 <$t>::hypot(self, o)
             }
-            fn unary(f: &str) -> Option<fn(Self) -> Self> {
+            fn map_unary(f: &str, a: &[f64], out: impl Fn(Self) -> f64) -> Option<Vec<f64>> {
                 const PI: $t = $pi;
+                let to = |v: f64| v as $t;
                 Some(match f {
-                    "sqrt" => |x| x.sqrt(),
-                    "exp" => |x| x.exp(),
-                    "exp2" => |x| x.exp2(),
-                    "expm1" => |x| x.exp_m1(),
-                    "log" => |x| x.ln(),
-                    "log10" => |x| x.log10(),
-                    "log2" => |x| x.log2(),
-                    "log1p" => |x| x.ln_1p(),
-                    "sin" => |x| x.sin(),
-                    "cos" => |x| x.cos(),
-                    "tan" => |x| x.tan(),
-                    "arcsin" => |x| x.asin(),
-                    "arccos" => |x| x.acos(),
-                    "arctan" => |x| x.atan(),
-                    "sinh" => |x| x.sinh(),
-                    "cosh" => |x| x.cosh(),
-                    "tanh" => |x| x.tanh(),
-                    "arcsinh" => |x| x.asinh(),
-                    "arccosh" => |x| x.acosh(),
-                    "arctanh" => |x| x.atanh(),
-                    "cbrt" => |x| x.cbrt(),
-                    "degrees" => |x| x * (180.0 / PI),
-                    "radians" => |x| x * (PI / 180.0),
-                    "rint" => |x| x.round_ties_even(),
-                    "fabs" => |x| x.abs(),
-                    "reciprocal" => |x| 1.0 / x,
+                    "sqrt" => each_unary(a, to, |x: $t| x.sqrt(), &out),
+                    "exp" => each_unary(a, to, |x: $t| x.exp(), &out),
+                    "exp2" => each_unary(a, to, |x: $t| x.exp2(), &out),
+                    "expm1" => each_unary(a, to, |x: $t| x.exp_m1(), &out),
+                    "log" => each_unary(a, to, |x: $t| x.ln(), &out),
+                    "log10" => each_unary(a, to, |x: $t| x.log10(), &out),
+                    "log2" => each_unary(a, to, |x: $t| x.log2(), &out),
+                    "log1p" => each_unary(a, to, |x: $t| x.ln_1p(), &out),
+                    "sin" => each_unary(a, to, |x: $t| x.sin(), &out),
+                    "cos" => each_unary(a, to, |x: $t| x.cos(), &out),
+                    "tan" => each_unary(a, to, |x: $t| x.tan(), &out),
+                    "arcsin" => each_unary(a, to, |x: $t| x.asin(), &out),
+                    "arccos" => each_unary(a, to, |x: $t| x.acos(), &out),
+                    "arctan" => each_unary(a, to, |x: $t| x.atan(), &out),
+                    "sinh" => each_unary(a, to, |x: $t| x.sinh(), &out),
+                    "cosh" => each_unary(a, to, |x: $t| x.cosh(), &out),
+                    "tanh" => each_unary(a, to, |x: $t| x.tanh(), &out),
+                    "arcsinh" => each_unary(a, to, |x: $t| x.asinh(), &out),
+                    "arccosh" => each_unary(a, to, |x: $t| x.acosh(), &out),
+                    "arctanh" => each_unary(a, to, |x: $t| x.atanh(), &out),
+                    "cbrt" => each_unary(a, to, |x: $t| x.cbrt(), &out),
+                    "degrees" => each_unary(a, to, |x: $t| x * (180.0 / PI), &out),
+                    "radians" => each_unary(a, to, |x: $t| x * (PI / 180.0), &out),
+                    "rint" => each_unary(a, to, |x: $t| x.round_ties_even(), &out),
+                    "fabs" => each_unary(a, to, |x: $t| x.abs(), &out),
+                    "reciprocal" => each_unary(a, to, |x: $t| 1.0 / x, &out),
                     _ => return None,
                 })
             }
@@ -668,16 +677,95 @@ enum Ibin {
     Max,
 }
 
-fn int_pow(mut base: i128, mut exp: i128) -> i128 {
-    let mut r: i128 = 1;
-    while exp > 0 {
-        if exp & 1 == 1 {
+/// Integer arithmetic in `i64` or `i128`: wrapping, with division and remainder defined for
+/// every pair but a zero divisor (`MIN / -1` wraps).
+trait Int:
+    Copy
+    + Ord
+    + std::ops::BitAnd<Output = Self>
+    + std::ops::BitOr<Output = Self>
+    + std::ops::BitXor<Output = Self>
+    + std::ops::Shr<u32, Output = Self>
+{
+    const ZERO: Self;
+    const ONE: Self;
+    fn from_i128(v: i128) -> Self;
+    fn to_i128(self) -> i128;
+    fn wrapping_add(self, o: Self) -> Self;
+    fn wrapping_sub(self, o: Self) -> Self;
+    fn wrapping_mul(self, o: Self) -> Self;
+    fn wrapping_div(self, o: Self) -> Self;
+    fn wrapping_rem(self, o: Self) -> Self;
+}
+
+macro_rules! impl_int {
+    ($t:ty) => {
+        impl Int for $t {
+            const ZERO: Self = 0;
+            const ONE: Self = 1;
+            #[inline(always)]
+            fn from_i128(v: i128) -> Self {
+                v as $t
+            }
+            #[inline(always)]
+            fn to_i128(self) -> i128 {
+                self as i128
+            }
+            #[inline(always)]
+            fn wrapping_add(self, o: Self) -> Self {
+                <$t>::wrapping_add(self, o)
+            }
+            #[inline(always)]
+            fn wrapping_sub(self, o: Self) -> Self {
+                <$t>::wrapping_sub(self, o)
+            }
+            #[inline(always)]
+            fn wrapping_mul(self, o: Self) -> Self {
+                <$t>::wrapping_mul(self, o)
+            }
+            #[inline(always)]
+            fn wrapping_div(self, o: Self) -> Self {
+                <$t>::wrapping_div(self, o)
+            }
+            #[inline(always)]
+            fn wrapping_rem(self, o: Self) -> Self {
+                <$t>::wrapping_rem(self, o)
+            }
+        }
+    };
+}
+impl_int!(i64);
+impl_int!(i128);
+
+fn int_pow<T: Int>(mut base: T, mut exp: T) -> T {
+    let mut r = T::ONE;
+    while exp > T::ZERO {
+        if exp & T::ONE == T::ONE {
             r = r.wrapping_mul(base);
         }
         base = base.wrapping_mul(base);
-        exp >>= 1;
+        exp = exp >> 1;
     }
     r
+}
+
+/// Python's floored division and modulo on integers, NumPy's 0 for a zero divisor.
+#[inline(always)]
+fn int_floordiv<T: Int>(x: T, y: T) -> T {
+    if y == T::ZERO {
+        return T::ZERO;
+    }
+    let q = x.wrapping_div(y);
+    if x.wrapping_rem(y) != T::ZERO && ((x < T::ZERO) != (y < T::ZERO)) { q.wrapping_sub(T::ONE) } else { q }
+}
+
+#[inline(always)]
+fn int_mod<T: Int>(x: T, y: T) -> T {
+    if y == T::ZERO {
+        return T::ZERO;
+    }
+    let r = x.wrapping_rem(y);
+    if r != T::ZERO && ((r < T::ZERO) != (y < T::ZERO)) { r.wrapping_add(y) } else { r }
 }
 
 fn int_binary(op: Ibin, a: &Arr, b: &Arr, dt: DType) -> Result<Arr> {
@@ -686,44 +774,35 @@ fn int_binary(op: Ibin, a: &Arr, b: &Arr, dt: DType) -> Result<Arr> {
     if op == Ibin::Pow && bv.iter().any(|e| *e < 0) {
         return Err(Error::InvalidArgument("integers to negative integer powers are not allowed".into()));
     }
-    let v = map2(&av, &bv, |x, y| {
-        let r = match op {
-            Ibin::Add => x.wrapping_add(y),
-            Ibin::Sub => x.wrapping_sub(y),
-            Ibin::Mul => x.wrapping_mul(y),
-            Ibin::FloorDiv => {
-                if y == 0 {
-                    0
-                } else {
-                    let q = x / y;
-                    if x % y != 0 && ((x < 0) != (y < 0)) { q - 1 } else { q }
-                }
-            }
-            Ibin::Mod => {
-                if y == 0 {
-                    0
-                } else {
-                    let r = x % y;
-                    if r != 0 && ((r < 0) != (y < 0)) { r + y } else { r }
-                }
-            }
-            Ibin::Fmod => {
-                if y == 0 {
-                    0
-                } else {
-                    x % y
-                }
-            }
-            Ibin::Pow => int_pow(x, y),
-            Ibin::And => x & y,
-            Ibin::Or => x | y,
-            Ibin::Xor => x ^ y,
-            Ibin::Min => x.min(y),
-            Ibin::Max => x.max(y),
-        };
-        wrap(r, dt)
-    })?;
+    // The values of every integer type but uint64 fit in `i64`. Wrapping addition, subtraction,
+    // multiplication and powers in `i64` agree with `i128`'s modulo 2^64, so wrapping them to the
+    // type gives the same result; division, remainder, minimum, maximum and bitwise operations are
+    // exact. `i64` avoids `i128`'s division routines.
+    let v = if dt == DType::U64 { int_map::<i128>(op, &av, &bv, dt)? } else { int_map::<i64>(op, &av, &bv, dt)? };
     Ok(Arr { dt, data: Data::I(v) })
+}
+
+/// `op` on each pair of values in `T`, wrapped to `dt`, with a loop per operation.
+fn int_map<T: Int>(op: Ibin, a: &[i128], b: &[i128], dt: DType) -> Result<Vec<i128>> {
+    macro_rules! each {
+        ($f:expr) => {
+            map2(a, b, |x, y| wrap($f(T::from_i128(x), T::from_i128(y)).to_i128(), dt))
+        };
+    }
+    match op {
+        Ibin::Add => each!(|x: T, y: T| x.wrapping_add(y)),
+        Ibin::Sub => each!(|x: T, y: T| x.wrapping_sub(y)),
+        Ibin::Mul => each!(|x: T, y: T| x.wrapping_mul(y)),
+        Ibin::FloorDiv => each!(int_floordiv::<T>),
+        Ibin::Mod => each!(int_mod::<T>),
+        Ibin::Fmod => each!(|x: T, y: T| if y == T::ZERO { T::ZERO } else { x.wrapping_rem(y) }),
+        Ibin::Pow => each!(int_pow::<T>),
+        Ibin::And => each!(|x: T, y: T| x & y),
+        Ibin::Or => each!(|x: T, y: T| x | y),
+        Ibin::Xor => each!(|x: T, y: T| x ^ y),
+        Ibin::Min => each!(|x: T, y: T| x.min(y)),
+        Ibin::Max => each!(|x: T, y: T| x.max(y)),
+    }
 }
 
 fn bool_binary(op: Ibin, a: &Arr, b: &Arr) -> Result<Arr> {
@@ -1033,20 +1112,12 @@ impl Evaluator<'_> {
                 let dt = a.dt.float_of();
                 let a = a.cast_ref(dt);
                 let a = a.floats();
-                let v: Vec<f64> = match dt {
-                    DType::F64 => {
-                        let f = f64::unary(canonical).expect("known function");
-                        a.iter().map(|x| f(*x)).collect()
-                    }
-                    DType::F32 => {
-                        let f = f32::unary(canonical).expect("known function");
-                        a.iter().map(|x| f(*x as f32) as f64).collect()
-                    }
-                    _ => {
-                        let f = f32::unary(canonical).expect("known function");
-                        a.iter().map(|x| f16::from_f32(f(*x as f32)).to_f64()).collect()
-                    }
-                };
+                let v = match dt {
+                    DType::F64 => f64::map_unary(canonical, &a, |r| r),
+                    DType::F32 => f32::map_unary(canonical, &a, |r| r as f64),
+                    _ => f32::map_unary(canonical, &a, |r| f16::from_f32(r).to_f64()),
+                }
+                .expect("known function");
                 Ok(Val::scalar(dt, Data::F(v)))
             }
             "floor" | "ceil" | "trunc" | "fix" => {
@@ -1376,6 +1447,7 @@ mod tests {
         let Val::Arr(r) = eval(s, a, b).unwrap() else { panic!("{s}: not an array") };
         assert_eq!(r.dt, dt, "{s}");
         let got: Vec<f64> = r.floats().into_owned();
+        assert_eq!(got.len(), expected.len(), "{s}");
         for (g, e) in got.iter().zip(expected) {
             assert!(g == e || g.is_nan() && e.is_nan(), "{s}: {got:?} != {expected:?}");
         }
@@ -1422,6 +1494,88 @@ mod tests {
         assert!(eval("C + 1", &u8a, &u8a).is_err());
         assert_eq!(eval("2 ** -1", &u8a, &u8a).unwrap(), Val::Float(0.5));
         assert_eq!(eval("7 // 2 + pi * 0", &u8a, &u8a).unwrap(), Val::Float(3.0));
+    }
+
+    /// Each floating-point function applies its own function, in the precision NumPy uses:
+    /// float64 for float64, float32 for float32, float16 (computed in float32) for 8-bit integers.
+    #[test]
+    fn float_functions_apply_their_function_in_each_precision() {
+        type F = (&'static str, fn(f64) -> f64, fn(f32) -> f32);
+        let cases: [F; 26] = [
+            ("sqrt", f64::sqrt, f32::sqrt),
+            ("exp", f64::exp, f32::exp),
+            ("exp2", f64::exp2, f32::exp2),
+            ("expm1", f64::exp_m1, f32::exp_m1),
+            ("log", f64::ln, f32::ln),
+            ("log10", f64::log10, f32::log10),
+            ("log2", f64::log2, f32::log2),
+            ("log1p", f64::ln_1p, f32::ln_1p),
+            ("sin", f64::sin, f32::sin),
+            ("cos", f64::cos, f32::cos),
+            ("tan", f64::tan, f32::tan),
+            ("arcsin", f64::asin, f32::asin),
+            ("arccos", f64::acos, f32::acos),
+            ("arctan", f64::atan, f32::atan),
+            ("sinh", f64::sinh, f32::sinh),
+            ("cosh", f64::cosh, f32::cosh),
+            ("tanh", f64::tanh, f32::tanh),
+            ("arcsinh", f64::asinh, f32::asinh),
+            ("arccosh", f64::acosh, f32::acosh),
+            ("arctanh", f64::atanh, f32::atanh),
+            ("cbrt", f64::cbrt, f32::cbrt),
+            ("degrees", |x| x * (180.0 / std::f64::consts::PI), |x| x * (180.0 / std::f32::consts::PI)),
+            ("radians", |x| x * (std::f64::consts::PI / 180.0), |x| x * (std::f32::consts::PI / 180.0)),
+            ("rint", f64::round_ties_even, f32::round_ties_even),
+            ("fabs", f64::abs, f32::abs),
+            ("reciprocal", |x| 1.0 / x, |x| 1.0 / x),
+        ];
+        let x = [0.3, 0.75, 2.5, 7.0];
+        let x32: Vec<f64> = x.iter().map(|v| *v as f32 as f64).collect();
+        let small = [0.0, 1.0, 2.0, 7.0];
+        for (name, f, g) in cases {
+            let e = format!("{name}(A)");
+            check(&e, &arr(DType::F64, &x), &arr(DType::F64, &x), DType::F64, &x.map(f));
+            let want32: Vec<f64> = x32.iter().map(|v| g(*v as f32) as f64).collect();
+            check(&e, &arr(DType::F32, &x32), &arr(DType::F32, &x32), DType::F32, &want32);
+            let want16: Vec<f64> = small.iter().map(|v| f16::from_f32(g(*v as f32)).to_f64()).collect();
+            check(&e, &arr(DType::U8, &small), &arr(DType::U8, &small), DType::F16, &want16);
+        }
+    }
+
+    /// Integer arithmetic wraps around and divides as NumPy does at the limits of each type,
+    /// int64 and uint64 included (computed in `i64`, except uint64 in `i128`).
+    #[test]
+    fn integer_arithmetic_wraps_and_divides_at_the_type_limits() {
+        let ints = |dt: DType, v: &[i128]| Val::Arr(Arr { dt, data: Data::I(v.to_vec()) });
+        let exact = |s: &str, a: &Val, b: &Val, dt: DType, expected: &[i128]| {
+            let Val::Arr(r) = eval(s, a, b).unwrap() else { panic!("{s}: not an array") };
+            assert_eq!(r.dt, dt, "{s}");
+            assert_eq!(r.data, Data::I(expected.to_vec()), "{s}");
+        };
+        let (min, max) = (i64::MIN as i128, i64::MAX as i128);
+        let a = ints(DType::I64, &[min, max, -7, 7]);
+        let b = ints(DType::I64, &[-1, 2, 2, -2]);
+        exact("A // B", &a, &b, DType::I64, &[min, max / 2, -4, -4]);
+        exact("A % B", &a, &b, DType::I64, &[0, 1, 1, -1]);
+        exact("fmod(A, B)", &a, &b, DType::I64, &[0, 1, -1, 1]);
+        exact("A * B", &a, &b, DType::I64, &[min, -2, -14, -14]);
+        exact("A + B", &a, &b, DType::I64, &[max, min + 1, -5, 5]);
+        exact("A - B", &a, &b, DType::I64, &[min + 1, max - 2, -9, 9]);
+        exact("A ** 2", &a, &b, DType::I64, &[0, 1, 49, 49]);
+        exact("A // 0", &a, &b, DType::I64, &[0, 0, 0, 0]);
+        exact("minimum(A, B) ^ maximum(A, B)", &a, &b, DType::I64, &[min ^ -1, max ^ 2, -7 ^ 2, 7 ^ -2]);
+        let u = u64::MAX as i128;
+        let a = ints(DType::U64, &[u, 10, u - 1]);
+        let b = ints(DType::U64, &[3, 3, u]);
+        exact("A // B", &a, &b, DType::U64, &[u / 3, 3, 0]);
+        exact("A % B", &a, &b, DType::U64, &[0, 1, u - 1]);
+        exact("A * B", &a, &b, DType::U64, &[u - 2, 30, 2]);
+        exact("A + B", &a, &b, DType::U64, &[2, 13, u - 2]);
+        exact("A ** 3", &a, &b, DType::U64, &[u, 1000, u - 7]);
+        let a = ints(DType::U32, &[u32::MAX as i128, 5]);
+        exact("A * 2", &a, &a, DType::U32, &[u32::MAX as i128 - 1, 10]);
+        exact("A ** 3", &a, &a, DType::U32, &[u32::MAX as i128, 125]);
+        exact("A - 6", &a, &a, DType::U32, &[u32::MAX as i128 - 6, u32::MAX as i128]);
     }
 
     #[test]
