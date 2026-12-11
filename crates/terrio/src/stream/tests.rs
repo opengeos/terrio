@@ -507,6 +507,159 @@ fn converts_several_layers_to_a_geopackage_like_whole_conversions() {
     }
 }
 
+/// XTF layers declare no geometry type or CRS: which of them are spatial tables is known only at the
+/// end of the stream, and the GeoPackage is the one a whole conversion writes.
+#[test]
+fn converts_xtf_to_a_geopackage_like_whole_conversions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let point = "<G><COORD><C1>1</C1><C2>2</C2></COORD></G>";
+    let objects = [
+        // One class with geometry in some objects, one with none.
+        format!(r#"<M.T.A TID="1"><N>a</N>{point}</M.T.A><M.T.A TID="2"><N>b</N></M.T.A><M.T.B TID="3"><R REF="1"/></M.T.B>"#),
+        // No class with geometry.
+        r#"<M.T.B TID="3"><R REF="1"/></M.T.B><M.T.C TID="4"/>"#.to_string(),
+    ];
+    for (i, body) in objects.iter().enumerate() {
+        let src = path(&format!("{i}.xtf"));
+        std::fs::write(
+            &src,
+            format!(r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION><M.T>{body}</M.T></DATASECTION></TRANSFER>"#),
+        )
+        .unwrap();
+        use crate::ops::vector_filter::VectorTranslateOptions as Translate;
+        let assign_srs = Some(crate::crs::SpatialRef::from_epsg(9377).unwrap());
+        // The filters leave a class with only some of its features, or with no geometry.
+        let variants = [
+            (Translate::default(), None),
+            (Translate { assign_srs, ..Default::default() }, None),
+            (Translate { where_clause: Some("TID = '2'".into()), ..Default::default() }, None),
+            (Translate { spatial_filter: Some((0.0, 0.0, 3.0, 3.0)), ..Default::default() }, None),
+            (Translate::default(), Some(1)),
+        ];
+        for (j, (translate, max_features)) in variants.into_iter().enumerate() {
+            let open = crate::VectorOpenOptions { max_features, ..Default::default() };
+            let options = ConvertOptions { translate, open, chunk_size: 1, ..Default::default() };
+            let (streamed, whole) = (path(&format!("s{i}{j}.gpkg")), path(&format!("w{i}{j}.gpkg")));
+            assert!(can_convert_stream(&src, &streamed, &options));
+            convert(&src, &streamed, &options).unwrap();
+            super::convert_whole(&src, &whole, &options).unwrap();
+            let tables = |p: &str| {
+                let layers = crate::open_vector(p, &Default::default()).unwrap().layers;
+                layers
+                    .into_iter()
+                    .map(|l| {
+                        let fields: Vec<_> = l.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect();
+                        let features: Vec<_> = l.features.iter().map(|f| (f.fid, f.geometry.clone(), f.attributes.clone())).collect();
+                        (l.name.clone(), l.geom_type, l.crs_epsg(), fields, features)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(tables(&streamed), tables(&whole));
+        }
+    }
+}
+
+#[test]
+fn a_file_named_xtf_that_is_no_transfer_is_not_converted_as_a_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("sonar.xtf").to_string_lossy().into_owned();
+    std::fs::write(&src, [0x7b, 0, 0, 0]).unwrap();
+    let dst = dir.path().join("out.gpkg").to_string_lossy().into_owned();
+    assert!(!can_convert_stream(&src, &dst, &Default::default()));
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn drop_geometry_rewrites_short_wide_and_multibyte_records_and_rejects_non_null_geometry() {
+    use crate::drivers::vector::sqlite::{Value, record};
+
+    // Short record (1-byte header varint) with multi-byte UTF-8 text and mixed column types.
+    let short = vec![
+        Value::Null,
+        Value::Null,
+        Value::Text("Bogotá — 🗺️".into()),
+        Value::Int(42),
+        Value::Real(3.5),
+        Value::Blob(vec![0xde, 0xad, 0xbe, 0xef]),
+        Value::Null,
+    ];
+    let mut rec = record(&short);
+    super::drop_geometry(&mut rec).unwrap();
+    let mut expected = short.clone();
+    expected.remove(1);
+    assert_eq!(rec, record(&expected));
+
+    // Wide records straddling the 1-byte / 2-byte header-size varint boundary (127 -> 128),
+    // including a long multi-byte text value whose own serial type is a multi-byte varint.
+    for extra in [124usize, 125, 126, 127, 130] {
+        let mut values = Vec::with_capacity(extra + 2);
+        values.push(Value::Null);
+        values.push(Value::Null);
+        values.push(Value::Text("ñ".repeat(80)));
+        for i in 1..extra {
+            values.push(Value::Int(i as i64));
+        }
+        let mut rec = record(&values);
+        super::drop_geometry(&mut rec).unwrap();
+        values.remove(1);
+        assert_eq!(rec, record(&values), "failed for {extra} attribute columns");
+    }
+
+    // Non-NULL geometry column must fail unconditionally (not only under debug_assert).
+    let mut bad = record(&[Value::Null, Value::Blob(vec![1, 2, 3]), Value::Text("a".into())]);
+    assert!(matches!(super::drop_geometry(&mut bad), Err(crate::Error::InvalidData(_))));
+}
+
+#[cfg(feature = "gdal")]
+#[test]
+fn xtf_stream_non_resource_refusal_falls_back_to_gdal_and_resource_refusal_is_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let arc_xtf = dir.path().join("arc.xtf").to_string_lossy().into_owned();
+    let xtf = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3">"#,
+        r#"<HEADERSECTION VERSION="2.3" SENDER="t"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION>"#,
+        r#"<DATASECTION><M.T BID="b1"><M.T.A TID="1"><G><POLYLINE>"#,
+        r#"<COORD><C1>0</C1><C2>0</C2></COORD>"#,
+        r#"<ARC><C1>10</C1><C2>0</C2><A1>5</A1><A2>5</A2></ARC>"#,
+        r#"</POLYLINE></G></M.T.A></M.T></DATASECTION></TRANSFER>"#,
+    );
+    std::fs::write(&arc_xtf, xtf).unwrap();
+
+    // Native stream reader refuses ARC segments with a non-resource error.
+    let err = crate::drivers::vector::interlis::open_stream(&arc_xtf).err().expect("native stream must refuse ARC");
+    assert!(!err.is_resource_refusal(), "expected non-resource refusal, got {err:?}");
+
+    // `gdal_fallback` retries non-resource refusals from `interlis::open_stream` ...
+    let mut retried = false;
+    let fallback: crate::Result<()> = crate::dataset::gdal_fallback(&arc_xtf, Err(err), |_| {
+        retried = true;
+        Ok(())
+    });
+    assert!(retried && fallback.is_ok(), "non-resource refusal should reach GDAL fallback");
+
+    // ... while `ResourceLimit` refusals (such as the 256 MiB object cap) remain terminal.
+    let limit_err = crate::Error::ResourceLimit("INTERLIS: an object exceeds 268435456 bytes".into());
+    let terminal: crate::Result<()> = crate::dataset::gdal_fallback(&arc_xtf, Err(limit_err), |_| {
+        panic!("resource refusal must not fall back to GDAL");
+    });
+    assert!(matches!(terminal, Err(crate::Error::ResourceLimit(_))));
+
+    // End-to-end: when GDAL's Interlis 2 driver is linked, `open_layers` reads the ARC transfer
+    // via GDAL fallback, matching `open_vector`.
+    if crate::gdal_backend::has_driver("Interlis 2") {
+        let whole = crate::open_vector(&arc_xtf, &Default::default()).unwrap();
+        let mut readers = open_layers(&arc_xtf, &Default::default(), 16).unwrap();
+        assert_eq!(readers.len(), whole.layers.len());
+        let mut streamed_count = 0;
+        while let Some(chunk) = readers[0].read_chunk(16).unwrap() {
+            streamed_count += chunk.features.len();
+        }
+        assert_eq!(streamed_count, whole.layers[0].features.len());
+    }
+}
+
 /// OpenStreetMap PBF files convert as streams like whole conversions (with `TERRIO_TEST_DATA`).
 #[test]
 fn converts_osm_like_whole_conversions() {

@@ -32,10 +32,14 @@
 //! at 256 levels, a file that ends inside an element or has a second root is refused,
 //! coordinates must be finite and a ring must close.
 //!
-//! The whole dataset is held in memory. Input already in memory is limited to 256 MiB. A file read
-//! from its path, including the local copy of a remote one, is not capped by size, only refused up
-//! front when the system cannot grant about three times its size: municipal files are over a
-//! gigabyte. A streaming reading (a feature at a time, as `gml_stream.rs`) is the next step.
+//! [`read`] and [`read_bytes`] hold the whole dataset in memory. Input already in memory is limited
+//! to 256 MiB. A file read from its path, including the local copy of a remote one, is not capped by
+//! size, only refused up front when the system cannot grant about three times its size: municipal
+//! files are over a gigabyte.
+//!
+//! [`open_stream`] reads a file once, spooling the objects of each class to a temporary file, and
+//! serves each layer in batches, so memory does not grow with the file. It decodes and refuses what
+//! [`read`] does, and also refuses an object larger than 256 MiB.
 
 use super::xml::{self, Element};
 use crate::vector::open_ring;
@@ -44,7 +48,8 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::io::BufRead;
+use std::io::{BufRead, BufWriter, Read, Seek, SeekFrom, Write};
+use std::sync::{Arc, Mutex};
 use wbvector::{Coord, Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 
 fn invalid(message: impl std::fmt::Display) -> Error {
@@ -90,6 +95,13 @@ pub(crate) fn looks_like(head: &[u8]) -> bool {
 
 /// Reads the layers of an XTF file.
 pub(crate) fn read(path: &str) -> Result<Vec<Layer>> {
+    let (reader, len) = open(path)?;
+    reserve(len)?;
+    whole(reader)
+}
+
+/// Opens a file and gives its size, refusing one that is not XML.
+fn open(path: &str) -> Result<(std::io::BufReader<std::fs::File>, u64)> {
     let file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
@@ -102,8 +114,11 @@ pub(crate) fn read(path: &str) -> Result<Vec<Layer>> {
     {
         return Err(invalid("not an XML document"));
     }
-    reserve(len)?;
-    parse(reader)
+    Ok((reader, len))
+}
+
+fn whole<R: BufRead>(input: R) -> Result<Vec<Layer>> {
+    Ok(scan(input, None)?.into_iter().map(Collected::into_layer).collect())
 }
 
 /// Reads the layers of an XTF held in memory, which may come from anywhere: it is refused over the
@@ -112,7 +127,7 @@ pub(crate) fn read(path: &str) -> Result<Vec<Layer>> {
 pub(crate) fn read_bytes(bytes: &[u8]) -> Result<Vec<Layer>> {
     check_size(bytes.len())?;
     reserve(bytes.len() as u64)?;
-    parse(bytes)
+    whole(bytes)
 }
 
 /// Refuses a file whose reading, about 3 bytes of memory per byte (3.3 GB for a 1.26 GB file), the
@@ -133,12 +148,17 @@ fn check_size(len: usize) -> Result<()> {
     Ok(())
 }
 
-/// A feature being collected: its geometry and its values by field index, each flagged when it is
-/// already JSON.
-type Row = (Option<Geometry>, Vec<(usize, String, bool)>);
+/// A feature being collected: its geometry parts and its values by field index, each flagged when
+/// it is already JSON.
+type Row = (Vec<Part>, Vec<(usize, String, bool)>);
+
+/// Where the rows of a layer go: memory, or a temporary file read back in batches.
+enum Rows {
+    Memory(Vec<Row>),
+    Spool { out: BufWriter<Box<dyn super::Spill>>, count: u64 },
+}
 
 /// A layer being collected: its fields as they appear, and its rows.
-#[derive(Default)]
 struct Collected {
     name: String,
     /// The field names, and whether any value is a structure (JSON).
@@ -146,10 +166,15 @@ struct Collected {
     /// The attribute that holds the layer's geometry.
     geometry: Option<String>,
     index: HashMap<String, usize>,
-    rows: Vec<Row>,
+    rows: Rows,
 }
 
 impl Collected {
+    fn new(name: String, spool: bool) -> Result<Self> {
+        let rows = if spool { Rows::Spool { out: BufWriter::new(super::spill()?), count: 0 } } else { Rows::Memory(Vec::new()) };
+        Ok(Self { name, fields: Vec::new(), geometry: None, index: HashMap::new(), rows })
+    }
+
     fn field(&mut self, name: &str, json: bool) -> usize {
         let i = *self.index.entry(name.to_string()).or_insert_with(|| {
             self.fields.push((name.to_string(), false));
@@ -159,25 +184,239 @@ impl Collected {
         i
     }
 
-    fn into_layer(self) -> Layer {
+    fn push(&mut self, row: Row) -> Result<()> {
+        match &mut self.rows {
+            Rows::Memory(rows) => rows.push(row),
+            Rows::Spool { out, count } => {
+                write_row(out, &row)?;
+                *count += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// The layer without features.
+    fn schema(&self) -> Layer {
         let mut layer = Layer::new(&self.name);
         for (name, json) in &self.fields {
             layer.add_field(FieldDef::new(name, if *json { FieldType::Json } else { FieldType::Text }));
         }
-        for (fid, (geometry, values)) in self.rows.into_iter().enumerate() {
-            let mut attributes = vec![FieldValue::Null; self.fields.len()];
-            for (i, v, json) in values {
-                // A plain value in a `Json` column has to be a JSON string.
-                let v = if self.fields[i].1 && !json { Value::String(v).to_string() } else { v };
-                attributes[i] = FieldValue::Text(v);
+        layer
+    }
+
+    fn into_layer(self) -> Layer {
+        let mut layer = self.schema();
+        if let Rows::Memory(rows) = self.rows {
+            for (fid, row) in rows.into_iter().enumerate() {
+                layer.push(feature(fid as u64, row, &self.fields));
             }
-            layer.push(Feature { fid: fid as u64, geometry, attributes });
         }
         layer
     }
 }
 
-fn parse<R: BufRead>(mut input: R) -> Result<Vec<Layer>> {
+fn feature(fid: u64, (parts, values): Row, fields: &[(String, bool)]) -> Feature {
+    let mut attributes = vec![FieldValue::Null; fields.len()];
+    for (i, v, json) in values {
+        // A plain value in a `Json` column has to be a JSON string.
+        let v = if fields[i].1 && !json { Value::String(v).to_string() } else { v };
+        attributes[i] = FieldValue::Text(v);
+    }
+    Feature { fid, geometry: (!parts.is_empty()).then(|| combine(parts)), attributes }
+}
+
+/// A layer of a file read as a stream.
+pub(crate) struct LayerStream {
+    /// The layer, without features.
+    pub layer: Layer,
+    pub features: Features,
+}
+
+/// The temporary file of a layer, which every reader of it shares.
+type Spooled = Arc<Mutex<Box<dyn super::Spill>>>;
+
+/// Reads a [`Spooled`] file from its own position.
+struct SpoolReader {
+    file: Spooled,
+    at: u64,
+}
+
+impl Read for SpoolReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        file.seek(SeekFrom::Start(self.at))?;
+        let n = file.read(buf)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+/// The features of a layer, read back from its temporary file.
+pub(crate) struct Features {
+    input: std::io::BufReader<SpoolReader>,
+    fields: Arc<[(String, bool)]>,
+    count: u64,
+    fid: u64,
+}
+
+impl Features {
+    fn new(file: Spooled, fields: Arc<[(String, bool)]>, count: u64) -> Self {
+        Self { input: std::io::BufReader::new(SpoolReader { file, at: 0 }), fields, count, fid: 0 }
+    }
+
+    /// The same features from the first one.
+    pub(crate) fn reopen(&self) -> Self {
+        Self::new(self.input.get_ref().file.clone(), self.fields.clone(), self.count)
+    }
+
+    /// The next features: at most `max`, and no more once they hold about `bytes`; none after the
+    /// last.
+    pub(crate) fn next_features(&mut self, max: usize, bytes: usize) -> Result<Vec<Feature>> {
+        let (mut out, mut held) = (Vec::new(), 0usize);
+        let base = std::mem::size_of::<Feature>().saturating_add(self.fields.len().saturating_mul(std::mem::size_of::<FieldValue>()));
+        while out.len() < max && self.fid < self.count && (out.is_empty() || held < bytes) {
+            let row = read_row(&mut self.input)?;
+            let feature = feature(self.fid, row, &self.fields);
+            let text: usize = feature
+                .attributes
+                .iter()
+                .map(|v| match v {
+                    FieldValue::Text(s) => s.len(),
+                    _ => 0,
+                })
+                .sum();
+            let coords = feature.geometry.as_ref().map_or(0, crate::vector::coord_count).saturating_mul(std::mem::size_of::<Coord>());
+            held = held.saturating_add(base).saturating_add(text).saturating_add(coords);
+            out.push(feature);
+            self.fid += 1;
+        }
+        Ok(out)
+    }
+}
+
+/// The largest XTF object a streamed reading holds at once (256 MiB).
+const MAX_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Reads an XTF file once and returns its layers as streams.
+pub(crate) fn open_stream(path: &str) -> Result<Vec<LayerStream>> {
+    let (reader, _) = open(path)?;
+    streams(scan(reader, Some(MAX_OBJECT_BYTES))?)
+}
+
+fn streams(collected: Vec<Collected>) -> Result<Vec<LayerStream>> {
+    collected
+        .into_iter()
+        .map(|c| {
+            let layer = c.schema();
+            let Rows::Spool { out, count } = c.rows else {
+                return Err(invalid("the layer was not spooled"));
+            };
+            let file = out.into_inner().map_err(|e| e.into_error())?;
+            Ok(LayerStream { layer, features: Features::new(Arc::new(Mutex::new(file)), c.fields.into(), count) })
+        })
+        .collect()
+}
+
+fn write_len(w: &mut impl Write, n: usize) -> Result<()> {
+    let n = u32::try_from(n).map_err(|_| Error::ResourceLimit("INTERLIS: a value is larger than 4 GiB".into()))?;
+    Ok(w.write_all(&n.to_le_bytes())?)
+}
+
+fn read_len(r: &mut impl Read) -> Result<usize> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b) as usize)
+}
+
+fn read_byte(r: &mut impl Read) -> Result<u8> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b)?;
+    Ok(b[0])
+}
+
+fn write_coords(w: &mut impl Write, coords: &[Coord]) -> Result<()> {
+    write_len(w, coords.len())?;
+    for c in coords {
+        // A missing height is NaN: the coordinates read are finite.
+        for v in [c.x, c.y, c.z.unwrap_or(f64::NAN)] {
+            w.write_all(&v.to_le_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn read_coords(r: &mut impl Read) -> Result<Vec<Coord>> {
+    let n = read_len(r)?;
+    let mut out = Vec::with_capacity(n);
+    let mut b = [0u8; 8];
+    for _ in 0..n {
+        let mut v = [0.0f64; 3];
+        for x in &mut v {
+            r.read_exact(&mut b)?;
+            *x = f64::from_le_bytes(b);
+        }
+        out.push(if v[2].is_nan() { Coord::xy(v[0], v[1]) } else { Coord::xyz(v[0], v[1], v[2]) });
+    }
+    Ok(out)
+}
+
+/// A row as bytes: the values (field index, JSON flag and text), then the geometry parts.
+fn write_row(w: &mut impl Write, (parts, values): &Row) -> Result<()> {
+    write_len(w, values.len())?;
+    for (i, v, json) in values {
+        write_len(w, *i)?;
+        w.write_all(&[u8::from(*json)])?;
+        write_len(w, v.len())?;
+        w.write_all(v.as_bytes())?;
+    }
+    write_len(w, parts.len())?;
+    for part in parts {
+        match part {
+            Part::Point(c) => {
+                w.write_all(&[0])?;
+                write_coords(w, std::slice::from_ref(c))?;
+            }
+            Part::Line(line) => {
+                w.write_all(&[1])?;
+                write_coords(w, line)?;
+            }
+            Part::Surface(rings) => {
+                w.write_all(&[2])?;
+                write_len(w, rings.len())?;
+                for ring in rings {
+                    write_coords(w, ring)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_row(r: &mut impl Read) -> Result<Row> {
+    let damaged = || invalid("the temporary file is damaged");
+    let mut values = Vec::new();
+    for _ in 0..read_len(r)? {
+        let i = read_len(r)?;
+        let json = read_byte(r)? != 0;
+        let mut text = vec![0u8; read_len(r)?];
+        r.read_exact(&mut text)?;
+        values.push((i, String::from_utf8(text).map_err(|_| damaged())?, json));
+    }
+    let mut parts = Vec::new();
+    for _ in 0..read_len(r)? {
+        parts.push(match read_byte(r)? {
+            0 => Part::Point(read_coords(r)?.pop().ok_or_else(damaged)?),
+            1 => Part::Line(read_coords(r)?),
+            2 => Part::Surface((0..read_len(r)?).map(|_| read_coords(r)).collect::<Result<_>>()?),
+            _ => return Err(damaged()),
+        });
+    }
+    Ok((parts, values))
+}
+
+/// Collects the layers of a transfer. With `spool`, the rows go to temporary files, and an object
+/// may not be larger than that many bytes.
+fn scan<R: BufRead>(mut input: R, spool: Option<u64>) -> Result<Vec<Collected>> {
     if input.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
         input.consume(3);
     }
@@ -190,9 +429,12 @@ fn parse<R: BufRead>(mut input: R) -> Result<Vec<Layer>> {
     let mut in_data = false;
     let mut rooted = false;
     let mut open: Vec<Element> = Vec::new();
+    // Where the object in `open` starts.
+    let mut object_at = 0;
     let mut layers: Vec<Collected> = Vec::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
     loop {
+        let before = reader.buffer_position();
         let event = reader.read_event_into(&mut buf).map_err(|e| invalid(format!("XML at byte {}: {e}", reader.buffer_position())))?;
         if depth == 0
             && let Event::Start(e) | Event::Empty(e) = &event
@@ -204,6 +446,21 @@ fn parse<R: BufRead>(mut input: R) -> Result<Vec<Layer>> {
                 return Err(invalid("the root element is not the TRANSFER of INTERLIS 2.3"));
             }
             rooted = true;
+        }
+        // Checked after each event, so one huge token is buffered before it is refused.
+        if let Some(limit) = spool {
+            let start = if !open.is_empty() {
+                Some(object_at)
+            } else if in_data && depth == 3 && matches!(&event, Event::Start(_) | Event::Empty(_)) {
+                Some(before)
+            } else {
+                None
+            };
+            if let Some(start) = start
+                && reader.buffer_position().saturating_sub(start) > limit
+            {
+                return Err(Error::ResourceLimit(format!("INTERLIS: an object exceeds {limit} bytes")));
+            }
         }
         match &event {
             // The coding is UTF-8 (manual 3.3.3).
@@ -232,6 +489,9 @@ fn parse<R: BufRead>(mut input: R) -> Result<Vec<Layer>> {
                     }
                 }
                 if in_data && depth >= 3 {
+                    if open.is_empty() {
+                        object_at = before;
+                    }
                     open.push(xml::element(e, true)?);
                 }
                 depth += 1;
@@ -255,7 +515,7 @@ fn parse<R: BufRead>(mut input: R) -> Result<Vec<Layer>> {
                 let element = xml::element(e, true)?;
                 match open.last_mut() {
                     Some(parent) => parent.children.push(element),
-                    None => add_object(&mut layers, &mut by_name, &element)?,
+                    None => add_object(&mut layers, &mut by_name, &element, spool.is_some())?,
                 }
             }
             Event::End(_) => {
@@ -268,7 +528,7 @@ fn parse<R: BufRead>(mut input: R) -> Result<Vec<Layer>> {
                     let element = open.pop().ok_or_else(|| invalid("unbalanced elements"))?;
                     match open.last_mut() {
                         Some(parent) => parent.children.push(element),
-                        None => add_object(&mut layers, &mut by_name, &element)?,
+                        None => add_object(&mut layers, &mut by_name, &element, spool.is_some())?,
                     }
                 }
             }
@@ -294,21 +554,25 @@ fn parse<R: BufRead>(mut input: R) -> Result<Vec<Layer>> {
     if layers.is_empty() {
         return Err(invalid("no objects found"));
     }
-    Ok(layers.into_iter().map(Collected::into_layer).collect())
+    Ok(layers)
 }
 
 /// Adds an object (`Model.Topic.Class`) to the layer of its class.
-fn add_object(layers: &mut Vec<Collected>, by_name: &mut HashMap<String, usize>, object: &Element) -> Result<()> {
+fn add_object(layers: &mut Vec<Collected>, by_name: &mut HashMap<String, usize>, object: &Element, spool: bool) -> Result<()> {
     if matches!(object.name.as_str(), "DELETE" | "SETORDERPOS") || object.attr("OPERATION").is_some_and(|o| o != "INSERT") {
         return Err(incremental());
     }
     check_text(object)?;
     let parts: Vec<&str> = object.name.split('.').collect();
     let name = if parts.len() >= 2 { parts[parts.len() - 2..].join(".") } else { object.name.clone() };
-    let at = *by_name.entry(name.clone()).or_insert_with(|| {
-        layers.push(Collected { name, ..Default::default() });
-        layers.len() - 1
-    });
+    let at = match by_name.get(&name) {
+        Some(at) => *at,
+        None => {
+            layers.push(Collected::new(name.clone(), spool)?);
+            by_name.insert(name, layers.len() - 1);
+            layers.len() - 1
+        }
+    };
     let layer = &mut layers[at];
     let mut geometry_parts = Vec::new();
     let mut attributes = Map::new();
@@ -334,9 +598,7 @@ fn add_object(layers: &mut Vec<Collected>, by_name: &mut HashMap<String, usize>,
             v => values.push((layer.field(&name, true), v.to_string(), true)),
         }
     }
-    let geometry = (!geometry_parts.is_empty()).then(|| combine(geometry_parts));
-    layer.rows.push((geometry, values));
-    Ok(())
+    layer.push((geometry_parts, values))
 }
 
 fn incremental() -> Error {
@@ -609,6 +871,102 @@ fn raw(e: &Element) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reads whole and as a stream, which must give the same layers or the same error.
+    fn parse(bytes: &[u8]) -> Result<Vec<Layer>> {
+        let whole_read = whole(bytes);
+        let spooled = scan(bytes, Some(u64::MAX)).and_then(streams);
+        match (&whole_read, spooled) {
+            (Ok(layers), Ok(spooled)) => {
+                assert_eq!(layers.len(), spooled.len());
+                for (layer, mut stream) in layers.iter().zip(spooled) {
+                    assert_eq!(layer.name, stream.layer.name);
+                    let fields = |l: &Layer| l.schema.fields().iter().map(|f| (f.name.clone(), f.field_type)).collect::<Vec<_>>();
+                    assert_eq!(fields(layer), fields(&stream.layer));
+                    // One feature a batch, then all of them from a reopened reader.
+                    let mut again = stream.features.reopen();
+                    let mut features = Vec::new();
+                    loop {
+                        let batch = stream.features.next_features(usize::MAX, 0).unwrap();
+                        if batch.is_empty() {
+                            break;
+                        }
+                        features.extend(batch);
+                    }
+                    for features in [features, again.next_features(usize::MAX, usize::MAX).unwrap()] {
+                        assert_eq!(features.len(), layer.features.len());
+                        for (a, b) in features.iter().zip(&layer.features) {
+                            assert_eq!((a.fid, &a.geometry, &a.attributes), (b.fid, &b.geometry, &b.attributes));
+                        }
+                    }
+                }
+            }
+            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+            (a, b) => panic!("whole and streamed readings differ: {:?} / {:?}", a.is_ok(), b.is_ok()),
+        }
+        whole_read
+    }
+
+    #[test]
+    fn xtf_stream_refuses_an_object_over_the_limit() {
+        let obj = r#"<M.T.A TID="1"><N>0123456789</N></M.T.A>"#;
+        let xtf = data(obj);
+        assert!(scan(xtf.as_bytes(), Some(obj.len() as u64)).is_ok());
+        assert!(matches!(scan(xtf.as_bytes(), Some(obj.len() as u64 - 1)), Err(Error::ResourceLimit(_))));
+
+        // Opening tags and self-closing objects count toward the limit too.
+        let wide_open = format!(r#"<M.T.A TID="{}"><N>x</N></M.T.A>"#, "a".repeat(64));
+        let open_only = format!(r#"<M.T.A TID="{}">"#, "a".repeat(64));
+        assert!(scan(data(&wide_open).as_bytes(), Some(wide_open.len() as u64)).is_ok());
+        assert!(matches!(scan(data(&wide_open).as_bytes(), Some(open_only.len() as u64 - 1)), Err(Error::ResourceLimit(_))));
+
+        let empty = format!(r#"<M.T.A TID="{}"/>"#, "a".repeat(64));
+        assert!(scan(data(&empty).as_bytes(), Some(empty.len() as u64)).is_ok());
+        assert!(matches!(scan(data(&empty).as_bytes(), Some(empty.len() as u64 - 1)), Err(Error::ResourceLimit(_))));
+    }
+
+    #[test]
+    fn xtf_stream_wide_schema_batch_splits_early() {
+        let mut wide = String::from(r#"<M.T.A TID="0">"#);
+        for i in 0..200 {
+            wide.push_str(&format!("<F{i}>x</F{i}>"));
+        }
+        wide.push_str("</M.T.A>");
+        for j in 1..=20 {
+            wide.push_str(&format!(r#"<M.T.A TID="{j}"/>"#));
+        }
+        let xtf = data(&wide);
+        let mut layer = streams(scan(xtf.as_bytes(), Some(MAX_OBJECT_BYTES)).unwrap()).unwrap().remove(0);
+        let field_count = layer.layer.schema.fields().len();
+        assert_eq!(field_count, 201);
+        let per_feature = std::mem::size_of::<Feature>() + field_count * std::mem::size_of::<FieldValue>();
+        // Budget fits about 3 dense feature vectors, well above all stored string bytes (~220 B).
+        let budget = per_feature * 3;
+        let mut batches = Vec::new();
+        loop {
+            let batch = layer.features.next_features(100, budget).unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            batches.push(batch.len());
+        }
+        assert!(batches.len() > 1, "expected wide schema to split batches early, got {batches:?}");
+        assert!(batches.iter().all(|&n| n <= 3), "each batch should stop once budget is met, got {batches:?}");
+        assert_eq!(batches.iter().sum::<usize>(), 21);
+
+        // First-feature exception: a budget smaller than one feature still makes progress.
+        let mut again = layer.features.reopen();
+        let mut count = 0;
+        loop {
+            let batch = again.next_features(100, 1).unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            assert_eq!(batch.len(), 1);
+            count += 1;
+        }
+        assert_eq!(count, 21);
+    }
 
     const XTF: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><HEADERSECTION VERSION="2.3"><MODELS><MODEL NAME="M" VERSION="1" URI="u"/></MODELS></HEADERSECTION><DATASECTION>
