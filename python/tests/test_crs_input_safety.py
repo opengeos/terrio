@@ -450,3 +450,32 @@ def test_cf_attributes_naming_an_init_file_never_open_it(tmp_path, key):
         )
         is not None
     )
+
+
+def test_projjson_of_a_crs_attribute_never_opens_an_init_file(tmp_path):
+    """A `crs` attribute whose PROJ string has `+init=epsg:<code>` and another `init` naming a file
+    gives a CRS whose PROJJSON is written from terrio's reading of it: pyproj is never given the
+    stored text, whose last `init` PROJ would open. The test names a pipe that another process
+    answers and counts its opens.
+
+    Args:
+        tmp_path: Temporary directory holding the pipe.
+    """
+    pytest.importorskip("pyproj")
+    xarray = pytest.importorskip("xarray")
+    import terrio.xarray  # noqa: F401
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("no named pipes")
+    pipe, log = tmp_path / "init", tmp_path / "opens.log"
+    os.mkfifo(pipe)
+    attrs = {"crs": f"+init=epsg:4326 +init={pipe}:demo"}
+    dataset = xarray.Dataset({"v": (("y", "x"), np.ones((2, 2)))}, attrs=attrs)
+    writer = subprocess.Popen([sys.executable, "-c", PIPE_WRITER, str(pipe), str(log), INIT_FILE])
+    try:
+        projjson = dataset.terrio.crs.to_dict(projjson=True)
+    finally:
+        writer.kill()
+        writer.wait()
+    assert not log.exists(), log.read_text()
+    assert projjson

@@ -215,7 +215,9 @@ names a pipe that another process answers and counts its opens. `+init=epsg:<cod
 its CRS. Without pyproj, the Arrow stream does not pass such a definition on either. The
 xarray accessor's CRS from CF grid-mapping attributes, read through pyproj for CF names and
 for a `spatial_ref` or `crs_wkt` terrio refuses, gives no CRS for such a value either, without
-opening the file.
+opening the file. The PROJJSON of a `crs` attribute whose PROJ string has `+init=epsg:<code>`
+and another `init` naming a file is written from terrio's reading of it, without opening the
+file.
 
 `python/tests/test_input_container_safety.py` checks archive provenance, rooted
 and escaping Zarr keys, normalized key collisions, and closed VRT source maps.
