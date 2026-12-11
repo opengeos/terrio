@@ -684,8 +684,18 @@ fn lz4_into(block: &[u8], size: usize, what: &str) -> Result<Vec<u8>> {
 /// checked; a gzip member's CRC-32 is its caller's to check. fdeflate, pure Rust, as for GeoTIFF:
 /// 1.45x zlib-rs's speed on 512 x 512 float32 chunks.
 fn inflate_into(stream: &[u8], out: &mut [u8], gzip: bool, what: &str) -> Result<usize> {
+    use fdeflate::DecompressionError as E;
     let mut z = fdeflate::Decompressor::new();
-    let error = |e: fdeflate::DecompressionError| bad(format!("{what}: {e:?}"));
+    let error = |e: E| {
+        let why = match e {
+            E::InsufficientInput => "a truncated stream",
+            E::WrongChecksum => "an Adler-32 that does not match its data",
+            E::BadZlibHeader => "not a zlib stream",
+            E::DistanceTooFarBack | E::InputStartsWithRun => "a back-reference before the start of the data",
+            _ => "invalid Deflate data",
+        };
+        bad(format!("{what}: {why}"))
+    };
     if gzip {
         // A zlib header (32 KiB window, no dictionary) given first, so that the raw Deflate data
         // decodes as a zlib stream; the gzip trailer's first 4 bytes are then read in place of an
@@ -698,8 +708,11 @@ fn inflate_into(stream: &[u8], out: &mut [u8], gzip: bool, what: &str) -> Result
         let (i, o) = z.read(&stream[used..], out, written, true).map_err(error)?;
         (used, written) = (used + i, written + o);
         if i == 0 && o == 0 {
-            // The output is full and the stream goes on.
-            return Err(bad(format!("{what} decompressing to more than {} bytes", out.len())));
+            // The output is full and the stream goes on, or, all of it read (the decoder reads up
+            // to 8 bytes ahead, so a stream decoding a few bytes too many reads all of it too),
+            // was cut short.
+            let more = format!("{what} decompressing to more than {} bytes", out.len());
+            return Err(bad(if used < stream.len() { more } else { format!("{more}, or a stream cut short") }));
         }
     }
     Ok(written)
@@ -714,11 +727,11 @@ fn inflated(stream: &[u8], most: usize, gzip: bool, what: &str) -> Result<Vec<u8
     Ok(out)
 }
 
-/// A gzip member (RFC 1952) decoded to at most `most` bytes, its CRC-32 and size checked. The
-/// member is the whole chunk, as numcodecs and GDAL write it: its trailer is taken as the chunk's
-/// last 8 bytes. Only the first member of a chunk of several is decoded, as flate2's reader, used
-/// before, decoded it; the chunk is then an error unless its last 8 bytes match that member's
-/// data.
+/// The first gzip member (RFC 1952) of a chunk decoded to at most `most` bytes, its CRC-32 and
+/// size checked against its trailer. A chunk is one member as numcodecs and GDAL write it, its
+/// trailer the chunk's last 8 bytes; when those do not match, the chunk is decoded again by
+/// flate2's reader, which finds the member's own trailer and leaves what follows (padding, or more
+/// members) unread.
 fn gunzip(b: &[u8], most: usize) -> Result<Vec<u8>> {
     let truncated = || bad("gzip: a truncated member");
     let Some(&[0x1f, 0x8b, 8, flags]) = b.get(..4) else {
@@ -745,9 +758,17 @@ fn gunzip(b: &[u8], most: usize) -> Result<Vec<u8>> {
     let tail = b.len().checked_sub(8).filter(|&t| t >= at).ok_or_else(truncated)?;
     // With the trailer, which the decoder reads in place of an Adler-32.
     let out = inflated(&b[at..], most, true, "gzip: a chunk")?;
-    let (crc, size) = (le_u32_at(b, tail), le_u32_at(b, tail + 4));
-    if crc != Some(zlib_rs::crc32::crc32(0, &out) as usize) || size != Some(out.len() as u32 as usize) {
-        return Err(bad("gzip: a member whose CRC-32 or size does not match its data"));
+    let crc = zlib_rs::crc32::crc32(0, &out) as usize;
+    if le_u32_at(b, tail) == Some(crc) && le_u32_at(b, tail + 4) == Some(out.len() as u32 as usize) {
+        return Ok(out);
+    }
+    drop(out);
+    let mut out = buffer(most.saturating_add(1), "a Zarr chunk's decoded bytes")?;
+    let gz = flate2::read::GzDecoder::new(b);
+    std::io::Read::read_to_end(&mut std::io::Read::take(gz, (most as u64).saturating_add(1)), &mut out)
+        .map_err(|e| bad(format!("gzip: a chunk: {e}")))?;
+    if out.len() > most {
+        return Err(bad(format!("gzip: a chunk decompressing to more than {most} bytes")));
     }
     Ok(out)
 }
@@ -4248,7 +4269,7 @@ mod tests {
     /// zlib streams and gzip members (any optional header field) decode as flate2 decodes them, at
     /// every level (stored blocks included); a zlib stream whose Adler-32, or a gzip member whose
     /// CRC-32 or size, does not match its data, a stream decoding to more than its chunk, or a
-    /// member cut short is an error.
+    /// member cut short is an error; what follows a chunk's first gzip member is left unread.
     #[test]
     fn deflate_streams_decode_as_flate2_and_checksums_are_checked() {
         use std::io::Write;
@@ -4263,7 +4284,7 @@ mod tests {
             *adler.last_mut().unwrap() ^= 1;
             assert!(decompress(&Codec::Zlib, adler, data.len()).is_err());
             let e = decompress(&Codec::Zlib, z, data.len() - 1).unwrap_err().to_string();
-            assert!(e.contains("zlib: a chunk decompressing to more than 199999 bytes"), "{e}");
+            assert!(e.contains("decompressing to more than 199999 bytes"), "{e}");
             // Every optional field but the header's CRC-16, and at level 9 none.
             let mut header = flate2::GzBuilder::new().filename("chunk").comment("c").extra(vec![1, 2, 3]);
             if level.level() == 9 {
@@ -4277,8 +4298,9 @@ mod tests {
             for at in [n - 8, n - 1] {
                 let mut bad = g.clone();
                 bad[at] ^= 1;
+                // Read again by flate2, which finds the trailer wrong.
                 let e = decompress(&Codec::Gzip, bad, data.len()).unwrap_err().to_string();
-                assert!(e.contains("CRC-32 or size does not match"), "{e}");
+                assert!(e.contains("gzip: a chunk: corrupt gzip stream"), "{e}");
             }
             assert!(decompress(&Codec::Gzip, g[..12].to_vec(), data.len()).is_err());
         }
@@ -4296,15 +4318,39 @@ mod tests {
         for n in [3, 4, 9, 11] {
             assert!(decompress(&Codec::Gzip, g[..n].to_vec(), data.len()).is_err(), "{n} bytes");
         }
-        // Reserved header flags are an error, as is a second member unlike the first.
+        // Reserved header flags are an error, as in flate2.
         let mut reserved = g.clone();
         reserved[3] |= 0x20;
         let e = decompress(&Codec::Gzip, reserved, data.len()).unwrap_err().to_string();
         assert!(e.contains("reserved flags"), "{e}");
-        let mut second = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        second.write_all(&data[..1000]).unwrap();
-        let two = [g, second.finish().unwrap()].concat();
-        assert!(decompress(&Codec::Gzip, two, 2 * data.len()).is_err());
+        // What follows the first member (padding, or a second member) is left unread, as flate2's
+        // reader left it, whatever the length of the member and the padding.
+        let member = |n: usize| {
+            let mut g = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            g.write_all(&data[..n]).unwrap();
+            g.finish().unwrap()
+        };
+        for n in [0, 1, 7, 100, 1000, 65_537, data.len()] {
+            let one = member(n);
+            for pad in 0..20 {
+                let chunk = [one.clone(), vec![0u8; pad]].concat();
+                assert_eq!(decompress(&Codec::Gzip, chunk, data.len()).unwrap(), data[..n], "{n} bytes, {pad} after");
+            }
+            let two = [one.clone(), member(1000)].concat();
+            assert_eq!(decompress(&Codec::Gzip, two, data.len()).unwrap(), data[..n], "{n} bytes, then a member");
+            // The member's own trailer is checked, not bytes after it.
+            let mut bad = one.clone();
+            let crc = bad.len() - 8;
+            bad[crc] ^= 1;
+            assert!(decompress(&Codec::Gzip, [bad, vec![0xaa; 8]].concat(), data.len()).is_err(), "{n} bytes");
+        }
+        // A zlib stream cut inside its Adler-32 when its data fill the chunk: a truncated stream.
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&data).unwrap();
+        let mut z = z.finish().unwrap();
+        z.truncate(z.len() - 2);
+        let e = decompress(&Codec::Zlib, z, data.len()).unwrap_err().to_string();
+        assert!(e.contains("zlib: a chunk decompressing to more than 200000 bytes, or a stream cut short"), "{e}");
     }
 
     #[test]
