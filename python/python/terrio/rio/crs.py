@@ -989,10 +989,11 @@ def _wkt_datum_name(root: list[Any] | None) -> str | None:
         if root is None:
             return None
         kind = str(root[0]).upper()
-    if kind in {"GEOGCS", "GEOGCRS", "GEOGRAPHICCRS", "GEODCRS", "GEODETICCRS"}:
-        geog = root
-    else:
-        geog = _child(root, "GEOGCS", "BASEGEOGCRS", "BASEGEODCRS", "GEOGCRS", "GEOGRAPHICCRS")
+    geog: list[Any] | None = (
+        root
+        if kind in {"GEOGCS", "GEOGCRS", "GEOGRAPHICCRS", "GEODCRS", "GEODETICCRS"}
+        else _child(root, "GEOGCS", "BASEGEOGCRS", "BASEGEODCRS", "GEOGCRS", "GEOGRAPHICCRS")
+    )
     if geog is None:
         return None
     datum = _child(geog, "DATUM", "ENSEMBLE")
