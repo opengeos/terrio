@@ -39,6 +39,11 @@ members. This applies to whole archives, `/vsizip/` members, byte buffers, and X
 containers, including duplicate names outside the selected dataset. A later entry cannot silently
 replace an earlier one. The optional GDAL backend does not retry these ambiguous archives.
 
+A member is extracted only if it holds the bytes its headers declare, no more and no fewer, the
+rule `terrio.vsi_read` and the `terrio vsi` commands already apply: the driver lists identify an
+archive's member by its declared size (an SRTM tile by its name and size), so the copy the readers
+open must hold that size.
+
 ## Reading in place
 
 GeoTIFFs and COGs are opened lazily: `terrio info` fetches the header only, and window or overview

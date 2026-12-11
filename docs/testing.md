@@ -247,8 +247,8 @@ the name of every raster driver, as local files and as zip archive members, and 
 `DatasetReader(path, driver=[driver])` and `terrio.open_raster` open it with that driver. The
 check knows the formats the readers find whatever the name: an Imagine file by its header, an
 ENVI or EHdr data file by the header beside it, an SRTM tile by its name and size and a Zarr
-store by its metadata files, in an archive's member as in the copy the readers extract. The
-native regressions are `cargo test -p terrio --lib -- a_format_a_reader_takes_whatever_its_name_is_identified_by_its_content an_archive_member_is_identified_as_its_extracted_copy_is`.
+store by its metadata files, in an archive's member as in the copy the readers extract, which
+must hold the size the member declares. The native regressions are `cargo test -p terrio --lib -- a_format_a_reader_takes_whatever_its_name_is_identified_by_its_content an_archive_member_is_identified_as_its_extracted_copy_is a_member_holding_fewer_bytes_than_it_declares_is_refused`.
 
 `python/tests/test_diagnostic_url_safety.py` uses a loopback range server and fake
 credentials to check exceptions, multilayer warnings, notebook display logs, and

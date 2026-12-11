@@ -802,7 +802,8 @@ pub(crate) fn download_without(
 /// - `TERRIO_ZIP_MAX_RATIO`: the highest ratio of a member's size to its compressed size
 ///   (default 1,032, the most deflate reaches; GDAL refuses members above it too).
 ///
-/// Members that are symbolic links are refused, whatever the limits.
+/// Members that are symbolic links are refused, whatever the limits, and a member copied to the
+/// temporary directory must hold the bytes it declares, no more and no fewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ZipLimits {
     /// The most entries an archive may list.
@@ -1290,6 +1291,11 @@ fn extract_from<R: Read + Seek>(
         if copied > declared {
             return Err(past_declared());
         }
+        // A member whose bytes end before the size it declares is refused too: the allow-list
+        // identifies a member by that size (an SRTM tile by its name and size, `formats::identify`).
+        if copied < declared {
+            return Err(zip_error(format!("'{}' holds {copied} of the {declared} bytes it declares", names[i])));
+        }
     }
     let path = temp.path().join(main_path.ok_or_else(|| zip_error("selected member has no extracted path"))?);
     let path = path.canonicalize()?;
@@ -1693,7 +1699,8 @@ pub(crate) struct MemberProbe {
     pub(crate) copy: Option<LocalPath>,
 }
 
-/// An archive's member that is a file: its name, its first bytes and its size.
+/// An archive's member that is a file: its name, its first bytes and the size it declares, which
+/// its extracted copy holds (extraction refuses a member holding more or fewer bytes).
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) struct MemberFile {
     pub(crate) name: String,
@@ -2457,6 +2464,25 @@ mod tests {
         std::fs::write(&path, zip.archive().clone().into_inner().into_inner()).unwrap();
         let error = resolve(&format!("/vsizip/{}/a", path.display())).err().unwrap();
         assert!(matches!(&error, Error::ResourceLimit(m) if m == "zip: 'a' holds more than the 10 bytes it declares"), "{error:?}");
+    }
+
+    /// Catches a member whose bytes end before the size it declares being extracted: the
+    /// allow-list identifies an archive's member by that size (an SRTM tile by its name and size),
+    /// so the copy its readers open must hold it.
+    #[test]
+    fn a_member_holding_fewer_bytes_than_it_declares_is_refused() {
+        for deflated in [false, true] {
+            let (_d, zip) = archive(&[("a", &[b'x'; 4096], deflated)]);
+            // 4,098 bytes declared in both headers, with the CRC of the 4,096 held.
+            let mut bytes = std::fs::read(&zip).unwrap();
+            for (signature, at) in [(b"PK\x03\x04", 22), (b"PK\x01\x02", 24)] {
+                let start = bytes.windows(4).position(|w| w == signature).unwrap();
+                bytes[start + at..start + at + 4].copy_from_slice(&4098u32.to_le_bytes());
+            }
+            std::fs::write(&zip, bytes).unwrap();
+            let error = resolve(&format!("/vsizip/{zip}/a")).err().unwrap();
+            assert!(matches!(&error, Error::InvalidData(m) if m == "zip: 'a' holds 4096 of the 4098 bytes it declares"), "{error:?}");
+        }
     }
 
     /// Seeks inside the buffer read nothing more; `BufReader::seek` reads a buffer at each.
