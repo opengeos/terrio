@@ -14,10 +14,11 @@
 //!   `[{"Model.Struct": {attribute: value}}]`. An element repeated, one structure each, as files in
 //!   use write them, joins into one array.
 //! - A geometry attribute holds a `COORD`, `POLYLINE` or `SURFACE`, directly or wrapped in structures
-//!   that hold nothing else. The first one a class shows is the layer's geometry (Point,
-//!   MultiLineString or MultiPolygon); the others are JSON, where each
-//!   child element name holds an array. Several of one kind in an attribute make a multi-geometry
-//!   (several points a MultiPoint), and different kinds a GeometryCollection.
+//!   that hold nothing else. The first one a class shows supplies the layer's geometry (Point for
+//!   one `COORD`, MultiPoint for several, MultiLineString, MultiPolygon, or GeometryCollection when
+//!   kinds mix); other geometry attributes are kept as JSON, where each child element name holds an
+//!   array. Without the model, `Layer::geom_type` is left unset and features in one layer may mix
+//!   geometry types.
 //!
 //! The file is UTF-8, as the coding requires; another declared encoding is refused.
 //! `CLIPPED` parts are separate lines or polygons, `LINEATTR` is skipped. Refused: `ARC` and other
@@ -32,8 +33,9 @@
 //! coordinates must be finite and a ring must close.
 //!
 //! The whole dataset is held in memory. Input already in memory is limited to 256 MiB. A file read
-//! from its path is not, and that includes the local copy of a remote one: municipal files are over
-//! a gigabyte. A streaming reading (a feature at a time, as `gml_stream.rs`) is the next step.
+//! from its path, including the local copy of a remote one, is not capped by size, only refused up
+//! front when the system cannot grant about three times its size: municipal files are over a
+//! gigabyte. A streaming reading (a feature at a time, as `gml_stream.rs`) is the next step.
 
 use super::xml::{self, Element};
 use crate::vector::open_ring;
@@ -89,12 +91,24 @@ pub(crate) fn looks_like(head: &[u8]) -> bool {
 /// Reads the layers of an XTF file.
 pub(crate) fn read(path: &str) -> Result<Vec<Layer>> {
     let file = std::fs::File::open(path)?;
-    reserve(file.metadata()?.len())?;
-    parse(std::io::BufReader::with_capacity(1 << 20, file))
+    let len = file.metadata()?.len();
+    let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+    // Reject non-XML `.xtf` files (such as Triton sonar rasters) before probing 3x file size, so
+    // a large binary `.xtf` fails with `InvalidData` and remains eligible for the GDAL fallback.
+    let head = reader.fill_buf()?;
+    let start = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
+    if let Some(&first) = start.iter().find(|b| !b.is_ascii_whitespace())
+        && first != b'<'
+    {
+        return Err(invalid("not an XML document"));
+    }
+    reserve(len)?;
+    parse(reader)
 }
 
 /// Reads the layers of an XTF held in memory, which may come from anywhere: it is refused over the
-/// size CityGML's reader accepts. A file read from its path is not limited.
+/// size CityGML's reader accepts. A file read from its path is not capped by size, only by
+/// available memory (`reserve`).
 pub(crate) fn read_bytes(bytes: &[u8]) -> Result<Vec<Layer>> {
     check_size(bytes.len())?;
     reserve(bytes.len() as u64)?;
@@ -216,6 +230,9 @@ fn parse<R: BufRead>(input: R) -> Result<Vec<Layer>> {
             }
             Event::End(_) => {
                 depth = depth.saturating_sub(1);
+                if depth == 1 {
+                    in_data = false;
+                }
                 if in_data && depth >= 3 {
                     let element = open.pop().ok_or_else(|| invalid("unbalanced elements"))?;
                     match open.last_mut() {
@@ -224,11 +241,14 @@ fn parse<R: BufRead>(input: R) -> Result<Vec<Layer>> {
                     }
                 }
             }
-            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => {
-                if let Some(top) = open.last_mut() {
-                    xml::append_text(&mut top.text, &event, true)?;
+            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => match open.last_mut() {
+                Some(top) => xml::append_text(&mut top.text, &event, true)?,
+                // Text between objects is outside the coding: refused, as it is inside one.
+                None if in_data && !matches!(&event, Event::Text(t) if t.as_bytes().iter().all(u8::is_ascii_whitespace)) => {
+                    return Err(invalid("text outside an object"));
                 }
-            }
+                None => {}
+            },
             Event::Eof => {
                 if depth != 0 {
                     return Err(invalid("the file ends inside an element (truncated?)"));
@@ -725,9 +745,16 @@ mod tests {
             r#"<M.T.A TID="1"><G><COORD><C1>0</C1><C2>0</C2><H>1</H></COORD></G></M.T.A>"#,
             r#"<M.T.A TID="1"><G><SURFACE><POLYLINE/></SURFACE></G></M.T.A>"#,
             r#"<M.T.A TID="1"><G><SURFACE><BOUNDARY><COORD/></BOUNDARY></SURFACE></G></M.T.A>"#,
+            r#"junk<M.T.A TID="1"/>"#,
+            r#"<![CDATA[x]]><M.T.A TID="1"/>"#,
+            r#"&amp;<M.T.A TID="1"/>"#,
         ] {
             assert!(parse(data(body).as_bytes()).is_err(), "{body}");
         }
+        let in_datasection = data(r#"<M.T.A TID="1"/>"#).replace("<DATASECTION>", "<DATASECTION>junk");
+        assert!(parse(in_datasection.as_bytes()).is_err(), "text directly inside DATASECTION");
+        let indented = r#"<TRANSFER xmlns="http://www.interlis.ch/INTERLIS2.3"><DATASECTION>  <M.T>  <M.T.A TID="1"/>  </M.T>  </DATASECTION></TRANSFER>"#;
+        assert!(parse(indented.as_bytes()).is_ok(), "whitespace indentation in DATASECTION and basket passes");
         let update = data(r#"<M.T.A TID="1"/>"#).replace("<M.T>", r#"<M.T KIND="UPDATE">"#);
         assert!(parse(update.as_bytes()).is_err());
         let latin1 = format!(r#"<?xml version="1.0" encoding="ISO-8859-1"?>{}"#, data(r#"<M.T.A TID="1"/>"#));
@@ -780,6 +807,16 @@ mod tests {
         assert_eq!(read_bytes(XTF.as_bytes()).unwrap().len(), 2);
         assert!(check_size(super::super::citygml::MAX_INPUT_BYTES).is_ok());
         assert!(matches!(check_size(super::super::citygml::MAX_INPUT_BYTES + 1), Err(Error::ResourceLimit(_))));
+    }
+
+    #[test]
+    fn xtf_non_xml_file_fails_as_invalid_data() {
+        let file = std::env::temp_dir().join(format!("terrio-interlis-sonar-{}.xtf", std::process::id()));
+        // Triton sonar XTF header starts with FileFormat = 123 (0x7B), not XML `<`.
+        std::fs::write(&file, [0x7b, 0x00, 0x00, 0x00]).unwrap();
+        let err = read(file.to_str().unwrap()).unwrap_err();
+        std::fs::remove_file(&file).unwrap();
+        assert!(matches!(err, Error::InvalidData(_)), "expected InvalidData, got {err:?}");
     }
 
     #[test]

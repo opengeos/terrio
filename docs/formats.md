@@ -1158,16 +1158,18 @@ Each class or association is a layer named `Topic.Class`, with `TID` first.
 Simple values are text; a reference is the identifier, or an object when it has a
 `BID`, an `ORDER_POS` or association attributes; structures, `BAG` and `LIST`
 are always a JSON array of `{"Model.Struct": {...}}`. The first geometry
-attribute of a class is the layer's geometry (Point, MultiLineString or
-MultiPolygon; MultiPoint or GeometryCollection when the attribute holds several
-points or different kinds), and the layers have no CRS. `ARC`
+attribute of a class supplies the layer's geometry (Point for one `COORD`,
+MultiPoint for several, MultiLineString, MultiPolygon, or GeometryCollection
+when kinds mix); without the model, layers have no declared geometry type
+(features in one layer may mix types) and no CRS. `ARC`
 segments, `XMLBLBOX`, one-dimensional coordinates and incremental transfers are
 errors. Model validation is not done.
 
 A file is held in memory whole. Input already in memory is limited to 256 MiB; a
-file read from its path, including the local copy of a remote one, has no limit,
-because municipal exchange files exceed 1 GB (about 3.3 GB of memory for
-1.26 GB). Don't open files from untrusted sources without a memory limit.
+file read from its path, including the local copy of a remote one, is not capped
+by size, but is refused up front when the system cannot grant about three times
+its size, because municipal exchange files exceed 1 GB (about 3.3 GB of memory
+for 1.26 GB). Don't open files from untrusted sources without a memory limit.
 
 ### CityGML
 
