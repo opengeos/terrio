@@ -1325,13 +1325,12 @@ struct GdalMetadataSpec {
     dataset_items: Vec<(String, String)>,
     bands: Vec<crate::BandMetadata>,
     domains: Vec<MetadataDomain>,
-    drop_default_band_items: bool,
     image_structure: Vec<(String, String)>,
 }
 
 impl GdalMetadataSpec {
     fn xml(&self) -> Option<String> {
-        gdal_metadata_xml(&self.dataset_items, &self.bands, &self.domains, (false, self.drop_default_band_items), &self.image_structure)
+        gdal_metadata_xml(&self.dataset_items, &self.bands, &self.domains, (false, false), &self.image_structure)
     }
 
     fn apply_statistics(&mut self, band_stats: &[Vec<(String, String)>]) {
@@ -1799,11 +1798,6 @@ fn prepare(raster: &Raster, opts: &TiffOptions) -> Result<Prepared> {
     if !reports.is_empty() {
         // Update GDAL_METADATA with each band's area-matched report (replacing an earlier report
         // the source carried), preserving any computed statistics already added above.
-        if meta.drop_default_band_items {
-            // Filter inherited items before adding reports produced by this write.
-            meta.bands.iter_mut().for_each(|b| b.items.clear());
-            meta.drop_default_band_items = false;
-        }
         meta.bands.resize(raster.bands.max(meta.bands.len()), crate::BandMetadata::default());
         for (b, report) in meta.bands.iter_mut().zip(&reports) {
             let items = report.items();
@@ -2721,7 +2715,11 @@ fn geo_tags(
             if b.color_interp.as_deref().is_some_and(|c| ignored(i, c)) {
                 b.color_interp = None;
             }
-            if opts.cog && opts.statistics == CogStatistics::No {
+            if opts.drop_default_items.1 {
+                // Drop inherited source band default-domain items up front so items computed by
+                // this write (such as `STATISTICS=YES` or overview reports) are still emitted.
+                b.items.clear();
+            } else if opts.cog && opts.statistics == CogStatistics::No {
                 b.items.retain(|(k, _)| !k.starts_with("STATISTICS_"));
             }
             b
@@ -2742,13 +2740,7 @@ fn geo_tags(
     } else {
         dataset_items(r, opts).into_owned()
     };
-    let meta = GdalMetadataSpec {
-        dataset_items: items,
-        bands,
-        domains: opts.domains.clone(),
-        drop_default_band_items: opts.drop_default_items.1,
-        image_structure: image_structure.to_vec(),
-    };
+    let meta = GdalMetadataSpec { dataset_items: items, bands, domains: opts.domains.clone(), image_structure: image_structure.to_vec() };
     if let Some(xml) = meta.xml() {
         tags.push((42112, Value::Ascii(xml)));
     }
@@ -4319,13 +4311,6 @@ impl CogBuild {
     }
 }
 
-/// A COG written a few rows at a time, from the top, so that the raster is never held whole. Each
-/// level (the full resolution, then the overviews down to one that fits in a tile) compresses its
-/// rows of tiles as they are complete, into a temporary file, and keeps the rows the next level's
-/// next blocks are resampled from, computing them as GDAL does once their rows are in (as
-/// [`write`] computes them from the whole raster). Once the last row is in, the file is laid out as
-/// [`write`] lays it out: the IFDs, then the levels' tiles from the smallest overview, copied from
-/// the temporary files. The file is byte for byte the same.
 /// Streaming per-band statistics accumulated during [`CogWriter::push`] for `STATISTICS=YES`,
 /// serialized into tag `42112` (`GDAL_METADATA`) in [`CogWriter::finish`].
 struct CogStatsState {
@@ -4334,6 +4319,13 @@ struct CogStatsState {
     meta: GdalMetadataSpec,
 }
 
+/// A COG written a few rows at a time, from the top, so that the raster is never held whole. Each
+/// level (the full resolution, then the overviews down to one that fits in a tile) compresses its
+/// rows of tiles as they are complete, into a temporary file, and keeps the rows the next level's
+/// next blocks are resampled from, computing them as GDAL does once their rows are in (as
+/// [`write`] computes them from the whole raster). Once the last row is in, the file is laid out as
+/// [`write`] lays it out: the IFDs, then the levels' tiles from the smallest overview, copied from
+/// the temporary files. The file is byte for byte the same.
 pub(crate) struct CogWriter {
     file: std::io::BufWriter<Rewrite>,
     bands: usize,

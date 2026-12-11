@@ -249,6 +249,32 @@ fn cog_statistics_no_strips_and_auto_preserves_existing_items() {
     assert!(!yes_items.contains_key("STATISTICS_APPROXIMATE"));
     assert_eq!(yes_items.get("STATISTICS_MINIMUM").map(String::as_str), Some("0"));
     assert_eq!(yes_items.get("STATISTICS_MAXIMUM").map(String::as_str), Some("4095"));
+
+    // STATISTICS=YES still emits computed statistics when COPY_SRC_MDD=NO or SRC_MDD drops
+    // inherited source band items (both whole-raster and streaming CogWriter).
+    for (tag, co) in [
+        ("copy_mdd_no", &[("STATISTICS", "YES"), ("COPY_SRC_MDD", "NO")][..]),
+        ("src_mdd_other", &[("STATISTICS", "YES"), ("SRC_MDD", "OTHER")][..]),
+    ] {
+        let whole = dir.path().join(format!("{tag}_whole.tif")).to_string_lossy().into_owned();
+        let stream = dir.path().join(format!("{tag}_stream.tif")).to_string_lossy().into_owned();
+        let opts = cog_options(co);
+        terrio::write_raster_dataset(&ds, &whole, &opts).unwrap();
+
+        let mut writer = GeoTiffWriter::create(&stream, &ds, &opts).unwrap();
+        writer.write_rows(&ds.raster.data, 64, None).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(std::fs::read(&whole).unwrap(), std::fs::read(&stream).unwrap());
+
+        let items = band_all_items(&whole, 1);
+        assert!(!items.contains_key("OTHER_TAG"), "{tag} should drop inherited band items");
+        assert!(!items.contains_key("STATISTICS_APPROXIMATE"));
+        assert_eq!(items.get("STATISTICS_MINIMUM").map(String::as_str), Some("0"));
+        assert_eq!(items.get("STATISTICS_MAXIMUM").map(String::as_str), Some("4095"));
+        assert_eq!(items.get("STATISTICS_MEAN").map(String::as_str), Some("2047.5"));
+        assert_eq!(items.get("STATISTICS_STDDEV").map(String::as_str), Some("1182.4133160617"));
+        assert_eq!(items.get("STATISTICS_VALID_PERCENT").map(String::as_str), Some("100"));
+    }
 }
 
 #[test]
