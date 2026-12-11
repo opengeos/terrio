@@ -121,13 +121,17 @@ as a 404 or a 503 for the four, any status but 404 and 403 for the `.prj` and `.
 of the read fails, the files are downloaded exactly as for any shapefile, whatever the read had
 fetched.
 
-A FlatGeobuf file at a URL whose file name ends in `.fgb`, converted by `terrio convert` or
-`terrio.convert` to an output written as a stream, is downloaded once without its spatial index
-(its first bytes, then its features in one request) to a temporary file, which the conversion
-reads a chunk of features at a time; `--spat` filters the features as they are read. A library
-read given a spatial filter (`VectorOpenOptions::spatial_filter`) reads the index by range requests
-and fetches only the features found; without a spatial filter, `terrio.open_stream` and
-`terrio.open_vector` of a FlatGeobuf URL download the whole file first.
+A FlatGeobuf file at a URL whose file name ends in `.fgb` (not a feature service's request),
+converted by `terrio convert` or `terrio.convert` to an output written as a stream, or opened by
+`terrio.open_stream` without a bbox, is downloaded without its spatial index (its first bytes,
+then its features in one request) to a temporary file, which the conversion or the stream reads a
+chunk of features at a time; `--spat` filters the features as they are read. A conversion
+downloads it once. A stream whose Arrow schema depends on the values (a geometry encoding other
+than WKB, or date fields) opens the URL twice, once to profile the layer, each time from a copy
+of its own. A read given a spatial filter
+(`VectorOpenOptions::spatial_filter`, the `bbox` of `terrio.open_stream` and `terrio.open_vector`)
+reads the index by range requests and fetches only the features found; without one,
+`terrio.open_vector` of a FlatGeobuf URL downloads the whole file first.
 
 A GeoJSON, GeoJSON text sequence or CSV file at a URL (or in S3) whose file name ends in
 `.geojson`, `.geojsonl`, `.geojsons`, `.geojsonseq`, `.csv` or `.tsv` (a query string aside) is
