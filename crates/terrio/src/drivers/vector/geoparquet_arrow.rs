@@ -1194,13 +1194,76 @@ mod tests {
         .unwrap();
         let ids: Vec<i64> = got.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
         assert_eq!(ids, (0..n).collect::<Vec<_>>());
-        // The footer's 4 requests, then those of each announcement, twice the bytes of the last
+        // The open's 2 requests, then those of each announcement, twice the bytes of the last
         // from the first window's: 6 to 11 announcements for 1024 row groups (32 threads to 1),
-        // 11 to 15 requests in all from 32 threads to 1 (a long run is split in pieces). One
-        // announcement a window would make 4 + 1024 / threads requests (36 with 32 threads, 260
+        // 9 to 13 requests in all from 32 threads to 1 (a long run is split in pieces). One
+        // announcement a window would make 2 + 1024 / threads requests (34 with 32 threads, 258
         // with 4).
         let requests = seen.lock().unwrap().len();
         assert!(requests <= 20, "{requests} requests");
+    }
+
+    /// A remote file's open takes two requests, its first bytes and then its last 512 KiB, when
+    /// its footer and page index fit in them: not one more request for the footer's metadata and
+    /// another for the page index, each waiting for the one before.
+    #[cfg(remote)]
+    #[test]
+    fn a_remote_open_fetches_the_footer_and_page_index_in_one_request() {
+        use crate::arrow::{GeoParquetReadOptions, open_geoparquet};
+        use arrow_array::{BinaryArray, Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use std::sync::Arc;
+        // 512 row groups of 8 points with 600 bytes of text each: a footer of several 64 KiB
+        // blocks and a page index before it, both in the last 512 KiB of the file
+        let n = 4096;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("text", DataType::Utf8, false),
+            Field::new("geometry", DataType::Binary, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..n)),
+                Arc::new(StringArray::from_iter_values((0..n).map(|i| format!("{i:0>600}")))),
+                Arc::new(BinaryArray::from_iter_values((0..n).map(|i| Geometry::point(i as f64, 0.0).to_wkb()))),
+            ],
+        )
+        .unwrap();
+        let geo = serde_json::json!({"version": "1.1.0", "primary_column": "geometry", "columns": {"geometry": {"encoding": "WKB"}}});
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(8))
+            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]))
+            .build();
+        let mut data = Vec::new();
+        let mut w = parquet::arrow::ArrowWriter::try_new(&mut data, schema, Some(props)).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let meta = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(data.clone()))
+            .unwrap()
+            .metadata()
+            .clone();
+        let footer = u32::from_le_bytes(data[data.len() - 8..data.len() - 4].try_into().unwrap()) as usize;
+        let index = meta
+            .row_groups()
+            .iter()
+            .flat_map(|g| g.columns())
+            .flat_map(|c| [c.column_index_offset(), c.offset_index_offset()])
+            .flatten()
+            .min()
+            .unwrap() as usize;
+        let len = data.len();
+        assert!(footer > 65536 && len - index > footer + 65536 && len - index < 512 << 10, "footer {footer}, index at {index} of {len}");
+
+        let (base, seen) = crate::http::test_server(data);
+        let options = [("TERRIO_HTTP_BLOCK_SIZE", "65536"), ("TERRIO_HTTP_CACHE_SIZE", "67108864")];
+        let batches = crate::config::with_options(&options, || {
+            open_geoparquet(&format!("{base}/many_groups.parquet"), &GeoParquetReadOptions::default())
+        })
+        .unwrap();
+        assert_eq!(batches.schema.fields().len(), 3);
+        let tail = len - (512 << 10);
+        assert_eq!(*seen.lock().unwrap(), [Some("bytes=0-16383".to_string()), Some(format!("bytes={}-{}", tail / 65536 * 65536, len - 1))]);
     }
 
     /// Column chunk lengths and decoded sizes from a footer that overflow when summed saturate,

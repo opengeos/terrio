@@ -324,14 +324,25 @@ fn parse_source<R: parquet::file::reader::ChunkReader + 'static>(
     ParquetStream::open(open, name, row_groups, bbox, 65536, prefetch, None)?.read_all()
 }
 
-/// Opens a remote file to be read by range requests, and the prefetcher that announces the byte
-/// ranges of the row groups to its block cache ahead of the windows that decode them, at most
-/// half the cache at a time (see [`GroupWindows::next`]).
+/// The bytes at the end of a remote file its open fetches in one request once it knows the file's
+/// length: 512 KiB, DataFusion's default `metadata_size_hint`, or 8 blocks when blocks are smaller
+/// than 64 KiB. They hold the footer's last 8 bytes, its metadata and, before them, the page
+/// index, which would otherwise take a request each, one after another.
+#[cfg(remote)]
+const REMOTE_FOOTER_BYTES: u64 = 512 << 10;
+
+/// Opens a remote file to be read by range requests, its footer fetched with the open (see
+/// [`REMOTE_FOOTER_BYTES`]), and the prefetcher that announces the byte ranges of the row groups
+/// to its block cache ahead of the windows that decode them, at most half the cache at a time
+/// (see [`GroupWindows::next`]).
 #[cfg(remote)]
 pub(crate) fn open_remote_file(remote: &crate::http::Remote) -> Result<(crate::http::RangeReader, Prefetcher)> {
     let options = crate::http::HttpOptions::from_env();
     let budget = (options.cache_size / 2).max(1);
+    let footer = REMOTE_FOOTER_BYTES.min(options.block_size.saturating_mul(8));
     let file = crate::http::RangeReader::open_with(remote, options)?;
+    let tail = file.len().min(footer);
+    file.prefetch(&[(file.len() - tail, tail)])?;
     let prefetcher = file.clone();
     let prefetch: Prefetcher = (Box::new(move |ranges: &[(u64, u64)]| Ok(prefetcher.prefetch(ranges)?)), budget);
     Ok((file, prefetch))
@@ -2238,8 +2249,9 @@ mod tests {
     }
 
     /// `-nlt NONE` on a remote GeoParquet file, in a conversion and in an SQL query, fetches no
-    /// geometry column chunk, and the outputs have no geometry. Without it, a query keeps the
-    /// geometry it does not name, as GDAL's OGR SQL does, and fetches only the columns it names.
+    /// geometry column chunk, except bytes the open's footer read covers, and the outputs have no
+    /// geometry. Without it, a query keeps the geometry it does not name, as GDAL's OGR SQL does,
+    /// and fetches only the columns it names.
     #[cfg(remote)]
     #[test]
     fn dropped_geometry_is_not_fetched_remotely() {
@@ -2275,8 +2287,12 @@ mod tests {
         let geometry_bytes: u64 = geometry.iter().map(|r| r.1).sum();
         assert!(geometry_bytes * 2 > size, "the geometry is most of the file: {geometry_bytes} of {size}");
         let (base, seen) = crate::http::test_server(bytes);
+        // The `TERRIO_HTTP_BLOCK_SIZE` the reads below set.
         let block = 4096;
-        // The bytes requests since `before` read, and those of them in geometry column chunks.
+        // The open fetches the file's last 8 blocks with its footer, whatever they hold.
+        let footer_read = (size - 8 * block) / block * block;
+        // The bytes requests since `before` read, and those of them in geometry column chunks
+        // before the open's footer read.
         let fetched = |before: usize| -> (u64, u64) {
             let requests = seen.lock().unwrap();
             let ranges: Vec<(u64, u64)> = requests[before..]
@@ -2289,7 +2305,9 @@ mod tests {
             let total = ranges.iter().map(|&(a, b)| b - a + 1).sum();
             let in_geometry = ranges
                 .iter()
-                .flat_map(|&(a, b)| geometry.iter().map(move |&(start, len)| (b + 1).min(start + len).saturating_sub(a.max(start))))
+                .flat_map(|&(a, b)| {
+                    geometry.iter().map(move |&(start, len)| (b + 1).min(start + len).min(footer_read).saturating_sub(a.max(start)))
+                })
                 .sum();
             (total, in_geometry)
         };
