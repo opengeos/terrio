@@ -407,6 +407,10 @@ name = "remote_zarr"
 path = "tests/remote_zarr.rs"
 
 [[test]]
+name = "shapefile_remote"
+path = "tests/shapefile_remote.rs"
+
+[[test]]
 name = "shapefile_archive"
 path = "tests/shapefile_archive.rs"
 

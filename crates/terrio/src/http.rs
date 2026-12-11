@@ -1025,7 +1025,7 @@ impl Client {
                         }
                         _ => "",
                     };
-                    return Err(Error::Http(format!("{}: status {status}{hint}", redact(&url))));
+                    return Err(status_error(&url, status, hint));
                 }
             }
         }
@@ -1825,6 +1825,18 @@ fn retry_warning(code: u16, url: &str, delay: Duration, attempt: u32) {
     if warnings.len() < RETRY_WARNINGS_MAX {
         warnings.push(message);
     }
+}
+
+/// The error of a request answered with an unaccepted `status`: `<url>: status <n><hint>`.
+fn status_error(url: &str, status: u16, hint: &str) -> Error {
+    Error::Http(format!("{}: status {status}{hint}", redact(url)))
+}
+
+/// The HTTP status a request's error reports (see [`status_error`]); `None` for any other error.
+pub(crate) fn error_status(error: &Error) -> Option<u16> {
+    let Error::Http(message) = error else { return None };
+    let (_, status) = message.rsplit_once(": status ")?;
+    status.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
 /// Whether a request error is worth retrying.
@@ -4088,6 +4100,15 @@ pub(crate) fn test_routes_with(make_routes: impl FnOnce(&str) -> Vec<TestRoute>)
 pub(crate) mod tests {
     use super::*;
     use crate::vsi::listing::{xml_elements, xml_unescape};
+
+    #[test]
+    fn the_status_of_a_failed_request_is_read_from_its_error() {
+        let (base, _) = test_routes(vec![("/found".into(), 503, Vec::new(), vec![b'x'; 10])]);
+        let missing = RangeReader::open(&Remote::Url(format!("{base}/missing.dbf"))).unwrap_err();
+        assert_eq!(error_status(&missing), Some(404), "{missing}");
+        assert_eq!(error_status(&Error::Http("no status here".into())), None);
+        assert_eq!(error_status(&Error::InvalidData("x: status 404".into())), None);
+    }
 
     #[test]
     fn tls_failures_keep_their_own_error_variant() {

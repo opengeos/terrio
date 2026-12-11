@@ -619,7 +619,7 @@ impl Location {
 
     /// The same location with another extension (for sidecar files).
     #[cfg(remote)]
-    fn with_extension(&self, ext: &str) -> Option<Location> {
+    pub(crate) fn with_extension(&self, ext: &str) -> Option<Location> {
         let swap = |s: &str| {
             let (path, query) = s.split_once('?').map_or((s, None), |(p, q)| (p, Some(q)));
             let dot = path.rfind('.').filter(|&i| !path[i..].contains('/'))?;
@@ -634,7 +634,7 @@ impl Location {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn download_file_name(name: &str) -> String {
+pub(crate) fn download_file_name(name: &str) -> String {
     // URI paths and object keys use '/', but their last component may still contain
     // Windows roots, drive-relative paths, separators, devices, or alternate streams.
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();

@@ -83,6 +83,8 @@ pub mod osm;
 pub(crate) mod profile;
 pub(crate) mod projjson;
 pub mod shapefile;
+#[cfg(remote)]
+pub(crate) mod shapefile_remote;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 mod stored_crs;
