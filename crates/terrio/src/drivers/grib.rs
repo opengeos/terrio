@@ -300,16 +300,17 @@ fn decode_band(b: &Band, i: usize, file_len: usize) -> Result<Decoded> {
 /// and remote ones by range. `None` when `path` is not a GRIB file.
 pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     use crate::vfs::Location;
-    let lower = path.to_ascii_lowercase();
-    let lower = lower.split(['?', '#']).next().unwrap_or_default();
-    let by_extension = RasterDriver::for_extension(lower);
     let location = Location::parse(path);
+    let by_extension = RasterDriver::for_extension(&location.file_name());
     let grib = match &location {
         Location::Local(p) => by_extension == Some(RasterDriver::GRIB) || (by_extension.is_none() && p.is_file() && is_grib(p)),
         // A remote file without a raster extension (NOAA's `gfs.t00z.pgrb2.1p00.f000`) by its
         // first bytes, so that it is read by range as a named one is, not downloaded whole.
         Location::Url(_) | Location::S3 { .. } => {
             by_extension == Some(RasterDriver::GRIB) || (by_extension.is_none() && crate::formats::remote_is_grib(&location))
+        }
+        Location::Subfile { .. } => {
+            by_extension == Some(RasterDriver::GRIB) || (by_extension.is_none() && crate::formats::subfile_is_grib(&location))
         }
         _ => by_extension == Some(RasterDriver::GRIB),
     };
@@ -322,10 +323,31 @@ pub(crate) fn open_lazy(path: &str) -> Option<Result<crate::LazyRaster>> {
     {
         return Some(Err(e));
     }
+    #[cfg(not(target_family = "wasm"))]
+    if matches!(location, Location::Subfile { .. }) {
+        let (base, offset, length) = match location.flatten_subfile() {
+            Ok(parts) => parts,
+            Err(e) => return Some(Err(e)),
+        };
+        #[cfg(remote)]
+        if let Some(remote) = base.remote() {
+            return Some(remote::open_subfile(&remote, offset, length).map_err(|e| match e {
+                Error::InvalidData(m) => Error::InvalidData(format!("{}: {m}", crate::vsi::redact_diagnostic_location(path))),
+                e => e,
+            }));
+        }
+        if let Location::Local(p) = base {
+            if let Err(e) = crate::vfs::check_local_not_invalid_vsi(p) {
+                return Some(Err(e));
+            }
+            return Some(local::open_subfile(p, offset, length));
+        }
+        return Some(crate::vfs::resolve(path).and_then(local::open));
+    }
     #[cfg(remote)]
     if let Some(remote) = location.remote().filter(|_| matches!(location, Location::Url(_) | Location::S3 { .. })) {
         return Some(remote::open(&remote).map_err(|e| match e {
-            Error::InvalidData(m) => Error::InvalidData(format!("{path}: {m}")),
+            Error::InvalidData(m) => Error::InvalidData(format!("{}: {m}", crate::vsi::redact_diagnostic_location(path))),
             e => e,
         }));
     }

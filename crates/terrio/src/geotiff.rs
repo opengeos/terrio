@@ -927,9 +927,12 @@ fn c_strtoull(s: &str) -> u64 {
 
 /// Independent cursors sharing one open file identity, including after a rename/unlink.
 /// Positioned reads avoid the shared kernel offset of `File::try_clone` on Unix/Windows.
+/// Optionally bounded to a byte range `[base, base + limit)` for `/vsisubfile/` reads.
 #[derive(Clone)]
 pub(crate) struct FileCursor {
     file: std::sync::Arc<std::fs::File>,
+    base: u64,
+    limit: Option<u64>,
     pos: u64,
     #[cfg(not(any(unix, windows)))]
     lock: std::sync::Arc<std::sync::Mutex<()>>,
@@ -939,28 +942,70 @@ impl FileCursor {
     pub(crate) fn new(file: std::fs::File) -> Self {
         Self {
             file: std::sync::Arc::new(file),
+            base: 0,
+            limit: None,
             pos: 0,
             #[cfg(not(any(unix, windows)))]
             lock: Default::default(),
         }
     }
 
+    /// A cursor bounded to `[offset, offset + effective_len)` of `file`, matching GDAL 3.13.3's
+    /// `/vsisubfile/` bounds: an `offset` past the end of the file is refused; a `length` extending
+    /// past EOF is clamped to the remaining bytes.
+    pub(crate) fn new_subfile(file: std::fs::File, offset: u64, length: Option<u64>) -> crate::Result<Self> {
+        let total = file.metadata()?.len();
+        if offset > total {
+            return Err(crate::Error::InvalidArgument(format!("subfile offset {offset} is past the end of the file ({total} bytes)")));
+        }
+        let avail = total - offset;
+        let effective = match length {
+            Some(len) if len > 0 => len.min(avail),
+            _ => avail,
+        };
+        Ok(Self {
+            file: std::sync::Arc::new(file),
+            base: offset,
+            limit: Some(effective),
+            pos: 0,
+            #[cfg(not(any(unix, windows)))]
+            lock: Default::default(),
+        })
+    }
+
     pub(crate) fn len(&self) -> std::io::Result<u64> {
-        Ok(self.file.metadata()?.len())
+        match self.limit {
+            Some(limit) => Ok(limit),
+            None => Ok(self.file.metadata()?.len()),
+        }
     }
 }
 
 impl Read for FileCursor {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let buf = if let Some(limit) = self.limit {
+            if self.pos >= limit {
+                return Ok(0);
+            }
+            let remaining = (limit - self.pos).min(buf.len() as u64) as usize;
+            &mut buf[..remaining]
+        } else {
+            buf
+        };
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let file_pos =
+            self.base.checked_add(self.pos).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "file offset overflow"))?;
         #[cfg(unix)]
-        let n = std::os::unix::fs::FileExt::read_at(&*self.file, buf, self.pos)?;
+        let n = std::os::unix::fs::FileExt::read_at(&*self.file, buf, file_pos)?;
         #[cfg(windows)]
-        let n = std::os::windows::fs::FileExt::seek_read(&*self.file, buf, self.pos)?;
+        let n = std::os::windows::fs::FileExt::seek_read(&*self.file, buf, file_pos)?;
         #[cfg(not(any(unix, windows)))]
         let n = {
             let _guard = self.lock.lock().map_err(|_| std::io::Error::other("file cursor lock poisoned"))?;
             let mut file = &*self.file;
-            file.seek(SeekFrom::Start(self.pos))?;
+            file.seek(SeekFrom::Start(file_pos))?;
             file.read(buf)?
         };
         self.pos += n as u64;

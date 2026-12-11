@@ -351,13 +351,9 @@ fn post_request(source: &str) -> Request {
     Request { url: url.to_string(), body: Some(Value::Object(body)), headers: Vec::new() }
 }
 
-/// Whether a location is on the local file system: a local path, or a zip archive held in one.
+/// Whether a location is on the local file system: a local path, or an archive or subfile held in one.
 fn local_backed(loc: &crate::vfs::Location) -> bool {
-    match loc {
-        crate::vfs::Location::Local(_) => true,
-        crate::vfs::Location::Zip { archive, .. } => local_backed(archive),
-        _ => false,
-    }
+    loc.is_local_backed()
 }
 
 /// Whether `href`, resolved from a document at `doc_loc`, names local files although the document
@@ -707,14 +703,8 @@ fn same_http_asset_origin(document: &str, href: &str) -> bool {
     if cloud.0 || cloud.1 || cloud.2 {
         return false;
     }
-    fn backing(location: &crate::vfs::Location) -> &crate::vfs::Location {
-        match location {
-            crate::vfs::Location::Zip { archive, .. } => backing(archive),
-            other => other,
-        }
-    }
     let (document, asset) = (crate::vfs::Location::parse(document), crate::vfs::Location::parse(href));
-    match (backing(&document), backing(&asset)) {
+    match (document.backing(), asset.backing()) {
         (crate::vfs::Location::Url(from), crate::vfs::Location::Url(to)) => {
             #[cfg(remote)]
             let (from, to) = (
@@ -729,8 +719,14 @@ fn same_http_asset_origin(document: &str, href: &str) -> bool {
 
 fn cloud_aliases(href: &str) -> (bool, bool, bool) {
     let mut provider = href;
-    while let Some(rest) = provider.strip_prefix("/vsizip/") {
-        provider = rest.strip_prefix('{').unwrap_or(rest);
+    loop {
+        if let Some(rest) = provider.strip_prefix("/vsizip/") {
+            provider = rest.strip_prefix('{').unwrap_or(rest);
+        } else if let Some((_, target)) = provider.strip_prefix("/vsisubfile/").and_then(|r| r.split_once(',')) {
+            provider = target;
+        } else {
+            break;
+        }
     }
     #[cfg(remote)]
     let marked_azure = provider.starts_with(crate::http::azure_bearer_prefix());
@@ -748,14 +744,8 @@ fn cloud_aliases(href: &str) -> (bool, bool, bool) {
 fn asset_uses_credentials_with_origin(doc_loc: &str, href: &str, same_origin_allowed: bool) -> bool {
     let href = asset_location(href);
     use crate::vfs::Location;
-    fn backing(location: &Location) -> &Location {
-        match location {
-            Location::Zip { archive, .. } => backing(archive),
-            other => other,
-        }
-    }
     let location = Location::parse(href);
-    let object = backing(&location);
+    let object = location.backing();
     let aliases = cloud_aliases(href);
     let s3 = matches!(object, Location::S3 { .. }) || aliases.0;
     let (gs, az) = (aliases.1, aliases.2);

@@ -688,6 +688,7 @@ pub(crate) fn source_input_paths(path: &str) -> Result<Vec<String>> {
                 }
             }
             crate::vfs::Location::Zip { archive, .. } => local_files(archive, paths),
+            crate::vfs::Location::Subfile { source, .. } => local_files(source, paths),
             _ => {}
         }
     }

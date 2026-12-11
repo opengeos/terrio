@@ -4157,14 +4157,15 @@ def _remove_memory_file_dir(path: str, pid: int) -> None:
 def _extension_from_signature(data: bytes) -> str:
     """The extension of a `MemoryFile` given bytes without a file name or an extension.
 
-    PNG, JPEG and WebP bytes named `.tif` are read by the GeoTIFF reader, which refuses them: bytes
-    starting with the signature of one of these formats are named for it, any others `.tif`.
+    Bytes starting with the signature of PNG, JPEG, WebP, JPEG 2000 or GRIB (including a GRIB
+    message after a WMO bulletin header in the first 1,024 bytes) are named for their format so
+    readers do not treat them as TIFF; any others default to `.tif`.
 
     Args:
         data: The bytes.
 
     Returns:
-        str: `.png`, `.jpg`, `.webp` or `.tif`.
+        str: `.png`, `.jpg`, `.webp`, `.jp2`, `.grib2` or `.tif`.
     """
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return ".png"
@@ -4172,6 +4173,16 @@ def _extension_from_signature(data: bytes) -> str:
         return ".jpg"
     if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
         return ".webp"
+    if data.startswith(b"\x00\x00\x00\x0cjP  \r\n\x87\n") or data.startswith(b"\xff\x4f\xff\x51"):
+        return ".jp2"
+    if data.startswith(b"GRIB"):
+        return ".grib2"
+    head = data[:1024]
+    pos = head.find(b"GRIB")
+    while pos != -1 and pos + 8 <= len(head):
+        if head[pos + 7] in (1, 2):
+            return ".grib2"
+        pos = head.find(b"GRIB", pos + 1)
     return ".tif"
 
 
@@ -4205,8 +4216,8 @@ class MemoryFile:
             dirname: Unused.
             filename: The file's name (its extension tells the format).
             ext: The extension when no file name is given. By default, the extension of the
-                format the bytes start with: `.png`, `.jpg` or `.webp` for PNG, JPEG or WebP
-                bytes, and `.tif` for any other bytes or none.
+                format the bytes start with: `.png`, `.jpg`, `.webp`, `.jp2` or `.grib2` for PNG,
+                JPEG, WebP, JPEG 2000 or GRIB bytes, and `.tif` for any other bytes or none.
         """
         if file_or_bytes is not None and hasattr(file_or_bytes, "read"):
             file_or_bytes = file_or_bytes.read()

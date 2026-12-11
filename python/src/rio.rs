@@ -228,6 +228,33 @@ fn tags_of(path: &str) -> terrio::Result<Option<Ifds>> {
         Location::Local(_) => None,
         #[cfg(target_arch = "wasm32")]
         Location::Url(_) | Location::S3 { .. } => None,
+        Location::Subfile { .. } => {
+            let (base, offset, length) = loc.flatten_subfile()?;
+            match base {
+                #[cfg(not(target_arch = "wasm32"))]
+                Location::Url(_) | Location::S3 { .. } => {
+                    let remote = base.remote().ok_or_else(|| terrio::Error::InvalidArgument(format!("'{path}' is not remote")))?;
+                    let mut r = terrio::http::RangeReader::open_subfile(&remote, offset, length, terrio::http::HttpOptions::from_env())?;
+                    check_tiff(&mut r, path)?;
+                    read_ifds(&mut r)?
+                }
+                #[cfg(not(target_family = "wasm"))]
+                Location::Local(p) if p.is_file() => {
+                    let mut f = terrio::vfs::open_local_subfile(p, offset, length)?;
+                    check_tiff(&mut f, path)?;
+                    read_ifds(&mut f)?
+                }
+                Location::Local(_) => None,
+                #[cfg(target_arch = "wasm32")]
+                Location::Url(_) | Location::S3 { .. } => None,
+                _ => {
+                    let local = terrio::vfs::resolve(path)?;
+                    let mut f = terrio::vfs::NearSeek::new(std::fs::File::open(local.path())?);
+                    check_tiff(&mut f, path)?;
+                    read_ifds(&mut f)?
+                }
+            }
+        }
         _ => {
             let local = terrio::vfs::resolve(path)?;
             let mut f = terrio::vfs::NearSeek::new(std::fs::File::open(local.path())?);

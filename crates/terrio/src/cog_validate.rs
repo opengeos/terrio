@@ -540,6 +540,32 @@ pub fn validate_cog_with_options(path: &str, options: &CogValidationOptions) -> 
                 validate_reader(&mut std::io::BufReader::new(file), path, sidecar, options, true).map_err(named)
             }
         }
+        #[cfg(not(target_family = "wasm"))]
+        Location::Subfile { .. } => {
+            let (base, offset, length) = loc.flatten_subfile()?;
+            match base {
+                #[cfg(remote)]
+                Location::Url(_) | Location::S3 { .. } => {
+                    let remote = base.remote().ok_or_else(|| Error::InvalidArgument(format!("'{path}' is not remote")))?;
+                    validate_reader(
+                        &mut crate::http::RangeReader::open_subfile(&remote, offset, length, crate::http::HttpOptions::from_env())?,
+                        path,
+                        None,
+                        options,
+                        false,
+                    )
+                }
+                Location::Local(p) => {
+                    crate::vfs::check_local_not_invalid_vsi(p)?;
+                    let mut cursor = crate::geotiff::FileCursor::new_subfile(std::fs::File::open(p)?, offset, length)?;
+                    validate_reader(&mut std::io::BufReader::new(&mut cursor), path, None, options, false)
+                }
+                _ => {
+                    let local = crate::vfs::resolve(path)?;
+                    validate_reader(&mut std::io::BufReader::new(std::fs::File::open(local.path())?), path, None, options, false)
+                }
+            }
+        }
         _ => {
             let local = crate::vfs::resolve(path)?;
             validate_reader(&mut std::io::BufReader::new(std::fs::File::open(local.path())?), path, None, options, false)
@@ -554,13 +580,38 @@ pub fn validate_cog_with_options(path: &str, options: &CogValidationOptions) -> 
 ///
 /// Only the headers and offset arrays are read.
 pub fn gdal_infers_cog_layout(path: &str) -> Result<bool> {
-    let tiff = match Location::parse(path) {
+    let loc = Location::parse(path);
+    let tiff = match &loc {
         #[cfg(remote)]
-        loc @ (Location::Url(_) | Location::S3 { .. }) => {
+        Location::Url(_) | Location::S3 { .. } => {
             let remote = loc.remote().ok_or_else(|| Error::InvalidArgument(format!("'{path}' is not remote")))?;
             read_tiff(&mut crate::http::RangeReader::open(&remote)?, path, false)?
         }
-        Location::Local(p) => read_tiff(&mut std::io::BufReader::new(std::fs::File::open(&p)?), path, false)?,
+        Location::Local(p) => read_tiff(&mut std::io::BufReader::new(std::fs::File::open(p)?), path, false)?,
+        #[cfg(not(target_family = "wasm"))]
+        Location::Subfile { .. } => {
+            let (base, offset, length) = loc.flatten_subfile()?;
+            match base {
+                #[cfg(remote)]
+                Location::Url(_) | Location::S3 { .. } => {
+                    let remote = base.remote().ok_or_else(|| Error::InvalidArgument(format!("'{path}' is not remote")))?;
+                    read_tiff(
+                        &mut crate::http::RangeReader::open_subfile(&remote, offset, length, crate::http::HttpOptions::from_env())?,
+                        path,
+                        false,
+                    )?
+                }
+                Location::Local(p) => {
+                    crate::vfs::check_local_not_invalid_vsi(p)?;
+                    let mut cursor = crate::geotiff::FileCursor::new_subfile(std::fs::File::open(p)?, offset, length)?;
+                    read_tiff(&mut std::io::BufReader::new(&mut cursor), path, false)?
+                }
+                _ => {
+                    let local = crate::vfs::resolve(path)?;
+                    read_tiff(&mut std::io::BufReader::new(std::fs::File::open(local.path())?), path, false)?
+                }
+            }
+        }
         _ => {
             let local = crate::vfs::resolve(path)?;
             read_tiff(&mut std::io::BufReader::new(std::fs::File::open(local.path())?), path, false)?

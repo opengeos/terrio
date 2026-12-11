@@ -19,6 +19,10 @@ fn raw(node: &Node) -> String {
             let prefix = if *kind == ArchiveKind::Zip { "/vsizip/" } else { "/vsitar/" };
             format!("{prefix}{{{}}}/{inner}", raw(archive))
         }
+        Node::Subfile { source, offset, length } => match length {
+            Some(len) => format!("/vsisubfile/{offset}_{len},{}", raw(source)),
+            None => format!("/vsisubfile/{offset},{}", raw(source)),
+        },
         _ => display_node(node),
     }
 }
@@ -39,6 +43,7 @@ pub(crate) fn sibling(path: &str, name: &str) -> Result<String> {
             Node::Url { base: format!("{}/{name}", parent(&base)), query }
         }
         Node::Archive { archive, kind, inner } => Node::Archive { archive, kind, inner: join_key(&parent(&inner), name) },
+        Node::Subfile { .. } => return Err(Error::Unsupported("subfiles have no sibling files".into())),
     };
     Ok(raw(&node))
 }
@@ -56,6 +61,7 @@ pub(crate) fn siblings(path: &str) -> Result<Vec<String>> {
         Node::S3 { bucket, key } => Node::S3 { bucket, key: parent(&key) },
         Node::Url { base, query } => Node::Url { base: parent(&base), query },
         Node::Archive { archive, kind, inner } => Node::Archive { archive, kind, inner: parent(&inner) },
+        Node::Subfile { .. } => return Ok(Vec::new()),
     };
     let directory = raw(&node);
     super::list(&directory, &Default::default())?
@@ -393,7 +399,23 @@ pub(crate) fn prefix(path: &str, size: usize) -> Result<Vec<u8>> {
         }
         #[cfg(remote)]
         Node::S3 { .. } | Node::Url { .. } => Ok(crate::http::read_prefix(&node.remote().unwrap(), size)?.0),
-        Node::Archive { .. } => {
+        Node::Archive { .. } | Node::Subfile { .. } => {
+            if let Node::Subfile { .. } = &node {
+                let (base, offset, length) = node.flatten_subfile()?;
+                match base {
+                    Node::Local(p) => {
+                        let mut cursor = crate::geotiff::FileCursor::new_subfile(std::fs::File::open(p)?, offset, length)?;
+                        let mut bytes = Vec::new();
+                        cursor.by_ref().take(size as u64).read_to_end(&mut bytes)?;
+                        return Ok(bytes);
+                    }
+                    #[cfg(remote)]
+                    Node::S3 { .. } | Node::Url { .. } => {
+                        return Ok(crate::http::subfile_head_and_len(&base.remote().unwrap(), offset, length, size as u64)?.0);
+                    }
+                    _ => {}
+                }
+            }
             struct Prefix {
                 bytes: Vec<u8>,
                 size: usize,
@@ -539,6 +561,44 @@ pub(crate) fn with_seekable<T>(path: &str, operation: impl FnOnce(&mut dyn ReadS
         #[cfg(remote)]
         Node::Url { .. } | Node::S3 { .. } => operation(&mut crate::http::RangeReader::open(&node.remote().unwrap())?),
         Node::Archive { .. } => operation(&mut MemberReader::open(node)?),
+        Node::Subfile { .. } => {
+            let (base, offset, length) = node.flatten_subfile()?;
+            match base {
+                Node::Local(p) => operation(&mut crate::geotiff::FileCursor::new_subfile(std::fs::File::open(p)?, offset, length)?),
+                Node::Mem(k) => {
+                    let bytes = crate::memfs::read_shared(Path::new(k))?;
+                    let total = bytes.as_ref().len() as u64;
+                    if offset > total {
+                        return Err(Error::InvalidArgument(format!("subfile offset {offset} is past the end of '{k}' ({total} bytes)")));
+                    }
+                    let avail = total - offset;
+                    let len = match length {
+                        Some(l) if l > 0 => l.min(avail),
+                        _ => avail,
+                    };
+                    let slice = bytes.as_ref()[offset as usize..(offset + len) as usize].to_vec();
+                    operation(&mut std::io::Cursor::new(slice))
+                }
+                #[cfg(remote)]
+                Node::Url { .. } | Node::S3 { .. } => {
+                    let mut reader = crate::http::RangeReader::open_subfile(
+                        &base.remote().unwrap(),
+                        offset,
+                        length,
+                        crate::http::HttpOptions::from_env(),
+                    )?;
+                    operation(&mut reader)
+                }
+                #[cfg(not(remote))]
+                Node::Url { .. } | Node::S3 { .. } => Err(Error::Unsupported(remote_disabled_message())),
+                Node::Archive { .. } => {
+                    let mut out = Memory::default();
+                    read_subfile(&node, &mut out)?;
+                    operation(&mut std::io::Cursor::new(out.0))
+                }
+                Node::Subfile { .. } => unreachable!("flatten_subfile unwraps nested subfiles"),
+            }
+        }
         #[cfg(not(remote))]
         _ => Err(Error::Unsupported(remote_disabled_message())),
     }
@@ -669,6 +729,7 @@ pub(crate) fn resolve_file(input: &str, reference: &str) -> Result<String> {
             Node::Url { base: format!("{scheme}://{host}/{}", listing::uri_encode(&logical, false)), query }
         }
         Node::Archive { archive, kind, inner } => Node::Archive { archive, kind, inner: joined(&inner, reference)? },
+        Node::Subfile { .. } => return Err(Error::Unsupported("subfiles do not support relative references".into())),
     };
     Ok(raw(&node))
 }

@@ -227,6 +227,13 @@ enum Node {
         kind: ArchiveKind,
         inner: String,
     },
+    /// A byte range `[offset, offset + length)` (or `[offset, EOF)` when `length` is `None`) of
+    /// another node, as GDAL's `/vsisubfile/OFFSET[_LENGTH],PATH` names it.
+    Subfile {
+        source: Box<Node>,
+        offset: u64,
+        length: Option<u64>,
+    },
 }
 
 /// Archive extensions recognized after `/vsizip/` and `/vsitar/`.
@@ -259,6 +266,12 @@ impl Node {
         let shown = listing::redact_url(input);
         if input.trim().is_empty() {
             return Err(Error::InvalidArgument("empty path".into()));
+        }
+        if let Some(rest) = input.strip_prefix("/vsisubfile/") {
+            let (offset, length, target) = crate::vfs::parse_subfile_spec(rest)
+                .map_err(|reason| Error::InvalidArgument(format!("'{shown}' is not a valid /vsisubfile/ location: {reason}")))?;
+            let source = Node::parse(target)?;
+            return Ok(Node::Subfile { source: Box::new(source), offset, length });
         }
         for (prefix, exts) in [("/vsizip/", ZIP_EXTENSIONS), ("/vsitar/", TAR_EXTENSIONS)] {
             let Some(rest) = input.strip_prefix(prefix) else { continue };
@@ -326,7 +339,9 @@ impl Node {
                 let (base, query) = u.split_once('?').map_or((u.as_str(), ""), |(b, q)| (b, q));
                 Node::Url { base: base.trim_end_matches('/').to_string(), query: query.to_string() }
             }
-            crate::vfs::Location::Zip { .. } => unreachable!("parse_unarchived returns no archive"),
+            crate::vfs::Location::Zip { .. } | crate::vfs::Location::Subfile { .. } => {
+                unreachable!("parse_unarchived returns no archive or subfile here")
+            }
         })
     }
 
@@ -347,6 +362,9 @@ impl Node {
                 Node::Url { base: format!("{base}/{name}"), query: query.clone() }
             }
             Node::Archive { archive, kind, inner } => Node::Archive { archive: archive.clone(), kind: *kind, inner: join_key(inner, name) },
+            Node::Subfile { source, offset, length } => {
+                Node::Subfile { source: Box::new(source.join(name)), offset: *offset, length: *length }
+            }
         }
     }
 
@@ -369,6 +387,7 @@ impl Node {
                 }
                 inner.as_str()
             }
+            Node::Subfile { source, .. } => return source.file_name(),
         };
         s.rsplit('/').next().unwrap_or_default().to_string()
     }
@@ -377,6 +396,7 @@ impl Node {
     fn read_only_reason(&self) -> Option<String> {
         match self {
             Node::Archive { .. } => Some("archives are read only".into()),
+            Node::Subfile { .. } => Some("subfiles are read only".into()),
             #[cfg(remote)]
             Node::Url { base, query } => crate::http::store::writable(&url_remote(base, query)).err().map(|e| e.to_string()),
             #[cfg(not(remote))]
@@ -407,7 +427,47 @@ impl Node {
     }
 
     fn is_remote(&self) -> bool {
-        matches!(self, Node::S3 { .. } | Node::Url { .. })
+        match self {
+            Node::S3 { .. } | Node::Url { .. } => true,
+            Node::Archive { archive, .. } => archive.is_remote(),
+            Node::Subfile { source, .. } => source.is_remote(),
+            Node::Local(_) | Node::Mem(_) => false,
+        }
+    }
+
+    fn flatten_subfile(&self) -> Result<(&Node, u64, Option<u64>)> {
+        let mut layers = Vec::new();
+        let mut cur = self;
+        while let Node::Subfile { source, offset, length } = cur {
+            layers.push((*offset, *length));
+            cur = source;
+        }
+        let mut acc_offset = 0u64;
+        let mut acc_len: Option<u64> = None;
+        for (offset, length) in layers.into_iter().rev() {
+            if let Some(outer_len) = acc_len {
+                if offset > outer_len {
+                    return Err(Error::InvalidArgument(format!(
+                        "subfile offset {offset} is past the end of the outer subfile ({outer_len} bytes)"
+                    )));
+                }
+                let avail = outer_len - offset;
+                acc_len = Some(match length {
+                    Some(len) if len > 0 => len.min(avail),
+                    _ => avail,
+                });
+            } else {
+                acc_len = length.filter(|&len| len > 0);
+            }
+            acc_offset =
+                acc_offset.checked_add(offset).ok_or_else(|| Error::InvalidArgument("nested subfile offset overflows u64".into()))?;
+            if let Some(len) = acc_len
+                && acc_offset.checked_add(len).is_none()
+            {
+                return Err(Error::InvalidArgument("nested subfile range overflows u64".into()));
+            }
+        }
+        Ok((cur, acc_offset, acc_len))
     }
 }
 
@@ -542,6 +602,27 @@ fn stat_node(node: &Node) -> Result<Option<Stat>> {
             }
             let prefix = format!("{inner}/");
             Ok(entries.iter().any(|e| e.name.starts_with(&prefix)).then(Stat::directory))
+        }
+        Node::Subfile { .. } => {
+            let (base, offset, length) = node.flatten_subfile()?;
+            let Some(inner) = stat_node(base)? else { return Ok(None) };
+            if inner.dir {
+                return Err(Error::InvalidArgument("subfile target is a directory".into()));
+            }
+            let size = match inner.size {
+                Some(total) => {
+                    if offset > total {
+                        return Err(Error::InvalidArgument(format!("subfile offset {offset} is past the end of the file ({total} bytes)")));
+                    }
+                    let avail = total - offset;
+                    Some(match length {
+                        Some(len) if len > 0 => len.min(avail),
+                        _ => avail,
+                    })
+                }
+                None => length,
+            };
+            Ok(Some(Stat { dir: false, size, modified: inner.modified, permissions: None, etag: None }))
         }
     }
 }
@@ -679,6 +760,7 @@ fn read_dir(node: &Node, recursive: bool, depth: Option<usize>) -> Result<Vec<En
                 }
             }
         }
+        Node::Subfile { .. } => return Err(Error::Unsupported("subfiles are not directories".into())),
     }
     out.retain(|e| e.name.split('/').count() <= max_depth);
     sort_entries(&mut out);
@@ -785,6 +867,10 @@ fn display_node(node: &Node) -> String {
             let prefix = if *kind == ArchiveKind::Zip { "/vsizip/" } else { "/vsitar/" };
             format!("{prefix}{}/{inner}", display_node(archive))
         }
+        Node::Subfile { source, offset, length } => match length {
+            Some(len) => format!("/vsisubfile/{offset}_{len},{}", display_node(source)),
+            None => format!("/vsisubfile/{offset},{}", display_node(source)),
+        },
     }
 }
 
@@ -866,6 +952,26 @@ fn with_archive_reader<T>(archive: &Node, metadata_only: bool, f: impl FnOnce(&m
         #[cfg(not(remote))]
         Node::S3 { .. } | Node::Url { .. } => Err(Error::Unsupported(remote_disabled_message())),
         Node::Archive { .. } => Err(Error::Unsupported("archives inside archives are not supported".into())),
+        Node::Subfile { .. } => {
+            let (base, offset, length) = archive.flatten_subfile()?;
+            match base {
+                Node::Local(p) => {
+                    let mut cursor = crate::geotiff::FileCursor::new_subfile(
+                        std::fs::File::open(p).map_err(|e| io_context(e, &p.display().to_string()))?,
+                        offset,
+                        length,
+                    )?;
+                    f(&mut cursor)
+                }
+                #[cfg(remote)]
+                Node::S3 { .. } | Node::Url { .. } => {
+                    let remote = base.remote().ok_or_else(|| Error::InvalidArgument("not remote".into()))?;
+                    let mut reader = crate::http::RangeReader::open_subfile(&remote, offset, length, crate::http::HttpOptions::from_env())?;
+                    f(&mut reader)
+                }
+                _ => Err(Error::Unsupported("unsupported archive subfile target".into())),
+            }
+        }
     }
 }
 
@@ -1320,6 +1426,64 @@ fn read_into(node: &Node, out: &mut dyn Sink) -> Result<u64> {
         #[cfg(not(remote))]
         Node::S3 { .. } | Node::Url { .. } => Err(Error::Unsupported(remote_disabled_message())),
         Node::Archive { archive, kind, inner } => read_member(archive, *kind, inner, out),
+        Node::Subfile { .. } => read_subfile(node, out),
+    }
+}
+
+/// Copies a `/vsisubfile/` byte range into `out`, reading only within `[offset, offset + length)`.
+fn read_subfile(node: &Node, out: &mut dyn Sink) -> Result<u64> {
+    let (base, offset, length) = node.flatten_subfile()?;
+    check_regular_source(base)?;
+    match base {
+        Node::Local(p) => {
+            let file = std::fs::File::open(p).map_err(|e| io_context(e, &p.display().to_string()))?;
+            let mut cursor = crate::geotiff::FileCursor::new_subfile(file, offset, length)?;
+            out.expect(cursor.len()?)?;
+            Ok(std::io::copy(&mut cursor, out)?)
+        }
+        Node::Mem(k) => {
+            let bytes = crate::memfs::read_shared(Path::new(k)).map_err(|e| io_context(e, k))?;
+            let total = bytes.as_ref().len() as u64;
+            if offset > total {
+                return Err(Error::InvalidArgument(format!("subfile offset {offset} is past the end of '{k}' ({total} bytes)")));
+            }
+            let avail = total - offset;
+            let len = match length {
+                Some(l) if l > 0 => l.min(avail),
+                _ => avail,
+            };
+            let slice = &bytes.as_ref()[offset as usize..(offset + len) as usize];
+            out.expect(len)?;
+            out.write_all(slice)?;
+            Ok(len)
+        }
+        #[cfg(remote)]
+        Node::S3 { .. } | Node::Url { .. } => crate::http::download_subfile_to(
+            &base.remote().ok_or_else(|| Error::InvalidArgument("not remote".into()))?,
+            offset,
+            length,
+            out,
+        ),
+        #[cfg(not(remote))]
+        Node::S3 { .. } | Node::Url { .. } => Err(Error::Unsupported(remote_disabled_message())),
+        Node::Archive { archive, kind, inner } => {
+            let mut mem = Memory::default();
+            read_member(archive, *kind, inner, &mut mem)?;
+            let total = mem.0.len() as u64;
+            if offset > total {
+                return Err(Error::InvalidArgument(format!("subfile offset {offset} is past the end of '{inner}' ({total} bytes)")));
+            }
+            let avail = total - offset;
+            let len = match length {
+                Some(l) if l > 0 => l.min(avail),
+                _ => avail,
+            };
+            let slice = &mem.0[offset as usize..(offset + len) as usize];
+            out.expect(len)?;
+            out.write_all(slice)?;
+            Ok(len)
+        }
+        Node::Subfile { .. } => unreachable!("flatten_subfile unwraps nested subfiles"),
     }
 }
 
@@ -1540,6 +1704,7 @@ fn copy_file(src: &Node, dst: &Node, known_size: Option<u64>) -> Result<u64> {
         #[cfg(not(remote))]
         Node::S3 { .. } | Node::Url { .. } => Err(Error::Unsupported(remote_disabled_message())),
         Node::Archive { .. } => Err(Error::Unsupported("archives are read only".into())),
+        Node::Subfile { .. } => Err(Error::Unsupported("subfiles are read only".into())),
     }
 }
 
@@ -1577,6 +1742,7 @@ fn make_dir(node: &Node) -> Result<()> {
         // Directories in memory and in Azure are implied by the files below them.
         Node::Mem(_) | Node::S3 { .. } | Node::Url { .. } => Ok(()),
         Node::Archive { .. } => Err(Error::Unsupported("archives are read only".into())),
+        Node::Subfile { .. } => Err(Error::Unsupported("subfiles are read only".into())),
     }
 }
 
@@ -1636,6 +1802,7 @@ fn check_deletable(input: &str, node: &Node, operation: &str) -> Result<()> {
         }
         Node::S3 { .. } => node.read_only_reason().map_or(Ok(()), |r| refuse(&r)),
         Node::Archive { .. } => refuse("archives are read only"),
+        Node::Subfile { .. } => refuse("subfiles are read only"),
     }
 }
 
@@ -2375,6 +2542,7 @@ fn delete_file(node: &Node) -> Result<()> {
         #[cfg(not(remote))]
         Node::S3 { .. } | Node::Url { .. } => Err(Error::Unsupported(remote_disabled_message())),
         Node::Archive { .. } => Err(Error::Unsupported("archives are read only".into())),
+        Node::Subfile { .. } => Err(Error::Unsupported("subfiles are read only".into())),
     }
 }
 
@@ -2560,13 +2728,9 @@ pub fn sync(src: &str, dst: &str, options: &SyncOptions) -> Result<Report> {
     Ok(report)
 }
 
-/// Whether a location is remote (an object store or HTTP server, possibly inside an archive).
+/// Whether a location is remote (an object store or HTTP server, possibly inside an archive or subfile).
 pub fn is_remote(path: &str) -> bool {
-    match Node::parse(path) {
-        Ok(Node::Archive { archive, .. }) => archive.is_remote(),
-        Ok(n) => n.is_remote(),
-        Err(_) => false,
-    }
+    Node::parse(path).is_ok_and(|n| n.is_remote())
 }
 
 #[cfg(test)]

@@ -365,6 +365,28 @@ fn open_bytes(path: &str, which: &str) -> Result<Option<Bytes>> {
             let f = std::fs::File::open(local.path())?;
             Ok(Some(Bytes { len: f.metadata()?.len(), reader: Box::new(f) }))
         }
+        #[cfg(not(target_family = "wasm"))]
+        Location::Subfile { .. } => {
+            let (base, offset, length) = loc.flatten_subfile()?;
+            match base {
+                #[cfg(remote)]
+                Location::Url(_) | Location::S3 { .. } => {
+                    let remote = base.remote().ok_or_else(|| Error::InvalidArgument("not a remote location".into()))?;
+                    let r = crate::http::RangeReader::open_subfile(&remote, offset, length, crate::http::HttpOptions::from_env())?;
+                    Ok(Some(Bytes { len: r.len(), reader: Box::new(r) }))
+                }
+                Location::Local(p) => {
+                    crate::vfs::check_local_not_invalid_vsi(p)?;
+                    let c = crate::geotiff::FileCursor::new_subfile(std::fs::File::open(p)?, offset, length)?;
+                    Ok(Some(Bytes { len: c.len()?, reader: Box::new(c) }))
+                }
+                _ => {
+                    let local = crate::vfs::resolve(path)?;
+                    let f = std::fs::File::open(local.path())?;
+                    Ok(Some(Bytes { len: f.metadata()?.len(), reader: Box::new(f) }))
+                }
+            }
+        }
         _ => {
             crate::warnings::warn(format!(
                 "{which} dataset '{}' is not a file. Skipping binary file comparison",

@@ -2527,7 +2527,7 @@ pub(crate) fn parse_name(name: &str) -> Option<(String, Option<String>)> {
         crate::vfs::Location::S3 { key, .. } => {
             key.split('/').any(|s| s.to_ascii_lowercase().ends_with(".zarr")).then(|| (t.to_string(), None))
         }
-        crate::vfs::Location::Zip { .. } => None,
+        crate::vfs::Location::Zip { .. } | crate::vfs::Location::Subfile { .. } => None,
     }
 }
 

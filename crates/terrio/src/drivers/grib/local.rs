@@ -63,12 +63,12 @@ fn read_at(r: &mut (impl Read + Seek), at: usize, n: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// A local GRIB file, read by position.
+/// A local GRIB file (or `/vsisubfile/` slice of one), read by position.
 pub(crate) struct LocalFile {
     cursor: Cursor,
     len: usize,
     /// The extracted copy of an archive's member is kept as long as it is read.
-    _local: crate::vfs::LocalPath,
+    _local: Option<crate::vfs::LocalPath>,
 }
 
 impl LocalFile {
@@ -159,6 +159,20 @@ pub(super) fn open(local: crate::vfs::LocalPath) -> Result<crate::LazyRaster> {
     source(local).map(Source::lazy)
 }
 
+/// Opens a `/vsisubfile/` byte range of a local GRIB file in place, reading only within
+/// `[offset, offset + length)` by position without copying the file.
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn open_subfile(path: &std::path::Path, offset: u64, length: Option<u64>) -> Result<crate::LazyRaster> {
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(Error::InvalidArgument(format!("'{}' is not a regular file", path.display())));
+    }
+    let cursor = crate::geotiff::FileCursor::new_subfile(file, offset, length)?;
+    let len = usize::try_from(cursor.len()?).map_err(|_| Error::ResourceLimit("GRIB subfile larger than this platform's memory".into()))?;
+    source_from_cursor(cursor, len, None, crate::block_cache::Handle::new()).map(Source::lazy)
+}
+
 /// The dataset of a local GRIB file, and the source that reads its bands: see [`open`].
 fn source(local: crate::vfs::LocalPath) -> Result<(crate::RasterDataset, Source)> {
     // Only Unix file versions can share cached bands; other targets need no clock.
@@ -176,7 +190,19 @@ fn source(local: crate::vfs::LocalPath) -> Result<(crate::RasterDataset, Source)
         return super::bytes_source(bytes);
     }
     let len = usize::try_from(metadata.len()).map_err(|_| Error::ResourceLimit("GRIB file larger than this platform's memory".into()))?;
-    let f = LocalFile { cursor: Cursor(crate::geotiff::FileCursor::new(file)), len, _local: local };
+    let normalize = super::normalize_units();
+    let handle = crate::block_cache::Handle::of_file(&metadata, normalize as u64, opened);
+    source_from_cursor(crate::geotiff::FileCursor::new(file), len, Some(local), handle)
+}
+
+/// Scans messages and builds a lazy GRIB source over a positioned file cursor.
+fn source_from_cursor(
+    cursor: crate::geotiff::FileCursor,
+    len: usize,
+    local: Option<crate::vfs::LocalPath>,
+    handle: crate::block_cache::Handle,
+) -> Result<(crate::RasterDataset, Source)> {
+    let f = LocalFile { cursor: Cursor(cursor), len, _local: local };
     let normalize = super::normalize_units();
     let scan = std::cell::RefCell::new(Scan { reader: crate::vfs::NearSeek::with_capacity(SCAN_BUFFER, f.cursor.clone()), len });
     let spans = find_messages(len, |pos| scan.borrow_mut().find(pos), |at| Ok(scan.borrow_mut().read(at, 16)?.into()))?;
@@ -206,7 +232,6 @@ fn source(local: crate::vfs::LocalPath) -> Result<(crate::RasterDataset, Source)
         Nodata::InMessage(start, n) => grib1_nodata(&f.read(start, n)?, len, normalize),
     });
     let (ds, split) = header_with(first_grid, index.len(), nodata, band_metadata.into_iter(), len)?;
-    let handle = crate::block_cache::Handle::of_file(&metadata, normalize as u64, opened);
     Ok(Source::new(ds, split, normalize, Store::File(f, index), handle))
 }
 
@@ -891,5 +916,34 @@ pub(in crate::drivers::grib) mod tests {
             let file = outcome(super::super::open_lazy(path.to_str().unwrap()).unwrap());
             assert_eq!(file, outcome(super::super::open_lazy_bytes(bytes)), "case {i}");
         }
+    }
+
+    #[test]
+    fn local_subfile_reads_only_within_range_and_isolates_subfiles() {
+        let _serial = cache_test_guard(64 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let (cols, rows) = (128, 64);
+        let (path, bytes) = grib_file(dir.path(), cols, rows, 3);
+        let spans = super::super::message_spans(&bytes).unwrap();
+        assert_eq!(spans.len(), 3);
+        let whole = super::super::read_bytes(&bytes).unwrap();
+        let w = Window::new(3, 5, 16, 12);
+        let data = &whole.raster.data;
+        let expected_band = |b0: usize| -> Vec<f64> {
+            (w.y..w.y + w.height).flat_map(|r| (w.x..w.x + w.width).map(move |c| data.get_f64(b0 * cols * rows + r * cols + c))).collect()
+        };
+        let (off1, len1) = spans[0];
+        let (off2, len2) = spans[1];
+        let before = bytes_read();
+        let mut r2 = crate::LazyRaster::open(&format!("/vsisubfile/{off2}_{len2},{path}")).unwrap();
+        assert_eq!(r2.band_count(), 1);
+        assert_eq!(window(&mut r2, 1, w), expected_band(1));
+        assert!(bytes_read() - before <= len2 as u64 + 3 * SCAN_BUFFER as u64, "read only inside message 2");
+        let mut r1 = crate::LazyRaster::open(&format!("/vsisubfile/{off1}_{len1},{path}")).unwrap();
+        assert_eq!(r1.band_count(), 1);
+        assert_eq!(window(&mut r1, 1, w), expected_band(0));
+        let mut tail = crate::LazyRaster::open(&format!("/vsisubfile/{off2},{path}")).unwrap();
+        assert_eq!(tail.band_count(), 2);
+        assert_eq!(window(&mut tail, 2, w), expected_band(2));
     }
 }

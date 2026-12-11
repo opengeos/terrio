@@ -1762,3 +1762,28 @@ fn memory_path_reports_preserve_edge_spaces_and_select_the_same_file() {
     assert_eq!(read(&plain).unwrap(), b"keep");
     delete(root, true).unwrap();
 }
+
+#[test]
+fn subfile_stat_read_and_write_refusal() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("blob,1.bin");
+    fs::write(&path, b"0123456789abcdefghij").unwrap();
+    let p = s(&path);
+    let sub = format!("/vsisubfile/5_4,{p}");
+    assert_eq!(stat(&sub).unwrap().unwrap().size, Some(4));
+    assert_eq!(read(&sub).unwrap(), b"5678");
+    assert_eq!(read(&format!("/vsisubfile/5,{p}")).unwrap(), b"56789abcdefghij");
+    assert_eq!(read(&format!("/vsisubfile/5_100,{p}")).unwrap(), b"56789abcdefghij");
+    assert_eq!(read(&format!("/vsisubfile/2_8,/vsisubfile/5_12,{p}")).unwrap(), b"789abcde");
+    assert_eq!(read_limited(&sub, 4).unwrap(), b"5678");
+    assert!(matches!(read_limited(&sub, 3), Err(Error::DecodedLimitExceeded { resource: "VSI file", .. })));
+    assert!(matches!(read(&format!("/vsisubfile/25_5,{p}")), Err(Error::InvalidArgument(_))));
+    assert!(matches!(write(&sub, b"x"), Err(Error::Unsupported(_))));
+    assert!(matches!(delete(&sub, false), Err(Error::InvalidArgument(_))));
+    // Also works on `/vsimem/` targets.
+    let mem = "/vsimem/vsi-subfile-test.bin";
+    write(mem, b"0123456789").unwrap();
+    assert_eq!(read(&format!("/vsisubfile/3_4,{mem}")).unwrap(), b"3456");
+    assert_eq!(stat(&format!("/vsisubfile/3_4,{mem}")).unwrap().unwrap().size, Some(4));
+    delete(mem, false).unwrap();
+}

@@ -424,7 +424,9 @@ impl crate::cog::WindowSource for TileRaster {
 /// does not name a tile archive.
 pub(crate) fn open_lazy(path: &str) -> Result<Option<TileRaster>> {
     let loc = crate::vfs::Location::parse(path);
-    if matches!(loc, crate::vfs::Location::Zip { .. }) || super::archive_kind(&loc.file_name()).is_none() {
+    if matches!(loc, crate::vfs::Location::Zip { .. } | crate::vfs::Location::Subfile { .. })
+        || super::archive_kind(&loc.file_name()).is_none()
+    {
         return Ok(None);
     }
     let archive = TileArchive::open_named(path)?;

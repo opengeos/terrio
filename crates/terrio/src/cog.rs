@@ -1233,6 +1233,38 @@ impl LazyRaster {
                     resolve_file()?
                 }
             }
+            // A `/vsisubfile/` byte range: read in place within `[offset, offset + length)`
+            // without reading outside the slice or probing sidecars.
+            #[cfg(not(target_family = "wasm"))]
+            Location::Subfile { .. } => {
+                let (base, offset, length) = loc.flatten_subfile()?;
+                match base {
+                    #[cfg(remote)]
+                    Location::Url(_) | Location::S3 { .. } => {
+                        let remote = base.remote().ok_or_else(|| Error::InvalidArgument(format!("'{path}' is not remote")))?;
+                        (
+                            Source::Http(crate::http::RangeReader::open_subfile(
+                                &remote,
+                                offset,
+                                length,
+                                crate::http::HttpOptions::from_env(),
+                            )?),
+                            None,
+                            None,
+                        )
+                    }
+                    #[cfg(not(target_family = "wasm"))]
+                    Location::Local(p) => {
+                        crate::vfs::check_local_not_invalid_vsi(p)?;
+                        if !p.is_file() {
+                            return Ok(None);
+                        }
+                        let cursor = crate::geotiff::FileCursor::new_subfile(std::fs::File::open(p)?, offset, length)?;
+                        (Source::File(crate::vfs::NearSeek::with_capacity(crate::geotiff::LOCAL_READ_BUFFER_BYTES, cursor)), None, None)
+                    }
+                    _ => resolve_file()?,
+                }
+            }
             _ => resolve_file()?,
         };
         if !is_tiff(&mut source) {

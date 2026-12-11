@@ -794,11 +794,12 @@ pub(crate) fn naming_resolved_dataset(e: Error, path: &str, local: &vfs::LocalPa
 }
 
 fn naming_dataset_copy(e: Error, path: &str, local: &str, directory: Option<&str>) -> Error {
-    if vfs::Location::parse(path).is_local() {
+    let loc = vfs::Location::parse(path);
+    if loc.is_local() {
         return e;
     }
-    let local_archive = matches!(vfs::Location::parse(path), vfs::Location::Zip { archive, .. } if archive.is_local());
-    let shown = if local_archive {
+    let local_backed = loc.is_local_backed();
+    let shown = if local_backed {
         crate::vsi::redact_diagnostic_location(path.trim())
     } else {
         crate::vsi::redact_diagnostic_location(path.trim().split(['?', '#']).next().unwrap_or(path))
@@ -1485,7 +1486,7 @@ mod fallback_tests {
 /// Whether a path names a PMTiles or MBTiles archive (not inside a zip archive).
 fn is_tile_archive(path: &str) -> bool {
     let loc = vfs::Location::parse(path);
-    !matches!(loc, vfs::Location::Zip { .. }) && crate::tiles::archive_kind(&loc.file_name()).is_some()
+    !matches!(loc, vfs::Location::Zip { .. } | vfs::Location::Subfile { .. }) && crate::tiles::archive_kind(&loc.file_name()).is_some()
 }
 
 /// Opens a PMTiles or MBTiles archive, local or remote, in place.
