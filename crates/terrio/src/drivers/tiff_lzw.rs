@@ -390,6 +390,8 @@ mod tests {
         let mut encoder = Encoder::new();
         let expected = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).encode(input).unwrap();
         assert_eq!(encoder.encode(input).unwrap(), expected);
+        // It exhausts the normal budget, and a budget of zero.
+        assert!(encoder.encode_chunk(input, input.len() * 8 + 256).is_none());
         // Zero collision budget forces fallback to weezl on the same input.
         assert!(encoder.encode_chunk(input, 0).is_none());
         assert_eq!(encoder.encode_with_budget(input, 0).unwrap(), expected);
@@ -399,7 +401,7 @@ mod tests {
     #[test]
     fn collision_budget_restarts_and_preserves_reuse() {
         let mut state = 37u32;
-        let plain: Vec<_> = (0..65536)
+        let random: Vec<_> = (0..65536)
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 17;
@@ -407,13 +409,13 @@ mod tests {
                 state as u8
             })
             .collect();
-        let mut adaptive = plain.clone();
-        adaptive[4352..4384].fill(0);
-        adaptive[8448..8480].fill(0);
+        let mut with_runs = random.clone();
+        with_runs[4352..4384].fill(0);
+        with_runs[8448..8480].fill(0);
         let mut encoder = Encoder::new();
-        assert!(encoder.encode_chunk(&plain, 0).is_none());
-        assert!(encoder.encode_chunk(&adaptive, 0).is_none());
-        for input in [&plain, &adaptive] {
+        assert!(encoder.encode_chunk(&random, 0).is_none());
+        assert!(encoder.encode_chunk(&with_runs, 0).is_none());
+        for input in [&random, &with_runs] {
             let expected = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).encode(input).unwrap();
             let fallback = encoder.encode_with_budget(input, 0).unwrap();
             assert_eq!(fallback, expected);
@@ -423,19 +425,26 @@ mod tests {
         assert!(Encoder::SCRATCH_BYTES >= encoder.allocated_scratch_bytes() + Encoder::FALLBACK_SCRATCH_BYTES);
     }
 
+    /// When the dictionary number wraps, the tables are cleared: entries of an earlier dictionary
+    /// numbered 1, as the next one is, would otherwise be found.
     #[test]
     fn epoch_wraparound_clears_tables_and_matches_weezl() {
+        let mut state = 37u32;
+        let data: Vec<u8> = (0..3000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
         let mut encoder = Encoder::new();
-        encoder.epoch = 0xFFFFE;
-        let mut data = Vec::with_capacity(65536);
-        for i in 0..16384u32 {
-            data.extend_from_slice(&((i % 257) as f32).to_le_bytes());
-        }
-        for _ in 0..4 {
-            let encoded = encoder.encode(&data).unwrap();
-            assert_eq!(weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).decode(&encoded).unwrap(), data);
-        }
-        assert!(encoder.epoch > 0 && encoder.epoch < 100);
+        encoder.encode(&data).unwrap();
+        assert_eq!(encoder.epoch, 1);
+        encoder.epoch = 0xFFFFF;
+        let expected = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).encode(&data[1..]).unwrap();
+        assert_eq!(encoder.encode(&data[1..]).unwrap(), expected);
+        assert_eq!(encoder.epoch, 1);
     }
 
     #[test]
