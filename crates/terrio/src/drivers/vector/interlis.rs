@@ -29,7 +29,7 @@
 //!
 //! Validation against the model (areas, intersections, types, cardinalities, dangling references)
 //! is not the reader's job. Hostile or broken input is an error, never a crash: nesting is bounded
-//! at 256 levels, a file that ends inside an element or has a second root is refused,
+//! at 128 levels, a file that ends inside an element or has a second root is refused,
 //! coordinates must be finite and a ring must close.
 //!
 //! The whole dataset is held in memory. Input already in memory is limited to 256 MiB. A file read
