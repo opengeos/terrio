@@ -505,7 +505,9 @@ impl Builder<'_> {
                 Op::FloorDiv | Op::Mod | Op::Pow | Op::Fmod => self.int_binary(op, x, y, DType::I8),
                 Op::Add | Op::Or | Op::Max => self.bin(Op::Or, x, y, DType::Bool),
                 Op::Mul | Op::And | Op::Min => self.bin(Op::And, x, y, DType::Bool),
-                _ => self.bin(Op::Xor, x, y, DType::Bool),
+                Op::Xor => self.bin(Op::Xor, x, y, DType::Bool),
+                // Not reached today (the interpreter promotes booleans first); left to it.
+                Op::Div | Op::Fmin | Op::Fmax | Op::Atan2 | Op::Hypot | Op::Copysign => None,
             };
         }
         if dt.is_float() {

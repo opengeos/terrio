@@ -678,3 +678,23 @@ fn compiled_functions_are_the_interpreters() {
         assert!(<f32 as Fl>::map_unary(f, &[0.5f32], |x| x, |x| x, &mut Vec::new()).is_some(), "{f} (float32)");
     }
 }
+
+/// Floating-point functions and operators of two booleans: promoted as the interpreter promotes
+/// them (the compiler's boolean arithmetic declines any operation that has no boolean form).
+#[test]
+fn float_operations_of_booleans_match_the_interpreter() {
+    let mut rng = Rng(23);
+    let (a, b) = (raster(&mut rng, DataType::U8, 9, 7, false), raster(&mut rng, DataType::U8, 9, 7, false));
+    for calc in [
+        "copysign(A > 3, B > 5)",
+        "fmin(A > 3, B > 5)",
+        "fmax(A > 3, B > 5)",
+        "arctan2(A > 3, B > 5)",
+        "hypot(A > 3, B > 5)",
+        "(A > 3) / (B > 5)",
+        "(A > 3) ^ (B > 5)",
+    ] {
+        let o = CalcOptions { calc: vec![calc.into()], ..Default::default() };
+        assert!(check(&[input("A", &a), input("B", &b)], &o), "{calc} did not compile");
+    }
+}
