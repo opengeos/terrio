@@ -123,6 +123,18 @@ pub(crate) fn encode(r: &Raster, l: &Layout) -> Vec<u8> {
                 for b in 0..r.bands {
                     for row in 0..r.rows {
                         let file_row = if l.bottom_up { r.rows - 1 - row } else { row };
+                        if l.interleave != Interleave::Bip {
+                            // A row's samples are next to each other in the file: copied as a run.
+                            let src = &v[(b * r.rows + row) * r.cols..][..r.cols];
+                            let start = l.offset + l.interleave.index(b, file_row, 0, r.cols, r.rows, r.bands) * size;
+                            let dst = out[start..start + r.cols * size].chunks_exact_mut(size);
+                            if l.little_endian {
+                                dst.zip(src).for_each(|(d, x)| d.copy_from_slice(&x.to_le_bytes()));
+                            } else {
+                                dst.zip(src).for_each(|(d, x)| d.copy_from_slice(&x.to_be_bytes()));
+                            }
+                            continue;
+                        }
                         for c in 0..r.cols {
                             let x = v[(b * r.rows + row) * r.cols + c];
                             let i = l.offset + l.interleave.index(b, file_row, c, r.cols, r.rows, r.bands) * size;

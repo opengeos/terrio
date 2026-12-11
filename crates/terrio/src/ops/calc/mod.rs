@@ -254,14 +254,16 @@ impl OutputConversion {
         }
     }
 
-    /// An integer value.
+    /// An integer value: through `i64` where it fits, which converts without `i128`'s software
+    /// routine and rounds alike (to nearest, ties to even).
     pub(crate) fn int(&self, x: i128) -> f64 {
         if self.int_out {
-            (x.clamp(self.lo as i128, self.hi as i128)) as f64
+            let x = x.clamp(self.lo as i128, self.hi as i128);
+            i64::try_from(x).map_or(x as f64, |x| x as f64)
         } else if self.out == DataType::F32 {
-            x as f32 as f64
+            i64::try_from(x).map_or(x as f32, |x| x as f32) as f64
         } else {
-            x as f64
+            i64::try_from(x).map_or(x as f64, |x| x as f64)
         }
     }
 
@@ -286,18 +288,27 @@ impl OutputConversion {
 }
 
 /// Converts an array to an output type as GDAL's `GDALCopyWords()` does (NumPy booleans are
-/// written as bytes), returning each value as `f64`.
-fn to_output(a: &Arr, out: DataType, n: usize) -> Vec<f64> {
+/// written as bytes), into `dst` through `put` (from the value as `f64`).
+fn to_output<T>(a: &Arr, out: DataType, dst: &mut [T], put: impl Fn(f64) -> T) -> Result<()> {
     let conv = OutputConversion::new(out);
     let f32_src = a.dt == DType::F32;
     // A single value (a scalar result) fills the output.
-    fn each<T: Copy>(v: &[T], n: usize, f: impl Fn(T) -> f64) -> Vec<f64> {
-        if v.len() == 1 { vec![f(v[0]); n] } else { v[..n].iter().map(|x| f(*x)).collect() }
+    fn each<S: Copy, T>(v: &[S], dst: &mut [T], f: impl Fn(S) -> f64, put: impl Fn(f64) -> T) -> Result<()> {
+        if v.len() != 1 && v.len() != dst.len() {
+            return Err(Error::InvalidArgument(format!("the expression gives {} values for {} pixels", v.len(), dst.len())));
+        }
+        if v.len() == 1 {
+            let x = f(v[0]);
+            dst.iter_mut().for_each(|d| *d = put(x));
+        } else {
+            dst.iter_mut().zip(v).for_each(|(d, x)| *d = put(f(*x)));
+        }
+        Ok(())
     }
     match &a.data {
-        Data::B(v) => each(v, n, |x| x as u8 as f64),
-        Data::I(v) => each(v, n, |x| conv.int(x)),
-        Data::F(v) => each(v, n, |x| conv.float(x, f32_src)),
+        Data::B(v) => each(v, dst, |x| x as u8 as f64, put),
+        Data::I(v) => each(v, dst, |x| conv.int(x), put),
+        Data::F(v) => each(v, dst, |x| conv.float(x, f32_src), put),
     }
 }
 
@@ -530,9 +541,11 @@ fn calc_with(inputs: &[CalcInput], o: &CalcOptions, compiled: bool) -> Result<Ra
         CalcNodata::None => None,
         CalcNodata::Value(v) => Some(Val::Float(v)),
     };
-    // Evaluate in chunks of rows.
+    // Evaluate in chunks of rows of about 32,768 pixels: each operation of an expression makes a
+    // temporary array of a chunk (256 KiB as float64, 512 KiB as integers), so that they stay in a
+    // core's cache.
     let n = width * height;
-    let chunk = (262_144 / width.max(1)).max(1) * width;
+    let chunk = (32_768 / width.max(1)).max(1) * width;
     // Each chunk is written to the output as it is computed.
     let mut data = RasterData::new_filled(out_type, n * band_count, 0.0);
     // The interpreter takes an array of one pixel for a scalar in places (a power by an array of
@@ -577,7 +590,7 @@ fn calc_with(inputs: &[CalcInput], o: &CalcOptions, compiled: bool) -> Result<Ra
                 continue;
             }
         }
-        let run = |c: usize| -> Result<Vec<f64>> {
+        let run = |c: usize| -> Result<Arr> {
             let (start, end) = (c * chunk, ((c + 1) * chunk).min(n));
             let len = end - start;
             let mut mask: Option<Vec<bool>> = None;
@@ -618,15 +631,12 @@ fn calc_with(inputs: &[CalcInput], o: &CalcOptions, compiled: bool) -> Result<Ra
                 Val::Arr(a) => a,
                 weak => eval::binary(expr::BinOp::Mul, &Val::Arr(Arr { dt: DType::F64, data: Data::F(vec![1.0; len]) }), &weak)?.into_arr(),
             };
-            Ok(to_output(&arr, out_type, len))
+            Ok(arr)
         };
         macro_rules! fill {
             ($v:expr) => {
                 run_chunks($v[b * n..(b + 1) * n].chunks_mut(chunk.max(1)).collect(), &|c, out| {
-                    for (o, x) in out.iter_mut().zip(run(c)?) {
-                        *o = x as _;
-                    }
-                    Ok(())
+                    to_output(&run(c)?, out_type, out, |x| x as _)
                 })?
             };
         }
@@ -806,13 +816,13 @@ mod tests {
         }
     }
 
-    /// The perf matrix's expression, over two chunks, gives the float32 arithmetic NumPy applies to
-    /// a float32 input for every pixel (`scripts/perf_matrix.py` compares this expression with
+    /// The perf matrix's expression, over several chunks, gives the float32 arithmetic NumPy applies
+    /// to a float32 input for every pixel (`scripts/perf_matrix.py` compares this expression with
     /// GDAL 3.13.3's `gdal_calc.py`); each output band holds its own pixels; and nodata pixels in
-    /// both chunks are blended.
+    /// the first and last chunks are blended.
     #[test]
     fn chunked_output_matches_float32_bands_and_nodata() {
-        let (w, h) = (600, 500); // 300,000 pixels: two chunks of rows
+        let (w, h) = (600, 500); // 300,000 pixels: ten chunks of rows
         let edge = [0.0, -0.0, 1.0, -1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1e-45, -1e-45, 3.4e38, -3.4e38, 2.5, -7.25];
         let values: Vec<f32> = (0..w * h).map(|i| edge.get(i).copied().unwrap_or(((i * 7919) % 20011) as f32 * 0.37 - 3700.0)).collect();
         let a = ds(values.iter().map(|v| *v as f64).collect(), w, h, DataType::F32, None, 0.0);
@@ -825,7 +835,7 @@ mod tests {
             assert!(g.to_bits() == want.to_bits() || g.is_nan() && want.is_nan(), "{x}: {g} != {want}");
         }
 
-        // Two output bands, each over both chunks.
+        // Two output bands, each over all chunks.
         let o = CalcOptions { calc: vec!["A".into(), "-A".into()], ..Default::default() };
         let out = calc(&[input("A", &a)], &o).unwrap();
         let RasterData::F32(got) = &out.raster.data else { panic!("a float32 output") };
@@ -858,8 +868,15 @@ mod tests {
     #[test]
     fn output_conversion() {
         let a = Arr { dt: DType::F64, data: Data::F(vec![2.5, -2.5, 300.0, f64::NAN, -0.4]) };
-        assert_eq!(to_output(&a, DataType::U8, 5), vec![3.0, 0.0, 255.0, 0.0, 0.0]);
-        assert_eq!(to_output(&a, DataType::I16, 5), vec![3.0, -3.0, 300.0, 0.0, 0.0]);
+        let out = |dt| {
+            let mut v = vec![0.0; 5];
+            to_output(&a, dt, &mut v, |x| x).unwrap();
+            v
+        };
+        assert_eq!(out(DataType::U8), vec![3.0, 0.0, 255.0, 0.0, 0.0]);
+        assert_eq!(out(DataType::I16), vec![3.0, -3.0, 300.0, 0.0, 0.0]);
+        // A result of neither one value nor one per pixel is an error, not a truncated output.
+        assert!(to_output(&a, DataType::U8, &mut [0u8; 4], |x| x as u8).is_err());
         assert_eq!(py_mod(-7.5, 2.0), 0.5);
         assert_eq!(py_mod(1.0, -3.0), -2.0);
     }

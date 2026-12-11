@@ -234,7 +234,7 @@ pub(crate) enum Un {
     Ceil,
     Trunc,
     Sqrt,
-    /// A floating-point function of [`Fl::unary`], by name.
+    /// A floating-point function of [`Fl::map_unary`], by name.
     Func(&'static str),
     /// `x ** 0.5`: the square root in `f64`, rounded to the type.
     PowHalf,
@@ -836,7 +836,7 @@ impl Builder<'_> {
     }
 }
 
-/// The floating-point functions of [`Fl::unary`].
+/// The floating-point functions of [`Fl::map_unary`].
 const FUNCTIONS: &[&str] = &[
     "sqrt",
     "exp",
@@ -1061,6 +1061,16 @@ fn zip2<T: Copy, U: Copy, R>(a: Src<T>, b: Src<U>, out: &mut [R], f: impl Fn(T, 
                 *o = f(x, y);
             }
         }
+    }
+}
+
+/// Values written over a slice's, from its first.
+struct Fill<'a, T>(&'a mut [T]);
+
+impl<T> Extend<T> for Fill<'_, T> {
+    #[inline(always)]
+    fn extend<I: IntoIterator<Item = T>>(&mut self, values: I) {
+        self.0.iter_mut().zip(values).for_each(|(o, v)| *o = v);
     }
 }
 
@@ -1419,8 +1429,13 @@ macro_rules! float_native {
                     Un::Trunc => each!(|x: $t| x.trunc()),
                     Un::Sqrt => each!(|x: $t| x.sqrt()),
                     Un::Func(name) => {
-                        let f = <$t as Fl>::unary(name).expect("a known function");
-                        each!(f)
+                        let mut out = Fill(out);
+                        if half {
+                            <$t as Fl>::map_unary(name, a, |x| x, |r| r16(r as f32) as $t, &mut out)
+                        } else {
+                            <$t as Fl>::map_unary(name, a, |x| x, |r| r, &mut out)
+                        }
+                        .expect("a known function")
                     }
                     Un::PowHalf => {
                         for (o, x) in out.iter_mut().zip(a) {

@@ -247,8 +247,8 @@ the name of every raster driver, as local files and as zip archive members, and 
 `DatasetReader(path, driver=[driver])` and `terrio.open_raster` open it with that driver. The
 check knows the formats the readers find whatever the name: an Imagine file by its header, an
 ENVI or EHdr data file by the header beside it, an SRTM tile by its name and size and a Zarr
-store by its metadata files, in an archive's member as in the copy the readers extract. The
-native regressions are `cargo test -p terrio --lib -- a_format_a_reader_takes_whatever_its_name_is_identified_by_its_content an_archive_member_is_identified_as_its_extracted_copy_is`.
+store by its metadata files, in an archive's member as in the copy the readers extract, which
+must hold the size the member declares. The native regressions are `cargo test -p terrio --lib -- a_format_a_reader_takes_whatever_its_name_is_identified_by_its_content an_archive_member_is_identified_as_its_extracted_copy_is a_member_holding_fewer_bytes_than_it_declares_is_refused`.
 
 `python/tests/test_diagnostic_url_safety.py` uses a loopback range server and fake
 credentials to check exceptions, multilayer warnings, notebook display logs, and
@@ -265,6 +265,13 @@ A JPEG 2000 file and a GRIB2 file cut short, read lazily through `terrio.rio.ope
 `terrio.open_raster(..., lazy=True)` and `terrio.info`, fail in their decoders, whose
 errors name the file without its query; the whole exception chain is checked. The native
 regressions are `cargo test -p terrio --lib the_error_of_a_remote_file_names_it_without_its_query`.
+`cargo test -p terrio --lib locations_without` opens missing names that terrio reads as local
+paths but that are written as locations (URLs of schemes terrio does not read, such as `ftp://`
+and `gcs://`, and `/vsi` prefixes it does not read, such as `/vsis3_streaming/`), and an `az://`
+location whose account name is not valid, through `open`, `open_raster` (eager and lazy),
+`open_vector` and `info::info_path` (on Unix, without the `gdal` feature). It checks that each
+error names the location without its userinfo, query and fragment, and that a local file name,
+`?` and `#` included, is shown as given.
 
 ## Configuration alias precedence
 

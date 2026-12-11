@@ -87,9 +87,10 @@ impl std::fmt::Debug for GeoParquetBatches {
 /// holds a window, however many threads decode it.
 const DECODED_WINDOW_BYTES: u64 = 512 << 20;
 
-/// An announcement takes at most the prefetcher's budget divided by this (8 MiB of the default
-/// 64 MiB cache), or the window's own row groups when they take more: the bytes of an
-/// announcement arrive while the block cache is full, so they add to a read's memory.
+/// A predicate's choice of row groups announced with their other columns takes at most the
+/// prefetcher's budget divided by this (8 MiB of the default 64 MiB cache), or a window's row
+/// groups when they take more: such a choice may fetch the other columns of row groups that then
+/// keep no row. The windows' own read-ahead grows to the whole budget ([`GroupWindows::next`]).
 const READ_AHEAD_SHARE: u64 = 4;
 
 /// The row groups of a file decoded in parallel, a window at a time, and their batches handed out
@@ -223,8 +224,8 @@ impl GroupWindows {
     /// none chosen are left, and returns how many front row groups have their rows chosen (all
     /// without a predicate). A first choice takes a window's row groups; later ones as many as
     /// the prefetcher's budget takes of the predicate's chunks, or, after a choice that kept
-    /// rows in all its row groups, of all the columns read within the share of the budget a
-    /// window announces ahead ([`READ_AHEAD_SHARE`]); a window's row groups at least.
+    /// rows in all its row groups, of all the columns read within a share of the budget
+    /// ([`READ_AHEAD_SHARE`]); a window's row groups at least.
     fn choose_rows(&mut self) -> Result<usize> {
         let Some(p) = &self.predicate else { return Ok(self.groups.len()) };
         if p.chosen > 0 {
@@ -305,11 +306,12 @@ impl GroupWindows {
     /// an error, every call fails: the rest of the file would be read without the failed window.
     ///
     /// A window whose row groups were not all announced to the prefetcher announces them with
-    /// the row groups after it, up to twice the bytes of the last announcement, within a share of
-    /// the prefetcher's budget or the window's own bytes, whichever is larger
-    /// ([`READ_AHEAD_SHARE`]): a remote file read whole takes a few
-    /// round trips rather than one a window, and a reader that stops early has fetched at most
-    /// about twice the row groups it decoded.
+    /// the row groups after it, up to twice the bytes of the last announcement, within the
+    /// prefetcher's budget (half the block cache) or the window's own bytes, whichever is larger:
+    /// a remote file read whole takes a few round trips rather than one a window, and a reader
+    /// that stops early has fetched at most about twice the row groups it decoded. The bytes of an
+    /// announcement arrive while the block cache is full, so they add up to the budget to a read's
+    /// peak memory.
     pub(crate) fn next(&mut self) -> Result<Option<RecordBatch>> {
         if self.failed {
             return Err(perr(&"an earlier read of this file failed"));
@@ -346,7 +348,7 @@ impl GroupWindows {
                 // covers, so those announced earlier stay until they are decoded.
                 let limit = match self.no_read_ahead {
                     true => total,
-                    false => self.ahead.saturating_mul(2).clamp(total, (budget / READ_AHEAD_SHARE).max(total)),
+                    false => self.ahead.saturating_mul(2).clamp(total, budget.max(total)),
                 };
                 let (mut end, mut size) = (0, 0u64);
                 while end < chosen && (end < n || size.saturating_add(bytes(self.groups[end].0)) <= limit) {
@@ -524,9 +526,8 @@ impl GeoParquetBatches {
         // select their rows in the rectangle: the other columns of a row group with none are not
         // fetched. Its chunks are announced to the prefetcher as many row groups at a time as its
         // budget takes (one when it is larger), and decoded in parallel. Every row group announced
-        // is decoded at once, as a window's own row groups are, so the share that bounds what the
-        // windows announce ahead ([`READ_AHEAD_SHARE`]) does not apply: the whole budget saves
-        // request rounds for a little more peak memory, which the budget bounds. A failed
+        // is decoded at once, as a window's own row groups are: the whole budget saves request
+        // rounds for a little more peak memory, which the budget bounds. A failed
         // announcement only loses the prefetch: the reads fetch the chunks.
         let queue: Vec<(usize, Option<RowSelection>)> = match (&cover_mask, &filter) {
             (Some(cover), Some((rect, f))) => {
@@ -1236,8 +1237,8 @@ mod tests {
     }
 
     /// The row groups whose column chunks are announced to the prefetcher at each call: the
-    /// window's, with those after it up to twice the bytes of the last announcement, within a
-    /// share of the budget, and none while the window's were announced already.
+    /// window's, with those after it up to twice the bytes of the last announcement, within the
+    /// budget, and none while the window's were announced already.
     #[test]
     fn row_groups_are_announced_ahead_of_their_windows() {
         use super::GroupWindows;
@@ -1287,14 +1288,16 @@ mod tests {
         let groups = |r: std::ops::Range<u64>| r.collect::<Vec<_>>();
         assert_eq!(announced(1, u64::MAX, 16), [groups(0..1), groups(1..3), groups(3..7), groups(7..15), groups(15..16)]);
         assert_eq!(announced(4, u64::MAX, 16), [groups(0..4), groups(4..12), groups(12..16)]);
-        // Within a share of the budget (a quarter): three or five row groups. A window the last
-        // announcement ends in is announced again from its first row group, whose blocks the
-        // cache then keeps.
+        // Within the budget: three or five row groups. A window the last announcement ends in is
+        // announced again from its first row group, whose blocks the cache then keeps.
         assert_eq!(
-            announced(1, 1200, 16),
+            announced(1, 300, 16),
             [groups(0..1), groups(1..3), groups(3..6), groups(6..9), groups(9..12), groups(12..15), groups(15..16)]
         );
-        assert_eq!(announced(2, 2000, 16), [groups(0..2), groups(2..6), groups(6..11), groups(10..15), groups(14..16)]);
+        assert_eq!(announced(2, 500, 16), [groups(0..2), groups(2..6), groups(6..11), groups(10..15), groups(14..16)]);
+        // The read-ahead grows to the whole budget, not a share of it: 3 announcements of a whole
+        // read of 4-row-group windows within 1600 bytes (4 with a quarter of the budget).
+        assert_eq!(announced(4, 1600, 16), [groups(0..4), groups(4..12), groups(12..16)]);
         // A reader that stops after the first batch was told of the first window only.
         assert_eq!(announced(1, u64::MAX, 1), [groups(0..1)]);
     }
