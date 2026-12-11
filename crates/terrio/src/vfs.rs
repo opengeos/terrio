@@ -698,8 +698,8 @@ impl Location {
     pub(crate) fn shown(&self) -> String {
         match self {
             Location::Url(u) => {
-                let u = u.strip_prefix(crate::http::azure_bearer_prefix()).unwrap_or(u);
-                u.split(['?', '#']).next().unwrap_or(u).to_string()
+                let u = crate::vsi::listing::redact_url(u);
+                u.split(['?', '#']).next().unwrap_or(&u).to_string()
             }
             Location::S3 { bucket, key } => format!("s3://{bucket}/{key}"),
             Location::Subfile { source, offset, length } => match length {
@@ -1471,6 +1471,9 @@ fn extract_subfile(loc: &Location) -> Result<LocalPath> {
         Location::Url(_) | Location::S3 { .. } => return Err(Error::disabled("remote")),
         Location::Local(p) => {
             check_local_not_invalid_vsi(p)?;
+            if !std::fs::metadata(p)?.is_file() {
+                return Err(Error::InvalidArgument(format!("'{}' is not a regular file", p.display())));
+            }
             let mut cursor = crate::geotiff::FileCursor::new_subfile(std::fs::File::open(p)?, offset, length)?;
             let mut out = std::fs::File::create(&path)?;
             std::io::copy(&mut cursor, &mut out)?;
@@ -1584,10 +1587,10 @@ pub(crate) fn subfile_head_and_len(loc: &Location, n: u64) -> Option<(Vec<u8>, u
         }
         match base {
             Location::Local(p) => {
-                let file = std::fs::File::open(p).ok()?;
-                if !file.metadata().ok()?.is_file() {
+                if !std::fs::metadata(p).ok()?.is_file() {
                     return None;
                 }
+                let file = std::fs::File::open(p).ok()?;
                 let mut cursor = crate::geotiff::FileCursor::new_subfile(file, offset, length).ok()?;
                 let subfile_len = cursor.len().ok()?;
                 let mut head = Vec::new();
@@ -2604,6 +2607,28 @@ mod tests {
         assert!(err.to_string().contains(AMBIGUOUS_ZIP), "{err}");
         let err = resolve(&path).unwrap_err();
         assert!(err.to_string().contains(AMBIGUOUS_ZIP), "{err}");
+    }
+
+    #[cfg(remote)]
+    #[test]
+    fn subfile_shown_redacts_url_userinfo_and_query() {
+        let loc = Location::parse("/vsisubfile/0_10,/vsicurl/https://user:SECRET_PASS@example.test/a.tif?token=SECRET_TOK");
+        let shown = loc.shown();
+        assert_eq!(shown, "/vsisubfile/0_10,https://example.test/a.tif");
+        assert!(!shown.contains("SECRET_PASS") && !shown.contains("SECRET_TOK"), "{shown}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subfile_resolve_and_validate_cog_refuse_fifo() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success());
+        let path = format!("/vsisubfile/0_4,{}", fifo.display());
+        assert!(matches!(resolve(&path), Err(Error::InvalidArgument(_))));
+        assert!(crate::validate_cog(&path, false).is_err());
+        assert!(subfile_head_and_len(&Location::parse(&path), 16).is_none());
     }
 
     #[test]

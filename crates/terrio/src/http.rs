@@ -3028,7 +3028,10 @@ impl RangeReader {
             changed: false,
             generation,
         };
-        if let Some(missing) = shared.load_cached(first_len) {
+        if limit == Some(0) {
+            shared.len = 0;
+            shared.whole = Some(Arc::from(&[][..]));
+        } else if let Some(missing) = shared.load_cached(first_len) {
             // The blocks of the first bytes that the process-wide cache no longer holds, each run
             // of them in one request.
             shared.fetch_blocks(&missing, 0)?;
@@ -8420,6 +8423,7 @@ pub(crate) mod tests {
         use std::net::TcpListener;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        let _guard = cache_test_guard();
         clear_cache();
         let body_v1 = vec![b'A'; 128 * 1024];
         let body_v2 = vec![b'B'; 128 * 1024];
@@ -8427,7 +8431,7 @@ pub(crate) mod tests {
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_bg = hits.clone();
-        let server = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut stream = stream;
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -8451,8 +8455,7 @@ pub(crate) mod tests {
                     }
                 }
                 let n = hits_bg.fetch_add(1, Ordering::SeqCst);
-                let is_empty_test = req_line.contains("/empty.bin");
-                let (data, etag) = if !is_empty_test && n >= 2 { (&body_v2, "\"v2\"") } else { (&body_v1, "\"v1\"") };
+                let (data, etag) = if n >= 1 { (&body_v2, "\"v2\"") } else { (&body_v1, "\"v1\"") };
                 if let Some(ref ir) = if_range_hdr
                     && ir != etag
                 {
@@ -8475,19 +8478,17 @@ pub(crate) mod tests {
                     let _ = stream.write_all(hdr.as_bytes());
                     let _ = stream.write_all(slice);
                 }
-                if n >= 3 {
-                    break;
-                }
             }
         });
 
-        // 1. `Some(0)` subfile length yields an empty reader, never reading past `offset`.
+        // 1. `Some(0)` subfile length yields an empty reader with zero network requests.
         let empty_remote = Remote::Url(format!("http://{addr}/empty.bin"));
         let mut r0 = RangeReader::open_subfile(&empty_remote, 10, Some(0), HttpOptions::default()).unwrap();
         assert_eq!(r0.len(), 0);
         let mut buf = Vec::new();
         r0.read_to_end(&mut buf).unwrap();
         assert!(buf.is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
 
         // 2. `copy_to` / `stream_range` detects ETag change via `If-Range` and fails instead of mixing versions.
         let changing_remote = Remote::Url(format!("http://{addr}/changing.bin"));
@@ -8520,6 +8521,6 @@ pub(crate) mod tests {
         let mut fresh = Vec::new();
         r2.read_to_end(&mut fresh).unwrap();
         assert_eq!(fresh, vec![b'B'; 16 * 1024]);
-        let _ = server.join();
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
     }
 }

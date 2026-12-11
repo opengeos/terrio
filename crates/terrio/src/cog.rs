@@ -1211,6 +1211,7 @@ impl LazyRaster {
                 Some(file),
             ))
         };
+        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut backing_file = None;
         let (mut source, local, file) = match &loc {
             #[cfg(remote)]
