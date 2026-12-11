@@ -9,7 +9,7 @@
 
 use terrio::DataType;
 use terrio::RasterDataset;
-use terrio::ops::calc::{CalcInput, CalcOptions, calc, calc_interpreted};
+use terrio::ops::calc::{CalcInput, CalcOptions, calc};
 use terrio::ops::dem::{ColorMap, DemOptions, DemProduct, Shading, color_relief, dem};
 use terrio::ops::proximity::{ProximityOptions, proximity};
 use terrio::ops::sieve::{SieveOptions, sieve};
@@ -129,67 +129,6 @@ fn calc_like_gdal_calc() {
     let o = CalcOptions { calc: vec!["where(A > 2000, A / 7, -A)".into()], ..Default::default() };
     let out = calc(&[CalcInput { name: "A".into(), ds: &ds, band: 1 }], &o).unwrap();
     check(&out, 3878637218142617600, DataType::I16, Some(-32768.0), &[-807.0]);
-}
-
-/// The bits of every pixel, the same for every NaN.
-fn pixel_bits(ds: &RasterDataset) -> Vec<u64> {
-    use terrio::raster::RasterData;
-    match &ds.raster.data {
-        RasterData::U8(v) => v.iter().map(|x| *x as u64).collect(),
-        RasterData::I8(v) => v.iter().map(|x| *x as u64).collect(),
-        RasterData::U16(v) => v.iter().map(|x| *x as u64).collect(),
-        RasterData::I16(v) => v.iter().map(|x| *x as u64).collect(),
-        RasterData::U32(v) => v.iter().map(|x| *x as u64).collect(),
-        RasterData::I32(v) => v.iter().map(|x| *x as u64).collect(),
-        RasterData::U64(v) => v.clone(),
-        RasterData::I64(v) => v.iter().map(|x| *x as u64).collect(),
-        RasterData::F32(v) => v.iter().map(|x| if x.is_nan() { f32::NAN } else { *x }.to_bits() as u64).collect(),
-        RasterData::F64(v) => v.iter().map(|x| if x.is_nan() { f64::NAN } else { *x }.to_bits()).collect(),
-    }
-}
-
-/// Compiled expressions give the interpreter's outputs, bit for bit (any NaN equal to any other), on real imagery and DEMs:
-/// band arithmetic of a Landsat scene (Byte bands) and thresholds of DEMs (Int16 with nodata,
-/// Float32), each with the default and explicit output types.
-#[test]
-fn compiled_calc_matches_the_interpreter() {
-    let mut cases: Vec<(String, usize, usize, &str, Option<DataType>)> = Vec::new();
-    // landsat.tif's red and near-infrared bands; two of landsat7.tif's three.
-    for (f, a, b) in [("landsat.tif", 3, 4), ("landsat7.tif", 1, 3)] {
-        for (expr, ty) in [
-            ("(B.astype(float32) - A) / (B.astype(float32) + A)", Some(DataType::F32)),
-            ("(B - A) / (B + A)", None),
-            ("where((B - A) / (B + A) > 0.3, 2, where((B - A) / (B + A) > 0.1, 1, 0))", Some(DataType::U8)),
-            ("A + B", None),
-            ("clip(B * 1.0 / maximum(A, 1), 0, 10)", Some(DataType::F32)),
-            ("sqrt(A * A + B * B) // 3", Some(DataType::I16)),
-        ] {
-            cases.push((f.into(), a, b, expr, ty));
-        }
-    }
-    for f in ["srtm90.tif", "dem.tif"] {
-        for (expr, ty) in [
-            ("where(A > 2000, A / 7, -A)", None),
-            ("where(A > 500, A - 500, 0)", None),
-            ("(A > 250) * 1 + (A > 500) * 1 + (A > 1000) * 1", Some(DataType::U8)),
-            ("round(A * 3.28084, 1)", Some(DataType::F32)),
-            ("clip((A - 100) / 10, 0, 254)", Some(DataType::U8)),
-            ("A ** 2 % 1000 - log1p(abs(A))", None),
-        ] {
-            cases.push((f.into(), 1, 1, expr, ty));
-        }
-    }
-    for (f, a, b, expr, output_type) in cases {
-        let Some(p) = data(&f) else { return };
-        let ds = terrio::open_raster(&p).unwrap();
-        let inputs = [CalcInput { name: "A".into(), ds: &ds, band: a }, CalcInput { name: "B".into(), ds: &ds, band: b }];
-        let inputs = if a == b { &inputs[..1] } else { &inputs[..] };
-        let o = CalcOptions { calc: vec![expr.into()], output_type, ..Default::default() };
-        let (compiled, interpreted) = (calc(inputs, &o).unwrap(), calc_interpreted(inputs, &o).unwrap());
-        assert_eq!(compiled.raster.data_type, interpreted.raster.data_type, "{f}: {expr}");
-        assert_eq!(compiled.nodata().map(f64::to_bits), interpreted.nodata().map(f64::to_bits), "{f}: {expr}");
-        assert!(pixel_bits(&compiled) == pixel_bits(&interpreted), "{f}: {expr}: the pixels differ");
-    }
 }
 
 #[test]

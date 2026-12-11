@@ -31,7 +31,8 @@
 //! (negative exponents are an error), `round` with negative decimals of integers (which can
 //! overflow), a Python integer outside `int64` converted to `int64` (which the interpreter keeps
 //! out of range), and the unary operators on a constant (never needed, as constants are folded).
-//! It also declines expressions of more than [`MAX_NODES`] nodes.
+//! It also declines expressions of more than [`MAX_NODES`] nodes, and programs of more than
+//! [`MAX_INSTRUCTIONS`] instructions (masks of many inputs with nodata included).
 
 use super::eval::{self, Arr, DType, Data, Evaluator, Fbin, Fl, Val};
 use super::expr::{BinOp, CmpOp, Expr, UnaryOp};
@@ -45,6 +46,11 @@ pub(crate) const BLOCK: usize = 4096;
 /// runs on the caller's stack, and the registers of a program (a block of values per instruction and
 /// thread).
 const MAX_NODES: usize = 256;
+
+/// The most instructions of a compiled program, nodata masks included: each instruction has a
+/// register of up to [`BLOCK`] values per thread, so this bounds a program's memory (at most
+/// 32 MiB a thread, as 64-bit values) whatever the number of inputs.
+const MAX_INSTRUCTIONS: usize = 4 * MAX_NODES;
 
 /// A register: the index of the instruction that writes it.
 type Reg = usize;
@@ -878,6 +884,9 @@ pub(crate) fn compile(expr: &Expr, inputs: &[Input], out_nodata: Option<&Val>) -
     let mut mask: Option<V> = None;
     for (i, input) in inputs.iter().enumerate() {
         if let Some(nd) = input.nodata {
+            if b.nodes.len() > MAX_INSTRUCTIONS {
+                return None;
+            }
             let a = b.emit(Instr::Load(i), input.dt);
             let eq = b.compare(CmpOp::Eq, &a, &V::W(Val::Float(nd)))?;
             mask = Some(match mask {
@@ -906,6 +915,9 @@ pub(crate) fn compile(expr: &Expr, inputs: &[Input], out_nodata: Option<&Val>) -
     }
     if result.dt()? == DType::F16 {
         result = b.to(&result, DType::F32, false)?;
+    }
+    if b.nodes.len() > MAX_INSTRUCTIONS {
+        return None;
     }
     let (_, out) = Builder::reg_of(&result)?;
     Some(Program { nodes: b.nodes, out })
@@ -950,21 +962,22 @@ impl Default for Buf {
 }
 
 impl Buf {
+    /// An empty register, which grows to the pixels of the blocks it computes (at most [`BLOCK`]):
+    /// a raster of a few pixels needs no more.
     fn new(dt: DType) -> Self {
-        let n = BLOCK;
         match dt {
-            DType::Bool => Buf::B(Vec::with_capacity(n)),
-            DType::U8 => Buf::U8(Vec::with_capacity(n)),
-            DType::I8 => Buf::I8(Vec::with_capacity(n)),
-            DType::U16 => Buf::U16(Vec::with_capacity(n)),
-            DType::I16 => Buf::I16(Vec::with_capacity(n)),
-            DType::U32 => Buf::U32(Vec::with_capacity(n)),
-            DType::I32 => Buf::I32(Vec::with_capacity(n)),
-            DType::U64 => Buf::U64(Vec::with_capacity(n)),
-            DType::I64 => Buf::I64(Vec::with_capacity(n)),
-            DType::F16 => Buf::F16(Vec::with_capacity(n)),
-            DType::F32 => Buf::F32(Vec::with_capacity(n)),
-            DType::F64 => Buf::F64(Vec::with_capacity(n)),
+            DType::Bool => Buf::B(Vec::new()),
+            DType::U8 => Buf::U8(Vec::new()),
+            DType::I8 => Buf::I8(Vec::new()),
+            DType::U16 => Buf::U16(Vec::new()),
+            DType::I16 => Buf::I16(Vec::new()),
+            DType::U32 => Buf::U32(Vec::new()),
+            DType::I32 => Buf::I32(Vec::new()),
+            DType::U64 => Buf::U64(Vec::new()),
+            DType::I64 => Buf::I64(Vec::new()),
+            DType::F16 => Buf::F16(Vec::new()),
+            DType::F32 => Buf::F32(Vec::new()),
+            DType::F64 => Buf::F64(Vec::new()),
         }
     }
 }
@@ -1887,7 +1900,7 @@ pub(super) mod tests {
     }
 
     /// Compares the two engines; returns whether the compiled one ran.
-    fn check(inputs: &[CalcInput], o: &CalcOptions) -> bool {
+    pub(crate) fn check(inputs: &[CalcInput], o: &CalcOptions) -> bool {
         let before = COMPILED.with(Cell::get);
         let run = |compiled| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| calc_with(inputs, o, compiled)))
@@ -2178,15 +2191,81 @@ pub(super) mod tests {
     fn masked_pixels_blend_infinite_results_to_nan() {
         let grid = Grid { width: 4, height: 1, geo_transform: [0.0, 1.0, 0.0, 1.0, 0.0, -1.0] };
         let a = build_raster_data(grid, RasterData::F32(vec![0.0, 1.0, -5.0, 2.0]), 1, Some(-5.0), &Default::default()).unwrap();
-        let b = build_raster_data(grid, RasterData::F32(vec![0.0, 0.0, 1.0, -5.0]), 1, Some(-5.0), &Default::default()).unwrap();
+        let b = build_raster_data(grid, RasterData::F32(vec![0.0, 0.0, 0.0, -5.0]), 1, Some(-5.0), &Default::default()).unwrap();
         let o = CalcOptions { calc: vec!["A / B".into()], ..Default::default() };
         let inputs = [input("A", &a), input("B", &b)];
         assert!(check(&inputs, &o));
         let out = calc_with(&inputs, &o, true).unwrap();
         let RasterData::F32(v) = &out.raster.data else { panic!("float32") };
-        assert!(v[0].is_nan() && v[1] == f32::INFINITY && v[2] == f32::MAX);
-        // -5 / 1 is finite: the nodata value; 2 / -5 is masked too (B's nodata).
+        assert!(v[0].is_nan() && v[1] == f32::INFINITY);
+        // A masked pixel whose quotient is infinite (-5 / 0, A's nodata) is NaN, not the nodata
+        // value; one whose quotient is finite (2 / -5, B's nodata) is the nodata value.
+        assert!(v[2].is_nan());
         assert_eq!(v[3], f32::MAX);
+    }
+
+    /// The nodata masks of many inputs count towards a program's size: `A` over 512 inputs with
+    /// nodata is left to the interpreter, which gives the same output.
+    #[test]
+    fn masks_of_many_inputs_bound_a_program() {
+        let grid = Grid { width: 2, height: 1, geo_transform: [0.0, 1.0, 0.0, 1.0, 0.0, -1.0] };
+        let a = build_raster_data(grid, RasterData::F64(vec![1.0, -5.0]), 1, Some(-5.0), &Default::default()).unwrap();
+        let names: Vec<String> = (0..512).map(|i| format!("I{i}")).collect();
+        let mut inputs: Vec<CalcInput> = names.iter().map(|n| input(n, &a)).collect();
+        inputs[0].name = "A".into();
+        let o = CalcOptions { calc: vec!["A".into()], ..Default::default() };
+        assert!(!check(&inputs, &o), "512 masks were compiled");
+        assert!(check(&inputs[..64], &o), "64 masks were not compiled");
+    }
+
+    /// A raster whose declared type is not the type of its values is left to the interpreter,
+    /// which reads the values it holds, instead of panicking.
+    #[test]
+    fn a_declared_type_unlike_the_values_is_interpreted() {
+        let grid = Grid { width: 2, height: 1, geo_transform: [0.0, 1.0, 0.0, 1.0, 0.0, -1.0] };
+        let mut a = build_raster_data(grid, RasterData::U8(vec![7, 8]), 1, None, &Default::default()).unwrap();
+        a.raster.data_type = DataType::I16;
+        let o = CalcOptions { calc: vec!["A".into()], ..Default::default() };
+        assert!(!check(&[input("A", &a)], &o));
+    }
+
+    /// The expressions of the real-data test (`tests/dem_calc_real_data.rs`) compile over inputs
+    /// of its files' types: Byte bands with nodata 0 (Landsat), Int16 without nodata (SRTM) and
+    /// Float64 with NaN nodata (a DEM). That test compares `calc` with the interpreter on the
+    /// files, and cannot see which engine ran.
+    #[test]
+    fn the_real_data_expressions_compile() {
+        let grid = Grid { width: 67, height: 70, geo_transform: [0.0, 1.0, 0.0, 70.0, 0.0, -1.0] };
+        let mut rng = Rng(7);
+        let band = |rng: &mut Rng, dt: DataType, nodata: Option<f64>| {
+            build_raster_data(grid, pixels(rng, dt, 67 * 70), 1, nodata, &Default::default()).unwrap()
+        };
+        let (red, nir) = (band(&mut rng, DataType::U8, Some(0.0)), band(&mut rng, DataType::U8, Some(0.0)));
+        for (expr, ty) in [
+            ("(B.astype(float32) - A) / (B.astype(float32) + A)", Some(DataType::F32)),
+            ("(B - A) / (B + A)", None),
+            ("where((B - A) / (B + A) > 0.3, 2, where((B - A) / (B + A) > 0.1, 1, 0))", Some(DataType::U8)),
+            ("A + B", None),
+            ("clip(B * 1.0 / maximum(A, 1), 0, 10)", Some(DataType::F32)),
+            ("sqrt(A * A + B * B) // 3", Some(DataType::I16)),
+        ] {
+            let o = CalcOptions { calc: vec![expr.into()], output_type: ty, ..Default::default() };
+            assert!(check(&[input("A", &red), input("B", &nir)], &o), "{expr} over Byte bands did not compile");
+        }
+        for dem in [band(&mut rng, DataType::I16, None), band(&mut rng, DataType::F64, Some(f64::NAN))] {
+            for (expr, ty) in [
+                ("where(A > 2000, A / 7, -A)", None),
+                ("where(A > 500, A - 500, 0)", None),
+                ("(A > 250) * 1 + (A > 500) * 1 + (A > 1000) * 1", Some(DataType::U8)),
+                ("round(A * 3.28084, 1)", Some(DataType::F32)),
+                ("clip((A - 100) / 10, 0, 254)", Some(DataType::U8)),
+                ("A ** 2 % 1000 - log1p(abs(A))", None),
+            ] {
+                let o = CalcOptions { calc: vec![expr.into()], output_type: ty, ..Default::default() };
+                let t = dem.raster.data_type;
+                assert!(check(&[input("A", &dem)], &o), "{expr} over {t:?} did not compile");
+            }
+        }
     }
 
     /// Common subexpressions are computed once.
@@ -2242,7 +2321,8 @@ pub(super) mod tests {
         for (name, calc) in
             [("e", "e + pi"), ("pi", "pi * e"), ("int8", "B.astype(int8) + int8"), ("sqrt", "sqrt(sqrt) + B"), ("nan", "nan > 0")]
         {
-            check(&[input(name, &a), input("B", &b)], &CalcOptions { calc: vec![calc.into()], ..Default::default() });
+            let o = CalcOptions { calc: vec![calc.into()], ..Default::default() };
+            assert!(check(&[input(name, &a), input("B", &b)], &o), "{calc} with an input named {name} did not compile");
         }
     }
 
@@ -2257,7 +2337,7 @@ pub(super) mod tests {
             super::compile(&e, &[super::Input { name: "A".into(), dt: super::DType::U8, nodata: None }], None).is_some()
         };
         assert!(compiled(super::MAX_NODES - 1) && !compiled(super::MAX_NODES));
-        // 120 nested additions (241 nodes) compile; the 2016 of the deepest expression do not.
+        // 120 nested additions (241 nodes) compile; the 2016 additions of the 64-deep expression do not.
         let nested = |outer: usize| (64 - outer..64).rev().fold("A".to_string(), |s, d| format!("({s}{})", "+A".repeat(63 - d)));
         let run = move || {
             let mut rng = Rng(17);

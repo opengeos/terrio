@@ -38,6 +38,8 @@
 //! Functions may be prefixed with `numpy.` or `np.`. Nothing else is evaluated.
 
 mod compile;
+#[cfg(test)]
+mod engines;
 pub mod eval;
 pub mod expr;
 
@@ -383,9 +385,9 @@ pub fn calc(inputs: &[CalcInput], o: &CalcOptions) -> Result<RasterDataset> {
 }
 
 /// [`calc`] evaluating every expression with the interpreter of [`eval`]: the reference that
-/// compiled expressions are tested and benchmarked against.
-#[doc(hidden)]
-pub fn calc_interpreted(inputs: &[CalcInput], o: &CalcOptions) -> Result<RasterDataset> {
+/// compiled expressions are tested against.
+#[cfg(test)]
+fn calc_interpreted(inputs: &[CalcInput], o: &CalcOptions) -> Result<RasterDataset> {
     calc_with(inputs, o, false)
 }
 
@@ -520,12 +522,12 @@ fn calc_with(inputs: &[CalcInput], o: &CalcOptions, compiled: bool) -> Result<Ra
         (width, height) = (sources[0].raster.cols, sources[0].raster.rows);
     }
 
-    // Pixel sizes may differ within the tolerance above, and the aligned rasters then have different
-    // numbers of pixels.
+    // Aligned rasters can have different numbers of pixels, for example when their pixel sizes
+    // differ within the tolerance above.
     if let Some(i) = sources.iter().position(|s| (s.raster.cols, s.raster.rows) != (width, height)) {
         let (s, name) = (&sources[i].raster, &inputs[i].name);
         return Err(Error::InvalidArgument(format!(
-            "input '{name}' is {} x {} pixels over the requested extent, not {width} x {height} as the first input: their pixel sizes differ",
+            "input '{name}' is {} x {} pixels over the requested extent, not {width} x {height} as the first input",
             s.cols, s.rows
         )));
     }
@@ -554,7 +556,10 @@ fn calc_with(inputs: &[CalcInput], o: &CalcOptions, compiled: bool) -> Result<Ra
     for b in 0..band_count {
         let expr = &exprs[if exprs.len() > 1 { b } else { 0 }];
         let band_of = |i: usize| if all_bands_index == Some(i) { b + 1 } else { inputs[i].band };
-        if compiled && n > 0 && !one_pixel_chunk {
+        // A raster whose declared type is not the type of its values (its fields are public) is
+        // left to the interpreter, which reads the values it holds.
+        let typed = sources.iter().all(|s| s.raster.data.data_type() == s.raster.data_type);
+        if compiled && n > 0 && !one_pixel_chunk && typed {
             let compile_inputs: Vec<compile::Input> = inputs
                 .iter()
                 .zip(&sources)
@@ -781,7 +786,6 @@ mod tests {
         assert!(calc(&[input("A", &a), input("C", &c)], &base).is_err());
     }
 
-    /// An off-window input is aligned to fill pixels, as in GDAL 3.13.3 gdal_calc.
     /// Pixel sizes that differ within the tolerance give aligned rasters of different widths: an
     /// error (it panicked, or read the pixels of another row or band).
     #[test]
@@ -794,10 +798,11 @@ mod tests {
         let o = CalcOptions { calc: vec!["A + B".into()], extent: CalcExtent::Union, ..Default::default() };
         for f in [calc, calc_interpreted] {
             let e = f(&[input("A", &a), input("B", &b)], &o).unwrap_err().to_string();
-            assert!(e.contains("their pixel sizes differ"), "{e}");
+            assert!(e.contains("input 'B' is 2952 x 1 pixels over the requested extent, not 3100 x 1 as the first input"), "{e}");
         }
     }
 
+    /// An off-window input is aligned to fill pixels, as in GDAL 3.13.3 gdal_calc.
     #[test]
     fn projwin_keeps_fill_for_nonintersecting_inputs() {
         for nodata in [None, Some(-99.0)] {
